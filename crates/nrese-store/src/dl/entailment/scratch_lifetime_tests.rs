@@ -332,7 +332,8 @@ fn engine_copy_outlives_its_scratch() {
     let copy_bytes = nrese_dl::memory::ontology_bytes(&prepared);
     let premise_bytes = nrese_dl::memory::ontology_bytes(&premise);
     let size = tested.axioms.len() * size_of::<Axiom>();
-    drop((prepared, tested));
+    drop(prepared);
+    drop(tested);
 
     let request = Envelope::exact(None, Some(SharedBudget::new(128 << 20)));
     let budget = test_budget(Some(request.clone()));
