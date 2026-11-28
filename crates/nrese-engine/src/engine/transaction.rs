@@ -372,6 +372,13 @@ impl<'e> Transaction<'e> {
         Ok(snapshot)
     }
 
+    /// The pending snapshot for a commit gate that compares it with the base.
+    /// A gated write keeps the base's equality reading.
+    pub fn pending_snapshot_for_validation(&self) -> Snapshot {
+        debug_assert_eq!(self.reading(), self.base().identity().equality);
+        self.pending_snapshot()
+    }
+
     /// The state the transaction would commit, as a snapshot: the base with the pending
     /// changes of each stack as one more run, as a commit publishes them, but not
     /// published. It sees the terms the transaction interned. Costs O(d log d) for d

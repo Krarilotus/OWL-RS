@@ -7,9 +7,6 @@ use super::gaps::EntryPoint;
 use crate::incremental_tests::{Rng, fuzz};
 
 const SAME_AS: &str = "http://www.w3.org/2002/07/owl#sameAs";
-/// Restriction for the known gaps `sameas-insert-unchecked` and `sameas-removal-unchecked`,
-/// removed with them: a step changes no `owl:sameAs`; the start state may hold some.
-const STEPS_CHANGE_SAME_AS: bool = false;
 /// Restriction for the known gap `shapes-change-repeats-shared-result`, removed with it: a
 /// drawn case is left out whole, before any comparison, where full validation through the
 /// shapes change entry point reports a new result more than once (one result reached by two
@@ -31,6 +28,9 @@ fn seed(index: u64) -> u64 {
 
 pub(super) fn case(index: u64) -> Case {
     let rng = &mut Rng(seed(index));
+    if index.is_multiple_of(4) {
+        return equality_case(rng, index / 4);
+    }
     let mut asserted = initial(rng, 14, false);
     let mut inferred = initial(rng, 8, true);
     let mut case = Case::new(shapes(rng), "", Step::default());
@@ -42,9 +42,9 @@ pub(super) fn case(index: u64) -> Case {
         let old_inferred = inferred.clone();
         for _ in 0..=rng.below(3) {
             match rng.below(4) {
-                0 => add(&mut asserted, quad(rng, false, false)),
+                0 => add(&mut asserted, quad(rng, false)),
                 1 => remove(&mut asserted, rng),
-                2 => add(&mut inferred, quad(rng, true, STEPS_CHANGE_SAME_AS)),
+                2 => add(&mut inferred, quad(rng, true)),
                 _ => remove(&mut inferred, rng),
             }
         }
@@ -57,10 +57,78 @@ pub(super) fn case(index: u64) -> Case {
         });
     }
     case.equality = case
-        .inferred
+        .asserted
         .iter()
-        .chain(case.steps.iter().flat_map(|step| &step.infer))
+        .chain(&case.inferred)
+        .chain(
+            case.steps
+                .iter()
+                .flat_map(|step| step.add.iter().chain(&step.infer)),
+        )
         .any(|quad| quad.predicate.as_str() == SAME_AS);
+    case
+}
+
+/// Spec (docs/design/shacl.md, commit gate): equality changes and writes through
+/// either identity agree with full validation's difference.
+fn equality_case(rng: &mut Rng, index: u64) -> Case {
+    let node = format!("ex:n{}", rng.below(12));
+    let other = format!("ex:m{}", rng.below(12));
+    let property = format!("ex:p{}", rng.below(4));
+    let alias = "ex:q";
+    let kind = index % 6;
+    let subclass = "rdfs:subClassOf";
+    let equality = match kind {
+        0 | 1 | 5 => format!("{node} owl:sameAs {other} ."),
+        2 => format!("{property} owl:sameAs {alias} ."),
+        _ => format!("{alias} owl:sameAs {subclass} ."),
+    };
+    let data = match kind {
+        0 | 5 => format!("{other} {property} ex:value ."),
+        1 => String::new(),
+        2 => format!("{node} {alias} ex:value ."),
+        3 => format!("{alias} ex:label ex:Q . {node} a ex:C ."),
+        _ => format!("{alias} ex:label ex:Q . {node} a ex:C . ex:C {alias} ex:D ."),
+    };
+    let shape = match kind {
+        3 => "ex:S sh:targetClass ex:D ; sh:path ex:name ; sh:minCount 1 .".into(),
+        4 => format!("ex:S sh:targetNode {node} ; sh:class ex:D ."),
+        5 => format!("ex:S sh:targetNode {node} ; sh:path {property} ; sh:minCount 1 ."),
+        _ => format!("ex:S sh:targetNode {node} ; sh:path {property} ; sh:maxCount 0 ."),
+    };
+    let mut case = Case::new(shape, &data, Step::default());
+    case.equality = true;
+    match kind {
+        0 | 2 => {
+            case.steps[0].infer = quads(&equality);
+            case.steps.push(Step {
+                retract: quads(&equality),
+                ..Step::default()
+            });
+        }
+        1 => {
+            case.inferred = quads(&equality);
+            let direct = format!("{node} {property} ex:v1 .");
+            let indirect = format!("{other} {property} ex:v2 .");
+            case.steps = vec![
+                Step::insert(&direct),
+                Step::delete(&direct),
+                Step::insert(&indirect),
+            ];
+        }
+        3 => {
+            case.inferred = quads(&equality);
+            case.steps[0] = Step::insert("ex:C ex:q ex:D .");
+        }
+        4 => {
+            case.inferred = quads(&equality);
+            case.steps[0].retract = quads(&equality);
+        }
+        _ => {
+            case.asserted.extend(quads(&equality));
+            case.steps[0] = Step::delete(&equality);
+        }
+    }
     case
 }
 
@@ -78,7 +146,7 @@ pub(super) fn left_out(evaluations: &[Evaluation]) -> Option<&'static str> {
 fn initial(rng: &mut Rng, max: u64, inferred: bool) -> Vec<Quad> {
     let mut quads = Vec::new();
     for _ in 0..rng.below(max) {
-        add(&mut quads, quad(rng, inferred, inferred));
+        add(&mut quads, quad(rng, inferred));
     }
     quads
 }
@@ -97,20 +165,28 @@ fn add(current: &mut Vec<Quad>, quad: Quad) {
 }
 
 fn remove(current: &mut Vec<Quad>, rng: &mut Rng) {
-    let removable = (0..current.len())
-        .filter(|&i| STEPS_CHANGE_SAME_AS || current[i].predicate.as_str() != SAME_AS)
-        .collect::<Vec<_>>();
-    if !removable.is_empty() {
-        current.swap_remove(removable[rng.below(removable.len() as u64) as usize]);
+    if !current.is_empty() {
+        current.swap_remove(rng.below(current.len() as u64) as usize);
     }
 }
 
-fn quad(rng: &mut Rng, inferred: bool, alias: bool) -> Quad {
+fn quad(rng: &mut Rng, inferred: bool) -> Quad {
     let subject = rng.below(12);
     let triple = match rng.below(12) {
-        0 if alias => format!("ex:n{subject} owl:sameAs ex:n{} .", rng.below(12)),
+        0 => {
+            return quads(&format!("ex:n{subject} owl:sameAs ex:n{} .", rng.below(12)))
+                .pop()
+                .unwrap();
+        }
         1..=3 => format!("ex:n{subject} a ex:C{} .", rng.below(3)),
+        4 if inferred => format!("ex:p{} owl:sameAs ex:p{} .", rng.below(4), rng.below(4)),
+        5 if inferred => format!("ex:p{} owl:sameAs rdfs:subClassOf .", rng.below(4)),
         4 => format!("ex:m{} ex:pad ex:spare .", rng.below(6)),
+        5 => format!(
+            "ex:C{} rdfs:subClassOf ex:C{} .",
+            rng.below(3),
+            rng.below(3)
+        ),
         _ => {
             let predicate = rng.below(4);
             let object = if rng.below(3) == 0 {

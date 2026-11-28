@@ -19,6 +19,7 @@ rayon = { workspace = true }
 regex = { workspace = true }
 
 [dev-dependencies]
+nrese-engine = { path = "../nrese-engine", features = ["witness"] }
 # W3C suite runner: manifests, data and shapes files.
 nrese-rdf-io = { path = "../rdf/nrese-rdf-io" }
 # A request's memory envelope with a limit, for the tests of stopped validations; `measure`

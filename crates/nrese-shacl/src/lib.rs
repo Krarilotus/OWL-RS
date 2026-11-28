@@ -8,9 +8,9 @@
 //! - [`validate_changes`] reports only what a change introduces, validating the focus
 //!   nodes it can affect (the commit gate's check)
 //!
-//! Both read through [`nrese_sparql::ReadView`], so the same code validates a committed
-//! snapshot and the state inside an open transaction. Value comparison is SPARQL's
-//! ([`nrese_sparql::value`]), as SHACL defines it.
+//! Full validation reads through [`nrese_sparql::ReadView`]. Change validation reads
+//! strict engine snapshots or stored rows with SPARQL-free shapes. Value comparison
+//! is SPARQL's ([`nrese_sparql::value`]), as SHACL defines it.
 //!
 //! Not owned here: when a store validates and what a failed validation means for a
 //! commit (L3 mutation pipeline), endpoints and formats (L4).
@@ -22,6 +22,7 @@ mod compile;
 mod datatype;
 mod graph;
 mod incremental;
+mod input;
 mod model;
 mod nested_walk;
 mod path;
@@ -34,6 +35,7 @@ pub use compile::nesting_parameters;
 pub use compile::{ShapeError, compile, compile_until};
 pub use graph::Selection;
 pub use incremental::{validate_changes, validate_shapes_change};
+pub use input::{SparqlFreeShapes, StoredRead, ValidationView, compile_change_shapes_until};
 pub use model::{Component, SH, Severity, ShapeRef, Shapes};
 pub use report::{PropertyPath, ValidationReport, ValidationResult};
 
