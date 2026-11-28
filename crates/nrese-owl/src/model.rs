@@ -234,13 +234,15 @@ impl<T> Default for Interner<T> {
 impl<T: Clone + Eq + Hash> Interner<T> {
     /// The id of `value`, added if new.
     pub fn intern(&mut self, value: T) -> u32 {
-        if let Some(&id) = self.ids.get(&value) {
-            return id;
+        use std::collections::hash_map::Entry;
+        match self.ids.entry(value) {
+            Entry::Occupied(at) => *at.get(),
+            Entry::Vacant(at) => {
+                let id = self.values.len() as u32;
+                self.values.push(at.key().clone());
+                *at.insert(id)
+            }
         }
-        let id = self.values.len() as u32;
-        self.values.push(value.clone());
-        self.ids.insert(value, id);
-        id
     }
 
     pub fn get(&self, id: u32) -> &T {

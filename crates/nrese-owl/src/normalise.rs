@@ -577,10 +577,11 @@ impl<'a, 's> Normaliser<'a, 's> {
     /// is looked up, so the walk is linear in the expressions, not in their paths. A stop
     /// also ends it with `None`; the normalisation then answers the stop, never this `None`.
     fn normal_form(&mut self, id: ExprId, negated: bool) -> Option<ExprId> {
-        // What waits for an operand's form, with the (expression, polarity) pairs whose form
-        // it gives once complete; `pending`: the pairs whose form is that of `next`.
-        let mut waiting: Vec<(Vec<(ExprId, bool)>, Waiting)> = Vec::new();
-        let mut pending: Vec<(ExprId, bool)> = Vec::new();
+        // The (expression, polarity) pairs met, one stack: from `start`, those whose form is
+        // that of `next`; below it, each waiting step's from where it was pushed.
+        let mut pairs: Vec<(ExprId, bool)> = Vec::new();
+        let mut start = 0;
+        let mut waiting: Vec<(usize, Waiting)> = Vec::new();
         let mut next = (id, negated);
         loop {
             let mut found = loop {
@@ -590,37 +591,39 @@ impl<'a, 's> Normaliser<'a, 's> {
                 if let Some(form) = self.form(next) {
                     break form;
                 }
-                pending.push(next);
+                pairs.push(next);
                 match self.nnf_step(next.0, next.1)? {
                     Step::Done(x) => break x,
                     Step::Then(x, negated) => next = (x, negated),
                     Step::Operand(x, negated, then) => {
-                        waiting.push((std::mem::take(&mut pending), then));
+                        waiting.push((start, then));
+                        start = pairs.len();
                         next = (x, negated);
                     }
                 }
             };
-            if !self.set_forms(pending.drain(..), found) {
+            if !self.set_forms(pairs.drain(start..), found) {
                 return None;
             }
             loop {
-                let Some((keys, then)) = waiting.pop() else {
+                let Some((from, then)) = waiting.pop() else {
                     return Some(found);
                 };
                 match self.nnf_resume(then, found)? {
                     Step::Done(x) => {
                         found = x;
-                        if !self.set_forms(keys, x) {
+                        if !self.set_forms(pairs.drain(from..), x) {
                             return None;
                         }
                     }
                     Step::Then(x, negated) => {
-                        pending = keys;
+                        start = from;
                         next = (x, negated);
                         break;
                     }
                     Step::Operand(x, negated, then) => {
-                        waiting.push((keys, then));
+                        waiting.push((from, then));
+                        start = pairs.len();
                         next = (x, negated);
                         break;
                     }
