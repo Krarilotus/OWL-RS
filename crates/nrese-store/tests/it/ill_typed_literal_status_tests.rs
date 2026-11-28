@@ -145,8 +145,8 @@ fn a_store_holding_an_ill_typed_literal_is_told_neither_complete_nor_consistent(
     );
 }
 
-/// Controls: a well-typed `"5"^^xsd:integer` keeps the profile's normal verdict; under a range
-/// of `xsd:integer`, the ill-typed literal's commit is refused (dt-not-type), as before.
+/// A well-typed literal keeps the profile's normal verdict. Under an integer range, DL
+/// refuses the ill-typed literal and QL accepts it with the invalid-literal cause.
 #[test]
 fn a_well_typed_literal_keeps_the_word_and_a_range_still_refuses_an_ill_typed_one() {
     let mut unmet = Vec::new();
@@ -159,10 +159,24 @@ fn a_well_typed_literal_keeps_the_word_and_a_range_still_refuses_an_ill_typed_on
         ));
         let ranged = open(ruleset, None);
         update(&ranged, "INSERT DATA { :d rdfs:range xsd:integer }");
-        if ruleset == "owl2-dl"
-            && commit(&ranged, "INSERT DATA { :a :d \"abc\"^^xsd:integer }").is_ok()
-        {
+        let applied = commit(&ranged, "INSERT DATA { :a :d \"abc\"^^xsd:integer }");
+        if ruleset == "owl2-dl" && applied.is_ok() {
             unmet.push(format!("{ruleset}: under a range the commit is applied"));
+        }
+        if ruleset == "owl2-ql"
+            && (applied.is_err()
+                || !ranged
+                    .store()
+                    .publication_report()
+                    .claim
+                    .ql_report()
+                    .is_some_and(|report| {
+                        report.verdict == "undecided" && report.causes.contains(&"invalid-literal")
+                    }))
+        {
+            unmet.push(format!(
+                "{ruleset}: the commit did not apply with invalid-literal"
+            ));
         }
     }
     assert_none(&unmet, "a control is told otherwise");

@@ -109,6 +109,7 @@ impl Clause {
     }
 }
 
+#[derive(Debug)]
 pub struct Compiled {
     pub pi: BTreeMap<Concept, BTreeSet<Concept>>,
     empty: BTreeSet<Concept>,
@@ -158,6 +159,14 @@ fn ordered<T: Ord>(left: T, right: T) -> (T, T) {
 
 impl Compiled {
     pub(super) fn new(items: &[&Clause], stop: &dyn Fn() -> bool) -> crate::StoreResult<Self> {
+        Self::with_declarations(items, [], stop)
+    }
+
+    pub(super) fn with_declarations(
+        items: &[&Clause],
+        properties: impl IntoIterator<Item = (String, bool)>,
+        stop: &dyn Fn() -> bool,
+    ) -> crate::StoreResult<Self> {
         let mut pi: BTreeMap<Concept, BTreeSet<Concept>> = BTreeMap::new();
         let mut empty = BTreeSet::new();
         let mut ni = BTreeSet::new();
@@ -171,6 +180,13 @@ impl Compiled {
         let mut rng: BTreeMap<String, BTreeSet<Vec<QlDatatype>>> = BTreeMap::new();
         let mut roles = BTreeSet::new();
         let mut dprops: BTreeSet<String> = BTreeSet::new();
+        for (name, data) in properties {
+            if data {
+                dprops.insert(name);
+            } else {
+                roles.insert(Role::new(&name, false));
+            }
+        }
         let mut ranges: BTreeSet<Vec<QlDatatype>> = [vec![QlDatatype::Literal]].into();
         let note_b = |b: &Concept,
                       roles: &mut BTreeSet<Role>,
@@ -557,7 +573,7 @@ impl Compiled {
     }
 
     /// Denials each model must witness before named assertions are considered.
-    fn schema_keys(&self, keys: &mut KeySupports) {
+    pub(super) fn schema_keys(&self, keys: &mut KeySupports) {
         bind(keys, self.clash(&self.t0), &[]);
         // Every diagonal edge carries these labels.
         for denial in self.pair_clash(&self.diag, true) {
@@ -565,6 +581,24 @@ impl Compiled {
                 .or_default()
                 .insert(Support::Edge);
         }
+    }
+
+    /// Whether a property assertion can participate in a role denial, even
+    /// when its current endpoints and labels do not yet violate one.
+    pub(super) fn constrained_edge(&self, role: &Role) -> bool {
+        let labels = self.up_of(role);
+        let mut loop_labels = self.diag.clone();
+        loop_labels.extend(labels.iter().cloned());
+        loop_labels.extend(labels.iter().map(Role::inverse));
+        let schema_loops = self.pair_clash(&self.diag, true);
+        self.pair_clash(&loop_labels, true)
+            .iter()
+            .any(|denial| !schema_loops.contains(denial))
+            || labels.difference(&self.u).any(|r| {
+                self.dis.iter().any(|(left, right)| {
+                    r == left || r == right || &r.inverse() == left || &r.inverse() == right
+                })
+            })
     }
 }
 
@@ -641,20 +675,19 @@ enum Atom {
     Data(String, Value),
 }
 
-/// Record the denials violated by assertions at each individual and pair.
-fn named_keys(
-    c: &Compiled,
-    abox: &[&Clause],
-    keys: &mut KeySupports,
-    stop: &dyn Fn() -> bool,
-) -> crate::StoreResult<()> {
-    let mut atoms: BTreeMap<String, BTreeSet<Atom>> = BTreeMap::new();
-    let mut edges: BTreeMap<(String, String), BTreeSet<Role>> = BTreeMap::new();
-    for it in abox {
-        super::check_stop(stop)?;
+/// The class and data atoms at each source and the oriented roles on each pair.
+#[derive(Default)]
+pub(super) struct ABox {
+    atoms: BTreeMap<String, BTreeSet<Atom>>,
+    edges: BTreeMap<(String, String), BTreeSet<Role>>,
+    differences: KeySupports,
+}
+
+impl ABox {
+    pub(super) fn add(&mut self, it: &Clause) {
         match it {
             Clause::ClassAssertion(b, a) => {
-                atoms
+                self.atoms
                     .entry(singleton(a))
                     .or_default()
                     .insert(Atom::Class(b.clone()));
@@ -662,26 +695,26 @@ fn named_keys(
             Clause::ObjectAssertion(p, a, b) => {
                 let r = Role::new(p, false);
                 let (ca, cb) = (singleton(a), singleton(b));
-                atoms
+                self.atoms
                     .entry(ca.clone())
                     .or_default()
                     .insert(Atom::Class(Concept::Exists(r.clone())));
-                atoms
+                self.atoms
                     .entry(cb.clone())
                     .or_default()
                     .insert(Atom::Class(Concept::Exists(r.inverse())));
                 if ca <= cb {
-                    edges
+                    self.edges
                         .entry((ca.clone(), cb.clone()))
                         .or_default()
                         .insert(r.clone());
                 }
                 if cb <= ca {
-                    edges.entry((cb, ca)).or_default().insert(r.inverse());
+                    self.edges.entry((cb, ca)).or_default().insert(r.inverse());
                 }
             }
             Clause::DataAssertion(d, a, v) => {
-                atoms
+                self.atoms
                     .entry(singleton(a))
                     .or_default()
                     .insert(Atom::Data(d.clone(), v.clone()));
@@ -689,35 +722,50 @@ fn named_keys(
             Clause::Different(a, b) => {
                 let ca = singleton(a);
                 if ca == singleton(b) {
-                    keys.entry(ClashKey::new(
-                        "different individuals coincide".to_owned(),
-                        vec![ca],
-                    ))
-                    .or_default()
-                    .insert(Support::Local);
+                    self.differences
+                        .entry(ClashKey::new(
+                            "different individuals coincide".to_owned(),
+                            vec![ca],
+                        ))
+                        .or_default()
+                        .insert(Support::Local);
                 }
             }
             _ => {}
         }
     }
-    for (x, set) in &atoms {
-        super::check_stop(stop)?;
-        let list: Vec<&Atom> = set.iter().collect();
-        let closure: BTreeSet<Concept> = list
-            .iter()
-            .flat_map(|a| match a {
-                Atom::Class(b) => c.cl([b.clone()]),
-                Atom::Data(d, v) => c.cl(c.data_seeds(d, v)),
-            })
-            .collect();
-        bind(keys, c.clash(&closure), std::slice::from_ref(x));
+
+    pub(super) fn source_closure(&self, c: &Compiled, x: &str) -> BTreeSet<Concept> {
+        c.cl(self
+            .atoms
+            .get(x)
+            .into_iter()
+            .flatten()
+            .flat_map(|atom| match atom {
+                Atom::Class(concept) => vec![concept.clone()],
+                Atom::Data(property, value) => c.data_seeds(property, value),
+            }))
+    }
+
+    pub(super) fn source_keys(
+        &self,
+        c: &Compiled,
+        x: &str,
+        closure: &BTreeSet<Concept>,
+        keys: &mut KeySupports,
+    ) {
+        let Some(atoms) = self.atoms.get(x) else {
+            return;
+        };
+        let list = atoms.iter().collect::<Vec<_>>();
+        bind(keys, c.clash(closure), &[x.to_owned()]);
         // Range membership and disjoint properties on asserted values.
         for a in &list {
             let Atom::Data(d, v) = a else { continue };
             for e in c.upd.get(d).cloned().unwrap_or_default() {
                 for g in c.rng.get(&e).cloned().unwrap_or_default() {
                     if !datatype::meet(&g).is_some_and(|t| datatype::member(v, t)) {
-                        keys.entry(ClashKey::new(range_denial(&e, &g), vec![x.clone()]))
+                        keys.entry(ClashKey::new(range_denial(&e, &g), vec![x.to_owned()]))
                             .or_default()
                             .insert(Support::RangeValue(d.clone(), v.clone()));
                     }
@@ -739,7 +787,7 @@ fn named_keys(
                 for e1 in &left_properties {
                     for e2 in &right_properties {
                         if c.disd.contains(&(e1.clone(), e2.clone())) {
-                            keys.entry(ClashKey::new(disjoint_data(e1, e2), vec![x.clone()]))
+                            keys.entry(ClashKey::new(disjoint_data(e1, e2), vec![x.to_owned()]))
                                 .or_default()
                                 .insert(Support::EqualValue(d1.clone(), d2.clone(), v1.clone()));
                         }
@@ -748,9 +796,12 @@ fn named_keys(
             }
         }
     }
-    // Role atoms on one ordered pair, or on a loop.
-    for ((x, y), rs) in &edges {
-        super::check_stop(stop)?;
+
+    pub(super) fn pair_keys(&self, c: &Compiled, pair: &(String, String), keys: &mut KeySupports) {
+        let Some(rs) = self.edges.get(pair) else {
+            return;
+        };
+        let (x, y) = pair;
         let looped = x == y;
         let mut labels = if looped { c.diag.clone() } else { c.u.clone() };
         for role in rs {
@@ -767,22 +818,51 @@ fn named_keys(
                 .insert(Support::Edge);
         }
     }
-    Ok(())
+
+    pub(super) fn all_keys(
+        &self,
+        c: &Compiled,
+        keys: &mut KeySupports,
+        stop: &dyn Fn() -> bool,
+        mut keep: impl FnMut(&str, BTreeSet<Concept>),
+    ) -> crate::StoreResult<()> {
+        merge_keys(keys, &self.differences);
+        for x in self.atoms.keys() {
+            super::check_stop(stop)?;
+            let closure = self.source_closure(c, x);
+            self.source_keys(c, x, &closure, keys);
+            keep(x, closure);
+        }
+        for pair in self.edges.keys() {
+            super::check_stop(stop)?;
+            self.pair_keys(c, pair, keys);
+        }
+        Ok(())
+    }
+}
+
+pub(super) fn merge_keys(into: &mut KeySupports, from: &KeySupports) {
+    for (key, supports) in from {
+        into.entry(key.clone())
+            .or_default()
+            .extend(supports.iter().cloned());
+    }
 }
 
 /// All schema and named keys, including keys alongside an already violated denial.
+#[cfg(test)]
 pub(super) fn all_keys(
     items: &[&Clause],
     stop: &dyn Fn() -> bool,
 ) -> crate::StoreResult<KeySupports> {
-    let abox = items
-        .iter()
-        .copied()
-        .filter(|i| i.abox())
-        .collect::<Vec<_>>();
     let compiled = Compiled::new(items, stop)?;
+    let mut abox = ABox::default();
+    for item in items.iter().filter(|item| item.abox()) {
+        super::check_stop(stop)?;
+        abox.add(item);
+    }
     let mut keys = KeySupports::new();
     compiled.schema_keys(&mut keys);
-    named_keys(&compiled, &abox, &mut keys, stop)?;
+    abox.all_keys(&compiled, &mut keys, stop, |_, _| {})?;
     Ok(keys)
 }

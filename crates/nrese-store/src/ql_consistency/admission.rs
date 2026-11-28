@@ -11,26 +11,37 @@ use nrese_xsd::owl::Datatype;
 use sha2::{Digest, Sha256};
 
 use super::datatype::{self, QlDatatype};
-use super::kernel::{Clause, Concept, KeySupports, Role, singleton};
-use super::witness::{DataAssertion, Premise};
+use super::kernel::{Clause, Compiled, Concept, KeySupports, Role, singleton};
+use super::witness::{DataAssertion, DataChecks, Premise};
 use super::{Cause, Omissions, StoreReading};
 
 const TOP_DATA: &str = "http://www.w3.org/2002/07/owl#topDataProperty";
 
+#[derive(Default)]
 pub(super) struct Reading {
     pub premises: Vec<Premise>,
     pub omissions: Omissions,
     pub basis: BTreeSet<StoreReading>,
-    deferred_assertions: BTreeMap<Vec<String>, Vec<Cause>>,
+    pub(super) deferred_assertions: DeferredAssertions,
+    pub(super) unstable: BTreeSet<Term>,
+    pub(super) data_checks: Option<DataChecks>,
 }
 
-impl Reading {
+#[derive(Debug, Default)]
+pub(super) struct DeferredAssertions {
+    assertions: BTreeMap<Vec<String>, Vec<Cause>>,
+    edges: BTreeMap<Vec<String>, BTreeSet<Role>>,
+}
+
+impl DeferredAssertions {
     pub(super) fn classify_assertions(
-        &mut self,
+        &self,
+        omissions: &mut Omissions,
+        compiled: &Compiled,
         supports: &KeySupports,
         stop: &dyn Fn() -> bool,
     ) -> crate::StoreResult<()> {
-        if self.deferred_assertions.is_empty() {
+        if self.assertions.is_empty() {
             return Ok(());
         }
         let schema_denials = supports
@@ -43,11 +54,17 @@ impl Reading {
             .filter(|key| !schema_denials.contains(key.denial.as_str()))
             .map(|key| key.individuals.as_slice())
             .collect::<BTreeSet<_>>();
-        for (binding, assertions) in std::mem::take(&mut self.deferred_assertions) {
+        for (binding, assertions) in &self.assertions {
             super::check_stop(stop)?;
             // A blank's class assertions share one existential witness. An
             // object assertion can also introduce a clash at either endpoint.
             let negative = assertions.contains(&Cause::OmittedNegative)
+                || self
+                    .edges
+                    .get(binding)
+                    .into_iter()
+                    .flatten()
+                    .any(|role| compiled.constrained_edge(role))
                 || clashing_bindings.contains(binding.as_slice())
                 || binding
                     .iter()
@@ -57,7 +74,7 @@ impl Reading {
             } else {
                 Cause::OmittedPositive
             };
-            self.omissions.note(cause);
+            omissions.note(cause);
         }
         Ok(())
     }
@@ -95,12 +112,7 @@ pub(super) fn read(
         excluded: BTreeSet::new(),
         disputed: BTreeSet::new(),
         readings: BTreeSet::new(),
-        reading: Reading {
-            premises: Vec::new(),
-            omissions: Omissions::default(),
-            basis: BTreeSet::new(),
-            deferred_assertions: BTreeMap::new(),
-        },
+        reading: Reading::default(),
         data: Vec::new(),
     };
     for (index, axiom) in ontology.axioms.iter().enumerate() {
@@ -126,7 +138,11 @@ pub(super) fn read(
             reader.axiom(index, axiom)?;
         }
     }
-    super::witness::data(&mut reader.reading, reader.data, name, stop, evidence)?;
+    let data_checks = DataChecks::new(&reader.reading.premises, stop)?;
+    data_checks.read(&mut reader.reading, reader.data, name, stop, evidence)?;
+    reader.reading.data_checks = Some(data_checks);
+    reader.reading.unstable.extend(reader.readings);
+    reader.reading.unstable.extend(reader.disputed);
     Ok(reader.reading)
 }
 
@@ -478,8 +494,18 @@ impl Reader<'_> {
         if matches!(cause, Cause::OmittedPositive | Cause::OmittedNegative)
             && let Some(binding) = self.read_witness(index, axiom)?
         {
+            if let Axiom::ObjectPropertyAssertion(property, ..) = axiom {
+                let role = Role::new(&self.label(*property), false);
+                self.reading
+                    .deferred_assertions
+                    .edges
+                    .entry(binding.clone())
+                    .or_default()
+                    .insert(role);
+            }
             self.reading
                 .deferred_assertions
+                .assertions
                 .entry(binding)
                 .or_default()
                 .push(cause);
@@ -715,6 +741,7 @@ impl Reader<'_> {
                 if let Some(binding) = binding {
                     self.reading
                         .deferred_assertions
+                        .assertions
                         .entry(binding)
                         .or_default()
                         .push(Cause::OmittedPositive);

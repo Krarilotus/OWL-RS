@@ -1231,13 +1231,6 @@ pub(crate) const UNCHECKED: &str = "the data are not yet checked for an ill-type
                          doesn't admit, so their consistency isn't known";
 
 /// Whether a version reading under `owl2-dl` (`dl`) or under the rules program named `ruleset`
-/// keeps the witness of an ill-typed literal: under `owl2-dl` and a program on `owl2-ql`, user
-/// rules beside it or not (`owl2-ql+custom:…`, its base the name's first part, as the
-/// reasoner reads it), where [`withhold`] reads it, and nowhere else, so no other mode scans.
-pub(crate) fn keeps_ill_typed(dl: bool, ruleset: &str) -> bool {
-    dl || ruleset.split('+').next() == Some("owl2-ql")
-}
-
 /// Whether `id` is an ill-typed literal (RDF 1.1 Concepts §3.3): a datatype of the OWL 2
 /// datatype map, a lexical form outside its lexical space, as the map's owner decides it
 /// (`nrese_xsd::owl::Value::parse`, which the RL datatype rules and the DL reader read too).

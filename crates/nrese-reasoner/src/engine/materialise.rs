@@ -184,6 +184,7 @@ fn closure_with(
             program.store_representatives.then_some(&result.classes),
             &|id| snapshot.decode(TermId::from_raw(id)),
             memory,
+            program.lexical_invalidity_clashes(),
         ));
     }
     let mut inferred = Vec::new();

@@ -607,6 +607,7 @@ pub fn maintain_with_report_budget(
             None,
             &|id| tx.decode(TermId::from_raw(id)),
             memory,
+            program.lexical_invalidity_clashes(),
         );
         update.violations.append(datatypes);
     }

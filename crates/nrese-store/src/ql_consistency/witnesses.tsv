@@ -40,3 +40,6 @@ assertable non-range literal datatypes	Consistent	-	:p a owl:DatatypeProperty . 
 boolean datatype outside the range language	Undecided	OmittedNegative	:p a owl:DatatypeProperty ; rdfs:range xsd:boolean . :a a owl:NamedIndividual ; :p "true"^^xsd:boolean .
 integer subtype and integer spell the same value	Inconsistent	-	:p a owl:DatatypeProperty ; owl:propertyDisjointWith :q . :q a owl:DatatypeProperty . :a a owl:NamedIndividual . :a :p "1"^^xsd:int ; :q "01"^^xsd:integer .
 universal class forced into bottom	Inconsistent	-	owl:Thing rdfs:subClassOf owl:Nothing .
+blank edge on an irreflexive property	Undecided	OmittedNegative	:p a owl:ObjectProperty, owl:IrreflexiveProperty . [] :p :b .
+blank edge on an asymmetric property	Undecided	OmittedNegative	:p a owl:ObjectProperty, owl:AsymmetricProperty . [] :p :b .
+blank edge on a disjoint property	Undecided	OmittedNegative	:p a owl:ObjectProperty ; owl:propertyDisjointWith :q . :q a owl:ObjectProperty . [] :p :b .

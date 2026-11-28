@@ -39,6 +39,152 @@ fn assess(assertions: &str) -> QlAssessment {
     .unwrap()
 }
 
+/// Design §4 binds a fixed-schema fact delta to the verdict and every support
+/// of a fresh read. Deleting one graph's copy leaves the other copy in force.
+#[test]
+fn maintenance_keeps_the_last_asserted_support() {
+    let store = StoreService::new(StoreConfig::in_memory()).unwrap();
+    let before = format!(
+        "{PREFIXES}
+        :A owl:disjointWith :B .
+        :a a :A .
+        :g1 {{ :a a :B . }}
+        :g2 {{ :a a :B . }}"
+    );
+    let graph_facts = RdfParser::from_format(RdfFormat::TriG)
+        .for_reader(before.as_bytes())
+        .map(Result::unwrap)
+        .collect::<Vec<_>>();
+    {
+        let mut tx = store.engine().transaction();
+        for quad in &graph_facts {
+            tx.insert(quad.as_ref());
+        }
+        tx.commit().unwrap();
+    }
+    let budget = Budget::unlimited();
+    let imports = BTreeSet::new();
+    let binding = || Binding {
+        budget: &budget,
+        unresolved: &imports,
+        custom_rules: false,
+    };
+    let mut assessment = decide(&store.engine().snapshot(), binding(), &|| false).unwrap();
+    assert_eq!(assessment.verdict, Verdict::Inconsistent);
+    let copies = graph_facts
+        .iter()
+        .filter(|quad| !quad.graph_name.is_default_graph());
+    for (quad, expected) in copies.zip([Verdict::Inconsistent, Verdict::Consistent]) {
+        let mut tx = store.engine().transaction();
+        assert!(tx.remove(quad.as_ref()));
+        let next = assessment
+            .maintain(&tx, &|| false)
+            .unwrap()
+            .expect("a fixed-schema edit");
+        assert_eq!(next.verdict, expected);
+        next.assert_fresh(&decide(&tx.pending_snapshot(), binding(), &|| false).unwrap());
+        tx.commit().unwrap();
+        assessment = next;
+    }
+}
+
+/// AB-1 retains the abstraction's assertion and bridge when a named class
+/// assertion is added in a later, fixed-schema write.
+#[test]
+fn maintenance_keeps_the_abstraction_at_the_touched_source() {
+    let store = StoreService::new(StoreConfig::in_memory()).unwrap();
+    let data = format!("{PREFIXES} :A a owl:Class . :x a [ owl:complementOf :A ] .");
+    {
+        let mut tx = store.engine().transaction();
+        for quad in RdfParser::from_format(RdfFormat::Turtle).for_reader(data.as_bytes()) {
+            tx.insert(quad.unwrap().as_ref());
+        }
+        tx.commit().unwrap();
+    }
+    let budget = Budget::unlimited();
+    let imports = BTreeSet::new();
+    let binding = || Binding {
+        budget: &budget,
+        unresolved: &imports,
+        custom_rules: false,
+    };
+    let before = decide(&store.engine().snapshot(), binding(), &|| false).unwrap();
+    assert_eq!(before.verdict, Verdict::Undecided);
+    let mut tx = store.engine().transaction();
+    let fact = format!("{PREFIXES} :x a :A .");
+    let quad = RdfParser::from_format(RdfFormat::Turtle)
+        .for_reader(fact.as_bytes())
+        .next()
+        .unwrap()
+        .unwrap();
+    tx.insert(quad.as_ref());
+    let after = before
+        .maintain(&tx, &|| false)
+        .unwrap()
+        .expect("a fixed-schema edit");
+    assert_eq!(after.verdict, Verdict::Inconsistent);
+    after.assert_fresh(&decide(&tx.pending_snapshot(), binding(), &|| false).unwrap());
+}
+
+/// The value reader works over the admitted schema. Its translated properties
+/// cannot add value reads at another source. At the same source, a new
+/// identity request can change the helper schema and needs a fresh read.
+#[test]
+fn maintenance_keeps_the_value_reading_before_helper_axioms() {
+    for (constraint, target, expected) in [
+        (
+            "rdfs:subPropertyOf owl:bottomDataProperty",
+            ":a",
+            Verdict::Inconsistent,
+        ),
+        ("owl:propertyDisjointWith :p", ":b", Verdict::Undecided),
+    ] {
+        let store = StoreService::new(StoreConfig::in_memory()).unwrap();
+        let schema = format!(
+            "{PREFIXES} :p a owl:DatatypeProperty . :q a owl:DatatypeProperty ;
+             {constraint} . :b :p \"2000-01-01T00:00:00.0000000000000000001Z\"^^xsd:dateTimeStamp ."
+        );
+        let raw = |text: &str| {
+            RdfParser::from_format(RdfFormat::Turtle)
+                .for_reader(text.as_bytes())
+                .map(Result::unwrap)
+                .collect::<Vec<_>>()
+        };
+        {
+            let mut tx = store.engine().transaction();
+            for quad in raw(&schema) {
+                tx.insert(quad.as_ref());
+            }
+            tx.commit().unwrap();
+        }
+        let budget = Budget::unlimited();
+        let imports = BTreeSet::new();
+        let binding = || Binding {
+            budget: &budget,
+            unresolved: &imports,
+            custom_rules: false,
+        };
+        let before = decide(&store.engine().snapshot(), binding(), &|| false).unwrap();
+        let mut tx = store.engine().transaction();
+        let fact = format!("{PREFIXES} {target} :q \"4\"^^xsd:integer .");
+        tx.insert(raw(&fact)[0].as_ref());
+        let fresh = decide(&tx.pending_snapshot(), binding(), &|| false).unwrap();
+        assert_eq!(fresh.verdict, expected, "{constraint}");
+        let after = before.maintain(&tx, &|| false).unwrap();
+        if target == ":a" {
+            after
+                .expect("the other source keeps its helper schema")
+                .assert_fresh(&fresh);
+        } else {
+            assert!(
+                after.is_none(),
+                "the new identity request takes the full read"
+            );
+            assert!(fresh.omissions.causes.contains(&Cause::Unsupported));
+        }
+    }
+}
+
 fn verify(
     name: &str,
     assessment: &QlAssessment,
@@ -49,7 +195,7 @@ fn verify(
     let certified = assessment.certificate.as_ref().is_some_and(|cert| {
         !cert.keys.is_empty()
             && cert.keys.is_subset(&assessment.keys)
-            && !cert.statements.is_empty()
+            && !cert.statements().is_empty()
     });
     let matched = assessment.verdict == verdict
         && (verdict == Verdict::Inconsistent) == certified
@@ -630,7 +776,7 @@ fn a_certificate_names_its_assertion_range_and_exact_value_reads() {
     let value = snapshot.lookup(value.as_ref().into()).unwrap().raw();
     let cert = assess_snapshot(&snapshot).certificate.unwrap();
     assert!(
-        cert.value_reads
+        cert.value_reads()
             .contains(&ValueRead::Membership(value, Datatype::Integer, false))
     );
     let p = term(&snapshot, "http://example.com/p");
@@ -638,11 +784,11 @@ fn a_certificate_names_its_assertion_range_and_exact_value_reads() {
     let range = term(&snapshot, "http://www.w3.org/2000/01/rdf-schema#range");
     let integer = term(&snapshot, &Datatype::Integer.iri());
     assert!(
-        cert.statements
+        cert.statements()
             .iter()
             .any(|s| s.triple == [p, range, integer])
     );
-    assert!(cert.statements.iter().any(|s| s.triple == [a, p, value]));
+    assert!(cert.statements().iter().any(|s| s.triple == [a, p, value]));
 
     let snapshot = dataset([format!("{DATA_PROPERTIES} {DATA_DISJOINT} {SAME_NUMBER}")]);
     let cert = assess_snapshot(&snapshot).certificate.unwrap();
@@ -650,7 +796,7 @@ fn a_certificate_names_its_assertion_range_and_exact_value_reads() {
         let literal = Literal::new_typed_literal(text, NamedNode::new_unchecked(datatype.iri()));
         snapshot.lookup(literal.as_ref().into()).unwrap().raw()
     });
-    assert!(cert.value_reads.contains(&ValueRead::Identity(
+    assert!(cert.value_reads().contains(&ValueRead::Identity(
         values[0].min(values[1]),
         values[0].max(values[1])
     )));

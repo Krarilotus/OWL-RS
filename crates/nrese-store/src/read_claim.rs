@@ -127,7 +127,7 @@ impl StoreService {
         let ql = super::Certificate::of(basis)
             .and_then(|_| super::ReadBasis::of(basis).and_then(|basis| basis.ql.as_deref()));
         let ql_report = matches!(&evidence, Evidence::Publication(_))
-            .then(|| ql.map(|ql| super::ConsistencyReport::of(ql.status(), ql.causes())))
+            .then(|| ql.map(|ql| ql.report().clone()))
             .flatten();
         let mut entailment = None;
         let mut entailment_certificates = Vec::new();
@@ -232,10 +232,24 @@ impl StoreService {
                     });
                 let mut status = Completeness::under(regime);
                 entailment = match evidence {
-                    _ if matches!(consistency, ConsistencyStatus::Inconsistent { .. })
-                        && ql.is_some() =>
+                    _ if let Some(ql) = ql
+                        && ql.verdict == crate::ql_consistency::Verdict::Inconsistent =>
                     {
+                        entailment_certificates =
+                            ql.explanation(&|id| basis.decode(id)).into_iter().collect();
                         Some(Entailment::InconsistentPremise)
+                    }
+                    _ if let Some(ql) = ql
+                        && ql.verdict == crate::ql_consistency::Verdict::Undecided =>
+                    {
+                        status.incomplete(
+                            "consistency",
+                            format!(
+                                "the OWL 2 QL premise is undecided ({})",
+                                ql.report().causes.join(", ")
+                            ),
+                        );
+                        None
                     }
                     RulesEntailment::Closure(true) => Some(Entailment::Entailed),
                     RulesEntailment::QlRefuted(certificates) => {

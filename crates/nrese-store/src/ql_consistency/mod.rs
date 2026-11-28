@@ -3,6 +3,8 @@
 mod admission;
 mod datatype;
 mod kernel;
+mod maintenance;
+mod sources;
 mod witness;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -16,7 +18,7 @@ use crate::dl::{query, source};
 use crate::{StoreError, StoreResult};
 
 use kernel::{ClashKey, KeySupports};
-use witness::{Evidence, OwlValues, Premise, ValueRead};
+use witness::{Evidence, OwlValues, ValueRead};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum Cause {
@@ -30,6 +32,7 @@ pub(crate) enum Cause {
     InvalidLiteral,
     Unresolved,
     CustomRules,
+    AssessmentMemory,
 }
 
 impl Cause {
@@ -45,11 +48,12 @@ impl Cause {
             Self::InvalidLiteral => "invalid-literal",
             Self::Unresolved => "unresolved",
             Self::CustomRules => "custom-rules",
+            Self::AssessmentMemory => "assessment-memory",
         }
     }
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct Omissions {
     pub causes: BTreeSet<Cause>,
     pub values: BTreeMap<Term, BTreeSet<Cause>>,
@@ -81,7 +85,7 @@ pub(crate) enum Verdict {
     Undecided,
 }
 
-#[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum StoreReading {
     UndeclaredProperty(String),
     RepeatedOperand(Statement),
@@ -91,9 +95,44 @@ pub(crate) enum StoreReading {
 pub(crate) struct Certificate {
     pub keys: BTreeSet<ClashKey>,
     pub supports: KeySupports,
-    pub statements: BTreeSet<Statement>,
-    pub value_reads: BTreeSet<ValueRead>,
+    state: maintenance::State,
+    evidence: std::sync::OnceLock<CertificateEvidence>,
 }
+
+type CertificateEvidence = (BTreeSet<Statement>, BTreeSet<ValueRead>);
+
+impl Certificate {
+    fn new(supports: KeySupports, state: maintenance::State) -> Self {
+        Self {
+            keys: supports.keys().cloned().collect(),
+            supports,
+            state,
+            evidence: Default::default(),
+        }
+    }
+
+    fn evidence(&self) -> &CertificateEvidence {
+        self.evidence
+            .get_or_init(|| self.state.certificate_evidence())
+    }
+
+    fn statements(&self) -> &BTreeSet<Statement> {
+        &self.evidence().0
+    }
+
+    #[cfg(test)]
+    fn value_reads(&self) -> &BTreeSet<ValueRead> {
+        &self.evidence().1
+    }
+}
+
+impl PartialEq for Certificate {
+    fn eq(&self, other: &Self) -> bool {
+        self.supports == other.supports && self.evidence() == other.evidence()
+    }
+}
+
+impl Eq for Certificate {}
 
 #[derive(Debug)]
 pub(crate) struct QlAssessment {
@@ -104,9 +143,78 @@ pub(crate) struct QlAssessment {
     pub keys: BTreeSet<ClashKey>,
     pub supports: KeySupports,
     pub certificate: Option<Certificate>,
+    state: Option<maintenance::State>,
+    pub invalid: Option<TermId>,
+    report: crate::service::ConsistencyReport,
+}
+
+pub(crate) enum Refutation {
+    Clash(nrese_reasoner::RejectExplanation),
+    Countermodel,
+    Outside,
 }
 
 impl QlAssessment {
+    pub(crate) fn assessment_memory_stop() -> Self {
+        let mut omissions = Omissions::default();
+        omissions.note(Cause::AssessmentMemory);
+        Self {
+            verdict: Verdict::Undecided,
+            omissions,
+            basis: Default::default(),
+            unresolved: Default::default(),
+            keys: Default::default(),
+            supports: Default::default(),
+            certificate: None,
+            state: None,
+            invalid: None,
+            report: Default::default(),
+        }
+        .with_report()
+    }
+
+    pub(crate) fn maintain(
+        &self,
+        tx: &nrese_engine::Transaction<'_>,
+        stop: &dyn Fn() -> bool,
+    ) -> StoreResult<Option<Self>> {
+        let Some(state) = &self.state else {
+            return Ok(None);
+        };
+        state.advance(self, tx, stop)
+    }
+
+    pub(crate) fn invalid_after(
+        &self,
+        tx: &nrese_engine::Transaction<'_>,
+        stop: &dyn Fn() -> bool,
+    ) -> StoreResult<Option<Option<TermId>>> {
+        if self.state.is_none() {
+            return Ok(None);
+        }
+        let invalid = query::ill_typed_after(tx, self.invalid, stop)
+            .ok_or(StoreError::MaterialisationCancelled)?;
+        // The lexical report names the first bad literal of the final view.
+        // A newly asserted invalid term could change which witness that is.
+        let new_invalid = invalid.is_some()
+            && tx
+                .inserted()
+                .any(|quad| stop() || query::is_ill_typed(quad.object, &|id| tx.decode(id)));
+        check_stop(stop)?;
+        Ok((!new_invalid).then_some(invalid))
+    }
+
+    #[cfg(any(debug_assertions, test))]
+    pub(crate) fn assert_fresh(&self, fresh: &Self) {
+        assert_eq!(self.verdict, fresh.verdict, "QL verdict");
+        assert_eq!(self.omissions, fresh.omissions, "QL causes and gaps");
+        assert_eq!(self.unresolved, fresh.unresolved, "QL imports");
+        assert_eq!(self.basis, fresh.basis, "QL admission evidence");
+        assert_eq!(self.keys, fresh.keys, "QL repair keys");
+        assert_eq!(self.supports, fresh.supports, "QL repair key supports");
+        assert_eq!(self.certificate, fresh.certificate, "QL clash certificate");
+    }
+
     pub(crate) fn status(&self) -> crate::ConsistencyStatus {
         use crate::ConsistencyStatus;
         match self.verdict {
@@ -124,12 +232,36 @@ impl QlAssessment {
         }
     }
 
-    pub(crate) fn causes(&self) -> Vec<&'static str> {
-        self.omissions
+    fn with_report(mut self) -> Self {
+        let causes = self
+            .omissions
             .causes
             .iter()
             .map(|cause| cause.as_str())
-            .collect()
+            .collect();
+        self.report = crate::service::ConsistencyReport::of(self.status(), causes);
+        self
+    }
+
+    pub(crate) fn report(&self) -> &crate::service::ConsistencyReport {
+        &self.report
+    }
+
+    pub(crate) fn named_class(&self, triple: &nrese_rdf::Triple) -> Option<bool> {
+        self.state.as_ref()?.positive(triple)
+    }
+
+    pub(crate) fn refute(
+        &self,
+        at: &Snapshot,
+        triple: &nrese_rdf::Triple,
+        stop: &dyn Fn() -> bool,
+    ) -> StoreResult<Refutation> {
+        self.state
+            .as_ref()
+            .map_or(Ok(Refutation::Outside), |state| {
+                state.refute(at, triple, stop)
+            })
     }
 
     pub(crate) fn mark(
@@ -148,7 +280,7 @@ impl QlAssessment {
                 "consistency",
                 format!(
                     "consistency under OWL 2 QL is undecided ({})",
-                    self.causes().join(", ")
+                    self.report.causes.join(", ")
                 ),
             ),
         }
@@ -170,28 +302,33 @@ impl QlAssessment {
     ) -> Option<nrese_reasoner::RejectExplanation> {
         let proof = self.certificate.as_ref()?;
         let key = proof.keys.first()?;
-        let evidence = proof
-            .statements
-            .iter()
-            .filter_map(|statement| {
-                let [subject, predicate, object] =
-                    statement.triple.map(|id| decode(TermId::from_raw(id)));
-                Some(nrese_reasoner::RejectEvidence {
-                    role: "premise",
-                    subject: subject?.to_string(),
-                    predicate: predicate?.to_string(),
-                    object: object?.to_string(),
-                    origin: "asserted".to_owned(),
-                })
-            })
-            .collect();
         Some(nrese_reasoner::RejectExplanation {
             summary: format!("OWL 2 QL clash: {}", key.denial),
             violated_constraint: key.denial.clone(),
             focus_resource: key.individuals.join(", "),
-            evidence,
+            evidence: explain_statements(proof.statements(), decode),
         })
     }
+}
+
+fn explain_statements(
+    statements: &BTreeSet<Statement>,
+    decode: &dyn Fn(TermId) -> Option<RdfTerm>,
+) -> Vec<nrese_reasoner::RejectEvidence> {
+    statements
+        .iter()
+        .filter_map(|statement| {
+            let [subject, predicate, object] =
+                statement.triple.map(|id| decode(TermId::from_raw(id)));
+            Some(nrese_reasoner::RejectEvidence {
+                role: "premise",
+                subject: subject?.to_string(),
+                predicate: predicate?.to_string(),
+                object: object?.to_string(),
+                origin: "asserted".to_owned(),
+            })
+        })
+        .collect()
 }
 
 fn check_stop(stop: &dyn Fn() -> bool) -> StoreResult<()> {
@@ -210,6 +347,15 @@ pub(crate) fn decide(
     decide_with_evidence(snapshot, binding, stop, &OwlValues)
 }
 
+pub(crate) fn decide_from_witness(
+    snapshot: &Snapshot,
+    binding: Binding<'_>,
+    stop: &dyn Fn() -> bool,
+    invalid: Option<TermId>,
+) -> StoreResult<QlAssessment> {
+    decide_with_witness(snapshot, binding, stop, &OwlValues, invalid)
+}
+
 fn decide_with_evidence(
     snapshot: &Snapshot,
     binding: Binding<'_>,
@@ -218,80 +364,46 @@ fn decide_with_evidence(
 ) -> StoreResult<QlAssessment> {
     check_stop(stop)?;
     let invalid = query::ill_typed(snapshot, stop).ok_or(StoreError::MaterialisationCancelled)?;
-    let ontology = source::read_snapshot(snapshot, binding.budget, &Treatments::default())?;
-    let name = |term| match snapshot.decode(TermId::from_raw(term)) {
+    decide_with_witness(snapshot, binding, stop, evidence, invalid)
+}
+
+fn decide_with_witness(
+    snapshot: &Snapshot,
+    binding: Binding<'_>,
+    stop: &dyn Fn() -> bool,
+    evidence: &dyn Evidence,
+    invalid: Option<TermId>,
+) -> StoreResult<QlAssessment> {
+    check_stop(stop)?;
+    let (ontology, statements) =
+        source::read_premise(snapshot, binding.budget, &Treatments::default(), true)?;
+    let decode = |id| snapshot.decode(id);
+    let name = |term| match decode(TermId::from_raw(term)) {
         Some(RdfTerm::NamedNode(iri)) => iri.into_string(),
         Some(term) => term.to_string(),
         None => unreachable!("the ontology is read in this snapshot's vocabulary"),
     };
     let mut reading = admission::read(&ontology, &name, stop, evidence)?;
-    let clauses = reading
-        .premises
-        .iter()
-        .flat_map(|p| &p.clauses)
-        .collect::<Vec<_>>();
-    let supports = kernel::all_keys(&clauses, stop)?;
-    reading.classify_assertions(&supports, stop)?;
-    let admission::Reading {
-        premises,
-        mut omissions,
-        basis,
-        ..
-    } = reading;
     if let Some(term) = invalid {
-        omissions.value_gap(term.raw(), Cause::InvalidLiteral);
+        reading
+            .omissions
+            .value_gap(term.raw(), Cause::InvalidLiteral);
     }
     if !binding.unresolved.is_empty() {
-        omissions.note(Cause::Unresolved);
+        reading.omissions.note(Cause::Unresolved);
     }
     if binding.custom_rules {
-        omissions.note(Cause::CustomRules);
+        reading.omissions.note(Cause::CustomRules);
     }
-    let certificate = if supports.is_empty() {
-        None
-    } else {
-        let eligible = |p: &&Premise| p.sound && (p.local || binding.unresolved.is_empty());
-        let proof = premises.iter().filter(eligible).collect::<Vec<_>>();
-        let proof_supports = if proof.len() == premises.len() {
-            supports.clone()
-        } else {
-            let clauses = proof.iter().flat_map(|p| &p.clauses).collect::<Vec<_>>();
-            kernel::all_keys(&clauses, stop)?
-        };
-        (!proof_supports.is_empty()).then(|| Certificate {
-            keys: proof_supports.keys().cloned().collect(),
-            supports: proof_supports,
-            statements: proof
-                .iter()
-                .flat_map(|p| p.support.iter().copied())
-                .collect(),
-            value_reads: proof
-                .iter()
-                .flat_map(|p| p.evidence.iter().cloned())
-                .collect(),
-        })
-    };
-    check_stop(stop)?;
-    let verdict = if certificate.is_some() {
-        Verdict::Inconsistent
-    } else if supports.is_empty() && omissions.causes.is_empty() {
-        Verdict::Consistent
-    } else {
-        Verdict::Undecided
-    };
-    Ok(QlAssessment {
-        verdict,
-        basis: if verdict == Verdict::Consistent {
-            basis
-        } else {
-            BTreeSet::new()
-        },
-        omissions,
-        unresolved: binding.unresolved.clone(),
-        keys: supports.keys().cloned().collect(),
-        supports,
-        certificate,
-    })
+    let guard = maintenance::Guard::new(
+        &ontology,
+        &statements,
+        std::mem::take(&mut reading.unstable),
+        &decode,
+    );
+    let (state, keys, certificate) =
+        maintenance::State::compile(guard, reading, binding.unresolved, stop)?;
+    state.assessment(keys, certificate, invalid, binding.unresolved.clone(), stop)
 }
 
 #[cfg(test)]

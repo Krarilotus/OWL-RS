@@ -353,8 +353,7 @@ impl MutationPipeline {
                 })?;
             let ql = ql_basis.as_ref().and_then(|basis| basis.ql.as_deref());
             if let Some(ql) = ql {
-                materialisation.consistency =
-                    crate::service::ConsistencyReport::of(ql.status(), ql.causes());
+                materialisation.consistency = ql.report().clone();
             }
             let ql_refusal = ql.and_then(|candidate| {
                 let base = ReadBasis::of(tx.base()).and_then(|basis| basis.ql.as_deref());
@@ -465,7 +464,7 @@ impl MutationPipeline {
                         ) => "the certification of a surviving OWL 2 QL repair key changed"
                             .to_owned(),
                         (Some(RejectKind::Undecided(_)), _, _) => {
-                            let causes = ql.map_or_else(Vec::new, |ql| ql.causes());
+                            let causes = ql.map_or_else(Vec::new, |ql| ql.report().causes.clone());
                             format!(
                                 "consistency under OWL 2 QL is undecided ({})",
                                 causes.join(", ")

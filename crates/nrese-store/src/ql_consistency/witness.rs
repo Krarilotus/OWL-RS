@@ -16,6 +16,7 @@ pub(crate) enum ValueRead {
     Identity(Term, Term),
 }
 
+#[derive(Debug)]
 pub(super) struct Premise {
     pub clauses: Vec<Clause>,
     pub support: BTreeSet<Statement>,
@@ -104,6 +105,18 @@ impl DataAssertion {
     pub(super) fn opaque(&self) -> bool {
         self.datatype.is_none()
     }
+
+    pub(super) fn is_exact(&self) -> bool {
+        self.value.is_some()
+    }
+
+    pub(super) fn into_clause(self) -> Clause {
+        Clause::DataAssertion(
+            self.property,
+            self.source,
+            self.value.expect("an exact value"),
+        )
+    }
 }
 
 /// A check asks for either read separately. An unavailable answer to one does not
@@ -177,57 +190,81 @@ impl Reads {
     }
 }
 
-pub(super) fn data(
-    reading: &mut Reading,
-    facts: Vec<DataAssertion>,
-    name: &dyn Fn(Term) -> String,
-    stop: &dyn Fn() -> bool,
-    evidence: &dyn Evidence,
-) -> crate::StoreResult<()> {
-    if facts.is_empty() {
-        return Ok(());
-    }
-    let schema = reading
-        .premises
-        .iter()
-        .flat_map(|premise| &premise.clauses)
-        .collect::<Vec<_>>();
-    let compiled = Compiled::new(&schema, stop)?;
-    let mut datatypes: BTreeMap<String, BTreeSet<QlDatatype>> = BTreeMap::new();
-    for clause in schema {
-        if let Clause::IncludeClass(left, right) | Clause::DisjointClass(left, right) = clause {
-            for concept in [left, right] {
-                if let Concept::DataExists(property, range) = concept {
-                    datatypes
-                        .entry(property.clone())
-                        .or_default()
-                        .extend(range.iter().copied());
+/// The value operations read the admitted schema before helper axioms are built.
+pub(super) struct DataChecks {
+    supers: BTreeMap<String, BTreeSet<String>>,
+    ranges: BTreeMap<String, BTreeSet<Vec<QlDatatype>>>,
+    disjoint: BTreeSet<(String, String)>,
+    datatypes: BTreeMap<String, BTreeSet<QlDatatype>>,
+}
+
+impl DataChecks {
+    pub(super) fn new(premises: &[Premise], stop: &dyn Fn() -> bool) -> crate::StoreResult<Self> {
+        let schema = premises
+            .iter()
+            .flat_map(|premise| &premise.clauses)
+            .collect::<Vec<_>>();
+        let Compiled { upd, rng, disd, .. } = Compiled::new(&schema, stop)?;
+        let mut datatypes = BTreeMap::<String, BTreeSet<QlDatatype>>::new();
+        for clause in schema {
+            if let Clause::IncludeClass(left, right) | Clause::DisjointClass(left, right) = clause {
+                for concept in [left, right] {
+                    if let Concept::DataExists(property, range) = concept {
+                        datatypes
+                            .entry(property.clone())
+                            .or_default()
+                            .extend(range.iter().copied());
+                    }
                 }
             }
         }
+        Ok(Self {
+            supers: upd,
+            ranges: rng,
+            disjoint: disd,
+            datatypes,
+        })
     }
-    let mut sources = BTreeMap::<String, Vec<DataAssertion>>::new();
-    for assertion in facts {
-        sources
-            .entry(assertion.source.clone())
-            .or_default()
-            .push(assertion);
+
+    pub(super) fn read(
+        &self,
+        reading: &mut Reading,
+        facts: Vec<DataAssertion>,
+        name: &dyn Fn(Term) -> String,
+        stop: &dyn Fn() -> bool,
+        evidence: &dyn Evidence,
+    ) -> crate::StoreResult<()> {
+        let mut sources = BTreeMap::<String, Vec<DataAssertion>>::new();
+        for assertion in facts {
+            sources
+                .entry(assertion.source.clone())
+                .or_default()
+                .push(assertion);
+        }
+        for (source, facts) in sources {
+            super::check_stop(stop)?;
+            self.at_source(reading, &source, facts, evidence, name);
+        }
+        Ok(())
     }
-    for (source, facts) in sources {
-        super::check_stop(stop)?;
-        data_at_source(
-            reading, &source, facts, &compiled, &datatypes, evidence, name,
-        );
+
+    pub(super) fn at_source(
+        &self,
+        reading: &mut Reading,
+        source: &str,
+        facts: Vec<DataAssertion>,
+        evidence: &dyn Evidence,
+        name: &dyn Fn(Term) -> String,
+    ) {
+        data_at_source(reading, source, facts, self, evidence, name);
     }
-    Ok(())
 }
 
 fn data_at_source(
     reading: &mut Reading,
     source: &str,
     facts: Vec<DataAssertion>,
-    compiled: &Compiled,
-    datatypes: &BTreeMap<String, BTreeSet<QlDatatype>>,
+    checks: &DataChecks,
     evidence: &dyn Evidence,
     name: &dyn Fn(Term) -> String,
 ) {
@@ -236,8 +273,8 @@ fn data_at_source(
     let supers = facts
         .iter()
         .map(|fact| {
-            compiled
-                .upd
+            checks
+                .supers
                 .get(&fact.property)
                 .cloned()
                 .unwrap_or_else(|| BTreeSet::from([fact.property.clone()]))
@@ -246,13 +283,13 @@ fn data_at_source(
     for (fact, properties) in facts.iter().zip(&supers) {
         let read = reads.entry(fact.term).or_default();
         for property in properties {
-            for range in compiled.rng.get(property).into_iter().flatten() {
+            for range in checks.ranges.get(property).into_iter().flatten() {
                 // Each conjunct must hold, and a known false conjunct suffices.
                 for &datatype in range {
                     read.member(evidence.member(fact, datatype), datatype, true);
                 }
             }
-            for &datatype in datatypes.get(property).into_iter().flatten() {
+            for &datatype in checks.datatypes.get(property).into_iter().flatten() {
                 read.member(evidence.member(fact, datatype), datatype, false);
             }
         }
@@ -263,7 +300,7 @@ fn data_at_source(
                 || !supers[index].iter().any(|a| {
                     supers[right_index]
                         .iter()
-                        .any(|b| compiled.disd.contains(&(a.clone(), b.clone())))
+                        .any(|b| checks.disjoint.contains(&(a.clone(), b.clone())))
                 })
             {
                 continue;

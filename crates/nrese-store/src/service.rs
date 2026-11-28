@@ -9,7 +9,7 @@ use crate::backup::{DatasetBackupArtifact, DatasetBackupFormat, DatasetExport, e
 use crate::bulk_load::{BulkLoadReport, BulkLoadRequest, bulk_load};
 use crate::config::{StoreConfig, StoreMode};
 use crate::dl::query::{Revision, answer, certify_closure, plan_status};
-use crate::error::StoreResult;
+use crate::error::{StoreError, StoreResult};
 use crate::graph_store::{
     GraphReadRequest, GraphReadResult, GraphTarget, GraphWriteReport, GraphWriteRequest,
 };
@@ -185,9 +185,8 @@ pub(crate) struct Certificate {
     /// The `owl2-dl` mode's route, and whether user rules run with it ([`crate::dl::Dl`]).
     pub(crate) dl: bool,
     pub(crate) user_rules: bool,
-    /// Its version's ill-typed literal ([`Self::ill_typed`]): unset until a need finds it, never
-    /// at the open; a cell of its own, or one found for the same statements.
-    pub(crate) ill_typed: std::sync::Mutex<IllTyped>,
+    /// The DL route's lexical witness, unset until that route needs it.
+    ill_typed: Option<std::sync::Mutex<IllTyped>>,
 }
 
 /// Evidence owned by the published version. The engine attaches it with the stacks, including
@@ -437,12 +436,12 @@ impl Certificate {
     /// The ill-typed literal `data`, this certificate's version, holds: found once, on the first
     /// need of a published snapshot, by one scan (`dl::query::ill_typed`; concurrent needs wait)
     /// that `stop` may end, `None` then, kept unset, so the need fails closed. A pending state
-    /// reads the cell as it is. `Some(None)` outside `owl2-dl` and `owl2-ql`.
+    /// reads the cell as it is. `Some(None)` outside `owl2-dl`.
     pub(crate) fn ill_typed(&self, data: &Snapshot, stop: &dyn Fn() -> bool) -> IllTyped {
-        if !crate::dl::query::keeps_ill_typed(self.dl, &self.state.ruleset) {
+        let Some(cell) = &self.ill_typed else {
             return Some(None);
-        }
-        let mut cell = self.ill_typed.lock().unwrap_or_else(|p| p.into_inner());
+        };
+        let mut cell = cell.lock().unwrap_or_else(|p| p.into_inner());
         if cell.is_none() && data.shared_state().is_some() {
             *cell = crate::dl::query::ill_typed(data, stop);
         }
@@ -699,7 +698,24 @@ impl StoreService {
                     &state.ruleset,
                     &service.operation_memory(),
                     &|| memory.exceeded(),
-                )?;
+                    None,
+                );
+                let ql = match ql {
+                    Err(error)
+                        if error.memory_refusal().is_some()
+                            || matches!(
+                                error,
+                                StoreError::MaterialisationCancelled
+                                    | StoreError::ProcessMemoryLimit { .. }
+                                    | StoreError::MemoryUnreadable { .. }
+                            ) =>
+                    {
+                        Some(std::sync::Arc::new(
+                            crate::ql_consistency::QlAssessment::assessment_memory_stop(),
+                        ))
+                    }
+                    result => result?,
+                };
                 service.certify(&tx, state, Literal::Unknown, generation, ql);
             }
             None => tx.install(None, Some(service.read_basis(None, generation, None, None))),
@@ -783,8 +799,42 @@ impl StoreService {
         let Some(base) = Certificate::of(tx.base()).filter(|base| base.uses_owl2_ql()) else {
             return Ok(None);
         };
-        let snapshot = tx.pending_snapshot_within(budget)?;
-        let ql = self.ql_assessment(&snapshot, &base.state.ruleset, budget, stop)?;
+        let previous = ReadBasis::of(tx.base()).and_then(|basis| basis.ql.as_deref());
+        let started = std::time::Instant::now();
+        let local = match previous {
+            Some(assessment) => assessment.maintain(tx, stop)?,
+            None => None,
+        };
+        let ql = if let Some(local) = local {
+            tracing::debug!(
+                revision = tx.base().revision() + 1,
+                asserted = tx.len_in(ReadModel::Asserted),
+                assessment_us = started.elapsed().as_micros() as u64,
+                charged_bytes = budget.peak(),
+                completed = true,
+                local = true,
+                "OWL 2 QL consistency assessed"
+            );
+            Some(std::sync::Arc::new(local))
+        } else {
+            let invalid = match previous {
+                Some(assessment) => assessment.invalid_after(tx, stop)?,
+                None => None,
+            };
+            let snapshot = tx.pending_snapshot_within(budget)?;
+            self.ql_assessment(&snapshot, &base.state.ruleset, budget, stop, invalid)?
+        };
+        #[cfg(any(debug_assertions, test))]
+        if let Some(ql) = &ql {
+            let reference = self.ql_assessment(
+                &tx.pending_snapshot(),
+                &base.state.ruleset,
+                &nrese_exec::Budget::unlimited(),
+                stop,
+                None,
+            )?;
+            ql.assert_fresh(reference.as_deref().expect("the same QL candidate"));
+        }
         Ok(self.successor(tx, literal_equality, None, None, ql))
     }
 
@@ -814,18 +864,16 @@ impl StoreService {
             *next.dl_status.lock().unwrap_or_else(|p| p.into_inner()) = dl_status;
             return Some(next);
         };
-        let cell = *base.ill_typed.lock().unwrap_or_else(|p| p.into_inner());
-        let ill_typed =
-            if ql.is_none() && crate::dl::query::keeps_ill_typed(base.dl, &base.state.ruleset) {
-                witness.unwrap_or_else(|| {
-                    let memory = self.memory_stop();
-                    cell.and_then(|cell| {
-                        crate::dl::query::ill_typed_after(tx, cell, &|| memory.exceeded())
-                    })
+        let ill_typed = base.ill_typed.as_ref().map(|cell| {
+            let next = witness.unwrap_or_else(|| {
+                let memory = self.memory_stop();
+                let cell = *cell.lock().unwrap_or_else(|p| p.into_inner());
+                cell.and_then(|cell| {
+                    crate::dl::query::ill_typed_after(tx, cell, &|| memory.exceeded())
                 })
-            } else {
-                cell
-            };
+            });
+            std::sync::Mutex::new(next)
+        });
         let certificate = Certificate {
             state: base.state.clone(),
             ql: base
@@ -835,7 +883,7 @@ impl StoreService {
             equality_closed: base.equality_closed,
             dl: base.dl,
             user_rules: base.user_rules,
-            ill_typed: std::sync::Mutex::new(ill_typed),
+            ill_typed,
             exact: true,
             vouched: base.vouched,
             checked: base.checked,
@@ -870,7 +918,7 @@ impl StoreService {
             equality_closed: false,
             dl: base.dl,
             user_rules: base.user_rules,
-            ill_typed: Default::default(),
+            ill_typed: base.dl.then(Default::default),
             exact: false,
             vouched: false,
             checked: false,
@@ -916,13 +964,13 @@ impl StoreService {
     }
 
     /// The QL verdict of one asserted view and its own import resolution.
-    /// The basis builder assesses publications. Entailment assesses a private opposite.
     pub(crate) fn ql_assessment(
         &self,
         snapshot: &Snapshot,
         ruleset: &str,
         budget: &nrese_exec::Budget,
         stop: &dyn Fn() -> bool,
+        invalid: Option<Option<nrese_engine::TermId>>,
     ) -> StoreResult<Option<std::sync::Arc<crate::ql_consistency::QlAssessment>>> {
         let (base, custom_rules) = ruleset
             .split_once("+custom:")
@@ -937,13 +985,17 @@ impl StoreService {
             unresolved: &unresolved,
             custom_rules,
         };
-        let assessment = crate::ql_consistency::decide(snapshot, binding, stop);
+        let assessment = match invalid {
+            Some(term) => crate::ql_consistency::decide_from_witness(snapshot, binding, stop, term),
+            None => crate::ql_consistency::decide(snapshot, binding, stop),
+        };
         tracing::debug!(
             revision = snapshot.revision(),
             asserted = snapshot.len_in(ReadModel::Asserted),
             assessment_us = started.elapsed().as_micros() as u64,
             charged_bytes = budget.peak(),
             completed = assessment.is_ok(),
+            local = false,
             "OWL 2 QL consistency assessed"
         );
         assessment.map(|assessment| Some(std::sync::Arc::new(assessment)))
@@ -973,7 +1025,7 @@ impl StoreService {
             vouched: !self.config.replica
                 && generation.vouches_for(&state, self.config.hide_unnamed_classes),
             state,
-            ill_typed: Default::default(),
+            ill_typed: self.dl.active().then(Default::default),
             exact: true,
             checked: facts.checked,
             rebuilt_here: facts.rebuilt_here,
@@ -3539,7 +3591,7 @@ impl StoreService {
         let undecided = (violations > 0 && self.dl.active())
             .then(|| self.dl.undecided(base, &self.config.dl.treatments))
             .flatten();
-        let ql = self.ql_assessment(base, &rules.name(), &self.operation_memory(), &stop)?;
+        let ql = self.ql_assessment(base, &rules.name(), &self.operation_memory(), &stop, None)?;
         // The last word under the writer slot: a caller whose claim ended meanwhile (a
         // retired pipeline, a cancelled request) changes nothing.
         if stop() {
@@ -3591,16 +3643,13 @@ impl StoreService {
         let generation = self.supports.generation();
         let certificate = self.certificate(state.clone(), facts, &generation);
         let record = self.read_basis(Some(certificate), generation, ql, None);
-        let ql = record.ql.is_some();
         let finished = rematerialisation.finish_held(closure.inferred, reading, Some(record))?;
         let summary = finished.summary();
-        let consistency = if ql {
-            let published = self.engine.snapshot();
-            self.assess(Revision::Committed(&published), Evidence::Publication(None))
-                .consistency_report()
-        } else {
-            ConsistencyReport::default()
-        };
+        let published = self.engine.snapshot();
+        let consistency = self
+            .assess(Revision::Committed(&published), Evidence::Publication(None))
+            .consistency_report();
+        drop(published);
         nrese_exec::heap::phase("store: done");
         nrese_engine::memory::release_all();
         #[cfg(test)]

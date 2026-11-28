@@ -961,7 +961,15 @@ fn a_redeclaring_commit_in_quarantine_checks_inverse_property_clashes() {
 fn a_harmless_declaration_does_not_reject_old_clashes() {
     use std::fmt::Write as _;
 
-    let store = store(QlRewritingMode::Auto);
+    // The full read of the 5,000-clash schema write peaked at 395,752 bytes.
+    // Give that scratch allocation room under the shared cap.
+    let store = Arc::new(
+        StoreService::new(StoreConfig {
+            total_query_memory_bytes: 416 << 10,
+            ..crate::support::in_memory_store_config()
+        })
+        .unwrap(),
+    );
     let mode = ReasoningMode::Owl2Ql;
     let writer = pipeline(&store, mode);
     let mut data = format!("{PREFIXES}:p a owl:IrreflexiveProperty .\n");
@@ -986,11 +994,8 @@ fn a_harmless_declaration_does_not_reject_old_clashes() {
     );
 }
 
-/// Spec (`entailment` module docs: a negative statement is decided by refutation, its opposite
-/// added and a violated consistency rule refuting it): with `:Item` disjoint from
-/// `owl:AnnotationProperty` and `:other` an `:Item`, the data entail
-/// `:other a [ owl:complementOf owl:AnnotationProperty ]` under `owl2-ql` as under `owl2-rl`:
-/// the opposite, a declaration of `:other`, clashes (`cax-dw`).
+/// A reserved declaration changes the QL reading and needs a schema assessment. RL
+/// still refutes it by treating the declaration as a class assertion in its rule closure.
 #[test]
 fn a_refutation_through_a_declaration_is_judged() {
     let conclusion = complement_assertion("http://www.w3.org/2002/07/owl#AnnotationProperty");
@@ -1002,14 +1007,17 @@ fn a_refutation_through_a_declaration_is_judged() {
             ":Item owl:disjointWith owl:AnnotationProperty . :other a :Item .",
         );
         let answer = store.entails(program(mode), &conclusion);
-        if !matches!(answer, Ok(nrese_store::Entailment::Entailed)) {
+        if !match mode {
+            ReasoningMode::Owl2Ql => matches!(answer, Err(nrese_store::StoreError::Undecided(_))),
+            _ => matches!(answer, Ok(nrese_store::Entailment::Entailed)),
+        } {
             wrong.push(format!("{mode:?}: {answer:?}"));
         }
     }
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
-/// The QL verdict on the opposite carries its cause into the entailment answer.
+/// An undecided QL basis determines the answer, including its omission cause.
 #[test]
 fn a_complement_with_an_undecided_opposite_gives_its_cause() {
     let mode = ReasoningMode::Owl2Ql;
@@ -1022,9 +1030,130 @@ fn a_complement_with_an_undecided_opposite_gives_its_cause() {
     let answer = store.entails(program(mode), &conclusion);
     assert!(
         matches!(&answer, Err(nrese_store::StoreError::Undecided(why))
-            if why.contains("opposite") && why.contains("omitted-positive")),
+            if why.contains("premise") && why.contains("omitted-positive")),
         "{answer:?}"
     );
+}
+
+/// Direct Semantics Tables 4 and 5 give the inherited type, disallow its
+/// disjoint class, and make Thing hold of a name absent from all assertions.
+#[test]
+fn ql_class_entailment_uses_the_published_type() {
+    use nrese_rdf::{NamedNode, Triple, vocab::rdf};
+    use nrese_store::Entailment::{Entailed, NotEntailed};
+    let mode = ReasoningMode::Owl2Ql;
+    let (store, _) = rebuilt(
+        mode,
+        QlRewritingMode::Auto,
+        ":D rdfs:subClassOf :A . :A owl:disjointWith :B . :other a :D .",
+    );
+    let class = |individual, concept| {
+        Triple::new(
+            NamedNode::new_unchecked(individual),
+            rdf::TYPE.into_owned(),
+            NamedNode::new_unchecked(concept),
+        )
+    };
+    for (question, expected) in [
+        (
+            vec![class("http://example.com/other", "http://example.com/A")],
+            Entailed,
+        ),
+        (
+            vec![class("http://example.com/other", "http://example.com/B")],
+            NotEntailed,
+        ),
+        (
+            vec![class(
+                "http://example.com/new",
+                "http://www.w3.org/2002/07/owl#Thing",
+            )],
+            Entailed,
+        ),
+        (
+            complement_assertion("http://example.com/B").to_vec(),
+            Entailed,
+        ),
+        (
+            complement_assertion("http://example.com/A").to_vec(),
+            NotEntailed,
+        ),
+    ] {
+        assert_eq!(
+            store.entails(program(mode), &question).unwrap(),
+            expected,
+            "{question:?}"
+        );
+    }
+}
+
+/// A replica has no local QL assessment with which to refute a complement.
+#[test]
+fn ql_complement_refuses_on_a_replica() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = StoreConfig::on_disk(dir.path());
+    config.process_memory_bytes = nrese_store::ProcessMemory::Bytes(0);
+    let mode = ReasoningMode::Owl2Ql;
+    {
+        let primary = StoreService::new(config.clone()).unwrap();
+        crate::support::load_past_the_pipeline(
+            &primary,
+            &format!("{PREFIXES} :Item a owl:Class . :other a owl:NamedIndividual ."),
+        );
+        primary.rematerialise(program(mode)).unwrap();
+    }
+    config.replica = true;
+    let replica = StoreService::new(config).unwrap();
+    let answer = replica.entails(
+        program(mode),
+        &complement_assertion("http://example.com/Item"),
+    );
+    assert!(
+        matches!(
+            answer,
+            Err(nrese_store::StoreError::Configuration(_) | nrese_store::StoreError::Undecided(_))
+        ),
+        "{answer:?}"
+    );
+}
+
+/// Reopening a QL store under memory pressure exposes an undecided basis and its cause.
+#[test]
+fn ql_open_with_an_assessment_memory_stop() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = StoreConfig::on_disk(dir.path());
+    config.process_memory_bytes = nrese_store::ProcessMemory::Bytes(0);
+    {
+        let primary = StoreService::new(config.clone()).unwrap();
+        crate::support::load_past_the_pipeline(&primary, &format!("{PREFIXES} :other a :Item ."));
+        primary
+            .rematerialise(program(ReasoningMode::Owl2Ql))
+            .unwrap();
+    }
+    let reopened = StoreService::with_runtime(config, Arc::new(nrese_store::Runtime::new(1, 0)))
+        .expect("a QL assessment memory stop leaves the store open");
+    let publication = reopened.publication_report();
+    let report = publication.claim.ql_report().expect("a QL report");
+    assert_eq!(report.verdict, "undecided");
+    assert_eq!(report.causes, ["assessment-memory"]);
+}
+
+/// A rebuild of an RL store with a rule clash reports the published consistency verdict.
+#[test]
+fn rl_rebuild_reports_its_consistency_verdict() {
+    let store = store(QlRewritingMode::Auto);
+    crate::support::load_past_the_pipeline(
+        &store,
+        &format!("{PREFIXES} :A owl:disjointWith :B . :other a :A , :B ."),
+    );
+    let report = store.rematerialise(program(ReasoningMode::Owl2Rl)).unwrap();
+    assert_eq!(
+        store.publication_report().claim.consistency(),
+        ConsistencyStatus::Inconsistent {
+            violations: report.violations
+        },
+    );
+    assert_eq!(report.consistency.verdict, "inconsistent");
 }
 
 fn complement_assertion(class: &str) -> [nrese_rdf::Triple; 2] {
