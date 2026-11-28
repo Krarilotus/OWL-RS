@@ -66,7 +66,7 @@ pub enum StoreError {
     /// A recomputation published its inferred statements, then couldn't record them (the
     /// reasoning state file): the store holds the new inferences, unrecorded.
     #[error("the inferences were recomputed and published, but not recorded: {0}")]
-    InferencesNotRecorded(Box<StoreError>),
+    InferencesNotRecorded(Box<InferencesNotRecorded>),
     /// A long operation stopped because the process reached its memory limit
     /// ([`crate::StoreConfig::process_memory_bytes`]); nothing of it was applied.
     #[error(
@@ -88,11 +88,16 @@ pub enum StoreError {
     #[error("the load was cancelled; nothing of it was committed")]
     LoadCancelled,
     #[error(
+        "the enforcing SHACL gate cannot check a bulk load. Load with gates.undecided = mark (NRESE_GATES_UNDECIDED=mark) to publish it as not validated."
+    )]
+    ShaclImportRefused,
+    #[error(
         "the load completed at published revision {revision}. Its quarantine record couldn't be kept: {reason}.{} Don't send it again.",
         .reason.published_note()
     )]
     LoadPublished {
         revision: u64,
+        receipt: crate::Receipt,
         #[source]
         reason: crate::quarantine::QuarantineCommitError,
     },
@@ -183,7 +188,28 @@ impl From<nrese_engine::SearchRefused> for StoreError {
     }
 }
 
+#[derive(Debug, Error)]
+#[error("{source}")]
+pub struct InferencesNotRecorded {
+    #[source]
+    pub(crate) source: StoreError,
+    pub(crate) effect: crate::WriteEffect,
+}
+
 impl StoreError {
+    /// The operation's effect when it failed after publication.
+    pub fn write_effect(&self) -> crate::WriteEffect {
+        match self {
+            Self::LoadPublished {
+                revision, receipt, ..
+            } => crate::WriteEffect::Published {
+                revision: *revision,
+                receipt: *receipt,
+            },
+            Self::InferencesNotRecorded(error) => error.effect,
+            _ => crate::WriteEffect::NothingPublished,
+        }
+    }
     /// This error with a memory refusal's bytes held and asked for left out (for a reader
     /// of some graphs: a scan of graphs it may not read can size them); any other as it is.
     pub(crate) fn without_amounts(self) -> Self {
@@ -294,6 +320,7 @@ impl StoreError {
             | Self::InvalidGraphIri(_)
             | Self::RdfParse(RdfParseError::Syntax(_))
             | Self::ShaclShapes(_)
+            | Self::ShaclImportRefused
             | Self::Forbidden(_)
             | Self::Quarantine(_)
             | Self::FileParse { source: RdfParseError::Syntax(_), .. } => true,

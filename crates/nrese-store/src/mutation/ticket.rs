@@ -5,6 +5,7 @@ use nrese_engine::{CommitSummary, EngineError, Transaction};
 use nrese_sparql::CancellationToken;
 
 use super::{MutationCommitReport, MutationError};
+use crate::{Receipt, WriteEffect};
 
 type RightsHeld<'a> = std::sync::RwLockReadGuard<'a, Arc<crate::access::AccessState>>;
 
@@ -30,6 +31,8 @@ struct Record {
     state: AtomicU8,
     report: OnceLock<MutationCommitReport>,
     revision: AtomicU64,
+    effect: OnceLock<WriteEffect>,
+    preflight: std::sync::Mutex<WriteEffect>,
 }
 
 /// Records the race between a cancellation, a known error and the claim to commit,
@@ -162,6 +165,35 @@ impl MutationTicket {
             .cloned()
             .map(|report| report.committed(revision))
     }
+
+    pub fn write_effect(&self) -> WriteEffect {
+        if self.state() == MutationState::Published {
+            self.record.effect.get().copied().unwrap_or_default()
+        } else {
+            WriteEffect::NothingPublished
+        }
+    }
+
+    pub(crate) fn preflight(&self, effect: WriteEffect) {
+        if effect != WriteEffect::NothingPublished {
+            *self
+                .record
+                .preflight
+                .lock()
+                .unwrap_or_else(|p| p.into_inner()) = effect;
+        }
+    }
+
+    pub fn effect_on_failure(&self) -> WriteEffect {
+        match self.write_effect() {
+            WriteEffect::NothingPublished => *self
+                .record
+                .preflight
+                .lock()
+                .unwrap_or_else(|p| p.into_inner()),
+            effect => effect,
+        }
+    }
 }
 
 /// The caller holds the commit claim. Prepare the report before entering the engine so
@@ -170,11 +202,16 @@ pub(super) fn publishing<'e>(
     ticket: &MutationTicket,
     report: MutationCommitReport,
     mut tx: Transaction<'e>,
+    receipt: Receipt,
     commit: impl FnOnce(Transaction<'e>) -> Result<CommitSummary, EngineError>,
 ) -> Result<(CommitSummary, MutationCommitReport), EngineError> {
     let report = ticket.record.report.get_or_init(|| report);
     let record = Arc::clone(&ticket.record);
+    let before = tx.base().revision();
     tx.note_publication(Box::new(move |revision| {
+        let _ = record
+            .effect
+            .set(WriteEffect::commit(before, revision, receipt));
         record.revision.store(revision, Ordering::Relaxed);
         record.state.store(PUBLISHED, Ordering::Release);
     }));

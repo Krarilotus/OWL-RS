@@ -216,7 +216,19 @@ impl Engine {
         frames: &[u8],
         expected: &LogExpectation,
         stop: &nrese_exec::stop::StopSource,
+        certificate: impl FnMut() -> Option<super::Certificate>,
+    ) -> EngineResult<Applied> {
+        self.apply_log_reporting(frames, expected, stop, certificate, |_| {})
+    }
+
+    /// Reports each installation under the writer slot, before attempting the next record.
+    pub fn apply_log_reporting(
+        &self,
+        frames: &[u8],
+        expected: &LogExpectation,
+        stop: &nrese_exec::stop::StopSource,
         mut certificate: impl FnMut() -> Option<super::Certificate>,
+        mut published_revision: impl FnMut(u64) + Send + Sync,
     ) -> EngineResult<Applied> {
         let _slot = super::admit(&self.inner.writer, "writer")?;
         let shared = &self.inner.shared;
@@ -253,7 +265,7 @@ impl Engine {
             }
             // Within u64: `checked_batch` refused any range that isn't.
             published = published.max(record.dictionary_start + record.keys.len() as u64);
-            self.apply_record(record, published, certificate())?;
+            self.apply_record(record, published, certificate(), &mut published_revision)?;
             applied.revision = record.revision;
         }
         Ok(applied)
@@ -359,6 +371,7 @@ impl Engine {
         record: &CommitRecord,
         dictionary_len: u64,
         certificate: Option<super::Certificate>,
+        published: impl FnOnce(u64) + Send + Sync,
     ) -> EngineResult<()> {
         let shared = &self.inner.shared;
         // Equality classes are found again where `sameAs` statements changed. The record is
@@ -388,7 +401,7 @@ impl Engine {
                 certificate,
                 None,
                 None,
-                None,
+                Some(Box::new(published)),
             )
             .map(|_| ())
     }

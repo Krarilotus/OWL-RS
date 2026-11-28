@@ -84,4 +84,6 @@ pub enum UndecidedCause {
     ReadsDifferently,
     /// No consistency check runs under OWL 2 QL.
     NoDecider,
+    /// The enforcing SHACL gate could not check this write.
+    Shacl(crate::ShaclCause),
 }

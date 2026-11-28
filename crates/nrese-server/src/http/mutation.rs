@@ -4,6 +4,7 @@
 //! [`MutationTicket`] and maps [`MutationError`] to HTTP. It contains no write semantics:
 //! a timeout is only reported if the ticket guarantees the mutation was not committed.
 
+use axum::http::{HeaderMap, HeaderValue};
 use std::time::Duration;
 
 use nrese_store::{
@@ -20,14 +21,19 @@ pub async fn run(
     access: &crate::access::AccessView,
     timeout: Duration,
     timeout_message: &'static str,
-) -> Result<MutationCommitReport, ApiError> {
+) -> Result<(MutationCommitReport, HeaderMap), ApiError> {
     state.ensure_serving()?;
     let pipeline = state.pipeline();
     let policy = state.policy();
     let requester = access.requester();
+    let gate = pipeline.store().config().shacl_gate;
+    let reads_shapes = requester
+        .read
+        .access()
+        .is_none_or(|read| read.allows(&pipeline.store().config().shapes_graph));
     let ticket = MutationTicket::checking(access.rights.clone());
-    super::effect::run(
-        ticket,
+    let report = super::effect::run(
+        ticket.clone(),
         timeout,
         timeout_message,
         super::effect::LostCancel::AwaitEnd,
@@ -38,7 +44,37 @@ pub async fn run(
                 .map_err(|error| map_error(&policy, error, timeout_message))
         },
     )
-    .await
+    .await?;
+    Ok((
+        report,
+        shacl_headers(gate, reads_shapes, ticket.write_effect()),
+    ))
+}
+
+pub(super) fn shacl_headers(
+    gate: nrese_store::ShaclGate,
+    reads_shapes: bool,
+    effect: nrese_store::WriteEffect,
+) -> HeaderMap {
+    let mut headers = HeaderMap::new();
+    let value = if gate == nrese_store::ShaclGate::Off {
+        None
+    } else if !reads_shapes {
+        Some(HeaderValue::from_static("not-shown"))
+    } else if let nrese_store::WriteEffect::Published { receipt, .. } = effect
+        && let nrese_store::ReceiptKind::Marked(cause) = receipt.kind()
+    {
+        Some(
+            HeaderValue::from_str(&format!("unchecked; cause={}", cause.as_str()))
+                .expect("static SHACL cause"),
+        )
+    } else {
+        None
+    };
+    if let Some(value) = value {
+        headers.insert("nrese-shacl", value);
+    }
+    headers
 }
 
 /// The HTTP status of a failed mutation, including conflicts with the repository's state.

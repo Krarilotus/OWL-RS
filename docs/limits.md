@@ -570,10 +570,14 @@ leave something out.
   their inferences without checking them against the shapes, and
   later commits are checked only for what they introduce. Validate with `GET /dataset/shacl`
   after one.
-- With no shapes stored, a gate set to `enforce` accepts every write. An upload of shapes that
+- With no shapes stored, `enforce` with the default `gates.undecided = mark` can publish a write
+  unchecked. With `refuse`, the gate refuses a write it cannot check. Imports have no check yet.
+  To permit an unchecked import, use `gates.undecided = mark` (`NRESE_GATES_UNDECIDED=mark`).
+  An upload of shapes that
   fails (one that runs past its timeout, say) stores none. The repository's info says which
   shapes are in force (`GET /dataset/info`, `shacl`: their number and `vacuous`), and the log
   warns at the start while a gate that is on checks nothing.
+- The SHACL response projection covers the response. Validation time and budget stops can vary.
 - The info reports the count for its dataset revision and the revision that last changed
   the asserted shapes graph. A bulk load or replica batch can publish new shapes before
   their count is ready. The info then gives `null` for `shapes` and `vacuous`, with the

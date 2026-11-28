@@ -129,7 +129,7 @@ impl<'e> Transaction<'e> {
 
     /// The reading the commit installs: the one given, or the installed version's (the base's,
     /// or one [`Self::install`] installed since: under the slot nothing else does).
-    fn reading(&self) -> Option<TermId> {
+    pub fn reading(&self) -> Option<TermId> {
         let installed = || self.engine.shared.versions.load().reading;
         self.reading.unwrap_or_else(installed)
     }

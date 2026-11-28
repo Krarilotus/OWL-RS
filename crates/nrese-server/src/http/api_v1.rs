@@ -5,9 +5,10 @@
 
 use axum::Json;
 use axum::body::Bytes;
-use axum::extract::{Path, State};
+use axum::extract::{FromRequest, Path, Request, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
+use nrese_store::WriteEffect;
 use nrese_store::jobs::JobFailure;
 use serde::Serialize;
 
@@ -392,15 +393,15 @@ pub async fn session_commit(
     authenticated: crate::auth::Authenticated,
     Repository(state): Repository,
     Path((_, session)): Path<(String, String)>,
-) -> Result<StatusCode, ApiError> {
+) -> Result<(StatusCode, HeaderMap), ApiError> {
     let access = guard::update_access(&state, &authenticated).await?;
     let request = state
         .store()
         .sessions()
         .take(&session, access.origin.as_deref())
         .ok_or_else(|| no_session(&session))?;
-    super::rdf4j::commit(&state, request.ops, &access).await?;
-    Ok(StatusCode::NO_CONTENT)
+    let headers = super::rdf4j::commit(&state, request.ops, &access).await?;
+    Ok((StatusCode::NO_CONTENT, headers))
 }
 
 #[utoipa::path(delete, path = "/api/v1/repositories/{id}/sessions/{session}", tag = "sessions",
@@ -737,29 +738,33 @@ pub async fn rematerialise(
     guard::enforce_admin_write(&state, &authenticated).await?;
     let report = rematerialised(&state)
         .await
-        .map_err(ApiError::internal)?
+        .map_err(|(detail, _)| ApiError::internal(detail))?
         .ok_or_else(|| ApiError::not_found("reasoning is off: nothing to materialise"))?;
-    Ok(Json(ReasoningRun::from(&report)).into_response())
+    let headers =
+        super::mutation::shacl_headers(state.store().config().shacl_gate, true, report.effect);
+    Ok((headers, Json(ReasoningRun::from(&report))).into_response())
 }
 
 /// The repository's inferences recomputed, if it reasons.
 async fn rematerialised(
     state: &AppState,
-) -> Result<Option<nrese_store::MaterialisationReport>, String> {
+) -> Result<Option<nrese_store::MaterialisationReport>, (String, WriteEffect)> {
     let Some(program) = state.pipeline().reasoner().config().materialised_program() else {
         return Ok(None);
     };
     let store = state.store();
     tokio::task::spawn_blocking(move || store.rematerialise(program))
         .await
-        .map_err(|error| error.to_string())?
+        .map_err(|error| (error.to_string(), WriteEffect::NothingPublished))?
         .map(Some)
-        .map_err(|error| error.to_string())
+        .map_err(|error| (error.to_string(), error.write_effect()))
 }
 
 #[derive(Serialize, utoipa::ToSchema)]
 struct ImportReport {
     revision: u64,
+    load_effect: WriteEffect,
+    settle_effect: WriteEffect,
     /// Statements parsed, duplicates included.
     parsed: u64,
     inserted: u64,
@@ -838,10 +843,18 @@ pub async fn import(
     Repository(state): Repository,
     raw: axum::extract::RawQuery,
     headers: HeaderMap,
-    body: Bytes,
+    request: Request,
 ) -> Result<Response, ApiError> {
     guard::enforce_admin_write(&state, &authenticated).await?;
     state.ensure_serving()?;
+    state
+        .store()
+        .check_bulk_load()
+        .map_err(|error| ApiError::bad_request(error.to_string()))?;
+    let body = match Bytes::from_request(request, &()).await {
+        Ok(body) => body,
+        Err(error) => return Ok(error.into_response()),
+    };
     state.policy().enforce_rdf_upload_bytes(body.len())?;
     let pairs = super::rdf4j::pairs(&raw)?;
     let flag = |name: &str| {
@@ -899,25 +912,48 @@ pub async fn import(
     }
     let store = state.store();
     let data_dir = state.repositories().data_dir().to_path_buf();
+    let progress = std::sync::Arc::new(nrese_store::LoadProgress::default());
+    let load_progress = progress.clone();
     let loaded = super::effect::untracked(move || {
         let _file = file;
-        store.bulk_load(&request).map_err(|error| match error {
+        store.bulk_load_with(&request, &load_progress).map_err(|error| match error {
             nrese_store::StoreError::LoadQuarantineNotRecorded(error) => {
                 ApiError::internal(error.unpublished_message("send", Some(&data_dir)))
             }
-            nrese_store::StoreError::LoadPublished { .. } => ApiError::internal(error.to_string()),
+            nrese_store::StoreError::LoadPublished { .. } => ApiError::ImportFailed {
+                detail: error.to_string(),
+                load_effect: error.write_effect(),
+                settle_effect: WriteEffect::NothingPublished,
+            },
             error if error.is_request_error() => ApiError::bad_request(error.to_string()),
             _ => super::effect::unknown(),
         })
     })
-    .await?;
-    let reasoning = rematerialised(&state).await.map_err(|reason| {
-        ApiError::internal(format!(
-            "the load completed at published revision {}. Reasoning failed: {reason}. Don't send it again.",
-            loaded.revision
-        ))
+    .await
+    .map_err(|error| match (error, progress.completed_effect()) {
+        (ApiError::Internal(_), Some((revision, load_effect @ WriteEffect::Published { .. }))) => ApiError::ImportFailed {
+            detail: format!("the load was published at revision {revision}, then the import stopped. Don't send it again."),
+            load_effect,
+            settle_effect: WriteEffect::NothingPublished,
+        },
+        (error, _) => error,
     })?;
-    Ok(Json(import_report(&loaded, reasoning.as_ref())).into_response())
+    let reasoning = rematerialised(&state).await.map_err(|(reason, settle_effect)| {
+        let detail = if loaded.published {
+            format!("the load completed at published revision {}. Reasoning failed: {reason}. Don't send it again.", loaded.revision)
+        } else {
+            format!("the load published no new revision. Reasoning failed: {reason}.")
+        };
+        ApiError::ImportFailed {
+            detail,
+            load_effect: loaded.effect,
+            settle_effect,
+        }
+    })?;
+    // These operator routes require permission to read all graphs.
+    let headers =
+        super::mutation::shacl_headers(state.store().config().shacl_gate, true, loaded.effect);
+    Ok((headers, Json(import_report(&loaded, reasoning.as_ref()))).into_response())
 }
 
 fn import_report(
@@ -926,6 +962,8 @@ fn import_report(
 ) -> ImportReport {
     ImportReport {
         revision: reasoning.map_or(loaded.revision, |r| r.revision),
+        load_effect: loaded.effect,
+        settle_effect: reasoning.map_or(WriteEffect::NothingPublished, |r| r.effect),
         parsed: loaded.parsed,
         inserted: loaded.inserted,
         deleted: loaded.deleted,
@@ -981,9 +1019,11 @@ fn start_import(
         let store = state.store();
         let loaded = store.bulk_load_with(&request, job.progress());
         match &loaded {
-            Ok(loaded) if loaded.published => job.loaded(loaded.revision),
+            Ok(loaded) if loaded.published => job.loaded(loaded.revision, loaded.effect),
             Ok(loaded) => job.unchanged(loaded.revision),
-            Err(nrese_store::StoreError::LoadPublished { revision, .. }) => job.loaded(*revision),
+            Err(error @ nrese_store::StoreError::LoadPublished { revision, .. }) => {
+                job.loaded(*revision, error.write_effect())
+            }
             Err(_) => {}
         }
         #[cfg(feature = "fault-points")]
@@ -991,12 +1031,17 @@ fn start_import(
             store.load_panic_point(nrese_store::LoadPanic::AfterReturn);
         }
         drop(remove);
-        if let Err(nrese_store::StoreError::LoadPublished { revision, reason }) = &loaded {
+        if let Err(
+            error @ nrese_store::StoreError::LoadPublished {
+                revision, reason, ..
+            },
+        ) = &loaded
+        {
             let warning = format!(
                 "the quarantine record couldn't be kept: {reason}.{} Don't {retry} it again.",
                 reason.published_note()
             );
-            let report = serde_json::json!({ "revision": revision, "warning": warning });
+            let report = serde_json::json!({ "revision": revision, "warning": warning, "load_effect": error.write_effect(), "settle_effect": WriteEffect::NothingPublished });
             job.finish(Ok(report));
             return;
         }
@@ -1007,11 +1052,14 @@ fn start_import(
             .and_then(|loaded| {
                 job.phase("reasoning");
                 let reasoning = match state.pipeline().reasoner().config().materialised_program() {
-                    Some(program) => Some(
-                        store
-                            .rematerialise(program)
-                            .map_err(|error| JobFailure::Failed(error.to_string()))?,
-                    ),
+                    Some(program) => {
+                        let report = store.rematerialise(program).map_err(|error| {
+                            job.settled(error.write_effect());
+                            JobFailure::Failed(error.to_string())
+                        })?;
+                        job.settled(report.effect);
+                        Some(report)
+                    }
                     None => None,
                 };
                 serde_json::to_value(import_report(&loaded, reasoning.as_ref()))
@@ -1124,6 +1172,10 @@ pub async fn import_server_files(
 ) -> Result<Response, ApiError> {
     guard::enforce_admin_write(&state, &authenticated).await?;
     state.ensure_serving()?;
+    state
+        .store()
+        .check_bulk_load()
+        .map_err(|error| ApiError::bad_request(error.to_string()))?;
     let request: ServerImport =
         serde_json::from_slice(&body).map_err(|error| ApiError::bad_request(error.to_string()))?;
     if request.files.is_empty() {
@@ -1335,10 +1387,13 @@ pub async fn repository_patch(
         serde_json::from_value(merged).map_err(invalid)
     };
     let changing = repository.clone();
-    tokio::task::spawn_blocking(move || changing.patch_repository_settings(merge))
+    let effect = tokio::task::spawn_blocking(move || changing.patch_repository_settings(merge))
         .await
         .map_err(|error| ApiError::internal(error.to_string()))??;
-    repository_get(authenticated, State(state), Path(id)).await
+    let headers =
+        super::mutation::shacl_headers(repository.store().config().shacl_gate, true, effect);
+    let response = repository_get(authenticated, State(state), Path(id)).await?;
+    Ok((headers, response).into_response())
 }
 
 /// The Graph Store target of the repository's shapes graph (`?graph=`).
@@ -1377,7 +1432,7 @@ pub async fn shapes_put(
     Repository(state): Repository,
     headers: HeaderMap,
     body: Bytes,
-) -> Result<StatusCode, ApiError> {
+) -> Result<(StatusCode, HeaderMap), ApiError> {
     let target = shapes_target(&state)?;
     super::graph_store::put_graph(state, authenticated, target, headers, body).await
 }
@@ -1389,7 +1444,7 @@ pub async fn shapes_put(
 pub async fn shapes_delete(
     authenticated: crate::auth::Authenticated,
     Repository(state): Repository,
-) -> Result<StatusCode, ApiError> {
+) -> Result<(StatusCode, HeaderMap), ApiError> {
     let target = shapes_target(&state)?;
     super::graph_store::delete_graph(state, authenticated, target).await
 }

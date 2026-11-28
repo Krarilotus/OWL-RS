@@ -75,9 +75,8 @@ pub struct JobView {
     /// When it started, in seconds since the Unix epoch, and how long it ran.
     pub started: u64,
     pub elapsed_ms: u64,
-    /// Its report when done. A failed import that stopped unexpectedly after its load
-    /// returned has one too, with the `revision` the store serves, beside its `error`; one
-    /// whose step after the load returned an error (its reasoning, say) has the `error` alone.
+    /// Its report when done. A failed import whose load's effect is known keeps that effect
+    /// and the settling effect beside its `error`.
     #[serde(skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "openapi", schema(value_type = Option<Object>))]
     pub report: Option<serde_json::Value>,
@@ -91,10 +90,14 @@ pub struct JobView {
 enum Outcome {
     Done(serde_json::Value),
     Cancelled,
-    Failed(String),
+    Failed {
+        error: String,
+        report: Option<serde_json::Value>,
+    },
     /// Its [`Job`] was dropped without an end, its worker at `stage`.
     Stopped {
         stage: Stage,
+        settle_effect: crate::WriteEffect,
         retry: &'static str,
     },
 }
@@ -107,7 +110,10 @@ enum Stage {
     /// The worker started; its load hasn't returned.
     Running,
     /// The load returned, published at `revision`.
-    Loaded { revision: u64 },
+    Loaded {
+        revision: u64,
+        effect: crate::WriteEffect,
+    },
     /// The load returned having published no new revision (its statements were there
     /// already, or none could be read); the store serves `revision` as before.
     Unchanged { revision: u64 },
@@ -124,7 +130,7 @@ impl Stage {
             Self::Running => format!(
                 "the import stopped (an internal error) before it finished; whether any of it took effect is unknown. Check the data and the quarantine list before you {retry} it again."
             ),
-            Self::Loaded { revision } => format!(
+            Self::Loaded { revision, .. } => format!(
                 "the load was published at revision {revision}, then the import stopped (an internal error); reasoning may not be up to date. Don't {retry} it again."
             ),
             Self::Unchanged { .. } => format!(
@@ -134,13 +140,15 @@ impl Stage {
     }
 
     /// The report of a job stopped here: the revision the store serves after its load.
-    fn report(self) -> Option<serde_json::Value> {
-        match self {
-            Self::Loaded { revision } | Self::Unchanged { revision } => {
-                Some(serde_json::json!({ "revision": revision }))
-            }
-            Self::Queued | Self::Running => None,
-        }
+    fn report(self, settle_effect: crate::WriteEffect) -> Option<serde_json::Value> {
+        let (revision, load_effect) = match self {
+            Self::Loaded { revision, effect } => (revision, effect),
+            Self::Unchanged { revision } => (revision, crate::WriteEffect::NothingPublished),
+            Self::Queued | Self::Running => return None,
+        };
+        Some(
+            serde_json::json!({ "revision": revision, "load_effect": load_effect, "settle_effect": settle_effect }),
+        )
     }
 }
 
@@ -177,6 +185,7 @@ pub struct Job {
     /// How the client gives the data again (`send`, `load`).
     retry: &'static str,
     stage: Stage,
+    settle_effect: crate::WriteEffect,
 }
 
 impl Job {
@@ -202,8 +211,12 @@ impl Job {
 
     /// Its load returned, published at `revision`: as soon as it returns, before anything
     /// after it.
-    pub fn loaded(&mut self, revision: u64) {
-        self.stage = Stage::Loaded { revision };
+    pub fn loaded(&mut self, revision: u64, effect: crate::WriteEffect) {
+        self.stage = Stage::Loaded { revision, effect };
+    }
+
+    pub fn settled(&mut self, effect: crate::WriteEffect) {
+        self.settle_effect = effect;
     }
 
     /// Its load returned having published no new revision, the store at `revision`: as
@@ -218,7 +231,10 @@ impl Job {
         let outcome = match outcome {
             Ok(report) => Outcome::Done(report),
             Err(JobFailure::Cancelled) => Outcome::Cancelled,
-            Err(JobFailure::Failed(error)) => Outcome::Failed(error),
+            Err(JobFailure::Failed(error)) => Outcome::Failed {
+                error,
+                report: self.stage.report(self.settle_effect),
+            },
         };
         // The drop that follows finds the end recorded and changes nothing.
         self.jobs.end(self.id, outcome);
@@ -228,8 +244,21 @@ impl Job {
 impl Drop for Job {
     /// A job its worker didn't finish ends failed, at the stage the worker had reached.
     fn drop(&mut self) {
-        let (stage, retry) = (self.stage, self.retry);
-        self.jobs.end(self.id, Outcome::Stopped { stage, retry });
+        let stage = match (self.stage, self.progress.completed_effect()) {
+            (Stage::Running, Some((revision, crate::WriteEffect::NothingPublished))) => {
+                Stage::Unchanged { revision }
+            }
+            (Stage::Running, Some((revision, effect))) => Stage::Loaded { revision, effect },
+            (stage, _) => stage,
+        };
+        self.jobs.end(
+            self.id,
+            Outcome::Stopped {
+                stage,
+                retry: self.retry,
+                settle_effect: self.settle_effect,
+            },
+        );
     }
 }
 
@@ -265,6 +294,7 @@ impl Jobs {
             progress,
             retry,
             stage: Stage::Queued,
+            settle_effect: crate::WriteEffect::NothingPublished,
         }
     }
 
@@ -309,10 +339,18 @@ impl Jobs {
             None => (JobState::Running, None, None),
             Some(Outcome::Done(report)) => (JobState::Done, Some(report.clone()), None),
             Some(Outcome::Cancelled) => (JobState::Cancelled, None, None),
-            Some(Outcome::Failed(error)) => (JobState::Failed, None, Some(error.clone())),
-            Some(Outcome::Stopped { stage, retry }) => {
-                (JobState::Failed, stage.report(), Some(stage.words(retry)))
+            Some(Outcome::Failed { error, report }) => {
+                (JobState::Failed, report.clone(), Some(error.clone()))
             }
+            Some(Outcome::Stopped {
+                stage,
+                retry,
+                settle_effect,
+            }) => (
+                JobState::Failed,
+                stage.report(*settle_effect),
+                Some(stage.words(retry)),
+            ),
         };
         let ended = entry.end.as_ref().map(|&(_, at)| at);
         let elapsed = ended.unwrap_or_else(Instant::now) - entry.since;

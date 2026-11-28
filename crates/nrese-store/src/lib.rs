@@ -136,7 +136,7 @@ pub use runtime::Runtime;
 pub use scope::{EntryPoint, ReadContext, ReadScope, Requester, WriteScope};
 #[cfg(feature = "fault-points")]
 pub use service::LoadPanic;
-pub use service::{QueryRun, StoreService};
+pub use service::{QueryRun, Receipt, ReceiptKind, ShaclCause, StoreService, WriteEffect};
 pub use sessions::{SESSION_IDLE, Sessions};
 pub use shacl::{
     ShaclGateState, ShaclRefusal, ShaclResultText, ShaclValidation, ShaclValidationRequest,

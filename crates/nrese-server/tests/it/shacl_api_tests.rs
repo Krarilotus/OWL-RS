@@ -474,14 +474,18 @@ async fn unusable_stored_shapes_conflict_with_data_writes() -> TestResult {
         body_text(setup).await?
     );
 
-    for (authorization, detail) in [
+    for (authorization, expected_status, expected_type, detail) in [
         (
             admin.as_str(),
+            StatusCode::CONFLICT,
+            "https://nrese.dev/problems/shacl-shapes-unusable",
             "ill-formed SHACL shapes: shape <http://example.com/NameShape>: sh:path isn't an IRI or a path",
         ),
         (
             writer.as_str(),
-            "ill-formed SHACL shapes: the shapes graph has problems; it is a graph you can't read, so they aren't shown",
+            StatusCode::BAD_REQUEST,
+            "https://nrese.dev/problems/commit-reject",
+            "the mutation was rejected; the graphs you can read show no reason by themselves (within the operation's budget). Only statements in graphs you can read are shown.",
         ),
     ] {
         let response = send(
@@ -498,13 +502,9 @@ async fn unusable_stored_shapes_conflict_with_data_writes() -> TestResult {
         .await?;
         let status = response.status();
         let body = body_text(response).await?;
-        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert_eq!(status, expected_status, "{body}");
         let problem: serde_json::Value = serde_json::from_str(&body)?;
-        assert_eq!(
-            problem["type"],
-            "https://nrese.dev/problems/shacl-shapes-unusable"
-        );
-        assert_eq!(problem["title"], "SHACL Shapes Unusable");
+        assert_eq!(problem["type"], expected_type);
         assert_eq!(problem["detail"], detail);
         if authorization == writer.as_str() {
             assert!(!body.contains("NameShape"), "{body}");

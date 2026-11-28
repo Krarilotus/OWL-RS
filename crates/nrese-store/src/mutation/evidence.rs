@@ -83,6 +83,14 @@ impl<'v, 'e> EvidenceView<'v, 'e> {
         self.access
     }
 
+    pub(crate) fn reads_graph(&self, graph: &str) -> bool {
+        self.access.is_none_or(|access| access.allows(graph))
+    }
+
+    pub(crate) fn hidden_shacl(&self) -> super::MutationError {
+        super::MutationError::Rejected(Box::new(self.reject(nothing_shown, |_| nothing_shown())))
+    }
+
     /// `error` as the committer may be told it. The problems of a shapes graph it may not
     /// read ([`StoreError::ShaclShapes`]: which shape, which list, which term) tell of that
     /// graph's statements: such a refusal comes with one message, the same for every such

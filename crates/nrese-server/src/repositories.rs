@@ -16,6 +16,7 @@ impl From<CatalogError> for ApiError {
             CatalogError::NotFound(message) => ApiError::not_found(message),
             CatalogError::Conflict(message) => ApiError::conflict(message),
             CatalogError::Store(message) => ApiError::internal(message),
+            CatalogError::StoreAfterWrite { detail, .. } => ApiError::internal(detail),
         }
     }
 }

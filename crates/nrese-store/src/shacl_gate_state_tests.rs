@@ -60,36 +60,6 @@ fn replica_batch(store: &StoreService, primary: &StoreService, stop: &StopSource
         .unwrap();
 }
 
-// Until StoreService has a receipt reader, these tests observe an absent answer.
-trait ReceiptOnBase {
-    fn published_receipt(&self) -> &str {
-        "no receipt reader"
-    }
-}
-impl ReceiptOnBase for StoreService {}
-
-trait EffectOnBase {
-    fn write_effect(&self) -> &str {
-        "no effect"
-    }
-}
-impl EffectOnBase for crate::StoreError {}
-
-trait ApplyEffectsOnBase {
-    fn apply_with_effect(
-        &self,
-        request: SparqlUpdateRequest,
-    ) -> Result<(crate::MutationCommitReport, &str), crate::MutationError>;
-}
-impl ApplyEffectsOnBase for MutationPipeline {
-    fn apply_with_effect(
-        &self,
-        request: SparqlUpdateRequest,
-    ) -> Result<(crate::MutationCommitReport, &str), crate::MutationError> {
-        write(self, request).map(|report| (report, "no effect"))
-    }
-}
-
 const ENFORCE: ShaclGate = ShaclGate::Enforce(GateSeverity::Violation);
 
 fn with_gate(mut config: StoreConfig, gate: ShaclGate, policy: UndecidedPolicy) -> StoreConfig {
@@ -114,7 +84,7 @@ fn write(
 }
 
 pub(crate) fn assert_receipt(store: &StoreService, expected: &str) {
-    assert_eq!(store.published_receipt(), expected);
+    assert_eq!(format!("{:?}", store.published_receipt().kind()), expected);
 }
 
 /// An empty gate under mark admits the write and records why it was unchecked. Under
@@ -362,12 +332,17 @@ fn shacl_receipt_duplicate_commit_publishes_nothing() {
     let pipeline = MutationPipeline::new(store.clone(), Arc::new(disabled()));
     write(&pipeline, data_insert()).unwrap();
     let before = store.current_revision();
-    let (report, effect) = pipeline.apply_with_effect(data_insert()).unwrap();
+    let (report, effect) = pipeline.apply_with_effect(
+        MutationCommand::Update(data_insert()),
+        &Requester::all(),
+        &MutationTicket::new(),
+    );
+    let report = report.unwrap();
     assert!(
         matches!(report, crate::MutationCommitReport::Applied { revision } if revision == before)
     );
     assert_eq!(store.current_revision(), before);
-    assert_eq!(effect, "NothingPublished");
+    assert_eq!(effect, crate::WriteEffect::NothingPublished);
 }
 
 /// A rebuild that installed its closure before its marker failed leaves a receipt
@@ -399,7 +374,10 @@ fn shacl_receipt_rebuild_keeps_its_effect_after_marker_failure() {
         "{error}"
     );
     assert_eq!(store.current_revision(), load.revision + 1);
-    assert_eq!(error.write_effect(), "Published(Marked(Rebuild))");
+    assert!(
+        matches!(error.write_effect(), crate::WriteEffect::Published { revision, receipt }
+        if revision == load.revision + 1 && receipt.kind() == crate::ReceiptKind::Marked(crate::ShaclCause::Rebuild))
+    );
     assert_receipt(&store, "Marked(Rebuild)");
 }
 

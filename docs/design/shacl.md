@@ -140,7 +140,12 @@ Validate RDF data against SHACL shapes, natively and fast enough to run on every
     one-statement change took 2.6 ms under shallow shapes and 3.5 ms under shapes reached
     from several targets, as before the walk. Comparing whole validations takes 56–83 ms.
 - **Existing invalid data** (shapes added later, data loaded in bulk): as with inconsistency, the store reports it and isn't bricked. A commit is rejected for results it introduces, not for ones that were already there.
-- **Changing the shapes graph** recompiles the shapes and revalidates in full.
+- **Changing the shapes graph** recompiles the shapes and revalidates in full. The
+  publication is checked when the new shapes are usable, nonempty and the full result is
+  clean. Otherwise the difference still decides admission and the receipt records why the
+  publication is unchecked.
+- The receipt is installed with the store's publication basis. An import and its settling
+  rebuild each carry their own effect. A reopened store has no recorded gate decision.
 - **Cancellation:** the gate polls the same stop check as commit-path reasoning.
 - **Gate:** on random deltas the reported results equal the full after report less the
   full before report. Incremental validation limits the affected focus and reverse route

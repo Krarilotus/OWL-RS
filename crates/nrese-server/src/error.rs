@@ -67,6 +67,12 @@ pub enum ApiError {
     RightsChanged(String),
     #[error("internal server error: {0}")]
     Internal(String),
+    #[error("internal server error: {detail}")]
+    ImportFailed {
+        detail: String,
+        load_effect: nrese_store::WriteEffect,
+        settle_effect: nrese_store::WriteEffect,
+    },
 }
 
 impl ApiError {
@@ -156,6 +162,28 @@ impl ApiError {
 
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
+        if let Self::ImportFailed {
+            detail,
+            load_effect,
+            settle_effect,
+        } = self
+        {
+            tracing::error!(%detail, "request failed on the server side");
+            let status = StatusCode::INTERNAL_SERVER_ERROR;
+            let (problem_type, title) = kind(status);
+            return problem(
+                status,
+                &serde_json::json!({
+                    "type": problem_type,
+                    "title": title,
+                    "status": status.as_u16(),
+                    "detail": detail,
+                    "reasoner_reject": null,
+                    "load_effect": load_effect,
+                    "settle_effect": settle_effect,
+                }),
+            );
+        }
         // Server faults are logged once, here; the request span carries the request id,
         // which the response returns in `x-request-id` and the problem in `request_id`.
         if let Self::Internal(detail) = &self {
@@ -228,6 +256,7 @@ impl IntoResponse for ApiError {
                 (StatusCode::CONFLICT, detail)
             }
             Self::Rejected { .. }
+            | Self::ImportFailed { .. }
             | Self::IncompleteAnswer(_)
             | Self::Busy(_)
             | Self::NotImplemented(..) => {

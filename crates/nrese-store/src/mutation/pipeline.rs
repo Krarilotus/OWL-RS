@@ -56,18 +56,28 @@ impl Drop for MutationPipeline {
 
 impl MutationPipeline {
     pub fn new(store: Arc<StoreService>, reasoner: Arc<ReasonerService>) -> Self {
+        Self::new_with_effect(store, reasoner).0
+    }
+
+    pub(crate) fn new_with_effect(
+        store: Arc<StoreService>,
+        reasoner: Arc<ReasonerService>,
+    ) -> (Self, crate::WriteEffect) {
         let rules = reasoner.config().materialised_program();
         store.use_reasoning_rules(rules.clone());
-        store.use_dl(
+        let effect = store.use_dl_with_effect(
             reasoner.config().mode().is_dl(),
             reasoner.config().rules.is_some(),
         );
-        Self {
-            preparation: Arc::new(Preparation::new(&store, rules)),
-            store,
-            reasoner,
-            last_reasoning_run: RwLock::new(None),
-        }
+        (
+            Self {
+                preparation: Arc::new(Preparation::new(&store, rules)),
+                store,
+                reasoner,
+                last_reasoning_run: RwLock::new(None),
+            },
+            effect,
+        )
     }
 
     pub(crate) fn prepare_from_start(self) -> Arc<Self> {
@@ -187,6 +197,26 @@ impl MutationPipeline {
         self.apply_noted(command, requester, ticket, None)
     }
 
+    /// The draft's committed report and the effect of the candidate. A failure's effect
+    /// remains on the ticket, including a rebuild that the preflight installed.
+    pub fn apply_with_effect(
+        &self,
+        command: MutationCommand,
+        requester: &crate::Requester,
+        ticket: &MutationTicket,
+    ) -> (
+        Result<MutationCommitReport, MutationError>,
+        crate::WriteEffect,
+    ) {
+        let answer = self.apply(command, requester, ticket);
+        let effect = if answer.is_ok() {
+            ticket.write_effect()
+        } else {
+            ticket.effect_on_failure()
+        };
+        (answer, effect)
+    }
+
     /// [`Self::apply`], its commit noted in a journal beside the store's log by `note`
     /// ([`nrese_engine::Transaction::note_commit`]): a quarantine readmission's resolution.
     pub(crate) fn apply_noted<'p>(
@@ -225,14 +255,17 @@ impl MutationPipeline {
             {
                 let stop = || ticket.stop_requested() || self.is_retired();
                 match self.store.rematerialise_until(rules, &stop) {
-                    Ok(_) => {}
+                    Ok(report) => ticket.preflight(report.effect),
                     Err(StoreError::MaterialisationCancelled) if self.is_retired() => {
                         return Err(known_error(MutationError::Retired));
                     }
                     Err(StoreError::MaterialisationCancelled) => {
                         return Err(known_error(MutationError::Cancelled));
                     }
-                    Err(error) => return Err(store_error(error)),
+                    Err(error) => {
+                        ticket.preflight(error.write_effect());
+                        return Err(store_error(error));
+                    }
                 }
             }
             #[cfg(test)]
@@ -508,22 +541,23 @@ impl MutationPipeline {
             } else {
                 None
             };
+            let shacl_view = evidence::EvidenceView::new(&requester.read, &tx);
             let shapes = crate::shacl::check_shapes(
                 &tx,
                 &self.store.config().shapes_graph,
                 ticket,
-                &evidence::EvidenceView::new(&requester.read, &tx),
+                &shacl_view,
             )
-            .map_err(store_error)?;
+            .map_err(|error| self.shacl_compile_error(&shacl_view, error, store_error))?;
             // The view's OWL 2 DL reason is looked for even where the whole data is
             // consistent: the RDF mapping isn't monotone (an annotation property declared in
             // another graph changes what the view's statements say).
-            self.shacl_gate(
+            let receipt = self.shacl_gate(
                 &tx,
                 ticket,
                 &resources,
                 store_error,
-                &evidence::EvidenceView::new(&requester.read, &tx),
+                &shacl_view,
                 |view, after| self.view_reason(view, Some(after), &dl_own_budget, &resources),
             )?;
             // The new record shares the gate's witness. Where the gate did not ask for one,
@@ -548,6 +582,7 @@ impl MutationPipeline {
                 dl_status,
                 dl_upper.clone(),
                 left_out,
+                receipt,
             );
             if !ticket.begin_commit() {
                 return Err(MutationError::Cancelled);
@@ -574,7 +609,7 @@ impl MutationPipeline {
                 tx.keep_watched(Arc::new(crate::shacl::ShapesCounted(Ok(shapes))));
             }
             let tagging = preparation.tagging.lock();
-            let committed = publishing(ticket, report, tx, |tx| tx.commit());
+            let committed = publishing(ticket, report, tx, receipt, |tx| tx.commit());
             drop(tagging);
             #[cfg(test)]
             if committed.is_err() {
@@ -640,37 +675,35 @@ impl MutationPipeline {
         self.store
             .forget_marker(tx.writer().expect("a transaction holds the writer slot"))
             .map_err(store_error)?;
-        let shapes = crate::shacl::check_shapes(
-            &tx,
-            &self.store.config().shapes_graph,
-            ticket,
-            &evidence::EvidenceView::new(&requester.read, &tx),
-        )
-        .map_err(store_error)?;
+        let shacl_view = evidence::EvidenceView::new(&requester.read, &tx);
+        let shapes =
+            crate::shacl::check_shapes(&tx, &self.store.config().shapes_graph, ticket, &shacl_view)
+                .map_err(|error| self.shacl_compile_error(&shacl_view, error, store_error))?;
         // No OWL 2 reasoning: no OWL 2 reason to look for.
         let resources = context.resources();
-        self.shacl_gate(
+        let receipt = self.shacl_gate(
             &tx,
             ticket,
             &resources,
             store_error,
-            &evidence::EvidenceView::new(&requester.read, &tx),
+            &shacl_view,
             |view, after| self.view_reason(view, Some(after), &|_| None, &resources),
         )?;
         if !ticket.begin_commit() {
             return Err(MutationError::Cancelled);
         }
         let rights = ticket.hold_rights()?;
-        tx.vouch(self.store.unreasoned_basis());
+        tx.vouch(self.store.unreasoned_basis(receipt));
         if let Some(shapes) = shapes {
             tx.keep_watched(Arc::new(crate::shacl::ShapesCounted(Ok(shapes))));
         }
-        let (_, report) = publishing(ticket, report, tx, |tx| tx.commit()).map_err(|error| {
-            MutationError::Store {
-                kind,
-                source: StoreError::Engine(error),
-            }
-        })?;
+        let (_, report) =
+            publishing(ticket, report, tx, receipt, |tx| tx.commit()).map_err(|error| {
+                MutationError::Store {
+                    kind,
+                    source: StoreError::Engine(error),
+                }
+            })?;
         drop(rights);
         #[cfg(test)]
         crate::service::hooks::run(&crate::service::hooks::AFTER_WRITE_PUBLICATION);
@@ -695,10 +728,12 @@ impl MutationPipeline {
             &evidence::EvidenceView<'_, '_>,
             &nrese_engine::Snapshot,
         ) -> evidence::Draft,
-    ) -> Result<(), MutationError> {
+    ) -> Result<crate::Receipt, MutationError> {
+        use crate::ReceiptKind;
+        use crate::shacl::Introduced;
         let gate = self.store.config().shacl_gate;
         if gate == ShaclGate::Off {
-            return Ok(());
+            return Ok(self.store.make_receipt(ReceiptKind::Off));
         }
         let shapes_graph = &self.store.config().shapes_graph;
         let report = match crate::shacl::introduced(tx, shapes_graph, resources, ticket) {
@@ -706,25 +741,63 @@ impl MutationPipeline {
             Err(error @ StoreError::SparqlEvaluation(_)) => return Err(stopped(error)),
             Err(error) => {
                 ticket.claim_error()?;
-                return Err(match view.shapes_error(shapes_graph, error) {
+                return Err(self.shacl_compile_error(view, error, |error| match error {
                     StoreError::ShaclShapes(problems) => {
                         MutationError::ShaclShapesUnusable(problems)
                     }
                     error => MutationError::Gate(error.to_string()),
-                });
+                }));
             }
         };
-        let Some((report, pending)) = report else {
-            return Ok(());
+        let (kind, difference) = match report {
+            Introduced::Checked(report, pending) => (ReceiptKind::Checked, Some((report, pending))),
+            Introduced::Unchecked(cause, difference) => {
+                let disposition = if difference.is_some() {
+                    crate::ShaclCause::ShapesChange
+                } else {
+                    cause
+                };
+                if let Some(kind) = self
+                    .store
+                    .dispose(super::disposition::Route::Shacl(disposition))
+                    .refusal()
+                {
+                    ticket.claim_error()?;
+                    if !view.reads_graph(shapes_graph) {
+                        return Err(view.hidden_shacl());
+                    }
+                    let draft = || evidence::Draft {
+                        kind,
+                        detail: format!(
+                            "the write is refused: the SHACL gate could not check it ({}). Set gates.undecided to mark to accept it marked.",
+                            cause.as_str()
+                        ),
+                        explanation: None,
+                        attribution: None,
+                        shacl: None,
+                    };
+                    return Err(MutationError::Rejected(Box::new(
+                        view.reject(draft, |_| draft()),
+                    )));
+                }
+                (ReceiptKind::Marked(cause), difference)
+            }
+        };
+        let receipt = self.store.make_receipt(kind);
+        let Some((report, pending)) = difference else {
+            return Ok(receipt);
         };
         if report.results.is_empty() && report.failures.is_empty() {
-            return Ok(());
+            return Ok(receipt);
         }
         let rejects = |result: &nrese_shacl::ValidationResult| matches!(gate, ShaclGate::Enforce(least) if severity(result.severity.as_str()) >= least);
         if matches!(gate, ShaclGate::Enforce(_))
             && (!report.failures.is_empty() || report.results.iter().any(rejects))
         {
             ticket.claim_error()?;
+            if !view.reads_graph(shapes_graph) {
+                return Err(view.hidden_shacl());
+            }
             let full = || {
                 crate::shacl::refusal(
                     report,
@@ -743,7 +816,23 @@ impl MutationPipeline {
                 "{} (SHACL gate: not rejected)",
                 crate::shacl::reported(report)
             );
-            Ok(())
+            Ok(receipt)
+        }
+    }
+
+    fn shacl_compile_error(
+        &self,
+        view: &evidence::EvidenceView<'_, '_>,
+        error: StoreError,
+        visible: impl FnOnce(StoreError) -> MutationError,
+    ) -> MutationError {
+        if self.store.config().shacl_gate != ShaclGate::Off
+            && matches!(error, StoreError::ShaclShapes(_))
+            && !view.reads_graph(&self.store.config().shapes_graph)
+        {
+            view.hidden_shacl()
+        } else {
+            visible(error)
         }
     }
 

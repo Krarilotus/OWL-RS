@@ -651,7 +651,7 @@ fn bulk_load(store: &StoreService, load: LoadCommand) -> Result<()> {
         invalid: load.invalid,
     };
     let report = store.bulk_load(&request).map_err(|error| match error {
-        nrese_store::StoreError::LoadPublished { revision, reason } => anyhow::anyhow!(
+        nrese_store::StoreError::LoadPublished { revision, reason, .. } => anyhow::anyhow!(
             "the load completed at published revision {revision}. Its quarantine record couldn't be kept: {reason}.{} Don't load it again.",
             reason.published_note()
         ),
@@ -659,6 +659,7 @@ fn bulk_load(store: &StoreService, load: LoadCommand) -> Result<()> {
             let data_dir = &store.config().data_dir;
             anyhow::Error::msg(error.unpublished_message("load", Some(data_dir)))
         }
+        error @ nrese_store::StoreError::ShaclImportRefused => anyhow::Error::new(error),
         error => anyhow::Error::new(error).context("bulk load failed"),
     })?;
     let seconds = report.elapsed.as_secs_f64();

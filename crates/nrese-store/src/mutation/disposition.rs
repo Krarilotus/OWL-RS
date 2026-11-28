@@ -1,5 +1,5 @@
 use super::error::{RejectKind, UndecidedCause};
-use crate::{StoreService, WhyUndecided};
+use crate::{ShaclCause, ShaclGate, StoreService, WhyUndecided};
 
 /// What the consistency gate does when the active profile cannot decide.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -19,6 +19,7 @@ impl UndecidedPolicy {
 
 pub(crate) enum Route {
     Commit(WhyUndecided),
+    Shacl(ShaclCause),
     /// The published OWL 2 QL verdict. For OWL 2 DL the record's hold decides quarantine.
     Published,
 }
@@ -49,7 +50,7 @@ impl Disposition {
 
 impl StoreService {
     pub(crate) fn dispose(&self, route: Route) -> Disposition {
-        use Route::{Commit, Published};
+        use Route::{Commit, Published, Shacl};
         use UndecidedPolicy::{Mark, Refuse};
         use WhyUndecided::NoQlDecider;
 
@@ -57,6 +58,12 @@ impl StoreService {
             (Commit(NoQlDecider) | Published, Mark) => Disposition::Marked,
             (Commit(NoQlDecider), Refuse) => Disposition::Refused(UndecidedCause::NoDecider),
             (Commit(_), _) => Disposition::Refused(UndecidedCause::ReadsDifferently),
+            (Shacl(cause @ (ShaclCause::NoShapes | ShaclCause::Import)), Refuse)
+                if matches!(self.config().shacl_gate, ShaclGate::Enforce(_)) =>
+            {
+                Disposition::Refused(UndecidedCause::Shacl(cause))
+            }
+            (Shacl(_), _) => Disposition::Marked,
             (Published, Refuse) => Disposition::Quarantined,
         }
     }

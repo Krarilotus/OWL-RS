@@ -59,6 +59,7 @@ pub struct BulkLoadRequest {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BulkLoadReport {
     pub revision: u64,
+    pub effect: crate::WriteEffect,
     /// Whether the load published `revision`; `false`: it changed nothing, whether its
     /// statements were there already or none could be read (its quarantine may still be
     /// recorded), and `revision` is the one the store served before.
@@ -106,9 +107,18 @@ pub struct LoadProgress {
     files: AtomicU64,
     parsed: AtomicU64,
     cancelled: nrese_sparql::CancellationToken,
+    completed: std::sync::Mutex<Option<(u64, crate::WriteEffect)>>,
 }
 
 impl LoadProgress {
+    /// The result of the load's installation step, once the engine answered it.
+    pub fn completed_effect(&self) -> Option<(u64, crate::WriteEffect)> {
+        *self.completed.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    pub(crate) fn clear_completed_effect(&self) {
+        *self.completed.lock().unwrap_or_else(|p| p.into_inner()) = None;
+    }
     /// Files loaded, of how many.
     pub fn files(&self) -> (u64, u64) {
         (
@@ -142,11 +152,13 @@ pub(crate) fn bulk_load(
     progress: &LoadProgress,
     invalid: InvalidStatements,
     quarantine: &Quarantine,
+    receipt: crate::Receipt,
     // Clears the reasoning certificate under the load's writer slot as it publishes (a load
     // doesn't maintain the inferences), returning the record the new version carries: the
     // rules' hold, where there is one.
     invalidate: &dyn Fn(
         nrese_engine::WriterHeld<'_>,
+        crate::Receipt,
     ) -> StoreResult<Option<nrese_engine::Certificate>>,
 ) -> StoreResult<BulkLoadReport> {
     let started = Instant::now();
@@ -207,7 +219,7 @@ pub(crate) fn bulk_load(
     // Remove the marker durably before writing the checkpoint. Readers still see the old
     // version's record until the new data and any carried hold publish together.
     let summary = load.finish_with(|writer| {
-        let withheld = invalidate(writer).map_err(|error| match error {
+        let withheld = invalidate(writer, receipt).map_err(|error| match error {
             StoreError::Io(error) => nrese_engine::EngineError::Io(error),
             error => nrese_engine::EngineError::Io(std::io::Error::other(error.to_string())),
         })?;
@@ -215,16 +227,30 @@ pub(crate) fn bulk_load(
         crate::service::hooks::run(&crate::service::hooks::AFTER_INVALIDATION);
         Ok(withheld)
     });
+    let summary = summary.map(|summary| {
+        let effect = if summary.inserted + summary.deleted + summary.inferred_deleted > 0 {
+            crate::WriteEffect::Published {
+                revision: summary.revision,
+                receipt,
+            }
+        } else {
+            crate::WriteEffect::NothingPublished
+        };
+        *progress.completed.lock().unwrap_or_else(|p| p.into_inner()) =
+            Some((summary.revision, effect));
+        (summary, effect)
+    });
     memory::release_all();
-    let summary = summary?;
+    let (summary, effect) = summary?;
     // A no-op load can still have a quarantine to record.
-    let published = summary.inserted + summary.deleted + summary.inferred_deleted > 0;
+    let published = matches!(effect, crate::WriteEffect::Published { .. });
     let quarantined = collector
         .map(|collector| collector.commit(published))
         .transpose()
         .map_err(|error| match published {
             true => StoreError::LoadPublished {
                 revision: summary.revision,
+                receipt,
                 reason: error,
             },
             false => StoreError::LoadQuarantineNotRecorded(error),
@@ -239,6 +265,7 @@ pub(crate) fn bulk_load(
     }
     Ok(BulkLoadReport {
         revision: summary.revision,
+        effect,
         published,
         parsed,
         inserted: summary.inserted,

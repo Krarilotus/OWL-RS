@@ -92,18 +92,20 @@ async fn a_panic_after_the_load_returned_ends_the_job_at_its_published_revision(
 /// after the load has installed and before settling starts.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn shacl_receipt_job_failure_preserves_both_effects() {
-    let (_, revision, job) = import_panicking_at(LoadPanic::AfterReturn, false).await;
-    assert_eq!(job["state"], "failed", "{job}");
-    assert_eq!(job["report"]["load_effect"]["kind"], "published", "{job}");
-    assert_eq!(job["report"]["load_effect"]["revision"], revision, "{job}");
-    assert_eq!(
-        job["report"]["load_effect"]["receipt"]["kind"], "off",
-        "{job}"
-    );
-    assert_eq!(
-        job["report"]["settle_effect"]["kind"], "nothing_published",
-        "{job}"
-    );
+    for at in [LoadPanic::BeforeReturn, LoadPanic::AfterReturn] {
+        let (_, revision, job) = import_panicking_at(at, false).await;
+        assert_eq!(job["state"], "failed", "{job}");
+        assert_eq!(job["report"]["load_effect"]["kind"], "published", "{job}");
+        assert_eq!(job["report"]["load_effect"]["revision"], revision, "{job}");
+        assert_eq!(
+            job["report"]["load_effect"]["receipt"]["kind"], "off",
+            "{job}"
+        );
+        assert_eq!(
+            job["report"]["settle_effect"]["kind"], "nothing_published",
+            "{job}"
+        );
+    }
 }
 
 // Spec: as above; a panic after a load returned that changed nothing (its statement was
@@ -128,7 +130,7 @@ async fn a_panic_after_a_load_that_changed_nothing_ends_the_job_as_unchanged() {
 // any of it took effect is unknown (the worker never learned), with no revision reported.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_panic_inside_the_load_ends_the_job_with_its_effect_unknown() {
-    let (_, _, job) = import_panicking_at(LoadPanic::BeforeReturn, false).await;
+    let (_, _, job) = import_panicking_at(LoadPanic::BeforeRead, false).await;
     assert_eq!(job["state"], "failed", "{job}");
     assert_eq!(
         job["error"],
