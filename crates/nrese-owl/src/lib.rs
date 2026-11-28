@@ -8,6 +8,7 @@
 //! store or an engine.
 
 mod automata;
+pub mod bytes;
 pub mod clauses;
 mod complements;
 mod definitions;

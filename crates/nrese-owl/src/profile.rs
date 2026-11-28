@@ -244,6 +244,20 @@ fn unwrap(o: &Ontology, mut e: ExprId) -> ExprId {
     e
 }
 
+/// [`unwrap`] of `e`, each expression on the way added to `seen`; `None` where one was
+/// there already (what it unwraps to is decided, or being).
+fn unwrap_unseen(o: &Ontology, mut e: ExprId, seen: &mut HashSet<ExprId>) -> Option<ExprId> {
+    loop {
+        if !seen.insert(e) {
+            return None;
+        }
+        match o.class(e) {
+            ClassExpr::And(es) if es.len() == 1 => e = es[0],
+            _ => return Some(e),
+        }
+    }
+}
+
 /// The grammar rules below, decided over nested expressions by [`Walk::admits`].
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum Rule {
@@ -269,10 +283,15 @@ impl Walk<'_, '_, '_> {
         let thing = |f: &ExprId| matches!(o.class(*f), ClassExpr::Thing);
         let mut admitted = std::mem::take(&mut self.admitted);
         let holds = crate::walk::holds_once(e, rule, &mut admitted, |e, rule| {
-            let e = unwrap(o, e);
             let expr = o.class(e);
             if !self.work(expr.units()) {
                 return None;
+            }
+            // `⊓ C` is `C`, one wrapper a step: a chain of them is decided once a level.
+            if let ClassExpr::And(es) = expr
+                && es.len() == 1
+            {
+                return Some(All(es, rule));
             }
             Some(match (rule, expr) {
                 (Rule::El, expr) => match expr {
@@ -674,12 +693,16 @@ impl Walk<'_, '_, '_> {
 /// with n ≥ 1, for any filler, and their data forms. Its generators and the TBox's ledger
 /// of unread conclusions seed them (I24b).
 ///
-/// Decided with a stack of its own (the nesting depth is no call depth): every expression
-/// reached must be covered.
+/// Decided with a stack of its own (the nesting depth is no call depth), each expression
+/// once: every expression reached must be covered.
 fn super_covered(o: &Ontology, e: ExprId, rl: bool) -> bool {
+    let mut seen: HashSet<ExprId> = HashSet::new();
     let mut stack = vec![e];
     while let Some(e) = stack.pop() {
-        let e = unwrap(o, e);
+        // `⊓ C` is `C`: each wrapper of a chain once.
+        let Some(e) = unwrap_unseen(o, e, &mut seen) else {
+            continue;
+        };
         let plain = match rl {
             true => rl_super(o, e),
             false => ql_super(o, e),
@@ -816,10 +839,14 @@ pub fn concluded_terms(o: &Ontology, axiom: &Axiom, rl: bool) -> Vec<Term> {
 /// Equality is [`concludes_equality`]'s.
 ///
 /// Walked with a stack of its own (the nesting depth is no call depth), each expression
-/// before its operands and the operands from the left.
+/// once per polarity, before its operands and the operands from the left.
 pub(crate) fn positive_terms(o: &Ontology, e: ExprId, positive: bool, out: &mut Vec<Term>) {
+    let mut seen: HashSet<(ExprId, bool)> = HashSet::new();
     let mut stack = vec![(e, positive)];
     while let Some((e, positive)) = stack.pop() {
+        if !seen.insert((e, positive)) {
+            continue;
+        }
         match (o.class(e), positive) {
             (ClassExpr::Class(c), true) => out.push(*c),
             (ClassExpr::And(es) | ClassExpr::Or(es), p) => {
@@ -978,11 +1005,15 @@ pub fn concludes_equality(
     equating: &std::collections::HashSet<Term>,
 ) -> bool {
     /// Whether `e` or an expression in it equates, with a stack of its own (the nesting
-    /// depth is no call depth).
+    /// depth is no call depth), each expression once.
     fn contains(o: &Ontology, e: ExprId, equating: &std::collections::HashSet<Term>) -> bool {
         let p = |r: &ObjProp| equating.contains(&r.named());
+        let mut seen: HashSet<ExprId> = HashSet::new();
         let mut stack = vec![e];
         while let Some(e) = stack.pop() {
+            if !seen.insert(e) {
+                continue;
+            }
             // Whether `e` equates by itself, its operands aside.
             let equates = match o.class(e) {
                 ClassExpr::OneOf(_) | ClassExpr::HasValue(..) | ClassExpr::HasSelf(_) => true,

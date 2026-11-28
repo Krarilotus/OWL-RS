@@ -11,44 +11,17 @@ pub(crate) enum Holds<'a, Id, R> {
 
 /// Whether `root` holds under `rule`, `step` saying what each expression needs. The operands
 /// are decided from the left with the short-circuits of `&&` and `||`, as nested calls of
-/// `step` would decide them.
-pub(crate) fn holds<'a, Id: Copy + 'a, R: Copy>(
+/// `step` would decide them, and each expression once per rule ([`holds_once`]).
+pub(crate) fn holds<'a, Id, R>(
     root: Id,
     rule: R,
     mut step: impl FnMut(Id, R) -> Holds<'a, Id, R>,
-) -> bool {
-    // The open conjunctions (`true`) and disjunctions, each with its operands still to decide.
-    let mut open: Vec<(bool, std::slice::Iter<'a, Id>, R)> = Vec::new();
-    let mut next = (root, rule);
-    loop {
-        let mut value = match step(next.0, next.1) {
-            Holds::Is(value) => Some(value),
-            Holds::All(operands, rule) => {
-                open.push((true, operands.iter(), rule));
-                None
-            }
-            Holds::Any(operands, rule) => {
-                open.push((false, operands.iter(), rule));
-                None
-            }
-        };
-        loop {
-            let Some((all, operands, rule)) = open.last_mut() else {
-                return value.expect("the root is decided");
-            };
-            // A false operand decides a conjunction, a true one a disjunction.
-            if value == Some(!*all) {
-                open.pop();
-                continue;
-            }
-            if let Some(&operand) = operands.next() {
-                next = (operand, *rule);
-                break;
-            }
-            value = Some(*all);
-            open.pop();
-        }
-    }
+) -> bool
+where
+    Id: Copy + Eq + std::hash::Hash + 'a,
+    R: Copy + Eq + std::hash::Hash,
+{
+    holds_once(root, rule, &mut Default::default(), |e, r| Some(step(e, r))).expect("never stopped")
 }
 
 /// An open conjunction or disjunction of [`holds_once`]: its key, whether it is a

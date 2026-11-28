@@ -157,6 +157,34 @@ impl Prepared {
         }
     }
 
+    /// [`Self::new`], its program's bound ([`Program::bound`]) charged to `meter` before it
+    /// is compiled (refused, nothing is compiled), then trued up to what the program holds
+    /// ([`Self::bytes`]), which stays charged.
+    pub fn charged(
+        ontology: &Ontology,
+        normalised: &Normalised,
+        classes: &[Term],
+        individuals: &[Term],
+        meter: &mut dyn nrese_exec::Meter,
+    ) -> Result<Self, nrese_exec::BudgetExceeded> {
+        let bound = Program::bound(ontology, normalised)
+            + (2 * (classes.len() + individuals.len())) * size_of::<u32>();
+        meter.charge(bound)?;
+        let prepared = Self::new(ontology, normalised, classes, individuals);
+        let held = prepared.bytes();
+        match held.checked_sub(bound) {
+            // Past its bound (an estimate missed): the rest charged now, or nothing kept.
+            Some(more) if more > 0 => {
+                if let Err(refused) = meter.charge(more) {
+                    meter.release(bound);
+                    return Err(refused);
+                }
+            }
+            _ => meter.release(bound - held.min(bound)),
+        }
+        Ok(prepared)
+    }
+
     pub fn features(&self) -> Features {
         self.features
     }

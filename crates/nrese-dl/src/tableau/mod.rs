@@ -52,7 +52,7 @@ pub use model::Model;
 pub use probe::{At, Base, From, Label, Labels, Prepared, Probe, ProbeOutcome, Want};
 pub(crate) use program::leaves_out;
 pub(crate) use program::non_simple;
-pub use program::{Omissions, left_out};
+pub use program::{MAX_VARS as MAX_CLAUSE_VARIABLES, Omissions, left_out};
 pub use telemetry::Telemetry;
 
 use engine::Engine;
@@ -307,6 +307,7 @@ pub fn consistency(ontology: &Ontology, config: &Config) -> Outcome {
         lazy_definitions,
         complements: config.complements && !config.keep_model,
         exact_provenance: false,
+        max_clause_variables: MAX_CLAUSE_VARIABLES,
     };
     let stop = || config.stopped().is_some();
     // The clauses, charged as they grow and polled by the request's stop.

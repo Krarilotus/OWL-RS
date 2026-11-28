@@ -47,6 +47,8 @@ pub(crate) fn unfolded(ontology: &Ontology, poll: &mut Poll<'_>) -> Result<Unfol
     // What `in_fillers` has walked, over every axiom: an expression shared between
     // axioms or along a DAG's paths is walked once per side of a filler.
     let mut walked: HashSet<(ExprId, bool)> = HashSet::new();
+    // What the keys' `names` have walked: their classes are excluded alike.
+    let mut keyed: HashSet<ExprId> = HashSet::new();
     for (index, axiom) in ontology.axioms.iter().enumerate() {
         match axiom {
             Axiom::EquivalentClasses(xs) => {
@@ -72,7 +74,7 @@ pub(crate) fn unfolded(ontology: &Ontology, poll: &mut Poll<'_>) -> Result<Unfol
                     excluded.insert(*a);
                 }
             }
-            Axiom::HasKey(x, _, _) => names(ontology, *x, poll, &mut |a| {
+            Axiom::HasKey(x, _, _) => names(ontology, *x, poll, &mut keyed, &mut |a| {
                 excluded.insert(a);
             })?,
             _ => {}
@@ -81,47 +83,24 @@ pub(crate) fn unfolded(ontology: &Ontology, poll: &mut Poll<'_>) -> Result<Unfol
             in_fillers(ontology, e, poll, &mut walked, &mut excluded)?;
         }
     }
+    // Each test's memo shared by every candidate: a definition shared between them is
+    // decided once.
+    let (mut boolean, mut horn) = (Memo::default(), Memo::default());
     let mut kept = HashMap::new();
     for (a, entry) in candidates {
         let d = entry.2;
         if definitions.get(&a) == Some(&1)
             && !excluded.contains(&a)
-            && propositional(ontology, d, poll)?
-            && !horn_reverse(ontology, d, poll)?
+            && propositional(ontology, d, poll, &mut boolean)?
+            && !horn_reverse(ontology, d, poll, &mut horn)?
         {
             kept.insert(a, entry);
         }
     }
-    let candidates = kept;
-    // Not cyclic: peel the definitions whose `D` mentions no remaining candidate.
-    let mut uses: HashMap<Term, HashSet<Term>> = HashMap::new();
-    for (&a, &(_, _, d)) in &candidates {
-        let mut set = HashSet::new();
-        names(ontology, d, poll, &mut |b| {
-            set.insert(b);
-        })?;
-        uses.insert(a, set);
-    }
-    let mut acyclic: HashSet<Term> = HashSet::new();
-    loop {
-        let ready: Vec<Term> = uses
-            .iter()
-            .filter(|(a, used)| {
-                !acyclic.contains(*a)
-                    && used
-                        .iter()
-                        .all(|b| !candidates.contains_key(b) || acyclic.contains(b))
-            })
-            .map(|(&a, _)| a)
-            .collect();
-        if ready.is_empty() {
-            break;
-        }
-        acyclic.extend(ready);
-    }
+    let cyclic = cyclic(ontology, &kept, poll)?;
     let mut out = Unfolded::default();
-    for (a, (index, x, d)) in candidates {
-        if acyclic.contains(&a) {
+    for (a, (index, x, d)) in kept {
+        if !cyclic.contains(&a) {
             out.by_class.insert(a, d);
             out.by_axiom.insert(index, (x, d));
         }
@@ -129,16 +108,82 @@ pub(crate) fn unfolded(ontology: &Ontology, poll: &mut Poll<'_>) -> Result<Unfol
     Ok(out)
 }
 
-/// Whether `step` holds of `d`, each expression decided once and counted on `poll`.
+/// The candidates whose definition reaches a cycle through the candidates it names (their
+/// definitions in turn): each expression is visited once, depth first, with a stack of its
+/// own, and is done once its operands are, with whether one of them reaches a cycle.
+fn cyclic(
+    ontology: &Ontology,
+    candidates: &HashMap<Term, (usize, ExprId, ExprId)>,
+    poll: &mut Poll<'_>,
+) -> Result<HashSet<Term>, Stop> {
+    // What an expression leads to: its operands, and a candidate's name its definition.
+    let next = |e: ExprId| -> Vec<ExprId> {
+        match ontology.classes.get(e.0) {
+            ClassExpr::Class(b) => candidates
+                .get(b)
+                .map(|&(_, _, d)| vec![d])
+                .unwrap_or_default(),
+            ClassExpr::Not(x)
+            | ClassExpr::Some(_, x)
+            | ClassExpr::All(_, x)
+            | ClassExpr::Min(_, _, x)
+            | ClassExpr::Max(_, _, x)
+            | ClassExpr::Exact(_, _, x) => vec![*x],
+            ClassExpr::And(xs) | ClassExpr::Or(xs) => xs.clone(),
+            _ => Vec::new(),
+        }
+    };
+    // Per expression: on the walk's path (`None`), or done with whether it reaches a cycle.
+    let mut state: HashMap<ExprId, Option<bool>> = HashMap::new();
+    let mut out = HashSet::new();
+    for (&a, &(_, _, d)) in candidates {
+        if !state.contains_key(&d) {
+            poll.tick(ontology.classes.get(d.0).units())?;
+            state.insert(d, None);
+            let mut path = vec![(d, next(d), 0usize, false)];
+            while let Some((_, operands, at, reaches)) = path.last_mut() {
+                if let Some(&x) = operands.get(*at) {
+                    *at += 1;
+                    match state.get(&x) {
+                        // Back on the path: a cycle.
+                        Some(None) => *reaches = true,
+                        Some(Some(r)) => *reaches |= *r,
+                        None => {
+                            poll.tick(ontology.classes.get(x.0).units())?;
+                            state.insert(x, None);
+                            path.push((x, next(x), 0, false));
+                        }
+                    }
+                    continue;
+                }
+                let (e, _, _, reaches) = path.pop().expect("the top");
+                state.insert(e, Some(reaches));
+                if let Some(parent) = path.last_mut() {
+                    parent.3 |= reaches;
+                }
+            }
+        }
+        if state.get(&d) == Some(&Some(true)) {
+            out.insert(a);
+        }
+    }
+    Ok(out)
+}
+
+/// What a test over definitions has decided, by expression.
+type Memo = HashMap<(ExprId, ()), bool, foldhash::fast::RandomState>;
+
+/// Whether `step` holds of `d`, each expression decided once (over every call with the same
+/// `memo`) and counted on `poll`.
 fn holds_of<'a>(
     ontology: &'a Ontology,
     d: ExprId,
     poll: &mut Poll<'_>,
+    memo: &mut Memo,
     mut step: impl FnMut(&'a ClassExpr) -> Holds<'a, ExprId, ()>,
 ) -> Result<bool, Stop> {
-    let mut memo = Default::default();
     let mut stopped = None;
-    let holds = walk::holds_once(d, (), &mut memo, |e, ()| {
+    let holds = walk::holds_once(d, (), memo, |e, ()| {
         let x = ontology.classes.get(e.0);
         match poll.tick(x.units()) {
             Ok(()) => Some(step(x)),
@@ -152,8 +197,13 @@ fn holds_of<'a>(
 }
 
 /// Whether `D ⊑ A` is a Horn clause: `D` holds only of what body atoms say.
-fn horn_reverse(ontology: &Ontology, d: ExprId, poll: &mut Poll<'_>) -> Result<bool, Stop> {
-    holds_of(ontology, d, poll, |x| match x {
+fn horn_reverse(
+    ontology: &Ontology,
+    d: ExprId,
+    poll: &mut Poll<'_>,
+    memo: &mut Memo,
+) -> Result<bool, Stop> {
+    holds_of(ontology, d, poll, memo, |x| match x {
         ClassExpr::Class(_) | ClassExpr::Thing | ClassExpr::HasValue(..) => Holds::Is(true),
         ClassExpr::OneOf(xs) => Holds::Is(xs.len() == 1),
         ClassExpr::And(xs) => Holds::All(xs, ()),
@@ -163,8 +213,13 @@ fn horn_reverse(ontology: &Ontology, d: ExprId, poll: &mut Poll<'_>) -> Result<b
 }
 
 /// Whether `d` is a Boolean combination of names.
-fn propositional(ontology: &Ontology, d: ExprId, poll: &mut Poll<'_>) -> Result<bool, Stop> {
-    holds_of(ontology, d, poll, |x| match x {
+fn propositional(
+    ontology: &Ontology,
+    d: ExprId,
+    poll: &mut Poll<'_>,
+    memo: &mut Memo,
+) -> Result<bool, Stop> {
+    holds_of(ontology, d, poll, memo, |x| match x {
         ClassExpr::Class(_) | ClassExpr::Thing | ClassExpr::Nothing => Holds::Is(true),
         ClassExpr::Not(x) => Holds::All(std::slice::from_ref(x), ()),
         ClassExpr::And(xs) | ClassExpr::Or(xs) => Holds::All(xs, ()),
@@ -189,15 +244,15 @@ fn expressions(axiom: &Axiom) -> Vec<ExprId> {
     }
 }
 
-/// Every named class in `e`, from the left, each expression once, with a stack of its own
-/// (the nesting depth is no call depth).
+/// Every named class in `e` not under an expression `seen` holds, from the left, each
+/// expression once, with a stack of its own (the nesting depth is no call depth).
 fn names(
     ontology: &Ontology,
     e: ExprId,
     poll: &mut Poll<'_>,
+    seen: &mut HashSet<ExprId>,
     f: &mut dyn FnMut(Term),
 ) -> Result<(), Stop> {
-    let mut seen: HashSet<ExprId> = HashSet::new();
     let mut stack = vec![e];
     while let Some(e) = stack.pop() {
         if !seen.insert(e) {

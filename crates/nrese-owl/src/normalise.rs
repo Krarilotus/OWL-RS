@@ -62,6 +62,11 @@ pub struct Options {
     /// hierarchies, with sources that may name more than needed, and a shared definition
     /// names only the axiom that first made it. On by default.
     pub exact_provenance: bool,
+    /// The most variables an engine compiles into one clause. A universal disjunct whose
+    /// successor would pass it stands for a fresh name `Q ⊑ ∀R.C`, whose clause has one
+    /// successor: structural naming of a positive occurrence, which keeps satisfiability
+    /// (Motik, Shearer and Horrocks, JAIR 2009, Lemma 2). Unbounded by default.
+    pub max_clause_variables: usize,
 }
 
 impl Options {
@@ -75,6 +80,7 @@ impl Default for Options {
             lazy_definitions: false,
             complements: false,
             exact_provenance: true,
+            max_clause_variables: usize::MAX,
         }
     }
 }
@@ -100,19 +106,33 @@ pub fn normalise_within(
     poll: &mut Poll<'_>,
     meter: &mut dyn Meter,
 ) -> Result<Normalised, Stop> {
+    // Each rewrite's copy, charged before it is made and held until the normalisation ends.
+    let mut copies = 0;
     // The universal object property through a hub (`universal.rs`), axiom for axiom.
-    let rewritten = ontology.builtin.top_object.and_then(|top| {
-        let used = ontology
-            .axioms
-            .iter()
-            .any(|a| crate::properties::mentions(ontology, a, &|t| t == top));
-        used.then(|| {
+    let rewritten = match ontology.builtin.top_object {
+        Some(top)
+            if ontology
+                .axioms
+                .iter()
+                .any(|a| crate::properties::mentions(ontology, a, &|t| t == top)) =>
+        {
+            copies += charge_copy(ontology, meter)?;
             let mut r = crate::universal::rewrite(ontology, top);
             r.ontology.builtin.top_object = None;
-            r
-        })
-    });
+            Some(r)
+        }
+        _ => None,
+    };
     let ontology = rewritten.as_ref().map_or(ontology, |r| &r.ontology);
+    if options.complements {
+        match charge_copy(ontology, meter) {
+            Ok(bytes) => copies += bytes,
+            Err(stop) => {
+                meter.release(copies);
+                return Err(stop);
+            }
+        }
+    }
     let complemented = options
         .complements
         .then(|| crate::complements::rewrite(ontology))
@@ -130,6 +150,7 @@ pub fn normalise_within(
     let mut n = Normaliser::new(ontology, &universal, poll, meter);
     n.expand_up_to = options.expand_at_most_up_to.min(Options::MAX_EXPANSION);
     n.exact_provenance = options.exact_provenance;
+    n.max_clause_variables = options.max_clause_variables;
     if options.lazy_definitions {
         match crate::definitions::unfolded(ontology, n.poll) {
             Ok(unfolded) => {
@@ -176,10 +197,25 @@ pub fn normalise_within(
     if n.stopped.is_none() {
         n.shared_sources();
     }
-    match n.stopped {
-        Some(stop) => Err(stop),
+    let normalised = match n.stopped {
+        Some(stop) => {
+            drop(n);
+            Err(stop)
+        }
         None => Ok(n.finish()),
-    }
+    };
+    // The rewrites' copies go, and their charge with them.
+    drop((complemented, rewritten));
+    meter.release(copies);
+    normalised
+}
+
+/// A copy of `o` for a rewrite, with room for an expression or two per axiom, charged to
+/// `meter`: its bytes, or the refusal.
+fn charge_copy(o: &Ontology, meter: &mut dyn Meter) -> Result<usize, Stop> {
+    let bytes = crate::bytes::copy_bytes(o, 2 * o.axioms.len() + 1);
+    meter.charge(bytes).map_err(Stop::Memory)?;
+    Ok(bytes)
 }
 
 /// What an interner's new entry of `units` ([`ClassExpr::units`]) takes: the value in its
@@ -206,6 +242,9 @@ fn variables(next: &mut u32, count: usize) -> Option<Vec<u16>> {
 
 /// The roles equivalent to one, each with the inclusions that make it a subrole of it.
 type Members = Vec<(ObjProp, Vec<usize>)>;
+
+/// A GCI split from a conjunction: its body, disjuncts, axiom and taker.
+type SplitKey = (Vec<BodyAtom>, Vec<Item>, usize, Taker);
 
 /// A disjunct of a GCI being clausified.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -292,7 +331,7 @@ struct Normaliser<'a, 's> {
     flattened: HashSet<ExprId>,
     /// The GCIs split from a conjunction so far, with their provenance: an equal split
     /// (the same body, disjuncts, axiom and taker) gives the same clause, and is queued once.
-    split: HashSet<(Vec<BodyAtom>, Vec<Item>, usize, Taker)>,
+    split: HashSet<SplitKey>,
     classes: Interner<ClassExpr>,
     ranges: Interner<DataRange>,
     out: Normalised,
@@ -320,6 +359,8 @@ struct Normaliser<'a, 's> {
     irregular_roles: std::cell::OnceCell<HashSet<Term>>,
     clause_index: HashMap<(Vec<BodyAtom>, Vec<HeadAtom>), usize, foldhash::fast::RandomState>,
     expand_up_to: u32,
+    /// [`Options::max_clause_variables`].
+    max_clause_variables: usize,
     /// Definitions unfolded lazily (`Options::lazy_definitions`).
     unfolded: crate::definitions::Unfolded,
     /// What is being read (an axiom, or a queued GCI's taker): what takes a shared name now.
@@ -382,6 +423,7 @@ impl<'a, 's> Normaliser<'a, 's> {
             irregular_roles: Default::default(),
             clause_index: HashMap::default(),
             expand_up_to: Options::default().expand_at_most_up_to,
+            max_clause_variables: Options::default().max_clause_variables,
             unfolded: Default::default(),
             taker: Taker::Axiom(0),
             takers: HashMap::new(),
@@ -415,6 +457,17 @@ impl<'a, 's> Normaliser<'a, 's> {
         self.stopped.is_none()
     }
 
+    /// What `entries` new entries `K ↦ V` of a memo take, with room for its table to double.
+    fn memo_bytes<K, V>(&self, entries: usize) -> usize {
+        entries * 2 * (size_of::<K>() + size_of::<V>() + 1)
+    }
+
+    /// Charges `entries` new entries of a memo before they are added; refused, the task
+    /// stops and they aren't added.
+    fn memo<K, V>(&mut self, entries: usize) -> bool {
+        self.charge(self.memo_bytes::<K, V>(entries))
+    }
+
     /// `item` onto one of the output's lists, its growth charged first; refused, nothing
     /// is pushed and the task stops.
     fn put<T>(&mut self, list: fn(&mut Normalised) -> &mut Vec<T>, item: T) {
@@ -435,7 +488,13 @@ impl<'a, 's> Normaliser<'a, 's> {
         if let Some(id) = self.classes.find(&expr) {
             return ExprId(id);
         }
-        self.charge(entry_bytes::<ClassExpr>(units, size_of::<ExprId>()));
+        // Refused, nothing is interned: the normalisation is stopped, and its output goes;
+        // any expression stands in until its walks end.
+        if !self.charge(entry_bytes::<ClassExpr>(units, size_of::<ExprId>()))
+            && !self.classes.is_empty()
+        {
+            return ExprId(0);
+        }
         ExprId(self.classes.intern(expr))
     }
 
@@ -455,7 +514,11 @@ impl<'a, 's> Normaliser<'a, 's> {
         if let Some(id) = self.ranges.find(&range) {
             return RangeId(id);
         }
-        self.charge(entry_bytes::<DataRange>(units, size_of::<Term>()));
+        if !self.charge(entry_bytes::<DataRange>(units, size_of::<Term>()))
+            && !self.ranges.is_empty()
+        {
+            return RangeId(0);
+        }
         RangeId(self.ranges.intern(range))
     }
 
@@ -503,6 +566,9 @@ impl<'a, 's> Normaliser<'a, 's> {
                     }
                 }
             };
+            if !self.memo::<(ExprId, bool), ExprId>(pending.len()) {
+                return None;
+            }
             self.forms.extend(pending.drain(..).map(|key| (key, found)));
             loop {
                 let Some((keys, then)) = waiting.pop() else {
@@ -511,6 +577,9 @@ impl<'a, 's> Normaliser<'a, 's> {
                 match self.nnf_resume(then, found)? {
                     Step::Done(x) => {
                         found = x;
+                        if !self.memo::<(ExprId, bool), ExprId>(keys.len()) {
+                            return None;
+                        }
                         self.forms.extend(keys.into_iter().map(|key| (key, x)));
                     }
                     Step::Then(x, negated) => {
@@ -1196,7 +1265,9 @@ impl<'a, 's> Normaliser<'a, 's> {
             expr: e,
             positive: true,
         });
-        self.positive.insert(e, q);
+        if self.memo::<ExprId, u32>(1) {
+            self.positive.insert(e, q);
+        }
         self.take(q);
         self.define(
             q,
@@ -1224,7 +1295,9 @@ impl<'a, 's> Normaliser<'a, 's> {
             expr: e,
             positive: false,
         });
-        self.negative.insert(e, q);
+        if self.memo::<ExprId, u32>(1) {
+            self.negative.insert(e, q);
+        }
         self.take(q);
         if let Some((r, _)) = through {
             // `∃R.D ⊑ Q` as `D ⊑ ∀R⁻.Q`: Horn through R⁻'s automaton where D is a
@@ -1365,6 +1438,11 @@ impl<'a, 's> Normaliser<'a, 's> {
                 split.dedup();
                 // A shared conjunction splits into equal GCIs along many paths: each is
                 // queued once, with the provenance that makes its clause.
+                let lists =
+                    gci.body.len() * size_of::<BodyAtom>() + split.len() * size_of::<Item>();
+                if !self.charge(2 * lists + self.memo_bytes::<SplitKey, ()>(1)) {
+                    break;
+                }
                 let key = (gci.body.clone(), split.clone(), gci.source, gci.taker);
                 if self.split.insert(key) {
                     self.queue.push(Gci {
@@ -1471,6 +1549,14 @@ impl<'a, 's> Normaliser<'a, 's> {
                         // Along the automaton of r: its start state at x.
                         let start = self.automaton(r, Item::Expr(c), gci.source);
                         head.push(HeadAtom::Concept(Concept::Fresh(start), Var::X));
+                        continue;
+                    }
+                    // `x`, the successors and data values so far, and this successor: past
+                    // the engines' width, the universal stands for its fresh name.
+                    let width = 2 + next_y as usize + next_v as usize;
+                    if many && width > self.max_clause_variables {
+                        let q = self.fresh_positive(e, gci.source);
+                        head.push(HeadAtom::Concept(Concept::Fresh(q), Var::X));
                         continue;
                     }
                     let Some(ys) = variables(&mut next_y, 1) else {

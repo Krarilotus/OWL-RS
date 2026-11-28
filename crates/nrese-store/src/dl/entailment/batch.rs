@@ -233,48 +233,44 @@ impl Batch {
     }
 }
 
-/// Compiles `ontology` for probes over `classes` and `individuals`, reserving what compiling
-/// holds from `scratch` as each stage's output exists; the program stays reserved (`None`: no
-/// room).
+/// Compiles `ontology` for probes over `classes` and `individuals`, each stage's output
+/// charged to `scratch` before it is made, the copy and the clauses as they grow; the
+/// program stays charged (`None`: no room, and what was charged for the stages is
+/// returned).
 pub(crate) fn compile(
     ontology: &Ontology,
     classes: &[u64],
     individuals: &[u64],
     scratch: &mut nrese_dl::memory::Scratch,
 ) -> Option<Prepared> {
-    use nrese_dl::memory::{normalised_bytes, ontology_bytes};
     #[cfg(test)]
     COMPILATIONS.set(COMPILATIONS.get() + 1);
-    let prepared = tableau::prepared(ontology);
-    let mut copied = 0;
-    scratch
-        .charge(|| {
-            copied = match &prepared {
-                std::borrow::Cow::Owned(copy) => ontology_bytes(copy),
-                std::borrow::Cow::Borrowed(_) => 0,
-            };
-            copied
-        })
-        .ok()?;
-    let normalised = nrese_owl::normalise_with(
-        &prepared,
-        nrese_owl::Options {
+    let before = scratch.bytes();
+    let program = (|| {
+        let prepared = tableau::prepared_charged(ontology, scratch).ok()?;
+        let options = nrese_owl::Options {
             exact_provenance: false,
+            max_clause_variables: tableau::MAX_CLAUSE_VARIABLES,
             ..nrese_owl::Options::default()
-        },
-    );
-    let mut clauses = 0;
-    scratch
-        .charge(|| {
-            clauses = normalised_bytes(&normalised);
-            clauses
-        })
+        };
+        let normalised = nrese_owl::normalise_within(
+            &prepared,
+            options,
+            &mut nrese_owl::Poll::unstopped(),
+            scratch,
+        )
         .ok()?;
-    let program = Prepared::new(&prepared, &normalised, classes, individuals);
-    scratch.charge(|| program.bytes()).ok()?;
-    // The copy and the clauses go; the program stays for the probes.
-    scratch.release(copied + clauses);
-    Some(program)
+        let stages = scratch.bytes() - before;
+        let program = Prepared::charged(&prepared, &normalised, classes, individuals, scratch);
+        // The copy and the clauses go; the program stays for the probes.
+        drop((normalised, prepared));
+        scratch.release(stages);
+        program.ok()
+    })();
+    if program.is_none() {
+        scratch.release(scratch.bytes().saturating_sub(before));
+    }
+    program
 }
 
 /// Ground entailment as a negative class probe. Role values use nominals, including

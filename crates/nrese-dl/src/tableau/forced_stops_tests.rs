@@ -54,6 +54,7 @@ fn stages(o: &Ontology, config: &Config) -> Stages {
         lazy_definitions: false,
         complements: false,
         exact_provenance: false,
+        max_clause_variables: super::MAX_CLAUSE_VARIABLES,
     };
     let normalised =
         normalise_within(o, options, &mut Poll::unstopped(), &mut meter).expect("nothing stops it");

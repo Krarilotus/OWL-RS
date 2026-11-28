@@ -241,3 +241,63 @@ fn the_longest_gap_between_polls_is_short_against_a_second() {
         );
     }
 }
+
+/// The QL readings of an axiom (its coverage, the terms and equalities it concludes) and
+/// the QL TBox's hazards walk each expression once: at a depth whose paths no walk could
+/// count, each shape answers in well under a second. On a thread, so a path walk fails
+/// rather than hangs.
+#[test]
+fn the_ql_readings_of_a_shared_dag_answer_at_any_depth() {
+    for shape in [Shape::Some, Shape::And, Shape::Or] {
+        let (send, receive) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let o = dag(shape, 64);
+            let started = Instant::now();
+            let equating = profile::equating_properties(&o);
+            for axiom in &o.axioms {
+                for rl in [false, true] {
+                    profile::covered(&o, axiom, rl);
+                    profile::concluded_terms(&o, axiom, rl);
+                }
+                profile::concludes_equality(&o, axiom, &equating);
+            }
+            for lists in [false, true] {
+                nrese_owl::ql::Tbox::compile(&o, nrese_owl::ql::Closure { lists }, None);
+            }
+            send.send(started.elapsed()).ok();
+        });
+        let took = receive
+            .recv_timeout(Duration::from_secs(20))
+            .unwrap_or_else(|_| panic!("{shape:?}: no answer within 20 s"));
+        println!("ql readings {shape:?} at depth 64: {took:?}");
+        assert!(took < Duration::from_secs(1), "{shape:?}: {took:?}");
+    }
+}
+
+/// A chain of single-operand intersections `⊓(⊓(… A))`, each level its own axiom's
+/// superclass: the profile walk decides each level once, not each level's whole chain
+/// below it, so 200,000 levels (2·10^10 steps unwrapped level by level) take well under a
+/// second. On a thread, so a quadratic walk fails rather than hangs.
+#[test]
+fn a_chain_of_single_operand_intersections_is_walked_once_a_level() {
+    const LENGTH: u64 = 200_000;
+    let (send, receive) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut o = Ontology::default();
+        let mut x = class(&mut o, ClassExpr::Class(1_000));
+        for i in 0..LENGTH {
+            x = class(&mut o, ClassExpr::And(vec![x]));
+            let c = class(&mut o, ClassExpr::Class(1_000_000 + i));
+            axiom(&mut o, Axiom::SubClassOf(c, x));
+        }
+        let started = Instant::now();
+        let counted = units(&o, profiles);
+        send.send((started.elapsed(), counted)).ok();
+    });
+    let (took, counted) = receive
+        .recv_timeout(Duration::from_secs(20))
+        .expect("no answer within 20 s");
+    println!("profile of a {LENGTH}-level single-operand chain: {took:?}, {counted} units");
+    assert!(took < Duration::from_secs(1), "{took:?}");
+    assert!(counted <= 16 * LENGTH, "{counted} units");
+}
