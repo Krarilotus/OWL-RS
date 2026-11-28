@@ -380,6 +380,7 @@ fn seeds_count_distinct_class_members_against_the_affected_limit() {
     for (subject, object, expected) in [
         (root.clone(), root.clone(), Some(super::MAX_AFFECTED - 1)),
         (root, value.clone(), Some(super::MAX_AFFECTED)),
+        (iri("alias0"), value.clone(), Some(super::MAX_AFFECTED)),
         (iri("extra"), value, None),
     ] {
         tx.insert(Quad::new(subject, predicate.clone(), object, GraphName::DefaultGraph).as_ref());
@@ -427,6 +428,106 @@ fn a_class_above_the_seed_limit_falls_back_within_the_full_validation_envelope()
 #[test]
 fn a_class_and_two_other_endpoints_fall_back_within_the_full_validation_envelope() {
     assert_seed_fallback_within_the_full_validation_envelope(99_999);
+}
+
+/// A named assertion can hide a default copy seen by a SPARQL constraint.
+#[test]
+fn named_assertion_hides_an_expanded_default_copy_from_a_sparql_constraint() {
+    let engine = Engine::new(EngineConfig::default()).unwrap();
+    let mut tx = engine.transaction();
+    compact(&mut tx);
+    insert(
+        &mut tx,
+        ":a :p :o . :b owl:sameAs :a . :h { :other :unrelated :other . }
+         :S sh:targetNode :b ; sh:sparql [ sh:select '''
+             SELECT $this WHERE { FILTER NOT EXISTS { <urn:b> <urn:p> <urn:o> } }
+         ''' ] .",
+    );
+    tx.commit().unwrap();
+
+    let mut tx = engine.transaction();
+    insert(&mut tx, ":h { :b :p :o . }");
+    assert_matches_full(
+        &tx,
+        DEFAULT_DATA,
+        &Resources::default(),
+        crate::Component::Sparql,
+    );
+}
+
+/// Disjoint classes that fit together must fit regardless of representative order.
+#[test]
+fn disjoint_seed_classes_fit_within_the_full_validation_envelope() {
+    let engine = Engine::new(EngineConfig::default()).unwrap();
+    let mut tx = engine.transaction();
+    compact(&mut tx);
+    let iri = |name: &str| NamedNode::new_unchecked(format!("urn:{name}"));
+    let large = iri("largeRep");
+    let small = iri("smallRep");
+    let alias = iri("largeAlias");
+    let [large_id, small_id, alias_id] =
+        [&large, &small, &alias].map(|node| tx.intern(node.as_ref().into()));
+    assert!(large_id < small_id && small_id < alias_id);
+    insert(
+        &mut tx,
+        ":largeRep owl:sameAs :largeAlias . :S sh:targetNode :largeAlias ; sh:closed true .",
+    );
+    let same_as = NamedNode::new_unchecked(SAME_AS);
+    for (root, prefix, count) in [(large, "large", 47_998), (small, "small", 6_999)] {
+        for i in 0..count {
+            tx.insert(
+                Quad::new(
+                    root.clone(),
+                    same_as.clone(),
+                    iri(&format!("{prefix}{i}")),
+                    GraphName::DefaultGraph,
+                )
+                .as_ref(),
+            );
+        }
+    }
+    tx.commit().unwrap();
+
+    let mut tx = engine.transaction();
+    let classes = tx.base().equality_classes().unwrap();
+    assert_eq!(classes.representative(alias_id), large_id);
+    assert_eq!(classes.members_of(&large_id.raw()).len(), 48_000);
+    assert_eq!(classes.members_of(&small_id.raw()).len(), 7_000);
+    insert(&mut tx, ":g { :largeAlias :p :smallRep . }");
+    let graph = tx.lookup(iri("g").as_ref().into()).unwrap();
+    let resources = Resources {
+        memory: nrese_exec::Envelope::new(Some(512 * 1024), None),
+        ..Resources::default()
+    };
+    assert_matches_full(
+        &tx,
+        Selection::of(GraphSelector::Exact(graph)),
+        &resources,
+        crate::Component::Closed,
+    );
+}
+
+fn assert_matches_full(
+    tx: &Transaction<'_>,
+    data: Selection,
+    resources: &Resources,
+    component: crate::Component,
+) {
+    let before = tx.base();
+    let after = tx.pending_snapshot();
+    assert!(before.shares_equality(&after));
+    let shapes = compile(before, DEFAULT).unwrap();
+    let full = |view| crate::validate(view, &shapes, data, resources).unwrap();
+    let earlier = full(before);
+    let later = full(&after);
+    assert!(earlier.results.is_empty(), "{earlier:?}");
+    assert_eq!(later.results.len(), 1, "{later:?}");
+    assert_eq!(later.results[0].component.as_str(), component.iri());
+    let changed: Vec<_> = tx.inserted().collect();
+    let report =
+        crate::validate_changes(before, &after, &shapes, data, &changed, resources).unwrap();
+    assert_eq!(keys(&report), keys(&later));
+    assert!(report.failures.is_empty());
 }
 
 fn assert_seed_fallback_within_the_full_validation_envelope(class_size: usize) {
