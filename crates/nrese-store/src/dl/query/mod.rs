@@ -1181,7 +1181,9 @@ fn conditions(
     if let Some(reason) = told.filter(|_| read.iter().any(literals)) {
         completeness.incomplete(source, reason.to_owned());
     }
-    if let Some(target) = unread_import(snapshot, access) {
+    if (completeness.regime != Some(Owl2Ql) || access.is_some())
+        && let Some(target) = unread_import(snapshot, access)
+    {
         completeness.incomplete(
             source,
             format!(
@@ -1199,30 +1201,11 @@ fn conditions(
                 .to_owned(),
         );
     }
-    let ill_typed = certificate.filter(|_| matches!(completeness.regime, Some(Owl2Dl | Owl2Ql)));
+    let ill_typed = certificate.filter(|_| completeness.regime == Some(Owl2Dl));
     let found = ill_typed.map(|c| {
         let memory = store.memory_stop();
         c.ill_typed(snapshot, &|| memory.exceeded())
     });
-    use crate::{ConsistencyStatus::Undecided, WhyUndecided::NoQlDecider};
-    if completeness.regime == Some(Owl2Ql)
-        && found.is_some()
-        && matches!(
-            store.consistency_at(snapshot, found),
-            Undecided {
-                why: NoQlDecider,
-                ..
-            }
-        )
-    {
-        completeness.incomplete(
-            "consistency",
-            format!(
-                "{}, and inconsistent data entail every answer",
-                NoQlDecider.text(0)
-            ),
-        );
-    }
     match found {
         Some(Some(None)) | None => {}
         Some(None) => completeness.incomplete(source, UNCHECKED.to_owned()),
@@ -1407,19 +1390,38 @@ fn unread_import(
     snapshot: &Snapshot,
     access: Option<&nrese_sparql::GraphAccess>,
 ) -> Option<String> {
+    unread_imports(snapshot, access, &|| false)
+        .next()
+        .map(|target| {
+            snapshot
+                .decode(target)
+                .map_or_else(|| format!("term {}", target.raw()), |t| t.to_string())
+        })
+}
+
+pub(crate) fn unread_imports<'a>(
+    snapshot: &'a Snapshot,
+    access: Option<&'a nrese_sparql::GraphAccess>,
+    stop: &'a dyn Fn() -> bool,
+) -> impl Iterator<Item = TermId> + 'a {
     let id = |iri: &str| snapshot.lookup(NamedNodeRef::new_unchecked(iri).into());
-    let imports = id("http://www.w3.org/2002/07/owl#imports")?;
-    let readable = |g: TermId| access.is_none_or(|a| a.allows_id(snapshot, g));
-    let held = |pattern: QuadPattern| {
+    let imports = id("http://www.w3.org/2002/07/owl#imports");
+    let readable = move |g: TermId| access.is_none_or(|a| a.allows_id(snapshot, g));
+    let held = move |pattern: QuadPattern| {
         (snapshot.quads_for_pattern_in(ReadModel::Asserted, &pattern)).any(|q| readable(q.graph))
     };
     let (ty, ontology) = (id(RDF_TYPE), id("http://www.w3.org/2002/07/owl#Ontology"));
     let version = id("http://www.w3.org/2002/07/owl#versionIRI");
-    let pattern = any_graph(None, Some(imports), None);
-    (snapshot.quads_for_pattern_in(ReadModel::Asserted, &pattern))
-        .filter(|q| readable(q.graph))
+    imports
+        .into_iter()
+        .flat_map(move |imports| {
+            let pattern = any_graph(None, Some(imports), None);
+            snapshot.quads_for_pattern_in(ReadModel::Asserted, &pattern)
+        })
+        .take_while(move |_| !stop())
+        .filter(move |q| readable(q.graph))
         .map(|q| q.object)
-        .find(|&target| {
+        .filter(move |&target| {
             let built_in = matches!(snapshot.decode(target), Some(Term::NamedNode(iri))
                 if BUILT_IN_ONTOLOGIES.contains(&iri.as_str().trim_end_matches('#')));
             let header = || {
@@ -1429,11 +1431,6 @@ fn unread_import(
             let versioned =
                 || version.is_some_and(|v| held(any_graph(None, Some(v), Some(target))));
             !(built_in || header() || versioned())
-        })
-        .map(|target| {
-            snapshot
-                .decode(target)
-                .map_or_else(|| format!("term {}", target.raw()), |t| t.to_string())
         })
 }
 

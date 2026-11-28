@@ -21,7 +21,7 @@
 //! | `rdfs-full` | every RDFS entailment rule (RDF 1.1 Semantics §9.2) and the finite RDF and RDFS axiomatic triples |
 //! | `rdfs-plus` | `rdfs` with equality, inverse, symmetric, transitive, functional and inverse functional properties, equivalent classes and properties |
 //! | `owl-horst` | `rdfs-plus` with `hasValue`, `someValuesFrom` and `allValuesFrom` (ter Horst's pD*) |
-//! | `owl2-ql` | what OWL 2 QL axioms entail without inventing individuals: hierarchies, domains, ranges, inverses, reflexive properties, `someValuesFrom owl:Thing`, and checks for disjointness, complements and an empty `owl:Thing`; the built-in rules skip annotation assertions, an annotation property's domain or range, and sub-property axioms with one at either end (Direct Semantics §1; `guard_annotation_readings`); user rules on top are left as written |
+//! | `owl2-ql` | what OWL 2 QL axioms entail without inventing individuals: hierarchies, domains, ranges, inverses, reflexive properties and `someValuesFrom owl:Thing`; the built-in rules skip annotation assertions, an annotation property's domain or range, and sub-property axioms with one at either end (Direct Semantics §1; `guard_annotation_readings`); user rules on top are left as written |
 //! | `owl2-rl` | the OWL 2 RL/RDF rules |
 //!
 //! Every ruleset is validated by the tests: it parses, every rule is safe, and the
@@ -545,8 +545,8 @@ prp-refl-i: (?p rdf:type owl:ReflexiveProperty), (?x rdf:type owl:NamedIndividua
             -> (?x ?p ?x)
 "#;
 
-/// OWL 2 QL, materialised: its axioms without the existentials on the right of
-/// `SubClassOf` (they would invent individuals), and its consistency checks.
+/// The materialised OWL 2 QL rules, without existential conclusions that invent individuals.
+#[rustfmt::skip]
 pub const OWL2_QL: &[&str] = &[
     "prp-dom",
     "prp-rng",
@@ -556,17 +556,10 @@ pub const OWL2_QL: &[&str] = &[
     "prp-inv1",
     "prp-inv2",
     "prp-symp",
-    "prp-asyp",
-    "prp-irp",
-    "prp-pdw",
-    "cls-com",
-    "cls-nothing2",
-    "cls-thing-empty",
     "cls-svf2",
     "cax-sco",
     "cax-eqc1",
     "cax-eqc2",
-    "cax-dw",
     "scm-cls",
     "scm-sco",
     "scm-eqc1",
@@ -726,10 +719,9 @@ mod tests {
     }
 
     /// OWL 2 Direct Semantics §2.2, OWL 2 RDF-Based Semantics Table 5.2 and RDF 1.1
-    /// Semantics §5: `owl:Thing` is nonempty. Completing a subclass chain that puts it
-    /// inside `owl:Nothing` makes the ontology inconsistent under both profiles.
+    /// The QL rules only maintain the closure. The RL rules detect an empty `owl:Thing`.
     #[test]
-    fn a_subclass_delta_making_owl_thing_empty_is_inconsistent() {
+    fn the_ql_rules_do_not_report_an_empty_owl_thing_as_a_violation() {
         use crate::delta::{MemoryBase, Rules, update};
         use crate::eval::Schema;
         use crate::ir::parse_triple;
@@ -763,8 +755,8 @@ mod tests {
         });
         assert_eq!(
             consistent,
-            [false, false],
-            "completing the subclass chain must make the ontology inconsistent"
+            [true, false],
+            "completing the subclass chain yields a rule violation only under OWL 2 RL"
         );
     }
 

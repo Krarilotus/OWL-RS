@@ -118,10 +118,13 @@ fn run(
             invalid: Some(nrese_store::InvalidStatements::Strict),
         })
         .map_err(|e| format!("premise: {e}"))?;
-    let report = store
+    store
         .rematerialise(Ruleset::Owl2Ql)
         .map_err(|e| e.to_string())?;
-    let inconsistent = report.violations > 0;
+    let inconsistent = matches!(
+        store.consistency(),
+        nrese_store::ConsistencyStatus::Inconsistent { .. }
+    );
     let mut entailed = |text: &str| -> Result<bool, String> {
         let conclusion = parse_rdf_xml(text)?;
         if let Some(statements) = query_shaped(&conclusion) {
@@ -155,10 +158,7 @@ fn run(
     for kind in &case.kinds {
         match kind.as_str() {
             "ConsistencyTest" if inconsistent => {
-                return Err(format!(
-                    "{} violations in a consistent ontology",
-                    report.violations
-                ));
+                return Err("the ontology was found inconsistent".to_owned());
             }
             "InconsistencyTest" if !inconsistent => {
                 return Err("the inconsistency isn't found".to_owned());

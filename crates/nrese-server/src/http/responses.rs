@@ -245,20 +245,16 @@ pub fn build_ready_response(
     Ok(ReadyResponse {
         status: readiness_status(state.is_started(), || publication.quarantined),
         consistency: consistency.as_str(),
-        violations: match consistency {
-            nrese_store::ConsistencyStatus::Inconsistent { violations } => Some(violations),
-            nrese_store::ConsistencyStatus::Undecided { violations, why }
-                if why != nrese_store::WhyUndecided::NoQlDecider =>
-            {
-                Some(violations)
+        violations: publication.violations,
+        consistency_reason: if publication.rule_policy_held {
+            Some("the asserted data violate the user rule policy".to_owned())
+        } else {
+            match consistency {
+                nrese_store::ConsistencyStatus::Undecided { violations, why } => {
+                    Some(why.text(violations))
+                }
+                _ => None,
             }
-            _ => None,
-        },
-        consistency_reason: match consistency {
-            nrese_store::ConsistencyStatus::Undecided { violations, why } => {
-                Some(why.text(violations))
-            }
-            _ => None,
         },
         undecided: publication.undecided,
         revision: publication.revision,

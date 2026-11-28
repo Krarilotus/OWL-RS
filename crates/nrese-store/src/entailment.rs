@@ -7,9 +7,8 @@
 //!   is complete for ground atomic conclusions from RL premises (theorem PR1 of OWL 2
 //!   Profiles §4.3).
 //! - **Negative statements** the rules never derive are decided by refutation: their
-//!   opposite is added in a speculative transaction (never committed), the reasoner
-//!   maintains the closure over it, and a violated consistency rule refutes the opposite.
-//!   Where the rules cannot refute it, the negative statement is undecided.
+//!   opposite is added in a speculative transaction. Under OWL 2 QL the consistency
+//!   decider assesses that alternate ontology. Other rule routes look for a rule violation.
 //!   The forms recognised:
 //!   - `a owl:differentFrom b`, by adding `a owl:sameAs b`;
 //!   - `owl:AllDifferent` with `owl:members` or `owl:distinctMembers`, each pair so;
@@ -22,8 +21,8 @@
 //! the Direct Semantics (an annotation property's domain puts its
 //! subjects in the closure, for one): the DL engines decide the whole conclusion
 //! ([`StoreService::entails_dl`]), an [`StoreError::Undecided`] error where they can't,
-//! within one `dl.timeout` from the call. A store whose rules' consistency is undecided
-//! gives no answer in any mode.
+//! within one `dl.timeout` from the call. Under OWL 2 QL a refutation certificate can
+//! prove entailment even when the published consistency verdict is undecided.
 //! Refutation uses the store's process-memory watch; interruption is an error, never
 //! a negative entailment answer or an assumed-unreachable panic.
 
@@ -31,10 +30,10 @@ use std::collections::HashSet;
 use std::sync::Arc;
 
 use nrese_dl::limits::Deadline;
-use nrese_engine::Snapshot;
+use nrese_engine::{QuadPattern, ReadModel, Snapshot};
 use nrese_rdf::vocab::{owl, rdf};
-use nrese_rdf::{GraphName, NamedOrBlankNode, Quad, Term, Triple};
-use nrese_reasoner::RuleProgram;
+use nrese_rdf::{GraphName, NamedNode, NamedNodeRef, NamedOrBlankNode, Quad, Term, Triple};
+use nrese_reasoner::{RuleProgram, rulesets::Ruleset};
 use nrese_sparql::{QueryOptions, QueryResults};
 use nrese_sparql_syntax::SparqlParser;
 
@@ -62,8 +61,23 @@ impl Entailment {
 #[derive(Debug, Default)]
 struct Split {
     positive: Vec<Triple>,
-    /// Sets of statements whose addition must make the data inconsistent.
-    refutations: Vec<Vec<Triple>>,
+    refutations: Vec<Opposite>,
+}
+
+/// The assertion whose addition must make the data inconsistent.
+#[derive(Debug)]
+enum Opposite {
+    Class(Triple),
+    Property(Triple),
+    Equality(Triple),
+}
+
+impl Opposite {
+    fn triple(&self) -> &Triple {
+        match self {
+            Self::Class(t) | Self::Property(t) | Self::Equality(t) => t,
+        }
+    }
 }
 
 impl StoreService {
@@ -131,7 +145,16 @@ impl StoreService {
         // Under owl2-dl the closure is no proof, its inconsistency included: the DL engines
         // decide, the premise's consistency too.
         let decided = crate::dl::query::Revision::Committed(at);
-        let rules = if let crate::ConsistencyStatus::Undecided { violations, why } = consistency {
+        let rules = if program.base() == Some(Ruleset::Owl2Ql) && dl.is_none() {
+            let published = self
+                .assess(decided, Evidence::Publication(None))
+                .consistency();
+            if matches!(published, crate::ConsistencyStatus::Inconsistent { .. }) {
+                RulesEntailment::InconsistentPremise
+            } else {
+                self.shown_by_rules(at, program, &split(conclusion))?
+            }
+        } else if let crate::ConsistencyStatus::Undecided { violations, why } = consistency {
             RulesEntailment::Undecided(why.text(violations))
         } else if let Some(deadline) = dl {
             let evidence = self.entails_dl_at(at, conclusion, deadline)?;
@@ -169,14 +192,19 @@ impl StoreService {
         if !asked {
             return Ok(RulesEntailment::Closure(false));
         }
+        let mut certificates = Vec::new();
         for opposite in &split.refutations {
-            if !self.refutes(at, program, opposite)? {
-                return Ok(RulesEntailment::Undecided(
-                    "the rules did not refute the opposite of the conclusion".to_owned(),
-                ));
+            match self.refutes(at, program, opposite)? {
+                RulesEntailment::Closure(true) => {}
+                RulesEntailment::QlRefuted(proofs) => certificates.extend(proofs),
+                evidence => return Ok(evidence),
             }
         }
-        Ok(RulesEntailment::Closure(true))
+        if certificates.is_empty() {
+            Ok(RulesEntailment::Closure(true))
+        } else {
+            Ok(RulesEntailment::QlRefuted(certificates))
+        }
     }
 
     /// Whether the materialised data at `at` matches `pattern`, blank nodes read as variables.
@@ -195,15 +223,16 @@ impl StoreService {
         }
     }
 
-    /// Whether adding `opposite` to the data at `at` makes it inconsistent under `program`:
-    /// the reasoner maintains the closure over a speculative transaction, which is dropped.
-    /// Undecided if the speculative transaction reads a different stack than `at`.
+    /// Evidence from adding the opposite to a private or speculative transaction at `at`.
     fn refutes(
         &self,
         at: &Snapshot,
         program: &RuleProgram,
-        opposite: &[Triple],
-    ) -> StoreResult<bool> {
+        opposite: &Opposite,
+    ) -> StoreResult<RulesEntailment> {
+        if program.base() == Some(Ruleset::Owl2Ql) && !matches!(opposite, Opposite::Equality(_)) {
+            return self.refutes_ql(at, program, opposite);
+        }
         let memory = self.memory_stop();
         let (stop, room) = (|| memory.exceeded(), || memory.room());
         let operation = nrese_reasoner::eval::OperationStop::new(&stop).within(&room);
@@ -217,15 +246,14 @@ impl StoreService {
         if tx.base().identity() != at.identity() {
             return Err(StoreError::Undecided(CHANGED.to_owned()));
         }
-        for t in opposite {
-            let quad = Quad::new(
-                t.subject.clone(),
-                t.predicate.clone(),
-                t.object.clone(),
-                GraphName::DefaultGraph,
-            );
-            tx.insert(quad.as_ref());
-        }
+        let triple = opposite.triple();
+        let quad = Quad::new(
+            triple.subject.clone(),
+            triple.predicate.clone(),
+            triple.object.clone(),
+            GraphName::DefaultGraph,
+        );
+        tx.insert(quad.as_ref());
         let compiled = crate::reasoning::Program::compile(program, &|term| tx.intern(term))
             .hiding_unnamed_classes(config.hide_unnamed_classes)
             .map_err(|interrupted| self.interruption_refusal(interrupted))?
@@ -242,7 +270,134 @@ impl StoreService {
                     limit: nrese_exec::memory::process_limit().unwrap_or(0),
                 })
         })?;
-        Ok(!done.violations.consistent())
+        if done.violations.consistent() {
+            Ok(RulesEntailment::Undecided(
+                "the rules did not refute the opposite of the conclusion".to_owned(),
+            ))
+        } else {
+            Ok(RulesEntailment::Closure(true))
+        }
+    }
+
+    /// The opposite is the executed route's evidence. It does not publish a basis.
+    fn refutes_ql(
+        &self,
+        at: &Snapshot,
+        program: &RuleProgram,
+        opposite: &Opposite,
+    ) -> StoreResult<RulesEntailment> {
+        use crate::ql_consistency::Verdict;
+        let memory = self.memory_stop();
+        let stop = || memory.exceeded();
+        let budget = Arc::new(self.envelope(None).part());
+        let mut tx = self.engine().speculative_over(at, Arc::clone(&budget))?;
+        let triple = opposite.triple();
+        if let Opposite::Class(_) = opposite {
+            // For the question a : ¬C, its opposite is a : C. Introduce a fresh X
+            // below C and assert X(a). This keeps the class assertion an assertion
+            // when C is a reserved name that rdf:type would read as a declaration.
+            let class = (0..)
+                .map(|i| NamedNode::new_unchecked(format!("urn:nrese:ql-opposite:{i}")))
+                .find(|name| {
+                    tx.lookup(name.as_ref().into()).is_none()
+                        && !matches!(&triple.subject, NamedOrBlankNode::NamedNode(n) if n == name)
+                        && !matches!(&triple.object, Term::NamedNode(n) if n == name)
+                })
+                .expect("the finite vocabulary leaves a fresh name");
+            let below = Quad::new(
+                class.clone(),
+                nrese_rdf::vocab::rdfs::SUB_CLASS_OF.into_owned(),
+                triple.object.clone(),
+                GraphName::DefaultGraph,
+            );
+            tx.try_insert(below.as_ref())?;
+            if let Term::NamedNode(name) = &triple.object
+                && name.as_str() == "http://www.w3.org/2002/07/owl#AnnotationProperty"
+                && let Some(annotation) = at.lookup(name.as_ref().into())
+            {
+                // The OWL mapper omits this reserved class. In the RDF reading,
+                // anything disjoint from it is also disjoint from its subclass X.
+                let disjoint =
+                    NamedNodeRef::new_unchecked("http://www.w3.org/2002/07/owl#disjointWith");
+                if let Some(predicate) = at.lookup(disjoint.into()) {
+                    let mut forward = QuadPattern::all();
+                    forward.predicate = Some(predicate);
+                    forward.subject = Some(annotation);
+                    let mut reverse = forward;
+                    reverse.subject = None;
+                    reverse.object = Some(annotation);
+                    let peers = at
+                        .quads_for_pattern_in(ReadModel::Asserted, &forward)
+                        .map(|quad| quad.object)
+                        .chain(
+                            at.quads_for_pattern_in(ReadModel::Asserted, &reverse)
+                                .map(|quad| quad.subject),
+                        );
+                    for peer in peers {
+                        if stop() {
+                            return Err(memory
+                                .error(nrese_reasoner::delta::Interrupted::default())
+                                .unwrap_or(StoreError::MaterialisationCancelled));
+                        }
+                        if let Some(Term::NamedNode(peer)) = at.decode(peer) {
+                            let denial = Quad::new(
+                                class.clone(),
+                                disjoint.into_owned(),
+                                peer,
+                                GraphName::DefaultGraph,
+                            );
+                            tx.try_insert(denial.as_ref())?;
+                        }
+                    }
+                }
+            }
+            let assertion = Quad::new(
+                triple.subject.clone(),
+                rdf::TYPE.into_owned(),
+                class,
+                GraphName::DefaultGraph,
+            );
+            tx.try_insert(assertion.as_ref())?;
+        } else {
+            let quad = Quad::new(
+                triple.subject.clone(),
+                triple.predicate.clone(),
+                triple.object.clone(),
+                GraphName::DefaultGraph,
+            );
+            tx.try_insert(quad.as_ref())?;
+        }
+        let snapshot = tx.pending_snapshot()?;
+        let assessment = self
+            .ql_assessment(&snapshot, &program.name(), &budget, &stop)
+            .map_err(|error| match error {
+                StoreError::MaterialisationCancelled => memory
+                    .error(nrese_reasoner::delta::Interrupted::default())
+                    .unwrap_or(error),
+                error => error,
+            })?
+            .expect("a QL conclusion on the primary");
+        match assessment.verdict {
+            Verdict::Inconsistent => {
+                let certificate = assessment
+                    .explanation(&|id| snapshot.decode(id))
+                    .expect("a refuted opposite has a certificate");
+                Ok(RulesEntailment::QlRefuted(vec![certificate]))
+            }
+            Verdict::Consistent
+                if matches!(&triple.subject, NamedOrBlankNode::NamedNode(_))
+                    && matches!(&triple.object, Term::NamedNode(_) | Term::Literal(_)) =>
+            {
+                Ok(RulesEntailment::QlCountermodel)
+            }
+            Verdict::Consistent => Ok(RulesEntailment::Undecided(
+                "the opposite does not decide an existential conclusion".to_owned(),
+            )),
+            Verdict::Undecided => Ok(RulesEntailment::Undecided(format!(
+                "consistency of the opposite under OWL 2 QL is undecided ({})",
+                assessment.causes().join(", ")
+            ))),
+        }
     }
 }
 
@@ -327,7 +482,7 @@ fn split(conclusion: &[Triple]) -> Split {
             && matches!(t.object, Term::NamedNode(_))
             && let Some(opposite) = same_as(&t.subject.clone().into(), &t.object)
         {
-            split.refutations.push(vec![opposite]);
+            split.refutations.push(Opposite::Equality(opposite));
             used.insert(i);
         }
         // [] a owl:AllDifferent; owl:members (a b ...).
@@ -338,7 +493,7 @@ fn split(conclusion: &[Triple]) -> Split {
                 for (i, a) in members.iter().enumerate() {
                     for b in &members[i + 1..] {
                         if let Some(opposite) = same_as(a, b) {
-                            split.refutations.push(vec![opposite]);
+                            split.refutations.push(Opposite::Equality(opposite));
                         }
                     }
                 }
@@ -354,11 +509,11 @@ fn split(conclusion: &[Triple]) -> Split {
         {
             let class = NamedOrBlankNode::BlankNode(c.clone());
             if let Some(Term::NamedNode(complemented)) = object_of(&class, owl::COMPLEMENT_OF) {
-                split.refutations.push(vec![Triple::new(
+                split.refutations.push(Opposite::Class(Triple::new(
                     t.subject.clone(),
                     rdf::TYPE.into_owned(),
                     complemented.clone(),
-                )]);
+                )));
                 used.insert(i);
                 used.extend(about(&class));
             }
@@ -373,9 +528,11 @@ fn split(conclusion: &[Triple]) -> Split {
             if let (Some(Term::NamedNode(a)), Some(Term::NamedNode(p)), Some(b)) =
                 (source, property, target)
             {
-                split
-                    .refutations
-                    .push(vec![Triple::new(a.clone(), p.clone(), b.clone())]);
+                split.refutations.push(Opposite::Property(Triple::new(
+                    a.clone(),
+                    p.clone(),
+                    b.clone(),
+                )));
                 used.extend(about(node));
             }
         }
@@ -851,7 +1008,7 @@ mod memory_tests {
             let result = store.refutes(
                 &store.engine().snapshot(),
                 &Ruleset::Owl2Rl.into(),
-                std::slice::from_ref(&opposite),
+                &Opposite::Equality(opposite.clone()),
             );
             let diagnostic = store.equality_report(Ruleset::Owl2Rl);
             if limit == 1 {
@@ -861,7 +1018,7 @@ mod memory_tests {
                 ));
                 assert_eq!(diagnostic, "equality: stopped by the process memory limit");
             } else {
-                assert!(!result.unwrap());
+                assert!(matches!(result, Ok(RulesEntailment::Undecided(_))));
                 assert!(diagnostic.contains("replicated closure"));
                 assert!(!diagnostic.contains("stopped"));
             }

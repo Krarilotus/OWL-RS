@@ -32,6 +32,23 @@ pub(crate) enum Cause {
     CustomRules,
 }
 
+impl Cause {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::OmittedPositive => "omitted-positive",
+            Self::OmittedNegative => "omitted-negative",
+            Self::Residue => "residue",
+            Self::TwoKinds => "two-kinds",
+            Self::GlobalRestriction => "global-restriction",
+            Self::UnknownDatatype => "unknown-datatype",
+            Self::Unsupported => "unsupported",
+            Self::InvalidLiteral => "invalid-literal",
+            Self::Unresolved => "unresolved",
+            Self::CustomRules => "custom-rules",
+        }
+    }
+}
+
 #[derive(Debug, Default)]
 pub(crate) struct Omissions {
     pub causes: BTreeSet<Cause>,
@@ -97,6 +114,94 @@ pub(crate) struct QlAssessment {
     pub keys: BTreeSet<ClashKey>,
     pub supports: KeySupports,
     pub certificate: Option<Certificate>,
+}
+
+impl QlAssessment {
+    pub(crate) fn status(&self) -> crate::ConsistencyStatus {
+        use crate::ConsistencyStatus;
+        match self.verdict {
+            Verdict::Consistent => ConsistencyStatus::Consistent,
+            Verdict::Inconsistent => ConsistencyStatus::Inconsistent {
+                violations: self
+                    .certificate
+                    .as_ref()
+                    .map_or(0, |proof| proof.keys.len()),
+            },
+            Verdict::Undecided => ConsistencyStatus::Undecided {
+                violations: 0,
+                why: crate::WhyUndecided::OutsideQl,
+            },
+        }
+    }
+
+    pub(crate) fn causes(&self) -> Vec<&'static str> {
+        self.omissions
+            .causes
+            .iter()
+            .map(|cause| cause.as_str())
+            .collect()
+    }
+
+    pub(crate) fn mark(
+        &self,
+        snapshot: &Snapshot,
+        status: &mut nrese_sparql::Completeness,
+        reads: (&nrese_sparql_syntax::Query, &query::Reads),
+    ) {
+        match self.verdict {
+            Verdict::Consistent => return,
+            Verdict::Inconsistent => status.incomplete(
+                "consistency",
+                "the asserted data are inconsistent under OWL 2 QL".to_owned(),
+            ),
+            Verdict::Undecided => status.incomplete(
+                "consistency",
+                format!(
+                    "consistency under OWL 2 QL is undecided ({})",
+                    self.causes().join(", ")
+                ),
+            ),
+        }
+        if let Some(&target) = self.unresolved.first() {
+            let target = snapshot
+                .decode(target)
+                .map_or_else(|| format!("term {}", target.raw()), |term| term.to_string());
+            status.incomplete(
+                "rules",
+                format!("the store holds owl:imports {target}, and no ontology with that IRI is loaded: its axioms take no part in reasoning"),
+            );
+        }
+        query::negation_rule(status, reads, "consistency");
+    }
+
+    pub(crate) fn explanation(
+        &self,
+        decode: &dyn Fn(TermId) -> Option<RdfTerm>,
+    ) -> Option<nrese_reasoner::RejectExplanation> {
+        let proof = self.certificate.as_ref()?;
+        let key = proof.keys.first()?;
+        let evidence = proof
+            .statements
+            .iter()
+            .filter_map(|statement| {
+                let [subject, predicate, object] =
+                    statement.triple.map(|id| decode(TermId::from_raw(id)));
+                Some(nrese_reasoner::RejectEvidence {
+                    role: "premise",
+                    subject: subject?.to_string(),
+                    predicate: predicate?.to_string(),
+                    object: object?.to_string(),
+                    origin: "asserted".to_owned(),
+                })
+            })
+            .collect();
+        Some(nrese_reasoner::RejectExplanation {
+            summary: format!("OWL 2 QL clash: {}", key.denial),
+            violated_constraint: key.denial.clone(),
+            focus_resource: key.individuals.join(", "),
+            evidence,
+        })
+    }
 }
 
 fn check_stop(stop: &dyn Fn() -> bool) -> StoreResult<()> {

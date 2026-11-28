@@ -20,8 +20,10 @@ pub struct Claim {
     status: Completeness,
     reported: bool,
     consistency: ConsistencyStatus,
+    ql: Option<super::ConsistencyReport>,
     dl_verdict: Option<Verdict>,
     entailment: Option<Entailment>,
+    entailment_certificates: Vec<nrese_reasoner::RejectExplanation>,
     dl_answer: Option<crate::dl::entailment::Entailed>,
 }
 
@@ -34,9 +36,20 @@ impl std::ops::Deref for Claim {
 }
 
 impl Claim {
-    /// The rules' consistency assessment of the publication.
+    /// The consistency assessment of the publication.
     pub fn consistency(&self) -> ConsistencyStatus {
         self.consistency
+    }
+
+    /// The OWL 2 QL assessment of this publication, where it applies.
+    pub fn ql_report(&self) -> Option<&super::ConsistencyReport> {
+        self.ql.as_ref()
+    }
+
+    pub(crate) fn consistency_report(&self) -> super::ConsistencyReport {
+        self.ql
+            .clone()
+            .unwrap_or_else(|| super::ConsistencyReport::of(self.consistency, Vec::new()))
     }
 
     /// The Direct Semantics verdict, where the route has one.
@@ -49,14 +62,16 @@ impl Claim {
     }
 
     pub(crate) fn entailment(&self) -> crate::StoreResult<Entailment> {
-        self.entailment.ok_or_else(|| {
-            let why = self
-                .status
-                .reasons
-                .first()
-                .map_or("entailment was not decided", |reason| reason.text.as_str());
-            crate::StoreError::Undecided(why.to_owned())
-        })
+        self.entailment
+            .or_else(|| (!self.entailment_certificates.is_empty()).then_some(Entailment::Entailed))
+            .ok_or_else(|| {
+                let why = self
+                    .status
+                    .reasons
+                    .first()
+                    .map_or("entailment was not decided", |reason| reason.text.as_str());
+                crate::StoreError::Undecided(why.to_owned())
+            })
     }
 
     pub(crate) fn dl_answer(&self) -> Option<&crate::dl::entailment::Entailed> {
@@ -99,6 +114,8 @@ pub(crate) enum Evidence<'a> {
 
 pub(crate) enum RulesEntailment {
     Closure(bool),
+    QlRefuted(Vec<nrese_reasoner::RejectExplanation>),
+    QlCountermodel,
     InconsistentPremise,
     Undecided(String),
 }
@@ -106,7 +123,14 @@ pub(crate) enum RulesEntailment {
 impl StoreService {
     pub(crate) fn assess(&self, at: Revision<'_>, evidence: Evidence<'_>) -> Claim {
         let snapshot = at.snapshot();
+        let basis = at.base();
+        let ql = super::Certificate::of(basis)
+            .and_then(|_| super::ReadBasis::of(basis).and_then(|basis| basis.ql.as_deref()));
+        let ql_report = matches!(&evidence, Evidence::Publication(_))
+            .then(|| ql.map(|ql| super::ConsistencyReport::of(ql.status(), ql.causes())))
+            .flatten();
         let mut entailment = None;
+        let mut entailment_certificates = Vec::new();
         let mut dl_answer = None;
         let (status, consistency, dl_verdict) = match evidence {
             Evidence::Query {
@@ -115,7 +139,19 @@ impl StoreService {
                 rewritten,
                 cache,
             } => {
-                let status = self.compose_query_status(prepared, at, route);
+                let mut status = self.compose_query_status(prepared, at, route);
+                if let (Some(ql), Some(status)) = (ql, status.as_mut()) {
+                    if prepared.access().is_none() {
+                        ql.mark(basis, status, prepared.reads());
+                    } else if ql.verdict == crate::ql_consistency::Verdict::Inconsistent {
+                        status.incomplete(
+                            "consistency",
+                            "the store is in quarantine, so no read is certified complete"
+                                .to_owned(),
+                        );
+                        crate::dl::query::negation_rule(status, prepared.reads(), "consistency");
+                    }
+                }
                 if let Some(cache) = cache {
                     *cache = context_outside_dl(status.as_ref(), rewritten);
                 }
@@ -125,7 +161,12 @@ impl StoreService {
                     rewritten,
                     self.config.equality_compact,
                 );
-                (told, ConsistencyStatus::Unknown, None)
+                let consistency = if prepared.access().is_none() {
+                    ql.map_or(ConsistencyStatus::Unknown, |ql| ql.status())
+                } else {
+                    ConsistencyStatus::Unknown
+                };
+                (told, consistency, None)
             }
             Evidence::DlQuery {
                 prepared,
@@ -162,7 +203,11 @@ impl StoreService {
                 (Some(status), ConsistencyStatus::Unknown, Some(verdict))
             }
             Evidence::Printed { query, mut status } => {
-                status.regime = Some(nrese_sparql::Regime::Owl2Rl);
+                status.regime = Some(if ql.is_some() {
+                    nrese_sparql::Regime::Owl2Ql
+                } else {
+                    nrese_sparql::Regime::Owl2Rl
+                });
                 let reads = crate::dl::query::Reads::default();
                 crate::dl::query::certify_report(
                     Some(&mut status),
@@ -170,19 +215,41 @@ impl StoreService {
                     Some(snapshot),
                     self,
                 );
+                if let Some(ql) = ql {
+                    ql.mark(basis, &mut status, (query, &reads));
+                }
                 (Some(status), ConsistencyStatus::Unknown, None)
             }
             Evidence::Publication(verdict) => (None, self.consistency_at(snapshot, None), verdict),
             Evidence::RulesEntailment(evidence) => {
-                let consistency =
-                    super::Certificate::assessment(snapshot, self.config.replica).rules;
+                let consistency = ql.map_or_else(
+                    || super::Certificate::assessment(snapshot, self.config.replica).rules,
+                    |ql| ql.status(),
+                );
                 let regime = super::Certificate::record(snapshot)
                     .map_or(nrese_sparql::Regime::Rdfs, |record| {
                         nrese_sparql::Regime::of_ruleset(&record.state.ruleset)
                     });
                 let mut status = Completeness::under(regime);
                 entailment = match evidence {
+                    _ if matches!(consistency, ConsistencyStatus::Inconsistent { .. })
+                        && ql.is_some() =>
+                    {
+                        Some(Entailment::InconsistentPremise)
+                    }
                     RulesEntailment::Closure(true) => Some(Entailment::Entailed),
+                    RulesEntailment::QlRefuted(certificates) => {
+                        entailment_certificates = certificates;
+                        None
+                    }
+                    RulesEntailment::QlCountermodel => Some(Entailment::NotEntailed),
+                    RulesEntailment::Closure(false) if ql.is_some() => {
+                        status.incomplete(
+                            "rules",
+                            "the OWL 2 QL closure does not refute this entailment".to_owned(),
+                        );
+                        None
+                    }
                     RulesEntailment::Closure(false) => Some(Entailment::NotEntailed),
                     RulesEntailment::InconsistentPremise => Some(Entailment::InconsistentPremise),
                     RulesEntailment::Undecided(why) => {
@@ -212,8 +279,10 @@ impl StoreService {
             reported: status.is_some(),
             status: status.unwrap_or_default(),
             consistency,
+            ql: ql_report,
             dl_verdict,
             entailment,
+            entailment_certificates,
             dl_answer,
         }
     }

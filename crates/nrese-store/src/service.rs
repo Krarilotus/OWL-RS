@@ -194,6 +194,8 @@ pub(crate) struct Certificate {
 /// when a settings change replaces the version at the same revision.
 pub(crate) struct ReadBasis {
     certificate: Option<Certificate>,
+    pub(crate) ql: Option<std::sync::Arc<crate::ql_consistency::QlAssessment>>,
+    pub(crate) ql_held: bool,
     pub(crate) generation: crate::support::Generation,
     dl_route: (bool, bool),
     dl_status: std::sync::Mutex<Option<crate::dl::DlStatus>>,
@@ -298,6 +300,16 @@ pub struct UndecidedReport {
     pub disposition: &'static str,
     #[serde(flatten)]
     pub reason: UndecidedReason,
+    pub constructs: Option<Vec<UndecidedConstruct>>,
+}
+
+#[derive(Debug, serde::Serialize)]
+pub struct UndecidedConstruct {
+    pub kind: &'static str,
+    pub text: &'static str,
+    pub terms: Vec<String>,
+    pub count: usize,
+    pub decided_by: &'static str,
 }
 
 /// The facts and claim reported by repository information.
@@ -305,6 +317,8 @@ pub struct PublicationReport {
     pub claim: Claim,
     pub undecided: Option<UndecidedReport>,
     pub quarantined: bool,
+    pub violations: Option<usize>,
+    pub rule_policy_held: bool,
     pub revision: u64,
     pub stats: StoreStats,
     pub shacl: crate::shacl::ShaclGateState,
@@ -323,19 +337,33 @@ pub struct StatementJustification {
 }
 
 /// The explanation shared by a published verdict and a refusal.
-#[derive(Debug, serde::Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct UndecidedReason {
     pub gate: &'static str,
-    pub causes: [&'static str; 1],
+    pub causes: Vec<&'static str>,
     pub decided_by: &'static str,
 }
 
-impl UndecidedReason {
-    pub const NO_DECIDER: Self = Self {
-        gate: "consistency",
-        causes: ["no-decider"],
-        decided_by: "owl2-dl",
-    };
+/// A verdict and its causes, independent of the number of rule matches.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct ConsistencyReport {
+    pub verdict: &'static str,
+    pub causes: Vec<&'static str>,
+}
+
+impl ConsistencyReport {
+    pub(crate) fn of(status: crate::ConsistencyStatus, causes: Vec<&'static str>) -> Self {
+        Self {
+            verdict: status.as_str(),
+            causes,
+        }
+    }
+}
+
+impl Default for ConsistencyReport {
+    fn default() -> Self {
+        Self::of(crate::ConsistencyStatus::Unknown, Vec::new())
+    }
 }
 
 impl Certificate {
@@ -664,8 +692,17 @@ impl StoreService {
         // marker doesn't record whether the rules equated two literals.
         let generation = service.supports.generation();
         match service.marker_state() {
-            Some(state) => service.certify(&tx, state, Literal::Unknown, generation),
-            None => tx.install(None, Some(service.read_basis(None, generation))),
+            Some(state) => {
+                let memory = service.memory_stop();
+                let ql = service.ql_assessment(
+                    tx.base(),
+                    &state.ruleset,
+                    &service.operation_memory(),
+                    &|| memory.exceeded(),
+                )?;
+                service.certify(&tx, state, Literal::Unknown, generation, ql);
+            }
+            None => tx.install(None, Some(service.read_basis(None, generation, None, None))),
         }
         drop(tx);
         service.refresh_kept_shapes(&service.engine.snapshot(), &StopSource::none());
@@ -682,6 +719,7 @@ impl StoreService {
         state: crate::ReasoningState,
         literal: Literal,
         generation: crate::support::Generation,
+        ql: Option<std::sync::Arc<crate::ql_consistency::QlAssessment>>,
     ) {
         let writer = tx.writer().expect("a transaction holds the writer slot");
         let base = Certificate::record(tx.base()).filter(|c| c.exact);
@@ -706,10 +744,8 @@ impl StoreService {
         };
         let reading = self.note_equality(writer, &state);
         let certificate = self.certificate(state, facts, &generation);
-        tx.install(
-            reading,
-            Some(self.read_basis(Some(certificate), generation)),
-        );
+        let basis = self.read_basis(Some(certificate), generation, ql, ReadBasis::of(tx.base()));
+        tx.install(reading, Some(basis));
     }
 
     /// The current record made again under the settings now (a registration, the QL setting,
@@ -722,12 +758,34 @@ impl StoreService {
     ) {
         let record = Certificate::record(tx.base());
         let Some(base) = record.filter(|c| c.exact) else {
-            tx.install_certificate(self.read_basis(Self::without_verdict(record), generation));
+            tx.install_certificate(self.read_basis(
+                Self::without_verdict(record),
+                generation,
+                None,
+                None,
+            ));
             return;
         };
         let (mut state, literal) = (base.state.clone(), base.literal);
         edit(&mut state);
-        self.certify(tx, state, literal, generation);
+        let ql = ReadBasis::of(tx.base()).and_then(|basis| basis.ql.clone());
+        self.certify(tx, state, literal, generation, ql);
+    }
+
+    /// The candidate handed to the QL gate is the same basis installed if it publishes.
+    pub(crate) fn ql_successor(
+        &self,
+        tx: &nrese_engine::Transaction<'_>,
+        literal_equality: bool,
+        budget: &std::sync::Arc<nrese_exec::Budget>,
+        stop: &dyn Fn() -> bool,
+    ) -> StoreResult<Option<std::sync::Arc<ReadBasis>>> {
+        let Some(base) = Certificate::of(tx.base()).filter(|base| base.uses_owl2_ql()) else {
+            return Ok(None);
+        };
+        let snapshot = tx.pending_snapshot_within(budget)?;
+        let ql = self.ql_assessment(&snapshot, &base.state.ruleset, budget, stop)?;
+        Ok(self.successor(tx, literal_equality, None, None, ql))
     }
 
     /// The record a maintained commit `tx` publishes, from its base's: the same stack's state
@@ -742,25 +800,32 @@ impl StoreService {
         literal_equality: bool,
         witness: Option<IllTyped>,
         dl_status: Option<crate::dl::DlStatus>,
-    ) -> Option<nrese_engine::Certificate> {
+        ql: Option<std::sync::Arc<crate::ql_consistency::QlAssessment>>,
+    ) -> Option<std::sync::Arc<ReadBasis>> {
         let basis = ReadBasis::of(tx.base())?;
         let record = basis.certificate.as_ref();
         let Some(base) = record.filter(|c| c.exact) else {
-            let next = self.read_basis(Self::without_verdict(record), basis.generation.clone());
+            let next = self.read_basis(
+                Self::without_verdict(record),
+                basis.generation.clone(),
+                None,
+                None,
+            );
             *next.dl_status.lock().unwrap_or_else(|p| p.into_inner()) = dl_status;
             return Some(next);
         };
         let cell = *base.ill_typed.lock().unwrap_or_else(|p| p.into_inner());
-        let ill_typed = if crate::dl::query::keeps_ill_typed(base.dl, &base.state.ruleset) {
-            witness.unwrap_or_else(|| {
-                let memory = self.memory_stop();
-                cell.and_then(|cell| {
-                    crate::dl::query::ill_typed_after(tx, cell, &|| memory.exceeded())
+        let ill_typed =
+            if ql.is_none() && crate::dl::query::keeps_ill_typed(base.dl, &base.state.ruleset) {
+                witness.unwrap_or_else(|| {
+                    let memory = self.memory_stop();
+                    cell.and_then(|cell| {
+                        crate::dl::query::ill_typed_after(tx, cell, &|| memory.exceeded())
+                    })
                 })
-            })
-        } else {
-            cell
-        };
+            } else {
+                cell
+            };
         let certificate = Certificate {
             state: base.state.clone(),
             ql: base
@@ -783,7 +848,7 @@ impl StoreService {
                 base.literal
             },
         };
-        let next = self.read_basis(Some(certificate), basis.generation.clone());
+        let next = self.read_basis(Some(certificate), basis.generation.clone(), ql, Some(basis));
         *next.dl_status.lock().unwrap_or_else(|p| p.into_inner()) = dl_status;
         Some(next)
     }
@@ -794,7 +859,7 @@ impl StoreService {
     fn withheld(&self, _writer: nrese_engine::WriterHeld<'_>) -> Option<nrese_engine::Certificate> {
         let current = self.engine.snapshot();
         let certificate = Self::without_verdict(Certificate::record(&current));
-        Some(self.read_basis(certificate, self.supports.generation()))
+        Some(self.read_basis(certificate, self.supports.generation(), None, None))
     }
 
     fn without_verdict(record: Option<&Certificate>) -> Option<Certificate> {
@@ -827,9 +892,22 @@ impl StoreService {
         &self,
         certificate: Option<Certificate>,
         generation: crate::support::Generation,
+        ql: Option<std::sync::Arc<crate::ql_consistency::QlAssessment>>,
+        previous: Option<&ReadBasis>,
     ) -> std::sync::Arc<ReadBasis> {
+        use crate::ql_consistency::Verdict::{Consistent, Inconsistent, Undecided};
+        let ql_held = ql.as_ref().is_some_and(|next| match next.verdict {
+            Consistent => false,
+            Inconsistent => true,
+            Undecided => previous
+                .filter(|basis| basis.ql_held)
+                .and_then(|basis| basis.ql.as_ref())
+                .is_some_and(|previous| !next.keys.is_disjoint(&previous.keys)),
+        });
         std::sync::Arc::new(ReadBasis {
             certificate,
+            ql,
+            ql_held,
             generation,
             dl_route: (self.dl.active(), self.dl.user_rules()),
             dl_status: Default::default(),
@@ -837,10 +915,44 @@ impl StoreService {
         })
     }
 
+    /// The QL verdict of one asserted view and its own import resolution.
+    /// The basis builder assesses publications. Entailment assesses a private opposite.
+    pub(crate) fn ql_assessment(
+        &self,
+        snapshot: &Snapshot,
+        ruleset: &str,
+        budget: &nrese_exec::Budget,
+        stop: &dyn Fn() -> bool,
+    ) -> StoreResult<Option<std::sync::Arc<crate::ql_consistency::QlAssessment>>> {
+        let (base, custom_rules) = ruleset
+            .split_once("+custom:")
+            .map_or((ruleset, false), |(base, _)| (base, true));
+        if self.config.replica || base != "owl2-ql" {
+            return Ok(None);
+        }
+        let started = std::time::Instant::now();
+        let unresolved = crate::dl::query::unread_imports(snapshot, None, stop).collect();
+        let binding = crate::ql_consistency::Binding {
+            budget,
+            unresolved: &unresolved,
+            custom_rules,
+        };
+        let assessment = crate::ql_consistency::decide(snapshot, binding, stop);
+        tracing::debug!(
+            revision = snapshot.revision(),
+            asserted = snapshot.len_in(ReadModel::Asserted),
+            assessment_us = started.elapsed().as_micros() as u64,
+            charged_bytes = budget.peak(),
+            completed = assessment.is_ok(),
+            "OWL 2 QL consistency assessed"
+        );
+        assessment.map(|assessment| Some(std::sync::Arc::new(assessment)))
+    }
+
     /// A publication made without running the rules carries the current generation and mode
     /// and gives no verdict about the state of its closure. Called under the writer slot.
     pub(crate) fn unreasoned_basis(&self) -> nrese_engine::Certificate {
-        self.read_basis(None, self.supports.generation())
+        self.read_basis(None, self.supports.generation(), None, None)
     }
 
     /// `state`'s record of an exact stack under the store's settings now, with `facts`. Whether the recorded
@@ -1075,7 +1187,10 @@ impl StoreService {
         snapshot: &Snapshot,
         witness: Option<IllTyped>,
     ) -> crate::ConsistencyStatus {
-        use crate::ConsistencyStatus::{Consistent, Undecided, Unknown};
+        use crate::ConsistencyStatus::{Consistent, Unknown};
+        if let Some(ql) = ReadBasis::of(snapshot).and_then(|basis| basis.ql.as_deref()) {
+            return Certificate::of(snapshot).map_or(Unknown, |_| ql.status());
+        }
         let status = Certificate::assessment(snapshot, self.config.replica).rules;
         let Some(certificate) = Certificate::of(snapshot).filter(|_| status == Consistent) else {
             return status;
@@ -1085,10 +1200,6 @@ impl StoreService {
             certificate.ill_typed(snapshot, &|| memory.exceeded())
         });
         match found {
-            Some(None) if certificate.uses_owl2_ql() => Undecided {
-                violations: 0,
-                why: crate::WhyUndecided::NoQlDecider,
-            },
             Some(None) => status,
             _ => Unknown,
         }
@@ -1107,17 +1218,21 @@ impl StoreService {
         snapshot: &Snapshot,
         claim: &Claim,
     ) -> (Option<UndecidedReport>, bool) {
-        use crate::{ConsistencyStatus::Undecided, WhyUndecided::NoQlDecider};
-        let mut quarantined = Certificate::assessment(snapshot, self.config.replica).held;
+        use crate::{ConsistencyStatus::Undecided, WhyUndecided::OutsideQl};
+        let quarantined = self.quarantined_at(snapshot, claim);
         let report = match claim.consistency() {
-            Undecided {
-                why: NoQlDecider, ..
-            } => {
+            Undecided { why: OutsideQl, .. } => {
                 let disposition = self.dispose(Route::Published);
-                quarantined |= disposition == Disposition::Quarantined;
                 Some(UndecidedReport {
                     disposition: disposition.published_status(),
-                    reason: UndecidedReason::NO_DECIDER,
+                    reason: UndecidedReason {
+                        gate: "consistency",
+                        causes: claim
+                            .ql_report()
+                            .map_or_else(Vec::new, |report| report.causes.clone()),
+                        decided_by: "owl2-dl",
+                    },
+                    constructs: Self::ql_constructs(snapshot),
                 })
             }
             _ => None,
@@ -1125,22 +1240,74 @@ impl StoreService {
         (report, quarantined)
     }
 
+    fn quarantined_at(&self, snapshot: &Snapshot, claim: &Claim) -> bool {
+        use crate::ConsistencyStatus::{Inconsistent, Undecided};
+        let held = Certificate::assessment(snapshot, self.config.replica).held;
+        if claim.ql_report().is_none() {
+            return held;
+        }
+        let rule_held = held
+            && Certificate::record(snapshot)
+                .is_some_and(|record| record.state.ruleset.contains("+custom:"));
+        rule_held
+            || ReadBasis::of(snapshot).is_some_and(|basis| basis.ql_held)
+            || match claim.consistency() {
+                Inconsistent { .. } => true,
+                Undecided { .. } => self.dispose(Route::Published) == Disposition::Quarantined,
+                _ => false,
+            }
+    }
+
+    fn ql_constructs(snapshot: &Snapshot) -> Option<Vec<UndecidedConstruct>> {
+        let basis = ReadBasis::of(snapshot)?;
+        let mut groups = basis
+            .certificate
+            .as_ref()?
+            .ql
+            .as_ref()?
+            .constructs(snapshot)
+            .into_iter()
+            .map(|group| UndecidedConstruct {
+                kind: group.kind,
+                text: group.text,
+                terms: group.terms,
+                count: group.count,
+                decided_by: group.decided_by,
+            })
+            .collect::<Vec<_>>();
+        let assessment = basis.ql.as_ref()?;
+        if !assessment.unresolved.is_empty() {
+            let mut terms = assessment
+                .unresolved
+                .iter()
+                .filter_map(|&id| snapshot.decode(id))
+                .map(|term| match term {
+                    nrese_rdf::Term::NamedNode(iri) => iri.into_string(),
+                    term => term.to_string(),
+                })
+                .collect::<Vec<_>>();
+            terms.sort_unstable();
+            groups.push(UndecidedConstruct {
+                kind: "unread",
+                text: "ontology named by an unresolved owl:imports",
+                count: assessment.unresolved.len(),
+                terms,
+                decided_by: "owl2-dl where the input is OWL 2 DL",
+            });
+        }
+        Some(groups)
+    }
+
     /// Whether the store is in quarantine, readable and repairable but not ready: the current
     /// version's record holds a rules clash, or the consistency policy quarantines its
     /// undecided OWL 2 QL verdict.
     pub fn is_quarantined(&self) -> bool {
         let snapshot = self.engine.snapshot();
-        Certificate::assessment(&snapshot, self.config.replica).held
-            || (Certificate::of(&snapshot).is_some_and(Certificate::uses_owl2_ql)
-                && self.dispose(Route::Published) == Disposition::Quarantined
-                && matches!(
-                    self.assess(Revision::Committed(&snapshot), Evidence::Publication(None))
-                        .consistency(),
-                    crate::ConsistencyStatus::Undecided {
-                        why: crate::WhyUndecided::NoQlDecider,
-                        ..
-                    }
-                ))
+        if ReadBasis::of(&snapshot).is_none_or(|basis| basis.ql.is_none()) {
+            return Certificate::assessment(&snapshot, self.config.replica).held;
+        }
+        let claim = self.assess(Revision::Committed(&snapshot), Evidence::Publication(None));
+        self.quarantined_at(&snapshot, &claim)
     }
 
     /// The answer and metadata for repository information, from a single held publication.
@@ -1156,10 +1323,24 @@ impl StoreService {
             Evidence::Publication(verdict),
         );
         let (undecided, quarantined) = self.disposition_at(&snapshot, &claim);
+        let recorded = Certificate::record(&snapshot);
+        let rule_policy_held = claim.ql_report().is_some()
+            && recorded
+                .is_some_and(|record| record.held && record.state.ruleset.contains("+custom:"));
+        let violations = match claim.ql_report() {
+            Some(_) => recorded.map(|record| record.state.violations),
+            None => match claim.consistency() {
+                crate::ConsistencyStatus::Inconsistent { violations }
+                | crate::ConsistencyStatus::Undecided { violations, .. } => Some(violations),
+                _ => None,
+            },
+        };
         PublicationReport {
             claim,
             undecided,
             quarantined,
+            violations,
+            rule_policy_held,
             revision: snapshot.revision(),
             stats: collect_stats(&snapshot),
             shacl: self.shacl_gate_state_at(&snapshot),
@@ -1261,7 +1442,7 @@ impl StoreService {
         #[cfg(test)]
         hooks::run(&hooks::BEFORE_CLEAR_PUBLICATION);
         // An empty stack is read as stored, installed even where it was empty already.
-        let basis = self.read_basis(None, self.supports.generation());
+        let basis = self.read_basis(None, self.supports.generation(), None, None);
         let finished = rematerialisation.finish_held(Vec::new(), None, Some(basis))?;
         Ok(finished.summary().inferred_deleted)
     }
@@ -3358,6 +3539,7 @@ impl StoreService {
         let undecided = (violations > 0 && self.dl.active())
             .then(|| self.dl.undecided(base, &self.config.dl.treatments))
             .flatten();
+        let ql = self.ql_assessment(base, &rules.name(), &self.operation_memory(), &stop)?;
         // The last word under the writer slot: a caller whose claim ended meanwhile (a
         // retired pipeline, a cancelled request) changes nothing.
         if stop() {
@@ -3408,9 +3590,17 @@ impl StoreService {
         let reading = program.stored_equality();
         let generation = self.supports.generation();
         let certificate = self.certificate(state.clone(), facts, &generation);
-        let record = self.read_basis(Some(certificate), generation);
+        let record = self.read_basis(Some(certificate), generation, ql, None);
+        let ql = record.ql.is_some();
         let finished = rematerialisation.finish_held(closure.inferred, reading, Some(record))?;
         let summary = finished.summary();
+        let consistency = if ql {
+            let published = self.engine.snapshot();
+            self.assess(Revision::Committed(&published), Evidence::Publication(None))
+                .consistency_report()
+        } else {
+            ConsistencyReport::default()
+        };
         nrese_exec::heap::phase("store: done");
         nrese_engine::memory::release_all();
         #[cfg(test)]
@@ -3451,6 +3641,7 @@ impl StoreService {
             inferred,
             inferred_inserted: summary.inferred_inserted,
             inferred_deleted: summary.inferred_deleted,
+            consistency,
             violations,
             violations_at_least,
             rounds: closure.rounds,

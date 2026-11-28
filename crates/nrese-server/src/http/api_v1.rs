@@ -699,11 +699,20 @@ impl From<nrese_store::service::StatementJustification> for Justified {
 }
 
 #[derive(Serialize, utoipa::ToSchema)]
+struct ReasoningConsistency {
+    /// The consistency verdict of the published assertions.
+    verdict: &'static str,
+    /// Causes recorded by the assessment.
+    causes: Vec<&'static str>,
+}
+
+#[derive(Serialize, utoipa::ToSchema)]
 struct ReasoningRun {
     ruleset: String,
     revision: u64,
     asserted: u64,
     inferred: u64,
+    consistency: ReasoningConsistency,
     /// Violations found by the materialisation rules. A count of zero means the rules found none.
     violations: usize,
     /// Their list stopped at its memory budget: `violations` is a lower bound.
@@ -718,6 +727,10 @@ impl From<&nrese_store::MaterialisationReport> for ReasoningRun {
             revision: report.revision,
             asserted: report.asserted,
             inferred: report.inferred,
+            consistency: ReasoningConsistency {
+                verdict: report.consistency.verdict,
+                causes: report.consistency.causes.clone(),
+            },
             violations: report.violations,
             violations_at_least: report.violations_at_least,
             elapsed_ms: report.elapsed.as_millis(),

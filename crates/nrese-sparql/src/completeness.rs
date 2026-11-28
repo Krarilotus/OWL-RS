@@ -313,9 +313,14 @@ impl Completeness {
         if self.reasons.is_empty() {
             return out;
         }
-        let mut text: Vec<String> = self
+        let mandatory = self
             .reasons
             .iter()
+            .enumerate()
+            .filter(|(index, reason)| *index >= SHOWN && reason.source == "consistency")
+            .map(|(_, reason)| reason);
+        let mut text: Vec<String> = mandatory
+            .chain(self.reasons.iter().take(SHOWN))
             .take(SHOWN)
             .map(ToString::to_string)
             .collect();

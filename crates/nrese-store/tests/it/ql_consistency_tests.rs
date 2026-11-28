@@ -237,8 +237,8 @@ fn an_empty_owl_thing_is_found_under_owl2_rl() {
 
 /// Spec: a refused write's report names the violated rule and says what its violation means
 /// (docs/ops/http-api.md, "Reasoner Reject": `cax-dw (an instance of two disjoint classes)`).
-/// For an empty `owl:Thing` it names `cls-thing-empty` and says so in its own words, not the
-/// text of an unknown rule, under `owl2-ql` and `owl2-rl`.
+/// For an empty `owl:Thing`, QL identifies the violated constraint in its certificate and RL
+/// names the rule `cls-thing-empty`.
 #[test]
 fn a_refused_empty_owl_thing_says_what_it_means() {
     for mode in [ReasoningMode::Owl2Ql, ReasoningMode::Owl2Rl] {
@@ -254,6 +254,15 @@ fn a_refused_empty_owl_thing_says_what_it_means() {
             Err(MutationError::Rejected(reject)) => reject,
             other => panic!("{mode:?}: not refused: {other:?}"),
         };
+        if mode == ReasoningMode::Owl2Ql {
+            let certificate = reject.explanation.as_ref().expect("an OWL certificate");
+            assert!(
+                certificate.violated_constraint.contains("empty")
+                    && certificate.violated_constraint.contains("Thing"),
+                "{certificate:?}"
+            );
+            continue;
+        }
         let meaning = reject
             .detail
             .split_once("cls-thing-empty (")
@@ -304,7 +313,7 @@ fn the_same_axioms_without_a_clash_stay_consistent() {
         }
         for ql in [QlRewritingMode::Auto, QlRewritingMode::On] {
             let found = loaded(ReasoningMode::Owl2Ql, ql, data, question);
-            if !found.starts_with("undecided, quarantined false, read true, ") {
+            if !found.starts_with("consistent, quarantined false, read true, ") {
                 wrong.push(format!("{name}, loaded, {ql:?}: {found}"));
             }
         }
@@ -328,7 +337,7 @@ fn an_annotation_propertys_domain_and_range_mean_nothing_under_owl2_ql() {
         }
         for ql in [QlRewritingMode::Auto, QlRewritingMode::On] {
             let found = loaded(ReasoningMode::Owl2Ql, ql, data, ":alice a :Doc");
-            if !found.starts_with("undecided, quarantined false, read false, ") {
+            if !found.starts_with("consistent, quarantined false, read false, ") {
                 wrong.push(format!("{name}, loaded, {ql:?}: {found}"));
             }
         }
@@ -497,7 +506,12 @@ fn no_owl2_ql_rule_reads_an_annotation_as_an_axiom() {
         }
         for ql in [QlRewritingMode::Auto, QlRewritingMode::On] {
             let found = loaded(ReasoningMode::Owl2Ql, ql, &data, asked);
-            if !found.starts_with("undecided, quarantined false, read false, ") {
+            let verdict = if matches!(rule, "scm-dom1" | "scm-rng1") {
+                "consistent"
+            } else {
+                "undecided"
+            };
+            if !found.starts_with(&format!("{verdict}, quarantined false, read false, ")) {
                 wrong.push(format!("{rule}, loaded, {ql:?}: {found}"));
             }
         }
@@ -757,12 +771,7 @@ fn owl_thing_and_owl_nothing_in_their_own_places_stay_consistent() {
         }
         for ql in [QlRewritingMode::Auto, QlRewritingMode::On] {
             let found = loaded(mode, ql, data, ":x a :C");
-            let verdict = if mode == ReasoningMode::Owl2Ql {
-                "undecided"
-            } else {
-                "consistent"
-            };
-            if !found.starts_with(&format!("{verdict}, quarantined false, read true, ")) {
+            if !found.starts_with("consistent, quarantined false, read true, ") {
                 wrong.push(format!("{mode:?}, loaded, {ql:?}: {found}"));
             }
         }
@@ -947,19 +956,13 @@ fn a_redeclaring_commit_in_quarantine_checks_inverse_property_clashes() {
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
-/// Spec: a harmless redeclaration in quarantine has an empty introduced-only report. Its
-/// commit fits the request budget even when the tolerated witnesses would fill two reports.
+/// Spec: a harmless redeclaration in quarantine introduces no clash, even when the base
+/// has thousands of distinct witnesses.
 #[test]
-fn a_harmless_declaration_spends_no_request_budget_on_old_clashes() {
+fn a_harmless_declaration_does_not_reject_old_clashes() {
     use std::fmt::Write as _;
 
-    let store = Arc::new(
-        StoreService::new(StoreConfig {
-            total_query_memory_bytes: 192 << 10,
-            ..crate::support::in_memory_store_config()
-        })
-        .unwrap(),
-    );
+    let store = store(QlRewritingMode::Auto);
     let mode = ReasoningMode::Owl2Ql;
     let writer = pipeline(&store, mode);
     let mut data = format!("{PREFIXES}:p a owl:IrreflexiveProperty .\n");
@@ -970,9 +973,12 @@ fn a_harmless_declaration_spends_no_request_budget_on_old_clashes() {
     crate::support::load_past_the_pipeline(&store, &data);
     let before = store.rematerialise(program(mode)).unwrap();
     assert!(store.is_quarantined());
+    assert_eq!(before.violations, 0);
     assert_eq!(
-        (before.violations, before.violations_at_least),
-        (clashes, false)
+        store.consistency(),
+        ConsistencyStatus::Inconsistent {
+            violations: clashes
+        }
     );
     let applied = commit(&writer, DECLARATION);
     assert_eq!(
@@ -988,18 +994,7 @@ fn a_harmless_declaration_spends_no_request_budget_on_old_clashes() {
 /// the opposite, a declaration of `:other`, clashes (`cax-dw`).
 #[test]
 fn a_refutation_through_a_declaration_is_judged() {
-    let node =
-        |local: &str| nrese_rdf::NamedNode::new_unchecked(format!("http://example.com/{local}"));
-    let owl = |local: &str| {
-        nrese_rdf::NamedNode::new_unchecked(format!("http://www.w3.org/2002/07/owl#{local}"))
-    };
-    let complement = nrese_rdf::BlankNode::new_unchecked("c");
-    let rdf_type =
-        nrese_rdf::NamedNode::new_unchecked("http://www.w3.org/1999/02/22-rdf-syntax-ns#type");
-    let conclusion = [
-        nrese_rdf::Triple::new(node("other"), rdf_type, complement.clone()),
-        nrese_rdf::Triple::new(complement, owl("complementOf"), owl("AnnotationProperty")),
-    ];
+    let conclusion = complement_assertion("http://www.w3.org/2002/07/owl#AnnotationProperty");
     let mut wrong = Vec::new();
     for mode in [ReasoningMode::Owl2Ql, ReasoningMode::Owl2Rl] {
         let (store, _reasoning) = rebuilt(
@@ -1013,6 +1008,43 @@ fn a_refutation_through_a_declaration_is_judged() {
         }
     }
     assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// The QL verdict on the opposite carries its cause into the entailment answer.
+#[test]
+fn a_complement_with_an_undecided_opposite_gives_its_cause() {
+    let mode = ReasoningMode::Owl2Ql;
+    let (store, _reasoning) = rebuilt(
+        mode,
+        QlRewritingMode::Auto,
+        ":Item a owl:Class . :p a owl:TransitiveProperty .",
+    );
+    let conclusion = complement_assertion("http://example.com/Item");
+    let answer = store.entails(program(mode), &conclusion);
+    assert!(
+        matches!(&answer, Err(nrese_store::StoreError::Undecided(why))
+            if why.contains("opposite") && why.contains("omitted-positive")),
+        "{answer:?}"
+    );
+}
+
+fn complement_assertion(class: &str) -> [nrese_rdf::Triple; 2] {
+    let node =
+        |local: &str| nrese_rdf::NamedNode::new_unchecked(format!("http://example.com/{local}"));
+    let owl = |local: &str| {
+        nrese_rdf::NamedNode::new_unchecked(format!("http://www.w3.org/2002/07/owl#{local}"))
+    };
+    let complement = nrese_rdf::BlankNode::new_unchecked("c");
+    let rdf_type =
+        nrese_rdf::NamedNode::new_unchecked("http://www.w3.org/1999/02/22-rdf-syntax-ns#type");
+    [
+        nrese_rdf::Triple::new(node("other"), rdf_type, complement.clone()),
+        nrese_rdf::Triple::new(
+            complement,
+            owl("complementOf"),
+            nrese_rdf::NamedNode::new_unchecked(class),
+        ),
+    ]
 }
 
 /// Spec (module docs, Direct Semantics §1; an explanation is a derivation by the rules, so it
