@@ -22,16 +22,19 @@
 //! Changes to equality expansion compare both full reports. Otherwise the walk
 //! reads changed statements through their existing equality classes.
 
+use std::borrow::Borrow;
 use std::cmp::Ordering;
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
-use nrese_engine::{EncodedQuad, EqualityClasses, GraphSelector, TermId};
+use nrese_engine::{EncodedQuad, EqualityClasses, GraphSelector, Snapshot, TermId};
 use nrese_exec::{Budget, ChargedMap, ChargedVec, POLL_UNITS, Reservation};
 use nrese_rdf::Term;
-use nrese_sparql::{QueryEvaluationError, ReadEquality, ReadView, Resources};
+use nrese_sparql::{QueryEvaluationError, ReadView, Resources};
 
+use crate::ValidationView;
 use crate::graph::{GraphView, Selection};
+use crate::input::validation_selection;
 use crate::model::{Constraint, Path, Shape, ShapeRef, Shapes, Target};
 use crate::nested_walk::Suspended;
 use crate::path;
@@ -48,7 +51,7 @@ use reached::Reached;
 
 /// Affected nodes per shape or reverse route pair visits per call before whole-root
 /// validation: following that many nodes back costs about what a full validation does.
-const MAX_AFFECTED: usize = 100_000;
+pub(crate) const MAX_AFFECTED: usize = 100_000;
 
 const RDF_TYPE: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#type";
 const RDFS_SUB_CLASS_OF: &str = "http://www.w3.org/2000/01/rdf-schema#subClassOf";
@@ -61,18 +64,20 @@ const RDFS_SUB_CLASS_OF: &str = "http://www.w3.org/2000/01/rdf-schema#subClassOf
 ///
 /// Both validations run on `resources` and stop as [`crate::validate`] does: a stop in
 /// either state is the outcome, never a difference of partial results.
-pub fn validate_changes<A: ReadView + Sync, B: ReadView + Sync>(
-    before: &A,
-    after: &B,
-    shapes: &Shapes,
+pub fn validate_changes<V: ValidationView>(
+    before: &V,
+    after: &V,
+    shapes: &V::Compiled,
     data: Selection,
     changed: &[EncodedQuad],
     resources: &Resources,
 ) -> Result<ValidationReport, QueryEvaluationError> {
+    let snapshots = [before.engine_snapshot(), after.engine_snapshot()];
+    let data = validation_selection(data, snapshots[0], snapshots[1])?;
     validate_changes_within(
-        before,
-        after,
-        shapes,
+        (before.reader(), after.reader()),
+        snapshots,
+        shapes.borrow(),
         data,
         changed,
         resources,
@@ -82,18 +87,25 @@ pub fn validate_changes<A: ReadView + Sync, B: ReadView + Sync>(
 
 /// [`validate_changes`] with `route_limit` pair visits for the reverse route searches of
 /// the call, after which their candidates are compared with whole validations.
-fn validate_changes_within<A: ReadView + Sync, B: ReadView + Sync>(
-    before: &A,
-    after: &B,
+pub(crate) fn validate_changes_within<A: ReadView + Sync, B: ReadView + Sync>(
+    views: (&A, &B),
+    snapshots: [Option<&Snapshot>; 2],
     shapes: &Shapes,
     data: Selection,
     changed: &[EncodedQuad],
     resources: &Resources,
     route_limit: usize,
 ) -> Result<ValidationReport, QueryEvaluationError> {
-    if let Some(report) =
-        validate_data_incrementally(before, after, shapes, data, changed, resources, route_limit)?
-    {
+    let (before, after) = views;
+    if let Some(report) = validate_data_incrementally(
+        views,
+        snapshots,
+        shapes,
+        data,
+        changed,
+        resources,
+        route_limit,
+    )? {
         return Ok(report);
     }
     validate_data_full(before, after, shapes, data, resources)
@@ -101,22 +113,20 @@ fn validate_changes_within<A: ReadView + Sync, B: ReadView + Sync>(
 
 /// The affected walk, or `None` when all roots need whole validation.
 fn validate_data_incrementally<A: ReadView + Sync, B: ReadView + Sync>(
-    before: &A,
-    after: &B,
+    (before, after): (&A, &B),
+    snapshots: [Option<&Snapshot>; 2],
     shapes: &Shapes,
     data: Selection,
     changed: &[EncodedQuad],
     resources: &Resources,
     route_limit: usize,
 ) -> Result<Option<ValidationReport>, QueryEvaluationError> {
-    let equality = [before.read_equality(), after.read_equality()];
-    crate::require_strict_views(&equality)?;
     resources.check()?;
-    if equality_changes(equality[0], equality[1]) {
+    if equality_changes(snapshots[0], snapshots[1]) {
         return Ok(None);
     }
-    let classes = match equality[0] {
-        ReadEquality::Strict(snapshot) if !changed.is_empty() => snapshot
+    let classes = match snapshots[0] {
+        Some(snapshot) if !changed.is_empty() => snapshot
             .equality_classes_visiting(&|_| resources.check().is_ok())
             .map_err(|_| QueryEvaluationError::Cancelled)?
             .filter(|classes| !classes.is_empty()),
@@ -301,14 +311,10 @@ fn validate_data_incrementally<A: ReadView + Sync, B: ReadView + Sync>(
     report.map(Some)
 }
 
-fn equality_changes(before: ReadEquality<'_>, after: ReadEquality<'_>) -> bool {
-    match (before, after) {
-        (ReadEquality::None, ReadEquality::None) => false,
-        (ReadEquality::Strict(before), ReadEquality::Strict(after)) => {
-            !before.shares_equality(after)
-        }
-        _ => true,
-    }
+fn equality_changes(before: Option<&Snapshot>, after: Option<&Snapshot>) -> bool {
+    before
+        .zip(after)
+        .is_some_and(|(before, after)| !before.shares_equality(after))
 }
 
 fn validate_data_full<A: ReadView + Sync, B: ReadView + Sync>(
@@ -345,17 +351,25 @@ fn validate_data_full<A: ReadView + Sync, B: ReadView + Sync>(
 /// effect (the result's own, else the shape's) are: compared in place, nothing copied
 /// (`Key`). The comparison's own storage is charged to `resources` before it is filled,
 /// and it checks `resources` as it goes; only the results introduced are decoded.
-pub fn validate_shapes_change<A: ReadView + Sync, B: ReadView + Sync>(
-    before: &A,
-    shapes_before: Option<&Shapes>,
-    after: &B,
-    shapes_after: &Shapes,
+pub fn validate_shapes_change<V: ValidationView>(
+    before: &V,
+    shapes_before: Option<&V::Compiled>,
+    after: &V,
+    shapes_after: &V::Compiled,
     data: Selection,
     resources: &Resources,
 ) -> Result<ValidationReport, QueryEvaluationError> {
-    crate::require_strict_views(&[before.read_equality(), after.read_equality()])?;
-    let (later, failures, held_after) =
-        validate_full_difference(before, shapes_before, after, shapes_after, data, resources)?;
+    let data = validation_selection(data, before.engine_snapshot(), after.engine_snapshot())?;
+    let (before, after) = (before.reader(), after.reader());
+    let shapes_after = shapes_after.borrow();
+    let (later, failures, held_after) = validate_full_difference(
+        before,
+        shapes_before.map(Borrow::borrow),
+        after,
+        shapes_after,
+        data,
+        resources,
+    )?;
     // The raw results are freed as they are decoded, then their charges returned.
     let report = decode(after, shapes_after, later, failures, resources);
     drop(held_after);
@@ -601,13 +615,16 @@ fn seeds<'a>(
             for &term in batch.as_slice() {
                 tick()?;
                 if !nodes.contains(&term) {
-                    let count = classes.class_of(term).map_or(1, <[u64]>::len);
+                    let count = classes.members_of(&term.raw()).len();
                     let Some(left) = room.checked_sub(count) else {
                         return Ok(None);
                     };
                     room = left;
                 }
             }
+            check()?;
+            nodes.reserve_exact(MAX_AFFECTED - room - nodes.len())?;
+            check()?;
             for &term in batch.as_slice() {
                 tick()?;
                 if !nodes.contains(&term)

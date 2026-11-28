@@ -18,7 +18,7 @@
 use nrese_engine::{EncodedQuad, QuadPattern, ReadModel, Snapshot, TermId, Transaction};
 use nrese_rdf::{Quad, Term, TermRef};
 use nrese_reasoner::{RejectEvidence, RejectExplanation};
-use nrese_sparql::{GraphAccess, QueryEvaluationError, ReadEquality, ReadView, Resources};
+use nrese_sparql::{GraphAccess, QueryEvaluationError, ReadView, Resources};
 use std::borrow::Cow;
 use std::sync::Arc;
 
@@ -216,9 +216,7 @@ pub(crate) fn trigger(attribution: Option<&RejectAttribution>) -> String {
 
 /// A [`ReadView`] as a committer that may read only some graphs sees it: the statements
 /// asserted in graphs it may read (none inferred: a pending state's inferences may follow
-/// from graphs it may not read). For SHACL Core, which reads through the quad methods;
-/// SHACL-SPARQL evaluates over [`ReadView::evaluation_snapshot`], which isn't filtered, so
-/// it is never validated through this view (`Shapes::uses_sparql`).
+/// from graphs it may not read). SHACL validates it as a stored read with SPARQL-free shapes.
 pub(crate) struct Readable<'w, V> {
     view: &'w V,
     access: &'w GraphAccess,
@@ -263,10 +261,6 @@ impl<V: EvidenceSource> Readable<'_, V> {
 }
 
 impl<'w, V: EvidenceSource> ReadView for Readable<'w, V> {
-    fn read_equality(&self) -> ReadEquality<'_> {
-        ReadEquality::None
-    }
-
     fn quads_for_pattern_in<'a>(
         &'a self,
         _model: ReadModel,
@@ -300,8 +294,9 @@ impl<'w, V: EvidenceSource> ReadView for Readable<'w, V> {
         self.view.decode_quad(quad)
     }
 
-    /// Unfiltered: only SHACL-SPARQL reads it, and it isn't validated through this view.
     fn evaluation_snapshot(&self) -> Result<Cow<'_, Snapshot>, QueryEvaluationError> {
-        self.view.evaluation_snapshot()
+        Err(QueryEvaluationError::Unsupported(
+            "SPARQL evaluation over readable assertions".into(),
+        ))
     }
 }

@@ -1,9 +1,11 @@
-use nrese_engine::{EncodedTriple, Engine, EngineConfig, GraphSelector, Snapshot, Transaction};
+use nrese_engine::{
+    EncodedQuad, EncodedTriple, Engine, EngineConfig, GraphSelector, Snapshot, Transaction,
+};
 use nrese_rdf::{GraphName, NamedNode, NamedNodeRef, Quad};
 use nrese_rdf_io::{RdfFormat, RdfParser};
 use nrese_shacl::{
-    Selection, Shapes, ValidationReport, compile, validate, validate_changes,
-    validate_shapes_change,
+    Selection, Shapes, SparqlFreeShapes, StoredRead, ValidationReport, ValidationView, compile,
+    validate, validate_changes, validate_shapes_change,
 };
 use nrese_sparql::{CancellationToken, QueryEvaluationError, Resources};
 
@@ -185,23 +187,68 @@ impl Case {
             };
             let full_before = reference(&before, shapes_before).map_err(at("full before"))?;
             let full_after = reference(&after, shapes_before).map_err(at("full after"))?;
-            let observe = |entry, check: &Check<'_>| {
+            let observe = |entry, next_shapes: Option<&Shapes>| {
+                let prior = if next_shapes.is_some() {
+                    shapes.as_ref()
+                } else {
+                    Some(shapes_before)
+                };
                 let stop = self
                     .stop
                     .filter(|(api, _)| *api == entry)
                     .map(|(_, stop)| stop);
                 let resources = stop.map_or_else(|| self.resources(), Stop::resources);
-                observe_actual(stop, &resources, &before, &after, &observer, check)
+                let result = if matches!(stop, Some(Stop::Before | Stop::After)) {
+                    let token = |on| resources.cancellation.as_ref().filter(|_| stop == Some(on));
+                    let earlier = TripView::new(&before, token(Stop::Before));
+                    let later = TripView::new(&after, token(Stop::After));
+                    let core = |snapshot| {
+                        compile_shapes(snapshot).map(|shapes| {
+                            SparqlFreeShapes::new(shapes).expect("cancellation uses core shapes")
+                        })
+                    };
+                    let before_core = prior.map(|_| core(&before)).transpose()?;
+                    let after_core = next_shapes.map(|_| core(&after)).transpose()?;
+                    match check(
+                        &StoredRead::new(&earlier),
+                        &StoredRead::new(&later),
+                        before_core.as_ref(),
+                        after_core.as_ref(),
+                        data,
+                        &changed,
+                        &resources,
+                    ) {
+                        Err(QueryEvaluationError::Cancelled) => {
+                            return Ok(Outcome::Cancelled {
+                                before: earlier.tripped(),
+                                after: later.tripped(),
+                            });
+                        }
+                        result => result,
+                    }
+                } else {
+                    check(
+                        &before,
+                        &after,
+                        prior,
+                        next_shapes,
+                        data,
+                        &changed,
+                        &resources,
+                    )
+                };
+                match result {
+                    Ok(report) => observer.observe(&report).map(Outcome::Report),
+                    Err(QueryEvaluationError::MemoryLimit(_)) => Ok(Outcome::MemoryLimit),
+                    Err(error) => Err(error.to_string()),
+                }
             };
             evaluations.push(Evaluation {
                 step: index + 1,
                 entry: EntryPoint::Data,
                 before: full_before.clone(),
                 after: full_after,
-                actual: observe(EntryPoint::Data, &|before, after, resources| {
-                    validate_changes(before, after, shapes_before, data, &changed, resources)
-                })
-                .map_err(at("Data"))?,
+                actual: observe(EntryPoint::Data, None).map_err(at("Data"))?,
             });
             if step.edits_the_shapes_graph() {
                 let shapes_after = compile_shapes(&after).map_err(at("shapes after"))?;
@@ -212,17 +259,8 @@ impl Case {
                     entry: EntryPoint::Shapes,
                     before: full_before,
                     after: full_after,
-                    actual: observe(EntryPoint::Shapes, &|before, after, resources| {
-                        validate_shapes_change(
-                            before,
-                            shapes.as_ref(),
-                            after,
-                            &shapes_after,
-                            data,
-                            resources,
-                        )
-                    })
-                    .map_err(at("Shapes"))?,
+                    actual: observe(EntryPoint::Shapes, Some(&shapes_after))
+                        .map_err(at("Shapes"))?,
                 });
                 shapes = Some(shapes_after);
             }
@@ -232,28 +270,26 @@ impl Case {
     }
 }
 
-type Check<'a> = dyn Fn(&TripView<'_>, &TripView<'_>, &Resources) -> Result<ValidationReport, QueryEvaluationError>
-    + 'a;
-
-fn observe_actual(
-    stop: Option<Stop>,
+fn check<V: ValidationView>(
+    before: &V,
+    after: &V,
+    shapes_before: Option<&V::Compiled>,
+    shapes_after: Option<&V::Compiled>,
+    data: Selection,
+    changed: &[EncodedQuad],
     resources: &Resources,
-    before: &Snapshot,
-    after: &Snapshot,
-    observer: &Observer<'_>,
-    check: &Check<'_>,
-) -> Result<Outcome, String> {
-    let token = |on| resources.cancellation.as_ref().filter(|_| stop == Some(on));
-    let before = TripView::new(before, token(Stop::Before));
-    let after = TripView::new(after, token(Stop::After));
-    match check(&before, &after, resources) {
-        Ok(report) => observer.observe(&report).map(Outcome::Report),
-        Err(QueryEvaluationError::Cancelled) => Ok(Outcome::Cancelled {
-            before: before.tripped(),
-            after: after.tripped(),
-        }),
-        Err(QueryEvaluationError::MemoryLimit(_)) => Ok(Outcome::MemoryLimit),
-        Err(error) => Err(error.to_string()),
+) -> Result<ValidationReport, QueryEvaluationError> {
+    if let Some(shapes_after) = shapes_after {
+        validate_shapes_change(before, shapes_before, after, shapes_after, data, resources)
+    } else {
+        validate_changes(
+            before,
+            after,
+            shapes_before.expect("data change shapes"),
+            data,
+            changed,
+            resources,
+        )
     }
 }
 

@@ -49,6 +49,10 @@ impl<'a> Reached<'a> {
         self.0.binary_search(node).is_ok()
     }
 
+    pub(super) fn reserve_exact(&mut self, additional: usize) -> Result<(), BudgetExceeded> {
+        self.0.reserve_exact(additional)
+    }
+
     pub(super) fn union(&mut self, other: Self) -> Result<(), BudgetExceeded> {
         if self.is_empty() {
             *self = other;

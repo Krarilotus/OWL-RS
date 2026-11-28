@@ -15,10 +15,11 @@ use nrese_exec::stop::StopSource;
 use nrese_exec::{Budget, BudgetExceeded, ChargedVec, Envelope, Reservation};
 use nrese_rdf::{GraphName, NamedNode, NamedNodeRef, Term};
 use nrese_shacl::{
-    PropertyPath, Selection, ShapeError, Shapes, ValidationReport, ValidationResult, compile,
-    compile_until, validate, validate_changes, validate_shapes_change,
+    PropertyPath, Selection, ShapeError, Shapes, SparqlFreeShapes, StoredRead, ValidationReport,
+    ValidationResult, ValidationView, compile, compile_until, validate, validate_changes,
+    validate_shapes_change,
 };
-use nrese_sparql::{CancellationToken, QueryEvaluationError, ReadView, Resources};
+use nrese_sparql::{CancellationToken, QueryEvaluationError, Resources};
 
 use crate::error::{StoreError, StoreResult};
 use crate::mutation::evidence::{
@@ -248,8 +249,8 @@ fn commit_shapes_error(
 
 /// Validates `view` against the shapes in the graph `shapes` (none, if the graph holds
 /// nothing), leaving `also_excluded` out of the data as well, on `resources`.
-fn validate_view<V: ReadView + Sync>(
-    view: &V,
+fn validate_view(
+    view: &Snapshot,
     shapes: Option<TermId>,
     also_excluded: Option<TermId>,
     request: &ShaclValidationRequest,
@@ -355,7 +356,7 @@ pub(crate) fn introduced(
         &after,
         (shapes_id, Some(ticket)),
         changed,
-        |_| true,
+        Some,
         resources,
     )?;
     Ok(report.map(|report| (report, after)))
@@ -363,13 +364,13 @@ pub(crate) fn introduced(
 
 /// [`introduced`] over the views `before` and `after` of the commit in `tx`, with the
 /// `changed` quads of the views; `None` also for shapes `validated` refuses.
-fn introduced_in<A: ReadView + Sync, B: ReadView + Sync>(
+fn introduced_in<V: ValidationView>(
     tx: &Transaction<'_>,
-    before: &A,
-    after: &B,
+    before: &V,
+    after: &V,
     shapes: (TermId, Option<&MutationTicket>),
     changed: impl FnOnce() -> Vec<EncodedQuad>,
-    validated: impl Fn(&Shapes) -> bool,
+    validated: impl Fn(Shapes) -> Option<V::Compiled>,
     resources: &Resources,
 ) -> StoreResult<Option<ValidationReport>> {
     let (shapes_id, ticket) = shapes;
@@ -387,16 +388,23 @@ fn introduced_in<A: ReadView + Sync, B: ReadView + Sync>(
         .any(|quad| quad.graph == shapes_id);
     resources.check()?;
     if shapes_changed {
-        let shapes_after = compile_until(after, shapes_selection, cancellation)
+        let shapes_after = compile_until(after.reader(), shapes_selection, cancellation)
             .ok_or(QueryEvaluationError::Cancelled)?
             .map_err(compile_error)?;
         // Shapes that didn't compile before had no results.
-        let shapes_before = compile_until(before, shapes_selection, cancellation)
+        let shapes_before = compile_until(before.reader(), shapes_selection, cancellation)
             .ok_or(QueryEvaluationError::Cancelled)?
             .ok();
-        if !validated(&shapes_after) || shapes_before.as_ref().is_some_and(|s| !validated(s)) {
+        let Some(shapes_after) = validated(shapes_after) else {
             return Ok(None);
-        }
+        };
+        let shapes_before = match shapes_before {
+            Some(shapes) => match validated(shapes) {
+                Some(shapes) => Some(shapes),
+                None => return Ok(None),
+            },
+            None => None,
+        };
         let report = validate_shapes_change(
             before,
             shapes_before.as_ref(),
@@ -407,13 +415,16 @@ fn introduced_in<A: ReadView + Sync, B: ReadView + Sync>(
         )?;
         return Ok(Some(report));
     }
-    let shapes = compile_until(before, shapes_selection, cancellation)
+    let shapes = compile_until(before.reader(), shapes_selection, cancellation)
         .ok_or(QueryEvaluationError::Cancelled)?
         .map_err(compile_error)?;
     // A shapes graph with only `sh:entailment` still makes every validation fail.
-    if shapes.is_vacuous() || !validated(&shapes) {
+    if shapes.is_vacuous() {
         return Ok(None);
     }
+    let Some(shapes) = validated(shapes) else {
+        return Ok(None);
+    };
     let changed = changed();
     resources.check()?;
     Ok(Some(validate_changes(
@@ -708,7 +719,6 @@ pub(crate) fn view_reason(
             .filter(|quad| view.graph(quad.graph))
             .collect()
     };
-    let core = |shapes: &Shapes| !shapes.uses_sparql();
     // Reuse the SHACL gate's indexed snapshot. After an earlier refusal, build one
     // for the whole evidence pass so each pattern read can use its indexes.
     let built;
@@ -724,11 +734,11 @@ pub(crate) fn view_reason(
     let after = view.readable(pending, resources)?;
     let report = introduced_in(
         tx,
-        &before,
-        &after,
+        &StoredRead::new(&before),
+        &StoredRead::new(&after),
         (shapes_id, None),
         changed,
-        core,
+        SparqlFreeShapes::new,
         resources,
     )
     .ok()??;
@@ -1001,8 +1011,7 @@ impl StoreService {
                 // dictionary (dictionary lifecycle V1); stored terms keep their ids in it. Each
                 // is inserted as it is read, its terms and pending growth charged first. It
                 // takes no writer slot, so commits go on meanwhile. The graph holds no stored
-                // statement (SYN-58). One budget for the request, so its pending snapshot is
-                // made once for every check (`pending_snapshot_within`'s memo).
+                // statement (SYN-58). Freeze the private state once on the request's budget.
                 let reads = std::sync::Arc::new(resources.memory.part());
                 let mut tx = self.engine().speculative(std::sync::Arc::clone(&reads));
                 let revision = tx.base().revision();
@@ -1023,8 +1032,9 @@ impl StoreService {
                         Ok(())
                     },
                 )?;
+                let snapshot = tx.pending_snapshot_within(&reads)?;
                 let (report, shapes, applicable) = validate_view(
-                    &nrese_sparql::PendingRead::new(&tx, &reads),
+                    &snapshot,
                     tx.lookup(scratch.into()),
                     tx.lookup(stored.as_ref().into()),
                     request,

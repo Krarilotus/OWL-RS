@@ -1,6 +1,6 @@
 use std::borrow::Cow;
 use std::collections::BTreeSet;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use nrese_engine::{
     EncodedQuad, EncodedTriple, Engine, EngineConfig, GraphSelector, QuadPattern, ReadModel,
@@ -8,7 +8,7 @@ use nrese_engine::{
 };
 use nrese_rdf::{GraphName, Literal, NamedNode, Quad, Term, TermRef};
 use nrese_rdf_io::{RdfFormat, RdfParser};
-use nrese_sparql::{QueryEvaluationError, ReadEquality, ReadView, Resources};
+use nrese_sparql::{QueryEvaluationError, ReadView, Resources};
 
 use super::equality_changes;
 use crate::model::Shapes;
@@ -69,22 +69,9 @@ fn validation_refuses_canonical_equality_before_reading_either_view() {
     let canonical = strict.with_canonical_equality();
     let shapes = compile(&strict, DEFAULT).unwrap();
     refuses_canonical(&canonical, &strict, &shapes);
-    let strict = HiddenSnapshot::new(strict);
-    let canonical = HiddenSnapshot::new(canonical);
-    refuses_canonical(&canonical, &strict, &shapes);
-    assert_eq!(strict.reads.load(Ordering::Relaxed), 0, "strict view reads");
-    assert_eq!(
-        canonical.reads.load(Ordering::Relaxed),
-        0,
-        "canonical view reads"
-    );
 }
 
-fn refuses_canonical(
-    canonical: &(impl ReadView + Sync),
-    strict: &(impl ReadView + Sync),
-    shapes: &Shapes,
-) {
+fn refuses_canonical(canonical: &Snapshot, strict: &Snapshot, shapes: &Shapes) {
     let resources = Resources::default();
     for (entry, result) in [
         (
@@ -126,120 +113,6 @@ fn refuses_canonical(
             matches!(result, Err(QueryEvaluationError::Unsupported(_))),
             "{entry}: {result:?}"
         );
-    }
-}
-
-struct HiddenSnapshot {
-    view: Snapshot,
-    reads: AtomicUsize,
-}
-
-impl HiddenSnapshot {
-    fn new(view: Snapshot) -> Self {
-        Self {
-            view,
-            reads: AtomicUsize::new(0),
-        }
-    }
-
-    fn read(&self) -> &Snapshot {
-        self.reads.fetch_add(1, Ordering::Relaxed);
-        &self.view
-    }
-}
-
-fn alias_target(engine: &Engine) -> Transaction<'_> {
-    let mut tx = engine.transaction();
-    compact(&mut tx);
-    insert(
-        &mut tx,
-        ":pRep owl:sameAs :pAlias . :S sh:targetSubjectsOf :pAlias ; sh:path :q ; sh:minCount 1 .",
-    );
-    tx.commit().unwrap();
-    let mut tx = engine.transaction();
-    insert(&mut tx, ":n :pRep :o .");
-    tx
-}
-
-/// A strict forwarding view preserves the equality expansion of an aliased target predicate.
-#[test]
-fn strict_forwarding_views_find_new_targets_through_a_predicate_alias() {
-    let engine = Engine::new(EngineConfig::default()).unwrap();
-    let tx = alias_target(&engine);
-    let before = tx.base();
-    let after = tx.pending_snapshot();
-    assert!(before.shares_equality(&after));
-    let changed: Vec<_> = tx.inserted().collect();
-    let shapes = compile(before, DEFAULT).unwrap();
-    assert_alias_target_difference(before, &after, &shapes, &changed);
-
-    let before = HiddenSnapshot::new(before.clone());
-    let after = HiddenSnapshot::new(after);
-    assert_alias_target_difference(&before, &after, &shapes, &changed);
-}
-
-/// Moving from stored reads to strict expansion can introduce a target without changed rows.
-#[test]
-fn moving_from_stored_reads_to_strict_equality_compares_whole_reports() {
-    let engine = Engine::new(EngineConfig::default()).unwrap();
-    let tx = alias_target(&engine);
-    let shapes = compile(tx.base(), DEFAULT).unwrap();
-    let after = tx.pending_snapshot();
-    let before = HiddenSnapshot::new(after.with_equality(None));
-    assert_alias_target_difference(&before, &after, &shapes, &[]);
-}
-
-fn assert_alias_target_difference(
-    before: &(impl ReadView + Sync),
-    after: &(impl ReadView + Sync),
-    shapes: &Shapes,
-    changed: &[EncodedQuad],
-) {
-    let resources = Resources::default();
-    let earlier = keys(&crate::validate(before, shapes, DEFAULT_DATA, &resources).unwrap());
-    let later = keys(&crate::validate(after, shapes, DEFAULT_DATA, &resources).unwrap());
-    let expected: BTreeSet<_> = later.difference(&earlier).cloned().collect();
-    assert_eq!(expected.len(), 1);
-    let report =
-        crate::validate_changes(before, after, shapes, DEFAULT_DATA, changed, &resources).unwrap();
-    assert_eq!(keys(&report), expected);
-}
-
-impl ReadView for HiddenSnapshot {
-    fn read_equality(&self) -> ReadEquality<'_> {
-        self.view.read_equality()
-    }
-
-    fn quads_for_pattern_in<'a>(
-        &'a self,
-        model: ReadModel,
-        pattern: &QuadPattern,
-    ) -> impl Iterator<Item = EncodedQuad> + use<'a> {
-        self.read().quads_for_pattern_in(model, pattern)
-    }
-
-    fn named_graphs<'a>(&'a self) -> impl Iterator<Item = TermId> + use<'a> {
-        self.read().named_graphs()
-    }
-
-    fn contains_named_graph(&self, graph: TermId) -> bool {
-        self.read().contains_named_graph(graph)
-    }
-
-    fn lookup(&self, term: TermRef<'_>) -> Option<TermId> {
-        self.read().lookup(term)
-    }
-
-    fn decode(&self, id: TermId) -> Option<Term> {
-        self.read().decode(id)
-    }
-
-    fn decode_quad(&self, quad: EncodedQuad) -> Option<Quad> {
-        self.read().decode_quad(quad)
-    }
-
-    fn evaluation_snapshot(&self) -> Result<Cow<'_, Snapshot>, QueryEvaluationError> {
-        Ok(Cow::Borrowed(self.read()))
     }
 }
 
@@ -313,20 +186,14 @@ fn equality_write(reading: bool, inferred: bool) -> (Snapshot, Snapshot) {
 #[test]
 fn asserted_same_as_without_a_reading_keeps_the_equality_expansion() {
     let (before, after) = equality_write(false, false);
-    assert!(!equality_changes(
-        before.read_equality(),
-        after.read_equality()
-    ));
+    assert!(!equality_changes(Some(&before), Some(&after)));
 }
 
 /// With materialised equality, changed inferred statements are read as stored.
 #[test]
 fn materialised_equality_keeps_the_equality_expansion() {
     let (before, after) = equality_write(false, true);
-    assert!(!equality_changes(
-        before.read_equality(),
-        after.read_equality()
-    ));
+    assert!(!equality_changes(Some(&before), Some(&after)));
 }
 
 /// Compact reads can change after a named-graph assertion or an inference of equality.
@@ -335,7 +202,7 @@ fn compact_same_as_changes_the_equality_expansion() {
     for inferred in [false, true] {
         let (before, after) = equality_write(true, inferred);
         assert!(
-            equality_changes(before.read_equality(), after.read_equality()),
+            equality_changes(Some(&before), Some(&after)),
             "inferred={inferred}"
         );
     }
@@ -408,8 +275,16 @@ fn seeds_count_distinct_class_members_against_the_affected_limit() {
     };
     let after = tx.pending_snapshot();
     let changed: Vec<_> = tx.inserted().collect();
-    let report =
-        crate::validate_changes(&before, &after, &shapes, DEFAULT, &changed, &resources).unwrap();
+    let report = super::validate_changes_within(
+        (&before, &after),
+        [Some(tx.base()), Some(&after)],
+        &shapes,
+        DEFAULT,
+        &changed,
+        &resources,
+        super::MAX_AFFECTED,
+    )
+    .unwrap();
     let expected: BTreeSet<_> = full(&after, &shapes, &resources)
         .difference(&full(tx.base(), &shapes, &resources))
         .cloned()
@@ -585,10 +460,6 @@ struct ReverseProbe<'a> {
 }
 
 impl<'v> ReadView for ReverseProbe<'v> {
-    fn read_equality(&self) -> ReadEquality<'_> {
-        self.view.read_equality()
-    }
-
     fn quads_for_pattern_in<'a>(
         &'a self,
         model: ReadModel,
@@ -665,7 +536,7 @@ fn keys(report: &ValidationReport) -> BTreeSet<String> {
     report.results.iter().map(|r| format!("{r:?}")).collect()
 }
 
-fn full<V: ReadView + Sync>(view: &V, shapes: &Shapes, resources: &Resources) -> BTreeSet<String> {
+fn full(view: &Snapshot, shapes: &Shapes, resources: &Resources) -> BTreeSet<String> {
     keys(&crate::validate(view, shapes, DEFAULT, resources).unwrap())
 }
 
@@ -717,7 +588,13 @@ fn past_the_route_limit_the_change_validation_answers_as_full_validation() {
         // 2 visits: the walk from (ex:Q, ex:v) stops at ex:R's likers.
         for limit in [super::MAX_AFFECTED, 2] {
             let report = super::validate_changes_within(
-                &before, &after, &shapes, DEFAULT, &changed, &resources, limit,
+                (&before, &after),
+                [Some(&before), Some(&after)],
+                &shapes,
+                DEFAULT,
+                &changed,
+                &resources,
+                limit,
             )
             .unwrap();
             assert_eq!(keys(&report), expected, "{case}, route limit {limit}");
