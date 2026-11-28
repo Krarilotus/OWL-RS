@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Run in a disposable Git checkout. Store setup and compilation run outside the write timer.
 set -euo pipefail
-phase=${1:?usage: run.sh short|full BASE BUDGET_SECONDS SETUP_50K_SECONDS}
+phase=${1:?usage: run.sh short|full|0|50000|150000 BASE BUDGET_SECONDS SETUP_50K_SECONDS}
 base=${2:?base commit}
 budget=${3:?budget in seconds}
 setup_50k=${4:?setup forecast in seconds}
@@ -10,20 +10,21 @@ out=$(cd "$out" && pwd)
 deadline=$((SECONDS + budget))
 export PATH="$HOME/.cargo/bin:$PATH"
 export CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS:-4}
+export RAYON_NUM_THREADS=${RAYON_NUM_THREADS:-$CARGO_BUILD_JOBS}
 root=$(git rev-parse --show-toplevel)
 work=$(mktemp -d "$root/../shacl-gate-cost.XXXXXX")
-export CARGO_TARGET_DIR="$work/target"
 bench=benches/shacl-gate-cost
 
 case "$phase" in
-  short) classes=(50000); controls=3; members=2 ;;
-  full) classes=(0 50000 150000); controls=20; members=20 ;;
+  short) controls=3; members=2 ;;
+  full|0|50000|150000) controls=20; members=20 ;;
   *) echo "unknown phase: $phase" >&2; exit 2 ;;
 esac
 
 # The fleet checkout's Git input includes the base, an ancestor of the input commit.
 git -C "$root" rev-parse HEAD 'HEAD^{tree}' > "$out/head-tree.txt"
 git -C "$root" rev-parse "$base" "$base^{tree}" > "$out/line-tree.txt"
+sha256sum "$root/$bench/src/main.rs" "$root/$bench/instrument.py" > "$out/fixture-source.sha256"
 mkdir "$work/line"
 git -C "$root" archive "$base" | tar -x -C "$work/line"
 mkdir -p "$work/line/benches"
@@ -31,13 +32,21 @@ cp -R "$root/$bench" "$work/line/benches/"
 
 build() {
   local side=$1 checkout=$2 started=$SECONDS
+  local remaining=$((deadline - SECONDS)) result=0
+  if (( remaining <= 0 )); then
+    echo "$side build: budget exhausted" | tee -a "$out/outcomes.txt"
+    return 124
+  fi
   (
-    cd "$checkout"
-    uv run --no-project --offline python "$bench/instrument.py" .
-    timeout --kill-after=10 "$((deadline - SECONDS))" cargo build --locked --release --manifest-path "$bench/Cargo.toml"
-    cp "$CARGO_TARGET_DIR/release/shacl-gate-cost" "$work/$side"
-  ) > "$out/$side-build.log" 2>&1
-  echo "$side build: $((SECONDS - started)) seconds" | tee -a "$out/outcomes.txt"
+    export CARGO_TARGET_DIR="$work/target-$side"
+    cd "$checkout" &&
+      rustc -Vv &&
+      uv run --no-project --offline python "$bench/instrument.py" . &&
+      timeout --kill-after=10 "$remaining" cargo build --locked --release --manifest-path "$bench/Cargo.toml" &&
+      cp "$CARGO_TARGET_DIR/release/shacl-gate-cost" "$work/$side"
+  ) > "$out/$side-build.log" 2>&1 || result=$?
+  echo "$side build: exit=$result elapsed=$((SECONDS - started))s" | tee -a "$out/outcomes.txt"
+  return "$result"
 }
 
 run_cell() {
@@ -86,15 +95,18 @@ profile() {
   perf report --stdio -i "$out/head-control.perf.data" > "$out/head-profile-inclusive.txt"
 }
 
+first_cell=$phase
+if [[ $phase == short || $phase == full ]]; then
+  first_cell=50000
+fi
 build line "$work/line"
-for class in "${classes[@]}"; do
-  run_cell line "$class"
-done
-
+run_cell line "$first_cell"
 build head "$root"
-for class in "${classes[@]}"; do
-  run_cell head "$class"
-done
+run_cell head "$first_cell"
 if [[ $phase == full ]]; then
+  run_cell line 0
+  run_cell head 0
   profile
+  run_cell line 150000
+  run_cell head 150000
 fi

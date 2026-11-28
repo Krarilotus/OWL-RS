@@ -7,8 +7,8 @@ use std::time::Instant;
 use nrese_reasoner::{ReasonerConfig, ReasonerService, ReasoningMode, rulesets::Ruleset};
 use nrese_store::{
     BulkLoadRequest, CancellationToken, DEFAULT_SHAPES_GRAPH, GateSeverity, GraphTarget,
-    MutationCommand, MutationPipeline, MutationTicket, ReadScope, Requester, ShaclGate,
-    ShaclValidationRequest, SparqlUpdateRequest, StoreConfig, StoreService,
+    MutationCommand, MutationCommitReport, MutationPipeline, MutationTicket, ReadScope, Requester,
+    ShaclGate, ShaclValidationRequest, SparqlUpdateRequest, StoreConfig, StoreService,
 };
 use serde_json::json;
 
@@ -53,9 +53,17 @@ fn store(class: usize) -> MutationPipeline {
     let reasoner = Arc::new(ReasonerService::new(ReasonerConfig::for_mode(
         ReasoningMode::Owl2Rl,
     )));
-    for (path, graph) in [
-        (data, GraphTarget::DefaultGraph),
-        (shapes, GraphTarget::NamedGraph(DEFAULT_SHAPES_GRAPH.into())),
+    for (path, graph, expected) in [
+        (
+            data,
+            GraphTarget::DefaultGraph,
+            2 * TARGETS + class.saturating_sub(1),
+        ),
+        (
+            shapes,
+            GraphTarget::NamedGraph(DEFAULT_SHAPES_GRAPH.into()),
+            5,
+        ),
     ] {
         let load = store
             .bulk_load(&BulkLoadRequest {
@@ -65,7 +73,10 @@ fn store(class: usize) -> MutationPipeline {
                 invalid: None,
             })
             .expect("load fixture");
-        assert!(load.published && load.quarantined == 0, "{load:?}");
+        assert!(
+            load.published && load.quarantined == 0 && load.inserted == expected as u64,
+            "{load:?}"
+        );
     }
     store
         .rematerialise(Ruleset::Owl2Rl)
@@ -91,6 +102,7 @@ fn full(pipeline: &MutationPipeline, class: usize) {
 /// The generated data is conforming. The writes leave the target statements and all their
 /// names intact, so Full introduces no findings on any transition.
 fn write(pipeline: &MutationPipeline, statement: &str) -> (u128, u128) {
+    let before = pipeline.store().current_revision();
     let requester = Requester::all();
     let ticket = MutationTicket::new();
     let command = MutationCommand::Update(SparqlUpdateRequest::new(format!(
@@ -107,8 +119,8 @@ fn write(pipeline: &MutationPipeline, statement: &str) -> (u128, u128) {
         "gate differs from expected Full for {statement}: {findings}"
     );
     assert!(
-        result.is_ok(),
-        "expected admission for {statement}: {result:?}"
+        matches!(&result, Ok(MutationCommitReport::Applied { revision }) if *revision > before),
+        "expected a committed write for {statement}: {result:?}"
     );
     (commit_ns, gate_ns)
 }
