@@ -16,6 +16,7 @@ const PREFIXES: &str = "
     @prefix sh: <http://www.w3.org/ns/shacl#> .
     @prefix xsd: <http://www.w3.org/2001/XMLSchema#> .
     @prefix owl: <http://www.w3.org/2002/07/owl#> .
+    @prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .
 ";
 
 pub(super) fn ex(local: &str) -> NamedNode {
@@ -77,6 +78,7 @@ pub(super) struct Case {
     pub steps: Vec<Step>,
     pub fresh_value: bool,
     pub equality: bool,
+    pub canonical: bool,
     pub stop: Option<(EntryPoint, Stop)>,
     /// Stops every validation of the case once cancelled: a shrink attempt's deadline.
     pub cancellation: Option<CancellationToken>,
@@ -91,6 +93,7 @@ impl Case {
             steps: vec![step],
             fresh_value: false,
             equality: false,
+            canonical: false,
             stop: None,
             cancellation: None,
         }
@@ -110,6 +113,7 @@ impl Case {
         let same_as = self.equality.then(|| {
             tx.intern(NamedNodeRef::new_unchecked("http://www.w3.org/2002/07/owl#sameAs").into())
         });
+        tx.read_equality_as(same_as);
         // Keep the graph's name in the dictionary even for an empty set of shapes.
         tx.insert(Quad::new(ex("shapes"), ex("graph"), ex("shapes"), ex("shapes")).as_ref());
         for quad in self.asserted.iter().chain(&shapes_rdf) {
@@ -121,8 +125,8 @@ impl Case {
         tx.commit().map_err(|error| error.to_string())?;
         let read = || {
             let snapshot = engine.snapshot();
-            if let Some(same_as) = same_as {
-                snapshot.with_equality(Some(same_as))
+            if self.canonical {
+                snapshot.with_canonical_equality()
             } else {
                 snapshot
             }

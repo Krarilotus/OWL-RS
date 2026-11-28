@@ -1,7 +1,7 @@
 use std::collections::BTreeSet;
 
-use nrese_engine::{Engine, EngineConfig, GraphSelector, Snapshot, TermId};
-use nrese_rdf::NamedNode;
+use nrese_engine::{EncodedTriple, Engine, EngineConfig, GraphSelector, Snapshot, TermId};
+use nrese_rdf::{GraphName, NamedNode, Quad};
 use nrese_rdf_io::{RdfFormat, RdfParser};
 use nrese_sparql::{ReadView, Resources};
 
@@ -21,6 +21,126 @@ fn snapshot(turtle: &str) -> Snapshot {
     }
     tx.commit().unwrap();
     engine.snapshot()
+}
+
+const SAME_AS: &str = "http://www.w3.org/2002/07/owl#sameAs";
+
+// The base gate uses the incremental walk regardless of equality. The production
+// predicate replaces this baseline in the tests once the gate has it.
+fn equality_changes(_: &Snapshot, _: &Snapshot) -> bool {
+    false
+}
+
+fn equality_write(reading: bool, inferred: bool) -> (Snapshot, Snapshot) {
+    let engine = Engine::new(EngineConfig::default()).unwrap();
+    let mut tx = engine.transaction();
+    let iri = |name| NamedNode::new_unchecked(name);
+    let same_as = tx.intern(iri(SAME_AS).as_ref().into());
+    tx.read_equality_as(reading.then_some(same_as));
+    tx.insert(
+        Quad::new(
+            iri("urn:a"),
+            iri("urn:p"),
+            iri("urn:o"),
+            GraphName::DefaultGraph,
+        )
+        .as_ref(),
+    );
+    tx.commit().unwrap();
+    let mut tx = engine.transaction();
+    let a = tx.lookup(iri("urn:a").as_ref().into()).unwrap();
+    let b = tx.intern(iri("urn:b").as_ref().into());
+    if inferred {
+        tx.insert_inferred(EncodedTriple::new(a, same_as, b));
+    } else {
+        tx.insert(Quad::new(iri("urn:a"), iri(SAME_AS), iri("urn:b"), iri("urn:g")).as_ref());
+    }
+    (tx.base().clone(), tx.pending_snapshot())
+}
+
+/// Without an equality reading, an asserted equality write leaves reads as stored.
+#[test]
+fn asserted_same_as_without_a_reading_keeps_the_equality_expansion() {
+    let (before, after) = equality_write(false, false);
+    assert!(!equality_changes(&before, &after));
+}
+
+/// With materialised equality, changed inferred statements are read as stored.
+#[test]
+fn materialised_equality_keeps_the_equality_expansion() {
+    let (before, after) = equality_write(false, true);
+    assert!(!equality_changes(&before, &after));
+}
+
+/// Compact reads can change after a named-graph assertion or an inference of equality.
+#[test]
+fn compact_same_as_changes_the_equality_expansion() {
+    for inferred in [false, true] {
+        let (before, after) = equality_write(true, inferred);
+        assert!(equality_changes(&before, &after), "inferred={inferred}");
+        assert!(
+            equality_changes(
+                &before.with_canonical_equality(),
+                &after.with_canonical_equality(),
+            ),
+            "canonical, inferred={inferred}"
+        );
+    }
+}
+
+/// Changing answer mode changes equality expansion even within one version.
+#[test]
+fn changing_answer_mode_changes_the_equality_expansion() {
+    let (_, view) = equality_write(true, true);
+    assert!(equality_changes(&view, &view.with_canonical_equality()));
+}
+
+/// An incremental seed counts each identity once, with whole-root validation above
+/// the affected-node limit.
+#[test]
+fn seeds_count_distinct_class_members_against_the_affected_limit() {
+    let engine = Engine::new(EngineConfig::default()).unwrap();
+    let mut tx = engine.transaction();
+    let iri = |name: &str| NamedNode::new_unchecked(format!("urn:{name}"));
+    let root = iri("root");
+    let predicate = iri("p");
+    let value = iri("value");
+    let same_as = NamedNode::new_unchecked(SAME_AS);
+    let same_as_id = tx.intern(same_as.as_ref().into());
+    tx.read_equality_as(Some(same_as_id));
+    for i in 0..super::MAX_AFFECTED - 2 {
+        tx.insert(
+            Quad::new(
+                root.clone(),
+                same_as.clone(),
+                iri(&format!("alias{i}")),
+                GraphName::DefaultGraph,
+            )
+            .as_ref(),
+        );
+    }
+    let shapes_rdf = "<urn:S> <http://www.w3.org/ns/shacl#targetNode> <urn:root> ;
+        <http://www.w3.org/ns/shacl#path> <urn:p> ;
+        <http://www.w3.org/ns/shacl#maxCount> 0 .";
+    for quad in RdfParser::from_format(RdfFormat::Turtle).for_slice(shapes_rdf.as_bytes()) {
+        tx.insert(quad.unwrap().as_ref());
+    }
+    tx.commit().unwrap();
+    let mut tx = engine.transaction();
+    let shapes = compile(tx.base(), DEFAULT).unwrap();
+    let shape = shapes.targeted().next().unwrap();
+    let resources = Resources::default();
+    let budget = resources.memory.part();
+    for (subject, object, expected) in [
+        (root.clone(), root.clone(), super::MAX_AFFECTED - 1),
+        (root, value.clone(), super::MAX_AFFECTED),
+        (iri("extra"), value, super::MAX_AFFECTED + 1),
+    ] {
+        tx.insert(Quad::new(subject, predicate.clone(), object, GraphName::DefaultGraph).as_ref());
+        let changed: Vec<_> = tx.inserted().collect();
+        let seeds = super::seeds(&shapes, shape, &changed, None, &resources, &budget).unwrap();
+        assert_eq!(seeds.len(), expected);
+    }
 }
 
 /// SHACL design §7: full validation for a cycle only when an active target can
