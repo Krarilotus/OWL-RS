@@ -124,7 +124,7 @@ impl<'e> Transaction<'e> {
 
     /// The reading the commit installs: the one given, or the installed version's (the base's,
     /// or one [`Self::install`] installed since: under the slot nothing else does).
-    pub fn reading(&self) -> Option<TermId> {
+    fn reading(&self) -> Option<TermId> {
         let installed = || self.engine.shared.versions.load().reading;
         self.reading.unwrap_or_else(installed)
     }
@@ -365,6 +365,13 @@ impl<'e> Transaction<'e> {
         drop((gone, asserted_inserts, asserted_deletes));
         drop(scratch);
         Ok(snapshot)
+    }
+
+    /// The pending snapshot for a commit gate that compares it with the base.
+    /// A gated write keeps the base's equality reading.
+    pub fn pending_snapshot_for_validation(&self) -> Snapshot {
+        debug_assert_eq!(self.reading(), self.base().identity().equality);
+        self.pending_snapshot()
     }
 
     /// The state the transaction would commit, as a snapshot: the base with the pending

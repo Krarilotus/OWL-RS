@@ -11,6 +11,7 @@
 //! Both read through [`nrese_sparql::ReadView`], so the same code validates a committed
 //! snapshot and the state inside an open transaction. Value comparison is SPARQL's
 //! ([`nrese_sparql::value`]), as SHACL defines it.
+//! Validation requires strict equality reads.
 //!
 //! Not owned here: when a store validates and what a failed validation means for a
 //! commit (L3 mutation pipeline), endpoints and formats (L4).
@@ -37,7 +38,17 @@ pub use incremental::{validate_changes, validate_shapes_change};
 pub use model::{Component, SH, Severity, ShapeRef, Shapes};
 pub use report::{PropertyPath, ValidationReport, ValidationResult};
 
+use nrese_engine::Snapshot;
 use nrese_sparql::{QueryEvaluationError, ReadView, Resources};
+
+fn require_strict_views(views: &[Option<&Snapshot>]) -> Result<(), QueryEvaluationError> {
+    if views.iter().flatten().any(|view| view.reads_canonically()) {
+        return Err(QueryEvaluationError::Unsupported(
+            "SHACL validation of canonical equality views".into(),
+        ));
+    }
+    Ok(())
+}
 
 /// Whether validating `data` against `shapes` checks anything: some active targeted shape
 /// has a focus node and a constraint. A report that conforms while nothing applies is a
@@ -61,6 +72,7 @@ pub fn validate<V: ReadView + Sync>(
     data: Selection,
     resources: &Resources,
 ) -> Result<ValidationReport, QueryEvaluationError> {
+    require_strict_views(&[view.snapshot()])?;
     let (raw, failures, held) = validate::validate_raw(view, shapes, data, resources, false)?;
     // The raw results are freed as they are decoded, then their charge returned.
     let report = report::decode(view, shapes, raw, failures, resources);

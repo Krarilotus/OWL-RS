@@ -245,9 +245,9 @@ fn seeds_count_distinct_class_members_against_the_affected_limit() {
     let resources = Resources::default();
     let budget = resources.memory.part();
     for (subject, object, expected) in [
-        (root.clone(), root.clone(), super::MAX_AFFECTED - 1),
-        (root, value.clone(), super::MAX_AFFECTED),
-        (iri("extra"), value, super::MAX_AFFECTED + 1),
+        (root.clone(), root.clone(), Some(super::MAX_AFFECTED - 1)),
+        (root, value.clone(), Some(super::MAX_AFFECTED)),
+        (iri("extra"), value, None),
     ] {
         tx.insert(Quad::new(subject, predicate.clone(), object, GraphName::DefaultGraph).as_ref());
         let changed: Vec<_> = tx.inserted().collect();
@@ -261,7 +261,7 @@ fn seeds_count_distinct_class_members_against_the_affected_limit() {
             &budget,
         )
         .unwrap();
-        assert_eq!(seeds.len(), expected);
+        assert_eq!(seeds.map(|seeds| seeds.len()), expected);
     }
 
     // Past the cutoff the next root is validated whole too: the before view

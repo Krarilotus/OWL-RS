@@ -923,11 +923,13 @@ impl Snapshot {
         Some(self.version.equality.classes(&self.version, same_as))
     }
 
-    /// Whether both snapshots have the same reading, answer mode and version equality cell.
+    /// Whether both snapshots read without equality, or share their reading, answer
+    /// mode and version equality cell.
     pub fn shares_equality(&self, other: &Self) -> bool {
         self.equality == other.equality
-            && self.canonical == other.canonical
-            && Arc::ptr_eq(&self.version.equality, &other.version.equality)
+            && (self.equality.is_none()
+                || self.canonical == other.canonical
+                    && Arc::ptr_eq(&self.version.equality, &other.version.equality))
     }
 
     /// [`Self::equality_classes`], counting a cold build on the reader's visitor.

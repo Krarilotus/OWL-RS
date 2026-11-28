@@ -2,6 +2,9 @@
 
 use nrese_engine::TermId;
 use nrese_exec::{Budget, BudgetExceeded, ChargedVec};
+use nrese_sparql::QueryEvaluationError;
+
+use super::CHECK_EVERY;
 
 pub(super) struct Reached<'a>(ChargedVec<TermId, &'a Budget>);
 
@@ -23,11 +26,13 @@ impl<'a> Reached<'a> {
 
     pub(super) fn from_unsorted(
         budget: &'a Budget,
-        nodes: impl IntoIterator<Item = TermId>,
-    ) -> Result<Self, BudgetExceeded> {
+        pairs: impl IntoIterator<Item = Result<[TermId; 2], QueryEvaluationError>>,
+    ) -> Result<Self, QueryEvaluationError> {
         let mut items = ChargedVec::new(budget);
-        for node in nodes {
-            items.push(node)?;
+        for pair in pairs {
+            for node in pair? {
+                items.push(node)?;
+            }
         }
         items.sort_unstable();
         let mut previous = None;
@@ -71,31 +76,58 @@ impl<'a> Reached<'a> {
             other.windows(2).all(|pair| pair[0] < pair[1]),
             "union_sorted: the added nodes must be sorted and unique"
         );
-        if self.is_empty() {
-            return self.0.extend_from_slice(other);
-        }
-        self.union_sorted_terms(other.iter().copied())
+        self.union_sorted_terms(other.iter().copied(), usize::MAX, || Ok(()))
+            .map(|_| ())
     }
 
-    /// Merge an already sorted and unique batch without collecting it first.
-    pub(super) fn union_sorted_terms(
+    /// Merge a sorted, unique batch, or return false if its union would exceed `limit`.
+    /// Count growth before allocating so a cutoff keeps the existing storage.
+    pub(super) fn union_sorted_terms<E: From<BudgetExceeded>>(
         &mut self,
-        other: impl DoubleEndedIterator<Item = TermId> + ExactSizeIterator + Clone,
-    ) -> Result<(), BudgetExceeded> {
-        if self.is_empty() {
-            return self.0.extend_bounded(other.len(), other);
+        mut other: impl DoubleEndedIterator<Item = TermId> + ExactSizeIterator + Clone,
+        limit: usize,
+        mut check: impl FnMut() -> Result<(), E>,
+    ) -> Result<bool, E> {
+        if other.len() > limit {
+            return Ok(false);
         }
+        check()?;
+        if self.is_empty() {
+            self.0.reserve_exact(other.len())?;
+            while other.len() != 0 {
+                check()?;
+                let count = other.len().min(CHECK_EVERY);
+                self.0.extend_bounded(count, other.by_ref().take(count))?;
+            }
+            return Ok(true);
+        }
+        let mut work = 0;
+        let mut tick = |items| -> Result<(), E> {
+            work += items;
+            if work >= CHECK_EVERY {
+                work = 0;
+                check()?;
+            }
+            Ok(())
+        };
         // Count new nodes first so an overlapping set is only charged for actual growth.
+        let room = limit - self.len();
         let mut left = self.0.iter().copied().peekable();
-        let added = other
-            .clone()
-            .filter(|&node| {
-                while left.next_if(|&earlier| earlier < node).is_some() {}
-                left.peek() != Some(&node)
-            })
-            .count();
+        let mut added = 0;
+        for node in other.clone() {
+            tick(1)?;
+            while left.next_if(|&earlier| earlier < node).is_some() {
+                tick(1)?;
+            }
+            if left.peek() != Some(&node) {
+                if added == room {
+                    return Ok(false);
+                }
+                added += 1;
+            }
+        }
         if added == 0 {
-            return Ok(());
+            return Ok(true);
         }
 
         // Merge from the tail into the reserved space. The prefix that remains when
@@ -104,10 +136,17 @@ impl<'a> Reached<'a> {
         let mut end = left + added;
         // Exactly the new nodes: a doubling would hold, and charge, up to twice the set.
         self.0.reserve_exact(added)?;
-        self.0
-            .resize(end, other.clone().next().expect("the batch has new nodes"))?;
+        let fill = other.clone().next().expect("the batch has new nodes");
+        for start in (left..end).step_by(CHECK_EVERY) {
+            tick(CHECK_EVERY)?;
+            self.0
+                .resize(start + (end - start).min(CHECK_EVERY), fill)?;
+        }
+        tick(CHECK_EVERY)?;
         for node in other.rev() {
+            tick(1)?;
             while left > 0 && self.0[left - 1] > node {
+                tick(1)?;
                 left -= 1;
                 end -= 1;
                 self.0[end] = self.0[left];
@@ -117,7 +156,7 @@ impl<'a> Reached<'a> {
                 self.0[end] = node;
             }
         }
-        Ok(())
+        Ok(true)
     }
 }
 

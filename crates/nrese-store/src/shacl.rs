@@ -333,7 +333,6 @@ pub(crate) fn introduced(
     resources: &Resources,
     ticket: &MutationTicket,
 ) -> StoreResult<Option<(ValidationReport, Snapshot)>> {
-    debug_assert_eq!(tx.reading(), tx.base().identity().equality);
     let iri = graph_iri(shapes_graph)?;
     let Some(shapes_id) = tx.lookup(iri.as_ref().into()) else {
         return Ok(None);
@@ -349,7 +348,7 @@ pub(crate) fn introduced(
             .take_while(|_| resources.check().is_ok())
             .collect()
     };
-    let after = tx.pending_snapshot();
+    let after = tx.pending_snapshot_for_validation();
     let report = introduced_in(
         tx,
         tx.base(),
