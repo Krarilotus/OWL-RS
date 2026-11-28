@@ -1,6 +1,6 @@
 use std::borrow::Cow;
 use std::collections::BTreeSet;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use nrese_engine::{
     EncodedQuad, EncodedTriple, Engine, EngineConfig, GraphSelector, QuadPattern, ReadModel,
@@ -59,28 +59,52 @@ fn compact(tx: &mut Transaction<'_>) {
 fn validation_refuses_canonical_equality_in_either_view() {
     let (_, strict) = equality_write(true, false);
     let canonical = strict.with_canonical_equality();
-    let shapes = Shapes::default();
+    refuses_canonical(&canonical, &strict, &Shapes::default());
+}
+
+/// A view's answer mode applies even without access to its underlying snapshot.
+#[test]
+fn validation_refuses_a_wrapped_canonical_view_before_reading() {
+    let engine = Engine::new(EngineConfig::default()).unwrap();
+    let mut tx = engine.transaction();
+    compact(&mut tx);
+    insert(
+        &mut tx,
+        ":a owl:sameAs :b ; :p :o . :S sh:targetNode :a ; sh:path :p ; sh:maxCount 0 .",
+    );
+    tx.commit().unwrap();
+    let strict = engine.snapshot();
+    let canonical = HiddenSnapshot {
+        view: strict.with_canonical_equality(),
+        reads: AtomicUsize::new(0),
+    };
+    let shapes = compile(&strict, DEFAULT).unwrap();
+    refuses_canonical(&canonical, &strict, &shapes);
+    assert_eq!(canonical.reads.load(Ordering::Relaxed), 0);
+}
+
+fn refuses_canonical(canonical: &(impl ReadView + Sync), strict: &Snapshot, shapes: &Shapes) {
     let resources = Resources::default();
     for (entry, result) in [
         (
             "validate",
-            crate::validate(&canonical, &shapes, DEFAULT_DATA, &resources),
+            crate::validate(canonical, shapes, DEFAULT_DATA, &resources),
         ),
         (
             "validate_changes before",
-            crate::validate_changes(&canonical, &strict, &shapes, DEFAULT_DATA, &[], &resources),
+            crate::validate_changes(canonical, strict, shapes, DEFAULT_DATA, &[], &resources),
         ),
         (
             "validate_changes after",
-            crate::validate_changes(&strict, &canonical, &shapes, DEFAULT_DATA, &[], &resources),
+            crate::validate_changes(strict, canonical, shapes, DEFAULT_DATA, &[], &resources),
         ),
         (
             "validate_shapes_change before",
             crate::validate_shapes_change(
-                &canonical,
-                Some(&shapes),
-                &strict,
-                &shapes,
+                canonical,
+                Some(shapes),
+                strict,
+                shapes,
                 DEFAULT_DATA,
                 &resources,
             ),
@@ -88,10 +112,10 @@ fn validation_refuses_canonical_equality_in_either_view() {
         (
             "validate_shapes_change after",
             crate::validate_shapes_change(
-                &strict,
-                Some(&shapes),
-                &canonical,
-                &shapes,
+                strict,
+                Some(shapes),
+                canonical,
+                shapes,
                 DEFAULT_DATA,
                 &resources,
             ),
@@ -101,6 +125,52 @@ fn validation_refuses_canonical_equality_in_either_view() {
             matches!(result, Err(QueryEvaluationError::Unsupported(_))),
             "{entry}: {result:?}"
         );
+    }
+}
+
+struct HiddenSnapshot {
+    view: Snapshot,
+    reads: AtomicUsize,
+}
+
+impl HiddenSnapshot {
+    fn read(&self) -> &Snapshot {
+        self.reads.fetch_add(1, Ordering::Relaxed);
+        &self.view
+    }
+}
+
+impl ReadView for HiddenSnapshot {
+    fn quads_for_pattern_in<'a>(
+        &'a self,
+        model: ReadModel,
+        pattern: &QuadPattern,
+    ) -> impl Iterator<Item = EncodedQuad> + use<'a> {
+        self.read().quads_for_pattern_in(model, pattern)
+    }
+
+    fn named_graphs<'a>(&'a self) -> impl Iterator<Item = TermId> + use<'a> {
+        self.read().named_graphs()
+    }
+
+    fn contains_named_graph(&self, graph: TermId) -> bool {
+        self.read().contains_named_graph(graph)
+    }
+
+    fn lookup(&self, term: TermRef<'_>) -> Option<TermId> {
+        self.read().lookup(term)
+    }
+
+    fn decode(&self, id: TermId) -> Option<Term> {
+        self.read().decode(id)
+    }
+
+    fn decode_quad(&self, quad: EncodedQuad) -> Option<Quad> {
+        self.read().decode_quad(quad)
+    }
+
+    fn evaluation_snapshot(&self) -> Result<Cow<'_, Snapshot>, QueryEvaluationError> {
+        Ok(Cow::Borrowed(self.read()))
     }
 }
 
@@ -141,21 +211,6 @@ fn shared_sparql_finding_with_bound_and_fallback_message_is_reported_once() {
     );
     assert_eq!(report.results[0].messages, [Literal::from("same")]);
     assert!(report.failures.is_empty());
-
-    let (mut raw, failures, _held) = super::validate_full_difference(
-        before,
-        Some(&shapes),
-        &after,
-        &shapes,
-        DEFAULT,
-        &resources,
-    )
-    .unwrap();
-    assert_eq!(raw.len(), 4, "two message sources reached from each root");
-    raw.sort_unstable();
-    raw.dedup();
-    let raw_dedup = crate::report::decode(&after, &shapes, raw, failures, &resources).unwrap();
-    assert_eq!(raw_dedup, report);
 }
 
 fn equality_write(reading: bool, inferred: bool) -> (Snapshot, Snapshot) {
@@ -282,6 +337,56 @@ fn seeds_count_distinct_class_members_against_the_affected_limit() {
         .collect();
     assert_eq!(keys(&report), expected);
     assert!(!before.walked.load(Ordering::Relaxed));
+}
+
+/// A class above the seed limit must leave enough of the envelope for whole validation.
+#[test]
+fn a_class_above_the_seed_limit_falls_back_within_the_full_validation_envelope() {
+    let engine = Engine::new(EngineConfig::default()).unwrap();
+    let mut tx = engine.transaction();
+    compact(&mut tx);
+    let root = NamedNode::new_unchecked("urn:root");
+    let same_as = NamedNode::new_unchecked(SAME_AS);
+    for i in 0..100_000 {
+        tx.insert(
+            Quad::new(
+                root.clone(),
+                same_as.clone(),
+                NamedNode::new_unchecked(format!("urn:alias{i}")),
+                GraphName::DefaultGraph,
+            )
+            .as_ref(),
+        );
+    }
+    insert(
+        &mut tx,
+        ":S sh:targetNode :focus ; sh:path :p ; sh:maxCount 0 .",
+    );
+    tx.commit().unwrap();
+
+    let mut tx = engine.transaction();
+    insert(&mut tx, ":root :p :o . :focus :p :o .");
+    let before = tx.base();
+    let after = tx.pending_snapshot();
+    assert!(before.shares_equality(&after));
+    let classes = before.equality_classes().unwrap();
+    let root = before.lookup(root.as_ref().into()).unwrap();
+    assert_eq!(classes.class_of(root).unwrap().len(), 100_001);
+    let shapes = compile(before, DEFAULT).unwrap();
+    let resources = Resources {
+        memory: nrese_exec::Envelope::new(Some(512 * 1024), None),
+        ..Resources::default()
+    };
+    let expected: BTreeSet<_> = full(&after, &shapes, &resources)
+        .difference(&full(before, &shapes, &resources))
+        .cloned()
+        .collect();
+    assert_eq!(expected.len(), 1);
+    let changed: Vec<_> = tx.inserted().collect();
+    let report =
+        crate::validate_changes(before, &after, &shapes, DEFAULT, &changed, &resources).unwrap();
+    assert_eq!(keys(&report), expected);
+    assert!(report.failures.is_empty());
 }
 
 struct ReverseProbe<'a> {

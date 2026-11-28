@@ -448,6 +448,33 @@ fn snapshots_without_an_equality_reading_share_the_same_expansion() {
     assert!(before.shares_equality(&after));
 }
 
+/// A commit gate can compare the pending snapshot with the base only at a stable reading.
+#[cfg(debug_assertions)]
+#[test]
+fn a_validation_snapshot_requires_the_base_equality_reading() {
+    let engine = inline_engine();
+    let mut tx = engine.transaction();
+    let same_as = NamedNode::new_unchecked("http://www.w3.org/2002/07/owl#sameAs");
+    let same_as_id = tx.intern(same_as.as_ref().into());
+    tx.read_equality_as(Some(same_as_id));
+    tx.insert(Quad::new(iri(1), same_as, iri(2), GraphName::DefaultGraph).as_ref());
+    tx.commit().unwrap();
+
+    let mut tx = engine.transaction();
+    assert!(
+        tx.base()
+            .shares_equality(&tx.pending_snapshot_for_validation())
+    );
+    tx.read_equality_as(None);
+    assert!(
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            tx.pending_snapshot_for_validation();
+        }))
+        .is_err(),
+        "changing the transaction reading must trip the gate's debug assertion"
+    );
+}
+
 /// A transaction's pending snapshot is exactly what its commit then publishes, in every
 /// read model: asserted and inferred inserts and deletes, a statement asserted that was
 /// inferred, terms interned by the transaction.

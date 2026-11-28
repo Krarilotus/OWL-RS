@@ -123,6 +123,16 @@ fn compare(trace: &Trace, mode: Mode, mismatches: &mut Vec<String>) -> usize {
         (None, None) => false,
         _ => true,
     };
+    let stable_graph_class =
+        trace.name == "write-into-graph-of-a-class" && matches!(mode, Mode::Compact);
+    if stable_graph_class {
+        assert!(!equality_changed);
+        let alias = ex(&before, "gAlias").unwrap();
+        let representative = ex(&before, "gRep").unwrap();
+        let classes = before.equality_classes().unwrap();
+        assert_eq!(classes.class_of(alias), classes.class_of(representative));
+        assert_eq!(classes.class_of(alias).unwrap().len(), 2);
+    }
     let changed = changed(&before, &after);
     let shapes_id = id(&after, DEFAULT_SHAPES_GRAPH).expect("shapes graph");
     let shapes = nrese_shacl::compile(
@@ -139,24 +149,16 @@ fn compare(trace: &Trace, mode: Mode, mismatches: &mut Vec<String>) -> usize {
             Selection::of(GraphSelector::Exact(TermId::DEFAULT_GRAPH)),
         ),
     ];
-    for local in ["h", "g1", "g2"] {
+    for (local, excluded, exact) in [
+        ("h", "any-but-h", "exact-h"),
+        ("g1", "any-but-g1", "exact-g1"),
+        ("g2", "any-but-g2", "exact-g2"),
+        ("gAlias", "any-but-gAlias", "exact-gAlias"),
+        ("gRep", "any-but-gRep", "exact-gRep"),
+    ] {
         if let Some(graph) = ex(&after, local) {
-            selections.push((
-                match local {
-                    "h" => "any-but-h",
-                    "g1" => "any-but-g1",
-                    _ => "any-but-g2",
-                },
-                product.excluding(graph),
-            ));
-            selections.push((
-                match local {
-                    "h" => "exact-h",
-                    "g1" => "exact-g1",
-                    _ => "exact-g2",
-                },
-                Selection::of(GraphSelector::Exact(graph)),
-            ));
+            selections.push((excluded, product.excluding(graph)));
+            selections.push((exact, Selection::of(GraphSelector::Exact(graph))));
         }
     }
     let mut comparisons = 0;
@@ -168,6 +170,17 @@ fn compare(trace: &Trace, mode: Mode, mismatches: &mut Vec<String>) -> usize {
             findings(&report)
         };
         let expected: BTreeSet<_> = full(&after).difference(&full(&before)).cloned().collect();
+        if stable_graph_class {
+            // Strict reads see the named row only in selections that include its raw graph.
+            assert_eq!(
+                expected.len(),
+                usize::from(matches!(
+                    *label,
+                    "product" | "any-but-gAlias" | "exact-gRep"
+                )),
+                "{label}"
+            );
+        }
         let report =
             nrese_shacl::validate_changes(&before, &after, &shapes, *data, &changed, &resources)
                 .expect("change validation");
@@ -324,12 +337,9 @@ const TRACES: &[Trace] = &[
     },
     Trace {
         name: "write-into-graph-of-a-class",
-        setup: &[
-            "INSERT DATA { GRAPH ex:g1 { ex:s ex:z ex:z . } }",
-            "INSERT DATA { ex:g2 owl:sameAs ex:g1 . }",
-        ],
+        setup: &["INSERT DATA { ex:gAlias owl:sameAs ex:gRep . }"],
         shapes: "ex:S a sh:NodeShape ; sh:targetNode ex:t ; sh:property [ sh:path ex:p ; sh:maxCount 0 ] .",
-        write: "INSERT DATA { GRAPH ex:g2 { ex:t ex:p ex:o . } }",
+        write: "INSERT DATA { GRAPH ex:gRep { ex:t ex:p ex:o . } }",
     },
     Trace {
         name: "named-row-hides-default-copy",
