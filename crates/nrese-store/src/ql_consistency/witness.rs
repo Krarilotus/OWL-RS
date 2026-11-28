@@ -1,0 +1,394 @@
+//! Witness clauses for qualified existentials and partially known data values.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use nrese_owl::{Literal, Statement, Term};
+use nrese_xsd::owl::{Datatype, LiteralError, Value};
+
+use super::Cause;
+use super::admission::Reading;
+use super::datatype::{self, QlDatatype};
+use super::kernel::{Clause, Compiled, Concept, Role};
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum ValueRead {
+    Membership(Term, QlDatatype, bool),
+    Identity(Term, Term),
+}
+
+pub(super) struct Premise {
+    pub clauses: Vec<Clause>,
+    pub support: BTreeSet<Statement>,
+    pub evidence: BTreeSet<ValueRead>,
+    pub local: bool,
+    pub sound: bool,
+}
+
+impl Premise {
+    fn join(&mut self, other: Self) {
+        self.support.extend(other.support);
+        self.evidence.extend(other.evidence);
+        self.local &= other.local;
+        self.sound &= other.sound;
+    }
+}
+
+/// A fresh role limits the filler of the particular edge the inclusion requires.
+pub(super) fn require(left: &Concept, role: Role, right: Concept, out: &mut Vec<Clause>) {
+    match right {
+        Concept::Top => out.push(Clause::IncludeClass(left.clone(), Concept::Exists(role))),
+        Concept::Bottom => out.push(Clause::IncludeClass(left.clone(), Concept::Bottom)),
+        _ => {
+            let helper = Role::new(
+                &format!("witness edge<{}, {}>", role.id(), right.id()),
+                false,
+            );
+            out.push(Clause::IncludeClass(
+                left.clone(),
+                Concept::Exists(helper.clone()),
+            ));
+            out.push(Clause::IncludeObjectProperty(helper.clone(), role));
+            out.push(Clause::IncludeClass(
+                Concept::Exists(helper.inverse()),
+                right,
+            ));
+        }
+    }
+}
+
+pub(super) struct DataAssertion {
+    property: String,
+    source: String,
+    pub(super) term: Term,
+    datatype: Option<Datatype>,
+    value: Option<Value>,
+    decimal_integer: Option<bool>,
+    premise: Premise,
+}
+
+impl DataAssertion {
+    pub(super) fn read(
+        property: String,
+        source: String,
+        term: Term,
+        literal: &Literal,
+        premise: Premise,
+    ) -> Option<Self> {
+        let datatype = literal.datatype.as_deref().and_then(Datatype::from_iri);
+        let value = match datatype
+            .map(|datatype| Value::parse(&literal.lexical, datatype, literal.language.as_deref()))
+        {
+            Some(Ok(value)) => Some(value),
+            Some(Err(LiteralError::IllTyped(_))) => return None,
+            Some(Err(LiteralError::Unsupported(_))) | None => None,
+        };
+        // The shared parser has already checked the decimal grammar before an
+        // overflow. Its fractional digits still decide integer membership.
+        let decimal_integer = (datatype == Some(Datatype::Decimal) && value.is_none()).then(|| {
+            literal
+                .lexical
+                .split_once('.')
+                .is_none_or(|(_, fraction)| fraction.bytes().all(|digit| digit == b'0'))
+        });
+        Some(Self {
+            property,
+            source,
+            term,
+            datatype,
+            value,
+            decimal_integer,
+            premise,
+        })
+    }
+
+    pub(super) fn opaque(&self) -> bool {
+        self.datatype.is_none()
+    }
+}
+
+/// A check asks for either read separately. An unavailable answer to one does not
+/// erase the other.
+pub(super) trait Evidence {
+    fn member(&self, fact: &DataAssertion, expected: QlDatatype) -> Option<bool>;
+    fn identical(&self, left: &DataAssertion, right: &DataAssertion) -> Option<bool>;
+}
+
+pub(super) struct OwlValues;
+
+impl Evidence for OwlValues {
+    fn member(&self, fact: &DataAssertion, expected: QlDatatype) -> Option<bool> {
+        if expected == Datatype::Literal {
+            return Some(true);
+        }
+        if let Some(value) = &fact.value {
+            return Some(datatype::member(value, expected));
+        }
+        if let Some(integer) = fact.decimal_integer {
+            if expected == Datatype::Integer
+                || (!integer && expected == Datatype::NonNegativeInteger)
+            {
+                return Some(integer);
+            }
+        }
+        let declared = fact.datatype?;
+        let known = if declared.integer_bounds().is_some() {
+            if datatype::within(declared, Datatype::Integer) {
+                declared
+            } else {
+                Datatype::Integer
+            }
+        } else {
+            declared
+        };
+        if datatype::within(known, expected) {
+            Some(true)
+        } else {
+            // Every type supported here is either nested in the requested range,
+            // contains it, or is disjoint from it. Only the second needs the value.
+            datatype::from_iri(&known.iri())
+                .filter(|&known| !datatype::within(expected, known))
+                .map(|_| false)
+        }
+    }
+
+    fn identical(&self, left: &DataAssertion, right: &DataAssertion) -> Option<bool> {
+        Some(left.value.as_ref()? == right.value.as_ref()?)
+    }
+}
+
+#[derive(Default)]
+struct Reads {
+    yes: BTreeSet<QlDatatype>,
+    no: BTreeSet<QlDatatype>,
+    gap: bool,
+}
+
+impl Reads {
+    fn member(&mut self, answer: Option<bool>, datatype: QlDatatype, range: bool) {
+        match answer {
+            Some(true) => {
+                self.yes.insert(datatype);
+            }
+            Some(false) if range => {
+                self.no.insert(datatype);
+            }
+            Some(false) => {}
+            None => self.gap = true,
+        }
+    }
+}
+
+pub(super) fn data(
+    reading: &mut Reading,
+    facts: Vec<DataAssertion>,
+    stop: &dyn Fn() -> bool,
+    evidence: &dyn Evidence,
+) -> crate::StoreResult<()> {
+    if facts.is_empty() {
+        return Ok(());
+    }
+    let schema = reading
+        .premises
+        .iter()
+        .flat_map(|premise| &premise.clauses)
+        .collect::<Vec<_>>();
+    let compiled = Compiled::new(&schema, stop)?;
+    let mut datatypes: BTreeMap<String, BTreeSet<QlDatatype>> = BTreeMap::new();
+    for clause in schema {
+        if let Clause::IncludeClass(left, right) | Clause::DisjointClass(left, right) = clause {
+            for concept in [left, right] {
+                if let Concept::DataExists(property, range) = concept {
+                    datatypes
+                        .entry(property.clone())
+                        .or_default()
+                        .extend(range.iter().copied());
+                }
+            }
+        }
+    }
+    let mut sources = BTreeMap::<String, Vec<DataAssertion>>::new();
+    for assertion in facts {
+        sources
+            .entry(assertion.source.clone())
+            .or_default()
+            .push(assertion);
+    }
+    for (source, facts) in sources {
+        super::check_stop(stop)?;
+        data_at_source(reading, &source, facts, &compiled, &datatypes, evidence);
+    }
+    Ok(())
+}
+
+fn data_at_source(
+    reading: &mut Reading,
+    source: &str,
+    facts: Vec<DataAssertion>,
+    compiled: &Compiled,
+    datatypes: &BTreeMap<String, BTreeSet<QlDatatype>>,
+    evidence: &dyn Evidence,
+) {
+    let mut reads = BTreeMap::<Term, Reads>::new();
+    let mut identities = BTreeSet::new();
+    let supers = facts
+        .iter()
+        .map(|fact| {
+            compiled
+                .upd
+                .get(&fact.property)
+                .cloned()
+                .unwrap_or_else(|| BTreeSet::from([fact.property.clone()]))
+        })
+        .collect::<Vec<_>>();
+    for (fact, properties) in facts.iter().zip(&supers) {
+        let read = reads.entry(fact.term).or_default();
+        for property in properties {
+            for range in compiled.rng.get(property).into_iter().flatten() {
+                // Each conjunct must hold, and a known false conjunct suffices.
+                for &datatype in range {
+                    read.member(evidence.member(fact, datatype), datatype, true);
+                }
+            }
+            for &datatype in datatypes.get(property).into_iter().flatten() {
+                read.member(evidence.member(fact, datatype), datatype, false);
+            }
+        }
+    }
+    for (index, left) in facts.iter().enumerate() {
+        for (right_index, right) in facts.iter().enumerate().skip(index + 1) {
+            if left.term == right.term
+                || !supers[index].iter().any(|a| {
+                    supers[right_index]
+                        .iter()
+                        .any(|b| compiled.disd.contains(&(a.clone(), b.clone())))
+                })
+            {
+                continue;
+            }
+            match evidence.identical(left, right) {
+                Some(true) => {
+                    identities.insert((left.term.min(right.term), left.term.max(right.term)));
+                }
+                Some(false) => {}
+                None => {
+                    reads.entry(left.term).or_default().gap = true;
+                    reads.entry(right.term).or_default().gap = true;
+                }
+            }
+        }
+    }
+    for fact in &facts {
+        if reads[&fact.term].gap {
+            let cause = if fact.opaque() {
+                Cause::UnknownDatatype
+            } else {
+                Cause::Unsupported
+            };
+            reading.omissions.value_gap(fact.term, cause);
+        }
+    }
+    let mut by_term: BTreeMap<Term, Vec<DataAssertion>> = BTreeMap::new();
+    for fact in facts {
+        by_term.entry(fact.term).or_default().push(fact);
+    }
+    while let Some((term, mut assertions)) = by_term.pop_first() {
+        let mut group = BTreeSet::from([term]);
+        let mut found = true;
+        while found {
+            found = false;
+            for &(left, right) in &identities {
+                if group.contains(&left) {
+                    found |= group.insert(right);
+                } else if group.contains(&right) {
+                    found |= group.insert(left);
+                }
+            }
+        }
+        assertions.extend(
+            group
+                .iter()
+                .filter_map(|term| by_term.remove(term))
+                .flatten(),
+        );
+        let membership = group.iter().flat_map(|&term| {
+            let read = &reads[&term];
+            read.yes
+                .iter()
+                .map(move |&datatype| ValueRead::Membership(term, datatype, true))
+                .chain(
+                    read.no
+                        .iter()
+                        .map(move |&datatype| ValueRead::Membership(term, datatype, false)),
+                )
+        });
+        let same_value = identities
+            .iter()
+            .filter(|(left, _)| group.contains(left))
+            .map(|&(left, right)| ValueRead::Identity(left, right));
+        let evidence = membership.chain(same_value).collect::<BTreeSet<_>>();
+        if assertions
+            .iter()
+            .any(|fact| reads[&fact.term].gap || fact.value.is_none())
+        {
+            reading
+                .premises
+                .push(translate(source, group, assertions, evidence));
+        } else {
+            for mut fact in assertions {
+                let value = fact.value.take().expect("the value is represented");
+                fact.premise
+                    .clauses
+                    .push(Clause::DataAssertion(fact.property, fact.source, value));
+                fact.premise.evidence.extend(evidence.iter().cloned());
+                reading.premises.push(fact.premise);
+            }
+        }
+    }
+}
+
+fn translate(
+    source: &str,
+    terms: BTreeSet<Term>,
+    facts: Vec<DataAssertion>,
+    evidence: BTreeSet<ValueRead>,
+) -> Premise {
+    let property = format!("witness data property<{source:?}, {terms:?}>");
+    let owner = Concept::Named(format!("witness data source<{source:?}, {terms:?}>"));
+    let mut premise = Premise {
+        clauses: Vec::new(),
+        support: BTreeSet::new(),
+        evidence,
+        local: true,
+        sound: true,
+    };
+    for fact in facts {
+        premise
+            .clauses
+            .push(Clause::IncludeDataProperty(property.clone(), fact.property));
+        premise.join(fact.premise);
+    }
+    for read in &premise.evidence {
+        match *read {
+            ValueRead::Membership(_, datatype, true) => {
+                premise
+                    .clauses
+                    .push(Clause::DataRange(property.clone(), vec![datatype]));
+            }
+            ValueRead::Membership(_, datatype, false) => {
+                let absent = Concept::DataExists(property.clone(), vec![datatype]);
+                premise
+                    .clauses
+                    .push(Clause::IncludeClass(absent, Concept::Bottom));
+            }
+            ValueRead::Identity(..) => {}
+        }
+    }
+    premise
+        .clauses
+        .push(Clause::ClassAssertion(owner.clone(), source.to_owned()));
+    premise.clauses.push(Clause::IncludeClass(
+        owner,
+        Concept::DataExists(property, vec![Datatype::Literal]),
+    ));
+    premise
+}

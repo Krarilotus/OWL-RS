@@ -1,0 +1,35 @@
+alias conflicts with an integer existential	Inconsistent	-	:Text a rdfs:Datatype ; owl:equivalentClass xsd:string . :p a owl:DatatypeProperty ; rdfs:range :Text . owl:Thing rdfs:subClassOf [ a owl:Restriction ; owl:onProperty :p ; owl:someValuesFrom xsd:integer ] .
+alias admits a string existential	Consistent	-	:Text a rdfs:Datatype ; owl:equivalentClass xsd:string . :p a owl:DatatypeProperty ; rdfs:range :Text . owl:Thing rdfs:subClassOf [ a owl:Restriction ; owl:onProperty :p ; owl:someValuesFrom xsd:string ] .
+single datatype definition	Consistent	-	:Text a rdfs:Datatype ; owl:equivalentClass xsd:string .
+aliased range rejects an integer value	Inconsistent	-	:Text a rdfs:Datatype ; owl:equivalentClass xsd:string . :p a owl:DatatypeProperty ; rdfs:range :Text . :a a owl:NamedIndividual ; :p "1"^^xsd:integer .
+cyclic datatype definitions	Undecided	GlobalRestriction	:T1 a rdfs:Datatype ; owl:equivalentClass :T2 . :T2 a rdfs:Datatype ; owl:equivalentClass :T1 .
+duplicate datatype definitions	Undecided	GlobalRestriction	:T1 a rdfs:Datatype ; owl:equivalentClass xsd:string, xsd:integer .
+alias outside the range language	Undecided	OmittedNegative	:T a rdfs:Datatype ; owl:equivalentClass xsd:int . :p a owl:DatatypeProperty ; rdfs:range :T .
+canonical bottom assertion beside transitivity	Inconsistent	-	:p a owl:ObjectProperty, owl:TransitiveProperty . :a a owl:NamedIndividual . :a a owl:Nothing .
+transitivity with no contradiction	Undecided	OmittedPositive	:p a owl:ObjectProperty, owl:TransitiveProperty . :a a owl:NamedIndividual .
+anonymous individual in bottom	Inconsistent	-	[] a owl:Nothing .
+anonymous individual in an unsatisfiable class	Inconsistent	-	 :Unsatisfiable a owl:Class ; owl:equivalentClass :c1 . :c a owl:Class ; rdfs:subClassOf [ a owl:Class ; owl:complementOf :d ] . :d a owl:Class . :f a owl:Class ; rdfs:subClassOf :d . :c1 a owl:Class ; rdfs:subClassOf :d1, [ a owl:Class ; owl:complementOf :d1 ] . :d1 a owl:Class . :e3 a owl:Class ; rdfs:subClassOf :c . :r a owl:ObjectProperty . [] a :Unsatisfiable .
+anonymous shared member of disjoint classes	Inconsistent	-	:A a owl:Class ; owl:disjointWith :B . :B a owl:Class . _:a a :A, :B .
+anonymous member of just one class	Undecided	OmittedPositive	:A a owl:Class ; owl:disjointWith :B . :B a owl:Class . _:a a :A .
+complex complement assertion	Inconsistent	-	:A a owl:Class . _:notA a owl:Class ; owl:complementOf :A . :a a owl:NamedIndividual, :A, _:notA .
+undeclared individual in a complex complement assertion	Inconsistent	-	:A a owl:Class . _:notA a owl:Class ; owl:complementOf :A . :a a :A, _:notA .
+complex complement assertion alone	Undecided	OmittedNegative	:A a owl:Class . _:notA a owl:Class ; owl:complementOf :A . :a a owl:NamedIndividual, _:notA .
+bare existential assertion forces class membership	Inconsistent	-	:A a owl:Class ; owl:disjointWith :B . :B a owl:Class . :p a owl:ObjectProperty . _:x a owl:Restriction ; owl:onProperty :p ; owl:someValuesFrom owl:Thing ; rdfs:subClassOf :A . :a a owl:NamedIndividual, _:x . :a a :B .
+bare existential control	Undecided	OmittedPositive	:A a owl:Class ; owl:disjointWith :B . :B a owl:Class . :p a owl:ObjectProperty . _:x a owl:Restriction ; owl:onProperty :p ; owl:someValuesFrom owl:Thing ; rdfs:subClassOf :A . :a a owl:NamedIndividual, _:x .
+qualified existential forces a disjoint conjunction	Inconsistent	-	:A a owl:Class ; owl:disjointWith :B . :B a owl:Class . :p a owl:ObjectProperty . _:x a owl:Restriction ; owl:onProperty :p ; owl:someValuesFrom _:both . _:both a owl:Class ; owl:intersectionOf (:A :B) . :a a owl:NamedIndividual, _:x .
+qualified existential has a compatible conjunction	Undecided	OmittedPositive	:A a owl:Class . :B a owl:Class . :p a owl:ObjectProperty . _:x a owl:Restriction ; owl:onProperty :p ; owl:someValuesFrom _:both . _:both a owl:Class ; owl:intersectionOf (:A :B) . :a a owl:NamedIndividual, _:x .
+repeated universal expression forces a class	Inconsistent	-	:A a owl:Class ; owl:disjointWith :B . :B a owl:Class . :p a owl:ObjectProperty . :C a owl:Class . _:x a owl:Restriction ; owl:onProperty :p ; owl:allValuesFrom :C ; rdfs:subClassOf :A . :a a owl:NamedIndividual, _:x . :a a :B .
+universal expression without a conflicting class	Undecided	OmittedPositive	:A a owl:Class ; owl:disjointWith :B . :B a owl:Class . :p a owl:ObjectProperty . :C a owl:Class . _:x a owl:Restriction ; owl:onProperty :p ; owl:allValuesFrom :C ; rdfs:subClassOf :A . :a a owl:NamedIndividual, _:x .
+canonical bottom with uncertain value identity	Inconsistent	-	:p a owl:DatatypeProperty ; owl:propertyDisjointWith :q . :q a owl:DatatypeProperty . :a a owl:NamedIndividual . :a :p "2000-01-01T00:00:00.0000000000000000001Z"^^xsd:dateTimeStamp ; :q "2000-01-01T00:00:00.0000000000000000002Z"^^xsd:dateTimeStamp . :a a owl:Nothing .
+uncertain timestamp identities	Undecided	Unsupported	:p a owl:DatatypeProperty ; owl:propertyDisjointWith :q . :q a owl:DatatypeProperty . :a a owl:NamedIndividual . :a :p "2000-01-01T00:00:00.0000000000000000001Z"^^xsd:dateTimeStamp ; :q "2000-01-01T00:00:00.0000000000000000002Z"^^xsd:dateTimeStamp .
+annotation subproperty axiom	Consistent	-	:ap a owl:AnnotationProperty ; rdfs:subPropertyOf :bp . :bp a owl:AnnotationProperty .
+annotation properties alone	Consistent	-	:ap a owl:AnnotationProperty . :bp a owl:AnnotationProperty .
+identical opaque term on disjoint properties	Inconsistent	-	:p a owl:DatatypeProperty ; owl:propertyDisjointWith :q . :q a owl:DatatypeProperty . :a a owl:NamedIndividual . :a :p "v"^^:t ; :q "v"^^:t .
+opaque term with unproved string membership	Undecided	UnknownDatatype	:p a owl:DatatypeProperty ; rdfs:range xsd:string . :a a owl:NamedIndividual ; :p "v"^^:t .
+incompatible XML and plain literal ranges	Inconsistent	-	:p a owl:DatatypeProperty ; rdfs:range rdf:XMLLiteral . owl:Thing rdfs:subClassOf [ a owl:Restriction ; owl:onProperty :p ; owl:someValuesFrom rdfs:Literal ] . :p rdfs:range rdf:PlainLiteral .
+XML literals inhabit their range	Consistent	-	:p a owl:DatatypeProperty ; rdfs:range rdf:XMLLiteral . owl:Thing rdfs:subClassOf [ a owl:Restriction ; owl:onProperty :p ; owl:someValuesFrom rdfs:Literal ] .
+omitted universal needs a model certificate	Undecided	OmittedPositive	:A a owl:Class ; owl:disjointWith :B . :B a owl:Class . :C a owl:Class ; rdfs:subClassOf [ a owl:Restriction ; owl:onProperty :p ; owl:allValuesFrom :A ] . :p a owl:ObjectProperty . :a a owl:NamedIndividual, :C ; :p :b . :b a owl:NamedIndividual, :B .
+assertable non-range literal datatypes	Consistent	-	:p a owl:DatatypeProperty . :a a owl:NamedIndividual ; :p "true"^^xsd:boolean, "1"^^xsd:int .
+boolean datatype outside the range language	Undecided	OmittedNegative	:p a owl:DatatypeProperty ; rdfs:range xsd:boolean . :a a owl:NamedIndividual ; :p "true"^^xsd:boolean .
+integer subtype and integer spell the same value	Inconsistent	-	:p a owl:DatatypeProperty ; owl:propertyDisjointWith :q . :q a owl:DatatypeProperty . :a a owl:NamedIndividual . :a :p "1"^^xsd:int ; :q "01"^^xsd:integer .
+universal class forced into bottom	Inconsistent	-	owl:Thing rdfs:subClassOf owl:Nothing .

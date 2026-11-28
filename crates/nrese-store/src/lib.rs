@@ -39,6 +39,11 @@ pub mod namespaces;
 mod process_settings;
 #[cfg(test)]
 mod process_settings_tests;
+#[allow(
+    dead_code,
+    reason = "the assessment is verified before store and read integration"
+)]
+mod ql_consistency;
 pub mod quarantine;
 pub mod query;
 mod query_executor;
