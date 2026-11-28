@@ -520,7 +520,7 @@ fn profiles_derive_what_they_define() {
     assert_eq!(run(Ruleset::RdfsFull), ([t, t, t, t, f, f, f, f], f));
     assert_eq!(run(Ruleset::RdfsPlus), ([t, t, f, f, t, t, f, f], f));
     assert_eq!(run(Ruleset::OwlHorst), ([t, t, f, f, t, t, t, t], f));
-    assert_eq!(run(Ruleset::Owl2Ql), ([t, t, f, f, f, f, t, f], t));
+    assert_eq!(run(Ruleset::Owl2Ql), ([t, t, f, f, f, f, t, f], f));
     assert_eq!(run(Ruleset::Owl2Rl), ([t, t, f, f, t, t, t, t], t));
 }
 

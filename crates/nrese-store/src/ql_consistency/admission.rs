@@ -479,15 +479,15 @@ impl Reader<'_> {
         let Err(cause) = self.normalise(index, axiom) else {
             return;
         };
-        if matches!(cause, Cause::OmittedPositive | Cause::OmittedNegative) {
-            if let Some(binding) = self.read_witness(index, axiom) {
-                self.reading
-                    .deferred_assertions
-                    .entry(binding)
-                    .or_default()
-                    .push((index, cause));
-                return;
-            }
+        if matches!(cause, Cause::OmittedPositive | Cause::OmittedNegative)
+            && let Some(binding) = self.read_witness(index, axiom)
+        {
+            self.reading
+                .deferred_assertions
+                .entry(binding)
+                .or_default()
+                .push((index, cause));
+            return;
         }
         self.mark(index, cause);
     }

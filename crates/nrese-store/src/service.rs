@@ -4061,6 +4061,7 @@ mod certificate_tests {
         let saved = marker();
         let consistency = store.consistency();
         assert!(state.is_some() && saved.is_some(), "setup: certified");
+        assert_eq!(consistency, crate::ConsistencyStatus::Consistent);
         crate::metadata::tests::FAIL_REMOVE.set(true);
         let failed = store.bulk_load(&crate::BulkLoadRequest {
             files: vec![more],
@@ -4073,7 +4074,7 @@ mod certificate_tests {
         if failed.is_ok() {
             wrong.push("the load succeeded without clearing the certificate".to_owned());
         }
-        let mut unchanged = |store: &StoreService, when: &str, verdict| {
+        let mut unchanged = |store: &StoreService, when: &str| {
             let seen = [
                 (ask(store, &existential), "the existential's answer"),
                 (
@@ -4081,7 +4082,9 @@ mod certificate_tests {
                     "nothing published",
                 ),
                 (
-                    recorded(store) == state && store.consistency() == verdict && marker() == saved,
+                    recorded(store) == state
+                        && store.consistency() == consistency
+                        && marker() == saved,
                     "the certificate and its marker",
                 ),
             ];
@@ -4091,10 +4094,10 @@ mod certificate_tests {
                 }
             }
         };
-        unchanged(&store, "in process", consistency);
+        unchanged(&store, "in process");
         drop(store);
         let store = StoreService::new(config()).unwrap();
-        unchanged(&store, "after a reopen", crate::ConsistencyStatus::Unknown);
+        unchanged(&store, "after a reopen");
         assert!(wrong.is_empty(), "{wrong:#?}");
     }
 
