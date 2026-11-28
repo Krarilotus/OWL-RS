@@ -583,10 +583,6 @@ fn shapes_tell_whether_any_constraint_is_a_sparql_query() {
     }
 }
 
-/// Shapes with a constraint component of `parameters` parameters, `values` values each on
-/// shape ex:S (targeting ex:a), an ASK that every combination fails, and a message of
-/// `message` bytes on ex:S: `values`^`parameters` results, each with that message.
-
 /// Guard: with room for them, every combination's result is reported:
 /// 8^4 = 4096, each with the shape's 4 KiB message.
 #[test]

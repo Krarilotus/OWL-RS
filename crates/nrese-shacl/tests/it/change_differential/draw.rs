@@ -28,7 +28,7 @@ fn seed(index: u64) -> u64 {
 
 pub(super) fn case(index: u64) -> Case {
     let rng = &mut Rng(seed(index));
-    if index % 4 == 0 {
+    if index.is_multiple_of(4) {
         return equality_case(rng, index / 4);
     }
     let mut asserted = initial(rng, 14, false);

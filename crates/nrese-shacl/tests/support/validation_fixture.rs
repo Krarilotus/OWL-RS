@@ -52,6 +52,9 @@ pub(super) fn compiled(snapshot: &Snapshot) -> Shapes {
 
 pub(super) const DEFAULT: Selection = Selection::of(GraphSelector::Exact(TermId::DEFAULT_GRAPH));
 
+/// Shapes with a constraint component of `parameters` parameters, `values` values each on
+/// shape ex:S (targeting ex:a), an ASK that every combination fails, and a message of
+/// `message` bytes on ex:S: `values`^`parameters` results, each with that message.
 pub(super) fn failing_component(parameters: usize, values: usize, message: usize) -> String {
     let declared: Vec<String> = (0..parameters)
         .map(|p| format!("[ sh:path ex:p{p} ]"))
