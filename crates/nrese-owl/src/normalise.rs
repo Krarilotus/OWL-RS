@@ -109,14 +109,14 @@ pub fn normalise_within(
     // Each rewrite's copy, charged before it is made and held until the normalisation ends.
     let mut copies = 0;
     // The universal object property through a hub (`universal.rs`), axiom for axiom.
+    let users = ontology.builtin.top_object.map_or(0, |top| {
+        let uses = |a: &Axiom| crate::properties::mentions(ontology, a, &|t| t == top);
+        ontology.axioms.iter().filter(|a| uses(a)).count()
+    });
     let rewritten = match ontology.builtin.top_object {
-        Some(top)
-            if ontology
-                .axioms
-                .iter()
-                .any(|a| crate::properties::mentions(ontology, a, &|t| t == top)) =>
-        {
-            copies += charge_copy(ontology, meter)?;
+        Some(top) if users > 0 => {
+            // The hub's two expressions, and a few for each axiom through it.
+            copies += charge_copy(ontology, 4 * users + 2, meter)?;
             let mut r = crate::universal::rewrite(ontology, top);
             r.ontology.builtin.top_object = None;
             Some(r)
@@ -125,7 +125,13 @@ pub fn normalise_within(
     };
     let ontology = rewritten.as_ref().map_or(ontology, |r| &r.ontology);
     if options.complements {
-        match charge_copy(ontology, meter) {
+        // A negation for each definition it may pair.
+        let definitions = ontology
+            .axioms
+            .iter()
+            .filter(|a| matches!(a, Axiom::EquivalentClasses(_)))
+            .count();
+        match charge_copy(ontology, 2 * definitions + 1, meter) {
             Ok(bytes) => copies += bytes,
             Err(stop) => {
                 meter.release(copies);
@@ -210,10 +216,10 @@ pub fn normalise_within(
     normalised
 }
 
-/// A copy of `o` for a rewrite, with room for an expression or two per axiom, charged to
+/// A copy of `o` for a rewrite, with room for the `added` expressions it interns, charged to
 /// `meter`: its bytes, or the refusal.
-fn charge_copy(o: &Ontology, meter: &mut dyn Meter) -> Result<usize, Stop> {
-    let bytes = crate::bytes::copy_bytes(o, 2 * o.axioms.len() + 1);
+fn charge_copy(o: &Ontology, added: usize, meter: &mut dyn Meter) -> Result<usize, Stop> {
+    let bytes = crate::bytes::copy_bytes(o, added);
     meter.charge(bytes).map_err(Stop::Memory)?;
     Ok(bytes)
 }
