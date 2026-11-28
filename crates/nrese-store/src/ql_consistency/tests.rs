@@ -585,6 +585,20 @@ fn opaque_value_helper_keys_are_stable_across_dictionary_orders() {
 }
 
 #[test]
+fn a_witness_class_keeps_its_repair_key_when_operands_change_order() {
+    let [first, second] = [":A :B", ":B :A"].map(|operands| {
+        assess(&format!(
+            "_:ab a owl:Class ; owl:intersectionOf ({operands}) ; owl:disjointWith :C .
+             :C a owl:Class . :x a _:ab, :C ."
+        ))
+    });
+    assert_eq!(first.verdict, Verdict::Inconsistent);
+    assert_eq!(second.verdict, Verdict::Inconsistent);
+    assert!(!first.keys.is_empty());
+    assert_eq!(first.keys, second.keys);
+}
+
+#[test]
 fn a_certificate_names_its_assertion_range_and_exact_value_reads() {
     let decimal = "0.1234567890123456789012345678901234567891";
     let snapshot = dataset([format!(

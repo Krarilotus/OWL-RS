@@ -19,7 +19,6 @@ const PREFIXES: &str = "PREFIX : <http://example.com/> \
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ReadClaim {
     Complete,
-    OnlyConsistency,
     RewriterReason,
     Other,
 }
@@ -63,13 +62,6 @@ fn ask(
         .collect();
     let claim = match result.completeness {
         Some(status) if status.complete => ReadClaim::Complete,
-        Some(status)
-            if status.as_str() == "sound-only"
-                && status.reasons.len() == 1
-                && status.reasons[0].source == "consistency" =>
-        {
-            ReadClaim::OnlyConsistency
-        }
         Some(status) if status.reasons.iter().any(|reason| reason.source == "ql") => {
             ReadClaim::RewriterReason
         }
@@ -132,15 +124,15 @@ fn asserted_expressions_the_rules_apply_stay_complete() {
 }
 
 /// Spec: OWL 2 Profiles §3.2.4 allows an intersection on the right of a subclass axiom, so
-/// `:C ⊑ :A ⊓ :B` with `:x a :C` is OWL 2 QL, and `:x a :A` follows with only the
-/// store's undecided consistency reason.
+/// `:C ⊑ :A ⊓ :B` with `:x a :C` is OWL 2 QL, and `:x a :A` follows with a
+/// complete claim.
 #[test]
-fn an_inclusion_into_an_intersection_has_only_the_consistency_reason() {
+fn an_inclusion_into_an_intersection_is_complete() {
     let data = ":C <http://www.w3.org/2000/01/rdf-schema#subClassOf> \
                 [ a owl:Class ; owl:intersectionOf ( :A :B ) ] . :x a :C .";
     for ql in [QlRewritingMode::Auto, QlRewritingMode::On] {
         each(ReasoningMode::Owl2Ql, ql, data, ":x a :A", |o| {
-            o == Some((true, ReadClaim::OnlyConsistency))
+            o == Some((true, ReadClaim::Complete))
         });
     }
 }
@@ -180,14 +172,14 @@ fn an_asserted_maximum_of_none_is_not_told_complete() {
 }
 
 /// The control: a named class in the assertion is OWL 2 QL, and the rewriting gives
-/// `:x a :E` from `:A rdfs:subClassOf :E` with the consistency reason alone.
+/// `:x a :E` from `:A rdfs:subClassOf :E` with a complete claim.
 #[test]
-fn an_asserted_named_class_has_only_the_consistency_reason() {
+fn an_asserted_named_class_is_complete() {
     each(
         ReasoningMode::Owl2Ql,
         QlRewritingMode::Auto,
         ":x a :A . :A <http://www.w3.org/2000/01/rdf-schema#subClassOf> :E .",
         ":x a :E",
-        |o| o == Some((true, ReadClaim::OnlyConsistency)),
+        |o| o == Some((true, ReadClaim::Complete)),
     );
 }

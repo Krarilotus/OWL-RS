@@ -1,12 +1,14 @@
 //! Read the canonical ontology one direction at a time and retain its premises.
 
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 
 use nrese_owl::{
-    Axiom, Characteristic, ClassExpr, DataRange, Diagnostic, EntityKind, ExprId, ObjProp, Ontology,
-    RangeId, Statement, Term,
+    Axiom, Characteristic, ClassExpr, DataRange, Diagnostic, EntityKind, ExprId, FunctionalKeys,
+    ObjProp, Ontology, RangeId, Statement, Term,
 };
 use nrese_xsd::owl::Datatype;
+use sha2::{Digest, Sha256};
 
 use super::datatype::{self, QlDatatype};
 use super::kernel::{Clause, Concept, KeySupports, Role, singleton};
@@ -19,13 +21,12 @@ pub(super) struct Reading {
     pub premises: Vec<Premise>,
     pub omissions: Omissions,
     pub basis: BTreeSet<StoreReading>,
-    deferred_assertions: BTreeMap<Vec<String>, Vec<(usize, Cause)>>,
+    deferred_assertions: BTreeMap<Vec<String>, Vec<Cause>>,
 }
 
 impl Reading {
     pub(super) fn classify_assertions(
         &mut self,
-        ontology: &Ontology,
         supports: &KeySupports,
         stop: &dyn Fn() -> bool,
     ) -> crate::StoreResult<()> {
@@ -46,9 +47,7 @@ impl Reading {
             super::check_stop(stop)?;
             // A blank's class assertions share one existential witness. An
             // object assertion can also introduce a clash at either endpoint.
-            let negative = assertions
-                .iter()
-                .any(|&(_, cause)| cause == Cause::OmittedNegative)
+            let negative = assertions.contains(&Cause::OmittedNegative)
                 || clashing_bindings.contains(binding.as_slice())
                 || binding
                     .iter()
@@ -59,10 +58,6 @@ impl Reading {
                 Cause::OmittedPositive
             };
             self.omissions.note(cause);
-            for (axiom, _) in assertions {
-                self.omissions
-                    .construct(ontology, &ontology.axioms[axiom], cause);
-            }
         }
         Ok(())
     }
@@ -71,6 +66,8 @@ impl Reading {
 struct Reader<'a> {
     ontology: &'a Ontology,
     name: &'a dyn Fn(Term) -> String,
+    stop: &'a dyn Fn() -> bool,
+    class_keys: RefCell<FunctionalKeys>,
     definitions: BTreeMap<Term, (usize, RangeId)>,
     invalid_definitions: BTreeSet<Term>,
     declared_datatypes: BTreeSet<Term>,
@@ -90,6 +87,8 @@ pub(super) fn read(
     let mut reader = Reader {
         ontology,
         name,
+        stop,
+        class_keys: RefCell::default(),
         definitions: BTreeMap::new(),
         invalid_definitions: BTreeSet::new(),
         declared_datatypes: BTreeSet::new(),
@@ -124,7 +123,7 @@ pub(super) fn read(
     for (index, axiom) in ontology.axioms.iter().enumerate() {
         super::check_stop(stop)?;
         if !reader.excluded.contains(&index) {
-            reader.axiom(index, axiom);
+            reader.axiom(index, axiom)?;
         }
     }
     super::witness::data(&mut reader.reading, reader.data, name, stop, evidence)?;
@@ -378,28 +377,25 @@ impl Reader<'_> {
         used: &mut BTreeSet<usize>,
         out: &mut Vec<Clause>,
     ) -> Result<(), Cause> {
-        match self.ontology.class(expression) {
-            ClassExpr::And(operands) => {
-                for &operand in operands {
-                    self.superclass(left, operand, used, out)?;
+        for expression in conjuncts(self.ontology, expression) {
+            match self.ontology.class(expression) {
+                ClassExpr::Not(operand) => {
+                    let right = self.subclass(*operand, used).map_err(|cause| match cause {
+                        Cause::OmittedPositive => Cause::OmittedNegative,
+                        other => other,
+                    })?;
+                    out.push(Clause::DisjointClass(left.clone(), right));
                 }
-            }
-            ClassExpr::Not(operand) => {
-                let right = self.subclass(*operand, used).map_err(|cause| match cause {
-                    Cause::OmittedPositive => Cause::OmittedNegative,
-                    other => other,
-                })?;
-                out.push(Clause::DisjointClass(left.clone(), right));
-            }
-            ClassExpr::Some(property, filler) => {
-                let role = self.role(*property);
-                let right = self.class(*filler).ok_or_else(|| self.classify(*filler))?;
-                super::witness::require(left, role, right, out);
-            }
-            _ => {
-                let right = self.subclass(expression, used)?;
-                if right != Concept::Top {
-                    out.push(Clause::IncludeClass(left.clone(), right));
+                ClassExpr::Some(property, filler) => {
+                    let role = self.role(*property);
+                    let right = self.class(*filler).ok_or_else(|| self.classify(*filler))?;
+                    super::witness::require(left, role, right, out);
+                }
+                _ => {
+                    let right = self.subclass(expression, used)?;
+                    if right != Concept::Top {
+                        out.push(Clause::IncludeClass(left.clone(), right));
+                    }
                 }
             }
         }
@@ -459,14 +455,6 @@ impl Reader<'_> {
         }
     }
 
-    fn mark(&mut self, index: usize, cause: Cause) {
-        self.reading.omissions.note(cause);
-        let axiom = &self.ontology.axioms[index];
-        self.reading
-            .omissions
-            .construct(self.ontology, axiom, cause);
-    }
-
     fn omission(&self, cause: Cause, expression: ExprId) -> Cause {
         if cause == Cause::OmittedPositive {
             self.classify(expression)
@@ -475,27 +463,41 @@ impl Reader<'_> {
         }
     }
 
-    fn axiom(&mut self, index: usize, axiom: &Axiom) {
+    fn axiom(&mut self, index: usize, axiom: &Axiom) -> crate::StoreResult<()> {
+        if let Axiom::EquivalentClasses(expressions) = axiom {
+            for &left in expressions {
+                for &right in expressions.iter().filter(|&&right| right != left) {
+                    self.axiom(index, &Axiom::SubClassOf(left, right))?;
+                }
+            }
+            return Ok(());
+        }
         let Err(cause) = self.normalise(index, axiom) else {
-            return;
+            return Ok(());
         };
         if matches!(cause, Cause::OmittedPositive | Cause::OmittedNegative)
-            && let Some(binding) = self.read_witness(index, axiom)
+            && let Some(binding) = self.read_witness(index, axiom)?
         {
             self.reading
                 .deferred_assertions
                 .entry(binding)
                 .or_default()
-                .push((index, cause));
-            return;
+                .push(cause);
+        } else {
+            self.reading.omissions.note(cause);
         }
-        self.mark(index, cause);
+        Ok(())
     }
 
-    fn read_witness(&mut self, index: usize, axiom: &Axiom) -> Option<Vec<String>> {
+    fn read_witness(
+        &mut self,
+        index: usize,
+        axiom: &Axiom,
+    ) -> crate::StoreResult<Option<Vec<String>>> {
         let mut witness = Abstraction {
             reader: self,
             seen: BTreeSet::new(),
+            pending: Vec::new(),
             used: BTreeSet::new(),
             out: Vec::new(),
         };
@@ -527,13 +529,11 @@ impl Reader<'_> {
                 Concept::DataExists(self.label(*property), vec![Datatype::Literal]),
                 *right,
             ),
-            ClassAssertion(expression, individual) => {
-                let class = witness.named(*expression);
+            ClassAssertion(expression, individual) => witness.named(*expression).map(|class| {
                 let individual = self.individual(*individual);
                 binding = Some(vec![singleton(&individual)]);
                 witness.out.push(K::ClassAssertion(class, individual));
-                Ok(())
-            }
+            }),
             ObjectPropertyAssertion(property, subject, object) => {
                 let subject = self.individual(*subject);
                 let object = self.individual(*object);
@@ -554,13 +554,18 @@ impl Reader<'_> {
                 });
                 Ok(())
             }
-            _ => return None,
+            _ => return Ok(None),
         };
-        if result.is_ok() {
-            let Abstraction { used, out, .. } = witness;
-            self.keep(index, &used, out);
+        match result {
+            Ok(()) => {
+                witness.bridges()?;
+                let Abstraction { used, out, .. } = witness;
+                self.keep(index, &used, out);
+            }
+            Err(WitnessError::Omitted) => {}
+            Err(WitnessError::Stopped) => return Err(crate::StoreError::MaterialisationCancelled),
         }
-        binding
+        Ok(binding)
     }
 
     fn normalise(&mut self, index: usize, axiom: &Axiom) -> Result<(), Cause> {
@@ -579,13 +584,7 @@ impl Reader<'_> {
                         .map_err(|cause| self.omission(cause, *left))?;
                 }
             }
-            EquivalentClasses(expressions) => {
-                for &left in expressions {
-                    for &right in expressions.iter().filter(|&&right| right != left) {
-                        self.axiom(index, &SubClassOf(left, right));
-                    }
-                }
-            }
+            EquivalentClasses(_) => unreachable!("classified by direction"),
             DisjointClasses(expressions) => {
                 let classes = expressions
                     .iter()
@@ -711,14 +710,14 @@ impl Reader<'_> {
                     return Err(Cause::InvalidLiteral);
                 };
                 if fact.opaque() {
-                    self.mark(index, Cause::UnknownDatatype);
+                    self.reading.omissions.note(Cause::UnknownDatatype);
                 }
                 if let Some(binding) = binding {
                     self.reading
                         .deferred_assertions
                         .entry(binding)
                         .or_default()
-                        .push((index, Cause::OmittedPositive));
+                        .push(Cause::OmittedPositive);
                 }
                 self.data.push(fact);
             }
@@ -749,70 +748,89 @@ impl Reader<'_> {
 struct Abstraction<'a, 'm> {
     reader: &'a Reader<'m>,
     seen: BTreeSet<ExprId>,
+    pending: Vec<(ExprId, Concept)>,
     used: BTreeSet<usize>,
     out: Vec<Clause>,
 }
 
+enum WitnessError {
+    Omitted,
+    Stopped,
+}
+
 impl Abstraction<'_, '_> {
-    fn named(&mut self, expression: ExprId) -> Concept {
+    fn named(&mut self, expression: ExprId) -> Result<Concept, WitnessError> {
         if let Some(class) = self.reader.class(expression) {
-            return class;
+            return Ok(class);
         }
-        // The renderer sorts operands by their rendered structure, independently of
-        // the ontology's local expression IDs.
-        let rendered = self
+        let key = self
             .reader
-            .ontology
-            .functional(&Axiom::SubClassOf(expression, expression), &|term| {
-                super::kernel::id(&self.reader.label(term))
-            });
-        let name = Concept::Named(format!("witness class<{rendered}>"));
+            .class_keys
+            .borrow_mut()
+            .class(
+                self.reader.ontology,
+                expression,
+                &|term| super::kernel::id(&self.reader.label(term)),
+                |bytes| Sha256::digest(bytes).into(),
+                self.reader.stop,
+            )
+            .ok_or(WitnessError::Stopped)?;
+        let key = sha2::digest::Output::<Sha256>::from(key);
+        let name = Concept::Named(format!("witness class<{key:x}>"));
         if self.seen.insert(expression) {
-            let _ = self.sup_root(&name, expression);
-            if let Ok(left) = self.reader.subclass(expression, &mut self.used) {
-                self.out.push(Clause::IncludeClass(left, name.clone()));
-            }
+            self.pending.push((expression, name.clone()));
         }
-        name
+        Ok(name)
     }
 
-    fn sub(&mut self, expression: ExprId) -> Result<Concept, Cause> {
+    fn bridges(&mut self) -> crate::StoreResult<()> {
+        while let Some((expression, name)) = self.pending.pop() {
+            super::check_stop(self.reader.stop)?;
+            if matches!(self.sup_root(&name, expression), Err(WitnessError::Stopped)) {
+                return Err(crate::StoreError::MaterialisationCancelled);
+            }
+            if let Ok(left) = self.reader.subclass(expression, &mut self.used) {
+                self.out.push(Clause::IncludeClass(left, name));
+            }
+        }
+        Ok(())
+    }
+
+    fn sub(&mut self, expression: ExprId) -> Result<Concept, WitnessError> {
         match self.reader.subclass(expression, &mut self.used) {
             Ok(concept) => Ok(concept),
             Err(cause) if !matches!(cause, Cause::OmittedPositive | Cause::OmittedNegative) => {
-                Err(cause)
+                Err(WitnessError::Omitted)
             }
-            Err(cause)
+            Err(_)
                 if matches!(
                     self.reader.ontology.class(expression),
                     ClassExpr::DataSome(..)
                 ) =>
             {
-                Err(cause)
+                Err(WitnessError::Omitted)
             }
-            Err(_) => Ok(self.named(expression)),
+            Err(_) => self.named(expression),
         }
     }
 
-    fn sup(&mut self, left: Concept, expression: ExprId) -> Result<(), Cause> {
-        if !self.sup_root(&left, expression)? {
-            let name = self.named(expression);
-            self.out.push(Clause::IncludeClass(left, name));
+    fn sup(&mut self, left: Concept, expression: ExprId) -> Result<(), WitnessError> {
+        for expression in conjuncts(self.reader.ontology, expression) {
+            if !self.sup_root(&left, expression)? {
+                let name = self.named(expression)?;
+                self.out.push(Clause::IncludeClass(left.clone(), name));
+            }
         }
         Ok(())
     }
 
-    fn sup_root(&mut self, left: &Concept, expression: ExprId) -> Result<bool, Cause> {
+    fn sup_root(&mut self, left: &Concept, expression: ExprId) -> Result<bool, WitnessError> {
         match self.reader.ontology.class(expression) {
             ClassExpr::Some(property, filler) => {
-                let filler = self.named(*filler);
+                let filler = self.named(*filler)?;
                 super::witness::require(left, self.reader.role(*property), filler, &mut self.out);
             }
-            ClassExpr::And(conjuncts) => {
-                for &conjunct in conjuncts {
-                    self.sup(left.clone(), conjunct)?;
-                }
-            }
+            ClassExpr::And(_) => self.sup(left.clone(), expression)?,
             ClassExpr::Not(expression) => {
                 let right = self.sub(*expression)?;
                 self.out.push(Clause::DisjointClass(left.clone(), right));
@@ -824,12 +842,31 @@ impl Abstraction<'_, '_> {
                 ) =>
             {
                 self.reader
-                    .superclass(left, expression, &mut self.used, &mut self.out)?;
+                    .superclass(left, expression, &mut self.used, &mut self.out)
+                    .map_err(|_| WitnessError::Omitted)?;
             }
             _ => return Ok(false),
         }
         Ok(true)
     }
+}
+
+fn conjuncts(ontology: &Ontology, root: ExprId) -> impl Iterator<Item = ExprId> + '_ {
+    let mut work = vec![root];
+    let mut seen = BTreeSet::new();
+    std::iter::from_fn(move || {
+        while let Some(expression) = work.pop() {
+            if !seen.insert(expression) {
+                continue;
+            }
+            if let ClassExpr::And(parts) = ontology.class(expression) {
+                work.extend(parts.iter().rev().copied());
+            } else {
+                return Some(expression);
+            }
+        }
+        None
+    })
 }
 
 fn pairs<T>(items: &[T], mut visit: impl FnMut(&T, &T)) {

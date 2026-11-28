@@ -9,7 +9,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use nrese_engine::{Snapshot, TermId};
 use nrese_exec::Budget;
-use nrese_owl::{Axiom, Ontology, Statement, Term, Treatments};
+use nrese_owl::{Statement, Term, Treatments};
 use nrese_rdf::Term as RdfTerm;
 
 use crate::dl::{query, source};
@@ -52,22 +52,12 @@ impl Cause {
 #[derive(Debug, Default)]
 pub(crate) struct Omissions {
     pub causes: BTreeSet<Cause>,
-    pub constructs: BTreeMap<Cause, BTreeSet<String>>,
     pub values: BTreeMap<Term, BTreeSet<Cause>>,
 }
 
 impl Omissions {
     fn note(&mut self, cause: Cause) {
         self.causes.insert(cause);
-    }
-
-    fn construct(&mut self, ontology: &Ontology, axiom: &Axiom, cause: Cause) {
-        let form = ontology.functional(axiom, &|_| "_".to_owned());
-        let name = form.split_once('(').map_or(form.as_str(), |(name, _)| name);
-        self.constructs
-            .entry(cause)
-            .or_default()
-            .insert(name.to_owned());
     }
 
     fn value_gap(&mut self, term: Term, cause: Cause) {
@@ -241,7 +231,7 @@ fn decide_with_evidence(
         .flat_map(|p| &p.clauses)
         .collect::<Vec<_>>();
     let supports = kernel::all_keys(&clauses, stop)?;
-    reading.classify_assertions(&ontology, &supports, stop)?;
+    reading.classify_assertions(&supports, stop)?;
     let admission::Reading {
         premises,
         mut omissions,
