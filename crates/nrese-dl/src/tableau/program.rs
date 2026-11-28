@@ -399,8 +399,10 @@ impl Program {
     /// before it is built, so its charge comes first: per clause and key, its atoms and the
     /// plans over its body (a join from each body atom over the others, with the heads after
     /// each step); per fact, its assertion and the names it adds; per class expression and
-    /// data range, its concept and members. Each element at [`Self::ELEMENT`] bytes, with
-    /// room for every list and table to double.
+    /// data range, its concept and members. Each element at [`Self::ELEMENT`] bytes, its
+    /// lists' and tables' spare capacity included. An estimate, trued up once the program is
+    /// built (`Prepared::charged`): facts whose individuals are all new hold
+    /// more, a guard concept and two table slots for each name.
     pub fn bound(ontology: &Ontology, normalised: &Normalised) -> usize {
         let joins = |body: usize, head: usize| (body + 1) * (head + 1) * (body + 2);
         let clauses: usize = normalised
@@ -432,11 +434,10 @@ impl Program {
             true => 0,
             false => ontology.axioms.len() + classes,
         };
-        // A fact is one element: its assertion (at most 12 bytes) and the names it adds (an
-        // individual's list entry and table slot, about 23 bytes, two at most), 58 bytes,
-        // within an element's 64.
+        // A fact is one element: its assertion (at most 12 bytes) and its share of the names
+        // the facts add (about 33 bytes a fact on an ABox of 4,000 assertions).
         let elements = clauses + keys + facts + classes + ranges + individuals;
-        2 * Self::ELEMENT * elements
+        Self::ELEMENT * elements
     }
 
     /// What [`Self::bound`] takes one element of the program to be: an atom, a plan's step,
