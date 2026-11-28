@@ -68,6 +68,31 @@ pub enum ClassExpr {
     DataExact(u32, Term, RangeId),
 }
 
+impl ClassExpr {
+    /// The units of work visiting it takes: one, and one per element it holds (an
+    /// operand, a member of an enumeration), each cloned, hashed or sorted with it. The
+    /// task's stop is polled by these units (`crate::poll::Poll`).
+    pub fn units(&self) -> usize {
+        1 + match self {
+            Self::And(xs) | Self::Or(xs) => xs.len(),
+            Self::OneOf(xs) => xs.len(),
+            _ => 0,
+        }
+    }
+}
+
+impl DataRange {
+    /// [`ClassExpr::units`] of a data range.
+    pub fn units(&self) -> usize {
+        1 + match self {
+            Self::And(rs) | Self::Or(rs) => rs.len(),
+            Self::OneOf(vs) => vs.len(),
+            Self::Restriction(_, facets) => facets.len(),
+            _ => 0,
+        }
+    }
+}
+
 /// A data range; operands are interned.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum DataRange {

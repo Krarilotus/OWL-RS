@@ -50,3 +50,56 @@ pub(crate) fn holds<'a, Id: Copy + 'a, R: Copy>(
         }
     }
 }
+
+/// [`holds`], each expression decided once per rule: `memo` keeps what is decided, so an
+/// operand shared by many paths is visited once, and the walk is linear in the expressions
+/// and their operands. `step` returning `None` (the task stopped) ends the walk with `None`.
+pub(crate) fn holds_once<'a, Id, R>(
+    root: Id,
+    rule: R,
+    memo: &mut std::collections::HashMap<(Id, R), bool, foldhash::fast::RandomState>,
+    mut step: impl FnMut(Id, R) -> Option<Holds<'a, Id, R>>,
+) -> Option<bool>
+where
+    Id: Copy + Eq + std::hash::Hash + 'a,
+    R: Copy + Eq + std::hash::Hash,
+{
+    // The open conjunctions (`true`) and disjunctions, each with its own key and its
+    // operands still to decide.
+    let mut open: Vec<((Id, R), bool, std::slice::Iter<'a, Id>, R)> = Vec::new();
+    let mut next = (root, rule);
+    loop {
+        let mut value = match memo.get(&next) {
+            Some(&value) => Some(value),
+            None => match step(next.0, next.1)? {
+                Holds::Is(value) => Some(value),
+                Holds::All(operands, rule) => {
+                    open.push((next, true, operands.iter(), rule));
+                    None
+                }
+                Holds::Any(operands, rule) => {
+                    open.push((next, false, operands.iter(), rule));
+                    None
+                }
+            },
+        };
+        loop {
+            let Some((key, all, operands, rule)) = open.last_mut() else {
+                return Some(value.expect("the root is decided"));
+            };
+            // A false operand decides a conjunction, a true one a disjunction.
+            if value == Some(!*all) {
+                memo.insert(*key, !*all);
+                open.pop();
+                continue;
+            }
+            if let Some(&operand) = operands.next() {
+                next = (operand, *rule);
+                break;
+            }
+            value = Some(*all);
+            memo.insert(*key, *all);
+            open.pop();
+        }
+    }
+}
