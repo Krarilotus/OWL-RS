@@ -26,6 +26,19 @@ impl Borrow<Shapes> for SparqlFreeShapes {
 }
 
 /// Asserted rows as stored, optionally filtered by the caller's graph access.
+///
+/// A stored read cannot enter unrestricted validation, including SHACL-SPARQL.
+///
+/// ```compile_fail,E0277
+/// use nrese_engine::Snapshot;
+/// use nrese_shacl::{Selection, Shapes, StoredRead, validate};
+/// use nrese_sparql::Resources;
+///
+/// fn validate_stored(snapshot: &Snapshot, shapes: &Shapes, data: Selection) {
+///     let stored = StoredRead::new(snapshot, &|_| true, &|| false);
+///     let _ = validate(&stored, shapes, data, &Resources::default());
+/// }
+/// ```
 pub struct StoredRead<'a> {
     snapshot: &'a Snapshot,
     allows: &'a (dyn Fn(TermId) -> bool + Sync),

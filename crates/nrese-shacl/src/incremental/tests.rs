@@ -54,9 +54,10 @@ fn compact(tx: &mut Transaction<'_>) {
     tx.read_equality_as(Some(same_as));
 }
 
-/// Both change entries refuse canonical equality before reading either view.
+/// Both change entries refuse canonical equality before any counted quad scan on the
+/// calling thread.
 #[test]
-fn change_entries_refuse_canonical_equality_before_reading_either_view() {
+fn change_entries_refuse_canonical_equality_before_counted_scans_on_the_calling_thread() {
     let engine = Engine::new(EngineConfig::default()).unwrap();
     let mut tx = engine.transaction();
     compact(&mut tx);
@@ -121,7 +122,7 @@ fn refuses_canonical(canonical: &Snapshot, strict: &Snapshot, shapes: &Shapes) {
             "{entry}: {result:?}"
         );
         #[cfg(debug_assertions)]
-        assert_eq!(reads(), before, "{entry} read data");
+        assert_eq!(reads(), before, "{entry} ran a counted quad scan");
     }
 }
 
@@ -398,6 +399,22 @@ fn disjoint_seed_classes_fit_within_the_full_validation_envelope() {
 /// A first batch of singleton endpoints fits in the full validation envelope.
 #[test]
 fn singleton_seed_batch_fits_within_the_full_validation_envelope() {
+    assert_closed_seed_batches_fit(nrese_exec::POLL_UNITS, |i| {
+        (format!("urn:s{i}"), "urn:p".into(), format!("urn:o{i}"))
+    });
+}
+
+/// Under the same envelope, repeated endpoints in the first batch still leave room
+/// for the next batch and the gate finds the same new closed-shape violation as Full.
+#[test]
+fn repeated_seed_endpoints_fit_within_the_full_validation_envelope() {
+    assert_closed_seed_batches_fit(8_192, |i| {
+        let subject = if i == 0 { "urn:s0" } else { "urn:x" };
+        (subject.into(), format!("urn:p{i}"), "urn:y".into())
+    });
+}
+
+fn assert_closed_seed_batches_fit(rows: u32, terms: impl Fn(u32) -> (String, String, String)) {
     let engine = Engine::new(EngineConfig::default()).unwrap();
     let mut tx = engine.transaction();
     compact(&mut tx);
@@ -409,13 +426,13 @@ fn singleton_seed_batch_fits_within_the_full_validation_envelope() {
 
     let mut tx = engine.transaction();
     let graph = NamedNode::new_unchecked("urn:g");
-    let predicate = NamedNode::new_unchecked("urn:p");
-    for i in 0..nrese_exec::POLL_UNITS {
+    for i in 0..rows {
+        let (subject, predicate, object) = terms(i);
         tx.insert(
             Quad::new(
-                NamedNode::new_unchecked(format!("urn:s{i}")),
-                predicate.clone(),
-                NamedNode::new_unchecked(format!("urn:o{i}")),
+                NamedNode::new_unchecked(subject),
+                NamedNode::new_unchecked(predicate),
+                NamedNode::new_unchecked(object),
                 graph.clone(),
             )
             .as_ref(),
