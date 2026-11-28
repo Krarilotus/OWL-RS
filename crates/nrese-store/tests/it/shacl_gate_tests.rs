@@ -786,7 +786,10 @@ mod first_same_as {
             .read_snapshot(None)
             .expect("published snapshot");
         let same_as = after.lookup(SAME_AS.into()).expect("published owl:sameAs");
-        assert_eq!(after.identity().equality, Some(same_as));
+        // Compact equality is stored only under a built-in ruleset: custom-only rules keep the
+        // replicated reading, so the published reading stays unset there.
+        let reading = (mode != ReasoningMode::Custom).then_some(same_as);
+        assert_eq!(after.identity().equality, reading);
         let expected = full(&reference);
         assert!(
             expected.applicable && expected.report.failures.is_empty(),
@@ -796,7 +799,7 @@ mod first_same_as {
 
         let enforced = create(ShaclGate::Enforce(GateSeverity::Violation));
         eprintln!(
-            "{mode:?}: {data}; {write}; equality reading None -> Some on the gate-off twin; full validation rejects"
+            "{mode:?}: {data}; {write}; equality reading None -> {reading:?} on the gate-off twin; full validation rejects"
         );
         let outcome = update(&enforced, &write);
         assert!(
