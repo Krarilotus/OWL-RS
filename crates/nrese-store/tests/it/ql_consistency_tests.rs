@@ -131,6 +131,45 @@ fn pipeline(store: &Arc<StoreService>, mode: ReasoningMode) -> MutationPipeline 
     )
 }
 
+/// Design §2.3.1 allows a clash certificate drawn from the premise's local
+/// support. An unrelated assertion provides no evidence for this clash.
+#[test]
+fn a_refused_fact_write_names_only_its_clash() {
+    use std::fmt::Write as _;
+    let store = store(QlRewritingMode::Auto);
+    let writer = pipeline(&store, ReasoningMode::Owl2Ql);
+    let mut data = ":A a owl:Class . :B a owl:Class . :A owl:disjointWith :B .".to_owned();
+    for i in 0..1000 {
+        write!(data, " :i{i} a :A .").unwrap();
+    }
+    assert_eq!(commit(&writer, &data), "applied");
+    let request = SparqlUpdateRequest::new(format!("{PREFIXES} INSERT DATA {{ :i0 a :B }}"));
+    let result = writer.apply(
+        MutationCommand::Update(request),
+        &Requester::all(),
+        &MutationTicket::new(),
+    );
+    let Err(MutationError::Rejected(reject)) = result else {
+        panic!("{result:?}")
+    };
+    let evidence = &reject
+        .explanation
+        .as_ref()
+        .expect("an OWL certificate")
+        .evidence;
+    let source = "<http://example.com/i0>";
+    assert_eq!(
+        evidence.iter().filter(|row| row.subject == source).count(),
+        2
+    );
+    assert!(
+        evidence
+            .iter()
+            .any(|row| row.predicate.ends_with("disjointWith>"))
+    );
+    assert!(evidence.len() <= 8, "{} premises", evidence.len());
+}
+
 /// A commit's outcome: `applied`, `refused` as inconsistent, or `failed` with any other error.
 fn commit(pipeline: &MutationPipeline, data: &str) -> String {
     apply(pipeline, &format!("INSERT DATA {{ {data} }}"))

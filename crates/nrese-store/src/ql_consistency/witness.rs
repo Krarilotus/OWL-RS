@@ -8,6 +8,7 @@ use nrese_xsd::owl::{Datatype, LiteralError, Value};
 use super::Cause;
 use super::admission::Reading;
 use super::datatype::{self, QlDatatype};
+use super::kept::Heap;
 use super::kernel::{Clause, Compiled, Concept, Role};
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -200,6 +201,12 @@ pub(super) struct DataChecks {
     ranges: BTreeMap<String, BTreeSet<Vec<QlDatatype>>>,
     disjoint: BTreeSet<(String, String)>,
     datatypes: BTreeMap<String, BTreeSet<QlDatatype>>,
+}
+
+impl Heap for DataChecks {
+    fn heap(&self) -> usize {
+        self.supers.heap() + self.ranges.heap() + self.disjoint.heap() + self.datatypes.heap()
+    }
 }
 
 impl DataChecks {

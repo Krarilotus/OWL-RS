@@ -2,21 +2,25 @@
 
 mod admission;
 mod datatype;
+mod facts;
+mod kept;
 mod kernel;
 mod maintenance;
 mod sources;
 mod witness;
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 use nrese_engine::{Snapshot, TermId};
-use nrese_exec::Budget;
+use nrese_exec::{Budget, Reservation};
 use nrese_owl::{Statement, Term, Treatments};
 use nrese_rdf::Term as RdfTerm;
 
 use crate::dl::{query, source};
 use crate::{StoreError, StoreResult};
 
+use kept::Heap;
 use kernel::{ClashKey, KeySupports};
 use witness::{Evidence, OwlValues, ValueRead};
 
@@ -96,7 +100,6 @@ pub(crate) struct Certificate {
     pub keys: BTreeSet<ClashKey>,
     pub supports: KeySupports,
     state: maintenance::State,
-    evidence: std::sync::OnceLock<CertificateEvidence>,
 }
 
 type CertificateEvidence = (BTreeSet<Statement>, BTreeSet<ValueRead>);
@@ -107,22 +110,21 @@ impl Certificate {
             keys: supports.keys().cloned().collect(),
             supports,
             state,
-            evidence: Default::default(),
         }
     }
 
-    fn evidence(&self) -> &CertificateEvidence {
-        self.evidence
-            .get_or_init(|| self.state.certificate_evidence())
+    fn evidence(&self) -> CertificateEvidence {
+        self.state
+            .certificate_evidence(self.keys.first().expect("a clash certificate"))
     }
 
-    fn statements(&self) -> &BTreeSet<Statement> {
-        &self.evidence().0
+    fn statements(&self) -> BTreeSet<Statement> {
+        self.evidence().0
     }
 
     #[cfg(test)]
-    fn value_reads(&self) -> &BTreeSet<ValueRead> {
-        &self.evidence().1
+    fn value_reads(&self) -> BTreeSet<ValueRead> {
+        self.evidence().1
     }
 }
 
@@ -133,6 +135,12 @@ impl PartialEq for Certificate {
 }
 
 impl Eq for Certificate {}
+
+impl Heap for Certificate {
+    fn heap(&self) -> usize {
+        self.keys.heap() + self.supports.heap()
+    }
+}
 
 #[derive(Debug)]
 pub(crate) struct QlAssessment {
@@ -146,6 +154,7 @@ pub(crate) struct QlAssessment {
     state: Option<maintenance::State>,
     pub invalid: Option<TermId>,
     report: crate::service::ConsistencyReport,
+    _kept: Option<Reservation>,
 }
 
 pub(crate) enum Refutation {
@@ -169,6 +178,7 @@ impl QlAssessment {
             state: None,
             invalid: None,
             report: Default::default(),
+            _kept: None,
         }
         .with_report()
     }
@@ -182,6 +192,16 @@ impl QlAssessment {
             return Ok(None);
         };
         state.advance(self, tx, stop)
+    }
+
+    pub(crate) fn unchanged(
+        &self,
+        tx: &nrese_engine::Transaction<'_>,
+        stop: &dyn Fn() -> bool,
+    ) -> StoreResult<bool> {
+        self.state
+            .as_ref()
+            .map_or(Ok(false), |state| state.unchanged(tx, stop))
     }
 
     pub(crate) fn invalid_after(
@@ -312,7 +332,7 @@ impl QlAssessment {
             summary: format!("OWL 2 QL clash: {}", key.denial),
             violated_constraint: key.denial.clone(),
             focus_resource: key.individuals.join(", "),
-            evidence: explain_statements(proof.statements(), decode),
+            evidence: explain_statements(&proof.statements(), decode),
         })
     }
 }
@@ -345,6 +365,7 @@ fn check_stop(stop: &dyn Fn() -> bool) -> StoreResult<()> {
 }
 
 /// Decide from assertions and the evidence bound to this snapshot.
+#[cfg(test)]
 pub(crate) fn decide(
     snapshot: &Snapshot,
     binding: Binding<'_>,
@@ -353,15 +374,38 @@ pub(crate) fn decide(
     decide_with_evidence(snapshot, binding, stop, &OwlValues)
 }
 
+#[cfg(test)]
 pub(crate) fn decide_from_witness(
     snapshot: &Snapshot,
     binding: Binding<'_>,
     stop: &dyn Fn() -> bool,
     invalid: Option<TermId>,
 ) -> StoreResult<QlAssessment> {
-    decide_with_witness(snapshot, binding, stop, &OwlValues, invalid)
+    decide_kept(
+        snapshot,
+        binding,
+        stop,
+        Some(invalid),
+        Arc::new(Budget::unlimited()),
+    )
 }
 
+pub(crate) fn decide_kept(
+    snapshot: &Snapshot,
+    binding: Binding<'_>,
+    stop: &dyn Fn() -> bool,
+    invalid: Option<Option<TermId>>,
+    budget: Arc<Budget>,
+) -> StoreResult<QlAssessment> {
+    check_stop(stop)?;
+    let invalid = match invalid {
+        Some(invalid) => invalid,
+        None => query::ill_typed(snapshot, stop).ok_or(StoreError::MaterialisationCancelled)?,
+    };
+    decide_with_witness(snapshot, binding, stop, &OwlValues, invalid, budget)
+}
+
+#[cfg(test)]
 fn decide_with_evidence(
     snapshot: &Snapshot,
     binding: Binding<'_>,
@@ -370,7 +414,14 @@ fn decide_with_evidence(
 ) -> StoreResult<QlAssessment> {
     check_stop(stop)?;
     let invalid = query::ill_typed(snapshot, stop).ok_or(StoreError::MaterialisationCancelled)?;
-    decide_with_witness(snapshot, binding, stop, evidence, invalid)
+    decide_with_witness(
+        snapshot,
+        binding,
+        stop,
+        evidence,
+        invalid,
+        Arc::new(Budget::unlimited()),
+    )
 }
 
 fn decide_with_witness(
@@ -379,6 +430,7 @@ fn decide_with_witness(
     stop: &dyn Fn() -> bool,
     evidence: &dyn Evidence,
     invalid: Option<TermId>,
+    budget: Arc<Budget>,
 ) -> StoreResult<QlAssessment> {
     check_stop(stop)?;
     let (ontology, statements) =
@@ -406,11 +458,14 @@ fn decide_with_witness(
         &statements,
         std::mem::take(&mut reading.unstable),
         &decode,
+        |name| snapshot.lookup(name.into()),
     );
     let (state, keys, certificate) =
-        maintenance::State::compile(guard, reading, binding.unresolved, stop)?;
+        maintenance::State::compile(guard, reading, binding.unresolved, budget, stop)?;
     state.assessment(keys, certificate, invalid, binding.unresolved.clone(), stop)
 }
 
+#[cfg(test)]
+mod sequence_tests;
 #[cfg(test)]
 mod tests;

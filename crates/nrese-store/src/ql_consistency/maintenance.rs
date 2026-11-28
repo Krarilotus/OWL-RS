@@ -5,6 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use nrese_engine::{EncodedQuad, Snapshot, TermId, TermKind, Transaction};
+use nrese_exec::{Budget, Reservation};
 use nrese_owl::{Axiom, EntityKind, Ontology, Statement, Term};
 use nrese_rdf::{
     NamedOrBlankNode, Term as RdfTerm, Triple,
@@ -12,7 +13,11 @@ use nrese_rdf::{
 };
 
 use super::admission::{DeferredAssertions, Reading};
-use super::kernel::{ABox, ClashKey, Clause, Compiled, Concept, KeySupports, Support, singleton};
+use super::facts::{Endpoints, Facts};
+use super::kept::{Heap, reserve, tree_entry};
+use super::kernel::{
+    ABox, Atom, ClashKey, Clause, Compiled, Concept, KeySupports, Support, singleton,
+};
 use super::sources::Sources;
 use super::witness::{DataAssertion, DataChecks, OwlValues, Premise, ValueRead};
 use super::{
@@ -29,6 +34,9 @@ pub(super) struct Guard {
     classes: BTreeSet<Term>,
     non_classes: BTreeSet<Term>,
     non_individuals: BTreeSet<Term>,
+    annotations: BTreeSet<Term>,
+    headers: BTreeSet<Term>,
+    logical_properties: BTreeSet<Term>,
     footprints: BTreeSet<Term>,
     locked: BTreeSet<[Term; 3]>,
 }
@@ -39,6 +47,7 @@ impl Guard {
         statements: &[Statement],
         unstable: BTreeSet<Term>,
         decode: &Decode<'_>,
+        lookup: impl Fn(nrese_rdf::NamedNodeRef<'static>) -> Option<TermId>,
     ) -> Self {
         let signature = nrese_owl::profile::signature(ontology);
         let mut guard = Self {
@@ -51,6 +60,12 @@ impl Guard {
                 .copied()
                 .collect(),
             non_individuals: signature.names.iter().copied().collect(),
+            logical_properties: signature
+                .objects
+                .iter()
+                .chain(&signature.data)
+                .copied()
+                .collect(),
             footprints: unstable,
             ..Self::default()
         };
@@ -76,6 +91,9 @@ impl Guard {
                 Axiom::Declaration(EntityKind::NamedIndividual, term) => {
                     declared_individuals.insert(term);
                 }
+                Axiom::Declaration(EntityKind::AnnotationProperty, term) => {
+                    guard.annotations.insert(term);
+                }
                 Axiom::Declaration(EntityKind::Datatype, term) => {
                     guard.non_classes.insert(term);
                     guard.non_individuals.insert(term);
@@ -98,12 +116,23 @@ impl Guard {
             }
         }
         guard.footprints.extend(read);
+        let ontology_type =
+            nrese_rdf::NamedNodeRef::new_unchecked(nrese_owl::Vocabulary::iri("owl_ontology"));
+        let header = lookup(rdf::TYPE)
+            .zip(lookup(ontology_type))
+            .map(|(predicate, class)| [predicate.raw(), class.raw()]);
         for statement in statements {
             let [subject, predicate, object] = statement.triple;
+            if header == Some([predicate, object]) {
+                guard.headers.insert(subject);
+                continue;
+            }
             if triples.contains(&statement.triple) {
                 continue;
             }
-            if !ontology.annotation_uses.contains(&predicate) {
+            if !ontology.annotation_uses.contains(&predicate)
+                && !ontology.shacl.contains(&predicate)
+            {
                 guard.footprints.extend([subject, predicate, object]);
             }
         }
@@ -150,14 +179,51 @@ impl Guard {
             .get(&id)
             .map(|(name, data)| (name.as_str(), *data))
     }
+
+    /// The RDF mapper reads declared and built-in annotations past the
+    /// logical view. A conflicting use or a structural footprint needs its
+    /// full read, as does a change to the lexical witness.
+    fn inert_annotation(&self, q: EncodedQuad, decode: &Decode<'_>) -> bool {
+        let [s, p, o] = statement(q).triple;
+        let Some(predicate) = iri(decode, p) else {
+            return false;
+        };
+        nrese_owl::may_name_annotation(&predicate)
+            && (self.annotations.contains(&p)
+                || nrese_owl::BUILTIN_ANNOTATIONS.contains(&predicate.as_str())
+                || nrese_owl::is_shacl_property(&predicate)
+                || self.headers.contains(&s))
+            && !self.logical_properties.contains(&p)
+            && !self.locked.contains(&[s, p, o])
+            && [s, p, o].into_iter().all(|term| self.term_is_clear(term))
+            && q.subject.kind() != TermKind::Triple
+            && q.object.kind() != TermKind::Triple
+            && !crate::dl::query::is_ill_typed(q.object, decode)
+    }
+}
+
+impl Heap for Guard {
+    fn heap(&self) -> usize {
+        self.properties.heap()
+            + self.classes.heap()
+            + self.non_classes.heap()
+            + self.non_individuals.heap()
+            + self.annotations.heap()
+            + self.headers.heap()
+            + self.logical_properties.heap()
+            + self.footprints.heap()
+            + self.locked.heap()
+    }
 }
 
 #[derive(Clone, Default)]
 struct Source {
     fixed: Vec<Arc<Premise>>,
-    facts: BTreeMap<Statement, Arc<Clause>>,
+    facts: Facts,
+    atoms: BTreeMap<Atom, usize>,
     data_reads: BTreeSet<ValueRead>,
     closure: BTreeSet<Concept>,
+    kept: Option<Arc<Reservation>>,
 }
 
 impl Source {
@@ -168,12 +234,49 @@ impl Source {
         }
     }
 
-    fn clauses_where(&self, keep: impl Fn(&Premise) -> bool) -> impl Iterator<Item = &Clause> {
+    fn fixed_where(&self, keep: impl Fn(&Premise) -> bool) -> impl Iterator<Item = &Clause> {
         self.fixed
             .iter()
             .filter(move |premise| keep(premise))
             .flat_map(|premise| &premise.clauses)
-            .chain(self.facts.values().map(Arc::as_ref))
+    }
+
+    fn insert(&mut self, name: &str, stmt: Statement, clause: Arc<Clause>) {
+        if self.facts.insert(stmt, Arc::clone(&clause)) {
+            for atom in Atom::at(&clause, name).into_iter().flatten() {
+                *self.atoms.entry(atom).or_default() += 1;
+            }
+        }
+    }
+
+    fn remove(&mut self, name: &str, stmt: Statement, clause: &Clause) -> bool {
+        if !self.facts.remove(stmt, clause) {
+            return false;
+        }
+        for atom in Atom::at(clause, name).into_iter().flatten() {
+            let std::collections::btree_map::Entry::Occupied(mut count) = self.atoms.entry(atom)
+            else {
+                unreachable!("each editable statement contributes its atoms");
+            };
+            *count.get_mut() -= 1;
+            if *count.get() == 0 {
+                count.remove();
+            }
+        }
+        true
+    }
+
+    fn charge(&mut self, name: &str, budget: &Arc<Budget>) -> StoreResult<()> {
+        let bytes = size_of::<Self>()
+            + self.fixed.heap()
+            + self.facts.heap()
+            + self.atoms.heap()
+            + self.data_reads.heap()
+            + self.closure.heap()
+            + name.len()
+            + tree_entry::<(String, Arc<Self>)>();
+        self.kept = Some(Arc::new(reserve(budget, bytes)?));
+        Ok(())
     }
 
     fn fixed_data(&self) -> bool {
@@ -195,7 +298,7 @@ impl Source {
             .facts
             .iter()
             .filter_map(|(&statement, clause)| {
-                let Clause::DataAssertion(p, a, _) = clause.as_ref() else {
+                let Clause::DataAssertion(p, a, _) = clause else {
                     return None;
                 };
                 Some(data(p, a, statement, decode))
@@ -234,13 +337,14 @@ struct Schema {
     proof_kernel: Option<Compiled>,
     imports_resolved: bool,
     guard: Guard,
-    fixed_statements: BTreeSet<Statement>,
     schema_statements: BTreeSet<Statement>,
     fixed_reads: BTreeSet<ValueRead>,
     data_checks: DataChecks,
     omissions: Omissions,
     deferred: DeferredAssertions,
     basis: BTreeSet<StoreReading>,
+    kept_budget: Arc<Budget>,
+    _kept: Reservation,
 }
 
 #[derive(Clone)]
@@ -313,10 +417,26 @@ fn data(
 }
 
 impl State {
+    pub(super) fn unchanged(
+        &self,
+        tx: &Transaction<'_>,
+        stop: &dyn Fn() -> bool,
+    ) -> StoreResult<bool> {
+        let decode = |id| tx.decode(id);
+        for q in tx.deleted().chain(tx.inserted()) {
+            check_stop(stop)?;
+            if !self.schema.guard.inert_annotation(q, &decode) {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
     pub(super) fn compile(
         mut guard: Guard,
         reading: Reading,
         unresolved: &BTreeSet<TermId>,
+        kept_budget: Arc<Budget>,
         stop: &dyn Fn() -> bool,
     ) -> StoreResult<(Self, KeySupports, Option<Certificate>)> {
         let Reading {
@@ -365,7 +485,6 @@ impl State {
             }
             (Some(kernel), keys)
         };
-        let mut fixed_statements = BTreeSet::new();
         let mut schema_statements = BTreeSet::new();
         let mut fixed_reads = BTreeSet::new();
         for premise in premises {
@@ -384,18 +503,15 @@ impl State {
                     let entry = by_source
                         .entry(singleton(source))
                         .or_insert_with(|| Source::without_atoms(&compiled));
-                    entry
-                        .facts
-                        .extend(premise.support.iter().map(|q| (*q, Arc::clone(&clause))));
+                    for &stmt in &premise.support {
+                        entry.insert(source, stmt, Arc::clone(&clause));
+                    }
                     entry.data_reads.extend(premise.evidence.iter().cloned());
                 }
             } else {
-                if eligible(&premise) {
-                    fixed_statements.extend(premise.support.iter().copied());
+                if eligible(&premise) && premise.clauses.iter().any(|clause| !clause.abox()) {
+                    schema_statements.extend(premise.support.iter().copied());
                     fixed_reads.extend(premise.evidence.iter().cloned());
-                    if premise.clauses.iter().any(|clause| !clause.abox()) {
-                        schema_statements.extend(premise.support.iter().copied());
-                    }
                 }
                 guard
                     .locked
@@ -416,23 +532,39 @@ impl State {
             }
         }
         let mut sources = Sources::default();
-        for (source, entry) in by_source {
+        for (source, mut entry) in by_source {
             check_stop(stop)?;
+            entry.charge(&source, &kept_budget)?;
             sources.put(source, Some(entry));
         }
+        let data_checks = data_checks.expect("admission read the value schema");
+        let kept = reserve(
+            &kept_budget,
+            size_of::<Schema>()
+                + compiled.heap()
+                + proof_kernel.heap()
+                + guard.heap()
+                + schema_statements.heap()
+                + fixed_reads.heap()
+                + data_checks.heap()
+                + omissions.heap()
+                + deferred_assertions.heap()
+                + basis.heap(),
+        )?;
         let state = Self {
             schema: Arc::new(Schema {
                 compiled,
                 proof_kernel,
                 imports_resolved,
                 guard,
-                fixed_statements,
                 schema_statements,
                 fixed_reads,
-                data_checks: data_checks.expect("admission read the value schema"),
+                data_checks,
                 omissions,
                 deferred: deferred_assertions,
                 basis,
+                kept_budget,
+                _kept: kept,
             }),
             sources,
         };
@@ -441,12 +573,23 @@ impl State {
         Ok((state, supports, certificate))
     }
 
-    pub(super) fn certificate_evidence(&self) -> CertificateEvidence {
-        let mut statements = self.schema.fixed_statements.clone();
+    pub(super) fn certificate_evidence(&self, key: &ClashKey) -> CertificateEvidence {
+        let mut statements = self.schema.schema_statements.clone();
         let mut reads = self.schema.fixed_reads.clone();
-        for source in self.sources.values() {
-            statements.extend(source.facts.keys().copied());
+        for name in &key.individuals {
+            let Some(source) = self.sources.get(name) else {
+                continue;
+            };
+            statements.extend(source.facts.iter().map(|(&stmt, _)| stmt));
             reads.extend(source.data_reads.iter().cloned());
+            for premise in source
+                .fixed
+                .iter()
+                .filter(|p| p.supports_completion(self.schema.imports_resolved))
+            {
+                statements.extend(premise.support.iter().copied());
+                reads.extend(premise.evidence.iter().cloned());
+            }
         }
         (statements, reads)
     }
@@ -474,21 +617,35 @@ impl State {
             Verdict::Undecided
         };
         check_stop(stop)?;
+        let basis = if verdict == Verdict::Consistent {
+            self.schema.basis.clone()
+        } else {
+            BTreeSet::new()
+        };
+        let bindings: BTreeSet<_> = keys.keys().cloned().collect();
+        let kept = reserve(
+            &self.schema.kept_budget,
+            size_of::<QlAssessment>()
+                + self.sources.path_bytes()
+                + omissions.heap()
+                + unresolved.heap()
+                + certificate.heap()
+                + basis.heap()
+                + bindings.heap()
+                + keys.heap(),
+        )?;
         Ok(QlAssessment {
             verdict,
             omissions,
             unresolved,
             certificate,
-            basis: if verdict == Verdict::Consistent {
-                self.schema.basis.clone()
-            } else {
-                BTreeSet::new()
-            },
-            keys: keys.keys().cloned().collect(),
+            basis,
+            keys: bindings,
             supports: keys,
             state: Some(self),
             invalid,
             report: Default::default(),
+            _kept: Some(kept),
         }
         .with_report())
     }
@@ -560,13 +717,16 @@ impl State {
         sources: impl IntoIterator<Item = &'a str>,
         stop: &dyn Fn() -> bool,
     ) -> StoreResult<()> {
-        for source in sources {
-            if let Some(source) = self.sources.get(source) {
+        for name in sources {
+            if let Some(source) = self.sources.get(name) {
                 for clause in
-                    source.clauses_where(|p| p.supports_completion(self.schema.imports_resolved))
+                    source.fixed_where(|p| p.supports_completion(self.schema.imports_resolved))
                 {
                     check_stop(stop)?;
                     facts.add(clause);
+                }
+                if !source.atoms.is_empty() {
+                    facts.add_atoms(name, source.atoms.keys());
                 }
             }
         }
@@ -659,26 +819,29 @@ impl State {
             facts.source_keys(compiled, subject, &closure, &mut keys);
         }
         if let Clause::ObjectAssertion(_, a, b) = &clause {
-            let (a, b) = (singleton(a), singleton(b));
-            let pair = if a <= b { (a, b) } else { (b, a) };
+            let (left, right) = (singleton(a), singleton(b));
+            let pair = if left <= right {
+                (left, right)
+            } else {
+                (right, left)
+            };
+            if let Some(source) = self.sources.get(&pair.0)
+                && let Some(a) = at.lookup(nrese_rdf::NamedNodeRef::new_unchecked(a).into())
+                && let Some(b) = at.lookup(nrese_rdf::NamedNodeRef::new_unchecked(b).into())
+            {
+                read_pair(
+                    &mut facts,
+                    source,
+                    [a.raw().min(b.raw()), a.raw().max(b.raw())],
+                    stop,
+                )?;
+            }
             facts.pair_keys(compiled, &pair, &mut keys);
         }
         let Some((key, _)) = keys.first_key_value() else {
             return Ok(Refutation::NoClash);
         };
-        let mut statements = self.schema.schema_statements.clone();
-        for subject in &subjects {
-            if let Some(source) = self.sources.get(subject) {
-                statements.extend(source.facts.keys().copied());
-                statements.extend(
-                    source
-                        .fixed
-                        .iter()
-                        .filter(|p| p.supports_completion(self.schema.imports_resolved))
-                        .flat_map(|p| p.support.iter().copied()),
-                );
-            }
-        }
+        let (statements, _) = self.certificate_evidence(key);
         let mut evidence = super::explain_statements(&statements, &|id| at.decode(id));
         evidence.push(nrese_reasoner::RejectEvidence {
             role: "opposite",
@@ -706,7 +869,7 @@ impl State {
         // Those statements cannot pass the fact guard.
         let decode = |id| tx.decode(id);
         let mut touched = BTreeMap::<String, Source>::new();
-        let mut pairs = BTreeSet::new();
+        let mut pairs = BTreeMap::new();
         let mut changed_data = BTreeMap::new();
         let mut added = false;
         for (insert, quad) in tx
@@ -715,6 +878,9 @@ impl State {
             .chain(tx.inserted().map(|q| (true, q)))
         {
             check_stop(stop)?;
+            if self.schema.guard.inert_annotation(quad, &decode) {
+                continue;
+            }
             let stmt = statement(quad);
             let Some(clause) = self.fact(stmt, &decode) else {
                 return Ok(None);
@@ -722,7 +888,10 @@ impl State {
             added |= insert;
             if let Clause::ObjectAssertion(_, a, b) = &clause {
                 let (a, b) = (singleton(a), singleton(b));
-                pairs.insert(if a <= b { (a, b) } else { (b, a) });
+                pairs.insert(
+                    if a <= b { (a, b) } else { (b, a) },
+                    Facts::endpoints(stmt, &clause),
+                );
             }
             let clause = Arc::new(clause);
             for name in subjects(&clause) {
@@ -737,8 +906,8 @@ impl State {
                     changed_data.insert(source, name.to_owned());
                 }
                 if insert {
-                    entry.facts.insert(stmt, Arc::clone(&clause));
-                } else if entry.facts.remove(&stmt).is_none() {
+                    entry.insert(name, stmt, Arc::clone(&clause));
+                } else if !entry.remove(name, stmt, &clause) {
                     return Ok(None);
                 }
             }
@@ -754,11 +923,11 @@ impl State {
         }
         let shortcut = !added && base.verdict == Verdict::Consistent;
         let compiled = &self.schema.compiled;
-        let facts = read_incident(&touched, |_| true, stop)?;
+        let facts = read_incident(&touched, &pairs, |_| true, stop)?;
         let mut keys = base.supports.clone();
         if !shortcut {
             keys.retain(|key, supports| retain_untouched(key, supports, &touched, &pairs));
-            for pair in &pairs {
+            for pair in pairs.keys() {
                 check_stop(stop)?;
                 facts.pair_keys(compiled, pair, &mut keys);
             }
@@ -772,7 +941,7 @@ impl State {
         }
         let proof_keys = if let Some(kernel) = &self.schema.proof_kernel {
             let eligible = |p: &Premise| p.supports_completion(self.schema.imports_resolved);
-            let proof = read_incident(&touched, eligible, stop)?;
+            let proof = read_incident(&touched, &pairs, eligible, stop)?;
             let mut proof_keys = base
                 .certificate
                 .as_ref()
@@ -783,7 +952,7 @@ impl State {
                 let closure = proof.source_closure(kernel, name);
                 proof.source_keys(kernel, name, &closure, &mut proof_keys);
             }
-            for pair in &pairs {
+            for pair in pairs.keys() {
                 check_stop(stop)?;
                 proof.pair_keys(kernel, pair, &mut proof_keys);
             }
@@ -792,9 +961,12 @@ impl State {
             keys.clone()
         };
         let mut next = self.clone();
-        for (name, source) in touched {
+        for (name, mut source) in touched {
             check_stop(stop)?;
             let exists = !source.facts.is_empty() || !source.fixed.is_empty();
+            if exists {
+                source.charge(&name, &self.schema.kept_budget)?;
+            }
             next.sources.put(name, exists.then_some(source));
         }
         let certificate =
@@ -812,34 +984,56 @@ impl State {
 
 fn read_incident(
     sources: &BTreeMap<String, Source>,
+    pairs: &BTreeMap<(String, String), Endpoints>,
     keep: impl Fn(&Premise) -> bool + Copy,
     stop: &dyn Fn() -> bool,
 ) -> StoreResult<ABox> {
     let mut facts = ABox::default();
-    for source in sources.values() {
-        for clause in source.clauses_where(keep) {
+    for (name, source) in sources {
+        for clause in source.fixed_where(keep) {
             check_stop(stop)?;
             facts.add(clause);
         }
+        if !source.atoms.is_empty() {
+            facts.add_atoms(name, source.atoms.keys());
+        }
+    }
+    for ((name, _), &pair) in pairs {
+        read_pair(&mut facts, &sources[name], pair, stop)?;
     }
     Ok(facts)
+}
+
+fn read_pair(
+    facts: &mut ABox,
+    source: &Source,
+    pair: Endpoints,
+    stop: &dyn Fn() -> bool,
+) -> StoreResult<()> {
+    for clause in source.facts.between(pair) {
+        check_stop(stop)?;
+        if let Clause::ObjectAssertion(property, a, b) = clause {
+            facts.add_edge(property, a, b);
+        }
+    }
+    Ok(())
 }
 
 fn retain_untouched(
     key: &ClashKey,
     supports: &mut BTreeSet<Support>,
     touched: &BTreeMap<String, Source>,
-    pairs: &BTreeSet<(String, String)>,
+    pairs: &BTreeMap<(String, String), Endpoints>,
 ) -> bool {
     match key.individuals.as_slice() {
         [source] if touched.contains_key(source) => {
             supports.retain(|support| match support {
-                Support::Edge => !pairs.contains(&(source.clone(), source.clone())),
+                Support::Edge => !pairs.contains_key(&(source.clone(), source.clone())),
                 Support::Local => key.denial == "different individuals coincide",
                 _ => false,
             });
         }
-        [a, b] if pairs.contains(&(a.clone(), b.clone())) => supports.clear(),
+        [a, b] if pairs.contains_key(&(a.clone(), b.clone())) => supports.clear(),
         _ => {}
     }
     !supports.is_empty()

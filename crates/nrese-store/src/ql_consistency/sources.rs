@@ -55,10 +55,7 @@ impl<T> Sources<T> {
         }
     }
 
-    pub(super) fn values(&self) -> impl Iterator<Item = &T> {
-        self.pages
-            .iter()
-            .flat_map(|page| page.iter())
-            .flat_map(|bucket| bucket.values().map(Arc::as_ref))
+    pub(super) fn path_bytes(&self) -> usize {
+        size_of::<[Page<T>; FANOUT]>() + FANOUT * size_of::<[Bucket<T>; FANOUT]>()
     }
 }

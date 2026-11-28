@@ -11,6 +11,7 @@ use nrese_xsd::owl::Datatype;
 use sha2::{Digest, Sha256};
 
 use super::datatype::{self, QlDatatype};
+use super::kept::Heap;
 use super::kernel::{Clause, Compiled, Concept, KeySupports, Role, singleton};
 use super::witness::{DataAssertion, DataChecks, Premise};
 use super::{Cause, Omissions, StoreReading};
@@ -31,6 +32,12 @@ pub(super) struct Reading {
 pub(super) struct DeferredAssertions {
     assertions: BTreeMap<Vec<String>, Vec<Cause>>,
     edges: BTreeMap<Vec<String>, BTreeSet<Role>>,
+}
+
+impl Heap for DeferredAssertions {
+    fn heap(&self) -> usize {
+        self.assertions.heap() + self.edges.heap()
+    }
 }
 
 impl DeferredAssertions {

@@ -5,6 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use nrese_xsd::owl::Value;
 
 use super::datatype::{self, QlDatatype};
+use super::kept::Heap;
 
 const TOP_OBJECT: &str = "http://www.w3.org/2002/07/owl#topObjectProperty";
 const BOTTOM_OBJECT: &str = "http://www.w3.org/2002/07/owl#bottomObjectProperty";
@@ -127,6 +128,27 @@ pub struct Compiled {
     pub bc_data: BTreeSet<(String, Vec<QlDatatype>)>,
     bad: BTreeMap<Role, BTreeSet<String>>,
     pub t0: BTreeSet<Concept>,
+}
+
+impl Heap for Compiled {
+    fn heap(&self) -> usize {
+        self.pi.heap()
+            + self.empty.heap()
+            + self.ni.heap()
+            + self.dis.heap()
+            + self.asym.heap()
+            + self.irr.heap()
+            + self.disd.heap()
+            + self.rng.heap()
+            + self.roles.heap()
+            + self.up.heap()
+            + self.u.heap()
+            + self.diag.heap()
+            + self.upd.heap()
+            + self.bc_data.heap()
+            + self.bad.heap()
+            + self.t0.heap()
+    }
 }
 
 fn note_object_role(b: &Concept, out: &mut BTreeSet<Role>) {
@@ -670,9 +692,25 @@ pub fn singleton(n: &str) -> String {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
-enum Atom {
+pub(super) enum Atom {
     Class(Concept),
     Data(String, Value),
+}
+
+impl Atom {
+    pub(super) fn at(clause: &Clause, source: &str) -> [Option<Self>; 2] {
+        match clause {
+            Clause::ClassAssertion(concept, _) => [Some(Self::Class(concept.clone())), None],
+            Clause::ObjectAssertion(p, a, b) => [
+                (a == source).then(|| Self::Class(Concept::Exists(Role::new(p, false)))),
+                (b == source).then(|| Self::Class(Concept::Exists(Role::new(p, true)))),
+            ],
+            Clause::DataAssertion(p, _, value) => {
+                [Some(Self::Data(p.clone(), value.clone())), None]
+            }
+            _ => [None, None],
+        }
+    }
 }
 
 /// The class and data atoms at each source and the oriented roles on each pair.
@@ -684,6 +722,27 @@ pub(super) struct ABox {
 }
 
 impl ABox {
+    pub(super) fn add_atoms<'a>(&mut self, source: &str, atoms: impl Iterator<Item = &'a Atom>) {
+        self.atoms
+            .entry(source.to_owned())
+            .or_default()
+            .extend(atoms.cloned());
+    }
+
+    pub(super) fn add_edge(&mut self, p: &str, a: &str, b: &str) {
+        let (a, b) = (singleton(a), singleton(b));
+        let role = Role::new(p, false);
+        if a <= b {
+            self.edges
+                .entry((a.clone(), b.clone()))
+                .or_default()
+                .insert(role.clone());
+        }
+        if b <= a {
+            self.edges.entry((b, a)).or_default().insert(role.inverse());
+        }
+    }
+
     pub(super) fn add(&mut self, it: &Clause) {
         match it {
             Clause::ClassAssertion(b, a) => {
@@ -703,15 +762,7 @@ impl ABox {
                     .entry(cb.clone())
                     .or_default()
                     .insert(Atom::Class(Concept::Exists(r.inverse())));
-                if ca <= cb {
-                    self.edges
-                        .entry((ca.clone(), cb.clone()))
-                        .or_default()
-                        .insert(r.clone());
-                }
-                if cb <= ca {
-                    self.edges.entry((cb, ca)).or_default().insert(r.inverse());
-                }
+                self.add_edge(p, a, b);
             }
             Clause::DataAssertion(d, a, v) => {
                 self.atoms

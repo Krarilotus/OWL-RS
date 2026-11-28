@@ -595,6 +595,7 @@ impl MutationPipeline {
                 .as_ref()
                 .map(|(_, bounds, _)| bounds.published(&self.store, tx.base()));
             let left_out = dl.as_ref().and_then(|(_, _, note)| note.clone());
+            debug_assert!(ql_basis.is_none() || dl.is_none());
             let certificate = ql_basis.or_else(|| {
                 self.store.successor(
                     &tx,

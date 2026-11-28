@@ -748,6 +748,7 @@ impl StoreService {
                     &service.operation_memory(),
                     &|| memory.exceeded(),
                     None,
+                    service.operation_memory(),
                 );
                 let ql = match ql {
                     Err(error)
@@ -848,10 +849,13 @@ impl StoreService {
         let Some(base) = Certificate::of(tx.base()).filter(|base| base.uses_owl2_ql()) else {
             return Ok(None);
         };
-        let previous = ReadBasis::of(tx.base()).and_then(|basis| basis.ql.as_deref());
+        let previous = ReadBasis::of(tx.base()).and_then(|basis| basis.ql.as_ref());
         let started = std::time::Instant::now();
         let local = match previous {
-            Some(assessment) => assessment.maintain(tx, stop)?,
+            Some(assessment) if assessment.unchanged(tx, stop)? => {
+                Some(std::sync::Arc::clone(assessment))
+            }
+            Some(assessment) => assessment.maintain(tx, stop)?.map(std::sync::Arc::new),
             None => None,
         };
         let ql = if let Some(local) = local {
@@ -864,14 +868,21 @@ impl StoreService {
                 local = true,
                 "OWL 2 QL consistency assessed"
             );
-            Some(std::sync::Arc::new(local))
+            Some(local)
         } else {
             let invalid = match previous {
                 Some(assessment) => assessment.invalid_after(tx, stop)?,
                 None => None,
             };
             let snapshot = tx.pending_snapshot_within(budget)?;
-            self.ql_assessment(&snapshot, &base.state.ruleset, budget, stop, invalid)?
+            self.ql_assessment(
+                &snapshot,
+                &base.state.ruleset,
+                budget,
+                stop,
+                invalid,
+                self.operation_memory(),
+            )?
         };
         #[cfg(any(debug_assertions, test))]
         if let Some(ql) = &ql {
@@ -881,6 +892,7 @@ impl StoreService {
                 &nrese_exec::Budget::unlimited(),
                 stop,
                 None,
+                std::sync::Arc::new(nrese_exec::Budget::unlimited()),
             )?;
             ql.assert_fresh(reference.as_deref().expect("the same QL candidate"));
         }
@@ -1027,13 +1039,14 @@ impl StoreService {
     }
 
     /// The QL verdict of one asserted view and its own import resolution.
-    pub(crate) fn ql_assessment(
+    fn ql_assessment(
         &self,
         snapshot: &Snapshot,
         ruleset: &str,
         budget: &nrese_exec::Budget,
         stop: &dyn Fn() -> bool,
         invalid: Option<Option<nrese_engine::TermId>>,
+        kept: std::sync::Arc<nrese_exec::Budget>,
     ) -> StoreResult<Option<std::sync::Arc<crate::ql_consistency::QlAssessment>>> {
         let (base, custom_rules) = ruleset
             .split_once("+custom:")
@@ -1048,10 +1061,7 @@ impl StoreService {
             unresolved: &unresolved,
             custom_rules,
         };
-        let assessment = match invalid {
-            Some(term) => crate::ql_consistency::decide_from_witness(snapshot, binding, stop, term),
-            None => crate::ql_consistency::decide(snapshot, binding, stop),
-        };
+        let assessment = crate::ql_consistency::decide_kept(snapshot, binding, stop, invalid, kept);
         tracing::debug!(
             revision = snapshot.revision(),
             asserted = snapshot.len_in(ReadModel::Asserted),
@@ -3661,7 +3671,15 @@ impl StoreService {
         let undecided = (violations > 0 && self.dl.active())
             .then(|| self.dl.undecided(base, &self.config.dl.treatments))
             .flatten();
-        let ql = self.ql_assessment(base, &rules.name(), &self.operation_memory(), &stop, None)?;
+        let kept = self.operation_memory();
+        let ql = self.ql_assessment(
+            base,
+            &rules.name(),
+            &self.operation_memory(),
+            &stop,
+            None,
+            kept,
+        )?;
         // The last word under the writer slot: a caller whose claim ended meanwhile (a
         // retired pipeline, a cancelled request) changes nothing.
         if stop() {

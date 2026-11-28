@@ -185,6 +185,135 @@ fn maintenance_keeps_the_value_reading_before_helper_axioms() {
     }
 }
 
+fn raw_quads(body: &str) -> Vec<nrese_rdf::Quad> {
+    RdfParser::from_format(RdfFormat::Turtle)
+        .for_reader(format!("{PREFIXES} {body}").as_bytes())
+        .map(Result::unwrap)
+        .collect()
+}
+
+/// Design §4 and P10 allow an annotation insertion or deletion to reuse the
+/// kept theory. A batch can carry an annotation and still check its plain fact.
+#[test]
+fn maintenance_keeps_an_annotation_write_local() {
+    let store = StoreService::new(StoreConfig::in_memory()).unwrap();
+    let base = raw_quads(":A a owl:Class . :B a owl:Class . :A owl:disjointWith :B . :a a :A .");
+    let mut tx = store.engine().transaction();
+    for quad in &base {
+        tx.insert(quad.as_ref());
+    }
+    tx.commit().unwrap();
+    let budget = Budget::unlimited();
+    let unresolved = BTreeSet::new();
+    let binding = || Binding {
+        budget: &budget,
+        unresolved: &unresolved,
+        custom_rules: false,
+    };
+    let mut assessment = decide(&store.engine().snapshot(), binding(), &|| false).unwrap();
+    let changes = raw_quads(":a rdfs:label \"a\" . :a a :B .");
+    for (insert, with_fact, want) in [
+        (true, false, Verdict::Consistent),
+        (false, false, Verdict::Consistent),
+        (true, true, Verdict::Inconsistent),
+    ] {
+        let mut tx = store.engine().transaction();
+        if insert {
+            tx.insert(changes[0].as_ref());
+        } else {
+            tx.remove(changes[0].as_ref());
+        }
+        if with_fact {
+            tx.insert(changes[1].as_ref());
+        }
+        let next = assessment
+            .maintain(&tx, &|| false)
+            .unwrap()
+            .expect("an annotation leaves W(S) unchanged");
+        assert_eq!(next.verdict, want);
+        next.assert_fresh(&decide(&tx.pending_snapshot(), binding(), &|| false).unwrap());
+        tx.commit().unwrap();
+        assessment = next;
+    }
+}
+
+/// HS-1 and HS-1r in design §4 require fresh compilation in both directions.
+#[test]
+fn maintenance_recompiles_the_helper_schema_in_both_directions() {
+    let store = StoreService::new(StoreConfig::in_memory()).unwrap();
+    let base = raw_quads(
+        ":p a owl:DatatypeProperty ; owl:propertyDisjointWith :q .
+        :q a owl:DatatypeProperty .
+        :a :p \"2000-01-01T00:00:00.0000000000000000001Z\"^^xsd:dateTimeStamp ;
+           :q \"2000-01-01T00:00:00.0000000000000000002Z\"^^xsd:dateTimeStamp .",
+    );
+    let extra =
+        raw_quads(":a :p \"2000-01-01T00:00:00.0000000000000000002Z\"^^xsd:dateTimeStamp .");
+    let extra = extra[0].as_ref();
+    let mut tx = store.engine().transaction();
+    for quad in &base {
+        tx.insert(quad.as_ref());
+    }
+    tx.commit().unwrap();
+    let budget = Budget::unlimited();
+    let unresolved = BTreeSet::new();
+    let binding = || Binding {
+        budget: &budget,
+        unresolved: &unresolved,
+        custom_rules: false,
+    };
+    let mut assessment = decide(&store.engine().snapshot(), binding(), &|| false).unwrap();
+    assert_eq!(assessment.verdict, Verdict::Undecided);
+    let initial_gaps = assessment.omissions.values.clone();
+    for (insert, expected) in [(true, Verdict::Inconsistent), (false, Verdict::Undecided)] {
+        let mut tx = store.engine().transaction();
+        if insert {
+            tx.insert(extra);
+        } else {
+            tx.remove(extra);
+        }
+        assert!(assessment.maintain(&tx, &|| false).unwrap().is_none());
+        let fresh = decide(&tx.pending_snapshot(), binding(), &|| false).unwrap();
+        assert_eq!(fresh.verdict, expected);
+        if insert {
+            assert!(!fresh.keys.is_empty());
+        } else {
+            assert!(fresh.keys.is_empty());
+            assert_eq!(fresh.omissions.values, initial_gaps);
+        }
+        tx.commit().unwrap();
+        assessment = fresh;
+    }
+}
+
+/// Publication keeps the source allocation charged after rebuild returns.
+#[test]
+fn maintenance_charges_the_published_sources() {
+    use std::fmt::Write as _;
+    use std::sync::Arc;
+    let runtime = Arc::new(crate::Runtime::new(64 << 20, 0));
+    let config = StoreConfig {
+        process_memory_bytes: crate::ProcessMemory::Bytes(0),
+        ..StoreConfig::in_memory()
+    };
+    let store = StoreService::with_runtime(config, Arc::clone(&runtime)).unwrap();
+    let mut data = ":A a owl:Class . ".to_owned();
+    for i in 0..256 {
+        write!(data, ":a{i} a :A . ").unwrap();
+    }
+    let mut tx = store.engine().transaction();
+    for quad in raw_quads(&data) {
+        tx.insert(quad.as_ref());
+    }
+    tx.commit().unwrap();
+    let budget = runtime.memory().unwrap();
+    let before = budget.used();
+    store
+        .rematerialise(nrese_reasoner::rulesets::Ruleset::Owl2Ql)
+        .unwrap();
+    assert!(budget.used().saturating_sub(before) >= 256 * size_of::<Statement>());
+}
+
 fn verify(
     name: &str,
     assessment: &QlAssessment,
