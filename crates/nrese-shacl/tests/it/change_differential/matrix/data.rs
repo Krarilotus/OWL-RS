@@ -20,6 +20,47 @@ pub(super) fn rows() -> impl Iterator<Item = Row> {
         .chain(inferred())
         .chain(graphs())
         .chain(equality())
+        .chain(strict_predicate_alias_targets())
+}
+
+// Strict default-graph expansion can introduce a target through a predicate alias
+// without changing any equality class. Put the stored predicate first in the class.
+fn strict_predicate_alias_targets() -> [Row; 3] {
+    [
+        (
+            "strict-alias-target-subjects",
+            "sh:targetSubjectsOf ex:pAlias",
+            "ex:pRep owl:sameAs ex:pAlias .",
+            "ex:n0 ex:pRep ex:v1 .",
+        ),
+        (
+            "strict-alias-target-objects",
+            "sh:targetObjectsOf ex:pAlias",
+            "ex:pRep owl:sameAs ex:pAlias .",
+            "ex:v1 ex:pRep ex:n0 .",
+        ),
+        (
+            "strict-alias-target-class",
+            "sh:targetClass ex:C",
+            "ex:typeRep owl:sameAs <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> .",
+            "ex:n0 ex:typeRep ex:C .",
+        ),
+    ]
+    .map(|(id, target, data, change)| {
+        let mut case = Case::new(
+            format!("ex:T {target} ; sh:property ex:Q . ex:Q sh:path ex:p0 ; sh:minCount 1 ."),
+            data,
+            Step::insert(change),
+        );
+        case.equality = true;
+        Row::new(
+            id,
+            "A strict read adds a target through an existing predicate equality class.",
+            case,
+            [],
+            [min_key("n0")],
+        )
+    })
 }
 
 // Spec: expansion of the sameAs class in each committed snapshot changes
@@ -48,7 +89,7 @@ fn equality() -> [Row; 4] {
         Row::new(
             "equality-add-pos",
             "An inferred alias makes the target read a forbidden value.",
-            make(MAX, SUPPORT, "", ALIAS, ""),
+            super::super::witnesses::load("sameas-insert-unchecked.toml").0,
             [],
             [core_key(
                 "n0",
@@ -68,7 +109,7 @@ fn equality() -> [Row; 4] {
         Row::new(
             "equality-remove-pos",
             "Removing an inferred alias takes away the target's only support.",
-            make(MIN, SUPPORT, ALIAS, "", ALIAS),
+            super::super::witnesses::load("sameas-removal-unchecked.toml").0,
             [],
             [min_key("n0")],
         ),

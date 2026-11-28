@@ -22,11 +22,13 @@ fn pipeline(gate: ShaclGate) -> MutationPipeline {
 }
 
 fn pipeline_with(config: StoreConfig) -> MutationPipeline {
+    pipeline_with_reasoning(config, ReasonerConfig::for_mode(ReasoningMode::Disabled))
+}
+
+fn pipeline_with_reasoning(config: StoreConfig, reasoner: ReasonerConfig) -> MutationPipeline {
     MutationPipeline::new(
         Arc::new(StoreService::new(config).expect("store")),
-        Arc::new(ReasonerService::new(ReasonerConfig::for_mode(
-            ReasoningMode::Disabled,
-        ))),
+        Arc::new(ReasonerService::new(reasoner)),
     )
 }
 
@@ -46,6 +48,167 @@ fn refuse(pipeline: &MutationPipeline, update_text: &str) -> Box<MutationReject>
         Err(MutationError::Rejected(reject)) => reject,
         other => panic!("expected a refusal, got {other:?}"),
     }
+}
+
+const SAME_AS: &str = "<http://www.w3.org/2002/07/owl#sameAs>";
+
+fn equality_pipeline(gate: ShaclGate, compact: bool, reasoner: ReasonerConfig) -> MutationPipeline {
+    pipeline_with_reasoning(
+        StoreConfig {
+            shacl_gate: gate,
+            equality_by_representatives: true,
+            equality_compact: compact,
+            ..StoreConfig::in_memory()
+        },
+        reasoner,
+    )
+}
+
+fn refused_with(result: &Result<(), MutationError>, focus: &str, component: &str) -> bool {
+    let Err(MutationError::Rejected(reject)) = result else {
+        return false;
+    };
+    let Some(report) = &reject.shacl else {
+        return false;
+    };
+    matches!(report.results.as_slice(), [finding]
+        if finding.focus_node.strip_prefix("http://example.com/") == Some(focus)
+            && finding.component.strip_prefix("http://www.w3.org/ns/shacl#") == Some(component))
+        && report.results_omitted == 0
+        && report.failures.is_empty()
+        && report.failures_omitted == 0
+}
+
+fn install_shape(pipeline: &MutationPipeline, shape: &str) {
+    update(
+        pipeline,
+        &format!("INSERT DATA {{ GRAPH <{DEFAULT_SHAPES_GRAPH}> {{ {shape} }} }}"),
+    )
+    .expect("install shapes on conforming data");
+}
+
+/// Spec (docs/design/shacl.md, commit gate): a write introducing a violation through
+/// equality of predicates or individuals is refused under either representation.
+#[test]
+fn enforce_rejects_violations_introduced_by_equality() {
+    let mut unexpected = Vec::new();
+    for compact in [false, true] {
+        for (data, left, right) in [
+            ("ex:a ex:q ex:b", "ex:q", "ex:p"),
+            ("ex:a2 ex:p ex:v", "ex:a", "ex:a2"),
+        ] {
+            let pipeline = equality_pipeline(
+                ShaclGate::Enforce(GateSeverity::Violation),
+                compact,
+                ReasonerConfig::for_mode(ReasoningMode::Owl2Rl),
+            );
+            update(&pipeline, &format!("INSERT DATA {{ {data} }}")).expect("store data");
+            install_shape(
+                &pipeline,
+                "ex:S sh:targetNode ex:a ; sh:property [ sh:path ex:p ; sh:maxCount 0 ] .",
+            );
+            let equality = format!("{left} {SAME_AS} {right}");
+            let result = update(&pipeline, &format!("INSERT DATA {{ {equality} }}"));
+            if !refused_with(&result, "a", "MaxCountConstraintComponent") {
+                unexpected.push(format!("compact={compact}, {equality}: {result:?}"));
+            }
+        }
+    }
+    assert!(
+        unexpected.is_empty(),
+        "expected SHACL refusals: {unexpected:#?}"
+    );
+}
+
+/// Spec (docs/design/shacl.md, commit gate): an ordinary write introducing a violation
+/// at an equal identity is refused, in either direction of the equality.
+#[test]
+fn enforce_rejects_a_violation_a_write_brings_to_an_alias() {
+    let mut unexpected = Vec::new();
+    for (written, target) in [("ex:a", "b"), ("ex:b", "a")] {
+        let pipeline = equality_pipeline(
+            ShaclGate::Enforce(GateSeverity::Violation),
+            true,
+            ReasonerConfig::for_mode(ReasoningMode::Owl2Rl),
+        );
+        update(&pipeline, &format!("INSERT DATA {{ ex:a {SAME_AS} ex:b }}"))
+            .expect("store the equality");
+        install_shape(
+            &pipeline,
+            &format!("ex:S sh:targetNode ex:{target} ; sh:not [ sh:class ex:C ] ."),
+        );
+        let result = update(&pipeline, &format!("INSERT DATA {{ {written} a ex:C }}"));
+        if !refused_with(&result, target, "NotConstraintComponent") {
+            unexpected.push(format!("{written} a ex:C, target {target}: {result:?}"));
+        }
+    }
+    assert!(
+        unexpected.is_empty(),
+        "expected SHACL refusals: {unexpected:#?}"
+    );
+}
+
+// The write adds or removes the last premise joining m1 and m2.
+const EQUALITY_SUPPORTS: [(&str, &str, &str); 2] = [
+    (
+        "ex:mother a owl:FunctionalProperty . ex:a ex:mother ex:m1 .",
+        "ex:a ex:mother ex:m2 .",
+        "ex:a ex:mother ex:m1 .",
+    ),
+    (
+        "ex:C owl:hasKey ( ex:id ) . ex:m1 a ex:C ; ex:id ex:key . ex:m2 a ex:C .",
+        "ex:m2 ex:id ex:key .",
+        "ex:m1 ex:id ex:key .",
+    ),
+];
+
+/// Spec (docs/design/shacl.md, commit gate): a merge inferred by a functional property
+/// or a key can introduce a maxCount result on the identity that gains a value.
+#[test]
+fn enforce_rejects_a_violation_introduced_by_inferred_equality() {
+    assert_equality_supports(false, "sh:maxCount 0", "MaxCountConstraintComponent");
+}
+
+/// Spec (docs/design/shacl.md, commit gate): removing the last functional or key
+/// support for equality can introduce a minCount result on the identity that loses a value.
+#[test]
+fn enforce_rejects_a_violation_introduced_by_splitting_inferred_equality() {
+    assert_equality_supports(true, "sh:minCount 1", "MinCountConstraintComponent");
+}
+
+fn assert_equality_supports(split: bool, constraint: &str, component: &str) {
+    const OWL: &str = "PREFIX owl: <http://www.w3.org/2002/07/owl#>";
+    let mut unexpected = Vec::new();
+    for (data, join, unjoin) in EQUALITY_SUPPORTS {
+        let pipeline = equality_pipeline(
+            ShaclGate::Enforce(GateSeverity::Violation),
+            true,
+            ReasonerConfig::for_mode(ReasoningMode::Owl2Rl),
+        );
+        let extra = if split { join } else { "" };
+        update(
+            &pipeline,
+            &format!("{OWL} INSERT DATA {{ {data} ex:m1 ex:p ex:v . {extra} }}"),
+        )
+        .expect("store data and equality support");
+        install_shape(
+            &pipeline,
+            &format!("ex:S sh:targetNode ex:m2 ; sh:path ex:p ; {constraint} ."),
+        );
+        let write = if split {
+            format!("DELETE DATA {{ {unjoin} }}")
+        } else {
+            format!("INSERT DATA {{ {join} }}")
+        };
+        let result = update(&pipeline, &write);
+        if !refused_with(&result, "m2", component) {
+            unexpected.push(format!("{write}: {result:?}"));
+        }
+    }
+    assert!(
+        unexpected.is_empty(),
+        "expected SHACL refusals: {unexpected:#?}"
+    );
 }
 
 /// Spec (docs/ops/http-api.md, docs/design/shacl.md): the refusal counts only results at
@@ -441,17 +604,24 @@ fn refuse_with_message(message: &str) -> Box<MutationReject> {
 
 /// Loads `ntriples` into the shapes graph without passing the gate (a bulk load doesn't).
 fn load_shapes(pipeline: &MutationPipeline, ntriples: &str) {
+    load_ntriples(
+        pipeline.store(),
+        GraphTarget::NamedGraph(DEFAULT_SHAPES_GRAPH.to_owned()),
+        ntriples,
+    );
+}
+
+fn load_ntriples(store: &StoreService, graph: GraphTarget, ntriples: &str) {
     let mut file = tempfile::Builder::new()
         .suffix(".nt")
         .tempfile()
         .expect("file");
     writeln!(file, "{ntriples}").expect("write");
-    pipeline
-        .store()
+    store
         .bulk_load(&BulkLoadRequest {
             files: vec![file.path().to_path_buf()],
             replace: false,
-            graph: GraphTarget::NamedGraph(DEFAULT_SHAPES_GRAPH.to_owned()),
+            graph,
             invalid: Some(nrese_store::InvalidStatements::Strict),
         })
         .expect("load");
@@ -546,4 +716,134 @@ fn a_cancelled_validation_request_stops() {
         ),
         "{outcome:?}"
     );
+}
+
+mod first_same_as {
+    use super::*;
+    use crate::equality_rule_names_tests::EQUALITY_N3;
+    use nrese_rdf::NamedNodeRef;
+    use nrese_reasoner::UserRules;
+    use nrese_store::RejectKind;
+
+    const SAME_AS: NamedNodeRef<'static> =
+        NamedNodeRef::new_unchecked("http://www.w3.org/2002/07/owl#sameAs");
+
+    fn first_equality_refusal(mode: ReasoningMode, data: &str, target: &str, link: &str) {
+        let mut reasoner = ReasonerConfig::for_mode(mode);
+        if mode == ReasoningMode::Custom {
+            let rules =
+                Arc::new(UserRules::n3("equality.n3", EQUALITY_N3).expect("equality rules"));
+            reasoner = reasoner.with_rules(Some(rules)).expect("custom rules");
+        }
+        let create = |shacl_gate| {
+            let store = Arc::new(
+                StoreService::new(StoreConfig {
+                    equality_by_representatives: true,
+                    equality_compact: true,
+                    shacl_gate,
+                    ..StoreConfig::in_memory()
+                })
+                .expect("store"),
+            );
+            load_ntriples(&store, GraphTarget::DefaultGraph, data);
+            load_ntriples(
+                &store,
+                GraphTarget::NamedGraph(DEFAULT_SHAPES_GRAPH.to_owned()),
+                &format!(
+                    "<http://example.com/S> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <http://www.w3.org/ns/shacl#NodeShape> .\n\
+                     <http://example.com/S> <http://www.w3.org/ns/shacl#targetNode> <http://example.com/{target}> .\n\
+                     <http://example.com/S> <http://www.w3.org/ns/shacl#property> _:noP .\n\
+                     _:noP <http://www.w3.org/ns/shacl#path> <http://example.com/p> .\n\
+                     _:noP <http://www.w3.org/ns/shacl#maxCount> \"0\"^^<http://www.w3.org/2001/XMLSchema#integer> ."
+                ),
+            );
+            // Leave materialisation to the first reasoned write after the bulk load.
+            let pipeline =
+                MutationPipeline::new(store, Arc::new(ReasonerService::new(reasoner.clone())));
+            let before = pipeline.store().read_snapshot(None).expect("base snapshot");
+            assert_eq!(before.lookup(SAME_AS.into()), None, "base dictionary");
+            assert_eq!(before.identity().equality, None, "base equality reading");
+            pipeline
+        };
+        let full = |pipeline: &MutationPipeline| {
+            pipeline
+                .store()
+                .validate_shacl(
+                    &ReadScope::All,
+                    &ShaclValidationRequest::default(),
+                    &CancellationToken::new(),
+                )
+                .expect("full validation")
+        };
+        let write =
+            format!("PREFIX owl: <http://www.w3.org/2002/07/owl#> INSERT DATA {{ {link} }}");
+        let reference = create(ShaclGate::Off);
+        let before = full(&reference);
+        assert!(before.applicable && before.report.conforms(), "{before:?}");
+        update(&reference, &write).expect("gate-off write publishes");
+        let after = reference
+            .store()
+            .read_snapshot(None)
+            .expect("published snapshot");
+        let same_as = after.lookup(SAME_AS.into()).expect("published owl:sameAs");
+        // Compact equality is stored only under a built-in ruleset: custom-only rules keep the
+        // replicated reading, so the published reading stays unset there.
+        let reading = (mode != ReasoningMode::Custom).then_some(same_as);
+        assert_eq!(after.identity().equality, reading);
+        let expected = full(&reference);
+        assert!(
+            expected.applicable && expected.report.failures.is_empty(),
+            "{expected:?}"
+        );
+        assert!(!expected.report.conforms(), "{expected:?}");
+
+        let enforced = create(ShaclGate::Enforce(GateSeverity::Violation));
+        eprintln!(
+            "{mode:?}: {data}; {write}; equality reading None -> {reading:?} on the gate-off twin; full validation rejects"
+        );
+        let outcome = update(&enforced, &write);
+        assert!(
+            matches!(&outcome, Err(MutationError::Rejected(reject)) if reject.kind == RejectKind::ShapesViolated),
+            "the gate should refuse the new violation found by full validation: {outcome:?}"
+        );
+    }
+
+    // Run the cases independently so a panic in one mode leaves the other verdicts visible.
+    macro_rules! compact_mode {
+        ($module:ident, $mode:ident) => {
+            mod $module {
+                use super::*;
+
+                /// Spec (docs/design/shacl.md, commit gate): the first equality between
+                /// properties is refused if the target gains a forbidden value.
+                #[test]
+                fn refuses_first_equality_between_properties_with_a_forbidden_value() {
+                    first_equality_refusal(
+                        ReasoningMode::$mode,
+                        "<http://example.com/a> <http://example.com/q> <http://example.com/b> .",
+                        "a",
+                        "ex:q owl:sameAs ex:p .",
+                    );
+                }
+
+                /// Spec (docs/design/shacl.md, commit gate): the first equality between
+                /// individuals is refused if the target gains a forbidden value.
+                #[test]
+                fn refuses_first_equality_between_individuals_with_a_forbidden_value() {
+                    first_equality_refusal(
+                        ReasoningMode::$mode,
+                        "<http://example.com/y> <http://example.com/p> <http://example.com/z> .",
+                        "x",
+                        "ex:x owl:sameAs ex:y .",
+                    );
+                }
+            }
+        };
+    }
+
+    compact_mode!(owl2_rl, Owl2Rl);
+    compact_mode!(rdfs_plus, RdfsPlus);
+    compact_mode!(owl_horst, OwlHorst);
+    compact_mode!(owl2_dl, Owl2Dl);
+    compact_mode!(custom_equality_rules, Custom);
 }

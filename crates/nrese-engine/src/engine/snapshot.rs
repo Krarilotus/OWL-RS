@@ -923,6 +923,30 @@ impl Snapshot {
         Some(self.version.equality.classes(&self.version, same_as))
     }
 
+    /// Whether both snapshots read without equality, or share their reading, answer
+    /// mode and version equality cell.
+    pub fn shares_equality(&self, other: &Self) -> bool {
+        self.equality == other.equality
+            && (self.equality.is_none()
+                || self.canonical == other.canonical
+                    && Arc::ptr_eq(&self.version.equality, &other.version.equality))
+    }
+
+    /// [`Self::equality_classes`], counting a cold build on the reader's visitor.
+    pub fn equality_classes_visiting(
+        &self,
+        visit: crate::Visitor<'_>,
+    ) -> Result<Option<Arc<EqualityClasses>>, crate::Stopped> {
+        let Some(same_as) = self.equality else {
+            return Ok(None);
+        };
+        self.version
+            .equality
+            .classes_with(&self.version, same_as, visit)
+            .map(Some)
+            .ok_or(crate::Stopped)
+    }
+
     /// `pattern` as a read in `model` takes it: under canonical reads, in a model with
     /// inferred statements, its constants (the graph's name included) by their
     /// representatives, in every graph, as those reads give representatives from every

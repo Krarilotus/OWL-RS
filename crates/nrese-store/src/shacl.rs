@@ -6,6 +6,7 @@
 //!
 //! [`StoreConfig::shapes_graph`]: crate::StoreConfig::shapes_graph
 
+use std::borrow::Borrow;
 use std::cmp::Ordering;
 use std::fmt::{self, Write as _};
 use std::sync::{Arc, Mutex};
@@ -15,8 +16,9 @@ use nrese_exec::stop::StopSource;
 use nrese_exec::{Budget, BudgetExceeded, ChargedVec, Envelope, Reservation};
 use nrese_rdf::{GraphName, NamedNode, NamedNodeRef, Term};
 use nrese_shacl::{
-    PropertyPath, Selection, ShapeError, Shapes, ValidationReport, ValidationResult, compile,
-    compile_until, validate, validate_changes, validate_shapes_change,
+    PropertyPath, Selection, ShapeError, Shapes, SparqlFreeShapes, StoredRead, ValidationReport,
+    ValidationResult, ValidationView, compile, compile_change_shapes_until, compile_until,
+    validate, validate_changes, validate_shapes_change,
 };
 use nrese_sparql::{CancellationToken, QueryEvaluationError, ReadView, Resources};
 
@@ -348,14 +350,14 @@ pub(crate) fn introduced(
             .take_while(|_| resources.check().is_ok())
             .collect()
     };
-    let after = tx.pending_snapshot();
+    let after = tx.pending_snapshot_for_validation();
     let report = introduced_in(
         tx,
         tx.base(),
         &after,
         (shapes_id, Some(ticket)),
         changed,
-        |_| true,
+        Some,
         resources,
     )?;
     Ok(report.map(|report| (report, after)))
@@ -363,13 +365,13 @@ pub(crate) fn introduced(
 
 /// [`introduced`] over the views `before` and `after` of the commit in `tx`, with the
 /// `changed` quads of the views; `None` also for shapes `validated` refuses.
-fn introduced_in<A: ReadView + Sync, B: ReadView + Sync>(
+fn introduced_in<V: ValidationView>(
     tx: &Transaction<'_>,
-    before: &A,
-    after: &B,
+    before: &V,
+    after: &V,
     shapes: (TermId, Option<&MutationTicket>),
     changed: impl FnOnce() -> Vec<EncodedQuad>,
-    validated: impl Fn(&Shapes) -> bool,
+    validated: impl Fn(Shapes) -> Option<V::Compiled>,
     resources: &Resources,
 ) -> StoreResult<Option<ValidationReport>> {
     let (shapes_id, ticket) = shapes;
@@ -386,17 +388,22 @@ fn introduced_in<A: ReadView + Sync, B: ReadView + Sync>(
         .take_while(|_| resources.check().is_ok())
         .any(|quad| quad.graph == shapes_id);
     resources.check()?;
+    let compiled = |view: &V| {
+        compile_change_shapes_until(view, shapes_selection, cancellation)
+            .ok_or(QueryEvaluationError::Cancelled)
+            .map(|result| result.map(&validated))
+    };
     if shapes_changed {
-        let shapes_after = compile_until(after, shapes_selection, cancellation)
-            .ok_or(QueryEvaluationError::Cancelled)?
-            .map_err(compile_error)?;
+        let shapes_after = compiled(after)?.map_err(compile_error)?;
         // Shapes that didn't compile before had no results.
-        let shapes_before = compile_until(before, shapes_selection, cancellation)
-            .ok_or(QueryEvaluationError::Cancelled)?
-            .ok();
-        if !validated(&shapes_after) || shapes_before.as_ref().is_some_and(|s| !validated(s)) {
+        let shapes_before = compiled(before)?.ok();
+        let Some(shapes_after) = shapes_after else {
+            return Ok(None);
+        };
+        if matches!(shapes_before, Some(None)) {
             return Ok(None);
         }
+        let shapes_before = shapes_before.flatten();
         let report = validate_shapes_change(
             before,
             shapes_before.as_ref(),
@@ -407,11 +414,11 @@ fn introduced_in<A: ReadView + Sync, B: ReadView + Sync>(
         )?;
         return Ok(Some(report));
     }
-    let shapes = compile_until(before, shapes_selection, cancellation)
-        .ok_or(QueryEvaluationError::Cancelled)?
-        .map_err(compile_error)?;
+    let Some(shapes) = compiled(before)?.map_err(compile_error)? else {
+        return Ok(None);
+    };
     // A shapes graph with only `sh:entailment` still makes every validation fail.
-    if shapes.is_vacuous() || !validated(&shapes) {
+    if shapes.borrow().is_vacuous() {
         return Ok(None);
     }
     let changed = changed();
@@ -684,7 +691,7 @@ pub(crate) fn reported(mut report: ValidationReport) -> String {
 
 /// The SHACL reason a restricted committer's view shows: the results the commit introduces
 /// in the statements asserted in graphs it may read, against the shapes of the shapes
-/// graph, if it may read that ([`crate::mutation::evidence::Readable`]). `None` if there
+/// graph, if it may read that. `None` if there
 /// are none, that isn't known within `resources`, or the shapes use SHACL-SPARQL, whose
 /// queries the view can't confine (D16-065).
 pub(crate) fn view_reason(
@@ -697,10 +704,10 @@ pub(crate) fn view_reason(
 ) -> Option<Draft> {
     let tx = view.tx();
     let shapes_id = tx.lookup(graph_iri(shapes_graph).ok()?.as_ref().into())?;
+    let access = view.access()?;
     if !view.graph(shapes_id) {
         return None;
     }
-    let before = view.readable(tx.base(), resources)?;
     let changed = || {
         tx.inserted()
             .chain(tx.deleted())
@@ -708,7 +715,6 @@ pub(crate) fn view_reason(
             .filter(|quad| view.graph(quad.graph))
             .collect()
     };
-    let core = |shapes: &Shapes| !shapes.uses_sparql();
     // Reuse the SHACL gate's indexed snapshot. After an earlier refusal, build one
     // for the whole evidence pass so each pattern read can use its indexes.
     let built;
@@ -721,14 +727,16 @@ pub(crate) fn view_reason(
         }
     };
     resources.check().ok()?;
-    let after = view.readable(pending, resources)?;
+    let allows_before = |graph| access.allows_id(tx.base(), graph);
+    let allows_after = |graph| access.allows_id(pending, graph);
+    let stopped = || resources.check().is_err();
     let report = introduced_in(
         tx,
-        &before,
-        &after,
+        &StoredRead::new(tx.base(), &allows_before, &stopped),
+        &StoredRead::new(pending, &allows_after, &stopped),
         (shapes_id, None),
         changed,
-        core,
+        SparqlFreeShapes::new,
         resources,
     )
     .ok()??;

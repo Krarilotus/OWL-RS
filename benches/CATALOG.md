@@ -231,6 +231,25 @@ Later goals, from QLever's other strengths (catalogue rows only; no work now):
 |---|---|---|---|---|---|
 | ERA-SHACL | none stated in the repository (ERA's data terms); internal use only: ask the authors before publishing | 55 M statements: 8 GB N-Triples (est.), NRESE store 3 GB | 1.5 | minutes per engine for NRESE and RDF4J; pySHACL hours (reported scale) | NRESE, Jena, RDF4J, TopBraid SHACL, pySHACL |
 
+#### The gate's change validation
+
+[shacl-gate-cost](shacl-gate-cost/run.sh) times the enforcing mutation pipeline and its
+call into SHACL on OWL 2 RL with compact equality. Every case uses 100,000 conforming
+subjects and a `sh:targetSubjectsOf` shape with `sh:minCount 1`. After a warm-up it
+checks 20 unrelated inserts and 20 name inserts at the reference subject for admission
+and no new findings. Full SHACL validation checks the fixture before and after the writes.
+
+| Case | Purpose | Generated asserted data, excluding shapes | Memory | Time per tree |
+|---|---|---|---|---|
+| No equality class | Establish the cost floor of each write without an equality class | 200,000 statements | 92–157 MiB peak RSS | setup 0.1 s; a write 2.2–2.6 ms, the gate 2.0–2.2 ms |
+| 50,000 identities | Compare unrelated writes and writes into a class below the affected-focus bound | 249,999 statements | 112–183 MiB peak RSS | setup 0.2 s; an unrelated write 10.7–13.3 ms, the gate 6.4–8.8 ms; one name insert at the reference subject took about 11 min (the gate 24 ms) |
+| 150,000 identities | Measure writes into a class above the affected-focus bound | 349,999 statements | 167–229 MiB peak RSS | setup 0.2–0.5 s; an unrelated write 19.4–22.3 ms, the gate 6.2–7.9 ms |
+
+Measured on a Linux measure host (Sat 28 Nov 2026), in memory and on disk. Each build takes
+141–164 s, and a run of every case's unrelated writes on two trees, three processes per case,
+fits in about 10 min. Because the name insert takes minutes, the `controls` and `disk` cases
+time unrelated writes only; `disk` runs them on an on-disk store with the union default graph.
+
 ### 3.8 GeoSPARQL
 
 | Benchmark | Measures; who publishes | Check | Shows about NRESE | Mark | Now |
