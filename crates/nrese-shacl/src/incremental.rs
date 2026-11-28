@@ -19,12 +19,14 @@
 //! changed statement is an `rdfs:subClassOf` (class membership of every node may move).
 //! So is a shape whose affected nodes pass [`MAX_AFFECTED`]. When an active target can
 //! reach a cycle through active shapes, the difference is taken over both full reports.
+//! Changes to equality expansion also compare both full reports. Otherwise the walk
+//! reads changed statements through their existing equality classes.
 
 use std::cmp::Ordering;
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
-use nrese_engine::{EncodedQuad, GraphSelector, TermId};
+use nrese_engine::{EncodedQuad, EqualityClasses, GraphSelector, TermId};
 use nrese_exec::{Budget, ChargedMap, ChargedVec, Reservation};
 use nrese_rdf::Term;
 use nrese_sparql::{QueryEvaluationError, ReadView, Resources};
@@ -53,7 +55,8 @@ const RDFS_SUB_CLASS_OF: &str = "http://www.w3.org/2000/01/rdf-schema#subClassOf
 
 /// The results that `changed` (the statements inserted and deleted, asserted and inferred)
 /// introduce in `data`: results among the affected focus nodes in `after` that no
-/// targeted validation in `before` produced. Both views must share one dictionary (a
+/// targeted validation in `before` produced. A change in equality expansion compares
+/// both full reports. Both views must share one dictionary (a
 /// transaction and its base snapshot do), and `shapes` must be compiled from it.
 ///
 /// Both validations run on `resources` and stop as [`crate::validate`] does: a stop in
@@ -89,28 +92,35 @@ fn validate_changes_within<A: ReadView + Sync, B: ReadView + Sync>(
     route_limit: usize,
 ) -> Result<ValidationReport, QueryEvaluationError> {
     resources.check()?;
+    if equality_changes(before, after) {
+        return validate_data_full(before, after, shapes, data, resources, true);
+    }
+    let snapshot = before.snapshot().and(after.snapshot());
+    let classes = match snapshot.filter(|_| !changed.is_empty()) {
+        Some(snapshot) => snapshot
+            .equality_classes_visiting(&|_| resources.check().is_ok())
+            .map_err(|_| QueryEvaluationError::Cancelled)?
+            .filter(|classes| !classes.is_empty()),
+        None => None,
+    };
+    let classes = classes.as_deref();
+    let default_copies = snapshot.is_some_and(|snapshot| !snapshot.reads_canonically())
+        && in_selection(data, TermId::DEFAULT_GRAPH);
     let mut selected = Vec::new();
     for chunk in changed.chunks(CHECK_EVERY) {
         resources.check()?;
-        selected.extend(
-            chunk
-                .iter()
-                .copied()
-                .filter(|quad| in_selection(data, quad.graph)),
-        );
+        selected.extend(chunk.iter().copied().filter(|quad| {
+            in_selection(data, quad.graph)
+                || classes.is_some_and(|classes| {
+                    selected_through_equality(data, *quad, classes, default_copies)
+                })
+        }));
     }
     let changed = selected;
     if shapes.has_cycles && !changed.is_empty() {
         // A cycle can carry a change arbitrarily far. A finding can also be reached from
         // several targets, so a finding reached by a new route may already be in the report.
-        let (mut results, failures, held) =
-            validate_full_difference(before, Some(shapes), after, shapes, data, resources)?;
-        // Change reports are sets in raw result order.
-        results.sort_unstable();
-        results.dedup();
-        let report = decode(after, shapes, results, failures, resources);
-        drop(held);
-        return report;
+        return validate_data_full(before, after, shapes, data, resources, false);
     }
     let graph_before =
         GraphView::new(before, data).with_cancellation(resources.cancellation.as_ref());
@@ -119,9 +129,14 @@ fn validate_changes_within<A: ReadView + Sync, B: ReadView + Sync>(
     let sub_class_of = graph_after.iri(RDFS_SUB_CLASS_OF);
     let mut classes_moved = false;
     if let Some(predicate) = sub_class_of {
+        let class = classes.and_then(|classes| classes.class_of(predicate));
         for chunk in changed.chunks(CHECK_EVERY) {
             resources.check()?;
-            if chunk.iter().any(|q| q.predicate == predicate) {
+            if chunk.iter().any(|q| {
+                q.predicate == predicate
+                    || class
+                        .is_some_and(|members| members.binary_search(&q.predicate.raw()).is_ok())
+            }) {
                 classes_moved = true;
                 break;
             }
@@ -153,7 +168,25 @@ fn validate_changes_within<A: ReadView + Sync, B: ReadView + Sync>(
             let affected = if classes_moved {
                 None
             } else {
-                let seeds = seeds(shapes, shape, &changed, rdf_type, resources, &walk_budget)?;
+                let seeds = seeds(
+                    shapes,
+                    shape,
+                    &changed,
+                    rdf_type,
+                    classes,
+                    resources,
+                    &walk_budget,
+                )?;
+                if classes.is_some() && seeds.len() > MAX_AFFECTED {
+                    drop((
+                        seeds,
+                        before_routes,
+                        introduced,
+                        validator_before,
+                        validator_after,
+                    ));
+                    return validate_data_full(before, after, shapes, data, resources, true);
+                }
                 affected(
                     shapes,
                     shape,
@@ -253,6 +286,42 @@ fn validate_changes_within<A: ReadView + Sync, B: ReadView + Sync>(
     // The raw results are freed as they are decoded, then their charges returned.
     let report = decode(after, shapes, raw, failures, resources);
     drop((held_after, held_before));
+    report
+}
+
+fn equality_changes(before: &impl ReadView, after: &impl ReadView) -> bool {
+    let (Some(before), Some(after)) = (before.snapshot(), after.snapshot()) else {
+        return false;
+    };
+    (before.identity().equality.is_some() || after.identity().equality.is_some())
+        && !before.shares_equality(after)
+}
+
+fn validate_data_full<A: ReadView + Sync, B: ReadView + Sync>(
+    before: &A,
+    after: &B,
+    shapes: &Shapes,
+    data: Selection,
+    resources: &Resources,
+    by_finding: bool,
+) -> Result<ValidationReport, QueryEvaluationError> {
+    let (mut results, failures, held) =
+        validate_full_difference(before, Some(shapes), after, shapes, data, resources)?;
+    if by_finding {
+        let order = |a: &RawResult, b: &RawResult| {
+            Key { result: a, shapes }.order(&Key { result: b, shapes })
+        };
+        results.sort_unstable_by(order);
+        results.dedup_by(|a, b| order(a, b).is_eq());
+    }
+    // Change reports are sets in raw result order.
+    results.sort_unstable();
+    if !by_finding {
+        results.dedup();
+    }
+    resources.check()?;
+    let report = decode(after, shapes, results, failures, resources);
+    drop(held);
     report
 }
 
@@ -436,6 +505,32 @@ fn in_selection(data: Selection, graph: TermId) -> bool {
     selected && !data.excluded.contains(&Some(graph))
 }
 
+fn selected_through_equality(
+    data: Selection,
+    quad: EncodedQuad,
+    classes: &EqualityClasses,
+    default_copies: bool,
+) -> bool {
+    let graph_selected = classes
+        .class_of(quad.graph)
+        .is_some_and(|class| match data.graphs {
+            GraphSelector::Exact(id) => {
+                in_selection(data, id) && class.binary_search(&id.raw()).is_ok()
+            }
+            _ => class
+                .iter()
+                .any(|&id| in_selection(data, TermId::from_raw(id))),
+        });
+    // Inferred rows are in the default graph. A named assertion can hide an expanded
+    // default copy on insertion or show it again on deletion.
+    graph_selected
+        || default_copies
+            && !quad.graph.is_default_graph()
+            && [quad.subject, quad.predicate, quad.object]
+                .into_iter()
+                .any(|term| classes.class_of(term).is_some())
+}
+
 /// The nodes of the changed statements that can matter to `shape`: subjects and objects
 /// of statements whose predicate the shape (with its nested shapes) reads, or that decide
 /// its targets. `None` for any predicate.
@@ -444,6 +539,7 @@ fn seeds<'a>(
     shape: ShapeRef,
     changed: &[EncodedQuad],
     rdf_type: Option<TermId>,
+    classes: Option<&EqualityClasses>,
     resources: &Resources,
     budget: &'a Budget,
 ) -> Result<Reached<'a>, QueryEvaluationError> {
@@ -459,9 +555,33 @@ fn seeds<'a>(
             budget,
             chunk
                 .iter()
-                .filter(|quad| !bounded || read.contains(&quad.predicate))
+                .filter(|quad| {
+                    !bounded
+                        || read.contains(&quad.predicate)
+                        || classes
+                            .and_then(|classes| classes.class_of(quad.predicate))
+                            .is_some_and(|class| {
+                                read.iter().any(|id| class.binary_search(&id.raw()).is_ok())
+                            })
+                })
                 .flat_map(|quad| [quad.subject, quad.object]),
         )?;
+        if let Some(classes) = classes {
+            for &term in batch.as_slice() {
+                // An earlier seed from this class already put all its members in the set.
+                if !nodes.contains(&term)
+                    && let Some(class) = classes.class_of(term)
+                {
+                    for members in class.chunks(CHECK_EVERY) {
+                        resources.check()?;
+                        nodes.union_sorted_terms(members.iter().copied().map(TermId::from_raw))?;
+                        if nodes.len() > MAX_AFFECTED {
+                            return Ok(nodes);
+                        }
+                    }
+                }
+            }
+        }
         nodes.union(batch)?;
         // Every seed is itself affected, so this shape will be validated whole.
         if nodes.len() > MAX_AFFECTED {

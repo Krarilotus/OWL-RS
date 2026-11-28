@@ -333,6 +333,7 @@ pub(crate) fn introduced(
     resources: &Resources,
     ticket: &MutationTicket,
 ) -> StoreResult<Option<(ValidationReport, Snapshot)>> {
+    debug_assert_eq!(tx.reading(), tx.base().identity().equality);
     let iri = graph_iri(shapes_graph)?;
     let Some(shapes_id) = tx.lookup(iri.as_ref().into()) else {
         return Ok(None);

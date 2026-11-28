@@ -97,9 +97,10 @@ Validate RDF data against SHACL shapes, natively and fast enough to run on every
   validating its own readable assertions against the shapes it may read. If the shapes
   graph is unreadable or the shapes use SHACL-SPARQL, this validation supplies no refusal
   details to the restricted committer. See [HTTP problems](../ops/http-api.md#status-codes).
-- **Incremental:** a commit can only change the results of focus nodes it touches. From the inserted and deleted statements (asserted and inferred), the gate computes the affected focus nodes per shape:
-  - subjects and objects of changed statements, carried backwards along each shape's paths to the focus nodes that reach them;
-  - nodes whose target membership changed (a type added or removed).
+- **Incremental:** the gate finds results introduced by inserted and deleted statements, both asserted and inferred.
+  - When the snapshots differ in equality expansion, the gate compares full validation of both views.
+  - With shared expansion, the walk starts from the subject and object classes of changed statements and follows each shape's paths backwards. It tests predicates and graph selection by class, including type and subclass predicates. Under strict answers, a named-graph assertion involving a class can also change the visibility of a default-graph copy.
+  - When equality class seeds pass the affected-node limit, the gate compares both full reports.
 
   It compares results at those foci before and after the change. A result may also have
   been reported at its source shape and focus through another target in the state before.

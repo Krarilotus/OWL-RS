@@ -74,10 +74,21 @@ impl<'a> Reached<'a> {
         if self.is_empty() {
             return self.0.extend_from_slice(other);
         }
+        self.union_sorted_terms(other.iter().copied())
+    }
+
+    /// Merge an already sorted and unique batch without collecting it first.
+    pub(super) fn union_sorted_terms(
+        &mut self,
+        other: impl DoubleEndedIterator<Item = TermId> + ExactSizeIterator + Clone,
+    ) -> Result<(), BudgetExceeded> {
+        if self.is_empty() {
+            return self.0.extend_bounded(other.len(), other);
+        }
         // Count new nodes first so an overlapping set is only charged for actual growth.
-        let mut left = self.0.iter().peekable();
+        let mut left = self.0.iter().copied().peekable();
         let added = other
-            .iter()
+            .clone()
             .filter(|&node| {
                 while left.next_if(|&earlier| earlier < node).is_some() {}
                 left.peek() != Some(&node)
@@ -93,8 +104,9 @@ impl<'a> Reached<'a> {
         let mut end = left + added;
         // Exactly the new nodes: a doubling would hold, and charge, up to twice the set.
         self.0.reserve_exact(added)?;
-        self.0.resize(end, other[0])?;
-        for &node in other.iter().rev() {
+        self.0
+            .resize(end, other.clone().next().expect("the batch has new nodes"))?;
+        for node in other.rev() {
             while left > 0 && self.0[left - 1] > node {
                 left -= 1;
                 end -= 1;

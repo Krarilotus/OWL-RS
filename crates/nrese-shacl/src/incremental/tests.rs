@@ -5,6 +5,7 @@ use nrese_rdf::{GraphName, NamedNode, Quad};
 use nrese_rdf_io::{RdfFormat, RdfParser};
 use nrese_sparql::{ReadView, Resources};
 
+use super::equality_changes;
 use crate::model::Shapes;
 use crate::validate::Validator;
 use crate::{Selection, ValidationReport, compile};
@@ -24,12 +25,6 @@ fn snapshot(turtle: &str) -> Snapshot {
 }
 
 const SAME_AS: &str = "http://www.w3.org/2002/07/owl#sameAs";
-
-// The base gate uses the incremental walk regardless of equality. The production
-// predicate replaces this baseline in the tests once the gate has it.
-fn equality_changes(_: &Snapshot, _: &Snapshot) -> bool {
-    false
-}
 
 fn equality_write(reading: bool, inferred: bool) -> (Snapshot, Snapshot) {
     let engine = Engine::new(EngineConfig::default()).unwrap();
@@ -128,6 +123,7 @@ fn seeds_count_distinct_class_members_against_the_affected_limit() {
     tx.commit().unwrap();
     let mut tx = engine.transaction();
     let shapes = compile(tx.base(), DEFAULT).unwrap();
+    let classes = tx.base().equality_classes();
     let shape = shapes.targeted().next().unwrap();
     let resources = Resources::default();
     let budget = resources.memory.part();
@@ -138,7 +134,16 @@ fn seeds_count_distinct_class_members_against_the_affected_limit() {
     ] {
         tx.insert(Quad::new(subject, predicate.clone(), object, GraphName::DefaultGraph).as_ref());
         let changed: Vec<_> = tx.inserted().collect();
-        let seeds = super::seeds(&shapes, shape, &changed, None, &resources, &budget).unwrap();
+        let seeds = super::seeds(
+            &shapes,
+            shape,
+            &changed,
+            None,
+            classes.as_deref(),
+            &resources,
+            &budget,
+        )
+        .unwrap();
         assert_eq!(seeds.len(), expected);
     }
 }
