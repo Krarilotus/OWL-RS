@@ -34,12 +34,12 @@ pub(super) enum Outcome {
 }
 
 pub(super) struct Trip<'v> {
-    token: Option<&'v CancellationToken>,
+    token: &'v CancellationToken,
     tripped: AtomicBool,
 }
 
 impl<'v> Trip<'v> {
-    pub(super) fn new(token: Option<&'v CancellationToken>) -> Self {
+    pub(super) fn new(token: &'v CancellationToken) -> Self {
         Self {
             token,
             tripped: AtomicBool::new(false),
@@ -51,11 +51,8 @@ impl<'v> Trip<'v> {
     }
 
     pub(super) fn stop(&self) -> bool {
-        let Some(token) = self.token else {
-            return false;
-        };
         self.tripped.store(true, Ordering::Relaxed);
-        token.cancel();
+        self.token.cancel();
         true
     }
 }

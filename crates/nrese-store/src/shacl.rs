@@ -17,8 +17,8 @@ use nrese_exec::{Budget, BudgetExceeded, ChargedVec, Envelope, Reservation};
 use nrese_rdf::{GraphName, NamedNode, NamedNodeRef, Term};
 use nrese_shacl::{
     PropertyPath, Selection, ShapeError, Shapes, SparqlFreeShapes, StoredRead, ValidationReport,
-    ValidationResult, ValidationView, compile, compile_until, validate, validate_changes,
-    validate_shapes_change,
+    ValidationResult, ValidationView, compile, compile_change_shapes_until, compile_until,
+    validate, validate_changes, validate_shapes_change,
 };
 use nrese_sparql::{CancellationToken, QueryEvaluationError, ReadView, Resources};
 
@@ -389,7 +389,7 @@ fn introduced_in<V: ValidationView>(
         .any(|quad| quad.graph == shapes_id);
     resources.check()?;
     let compiled = |view: &V| {
-        compile_until(view, shapes_selection, cancellation)
+        compile_change_shapes_until(view, shapes_selection, cancellation)
             .ok_or(QueryEvaluationError::Cancelled)
             .map(|result| result.map(&validated))
     };

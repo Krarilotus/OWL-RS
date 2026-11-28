@@ -21,11 +21,20 @@ impl<'a> Reached<'a> {
         )?))
     }
 
-    pub(super) fn from_unsorted(mut items: ChargedVec<TermId, &'a Budget>) -> Self {
+    pub(super) fn from_unsorted(
+        mut items: ChargedVec<TermId, &'a Budget>,
+        keep_storage: bool,
+    ) -> Result<Self, BudgetExceeded> {
+        let raw_len = items.len();
         items.sort_unstable();
         let mut previous = None;
         items.retain(|&node| previous.replace(node) != Some(node));
-        Self(items)
+        // The first batch's storage survives while later batches grow. Shrinking
+        // when fewer than half the keys survive avoids holding two raw buffers.
+        if keep_storage && raw_len - items.len() > items.len() {
+            items.shrink_to_fit()?;
+        }
+        Ok(Self(items))
     }
 
     /// Take over the sorted output of the path producer and charge its capacity now.

@@ -198,11 +198,17 @@ impl Case {
                     .filter(|(api, _)| *api == entry)
                     .map(|(_, stop)| stop);
                 let resources = stop.map_or_else(|| self.resources(), Stop::resources);
-                let mut tripped = None;
-                let result = if matches!(stop, Some(Stop::Before | Stop::After)) {
-                    let token = |on| resources.cancellation.as_ref().filter(|_| stop == Some(on));
-                    let earlier = Trip::new(token(Stop::Before));
-                    let later = Trip::new(token(Stop::After));
+                let (result, tripped) = if let Some(endpoint @ (Stop::Before | Stop::After)) = stop
+                {
+                    let trip = Trip::new(resources.cancellation.as_ref().expect("stop token"));
+                    let stop = || trip.stop();
+                    let keep_reading = || false;
+                    let [earlier, later]: [&(dyn Fn() -> bool + Sync); 2] =
+                        if endpoint == Stop::Before {
+                            [&stop, &keep_reading]
+                        } else {
+                            [&keep_reading, &stop]
+                        };
                     let core = |snapshot| {
                         compile_shapes(snapshot).map(|shapes| {
                             SparqlFreeShapes::new(shapes).expect("cancellation uses core shapes")
@@ -211,32 +217,37 @@ impl Case {
                     let before_core = prior.map(|_| core(&before)).transpose()?;
                     let after_core = next_shapes.map(|_| core(&after)).transpose()?;
                     let result = check(
-                        &StoredRead::new(&before, &|_| true, &|| earlier.stop()),
-                        &StoredRead::new(&after, &|_| true, &|| later.stop()),
+                        &StoredRead::new(&before, &|_| true, earlier),
+                        &StoredRead::new(&after, &|_| true, later),
                         before_core.as_ref(),
                         after_core.as_ref(),
                         data,
                         &changed,
                         &resources,
                     );
-                    tripped = Some((earlier.tripped(), later.tripped()));
-                    result
+                    (result, Some((endpoint, trip.tripped())))
                 } else {
-                    check(
-                        &before,
-                        &after,
-                        prior,
-                        next_shapes,
-                        data,
-                        &changed,
-                        &resources,
+                    (
+                        check(
+                            &before,
+                            &after,
+                            prior,
+                            next_shapes,
+                            data,
+                            &changed,
+                            &resources,
+                        ),
+                        None,
                     )
                 };
                 match (result, tripped) {
                     (Ok(report), _) => observer.observe(&report).map(Outcome::Report),
                     (Err(QueryEvaluationError::MemoryLimit(_)), _) => Ok(Outcome::MemoryLimit),
-                    (Err(QueryEvaluationError::Cancelled), Some((before, after))) => {
-                        Ok(Outcome::Cancelled { before, after })
+                    (Err(QueryEvaluationError::Cancelled), Some((endpoint, tripped))) => {
+                        Ok(Outcome::Cancelled {
+                            before: endpoint == Stop::Before && tripped,
+                            after: endpoint == Stop::After && tripped,
+                        })
                     }
                     (Err(error), _) => Err(error.to_string()),
                 }

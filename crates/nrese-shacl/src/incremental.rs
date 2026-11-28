@@ -27,13 +27,14 @@ use std::cmp::Ordering;
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
-use nrese_engine::{EncodedQuad, EqualityClasses, GraphSelector, ReadModel, Snapshot, TermId};
+use nrese_engine::{EncodedQuad, EqualityClasses, GraphSelector, Snapshot, TermId};
 use nrese_exec::{Budget, ChargedMap, ChargedVec, POLL_UNITS, Reservation};
 use nrese_rdf::Term;
 use nrese_sparql::{QueryEvaluationError, ReadView, Resources};
 
 use crate::ValidationView;
 use crate::graph::{GraphView, Selection};
+use crate::input::reader;
 use crate::model::{Constraint, Path, Shape, ShapeRef, Shapes, Target};
 use crate::nested_walk::Suspended;
 use crate::path;
@@ -57,28 +58,20 @@ const RDFS_SUB_CLASS_OF: &str = "http://www.w3.org/2000/01/rdf-schema#subClassOf
 
 struct Prepared<'a, V> {
     reader: &'a V,
-    model: ReadModel,
     snapshot: Option<&'a Snapshot>,
 }
 
-fn prepare<V: ValidationView>(
-    view: &V,
-    model: ReadModel,
-) -> Result<Prepared<'_, V>, QueryEvaluationError> {
+fn prepare(
+    view: &impl ValidationView,
+) -> Result<Prepared<'_, impl ReadView + Sync>, QueryEvaluationError> {
     let snapshot = view.engine_snapshot();
     if snapshot.is_some_and(Snapshot::reads_canonically) {
         return Err(QueryEvaluationError::Unsupported(
             "SHACL validation of canonical equality views".into(),
         ));
     }
-    let model = if snapshot.is_some() {
-        model
-    } else {
-        ReadModel::Asserted
-    };
     Ok(Prepared {
-        reader: view,
-        model,
+        reader: reader(view),
         snapshot,
     })
 }
@@ -99,8 +92,8 @@ pub fn validate_changes<V: ValidationView>(
     changed: &[EncodedQuad],
     resources: &Resources,
 ) -> Result<ValidationReport, QueryEvaluationError> {
-    let before = prepare(before, data.model)?;
-    let after = prepare(after, data.model)?;
+    let before = prepare(before)?;
+    let after = prepare(after)?;
     validate_prepared_changes(
         [before, after],
         shapes.borrow(),
@@ -114,13 +107,12 @@ pub fn validate_changes<V: ValidationView>(
 fn validate_prepared_changes<V: ReadView + Sync>(
     views: [Prepared<'_, V>; 2],
     shapes: &Shapes,
-    mut data: Selection,
+    data: Selection,
     changed: &[EncodedQuad],
     resources: &Resources,
     route_limit: usize,
 ) -> Result<ValidationReport, QueryEvaluationError> {
     let [before, after] = &views;
-    data.model = after.model;
     if let Some(report) =
         validate_data_incrementally(&views, shapes, data, changed, resources, route_limit)?
     {
@@ -140,7 +132,6 @@ pub(crate) fn validate_changes_with_probe<V: ReadView + Sync>(
 ) -> Result<ValidationReport, QueryEvaluationError> {
     let views = readers.map(|reader| Prepared {
         reader,
-        model: data.model,
         snapshot: reader.snapshot(),
     });
     validate_prepared_changes(views, shapes, data, changed, resources, route_limit)
@@ -391,12 +382,11 @@ pub fn validate_shapes_change<V: ValidationView>(
     shapes_before: Option<&V::Compiled>,
     after: &V,
     shapes_after: &V::Compiled,
-    mut data: Selection,
+    data: Selection,
     resources: &Resources,
 ) -> Result<ValidationReport, QueryEvaluationError> {
-    let before = prepare(before, data.model)?;
-    let after = prepare(after, data.model)?;
-    data.model = after.model;
+    let before = prepare(before)?;
+    let after = prepare(after)?;
     let (before, after) = (before.reader, after.reader);
     let shapes_after = shapes_after.borrow();
     let (later, failures, held_after) = validate_full_difference(
@@ -643,7 +633,7 @@ fn seeds<'a>(
             batch.extend_from_slice(&endpoints)?;
         }
         check()?;
-        let batch = Reached::from_unsorted(batch);
+        let batch = Reached::from_unsorted(batch, nodes.is_empty())?;
         check()?;
         if let Some(classes) = classes {
             // A reached representative means the entire class is already in nodes.
@@ -659,53 +649,49 @@ fn seeds<'a>(
                     room = left;
                 }
             }
-            let added = MAX_AFFECTED - room - nodes.len();
+            let mut reserve = MAX_AFFECTED - room - nodes.len();
+            let merge =
+                |nodes: &mut Reached<'a>, term: TermId, skip: usize, reserve: &mut usize| {
+                    let key = term.raw();
+                    let members = classes.members_of(&key);
+                    if members.len() <= 1 {
+                        return Ok(true);
+                    }
+                    // Reserve the batch's full growth once if it expands a class.
+                    // For singletons alone the batch union makes its own reservation.
+                    let additional = std::mem::take(reserve);
+                    if additional != 0 {
+                        check()?;
+                        nodes.reserve_exact(additional)?;
+                        check()?;
+                    }
+                    nodes.union_sorted_terms(
+                        members[skip..].iter().copied().map(TermId::from_raw),
+                        MAX_AFFECTED,
+                        tick,
+                        check,
+                    )
+                };
             if nodes.is_empty() {
                 nodes = batch;
-                if added > nodes.len() {
-                    check()?;
-                    nodes.reserve_exact(added - nodes.len())?;
-                    check()?;
+                reserve -= nodes.len();
+                if reserve != 0 {
                     // Classes are sorted with their representative first. Walking the
                     // original keys backwards leaves the earlier keys in place.
                     for index in (0..nodes.len()).rev() {
                         tick()?;
-                        let key = nodes.as_slice()[index].raw();
-                        let members = classes.members_of(&key);
-                        if members.len() > 1
-                            && !nodes.union_sorted_terms(
-                                members[1..].iter().copied().map(TermId::from_raw),
-                                MAX_AFFECTED,
-                                tick,
-                                check,
-                            )?
-                        {
+                        let term = nodes.as_slice()[index];
+                        if !merge(&mut nodes, term, 1, &mut reserve)? {
                             return Ok(None);
                         }
                     }
                 }
                 continue;
             }
-            if added != 0 {
-                check()?;
-                nodes.reserve_exact(added)?;
-                check()?;
-            }
             for &term in batch.as_slice() {
                 tick()?;
-                if !nodes.contains(&term) {
-                    let key = term.raw();
-                    let members = classes.members_of(&key);
-                    if members.len() > 1
-                        && !nodes.union_sorted_terms(
-                            members.iter().copied().map(TermId::from_raw),
-                            MAX_AFFECTED,
-                            tick,
-                            check,
-                        )?
-                    {
-                        return Ok(None);
-                    }
+                if !nodes.contains(&term) && !merge(&mut nodes, term, 0, &mut reserve)? {
+                    return Ok(None);
                 }
             }
         }
