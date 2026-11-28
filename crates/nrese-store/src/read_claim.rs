@@ -2,8 +2,23 @@ use nrese_sparql::Completeness;
 
 use super::{PreparedQuery, StoreService, context_outside_dl, dl_context, status_for_its_reader};
 use crate::ConsistencyStatus;
-use crate::dl::{Verdict, query::Revision};
+use crate::dl::{
+    Verdict,
+    query::{DL_CLASH, Revision},
+};
 use crate::entailment::Entailment;
+
+const QUARANTINE: &str = "the store is in quarantine (the consistency rules found violations and \
+                          have not found the data clean since), and as inconsistent data entail \
+                          every answer, no read is certified complete until it leaves";
+const CLASH: &str = "the data is inconsistent, so it entails every answer";
+const RULES_HOLD: &str =
+    "the store is in quarantine after the materialisation rules found consistency violations";
+const RULES_CLASH: &str = "the materialisation rules found a consistency clash";
+const QL_CLASH: &str = "the asserted data are inconsistent under OWL 2 QL";
+const QL_SCOPE_HOLD: &str = "the store is in quarantine, so no read is certified complete";
+const QL_UNDECIDED: &str = "consistency under OWL 2 QL is undecided (";
+const QL_PREMISE_UNDECIDED: &str = "the OWL 2 QL premise is undecided (";
 
 /// The store's assessment of an answer, composed once from the publication and its route.
 /// A route supplies evidence ([`Completeness`]); only `StoreService::assess` issues a claim.
@@ -13,6 +28,13 @@ use crate::entailment::Entailment;
 /// use nrese_store::Claim;
 /// fn issue_without_assessment(evidence: Completeness) -> Claim {
 ///     evidence.into()
+/// }
+/// ```
+///
+/// ```compile_fail
+/// use nrese_store::Claim;
+/// fn raise(mut claim: Claim) {
+///     claim.complete = true;
 /// }
 /// ```
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -36,6 +58,54 @@ impl std::ops::Deref for Claim {
 }
 
 impl Claim {
+    fn lower(&mut self, source: &'static str, reason: &str) {
+        self.status.complete = false;
+        self.note(source, reason);
+    }
+
+    fn note(&mut self, source: &'static str, reason: &str) {
+        self.reported = true;
+        // Keep the primary reason for an undecided answer, with room for the
+        // mandatory reason among the first entries that the header can show.
+        let at = usize::from(!self.status.reasons.is_empty());
+        let reason = match self
+            .status
+            .reasons
+            .iter()
+            .position(|r| r.source == source && r.text == reason)
+        {
+            Some(current) if current <= at => return,
+            Some(current) => self.status.reasons.remove(current),
+            None => nrese_sparql::completeness::Reason {
+                source,
+                text: reason.to_owned(),
+            },
+        };
+        self.status.reasons.insert(at, reason);
+    }
+
+    /// The mandatory consistency reason this reader is allowed to see.
+    pub fn consistency_reason(&self) -> Option<&str> {
+        self.status
+            .reasons
+            .iter()
+            .find(|r| {
+                matches!(
+                    r.text.as_str(),
+                    QUARANTINE
+                        | CLASH
+                        | RULES_HOLD
+                        | RULES_CLASH
+                        | DL_CLASH
+                        | QL_CLASH
+                        | QL_SCOPE_HOLD
+                ) || (r.source == "consistency"
+                    && (r.text.starts_with(QL_UNDECIDED)
+                        || r.text.starts_with(QL_PREMISE_UNDECIDED)))
+            })
+            .map(|r| r.text.as_str())
+    }
+
     /// The consistency assessment of the publication.
     pub fn consistency(&self) -> ConsistencyStatus {
         self.consistency
@@ -89,6 +159,7 @@ pub(crate) enum Evidence<'a> {
     DlQuery {
         prepared: &'a PreparedQuery,
         route: Completeness,
+        verdict: Option<Verdict>,
         cache: Option<(crate::DlAnswers, &'a mut Vec<u8>)>,
     },
     Service {
@@ -130,9 +201,27 @@ impl StoreService {
         let ql_report = matches!(&evidence, Evidence::Publication(_))
             .then(|| ql.map(|ql| ql.report().clone()))
             .flatten();
+        let printing = match &evidence {
+            Evidence::Printed { query, .. } => Some(*query),
+            _ => None,
+        };
+        let dl_query = matches!(&evidence, Evidence::DlQuery { .. });
+        let query = match &evidence {
+            Evidence::Query { prepared, .. } | Evidence::DlQuery { prepared, .. } => {
+                Some(prepared.reads())
+            }
+            _ => None,
+        };
+        let restricted = match &evidence {
+            Evidence::Query { prepared, .. } | Evidence::DlQuery { prepared, .. } => {
+                prepared.access().is_some()
+            }
+            _ => false,
+        };
         let mut entailment = None;
         let mut entailment_certificates = Vec::new();
         let mut dl_answer = None;
+        let mut header_cache = None;
         let (status, consistency, dl_verdict) = match evidence {
             Evidence::Query {
                 prepared,
@@ -141,20 +230,12 @@ impl StoreService {
                 cache,
             } => {
                 let mut status = self.compose_query_status(prepared, at, route);
-                if let (Some(ql), Some(status)) = (ql, status.as_mut()) {
-                    if prepared.access().is_none() {
-                        ql.mark(basis, status, prepared.reads());
-                    } else if ql.verdict == crate::ql_consistency::Verdict::Inconsistent {
-                        status.incomplete(
-                            "consistency",
-                            "the store is in quarantine, so no read is certified complete"
-                                .to_owned(),
-                        );
-                        crate::dl::query::negation_rule(status, prepared.reads(), "consistency");
-                    }
+                if !restricted && let (Some(ql), Some(status)) = (ql, status.as_mut()) {
+                    ql.mark(basis, status, prepared.reads());
                 }
                 if let Some(cache) = cache {
                     *cache = context_outside_dl(status.as_ref(), rewritten);
+                    header_cache = Some(cache);
                 }
                 let told = status_for_its_reader(
                     prepared,
@@ -172,6 +253,7 @@ impl StoreService {
             Evidence::DlQuery {
                 prepared,
                 route,
+                verdict,
                 cache,
             } => {
                 let status = self
@@ -179,6 +261,7 @@ impl StoreService {
                     .unwrap_or_else(Completeness::not_certified);
                 if let Some((mode, cache)) = cache {
                     *cache = dl_context(mode, &status);
+                    header_cache = Some(cache);
                 }
                 let told = status_for_its_reader(
                     prepared,
@@ -186,7 +269,8 @@ impl StoreService {
                     false,
                     self.config.equality_compact,
                 );
-                (told, ConsistencyStatus::Unknown, None)
+                let verdict = verdict.filter(|_| prepared.access().is_none());
+                (told, ConsistencyStatus::Unknown, verdict)
             }
             Evidence::Service { status, verdict } => {
                 (Some(status), ConsistencyStatus::Unknown, verdict)
@@ -214,6 +298,7 @@ impl StoreService {
                     Some(&mut status),
                     (query, &reads),
                     Some(snapshot),
+                    false,
                     self,
                 );
                 if let Some(ql) = ql {
@@ -250,10 +335,7 @@ impl StoreService {
                     {
                         status.incomplete(
                             "consistency",
-                            format!(
-                                "the OWL 2 QL premise is undecided ({})",
-                                ql.report().causes.join(", ")
-                            ),
+                            format!("{QL_PREMISE_UNDECIDED}{})", ql.report().causes.join(", ")),
                         );
                         None
                     }
@@ -291,7 +373,7 @@ impl StoreService {
                 (Some(status), ConsistencyStatus::Unknown, Some(premise))
             }
         };
-        Claim {
+        let mut claim = Claim {
             reported: status.is_some(),
             status: status.unwrap_or_default(),
             consistency,
@@ -300,6 +382,79 @@ impl StoreService {
             entailment,
             entailment_certificates,
             dl_answer,
+        };
+        let base = super::Certificate::assessment(at.base(), self.config.replica);
+        let clash = matches!(base.rules, ConsistencyStatus::Inconsistent { .. });
+        if clash && ql.is_none() {
+            claim.consistency = base.rules;
         }
+        let dl_clash = matches!(claim.dl_verdict, Some(Verdict::Inconsistent));
+        let lowers = claim.reported && (query.is_some() || printing.is_some());
+        let ql_reason = ql.and_then(|ql| match ql.verdict {
+            crate::ql_consistency::Verdict::Inconsistent => {
+                Some(if restricted { QL_SCOPE_HOLD } else { QL_CLASH }.to_owned())
+            }
+            crate::ql_consistency::Verdict::Undecided if !restricted => claim
+                .consistency_reason()
+                .filter(|reason| {
+                    reason.starts_with(QL_UNDECIDED) || reason.starts_with(QL_PREMISE_UNDECIDED)
+                })
+                .map(str::to_owned),
+            _ => None,
+        });
+        let consistency_reason = if query.is_some() && !claim.reported {
+            None
+        } else if ql_reason.is_some() {
+            ql_reason.as_deref()
+        } else if dl_clash && (dl_query || !lowers) {
+            Some(DL_CLASH)
+        } else if base.held {
+            Some(if !lowers || (dl_query && clash) {
+                RULES_HOLD
+            } else {
+                QUARANTINE
+            })
+        } else if clash && (dl_query || !lowers) {
+            Some(RULES_CLASH)
+        } else if clash || dl_clash {
+            Some(CLASH)
+        } else {
+            None
+        };
+        if let Some(reason) = consistency_reason {
+            let source = if reason == DL_CLASH && dl_query {
+                "dl"
+            } else {
+                "consistency"
+            };
+            // A clash can leave query rows missing. It can also be the complete
+            // answer of a service that decides whether the ontology has a model.
+            if lowers {
+                let newly_incomplete = claim.complete;
+                claim.lower(source, reason);
+                if newly_incomplete || reason == QL_SCOPE_HOLD {
+                    let reads = crate::dl::query::Reads::default();
+                    if let Some(query) = query.or(printing.map(|query| (query, &reads))) {
+                        crate::dl::query::negation_rule(&mut claim.status, query, "consistency");
+                    }
+                }
+            } else {
+                claim.note(source, reason);
+            }
+        }
+        if let Some(cache) = header_cache {
+            cache.push(match consistency_reason {
+                Some(QUARANTINE) => 2,
+                Some(RULES_HOLD) => 3,
+                Some(RULES_CLASH) => 4,
+                Some(DL_CLASH) => 5,
+                Some(QL_CLASH) => 6,
+                Some(QL_SCOPE_HOLD) => 7,
+                Some(reason) if reason.starts_with(QL_UNDECIDED) => 8,
+                Some(_) => 1,
+                None => 0,
+            });
+        }
+        claim
     }
 }
