@@ -73,21 +73,17 @@ fn validation_refuses_canonical_equality_before_reading_either_view() {
 
 fn refuses_canonical(canonical: &Snapshot, strict: &Snapshot, shapes: &Shapes) {
     let resources = Resources::default();
-    for (entry, result) in [
-        (
-            "validate",
-            crate::validate(canonical, shapes, DEFAULT_DATA, &resources),
-        ),
-        (
-            "validate_changes before",
-            crate::validate_changes(canonical, strict, shapes, DEFAULT_DATA, &[], &resources),
-        ),
-        (
-            "validate_changes after",
-            crate::validate_changes(strict, canonical, shapes, DEFAULT_DATA, &[], &resources),
-        ),
-        (
-            "validate_shapes_change before",
+    let checks: [(&str, &dyn Fn() -> _); 5] = [
+        ("validate", &|| {
+            crate::validate(canonical, shapes, DEFAULT_DATA, &resources)
+        }),
+        ("validate_changes before", &|| {
+            crate::validate_changes(canonical, strict, shapes, DEFAULT_DATA, &[], &resources)
+        }),
+        ("validate_changes after", &|| {
+            crate::validate_changes(strict, canonical, shapes, DEFAULT_DATA, &[], &resources)
+        }),
+        ("validate_shapes_change before", &|| {
             crate::validate_shapes_change(
                 canonical,
                 Some(shapes),
@@ -95,10 +91,9 @@ fn refuses_canonical(canonical: &Snapshot, strict: &Snapshot, shapes: &Shapes) {
                 shapes,
                 DEFAULT_DATA,
                 &resources,
-            ),
-        ),
-        (
-            "validate_shapes_change after",
+            )
+        }),
+        ("validate_shapes_change after", &|| {
             crate::validate_shapes_change(
                 strict,
                 Some(shapes),
@@ -106,13 +101,30 @@ fn refuses_canonical(canonical: &Snapshot, strict: &Snapshot, shapes: &Shapes) {
                 shapes,
                 DEFAULT_DATA,
                 &resources,
-            ),
-        ),
-    ] {
+            )
+        }),
+    ];
+    #[cfg(debug_assertions)]
+    let reads = || {
+        use nrese_engine::witness::{Site, get};
+        [
+            Site::RunProbes,
+            Site::ScanSteps,
+            Site::PointReads,
+            Site::ExpandCopies,
+        ]
+        .map(get)
+    };
+    for (entry, validate) in checks {
+        #[cfg(debug_assertions)]
+        let before = reads();
+        let result = validate();
         assert!(
             matches!(result, Err(QueryEvaluationError::Unsupported(_))),
             "{entry}: {result:?}"
         );
+        #[cfg(debug_assertions)]
+        assert_eq!(reads(), before, "{entry} read data");
     }
 }
 
@@ -372,6 +384,45 @@ fn disjoint_seed_classes_fit_within_the_full_validation_envelope() {
     let graph = tx.lookup(iri("g").as_ref().into()).unwrap();
     let resources = Resources {
         memory: nrese_exec::Envelope::new(Some(512 * 1024), None),
+        ..Resources::default()
+    };
+    assert_matches_full(
+        &tx,
+        Selection::of(GraphSelector::Exact(graph)),
+        &resources,
+        crate::Component::Closed,
+    );
+}
+
+/// A first batch of singleton endpoints fits in the full validation envelope.
+#[test]
+fn singleton_seed_batch_fits_within_the_full_validation_envelope() {
+    let engine = Engine::new(EngineConfig::default()).unwrap();
+    let mut tx = engine.transaction();
+    compact(&mut tx);
+    insert(
+        &mut tx,
+        ":a owl:sameAs :b . :S sh:targetNode :s0 ; sh:closed true .",
+    );
+    tx.commit().unwrap();
+
+    let mut tx = engine.transaction();
+    let graph = NamedNode::new_unchecked("urn:g");
+    let predicate = NamedNode::new_unchecked("urn:p");
+    for i in 0..nrese_exec::POLL_UNITS {
+        tx.insert(
+            Quad::new(
+                NamedNode::new_unchecked(format!("urn:s{i}")),
+                predicate.clone(),
+                NamedNode::new_unchecked(format!("urn:o{i}")),
+                graph.clone(),
+            )
+            .as_ref(),
+        );
+    }
+    let graph = tx.lookup(graph.as_ref().into()).unwrap();
+    let resources = Resources {
+        memory: nrese_exec::Envelope::new(Some(112 * 1024), None),
         ..Resources::default()
     };
     assert_matches_full(
