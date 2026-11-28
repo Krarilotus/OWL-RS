@@ -20,58 +20,47 @@ pub(super) fn rows() -> impl Iterator<Item = Row> {
         .chain(inferred())
         .chain(graphs())
         .chain(equality())
-        .chain(canonical_targets())
+        .chain(strict_predicate_alias_targets())
 }
 
-// Spec (docs/design/shacl.md, commit gate): the change report introduces exactly
-// the full report's new results, at the representative under canonical reads.
-fn canonical_targets() -> [Row; 3] {
-    let (subjects, _) = super::super::witnesses::load("canonical-target-subjects.toml");
-    let replay = Row::new(
-        "canonical-target-subjects",
-        "A named-graph write through an alias targets its representative as subject.",
-        subjects,
-        [],
-        [core_key(
-            "n6",
-            PropertyPath::Inverse(Box::new(PropertyPath::Alternative(vec![
-                predicate("p2"),
-                predicate("p3"),
-            ]))),
-            None,
-            "S0",
-            Component::MinCount,
-        )],
-    );
-    let [class, objects] = [
+// Strict default-graph expansion can introduce a target through a predicate alias
+// without changing any equality class. Put the stored predicate first in the class.
+fn strict_predicate_alias_targets() -> [Row; 3] {
+    [
         (
-            "canonical-target-class",
-            "sh:targetClass ex:C",
-            "ex:n10 a ex:C",
+            "strict-alias-target-subjects",
+            "sh:targetSubjectsOf ex:pAlias",
+            "ex:pRep owl:sameAs ex:pAlias .",
+            "ex:n0 ex:pRep ex:v1 .",
         ),
         (
-            "canonical-target-objects",
-            "sh:targetObjectsOf ex:p3",
-            "ex:n2 ex:p3 ex:n10",
+            "strict-alias-target-objects",
+            "sh:targetObjectsOf ex:pAlias",
+            "ex:pRep owl:sameAs ex:pAlias .",
+            "ex:v1 ex:pRep ex:n0 .",
+        ),
+        (
+            "strict-alias-target-class",
+            "sh:targetClass ex:C",
+            "ex:typeRep owl:sameAs <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> .",
+            "ex:n0 ex:typeRep ex:C .",
         ),
     ]
-    .map(|(id, target, add)| {
+    .map(|(id, target, data, change)| {
         let mut case = Case::new(
             format!("ex:T {target} ; sh:property ex:Q . ex:Q sh:path ex:p0 ; sh:minCount 1 ."),
-            "ex:n6 ex:anchor ex:n1 . ex:n10 owl:sameAs ex:n6 .",
-            Step::insert(&format!("ex:g1 {{ {add} . }}")),
+            data,
+            Step::insert(change),
         );
         case.equality = true;
-        case.canonical = true;
         Row::new(
             id,
-            "A named-graph write through an alias targets only its representative.",
+            "A strict read adds a target through an existing predicate equality class.",
             case,
             [],
-            [min_key("n6")],
+            [min_key("n0")],
         )
-    });
-    [replay, class, objects]
+    })
 }
 
 // Spec: expansion of the sameAs class in each committed snapshot changes

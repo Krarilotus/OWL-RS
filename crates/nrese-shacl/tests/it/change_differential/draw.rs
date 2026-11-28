@@ -66,7 +66,6 @@ pub(super) fn case(index: u64) -> Case {
                 .flat_map(|step| step.add.iter().chain(&step.infer)),
         )
         .any(|quad| quad.predicate.as_str() == SAME_AS);
-    case.canonical = case.equality && index % 2 == 0;
     case
 }
 
@@ -99,7 +98,6 @@ fn equality_case(rng: &mut Rng, index: u64) -> Case {
     };
     let mut case = Case::new(shape, &data, Step::default());
     case.equality = true;
-    case.canonical = index / 6 % 2 == 1;
     match kind {
         0 | 2 => {
             case.steps[0].infer = quads(&equality);

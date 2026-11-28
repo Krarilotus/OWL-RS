@@ -7,10 +7,11 @@ use nrese_engine::{EncodedQuad, GraphSelector, QuadPattern, ReadModel, Snapshot,
 use nrese_rdf::NamedNode;
 use nrese_reasoner::{ReasonerConfig, ReasonerService, ReasoningMode};
 use nrese_shacl::{Selection, ValidationReport};
-use nrese_sparql::Resources;
+use nrese_sparql::{CancellationToken, Resources};
 
 use nrese_store::{
-    DEFAULT_SHAPES_GRAPH, MutationCommand, MutationPipeline, MutationTicket, Requester,
+    DEFAULT_SHAPES_GRAPH, GateSeverity, MutationCommand, MutationError, MutationPipeline,
+    MutationTicket, ReadScope, RejectKind, Requester, ShaclGate, ShaclValidationRequest,
     SparqlUpdateRequest, StoreConfig, StoreService,
 };
 
@@ -33,6 +34,10 @@ fn pipeline(mode: Mode) -> MutationPipeline {
         equality_compact: mode == Mode::Compact,
         ..StoreConfig::in_memory()
     };
+    pipeline_with_config(config)
+}
+
+fn pipeline_with_config(config: StoreConfig) -> MutationPipeline {
     MutationPipeline::new(
         Arc::new(StoreService::new(config).expect("store")),
         Arc::new(ReasonerService::new(ReasonerConfig::for_mode(
@@ -155,34 +160,25 @@ fn compare(trace: &Trace, mode: Mode, mismatches: &mut Vec<String>) -> usize {
         }
     }
     let mut comparisons = 0;
-    for canonical in [false, true] {
-        let (b, a) = match canonical {
-            true => (
-                before.with_canonical_equality(),
-                after.with_canonical_equality(),
-            ),
-            false => (before.clone(), after.clone()),
-        };
-        for (label, data) in &selections {
-            let full = |view| {
-                let report = nrese_shacl::validate(view, &shapes, *data, &resources)
-                    .expect("full validation");
-                assert!(report.failures.is_empty(), "{:?}", report.failures);
-                findings(&report)
-            };
-            let expected: BTreeSet<_> = full(&a).difference(&full(&b)).cloned().collect();
+    for (label, data) in &selections {
+        let full = |view| {
             let report =
-                nrese_shacl::validate_changes(&b, &a, &shapes, *data, &changed, &resources)
-                    .expect("change validation");
-            let actual = findings(&report);
-            if actual != expected || !report.failures.is_empty() {
-                mismatches.push(format!(
-                    "{} mode={mode:?} canonical={canonical} selection={label} equality_changed={equality_changed}\n  expected={expected:?}\n  actual={actual:?}\n  failures={:?}",
-                    trace.name, report.failures
-                ));
-            }
-            comparisons += 1;
+                nrese_shacl::validate(view, &shapes, *data, &resources).expect("full validation");
+            assert!(report.failures.is_empty(), "{:?}", report.failures);
+            findings(&report)
+        };
+        let expected: BTreeSet<_> = full(&after).difference(&full(&before)).cloned().collect();
+        let report =
+            nrese_shacl::validate_changes(&before, &after, &shapes, *data, &changed, &resources)
+                .expect("change validation");
+        let actual = findings(&report);
+        if actual != expected || !report.failures.is_empty() {
+            mismatches.push(format!(
+                "{} mode={mode:?} selection={label} equality_changed={equality_changed}\n  expected={expected:?}\n  actual={actual:?}\n  failures={:?}",
+                trace.name, report.failures
+            ));
         }
+        comparisons += 1;
     }
     comparisons
 }
@@ -364,11 +360,78 @@ fn equality_writes_introduce_the_full_difference() {
             comparisons += compare(trace, mode, &mut mismatches);
         }
     }
-    assert_eq!(comparisons, 312);
     assert!(
         mismatches.is_empty(),
         "{} of {comparisons} comparisons differ:\n{}",
         mismatches.len(),
         mismatches.join("\n")
     );
+    assert_eq!(comparisons, 156);
+}
+
+/// Store SHACL validation reads strictly under either SPARQL equality answer setting.
+/// A write through the representative newly targets the alias, which violates sh:in.
+#[test]
+fn the_gate_matches_strict_store_validation_with_canonical_answers_configured() {
+    for canonical_answers in [false, true] {
+        let create = |shacl_gate| {
+            let pipeline = pipeline_with_config(StoreConfig {
+                equality_by_representatives: true,
+                equality_compact: true,
+                equality_canonical_answers: canonical_answers,
+                shacl_gate,
+                ..StoreConfig::in_memory()
+            });
+            for setup in [
+                "INSERT DATA { ex:r ex:anchor ex:o . ex:p ex:anchor ex:o . }",
+                "INSERT DATA { ex:a owl:sameAs ex:r . }",
+                &format!(
+                    "INSERT DATA {{ GRAPH <{DEFAULT_SHAPES_GRAPH}> {{
+                        ex:S sh:targetSubjectsOf ex:p ; sh:in ( ex:r ) .
+                    }} }}"
+                ),
+            ] {
+                update(&pipeline, setup).unwrap();
+            }
+            pipeline
+        };
+        let full = |pipeline: &MutationPipeline| {
+            pipeline
+                .store()
+                .validate_shacl(
+                    &ReadScope::All,
+                    &ShaclValidationRequest::default(),
+                    &CancellationToken::new(),
+                )
+                .unwrap()
+        };
+        let write = "INSERT DATA { ex:r ex:p ex:o . }";
+        let reference = create(ShaclGate::Off);
+        let before = reference.store().read_snapshot(None).unwrap();
+        let old = full(&reference);
+        assert!(old.results_text().is_empty() && old.report.failures.is_empty());
+        update(&reference, write).unwrap();
+        let after = reference.store().read_snapshot(None).unwrap();
+        assert!(before.shares_equality(&after));
+        assert!(!before.reads_canonically() && !after.reads_canonically());
+        let full_after = full(&reference);
+        let expected = full_after.results_text();
+        assert_eq!(expected.len(), 1);
+        assert_eq!(expected[0].focus_node, "http://example.com/a");
+        assert!(full_after.report.failures.is_empty());
+
+        let enforced = create(ShaclGate::Enforce(GateSeverity::Violation));
+        let outcome = enforced.apply(
+            MutationCommand::Update(SparqlUpdateRequest::new(format!("{PREFIXES}{write}"))),
+            &Requester::all(),
+            &MutationTicket::new(),
+        );
+        let Err(MutationError::Rejected(refusal)) = outcome else {
+            panic!("expected the gate to reject the alias finding");
+        };
+        assert_eq!(refusal.kind, RejectKind::ShapesViolated);
+        let report = refusal.shacl.expect("validation findings");
+        assert_eq!(report.results, expected);
+        assert!(report.failures.is_empty());
+    }
 }

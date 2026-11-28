@@ -35,8 +35,6 @@ struct Witness {
     case: String,
     selection: String,
     equality: bool,
-    #[serde(default)]
-    canonical: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     shapes: Option<String>,
     #[serde(default)]
@@ -92,7 +90,6 @@ pub(super) fn fixture(id: &str, case: &Case, signature: &str, replay: &str) -> S
         case: id.into(),
         selection: "any-excluding-shapes".into(),
         equality: case.equality,
-        canonical: case.canonical,
         shapes: case.shapes.clone(),
         asserted: lines(&case.asserted),
         inferred: lines(&case.inferred),
@@ -145,7 +142,6 @@ impl Witness {
                 .collect(),
             fresh_value: false,
             equality: self.equality,
-            canonical: self.canonical,
             stop: None,
             cancellation: None,
         }

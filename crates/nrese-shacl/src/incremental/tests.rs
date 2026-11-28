@@ -1,9 +1,14 @@
+use std::borrow::Cow;
 use std::collections::BTreeSet;
+use std::sync::atomic::{AtomicBool, Ordering};
 
-use nrese_engine::{EncodedTriple, Engine, EngineConfig, GraphSelector, Snapshot, TermId};
-use nrese_rdf::{GraphName, NamedNode, Quad};
+use nrese_engine::{
+    EncodedQuad, EncodedTriple, Engine, EngineConfig, GraphSelector, QuadPattern, ReadModel,
+    Snapshot, TermId, Transaction,
+};
+use nrese_rdf::{GraphName, Literal, NamedNode, Quad, Term, TermRef};
 use nrese_rdf_io::{RdfFormat, RdfParser};
-use nrese_sparql::{ReadView, Resources};
+use nrese_sparql::{QueryEvaluationError, ReadView, Resources};
 
 use super::equality_changes;
 use crate::model::Shapes;
@@ -11,6 +16,7 @@ use crate::validate::Validator;
 use crate::{Selection, ValidationReport, compile};
 
 const DEFAULT: Selection = Selection::asserted(GraphSelector::Exact(TermId::DEFAULT_GRAPH));
+const DEFAULT_DATA: Selection = Selection::of(GraphSelector::Exact(TermId::DEFAULT_GRAPH));
 const SHARED_SHAPES: &str = include_str!("../../tests/it/fixtures/shared.ttl");
 const CYCLIC_SHAPES: &str = include_str!("../../tests/it/fixtures/cyclic.ttl");
 
@@ -25,6 +31,132 @@ fn snapshot(turtle: &str) -> Snapshot {
 }
 
 const SAME_AS: &str = "http://www.w3.org/2002/07/owl#sameAs";
+
+fn quads(rdf: &str) -> Vec<Quad> {
+    let text = format!(
+        "@prefix : <urn:> . @prefix sh: <http://www.w3.org/ns/shacl#> .
+         @prefix owl: <http://www.w3.org/2002/07/owl#> . {rdf}"
+    );
+    RdfParser::from_format(RdfFormat::TriG)
+        .for_slice(text.as_bytes())
+        .map(Result::unwrap)
+        .collect()
+}
+
+fn insert(tx: &mut Transaction<'_>, rdf: &str) {
+    for quad in quads(rdf) {
+        tx.insert(quad.as_ref());
+    }
+}
+
+fn compact(tx: &mut Transaction<'_>) {
+    let same_as = tx.intern(NamedNode::new_unchecked(SAME_AS).as_ref().into());
+    tx.read_equality_as(Some(same_as));
+}
+
+/// Full validation and both change entry points require strict equality reads.
+#[test]
+fn validation_refuses_canonical_equality_in_either_view() {
+    let (_, strict) = equality_write(true, false);
+    let canonical = strict.with_canonical_equality();
+    let shapes = Shapes::default();
+    let resources = Resources::default();
+    for (entry, result) in [
+        (
+            "validate",
+            crate::validate(&canonical, &shapes, DEFAULT_DATA, &resources),
+        ),
+        (
+            "validate_changes before",
+            crate::validate_changes(&canonical, &strict, &shapes, DEFAULT_DATA, &[], &resources),
+        ),
+        (
+            "validate_changes after",
+            crate::validate_changes(&strict, &canonical, &shapes, DEFAULT_DATA, &[], &resources),
+        ),
+        (
+            "validate_shapes_change before",
+            crate::validate_shapes_change(
+                &canonical,
+                Some(&shapes),
+                &strict,
+                &shapes,
+                DEFAULT_DATA,
+                &resources,
+            ),
+        ),
+        (
+            "validate_shapes_change after",
+            crate::validate_shapes_change(
+                &strict,
+                Some(&shapes),
+                &canonical,
+                &shapes,
+                DEFAULT_DATA,
+                &resources,
+            ),
+        ),
+    ] {
+        assert!(
+            matches!(result, Err(QueryEvaluationError::Unsupported(_))),
+            "{entry}: {result:?}"
+        );
+    }
+}
+
+/// Two newly targeted roots sharing one property shape introduce one finding.
+/// Its SPARQL message can come from a binding or from the shape's fallback.
+#[test]
+fn shared_sparql_finding_with_bound_and_fallback_message_is_reported_once() {
+    let engine = Engine::new(EngineConfig::default()).unwrap();
+    let mut tx = engine.transaction();
+    compact(&mut tx);
+    insert(
+        &mut tx,
+        ":A sh:targetSubjectsOf :enterA ; sh:property :Q .
+         :B sh:targetSubjectsOf :enterB ; sh:property :Q .
+         :Q sh:path :p ; sh:message \"same\" ; sh:sparql :check .
+         :check sh:select '''SELECT $this ?message WHERE {
+             { BIND(\"same\" AS ?message) } UNION { {} }
+         }''' .",
+    );
+    tx.commit().unwrap();
+    let mut tx = engine.transaction();
+    insert(&mut tx, ":t :enterA :o ; :enterB :o . :u owl:sameAs :v .");
+    let before = tx.base();
+    let after = tx.pending_snapshot();
+    let shapes = compile(before, DEFAULT).unwrap();
+    let resources = Resources::default();
+    let changed: Vec<_> = tx.inserted().collect();
+    let report =
+        crate::validate_changes(before, &after, &shapes, DEFAULT, &changed, &resources).unwrap();
+    assert_eq!(report.results.len(), 1, "{report:?}");
+    assert_eq!(
+        report.results[0].focus_node,
+        Term::from(NamedNode::new_unchecked("urn:t"))
+    );
+    assert_eq!(
+        report.results[0].source_shape,
+        Term::from(NamedNode::new_unchecked("urn:Q"))
+    );
+    assert_eq!(report.results[0].messages, [Literal::from("same")]);
+    assert!(report.failures.is_empty());
+
+    let (mut raw, failures, _held) = super::validate_full_difference(
+        before,
+        Some(&shapes),
+        &after,
+        &shapes,
+        DEFAULT,
+        &resources,
+    )
+    .unwrap();
+    assert_eq!(raw.len(), 4, "two message sources reached from each root");
+    raw.sort_unstable();
+    raw.dedup();
+    let raw_dedup = crate::report::decode(&after, &shapes, raw, failures, &resources).unwrap();
+    assert_eq!(raw_dedup, report);
+}
 
 fn equality_write(reading: bool, inferred: bool) -> (Snapshot, Snapshot) {
     let engine = Engine::new(EngineConfig::default()).unwrap();
@@ -73,21 +205,7 @@ fn compact_same_as_changes_the_equality_expansion() {
     for inferred in [false, true] {
         let (before, after) = equality_write(true, inferred);
         assert!(equality_changes(&before, &after), "inferred={inferred}");
-        assert!(
-            equality_changes(
-                &before.with_canonical_equality(),
-                &after.with_canonical_equality(),
-            ),
-            "canonical, inferred={inferred}"
-        );
     }
-}
-
-/// Changing answer mode changes equality expansion even within one version.
-#[test]
-fn changing_answer_mode_changes_the_equality_expansion() {
-    let (_, view) = equality_write(true, true);
-    assert!(equality_changes(&view, &view.with_canonical_equality()));
 }
 
 /// An incremental seed counts each identity once, with whole-root validation above
@@ -114,12 +232,11 @@ fn seeds_count_distinct_class_members_against_the_affected_limit() {
             .as_ref(),
         );
     }
-    let shapes_rdf = "<urn:S> <http://www.w3.org/ns/shacl#targetNode> <urn:root> ;
-        <http://www.w3.org/ns/shacl#path> <urn:p> ;
-        <http://www.w3.org/ns/shacl#maxCount> 0 .";
-    for quad in RdfParser::from_format(RdfFormat::Turtle).for_slice(shapes_rdf.as_bytes()) {
-        tx.insert(quad.unwrap().as_ref());
-    }
+    insert(
+        &mut tx,
+        ":S sh:targetNode :root ; sh:path :p ; sh:maxCount 0 .
+         :T sh:targetNode :small ; sh:path ( :p2 :end ) ; sh:maxCount 0 .",
+    );
     tx.commit().unwrap();
     let mut tx = engine.transaction();
     let shapes = compile(tx.base(), DEFAULT).unwrap();
@@ -145,6 +262,75 @@ fn seeds_count_distinct_class_members_against_the_affected_limit() {
         )
         .unwrap();
         assert_eq!(seeds.len(), expected);
+    }
+
+    // Past the cutoff the next root is validated whole too: the before view
+    // can serve its forward path, and the backward walk never reads :p2.
+    insert(&mut tx, ":small :p2 :other .");
+    let before = ReverseProbe {
+        view: tx.base(),
+        predicate: tx.lookup(iri("p2").as_ref().into()).unwrap(),
+        walked: AtomicBool::new(false),
+    };
+    let after = tx.pending_snapshot();
+    let changed: Vec<_> = tx.inserted().collect();
+    let report =
+        crate::validate_changes(&before, &after, &shapes, DEFAULT, &changed, &resources).unwrap();
+    let expected: BTreeSet<_> = full(&after, &shapes, &resources)
+        .difference(&full(tx.base(), &shapes, &resources))
+        .cloned()
+        .collect();
+    assert_eq!(keys(&report), expected);
+    assert!(!before.walked.load(Ordering::Relaxed));
+}
+
+struct ReverseProbe<'a> {
+    view: &'a Snapshot,
+    predicate: TermId,
+    walked: AtomicBool,
+}
+
+impl<'v> ReadView for ReverseProbe<'v> {
+    fn quads_for_pattern_in<'a>(
+        &'a self,
+        model: ReadModel,
+        pattern: &QuadPattern,
+    ) -> impl Iterator<Item = EncodedQuad> + use<'a, 'v> {
+        if pattern.predicate == Some(self.predicate)
+            && pattern.subject.is_none()
+            && pattern.object.is_some()
+        {
+            self.walked.store(true, Ordering::Relaxed);
+        }
+        self.view.quads_for_pattern_in(model, pattern)
+    }
+
+    fn named_graphs<'a>(&'a self) -> impl Iterator<Item = TermId> + use<'a, 'v> {
+        ReadView::named_graphs(self.view)
+    }
+
+    fn contains_named_graph(&self, graph: TermId) -> bool {
+        ReadView::contains_named_graph(self.view, graph)
+    }
+
+    fn lookup(&self, term: TermRef<'_>) -> Option<TermId> {
+        self.view.lookup(term)
+    }
+
+    fn decode(&self, id: TermId) -> Option<Term> {
+        self.view.decode(id)
+    }
+
+    fn decode_quad(&self, quad: EncodedQuad) -> Option<Quad> {
+        self.view.decode_quad(quad)
+    }
+
+    fn snapshot(&self) -> Option<&Snapshot> {
+        Some(self.view)
+    }
+
+    fn evaluation_snapshot(&self) -> Result<Cow<'_, Snapshot>, QueryEvaluationError> {
+        Ok(Cow::Borrowed(self.view))
     }
 }
 

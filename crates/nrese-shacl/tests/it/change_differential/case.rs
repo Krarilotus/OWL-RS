@@ -78,7 +78,6 @@ pub(super) struct Case {
     pub steps: Vec<Step>,
     pub fresh_value: bool,
     pub equality: bool,
-    pub canonical: bool,
     pub stop: Option<(EntryPoint, Stop)>,
     /// Stops every validation of the case once cancelled: a shrink attempt's deadline.
     pub cancellation: Option<CancellationToken>,
@@ -93,7 +92,6 @@ impl Case {
             steps: vec![step],
             fresh_value: false,
             equality: false,
-            canonical: false,
             stop: None,
             cancellation: None,
         }
@@ -123,15 +121,7 @@ impl Case {
             tx.insert_inferred(inferred(&tx, quad));
         }
         tx.commit().map_err(|error| error.to_string())?;
-        let read = || {
-            let snapshot = engine.snapshot();
-            if self.canonical {
-                snapshot.with_canonical_equality()
-            } else {
-                snapshot
-            }
-        };
-        let mut before = read();
+        let mut before = engine.snapshot();
         let shapes_id = before
             .lookup(ex("shapes").as_ref().into())
             .expect("shapes graph");
@@ -184,7 +174,7 @@ impl Case {
                 )
                 .collect::<Vec<_>>();
             (tx.commit().map_err(|error| error.to_string())).map_err(at("commit"))?;
-            let after = read();
+            let after = engine.snapshot();
             let observer = Observer::new(&before, &after, self.fresh_value);
             let empty = Shapes::default();
             let shapes_before = shapes.as_ref().unwrap_or(&empty);
