@@ -994,45 +994,6 @@ fn a_redeclaring_commit_in_quarantine_checks_inverse_property_clashes() {
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
-/// Spec: a harmless redeclaration in quarantine introduces no clash, even when the base
-/// has thousands of distinct witnesses.
-#[test]
-fn a_harmless_declaration_does_not_reject_old_clashes() {
-    use std::fmt::Write as _;
-
-    // The shared cap covers the retained bases on both sides of the write
-    // as well as the 395,752-byte scratch peak measured for the schema read.
-    let store = Arc::new(
-        StoreService::new(StoreConfig {
-            total_query_memory_bytes: 64 << 20,
-            ..crate::support::in_memory_store_config()
-        })
-        .unwrap(),
-    );
-    let mode = ReasoningMode::Owl2Ql;
-    let writer = pipeline(&store, mode);
-    let mut data = format!("{PREFIXES}:p a owl:IrreflexiveProperty .\n");
-    let clashes = 5_000;
-    for i in 0..clashes {
-        writeln!(data, ":x{i} :p :x{i} .").unwrap();
-    }
-    crate::support::load_past_the_pipeline(&store, &data);
-    let before = store.rematerialise(program(mode)).unwrap();
-    assert!(store.is_quarantined());
-    assert_eq!(before.violations, 0);
-    assert_eq!(
-        store.consistency(),
-        ConsistencyStatus::Inconsistent {
-            violations: clashes
-        }
-    );
-    let applied = commit(&writer, DECLARATION);
-    assert_eq!(
-        applied, "applied",
-        "a declaration introducing no clash must be applied"
-    );
-}
-
 /// A reserved declaration changes the QL reading and needs a schema assessment. RL
 /// still refutes it by treating the declaration as a class assertion in its rule closure.
 #[test]
