@@ -11,19 +11,21 @@ use nrese_xsd::owl::Datatype;
 use super::datatype::{self, QlDatatype};
 use super::kernel::{Clause, Concept, Role};
 use super::witness::{DataAssertion, Premise};
-use super::{Cause, Omissions};
+use super::{Cause, Omissions, StoreReading};
 
 const TOP_DATA: &str = "http://www.w3.org/2002/07/owl#topDataProperty";
 
 pub(super) struct Reading {
     pub premises: Vec<Premise>,
     pub omissions: Omissions,
+    pub basis: BTreeSet<StoreReading>,
 }
 
 struct Reader<'a> {
     ontology: &'a Ontology,
     name: &'a dyn Fn(Term) -> String,
-    definitions: BTreeMap<Term, Vec<usize>>,
+    definitions: BTreeMap<Term, (usize, RangeId)>,
+    invalid_definitions: BTreeSet<Term>,
     declared_datatypes: BTreeSet<Term>,
     readings: BTreeSet<Term>,
     excluded: BTreeSet<usize>,
@@ -42,6 +44,7 @@ pub(super) fn read(
         ontology,
         name,
         definitions: BTreeMap::new(),
+        invalid_definitions: BTreeSet::new(),
         declared_datatypes: BTreeSet::new(),
         excluded: BTreeSet::new(),
         disputed: BTreeSet::new(),
@@ -49,13 +52,14 @@ pub(super) fn read(
         reading: Reading {
             premises: Vec::new(),
             omissions: Omissions::default(),
+            basis: BTreeSet::new(),
         },
         data: Vec::new(),
     };
     for (index, axiom) in ontology.axioms.iter().enumerate() {
         match axiom {
-            Axiom::DatatypeDefinition(term, _) => {
-                reader.definitions.entry(*term).or_default().push(index)
+            Axiom::DatatypeDefinition(term, range) => {
+                reader.definitions.insert(*term, (index, *range));
             }
             Axiom::Declaration(EntityKind::Datatype, term) => {
                 reader.declared_datatypes.insert(*term);
@@ -66,13 +70,16 @@ pub(super) fn read(
     for diagnostic in &ontology.diagnostics {
         reader.diagnostic(diagnostic);
     }
+    if ontology.diagnostics.contains(&Diagnostic::RepeatedOperand) {
+        reader.record_repeated_operands();
+    }
     for (index, axiom) in ontology.axioms.iter().enumerate() {
         super::check_stop(stop)?;
         if !reader.excluded.contains(&index) {
             reader.axiom(index, axiom);
         }
     }
-    super::witness::data(&mut reader.reading, reader.data, stop, evidence)?;
+    super::witness::data(&mut reader.reading, reader.data, name, stop, evidence)?;
     Ok(reader.reading)
 }
 
@@ -82,6 +89,9 @@ impl Reader<'_> {
         let (cause, term) = match *diagnostic {
             UndeclaredProperty { property } => {
                 self.readings.insert(property);
+                self.reading
+                    .basis
+                    .insert(StoreReading::UndeclaredProperty(self.label(property)));
                 return;
             }
             RepeatedOperand
@@ -97,6 +107,10 @@ impl Reader<'_> {
             }
             GlobalRestriction { term, axiom, .. } => {
                 self.excluded.insert(axiom);
+                // One diagnosed definition invalidates all uses of its name.
+                if let Axiom::DatatypeDefinition(name, _) = self.ontology.axioms[axiom] {
+                    self.invalid_definitions.insert(name);
+                }
                 (Cause::GlobalRestriction, Some(term))
             }
             IrregularPropertyHierarchy { lower, upper } => {
@@ -118,7 +132,10 @@ impl Reader<'_> {
             NotOwl {
                 triple: [subject, predicate, object],
             } => {
-                self.disputed.extend([subject, predicate, object]);
+                self.disputed.extend([subject, object]);
+                if self.label(predicate) != "http://www.w3.org/1999/02/22-rdf-syntax-ns#type" {
+                    self.disputed.insert(predicate);
+                }
                 (Cause::Residue, None)
             }
             Syntax { .. } | Rule { .. } => (Cause::Residue, None),
@@ -129,6 +146,46 @@ impl Reader<'_> {
 
     fn label(&self, term: Term) -> String {
         (self.name)(term)
+    }
+
+    fn record_repeated_operands(&mut self) {
+        // The mapper emits these canonical axioms when a disjointness or
+        // distinctness form retains just one operand.
+        for (axiom, sources) in self.ontology.axioms.iter().zip(&self.ontology.sources) {
+            if !matches!(
+                axiom,
+                Axiom::SubClassOf(..) | Axiom::ClassAssertion(..) | Axiom::EquivalentClasses(..)
+            ) {
+                continue;
+            }
+            for source in sources {
+                let Some(&triple) = source.triples.first() else {
+                    continue;
+                };
+                let [_, predicate, object] = triple;
+                let repeated = match self.label(predicate).as_str() {
+                    "http://www.w3.org/2002/07/owl#disjointWith"
+                    | "http://www.w3.org/2002/07/owl#propertyDisjointWith"
+                    | "http://www.w3.org/2002/07/owl#differentFrom"
+                    | "http://www.w3.org/2002/07/owl#disjointUnionOf" => true,
+                    "http://www.w3.org/1999/02/22-rdf-syntax-ns#type" => matches!(
+                        self.label(object).as_str(),
+                        "http://www.w3.org/2002/07/owl#AllDisjointClasses"
+                            | "http://www.w3.org/2002/07/owl#AllDisjointProperties"
+                            | "http://www.w3.org/2002/07/owl#AllDifferent"
+                    ),
+                    _ => false,
+                };
+                if repeated {
+                    self.reading
+                        .basis
+                        .insert(StoreReading::RepeatedOperand(Statement {
+                            triple,
+                            graph: source.graph,
+                        }));
+                }
+            }
+        }
     }
 
     fn role(&self, property: ObjProp) -> Role {
@@ -176,29 +233,18 @@ impl Reader<'_> {
         self.reading.premises.push(premise);
     }
 
-    fn definition(
-        &self,
-        term: Term,
-        used: &mut BTreeSet<usize>,
-        active: &mut BTreeSet<Term>,
-    ) -> Result<Vec<QlDatatype>, Cause> {
+    fn definition(&self, term: Term, used: &mut BTreeSet<usize>) -> Result<Vec<QlDatatype>, Cause> {
         let name = self.label(term);
-        if let Some(definitions) = self.definitions.get(&term) {
+        if let Some(&(index, range)) = self.definitions.get(&term) {
+            // Shared OWL membership does not yet guard the RDF language datatype.
             if !self.declared_datatypes.contains(&term)
-                || Datatype::from_iri(&name).is_some()
-                || definitions.len() != 1
-                || !active.insert(term)
+                || self.invalid_definitions.contains(&term)
+                || Datatype::from_iri(&name) == Some(Datatype::LangString)
             {
                 return Err(Cause::GlobalRestriction);
             }
-            let index = definitions[0];
-            if let Axiom::DatatypeDefinition(_, range) = self.ontology.axioms[index] {
-                used.insert(index);
-                let result = self.range(range, used, active);
-                active.remove(&term);
-                return result;
-            }
-            unreachable!("definition index points to its axiom");
+            used.insert(index);
+            return self.range(range, used);
         }
         datatype::from_iri(&name)
             .map(|datatype| vec![datatype])
@@ -211,19 +257,14 @@ impl Reader<'_> {
             })
     }
 
-    fn range(
-        &self,
-        range: RangeId,
-        used: &mut BTreeSet<usize>,
-        active: &mut BTreeSet<Term>,
-    ) -> Result<Vec<QlDatatype>, Cause> {
+    fn range(&self, range: RangeId, used: &mut BTreeSet<usize>) -> Result<Vec<QlDatatype>, Cause> {
         match self.ontology.range(range) {
             DataRange::Literal => Ok(vec![Datatype::Literal]),
-            DataRange::Datatype(term) => self.definition(*term, used, active),
+            DataRange::Datatype(term) => self.definition(*term, used),
             DataRange::And(ranges) => {
                 let mut datatypes = BTreeSet::new();
                 for &range in ranges {
-                    datatypes.extend(self.range(range, used, active)?);
+                    datatypes.extend(self.range(range, used)?);
                 }
                 Ok(datatypes.into_iter().collect())
             }
@@ -236,7 +277,7 @@ impl Reader<'_> {
         range: RangeId,
         used: &mut BTreeSet<usize>,
     ) -> Result<Vec<QlDatatype>, Cause> {
-        self.range(range, used, &mut BTreeSet::new())
+        self.range(range, used)
     }
 
     fn class(&self, expression: ExprId) -> Option<Concept> {
@@ -272,6 +313,17 @@ impl Reader<'_> {
     }
 
     fn superclass(
+        &self,
+        left: &Concept,
+        expression: ExprId,
+        used: &mut BTreeSet<usize>,
+        out: &mut Vec<Clause>,
+    ) -> Result<(), Cause> {
+        self.lower_superclass(left, expression, used, out)
+            .map_err(|cause| self.omission(cause, expression))
+    }
+
+    fn lower_superclass(
         &self,
         left: &Concept,
         expression: ExprId,
@@ -367,6 +419,14 @@ impl Reader<'_> {
             .construct(self.ontology, axiom, cause);
     }
 
+    fn omission(&self, cause: Cause, expression: ExprId) -> Cause {
+        if cause == Cause::OmittedPositive {
+            self.classify(expression)
+        } else {
+            cause
+        }
+    }
+
     fn axiom(&mut self, index: usize, axiom: &Axiom) {
         let result = self.normalise(index, axiom);
         if let Err(cause) = result {
@@ -450,9 +510,12 @@ impl Reader<'_> {
         match axiom {
             Declaration(..) => {}
             SubClassOf(left, right) => {
-                let left = self.subclass(*left, &mut used)?;
-                if left != Concept::Bottom {
-                    self.superclass(&left, *right, &mut used, &mut clauses)?;
+                let concept = self
+                    .subclass(*left, &mut used)
+                    .map_err(|cause| self.omission(cause, *right))?;
+                if concept != Concept::Bottom {
+                    self.superclass(&concept, *right, &mut used, &mut clauses)
+                        .map_err(|cause| self.omission(cause, *left))?;
                 }
             }
             EquivalentClasses(expressions) => {
@@ -541,7 +604,7 @@ impl Reader<'_> {
                 ));
             }
             DatatypeDefinition(term, _) => {
-                self.definition(*term, &mut used, &mut BTreeSet::new())?;
+                self.definition(*term, &mut used)?;
             }
             ClassAssertion(expression, individual) => {
                 if self.ontology.anonymous.contains(individual) {

@@ -331,7 +331,7 @@ impl Compiled {
             .iter()
             .map(|r| {
                 let mut denials = c.pair_clash(&c.up[r], false);
-                denials.extend(c.local_clashes(&succ[r]));
+                denials.extend(c.local_clashes(&succ[r]).into_keys());
                 (r.clone(), denials)
             })
             .collect();
@@ -443,62 +443,69 @@ impl Compiled {
             .collect()
     }
 
-    fn local_clashes(&self, t: &BTreeSet<Concept>) -> BTreeSet<String> {
-        let mut out = BTreeSet::new();
+    fn local_clashes(&self, t: &BTreeSet<Concept>) -> Denials {
+        let mut out = Denials::new();
         if t.contains(&Concept::Bottom) {
-            out.insert("bottom class".to_owned());
+            record(&mut out, "bottom class".to_owned(), Support::Local);
         }
         for left in self.empty.intersection(t) {
-            out.insert(format!("empty class {}", left.id()));
+            record(
+                &mut out,
+                format!("empty class {}", left.id()),
+                Support::Local,
+            );
         }
         for (a, b) in &self.ni {
             if t.contains(a) && t.contains(b) {
                 let (a, b) = ordered(a.id(), b.id());
-                out.insert(format!("disjoint classes {a} and {b}"));
+                record(
+                    &mut out,
+                    format!("disjoint classes {a} and {b}"),
+                    Support::Local,
+                );
             }
         }
         for b in t {
             if let Concept::DataExists(d, f) = b {
                 let labels = self.upd.get(d);
                 if labels.is_some_and(|labels| labels.contains(BOTTOM_DATA)) {
-                    out.insert(format!("bottom data property required by {}", b.id()));
+                    record(
+                        &mut out,
+                        "bottom data property".to_owned(),
+                        Support::Requirement(b.id()),
+                    );
                 }
                 for (left, right) in self.disd.iter().filter(|(a, b)| a <= b) {
                     if labels.is_some_and(|labels| labels.contains(left) && labels.contains(right))
                     {
-                        out.insert(format!(
-                            "disjoint data properties required by {} for {} and {}",
-                            b.id(),
-                            id(left),
-                            id(right)
-                        ));
+                        record(
+                            &mut out,
+                            disjoint_data(left, right),
+                            Support::Requirement(b.id()),
+                        );
                     }
                 }
                 if self.req(d, f).is_none() {
                     let mut ranges = Vec::new();
-                    ranges.extend(f.iter().map(|&t| (t, false, b.id())));
+                    ranges.extend(f.iter().map(|&t| (t, None)));
                     for property in labels.into_iter().flatten() {
                         for range in self.rng.get(property).into_iter().flatten() {
-                            let origin = format!("{} {}", id(property), range_id(range));
-                            ranges.extend(range.iter().map(|&t| (t, true, origin.clone())));
+                            let origin = range_denial(property, range);
+                            ranges.extend(range.iter().map(|&t| (t, Some(origin.clone()))));
                         }
                     }
-                    for (index, (left, inherited, a)) in ranges.iter().enumerate() {
-                        for (right, other_inherited, bname) in &ranges[index + 1..] {
+                    for (index, (left, first)) in ranges.iter().enumerate() {
+                        for (right, second) in &ranges[index + 1..] {
                             if datatype::meet(&[*left, *right]).is_none() {
-                                let show = |is_range: bool, name: &str| {
-                                    if is_range {
-                                        format!("range {name}")
-                                    } else {
-                                        format!("filler {name}")
+                                let denial = match (first, second) {
+                                    (Some(a), Some(b)) if a != b => {
+                                        let (a, b) = ordered(a, b);
+                                        format!("incompatible ranges ({a}) and ({b})")
                                     }
+                                    (Some(range), _) | (_, Some(range)) => range.clone(),
+                                    (None, None) => format!("empty range {}", range_id(f)),
                                 };
-                                let (a, bname) =
-                                    ordered(show(*inherited, a), show(*other_inherited, bname));
-                                out.insert(format!(
-                                    "incompatible required ranges for {} with {a} and {bname}",
-                                    b.id()
-                                ));
+                                record(&mut out, denial, Support::Requirement(b.id()));
                             }
                         }
                     }
@@ -509,15 +516,12 @@ impl Compiled {
     }
 
     /// All violated denials over one closed type, including the denials on generated types.
-    pub fn clash(&self, t: &BTreeSet<Concept>) -> BTreeSet<String> {
+    fn clash(&self, t: &BTreeSet<Concept>) -> Denials {
         let mut out = self.local_clashes(t);
         for b in t {
             if let Concept::Exists(role) = b {
                 for denial in self.bad.get(role).into_iter().flatten() {
-                    out.insert(format!(
-                        "required successor via {} violates {denial}",
-                        role.id()
-                    ));
+                    record(&mut out, denial.clone(), Support::Successor(role.id()));
                 }
             }
         }
@@ -553,23 +557,24 @@ impl Compiled {
     }
 
     /// Denials each model must witness before named assertions are considered.
-    pub fn schema_keys(&self, keys: &mut BTreeSet<ClashKey>) {
-        for inst in self.clash(&self.t0) {
-            keys.insert(ClashKey::new(format!("schema {inst}"), vec![]));
-        }
+    fn schema_keys(&self, keys: &mut KeySupports) {
+        bind(keys, self.clash(&self.t0), &[]);
         // Every diagonal edge carries these labels.
-        for inst in self.pair_clash(&self.diag, true) {
-            keys.insert(ClashKey::new(format!("loop diag {inst}"), vec![]));
+        for denial in self.pair_clash(&self.diag, true) {
+            keys.entry(ClashKey::new(denial, vec![]))
+                .or_default()
+                .insert(Support::Edge);
         }
     }
 }
 
-/// The violated denial and the binding on which it was witnessed.
+/// A repair key identifies the denial and its named binding. A violation on a
+/// generated successor binds the named source. The route and generated type
+/// are supports, so additional routes do not introduce a repair key.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct ClashKey {
     pub denial: String,
     pub individuals: Vec<String>,
-    pub value: Option<Value>,
 }
 
 impl ClashKey {
@@ -577,9 +582,42 @@ impl ClashKey {
         Self {
             denial,
             individuals,
-            value: None,
         }
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum Support {
+    Local,
+    Edge,
+    Successor(String),
+    Requirement(String),
+    RangeValue(String, Value),
+    EqualValue(String, String, Value),
+}
+
+type Denials = BTreeMap<String, BTreeSet<Support>>;
+pub(crate) type KeySupports = BTreeMap<ClashKey, BTreeSet<Support>>;
+
+fn record(out: &mut Denials, denial: String, support: Support) {
+    out.entry(denial).or_default().insert(support);
+}
+
+fn bind(keys: &mut KeySupports, denials: Denials, individuals: &[String]) {
+    for (denial, supports) in denials {
+        keys.entry(ClashKey::new(denial, individuals.to_vec()))
+            .or_default()
+            .extend(supports);
+    }
+}
+
+fn disjoint_data(left: &str, right: &str) -> String {
+    let (left, right) = ordered(id(left), id(right));
+    format!("disjoint data properties {left} and {right}")
+}
+
+fn range_denial(property: &str, range: &[QlDatatype]) -> String {
+    format!("data range {} {}", id(property), range_id(range))
 }
 
 fn range_id(range: &[QlDatatype]) -> String {
@@ -607,7 +645,7 @@ enum Atom {
 fn named_keys(
     c: &Compiled,
     abox: &[&Clause],
-    keys: &mut BTreeSet<ClashKey>,
+    keys: &mut KeySupports,
     stop: &dyn Fn() -> bool,
 ) -> crate::StoreResult<()> {
     let mut atoms: BTreeMap<String, BTreeSet<Atom>> = BTreeMap::new();
@@ -651,10 +689,12 @@ fn named_keys(
             Clause::Different(a, b) => {
                 let ca = singleton(a);
                 if ca == singleton(b) {
-                    keys.insert(ClashKey::new(
+                    keys.entry(ClashKey::new(
                         "different individuals coincide".to_owned(),
                         vec![ca],
-                    ));
+                    ))
+                    .or_default()
+                    .insert(Support::Local);
                 }
             }
             _ => {}
@@ -670,20 +710,16 @@ fn named_keys(
                 Atom::Data(d, v) => c.cl(c.data_seeds(d, v)),
             })
             .collect();
-        for inst in c.clash(&closure) {
-            keys.insert(ClashKey::new(inst, vec![x.clone()]));
-        }
+        bind(keys, c.clash(&closure), std::slice::from_ref(x));
         // Range membership and disjoint properties on asserted values.
         for a in &list {
             let Atom::Data(d, v) = a else { continue };
             for e in c.upd.get(d).cloned().unwrap_or_default() {
                 for g in c.rng.get(&e).cloned().unwrap_or_default() {
                     if !datatype::meet(&g).is_some_and(|t| datatype::member(v, t)) {
-                        let gt = range_id(&g);
-                        keys.insert(ClashKey::new(
-                            format!("value outside {} range {gt}", id(&e)),
-                            vec![x.clone()],
-                        ));
+                        keys.entry(ClashKey::new(range_denial(&e, &g), vec![x.clone()]))
+                            .or_default()
+                            .insert(Support::RangeValue(d.clone(), v.clone()));
                     }
                 }
             }
@@ -703,16 +739,9 @@ fn named_keys(
                 for e1 in &left_properties {
                     for e2 in &right_properties {
                         if c.disd.contains(&(e1.clone(), e2.clone())) {
-                            let (lo, hi) = if e1 <= e2 { (e1, e2) } else { (e2, e1) };
-                            keys.insert(ClashKey {
-                                denial: format!(
-                                    "equal values on disjoint data properties {} and {}",
-                                    id(lo),
-                                    id(hi)
-                                ),
-                                individuals: vec![x.clone(), x.clone()],
-                                value: Some(v1.clone()),
-                            });
+                            keys.entry(ClashKey::new(disjoint_data(e1, e2), vec![x.clone()]))
+                                .or_default()
+                                .insert(Support::EqualValue(d1.clone(), d2.clone(), v1.clone()));
                         }
                     }
                 }
@@ -727,15 +756,15 @@ fn named_keys(
         for role in rs {
             labels.extend(c.up_of(role));
         }
-        for inst in c.pair_clash(&labels, looped) {
-            if looped {
-                keys.insert(ClashKey::new(format!("loop {inst}"), vec![x.clone()]));
+        for denial in c.pair_clash(&labels, looped) {
+            let individuals = if looped {
+                vec![x.clone()]
             } else {
-                keys.insert(ClashKey::new(
-                    format!("pair {inst}"),
-                    vec![x.clone(), y.clone()],
-                ));
-            }
+                vec![x.clone(), y.clone()]
+            };
+            keys.entry(ClashKey::new(denial, individuals))
+                .or_default()
+                .insert(Support::Edge);
         }
     }
     Ok(())
@@ -745,10 +774,10 @@ fn named_keys(
 pub(super) fn all_keys(
     items: &[&Clause],
     stop: &dyn Fn() -> bool,
-) -> crate::StoreResult<BTreeSet<ClashKey>> {
+) -> crate::StoreResult<KeySupports> {
     let abox: Vec<&Clause> = items.iter().copied().filter(|i| i.abox()).collect();
     let c = Compiled::new(items, stop)?;
-    let mut keys = BTreeSet::new();
+    let mut keys = KeySupports::new();
     c.schema_keys(&mut keys);
     named_keys(&c, &abox, &mut keys, stop)?;
     Ok(keys)

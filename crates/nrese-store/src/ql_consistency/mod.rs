@@ -15,7 +15,7 @@ use nrese_rdf::Term as RdfTerm;
 use crate::dl::{query, source};
 use crate::{StoreError, StoreResult};
 
-use kernel::ClashKey;
+use kernel::{ClashKey, KeySupports};
 use witness::{Evidence, OwlValues, Premise, ValueRead};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -74,9 +74,16 @@ pub(crate) enum Verdict {
     Undecided,
 }
 
+#[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum StoreReading {
+    UndeclaredProperty(String),
+    RepeatedOperand(Statement),
+}
+
 #[derive(Debug)]
 pub(crate) struct Certificate {
     pub keys: BTreeSet<ClashKey>,
+    pub supports: KeySupports,
     pub statements: BTreeSet<Statement>,
     pub value_reads: BTreeSet<ValueRead>,
 }
@@ -84,9 +91,11 @@ pub(crate) struct Certificate {
 #[derive(Debug)]
 pub(crate) struct QlAssessment {
     pub verdict: Verdict,
+    pub basis: BTreeSet<StoreReading>,
     pub omissions: Omissions,
     pub unresolved: BTreeSet<TermId>,
     pub keys: BTreeSet<ClashKey>,
+    pub supports: KeySupports,
     pub certificate: Option<Certificate>,
 }
 
@@ -123,6 +132,7 @@ fn decide_with_evidence(
     let admission::Reading {
         premises,
         mut omissions,
+        basis,
     } = admission::read(&ontology, &name, stop, evidence)?;
     if let Some(term) = invalid {
         omissions.value_gap(term.raw(), Cause::InvalidLiteral);
@@ -134,20 +144,21 @@ fn decide_with_evidence(
         omissions.note(Cause::CustomRules);
     }
     let clauses = premises.iter().flat_map(|p| &p.clauses).collect::<Vec<_>>();
-    let keys = kernel::all_keys(&clauses, stop)?;
-    let certificate = if keys.is_empty() {
+    let supports = kernel::all_keys(&clauses, stop)?;
+    let certificate = if supports.is_empty() {
         None
     } else {
         let eligible = |p: &&Premise| p.sound && (p.local || binding.unresolved.is_empty());
         let proof = premises.iter().filter(eligible).collect::<Vec<_>>();
-        let proof_keys = if proof.len() == premises.len() {
-            keys.clone()
+        let proof_supports = if proof.len() == premises.len() {
+            supports.clone()
         } else {
             let clauses = proof.iter().flat_map(|p| &p.clauses).collect::<Vec<_>>();
             kernel::all_keys(&clauses, stop)?
         };
-        (!proof_keys.is_empty()).then(|| Certificate {
-            keys: proof_keys,
+        (!proof_supports.is_empty()).then(|| Certificate {
+            keys: proof_supports.keys().cloned().collect(),
+            supports: proof_supports,
             statements: proof
                 .iter()
                 .flat_map(|p| p.support.iter().copied())
@@ -161,16 +172,22 @@ fn decide_with_evidence(
     check_stop(stop)?;
     let verdict = if certificate.is_some() {
         Verdict::Inconsistent
-    } else if keys.is_empty() && omissions.causes.is_empty() {
+    } else if supports.is_empty() && omissions.causes.is_empty() {
         Verdict::Consistent
     } else {
         Verdict::Undecided
     };
     Ok(QlAssessment {
         verdict,
+        basis: if verdict == Verdict::Consistent {
+            basis
+        } else {
+            BTreeSet::new()
+        },
         omissions,
         unresolved: binding.unresolved.clone(),
-        keys,
+        keys: supports.keys().cloned().collect(),
+        supports,
         certificate,
     })
 }

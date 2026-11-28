@@ -180,6 +180,7 @@ impl Reads {
 pub(super) fn data(
     reading: &mut Reading,
     facts: Vec<DataAssertion>,
+    name: &dyn Fn(Term) -> String,
     stop: &dyn Fn() -> bool,
     evidence: &dyn Evidence,
 ) -> crate::StoreResult<()> {
@@ -214,7 +215,9 @@ pub(super) fn data(
     }
     for (source, facts) in sources {
         super::check_stop(stop)?;
-        data_at_source(reading, &source, facts, &compiled, &datatypes, evidence);
+        data_at_source(
+            reading, &source, facts, &compiled, &datatypes, evidence, name,
+        );
     }
     Ok(())
 }
@@ -226,6 +229,7 @@ fn data_at_source(
     compiled: &Compiled,
     datatypes: &BTreeMap<String, BTreeSet<QlDatatype>>,
     evidence: &dyn Evidence,
+    name: &dyn Fn(Term) -> String,
 ) {
     let mut reads = BTreeMap::<Term, Reads>::new();
     let mut identities = BTreeSet::new();
@@ -329,9 +333,12 @@ fn data_at_source(
             .iter()
             .any(|fact| reads[&fact.term].gap || fact.value.is_none())
         {
-            reading
-                .premises
-                .push(translate(source, group, assertions, evidence));
+            reading.premises.push(translate(
+                source,
+                group.into_iter().map(name).collect(),
+                assertions,
+                evidence,
+            ));
         } else {
             for mut fact in assertions {
                 let value = fact.value.take().expect("the value is represented");
@@ -347,7 +354,7 @@ fn data_at_source(
 
 fn translate(
     source: &str,
-    terms: BTreeSet<Term>,
+    terms: BTreeSet<String>,
     facts: Vec<DataAssertion>,
     evidence: BTreeSet<ValueRead>,
 ) -> Premise {

@@ -417,3 +417,304 @@ fn cancelled_or_budget_refused_assessment_returns_a_resource_error() {
             .is_some()
     );
 }
+
+#[test]
+fn an_omitted_subclass_direction_with_a_denial_is_negative() {
+    let mut failures = Vec::new();
+    for right in ["owl:Nothing", "[ a owl:Class ; owl:complementOf :C ]"] {
+        let result = assess(&format!(
+            ":p a owl:ObjectProperty . :B a owl:Class . :C a owl:Class .
+             :a a owl:NamedIndividual ; :p :b . :b a owl:NamedIndividual, :B .
+             [ a owl:Restriction ; owl:onProperty :p ; owl:someValuesFrom :B ] rdfs:subClassOf {right} ."
+        ));
+        verify(
+            right,
+            &result,
+            Verdict::Undecided,
+            Some(Cause::OmittedNegative),
+            &mut failures,
+        );
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+#[test]
+fn two_routes_to_one_denial_keep_the_same_repair_key() {
+    let object = "
+        :p a owl:ObjectProperty ; rdfs:range :C .
+        :q a owl:ObjectProperty ; rdfs:range :C .
+        :C a owl:Class ; rdfs:subClassOf owl:Nothing .
+        :A a owl:Class ; rdfs:subClassOf [ a owl:Restriction ; owl:onProperty :p ; owl:someValuesFrom owl:Thing ] .
+        :B a owl:Class ; rdfs:subClassOf [ a owl:Restriction ; owl:onProperty :q ; owl:someValuesFrom owl:Thing ] .
+        :a a owl:NamedIndividual, :A .";
+    let data = r#"
+        :d a owl:DatatypeProperty ; rdfs:range xsd:string .
+        :B a owl:Class ; rdfs:subClassOf [ a owl:Restriction ; owl:onProperty :d ; owl:someValuesFrom xsd:integer ] .
+        :a a owl:NamedIndividual ; :d "1.5"^^xsd:decimal ."#;
+    let mut failures = Vec::new();
+    for (name, base, extra) in [
+        ("object", object, ":a a :B ."),
+        ("data", data, r#":a :d "1"^^xsd:integer ."#),
+    ] {
+        let before = assess(base);
+        let after = assess(&format!("{base} {extra}"));
+        assert_eq!(before.verdict, Verdict::Inconsistent);
+        assert_eq!(after.verdict, Verdict::Inconsistent);
+        if before.keys.len() != 1 || before.keys != after.keys {
+            failures.push(format!("{name}: {:?} -> {:?}", before.keys, after.keys));
+        } else {
+            let key = before.keys.first().unwrap();
+            assert!(before.supports[key].is_subset(&after.supports[key]));
+            assert!(after.supports[key].len() > before.supports[key].len());
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// OWL 2 Profiles, sections 3.2.3 and 3.2.4, admit a data existential
+/// with an allowed datatype in a subclass position.
+#[test]
+fn a_qualified_data_existential_is_admitted_on_the_left() {
+    let result = assess("
+        :d a owl:DatatypeProperty . :A a owl:Class .
+        [ a owl:Restriction ; owl:onProperty :d ; owl:someValuesFrom xsd:integer ] rdfs:subClassOf :A .");
+    assert_eq!(result.verdict, Verdict::Consistent);
+    assert!(result.omissions.causes.is_empty());
+}
+
+#[test]
+fn consistency_names_undeclared_property_and_single_repeated_operand() {
+    let inferred = assess(":p rdfs:domain :C . :a :p :b .");
+    assert_eq!(inferred.verdict, Verdict::Consistent);
+    let repeated = assess(":C a owl:Class ; owl:disjointWith :C .");
+    assert_eq!(repeated.verdict, Verdict::Consistent);
+    let multiple = assess("[] a owl:AllDifferent ; owl:members (:a :a :b) .");
+    assert_eq!(multiple.verdict, Verdict::Consistent);
+    assert!(multiple.basis.is_empty());
+    assert_eq!(
+        inferred.basis,
+        [StoreReading::UndeclaredProperty(
+            "http://example.com/p".into()
+        )]
+        .into()
+    );
+    assert_eq!(repeated.basis.len(), 1);
+    assert!(matches!(
+        repeated.basis.first(),
+        Some(StoreReading::RepeatedOperand(_))
+    ));
+}
+
+#[test]
+fn a_guard_excludes_a_reading_that_an_unresolved_import_could_change() {
+    let snapshot = dataset([":o a owl:Ontology ; owl:imports :missing .
+        :p rdfs:domain owl:Nothing . :a :p :b ."]);
+    let missing = snapshot
+        .lookup(NamedNodeRef::new_unchecked("http://example.com/missing").into())
+        .unwrap();
+    let result = decide(
+        &snapshot,
+        Binding {
+            budget: &Budget::unlimited(),
+            unresolved: &[missing].into(),
+            custom_rules: false,
+        },
+        &|| false,
+    )
+    .unwrap();
+    assert!(!result.keys.is_empty(), "the full reading clashes");
+    assert_eq!(result.verdict, Verdict::Undecided);
+    assert!(result.certificate.is_none());
+}
+
+#[test]
+fn a_guard_excludes_a_premise_that_names_a_disputed_class() {
+    let result = assess(
+        "
+        :C a owl:Class, rdfs:Datatype ; rdfs:subClassOf owl:Nothing .
+        :a a owl:NamedIndividual, :C .",
+    );
+    assert!(!result.keys.is_empty(), "the full reading clashes");
+    assert!(result.omissions.causes.contains(&Cause::TwoKinds));
+    assert_eq!(result.verdict, Verdict::Undecided);
+    assert!(result.certificate.is_none());
+}
+
+#[test]
+fn opaque_value_helper_keys_are_stable_across_dictionary_orders() {
+    let contradiction = r#"
+        :p a owl:DatatypeProperty ; owl:propertyDisjointWith :q .
+        :q a owl:DatatypeProperty .
+        :a a owl:NamedIndividual ; :p "v"^^:opaque ; :q "v"^^:opaque ."#;
+    let snapshots = [
+        dataset([contradiction]),
+        dataset([
+            r#":extra a owl:AnnotationProperty . :x :extra "other"^^:another ."#,
+            contradiction,
+        ]),
+    ];
+    let value =
+        Literal::new_typed_literal("v", NamedNode::new_unchecked("http://example.com/opaque"));
+    assert_ne!(
+        snapshots[0].lookup(value.as_ref().into()),
+        snapshots[1].lookup(value.as_ref().into())
+    );
+    let [first, second] = snapshots.map(|snapshot| {
+        decide(
+            &snapshot,
+            Binding {
+                budget: &Budget::unlimited(),
+                unresolved: &BTreeSet::new(),
+                custom_rules: false,
+            },
+            &|| false,
+        )
+        .unwrap()
+    });
+    assert_eq!(first.verdict, Verdict::Inconsistent);
+    assert_eq!(second.verdict, Verdict::Inconsistent);
+    assert_eq!(first.keys, second.keys);
+    assert_eq!(first.supports, second.supports);
+}
+
+#[test]
+fn a_certificate_names_its_assertion_range_and_exact_value_reads() {
+    let decimal = "0.1234567890123456789012345678901234567891";
+    let snapshot = dataset([format!(
+        r#"
+        {DATA_PROPERTIES} {DATA_DISJOINT}
+        :p rdfs:range xsd:integer . :a :p "{decimal}"^^xsd:decimal ; :q "0.5"^^xsd:decimal .
+    "#
+    )]);
+    let assess_snapshot = |snapshot: &Snapshot| {
+        decide(
+            snapshot,
+            Binding {
+                budget: &Budget::unlimited(),
+                unresolved: &BTreeSet::new(),
+                custom_rules: false,
+            },
+            &|| false,
+        )
+        .unwrap()
+    };
+    let term = |snapshot: &Snapshot, iri: &str| {
+        snapshot
+            .lookup(NamedNodeRef::new_unchecked(iri).into())
+            .unwrap()
+            .raw()
+    };
+    let value =
+        Literal::new_typed_literal(decimal, NamedNode::new_unchecked(Datatype::Decimal.iri()));
+    let value = snapshot.lookup(value.as_ref().into()).unwrap().raw();
+    let cert = assess_snapshot(&snapshot).certificate.unwrap();
+    assert!(
+        cert.value_reads
+            .contains(&ValueRead::Membership(value, Datatype::Integer, false))
+    );
+    let p = term(&snapshot, "http://example.com/p");
+    let a = term(&snapshot, "http://example.com/a");
+    let range = term(&snapshot, "http://www.w3.org/2000/01/rdf-schema#range");
+    let integer = term(&snapshot, &Datatype::Integer.iri());
+    assert!(
+        cert.statements
+            .iter()
+            .any(|s| s.triple == [p, range, integer])
+    );
+    assert!(cert.statements.iter().any(|s| s.triple == [a, p, value]));
+
+    let snapshot = dataset([format!("{DATA_PROPERTIES} {DATA_DISJOINT} {SAME_NUMBER}")]);
+    let cert = assess_snapshot(&snapshot).certificate.unwrap();
+    let values = [("1.0", Datatype::Decimal), ("01", Datatype::Integer)].map(|(text, datatype)| {
+        let literal = Literal::new_typed_literal(text, NamedNode::new_unchecked(datatype.iri()));
+        snapshot.lookup(literal.as_ref().into()).unwrap().raw()
+    });
+    assert!(cert.value_reads.contains(&ValueRead::Identity(
+        values[0].min(values[1]),
+        values[0].max(values[1])
+    )));
+}
+
+#[test]
+fn value_gaps_name_both_literals_whose_identity_was_unavailable() {
+    let times = [
+        "2000-01-01T00:00:00.0000000000000000001Z",
+        "2000-01-01T00:00:00.0000000000000000002Z",
+    ];
+    let snapshot = dataset([format!(
+        r#"
+        {DATA_PROPERTIES} {DATA_DISJOINT} :a :p "{}"^^xsd:dateTimeStamp ; :q "{}"^^xsd:dateTimeStamp .
+    "#,
+        times[0], times[1]
+    )]);
+    let result = decide(
+        &snapshot,
+        Binding {
+            budget: &Budget::unlimited(),
+            unresolved: &BTreeSet::new(),
+            custom_rules: false,
+        },
+        &|| false,
+    )
+    .unwrap();
+    let expected = times.map(|text| {
+        let literal = Literal::new_typed_literal(
+            text,
+            NamedNode::new_unchecked(Datatype::DateTimeStamp.iri()),
+        );
+        (
+            snapshot.lookup(literal.as_ref().into()).unwrap().raw(),
+            [Cause::Unsupported].into(),
+        )
+    });
+    assert_eq!(result.verdict, Verdict::Undecided);
+    assert_eq!(result.omissions.values, expected.into());
+}
+
+#[test]
+fn a_stray_typing_diagnostic_leaves_unrelated_class_assertions_eligible() {
+    let snapshot =
+        dataset([":x a :Unused . :A a owl:Class ; rdfs:subClassOf owl:Nothing . :a a :A ."]);
+    let mut ontology =
+        source::read_snapshot(&snapshot, &Budget::unlimited(), &Treatments::default()).unwrap();
+    let term = |iri: &str| {
+        snapshot
+            .lookup(NamedNodeRef::new_unchecked(iri).into())
+            .unwrap()
+            .raw()
+    };
+    ontology.diagnostics.push(nrese_owl::Diagnostic::NotOwl {
+        triple: [
+            term("http://example.com/x"),
+            term("http://www.w3.org/1999/02/22-rdf-syntax-ns#type"),
+            term("http://example.com/Unused"),
+        ],
+    });
+    let name = |term| {
+        let Some(RdfTerm::NamedNode(iri)) = snapshot.decode(TermId::from_raw(term)) else {
+            panic!("expected a named node");
+        };
+        iri.into_string()
+    };
+    let reading = admission::read(&ontology, &name, &|| false, &OwlValues).unwrap();
+    assert!(reading.omissions.causes.contains(&Cause::Residue));
+    let clauses = reading
+        .premises
+        .iter()
+        .filter(|p| p.sound)
+        .flat_map(|p| &p.clauses)
+        .collect::<Vec<_>>();
+    assert!(!kernel::all_keys(&clauses, &|| false).unwrap().is_empty());
+}
+
+#[test]
+fn a_language_tagged_value_keeps_its_builtin_datatype() {
+    let result = assess(
+        "
+        rdf:langString a rdfs:Datatype ; owl:equivalentClass xsd:integer .
+        :p a owl:DatatypeProperty ; rdfs:range rdf:langString .
+        :a a owl:NamedIndividual ; :p \"hello\"@en .",
+    );
+    assert_eq!(result.verdict, Verdict::Undecided, "{:?}", result.omissions);
+    assert!(result.omissions.causes.contains(&Cause::GlobalRestriction));
+}
