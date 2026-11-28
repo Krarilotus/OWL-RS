@@ -489,6 +489,49 @@ fn a_query_on_an_inconsistent_ql_publication_reports_the_clash() {
     assert!(claim.reasons.iter().any(|r| r.text.contains("quarantine")));
 }
 
+/// A rules hold ranks before the QL omission reason in the public read claim.
+#[test]
+fn a_rules_hold_ranks_before_the_undecided_ql_reason() {
+    let store = StoreService::new(StoreConfig::in_memory()).unwrap();
+    load(&store, ":A a owl:Class . :a a :A .");
+    let user = nrese_reasoner::UserRules::pie("user.pie",
+        "Prefices { rdf : http://www.w3.org/1999/02/22-rdf-syntax-ns# }\nRules {\nConsistency: require\n  x <rdf:type> <http://example.com/A>\n  ---\n}".to_owned(),
+    ).unwrap();
+    let program = ReasonerConfig::for_mode(ReasoningMode::Owl2Ql)
+        .with_rules(Some(Arc::new(user)))
+        .unwrap()
+        .materialised_program()
+        .unwrap();
+    store.rematerialise(program).unwrap();
+    assert!(store.is_quarantined());
+    assert_eq!(
+        store
+            .publication_report()
+            .claim
+            .ql_report()
+            .unwrap()
+            .verdict,
+        "undecided"
+    );
+    let result = store
+        .execute_query(&SparqlQueryRequest::all(format!(
+            "{PREFIXES} SELECT ?t WHERE {{ :a a ?t }}"
+        )))
+        .unwrap();
+    let claim = result.completeness.unwrap();
+    assert!(
+        claim
+            .consistency_reason()
+            .is_some_and(|reason| reason.contains("quarantine")),
+        "{}",
+        claim.header()
+    );
+    assert_eq!(
+        claim.reasons.first().map(|reason| reason.text.as_str()),
+        claim.consistency_reason()
+    );
+}
+
 /// A complete service decision can report a clash without saying the service result
 /// is incomplete (read contract, consistency independent of coverage).
 #[test]

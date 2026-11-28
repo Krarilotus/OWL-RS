@@ -132,6 +132,8 @@ pub struct StoreService {
     supports: std::sync::Arc<crate::support::Supports>,
     /// The `owl2-dl` mode's state ([`crate::dl`]).
     dl: std::sync::Arc<crate::dl::Dl>,
+    /// The envelope for OWL 2 QL state held by published read bases.
+    ql_kept: std::sync::Arc<nrese_exec::Budget>,
     /// Why the store can't serve any more until the server restarts, if it can't
     /// ([`Self::unavailable`]): its state is neither the one before a failed change nor the
     /// one after it. Set once.
@@ -688,6 +690,15 @@ impl StoreService {
             std::sync::Arc::clone(&namespaces),
             std::sync::Arc::clone(&settings.search_scope),
         ));
+        // Kept data shares the catalog's query budget without request credit.
+        let kept = || {
+            std::sync::Arc::new(
+                nrese_exec::Envelope::exact(None, settings.runtime.query_memory()).part(),
+            )
+        };
+        engine.charge_statistics_to(kept());
+        let ql_kept = kept();
+        let dl_kept = kept();
         let service = Self {
             process_memory,
             capacity: nrese_exec::memory::capacity,
@@ -698,6 +709,7 @@ impl StoreService {
             running: std::sync::Arc::default(),
             supports: std::sync::Arc::new(supports),
             dl: std::sync::Arc::default(),
+            ql_kept,
             config,
             engine,
             preloaded_ontology,
@@ -717,18 +729,8 @@ impl StoreService {
         if service.config.replica {
             service.dl.set_replica();
         }
-        // The planner's statistics are the store's, shared by its requests: an envelope of
-        // their own within the catalog's budget, exact (no request's credit: it lives as long
-        // as the store).
-        let kept = || nrese_exec::Envelope::exact(None, service.runtime().query_memory());
-        service
-            .engine
-            .charge_statistics_to(std::sync::Arc::new(kept().part()));
         // So are the owl2-dl bounds' U1 and read views (SYN-61), the same way.
-        service
-            .dl
-            .bounds
-            .set_kept(std::sync::Arc::new(kept().part()));
+        service.dl.bounds.set_kept(dl_kept);
         // Under the writer slot, as every change of the certificate (Q06 remainder, invariant C).
         let tx = service.engine.transaction();
         let writer = tx.writer().expect("a transaction holds the writer slot");
@@ -748,7 +750,7 @@ impl StoreService {
                     &service.operation_memory(),
                     &|| memory.exceeded(),
                     None,
-                    service.operation_memory(),
+                    std::sync::Arc::clone(&service.ql_kept),
                 );
                 let ql = match ql {
                     Err(error)
@@ -881,7 +883,7 @@ impl StoreService {
                 budget,
                 stop,
                 invalid,
-                self.operation_memory(),
+                std::sync::Arc::clone(&self.ql_kept),
             )?
         };
         #[cfg(any(debug_assertions, test))]
@@ -3719,7 +3721,7 @@ impl StoreService {
         let undecided = (violations > 0 && self.dl.active())
             .then(|| self.dl.undecided(base, &self.config.dl.treatments))
             .flatten();
-        let kept = self.operation_memory();
+        let kept = std::sync::Arc::clone(&self.ql_kept);
         let ql = self.ql_assessment(
             base,
             &rules.name(),

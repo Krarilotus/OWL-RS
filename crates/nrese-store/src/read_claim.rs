@@ -66,8 +66,14 @@ impl Claim {
     fn note(&mut self, source: &'static str, reason: &str) {
         self.reported = true;
         // Keep the primary reason for an undecided answer, with room for the
-        // mandatory reason among the first entries that the header can show.
-        let at = usize::from(!self.status.reasons.is_empty());
+        // mandatory reason in the header. A rules hold ranks ahead of QL omissions.
+        let after_primary = reason != QUARANTINE
+            || !self
+                .status
+                .reasons
+                .iter()
+                .any(|reason| reason.text.starts_with(QL_UNDECIDED));
+        let at = usize::from(after_primary && !self.status.reasons.is_empty());
         let reason = match self
             .status
             .reasons
@@ -394,7 +400,7 @@ impl StoreService {
             crate::ql_consistency::Verdict::Inconsistent => {
                 Some(if restricted { QL_SCOPE_HOLD } else { QL_CLASH }.to_owned())
             }
-            crate::ql_consistency::Verdict::Undecided if !restricted => claim
+            crate::ql_consistency::Verdict::Undecided if !restricted && !base.held => claim
                 .consistency_reason()
                 .filter(|reason| {
                     reason.starts_with(QL_UNDECIDED) || reason.starts_with(QL_PREMISE_UNDECIDED)

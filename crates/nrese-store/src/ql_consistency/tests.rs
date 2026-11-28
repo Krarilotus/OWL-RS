@@ -237,6 +237,74 @@ fn maintenance_keeps_an_annotation_write_local() {
     }
 }
 
+fn check_shacl_reading(base: &str, delta: &str, expected: &[bool]) {
+    let store = StoreService::new(StoreConfig::in_memory()).unwrap();
+    let shacl = "@prefix sh: <http://www.w3.org/ns/shacl#> .";
+    let mut tx = store.engine().transaction();
+    for quad in raw_quads(&format!("{shacl} {base}")) {
+        tx.insert(quad.as_ref());
+    }
+    tx.commit().unwrap();
+    let budget = Budget::unlimited();
+    let unresolved = BTreeSet::new();
+    let binding = || Binding {
+        budget: &budget,
+        unresolved: &unresolved,
+        custom_rules: false,
+    };
+    let mut before = decide(&store.engine().snapshot(), binding(), &|| false).unwrap();
+    let change = raw_quads(&format!("{shacl} {delta}"));
+    for (i, &undeclared) in expected.iter().enumerate() {
+        let mut tx = store.engine().transaction();
+        if i == 0 {
+            tx.insert(change[0].as_ref());
+        } else {
+            tx.remove(change[0].as_ref());
+        }
+        let snapshot = tx.pending_snapshot();
+        let fresh = decide(&snapshot, binding(), &|| false).unwrap();
+        assert_eq!(
+            fresh.basis.contains(&StoreReading::UndeclaredProperty(
+                "http://www.w3.org/ns/shacl#path".to_owned()
+            )),
+            undeclared
+        );
+        let kept = before.maintain(&tx, &|| false).unwrap();
+        let next = if before.unchanged(&tx, &|| false).unwrap() {
+            &before
+        } else if let Some(kept) = &kept {
+            kept
+        } else {
+            let invalid = before.invalid_after(&tx, &|| false).unwrap().unwrap();
+            let next = decide_from_witness(&snapshot, binding(), &|| false, invalid).unwrap();
+            next.assert_fresh(&fresh);
+            tx.commit().unwrap();
+            before = next;
+            continue;
+        };
+        next.assert_fresh(&fresh);
+        panic!("a delta that can change the SHACL reading must go fresh");
+    }
+}
+
+#[test]
+fn maintenance_rereads_shacl_content_when_its_property_is_named() {
+    check_shacl_reading(
+        ":q a owl:ObjectProperty . :x :q sh:path .",
+        ":a sh:path :b .",
+        &[true],
+    );
+}
+
+#[test]
+fn maintenance_rereads_shacl_content_when_the_header_names_its_property() {
+    check_shacl_reading(
+        "<urn:ontology> a owl:Ontology . :S sh:path :p .",
+        "<urn:ontology> :note sh:path .",
+        &[true, false],
+    );
+}
+
 /// HS-1 and HS-1r in design §4 require fresh compilation in both directions.
 #[test]
 fn maintenance_recompiles_the_helper_schema_in_both_directions() {
@@ -291,7 +359,7 @@ fn maintenance_recompiles_the_helper_schema_in_both_directions() {
 fn maintenance_charges_the_published_sources() {
     use std::fmt::Write as _;
     use std::sync::Arc;
-    let runtime = Arc::new(crate::Runtime::new(64 << 20, 0));
+    let runtime = Arc::new(crate::Runtime::new(64 << 20, 8 << 20));
     let config = StoreConfig {
         process_memory_bytes: crate::ProcessMemory::Bytes(0),
         ..StoreConfig::in_memory()
@@ -306,7 +374,7 @@ fn maintenance_charges_the_published_sources() {
         tx.insert(quad.as_ref());
     }
     tx.commit().unwrap();
-    let budget = runtime.memory().unwrap();
+    let budget = runtime.query_memory().unwrap();
     let before = budget.used();
     store
         .rematerialise(nrese_reasoner::rulesets::Ruleset::Owl2Ql)

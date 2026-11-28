@@ -1000,11 +1000,11 @@ fn a_redeclaring_commit_in_quarantine_checks_inverse_property_clashes() {
 fn a_harmless_declaration_does_not_reject_old_clashes() {
     use std::fmt::Write as _;
 
-    // The full read of the 5,000-clash schema write peaked at 395,752 bytes.
-    // Give that scratch allocation room under the shared cap.
+    // The shared cap covers the retained bases on both sides of the write
+    // as well as the 395,752-byte scratch peak measured for the schema read.
     let store = Arc::new(
         StoreService::new(StoreConfig {
-            total_query_memory_bytes: 416 << 10,
+            total_query_memory_bytes: 64 << 20,
             ..crate::support::in_memory_store_config()
         })
         .unwrap(),

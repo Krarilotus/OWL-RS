@@ -180,6 +180,19 @@ impl Guard {
             .map(|(name, data)| (name.as_str(), *data))
     }
 
+    /// The mapper's SHACL classification depends on the whole asserted view.
+    /// A SHACL predicate can enter or leave its content vocabulary, and an
+    /// occurrence in a subject or object can switch off the content reading.
+    /// Header annotations also take part in that second check.
+    fn changes_mapping(&self, q: EncodedQuad, decode: &Decode<'_>) -> bool {
+        self.headers.contains(&q.subject.raw())
+            || [q.subject, q.predicate, q.object].into_iter().any(|term| {
+                term.kind() == TermKind::Iri
+                    && iri(decode, term.raw())
+                        .is_some_and(|name| nrese_owl::is_shacl_property(&name))
+            })
+    }
+
     /// The RDF mapper reads declared and built-in annotations past the
     /// logical view. A conflicting use or a structural footprint needs its
     /// full read, as does a change to the lexical witness.
@@ -190,9 +203,7 @@ impl Guard {
         };
         nrese_owl::may_name_annotation(&predicate)
             && (self.annotations.contains(&p)
-                || nrese_owl::BUILTIN_ANNOTATIONS.contains(&predicate.as_str())
-                || nrese_owl::is_shacl_property(&predicate)
-                || self.headers.contains(&s))
+                || nrese_owl::BUILTIN_ANNOTATIONS.contains(&predicate.as_str()))
             && !self.logical_properties.contains(&p)
             && !self.locked.contains(&[s, p, o])
             && [s, p, o].into_iter().all(|term| self.term_is_clear(term))
@@ -425,7 +436,9 @@ impl State {
         let decode = |id| tx.decode(id);
         for q in tx.deleted().chain(tx.inserted()) {
             check_stop(stop)?;
-            if !self.schema.guard.inert_annotation(q, &decode) {
+            if !self.schema.guard.inert_annotation(q, &decode)
+                || self.schema.guard.changes_mapping(q, &decode)
+            {
                 return Ok(false);
             }
         }
@@ -878,6 +891,9 @@ impl State {
             .chain(tx.inserted().map(|q| (true, q)))
         {
             check_stop(stop)?;
+            if self.schema.guard.changes_mapping(quad, &decode) {
+                return Ok(None);
+            }
             if self.schema.guard.inert_annotation(quad, &decode) {
                 continue;
             }
