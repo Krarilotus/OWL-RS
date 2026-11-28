@@ -26,8 +26,8 @@ use std::cmp::Ordering;
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
-use nrese_engine::{EncodedQuad, EqualityClasses, GraphSelector, TermId};
-use nrese_exec::{Budget, ChargedMap, ChargedVec, Reservation};
+use nrese_engine::{EncodedQuad, EqualityClasses, GraphSelector, Snapshot, TermId};
+use nrese_exec::{Budget, ChargedMap, ChargedVec, POLL_UNITS, Reservation};
 use nrese_rdf::Term;
 use nrese_sparql::{QueryEvaluationError, ReadView, Resources};
 
@@ -91,11 +91,8 @@ fn validate_changes_within<A: ReadView + Sync, B: ReadView + Sync>(
     resources: &Resources,
     route_limit: usize,
 ) -> Result<ValidationReport, QueryEvaluationError> {
-    crate::require_strict_views(&[before.snapshot(), after.snapshot()])?;
+    crate::require_strict_views(before.reads_canonically() | after.reads_canonically())?;
     resources.check()?;
-    if equality_changes(before, after) {
-        return validate_data_full(before, after, shapes, data, resources);
-    }
     if let Some(report) =
         validate_data_incrementally(before, after, shapes, data, changed, resources, route_limit)?
     {
@@ -114,9 +111,12 @@ fn validate_data_incrementally<A: ReadView + Sync, B: ReadView + Sync>(
     resources: &Resources,
     route_limit: usize,
 ) -> Result<Option<ValidationReport>, QueryEvaluationError> {
-    let snapshot = before.snapshot().and(after.snapshot());
-    let classes = match snapshot.filter(|_| !changed.is_empty()) {
-        Some(snapshot) => snapshot
+    let snapshots = before.snapshot().zip(after.snapshot());
+    if equality_changes(snapshots) {
+        return Ok(None);
+    }
+    let classes = match snapshots.filter(|_| !changed.is_empty()) {
+        Some((snapshot, _)) => snapshot
             .equality_classes_visiting(&|_| resources.check().is_ok())
             .map_err(|_| QueryEvaluationError::Cancelled)?
             .filter(|classes| !classes.is_empty()),
@@ -301,11 +301,8 @@ fn validate_data_incrementally<A: ReadView + Sync, B: ReadView + Sync>(
     report.map(Some)
 }
 
-fn equality_changes(before: &impl ReadView, after: &impl ReadView) -> bool {
-    let (Some(before), Some(after)) = (before.snapshot(), after.snapshot()) else {
-        return false;
-    };
-    !before.shares_equality(after)
+fn equality_changes(snapshots: Option<(&Snapshot, &Snapshot)>) -> bool {
+    snapshots.is_some_and(|(before, after)| !before.shares_equality(after))
 }
 
 fn validate_data_full<A: ReadView + Sync, B: ReadView + Sync>(
@@ -350,7 +347,7 @@ pub fn validate_shapes_change<A: ReadView + Sync, B: ReadView + Sync>(
     data: Selection,
     resources: &Resources,
 ) -> Result<ValidationReport, QueryEvaluationError> {
-    crate::require_strict_views(&[before.snapshot(), after.snapshot()])?;
+    crate::require_strict_views(before.reads_canonically() | after.reads_canonically())?;
     let (later, failures, held_after) =
         validate_full_difference(before, shapes_before, after, shapes_after, data, resources)?;
     // The raw results are freed as they are decoded, then their charges returned.
@@ -513,20 +510,22 @@ fn row_selected(
     classes: Option<&EqualityClasses>,
     default_copies: bool,
 ) -> bool {
+    if in_selection(data, quad.graph) {
+        return true;
+    }
     let Some(classes) = classes else {
-        return in_selection(data, quad.graph);
+        return false;
     };
-    let graph_selected = match classes.class_of(quad.graph) {
-        Some(class) => match data.graphs {
+    let graph_selected = classes
+        .class_of(quad.graph)
+        .is_some_and(|class| match data.graphs {
             GraphSelector::Exact(id) => {
                 in_selection(data, id) && class.binary_search(&id.raw()).is_ok()
             }
             _ => class
                 .iter()
                 .any(|&id| in_selection(data, TermId::from_raw(id))),
-        },
-        None => in_selection(data, quad.graph),
-    };
+        });
     // Inferred rows are in the default graph. A named assertion can hide an expanded
     // default copy on insertion or show it again on deletion.
     graph_selected
@@ -554,72 +553,61 @@ fn seeds<'a>(
     if let Some(rdf_type) = rdf_type {
         read.insert(rdf_type);
     }
+    let cancelled = |_| QueryEvaluationError::Cancelled;
+    let ticker = nrese_exec::Ticker::new(resources.stop()).map_err(cancelled)?;
+    let tick = |units| ticker.tick(units).map_err(cancelled);
     let mut nodes = Reached::new(budget);
     for chunk in changed.chunks(CHECK_EVERY) {
-        resources.check()?;
-        let mut until_check = CHECK_EVERY;
-        let batch = Reached::from_unsorted(
-            budget,
-            chunk.iter().filter_map(|quad| {
-                if !bounded || read.contains(&quad.predicate) {
-                    return Some(Ok([quad.subject, quad.object]));
+        let mut batch = ChargedVec::new(budget);
+        for quad in chunk {
+            tick(1)?;
+            let mut matches = !bounded || read.contains(&quad.predicate);
+            if !matches && let Some(class) = classes.and_then(|c| c.class_of(quad.predicate)) {
+                for id in &read {
+                    tick(1)?;
+                    matches = class.binary_search(&id.raw()).is_ok();
+                    if matches {
+                        break;
+                    }
                 }
-                let class = classes?.class_of(quad.predicate)?;
-                match predicate_intersects(&read, class, resources, &mut until_check) {
-                    Ok(true) => Some(Ok([quad.subject, quad.object])),
-                    Ok(false) => None,
-                    Err(error) => Some(Err(error)),
-                }
-            }),
-        )?;
+            }
+            if !matches {
+                continue;
+            }
+            if batch.capacity() - batch.len() < 2 {
+                tick(POLL_UNITS)?;
+                batch.reserve(2)?;
+                tick(POLL_UNITS)?;
+            }
+            batch.extend_from_slice(&[quad.subject, quad.object])?;
+        }
+        tick(POLL_UNITS)?;
+        let batch = Reached::from_unsorted(batch);
+        tick(POLL_UNITS)?;
         if let Some(classes) = classes {
             for &term in batch.as_slice() {
+                tick(1)?;
                 // An earlier seed from this class already put all its members in the set.
                 if !nodes.contains(&term)
                     && let Some(class) = classes.class_of(term)
-                {
-                    for members in class.chunks(CHECK_EVERY) {
-                        if !nodes.union_sorted_terms(
-                            members.iter().copied().map(TermId::from_raw),
+                    && (class.len() > MAX_AFFECTED - nodes.len()
+                        || !nodes.union_sorted_terms(
+                            class.iter().copied().map(TermId::from_raw),
                             MAX_AFFECTED,
-                            || resources.check(),
-                        )? {
-                            return Ok(None);
-                        }
-                    }
+                            tick,
+                        )?)
+                {
+                    return Ok(None);
                 }
             }
         }
         if nodes.is_empty() {
             nodes = batch;
-        } else if !nodes.union_sorted_terms(
-            batch.as_slice().iter().copied(),
-            MAX_AFFECTED,
-            || resources.check(),
-        )? {
+        } else if !nodes.union_sorted_terms(batch.as_slice().iter().copied(), MAX_AFFECTED, tick)? {
             return Ok(None);
         }
     }
     Ok(Some(nodes))
-}
-
-fn predicate_intersects(
-    read: &BTreeSet<TermId>,
-    class: &[u64],
-    resources: &Resources,
-    until_check: &mut usize,
-) -> Result<bool, QueryEvaluationError> {
-    for id in read {
-        *until_check -= 1;
-        if *until_check == 0 {
-            resources.check()?;
-            *until_check = CHECK_EVERY;
-        }
-        if class.binary_search(&id.raw()).is_ok() {
-            return Ok(true);
-        }
-    }
-    Ok(false)
 }
 
 /// Adds the predicates `shape` reads (paths, property pairs, targets) to `read`, through

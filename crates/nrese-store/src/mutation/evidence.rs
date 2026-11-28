@@ -263,6 +263,10 @@ impl<V: EvidenceSource> Readable<'_, V> {
 }
 
 impl<'w, V: EvidenceSource> ReadView for Readable<'w, V> {
+    fn reads_canonically(&self) -> bool {
+        false
+    }
+
     fn quads_for_pattern_in<'a>(
         &'a self,
         _model: ReadModel,

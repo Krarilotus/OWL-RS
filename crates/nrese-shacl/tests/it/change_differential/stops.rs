@@ -57,6 +57,10 @@ impl<'v> TripView<'v> {
 }
 
 impl<'v> ReadView for TripView<'v> {
+    fn reads_canonically(&self) -> bool {
+        self.inner.reads_canonically()
+    }
+
     fn quads_for_pattern_in<'a>(
         &'a self,
         model: ReadModel,

@@ -1,10 +1,7 @@
 //! Sorted node sets held by the affected walk. The charge follows the storage.
 
 use nrese_engine::TermId;
-use nrese_exec::{Budget, BudgetExceeded, ChargedVec};
-use nrese_sparql::QueryEvaluationError;
-
-use super::CHECK_EVERY;
+use nrese_exec::{Budget, BudgetExceeded, ChargedVec, POLL_UNITS};
 
 pub(super) struct Reached<'a>(ChargedVec<TermId, &'a Budget>);
 
@@ -24,20 +21,11 @@ impl<'a> Reached<'a> {
         )?))
     }
 
-    pub(super) fn from_unsorted(
-        budget: &'a Budget,
-        pairs: impl IntoIterator<Item = Result<[TermId; 2], QueryEvaluationError>>,
-    ) -> Result<Self, QueryEvaluationError> {
-        let mut items = ChargedVec::new(budget);
-        for pair in pairs {
-            for node in pair? {
-                items.push(node)?;
-            }
-        }
+    pub(super) fn from_unsorted(mut items: ChargedVec<TermId, &'a Budget>) -> Self {
         items.sort_unstable();
         let mut previous = None;
         items.retain(|&node| previous.replace(node) != Some(node));
-        Ok(Self(items))
+        Self(items)
     }
 
     /// Take over the sorted output of the path producer and charge its capacity now.
@@ -76,7 +64,7 @@ impl<'a> Reached<'a> {
             other.windows(2).all(|pair| pair[0] < pair[1]),
             "union_sorted: the added nodes must be sorted and unique"
         );
-        self.union_sorted_terms(other.iter().copied(), usize::MAX, || Ok(()))
+        self.union_sorted_terms(other.iter().copied(), usize::MAX, |_| Ok(()))
             .map(|_| ())
     }
 
@@ -86,30 +74,22 @@ impl<'a> Reached<'a> {
         &mut self,
         mut other: impl DoubleEndedIterator<Item = TermId> + ExactSizeIterator + Clone,
         limit: usize,
-        mut check: impl FnMut() -> Result<(), E>,
+        tick: impl Fn(u32) -> Result<(), E>,
     ) -> Result<bool, E> {
         if other.len() > limit {
             return Ok(false);
         }
-        check()?;
         if self.is_empty() {
+            tick(POLL_UNITS)?;
             self.0.reserve_exact(other.len())?;
+            tick(POLL_UNITS)?;
             while other.len() != 0 {
-                check()?;
-                let count = other.len().min(CHECK_EVERY);
+                let count = other.len().min(POLL_UNITS as usize);
                 self.0.extend_bounded(count, other.by_ref().take(count))?;
+                tick(POLL_UNITS)?;
             }
             return Ok(true);
         }
-        let mut work = 0;
-        let mut tick = |items| -> Result<(), E> {
-            work += items;
-            if work >= CHECK_EVERY {
-                work = 0;
-                check()?;
-            }
-            Ok(())
-        };
         // Count new nodes first so an overlapping set is only charged for actual growth.
         let room = limit - self.len();
         let mut left = self.0.iter().copied().peekable();
@@ -135,14 +115,15 @@ impl<'a> Reached<'a> {
         let mut left = self.len();
         let mut end = left + added;
         // Exactly the new nodes: a doubling would hold, and charge, up to twice the set.
+        tick(POLL_UNITS)?;
         self.0.reserve_exact(added)?;
         let fill = other.clone().next().expect("the batch has new nodes");
-        for start in (left..end).step_by(CHECK_EVERY) {
-            tick(CHECK_EVERY)?;
+        for start in (left..end).step_by(POLL_UNITS as usize) {
+            tick(POLL_UNITS)?;
             self.0
-                .resize(start + (end - start).min(CHECK_EVERY), fill)?;
+                .resize(start + (end - start).min(POLL_UNITS as usize), fill)?;
         }
-        tick(CHECK_EVERY)?;
+        tick(POLL_UNITS)?;
         for node in other.rev() {
             tick(1)?;
             while left > 0 && self.0[left - 1] > node {

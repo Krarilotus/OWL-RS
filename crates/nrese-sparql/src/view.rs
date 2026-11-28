@@ -22,6 +22,9 @@ use nrese_rdf::{Quad, Term, TermRef};
 use crate::results::QueryEvaluationError;
 
 pub trait ReadView {
+    /// Whether the view's reads use canonical equality answers.
+    fn reads_canonically(&self) -> bool;
+
     /// Quads matching `pattern` in `model`. The iterator borrows the view, not the pattern.
     fn quads_for_pattern_in<'a>(
         &'a self,
@@ -93,6 +96,11 @@ pub(crate) fn engine_refusal(error: EngineError) -> QueryEvaluationError {
 }
 
 impl<'t, T: PendingView> ReadView for PendingRead<'t, T> {
+    fn reads_canonically(&self) -> bool {
+        // Pending row scans read the stored stacks directly.
+        false
+    }
+
     fn quads_for_pattern_in<'a>(
         &'a self,
         model: ReadModel,
@@ -134,6 +142,10 @@ impl<'t, T: PendingView> ReadView for PendingRead<'t, T> {
 }
 
 impl ReadView for Snapshot {
+    fn reads_canonically(&self) -> bool {
+        Snapshot::reads_canonically(self)
+    }
+
     fn quads_for_pattern_in<'a>(
         &'a self,
         model: ReadModel,
@@ -174,6 +186,10 @@ impl ReadView for Snapshot {
 /// A write transaction read as it is today: its pending snapshot uncharged (DUR-6 moves its
 /// readers onto [`PendingRead`] when it charges them).
 impl<'e> ReadView for Transaction<'e> {
+    fn reads_canonically(&self) -> bool {
+        false
+    }
+
     fn quads_for_pattern_in<'a>(
         &'a self,
         model: ReadModel,
