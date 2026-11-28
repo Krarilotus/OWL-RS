@@ -243,6 +243,9 @@ fn variables(next: &mut u32, count: usize) -> Option<Vec<u16>> {
 /// The roles equivalent to one, each with the inclusions that make it a subrole of it.
 type Members = Vec<(ObjProp, Vec<usize>)>;
 
+/// No negation normal form recorded yet ([`Normaliser::forms`]).
+const NO_FORM: u32 = u32::MAX;
+
 /// A GCI split from a conjunction: its body, disjuncts, axiom and taker.
 type SplitKey = (Vec<BodyAtom>, Vec<Item>, usize, Taker);
 
@@ -326,9 +329,10 @@ struct Normaliser<'a, 's> {
     stopped: Option<Stop>,
     /// Each expression's negation normal form, by its id and polarity (`true`: of its
     /// complement), within the unfolding context, which is fixed before the axioms are read.
-    forms: HashMap<(ExprId, bool), ExprId>,
-    /// The disjuncts `flatten` has seen in its current call: each union is expanded once.
-    flattened: HashSet<ExprId>,
+    /// By id, dense: `[of it, of its complement]`, [`NO_FORM`] where not yet normalised.
+    forms: Vec<[u32; 2]>,
+    /// The unions `flatten` has expanded in its current call: each is expanded once.
+    flattened: HashSet<ExprId, foldhash::fast::RandomState>,
     /// The GCIs split from a conjunction so far, with their provenance: an equal split
     /// (the same body, disjuncts, axiom and taker) gives the same clause, and is queued once.
     split: HashSet<SplitKey>,
@@ -396,8 +400,8 @@ impl<'a, 's> Normaliser<'a, 's> {
             poll,
             meter,
             stopped,
-            forms: HashMap::new(),
-            flattened: HashSet::new(),
+            forms: Vec::new(),
+            flattened: HashSet::default(),
             split: HashSet::new(),
             classes: match stopped {
                 Some(_) => Interner::default(),
@@ -455,6 +459,30 @@ impl<'a, 's> Normaliser<'a, 's> {
             self.stopped = Some(Stop::Memory(refused));
         }
         self.stopped.is_none()
+    }
+
+    /// The negation normal form of `e` (`true`: of its complement), if it is made.
+    fn form(&self, (e, negated): (ExprId, bool)) -> Option<ExprId> {
+        let form = self.forms.get(e.0 as usize)?[usize::from(negated)];
+        (form != NO_FORM).then_some(ExprId(form))
+    }
+
+    /// Records `form` as the negation normal form of each of `keys`, the table's growth
+    /// charged first (to the next power of two of the interner, so it grows rarely);
+    /// refused, the task stops and nothing more is recorded.
+    fn set_forms(&mut self, keys: impl IntoIterator<Item = (ExprId, bool)>, form: ExprId) -> bool {
+        for (e, negated) in keys {
+            let at = e.0 as usize;
+            if at >= self.forms.len() {
+                let len = (at + 1).max(self.classes.len()).next_power_of_two();
+                if !self.charge((len - self.forms.len()) * size_of::<[u32; 2]>()) {
+                    return false;
+                }
+                self.forms.resize(len, [NO_FORM; 2]);
+            }
+            self.forms[at][usize::from(negated)] = form.0;
+        }
+        true
     }
 
     /// What `entries` new entries `K ↦ V` of a memo take, with room for its table to double.
@@ -553,7 +581,7 @@ impl<'a, 's> Normaliser<'a, 's> {
                 if !self.work(1) {
                     return None;
                 }
-                if let Some(&form) = self.forms.get(&next) {
+                if let Some(form) = self.form(next) {
                     break form;
                 }
                 pending.push(next);
@@ -566,10 +594,9 @@ impl<'a, 's> Normaliser<'a, 's> {
                     }
                 }
             };
-            if !self.memo::<(ExprId, bool), ExprId>(pending.len()) {
+            if !self.set_forms(pending.drain(..), found) {
                 return None;
             }
-            self.forms.extend(pending.drain(..).map(|key| (key, found)));
             loop {
                 let Some((keys, then)) = waiting.pop() else {
                     return Some(found);
@@ -577,10 +604,9 @@ impl<'a, 's> Normaliser<'a, 's> {
                 match self.nnf_resume(then, found)? {
                     Step::Done(x) => {
                         found = x;
-                        if !self.memo::<(ExprId, bool), ExprId>(keys.len()) {
+                        if !self.set_forms(keys, x) {
                             return None;
                         }
-                        self.forms.extend(keys.into_iter().map(|key| (key, x)));
                     }
                     Step::Then(x, negated) => {
                         pending = keys;
@@ -1361,7 +1387,11 @@ impl<'a, 's> Normaliser<'a, 's> {
         out
     }
 
-    fn flatten_seen(&mut self, items: Vec<Item>, seen: &mut HashSet<ExprId>) -> Option<Vec<Item>> {
+    fn flatten_seen(
+        &mut self,
+        items: Vec<Item>,
+        seen: &mut HashSet<ExprId, foldhash::fast::RandomState>,
+    ) -> Option<Vec<Item>> {
         let mut out = Vec::new();
         let mut stack = items;
         while let Some(item) = stack.pop() {
@@ -1369,13 +1399,14 @@ impl<'a, 's> Normaliser<'a, 's> {
                 return None;
             }
             match item {
-                Item::Expr(e) if !seen.insert(e) => {}
                 Item::Expr(e) => match self.get(e) {
                     ClassExpr::Thing | ClassExpr::Min(0, ..) | ClassExpr::DataMin(0, ..) => {
                         return None;
                     }
                     ClassExpr::All(_, c) if matches!(self.get(c), ClassExpr::Thing) => return None,
                     ClassExpr::Nothing => {}
+                    // A union reached again adds nothing: the rest are deduplicated below.
+                    ClassExpr::Or(_) if !seen.insert(e) => {}
                     ClassExpr::Or(xs) => {
                         self.work(xs.len());
                         stack.extend(xs.into_iter().map(Item::Expr));

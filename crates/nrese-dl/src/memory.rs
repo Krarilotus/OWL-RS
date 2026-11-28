@@ -11,7 +11,8 @@
 //! allocator.
 
 use nrese_exec::{BudgetExceeded, Envelope, Reservation};
-use nrese_owl::bytes::{axiom_lists, interner, table, vec};
+pub(crate) use nrese_owl::bytes::table;
+use nrese_owl::bytes::{axiom_lists, interner, vec};
 pub use nrese_owl::bytes::{copy_bytes, ontology_bytes};
 use nrese_owl::{Axiom, Normalised};
 

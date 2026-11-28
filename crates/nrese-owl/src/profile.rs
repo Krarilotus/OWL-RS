@@ -169,6 +169,8 @@ pub(crate) struct Walk<'o, 'p, 's> {
     stopped: Option<Stop>,
     ranges: HashMap<RangeId, Profiles, foldhash::fast::RandomState>,
     admitted: HashMap<(ExprId, Rule), bool, foldhash::fast::RandomState>,
+    /// Whether an expression names a built-in property ([`Walk::names_builtin`]).
+    builtin: HashMap<(ExprId, ()), bool, foldhash::fast::RandomState>,
 }
 
 impl<'o, 'p, 's> Walk<'o, 'p, 's> {
@@ -179,6 +181,7 @@ impl<'o, 'p, 's> Walk<'o, 'p, 's> {
             stopped: None,
             ranges: HashMap::default(),
             admitted: HashMap::default(),
+            builtin: HashMap::default(),
         }
     }
 
@@ -525,16 +528,63 @@ impl Walk<'_, '_, '_> {
             profiles.el = false;
             profiles.ql = false;
         }
-        let b = o.builtin;
-        let builtin = [b.top_object, b.bottom_object, b.top_data, b.bottom_data];
-        if self
-            .properties(axiom)
-            .iter()
-            .any(|p| builtin.contains(&Some(*p)))
-        {
+        if self.names_builtin(axiom) {
             profiles.rl = false;
         }
         profiles
+    }
+
+    /// Whether `axiom` names a built-in top or bottom property, in its expressions too:
+    /// each expression decided once over the walk ([`crate::walk::holds_once`]), so an
+    /// expression shared by many axioms is walked once, not once an axiom.
+    fn names_builtin(&mut self, axiom: &Axiom) -> bool {
+        use crate::walk::Holds::{Any, Is};
+        let o = self.o;
+        let b = o.builtin;
+        let builtin = [b.top_object, b.bottom_object, b.top_data, b.bottom_data];
+        let is = |t: Term| builtin.contains(&Some(t));
+        let mut direct = false;
+        let exprs = axiom_properties(axiom, &mut |t| direct |= is(t));
+        if direct {
+            return true;
+        }
+        let one = std::slice::from_ref;
+        let mut memo = std::mem::take(&mut self.builtin);
+        let mut found = false;
+        for e in exprs {
+            let names = crate::walk::holds_once(e, (), &mut memo, |e, ()| {
+                let expr = o.class(e);
+                if !self.work(expr.units()) {
+                    return None;
+                }
+                Some(match expr {
+                    ClassExpr::And(es) | ClassExpr::Or(es) => Any(es, ()),
+                    ClassExpr::Not(f) => Any(one(f), ()),
+                    ClassExpr::Some(p, f)
+                    | ClassExpr::All(p, f)
+                    | ClassExpr::Min(_, p, f)
+                    | ClassExpr::Max(_, p, f)
+                    | ClassExpr::Exact(_, p, f) => match is(p.named()) {
+                        true => Is(true),
+                        false => Any(one(f), ()),
+                    },
+                    ClassExpr::HasValue(p, _) | ClassExpr::HasSelf(p) => Is(is(p.named())),
+                    ClassExpr::DataSome(d, _)
+                    | ClassExpr::DataAll(d, _)
+                    | ClassExpr::DataHasValue(d, _)
+                    | ClassExpr::DataMin(_, d, _)
+                    | ClassExpr::DataMax(_, d, _)
+                    | ClassExpr::DataExact(_, d, _) => Is(is(*d)),
+                    _ => Is(false),
+                })
+            });
+            if names != Some(false) {
+                found = names.unwrap_or(false);
+                break;
+            }
+        }
+        self.builtin = memo;
+        found
     }
 }
 

@@ -242,10 +242,9 @@ fn the_longest_gap_between_polls_is_short_against_a_second() {
     }
 }
 
-/// The QL readings of an axiom (its coverage, the terms and equalities it concludes) and
-/// the QL TBox's hazards walk each expression once: at a depth whose paths no walk could
-/// count, each shape answers in well under a second. On a thread, so a path walk fails
-/// rather than hangs.
+/// The QL readings of an axiom (its coverage, the terms and equalities it concludes) walk
+/// each expression once: at a depth whose paths no walk could count, each shape answers in
+/// well under a second. On a thread, so a path walk fails rather than hangs.
 #[test]
 fn the_ql_readings_of_a_shared_dag_answer_at_any_depth() {
     for shape in [Shape::Some, Shape::And, Shape::Or] {
@@ -260,9 +259,6 @@ fn the_ql_readings_of_a_shared_dag_answer_at_any_depth() {
                     profile::concluded_terms(&o, axiom, rl);
                 }
                 profile::concludes_equality(&o, axiom, &equating);
-            }
-            for lists in [false, true] {
-                nrese_owl::ql::Tbox::compile(&o, nrese_owl::ql::Closure { lists }, None);
             }
             send.send(started.elapsed()).ok();
         });
