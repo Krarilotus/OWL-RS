@@ -463,6 +463,14 @@ impl MutationPipeline {
                             _,
                         ) => "the certification of a surviving OWL 2 QL repair key changed"
                             .to_owned(),
+                        (Some(RejectKind::Undecided(_)), _, _)
+                            if ql.is_some_and(|ql| ql.stopped_for_memory()) =>
+                        {
+                            "consistency under OWL 2 QL is undecided (assessment-memory). Raise \
+                             budgets.total_query_memory (NRESE_MAX_TOTAL_QUERY_MEMORY_BYTES) and \
+                             reopen or rebuild to assess the store with the larger budget."
+                                .to_owned()
+                        }
                         (Some(RejectKind::Undecided(_)), _, _) => {
                             let causes = ql.map_or_else(Vec::new, |ql| ql.report().causes.clone());
                             format!(

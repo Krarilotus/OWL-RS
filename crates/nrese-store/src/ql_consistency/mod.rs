@@ -20,12 +20,14 @@ use nrese_rdf::Term as RdfTerm;
 use crate::dl::{query, source};
 use crate::{StoreError, StoreResult};
 
-use kept::Heap;
+use kept::{BuildCharge, Heap};
 use kernel::{ClashKey, KeySupports};
 use witness::{Evidence, OwlValues, ValueRead};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum Cause {
+    /// The omitted reading imposes no negation of its own. Consistency still
+    /// requires a model of the full reading alongside the admitted constraints.
     OmittedPositive,
     OmittedNegative,
     Residue,
@@ -183,6 +185,17 @@ impl QlAssessment {
         .with_report()
     }
 
+    pub(crate) fn stopped_for_memory(&self) -> bool {
+        self.omissions.causes.contains(&Cause::AssessmentMemory)
+    }
+
+    fn with_kept_fallback(result: StoreResult<Self>) -> StoreResult<Self> {
+        match result {
+            Err(error) if error.memory_refusal().is_some() => Ok(Self::assessment_memory_stop()),
+            result => result,
+        }
+    }
+
     pub(crate) fn maintain(
         &self,
         tx: &nrese_engine::Transaction<'_>,
@@ -191,7 +204,12 @@ impl QlAssessment {
         let Some(state) = &self.state else {
             return Ok(None);
         };
-        state.advance(self, tx, stop)
+        match state.advance(self, tx, stop) {
+            Err(error) if error.memory_refusal().is_some() => {
+                Ok(Some(Self::assessment_memory_stop()))
+            }
+            result => result,
+        }
     }
 
     pub(crate) fn unchanged(
@@ -397,12 +415,17 @@ pub(crate) fn decide_kept(
     invalid: Option<Option<TermId>>,
     budget: Arc<Budget>,
 ) -> StoreResult<QlAssessment> {
+    #[cfg(test)]
+    tests::note_attempt();
     check_stop(stop)?;
+    let Some(charge) = BuildCharge::start(snapshot, budget, stop)? else {
+        return Ok(QlAssessment::assessment_memory_stop());
+    };
     let invalid = match invalid {
         Some(invalid) => invalid,
         None => query::ill_typed(snapshot, stop).ok_or(StoreError::MaterialisationCancelled)?,
     };
-    decide_with_witness(snapshot, binding, stop, &OwlValues, invalid, budget)
+    decide_with_witness(snapshot, binding, stop, &OwlValues, invalid, charge)
 }
 
 #[cfg(test)]
@@ -414,14 +437,9 @@ fn decide_with_evidence(
 ) -> StoreResult<QlAssessment> {
     check_stop(stop)?;
     let invalid = query::ill_typed(snapshot, stop).ok_or(StoreError::MaterialisationCancelled)?;
-    decide_with_witness(
-        snapshot,
-        binding,
-        stop,
-        evidence,
-        invalid,
-        Arc::new(Budget::unlimited()),
-    )
+    let charge = BuildCharge::start(snapshot, Arc::new(Budget::unlimited()), stop)?
+        .expect("unlimited kept budget");
+    decide_with_witness(snapshot, binding, stop, evidence, invalid, charge)
 }
 
 fn decide_with_witness(
@@ -430,8 +448,10 @@ fn decide_with_witness(
     stop: &dyn Fn() -> bool,
     evidence: &dyn Evidence,
     invalid: Option<TermId>,
-    budget: Arc<Budget>,
+    mut charge: BuildCharge,
 ) -> StoreResult<QlAssessment> {
+    #[cfg(test)]
+    tests::note_build();
     check_stop(stop)?;
     let (ontology, statements) =
         source::read_premise(snapshot, binding.budget, &Treatments::default(), true)?;
@@ -460,9 +480,11 @@ fn decide_with_witness(
         &decode,
         |name| snapshot.lookup(name.into()),
     );
-    let (state, keys, certificate) =
-        maintenance::State::compile(guard, reading, binding.unresolved, budget, stop)?;
-    state.assessment(keys, certificate, invalid, binding.unresolved.clone(), stop)
+    let result = maintenance::State::compile(guard, reading, binding.unresolved, &mut charge, stop);
+    drop(charge);
+    QlAssessment::with_kept_fallback(result.and_then(|(state, keys, certificate)| {
+        state.assessment(keys, certificate, invalid, binding.unresolved.clone(), stop)
+    }))
 }
 
 #[cfg(test)]

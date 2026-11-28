@@ -3,20 +3,94 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
-use nrese_engine::TermId;
+use nrese_engine::quad::Permutation;
+use nrese_engine::{QuadPattern, ReadModel, Snapshot, TermId};
 use nrese_exec::{Budget, Reservation};
 use nrese_owl::Statement;
 use nrese_xsd::owl::{Datatype, Value};
 
 use super::kernel::{Atom, ClashKey, Clause, Concept, Role, Support};
 use super::witness::{Premise, ValueRead};
-use super::{Cause, Omissions, StoreReading};
+use super::{Cause, Omissions, StoreReading, check_stop};
 use crate::StoreResult;
 
 pub(super) fn reserve(budget: &Arc<Budget>, bytes: usize) -> StoreResult<Reservation> {
     let mut reservation = Reservation::new(Arc::clone(budget));
     reservation.charge(bytes)?;
     Ok(reservation)
+}
+
+/// The mixed-atom fixture in `ql-slice1-budget-stop-green-1129-r1` charged 2,034
+/// bytes per atom. The LUBM growth run `ql-slice1-growth-open-1128-r1` charged
+/// up to 1,508 bytes per asserted quad. Round up for a working estimate.
+/// The build still charges each retained allocation.
+pub(super) const BYTES_PER_KEPT_ATOM: usize = 2112;
+
+/// A fresh build starts with a reservation and hands it to the entries that
+/// outlive the build. Entries charge any shortfall to the same budget.
+pub(super) struct BuildCharge {
+    budget: Arc<Budget>,
+    prepaid: usize,
+}
+
+impl BuildCharge {
+    pub(super) fn start(
+        snapshot: &Snapshot,
+        budget: Arc<Budget>,
+        stop: &dyn Fn() -> bool,
+    ) -> StoreResult<Option<Self>> {
+        let room = budget.remaining();
+        let mut atoms = 0usize;
+        if room < usize::MAX {
+            let limit = room / BYTES_PER_KEPT_ATOM;
+            // The asserted index already counts statement supports. Walk its
+            // subject order only when those supports alone could fit.
+            atoms = usize::try_from(snapshot.len_in(ReadModel::Asserted)).unwrap_or(usize::MAX);
+            if atoms > limit {
+                return Ok(None);
+            }
+            let quads = snapshot
+                .scan_sorted_in(ReadModel::Asserted, &QuadPattern::all(), Permutation::Spog)
+                .expect("the asserted store has a subject-first index");
+            let mut subject = None;
+            for (index, quad) in quads.enumerate() {
+                if index.is_multiple_of(4096) {
+                    check_stop(stop)?;
+                }
+                atoms += usize::from(subject != Some(quad.subject));
+                subject = Some(quad.subject);
+                if atoms > limit {
+                    return Ok(None);
+                }
+            }
+        }
+        match reserve(&budget, atoms.saturating_mul(BYTES_PER_KEPT_ATOM)) {
+            Ok(charge) => Ok(Some(Self {
+                budget,
+                prepaid: charge.transfer(),
+            })),
+            Err(error) if error.memory_refusal().is_some() => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
+    pub(super) fn budget(&self) -> &Arc<Budget> {
+        &self.budget
+    }
+
+    pub(super) fn take(&mut self, bytes: usize) -> StoreResult<Reservation> {
+        let prepaid = bytes.min(self.prepaid);
+        let mut charge = reserve(&self.budget, bytes - prepaid)?;
+        self.prepaid -= prepaid;
+        charge.absorb(Reservation::adopt(Arc::clone(&self.budget), prepaid));
+        Ok(charge)
+    }
+}
+
+impl Drop for BuildCharge {
+    fn drop(&mut self) {
+        self.budget.release(self.prepaid);
+    }
 }
 
 /// Bytes beyond an element's inline storage. Trees include spare node capacity

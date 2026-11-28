@@ -852,6 +852,18 @@ impl StoreService {
             return Ok(None);
         };
         let previous = ReadBasis::of(tx.base()).and_then(|basis| basis.ql.as_ref());
+        // An unassessed publication retries only when the store opens or rebuilds.
+        if let Some(assessment) = previous.filter(|assessment| assessment.stopped_for_memory()) {
+            return Ok(self.successor(
+                tx,
+                literal_equality,
+                None,
+                None,
+                None,
+                None,
+                Some(std::sync::Arc::clone(assessment)),
+            ));
+        }
         let started = std::time::Instant::now();
         let local = match previous {
             Some(assessment) if assessment.unchanged(tx, stop)? => {
@@ -866,7 +878,7 @@ impl StoreService {
                 asserted = tx.len_in(ReadModel::Asserted),
                 assessment_us = started.elapsed().as_micros() as u64,
                 charged_bytes = budget.peak(),
-                completed = true,
+                completed = !local.stopped_for_memory(),
                 local = true,
                 "OWL 2 QL consistency assessed"
             );
@@ -887,7 +899,7 @@ impl StoreService {
             )?
         };
         #[cfg(any(debug_assertions, test))]
-        if let Some(ql) = &ql {
+        if let Some(ql) = ql.as_ref().filter(|ql| !ql.stopped_for_memory()) {
             let reference = self.ql_assessment(
                 &tx.pending_snapshot(),
                 &base.state.ruleset,
@@ -1069,7 +1081,9 @@ impl StoreService {
             asserted = snapshot.len_in(ReadModel::Asserted),
             assessment_us = started.elapsed().as_micros() as u64,
             charged_bytes = budget.peak(),
-            completed = assessment.is_ok(),
+            completed = assessment
+                .as_ref()
+                .is_ok_and(|value| !value.stopped_for_memory()),
             local = false,
             "OWL 2 QL consistency assessed"
         );

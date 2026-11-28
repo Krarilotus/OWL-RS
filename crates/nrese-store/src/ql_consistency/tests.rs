@@ -382,6 +382,195 @@ fn maintenance_charges_the_published_sources() {
     assert!(budget.used().saturating_sub(before) >= 256 * size_of::<Statement>());
 }
 
+thread_local! {
+    static ASSESSMENT_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static ASSESSMENT_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+pub(super) fn note_attempt() {
+    ASSESSMENT_CALLS.set(ASSESSMENT_CALLS.get() + 1);
+}
+
+pub(super) fn note_build() {
+    ASSESSMENT_BUILDS.set(ASSESSMENT_BUILDS.get() + 1);
+}
+
+const SMALL_QUERY_POOL: usize = 128 << 10;
+
+fn budget_store(dir: &std::path::Path) -> StoreConfig {
+    use std::fmt::Write as _;
+
+    let mut config = StoreConfig::on_disk(dir);
+    config.process_memory_bytes = crate::ProcessMemory::Bytes(0);
+    let store = StoreService::new(config.clone()).unwrap();
+    let mut data = ":Item a owl:Class . ".to_owned();
+    for i in 0..768 {
+        write!(data, ":item{i} a :Item . ").unwrap();
+    }
+    let mut tx = store.engine().transaction();
+    for quad in raw_quads(&data) {
+        tx.insert(quad.as_ref());
+    }
+    tx.commit().unwrap();
+    store
+        .rematerialise(nrese_reasoner::rulesets::Ruleset::Owl2Ql)
+        .unwrap();
+    store.settle().unwrap();
+    config.total_query_memory_bytes = SMALL_QUERY_POOL;
+    config
+}
+
+fn assert_budget_verdict(store: &StoreService) {
+    let report = store.publication_report();
+    let ql = report.claim.ql_report().unwrap();
+    assert_eq!(ql.verdict, "undecided");
+    assert_eq!(ql.causes, ["assessment-memory"]);
+}
+
+/// An over-budget QL store opens with an undecided verdict without building the kernel.
+#[test]
+fn kept_budget_open_stops_before_building() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = budget_store(dir.path());
+    let builds = ASSESSMENT_BUILDS.get();
+    let store = StoreService::new(config).unwrap();
+    assert_eq!(
+        ASSESSMENT_BUILDS.get(),
+        builds,
+        "open must skip the assessment build"
+    );
+    assert_budget_verdict(&store);
+    assert_eq!(store.query_memory().unwrap().0, 0);
+}
+
+fn budget_writes(policy: crate::mutation::UndecidedPolicy) {
+    use crate::mutation::{MutationError, RejectKind, UndecidedPolicy};
+    use nrese_reasoner::{ReasonerConfig, ReasonerService, ReasoningMode};
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = budget_store(dir.path());
+    config.gates_undecided = policy;
+    let store = Arc::new(StoreService::new(config).unwrap());
+    assert_budget_verdict(&store);
+    let writer = crate::MutationPipeline::new(
+        Arc::clone(&store),
+        Arc::new(ReasonerService::new(ReasonerConfig::for_mode(
+            ReasoningMode::Owl2Ql,
+        ))),
+    );
+    let calls = ASSESSMENT_CALLS.get();
+    for change in [
+        ":new a :Item",
+        ":Sub rdfs:subClassOf :Item",
+        ":another a :Item",
+    ] {
+        let revision = store.current_revision();
+        let outcome = writer.execute_update_str(&format!(
+            "PREFIX : <http://example.com/> PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#> \
+             INSERT DATA {{ {change} }}"
+        ));
+        match policy {
+            UndecidedPolicy::Mark => {
+                outcome.expect("mark accepts a write to the unassessed store");
+                assert_eq!(store.current_revision(), revision + 1);
+            }
+            UndecidedPolicy::Refuse => {
+                let Err(MutationError::Rejected(reject)) = outcome else {
+                    panic!("refuse requires an undecided rejection, got {outcome:?}");
+                };
+                assert!(matches!(reject.kind, RejectKind::Undecided(_)));
+                assert!(
+                    reject.detail.contains("budgets.total_query_memory"),
+                    "{}",
+                    reject.detail
+                );
+                assert_eq!(store.current_revision(), revision);
+            }
+        }
+        assert_eq!(
+            ASSESSMENT_CALLS.get(),
+            calls,
+            "writes must not request a fresh assessment"
+        );
+        assert_budget_verdict(&store);
+    }
+}
+
+/// With mark, the fact and schema writes publish without a fresh assessment.
+#[test]
+fn kept_budget_mark_carries_the_verdict_through_writes() {
+    budget_writes(crate::mutation::UndecidedPolicy::Mark);
+}
+
+/// With refuse, the consistency gate rejects writes without a fresh assessment.
+#[test]
+fn kept_budget_refuse_explains_how_to_make_room() {
+    budget_writes(crate::mutation::UndecidedPolicy::Refuse);
+}
+
+/// Rebuilding below the limit leaves the undecided publication usable. Raising the cap
+/// and rebuilding gives the same consistent store its verdict.
+#[test]
+fn kept_budget_rebuild_recovers_after_a_raise() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = budget_store(dir.path());
+    let rules = nrese_reasoner::rulesets::Ruleset::Owl2Ql;
+    let store = StoreService::new(config.clone()).unwrap();
+    let report = store
+        .rematerialise(rules)
+        .expect("over-budget rebuild publishes its verdict");
+    assert_eq!(report.consistency.verdict, "undecided");
+    assert_budget_verdict(&store);
+    drop(store);
+    config.total_query_memory_bytes = 8 << 20;
+    let store = StoreService::new(config).unwrap();
+    let report = store.rematerialise(rules).unwrap();
+    assert_eq!(report.consistency.verdict, "consistent");
+    assert_eq!(
+        store.publication_report().claim.consistency(),
+        crate::ConsistencyStatus::Consistent
+    );
+}
+
+/// The measured kept charge stays within the estimate for named classes, object
+/// edges in both directions, and data values.
+#[test]
+fn kept_budget_estimate_covers_a_mix_of_atoms() {
+    use std::fmt::Write as _;
+
+    const SOURCES: usize = 128;
+    let mut data = concat!(
+        ":Item a owl:Class . :link a owl:ObjectProperty . ",
+        ":value a owl:DatatypeProperty ; rdfs:range xsd:integer . "
+    )
+    .to_owned();
+    for i in 0..SOURCES {
+        write!(data, ":a{i} a :Item ; :link :b{i} ; :value {i} . ").unwrap();
+    }
+    let snapshot = dataset([data]);
+    let kept = Arc::new(Budget::unlimited());
+    let assessment = decide_kept(
+        &snapshot,
+        Binding {
+            budget: &Budget::unlimited(),
+            unresolved: &BTreeSet::new(),
+            custom_rules: false,
+        },
+        &|| false,
+        None,
+        Arc::clone(&kept),
+    )
+    .unwrap();
+    assert_eq!(assessment.verdict, Verdict::Consistent);
+    // Each row admits a named class, two existential role atoms, and a data atom.
+    let atoms = 4 * SOURCES;
+    let measured = kept.used().div_ceil(atoms);
+    assert!(
+        (1..=kept::BYTES_PER_KEPT_ATOM).contains(&measured),
+        "the fixture retained {measured} bytes per atom"
+    );
+}
+
 fn verify(
     name: &str,
     assessment: &QlAssessment,

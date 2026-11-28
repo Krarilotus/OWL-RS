@@ -470,6 +470,8 @@ impl Reader<'_> {
         false
     }
 
+    // An expression without a negative constraint can still force a fact that
+    // clashes with an admitted denial. The full reading needs a model.
     fn classify(&self, expression: ExprId) -> Cause {
         if self.negative(expression) {
             Cause::OmittedNegative

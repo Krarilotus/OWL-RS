@@ -14,7 +14,7 @@ use nrese_rdf::{
 
 use super::admission::{DeferredAssertions, Reading};
 use super::facts::{Endpoints, Facts};
-use super::kept::{Heap, reserve, tree_entry};
+use super::kept::{BuildCharge, Heap, reserve, tree_entry};
 use super::kernel::{
     ABox, Atom, ClashKey, Clause, Compiled, Concept, KeySupports, Support, singleton,
 };
@@ -277,16 +277,19 @@ impl Source {
         true
     }
 
-    fn charge(&mut self, name: &str, budget: &Arc<Budget>) -> StoreResult<()> {
-        let bytes = size_of::<Self>()
+    fn kept_bytes(&self, name: &str) -> usize {
+        size_of::<Self>()
             + self.fixed.heap()
             + self.facts.heap()
             + self.atoms.heap()
             + self.data_reads.heap()
             + self.closure.heap()
             + name.len()
-            + tree_entry::<(String, Arc<Self>)>();
-        self.kept = Some(Arc::new(reserve(budget, bytes)?));
+            + tree_entry::<(String, Arc<Self>)>()
+    }
+
+    fn charge(&mut self, name: &str, budget: &Arc<Budget>) -> StoreResult<()> {
+        self.kept = Some(Arc::new(reserve(budget, self.kept_bytes(name))?));
         Ok(())
     }
 
@@ -449,7 +452,7 @@ impl State {
         mut guard: Guard,
         reading: Reading,
         unresolved: &BTreeSet<TermId>,
-        kept_budget: Arc<Budget>,
+        kept_charge: &mut BuildCharge,
         stop: &dyn Fn() -> bool,
     ) -> StoreResult<(Self, KeySupports, Option<Certificate>)> {
         let Reading {
@@ -547,12 +550,11 @@ impl State {
         let mut sources = Sources::default();
         for (source, mut entry) in by_source {
             check_stop(stop)?;
-            entry.charge(&source, &kept_budget)?;
+            entry.kept = Some(Arc::new(kept_charge.take(entry.kept_bytes(&source))?));
             sources.put(source, Some(entry));
         }
         let data_checks = data_checks.expect("admission read the value schema");
-        let kept = reserve(
-            &kept_budget,
+        let kept = kept_charge.take(
             size_of::<Schema>()
                 + compiled.heap()
                 + proof_kernel.heap()
@@ -576,7 +578,7 @@ impl State {
                 omissions,
                 deferred: deferred_assertions,
                 basis,
-                kept_budget,
+                kept_budget: Arc::clone(kept_charge.budget()),
                 _kept: kept,
             }),
             sources,
