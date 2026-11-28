@@ -210,11 +210,9 @@ impl Case {
                     };
                     let before_core = prior.map(|_| core(&before)).transpose()?;
                     let after_core = next_shapes.map(|_| core(&after)).transpose()?;
-                    let earlier_view = StoredRead::new(&before, &|_| true, &|| earlier.stop());
-                    let later_view = StoredRead::new(&after, &|_| true, &|| later.stop());
                     let result = check(
-                        &earlier_view,
-                        &later_view,
+                        &StoredRead::new(&before, &|_| true, &|| earlier.stop()),
+                        &StoredRead::new(&after, &|_| true, &|| later.stop()),
                         before_core.as_ref(),
                         after_core.as_ref(),
                         data,
