@@ -41,12 +41,21 @@ fn store(class: usize) -> MutationPipeline {
     }
     std::fs::write(&shapes, SHAPE).expect("shape file");
 
+    // SHACL_GATE_COST_STORE=DIR: an on-disk store in DIR with the union default graph, as the
+    // server ran in the HTTP measurement; the caller owns DIR. Unset: in memory.
+    let base = match std::env::var_os("SHACL_GATE_COST_STORE") {
+        Some(dir) => StoreConfig {
+            union_default_graph: true,
+            ..StoreConfig::on_disk(dir)
+        },
+        None => StoreConfig::in_memory(),
+    };
     let store = Arc::new(
         StoreService::new(StoreConfig {
             equality_by_representatives: true,
             equality_compact: true,
             shacl_gate: ShaclGate::Enforce(GateSeverity::Violation),
-            ..StoreConfig::in_memory()
+            ..base
         })
         .expect("store"),
     );
@@ -145,7 +154,11 @@ impl Perf {
         writeln!(self.control, "{command}").unwrap();
         let mut response = String::new();
         self.ack.read_line(&mut response).unwrap();
-        assert_eq!(response.trim(), "ack");
+        // perf's acknowledgement can arrive with a NUL byte beside it ("\0ack").
+        assert_eq!(
+            response.trim_matches(|c: char| c == '\0' || c.is_whitespace()),
+            "ack"
+        );
     }
 }
 

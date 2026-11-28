@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Run in a disposable Git checkout. Store setup and compilation run outside the write timer.
 set -euo pipefail
-phase=${1:?usage: run.sh short|full|controls|0|50000|150000 BASE BUDGET_SECONDS SETUP_50K_SECONDS}
+phase=${1:?usage: run.sh short|full|controls|disk|0|50000|150000 BASE BUDGET_SECONDS SETUP_50K_SECONDS}
 base=${2:?base commit}
 budget=${3:?budget in seconds}
 setup_50k=${4:?setup forecast in seconds}
@@ -20,6 +20,8 @@ case "$phase" in
   full|0|50000|150000) controls=20; members=20 ;;
   # The line's own member write can take minutes in the reasoner; this compares the gate on controls alone.
   controls) controls=20; members=0 ;;
+  # The same on an on-disk store with the union default graph, three processes per cell.
+  disk) controls=20; members=0 ;;
   *) echo "unknown phase: $phase" >&2; exit 2 ;;
 esac
 
@@ -52,7 +54,7 @@ build() {
 }
 
 run_cell() {
-  local side=$1 class=$2 remaining=$((deadline - SECONDS))
+  local side=$1 class=$2 rep=${3:-} remaining=$((deadline - SECONDS))
   local forecast=$setup_50k
   case "$class" in
     150000) forecast=$((3 * setup_50k)) ;;
@@ -61,11 +63,20 @@ run_cell() {
     echo "$side $class: skipped, setup estimate ${forecast}s exceeds ${remaining}s remaining" | tee -a "$out/outcomes.txt"
     return
   fi
-  local sample="$out/$side-$class" result=0 started=$SECONDS
+  local name="$side-$class${rep:+-r$rep}"
+  local sample="$out/$name" result=0 started=$SECONDS
+  if [[ $phase == disk ]]; then
+    mkdir "$work/store-$name"
+    export SHACL_GATE_COST_STORE="$work/store-$name"
+  fi
   /usr/bin/time -f 'peak_rss_kib=%M' -o "$sample.memory" \
     timeout --kill-after=10 "$remaining" "$work/bin-$side" "$side" "$class" "$controls" "$members" \
     > "$sample.jsonl" 2> "$sample.log" || result=$?
-  echo "$side $class: exit=$result records=$(wc -l < "$sample.jsonl") elapsed=$((SECONDS - started))s" | tee -a "$out/outcomes.txt"
+  if [[ $phase == disk ]]; then
+    unset SHACL_GATE_COST_STORE
+    rm -rf "${work:?}/store-$name"
+  fi
+  echo "$name: exit=$result records=$(wc -l < "$sample.jsonl") elapsed=$((SECONDS - started))s" | tee -a "$out/outcomes.txt"
   if (( result != 0 )); then
     cat "$sample.log" >&2
     return "$result"
@@ -84,10 +95,18 @@ profile() {
   # Keep both FIFOs open so neither end waits for the other to open first.
   exec 3<>"$fifo/control" 4<>"$fifo/ack"
   local result=0
+  if [[ $phase == disk ]]; then
+    mkdir "$work/store-profile"
+    export SHACL_GATE_COST_STORE="$work/store-profile"
+  fi
   timeout --kill-after=10 "$remaining" perf record -e cpu-clock:u -F 999 -g --call-graph dwarf \
     --delay=-1 --control="fifo:$fifo/control,$fifo/ack" -o "$out/head-control.perf.data" \
     -- "$work/bin-head" head 50000 40 0 "$fifo" > "$out/head-profile.jsonl" 2> "$out/head-profile.log" || result=$?
   exec 3>&- 4>&-
+  if [[ $phase == disk ]]; then
+    unset SHACL_GATE_COST_STORE
+    rm -rf "${work:?}/store-profile"
+  fi
   echo "head profile: exit=$result" | tee -a "$out/outcomes.txt"
   if (( result != 0 )); then
     cat "$out/head-profile.log" >&2
@@ -97,6 +116,21 @@ profile() {
   perf report --stdio -i "$out/head-control.perf.data" > "$out/head-profile-inclusive.txt"
 }
 
+if [[ $phase == disk ]]; then
+  build line "$work/line"
+  build head "$root"
+  for rep in 1 2 3; do
+    for class in 50000 0 150000; do
+      if (( rep % 2 )); then
+        run_cell line "$class" "$rep"; run_cell head "$class" "$rep"
+      else
+        run_cell head "$class" "$rep"; run_cell line "$class" "$rep"
+      fi
+    done
+  done
+  profile
+  exit 0
+fi
 first_cell=$phase
 if [[ $phase == short || $phase == full || $phase == controls ]]; then
   first_cell=50000
