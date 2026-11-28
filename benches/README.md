@@ -177,6 +177,7 @@ benches/
 | perf lab | the store and query engine without HTTP, per query p50; the fast suite's measuring tool, on the perf lab's datasets the `lab-*` cases | `fast.py run --cases lab-…` | — | `baselines/perf-lab/*.json` (until 27 Sep 2026; `compare` reads them) |
 | [probes](probes/README.md) | one property at a time | one script each | stdout | — |
 | [term-reads-count](term-reads-count/src/lib.rs) | instructions and allocations per row of the engine's committed term reads and a transaction's pending deltas, A against B (a count case pending its registry kind; Linux, under `perf stat`) | `term-reads-count --shape … --op …`, `--count allocs` | the job's directory | — |
+| [shacl-gate-cost](shacl-gate-cost/run.sh) | commit and change-validation latency for admitted writes under OWL 2 RL with compact equality (Linux, in-process) | `bash benches/shacl-gate-cost/run.sh short BASE SECONDS SETUP_50K_SECONDS` (or `full`, from a disposable checkout) | `FLEET_OUT`, one JSON record per write | — |
 | [cluster](cluster/README.md) | the suite on a SLURM cluster | `suite.sbatch` | the job's directory | record in `runs/` |
 
 A case without an answer check times only that it ran: consult its checks before reading
