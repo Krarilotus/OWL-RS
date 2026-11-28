@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Run in a disposable Git checkout. Store setup and compilation run outside the write timer.
 set -euo pipefail
-phase=${1:?usage: run.sh short|full|0|50000|150000 BASE BUDGET_SECONDS SETUP_50K_SECONDS}
+phase=${1:?usage: run.sh short|full|controls|0|50000|150000 BASE BUDGET_SECONDS SETUP_50K_SECONDS}
 base=${2:?base commit}
 budget=${3:?budget in seconds}
 setup_50k=${4:?setup forecast in seconds}
@@ -18,6 +18,8 @@ bench=benches/shacl-gate-cost
 case "$phase" in
   short) controls=3; members=2 ;;
   full|0|50000|150000) controls=20; members=20 ;;
+  # The line's own member write can take minutes in the reasoner; this compares the gate on controls alone.
+  controls) controls=20; members=0 ;;
   *) echo "unknown phase: $phase" >&2; exit 2 ;;
 esac
 
@@ -96,17 +98,17 @@ profile() {
 }
 
 first_cell=$phase
-if [[ $phase == short || $phase == full ]]; then
+if [[ $phase == short || $phase == full || $phase == controls ]]; then
   first_cell=50000
 fi
 build line "$work/line"
 run_cell line "$first_cell"
 build head "$root"
 run_cell head "$first_cell"
-if [[ $phase == full ]]; then
+if [[ $phase == full || $phase == controls ]]; then
   run_cell line 0
   run_cell head 0
-  profile
   run_cell line 150000
   run_cell head 150000
+  profile
 fi
