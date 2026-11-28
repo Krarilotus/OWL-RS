@@ -14,6 +14,8 @@ anonymous shared member of disjoint classes	Inconsistent	OmittedNegative	:A a ow
 anonymous assertion of the bottom object property	Inconsistent	OmittedNegative	[] owl:bottomObjectProperty :b .
 anonymous assertion of an empty subproperty	Inconsistent	OmittedNegative	:p a owl:ObjectProperty ; rdfs:subPropertyOf owl:bottomObjectProperty . [] :p :b .
 anonymous assertion of an ordinary object property	Undecided	OmittedPositive	:p a owl:ObjectProperty . [] :p :b .
+anonymous data assertion outside its range	Inconsistent	OmittedNegative	:d a owl:DatatypeProperty ; rdfs:range xsd:integer . [] :d "x" .
+anonymous data assertion inside its range	Undecided	OmittedPositive	:d a owl:DatatypeProperty ; rdfs:range xsd:integer . [] :d "1"^^xsd:integer .
 anonymous type set with an explicit bottom assertion	Inconsistent	OmittedNegative	:A a owl:Class . [] a :A, owl:Nothing .
 anonymous member of just one class	Undecided	OmittedPositive	:A a owl:Class ; owl:disjointWith :B . :B a owl:Class . _:a a :A .
 complex complement assertion	Inconsistent	OmittedNegative	:A a owl:Class . _:notA a owl:Class ; owl:complementOf :A . :a a owl:NamedIndividual, :A, _:notA .

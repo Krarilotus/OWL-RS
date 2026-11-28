@@ -695,9 +695,15 @@ impl Reader<'_> {
                 let Some(literal) = self.ontology.data.literals.get(value) else {
                     return Err(Cause::Residue);
                 };
+                let individual = self.individual(*subject);
+                let binding = self
+                    .ontology
+                    .anonymous
+                    .contains(subject)
+                    .then(|| vec![singleton(&individual)]);
                 let Some(fact) = DataAssertion::read(
                     self.label(*property),
-                    self.individual(*subject),
+                    individual,
                     *value,
                     literal,
                     self.premises(index, &used),
@@ -707,8 +713,12 @@ impl Reader<'_> {
                 if fact.opaque() {
                     self.mark(index, Cause::UnknownDatatype);
                 }
-                if self.ontology.anonymous.contains(subject) {
-                    self.mark(index, Cause::OmittedPositive);
+                if let Some(binding) = binding {
+                    self.reading
+                        .deferred_assertions
+                        .entry(binding)
+                        .or_default()
+                        .push((index, Cause::OmittedPositive));
                 }
                 self.data.push(fact);
             }
