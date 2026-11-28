@@ -38,10 +38,13 @@ pub use incremental::{validate_changes, validate_shapes_change};
 pub use model::{Component, SH, Severity, ShapeRef, Shapes};
 pub use report::{PropertyPath, ValidationReport, ValidationResult};
 
-use nrese_sparql::{QueryEvaluationError, ReadView, Resources};
+use nrese_sparql::{QueryEvaluationError, ReadEquality, ReadView, Resources};
 
-fn require_strict_views(canonical: bool) -> Result<(), QueryEvaluationError> {
-    if canonical {
+fn require_strict_views(views: &[ReadEquality<'_>]) -> Result<(), QueryEvaluationError> {
+    if views
+        .iter()
+        .any(|view| matches!(view, ReadEquality::Canonical))
+    {
         return Err(QueryEvaluationError::Unsupported(
             "SHACL validation of canonical equality views".into(),
         ));
@@ -71,7 +74,7 @@ pub fn validate<V: ReadView + Sync>(
     data: Selection,
     resources: &Resources,
 ) -> Result<ValidationReport, QueryEvaluationError> {
-    require_strict_views(view.reads_canonically())?;
+    require_strict_views(&[view.read_equality()])?;
     let (raw, failures, held) = validate::validate_raw(view, shapes, data, resources, false)?;
     // The raw results are freed as they are decoded, then their charge returned.
     let report = report::decode(view, shapes, raw, failures, resources);

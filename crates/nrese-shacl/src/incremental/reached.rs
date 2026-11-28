@@ -64,7 +64,7 @@ impl<'a> Reached<'a> {
             other.windows(2).all(|pair| pair[0] < pair[1]),
             "union_sorted: the added nodes must be sorted and unique"
         );
-        self.union_sorted_terms(other.iter().copied(), usize::MAX, |_| Ok(()))
+        self.union_sorted_terms(other.iter().copied(), usize::MAX, || Ok(()), || Ok(()))
             .map(|_| ())
     }
 
@@ -74,19 +74,20 @@ impl<'a> Reached<'a> {
         &mut self,
         mut other: impl DoubleEndedIterator<Item = TermId> + ExactSizeIterator + Clone,
         limit: usize,
-        tick: impl Fn(u32) -> Result<(), E>,
+        tick: impl Fn() -> Result<(), E>,
+        check: impl Fn() -> Result<(), E>,
     ) -> Result<bool, E> {
         if other.len() > limit {
             return Ok(false);
         }
         if self.is_empty() {
-            tick(POLL_UNITS)?;
+            check()?;
             self.0.reserve_exact(other.len())?;
-            tick(POLL_UNITS)?;
+            check()?;
             while other.len() != 0 {
                 let count = other.len().min(POLL_UNITS as usize);
                 self.0.extend_bounded(count, other.by_ref().take(count))?;
-                tick(POLL_UNITS)?;
+                check()?;
             }
             return Ok(true);
         }
@@ -95,9 +96,9 @@ impl<'a> Reached<'a> {
         let mut left = self.0.iter().copied().peekable();
         let mut added = 0;
         for node in other.clone() {
-            tick(1)?;
+            tick()?;
             while left.next_if(|&earlier| earlier < node).is_some() {
-                tick(1)?;
+                tick()?;
             }
             if left.peek() != Some(&node) {
                 if added == room {
@@ -115,19 +116,19 @@ impl<'a> Reached<'a> {
         let mut left = self.len();
         let mut end = left + added;
         // Exactly the new nodes: a doubling would hold, and charge, up to twice the set.
-        tick(POLL_UNITS)?;
+        check()?;
         self.0.reserve_exact(added)?;
         let fill = other.clone().next().expect("the batch has new nodes");
         for start in (left..end).step_by(POLL_UNITS as usize) {
-            tick(POLL_UNITS)?;
+            check()?;
             self.0
                 .resize(start + (end - start).min(POLL_UNITS as usize), fill)?;
         }
-        tick(POLL_UNITS)?;
+        check()?;
         for node in other.rev() {
-            tick(1)?;
+            tick()?;
             while left > 0 && self.0[left - 1] > node {
-                tick(1)?;
+                tick()?;
                 left -= 1;
                 end -= 1;
                 self.0[end] = self.0[left];

@@ -26,10 +26,10 @@ use std::cmp::Ordering;
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
-use nrese_engine::{EncodedQuad, EqualityClasses, GraphSelector, Snapshot, TermId};
+use nrese_engine::{EncodedQuad, EqualityClasses, GraphSelector, TermId};
 use nrese_exec::{Budget, ChargedMap, ChargedVec, POLL_UNITS, Reservation};
 use nrese_rdf::Term;
-use nrese_sparql::{QueryEvaluationError, ReadView, Resources};
+use nrese_sparql::{QueryEvaluationError, ReadEquality, ReadView, Resources};
 
 use crate::graph::{GraphView, Selection};
 use crate::model::{Constraint, Path, Shape, ShapeRef, Shapes, Target};
@@ -91,8 +91,6 @@ fn validate_changes_within<A: ReadView + Sync, B: ReadView + Sync>(
     resources: &Resources,
     route_limit: usize,
 ) -> Result<ValidationReport, QueryEvaluationError> {
-    crate::require_strict_views(before.reads_canonically() | after.reads_canonically())?;
-    resources.check()?;
     if let Some(report) =
         validate_data_incrementally(before, after, shapes, data, changed, resources, route_limit)?
     {
@@ -111,16 +109,18 @@ fn validate_data_incrementally<A: ReadView + Sync, B: ReadView + Sync>(
     resources: &Resources,
     route_limit: usize,
 ) -> Result<Option<ValidationReport>, QueryEvaluationError> {
-    let snapshots = before.snapshot().zip(after.snapshot());
-    if equality_changes(snapshots) {
+    let equality = [before.read_equality(), after.read_equality()];
+    crate::require_strict_views(&equality)?;
+    resources.check()?;
+    if equality_changes(equality[0], equality[1]) {
         return Ok(None);
     }
-    let classes = match snapshots.filter(|_| !changed.is_empty()) {
-        Some((snapshot, _)) => snapshot
+    let classes = match equality[0] {
+        ReadEquality::Strict(snapshot) if !changed.is_empty() => snapshot
             .equality_classes_visiting(&|_| resources.check().is_ok())
             .map_err(|_| QueryEvaluationError::Cancelled)?
             .filter(|classes| !classes.is_empty()),
-        None => None,
+        _ => None,
     };
     let classes = classes.as_deref();
     let default_copies = in_selection(data, TermId::DEFAULT_GRAPH);
@@ -301,8 +301,14 @@ fn validate_data_incrementally<A: ReadView + Sync, B: ReadView + Sync>(
     report.map(Some)
 }
 
-fn equality_changes(snapshots: Option<(&Snapshot, &Snapshot)>) -> bool {
-    snapshots.is_some_and(|(before, after)| !before.shares_equality(after))
+fn equality_changes(before: ReadEquality<'_>, after: ReadEquality<'_>) -> bool {
+    match (before, after) {
+        (ReadEquality::None, ReadEquality::None) => false,
+        (ReadEquality::Strict(before), ReadEquality::Strict(after)) => {
+            !before.shares_equality(after)
+        }
+        _ => true,
+    }
 }
 
 fn validate_data_full<A: ReadView + Sync, B: ReadView + Sync>(
@@ -347,7 +353,7 @@ pub fn validate_shapes_change<A: ReadView + Sync, B: ReadView + Sync>(
     data: Selection,
     resources: &Resources,
 ) -> Result<ValidationReport, QueryEvaluationError> {
-    crate::require_strict_views(before.reads_canonically() | after.reads_canonically())?;
+    crate::require_strict_views(&[before.read_equality(), after.read_equality()])?;
     let (later, failures, held_after) =
         validate_full_difference(before, shapes_before, after, shapes_after, data, resources)?;
     // The raw results are freed as they are decoded, then their charges returned.
@@ -554,17 +560,18 @@ fn seeds<'a>(
         read.insert(rdf_type);
     }
     let cancelled = |_| QueryEvaluationError::Cancelled;
-    let ticker = nrese_exec::Ticker::new(resources.stop()).map_err(cancelled)?;
-    let tick = |units| ticker.tick(units).map_err(cancelled);
+    let ticker = resources.stop().ticker().map_err(cancelled)?;
+    let tick = || ticker.tick(1).map_err(cancelled);
+    let check = || ticker.check().map_err(cancelled);
     let mut nodes = Reached::new(budget);
-    for chunk in changed.chunks(CHECK_EVERY) {
+    for chunk in changed.chunks(POLL_UNITS as usize) {
         let mut batch = ChargedVec::new(budget);
         for quad in chunk {
-            tick(1)?;
+            tick()?;
             let mut matches = !bounded || read.contains(&quad.predicate);
             if !matches && let Some(class) = classes.and_then(|c| c.class_of(quad.predicate)) {
                 for id in &read {
-                    tick(1)?;
+                    tick()?;
                     matches = class.binary_search(&id.raw()).is_ok();
                     if matches {
                         break;
@@ -575,27 +582,42 @@ fn seeds<'a>(
                 continue;
             }
             if batch.capacity() - batch.len() < 2 {
-                tick(POLL_UNITS)?;
+                check()?;
                 batch.reserve(2)?;
-                tick(POLL_UNITS)?;
+                check()?;
             }
-            batch.extend_from_slice(&[quad.subject, quad.object])?;
+            // One key per class or singleton, so sorting deduplicates both.
+            let endpoints = [quad.subject, quad.object]
+                .map(|term| classes.map_or(term, |classes| classes.representative(term)));
+            batch.extend_from_slice(&endpoints)?;
         }
-        tick(POLL_UNITS)?;
+        check()?;
         let batch = Reached::from_unsorted(batch);
-        tick(POLL_UNITS)?;
+        check()?;
         if let Some(classes) = classes {
+            // A reached representative means the entire class is already in nodes.
+            // Count the whole batch before allocating room for any members.
+            let mut room = MAX_AFFECTED - nodes.len();
             for &term in batch.as_slice() {
-                tick(1)?;
-                // An earlier seed from this class already put all its members in the set.
+                tick()?;
+                if !nodes.contains(&term) {
+                    let count = classes.class_of(term).map_or(1, <[u64]>::len);
+                    let Some(left) = room.checked_sub(count) else {
+                        return Ok(None);
+                    };
+                    room = left;
+                }
+            }
+            for &term in batch.as_slice() {
+                tick()?;
                 if !nodes.contains(&term)
                     && let Some(class) = classes.class_of(term)
-                    && (class.len() > MAX_AFFECTED - nodes.len()
-                        || !nodes.union_sorted_terms(
-                            class.iter().copied().map(TermId::from_raw),
-                            MAX_AFFECTED,
-                            tick,
-                        )?)
+                    && !nodes.union_sorted_terms(
+                        class.iter().copied().map(TermId::from_raw),
+                        MAX_AFFECTED,
+                        tick,
+                        check,
+                    )?
                 {
                     return Ok(None);
                 }
@@ -603,7 +625,12 @@ fn seeds<'a>(
         }
         if nodes.is_empty() {
             nodes = batch;
-        } else if !nodes.union_sorted_terms(batch.as_slice().iter().copied(), MAX_AFFECTED, tick)? {
+        } else if !nodes.union_sorted_terms(
+            batch.as_slice().iter().copied(),
+            MAX_AFFECTED,
+            tick,
+            check,
+        )? {
             return Ok(None);
         }
     }

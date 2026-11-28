@@ -8,7 +8,7 @@ use nrese_engine::{
 };
 use nrese_rdf::{GraphName, Literal, NamedNode, Quad, Term, TermRef};
 use nrese_rdf_io::{RdfFormat, RdfParser};
-use nrese_sparql::{QueryEvaluationError, ReadView, Resources};
+use nrese_sparql::{QueryEvaluationError, ReadEquality, ReadView, Resources};
 
 use super::equality_changes;
 use crate::model::Shapes;
@@ -206,8 +206,8 @@ fn assert_alias_target_difference(
 }
 
 impl ReadView for HiddenSnapshot {
-    fn reads_canonically(&self) -> bool {
-        self.view.reads_canonically()
+    fn read_equality(&self) -> ReadEquality<'_> {
+        self.view.read_equality()
     }
 
     fn quads_for_pattern_in<'a>(
@@ -313,14 +313,20 @@ fn equality_write(reading: bool, inferred: bool) -> (Snapshot, Snapshot) {
 #[test]
 fn asserted_same_as_without_a_reading_keeps_the_equality_expansion() {
     let (before, after) = equality_write(false, false);
-    assert!(!equality_changes(Some((&before, &after))));
+    assert!(!equality_changes(
+        before.read_equality(),
+        after.read_equality()
+    ));
 }
 
 /// With materialised equality, changed inferred statements are read as stored.
 #[test]
 fn materialised_equality_keeps_the_equality_expansion() {
     let (before, after) = equality_write(false, true);
-    assert!(!equality_changes(Some((&before, &after))));
+    assert!(!equality_changes(
+        before.read_equality(),
+        after.read_equality()
+    ));
 }
 
 /// Compact reads can change after a named-graph assertion or an inference of equality.
@@ -329,7 +335,7 @@ fn compact_same_as_changes_the_equality_expansion() {
     for inferred in [false, true] {
         let (before, after) = equality_write(true, inferred);
         assert!(
-            equality_changes(Some((&before, &after))),
+            equality_changes(before.read_equality(), after.read_equality()),
             "inferred={inferred}"
         );
     }
@@ -478,8 +484,8 @@ struct ReverseProbe<'a> {
 }
 
 impl<'v> ReadView for ReverseProbe<'v> {
-    fn reads_canonically(&self) -> bool {
-        self.view.reads_canonically()
+    fn read_equality(&self) -> ReadEquality<'_> {
+        self.view.read_equality()
     }
 
     fn quads_for_pattern_in<'a>(

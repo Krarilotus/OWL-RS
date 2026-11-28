@@ -18,7 +18,7 @@
 use nrese_engine::{EncodedQuad, QuadPattern, ReadModel, Snapshot, TermId, Transaction};
 use nrese_rdf::{Quad, Term, TermRef};
 use nrese_reasoner::{RejectEvidence, RejectExplanation};
-use nrese_sparql::{GraphAccess, QueryEvaluationError, ReadView, Resources};
+use nrese_sparql::{GraphAccess, QueryEvaluationError, ReadEquality, ReadView, Resources};
 use std::borrow::Cow;
 use std::sync::Arc;
 
@@ -263,8 +263,8 @@ impl<V: EvidenceSource> Readable<'_, V> {
 }
 
 impl<'w, V: EvidenceSource> ReadView for Readable<'w, V> {
-    fn reads_canonically(&self) -> bool {
-        false
+    fn read_equality(&self) -> ReadEquality<'_> {
+        ReadEquality::None
     }
 
     fn quads_for_pattern_in<'a>(

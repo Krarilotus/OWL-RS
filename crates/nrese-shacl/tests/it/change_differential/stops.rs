@@ -3,7 +3,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use nrese_engine::{EncodedQuad, QuadPattern, ReadModel, Snapshot, TermId};
 use nrese_rdf::{Quad, Term, TermRef};
-use nrese_sparql::{CancellationToken, QueryEvaluationError, ReadView, Resources};
+use nrese_sparql::{CancellationToken, QueryEvaluationError, ReadEquality, ReadView, Resources};
 
 use super::observe::Observation;
 
@@ -57,8 +57,8 @@ impl<'v> TripView<'v> {
 }
 
 impl<'v> ReadView for TripView<'v> {
-    fn reads_canonically(&self) -> bool {
-        self.inner.reads_canonically()
+    fn read_equality(&self) -> ReadEquality<'_> {
+        self.inner.read_equality()
     }
 
     fn quads_for_pattern_in<'a>(

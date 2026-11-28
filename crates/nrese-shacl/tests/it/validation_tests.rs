@@ -7,7 +7,7 @@ use nrese_engine::{
 use nrese_rdf::{Graph, GraphNameRef, NamedNode, NamedNodeRef, QuadRef, TermRef};
 use nrese_rdf_io::{RdfFormat, RdfParser};
 use nrese_shacl::{Component, PropertyPath, Selection, Shapes, ValidationReport, compile};
-use nrese_sparql::{CancellationToken, QueryEvaluationError, ReadView, Resources};
+use nrese_sparql::{CancellationToken, QueryEvaluationError, ReadEquality, ReadView, Resources};
 
 /// Validation on resources that never stop it.
 fn validate<V: ReadView + Sync>(view: &V, shapes: &Shapes, data: Selection) -> ValidationReport {
@@ -788,8 +788,8 @@ struct CancelAfter<'v> {
 }
 
 impl<'v> ReadView for CancelAfter<'v> {
-    fn reads_canonically(&self) -> bool {
-        self.inner.reads_canonically()
+    fn read_equality(&self) -> ReadEquality<'_> {
+        self.inner.read_equality()
     }
 
     fn quads_for_pattern_in<'a>(

@@ -21,9 +21,20 @@ use nrese_rdf::{Quad, Term, TermRef};
 
 use crate::results::QueryEvaluationError;
 
+/// How a view's quad reads apply equality to stored rows.
+#[derive(Clone, Copy)]
+pub enum ReadEquality<'a> {
+    /// Read rows as stored.
+    None,
+    /// Expand rows by this snapshot's equality classes.
+    Strict(&'a Snapshot),
+    /// Read the canonical image of the rows.
+    Canonical,
+}
+
 pub trait ReadView {
-    /// Whether the view's reads use canonical equality answers.
-    fn reads_canonically(&self) -> bool;
+    /// The equality mapping used by this view's quad reads.
+    fn read_equality(&self) -> ReadEquality<'_>;
 
     /// Quads matching `pattern` in `model`. The iterator borrows the view, not the pattern.
     fn quads_for_pattern_in<'a>(
@@ -96,9 +107,8 @@ pub(crate) fn engine_refusal(error: EngineError) -> QueryEvaluationError {
 }
 
 impl<'t, T: PendingView> ReadView for PendingRead<'t, T> {
-    fn reads_canonically(&self) -> bool {
-        // Pending row scans read the stored stacks directly.
-        false
+    fn read_equality(&self) -> ReadEquality<'_> {
+        ReadEquality::None
     }
 
     fn quads_for_pattern_in<'a>(
@@ -142,8 +152,14 @@ impl<'t, T: PendingView> ReadView for PendingRead<'t, T> {
 }
 
 impl ReadView for Snapshot {
-    fn reads_canonically(&self) -> bool {
-        Snapshot::reads_canonically(self)
+    fn read_equality(&self) -> ReadEquality<'_> {
+        if self.reads_canonically() {
+            ReadEquality::Canonical
+        } else if self.identity().equality.is_some() {
+            ReadEquality::Strict(self)
+        } else {
+            ReadEquality::None
+        }
     }
 
     fn quads_for_pattern_in<'a>(
@@ -186,8 +202,8 @@ impl ReadView for Snapshot {
 /// A write transaction read as it is today: its pending snapshot uncharged (DUR-6 moves its
 /// readers onto [`PendingRead`] when it charges them).
 impl<'e> ReadView for Transaction<'e> {
-    fn reads_canonically(&self) -> bool {
-        false
+    fn read_equality(&self) -> ReadEquality<'_> {
+        ReadEquality::None
     }
 
     fn quads_for_pattern_in<'a>(
