@@ -192,12 +192,15 @@ pub(crate) struct Certificate {
 /// Evidence owned by the published version. The engine attaches it with the stacks, including
 /// when a settings change replaces the version at the same revision.
 pub(crate) struct ReadBasis {
+    pub(crate) id: u64,
     certificate: Option<Certificate>,
     pub(crate) ql: Option<std::sync::Arc<crate::ql_consistency::QlAssessment>>,
     pub(crate) ql_held: bool,
     pub(crate) generation: crate::support::Generation,
     dl_route: (bool, bool),
     dl_status: std::sync::Mutex<Option<crate::dl::DlStatus>>,
+    upper: std::sync::Mutex<Option<crate::dl::bounds::Published>>,
+    left_out: std::sync::Mutex<Option<Option<String>>>,
     pub(crate) omission: std::sync::Mutex<Option<Option<String>>>,
 }
 
@@ -212,6 +215,52 @@ impl ReadBasis {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .clone()
+    }
+
+    pub(crate) fn left_out(snapshot: &Snapshot) -> Option<Option<String>> {
+        Self::dl_status(snapshot)
+            .and_then(|status| status.left_out)
+            .or_else(|| {
+                Self::of(snapshot)?
+                    .left_out
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .clone()
+            })
+    }
+
+    /// The ontology's actual diagnostic, which can be known before the consistency verdict.
+    pub(crate) fn record_left_out(snapshot: &Snapshot, left_out: Option<String>) {
+        if let Some(basis) = Self::of(snapshot) {
+            basis
+                .left_out
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .get_or_insert(left_out);
+        }
+    }
+
+    pub(crate) fn upper(snapshot: &Snapshot) -> Option<crate::dl::bounds::Published> {
+        Self::of(snapshot)?
+            .upper
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+    }
+
+    pub(crate) fn record_upper(
+        snapshot: &Snapshot,
+        upper: crate::dl::bounds::Published,
+    ) -> crate::dl::bounds::Published {
+        let Some(basis) = Self::of(snapshot) else {
+            return upper;
+        };
+        let mut recorded = basis.upper.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(existing) = recorded.as_ref().filter(|u| !u.refused()) {
+            return existing.clone();
+        }
+        *recorded = Some(upper.clone());
+        upper
     }
 
     pub(crate) fn record_dl(snapshot: &Snapshot, status: crate::dl::DlStatus) {
@@ -835,7 +884,7 @@ impl StoreService {
             )?;
             ql.assert_fresh(reference.as_deref().expect("the same QL candidate"));
         }
-        Ok(self.successor(tx, literal_equality, None, None, ql))
+        Ok(self.successor(tx, literal_equality, None, None, None, None, ql))
     }
 
     /// The record a maintained commit `tx` publishes, from its base's: the same stack's state
@@ -844,15 +893,27 @@ impl StoreService {
     /// the gate didn't search and the base's witness is known; assessed where the base isn't
     /// held (a commit in quarantine checks only its own facts: the hold carried, not assessed).
     /// `None` where no record describes the base's stack.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "the evidence belongs to the single next basis"
+    )]
     pub(crate) fn successor(
         &self,
         tx: &nrese_engine::Transaction<'_>,
         literal_equality: bool,
         witness: Option<IllTyped>,
         dl_status: Option<crate::dl::DlStatus>,
+        dl_upper: Option<crate::dl::bounds::Published>,
+        left_out: Option<Option<String>>,
         ql: Option<std::sync::Arc<crate::ql_consistency::QlAssessment>>,
     ) -> Option<std::sync::Arc<ReadBasis>> {
         let basis = ReadBasis::of(tx.base())?;
+        let finish = |next: std::sync::Arc<ReadBasis>| -> Option<std::sync::Arc<ReadBasis>> {
+            *next.dl_status.lock().unwrap_or_else(|p| p.into_inner()) = dl_status;
+            *next.upper.lock().unwrap_or_else(|p| p.into_inner()) = dl_upper;
+            *next.left_out.lock().unwrap_or_else(|p| p.into_inner()) = left_out;
+            Some(next)
+        };
         let record = basis.certificate.as_ref();
         let Some(base) = record.filter(|c| c.exact) else {
             let next = self.read_basis(
@@ -861,8 +922,7 @@ impl StoreService {
                 None,
                 None,
             );
-            *next.dl_status.lock().unwrap_or_else(|p| p.into_inner()) = dl_status;
-            return Some(next);
+            return finish(next);
         };
         let ill_typed = base.ill_typed.as_ref().map(|cell| {
             let next = witness.unwrap_or_else(|| {
@@ -897,8 +957,7 @@ impl StoreService {
             },
         };
         let next = self.read_basis(Some(certificate), basis.generation.clone(), ql, Some(basis));
-        *next.dl_status.lock().unwrap_or_else(|p| p.into_inner()) = dl_status;
-        Some(next)
+        finish(next)
     }
 
     /// The record a publication that doesn't maintain the inferences carries, by a holder of
@@ -943,6 +1002,7 @@ impl StoreService {
         ql: Option<std::sync::Arc<crate::ql_consistency::QlAssessment>>,
         previous: Option<&ReadBasis>,
     ) -> std::sync::Arc<ReadBasis> {
+        static BASIS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         use crate::ql_consistency::Verdict::{Consistent, Inconsistent, Undecided};
         let ql_held = ql.as_ref().is_some_and(|next| match next.verdict {
             Consistent => false,
@@ -953,12 +1013,15 @@ impl StoreService {
                 .is_some_and(|previous| !next.keys.is_disjoint(&previous.keys)),
         });
         std::sync::Arc::new(ReadBasis {
+            id: BASIS.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             certificate,
             ql,
             ql_held,
             generation,
             dl_route: (self.dl.active(), self.dl.user_rules()),
             dl_status: Default::default(),
+            upper: Default::default(),
+            left_out: Default::default(),
             omission: Default::default(),
         })
     }
@@ -1820,6 +1883,13 @@ impl StoreService {
     #[doc(hidden)]
     pub fn dl_upper_facts(&self, afresh: bool) -> Option<Vec<[String; 3]>> {
         crate::dl::bounds::upper_facts(self, afresh)
+    }
+
+    /// Stack and eligible program facts from the same U1, for integration tests.
+    #[cfg(feature = "fault-points")]
+    #[doc(hidden)]
+    pub fn dl_upper_partitions_for_test(&self, afresh: bool) -> Option<[Vec<[String; 3]>; 2]> {
+        crate::dl::bounds::upper_partitions(self, afresh)
     }
 
     pub fn execute_query(
