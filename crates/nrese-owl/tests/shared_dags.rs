@@ -124,14 +124,24 @@ fn normalised(o: &Ontology, poll: &mut Poll<'_>) -> Result<(), Stop> {
     normalise_within(o, Options::default(), poll, &mut Unmetered).map(drop)
 }
 
+/// The normalisation with its unfolding of definitions first, as the tableau runs it.
+fn unfolding(o: &Ontology, poll: &mut Poll<'_>) -> Result<(), Stop> {
+    let options = Options {
+        lazy_definitions: true,
+        ..Options::default()
+    };
+    normalise_within(o, options, poll, &mut Unmetered).map(drop)
+}
+
 /// Each walk's units at depths 10, 20 and 40 of each shape grow at most linearly: twice
 /// the depth, at most twice the units (and a constant), where the paths square.
 #[test]
 fn every_walk_counts_units_linear_in_a_shared_dag() {
-    let walks: [(&str, Walk); 3] = [
+    let walks: [(&str, Walk); 4] = [
         ("profile", profiles),
         ("signature", signature),
         ("normalise", normalised),
+        ("unfolding", unfolding),
     ];
     for shape in [Shape::Some, Shape::And, Shape::Or, Shape::Range] {
         for (name, walk) in walks {
@@ -178,6 +188,7 @@ fn a_stop_ends_each_walk_with_the_stop_at_its_next_poll() {
         ("profile", profiles as Walk),
         ("signature", signature),
         ("normalise", normalised),
+        ("unfolding", unfolding),
     ] {
         // Held from the first poll after the walk begins.
         let polls = Cell::new(0u32);

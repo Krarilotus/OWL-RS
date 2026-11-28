@@ -147,9 +147,11 @@ fn range_dag() -> String {
     data
 }
 
-/// `:C ⊑ ¬{:i1, …, :i20000}`: an enumeration under a complement.
+/// `:C ⊑ ¬{:i1, …, :i2000}`: an enumeration under a complement.
 fn wide_negative_enumeration() -> String {
-    let members: String = (1..=20_000).map(|i| format!(" :i{i}")).collect();
+    // Wide for the DL path; the members' list is also grounded by the RL rules, whose
+    // cost the DL budgets don't bound.
+    let members: String = (1..=2_000).map(|i| format!(" :i{i}")).collect();
     format!(
         ":C a owl:Class .
          :C rdfs:subClassOf [ a owl:Class ; owl:complementOf [ a owl:Class ; owl:oneOf ({members} ) ] ] ."

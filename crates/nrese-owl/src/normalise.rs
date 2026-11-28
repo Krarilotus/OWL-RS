@@ -131,8 +131,13 @@ pub fn normalise_within(
     n.expand_up_to = options.expand_at_most_up_to.min(Options::MAX_EXPANSION);
     n.exact_provenance = options.exact_provenance;
     if options.lazy_definitions {
-        n.unfolded = crate::definitions::unfolded(ontology);
-        n.out.unfolded = n.unfolded.by_axiom.len();
+        match crate::definitions::unfolded(ontology, n.poll) {
+            Ok(unfolded) => {
+                n.out.unfolded = unfolded.by_axiom.len();
+                n.unfolded = unfolded;
+            }
+            Err(stop) => n.stopped = Some(stop),
+        }
     }
     if let Some(r) = &rewritten {
         for &index in &r.unsupported {
