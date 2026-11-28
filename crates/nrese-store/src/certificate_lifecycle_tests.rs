@@ -227,6 +227,83 @@ fn spelling_answer(store: &StoreService, query: &str, var: &str) -> (Vec<String>
     (values, answer.completeness.unwrap())
 }
 
+/// The streamed lower bound adds the membership that makes this query match. The
+/// claim and evaluator must agree on canonical equality over its named graph.
+#[test]
+fn dl_streamed_lower_bound_and_claim_agree_on_canonical_scope() {
+    use crate::dl::query::{Outcome, Read, answer};
+
+    let store = Arc::new(
+        StoreService::new(StoreConfig {
+            union_default_graph: true,
+            equality_compact: true,
+            equality_canonical_answers: true,
+            ..StoreConfig::in_memory()
+        })
+        .unwrap(),
+    );
+    let writes = pipeline(&store, ReasoningMode::Owl2Dl);
+    commit(
+        &writes,
+        ":A rdfs:subClassOf [ owl:unionOf ( :B :C ) ] . :B rdfs:subClassOf :D . \
+         :C rdfs:subClassOf :D . :x a :A . :left owl:sameAs :right . \
+         :p a owl:ObjectProperty . GRAPH :held { :parcel :p :left, :right }",
+    );
+    let mut request = SparqlQueryRequest::all(format!(
+        "{PREFIXES}SELECT DISTINCT ?o {{ :x a :D . :parcel :p ?o }}"
+    ));
+    request.dl_answers = Some(crate::DlAnswers::Sound);
+    let prepared = store.prepare_query(&request).unwrap();
+    let base = store.read_snapshot(None).unwrap();
+    let cancellation = CancellationToken::new();
+    let Outcome::Stream(_, Read::Lower(lower), _) = answer(
+        &store,
+        Revision::Committed(&base),
+        &prepared,
+        &cancellation,
+        &nrese_exec::Envelope::unlimited(),
+        crate::DlAnswers::Sound,
+        None,
+    )
+    .unwrap() else {
+        panic!("the fixture must stream over L's view");
+    };
+    assert_eq!(
+        lower.named_graphs().collect::<Vec<_>>(),
+        base.named_graphs().collect::<Vec<_>>()
+    );
+    let evaluator_scope =
+        prepared.canonical_equality_in_scope(&lower, store.query_settings().union_default_graph);
+    assert!(
+        evaluator_scope,
+        "a union default graph admits canonical equality"
+    );
+    assert_eq!(
+        store.canonical_spelling_read(&prepared, &base),
+        evaluator_scope
+    );
+
+    let mut payload = Vec::new();
+    let (claim, _) = store
+        .run_query_dl(&prepared, &cancellation, &mut payload)
+        .unwrap()
+        .expect("DL reports a claim");
+    let body: serde_json::Value = serde_json::from_slice(&payload).unwrap();
+    let rows = body["results"]["bindings"].as_array().unwrap();
+    assert_eq!(
+        rows.len(),
+        1,
+        "canonical equality collapses the two named-graph values"
+    );
+    assert_eq!(
+        claim
+            .header()
+            .contains("literal evidence could not be checked"),
+        evaluator_scope,
+        "the streamed claim must use the evaluator's scope"
+    );
+}
+
 /// Equality can supply a literal in subject position to DISTINCT.
 #[test]
 fn distinct_subjects_account_for_literal_aliases() {
