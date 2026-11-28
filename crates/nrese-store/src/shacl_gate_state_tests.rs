@@ -287,9 +287,14 @@ fn shacl_receipt_import_and_restart_describe_their_own_publications() {
 fn shacl_receipt_replica_covers_invalidation_and_each_record() {
     let dir = tempfile::tempdir().unwrap();
     let primary = StoreService::new(StoreConfig::on_disk(dir.path())).unwrap();
-    let mut config = with_gate(StoreConfig::in_memory(), ENFORCE, UndecidedPolicy::Mark);
+    let mut config = with_gate(
+        StoreConfig::in_memory(),
+        ShaclGate::Off,
+        UndecidedPolicy::Mark,
+    );
     config.replica = true;
     let replica = StoreService::new(config).unwrap();
+    assert_receipt(&replica, "Unknown");
     replica.invalidate_reasoning().unwrap();
     assert_receipt(&replica, "Replica");
     for request in [shapes_insert(), data_insert()] {
@@ -321,28 +326,58 @@ fn shacl_receipt_ungated_writes_follow_the_store_mode() {
 /// A duplicate update is acknowledged at the installed revision and publishes no effect.
 #[test]
 fn shacl_receipt_duplicate_commit_publishes_nothing() {
-    let store = Arc::new(
-        StoreService::new(with_gate(
-            StoreConfig::in_memory(),
-            ENFORCE,
-            UndecidedPolicy::Mark,
-        ))
-        .unwrap(),
+    for policy in [UndecidedPolicy::Mark, UndecidedPolicy::Refuse] {
+        let store = Arc::new(
+            StoreService::new(with_gate(StoreConfig::in_memory(), ENFORCE, policy)).unwrap(),
+        );
+        store.update_ungated(&data_insert()).unwrap();
+        let before = store.current_revision();
+        let pipeline = MutationPipeline::new(store.clone(), Arc::new(disabled()));
+        let ticket = MutationTicket::new();
+        let answer = pipeline.apply(
+            MutationCommand::Update(data_insert()),
+            &Requester::all(),
+            &ticket,
+        );
+        assert!(
+            matches!(answer, Ok(crate::MutationCommitReport::Applied { revision }) if revision == before),
+            "{policy:?}: {answer:?}"
+        );
+        assert_eq!(store.current_revision(), before);
+        assert_eq!(
+            ticket.effect_on_failure(),
+            crate::WriteEffect::NothingPublished
+        );
+    }
+}
+
+/// A refused unreasoned write keeps the installed closure current across a reopen.
+#[test]
+fn shacl_receipt_refusal_preserves_the_recovered_closure() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = with_gate(
+        StoreConfig::on_disk(dir.path().join("store")),
+        ENFORCE,
+        UndecidedPolicy::Refuse,
     );
-    let pipeline = MutationPipeline::new(store.clone(), Arc::new(disabled()));
-    write(&pipeline, data_insert()).unwrap();
-    let before = store.current_revision();
-    let (report, effect) = pipeline.apply_with_effect(
-        MutationCommand::Update(data_insert()),
-        &Requester::all(),
-        &MutationTicket::new(),
-    );
-    let report = report.unwrap();
-    assert!(
-        matches!(report, crate::MutationCommitReport::Applied { revision } if revision == before)
-    );
-    assert_eq!(store.current_revision(), before);
-    assert_eq!(effect, crate::WriteEffect::NothingPublished);
+    let program = ReasonerConfig::for_mode(ReasoningMode::Rdfs)
+        .materialised_program()
+        .unwrap();
+    {
+        let store = Arc::new(StoreService::new(config.clone()).unwrap());
+        store.rematerialise(&program).unwrap();
+        let before = store.current_revision();
+        let pipeline = MutationPipeline::new(store.clone(), Arc::new(disabled()));
+        let answer = write(&pipeline, data_insert());
+        assert!(
+            matches!(answer, Err(crate::MutationError::Rejected(_))),
+            "{answer:?}"
+        );
+        assert_eq!(store.current_revision(), before);
+        assert!(store.reasoning_is_current(&program));
+    }
+    let reopened = StoreService::new(config).unwrap();
+    assert!(reopened.reasoning_is_current(&program));
 }
 
 /// A rebuild that installed its closure before its marker failed leaves a receipt

@@ -87,6 +87,37 @@ fn install_shape(pipeline: &MutationPipeline, shape: &str) {
     .expect("install shapes on conforming data");
 }
 
+/// Enforcing with refusal still admits a shapes edit that removes the last shape
+/// and marks the publication as unchecked.
+#[test]
+fn shacl_receipt_removing_the_last_shape_is_admitted_under_refuse() {
+    use nrese_store::{ReceiptKind, ShaclCause, UndecidedPolicy, WriteEffect};
+
+    let pipeline = pipeline_with(StoreConfig {
+        shacl_gate: ShaclGate::Enforce(GateSeverity::Violation),
+        gates_undecided: UndecidedPolicy::Refuse,
+        ..StoreConfig::in_memory()
+    });
+    let shape = "ex:S a sh:NodeShape";
+    install_shape(&pipeline, shape);
+    let before = pipeline.store().current_revision();
+    let ticket = MutationTicket::new();
+    let command = MutationCommand::Update(SparqlUpdateRequest::new(format!(
+        "{PREFIXES} DELETE DATA {{ GRAPH <{DEFAULT_SHAPES_GRAPH}> {{ {shape} }} }}"
+    )));
+    let report = pipeline.apply(command, &nrese_store::Requester::all(), &ticket);
+    assert!(
+        matches!(report, Ok(nrese_store::MutationCommitReport::Applied { revision }) if revision == before + 1),
+        "{report:?}"
+    );
+    let effect = ticket.write_effect();
+    assert!(
+        matches!(effect, WriteEffect::Published { revision, receipt }
+        if revision == before + 1 && receipt.kind() == ReceiptKind::Marked(ShaclCause::NoShapes)),
+        "{effect:?}"
+    );
+}
+
 /// Spec (docs/design/shacl.md, commit gate): a write introducing a violation through
 /// equality of predicates or individuals is refused under either representation.
 #[test]

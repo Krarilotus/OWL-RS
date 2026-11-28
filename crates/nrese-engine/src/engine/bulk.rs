@@ -687,6 +687,8 @@ fn publish(engine: &Inner, next: Next) -> EngineResult<()> {
     {
         tracing::warn!(%error, "checkpoint dictionary not mapped; it stays in memory");
     }
+    #[cfg(any(test, feature = "fault-points"))]
+    crate::fault_points::after_bulk_install(durable.root())?;
     Ok(())
 }
 
@@ -821,6 +823,8 @@ fn publish_streamed(
     if let Err(error) = shared.dictionary.rebase(base) {
         tracing::warn!(%error, "checkpoint dictionary not mapped; it stays in memory");
     }
+    #[cfg(any(test, feature = "fault-points"))]
+    crate::fault_points::after_bulk_install(durable.root())?;
     Ok(len)
 }
 
@@ -989,6 +993,10 @@ impl<'e> Rematerialisation<'e> {
         if inserted + deleted == 0 {
             shared.acknowledge_unchanged()?;
             shared.install(reading, certificate);
+            #[cfg(any(test, feature = "fault-points"))]
+            if let Some(durable) = &shared.durable {
+                crate::fault_points::after_bulk_install(durable.root())?;
+            }
             let summary = CommitSummary {
                 revision: base.revision(),
                 ..summary

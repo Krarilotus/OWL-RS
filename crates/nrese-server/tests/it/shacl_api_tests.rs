@@ -73,49 +73,38 @@ async fn shacl_receipt_header_depends_on_mode_and_shapes_access() -> TestResult 
             Some("not-shown"),
         ),
     ] {
-        let app = receipt_app(gate, UndecidedPolicy::Mark)?;
-        for (auth, subject, expected) in [(&admin, "a", visible), (&writer, "b", hidden)] {
-            let response =
-                receipt_update(&app, auth, &format!("<urn:{subject}> <urn:p> <urn:o>")).await?;
-            assert!(
-                response.status().is_success(),
-                "{}",
-                body_text(response).await?
-            );
-            assert_eq!(
-                response
-                    .headers()
-                    .get("nrese-shacl")
-                    .and_then(|v| v.to_str().ok()),
-                expected
-            );
+        for (checked, visible) in [(false, visible), (true, None)] {
+            let app = receipt_app(gate, UndecidedPolicy::Mark)?;
+            if checked {
+                let response = send(
+                    &app,
+                    Method::PUT,
+                    "/api/v1/repositories/nrese/shapes",
+                    &[("content-type", "text/turtle"), ("authorization", &admin)],
+                    format!("{PREFIXES}{NAMED_SHAPE}"),
+                )
+                .await?;
+                assert!(
+                    response.status().is_success(),
+                    "{}",
+                    body_text(response).await?
+                );
+            }
+            for (auth, subject, expected) in [(&admin, "a", visible), (&writer, "b", hidden)] {
+                let response =
+                    receipt_update(&app, auth, &format!("<urn:{subject}> <urn:p> <urn:o>")).await?;
+                assert_eq!(response.status(), StatusCode::NO_CONTENT);
+                assert_eq!(
+                    response
+                        .headers()
+                        .get("nrese-shacl")
+                        .and_then(|v| v.to_str().ok()),
+                    expected,
+                    "{gate:?}, checked: {checked}"
+                );
+                assert_eq!(body_text(response).await?, "");
+            }
         }
-        let response = send(
-            &app,
-            Method::PUT,
-            "/api/v1/repositories/nrese/shapes",
-            &[("content-type", "text/turtle"), ("authorization", &admin)],
-            format!("{PREFIXES}{NAMED_SHAPE}"),
-        )
-        .await?;
-        assert!(
-            response.status().is_success(),
-            "{}",
-            body_text(response).await?
-        );
-        let response = receipt_update(&app, &writer, "<urn:c> <urn:p> <urn:o>").await?;
-        assert!(
-            response.status().is_success(),
-            "{}",
-            body_text(response).await?
-        );
-        assert_eq!(
-            response
-                .headers()
-                .get("nrese-shacl")
-                .and_then(|v| v.to_str().ok()),
-            hidden
-        );
     }
     Ok(())
 }
@@ -130,11 +119,15 @@ fn receipt_app(
             gates_undecided: policy,
             ..StoreConfig::in_memory()
         },
-        policy_of(
-            "default = \"deny\"\n[[role]]\nname = \"writer\"\nread = [\"http://example.com/open\"]\nwrite = [\"http://example.com/open\"]",
-        )?,
+        receipt_policy()?,
         ReasonerConfig::for_mode(ReasoningMode::Disabled),
     )
+}
+
+fn receipt_policy() -> Result<PolicyConfig, Box<dyn std::error::Error>> {
+    Ok(policy_of(
+        "default = \"deny\"\n[[role]]\nname = \"writer\"\nread = [\"http://example.com/open\"]\nwrite = [\"http://example.com/open\"]",
+    )?)
 }
 
 async fn receipt_update(
@@ -160,58 +153,63 @@ async fn receipt_update(
 /// same problem response as an undecided refusal with an unreadable shapes graph.
 #[tokio::test]
 async fn shacl_receipt_refusals_have_one_response_for_unreadable_causes() -> TestResult {
-    let admin = format!("Bearer {}", token(&["nrese.admin"]));
     let writer = format!("Bearer {}", token(&["writer"]));
     let gate = ShaclGate::Enforce(GateSeverity::Violation);
     let mut replies = Vec::new();
-    for state in ["findings", "unusable", "absent"] {
-        let app = receipt_app(
+    for (mode, shapes) in [
+        (
             gate,
-            if state == "absent" {
-                UndecidedPolicy::Refuse
-            } else {
-                UndecidedPolicy::Mark
-            },
+            Some(
+                "ex:S a sh:PropertyShape ; sh:targetClass ex:Target ; sh:path ex:p ; sh:maxCount 0 .",
+            ),
+        ),
+        (
+            gate,
+            Some("ex:S a sh:PropertyShape ; sh:targetNode ex:a ; sh:path \"bad\" ."),
+        ),
+        (gate, None),
+        (
+            ShaclGate::Report,
+            Some("ex:S a sh:PropertyShape ; sh:targetNode ex:a ; sh:path \"bad\" ."),
+        ),
+    ] {
+        let dir = tempfile::tempdir()?;
+        let mut config = StoreConfig::on_disk(dir.path().join("store"));
+        if let Some(shapes) = shapes {
+            let input = dir.path().join("seed.trig");
+            std::fs::write(
+                &input,
+                format!(
+                    "{PREFIXES}
+                 <http://example.com/hidden> {{ ex:a a ex:Target . }}
+                 <{SHAPES_GRAPH}> {{ {shapes} }}"
+                ),
+            )?;
+            nrese_store::StoreService::new(config.clone())?.bulk_load(
+                &nrese_store::BulkLoadRequest {
+                    files: vec![input],
+                    replace: false,
+                    graph: nrese_store::GraphTarget::DefaultGraph,
+                    invalid: None,
+                },
+            )?;
+        }
+        config.shacl_gate = mode;
+        config.gates_undecided = UndecidedPolicy::Refuse;
+        let app = test_app_with_store_config(
+            config,
+            receipt_policy()?,
+            ReasonerConfig::for_mode(ReasoningMode::Disabled),
         )?;
-        if state != "absent" {
-            let (graph, shapes) = if state == "unusable" {
-                (
-                    SHAPES_GRAPH,
-                    "ex:S a sh:PropertyShape ; sh:targetNode ex:a ; sh:path \"bad\" .",
-                )
-            } else {
-                ("http://example.com/hidden", "ex:a a ex:Target .")
-            };
-            let response = send(
-                &app,
-                Method::POST,
-                &format!("/api/v1/repositories/nrese/import?graph={}", encode(graph)),
-                &[("content-type", "text/turtle"), ("authorization", &admin)],
-                format!("{PREFIXES}{shapes}"),
-            )
-            .await?;
-            assert!(
-                response.status().is_success(),
-                "{}",
-                body_text(response).await?
-            );
-        }
-        if state == "findings" {
-            let response = send(&app, Method::PUT, "/api/v1/repositories/nrese/shapes",
-                &[("content-type", "text/turtle"), ("authorization", &admin)],
-                format!("{PREFIXES}ex:S a sh:PropertyShape ; sh:targetClass ex:Target ; sh:path ex:p ; sh:maxCount 0 ."),
-            ).await?;
-            assert!(
-                response.status().is_success(),
-                "{}",
-                body_text(response).await?
-            );
-        }
         let response = receipt_update(&app, &writer, "ex:a ex:p ex:o").await?;
         let status = response.status();
         let headers = response.headers().clone();
         let body = body_text(response).await?;
-        assert_eq!(status, StatusCode::BAD_REQUEST, "{state}: {body}");
+        assert_eq!(
+            status,
+            StatusCode::BAD_REQUEST,
+            "{mode:?}, {shapes:?}: {body}"
+        );
         let problem: serde_json::Value = serde_json::from_str(&body)?;
         assert_eq!(problem["type"], "https://nrese.dev/problems/commit-reject");
         assert!(problem.get("shacl").is_none(), "{problem}");
@@ -219,6 +217,7 @@ async fn shacl_receipt_refusals_have_one_response_for_unreadable_causes() -> Tes
     }
     assert_eq!(replies[0], replies[1]);
     assert_eq!(replies[0], replies[2]);
+    assert_eq!(replies[0], replies[3]);
     Ok(())
 }
 
@@ -264,6 +263,17 @@ async fn shacl_receipt_import_refusal_precedes_rdf_and_job_creation() -> TestRes
             "{uri}: {problem}"
         );
     }
+    let response = send(
+        &app,
+        Method::GET,
+        "/api/v1/jobs",
+        &[("authorization", &admin)],
+        "",
+    )
+    .await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    let jobs: serde_json::Value = serde_json::from_str(&body_text(response).await?)?;
+    assert_eq!(jobs, serde_json::json!([]));
     Ok(())
 }
 
@@ -508,6 +518,8 @@ async fn unusable_stored_shapes_conflict_with_data_writes() -> TestResult {
         assert_eq!(problem["detail"], detail);
         if authorization == writer.as_str() {
             assert!(!body.contains("NameShape"), "{body}");
+        } else {
+            assert_eq!(problem["title"], "SHACL Shapes Unusable");
         }
     }
     Ok(())

@@ -14,9 +14,13 @@ use std::time::{Duration, Instant};
 fn shacl_receipt_cli_refuses_an_unchecked_import_before_opening_rdf()
 -> Result<(), Box<dyn std::error::Error>> {
     let dir = tempfile::tempdir()?;
-    let output = run(nrese(dir.path(), &dir.path().join("data"))
+    let data = dir.path().join("data");
+    let ontology = dir.path().join("ontology.nt");
+    std::fs::write(&ontology, "<urn:preload> <urn:p> <urn:o> .\n")?;
+    let output = run(nrese(dir.path(), &data)
         .env("NRESE_SHACL_GATE", "enforce")
         .env("NRESE_GATES_UNDECIDED", "refuse")
+        .env("NRESE_ONTOLOGY_PATH", &ontology)
         .arg("load")
         .arg(dir.path().join("absent.nt")))?;
     assert!(!output.status.success());
@@ -27,6 +31,7 @@ fn shacl_receipt_cli_refuses_an_unchecked_import_before_opening_rdf()
     ] {
         assert!(output.stderr.contains(expected), "{}", output.stderr);
     }
+    assert!(!data.exists(), "a refused load opened its configured store");
     Ok(())
 }
 

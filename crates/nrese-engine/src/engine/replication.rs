@@ -786,7 +786,10 @@ mod tests {
                 }
             }));
         });
-        let first = stopped.apply_log(&batch.frames, &batch.expectation(1), &stop);
+        let first =
+            stopped.apply_log_with_certificate(&batch.frames, &batch.expectation(1), &stop, || {
+                Some(Arc::new("record certificate") as super::super::Certificate)
+            });
         BEFORE_RECORD.with(|before| *before.borrow_mut() = None);
         assert!(
             matches!(
@@ -797,6 +800,14 @@ mod tests {
                 })
             ),
             "{first:?}"
+        );
+        assert_eq!(
+            stopped
+                .snapshot()
+                .certificate()
+                .and_then(|certificate| certificate.downcast_ref::<&str>()),
+            Some(&"record certificate"),
+            "the installed prefix keeps its certificate when a later record stops"
         );
         let none = nrese_exec::stop::StopSource::none();
         let three = super::LogExpectation {
