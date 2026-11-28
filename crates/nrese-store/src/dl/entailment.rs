@@ -11,6 +11,7 @@ use std::mem::{size_of, take};
 
 use nrese_dl::limits::{Deadline, Limit};
 use nrese_dl::memory::Scratch;
+use nrese_exec::{Held, Meter, held};
 use nrese_owl::{
     Axiom, Characteristic, ClassExpr, DataRange, Diagnostic, ExprId, ObjProp, Ontology, RangeId,
     Terms,
@@ -126,8 +127,13 @@ impl<'a> Import<'a> {
         'copy: loop {
             #[cfg(test)]
             test_hooks::visit();
-            tick(&mut self.work, 1, self.deadline)?;
             let hit = self.classes[next.0 as usize];
+            // A copy clones, hashes and sorts every element it holds.
+            let units = match hit {
+                Some(_) => 1,
+                None => self.from.class(next).units(),
+            };
+            tick(&mut self.work, units as u64, self.deadline)?;
             let expr = if hit.is_some() {
                 ClassExpr::Thing
             } else {
@@ -181,6 +187,7 @@ impl<'a> Import<'a> {
                                     next = operand;
                                     continue 'copy;
                                 }
+                                tick(&mut self.work, done.len() as u64, self.deadline)?;
                                 match or {
                                     true => ClassExpr::Or(sorted(done)),
                                     false => ClassExpr::And(sorted(done)),
@@ -209,7 +216,11 @@ impl<'a> Import<'a> {
         loop {
             #[cfg(test)]
             test_hooks::visit();
-            tick(&mut self.work, 1, self.deadline)?;
+            let units = match self.ranges[next.0 as usize] {
+                Some(_) => 1,
+                None => self.from.range(next).units(),
+            };
+            tick(&mut self.work, units as u64, self.deadline)?;
             let mut found = match self.ranges[next.0 as usize] {
                 Some(mapped) => Some(mapped),
                 None => match self.from.range(next).clone() {
@@ -240,6 +251,7 @@ impl<'a> Import<'a> {
                     break;
                 }
                 let (src, range, mut done) = waiting.pop().expect("a waiting range");
+                tick(&mut self.work, done.len() as u64, self.deadline)?;
                 done.sort_unstable();
                 done.dedup();
                 let copy = match range {
@@ -255,6 +267,22 @@ impl<'a> Import<'a> {
     }
 
     fn axiom(&mut self, axiom: &Axiom) -> Result<Axiom, Stopped> {
+        // An axiom's own lists are cloned or sorted: one unit per element.
+        let lists = match axiom {
+            Axiom::EquivalentClasses(v)
+            | Axiom::DisjointClasses(v)
+            | Axiom::DisjointUnion(_, v) => v.len(),
+            Axiom::HasKey(_, p, d) => p.len() + d.len(),
+            Axiom::SubObjectPropertyOf(v, _)
+            | Axiom::EquivalentObjectProperties(v)
+            | Axiom::DisjointObjectProperties(v) => v.len(),
+            Axiom::EquivalentDataProperties(v)
+            | Axiom::DisjointDataProperties(v)
+            | Axiom::SameIndividual(v)
+            | Axiom::DifferentIndividuals(v) => v.len(),
+            _ => 0,
+        };
+        tick(&mut self.work, lists as u64, self.deadline)?;
         let classes = |v: &[ExprId], me: &mut Self| -> Result<Vec<ExprId>, Stopped> {
             let mut out = Vec::with_capacity(v.len());
             for &e in v {
@@ -472,22 +500,48 @@ fn pairs<T: Copy>(v: &[T]) -> impl Iterator<Item = (T, T)> + '_ {
 }
 
 /// A copy of `premise` for tests to extend: compilation scratch, reserved from the
-/// request's envelope before it is made; `Unknown` where the envelope has no room.
-struct PremiseCopy {
-    // Fields drop in declaration order. Free the ontology before releasing its charge.
-    o: Ontology,
-    scratch: CopyScratch,
+/// request's envelope before it is made, and growing only through charged growth
+/// ([`Held::grow_with`]).
+type PremiseCopy = Held<Ontology, CopyScratch>;
+
+/// The class expressions and ranges a premise copy's tests may intern beyond its own: a
+/// copy's lists are exactly full, so the first new one doubles them.
+const TEST_EXPRESSIONS: usize = 64;
+
+/// What a witness costs in a copy's set of anonymous individuals.
+const WITNESS: usize = 4 * size_of::<u64>();
+
+/// [`PremiseCopy`] of `premise`; `Unknown` where the envelope has no room.
+fn copy(premise: &Ontology, budget: &Budget) -> Result<PremiseCopy, Entailed> {
+    let scratch = Scratch::new(budget.memory.as_ref());
+    #[cfg(test)]
+    let scratch = CopyScratch::copy(scratch);
+    let bytes = nrese_dl::memory::copy_bytes(premise, TEST_EXPRESSIONS);
+    let copied = Held::charged(scratch, bytes, || premise.clone()).map_err(|_| exhausted())?;
+    #[cfg(test)]
+    scratch_lifetime_tests::watch_copy(&copied);
+    Ok(copied)
 }
 
-fn copy(premise: &Ontology, budget: &Budget) -> Result<PremiseCopy, Entailed> {
-    let mut scratch = Scratch::new(budget.memory.as_ref());
-    scratch
-        .charge(|| nrese_dl::memory::ontology_bytes(premise))
-        .map_err(|_| Entailed::Unknown(nrese_dl::memory::EXHAUSTED.to_owned()))?;
-    let o = premise.clone();
-    #[cfg(test)]
-    let scratch = CopyScratch::copy(scratch, &o);
-    Ok(PremiseCopy { o, scratch })
+/// The answer where the request's envelope has no room.
+fn exhausted() -> Entailed {
+    Entailed::Unknown(nrese_dl::memory::EXHAUSTED.to_owned())
+}
+
+/// `test` in place of the copy's axioms past `base`, its growth charged first.
+fn put_test(
+    o: &mut Ontology,
+    meter: &mut CopyScratch,
+    base: usize,
+    test: Vec<Axiom>,
+) -> Result<(), Entailed> {
+    o.axioms.truncate(base);
+    o.sources.truncate(base);
+    for a in test {
+        held::push(meter, &mut o.axioms, a).map_err(|_| exhausted())?;
+        held::push(meter, &mut o.sources, Vec::new()).map_err(|_| exhausted())?;
+    }
+    Ok(())
 }
 
 /// Whether `premise` (consistent) entails `axiom`, an axiom over `premise`'s interners.
@@ -514,29 +568,32 @@ pub(crate) fn entails_within(
         Ok(copy) => copy,
         Err(unknown) => return unknown,
     };
-    let o = &mut copied.o;
-    let tests = match negations(o, axiom, fresh) {
+    // The tests' expressions are within what the copy was charged for
+    // ([`TEST_EXPRESSIONS`]); its witnesses and test axioms are charged as they are added.
+    let tests = copied.grow_with(|o, meter| {
+        let tests = negations(o, axiom, fresh).map_err(Entailed::Unknown)?;
+        // ¬α over fresh individuals says that *some* individuals are so: they are unnamed
+        // (Direct Semantics §2.3.7). Only a key tells unnamed from named ones (§2.3.5), so
+        // where the premise has none they stay as they are, on the routes they had.
+        if o.axioms.iter().any(|a| matches!(a, Axiom::HasKey(..))) {
+            let witnesses = tests.iter().flatten().flat_map(individuals);
+            let witnesses: Vec<u64> = witnesses.filter(|t| fresh.contains(t)).collect();
+            Meter::charge(meter, witnesses.len() * WITNESS).map_err(|_| exhausted())?;
+            o.anonymous.extend(witnesses);
+        }
+        Ok::<_, Entailed>(tests)
+    });
+    let tests = match tests {
         Ok(tests) => tests,
-        Err(why) => return Entailed::Unknown(why),
+        Err(unknown) => return unknown,
     };
-    // ¬α over fresh individuals says that *some* individuals are so: they are unnamed
-    // (Direct Semantics §2.3.7). Only a key tells unnamed from named ones (§2.3.5), so
-    // where the premise has none they stay as they are, on the routes they had.
-    if o.axioms.iter().any(|a| matches!(a, Axiom::HasKey(..))) {
-        let witnesses = tests.iter().flatten().flat_map(individuals);
-        o.anonymous
-            .extend(witnesses.filter(|t| fresh.contains(t)).collect::<Vec<_>>());
-    }
-    let base = o.axioms.len();
+    let base = copied.axioms.len();
     let mut answer = Entailed::Yes;
     for test in tests {
-        o.axioms.truncate(base);
-        o.sources.truncate(base);
-        for a in test {
-            o.axioms.push(a);
-            o.sources.push(Vec::new());
+        if let Err(unknown) = copied.grow_with(|o, meter| put_test(o, meter, base, test)) {
+            return answer.and(unknown);
         }
-        let found = match consistency::check(o, &budget.remaining(deadline)).verdict {
+        let found = match consistency::check(&copied, &budget.remaining(deadline)).verdict {
             Verdict::Inconsistent => Entailed::Yes,
             Verdict::Consistent => Entailed::No,
             Verdict::Unknown(why) => Entailed::Unknown(why),
@@ -566,11 +623,15 @@ pub(crate) fn nonempty_within(
         Ok(copy) => copy,
         Err(unknown) => return unknown,
     };
-    let o = &mut copied.o;
-    let nothing = intern(o, ClassExpr::Nothing);
-    o.axioms.push(Axiom::SubClassOf(class, nothing));
-    o.sources.push(Vec::new());
-    match consistency::check(o, &budget.remaining(deadline)).verdict {
+    let base = copied.axioms.len();
+    let added = copied.grow_with(|o, meter| {
+        let nothing = intern(o, ClassExpr::Nothing);
+        put_test(o, meter, base, vec![Axiom::SubClassOf(class, nothing)])
+    });
+    if let Err(unknown) = added {
+        return unknown;
+    }
+    match consistency::check(&copied, &budget.remaining(deadline)).verdict {
         Verdict::Inconsistent => Entailed::Yes,
         Verdict::Consistent => Entailed::No,
         Verdict::Unknown(why) => Entailed::Unknown(why),
@@ -651,24 +712,22 @@ fn import_into(
     #[cfg(test)]
     let _entry_guard = test_hooks::on_entry(budget.memory.as_ref());
     let mut memo_scratch = Scratch::new(budget.memory.as_ref());
-    let mut import = Import::new(
-        conclusion,
-        &mut premise.o,
-        &mut premise.scratch,
-        &mut memo_scratch,
-        deadline,
-    )?;
-    import.to.data.extend(&conclusion.data);
-    let (b, cb) = (&mut import.to.builtin, conclusion.builtin);
-    b.top_object = b.top_object.or(cb.top_object);
-    b.bottom_object = b.bottom_object.or(cb.bottom_object);
-    b.top_data = b.top_data.or(cb.top_data);
-    b.bottom_data = b.bottom_data.or(cb.bottom_data);
-    let mut axioms = Vec::with_capacity(conclusion.axioms.len());
-    for a in &conclusion.axioms {
-        axioms.push(import.axiom(a)?);
-    }
-    drop(import);
+    // The conclusion's expressions grow the copy: the import charges them to its scratch
+    // before it starts.
+    let axioms = premise.grow_with(|o, scratch| {
+        let mut import = Import::new(conclusion, o, scratch, &mut memo_scratch, deadline)?;
+        import.to.data.extend(&conclusion.data);
+        let (b, cb) = (&mut import.to.builtin, conclusion.builtin);
+        b.top_object = b.top_object.or(cb.top_object);
+        b.bottom_object = b.bottom_object.or(cb.bottom_object);
+        b.top_data = b.top_data.or(cb.top_data);
+        b.bottom_data = b.bottom_data.or(cb.bottom_data);
+        let mut axioms = Vec::with_capacity(conclusion.axioms.len());
+        for a in &conclusion.axioms {
+            axioms.push(import.axiom(a)?);
+        }
+        Ok::<_, Stopped>(axioms)
+    })?;
     drop(memo_scratch);
     Ok(PreparedCheck { axioms, premise })
 }
@@ -688,121 +747,130 @@ pub(crate) fn admit_and_prepare(
     let js = scratch_lifetime_tests::ObservedScratch::joint(js);
     let mut js = js;
     let mut prepared = import_into(premise, conclusion, budget, deadline)?;
-    let o = &mut prepared.premise.o;
     let mut imported = take(&mut prepared.axioms);
-    imported.sort_unstable();
-    imported.dedup();
+    // The copy's axioms are swapped for the joint list and back, each list charged to the
+    // joint scratch before it is made.
+    let axioms = prepared
+        .premise
+        .grow_with(|o, _| -> Result<Vec<Axiom>, Entailed> {
+            imported.sort_unstable();
+            imported.dedup();
 
-    charge(&mut js, imported.len() * size_of::<Axiom>())?;
-    let (mut extra, mut already, mut work) = (Vec::with_capacity(imported.len()), Vec::new(), 0u64);
-    for a in imported {
-        tick(&mut work, 1, deadline)?;
-        if o.axioms.binary_search(&a).is_ok() {
-            already.push(a);
-        } else {
-            extra.push(a);
-        }
-    }
+            charge(&mut js, imported.len() * size_of::<Axiom>())?;
+            let (mut extra, mut already, mut work) =
+                (Vec::with_capacity(imported.len()), Vec::new(), 0u64);
+            for a in imported {
+                tick(&mut work, 1, deadline)?;
+                if o.axioms.binary_search(&a).is_ok() {
+                    already.push(a);
+                } else {
+                    extra.push(a);
+                }
+            }
 
-    let (p_axioms, p_sources) = (take(&mut o.axioms), take(&mut o.sources));
-    let (extra_len, total) = (extra.len(), p_axioms.len() + extra.len());
-    charge(&mut js, total * (size_of::<Axiom>() + size_of::<Origin>()))?;
-    let (mut joint, mut origin) = (Vec::with_capacity(total), Vec::with_capacity(total));
-    #[cfg(not(test))]
-    let mut p_it = p_axioms.into_iter().peekable();
-    #[cfg(test)]
-    let mut p_it = test_hooks::track_axioms(p_axioms).peekable();
-    let mut c_it = extra.into_iter().peekable();
-    while p_it.peek().is_some() || c_it.peek().is_some() {
-        tick(&mut work, 1, deadline)?;
-        let from_p = match (p_it.peek(), c_it.peek()) {
-            (Some(pa), Some(ca)) => pa <= ca,
-            (Some(_), None) => true,
-            _ => false,
-        };
-        if from_p {
-            joint.push(p_it.next().unwrap());
-            origin.push(Origin::Premise);
-        } else {
-            joint.push(c_it.next().unwrap());
-            origin.push(Origin::Conclusion);
-        }
-    }
-    drop(p_it);
-    drop(c_it);
+            let (p_axioms, p_sources) = (take(&mut o.axioms), take(&mut o.sources));
+            let (extra_len, total) = (extra.len(), p_axioms.len() + extra.len());
+            charge(&mut js, total * (size_of::<Axiom>() + size_of::<Origin>()))?;
+            let (mut joint, mut origin) = (Vec::with_capacity(total), Vec::with_capacity(total));
+            #[cfg(not(test))]
+            let mut p_it = p_axioms.into_iter().peekable();
+            #[cfg(test)]
+            let mut p_it = test_hooks::track_axioms(p_axioms).peekable();
+            let mut c_it = extra.into_iter().peekable();
+            while p_it.peek().is_some() || c_it.peek().is_some() {
+                tick(&mut work, 1, deadline)?;
+                let from_p = match (p_it.peek(), c_it.peek()) {
+                    (Some(pa), Some(ca)) => pa <= ca,
+                    (Some(_), None) => true,
+                    _ => false,
+                };
+                if from_p {
+                    joint.push(p_it.next().unwrap());
+                    origin.push(Origin::Premise);
+                } else {
+                    joint.push(c_it.next().unwrap());
+                    origin.push(Origin::Conclusion);
+                }
+            }
+            drop(p_it);
+            drop(c_it);
 
-    let saved = (
-        take(&mut o.anonymous),
-        take(&mut o.annotation_uses),
-        take(&mut o.annotation_axioms),
-    );
-    let n_sets = saved.0.len()
-        + conclusion.anonymous.len()
-        + saved.1.len()
-        + conclusion.annotation_uses.len()
-        + saved.2.len()
-        + conclusion.annotation_axioms.len();
-    charge(&mut js, n_sets * (size_of::<u64>() + 8))?;
-    let merge = |a: &std::collections::BTreeSet<u64>, b: &std::collections::BTreeSet<u64>| {
-        a.union(b).copied().collect()
-    };
-    o.anonymous = merge(&saved.0, &conclusion.anonymous);
-    o.annotation_uses = merge(&saved.1, &conclusion.annotation_uses);
-    o.annotation_axioms = merge(&saved.2, &conclusion.annotation_axioms);
-    o.axioms = joint;
+            let saved = (
+                take(&mut o.anonymous),
+                take(&mut o.annotation_uses),
+                take(&mut o.annotation_axioms),
+            );
+            let n_sets = saved.0.len()
+                + conclusion.anonymous.len()
+                + saved.1.len()
+                + conclusion.annotation_uses.len()
+                + saved.2.len()
+                + conclusion.annotation_axioms.len();
+            charge(&mut js, n_sets * (size_of::<u64>() + 8))?;
+            let merge = |a: &std::collections::BTreeSet<u64>,
+                         b: &std::collections::BTreeSet<u64>| {
+                a.union(b).copied().collect()
+            };
+            o.anonymous = merge(&saved.0, &conclusion.anonymous);
+            o.annotation_uses = merge(&saved.1, &conclusion.annotation_uses);
+            o.annotation_axioms = merge(&saved.2, &conclusion.annotation_axioms);
+            o.axioms = joint;
 
-    if deadline.passed() {
-        return Err(Stopped::Time.into());
-    }
-    #[cfg(test)]
-    scratch_lifetime_tests::watch_joint(o);
-    #[cfg(test)]
-    let _membership_guard = test_hooks::on_membership(budget.memory.as_ref());
-    let memo_bytes = nrese_owl::diagnostics::non_simple_memo_bytes(o.classes.len());
-    charge(&mut js, memo_bytes)?;
-    let findings = nrese_owl::membership(o, terms);
-    js.release(memo_bytes);
-    let blocks_j = |d: &Diagnostic| match *d {
-        Diagnostic::AnonymousIndividual { node, axioms, .. } => {
-            // Fresh blank identities make a witnessless finding on a conclusion blank its own.
-            axioms
+            if deadline.passed() {
+                return Err(Stopped::Time.into());
+            }
+            #[cfg(test)]
+            scratch_lifetime_tests::watch_joint(o);
+            #[cfg(test)]
+            let _membership_guard = test_hooks::on_membership(budget.memory.as_ref());
+            let memo_bytes = nrese_owl::diagnostics::non_simple_memo_bytes(o.classes.len());
+            charge(&mut js, memo_bytes)?;
+            let findings = nrese_owl::membership(o, terms);
+            js.release(memo_bytes);
+            let blocks_j = |d: &Diagnostic| match *d {
+                Diagnostic::AnonymousIndividual { node, axioms, .. } => {
+                    // Fresh blank identities make a witnessless finding on a conclusion blank its own.
+                    axioms
+                        .iter()
+                        .flatten()
+                        .any(|&k| matches!(origin[k], Origin::Conclusion))
+                        || (axioms.iter().all(Option::is_none)
+                            && conclusion.anonymous.contains(&node))
+                }
+                _ => d.is_fatal(),
+            };
+            if let Some(d) = findings
                 .iter()
-                .flatten()
-                .any(|&k| matches!(origin[k], Origin::Conclusion))
-                || (axioms.iter().all(Option::is_none) && conclusion.anonymous.contains(&node))
-        }
-        _ => d.is_fatal(),
-    };
-    if let Some(d) = findings
-        .iter()
-        .find(|d| blocks_j(d))
-        .or_else(|| premise.diagnostics.iter().find(|d| d.is_fatal()))
-    {
-        return Err(Entailed::Unknown(format!(
-            "the joint ontology isn't well-formed OWL 2 DL: {}",
-            d.describe(name)
-        )));
-    }
+                .find(|d| blocks_j(d))
+                .or_else(|| premise.diagnostics.iter().find(|d| d.is_fatal()))
+            {
+                return Err(Entailed::Unknown(format!(
+                    "the joint ontology isn't well-formed OWL 2 DL: {}",
+                    d.describe(name)
+                )));
+            }
 
-    let (mut restored, mut axioms) = (Vec::with_capacity(premise.axioms.len()), already);
-    #[cfg(test)]
-    test_hooks::on_restore(
-        o.axioms.capacity() * size_of::<Axiom>()
-            + restored.capacity() * size_of::<Axiom>()
-            + p_sources.capacity() * size_of::<Vec<nrese_owl::Source>>()
-            + origin.capacity() * size_of::<Origin>(),
-        budget.memory.as_ref().map_or(0, |e| e.used()),
-    );
-    axioms.reserve(extra_len);
-    for (a, from) in take(&mut o.axioms).into_iter().zip(origin) {
-        match from {
-            Origin::Premise => restored.push(a),
-            Origin::Conclusion => axioms.push(a),
-        }
-    }
-    (o.axioms, o.sources) = (restored, p_sources);
-    (o.anonymous, o.annotation_uses, o.annotation_axioms) = saved;
-    drop(js);
+            let (mut restored, mut axioms) = (Vec::with_capacity(premise.axioms.len()), already);
+            #[cfg(test)]
+            test_hooks::on_restore(
+                o.axioms.capacity() * size_of::<Axiom>()
+                    + restored.capacity() * size_of::<Axiom>()
+                    + p_sources.capacity() * size_of::<Vec<nrese_owl::Source>>()
+                    + origin.capacity() * size_of::<Origin>(),
+                budget.memory.as_ref().map_or(0, |e| e.used()),
+            );
+            axioms.reserve(extra_len);
+            for (a, from) in take(&mut o.axioms).into_iter().zip(origin) {
+                match from {
+                    Origin::Premise => restored.push(a),
+                    Origin::Conclusion => axioms.push(a),
+                }
+            }
+            (o.axioms, o.sources) = (restored, p_sources);
+            (o.anonymous, o.annotation_uses, o.annotation_axioms) = saved;
+            drop(js);
+            Ok(axioms)
+        })?;
     prepared.axioms = axioms;
     Ok(prepared)
 }
@@ -836,8 +904,12 @@ pub(crate) fn entails_prepared_within(
         .into_iter()
         .map(Test::Axiom)
         .collect();
-    let o = &mut prepared.premise.o;
-    let compiled = Batch::new(o, &tests, budget.memory.as_ref());
+    // The batch's probe classes are added to the copy and taken out again before it is
+    // read.
+    let compiled = prepared
+        .premise
+        .grow_with(|o, _| Batch::new(o, &tests, budget.memory.as_ref()));
+    let o = &*prepared.premise;
     let mut answer = Entailed::Yes;
     for (index, test) in tests.iter().enumerate() {
         answer = answer.and(compiled.check(index, test, o, fresh, budget, deadline));
@@ -1185,8 +1257,8 @@ mod import_tests {
             generous,
         )
         .expect("no-cap control");
-        assert_eq!(prepared.premise.o.axioms, premise.axioms);
-        assert_eq!(prepared.premise.o.sources, premise.sources);
+        assert_eq!(prepared.premise.axioms, premise.axioms);
+        assert_eq!(prepared.premise.sources, premise.sources);
         assert_eq!(prepared.axioms, conclusion.axioms);
     }
 

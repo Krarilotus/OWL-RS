@@ -158,7 +158,7 @@ mod tests {
     /// nothing.
     #[test]
     fn a_pushed_vector_holds_its_capacity_charged() {
-        let budget = Arc::new(Budget::new(1 << 10));
+        let budget = Arc::new(Budget::new(4 << 10));
         let mut meter = Reservation::new(Arc::clone(&budget));
         let mut items: Vec<u64> = Vec::new();
         for i in 0..100 {

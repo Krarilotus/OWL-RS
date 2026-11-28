@@ -135,7 +135,7 @@ fn a_budgeted_split_gives_the_target_its_incoming_stub() {
         max_nodes: Some(64),
         ..Config::default()
     };
-    let Split::Islands(split) = split_into(&o, batch_for(&config), None) else {
+    let Split::Islands(split) = split_into(&o, batch_for(&config), None, &config) else {
         panic!("decided whole");
     };
     assert_eq!(split.batches.len(), 2);

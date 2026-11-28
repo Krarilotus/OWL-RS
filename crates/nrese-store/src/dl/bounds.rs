@@ -277,7 +277,32 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 /// a list axiom (`StoreService::lists_left_out`), the store's own: the rules lack that
 /// axiom's conclusions.
 fn routed_to_rules(ontology: &Ontology) -> bool {
-    nrese_owl::profile::of_ontology(ontology).rl && nrese_owl::profile::premise(ontology).exact()
+    routed_to_rules_within(ontology, &mut nrese_owl::Poll::unstopped()).expect("never stops")
+}
+
+/// [`routed_to_rules`], the profile's walk polled by `poll`: a stop is its own answer.
+fn routed_to_rules_within(
+    ontology: &Ontology,
+    poll: &mut nrese_owl::Poll<'_>,
+) -> Result<bool, nrese_exec::Stop> {
+    Ok(nrese_owl::profile::of_ontology_within(ontology, poll)?.rl
+        && nrese_owl::profile::premise(ontology).exact())
+}
+
+/// The preparation a stop ended before U1 was built: U1 gave up, refused where the
+/// process's memory stopped it.
+fn stopped_before_upper(base: u64, memory_hit: &std::sync::atomic::AtomicBool) -> Preparation {
+    Preparation {
+        base,
+        prepared: Prepared::Rebuilt(Box::new(Err(GaveUp::new(
+            "the upper bound's preparation was stopped",
+        )
+        .by_memory(memory_hit)))),
+        decided_by: "upper-bound",
+        proves_consistency: false,
+        anonymous: None,
+        ontology: None,
+    }
 }
 
 /// What the RL route was decided on: the TBox signature as the reader typed it, the
@@ -1077,7 +1102,14 @@ pub(crate) fn prepare(
         };
     };
     let anonymous = Some(anonymous_report(&ontology));
-    if routed_to_rules(&ontology) && !lists_left_out {
+    // The profile's walk and the normalisation poll the commit's stop by their work.
+    let Ok(mut poll) = nrese_owl::Poll::new(&stop) else {
+        return stopped_before_upper(base, &memory_hit);
+    };
+    let Ok(routed) = routed_to_rules_within(&ontology, &mut poll) else {
+        return stopped_before_upper(base, &memory_hit);
+    };
+    if routed && !lists_left_out {
         // The RL gate that ran before has decided the commit's consistency.
         let lookup = |iri: &str| tx.lookup(nrese_rdf::NamedNodeRef::new_unchecked(iri).into());
         return Preparation {
@@ -1089,7 +1121,14 @@ pub(crate) fn prepare(
             ontology: None,
         };
     }
-    let normalised = nrese_owl::normalise(&ontology);
+    let Ok(normalised) = nrese_owl::normalise_within(
+        &ontology,
+        nrese_owl::Options::default(),
+        &mut poll,
+        &mut nrese_exec::Unmetered,
+    ) else {
+        return stopped_before_upper(base, &memory_hit);
+    };
     let upper = Upper::build(
         &ontology,
         &normalised,

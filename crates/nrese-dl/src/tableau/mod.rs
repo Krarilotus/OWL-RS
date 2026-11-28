@@ -42,7 +42,8 @@ mod telemetry;
 use std::borrow::Cow;
 use std::time::{Duration, Instant};
 
-use nrese_owl::{Concept, Normalised, Ontology, Options, Term, normalise_with};
+use nrese_exec::{BudgetExceeded, Held, Meter, Unmetered};
+use nrese_owl::{Concept, Normalised, Ontology, Options, Poll, Term, normalise_within};
 
 pub use crate::Cancel;
 pub use model::Model;
@@ -291,7 +292,13 @@ pub fn consistency(ontology: &Ontology, config: &Config) -> Outcome {
     if let Some(why) = config.stopped() {
         return Outcome::stopped(why);
     }
-    let ontology = prepared(ontology);
+    // The request's compilation scratch, held until the runs end. It is declared before
+    // what it holds, the copy preparing makes and the clauses, so they are freed first, and
+    // each is charged before it is made.
+    let mut scratch = crate::memory::Scratch::new(config.memory.as_ref());
+    let Ok(ontology) = prepared_charged(ontology, &mut scratch) else {
+        return Outcome::stopped(crate::memory::EXHAUSTED);
+    };
     // The engine reads no provenance: minimal automata.
     let options = |lazy_definitions| Options {
         expand_at_most_up_to: config.expand_at_most_up_to,
@@ -299,35 +306,34 @@ pub fn consistency(ontology: &Ontology, config: &Config) -> Outcome {
         complements: config.complements && !config.keep_model,
         exact_provenance: false,
     };
-    // The request's compilation scratch, held until the runs end: its copy of the
-    // ontology, where preparing made one, and the clauses.
-    let mut scratch = crate::memory::Scratch::new(config.memory.as_ref());
-    let copied = || match &ontology {
-        std::borrow::Cow::Owned(copy) => crate::memory::ontology_bytes(copy),
-        std::borrow::Cow::Borrowed(_) => 0,
-    };
-    if scratch.charge(copied).is_err() {
-        return Outcome::stopped(crate::memory::EXHAUSTED);
-    }
+    let stop = || config.stopped().is_some();
+    // The clauses, charged as they grow and polled by the request's stop.
     let mut normalise = |lazy_definitions| {
-        let normalised = normalise_with(&ontology, options(lazy_definitions));
-        let bytes = || crate::memory::normalised_bytes(&normalised);
-        scratch.charge(bytes).is_ok().then_some(normalised)
+        let mut poll = Poll::new(&stop).map_err(|stop| stopped_by(stop, config))?;
+        normalise_within(
+            &ontology,
+            options(lazy_definitions),
+            &mut poll,
+            &mut scratch,
+        )
+        .map_err(|stop| stopped_by(stop, config))
     };
     if !config.lazy_definitions || config.keep_model {
         return match normalise(false) {
-            Some(plain) => consistency_of(&ontology, &plain, config),
-            None => Outcome::stopped(crate::memory::EXHAUSTED),
+            Ok(plain) => consistency_of(&ontology, &plain, config),
+            Err(stopped) => stopped,
         };
     }
-    let Some(unfolded) = normalise(true) else {
-        return Outcome::stopped(crate::memory::EXHAUSTED);
+    let unfolded = match normalise(true) {
+        Ok(unfolded) => unfolded,
+        Err(stopped) => return stopped,
     };
     if unfolded.unfolded == 0 || !config.portfolio {
         return consistency_of(&ontology, &unfolded, config);
     }
-    let Some(plain) = normalise(false) else {
-        return Outcome::stopped(crate::memory::EXHAUSTED);
+    let plain = match normalise(false) {
+        Ok(plain) => plain,
+        Err(stopped) => return stopped,
     };
     let workers = budget::workers(config, 2);
     if workers.width() < 2 {
@@ -336,15 +342,35 @@ pub fn consistency(ontology: &Ontology, config: &Config) -> Outcome {
     portfolio::race(&ontology, &[&plain, &unfolded], config, &workers)
 }
 
+/// The outcome of a preparation `stop` ended: the envelope's refusal, or the request's
+/// stop.
+fn stopped_by(stop: nrese_exec::Stop, config: &Config) -> Outcome {
+    match stop {
+        nrese_exec::Stop::Memory(_) => Outcome::stopped(crate::memory::EXHAUSTED),
+        _ => Outcome::stopped(config.stopped().unwrap_or(TIME_BUDGET.as_str())),
+    }
+}
+
 /// `ontology` with each negative assertion over a non-simple property `¬R(a, b)` as the
 /// equivalent `a : ∀R.¬{b}`, which the normalisation takes through `R`'s automaton.
 pub fn prepared(ontology: &Ontology) -> std::borrow::Cow<'_, Ontology> {
+    prepared_charged(ontology, &mut Unmetered).expect("nothing to refuse")
+}
+
+/// [`prepared`], a copy charged to `meter` before it is made: refused, none is made.
+pub fn prepared_charged<'o>(
+    ontology: &'o Ontology,
+    meter: &mut dyn Meter,
+) -> Result<std::borrow::Cow<'o, Ontology>, BudgetExceeded> {
     use nrese_owl::{Axiom, ClassExpr, ExprId, ObjProp};
     let non_simple = program::non_simple(ontology);
     let affected = |a: &Axiom| matches!(a, Axiom::NegativeObjectPropertyAssertion(p, _, _) if non_simple.contains(p));
-    if !ontology.axioms.iter().any(affected) {
-        return std::borrow::Cow::Borrowed(ontology);
+    let rewritten = ontology.axioms.iter().filter(|a| affected(a)).count();
+    if rewritten == 0 {
+        return Ok(std::borrow::Cow::Borrowed(ontology));
     }
+    // Three class expressions interned per rewritten assertion.
+    meter.charge(crate::memory::copy_bytes(ontology, 3 * rewritten))?;
     let mut o = ontology.clone();
     for i in 0..o.axioms.len() {
         if let Axiom::NegativeObjectPropertyAssertion(p, a, b) = o.axioms[i] {
@@ -357,7 +383,7 @@ pub fn prepared(ontology: &Ontology) -> std::borrow::Cow<'_, Ontology> {
             o.axioms[i] = Axiom::ClassAssertion(all, a);
         }
     }
-    std::borrow::Cow::Owned(o)
+    Ok(std::borrow::Cow::Owned(o))
 }
 
 /// Whether `ontology`, normalised into `normalised`, is consistent.
@@ -445,13 +471,29 @@ fn run(
             features: Features::default(),
         };
     }
-    let mut program = Program::compile(ontology, normalised);
-    let test = test.map(|c| program.concept(ConceptName::Clause(c)));
-    program.ensure_tables();
-    // The program is the run's compilation scratch, held from the request's envelope.
-    let mut scratch = crate::memory::Scratch::new(config.memory.as_ref());
-    if scratch.charge(|| program.bytes()).is_err() {
+    // The program is the run's compilation scratch, held from the request's envelope: a
+    // bound charged before it is compiled, then what it holds.
+    let scratch = crate::memory::Scratch::new(config.memory.as_ref());
+    let bound = Program::bound(ontology, normalised);
+    let mut test_concept = None;
+    let Ok(mut program) = Held::charged(scratch, bound, || {
+        let mut program = Program::compile(ontology, normalised);
+        test_concept = test.map(|c| program.concept(ConceptName::Clause(c)));
+        program.ensure_tables();
+        program
+    }) else {
         return Outcome::stopped(crate::memory::EXHAUSTED);
+    };
+    let test = test_concept;
+    let held = program.bytes();
+    match held.checked_sub(bound) {
+        // Past its bound (an estimate missed): the rest charged now.
+        Some(more) if more > 0 => {
+            if program.grow(more, |_| ()).is_err() {
+                return Outcome::stopped(crate::memory::EXHAUSTED);
+            }
+        }
+        _ => program.release(bound - held.min(bound)),
     }
     let compiled = started.elapsed();
     let features = features(&program);

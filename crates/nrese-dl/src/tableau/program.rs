@@ -395,6 +395,51 @@ impl Program {
             + maps.iter().sum::<usize>()
     }
 
+    /// A bound on what [`Program::compile`] of `normalised` holds ([`Self::bytes`]), known
+    /// before it is built, so its charge comes first: per clause and key, its atoms and the
+    /// plans over its body (a join from each body atom over the others, with the heads after
+    /// each step); per fact, its assertion and the names it adds; per class expression and
+    /// data range, its concept and members. Each element at [`Self::ELEMENT`] bytes, with
+    /// room for every list and table to double.
+    pub fn bound(ontology: &Ontology, normalised: &Normalised) -> usize {
+        let joins = |body: usize, head: usize| (body + 1) * (head + 1) * (body + 2);
+        let clauses: usize = normalised
+            .clauses
+            .iter()
+            .map(|c| joins(c.body.len(), c.head.len()))
+            .sum();
+        let keys: usize = normalised
+            .rules
+            .iter()
+            .map(|r| joins(r.body.len(), r.head.len()))
+            .sum();
+        let f = &normalised.facts;
+        let facts = f.concepts.len()
+            + f.roles.len()
+            + f.data.len()
+            + f.same.len()
+            + f.different.len()
+            + f.not_roles.len()
+            + f.not_data.len();
+        let classes: usize = (0..normalised.classes.len() as u32)
+            .map(|e| normalised.classes.get(e).units())
+            .sum();
+        let ranges: usize = (0..normalised.ranges.len() as u32)
+            .map(|r| normalised.ranges.get(r).units())
+            .sum();
+        // A key reaches every named individual.
+        let individuals = match normalised.rules.is_empty() {
+            true => 0,
+            false => ontology.axioms.len() + classes,
+        };
+        let elements = clauses + keys + 4 * facts + classes + ranges + individuals;
+        2 * Self::ELEMENT * elements
+    }
+
+    /// What [`Self::bound`] takes one element of the program to be: an atom, a plan's step,
+    /// a table's entry with its control byte.
+    const ELEMENT: usize = 64;
+
     /// The program of `normalised` (the normalisation of `ontology`).
     pub fn compile(ontology: &Ontology, normalised: &Normalised) -> Self {
         let mut p = Program {

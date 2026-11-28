@@ -40,6 +40,13 @@ pub(super) fn watch_joint(o: &Ontology) {
     watch(Payload::Joint, [o.axioms.as_ptr() as usize, 0]);
 }
 
+pub(super) fn watch_copy(o: &Ontology) {
+    watch(
+        Payload::Copy,
+        [o.axioms.as_ptr() as usize, o.sources.as_ptr() as usize],
+    );
+}
+
 pub(crate) struct WatchFrees;
 
 static MEASURED: Measured<System> = Measured(System);
@@ -121,11 +128,7 @@ unsafe impl GlobalAlloc for WatchFrees {
 pub(super) struct ObservedScratch(Scratch, Payload);
 
 impl ObservedScratch {
-    pub(super) fn copy(scratch: Scratch, o: &Ontology) -> Self {
-        watch(
-            Payload::Copy,
-            [o.axioms.as_ptr() as usize, o.sources.as_ptr() as usize],
-        );
+    pub(super) fn copy(scratch: Scratch) -> Self {
         Self(scratch, Payload::Copy)
     }
 
@@ -145,6 +148,16 @@ impl Deref for ObservedScratch {
 impl DerefMut for ObservedScratch {
     fn deref_mut(&mut self) -> &mut Scratch {
         &mut self.0
+    }
+}
+
+impl nrese_exec::Meter for ObservedScratch {
+    fn charge(&mut self, bytes: usize) -> Result<(), nrese_exec::BudgetExceeded> {
+        nrese_exec::Meter::charge(&mut self.0, bytes)
+    }
+
+    fn release(&mut self, bytes: usize) {
+        nrese_exec::Meter::release(&mut self.0, bytes);
     }
 }
 

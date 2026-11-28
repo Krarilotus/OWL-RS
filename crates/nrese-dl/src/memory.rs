@@ -53,6 +53,32 @@ impl Scratch {
     }
 }
 
+/// A builder's growth charged to the scratch: what `nrese_owl::normalise_within` and
+/// [`nrese_exec::Held`] charge to.
+impl nrese_exec::Meter for Scratch {
+    fn charge(&mut self, bytes: usize) -> Result<(), BudgetExceeded> {
+        Scratch::charge(self, || bytes)
+    }
+
+    fn release(&mut self, bytes: usize) {
+        Scratch::release(self, bytes);
+    }
+}
+
+/// What a copy of `ontology` holds, with room for `added` more class expressions and data
+/// ranges: a copy's lists are exactly full, so its first new one doubles its interner.
+pub fn copy_bytes(ontology: &Ontology, added: usize) -> usize {
+    let (classes, ranges) = (ontology.classes.len(), ontology.ranges.len());
+    ontology_bytes(ontology)
+        + match added {
+            0 => 0,
+            _ => {
+                interner::<nrese_owl::ClassExpr>(2 * (classes + added))
+                    + interner::<nrese_owl::DataRange>(2 * (ranges + added))
+            }
+        }
+}
+
 /// A hash table of `len` entries of `entry` bytes: buckets for a 7/8 load factor, rounded
 /// up to a power of two, and a control byte each.
 pub(crate) fn table(len: usize, entry: usize) -> usize {
@@ -149,6 +175,15 @@ pub fn ontology_bytes(ontology: &Ontology) -> usize {
         + ontology.anonymous.len() * (size_of::<nrese_owl::Term>() + 8)
         + (ontology.annotation_uses.len() + ontology.annotation_axioms.len())
             * (size_of::<nrese_owl::Term>() + 8)
+}
+
+/// What a copy of `axiom` and its `sources` hold besides themselves.
+pub fn axiom_bytes(axiom: &Axiom, sources: &[nrese_owl::Source]) -> usize {
+    axiom_lists(axiom)
+        + sources
+            .iter()
+            .map(|s| vec(&s.triples, s.triples.capacity()))
+            .sum::<usize>()
 }
 
 /// The lists an axiom holds besides itself.
