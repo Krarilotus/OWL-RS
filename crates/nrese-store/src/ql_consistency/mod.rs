@@ -150,7 +150,7 @@ pub(crate) struct QlAssessment {
 
 pub(crate) enum Refutation {
     Clash(nrese_reasoner::RejectExplanation),
-    Countermodel,
+    NoClash,
     Outside,
 }
 
@@ -247,8 +247,14 @@ impl QlAssessment {
         &self.report
     }
 
-    pub(crate) fn named_class(&self, triple: &nrese_rdf::Triple) -> Option<bool> {
-        self.state.as_ref()?.positive(triple)
+    pub(crate) fn named_class(
+        &self,
+        triple: &nrese_rdf::Triple,
+        stop: &dyn Fn() -> bool,
+    ) -> StoreResult<Option<bool>> {
+        self.state
+            .as_ref()
+            .map_or(Ok(None), |state| state.positive(triple, stop))
     }
 
     pub(crate) fn refute(

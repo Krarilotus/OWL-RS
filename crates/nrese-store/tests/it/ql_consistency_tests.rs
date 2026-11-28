@@ -1035,6 +1035,60 @@ fn a_complement_with_an_undecided_opposite_gives_its_cause() {
     );
 }
 
+/// Lemma S′ preserves supported entailment across an unresolved import. An
+/// undeclared property's domain could instead be read as an annotation domain.
+#[test]
+fn ql_entailment_requires_support_that_survives_import_resolution() {
+    use nrese_rdf::{NamedNode, Triple, vocab::rdf};
+    use nrese_store::{Entailment, StoreError};
+    let mode = ReasoningMode::Owl2Ql;
+    let (store, _) = rebuilt(
+        mode,
+        QlRewritingMode::Auto,
+        ":base a owl:Ontology ; owl:imports :unread .
+         :p rdfs:domain :A .
+         :A owl:disjointWith :B . :C owl:disjointWith :D .
+         :other :p :b ; a :C .",
+    );
+    let class = |concept| {
+        vec![Triple::new(
+            NamedNode::new_unchecked("http://example.com/other"),
+            rdf::TYPE.into_owned(),
+            NamedNode::new_unchecked(concept),
+        )]
+    };
+    let mut wrong = Vec::new();
+    for (name, question, entailed) in [
+        ("local type", class("http://example.com/C"), true),
+        (
+            "local complement",
+            complement_assertion("http://example.com/D").to_vec(),
+            true,
+        ),
+        (
+            "import-sensitive domain",
+            class("http://example.com/A"),
+            false,
+        ),
+        (
+            "import-sensitive complement",
+            complement_assertion("http://example.com/B").to_vec(),
+            false,
+        ),
+    ] {
+        let answer = store.entails(program(mode), &question);
+        let matches = if entailed {
+            matches!(answer, Ok(Entailment::Entailed))
+        } else {
+            matches!(&answer, Err(StoreError::Undecided(why)) if why.contains("unresolved"))
+        };
+        if !matches {
+            wrong.push(format!("{name}: {answer:?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
 /// Direct Semantics Tables 4 and 5 give the inherited type, disallow its
 /// disjoint class, and make Thing hold of a name absent from all assertions.
 #[test]

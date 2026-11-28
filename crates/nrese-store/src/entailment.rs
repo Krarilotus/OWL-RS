@@ -38,6 +38,7 @@ use nrese_sparql::{QueryOptions, QueryResults};
 use nrese_sparql_syntax::SparqlParser;
 
 use crate::error::{StoreError, StoreResult};
+use crate::ql_consistency::{Refutation, Verdict as QlVerdict};
 use crate::service::{Certificate, Evidence, Premise, RulesEntailment, StoreService};
 
 /// Why a conclusion is entailed, or that it isn't.
@@ -153,7 +154,7 @@ impl StoreService {
             }
             let ql = crate::service::ReadBasis::of(at).and_then(|basis| basis.ql.as_deref());
             match ql {
-                Some(ql) if ql.verdict == crate::ql_consistency::Verdict::Consistent => {
+                Some(ql) if ql.verdict != QlVerdict::Inconsistent => {
                     self.shown_by_rules(at, program, &split(conclusion), Some(ql))?
                 }
                 _ => RulesEntailment::Undecided("no certified OWL 2 QL premise".to_owned()),
@@ -191,12 +192,23 @@ impl StoreService {
         split: &Split,
         ql: Option<&crate::ql_consistency::QlAssessment>,
     ) -> StoreResult<RulesEntailment> {
+        let undecided_ql = ql.is_some_and(|ql| ql.verdict == QlVerdict::Undecided);
+        let watched = std::cell::OnceCell::new();
+        let memory = || watched.get_or_init(|| self.memory_stop());
+        let stop = || memory().exceeded();
+        let reading_error = |error| match error {
+            StoreError::MaterialisationCancelled => memory()
+                .error(nrese_reasoner::delta::Interrupted::default())
+                .unwrap_or(error),
+            error => error,
+        };
         let remaining;
         let positives = if let Some(ql) = ql {
             let mut unclassified = Vec::new();
             for triple in &split.positive {
-                match ql.named_class(triple) {
+                match ql.named_class(triple, &stop).map_err(reading_error)? {
                     Some(true) => {}
+                    Some(false) if undecided_ql => return Ok(RulesEntailment::Closure(false)),
                     Some(false) => return Ok(RulesEntailment::QlCountermodel),
                     None => unclassified.push(triple.clone()),
                 }
@@ -206,7 +218,8 @@ impl StoreService {
         } else {
             &split.positive
         };
-        let asked = positives.is_empty() || self.ask(at, positives)?;
+        // An undecided basis needs a completion-safe proof for every conjunct.
+        let asked = positives.is_empty() || (!undecided_ql && self.ask(at, positives)?);
         #[cfg(test)]
         crate::service::hooks::run(&crate::service::hooks::BETWEEN_ENTAILMENT_HALVES);
         if !asked {
@@ -214,21 +227,18 @@ impl StoreService {
         }
         let mut certificates = Vec::new();
         for opposite in &split.refutations {
+            if undecided_ql && matches!(opposite, Opposite::Equality(_)) {
+                return Ok(RulesEntailment::Closure(false));
+            }
             let evidence = match ql {
                 Some(ql) if !matches!(opposite, Opposite::Equality(_)) => {
-                    use crate::ql_consistency::Refutation;
-                    let memory = self.memory_stop();
                     let candidate = ql
-                        .refute(at, opposite.triple(), &|| memory.exceeded())
-                        .map_err(|error| match error {
-                            StoreError::MaterialisationCancelled => memory
-                                .error(nrese_reasoner::delta::Interrupted::default())
-                                .unwrap_or(error),
-                            error => error,
-                        })?;
+                        .refute(at, opposite.triple(), &stop)
+                        .map_err(reading_error)?;
                     match candidate {
                         Refutation::Clash(proof) => RulesEntailment::QlRefuted(vec![proof]),
-                        Refutation::Countermodel => RulesEntailment::QlCountermodel,
+                        Refutation::NoClash if undecided_ql => RulesEntailment::Closure(false),
+                        Refutation::NoClash => RulesEntailment::QlCountermodel,
                         Refutation::Outside => RulesEntailment::Undecided(
                             "the opposite needs a different OWL 2 QL schema or admission"
                                 .to_owned(),
@@ -244,7 +254,11 @@ impl StoreService {
             }
         }
         if certificates.is_empty() {
-            Ok(RulesEntailment::Closure(true))
+            Ok(if undecided_ql {
+                RulesEntailment::QlProved
+            } else {
+                RulesEntailment::Closure(true)
+            })
         } else {
             Ok(RulesEntailment::QlRefuted(certificates))
         }

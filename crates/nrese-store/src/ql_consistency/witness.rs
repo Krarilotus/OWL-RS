@@ -26,6 +26,10 @@ pub(super) struct Premise {
 }
 
 impl Premise {
+    pub(super) fn supports_completion(&self, imports_resolved: bool) -> bool {
+        self.sound && (self.local || imports_resolved)
+    }
+
     fn join(&mut self, other: Self) {
         self.support.extend(other.support);
         self.evidence.extend(other.evidence);

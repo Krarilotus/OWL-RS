@@ -114,6 +114,7 @@ pub(crate) enum Evidence<'a> {
 
 pub(crate) enum RulesEntailment {
     Closure(bool),
+    QlProved,
     QlRefuted(Vec<nrese_reasoner::RejectExplanation>),
     QlCountermodel,
     InconsistentPremise,
@@ -239,6 +240,11 @@ impl StoreService {
                             ql.explanation(&|id| basis.decode(id)).into_iter().collect();
                         Some(Entailment::InconsistentPremise)
                     }
+                    RulesEntailment::QlProved => Some(Entailment::Entailed),
+                    RulesEntailment::QlRefuted(certificates) => {
+                        entailment_certificates = certificates;
+                        None
+                    }
                     _ if let Some(ql) = ql
                         && ql.verdict == crate::ql_consistency::Verdict::Undecided =>
                     {
@@ -252,10 +258,6 @@ impl StoreService {
                         None
                     }
                     RulesEntailment::Closure(true) => Some(Entailment::Entailed),
-                    RulesEntailment::QlRefuted(certificates) => {
-                        entailment_certificates = certificates;
-                        None
-                    }
                     RulesEntailment::QlCountermodel => Some(Entailment::NotEntailed),
                     RulesEntailment::Closure(false) if ql.is_some() => {
                         status.incomplete(

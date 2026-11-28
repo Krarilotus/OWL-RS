@@ -168,10 +168,6 @@ impl Source {
         }
     }
 
-    fn clauses(&self) -> impl Iterator<Item = &Clause> {
-        self.clauses_where(|_| true)
-    }
-
     fn clauses_where(&self, keep: impl Fn(&Premise) -> bool) -> impl Iterator<Item = &Clause> {
         self.fixed
             .iter()
@@ -236,6 +232,7 @@ impl Source {
 struct Schema {
     compiled: Compiled,
     proof_kernel: Option<Compiled>,
+    imports_resolved: bool,
     guard: Guard,
     fixed_statements: BTreeSet<Statement>,
     schema_statements: BTreeSet<Statement>,
@@ -344,7 +341,8 @@ impl State {
         abox.all_keys(&compiled, &mut supports, stop, |source, closure| {
             by_source.entry(source.to_owned()).or_default().closure = closure;
         })?;
-        let eligible = |p: &Premise| p.sound && (p.local || unresolved.is_empty());
+        let imports_resolved = unresolved.is_empty();
+        let eligible = |p: &Premise| p.supports_completion(imports_resolved);
         let (proof_kernel, proof_keys) = if premises.iter().all(eligible) {
             (None, supports.clone())
         } else {
@@ -426,6 +424,7 @@ impl State {
             schema: Arc::new(Schema {
                 compiled,
                 proof_kernel,
+                imports_resolved,
                 guard,
                 fixed_statements,
                 schema_statements,
@@ -531,19 +530,47 @@ impl State {
             .then_some(clause)
     }
 
-    fn class_holds(&self, source: &str, class: &Concept) -> bool {
-        let closure = self
-            .sources
-            .get(&singleton(source))
-            .map_or(&self.schema.compiled.t0, |source| &source.closure);
-        closure.contains(class)
+    pub(super) fn positive(
+        &self,
+        triple: &Triple,
+        stop: &dyn Fn() -> bool,
+    ) -> StoreResult<Option<bool>> {
+        let Some(Clause::ClassAssertion(class, source)) = class_question(triple) else {
+            return Ok(None);
+        };
+        let source = singleton(&source);
+        let holds = match &self.schema.proof_kernel {
+            None => self
+                .sources
+                .get(&source)
+                .map_or(&self.schema.compiled.t0, |source| &source.closure)
+                .contains(&class),
+            Some(kernel) => {
+                let mut facts = ABox::default();
+                self.add_proof_facts(&mut facts, [source.as_str()], stop)?;
+                facts.source_closure(kernel, &source).contains(&class)
+            }
+        };
+        Ok(Some(holds))
     }
 
-    pub(super) fn positive(&self, triple: &Triple) -> Option<bool> {
-        let Clause::ClassAssertion(class, source) = class_question(triple)? else {
-            unreachable!("a class question")
-        };
-        Some(self.class_holds(&source, &class))
+    fn add_proof_facts<'a>(
+        &self,
+        facts: &mut ABox,
+        sources: impl IntoIterator<Item = &'a str>,
+        stop: &dyn Fn() -> bool,
+    ) -> StoreResult<()> {
+        for source in sources {
+            if let Some(source) = self.sources.get(source) {
+                for clause in
+                    source.clauses_where(|p| p.supports_completion(self.schema.imports_resolved))
+                {
+                    check_stop(stop)?;
+                    facts.add(clause);
+                }
+            }
+        }
+        Ok(())
     }
 
     fn opposite(&self, at: &Snapshot, triple: &Triple) -> Option<Clause> {
@@ -620,18 +647,12 @@ impl State {
         let subjects = subjects(&clause).map(singleton).collect::<Vec<_>>();
         let mut facts = ABox::default();
         facts.add(&clause);
-        for subject in &subjects {
-            for clause in self
-                .sources
-                .get(subject)
-                .into_iter()
-                .flat_map(Source::clauses)
-            {
-                check_stop(stop)?;
-                facts.add(clause);
-            }
-        }
-        let compiled = &self.schema.compiled;
+        self.add_proof_facts(&mut facts, subjects.iter().map(String::as_str), stop)?;
+        let compiled = self
+            .schema
+            .proof_kernel
+            .as_ref()
+            .unwrap_or(&self.schema.compiled);
         let mut keys = KeySupports::new();
         for subject in &subjects {
             let closure = facts.source_closure(compiled, subject);
@@ -643,13 +664,19 @@ impl State {
             facts.pair_keys(compiled, &pair, &mut keys);
         }
         let Some((key, _)) = keys.first_key_value() else {
-            return Ok(Refutation::Countermodel);
+            return Ok(Refutation::NoClash);
         };
         let mut statements = self.schema.schema_statements.clone();
         for subject in &subjects {
             if let Some(source) = self.sources.get(subject) {
                 statements.extend(source.facts.keys().copied());
-                statements.extend(source.fixed.iter().flat_map(|p| p.support.iter().copied()));
+                statements.extend(
+                    source
+                        .fixed
+                        .iter()
+                        .filter(|p| p.supports_completion(self.schema.imports_resolved))
+                        .flat_map(|p| p.support.iter().copied()),
+                );
             }
         }
         let mut evidence = super::explain_statements(&statements, &|id| at.decode(id));
@@ -744,7 +771,7 @@ impl State {
             }
         }
         let proof_keys = if let Some(kernel) = &self.schema.proof_kernel {
-            let eligible = |p: &Premise| p.sound && (p.local || base.unresolved.is_empty());
+            let eligible = |p: &Premise| p.supports_completion(self.schema.imports_resolved);
             let proof = read_incident(&touched, eligible, stop)?;
             let mut proof_keys = base
                 .certificate
