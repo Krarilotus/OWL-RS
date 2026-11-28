@@ -129,6 +129,23 @@ fn validate_prepared_changes<V: ReadView + Sync>(
     validate_data_full(before.reader, after.reader, shapes, data, resources)
 }
 
+#[cfg(test)]
+pub(crate) fn validate_changes_with_probe<V: ReadView + Sync>(
+    readers: [&V; 2],
+    shapes: &Shapes,
+    data: Selection,
+    changed: &[EncodedQuad],
+    resources: &Resources,
+    route_limit: usize,
+) -> Result<ValidationReport, QueryEvaluationError> {
+    let views = readers.map(|reader| Prepared {
+        reader,
+        model: data.model,
+        snapshot: reader.snapshot(),
+    });
+    validate_prepared_changes(views, shapes, data, changed, resources, route_limit)
+}
+
 /// The affected walk, or `None` when all roots need whole validation.
 fn validate_data_incrementally<V: ReadView + Sync>(
     [before, after]: &[Prepared<'_, V>; 2],

@@ -288,22 +288,23 @@ fn cancelling_a_reverse_path_scan_stops_the_change() {
     let changed: Vec<_> = tx.inserted().collect();
     let after = tx.pending_snapshot();
     let token = CancellationToken::new();
-    let view = CancelAfter {
-        inner: &before,
+    let probe = |inner, reverse_scan| CancelAfter {
+        inner,
         token: token.clone(),
         evaluations: std::sync::atomic::AtomicUsize::new(0),
         at: usize::MAX,
         in_report: false,
-        reverse_scan: Some((id(&before, "http://example.com/p"), ROWS)),
+        reverse_scan,
     };
+    let before = probe(&before, Some((id(&before, "http://example.com/p"), ROWS)));
+    let after = probe(&after, None);
     let resources = Resources {
         cancellation: Some(token),
         memory: nrese_exec::Envelope::new(Some(4 << 10), None),
         ..Resources::default()
     };
-    let outcome = crate::incremental::validate_changes_within(
-        (&view, &after),
-        [Some(&before), Some(&after)],
+    let outcome = crate::incremental::validate_changes_with_probe(
+        [&before, &after],
         &shapes,
         DEFAULT,
         &changed,

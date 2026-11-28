@@ -289,13 +289,8 @@ fn seeds_count_distinct_class_members_against_the_affected_limit() {
         walked: AtomicBool::new(false),
     };
     let changed: Vec<_> = tx.inserted().collect();
-    let prepared = [&before, &after].map(|probe| super::Prepared {
-        reader: probe,
-        model: DEFAULT.model,
-        snapshot: Some(probe.view),
-    });
-    let report = super::validate_prepared_changes(
-        prepared,
+    let report = super::validate_changes_with_probe(
+        [&before, &after],
         &shapes,
         DEFAULT,
         &changed,
@@ -644,10 +639,13 @@ fn past_the_route_limit_the_change_validation_answers_as_full_validation() {
         assert_eq!(expected.len(), introduced, "{case}: the full difference");
         // 2 visits: the walk from (ex:Q, ex:v) stops at ex:R's likers.
         for limit in [super::MAX_AFFECTED, 2] {
-            let prepared =
-                [&before, &after].map(|view| super::prepare(view, DEFAULT.model).unwrap());
-            let report = super::validate_prepared_changes(
-                prepared, &shapes, DEFAULT, &changed, &resources, limit,
+            let report = super::validate_changes_with_probe(
+                [&before, &after],
+                &shapes,
+                DEFAULT,
+                &changed,
+                &resources,
+                limit,
             )
             .unwrap();
             assert_eq!(keys(&report), expected, "{case}, route limit {limit}");
