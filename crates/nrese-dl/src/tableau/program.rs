@@ -432,7 +432,10 @@ impl Program {
             true => 0,
             false => ontology.axioms.len() + classes,
         };
-        let elements = clauses + keys + 4 * facts + classes + ranges + individuals;
+        // A fact is one element: its assertion (at most 12 bytes) and the names it adds (an
+        // individual's list entry and table slot, about 23 bytes, two at most), 58 bytes,
+        // within an element's 64.
+        let elements = clauses + keys + facts + classes + ranges + individuals;
         2 * Self::ELEMENT * elements
     }
 
