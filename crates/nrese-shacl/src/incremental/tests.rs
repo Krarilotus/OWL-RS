@@ -54,17 +54,9 @@ fn compact(tx: &mut Transaction<'_>) {
     tx.read_equality_as(Some(same_as));
 }
 
-/// Full validation and both change entry points require strict equality reads.
+/// Each validation entry point refuses canonical equality before reading either view.
 #[test]
-fn validation_refuses_canonical_equality_in_either_view() {
-    let (_, strict) = equality_write(true, false);
-    let canonical = strict.with_canonical_equality();
-    refuses_canonical(&canonical, &strict, &Shapes::default());
-}
-
-/// A view's answer mode applies even without access to its underlying snapshot.
-#[test]
-fn validation_refuses_a_wrapped_canonical_view_before_reading() {
+fn validation_refuses_canonical_equality_before_reading_either_view() {
     let engine = Engine::new(EngineConfig::default()).unwrap();
     let mut tx = engine.transaction();
     compact(&mut tx);
@@ -74,16 +66,25 @@ fn validation_refuses_a_wrapped_canonical_view_before_reading() {
     );
     tx.commit().unwrap();
     let strict = engine.snapshot();
-    let canonical = HiddenSnapshot {
-        view: strict.with_canonical_equality(),
-        reads: AtomicUsize::new(0),
-    };
+    let canonical = strict.with_canonical_equality();
     let shapes = compile(&strict, DEFAULT).unwrap();
     refuses_canonical(&canonical, &strict, &shapes);
-    assert_eq!(canonical.reads.load(Ordering::Relaxed), 0);
+    let strict = HiddenSnapshot::new(strict);
+    let canonical = HiddenSnapshot::new(canonical);
+    refuses_canonical(&canonical, &strict, &shapes);
+    assert_eq!(strict.reads.load(Ordering::Relaxed), 0, "strict view reads");
+    assert_eq!(
+        canonical.reads.load(Ordering::Relaxed),
+        0,
+        "canonical view reads"
+    );
 }
 
-fn refuses_canonical(canonical: &(impl ReadView + Sync), strict: &Snapshot, shapes: &Shapes) {
+fn refuses_canonical(
+    canonical: &(impl ReadView + Sync),
+    strict: &(impl ReadView + Sync),
+    shapes: &Shapes,
+) {
     let resources = Resources::default();
     for (entry, result) in [
         (
@@ -134,10 +135,74 @@ struct HiddenSnapshot {
 }
 
 impl HiddenSnapshot {
+    fn new(view: Snapshot) -> Self {
+        Self {
+            view,
+            reads: AtomicUsize::new(0),
+        }
+    }
+
     fn read(&self) -> &Snapshot {
         self.reads.fetch_add(1, Ordering::Relaxed);
         &self.view
     }
+}
+
+fn alias_target(engine: &Engine) -> Transaction<'_> {
+    let mut tx = engine.transaction();
+    compact(&mut tx);
+    insert(
+        &mut tx,
+        ":pRep owl:sameAs :pAlias . :S sh:targetSubjectsOf :pAlias ; sh:path :q ; sh:minCount 1 .",
+    );
+    tx.commit().unwrap();
+    let mut tx = engine.transaction();
+    insert(&mut tx, ":n :pRep :o .");
+    tx
+}
+
+/// A strict forwarding view preserves the equality expansion of an aliased target predicate.
+#[test]
+fn strict_forwarding_views_find_new_targets_through_a_predicate_alias() {
+    let engine = Engine::new(EngineConfig::default()).unwrap();
+    let tx = alias_target(&engine);
+    let before = tx.base();
+    let after = tx.pending_snapshot();
+    assert!(before.shares_equality(&after));
+    let changed: Vec<_> = tx.inserted().collect();
+    let shapes = compile(before, DEFAULT).unwrap();
+    assert_alias_target_difference(before, &after, &shapes, &changed);
+
+    let before = HiddenSnapshot::new(before.clone());
+    let after = HiddenSnapshot::new(after);
+    assert_alias_target_difference(&before, &after, &shapes, &changed);
+}
+
+/// Moving from stored reads to strict expansion can introduce a target without changed rows.
+#[test]
+fn moving_from_stored_reads_to_strict_equality_compares_whole_reports() {
+    let engine = Engine::new(EngineConfig::default()).unwrap();
+    let tx = alias_target(&engine);
+    let shapes = compile(tx.base(), DEFAULT).unwrap();
+    let after = tx.pending_snapshot();
+    let before = HiddenSnapshot::new(after.with_equality(None));
+    assert_alias_target_difference(&before, &after, &shapes, &[]);
+}
+
+fn assert_alias_target_difference(
+    before: &(impl ReadView + Sync),
+    after: &(impl ReadView + Sync),
+    shapes: &Shapes,
+    changed: &[EncodedQuad],
+) {
+    let resources = Resources::default();
+    let earlier = keys(&crate::validate(before, shapes, DEFAULT_DATA, &resources).unwrap());
+    let later = keys(&crate::validate(after, shapes, DEFAULT_DATA, &resources).unwrap());
+    let expected: BTreeSet<_> = later.difference(&earlier).cloned().collect();
+    assert_eq!(expected.len(), 1);
+    let report =
+        crate::validate_changes(before, after, shapes, DEFAULT_DATA, changed, &resources).unwrap();
+    assert_eq!(keys(&report), expected);
 }
 
 impl ReadView for HiddenSnapshot {
@@ -349,12 +414,22 @@ fn seeds_count_distinct_class_members_against_the_affected_limit() {
 /// A class above the seed limit must leave enough of the envelope for whole validation.
 #[test]
 fn a_class_above_the_seed_limit_falls_back_within_the_full_validation_envelope() {
+    assert_seed_fallback_within_the_full_validation_envelope(100_001);
+}
+
+/// Two other distinct endpoints can take a class below the limit past it in one batch.
+#[test]
+fn a_class_and_two_other_endpoints_fall_back_within_the_full_validation_envelope() {
+    assert_seed_fallback_within_the_full_validation_envelope(99_999);
+}
+
+fn assert_seed_fallback_within_the_full_validation_envelope(class_size: usize) {
     let engine = Engine::new(EngineConfig::default()).unwrap();
     let mut tx = engine.transaction();
     compact(&mut tx);
     let root = NamedNode::new_unchecked("urn:root");
     let same_as = NamedNode::new_unchecked(SAME_AS);
-    for i in 0..100_000 {
+    for i in 1..class_size {
         tx.insert(
             Quad::new(
                 root.clone(),
@@ -378,7 +453,7 @@ fn a_class_above_the_seed_limit_falls_back_within_the_full_validation_envelope()
     assert!(before.shares_equality(&after));
     let classes = before.equality_classes().unwrap();
     let root = before.lookup(root.as_ref().into()).unwrap();
-    assert_eq!(classes.class_of(root).unwrap().len(), 100_001);
+    assert_eq!(classes.class_of(root).unwrap().len(), class_size);
     let shapes = compile(before, DEFAULT).unwrap();
     let resources = Resources {
         memory: nrese_exec::Envelope::new(Some(512 * 1024), None),
