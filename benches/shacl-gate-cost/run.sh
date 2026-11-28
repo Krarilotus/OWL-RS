@@ -43,7 +43,7 @@ build() {
       rustc -Vv &&
       uv run --no-project --offline python "$bench/instrument.py" . &&
       timeout --kill-after=10 "$remaining" cargo build --locked --release --manifest-path "$bench/Cargo.toml" &&
-      cp "$CARGO_TARGET_DIR/release/shacl-gate-cost" "$work/$side"
+      cp "$CARGO_TARGET_DIR/release/shacl-gate-cost" "$work/bin-$side"
   ) > "$out/$side-build.log" 2>&1 || result=$?
   echo "$side build: exit=$result elapsed=$((SECONDS - started))s" | tee -a "$out/outcomes.txt"
   return "$result"
@@ -61,7 +61,7 @@ run_cell() {
   fi
   local sample="$out/$side-$class" result=0 started=$SECONDS
   /usr/bin/time -f 'peak_rss_kib=%M' -o "$sample.memory" \
-    timeout --kill-after=10 "$remaining" "$work/$side" "$side" "$class" "$controls" "$members" \
+    timeout --kill-after=10 "$remaining" "$work/bin-$side" "$side" "$class" "$controls" "$members" \
     > "$sample.jsonl" 2> "$sample.log" || result=$?
   echo "$side $class: exit=$result records=$(wc -l < "$sample.jsonl") elapsed=$((SECONDS - started))s" | tee -a "$out/outcomes.txt"
   if (( result != 0 )); then
@@ -84,7 +84,7 @@ profile() {
   local result=0
   timeout --kill-after=10 "$remaining" perf record -e cpu-clock:u -F 999 -g --call-graph dwarf \
     --delay=-1 --control="fifo:$fifo/control,$fifo/ack" -o "$out/head-control.perf.data" \
-    -- "$work/head" head 50000 40 0 "$fifo" > "$out/head-profile.jsonl" 2> "$out/head-profile.log" || result=$?
+    -- "$work/bin-head" head 50000 40 0 "$fifo" > "$out/head-profile.jsonl" 2> "$out/head-profile.log" || result=$?
   exec 3>&- 4>&-
   echo "head profile: exit=$result" | tee -a "$out/outcomes.txt"
   if (( result != 0 )); then
