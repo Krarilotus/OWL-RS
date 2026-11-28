@@ -93,6 +93,35 @@ pub fn axiom_bytes(axiom: &Axiom, sources: &[nrese_owl::Source]) -> usize {
             .sum::<usize>()
 }
 
+/// [`nrese_owl::normalise_within`] charged to `scratch` as it grows, then trued to what its
+/// output holds ([`normalised_bytes`]): the normaliser's own tables go with it. Stopped or
+/// refused, nothing of it stays charged.
+pub fn normalised_charged(
+    ontology: &nrese_owl::Ontology,
+    options: nrese_owl::Options,
+    poll: &mut nrese_owl::Poll<'_>,
+    scratch: &mut Scratch,
+) -> Result<Normalised, nrese_exec::Stop> {
+    let before = scratch.bytes();
+    let normalised = match nrese_owl::normalise_within(ontology, options, poll, scratch) {
+        Ok(normalised) => normalised,
+        Err(stop) => {
+            scratch.release(scratch.bytes().saturating_sub(before));
+            return Err(stop);
+        }
+    };
+    let charged = scratch.bytes().saturating_sub(before);
+    let held = normalised_bytes(&normalised);
+    match held.checked_sub(charged) {
+        Some(more) if more > 0 => scratch.charge(|| more).map_err(|refused| {
+            scratch.release(charged);
+            nrese_exec::Stop::Memory(refused)
+        })?,
+        _ => scratch.release(charged - held.min(charged)),
+    }
+    Ok(normalised)
+}
+
 /// What `normalised` holds. O(clauses).
 pub fn normalised_bytes(normalised: &Normalised) -> usize {
     let clauses = vec(&normalised.clauses, normalised.clauses.capacity())

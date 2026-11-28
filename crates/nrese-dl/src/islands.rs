@@ -295,7 +295,7 @@ fn unsplittable(
     };
     let mut poll = nrese_owl::Poll::new(&stop).map_err(stopped)?;
     let normalised =
-        nrese_owl::normalise_within(&analysed, Default::default(), &mut poll, &mut scratch)
+        crate::memory::normalised_charged(&analysed, Default::default(), &mut poll, &mut scratch)
             .map_err(stopped)?;
     let top = ontology.builtin.top_object;
     let mut out: HashSet<Term> = HashSet::new();

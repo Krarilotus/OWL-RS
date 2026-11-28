@@ -45,7 +45,7 @@ use std::borrow::Cow;
 use std::time::{Duration, Instant};
 
 use nrese_exec::{BudgetExceeded, Held, Meter, Unmetered};
-use nrese_owl::{Concept, Normalised, Ontology, Options, Poll, Term, normalise_within};
+use nrese_owl::{Concept, Normalised, Ontology, Options, Poll, Term};
 
 pub use crate::Cancel;
 pub use model::Model;
@@ -310,10 +310,11 @@ pub fn consistency(ontology: &Ontology, config: &Config) -> Outcome {
         max_clause_variables: MAX_CLAUSE_VARIABLES,
     };
     let stop = || config.stopped().is_some();
-    // The clauses, charged as they grow and polled by the request's stop.
+    // The clauses, charged as they grow and polled by the request's stop; what stays
+    // charged is what they hold.
     let mut normalise = |lazy_definitions| {
         let mut poll = Poll::new(&stop)?;
-        normalise_within(
+        crate::memory::normalised_charged(
             &ontology,
             options(lazy_definitions),
             &mut poll,

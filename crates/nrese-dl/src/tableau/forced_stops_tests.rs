@@ -61,7 +61,8 @@ fn stages(o: &Ontology, config: &Config) -> Stages {
     let mut program = Program::compile(o, &normalised);
     program.ensure_tables();
     Stages {
-        clauses: meter.bytes(),
+        // At rest, the run holds what the clauses hold (`memory::normalised_charged`).
+        clauses: crate::memory::normalised_bytes(&normalised),
         clauses_peak: budget.peak(),
         bound: Program::bound(o, &normalised),
         program: program.bytes(),

@@ -253,7 +253,7 @@ pub(crate) fn compile(
             max_clause_variables: tableau::MAX_CLAUSE_VARIABLES,
             ..nrese_owl::Options::default()
         };
-        let normalised = nrese_owl::normalise_within(
+        let normalised = nrese_dl::memory::normalised_charged(
             &prepared,
             options,
             &mut nrese_owl::Poll::unstopped(),

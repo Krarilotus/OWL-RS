@@ -168,7 +168,7 @@ pub fn saturate_with_workers(
     };
     let mut poll = nrese_owl::Poll::new(&stop).map_err(|_| Unsupported::Budget)?;
     let normalised =
-        nrese_owl::normalise_within(ontology, options.normalise, &mut poll, &mut scratch)
+        crate::memory::normalised_charged(ontology, options.normalise, &mut poll, &mut scratch)
             .map_err(|_| Unsupported::Budget)?;
     let normalise = started.elapsed();
     let classes = signature(ontology);
