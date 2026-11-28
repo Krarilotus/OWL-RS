@@ -516,7 +516,7 @@ impl Compiled {
     }
 
     /// All violated denials over one closed type, including the denials on generated types.
-    pub(super) fn clash(&self, t: &BTreeSet<Concept>) -> Denials {
+    fn clash(&self, t: &BTreeSet<Concept>) -> Denials {
         let mut out = self.local_clashes(t);
         for b in t {
             if let Concept::Exists(role) = b {
@@ -565,22 +565,6 @@ impl Compiled {
                 .or_default()
                 .insert(Support::Edge);
         }
-    }
-
-    pub(super) fn keys(
-        &self,
-        items: &[&Clause],
-        stop: &dyn Fn() -> bool,
-    ) -> crate::StoreResult<KeySupports> {
-        let abox = items
-            .iter()
-            .copied()
-            .filter(|i| i.abox())
-            .collect::<Vec<_>>();
-        let mut keys = KeySupports::new();
-        self.schema_keys(&mut keys);
-        named_keys(self, &abox, &mut keys, stop)?;
-        Ok(keys)
     }
 }
 
@@ -791,5 +775,14 @@ pub(super) fn all_keys(
     items: &[&Clause],
     stop: &dyn Fn() -> bool,
 ) -> crate::StoreResult<KeySupports> {
-    Compiled::new(items, stop)?.keys(items, stop)
+    let abox = items
+        .iter()
+        .copied()
+        .filter(|i| i.abox())
+        .collect::<Vec<_>>();
+    let compiled = Compiled::new(items, stop)?;
+    let mut keys = KeySupports::new();
+    compiled.schema_keys(&mut keys);
+    named_keys(&compiled, &abox, &mut keys, stop)?;
+    Ok(keys)
 }

@@ -112,22 +112,29 @@ fn decides_fixed_witnesses() {
             "Undecided" => Undecided,
             value => panic!("invalid expected verdict {value}"),
         };
-        let cause = match row.next().unwrap() {
-            "-" => None,
-            "GlobalRestriction" => Some(GlobalRestriction),
-            "OmittedPositive" => Some(OmittedPositive),
-            "OmittedNegative" => Some(OmittedNegative),
-            "Unsupported" => Some(Unsupported),
-            "UnknownDatatype" => Some(UnknownDatatype),
-            value => panic!("invalid expected cause {value}"),
-        };
-        verify(
-            name,
-            &assess(row.next().unwrap()),
-            verdict,
-            cause,
-            &mut failures,
-        );
+        let causes: BTreeSet<_> = row
+            .next()
+            .unwrap()
+            .split(',')
+            .filter(|&cause| cause != "-")
+            .map(|cause| match cause {
+                "GlobalRestriction" => GlobalRestriction,
+                "OmittedPositive" => OmittedPositive,
+                "OmittedNegative" => OmittedNegative,
+                "Residue" => Residue,
+                "Unsupported" => Unsupported,
+                "UnknownDatatype" => UnknownDatatype,
+                value => panic!("invalid expected cause {value}"),
+            })
+            .collect();
+        let assessment = assess(row.next().unwrap());
+        verify(name, &assessment, verdict, None, &mut failures);
+        if assessment.omissions.causes != causes {
+            failures.push(format!(
+                "{name}: expected causes {causes:?}, got {:?}",
+                assessment.omissions.causes
+            ));
+        }
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }

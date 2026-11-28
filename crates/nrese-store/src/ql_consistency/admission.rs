@@ -9,7 +9,7 @@ use nrese_owl::{
 use nrese_xsd::owl::Datatype;
 
 use super::datatype::{self, QlDatatype};
-use super::kernel::{Clause, Concept, Role};
+use super::kernel::{Clause, Concept, KeySupports, Role, singleton};
 use super::witness::{DataAssertion, Premise};
 use super::{Cause, Omissions, StoreReading};
 
@@ -19,7 +19,53 @@ pub(super) struct Reading {
     pub premises: Vec<Premise>,
     pub omissions: Omissions,
     pub basis: BTreeSet<StoreReading>,
-    pub deferred_assertions: BTreeMap<Concept, Vec<usize>>,
+    deferred_assertions: BTreeMap<Vec<String>, Vec<(usize, Cause)>>,
+}
+
+impl Reading {
+    pub(super) fn classify_assertions(
+        &mut self,
+        ontology: &Ontology,
+        supports: &KeySupports,
+        stop: &dyn Fn() -> bool,
+    ) -> crate::StoreResult<()> {
+        if self.deferred_assertions.is_empty() {
+            return Ok(());
+        }
+        let schema_denials = supports
+            .keys()
+            .filter(|key| key.individuals.is_empty())
+            .map(|key| key.denial.as_str())
+            .collect::<BTreeSet<_>>();
+        let clashing_bindings = supports
+            .keys()
+            .filter(|key| !schema_denials.contains(key.denial.as_str()))
+            .map(|key| key.individuals.as_slice())
+            .collect::<BTreeSet<_>>();
+        for (binding, assertions) in std::mem::take(&mut self.deferred_assertions) {
+            super::check_stop(stop)?;
+            // A blank's class assertions share one existential witness. An
+            // object assertion can also introduce a clash at either endpoint.
+            let negative = assertions
+                .iter()
+                .any(|&(_, cause)| cause == Cause::OmittedNegative)
+                || clashing_bindings.contains(binding.as_slice())
+                || binding
+                    .iter()
+                    .any(|name| clashing_bindings.contains(std::slice::from_ref(name)));
+            let cause = if negative {
+                Cause::OmittedNegative
+            } else {
+                Cause::OmittedPositive
+            };
+            self.omissions.note(cause);
+            for (axiom, _) in assertions {
+                self.omissions
+                    .construct(ontology, &ontology.axioms[axiom], cause);
+            }
+        }
+        Ok(())
+    }
 }
 
 struct Reader<'a> {
@@ -434,22 +480,19 @@ impl Reader<'_> {
             return;
         };
         if matches!(cause, Cause::OmittedPositive | Cause::OmittedNegative) {
-            let asserted = self.read_witness(index, axiom);
-            if let Some(class) = asserted
-                && cause == Cause::OmittedPositive
-            {
+            if let Some(binding) = self.read_witness(index, axiom) {
                 self.reading
                     .deferred_assertions
-                    .entry(class)
+                    .entry(binding)
                     .or_default()
-                    .push(index);
+                    .push((index, cause));
                 return;
             }
         }
         self.mark(index, cause);
     }
 
-    fn read_witness(&mut self, index: usize, axiom: &Axiom) -> Option<Concept> {
+    fn read_witness(&mut self, index: usize, axiom: &Axiom) -> Option<Vec<String>> {
         let mut witness = Abstraction {
             reader: self,
             seen: BTreeSet::new(),
@@ -458,7 +501,7 @@ impl Reader<'_> {
         };
         use Axiom::*;
         use Clause as K;
-        let mut asserted = None;
+        let mut binding = None;
         let result = match axiom {
             SubClassOf(left, right) => witness
                 .sub(*left)
@@ -486,18 +529,21 @@ impl Reader<'_> {
             ),
             ClassAssertion(expression, individual) => {
                 let class = witness.named(*expression);
-                asserted = Some(class.clone());
-                witness
-                    .out
-                    .push(K::ClassAssertion(class, self.individual(*individual)));
+                let individual = self.individual(*individual);
+                binding = Some(vec![singleton(&individual)]);
+                witness.out.push(K::ClassAssertion(class, individual));
                 Ok(())
             }
             ObjectPropertyAssertion(property, subject, object) => {
-                witness.out.push(K::ObjectAssertion(
-                    self.label(*property),
-                    self.individual(*subject),
-                    self.individual(*object),
-                ));
+                let subject = self.individual(*subject);
+                let object = self.individual(*object);
+                let mut pair = vec![singleton(&subject), singleton(&object)];
+                pair.sort();
+                pair.dedup();
+                binding = Some(pair);
+                witness
+                    .out
+                    .push(K::ObjectAssertion(self.label(*property), subject, object));
                 Ok(())
             }
             DifferentIndividuals(individuals) => {
@@ -514,7 +560,7 @@ impl Reader<'_> {
             let Abstraction { used, out, .. } = witness;
             self.keep(index, &used, out);
         }
-        asserted
+        binding
     }
 
     fn normalise(&mut self, index: usize, axiom: &Axiom) -> Result<(), Cause> {
@@ -633,7 +679,11 @@ impl Reader<'_> {
                     .iter()
                     .any(|t| self.ontology.anonymous.contains(t))
                 {
-                    return Err(Cause::OmittedPositive);
+                    return Err(if Some(*property) == self.ontology.builtin.bottom_object {
+                        Cause::OmittedNegative
+                    } else {
+                        Cause::OmittedPositive
+                    });
                 }
                 clauses.push(K::ObjectAssertion(
                     self.label(*property),
