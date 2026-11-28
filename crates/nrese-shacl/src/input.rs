@@ -1,11 +1,13 @@
 //! The two ways the validator reads data.
 
 use std::borrow::Borrow;
+use std::borrow::Cow;
 
-use nrese_engine::{ReadModel, Snapshot};
+use nrese_engine::{EncodedQuad, QuadPattern, ReadModel, Snapshot, TermId};
+use nrese_rdf::{Quad, Term, TermRef};
 use nrese_sparql::{QueryEvaluationError, ReadView};
 
-use crate::{Selection, Shapes};
+use crate::Shapes;
 
 /// Compiled shapes without SHACL-SPARQL constraints, including in nested shapes.
 pub struct SparqlFreeShapes(Shapes);
@@ -24,19 +26,83 @@ impl Borrow<Shapes> for SparqlFreeShapes {
 }
 
 /// Asserted rows as stored, optionally filtered by the caller's graph access.
-///
-/// The underlying reader must supply stored rows for [`ReadModel::Asserted`].
-pub struct StoredRead<'a, V>(&'a V);
+pub struct StoredRead<'a> {
+    snapshot: &'a Snapshot,
+    allows: &'a (dyn Fn(TermId) -> bool + Sync),
+    stopped: &'a (dyn Fn() -> bool + Sync),
+}
 
-impl<'a, V: ReadView + Sync> StoredRead<'a, V> {
-    pub fn new(view: &'a V) -> Self {
-        Self(view)
+impl<'a> StoredRead<'a> {
+    /// Reads the snapshot's asserted rows in graphs admitted by `allows` until `stopped`.
+    pub fn new(
+        snapshot: &'a Snapshot,
+        allows: &'a (dyn Fn(TermId) -> bool + Sync),
+        stopped: &'a (dyn Fn() -> bool + Sync),
+    ) -> Self {
+        Self {
+            snapshot,
+            allows,
+            stopped,
+        }
+    }
+}
+
+impl<'v> ReadView for StoredRead<'v> {
+    fn quads_for_pattern_in<'a>(
+        &'a self,
+        _model: ReadModel,
+        pattern: &QuadPattern,
+    ) -> impl Iterator<Item = EncodedQuad> + use<'a, 'v> {
+        (!(self.stopped)())
+            .then(|| {
+                self.snapshot
+                    .quads_for_pattern_in(ReadModel::Asserted, pattern)
+            })
+            .into_iter()
+            .flatten()
+            .take_while(|_| !(self.stopped)())
+            .filter(|quad| (self.allows)(quad.graph))
+    }
+
+    fn named_graphs<'a>(&'a self) -> impl Iterator<Item = TermId> + use<'a, 'v> {
+        self.snapshot
+            .named_graphs()
+            .take_while(|_| !(self.stopped)())
+            .filter(|&graph| (self.allows)(graph))
+    }
+
+    fn contains_named_graph(&self, graph: TermId) -> bool {
+        !graph.is_default_graph()
+            && !(self.stopped)()
+            && (self.allows)(graph)
+            && self
+                .snapshot
+                .quads_for_pattern_in(ReadModel::Asserted, &QuadPattern::in_graph(graph))
+                .next()
+                .is_some()
+    }
+
+    fn lookup(&self, term: TermRef<'_>) -> Option<TermId> {
+        self.snapshot.lookup(term)
+    }
+
+    fn decode(&self, id: TermId) -> Option<Term> {
+        self.snapshot.decode(id)
+    }
+
+    fn decode_quad(&self, quad: EncodedQuad) -> Option<Quad> {
+        self.snapshot.decode_quad(quad)
+    }
+
+    fn evaluation_snapshot(&self) -> Result<Cow<'_, Snapshot>, QueryEvaluationError> {
+        Err(QueryEvaluationError::Unsupported(
+            "SPARQL evaluation over readable assertions".into(),
+        ))
     }
 }
 
 mod sealed {
     use nrese_engine::Snapshot;
-    use nrese_sparql::ReadView;
 
     pub trait Sealed {
         fn engine_snapshot(&self) -> Option<&Snapshot> {
@@ -50,53 +116,19 @@ mod sealed {
         }
     }
 
-    impl<V: ReadView> Sealed for super::StoredRead<'_, V> {}
+    impl Sealed for super::StoredRead<'_> {}
 }
 
 /// A validation input is an engine snapshot or a [`StoredRead`] with [`SparqlFreeShapes`].
-pub trait ValidationView: sealed::Sealed {
+pub trait ValidationView: ReadView + Sync + sealed::Sealed {
     /// The compiled shapes this kind of view can validate.
     type Compiled: Borrow<Shapes>;
-    /// The reader that also supplies the dictionary for compiling shapes.
-    type Reader: ReadView + Sync;
-
-    fn reader(&self) -> &Self::Reader;
 }
 
 impl ValidationView for Snapshot {
     type Compiled = Shapes;
-    type Reader = Self;
-
-    fn reader(&self) -> &Self::Reader {
-        self
-    }
 }
 
-impl<V: ReadView + Sync> ValidationView for StoredRead<'_, V> {
+impl ValidationView for StoredRead<'_> {
     type Compiled = SparqlFreeShapes;
-    type Reader = V;
-
-    fn reader(&self) -> &Self::Reader {
-        self.0
-    }
-}
-
-pub(crate) fn validation_selection(
-    mut data: Selection,
-    before: Option<&Snapshot>,
-    after: Option<&Snapshot>,
-) -> Result<Selection, QueryEvaluationError> {
-    if [before, after]
-        .into_iter()
-        .flatten()
-        .any(Snapshot::reads_canonically)
-    {
-        return Err(QueryEvaluationError::Unsupported(
-            "SHACL validation of canonical equality views".into(),
-        ));
-    }
-    if before.is_none() {
-        data.model = ReadModel::Asserted;
-    }
-    Ok(data)
 }

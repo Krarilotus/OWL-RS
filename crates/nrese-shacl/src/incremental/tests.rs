@@ -54,9 +54,9 @@ fn compact(tx: &mut Transaction<'_>) {
     tx.read_equality_as(Some(same_as));
 }
 
-/// Each validation entry point refuses canonical equality before reading either view.
+/// Both change entries refuse canonical equality before reading either view.
 #[test]
-fn validation_refuses_canonical_equality_before_reading_either_view() {
+fn change_entries_refuse_canonical_equality_before_reading_either_view() {
     let engine = Engine::new(EngineConfig::default()).unwrap();
     let mut tx = engine.transaction();
     compact(&mut tx);
@@ -73,10 +73,7 @@ fn validation_refuses_canonical_equality_before_reading_either_view() {
 
 fn refuses_canonical(canonical: &Snapshot, strict: &Snapshot, shapes: &Shapes) {
     let resources = Resources::default();
-    let checks: [(&str, &dyn Fn() -> _); 5] = [
-        ("validate", &|| {
-            crate::validate(canonical, shapes, DEFAULT_DATA, &resources)
-        }),
+    let checks: [(&str, &dyn Fn() -> _); 4] = [
         ("validate_changes before", &|| {
             crate::validate_changes(canonical, strict, shapes, DEFAULT_DATA, &[], &resources)
         }),
@@ -285,11 +282,20 @@ fn seeds_count_distinct_class_members_against_the_affected_limit() {
         predicate: tx.lookup(iri("p2").as_ref().into()).unwrap(),
         walked: AtomicBool::new(false),
     };
-    let after = tx.pending_snapshot();
+    let pending = tx.pending_snapshot();
+    let after = ReverseProbe {
+        view: &pending,
+        predicate: before.predicate,
+        walked: AtomicBool::new(false),
+    };
     let changed: Vec<_> = tx.inserted().collect();
-    let report = super::validate_changes_within(
-        (&before, &after),
-        [Some(tx.base()), Some(&after)],
+    let prepared = [&before, &after].map(|probe| super::Prepared {
+        reader: probe,
+        model: DEFAULT.model,
+        snapshot: Some(probe.view),
+    });
+    let report = super::validate_prepared_changes(
+        prepared,
         &shapes,
         DEFAULT,
         &changed,
@@ -297,7 +303,7 @@ fn seeds_count_distinct_class_members_against_the_affected_limit() {
         super::MAX_AFFECTED,
     )
     .unwrap();
-    let expected: BTreeSet<_> = full(&after, &shapes, &resources)
+    let expected: BTreeSet<_> = full(&pending, &shapes, &resources)
         .difference(&full(tx.base(), &shapes, &resources))
         .cloned()
         .collect();
@@ -638,14 +644,10 @@ fn past_the_route_limit_the_change_validation_answers_as_full_validation() {
         assert_eq!(expected.len(), introduced, "{case}: the full difference");
         // 2 visits: the walk from (ex:Q, ex:v) stops at ex:R's likers.
         for limit in [super::MAX_AFFECTED, 2] {
-            let report = super::validate_changes_within(
-                (&before, &after),
-                [Some(&before), Some(&after)],
-                &shapes,
-                DEFAULT,
-                &changed,
-                &resources,
-                limit,
+            let prepared =
+                [&before, &after].map(|view| super::prepare(view, DEFAULT.model).unwrap());
+            let report = super::validate_prepared_changes(
+                prepared, &shapes, DEFAULT, &changed, &resources, limit,
             )
             .unwrap();
             assert_eq!(keys(&report), expected, "{case}, route limit {limit}");

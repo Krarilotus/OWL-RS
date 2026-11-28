@@ -77,7 +77,7 @@ fn parallel_sparql_validation_of_a_large_private_transaction_finishes() {
             let shapes = compile(&view, shapes_selection(&snapshot)).expect("shapes");
             let results = pool
                 .install(|| {
-                    crate::validate_view(&view, &shapes, DEFAULT, &Resources::default()).unwrap()
+                    crate::validate(&view, &shapes, DEFAULT, &Resources::default()).unwrap()
                 })
                 .results
                 .len();
@@ -122,7 +122,7 @@ fn a_report_past_the_envelope_is_refused() {
         memory: nrese_exec::Envelope::new(Some(1 << 20), None),
         ..Resources::default()
     };
-    let outcome = crate::validate_view(&view, &compiled(&snapshot), DEFAULT, &resources);
+    let outcome = crate::validate(&view, &compiled(&snapshot), DEFAULT, &resources);
     assert_eq!(
         view.evaluations.load(std::sync::atomic::Ordering::SeqCst),
         256,
@@ -230,7 +230,7 @@ fn cancelled_after(
         cancellation: Some(token),
         ..Resources::default()
     };
-    let outcome = crate::validate_view(&view, &compiled(snapshot), DEFAULT, &resources)
+    let outcome = crate::validate(&view, &compiled(snapshot), DEFAULT, &resources)
         .map(|report| report.results.len());
     let evaluations = view.evaluations.load(std::sync::atomic::Ordering::SeqCst);
     (outcome, evaluations)
@@ -352,7 +352,7 @@ fn a_validation_s_charges_end_with_it() {
         memory: envelope(),
         ..Resources::default()
     };
-    let cancelled = crate::validate_view(&view, &compiled(&snapshot), DEFAULT, &resources);
+    let cancelled = crate::validate(&view, &compiled(&snapshot), DEFAULT, &resources);
     assert!(matches!(cancelled, Err(QueryEvaluationError::Cancelled)));
     assert_eq!(server.used(), 0, "after a cancellation");
     // Returned, then dropped.

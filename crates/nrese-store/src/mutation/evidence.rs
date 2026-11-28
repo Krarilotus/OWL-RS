@@ -15,11 +15,9 @@
 //! Every [`MutationReject`] is made here: its [`Projected`] field has no other constructor,
 //! so a rejection path that skips the view doesn't compile.
 
-use nrese_engine::{EncodedQuad, QuadPattern, ReadModel, Snapshot, TermId, Transaction};
-use nrese_rdf::{Quad, Term, TermRef};
+use nrese_engine::{TermId, Transaction};
 use nrese_reasoner::{RejectEvidence, RejectExplanation};
-use nrese_sparql::{GraphAccess, QueryEvaluationError, ReadView, Resources};
-use std::borrow::Cow;
+use nrese_sparql::GraphAccess;
 use std::sync::Arc;
 
 use super::attribution::RejectAttribution;
@@ -80,21 +78,9 @@ impl<'v, 'e> EvidenceView<'v, 'e> {
             .is_none_or(|access| access.allows_id(self.tx, graph))
     }
 
-    /// `view` as the committer sees it: only the statements asserted in graphs it may read.
-    /// `None` for a committer that may read every graph.
-    pub fn readable<'w, V: EvidenceSource>(
-        &self,
-        view: &'w V,
-        resources: &'w Resources,
-    ) -> Option<Readable<'w, V>>
-    where
-        'v: 'w,
-    {
-        self.access.map(|access| Readable {
-            view,
-            access,
-            resources,
-        })
+    /// The graph filter for a committer who may read only some graphs.
+    pub fn access(&self) -> Option<&'v GraphAccess> {
+        self.access
     }
 
     /// `error` as the committer may be told it. The problems of a shapes graph it may not
@@ -212,91 +198,4 @@ pub(crate) fn trigger(attribution: Option<&RejectAttribution>) -> String {
         .map_or_else(String::new, |(s, p, o)| {
             format!(" Likely commit-local trigger: <{s}> <{p}> <{o}>.")
         })
-}
-
-/// A [`ReadView`] as a committer that may read only some graphs sees it: the statements
-/// asserted in graphs it may read (none inferred: a pending state's inferences may follow
-/// from graphs it may not read). SHACL validates it as a stored read with SPARQL-free shapes.
-pub(crate) struct Readable<'w, V> {
-    view: &'w V,
-    access: &'w GraphAccess,
-    resources: &'w Resources,
-}
-
-/// Where scoped validation reads asserted quads. The pending scan polls before
-/// filtering so sparse matches cannot hide a long scan from cancellation.
-pub(crate) trait EvidenceSource: ReadView {
-    fn asserted_until<'a, F: Fn() -> bool + Copy + 'a>(
-        &'a self,
-        pattern: &QuadPattern,
-        stop: F,
-    ) -> impl Iterator<Item = EncodedQuad> + use<'a, Self, F>;
-}
-
-impl EvidenceSource for Snapshot {
-    fn asserted_until<'a, F: Fn() -> bool + Copy + 'a>(
-        &'a self,
-        pattern: &QuadPattern,
-        stop: F,
-    ) -> impl Iterator<Item = EncodedQuad> + use<'a, F> {
-        self.quads_for_pattern_in(ReadModel::Asserted, pattern)
-            .take_while(move |_| !stop())
-    }
-}
-
-impl<'e> EvidenceSource for Transaction<'e> {
-    fn asserted_until<'a, F: Fn() -> bool + Copy + 'a>(
-        &'a self,
-        pattern: &QuadPattern,
-        stop: F,
-    ) -> impl Iterator<Item = EncodedQuad> + use<'a, 'e, F> {
-        self.asserted_quads_for_pattern_until(pattern, stop)
-    }
-}
-
-impl<V: EvidenceSource> Readable<'_, V> {
-    fn admits(&self, graph: TermId) -> bool {
-        self.access.allows_id(self.view, graph)
-    }
-}
-
-impl<'w, V: EvidenceSource> ReadView for Readable<'w, V> {
-    fn quads_for_pattern_in<'a>(
-        &'a self,
-        _model: ReadModel,
-        pattern: &QuadPattern,
-    ) -> impl Iterator<Item = EncodedQuad> + use<'a, 'w, V> {
-        self.view
-            .asserted_until(pattern, || self.resources.check().is_err())
-            .filter(move |quad| self.admits(quad.graph))
-    }
-
-    fn named_graphs<'a>(&'a self) -> impl Iterator<Item = TermId> + use<'a, 'w, V> {
-        self.view
-            .named_graphs()
-            .take_while(|_| self.resources.check().is_ok())
-            .filter(move |&graph| self.admits(graph))
-    }
-
-    fn contains_named_graph(&self, graph: TermId) -> bool {
-        self.admits(graph) && self.view.contains_named_graph(graph)
-    }
-
-    fn lookup(&self, term: TermRef<'_>) -> Option<TermId> {
-        self.view.lookup(term)
-    }
-
-    fn decode(&self, id: TermId) -> Option<Term> {
-        self.view.decode(id)
-    }
-
-    fn decode_quad(&self, quad: EncodedQuad) -> Option<Quad> {
-        self.view.decode_quad(quad)
-    }
-
-    fn evaluation_snapshot(&self) -> Result<Cow<'_, Snapshot>, QueryEvaluationError> {
-        Err(QueryEvaluationError::Unsupported(
-            "SPARQL evaluation over readable assertions".into(),
-        ))
-    }
 }

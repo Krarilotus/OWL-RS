@@ -6,6 +6,7 @@
 //!
 //! [`StoreConfig::shapes_graph`]: crate::StoreConfig::shapes_graph
 
+use std::borrow::Borrow;
 use std::cmp::Ordering;
 use std::fmt::{self, Write as _};
 use std::sync::{Arc, Mutex};
@@ -19,7 +20,7 @@ use nrese_shacl::{
     ValidationResult, ValidationView, compile, compile_until, validate, validate_changes,
     validate_shapes_change,
 };
-use nrese_sparql::{CancellationToken, QueryEvaluationError, Resources};
+use nrese_sparql::{CancellationToken, QueryEvaluationError, ReadView, Resources};
 
 use crate::error::{StoreError, StoreResult};
 use crate::mutation::evidence::{
@@ -249,8 +250,8 @@ fn commit_shapes_error(
 
 /// Validates `view` against the shapes in the graph `shapes` (none, if the graph holds
 /// nothing), leaving `also_excluded` out of the data as well, on `resources`.
-fn validate_view(
-    view: &Snapshot,
+fn validate_view<V: ReadView + Sync>(
+    view: &V,
     shapes: Option<TermId>,
     also_excluded: Option<TermId>,
     request: &ShaclValidationRequest,
@@ -387,24 +388,22 @@ fn introduced_in<V: ValidationView>(
         .take_while(|_| resources.check().is_ok())
         .any(|quad| quad.graph == shapes_id);
     resources.check()?;
+    let compiled = |view: &V| {
+        compile_until(view, shapes_selection, cancellation)
+            .ok_or(QueryEvaluationError::Cancelled)
+            .map(|result| result.map(&validated))
+    };
     if shapes_changed {
-        let shapes_after = compile_until(after.reader(), shapes_selection, cancellation)
-            .ok_or(QueryEvaluationError::Cancelled)?
-            .map_err(compile_error)?;
+        let shapes_after = compiled(after)?.map_err(compile_error)?;
         // Shapes that didn't compile before had no results.
-        let shapes_before = compile_until(before.reader(), shapes_selection, cancellation)
-            .ok_or(QueryEvaluationError::Cancelled)?
-            .ok();
-        let Some(shapes_after) = validated(shapes_after) else {
+        let shapes_before = compiled(before)?.ok();
+        let Some(shapes_after) = shapes_after else {
             return Ok(None);
         };
-        let shapes_before = match shapes_before {
-            Some(shapes) => match validated(shapes) {
-                Some(shapes) => Some(shapes),
-                None => return Ok(None),
-            },
-            None => None,
-        };
+        if matches!(shapes_before, Some(None)) {
+            return Ok(None);
+        }
+        let shapes_before = shapes_before.flatten();
         let report = validate_shapes_change(
             before,
             shapes_before.as_ref(),
@@ -415,16 +414,13 @@ fn introduced_in<V: ValidationView>(
         )?;
         return Ok(Some(report));
     }
-    let shapes = compile_until(before.reader(), shapes_selection, cancellation)
-        .ok_or(QueryEvaluationError::Cancelled)?
-        .map_err(compile_error)?;
-    // A shapes graph with only `sh:entailment` still makes every validation fail.
-    if shapes.is_vacuous() {
-        return Ok(None);
-    }
-    let Some(shapes) = validated(shapes) else {
+    let Some(shapes) = compiled(before)?.map_err(compile_error)? else {
         return Ok(None);
     };
+    // A shapes graph with only `sh:entailment` still makes every validation fail.
+    if shapes.borrow().is_vacuous() {
+        return Ok(None);
+    }
     let changed = changed();
     resources.check()?;
     Ok(Some(validate_changes(
@@ -695,7 +691,7 @@ pub(crate) fn reported(mut report: ValidationReport) -> String {
 
 /// The SHACL reason a restricted committer's view shows: the results the commit introduces
 /// in the statements asserted in graphs it may read, against the shapes of the shapes
-/// graph, if it may read that ([`crate::mutation::evidence::Readable`]). `None` if there
+/// graph, if it may read that. `None` if there
 /// are none, that isn't known within `resources`, or the shapes use SHACL-SPARQL, whose
 /// queries the view can't confine (D16-065).
 pub(crate) fn view_reason(
@@ -708,10 +704,10 @@ pub(crate) fn view_reason(
 ) -> Option<Draft> {
     let tx = view.tx();
     let shapes_id = tx.lookup(graph_iri(shapes_graph).ok()?.as_ref().into())?;
+    let access = view.access()?;
     if !view.graph(shapes_id) {
         return None;
     }
-    let before = view.readable(tx.base(), resources)?;
     let changed = || {
         tx.inserted()
             .chain(tx.deleted())
@@ -731,11 +727,13 @@ pub(crate) fn view_reason(
         }
     };
     resources.check().ok()?;
-    let after = view.readable(pending, resources)?;
+    let allows_before = |graph| access.allows_id(tx.base(), graph);
+    let allows_after = |graph| access.allows_id(pending, graph);
+    let stopped = || resources.check().is_err();
     let report = introduced_in(
         tx,
-        &StoredRead::new(&before),
-        &StoredRead::new(&after),
+        &StoredRead::new(tx.base(), &allows_before, &stopped),
+        &StoredRead::new(pending, &allows_after, &stopped),
         (shapes_id, None),
         changed,
         SparqlFreeShapes::new,
@@ -1011,7 +1009,8 @@ impl StoreService {
                 // dictionary (dictionary lifecycle V1); stored terms keep their ids in it. Each
                 // is inserted as it is read, its terms and pending growth charged first. It
                 // takes no writer slot, so commits go on meanwhile. The graph holds no stored
-                // statement (SYN-58). Freeze the private state once on the request's budget.
+                // statement (SYN-58). One budget for the request, so its pending snapshot is
+                // made once for every check (`pending_snapshot_within`'s memo).
                 let reads = std::sync::Arc::new(resources.memory.part());
                 let mut tx = self.engine().speculative(std::sync::Arc::clone(&reads));
                 let revision = tx.base().revision();
@@ -1032,9 +1031,8 @@ impl StoreService {
                         Ok(())
                     },
                 )?;
-                let snapshot = tx.pending_snapshot_within(&reads)?;
                 let (report, shapes, applicable) = validate_view(
-                    &snapshot,
+                    &nrese_sparql::PendingRead::new(&tx, &reads),
                     tx.lookup(scratch.into()),
                     tx.lookup(stored.as_ref().into()),
                     request,

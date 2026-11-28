@@ -11,7 +11,7 @@ use nrese_sparql::{CancellationToken, QueryEvaluationError, Resources};
 
 use super::gaps::EntryPoint;
 use super::observe::{Observation, Observer};
-use super::stops::{Outcome, Stop, TripView};
+use super::stops::{Outcome, Stop, Trip};
 
 const PREFIXES: &str = "
     @prefix ex: <http://example.com/> .
@@ -198,10 +198,11 @@ impl Case {
                     .filter(|(api, _)| *api == entry)
                     .map(|(_, stop)| stop);
                 let resources = stop.map_or_else(|| self.resources(), Stop::resources);
+                let mut tripped = None;
                 let result = if matches!(stop, Some(Stop::Before | Stop::After)) {
                     let token = |on| resources.cancellation.as_ref().filter(|_| stop == Some(on));
-                    let earlier = TripView::new(&before, token(Stop::Before));
-                    let later = TripView::new(&after, token(Stop::After));
+                    let earlier = Trip::new(token(Stop::Before));
+                    let later = Trip::new(token(Stop::After));
                     let core = |snapshot| {
                         compile_shapes(snapshot).map(|shapes| {
                             SparqlFreeShapes::new(shapes).expect("cancellation uses core shapes")
@@ -209,23 +210,19 @@ impl Case {
                     };
                     let before_core = prior.map(|_| core(&before)).transpose()?;
                     let after_core = next_shapes.map(|_| core(&after)).transpose()?;
-                    match check(
-                        &StoredRead::new(&earlier),
-                        &StoredRead::new(&later),
+                    let earlier_view = StoredRead::new(&before, &|_| true, &|| earlier.stop());
+                    let later_view = StoredRead::new(&after, &|_| true, &|| later.stop());
+                    let result = check(
+                        &earlier_view,
+                        &later_view,
                         before_core.as_ref(),
                         after_core.as_ref(),
                         data,
                         &changed,
                         &resources,
-                    ) {
-                        Err(QueryEvaluationError::Cancelled) => {
-                            return Ok(Outcome::Cancelled {
-                                before: earlier.tripped(),
-                                after: later.tripped(),
-                            });
-                        }
-                        result => result,
-                    }
+                    );
+                    tripped = Some((earlier.tripped(), later.tripped()));
+                    result
                 } else {
                     check(
                         &before,
@@ -237,10 +234,13 @@ impl Case {
                         &resources,
                     )
                 };
-                match result {
-                    Ok(report) => observer.observe(&report).map(Outcome::Report),
-                    Err(QueryEvaluationError::MemoryLimit(_)) => Ok(Outcome::MemoryLimit),
-                    Err(error) => Err(error.to_string()),
+                match (result, tripped) {
+                    (Ok(report), _) => observer.observe(&report).map(Outcome::Report),
+                    (Err(QueryEvaluationError::MemoryLimit(_)), _) => Ok(Outcome::MemoryLimit),
+                    (Err(QueryEvaluationError::Cancelled), Some((before, after))) => {
+                        Ok(Outcome::Cancelled { before, after })
+                    }
+                    (Err(error), _) => Err(error.to_string()),
                 }
             };
             evaluations.push(Evaluation {
