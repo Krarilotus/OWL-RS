@@ -431,6 +431,9 @@ impl StoreService {
             // answer of a service that decides whether the ontology has a model.
             if lowers {
                 let newly_incomplete = claim.complete;
+                if reason == QL_CLASH {
+                    claim.note(source, QL_SCOPE_HOLD);
+                }
                 claim.lower(source, reason);
                 if newly_incomplete || reason == QL_SCOPE_HOLD {
                     let reads = crate::dl::query::Reads::default();

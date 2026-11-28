@@ -267,11 +267,13 @@ async fn versioned_reports_publish_the_owl_verdict() -> TestResult {
     );
     let ready = ready.json()?;
     assert_eq!(ready["status"], "quarantined");
+    assert!(ready.get("consistency_reason").is_none());
+    let info = get(&app, INFO).await?.json()?;
     assert_eq!(
-        ready["consistency_reason"],
+        info["consistency_reason"],
         "the asserted data are inconsistent under OWL 2 QL",
     );
-    check_info(&get(&app, INFO).await?.json()?, Expected::Inconsistent)?;
+    check_info(&info, Expected::Inconsistent)?;
     let read = post(&app, QUERY, SPARQL, UNRELATED).await?;
     assert!(
         read.completeness
