@@ -1350,7 +1350,12 @@ impl<'a, 's> Normaliser<'a, 's> {
                     .copied()
                     .filter(|i| *i != Item::Expr(e))
                     .collect();
-                split.push(Item::Expr(x));
+                // A conjunct that is itself a conjunction keeps its sharing: its fresh name,
+                // whose definition is split once however many GCIs reach it.
+                split.push(match self.classes.get(x.0) {
+                    ClassExpr::And(_) => Item::Fresh(self.fresh_positive(x, gci.source)),
+                    _ => Item::Expr(x),
+                });
                 split.sort_unstable();
                 split.dedup();
                 // A shared conjunction splits into equal GCIs along many paths: each is

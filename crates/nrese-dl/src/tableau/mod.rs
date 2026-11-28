@@ -311,31 +311,30 @@ pub fn consistency(ontology: &Ontology, config: &Config) -> Outcome {
     let stop = || config.stopped().is_some();
     // The clauses, charged as they grow and polled by the request's stop.
     let mut normalise = |lazy_definitions| {
-        let mut poll = Poll::new(&stop).map_err(|stop| stopped_by(stop, config))?;
+        let mut poll = Poll::new(&stop)?;
         normalise_within(
             &ontology,
             options(lazy_definitions),
             &mut poll,
             &mut scratch,
         )
-        .map_err(|stop| stopped_by(stop, config))
     };
     if !config.lazy_definitions || config.keep_model {
         return match normalise(false) {
             Ok(plain) => consistency_of(&ontology, &plain, config),
-            Err(stopped) => stopped,
+            Err(stop) => stopped_by(stop, config),
         };
     }
     let unfolded = match normalise(true) {
         Ok(unfolded) => unfolded,
-        Err(stopped) => return stopped,
+        Err(stop) => return stopped_by(stop, config),
     };
     if unfolded.unfolded == 0 || !config.portfolio {
         return consistency_of(&ontology, &unfolded, config);
     }
     let plain = match normalise(false) {
         Ok(plain) => plain,
-        Err(stopped) => return stopped,
+        Err(stop) => return stopped_by(stop, config),
     };
     let workers = budget::workers(config, 2);
     if workers.width() < 2 {

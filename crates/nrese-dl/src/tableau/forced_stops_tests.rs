@@ -133,7 +133,7 @@ fn a_run_stopped_at_any_stage_gives_up_and_releases_its_charge() {
 
     // Solving: everything fits; the search stops at its node bound.
     let limit = usize::MAX >> 2;
-    let (answer, peak, after) = run(&o, limit, |c| c.max_nodes = Some(2));
+    let (answer, peak, after) = run(&o, limit, |c| c.max_nodes = Some(60));
     assert_stopped("solving", &answer, limit, peak, after);
     assert!(
         peak >= s.clauses + s.program + super::engine::AHEAD,

@@ -102,8 +102,11 @@ fn dag(shape: Shape, depth: u64) -> Ontology {
     o
 }
 
+/// A walk of an ontology under a poll.
+type Walk = fn(&Ontology, &mut Poll<'_>) -> Result<(), Stop>;
+
 /// The units a walk of `o` counts, and its answer's being there.
-fn units(o: &Ontology, walk: fn(&Ontology, &mut Poll<'_>) -> Result<(), Stop>) -> u64 {
+fn units(o: &Ontology, walk: Walk) -> u64 {
     let mut poll = Poll::unstopped();
     walk(o, &mut poll).expect("nothing stops it");
     poll.units()
@@ -125,7 +128,7 @@ fn normalised(o: &Ontology, poll: &mut Poll<'_>) -> Result<(), Stop> {
 /// the depth, at most twice the units (and a constant), where the paths square.
 #[test]
 fn every_walk_counts_units_linear_in_a_shared_dag() {
-    let walks: [(&str, fn(&Ontology, &mut Poll<'_>) -> Result<(), Stop>); 3] = [
+    let walks: [(&str, Walk); 3] = [
         ("profile", profiles),
         ("signature", signature),
         ("normalise", normalised),
@@ -172,10 +175,7 @@ fn a_wide_enumeration_in_negative_position_counts_each_member() {
 fn a_stop_ends_each_walk_with_the_stop_at_its_next_poll() {
     let o = dag(Shape::Some, 2_000);
     for (name, walk) in [
-        (
-            "profile",
-            profiles as fn(&Ontology, &mut Poll<'_>) -> Result<(), Stop>,
-        ),
+        ("profile", profiles as Walk),
         ("signature", signature),
         ("normalise", normalised),
     ] {
@@ -206,13 +206,7 @@ fn the_longest_gap_between_polls_is_short_against_a_second() {
     let members = class(&mut o, ClassExpr::OneOf((10_000..210_000).collect()));
     let not = class(&mut o, ClassExpr::Not(members));
     axiom(&mut o, Axiom::SubClassOf(c, not));
-    for (name, walk) in [
-        (
-            "profile",
-            profiles as fn(&Ontology, &mut Poll<'_>) -> Result<(), Stop>,
-        ),
-        ("normalise", normalised),
-    ] {
+    for (name, walk) in [("profile", profiles as Walk), ("normalise", normalised)] {
         let last = Cell::new(Instant::now());
         let longest = Cell::new(Duration::ZERO);
         let stop = || {
