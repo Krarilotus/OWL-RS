@@ -7,7 +7,8 @@ duplicate datatype definitions	Undecided	GlobalRestriction	:T1 a rdfs:Datatype ;
 alias outside the range language	Undecided	OmittedNegative	:T a rdfs:Datatype ; owl:equivalentClass xsd:int . :p a owl:DatatypeProperty ; rdfs:range :T .
 canonical bottom assertion beside transitivity	Inconsistent	-	:p a owl:ObjectProperty, owl:TransitiveProperty . :a a owl:NamedIndividual . :a a owl:Nothing .
 transitivity with no contradiction	Undecided	OmittedPositive	:p a owl:ObjectProperty, owl:TransitiveProperty . :a a owl:NamedIndividual .
-anonymous individual in bottom	Inconsistent	-	[] a owl:Nothing .
+anonymous individual in bottom	Inconsistent	OmittedNegative	[] a owl:Nothing .
+anonymous individual in a class forced into bottom	Inconsistent	OmittedNegative	:A a owl:Class ; rdfs:subClassOf owl:Nothing . [] a :A .
 anonymous individual in an unsatisfiable class	Inconsistent	-	 :Unsatisfiable a owl:Class ; owl:equivalentClass :c1 . :c a owl:Class ; rdfs:subClassOf [ a owl:Class ; owl:complementOf :d ] . :d a owl:Class . :f a owl:Class ; rdfs:subClassOf :d . :c1 a owl:Class ; rdfs:subClassOf :d1, [ a owl:Class ; owl:complementOf :d1 ] . :d1 a owl:Class . :e3 a owl:Class ; rdfs:subClassOf :c . :r a owl:ObjectProperty . [] a :Unsatisfiable .
 anonymous shared member of disjoint classes	Inconsistent	-	:A a owl:Class ; owl:disjointWith :B . :B a owl:Class . _:a a :A, :B .
 anonymous member of just one class	Undecided	OmittedPositive	:A a owl:Class ; owl:disjointWith :B . :B a owl:Class . _:a a :A .

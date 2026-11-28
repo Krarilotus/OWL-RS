@@ -133,6 +133,7 @@ fn decide_with_evidence(
         premises,
         mut omissions,
         basis,
+        deferred_assertions,
     } = admission::read(&ontology, &name, stop, evidence)?;
     if let Some(term) = invalid {
         omissions.value_gap(term.raw(), Cause::InvalidLiteral);
@@ -144,7 +145,30 @@ fn decide_with_evidence(
         omissions.note(Cause::CustomRules);
     }
     let clauses = premises.iter().flat_map(|p| &p.clauses).collect::<Vec<_>>();
-    let supports = kernel::all_keys(&clauses, stop)?;
+    let compiled = kernel::Compiled::new(&clauses, stop)?;
+    let supports = compiled.keys(&clauses, stop)?;
+    if !deferred_assertions.is_empty() {
+        let background = compiled.clash(&compiled.t0);
+        for (class, axioms) in deferred_assertions {
+            check_stop(stop)?;
+            // Test the class by itself so an unrelated assertion or a schema
+            // clash does not supply the consequence.
+            let denials = compiled.clash(&compiled.cl([class]));
+            let cause = if denials
+                .keys()
+                .any(|denial| !background.contains_key(denial))
+            {
+                Cause::OmittedNegative
+            } else {
+                Cause::OmittedPositive
+            };
+            omissions.note(cause);
+            for axiom in axioms {
+                omissions.construct(&ontology, &ontology.axioms[axiom], cause);
+            }
+        }
+    }
+    drop(compiled);
     let certificate = if supports.is_empty() {
         None
     } else {

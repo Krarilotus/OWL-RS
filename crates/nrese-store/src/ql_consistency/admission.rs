@@ -19,6 +19,7 @@ pub(super) struct Reading {
     pub premises: Vec<Premise>,
     pub omissions: Omissions,
     pub basis: BTreeSet<StoreReading>,
+    pub deferred_assertions: BTreeMap<Concept, Vec<usize>>,
 }
 
 struct Reader<'a> {
@@ -53,6 +54,7 @@ pub(super) fn read(
             premises: Vec::new(),
             omissions: Omissions::default(),
             basis: BTreeSet::new(),
+            deferred_assertions: BTreeMap::new(),
         },
         data: Vec::new(),
     };
@@ -428,16 +430,26 @@ impl Reader<'_> {
     }
 
     fn axiom(&mut self, index: usize, axiom: &Axiom) {
-        let result = self.normalise(index, axiom);
-        if let Err(cause) = result {
-            self.mark(index, cause);
-            if matches!(cause, Cause::OmittedPositive | Cause::OmittedNegative) {
-                self.read_witness(index, axiom);
+        let Err(cause) = self.normalise(index, axiom) else {
+            return;
+        };
+        if matches!(cause, Cause::OmittedPositive | Cause::OmittedNegative) {
+            let asserted = self.read_witness(index, axiom);
+            if let Some(class) = asserted
+                && cause == Cause::OmittedPositive
+            {
+                self.reading
+                    .deferred_assertions
+                    .entry(class)
+                    .or_default()
+                    .push(index);
+                return;
             }
         }
+        self.mark(index, cause);
     }
 
-    fn read_witness(&mut self, index: usize, axiom: &Axiom) {
+    fn read_witness(&mut self, index: usize, axiom: &Axiom) -> Option<Concept> {
         let mut witness = Abstraction {
             reader: self,
             seen: BTreeSet::new(),
@@ -446,6 +458,7 @@ impl Reader<'_> {
         };
         use Axiom::*;
         use Clause as K;
+        let mut asserted = None;
         let result = match axiom {
             SubClassOf(left, right) => witness
                 .sub(*left)
@@ -473,6 +486,7 @@ impl Reader<'_> {
             ),
             ClassAssertion(expression, individual) => {
                 let class = witness.named(*expression);
+                asserted = Some(class.clone());
                 witness
                     .out
                     .push(K::ClassAssertion(class, self.individual(*individual)));
@@ -494,12 +508,13 @@ impl Reader<'_> {
                 });
                 Ok(())
             }
-            _ => return,
+            _ => return None,
         };
         if result.is_ok() {
             let Abstraction { used, out, .. } = witness;
             self.keep(index, &used, out);
         }
+        asserted
     }
 
     fn normalise(&mut self, index: usize, axiom: &Axiom) -> Result<(), Cause> {
@@ -607,15 +622,9 @@ impl Reader<'_> {
                 self.definition(*term, &mut used)?;
             }
             ClassAssertion(expression, individual) => {
-                if self.ontology.anonymous.contains(individual) {
-                    return Err(if self.class(*expression).is_some() {
-                        Cause::OmittedPositive
-                    } else {
-                        self.classify(*expression)
-                    });
-                }
                 let class = self
                     .class(*expression)
+                    .filter(|_| !self.ontology.anonymous.contains(individual))
                     .ok_or_else(|| self.classify(*expression))?;
                 clauses.push(K::ClassAssertion(class, self.individual(*individual)));
             }
