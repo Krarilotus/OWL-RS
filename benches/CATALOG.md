@@ -241,9 +241,14 @@ and no new findings. Full SHACL validation checks the fixture before and after t
 
 | Case | Purpose | Generated asserted data, excluding shapes | Memory | Time per tree |
 |---|---|---|---|---|
-| No equality class | Establish the cost floor of each write without an equality class | 200,000 statements | Pending measurement | Pending measurement |
-| 50,000 identities | Compare unrelated writes and writes into a class below the affected-focus bound | 249,999 statements | Pending measurement | Pending first run |
-| 150,000 identities | Measure writes into a class above the affected-focus bound | 349,999 statements | Pending measurement | Pending measurement |
+| No equality class | Establish the cost floor of each write without an equality class | 200,000 statements | 92–157 MiB peak RSS | setup 0.1 s; a write 2.2–2.6 ms, the gate 2.0–2.2 ms |
+| 50,000 identities | Compare unrelated writes and writes into a class below the affected-focus bound | 249,999 statements | 112–183 MiB peak RSS | setup 0.2 s; an unrelated write 10.7–13.3 ms, the gate 6.4–8.8 ms; one name insert at the reference subject took about 11 min (the gate 24 ms) |
+| 150,000 identities | Measure writes into a class above the affected-focus bound | 349,999 statements | 167–229 MiB peak RSS | setup 0.2–0.5 s; an unrelated write 19.4–22.3 ms, the gate 6.2–7.9 ms |
+
+Measured on a Linux measure host (Sat 28 Nov 2026), in memory and on disk. Each build takes
+141–164 s, and a run of every case's unrelated writes on two trees, three processes per case,
+fits in about 10 min. Because the name insert takes minutes, the `controls` and `disk` cases
+time unrelated writes only; `disk` runs them on an on-disk store with the union default graph.
 
 ### 3.8 GeoSPARQL
 
