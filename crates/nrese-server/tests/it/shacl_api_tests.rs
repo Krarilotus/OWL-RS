@@ -6,7 +6,7 @@ use axum::http::{Method, Request, StatusCode};
 use axum::response::Response;
 use nrese_reasoner::{ReasonerConfig, ReasoningMode};
 use nrese_server::policy::PolicyConfig;
-use nrese_store::{GateSeverity, ShaclGate, StoreConfig};
+use nrese_store::{GateSeverity, ShaclGate, StoreConfig, UndecidedPolicy};
 use tower::util::ServiceExt;
 
 use crate::access_control_tests::{policy_of, token};
@@ -52,6 +52,264 @@ write = ["http://example.com/open"]"#
         policy_of(&policy)?,
         ReasonerConfig::for_mode(ReasoningMode::Disabled),
     )
+}
+
+/// The SHACL gate identifies unchecked writes to a shapes reader. A writer who
+/// cannot read shapes gets the same success header whether a check ran or not.
+#[tokio::test]
+async fn shacl_receipt_header_depends_on_mode_and_shapes_access() -> TestResult {
+    let admin = format!("Bearer {}", token(&["nrese.admin"]));
+    let writer = format!("Bearer {}", token(&["writer"]));
+    for (gate, visible, hidden) in [
+        (ShaclGate::Off, None, None),
+        (
+            ShaclGate::Report,
+            Some("unchecked; cause=no-shapes"),
+            Some("not-shown"),
+        ),
+        (
+            ShaclGate::Enforce(GateSeverity::Violation),
+            Some("unchecked; cause=no-shapes"),
+            Some("not-shown"),
+        ),
+    ] {
+        let app = receipt_app(gate, UndecidedPolicy::Mark)?;
+        for (auth, subject, expected) in [(&admin, "a", visible), (&writer, "b", hidden)] {
+            let response =
+                receipt_update(&app, auth, &format!("<urn:{subject}> <urn:p> <urn:o>")).await?;
+            assert!(
+                response.status().is_success(),
+                "{}",
+                body_text(response).await?
+            );
+            assert_eq!(
+                response
+                    .headers()
+                    .get("nrese-shacl")
+                    .and_then(|v| v.to_str().ok()),
+                expected
+            );
+        }
+        let response = send(
+            &app,
+            Method::PUT,
+            "/api/v1/repositories/nrese/shapes",
+            &[("content-type", "text/turtle"), ("authorization", &admin)],
+            format!("{PREFIXES}{NAMED_SHAPE}"),
+        )
+        .await?;
+        assert!(
+            response.status().is_success(),
+            "{}",
+            body_text(response).await?
+        );
+        let response = receipt_update(&app, &writer, "<urn:c> <urn:p> <urn:o>").await?;
+        assert!(
+            response.status().is_success(),
+            "{}",
+            body_text(response).await?
+        );
+        assert_eq!(
+            response
+                .headers()
+                .get("nrese-shacl")
+                .and_then(|v| v.to_str().ok()),
+            hidden
+        );
+    }
+    Ok(())
+}
+
+fn receipt_app(
+    gate: ShaclGate,
+    policy: UndecidedPolicy,
+) -> Result<axum::Router, Box<dyn std::error::Error>> {
+    test_app_with_store_config(
+        StoreConfig {
+            shacl_gate: gate,
+            gates_undecided: policy,
+            ..StoreConfig::in_memory()
+        },
+        policy_of(
+            "default = \"deny\"\n[[role]]\nname = \"writer\"\nread = [\"http://example.com/open\"]\nwrite = [\"http://example.com/open\"]",
+        )?,
+        ReasonerConfig::for_mode(ReasoningMode::Disabled),
+    )
+}
+
+async fn receipt_update(
+    app: &axum::Router,
+    auth: &str,
+    triples: &str,
+) -> Result<Response, Box<dyn std::error::Error>> {
+    send(
+        app,
+        Method::POST,
+        "/dataset/update",
+        &[
+            ("content-type", "application/sparql-update"),
+            ("authorization", auth),
+            ("x-request-id", "same-request"),
+        ],
+        format!("PREFIX ex: <http://example.com/> INSERT DATA {{ GRAPH ex:open {{ {triples} }} }}"),
+    )
+    .await
+}
+
+/// The same write whose refusal depends on unreadable shapes or data gets the
+/// same problem response as an undecided refusal with an unreadable shapes graph.
+#[tokio::test]
+async fn shacl_receipt_refusals_have_one_response_for_unreadable_causes() -> TestResult {
+    let admin = format!("Bearer {}", token(&["nrese.admin"]));
+    let writer = format!("Bearer {}", token(&["writer"]));
+    let gate = ShaclGate::Enforce(GateSeverity::Violation);
+    let mut replies = Vec::new();
+    for state in ["findings", "unusable", "absent"] {
+        let app = receipt_app(
+            gate,
+            if state == "absent" {
+                UndecidedPolicy::Refuse
+            } else {
+                UndecidedPolicy::Mark
+            },
+        )?;
+        if state != "absent" {
+            let (graph, shapes) = if state == "unusable" {
+                (
+                    SHAPES_GRAPH,
+                    "ex:S a sh:PropertyShape ; sh:targetNode ex:a ; sh:path \"bad\" .",
+                )
+            } else {
+                ("http://example.com/hidden", "ex:a a ex:Target .")
+            };
+            let response = send(
+                &app,
+                Method::POST,
+                &format!("/api/v1/repositories/nrese/import?graph={}", encode(graph)),
+                &[("content-type", "text/turtle"), ("authorization", &admin)],
+                format!("{PREFIXES}{shapes}"),
+            )
+            .await?;
+            assert!(
+                response.status().is_success(),
+                "{}",
+                body_text(response).await?
+            );
+        }
+        if state == "findings" {
+            let response = send(&app, Method::PUT, "/api/v1/repositories/nrese/shapes",
+                &[("content-type", "text/turtle"), ("authorization", &admin)],
+                format!("{PREFIXES}ex:S a sh:PropertyShape ; sh:targetClass ex:Target ; sh:path ex:p ; sh:maxCount 0 ."),
+            ).await?;
+            assert!(
+                response.status().is_success(),
+                "{}",
+                body_text(response).await?
+            );
+        }
+        let response = receipt_update(&app, &writer, "ex:a ex:p ex:o").await?;
+        let status = response.status();
+        let headers = response.headers().clone();
+        let body = body_text(response).await?;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{state}: {body}");
+        let problem: serde_json::Value = serde_json::from_str(&body)?;
+        assert_eq!(problem["type"], "https://nrese.dev/problems/commit-reject");
+        assert!(problem.get("shacl").is_none(), "{problem}");
+        replies.push((headers, problem));
+    }
+    assert_eq!(replies[0], replies[1]);
+    assert_eq!(replies[0], replies[2]);
+    Ok(())
+}
+
+/// A server configured to refuse unchecked writes refuses both import routes before
+/// attempting to read their input, even when the upload asks to run as a job.
+#[tokio::test]
+async fn shacl_receipt_import_refusal_precedes_rdf_and_job_creation() -> TestResult {
+    let app = receipt_app(
+        ShaclGate::Enforce(GateSeverity::Violation),
+        UndecidedPolicy::Refuse,
+    )?;
+    let admin = format!("Bearer {}", token(&["nrese.admin"]));
+    let import = "/api/v1/repositories/nrese/import";
+    for (uri, media, body) in [
+        (import.to_owned(), "text/turtle", "this is not RDF"),
+        (
+            format!("{import}?async=true"),
+            "text/turtle",
+            "this is not RDF",
+        ),
+        (
+            format!("{import}/files"),
+            "application/json",
+            r#"{"files":["absent.nt"]}"#,
+        ),
+    ] {
+        let response = send(
+            &app,
+            Method::POST,
+            &uri,
+            &[("content-type", media), ("authorization", &admin)],
+            body,
+        )
+        .await?;
+        let status = response.status();
+        let problem: serde_json::Value = serde_json::from_str(&body_text(response).await?)?;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{uri}: {problem}");
+        assert!(
+            problem["detail"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("gates.undecided = mark"),
+            "{uri}: {problem}"
+        );
+    }
+    Ok(())
+}
+
+/// The synchronous import answers with the load's own revision, and either a
+/// separate settling publication or no effect. An identical append publishes nothing.
+#[tokio::test]
+async fn shacl_receipt_import_reports_the_load_and_settle_separately() -> TestResult {
+    let app = receipt_app(
+        ShaclGate::Enforce(GateSeverity::Violation),
+        UndecidedPolicy::Mark,
+    )?;
+    let admin = format!("Bearer {}", token(&["nrese.admin"]));
+    let mut loaded_revision = None;
+    for first in [true, false] {
+        let response = send(
+            &app,
+            Method::POST,
+            "/api/v1/repositories/nrese/import",
+            &[("content-type", "text/turtle"), ("authorization", &admin)],
+            "<urn:s> <urn:p> <urn:o> .",
+        )
+        .await?;
+        let status = response.status();
+        let report: serde_json::Value = serde_json::from_str(&body_text(response).await?)?;
+        assert_eq!(status, StatusCode::OK, "{report}");
+        assert_eq!(
+            report["settle_effect"]["kind"], "nothing_published",
+            "{report}"
+        );
+        if first {
+            loaded_revision = report["revision"].as_u64();
+            assert_eq!(report["load_effect"]["kind"], "published", "{report}");
+            assert_eq!(report["load_effect"]["revision"].as_u64(), loaded_revision);
+            assert_eq!(
+                report["load_effect"]["receipt"],
+                serde_json::json!({ "kind": "marked", "cause": "import" })
+            );
+        } else {
+            assert_eq!(report["revision"].as_u64(), loaded_revision);
+            assert_eq!(
+                report["load_effect"]["kind"], "nothing_published",
+                "{report}"
+            );
+        }
+    }
+    Ok(())
 }
 
 /// Spec (docs/ops/http-api.md, docs/design/shacl.md): an enforcing gate reports what the

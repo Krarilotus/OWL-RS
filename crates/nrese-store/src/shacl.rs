@@ -33,7 +33,7 @@ use crate::service::StoreService;
 
 #[cfg(test)]
 #[path = "shacl_gate_state_tests.rs"]
-mod gate_state_tests;
+pub(crate) mod gate_state_tests;
 
 /// Where a request's shapes stay while it runs (never committed): this graph, or the first
 /// of `…-1`, `…-2`, … that holds no statement ([`request_shapes_graph`]).
@@ -351,6 +351,8 @@ pub(crate) fn introduced(
             .collect()
     };
     let after = tx.pending_snapshot_for_validation();
+    #[cfg(test)]
+    crate::service::hooks::run(&crate::service::hooks::AFTER_SHACL_PENDING);
     let report = introduced_in(
         tx,
         tx.base(),

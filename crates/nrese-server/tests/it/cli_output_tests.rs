@@ -8,6 +8,28 @@ use std::process::{Command, ExitStatus, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
+/// An enforcing gate configured to refuse unchecked writes rejects an offline import
+/// before opening its RDF file and explains how to opt into unchecked publication.
+#[test]
+fn shacl_receipt_cli_refuses_an_unchecked_import_before_opening_rdf()
+-> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    let output = run(nrese(dir.path(), &dir.path().join("data"))
+        .env("NRESE_SHACL_GATE", "enforce")
+        .env("NRESE_GATES_UNDECIDED", "refuse")
+        .arg("load")
+        .arg(dir.path().join("absent.nt")))?;
+    assert!(!output.status.success());
+    for expected in [
+        "gates.undecided = mark",
+        "NRESE_GATES_UNDECIDED=mark",
+        "not validated",
+    ] {
+        assert!(output.stderr.contains(expected), "{}", output.stderr);
+    }
+    Ok(())
+}
+
 /// The longest one command on an empty store may take.
 const LIMIT: Duration = Duration::from_secs(120);
 

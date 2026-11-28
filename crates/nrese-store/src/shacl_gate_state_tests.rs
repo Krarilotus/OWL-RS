@@ -9,8 +9,9 @@ use nrese_reasoner::{ReasonerConfig, ReasonerService, ReasoningMode};
 use super::{SHAPES_DIAGNOSTIC_BYTES, ShaclGateState};
 use crate::service::hooks::AFTER_WRITE_PUBLICATION;
 use crate::{
-    BulkLoadRequest, DEFAULT_SHAPES_GRAPH, GraphTarget, LoadProgress, MutationCommand,
-    MutationPipeline, MutationTicket, Requester, SparqlUpdateRequest, StoreConfig, StoreService,
+    BulkLoadRequest, DEFAULT_SHAPES_GRAPH, GateSeverity, GraphTarget, LoadProgress,
+    MutationCommand, MutationPipeline, MutationTicket, Requester, ShaclGate, SparqlUpdateRequest,
+    StoreConfig, StoreService, UndecidedPolicy,
 };
 
 const SHAPE: &str = "<urn:shape> a <http://www.w3.org/ns/shacl#NodeShape> .";
@@ -57,6 +58,349 @@ fn replica_batch(store: &StoreService, primary: &StoreService, stop: &StopSource
     store
         .apply_replication_log(&batch.frames, &batch.expectation(after), stop)
         .unwrap();
+}
+
+// Until StoreService has a receipt reader, these tests observe an absent answer.
+trait ReceiptOnBase {
+    fn published_receipt(&self) -> &str {
+        "no receipt reader"
+    }
+}
+impl ReceiptOnBase for StoreService {}
+
+trait EffectOnBase {
+    fn write_effect(&self) -> &str {
+        "no effect"
+    }
+}
+impl EffectOnBase for crate::StoreError {}
+
+trait ApplyEffectsOnBase {
+    fn apply_with_effect(
+        &self,
+        request: SparqlUpdateRequest,
+    ) -> Result<(crate::MutationCommitReport, &str), crate::MutationError>;
+}
+impl ApplyEffectsOnBase for MutationPipeline {
+    fn apply_with_effect(
+        &self,
+        request: SparqlUpdateRequest,
+    ) -> Result<(crate::MutationCommitReport, &str), crate::MutationError> {
+        write(self, request).map(|report| (report, "no effect"))
+    }
+}
+
+const ENFORCE: ShaclGate = ShaclGate::Enforce(GateSeverity::Violation);
+
+fn with_gate(mut config: StoreConfig, gate: ShaclGate, policy: UndecidedPolicy) -> StoreConfig {
+    config.shacl_gate = gate;
+    config.gates_undecided = policy;
+    config
+}
+
+fn disabled() -> ReasonerService {
+    ReasonerService::new(ReasonerConfig::for_mode(ReasoningMode::Disabled))
+}
+
+fn write(
+    pipeline: &MutationPipeline,
+    request: SparqlUpdateRequest,
+) -> Result<crate::MutationCommitReport, crate::MutationError> {
+    pipeline.apply(
+        MutationCommand::Update(request),
+        &Requester::all(),
+        &MutationTicket::new(),
+    )
+}
+
+pub(crate) fn assert_receipt(store: &StoreService, expected: &str) {
+    assert_eq!(store.published_receipt(), expected);
+}
+
+/// An empty gate under mark admits the write and records why it was unchecked. Under
+/// refuse it declines the write without publishing. Report admits it under either policy.
+#[test]
+fn shacl_receipt_no_shapes_follows_mode_and_undecided_policy() {
+    for (gate, policy, expected) in [
+        (ENFORCE, UndecidedPolicy::Refuse, None),
+        (ENFORCE, UndecidedPolicy::Mark, Some("Marked(NoShapes)")),
+        (
+            ShaclGate::Report,
+            UndecidedPolicy::Refuse,
+            Some("Marked(NoShapes)"),
+        ),
+        (
+            ShaclGate::Report,
+            UndecidedPolicy::Mark,
+            Some("Marked(NoShapes)"),
+        ),
+        (ShaclGate::Off, UndecidedPolicy::Refuse, Some("Off")),
+    ] {
+        let store =
+            Arc::new(StoreService::new(with_gate(StoreConfig::in_memory(), gate, policy)).unwrap());
+        let pipeline = MutationPipeline::new(Arc::clone(&store), Arc::new(disabled()));
+        let before = store.current_revision();
+        let answer = write(&pipeline, data_insert());
+        if let Some(receipt) = expected {
+            assert!(answer.is_ok(), "{gate:?}, {policy:?}: {answer:?}");
+            assert_eq!(store.current_revision(), before + 1);
+            assert_receipt(&store, receipt);
+        } else {
+            assert!(
+                matches!(answer, Err(crate::MutationError::Rejected(_))),
+                "{answer:?}"
+            );
+            assert_eq!(store.current_revision(), before);
+        }
+    }
+}
+
+/// A new clean shapes set is checked and removing its last shape leaves no shapes.
+/// While a transaction edits the shapes, the installed receipt still describes the old view.
+#[test]
+fn shacl_receipt_changes_only_when_shapes_publish() {
+    let store = Arc::new(
+        StoreService::new(with_gate(
+            StoreConfig::in_memory(),
+            ENFORCE,
+            UndecidedPolicy::Mark,
+        ))
+        .unwrap(),
+    );
+    let pipeline = MutationPipeline::new(Arc::clone(&store), Arc::new(disabled()));
+    write(&pipeline, data_insert()).unwrap();
+    let before = store.current_revision();
+    crate::service::hooks::AFTER_SHACL_PENDING.set(Some(Box::new({
+        let store = store.clone();
+        move || {
+            assert_eq!(store.current_revision(), before);
+            assert_receipt(&store, "Marked(NoShapes)");
+        }
+    })));
+    write(&pipeline, shapes_insert()).unwrap();
+    assert_eq!(store.current_revision(), before + 1);
+    assert_receipt(&store, "Checked");
+    write(
+        &pipeline,
+        SparqlUpdateRequest::new(format!(
+            "DELETE DATA {{ GRAPH <{DEFAULT_SHAPES_GRAPH}> {{ {SHAPE} }} }}"
+        )),
+    )
+    .unwrap();
+    assert_receipt(&store, "Marked(NoShapes)");
+}
+
+/// In both enforcing dispositions, a rebuild and a clear each publish unchecked.
+#[test]
+fn shacl_receipt_rebuild_and_clear_are_marked_under_both_policies() {
+    let program = ReasonerConfig::for_mode(ReasoningMode::Rdfs)
+        .materialised_program()
+        .unwrap();
+    for policy in [UndecidedPolicy::Mark, UndecidedPolicy::Refuse] {
+        let store =
+            StoreService::new(with_gate(StoreConfig::in_memory(), ENFORCE, policy)).unwrap();
+        store.rematerialise(&program).unwrap();
+        assert_receipt(&store, "Marked(Rebuild)");
+        store.update_ungated(&data_insert()).unwrap();
+        store.clear_inferred().unwrap();
+        assert_receipt(&store, "Marked(Rebuild)");
+    }
+}
+
+/// A settings-only patch republishes the basis at the same revision with the same reading.
+#[test]
+fn shacl_receipt_title_patch_keeps_the_reading_at_the_same_revision() {
+    let store = StoreService::new(with_gate(
+        StoreConfig::in_memory(),
+        ENFORCE,
+        UndecidedPolicy::Mark,
+    ))
+    .unwrap();
+    let catalog = crate::catalog::Catalog::open(store.clone(), disabled()).unwrap();
+    store.update_ungated(&data_insert()).unwrap();
+    let before = store.current_revision();
+    catalog
+        .patch("nrese", |current| {
+            Ok(crate::catalog::RepositorySettings {
+                title: Some("New title".into()),
+                ..current.clone()
+            })
+        })
+        .unwrap();
+    assert_eq!(store.current_revision(), before);
+    assert_receipt(&store, "NotAWrite");
+}
+
+/// The full report after a shape edit can have an old finding that admits the edit,
+/// but cannot vouch for the new shapes, under either policy.
+#[test]
+fn shacl_receipt_shape_edit_with_an_existing_finding_is_marked() {
+    let dir = tempfile::tempdir().unwrap();
+    let shape = "<urn:bad> a <http://www.w3.org/ns/shacl#PropertyShape> ;
+        <http://www.w3.org/ns/shacl#targetNode> <urn:named> ;
+        <http://www.w3.org/ns/shacl#path> <urn:p> ;
+        <http://www.w3.org/ns/shacl#minCount> 1 .";
+    let request = shapes_load(dir.path(), shape, "", false);
+    let mut config = with_gate(
+        StoreConfig::on_disk(dir.path().join("store")),
+        ENFORCE,
+        UndecidedPolicy::Mark,
+    );
+    StoreService::new(config.clone())
+        .unwrap()
+        .bulk_load(&request)
+        .unwrap();
+    for policy in [UndecidedPolicy::Mark, UndecidedPolicy::Refuse] {
+        config.gates_undecided = policy;
+        let store = Arc::new(StoreService::new(config.clone()).unwrap());
+        let pipeline = MutationPipeline::new(store.clone(), Arc::new(disabled()));
+        let before = store.current_revision();
+        write(&pipeline, SparqlUpdateRequest::new(format!("INSERT DATA {{ GRAPH <{DEFAULT_SHAPES_GRAPH}> {{ <urn:{policy:?}> a <http://www.w3.org/ns/shacl#NodeShape> }} }}"))).unwrap();
+        assert_eq!(store.current_revision(), before + 1);
+        assert_receipt(&store, "Marked(ShapesChange)");
+    }
+}
+
+/// The store refuses import before opening the input, even outside HTTP and the CLI.
+#[test]
+fn shacl_receipt_store_refuses_import_before_reading_rdf() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = StoreService::new(with_gate(
+        StoreConfig::in_memory(),
+        ENFORCE,
+        UndecidedPolicy::Refuse,
+    ))
+    .unwrap();
+    let request = BulkLoadRequest {
+        files: vec![dir.path().join("absent.nt")],
+        replace: false,
+        graph: GraphTarget::DefaultGraph,
+        invalid: None,
+    };
+    let error = store
+        .bulk_load_with(&request, &LoadProgress::default())
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("gates.undecided = mark"),
+        "{error}"
+    );
+}
+
+/// A load installs its receipt with its data, and its duplicate leaves the previous
+/// publication installed. A restart recovers the data with no gate decision held.
+#[test]
+fn shacl_receipt_import_and_restart_describe_their_own_publications() {
+    let dir = tempfile::tempdir().unwrap();
+    let request = load_file(dir.path(), DATA, false);
+    let config = with_gate(
+        StoreConfig::on_disk(dir.path().join("store")),
+        ENFORCE,
+        UndecidedPolicy::Mark,
+    );
+    let store = StoreService::new(config.clone()).unwrap();
+    let before = store.current_revision();
+    let first = store.bulk_load(&request).unwrap();
+    assert!(first.published);
+    assert_eq!(first.revision, before + 1);
+    assert_receipt(&store, "Marked(Import)");
+    let duplicate = store.bulk_load(&request).unwrap();
+    assert!(!duplicate.published);
+    assert_eq!(duplicate.revision, first.revision);
+    drop(store);
+    let reopened = StoreService::new(config).unwrap();
+    assert_eq!(reopened.current_revision(), first.revision);
+    assert_receipt(&reopened, "Unknown");
+}
+
+/// Replay and the replica's invalidation give every installed basis a replica receipt.
+#[test]
+fn shacl_receipt_replica_covers_invalidation_and_each_record() {
+    let dir = tempfile::tempdir().unwrap();
+    let primary = StoreService::new(StoreConfig::on_disk(dir.path())).unwrap();
+    let mut config = with_gate(StoreConfig::in_memory(), ENFORCE, UndecidedPolicy::Mark);
+    config.replica = true;
+    let replica = StoreService::new(config).unwrap();
+    replica.invalidate_reasoning().unwrap();
+    assert_receipt(&replica, "Replica");
+    for request in [shapes_insert(), data_insert()] {
+        let before = replica.current_revision();
+        primary.update_ungated(&request).unwrap();
+        replica_batch(&replica, &primary, &StopSource::none());
+        assert_eq!(replica.current_revision(), before + 1);
+        assert_receipt(&replica, "Replica");
+    }
+}
+
+/// Ungated internal writes follow the store's configured mode, including when the gate is on.
+#[test]
+fn shacl_receipt_ungated_writes_follow_the_store_mode() {
+    for (gate, expected) in [(ShaclGate::Off, "Off"), (ENFORCE, "Marked(Ungated)")] {
+        let store = StoreService::new(with_gate(
+            StoreConfig::in_memory(),
+            gate,
+            UndecidedPolicy::Refuse,
+        ))
+        .unwrap();
+        let before = store.current_revision();
+        store.update_ungated(&data_insert()).unwrap();
+        assert_eq!(store.current_revision(), before + 1);
+        assert_receipt(&store, expected);
+    }
+}
+
+/// A duplicate update is acknowledged at the installed revision and publishes no effect.
+#[test]
+fn shacl_receipt_duplicate_commit_publishes_nothing() {
+    let store = Arc::new(
+        StoreService::new(with_gate(
+            StoreConfig::in_memory(),
+            ENFORCE,
+            UndecidedPolicy::Mark,
+        ))
+        .unwrap(),
+    );
+    let pipeline = MutationPipeline::new(store.clone(), Arc::new(disabled()));
+    write(&pipeline, data_insert()).unwrap();
+    let before = store.current_revision();
+    let (report, effect) = pipeline.apply_with_effect(data_insert()).unwrap();
+    assert!(
+        matches!(report, crate::MutationCommitReport::Applied { revision } if revision == before)
+    );
+    assert_eq!(store.current_revision(), before);
+    assert_eq!(effect, "NothingPublished");
+}
+
+/// A rebuild that installed its closure before its marker failed leaves a receipt
+/// in the installed basis and carries the same receipt and revision in the error.
+#[test]
+fn shacl_receipt_rebuild_keeps_its_effect_after_marker_failure() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = StoreService::new(with_gate(
+        StoreConfig::on_disk(dir.path().join("store")),
+        ENFORCE,
+        UndecidedPolicy::Mark,
+    ))
+    .unwrap();
+    let request = load_file(
+        dir.path(),
+        "<urn:a> a <urn:C> . <urn:C> <http://www.w3.org/2000/01/rdf-schema#subClassOf> <urn:D> .",
+        false,
+    );
+    let load = store.bulk_load(&request).unwrap();
+    let program = ReasonerConfig::for_mode(ReasoningMode::Rdfs)
+        .materialised_program()
+        .unwrap();
+    crate::metadata::tests::FAIL_DIR_SYNC.set(true);
+    let result = store.rematerialise(&program);
+    crate::metadata::tests::FAIL_DIR_SYNC.set(false);
+    let error = result.unwrap_err();
+    assert!(
+        matches!(error, crate::StoreError::InferencesNotRecorded(_)),
+        "{error}"
+    );
+    assert_eq!(store.current_revision(), load.revision + 1);
+    assert_eq!(error.write_effect(), "Published(Marked(Rebuild))");
+    assert_receipt(&store, "Marked(Rebuild)");
 }
 
 /// Spec (docs/ops/http-api.md): newly published shapes are either already counted

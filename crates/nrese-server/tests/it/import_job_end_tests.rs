@@ -88,6 +88,24 @@ async fn a_panic_after_the_load_returned_ends_the_job_at_its_published_revision(
     );
 }
 
+/// The job keeps the load's effect alongside the settling effect even if it fails
+/// after the load has installed and before settling starts.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn shacl_receipt_job_failure_preserves_both_effects() {
+    let (_, revision, job) = import_panicking_at(LoadPanic::AfterReturn, false).await;
+    assert_eq!(job["state"], "failed", "{job}");
+    assert_eq!(job["report"]["load_effect"]["kind"], "published", "{job}");
+    assert_eq!(job["report"]["load_effect"]["revision"], revision, "{job}");
+    assert_eq!(
+        job["report"]["load_effect"]["receipt"]["kind"], "off",
+        "{job}"
+    );
+    assert_eq!(
+        job["report"]["settle_effect"]["kind"], "nothing_published",
+        "{job}"
+    );
+}
+
 // Spec: as above; a panic after a load returned that changed nothing (its statement was
 // there already, so it published no revision) -> `failed`, saying it published no new
 // revision and needn't be sent again, with the store's unchanged revision in the report;

@@ -3794,6 +3794,7 @@ pub(crate) mod hooks {
         pub(crate) static AFTER_RULES_REGISTERED: Hook = const { RefCell::new(None) };
         /// A pending read has pinned its base and will rebuild declarations under that program.
         pub(crate) static AFTER_PENDING_BASE: Hook = const { RefCell::new(None) };
+        pub(crate) static AFTER_SHACL_PENDING: Hook = const { RefCell::new(None) };
     }
 
     pub(crate) fn run(hook: &'static LocalKey<Hook>) {
@@ -4380,6 +4381,37 @@ mod marker_tests {
     // The reasoning marker is written as the store's metadata: its directory sync, after the
     // rename, fails through metadata's fault (`metadata::tests::FAIL_DIR_SYNC`).
     use crate::metadata::tests::FAIL_DIR_SYNC as FAIL_MARKER_SYNC;
+
+    /// A recertification that changes the equality reading is an unchecked rebuild
+    /// even when it installs at the same revision.
+    #[test]
+    fn shacl_receipt_changing_the_reading_marks_a_same_revision_install() {
+        let store = StoreService::new(StoreConfig {
+            shacl_gate: crate::ShaclGate::Report,
+            ..StoreConfig::in_memory()
+        })
+        .unwrap();
+        store
+            .update_str_ungated(
+                "INSERT DATA { <urn:a> <http://www.w3.org/2002/07/owl#sameAs> <urn:a> }",
+            )
+            .unwrap();
+        let program =
+            nrese_reasoner::ReasonerConfig::for_mode(nrese_reasoner::ReasoningMode::Owl2Rl)
+                .materialised_program()
+                .unwrap();
+        store.rematerialise(&program).unwrap();
+        let before = store.current_revision();
+        let tx = store.engine().transaction();
+        assert!(tx.base().equality_classes().is_none());
+        store.recertify(&tx, store.supports.generation(), |state| {
+            state.compact_equality = true
+        });
+        drop(tx);
+        assert_eq!(store.current_revision(), before);
+        assert!(store.engine().snapshot().equality_classes().is_some());
+        crate::shacl::gate_state_tests::assert_receipt(&store, "Marked(Rebuild)");
+    }
 
     /// The marker alone cannot rule out an equality. The registered RDFS program
     /// can, once the store checks that its fingerprint matches the closure.
