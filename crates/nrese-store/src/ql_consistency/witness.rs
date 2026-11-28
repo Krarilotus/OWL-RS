@@ -123,12 +123,11 @@ impl Evidence for OwlValues {
         if let Some(value) = &fact.value {
             return Some(datatype::member(value, expected));
         }
-        if let Some(integer) = fact.decimal_integer {
-            if expected == Datatype::Integer
-                || (!integer && expected == Datatype::NonNegativeInteger)
-            {
-                return Some(integer);
-            }
+        if let Some(integer) = fact.decimal_integer
+            && (expected == Datatype::Integer
+                || (!integer && expected == Datatype::NonNegativeInteger))
+        {
+            return Some(integer);
         }
         let declared = fact.datatype?;
         let known = if declared.integer_bounds().is_some() {

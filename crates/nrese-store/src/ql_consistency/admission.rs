@@ -338,13 +338,12 @@ impl Reader<'_> {
                 {
                     return true;
                 }
-                DataSome(p, range) | DataMin(_, p, range) => {
+                DataSome(p, range) | DataMin(_, p, range)
                     if matches!(self.ontology.class(expression), DataMin(2.., ..))
                         || Some(*p) == self.ontology.builtin.bottom_data
-                        || self.data_range(*range, &mut BTreeSet::new()).is_err()
-                    {
-                        return true;
-                    }
+                        || self.data_range(*range, &mut BTreeSet::new()).is_err() =>
+                {
+                    return true;
                 }
                 _ => {}
             }
