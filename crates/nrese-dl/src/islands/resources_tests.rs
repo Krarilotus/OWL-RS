@@ -9,7 +9,8 @@ fn batches(n: usize) -> Islands {
     Islands {
         sizes: vec![1; n],
         split_edges: 0,
-        batches: vec![Ontology::default(); n],
+        batches: Held::charged(Scratch::default(), 0, || vec![Ontology::default(); n])
+            .expect("nothing to refuse"),
     }
 }
 

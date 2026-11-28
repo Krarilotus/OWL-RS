@@ -868,9 +868,11 @@ pub(crate) fn admit_and_prepare(
             }
             (o.axioms, o.sources) = (restored, p_sources);
             (o.anonymous, o.annotation_uses, o.annotation_axioms) = saved;
-            drop(js);
             Ok(axioms)
         })?;
+    // Released once the joint lists are freed: on an early return, `prepared` (declared
+    // after it) is dropped first.
+    drop(js);
     prepared.axioms = axioms;
     Ok(prepared)
 }

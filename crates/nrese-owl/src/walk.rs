@@ -51,6 +51,10 @@ pub(crate) fn holds<'a, Id: Copy + 'a, R: Copy>(
     }
 }
 
+/// An open conjunction or disjunction of [`holds_once`]: its key, whether it is a
+/// conjunction, its operands still to decide and their rule.
+type Open<'a, Id, R> = ((Id, R), bool, std::slice::Iter<'a, Id>, R);
+
 /// [`holds`], each expression decided once per rule: `memo` keeps what is decided, so an
 /// operand shared by many paths is visited once, and the walk is linear in the expressions
 /// and their operands. `step` returning `None` (the task stopped) ends the walk with `None`.
@@ -66,7 +70,7 @@ where
 {
     // The open conjunctions (`true`) and disjunctions, each with its own key and its
     // operands still to decide.
-    let mut open: Vec<((Id, R), bool, std::slice::Iter<'a, Id>, R)> = Vec::new();
+    let mut open: Vec<Open<'a, Id, R>> = Vec::new();
     let mut next = (root, rule);
     loop {
         let mut value = match memo.get(&next) {

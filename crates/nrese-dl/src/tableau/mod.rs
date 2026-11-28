@@ -26,6 +26,8 @@ mod data;
 pub(crate) mod depset;
 mod engine;
 mod expand;
+#[cfg(test)]
+mod forced_stops_tests;
 mod graph;
 mod hyper;
 mod keys;

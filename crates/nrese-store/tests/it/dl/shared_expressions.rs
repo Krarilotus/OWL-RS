@@ -104,3 +104,118 @@ fn storing_a_shared_class_expression_dag_stays_within_the_deadline() {
     assert!(committed.is_ok(), "{committed:?}");
     assert!(took <= 2 * TIMEOUT, "committed in {took:?}");
 }
+
+/// `:C rdfs:subClassOf _:b40`, where `_:bi` is `_:b(i-1) ∘ (_:b(i-1) ∘ :Ai)` for `∘` the
+/// union (`owl:unionOf`) or the intersection (`owl:intersectionOf`).
+fn set_dag(set: &str) -> String {
+    let mut class =
+        String::from(":C a owl:Class . :D a owl:Class . _:b0 a owl:Class ; owl:complementOf :D .");
+    for i in 1..=40 {
+        let prev = i - 1;
+        write!(
+            class,
+            " :A{i} a owl:Class .
+              _:b{i} a owl:Class ; {set} ( _:b{prev} _:c{i} ) .
+              _:c{i} a owl:Class ; {set} ( _:b{prev} :A{i} ) ."
+        )
+        .unwrap();
+    }
+    class.push_str(" :C rdfs:subClassOf _:b40 .");
+    class
+}
+
+/// `:dp`'s range and `:C ⊑ ∃:dp._:d40`, where `_:di` is `_:d(i-1) ∩ (_:d(i-1) ∩
+/// xsd:integer)` and `_:d0` is `xsd:integer`.
+fn range_dag() -> String {
+    let mut data = String::from(
+        ":dp a owl:DatatypeProperty . :C a owl:Class .
+         _:d0 a rdfs:Datatype ; owl:intersectionOf ( xsd:integer ) .",
+    );
+    for i in 1..=40 {
+        let prev = i - 1;
+        write!(
+            data,
+            " _:d{i} a rdfs:Datatype ; owl:intersectionOf ( _:d{prev} _:e{i} ) .
+              _:e{i} a rdfs:Datatype ; owl:intersectionOf ( _:d{prev} xsd:integer ) ."
+        )
+        .unwrap();
+    }
+    data.push_str(
+        " :dp rdfs:range _:d40 .
+          :C rdfs:subClassOf [ a owl:Restriction ; owl:onProperty :dp ; owl:someValuesFrom _:d40 ] .",
+    );
+    data
+}
+
+/// `:C ⊑ ¬{:i1, …, :i20000}`: an enumeration under a complement.
+fn wide_negative_enumeration() -> String {
+    let members: String = (1..=20_000).map(|i| format!(" :i{i}")).collect();
+    format!(
+        ":C a owl:Class .
+         :C rdfs:subClassOf [ a owl:Class ; owl:complementOf [ a owl:Class ; owl:oneOf ({members} ) ] ] ."
+    )
+}
+
+/// `data` with `:a a :C` stored under `owl2-dl`: accepted (each is satisfiable), within
+/// twice the `dl.timeout`.
+fn assert_stored_in_time(what: &str, data: String) {
+    let committed = within_watchdog(move || {
+        let dl = pipeline_with(one_second());
+        let data = format!(":a a :C . {data}");
+        timed(|| insert(&dl, &data).map_err(|e| format!("{e:?}")))
+    });
+    let Some((committed, took)) = committed else {
+        panic!("{what}: no commit within {WATCHDOG:?} under a one-second dl.timeout");
+    };
+    assert!(committed.is_ok(), "{what}: {committed:?}");
+    assert!(took <= 2 * TIMEOUT, "{what}: committed in {took:?}");
+}
+
+/// A union shared along every path is flattened once per expression.
+#[test]
+fn storing_a_shared_union_dag_stays_within_the_deadline() {
+    assert_stored_in_time("union", set_dag("owl:unionOf"));
+}
+
+/// An intersection shared along every path is split into conjuncts once per expression.
+#[test]
+fn storing_a_shared_intersection_dag_stays_within_the_deadline() {
+    assert_stored_in_time("intersection", set_dag("owl:intersectionOf"));
+}
+
+/// A data range shared along every path is decided once per range.
+#[test]
+fn storing_a_shared_data_range_dag_stays_within_the_deadline() {
+    assert_stored_in_time("data range", range_dag());
+}
+
+/// A complement of a wide enumeration is as much work as its members, and polled so.
+#[test]
+fn storing_a_wide_enumeration_in_negative_position_stays_within_the_deadline() {
+    assert_stored_in_time("enumeration", wide_negative_enumeration());
+}
+
+/// Admission of a conclusion holding the shared union answers within twice the
+/// `dl.timeout`, decided or unknown for its time limit.
+#[test]
+fn admitting_a_shared_union_dag_stays_within_the_deadline() {
+    let answer = within_watchdog(|| {
+        let dl = pipeline_with(one_second());
+        insert(&dl, ":A a owl:Class . :a a :A .").expect("premise");
+        let conclusion = turtle(&set_dag("owl:unionOf"));
+        timed(|| {
+            dl.store()
+                .entails_dl(&conclusion)
+                .expect("entails_dl")
+                .answer
+        })
+    });
+    let Some((answer, took)) = answer else {
+        panic!("no answer within {WATCHDOG:?} under a one-second dl.timeout");
+    };
+    assert!(took <= 2 * TIMEOUT, "answered in {took:?}: {answer:?}");
+    assert!(
+        !matches!(&answer, Entailed::Unknown(why) if !why.contains("time") && !why.contains("dl.timeout")),
+        "{answer:?}"
+    );
+}

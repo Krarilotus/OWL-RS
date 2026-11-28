@@ -1,0 +1,238 @@
+//! Walks over class expressions and data ranges shared along every path of a DAG: each
+//! level uses the one below twice, so depth `d` holds O(d) expressions but 2^d paths.
+//!
+//! Spec (the DL resource contract's linear walks): the profile, signature and
+//! normalisation walks visit each expression once per walk, so the work units they count
+//! grow with the DAG's expressions and edges, not with its paths; a wide operand list is
+//! as many units as it has elements; and the task's stop is polled every
+//! `nrese_exec::POLL_UNITS` units, a stop being its own result.
+
+use std::cell::Cell;
+use std::time::{Duration, Instant};
+
+use nrese_exec::{POLL_UNITS, Stop, Unmetered};
+use nrese_owl::{
+    Axiom, ClassExpr, DataRange, ExprId, ObjProp, Ontology, Options, Poll, RangeId,
+    normalise_within, profile,
+};
+
+const P: u64 = 1;
+const D: u64 = 2;
+const INTEGER: u64 = 3;
+const C: u64 = 4;
+
+fn class(o: &mut Ontology, e: ClassExpr) -> ExprId {
+    ExprId(o.classes.intern(e))
+}
+
+fn range(o: &mut Ontology, r: DataRange) -> RangeId {
+    RangeId(o.ranges.intern(r))
+}
+
+fn axiom(o: &mut Ontology, a: Axiom) {
+    o.axioms.push(a);
+    o.sources.push(Vec::new());
+}
+
+fn and(o: &mut Ontology, mut xs: Vec<ExprId>) -> ExprId {
+    xs.sort_unstable();
+    class(o, ClassExpr::And(xs))
+}
+
+fn or(o: &mut Ontology, mut xs: Vec<ExprId>) -> ExprId {
+    xs.sort_unstable();
+    class(o, ClassExpr::Or(xs))
+}
+
+/// The shapes, each `C ⊑ X_d` over a level `X_i` built from `X_(i-1)` twice.
+#[derive(Clone, Copy, Debug)]
+enum Shape {
+    /// `X_i = X_(i-1) ⊓ ∃p.X_(i-1)`.
+    Some,
+    /// `X_i = X_(i-1) ⊓ (X_(i-1) ⊓ A_i)`: conjunct splitting.
+    And,
+    /// `X_i = X_(i-1) ⊔ (X_(i-1) ⊔ A_i)`: flattening.
+    Or,
+    /// `C ⊑ ∃d.D_d` and `range(d) = D_d`, `D_i = D_(i-1) ∩ (D_(i-1) ∩ xsd:integer)`.
+    Range,
+}
+
+fn dag(shape: Shape, depth: u64) -> Ontology {
+    let mut o = Ontology::default();
+    let c = class(&mut o, ClassExpr::Class(C));
+    let top = match shape {
+        Shape::Range => {
+            let integer = range(&mut o, DataRange::Datatype(INTEGER));
+            let mut x = integer;
+            for _ in 1..=depth {
+                let mut inner = vec![x, integer];
+                inner.sort_unstable();
+                let inner = range(&mut o, DataRange::And(inner));
+                let mut outer = vec![x, inner];
+                outer.sort_unstable();
+                x = range(&mut o, DataRange::And(outer));
+            }
+            axiom(&mut o, Axiom::DataPropertyRange(D, x));
+            class(&mut o, ClassExpr::DataSome(D, x))
+        }
+        _ => {
+            let mut x = class(&mut o, ClassExpr::Class(1_000));
+            for i in 1..=depth {
+                let a = class(&mut o, ClassExpr::Class(1_000 + i));
+                x = match shape {
+                    Shape::Some => {
+                        let some = class(&mut o, ClassExpr::Some(ObjProp::Named(P), x));
+                        and(&mut o, vec![x, some])
+                    }
+                    Shape::And => {
+                        let inner = and(&mut o, vec![x, a]);
+                        and(&mut o, vec![x, inner])
+                    }
+                    Shape::Or => {
+                        let inner = or(&mut o, vec![x, a]);
+                        or(&mut o, vec![x, inner])
+                    }
+                    Shape::Range => unreachable!(),
+                };
+            }
+            x
+        }
+    };
+    axiom(&mut o, Axiom::SubClassOf(c, top));
+    o
+}
+
+/// The units a walk of `o` counts, and its answer's being there.
+fn units(o: &Ontology, walk: fn(&Ontology, &mut Poll<'_>) -> Result<(), Stop>) -> u64 {
+    let mut poll = Poll::unstopped();
+    walk(o, &mut poll).expect("nothing stops it");
+    poll.units()
+}
+
+fn profiles(o: &Ontology, poll: &mut Poll<'_>) -> Result<(), Stop> {
+    profile::of_ontology_within(o, poll).map(drop)
+}
+
+fn signature(o: &Ontology, poll: &mut Poll<'_>) -> Result<(), Stop> {
+    profile::signature_within(o, poll).map(drop)
+}
+
+fn normalised(o: &Ontology, poll: &mut Poll<'_>) -> Result<(), Stop> {
+    normalise_within(o, Options::default(), poll, &mut Unmetered).map(drop)
+}
+
+/// Each walk's units at depths 10, 20 and 40 of each shape grow at most linearly: twice
+/// the depth, at most twice the units (and a constant), where the paths square.
+#[test]
+fn every_walk_counts_units_linear_in_a_shared_dag() {
+    let walks: [(&str, fn(&Ontology, &mut Poll<'_>) -> Result<(), Stop>); 3] = [
+        ("profile", profiles),
+        ("signature", signature),
+        ("normalise", normalised),
+    ];
+    for shape in [Shape::Some, Shape::And, Shape::Or, Shape::Range] {
+        for (name, walk) in walks {
+            let counts: Vec<u64> = [10, 20, 40]
+                .into_iter()
+                .map(|depth| units(&dag(shape, depth), walk))
+                .collect();
+            println!("units {shape:?} {name} at depths 10, 20, 40: {counts:?}");
+            for pair in counts.windows(2) {
+                assert!(
+                    pair[1] <= 2 * pair[0] + 64,
+                    "{shape:?} {name}: {counts:?} grows faster than the DAG"
+                );
+            }
+        }
+    }
+}
+
+/// A wide enumeration under a complement, `C ⊑ ¬{a_1, …, a_n}`, is `n` units and more of
+/// the normalisation's work (each member its own literal), not one: the poll sees it.
+#[test]
+fn a_wide_enumeration_in_negative_position_counts_each_member() {
+    const MEMBERS: u64 = 100_000;
+    let mut o = Ontology::default();
+    let c = class(&mut o, ClassExpr::Class(C));
+    let members = class(
+        &mut o,
+        ClassExpr::OneOf((10_000..10_000 + MEMBERS).collect()),
+    );
+    let not = class(&mut o, ClassExpr::Not(members));
+    axiom(&mut o, Axiom::SubClassOf(c, not));
+    let counted = units(&o, normalised);
+    println!("units of a {MEMBERS}-member enumeration's complement: {counted}");
+    assert!(counted >= 2 * MEMBERS, "{counted} units");
+    assert!(counted <= 64 * MEMBERS, "{counted} units");
+}
+
+/// A stop is seen at the first poll after it holds, within `POLL_UNITS` units and the
+/// longest single step's, and the walk answers the stop, never a partial result.
+#[test]
+fn a_stop_ends_each_walk_with_the_stop_at_its_next_poll() {
+    let o = dag(Shape::Some, 2_000);
+    for (name, walk) in [
+        (
+            "profile",
+            profiles as fn(&Ontology, &mut Poll<'_>) -> Result<(), Stop>,
+        ),
+        ("signature", signature),
+        ("normalise", normalised),
+    ] {
+        // Held from the first poll after the walk begins.
+        let polls = Cell::new(0u32);
+        let stop = || {
+            polls.set(polls.get() + 1);
+            polls.get() > 1
+        };
+        let mut poll = Poll::new(&stop).expect("not stopped yet");
+        let answer = walk(&o, &mut poll);
+        println!("{name}: stopped after {} units", poll.units());
+        assert_eq!(answer, Err(Stop::Cancelled), "{name}");
+        assert!(
+            poll.units() <= 2 * u64::from(POLL_UNITS),
+            "{name}: {} units past the stop",
+            poll.units()
+        );
+    }
+}
+
+/// The longest time between two polls of a large normalisation and profile walk, measured,
+/// is short against a one-second `dl.timeout`.
+#[test]
+fn the_longest_gap_between_polls_is_short_against_a_second() {
+    let mut o = dag(Shape::Or, 3_000);
+    let c = class(&mut o, ClassExpr::Class(C));
+    let members = class(&mut o, ClassExpr::OneOf((10_000..210_000).collect()));
+    let not = class(&mut o, ClassExpr::Not(members));
+    axiom(&mut o, Axiom::SubClassOf(c, not));
+    for (name, walk) in [
+        (
+            "profile",
+            profiles as fn(&Ontology, &mut Poll<'_>) -> Result<(), Stop>,
+        ),
+        ("normalise", normalised),
+    ] {
+        let last = Cell::new(Instant::now());
+        let longest = Cell::new(Duration::ZERO);
+        let stop = || {
+            let now = Instant::now();
+            longest.set(longest.get().max(now - last.get()));
+            last.set(now);
+            false
+        };
+        let mut poll = Poll::new(&stop).expect("never stops");
+        walk(&o, &mut poll).expect("never stops");
+        longest.set(longest.get().max(last.get().elapsed()));
+        println!(
+            "gap {name}: longest {:?} over {} units",
+            longest.get(),
+            poll.units()
+        );
+        assert!(
+            longest.get() < Duration::from_millis(100),
+            "{name}: {:?}",
+            longest.get()
+        );
+    }
+}

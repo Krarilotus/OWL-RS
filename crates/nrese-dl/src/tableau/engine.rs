@@ -181,7 +181,7 @@ pub struct Engine<'a> {
 
 /// How far ahead of what a run holds its memory is charged at each check, at least: what
 /// it may allocate before the next check is charged before it is made.
-const AHEAD: usize = 1 << 20;
+pub(super) const AHEAD: usize = 64 << 10;
 
 impl<'a> Engine<'a> {
     pub fn new(p: &'a Program, config: &Config) -> Self {
