@@ -218,10 +218,59 @@ fn in_expr(ontology: &Ontology, id: ExprId, wanted: &dyn Fn(Term) -> bool) -> bo
 
 #[cfg(test)]
 mod tests {
-    use super::{Mentions, TOP_OBJECT};
+    use std::cell::Cell;
+    use std::hint::black_box;
+    use std::time::Instant;
+
+    use super::{Mentions, TOP_OBJECT, mentions};
     use crate::mapping::Ontology;
     use crate::model::{Axiom, ClassExpr, ExprId, ObjProp};
     use crate::poll::Poll;
+
+    fn shared_tail(n: u32) -> (Ontology, Axiom) {
+        let mut o = Ontology::default();
+        let mut tail = ExprId(o.classes.intern(ClassExpr::Thing));
+        for _ in 0..n {
+            tail = ExprId(o.classes.intern(ClassExpr::Some(ObjProp::Named(0), tail)));
+        }
+        let roots = (1..=n)
+            .map(|r| {
+                ExprId(
+                    o.classes
+                        .intern(ClassExpr::Some(ObjProp::Named(r.into()), tail)),
+                )
+            })
+            .collect();
+        (o, Axiom::EquivalentClasses(roots))
+    }
+
+    /// A property absent from a shared expression DAG is tested for once per expression.
+    #[test]
+    fn an_axioms_roots_share_the_mention_walk() {
+        let n = 32;
+        let (o, axiom) = shared_tail(n);
+        let visits = Cell::new(0);
+        assert!(!mentions(&o, &axiom, &|_| {
+            visits.set(visits.get() + 1);
+            false
+        }));
+        assert_eq!(visits.get(), 2 * n);
+    }
+
+    #[test]
+    #[ignore = "timed growth cell"]
+    fn shared_mention_tail() {
+        for n in [2048, 4096, 8192] {
+            let (o, axiom) = shared_tail(n);
+            for _ in 0..5 {
+                let start = Instant::now();
+                let answer = black_box(mentions(&o, &axiom, &|r| r == u64::MAX));
+                let elapsed = start.elapsed().as_nanos();
+                assert!(!answer);
+                println!("growth shared_mention_tail {n} {elapsed} {answer}");
+            }
+        }
+    }
 
     /// A library caller's interner may hold an expression before the operand it names: the
     /// masks follow the operands, not the ids.
