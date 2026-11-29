@@ -112,14 +112,19 @@ pub(crate) struct ClashCertificate {
 type CertificateEvidence = (BTreeSet<Statement>, BTreeSet<ValueRead>);
 
 impl ClashCertificate {
-    fn new(supports: KeySupports, state: maintenance::State, at: Snapshot) -> Self {
+    fn new(supports: KeySupports, state: maintenance::State, at: &Snapshot) -> StoreResult<Self> {
         assert!(!supports.is_empty(), "a clash certificate requires a proof");
-        Self {
+        // An unpublished view shares the asserted runs without retaining the
+        // certificate already attached to the source version.
+        let at = at
+            .stored()
+            .with_inferred_added_within(&[], state.kept_budget())?;
+        Ok(Self {
             keys: supports.keys().cloned().collect(),
             supports,
             state,
             at: Arc::new(at),
-        }
+        })
     }
 
     fn evidence(&self) -> CertificateEvidence {

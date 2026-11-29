@@ -564,7 +564,8 @@ impl State {
             supports.clone()
         };
         let certificate = (!proof_keys.is_empty())
-            .then(|| ClashCertificate::new(proof_keys, state.clone(), at.clone()));
+            .then(|| ClashCertificate::new(proof_keys, state.clone(), at))
+            .transpose()?;
         Ok((state, supports, certificate))
     }
 
@@ -945,11 +946,13 @@ impl State {
                 next.sources.put(key, None);
             }
         }
-        let certificate = (!proof_keys.is_empty()).then(|| {
-            next.model = None;
-            next.decline = None;
-            ClashCertificate::new(proof_keys, next.clone(), at)
-        });
+        let certificate = (!proof_keys.is_empty())
+            .then(|| {
+                next.model = None;
+                next.decline = None;
+                ClashCertificate::new(proof_keys, next.clone(), &at)
+            })
+            .transpose()?;
         let mut read_full = false;
         let assessment = next.assessment(
             keys,
