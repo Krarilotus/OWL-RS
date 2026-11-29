@@ -19,6 +19,15 @@ use nrese_rdf::{NamedNodeRef, Term, vocab};
 use crate::GraphAccess;
 
 pub use nrese_owl::ql::{Closure, Limits};
+
+/// One kind and form of construct in the whole-store QL rewriting.
+pub struct ConstructGroup {
+    pub kind: &'static str,
+    pub text: &'static str,
+    pub terms: Vec<String>,
+    pub count: usize,
+    pub decided_by: &'static str,
+}
 pub use print::{PrintForm, Printed, print};
 
 mod print;
@@ -501,6 +510,46 @@ impl QlRewriting {
             Admission::Shared(state) => self.shared_tbox(&state, access),
             Admission::Own(own) => self.own_tbox(&own, access),
         }
+    }
+
+    /// The constructs of the whole-store TBox, grouped independently of query reach.
+    pub fn constructs(&self, snapshot: &Snapshot) -> Vec<ConstructGroup> {
+        let tbox = self.tbox(snapshot, None);
+        let mut groups = std::collections::BTreeMap::new();
+        for hazard in tbox.constructs() {
+            let kind = hazard.kind();
+            let text = hazard.construct();
+            let group = groups
+                .entry((kind, text))
+                .or_insert_with(|| ConstructGroup {
+                    kind,
+                    text,
+                    terms: Vec::new(),
+                    count: 0,
+                    decided_by: hazard.decided_by(),
+                });
+            group.count += 1;
+            if hazard.decided_by() != "owl2-dl" {
+                group.decided_by = hazard.decided_by();
+            }
+            if let Some(term) = hazard
+                .term()
+                .and_then(|id| snapshot.decode(TermId::from_raw(id)))
+            {
+                group.terms.push(match term {
+                    Term::NamedNode(iri) => iri.into_string(),
+                    term => term.to_string(),
+                });
+            }
+        }
+        groups
+            .into_values()
+            .map(|mut group| {
+                group.terms.sort_unstable();
+                group.terms.dedup();
+                group
+            })
+            .collect()
     }
 
     /// [`Self::tbox`] of the published snapshot `state` gives, kept in the store's entries.

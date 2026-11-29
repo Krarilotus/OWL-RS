@@ -11,8 +11,8 @@ use serde::Serialize;
 use thiserror::Error;
 
 use crate::reject_view::RejectExplanationView;
-use nrese_store::service::UndecidedReason;
-use nrese_store::{MutationReject, RejectKind, ShaclRefusal, UndecidedCause};
+use nrese_store::service::{ConsistencyReport, UndecidedReason};
+use nrese_store::{MutationReject, RejectKind, ShaclRefusal};
 
 #[derive(Clone, Debug, Error)]
 pub enum ApiError {
@@ -27,6 +27,8 @@ pub enum ApiError {
         detail: String,
         reject: Box<Option<RejectExplanationView>>,
         shacl: Option<Arc<ShaclRefusal>>,
+        consistency: Option<ConsistencyReport>,
+        rule_reject: Box<Option<RejectExplanationView>>,
     },
     #[error("unauthorized: {0}")]
     Unauthorized(String, Option<&'static str>),
@@ -105,6 +107,10 @@ impl ApiError {
                 crate::reject_view::reject_view(explanation, reject.attribution.as_ref())
             })),
             shacl: reject.shacl,
+            consistency: reject.consistency,
+            rule_reject: Box::new(reject.rule_reject.as_ref().map(|(rule, attribution)| {
+                crate::reject_view::reject_view(rule, attribution.as_ref())
+            })),
         }
     }
 
@@ -180,6 +186,8 @@ impl ApiError {
             detail,
             reject,
             shacl,
+            consistency,
+            rule_reject,
         } = self
         {
             let (slug, title) = reject_label(kind);
@@ -190,8 +198,16 @@ impl ApiError {
                 detail,
                 reasoner_reject: *reject,
                 shacl: shacl.as_deref().map(crate::http::refusal_json),
-                undecided: (kind == RejectKind::Undecided(UndecidedCause::NoDecider))
-                    .then_some(UndecidedReason::NO_DECIDER),
+                undecided: consistency
+                    .as_ref()
+                    .filter(|_| matches!(kind, RejectKind::Undecided(_)))
+                    .map(|report| UndecidedReason {
+                        gate: "consistency",
+                        causes: report.causes.clone(),
+                        decided_by: "owl2-dl",
+                    }),
+                consistency,
+                rule_reject: *rule_reject,
                 publications,
             };
             return match shacl.as_deref() {
@@ -282,6 +298,8 @@ impl ApiError {
                 reasoner_reject: None,
                 shacl: None,
                 undecided: None,
+                consistency: None,
+                rule_reject: None,
                 publications,
             },
         );
@@ -305,6 +323,7 @@ impl ApiError {
 fn reject_label(kind: RejectKind) -> (&'static str, &'static str) {
     match kind {
         RejectKind::Inconsistent => ("reasoner-reject", "Reasoner Reject"),
+        RejectKind::RulePolicy => ("rule-reject", "Rule Reject"),
         RejectKind::Undecided(_) => ("undecided-reject", "Undecided Reject"),
         RejectKind::ShapesViolated => ("shacl-reject", "SHACL Reject"),
         RejectKind::NotShown => ("commit-reject", "Commit Reject"),
@@ -481,6 +500,10 @@ struct ProblemJson<'a> {
     shacl: Option<crate::http::RefusalJson<'a>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     undecided: Option<UndecidedReason>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    consistency: Option<ConsistencyReport>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    rule_reject: Option<RejectExplanationView>,
     #[serde(flatten)]
     publications: Option<PublicationEffect>,
 }
@@ -512,6 +535,8 @@ mod tests {
             detail: "rejected".to_owned(),
             reject: Box::new(None),
             shacl: None,
+            consistency: None,
+            rule_reject: Box::new(None),
         }
         .into_response();
         assert_eq!(response.status(), StatusCode::BAD_REQUEST);

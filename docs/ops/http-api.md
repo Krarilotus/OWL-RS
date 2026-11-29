@@ -434,6 +434,7 @@ A refused commit answers 400. Its problem type describes the reason visible to t
 committer.
 
 - `reasoner-reject` means the data shown is inconsistent.
+- `rule-reject` means a user rule refused a write under `owl2-ql`. The response includes the rule's explanation and the candidate's OWL consistency verdict.
 - `undecided-reject` means the OWL 2 RL rules found a clash that OWL 2 DL may read as
   consistent, which this release doesn't decide. The detail says so and gives the ways out.
 - `shacl-reject` carries the refusing results and validation failures in `shacl`.

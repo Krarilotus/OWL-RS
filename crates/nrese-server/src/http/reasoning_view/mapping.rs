@@ -24,6 +24,7 @@ pub fn last_run_view(run: &ReasoningRunRecord) -> LastReasoningRunView {
         inferred_triples: run.inferred_triples,
         inferred_inserted: run.inferred_inserted,
         inferred_deleted: run.inferred_deleted,
+        consistency: run.consistency.clone(),
         consistency_violations: run.consistency_violations,
         consistency_violations_at_least: run.consistency_violations_at_least,
         rounds: run.rounds,
@@ -32,6 +33,10 @@ pub fn last_run_view(run: &ReasoningRunRecord) -> LastReasoningRunView {
             .primary_reject
             .as_ref()
             .map(|reject| reject_view(reject, run.commit_attribution.as_ref())),
+        rule_reject: run
+            .rule_reject
+            .as_ref()
+            .map(|(reject, attribution)| reject_view(reject, attribution.as_ref())),
         likely_commit_trigger: run.likely_commit_trigger(),
         ontology_diagnostics: run.diagnostics.iter().map(diagnostic_view).collect(),
         ontology_diagnostics_total: run.diagnostics_total,
@@ -44,6 +49,7 @@ pub fn materialisation_view(report: &MaterialisationReport) -> MaterialisationVi
         ruleset: report.ruleset.clone(),
         asserted: report.asserted,
         inferred: report.inferred,
+        consistency: report.consistency.clone(),
         consistency_violations: report.violations,
         consistency_violations_at_least: report.violations_at_least,
         rounds: report.rounds,

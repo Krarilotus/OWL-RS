@@ -490,9 +490,14 @@ impl Rewriter<'_> {
             self.report.completeness.incomplete(
                 "ql",
                 format!(
-                    "answers on {} through anonymous individuals may be missing: {}",
+                    "answers on {} may be missing: {} (owl2-dl decides this{})",
                     name(term),
-                    hazard.describe(&name)
+                    hazard.describe(&name),
+                    if hazard.decided_by() == "owl2-dl" {
+                        ""
+                    } else {
+                        " where the input is OWL 2 DL"
+                    }
                 ),
             );
         }

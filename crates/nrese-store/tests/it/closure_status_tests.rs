@@ -186,27 +186,11 @@ fn answer_claims(store: &StoreService, query: &str) -> (String, [Option<nrese_st
     )
 }
 
-// The clean comparison controls still exclude a datatype reason. OWL 2 QL adds its
-// consistency reason, which also makes a count or negation provisional.
-fn clean_comparison(regime: &str, query: &str, claims: &[Option<nrese_store::Claim>; 2]) -> bool {
+fn clean_comparison(claims: &[Option<nrese_store::Claim>; 2]) -> bool {
     claims.iter().all(|claim| {
-        claim.as_ref().is_some_and(|status| {
-            if regime != "owl2-ql" {
-                return status.as_str() == "complete";
-            }
-            let operator = query.contains("COUNT(") || query.contains("NOT EXISTS");
-            status.as_str() == if operator { "unsound" } else { "sound-only" }
-                && status.reasons.len() == if operator { 2 } else { 1 }
-                && status
-                    .reasons
-                    .iter()
-                    .any(|reason| reason.source == "consistency")
-                && (!operator
-                    || status.reasons.iter().any(|reason| {
-                        reason.source == "ql"
-                            && reason.text.contains("over answers that may be missing")
-                    }))
-        })
+        claim
+            .as_ref()
+            .is_some_and(|status| status.as_str() == "complete")
     })
 }
 
@@ -354,7 +338,7 @@ fn only_user_predicates_and_classes_can_be_complete() {
         }
         for guard in ["ASK { :ann :owns :rex }", "SELECT ?x { ?x a :Animal }"] {
             let status = answer_claims(store, guard).1;
-            if !clean_comparison(name, guard, &status) {
+            if !clean_comparison(&status) {
                 all.push(format!("{name}: guard {guard}: {status:?}"));
             }
         }
@@ -362,7 +346,7 @@ fn only_user_predicates_and_classes_can_be_complete() {
     let store = closure(DATA, Ruleset::Owl2Ql, QlRewritingMode::Auto);
     let guard = "SELECT ?x { ?x a :Animal FILTER NOT EXISTS { ?x a :Dog } }";
     let status = answer_claims(&store, guard).1;
-    if !clean_comparison("owl2-ql", guard, &status) {
+    if !clean_comparison(&status) {
         all.push(format!("owl2-ql: guard {guard}: {status:?}"));
     }
     assert!(all.is_empty(), "{all:#?}");
@@ -1677,7 +1661,7 @@ fn a_typed_constant_no_pattern_matches_leaves_an_answer_complete() {
         for (regime, store) in [("owl2-dl", owl2_dl(data)), ("owl2-ql", ql(data))] {
             let (rows, status) = answer_claims(&store, read);
             eprintln!("{regime} {read}: {rows} {status:?}");
-            if !rows.contains("example.com/a0") || !clean_comparison(regime, read, &status) {
+            if !rows.contains("example.com/a0") || !clean_comparison(&status) {
                 wrong.push(format!("{regime} {read}: {rows} {status:?}"));
             }
         }
@@ -2077,7 +2061,7 @@ fn comparing_iris_or_strings_by_term_leaves_an_answer_complete() {
         for (data, read, right) in cases {
             let (rows, status) = answer_claims(&store(data), read);
             eprintln!("{regime}, {read}: {rows} {status:?}");
-            if !right(&rows) || !clean_comparison(regime, read, &status) {
+            if !right(&rows) || !clean_comparison(&status) {
                 wrong.push(format!("{regime}, {read}: {rows} {status:?}"));
             }
         }
@@ -2118,7 +2102,7 @@ fn owl2_ql_keeps_complete_over_undeclared_properties_of_iris_or_strings() {
     for (data, read, right) in cases {
         let (rows, status) = answer_claims(&store(data), read);
         eprintln!("{read}: {rows} {status:?}");
-        if !right(&rows) || !clean_comparison("owl2-ql", read, &status) {
+        if !right(&rows) || !clean_comparison(&status) {
             wrong.push(format!("{read}: {rows} {status:?}"));
         }
     }
@@ -2217,7 +2201,7 @@ fn a_plain_string_asked_where_one_is_stored_stays_complete() {
         for read in NAMES_REX {
             let (rows, status) = answer_claims(&store(data), read);
             eprintln!("{regime}, {read}: {rows} {status:?}");
-            if !rows.contains("example.com/a\"") || !clean_comparison(regime, read, &status) {
+            if !rows.contains("example.com/a\"") || !clean_comparison(&status) {
                 wrong.push(format!("{regime}, {read}: {rows} {status:?}"));
             }
         }
@@ -2291,7 +2275,7 @@ fn a_join_at_the_start_of_a_path_without_a_reversed_step_stays_complete() {
         let (rows, status) = answer_claims(&store(data), read);
         eprintln!("{regime}: {rows} {status:?}");
         let pair = rows.contains("example.com/a\"") && rows.contains("example.com/b\"");
-        if !pair || !clean_comparison(regime, read, &status) {
+        if !pair || !clean_comparison(&status) {
             wrong.push(format!("{regime}: {rows} {status:?}"));
         }
     }
@@ -2402,7 +2386,7 @@ fn a_paths_end_over_iris_stays_complete_beside_a_number() {
         for (read, right) in cases {
             let (rows, status) = answer_claims(&store, read);
             eprintln!("{regime}, {read}: {rows} {status:?}");
-            if !right(&rows) || !clean_comparison(regime, read, &status) {
+            if !right(&rows) || !clean_comparison(&status) {
                 wrong.push(format!("{regime}, {read}: {rows} {status:?}"));
             }
         }

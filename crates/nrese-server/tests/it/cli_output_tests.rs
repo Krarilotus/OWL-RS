@@ -101,6 +101,23 @@ fn run(command: &mut Command) -> Result<Output, Box<dyn std::error::Error>> {
     })
 }
 
+#[test]
+fn ql_load_exits_with_its_owl_verdict() -> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    let source = dir.path().join("empty-domain.nt");
+    std::fs::write(
+        &source,
+        "<http://www.w3.org/2002/07/owl#Thing> <http://www.w3.org/2000/01/rdf-schema#subClassOf> <http://www.w3.org/2002/07/owl#Nothing> .\n",
+    )?;
+    let output = run(nrese(dir.path(), &dir.path().join("data"))
+        .env("NRESE_REASONING_MODE", "owl2-ql")
+        .arg("load")
+        .arg(source))?;
+    assert!(!output.status.success(), "{}", output.stdout);
+    assert!(output.stderr.contains("inconsistent"), "{}", output.stderr);
+    Ok(())
+}
+
 #[cfg(feature = "fault-points")]
 #[test]
 fn published_answer_followup_cli_reports_quarantine_failure()

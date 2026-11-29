@@ -18,7 +18,7 @@ const SUBPROPERTY: &str = ":q a owl:ObjectProperty ; rdfs:subPropertyOf owl:topO
 enum Expected {
     True,
     False,
-    FalseWithConsistencyReason,
+    FalseComplete,
     TrueOrIncomplete,
     Incomplete,
     /// A `SELECT` with no row, or one with the rewriter's reason.
@@ -30,9 +30,7 @@ enum Expected {
 // and superproperties keep that relation. A subproperty may be empty.
 #[test]
 fn reads_of_universal_roles() {
-    use Expected::{
-        False, FalseWithConsistencyReason, Incomplete, NoRowOrIncomplete, True, TrueOrIncomplete,
-    };
+    use Expected::{False, FalseComplete, Incomplete, NoRowOrIncomplete, True, TrueOrIncomplete};
 
     let cases = [
         ("equivalent", EQUIVALENT, "ASK { :a :q ?y }", True),
@@ -86,31 +84,31 @@ fn reads_of_universal_roles() {
             "control: object subproperty",
             SUBPROPERTY,
             "ASK { :a :q ?y }",
-            FalseWithConsistencyReason,
+            FalseComplete,
         ),
         (
             "control: named pair",
             SUBPROPERTY,
             "ASK { :a :q :b }",
-            FalseWithConsistencyReason,
+            FalseComplete,
         ),
         (
             "control: class join",
             SUBPROPERTY,
             "ASK { :a :q ?y . ?y a :C }",
-            FalseWithConsistencyReason,
+            FalseComplete,
         ),
         (
             "control: no class witness",
             EQUIVALENT,
             "ASK { :a :q ?y . ?y a :Absent }",
-            FalseWithConsistencyReason,
+            FalseComplete,
         ),
         (
             "control: data subproperty",
             ":d a owl:DatatypeProperty ; rdfs:subPropertyOf owl:topDataProperty .",
             "ASK { :a :d ?v }",
-            FalseWithConsistencyReason,
+            FalseComplete,
         ),
     ];
 
@@ -155,13 +153,12 @@ fn reads_of_universal_roles() {
             let correct = match expected {
                 True => answer == Some(true),
                 False => answer == Some(false),
-                FalseWithConsistencyReason => {
+                FalseComplete => {
                     answer == Some(false)
-                        && result.completeness.as_ref().is_some_and(|status| {
-                            status.as_str() == "sound-only"
-                                && status.reasons.len() == 1
-                                && status.reasons[0].source == "consistency"
-                        })
+                        && result
+                            .completeness
+                            .as_ref()
+                            .is_some_and(|status| status.as_str() == "complete")
                 }
                 TrueOrIncomplete => answer == Some(true) || rewriter_reason,
                 Incomplete => rewriter_reason,

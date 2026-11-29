@@ -103,6 +103,12 @@ impl std::fmt::Debug for Program {
 }
 
 impl Program {
+    /// Under QL the asserted-view decider reports invalid lexical forms as
+    /// outside OWL 2. RL still checks them under its RDF-based rule semantics.
+    fn lexical_invalidity_clashes(&self) -> bool {
+        self.program.base() != Some(crate::rulesets::Ruleset::Owl2Ql)
+    }
+
     /// The list vocabulary by `snapshot`'s ids: an IRI it doesn't hold gets an id no statement
     /// uses.
     fn list_vocabulary(snapshot: &Snapshot) -> ListVocabulary {

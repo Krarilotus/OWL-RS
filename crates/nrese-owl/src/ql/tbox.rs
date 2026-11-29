@@ -172,17 +172,17 @@ impl Tbox {
         // conclusions (I24c-2). Which diagnostics are one is the reader's rule
         // (`Diagnostic::alters_axioms`), never a list here. An existing global hazard's
         // reason is the more specific.
-        if tbox.hazards.global.is_none() {
-            tbox.hazards.global = (ontology.diagnostics.iter())
-                .find(|d| d.alters_axioms())
-                .map(|&d| Hazard::LeftOut(d));
+        for &diagnostic in ontology.diagnostics.iter().filter(|d| d.alters_axioms()) {
+            let hazard = Hazard::LeftOut(diagnostic);
+            tbox.hazards.constructs.insert(hazard);
+            tbox.hazards.global.get_or_insert(hazard);
         }
         // Over RL's closure, an axiom that compares data values: its conclusions may be
         // missing for any term, named individuals included. The Tbox reads no assertions, so
         // it can't see a property's use: a key or a disjointness on a property not declared
         // an object property counts as one on data values. So does a cardinality the rules
         // don't read: spelled otherwise than the mapping writes it.
-        if closure.lists && tbox.hazards.global.is_none() {
+        if closure.lists {
             let undeclared = |p: &&ObjProp| {
                 let declared = Axiom::Declaration(EntityKind::ObjectProperty, p.named());
                 matches!(p, ObjProp::Named(_)) && ontology.axioms.binary_search(&declared).is_err()
@@ -193,17 +193,26 @@ impl Tbox {
                 }
                 _ => None,
             });
-            tbox.hazards.global = super::hazards::reads_data_values(ontology)
+            let values = super::hazards::reads_data_values(ontology)
                 .or(by_use)
-                .map(Hazard::DataValues)
-                .or(ontology.noncanonical_cardinality.map(Hazard::Unread));
+                .map(Hazard::DataValues);
+            let cardinality = ontology.noncanonical_cardinality.map(Hazard::Unread);
+            tbox.hazards.constructs.extend(values);
+            tbox.hazards.constructs.extend(cardinality);
+            tbox.hazards.global = tbox.hazards.global.or(values).or(cardinality);
         }
         // Over either closure: an empty intersection or union, where the rules name
         // `owl:Thing` and `owl:Nothing` themselves (cls-svf2, cls-nothing2).
         let empty = ontology.empty_list.map(Hazard::Unread);
+        tbox.hazards.constructs.extend(empty);
         tbox.hazards.global = tbox.hazards.global.or(empty);
         tbox.rewritable = tbox.rewritable_terms();
         tbox
+    }
+
+    /// Constructs recorded before choosing per-query reasons.
+    pub fn constructs(&self) -> impl Iterator<Item = Hazard> + '_ {
+        self.hazards.constructs.iter().copied()
     }
 
     /// The source holds an equality of individuals (`owl:sameAs`) that isn't among the

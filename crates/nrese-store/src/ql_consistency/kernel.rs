@@ -1,0 +1,919 @@
+//! Compile the witness theory and enumerate its violated constraints.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use nrese_xsd::owl::Value;
+
+use super::datatype::{self, QlDatatype};
+use super::kept::Heap;
+
+const TOP_OBJECT: &str = "http://www.w3.org/2002/07/owl#topObjectProperty";
+const BOTTOM_OBJECT: &str = "http://www.w3.org/2002/07/owl#bottomObjectProperty";
+const BOTTOM_DATA: &str = "http://www.w3.org/2002/07/owl#bottomDataProperty";
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Role {
+    pub name: String,
+    pub inv: bool,
+}
+
+impl Role {
+    pub fn new(name: &str, inv: bool) -> Role {
+        let builtin = name == TOP_OBJECT || name == BOTTOM_OBJECT;
+        Role {
+            name: name.to_owned(),
+            inv: inv && !builtin,
+        }
+    }
+    pub fn inverse(&self) -> Role {
+        Role::new(&self.name, !self.inv)
+    }
+    /// The lossless identity: the full name, and the inverse flag.
+    pub fn id(&self) -> String {
+        if self.inv {
+            format!("inverse({})", id(&self.name))
+        } else {
+            id(&self.name)
+        }
+    }
+}
+
+/// A name's lossless identity in keys and helper symbols: an IRI as `<iri>`
+/// (an IRI holds no `<` or `>`), a blank as `_:label` (no IRI starts `_:`).
+pub fn id(n: &str) -> String {
+    if n.starts_with("_:") {
+        n.to_owned()
+    } else {
+        format!("<{n}>")
+    }
+}
+
+/// A basic class expression of the kernel.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Concept {
+    Top,
+    Bottom,
+    Named(String),
+    Exists(Role),
+    /// A data existential whose range is a sorted intersection of datatypes.
+    DataExists(String, Vec<QlDatatype>),
+}
+
+impl Concept {
+    /// The lossless identity.
+    pub fn id(&self) -> String {
+        match self {
+            Concept::Top => "Thing".into(),
+            Concept::Bottom => "Nothing".into(),
+            Concept::Named(c) => id(c),
+            Concept::Exists(r) => format!("exists({})", r.id()),
+            Concept::DataExists(d, g) => format!(
+                "data-exists({}, {})",
+                id(d),
+                g.iter()
+                    .map(|t| id(&t.iri()))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+        }
+    }
+}
+
+/// A clause of the normalised witness theory.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Clause {
+    IncludeClass(Concept, Concept),
+    DisjointClass(Concept, Concept),
+    IncludeObjectProperty(Role, Role),
+    IncludeDataProperty(String, String),
+    DisjointObjectProperty(Role, Role),
+    Asymmetric(Role),
+    Irreflexive(Role),
+    Reflexive(Role),
+    DisjointDataProperty(String, String),
+    DataRange(String, Vec<QlDatatype>),
+    ClassAssertion(Concept, String),
+    ObjectAssertion(String, String, String),
+    DataAssertion(String, String, Value),
+    Different(String, String),
+}
+
+impl Clause {
+    pub fn abox(&self) -> bool {
+        matches!(
+            self,
+            Clause::ClassAssertion(..)
+                | Clause::ObjectAssertion(..)
+                | Clause::DataAssertion(..)
+                | Clause::Different(..)
+        )
+    }
+}
+
+#[derive(Debug)]
+pub struct Compiled {
+    pub pi: BTreeMap<Concept, BTreeSet<Concept>>,
+    empty: BTreeSet<Concept>,
+    pub ni: BTreeSet<(Concept, Concept)>,
+    dis: BTreeSet<(Role, Role)>,
+    asym: BTreeSet<Role>,
+    irr: BTreeSet<Role>,
+    pub disd: BTreeSet<(String, String)>,
+    pub rng: BTreeMap<String, BTreeSet<Vec<QlDatatype>>>,
+    pub roles: BTreeSet<Role>,
+    pub up: BTreeMap<Role, BTreeSet<Role>>,
+    pub u: BTreeSet<Role>,
+    pub diag: BTreeSet<Role>,
+    pub upd: BTreeMap<String, BTreeSet<String>>,
+    pub bc_data: BTreeSet<(String, Vec<QlDatatype>)>,
+    bad: BTreeMap<Role, BTreeSet<String>>,
+    pub t0: BTreeSet<Concept>,
+}
+
+impl Heap for Compiled {
+    fn heap(&self) -> usize {
+        self.pi.heap()
+            + self.empty.heap()
+            + self.ni.heap()
+            + self.dis.heap()
+            + self.asym.heap()
+            + self.irr.heap()
+            + self.disd.heap()
+            + self.rng.heap()
+            + self.roles.heap()
+            + self.up.heap()
+            + self.u.heap()
+            + self.diag.heap()
+            + self.upd.heap()
+            + self.bc_data.heap()
+            + self.bad.heap()
+            + self.t0.heap()
+    }
+}
+
+fn note_object_role(b: &Concept, out: &mut BTreeSet<Role>) {
+    if let Concept::Exists(r) = b {
+        out.insert(r.clone());
+    }
+}
+
+fn reach<X: Ord + Clone>(start: &X, edges: &BTreeMap<X, BTreeSet<X>>) -> BTreeSet<X> {
+    let mut seen = BTreeSet::new();
+    let mut work = vec![start.clone()];
+    while let Some(x) = work.pop() {
+        if !seen.insert(x.clone()) {
+            continue;
+        }
+        if let Some(next) = edges.get(&x) {
+            work.extend(next.iter().cloned());
+        }
+    }
+    seen
+}
+
+fn ordered<T: Ord>(left: T, right: T) -> (T, T) {
+    if left <= right {
+        (left, right)
+    } else {
+        (right, left)
+    }
+}
+
+impl Compiled {
+    pub(super) fn new(items: &[&Clause], stop: &dyn Fn() -> bool) -> crate::StoreResult<Self> {
+        Self::with_declarations(items, [], stop)
+    }
+
+    pub(super) fn with_declarations(
+        items: &[&Clause],
+        properties: impl IntoIterator<Item = (String, bool)>,
+        stop: &dyn Fn() -> bool,
+    ) -> crate::StoreResult<Self> {
+        let mut pi: BTreeMap<Concept, BTreeSet<Concept>> = BTreeMap::new();
+        let mut empty = BTreeSet::new();
+        let mut ni = BTreeSet::new();
+        let mut ri = BTreeSet::new();
+        let mut di = BTreeSet::new();
+        let mut dis = BTreeSet::new();
+        let mut asym = BTreeSet::new();
+        let mut irr = BTreeSet::new();
+        let mut refl = BTreeSet::new();
+        let mut disd = BTreeSet::new();
+        let mut rng: BTreeMap<String, BTreeSet<Vec<QlDatatype>>> = BTreeMap::new();
+        let mut roles = BTreeSet::new();
+        let mut dprops: BTreeSet<String> = BTreeSet::new();
+        for (name, data) in properties {
+            if data {
+                dprops.insert(name);
+            } else {
+                roles.insert(Role::new(&name, false));
+            }
+        }
+        let mut ranges: BTreeSet<Vec<QlDatatype>> = [vec![QlDatatype::Literal]].into();
+        let note_b = |b: &Concept,
+                      roles: &mut BTreeSet<Role>,
+                      dprops: &mut BTreeSet<String>,
+                      ranges: &mut BTreeSet<Vec<QlDatatype>>| {
+            note_object_role(b, roles);
+            if let Concept::DataExists(d, g) = b {
+                dprops.insert(d.clone());
+                ranges.insert(g.clone());
+            }
+        };
+        for it in items {
+            super::check_stop(stop)?;
+            match it {
+                Clause::IncludeClass(a, b) => {
+                    note_b(a, &mut roles, &mut dprops, &mut ranges);
+                    note_b(b, &mut roles, &mut dprops, &mut ranges);
+                    if b == &Concept::Bottom {
+                        empty.insert(a.clone());
+                    } else {
+                        pi.entry(a.clone()).or_default().insert(b.clone());
+                    }
+                }
+                Clause::DisjointClass(a, b) => {
+                    note_b(a, &mut roles, &mut dprops, &mut ranges);
+                    note_b(b, &mut roles, &mut dprops, &mut ranges);
+                    let (x, y) = if a <= b {
+                        (a.clone(), b.clone())
+                    } else {
+                        (b.clone(), a.clone())
+                    };
+                    ni.insert((x, y));
+                }
+                Clause::IncludeObjectProperty(a, b) => {
+                    roles.insert(a.clone());
+                    roles.insert(b.clone());
+                    ri.insert((a.clone(), b.clone()));
+                    ri.insert((a.inverse(), b.inverse()));
+                }
+                Clause::IncludeDataProperty(a, b) => {
+                    dprops.insert(a.clone());
+                    dprops.insert(b.clone());
+                    di.insert((a.clone(), b.clone()));
+                }
+                Clause::DisjointObjectProperty(a, b) => {
+                    roles.insert(a.clone());
+                    roles.insert(b.clone());
+                    dis.insert(ordered(a.clone(), b.clone()));
+                }
+                Clause::Asymmetric(r) => {
+                    roles.insert(r.clone());
+                    asym.insert(r.clone());
+                }
+                Clause::Irreflexive(r) => {
+                    roles.insert(r.clone());
+                    irr.insert(r.clone());
+                }
+                Clause::Reflexive(r) => {
+                    roles.insert(r.clone());
+                    refl.insert(r.clone());
+                    refl.insert(r.inverse());
+                }
+                Clause::DisjointDataProperty(a, b) => {
+                    dprops.insert(a.clone());
+                    dprops.insert(b.clone());
+                    disd.insert((a.clone(), b.clone()));
+                    disd.insert((b.clone(), a.clone()));
+                }
+                Clause::DataRange(d, g) => {
+                    dprops.insert(d.clone());
+                    ranges.insert(g.clone());
+                    rng.entry(d.clone()).or_default().insert(g.clone());
+                }
+                Clause::ClassAssertion(b, _) => note_b(b, &mut roles, &mut dprops, &mut ranges),
+                Clause::ObjectAssertion(p, _, _) => {
+                    roles.insert(Role::new(p, false));
+                }
+                Clause::DataAssertion(d, _, _) => {
+                    dprops.insert(d.clone());
+                }
+                Clause::Different(..) => {}
+            }
+        }
+        roles.insert(Role::new(TOP_OBJECT, false));
+        roles.insert(Role::new(BOTTOM_OBJECT, false));
+        let all: Vec<Role> = roles.iter().cloned().collect();
+        for r in all {
+            roles.insert(r.inverse());
+        }
+        dprops.insert(BOTTOM_DATA.to_owned());
+        // ⊑*: the role inclusions closed under inverses, top greatest, bot least.
+        let topr = Role::new(TOP_OBJECT, false);
+        let botr = Role::new(BOTTOM_OBJECT, false);
+        let mut edges: BTreeMap<Role, BTreeSet<Role>> = BTreeMap::new();
+        for (a, b) in &ri {
+            edges.entry(a.clone()).or_default().insert(b.clone());
+        }
+        for r in &roles {
+            edges.entry(r.clone()).or_default().insert(topr.clone());
+            edges.entry(botr.clone()).or_default().insert(r.clone());
+        }
+        let up: BTreeMap<Role, BTreeSet<Role>> = roles
+            .iter()
+            .map(|r| (r.clone(), reach(r, &edges)))
+            .collect();
+        let u = up[&topr].clone();
+        let mut diag = u.clone();
+        for r in &refl {
+            diag.extend(up[r].iter().cloned());
+            diag.extend(up[&r.inverse()].iter().cloned());
+        }
+        let mut dedges: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        for (a, b) in &di {
+            dedges.entry(a.clone()).or_default().insert(b.clone());
+        }
+        for d in &dprops {
+            dedges
+                .entry(BOTTOM_DATA.to_owned())
+                .or_default()
+                .insert(d.clone());
+        }
+        let upd: BTreeMap<String, BTreeSet<String>> = dprops
+            .iter()
+            .map(|d| (d.clone(), reach(d, &dedges)))
+            .collect();
+        let mut bc_data = BTreeSet::new();
+        for d in &dprops {
+            for g in &ranges {
+                bc_data.insert((d.clone(), g.clone()));
+            }
+        }
+        let mut c = Compiled {
+            pi,
+            empty,
+            ni,
+            dis,
+            asym,
+            irr,
+            disd,
+            rng,
+            roles,
+            up,
+            u,
+            diag,
+            upd,
+            bc_data,
+            bad: BTreeMap::new(),
+            t0: BTreeSet::new(),
+        };
+        // Bad: the least fixpoint.
+        let mut succ = BTreeMap::new();
+        for r in &c.roles {
+            super::check_stop(stop)?;
+            succ.insert(r.clone(), c.cl([Concept::Exists(r.inverse())]));
+        }
+        let mut causes: BTreeMap<Role, BTreeSet<String>> = c
+            .roles
+            .iter()
+            .map(|r| {
+                let mut denials = c.pair_clash(&c.up[r], false);
+                denials.extend(c.local_clashes(&succ[r]).into_keys());
+                (r.clone(), denials)
+            })
+            .collect();
+        loop {
+            super::check_stop(stop)?;
+            let mut changed = false;
+            for (r, successor) in &succ {
+                let inherited: Vec<_> = successor
+                    .iter()
+                    .filter_map(|b| match b {
+                        Concept::Exists(role) => causes.get(role),
+                        _ => None,
+                    })
+                    .flatten()
+                    .cloned()
+                    .collect();
+                let into = causes.get_mut(r).expect("every role has a successor type");
+                let before = into.len();
+                into.extend(inherited);
+                changed |= into.len() != before;
+            }
+            if !changed {
+                break;
+            }
+        }
+        c.bad = causes;
+        c.t0 = c.cl([]);
+        Ok(c)
+    }
+
+    fn up_of(&self, r: &Role) -> BTreeSet<Role> {
+        self.up.get(r).cloned().unwrap_or_else(|| {
+            let mut s = self.u.clone();
+            s.insert(r.clone());
+            s
+        })
+    }
+
+    /// `Req(d, F)`: the least datatype of `F` and every inherited range, or `None` (empty).
+    pub fn req(&self, d: &str, f: &[QlDatatype]) -> Option<QlDatatype> {
+        let mut types: Vec<QlDatatype> = f.to_vec();
+        if let Some(ups) = self.upd.get(d) {
+            for e in ups {
+                if let Some(rs) = self.rng.get(e) {
+                    for g in rs {
+                        types.extend(g.iter().copied());
+                    }
+                }
+            }
+        }
+        datatype::meet(&types)
+    }
+
+    /// Close the seed under positive inclusions and existential obligations.
+    pub fn cl<I: IntoIterator<Item = Concept>>(&self, seed: I) -> BTreeSet<Concept> {
+        let mut t = BTreeSet::new();
+        let mut work: Vec<Concept> = vec![Concept::Top];
+        work.extend(self.diag.iter().map(|r| Concept::Exists(r.clone())));
+        work.extend(seed);
+        while let Some(b) = work.pop() {
+            if t.contains(&b) {
+                continue;
+            }
+            t.insert(b.clone());
+            if let Some(heads) = self.pi.get(&b) {
+                work.extend(heads.iter().cloned());
+            }
+            match &b {
+                Concept::Exists(r) => work.extend(self.up_of(r).into_iter().map(Concept::Exists)),
+                Concept::DataExists(d, f) => {
+                    // An empty requirement is a conflict in local_clashes. The
+                    // obligation still entails the generalisations of its filler.
+                    let support = self.req(d, f).or_else(|| datatype::meet(f));
+                    let ups = self
+                        .upd
+                        .get(d)
+                        .cloned()
+                        .unwrap_or_else(|| [d.clone()].into());
+                    for (e, g) in &self.bc_data {
+                        if ups.contains(e)
+                            && datatype::meet(g).is_some_and(|range| {
+                                range == QlDatatype::Literal
+                                    || support.is_some_and(|known| datatype::within(known, range))
+                            })
+                        {
+                            work.push(Concept::DataExists(e.clone(), g.clone()));
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        t
+    }
+
+    /// The seeds of an asserted `d(a, v)`: `∃d'.G` for every `d ⊑* d'` and `G ∋ val(v)`.
+    pub fn data_seeds(&self, d: &str, v: &Value) -> Vec<Concept> {
+        let ups = self
+            .upd
+            .get(d)
+            .cloned()
+            .unwrap_or_else(|| [d.to_owned()].into());
+        self.bc_data
+            .iter()
+            .filter(|(e, g)| {
+                ups.contains(e) && datatype::meet(g).is_some_and(|tg| datatype::member(v, tg))
+            })
+            .map(|(e, g)| Concept::DataExists(e.clone(), g.clone()))
+            .collect()
+    }
+
+    fn local_clashes(&self, t: &BTreeSet<Concept>) -> Denials {
+        let mut out = Denials::new();
+        if t.contains(&Concept::Bottom) {
+            record(&mut out, "bottom class".to_owned(), Support::Local);
+        }
+        for left in self.empty.intersection(t) {
+            record(
+                &mut out,
+                format!("empty class {}", left.id()),
+                Support::Local,
+            );
+        }
+        for (a, b) in &self.ni {
+            if t.contains(a) && t.contains(b) {
+                let (a, b) = ordered(a.id(), b.id());
+                record(
+                    &mut out,
+                    format!("disjoint classes {a} and {b}"),
+                    Support::Local,
+                );
+            }
+        }
+        for b in t {
+            if let Concept::DataExists(d, f) = b {
+                let labels = self.upd.get(d);
+                if labels.is_some_and(|labels| labels.contains(BOTTOM_DATA)) {
+                    record(
+                        &mut out,
+                        "bottom data property".to_owned(),
+                        Support::Requirement(b.id()),
+                    );
+                }
+                for (left, right) in self.disd.iter().filter(|(a, b)| a <= b) {
+                    if labels.is_some_and(|labels| labels.contains(left) && labels.contains(right))
+                    {
+                        record(
+                            &mut out,
+                            disjoint_data(left, right),
+                            Support::Requirement(b.id()),
+                        );
+                    }
+                }
+                if self.req(d, f).is_none() {
+                    let mut ranges = Vec::new();
+                    ranges.extend(f.iter().map(|&t| (t, None)));
+                    for property in labels.into_iter().flatten() {
+                        for range in self.rng.get(property).into_iter().flatten() {
+                            let origin = range_denial(property, range);
+                            ranges.extend(range.iter().map(|&t| (t, Some(origin.clone()))));
+                        }
+                    }
+                    for (index, (left, first)) in ranges.iter().enumerate() {
+                        for (right, second) in &ranges[index + 1..] {
+                            if datatype::meet(&[*left, *right]).is_none() {
+                                let denial = match (first, second) {
+                                    (Some(a), Some(b)) if a != b => {
+                                        let (a, b) = ordered(a, b);
+                                        format!("incompatible ranges ({a}) and ({b})")
+                                    }
+                                    (Some(range), _) | (_, Some(range)) => range.clone(),
+                                    (None, None) => format!("empty range {}", range_id(f)),
+                                };
+                                record(&mut out, denial, Support::Requirement(b.id()));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// All violated denials over one closed type, including the denials on generated types.
+    fn clash(&self, t: &BTreeSet<Concept>) -> Denials {
+        let mut out = self.local_clashes(t);
+        for b in t {
+            if let Concept::Exists(role) = b {
+                for denial in self.bad.get(role).into_iter().flatten() {
+                    record(&mut out, denial.clone(), Support::Successor(role.id()));
+                }
+            }
+        }
+        out
+    }
+
+    fn pair_clash(&self, e: &BTreeSet<Role>, as_loop: bool) -> BTreeSet<String> {
+        let mut out = BTreeSet::new();
+        if e.contains(&Role::new(BOTTOM_OBJECT, false)) {
+            out.insert("bottom object property".to_owned());
+        }
+        for (a, b) in &self.dis {
+            if (e.contains(a) && e.contains(b))
+                || (e.contains(&a.inverse()) && e.contains(&b.inverse()))
+            {
+                let (a, b) = ordered(a.id(), b.id());
+                out.insert(format!("disjoint object properties {a} and {b}"));
+            }
+        }
+        for s in &self.asym {
+            if e.contains(s) && e.contains(&s.inverse()) {
+                out.insert(format!("asymmetric property {}", s.id()));
+            }
+        }
+        if as_loop {
+            for s in &self.irr {
+                if e.contains(s) || e.contains(&s.inverse()) {
+                    out.insert(format!("irreflexive property {}", s.id()));
+                }
+            }
+        }
+        out
+    }
+
+    /// Denials each model must witness before named assertions are considered.
+    pub(super) fn schema_keys(&self, keys: &mut KeySupports) {
+        bind(keys, self.clash(&self.t0), &[]);
+        // Every diagonal edge carries these labels.
+        for denial in self.pair_clash(&self.diag, true) {
+            keys.entry(ClashKey::new(denial, vec![]))
+                .or_default()
+                .insert(Support::Edge);
+        }
+    }
+
+    /// Whether a property assertion can participate in a role denial, even
+    /// when its current endpoints and labels do not yet violate one.
+    pub(super) fn constrained_edge(&self, role: &Role) -> bool {
+        let labels = self.up_of(role);
+        let mut loop_labels = self.diag.clone();
+        loop_labels.extend(labels.iter().cloned());
+        loop_labels.extend(labels.iter().map(Role::inverse));
+        let schema_loops = self.pair_clash(&self.diag, true);
+        self.pair_clash(&loop_labels, true)
+            .iter()
+            .any(|denial| !schema_loops.contains(denial))
+            || labels.difference(&self.u).any(|r| {
+                self.dis.iter().any(|(left, right)| {
+                    r == left || r == right || &r.inverse() == left || &r.inverse() == right
+                })
+            })
+    }
+}
+
+/// A repair key identifies the denial and its named binding. A violation on a
+/// generated successor binds the named source. The route and generated type
+/// are supports, so additional routes do not introduce a repair key.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct ClashKey {
+    pub denial: String,
+    pub individuals: Vec<String>,
+}
+
+impl ClashKey {
+    fn new(denial: String, individuals: Vec<String>) -> Self {
+        Self {
+            denial,
+            individuals,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum Support {
+    Local,
+    Edge,
+    Successor(String),
+    Requirement(String),
+    RangeValue(String, Value),
+    EqualValue(String, String, Value),
+}
+
+type Denials = BTreeMap<String, BTreeSet<Support>>;
+pub(crate) type KeySupports = BTreeMap<ClashKey, BTreeSet<Support>>;
+
+fn record(out: &mut Denials, denial: String, support: Support) {
+    out.entry(denial).or_default().insert(support);
+}
+
+fn bind(keys: &mut KeySupports, denials: Denials, individuals: &[String]) {
+    for (denial, supports) in denials {
+        keys.entry(ClashKey::new(denial, individuals.to_vec()))
+            .or_default()
+            .extend(supports);
+    }
+}
+
+fn disjoint_data(left: &str, right: &str) -> String {
+    let (left, right) = ordered(id(left), id(right));
+    format!("disjoint data properties {left} and {right}")
+}
+
+fn range_denial(property: &str, range: &[QlDatatype]) -> String {
+    format!("data range {} {}", id(property), range_id(range))
+}
+
+fn range_id(range: &[QlDatatype]) -> String {
+    range
+        .iter()
+        .map(|t| id(&t.iri()))
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect::<Vec<_>>()
+        .join("⊓")
+}
+
+/// The label of a name's singleton class.
+pub fn singleton(n: &str) -> String {
+    format!("{{{}}}", id(n))
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum Atom {
+    Class(Concept),
+    Data(String, Value),
+}
+
+impl Atom {
+    pub(super) fn at(clause: &Clause, source: &str) -> [Option<Self>; 2] {
+        match clause {
+            Clause::ClassAssertion(concept, _) => [Some(Self::Class(concept.clone())), None],
+            Clause::ObjectAssertion(p, a, b) => [
+                (a == source).then(|| Self::Class(Concept::Exists(Role::new(p, false)))),
+                (b == source).then(|| Self::Class(Concept::Exists(Role::new(p, true)))),
+            ],
+            Clause::DataAssertion(p, _, value) => {
+                [Some(Self::Data(p.clone(), value.clone())), None]
+            }
+            _ => [None, None],
+        }
+    }
+}
+
+/// The class and data atoms at each source and the oriented roles on each pair.
+#[derive(Default)]
+pub(super) struct ABox {
+    atoms: BTreeMap<String, BTreeSet<Atom>>,
+    edges: BTreeMap<(String, String), BTreeSet<Role>>,
+    differences: KeySupports,
+}
+
+impl ABox {
+    pub(super) fn add_atoms<'a>(&mut self, source: &str, atoms: impl Iterator<Item = &'a Atom>) {
+        self.atoms
+            .entry(source.to_owned())
+            .or_default()
+            .extend(atoms.cloned());
+    }
+
+    pub(super) fn add_edge(&mut self, p: &str, a: &str, b: &str) {
+        let (a, b) = (singleton(a), singleton(b));
+        let role = Role::new(p, false);
+        if a <= b {
+            self.edges
+                .entry((a.clone(), b.clone()))
+                .or_default()
+                .insert(role.clone());
+        }
+        if b <= a {
+            self.edges.entry((b, a)).or_default().insert(role.inverse());
+        }
+    }
+
+    pub(super) fn add(&mut self, it: &Clause) {
+        match it {
+            Clause::ClassAssertion(b, a) => {
+                self.atoms
+                    .entry(singleton(a))
+                    .or_default()
+                    .insert(Atom::Class(b.clone()));
+            }
+            Clause::ObjectAssertion(p, a, b) => {
+                let r = Role::new(p, false);
+                let (ca, cb) = (singleton(a), singleton(b));
+                self.atoms
+                    .entry(ca.clone())
+                    .or_default()
+                    .insert(Atom::Class(Concept::Exists(r.clone())));
+                self.atoms
+                    .entry(cb.clone())
+                    .or_default()
+                    .insert(Atom::Class(Concept::Exists(r.inverse())));
+                self.add_edge(p, a, b);
+            }
+            Clause::DataAssertion(d, a, v) => {
+                self.atoms
+                    .entry(singleton(a))
+                    .or_default()
+                    .insert(Atom::Data(d.clone(), v.clone()));
+            }
+            Clause::Different(a, b) => {
+                let ca = singleton(a);
+                if ca == singleton(b) {
+                    self.differences
+                        .entry(ClashKey::new(
+                            "different individuals coincide".to_owned(),
+                            vec![ca],
+                        ))
+                        .or_default()
+                        .insert(Support::Local);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    pub(super) fn source_closure(&self, c: &Compiled, x: &str) -> BTreeSet<Concept> {
+        c.cl(self
+            .atoms
+            .get(x)
+            .into_iter()
+            .flatten()
+            .flat_map(|atom| match atom {
+                Atom::Class(concept) => vec![concept.clone()],
+                Atom::Data(property, value) => c.data_seeds(property, value),
+            }))
+    }
+
+    pub(super) fn source_keys(
+        &self,
+        c: &Compiled,
+        x: &str,
+        closure: &BTreeSet<Concept>,
+        keys: &mut KeySupports,
+    ) {
+        let Some(atoms) = self.atoms.get(x) else {
+            return;
+        };
+        let list = atoms.iter().collect::<Vec<_>>();
+        bind(keys, c.clash(closure), &[x.to_owned()]);
+        // Range membership and disjoint properties on asserted values.
+        for a in &list {
+            let Atom::Data(d, v) = a else { continue };
+            for e in c.upd.get(d).cloned().unwrap_or_default() {
+                for g in c.rng.get(&e).cloned().unwrap_or_default() {
+                    if !datatype::meet(&g).is_some_and(|t| datatype::member(v, t)) {
+                        keys.entry(ClashKey::new(range_denial(&e, &g), vec![x.to_owned()]))
+                            .or_default()
+                            .insert(Support::RangeValue(d.clone(), v.clone()));
+                    }
+                }
+            }
+        }
+        for (i, a) in list.iter().enumerate() {
+            for b in list.iter().skip(i + 1) {
+                let (Atom::Data(d1, v1), Atom::Data(d2, v2)) = (a, b) else {
+                    continue;
+                };
+                if v1 != v2 {
+                    continue;
+                }
+                let (left_properties, right_properties) = (
+                    c.upd.get(d1).cloned().unwrap_or_default(),
+                    c.upd.get(d2).cloned().unwrap_or_default(),
+                );
+                for e1 in &left_properties {
+                    for e2 in &right_properties {
+                        if c.disd.contains(&(e1.clone(), e2.clone())) {
+                            keys.entry(ClashKey::new(disjoint_data(e1, e2), vec![x.to_owned()]))
+                                .or_default()
+                                .insert(Support::EqualValue(d1.clone(), d2.clone(), v1.clone()));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    pub(super) fn pair_keys(&self, c: &Compiled, pair: &(String, String), keys: &mut KeySupports) {
+        let Some(rs) = self.edges.get(pair) else {
+            return;
+        };
+        let (x, y) = pair;
+        let looped = x == y;
+        let mut labels = if looped { c.diag.clone() } else { c.u.clone() };
+        for role in rs {
+            labels.extend(c.up_of(role));
+        }
+        for denial in c.pair_clash(&labels, looped) {
+            let individuals = if looped {
+                vec![x.clone()]
+            } else {
+                vec![x.clone(), y.clone()]
+            };
+            keys.entry(ClashKey::new(denial, individuals))
+                .or_default()
+                .insert(Support::Edge);
+        }
+    }
+
+    pub(super) fn all_keys(
+        &self,
+        c: &Compiled,
+        keys: &mut KeySupports,
+        stop: &dyn Fn() -> bool,
+        mut keep: impl FnMut(&str, BTreeSet<Concept>),
+    ) -> crate::StoreResult<()> {
+        merge_keys(keys, &self.differences);
+        for x in self.atoms.keys() {
+            super::check_stop(stop)?;
+            let closure = self.source_closure(c, x);
+            self.source_keys(c, x, &closure, keys);
+            keep(x, closure);
+        }
+        for pair in self.edges.keys() {
+            super::check_stop(stop)?;
+            self.pair_keys(c, pair, keys);
+        }
+        Ok(())
+    }
+}
+
+pub(super) fn merge_keys(into: &mut KeySupports, from: &KeySupports) {
+    for (key, supports) in from {
+        into.entry(key.clone())
+            .or_default()
+            .extend(supports.iter().cloned());
+    }
+}
+
+/// All schema and named keys, including keys alongside an already violated denial.
+#[cfg(test)]
+pub(super) fn all_keys(
+    items: &[&Clause],
+    stop: &dyn Fn() -> bool,
+) -> crate::StoreResult<KeySupports> {
+    let compiled = Compiled::new(items, stop)?;
+    let mut abox = ABox::default();
+    for item in items.iter().filter(|item| item.abox()) {
+        super::check_stop(stop)?;
+        abox.add(item);
+    }
+    let mut keys = KeySupports::new();
+    compiled.schema_keys(&mut keys);
+    abox.all_keys(&compiled, &mut keys, stop, |_, _| {})?;
+    Ok(keys)
+}

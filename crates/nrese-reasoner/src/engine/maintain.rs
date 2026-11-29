@@ -607,6 +607,7 @@ pub fn maintain_with_report_budget(
             None,
             &|id| tx.decode(TermId::from_raw(id)),
             memory,
+            program.lexical_invalidity_clashes(),
         );
         update.violations.append(datatypes);
     }
@@ -948,8 +949,8 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     /// Spec: a redeclaration spends a second rebuild only for introduced-only judgement
-    /// when the changed state reports a clash. A caller using the full report gets it from
-    /// the pending rebuild alone. An ordinary insertion takes the delta.
+    /// when a user rule reports a clash. A caller using the full report gets it from the
+    /// pending rebuild alone. An ordinary insertion takes the delta.
     #[test]
     fn a_ql_commit_rebuilds_the_base_only_to_compare_clashes_after_redeclaration() {
         use crate::witness::{self, Site::FullMaterialisation};
@@ -968,9 +969,15 @@ mod tests {
                 tx.insert(quad.unwrap().as_ref());
             }
         };
+        let policy = format!("{prefix}\n{{ ?x a :A . ?x a :B . }} => false .");
+        let program = crate::RuleProgram::new(
+            Some(crate::rulesets::Ruleset::Owl2Ql),
+            Some(Arc::new(crate::UserRules::n3("policy", policy).unwrap())),
+        )
+        .unwrap();
         let mut tx = engine.transaction();
-        let program = Program::compile(&crate::rulesets::Ruleset::Owl2Ql.into(), &|t| tx.intern(t));
-        insert(&mut tx, ":A owl:disjointWith :B . :old a :A, :B .");
+        let program = Program::compile(&program, &|t| tx.intern(t));
+        insert(&mut tx, ":old a :A, :B .");
         tx.commit().unwrap();
         let remat = engine.rematerialisation();
         let closure = super::super::materialise(&program, remat.base());

@@ -13,7 +13,7 @@ const PREFIXES: &str = "PREFIX : <http://example.com/> \
     PREFIX owl: <http://www.w3.org/2002/07/owl#> \
     PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#> ";
 
-fn answer(store: &StoreService, query: &str) -> (Value, bool) {
+fn answer(store: &StoreService, query: &str) -> (Value, Option<nrese_store::Claim>) {
     let result = store
         .execute_query(&SparqlQueryRequest::all(query))
         .unwrap();
@@ -22,21 +22,14 @@ fn answer(store: &StoreService, query: &str) -> (Value, bool) {
         .get("boolean")
         .unwrap_or(&json["results"]["bindings"])
         .clone();
-    (
-        value,
-        result.completeness.is_some_and(|status| {
-            status.as_str() == "sound-only"
-                && status.reasons.len() == 1
-                && status.reasons[0].source == "consistency"
-        }),
-    )
+    (value, result.completeness)
 }
 
-fn check_ql_reads(premises: &[&str], query: &str, expected: Value) {
+fn check_ql_reads(premises: &[(&str, Option<&str>)], query: &str, expected: Value) {
     let config = ReasonerConfig::for_mode(ReasoningMode::Owl2Ql);
     let query = format!("{PREFIXES}{query}");
     let mut failures = Vec::new();
-    for premise in premises {
+    for &(premise, cause) in premises {
         let data = format!(":B a owl:Class . {premise}");
         for rebuild in [false, true] {
             let store = Arc::new(
@@ -62,14 +55,23 @@ fn check_ql_reads(premises: &[&str], query: &str, expected: Value) {
                     .unwrap();
                 "commit"
             };
-            let (actual, consistency_only) = answer(&store, &query);
+            let (actual, claim) = answer(&store, &query);
+            let matches_claim = claim.as_ref().is_some_and(|status| match cause {
+                None => status.as_str() == "complete",
+                Some(cause) => {
+                    status.as_str() == "sound-only"
+                        && status.reasons.len() == 1
+                        && status.reasons[0].source == "consistency"
+                        && status.reasons[0].text.contains(cause)
+                }
+            });
             if actual != expected {
                 failures.push(format!(
                     "{route}, {premise}: expected {expected}, got {actual}"
                 ));
-            } else if !consistency_only {
+            } else if !matches_claim {
                 failures.push(format!(
-                    "{route}, {premise}: expected the consistency reason alone"
+                    "{route}, {premise}: expected {cause:?}, got {claim:?}"
                 ));
             }
         }
@@ -77,34 +79,38 @@ fn check_ql_reads(premises: &[&str], query: &str, expected: Value) {
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
-fn check_class_read(axiom: &str, expected: bool) {
+fn check_class_read(axiom: &str, expected: bool, cause: Option<&str>) {
     let premise = format!(":a a owl:NamedIndividual . {axiom}");
-    check_ql_reads(&[&premise], "ASK { :a a :B }", json!(expected));
+    check_ql_reads(&[(&premise, cause)], "ASK { :a a :B }", json!(expected));
 }
 
 // Spec: OWL 2 Direct Semantics §2.2 and §2.3.2. The range and domain of
 // owl:topObjectProperty include every individual of the nonempty object domain.
 #[test]
 fn top_object_property_range_types_every_individual() {
-    check_class_read("owl:topObjectProperty rdfs:range :B .", true);
+    check_class_read("owl:topObjectProperty rdfs:range :B .", true, None);
 }
 
 #[test]
 fn top_object_property_domain_types_every_individual() {
-    check_class_read("owl:topObjectProperty rdfs:domain :B .", true);
+    check_class_read("owl:topObjectProperty rdfs:domain :B .", true, None);
 }
 
 // Spec: OWL 2 Direct Semantics §2.2 and §2.3.3. The nonempty data domain
 // gives every individual an outgoing owl:topDataProperty edge.
 #[test]
 fn top_data_property_domain_types_every_individual() {
-    check_class_read("owl:topDataProperty rdfs:domain :B .", true);
+    check_class_read(
+        "owl:topDataProperty rdfs:domain :B .",
+        true,
+        Some("global-restriction"),
+    );
 }
 
 // Without the axiom there is a model in which :B is empty.
 #[test]
 fn fresh_class_is_not_entailed_for_any_individual() {
-    check_class_read("", false);
+    check_class_read("", false, None);
 }
 
 // Spec: OWL 2 Direct Semantics §2.2–2.3.3. Equivalents, inverses and superproperties
@@ -113,15 +119,27 @@ fn fresh_class_is_not_entailed_for_any_individual() {
 fn role_axioms_make_the_domain_or_range_universal() {
     check_ql_reads(
         &[
-            ":a a owl:NamedIndividual . :q a owl:ObjectProperty ; \
+            (
+                ":a a owl:NamedIndividual . :q a owl:ObjectProperty ; \
              owl:equivalentProperty owl:topObjectProperty ; rdfs:range :B .",
-            ":a a owl:NamedIndividual . :r a owl:ObjectProperty ; rdfs:subPropertyOf :q . \
+                None,
+            ),
+            (
+                ":a a owl:NamedIndividual . :r a owl:ObjectProperty ; rdfs:subPropertyOf :q . \
              owl:topObjectProperty rdfs:subPropertyOf :r . \
              :q a owl:ObjectProperty ; rdfs:range :B .",
-            ":a a owl:NamedIndividual . :q a owl:ObjectProperty ; \
+                None,
+            ),
+            (
+                ":a a owl:NamedIndividual . :q a owl:ObjectProperty ; \
              owl:inverseOf owl:topObjectProperty ; rdfs:domain :B .",
-            ":a a owl:NamedIndividual . owl:topDataProperty rdfs:subPropertyOf :q . \
+                None,
+            ),
+            (
+                ":a a owl:NamedIndividual . owl:topDataProperty rdfs:subPropertyOf :q . \
              :q a owl:DatatypeProperty ; rdfs:domain :B .",
+                Some("global-restriction"),
+            ),
         ],
         "ASK { :a a :B }",
         json!(true),
@@ -132,7 +150,10 @@ fn role_axioms_make_the_domain_or_range_universal() {
 #[test]
 fn top_range_types_the_object_bound_by_a_join() {
     check_ql_reads(
-        &["owl:topObjectProperty rdfs:range :B . :p a owl:ObjectProperty . :a :p :c ."],
+        &[(
+            "owl:topObjectProperty rdfs:range :B . :p a owl:ObjectProperty . :a :p :c .",
+            None,
+        )],
         "SELECT ?y { ?x :p ?y . ?y a :B }",
         json!([{"y": {"type": "uri", "value": "http://example.com/c"}}]),
     );
@@ -143,11 +164,12 @@ fn top_range_types_the_object_bound_by_a_join() {
 #[test]
 fn top_range_types_anonymous_successors() {
     check_ql_reads(
-        &[
+        &[(
             ":r a owl:ObjectProperty . :A a owl:Class ; rdfs:subClassOf [ \
            a owl:Restriction ; owl:onProperty :r ; owl:someValuesFrom owl:Thing ] . \
            :a a :A . owl:topObjectProperty rdfs:range :B .",
-        ],
+            None,
+        )],
         "ASK { :a :r ?y . ?y a :B }",
         json!(true),
     );
