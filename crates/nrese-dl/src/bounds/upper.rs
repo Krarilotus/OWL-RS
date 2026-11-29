@@ -136,7 +136,7 @@ pub fn compile_within(
         projections: Vec::new(),
     };
     let named_individual = iri(&format!("{OWL}NamedIndividual"));
-    let mut ranges = Ranges::of_ranges(ontology, normalised);
+    let mut ranges = Ranges::of_ranges(&ontology.data, normalised);
     ranges.finish();
     let [top_object, top_data, bottom_object, bottom_data] = [
         "topObjectProperty",
