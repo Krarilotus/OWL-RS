@@ -1467,12 +1467,13 @@ impl<'a, 's> Normaliser<'a, 's> {
         // Any other split spends the axiom's descent ([`MAX_DESCENT`]): past it, the
         // conjunction takes its name, one definition however many contexts reach it.
         let alone = items.len() == 2 && conjuncts.len() == 1;
-        let spent = self.distributed.get(&gci.source).copied().unwrap_or(0);
+        // Looked up only where a conjunction would split.
+        let spent = |me: &Self| me.distributed.get(&gci.source).copied().unwrap_or(0);
         if let Some(&(e, n)) = conjuncts.first()
-            && (alone || product <= MAX_DISTRIBUTED && spent + n <= MAX_DESCENT)
+            && (alone || product <= MAX_DISTRIBUTED && spent(self) + n <= MAX_DESCENT)
         {
             if !alone {
-                self.distributed.insert(gci.source, spent + n);
+                self.distributed.insert(gci.source, spent(self) + n);
             }
             for at in 0..n {
                 if !self.work(items.len()) {

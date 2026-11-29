@@ -92,6 +92,10 @@ impl<'s> Poll<'s> {
             self.tick(run.len() * RUN.ilog2() as usize)?;
             run.sort_unstable();
         }
+        // One run is sorted in place: no merge, and nothing allocated.
+        if items.len() <= RUN {
+            return Ok(());
+        }
         let mut from = std::mem::take(items);
         let mut to = Vec::with_capacity(from.len());
         let mut width = RUN;
