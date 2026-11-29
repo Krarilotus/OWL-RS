@@ -48,6 +48,19 @@ pub fn sort_dedup_keys<const N: usize>(keys: &mut [[u64; N]]) -> usize {
     sort_inner(keys, true)
 }
 
+/// Sorts single ids in ascending order and removes repeats. The radix pass uses a
+/// separate buffer because a one-word key has no space for in-place packing.
+pub fn sort_dedup_ids(ids: &mut Vec<u64>) {
+    if ids.len() <= SMALL {
+        ids.sort_unstable();
+    } else {
+        let mut sorted = vec![[0]; ids.len()];
+        bucket_sort(ids.as_chunks_mut::<1>().0, &mut sorted, u64::BITS);
+        ids.copy_from_slice(sorted.as_flattened());
+    }
+    ids.dedup();
+}
+
 /// What a sort did, for tests and lab counters.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Method {
