@@ -508,11 +508,11 @@ impl Checked {
         publication: AssertedIdentity,
         omissions: &mut Omissions,
     ) -> Result<BoundModel, Decline> {
-        if self.difference_supports != 0 {
-            return Err(Decline::Assertion);
-        }
         for &term in &self.missing_identity {
             omissions.value_gap(term, Cause::Unsupported);
+        }
+        if self.difference_supports != 0 {
+            return Err(Decline::Assertion);
         }
         if !self.missing_identity.is_empty() {
             return Err(Decline::Identity);

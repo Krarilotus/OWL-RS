@@ -585,20 +585,42 @@ fn a_schema_decline_keeps_fact_writes_local() {
 const DISTINCT: &str = ":a owl:differentFrom :b .";
 const SINGLETON_SCHEMA: &str = ":A a owl:Class . :p a owl:ObjectProperty, owl:TransitiveProperty .";
 
+/// A guarded class insert preserves the model decline from a negative
+/// property assertion or a class assertion with a complement.
+#[test]
+fn assertion_declines_keep_unrelated_fact_writes_local() {
+    let assertion = raw_quads(":x a :A .").remove(0);
+    for initial in [
+        ":a a :A . [] a owl:NegativePropertyAssertion ; owl:sourceIndividual :a ;
+            owl:assertionProperty :p ; owl:targetIndividual :b .",
+        ":B a owl:Class . :a a [ owl:complementOf :B ] .",
+    ] {
+        check_assertion_trace(
+            initial,
+            &[(true, assertion.clone(), Verdict::Undecided, true)],
+        );
+    }
+}
+
 /// The remaining graph copy still rules out the singleton. Removing the
 /// last copy restores it, without rereading the selected ontology.
 #[test]
-fn individual_difference_tracks_graph_copies_locally() {
+fn individual_difference_tracks_graph_copies_and_reverse_locally() {
     let difference = raw_quads(DISTINCT).remove(0);
+    let reverse = raw_quads(":b owl:differentFrom :a .").remove(0);
     let mut copy = difference.clone();
     copy.graph_name = NamedNode::new_unchecked("http://example.com/g").into();
-    check_local_assertion_trace(
+    check_assertion_trace(
         "",
         &[
-            (true, difference.clone(), Verdict::Undecided),
-            (true, copy.clone(), Verdict::Undecided),
-            (false, difference, Verdict::Undecided),
-            (false, copy, Verdict::Consistent),
+            (true, difference.clone(), Verdict::Undecided, true),
+            (true, copy.clone(), Verdict::Undecided, true),
+            (false, difference.clone(), Verdict::Undecided, true),
+            (false, copy, Verdict::Consistent, true),
+            (true, difference.clone(), Verdict::Undecided, true),
+            (true, reverse.clone(), Verdict::Undecided, true),
+            (false, difference, Verdict::Undecided, true),
+            (false, reverse, Verdict::Consistent, true),
         ],
     );
 }
@@ -608,20 +630,26 @@ fn individual_difference_tracks_graph_copies_locally() {
 #[test]
 fn individual_difference_keeps_unrelated_fact_writes_local() {
     let assertion = raw_quads(":a a :A .").remove(0);
-    check_local_assertion_trace(DISTINCT, &[(true, assertion, Verdict::Undecided)]);
+    check_assertion_trace(DISTINCT, &[(true, assertion, Verdict::Undecided, true)]);
 }
 
 /// The timestamp is well typed, but the value reader cannot represent its
 /// precision. An unrelated edge preserves that obstacle to the model.
 #[test]
 fn unavailable_literal_keeps_unrelated_fact_writes_local() {
-    let initial = r#":d a owl:DatatypeProperty .
-        :x :d "2000-01-01T00:00:00.0000000000000000002Z"^^xsd:dateTimeStamp ."#;
+    let unreadable = r#":x :d "2000-01-01T00:00:00.0000000000000000002Z"^^xsd:dateTimeStamp ."#;
+    let literal = raw_quads(unreadable).remove(0);
     let edge = raw_quads(":y :p :x .").remove(0);
-    check_local_assertion_trace(initial, &[(true, edge, Verdict::Undecided)]);
+    check_assertion_trace(
+        &format!(":d a owl:DatatypeProperty . {unreadable}"),
+        &[
+            (true, edge, Verdict::Undecided, true),
+            (false, literal, Verdict::Consistent, false),
+        ],
+    );
 }
 
-fn check_local_assertion_trace(initial: &str, edits: &[(bool, nrese_rdf::Quad, Verdict)]) {
+fn check_assertion_trace(initial: &str, edits: &[(bool, nrese_rdf::Quad, Verdict, bool)]) {
     let store = store(
         StoreConfig::in_memory(),
         &format!("{SINGLETON_SCHEMA} {initial}"),
@@ -642,7 +670,7 @@ fn check_local_assertion_trace(initial: &str, edits: &[(bool, nrese_rdf::Quad, V
             Verdict::Undecided
         }
     );
-    for (insert, quad, verdict) in edits {
+    for (insert, quad, verdict, local) in edits {
         let mut tx = store.engine().transaction();
         assert!(if *insert {
             tx.insert(quad.as_ref())
@@ -653,11 +681,14 @@ fn check_local_assertion_trace(initial: &str, edits: &[(bool, nrese_rdf::Quad, V
         let mut fresh = decide(&tx.pending_snapshot(), binding(), &|| false).unwrap();
         fresh.bind(identity);
         assert_eq!(fresh.verdict(), *verdict, "{quad}");
-        base = base
-            .maintain(&tx, identity, &|| false)
-            .unwrap()
-            .unwrap_or_else(|| panic!("the changed assertion is local: {quad}"));
-        base.assert_fresh(&fresh);
+        let maintained = base.maintain(&tx, identity, &|| false).unwrap();
+        assert_eq!(maintained.is_some(), *local, "{initial} / {quad}");
+        base = if let Some(maintained) = maintained {
+            maintained.assert_fresh(&fresh);
+            maintained
+        } else {
+            fresh
+        };
         tx.commit().unwrap();
     }
 }

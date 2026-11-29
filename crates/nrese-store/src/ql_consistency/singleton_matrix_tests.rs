@@ -138,6 +138,11 @@ fn baseline_matrix_and_flips() {
             r#":q a owl:DatatypeProperty ; rdfs:subPropertyOf :d . :d a owl:FunctionalProperty . :a :q "01"^^xsd:integer ; :d "1"^^xsd:integer ."#,
         ),
         (
+            "unavailable_alias_identity_with_difference",
+            r#":q a owl:DatatypeProperty ; rdfs:subPropertyOf :d . :d a owl:FunctionalProperty .
+               :a :q "01"^^xsd:integer ; :d "1"^^xsd:integer ; owl:differentFrom :b ."#,
+        ),
+        (
             "functional_distinct_values",
             r#":q a owl:DatatypeProperty ; rdfs:subPropertyOf :d . :d a owl:FunctionalProperty . :a :q "01"^^xsd:integer ; :d "2"^^xsd:integer ."#,
         ),
@@ -159,7 +164,11 @@ fn baseline_matrix_and_flips() {
             unresolved: &unresolved,
             custom_rules: id == "custom_rules",
         };
-        let result = if matches!(id, "unavailable_membership" | "unavailable_alias_identity") {
+        let missing_identity = matches!(
+            id,
+            "unavailable_alias_identity" | "unavailable_alias_identity_with_difference"
+        );
+        let result = if id == "unavailable_membership" || missing_identity {
             let (lexical, missing_membership) = if id == "unavailable_membership" {
                 (
                     "1000000000000000000000000000000000000000",
@@ -176,7 +185,7 @@ fn baseline_matrix_and_flips() {
             let evidence = ValueWithMissingRead {
                 term,
                 missing_membership,
-                missing_identity: id == "unavailable_alias_identity",
+                missing_identity,
             };
             decide_with_evidence(&snapshot, binding, &|| false, &evidence).unwrap()
         } else {

@@ -225,6 +225,7 @@ impl PublicationBasis {
         Some(if assessment.is_for(snapshot.asserted_identity()) {
             assessment
         } else {
+            tracing::error!("OWL 2 QL assessment does not match the asserted publication");
             crate::ql_consistency::QlAssessment::mismatched_binding()
         })
     }

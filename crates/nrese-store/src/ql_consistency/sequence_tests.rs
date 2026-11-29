@@ -18,7 +18,8 @@ fn product_matches_fresh_over_full_generated_sequences() {
 
 fn replay(mixed: usize, deletions: usize, shortcut_floor: usize) {
     let (mut batches, mut local_writes, mut shortcuts) = (0, 0, 0);
-    let (mut fresh_reads, mut fresh_with_witness, mut declined_local) = (0, 0, 0);
+    let (mut fresh_reads, mut fresh_with_witness) = (0, 0);
+    let mut declined_local = BTreeMap::<_, usize>::new();
     let budget = Budget::unlimited();
     for (stream, count, deletion_only) in [(3, mixed, false), (4, deletions, true)] {
         for index in 0..count {
@@ -64,12 +65,25 @@ fn replay(mixed: usize, deletions: usize, shortcut_floor: usize) {
                             base.maintain(&tx, publication, &|| false).unwrap()
                         {
                             local_writes += 1;
-                            declined_local += usize::from(matches!(
-                                base.decision,
-                                Decision::Undecided(UndecidedBasis::NoCheckedModel(
-                                    singleton::Decline::Schema
-                                ))
-                            ));
+                            if let Decision::Undecided(UndecidedBasis::NoCheckedModel(decline)) =
+                                &base.decision
+                            {
+                                use singleton::Decline;
+                                let has_model = base
+                                    .state
+                                    .as_ref()
+                                    .is_some_and(|state| state.model.is_some());
+                                let kind = match decline {
+                                    Decline::Schema => "schema",
+                                    Decline::Assertion if has_model => "individual_difference",
+                                    Decline::Assertion => "assertion",
+                                    Decline::UnreadableData => "unreadable_data",
+                                    Decline::Ineligible => "ineligible",
+                                    Decline::Identity => "identity",
+                                    Decline::Values => "values",
+                                };
+                                *declined_local.entry(kind).or_default() += 1;
+                            }
                             shortcuts += usize::from(
                                 base.supports.is_empty()
                                     && tx.inserted().next().is_none()
@@ -114,7 +128,7 @@ fn replay(mixed: usize, deletions: usize, shortcut_floor: usize) {
         }
     }
     println!(
-        "sequences={} batches={batches} fact_local={local_writes} declined_local={declined_local} fresh={fresh_reads} fresh_with_witness={fresh_with_witness} shortcuts={shortcuts}",
+        "sequences={} batches={batches} fact_local={local_writes} declined_local={declined_local:?} fresh={fresh_reads} fresh_with_witness={fresh_with_witness} shortcuts={shortcuts}",
         mixed + deletions
     );
     assert_eq!(batches, (mixed + deletions) * 20);

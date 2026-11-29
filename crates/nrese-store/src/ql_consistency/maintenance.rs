@@ -1038,13 +1038,10 @@ impl State {
                     Ok(model.model(publication, omissions))
                 } else {
                     use super::singleton::{Decline, eligible};
-                    // The fact guard requires an exact data value and preserves
-                    // the schema. Either obstacle survives a guarded write.
+                    // Guarded writes preserve a completed decline. A newly
+                    // eligible view still needs a check if the old one was skipped.
                     read_full = eligible(omissions)
-                        && !matches!(
-                            next.decline,
-                            Some(Decline::Schema | Decline::UnreadableData)
-                        );
+                        && matches!(next.decline, None | Some(Decline::Ineligible));
                     Ok(Err(next.decline.unwrap_or(Decline::Ineligible)))
                 }
             },

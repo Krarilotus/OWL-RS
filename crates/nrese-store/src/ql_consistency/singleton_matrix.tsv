@@ -34,6 +34,7 @@ custom_rules	Undecided	{OmittedPositive, CustomRules}
 top_data_superproperty	Undecided	{OmittedPositive}
 functional_alias	Undecided	{OmittedPositive, OmittedNegative}
 unavailable_alias_identity	Undecided	{OmittedPositive, OmittedNegative, Unsupported}
+unavailable_alias_identity_with_difference	Undecided	{OmittedPositive, OmittedNegative, Unsupported}
 functional_distinct_values	Undecided	{OmittedPositive, OmittedNegative}
 negative_alias_assertion	Undecided	{OmittedPositive, OmittedNegative}
 property_chain	Undecided	{OmittedPositive}
