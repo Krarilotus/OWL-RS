@@ -1156,7 +1156,14 @@ impl StoreService {
             unresolved: &unresolved,
             custom_rules,
         };
-        let assessment = crate::ql_consistency::decide_kept(snapshot, binding, stop, invalid, kept);
+        let assessment = crate::ql_consistency::decide_kept(
+            snapshot,
+            binding,
+            stop,
+            invalid,
+            kept,
+            self.config.ql_hub_degree,
+        );
         tracing::debug!(
             revision = snapshot.revision(),
             asserted = snapshot.len_in(ReadModel::Asserted),

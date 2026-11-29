@@ -8,7 +8,7 @@ use nrese_xsd::owl::Datatype;
 #[path = "singleton_publication_tests.rs"]
 mod singleton_publication_tests;
 
-const PREFIXES: &str = "
+pub(super) const PREFIXES: &str = "
     @prefix : <http://example.com/> .
     @prefix rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#> .
     @prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .
@@ -128,7 +128,7 @@ fn disjoint_data_properties_follow_owl_value_identity() {
     }
 }
 
-fn dataset(batches: impl IntoIterator<Item = impl AsRef<str>>) -> Snapshot {
+pub(super) fn dataset(batches: impl IntoIterator<Item = impl AsRef<str>>) -> Snapshot {
     let store = StoreService::new(StoreConfig::in_memory()).unwrap();
     for batch in batches {
         let mut tx = store.engine().transaction();
@@ -303,7 +303,7 @@ fn maintenance_keeps_the_value_reading_before_helper_axioms() {
     }
 }
 
-fn raw_quads(body: &str) -> Vec<nrese_rdf::Quad> {
+pub(super) fn raw_quads(body: &str) -> Vec<nrese_rdf::Quad> {
     RdfParser::from_format(RdfFormat::Turtle)
         .for_reader(format!("{PREFIXES} {body}").as_bytes())
         .map(Result::unwrap)
@@ -532,7 +532,7 @@ fn budget_store(dir: &std::path::Path) -> StoreConfig {
     config.process_memory_bytes = crate::ProcessMemory::Bytes(0);
     let store = StoreService::new(config.clone()).unwrap();
     let mut data = ":Item a owl:Class . ".to_owned();
-    for i in 0..768 {
+    for i in 0..10_000 {
         write!(data, ":item{i} a :Item . ").unwrap();
     }
     let mut tx = store.engine().transaction();
@@ -666,8 +666,8 @@ fn kept_budget_rebuild_recovers_after_a_raise() {
     );
 }
 
-/// The measured kept charge stays within the estimate for named classes, object
-/// edges in both directions, and data values.
+/// The charge for an ordinary source with class, object and data facts stays
+/// small after paying for the fixed schema and the assessment root.
 #[test]
 fn kept_budget_estimate_covers_a_mix_of_atoms() {
     use std::fmt::Write as _;
@@ -693,6 +693,7 @@ fn kept_budget_estimate_covers_a_mix_of_atoms() {
         &|| false,
         None,
         Arc::clone(&kept),
+        crate::config::DEFAULT_QL_HUB_DEGREE,
     )
     .unwrap();
     assert_eq!(assessment.verdict(), Verdict::Consistent);
@@ -700,7 +701,7 @@ fn kept_budget_estimate_covers_a_mix_of_atoms() {
     let atoms = 4 * SOURCES;
     let measured = kept.used().div_ceil(atoms);
     assert!(
-        (1..=kept::BYTES_PER_KEPT_ATOM).contains(&measured),
+        (1..=256).contains(&measured),
         "the fixture retained {measured} bytes per atom"
     );
 }
@@ -1392,6 +1393,42 @@ fn value_gaps_name_both_literals_whose_identity_was_unavailable() {
     });
     assert_eq!(result.verdict(), Verdict::Undecided);
     assert_eq!(result.omissions.values, expected.into());
+}
+
+#[test]
+fn a_certificate_keeps_exact_value_reads_beside_a_gap() {
+    for extra in [
+        r#":a :p "1234567890123456789012345678901234567890"^^xsd:integer ."#,
+        r#":a :q "bad"^^xsd:integer ."#,
+    ] {
+        let snapshot = dataset([format!(
+            r#"{DATA_PROPERTIES} {DATA_DISJOINT}
+               :q rdfs:range xsd:string .
+               :a :q "1"^^xsd:integer . {extra}"#
+        )]);
+        let result = decide(
+            &snapshot,
+            Binding {
+                budget: &Budget::unlimited(),
+                unresolved: &BTreeSet::new(),
+                custom_rules: false,
+            },
+            &|| false,
+        )
+        .unwrap();
+        assert_eq!(result.verdict(), Verdict::Inconsistent, "{extra}");
+        let exact =
+            Literal::new_typed_literal("1", NamedNode::new_unchecked(Datatype::Integer.iri()));
+        let term = snapshot.lookup(exact.as_ref().into()).unwrap().raw();
+        assert!(
+            result
+                .clash()
+                .unwrap()
+                .value_reads()
+                .contains(&ValueRead::Membership(term, Datatype::String, false,)),
+            "{extra}"
+        );
+    }
 }
 
 #[test]

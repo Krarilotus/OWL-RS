@@ -467,15 +467,12 @@ impl Compiled {
 
     /// The seeds of an asserted `d(a, v)`: `∃d'.G` for every `d ⊑* d'` and `G ∋ val(v)`.
     pub fn data_seeds(&self, d: &str, v: &Value) -> Vec<Concept> {
-        let ups = self
-            .upd
-            .get(d)
-            .cloned()
-            .unwrap_or_else(|| [d.to_owned()].into());
+        let supers = self.upd.get(d);
         self.bc_data
             .iter()
             .filter(|(e, g)| {
-                ups.contains(e) && datatype::meet(g).is_some_and(|tg| datatype::member(v, tg))
+                supers.map_or(e == d, |properties| properties.contains(e))
+                    && datatype::meet(g).is_some_and(|tg| datatype::member(v, tg))
             })
             .map(|(e, g)| Concept::DataExists(e.clone(), g.clone()))
             .collect()
@@ -691,10 +688,28 @@ pub fn singleton(n: &str) -> String {
     format!("{{{}}}", id(n))
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum Atom {
     Class(Concept),
     Data(String, Value),
+}
+
+impl Ord for Atom {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        use std::cmp::Ordering;
+        match (self, other) {
+            (Self::Class(left), Self::Class(right)) => left.cmp(right),
+            (Self::Class(_), Self::Data(..)) => Ordering::Less,
+            (Self::Data(..), Self::Class(_)) => Ordering::Greater,
+            (Self::Data(left, a), Self::Data(right, b)) => a.cmp(b).then_with(|| left.cmp(right)),
+        }
+    }
+}
+
+impl PartialOrd for Atom {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
 }
 
 impl Atom {
@@ -787,15 +802,17 @@ impl ABox {
     }
 
     pub(super) fn source_closure(&self, c: &Compiled, x: &str) -> BTreeSet<Concept> {
-        c.cl(self
-            .atoms
-            .get(x)
-            .into_iter()
-            .flatten()
-            .flat_map(|atom| match atom {
-                Atom::Class(concept) => vec![concept.clone()],
-                Atom::Data(property, value) => c.data_seeds(property, value),
-            }))
+        Self::closure_of(c, self.atoms.get(x).into_iter().flatten())
+    }
+
+    pub(super) fn closure_of<'a>(
+        c: &Compiled,
+        atoms: impl Iterator<Item = &'a Atom>,
+    ) -> BTreeSet<Concept> {
+        c.cl(atoms.flat_map(|atom| match atom {
+            Atom::Class(concept) => vec![concept.clone()],
+            Atom::Data(property, value) => c.data_seeds(property, value),
+        }))
     }
 
     pub(super) fn source_keys(
@@ -808,12 +825,33 @@ impl ABox {
         let Some(atoms) = self.atoms.get(x) else {
             return;
         };
+        Self::keys_at(c, x, closure, atoms.iter(), keys);
+    }
+
+    pub(super) fn keys_at<'a>(
+        c: &Compiled,
+        x: &str,
+        closure: &BTreeSet<Concept>,
+        atoms: impl Iterator<Item = &'a Atom>,
+        keys: &mut KeySupports,
+    ) {
         bind(keys, c.clash(closure), &[x.to_owned()]);
+        Self::data_keys_at(c, x, atoms, keys);
+    }
+
+    pub(super) fn data_keys_at<'a>(
+        c: &Compiled,
+        x: &str,
+        atoms: impl Iterator<Item = &'a Atom>,
+        keys: &mut KeySupports,
+    ) {
         // Range membership and disjoint properties on asserted values.
         let disjoint_properties = std::cell::OnceCell::new();
         let mut values = BTreeMap::<&Value, Vec<&String>>::new();
         for a in atoms {
             let Atom::Data(d, v) = a else { continue };
+            #[cfg(test)]
+            DATA_KEY_ATOMS.with(|count| count.set(count.get() + 1));
             let Some(supers) = c.upd.get(d) else { continue };
             for e in supers {
                 for g in c.rng.get(e).into_iter().flatten() {
@@ -845,6 +883,7 @@ impl ABox {
                 for &right in &properties[i + 1..] {
                     #[cfg(test)]
                     super::tests::DATA_DISJOINTNESS_PAIRS.with(|count| count.set(count.get() + 1));
+                    let (left, right) = (left.min(right), left.max(right));
                     let denials = property_pairs.entry((left, right)).or_insert_with(|| {
                         c.upd
                             .get(left)
@@ -896,26 +935,24 @@ impl ABox {
         }
     }
 
-    pub(super) fn all_keys(
+    pub(super) fn edge_keys(
         &self,
         c: &Compiled,
         keys: &mut KeySupports,
         stop: &dyn Fn() -> bool,
-        mut keep: impl FnMut(&str, BTreeSet<Concept>),
     ) -> crate::StoreResult<()> {
         merge_keys(keys, &self.differences);
-        for x in self.atoms.keys() {
-            super::check_stop(stop)?;
-            let closure = self.source_closure(c, x);
-            self.source_keys(c, x, &closure, keys);
-            keep(x, closure);
-        }
         for pair in self.edges.keys() {
             super::check_stop(stop)?;
             self.pair_keys(c, pair, keys);
         }
         Ok(())
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(super) static DATA_KEY_ATOMS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 pub(super) fn merge_keys(into: &mut KeySupports, from: &KeySupports) {
@@ -926,6 +963,9 @@ pub(super) fn merge_keys(into: &mut KeySupports, from: &KeySupports) {
     }
 }
 
+#[cfg(test)]
+include!("kernel_oracle_tests.rs");
+
 /// All schema and named keys, including keys alongside an already violated denial.
 #[cfg(test)]
 pub(super) fn all_keys(
@@ -933,13 +973,13 @@ pub(super) fn all_keys(
     stop: &dyn Fn() -> bool,
 ) -> crate::StoreResult<KeySupports> {
     let compiled = Compiled::new(items, stop)?;
-    let mut abox = ABox::default();
+    let mut oracle = Oracle::default();
     for item in items.iter().filter(|item| item.abox()) {
         super::check_stop(stop)?;
-        abox.add(item);
+        oracle.add(item);
     }
     let mut keys = KeySupports::new();
     compiled.schema_keys(&mut keys);
-    abox.all_keys(&compiled, &mut keys, stop, |_, _| {})?;
+    oracle.all_keys(&compiled, &mut keys, stop, |_, _| {})?;
     Ok(keys)
 }
