@@ -926,8 +926,8 @@ impl State {
                 let Some(selected) = super::admission::selected_delta(stmt, &clause) else {
                     return Ok(None);
                 };
-                if let Some((property, term, value)) = selected {
-                    model_changes.push((insert, property, term, value));
+                if let Some(change) = selected {
+                    model_changes.push((insert, change));
                 }
             }
             added |= insert;

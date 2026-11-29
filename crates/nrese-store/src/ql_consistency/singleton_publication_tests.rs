@@ -582,6 +582,78 @@ fn a_schema_decline_keeps_fact_writes_local() {
     maintained.assert_fresh(&fresh);
 }
 
+const DISTINCT: &str = ":a owl:differentFrom :b .";
+const SINGLETON_SCHEMA: &str = ":A a owl:Class . :p a owl:ObjectProperty, owl:TransitiveProperty .";
+
+/// The remaining graph copy still rules out the singleton. Removing the
+/// last copy restores it, without rereading the selected ontology.
+#[test]
+fn individual_difference_tracks_graph_copies_locally() {
+    check_difference_trace(
+        "",
+        &[
+            (true, DISTINCT, Verdict::Undecided),
+            (true, ":g { :a owl:differentFrom :b . }", Verdict::Undecided),
+            (false, DISTINCT, Verdict::Undecided),
+            (
+                false,
+                ":g { :a owl:differentFrom :b . }",
+                Verdict::Consistent,
+            ),
+        ],
+    );
+}
+
+/// A difference already in the asserted store still rules out the singleton
+/// after adding an unrelated class assertion through the maintained path.
+#[test]
+fn individual_difference_keeps_unrelated_fact_writes_local() {
+    check_difference_trace(DISTINCT, &[(true, ":a a :A .", Verdict::Undecided)]);
+}
+
+fn check_difference_trace(initial: &str, edits: &[(bool, &str, Verdict)]) {
+    let store = store(
+        StoreConfig::in_memory(),
+        &format!("{SINGLETON_SCHEMA} {initial}"),
+    );
+    let budget = Budget::unlimited();
+    let unresolved = BTreeSet::new();
+    let binding = || Binding {
+        budget: &budget,
+        unresolved: &unresolved,
+        custom_rules: false,
+    };
+    let mut base = decide(&store.engine().snapshot(), binding(), &|| false).unwrap();
+    assert_eq!(
+        base.verdict(),
+        if initial.is_empty() {
+            Verdict::Consistent
+        } else {
+            Verdict::Undecided
+        }
+    );
+    for &(insert, data, verdict) in edits {
+        let mut tx = store.engine().transaction();
+        for quad in raw_quads(data) {
+            assert!(if insert {
+                tx.insert(quad.as_ref())
+            } else {
+                tx.remove(quad.as_ref())
+            });
+        }
+        let identity = tx.asserted_identity_after();
+        let mut fresh = decide(&tx.pending_snapshot(), binding(), &|| false).unwrap();
+        fresh.bind(identity);
+        assert_eq!(fresh.verdict(), verdict, "{data}");
+        base = base
+            .maintain(&tx, identity, &|| false)
+            .unwrap()
+            .unwrap_or_else(|| panic!("the changed assertion is local: {data}"));
+        base.assert_fresh(&fresh);
+        tx.commit().unwrap();
+    }
+}
+
 /// A stale model attachment makes the published QL reading undecided.
 #[test]
 fn a_mismatched_model_reports_undecided() {

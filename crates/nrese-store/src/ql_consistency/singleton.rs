@@ -11,6 +11,7 @@ use nrese_owl::{
 };
 use nrese_xsd::owl::{Datatype, Value};
 
+use super::admission::SelectedDelta;
 use super::kept::{Heap, reserve};
 use super::witness::Evidence;
 use super::{Cause, Omissions, check_stop};
@@ -489,6 +490,7 @@ pub(super) struct Checked {
     failures: usize,
     exceeded_bounds: usize,
     missing_identity: BTreeSet<Term>,
+    difference_supports: usize,
 }
 
 impl Checked {
@@ -506,6 +508,9 @@ impl Checked {
         publication: AssertedIdentity,
         omissions: &mut Omissions,
     ) -> Result<BoundModel, Decline> {
+        if self.difference_supports != 0 {
+            return Err(Decline::Assertion);
+        }
         for &term in &self.missing_identity {
             omissions.value_gap(term, Cause::Unsupported);
         }
@@ -526,7 +531,7 @@ impl Checked {
 
     pub(super) fn advance(
         &self,
-        changes: impl IntoIterator<Item = (bool, Term, Term, Value)>,
+        changes: impl IntoIterator<Item = (bool, SelectedDelta)>,
         stop: &dyn Fn() -> bool,
     ) -> StoreResult<Option<Self>> {
         if !self.missing_identity.is_empty() {
@@ -535,8 +540,21 @@ impl Checked {
         let mut next = self.clone();
         let mut dirty = BTreeSet::new();
         let mut ranges = None;
-        for (insert, property, term, value) in changes {
+        for (insert, change) in changes {
             check_stop(stop)?;
+            let (property, term, value) = match change {
+                SelectedDelta::Data(property, term, value) => (property, term, value),
+                SelectedDelta::Difference => {
+                    if insert {
+                        next.difference_supports += 1;
+                    } else if let Some(remaining) = next.difference_supports.checked_sub(1) {
+                        next.difference_supports = remaining;
+                    } else {
+                        return Ok(None);
+                    }
+                    continue;
+                }
+            };
             if self.plan.allowed.get(&property).is_some_and(|constraints| {
                 let evaluated = ranges.get_or_insert_with(|| {
                     self.plan
@@ -612,6 +630,7 @@ struct Draft {
     rows: BTreeMap<Term, Row>,
     failures: usize,
     missing_identity: BTreeSet<Term>,
+    difference_supports: usize,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -651,6 +670,7 @@ pub(super) fn check(
         rows,
         failures,
         missing_identity,
+        difference_supports,
     } = draft;
     let allowed_bytes = super::kept::tree_bytes::<(Term, Vec<RangeId>)>(allowed.len())
         + allowed
@@ -701,6 +721,7 @@ pub(super) fn check(
         failures,
         exceeded_bounds,
         missing_identity,
+        difference_supports,
     }))
 }
 
@@ -713,9 +734,16 @@ fn prepare(
     let ontology = selected.ontology;
     let mut schema = Schema::default();
     let mut fact_dependent = false;
+    let mut difference_supports = 0;
     for (at, axiom) in ontology.axioms.iter().enumerate() {
         if stop() {
             return Err(Decline::Assertion);
+        }
+        if matches!(axiom, Axiom::DifferentIndividuals(..)) {
+            // The fixed interpretation fails while any difference is asserted.
+            // Keep the plan so deleting the last support can restore the model.
+            difference_supports += ontology.sources[at].len().max(1);
+            continue;
         }
         let assertion = matches!(
             axiom,
@@ -725,7 +753,6 @@ fn prepare(
                 | Axiom::NegativeObjectPropertyAssertion(..)
                 | Axiom::NegativeDataPropertyAssertion(..)
                 | Axiom::SameIndividual(..)
-                | Axiom::DifferentIndividuals(..)
         );
         schema.axiom(ontology, at, stop).ok_or(if assertion {
             Decline::Assertion
@@ -911,6 +938,7 @@ fn prepare(
         rows,
         failures,
         missing_identity,
+        difference_supports,
     })
 }
 

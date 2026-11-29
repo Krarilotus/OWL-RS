@@ -113,20 +113,26 @@ pub(super) struct SelectedData {
     pub(super) value: Option<nrese_xsd::owl::Value>,
 }
 
+pub(super) enum SelectedDelta {
+    Data(Term, Term, nrese_xsd::owl::Value),
+    Difference,
+}
+
 /// Read a touched assertion after the fixed-schema guard has checked its
 /// mapping and selected form. Data assertions keep their lexical term for
 /// support counting even when two spellings denote the same value.
 pub(super) fn selected_delta(
     statement: Statement,
     clause: &Clause,
-) -> Option<Option<(Term, Term, nrese_xsd::owl::Value)>> {
+) -> Option<Option<SelectedDelta>> {
     match clause {
         Clause::ClassAssertion(..) | Clause::ObjectAssertion(..) => Some(None),
-        Clause::DataAssertion(_, _, value) => Some(Some((
+        Clause::DataAssertion(_, _, value) => Some(Some(SelectedDelta::Data(
             statement.triple[1],
             statement.triple[2],
             value.clone(),
         ))),
+        Clause::Different(..) => Some(Some(SelectedDelta::Difference)),
         _ => None,
     }
 }
