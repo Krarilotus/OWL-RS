@@ -385,14 +385,18 @@ impl AppState {
     /// after a restart too; the configured reasoning stays the other repositories'.
     pub fn patch_repository_settings(
         &self,
+        publication: nrese_store::RecordPublication,
         edit: impl FnOnce(
             &crate::repository_config::RepositorySettings,
         ) -> Result<
             crate::repository_config::RepositorySettings,
             crate::repositories::CatalogError,
         >,
-    ) -> Result<(), ApiError> {
-        Ok(self.shared.repositories.patch(self.repository_id(), edit)?)
+    ) -> Result<(crate::repository_config::RepositorySettings, &'static str), ApiError> {
+        Ok(self
+            .shared
+            .repositories
+            .patch_recording(self.repository_id(), edit, publication)?)
     }
 
     pub fn mark_ready(&self) {

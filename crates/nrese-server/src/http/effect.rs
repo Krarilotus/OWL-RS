@@ -67,8 +67,11 @@ fn spawn<T: Clone + Send + Sync + 'static, H: Send + 'static>(
     end
 }
 
+pub(super) const UNKNOWN_OUTCOME: &str =
+    "whether it was applied is unknown: read the data before sending it again";
+
 pub(super) fn unknown() -> ApiError {
-    ApiError::internal("whether it was applied is unknown: read the data before sending it again")
+    ApiError::internal(UNKNOWN_OUTCOME)
 }
 
 pub(super) enum LostCancel<'a> {
@@ -143,10 +146,10 @@ pub(super) async fn run<H: Send + 'static>(
             Err(ApiError::timeout(timeout_message))
         }
         Some(End::Fallback(Some(MutationState::Pending))) => Err(ApiError::internal(
-            "not run: nothing of this write was applied; send it again",
+            "the requested change was not published; send it again",
         )),
         Some(End::Fallback(Some(MutationState::Committing | MutationState::Ended))) => {
-            Err(ApiError::internal("nothing of this write was published"))
+            Err(ApiError::internal("the requested change was not published"))
         }
         Some(End::Fallback(Some(MutationState::Published))) => {
             ticket.published().ok_or_else(unknown)

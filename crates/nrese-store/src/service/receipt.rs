@@ -1,0 +1,332 @@
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
+
+use serde::Serialize;
+
+use super::{PublicationBasis, StoreService};
+use crate::ShaclGate;
+use crate::StoreError;
+use crate::config::GateSeverity;
+use crate::mutation::disposition::Route;
+use crate::mutation::{MutationError, MutationTicket, evidence};
+
+/// Why a publication did not get a SHACL check.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ShaclCause {
+    NoShapes,
+    ShapesChange,
+    Import,
+    Rebuild,
+    Ungated,
+}
+
+impl ShaclCause {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::NoShapes => "no-shapes",
+            Self::ShapesChange => "shapes-change",
+            Self::Import => "import",
+            Self::Rebuild => "rebuild",
+            Self::Ungated => "ungated",
+        }
+    }
+}
+
+/// The gate's decision for one publication.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(tag = "kind", content = "cause", rename_all = "snake_case")]
+pub enum ReceiptKind {
+    Checked,
+    Marked(ShaclCause),
+    NotAWrite,
+    Replica,
+    Unknown,
+    Off,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(transparent)]
+pub struct Receipt(ReceiptKind);
+
+impl Receipt {
+    pub const fn kind(self) -> ReceiptKind {
+        self.0
+    }
+}
+
+/// The change a write actually installed. Acknowledging an unchanged commit is a no-op.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum WriteEffect {
+    #[default]
+    NothingPublished,
+    Published {
+        revision: u64,
+        receipt: Receipt,
+    },
+}
+
+impl WriteEffect {
+    pub fn revision(self) -> Option<u64> {
+        match self {
+            Self::NothingPublished => None,
+            Self::Published { revision, .. } => Some(revision),
+        }
+    }
+}
+
+/// The answer's own publication, held independently of its worker.
+#[derive(Debug)]
+pub struct Publication(Arc<Install>);
+
+/// The worker's end of a publication record. A request consumes this end once.
+#[derive(Default)]
+pub struct RecordPublication(Arc<Install>);
+
+#[derive(Debug, Default)]
+struct Install {
+    receipt: OnceLock<Receipt>,
+    revision: AtomicU64,
+    ready: AtomicBool,
+}
+
+impl Publication {
+    pub fn record() -> (Self, RecordPublication) {
+        let writer = RecordPublication::default();
+        (Self(writer.0.clone()), writer)
+    }
+
+    pub fn effect(&self) -> WriteEffect {
+        if self.0.ready.load(Ordering::Acquire) {
+            WriteEffect::Published {
+                revision: self.0.revision.load(Ordering::Relaxed),
+                receipt: *self
+                    .0
+                    .receipt
+                    .get()
+                    .expect("the install note has a receipt"),
+            }
+        } else {
+            WriteEffect::NothingPublished
+        }
+    }
+}
+
+impl RecordPublication {
+    /// Prepare before entering the engine. Its note takes no lock, allocates
+    /// nothing, performs no I/O and never calls the engine.
+    pub(crate) fn note(&self, receipt: Receipt) -> nrese_engine::CommitPublication<'static> {
+        self.0
+            .receipt
+            .set(receipt)
+            .expect("one note per publication");
+        let install = Arc::clone(&self.0);
+        Box::new(move |revision| {
+            install.revision.store(revision, Ordering::Relaxed);
+            install.ready.store(true, Ordering::Release);
+        })
+    }
+
+    pub(crate) fn installed(&self) -> bool {
+        self.0.ready.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn rolled_back(&self) {
+        self.0.ready.store(false, Ordering::Release);
+    }
+}
+
+// An arbitrary snapshot can carry its base's certificate. Its receipt is readable
+// only through `published_receipt`, which takes the engine's installed version.
+pub(super) struct PublicationReceipt(Receipt);
+
+impl PublicationReceipt {
+    pub(super) const fn new(receipt: Receipt) -> Self {
+        Self(receipt)
+    }
+}
+
+impl StoreService {
+    pub(super) const OPEN_RECEIPT: Receipt = Receipt(ReceiptKind::Unknown);
+    pub(super) const REPLICA_RECEIPT: Receipt = Receipt(ReceiptKind::Replica);
+
+    pub(super) fn import_receipt(&self) -> Receipt {
+        self.make_receipt(ReceiptKind::Marked(ShaclCause::Import))
+    }
+
+    pub(super) fn rebuild_receipt(&self) -> Receipt {
+        self.make_receipt(ReceiptKind::Marked(ShaclCause::Rebuild))
+    }
+
+    pub(super) fn ungated_receipt(&self) -> Receipt {
+        self.make_receipt(ReceiptKind::Marked(ShaclCause::Ungated))
+    }
+
+    pub fn published_receipt(&self) -> Receipt {
+        let snapshot = self.engine.snapshot();
+        PublicationBasis::of(&snapshot)
+            .expect("a store installs its basis before serving")
+            .shacl_receipt
+            .0
+    }
+
+    fn make_receipt(&self, kind: ReceiptKind) -> Receipt {
+        Receipt(if self.config.shacl_gate == ShaclGate::Off {
+            ReceiptKind::Off
+        } else {
+            kind
+        })
+    }
+
+    pub(super) fn republication_receipt(
+        &self,
+        before: Option<nrese_engine::TermId>,
+        after: Option<nrese_engine::TermId>,
+    ) -> Receipt {
+        self.make_receipt(if before == after {
+            ReceiptKind::NotAWrite
+        } else {
+            ReceiptKind::Marked(ShaclCause::Rebuild)
+        })
+    }
+}
+
+impl StoreService {
+    /// The SHACL commit gate (C2): validates what the transaction's changes can affect,
+    /// after reasoning, and rejects the commit if the policy says so. It runs on the write's
+    /// `resources` (its cancellation and envelope). A validation they stop fails the write
+    /// as `stopped` maps it, under every policy: it is no verdict on the data, so neither a
+    /// rejection nor a warning to commit past.
+    ///
+    /// A restricted committer is told what `restricted` tells of its view ([`evidence`]).
+    pub(crate) fn shacl_gate(
+        &self,
+        tx: &nrese_engine::Transaction<'_>,
+        ticket: &MutationTicket,
+        resources: &nrese_sparql::Resources,
+        store_error: impl Fn(StoreError) -> MutationError,
+        view: &evidence::EvidenceView<'_, '_>,
+        restricted: impl FnOnce(
+            &evidence::EvidenceView<'_, '_>,
+            &nrese_engine::Snapshot,
+        ) -> evidence::Draft,
+    ) -> Result<(Receipt, Option<crate::shacl::ShapesCounted>), MutationError> {
+        use crate::ReceiptKind;
+        use crate::shacl::Introduced;
+        let gate = self.config().shacl_gate;
+        if tx.pending() == (0, 0) && tx.inferred_pending() == (0, 0) {
+            // The engine will acknowledge this without installing another basis.
+            return Ok((self.make_receipt(ReceiptKind::NotAWrite), None));
+        }
+        let shapes_graph = &self.config().shapes_graph;
+        let compile_error = |error, managed| {
+            if gate != ShaclGate::Off
+                && matches!(error, StoreError::ShaclShapes(_))
+                && !view.reads_graph(shapes_graph)
+            {
+                return view.hidden_shacl();
+            }
+            let error = view.shapes_error(shapes_graph, error);
+            if managed {
+                return store_error(error);
+            }
+            match error {
+                StoreError::ShaclShapes(problems) => MutationError::ShaclShapesUnusable(problems),
+                error => MutationError::Gate(error.to_string()),
+            }
+        };
+        let candidate = crate::shacl::managed_shapes(tx, shapes_graph, ticket)
+            .map_err(|error| compile_error(error, true))?;
+        let count = candidate
+            .as_ref()
+            .map(|shapes| crate::shacl::ShapesCounted(Ok((shapes.len(), shapes.is_vacuous()))));
+        if gate == ShaclGate::Off {
+            return Ok((self.make_receipt(ReceiptKind::Off), count));
+        }
+        let report = match crate::shacl::introduced(tx, shapes_graph, resources, ticket, candidate)
+        {
+            Ok(report) => report,
+            Err(error @ StoreError::SparqlEvaluation(_)) => return Err(store_error(error)),
+            Err(error) => {
+                ticket.claim_error()?;
+                return Err(compile_error(error, false));
+            }
+        };
+        let (kind, difference) = match report {
+            Introduced::Checked(report, pending) => (ReceiptKind::Checked, Some((report, pending))),
+            Introduced::Unchecked(cause, difference) => {
+                let disposition = if difference.is_some() {
+                    crate::ShaclCause::ShapesChange
+                } else {
+                    cause
+                };
+                if let Some(kind) = self.dispose(Route::Shacl(disposition)).refusal() {
+                    ticket.claim_error()?;
+                    if !view.reads_graph(shapes_graph) {
+                        return Err(view.hidden_shacl());
+                    }
+                    let draft = || evidence::Draft {
+                        kind,
+                        detail: format!(
+                            "the write is refused: the SHACL gate could not check it ({}). Set gates.undecided to mark to accept it marked.",
+                            cause.as_str()
+                        ),
+                        explanation: None,
+                        attribution: None,
+                        shacl: None,
+                    };
+                    return Err(MutationError::Rejected(Box::new(
+                        view.reject(draft, |_| draft()),
+                    )));
+                }
+                (ReceiptKind::Marked(cause), difference)
+            }
+        };
+        let receipt = (Receipt(kind), count);
+        let Some((report, pending)) = difference else {
+            return Ok(receipt);
+        };
+        if report.results.is_empty() && report.failures.is_empty() {
+            return Ok(receipt);
+        }
+        let rejects = |result: &nrese_shacl::ValidationResult| matches!(gate, ShaclGate::Enforce(least) if severity(result.severity.as_str()) >= least);
+        if matches!(gate, ShaclGate::Enforce(_))
+            && (!report.failures.is_empty() || report.results.iter().any(rejects))
+        {
+            ticket.claim_error()?;
+            if !view.reads_graph(shapes_graph) {
+                return Err(view.hidden_shacl());
+            }
+            let full = || {
+                crate::shacl::refusal(
+                    report,
+                    rejects,
+                    self.config().shacl_reject_results,
+                    &resources.memory,
+                    false,
+                    || true,
+                )
+                .expect("the gate rejected a result or a validation failure")
+            };
+            let reject = view.reject(full, |view| restricted(view, &pending));
+            Err(MutationError::Rejected(Box::new(reject)))
+        } else {
+            tracing::warn!(
+                "{} (SHACL gate: not rejected)",
+                crate::shacl::reported(report)
+            );
+            Ok(receipt)
+        }
+    }
+}
+
+/// A SHACL result's severity, as the gate's policy ranks it (a shape's own severity IRI
+/// ranks as a violation).
+pub(crate) fn severity(iri: &str) -> GateSeverity {
+    match iri {
+        "http://www.w3.org/ns/shacl#Info" => GateSeverity::Info,
+        "http://www.w3.org/ns/shacl#Warning" => GateSeverity::Warning,
+        _ => GateSeverity::Violation,
+    }
+}

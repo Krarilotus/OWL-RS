@@ -469,6 +469,91 @@
         ],
         "type": "object"
       },
+      "ImportCause": {
+        "enum": [
+          "import",
+          "rebuild"
+        ],
+        "type": "string"
+      },
+      "ImportEffect": {
+        "oneOf": [
+          {
+            "properties": {
+              "kind": {
+                "enum": [
+                  "nothing_published"
+                ],
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "kind": {
+                "enum": [
+                  "published"
+                ],
+                "type": "string"
+              },
+              "receipt": {
+                "$ref": "#/components/schemas/ImportReceipt"
+              },
+              "revision": {
+                "format": "int64",
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "revision",
+              "receipt",
+              "kind"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "ImportReceipt": {
+        "oneOf": [
+          {
+            "properties": {
+              "kind": {
+                "enum": [
+                  "off"
+                ],
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "cause": {
+                "$ref": "#/components/schemas/ImportCause"
+              },
+              "kind": {
+                "enum": [
+                  "marked"
+                ],
+                "type": "string"
+              }
+            },
+            "required": [
+              "cause",
+              "kind"
+            ],
+            "type": "object"
+          }
+        ]
+      },
       "ImportReport": {
         "properties": {
           "deleted": {
@@ -498,6 +583,9 @@
               "string",
               "null"
             ]
+          },
+          "load_effect": {
+            "$ref": "#/components/schemas/ImportEffect"
           },
           "parsed": {
             "description": "Statements parsed, duplicates included.",
@@ -536,6 +624,7 @@
         },
         "required": [
           "revision",
+          "load_effect",
           "parsed",
           "inserted",
           "deleted",
@@ -634,7 +723,7 @@
             ]
           },
           "report": {
-            "description": "Its report when done. A failed import that stopped unexpectedly after its load\nreturned has one too, with the `revision` the store serves, beside its `error`; one\nwhose step after the load returned an error (its reasoning, say) has the `error` alone.",
+            "description": "Its report when done. A failed import whose load's effect is known keeps it\nbeside its `error`.",
             "type": [
               "object",
               "null"

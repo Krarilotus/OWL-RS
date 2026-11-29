@@ -199,7 +199,7 @@ fn consistency_at(
         consistency: checked.clone(),
         left_out: Some(left_out(ontology.value(), &consistency::nameless)),
     };
-    crate::service::ReadBasis::record_dl(snapshot, status.clone());
+    crate::service::PublicationBasis::record_dl(snapshot, status.clone());
     if snapshot.same_version(&store.engine().snapshot()) {
         store.dl().record(status);
     }
@@ -211,7 +211,7 @@ fn consistency_at(
 /// there where it holds an ill-typed literal ([`gate::ILL_TYPED`]) or the search for one stopped
 /// ([`UNCHECKED`], never recorded: a later read searches again).
 fn consistency_known(store: &StoreService, snapshot: &Snapshot, view: &View) -> Option<Verdict> {
-    match crate::service::ReadBasis::dl_status(snapshot) {
+    match crate::service::PublicationBasis::dl_status(snapshot) {
         Some(status) => Some(status.consistency.verdict),
         _ if !(view.proves_consistency || view.rules && super::bounds::rules_prove(snapshot)) => {
             None
@@ -656,7 +656,7 @@ fn reads_differently(store: &StoreService, at: Revision<'_>) -> Option<String> {
     // Named where its commit wrote it: only a reader of every graph is given the status this
     // reason is in (`status_for_its_reader`, service.rs). U1's proof of consistency is no
     // record: it says nothing of what the rules read beyond the ontology (an unused structure).
-    let left_out = crate::service::ReadBasis::left_out(snapshot);
+    let left_out = crate::service::PublicationBasis::left_out(snapshot);
     // A pending read's record is its base's: one that tells nothing says nothing of pending
     // changes that may change what the reader reads (a node typed the ontology reads its
     // statements otherwise, a literal gives an object property a second kind), so it reads
@@ -667,7 +667,7 @@ fn reads_differently(store: &StoreService, at: Revision<'_>) -> Option<String> {
         (Some(None), Some(None)) if keeps_record => return None,
         _ => {}
     }
-    let basis = crate::service::ReadBasis::of(snapshot).filter(|_| !pending);
+    let basis = crate::service::PublicationBasis::of(snapshot).filter(|_| !pending);
     let marked = || basis.map(|basis| basis.omission.lock().unwrap_or_else(|p| p.into_inner()));
     if let Some(why) = marked().and_then(|mark| mark.clone()) {
         return why;

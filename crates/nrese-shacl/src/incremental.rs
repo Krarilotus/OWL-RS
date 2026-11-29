@@ -350,7 +350,7 @@ fn validate_data_full<V: ReadView + Sync>(
     data: Selection,
     resources: &Resources,
 ) -> Result<ValidationReport, QueryEvaluationError> {
-    let (mut results, failures, held) =
+    let ((mut results, failures, held), _) =
         validate_full_difference(before, Some(shapes), after, shapes, data, resources)?;
     // Change reports are sets in raw result order.
     results.sort_unstable();
@@ -385,11 +385,24 @@ pub fn validate_shapes_change<V: ValidationView>(
     data: Selection,
     resources: &Resources,
 ) -> Result<ValidationReport, QueryEvaluationError> {
+    validate_shapes_change_with_outcome(before, shapes_before, after, shapes_after, data, resources)
+        .map(|(report, _)| report)
+}
+
+/// The introduced findings, and whether the full validation of `after` found nothing.
+pub fn validate_shapes_change_with_outcome<V: ValidationView>(
+    before: &V,
+    shapes_before: Option<&V::Compiled>,
+    after: &V,
+    shapes_after: &V::Compiled,
+    data: Selection,
+    resources: &Resources,
+) -> Result<(ValidationReport, bool), QueryEvaluationError> {
     let before = prepare(before)?;
     let after = prepare(after)?;
     let (before, after) = (before.reader, after.reader);
     let shapes_after = shapes_after.borrow();
-    let (later, failures, held_after) = validate_full_difference(
+    let ((later, failures, held_after), clean) = validate_full_difference(
         before,
         shapes_before.map(Borrow::borrow),
         after,
@@ -400,7 +413,7 @@ pub fn validate_shapes_change<V: ValidationView>(
     // The raw results are freed as they are decoded, then their charges returned.
     let report = decode(after, shapes_after, later, failures, resources);
     drop(held_after);
-    report
+    report.map(|report| (report, clean))
 }
 
 fn validate_full_difference<V: ReadView + Sync>(
@@ -410,11 +423,12 @@ fn validate_full_difference<V: ReadView + Sync>(
     shapes_after: &Shapes,
     data: Selection,
     resources: &Resources,
-) -> Result<validate::Kept, QueryEvaluationError> {
+) -> Result<(validate::Kept, bool), QueryEvaluationError> {
     // Its results are compared only where there were shapes before.
     let compares = shapes_before.is_some();
     let (raw, failures, held_after) =
         validate::validate_raw(after, shapes_after, data, resources, compares)?;
+    let clean = raw.is_empty() && failures.list.is_empty();
     // Declared after their charge, so dropped before it, whatever the outcome.
     let mut later = raw;
     if let Some(shapes_before) = shapes_before
@@ -432,7 +446,7 @@ fn validate_full_difference<V: ReadView + Sync>(
         drop(held_before);
         later = kept?;
     }
-    Ok((later, failures, held_after))
+    Ok(((later, failures, held_after), clean))
 }
 
 /// A message in effect, borrowed, as it is compared: a stored one by id, before any a query

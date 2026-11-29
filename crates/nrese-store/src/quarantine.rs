@@ -2277,6 +2277,7 @@ mod tests {
         let Err(StoreError::LoadPublished {
             revision,
             reason: QuarantineCommitError::PossiblyListed { load, .. },
+            ..
         }) = &run.result
         else {
             panic!("{:?}", run.result);

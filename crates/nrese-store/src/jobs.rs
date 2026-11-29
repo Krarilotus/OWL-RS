@@ -4,7 +4,7 @@
 //!
 //! A job ends once. Its [`Job`] is its worker's: one dropped without [`Job::finish`] (its
 //! worker panicked, or its task was dropped before it ran) ends the job failed, with words
-//! that claim only what the worker knew ([`Job::running`], [`Job::loaded`]).
+//! that claim only what the worker and the operation's publication record establish.
 
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -75,9 +75,8 @@ pub struct JobView {
     /// When it started, in seconds since the Unix epoch, and how long it ran.
     pub started: u64,
     pub elapsed_ms: u64,
-    /// Its report when done. A failed import that stopped unexpectedly after its load
-    /// returned has one too, with the `revision` the store serves, beside its `error`; one
-    /// whose step after the load returned an error (its reasoning, say) has the `error` alone.
+    /// Its report when done. A failed import whose load's effect is known keeps it
+    /// beside its `error`.
     #[serde(skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "openapi", schema(value_type = Option<Object>))]
     pub report: Option<serde_json::Value>,
@@ -91,57 +90,39 @@ pub struct JobView {
 enum Outcome {
     Done(serde_json::Value),
     Cancelled,
-    Failed(String),
-    /// Its [`Job`] was dropped without an end, its worker at `stage`.
-    Stopped {
-        stage: Stage,
-        retry: &'static str,
+    Failed {
+        error: String,
+        report: Option<serde_json::Value>,
     },
 }
 
-/// How far a job's worker knows its import got.
-#[derive(Debug, Clone, Copy)]
-enum Stage {
-    /// The worker hasn't started.
-    Queued,
-    /// The worker started; its load hasn't returned.
-    Running,
-    /// The load returned, published at `revision`.
-    Loaded { revision: u64 },
-    /// The load returned having published no new revision (its statements were there
-    /// already, or none could be read); the store serves `revision` as before.
-    Unchanged { revision: u64 },
+fn stopped(progress: &LoadProgress, running: bool, retry: &str) -> String {
+    match (
+        running,
+        progress.completed_revision(),
+        progress.load_effect().revision(),
+    ) {
+        (false, _, _) => format!(
+            "the server stopped before the import started; nothing of it ran. It's safe to {retry} it again."
+        ),
+        (true, _, Some(revision)) => format!(
+            "the load was published at revision {revision}, then the import stopped (an internal error); reasoning may not be up to date. Don't {retry} it again."
+        ),
+        (true, Some(_), None) => format!(
+            "the load published no new revision (nothing in it changed the data), then the import stopped (an internal error). There's no need to {retry} it again; any statements it couldn't read are in the quarantine list."
+        ),
+        (true, None, None) => format!(
+            "the import stopped (an internal error) before it finished; whether any of it took effect is unknown. Check the data and the quarantine list before you {retry} it again."
+        ),
+    }
 }
 
-impl Stage {
-    /// Why the job failed, with how to `retry` its data (`send`, `load`): only what the
-    /// worker knew when it stopped.
-    fn words(self, retry: &str) -> String {
-        match self {
-            Self::Queued => format!(
-                "the server stopped before the import started; nothing of it ran. It's safe to {retry} it again."
-            ),
-            Self::Running => format!(
-                "the import stopped (an internal error) before it finished; whether any of it took effect is unknown. Check the data and the quarantine list before you {retry} it again."
-            ),
-            Self::Loaded { revision } => format!(
-                "the load was published at revision {revision}, then the import stopped (an internal error); reasoning may not be up to date. Don't {retry} it again."
-            ),
-            Self::Unchanged { .. } => format!(
-                "the load published no new revision (nothing in it changed the data), then the import stopped (an internal error). There's no need to {retry} it again; any statements it couldn't read are in the quarantine list."
-            ),
-        }
-    }
-
-    /// The report of a job stopped here: the revision the store serves after its load.
-    fn report(self) -> Option<serde_json::Value> {
-        match self {
-            Self::Loaded { revision } | Self::Unchanged { revision } => {
-                Some(serde_json::json!({ "revision": revision }))
-            }
-            Self::Queued | Self::Running => None,
-        }
-    }
+fn failure_report(progress: &LoadProgress) -> Option<serde_json::Value> {
+    let revision = progress.completed_revision()?;
+    Some(serde_json::json!({
+        "revision": revision,
+        "load_effect": progress.load_effect(),
+    }))
 }
 
 struct Entry {
@@ -176,7 +157,7 @@ pub struct Job {
     progress: Arc<LoadProgress>,
     /// How the client gives the data again (`send`, `load`).
     retry: &'static str,
-    stage: Stage,
+    running: bool,
 }
 
 impl Job {
@@ -197,19 +178,7 @@ impl Job {
 
     /// Its worker has started: the worker's first statement.
     pub fn running(&mut self) {
-        self.stage = Stage::Running;
-    }
-
-    /// Its load returned, published at `revision`: as soon as it returns, before anything
-    /// after it.
-    pub fn loaded(&mut self, revision: u64) {
-        self.stage = Stage::Loaded { revision };
-    }
-
-    /// Its load returned having published no new revision, the store at `revision`: as
-    /// [`Self::loaded`].
-    pub fn unchanged(&mut self, revision: u64) {
-        self.stage = Stage::Unchanged { revision };
+        self.running = true;
     }
 
     /// Ends the job with the operation's outcome, preserving a genuine failure
@@ -218,7 +187,10 @@ impl Job {
         let outcome = match outcome {
             Ok(report) => Outcome::Done(report),
             Err(JobFailure::Cancelled) => Outcome::Cancelled,
-            Err(JobFailure::Failed(error)) => Outcome::Failed(error),
+            Err(JobFailure::Failed(error)) => Outcome::Failed {
+                error,
+                report: failure_report(&self.progress),
+            },
         };
         // The drop that follows finds the end recorded and changes nothing.
         self.jobs.end(self.id, outcome);
@@ -228,8 +200,13 @@ impl Job {
 impl Drop for Job {
     /// A job its worker didn't finish ends failed, at the stage the worker had reached.
     fn drop(&mut self) {
-        let (stage, retry) = (self.stage, self.retry);
-        self.jobs.end(self.id, Outcome::Stopped { stage, retry });
+        self.jobs.end(
+            self.id,
+            Outcome::Failed {
+                error: stopped(&self.progress, self.running, self.retry),
+                report: failure_report(&self.progress),
+            },
+        );
     }
 }
 
@@ -264,7 +241,7 @@ impl Jobs {
             id,
             progress,
             retry,
-            stage: Stage::Queued,
+            running: false,
         }
     }
 
@@ -309,9 +286,8 @@ impl Jobs {
             None => (JobState::Running, None, None),
             Some(Outcome::Done(report)) => (JobState::Done, Some(report.clone()), None),
             Some(Outcome::Cancelled) => (JobState::Cancelled, None, None),
-            Some(Outcome::Failed(error)) => (JobState::Failed, None, Some(error.clone())),
-            Some(Outcome::Stopped { stage, retry }) => {
-                (JobState::Failed, stage.report(), Some(stage.words(retry)))
+            Some(Outcome::Failed { error, report }) => {
+                (JobState::Failed, report.clone(), Some(error.clone()))
             }
         };
         let ended = entry.end.as_ref().map(|&(_, at)| at);

@@ -173,7 +173,7 @@ fn a_rebuild_after_the_version_is_taken_does_not_mix_revisions() {
     let before = [x, rdf_type, id("urn:test:Before")];
     let after = [x, rdf_type, id("urn:test:After")];
     let contains_program_fact = |snapshot: &Snapshot, fact| {
-        ReadBasis::upper(snapshot)
+        PublicationBasis::upper(snapshot)
             .expect("published bounds")
             .upper
             .expect("published program")
@@ -308,7 +308,7 @@ fn eligible_program_facts_follow_the_published_revision() {
         apply(update);
         let snapshot = store.engine().snapshot();
         if update == "DELETE DATA { :x a :M }" && !eligible {
-            let maintained = ReadBasis::upper(&snapshot).unwrap().upper.unwrap();
+            let maintained = PublicationBasis::upper(&snapshot).unwrap().upper.unwrap();
             let rebuilt = afresh(&store, &snapshot).0.unwrap();
             assert_eq!(
                 maintained.eligible.scan([None; 3]).collect::<Vec<_>>(),
@@ -345,7 +345,7 @@ fn eligible_program_facts_follow_the_published_revision() {
         (snapshot, materialised, eligible)
     });
     for (snapshot, materialised, eligible) in std::iter::once((first, false, true)).chain(results) {
-        let published = ReadBasis::upper(&snapshot).expect("pinned U1 publication");
+        let published = PublicationBasis::upper(&snapshot).expect("pinned U1 publication");
         let upper = published.upper.expect("its eligible set");
         assert_eq!(
             in_view(&snapshot, target),
@@ -427,16 +427,16 @@ fn staging_a_program_fact_on_the_stack_removes_its_eligibility() {
 fn a_commit_rebuilds_after_a_same_revision_reinstall_without_u1() {
     let (store, pipeline) = pipeline();
     let previous = store.engine().snapshot();
-    let compiled = ReadBasis::upper(&previous).unwrap().compiled;
+    let compiled = PublicationBasis::upper(&previous).unwrap().compiled;
     store.use_dl(true, false);
     let reinstalled = store.engine().snapshot();
     assert_eq!(reinstalled.revision(), previous.revision());
     assert!(!reinstalled.same_version(&previous));
-    assert!(ReadBasis::upper(&reinstalled).is_none());
+    assert!(PublicationBasis::upper(&reinstalled).is_none());
 
     update(&pipeline, "PREFIX : <urn:test:> INSERT DATA { :a0 a :F }");
     let snapshot = store.engine().snapshot();
-    let published = ReadBasis::upper(&snapshot).expect("the new publication carries U1");
+    let published = PublicationBasis::upper(&snapshot).expect("the new publication carries U1");
     assert!(published.upper.is_ok());
     assert_ne!(
         published.compiled, compiled,
@@ -449,7 +449,7 @@ fn a_commit_rebuilds_after_a_same_revision_reinstall_without_u1() {
 #[test]
 fn a_compaction_panic_releases_its_owner() {
     let (store, _) = pipeline();
-    let mut upper = ReadBasis::upper(&store.engine().snapshot())
+    let mut upper = PublicationBasis::upper(&store.engine().snapshot())
         .unwrap()
         .upper
         .unwrap();
@@ -490,7 +490,7 @@ fn upper_facts_reports_only_the_stack() {
             [ owl:complementOf [ owl:complementOf :A ] ] . }",
     );
     let snapshot = store.engine().snapshot();
-    let upper = ReadBasis::upper(&snapshot).unwrap().upper.unwrap();
+    let upper = PublicationBasis::upper(&snapshot).unwrap().upper.unwrap();
     assert!(!upper.eligible.is_empty());
     assert_eq!(
         (
@@ -890,7 +890,7 @@ fn asleep(store: &StoreService, revision: u64) -> bool {
     assert_eq!(snapshot.revision(), revision);
     let key = (
         snapshot.identity(),
-        ReadBasis::of(&snapshot).map(|basis| basis.id),
+        PublicationBasis::of(&snapshot).map(|basis| basis.id),
     );
     matches!(store.dl().bounds.views.claim(key, Kind::Opaque, || None),
         Claim::Wait(build) if build.waiting() >= 1)

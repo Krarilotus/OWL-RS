@@ -39,7 +39,7 @@ fn report(store: &StoreService) -> ConsistencyStatus {
 }
 
 fn attached(at: &Snapshot) -> &singleton::BoundModel {
-    let ql = crate::service::ReadBasis::of(at)
+    let ql = crate::service::PublicationBasis::of(at)
         .unwrap()
         .ql
         .as_ref()
@@ -52,7 +52,7 @@ fn attached(at: &Snapshot) -> &singleton::BoundModel {
 }
 
 fn matches_fresh(at: &Snapshot) {
-    let ql = crate::service::ReadBasis::of(at)
+    let ql = crate::service::PublicationBasis::of(at)
         .unwrap()
         .ql
         .as_ref()
@@ -229,7 +229,7 @@ fn binding_replays_across_publication_paths() {
         report(&first),
         ConsistencyStatus::Consistent,
         "{:?}",
-        crate::service::ReadBasis::ql_at(&original)
+        crate::service::PublicationBasis::ql_at(&original)
             .unwrap()
             .omissions,
     );
@@ -385,7 +385,7 @@ fn alias_supports_match_fresh() {
     };
     let check_row = |expected: &str| {
         let at = store.engine().snapshot();
-        let ql = crate::service::ReadBasis::ql_at(&at).unwrap();
+        let ql = crate::service::PublicationBasis::ql_at(&at).unwrap();
         let property = at
             .lookup(NamedNodeRef::new_unchecked("http://example.com/d").into())
             .unwrap()
@@ -411,7 +411,7 @@ fn alias_supports_match_fresh() {
         tx.insert(copy("g1").as_ref());
         tx.insert(copy("g2").as_ref());
         check(
-            crate::service::ReadBasis::ql_at(&old).unwrap(),
+            crate::service::PublicationBasis::ql_at(&old).unwrap(),
             &tx,
             Some(true),
         );
@@ -441,7 +441,7 @@ fn alias_supports_match_fresh() {
                 tx.insert(raw_quads(r#":c :d "2"^^xsd:integer ."#)[0].as_ref());
             }
             check(
-                crate::service::ReadBasis::ql_at(&old).unwrap(),
+                crate::service::PublicationBasis::ql_at(&old).unwrap(),
                 &tx,
                 Some(true),
             );
@@ -464,7 +464,7 @@ fn alias_supports_match_fresh() {
 
     let bad = raw_quads(r#":c :q "x" ."#).pop().unwrap();
     let at = store.engine().snapshot();
-    let bound = crate::service::ReadBasis::ql_at(&at).unwrap();
+    let bound = crate::service::PublicationBasis::ql_at(&at).unwrap();
     let mut tx = store.engine().transaction();
     assert!(tx.insert(bad.as_ref()));
     let failed = check(bound, &tx, None);
@@ -559,7 +559,7 @@ fn a_schema_decline_keeps_fact_writes_local() {
         &format!("{SAME} :B a owl:Class . :A owl:disjointWith :B ."),
     );
     let at = store.engine().snapshot();
-    let base = crate::service::ReadBasis::ql_at(&at).unwrap();
+    let base = crate::service::PublicationBasis::ql_at(&at).unwrap();
     assert_eq!(base.verdict(), Verdict::Undecided);
     let mut tx = store.engine().transaction();
     tx.insert(raw_quads(":b a :A .")[0].as_ref());
@@ -594,7 +594,7 @@ fn a_mismatched_model_reports_undecided() {
     drop(tx);
     let at = store.engine().snapshot();
     assert!(matches!(
-        crate::service::ReadBasis::ql_at(&at).map(|ql| ql.status()),
+        crate::service::PublicationBasis::ql_at(&at).map(|ql| ql.status()),
         Some(ConsistencyStatus::Undecided { .. })
     ));
     assert!(matches!(

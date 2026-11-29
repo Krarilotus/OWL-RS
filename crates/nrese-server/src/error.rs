@@ -71,6 +71,14 @@ pub enum ApiError {
     Internal(String),
 }
 
+#[derive(Debug, Serialize)]
+pub(crate) enum PublicationEffect {
+    #[serde(rename = "load_effect")]
+    Import(nrese_store::WriteEffect),
+    #[serde(rename = "write_effect")]
+    Write(nrese_store::WriteEffect),
+}
+
 impl ApiError {
     pub fn bad_request(message: impl Into<String>) -> Self {
         Self::BadRequest(message.into())
@@ -162,6 +170,12 @@ impl ApiError {
 
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
+        self.render(None)
+    }
+}
+
+impl ApiError {
+    pub(crate) fn render(self, publications: Option<PublicationEffect>) -> Response {
         // Server faults are logged once, here; the request span carries the request id,
         // which the response returns in `x-request-id` and the problem in `request_id`.
         if let Self::Internal(detail) = &self {
@@ -194,6 +208,7 @@ impl IntoResponse for ApiError {
                     }),
                 consistency,
                 rule_reject: *rule_reject,
+                publications,
             };
             return match shacl.as_deref() {
                 Some(refusal) => shacl_problem(body, refusal),
@@ -217,7 +232,7 @@ impl IntoResponse for ApiError {
         let rights_changed = matches!(self, Self::RightsChanged(_));
         let shapes_unusable = matches!(self, Self::ShaclShapesUnusable(_));
         if let Self::Busy(detail) = self {
-            let mut response = Self::ServiceUnavailable(detail).into_response();
+            let mut response = Self::ServiceUnavailable(detail).render(publications);
             response
                 .headers_mut()
                 .insert(header::RETRY_AFTER, HeaderValue::from_static("1"));
@@ -285,6 +300,7 @@ impl IntoResponse for ApiError {
                 undecided: None,
                 consistency: None,
                 rule_reject: None,
+                publications,
             },
         );
         if let Some(challenge) = challenge {
@@ -488,6 +504,8 @@ struct ProblemJson<'a> {
     consistency: Option<ConsistencyReport>,
     #[serde(skip_serializing_if = "Option::is_none")]
     rule_reject: Option<RejectExplanationView>,
+    #[serde(flatten)]
+    publications: Option<PublicationEffect>,
 }
 
 #[cfg(test)]

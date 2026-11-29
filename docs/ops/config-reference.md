@@ -200,7 +200,7 @@ Set by `budgets.result_cache` (`NRESE_QUERY_CACHE_BYTES`; older key `store.query
 
 | Key | Env | Type | Default | Scope | Meaning |
 |---|---|---|---|---|---|
-| <a id="gates.undecided"></a>`gates.undecided` | `NRESE_GATES_UNDECIDED` | choice: `mark`, `refuse` | `mark` | start | Accept or refuse an undecided OWL 2 QL candidate |
+| <a id="gates.undecided"></a>`gates.undecided` | `NRESE_GATES_UNDECIDED` | choice: `mark`, `refuse` | `mark` | start | Accept or refuse what a gate cannot decide: an undecided OWL 2 QL candidate, and, under `shacl.gate = enforce`, a write with no shapes to check it and every bulk load (both import routes and `nrese-server load`), which no gate checks yet. `mark` accepts them; `refuse` refuses them |
 
 ## SHACL
 
