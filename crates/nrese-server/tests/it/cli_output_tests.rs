@@ -8,6 +8,33 @@ use std::process::{Command, ExitStatus, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
+/// An enforcing gate configured to refuse unchecked writes rejects an offline import
+/// before opening its RDF file and explains how to opt into unchecked publication.
+#[test]
+fn shacl_receipt_cli_refuses_an_unchecked_import_before_opening_rdf()
+-> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    let data = dir.path().join("data");
+    let ontology = dir.path().join("ontology.nt");
+    std::fs::write(&ontology, "<urn:preload> <urn:p> <urn:o> .\n")?;
+    let output = run(nrese(dir.path(), &data)
+        .env("NRESE_SHACL_GATE", "enforce")
+        .env("NRESE_GATES_UNDECIDED", "refuse")
+        .env("NRESE_ONTOLOGY_PATH", &ontology)
+        .arg("load")
+        .arg(dir.path().join("absent.nt")))?;
+    assert!(!output.status.success());
+    for expected in [
+        "gates.undecided = mark",
+        "NRESE_GATES_UNDECIDED=mark",
+        "not validated",
+    ] {
+        assert!(output.stderr.contains(expected), "{}", output.stderr);
+    }
+    assert!(!data.exists(), "a refused load opened its configured store");
+    Ok(())
+}
+
 /// The longest one command on an empty store may take.
 const LIMIT: Duration = Duration::from_secs(120);
 
@@ -72,6 +99,23 @@ fn run(command: &mut Command) -> Result<Output, Box<dyn std::error::Error>> {
         stdout,
         stderr,
     })
+}
+
+#[test]
+fn ql_load_exits_with_its_owl_verdict() -> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    let source = dir.path().join("empty-domain.nt");
+    std::fs::write(
+        &source,
+        "<http://www.w3.org/2002/07/owl#Thing> <http://www.w3.org/2000/01/rdf-schema#subClassOf> <http://www.w3.org/2002/07/owl#Nothing> .\n",
+    )?;
+    let output = run(nrese(dir.path(), &dir.path().join("data"))
+        .env("NRESE_REASONING_MODE", "owl2-ql")
+        .arg("load")
+        .arg(source))?;
+    assert!(!output.status.success(), "{}", output.stdout);
+    assert!(output.stderr.contains("inconsistent"), "{}", output.stderr);
+    Ok(())
 }
 
 #[cfg(feature = "fault-points")]

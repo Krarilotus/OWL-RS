@@ -143,11 +143,13 @@ pub struct MaterialisationReport {
     pub inferred: u64,
     pub inferred_inserted: u64,
     pub inferred_deleted: u64,
-    /// The consistency violations found: 0 exactly when the state is consistent; a lower
-    /// bound where [`Self::violations_at_least`].
+    /// The OWL 2 QL verdict and causes when this run assesses them.
+    pub consistency: crate::service::ConsistencyReport,
+    /// False-head matches found by the rule program; a lower bound where
+    /// [`Self::violations_at_least`].
     pub violations: usize,
     /// Their list stopped at its memory budget, so [`Self::violations`] is a lower bound
-    /// (at least 1: the state is inconsistent).
+    /// (at least 1: the program found a match).
     pub violations_at_least: bool,
     /// Ontology parts the reasoner couldn't use: after a rematerialisation all of them,
     /// after a commit those the commit introduced. At most [`MAX_REPORTED_DIAGNOSTICS`].

@@ -3,8 +3,8 @@
 //! (Structural Specification §5.7), and under D-entailment it is unsatisfiable (RDF 1.1
 //! Semantics §7.2): the store's rules see no clash in it without a range, so under
 //! `owl2-dl` and `owl2-ql`, while the store holds one, no read that rests on reasoning is
-//! told `complete`, the reason names the literal, and the store's consistency is `unknown`,
-//! not `consistent`. Under a range the commit is refused, as before.
+//! told `complete`. DL withholds its verdict and names the literal. QL is undecided with
+//! the invalid-literal cause.
 
 use std::{path::Path, sync::Arc};
 
@@ -13,7 +13,6 @@ use nrese_reasoner::{ReasonerConfig, ReasonerService, ReasoningMode};
 use nrese_store::{
     ConsistencyStatus, MutationCommand, MutationPipeline, MutationTicket, Requester,
     SolutionsResultFormat, SparqlQueryRequest, SparqlUpdateRequest, StoreConfig, StoreService,
-    WhyUndecided,
 };
 
 const PREFIXES: &str = "PREFIX : <http://example.org/> \
@@ -97,27 +96,27 @@ fn not_withheld(store: &StoreService, case: &str, named: Option<&str>) -> Option
     let reason = reasons
         .iter()
         .any(|r| r.contains(REASON) && named.is_none_or(|n| r.contains(n)));
-    let withheld = word != "complete" && reason && consistency == ConsistencyStatus::Unknown;
+    let withheld = word != "complete"
+        && if case.starts_with("owl2-ql") {
+            reasons.iter().any(|r| r.contains("invalid-literal"))
+                && matches!(
+                    consistency,
+                    ConsistencyStatus::Undecided {
+                        why: nrese_store::WhyUndecided::OutsideQl,
+                        ..
+                    }
+                )
+        } else {
+            reason && consistency == ConsistencyStatus::Unknown
+        };
     (!withheld).then(|| format!("{case}: {word} {reasons:?}, {consistency:?}"))
 }
 
-/// A well-typed store is complete and consistent under DL, undecided under QL.
-fn not_as_well_typed(store: &StoreService, ruleset: &str, case: &str) -> Option<String> {
+/// The well-typed control is complete and consistent under either profile.
+fn not_as_well_typed(store: &StoreService, case: &str) -> Option<String> {
     let (word, reasons) = read(store);
     let consistency = store.consistency();
-    let expected = if ruleset == "owl2-ql" {
-        word == "sound-only"
-            && reasons
-                .iter()
-                .any(|reason| reason.contains("no check decides"))
-            && consistency
-                == (ConsistencyStatus::Undecided {
-                    why: WhyUndecided::NoQlDecider,
-                    violations: 0,
-                })
-    } else {
-        word == "complete" && consistency == ConsistencyStatus::Consistent
-    };
+    let expected = word == "complete" && consistency == ConsistencyStatus::Consistent;
     (!expected).then(|| format!("{case}: {word} {reasons:?}, {consistency:?}"))
 }
 
@@ -146,8 +145,8 @@ fn a_store_holding_an_ill_typed_literal_is_told_neither_complete_nor_consistent(
     );
 }
 
-/// Controls: a well-typed `"5"^^xsd:integer` keeps the profile's normal verdict; under a range
-/// of `xsd:integer`, the ill-typed literal's commit is refused (dt-not-type), as before.
+/// A well-typed literal keeps the profile's normal verdict. Under an integer range, DL
+/// refuses the ill-typed literal and QL accepts it with the invalid-literal cause.
 #[test]
 fn a_well_typed_literal_keeps_the_word_and_a_range_still_refuses_an_ill_typed_one() {
     let mut unmet = Vec::new();
@@ -156,13 +155,28 @@ fn a_well_typed_literal_keeps_the_word_and_a_range_still_refuses_an_ill_typed_on
         update(&pipeline, "INSERT DATA { :a :d \"5\"^^xsd:integer }");
         unmet.extend(not_as_well_typed(
             pipeline.store(),
-            ruleset,
             &format!("{ruleset} well-typed"),
         ));
         let ranged = open(ruleset, None);
         update(&ranged, "INSERT DATA { :d rdfs:range xsd:integer }");
-        if commit(&ranged, "INSERT DATA { :a :d \"abc\"^^xsd:integer }").is_ok() {
+        let applied = commit(&ranged, "INSERT DATA { :a :d \"abc\"^^xsd:integer }");
+        if ruleset == "owl2-dl" && applied.is_ok() {
             unmet.push(format!("{ruleset}: under a range the commit is applied"));
+        }
+        if ruleset == "owl2-ql"
+            && (applied.is_err()
+                || !ranged
+                    .store()
+                    .publication_report()
+                    .claim
+                    .ql_report()
+                    .is_some_and(|report| {
+                        report.verdict == "undecided" && report.causes.contains(&"invalid-literal")
+                    }))
+        {
+            unmet.push(format!(
+                "{ruleset}: the commit did not apply with invalid-literal"
+            ));
         }
     }
     assert_none(&unmet, "a control is told otherwise");
@@ -201,7 +215,7 @@ fn a_store_reopened_without_a_rebuild_still_withholds() {
             }
             unmet.extend(match ill_typed {
                 true => not_withheld(after.store(), &case, Some("\"abc\"")),
-                false => not_as_well_typed(after.store(), ruleset, &case),
+                false => not_as_well_typed(after.store(), &case),
             });
         }
     }
@@ -226,7 +240,7 @@ fn deleting_the_ill_typed_literal_gives_the_word_back() {
             }
             update(&pipeline, "DELETE DATA { :a :d \"abc\"^^xsd:integer }");
             let case = format!("{ruleset} {case}");
-            unmet.extend(not_as_well_typed(pipeline.store(), ruleset, &case));
+            unmet.extend(not_as_well_typed(pipeline.store(), &case));
             if disk.is_some() && pipeline.store().last_materialisation().is_some() {
                 unmet.push(format!("{case}: rematerialised"));
             }
@@ -271,7 +285,6 @@ fn deleting_one_of_two_ill_typed_literals_keeps_the_other_withheld() {
             update(&pipeline, &format!("DELETE DATA {{ {kept} }}"));
             unmet.extend(not_as_well_typed(
                 pipeline.store(),
-                ruleset,
                 &format!("{case}, then {kept}"),
             ));
         }
@@ -348,7 +361,8 @@ fn a_quarantined_store_holding_an_ill_typed_literal_revalidates_on_every_commit(
     let report = store
         .rematerialise(nrese_reasoner::rulesets::Ruleset::Owl2Ql)
         .expect("rebuild");
-    assert_eq!(report.violations, 1);
+    assert_eq!(report.violations, 0);
+    assert_eq!(report.consistency.verdict, "inconsistent");
     let quarantined = ConsistencyStatus::Inconsistent { violations: 1 };
     assert_eq!(store.consistency(), quarantined);
     let pipeline = over(&store, "owl2-ql");
@@ -366,7 +380,7 @@ fn a_quarantined_store_holding_an_ill_typed_literal_revalidates_on_every_commit(
         !store.is_quarantined(),
         "the repair left the store in quarantine"
     );
-    assert_eq!(store.consistency(), ConsistencyStatus::Unknown);
+    assert_eq!(store.consistency().as_str(), "undecided");
 }
 
 /// Under `owl2-ql` with user rules beside it (the program `owl2-ql+custom:beside.n3`), which
@@ -383,7 +397,11 @@ fn owl2_ql_with_user_rules_beside_it_is_told_neither_complete_nor_consistent() {
     update(&pipeline, "INSERT DATA { :a :d \"abc\"^^xsd:integer }");
     let ((word, reasons), consistency) = (read(&store), store.consistency());
     assert!(
-        word != "complete" && consistency == ConsistencyStatus::Unknown,
+        word != "complete"
+            && consistency.as_str() == "undecided"
+            && reasons
+                .iter()
+                .any(|reason| reason.contains("invalid-literal")),
         "{word} {reasons:?}, {consistency:?}"
     );
 }

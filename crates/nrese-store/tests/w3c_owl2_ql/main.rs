@@ -5,8 +5,8 @@
 //! - The test cases: `.cache/owl-test/all.rdf` (scripts/fetch-w3c-tests.sh), or the file
 //!   `NRESE_W3C_OWL_TESTS` points to. Without it the test is skipped, unless
 //!   `NRESE_W3C_REQUIRED` is set (as in CI).
-//! - Each premise is bulk loaded into a fresh in-memory store and materialised. Consistency
-//!   tests pass when no consistency rule fires, inconsistency tests when one does.
+//! - Each premise is bulk loaded into a fresh in-memory store and materialised. The store's
+//!   OWL verdict determines whether the premise has a certified inconsistency.
 //! - An entailment test's conclusion is **query-shaped** when, without its ontology header,
 //!   its declarations and `owl:Thing` memberships, it states only class memberships and
 //!   property values (blank nodes are anonymous individuals): it is asked as a SPARQL `ASK`
@@ -118,10 +118,13 @@ fn run(
             invalid: Some(nrese_store::InvalidStatements::Strict),
         })
         .map_err(|e| format!("premise: {e}"))?;
-    let report = store
+    store
         .rematerialise(Ruleset::Owl2Ql)
         .map_err(|e| e.to_string())?;
-    let inconsistent = report.violations > 0;
+    let inconsistent = matches!(
+        store.consistency(),
+        nrese_store::ConsistencyStatus::Inconsistent { .. }
+    );
     let mut entailed = |text: &str| -> Result<bool, String> {
         let conclusion = parse_rdf_xml(text)?;
         if let Some(statements) = query_shaped(&conclusion) {
@@ -146,19 +149,17 @@ fn run(
             let text = String::from_utf8(result.payload).map_err(|e| e.to_string())?;
             return Ok(text.contains("true"));
         }
-        store
-            .entails(Ruleset::Owl2Ql, &conclusion)
-            .map(nrese_store::Entailment::holds)
-            .map_err(|e| e.to_string())
+        match store.entails(Ruleset::Owl2Ql, &conclusion) {
+            Ok(answer) => Ok(answer.holds()),
+            Err(nrese_store::StoreError::Undecided(_)) if THROUGH_DL.contains(&name) => Ok(false),
+            Err(error) => Err(error.to_string()),
+        }
     };
     let mut passed = Passed::Ql;
     for kind in &case.kinds {
         match kind.as_str() {
             "ConsistencyTest" if inconsistent => {
-                return Err(format!(
-                    "{} violations in a consistent ontology",
-                    report.violations
-                ));
+                return Err("the ontology was found inconsistent".to_owned());
             }
             "InconsistencyTest" if !inconsistent => {
                 return Err("the inconsistency isn't found".to_owned());

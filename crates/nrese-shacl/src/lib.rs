@@ -34,7 +34,9 @@ mod validate;
 pub use compile::nesting_parameters;
 pub use compile::{ShapeError, compile, compile_until};
 pub use graph::Selection;
-pub use incremental::{validate_changes, validate_shapes_change};
+pub use incremental::{
+    validate_changes, validate_shapes_change, validate_shapes_change_with_outcome,
+};
 pub use input::{SparqlFreeShapes, StoredRead, ValidationView, compile_change_shapes_until};
 pub use model::{Component, SH, Severity, ShapeRef, Shapes};
 pub use report::{PropertyPath, ValidationReport, ValidationResult};

@@ -83,6 +83,14 @@ impl<'v, 'e> EvidenceView<'v, 'e> {
         self.access
     }
 
+    pub(crate) fn reads_graph(&self, graph: &str) -> bool {
+        self.access.is_none_or(|access| access.allows(graph))
+    }
+
+    pub(crate) fn hidden_shacl(&self) -> super::MutationError {
+        super::MutationError::Rejected(Box::new(self.reject(nothing_shown, |_| nothing_shown())))
+    }
+
     /// `error` as the committer may be told it. The problems of a shapes graph it may not
     /// read ([`StoreError::ShaclShapes`]: which shape, which list, which term) tell of that
     /// graph's statements: such a refusal comes with one message, the same for every such
@@ -127,25 +135,11 @@ impl<'v, 'e> EvidenceView<'v, 'e> {
             detail,
             explanation,
             attribution,
+            rule_reject: None,
+            consistency: None,
             shacl,
             _projected: Projected(()),
         }
-    }
-
-    /// The fixed explanation for this refusal carries no graph evidence.
-    pub(crate) fn no_ql_decider(&self, kind: RejectKind) -> MutationReject {
-        let draft = || Draft {
-            kind,
-            detail: format!(
-                "the write is refused: gates.undecided is refuse, and {}. \
-                 Set gates.undecided to mark to accept it marked.",
-                crate::WhyUndecided::NoQlDecider.text(0)
-            ),
-            explanation: None,
-            attribution: None,
-            shacl: None,
-        };
-        self.reject(draft, |_| draft())
     }
 }
 

@@ -2361,7 +2361,7 @@ impl Supports {
     }
 
     fn generation_at(&self, snapshot: &Snapshot) -> Generation {
-        crate::service::ReadBasis::of(snapshot)
+        crate::service::PublicationBasis::of(snapshot)
             .map_or_else(Generation::default, |basis| basis.generation.clone())
     }
 

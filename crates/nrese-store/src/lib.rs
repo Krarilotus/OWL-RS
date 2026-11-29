@@ -41,6 +41,7 @@ mod pending_declarations_tests;
 mod process_settings;
 #[cfg(test)]
 mod process_settings_tests;
+mod ql_consistency;
 pub mod quarantine;
 pub mod query;
 mod query_executor;
@@ -136,7 +137,10 @@ pub use runtime::Runtime;
 pub use scope::{EntryPoint, ReadContext, ReadScope, Requester, WriteScope};
 #[cfg(feature = "fault-points")]
 pub use service::LoadPanic;
-pub use service::{QueryRun, StoreService};
+pub use service::{
+    Publication, QueryRun, Receipt, ReceiptKind, RecordPublication, ShaclCause, StoreService,
+    WriteEffect,
+};
 pub use sessions::{SESSION_IDLE, Sessions};
 pub use shacl::{
     ShaclGateState, ShaclRefusal, ShaclResultText, ShaclValidation, ShaclValidationRequest,

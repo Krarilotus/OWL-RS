@@ -56,6 +56,10 @@ pub struct MutationReject {
     pub detail: String,
     pub explanation: Option<RejectExplanation>,
     pub attribution: Option<RejectAttribution>,
+    /// A user rule's explanation alongside the primary OWL rejection.
+    pub rule_reject: Option<(RejectExplanation, Option<RejectAttribution>)>,
+    /// The OWL 2 QL verdict of the refused candidate, for a whole-store reader.
+    pub consistency: Option<crate::service::ConsistencyReport>,
     /// Results and validation failures when a SHACL reason is shown.
     pub shacl: Option<std::sync::Arc<crate::ShaclRefusal>>,
     pub(super) _projected: super::evidence::Projected,
@@ -69,6 +73,8 @@ pub enum RejectKind {
     /// The data shown is inconsistent (an OWL 2 RL consistency rule, or OWL 2 DL): the
     /// whole data for a reader of every graph, else the committer's own graphs.
     Inconsistent,
+    /// A user rule's false head forbids the change.
+    RulePolicy,
     /// No consistency decision is available under the active profile.
     Undecided(UndecidedCause),
     /// The data shown has SHACL results the gate rejects for, as above.
@@ -82,6 +88,10 @@ pub enum RejectKind {
 pub enum UndecidedCause {
     /// The OWL 2 RL rules found a clash whose interpretation under OWL 2 DL is unsettled.
     ReadsDifferently,
-    /// No consistency check runs under OWL 2 QL.
-    NoDecider,
+    /// The enforcing SHACL gate could not check this write.
+    Shacl(crate::ShaclCause),
+    /// The OWL 2 QL assessment could establish neither consistency nor a clash.
+    OutsideQl,
+    /// The certification of a surviving QL repair key changed.
+    IndeterminateRepair,
 }

@@ -52,11 +52,15 @@ fn judge(literal: &Literal) -> Judged {
 /// Whether `literal` is in the value space of the datatype `datatype`; `None` where it isn't
 /// judged: `datatype` outside the map (a class, say) is asked first, so such a literal isn't
 /// read at all.
-fn in_value_space(literal: &Literal, datatype: &str) -> Option<bool> {
+fn in_value_space(
+    literal: &Literal,
+    datatype: &str,
+    lexically_invalid_is_clash: bool,
+) -> Option<bool> {
     let datatype = Datatype::from_iri(datatype)?;
     match judge(literal) {
         Judged::Value(value) => Some(ValueSet::of(datatype).contains(&value)),
-        Judged::IllTyped => Some(false),
+        Judged::IllTyped => lexically_invalid_is_clash.then_some(false),
         Judged::Unjudged => None,
     }
 }
@@ -76,6 +80,7 @@ pub(crate) fn violations(
     classes: Option<&EqualityClasses>,
     decode: &dyn Fn(u64) -> Option<Term>,
     memory: &Arc<Budget>,
+    lexically_invalid_is_clash: bool,
 ) -> Violations {
     let literal = |id: u64| match decode(id) {
         Some(Term::Literal(l)) => Some(l),
@@ -100,7 +105,7 @@ pub(crate) fn violations(
             };
             for &m in members {
                 if let Some(lt) = literal(m)
-                    && in_value_space(&lt, dt.as_str()) == Some(false)
+                    && in_value_space(&lt, dt.as_str(), lexically_invalid_is_clash) == Some(false)
                     && let Some(group) =
                         *not_type.get_or_insert_with(|| out.group("dt-not-type", 2))
                 {
@@ -366,7 +371,7 @@ mod tests {
 
     #[test]
     fn value_spaces() {
-        let space = |l: Literal, dt: &str| in_value_space(&l, &format!("{XSD}{dt}"));
+        let space = |l: Literal, dt: &str| in_value_space(&l, &format!("{XSD}{dt}"), true);
         assert_eq!(space(typed("5", "integer"), "decimal"), Some(true));
         assert_eq!(space(typed("5", "integer"), "byte"), Some(true));
         assert_eq!(space(typed("300", "integer"), "byte"), Some(false));
@@ -486,7 +491,7 @@ mod tests {
                 })
             };
             let memory = crate::violations::unlimited();
-            let found = violations(facts, rdf_type, None, classes, &decode, &memory);
+            let found = violations(facts, rdf_type, None, classes, &decode, &memory, true);
             let found: Vec<(String, Vec<u64>)> = found
                 .iter()
                 .map(|(rule, bindings)| (rule.to_owned(), bindings.to_vec()))

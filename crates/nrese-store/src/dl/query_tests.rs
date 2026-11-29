@@ -661,7 +661,7 @@ fn an_ontology_read_refused_at_its_budget_leaves_the_answers_unsound() {
         drop(cache.dl().query_ontology.0.lock().unwrap().take());
         // Nor the mark the control's read kept for the revision.
         let snapshot = cache.engine().snapshot();
-        let basis = crate::service::ReadBasis::of(&snapshot).expect("published basis");
+        let basis = crate::service::PublicationBasis::of(&snapshot).expect("published basis");
         drop(basis.omission.lock().unwrap().take());
         let rest = budget.remaining();
         budget.charge(rest).unwrap();
@@ -1418,7 +1418,7 @@ fn a_consistency_check_records_what_the_premise_tells() {
     let store = StoreService::new(config).expect("reopen store");
     store.use_dl(true, false);
     let snapshot = store.engine().snapshot();
-    assert!(crate::service::ReadBasis::dl_status(&snapshot).is_none());
+    assert!(crate::service::PublicationBasis::dl_status(&snapshot).is_none());
     let _ = consistency_at(
         &store,
         &snapshot,
@@ -1427,7 +1427,7 @@ fn a_consistency_check_records_what_the_premise_tells() {
         Deadline::after(store.config().dl.timeout),
         &nrese_exec::Envelope::unlimited(),
     );
-    let recorded = crate::service::ReadBasis::dl_status(&snapshot)
+    let recorded = crate::service::PublicationBasis::dl_status(&snapshot)
         .expect("a record")
         .left_out;
     assert!(

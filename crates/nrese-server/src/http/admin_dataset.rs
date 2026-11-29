@@ -116,7 +116,8 @@ pub async fn restore(
         result.as_ref().ok().map(|_| body.len() as u64),
         started.elapsed(),
     );
-    let report = match result? {
+    let (report, headers) = result?;
+    let report = match report {
         MutationCommitReport::Restore(report) => report,
         other => {
             return Err(ApiError::internal(format!(
@@ -125,7 +126,12 @@ pub async fn restore(
         }
     };
 
-    Ok((StatusCode::OK, Json(build_admin_restore_response(&report))).into_response())
+    Ok((
+        StatusCode::OK,
+        headers,
+        Json(build_admin_restore_response(&report)),
+    )
+        .into_response())
 }
 
 /// An image backup of repository `repository`'s latest snapshot into `backups/` of the

@@ -1,0 +1,34 @@
+thing and its complement	I	owl:Thing rdfs:subClassOf [ a owl:Class ; owl:complementOf owl:Thing ] .
+universal class forced empty	I	owl:Thing rdfs:subClassOf :A . :A a owl:Class ; rdfs:subClassOf [ a owl:Class ; owl:complementOf :A ] .
+reflexive and irreflexive property	I	:p a owl:ObjectProperty, owl:ReflexiveProperty, owl:IrreflexiveProperty .
+thing in two disjoint classes	I	:A a owl:Class . :B a owl:Class . owl:Thing rdfs:subClassOf :A, :B . :A owl:disjointWith :B .
+thing forced into a class and its complement	I	:A a owl:Class . owl:Thing rdfs:subClassOf :A, [ a owl:Class ; owl:complementOf :A ] .
+thing inherits disjoint classes	I	:A a owl:Class . :B a owl:Class . :C a owl:Class ; rdfs:subClassOf :A, :B . :A owl:disjointWith :B . owl:Thing rdfs:subClassOf :C .
+empty domain with an asserted edge	I	:A a owl:Class . :B a owl:Class . owl:Thing rdfs:subClassOf :A, :B . :A owl:disjointWith :B . :p a owl:ObjectProperty . :u :p :v .
+existential filler conflicts with the range	I	:A a owl:Class . :B a owl:Class . :C a owl:Class . :p a owl:ObjectProperty . :C rdfs:subClassOf [ a owl:Restriction ; owl:onProperty :p ; owl:someValuesFrom :A ] . :x a :C . :p rdfs:range :B . :A owl:disjointWith :B .
+existential filler conflicts with a complement	I	:A a owl:Class . :B a owl:Class . :C a owl:Class . :p a owl:ObjectProperty . :C rdfs:subClassOf [ a owl:Restriction ; owl:onProperty :p ; owl:someValuesFrom :A ] . :x a :C . :p rdfs:range :B . :A rdfs:subClassOf [ a owl:Class ; owl:complementOf :B ] .
+nested existential reaches a disjoint filler	I	:A a owl:Class . :B a owl:Class . :C a owl:Class . :p a owl:ObjectProperty . :C rdfs:subClassOf [ a owl:Restriction ; owl:onProperty :p ; owl:someValuesFrom :A ] . :x a :C . :q a owl:ObjectProperty ; rdfs:range :E . :D a owl:Class ; owl:disjointWith :E . :E a owl:Class . :A rdfs:subClassOf [ a owl:Restriction ; owl:onProperty :q ; owl:someValuesFrom :D ] .
+every individual needs the conflicting successor	I	:A a owl:Class . :B a owl:Class . :C a owl:Class . :p a owl:ObjectProperty . owl:Thing rdfs:subClassOf [ a owl:Restriction ; owl:onProperty :p ; owl:someValuesFrom :A ] . :p rdfs:range :B . :A owl:disjointWith :B .
+equal values on disjoint data properties	I	:p a owl:DatatypeProperty ; owl:propertyDisjointWith :q . :q a owl:DatatypeProperty . :a :p "1"^^xsd:integer ; :q "01"^^xsd:integer .
+universal property range contradicts a membership	I	:B a owl:Class ; owl:disjointWith :C . :C a owl:Class . :x a :C . owl:topObjectProperty rdfs:range :B .
+universal property cannot have empty range	I	owl:topObjectProperty rdfs:range owl:Nothing .
+universal property cannot be a subproperty of bottom	I	owl:topObjectProperty rdfs:subPropertyOf owl:bottomObjectProperty .
+all-disjoint class list with shared member	I	:A a owl:Class . :B a owl:Class . :D a owl:Class . [] a owl:AllDisjointClasses ; owl:members ( :A :B :D ) . :x a :A, :B .
+all-disjoint property list with shared edge	I	:p a owl:ObjectProperty . :q a owl:ObjectProperty . :r a owl:ObjectProperty . [] a owl:AllDisjointProperties ; owl:members ( :p :q :r ) . :s :p :o ; :q :o .
+complement of qualified existential in a subclass	N	:p a owl:ObjectProperty . :B a owl:Class . :D a owl:Class . :A a owl:Class ; rdfs:subClassOf [ a owl:Restriction ; owl:onProperty :p ; owl:someValuesFrom :B ] . :x a :A . :N a owl:Class ; rdfs:subClassOf [ a owl:Class ; owl:complementOf [ a owl:Restriction ; owl:onProperty :p ; owl:someValuesFrom :B ] ] . :x a :N .
+empty union with a member	I	:C a owl:Class ; owl:unionOf rdf:nil . :p a owl:ObjectProperty . :x a :C ; :p :y .
+data universal restriction in one batch	N	:d a owl:DatatypeProperty . :C a owl:Class ; rdfs:subClassOf [ a owl:Restriction ; owl:onProperty :d ; owl:allValuesFrom xsd:integer ] . :a a :C ; :d "x" .
+data universal restriction across two batches	N	:d a owl:DatatypeProperty . :C a owl:Class ; rdfs:subClassOf [ a owl:Restriction ; owl:onProperty :d ; owl:allValuesFrom xsd:integer ] . :a :d "x" .	:a a :C .
+has-value range conflict in one batch	N	:d a owl:DatatypeProperty ; rdfs:range xsd:integer . :C a owl:Class ; owl:equivalentClass [ a owl:Restriction ; owl:onProperty :d ; owl:hasValue "x" ] . :a a :C .
+has-value range conflict across two batches	N	:d a owl:DatatypeProperty ; rdfs:range xsd:integer . :C a owl:Class ; owl:equivalentClass [ a owl:Restriction ; owl:onProperty :d ; owl:hasValue "x" ] . 	:a a :C .
+equality would join disjoint memberships	P	:A a owl:Class ; owl:disjointWith :B . :B a owl:Class . :a a :A ; owl:sameAs :b . :b a :B .
+distinct values on disjoint data properties	C	:p a owl:DatatypeProperty ; owl:propertyDisjointWith :q . :q a owl:DatatypeProperty . :a :p "1"^^xsd:integer ; :q "2"^^xsd:integer .
+disjoint class without universal range	C	:B a owl:Class ; owl:disjointWith :C . :C a owl:Class . :x a :C .
+unrelated object assertion	C	:p a owl:ObjectProperty . :x :p :y .
+data universal with no incompatible value	N	:d a owl:DatatypeProperty . :C a owl:Class ; rdfs:subClassOf [ a owl:Restriction ; owl:onProperty :d ; owl:allValuesFrom xsd:integer ] . :a a :C .
+has-value schema without a member	N	:d a owl:DatatypeProperty ; rdfs:range xsd:integer . :C a owl:Class ; owl:equivalentClass [ a owl:Restriction ; owl:onProperty :d ; owl:hasValue "x" ] .
+two distinct named individuals	C	[] a owl:AllDifferent ; owl:members ( :a :b ) .
+repeated individual with two distinct operands	C	[] a owl:AllDifferent ; owl:members ( :a :a :b ) .
+empty domain with a named individual	I	:A a owl:Class . :B a owl:Class . owl:Thing rdfs:subClassOf :A, :B . :A owl:disjointWith :B . :C a owl:Class . :y a :C .
+irreflexive property can have a distinct successor	C	:A a owl:Class . :B a owl:Class . :C a owl:Class . :p a owl:ObjectProperty . :p a owl:IrreflexiveProperty . :C rdfs:subClassOf [ a owl:Restriction ; owl:onProperty :p ; owl:someValuesFrom owl:Thing ] . :x a :C .
+existential with a compatible range	C	:A a owl:Class . :B a owl:Class . :C a owl:Class . :p a owl:ObjectProperty . :C rdfs:subClassOf [ a owl:Restriction ; owl:onProperty :p ; owl:someValuesFrom :A ] . :x a :C . :A owl:disjointWith :B .

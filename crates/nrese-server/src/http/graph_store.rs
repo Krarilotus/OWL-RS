@@ -110,7 +110,7 @@ pub async fn put_graph(
     raw_query: RawQuery,
     headers: HeaderMap,
     body: Bytes,
-) -> Result<StatusCode, ApiError> {
+) -> Result<(StatusCode, HeaderMap), ApiError> {
     write_graph(state, authenticated, raw_query, headers, body, true).await
 }
 
@@ -120,7 +120,7 @@ pub async fn post_graph(
     raw_query: RawQuery,
     headers: HeaderMap,
     body: Bytes,
-) -> Result<StatusCode, ApiError> {
+) -> Result<(StatusCode, HeaderMap), ApiError> {
     write_graph(state, authenticated, raw_query, headers, body, false).await
 }
 
@@ -128,12 +128,12 @@ pub async fn delete_graph(
     state: AppState,
     authenticated: crate::auth::Authenticated,
     raw_query: RawQuery,
-) -> Result<StatusCode, ApiError> {
+) -> Result<(StatusCode, HeaderMap), ApiError> {
     state.ensure_serving()?;
     let access = guard::graph_write_access(&state, &authenticated).await?;
     let target = parse_graph_target(&raw_query)?;
     guard::check_writable(&access, &guard::target_graph(&target)?)?;
-    let report = mutation::run(
+    let (report, headers) = mutation::run(
         &state,
         MutationCommand::GraphDelete(target),
         &access,
@@ -149,7 +149,7 @@ pub async fn delete_graph(
         {
             Err(ApiError::not_found("the graph does not exist"))
         }
-        _ => Ok(StatusCode::NO_CONTENT),
+        _ => Ok((StatusCode::NO_CONTENT, headers)),
     }
 }
 
@@ -160,7 +160,7 @@ async fn write_graph(
     headers: HeaderMap,
     body: Bytes,
     replace: bool,
-) -> Result<StatusCode, ApiError> {
+) -> Result<(StatusCode, HeaderMap), ApiError> {
     state.ensure_serving()?;
     let access = guard::graph_write_access(&state, &authenticated).await?;
     state.policy().enforce_rdf_upload_bytes(body.len())?;
@@ -175,15 +175,15 @@ async fn write_graph(
         payload: body,
         replace,
     };
-    let report = match mutation::run(
+    let (report, headers) = mutation::run(
         &state,
         MutationCommand::GraphWrite(request),
         &access,
         state.policy().timeouts.graph_write,
         "graph write exceeded policy timeout",
     )
-    .await?
-    {
+    .await?;
+    let report = match report {
         MutationCommitReport::GraphWrite(report) => report,
         other => {
             return Err(ApiError::internal(format!(
@@ -192,7 +192,7 @@ async fn write_graph(
         }
     };
 
-    Ok(write_graph_status(&report))
+    Ok((write_graph_status(&report), headers))
 }
 
 fn write_graph_status(report: &nrese_store::GraphWriteReport) -> StatusCode {

@@ -3,6 +3,8 @@
 //! one ontology compare equal by their text, whatever ids they interned), and whole
 //! documents that [`crate::read_functional`] reads back.
 
+use std::collections::HashMap;
+
 use crate::mapping::Ontology;
 use crate::model::{
     Axiom, Characteristic, ClassExpr, DataRange, EntityKind, ExprId, ObjProp, RangeId, Term,
@@ -87,7 +89,7 @@ struct Functional<'a> {
 }
 
 /// A class expression or a data range, as [`Functional::print`] prints it.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum Part {
     Class(ExprId),
     Range(RangeId),
@@ -101,6 +103,67 @@ enum Shape {
     Set(&'static str, Vec<Part>),
 }
 
+/// Memoised structural keys for one ontology and term naming function.
+#[derive(Default)]
+pub struct FunctionalKeys(HashMap<Part, [u8; 32]>);
+
+impl FunctionalKeys {
+    /// Hash a class without expanding its subexpressions into repeated text. The caller
+    /// supplies the digest, and the same digest and term naming must be used for this memo.
+    pub fn class(
+        &mut self,
+        ontology: &Ontology,
+        id: ExprId,
+        name: &dyn Fn(Term) -> String,
+        digest: fn(&[u8]) -> [u8; 32],
+        stop: &dyn Fn() -> bool,
+    ) -> Option<[u8; 32]> {
+        enum Task {
+            Visit(Part),
+            Finish(Part, Shape),
+        }
+        let functional = Functional { ontology, name };
+        let root = Part::Class(id);
+        let mut work = vec![Task::Visit(root)];
+        while let Some(task) = work.pop() {
+            if stop() {
+                return None;
+            }
+            match task {
+                Task::Visit(part) if self.0.contains_key(&part) => {}
+                Task::Visit(part) => {
+                    let shape = functional.key_shape(part);
+                    let children = match &shape {
+                        Shape::Text(_) => Vec::new(),
+                        Shape::Unary(_, child) => vec![Task::Visit(*child)],
+                        Shape::Set(_, parts) => parts.iter().copied().map(Task::Visit).collect(),
+                    };
+                    work.push(Task::Finish(part, shape));
+                    work.extend(children);
+                }
+                Task::Finish(part, shape) => {
+                    let (tag, text, children) = match shape {
+                        Shape::Text(text) => (0, text, Vec::new()),
+                        Shape::Unary(text, child) => (1, text, vec![self.0[&child]]),
+                        Shape::Set(text, parts) => {
+                            let mut keys: Vec<_> = parts.iter().map(|part| self.0[part]).collect();
+                            keys.sort_unstable();
+                            (2, text.to_owned(), keys)
+                        }
+                    };
+                    let mut bytes = Vec::with_capacity(9 + text.len() + 32 * children.len());
+                    bytes.push(tag);
+                    bytes.extend_from_slice(&(text.len() as u64).to_le_bytes());
+                    bytes.extend_from_slice(text.as_bytes());
+                    bytes.extend(children.into_iter().flatten());
+                    self.0.insert(part, digest(&bytes));
+                }
+            }
+        }
+        self.0.get(&root).copied()
+    }
+}
+
 impl Functional<'_> {
     fn n(&self, term: Term) -> String {
         (self.name)(term)
@@ -112,6 +175,36 @@ impl Functional<'_> {
             .map(|&t| self.n(t))
             .collect::<Vec<_>>()
             .join(" ")
+    }
+
+    fn key_shape(&self, part: Part) -> Shape {
+        let sorted = |terms: &[Term]| {
+            let mut names: Vec<_> = terms.iter().map(|&term| self.n(term)).collect();
+            names.sort_unstable();
+            names.join(" ")
+        };
+        match part {
+            Part::Class(id) => match self.ontology.class(id) {
+                ClassExpr::OneOf(terms) => Shape::Text(format!("ObjectOneOf({})", sorted(terms))),
+                _ => self.shape(part),
+            },
+            Part::Range(id) => match self.ontology.range(id) {
+                DataRange::OneOf(terms) => Shape::Text(format!("DataOneOf({})", sorted(terms))),
+                DataRange::Restriction(datatype, facets) => {
+                    let mut pairs: Vec<_> = facets
+                        .iter()
+                        .map(|&(facet, value)| format!("{} {}", self.n(facet), self.n(value)))
+                        .collect();
+                    pairs.sort_unstable();
+                    Shape::Text(format!(
+                        "DatatypeRestriction({} {})",
+                        self.n(*datatype),
+                        pairs.join(" ")
+                    ))
+                }
+                _ => self.shape(part),
+            },
+        }
     }
 
     fn p(&self, property: ObjProp) -> String {

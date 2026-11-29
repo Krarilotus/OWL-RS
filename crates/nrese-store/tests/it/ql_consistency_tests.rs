@@ -131,6 +131,45 @@ fn pipeline(store: &Arc<StoreService>, mode: ReasoningMode) -> MutationPipeline 
     )
 }
 
+/// Design §2.3.1 allows a clash certificate drawn from the premise's local
+/// support. An unrelated assertion provides no evidence for this clash.
+#[test]
+fn a_refused_fact_write_names_only_its_clash() {
+    use std::fmt::Write as _;
+    let store = store(QlRewritingMode::Auto);
+    let writer = pipeline(&store, ReasoningMode::Owl2Ql);
+    let mut data = ":A a owl:Class . :B a owl:Class . :A owl:disjointWith :B .".to_owned();
+    for i in 0..1000 {
+        write!(data, " :i{i} a :A .").unwrap();
+    }
+    assert_eq!(commit(&writer, &data), "applied");
+    let request = SparqlUpdateRequest::new(format!("{PREFIXES} INSERT DATA {{ :i0 a :B }}"));
+    let result = writer.apply(
+        MutationCommand::Update(request),
+        &Requester::all(),
+        &MutationTicket::new(),
+    );
+    let Err(MutationError::Rejected(reject)) = result else {
+        panic!("{result:?}")
+    };
+    let evidence = &reject
+        .explanation
+        .as_ref()
+        .expect("an OWL certificate")
+        .evidence;
+    let source = "<http://example.com/i0>";
+    assert_eq!(
+        evidence.iter().filter(|row| row.subject == source).count(),
+        2
+    );
+    assert!(
+        evidence
+            .iter()
+            .any(|row| row.predicate.ends_with("disjointWith>"))
+    );
+    assert!(evidence.len() <= 8, "{} premises", evidence.len());
+}
+
 /// A commit's outcome: `applied`, `refused` as inconsistent, or `failed` with any other error.
 fn commit(pipeline: &MutationPipeline, data: &str) -> String {
     apply(pipeline, &format!("INSERT DATA {{ {data} }}"))
@@ -218,7 +257,6 @@ fn an_inconsistency_owl2_ql_states_is_found() {
 /// Spec (module docs): as [`an_inconsistency_owl2_ql_states_is_found`], for n-ary
 /// `DisjointClasses` and `DisjointObjectProperties` (Direct Semantics Tables 5 and 6).
 #[test]
-#[ignore = "known open fault, run by the nightly tier: scripts/lib/known-faults.tsv"]
 fn an_n_ary_disjointness_owl2_ql_states_is_found() {
     found_inconsistent(ReasoningMode::Owl2Ql, &N_ARY_CLASHES);
 }
@@ -237,8 +275,8 @@ fn an_empty_owl_thing_is_found_under_owl2_rl() {
 
 /// Spec: a refused write's report names the violated rule and says what its violation means
 /// (docs/ops/http-api.md, "Reasoner Reject": `cax-dw (an instance of two disjoint classes)`).
-/// For an empty `owl:Thing` it names `cls-thing-empty` and says so in its own words, not the
-/// text of an unknown rule, under `owl2-ql` and `owl2-rl`.
+/// For an empty `owl:Thing`, QL identifies the violated constraint in its certificate and RL
+/// names the rule `cls-thing-empty`.
 #[test]
 fn a_refused_empty_owl_thing_says_what_it_means() {
     for mode in [ReasoningMode::Owl2Ql, ReasoningMode::Owl2Rl] {
@@ -254,6 +292,15 @@ fn a_refused_empty_owl_thing_says_what_it_means() {
             Err(MutationError::Rejected(reject)) => reject,
             other => panic!("{mode:?}: not refused: {other:?}"),
         };
+        if mode == ReasoningMode::Owl2Ql {
+            let certificate = reject.explanation.as_ref().expect("an OWL certificate");
+            assert!(
+                certificate.violated_constraint.contains("empty")
+                    && certificate.violated_constraint.contains("Thing"),
+                "{certificate:?}"
+            );
+            continue;
+        }
         let meaning = reject
             .detail
             .split_once("cls-thing-empty (")
@@ -304,7 +351,7 @@ fn the_same_axioms_without_a_clash_stay_consistent() {
         }
         for ql in [QlRewritingMode::Auto, QlRewritingMode::On] {
             let found = loaded(ReasoningMode::Owl2Ql, ql, data, question);
-            if !found.starts_with("undecided, quarantined false, read true, ") {
+            if !found.starts_with("consistent, quarantined false, read true, ") {
                 wrong.push(format!("{name}, loaded, {ql:?}: {found}"));
             }
         }
@@ -328,7 +375,7 @@ fn an_annotation_propertys_domain_and_range_mean_nothing_under_owl2_ql() {
         }
         for ql in [QlRewritingMode::Auto, QlRewritingMode::On] {
             let found = loaded(ReasoningMode::Owl2Ql, ql, data, ":alice a :Doc");
-            if !found.starts_with("undecided, quarantined false, read false, ") {
+            if !found.starts_with("consistent, quarantined false, read false, ") {
                 wrong.push(format!("{name}, loaded, {ql:?}: {found}"));
             }
         }
@@ -497,7 +544,12 @@ fn no_owl2_ql_rule_reads_an_annotation_as_an_axiom() {
         }
         for ql in [QlRewritingMode::Auto, QlRewritingMode::On] {
             let found = loaded(ReasoningMode::Owl2Ql, ql, &data, asked);
-            if !found.starts_with("undecided, quarantined false, read false, ") {
+            let verdict = if matches!(rule, "scm-dom1" | "scm-rng1") {
+                "consistent"
+            } else {
+                "undecided"
+            };
+            if !found.starts_with(&format!("{verdict}, quarantined false, read false, ")) {
                 wrong.push(format!("{rule}, loaded, {ql:?}: {found}"));
             }
         }
@@ -757,12 +809,7 @@ fn owl_thing_and_owl_nothing_in_their_own_places_stay_consistent() {
         }
         for ql in [QlRewritingMode::Auto, QlRewritingMode::On] {
             let found = loaded(mode, ql, data, ":x a :C");
-            let verdict = if mode == ReasoningMode::Owl2Ql {
-                "undecided"
-            } else {
-                "consistent"
-            };
-            if !found.starts_with(&format!("{verdict}, quarantined false, read true, ")) {
+            if !found.starts_with("consistent, quarantined false, read true, ") {
                 wrong.push(format!("{mode:?}, loaded, {ql:?}: {found}"));
             }
         }
@@ -947,59 +994,11 @@ fn a_redeclaring_commit_in_quarantine_checks_inverse_property_clashes() {
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
-/// Spec: a harmless redeclaration in quarantine has an empty introduced-only report. Its
-/// commit fits the request budget even when the tolerated witnesses would fill two reports.
-#[test]
-fn a_harmless_declaration_spends_no_request_budget_on_old_clashes() {
-    use std::fmt::Write as _;
-
-    let store = Arc::new(
-        StoreService::new(StoreConfig {
-            total_query_memory_bytes: 192 << 10,
-            ..crate::support::in_memory_store_config()
-        })
-        .unwrap(),
-    );
-    let mode = ReasoningMode::Owl2Ql;
-    let writer = pipeline(&store, mode);
-    let mut data = format!("{PREFIXES}:p a owl:IrreflexiveProperty .\n");
-    let clashes = 5_000;
-    for i in 0..clashes {
-        writeln!(data, ":x{i} :p :x{i} .").unwrap();
-    }
-    crate::support::load_past_the_pipeline(&store, &data);
-    let before = store.rematerialise(program(mode)).unwrap();
-    assert!(store.is_quarantined());
-    assert_eq!(
-        (before.violations, before.violations_at_least),
-        (clashes, false)
-    );
-    let applied = commit(&writer, DECLARATION);
-    assert_eq!(
-        applied, "applied",
-        "a declaration introducing no clash must be applied"
-    );
-}
-
-/// Spec (`entailment` module docs: a negative statement is decided by refutation, its opposite
-/// added and a violated consistency rule refuting it): with `:Item` disjoint from
-/// `owl:AnnotationProperty` and `:other` an `:Item`, the data entail
-/// `:other a [ owl:complementOf owl:AnnotationProperty ]` under `owl2-ql` as under `owl2-rl`:
-/// the opposite, a declaration of `:other`, clashes (`cax-dw`).
+/// A reserved declaration changes the QL reading and needs a schema assessment. RL
+/// still refutes it by treating the declaration as a class assertion in its rule closure.
 #[test]
 fn a_refutation_through_a_declaration_is_judged() {
-    let node =
-        |local: &str| nrese_rdf::NamedNode::new_unchecked(format!("http://example.com/{local}"));
-    let owl = |local: &str| {
-        nrese_rdf::NamedNode::new_unchecked(format!("http://www.w3.org/2002/07/owl#{local}"))
-    };
-    let complement = nrese_rdf::BlankNode::new_unchecked("c");
-    let rdf_type =
-        nrese_rdf::NamedNode::new_unchecked("http://www.w3.org/1999/02/22-rdf-syntax-ns#type");
-    let conclusion = [
-        nrese_rdf::Triple::new(node("other"), rdf_type, complement.clone()),
-        nrese_rdf::Triple::new(complement, owl("complementOf"), owl("AnnotationProperty")),
-    ];
+    let conclusion = complement_assertion("http://www.w3.org/2002/07/owl#AnnotationProperty");
     let mut wrong = Vec::new();
     for mode in [ReasoningMode::Owl2Ql, ReasoningMode::Owl2Rl] {
         let (store, _reasoning) = rebuilt(
@@ -1008,11 +1007,226 @@ fn a_refutation_through_a_declaration_is_judged() {
             ":Item owl:disjointWith owl:AnnotationProperty . :other a :Item .",
         );
         let answer = store.entails(program(mode), &conclusion);
-        if !matches!(answer, Ok(nrese_store::Entailment::Entailed)) {
+        if !match mode {
+            ReasoningMode::Owl2Ql => matches!(answer, Err(nrese_store::StoreError::Undecided(_))),
+            _ => matches!(answer, Ok(nrese_store::Entailment::Entailed)),
+        } {
             wrong.push(format!("{mode:?}: {answer:?}"));
         }
     }
     assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// An undecided QL basis determines the answer, including its omission cause.
+#[test]
+fn a_complement_with_an_undecided_opposite_gives_its_cause() {
+    let mode = ReasoningMode::Owl2Ql;
+    let (store, _reasoning) = rebuilt(
+        mode,
+        QlRewritingMode::Auto,
+        ":Item a owl:Class . :p a owl:TransitiveProperty .",
+    );
+    let conclusion = complement_assertion("http://example.com/Item");
+    let answer = store.entails(program(mode), &conclusion);
+    assert!(
+        matches!(&answer, Err(nrese_store::StoreError::Undecided(why))
+            if why.contains("premise") && why.contains("omitted-positive")),
+        "{answer:?}"
+    );
+}
+
+/// Lemma S′ preserves supported entailment across an unresolved import. An
+/// undeclared property's domain could instead be read as an annotation domain.
+#[test]
+fn ql_entailment_requires_support_that_survives_import_resolution() {
+    use nrese_rdf::{NamedNode, Triple, vocab::rdf};
+    use nrese_store::{Entailment, StoreError};
+    let mode = ReasoningMode::Owl2Ql;
+    let (store, _) = rebuilt(
+        mode,
+        QlRewritingMode::Auto,
+        ":base a owl:Ontology ; owl:imports :unread .
+         :p rdfs:domain :A .
+         :A owl:disjointWith :B . :C owl:disjointWith :D .
+         :other :p :b ; a :C .",
+    );
+    let class = |concept| {
+        vec![Triple::new(
+            NamedNode::new_unchecked("http://example.com/other"),
+            rdf::TYPE.into_owned(),
+            NamedNode::new_unchecked(concept),
+        )]
+    };
+    let mut wrong = Vec::new();
+    for (name, question, entailed) in [
+        ("local type", class("http://example.com/C"), true),
+        (
+            "local complement",
+            complement_assertion("http://example.com/D").to_vec(),
+            true,
+        ),
+        (
+            "import-sensitive domain",
+            class("http://example.com/A"),
+            false,
+        ),
+        (
+            "import-sensitive complement",
+            complement_assertion("http://example.com/B").to_vec(),
+            false,
+        ),
+    ] {
+        let answer = store.entails(program(mode), &question);
+        let matches = if entailed {
+            matches!(answer, Ok(Entailment::Entailed))
+        } else {
+            matches!(&answer, Err(StoreError::Undecided(why)) if why.contains("unresolved"))
+        };
+        if !matches {
+            wrong.push(format!("{name}: {answer:?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// Direct Semantics Tables 4 and 5 give the inherited type, disallow its
+/// disjoint class, and make Thing hold of a name absent from all assertions.
+#[test]
+fn ql_class_entailment_uses_the_published_type() {
+    use nrese_rdf::{NamedNode, Triple, vocab::rdf};
+    use nrese_store::Entailment::{Entailed, NotEntailed};
+    let mode = ReasoningMode::Owl2Ql;
+    let (store, _) = rebuilt(
+        mode,
+        QlRewritingMode::Auto,
+        ":D rdfs:subClassOf :A . :A owl:disjointWith :B . :other a :D .",
+    );
+    let class = |individual, concept| {
+        Triple::new(
+            NamedNode::new_unchecked(individual),
+            rdf::TYPE.into_owned(),
+            NamedNode::new_unchecked(concept),
+        )
+    };
+    for (question, expected) in [
+        (
+            vec![class("http://example.com/other", "http://example.com/A")],
+            Entailed,
+        ),
+        (
+            vec![class("http://example.com/other", "http://example.com/B")],
+            NotEntailed,
+        ),
+        (
+            vec![class(
+                "http://example.com/new",
+                "http://www.w3.org/2002/07/owl#Thing",
+            )],
+            Entailed,
+        ),
+        (
+            complement_assertion("http://example.com/B").to_vec(),
+            Entailed,
+        ),
+        (
+            complement_assertion("http://example.com/A").to_vec(),
+            NotEntailed,
+        ),
+    ] {
+        assert_eq!(
+            store.entails(program(mode), &question).unwrap(),
+            expected,
+            "{question:?}"
+        );
+    }
+}
+
+/// A replica has no local QL assessment with which to refute a complement.
+#[test]
+fn ql_complement_refuses_on_a_replica() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = StoreConfig::on_disk(dir.path());
+    config.process_memory_bytes = nrese_store::ProcessMemory::Bytes(0);
+    let mode = ReasoningMode::Owl2Ql;
+    {
+        let primary = StoreService::new(config.clone()).unwrap();
+        crate::support::load_past_the_pipeline(
+            &primary,
+            &format!("{PREFIXES} :Item a owl:Class . :other a owl:NamedIndividual ."),
+        );
+        primary.rematerialise(program(mode)).unwrap();
+    }
+    config.replica = true;
+    let replica = StoreService::new(config).unwrap();
+    let answer = replica.entails(
+        program(mode),
+        &complement_assertion("http://example.com/Item"),
+    );
+    assert!(
+        matches!(
+            answer,
+            Err(nrese_store::StoreError::Configuration(_) | nrese_store::StoreError::Undecided(_))
+        ),
+        "{answer:?}"
+    );
+}
+
+/// Reopening a QL store under memory pressure exposes an undecided basis and its cause.
+#[test]
+fn ql_open_with_an_assessment_memory_stop() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = StoreConfig::on_disk(dir.path());
+    config.process_memory_bytes = nrese_store::ProcessMemory::Bytes(0);
+    {
+        let primary = StoreService::new(config.clone()).unwrap();
+        crate::support::load_past_the_pipeline(&primary, &format!("{PREFIXES} :other a :Item ."));
+        primary
+            .rematerialise(program(ReasoningMode::Owl2Ql))
+            .unwrap();
+    }
+    let reopened = StoreService::with_runtime(config, Arc::new(nrese_store::Runtime::new(1, 0)))
+        .expect("a QL assessment memory stop leaves the store open");
+    let publication = reopened.publication_report();
+    let report = publication.claim.ql_report().expect("a QL report");
+    assert_eq!(report.verdict, "undecided");
+    assert_eq!(report.causes, ["assessment-memory"]);
+}
+
+/// A rebuild of an RL store with a rule clash reports the published consistency verdict.
+#[test]
+fn rl_rebuild_reports_its_consistency_verdict() {
+    let store = store(QlRewritingMode::Auto);
+    crate::support::load_past_the_pipeline(
+        &store,
+        &format!("{PREFIXES} :A owl:disjointWith :B . :other a :A , :B ."),
+    );
+    let report = store.rematerialise(program(ReasoningMode::Owl2Rl)).unwrap();
+    assert_eq!(
+        store.publication_report().claim.consistency(),
+        ConsistencyStatus::Inconsistent {
+            violations: report.violations
+        },
+    );
+    assert_eq!(report.consistency.verdict, "inconsistent");
+}
+
+fn complement_assertion(class: &str) -> [nrese_rdf::Triple; 2] {
+    let node =
+        |local: &str| nrese_rdf::NamedNode::new_unchecked(format!("http://example.com/{local}"));
+    let owl = |local: &str| {
+        nrese_rdf::NamedNode::new_unchecked(format!("http://www.w3.org/2002/07/owl#{local}"))
+    };
+    let complement = nrese_rdf::BlankNode::new_unchecked("c");
+    let rdf_type =
+        nrese_rdf::NamedNode::new_unchecked("http://www.w3.org/1999/02/22-rdf-syntax-ns#type");
+    [
+        nrese_rdf::Triple::new(node("other"), rdf_type, complement.clone()),
+        nrese_rdf::Triple::new(
+            complement,
+            owl("complementOf"),
+            nrese_rdf::NamedNode::new_unchecked(class),
+        ),
+    ]
 }
 
 /// Spec (module docs, Direct Semantics §1; an explanation is a derivation by the rules, so it

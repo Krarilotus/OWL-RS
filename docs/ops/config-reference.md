@@ -200,7 +200,7 @@ Set by `budgets.result_cache` (`NRESE_QUERY_CACHE_BYTES`; older key `store.query
 
 | Key | Env | Type | Default | Scope | Meaning |
 |---|---|---|---|---|---|
-| <a id="gates.undecided"></a>`gates.undecided` | `NRESE_GATES_UNDECIDED` | choice: `mark`, `refuse` | `mark` | start | Accept or refuse an undecided OWL 2 QL candidate |
+| <a id="gates.undecided"></a>`gates.undecided` | `NRESE_GATES_UNDECIDED` | choice: `mark`, `refuse` | `mark` | start | Accept or refuse what a gate cannot decide: an undecided OWL 2 QL candidate, and, under `shacl.gate = enforce`, a write with no shapes to check it and every bulk load (both import routes and `nrese-server load`), which no gate checks yet. `mark` accepts them; `refuse` refuses them |
 
 ## SHACL
 
@@ -305,6 +305,8 @@ Every limit on memory, time and request size is in one table, `[budgets]`. Memor
 Three settings limit memory. The two query settings bound what requests charge and reserve, not all they allocate ([what stays outside](../limits.md#memory-and-stopping)), and none of the three bounds the store's own data and indexes.
 
 To give the server's request work 2 GiB, set `budgets.total_query_memory = "2GiB"` (Docker: `-e NRESE_MAX_TOTAL_QUERY_MEMORY_BYTES=2GiB`), and lower `budgets.query_memory` too if one query may not take all of it. To stop long operations, reasoning included, once the whole process holds a given amount, set `budgets.process_memory` (`-e NRESE_PROCESS_MEMORY_BYTES=2GiB`); in a container with a memory limit its default is already 75 % of that limit. To see them in force: `GET /version` reports `query_memory` and `total_query_memory` under `budgets`, in bytes (`0` = unlimited); `nrese-server check-config` prints both; `/metrics` shows the total as `nrese_query_memory_limit_bytes`. `budgets.process_memory` is reported by none of these in this build: it shows only in the error of an operation it stops (`stopped at the process's memory limit (N MiB); nothing was applied`), so check that it is set where you set it.
+
+The OWL 2 QL consistency state uses `budgets.total_query_memory` (`NRESE_MAX_TOTAL_QUERY_MEMORY_BYTES`) within `budgets.process_memory` (`NRESE_PROCESS_MEMORY_BYTES`). When the shared query budget is set to `0`, the state draws directly on the process budget. If it cannot fit, `/dataset/info` reports `undecided` with cause `assessment-memory`. Updates carry that verdict forward under `gates.undecided = "mark"` and are refused under `gates.undecided = "refuse"`. Raise the shared query budget or the process budget if that is the binding cap, then reopen or rebuild to run the assessment with the larger budget.
 
 | Key | Environment | Type | Default | Scope | What it bounds |
 |---|---|---|---|---|---|

@@ -5,6 +5,7 @@ use nrese_engine::{CommitSummary, EngineError, Transaction};
 use nrese_sparql::CancellationToken;
 
 use super::{MutationCommitReport, MutationError};
+use crate::{Receipt, WriteEffect};
 
 type RightsHeld<'a> = std::sync::RwLockReadGuard<'a, Arc<crate::access::AccessState>>;
 
@@ -30,6 +31,7 @@ struct Record {
     state: AtomicU8,
     report: OnceLock<MutationCommitReport>,
     revision: AtomicU64,
+    publication: OnceLock<(u64, Receipt)>,
 }
 
 /// Records the race between a cancellation, a known error and the claim to commit,
@@ -111,7 +113,7 @@ impl MutationTicket {
             .is_ok()
     }
 
-    pub(super) fn claim_error(&self) -> Result<(), MutationError> {
+    pub(crate) fn claim_error(&self) -> Result<(), MutationError> {
         if self.end_pending() == MutationState::Cancelled {
             Err(MutationError::Cancelled)
         } else {
@@ -162,6 +164,18 @@ impl MutationTicket {
             .cloned()
             .map(|report| report.committed(revision))
     }
+
+    pub fn write_effect(&self) -> WriteEffect {
+        if self.state() == MutationState::Published
+            && let Some(&(before, receipt)) = self.record.publication.get()
+        {
+            let revision = self.record.revision.load(Ordering::Relaxed);
+            if revision != before {
+                return WriteEffect::Published { revision, receipt };
+            }
+        }
+        WriteEffect::NothingPublished
+    }
 }
 
 /// The caller holds the commit claim. Prepare the report before entering the engine so
@@ -170,10 +184,14 @@ pub(super) fn publishing<'e>(
     ticket: &MutationTicket,
     report: MutationCommitReport,
     mut tx: Transaction<'e>,
+    receipt: Receipt,
     commit: impl FnOnce(Transaction<'e>) -> Result<CommitSummary, EngineError>,
 ) -> Result<(CommitSummary, MutationCommitReport), EngineError> {
     let report = ticket.record.report.get_or_init(|| report);
     let record = Arc::clone(&ticket.record);
+    record
+        .publication
+        .get_or_init(|| (tx.base().revision(), receipt));
     tx.note_publication(Box::new(move |revision| {
         record.revision.store(revision, Ordering::Relaxed);
         record.state.store(PUBLISHED, Ordering::Release);

@@ -1,6 +1,6 @@
 use axum::http::StatusCode;
 use axum::http::header::CONTENT_TYPE;
-use axum::response::Response;
+use axum::response::{IntoResponse, Response};
 use nrese_store::{
     CancellationToken, GraphResultFormat, MutationCommand, QueryResultKind, SolutionsResultFormat,
     SparqlQueryRequest, SparqlUpdateRequest, StoreError,
@@ -364,14 +364,14 @@ pub async fn execute_update(
     state: AppState,
     operation: UpdateOperation,
     access: &crate::access::AccessView,
-) -> Result<StatusCode, ApiError> {
+) -> Result<Response, ApiError> {
     state
         .policy()
         .enforce_update_bytes(operation.update.len())?;
     let mut request = SparqlUpdateRequest::new(operation.update);
     request.using_graphs = operation.using_graphs;
     request.using_named_graphs = operation.using_named_graphs;
-    mutation::run(
+    let (_, headers) = mutation::run(
         &state,
         MutationCommand::Update(request),
         access,
@@ -379,7 +379,7 @@ pub async fn execute_update(
         "update execution exceeded policy timeout",
     )
     .await?;
-    Ok(StatusCode::NO_CONTENT)
+    Ok((StatusCode::NO_CONTENT, headers).into_response())
 }
 
 /// The formats for a query of `kind`, as the client's `Accept` header weights them; 406 if

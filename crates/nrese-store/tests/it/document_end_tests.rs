@@ -647,12 +647,7 @@ fn a_load_that_stops_keeps_the_answers_and_the_certificate() {
     unchanged(&store, "a load that adds nothing", consistency, &mut wrong);
     drop(store);
     let store = StoreService::new(config()).unwrap();
-    unchanged(
-        &store,
-        "after a reopen",
-        nrese_store::ConsistencyStatus::Unknown,
-        &mut wrong,
-    );
+    unchanged(&store, "after a reopen", consistency, &mut wrong);
     store
         .bulk_load(&request(&[&whole], false, quarantine))
         .unwrap();
