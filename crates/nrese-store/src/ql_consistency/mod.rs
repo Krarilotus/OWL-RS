@@ -535,6 +535,24 @@ pub(crate) fn decide_from_witness(
         stop,
         Some(invalid),
         Arc::new(Budget::unlimited()),
+        crate::config::DEFAULT_QL_HUB_DEGREE,
+    )
+}
+
+#[cfg(test)]
+fn decide_with_config(
+    snapshot: &Snapshot,
+    binding: Binding<'_>,
+    config: &crate::StoreConfig,
+    invalid: Option<Option<TermId>>,
+) -> StoreResult<QlAssessment> {
+    decide_kept(
+        snapshot,
+        binding,
+        &|| false,
+        invalid,
+        Arc::new(Budget::unlimited()),
+        config.ql_hub_degree,
     )
 }
 
@@ -544,6 +562,7 @@ pub(crate) fn decide_kept(
     stop: &dyn Fn() -> bool,
     invalid: Option<Option<TermId>>,
     budget: Arc<Budget>,
+    hub_degree: usize,
 ) -> StoreResult<QlAssessment> {
     #[cfg(test)]
     tests::note_attempt();
@@ -562,6 +581,7 @@ pub(crate) fn decide_kept(
         Arc::new(OwlValues),
         invalid,
         charge,
+        hub_degree,
     )
 }
 
@@ -583,6 +603,7 @@ fn decide_with_evidence(
         Arc::new(evidence.clone()),
         invalid,
         charge,
+        crate::config::DEFAULT_QL_HUB_DEGREE,
     )
 }
 
@@ -593,6 +614,7 @@ fn decide_with_witness(
     evidence: Arc<dyn Evidence>,
     invalid: Option<TermId>,
     mut charge: BuildCharge,
+    hub_degree: usize,
 ) -> StoreResult<QlAssessment> {
     #[cfg(test)]
     tests::note_build();
@@ -632,6 +654,7 @@ fn decide_with_witness(
         Arc::clone(&evidence),
         &mut charge,
         stop,
+        hub_degree,
     );
     drop(charge);
     QlAssessment::with_kept_fallback(result.and_then(|(state, keys, certificate)| {

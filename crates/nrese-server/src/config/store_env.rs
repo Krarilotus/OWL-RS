@@ -99,6 +99,11 @@ pub(super) fn parse_store_config(
             Some(2) => nrese_store::QlRewritingMode::Off,
             _ => nrese_store::QlRewritingMode::Auto,
         },
+        ql_hub_degree: super::env_values::parse_usize(
+            source,
+            names::QL_HUB_DEGREE,
+            defaults.ql_hub_degree,
+        )?,
         equality_by_representatives: equality.0,
         equality_compact: equality.1,
         equality_canonical_answers: choice(

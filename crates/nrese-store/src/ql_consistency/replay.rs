@@ -102,11 +102,13 @@ impl State {
             .len()
     }
 
-    fn incident<'a>(
-        &self,
+    fn incident_facts<'a>(
+        &'a self,
         at: &'a Snapshot,
-        name: &str,
-    ) -> impl Iterator<Item = EncodedQuad> + use<'a> {
+        name: &'a str,
+        stop: &'a dyn Fn() -> bool,
+    ) -> impl Iterator<Item = StoreResult<(Statement, Clause)>> + use<'a> {
+        let different = at.lookup(owl::DIFFERENT_FROM.into());
         source_id(at, name).into_iter().flat_map(move |id| {
             scan(
                 at,
@@ -127,7 +129,48 @@ impl State {
                 )
                 .filter(move |quad| quad.subject != id),
             )
+            .filter_map(move |quad| {
+                if let Err(error) = check_stop(stop) {
+                    return Some(Err(error));
+                }
+                if quad.subject != id && !self.incoming_fact(quad.predicate, different) {
+                    return None;
+                }
+                let stmt = statement(quad);
+                let clause = map_fact(
+                    &self.schema.guard,
+                    stmt,
+                    &|term| at.decode(term),
+                    Some((id, name)),
+                )?;
+                subjects(&clause)
+                    .any(|subject| subject == name)
+                    .then_some(Ok((stmt, clause)))
+            })
         })
+    }
+
+    fn incoming_fact(&self, predicate: TermId, different: Option<TermId>) -> bool {
+        different == Some(predicate)
+            || self
+                .schema
+                .guard
+                .property(predicate.raw())
+                .is_some_and(|(_, data)| !data)
+    }
+
+    pub(super) fn read_atoms(
+        &self,
+        at: &Snapshot,
+        name: &str,
+        stop: &dyn Fn() -> bool,
+    ) -> StoreResult<BTreeSet<Atom>> {
+        let mut atoms = BTreeSet::new();
+        for fact in self.incident_facts(at, name, stop) {
+            let (_, clause) = fact?;
+            atoms.extend(Atom::at(&clause, name).into_iter().flatten());
+        }
+        Ok(atoms)
     }
 
     pub(super) fn read_source(
@@ -141,28 +184,43 @@ impl State {
             degree: self.fixed_degree(key),
             ..Source::default()
         };
-        for quad in self.incident(at, name) {
-            check_stop(stop)?;
-            if let Some(clause) = self.fact(statement(quad), &|id| at.decode(id))
-                && subjects(&clause).any(|subject| subject == name)
-            {
-                source.insert(name, &clause);
-            }
+        for fact in self.incident_facts(at, name, stop) {
+            let (_, clause) = fact?;
+            source.insert(name, &clause);
         }
         self.close(&mut source, key);
         Ok(source)
     }
 
-    pub(super) fn read_data(
+    pub(super) fn data_write_is_safe(
         &self,
         at: &Snapshot,
         key: &str,
         source: &Source,
         stop: &dyn Fn() -> bool,
-    ) -> StoreResult<Option<BTreeSet<ValueRead>>> {
+    ) -> StoreResult<bool> {
+        Ok(self
+            .read_data(at, key, source, stop, true)?
+            .is_some_and(|reading| {
+                reading.omissions.causes.is_empty()
+                    && reading
+                        .premises
+                        .iter()
+                        .all(|premise| premise.clauses.iter().all(Clause::abox))
+            }))
+    }
+
+    fn read_data(
+        &self,
+        at: &Snapshot,
+        key: &str,
+        source: &Source,
+        stop: &dyn Fn() -> bool,
+        require_complete: bool,
+    ) -> StoreResult<Option<Reading>> {
         let name = source_name(key);
         let Some(id) = source_id(at, name) else {
-            return Ok(Some(BTreeSet::new()));
+            return Ok(Some(Reading::default()));
         };
         let properties: BTreeSet<_> = source
             .atoms
@@ -189,16 +247,16 @@ impl State {
                 {
                     continue;
                 }
-                let Some(fact) = data(property, name, stmt, &decode)
-                    .filter(|_| self.schema.guard.term_is_clear(stmt.triple[2]))
-                else {
+                let fact = data(property, name, stmt, &decode)
+                    .filter(|_| self.schema.guard.term_is_clear(stmt.triple[2]));
+                if require_complete && fact.is_none() {
                     return Ok(None);
-                };
-                facts.push(fact);
+                }
+                facts.extend(fact);
             }
         }
         if facts.is_empty() {
-            return Ok(Some(BTreeSet::new()));
+            return Ok(Some(Reading::default()));
         }
         // An editable value's evidence can also refer to a fixed exact value.
         // Replay those reads before filtering out fixed-only evidence.
@@ -237,26 +295,7 @@ impl State {
                     .to_string()
             },
         );
-        if !reading.omissions.causes.is_empty()
-            || reading
-                .premises
-                .iter()
-                .any(|p| p.clauses.iter().any(|c| !c.abox()))
-        {
-            return Ok(None);
-        }
-        Ok(Some(
-            reading
-                .premises
-                .into_iter()
-                .filter(|p| {
-                    p.support
-                        .iter()
-                        .any(|stmt| !self.schema.guard.locked.contains(&stmt.triple))
-                })
-                .flat_map(|p| p.evidence)
-                .collect(),
-        ))
+        Ok(Some(reading))
     }
 
     pub(super) fn pair_facts(
@@ -329,6 +368,7 @@ impl State {
         let mut outgoing = scan(at, Permutation::Spog, QuadPattern::all()).peekable();
         let mut incoming = scan(at, Permutation::Ospg, QuadPattern::all()).peekable();
         let decode = |id| at.decode(id);
+        let different = at.lookup(owl::DIFFERENT_FROM.into());
         while let Some(id) = outgoing
             .peek()
             .map(|q| q.subject)
@@ -353,9 +393,15 @@ impl State {
                 .or_else(|| incoming.next_if(|q| q.object == id).map(|q| (q, true)))
             {
                 check_stop(stop)?;
-                if !(from_incoming && quad.subject == id)
+                if (!from_incoming
+                    || (quad.subject != id && self.incoming_fact(quad.predicate, different)))
                     && let Some(name) = &name
-                    && let Some(clause) = self.fact(statement(quad), &decode)
+                    && let Some(clause) = map_fact(
+                        &self.schema.guard,
+                        statement(quad),
+                        &decode,
+                        Some((id, name)),
+                    )
                     && subjects(&clause).any(|subject| subject == name)
                 {
                     source.insert(name, &clause);
@@ -426,14 +472,15 @@ impl State {
             }
         }
         pairs.edge_keys(self.kernel(proof), keys, stop)?;
-        if !proof {
-            self.close(&mut source, key);
+        if !source.atoms.is_empty() || self.schema.fixed.sources.contains_key(key) {
+            if !proof {
+                self.close(&mut source, key);
+            }
+            self.source_keys(&source, key, proof, keys);
         }
-        self.source_keys(&source, key, proof, keys);
         if !proof {
             source.degree += self.fixed_degree(key);
             if source.degree > self.schema.hub_degree {
-                source.data_reads = self.read_data(at, key, &source, stop)?.unwrap_or_default();
                 source.kept = Some(Arc::new(charge.take(source.kept_bytes(key))?));
                 self.sources.put(key.to_owned(), Some(source));
             }
@@ -451,21 +498,27 @@ impl State {
         for key in &key.individuals {
             let name = source_name(key);
             let mut source = Source::default();
-            for quad in self.incident(at, name) {
-                let stmt = statement(quad);
-                if let Some(clause) = self.fact(stmt, &|id| at.decode(id))
-                    && subjects(&clause).any(|subject| subject == name)
-                {
-                    statements.insert(stmt);
-                    source.insert(name, &clause);
-                }
+            for fact in self.incident_facts(at, name, &|| false) {
+                let (stmt, clause) = fact.expect("uninterrupted evidence read");
+                statements.insert(stmt);
+                source.insert(name, &clause);
             }
-            if let Some(read) = self
-                .read_data(at, key, &source, &|| false)
+            let reading = self
+                .read_data(at, key, &source, &|| false, false)
                 .expect("uninterrupted evidence read")
-            {
-                reads.extend(read);
-            }
+                .expect("partial evidence reads are retained");
+            reads.extend(
+                reading
+                    .premises
+                    .into_iter()
+                    .filter(|premise| {
+                        premise
+                            .support
+                            .iter()
+                            .any(|stmt| !self.schema.guard.locked.contains(&stmt.triple))
+                    })
+                    .flat_map(|premise| premise.evidence),
+            );
             for premise in self
                 .schema
                 .fixed

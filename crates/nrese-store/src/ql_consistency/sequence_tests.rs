@@ -9,16 +9,26 @@ use nrese_rdf::NamedNodeRef;
 
 #[test]
 fn product_matches_fresh_over_generated_sequences() {
-    replay(32, 2, 40);
+    replay(32, 2, 40, crate::config::DEFAULT_QL_HUB_DEGREE);
 }
 
 #[test]
 #[ignore = "full 102,000-batch differential"]
 fn product_matches_fresh_over_full_generated_sequences() {
-    replay(5000, 100, 1000);
+    replay(5000, 100, 1000, crate::config::DEFAULT_QL_HUB_DEGREE);
 }
 
-fn replay(mixed: usize, deletions: usize, shortcut_floor: usize) {
+#[test]
+#[ignore = "full differential with a low hub bound"]
+fn product_matches_fresh_over_full_generated_sequences_with_small_hubs() {
+    replay(5000, 100, 1000, 4);
+}
+
+fn replay(mixed: usize, deletions: usize, shortcut_floor: usize, hub_degree: usize) {
+    let config = crate::StoreConfig {
+        ql_hub_degree: hub_degree,
+        ..crate::StoreConfig::in_memory()
+    };
     let (mut batches, mut local_writes, mut shortcuts) = (0, 0, 0);
     let (mut fresh_reads, mut fresh_with_witness) = (0, 0);
     let mut declined_local = BTreeMap::<_, usize>::new();
@@ -58,7 +68,8 @@ fn replay(mixed: usize, deletions: usize, shortcut_floor: usize) {
                     next.bind(publication);
                     Arc::new(next)
                 };
-                let fresh = prepare(decide(&pending, binding(), &|| false).unwrap());
+                let fresh =
+                    prepare(decide_with_config(&pending, binding(), &config, None).unwrap());
                 let next = match previous {
                     Some(base) if unresolved == base.unresolved => {
                         if base.unchanged(&tx, &|| false).unwrap() {
@@ -95,7 +106,7 @@ fn replay(mixed: usize, deletions: usize, shortcut_floor: usize) {
                         } else if let Some(invalid) = base.invalid_after(&tx, &|| false).unwrap() {
                             fresh_with_witness += 1;
                             prepare(
-                                decide_from_witness(&pending, binding(), &|| false, invalid)
+                                decide_with_config(&pending, binding(), &config, Some(invalid))
                                     .unwrap(),
                             )
                         } else {

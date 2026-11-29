@@ -907,28 +907,6 @@ impl ABox {
         }
         Ok(())
     }
-
-    #[cfg(test)]
-    pub(super) fn all_keys(
-        &self,
-        c: &Compiled,
-        keys: &mut KeySupports,
-        stop: &dyn Fn() -> bool,
-        mut keep: impl FnMut(&str, BTreeSet<Concept>),
-    ) -> crate::StoreResult<()> {
-        merge_keys(keys, &self.differences);
-        for x in self.atoms.keys() {
-            super::check_stop(stop)?;
-            let closure = self.source_closure(c, x);
-            self.source_keys(c, x, &closure, keys);
-            keep(x, closure);
-        }
-        for pair in self.edges.keys() {
-            super::check_stop(stop)?;
-            self.pair_keys(c, pair, keys);
-        }
-        Ok(())
-    }
 }
 
 pub(super) fn merge_keys(into: &mut KeySupports, from: &KeySupports) {
@@ -949,13 +927,13 @@ pub(super) fn all_keys(
     stop: &dyn Fn() -> bool,
 ) -> crate::StoreResult<KeySupports> {
     let compiled = Compiled::new(items, stop)?;
-    let mut abox = ABox::default();
+    let mut oracle = Oracle::default();
     for item in items.iter().filter(|item| item.abox()) {
         super::check_stop(stop)?;
-        abox.add(item);
+        oracle.add(item);
     }
     let mut keys = KeySupports::new();
     compiled.schema_keys(&mut keys);
-    abox.all_keys(&compiled, &mut keys, stop, |_, _| {})?;
+    oracle.all_keys(&compiled, &mut keys, stop, |_, _| {})?;
     Ok(keys)
 }

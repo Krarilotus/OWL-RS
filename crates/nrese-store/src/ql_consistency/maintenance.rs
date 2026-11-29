@@ -35,16 +35,6 @@ mod replay;
 mod hub_tests;
 
 type Endpoints = [TermId; 2];
-const DEFAULT_HUB_DEGREE: usize = 256;
-
-fn hub_degree() -> usize {
-    std::env::var("NRESE_QL_HUB_DEGREE")
-        .ok()
-        .and_then(|value| value.parse().ok())
-        .filter(|degree| *degree >= 2)
-        .unwrap_or(DEFAULT_HUB_DEGREE)
-}
-
 #[derive(Debug, Default)]
 pub(super) struct Guard {
     properties: BTreeMap<Term, (String, bool)>,
@@ -253,7 +243,6 @@ impl Heap for Guard {
 struct Source {
     degree: usize,
     atoms: BTreeMap<Atom, usize>,
-    data_reads: BTreeSet<ValueRead>,
     closure: BTreeSet<Concept>,
     kept: Option<Arc<Reservation>>,
 }
@@ -290,7 +279,6 @@ impl Source {
     fn kept_bytes(&self, name: &str) -> usize {
         size_of::<Self>()
             + self.atoms.heap()
-            + self.data_reads.heap()
             + self.closure.heap()
             + name.len()
             + tree_entry::<(String, Arc<Self>)>()
@@ -450,6 +438,7 @@ impl State {
         Ok(true)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn compile(
         at: &Snapshot,
         mut guard: Guard,
@@ -458,6 +447,7 @@ impl State {
         evidence: Arc<dyn Evidence>,
         kept_charge: &mut BuildCharge,
         stop: &dyn Fn() -> bool,
+        hub_degree: usize,
     ) -> StoreResult<(Self, KeySupports, Option<ClashCertificate>)> {
         let Reading {
             premises,
@@ -492,7 +482,7 @@ impl State {
             if let ([clause], Some(first)) = (premise.clauses.as_slice(), premise.support.first())
                 && premise.sound
                 && premise.local
-                && map_fact(&guard, *first, &decode).as_ref() == Some(clause)
+                && map_fact(&guard, *first, &decode, None).as_ref() == Some(clause)
                 && premise.support.iter().all(|quad| {
                     quad.triple == first.triple && replayable_graph(quad.graph, &decode)
                 })
@@ -544,7 +534,7 @@ impl State {
                 data_checks,
                 evidence,
                 fixed,
-                hub_degree: hub_degree(),
+                hub_degree,
                 omissions,
                 deferred: deferred_assertions,
                 basis,
@@ -639,7 +629,7 @@ impl State {
     }
 
     fn fact(&self, stmt: Statement, decode: &Decode<'_>) -> Option<Clause> {
-        map_fact(&self.schema.guard, stmt, decode)
+        map_fact(&self.schema.guard, stmt, decode, None)
     }
 
     pub(super) fn positive(
@@ -655,11 +645,15 @@ impl State {
         let hub = self.sources.get(&key);
         let holds = match (&self.schema.proof_kernel, hub) {
             (None, Some(source)) => source.closure.contains(&class),
-            (None, None) => self.read_source(at, &key, stop)?.closure.contains(&class),
-            (Some(kernel), _) => {
-                let mut facts = ABox::default();
-                self.add_proof_facts(at, &mut facts, [key.as_str()], stop)?;
-                facts.source_closure(kernel, &key).contains(&class)
+            (kernel, hub) => {
+                let fixed = self.fixed_atoms(&key, kernel.is_some());
+                let compiled = kernel.as_ref().unwrap_or(&self.schema.compiled);
+                if let Some(hub) = hub {
+                    ABox::closure_of(compiled, hub.atoms.keys().chain(&fixed)).contains(&class)
+                } else {
+                    let atoms = self.read_atoms(at, &source, stop)?;
+                    ABox::closure_of(compiled, atoms.iter().chain(&fixed)).contains(&class)
+                }
             }
         };
         Ok(Some(holds))
@@ -885,22 +879,28 @@ impl State {
             }
         }
         let at = tx.pending_snapshot_within(&self.schema.kept_budget)?;
+        let shortcut = !added && base.supports.is_empty();
+        let exact_reads_decided = self.schema.evidence.exact_reads_decided()
+            && base.invalid.is_none()
+            && self.schema.omissions.causes.is_empty();
         for (key, source) in &mut touched {
-            if self.sources.get(key).is_none() {
+            let was_hub = self.sources.get(key).is_some();
+            let data_changed = changed_data.contains(key);
+            if !was_hub {
+                if shortcut && !data_changed {
+                    continue;
+                }
                 *source = self.read_source(&at, key, stop)?;
             } else if changed_atoms.contains(key) {
                 self.close(source, key);
             }
-            if changed_data.contains(key)
-                || (self.sources.get(key).is_none() && source.degree > self.schema.hub_degree)
+            if data_changed
+                && !(was_hub && exact_reads_decided)
+                && !self.data_write_is_safe(&at, key, source, stop)?
             {
-                let Some(reads) = self.read_data(&at, key, source, stop)? else {
-                    return Ok(None);
-                };
-                source.data_reads = reads;
+                return Ok(None);
             }
         }
-        let shortcut = !added && base.supports.is_empty();
         let reevaluate = |mut keys: KeySupports, proof: bool| -> StoreResult<KeySupports> {
             if shortcut {
                 return Ok(keys);
@@ -987,12 +987,7 @@ impl State {
             let rebuilt = if let Some(record) = fresh.sources.get(key) {
                 record
             } else {
-                let mut source = fresh.read_source(at, key, &|| false).unwrap();
-                source.data_reads = fresh
-                    .read_data(at, key, &source, &|| false)
-                    .unwrap()
-                    .unwrap();
-                from_indexes = source;
+                from_indexes = fresh.read_source(at, key, &|| false).unwrap();
                 &from_indexes
             };
             assert!(
@@ -1002,10 +997,6 @@ impl State {
             assert_eq!(source.degree, rebuilt.degree, "degree at {key}");
             assert_eq!(source.atoms, rebuilt.atoms, "atom counts at {key}");
             assert_eq!(source.closure, rebuilt.closure, "closure at {key}");
-            assert_eq!(
-                source.data_reads, rebuilt.data_reads,
-                "value reads at {key}"
-            );
         }
         for (key, _) in fresh.sources.iter() {
             assert!(self.sources.get(key).is_some(), "missing hub at {key}");
@@ -1039,7 +1030,12 @@ fn replayable_graph(graph: Term, decode: &Decode<'_>) -> bool {
             .is_some_and(|name| !nrese_owl::diagnostics::reserved_vocabulary(&name))
 }
 
-fn map_fact(guard: &Guard, stmt: Statement, decode: &Decode<'_>) -> Option<Clause> {
+fn map_fact(
+    guard: &Guard,
+    stmt: Statement,
+    decode: &Decode<'_>,
+    known: Option<(TermId, &str)>,
+) -> Option<Clause> {
     use nrese_owl::diagnostics::reserved_vocabulary;
     let [s, p, o] = stmt.triple;
     if guard.locked.contains(&stmt.triple) {
@@ -1048,23 +1044,37 @@ fn map_fact(guard: &Guard, stmt: Statement, decode: &Decode<'_>) -> Option<Claus
     if !replayable_graph(stmt.graph, decode) {
         return None;
     }
-    let subject = iri(decode, s).filter(|name| !reserved_vocabulary(name))?;
-    let predicate = iri(decode, p)?;
+    let endpoint = |term| {
+        match known {
+            Some((id, name)) if id.raw() == term => Some(name.to_owned()),
+            _ => iri(decode, term),
+        }
+        .filter(|name| !reserved_vocabulary(name))
+    };
+    let subject = endpoint(s)?;
+    let property = guard.property(p);
+    let decoded_predicate;
+    let predicate = if let Some((name, _)) = property {
+        name
+    } else {
+        decoded_predicate = iri(decode, p)?;
+        &decoded_predicate
+    };
     let clause = if predicate == rdf::TYPE.as_str() {
-        let class = iri(decode, o).filter(|name| !reserved_vocabulary(name))?;
+        let class = endpoint(o)?;
         Clause::ClassAssertion(Concept::Named(class), subject)
     } else if predicate == owl::DIFFERENT_FROM.as_str() && s != o {
-        let object = iri(decode, o).filter(|name| !reserved_vocabulary(name))?;
+        let object = endpoint(o)?;
         Clause::Different(subject, object)
     } else {
-        let (property, is_data) = guard.property(p)?;
+        let (property, is_data) = property?;
         if reserved_vocabulary(property) {
             return None;
         }
         if is_data {
             data(property, &subject, stmt, decode)?.into_clause()
         } else {
-            let object = iri(decode, o).filter(|name| !reserved_vocabulary(name))?;
+            let object = endpoint(o)?;
             Clause::ObjectAssertion(property.to_owned(), subject, object)
         }
     };

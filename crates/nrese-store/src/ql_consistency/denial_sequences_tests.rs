@@ -9,13 +9,19 @@ const DATA_PROPERTIES: usize = 6;
 
 #[test]
 fn fixed_schema_denials_match_fresh_over_fact_batches() {
-    replay_denials(3, 40);
+    replay_denials(3, 40, 4);
 }
 
 #[test]
 #[ignore = "full schema and fact denial differential"]
 fn fixed_schema_denials_match_fresh_over_full_fact_sequences() {
-    replay_denials(200, 500);
+    replay_denials(200, 500, crate::config::DEFAULT_QL_HUB_DEGREE);
+}
+
+#[test]
+#[ignore = "full denial differential with a low hub bound"]
+fn fixed_schema_denials_match_fresh_over_full_fact_sequences_with_small_hubs() {
+    replay_denials(200, 500, 4);
 }
 
 struct Choices(u64);
@@ -80,7 +86,11 @@ fn schema(choices: &mut Choices) -> String {
     ontology
 }
 
-fn replay_denials(schemas: usize, batches: usize) {
+fn replay_denials(schemas: usize, batches: usize, hub_degree: usize) {
+    let config = crate::StoreConfig {
+        ql_hub_degree: hub_degree,
+        ..crate::StoreConfig::in_memory()
+    };
     let budget = Budget::unlimited();
     let unresolved = BTreeSet::new();
     let binding = || Binding {
@@ -89,6 +99,7 @@ fn replay_denials(schemas: usize, batches: usize) {
         custom_rules: false,
     };
     let mut local = 0;
+    let mut graph_edits = 0;
     for index in 0..schemas {
         let seed = generate::seed(17, index);
         let mut choices = Choices(seed);
@@ -98,7 +109,7 @@ fn replay_denials(schemas: usize, batches: usize) {
             tx.insert(quad.as_ref());
         }
         tx.commit().unwrap();
-        let mut base = decide(&engine.snapshot(), binding(), &|| false).unwrap();
+        let mut base = decide_with_config(&engine.snapshot(), binding(), &config, None).unwrap();
         assert!(
             base.keys.is_empty(),
             "schema {index} must permit a model without facts"
@@ -128,13 +139,24 @@ fn replay_denials(schemas: usize, batches: usize) {
         }
         let mut slots: Vec<_> = slots
             .into_iter()
-            .map(|(text, present)| (raw_quads(&text).remove(0), present))
+            .enumerate()
+            .flat_map(|(index, (text, present))| {
+                let quad = raw_quads(&text).remove(0);
+                let copy = (index % 4 == 0).then(|| {
+                    let mut copy = quad.clone();
+                    copy.graph_name =
+                        nrese_rdf::NamedNode::new_unchecked("http://example.com/copy").into();
+                    (copy, present)
+                });
+                std::iter::once((quad, present)).chain(copy)
+            })
             .collect();
         for batch in 0..batches {
             let mut tx = engine.transaction();
             for _ in 0..=choices.pick(4) {
                 let slot = choices.pick(slots.len());
                 let (quad, present) = &mut slots[slot];
+                graph_edits += usize::from(!quad.graph_name.is_default_graph());
                 if *present {
                     tx.remove(quad.as_ref());
                 } else {
@@ -143,7 +165,7 @@ fn replay_denials(schemas: usize, batches: usize) {
                 *present = !*present;
             }
             let at = tx.pending_snapshot();
-            let fresh = decide(&at, binding(), &|| false).unwrap();
+            let fresh = decide_with_config(&at, binding(), &config, None).unwrap();
             let next = if let Some(next) = base
                 .maintain(&tx, tx.asserted_identity_after(), &|| false)
                 .unwrap()
@@ -151,7 +173,7 @@ fn replay_denials(schemas: usize, batches: usize) {
                 local += 1;
                 next
             } else {
-                decide(&at, binding(), &|| false).unwrap()
+                decide_with_config(&at, binding(), &config, None).unwrap()
             };
             let equal = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 next.assert_fresh(&fresh);
@@ -167,6 +189,7 @@ fn replay_denials(schemas: usize, batches: usize) {
         local > schemas * batches / 2,
         "only {local} batches stayed local"
     );
+    assert!(graph_edits > 0, "replay must exercise named graph changes");
     println!(
         "{schemas} schemas, {} batches, {local} local writes",
         schemas * batches
