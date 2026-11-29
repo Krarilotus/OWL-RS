@@ -257,15 +257,16 @@ fn a_stop_inside_the_signatures_classes_ends_it_there() {
 }
 
 /// Spec (`profile::premise_within`: its scan for data values each expression a unit): over
-/// 500,000 classes the signature is some 122 polls and the scan as many after it, and a
-/// stop at the 183rd, three quarters in, ends the scan inside them.
+/// 500,000 classes the signature and the named individuals' pass are some 122 polls each,
+/// and the scan as many after them; a stop at the 305th, halfway through the scan, ends it
+/// there.
 #[test]
 fn a_stop_inside_the_premises_scan_for_data_values_ends_it_there() {
     fn premise(o: &Ontology, poll: &mut Poll<'_>) -> Result<(), Stop> {
         profile::premise_within(o, poll).map(drop)
     }
-    let (answer, polls) = stopped_at(&bare_classes(500_000), premise, 183);
-    assert_eq!((answer, polls), (Err(Stop::Cancelled), 183));
+    let (answer, polls) = stopped_at(&bare_classes(500_000), premise, 305);
+    assert_eq!((answer, polls), (Err(Stop::Cancelled), 305));
 }
 
 /// A measurement: the longest time between two polls of each walk over the 40-level DAGs

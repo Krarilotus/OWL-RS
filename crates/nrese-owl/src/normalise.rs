@@ -1773,26 +1773,29 @@ impl<'a, 's> Normaliser<'a, 's> {
             }
             by_clause.entry(clause).or_default().push((name, with));
         }
+        // Each name's axioms, the names in the order they were made: one made inside
+        // another's definition comes after it, so a walk ends at a name walked already, and a
+        // chain of names is walked once, not once a name.
+        let mut names: Vec<u32> = by_clause.values().flatten().map(|&(n, _)| n).collect();
         let mut taking: HashMap<u32, Vec<usize>> = HashMap::new();
+        let walked = self.poll.canonical(&mut names).and_then(|()| {
+            names.iter().try_for_each(|&name| {
+                let axioms = taking_axioms(&self.takers, name, &taking, self.poll)?;
+                taking.insert(name, axioms);
+                Ok(())
+            })
+        });
+        if let Err(stop) = walked {
+            self.stopped.get_or_insert(stop);
+            return;
+        }
         for (clause, mut uses) in by_clause {
             uses.sort_unstable();
             uses.dedup();
             let mut sources = std::mem::take(&mut self.out.clauses[clause].sources);
             let mut seen: HashSet<Vec<usize>> = sources.iter().cloned().collect();
             'uses: for (name, with) in uses {
-                let axioms = match taking.entry(name) {
-                    std::collections::hash_map::Entry::Occupied(found) => found.into_mut(),
-                    std::collections::hash_map::Entry::Vacant(slot) => {
-                        match taking_axioms(&self.takers, name, self.poll) {
-                            Ok(found) => slot.insert(found),
-                            Err(stop) => {
-                                self.stopped.get_or_insert(stop);
-                                break 'uses;
-                            }
-                        }
-                    }
-                };
-                for &axiom in axioms.iter() {
+                for &axiom in &taking[&name] {
                     if !self.work(2 + with.len()) {
                         break 'uses;
                     }
@@ -2331,10 +2334,12 @@ fn irregular_role_nodes(edges: &HashMap<ObjProp, Vec<ObjProp>>) -> HashSet<ObjPr
 
 /// The axioms that take the shared name `name`, directly or through the definitions of
 /// the names that take it (sorted), each taker a unit of `poll`'s: a name many axioms take
-/// has as many.
+/// has as many. A name in `walked` adds its axioms there, a unit each, and isn't walked
+/// again: what it reaches, `name` reaches too.
 fn taking_axioms(
     takers: &HashMap<u32, Vec<Taker>>,
     name: u32,
+    walked: &HashMap<u32, Vec<usize>>,
     poll: &mut Poll<'_>,
 ) -> Result<Vec<usize>, Stop> {
     let mut seen = HashSet::from([name]);
@@ -2345,11 +2350,14 @@ fn taking_axioms(
             poll.tick(1)?;
             match taker {
                 Taker::Axiom(index) => out.push(index),
-                Taker::Name(other) => {
-                    if seen.insert(other) {
-                        todo.push(other);
+                Taker::Name(other) if !seen.insert(other) => {}
+                Taker::Name(other) => match walked.get(&other) {
+                    Some(axioms) => {
+                        poll.tick(axioms.len())?;
+                        out.extend_from_slice(axioms);
                     }
-                }
+                    None => todo.push(other),
+                },
             }
         }
     }
@@ -2399,7 +2407,7 @@ mod tests {
             polls.get() >= 12
         };
         let answer = crate::Poll::new(&stop)
-            .and_then(|mut poll| super::taking_axioms(&takers, 0, &mut poll));
+            .and_then(|mut poll| super::taking_axioms(&takers, 0, &HashMap::new(), &mut poll));
         assert_eq!(answer, Err(nrese_exec::Stop::Cancelled));
         assert_eq!(polls.get(), 12, "no poll after the stop");
     }

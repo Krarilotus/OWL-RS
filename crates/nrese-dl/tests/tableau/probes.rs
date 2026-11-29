@@ -382,15 +382,14 @@ fn prepared_stopped_at(
 }
 
 /// Spec (`Prepared::new_within`: its program compiled a unit a clause, fact and individual,
-/// polled by the task's stop every `nrese_exec::POLL_UNITS`): 100,000 class assertions are
-/// some 200,000 units of the program's facts and individuals, and a stop at the 40th poll
-/// (about 160,000 units in) ends the compile there, with the stop and no poll after it.
+/// polled by the task's stop every `nrese_exec::POLL_UNITS`): 300,000 role assertions
+/// between two individuals are some 73 polls of the program's facts and little else, and a
+/// stop at the 40th ends the compile inside them, with the stop and no poll after it.
 #[test]
 fn a_stop_inside_the_programs_facts_ends_the_compile_there() {
     let mut b = Build::default();
-    let c = b.class(1);
-    for i in 0..100_000 {
-        b.assert(c, 1_000 + i);
+    for i in 0..300_000 {
+        b.role_assertion(10_000 + i, 1_000, 1_001);
     }
     let (answer, polls) = prepared_stopped_at(&b, &[], 40);
     assert_eq!(answer, Err(nrese_exec::Stop::Cancelled));
