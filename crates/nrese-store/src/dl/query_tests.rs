@@ -1781,7 +1781,7 @@ fn the_mark_by_the_indexes_is_the_mark_of_the_whole_ontology_on_random_stores() 
             .filter(|s| s.revision == snapshot.revision())
             .and_then(|s| s.left_out);
         for (of, at, read) in reads {
-            let Ok(whole) = read_ontology(&store, read) else {
+            let Ok(whole) = read_ontology(&store, read, &|| false) else {
                 refused += 1;
                 continue;
             };

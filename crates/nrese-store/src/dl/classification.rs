@@ -698,15 +698,10 @@ mod tests {
         fn no_engine<T>(_: &nrese_owl::Ontology, _: &classify::Options) -> T {
             panic!("an engine ran after the limit couldn't be found")
         }
-        let ignored = |_: &mut Taxonomy, _: String| {};
-        run(&store, &snapshot, no_engine, Taxonomy::refused, ignored);
-        run(
-            &store,
-            &snapshot,
-            no_engine,
-            Realisation::refused,
-            |_, _| {},
-        );
+        run(&store, &snapshot, no_engine, Taxonomy::refused, &|| false);
+        run(&store, &snapshot, no_engine, Realisation::refused, &|| {
+            false
+        });
         let taxonomy = taxonomy(&store, &snapshot);
         let realisation = realisation(&store, &snapshot);
         for (consistency, incomplete) in [

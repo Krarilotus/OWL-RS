@@ -605,7 +605,7 @@ fn view_facts(
     let stopped = std::cell::RefCell::new(Ok(()));
     let stop_scan = || {
         if stopped.borrow().is_ok() {
-            stopped.replace(check_stop(stop));
+            *stopped.borrow_mut() = check_stop(stop);
         }
         stopped.borrow().is_err()
     };
