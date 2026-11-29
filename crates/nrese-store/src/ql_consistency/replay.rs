@@ -40,12 +40,21 @@ impl State {
             .flat_map(|premise| &premise.clauses)
     }
 
-    fn fixed_atoms(&self, key: &str, proof: bool) -> BTreeSet<Atom> {
+    pub(super) fn fixed_atoms(
+        &self,
+        key: &str,
+        proof: bool,
+        stop: &dyn Fn() -> bool,
+    ) -> StoreResult<BTreeSet<Atom>> {
         let name = source_name(key);
-        self.fixed_clauses(key, proof)
-            .filter(|clause| subjects(clause).any(|source| source == name))
-            .flat_map(|clause| Atom::at(clause, name).into_iter().flatten())
-            .collect()
+        let mut atoms = BTreeSet::new();
+        for clause in self.fixed_clauses(key, proof) {
+            check_stop(stop)?;
+            if subjects(clause).any(|source| source == name) {
+                atoms.extend(Atom::at(clause, name).into_iter().flatten());
+            }
+        }
+        Ok(atoms)
     }
 
     pub(super) fn source_keys(
@@ -54,11 +63,12 @@ impl State {
         key: &str,
         proof: bool,
         keys: &mut KeySupports,
-    ) {
+        stop: &dyn Fn() -> bool,
+    ) -> StoreResult<()> {
         let compiled = self.kernel(proof);
-        let fixed = self.fixed_atoms(key, proof);
+        let fixed = self.fixed_atoms(key, proof, stop)?;
         if fixed.is_empty() && source.atoms.is_empty() {
-            return;
+            return Ok(());
         }
         let atoms = || {
             source
@@ -75,6 +85,7 @@ impl State {
             &source.closure
         };
         ABox::keys_at(compiled, key, closure, atoms(), keys);
+        Ok(())
     }
 
     pub(super) fn kernel(&self, proof: bool) -> &Compiled {
@@ -88,9 +99,15 @@ impl State {
         }
     }
 
-    pub(super) fn close(&self, source: &mut Source, key: &str) {
-        let fixed = self.fixed_atoms(key, false);
+    pub(super) fn close(
+        &self,
+        source: &mut Source,
+        key: &str,
+        stop: &dyn Fn() -> bool,
+    ) -> StoreResult<()> {
+        let fixed = self.fixed_atoms(key, false, stop)?;
         source.closure = ABox::closure_of(self.kernel(false), source.atoms.keys().chain(&fixed));
+        Ok(())
     }
 
     fn fixed_degree(&self, key: &str) -> usize {
@@ -143,9 +160,8 @@ impl State {
                     &|term| at.decode(term),
                     Some((id, name)),
                 )?;
-                subjects(&clause)
-                    .any(|subject| subject == name)
-                    .then_some(Ok((stmt, clause)))
+                let incident = subjects(&clause).any(|subject| subject == name);
+                incident.then_some(Ok((stmt, clause)))
             })
         })
     }
@@ -190,7 +206,7 @@ impl State {
             let (_, clause) = fact?;
             source.insert(name, &clause);
         }
-        self.close(&mut source, key);
+        self.close(&mut source, key, stop)?;
         Ok(source)
     }
 
@@ -476,9 +492,9 @@ impl State {
         pairs.edge_keys(self.kernel(proof), keys, stop)?;
         if !source.atoms.is_empty() || self.schema.fixed.sources.contains_key(key) {
             if !proof {
-                self.close(&mut source, key);
+                self.close(&mut source, key, stop)?;
             }
-            self.source_keys(&source, key, proof, keys);
+            self.source_keys(&source, key, proof, keys, stop)?;
         }
         if !proof {
             source.degree += self.fixed_degree(key);

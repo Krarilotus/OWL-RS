@@ -646,7 +646,7 @@ impl State {
         let holds = match (&self.schema.proof_kernel, hub) {
             (None, Some(source)) => source.closure.contains(&class),
             (kernel, hub) => {
-                let fixed = self.fixed_atoms(&key, kernel.is_some());
+                let fixed = self.fixed_atoms(&key, kernel.is_some(), stop)?;
                 let compiled = kernel.as_ref().unwrap_or(&self.schema.compiled);
                 if let Some(hub) = hub {
                     ABox::closure_of(compiled, hub.atoms.keys().chain(&fixed)).contains(&class)
@@ -894,7 +894,7 @@ impl State {
                 }
                 *source = self.read_source(&at, key, stop)?;
             } else if changed_atoms.contains(key) {
-                self.close(source, key);
+                self.close(source, key, stop)?;
             }
             if data_changed
                 && !(was_hub && exact_reads_decided)
@@ -910,7 +910,7 @@ impl State {
             keys.retain(|key, supports| retain_untouched(key, supports, &touched, &pairs));
             for (key, source) in &touched {
                 check_stop(stop)?;
-                self.source_keys(source, key, proof, &mut keys);
+                self.source_keys(source, key, proof, &mut keys, stop)?;
             }
             let compiled = self.kernel(proof);
             for (pair, &endpoints) in &pairs {
