@@ -211,6 +211,15 @@ impl ReadBasis {
         snapshot.certificate()?.downcast_ref()
     }
 
+    pub(crate) fn ql_at(
+        snapshot: &Snapshot,
+    ) -> Option<&std::sync::Arc<crate::ql_consistency::QlAssessment>> {
+        Self::of(snapshot)?
+            .ql
+            .as_ref()
+            .filter(|ql| ql.is_for(snapshot.asserted_identity()))
+    }
+
     pub(crate) fn dl_status(snapshot: &Snapshot) -> Option<crate::dl::DlStatus> {
         Self::of(snapshot)?
             .dl_status
@@ -836,7 +845,7 @@ impl StoreService {
         };
         let (mut state, literal) = (base.state.clone(), base.literal);
         edit(&mut state);
-        let ql = ReadBasis::of(tx.base()).and_then(|basis| basis.ql.clone());
+        let ql = ReadBasis::ql_at(tx.base()).cloned();
         self.certify(tx, state, literal, generation, ql);
     }
 
@@ -851,7 +860,7 @@ impl StoreService {
         let Some(base) = Certificate::of(tx.base()).filter(|base| base.uses_owl2_ql()) else {
             return Ok(None);
         };
-        let previous = ReadBasis::of(tx.base()).and_then(|basis| basis.ql.as_ref());
+        let previous = ReadBasis::ql_at(tx.base());
         // An unassessed publication retries only when the store opens or rebuilds.
         if let Some(assessment) = previous.filter(|assessment| assessment.stopped_for_memory()) {
             return Ok(self.successor(
@@ -865,14 +874,17 @@ impl StoreService {
             ));
         }
         let started = std::time::Instant::now();
+        let publication = tx.asserted_identity_after();
         let local = match previous {
             Some(assessment) if assessment.unchanged(tx, stop)? => {
-                Some(std::sync::Arc::clone(assessment))
+                Some(assessment.for_publication(publication)?)
             }
-            Some(assessment) => assessment.maintain(tx, stop)?.map(std::sync::Arc::new),
+            Some(assessment) => assessment
+                .maintain(tx, publication, stop)?
+                .map(std::sync::Arc::new),
             None => None,
         };
-        let ql = if let Some(local) = local {
+        let mut ql = if let Some(local) = local {
             tracing::debug!(
                 revision = tx.base().revision() + 1,
                 asserted = tx.len_in(ReadModel::Asserted),
@@ -898,17 +910,25 @@ impl StoreService {
                 std::sync::Arc::clone(&self.ql_kept),
             )?
         };
+        if let Some(ql) = ql.as_mut().and_then(std::sync::Arc::get_mut) {
+            ql.bind(publication);
+        }
         #[cfg(any(debug_assertions, test))]
         if let Some(ql) = ql.as_ref().filter(|ql| !ql.stopped_for_memory()) {
-            let reference = self.ql_assessment(
-                &tx.pending_snapshot(),
-                &base.state.ruleset,
-                &nrese_exec::Budget::unlimited(),
-                stop,
-                None,
-                std::sync::Arc::new(nrese_exec::Budget::unlimited()),
-            )?;
-            ql.assert_fresh(reference.as_deref().expect("the same QL candidate"));
+            let mut reference = self
+                .ql_assessment(
+                    &tx.pending_snapshot(),
+                    &base.state.ruleset,
+                    &nrese_exec::Budget::unlimited(),
+                    stop,
+                    None,
+                    std::sync::Arc::new(nrese_exec::Budget::unlimited()),
+                )?
+                .expect("the same QL candidate");
+            std::sync::Arc::get_mut(&mut reference)
+                .expect("a newly made assessment")
+                .bind(publication);
+            ql.assert_fresh(&reference);
         }
         Ok(self.successor(tx, literal_equality, None, None, None, None, ql))
     }
@@ -1029,11 +1049,11 @@ impl StoreService {
         previous: Option<&ReadBasis>,
     ) -> std::sync::Arc<ReadBasis> {
         static BASIS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        use crate::ql_consistency::Verdict::{Consistent, Inconsistent, Undecided};
-        let ql_held = ql.as_ref().is_some_and(|next| match next.verdict {
-            Consistent => false,
-            Inconsistent => true,
-            Undecided => previous
+        use crate::ql_consistency::Decision::{Exact, Inconsistent, Singleton, Undecided};
+        let ql_held = ql.as_ref().is_some_and(|next| match next.decision {
+            Exact(_) | Singleton(_) => false,
+            Inconsistent(_) => true,
+            Undecided(_) => previous
                 .filter(|basis| basis.ql_held)
                 .and_then(|basis| basis.ql.as_ref())
                 .is_some_and(|previous| !next.keys.is_disjoint(&previous.keys)),
@@ -1329,7 +1349,7 @@ impl StoreService {
         witness: Option<IllTyped>,
     ) -> crate::ConsistencyStatus {
         use crate::ConsistencyStatus::{Consistent, Unknown};
-        if let Some(ql) = ReadBasis::of(snapshot).and_then(|basis| basis.ql.as_deref()) {
+        if let Some(ql) = ReadBasis::ql_at(snapshot) {
             return Certificate::of(snapshot).map_or(Unknown, |_| ql.status());
         }
         let status = Certificate::assessment(snapshot, self.config.replica).rules;
@@ -1416,7 +1436,7 @@ impl StoreService {
                 decided_by: group.decided_by,
             })
             .collect::<Vec<_>>();
-        let assessment = basis.ql.as_ref()?;
+        let assessment = ReadBasis::ql_at(snapshot)?;
         if !assessment.unresolved.is_empty() {
             let mut terms = assessment
                 .unresolved
@@ -1444,7 +1464,7 @@ impl StoreService {
     /// undecided OWL 2 QL verdict.
     pub fn is_quarantined(&self) -> bool {
         let snapshot = self.engine.snapshot();
-        if ReadBasis::of(&snapshot).is_none_or(|basis| basis.ql.is_none()) {
+        if ReadBasis::ql_at(&snapshot).is_none() {
             return Certificate::assessment(&snapshot, self.config.replica).held;
         }
         let claim = self.assess(Revision::Committed(&snapshot), Evidence::Publication(None));

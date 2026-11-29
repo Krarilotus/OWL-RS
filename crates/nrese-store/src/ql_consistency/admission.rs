@@ -102,12 +102,35 @@ struct Reader<'a> {
     data: Vec<DataAssertion>,
 }
 
-pub(super) fn read(
-    ontology: &Ontology,
+pub(super) struct Selected<'a> {
+    pub(super) ontology: &'a Ontology,
+}
+
+/// Read a touched assertion after the fixed-schema guard has checked its
+/// mapping and selected form. Data assertions keep their lexical term for
+/// support counting even when two spellings denote the same value.
+pub(super) fn selected_delta(
+    statement: Statement,
+    clause: &Clause,
+) -> Option<Option<(Term, Term, nrese_xsd::owl::Value)>> {
+    match clause {
+        Clause::ClassAssertion(..) | Clause::ObjectAssertion(..) => Some(None),
+        Clause::DataAssertion(_, _, value) => Some(Some((
+            statement.triple[1],
+            statement.triple[2],
+            value.clone(),
+        ))),
+        _ => None,
+    }
+}
+
+pub(super) fn read<'a>(
+    ontology: &'a Ontology,
     name: &dyn Fn(Term) -> String,
     stop: &dyn Fn() -> bool,
     evidence: &dyn super::witness::Evidence,
-) -> crate::StoreResult<Reading> {
+) -> crate::StoreResult<(Reading, Selected<'a>)> {
+    let selected = Selected { ontology };
     let mut reader = Reader {
         ontology,
         name,
@@ -150,7 +173,7 @@ pub(super) fn read(
     reader.reading.data_checks = Some(data_checks);
     reader.reading.unstable.extend(reader.readings);
     reader.reading.unstable.extend(reader.disputed);
-    Ok(reader.reading)
+    Ok((reader.reading, selected))
 }
 
 impl Reader<'_> {

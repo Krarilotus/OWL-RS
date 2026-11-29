@@ -23,7 +23,7 @@ fn replay(mixed: usize, deletions: usize, shortcut_floor: usize) {
         for index in 0..count {
             let seed = generate::seed(stream, index);
             let engine = nrese_engine::Engine::new(nrese_engine::EngineConfig::default()).unwrap();
-            let mut previous: Option<QlAssessment> = None;
+            let mut previous: Option<Arc<QlAssessment>> = None;
             for (batch, change) in generate::sequence(seed, deletion_only)
                 .into_iter()
                 .enumerate()
@@ -49,34 +49,55 @@ fn replay(mixed: usize, deletions: usize, shortcut_floor: usize) {
                     custom_rules: false,
                 };
                 let pending = tx.pending_snapshot();
-                let fresh = decide(&pending, binding(), &|| false).unwrap();
+                let publication = tx.asserted_identity_after();
+                let prepare = |mut next: QlAssessment| {
+                    next.bind(publication);
+                    Arc::new(next)
+                };
+                let fresh = prepare(decide(&pending, binding(), &|| false).unwrap());
                 let next = match previous {
                     Some(base) if unresolved == base.unresolved => {
                         if base.unchanged(&tx, &|| false).unwrap() {
-                            base
-                        } else if let Some(next) = base.maintain(&tx, &|| false).unwrap() {
+                            base.for_publication(publication).unwrap()
+                        } else if let Some(next) =
+                            base.maintain(&tx, publication, &|| false).unwrap()
+                        {
                             local_writes += 1;
                             shortcuts += usize::from(
-                                base.verdict == Verdict::Consistent
+                                base.verdict() == Verdict::Consistent
                                     && tx.inserted().next().is_none()
                                     && tx.deleted().next().is_some(),
                             );
-                            next
+                            prepare(next)
                         } else if let Some(invalid) = base.invalid_after(&tx, &|| false).unwrap() {
                             fresh_reads += 1;
-                            decide_from_witness(&pending, binding(), &|| false, invalid).unwrap()
+                            prepare(
+                                decide_from_witness(&pending, binding(), &|| false, invalid)
+                                    .unwrap(),
+                            )
                         } else {
-                            decide(&pending, binding(), &|| false).unwrap()
+                            Arc::clone(&fresh)
                         }
                     }
-                    _ => decide(&pending, binding(), &|| false).unwrap(),
+                    _ => Arc::clone(&fresh),
                 };
                 let same = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     next.assert_fresh(&fresh);
                 }));
                 assert!(same.is_ok(), "seed {seed}, batch {batch}");
-                previous = Some(next);
                 tx.commit().unwrap();
+                if let Decision::Singleton(model) = &next.decision {
+                    let at = engine.snapshot();
+                    assert!(
+                        model.is_at(at.asserted_identity()),
+                        "seed {seed}, batch {batch}"
+                    );
+                    assert!(
+                        singleton::replay::verifies(&at, model),
+                        "seed {seed}, batch {batch}"
+                    );
+                }
+                previous = Some(next);
                 batches += usize::from(batch != 0);
             }
         }
@@ -94,4 +115,56 @@ fn replay(mixed: usize, deletions: usize, shortcut_floor: usize) {
         shortcuts >= shortcut_floor,
         "replay must exercise the deletion shortcut"
     );
+}
+
+/// Every generated spelling denotes 1. Class and annotation edits cannot
+/// change that row, and removing copies cannot make the functional row larger.
+#[test]
+fn positive_sequences_keep_the_singleton() {
+    let budget = Budget::unlimited();
+    let unresolved = BTreeSet::new();
+    let binding = || Binding {
+        budget: &budget,
+        unresolved: &unresolved,
+        custom_rules: false,
+    };
+    for seed in 0..8 {
+        let engine = nrese_engine::Engine::new(nrese_engine::EngineConfig::default()).unwrap();
+        let mut previous: Option<Arc<QlAssessment>> = None;
+        for (batch, change) in generate::positive_sequence(seed).into_iter().enumerate() {
+            let mut tx = engine.transaction();
+            for (insert, quad) in change.changes {
+                if insert {
+                    tx.insert(quad.as_ref());
+                } else {
+                    tx.remove(quad.as_ref());
+                }
+            }
+            let publication = tx.asserted_identity_after();
+            let mut fresh = decide(&tx.pending_snapshot(), binding(), &|| false).unwrap();
+            fresh.bind(publication);
+            let fresh = Arc::new(fresh);
+            let next = match previous {
+                Some(base) if base.unchanged(&tx, &|| false).unwrap() => {
+                    base.for_publication(publication).unwrap()
+                }
+                Some(base) => Arc::new(
+                    base.maintain(&tx, publication, &|| false)
+                        .unwrap()
+                        .expect("the fixed-schema batch uses the maintained model"),
+                ),
+                None => Arc::clone(&fresh),
+            };
+            next.assert_fresh(&fresh);
+            tx.commit().unwrap();
+            let Decision::Singleton(model) = &next.decision else {
+                panic!("expected the singleton at seed {seed}, batch {batch}");
+            };
+            assert!(
+                singleton::replay::verifies(&engine.snapshot(), model),
+                "seed {seed}, batch {batch}"
+            );
+            previous = Some(next);
+        }
+    }
 }

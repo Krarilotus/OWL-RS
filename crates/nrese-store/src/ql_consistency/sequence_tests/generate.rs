@@ -89,6 +89,36 @@ pub(super) fn seed(stream: u64, index: usize) -> u64 {
     .next()
 }
 
+pub(super) fn positive_sequence(seed_value: u64) -> Vec<Batch> {
+    let base = format!(
+        "{SCHEMA} :e owl:equivalentProperty :d . :d a owl:FunctionalProperty ;
+         rdfs:range xsd:integer . :x a :A ; :d 1 . :y a owl:NamedIndividual ."
+    );
+    let mut rng = Random(seed_value);
+    let mut batches = vec![Batch {
+        changes: quads(&base).into_iter().map(|quad| (true, quad)).collect(),
+        missing_import: false,
+    }];
+    let mut slots = [
+        r#":g1 { :y :e "01"^^xsd:integer . }"#,
+        r#":g2 { :y :e "01"^^xsd:integer . }"#,
+        r#":y :d "1.0"^^xsd:decimal ."#,
+        ":y a :A .",
+        r#":y rdfs:label "y" ."#,
+    ]
+    .map(|body| (false, quads(body)));
+    for _ in 0..20 {
+        let index = rng.pick(slots.len());
+        let (active, quads) = &mut slots[index];
+        *active = !*active;
+        batches.push(Batch {
+            changes: quads.iter().cloned().map(|quad| (*active, quad)).collect(),
+            missing_import: false,
+        });
+    }
+    batches
+}
+
 pub(super) fn sequence(seed: u64, deletion_only: bool) -> Vec<Batch> {
     let mut rng = Random(seed);
     let mut start = Batch {

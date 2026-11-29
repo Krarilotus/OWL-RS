@@ -60,7 +60,7 @@ impl Disposition {
 
 impl StoreService {
     pub(crate) fn dispose(&self, route: Route<'_>) -> Disposition {
-        use crate::ql_consistency::Verdict;
+        use crate::ql_consistency::Decision;
         use Route::{DlCommit, Published, QlCommit};
         use UndecidedPolicy::{Mark, Refuse};
         match (route, self.config().gates_undecided) {
@@ -72,24 +72,18 @@ impl StoreService {
                 },
                 policy,
             ) => {
-                if candidate.verdict == Verdict::Inconsistent {
+                if let Decision::Inconsistent(proof) = &candidate.decision {
                     let Some(base) = base else {
                         return Disposition::Inconsistent;
                     };
                     if !candidate.keys.is_subset(&base.keys) || rule_violation {
                         return Disposition::Inconsistent;
                     }
-                    let certified = |assessment: &crate::ql_consistency::QlAssessment, key| {
-                        assessment
-                            .certificate
-                            .as_ref()
-                            .is_some_and(|proof| proof.keys.contains(key))
-                    };
-                    if candidate
-                        .keys
-                        .iter()
-                        .any(|key| certified(base, key) != certified(candidate, key))
-                    {
+                    let base_proof = base.clash();
+                    if candidate.keys.iter().any(|key| {
+                        base_proof.is_some_and(|base| base.keys.contains(key))
+                            != proof.keys.contains(key)
+                    }) {
                         return Disposition::Refused(UndecidedCause::IndeterminateRepair);
                     }
                     return Disposition::Quarantined;
@@ -97,7 +91,7 @@ impl StoreService {
                 if rule_violation {
                     return Disposition::RulePolicy;
                 }
-                if candidate.verdict == Verdict::Undecided && policy == Refuse {
+                if matches!(candidate.decision, Decision::Undecided(_)) && policy == Refuse {
                     return Disposition::Refused(UndecidedCause::OutsideQl);
                 }
                 Disposition::Marked

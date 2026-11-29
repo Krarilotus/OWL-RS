@@ -160,6 +160,8 @@ Under `owl2-ql`, a clean rules assessment leaves consistency `undecided` until a
 
 The cause `omitted-positive` says the omitted axiom imposes no negation of its own. It can still force a fact that clashes with an admitted negative axiom. Consistency requires a model of the full reading.
 
+The OWL 2 QL check can certify consistency outside its exact fragment by checking a one-object model of the full selected ontology. The read still carries any independent reason that the rewriting may miss answers. A failed entailment search needs the exact fragment to conclude that an axiom is not entailed.
+
 With `refuse`, writes with an `undecided` verdict get HTTP 400 `undecided-reject`. A published store with that verdict is quarantined whenever it rebuilds, including after a bulk load, or reopens. This includes an empty store once assessed and a store written under `mark` that is reopened under `refuse`. An ill-typed literal or an interrupted literal check gives `unknown`, and the write can proceed subject to the other gates. OWL 2 DL's existing refusal and quarantine apply under either setting.
 
 - A commit whose closure violates a consistency rule is rejected. The response carries an explanation: the rule, its premises (asserted or inferred) and the likely commit-local trigger. A committer who may not read every graph is shown the premises asserted in graphs it may read; the others (asserted elsewhere, or inferred: a rejected commit's state has no support sets to tell what it could have derived) are counted, not shown, and none of their terms reaches the report.

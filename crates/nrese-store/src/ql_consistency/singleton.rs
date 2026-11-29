@@ -1,0 +1,911 @@
+//! Check the selected OWL reading on one object and exact OWL data values.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
+
+use nrese_dl::datatypes::Ranges;
+use nrese_engine::{AssertedIdentity, Snapshot, TermId};
+use nrese_exec::{Budget, Reservation};
+use nrese_owl::{
+    Axiom, Characteristic, ClassExpr, DataRange, DataTerms, ExprId, Ontology, RangeId, Term,
+};
+use nrese_xsd::owl::{Datatype, Value};
+
+use super::kept::{Heap, reserve};
+use super::witness::{DataAssertion, Evidence, Premise};
+use super::{Cause, Omissions, check_stop};
+use crate::StoreResult;
+
+const INTERPRETATION_VERSION: u32 = 1;
+const DATATYPE_MAP_VERSION: u32 = 1;
+const SELECTION: &str = "asserted union with default OWL 2 mapping";
+
+#[cfg(test)]
+#[path = "singleton_replay_tests.rs"]
+pub(super) mod replay;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct BoundModel {
+    publication: AssertedIdentity,
+    recipe: Arc<Recipe>,
+}
+
+impl BoundModel {
+    pub(super) fn bind(&mut self, publication: AssertedIdentity) {
+        self.publication = publication;
+    }
+
+    pub(super) fn is_at(&self, publication: AssertedIdentity) -> bool {
+        self.publication == publication
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct Recipe {
+    interpretation: u32,
+    datatype_map: u32,
+    selection: &'static str,
+    projection: BTreeSet<(String, String)>,
+    projection_supports: BTreeMap<(String, String), BTreeSet<String>>,
+    imports: BTreeSet<String>,
+    values: BTreeSet<SchemaValue>,
+}
+
+#[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct SchemaValue {
+    property: String,
+    value: Value,
+    witness: bool,
+    support: BTreeSet<String>,
+}
+
+impl Heap for SchemaValue {
+    fn heap(&self) -> usize {
+        self.property.heap() + self.value.heap() + self.support.heap()
+    }
+}
+
+#[derive(Default)]
+struct Schema {
+    below: BTreeMap<Term, BTreeSet<Term>>,
+    edges: BTreeMap<(Term, Term), BTreeSet<usize>>,
+    restrictions: BTreeMap<Term, BTreeSet<RangeId>>,
+    bounded: BTreeMap<Term, usize>,
+    seeds: BTreeSet<(Term, Term, usize)>,
+    witnesses: BTreeSet<(Term, RangeId, usize)>,
+    definitions: BTreeMap<Term, RangeId>,
+}
+
+impl Schema {
+    fn bound(&mut self, property: Term, limit: u32) {
+        let bound = self.bounded.entry(property).or_insert(limit as usize);
+        *bound = (*bound).min(limit as usize);
+    }
+
+    fn includes(&mut self, property: Term, into: Term, at: usize) {
+        self.below.entry(property).or_default().insert(into);
+        self.edges.entry((property, into)).or_default().insert(at);
+    }
+
+    fn object(ontology: &Ontology, property: nrese_owl::ObjProp) -> Option<()> {
+        (Some(property.named()) != ontology.builtin.bottom_object).then_some(())
+    }
+
+    fn data(ontology: &Ontology, property: Term) -> Option<()> {
+        (Some(property) != ontology.builtin.bottom_data
+            && Some(property) != ontology.builtin.top_data)
+            .then_some(())
+    }
+
+    fn classes(
+        &mut self,
+        ontology: &Ontology,
+        root: &[ExprId],
+        source: usize,
+        stop: &dyn Fn() -> bool,
+    ) -> Option<()> {
+        use ClassExpr::*;
+        let mut pending = root.to_vec();
+        let mut seen = BTreeSet::new();
+        while let Option::Some(id) = pending.pop() {
+            if stop() {
+                return None;
+            }
+            if !seen.insert(id) {
+                continue;
+            }
+            match ontology.class(id) {
+                Class(_) | Thing => {}
+                Nothing | Not(_) => return None,
+                OneOf(names) if names.is_empty() => return None,
+                OneOf(_) => {}
+                Or(items) if items.is_empty() => return None,
+                And(items) | Or(items) => pending.extend(items),
+                Some(role, filler)
+                | All(role, filler)
+                | Min(0 | 1, role, filler)
+                | Max(1.., role, filler)
+                | Exact(1, role, filler) => {
+                    Self::object(ontology, *role)?;
+                    pending.push(*filler);
+                }
+                HasValue(role, _) | HasSelf(role) => Self::object(ontology, *role)?,
+                Min(..) | Max(..) | Exact(..) => return None,
+                DataAll(property, range) => {
+                    Self::data(ontology, *property)?;
+                    self.restrictions
+                        .entry(*property)
+                        .or_default()
+                        .insert(*range);
+                }
+                DataHasValue(property, value) => {
+                    Self::data(ontology, *property)?;
+                    self.seeds.insert((*property, *value, source));
+                }
+                DataSome(property, range)
+                | DataMin(1, property, range)
+                | DataExact(1, property, range) => {
+                    Self::data(ontology, *property)?;
+                    self.witnesses.insert((*property, *range, source));
+                    if matches!(ontology.class(id), DataExact(..)) {
+                        self.bound(*property, 1);
+                    }
+                }
+                DataMin(0, property, _) => Self::data(ontology, *property)?,
+                DataMax(limit @ 1.., property, _) => {
+                    Self::data(ontology, *property)?;
+                    self.bound(*property, *limit);
+                }
+                DataMin(..) | DataMax(..) | DataExact(..) => return None,
+            }
+        }
+        Option::Some(())
+    }
+
+    fn axiom(&mut self, ontology: &Ontology, at: usize, stop: &dyn Fn() -> bool) -> Option<()> {
+        use Axiom::*;
+        match &ontology.axioms[at] {
+            Declaration(..) | SameIndividual(_) => {}
+            SubClassOf(a, b) => self.classes(ontology, &[*a, *b], at, stop)?,
+            EquivalentClasses(classes) => self.classes(ontology, classes, at, stop)?,
+            SubObjectPropertyOf(chain, into) => {
+                for role in chain.iter().chain([into]) {
+                    Self::object(ontology, *role)?;
+                }
+            }
+            EquivalentObjectProperties(roles) => {
+                for &role in roles {
+                    Self::object(ontology, role)?;
+                }
+            }
+            InverseObjectProperties(a, b) => {
+                Self::object(ontology, *a)?;
+                Self::object(ontology, *b)?;
+            }
+            ObjectPropertyDomain(role, class) | ObjectPropertyRange(role, class) => {
+                Self::object(ontology, *role)?;
+                self.classes(ontology, &[*class], at, stop)?;
+            }
+            ObjectCharacteristic(Characteristic::Asymmetric | Characteristic::Irreflexive, _) => {
+                return None;
+            }
+            ObjectCharacteristic(_, role) => Self::object(ontology, *role)?,
+            SubDataPropertyOf(property, into) => {
+                Self::data(ontology, *property)?;
+                if Some(*into) != ontology.builtin.top_data {
+                    Self::data(ontology, *into)?;
+                    self.includes(*property, *into, at);
+                }
+            }
+            EquivalentDataProperties(properties) => {
+                for &p in properties {
+                    Self::data(ontology, p)?;
+                    for &q in properties {
+                        self.includes(p, q, at);
+                    }
+                }
+            }
+            DataPropertyDomain(property, class) => {
+                Self::data(ontology, *property)?;
+                self.classes(ontology, &[*class], at, stop)?;
+            }
+            DataPropertyRange(property, range) => {
+                Self::data(ontology, *property)?;
+                self.restrictions
+                    .entry(*property)
+                    .or_default()
+                    .insert(*range);
+            }
+            FunctionalDataProperty(property) => {
+                Self::data(ontology, *property)?;
+                self.bound(*property, 1);
+            }
+            DatatypeDefinition(term, range) => {
+                if self.definitions.insert(*term, *range).is_some() {
+                    return None;
+                }
+            }
+            HasKey(class, roles, properties) => {
+                self.classes(ontology, &[*class], at, stop)?;
+                for &role in roles {
+                    Self::object(ontology, role)?;
+                }
+                for &property in properties {
+                    Self::data(ontology, property)?;
+                }
+            }
+            ClassAssertion(class, _) => self.classes(ontology, &[*class], at, stop)?,
+            ObjectPropertyAssertion(property, ..) => {
+                Self::object(ontology, nrese_owl::ObjProp::Named(*property))?;
+            }
+            DataPropertyAssertion(property, ..) => Self::data(ontology, *property)?,
+            DisjointClasses(_)
+            | DisjointUnion(..)
+            | DisjointObjectProperties(_)
+            | DisjointDataProperties(_)
+            | NegativeObjectPropertyAssertion(..)
+            | NegativeDataPropertyAssertion(..)
+            | DifferentIndividuals(_) => return None,
+        }
+        Some(())
+    }
+
+    fn project(&self, property: Term) -> BTreeSet<Term> {
+        let mut reached = BTreeSet::new();
+        let mut work = vec![property];
+        while let Some(p) = work.pop() {
+            if reached.insert(p)
+                && let Some(supers) = self.below.get(&p)
+            {
+                work.extend(supers);
+            }
+        }
+        reached
+    }
+}
+
+fn value(literal: &nrese_owl::Literal) -> Option<Value> {
+    let datatype = Datatype::from_iri(literal.datatype.as_deref()?)?;
+    Value::parse(&literal.lexical, datatype, literal.language.as_deref()).ok()
+}
+
+#[derive(Debug)]
+struct RangeInputs {
+    expressions: Vec<DataRange>,
+    terms: DataTerms,
+    definitions: BTreeMap<Term, RangeId>,
+}
+
+impl RangeInputs {
+    fn evaluate(&self) -> Ranges {
+        let mut ranges = Ranges::from_parts(
+            Default::default(),
+            self.terms.clone(),
+            self.definitions
+                .iter()
+                .map(|(&term, &range)| (term, range))
+                .collect(),
+        );
+        for expression in &self.expressions {
+            ranges.intern(expression.clone());
+        }
+        ranges.finish();
+        ranges
+    }
+
+    fn heap(&self) -> usize {
+        self.expressions.capacity() * size_of::<DataRange>()
+            + self
+                .expressions
+                .iter()
+                .map(|range| match range {
+                    DataRange::And(ranges) | DataRange::Or(ranges) => {
+                        ranges.capacity() * size_of::<RangeId>()
+                    }
+                    DataRange::OneOf(terms) => terms.heap(),
+                    DataRange::Restriction(_, facets) => facets.heap(),
+                    _ => 0,
+                })
+                .sum::<usize>()
+            + self.terms.iris.capacity() * (size_of::<(Term, String)>() + 1) * 2
+            + self.terms.iris.values().map(Heap::heap).sum::<usize>()
+            + self.terms.literals.capacity() * (size_of::<(Term, nrese_owl::Literal)>() + 1) * 2
+            + self
+                .terms
+                .literals
+                .values()
+                .map(|literal| {
+                    literal.lexical.heap() + literal.datatype.heap() + literal.language.heap()
+                })
+                .sum::<usize>()
+            + super::kept::tree_bytes::<(Term, RangeId)>(self.definitions.len())
+    }
+}
+
+fn schema_ranges(ontology: &Ontology, schema: &Schema) -> Option<(Ranges, RangeInputs)> {
+    let mut data = DataTerms {
+        iris: ontology.data.iris.clone(),
+        ..DataTerms::default()
+    };
+    let defined_names = schema
+        .definitions
+        .keys()
+        .map(|term| ontology.data.iris.get(term))
+        .collect::<Option<BTreeSet<_>>>()?;
+    if ontology.data.literals.values().any(|literal| {
+        literal
+            .datatype
+            .as_ref()
+            .is_some_and(|iri| defined_names.contains(iri))
+    }) {
+        return None;
+    }
+    for index in 0..ontology.ranges.len() as u32 {
+        match ontology.range(RangeId(index)) {
+            DataRange::Or(items) if items.is_empty() => return None,
+            DataRange::Not(_) => return None,
+            DataRange::OneOf(terms) if terms.is_empty() => return None,
+            DataRange::OneOf(terms) => {
+                for term in terms {
+                    data.literals
+                        .insert(*term, ontology.data.literals.get(term)?.clone());
+                }
+            }
+            DataRange::Restriction(datatype, facets) => {
+                if schema.definitions.contains_key(datatype) {
+                    return None;
+                }
+                for (_, term) in facets {
+                    data.literals
+                        .insert(*term, ontology.data.literals.get(term)?.clone());
+                }
+            }
+            _ => {}
+        }
+    }
+    let inputs = RangeInputs {
+        expressions: (0..ontology.ranges.len() as u32)
+            .map(|id| ontology.range(RangeId(id)).clone())
+            .collect(),
+        terms: data,
+        definitions: schema.definitions.clone(),
+    };
+    let ranges = inputs.evaluate();
+    (0..ontology.ranges.len() as u32)
+        .all(|id| ranges.eval(RangeId(id)).is_exact())
+        .then_some((ranges, inputs))
+}
+
+fn read_support(snapshot: &Snapshot, ontology: &Ontology, at: usize) -> Option<BTreeSet<String>> {
+    use nrese_engine::{GraphSelector, QuadPattern, ReadModel};
+
+    let mut result = BTreeSet::new();
+    for source in ontology.sources.get(at)? {
+        // The mapper attributes a shared expression's supporting triples to
+        // the axiom that first reads it. The asserted anchor identifies the
+        // axiom in any term order. Replay reads its expression from the view.
+        let &[s, p, o] = source.triples.first()?;
+        let id = TermId::from_raw;
+        let pattern = QuadPattern {
+            subject: Some(id(s)),
+            predicate: Some(id(p)),
+            object: Some(id(o)),
+            graph: GraphSelector::Exact(id(source.graph)),
+        };
+        snapshot
+            .quads_for_pattern_in(ReadModel::Asserted, &pattern)
+            .next()?;
+        result.insert(lexical(snapshot, source.graph, [s, p, o])?);
+    }
+    (!result.is_empty()).then_some(result)
+}
+
+fn lexical(snapshot: &Snapshot, graph: Term, [s, p, o]: [Term; 3]) -> Option<String> {
+    let decode = |term| snapshot.decode(TermId::from_raw(term));
+    let graph = if graph == TermId::DEFAULT_GRAPH.raw() {
+        String::new()
+    } else {
+        format!(" {}", decode(graph)?)
+    };
+    Some(format!(
+        "{} {} {}{graph} .",
+        decode(s)?,
+        decode(p)?,
+        decode(o)?
+    ))
+}
+
+fn literal_identity(
+    ontology: &Ontology,
+    left: Term,
+    right: Term,
+    evidence: &dyn Evidence,
+) -> Option<bool> {
+    let read = |term| {
+        DataAssertion::read(
+            String::new(),
+            String::new(),
+            term,
+            ontology.data.literals.get(&term)?,
+            Premise {
+                clauses: Vec::new(),
+                support: BTreeSet::new(),
+                evidence: BTreeSet::new(),
+                local: true,
+                sound: true,
+            },
+        )
+    };
+    evidence.identical(&read(left)?, &read(right)?)
+}
+
+#[derive(Debug)]
+struct Plan {
+    recipe: Arc<Recipe>,
+    allowed: BTreeMap<Term, Vec<RangeId>>,
+    ranges: Option<RangeInputs>,
+    bounds: BTreeMap<Term, usize>,
+    projected_bounds: BTreeMap<Term, BTreeSet<Term>>,
+    witnesses: BTreeMap<Term, usize>,
+    budget: Arc<Budget>,
+    _kept: Reservation,
+}
+
+impl Plan {
+    fn exceeds_bound(&self, property: Term, row: Option<&Row>) -> bool {
+        let values = row.map_or(0, |row| row.supports.len());
+        values + self.witnesses.get(&property).copied().unwrap_or(0) > self.bounds[&property]
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+struct Row {
+    supports: BTreeMap<Value, (Term, usize)>,
+    kept: Option<Arc<Reservation>>,
+}
+
+impl Row {
+    fn add(&mut self, term: Term, value: &Value, occurrences: usize) -> Term {
+        let (representative, count) = self.supports.entry(value.clone()).or_insert((term, 0));
+        *count += occurrences;
+        *representative
+    }
+
+    fn remove(&mut self, value: &Value) -> Option<()> {
+        let (_, count) = self.supports.get_mut(value)?;
+        *count = count.checked_sub(1)?;
+        if *count == 0 {
+            self.supports.remove(value);
+        }
+        Some(())
+    }
+
+    fn charge(&mut self, budget: &Arc<Budget>) -> StoreResult<()> {
+        self.kept = Some(Arc::new(reserve(
+            budget,
+            size_of::<Self>() + self.supports.heap(),
+        )?));
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct Checked {
+    plan: Arc<Plan>,
+    rows: BTreeMap<Term, Arc<Row>>,
+    failures: usize,
+    exceeded_bounds: usize,
+    missing_identity: BTreeSet<Term>,
+}
+
+impl Checked {
+    pub(super) fn model(
+        &self,
+        publication: AssertedIdentity,
+        omissions: &mut Omissions,
+    ) -> Option<BoundModel> {
+        for &term in &self.missing_identity {
+            omissions
+                .values
+                .entry(term)
+                .or_default()
+                .insert(Cause::Unsupported);
+        }
+        if self.failures != 0
+            || self.exceeded_bounds != 0
+            || !self.missing_identity.is_empty()
+            || !eligible(omissions)
+        {
+            return None;
+        }
+        Some(BoundModel {
+            publication,
+            recipe: Arc::clone(&self.plan.recipe),
+        })
+    }
+
+    pub(super) fn advance(
+        &self,
+        changes: impl IntoIterator<Item = (bool, Term, Term, Value)>,
+        stop: &dyn Fn() -> bool,
+    ) -> StoreResult<Option<Self>> {
+        if !self.missing_identity.is_empty() {
+            return Ok(None);
+        }
+        let mut next = self.clone();
+        let mut dirty = BTreeSet::new();
+        let mut ranges = None;
+        for (insert, property, term, value) in changes {
+            check_stop(stop)?;
+            if self.plan.allowed.get(&property).is_some_and(|constraints| {
+                let evaluated = ranges.get_or_insert_with(|| {
+                    self.plan
+                        .ranges
+                        .as_ref()
+                        .expect("the kept constraints have their datatype inputs")
+                        .evaluate()
+                });
+                constraints
+                    .iter()
+                    .any(|&range| !evaluated.eval(range).under.contains(&value))
+            }) {
+                if insert {
+                    next.failures += 1;
+                } else {
+                    let Some(failures) = next.failures.checked_sub(1) else {
+                        return Ok(None);
+                    };
+                    next.failures = failures;
+                }
+            }
+            if let Some(bounds) = self.plan.projected_bounds.get(&property) {
+                for &q in bounds {
+                    let row = Arc::make_mut(next.rows.entry(q).or_default());
+                    if insert {
+                        row.add(term, &value, 1);
+                    } else if row.remove(&value).is_none() {
+                        return Ok(None);
+                    }
+                    dirty.insert(q);
+                }
+            }
+        }
+        for q in dirty {
+            let row = next.rows.get_mut(&q).expect("the changed row");
+            next.exceeded_bounds -= usize::from(
+                self.plan
+                    .exceeds_bound(q, self.rows.get(&q).map(AsRef::as_ref)),
+            );
+            next.exceeded_bounds += usize::from(self.plan.exceeds_bound(q, Some(row)));
+            if row.supports.is_empty() {
+                next.rows.remove(&q);
+            } else {
+                Arc::make_mut(row).charge(&self.plan.budget)?;
+            }
+        }
+        Ok(Some(next))
+    }
+
+    pub(super) fn heap(&self) -> usize {
+        super::kept::tree_bytes::<(Term, Arc<Row>)>(self.rows.len()) + self.missing_identity.heap()
+    }
+}
+
+pub(super) fn eligible(omissions: &Omissions) -> bool {
+    omissions
+        .causes
+        .iter()
+        .all(|cause| matches!(cause, Cause::OmittedPositive | Cause::OmittedNegative))
+        && omissions.values.is_empty()
+}
+
+struct Draft {
+    recipe: Recipe,
+    allowed: BTreeMap<Term, Vec<RangeId>>,
+    ranges: Option<RangeInputs>,
+    bounds: BTreeMap<Term, usize>,
+    projected_bounds: BTreeMap<Term, BTreeSet<Term>>,
+    witnesses: BTreeMap<Term, usize>,
+    rows: BTreeMap<Term, Row>,
+    failures: usize,
+    missing_identity: BTreeSet<Term>,
+}
+
+pub(super) fn check(
+    ontology: &Ontology,
+    snapshot: &Snapshot,
+    omissions: &Omissions,
+    evidence: &dyn Evidence,
+    budget: &Arc<Budget>,
+    stop: &dyn Fn() -> bool,
+) -> StoreResult<Option<Checked>> {
+    let Some(draft) = eligible(omissions)
+        .then(|| prepare(ontology, snapshot, evidence, stop))
+        .flatten()
+    else {
+        check_stop(stop)?;
+        return Ok(None);
+    };
+    let Draft {
+        recipe,
+        allowed,
+        ranges,
+        bounds,
+        projected_bounds,
+        witnesses,
+        rows,
+        failures,
+        missing_identity,
+    } = draft;
+    let allowed_bytes = super::kept::tree_bytes::<(Term, Vec<RangeId>)>(allowed.len())
+        + allowed
+            .values()
+            .map(|ranges| ranges.capacity() * size_of::<RangeId>())
+            .sum::<usize>()
+        + ranges.as_ref().map_or(0, RangeInputs::heap);
+    let kept = reserve(
+        budget,
+        size_of::<Plan>()
+            + size_of::<Recipe>()
+            + recipe.projection.heap()
+            + recipe.projection_supports.heap()
+            + recipe.values.heap()
+            + recipe.imports.heap()
+            + allowed_bytes
+            + bounds.heap()
+            + projected_bounds.heap()
+            + witnesses.heap(),
+    )?;
+    let plan = Arc::new(Plan {
+        recipe: Arc::new(recipe),
+        allowed,
+        ranges,
+        bounds,
+        projected_bounds,
+        witnesses,
+        budget: Arc::clone(budget),
+        _kept: kept,
+    });
+    let exceeded_bounds = plan
+        .bounds
+        .keys()
+        .filter(|&&property| plan.exceeds_bound(property, rows.get(&property)))
+        .count();
+    let mut kept_rows = BTreeMap::new();
+    for (property, mut row) in rows {
+        check_stop(stop)?;
+        row.charge(budget)?;
+        kept_rows.insert(property, Arc::new(row));
+    }
+    Ok(Some(Checked {
+        plan,
+        rows: kept_rows,
+        failures,
+        exceeded_bounds,
+        missing_identity,
+    }))
+}
+
+fn prepare(
+    ontology: &Ontology,
+    snapshot: &Snapshot,
+    evidence: &dyn Evidence,
+    stop: &dyn Fn() -> bool,
+) -> Option<Draft> {
+    let mut schema = Schema::default();
+    for at in 0..ontology.axioms.len() {
+        if stop() {
+            return None;
+        }
+        schema.axiom(ontology, at, stop)?;
+    }
+    let (ranges, range_inputs) = schema_ranges(ontology, &schema)?;
+    let properties = schema
+        .below
+        .keys()
+        .chain(schema.restrictions.keys())
+        .chain(schema.bounded.keys())
+        .copied()
+        .chain(schema.below.values().flatten().copied())
+        .chain(schema.seeds.iter().map(|&(p, _, _)| p))
+        .chain(schema.witnesses.iter().map(|&(p, _, _)| p))
+        .collect::<BTreeSet<_>>();
+    let projected = properties
+        .iter()
+        .map(|&p| (p, schema.project(p)))
+        .collect::<BTreeMap<_, _>>();
+    let mut intersections = BTreeMap::new();
+    let mut allowed = BTreeMap::new();
+    for (&p, supers) in &projected {
+        let restrictions = supers
+            .iter()
+            .filter_map(|q| schema.restrictions.get(q))
+            .flatten()
+            .copied()
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect::<Vec<_>>();
+        if let Some((&first, rest)) = restrictions.split_first() {
+            let mut set = ranges.eval(first).under.clone();
+            for &range in rest {
+                let range = &ranges.eval(range).under;
+                if !set.combines(range) {
+                    return None;
+                }
+                set = set.intersection(range);
+            }
+            intersections.insert(p, set);
+            allowed.insert(p, restrictions);
+        }
+    }
+    let name = |term| match snapshot.decode(TermId::from_raw(term))? {
+        nrese_rdf::Term::NamedNode(node) => Some(node.into_string()),
+        _ => None,
+    };
+    let mut recipe = Recipe {
+        interpretation: INTERPRETATION_VERSION,
+        datatype_map: DATATYPE_MAP_VERSION,
+        selection: SELECTION,
+        projection: BTreeSet::new(),
+        projection_supports: BTreeMap::new(),
+        imports: imports(snapshot)?,
+        values: BTreeSet::new(),
+    };
+    for (&p, supers) in &projected {
+        for &q in supers {
+            recipe.projection.insert((name(p)?, name(q)?));
+        }
+    }
+    for (&(p, q), axioms) in &schema.edges {
+        let mut supports = BTreeSet::new();
+        for &at in axioms {
+            supports.extend(read_support(snapshot, ontology, at)?);
+        }
+        recipe
+            .projection_supports
+            .insert((name(p)?, name(q)?), supports);
+    }
+    let projected_bounds = projected
+        .iter()
+        .filter_map(|(&p, supers)| {
+            let bounded = supers
+                .iter()
+                .filter(|q| schema.bounded.contains_key(q))
+                .copied()
+                .collect::<BTreeSet<_>>();
+            (!bounded.is_empty()).then_some((p, bounded))
+        })
+        .collect::<BTreeMap<_, _>>();
+    let targets = |p| projected_bounds.get(&p).into_iter().flatten().copied();
+    let mut rows = BTreeMap::<Term, Row>::new();
+    let mut failures = 0;
+    let mut unproved = BTreeMap::<Term, BTreeMap<Term, Term>>::new();
+    let mut put = |property, term, v: &Value, copies| {
+        for q in targets(property) {
+            let other = rows.entry(q).or_default().add(term, v, copies);
+            if other != term && literal_identity(ontology, other, term, evidence) != Some(true) {
+                unproved.entry(q).or_default().insert(term, other);
+            }
+        }
+    };
+    let accepts = |property, v: &Value| {
+        intersections
+            .get(&property)
+            .is_none_or(|set| set.contains(v))
+    };
+    for &(property, term, at) in &schema.seeds {
+        let v = value(ontology.data.literals.get(&term)?)?;
+        if !accepts(property, &v) {
+            return None;
+        }
+        put(property, term, &v, 1);
+        recipe.values.insert(SchemaValue {
+            property: name(property)?,
+            value: v,
+            witness: false,
+            support: read_support(snapshot, ontology, at)?,
+        });
+    }
+    for (at, axiom) in ontology.axioms.iter().enumerate() {
+        if stop() {
+            return None;
+        }
+        if let Axiom::DataPropertyAssertion(property, _, term) = *axiom {
+            let v = value(ontology.data.literals.get(&term)?)?;
+            let supports = ontology.sources.get(at)?.len();
+            if supports == 0 {
+                return None;
+            }
+            if !accepts(property, &v) {
+                failures += supports;
+            }
+            put(property, term, &v, supports);
+        }
+    }
+    let mut witnesses = BTreeMap::<Term, usize>::new();
+    for &(property, filler, at) in &schema.witnesses {
+        let range = &ranges.eval(filler).under;
+        let set = match intersections.get(&property) {
+            Some(allowed) if allowed.combines(range) => allowed.intersection(range),
+            Some(_) => return None,
+            None => range.clone(),
+        };
+        let v = set.sample(1).into_iter().next()?;
+        if !set.contains(&v) {
+            return None;
+        }
+        for q in targets(property) {
+            *witnesses.entry(q).or_default() += 1;
+        }
+        recipe.values.insert(SchemaValue {
+            property: name(property)?,
+            value: v,
+            witness: true,
+            support: read_support(snapshot, ontology, at)?,
+        });
+    }
+    let mut missing_identity = BTreeSet::new();
+    for (q, unproved) in unproved {
+        let required = rows[&q].supports.len() + witnesses.get(&q).copied().unwrap_or(0);
+        if required <= schema.bounded[&q] && required + unproved.len() > schema.bounded[&q] {
+            missing_identity.extend(unproved.into_iter().flat_map(|(a, b)| [a, b]));
+        }
+    }
+    Some(Draft {
+        recipe,
+        ranges: (!allowed.is_empty()).then_some(range_inputs),
+        allowed,
+        bounds: schema.bounded,
+        projected_bounds,
+        witnesses,
+        rows,
+        failures,
+        missing_identity,
+    })
+}
+
+fn imports(snapshot: &Snapshot) -> Option<BTreeSet<String>> {
+    use nrese_engine::{QuadPattern, ReadModel};
+    use nrese_rdf::NamedNodeRef;
+    let id = |iri: &str| snapshot.lookup(NamedNodeRef::new_unchecked(iri).into());
+    let Some(predicate) = id("http://www.w3.org/2002/07/owl#imports") else {
+        return Some(BTreeSet::new());
+    };
+    let pattern = |predicate, subject, object| QuadPattern {
+        subject,
+        predicate: Some(predicate),
+        object,
+        ..QuadPattern::all()
+    };
+    let read = |quad: nrese_engine::EncodedQuad| {
+        lexical(
+            snapshot,
+            quad.graph.raw(),
+            [quad.subject.raw(), quad.predicate.raw(), quad.object.raw()],
+        )
+    };
+    let ontology = id("http://www.w3.org/2002/07/owl#Ontology");
+    let rdf_type = id("http://www.w3.org/1999/02/22-rdf-syntax-ns#type");
+    let version = id("http://www.w3.org/2002/07/owl#versionIRI");
+    let mut links = BTreeSet::new();
+    for arc in snapshot.quads_for_pattern_in(ReadModel::Asserted, &pattern(predicate, None, None)) {
+        links.insert(read(arc)?);
+        if let Some((rdf_type, ontology)) = rdf_type.zip(ontology) {
+            for header in snapshot.quads_for_pattern_in(
+                ReadModel::Asserted,
+                &pattern(rdf_type, Some(arc.object), Some(ontology)),
+            ) {
+                links.insert(read(header)?);
+            }
+        }
+        if let Some(version) = version {
+            for header in snapshot.quads_for_pattern_in(
+                ReadModel::Asserted,
+                &pattern(version, None, Some(arc.object)),
+            ) {
+                links.insert(read(header)?);
+            }
+        }
+    }
+    Some(links)
+}

@@ -6,6 +6,7 @@ mod facts;
 mod kept;
 mod kernel;
 mod maintenance;
+mod singleton;
 mod sources;
 mod witness;
 
@@ -85,6 +86,7 @@ pub(crate) struct Binding<'a> {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg(test)]
 pub(crate) enum Verdict {
     Consistent,
     Inconsistent,
@@ -98,7 +100,7 @@ pub(crate) enum StoreReading {
 }
 
 #[derive(Debug)]
-pub(crate) struct Certificate {
+pub(crate) struct ClashCertificate {
     pub keys: BTreeSet<ClashKey>,
     pub supports: KeySupports,
     state: maintenance::State,
@@ -106,8 +108,9 @@ pub(crate) struct Certificate {
 
 type CertificateEvidence = (BTreeSet<Statement>, BTreeSet<ValueRead>);
 
-impl Certificate {
+impl ClashCertificate {
     fn new(supports: KeySupports, state: maintenance::State) -> Self {
+        assert!(!supports.is_empty(), "a clash certificate requires a proof");
         Self {
             keys: supports.keys().cloned().collect(),
             supports,
@@ -130,33 +133,72 @@ impl Certificate {
     }
 }
 
-impl PartialEq for Certificate {
+impl PartialEq for ClashCertificate {
     fn eq(&self, other: &Self) -> bool {
         self.supports == other.supports && self.evidence() == other.evidence()
     }
 }
 
-impl Eq for Certificate {}
+impl Eq for ClashCertificate {}
 
-impl Heap for Certificate {
+impl Heap for ClashCertificate {
     fn heap(&self) -> usize {
         self.keys.heap() + self.supports.heap()
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Decision {
+    Exact(ExactBasis),
+    Singleton(singleton::BoundModel),
+    Inconsistent(ClashCertificate),
+    Undecided(UndecidedBasis),
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct ExactBasis(BTreeSet<StoreReading>);
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum UndecidedBasis {
+    AssessmentMemory,
+    NoCheckedModel,
+}
+
+impl Heap for Decision {
+    fn heap(&self) -> usize {
+        match self {
+            Self::Exact(basis) => basis.0.heap(),
+            Self::Inconsistent(proof) => proof.heap(),
+            Self::Singleton(_) | Self::Undecided(_) => 0,
+        }
+    }
+}
+
 #[derive(Debug)]
 pub(crate) struct QlAssessment {
-    pub verdict: Verdict,
-    pub basis: BTreeSet<StoreReading>,
+    pub decision: Decision,
+    shared: Arc<Assessment>,
+    _rebind: Option<Reservation>,
+}
+
+#[derive(Debug)]
+pub(crate) struct Assessment {
     pub omissions: Omissions,
     pub unresolved: BTreeSet<TermId>,
     pub keys: BTreeSet<ClashKey>,
     pub supports: KeySupports,
-    pub certificate: Option<Certificate>,
     state: Option<maintenance::State>,
     pub invalid: Option<TermId>,
     report: crate::service::ConsistencyReport,
     _kept: Option<Reservation>,
+}
+
+impl std::ops::Deref for QlAssessment {
+    type Target = Assessment;
+
+    fn deref(&self) -> &Self::Target {
+        &self.shared
+    }
 }
 
 pub(crate) enum Refutation {
@@ -170,23 +212,82 @@ impl QlAssessment {
         let mut omissions = Omissions::default();
         omissions.note(Cause::AssessmentMemory);
         Self {
-            verdict: Verdict::Undecided,
-            omissions,
-            basis: Default::default(),
-            unresolved: Default::default(),
-            keys: Default::default(),
-            supports: Default::default(),
-            certificate: None,
-            state: None,
-            invalid: None,
-            report: Default::default(),
-            _kept: None,
+            decision: Decision::Undecided(UndecidedBasis::AssessmentMemory),
+            shared: Arc::new(Assessment {
+                omissions,
+                unresolved: Default::default(),
+                keys: Default::default(),
+                supports: Default::default(),
+                state: None,
+                invalid: None,
+                report: Default::default(),
+                _kept: None,
+            }),
+            _rebind: None,
         }
         .with_report()
     }
 
     pub(crate) fn stopped_for_memory(&self) -> bool {
-        self.omissions.causes.contains(&Cause::AssessmentMemory)
+        self.decision == Decision::Undecided(UndecidedBasis::AssessmentMemory)
+    }
+
+    #[cfg(test)]
+    fn verdict(&self) -> Verdict {
+        match self.decision {
+            Decision::Exact(_) | Decision::Singleton(_) => Verdict::Consistent,
+            Decision::Inconsistent(_) => Verdict::Inconsistent,
+            Decision::Undecided(_) => Verdict::Undecided,
+        }
+    }
+
+    #[cfg(test)]
+    fn exact_readings(&self) -> Option<&BTreeSet<StoreReading>> {
+        match &self.decision {
+            Decision::Exact(basis) => Some(&basis.0),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn clash(&self) -> Option<&ClashCertificate> {
+        match &self.decision {
+            Decision::Inconsistent(proof) => Some(proof),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn bind(&mut self, publication: nrese_engine::AssertedIdentity) {
+        if let Decision::Singleton(model) = &mut self.decision {
+            model.bind(publication);
+        }
+    }
+
+    pub(crate) fn is_for(&self, publication: nrese_engine::AssertedIdentity) -> bool {
+        match &self.decision {
+            Decision::Singleton(model) => model.is_at(publication),
+            _ => true,
+        }
+    }
+
+    pub(crate) fn for_publication(
+        self: &Arc<Self>,
+        publication: nrese_engine::AssertedIdentity,
+    ) -> StoreResult<Arc<Self>> {
+        let Decision::Singleton(bound) = &self.decision else {
+            return Ok(Arc::clone(self));
+        };
+        if bound.is_at(publication) {
+            return Ok(Arc::clone(self));
+        }
+        let mut bound = bound.clone();
+        bound.bind(publication);
+        let budget = self.state.as_ref().expect("a kept singleton").kept_budget();
+        Self::with_kept_fallback(kept::reserve(budget, size_of::<Self>()).map(|charge| Self {
+            decision: Decision::Singleton(bound),
+            shared: Arc::clone(&self.shared),
+            _rebind: Some(charge),
+        }))
+        .map(Arc::new)
     }
 
     fn with_kept_fallback(result: StoreResult<Self>) -> StoreResult<Self> {
@@ -199,12 +300,13 @@ impl QlAssessment {
     pub(crate) fn maintain(
         &self,
         tx: &nrese_engine::Transaction<'_>,
+        publication: nrese_engine::AssertedIdentity,
         stop: &dyn Fn() -> bool,
     ) -> StoreResult<Option<Self>> {
         let Some(state) = &self.state else {
             return Ok(None);
         };
-        match state.advance(self, tx, stop) {
+        match state.advance(self, tx, publication, stop) {
             Err(error) if error.memory_refusal().is_some() => {
                 Ok(Some(Self::assessment_memory_stop()))
             }
@@ -244,26 +346,21 @@ impl QlAssessment {
 
     #[cfg(any(debug_assertions, test))]
     pub(crate) fn assert_fresh(&self, fresh: &Self) {
-        assert_eq!(self.verdict, fresh.verdict, "QL verdict");
+        assert_eq!(self.decision, fresh.decision, "QL decision and evidence");
         assert_eq!(self.omissions, fresh.omissions, "QL causes and gaps");
         assert_eq!(self.unresolved, fresh.unresolved, "QL imports");
-        assert_eq!(self.basis, fresh.basis, "QL admission evidence");
         assert_eq!(self.keys, fresh.keys, "QL repair keys");
         assert_eq!(self.supports, fresh.supports, "QL repair key supports");
-        assert_eq!(self.certificate, fresh.certificate, "QL clash certificate");
     }
 
     pub(crate) fn status(&self) -> crate::ConsistencyStatus {
         use crate::ConsistencyStatus;
-        match self.verdict {
-            Verdict::Consistent => ConsistencyStatus::Consistent,
-            Verdict::Inconsistent => ConsistencyStatus::Inconsistent {
-                violations: self
-                    .certificate
-                    .as_ref()
-                    .map_or(0, |proof| proof.keys.len()),
+        match &self.decision {
+            Decision::Exact(_) | Decision::Singleton(_) => ConsistencyStatus::Consistent,
+            Decision::Inconsistent(proof) => ConsistencyStatus::Inconsistent {
+                violations: proof.keys.len(),
             },
-            Verdict::Undecided => ConsistencyStatus::Undecided {
+            Decision::Undecided(_) => ConsistencyStatus::Undecided {
                 violations: 0,
                 why: crate::WhyUndecided::OutsideQl,
             },
@@ -277,7 +374,10 @@ impl QlAssessment {
             .iter()
             .map(|cause| cause.as_str())
             .collect();
-        self.report = crate::service::ConsistencyReport::of(self.status(), causes);
+        let report = crate::service::ConsistencyReport::of(self.status(), causes);
+        Arc::get_mut(&mut self.shared)
+            .expect("a new assessment")
+            .report = report;
         self
     }
 
@@ -314,13 +414,13 @@ impl QlAssessment {
         status: &mut nrese_sparql::Completeness,
         reads: (&nrese_sparql_syntax::Query, &query::Reads),
     ) {
-        match self.verdict {
-            Verdict::Consistent => return,
-            Verdict::Inconsistent => status.incomplete(
+        match self.decision {
+            Decision::Exact(_) | Decision::Singleton(_) => return,
+            Decision::Inconsistent(_) => status.incomplete(
                 "consistency",
                 "the asserted data are inconsistent under OWL 2 QL".to_owned(),
             ),
-            Verdict::Undecided => status.incomplete(
+            Decision::Undecided(_) => status.incomplete(
                 "consistency",
                 format!(
                     "consistency under OWL 2 QL is undecided ({})",
@@ -344,8 +444,8 @@ impl QlAssessment {
         &self,
         decode: &dyn Fn(TermId) -> Option<RdfTerm>,
     ) -> Option<nrese_reasoner::RejectExplanation> {
-        let proof = self.certificate.as_ref()?;
-        let key = proof.keys.first()?;
+        let proof = self.clash()?;
+        let key = proof.keys.first().expect("a clash certificate");
         Some(nrese_reasoner::RejectExplanation {
             summary: format!("OWL 2 QL clash: {}", key.denial),
             violated_constraint: key.denial.clone(),
@@ -461,7 +561,7 @@ fn decide_with_witness(
         Some(term) => term.to_string(),
         None => unreachable!("the ontology is read in this snapshot's vocabulary"),
     };
-    let mut reading = admission::read(&ontology, &name, stop, evidence)?;
+    let (mut reading, selected) = admission::read(&ontology, &name, stop, evidence)?;
     if let Some(term) = invalid {
         reading
             .omissions
@@ -483,7 +583,27 @@ fn decide_with_witness(
     let result = maintenance::State::compile(guard, reading, binding.unresolved, &mut charge, stop);
     drop(charge);
     QlAssessment::with_kept_fallback(result.and_then(|(state, keys, certificate)| {
-        state.assessment(keys, certificate, invalid, binding.unresolved.clone(), stop)
+        state.assessment(
+            keys,
+            certificate,
+            invalid,
+            binding.unresolved.clone(),
+            stop,
+            |state, omissions| {
+                state.model = singleton::check(
+                    selected.ontology,
+                    snapshot,
+                    omissions,
+                    evidence,
+                    state.kept_budget(),
+                    stop,
+                )?;
+                Ok(state
+                    .model
+                    .as_ref()
+                    .and_then(|model| model.model(snapshot.asserted_identity(), omissions)))
+            },
+        )
     }))
 }
 
