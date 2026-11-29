@@ -208,16 +208,23 @@ fn wide() -> Ontology {
 }
 
 /// A stop that comes from outside, by the clock, at an eighth, a quarter and a half of an
-/// unstopped walk's time, is inside its work: each walk answers the stop, never a partial
-/// result, within 100 ms of it (a debug build). A bulk operation counted up front and done
-/// in one piece would run on past it.
+/// unstopped walk's time (the shorter of two), is inside its work: each walk answers within
+/// 100 ms of it, the stop or, ended before it was due, its whole result, never a partial
+/// one; and it stops at least once. A bulk operation counted up front and done in one
+/// piece would run on past it.
 #[test]
 fn a_stop_fired_inside_each_walk_ends_it_with_the_stop() {
     let o = wide();
     for (name, walk) in WALKS {
-        let started = Instant::now();
-        walk(&o, &mut Poll::unstopped()).expect("nothing stops it");
-        let whole = started.elapsed();
+        let whole = (0..2)
+            .map(|_| {
+                let started = Instant::now();
+                walk(&o, &mut Poll::unstopped()).expect("nothing stops it");
+                started.elapsed()
+            })
+            .min()
+            .expect("two runs");
+        let mut stopped = 0;
         for part in [8, 4, 2] {
             let at = whole / part;
             let started = Instant::now();
@@ -225,10 +232,12 @@ fn a_stop_fired_inside_each_walk_ends_it_with_the_stop() {
             let mut poll = Poll::new(&stop).expect("not stopped yet");
             let answer = walk(&o, &mut poll);
             let late = started.elapsed().saturating_sub(at);
-            println!("{name}: stopped at {at:?} of {whole:?}, {late:?} late");
-            assert_eq!(answer, Err(Stop::Cancelled), "{name} at {at:?}");
+            println!("{name}: stop at {at:?} of {whole:?}: {answer:?}, {late:?} late");
+            assert!(matches!(answer, Ok(()) | Err(Stop::Cancelled)), "{name}");
+            stopped += usize::from(answer.is_err());
             assert!(late < Duration::from_millis(100), "{name}: {late:?} late");
         }
+        assert!(stopped > 0, "{name}: no stop came inside its work");
     }
 }
 

@@ -1461,19 +1461,17 @@ impl<'a, 's> Normaliser<'a, 's> {
             .iter()
             .try_fold(1usize, |acc, &(_, n)| acc.checked_mul(n))
             .unwrap_or(usize::MAX);
-        // A fresh name's definition `Q ⊑ C₁ ⊓ … ⊓ Cₙ` is split whatever n is: each GCI is
-        // `¬Q ⊔ Cᵢ`, and the conjunction's name would make it `Q ⊑ Q`. Any other split
-        // spends the axiom's descent ([`MAX_DESCENT`]): past it, the conjunction takes its
-        // name, one definition however many contexts reach it.
-        let defines = |e: ExprId| match gci.taker {
-            Taker::Name(q) => items.len() == 2 && self.positive.get(&e) == Some(&q),
-            Taker::Axiom(_) => false,
-        };
+        // One conjunction beside one other disjunct, `X ⊑ C₁ ⊓ … ⊓ Cₙ` (a fresh name's
+        // definition too), is split whatever n is: n GCIs of two disjuncts, nothing
+        // distributed, where a name for the conjunction would make a definition `Q ⊑ Q`.
+        // Any other split spends the axiom's descent ([`MAX_DESCENT`]): past it, the
+        // conjunction takes its name, one definition however many contexts reach it.
+        let alone = items.len() == 2 && conjuncts.len() == 1;
         let spent = self.distributed.get(&gci.source).copied().unwrap_or(0);
         if let Some(&(e, n)) = conjuncts.first()
-            && (defines(e) || product <= MAX_DISTRIBUTED && spent + n <= MAX_DESCENT)
+            && (alone || product <= MAX_DISTRIBUTED && spent + n <= MAX_DESCENT)
         {
-            if !defines(e) {
+            if !alone {
                 self.distributed.insert(gci.source, spent + n);
             }
             for at in 0..n {
@@ -1813,23 +1811,30 @@ impl<'a, 's> Normaliser<'a, 's> {
     /// (directly, or through a definition that takes it), not only by the one that made it:
     /// a cache hit returns the name, and the clauses stay one (review A-1204: `(A ⊓ B)(a)`,
     /// `(A ⊓ B)(b)` share `Q ⊑ A ⊓ B`, and `A(b)` needs the second assertion alone). A
-    /// clause gets a source set per such axiom, with what else it needs.
+    /// clause gets a source set per such axiom, with what else it needs; a unit a clause and
+    /// a set, each set's elements one more.
     fn shared_sources(&mut self) {
         let mut by_clause: HashMap<usize, Vec<(u32, Vec<usize>)>> = HashMap::new();
         for (clause, name, with) in std::mem::take(&mut self.defined) {
+            if !self.work(1) {
+                return;
+            }
             by_clause.entry(clause).or_default().push((name, with));
         }
         let mut taking: HashMap<u32, Vec<usize>> = HashMap::new();
         for (clause, mut uses) in by_clause {
             uses.sort_unstable();
             uses.dedup();
-            let sources = &mut self.out.clauses[clause].sources;
+            let mut sources = std::mem::take(&mut self.out.clauses[clause].sources);
             let mut seen: HashSet<Vec<usize>> = sources.iter().cloned().collect();
-            for (name, with) in uses {
+            'uses: for (name, with) in uses {
                 let axioms = taking
                     .entry(name)
                     .or_insert_with(|| taking_axioms(&self.takers, name));
                 for &axiom in axioms.iter() {
+                    if !self.work(2 + with.len()) {
+                        break 'uses;
+                    }
                     let mut set = with.clone();
                     set.push(axiom);
                     set.sort_unstable();
@@ -1838,6 +1843,10 @@ impl<'a, 's> Normaliser<'a, 's> {
                         sources.push(set);
                     }
                 }
+            }
+            self.out.clauses[clause].sources = sources;
+            if self.stopped.is_some() {
+                return;
             }
         }
     }

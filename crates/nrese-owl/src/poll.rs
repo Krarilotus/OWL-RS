@@ -75,8 +75,19 @@ impl<'s> Poll<'s> {
     /// `items` sorted, its work counted as it goes: runs of 256 sorted one at a time, each
     /// counted at its comparisons, then merged a pass at a time, each element a merge moves
     /// a unit, so the stop is polled within [`nrese_exec::POLL_UNITS`] units however long
-    /// `items` is. A stop ends it at once, `items` then in no order.
+    /// `items` is. A stop ends it at once, `items` then in no order. Already in order (an
+    /// interned list's operands are), it is one pass, a unit an element.
     pub fn sort<T: Ord + Copy>(&mut self, items: &mut Vec<T>) -> Result<(), Stop> {
+        let mut at = 1;
+        while at < items.len() && items[at - 1] <= items[at] {
+            if at % CHUNK == 0 {
+                self.tick(CHUNK)?;
+            }
+            at += 1;
+        }
+        if at >= items.len() {
+            return self.tick(items.len() % CHUNK);
+        }
         for run in items.chunks_mut(RUN) {
             self.tick(run.len() * RUN.ilog2() as usize)?;
             run.sort_unstable();

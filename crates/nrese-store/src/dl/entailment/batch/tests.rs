@@ -129,8 +129,14 @@ fn a_compile_stopped_by_the_task_leaves_its_tests_unknown() {
         matches!(&answer, Entailed::Unknown(why) if why.contains("deadline")),
         "{answer:?}"
     );
+    // Unstopped, the probe decides it: room for a node per individual.
+    let roomy = Budget {
+        max_nodes: None,
+        max_branch_points: None,
+        ..budget()
+    };
     let unstopped = Batch::new(&mut o, &tests, None, &|| false);
-    let decided = unstopped.check(0, &tests[0], &o, &[], &budget(), Deadline::NONE);
+    let decided = unstopped.check(0, &tests[0], &o, &[], &roomy, Deadline::NONE);
     assert_eq!(decided, Entailed::Yes);
 }
 
