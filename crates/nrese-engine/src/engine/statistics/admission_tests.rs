@@ -662,52 +662,70 @@ fn equate(engine: &Engine, identities: std::ops::Range<u32>, remove: bool) {
     tx.commit().unwrap();
 }
 
-/// The sets measure the stored statements they are built over.
+/// While a class stands the sets are left as they are; once it goes they drift with the stored
+/// size.
 ///
-/// - Spec: a drift rebuild fires once the default graph's stored size moves by more than a
-///   quarter; a view read expanded (a class exists) is neither counted nor scanned and has no
-///   sets, whatever its copies number; once its last class goes, its first lookup rebuilds,
-///   though the stored size fits the size kept before.
-/// - Input: 300 subjects (600 quads) and their sets; 20 more subjects (639, a fit); `s0
-///   owl:sameAs s{i}` for 49 identities with equality installed (the subjects' copies past a
-///   quarter more); the equalities deleted; 160 more subjects (960 quads).
-/// - Expected: one scan through the fit; no sets and no scan while the class stands; a second
-///   scan once it goes, kept at 639; a third past the quarter.
+/// - Spec: a view whose default graph is read expanded gets no sets and touches nothing: a
+///   lookup, a preparation and a lookup past the drift (which would start a rebuild) leave the
+///   sets kept and their file byte for byte as they were. Once the last class goes, a lookup
+///   gets the last eligible build's sets, and a rebuild comes once the stored size moves by more
+///   than a quarter from theirs.
+/// - Input: a durable store of 300 subjects (600 quads), its sets built and saved; 20 more
+///   subjects (639, a fit); `s0 owl:sameAs s{i}` for 299 identities with equality installed
+///   (938 stored, a drift); the equalities deleted (639 again); 160 more subjects (960, a
+///   drift).
+/// - Expected: one scan through the class, the same sets kept at 600 and the same file, no
+///   rebuild under way; after it, those sets (300 subjects) with no scan at 639, then one
+///   rebuild, kept at 960.
 #[test]
-fn the_sets_drift_with_the_stored_size_never_with_a_class() {
-    let engine = Engine::new(config()).unwrap();
+fn a_view_read_expanded_leaves_the_sets_and_their_file_as_they_were() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = Engine::open(dir.path(), config()).unwrap();
     let statistics = statistics(&engine);
     add(&engine, 0..300);
-    assert!(engine.snapshot().characteristic_sets_in(MODEL).is_some());
-    assert_eq!(statistics.scans(), 1);
+    let built = engine
+        .snapshot()
+        .characteristic_sets_in(MODEL)
+        .expect("built");
     add(&engine, 300..320);
-    assert!(engine.snapshot().characteristic_sets_in(MODEL).is_some());
-    assert_eq!(
-        statistics.scans(),
-        1,
-        "639 quads fit the 600 the sets were built at"
-    );
-    equate(&engine, 1..50, false);
+    let file = std::fs::read(sets_file(dir.path())).expect("saved");
+    let (scans, entries) = (statistics.scans(), statistics.sets.lock().len());
+    let unchanged = |what: &str| {
+        let sets = statistics.sets.lock();
+        let kept = sets.get(&MODEL).expect("kept");
+        assert_eq!(
+            (kept.at, kept.rebuilding),
+            (600, false),
+            "{what}: the entry"
+        );
+        let same = kept.sets().is_some_and(|sets| Arc::ptr_eq(&sets, &built));
+        assert!(same, "{what}: the same sets");
+        assert_eq!(sets.len(), entries, "{what}: no other entry");
+        drop(sets);
+        assert_eq!(statistics.scans(), scans, "{what}: no scan");
+        assert!(statistics.building.is_idle(), "{what}: no build");
+        let now = std::fs::read(sets_file(dir.path())).expect("saved");
+        assert!(now == file, "{what}: the file");
+    };
+    equate(&engine, 1..300, false);
     let same_as = engine.snapshot().lookup(
         NamedNode::new_unchecked("http://www.w3.org/2002/07/owl#sameAs")
             .as_ref()
             .into(),
     );
     engine.transaction().install(same_as, None);
-    assert!(
-        engine.snapshot().characteristic_sets_in(MODEL).is_none(),
-        "a view read expanded has no sets"
-    );
-    assert_eq!(statistics.scans(), 1, "nor is it scanned");
-    equate(&engine, 1..50, true);
-    let _ = engine.snapshot().characteristic_sets_in(MODEL);
-    until(&statistics, "the rebuild once the class goes", |s| {
-        s.scans() == 2 && kept_at(s) == Some(639)
-    });
+    assert!(engine.snapshot().characteristic_sets_in(MODEL).is_none());
+    unchanged("a lookup");
+    engine.prepare_statistics();
+    unchanged("a preparation");
+    equate(&engine, 1..300, true);
+    let sets = engine.snapshot().characteristic_sets_in(MODEL);
+    assert!(sets.is_some_and(|sets| Arc::ptr_eq(&sets, &built)));
+    unchanged("the first lookup without the class, at a fit");
     add(&engine, 320..480);
     let _ = engine.snapshot().characteristic_sets_in(MODEL);
     until(&statistics, "the rebuild past a quarter", |s| {
-        s.scans() == 3
+        s.scans() == scans + 1 && kept_at(s) == Some(960)
     });
 }
 
@@ -745,90 +763,4 @@ fn a_file_saved_without_classes_is_read_and_used() {
         .expect("the saved sets");
     assert_eq!(sets.subjects(), 300);
     assert_eq!(statistics.scans(), 0, "read from the file, not built");
-}
-
-/// A record of no sets at a stored size, as a file from before the ineligible mark saved one,
-/// is built again.
-///
-/// - Spec: B4: once a view's last class goes, its first lookup rebuilds, though the size kept
-///   from before would fit; a record of no sets names the ineligible mark alone, so one at any
-///   other size was saved where the view was read expanded.
-/// - Input: a durable store of 300 subjects (600 quads), nothing kept; its file written, before
-///   any lookup, as a record of size 600 with no sets.
-/// - Expected: the lookup scans once and gets sets of 300 subjects.
-#[test]
-fn a_record_of_no_sets_at_a_size_is_built_again() {
-    let dir = tempfile::tempdir().unwrap();
-    let engine = Engine::open(dir.path(), config()).unwrap();
-    add(&engine, 0..300);
-    let statistics = statistics(&engine);
-    no_sets_admitted(&statistics, "before the lookup");
-    let snapshot = engine.snapshot();
-    let covered = snapshot.dictionary_len();
-    let fingerprint = snapshot
-        .shared_dictionary()
-        .and_then(|dictionary| dictionary.fingerprint(covered))
-        .expect("published");
-    let derived = dir.path().join("derived");
-    crate::term::derived::save(
-        &derived,
-        &Statistics::sets_name(MODEL),
-        covered,
-        fingerprint,
-        |w| {
-            w.u64(600)?;
-            w.u32(0)
-        },
-    )
-    .unwrap();
-    let sets = snapshot.characteristic_sets_in(MODEL).expect("built again");
-    assert_eq!(sets.subjects(), 300);
-    assert_eq!(statistics.scans(), 1);
-}
-
-/// A build decided before an ineligible mark neither installs nor saves its sets over it.
-///
-/// - Spec: B4, as above: an older snapshot's sets never replace the mark a newer one made.
-/// - Input: a durable store with sets saved at 600 quads; 300 more subjects committed and a
-///   published read (1,200 quads, a drift) starts the rebuild, held at its first scan; `s0
-///   owl:sameAs s{i}` for 49 identities, equality installed and a lookup (the mark); the
-///   rebuild released and finished.
-/// - Expected: the mark is kept, and the file holds it.
-#[test]
-fn a_build_from_before_the_mark_leaves_it() {
-    let dir = tempfile::tempdir().unwrap();
-    let engine = Engine::open(dir.path(), config()).unwrap();
-    add(&engine, 0..300);
-    engine.prepare_statistics();
-    add(&engine, 300..600);
-    let statistics = statistics(&engine);
-    let (entered, release) = hold_next_build(&statistics);
-    assert!(
-        engine.snapshot().characteristic_sets_in(MODEL).is_some(),
-        "the old ones meanwhile"
-    );
-    entered
-        .recv_timeout(Duration::from_secs(30))
-        .expect("the rebuild began");
-    equate(&engine, 1..50, false);
-    let same_as = engine.snapshot().lookup(
-        NamedNode::new_unchecked("http://www.w3.org/2002/07/owl#sameAs")
-            .as_ref()
-            .into(),
-    );
-    engine.transaction().install(same_as, None);
-    assert!(engine.snapshot().characteristic_sets_in(MODEL).is_none());
-    assert_eq!(kept_at(&statistics), Some(INELIGIBLE), "the mark");
-    drop(release);
-    until(&statistics, "the held rebuild", |s| s.building.is_idle());
-    assert_eq!(kept_at(&statistics), Some(INELIGIBLE), "the mark stays");
-    let snapshot = engine.snapshot();
-    let dictionary = snapshot.shared_dictionary().expect("published");
-    let (_, saved) = crate::term::derived::load(
-        &dir.path().join("derived"),
-        &Statistics::sets_name(MODEL),
-        |n| dictionary.fingerprint(n),
-    )
-    .expect("the saved file");
-    assert_eq!(saved.reader().u64(), Some(INELIGIBLE), "and its file");
 }

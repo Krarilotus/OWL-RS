@@ -65,15 +65,9 @@ struct Sets {
     rebuilding: bool,
 }
 
-/// The size of a model whose default graph is read expanded (`Statistics::ineligible`): it
-/// fits none, so the first view that can scan rebuilds.
-const INELIGIBLE: u64 = u64::MAX;
-
 impl Sets {
-    /// Whether sets built at its size serve `size`: within a quarter; an ineligible mark
-    /// serves none.
     fn fits(&self, size: u64) -> bool {
-        self.at != INELIGIBLE && size.abs_diff(self.at) <= self.at / 4
+        size.abs_diff(self.at) <= self.at / 4
     }
 
     fn sets(&self) -> Option<Arc<CharacteristicSets>> {
@@ -163,9 +157,6 @@ pub(crate) struct Statistics {
     dir: Mutex<Option<std::path::PathBuf>>,
     /// Scans of the store for the sets begun: what the tests count.
     scans: AtomicU64,
-    /// Ineligible marks made ([`Self::ineligible`]): a build decided before the latest
-    /// neither saves nor installs its sets, so an older snapshot's sets never replace it.
-    marks: AtomicU64,
     /// The corpora of reader-scoped searches and their lineage ([`super::corpora`]): made
     /// by the first such search, so an engine whose searches are all global holds none and
     /// its commits record nothing. The engine's, shared with the views made from its
@@ -393,27 +384,23 @@ impl Statistics {
     /// time, by one planner while the others help with it and wait, on Rayon workers
     /// too ([`Build`]); none where that build failed (the next caller builds again). An
     /// unpublished snapshot gets the sets kept, drifted or not, and starts nothing: none if
-    /// none are kept.
+    /// none are kept. A view whose default graph is read expanded gets none and touches
+    /// nothing: no cache, no build, no file.
     pub(crate) fn characteristic_sets(
         self: &Arc<Self>,
         snapshot: &Snapshot,
         model: ReadModel,
     ) -> Option<Arc<CharacteristicSets>> {
+        let size = Self::set_size(snapshot, model)?;
         let Some(state) = snapshot.shared_state() else {
             return self.sets.lock().get(&model).and_then(Sets::sets);
         };
-        // Read before the snapshot is found eligible: a mark made after it is newer.
-        let marks = self.marks.load(Ordering::SeqCst);
-        let Some(size) = Self::set_size(snapshot, model) else {
-            self.ineligible(&state, model);
-            return None;
-        };
-        if let Kept::Sets(sets) = self.kept_sets(&state, model, size, marks) {
+        if let Kept::Sets(sets) = self.kept_sets(&state, model, size) {
             return sets;
         }
         let kept = || self.sets.lock().get(&model).map(Sets::sets);
         match self.building.claim(model, Kind::Sliced, kept) {
-            Claim::Build(builder) => self.build_sets(&builder, &state, model, size, true, marks),
+            Claim::Build(builder) => self.build_sets(&builder, &state, model, size, true),
             // Another planner's build: helped with and waited for (a sliced build turns no
             // waiter away).
             Claim::Wait(build) => build.wait().ok().flatten(),
@@ -424,36 +411,12 @@ impl Statistics {
     /// their held count, no copy made, the one measure of a lookup, a preparation and a
     /// rebuild alike. `None` where the default graph is read expanded: its range scan reads
     /// no slice ([`Snapshot::reads_expanded`]), so it builds no sets and is not counted.
-    /// Decided once, before any slice is scheduled.
+    /// Decided first, before the cache, a build or the file is touched: the sets kept and
+    /// saved are only ever an eligible build's.
     fn set_size(snapshot: &Snapshot, model: ReadModel) -> Option<u64> {
         let pattern = QuadPattern::in_graph(TermId::DEFAULT_GRAPH);
         (!snapshot.reads_expanded(model, &pattern))
             .then(|| snapshot.count_in(model, &pattern).at_least())
-    }
-
-    /// `model`'s default graph is read expanded in the token's snapshot: none of its sets
-    /// are kept and none saved, so that a view whose last class goes builds them again (a
-    /// size kept from before would still fit). Not a failed build: a view that can scan
-    /// again finds this mark, which fits no size, and rebuilds.
-    fn ineligible(&self, state: &SharedState<'_>, model: ReadModel) {
-        let (replaced, marks) = {
-            let mut sets = self.sets.lock();
-            if sets.get(&model).is_some_and(|kept| kept.at == INELIGIBLE) {
-                return;
-            }
-            let ineligible = Sets {
-                built: None,
-                at: INELIGIBLE,
-                rebuilding: false,
-            };
-            (
-                sets.insert(model, ineligible),
-                self.marks.fetch_add(1, Ordering::SeqCst) + 1,
-            )
-        };
-        // The old sets let go outside the lock.
-        drop(replaced);
-        self.save_sets(state, model, INELIGIBLE, None, marks);
     }
 
     /// The build of `model`'s sets for a caller that must build whatever is kept: a build
@@ -475,13 +438,7 @@ impl Statistics {
 
     /// The sets of `model` kept, or read from their file if none are; drifted ones by more
     /// than a quarter from `size` too, with one rebuild started for them.
-    fn kept_sets(
-        self: &Arc<Self>,
-        state: &SharedState<'_>,
-        model: ReadModel,
-        size: u64,
-        marks: u64,
-    ) -> Kept {
+    fn kept_sets(self: &Arc<Self>, state: &SharedState<'_>, model: ReadModel, size: u64) -> Kept {
         // Decided under `sets`, started after it is let go: the start takes `sets` again
         // where it fails (D16-1039).
         let (found, rebuild) = {
@@ -513,7 +470,7 @@ impl Statistics {
                 model,
                 armed: true,
             };
-            self.rebuild(state, model, size, marks, reset);
+            self.rebuild(state, model, size, reset);
         }
         Kept::Sets(found)
     }
@@ -533,7 +490,8 @@ impl Statistics {
     /// thread alone, and replaces them when done; planners go on with the old ones. The
     /// thread owns a clone of the token's snapshot and takes its own token from it for
     /// every later stage: the sets are that snapshot's, whatever
-    /// is published meanwhile, built at `size`, the size its lookup measured. `reset` goes
+    /// is published meanwhile, built at `size`, the size its lookup measured on that
+    /// snapshot, so found not read expanded ([`Self::set_size`]). `reset` goes
     /// with the thread: it asks for the rebuild again at the next drifted use where the
     /// thread unwinds, or never starts. Called with no lock held.
     fn rebuild(
@@ -541,7 +499,6 @@ impl Statistics {
         state: &SharedState<'_>,
         model: ReadModel,
         size: u64,
-        marks: u64,
         reset: ResetRebuilding,
     ) {
         let (statistics, snapshot) = (Arc::clone(self), state.snapshot().clone());
@@ -555,7 +512,7 @@ impl Statistics {
                 return;
             };
             let builder = statistics.claim_anyway(model);
-            statistics.build_sets(&builder, &state, model, size, false, marks);
+            statistics.build_sets(&builder, &state, model, size, false);
             // `build_sets` reset the flag: a later rebuild's may be set by now.
             reset.disarm();
         });
@@ -584,21 +541,18 @@ impl Statistics {
 
     /// Builds the characteristic sets of `model` now, whatever the size, keeps and saves
     /// them: for a store that has just been loaded, so that no query after a start waits
-    /// for them or competes with their build.
+    /// for them or competes with their build. A view read expanded prepares none and
+    /// touches nothing ([`Self::set_size`]).
     pub(crate) fn prepare_sets(self: &Arc<Self>, state: &SharedState<'_>, model: ReadModel) {
-        let marks = self.marks.load(Ordering::SeqCst);
         let Some(size) = Self::set_size(state.snapshot(), model) else {
-            self.ineligible(state, model);
             return;
         };
         let builder = self.claim_anyway(model);
-        self.build_sets(&builder, state, model, size, true, marks);
+        self.build_sets(&builder, state, model, size, true);
     }
 
     /// The sets of `model` scanned (on every core or on this thread alone), kept as built
-    /// at `size` and saved, and given to the planners that wait for `builder`'s build; kept
-    /// and saved only if no ineligible mark was made since `marks`, read before the
-    /// token's snapshot was found eligible.
+    /// at `size` and saved, and given to the planners that wait for `builder`'s build.
     fn build_sets(
         &self,
         builder: &Builder<'_, ReadModel, CharacteristicSets>,
@@ -606,7 +560,6 @@ impl Statistics {
         model: ReadModel,
         size: u64,
         every_core: bool,
-        marks: u64,
     ) -> Option<Arc<CharacteristicSets>> {
         let started = std::time::Instant::now();
         self.scans.fetch_add(1, Ordering::Relaxed);
@@ -620,7 +573,7 @@ impl Statistics {
             ms = started.elapsed().as_millis() as u64,
             "characteristic sets built"
         );
-        self.save_sets(state, model, size, built.as_ref(), marks);
+        self.save_sets(state, model, size, built.as_ref());
         // Built and charged while the old sets are still kept, then put in their place.
         let kept = match built.map(|sets| self.keep(sets)) {
             Some(Ok(kept)) => Some(kept),
@@ -653,24 +606,14 @@ impl Statistics {
             }
         };
         let built = kept.as_ref().map(|kept| Arc::clone(kept.value()));
-        let entry = Sets {
-            built: kept,
-            at: size,
-            rebuilding: false,
-        };
-        let replaced = {
-            let mut sets = self.sets.lock();
-            if self.marks.load(Ordering::SeqCst) != marks {
-                // A newer snapshot marked the model ineligible since the build began: these
-                // sets are an older snapshot's, and the mark stays.
-                if let Some(mark) = sets.get_mut(&model) {
-                    mark.rebuilding = false;
-                }
-                Some(entry)
-            } else {
-                sets.insert(model, entry)
-            }
-        };
+        let replaced = self.sets.lock().insert(
+            model,
+            Sets {
+                built: kept,
+                at: size,
+                rebuilding: false,
+            },
+        );
         // The old sets let go after the swap, outside the lock.
         drop(replaced);
         builder.finish(built.clone());
@@ -771,24 +714,19 @@ impl Statistics {
         *self.dir.lock() = None;
     }
 
-    /// Saves `sets` of the token's snapshot, under the directory's lock (see `dir`), unless
-    /// a newer ineligible mark than `marks` was made: its record is the one saved.
+    /// Saves `sets` of the token's snapshot, under the directory's lock (see `dir`).
     fn save_sets(
         &self,
         state: &SharedState<'_>,
         model: ReadModel,
         size: u64,
         sets: Option<&Gathered>,
-        marks: u64,
     ) {
         let snapshot = state.snapshot();
         let dir = self.dir.lock();
         let Some(dir) = dir.as_deref() else {
             return;
         };
-        if self.marks.load(Ordering::SeqCst) != marks {
-            return;
-        }
         let covered = snapshot.dictionary_len();
         // A private snapshot's sets name ids the dictionary doesn't have: never saved.
         let Some(fingerprint) = snapshot
@@ -813,10 +751,8 @@ impl Statistics {
         }
     }
 
-    /// The sets of `model` saved for the token's dictionary: (`None` for the ineligible
-    /// mark, the size they were built at). Read under the directory's lock (see `dir`). A
-    /// record of no sets at any other size is read as none saved: a file from before the
-    /// mark may have saved an expanded size so, and its view rebuilds.
+    /// The sets of `model` saved for the token's dictionary: (`None` if there were too many
+    /// to keep, the size they were built at). Read under the directory's lock (see `dir`).
     fn load_sets(
         &self,
         state: &SharedState<'_>,
@@ -831,8 +767,7 @@ impl Statistics {
         let mut reader = loaded.reader();
         let size = reader.u64()?;
         let sets = match reader.u32()? {
-            0 if size == INELIGIBLE => None,
-            0 => return None,
+            0 => None,
             _ => Some(Gathered::read(&mut reader)?),
         };
         Some((sets, size))
