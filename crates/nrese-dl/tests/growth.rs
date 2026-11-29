@@ -66,7 +66,7 @@ fn functional_blocks() {
 #[test]
 #[ignore = "timed growth cell"]
 fn derived_labels() {
-    for n in [2048, 4096, 8192] {
+    for n in [3072, 6144, 12288] {
         let mut counts = Counts {
             values: [(Unknown::Size(1), 1), (Unknown::Size(2), 1)].into(),
         };
