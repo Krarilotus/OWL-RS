@@ -538,6 +538,8 @@ struct Reader<'a> {
     statements: &'a [Statement],
     /// Per subject: (predicate, object, graph).
     by_subject: HashMap<Term, Vec<(Term, Term, Term)>>,
+    ontology_headers: HashSet<Term>,
+    rdfs_datatypes: HashSet<Term>,
     declared: BTreeMap<Term, Vec<EntityKind>>,
     /// Properties used with literal objects.
     used_with_literals: HashSet<Term>,
@@ -725,10 +727,20 @@ fn is(id: Term, term: Option<Term>) -> bool {
 impl<'a> Reader<'a> {
     fn new(statements: &'a [Statement], terms: &'a dyn Terms, v: Vocabulary) -> Self {
         let mut by_subject: HashMap<Term, Vec<(Term, Term, Term)>> = HashMap::new();
+        let mut ontology_headers = HashSet::new();
+        let mut rdfs_datatypes = HashSet::new();
         let mut used_with_literals = HashSet::new();
         let mut used_with_nodes = HashSet::new();
         for statement in statements {
             let [s, p, o] = statement.triple;
+            if is(p, v.rdf_type) {
+                if is(o, v.owl_ontology) {
+                    ontology_headers.insert(s);
+                }
+                if is(o, v.rdfs_datatype) {
+                    rdfs_datatypes.insert(s);
+                }
+            }
             by_subject
                 .entry(s)
                 .or_default()
@@ -751,6 +763,8 @@ impl<'a> Reader<'a> {
             terms,
             statements,
             by_subject,
+            ontology_headers,
+            rdfs_datatypes,
             declared: BTreeMap::new(),
             used_with_literals,
             used_with_nodes,
@@ -2041,7 +2055,7 @@ impl<'a> Reader<'a> {
                 self.add(Axiom::SubClassOf(sub, sup), triple);
             }
         } else if is(p, v.owl_equivalent_class) {
-            if self.declared_as(s, EntityKind::Datatype) || self.has_type(o, v.rdfs_datatype) {
+            if self.declared_as(s, EntityKind::Datatype) || self.rdfs_datatypes.contains(&o) {
                 if let Some(range) = self.range(o) {
                     self.add(Axiom::DatatypeDefinition(s, range), triple);
                 }
@@ -2232,7 +2246,7 @@ impl<'a> Reader<'a> {
         } else if self.declared_as(p, EntityKind::AnnotationProperty)
             || self.is_builtin_annotation(p)
             || self.shacl.contains(&p)
-            || (self.has_type(s, v.owl_ontology) && !self.logical.contains(&p))
+            || (self.ontology_headers.contains(&s) && !self.logical.contains(&p))
         {
             // An annotation, SHACL content, or a statement about the ontology: its header's
             // annotations (an anonymous ontology's too: its node is a blank node). A header
