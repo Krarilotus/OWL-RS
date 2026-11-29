@@ -312,3 +312,56 @@ fn all_equal(mut values: impl Iterator<Item = bool>) -> bool {
         .next()
         .is_none_or(|first| values.all(|value| value == first))
 }
+
+/// A defined datatype can stand for a range. The RDF syntax cannot use its
+/// alias as a literal's tag or as the base of a facet restriction.
+#[test]
+fn defined_datatypes_only_stand_for_ranges() {
+    let (alias, integer, facet, term) = (1, 2, 3, 4);
+    let alias_name = "urn:fixture:defined";
+    let mut ontology = Ontology::default();
+    ontology.data.iris.insert(alias, alias_name.to_owned());
+    ontology
+        .data
+        .iris
+        .insert(integer, Datatype::Integer.iri().to_owned());
+    let defined_by = RangeId(ontology.ranges.intern(DataRange::Datatype(integer)));
+    let use_alias = RangeId(ontology.ranges.intern(DataRange::Datatype(alias)));
+    let schema = Schema {
+        definitions: BTreeMap::from([(alias, defined_by)]),
+        ..Schema::default()
+    };
+    let (ranges, _) = schema_ranges(&ontology, &schema).expect("a defined range can be expanded");
+    assert!(
+        ranges
+            .eval(use_alias)
+            .under
+            .contains(&Value::parse("1", Datatype::Integer, None).unwrap())
+    );
+
+    ontology.data.literals.insert(
+        term,
+        nrese_owl::Literal {
+            lexical: "1".to_owned(),
+            datatype: Some(alias_name.to_owned()),
+            language: None,
+        },
+    );
+    assert!(schema_ranges(&ontology, &schema).is_none());
+    ontology.data.literals.insert(
+        term,
+        nrese_owl::Literal {
+            lexical: "1".to_owned(),
+            datatype: Some(Datatype::Integer.iri().to_owned()),
+            language: None,
+        },
+    );
+    ontology.data.iris.insert(
+        facet,
+        "http://www.w3.org/2001/XMLSchema#minInclusive".to_owned(),
+    );
+    ontology
+        .ranges
+        .intern(DataRange::Restriction(alias, vec![(facet, term)]));
+    assert!(schema_ranges(&ontology, &schema).is_none());
+}

@@ -168,8 +168,9 @@ fn lemma_n_binding_replays_across_publication_paths() {
     let assertions = format!(
         "{SAME} :B a owl:Class . :q a owl:DatatypeProperty ; rdfs:subPropertyOf :d .
          :d a owl:DatatypeProperty ; rdfs:range xsd:integer .
-         _:required a owl:Restriction ; owl:onProperty :q ; owl:someValuesFrom xsd:integer .
-         :A rdfs:subClassOf _:required . :B rdfs:subClassOf _:required ."
+         _:requiredA a owl:Restriction ; owl:onProperty :q ; owl:someValuesFrom xsd:integer .
+         _:requiredB a owl:Restriction ; owl:onProperty :q ; owl:someValuesFrom xsd:integer .
+         :A rdfs:subClassOf _:requiredA . :B rdfs:subClassOf _:requiredB ."
     );
     let mut reversed = raw_quads(&assertions);
     let first = Arc::new(StoreService::new(StoreConfig::in_memory()).unwrap());
@@ -217,9 +218,17 @@ fn lemma_n_binding_replays_across_publication_paths() {
     second.settle().unwrap();
     drop(second);
     let reopened = StoreService::new(config).unwrap();
-    assert_eq!(report(&first), ConsistencyStatus::Consistent);
+    let original = first.engine().snapshot();
+    assert_eq!(
+        report(&first),
+        ConsistencyStatus::Consistent,
+        "{:?}",
+        crate::service::ReadBasis::ql_at(&original)
+            .unwrap()
+            .omissions,
+    );
     assert_eq!(report(&reopened), ConsistencyStatus::Consistent);
-    let (original, restored) = (first.engine().snapshot(), reopened.engine().snapshot());
+    let restored = reopened.engine().snapshot();
     assert_eq!(
         singleton::replay::manifest(&original),
         singleton::replay::manifest(&restored)
