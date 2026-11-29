@@ -81,6 +81,7 @@ fn sparse_violation_free_sources_hold_only_admission_state() {
             &|| false,
             None,
             Arc::clone(&kept),
+            crate::config::DEFAULT_QL_HUB_DEGREE,
         )
         .unwrap();
         assert_eq!(assessment.verdict(), Verdict::Consistent);
@@ -264,6 +265,7 @@ fn memory_charge_tracks_distinct_violations() {
             &|| false,
             None,
             Arc::clone(&kept),
+            crate::config::DEFAULT_QL_HUB_DEGREE,
         )
         .unwrap();
         assert_eq!(assessment.keys.len(), if violates { sources } else { 0 });

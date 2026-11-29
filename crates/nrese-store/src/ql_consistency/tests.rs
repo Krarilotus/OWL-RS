@@ -580,6 +580,7 @@ fn kept_budget_estimate_covers_a_mix_of_atoms() {
         &|| false,
         None,
         Arc::clone(&kept),
+        crate::config::DEFAULT_QL_HUB_DEGREE,
     )
     .unwrap();
     assert_eq!(assessment.verdict(), Verdict::Consistent);
