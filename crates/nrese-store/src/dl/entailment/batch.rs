@@ -5,7 +5,8 @@
 
 use nrese_dl::limits::{Deadline, Limit};
 use nrese_dl::tableau::{self, At, Prepared, Probe, Want};
-use nrese_owl::{Axiom, ClassExpr, EntityKind, ExprId, ObjProp, Ontology};
+use nrese_exec::Stop;
+use nrese_owl::{Axiom, ClassExpr, EntityKind, ExprId, ObjProp, Ontology, Poll};
 
 use super::{Budget, Entailed, consistency, intern};
 
@@ -35,19 +36,21 @@ pub(crate) struct Batch {
     left_out: Option<String>,
     /// The compiled program, reserved from the request's envelope while the batch lives.
     _scratch: nrese_dl::memory::Scratch,
-    /// The envelope had no room to compile: every test is unknown.
-    exhausted: bool,
+    /// The compile was refused (the envelope had no room) or stopped: every test is
+    /// unknown, for that reason.
+    stopped: Option<Stop>,
 }
 
 impl Batch {
-    /// Normalises/compiles at most once, regardless of the number of eligible tests.
-    /// The caller already owns its local expression interner; the premise isn't cloned.
-    /// What compiling holds is reserved from `memory` as each stage's output exists; the
-    /// program stays reserved while the batch lives.
+    /// Normalises/compiles at most once, regardless of the number of eligible tests, polled
+    /// by the task's `stop`. The caller already owns its local expression interner; the
+    /// premise isn't cloned. What compiling holds is reserved from `memory` as each stage's
+    /// output exists; the program stays reserved while the batch lives.
     pub(crate) fn new(
         ontology: &mut Ontology,
         tests: &[Test],
         memory: Option<&nrese_exec::Envelope>,
+        stop: &dyn Fn() -> bool,
     ) -> Self {
         let mut scratch = nrese_dl::memory::Scratch::new(memory);
         if tests.is_empty() {
@@ -56,7 +59,7 @@ impl Batch {
                 probes: Vec::new(),
                 left_out: None,
                 _scratch: scratch,
-                exhausted: false,
+                stopped: None,
             };
         }
         let base = ontology.axioms.len();
@@ -117,13 +120,14 @@ impl Batch {
                 Some((index, at))
             })
             .collect();
-        let (prepared, exhausted) = match classes.is_empty() {
-            true => (None, false),
-            false => {
-                let program = compile(ontology, &classes, &individuals, &mut scratch);
-                let exhausted = program.is_none();
-                (program, exhausted)
-            }
+        let (prepared, stopped) = match classes.is_empty() {
+            true => (None, None),
+            false => match Poll::new(stop).and_then(|mut poll| {
+                compile(ontology, &classes, &individuals, &mut scratch, &mut poll)
+            }) {
+                Ok(program) => (Some(program), None),
+                Err(stop) => (None, Some(stop)),
+            },
         };
         ontology.axioms.truncate(base);
         ontology.sources.truncate(sources);
@@ -132,7 +136,7 @@ impl Batch {
             probes,
             left_out: consistency::left_out(ontology),
             _scratch: scratch,
-            exhausted,
+            stopped,
         }
     }
 
@@ -171,23 +175,25 @@ impl Batch {
             Test::Axiom(axiom) => super::entails_within(ontology, axiom, fresh, budget, deadline),
             Test::Nonempty(class) => super::nonempty_within(ontology, *class, budget, deadline),
         };
-        if self.exhausted {
+        if let Some(Stop::Memory(_)) = self.stopped {
             return Entailed::Unknown(nrese_dl::memory::EXHAUSTED.to_owned());
         }
-        let (Some(prepared), Some((class, at))) = (&self.prepared, self.probes[index]) else {
-            return scalar();
-        };
-        let budget = &budget.remaining(deadline);
-        if budget
+        let remaining = &budget.remaining(deadline);
+        if remaining
             .cancel
             .as_ref()
             .is_some_and(tableau::Cancel::is_cancelled)
         {
             return Entailed::Unknown("cancelled".to_owned());
         }
-        if budget.spent() {
+        // A stopped compile is the task's stop, never a form the probe lacks.
+        if remaining.spent() || self.stopped.is_some() {
             return Entailed::Unknown(Limit::Time.reached("the deadline passed"));
         }
+        let (Some(prepared), Some((class, at))) = (&self.prepared, self.probes[index]) else {
+            return scalar();
+        };
+        let budget = remaining;
         let config = tableau::Config {
             timeout: budget.timeout,
             // The probe stops at the caller's deadline, however late it starts.
@@ -233,42 +239,37 @@ impl Batch {
     }
 }
 
-/// Compiles `ontology` for probes over `classes` and `individuals`: the copy charged to
-/// `scratch` before it is made, the clauses and the program once they exist. The program
-/// stays charged (`None`: no room, and what was charged for the stages is returned once
-/// they are freed).
+/// Compiles `ontology` for probes over `classes` and `individuals`, its normalisation
+/// polled by `poll`: the copy charged to `scratch` before it is made, the clauses and the
+/// program once they exist. The program stays charged. Refused ([`Stop::Memory`]: no room)
+/// or stopped, what was charged for the stages is returned once they are freed.
 pub(crate) fn compile(
     ontology: &Ontology,
     classes: &[u64],
     individuals: &[u64],
     scratch: &mut nrese_dl::memory::Scratch,
-) -> Option<Prepared> {
+    poll: &mut Poll<'_>,
+) -> Result<Prepared, Stop> {
     #[cfg(test)]
     COMPILATIONS.set(COMPILATIONS.get() + 1);
     let before = scratch.bytes();
-    let program = (|| {
-        let prepared = tableau::prepared_charged(ontology, scratch).ok()?;
+    let program = (|| -> Result<Prepared, Stop> {
+        let prepared = tableau::prepared_charged(ontology, scratch)?;
         let options = nrese_owl::Options {
             exact_provenance: false,
             max_clause_variables: tableau::MAX_CLAUSE_VARIABLES,
             ..nrese_owl::Options::default()
         };
-        let normalised = nrese_dl::memory::normalised_charged(
-            &prepared,
-            options,
-            &mut nrese_owl::Poll::unstopped(),
-            scratch,
-        )
-        .ok()?;
+        let normalised = nrese_dl::memory::normalised_charged(&prepared, options, poll, scratch)?;
         let stages = scratch.bytes() - before;
         let program = Prepared::new(&prepared, &normalised, classes, individuals);
-        scratch.charge(|| program.bytes()).ok()?;
+        scratch.charge(|| program.bytes())?;
         // The copy and the clauses go; the program stays for the probes.
         drop((normalised, prepared));
         scratch.release(stages);
-        Some(program)
+        Ok(program)
     })();
-    if program.is_none() {
+    if program.is_err() {
         scratch.release(scratch.bytes().saturating_sub(before));
     }
     program

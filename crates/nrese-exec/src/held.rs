@@ -153,6 +153,39 @@ mod tests {
         assert_eq!(budget.used(), 0);
     }
 
+    /// Seen from inside the value, apart from the order the test drops things in: the
+    /// charge is there while the value is made, while it grows and while it is freed.
+    #[test]
+    fn a_held_value_sees_its_charge_while_it_is_made_grown_and_freed() {
+        struct Seen<'a> {
+            budget: &'a Budget,
+            at_drop: &'a std::cell::Cell<usize>,
+        }
+        impl Drop for Seen<'_> {
+            fn drop(&mut self) {
+                self.at_drop.set(self.budget.used());
+            }
+        }
+        let budget = Arc::new(Budget::new(1 << 10));
+        let at_drop = std::cell::Cell::new(usize::MAX);
+        let mut at_make = 0;
+        let mut held = Held::charged(Reservation::new(Arc::clone(&budget)), 100, || {
+            at_make = budget.used();
+            Seen {
+                budget: &budget,
+                at_drop: &at_drop,
+            }
+        })
+        .expect("fits");
+        let mut at_grow = 0;
+        held.grow(28, |_| at_grow = budget.used()).expect("fits");
+        drop(held);
+        assert_eq!(
+            (at_make, at_grow, at_drop.get(), budget.used()),
+            (100, 128, 128, 0)
+        );
+    }
+
     /// Every growth of a pushed vector is charged before it allocates, the old capacity
     /// beside the new; at rest the charge is the capacity's bytes, and a refusal pushes
     /// nothing.

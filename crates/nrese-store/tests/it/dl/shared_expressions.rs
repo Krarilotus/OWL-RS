@@ -197,6 +197,52 @@ fn storing_a_wide_enumeration_in_negative_position_stays_within_the_deadline() {
     assert_stored_in_time("enumeration", wide_negative_enumeration());
 }
 
+/// `:C rdfs:subClassOf _:d40`, where `_:di` is `(:Ai ⊔ _:d(i-1)) ⊓ (:Bi ⊔ _:d(i-1))` and
+/// `_:d0` is `:D`: unions under intersections, each level shared by both of the next.
+fn mixed_dag() -> String {
+    let mut class = String::from(":C a owl:Class . :D a owl:Class .");
+    let mut prev = String::from(":D");
+    for i in 1..=40 {
+        write!(
+            class,
+            " :A{i} a owl:Class . :B{i} a owl:Class .
+              _:d{i} a owl:Class ; owl:intersectionOf ( _:a{i} _:b{i} ) .
+              _:a{i} a owl:Class ; owl:unionOf ( :A{i} {prev} ) .
+              _:b{i} a owl:Class ; owl:unionOf ( :B{i} {prev} ) ."
+        )
+        .unwrap();
+        prev = format!("_:d{i}");
+    }
+    class.push_str(" :C rdfs:subClassOf _:d40 .");
+    class
+}
+
+/// Under the mixed DAG, `:C ⊑ :D ⊔ :A1 ⊔ … ⊔ :A40` (outside every `:Ai`, `:C` is in each
+/// level below, down to `:D`): decided `Yes` within twice the `dl.timeout`. Distributing
+/// the levels' unions over their intersections would double the GCIs at each level.
+#[test]
+fn a_mixed_union_and_intersection_dag_is_decided_within_the_deadline() {
+    let answer = within_watchdog(|| {
+        let dl = pipeline_with(one_second());
+        insert(&dl, &format!(":a a :C . {}", mixed_dag())).expect("premise");
+        let union: String = (1..=40).map(|i| format!(" :A{i}")).collect();
+        let conclusion = turtle(&format!(
+            ":C rdfs:subClassOf [ a owl:Class ; owl:unionOf ( :D{union} ) ] ."
+        ));
+        timed(|| {
+            dl.store()
+                .entails_dl(&conclusion)
+                .expect("entails_dl")
+                .answer
+        })
+    });
+    let Some((answer, took)) = answer else {
+        panic!("no answer within {WATCHDOG:?} under a one-second dl.timeout");
+    };
+    assert!(took <= 2 * TIMEOUT, "answered in {took:?}: {answer:?}");
+    assert!(matches!(answer, Entailed::Yes), "{answer:?}");
+}
+
 /// Admission of a conclusion holding the shared union answers within twice the
 /// `dl.timeout`, decided or unknown for its time limit.
 #[test]

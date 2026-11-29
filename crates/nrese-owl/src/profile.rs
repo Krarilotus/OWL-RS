@@ -235,19 +235,8 @@ fn named(p: ObjProp) -> bool {
     matches!(p, ObjProp::Named(_))
 }
 
-/// `e`, through intersections of one operand (an OWL 1 form the reader keeps), which
-/// mean their operand.
-fn unwrap(o: &Ontology, mut e: ExprId) -> ExprId {
-    while let ClassExpr::And(es) = o.class(e) {
-        match es.as_slice() {
-            [only] => e = *only,
-            _ => break,
-        }
-    }
-    e
-}
-
-/// [`unwrap`] of `e`, each expression on the way added to `seen`; `None` where one was
+/// `e` through intersections of one operand (an OWL 1 form the reader keeps), which
+/// mean their operand, each expression on the way added to `seen`; `None` where one was
 /// there already (what it unwraps to is decided, or being).
 fn unwrap_unseen(o: &Ontology, mut e: ExprId, seen: &mut HashSet<ExprId>) -> Option<ExprId> {
     loop {
@@ -268,7 +257,11 @@ pub(crate) enum Rule {
     /// intersections of them, `∃R.C` over a named `R`, values, a single nominal, `∃D` over
     /// an EL range.
     El,
+    /// QL's `subClassExpression` (§3.2.3): a class, `∃R.⊤`, `∃D.Literal`.
+    QlSub,
     QlSuper,
+    /// A class of a QL class assertion: a class only.
+    QlClass,
     RlSub,
     RlSuper,
     /// RL's `equivClassExpression`: a class other than `owl:Thing`, intersections, values.
@@ -307,10 +300,20 @@ impl Walk<'_, '_, '_> {
                     ClassExpr::DataHasValue(..) => Is(true),
                     _ => Is(false),
                 },
+                (Rule::QlSub, expr) => match expr {
+                    ClassExpr::Class(_) | ClassExpr::Thing | ClassExpr::Nothing => Is(true),
+                    ClassExpr::Some(_, f) => Is(thing(f)),
+                    ClassExpr::DataSome(_, r) => Is(matches!(o.range(*r), DataRange::Literal)),
+                    _ => Is(false),
+                },
+                (Rule::QlClass, expr) => Is(matches!(
+                    expr,
+                    ClassExpr::Class(_) | ClassExpr::Thing | ClassExpr::Nothing
+                )),
                 (Rule::QlSuper, expr) => match expr {
                     ClassExpr::Class(_) | ClassExpr::Thing | ClassExpr::Nothing => Is(true),
                     ClassExpr::And(es) => All(es, Rule::QlSuper),
-                    ClassExpr::Not(e) => Is(ql_sub(o, *e)),
+                    ClassExpr::Not(e) => All(one(e), Rule::QlSub),
                     ClassExpr::Some(_, f) => Is(matches!(
                         o.class(*f),
                         ClassExpr::Class(_) | ClassExpr::Thing
@@ -363,15 +366,8 @@ fn admits(o: &Ontology, e: ExprId, rule: Rule) -> bool {
     walked(o, |w| w.admits(e, rule))
 }
 
-/// QL's `subClassExpression` (§3.2.3): a class, `∃R.⊤`, `∃D.Literal`.
 fn ql_sub(o: &Ontology, e: ExprId) -> bool {
-    let e = unwrap(o, e);
-    match o.class(e) {
-        ClassExpr::Class(_) | ClassExpr::Thing | ClassExpr::Nothing => true,
-        ClassExpr::Some(_, f) => matches!(o.class(*f), ClassExpr::Thing),
-        ClassExpr::DataSome(_, r) => matches!(o.range(*r), DataRange::Literal),
-        _ => false,
-    }
+    admits(o, e, Rule::QlSub)
 }
 
 /// QL's `superClassExpression`: a class, an intersection of them, the complement of a
@@ -619,17 +615,17 @@ impl Walk<'_, '_, '_> {
             Axiom::Declaration(..) => Profiles::ALL,
             Axiom::SubClassOf(a, b) => Profiles {
                 el: self.admits(*a, Rule::El) && self.admits(*b, Rule::El),
-                ql: ql_sub(o, *a) && self.admits(*b, Rule::QlSuper),
+                ql: self.admits(*a, Rule::QlSub) && self.admits(*b, Rule::QlSuper),
                 rl: self.admits(*a, Rule::RlSub) && self.admits(*b, Rule::RlSuper),
             },
             Axiom::EquivalentClasses(v) => Profiles {
                 el: self.all(v, Rule::El),
-                ql: v.iter().all(|&e| ql_sub(o, e)),
+                ql: self.all(v, Rule::QlSub),
                 rl: self.all(v, Rule::RlEquiv),
             },
             Axiom::DisjointClasses(v) => Profiles {
                 el: self.all(v, Rule::El),
-                ql: v.iter().all(|&e| ql_sub(o, e)),
+                ql: self.all(v, Rule::QlSub),
                 rl: self.all(v, Rule::RlSub),
             },
             Axiom::DisjointUnion(..) => Profiles::NONE,
@@ -708,10 +704,7 @@ impl Walk<'_, '_, '_> {
             },
             Axiom::ClassAssertion(c, _) => Profiles {
                 el: self.admits(*c, Rule::El),
-                ql: matches!(
-                    o.class(unwrap(o, *c)),
-                    ClassExpr::Class(_) | ClassExpr::Thing | ClassExpr::Nothing
-                ),
+                ql: self.admits(*c, Rule::QlClass),
                 rl: self.admits(*c, Rule::RlSuper),
             },
             Axiom::ObjectPropertyAssertion(..) | Axiom::DifferentIndividuals(_) => Profiles::ALL,
@@ -1205,10 +1198,13 @@ pub fn signature_within(o: &Ontology, poll: &mut Poll<'_>) -> Result<Signature, 
 /// Profiles §4.3) needs none, and an equality the RL rules carry to such a name (eq-rep-p,
 /// eq-rep-o) equates the class or property, which the Direct Semantics doesn't. Sorted.
 pub fn punned(o: &Ontology) -> Vec<Term> {
-    let names = signature(o).names;
-    let mut punned = o.named_individuals();
-    punned.retain(|t| names.contains(t));
-    punned
+    punned_within(o, &mut Poll::unstopped()).expect("never stops")
+}
+
+/// [`punned`], its walks polled by `poll`.
+fn punned_within(o: &Ontology, poll: &mut Poll<'_>) -> Result<Vec<Term>, Stop> {
+    let names = signature_within(o, poll)?.names;
+    o.named_individuals_within(&|t| names.contains(&t), poll)
 }
 
 /// Whether the OWL 2 RL rules over the source read what OWL 2 DL reads of the ontology read:
@@ -1244,6 +1240,11 @@ impl Premise {
 /// axioms they would, or an axiom whose rules would compare or type data values
 /// ([`crate::ql::reads_data_values`]: the rule set has no dt-eq or dt-type2).
 pub fn premise(o: &Ontology) -> Premise {
+    premise_within(o, &mut Poll::unstopped()).expect("never stops")
+}
+
+/// [`premise`], its walks polled by `poll`: a stop is its own answer.
+pub fn premise_within(o: &Ontology, poll: &mut Poll<'_>) -> Result<Premise, Stop> {
     let Ontology {
         // The axioms read and their parts: what the checks below and the profile read.
         classes: _,
@@ -1274,24 +1275,28 @@ pub fn premise(o: &Ontology) -> Premise {
         rules_unread,
         list_cell_outside: _,
     } = o;
-    Premise {
+    Ok(Premise {
         fatal: diagnostics.iter().any(crate::Diagnostic::is_fatal),
-        reads_otherwise: rules_read_differently(o),
+        reads_otherwise: rules_read_differently_within(o, poll)?,
         reads_less: noncanonical_cardinality.is_some()
             || rules_unread.is_some()
             || crate::ql::reads_data_values(o).is_some(),
-    }
+    })
 }
 
 /// Whether the OWL 2 RL rules may read `o` otherwise than OWL 2 DL does
 /// ([`Premise::reads_otherwise`], as [`premise`] says): what a clash of theirs needs to be a
 /// verdict.
 pub fn rules_read_differently(o: &Ontology) -> bool {
-    !o.annotation_schema.is_empty()
-        || !punned(o).is_empty()
+    rules_read_differently_within(o, &mut Poll::unstopped()).expect("never stops")
+}
+
+fn rules_read_differently_within(o: &Ontology, poll: &mut Poll<'_>) -> Result<bool, Stop> {
+    Ok(!o.annotation_schema.is_empty()
+        || !punned_within(o, poll)?.is_empty()
         || o.empty_list.is_some()
         || o.list_cell_outside.is_some()
-        || o.diagnostics.iter().any(crate::Diagnostic::reads_otherwise)
+        || o.diagnostics.iter().any(crate::Diagnostic::reads_otherwise))
 }
 
 /// The profiles every axiom of `o` is in.

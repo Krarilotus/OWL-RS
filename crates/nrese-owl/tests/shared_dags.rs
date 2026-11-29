@@ -10,7 +10,7 @@
 use std::cell::Cell;
 use std::time::{Duration, Instant};
 
-use nrese_exec::{POLL_UNITS, Stop, Unmetered};
+use nrese_exec::{Stop, Unmetered};
 use nrese_owl::{
     Axiom, ClassExpr, DataRange, ExprId, ObjProp, Ontology, Options, Poll, RangeId,
     normalise_within, profile,
@@ -53,6 +53,9 @@ enum Shape {
     And,
     /// `X_i = X_(i-1) ⊔ (X_(i-1) ⊔ A_i)`: flattening.
     Or,
+    /// `X_i = (A_i ⊔ X_(i-1)) ⊓ (B_i ⊔ X_(i-1))`: distribution, each level's unions over
+    /// its intersection.
+    Mixed,
     /// `C ⊑ ∃d.D_d` and `range(d) = D_d`, `D_i = D_(i-1) ∩ (D_(i-1) ∩ xsd:integer)`.
     Range,
 }
@@ -91,6 +94,12 @@ fn dag(shape: Shape, depth: u64) -> Ontology {
                     Shape::Or => {
                         let inner = or(&mut o, vec![x, a]);
                         or(&mut o, vec![x, inner])
+                    }
+                    Shape::Mixed => {
+                        let b = class(&mut o, ClassExpr::Class(2_000 + i));
+                        let left = or(&mut o, vec![a, x]);
+                        let right = or(&mut o, vec![b, x]);
+                        and(&mut o, vec![left, right])
                     }
                     Shape::Range => unreachable!(),
                 };
@@ -137,14 +146,14 @@ fn unfolding(o: &Ontology, poll: &mut Poll<'_>) -> Result<(), Stop> {
 /// the depth, at most twice the units (and a constant), where the paths square.
 #[test]
 fn every_walk_counts_units_linear_in_a_shared_dag() {
-    let walks: [(&str, Walk); 4] = [
-        ("profile", profiles),
-        ("signature", signature),
-        ("normalise", normalised),
-        ("unfolding", unfolding),
-    ];
-    for shape in [Shape::Some, Shape::And, Shape::Or, Shape::Range] {
-        for (name, walk) in walks {
+    for shape in [
+        Shape::Some,
+        Shape::And,
+        Shape::Or,
+        Shape::Mixed,
+        Shape::Range,
+    ] {
+        for (name, walk) in WALKS {
             let counts: Vec<u64> = [10, 20, 40]
                 .into_iter()
                 .map(|depth| units(&dag(shape, depth), walk))
@@ -179,121 +188,128 @@ fn a_wide_enumeration_in_negative_position_counts_each_member() {
     assert!(counted <= 64 * MEMBERS, "{counted} units");
 }
 
-/// A stop is seen at the first poll after it holds, within `POLL_UNITS` units and the
-/// longest single step's, and the walk answers the stop, never a partial result.
-#[test]
-fn a_stop_ends_each_walk_with_the_stop_at_its_next_poll() {
-    let o = dag(Shape::Some, 2_000);
-    for (name, walk) in [
-        ("profile", profiles as Walk),
-        ("signature", signature),
-        ("normalise", normalised),
-        ("unfolding", unfolding),
-    ] {
-        // Held from the first poll after the walk begins.
-        let polls = Cell::new(0u32);
-        let stop = || {
-            polls.set(polls.get() + 1);
-            polls.get() > 1
-        };
-        let mut poll = Poll::new(&stop).expect("not stopped yet");
-        let answer = walk(&o, &mut poll);
-        println!("{name}: stopped after {} units", poll.units());
-        assert_eq!(answer, Err(Stop::Cancelled), "{name}");
-        assert!(
-            poll.units() <= 2 * u64::from(POLL_UNITS),
-            "{name}: {} units past the stop",
-            poll.units()
-        );
-    }
-}
+/// The walks, by name.
+const WALKS: [(&str, Walk); 4] = [
+    ("profile", profiles),
+    ("signature", signature),
+    ("normalise", normalised),
+    ("unfolding", unfolding),
+];
 
-/// The longest time between two polls of a large normalisation and profile walk, measured,
-/// is short against a one-second `dl.timeout`.
-#[test]
-fn the_longest_gap_between_polls_is_short_against_a_second() {
+/// A wide union DAG and, beside it, a complement of 200,000 members: bulk work (copies,
+/// sorts, a member a literal) between the expressions.
+fn wide() -> Ontology {
     let mut o = dag(Shape::Or, 3_000);
     let c = class(&mut o, ClassExpr::Class(C));
     let members = class(&mut o, ClassExpr::OneOf((10_000..210_000).collect()));
     let not = class(&mut o, ClassExpr::Not(members));
     axiom(&mut o, Axiom::SubClassOf(c, not));
-    for (name, walk) in [("profile", profiles as Walk), ("normalise", normalised)] {
-        let last = Cell::new(Instant::now());
-        let longest = Cell::new(Duration::ZERO);
-        let stop = || {
-            let now = Instant::now();
-            longest.set(longest.get().max(now - last.get()));
-            last.set(now);
-            false
-        };
-        let mut poll = Poll::new(&stop).expect("never stops");
-        walk(&o, &mut poll).expect("never stops");
-        longest.set(longest.get().max(last.get().elapsed()));
-        println!(
-            "gap {name}: longest {:?} over {} units",
-            longest.get(),
-            poll.units()
-        );
-        assert!(
-            longest.get() < Duration::from_millis(100),
-            "{name}: {:?}",
-            longest.get()
-        );
-    }
+    o
 }
 
-/// The QL readings of an axiom (its coverage, the terms and equalities it concludes) walk
-/// each expression once: at a depth whose paths no walk could count, each shape answers in
-/// well under a second. On a thread, so a path walk fails rather than hangs.
+/// A stop that comes from outside, by the clock, at an eighth, a quarter and a half of an
+/// unstopped walk's time, is inside its work: each walk answers the stop, never a partial
+/// result, within 100 ms of it (a debug build). A bulk operation counted up front and done
+/// in one piece would run on past it.
 #[test]
-fn the_ql_readings_of_a_shared_dag_answer_at_any_depth() {
-    for shape in [Shape::Some, Shape::And, Shape::Or] {
-        let (send, receive) = std::sync::mpsc::channel();
-        std::thread::spawn(move || {
-            let o = dag(shape, 64);
+fn a_stop_fired_inside_each_walk_ends_it_with_the_stop() {
+    let o = wide();
+    for (name, walk) in WALKS {
+        let started = Instant::now();
+        walk(&o, &mut Poll::unstopped()).expect("nothing stops it");
+        let whole = started.elapsed();
+        for part in [8, 4, 2] {
+            let at = whole / part;
             let started = Instant::now();
-            let equating = profile::equating_properties(&o);
-            for axiom in &o.axioms {
-                for rl in [false, true] {
-                    profile::covered(&o, axiom, rl);
-                    profile::concluded_terms(&o, axiom, rl);
-                }
-                profile::concludes_equality(&o, axiom, &equating);
-            }
-            send.send(started.elapsed()).ok();
-        });
-        let took = receive
-            .recv_timeout(Duration::from_secs(20))
-            .unwrap_or_else(|_| panic!("{shape:?}: no answer within 20 s"));
-        println!("ql readings {shape:?} at depth 64: {took:?}");
-        assert!(took < Duration::from_secs(1), "{shape:?}: {took:?}");
+            let stop = || started.elapsed() >= at;
+            let mut poll = Poll::new(&stop).expect("not stopped yet");
+            let answer = walk(&o, &mut poll);
+            let late = started.elapsed().saturating_sub(at);
+            println!("{name}: stopped at {at:?} of {whole:?}, {late:?} late");
+            assert_eq!(answer, Err(Stop::Cancelled), "{name} at {at:?}");
+            assert!(late < Duration::from_millis(100), "{name}: {late:?} late");
+        }
     }
 }
 
-/// A chain of single-operand intersections `⊓(⊓(… A))`, each level its own axiom's
-/// superclass: the profile walk decides each level once, not each level's whole chain
-/// below it, so 200,000 levels (2·10^10 steps unwrapped level by level) take well under a
-/// second. On a thread, so a quadratic walk fails rather than hangs.
+/// The longest time between two polls of each walk, measured over the 40-level DAGs and
+/// the wide one, is short against a one-second `dl.timeout`.
+#[test]
+fn the_longest_gap_between_polls_is_short_against_a_second() {
+    let cases = [
+        ("some-40", dag(Shape::Some, 40)),
+        ("and-40", dag(Shape::And, 40)),
+        ("or-40", dag(Shape::Or, 40)),
+        ("mixed-40", dag(Shape::Mixed, 40)),
+        ("range-40", dag(Shape::Range, 40)),
+        ("wide", wide()),
+    ];
+    for (case, o) in &cases {
+        for (name, walk) in WALKS {
+            let last = Cell::new(Instant::now());
+            let longest = Cell::new(Duration::ZERO);
+            let stop = || {
+                let now = Instant::now();
+                longest.set(longest.get().max(now - last.get()));
+                last.set(now);
+                false
+            };
+            let mut poll = Poll::new(&stop).expect("never stops");
+            walk(o, &mut poll).expect("never stops");
+            longest.set(longest.get().max(last.get().elapsed()));
+            println!(
+                "gap {case} {name}: longest {:?} over {} units",
+                longest.get(),
+                poll.units()
+            );
+            assert!(
+                longest.get() < Duration::from_millis(100),
+                "{case} {name}: {:?}",
+                longest.get()
+            );
+        }
+    }
+}
+
+/// A chain of single-operand intersections `⊓(⊓(… A))`, each level in its own axiom: as a
+/// superclass, a complemented superclass, a subclass and an asserted class. The profile
+/// walk decides each level once per position, not each level's whole chain below it, so
+/// 200,000 levels (2·10^10 steps unwrapped level by level) take well under a second. On a
+/// thread, so a quadratic walk fails rather than hangs.
 #[test]
 fn a_chain_of_single_operand_intersections_is_walked_once_a_level() {
     const LENGTH: u64 = 200_000;
-    let (send, receive) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
-        let mut o = Ontology::default();
-        let mut x = class(&mut o, ClassExpr::Class(1_000));
-        for i in 0..LENGTH {
-            x = class(&mut o, ClassExpr::And(vec![x]));
-            let c = class(&mut o, ClassExpr::Class(1_000_000 + i));
-            axiom(&mut o, Axiom::SubClassOf(c, x));
-        }
-        let started = Instant::now();
-        let counted = units(&o, profiles);
-        send.send((started.elapsed(), counted)).ok();
-    });
-    let (took, counted) = receive
-        .recv_timeout(Duration::from_secs(20))
-        .expect("no answer within 20 s");
-    println!("profile of a {LENGTH}-level single-operand chain: {took:?}, {counted} units");
-    assert!(took < Duration::from_secs(1), "{took:?}");
-    assert!(counted <= 16 * LENGTH, "{counted} units");
+    type Place = fn(&mut Ontology, ExprId, ExprId, u64) -> Axiom;
+    let places: [(&str, Place); 4] = [
+        ("superclass", |_, c, x, _| Axiom::SubClassOf(c, x)),
+        ("complement", |o, c, x, _| {
+            Axiom::SubClassOf(c, class(o, ClassExpr::Not(x)))
+        }),
+        ("subclass", |_, c, x, _| Axiom::SubClassOf(x, c)),
+        ("assertion", |_, _, x, i| {
+            Axiom::ClassAssertion(x, 5_000_000 + i)
+        }),
+    ];
+    for (name, place) in places {
+        let (send, receive) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut o = Ontology::default();
+            let mut x = class(&mut o, ClassExpr::Class(1_000));
+            for i in 0..LENGTH {
+                x = class(&mut o, ClassExpr::And(vec![x]));
+                let c = class(&mut o, ClassExpr::Class(1_000_000 + i));
+                let a = place(&mut o, c, x, i);
+                axiom(&mut o, a);
+            }
+            let started = Instant::now();
+            let counted = units(&o, profiles);
+            send.send((started.elapsed(), counted)).ok();
+        });
+        let (took, counted) = receive
+            .recv_timeout(Duration::from_secs(20))
+            .unwrap_or_else(|_| panic!("{name}: no answer within 20 s"));
+        println!("profile of a {LENGTH}-level chain as {name}: {took:?}, {counted} units");
+        assert!(took < Duration::from_secs(1), "{name}: {took:?}");
+        assert!(counted <= 16 * LENGTH, "{name}: {counted} units");
+    }
 }

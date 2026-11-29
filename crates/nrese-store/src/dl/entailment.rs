@@ -11,10 +11,10 @@ use std::mem::{size_of, take};
 
 use nrese_dl::limits::{Deadline, Limit};
 use nrese_dl::memory::Scratch;
-use nrese_exec::Held;
+use nrese_exec::{Held, Stop};
 use nrese_owl::{
-    Axiom, Characteristic, ClassExpr, DataRange, Diagnostic, ExprId, ObjProp, Ontology, RangeId,
-    Terms,
+    Axiom, Characteristic, ClassExpr, DataRange, Diagnostic, ExprId, ObjProp, Ontology, Poll,
+    RangeId, Terms,
 };
 
 use super::consistency::{self, Budget, Verdict};
@@ -71,10 +71,10 @@ struct Import<'a> {
 
 /// What a class expression [`Import::class`] copies waits for: its operands' copies.
 enum Copying {
-    /// An intersection (`or`: a union): the operands copied so far, and those left.
+    /// An intersection (`or`: a union): the operands copied so far, the next read in place
+    /// from the source's.
     Set {
         or: bool,
-        rest: std::vec::IntoIter<ExprId>,
         done: Vec<ExprId>,
     },
     Not,
@@ -107,103 +107,103 @@ impl<'a> Import<'a> {
         })
     }
 
+    /// `bulk` (a copy or a sort of a list) under a poll of the deadline, within its chunks.
+    fn bulk(&self, bulk: impl FnOnce(&mut Poll<'_>) -> Result<(), Stop>) -> Result<(), Stopped> {
+        let deadline = self.deadline;
+        let passed = move || deadline.passed();
+        let mut poll = Poll::new(&passed).map_err(|_| Stopped::Time)?;
+        bulk(&mut poll).map_err(|_| Stopped::Time)
+    }
+
     /// `id` copied, with a stack of its own (the nesting depth is no call depth): operands
-    /// in order, each expression interned once its operands are.
+    /// in order, read in place, each expression interned once its operands are; a unit an
+    /// expression and a step back up, a wide list's copy and sort polled within it.
     fn class(&mut self, id: ExprId) -> Result<ExprId, Stopped> {
-        let sorted = |mut v: Vec<ExprId>| {
-            v.sort_unstable();
-            v.dedup();
-            v
-        };
-        // What waits for a nonempty set's first operand, and that operand.
-        let set = |or: bool, v: Vec<ExprId>| {
-            let mut rest = v.into_iter();
-            let first = rest.next().expect("a nonempty set");
-            let done = Vec::with_capacity(rest.len() + 1);
-            (Copying::Set { or, rest, done }, first)
-        };
+        let from = self.from;
         let mut waiting: Vec<(ExprId, Copying)> = Vec::new();
         let mut next = id;
         'copy: loop {
             #[cfg(test)]
             test_hooks::visit();
+            tick(&mut self.work, 1, self.deadline)?;
             let hit = self.classes[next.0 as usize];
-            // A copy clones, hashes and sorts every element it holds.
-            let units = match hit {
-                Some(_) => 1,
-                None => self.from.class(next).units(),
+            let wait = match hit.map_or(Some(from.class(next)), |_| None) {
+                Some(ClassExpr::And(v) | ClassExpr::Or(v)) if !v.is_empty() => {
+                    let or = matches!(from.class(next), ClassExpr::Or(_));
+                    let done = Vec::with_capacity(v.len());
+                    Some((Copying::Set { or, done }, v[0]))
+                }
+                Some(ClassExpr::Not(e)) => Some((Copying::Not, *e)),
+                Some(ClassExpr::Some(p, e)) => Some((Copying::Wrap(ClassExpr::Some, *p), *e)),
+                Some(ClassExpr::All(p, e)) => Some((Copying::Wrap(ClassExpr::All, *p), *e)),
+                Some(ClassExpr::Min(n, p, e)) => Some((Copying::Count(ClassExpr::Min, *n, *p), *e)),
+                Some(ClassExpr::Max(n, p, e)) => Some((Copying::Count(ClassExpr::Max, *n, *p), *e)),
+                Some(ClassExpr::Exact(n, p, e)) => {
+                    Some((Copying::Count(ClassExpr::Exact, *n, *p), *e))
+                }
+                _ => None,
             };
-            tick(&mut self.work, units as u64, self.deadline)?;
-            let expr = if hit.is_some() {
-                ClassExpr::Thing
-            } else {
-                self.from.class(next).clone()
-            };
-            let (then, operand) = match expr {
-                ClassExpr::And(v) if !v.is_empty() => set(false, v),
-                ClassExpr::Or(v) if !v.is_empty() => set(true, v),
-                ClassExpr::Not(e) => (Copying::Not, e),
-                ClassExpr::Some(p, e) => (Copying::Wrap(ClassExpr::Some, p), e),
-                ClassExpr::All(p, e) => (Copying::Wrap(ClassExpr::All, p), e),
-                ClassExpr::Min(n, p, e) => (Copying::Count(ClassExpr::Min, n, p), e),
-                ClassExpr::Max(n, p, e) => (Copying::Count(ClassExpr::Max, n, p), e),
-                ClassExpr::Exact(n, p, e) => (Copying::Count(ClassExpr::Exact, n, p), e),
-                leaf => {
-                    let mut found = if let Some(mapped) = hit {
-                        mapped
-                    } else {
-                        #[cfg(test)]
-                        if let ClassExpr::OneOf(v) = &leaf {
+            if let Some((then, operand)) = wait {
+                waiting.push((next, then));
+                next = operand;
+                continue;
+            }
+            let mut found = match hit {
+                Some(mapped) => mapped,
+                None => {
+                    let expr = match from.class(next) {
+                        ClassExpr::OneOf(v) => {
+                            #[cfg(test)]
                             test_hooks::record_clone(v.len());
+                            let mut members = Vec::new();
+                            self.bulk(|poll| poll.extend(&mut members, v, |a| a))?;
+                            ClassExpr::OneOf(members)
                         }
-                        let expr = match leaf {
-                            ClassExpr::DataSome(d, r) => ClassExpr::DataSome(d, self.range(r)?),
-                            ClassExpr::DataAll(d, r) => ClassExpr::DataAll(d, self.range(r)?),
-                            ClassExpr::DataMin(n, d, r) => ClassExpr::DataMin(n, d, self.range(r)?),
-                            ClassExpr::DataMax(n, d, r) => ClassExpr::DataMax(n, d, self.range(r)?),
-                            ClassExpr::DataExact(n, d, r) => {
-                                ClassExpr::DataExact(n, d, self.range(r)?)
-                            }
-                            other => other,
-                        };
-                        let mapped = ExprId(self.to.classes.intern(expr));
-                        self.classes[next.0 as usize] = Some(mapped);
-                        mapped
+                        &ClassExpr::DataSome(d, r) => ClassExpr::DataSome(d, self.range(r)?),
+                        &ClassExpr::DataAll(d, r) => ClassExpr::DataAll(d, self.range(r)?),
+                        &ClassExpr::DataMin(n, d, r) => ClassExpr::DataMin(n, d, self.range(r)?),
+                        &ClassExpr::DataMax(n, d, r) => ClassExpr::DataMax(n, d, self.range(r)?),
+                        &ClassExpr::DataExact(n, d, r) => {
+                            ClassExpr::DataExact(n, d, self.range(r)?)
+                        }
+                        // The rest hold no list.
+                        other => other.clone(),
                     };
-                    // Up through what waits, as far as it has every operand.
-                    loop {
-                        let Some((src, then)) = waiting.pop() else {
-                            return Ok(found);
-                        };
-                        let expr = match then {
-                            Copying::Set {
-                                or,
-                                mut rest,
-                                mut done,
-                            } => {
-                                done.push(found);
-                                if let Some(operand) = rest.next() {
-                                    waiting.push((src, Copying::Set { or, rest, done }));
-                                    next = operand;
-                                    continue 'copy;
-                                }
-                                tick(&mut self.work, done.len() as u64, self.deadline)?;
-                                match or {
-                                    true => ClassExpr::Or(sorted(done)),
-                                    false => ClassExpr::And(sorted(done)),
-                                }
-                            }
-                            Copying::Not => ClassExpr::Not(found),
-                            Copying::Wrap(make, p) => make(p, found),
-                            Copying::Count(make, n, p) => make(n, p, found),
-                        };
-                        found = ExprId(self.to.classes.intern(expr));
-                        self.classes[src.0 as usize] = Some(found);
-                    }
+                    let mapped = intern(self.to, expr);
+                    self.classes[next.0 as usize] = Some(mapped);
+                    mapped
                 }
             };
-            waiting.push((next, then));
-            next = operand;
+            // Up through what waits, as far as it has every operand.
+            loop {
+                let Some((src, then)) = waiting.pop() else {
+                    return Ok(found);
+                };
+                tick(&mut self.work, 1, self.deadline)?;
+                let expr = match then {
+                    Copying::Set { or, mut done } => {
+                        done.push(found);
+                        let (ClassExpr::And(v) | ClassExpr::Or(v)) = from.class(src) else {
+                            unreachable!("a set waits for its operands")
+                        };
+                        if let Some(&operand) = v.get(done.len()) {
+                            waiting.push((src, Copying::Set { or, done }));
+                            next = operand;
+                            continue 'copy;
+                        }
+                        self.bulk(|poll| poll.canonical(&mut done))?;
+                        match or {
+                            true => ClassExpr::Or(done),
+                            false => ClassExpr::And(done),
+                        }
+                    }
+                    Copying::Not => ClassExpr::Not(found),
+                    Copying::Wrap(make, p) => make(p, found),
+                    Copying::Count(make, n, p) => make(n, p, found),
+                };
+                found = intern(self.to, expr);
+                self.classes[src.0 as usize] = Some(found);
+            }
         }
     }
 
@@ -251,9 +251,7 @@ impl<'a> Import<'a> {
                     break;
                 }
                 let (src, range, mut done) = waiting.pop().expect("a waiting range");
-                tick(&mut self.work, done.len() as u64, self.deadline)?;
-                done.sort_unstable();
-                done.dedup();
+                self.bulk(|poll| poll.canonical(&mut done))?;
                 let copy = match range {
                     DataRange::And(_) => DataRange::And(done),
                     DataRange::Or(_) => DataRange::Or(done),
@@ -288,8 +286,7 @@ impl<'a> Import<'a> {
             for &e in v {
                 out.push(me.class(e)?);
             }
-            out.sort_unstable();
-            out.dedup();
+            me.bulk(|poll| poll.canonical(&mut out))?;
             Ok(out)
         };
         Ok(match axiom {
@@ -886,10 +883,14 @@ pub(crate) fn entails_prepared_within(
         .map(Test::Axiom)
         .collect();
     // The batch's probe classes are added to the copy and taken out again before it is
-    // read.
+    // read. Its compile stops at the task's stop.
+    let stop = || {
+        deadline.passed()
+            || (budget.cancel.as_ref()).is_some_and(nrese_dl::tableau::Cancel::is_cancelled)
+    };
     let compiled = prepared
         .premise
-        .grow_with(|o, _| Batch::new(o, &tests, budget.memory.as_ref()));
+        .grow_with(|o, _| Batch::new(o, &tests, budget.memory.as_ref(), &stop));
     let o = &*prepared.premise;
     let mut answer = Entailed::Yes;
     for (index, test) in tests.iter().enumerate() {

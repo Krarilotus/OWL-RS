@@ -286,7 +286,7 @@ fn routed_to_rules_within(
     poll: &mut nrese_owl::Poll<'_>,
 ) -> Result<bool, nrese_exec::Stop> {
     Ok(nrese_owl::profile::of_ontology_within(ontology, poll)?.rl
-        && nrese_owl::profile::premise(ontology).exact())
+        && nrese_owl::profile::premise_within(ontology, poll)?.exact())
 }
 
 /// The preparation a stop ended before U1 was built: U1 gave up, refused where the
@@ -318,21 +318,26 @@ pub(crate) struct Kinds {
 }
 
 impl Kinds {
-    fn of(ontology: &Ontology, lookup: &dyn Fn(&str) -> Option<TermId>) -> Arc<Self> {
+    /// The kinds of `ontology`, its signature's walk polled by `poll`.
+    fn of(
+        ontology: &Ontology,
+        lookup: &dyn Fn(&str) -> Option<TermId>,
+        poll: &mut nrese_owl::Poll<'_>,
+    ) -> Result<Arc<Self>, nrese_exec::Stop> {
         let id = |iri: &str| lookup(iri).map(TermId::raw);
-        let mut signature = nrese_owl::profile::signature(ontology);
+        let mut signature = nrese_owl::profile::signature_within(ontology, poll)?;
         signature.annotations.extend(
             nrese_owl::BUILTIN_ANNOTATIONS
                 .iter()
                 .filter_map(|iri| id(iri)),
         );
-        Arc::new(Self {
+        Ok(Arc::new(Self {
             signature,
             shacl: ontology.shacl.clone(),
             rdf_type: id("http://www.w3.org/1999/02/22-rdf-syntax-ns#type"),
             same_as: id("http://www.w3.org/2002/07/owl#sameAs"),
             first: id("http://www.w3.org/1999/02/22-rdf-syntax-ns#first"),
-        })
+        }))
     }
 
     /// Whether `t` is a list's cell at `tx`'s base: a blank node with an asserted `rdf:first`
@@ -1112,9 +1117,12 @@ pub(crate) fn prepare(
     if routed && !lists_left_out {
         // The RL gate that ran before has decided the commit's consistency.
         let lookup = |iri: &str| tx.lookup(nrese_rdf::NamedNodeRef::new_unchecked(iri).into());
+        let Ok(kinds) = Kinds::of(&ontology, &lookup, &mut poll) else {
+            return stopped_before_upper(base, &memory_hit);
+        };
         return Preparation {
             base,
-            prepared: Prepared::Rules(Kinds::of(&ontology, &lookup)),
+            prepared: Prepared::Rules(kinds),
             proves_consistency: rules_prove(tx.base()),
             decided_by: "rules",
             anonymous,
@@ -1652,7 +1660,7 @@ fn afresh(store: &StoreService, snapshot: &Snapshot) -> Rebuilt {
             |iri: &str| snapshot.lookup(nrese_rdf::NamedNodeRef::new_unchecked(iri).into());
         return (
             Err(not_compiled()),
-            Some(Kinds::of(&ontology, &lookup)),
+            Kinds::of(&ontology, &lookup, &mut nrese_owl::Poll::unstopped()).ok(),
             anonymous,
         );
     }

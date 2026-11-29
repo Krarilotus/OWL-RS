@@ -131,7 +131,8 @@ pub(super) fn decide_until(
     if deadline.passed() {
         return unresolved(&Limit::Time.reached("the deadline passed"));
     }
-    let compiled = entailment::Batch::new(&mut ontology, &tests, Some(memory));
+    let stop = || cancellation.is_cancelled() || deadline.passed();
+    let compiled = entailment::Batch::new(&mut ontology, &tests, Some(memory), &stop);
     let ontology = &ontology;
     let width = workers.for_items(
         jobs.iter()
@@ -282,7 +283,9 @@ pub(super) fn refuted_by_labels(
     if classes.is_empty() || stop() {
         return none();
     }
-    let Some(program) = entailment::compile(&ontology, &classes, &individuals, &mut scratch) else {
+    let Ok(program) = nrese_owl::Poll::new(&stop).and_then(|mut poll| {
+        entailment::compile(&ontology, &classes, &individuals, &mut scratch, &mut poll)
+    }) else {
         return none();
     };
     // A label's two `Vec<u32>`s hold each class once: the classes' next power of two, 4 at least.

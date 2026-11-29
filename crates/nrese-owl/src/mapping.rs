@@ -17,7 +17,9 @@ use crate::model::{
     Axiom, Characteristic, ClassExpr, DataRange, DataTerms, Disjoint, DisjointReading, EntityKind,
     ExprId, Interner, Literal, ObjProp, RangeId, Term, canonical,
 };
+use crate::poll::Poll;
 use crate::vocab::Vocabulary;
+use nrese_exec::Stop;
 
 /// What a term of the source is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -173,24 +175,49 @@ impl Ontology {
     /// [`Diagnostic::Reserved`]: the nominal or `hasValue` of an axiom left out stays among the
     /// class expressions). Sorted. O(axioms + class expressions).
     pub fn named_individuals(&self) -> Vec<Term> {
-        let mut out: Vec<Term> = Vec::new();
-        for a in &self.axioms {
-            if let Axiom::Declaration(crate::model::EntityKind::NamedIndividual, t) = a {
-                out.push(*t);
-            }
-            out.extend(individuals(a));
-        }
-        out.extend(in_expressions(self));
+        self.named_individuals_within(&|_| true, &mut Poll::unstopped())
+            .expect("never stops")
+    }
+
+    /// [`Self::named_individuals`] that `keep` holds of, each axiom, expression and kept
+    /// individual a unit of `poll`'s, the sort polled within its chunks.
+    pub(crate) fn named_individuals_within(
+        &self,
+        keep: &dyn Fn(Term) -> bool,
+        poll: &mut Poll<'_>,
+    ) -> Result<Vec<Term>, Stop> {
         let reserved: HashSet<Term> = (self.diagnostics.iter())
             .filter_map(|d| match *d {
                 Diagnostic::Reserved { term } => Some(term),
                 _ => None,
             })
             .collect();
-        out.retain(|t| !self.anonymous.contains(t) && !reserved.contains(t));
-        out.sort_unstable();
-        out.dedup();
-        out
+        let named = |t: &Term| keep(*t) && !self.anonymous.contains(t) && !reserved.contains(t);
+        let mut out: Vec<Term> = Vec::new();
+        for a in &self.axioms {
+            poll.tick(1)?;
+            if let Axiom::Declaration(crate::model::EntityKind::NamedIndividual, t) = a {
+                out.extend(Some(*t).filter(named));
+            }
+            let of = individuals(a);
+            poll.tick(of.len())?;
+            out.extend(of.into_iter().filter(named));
+        }
+        for id in 0..self.classes.len() as u32 {
+            poll.tick(1)?;
+            match self.classes.get(id) {
+                ClassExpr::OneOf(v) => {
+                    for part in v.chunks(nrese_exec::POLL_UNITS as usize) {
+                        poll.tick(part.len())?;
+                        out.extend(part.iter().copied().filter(named));
+                    }
+                }
+                ClassExpr::HasValue(_, t) => out.extend(Some(*t).filter(named)),
+                _ => {}
+            }
+        }
+        poll.canonical(&mut out)?;
+        Ok(out)
     }
 
     /// The axioms of a kind, by a test.
