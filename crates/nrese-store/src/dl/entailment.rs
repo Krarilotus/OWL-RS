@@ -667,7 +667,8 @@ fn tick(work: &mut u64, units: u64, deadline: Deadline) -> Result<(), Stopped> {
 
 /// A premise copy and imported conclusion axioms ready for entailment testing.
 pub(crate) struct PreparedCheck {
-    // The copy's reservation also covers these axioms.
+    // The conclusion's axioms over the copy's expressions, which the copy's scratch is
+    // charged for; this list itself, one entry per conclusion axiom, is not charged.
     axioms: Vec<Axiom>,
     premise: PremiseCopy,
 }

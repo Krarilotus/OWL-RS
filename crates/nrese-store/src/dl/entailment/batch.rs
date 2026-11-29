@@ -64,32 +64,44 @@ impl Batch {
         }
         let base = ontology.axioms.len();
         let sources = ontology.sources.len();
-        let mut names: std::collections::HashSet<u64> = (0..ontology.classes.len())
-            .filter_map(|i| match ontology.classes.get(i as u32) {
-                ClassExpr::Class(c) => Some(*c),
-                _ => None,
-            })
-            .collect();
-        // A disjoint union's class is among the expressions above.
-        for axiom in &ontology.axioms {
-            if let Axiom::Declaration(EntityKind::Class, c) = axiom {
-                names.insert(*c);
+        // The probes' inputs and the compile on one poll of the task's stop, a unit an
+        // expression, axiom and test ([`nrese_exec::POLL_UNITS`]'s rule).
+        let built = (|| -> Result<_, Stop> {
+            let mut poll = Poll::new(stop)?;
+            let mut names = std::collections::HashSet::new();
+            let (count, chunk) = (ontology.classes.len() as u32, nrese_exec::POLL_UNITS);
+            for start in (0..count).step_by(chunk as usize) {
+                let end = start.saturating_add(chunk).min(count);
+                poll.tick((end - start) as usize)?;
+                for i in start..end {
+                    if let ClassExpr::Class(c) = ontology.classes.get(i) {
+                        names.insert(*c);
+                    }
+                }
             }
-        }
-        // A key holds for named individuals only (Direct Semantics §2.3.5), and the compiled
-        // program names those of the premise. An individual only the question names is
-        // named too (§2.5): its test goes to the scalar reduction, which adds it.
-        let named = ontology
-            .axioms
-            .iter()
-            .any(|a| matches!(a, Axiom::HasKey(..)))
-            .then(|| ontology.named_individuals());
-        let mut classes = Vec::new();
-        let mut individuals = Vec::new();
-        let mut next = u64::MAX;
-        let probes = tests
-            .iter()
-            .map(|test| {
+            // A disjoint union's class is among the expressions above.
+            let mut keyed = false;
+            for axiom in &ontology.axioms {
+                poll.tick(1)?;
+                match axiom {
+                    Axiom::Declaration(EntityKind::Class, c) => {
+                        names.insert(*c);
+                    }
+                    Axiom::HasKey(..) => keyed = true,
+                    _ => {}
+                }
+            }
+            // A key holds for named individuals only (Direct Semantics §2.3.5), and the
+            // compiled program names those of the premise. An individual only the question
+            // names is named too (§2.5): its test goes to the scalar reduction, which adds it.
+            let named = match keyed {
+                true => Some(ontology.named_individuals_within(&|_| true, &mut poll)?),
+                false => None,
+            };
+            let mut classes = Vec::new();
+            let mut individuals = Vec::new();
+            let mut next = u64::MAX;
+            let mut probe = |test: &Test| {
                 if let (Some(named), Test::Axiom(axiom)) = (&named, test)
                     && super::individuals(axiom)
                         .iter()
@@ -118,19 +130,30 @@ impl Batch {
                     None => At::Fresh,
                 };
                 Some((index, at))
-            })
-            .collect();
-        let (prepared, stopped) = match classes.is_empty() {
-            true => (None, None),
-            false => match Poll::new(stop).and_then(|mut poll| {
-                compile(ontology, &classes, &individuals, &mut scratch, &mut poll)
-            }) {
-                Ok(program) => (Some(program), None),
-                Err(stop) => (None, Some(stop)),
-            },
-        };
+            };
+            let mut probes = Vec::with_capacity(tests.len());
+            for test in tests {
+                poll.tick(1)?;
+                probes.push(probe(test));
+            }
+            let prepared = match classes.is_empty() {
+                true => None,
+                false => Some(compile(
+                    ontology,
+                    &classes,
+                    &individuals,
+                    &mut scratch,
+                    &mut poll,
+                )?),
+            };
+            Ok((probes, prepared))
+        })();
         ontology.axioms.truncate(base);
         ontology.sources.truncate(sources);
+        let (probes, prepared, stopped) = match built {
+            Ok((probes, prepared)) => (probes, prepared, None),
+            Err(stop) => (vec![None; tests.len()], None, Some(stop)),
+        };
         Self {
             prepared,
             probes,
@@ -262,7 +285,7 @@ pub(crate) fn compile(
         };
         let normalised = nrese_dl::memory::normalised_charged(&prepared, options, poll, scratch)?;
         let stages = scratch.bytes() - before;
-        let program = Prepared::new(&prepared, &normalised, classes, individuals);
+        let program = Prepared::new_within(&prepared, &normalised, classes, individuals, poll)?;
         scratch.charge(|| program.bytes())?;
         // The copy and the clauses go; the program stays for the probes.
         drop((normalised, prepared));

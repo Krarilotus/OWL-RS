@@ -20,7 +20,8 @@ impl StopCheck for Check<'_> {
 }
 
 /// The units of work a task has done, its stop polled every
-/// [`nrese_exec::POLL_UNITS`] of them.
+/// [`nrese_exec::POLL_UNITS`] of them; what may lie between two polls is the rule stated
+/// there.
 pub struct Poll<'s> {
     ticker: Ticker<Check<'s>>,
     units: u64,
@@ -78,15 +79,20 @@ impl<'s> Poll<'s> {
     /// `items` is. A stop ends it at once, `items` then in no order. Already in order (an
     /// interned list's operands are), it is one pass, a unit an element.
     pub fn sort<T: Ord + Copy>(&mut self, items: &mut Vec<T>) -> Result<(), Stop> {
-        let mut at = 1;
+        // The order checked first, each comparison a unit, counted a chunk at a time and the
+        // rest when it ends, so a list of any length counts every comparison.
+        let (mut at, mut compared) = (1, 0);
         while at < items.len() && items[at - 1] <= items[at] {
-            if at % CHUNK == 0 {
-                self.tick(CHUNK)?;
+            compared += 1;
+            if compared == CHUNK {
+                self.tick(compared)?;
+                compared = 0;
             }
             at += 1;
         }
+        self.tick(compared)?;
         if at >= items.len() {
-            return self.tick(items.len() % CHUNK);
+            return Ok(());
         }
         for run in items.chunks_mut(RUN) {
             self.tick(run.len() * RUN.ilog2() as usize)?;
@@ -158,3 +164,43 @@ const CHUNK: usize = nrese_exec::POLL_UNITS as usize;
 /// The length of the runs [`Poll::sort`] sorts on their own, few enough that a run's
 /// comparisons stay within a chunk.
 const RUN: usize = 256;
+
+#[cfg(test)]
+mod tests {
+    use std::cell::Cell;
+
+    use super::{CHUNK, Poll, Stop};
+
+    /// A list already in order counts each comparison, at the chunk's length too, so
+    /// consecutive sorted lists of that length reach a poll.
+    ///
+    /// - Input: eight sorted lists of 4,095, 4,096, 4,097 and 8,192 elements; then sorted
+    ///   lists of 4,096 under a stop that holds from its second poll on.
+    /// - Expected: `len - 1` units a list; the stop ends the second list.
+    #[test]
+    fn sorted_lists_at_the_chunk_count_their_comparisons() {
+        for len in [CHUNK - 1, CHUNK, CHUNK + 1, 2 * CHUNK] {
+            let mut poll = Poll::unstopped();
+            for _ in 0..8 {
+                let mut items: Vec<u32> = (0..len as u32).collect();
+                poll.sort(&mut items).expect("never stops");
+            }
+            assert_eq!(poll.units(), 8 * (len as u64 - 1), "lists of {len}");
+        }
+        let polls = Cell::new(0);
+        let stop = || {
+            polls.set(polls.get() + 1);
+            polls.get() > 1
+        };
+        let mut poll = Poll::new(&stop).expect("the first poll passes");
+        let mut sorted = 0;
+        let ended = (0..8).try_for_each(|_| {
+            let mut items: Vec<u32> = (0..CHUNK as u32).collect();
+            poll.sort(&mut items)?;
+            sorted += 1;
+            Ok(())
+        });
+        assert_eq!(ended, Err(Stop::Cancelled));
+        assert_eq!(sorted, 1, "the stop ends the second list");
+    }
+}

@@ -76,8 +76,8 @@ pub struct Islands {
     pub sizes: Vec<usize>,
     /// Role assertions replaced by their two existentials.
     pub split_edges: usize,
-    /// Held with the request's charge for them, from their first allocation until they
-    /// are freed.
+    /// Held with the request's charge for their axioms, from their first allocation until
+    /// they are freed.
     pub batches: Held<Vec<Ontology>, Scratch>,
 }
 
@@ -284,13 +284,9 @@ fn unsplittable(
     let stop = || config.stopped().is_some();
     let stopped = |_| config.stopped().unwrap_or(EXHAUSTED).to_owned();
     let mut poll = nrese_owl::Poll::new(&stop).map_err(stopped)?;
-    let normalised = nrese_owl::normalise_within(
-        &analysed(ontology),
-        Default::default(),
-        &mut poll,
-        &mut nrese_exec::Unmetered,
-    )
-    .map_err(stopped)?;
+    let normalised =
+        nrese_owl::normalise_within(&analysed(ontology), Default::default(), &mut poll)
+            .map_err(stopped)?;
     let top = ontology.builtin.top_object;
     let mut out: HashSet<Term> = HashSet::new();
     // `sub → sup`: a role inclusion (an atom over the same pair in the head).
@@ -685,9 +681,7 @@ impl Parts {
             .collect();
         order.sort_by_key(|&i| std::cmp::Reverse(per[i].len()));
         let mut current: Vec<Axiom> = Vec::new();
-        // A batch: `base`'s copy (the ontology's expressions and data, one allocation the size
-        // of the ontology) charged before it is made, and every growth of its axioms and of the
-        // batches charged first, to the batches' own scratch.
+        // A batch: each growth of its axioms charged first, to the batches' own scratch.
         let flush = |current: &mut Vec<Axiom>,
                      batches: &mut Vec<Ontology>,
                      meter: &mut Scratch|
@@ -695,7 +689,6 @@ impl Parts {
             if current.is_empty() {
                 return Ok(());
             }
-            meter.charge(|| crate::memory::ontology_bytes(&base))?;
             let mut o = base.clone();
             let mut all: Vec<(Axiom, Vec<nrese_owl::Source>)> = tbox.clone();
             all.extend(current.drain(..).map(|a| (a, Vec::new())));
@@ -703,9 +696,10 @@ impl Parts {
             all.dedup_by(|a, b| a.0 == b.0);
             for (a, s) in all {
                 nrese_exec::held::push(meter, &mut o.axioms, a)?;
-                nrese_exec::held::push(meter, &mut o.sources, s)?;
+                o.sources.push(s);
             }
-            nrese_exec::held::push(meter, batches, o)
+            batches.push(o);
+            Ok(())
         };
         let built = Held::build(Scratch::new(config.memory.as_ref()), |meter| {
             let mut batches = Vec::new();

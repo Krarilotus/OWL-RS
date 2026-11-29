@@ -85,7 +85,7 @@ pub fn ontology_bytes(ontology: &Ontology) -> usize {
 }
 
 /// The lists an axiom holds besides itself.
-pub fn axiom_lists(axiom: &Axiom) -> usize {
+fn axiom_lists(axiom: &Axiom) -> usize {
     match axiom {
         Axiom::EquivalentClasses(v) | Axiom::DisjointClasses(v) | Axiom::DisjointUnion(_, v) => {
             vec(v, v.capacity())

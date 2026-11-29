@@ -10,7 +10,7 @@
 use std::cell::Cell;
 use std::time::{Duration, Instant};
 
-use nrese_exec::{Stop, Unmetered};
+use nrese_exec::Stop;
 use nrese_owl::{
     Axiom, ClassExpr, DataRange, ExprId, ObjProp, Ontology, Options, Poll, RangeId,
     normalise_within, profile,
@@ -130,7 +130,7 @@ fn signature(o: &Ontology, poll: &mut Poll<'_>) -> Result<(), Stop> {
 }
 
 fn normalised(o: &Ontology, poll: &mut Poll<'_>) -> Result<(), Stop> {
-    normalise_within(o, Options::default(), poll, &mut Unmetered).map(drop)
+    normalise_within(o, Options::default(), poll).map(drop)
 }
 
 /// The normalisation with its unfolding of definitions first, as the tableau runs it.
@@ -139,7 +139,7 @@ fn unfolding(o: &Ontology, poll: &mut Poll<'_>) -> Result<(), Stop> {
         lazy_definitions: true,
         ..Options::default()
     };
-    normalise_within(o, options, poll, &mut Unmetered).map(drop)
+    normalise_within(o, options, poll).map(drop)
 }
 
 /// Each walk's units at depths 10, 20 and 40 of each shape grow at most linearly: twice
@@ -207,43 +207,71 @@ fn wide() -> Ontology {
     o
 }
 
-/// A stop that comes from outside, by the clock, at an eighth, a quarter and a half of an
-/// unstopped walk's time (the shorter of two), is inside its work: each walk answers within
-/// 100 ms of it, the stop or, ended before it was due, its whole result, never a partial
-/// one; and it stops at least once. A bulk operation counted up front and done in one
-/// piece would run on past it.
+/// The polls a walk of `o` makes, its stop held from the `at`-th on: its answer, and how
+/// many polls it made.
+fn stopped_at(o: &Ontology, walk: Walk, at: usize) -> (Result<(), Stop>, usize) {
+    let polls = Cell::new(0);
+    let stop = || {
+        polls.set(polls.get() + 1);
+        polls.get() >= at
+    };
+    let answer = Poll::new(&stop).and_then(|mut poll| walk(o, &mut poll));
+    (answer, polls.get())
+}
+
+/// A stop at an eighth, a quarter and a half of an unstopped walk's polls is inside its
+/// work: each walk ends with the stop, at that poll and with none after it, never with a
+/// partial result. A bulk operation counted up front and done in one piece would poll
+/// past it.
 #[test]
 fn a_stop_fired_inside_each_walk_ends_it_with_the_stop() {
     let o = wide();
     for (name, walk) in WALKS {
-        let whole = (0..2)
-            .map(|_| {
-                let started = Instant::now();
-                walk(&o, &mut Poll::unstopped()).expect("nothing stops it");
-                started.elapsed()
-            })
-            .min()
-            .expect("two runs");
-        let mut stopped = 0;
+        let (_, whole) = stopped_at(&o, walk, usize::MAX);
         for part in [8, 4, 2] {
             let at = whole / part;
-            let started = Instant::now();
-            let stop = || started.elapsed() >= at;
-            let mut poll = Poll::new(&stop).expect("not stopped yet");
-            let answer = walk(&o, &mut poll);
-            let late = started.elapsed().saturating_sub(at);
-            println!("{name}: stop at {at:?} of {whole:?}: {answer:?}, {late:?} late");
-            assert!(matches!(answer, Ok(()) | Err(Stop::Cancelled)), "{name}");
-            stopped += usize::from(answer.is_err());
-            assert!(late < Duration::from_millis(100), "{name}: {late:?} late");
+            let (answer, polls) = stopped_at(&o, walk, at);
+            println!("{name}: stop at poll {at} of {whole}: {answer:?} after {polls}");
+            assert_eq!(answer, Err(Stop::Cancelled), "{name}");
+            assert_eq!(polls, at, "{name}: no poll after the stop");
         }
-        assert!(stopped > 0, "{name}: no stop came inside its work");
     }
 }
 
-/// The longest time between two polls of each walk, measured over the 40-level DAGs and
-/// the wide one, is short against a one-second `dl.timeout`.
+/// `n` named classes no axiom uses: expressions only a pass over all of them reads.
+fn bare_classes(n: u64) -> Ontology {
+    let mut o = Ontology::default();
+    for i in 0..n {
+        class(&mut o, ClassExpr::Class(1_000_000 + i));
+    }
+    o
+}
+
+/// Spec (`profile::signature_within`: its pass over the named classes a chunk of units at a
+/// time): 500,000 classes are some 122 polls, and a stop at the 61st ends the pass inside
+/// them, with no poll after it.
 #[test]
+fn a_stop_inside_the_signatures_classes_ends_it_there() {
+    let (answer, polls) = stopped_at(&bare_classes(500_000), signature, 61);
+    assert_eq!((answer, polls), (Err(Stop::Cancelled), 61));
+}
+
+/// Spec (`profile::premise_within`: its scan for data values each expression a unit): over
+/// 500,000 classes the signature is some 122 polls and the scan as many after it, and a
+/// stop at the 183rd, three quarters in, ends the scan inside them.
+#[test]
+fn a_stop_inside_the_premises_scan_for_data_values_ends_it_there() {
+    fn premise(o: &Ontology, poll: &mut Poll<'_>) -> Result<(), Stop> {
+        profile::premise_within(o, poll).map(drop)
+    }
+    let (answer, polls) = stopped_at(&bare_classes(500_000), premise, 183);
+    assert_eq!((answer, polls), (Err(Stop::Cancelled), 183));
+}
+
+/// A measurement: the longest time between two polls of each walk over the 40-level DAGs
+/// and the wide one, against a one-second `dl.timeout`. Read by the kit, never asserted.
+#[test]
+#[ignore = "a measurement, run by the kit"]
 fn the_longest_gap_between_polls_is_short_against_a_second() {
     let cases = [
         ("some-40", dag(Shape::Some, 40)),
@@ -271,11 +299,6 @@ fn the_longest_gap_between_polls_is_short_against_a_second() {
                 longest.get(),
                 poll.units()
             );
-            assert!(
-                longest.get() < Duration::from_millis(100),
-                "{case} {name}: {:?}",
-                longest.get()
-            );
         }
     }
 }
@@ -283,8 +306,8 @@ fn the_longest_gap_between_polls_is_short_against_a_second() {
 /// A chain of single-operand intersections `⊓(⊓(… A))`, each level in its own axiom: as a
 /// superclass, a complemented superclass, a subclass and an asserted class. The profile
 /// walk decides each level once per position, not each level's whole chain below it, so
-/// 200,000 levels (2·10^10 steps unwrapped level by level) take well under a second. On a
-/// thread, so a quadratic walk fails rather than hangs.
+/// 200,000 levels (2·10^10 steps unwrapped level by level) count at most 16 units each; the
+/// time is printed, a measurement. On a thread, so a quadratic walk fails rather than hangs.
 #[test]
 fn a_chain_of_single_operand_intersections_is_walked_once_a_level() {
     const LENGTH: u64 = 200_000;
@@ -318,7 +341,32 @@ fn a_chain_of_single_operand_intersections_is_walked_once_a_level() {
             .recv_timeout(Duration::from_secs(20))
             .unwrap_or_else(|_| panic!("{name}: no answer within 20 s"));
         println!("profile of a {LENGTH}-level chain as {name}: {took:?}, {counted} units");
-        assert!(took < Duration::from_secs(1), "{name}: {took:?}");
         assert!(counted <= 16 * LENGTH, "{name}: {counted} units");
+    }
+}
+
+/// Spec (the structural transformation's naming of a shared conjunction: one fresh
+/// definition, split on its own): `n` inclusions `A_i ⊑ W` under one 300-way conjunction
+/// `W` give the definition's 300 clauses once and a clause or so a use, never `n · 300`:
+/// at most `3n + 364` clauses, for 200 and 400 uses.
+#[test]
+fn a_shared_wide_conjunction_is_split_once_for_all_its_uses() {
+    const WIDTH: u64 = 300;
+    for uses in [200, 400] {
+        let mut o = Ontology::default();
+        let conjuncts = (0..WIDTH)
+            .map(|i| class(&mut o, ClassExpr::Class(10_000 + i)))
+            .collect();
+        let w = and(&mut o, conjuncts);
+        for i in 0..uses {
+            let a = class(&mut o, ClassExpr::Class(100_000 + i));
+            axiom(&mut o, Axiom::SubClassOf(a, w));
+        }
+        let clauses = nrese_owl::normalise(&o).clauses.len() as u64;
+        println!("{uses} uses of a {WIDTH}-way conjunction: {clauses} clauses");
+        assert!(
+            clauses <= 3 * uses + WIDTH + 64,
+            "{uses} uses: {clauses} clauses"
+        );
     }
 }

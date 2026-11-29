@@ -140,6 +140,32 @@ fn a_compile_stopped_by_the_task_leaves_its_tests_unknown() {
     assert_eq!(decided, Entailed::Yes);
 }
 
+/// Spec (`Batch::new`: the probes' inputs polled by the task's stop, a unit an expression,
+/// axiom and test): 100,000 expressions are some 24 polls of the scan for their names, and a
+/// stop at the 10th poll ends the batch inside it: with the stop, no poll after it, no
+/// compile begun and no test probed.
+#[test]
+fn a_stop_inside_the_probes_inputs_ends_the_batch_before_its_compile() {
+    let mut o = Ontology::default();
+    for i in 0..100_000 {
+        intern(&mut o, ClassExpr::Class(1_000 + i));
+    }
+    let c = intern(&mut o, ClassExpr::Class(1_000));
+    o.axioms.push(Axiom::ClassAssertion(c, 1));
+    let tests = [Test::Axiom(Axiom::ClassAssertion(c, 1))];
+    let polls = std::cell::Cell::new(0);
+    let stop = || {
+        polls.set(polls.get() + 1);
+        polls.get() >= 10
+    };
+    COMPILATIONS.set(0);
+    let stopped = Batch::new(&mut o, &tests, None, &stop);
+    assert_eq!(polls.get(), 10, "no poll after the stop");
+    assert_eq!(COMPILATIONS.get(), 0, "no compile began");
+    assert_eq!(stopped.stopped, Some(Stop::Cancelled));
+    assert!(stopped.probes.iter().all(Option::is_none) && stopped.prepared.is_none());
+}
+
 /// `:a` (1) is a `C`, and the probe of that over the premise: entailed when it runs.
 fn probed() -> (Batch, Ontology, [Test; 1]) {
     let mut o = Ontology::default();

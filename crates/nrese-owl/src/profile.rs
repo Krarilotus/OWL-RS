@@ -1150,9 +1150,17 @@ pub fn signature_within(o: &Ontology, poll: &mut Poll<'_>) -> Result<Signature, 
     use crate::model::EntityKind::{AnnotationProperty, Class, DataProperty, ObjectProperty};
     let mut w = Walk::new(o, poll);
     let mut s = Signature::default();
-    for e in 0..o.classes.len() as u32 {
-        if let ClassExpr::Class(c) = o.classes.get(e) {
-            s.classes.insert(*c);
+    // The named classes, a chunk of expressions at a time ([`nrese_exec::POLL_UNITS`]'s rule).
+    let (count, chunk) = (o.classes.len() as u32, nrese_exec::POLL_UNITS);
+    for start in (0..count).step_by(chunk as usize) {
+        let end = start.saturating_add(chunk).min(count);
+        if !w.work((end - start) as usize) {
+            break;
+        }
+        for e in start..end {
+            if let ClassExpr::Class(c) = o.classes.get(e) {
+                s.classes.insert(*c);
+            }
         }
     }
     let mut seen = ExprSet::default();
@@ -1280,7 +1288,7 @@ pub fn premise_within(o: &Ontology, poll: &mut Poll<'_>) -> Result<Premise, Stop
         reads_otherwise: rules_read_differently_within(o, poll)?,
         reads_less: noncanonical_cardinality.is_some()
             || rules_unread.is_some()
-            || crate::ql::reads_data_values(o).is_some(),
+            || crate::ql::reads_data_values_within(o, poll)?.is_some(),
     })
 }
 

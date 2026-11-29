@@ -44,7 +44,7 @@ pub(crate) struct Gate {
 }
 
 /// Runs `check` with a [`Cancel`] that fires when `cancelled` does (a cancelled commit).
-pub(super) fn cancellable<T>(
+pub(crate) fn cancellable<T>(
     cancelled: &(dyn Fn() -> bool + Sync),
     check: impl FnOnce(Cancel) -> T,
 ) -> T {

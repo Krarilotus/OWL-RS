@@ -275,12 +275,7 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 /// (`nrese_owl::profile::premise`, the one place that tells it; `query::reads_differently`
 /// says what a break costs). Its callers also leave the route where the closure leaves out
 /// a list axiom (`StoreService::lists_left_out`), the store's own: the rules lack that
-/// axiom's conclusions.
-fn routed_to_rules(ontology: &Ontology) -> bool {
-    routed_to_rules_within(ontology, &mut nrese_owl::Poll::unstopped()).expect("never stops")
-}
-
-/// [`routed_to_rules`], the profile's walk polled by `poll`: a stop is its own answer.
+/// axiom's conclusions. The profile's walk polled by `poll`: a stop is its own answer.
 fn routed_to_rules_within(
     ontology: &Ontology,
     poll: &mut nrese_owl::Poll<'_>,
@@ -1129,12 +1124,9 @@ pub(crate) fn prepare(
             ontology: None,
         };
     }
-    let Ok(normalised) = nrese_owl::normalise_within(
-        &ontology,
-        nrese_owl::Options::default(),
-        &mut poll,
-        &mut nrese_exec::Unmetered,
-    ) else {
+    let Ok(normalised) =
+        nrese_owl::normalise_within(&ontology, nrese_owl::Options::default(), &mut poll)
+    else {
         return stopped_before_upper(base, &memory_hit);
     };
     let upper = Upper::build(
@@ -1655,34 +1647,47 @@ fn afresh(store: &StoreService, snapshot: &Snapshot) -> Rebuilt {
         snapshot,
         super::query::left_out(&ontology, &super::consistency::nameless),
     );
-    if routed_to_rules(&ontology) && !store.lists_left_out(snapshot) {
-        let lookup =
-            |iri: &str| snapshot.lookup(nrese_rdf::NamedNodeRef::new_unchecked(iri).into());
-        return (
-            Err(not_compiled()),
-            Kinds::of(&ontology, &lookup, &mut nrese_owl::Poll::unstopped()).ok(),
-            anonymous,
-        );
-    }
-    let normalised = nrese_owl::normalise(&ontology);
     let deadline = Deadline::after(store.config().dl.timeout);
-    #[cfg(test)]
-    let deadline = if seam::at(&store.dl().bounds, seam::Point::BuildDeadline) {
-        Deadline::at(std::time::Instant::now())
-    } else {
-        deadline
-    };
     let memory = store.memory_stop();
     // Whether the memory watch stopped U1: then it is refused, never kept (REAS-3, C17).
     let memory_hit = std::sync::atomic::AtomicBool::new(false);
     let hit = &memory_hit;
-    let stop = move || {
+    let stops = |deadline: &Deadline| {
         deadline.passed()
             || (memory.exceeded() && {
                 hit.store(true, std::sync::atomic::Ordering::Relaxed);
                 true
             })
     };
+    // The route, its signature and the normalisation polled on the read's deadline and the
+    // memory watch, as U1's build is ([`nrese_exec::POLL_UNITS`]'s rule).
+    let early = || stops(&deadline);
+    let prepared = (|| -> Result<_, nrese_exec::Stop> {
+        let mut poll = nrese_owl::Poll::new(&early)?;
+        if routed_to_rules_within(&ontology, &mut poll)? && !store.lists_left_out(snapshot) {
+            let lookup =
+                |iri: &str| snapshot.lookup(nrese_rdf::NamedNodeRef::new_unchecked(iri).into());
+            return Ok(Err(Kinds::of(&ontology, &lookup, &mut poll)?));
+        }
+        let options = nrese_owl::Options::default();
+        let normalised = nrese_owl::normalise_within(&ontology, options, &mut poll)?;
+        Ok(Ok(normalised))
+    })();
+    let normalised = match prepared {
+        Ok(Ok(normalised)) => normalised,
+        Ok(Err(kinds)) => return (Err(not_compiled()), Some(kinds), anonymous),
+        Err(_) => {
+            let stopped = GaveUp::new("the upper bound's preparation was stopped");
+            return (Err(stopped.by_memory(&memory_hit)), None, anonymous);
+        }
+    };
+    #[cfg(test)]
+    let deadline = if seam::at(&store.dl().bounds, seam::Point::BuildDeadline) {
+        Deadline::at(std::time::Instant::now())
+    } else {
+        deadline
+    };
+    let stop = || stops(&deadline);
     let engine = store.engine();
     let resolve = |t: nrese_rdf::TermRef<'_>| source::resolve_system(replica, engine, &latest, t);
     #[cfg(test)]

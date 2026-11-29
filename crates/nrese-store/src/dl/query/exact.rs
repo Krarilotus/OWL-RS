@@ -131,8 +131,15 @@ pub(super) fn decide_until(
     if deadline.passed() {
         return unresolved(&Limit::Time.reached("the deadline passed"));
     }
-    let stop = || cancellation.is_cancelled() || deadline.passed();
+    // The process's memory watch too: the compile stops for it, and says so.
+    let watch = store.memory_stop();
+    let stop = || cancellation.is_cancelled() || deadline.passed() || watch.exceeded();
     let compiled = entailment::Batch::new(&mut ontology, &tests, Some(memory), &stop);
+    if watch.exceeded()
+        && let Some(error) = watch.error(nrese_reasoner::delta::Interrupted::default())
+    {
+        return unresolved(&error.to_string());
+    }
     let ontology = &ontology;
     let width = workers.for_items(
         jobs.iter()
@@ -228,7 +235,9 @@ pub(super) fn refuted_by_labels(
     use nrese_dl::tableau::{Answer, Cancel, Label, Want};
     let config = &store.config().dl;
     let memory = &memory.optional();
-    let stop = || cancellation.is_cancelled() || deadline.passed();
+    // The process's memory watch too: a stop leaves the rows unlabelled, as any stop does.
+    let watch = store.memory_stop();
+    let stop = || cancellation.is_cancelled() || deadline.passed() || watch.exceeded();
     let none = || nrese_exec::ChargedVec::new(memory.clone());
     if stop() {
         return none();

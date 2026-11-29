@@ -476,7 +476,18 @@ impl StoreService {
         deadline: Deadline,
     ) -> StoreResult<DlEvidence> {
         use crate::dl::{Verdict, entailment::Entailed};
-        let decided = self.entails_dl_read(snapshot, conclusion, deadline)?;
+        // The process's memory watch stops the check as a cancellation would, and ends it
+        // as the store's memory refusal, not as an answer.
+        let watch = self.memory_stop();
+        let decided = crate::dl::gate::cancellable(&|| watch.exceeded(), |cancel| {
+            self.entails_dl_read(snapshot, conclusion, deadline, cancel)
+        });
+        if watch.exceeded()
+            && let Some(error) = watch.error(nrese_reasoner::delta::Interrupted::default())
+        {
+            return Err(error);
+        }
+        let decided = decided?;
         if !deadline.passed() {
             return Ok(decided);
         }
@@ -499,6 +510,7 @@ impl StoreService {
         snapshot: &Snapshot,
         conclusion: &[Triple],
         deadline: Deadline,
+        cancel: nrese_dl::tableau::Cancel,
     ) -> StoreResult<DlEvidence> {
         use crate::dl::entailment::{Entailed, admit_and_prepare, entails_prepared_within};
         use crate::dl::{Verdict, consistency, gate, source};
@@ -521,7 +533,7 @@ impl StoreService {
                 premise: Verdict::Unknown(why),
             });
         };
-        let budget = gate::budget(self, None, &memory);
+        let budget = gate::budget(self, Some(cancel), &memory);
         let checked = consistency::check(&premise, &budget.remaining(deadline));
         if let Verdict::Unknown(why) = &checked.verdict {
             let answer = Entailed::Unknown(format!("the premise: {why}"));
@@ -864,6 +876,51 @@ mod memory_tests {
                 assert!(!result.unwrap());
                 assert!(diagnostic.contains("replicated closure"));
                 assert!(!diagnostic.contains("stopped"));
+            }
+        }
+    }
+
+    /// Spec (`StoreService::entails_dl`: the process's memory watch stops the check as a
+    /// cancellation would): a watch past its limit at the check's first poll ends the check
+    /// in the premise's consistency check, before the conclusion's tests, as the store's
+    /// memory refusal, not as an answer; with no limit, the check goes on and answers.
+    #[test]
+    fn a_dl_entailment_the_process_memory_stops_is_refused_for_it() {
+        if !nrese_exec::memory::READS_MEMORY {
+            return;
+        }
+        let conclusion = Triple::new(
+            nrese_rdf::NamedNode::new_unchecked("urn:test:a"),
+            nrese_rdf::vocab::rdf::TYPE,
+            nrese_rdf::NamedNode::new_unchecked("urn:test:B"),
+        );
+        for limit in [1, 0] {
+            // The watch at `limit`, the charges on a runtime of their own with room.
+            let store = StoreService::with_runtime(
+                StoreConfig {
+                    process_memory_bytes: crate::ProcessMemory::Bytes(limit),
+                    ..StoreConfig::in_memory()
+                },
+                Arc::new(crate::Runtime::new(0, 1 << 30)),
+            )
+            .unwrap();
+            store
+                .update_str_ungated("INSERT DATA { <urn:test:a> a <urn:test:A> }")
+                .unwrap();
+            let past_premise = std::rc::Rc::new(std::cell::Cell::new(false));
+            let seen = std::rc::Rc::clone(&past_premise);
+            crate::service::hooks::AFTER_DL_PREMISE.set(Some(Box::new(move || seen.set(true))));
+            let result = store.entails_dl(std::slice::from_ref(&conclusion));
+            crate::service::hooks::AFTER_DL_PREMISE.set(None);
+            match limit {
+                1 => assert!(
+                    matches!(result, Err(StoreError::ProcessMemoryLimit { limit: 1 }))
+                        && !past_premise.get(),
+                    "{:?}, past the premise: {}",
+                    result.map(|r| r.answer),
+                    past_premise.get()
+                ),
+                _ => assert!(!result.expect("answered").holds() && past_premise.get()),
             }
         }
     }

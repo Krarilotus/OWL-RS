@@ -27,7 +27,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use nrese_exec::{Meter, Stop, Unmetered};
+use nrese_exec::Stop;
 
 use crate::automata::Nfa;
 use crate::clauses::{
@@ -93,47 +93,23 @@ pub fn normalise(ontology: &Ontology) -> Normalised {
 
 /// The clauses and facts of `ontology`.
 pub fn normalise_with(ontology: &Ontology, options: Options) -> Normalised {
-    normalise_within(ontology, options, &mut Poll::unstopped(), &mut Unmetered)
-        .expect("never stops or refuses")
+    normalise_within(ontology, options, &mut Poll::unstopped()).expect("never stops")
 }
 
 /// The clauses and facts of `ontology` within a task's limits: `poll`'s stop is polled
-/// every [`nrese_exec::POLL_UNITS`] units of work, and a rewrite's copy of the ontology is
-/// charged to `meter` before it is made. The rest of what it holds is watched, not charged.
-/// Stopped or refused, it is that stop, never a partial normalisation.
+/// every [`nrese_exec::POLL_UNITS`] units of work ([`nrese_exec::POLL_UNITS`] says what
+/// may lie between two polls). Stopped, it is that stop, never a partial normalisation.
 pub fn normalise_within(
     ontology: &Ontology,
     options: Options,
     poll: &mut Poll<'_>,
-    meter: &mut dyn Meter,
 ) -> Result<Normalised, Stop> {
-    // Each rewrite's copy, charged before it is made and held until the normalisation ends;
-    // on a stop the copy goes first, then its charge.
-    let mut copies = 0;
-    let rewritten = match rewrite_universal(ontology, poll, meter, &mut copies) {
-        Ok(rewritten) => rewritten,
-        Err(stop) => {
-            meter.release(copies);
-            return Err(stop);
-        }
-    };
+    let rewritten = rewrite_universal(ontology, poll)?;
     let ontology = rewritten.as_ref().map_or(ontology, |r| &r.ontology);
-    // The complements' copy, charged only where the rewrite makes one.
-    let complemented = match options.complements {
-        true => {
-            let mut charge = || charge_copy(ontology, meter).map(|bytes| copies += bytes);
-            crate::complements::rewrite(ontology, &mut charge)
-        }
-        false => Ok(None),
-    };
-    let complemented = match complemented {
-        Ok(complemented) => complemented,
-        Err(stop) => {
-            drop(rewritten);
-            meter.release(copies);
-            return Err(stop);
-        }
-    };
+    let complemented = options
+        .complements
+        .then(|| crate::complements::rewrite(ontology))
+        .flatten();
     let ontology = complemented.as_ref().unwrap_or(ontology);
     // `u ∘ u⁻ ⊑ R` for each role an axiom makes universal beyond its rewritten form.
     let universal: Vec<(Vec<ObjProp>, ObjProp, usize)> =
@@ -144,14 +120,7 @@ pub fn normalise_within(
                 .map(|&(role, index)| (hub.to_vec(), role, index))
                 .collect()
         });
-    let mentions = match Mentions::of(ontology, poll) {
-        Ok(mentions) => mentions,
-        Err(stop) => {
-            drop((complemented, rewritten));
-            meter.release(copies);
-            return Err(stop);
-        }
-    };
+    let mentions = Mentions::of(ontology, poll)?;
     let mut n = Normaliser::new(ontology, &universal, poll, mentions);
     n.expand_up_to = options.expand_at_most_up_to.min(Options::MAX_EXPANSION);
     n.exact_provenance = options.exact_provenance;
@@ -202,28 +171,18 @@ pub fn normalise_within(
     if n.stopped.is_none() {
         n.shared_sources();
     }
-    let normalised = match n.stopped {
-        Some(stop) => {
-            drop(n);
-            Err(stop)
-        }
+    match n.stopped {
+        Some(stop) => Err(stop),
         None => Ok(n.finish()),
-    };
-    // The rewrites' copies go, and their charge with them.
-    drop((complemented, rewritten));
-    meter.release(copies);
-    normalised
+    }
 }
 
 /// The universal object property through a hub (`universal.rs`), axiom for axiom: `None`
 /// where no axiom mentions it (each axiom a unit of `poll`'s, its expressions asked of one
-/// pass over them), else the rewrite, its copy charged to `meter` first and added to
-/// `copies`.
+/// pass over them), else the rewrite.
 fn rewrite_universal(
     ontology: &Ontology,
     poll: &mut Poll<'_>,
-    meter: &mut dyn Meter,
-    copies: &mut usize,
 ) -> Result<Option<crate::universal::Rewritten>, Stop> {
     let Some(top) = ontology.builtin.top_object else {
         return Ok(None);
@@ -240,18 +199,9 @@ fn rewrite_universal(
     if !used {
         return Ok(None);
     }
-    *copies += charge_copy(ontology, meter)?;
     let mut r = crate::universal::rewrite(ontology, top, &mentions, poll)?;
     r.ontology.builtin.top_object = None;
     Ok(Some(r))
-}
-
-/// A copy of `o` for a rewrite, charged to `meter` at what the copy holds: its bytes, or the
-/// refusal. One allocation the size of the ontology, which the watch alone may see too late.
-fn charge_copy(o: &Ontology, meter: &mut dyn Meter) -> Result<usize, Stop> {
-    let bytes = crate::bytes::ontology_bytes(o);
-    meter.charge(bytes).map_err(Stop::Memory)?;
-    Ok(bytes)
 }
 
 /// The most GCIs one GCI is distributed into over its conjunctions.
@@ -1461,12 +1411,13 @@ impl<'a, 's> Normaliser<'a, 's> {
             .iter()
             .try_fold(1usize, |acc, &(_, n)| acc.checked_mul(n))
             .unwrap_or(usize::MAX);
-        // One conjunction beside one other disjunct, `X ⊑ C₁ ⊓ … ⊓ Cₙ` (a fresh name's
-        // definition too), is split whatever n is: n GCIs of two disjuncts, nothing
-        // distributed, where a name for the conjunction would make a definition `Q ⊑ Q`.
-        // Any other split spends the axiom's descent ([`MAX_DESCENT`]): past it, the
-        // conjunction takes its name, one definition however many contexts reach it.
-        let alone = items.len() == 2 && conjuncts.len() == 1;
+        // A fresh name's definition of one conjunction, `Q ⊑ C₁ ⊓ … ⊓ Cₙ`, is split whatever
+        // n is: n GCIs of two disjuncts, nothing distributed, where a name for the
+        // conjunction would make a definition `Q ⊑ Q`. Any other split spends the axiom's
+        // descent ([`MAX_DESCENT`]): past it, the conjunction takes its name, one
+        // definition shared by every use (n inclusions `Aᵢ ⊑ W` of one wide `W` give n
+        // clauses and W's n, never n²).
+        let alone = items.len() == 2 && conjuncts.len() == 1 && matches!(gci.taker, Taker::Name(_));
         // Looked up only where a conjunction would split.
         let spent = |me: &Self| me.distributed.get(&gci.source).copied().unwrap_or(0);
         if let Some(&(e, n)) = conjuncts.first()
@@ -1829,9 +1780,18 @@ impl<'a, 's> Normaliser<'a, 's> {
             let mut sources = std::mem::take(&mut self.out.clauses[clause].sources);
             let mut seen: HashSet<Vec<usize>> = sources.iter().cloned().collect();
             'uses: for (name, with) in uses {
-                let axioms = taking
-                    .entry(name)
-                    .or_insert_with(|| taking_axioms(&self.takers, name));
+                let axioms = match taking.entry(name) {
+                    std::collections::hash_map::Entry::Occupied(found) => found.into_mut(),
+                    std::collections::hash_map::Entry::Vacant(slot) => {
+                        match taking_axioms(&self.takers, name, self.poll) {
+                            Ok(found) => slot.insert(found),
+                            Err(stop) => {
+                                self.stopped.get_or_insert(stop);
+                                break 'uses;
+                            }
+                        }
+                    }
+                };
                 for &axiom in axioms.iter() {
                     if !self.work(2 + with.len()) {
                         break 'uses;
@@ -2370,13 +2330,19 @@ fn irregular_role_nodes(edges: &HashMap<ObjProp, Vec<ObjProp>>) -> HashSet<ObjPr
 }
 
 /// The axioms that take the shared name `name`, directly or through the definitions of
-/// the names that take it (sorted).
-fn taking_axioms(takers: &HashMap<u32, Vec<Taker>>, name: u32) -> Vec<usize> {
+/// the names that take it (sorted), each taker a unit of `poll`'s: a name many axioms take
+/// has as many.
+fn taking_axioms(
+    takers: &HashMap<u32, Vec<Taker>>,
+    name: u32,
+    poll: &mut Poll<'_>,
+) -> Result<Vec<usize>, Stop> {
     let mut seen = HashSet::from([name]);
     let mut todo = vec![name];
     let mut out = Vec::new();
     while let Some(at) = todo.pop() {
         for &taker in takers.get(&at).into_iter().flatten() {
+            poll.tick(1)?;
             match taker {
                 Taker::Axiom(index) => out.push(index),
                 Taker::Name(other) => {
@@ -2387,9 +2353,8 @@ fn taking_axioms(takers: &HashMap<u32, Vec<Taker>>, name: u32) -> Vec<usize> {
             }
         }
     }
-    out.sort_unstable();
-    out.dedup();
-    out
+    poll.canonical(&mut out)?;
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -2416,5 +2381,26 @@ mod tests {
         assert_eq!(variables(&mut 0, 65_536).map(|v| v.len()), Some(65_536));
         assert_eq!(variables(&mut 0, 65_537), None);
         assert_eq!(variables(&mut 65_536, 1), None);
+    }
+
+    /// Spec (`taking_axioms`: each taker it follows a unit of the poll's): a chain of
+    /// 100,000 shared names, each taken by the next and the last by an axiom, is some 24
+    /// polls, and a stop at the 12th ends the walk inside the chain, with no poll after it.
+    #[test]
+    fn a_stop_inside_a_chain_of_shared_names_ends_their_walk_there() {
+        const NAMES: u32 = 100_000;
+        let mut takers: HashMap<u32, Vec<super::Taker>> = (0..NAMES)
+            .map(|name| (name, vec![super::Taker::Name(name + 1)]))
+            .collect();
+        takers.insert(NAMES, vec![super::Taker::Axiom(7)]);
+        let polls = std::cell::Cell::new(0);
+        let stop = || {
+            polls.set(polls.get() + 1);
+            polls.get() >= 12
+        };
+        let answer = crate::Poll::new(&stop)
+            .and_then(|mut poll| super::taking_axioms(&takers, 0, &mut poll));
+        assert_eq!(answer, Err(nrese_exec::Stop::Cancelled));
+        assert_eq!(polls.get(), 12, "no poll after the stop");
     }
 }

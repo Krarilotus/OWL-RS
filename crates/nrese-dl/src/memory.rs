@@ -54,8 +54,7 @@ impl Scratch {
     }
 }
 
-/// A builder's growth charged to the scratch: what `nrese_owl::normalise_within` and
-/// [`nrese_exec::Held`] charge to.
+/// A builder's growth charged to the scratch: what [`nrese_exec::Held`] charges to.
 impl nrese_exec::Meter for Scratch {
     fn charge(&mut self, bytes: usize) -> Result<(), BudgetExceeded> {
         Scratch::charge(self, || bytes)
@@ -84,16 +83,16 @@ pub fn taxonomy_bytes(taxonomy: &crate::classify::Taxonomy) -> usize {
         + taxonomy.incomplete.iter().map(text).sum::<usize>()
 }
 
-/// [`nrese_owl::normalise_within`] polled by `poll`, its rewrites' copies charged to
-/// `scratch`, then what its output holds ([`normalised_bytes`]) charged there too: refused,
-/// the clauses are freed and the request's envelope answers.
+/// [`nrese_owl::normalise_within`] polled by `poll`, then what its output holds
+/// ([`normalised_bytes`]) charged to `scratch`: refused, the clauses are freed and the
+/// request's envelope answers.
 pub fn normalised_charged(
     ontology: &nrese_owl::Ontology,
     options: nrese_owl::Options,
     poll: &mut nrese_owl::Poll<'_>,
     scratch: &mut Scratch,
 ) -> Result<Normalised, nrese_exec::Stop> {
-    let normalised = nrese_owl::normalise_within(ontology, options, poll, scratch)?;
+    let normalised = nrese_owl::normalise_within(ontology, options, poll)?;
     scratch
         .charge(|| normalised_bytes(&normalised))
         .map_err(nrese_exec::Stop::Memory)?;

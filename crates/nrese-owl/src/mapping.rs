@@ -181,7 +181,7 @@ impl Ontology {
 
     /// [`Self::named_individuals`] that `keep` holds of, each axiom, expression and kept
     /// individual a unit of `poll`'s, the sort polled within its chunks.
-    pub(crate) fn named_individuals_within(
+    pub fn named_individuals_within(
         &self,
         keep: &dyn Fn(Term) -> bool,
         poll: &mut Poll<'_>,

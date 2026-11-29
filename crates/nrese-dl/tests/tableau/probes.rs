@@ -361,3 +361,51 @@ fn initial_retention_preserves_shortcuts_unknowns_and_no_retention_paths() {
     let p = Prepared::new(&tbox, &normalise(&tbox), &[1, 2], &[]);
     assert!(p.consistency_with_base(&config, want(), true).1.is_none());
 }
+
+/// The compile of `b`'s ontology for probes over `classes`, its stop held from the `at`-th
+/// poll on: what it answered, and how many polls it made.
+fn prepared_stopped_at(
+    b: &Build,
+    classes: &[u64],
+    at: usize,
+) -> (Result<(), nrese_exec::Stop>, usize) {
+    let polls = std::cell::Cell::new(0);
+    let stop = || {
+        polls.set(polls.get() + 1);
+        polls.get() >= at
+    };
+    let normalised = normalise(&b.o);
+    let answer = nrese_owl::Poll::new(&stop)
+        .and_then(|mut poll| Prepared::new_within(&b.o, &normalised, classes, &[], &mut poll))
+        .map(drop);
+    (answer, polls.get())
+}
+
+/// Spec (`Prepared::new_within`: its program compiled a unit a clause, fact and individual,
+/// polled by the task's stop every `nrese_exec::POLL_UNITS`): 100,000 class assertions are
+/// some 200,000 units of the program's facts and individuals, and a stop at the 40th poll
+/// (about 160,000 units in) ends the compile there, with the stop and no poll after it.
+#[test]
+fn a_stop_inside_the_programs_facts_ends_the_compile_there() {
+    let mut b = Build::default();
+    let c = b.class(1);
+    for i in 0..100_000 {
+        b.assert(c, 1_000 + i);
+    }
+    let (answer, polls) = prepared_stopped_at(&b, &[], 40);
+    assert_eq!(answer, Err(nrese_exec::Stop::Cancelled));
+    assert_eq!(polls, 40, "no poll after the stop");
+}
+
+/// Spec (`Prepared::new_within`: each probe class a unit): 300,000 probe classes over a
+/// one-axiom ontology are some 300,000 units, and a stop at the 40th poll ends it inside them.
+#[test]
+fn a_stop_inside_the_probe_classes_ends_the_compile_there() {
+    let mut b = Build::default();
+    let c = b.class(1);
+    b.assert(c, 1_000);
+    let classes: Vec<u64> = (10_000..310_000).collect();
+    let (answer, polls) = prepared_stopped_at(&b, &classes, 40);
+    assert_eq!(answer, Err(nrese_exec::Stop::Cancelled));
+    assert_eq!(polls, 40, "no poll after the stop");
+}

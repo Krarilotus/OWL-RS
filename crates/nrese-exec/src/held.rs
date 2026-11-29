@@ -102,16 +102,6 @@ impl<T, M: Meter> Held<T, M> {
     pub fn grow_with<R>(&mut self, change: impl FnOnce(&mut T, &mut M) -> R) -> R {
         change(&mut self.value, &mut self.meter)
     }
-
-    /// Returns `bytes` the value no longer needs (a charge made ahead, trimmed to what was
-    /// built).
-    pub fn release(&mut self, bytes: usize) {
-        self.meter.release(bytes);
-    }
-
-    pub fn meter(&self) -> &M {
-        &self.meter
-    }
 }
 
 impl<T, M: Meter> Deref for Held<T, M> {

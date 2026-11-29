@@ -20,8 +20,6 @@
 
 use std::collections::{HashMap, HashSet};
 
-use nrese_exec::Stop;
-
 use crate::mapping::Ontology;
 use crate::model::{Axiom, ClassExpr, DataRange, ExprId, ObjProp, RangeId, Term};
 
@@ -96,10 +94,7 @@ struct Definition {
 }
 
 /// `ontology` with its complementary definitions rewritten; `None` where it has none.
-pub(crate) fn rewrite(
-    ontology: &Ontology,
-    charge: &mut dyn FnMut() -> Result<(), Stop>,
-) -> Result<Option<Ontology>, Stop> {
+pub(crate) fn rewrite(ontology: &Ontology) -> Option<Ontology> {
     let class = |e: ExprId| match ontology.classes.get(e.0) {
         ClassExpr::Class(a) => Some(*a),
         _ => None,
@@ -148,14 +143,14 @@ pub(crate) fn rewrite(
         .filter(|(a, b)| a.class != b.class)
         .collect();
     if pairs.is_empty() {
-        return Ok(None);
+        return None;
     }
     pairs.sort_by_key(|(a, _)| a.index);
     let mentions = mention_counts(ontology);
-    // Each class that goes, with the class whose complement it becomes: decided before
-    // anything is copied.
+    let mut o = ontology.clone();
+    let thing = ExprId(o.classes.intern(ClassExpr::Thing));
     let mut used: HashSet<Term> = HashSet::new();
-    let mut chosen: Vec<(Term, Term)> = Vec::new();
+    let mut replaced: HashMap<Term, ExprId> = HashMap::new();
     let mut left_out: HashSet<usize> = HashSet::new();
     for (a, b) in pairs {
         if used.contains(&a.class) || used.contains(&b.class) {
@@ -173,22 +168,18 @@ pub(crate) fn rewrite(
         };
         debug_assert!(gone.positive != kept.positive);
         used.extend([a.class, b.class]);
-        chosen.push((gone.class, kept.class));
+        let kept_class = ExprId(o.classes.intern(ClassExpr::Class(kept.class)));
+        replaced.insert(
+            gone.class,
+            ExprId(o.classes.intern(ClassExpr::Not(kept_class))),
+        );
         left_out.insert(gone.index);
         if free(ontology, kept.key, &mentions) {
             left_out.insert(kept.index);
         }
     }
-    if chosen.is_empty() {
-        return Ok(None);
-    }
-    charge()?;
-    let mut o = ontology.clone();
-    let thing = ExprId(o.classes.intern(ClassExpr::Thing));
-    let mut replaced: HashMap<Term, ExprId> = HashMap::new();
-    for (gone, kept) in chosen {
-        let kept = ExprId(o.classes.intern(ClassExpr::Class(kept)));
-        replaced.insert(gone, ExprId(o.classes.intern(ClassExpr::Not(kept))));
+    if replaced.is_empty() {
+        return None;
     }
     let mut memo: HashMap<ExprId, ExprId> = HashMap::new();
     for index in 0..o.axioms.len() {
@@ -199,7 +190,7 @@ pub(crate) fn rewrite(
             map_axiom(&axiom, &mut |e| substitute(&mut o, e, &replaced, &mut memo))
         };
     }
-    Ok(Some(o))
+    Some(o)
 }
 
 /// `e` with each class in `replaced` replaced by its expression. Rebuilt from its operands
@@ -417,7 +408,7 @@ mod tests {
         oiled(&mut o, 1, 2, 3, 4, 5);
         let x = e(&mut o, ClassExpr::Class(6));
         push(&mut o, Axiom::ObjectPropertyDomain(ObjProp::Named(3), x));
-        let r = rewrite(&o, &mut || Ok(())).unwrap().expect("a pair");
+        let r = rewrite(&o).expect("a pair");
         assert!(matches!(&r.axioms[0], Axiom::EquivalentClasses(_)));
         assert!(left_out(&r, 1) && negates(&r, 2, 1), "{:?}", r.axioms);
         assert_eq!(on_every_node(&o), 0);
@@ -440,7 +431,7 @@ mod tests {
             let xc = e(&mut o, ClassExpr::Class(x));
             push(&mut o, Axiom::EquivalentClasses(vec![xc, y]));
         }
-        let r = rewrite(&o, &mut || Ok(())).unwrap().expect("two pairs");
+        let r = rewrite(&o).expect("two pairs");
         assert!(left_out(&r, 1) && left_out(&r, 3), "{:?}", r.axioms);
         assert!(matches!(&r.axioms[0], Axiom::EquivalentClasses(_)));
         assert!(matches!(&r.axioms[2], Axiom::EquivalentClasses(_)));
@@ -460,7 +451,6 @@ mod tests {
             let xc = e(&mut o, ClassExpr::Class(x));
             push(&mut o, Axiom::EquivalentClasses(vec![xc, y]));
         }
-        let r = rewrite(&o, &mut || Ok(())).unwrap();
-        assert!(r.is_none(), "{:?}", r.map(|r| r.axioms));
+        assert!(rewrite(&o).is_none(), "{:?}", rewrite(&o).map(|r| r.axioms));
     }
 }
