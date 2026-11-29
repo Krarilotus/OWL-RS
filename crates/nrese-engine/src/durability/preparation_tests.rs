@@ -273,6 +273,8 @@ fn prepared_process_crash_recovers_old_or_complete_version() {
         ("file-sync", Some(CheckpointCut::BeforeFileSync)),
         ("rename", Some(CheckpointCut::BeforeRename)),
         ("dir-sync", None),
+        #[cfg(unix)]
+        ("dir-sync-lost", None),
         ("install", None),
         ("note", Some(CheckpointCut::BeforeNote)),
         ("drop-log", None),
@@ -300,6 +302,10 @@ fn prepared_process_crash_recovers_old_or_complete_version() {
                 .env(CHILD_ROUTE, route_index.to_string())
                 .env(CHILD_CUT, cut_index.to_string())
                 .output().unwrap();
+            if cut == "dir-sync-lost" {
+                // Model power loss of the newly placed name before its directory sync.
+                std::fs::remove_file(dir.path().join(format!("checkpoint-{:020}.nck", 4))).unwrap();
+            }
             let engine = Engine::open(dir.path(), route.config()).unwrap();
             let (revision, expected) = match cut {
                 "dir-sync" | "install" | "note" => (4, route.statements()),
@@ -340,7 +346,7 @@ fn crash(route: Route, root: &Path, cut: &str, point: Option<CheckpointCut>) -> 
         assert_eq!(commit(&engine, 20).unwrap().revision, 4);
         std::process::exit(CRASHED);
     }
-    if cut == "dir-sync" {
+    if matches!(cut, "dir-sync" | "dir-sync-lost") {
         let root = root.to_path_buf();
         fault::ON_DIR_SYNC.set(Some(Box::new(move |_| {
             if super::checkpoint::placed(&root, 4).unwrap() {
@@ -365,9 +371,10 @@ fn crash(route: Route, root: &Path, cut: &str, point: Option<CheckpointCut>) -> 
         }
         Ok(())
     })));
-    route
-        .prepare(&engine, inference(&engine, 9876))
-        .adopt()
-        .unwrap();
+    let mut prepared = route.prepare(&engine, inference(&engine, 9876));
+    if cut == "note" {
+        prepared.note_publication(Box::new(|_| std::process::exit(CRASHED + 1)));
+    }
+    prepared.adopt().unwrap();
     panic!("the process cut was not reached: {route:?} {cut}");
 }
