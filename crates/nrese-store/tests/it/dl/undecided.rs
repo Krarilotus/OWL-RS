@@ -5,15 +5,16 @@
 //! route's proof where its statements keep the kinds the route was decided on, else read.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use nrese_rdf::Triple;
 use nrese_rdf_io::{RdfFormat, RdfParser};
 use nrese_reasoner::{ReasonerConfig, ReasonerService, ReasoningMode, RuleProgram};
 use nrese_sparql::GraphAccess;
 use nrese_store::{
-    ConsistencyStatus, DlAnswers, MutationCommand, MutationError, MutationPipeline, MutationTicket,
-    ReadScope, RejectKind, Requester, SparqlUpdateRequest, StoreConfig, StoreError, StoreService,
-    WhyUndecided, WriteScope,
+    ConsistencyStatus, DlAnswers, DlConfig, MutationCommand, MutationError, MutationPipeline,
+    MutationTicket, ReadScope, RejectKind, Requester, SparqlUpdateRequest, StoreConfig, StoreError,
+    StoreService, WhyUndecided, WriteScope,
 };
 
 use super::{PREFIXES, insert, update};
@@ -98,7 +99,10 @@ fn an_undecided_store_leaves_quarantine_at_the_commit_that_repairs_it() {
 #[test]
 fn a_detection_refused_at_its_budget_leaves_the_clash_undecided() {
     let config = StoreConfig {
-        total_query_memory_bytes: 1,
+        dl: DlConfig {
+            timeout: Some(Duration::from_nanos(1)),
+            ..DlConfig::default()
+        },
         ..StoreConfig::in_memory()
     };
     let dl = store(config, ReasoningMode::Owl2Dl);
@@ -410,7 +414,7 @@ const ROUTED: &str = ":A a owl:Class ; owl:disjointWith :B . :B a owl:Class .";
 /// The statements the grown store holds beside [`ROUTED`], committed `BATCH` at a time, and the
 /// memory its requests share.
 /// - A full read of the ontology holds one 32-byte `nrese_owl::Statement` (four term ids) per
-///   asserted statement, so reading `GROWN` needs at least ten times `SHARED`: it is refused.
+///   asserted statement, which would cost ten times `SHARED`. The folded read streams it.
 /// - A commit holds one encoded quad of 32 bytes at least per statement it writes in its
 ///   pending changes (`update_memory_tests`): a batch takes at most a tenth of `SHARED`. The
 ///   first commit reads [`ROUTED`]'s three statements, a few hundred bytes. The commits fit.
@@ -486,11 +490,10 @@ const REFUSED: &str = "INSERT DATA { :x a :A , :B }";
 /// - Input: [`grown`], whose read [`SHARED`] refuses; then [`REFUSED`], whose statements keep
 ///   the kinds; and, as the control, the clash with a class declared (`:N a owl:Class`), which
 ///   doesn't keep them.
-/// - Expected: the clash is inconsistent, with the detail a full read gives
-///   ([`read_in_full`] of [`ROUTED`]: no kinds kept, the read completes). The control is read,
-///   and its read refused: undecided, unchecked. The store is on the rules' route.
+/// - Expected: both clashes are inconsistent. The first keeps the kinds, the second needs
+///   a read of the asserted union. The folded read can decide it within the configured budget.
 #[test]
-fn a_kind_keeping_refusal_on_the_rules_route_is_decided_past_the_reads_budget() {
+fn a_refusal_with_or_without_kept_kinds_is_decided_on_a_large_asserted_union() {
     let dl = grown();
     let (kind, detail) = refused(&dl, &Requester::all(), REFUSED);
     let control = refused(
@@ -501,12 +504,7 @@ fn a_kind_keeping_refusal_on_the_rules_route_is_decided_past_the_reads_budget() 
     assert_eq!(dl.store().dl_bounds().last, "rules", "the store's route");
     assert_eq!(
         control.0,
-        RejectKind::Undecided(nrese_store::UndecidedCause::ReadsDifferently),
-        "the control: {}",
-        control.1
-    );
-    assert!(
-        control.1.contains("did not finish within its budget"),
+        RejectKind::Inconsistent,
         "the control: {}",
         control.1
     );
@@ -601,7 +599,16 @@ fn a_refusal_that_puns_a_name_stays_undecided() {
 /// - Expected: the refusal reads, and its read is refused: undecided, unchecked.
 #[test]
 fn a_refusal_with_no_kinds_kept_reads_as_before() {
-    let dl = tight();
+    let dl = store(
+        StoreConfig {
+            dl: DlConfig {
+                timeout: Some(Duration::from_nanos(1)),
+                ..DlConfig::default()
+            },
+            ..StoreConfig::in_memory()
+        },
+        ReasoningMode::Owl2Dl,
+    );
     let data = format!("{ROUTED} {}", members(0..GROWN));
     assert_eq!(loaded(&dl, &data), ConsistencyStatus::Consistent);
     let (kind, detail) = refused(&dl, &Requester::all(), REFUSED);
