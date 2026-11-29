@@ -984,6 +984,47 @@ mod tests {
         }
     }
 
+    /// Spec (the sets are built over the stored statements; a view whose default graph is
+    /// read expanded builds none): preparing the sets of such a view counts no copies. One
+    /// class of 300 identities, `c0 sameAs ci` with its diagonal `c0 sameAs c0`, and one
+    /// statement in a named graph (each copy then asked whether it is shown, a probe each):
+    /// the preparation searches fewer runs than the class has identities. An expanded size
+    /// makes each of the diagonal's 90,000 pairs a copy and probes it.
+    #[test]
+    fn preparing_the_sets_of_a_view_read_expanded_counts_no_copies() {
+        use crate::witness::{self, Site};
+        let n = 300;
+        let engine = Engine::new(EngineConfig {
+            background_maintenance: false,
+            ..EngineConfig::default()
+        })
+        .unwrap();
+        let node = |name: &str| NamedNode::new_unchecked(format!("http://example.com/{name}"));
+        let same_as = NamedNode::new_unchecked("http://www.w3.org/2002/07/owl#sameAs");
+        let mut tx = engine.transaction();
+        for i in 0..n {
+            let edge = Quad::new(
+                node("c0"),
+                same_as.clone(),
+                node(&format!("c{i}")),
+                GraphName::DefaultGraph,
+            );
+            tx.insert(edge.as_ref());
+        }
+        let named = Quad::new(node("p"), node("p"), node("o"), node("g"));
+        tx.insert(named.as_ref());
+        let id = tx.intern(same_as.as_ref().into());
+        tx.commit().unwrap();
+        engine.transaction().install(Some(id), None);
+        let before = witness::get(Site::RunProbes);
+        engine.prepare_statistics();
+        let probes = witness::get(Site::RunProbes) - before;
+        assert!(
+            probes < n,
+            "{probes} run searches preparing the sets of a view read expanded"
+        );
+    }
+
     /// A read that expands equality classes has no heavy groups (its groups aren't the
     /// index's), also where a read of the same version as stored walked and kept them: a
     /// kept list answered both, and an empty one turned an expanding count's budget

@@ -2085,4 +2085,98 @@ mod tests {
         }
         assert!(wrong.is_empty(), "{wrong:#?}");
     }
+
+    /// One class of `n` identities in the default graph, `c0 owl:sameAs ci` with its
+    /// diagonal `c0 owl:sameAs c0`, `c0 owl:inverseOf c0` where `inverse`, and one statement
+    /// in a named graph (the quad layout, where an expanded read asks each copy whether it
+    /// is shown), with equality installed: the engine and `owl:sameAs`.
+    fn one_class(n: usize, inverse: bool) -> (Engine, u64) {
+        let engine = Engine::new(EngineConfig {
+            background_maintenance: false,
+            ..EngineConfig::default()
+        })
+        .unwrap();
+        let mut tx = engine.transaction();
+        let mut iri = |s: &str| tx.intern(NamedNodeRef::new_unchecked(s).into()).raw();
+        let same_as = iri("http://www.w3.org/2002/07/owl#sameAs");
+        let inverse_of = iri("http://www.w3.org/2002/07/owl#inverseOf");
+        let [p, o, g] = ["p", "o", "g"].map(|t| iri(&format!("http://example.com/{t}")));
+        let class: Vec<u64> = (0..n)
+            .map(|i| iri(&format!("http://example.com/c{i}")))
+            .collect();
+        for &c in &class {
+            tx.insert_encoded(encode([class[0], same_as, c]).in_default_graph());
+        }
+        if inverse {
+            tx.insert_encoded(encode([class[0], inverse_of, class[0]]).in_default_graph());
+        }
+        tx.insert_encoded(EncodedQuad::new(
+            TermId::from_raw(p),
+            TermId::from_raw(p),
+            TermId::from_raw(o),
+            TermId::from_raw(g),
+        ));
+        tx.commit().unwrap();
+        engine
+            .transaction()
+            .install(Some(TermId::from_raw(same_as)), None);
+        (engine, same_as)
+    }
+
+    /// The stop's asks a read over a class of `n` may take: 48 `n` + 4 `POLL_UNITS` units
+    /// of work, its stop asked once a `POLL_UNITS`. The class's first build (its scan,
+    /// unions, finish and counted sort) counts some 34 units an identity, the read itself a
+    /// few more.
+    fn class_sized(n: usize) -> u64 {
+        let units = 48 * n as u64 + 4 * u64::from(nrese_exec::POLL_UNITS);
+        units / u64::from(nrese_exec::POLL_UNITS) + 2
+    }
+
+    /// Spec (`Base::estimate`, an upper bound for planning; the unrelated delete under a
+    /// wide class): an engine base's estimate of `[?, owl:sameAs, ?]` over one class works
+    /// in the class's size, not in its pairs. Over [`one_class`] at 100, 1,000 and 5,000
+    /// identities it answers more than zero within [`class_sized`] asks of its stop, which
+    /// fires past them. An exact count makes each of the diagonal's N² pairs a copy and
+    /// asks whether it is shown.
+    #[test]
+    fn an_engine_base_estimate_over_one_class_works_in_its_size_not_its_pairs() {
+        for n in [100, 1_000, 5_000] {
+            let (engine, same_as) = one_class(n, false);
+            let tx = engine.transaction();
+            let base = EngineBase::new(&tx, &[]);
+            let (asks, allowed) = (std::sync::atomic::AtomicU64::new(0), class_sized(n));
+            let stop = || asks.fetch_add(1, Ordering::Relaxed) >= allowed;
+            let poll = Poller::new(&stop).expect("not stopped yet");
+            let estimate = base.estimate([None, Some(same_as), None], &poll);
+            assert!(
+                matches!(estimate, Ok(e) if e > 0),
+                "{n} identities: {estimate:?} after {} asks of the stop (at most {allowed})",
+                asks.load(Ordering::Relaxed)
+            );
+        }
+    }
+
+    /// Spec (a change runs its delta unless the base holds an inverse property expression,
+    /// whose facts no store holds): the question is a probe for a shown `owl:inverseOf`
+    /// statement with a blank endpoint, in the size of the classes it touches. Over
+    /// [`one_class`] with `c0 owl:inverseOf c0` at 1,000 and 5,000 identities (an all-IRI
+    /// class: no copy has a blank endpoint) it answers no within [`class_sized`] asks of its
+    /// stop. Scanning every copy makes N² of them.
+    #[test]
+    fn whether_a_base_holds_an_inverse_expression_is_asked_in_the_class_size() {
+        for n in [1_000, 5_000] {
+            let (engine, _) = one_class(n, true);
+            let tx = engine.transaction();
+            let (asks, allowed) = (std::sync::atomic::AtomicU64::new(0), class_sized(n));
+            let stop = || asks.fetch_add(1, Ordering::Relaxed) >= allowed;
+            let poll = Poller::new(&stop).expect("not stopped yet");
+            let found = has_inverse_expression(tx.base(), &poll);
+            assert_eq!(
+                found,
+                Ok(false),
+                "{n} identities: after {} asks of the stop (at most {allowed})",
+                asks.load(Ordering::Relaxed)
+            );
+        }
+    }
 }
