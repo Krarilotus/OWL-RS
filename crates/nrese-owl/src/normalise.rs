@@ -38,6 +38,7 @@ use crate::model::{
     Axiom, Characteristic, ClassExpr, DataRange, ExprId, Interner, ObjProp, RangeId, Term,
 };
 use crate::poll::Poll;
+use crate::properties::{BOTTOM_DATA, BOTTOM_OBJECT, Mentions, TOP_DATA, TOP_OBJECT};
 use crate::unsupported::Unsupported;
 
 /// How the normalisation encodes what has more than one encoding.
@@ -106,36 +107,33 @@ pub fn normalise_within(
     poll: &mut Poll<'_>,
     meter: &mut dyn Meter,
 ) -> Result<Normalised, Stop> {
-    // Each rewrite's copy, charged before it is made and held until the normalisation ends.
+    // Each rewrite's copy, charged before it is made and held until the normalisation ends;
+    // on a stop the copy goes first, then its charge.
     let mut copies = 0;
-    // The universal object property through a hub (`universal.rs`), axiom for axiom.
-    let users = ontology.builtin.top_object.map_or(0, |top| {
-        let uses = |a: &Axiom| crate::properties::mentions(ontology, a, &|t| t == top);
-        ontology.axioms.iter().filter(|a| uses(a)).count()
-    });
-    let rewritten = match ontology.builtin.top_object {
-        Some(top) if users > 0 => {
-            copies += charge_copy(ontology, meter)?;
-            let mut r = crate::universal::rewrite(ontology, top);
-            r.ontology.builtin.top_object = None;
-            Some(r)
+    let rewritten = match rewrite_universal(ontology, poll, meter, &mut copies) {
+        Ok(rewritten) => rewritten,
+        Err(stop) => {
+            meter.release(copies);
+            return Err(stop);
         }
-        _ => None,
     };
     let ontology = rewritten.as_ref().map_or(ontology, |r| &r.ontology);
-    if options.complements {
-        match charge_copy(ontology, meter) {
-            Ok(bytes) => copies += bytes,
-            Err(stop) => {
-                meter.release(copies);
-                return Err(stop);
-            }
+    // The complements' copy, charged only where the rewrite makes one.
+    let complemented = match options.complements {
+        true => {
+            let mut charge = || charge_copy(ontology, meter).map(|bytes| copies += bytes);
+            crate::complements::rewrite(ontology, &mut charge)
         }
-    }
-    let complemented = options
-        .complements
-        .then(|| crate::complements::rewrite(ontology))
-        .flatten();
+        false => Ok(None),
+    };
+    let complemented = match complemented {
+        Ok(complemented) => complemented,
+        Err(stop) => {
+            drop(rewritten);
+            meter.release(copies);
+            return Err(stop);
+        }
+    };
     let ontology = complemented.as_ref().unwrap_or(ontology);
     // `u ∘ u⁻ ⊑ R` for each role an axiom makes universal beyond its rewritten form.
     let universal: Vec<(Vec<ObjProp>, ObjProp, usize)> =
@@ -146,7 +144,15 @@ pub fn normalise_within(
                 .map(|&(role, index)| (hub.to_vec(), role, index))
                 .collect()
         });
-    let mut n = Normaliser::new(ontology, &universal, poll);
+    let mentions = match Mentions::of(ontology, poll) {
+        Ok(mentions) => mentions,
+        Err(stop) => {
+            drop((complemented, rewritten));
+            meter.release(copies);
+            return Err(stop);
+        }
+    };
+    let mut n = Normaliser::new(ontology, &universal, poll, mentions);
     n.expand_up_to = options.expand_at_most_up_to.min(Options::MAX_EXPANSION);
     n.exact_provenance = options.exact_provenance;
     n.max_clause_variables = options.max_clause_variables;
@@ -209,6 +215,37 @@ pub fn normalise_within(
     normalised
 }
 
+/// The universal object property through a hub (`universal.rs`), axiom for axiom: `None`
+/// where no axiom mentions it (each axiom a unit of `poll`'s, its expressions asked of one
+/// pass over them), else the rewrite, its copy charged to `meter` first and added to
+/// `copies`.
+fn rewrite_universal(
+    ontology: &Ontology,
+    poll: &mut Poll<'_>,
+    meter: &mut dyn Meter,
+    copies: &mut usize,
+) -> Result<Option<crate::universal::Rewritten>, Stop> {
+    let Some(top) = ontology.builtin.top_object else {
+        return Ok(None);
+    };
+    let mentions = Mentions::of(ontology, poll)?;
+    let mut used = false;
+    for axiom in &ontology.axioms {
+        poll.tick(1)?;
+        if mentions.in_axiom(axiom, TOP_OBJECT) {
+            used = true;
+            break;
+        }
+    }
+    if !used {
+        return Ok(None);
+    }
+    *copies += charge_copy(ontology, meter)?;
+    let mut r = crate::universal::rewrite(ontology, top, &mentions, poll)?;
+    r.ontology.builtin.top_object = None;
+    Ok(Some(r))
+}
+
 /// A copy of `o` for a rewrite, charged to `meter` at what the copy holds: its bytes, or the
 /// refusal. One allocation the size of the ontology, which the watch alone may see too late.
 fn charge_copy(o: &Ontology, meter: &mut dyn Meter) -> Result<usize, Stop> {
@@ -219,6 +256,12 @@ fn charge_copy(o: &Ontology, meter: &mut dyn Meter) -> Result<usize, Stop> {
 
 /// The most GCIs one GCI is distributed into over its conjunctions.
 const MAX_DISTRIBUTED: usize = 16;
+
+/// The most GCIs one axiom's conjunctions are split into, over every GCI split from it in
+/// turn: a GCI distributed into [`MAX_DISTRIBUTED`] at most splits into fewer than twice
+/// as many on its way; past them, a conjunction takes a fresh name, whose definition is
+/// split on its own.
+const MAX_DESCENT: usize = 2 * MAX_DISTRIBUTED;
 
 /// `count` clause variables numbered from `*next` on; `next` moves past them. `None` where
 /// a `u16` doesn't number them all: two would be one.
@@ -279,12 +322,13 @@ enum Step {
 
 /// What an expression of [`Normaliser::normal_form`] builds once its operand's form is known.
 enum Waiting {
-    /// An intersection (`or`: a union) of the forms of operands, all negated or none; `rest`
-    /// still to normalise.
+    /// An intersection (`or`: a union) of the forms of the operands of `of`, all negated or
+    /// none; those from `next` on still to normalise, each read in place.
     Set {
         negated: bool,
         or: bool,
-        rest: std::vec::IntoIter<ExprId>,
+        of: ExprId,
+        next: usize,
         done: Vec<ExprId>,
     },
     Wrap(fn(ObjProp, ExprId) -> ClassExpr, ObjProp),
@@ -326,6 +370,10 @@ struct Normaliser<'a, 's> {
     /// The GCIs split from a conjunction so far, with their provenance: an equal split
     /// (the same body, disjuncts, axiom and taker) gives the same clause, and is queued once.
     split: HashSet<SplitKey>,
+    /// The GCIs split from each axiom's conjunctions so far, across its whole descent: at
+    /// most [`MAX_DESCENT`], so splitting stops however often a flattening exposes a
+    /// shared conjunction again.
+    distributed: HashMap<usize, usize>,
     classes: Interner<ClassExpr>,
     ranges: Interner<DataRange>,
     out: Normalised,
@@ -367,22 +415,28 @@ struct Normaliser<'a, 's> {
     /// what else the clause needs besides the definition's axiom (a transition's role
     /// inclusions). `finish` gives it a source set per axiom that takes the name.
     defined: Vec<(usize, u32, Vec<usize>)>,
+    /// Which built-in properties each of the ontology's expressions mentions.
+    mentions: Mentions,
 }
 
 impl<'a, 's> Normaliser<'a, 's> {
-    /// `extra`: role inclusions beside the ontology's, each with its axiom.
+    /// `extra`: role inclusions beside the ontology's, each with its axiom; `mentions`: the
+    /// ontology's.
     fn new(
         ontology: &'a Ontology,
         extra: &[(Vec<ObjProp>, ObjProp, usize)],
         poll: &'a mut Poll<'s>,
+        mentions: Mentions,
     ) -> Self {
         let mut n = Self {
             ontology,
+            mentions,
             poll,
             stopped: None,
             forms: Vec::new(),
             flattened: HashSet::default(),
             split: HashSet::new(),
+            distributed: HashMap::new(),
             classes: ontology.classes.clone(),
             ranges: ontology.ranges.clone(),
             out: Normalised::default(),
@@ -457,9 +511,34 @@ impl<'a, 's> Normaliser<'a, 's> {
         ExprId(self.classes.intern(expr))
     }
 
-    /// `id`'s expression, cloned (the walks count its elements: [`Self::work`]).
-    fn get(&self, id: ExprId) -> ClassExpr {
-        self.classes.get(id.0).clone()
+    /// `id`'s expression, read in place: a wide one is never copied to be looked at.
+    fn get(&self, id: ExprId) -> &ClassExpr {
+        self.classes.get(id.0)
+    }
+
+    /// The operands of `id`'s intersection or union (none for any other expression).
+    fn operands(&self, id: ExprId) -> &[ExprId] {
+        match self.get(id) {
+            ClassExpr::And(xs) | ClassExpr::Or(xs) => xs,
+            _ => &[],
+        }
+    }
+
+    /// Keeps the stop of bulk work done on the task's poll: false once stopped.
+    fn keep(&mut self, done: Result<(), Stop>) -> bool {
+        if let Err(stop) = done {
+            self.stopped.get_or_insert(stop);
+        }
+        self.stopped.is_none()
+    }
+
+    /// `items` sorted and deduplicated ([`Poll::canonical`]): false once stopped.
+    fn canonical<T: Ord + Copy>(&mut self, items: &mut Vec<T>) -> bool {
+        if self.stopped.is_some() {
+            return false;
+        }
+        let done = self.poll.canonical(items);
+        self.keep(done)
     }
 
     fn range_not(&mut self, r: RangeId) -> RangeId {
@@ -546,17 +625,24 @@ impl<'a, 's> Normaliser<'a, 's> {
 
     /// One expression of [`Self::normal_form`]: its form, or the operand to normalise first.
     fn nnf_step(&mut self, id: ExprId, negated: bool) -> Option<Step> {
-        let expr = self.get(id);
-        if !self.work(expr.units()) {
+        if !self.work(1) {
             return None;
         }
-        if negated {
-            return self.nnf_not_step(id, expr);
+        // An intersection or a union is read in place, an operand a step: its operands are
+        // never copied whole. `¬(A ⊓ B)` is `¬A ⊔ ¬B`.
+        let set = match self.get(id) {
+            ClassExpr::And(xs) => Some((false, xs.first().copied())),
+            ClassExpr::Or(xs) => Some((true, xs.first().copied())),
+            _ => None,
+        };
+        if let Some((or, first)) = set {
+            return Some(self.nnf_set(id, first, negated, or != negated));
         }
-        let out = match expr {
+        if negated {
+            return self.nnf_not_step(id);
+        }
+        let out = match *self.get(id) {
             ClassExpr::Not(x) => return Some(Step::Then(x, true)),
-            ClassExpr::And(xs) => return Some(self.nnf_set(xs, false, false)),
-            ClassExpr::Or(xs) => return Some(self.nnf_set(xs, false, true)),
             ClassExpr::Some(r, x) => return Some(Step::wrap(x, false, ClassExpr::Some, r)),
             ClassExpr::All(r, x) => return Some(Step::wrap(x, false, ClassExpr::All, r)),
             ClassExpr::Min(n, r, x) => return Some(Step::count(x, false, ClassExpr::Min, n, r)),
@@ -577,37 +663,46 @@ impl<'a, 's> Normaliser<'a, 's> {
                 let r = self.range(DataRange::OneOf(vec![v]));
                 ClassExpr::DataSome(d, r)
             }
-            other => other,
+            // In negation normal form already: its own form.
+            _ => return Some(Step::Done(id)),
         };
         Some(Step::Done(self.e(out)))
     }
 
-    /// [`Self::nnf_step`] of `¬id`, `expr` being `id`'s expression.
-    fn nnf_not_step(&mut self, id: ExprId, expr: ClassExpr) -> Option<Step> {
-        let out = match expr {
+    /// [`Self::nnf_step`] of `¬id`, `id` no intersection or union.
+    fn nnf_not_step(&mut self, id: ExprId) -> Option<Step> {
+        let out = match *self.get(id) {
             ClassExpr::Class(a) if self.unfolded.by_class.contains_key(&a) => {
                 return Some(Step::Then(self.unfolded.by_class[&a], true));
             }
             ClassExpr::Class(_) | ClassExpr::HasSelf(_) => ClassExpr::Not(id),
-            ClassExpr::OneOf(xs) => {
-                // ¬{a, b} = ¬{a} ⊓ ¬{b}: each a literal of its own.
-                let parts: Vec<ExprId> = xs
-                    .iter()
-                    .map(|&a| {
-                        let one = self.e(ClassExpr::OneOf(vec![a]));
-                        self.e(ClassExpr::Not(one))
-                    })
-                    .collect();
+            ClassExpr::OneOf(ref xs) => {
+                // ¬{a, b} = ¬{a} ⊓ ¬{b}: each a literal of its own, its members read in place.
+                let n = xs.len();
+                let mut parts = Vec::with_capacity(n);
+                for at in 0..n {
+                    let ClassExpr::OneOf(xs) = self.get(id) else {
+                        unreachable!("an enumeration")
+                    };
+                    let a = xs[at];
+                    let one = self.e(ClassExpr::OneOf(vec![a]));
+                    parts.push(self.e(ClassExpr::Not(one)));
+                    if self.stopped.is_some() {
+                        return None;
+                    }
+                }
                 if parts.len() == 1 {
                     return Some(Step::Done(parts[0]));
                 }
-                ClassExpr::And(crate::model::canonical(parts))
+                if !self.canonical(&mut parts) {
+                    return None;
+                }
+                ClassExpr::And(parts)
             }
             ClassExpr::Thing => ClassExpr::Nothing,
             ClassExpr::Nothing => ClassExpr::Thing,
             ClassExpr::Not(x) => return Some(Step::Then(x, false)),
-            ClassExpr::And(xs) => return Some(self.nnf_set(xs, true, true)),
-            ClassExpr::Or(xs) => return Some(self.nnf_set(xs, true, false)),
+            ClassExpr::And(_) | ClassExpr::Or(_) => unreachable!("read in place"),
             ClassExpr::Some(r, x) => return Some(Step::wrap(x, true, ClassExpr::All, r)),
             ClassExpr::All(r, x) => return Some(Step::wrap(x, true, ClassExpr::Some, r)),
             ClassExpr::Min(0, _, _) => ClassExpr::Nothing,
@@ -648,23 +743,22 @@ impl<'a, 's> Normaliser<'a, 's> {
         Some(Step::Done(self.e(out)))
     }
 
-    /// The intersection (`or`: the union) of the forms of `xs`, each negated or none: its
-    /// first operand to normalise, or the empty one.
-    fn nnf_set(&mut self, xs: Vec<ExprId>, negated: bool, or: bool) -> Step {
-        let mut rest = xs.into_iter();
-        let Some(first) = rest.next() else {
+    /// The intersection (`or`: the union) of the forms of the operands of `of`, `first` the
+    /// first, each negated or none: its first operand to normalise, or the empty one.
+    fn nnf_set(&mut self, of: ExprId, first: Option<ExprId>, negated: bool, or: bool) -> Step {
+        let Some(first) = first else {
             return Step::Done(self.e(if or {
                 ClassExpr::Or(Vec::new())
             } else {
                 ClassExpr::And(Vec::new())
             }));
         };
-        let done = Vec::with_capacity(rest.len() + 1);
         let then = Waiting::Set {
             negated,
             or,
-            rest,
-            done,
+            of,
+            next: 1,
+            done: Vec::new(),
         };
         Step::Operand(first, negated, then)
     }
@@ -675,21 +769,24 @@ impl<'a, 's> Normaliser<'a, 's> {
             Waiting::Set {
                 negated,
                 or,
-                mut rest,
+                of,
+                next,
                 mut done,
             } => {
                 done.push(x);
-                if let Some(next) = rest.next() {
+                if let Some(&operand) = self.operands(of).get(next) {
                     let then = Waiting::Set {
                         negated,
                         or,
-                        rest,
+                        of,
+                        next: next + 1,
                         done,
                     };
-                    return Some(Step::Operand(next, negated, then));
+                    return Some(Step::Operand(operand, negated, then));
                 }
-                self.work(done.len());
-                let done = crate::model::canonical(done);
+                if !self.canonical(&mut done) {
+                    return None;
+                }
                 if or {
                     ClassExpr::Or(done)
                 } else {
@@ -746,7 +843,7 @@ impl<'a, 's> Normaliser<'a, 's> {
         // Only the shape is read here: `sub` itself goes in negated, below. Each such
         // existential in turn, in a loop (their nesting depth is no call depth).
         while let Some(nnf_sub) = self.nnf(sub)
-            && let ClassExpr::Some(r, d) = self.get(nnf_sub)
+            && let ClassExpr::Some(r, d) = *self.get(nnf_sub)
             && self.non_simple.contains(&r.named())
         {
             sup = self.e(ClassExpr::All(r.inverse(), sup));
@@ -820,28 +917,28 @@ impl<'a, 's> Normaliser<'a, 's> {
     /// Whether `axiom` mentions the universal data property (the object one is encoded
     /// before: `universal.rs`).
     fn uses_top(&self, axiom: &Axiom) -> bool {
-        let Some(top) = self.ontology.builtin.top_data else {
-            return false;
-        };
-        crate::properties::mentions(self.ontology, axiom, &|t| t == top)
+        self.mentions.in_axiom(axiom, TOP_DATA)
     }
 
     /// The bottom properties relate nothing: `⊤ ⊑ ∀R.⊥` for the object property (a GCI,
     /// so that a chain reaching it passes R's automaton), `R(x, v) → ⊥` for the data
-    /// property; from each axiom that mentions them.
+    /// property; from each axiom that mentions them, a unit each.
     fn bottom_properties(&mut self) {
         let builtin = self.ontology.builtin;
         let ontology = self.ontology;
         for (index, axiom) in ontology.axioms.iter().enumerate() {
+            if !self.work(1) {
+                return;
+            }
             if let Some(bottom) = builtin.bottom_object
-                && crate::properties::mentions(ontology, axiom, &|t| t == bottom)
+                && self.mentions.in_axiom(axiom, BOTTOM_OBJECT)
             {
                 let nothing = self.e(ClassExpr::Nothing);
                 let none = self.e(ClassExpr::All(ObjProp::Named(bottom), nothing));
                 self.gci(Vec::new(), vec![Item::Expr(none)], index);
             }
             if let Some(bottom) = builtin.bottom_data
-                && crate::properties::mentions(ontology, axiom, &|t| t == bottom)
+                && self.mentions.in_axiom(axiom, BOTTOM_DATA)
             {
                 self.add(
                     vec![BodyAtom::Data(bottom, Var::X, Var::V(0))],
@@ -1078,7 +1175,7 @@ impl<'a, 's> Normaliser<'a, 's> {
                 let Some(c) = self.nnf(*c) else {
                     return self.uncounted(index);
                 };
-                let concept = match self.get(c) {
+                let concept = match *self.get(c) {
                     ClassExpr::Class(name) => Concept::Named(name),
                     ClassExpr::Thing => return,
                     _ => Concept::Fresh(self.fresh_positive(c, index)),
@@ -1145,7 +1242,7 @@ impl<'a, 's> Normaliser<'a, 's> {
         let Some(c) = self.nnf(class) else {
             return self.uncounted(index);
         };
-        let concept = match self.get(c) {
+        let concept = match *self.get(c) {
             ClassExpr::Thing => None,
             ClassExpr::Class(a) => Some(Concept::Named(a)),
             _ => match self.fresh_negative(c, index) {
@@ -1230,7 +1327,7 @@ impl<'a, 's> Normaliser<'a, 's> {
             self.take(q);
             return Some(q);
         }
-        let through = match self.get(e) {
+        let through = match *self.get(e) {
             ClassExpr::Some(r, d) if self.non_simple.contains(&r.named()) => Some((r, d)),
             _ => None,
         };
@@ -1268,7 +1365,7 @@ impl<'a, 's> Normaliser<'a, 's> {
     /// Whether `c` (in negation normal form) clausifies into body atoms only: a negated
     /// name or nominal, or `⊥`.
     fn negative_filler(&self, c: ExprId) -> bool {
-        match self.get(c) {
+        match *self.get(c) {
             ClassExpr::Nothing => true,
             ClassExpr::Not(inner) => match self.get(inner) {
                 ClassExpr::Class(_) => true,
@@ -1315,28 +1412,29 @@ impl<'a, 's> Normaliser<'a, 's> {
             if !self.work(1) {
                 return None;
             }
-            match item {
-                Item::Expr(e) => match self.get(e) {
-                    ClassExpr::Thing | ClassExpr::Min(0, ..) | ClassExpr::DataMin(0, ..) => {
+            let Item::Expr(e) = item else {
+                out.push(item);
+                continue;
+            };
+            // Read in place: a union is copied onto the stack only the first time.
+            match self.classes.get(e.0) {
+                ClassExpr::Thing | ClassExpr::Min(0, ..) | ClassExpr::DataMin(0, ..) => {
+                    return None;
+                }
+                ClassExpr::All(_, c) if matches!(self.get(*c), ClassExpr::Thing) => return None,
+                ClassExpr::Nothing => {}
+                // A union reached again adds nothing: the rest are deduplicated below.
+                ClassExpr::Or(_) if !seen.insert(e) => {}
+                ClassExpr::Or(xs) => {
+                    let done = self.poll.extend(&mut stack, xs, Item::Expr);
+                    if !self.keep(done) {
                         return None;
                     }
-                    ClassExpr::All(_, c) if matches!(self.get(c), ClassExpr::Thing) => return None,
-                    ClassExpr::Nothing => {}
-                    // A union reached again adds nothing: the rest are deduplicated below.
-                    ClassExpr::Or(_) if !seen.insert(e) => {}
-                    ClassExpr::Or(xs) => {
-                        self.work(xs.len());
-                        stack.extend(xs.into_iter().map(Item::Expr));
-                    }
-                    _ => out.push(item),
-                },
+                }
                 _ => out.push(item),
             }
         }
-        self.work(out.len());
-        out.sort_unstable();
-        out.dedup();
-        Some(out)
+        self.canonical(&mut out).then_some(out)
     }
 
     /// The clause of `gci`, or why it can't be read in full (`drain` fails its taker).
@@ -1363,14 +1461,26 @@ impl<'a, 's> Normaliser<'a, 's> {
             .iter()
             .try_fold(1usize, |acc, &(_, n)| acc.checked_mul(n))
             .unwrap_or(usize::MAX);
-        if let Some(&(e, _)) = conjuncts.first()
-            && product <= MAX_DISTRIBUTED
-            && let ClassExpr::And(xs) = self.get(e)
+        // A fresh name's definition `Q ⊑ C₁ ⊓ … ⊓ Cₙ` is split whatever n is: each GCI is
+        // `¬Q ⊔ Cᵢ`, and the conjunction's name would make it `Q ⊑ Q`. Any other split
+        // spends the axiom's descent ([`MAX_DESCENT`]): past it, the conjunction takes its
+        // name, one definition however many contexts reach it.
+        let defines = |e: ExprId| match gci.taker {
+            Taker::Name(q) => items.len() == 2 && self.positive.get(&e) == Some(&q),
+            Taker::Axiom(_) => false,
+        };
+        let spent = self.distributed.get(&gci.source).copied().unwrap_or(0);
+        if let Some(&(e, n)) = conjuncts.first()
+            && (defines(e) || product <= MAX_DISTRIBUTED && spent + n <= MAX_DESCENT)
         {
-            for x in xs {
+            if !defines(e) {
+                self.distributed.insert(gci.source, spent + n);
+            }
+            for at in 0..n {
                 if !self.work(items.len()) {
                     break;
                 }
+                let x = self.operands(e)[at];
                 let mut split: Vec<Item> = items
                     .iter()
                     .copied()
@@ -1382,8 +1492,9 @@ impl<'a, 's> Normaliser<'a, 's> {
                     ClassExpr::And(_) => Item::Fresh(self.fresh_positive(x, gci.source)),
                     _ => Item::Expr(x),
                 });
-                split.sort_unstable();
-                split.dedup();
+                if !self.canonical(&mut split) {
+                    break;
+                }
                 // A shared conjunction splits into equal GCIs along many paths: each is
                 // queued once, with the provenance that makes its clause.
                 let key = (gci.body.clone(), split.clone(), gci.source, gci.taker);
@@ -1434,19 +1545,28 @@ impl<'a, 's> Normaliser<'a, 's> {
                 }
                 Item::Expr(e) => e,
             };
-            match self.get(e) {
+            if !self.work(1) {
+                return Ok(());
+            }
+            match *self.get(e) {
                 ClassExpr::Class(a) => head.push(HeadAtom::Concept(Concept::Named(a), Var::X)),
-                ClassExpr::Not(inner) => match self.get(inner) {
+                ClassExpr::Not(inner) => match *self.get(inner) {
                     ClassExpr::Class(a) => body.push(BodyAtom::Concept(Concept::Named(a), Var::X)),
-                    ClassExpr::OneOf(xs) if xs.len() == 1 => {
+                    ClassExpr::OneOf(ref xs) if xs.len() == 1 => {
                         body.push(BodyAtom::Nominal(xs[0], Var::X))
                     }
                     ClassExpr::HasSelf(r) => body.push(Self::edge(r, Var::X, Var::X)),
                     _ => unreachable!("negation normal form"),
                 },
-                ClassExpr::OneOf(xs) => {
-                    for a in xs {
-                        head.push(HeadAtom::Nominal(a, Var::X));
+                ClassExpr::OneOf(_) => {
+                    let ClassExpr::OneOf(xs) = self.classes.get(e.0) else {
+                        unreachable!("an enumeration")
+                    };
+                    let done = self
+                        .poll
+                        .extend(&mut head, xs, |a| HeadAtom::Nominal(a, Var::X));
+                    if !self.keep(done) {
+                        return Ok(());
                     }
                 }
                 ClassExpr::HasSelf(r) => head.push(Self::head_edge(r, Var::X, Var::X)),
@@ -1510,7 +1630,7 @@ impl<'a, 's> Normaliser<'a, 's> {
                     self.at(c, y, &mut body, &mut head, gci.source);
                 }
                 ClassExpr::Max(n, r, c) => {
-                    let filler = match self.get(c) {
+                    let filler = match *self.get(c) {
                         ClassExpr::Thing => None,
                         ClassExpr::Class(a) => Some(Concept::Named(a)),
                         _ => match self.fresh_negative(c, gci.source) {
@@ -1590,7 +1710,7 @@ impl<'a, 's> Normaliser<'a, 's> {
                 ClassExpr::Thing | ClassExpr::Nothing | ClassExpr::Or(_) => {
                     unreachable!("flattened")
                 }
-                other => unreachable!("not in negation normal form: {other:?}"),
+                ref other => unreachable!("not in negation normal form: {other:?}"),
             }
         }
         self.add(body, head, gci.source);
@@ -1599,11 +1719,11 @@ impl<'a, 's> Normaliser<'a, 's> {
 
     /// The filler of an at-least atom for `c`.
     fn filler(&mut self, c: ExprId, source: usize) -> Filler {
-        match self.get(c) {
+        match *self.get(c) {
             ClassExpr::Thing => Filler::Top,
             ClassExpr::Class(a) => Filler::Is(Concept::Named(a)),
             ClassExpr::Not(inner) if matches!(self.get(inner), ClassExpr::Class(_)) => {
-                let ClassExpr::Class(a) = self.get(inner) else {
+                let ClassExpr::Class(a) = *self.get(inner) else {
                     unreachable!()
                 };
                 Filler::Not(Concept::Named(a))
@@ -1621,21 +1741,23 @@ impl<'a, 's> Normaliser<'a, 's> {
         head: &mut Vec<HeadAtom>,
         source: usize,
     ) {
-        match self.get(c) {
+        match *self.get(c) {
             ClassExpr::Nothing => {}
             ClassExpr::Class(a) => head.push(HeadAtom::Concept(Concept::Named(a), y)),
-            ClassExpr::Not(inner) => match self.get(inner) {
+            ClassExpr::Not(inner) => match *self.get(inner) {
                 ClassExpr::Class(a) => body.push(BodyAtom::Concept(Concept::Named(a), y)),
-                ClassExpr::OneOf(xs) if xs.len() == 1 => body.push(BodyAtom::Nominal(xs[0], y)),
+                ClassExpr::OneOf(ref xs) if xs.len() == 1 => body.push(BodyAtom::Nominal(xs[0], y)),
                 _ => {
                     let q = self.fresh_positive(c, source);
                     head.push(HeadAtom::Concept(Concept::Fresh(q), y));
                 }
             },
-            ClassExpr::OneOf(xs) => {
-                for a in xs {
-                    head.push(HeadAtom::Nominal(a, y));
-                }
+            ClassExpr::OneOf(_) => {
+                let ClassExpr::OneOf(xs) = self.classes.get(c.0) else {
+                    unreachable!("an enumeration")
+                };
+                let done = self.poll.extend(head, xs, |a| HeadAtom::Nominal(a, y));
+                self.keep(done);
             }
             _ => {
                 let q = self.fresh_positive(c, source);

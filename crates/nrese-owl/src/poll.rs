@@ -53,4 +53,93 @@ impl<'s> Poll<'s> {
     pub fn units(&self) -> u64 {
         self.units
     }
+
+    /// Each of `from` made into `out` by `make`, a chunk of at most
+    /// [`nrese_exec::POLL_UNITS`] at a time, each counted before it is made: a stop ends it
+    /// before the next chunk.
+    pub fn extend<T: Copy, U>(
+        &mut self,
+        out: &mut Vec<U>,
+        from: &[T],
+        make: impl FnMut(T) -> U,
+    ) -> Result<(), Stop> {
+        let mut make = make;
+        out.reserve(from.len());
+        for part in from.chunks(CHUNK) {
+            self.tick(part.len())?;
+            out.extend(part.iter().map(|&x| make(x)));
+        }
+        Ok(())
+    }
+
+    /// `items` sorted, its work counted as it goes: runs of 256 sorted one at a time, each
+    /// counted at its comparisons, then merged a pass at a time, each element a merge moves
+    /// a unit, so the stop is polled within [`nrese_exec::POLL_UNITS`] units however long
+    /// `items` is. A stop ends it at once, `items` then in no order.
+    pub fn sort<T: Ord + Copy>(&mut self, items: &mut Vec<T>) -> Result<(), Stop> {
+        for run in items.chunks_mut(RUN) {
+            self.tick(run.len() * RUN.ilog2() as usize)?;
+            run.sort_unstable();
+        }
+        let mut from = std::mem::take(items);
+        let mut to = Vec::with_capacity(from.len());
+        let mut width = RUN;
+        let mut moved = 0;
+        let mut merged = Ok(());
+        'passes: while width < from.len() {
+            to.clear();
+            for start in (0..from.len()).step_by(2 * width) {
+                let mid = (start + width).min(from.len());
+                let end = (start + 2 * width).min(from.len());
+                let (mut i, mut j) = (start, mid);
+                while i < mid || j < end {
+                    if moved == CHUNK {
+                        merged = self.tick(moved);
+                        if merged.is_err() {
+                            break 'passes;
+                        }
+                        moved = 0;
+                    }
+                    if j == end || (i < mid && from[i] <= from[j]) {
+                        to.push(from[i]);
+                        i += 1;
+                    } else {
+                        to.push(from[j]);
+                        j += 1;
+                    }
+                    moved += 1;
+                }
+            }
+            std::mem::swap(&mut from, &mut to);
+            width *= 2;
+        }
+        *items = from;
+        merged?;
+        self.tick(moved)
+    }
+
+    /// `items` sorted ([`Self::sort`]) and deduplicated, each duplicate dropped a unit.
+    pub fn canonical<T: Ord + Copy>(&mut self, items: &mut Vec<T>) -> Result<(), Stop> {
+        self.sort(items)?;
+        let (mut kept, mut at) = (0, 0);
+        while at < items.len() {
+            if at % CHUNK == 0 {
+                self.tick(CHUNK.min(items.len() - at))?;
+            }
+            if kept == 0 || items[at] != items[kept - 1] {
+                items[kept] = items[at];
+                kept += 1;
+            }
+            at += 1;
+        }
+        items.truncate(kept);
+        Ok(())
+    }
 }
+
+/// The most units of work a chunk of bulk work counts at once.
+const CHUNK: usize = nrese_exec::POLL_UNITS as usize;
+
+/// The length of the runs [`Poll::sort`] sorts on their own, few enough that a run's
+/// comparisons stay within a chunk.
+const RUN: usize = 256;
