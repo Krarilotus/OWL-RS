@@ -127,6 +127,10 @@ impl DataAssertion {
 /// A check asks for either read separately. An unavailable answer to one does not
 /// erase the other.
 pub(super) trait Evidence: std::fmt::Debug + Send + Sync {
+    fn exact_reads_decided(&self) -> bool {
+        false
+    }
+
     fn member(&self, fact: &DataAssertion, expected: QlDatatype) -> Option<bool>;
     /// Two keyed values have a decided identity read, true exactly when their
     /// keys agree. An unkeyed value still needs the general evidence read.
@@ -142,6 +146,10 @@ pub(super) trait Evidence: std::fmt::Debug + Send + Sync {
 pub(super) struct OwlValues;
 
 impl Evidence for OwlValues {
+    fn exact_reads_decided(&self) -> bool {
+        true
+    }
+
     fn member(&self, fact: &DataAssertion, expected: QlDatatype) -> Option<bool> {
         if expected == Datatype::Literal {
             return Some(true);

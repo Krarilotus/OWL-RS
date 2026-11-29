@@ -228,6 +228,7 @@ of the count limit or the write's memory budget so the client can tell when the 
 | <a id="reasoner.equality_expansion"></a>`reasoner.equality_expansion` | `NRESE_REASONING_EQUALITY_EXPANSION` | choice: `late`, `early` | `late` | start | With `compact`: when classes are expanded |
 | <a id="reasoner.unnamed_classes"></a>`reasoner.unnamed_classes` | `NRESE_REASONING_UNNAMED_CLASSES` | choice: `derive`, `skip` | `derive` | start | Memberships in unnamed union classes nothing consumes |
 | <a id="reasoner.ql_rewriting"></a>`reasoner.ql_rewriting` | `NRESE_REASONING_QL_REWRITING` | choice: `auto`, `on`, `off` | `auto` | repo (as `ql_rewriting`) | OWL 2 QL answers through existentials |
+| <a id="reasoner.ql_hub_degree"></a>`reasoner.ql_hub_degree` | `NRESE_QL_HUB_DEGREE` | integer, at least 2 | `256` | start | Retain an OWL 2 QL source above this incident-statement count and drop its record below half the threshold. On LUBM 10, the default retained 189 source records at about 2.6 charged bytes per asserted quad. |
 | <a id="reasoner.support_sets"></a>`reasoner.support_sets` | `NRESE_REASONING_SUPPORT_SETS` | integer, at least 1 | `16` | start | Support graph sets kept per inferred statement |
 
 What each `reasoner.mode` value follows is under [reasoning](../what-it-covers.md#reasoning), and its exact rules in [the contract](../spec/reasoning-semantics.md#modes). An unknown value is a startup error (a typo must not silently disable consistency checking); `rules-mvp`, the removed v1 reasoner, is an error that names its replacement.

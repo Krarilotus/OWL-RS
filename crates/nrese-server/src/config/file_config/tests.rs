@@ -22,6 +22,7 @@ data_dir = "/var/lib/nrese/data"
 
 [reasoner]
 mode = "owl2-rl"
+ql_hub_degree = 4
 
 [ai]
 enabled = true
@@ -55,6 +56,7 @@ admin_subjects = ["CN=admin,O=Test"]
         Some("0.0.0.0:9191")
     );
     assert_eq!(source.get(names::STORE_MODE).as_deref(), Some("on-disk"));
+    assert_eq!(source.get(names::QL_HUB_DEGREE).as_deref(), Some("4"));
     assert_eq!(
         source.get(names::AI_PROVIDER).as_deref(),
         Some("openrouter")

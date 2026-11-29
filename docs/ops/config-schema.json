@@ -1015,6 +1015,13 @@
           "type": "string",
           "x-env": "NRESE_REASONING_MODE"
         },
+        "ql_hub_degree": {
+          "default": 256,
+          "description": "Incident statements above which OWL 2 QL keeps a source record (at least 2).",
+          "minimum": 0,
+          "type": "integer",
+          "x-env": "NRESE_QL_HUB_DEGREE"
+        },
         "ql_rewriting": {
           "default": "auto",
           "description": "OWL 2 QL answers through existentials by tree-witness rewriting of queries: auto under owl2-ql, on under owl2-ql and owl2-rl, or off.",

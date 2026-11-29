@@ -12,6 +12,7 @@ pub enum StoreMode {
 /// Typed store configuration. Parsing from env/files lives in `nrese-server/src/config/`.
 /// Support graph sets kept per inferred statement by default ([`StoreConfig::support_sets`]).
 pub const DEFAULT_SUPPORT_SETS: usize = 16;
+pub const DEFAULT_QL_HUB_DEGREE: usize = 256;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StoreConfig {
@@ -89,6 +90,8 @@ pub struct StoreConfig {
     /// (`reasoner.ql_rewriting`, docs/design/ql-rewriting.md §4); a repository's settings
     /// may choose another.
     pub ql_rewriting: QlRewritingMode,
+    /// Retain an OWL 2 QL source record above this incident-statement count.
+    pub ql_hub_degree: usize,
     /// Full materialisations with equality rules compute the closure over representatives
     /// of the `owl:sameAs` classes and expand it (`reasoner.equality = "representatives"`,
     /// the default) instead of copying every fact to every identity while computing it
@@ -410,6 +413,7 @@ impl StoreConfig {
             federation: FederationConfig::default(),
             hide_unnamed_classes: false,
             ql_rewriting: QlRewritingMode::Auto,
+            ql_hub_degree: DEFAULT_QL_HUB_DEGREE,
             equality_by_representatives: true,
             equality_compact: false,
             equality_canonical_answers: false,
@@ -452,6 +456,7 @@ impl StoreConfig {
             federation: FederationConfig::default(),
             hide_unnamed_classes: false,
             ql_rewriting: QlRewritingMode::Auto,
+            ql_hub_degree: DEFAULT_QL_HUB_DEGREE,
             equality_by_representatives: true,
             equality_compact: false,
             equality_canonical_answers: false,
@@ -496,6 +501,11 @@ impl StoreConfig {
         if self.support_sets == 0 {
             return Err(StoreError::Configuration(
                 "support_sets must be at least 1".to_owned(),
+            ));
+        }
+        if self.ql_hub_degree < 2 {
+            return Err(StoreError::Configuration(
+                "ql_hub_degree must be at least 2".to_owned(),
             ));
         }
         if matches!(self.mode, StoreMode::OnDisk) && self.data_dir.as_os_str().is_empty() {

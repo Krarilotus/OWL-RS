@@ -1,5 +1,7 @@
 //! Compare the maintained assessment with a fresh read of every generated batch.
 
+#[path = "denial_sequences_tests.rs"]
+mod denial_sequences;
 mod generate;
 
 use super::*;
@@ -7,16 +9,26 @@ use nrese_rdf::NamedNodeRef;
 
 #[test]
 fn product_matches_fresh_over_generated_sequences() {
-    replay(32, 2, 40);
+    replay(32, 2, 40, crate::config::DEFAULT_QL_HUB_DEGREE);
 }
 
 #[test]
 #[ignore = "full 102,000-batch differential"]
 fn product_matches_fresh_over_full_generated_sequences() {
-    replay(5000, 100, 1000);
+    replay(5000, 100, 1000, crate::config::DEFAULT_QL_HUB_DEGREE);
 }
 
-fn replay(mixed: usize, deletions: usize, shortcut_floor: usize) {
+#[test]
+#[ignore = "full differential with a low hub bound"]
+fn product_matches_fresh_over_full_generated_sequences_with_small_hubs() {
+    replay(5000, 100, 1000, 4);
+}
+
+fn replay(mixed: usize, deletions: usize, shortcut_floor: usize, hub_degree: usize) {
+    let config = crate::StoreConfig {
+        ql_hub_degree: hub_degree,
+        ..crate::StoreConfig::in_memory()
+    };
     let (mut batches, mut local_writes, mut shortcuts) = (0, 0, 0);
     let (mut fresh_reads, mut fresh_with_witness) = (0, 0);
     let mut declined_local = BTreeMap::<_, usize>::new();
@@ -56,7 +68,8 @@ fn replay(mixed: usize, deletions: usize, shortcut_floor: usize) {
                     next.bind(publication);
                     Arc::new(next)
                 };
-                let fresh = prepare(decide(&pending, binding(), &|| false).unwrap());
+                let fresh =
+                    prepare(decide_with_config(&pending, binding(), &config, None).unwrap());
                 let next = match previous {
                     Some(base) if unresolved == base.unresolved => {
                         if base.unchanged(&tx, &|| false).unwrap() {
@@ -93,7 +106,7 @@ fn replay(mixed: usize, deletions: usize, shortcut_floor: usize) {
                         } else if let Some(invalid) = base.invalid_after(&tx, &|| false).unwrap() {
                             fresh_with_witness += 1;
                             prepare(
-                                decide_from_witness(&pending, binding(), &|| false, invalid)
+                                decide_with_config(&pending, binding(), &config, Some(invalid))
                                     .unwrap(),
                             )
                         } else {
@@ -108,6 +121,8 @@ fn replay(mixed: usize, deletions: usize, shortcut_floor: usize) {
                 };
                 let same = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     next.assert_fresh(&fresh);
+                    assert_hubs(&next, &fresh, &pending);
+                    assert_oracle(&next, &pending, binding());
                 }));
                 assert!(same.is_ok(), "seed {seed}, batch {batch}");
                 tx.commit().unwrap();
@@ -140,6 +155,41 @@ fn replay(mixed: usize, deletions: usize, shortcut_floor: usize) {
         shortcuts >= shortcut_floor,
         "replay must exercise the deletion shortcut"
     );
+}
+
+pub(super) fn assert_oracle(assessment: &QlAssessment, at: &Snapshot, binding: Binding<'_>) {
+    let (ontology, statements) =
+        source::read_ql_premise(at, binding.budget, &Treatments::default(), &|| false).unwrap();
+    let decode = |id| at.decode(id);
+    let name = |term| match decode(TermId::from_raw(term)).unwrap() {
+        RdfTerm::NamedNode(iri) => iri.into_string(),
+        term => term.to_string(),
+    };
+    let (reading, _) = admission::read(&ontology, &name, &|| false, &OwlValues).unwrap();
+    let guard =
+        maintenance::Guard::new(&ontology, &statements, reading.unstable, &decode, |name| {
+            at.lookup(name.into())
+        });
+    let clauses: Vec<_> = reading.premises.iter().flat_map(|p| &p.clauses).collect();
+    let compiled =
+        kernel::Compiled::with_declarations(&clauses, guard.declared_properties(), &|| false)
+            .unwrap();
+    let mut oracle = kernel::Oracle::default();
+    for clause in clauses {
+        oracle.add(clause);
+    }
+    let mut expected = KeySupports::new();
+    compiled.schema_keys(&mut expected);
+    oracle
+        .all_keys(&compiled, &mut expected, &|| false, |_, _| {})
+        .unwrap();
+    assert_eq!(assessment.supports, expected);
+}
+
+fn assert_hubs(next: &QlAssessment, fresh: &QlAssessment, at: &Snapshot) {
+    if let (Some(next), Some(fresh)) = (&next.state, &fresh.state) {
+        next.assert_hub_records(fresh, at);
+    }
 }
 
 /// Every generated spelling denotes 1. Class and annotation edits cannot
