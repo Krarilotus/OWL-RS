@@ -28,7 +28,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use nrese_engine::{QuadPattern, ReadModel, Snapshot, TermId};
-use nrese_owl::{Axiom, ClassExpr, ExprId, Literal, ObjProp, Ontology};
+use nrese_owl::{Axiom, ClassExpr, ExprId, Literal, ObjProp, Ontology, Poll};
 use nrese_rdf::{NamedNodeRef, Term};
 use nrese_sparql::CancellationToken;
 use nrese_sparql::completeness::{Bounds, Completeness};
@@ -197,7 +197,14 @@ fn consistency_at(
     let status = DlStatus {
         revision: snapshot.revision(),
         consistency: checked.clone(),
-        left_out: Some(left_out(ontology.value(), &consistency::nameless)),
+        left_out: Some(
+            left_out(
+                ontology.value(),
+                &consistency::nameless,
+                &mut Poll::unstopped(),
+            )
+            .expect("never stops"),
+        ),
     };
     crate::service::PublicationBasis::record_dl(snapshot, status.clone());
     if snapshot.same_version(&store.engine().snapshot()) {
@@ -807,7 +814,10 @@ fn by_ontology(snapshot: &Snapshot, ontology: &Ontology) -> Option<String> {
         let term = snapshot.decode(TermId::from_raw(t));
         term.map_or_else(|| format!("term {t}"), |term| term.to_string())
     };
-    if let Some(why) = left_out(ontology, &consistency::nameless) {
+    let mut unpolled = Poll::unstopped();
+    if let Some(why) =
+        left_out(ontology, &consistency::nameless, &mut unpolled).expect("never stops")
+    {
         return Some(why);
     }
     if let Some(&property) = ontology.annotation_schema.first() {

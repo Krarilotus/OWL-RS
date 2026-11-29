@@ -50,8 +50,8 @@ fn stages(o: &Ontology, config: &Config) -> Stages {
         max_clause_variables: super::MAX_CLAUSE_VARIABLES,
     };
     let normalised = normalise_with(o, options);
-    let mut program = Program::compile(o, &normalised);
-    program.ensure_tables();
+    let poll = &mut nrese_owl::Poll::unstopped();
+    let program = Program::compile_within(o, &normalised, poll).expect("never stops");
     Stages {
         clauses: crate::memory::normalised_bytes(&normalised),
         program: program.bytes(),

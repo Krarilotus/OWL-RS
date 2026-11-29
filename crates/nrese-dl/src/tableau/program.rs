@@ -407,12 +407,8 @@ impl Program {
             + maps.iter().sum::<usize>()
     }
 
-    /// The program of `normalised` (the normalisation of `ontology`).
-    pub fn compile(ontology: &Ontology, normalised: &Normalised) -> Self {
-        Self::compile_within(ontology, normalised, &mut Poll::unstopped()).expect("never stops")
-    }
-
-    /// [`Self::compile`], each clause, fact, key, individual and plan a unit of `poll`'s
+    /// The program of `normalised` (the normalisation of `ontology`), each clause, fact,
+    /// key, individual and plan a unit of `poll`'s
     /// before it is compiled, and so is the work of each stage before them (the left-out
     /// causes, the numbers' refutation, the data ranges' copy and evaluation, the named
     /// individuals): [`nrese_exec::POLL_UNITS`]'s rule. A stop ends it.
@@ -1087,13 +1083,8 @@ impl Program {
         Ok(())
     }
 
-    /// The program grows concepts after compiling (a class to test): its plan table too.
-    pub fn ensure_tables(&mut self) {
-        self.ensure_tables_within(&mut Poll::unstopped())
-            .expect("never stops")
-    }
-
-    /// [`Self::ensure_tables`], each entry a table grows by a unit of `poll`'s.
+    /// The program grows concepts after compiling (a class to test): its plan table too,
+    /// each entry a table grows by a unit of `poll`'s.
     pub fn ensure_tables_within(&mut self, poll: &mut Poll<'_>) -> Result<(), Stop> {
         let (concepts, roles) = (self.concepts.len(), self.roles.len());
         grown(&mut self.by_concept, concepts, poll)?;

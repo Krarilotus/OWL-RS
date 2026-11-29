@@ -73,6 +73,17 @@ impl<'s> Poll<'s> {
         Ok(())
     }
 
+    /// A copy of `from` (as `to_vec`, its capacity its length), a chunk of at most
+    /// [`nrese_exec::POLL_UNITS`] elements at a time, each counted before it is copied.
+    pub fn cloned<T: Clone>(&mut self, from: &[T]) -> Result<Vec<T>, Stop> {
+        let mut out = Vec::with_capacity(from.len());
+        for part in from.chunks(CHUNK) {
+            self.tick(part.len())?;
+            out.extend_from_slice(part);
+        }
+        Ok(out)
+    }
+
     /// `items` collected, each a unit counted before it is taken: a stop ends it at a poll.
     pub fn collect<T, C: Default + Extend<T>>(
         &mut self,

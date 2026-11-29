@@ -273,7 +273,7 @@ impl<T: Clone + Eq + Hash> Interner<T> {
     /// A copy, each value a unit of `poll`'s, twice (its slot and its id).
     pub fn cloned_within(&self, poll: &mut crate::Poll<'_>) -> Result<Self, nrese_exec::Stop> {
         Ok(Self {
-            values: poll.collect(self.values.iter().cloned())?,
+            values: poll.cloned(&self.values)?,
             ids: poll.collect(self.ids.iter().map(|(v, &id)| (v.clone(), id)))?,
         })
     }
