@@ -69,15 +69,14 @@ fn ready(writer: &MutationPipeline) {
     until(|| writer.write_program_metrics().0 == 2);
 }
 
-/// The first metrics reading whose phase is ready. The phase reads the entry without
-/// waiting for its lock, so a reading while a preparer holds it says building.
-fn ready_metrics(writer: &MutationPipeline) -> (u8, u64, u64) {
-    let mut seen = (0, 0, 0);
-    until(|| {
-        seen = writer.write_program_metrics();
-        seen.0 == 2
+/// Heard once the next preparer this thread starts has returned from its loop. Its last
+/// lookup holds the entry's lock, and the phase says building while the lock is held.
+fn returned() -> Receiver<()> {
+    let (left, heard) = mpsc::channel();
+    set(Stage::Returned, move || {
+        let _ = left.send(());
     });
-    seen
+    heard
 }
 
 fn ask(writer: &MutationPipeline, pattern: &str) -> bool {
@@ -129,20 +128,33 @@ fn only_a_primary_with_rules_reports_building_at_construction() {
     }
 }
 
-/// Spec: closing the last pipeline releases the directory even while a snapshot
-/// is held for background grounding.
-#[test]
-fn closing_a_pipeline_releases_the_directory_during_grounding() {
+/// Closes the last pipeline while its startup preparer is paused at `stage`, and
+/// reopens the directory at once.
+fn reopens_while_paused(stage: Stage) {
     let dir = tempfile::tempdir().unwrap();
     let config = StoreConfig::on_disk(dir.path());
     let store = loaded(StoreService::new(config.clone()).unwrap(), SCHEMA);
-    let (entered, release) = pause(Stage::DuringGrounding);
+    let (entered, release) = pause(stage);
     let pipeline = MutationPipeline::new(store, rl()).prepare_from_start();
     entered.recv_timeout(WAIT).unwrap();
     drop(pipeline);
     let reopened = StoreService::new(config).expect("the closed pipeline released the directory");
     release.send(()).unwrap();
     assert!(reopened.reasoning_state().is_some());
+}
+
+/// Spec: closing the last pipeline releases the directory even while a snapshot
+/// is held for background grounding.
+#[test]
+fn closing_a_pipeline_releases_the_directory_during_grounding() {
+    reopens_while_paused(Stage::DuringGrounding);
+}
+
+/// Spec: closing the last pipeline releases the directory even while its preparer has
+/// just read the head and not yet looked it up.
+#[test]
+fn closing_a_pipeline_releases_the_directory_at_a_lookup() {
+    reopens_while_paused(Stage::BeforeLookup);
 }
 
 /// Spec: closing the last pipeline returns while another thread holds the writer
@@ -216,9 +228,9 @@ fn compact_restart_without_same_as_reuses_its_write_program() {
     };
     drop(loaded(StoreService::new(config.clone()).unwrap(), SCHEMA));
     let store = Arc::new(StoreService::new(config).unwrap());
+    let returned = returned();
     let writer = MutationPipeline::new(store, rl()).prepare_from_start();
-    ready(&writer);
-    until(|| writer.preparation.builds.is_idle());
+    returned.recv_timeout(WAIT).unwrap();
     assert_eq!(writer.write_program_metrics(), (2, 1, 0));
     assert!(!ask(&writer, "?a owl:sameAs ?b"));
     apply(&writer, &MutationTicket::new()).unwrap();
@@ -267,6 +279,7 @@ fn unchanged_hidden_union_does_not_rebuild() {
 fn joined_write_finishes_or_cancels_without_publishing() {
     for (cancel, finish_first) in [(false, false), (true, false), (true, true)] {
         let (entered, release) = pause(Stage::BeforeInstall);
+        let returned = returned();
         let pipeline = pipeline().prepare_from_start();
         entered.recv_timeout(WAIT).unwrap();
         let revision = pipeline.store().current_revision();
@@ -301,7 +314,8 @@ fn joined_write_finishes_or_cancels_without_publishing() {
         } else {
             outcome.unwrap();
             assert!(ask(&pipeline, "ex:y a ex:B"));
-            assert_eq!(ready_metrics(&pipeline), (2, 1, 0));
+            returned.recv_timeout(WAIT).unwrap();
+            assert_eq!(pipeline.write_program_metrics(), (2, 1, 0));
         }
         drop(release);
         client.join().unwrap();
@@ -309,9 +323,9 @@ fn joined_write_finishes_or_cancels_without_publishing() {
 }
 
 /// Spec (the preparer's loop: the head it looks up is the one its entry is read for): a
-/// joined write that commits while the startup build's thread is between ending its build
-/// and looking the head up again moves the entry to its new head, which the entry then
-/// covers. The thread finds it covered and ends no second build.
+/// joined write that commits after the startup build's thread has read the head again,
+/// and before it looks that head up, moves the entry to its new head. The thread finds
+/// the new head covered and ends no second build.
 #[test]
 fn a_head_moved_by_a_joined_write_is_covered_without_a_second_build() {
     let (entered, release) = pause(Stage::BeforeInstall);
@@ -324,6 +338,7 @@ fn a_head_moved_by_a_joined_write_is_covered_without_a_second_build() {
             let _ = resume.recv_timeout(WAIT);
         });
     });
+    let returned = returned();
     let pipeline = pipeline().prepare_from_start();
     entered.recv_timeout(WAIT).unwrap();
     let (answer, result) = mpsc::channel();
@@ -346,13 +361,8 @@ fn a_head_moved_by_a_joined_write_is_covered_without_a_second_build() {
     result.recv_timeout(WAIT).unwrap().unwrap();
     assert!(ask(&pipeline, "ex:y a ex:B"));
     go_on.send(()).unwrap();
-    // A second build, where it ends, ends within milliseconds of the lookup.
-    let settled = Instant::now() + Duration::from_millis(500);
-    while Instant::now() < settled && pipeline.write_program_metrics().1 < 2 {
-        thread::sleep(Duration::from_millis(2));
-    }
-    until(|| pipeline.preparation.builds.is_idle());
-    assert_eq!(ready_metrics(&pipeline), (2, 1, 0));
+    returned.recv_timeout(WAIT).unwrap();
+    assert_eq!(pipeline.write_program_metrics(), (2, 1, 0));
     drop(release);
     client.join().unwrap();
 }
@@ -363,6 +373,7 @@ fn a_head_moved_by_a_joined_write_is_covered_without_a_second_build() {
 fn a_paused_handoff_can_be_cancelled_or_find_the_entry_covered() {
     for cancel in [true, false] {
         let (startup, release_startup) = pause(Stage::BeforeInstall);
+        let returned = returned();
         let pipeline = pipeline().prepare_from_start();
         startup.recv_timeout(WAIT).unwrap();
         let ticket = MutationTicket::new();
@@ -391,6 +402,7 @@ fn a_paused_handoff_can_be_cancelled_or_find_the_entry_covered() {
             release.send(()).unwrap();
             result.recv_timeout(WAIT).unwrap().unwrap();
             assert!(ask(&pipeline, "ex:y a ex:B"));
+            returned.recv_timeout(WAIT).unwrap();
             assert_eq!(pipeline.write_program_metrics(), (2, 1, 0));
         }
         client.join().unwrap();

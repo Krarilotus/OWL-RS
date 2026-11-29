@@ -139,6 +139,8 @@ impl Preparation {
                 #[cfg(any(test, feature = "fault-points"))]
                 super::write_program_hooks::install(hooks);
                 prep.run(reply);
+                #[cfg(any(test, feature = "fault-points"))]
+                super::write_program_hooks::run(super::write_program_hooks::Stage::Returned);
             })
             .map(drop)
     }
@@ -149,14 +151,14 @@ impl Preparation {
         let requested = reply.is_some();
         let rules = self.rules.as_ref().expect("preparation requires rules");
         while !*self.retired.lock() {
-            #[cfg(any(test, feature = "fault-points"))]
-            super::write_program_hooks::run(super::write_program_hooks::Stage::BeforeLookup);
             // The head read under the entry's lock, the store's not held (`build` takes them
             // both ways): a write moves the head and the entry together under it, so the
             // head looked up is never one the entry has already left.
             let Some(store) = self.store.lock().upgrade() else {
                 break;
             };
+            #[cfg(any(test, feature = "fault-points"))]
+            super::write_program_hooks::run(super::write_program_hooks::Stage::BeforeLookup);
             let (key, covered) = {
                 let entry = self.entry.lock();
                 let key = ground_key(&store.engine().snapshot());
