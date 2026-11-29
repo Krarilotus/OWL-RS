@@ -809,22 +809,32 @@ fn prepare_streamed(
     let mut image = CommitImage::begin(durable, revision)?;
     // Return the freed dictionary and permutation scratch before building the next one.
     crate::memory::release_all();
-    let asserted = image
-        .stage(|| {
-            checkpoint::Prefix::stage(
-                durable.root(),
-                shared.admission.as_ref(),
-                revision,
-                &shared.dictionary,
-                dictionary_len,
-                layout,
-                &mut |p| {
-                    crate::memory::release_all();
-                    Ok(std::borrow::Cow::Owned(source.packed(p)?))
-                },
-            )
-        })?
-        .expect("a streamed load enables checkpoint mapping");
+    let asserted = match image.stage(|| {
+        checkpoint::Prefix::stage(
+            durable.root(),
+            shared.admission.as_ref(),
+            revision,
+            &shared.dictionary,
+            dictionary_len,
+            layout,
+            &mut |p| {
+                crate::memory::release_all();
+                Ok(std::borrow::Cow::Owned(source.packed(p)?))
+            },
+        )
+    })? {
+        Some(asserted) => asserted,
+        None => {
+            // Mapping failed. The source is still available, so build the heap
+            // stack here without keeping all permutations on the mapped path.
+            let packed = layout
+                .permutations()
+                .iter()
+                .map(|&p| Ok((p, source.packed(p)?)))
+                .collect::<EngineResult<_>>()?;
+            IndexVersion::from_packed(packed).map_err(EngineError::Corruption)?
+        }
+    };
     let data = VersionData {
         content: super::Content::fresh(),
         asserted_content: super::AssertedIdentity::fresh(),
@@ -849,7 +859,7 @@ fn adopt_staged(
     stamp: Stamp,
     publication: Option<CommitPublication<'_>>,
 ) -> EngineResult<()> {
-    let mapped = image.durable.config.map_checkpoints;
+    let mapped = image.map.is_some();
     let _charge = snapshot.preparation_charge();
     let version = snapshot.version();
     let mut data = if mapped {
@@ -987,8 +997,10 @@ fn commit_image(
     Ok((path, image))
 }
 
-/// The durable publication's fence and checkpoint hold. Only a successful install or
-/// a clean discard with the image proven absent lets the next writer through.
+/// The durable publication's fence and checkpoint hold. Once the WAL has rotated
+/// and the fence is armed, every exit before install poisons the log except a clean
+/// discard or failed write with the checkpoint proven absent. An unwind or a retained
+/// map keeps the fence armed until reopen. A successful install disarms it.
 struct CommitImage<'e> {
     durable: &'e Durable,
     revision: u64,
@@ -1027,9 +1039,16 @@ impl<'e> CommitImage<'e> {
     ) -> EngineResult<Option<IndexVersion>> {
         let prefix = prefix().map_err(|error| self.write_error(error))?;
         let asserted = if self.durable.config.map_checkpoints {
-            let (map, asserted) = prefix.map_asserted()?;
-            self.map = Some(map);
-            Some(asserted)
+            match prefix.map_asserted() {
+                Ok((map, asserted)) => {
+                    self.map = Some(map);
+                    Some(asserted)
+                }
+                Err(error) => {
+                    tracing::warn!(%error, "checkpoint not mapped; data stays in memory");
+                    None
+                }
+            }
         } else {
             None
         };
@@ -1044,7 +1063,7 @@ impl<'e> CommitImage<'e> {
     ) -> EngineResult<PathBuf> {
         self.unmap();
         if self.retained_map {
-            return Err(std::io::Error::other("a reader still holds the staged checkpoint").into());
+            return Err(EngineError::WalPoisoned);
         }
         self.prefix
             .take()
@@ -1241,21 +1260,13 @@ impl<'e> Rematerialisation<'e> {
         // content) without the compaction slot, which adoption takes to install it: nothing
         // that waits for that slot waits for this parallel work.
         let started = Instant::now();
-        let mut quads: Vec<EncodedQuad> = if chained.is_some() {
-            // Indexed collection allocates the charged length once.
-            let mut rows = inferred
-                .into_par_iter()
-                .map(EncodedTriple::in_default_graph)
-                .collect::<Vec<_>>();
-            rows.retain(|quad| !base.stack_contains(Stack::Asserted, quad));
-            rows
-        } else {
-            inferred
-                .into_par_iter()
-                .map(EncodedTriple::in_default_graph)
-                .filter(|quad| !base.stack_contains(Stack::Asserted, quad))
-                .collect()
-        };
+        // Indexed collection allocates the length charged above once. Duplicate
+        // removal compacts that same allocation.
+        let mut quads: Vec<EncodedQuad> = inferred
+            .into_par_iter()
+            .map(EncodedTriple::in_default_graph)
+            .collect();
+        quads.retain(|quad| !base.stack_contains(Stack::Asserted, quad));
         quads.par_sort_unstable();
         quads.dedup();
         // The stored rows: rows that only read alike (compact and expanded) still change.
