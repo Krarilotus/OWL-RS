@@ -149,18 +149,23 @@ impl Preparation {
         let requested = reply.is_some();
         let rules = self.rules.as_ref().expect("preparation requires rules");
         while !*self.retired.lock() {
-            let Some((key, current)) = self.with_store(|store| {
-                (
-                    ground_key(&store.engine().snapshot()),
-                    store.engine().check_writable().is_ok()
-                        && (requested || store.reasoning_is_current(rules)),
-                )
-            }) else {
-                break;
-            };
             #[cfg(any(test, feature = "fault-points"))]
             super::write_program_hooks::run(super::write_program_hooks::Stage::BeforeLookup);
-            if cached(&self.entry.lock(), key).is_some() {
+            // The head read under the entry's lock, the store's not held (`build` takes them
+            // both ways): a write moves the head and the entry together under it, so the
+            // head looked up is never one the entry has already left.
+            let Some(store) = self.store.lock().upgrade() else {
+                break;
+            };
+            let (key, covered) = {
+                let entry = self.entry.lock();
+                let key = ground_key(&store.engine().snapshot());
+                (key, cached(&entry, key).is_some())
+            };
+            let current = store.engine().check_writable().is_ok()
+                && (requested || store.reasoning_is_current(rules));
+            drop(store);
+            if covered {
                 if let Some(reply) = reply {
                     reply.finish(Handoff::Covered);
                 }
