@@ -3,7 +3,7 @@ use std::sync::{Arc, OnceLock};
 
 use serde::Serialize;
 
-use super::{ReadBasis, StoreService};
+use super::{PublicationBasis, StoreService};
 use crate::ShaclGate;
 use crate::StoreError;
 use crate::config::GateSeverity;
@@ -165,7 +165,7 @@ impl StoreService {
 
     pub fn published_receipt(&self) -> Receipt {
         let snapshot = self.engine.snapshot();
-        ReadBasis::of(&snapshot)
+        PublicationBasis::of(&snapshot)
             .expect("a store installs its basis before serving")
             .shacl_receipt
             .0

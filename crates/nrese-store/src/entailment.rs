@@ -152,7 +152,7 @@ impl StoreService {
                     "OWL 2 QL entailment is available on the primary".to_owned(),
                 ));
             }
-            let ql = crate::service::ReadBasis::of(at).and_then(|basis| basis.ql.as_deref());
+            let ql = crate::service::PublicationBasis::of(at).and_then(|basis| basis.ql.as_deref());
             match ql {
                 Some(ql) if ql.verdict != QlVerdict::Inconsistent => {
                     self.shown_by_rules(at, program, &split(conclusion), Some(ql))?

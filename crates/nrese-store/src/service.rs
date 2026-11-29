@@ -199,7 +199,7 @@ pub(crate) struct Certificate {
 
 /// Evidence owned by the published version. The engine attaches it with the stacks, including
 /// when a settings change replaces the version at the same revision.
-pub(crate) struct ReadBasis {
+pub(crate) struct PublicationBasis {
     pub(crate) id: u64,
     certificate: Option<Certificate>,
     pub(crate) ql: Option<std::sync::Arc<crate::ql_consistency::QlAssessment>>,
@@ -213,7 +213,7 @@ pub(crate) struct ReadBasis {
     shacl_receipt: receipt::PublicationReceipt,
 }
 
-impl ReadBasis {
+impl PublicationBasis {
     pub(crate) fn of(snapshot: &Snapshot) -> Option<&Self> {
         snapshot.certificate()?.downcast_ref()
     }
@@ -431,7 +431,7 @@ impl Certificate {
     /// The version's reasoning record. A pending snapshot carries its base's record.
     /// A withheld view has only the certificate for producing rows ([`Self::for_rows`]).
     pub(crate) fn record(snapshot: &Snapshot) -> Option<&Self> {
-        ReadBasis::of(snapshot)?.certificate.as_ref()
+        PublicationBasis::of(snapshot)?.certificate.as_ref()
     }
 
     /// `snapshot`'s record where the store vouches for its rows; any other reads as none.
@@ -444,7 +444,7 @@ impl Certificate {
     pub(crate) fn for_rows(snapshot: &Snapshot) -> Option<&Self> {
         let rows = snapshot
             .certificate_for_rows()?
-            .downcast_ref::<ReadBasis>()?
+            .downcast_ref::<PublicationBasis>()?
             .certificate
             .as_ref()?;
         rows.vouched.then_some(rows)
@@ -485,7 +485,7 @@ impl Certificate {
     /// certificate for rows says, else as the mode `dl` is now (a read without one is told
     /// `not-certified` all the same).
     pub(crate) fn route(snapshot: &Snapshot, dl: &crate::dl::Dl) -> (bool, bool) {
-        ReadBasis::of(snapshot)
+        PublicationBasis::of(snapshot)
             .map(|basis| basis.dl_route)
             .or_else(|| Self::for_rows(snapshot).map(|c| (c.dl, c.user_rules)))
             .unwrap_or_else(|| (dl.active(), dl.user_rules()))
@@ -836,7 +836,7 @@ impl StoreService {
             Some(certificate),
             generation,
             ql,
-            ReadBasis::of(tx.base()),
+            PublicationBasis::of(tx.base()),
             receipt,
         );
         tx.install_noted(
@@ -874,7 +874,7 @@ impl StoreService {
         };
         let (mut state, literal) = (base.state.clone(), base.literal);
         edit(&mut state);
-        let ql = ReadBasis::of(tx.base()).and_then(|basis| basis.ql.clone());
+        let ql = PublicationBasis::of(tx.base()).and_then(|basis| basis.ql.clone());
         self.certify(
             tx,
             (state, literal),
@@ -895,7 +895,7 @@ impl StoreService {
         let Some(base) = Certificate::of(tx.base()).filter(|base| base.uses_owl2_ql()) else {
             return Ok(None);
         };
-        let previous = ReadBasis::of(tx.base()).and_then(|basis| basis.ql.as_ref());
+        let previous = PublicationBasis::of(tx.base()).and_then(|basis| basis.ql.as_ref());
         // An unassessed publication retries only when the store opens or rebuilds.
         if let Some(assessment) = previous.filter(|assessment| assessment.stopped_for_memory()) {
             return Ok(Some(std::sync::Arc::clone(assessment)));
@@ -969,8 +969,8 @@ impl StoreService {
         ql: Option<std::sync::Arc<crate::ql_consistency::QlAssessment>>,
         receipt: Receipt,
     ) -> Option<nrese_engine::Certificate> {
-        let basis = ReadBasis::of(tx.base())?;
-        let finish = |next: std::sync::Arc<ReadBasis>| -> nrese_engine::Certificate {
+        let basis = PublicationBasis::of(tx.base())?;
+        let finish = |next: std::sync::Arc<PublicationBasis>| -> nrese_engine::Certificate {
             *next.dl_status.lock().unwrap_or_else(|p| p.into_inner()) = dl_status;
             *next.upper.lock().unwrap_or_else(|p| p.into_inner()) = dl_upper;
             *next.left_out.lock().unwrap_or_else(|p| p.into_inner()) = left_out;
@@ -1073,9 +1073,9 @@ impl StoreService {
         certificate: Option<Certificate>,
         generation: crate::support::Generation,
         ql: Option<std::sync::Arc<crate::ql_consistency::QlAssessment>>,
-        previous: Option<&ReadBasis>,
+        previous: Option<&PublicationBasis>,
         receipt: Receipt,
-    ) -> std::sync::Arc<ReadBasis> {
+    ) -> std::sync::Arc<PublicationBasis> {
         static BASIS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         use crate::ql_consistency::Verdict::{Consistent, Inconsistent, Undecided};
         let ql_held = ql.as_ref().is_some_and(|next| match next.verdict {
@@ -1086,7 +1086,7 @@ impl StoreService {
                 .and_then(|basis| basis.ql.as_ref())
                 .is_some_and(|previous| !next.keys.is_disjoint(&previous.keys)),
         });
-        std::sync::Arc::new(ReadBasis {
+        std::sync::Arc::new(PublicationBasis {
             id: BASIS.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             certificate,
             ql,
@@ -1386,7 +1386,7 @@ impl StoreService {
         witness: Option<IllTyped>,
     ) -> crate::ConsistencyStatus {
         use crate::ConsistencyStatus::{Consistent, Unknown};
-        if let Some(ql) = ReadBasis::of(snapshot).and_then(|basis| basis.ql.as_deref()) {
+        if let Some(ql) = PublicationBasis::of(snapshot).and_then(|basis| basis.ql.as_deref()) {
             return Certificate::of(snapshot).map_or(Unknown, |_| ql.status());
         }
         let status = Certificate::assessment(snapshot, self.config.replica).rules;
@@ -1448,7 +1448,7 @@ impl StoreService {
             && Certificate::record(snapshot)
                 .is_some_and(|record| record.state.ruleset.contains("+custom:"));
         rule_held
-            || ReadBasis::of(snapshot).is_some_and(|basis| basis.ql_held)
+            || PublicationBasis::of(snapshot).is_some_and(|basis| basis.ql_held)
             || match claim.consistency() {
                 Inconsistent { .. } => true,
                 Undecided { .. } => self.dispose(Route::Published) == Disposition::Quarantined,
@@ -1457,7 +1457,7 @@ impl StoreService {
     }
 
     fn ql_constructs(snapshot: &Snapshot) -> Option<Vec<UndecidedConstruct>> {
-        let basis = ReadBasis::of(snapshot)?;
+        let basis = PublicationBasis::of(snapshot)?;
         let mut groups = basis
             .certificate
             .as_ref()?
@@ -1501,7 +1501,7 @@ impl StoreService {
     /// undecided OWL 2 QL verdict.
     pub fn is_quarantined(&self) -> bool {
         let snapshot = self.engine.snapshot();
-        if ReadBasis::of(&snapshot).is_none_or(|basis| basis.ql.is_none()) {
+        if PublicationBasis::of(&snapshot).is_none_or(|basis| basis.ql.is_none()) {
             return Certificate::assessment(&snapshot, self.config.replica).held;
         }
         let claim = self.assess(Revision::Committed(&snapshot), Evidence::Publication(None));
@@ -1514,7 +1514,9 @@ impl StoreService {
         #[cfg(test)]
         hooks::run(&hooks::AFTER_DECIDED);
         let dl_mode = Certificate::route(&snapshot, &self.dl).0;
-        let dl = dl_mode.then(|| ReadBasis::dl_status(&snapshot)).flatten();
+        let dl = dl_mode
+            .then(|| PublicationBasis::dl_status(&snapshot))
+            .flatten();
         let verdict = dl.as_ref().map(|status| status.consistency.verdict.clone());
         let claim = self.assess(
             Revision::Committed(&snapshot),
@@ -2355,7 +2357,7 @@ impl StoreService {
         let unpublished = matches!(at, Revision::Committed(_) | Revision::View { .. })
             && snapshot.shared_state().is_none();
         let Some(certificate) = Certificate::of(snapshot).filter(|_| !unpublished) else {
-            let ever = ReadBasis::of(at.base()).is_some_and(|basis| basis.generation.ever);
+            let ever = PublicationBasis::of(at.base()).is_some_and(|basis| basis.generation.ever);
             let bare = Certificate::bare(snapshot, ever);
             return (!bare).then(nrese_sparql::Completeness::not_certified);
         };
@@ -2410,7 +2412,7 @@ impl StoreService {
     /// runs. The read's status is the authority; `not-certified` here says nothing of the data.
     pub fn status_without_dl(&self, prepared: &PreparedQuery) -> Option<Claim> {
         let snapshot = self.engine.snapshot();
-        let ever = ReadBasis::of(&snapshot).is_some_and(|basis| basis.generation.ever);
+        let ever = PublicationBasis::of(&snapshot).is_some_and(|basis| basis.generation.ever);
         let reasoned = !Certificate::bare(&snapshot, ever);
         let at = Revision::Committed(&snapshot);
         if reasoned && prepared.access().is_some_and(|a| a.inferred_by_support) {
@@ -2834,7 +2836,7 @@ impl StoreService {
         cancellation: &CancellationToken,
         read: impl FnOnce(&nrese_engine::Snapshot, bool) -> StoreResult<T>,
     ) -> StoreResult<T> {
-        let generation = ReadBasis::of(&base).map(|basis| &basis.generation);
+        let generation = PublicationBasis::of(&base).map(|basis| &basis.generation);
         let epoch = generation.map_or(0, |generation| generation.epoch);
         if let Some((view, keeps_record)) = self.sessions.view(&base, scope, pending, epoch) {
             return read(&view, keeps_record);
@@ -2887,7 +2889,7 @@ impl StoreService {
             pending,
             (view.clone(), keeps_record),
             epoch,
-            ReadBasis::of(&self.engine.snapshot()).map_or(0, |basis| basis.generation.epoch),
+            PublicationBasis::of(&self.engine.snapshot()).map_or(0, |basis| basis.generation.epoch),
         );
         read(&view, keeps_record)
     }

@@ -14,7 +14,7 @@ use crate::config::ShaclGate;
 use crate::delta::MutationDeltaPreview;
 use crate::error::StoreError;
 use crate::graph_store::{GraphDeleteReport, GraphTarget, GraphWriteReport, GraphWriteRequest};
-use crate::service::{ReadBasis, StoreService, severity};
+use crate::service::{PublicationBasis, StoreService, severity};
 use crate::update::{SparqlUpdateRequest, UpdateExecutionReport};
 
 #[cfg(test)]
@@ -356,7 +356,7 @@ impl MutationPipeline {
                 materialisation.consistency = ql.report().clone();
             }
             let ql_refusal = ql.and_then(|candidate| {
-                let base = ReadBasis::of(tx.base()).and_then(|basis| basis.ql.as_deref());
+                let base = PublicationBasis::of(tx.base()).and_then(|basis| basis.ql.as_deref());
                 self.store
                     .dispose(Route::QlCommit {
                         base,
@@ -563,7 +563,7 @@ impl MutationPipeline {
                 let record = read.or_else(|| match &bounds.prepared {
                     crate::dl::bounds::Prepared::Rules(_) => Some(None),
                     crate::dl::bounds::Prepared::Delta(_) => {
-                        crate::service::ReadBasis::left_out(tx.base())
+                        crate::service::PublicationBasis::left_out(tx.base())
                     }
                     crate::dl::bounds::Prepared::Rebuilt(_)
                     | crate::dl::bounds::Prepared::Unavailable => None,
