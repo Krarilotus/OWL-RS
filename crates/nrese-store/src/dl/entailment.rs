@@ -501,16 +501,22 @@ fn pairs<T: Copy>(v: &[T]) -> impl Iterator<Item = (T, T)> + '_ {
 /// tests add to it is watched, not charged.
 type PremiseCopy = Held<Ontology, CopyScratch>;
 
-/// [`PremiseCopy`] of `premise`; `Unknown` where the envelope has no room or `deadline`
-/// passes. Its charge is counted and the copy made a part at a time, each a unit of a poll
-/// of `deadline` ([`nrese_exec::POLL_UNITS`]'s rule).
+/// [`PremiseCopy`] of `premise`; `Unknown` where the envelope has no room, `budget` is
+/// cancelled or `deadline` passes. Its charge is counted and the copy made a part at a time,
+/// each a unit of a poll of both ([`nrese_exec::POLL_UNITS`]'s rule).
 fn copy(premise: &Ontology, budget: &Budget, deadline: Deadline) -> Result<PremiseCopy, Entailed> {
     let scratch = Scratch::new(budget.memory.as_ref());
     #[cfg(test)]
     let scratch = CopyScratch::copy(scratch);
-    let passed = || deadline.passed();
+    let cancelled = || {
+        budget
+            .cancel
+            .as_ref()
+            .is_some_and(nrese_dl::tableau::Cancel::is_cancelled)
+    };
+    let stopped = || cancelled() || deadline.passed();
     let copied = (|| -> Result<PremiseCopy, Stop> {
-        let mut poll = Poll::new(&passed)?;
+        let mut poll = Poll::new(&stopped)?;
         let bytes = nrese_dl::memory::ontology_bytes_within(premise, &mut poll)?;
         Held::build(scratch, |scratch| -> Result<Ontology, Stop> {
             nrese_exec::Meter::charge(scratch, bytes)?;
@@ -519,6 +525,7 @@ fn copy(premise: &Ontology, budget: &Budget, deadline: Deadline) -> Result<Premi
     })();
     let copied = copied.map_err(|stop| match stop {
         Stop::Memory(_) => exhausted(),
+        _ if cancelled() => Entailed::Unknown("cancelled".to_owned()),
         _ => Entailed::Unknown(Limit::Time.reached("the deadline passed")),
     })?;
     #[cfg(test)]

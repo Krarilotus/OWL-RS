@@ -160,12 +160,8 @@ pub(crate) fn rewrite(ontology: &Ontology, poll: &mut Poll<'_>) -> Result<Option
         return Ok(None);
     }
     poll.sort(&mut order)?;
-    let mentions = mention_counts(ontology, poll)?;
-    let mut o = ontology.cloned_within(poll)?;
-    let thing = ExprId(o.classes.intern(ClassExpr::Thing));
     let mut used: HashSet<Term> = HashSet::new();
-    let mut replaced: HashMap<Term, ExprId> = HashMap::new();
-    let mut left_out: HashSet<usize> = HashSet::new();
+    let mut chosen: Vec<(&Definition, &Definition)> = Vec::new();
     for (_, at) in order {
         poll.tick(1)?;
         let (a, b) = pairs[at];
@@ -184,6 +180,19 @@ pub(crate) fn rewrite(ontology: &Ontology, poll: &mut Poll<'_>) -> Result<Option
         };
         debug_assert!(gone.positive != kept.positive);
         used.extend([a.class, b.class]);
+        chosen.push((gone, kept));
+    }
+    // Copied only now, for a replacement.
+    if chosen.is_empty() {
+        return Ok(None);
+    }
+    let mentions = mention_counts(ontology, poll)?;
+    let mut o = ontology.cloned_within(poll)?;
+    let thing = ExprId(o.classes.intern(ClassExpr::Thing));
+    let mut replaced: HashMap<Term, ExprId> = HashMap::new();
+    let mut left_out: HashSet<usize> = HashSet::new();
+    for (gone, kept) in chosen {
+        poll.tick(1)?;
         let kept_class = ExprId(o.classes.intern(ClassExpr::Class(kept.class)));
         replaced.insert(
             gone.class,
@@ -193,9 +202,6 @@ pub(crate) fn rewrite(ontology: &Ontology, poll: &mut Poll<'_>) -> Result<Option
         if free(ontology, kept.key, &mentions) {
             left_out.insert(kept.index);
         }
-    }
-    if replaced.is_empty() {
-        return Ok(None);
     }
     let mut memo: HashMap<ExprId, ExprId> = HashMap::new();
     for index in 0..o.axioms.len() {

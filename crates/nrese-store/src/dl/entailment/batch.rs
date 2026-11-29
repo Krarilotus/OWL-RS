@@ -68,6 +68,9 @@ impl Batch {
         // expression, axiom and test ([`nrese_exec::POLL_UNITS`]'s rule).
         let built = (|| -> Result<_, Stop> {
             let mut poll = Poll::new(stop)?;
+            // Before the compile, so a stop in it holds no program; the probes' axioms add
+            // no diagnostic.
+            let left_out = consistency::left_out_within(ontology, &mut poll)?;
             let mut names = std::collections::HashSet::new();
             let (count, chunk) = (ontology.classes.len() as u32, nrese_exec::POLL_UNITS);
             for start in (0..count).step_by(chunk as usize) {
@@ -146,7 +149,6 @@ impl Batch {
                     &mut poll,
                 )?),
             };
-            let left_out = consistency::left_out_within(ontology, &mut poll)?;
             Ok((probes, prepared, left_out))
         })();
         ontology.axioms.truncate(base);

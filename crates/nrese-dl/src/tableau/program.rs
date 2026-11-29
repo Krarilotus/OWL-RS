@@ -1036,10 +1036,6 @@ impl Program {
                 _ => {}
             }
         }
-        // The tables afresh, an entry per concept and role.
-        self.by_concept.clear();
-        self.by_role.clear();
-        self.keyed.clear();
         self.ensure_tables_within(poll)?;
         self.keyed_by.clear();
         for (index, clause) in self.clauses.iter().enumerate() {

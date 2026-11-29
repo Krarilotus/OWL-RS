@@ -197,14 +197,7 @@ fn consistency_at(
     let status = DlStatus {
         revision: snapshot.revision(),
         consistency: checked.clone(),
-        left_out: Some(
-            left_out(
-                ontology.value(),
-                &consistency::nameless,
-                &mut Poll::unstopped(),
-            )
-            .expect("never stops"),
-        ),
+        left_out: Some(left_out(ontology.value(), &consistency::nameless)),
     };
     crate::service::PublicationBasis::record_dl(snapshot, status.clone());
     if snapshot.same_version(&store.engine().snapshot()) {
@@ -783,9 +776,13 @@ fn annotation_reason(snapshot: &Snapshot, property: u64) -> String {
 /// [`reads_differently`]'s reason where the reader left out what the rules may read, or the
 /// rules read a part otherwise than OWL 2 DL does (a name of two kinds, a structure no axiom
 /// uses: `nrese_owl::Diagnostic::reads_otherwise`), its terms as `name` writes them: what
-/// the premise of the rules' closure tells, `None` where it holds. Each diagnostic read a
-/// unit of `poll`'s.
-pub(crate) fn left_out(
+/// the premise of the rules' closure tells, `None` where it holds.
+pub(crate) fn left_out(ontology: &Ontology, name: &dyn Fn(u64) -> String) -> Option<String> {
+    left_out_within(ontology, name, &mut Poll::unstopped()).expect("never stops")
+}
+
+/// [`left_out`], each diagnostic read a unit of `poll`'s.
+pub(crate) fn left_out_within(
     ontology: &Ontology,
     name: &dyn Fn(u64) -> String,
     poll: &mut nrese_owl::Poll<'_>,
@@ -814,10 +811,7 @@ fn by_ontology(snapshot: &Snapshot, ontology: &Ontology) -> Option<String> {
         let term = snapshot.decode(TermId::from_raw(t));
         term.map_or_else(|| format!("term {t}"), |term| term.to_string())
     };
-    let mut unpolled = Poll::unstopped();
-    if let Some(why) =
-        left_out(ontology, &consistency::nameless, &mut unpolled).expect("never stops")
-    {
+    if let Some(why) = left_out(ontology, &consistency::nameless) {
         return Some(why);
     }
     if let Some(&property) = ontology.annotation_schema.first() {

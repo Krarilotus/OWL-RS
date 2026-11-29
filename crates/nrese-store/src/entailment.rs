@@ -568,9 +568,12 @@ impl StoreService {
         use crate::dl::{Verdict, entailment::Entailed};
         // The process's memory watch stops the check as a cancellation would, and ends it
         // as the store's memory refusal, not as an answer.
+        // Whether it was late is read where the work ends: the watcher's join after it can
+        // wait out the watcher's sleep.
         let watch = self.memory_stop();
-        let decided = crate::dl::gate::cancellable(&|| watch.exceeded(), |cancel| {
-            self.entails_dl_read(snapshot, conclusion, deadline, cancel)
+        let (decided, late) = crate::dl::gate::cancellable(&|| watch.exceeded(), |cancel| {
+            let decided = self.entails_dl_read(snapshot, conclusion, deadline, cancel);
+            (decided, deadline.passed())
         });
         if watch.exceeded()
             && let Some(error) = watch.error(nrese_reasoner::delta::Interrupted::default())
@@ -578,7 +581,7 @@ impl StoreService {
             return Err(error);
         }
         let decided = decided?;
-        if !deadline.passed() {
+        if !late {
             return Ok(decided);
         }
         let late = || nrese_dl::limits::Limit::Time.reached("the deadline passed");

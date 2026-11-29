@@ -1662,7 +1662,7 @@ fn afresh(store: &StoreService, snapshot: &Snapshot) -> Rebuilt {
     let prepared = (|| -> Result<_, nrese_exec::Stop> {
         let mut poll = nrese_owl::Poll::new(&early)?;
         let nameless = &super::consistency::nameless;
-        let left_out = super::query::left_out(&ontology, nameless, &mut poll)?;
+        let left_out = super::query::left_out_within(&ontology, nameless, &mut poll)?;
         PublicationBasis::record_left_out(snapshot, left_out);
         if routed_to_rules_within(&ontology, &mut poll)? && !store.lists_left_out(snapshot) {
             let lookup =
