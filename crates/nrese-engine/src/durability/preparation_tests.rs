@@ -135,9 +135,17 @@ fn prepared_prefix_checks_terms_by_kind_and_freezes_its_length() {
     let dir = tempfile::tempdir().unwrap();
     let engine = Engine::open(dir.path(), config()).unwrap();
     commit(&engine, 1).unwrap();
-    let inline = inference(&engine, 9876);
+    let load = engine.bulk_load(BulkMode::Append);
+    load.add(&[quad(10), quad(11)]);
+    let predicate = NamedNode::new_unchecked("http://example.com/rule-constant");
+    let inline = EncodedTriple {
+        predicate: load.intern(TermRef::NamedNode(predicate.as_ref())),
+        ..inference(&engine, 9876)
+    };
+    let mut inferred = inferred_quad(9876);
+    inferred.predicate = predicate;
     let late = NamedNode::new_unchecked("http://example.com/late");
-    let rebuild = Route::Built.load(&engine).rematerialisation();
+    let rebuild = load.prepare().unwrap().rematerialisation();
     let late_id = rebuild.intern(late.as_ref().into());
     let certificate: Certificate = Arc::new(17_u64);
     let prepared = rebuild
@@ -147,7 +155,7 @@ fn prepared_prefix_checks_terms_by_kind_and_freezes_its_length() {
     prepared.adopt().unwrap();
     assert_eq!(
         contents(&engine),
-        HashSet::from([quad(1), quad(10), quad(11), inferred_quad(9876)])
+        HashSet::from([quad(1), quad(10), quad(11), inferred.clone()])
     );
     let live = engine.snapshot();
     assert_eq!(live.asserted_identity(), asserted);
@@ -174,7 +182,7 @@ fn prepared_prefix_checks_terms_by_kind_and_freezes_its_length() {
     let reopened = Engine::open(dir.path(), config()).unwrap();
     assert_eq!(
         contents(&reopened),
-        HashSet::from([quad(1), quad(3), quad(10), quad(11), inferred_quad(9876)])
+        HashSet::from([quad(1), quad(3), quad(10), quad(11), inferred])
     );
 }
 

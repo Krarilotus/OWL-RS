@@ -8,8 +8,8 @@
 //! they first occur in the input (dense ids, the same at any thread count, their text left
 //! where it was interned), renumbers the quads, sorts once in parallel, builds the base
 //! run directly (no transaction hash sets, no per-quad existence checks against an empty
-//! base) and publishes one revision. A load dropped unfinished leaves the dictionary as
-//! it was.
+//! base) and publishes one revision. Dropping a load before preparation discards its
+//! pending terms. Program constants interned explicitly stay in the dictionary.
 //!
 //! Memory: in a durable store with `map_checkpoints`, a load into an empty store or one
 //! replacing its data is bounded by `bulk_load_memory`: past it, quads are sorted in chunks
@@ -125,6 +125,12 @@ impl<'e> BulkLoad<'e> {
     /// Proof that this load holds the writer slot.
     pub fn writer(&self) -> super::WriterHeld<'_> {
         super::WriterHeld::new()
+    }
+
+    /// Interns a program constant under the writer slot, before the load's prefix is
+    /// written. Use this when compiling rules for a rebuild over the prepared load.
+    pub fn intern(&self, term: nrese_rdf::TermRef<'_>) -> crate::TermId {
+        self.engine.shared.dictionary.intern(term)
     }
 
     /// Adds a batch of quads as the next of this load's own numbering (chunk 0): in the
@@ -660,8 +666,9 @@ impl<'e> Prepared<'e> {
     }
 
     /// Rebuilds the inferred stack over this version under the same writer hold. For a
-    /// staged load, compile the program before preparing the load so its terms are in the
-    /// checkpoint prefix. The rebuild takes over that prefix and its checkpoint hold.
+    /// staged load, compile the program with [`BulkLoad::intern`] before preparing the
+    /// load so the terms are in the prefix. The rebuild takes over that prefix and its
+    /// checkpoint hold.
     pub fn rematerialisation(self) -> Rematerialisation<'e> {
         let Self {
             snapshot,
