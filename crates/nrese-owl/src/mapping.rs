@@ -76,6 +76,7 @@ pub struct Source {
 }
 
 /// An ontology whose axiom list holds its plain assertions.
+/// Construct it from complete assertion data, since a [`Folded`]'s fields omit plain assertions.
 pub type Ontology = OntologyData<()>;
 
 /// The non-plain axioms and the evidence gathered for assertions left in RDF.

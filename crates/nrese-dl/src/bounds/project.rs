@@ -55,7 +55,7 @@ fn components(body: &[Atom], x: Option<Slot>) -> (Vec<Atom>, Vec<Vec<Atom>>) {
     (core, parts.into_iter().map(|(_, atoms)| atoms).collect())
 }
 
-impl Compiler<'_> {
+impl<A> Compiler<'_, A> {
     /// Adds `body → head`, with the body cut where its components are independent of a
     /// head atom (see the module docs). `x` is the clause's centre.
     pub(super) fn emit(

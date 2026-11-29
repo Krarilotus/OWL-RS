@@ -36,7 +36,7 @@ use nrese_dl::bounds;
 use nrese_engine::{
     CountedSnapshot, GraphSelector, QuadPattern, ReadModel, Snapshot, TermId, TripleVersion,
 };
-use nrese_owl::{Normalised, ReadView};
+use nrese_owl::{NormalisedData, ReadView};
 use nrese_rdf::{LiteralRef, NamedNodeRef, TermRef};
 use nrese_reasoner::delta::{self, Base, VisitsBase};
 use nrese_reasoner::eval::{GroundProgram, Poller, Probe, Schema, Stop, Stopped, Visit};
@@ -667,9 +667,9 @@ impl Upper {
     /// ontology was read from). `resolve` gives U1's own terms their ids (`None`: not in
     /// a replica's dictionary yet, and U1 isn't available); `stop` ends the evaluation (U1
     /// is then not available). O(the closure).
-    pub fn build(
+    pub fn build<A>(
         ontology: &ReadView,
-        normalised: &Normalised,
+        normalised: &NormalisedData<A>,
         view: &Snapshot,
         resolve: &dyn Fn(TermRef<'_>) -> Option<TermId>,
         stop: Stop<'_>,

@@ -55,7 +55,7 @@ fn mentions(atom: &BodyAtom, var: Var) -> bool {
 /// An at-most atom of a head: its role, filler and centre.
 type AtMost = (ObjProp, Filler, Slot);
 
-impl Compiler<'_> {
+impl<A> Compiler<'_, A> {
     pub(super) fn concept(&self, c: Concept) -> Term {
         match c {
             Concept::Named(t) => t,

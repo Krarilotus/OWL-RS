@@ -31,7 +31,7 @@ use nrese_exec::Stop;
 
 use crate::automata::Nfa;
 use crate::clauses::{
-    BodyAtom, Clause, Concept, Filler, FreshOf, HeadAtom, Normalised, SafeRule, Var,
+    BodyAtom, Clause, Concept, Filler, FreshOf, HeadAtom, Normalised, NormalisedData, SafeRule, Var,
 };
 use crate::mapping::{AssertionEvidence, Ontology, OntologyData, ReadView};
 use crate::model::{
@@ -99,11 +99,11 @@ pub fn normalise_with(ontology: &Ontology, options: Options) -> Normalised {
 /// The clauses and facts of `ontology` within a task's limits: `poll`'s stop is polled
 /// every [`nrese_exec::POLL_UNITS`] units of work ([`nrese_exec::POLL_UNITS`] says what
 /// may lie between two polls). Stopped, it is that stop, never a partial normalisation.
-pub fn normalise_within<A: AssertionEvidence>(
+pub fn normalise_within<A: AssertionEvidence + Default>(
     ontology: &OntologyData<A>,
     options: Options,
     poll: &mut Poll<'_>,
-) -> Result<Normalised, Stop> {
+) -> Result<NormalisedData<A>, Stop> {
     let rewritten = rewrite_universal(ontology, poll)?;
     let ontology = rewritten.as_ref().map_or(ontology, |r| &r.ontology);
     let complemented = match options.complements {
@@ -125,7 +125,7 @@ pub fn normalise_within<A: AssertionEvidence>(
         ontology.classes.cloned_within(poll)?,
         ontology.ranges.cloned_within(poll)?,
     );
-    let mut n = Normaliser::new(ontology, &universal, poll, mentions, copies);
+    let mut n = Normaliser::<A>::new(ontology, &universal, poll, mentions, copies);
     n.expand_up_to = options.expand_at_most_up_to.min(Options::MAX_EXPANSION);
     n.exact_provenance = options.exact_provenance;
     n.max_clause_variables = options.max_clause_variables;
@@ -309,7 +309,7 @@ impl Step {
     }
 }
 
-struct Normaliser<'a, 's> {
+struct Normaliser<'a, 's, A> {
     ontology: &'a ReadView,
     /// The task's stop, polled by units of work.
     poll: &'a mut Poll<'s>,
@@ -330,7 +330,7 @@ struct Normaliser<'a, 's> {
     distributed: HashMap<usize, usize>,
     classes: Interner<ClassExpr>,
     ranges: Interner<DataRange>,
-    out: Normalised,
+    out: NormalisedData<A>,
     queue: Vec<Gci>,
     positive: HashMap<ExprId, u32>,
     negative: HashMap<ExprId, u32>,
@@ -373,7 +373,7 @@ struct Normaliser<'a, 's> {
     mentions: Mentions,
 }
 
-impl<'a, 's> Normaliser<'a, 's> {
+impl<'a, 's, A: Default> Normaliser<'a, 's, A> {
     /// `extra`: role inclusions beside the ontology's, each with its axiom; `mentions`: the
     /// ontology's; `copies`: its classes and ranges, copied to intern into.
     fn new(
@@ -394,7 +394,7 @@ impl<'a, 's> Normaliser<'a, 's> {
             distributed: HashMap::new(),
             classes: copies.0,
             ranges: copies.1,
-            out: Normalised::default(),
+            out: NormalisedData::default(),
             queue: Vec::new(),
             positive: HashMap::new(),
             negative: HashMap::new(),
@@ -454,7 +454,7 @@ impl<'a, 's> Normaliser<'a, 's> {
     }
 
     /// `item` onto one of the output's lists.
-    fn put<T>(&mut self, list: fn(&mut Normalised) -> &mut Vec<T>, item: T) {
+    fn put<T>(&mut self, list: fn(&mut NormalisedData<A>) -> &mut Vec<T>, item: T) {
         list(&mut self.out).push(item);
     }
 
@@ -2278,7 +2278,7 @@ impl<'a, 's> Normaliser<'a, 's> {
         nfa
     }
 
-    fn finish(self) -> Normalised {
+    fn finish(self) -> NormalisedData<A> {
         let mut out = self.out;
         out.classes = self.classes;
         out.ranges = self.ranges;
