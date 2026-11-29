@@ -3,6 +3,7 @@
 //! on a sample ontology and on random ones.
 
 mod functional;
+mod header_scan;
 mod list_cells;
 mod membership;
 mod order;
