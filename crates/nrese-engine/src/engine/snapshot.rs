@@ -466,6 +466,19 @@ impl Snapshot {
         }
     }
 
+    /// Charges shared by the prepared version and any of its derived snapshots.
+    pub(super) fn keep_preparation(&mut self, reservation: nrese_exec::Reservation) {
+        self.held = Held::new(Vec::new(), reservation);
+    }
+
+    pub(super) fn preparation_charge(&self) -> Held {
+        self.held.clone()
+    }
+
+    pub(super) fn preparation_charge_overhead() -> usize {
+        Held::overhead(0)
+    }
+
     /// The capability to admit into state other operations reach, for a published snapshot
     /// alone ([`Self::admission`]'s `Shared`); `None` for a pending, private, staged or
     /// added-to one, which computes for its request or keeps it in its own version instead.

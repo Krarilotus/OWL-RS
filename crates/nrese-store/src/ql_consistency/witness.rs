@@ -193,6 +193,8 @@ impl Evidence for OwlValues {
         left: (Term, Option<&Value>),
         right: (Term, Option<&Value>),
     ) -> Option<bool> {
+        #[cfg(test)]
+        super::tests::IDENTITY_READS.with(|count| count.set(count.get() + 1));
         Some(left.1? == right.1?)
     }
 }
@@ -337,6 +339,12 @@ fn data_at_source(
         let mut groups = BTreeMap::<&Value, Vec<usize>>::new();
         let mut unkeyed = Vec::new();
         for (index, fact) in facts.iter().enumerate() {
+            if !supers[index]
+                .iter()
+                .any(|property| disjoint.contains_key(property.as_str()))
+            {
+                continue;
+            }
             if let Some(key) = evidence.value_key(fact.term, fact.value.as_ref()) {
                 groups.entry(key).or_default().push(index);
             } else {
@@ -345,6 +353,8 @@ fn data_at_source(
         }
         let mut property_pairs = BTreeMap::new();
         let mut read_pair = |i: usize, j: usize| {
+            #[cfg(test)]
+            super::tests::DATA_IDENTITY_PAIRS.with(|count| count.set(count.get() + 1));
             let (i, j) = (i.min(j), i.max(j));
             let (left, right) = (&facts[i], &facts[j]);
             if left.term == right.term {
@@ -382,10 +392,8 @@ fn data_at_source(
             }
         }
         for (offset, &i) in unkeyed.iter().enumerate() {
-            for j in 0..facts.len() {
-                if unkeyed[..=offset].binary_search(&j).is_err() {
-                    read_pair(i, j);
-                }
+            for &j in groups.values().flatten().chain(&unkeyed[offset + 1..]) {
+                read_pair(i, j);
             }
         }
     }

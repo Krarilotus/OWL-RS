@@ -15,6 +15,119 @@ pub(super) const PREFIXES: &str = "
     @prefix owl: <http://www.w3.org/2002/07/owl#> .
     @prefix xsd: <http://www.w3.org/2001/XMLSchema#> .";
 
+thread_local! {
+    pub(super) static IDENTITY_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(super) static DATA_IDENTITY_PAIRS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(super) static DATA_DISJOINTNESS_PAIRS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[test]
+fn distinct_data_values_bound_disjointness_work() {
+    use std::fmt::Write as _;
+
+    const VALUES: usize = 10_000;
+    let mut assertions = format!("{DATA_PROPERTIES} {DATA_DISJOINT}\n");
+    for value in 0..VALUES {
+        let property = if value % 2 == 0 { "p" } else { "q" };
+        writeln!(assertions, ":a :{property} {value} .").unwrap();
+    }
+    for (extra, expected) in [
+        ("", Verdict::Consistent),
+        (":a :q 0 .", Verdict::Inconsistent),
+    ] {
+        IDENTITY_READS.with(|count| count.set(0));
+        DATA_DISJOINTNESS_PAIRS.with(|count| count.set(0));
+        let result = assess(&format!("{assertions}{extra}"));
+        assert_eq!(result.verdict(), expected);
+        assert_eq!(result.clash().is_some(), expected == Verdict::Inconsistent);
+        let reads = IDENTITY_READS.with(std::cell::Cell::get);
+        let pairs = DATA_DISJOINTNESS_PAIRS.with(std::cell::Cell::get);
+        assert!(
+            reads <= VALUES && pairs <= VALUES,
+            "pair work exceeds the linear bound: {reads} identity reads and {pairs} kernel pairs"
+        );
+    }
+
+    let mut unrelated = format!("{DATA_PROPERTIES} {DATA_DISJOINT} :r a owl:DatatypeProperty .\n");
+    for value in 0..VALUES {
+        writeln!(unrelated, r#":a :r "{value}"^^:custom ."#).unwrap();
+    }
+    let snapshot = dataset([unrelated]);
+    let ontology =
+        source::read_snapshot(&snapshot, &Budget::unlimited(), &Treatments::default()).unwrap();
+    DATA_IDENTITY_PAIRS.with(|count| count.set(0));
+    let (_, selected) = admission::read(
+        &ontology,
+        &|term| match snapshot.decode(TermId::from_raw(term)).unwrap() {
+            RdfTerm::NamedNode(iri) => iri.into_string(),
+            term => term.to_string(),
+        },
+        &|| false,
+        &OwlValues,
+    )
+    .unwrap();
+    assert_eq!(selected.data.len(), VALUES);
+    assert!(selected.data.iter().all(|fact| fact.value.is_none()));
+    assert_eq!(
+        DATA_IDENTITY_PAIRS.with(std::cell::Cell::get),
+        0,
+        "unrelated opaque values must generate no identity comparisons"
+    );
+}
+
+#[test]
+fn disjoint_data_properties_follow_owl_value_identity() {
+    let cases = [
+        (
+            "signed float zeros",
+            r#""+0"^^xsd:float"#,
+            r#""-0"^^xsd:float"#,
+            Verdict::Consistent,
+        ),
+        (
+            "float NaNs",
+            r#""NaN"^^xsd:float"#,
+            r#""NaN"^^xsd:float"#,
+            Verdict::Inconsistent,
+        ),
+        (
+            "integer and decimal",
+            r#""1"^^xsd:integer"#,
+            r#""1.0"^^xsd:decimal"#,
+            Verdict::Inconsistent,
+        ),
+        (
+            "float and integer",
+            r#""1"^^xsd:float"#,
+            r#""1"^^xsd:integer"#,
+            Verdict::Consistent,
+        ),
+        (
+            "language-tag case",
+            r#""a"@en"#,
+            r#""a"@EN"#,
+            Verdict::Inconsistent,
+        ),
+        (
+            "plain and tagged strings",
+            r#""a""#,
+            r#""a"@en"#,
+            Verdict::Consistent,
+        ),
+    ];
+    for (case, left, right, expected) in cases {
+        let assessment = assess(&format!(
+            "{DATA_PROPERTIES} {DATA_DISJOINT} :a :p {left} ; :q {right} ."
+        ));
+        assert_eq!(assessment.verdict(), expected, "{case}");
+        assert_eq!(
+            assessment.clash().is_some(),
+            expected == Verdict::Inconsistent,
+            "{case}"
+        );
+    }
+}
+
 pub(super) fn dataset(batches: impl IntoIterator<Item = impl AsRef<str>>) -> Snapshot {
     let store = StoreService::new(StoreConfig::in_memory()).unwrap();
     for batch in batches {
@@ -662,7 +775,6 @@ fn decides_fixed_witnesses() {
     use Cause::*;
     use Verdict::*;
     let mut failures = Vec::new();
-    let mut values = Vec::new();
     for line in include_str!("witnesses.tsv").lines() {
         let mut row = line.splitn(4, '\t');
         let name = row.next().unwrap();
@@ -688,7 +800,6 @@ fn decides_fixed_witnesses() {
             })
             .collect();
         let snapshot = dataset([row.next().unwrap()]);
-        collect_identity_values(&snapshot, &mut values);
         let assessment = decide(
             &snapshot,
             Binding {
@@ -710,48 +821,7 @@ fn decides_fixed_witnesses() {
             ));
         }
     }
-    assert_identity_keys(&values);
     assert!(failures.is_empty(), "{}", failures.join("\n"));
-}
-
-fn collect_identity_values(snapshot: &Snapshot, values: &mut Vec<nrese_xsd::owl::Value>) {
-    let quads = snapshot
-        .scan_sorted_in(
-            nrese_engine::ReadModel::Asserted,
-            &nrese_engine::QuadPattern::all(),
-            nrese_engine::quad::Permutation::Spog,
-        )
-        .unwrap();
-    for quad in quads {
-        let Some(RdfTerm::Literal(literal)) = snapshot.decode(quad.object) else {
-            continue;
-        };
-        let Some(datatype) = Datatype::from_iri(literal.datatype().as_str()) else {
-            continue;
-        };
-        values.extend(nrese_xsd::owl::Value::parse(
-            literal.value(),
-            datatype,
-            literal.language(),
-        ));
-    }
-}
-
-fn assert_identity_keys(values: &[nrese_xsd::owl::Value]) {
-    for (i, left) in values.iter().enumerate() {
-        for (j, right) in values.iter().enumerate() {
-            let (i, j) = (i as Term, j as Term);
-            let left_key = OwlValues.value_key(i, Some(left)).expect("exact value key");
-            let right_key = OwlValues
-                .value_key(j, Some(right))
-                .expect("exact value key");
-            assert_eq!(
-                OwlValues.identical((i, Some(left)), (j, Some(right))),
-                Some(left_key == right_key),
-                "{left:?} and {right:?}"
-            );
-        }
-    }
 }
 
 #[derive(Clone, Debug)]

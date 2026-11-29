@@ -6,9 +6,9 @@
 //! them in its page cache while there is room, and can drop them again, as it does for
 //! QLever's or LMDB's files. Restart maps the file instead of copying it.
 //!
-//! Safety rests on the files never changing while mapped: a checkpoint is written to a
-//! temporary file, synced and renamed, never written again, and the engine holds the
-//! directory's lock. Deleting a mapped file (an older checkpoint) is fine on Unix, where
+//! Safety rests on the files never changing while mapped. The engine holds the directory's
+//! lock. A finished checkpoint is immutable. A staged prefix must be unmapped before the
+//! writer can append to it or rename it. Deleting a mapped file is fine on Unix, where
 //! the pages stay valid until unmapped; on Windows the deletion fails while it is mapped,
 //! and the file is removed at a later checkpoint.
 
@@ -24,7 +24,8 @@ pub(crate) type Map = Arc<memmap2::Mmap>;
 /// Maps `path` read-only.
 pub(crate) fn map(path: &Path) -> std::io::Result<Map> {
     let file = File::open(path)?;
-    // SAFETY: checkpoint files are immutable once renamed into place (module docs).
+    // SAFETY: finished checkpoints are immutable, and completion of a staged prefix checks
+    // that it can drop the mapping before writing to the file (module docs).
     let map = unsafe { memmap2::Mmap::map(&file)? };
     Ok(Arc::new(map))
 }

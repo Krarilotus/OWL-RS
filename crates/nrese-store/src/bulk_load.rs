@@ -259,7 +259,7 @@ pub(crate) fn bulk_load(
     }
     // Remove the marker durably before writing the checkpoint. Readers still see the old
     // version's record until the new data and any carried hold publish together.
-    let summary = load.finish_with(|writer| {
+    let prepared = load.prepare_with(|writer| {
         let withheld = invalidate(writer, receipt).map_err(|error| match error {
             StoreError::Io(error) => nrese_engine::EngineError::Io(error),
             error => nrese_engine::EngineError::Io(std::io::Error::other(error.to_string())),
@@ -268,6 +268,12 @@ pub(crate) fn bulk_load(
         crate::service::hooks::run(&crate::service::hooks::AFTER_INVALIDATION);
         Ok(withheld)
     });
+    let summary = prepared
+        .and_then(|load| {
+            let certificate = load.snapshot().certificate().cloned();
+            load.adopt(certificate)
+        })
+        .map(|finished| finished.summary());
     let published = run.publication.installed();
     if !published && let Ok(summary) = &summary {
         *run.completion.unchanged.lock() = Some(summary.revision);

@@ -2,6 +2,8 @@
 //! publication or rotation that fails at a durable step never costs a commit acknowledged
 //! after it.
 
+mod checkpoint_compatibility;
+
 use std::cell::Cell;
 use std::collections::HashSet;
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -449,6 +451,126 @@ fn a_failed_publication_never_costs_a_later_acknowledged_commit() {
         );
     }
     assert!(failures.is_empty(), "{failures:#?}");
+}
+
+/// Spec: a prepared publication interrupted by WAL rotation (row 0) recovers P;
+/// after checkpoint placement (rows 4 and 4a) it recovers R, even before the live
+/// install; after installation (row 5) it also serves R live. A remap failure after
+/// placement (row 4) keeps P live and refuses writes until reopen.
+#[test]
+fn prepared_publication_recovers_the_complete_revision() {
+    use crate::fault_points::BulkInstallFailure;
+
+    #[derive(Clone, Copy, Debug)]
+    enum Cut {
+        Rotation,
+        Rename,
+        BeforeInstall,
+        AfterInstall,
+        Remap,
+    }
+
+    let mut wrong = Vec::new();
+    for publication in [
+        Publication::Load(BulkMode::Append),
+        Publication::Load(BulkMode::Replace),
+        Publication::Spilled,
+        Publication::Rematerialisation,
+    ] {
+        for cut in [
+            Cut::Rotation,
+            Cut::Rename,
+            Cut::BeforeInstall,
+            Cut::AfterInstall,
+            Cut::Remap,
+        ] {
+            // A standalone rebuild uses the existing whole-image writer and can
+            // still install the version it built if mapping that image fails.
+            if matches!(
+                (cut, publication),
+                (Cut::Remap, Publication::Rematerialisation)
+            ) {
+                continue;
+            }
+            let row = format!("{publication:?} at {cut:?}");
+            let dir = tempfile::tempdir().unwrap();
+            let engine = Engine::open(dir.path(), publication.config()).unwrap();
+            commit(&engine, 1).unwrap();
+            engine.checkpoint().unwrap();
+            // A nonempty WAL forces rotation on this publication.
+            commit(&engine, 3).unwrap();
+
+            match cut {
+                Cut::Rotation => fault::FAIL_SEGMENT_PLACED.set(true),
+                Cut::Rename => fault::FAIL_DIR_SYNC.set(true),
+                Cut::BeforeInstall => fault::PANIC_AT_VERSION_INSTALL.set(true),
+                Cut::Remap => fault::FAIL_MAP.set(true),
+                Cut::AfterInstall => (),
+            };
+            let after_install =
+                matches!(cut, Cut::AfterInstall).then(|| BulkInstallFailure::arm(dir.path()));
+            let result = catch_unwind(AssertUnwindSafe(|| publication.run(&engine)));
+            fault::FAIL_SEGMENT_PLACED.set(false);
+            fault::FAIL_DIR_SYNC.set(false);
+            fault::PANIC_AT_VERSION_INSTALL.set(false);
+            fault::FAIL_MAP.set(false);
+            drop(after_install);
+
+            let p = HashSet::from([quad(1), quad(3)]);
+            let mut r = publication.holds();
+            if matches!(
+                publication,
+                Publication::Load(BulkMode::Append) | Publication::Rematerialisation
+            ) {
+                r.insert(quad(3));
+            }
+            let live = (engine.snapshot().revision(), contents(&engine));
+            let next = if matches!(cut, Cut::AfterInstall) {
+                None
+            } else {
+                Some(commit(&engine, 20))
+            };
+            drop(engine);
+            let reopened = Engine::open(dir.path(), publication.config()).unwrap();
+            let recovered = (reopened.snapshot().revision(), contents(&reopened));
+            let expected = match cut {
+                Cut::Rotation => (2, p.clone()),
+                _ => (3, r.clone()),
+            };
+            if recovered != expected {
+                wrong.push(format!(
+                    "{row}: reopened {recovered:?}, expected {expected:?}"
+                ));
+            }
+            let expected_live = match cut {
+                Cut::AfterInstall => (3, r),
+                _ => (2, p),
+            };
+            if live != expected_live {
+                wrong.push(format!("{row}: live {live:?}, expected {expected_live:?}"));
+            }
+            let expected_result = match (&cut, &result) {
+                (Cut::Rotation | Cut::AfterInstall, Ok(Err(EngineError::Io(_)))) => true,
+                (
+                    Cut::Rename | Cut::Remap,
+                    Ok(Err(EngineError::CommitUnsettled { revision: 3 })),
+                ) => true,
+                (Cut::BeforeInstall, Err(panic)) => {
+                    panic_text(panic.as_ref()) == fault::VERSION_INSTALL_PANIC
+                }
+                _ => false,
+            };
+            if !expected_result {
+                wrong.push(format!("{row}: unexpected publication result {result:?}"));
+            }
+            if let Some(next) = next
+                && !matches!(next, Err(EngineError::WalPoisoned))
+            {
+                wrong.push(format!("{row}: next write should be fenced, got {next:?}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
 fn small_segments() -> EngineConfig {

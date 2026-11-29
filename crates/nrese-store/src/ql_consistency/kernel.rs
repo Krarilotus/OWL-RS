@@ -846,12 +846,14 @@ impl ABox {
         keys: &mut KeySupports,
     ) {
         // Range membership and disjoint properties on asserted values.
+        let disjoint_properties = std::cell::OnceCell::new();
         let mut values = BTreeMap::<&Value, Vec<&String>>::new();
         for a in atoms {
             let Atom::Data(d, v) = a else { continue };
             #[cfg(test)]
             DATA_KEY_ATOMS.with(|count| count.set(count.get() + 1));
-            for e in c.upd.get(d).into_iter().flatten() {
+            let Some(supers) = c.upd.get(d) else { continue };
+            for e in supers {
                 for g in c.rng.get(e).into_iter().flatten() {
                     if !datatype::meet(g).is_some_and(|t| datatype::member(v, t)) {
                         keys.entry(ClashKey::new(range_denial(e, g), vec![x.to_owned()]))
@@ -860,7 +862,18 @@ impl ABox {
                     }
                 }
             }
-            if !c.disd.is_empty() {
+            if !c.disd.is_empty()
+                && supers.iter().any(|property| {
+                    disjoint_properties
+                        .get_or_init(|| {
+                            c.disd
+                                .iter()
+                                .map(|(left, _)| left.as_str())
+                                .collect::<BTreeSet<_>>()
+                        })
+                        .contains(property.as_str())
+                })
+            {
                 values.entry(v).or_default().push(d);
             }
         }
@@ -868,6 +881,8 @@ impl ABox {
         for (value, properties) in values {
             for (i, &left) in properties.iter().enumerate() {
                 for &right in &properties[i + 1..] {
+                    #[cfg(test)]
+                    super::tests::DATA_DISJOINTNESS_PAIRS.with(|count| count.set(count.get() + 1));
                     let (left, right) = (left.min(right), left.max(right));
                     let denials = property_pairs.entry((left, right)).or_insert_with(|| {
                         c.upd
@@ -879,7 +894,7 @@ impl ABox {
                                     .get(right)
                                     .into_iter()
                                     .flatten()
-                                    .filter(move |b| c.disd.contains(&(a.clone(), (*b).clone())))
+                                    .filter(move |&b| c.disd.contains(&(a.clone(), b.clone())))
                                     .map(move |b| disjoint_data(a, b))
                             })
                             .collect::<Vec<_>>()

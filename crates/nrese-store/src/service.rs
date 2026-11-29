@@ -1704,7 +1704,8 @@ impl StoreService {
                 }
                 Some(self.read_basis(None, self.supports.generation(), None, None, receipt))
             };
-        let finished = rematerialisation.finish_held(Vec::new(), None, basis)?;
+        let prepared = rematerialisation.prepare(Vec::new(), None, basis.clone())?;
+        let finished = prepared.adopt(basis)?;
         Ok(finished.summary().inferred_deleted)
     }
 
@@ -3961,7 +3962,9 @@ impl StoreService {
         if let Some(record) = publication {
             rematerialisation.note_publication(record.note(receipt));
         }
-        let finished = rematerialisation.finish_held(closure.inferred, reading, Some(record))?;
+        let prepared =
+            rematerialisation.prepare(closure.inferred, reading, Some(record.clone()))?;
+        let finished = prepared.adopt(Some(record))?;
         let summary = finished.summary();
         let published = self.engine.snapshot();
         let consistency = self

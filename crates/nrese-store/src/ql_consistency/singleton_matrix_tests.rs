@@ -1,7 +1,6 @@
 #[test]
 fn baseline_matrix_and_flips() {
     let mut observed = Vec::new();
-    let mut identity_values = Vec::new();
     const POSITIVE: &str = r#"
         :A a owl:Class . :B a owl:Class . :C a owl:Class .
         :r a owl:ObjectProperty, owl:TransitiveProperty .
@@ -155,7 +154,6 @@ fn baseline_matrix_and_flips() {
     let budget = Budget::unlimited();
     for (id, axioms) in rows {
         let snapshot = dataset([[POSITIVE, S, D, E, axioms].join("\n")]);
-        collect_identity_values(&snapshot, &mut identity_values);
         let mut unresolved = BTreeSet::new();
         if id == "unresolved_import" {
             let iri = NamedNodeRef::new_unchecked("urn:test:unread");
@@ -235,10 +233,6 @@ fn baseline_matrix_and_flips() {
             format!("{:?}", result.omissions.causes),
         ));
     }
-
-    let numerics = dataset([SAME_NUMBER]);
-    collect_identity_values(&numerics, &mut identity_values);
-    assert_identity_keys(&identity_values);
 
     let expected = include_str!("singleton_matrix.tsv").lines().skip(1);
     let mut expected_count = 0;

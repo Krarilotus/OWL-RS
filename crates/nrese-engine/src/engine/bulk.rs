@@ -8,8 +8,8 @@
 //! they first occur in the input (dense ids, the same at any thread count, their text left
 //! where it was interned), renumbers the quads, sorts once in parallel, builds the base
 //! run directly (no transaction hash sets, no per-quad existence checks against an empty
-//! base) and publishes one revision. A load dropped unfinished leaves the dictionary as
-//! it was.
+//! base) and publishes one revision. Dropping a load before preparation discards its
+//! pending terms. Program constants interned explicitly stay in the dictionary.
 //!
 //! Memory: in a durable store with `map_checkpoints`, a load into an empty store or one
 //! replacing its data is bounded by `bulk_load_memory`: past it, quads are sorted in chunks
@@ -127,6 +127,12 @@ impl<'e> BulkLoad<'e> {
         super::WriterHeld::new()
     }
 
+    /// Interns a program constant under the writer slot, before the load's prefix is
+    /// written. Use this when compiling rules for a rebuild over the prepared load.
+    pub fn intern(&self, term: nrese_rdf::TermRef<'_>) -> crate::TermId {
+        self.engine.shared.dictionary.intern(term)
+    }
+
     /// Adds a batch of quads as the next of this load's own numbering (chunk 0): in the
     /// order the calls come, which is the input's where one thread adds.
     pub fn add(&self, quads: &[Quad]) {
@@ -223,6 +229,24 @@ impl<'e> BulkLoad<'e> {
         self,
         before_publish: impl FnOnce(super::WriterHeld<'_>) -> EngineResult<Option<super::Certificate>>,
     ) -> EngineResult<CommitSummary> {
+        let prepared = self.prepare_with(before_publish)?;
+        let certificate = prepared.snapshot().certificate().cloned();
+        prepared
+            .adopt(certificate)
+            .map(|finished| finished.summary())
+    }
+
+    /// Builds a load without publishing it. The prepared load still holds the writer slot.
+    pub fn prepare(self) -> EngineResult<Prepared<'e>> {
+        self.prepare_with(|_| Ok(None))
+    }
+
+    /// Prepares a load, calling `before_stage` for a changed load before writing its prefix.
+    /// The prepared snapshot reads under the callback's certificate.
+    pub fn prepare_with(
+        self,
+        before_stage: impl FnOnce(super::WriterHeld<'_>) -> EngineResult<Option<super::Certificate>>,
+    ) -> EngineResult<Prepared<'e>> {
         // A load that spilled sends what is left as its last chunk.
         if self.spiller.lock().is_some() {
             self.spill(true);
@@ -248,6 +272,12 @@ impl<'e> BulkLoad<'e> {
         // nothing that waits for that slot waits for the load's parallel work.
         let base = shared.snapshot();
         let started = Instant::now();
+        let hold = WriteHold {
+            engine,
+            publication,
+            _huge_pages,
+            slot: _slot,
+        };
         let spilled = match (spill_failed.into_inner(), spiller.into_inner()) {
             (Some(error), spiller) => {
                 // Joined, its directory gone, while the writer slot is held.
@@ -292,8 +322,8 @@ impl<'e> BulkLoad<'e> {
         renumbered?;
         if let Some(spill) = spilled {
             // A load spills only what it holds: it publishes.
-            let certificate = before_publish(super::WriterHeld::new())?;
-            return publish_spilled(engine, spill, current, started, certificate, publication);
+            let certificate = before_stage(super::WriterHeld::new())?;
+            return publish_spilled(hold, spill, current, started, certificate);
         }
         // By radix over the bits the ids use ([`nrese_exec::sort`]).
         nrese_exec::heap::phase("load: sorting");
@@ -323,7 +353,6 @@ impl<'e> BulkLoad<'e> {
                         previous: current.committed_micros,
                     },
                     dictionary_len: shared.dictionary.len(),
-                    certificate: None,
                 };
                 (next, summary)
             }
@@ -422,37 +451,59 @@ impl<'e> BulkLoad<'e> {
             }
         };
         if summary.inserted + summary.deleted + summary.inferred_deleted == 0 {
-            shared.acknowledge_unchanged()?;
-            return Ok(CommitSummary {
+            let summary = CommitSummary {
                 revision: current.revision,
                 ..summary
+            };
+            return Ok(Prepared {
+                snapshot: candidate(shared, current.copy_data()),
+                install: Install::Unchanged,
+                summary,
+                operation: Operation::None,
+                hold,
             });
         }
 
-        // The version's certificate, from the caller under the writer slot: built in, never
-        // installed after.
-        let mut next = next;
-        let installed = before_publish(super::WriterHeld::new())?;
-        match &mut next {
-            Next::Built(version, _) => version.certificate = installed,
-            Next::Streamed { certificate, .. } => *certificate = installed,
-        }
+        let certificate = before_stage(super::WriterHeld::new())?;
         let built = started.elapsed();
-        publish(engine, next, publication)?;
-        // The writer slot is held: the latest version is the one just published.
+        let (data, install) = match next {
+            Next::Built(mut data, stamp) => {
+                data.certificate = certificate;
+                let install = stage_built(shared, &mut data, stamp)?;
+                (data, install)
+            }
+            Next::Streamed {
+                layout,
+                builder,
+                revision,
+                stamp,
+                dictionary_len,
+            } => prepare_streamed(
+                shared,
+                Source::Memory(builder),
+                layout,
+                revision,
+                stamp,
+                dictionary_len,
+                certificate,
+            )?,
+        };
         let summary = CommitSummary {
-            asserted: engine.shared.snapshot().asserted_identity(),
+            asserted: data.asserted_content,
             ..summary
         };
-        tracing::info!(
-            revision = summary.revision,
-            inserted = summary.inserted,
-            index_build_ms = built.as_millis() as u64,
-            checkpoint_ms = (started.elapsed() - built).as_millis() as u64,
-            "bulk load published"
-        );
-        engine.after_commit(0);
-        Ok(summary)
+        let snapshot = candidate(shared, data);
+        #[cfg(test)]
+        if shared.durable.is_some() && !streamed {
+            read_checkpoint_candidate(&snapshot);
+        }
+        Ok(Prepared {
+            snapshot,
+            install,
+            summary,
+            operation: Operation::Load { started, built },
+            hold,
+        })
     }
 }
 
@@ -470,22 +521,22 @@ fn streamable(engine: &Inner, mode: BulkMode) -> bool {
 }
 
 /// [`BulkLoad::finish`] of a load that spilled: its chunks merged into the checkpoint.
-fn publish_spilled(
-    engine: &Inner,
+fn publish_spilled<'e>(
+    hold: WriteHold<'e>,
     spill: Spill,
     current: &Version,
     started: Instant,
     certificate: Option<super::Certificate>,
-    publication: Option<CommitPublication<'_>>,
-) -> EngineResult<CommitSummary> {
+) -> EngineResult<Prepared<'e>> {
+    let shared = &hold.engine.shared;
     let revision = current.revision + 1;
-    let dictionary_len = engine.shared.dictionary.len();
+    let dictionary_len = shared.dictionary.len();
     let layout = spill.layout();
-    let inserted = publish_streamed(
-        engine,
+    let (data, install) = prepare_streamed(
+        shared,
         Source::Spilled(spill),
         layout,
-        (revision, publication),
+        revision,
         Stamp {
             previous: current.committed_micros,
         },
@@ -494,21 +545,19 @@ fn publish_spilled(
     )?;
     let summary = CommitSummary {
         revision,
-        inserted,
+        inserted: data.asserted.len(),
         deleted: current.asserted.len(),
         inferred_inserted: 0,
         inferred_deleted: current.inferred.len(),
-        // The writer slot is held: the latest version is the one just published.
-        asserted: engine.shared.snapshot().asserted_identity(),
+        asserted: data.asserted_content,
     };
-    tracing::info!(
-        revision,
-        inserted,
-        ms = started.elapsed().as_millis() as u64,
-        "bulk load published from spilled chunks"
-    );
-    engine.after_commit(0);
-    Ok(summary)
+    Ok(Prepared {
+        snapshot: candidate(shared, data),
+        install,
+        summary,
+        operation: Operation::Spilled(started),
+        hold,
+    })
 }
 
 /// The packed permutations of a streamed load.
@@ -542,8 +591,6 @@ enum Next {
         revision: u64,
         stamp: Stamp,
         dictionary_len: u64,
-        /// What its caller publishes with it ([`BulkLoad::finish_with`]).
-        certificate: Option<super::Certificate>,
     },
 }
 
@@ -570,85 +617,329 @@ impl Stamp {
     }
 }
 
-/// Installs `next` as the latest version, the bulk way: in durable mode a checkpoint of it
-/// is written first, so no WAL record is needed, and with `map_checkpoints` the version
-/// installed is the checkpoint's, mapped (same content: memory then holds what queries
-/// touch, as after a restart). The caller holds the writer slot. The checkpoint is written
-/// under the checkpoint slot, on the caller's pool, and the version installed under the
-/// compaction slot, held for nothing else: a merge or mapped checkpoint published since
-/// `next` was built is replaced (the same statements: the writer slot kept them).
-fn publish(
-    engine: &Inner,
-    next: Next,
-    publication: Option<CommitPublication<'_>>,
-) -> EngineResult<()> {
-    let shared = &engine.shared;
-    let (mut next, stamp) = match next {
-        Next::Built(version, stamp) => (version, stamp),
-        Next::Streamed {
-            layout,
-            builder,
-            revision,
-            stamp,
-            dictionary_len,
-            certificate,
-        } => {
-            let source = Source::Memory(builder);
-            return publish_streamed(
-                engine,
-                source,
-                layout,
-                (revision, publication),
-                stamp,
-                dictionary_len,
-                certificate,
-            )
-            .map(|_| ());
+struct WriteHold<'e> {
+    engine: &'e Inner,
+    publication: Option<CommitPublication<'e>>,
+    _huge_pages: HugePagesPhase,
+    slot: MutexGuard<'e, ()>,
+}
+
+enum Operation {
+    None,
+    Load {
+        started: Instant,
+        built: std::time::Duration,
+    },
+    Spilled(Instant),
+    Rebuild(Instant),
+}
+
+enum Install<'e> {
+    Unchanged,
+    Reading,
+    Version(Stamp, Option<Box<CommitImage<'e>>>),
+}
+
+/// An unpublished engine version under the writer slot. Dropping it abandons the
+/// publication. A durable load also keeps its checkpoint slot until it is resolved.
+pub struct Prepared<'e> {
+    // The snapshot must drop before the staged image checks for retained mappings.
+    snapshot: Snapshot,
+    install: Install<'e>,
+    summary: CommitSummary,
+    operation: Operation,
+    hold: WriteHold<'e>,
+}
+
+impl<'e> Prepared<'e> {
+    /// The prepared version in its own reading, under its preparation certificate.
+    pub fn snapshot(&self) -> &Snapshot {
+        &self.snapshot
+    }
+
+    /// Proof that the writer slot is held for this preparation.
+    pub fn writer(&self) -> super::WriterHeld<'_> {
+        super::WriterHeld::new()
+    }
+
+    /// Sets the publication note after preparation, while still under the writer slot.
+    pub fn note_publication(&mut self, note: CommitPublication<'e>) {
+        self.hold.publication = Some(note);
+    }
+
+    /// Rebuilds the inferred stack over this version under the same writer hold. For a
+    /// staged load, compile the program with [`BulkLoad::intern`] before preparing the
+    /// load so the terms are in the prefix. The rebuild takes over that prefix and its
+    /// checkpoint hold.
+    pub fn rematerialisation(self) -> Rematerialisation<'e> {
+        let Self {
+            snapshot,
+            install,
+            summary,
+            operation,
+            hold,
+        } = self;
+        Rematerialisation {
+            base: snapshot,
+            load: Some(LoadPreparation {
+                install,
+                summary,
+                operation,
+            }),
+            hold,
         }
-    };
-    let Some(durable) = &shared.durable else {
-        let current = shared.versions.load();
-        let revision = next.revision;
-        let watch = shared.watch_after_bulk(&current, &next.asserted, next.asserted_content);
-        next.committed_micros = stamp.take(shared).0;
-        let next = Version::new(watch, next);
-        drop(current);
-        let compaction = shared.versions.compaction_slot.lock();
-        shared.versions.install(next);
-        if let Some(note) = publication {
-            note(revision);
+    }
+
+    /// Publishes the prepared version and keeps the writer slot until the returned
+    /// value is dropped. An unchanged write still checks that the log can acknowledge it.
+    ///
+    /// The installed version carries `certificate` (`None` leaves it uncertified).
+    /// The engine treats the certificates as opaque. The caller must ensure that
+    /// the final certificate states the same facts about the rows as the one used
+    /// to read the prepared snapshot.
+    ///
+    /// ```compile_fail
+    /// # fn publish(prepared: nrese_engine::Prepared<'_>) {
+    /// prepared.adopt().unwrap();
+    /// # }
+    /// ```
+    pub fn adopt(
+        self,
+        certificate: Option<super::Certificate>,
+    ) -> EngineResult<super::Finished<'e>> {
+        let Self {
+            snapshot,
+            install,
+            summary,
+            operation,
+            hold,
+        } = self;
+        let WriteHold {
+            engine,
+            publication,
+            _huge_pages,
+            slot,
+        } = hold;
+        let shared = &engine.shared;
+        match install {
+            Install::Unchanged => shared.acknowledge_unchanged()?,
+            Install::Reading => {
+                shared.acknowledge_unchanged()?;
+                shared.install(snapshot.version().reading, certificate, publication);
+                #[cfg(any(test, feature = "fault-points"))]
+                if let Some(durable) = &shared.durable {
+                    crate::fault_points::after_bulk_install(durable.root())?;
+                }
+            }
+            Install::Version(stamp, Some(image)) => {
+                adopt_staged(shared, *image, snapshot, stamp, certificate, publication)?
+            }
+            Install::Version(stamp, None) => {
+                publish_whole(shared, snapshot, stamp, certificate, publication)?
+            }
         }
-        drop(compaction);
-        shared.versions.notify();
-        return Ok(());
-    };
-    // The checkpoint image's version: an unpublished snapshot's, never installed. The one
-    // installed is made from it as a value, with slots of its own (empty).
-    let imaged = Arc::new(Version::new(Watch::unwatched(), next));
-    let revision = imaged.revision;
-    let _checkpoint = super::admit(&durable.checkpoint_slot, "checkpoint")?;
-    let image = Snapshot::new(
-        Arc::clone(&imaged),
+        match operation {
+            Operation::None => return Ok(super::Finished::new(summary, slot)),
+            Operation::Load { started, built } => tracing::info!(
+                revision = summary.revision,
+                inserted = summary.inserted,
+                index_build_ms = built.as_millis() as u64,
+                checkpoint_ms = (started.elapsed() - built).as_millis() as u64,
+                "bulk load published"
+            ),
+            Operation::Spilled(started) => tracing::info!(
+                revision = summary.revision,
+                inserted = summary.inserted,
+                ms = started.elapsed().as_millis() as u64,
+                "bulk load published from spilled chunks"
+            ),
+            Operation::Rebuild(started) => tracing::info!(
+                revision = summary.revision,
+                inferred_inserted = summary.inferred_inserted,
+                inferred_deleted = summary.inferred_deleted,
+                ms = started.elapsed().as_millis() as u64,
+                "inferred stack replaced"
+            ),
+        }
+        engine.after_commit(0);
+        Ok(super::Finished::new(summary, slot))
+    }
+}
+
+fn candidate(shared: &super::Shared, data: VersionData) -> Snapshot {
+    let reading = data.reading;
+    Snapshot::new(
+        Arc::new(Version::new(Watch::unwatched(), data)),
         Arc::clone(&shared.dictionary),
         Arc::clone(&shared.statistics),
-        None,
+        reading,
         Arc::clone(&shared.views.read()),
-    );
-    #[cfg(test)]
+    )
+}
+
+#[cfg(test)]
+fn read_checkpoint_candidate(snapshot: &Snapshot) {
     crate::durability::fault::IMAGE_READER.with_borrow_mut(|reader| {
         if let Some(read) = reader {
-            read(&image);
+            read(snapshot);
         }
     });
-    let mut committed_micros = None;
-    let (path, pending) = commit_image(durable, revision, || {
+}
+
+fn stage_built<'e>(
+    shared: &'e super::Shared,
+    data: &mut VersionData,
+    stamp: Stamp,
+) -> EngineResult<Install<'e>> {
+    let Some(durable) = &shared.durable else {
+        return Ok(Install::Version(stamp, None));
+    };
+    let mut image = CommitImage::begin(durable, data.revision)?;
+    if let Some(asserted) = image.stage(|| {
+        checkpoint::Prefix::stage(
+            durable.root(),
+            shared.admission.as_ref(),
+            data.revision,
+            &shared.dictionary,
+            data.dictionary_len,
+            data.asserted.layout(),
+            &mut |p| Ok(data.asserted.packed(p)),
+        )
+    })? {
+        data.asserted = asserted;
+    }
+    Ok(Install::Version(stamp, Some(Box::new(image))))
+}
+
+/// Streams the asserted permutations to the prefix one by one. The load itself still
+/// publishes an empty inferred stack, before the store's worker builds its closure.
+fn prepare_streamed(
+    shared: &super::Shared,
+    mut source: Source,
+    layout: Layout,
+    revision: u64,
+    stamp: Stamp,
+    dictionary_len: u64,
+    certificate: Option<super::Certificate>,
+) -> EngineResult<(VersionData, Install<'_>)> {
+    let durable = shared.durable.as_ref().expect("a streamed load is durable");
+    let mut image = CommitImage::begin(durable, revision)?;
+    // Return the freed dictionary and permutation scratch before building the next one.
+    crate::memory::release_all();
+    let asserted = match image.stage(|| {
+        checkpoint::Prefix::stage(
+            durable.root(),
+            shared.admission.as_ref(),
+            revision,
+            &shared.dictionary,
+            dictionary_len,
+            layout,
+            &mut |p| {
+                crate::memory::release_all();
+                Ok(std::borrow::Cow::Owned(source.packed(p)?))
+            },
+        )
+    })? {
+        Some(asserted) => asserted,
+        None => {
+            // Mapping failed. The source is still available, so build the heap
+            // stack here without keeping all permutations on the mapped path.
+            let packed = layout
+                .permutations()
+                .iter()
+                .map(|&p| Ok((p, source.packed(p)?)))
+                .collect::<EngineResult<_>>()?;
+            IndexVersion::from_packed(packed).map_err(EngineError::Corruption)?
+        }
+    };
+    let data = VersionData {
+        content: super::Content::fresh(),
+        asserted_content: super::AssertedIdentity::fresh(),
+        asserted,
+        inferred: IndexVersion::empty(Layout::DefaultGraph),
+        revision,
+        committed_micros: None,
+        dictionary_len,
+        equality: Default::default(),
+        reading: None,
+        certificate,
+        canonical: Default::default(),
+        own: Default::default(),
+    };
+    Ok((data, Install::Version(stamp, Some(Box::new(image)))))
+}
+
+fn adopt_staged(
+    shared: &super::Shared,
+    mut image: CommitImage<'_>,
+    snapshot: Snapshot,
+    stamp: Stamp,
+    certificate: Option<super::Certificate>,
+    publication: Option<CommitPublication<'_>>,
+) -> EngineResult<()> {
+    let mapped = image.map.is_some();
+    let _charge = snapshot.preparation_charge();
+    let version = snapshot.version();
+    let mut data = if mapped {
+        version.data_with_stacks(
+            IndexVersion::empty(version.asserted.layout()),
+            version.inferred.clone(),
+        )
+    } else {
+        version.copy_data()
+    };
+    data.certificate = certificate;
+    // All of our asserted-map holders are gone before the file can be opened for completion.
+    drop(snapshot);
+    let path = image.adopt(&data.inferred, &mut || {
+        let times = stamp.take(shared);
+        data.committed_micros = times.0;
+        times
+    })?;
+    shared
+        .checkpoints
+        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let base = if mapped {
+        let (base, [asserted, inferred]) = checkpoint::map_written(&path).map_err(|error| {
+            tracing::error!(%error, revision = data.revision, "a committed bulk load's checkpoint could not be mapped");
+            EngineError::CommitUnsettled { revision: data.revision }
+        })?;
+        data.asserted = asserted;
+        data.inferred = inferred;
+        Some(base)
+    } else {
+        None
+    };
+    install_version(shared, data, publication, Some(&mut image), base)
+}
+
+/// With no staged image, a rebuild writes its whole image at adoption. In memory it
+/// installs the prepared data directly.
+fn publish_whole(
+    shared: &super::Shared,
+    snapshot: Snapshot,
+    stamp: Stamp,
+    certificate: Option<super::Certificate>,
+    publication: Option<CommitPublication<'_>>,
+) -> EngineResult<()> {
+    let _charge = snapshot.preparation_charge();
+    let mut data = snapshot.version().copy_data();
+    data.certificate = certificate;
+    let Some(durable) = &shared.durable else {
+        data.committed_micros = stamp.take(shared).0;
+        drop(snapshot);
+        return install_version(shared, data, publication, None, None);
+    };
+    #[cfg(test)]
+    read_checkpoint_candidate(&snapshot);
+    let (path, mut image) = commit_image(durable, data.revision, || {
         checkpoint::write_stamped(
             durable.root(),
-            &image,
+            &snapshot,
             shared.admission.as_ref(),
             &mut || {
                 let times = stamp.take(shared);
-                committed_micros = times.0;
+                data.committed_micros = times.0;
                 times
             },
         )
@@ -656,53 +947,52 @@ fn publish(
     shared
         .checkpoints
         .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    drop(image);
-    let mut base = None;
-    let data = match durable
-        .config
-        .map_checkpoints
-        .then(|| checkpoint::map_written(&path))
-    {
-        Some(Ok((dictionary, [asserted, inferred]))) => {
-            base = Some(dictionary);
-            VersionData {
-                // The same statements, mapped from the checkpoint.
-                committed_micros,
-                ..imaged.data_with_stacks(asserted, inferred)
+    drop(snapshot);
+    let base = if durable.config.map_checkpoints {
+        match checkpoint::map_written(&path) {
+            Ok((base, [asserted, inferred])) => {
+                data.asserted = asserted;
+                data.inferred = inferred;
+                Some(base)
+            }
+            Err(error) => {
+                tracing::warn!(%error, "checkpoint not mapped; data stays in memory");
+                None
             }
         }
-        Some(Err(error)) => {
-            tracing::warn!(%error, "checkpoint not mapped; data stays in memory");
-            VersionData {
-                committed_micros,
-                ..imaged.copy_data()
-            }
-        }
-        None => VersionData {
-            committed_micros,
-            ..imaged.copy_data()
-        },
+    } else {
+        None
     };
-    // Decided only now, after the checkpoint is written: what the bulk replaces is let go
-    // here, not held through the write. A form installed meanwhile keeps the same cell.
+    install_version(shared, data, publication, Some(&mut image), base)
+}
+
+fn install_version(
+    shared: &super::Shared,
+    data: VersionData,
+    publication: Option<CommitPublication<'_>>,
+    image: Option<&mut CommitImage<'_>>,
+    base: Option<crate::term::dictionary::Base>,
+) -> EngineResult<()> {
     let current = shared.versions.load();
-    let watch = shared.watch_after_bulk(&current, &imaged.asserted, imaged.asserted_content);
+    let watch = shared.watch_after_bulk(&current, &data.asserted, data.asserted_content);
+    let revision = data.revision;
     let next = Version::new(watch, data);
     drop(current);
-    // What the image's readers kept in its version's own slots goes with it, before the
-    // slots: nothing of it outlives the load.
-    drop(imaged);
-    // The checkpoint covers every logged revision: later commits go to the segment
-    // `commit_image` started, and all older segments can go.
     let compaction = shared.versions.compaction_slot.lock();
-    let mut wal = durable.wal.lock();
+    let durable = image.as_ref().map(|image| image.durable);
+    let mut wal = durable.map(|durable| durable.wal.lock());
     shared.versions.install(next);
-    pending.disarm();
-    // If a load ever serves before its checkpoint is durable, move the note to the durable point.
+    if let Some(image) = image {
+        image.installed();
+    }
+    #[cfg(test)]
+    crate::durability::fault::checkpoint_cut(crate::durability::fault::CheckpointCut::BeforeNote)?;
     if let Some(note) = publication {
         note(revision);
     }
-    release_covered(&mut wal, durable.root(), revision);
+    if let (Some(durable), Some(wal)) = (durable, wal.as_mut()) {
+        release_covered(wal, durable.root(), revision);
+    }
     drop(wal);
     drop(compaction);
     shared.versions.notify();
@@ -712,185 +1002,145 @@ fn publish(
         tracing::warn!(%error, "checkpoint dictionary not mapped; it stays in memory");
     }
     #[cfg(any(test, feature = "fault-points"))]
-    crate::fault_points::after_bulk_install(durable.root())?;
+    if let Some(durable) = durable {
+        crate::fault_points::after_bulk_install(durable.root())?;
+    }
     Ok(())
 }
 
-/// [`publish`] of [`Next::Streamed`]: the checkpoint written from `source`, the asserted
-/// stack in `layout`, then installed mapped. In memory (no checkpoint), the permutations
-/// are built into a version. Returns the number of quads.
-fn publish_streamed(
-    engine: &Inner,
-    mut source: Source,
-    layout: Layout,
-    (revision, publication): (u64, Option<CommitPublication<'_>>),
-    stamp: Stamp,
-    dictionary_len: u64,
-    certificate: Option<super::Certificate>,
-) -> EngineResult<u64> {
-    let shared = &engine.shared;
-    let Some(durable) = &shared.durable else {
-        let packed = layout
-            .permutations()
-            .iter()
-            .map(|&permutation| Ok((permutation, source.packed(permutation)?)))
-            .collect::<EngineResult<Vec<_>>>()?;
-        let asserted =
-            IndexVersion::from_packed(packed).map_err(crate::error::EngineError::Corruption)?;
-        let next = VersionData {
-            content: super::Content::fresh(),
-            asserted_content: super::AssertedIdentity::fresh(),
-            asserted,
-            inferred: IndexVersion::empty(Layout::DefaultGraph),
-            revision,
-            committed_micros: None,
-            dictionary_len,
-            equality: Default::default(),
-            // An empty inferred stack, kept by no program: read as stored.
-            reading: None,
-            certificate,
-            canonical: Default::default(),
-            own: Default::default(),
-        };
-        let len = next.asserted.len();
-        publish(engine, Next::Built(next, stamp), publication)?;
-        return Ok(len);
-    };
-    let _checkpoint = super::admit(&durable.checkpoint_slot, "checkpoint")?;
-    let empty = PackedKeys::from_sorted(&[]);
-    // Every layout has SPOG: its length is the number of quads.
-    let mut len = 0;
-    let mut committed_micros = None;
-    // The checkpoint's sections (the dictionary, its text order, each permutation) each
-    // allocate and free buffers of their own. What the load freed goes back here, before the
-    // checkpoint; what the sections freed, before each asserted permutation is asked for (the
-    // first after both the dictionary and its text order: the shared writer doesn't release
-    // between them). Held, it stacked up to the load's peak: on DBpedia core the median of
-    // five peaks fell from 6.37 to 6.23 GiB, the load time within the runs' spread
-    // (14 Nov 2026). Only a load's checkpoint releases: a serving store's
-    // ([`checkpoint::write_stamped`]) doesn't.
-    crate::memory::release_all();
-    let path = commit_image(durable, revision, || {
-        checkpoint::write_parts(
-            durable.root(),
-            shared.admission.as_ref(),
-            revision,
-            &mut || {
-                let times = stamp.take(shared);
-                committed_micros = times.0;
-                times
-            },
-            &shared.dictionary,
-            dictionary_len,
-            [layout, Layout::DefaultGraph],
-            &mut |stack, permutation| {
-                Ok(match stack {
-                    Stack::Asserted => {
-                        // What the sections before freed (the dictionary and its text
-                        // order, or the last permutation written), back before this one is
-                        // asked for.
-                        crate::memory::release_all();
-                        let packed = source.packed(permutation)?;
-                        if permutation == Permutation::Spog {
-                            len = packed.len() as u64;
-                        }
-                        std::borrow::Cow::Owned(packed)
-                    }
-                    Stack::Inferred => std::borrow::Cow::Borrowed(&empty),
-                })
-            },
-        )
-    });
-    drop(source);
-    let (path, pending) = path?;
-    shared
-        .checkpoints
-        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let (base, [asserted, inferred]) = match checkpoint::map_written(&path) {
-        Ok(mapped) => mapped,
-        Err(error) => {
-            // Committed (the checkpoint is in place), but nothing else holds the data to
-            // serve it: no write may follow before a reopen recovers it.
-            drop(pending);
-            tracing::error!(%error, revision, "a committed bulk load's checkpoint couldn't be mapped; reopen the engine to serve it");
-            return Err(EngineError::CommitUnsettled { revision });
-        }
-    };
-    let data = VersionData {
-        content: super::Content::fresh(),
-        // New: always sound for a cache keyed by it (a rescan), kept only where certain.
-        asserted_content: super::AssertedIdentity::fresh(),
-        asserted,
-        inferred,
-        revision,
-        committed_micros,
-        dictionary_len,
-        equality: Default::default(),
-        // An empty inferred stack, kept by no program: read as stored.
-        reading: None,
-        certificate,
-        canonical: Default::default(),
-        own: Default::default(),
-    };
-    let current = shared.versions.load();
-    let watch = shared.watch_after_bulk(&current, &data.asserted, data.asserted_content);
-    let next = Version::new(watch, data);
-    drop(current);
-    let compaction = shared.versions.compaction_slot.lock();
-    let mut wal = durable.wal.lock();
-    shared.versions.install(next);
-    pending.disarm();
-    if let Some(note) = publication {
-        note(revision);
-    }
-    release_covered(&mut wal, durable.root(), revision);
-    drop(wal);
-    drop(compaction);
-    shared.versions.notify();
-    if let Err(error) = shared.dictionary.rebase(base) {
-        tracing::warn!(%error, "checkpoint dictionary not mapped; it stays in memory");
-    }
-    #[cfg(any(test, feature = "fault-points"))]
-    crate::fault_points::after_bulk_install(durable.root())?;
-    Ok(len)
-}
-
-/// Writes, with `write`, the checkpoint of `revision`, a new revision of a bulk load or
-/// rematerialisation, and returns its path: the commit point (EEV-01, B-301), and the fence
-/// the caller disarms once it has installed the revision's version. The caller holds the
-/// writer, compaction and checkpoint slots.
-///
-/// Before it the log moves to a new segment, the one step that can leave it unfit for the
-/// commits after; past it nothing may report the revision uncommitted, since a restart
-/// recovers it. Any exit from the write on until the install, but a write that failed with
-/// the checkpoint proven absent, poisons the log (the fence): no commit of any kind can then
-/// take the revision again before a reopen settles which one is on disk.
 fn commit_image(
     durable: &Durable,
     revision: u64,
     write: impl FnOnce() -> EngineResult<PathBuf>,
-) -> EngineResult<(PathBuf, PendingInstall<'_>)> {
-    {
-        let mut wal = durable.wal.lock();
-        // The names a reopen left pending, before anything is written (deferred-sync design
-        // note of 8 Nov): a failure leaves the log as it was.
-        wal.settle_names()?;
-        wal.rotate(revision)?;
-    }
-    let pending = PendingInstall::arm(&durable.wal);
-    let error = match write() {
-        Ok(path) => return Ok((path, pending)),
-        Err(error) => error,
-    };
-    match checkpoint::placed(durable.root(), revision) {
-        Ok(false) => {
-            pending.disarm();
-            Err(error)
+) -> EngineResult<(PathBuf, CommitImage<'_>)> {
+    let image = CommitImage::begin(durable, revision)?;
+    let path = write().map_err(|error| image.write_error(error))?;
+    Ok((path, image))
+}
+
+/// The durable publication's fence and checkpoint hold. Once the WAL has rotated
+/// and the fence is armed, every exit before install poisons the log except a clean
+/// discard or failed write with the checkpoint proven absent. An unwind or a retained
+/// map keeps the fence armed until reopen. A successful install disarms it.
+struct CommitImage<'e> {
+    durable: &'e Durable,
+    revision: u64,
+    prefix: Option<checkpoint::Prefix>,
+    map: Option<crate::mapped::Map>,
+    retained_map: bool,
+    pending: Option<PendingInstall<'e>>,
+    _checkpoint: MutexGuard<'e, ()>,
+}
+
+impl<'e> CommitImage<'e> {
+    fn begin(durable: &'e Durable, revision: u64) -> EngineResult<Self> {
+        let checkpoint = super::admit(&durable.checkpoint_slot, "checkpoint")?;
+        {
+            let mut wal = durable.wal.lock();
+            wal.settle_names()?;
+            wal.rotate(revision)?;
         }
-        placed => {
-            drop(pending);
-            tracing::error!(%error, revision, ?placed, "a bulk publication's outcome is unknown until the engine is reopened");
-            Err(EngineError::CommitUnsettled { revision })
+        let image = Self {
+            durable,
+            revision,
+            prefix: None,
+            map: None,
+            retained_map: false,
+            pending: Some(PendingInstall::arm(&durable.wal)),
+            _checkpoint: checkpoint,
+        };
+        #[cfg(test)]
+        crate::durability::fault::checkpoint_cut(crate::durability::fault::CheckpointCut::Fenced)?;
+        Ok(image)
+    }
+
+    fn stage(
+        &mut self,
+        prefix: impl FnOnce() -> EngineResult<checkpoint::Prefix>,
+    ) -> EngineResult<Option<IndexVersion>> {
+        let prefix = prefix().map_err(|error| self.write_error(error))?;
+        let asserted = if self.durable.config.map_checkpoints {
+            match prefix.map_asserted() {
+                Ok((map, asserted)) => {
+                    self.map = Some(map);
+                    Some(asserted)
+                }
+                Err(error) => {
+                    tracing::warn!(%error, "checkpoint not mapped; data stays in memory");
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        self.prefix = Some(prefix);
+        Ok(asserted)
+    }
+
+    fn adopt(
+        &mut self,
+        inferred: &IndexVersion,
+        stamp: &mut dyn FnMut() -> checkpoint::Times,
+    ) -> EngineResult<PathBuf> {
+        self.unmap();
+        if self.retained_map {
+            return Err(EngineError::WalPoisoned);
+        }
+        self.prefix
+            .take()
+            .expect("staged image")
+            .complete(
+                self.durable.root(),
+                inferred.layout(),
+                &mut |p| Ok(inferred.packed(p)),
+                stamp,
+            )
+            .map_err(|error| self.write_error(error))
+    }
+
+    fn unmap(&mut self) {
+        // The candidate is dropped first; all its packed arrays share this same Arc.
+        if let Some(map) = self.map.take()
+            && Arc::try_unwrap(map).is_err()
+        {
+            self.retained_map = true;
+            if let Some(prefix) = &mut self.prefix {
+                prefix.keep_temporary();
+            }
+        }
+    }
+
+    fn write_error(&self, error: EngineError) -> EngineError {
+        let revision = self.revision;
+        match checkpoint::placed(self.durable.root(), revision) {
+            Ok(false) => error,
+            placed => {
+                tracing::error!(%error, revision, ?placed, "a bulk publication's outcome is unknown until the engine is reopened");
+                EngineError::CommitUnsettled { revision }
+            }
+        }
+    }
+
+    fn installed(&mut self) {
+        if let Some(pending) = self.pending.take() {
+            pending.disarm();
+        }
+    }
+}
+
+impl Drop for CommitImage<'_> {
+    fn drop(&mut self) {
+        self.unmap();
+        drop(self.prefix.take());
+        if self.pending.is_some()
+            && !self.retained_map
+            && !std::thread::panicking()
+            && matches!(
+                checkpoint::placed(self.durable.root(), self.revision),
+                Ok(false)
+            )
+        {
+            self.installed();
         }
     }
 }
@@ -919,24 +1169,29 @@ fn release_covered(wal: &mut crate::durability::wal::Wal, root: &std::path::Path
 /// It holds the writer slot for its lifetime, so the base can't change underneath. Dropping
 /// it without `finish` aborts it.
 pub struct Rematerialisation<'e> {
-    engine: &'e Inner,
-    publication: Option<CommitPublication<'e>>,
-    /// A bulk phase for the materialisation's life (`budgets.huge_pages = "bulk"`), however
-    /// it ends; before the slot, as fields drop in order.
-    _huge_pages: HugePagesPhase,
-    _slot: MutexGuard<'e, ()>,
     base: Snapshot,
+    load: Option<LoadPreparation<'e>>,
+    hold: WriteHold<'e>,
+}
+
+struct LoadPreparation<'e> {
+    install: Install<'e>,
+    summary: CommitSummary,
+    operation: Operation,
 }
 
 impl<'e> Rematerialisation<'e> {
     pub(super) fn new(engine: &'e Inner, slot: MutexGuard<'e, ()>) -> Self {
         let base = engine.shared.snapshot();
         Self {
-            engine,
-            publication: None,
-            _huge_pages: HugePagesPhase::begin(),
-            _slot: slot,
             base,
+            load: None,
+            hold: WriteHold {
+                engine,
+                publication: None,
+                _huge_pages: HugePagesPhase::begin(),
+                slot,
+            },
         }
     }
 
@@ -947,7 +1202,7 @@ impl<'e> Rematerialisation<'e> {
 
     /// The id of `term`, interning it: rules mention constants the data may not contain.
     pub fn intern(&self, term: nrese_rdf::TermRef<'_>) -> crate::TermId {
-        self.engine.shared.dictionary.intern(term)
+        self.hold.engine.shared.dictionary.intern(term)
     }
 
     /// Proof that this rematerialisation holds the writer slot.
@@ -957,7 +1212,7 @@ impl<'e> Rematerialisation<'e> {
 
     /// Notes the install under the writer slot if the rows, reading or certificate change.
     pub fn note_publication(&mut self, note: CommitPublication<'e>) {
-        self.publication = Some(note);
+        self.hold.publication = Some(note);
     }
 
     /// Replaces the inferred stack with `inferred` (in the default graph). Statements that
@@ -983,30 +1238,64 @@ impl<'e> Rematerialisation<'e> {
         reading: Option<crate::TermId>,
         certificate: Option<super::Certificate>,
     ) -> EngineResult<super::Finished<'e>> {
-        let Self {
-            engine,
-            publication,
-            _huge_pages,
-            _slot: slot,
-            base,
-        } = self;
-        let shared = &engine.shared;
+        self.prepare(inferred, reading, certificate.clone())?
+            .adopt(certificate)
+    }
+
+    /// Builds the final inferred stack and its reading before publishing. The prepared
+    /// view reads under `certificate` and can be discarded under the same writer hold.
+    /// Give the certificate to install to [`Prepared::adopt`].
+    pub fn prepare(
+        self,
+        inferred: Vec<EncodedTriple>,
+        reading: Option<crate::TermId>,
+        certificate: Option<super::Certificate>,
+    ) -> EngineResult<Prepared<'e>> {
+        let shared = &self.hold.engine.shared;
+        let base = &self.base;
+        let chained = self
+            .load
+            .as_ref()
+            .filter(|load| matches!(load.install, Install::Version(..)));
+        let published = chained.map(|_| shared.snapshot());
+        let prior = published.as_ref().unwrap_or(base);
+        let budget = chained
+            .map(|_| Arc::new(nrese_exec::Budget::unlimited().within(shared.admission.clone())));
+        let mut scratch = budget
+            .as_ref()
+            .map(|budget| nrese_exec::Reservation::new(Arc::clone(budget)));
+        if let Some(scratch) = &mut scratch {
+            let len = base.dictionary_len();
+            let terms = inferred
+                .iter()
+                .flat_map(|triple| [triple.subject, triple.predicate, triple.object]);
+            for id in terms.chain(reading) {
+                if id.kind().is_dictionary() && id.payload() >= len {
+                    return Err(EngineError::UnknownTerm(id.raw()));
+                }
+            }
+            let rows = inferred
+                .len()
+                .saturating_add(prior.version().inferred.len() as usize);
+            scratch.charge(rows.saturating_mul(size_of::<EncodedQuad>()))?;
+        }
         // The new stack is built from `base` alone (the writer slot keeps it the latest
-        // content) without the compaction slot, which `publish` takes to install it: nothing
+        // content) without the compaction slot, which adoption takes to install it: nothing
         // that waits for that slot waits for this parallel work.
         let started = Instant::now();
+        // Indexed collection allocates the length charged above once. Duplicate
+        // removal compacts that same allocation.
         let mut quads: Vec<EncodedQuad> = inferred
             .into_par_iter()
             .map(EncodedTriple::in_default_graph)
-            .filter(|quad| !base.stack_contains(Stack::Asserted, quad))
             .collect();
+        quads.retain(|quad| !base.stack_contains(Stack::Asserted, quad));
         quads.par_sort_unstable();
         quads.dedup();
         // The stored rows: rows that only read alike (compact and expanded) still change.
-        let mut old: Vec<EncodedQuad> = base
-            .stored()
-            .quads_for_pattern_in(ReadModel::Inferred, &QuadPattern::all())
-            .collect();
+        let mut old = Vec::with_capacity(prior.version().inferred.len() as usize);
+        let stored = prior.stored();
+        old.extend(stored.quads_for_pattern_in(ReadModel::Inferred, &QuadPattern::all()));
         old.par_sort_unstable();
         let inserted = quads
             .par_iter()
@@ -1016,6 +1305,7 @@ impl<'e> Rematerialisation<'e> {
             .par_iter()
             .filter(|q| quads.binary_search(q).is_err())
             .count();
+        drop(old);
         let summary = CommitSummary {
             revision: base.revision() + 1,
             inserted: 0,
@@ -1025,35 +1315,59 @@ impl<'e> Rematerialisation<'e> {
             // Rematerialisation keeps the asserted stack.
             asserted: base.asserted_identity(),
         };
-        if inserted + deleted == 0 {
-            shared.acknowledge_unchanged()?;
-            shared.install(reading, certificate, publication);
-            #[cfg(any(test, feature = "fault-points"))]
-            if let Some(durable) = &shared.durable {
-                crate::fault_points::after_bulk_install(durable.root())?;
-            }
+        if chained.is_none() && inserted + deleted == 0 {
             let summary = CommitSummary {
                 revision: base.revision(),
                 ..summary
             };
-            return Ok(super::Finished::new(summary, slot));
+            let data = VersionData {
+                reading,
+                certificate,
+                ..base.version().copy_data()
+            };
+            return Ok(Prepared {
+                snapshot: candidate(shared, data),
+                install: Install::Reading,
+                summary,
+                operation: Operation::None,
+                hold: self.hold,
+            });
         }
-        let inferred = IndexVersion::from_quads(Layout::DefaultGraph, quads);
+        let (inferred, reservation) = if let Some(budget) = budget {
+            let empty = IndexVersion::empty(Layout::DefaultGraph);
+            let mut held = nrese_exec::Reservation::new(Arc::clone(&budget));
+            held.charge(
+                empty.runs_bytes(1)
+                    + crate::term::ChargedArc::<Run>::COST
+                    + Snapshot::preparation_charge_overhead(),
+            )?;
+            let (run, run_charge) =
+                Run::from_delta_within_parallel(Layout::DefaultGraph, &quads, &[], &budget)?;
+            held.absorb(run_charge);
+            (empty.with_run(run), Some(held))
+        } else {
+            (IndexVersion::from_quads(Layout::DefaultGraph, quads), None)
+        };
         // A merge may have replaced the asserted runs since `base` was taken, with the same
         // statements: the latest ones are kept.
-        let current = shared.snapshot();
-        let current = current.version();
+        let current = chained.is_none().then(|| shared.snapshot());
+        let current = current.as_ref().unwrap_or(base).version();
         debug_assert_eq!(current.revision, base.revision(), "single writer");
+        let revision = chained.map_or(summary.revision, |load| load.summary.revision);
         let next = VersionData {
             content: super::Content::fresh(),
             // Rematerialisation: the inferred stack only.
             asserted_content: current.asserted_content,
             asserted: current.asserted.clone(),
             inferred,
-            revision: summary.revision,
-            // Stamped as it commits ([`publish`]).
+            revision,
+            // Stamped at adoption.
             committed_micros: None,
-            dictionary_len: shared.dictionary.len(),
+            dictionary_len: if chained.is_some() {
+                base.dictionary_len()
+            } else {
+                shared.dictionary.len()
+            },
             equality: Default::default(),
             reading,
             certificate,
@@ -1064,15 +1378,33 @@ impl<'e> Rematerialisation<'e> {
         let stamp = Stamp {
             previous: current.committed_micros,
         };
-        publish(engine, Next::Built(next, stamp), publication)?;
-        tracing::info!(
-            revision = summary.revision,
-            inferred_inserted = summary.inferred_inserted,
-            inferred_deleted = summary.inferred_deleted,
-            ms = started.elapsed().as_millis() as u64,
-            "inferred stack replaced"
-        );
-        engine.after_commit(0);
-        Ok(super::Finished::new(summary, slot))
+        let mut snapshot = candidate(shared, next);
+        if let Some(reservation) = reservation {
+            snapshot.keep_preparation(reservation);
+        }
+        let Self { base, load, hold } = self;
+        drop(base);
+        let (install, summary, operation) = match load {
+            Some(load) if matches!(load.install, Install::Version(..)) => {
+                let summary = CommitSummary {
+                    inferred_inserted: summary.inferred_inserted,
+                    inferred_deleted: summary.inferred_deleted,
+                    ..load.summary
+                };
+                (load.install, summary, load.operation)
+            }
+            _ => (
+                Install::Version(stamp, None),
+                summary,
+                Operation::Rebuild(started),
+            ),
+        };
+        Ok(Prepared {
+            snapshot,
+            install,
+            summary,
+            operation,
+            hold,
+        })
     }
 }
