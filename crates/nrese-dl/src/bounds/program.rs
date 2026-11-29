@@ -166,15 +166,19 @@ pub struct Signature {
 
 impl Signature {
     /// The named entities of the ontology and its clauses.
-    pub(crate) fn of(ontology: &Ontology, n: &Normalised) -> Self {
+    pub(crate) fn of(
+        ontology: &Ontology,
+        n: &Normalised,
+        poll: &mut nrese_owl::Poll<'_>,
+    ) -> Result<Self, nrese_exec::Stop> {
         let mut classes = BTreeSet::new();
         let mut roles = BTreeSet::new();
         let mut data = BTreeSet::new();
         let mut individuals = BTreeSet::new();
         if let nrese_owl::Assertions::Folded(folded) = &ontology.assertions {
-            individuals.extend(folded.individuals());
-            roles.extend(folded.object_properties());
-            data.extend(folded.data_properties());
+            individuals = poll.collect(folded.individuals())?;
+            roles = poll.collect(folded.object_properties())?;
+            data = poll.collect(folded.data_properties())?;
         }
         for id in 0..n.classes.len() as u32 {
             match n.classes.get(id) {
@@ -258,12 +262,12 @@ impl Signature {
                 _ => {}
             }
         }
-        Self {
-            classes: classes.into_iter().collect(),
-            object_properties: roles.into_iter().collect(),
-            data_properties: data.into_iter().collect(),
-            individuals: individuals.into_iter().collect(),
-        }
+        Ok(Self {
+            classes: poll.collect(classes)?,
+            object_properties: poll.collect(roles)?,
+            data_properties: poll.collect(data)?,
+            individuals: poll.collect(individuals)?,
+        })
     }
 }
 

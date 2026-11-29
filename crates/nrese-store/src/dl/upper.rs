@@ -593,7 +593,6 @@ fn reasoner_rules(program: &bounds::Program, values: &Values) -> Vec<ir::Rule> {
         .collect()
 }
 
-/// The materialised view's facts (every graph, each once).
 /// The materialised view's facts (every graph, each once), charged to `budget` as they are
 /// collected (SYN-61: the whole view, U1's build's largest scratch).
 fn view_facts(
@@ -682,9 +681,16 @@ impl Upper {
             resolve,
             missing: false,
         };
-        let mut program = bounds::compile(ontology, normalised, &mut |iri| {
-            ir::Vocabulary::iri(&mut vocabulary, iri)
-        });
+        let stopped = |_| GaveUp::new("the upper bound's evaluation was stopped");
+        let mut poll = nrese_owl::Poll::new(stop).map_err(stopped)?;
+        let mut program = bounds::compile_within(
+            ontology,
+            normalised,
+            bounds::Options::default(),
+            &mut |iri| ir::Vocabulary::iri(&mut vocabulary, iri),
+            &mut poll,
+        )
+        .map_err(stopped)?;
         let schema = Schema::owl(&mut vocabulary);
         if vocabulary.missing {
             return Err(GaveUp::new(
@@ -701,7 +707,6 @@ impl Upper {
         // The input's existing charge travels through the sort and the evaluation.
         let (input, input_held) = input.into_parts();
         let mut input = input;
-        let stopped = |_| GaveUp::new("the upper bound's evaluation was stopped");
         let mut poll = nrese_owl::Poll::new(stop).map_err(stopped)?;
         if !compared.is_empty() {
             // The first literal of a value in SPO order is its representative.
