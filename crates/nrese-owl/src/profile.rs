@@ -1244,7 +1244,7 @@ impl Premise {
 /// [`Premise`] of `o`: the one place that tells it, from every diagnostic (each kind decided
 /// by [`crate::Diagnostic::is_fatal`] and [`crate::Diagnostic::reads_otherwise`], with no
 /// catch-all arm) and every part of `o`, each given its verdict below, so that a part added
-/// to [`Ontology`] doesn't compile here until it has one. Otherwise: annotation-property axioms
+/// to [`crate::Ontology`] doesn't compile here until it has one. Otherwise: annotation-property axioms
 /// or puns ([`punned`]), which PR1 excludes; an empty intersection or union, where a rule
 /// naming `owl:Thing` sees a blank node; a list's cell used outside its list, which the rules
 /// may equate with another and so read sequences the graph doesn't write. Less: a cardinality
