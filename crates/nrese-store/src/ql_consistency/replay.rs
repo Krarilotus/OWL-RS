@@ -105,6 +105,8 @@ impl State {
         key: &str,
         stop: &dyn Fn() -> bool,
     ) -> StoreResult<()> {
+        #[cfg(test)]
+        super::hub_tests::CLOSURE_REBUILDS.with(|count| count.set(count.get() + 1));
         let fixed = self.fixed_atoms(key, false, stop)?;
         source.closure = ABox::closure_of(self.kernel(false), source.atoms.keys().chain(&fixed));
         Ok(())

@@ -5,6 +5,7 @@ use nrese_rdf::NamedNode;
 
 thread_local! {
     pub(super) static SOURCE_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(super) static CLOSURE_REBUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 #[test]
@@ -212,7 +213,12 @@ fn a_hub_loses_a_data_class_seed_only_with_its_last_value() {
             .contains(&class)
     };
     assert!(holds(&base));
-    for (literal, insert, expected) in [(1, false, true), (2, false, false), (3, true, true)] {
+    for (literal, insert, expected, rebuilds) in [
+        (1, false, true, 0),
+        (2, false, false, 1),
+        (3, true, true, 1),
+        (4, true, true, 0),
+    ] {
         let quad = raw_quads(&format!(":a :p {literal} .")).remove(0);
         let mut tx = engine.transaction();
         assert!(if insert {
@@ -220,10 +226,12 @@ fn a_hub_loses_a_data_class_seed_only_with_its_last_value() {
         } else {
             tx.remove(quad.as_ref())
         });
+        CLOSURE_REBUILDS.with(|count| count.set(0));
         let next = base
             .maintain(&tx, tx.asserted_identity_after(), &|| false)
             .unwrap()
             .unwrap();
+        assert_eq!(CLOSURE_REBUILDS.with(std::cell::Cell::get), rebuilds);
         let at = tx.pending_snapshot();
         let fresh = decide_with_config(&at, binding(), &config, None).unwrap();
         next.assert_fresh(&fresh);
