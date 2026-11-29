@@ -13,6 +13,7 @@
 //! proxy's elements or of none, and checking an axiom proxy by proxy is checking it on
 //! the interpretation. An axiom or expression the check doesn't cover makes it decline.
 
+use std::borrow::Cow;
 use std::cell::RefCell;
 
 use hashbrown::{HashMap, HashSet};
@@ -21,6 +22,7 @@ use nrese_owl::{Axiom, Characteristic, ClassExpr, ExprId, ObjProp, Ontology, Pol
 
 use super::Ticks;
 use super::candidate::CompressedModelCandidate;
+use super::edges::{Edges, Neighbours, Role};
 
 /// A candidate checked against every axiom: the ontology has a model.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -39,56 +41,82 @@ impl Validated {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Declined(pub String);
 
-/// An edge set of a property read in a direction: from proxy, to proxy, the degree of
-/// each `from` element, of each `to` element.
-type Edges = (usize, usize, u64, u64);
-
 struct Model<'a> {
-    c: &'a CompressedModelCandidate,
-    /// Per property as written, its edge sets.
-    edges: HashMap<Term, Vec<Edges>>,
+    ontology: &'a Ontology,
+    proxies: usize,
+    edges: Edges,
+    /// The members of each named class and nominal, in proxy order.
+    classes: HashMap<Term, Vec<usize>>,
+    nominals: HashMap<ExprId, Vec<usize>>,
     /// Where each individual is.
     individual: HashMap<Term, usize>,
     /// The built-in object properties: fixed relations, which no block gives.
     fixed: [Option<Term>; 2],
+    /// Compound expressions and qualified degrees already evaluated on a proxy.
+    held: RefCell<HashMap<(usize, ExprId), bool>>,
+    counts: RefCell<HashMap<(usize, ObjProp, ExprId), u64>>,
+    tick: &'a dyn Fn(usize) -> Result<(), Declined>,
 }
 
 impl Model<'_> {
-    fn edges(&self, r: ObjProp) -> Result<Vec<Edges>, Declined> {
-        if self.fixed.contains(&Some(r.named())) {
-            return Err(Declined(format!("the built-in property {}", r.named())));
+    fn role(&self, r: ObjProp) -> Result<Option<&Role>, Declined> {
+        let t = r.named();
+        if self.fixed.contains(&Some(t)) {
+            return Err(Declined(format!("the built-in property {t}")));
         }
-        Ok(match r {
-            ObjProp::Named(t) => self.edges.get(&t).cloned().unwrap_or_default(),
-            ObjProp::Inverse(t) => self
-                .edges
-                .get(&t)
-                .map(|es| es.iter().map(|&(f, to, o, i)| (to, f, i, o)).collect())
-                .unwrap_or_default(),
-        })
+        Ok(self.edges.role((t, matches!(r, ObjProp::Inverse(_)))))
+    }
+
+    fn neighbours(&self, r: ObjProp, x: usize) -> Result<Option<&Neighbours>, Declined> {
+        Ok(self.role(r)?.and_then(|role| role.from.get(&x)))
     }
 
     /// The number of `r`-neighbours of each element of proxy `x` in proxies where `f`
     /// holds.
-    fn count(&self, o: &Ontology, x: usize, r: ObjProp, f: ExprId) -> Result<u64, Declined> {
+    fn count(&self, x: usize, r: ObjProp, f: ExprId) -> Result<u64, Declined> {
+        let Some(neighbours) = self.neighbours(r, x)? else {
+            return Ok(0);
+        };
+        if matches!(self.ontology.class(f), ClassExpr::Thing) {
+            return Ok(neighbours.degree);
+        }
+        let key = (x, r, f);
+        if let Some(&count) = self.counts.borrow().get(&key) {
+            return Ok(count);
+        }
         let mut n = 0;
-        for (from, to, out, _) in self.edges(r)? {
-            if from == x && self.holds(o, to, f)? {
+        for &(to, out) in &neighbours.targets {
+            (self.tick)(1)?;
+            if self.holds(to, f)? {
                 n += out;
             }
         }
+        self.counts.borrow_mut().insert(key, n);
         Ok(n)
     }
 
-    fn holds(&self, o: &Ontology, x: usize, e: ExprId) -> Result<bool, Declined> {
-        let proxy = &self.c.proxies[x];
-        Ok(match o.classes.get(e.0) {
-            ClassExpr::Thing => true,
-            ClassExpr::Nothing => false,
-            ClassExpr::Class(a) => proxy.classes.contains(a),
+    fn holds(&self, x: usize, e: ExprId) -> Result<bool, Declined> {
+        (self.tick)(1)?;
+        let expr = match self.ontology.class(e) {
+            ClassExpr::Thing => return Ok(true),
+            ClassExpr::Nothing => return Ok(false),
+            ClassExpr::Class(a) => return Ok(self.members_of_class(a).binary_search(&x).is_ok()),
+            ClassExpr::OneOf(_) => return Ok(self.nominals[&e].binary_search(&x).is_ok()),
+            expr => expr,
+        };
+        if let Some(&held) = self.held.borrow().get(&(x, e)) {
+            return Ok(held);
+        }
+        let held = self.evaluate(x, expr)?;
+        self.held.borrow_mut().insert((x, e), held);
+        Ok(held)
+    }
+
+    fn evaluate(&self, x: usize, expr: &ClassExpr) -> Result<bool, Declined> {
+        Ok(match expr {
             ClassExpr::And(xs) => {
                 for &y in xs {
-                    if !self.holds(o, x, y)? {
+                    if !self.holds(x, y)? {
                         return Ok(false);
                     }
                 }
@@ -96,20 +124,19 @@ impl Model<'_> {
             }
             ClassExpr::Or(xs) => {
                 for &y in xs {
-                    if self.holds(o, x, y)? {
+                    if self.holds(x, y)? {
                         return Ok(true);
                     }
                 }
                 false
             }
-            ClassExpr::Not(y) => !self.holds(o, x, *y)?,
-            ClassExpr::OneOf(xs) => {
-                proxy.multiplicity == 1 && xs.iter().any(|a| self.individual.get(a) == Some(&x))
-            }
-            ClassExpr::Some(r, f) => self.count(o, x, *r, *f)? >= 1,
+            ClassExpr::Not(y) => !self.holds(x, *y)?,
+            ClassExpr::Some(r, f) => self.count(x, *r, *f)? >= 1,
             ClassExpr::All(r, f) => {
-                for (from, to, out, _) in self.edges(*r)? {
-                    if from == x && out > 0 && !self.holds(o, to, *f)? {
+                let targets = self.neighbours(*r, x)?.map_or(&[][..], |ns| &ns.targets);
+                for &(to, out) in targets {
+                    (self.tick)(1)?;
+                    if out > 0 && !self.holds(to, *f)? {
                         return Ok(false);
                     }
                 }
@@ -119,35 +146,82 @@ impl Model<'_> {
                 let Some(&y) = self.individual.get(a) else {
                     return Err(Declined(format!("individual {a} has no element")));
                 };
-                self.edges(*r)?
-                    .iter()
-                    .any(|&(from, to, out, _)| from == x && to == y && out > 0)
+                self.role(*r)?
+                    .is_some_and(|role| role.linked.contains(&(x, y)))
             }
             // No block runs from a proxy to itself: no element is its own neighbour (by a
             // property the blocks give; a built-in one declines).
-            ClassExpr::HasSelf(r) => self.edges(*r).map(|_| false)?,
-            ClassExpr::Min(n, r, f) => self.count(o, x, *r, *f)? >= u64::from(*n),
-            ClassExpr::Max(n, r, f) => self.count(o, x, *r, *f)? <= u64::from(*n),
-            ClassExpr::Exact(n, r, f) => self.count(o, x, *r, *f)? == u64::from(*n),
+            ClassExpr::HasSelf(r) => self.role(*r).map(|_| false)?,
+            ClassExpr::Min(n, r, f) => self.count(x, *r, *f)? >= u64::from(*n),
+            ClassExpr::Max(n, r, f) => self.count(x, *r, *f)? <= u64::from(*n),
+            ClassExpr::Exact(n, r, f) => self.count(x, *r, *f)? == u64::from(*n),
             other => return Err(Declined(format!("the check doesn't cover {other:?}"))),
         })
     }
 
     /// Whether every element of every proxy has at most one `r`-neighbour.
     fn functional(&self, r: ObjProp) -> Result<bool, Declined> {
-        let edges = self.edges(r)?;
-        Ok((0..self.c.proxies.len())
-            .all(|x| edges.iter().filter(|e| e.0 == x).map(|e| e.2).sum::<u64>() <= 1))
+        Ok(self.role(r)?.is_none_or(|role| !role.nonfunctional))
     }
 
-    /// The proxies with an `r`-neighbour.
-    fn with_neighbours(&self, r: ObjProp) -> Result<HashSet<usize>, Declined> {
-        Ok(self
-            .edges(r)?
-            .iter()
-            .filter(|e| e.2 > 0)
-            .map(|e| e.0)
-            .collect())
+    fn members_of_class(&self, class: &Term) -> &[usize] {
+        self.classes.get(class).map_or(&[], Vec::as_slice)
+    }
+
+    /// The members of an expression in proxy order, or `None` for the entire model.
+    fn members(&self, e: ExprId) -> Result<Option<Cow<'_, [usize]>>, Declined> {
+        let members = match self.ontology.class(e) {
+            ClassExpr::Thing => return Ok(None),
+            ClassExpr::Nothing => Cow::Borrowed(&[][..]),
+            ClassExpr::Class(a) => Cow::Borrowed(self.members_of_class(a)),
+            ClassExpr::OneOf(_) => Cow::Borrowed(self.nominals[&e].as_slice()),
+            _ => {
+                let mut members = Vec::new();
+                for x in 0..self.proxies {
+                    if self.holds(x, e)? {
+                        members.push(x);
+                    }
+                }
+                Cow::Owned(members)
+            }
+        };
+        Ok(Some(members))
+    }
+
+    fn equivalent(&self, xs: &[ExprId]) -> Result<bool, Declined> {
+        let Some((&first, rest)) = xs.split_first() else {
+            return Ok(true);
+        };
+        let members = self.members(first)?;
+        let mut equal = true;
+        for &e in rest {
+            (self.tick)(1)?;
+            if e == first {
+                continue;
+            }
+            let other = self.members(e)?;
+            // Read every operand even if an earlier pair differs: an unsupported operand
+            // still declines with its own reason.
+            if equal {
+                equal = match (members.as_deref(), other.as_deref()) {
+                    (None, None) => true,
+                    (None, Some(xs)) | (Some(xs), None) => xs.len() == self.proxies,
+                    (Some(xs), Some(ys)) if xs.len() == ys.len() => {
+                        let mut same = true;
+                        for (x, y) in xs.iter().zip(ys) {
+                            (self.tick)(1)?;
+                            if x != y {
+                                same = false;
+                                break;
+                            }
+                        }
+                        same
+                    }
+                    _ => false,
+                };
+            }
+        }
+        Ok(equal)
     }
 }
 
@@ -187,27 +261,25 @@ fn checked(
         }
     }
     let proxies = &candidate.proxies;
+    // Every degree sum below is at most the elements: a property's blocks from one
+    // proxy run to different proxies.
+    let mut elements = Some(0u64);
     for p in proxies {
         tick(1)?;
         if p.multiplicity == 0 {
             return no("an empty proxy, or none".into());
         }
+        elements = elements.and_then(|n| n.checked_add(p.multiplicity));
     }
     if proxies.is_empty() {
         return no("an empty proxy, or none".into());
     }
-    // Every degree sum below is at most the elements (a property's blocks from one proxy
-    // run to different proxies), which a `u64` then holds.
-    let mut elements = Some(0u64);
-    for p in proxies {
-        tick(1)?;
-        elements = elements.and_then(|n| n.checked_add(p.multiplicity));
-    }
-    if elements.is_none() {
+    let Some(elements) = elements else {
         return no("more elements than a u64 counts".into());
-    }
-    // Individuals: one element each.
+    };
+    // Individuals: one element each. Class membership lists are already in proxy order.
     let mut individual = HashMap::new();
+    let mut classes: HashMap<Term, Vec<usize>> = HashMap::new();
     for (x, p) in proxies.iter().enumerate() {
         tick(1)?;
         if let Some(a) = p.individual
@@ -215,28 +287,46 @@ fn checked(
         {
             return no(format!("individual {a} isn't one element"));
         }
+        for &class in &p.classes {
+            tick(1)?;
+            let members = classes.entry(class).or_default();
+            if members.last() != Some(&x) {
+                members.push(x);
+            }
+        }
     }
     // Every individual the ontology names has its element (an expression the axioms don't
     // use only makes the check stricter).
-    let mut named: Vec<Term> = Vec::new();
+    let named = |a: &Term| {
+        individual
+            .get(a)
+            .copied()
+            .ok_or_else(|| Declined(format!("individual {a} has no element")))
+    };
+    let mut nominals = HashMap::new();
     for i in 0..ontology.classes.len() as u32 {
         tick(1)?;
         match ontology.classes.get(i) {
-            ClassExpr::OneOf(xs) => named.extend(xs),
-            ClassExpr::HasValue(_, a) => named.push(*a),
+            ClassExpr::OneOf(xs) => {
+                let mut members = Vec::with_capacity(xs.len());
+                for a in xs {
+                    tick(1)?;
+                    members.push(named(a)?);
+                }
+                members.sort_unstable();
+                members.dedup();
+                nominals.insert(ExprId(i), members);
+            }
+            ClassExpr::HasValue(_, a) => {
+                named(a)?;
+            }
             _ => {}
         }
     }
     for a in &ontology.axioms {
         tick(1)?;
         if let Axiom::ClassAssertion(_, x) = a {
-            named.push(*x);
-        }
-    }
-    for a in &named {
-        tick(1)?;
-        if !individual.contains_key(a) {
-            return no(format!("individual {a} has no element"));
+            named(x)?;
         }
     }
     // One inverse per property, which its blocks give (below): overlapping pairs relate
@@ -260,7 +350,7 @@ fn checked(
         with_blocks.insert(b.property);
     }
     let mut pairs = HashSet::new();
-    let mut edges: HashMap<Term, Vec<Edges>> = HashMap::new();
+    let mut edges = Edges::default();
     for b in &candidate.blocks {
         tick(1)?;
         let (Some(f), Some(t)) = (proxies.get(b.from), proxies.get(b.to)) else {
@@ -284,28 +374,33 @@ fn checked(
                 b.property
             ));
         }
-        let e = (b.from, b.to, b.out_degree, b.in_degree);
-        edges.entry(b.property).or_default().push(e);
+        edges.add(*b);
         // The inverse's edges are these, reversed.
         if let Some(&u) = inverse.get(&b.property) {
-            edges
-                .entry(u)
-                .or_default()
-                .push((b.to, b.from, b.in_degree, b.out_degree));
+            edges.add(super::candidate::Block {
+                property: u,
+                from: b.to,
+                to: b.from,
+                out_degree: b.in_degree,
+                in_degree: b.out_degree,
+            });
         }
     }
     let m = Model {
-        c: candidate,
+        ontology,
+        proxies: proxies.len(),
         edges,
+        classes,
+        nominals,
         individual,
         fixed,
+        held: RefCell::new(HashMap::new()),
+        counts: RefCell::new(HashMap::new()),
+        tick,
     };
     let all = 0..proxies.len();
-    let every = |e: ExprId| -> Result<Vec<bool>, Declined> {
-        (all.clone())
-            .map(|x| tick(1).and_then(|()| m.holds(ontology, x, e)))
-            .collect()
-    };
+    let every =
+        |e: ExprId| -> Result<Vec<bool>, Declined> { all.clone().map(|x| m.holds(x, e)).collect() };
     for axiom in &ontology.axioms {
         tick(1)?;
         let ok = match axiom {
@@ -314,10 +409,7 @@ fn checked(
                 let (a, b) = (every(*a)?, every(*b)?);
                 a.iter().zip(&b).all(|(&a, &b)| !a || b)
             }
-            Axiom::EquivalentClasses(xs) => {
-                let vs: Vec<Vec<bool>> = xs.iter().map(|&x| every(x)).collect::<Result<_, _>>()?;
-                vs.windows(2).all(|w| w[0] == w[1])
-            }
+            Axiom::EquivalentClasses(xs) => m.equivalent(xs)?,
             Axiom::DisjointClasses(xs) => {
                 let vs: Vec<Vec<bool>> = xs.iter().map(|&x| every(x)).collect::<Result<_, _>>()?;
                 let mut one = true;
@@ -327,12 +419,7 @@ fn checked(
                 }
                 one
             }
-            Axiom::ClassAssertion(c, a) => {
-                let Some(&x) = m.individual.get(a) else {
-                    return no(format!("individual {a} has no element"));
-                };
-                m.holds(ontology, x, *c)?
-            }
+            Axiom::ClassAssertion(c, a) => m.holds(m.individual[a], *c)?,
             Axiom::ObjectCharacteristic(Characteristic::Functional, r) => m.functional(*r)?,
             Axiom::ObjectCharacteristic(Characteristic::InverseFunctional, r) => {
                 m.functional(r.inverse())?
@@ -343,7 +430,17 @@ fn checked(
                     _ => r.inverse(),
                 };
                 let v = every(*c)?;
-                m.with_neighbours(r)?.iter().all(|&x| v[x])
+                let mut ok = true;
+                if let Some(role) = m.role(r)? {
+                    for (&x, ns) in &role.from {
+                        tick(1)?;
+                        if ns.degree > 0 && !v[x] {
+                            ok = false;
+                            break;
+                        }
+                    }
+                }
+                ok
             }
             // Holds by how the edges of an inverse were made, above.
             Axiom::InverseObjectProperties(ObjProp::Named(_), ObjProp::Named(_)) => true,
@@ -353,9 +450,7 @@ fn checked(
             return no(format!("{axiom:?} fails"));
         }
     }
-    Ok(Validated {
-        elements: candidate.elements(),
-    })
+    Ok(Validated { elements })
 }
 
 #[cfg(test)]
