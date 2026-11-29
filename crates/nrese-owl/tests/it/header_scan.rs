@@ -40,7 +40,7 @@ fn a_high_degree_individual_reads_without_repeated_group_scans() {
 #[test]
 fn reified_mains_are_looked_up_without_rescanning_the_hub() {
     const EDGES: usize = 160_000;
-    const REIFICATIONS: usize = 30_000;
+    const REIFICATIONS: usize = 120_000;
     let mut table = Table::default();
     let mut data = String::from("ex:p a owl:ObjectProperty .");
     for i in 0..REIFICATIONS {
@@ -73,5 +73,6 @@ fn reified_mains_are_looked_up_without_rescanning_the_hub() {
         ontology.diagnostics
     );
     assert_eq!(ontology.annotations, 4 * REIFICATIONS);
+    eprintln!("read {REIFICATIONS} reifications in {elapsed:?}");
     assert!(elapsed < Duration::from_secs(4), "read took {elapsed:?}");
 }
