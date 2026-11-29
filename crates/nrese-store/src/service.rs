@@ -4522,6 +4522,8 @@ mod marker_tests {
                 .materialised_program()
                 .unwrap();
         store.rematerialise(&program).unwrap();
+        store.use_reasoning_rules(Some(program));
+        crate::shacl::gate_state_tests::assert_receipt(&store, "NotAWrite");
         let before = store.current_revision();
         let tx = store.engine().transaction();
         assert!(tx.base().equality_classes().is_none());

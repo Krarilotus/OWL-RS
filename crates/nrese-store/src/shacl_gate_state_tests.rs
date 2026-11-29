@@ -209,6 +209,7 @@ fn shacl_receipt_clear_of_an_empty_uncertified_stack_publishes_nothing() {
     ))
     .unwrap();
     let before = store.published_receipt();
+    let basis = store.engine().snapshot();
     let clear = Publications::default();
     let deleted = store
         .clear_inferred_recording(clear.during(PublicationPhase::Settle))
@@ -219,6 +220,107 @@ fn shacl_receipt_clear_of_an_empty_uncertified_stack_publishes_nothing() {
         WriteEffect::NothingPublished
     );
     assert_eq!(store.published_receipt(), before);
+    assert!(Arc::ptr_eq(
+        basis.certificate().unwrap(),
+        store.engine().snapshot().certificate().unwrap()
+    ));
+}
+
+/// A repeated import that changes no data publishes nothing, even with the same
+/// progress observer. An early failure also has no publication of its own.
+#[test]
+fn shacl_receipt_reused_load_progress_has_no_previous_publication() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = StoreService::new(with_gate(
+        StoreConfig::in_memory(),
+        ENFORCE,
+        UndecidedPolicy::Mark,
+    ))
+    .unwrap();
+    let progress = LoadProgress::default();
+    let mut request = load_file(dir.path(), DATA, false);
+    let first = store.bulk_load_with(&request, &progress).unwrap();
+    assert!(first.published);
+    assert_eq!(progress.load_effect().revision(), Some(first.revision));
+    let duplicate = store.bulk_load_with(&request, &progress).unwrap();
+    assert!(!duplicate.published, "{duplicate:?}");
+    assert_eq!(progress.load_effect(), WriteEffect::NothingPublished);
+    request.files = vec![dir.path().join("absent.nt")];
+    assert!(store.bulk_load_with(&request, &progress).is_err());
+    assert_eq!(progress.completed_revision(), None);
+    assert_eq!(progress.load_effect(), WriteEffect::NothingPublished);
+}
+
+/// The preflight repairs the closure before a refused candidate and installs its
+/// own rebuild receipt in the current basis.
+#[test]
+fn shacl_receipt_preflight_survives_a_candidate_refusal() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(
+        StoreService::new(with_gate(
+            StoreConfig::in_memory(),
+            ENFORCE,
+            UndecidedPolicy::Mark,
+        ))
+        .unwrap(),
+    );
+    let reasoner = Arc::new(ReasonerService::new(ReasonerConfig::for_mode(
+        ReasoningMode::Rdfs,
+    )));
+    let pipeline = MutationPipeline::new(store.clone(), reasoner);
+    let request = shapes_load(
+        dir.path(),
+        "<urn:S> a <http://www.w3.org/ns/shacl#PropertyShape> ;
+          <http://www.w3.org/ns/shacl#path> \"bad\" .",
+        DATA,
+        false,
+    );
+    store.bulk_load(&request).unwrap();
+    assert_receipt(&store, "Marked(Import)");
+    assert!(
+        write(
+            &pipeline,
+            SparqlUpdateRequest::new("INSERT DATA { <urn:new> <urn:p> <urn:o> }",)
+        )
+        .is_err()
+    );
+    assert_receipt(&store, "Marked(Rebuild)");
+}
+
+/// A rolled-back settings change re-settles the old reasoning with a rebuild
+/// receipt, before the restored write path recertifies the basis.
+#[test]
+fn shacl_receipt_rollback_settle_installs_its_own_basis() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = StoreService::new(with_gate(
+        StoreConfig::on_disk(dir.path().join("store")),
+        ENFORCE,
+        UndecidedPolicy::Mark,
+    ))
+    .unwrap();
+    let catalog = crate::catalog::Catalog::open(store.clone(), disabled()).unwrap();
+    store.bulk_load(&load_file(
+        dir.path(),
+        "<urn:a> a <urn:C> . <urn:C> <http://www.w3.org/2000/01/rdf-schema#subClassOf> <urn:D> .",
+        false,
+    )).unwrap();
+    let revision = store.current_revision();
+    std::fs::create_dir(dir.path().join("store").join("reasoning.state.tmp")).unwrap();
+    let observed = store.clone();
+    crate::service::hooks::AFTER_RULES_REGISTERED.set(Some(Box::new(move || {
+        assert_eq!(observed.current_revision(), revision + 2);
+        assert_receipt(&observed, "Marked(Rebuild)");
+    })));
+    assert!(
+        catalog
+            .patch("nrese", |current| Ok(crate::catalog::RepositorySettings {
+                reasoning: Some("rdfs".to_owned()),
+                ..current.clone()
+            }))
+            .is_err()
+    );
+    crate::service::hooks::AFTER_RULES_REGISTERED.with_borrow(|hook| assert!(hook.is_none()));
+    assert_eq!(store.current_revision(), revision + 2);
 }
 
 /// A settings-only patch republishes the basis at the same revision with the same reading.

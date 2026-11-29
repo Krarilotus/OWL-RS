@@ -5,7 +5,7 @@ use axum::body::Body;
 use axum::http::{Method, Request, StatusCode};
 use axum::response::Response;
 use nrese_reasoner::{ReasonerConfig, ReasoningMode};
-use nrese_server::policy::PolicyConfig;
+use nrese_server::policy::{PolicyConfig, RateLimitConfig};
 use nrese_store::{GateSeverity, ShaclGate, StoreConfig, UndecidedPolicy};
 use tower::util::ServiceExt;
 
@@ -128,6 +128,60 @@ fn receipt_policy() -> Result<PolicyConfig, Box<dyn std::error::Error>> {
     Ok(policy_of(
         "default = \"deny\"\n[[role]]\nname = \"writer\"\nread = [\"http://example.com/open\"]\nwrite = [\"http://example.com/open\"]",
     )?)
+}
+
+/// A settings write returns its committed settings and effective reasoning using
+/// its write authorisation, even after the read budget is spent.
+#[tokio::test]
+async fn shacl_receipt_settings_writes_answer_with_the_read_bucket_exhausted() -> TestResult {
+    let app = test_app_with_store_config(
+        StoreConfig {
+            shacl_gate: ShaclGate::Enforce(GateSeverity::Violation),
+            ..StoreConfig::in_memory()
+        },
+        PolicyConfig {
+            rate_limits: RateLimitConfig {
+                read_requests_per_window: 1,
+                ..RateLimitConfig::default()
+            },
+            ..PolicyConfig::default()
+        },
+        ReasonerConfig::for_mode(ReasoningMode::Disabled),
+    )?;
+    let base = "/api/v1/repositories/nrese";
+    assert_eq!(
+        send(&app, Method::GET, base, &[], "").await?.status(),
+        StatusCode::OK
+    );
+    let rules = "@prefix : <http://e/> . { ?x :parent ?y } => { ?y :child ?x } .";
+    for (method, uri, media, body) in [
+        (
+            Method::PATCH,
+            base.to_owned(),
+            "application/json",
+            r#"{"reasoning":"rdfs","title":"Updated"}"#,
+        ),
+        (
+            Method::PUT,
+            format!("{base}/rules?name=family.n3"),
+            "text/n3",
+            rules,
+        ),
+    ] {
+        let response = send(&app, method.clone(), &uri, &[("content-type", media)], body).await?;
+        let status = response.status();
+        let headers = response.headers().clone();
+        let body = body_text(response).await?;
+        assert_eq!(status, StatusCode::OK, "{method}: {body}");
+        assert_eq!(headers["nrese-shacl"], "unchecked; cause=rebuild");
+        let view: serde_json::Value = serde_json::from_str(&body)?;
+        assert_eq!(view["reasoning"], "rdfs", "{view}");
+        assert_eq!(view["settings"]["title"], "Updated", "{view}");
+        if method == Method::PUT {
+            assert_eq!(view["settings"]["rules"]["text"], rules, "{view}");
+        }
+    }
+    Ok(())
 }
 
 async fn receipt_update(

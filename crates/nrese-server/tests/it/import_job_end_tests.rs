@@ -121,7 +121,8 @@ async fn shacl_receipt_import_keeps_both_publications_after_a_marker_error() {
             ReasonerConfig::for_mode(ReasoningMode::Rdfs),
         )
         .unwrap();
-        let load_revision = state.store().current_revision() + 1;
+        let store = state.store();
+        let load_revision = store.current_revision() + 1;
         let app = nrese_server::build_app(state);
         std::fs::create_dir(dir.path().join("reasoning.state.tmp")).unwrap();
         let uri = format!("{IMPORT}?async={asynchronous}");
@@ -150,6 +151,10 @@ async fn shacl_receipt_import_keeps_both_publications_after_a_marker_error() {
                 "{report}"
             );
         }
+        assert_eq!(
+            store.published_receipt().kind(),
+            nrese_store::ReceiptKind::Marked(nrese_store::ShaclCause::Rebuild)
+        );
     }
 }
 
