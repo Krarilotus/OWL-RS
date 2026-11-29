@@ -42,11 +42,11 @@ pub struct ReasoningState {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ConsistencyStatus {
     /// No current reasoning state (reasoning off, or not yet materialised); or, under
-    /// `owl2-dl` and `owl2-ql`, no clash while the data hold an ill-typed literal, which OWL 2
+    /// `owl2-dl`, no clash while the data hold an ill-typed literal, which OWL 2
     /// doesn't admit, or before they are checked for one (`StoreService::consistency`).
     Unknown,
     Consistent,
-    /// Quarantine: violations in the baseline (see the module docs).
+    /// Known clashes in the assessed publication.
     Inconsistent {
         violations: usize,
     },
@@ -71,8 +71,8 @@ impl ConsistencyStatus {
 /// Why the active profile does not decide consistency in this release.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WhyUndecided {
-    /// No complete consistency check runs under OWL 2 QL.
-    NoQlDecider,
+    /// The OWL 2 QL assessment could establish neither consistency nor a clash.
+    OutsideQl,
     /// The ontology has annotation-property axioms or a punned name, or an empty
     /// intersection or union, or a list's cell used outside its list, or a structure no
     /// axiom uses or a name used as two kinds that the rules read otherwise
@@ -87,8 +87,9 @@ impl WhyUndecided {
     /// What is known, and the ways out: the one text for each place that says it.
     pub fn text(self, violations: usize) -> String {
         let why = match self {
-            Self::NoQlDecider => {
-                return "no check decides this store's consistency under owl2-ql yet".to_owned();
+            Self::OutsideQl => {
+                return "the assertions do not establish a consistency verdict under owl2-ql"
+                    .to_owned();
             }
             Self::ReadsDifferently => {
                 "the ontology has annotation-property axioms or a punned name, or an empty \

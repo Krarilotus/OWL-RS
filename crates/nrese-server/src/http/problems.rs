@@ -180,6 +180,8 @@ mod tests {
                         detail: long_text(2 * KIB_64),
                         reject: Box::new(None),
                         shacl: None,
+                        consistency: None,
+                        rule_reject: Box::new(None),
                     }
                 }),
             )

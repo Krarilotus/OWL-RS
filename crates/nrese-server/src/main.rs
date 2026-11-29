@@ -349,24 +349,30 @@ async fn run() -> Result<()> {
             );
             let report =
                 rematerialise(&store, program).context("reasoning after the bulk load failed")?;
-            if report.violations > 0 {
-                // The data stays loaded (for diagnosis and repair); the server will start
-                // in quarantine.
-                if let nrese_store::ConsistencyStatus::Undecided { violations, why } =
-                    store.consistency()
-                {
-                    anyhow::bail!("the loaded data: {}", why.text(violations));
-                }
+            let publication = store.publication_report();
+            use nrese_store::ConsistencyStatus::{Inconsistent, Undecided};
+            if let Inconsistent { violations } = publication.claim.consistency() {
                 anyhow::bail!(
                     "the loaded data is inconsistent under {}: {}{} violation(s)",
                     program.name(),
-                    if report.violations_at_least {
+                    if publication.claim.ql_report().is_none() && report.violations_at_least {
                         "at least "
                     } else {
                         ""
                     },
-                    report.violations
+                    violations
                 );
+            }
+            if publication.rule_policy_held {
+                anyhow::bail!("the loaded data violate the user rule policy");
+            }
+            if publication.quarantined
+                && let Undecided { violations, why } = publication.claim.consistency()
+            {
+                let causes = publication.undecided.map_or_else(String::new, |report| {
+                    format!(" ({})", report.reason.causes.join(", "))
+                });
+                anyhow::bail!("the loaded data: {}{causes}", why.text(violations));
             }
         }
         // The planner's statistics belong to the loaded store: built here, saved beside

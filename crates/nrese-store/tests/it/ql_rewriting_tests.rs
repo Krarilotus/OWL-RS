@@ -995,9 +995,8 @@ fn rewritten_answers_are_the_certain_answers_of_random_ql_cases() {
                 ruleset.name(),
                 query.sparql(true)
             );
-            // The rewriting follows the fixture. QL still has no consistency decider.
             assert!(
-                clean_read_claim(ruleset, &completeness),
+                completeness.as_str() == "complete",
                 "case {case}: {completeness:?}\n{turtle}\n{}",
                 query.sparql(true)
             );
@@ -1186,19 +1185,6 @@ fn hazard_kinds(completeness: &Completeness) -> Vec<&'static str> {
         .collect()
 }
 
-fn only_consistency(status: &Completeness) -> bool {
-    status.as_str() == "sound-only"
-        && matches!(&status.reasons[..], [reason] if reason.source == "consistency")
-}
-
-fn clean_read_claim(ruleset: Ruleset, status: &Completeness) -> bool {
-    if ruleset == Ruleset::Owl2Ql {
-        only_consistency(status)
-    } else {
-        status.as_str() == "complete"
-    }
-}
-
 /// `owl:Thing` on the left of an OWL 2 QL axiom (OWL 2 Profiles §3.2.3 allows any class
 /// there): every individual is in its right side (OWL 2 Direct Semantics §2.3.1), and the
 /// domain is never empty. `⊤ ⊑ A` with no data must answer
@@ -1261,13 +1247,13 @@ fn owl_thing_on_the_left_answers_for_every_individual() {
         // Guard: a class no axiom names has no member.
         let unseen = format!("ASK {{ ?x a <{E}Zzz> }}");
         let (answer, status) = ask(&open(top), &unseen);
-        if answer != "false" || !clean_read_claim(ruleset, &status) {
+        if answer != "false" || status.as_str() != "complete" {
             wrong.push(format!("{name}, guard {unseen}: {answer}, {status:?}"));
         }
         let store_ = open(&format!("{top}\n{edge}"));
         let through = format!("SELECT ?x {{ ?x <{E}P0> ?y . ?y a <{E}A> }}");
         let (rows, status) = store_answer(&store_, &through);
-        if rows != [vec![0]] || !clean_read_claim(ruleset, &status) {
+        if rows != [vec![0]] || status.as_str() != "complete" {
             wrong.push(format!("{name}, {through}: {rows:?}, {}", status.as_str()));
         }
         let all = format!("SELECT ?x {{ ?x a <{E}A> }}");
@@ -1285,7 +1271,7 @@ fn owl_thing_on_the_left_answers_for_every_individual() {
             .unwrap_or_else(|e| panic!("{literal}: {e}"));
         let text = String::from_utf8(result.payload).unwrap();
         let status = result.completeness.as_deref().cloned().unwrap_or_default();
-        if text.contains("\"3\"") || !clean_read_claim(ruleset, &status) {
+        if text.contains("\"3\"") || status.as_str() != "complete" {
             wrong.push(format!("{name}, guard {literal}: {text}, {status:?}"));
         }
     }
@@ -1614,7 +1600,8 @@ fn existentials_bounded_restrictions_force_are_answered_or_reported() {
 ///
 /// Answered false, or reported `unsound`: under DL44's schema, `NOT EXISTS` of the loop.
 ///
-/// Guards, each with its specified answer, compared first:
+/// Guards, each with its specified answer, compared first. A guard can still
+/// carry the separate, revision-wide reason for undecided QL consistency.
 /// - `x : Person` and `x : Employed` of the third case, terms of the same axiom that no
 ///   uncovered conclusion reaches: `x`, complete (owl2-ql).
 /// - After `A ⊓ B ⊑ C` and `C ⊑ ∀R.D`, the edges of `R`, which the universal
@@ -1877,7 +1864,7 @@ fn axioms_outside_the_profile_are_answered_or_reported() {
     let z_query = format!("SELECT ?x WHERE {{ ?x a <{E}Z> }}");
     let z = vec![format!("x={E}z")];
     // Each guard's specified rows, compared before its status, and
-    // whether `complete` is required. The three nominal guards keep their
+    // whether the rewriting must cover the read. The three nominal guards keep their
     // answers only: equality is fail-closed for any nominal.
     let guards = [
         (
@@ -1920,7 +1907,7 @@ fn axioms_outside_the_profile_are_answered_or_reported() {
         (&edge_to_a, both.clone(), z_query.clone(), z.clone(), false),
         (&at_least_zero, both, z_query, z, true),
     ];
-    for (turtle, rulesets, query, expected, complete) in guards {
+    for (turtle, rulesets, query, expected, covered) in guards {
         for ruleset in rulesets {
             let dir = tempfile::tempdir().unwrap();
             let store = store(turtle, dir.path(), ruleset, true);
@@ -1944,18 +1931,24 @@ fn axioms_outside_the_profile_are_answered_or_reported() {
                 })
                 .collect();
             rows.sort();
-            let clean = result
-                .completeness
-                .as_ref()
-                .is_none_or(|status| clean_read_claim(ruleset, status));
+            let clean = result.completeness.as_ref().is_none_or(|status| {
+                status.as_str() == "complete"
+                    || (ruleset == Ruleset::Owl2Ql
+                        && status.as_str() == "sound-only"
+                        && !status.reasons.is_empty()
+                        && status.reasons.iter().all(|reason| {
+                            reason.source == "consistency"
+                                && reason.text.contains("omitted-positive")
+                        }))
+            });
             if rows != expected {
                 wrong.push(format!(
                     "guard, {}, {query}: {rows:?}, expected {expected:?}",
                     ruleset.name()
                 ));
-            } else if complete && !clean {
+            } else if covered && !clean {
                 wrong.push(format!(
-                    "guard, {}, {query}: {:?}, expected the clean read claim",
+                    "guard, {}, {query}: {:?}, expected the rewriting to cover this read",
                     ruleset.name(),
                     result.completeness
                 ));
@@ -2141,7 +2134,7 @@ fn schema_the_reader_or_the_mapping_leaves_out_is_reported() {
             let claimed = result
                 .completeness
                 .as_ref()
-                .is_none_or(|status| clean_read_claim(ruleset, status));
+                .is_none_or(|status| status.as_str() == "complete");
             if rows != expected {
                 wrong.push(format!(
                     "{name}, {}, {query}: {rows:?}, expected {expected:?}",
@@ -2202,7 +2195,7 @@ fn an_axiom_the_reader_leaves_out_is_never_told_complete_under_owl2_ql() {
     );
     let (rows, status) = read(":D");
     assert_eq!(rows, a, "the control");
-    assert!(only_consistency(&status), "the control: {status:?}");
+    assert_eq!(status.as_str(), "complete", "the control: {status:?}");
 }
 
 /// A membership the reader leaves out lowers the rewriting's claim under owl2-ql, as a
@@ -2281,11 +2274,10 @@ fn a_membership_the_reader_leaves_out_is_never_told_complete_under_owl2_ql() {
     let before = told(&cached);
     assert_eq!(
         (&before.0, before.1.as_str()),
-        (&vec![c.clone()], "sound-only"),
+        (&vec![c.clone()], "complete"),
         "before the membership: {:?}",
         before.2
     );
-    assert!(matches!(&before.2[..], [reason] if reason.contains("no check decides")));
     cached
         .execute_update(&SparqlUpdateRequest::new(
             "PREFIX owl: <http://www.w3.org/2002/07/owl#>
@@ -3120,22 +3112,14 @@ fn a_rewritten_read_in_quarantine_names_it_with_a_list_left_out() {
     );
 }
 
-/// Spec: clean rules under `owl2-ql` leave the store undecided without quarantining it.
-/// Even a read of a named class of the data's own carries that consistency reason.
+/// Spec: admitted clean data under `owl2-ql` gives a consistent publication.
 #[test]
-fn a_rewritten_read_over_clean_data_under_owl2_ql_names_undecided_consistency() {
+fn a_rewritten_read_over_clean_data_under_owl2_ql_is_complete() {
     let store = quarantine_case(Ruleset::Owl2Ql, QlRewritingMode::Auto, true);
     assert!(!store.is_quarantined());
-    assert!(matches!(
-        store.consistency(),
-        ConsistencyStatus::Undecided {
-            why: nrese_store::WhyUndecided::NoQlDecider,
-            ..
-        }
-    ));
+    assert_eq!(store.consistency(), ConsistencyStatus::Consistent);
     let status = rewritten_read_of_a(&store);
-    assert_eq!(status_class(&status), "sound-only", "status: {status}");
-    assert!(status.contains("consistency:"), "{status}");
+    assert_eq!(status_class(&status), "complete", "status: {status}");
 }
 
 /// Spec: as under `owl2-ql`, under `owl2-rl` with the rewriting on. The control of the `owl2-rl`
@@ -3178,9 +3162,7 @@ fn a_reader_of_some_graphs_over_a_store_in_quarantine_under_owl2_ql_is_not_compl
     }));
     let (status, reasons) = rewritten_read(&store, "SELECT ?x { ?x a :A }", reader);
     assert_ne!(status_class(&status), "complete", "status: {status}");
-    let fixed = "the store is in quarantine (the consistency rules found violations and have \
-                 not found the data clean since), and as inconsistent data entail every answer, \
-                 no read is certified complete until it leaves";
+    let fixed = "the store is in quarantine, so no read is certified complete";
     let told = reasons.iter().any(|r| r == fixed);
     assert!(told, "status: no reason {fixed:?} in {reasons:?}");
 }
@@ -3477,7 +3459,8 @@ fn ql_completeness_for_a_reader_by_support_depends_on_the_grant() {
             ];
             for (route, status) in statuses {
                 let status = status.unwrap_or_else(|| panic!("{reader}, {route}: no status"));
-                if status.as_str() != "sound-only" || (!by_support && !only_consistency(&status)) {
+                let expected = if by_support { "sound-only" } else { "complete" };
+                if status.as_str() != expected {
                     wrong.push(format!("hidden={hidden}, {reader}, {route}: {status:?}"));
                 }
                 if by_support {
