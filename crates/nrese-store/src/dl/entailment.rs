@@ -1037,6 +1037,25 @@ mod import_tests {
         );
     }
 
+    /// Spec (`copy`: polled by the deadline and the budget's cancellation, the reason kept):
+    /// a budget already cancelled makes no copy, and the answer is the cancellation, not a
+    /// timeout, however far the deadline.
+    #[test]
+    fn a_cancelled_budget_makes_no_premise_copy() {
+        let mut premise = Ontology::default();
+        let c = ExprId(premise.classes.intern(ClassExpr::Class(1)));
+        premise.axioms.push(Axiom::ClassAssertion(c, 2));
+        premise.sources.push(Vec::new());
+        let cancel = nrese_dl::tableau::Cancel::default();
+        cancel.cancel();
+        let budget = Budget {
+            cancel: Some(cancel),
+            ..test_budget(None)
+        };
+        let copied = copy(&premise, &budget, Deadline::NONE).err();
+        assert_eq!(copied, Some(Entailed::Unknown("cancelled".to_owned())));
+    }
+
     pub(super) struct StubTerms;
 
     impl Terms for StubTerms {

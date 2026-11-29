@@ -100,6 +100,27 @@ fn the_conclusion_is_tested_in_what_the_premise_check_left() {
     );
 }
 
+/// Spec (`entails_dl`: past the deadline no verdict, judged when the work ends): a check
+/// that ends 34 ms into a 40 ms timeout answers, though the memory watch's watcher, asleep
+/// in 10 ms steps, only sees it end at 40 ms.
+#[test]
+fn an_answer_found_in_time_stays_an_answer() {
+    let dl = DlConfig {
+        timeout: Some(Duration::from_millis(40)),
+        ..DlConfig::default()
+    };
+    let (store, _pipeline) = dl_store(dl, EMPTY_C);
+    let conclusion = not_in("a", "C");
+    let started = std::time::Instant::now();
+    hooks::AFTER_DL_PREMISE.set(Some(Box::new(move || {
+        let at = started + Duration::from_millis(34);
+        std::thread::sleep(at.saturating_duration_since(std::time::Instant::now()));
+    })));
+    let answer = store.entails_dl(&conclusion).unwrap().answer;
+    hooks::AFTER_DL_PREMISE.set(None);
+    assert_eq!(answer, Entailed::Yes);
+}
+
 /// Spec (`entailment` module docs: what the DL engines can't decide is undecided): where the
 /// DL check runs out of time after the premise's check, a complement only it shows is
 /// undecided, never denied.

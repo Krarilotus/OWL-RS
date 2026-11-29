@@ -166,6 +166,32 @@ fn a_stop_inside_the_probes_inputs_ends_the_batch_before_its_compile() {
     assert!(stopped.probes.iter().all(Option::is_none) && stopped.prepared.is_none());
 }
 
+/// Spec (`Batch::new`: the left-out sentence read on the build's poll, before the compile,
+/// so a stop in it holds no program): with 200,000 diagnostics, a stop at the 120th poll
+/// ends the batch with nothing left reserved from its envelope, wherever it falls.
+#[test]
+fn a_stop_in_the_left_out_scan_holds_no_program() {
+    let mut o = Ontology::default();
+    let c = intern(&mut o, ClassExpr::Class(7));
+    o.axioms.push(Axiom::ClassAssertion(c, 1));
+    o.diagnostics = (0..200_000)
+        .map(|p| nrese_owl::Diagnostic::UndeclaredProperty {
+            property: 10_000 + p,
+        })
+        .collect();
+    let tests = [Test::Axiom(Axiom::ClassAssertion(c, 1))];
+    let envelope = nrese_exec::Envelope::new(Some(1 << 30), None);
+    let polls = std::cell::Cell::new(0);
+    let stop = || {
+        polls.set(polls.get() + 1);
+        polls.get() >= 120
+    };
+    let stopped = Batch::new(&mut o, &tests, Some(&envelope), &stop);
+    assert_eq!(stopped.stopped, Some(Stop::Cancelled));
+    assert_eq!(polls.get(), 120, "no poll after the stop");
+    assert_eq!(envelope.used(), 0, "nothing reserved");
+}
+
 /// `:a` (1) is a `C`, and the probe of that over the premise: entailed when it runs.
 fn probed() -> (Batch, Ontology, [Test; 1]) {
     let mut o = Ontology::default();

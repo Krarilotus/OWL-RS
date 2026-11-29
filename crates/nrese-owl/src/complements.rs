@@ -477,6 +477,41 @@ mod tests {
         assert!(rewrite(&o).is_none(), "{:?}", rewrite(&o).map(|r| r.axioms));
     }
 
+    /// Spec (`rewrite`: the pairs chosen first, the copy made only for a replacement): where
+    /// each class of a pair has a second definition, nothing is rewritten, and the rewrite
+    /// reads each axiom once and copies nothing: fewer units than twice the axioms.
+    #[test]
+    fn no_pair_to_rewrite_makes_no_copy() {
+        let mut o = Ontology::default();
+        oiled(&mut o, 1, 2, 3, 4, 5);
+        for (named, other) in [(1, 6), (2, 7)] {
+            let (a, b) = (
+                e(&mut o, ClassExpr::Class(named)),
+                e(&mut o, ClassExpr::Class(other)),
+            );
+            push(&mut o, Axiom::EquivalentClasses(vec![a, b]));
+        }
+        for t in 10..100_010 {
+            let (a, b) = (
+                e(&mut o, ClassExpr::Class(t)),
+                e(&mut o, ClassExpr::Class(t + 1)),
+            );
+            push(&mut o, Axiom::SubClassOf(a, b));
+        }
+        let mut poll = Poll::unstopped();
+        assert!(
+            super::rewrite(&o, &mut poll)
+                .expect("never stops")
+                .is_none()
+        );
+        let axioms = o.axioms.len() as u64;
+        assert!(
+            poll.units() < 2 * axioms,
+            "{} units, {axioms} axioms",
+            poll.units()
+        );
+    }
+
     /// Spec (`rewrite`: each axiom, candidate pair and copied part a unit of its poll, polled
     /// every `nrese_exec::POLL_UNITS`): a pair rewritten among 100,000 other axioms is some
     /// 195 polls, and a stop at the 100th ends it inside them, with the stop and no poll after.

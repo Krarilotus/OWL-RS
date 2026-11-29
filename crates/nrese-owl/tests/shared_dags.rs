@@ -348,8 +348,8 @@ fn a_chain_of_single_operand_intersections_is_walked_once_a_level() {
 
 /// Spec (the structural transformation's naming of a shared conjunction: one fresh
 /// definition, split on its own): `n` inclusions `A_i ⊑ W` under one 300-way conjunction
-/// `W` give the definition's 300 clauses once and a clause or so a use, never `n · 300`:
-/// at most `3n + 364` clauses, for 200 and 400 uses.
+/// `W` give the definition's 300 clauses once and one link a use, never `n · 300`: exactly
+/// `300 + n` clauses, for 200 and 400 uses.
 #[test]
 fn a_shared_wide_conjunction_is_split_once_for_all_its_uses() {
     const WIDTH: u64 = 300;
@@ -365,9 +365,6 @@ fn a_shared_wide_conjunction_is_split_once_for_all_its_uses() {
         }
         let clauses = nrese_owl::normalise(&o).clauses.len() as u64;
         println!("{uses} uses of a {WIDTH}-way conjunction: {clauses} clauses");
-        assert!(
-            clauses <= 3 * uses + WIDTH + 64,
-            "{uses} uses: {clauses} clauses"
-        );
+        assert_eq!(clauses, WIDTH + uses, "{uses} uses");
     }
 }
