@@ -880,9 +880,11 @@ impl State {
         }
         let at = tx.pending_snapshot_within(&self.schema.kept_budget)?;
         let shortcut = !added && base.supports.is_empty();
+        // The delta has only represented literals and declined any source with
+        // fixed data premises. Exact reads in this view cannot create a gap.
         let exact_reads_decided = self.schema.evidence.exact_reads_decided()
             && base.invalid.is_none()
-            && self.schema.omissions.causes.is_empty();
+            && self.schema.omissions.values.is_empty();
         for (key, source) in &mut touched {
             let was_hub = self.sources.get(key).is_some();
             let data_changed = changed_data.contains(key);
