@@ -2204,6 +2204,7 @@ mod tests {
     /// diagonal `c0 owl:sameAs c0`, `c0 owl:inverseOf c0` where `inverse`, and one statement
     /// in a named graph (the quad layout, where an expanded read asks each copy whether it
     /// is shown), with equality installed: the engine and `owl:sameAs`.
+    #[cfg(debug_assertions)]
     fn one_class(n: usize, inverse: bool) -> (Engine, u64) {
         let engine = Engine::new(EngineConfig {
             background_maintenance: false,
