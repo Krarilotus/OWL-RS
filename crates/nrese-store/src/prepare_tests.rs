@@ -297,6 +297,55 @@ fn joined_write_finishes_or_cancels_without_publishing() {
     }
 }
 
+/// Spec (the preparer's loop: the head it looks up is the one its entry is read for): a
+/// joined write that commits while the startup build's thread is between ending its build
+/// and looking the head up again moves the entry to its new head, which the entry then
+/// covers. The thread finds it covered and ends no second build.
+#[test]
+fn a_head_moved_by_a_joined_write_is_covered_without_a_second_build() {
+    let (entered, release) = pause(Stage::BeforeInstall);
+    // The startup thread's first lookup passes; its second waits for the write's commit.
+    let (at_lookup, looked) = mpsc::channel();
+    let (go_on, resume) = mpsc::channel::<()>();
+    set(Stage::BeforeLookup, move || {
+        set(Stage::BeforeLookup, move || {
+            at_lookup.send(()).unwrap();
+            let _ = resume.recv_timeout(WAIT);
+        });
+    });
+    let pipeline = pipeline().prepare_from_start();
+    entered.recv_timeout(WAIT).unwrap();
+    let (answer, result) = mpsc::channel();
+    let client = {
+        let pipeline = pipeline.clone();
+        thread::spawn(move || {
+            // The write's second preflight, after its join, waits for the thread's lookup.
+            hooks::AFTER_PREFLIGHT.set(Some(Box::new(move || {
+                hooks::AFTER_PREFLIGHT.set(Some(Box::new(move || {
+                    looked.recv_timeout(WAIT).unwrap();
+                })));
+            })));
+            answer
+                .send(apply(&pipeline, &MutationTicket::new()))
+                .unwrap();
+        })
+    };
+    until(|| pipeline.preparation.builds.waiting(&()) != 0);
+    release.send(()).unwrap();
+    result.recv_timeout(WAIT).unwrap().unwrap();
+    assert!(ask(&pipeline, "ex:y a ex:B"));
+    go_on.send(()).unwrap();
+    // A second build, where it ends, ends within milliseconds of the lookup.
+    let settled = Instant::now() + Duration::from_millis(500);
+    while Instant::now() < settled && pipeline.write_program_metrics().1 < 2 {
+        thread::sleep(Duration::from_millis(2));
+    }
+    until(|| pipeline.preparation.builds.is_idle());
+    assert_eq!(pipeline.write_program_metrics(), (2, 1, 0));
+    drop(release);
+    client.join().unwrap();
+}
+
 /// Spec: cancellation at the handoff returns while preparation is paused before its
 /// claim. A startup build that wins the same race gives the edit a normal answer.
 #[test]

@@ -158,6 +158,8 @@ impl Preparation {
             }) else {
                 break;
             };
+            #[cfg(any(test, feature = "fault-points"))]
+            super::write_program_hooks::run(super::write_program_hooks::Stage::BeforeLookup);
             if cached(&self.entry.lock(), key).is_some() {
                 if let Some(reply) = reply {
                     reply.finish(Handoff::Covered);
