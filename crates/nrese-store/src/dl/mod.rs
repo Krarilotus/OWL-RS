@@ -136,7 +136,7 @@ impl Dl {
         treatments: &nrese_owl::Treatments,
         stop: &dyn Fn() -> bool,
     ) -> Option<WhyUndecided> {
-        why(source::fold_snapshot(snapshot, treatments, stop).map(|read| read.ontology))
+        why(source::fold_snapshot(snapshot, treatments, None, stop).map(|read| read.ontology))
     }
 
     /// [`Self::undecided`] for the data a commit `tx` leaves (`lists_left_out`: whether its
@@ -152,7 +152,7 @@ impl Dl {
         if self.bounds.keeps_route(tx, lists_left_out) {
             return None;
         }
-        why(source::fold_pending(tx, treatments, stop).map(|read| read.ontology))
+        why(source::fold_pending(tx, treatments, None, stop).map(|read| read.ontology))
     }
 }
 

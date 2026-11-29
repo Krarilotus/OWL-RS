@@ -522,6 +522,18 @@ impl Certificate {
 /// The memory stop of one operation ([`StoreService::memory_stop`]).
 pub(crate) struct MemoryStop(Option<nrese_exec::memory::MemoryWatch>);
 
+/// A DL operation's deadline and process-memory watch.
+pub(crate) struct DlStop {
+    pub(crate) deadline: nrese_dl::limits::Deadline,
+    pub(crate) memory: MemoryStop,
+}
+
+impl DlStop {
+    pub(crate) fn reached(&self) -> bool {
+        self.deadline.passed() || self.memory.exceeded()
+    }
+}
+
 impl MemoryStop {
     /// The stop for a process memory limit as found ([`StoreService::process_memory_bytes`]):
     /// none for 0; one that reads as unread where the limit couldn't be found, so the
@@ -2003,9 +2015,8 @@ impl StoreService {
         // call for, whatever came first. A state with violations: whether `owl2-dl` decides
         // them, derived under the mode now set (`ReasoningState::undecided`).
         let treatments = &self.config.dl.treatments;
-        let deadline = nrese_dl::limits::Deadline::after(self.config.dl.timeout);
-        let memory = self.memory_stop();
-        let stop = || deadline.passed() || memory.exceeded();
+        let task = self.dl_stop(None);
+        let stop = || task.reached();
         self.recertify(
             &tx,
             self.supports.generation(),
@@ -3764,6 +3775,15 @@ impl StoreService {
         MemoryStop::of(self.process_memory_bytes())
     }
 
+    /// Watches an existing DL deadline, or starts the configured DL budget here.
+    pub(crate) fn dl_stop(&self, deadline: Option<nrese_dl::limits::Deadline>) -> DlStop {
+        DlStop {
+            deadline: deadline
+                .unwrap_or_else(|| nrese_dl::limits::Deadline::after(self.config.dl.timeout)),
+            memory: self.memory_stop(),
+        }
+    }
+
     /// The refusal of an operation the process's memory `interrupted` before it reasoned (a
     /// program's compilation, [`crate::reasoning::Program::hiding_unnamed_classes`]), as
     /// [`MemoryStop::error`] names it; nothing of the operation is applied.
@@ -3892,9 +3912,9 @@ impl StoreService {
         // Under `owl2-dl`, whether it decides the violations (`ReasoningState::undecided`).
         let undecided = (violations > 0 && self.dl.active())
             .then(|| {
-                let deadline = nrese_dl::limits::Deadline::after(self.config.dl.timeout);
+                let task = self.dl_stop(None);
                 self.dl.undecided(base, &self.config.dl.treatments, &|| {
-                    stop() || deadline.passed()
+                    stop() || task.reached()
                 })
             })
             .flatten();

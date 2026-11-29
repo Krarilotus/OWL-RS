@@ -327,12 +327,6 @@ fn free(o: &Ontology, key: Key, mentions: &HashMap<Term, usize>) -> bool {
 fn mention_counts(o: &Ontology, poll: &mut Poll<'_>) -> Result<HashMap<Term, usize>, Stop> {
     let seen = std::cell::RefCell::new(HashSet::new());
     let mut counts: HashMap<Term, usize> = HashMap::new();
-    if let crate::Assertions::Folded(folded) = &o.assertions {
-        for (&term, &count) in folded.objects.iter().chain(&folded.data) {
-            poll.tick(1)?;
-            *counts.entry(term).or_default() += count;
-        }
-    }
     for axiom in &o.axioms {
         poll.tick(1)?;
         crate::properties::mentions(o, axiom, &|t| {

@@ -297,13 +297,13 @@ impl crate::StoreService {
                 "the statement names a term the store doesn't hold".to_owned(),
             ));
         };
-        let deadline = Deadline::after(self.config().dl.timeout);
-        let watch = self.memory_stop();
-        let stop = || deadline.passed() || watch.exceeded();
+        let task = self.dl_stop(None);
+        let deadline = task.deadline;
+        let stop = || task.reached();
         let base =
             super::query::ontology_at(self, &snapshot, &stop).map_err(|failure| match failure {
                 nrese_exec::Stop::Memory(error) => error.into(),
-                _ => undecided(super::source::stopped("the revision", deadline)),
+                _ => undecided(super::source::stopped("the revision", &task)),
             })?;
         // The request's envelope: its copy of the premise, and the tests' engines.
         let memory = self.envelope(None);

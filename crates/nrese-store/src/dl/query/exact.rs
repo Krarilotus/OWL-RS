@@ -61,12 +61,12 @@ pub(super) fn decide_until(
         return unresolved(&Limit::Time.reached("the deadline passed"));
     }
     let config = &store.config().dl;
-    let watch = store.memory_stop();
-    let stop = || cancellation.is_cancelled() || deadline.passed() || watch.exceeded();
+    let task = store.dl_stop(Some(deadline));
+    let stop = || cancellation.is_cancelled() || task.reached();
     let base = match ontology_at(store, snapshot, &stop) {
         Ok(base) => base,
         Err(nrese_exec::Stop::Cancelled) => {
-            return unresolved(&source::stopped("the revision", deadline));
+            return unresolved(&source::stopped("the revision", &task));
         }
         Err(_) => return unresolved(nrese_dl::memory::EXHAUSTED),
     };
@@ -138,11 +138,13 @@ pub(super) fn decide_until(
         return unresolved(&Limit::Time.reached("the deadline passed"));
     }
     // The process's memory watch too: the compile stops for it, and says so.
-    let watch = store.memory_stop();
-    let stop = || cancellation.is_cancelled() || deadline.passed() || watch.exceeded();
+    let task = store.dl_stop(Some(deadline));
+    let stop = || cancellation.is_cancelled() || task.reached();
     let compiled = entailment::Batch::new(&mut ontology, &tests, Some(memory), &stop);
-    if watch.exceeded()
-        && let Some(error) = watch.error(nrese_reasoner::delta::Interrupted::default())
+    if task.memory.exceeded()
+        && let Some(error) = task
+            .memory
+            .error(nrese_reasoner::delta::Interrupted::default())
     {
         return unresolved(&error.to_string());
     }
@@ -242,8 +244,8 @@ pub(super) fn refuted_by_labels(
     let config = &store.config().dl;
     let memory = &memory.optional();
     // The process's memory watch too: a stop leaves the rows unlabelled, as any stop does.
-    let watch = store.memory_stop();
-    let stop = || cancellation.is_cancelled() || deadline.passed() || watch.exceeded();
+    let task = store.dl_stop(Some(deadline));
+    let stop = || cancellation.is_cancelled() || task.reached();
     let none = || nrese_exec::ChargedVec::new(memory.clone());
     if stop() {
         return none();

@@ -237,20 +237,29 @@ fn check_with_budget(
             ill_typed: None,
         };
     }
-    let watch = store.memory_stop();
+    let task = store.dl_stop(Some(deadline));
     let stop = || {
-        deadline.passed()
-            || watch.exceeded()
+        task.reached()
             || operation
                 .cancel
                 .as_ref()
                 .is_some_and(nrese_dl::Cancel::is_cancelled)
     };
     source::intern_vocabulary(tx);
-    let Ok(ontology) = source::read_pending(tx, &store.config().dl.treatments, &stop) else {
+    let read =
+        source::read_pending(tx, &store.config().dl.treatments, &stop).and_then(|ontology| {
+            let mut poll = nrese_owl::Poll::new(&stop)?;
+            let left_out = super::query::left_out_within(
+                &ontology,
+                &|t| consistency::named(tx, t),
+                &mut poll,
+            )?;
+            Ok((ontology, left_out))
+        });
+    let Ok((ontology, left_out)) = read else {
         return Gate {
             checked: Checked {
-                verdict: Verdict::Unknown(source::stopped("the commit", deadline)),
+                verdict: Verdict::Unknown(source::stopped("the commit", &task)),
                 engine: "none",
                 elapsed: started.elapsed(),
             },
@@ -260,7 +269,8 @@ fn check_with_budget(
             ill_typed: None,
         };
     };
-    let ontology = &*preparation.ontology.insert(ontology);
+    preparation.record_gate_read(&ontology, left_out);
+    let ontology = &ontology;
     let budget = operation.remaining(deadline);
     let checked = change
         .and_then(|touched| consistency::check_after_assertions(ontology, &touched, &budget))
@@ -498,7 +508,7 @@ fn decoded_bytes(triple: &DecodedTriple) -> usize {
 /// asserted in graphs it may read has no model by itself; a minimal set of its axioms, each
 /// by its source triples (every one of them from those graphs, whatever graph an axiom's
 /// `Source` names). `None` if it has a model, or that isn't known within `operation`.
-/// Reading the ontology is charged to the operation's memory, as the gate's own is.
+/// The read polls the deadline and the operation's cancellation, including its memory watch.
 fn view_reason(
     view: &EvidenceView<'_, '_>,
     operation: &Budget,
@@ -667,7 +677,7 @@ mod tests {
             let mut prepared =
                 super::super::bounds::prepare(&store, &tx, nrese_reasoner::eval::NEVER, false);
             assert!(!prepared.proves_consistency, "U1 clashes: the gate decides");
-            assert!(prepared.ontology.is_none(), "the gate reads the ontology");
+            assert!(prepared.left_out.is_none(), "the gate reads the ontology");
             let reader = crate::ReadScope::All;
             let view = EvidenceView::new(&reader, &tx);
             let then: &Then<'_> = &|_, _| crate::mutation::evidence::nothing_shown();

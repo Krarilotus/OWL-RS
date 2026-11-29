@@ -114,6 +114,7 @@ impl FoldedAssertions {
 /// Evidence from the asserted union, for consumers which take plain facts from RDF.
 pub struct FoldedRead {
     pub ontology: Ontology,
+    /// The requested unfiltered asserted witness, encoded for `TermId::from_raw`.
     pub ill_typed: Option<Term>,
 }
 
@@ -408,24 +409,41 @@ pub fn read_within(
         poll.tick(1)?;
         reader.index(statement);
     }
-    let mut mains = reader.reified_mains(statements, &mut poll)?;
-    if !mains.is_empty() {
-        for statement in statements {
-            poll.tick(1)?;
-            if let Some(present) = mains.get_mut(&statement.triple) {
-                *present = true;
-            }
-        }
-    }
-    reader.read(
+    read_phases(
+        reader,
         statements,
         beside,
-        statements.iter().copied().map(Ok),
-        &mains,
+        || statements.iter().copied().map(Ok),
+        |mains, poll| {
+            for statement in statements {
+                poll.tick(1)?;
+                if let Some(present) = mains.get_mut(&statement.triple) {
+                    *present = true;
+                }
+            }
+            Ok(())
+        },
+        membership,
         &mut poll,
-    )?;
-    let ontology = reader.finish(statements, membership, &mut poll)?;
-    Poll::new(stop)?;
+    )
+}
+
+fn read_phases<I: Iterator<Item = Result<Statement, Stop>>>(
+    mut reader: Reader<'_>,
+    structural: &[Statement],
+    beside: &[Statement],
+    stream: impl FnOnce() -> I,
+    find_mains: impl FnOnce(&mut FastMap<[Term; 3], bool>, &mut Poll<'_>) -> Result<(), Stop>,
+    membership: bool,
+    poll: &mut Poll<'_>,
+) -> Result<Ontology, Stop> {
+    let mut mains = reader.reified_mains(structural, poll)?;
+    if !mains.is_empty() {
+        find_mains(&mut mains, poll)?;
+    }
+    reader.read(structural, beside, stream(), &mains, poll)?;
+    let ontology = reader.finish(structural, membership, poll)?;
+    poll.check()?;
     Ok(ontology)
 }
 
@@ -436,7 +454,7 @@ pub fn read_within(
 pub fn read_folded<I>(
     scan: impl Fn() -> I,
     present: impl Fn([Term; 3]) -> Result<bool, Stop>,
-    mut ill_typed: impl FnMut(Term) -> bool,
+    mut ill_typed: Option<impl FnMut(Term) -> bool>,
     terms: &dyn Terms,
     stop: &dyn Fn() -> bool,
 ) -> Result<FoldedRead, Stop>
@@ -468,18 +486,25 @@ where
         {
             structural.push(statement);
         }
-        if kind == TermKind::Literal && ill_typed(o) {
+        if kind == TermKind::Literal && ill_typed.as_mut().is_some_and(|judge| judge(o)) {
             witness = Some(witness.map_or(o, |before: Term| before.min(o)));
         }
     }
-    let mut mains = reader.reified_mains(&structural, &mut poll)?;
-    for (&spo, found) in &mut mains {
-        poll.tick(1)?;
-        *found = present(spo)?;
-    }
-    reader.read(&structural, &[], scan(), &mains, &mut poll)?;
-    let ontology = reader.finish(&structural, true, &mut poll)?;
-    Poll::new(stop)?;
+    let ontology = read_phases(
+        reader,
+        &structural,
+        &[],
+        scan,
+        |mains, poll| {
+            for (&spo, found) in mains {
+                poll.tick(1)?;
+                *found = present(spo)?;
+            }
+            Ok(())
+        },
+        true,
+        &mut poll,
+    )?;
     Ok(FoldedRead {
         ontology,
         ill_typed: witness,
@@ -2162,13 +2187,16 @@ impl<'a> Reader<'a> {
         }
     }
 
-    fn fold(&mut self, axiom: &Axiom, [s, _, o]: [Term; 3]) -> bool {
+    fn fold(&mut self, axiom: &Axiom, [s, p, o]: [Term; 3]) -> bool {
         let Assertions::Folded(summary) = &mut self.assertions else {
             return false;
         };
         if self.reified
             || self.terms.kind(s) != TermKind::Iri
             || self.terms.kind(o) == TermKind::Blank
+            || BuiltinProperties::of(&self.v)
+                .terms()
+                .any(|property| property == p)
         {
             return false;
         }
@@ -2178,10 +2206,7 @@ impl<'a> Reader<'a> {
                 _ => return false,
             },
             Axiom::ObjectPropertyAssertion(p, ..) => (p, EntityKind::ObjectProperty),
-            // Its membership diagnostic carries the offending axiom.
-            Axiom::DataPropertyAssertion(p, ..)
-                if !is(p, self.v.owl_top_data_property) && self.terms.is_literal(o) =>
-            {
+            Axiom::DataPropertyAssertion(p, ..) if self.terms.is_literal(o) => {
                 (p, EntityKind::DataProperty)
             }
             _ => return false,

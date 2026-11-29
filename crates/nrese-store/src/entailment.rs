@@ -628,12 +628,12 @@ impl StoreService {
         }
         let memory = self.envelope(None);
         let treatments = &self.config().dl.treatments;
-        let watch = self.memory_stop();
-        let stop = || deadline.passed() || cancel.is_cancelled() || watch.exceeded();
+        let task = self.dl_stop(Some(deadline));
+        let stop = || cancel.is_cancelled() || task.reached();
         let Ok((premise, read_statements)) =
             source::read_premise(snapshot, treatments, true, &stop)
         else {
-            let why = source::stopped("the premise", deadline);
+            let why = source::stopped("the premise", &task);
             return Ok(DlEvidence {
                 answer: Entailed::Unknown(format!("the premise: {why}")),
                 premise: Verdict::Unknown(why),

@@ -551,18 +551,10 @@ impl MutationPipeline {
                 if let Some(reject) = gate.reject.take() {
                     return Err(known_error(MutationError::Rejected(Box::new(reject))));
                 }
-                // What the premise of the rules' closure tells at the revision, named from the
-                // transaction once, here: of the ontology the gate or the bounds read; on the
-                // RL route nothing (the route holds only where the premise does); after a
-                // delta, its base's record (the delta keeps what the reader reads); else no
-                // record, never "nothing".
-                let name = |t| crate::dl::consistency::named(&tx, t);
-                bounds.record_gate_anonymous();
-                let read = bounds
-                    .ontology
-                    .take()
-                    .map(|o| crate::dl::query::left_out(&o, &name));
-                let record = read.or_else(|| match &bounds.prepared {
+                // The gate or bounds supply the premise's omission record. The rules route
+                // records no omission. A delta carries its base's record. Other unread
+                // premises have no record.
+                let record = bounds.left_out.take().or_else(|| match &bounds.prepared {
                     crate::dl::bounds::Prepared::Rules(_) => Some(None),
                     crate::dl::bounds::Prepared::Delta(_) => {
                         crate::service::PublicationBasis::left_out(tx.base())

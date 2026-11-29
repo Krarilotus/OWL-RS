@@ -15,18 +15,13 @@ fn folded_evidence_agrees_with_the_stored_ontology() {
     use nrese_owl::profile::{of_ontology, premise, signature};
     use nrese_owl::{Assertions, Axiom, Diagnostic};
 
-    let store = StoreService::new(StoreConfig::in_memory()).unwrap();
-    store
-        .update_str_ungated(
-            r#"PREFIX : <urn:fold:>
-          PREFIX owl: <http://www.w3.org/2002/07/owl#>
-          PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
-          PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>
-          INSERT DATA {
+    let cases = [
+        (
+            "reification, reserved names, facets, punning and literal witness",
+            r#"
             :a a :C, owl:Nothing ; :p :b, owl:Thing, "bad"^^xsd:integer ;
                :q "2026-01-01"^^xsd:date ; :r :b .
             :p a :C ; :p :b .
-            _:a :p _:b ; :r _:b .
             _:typed a owl:Axiom ; owl:annotatedSource :a ;
                     owl:annotatedProperty :p ; owl:annotatedTarget :b .
             :C rdfs:subClassOf [ a owl:Restriction ; owl:onProperty :q ;
@@ -36,19 +31,32 @@ fn folded_evidence_agrees_with_the_stored_ontology() {
             GRAPH :schema {
               :p a owl:ObjectProperty, owl:FunctionalProperty .
               :q a owl:DatatypeProperty . :a :p :b .
-            }
-          }"#,
-        )
-        .unwrap();
-    super::intern_system_vocabulary(store.engine()).unwrap();
-    let snapshot = store.engine().snapshot();
-    let stored = super::read_snapshot(&snapshot, &Default::default(), &|| false).unwrap();
-    let folded = super::fold_snapshot(&snapshot, &Default::default(), &|| false).unwrap();
-    let expected = super::super::query::ill_typed(&snapshot, &|| false)
-        .unwrap()
-        .unwrap();
-    assert_eq!(folded.ill_typed, Some(expected.raw()));
-    let folded = folded.ontology;
+            }"#,
+        ),
+        (
+            "two properties between blank nodes",
+            "_:a :p _:b ; :q _:b .",
+        ),
+        (
+            "declaration in a later graph",
+            "GRAPH :data { :x :p :y . } GRAPH :schema { :p a owl:ObjectProperty . }",
+        ),
+        (
+            "annotation and data use across graphs",
+            r#"GRAPH :schema { :p a owl:AnnotationProperty . :h a owl:Ontology ; :p "note" . }
+               GRAPH :data { :p a owl:DatatypeProperty . :x :p 42 . }"#,
+        ),
+        (
+            "one name used as a class and datatype",
+            r#":D a owl:Class, rdfs:Datatype . :x a :D ; :p "a"^^:D .
+               :p a owl:DatatypeProperty . :p rdfs:range :D ."#,
+        ),
+        (
+            "built-in object and data properties",
+            ":x a :C ; owl:topObjectProperty :y ; owl:bottomObjectProperty :y ;
+                 owl:topDataProperty 1 ; owl:bottomDataProperty 1 .",
+        ),
+    ];
     let diagnostic_text = |o: &nrese_owl::Ontology| {
         o.diagnostics
             .iter()
@@ -57,29 +65,11 @@ fn folded_evidence_agrees_with_the_stored_ontology() {
                     d.describe(&|t| t.to_string()),
                     d.is_fatal(),
                     d.reads_otherwise(),
+                    d.joins_kinds(),
                 )
             })
             .collect::<Vec<_>>()
     };
-    assert_eq!(diagnostic_text(&folded), diagnostic_text(&stored));
-    assert!(
-        folded
-            .diagnostics
-            .iter()
-            .any(|d| matches!(d, Diagnostic::Reserved { .. }))
-    );
-    assert_eq!(folded.named_individuals(), stored.named_individuals());
-    assert_eq!(folded.data, stored.data);
-    assert_eq!(of_ontology(&folded), of_ontology(&stored));
-    assert_eq!(premise(&folded), premise(&stored));
-    let (folded_signature, stored_signature) = (signature(&folded), signature(&stored));
-    assert_eq!(folded_signature.names, stored_signature.names);
-    assert_eq!(folded_signature.classes, stored_signature.classes);
-    assert_eq!(folded_signature.objects, stored_signature.objects);
-    assert_eq!(folded_signature.data, stored_signature.data);
-    assert_eq!(folded_signature.annotations, stored_signature.annotations);
-    assert!(matches!(folded.assertions, Assertions::Folded(_)));
-    assert!(folded.axioms.len() < stored.axioms.len());
     let reified = |o: &nrese_owl::Ontology| {
         o.axioms
             .iter()
@@ -89,8 +79,80 @@ fn folded_evidence_agrees_with_the_stored_ontology() {
             })
             .count()
     };
-    assert_eq!(reified(&stored), 1);
-    assert_eq!(reified(&folded), 1);
+    for (index, (label, data)) in cases.into_iter().enumerate() {
+        let store = StoreService::new(StoreConfig::in_memory()).unwrap();
+        store
+            .update_str_ungated(&format!(
+                "PREFIX : <urn:fold:>
+                 PREFIX owl: <http://www.w3.org/2002/07/owl#>
+                 PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
+                 PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>
+                 INSERT DATA {{ {data} }}"
+            ))
+            .unwrap();
+        super::intern_system_vocabulary(store.engine()).unwrap();
+        let snapshot = store.engine().snapshot();
+        let treatments = Default::default();
+        let stored = super::read_snapshot(&snapshot, &treatments, &|| false).unwrap();
+        let folded = super::fold_snapshot(
+            &snapshot,
+            &treatments,
+            Some(super::super::query::is_ill_typed),
+            &|| false,
+        )
+        .unwrap();
+        let expected = super::super::query::ill_typed(&snapshot, &|| false)
+            .unwrap()
+            .map(nrese_engine::TermId::raw);
+        assert_eq!(folded.ill_typed, expected, "{label}");
+        let folded = folded.ontology;
+        assert_eq!(
+            diagnostic_text(&folded),
+            diagnostic_text(&stored),
+            "{label}"
+        );
+        assert_eq!(
+            folded.named_individuals(),
+            stored.named_individuals(),
+            "{label}"
+        );
+        assert_eq!(folded.data, stored.data, "{label}");
+        assert_eq!(of_ontology(&folded), of_ontology(&stored), "{label}");
+        assert_eq!(premise(&folded), premise(&stored), "{label}");
+        let (folded_signature, stored_signature) = (signature(&folded), signature(&stored));
+        assert_eq!(folded_signature.names, stored_signature.names, "{label}");
+        assert_eq!(
+            folded_signature.classes, stored_signature.classes,
+            "{label}"
+        );
+        assert_eq!(
+            folded_signature.objects, stored_signature.objects,
+            "{label}"
+        );
+        assert_eq!(folded_signature.data, stored_signature.data, "{label}");
+        assert_eq!(
+            folded_signature.annotations, stored_signature.annotations,
+            "{label}"
+        );
+        assert!(matches!(folded.assertions, Assertions::Folded(_)));
+        if index == 0 {
+            assert!(
+                expected.is_some(),
+                "the left-out statement contains an ill-typed value"
+            );
+            let skipped = super::fold_snapshot(&snapshot, &treatments, None, &|| false).unwrap();
+            assert_eq!(skipped.ill_typed, None, "the caller requested no witness");
+            assert!(
+                folded
+                    .diagnostics
+                    .iter()
+                    .any(|d| matches!(d, Diagnostic::Reserved { .. }))
+            );
+            assert!(folded.axioms.len() < stored.axioms.len());
+            assert_eq!(reified(&stored), 1);
+            assert_eq!(reified(&folded), 1);
+        }
+    }
 }
 
 /// The U1 a cold read keeps holds valid names until the next commit. Its red is the

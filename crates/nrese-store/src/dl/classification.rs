@@ -222,9 +222,8 @@ fn run<T>(
         ));
     }
     let mut options = options(store);
-    let deadline = nrese_dl::limits::Deadline::after(options.timeout);
-    let watch = store.memory_stop();
-    let stop = || cancelled() || deadline.passed() || watch.exceeded();
+    let task = store.dl_stop(None);
+    let stop = || cancelled() || task.reached();
     let read = source::read_snapshot(snapshot, &store.config().dl.treatments, &stop);
     options.timeout = options
         .timeout
@@ -234,7 +233,7 @@ fn run<T>(
             options.tableau.cancel = Some(cancel);
             engine(&ontology, &options)
         }),
-        Err(_) => refused(source::stopped("the revision", deadline)),
+        Err(_) => refused(source::stopped("the revision", &task)),
     }
 }
 
@@ -429,8 +428,10 @@ pub(crate) fn el_answer(
     let memory = options.tableau.memory.clone().unwrap_or_default();
     let treatments = &store.config().dl.treatments;
     let deadline = options.timeout.map(|limit| started + limit);
-    let memory_stop = store.memory_stop();
-    let stop = || deadline.is_some_and(|at| Instant::now() >= at) || memory_stop.exceeded();
+    use nrese_dl::limits::Deadline;
+    let task = store.dl_stop(Some(deadline.map_or(Deadline::NONE, Deadline::at)));
+    let memory_stop = &task.memory;
+    let stop = || task.reached();
     let ontology = match source::read_snapshot(snapshot, treatments, &stop) {
         Ok(ontology) => ontology,
         Err(_) => {

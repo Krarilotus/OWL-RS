@@ -166,13 +166,13 @@ fn consistency_at(
         return stopped;
     }
     let cancel = nrese_dl::tableau::Cancel::from_flag(cancellation.flag());
-    let watch = store.memory_stop();
-    let stop = || cancellation.is_cancelled() || deadline.passed() || watch.exceeded();
+    let task = store.dl_stop(Some(deadline));
+    let stop = || cancellation.is_cancelled() || task.reached();
     let ontology = match ontology_at(store, snapshot, &stop) {
         Ok(ontology) => ontology,
         Err(nrese_exec::Stop::Cancelled) => {
             return stopped()
-                .unwrap_or_else(|| Verdict::Unknown(source::stopped("the revision", deadline)));
+                .unwrap_or_else(|| Verdict::Unknown(source::stopped("the revision", &task)));
         }
         Err(_) => return Verdict::Unknown(source::refused("the revision")),
     };
@@ -566,9 +566,8 @@ pub(crate) fn mark(
         Revision::Pending { .. } => read_ontology,
         _ => ontology_at,
     };
-    let deadline = Deadline::after(store.config().dl.timeout);
-    let watch = store.memory_stop();
-    let stop = || deadline.passed() || watch.exceeded();
+    let task = store.dl_stop(None);
+    let stop = || task.reached();
     if let Some(iri) = named_outside(prepared.query(), held)
         && read(store, snapshot, &stop).ok().is_none_or(|o| {
             o.value()
@@ -683,15 +682,14 @@ fn reads_differently(store: &StoreService, at: Revision<'_>) -> Option<String> {
     #[cfg(test)]
     cancellation_tests::ONTOLOGY_PASSES.set(cancellation_tests::ONTOLOGY_PASSES.get() + 1);
     let read = if pending { read_ontology } else { ontology_at };
-    let deadline = Deadline::after(store.config().dl.timeout);
-    let watch = store.memory_stop();
-    let stop = || deadline.passed() || watch.exceeded();
+    let task = store.dl_stop(None);
+    let stop = || task.reached();
     let Ok(ontology) = read(store, snapshot, &stop) else {
         return Some(format!(
             "whether OWL 2 DL reads the ontology otherwise than the OWL 2 RL rules isn't known \
              ({}): {ONLY}",
             if stop() {
-                source::stopped("the revision", deadline)
+                source::stopped("the revision", &task)
             } else {
                 source::refused("the revision")
             }

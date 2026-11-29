@@ -177,27 +177,51 @@ fn statement(q: nrese_engine::EncodedQuad) -> Statement {
     }
 }
 
-/// A view over the base and the pending asserted changes. Base order and pending
-/// insertion order match the ordinary transaction read. Reified mains seek the base
-/// index and the pending SPO index, checking the pending deletions in either scan.
-struct PendingAssertions<'tx, 'e> {
-    tx: &'tx Transaction<'e>,
+/// A snapshot's asserted statements plus any pending changes, in transaction read order.
+/// Reified mains seek the base index and a pending SPO index built on the first probe.
+struct PendingAssertions<'view, 'engine> {
+    tx: Option<&'view Transaction<'engine>>,
+    snapshot: &'view Snapshot,
     base: CountedSnapshot,
     deletes: HashSet<EncodedQuad>,
-    inserts: HashSet<[TermId; 3]>,
+    inserts: std::cell::OnceCell<Result<HashSet<[TermId; 3]>, Stop>>,
 }
 
-impl<'tx, 'e> PendingAssertions<'tx, 'e> {
-    fn new(tx: &'tx Transaction<'e>, stop: &dyn Fn() -> bool) -> Result<Self, Stop> {
-        let mut poll = nrese_owl::Poll::new(stop)?;
-        let deletes = poll.collect(tx.deleted())?;
-        let inserts = poll.collect(tx.inserted().map(|q| [q.subject, q.predicate, q.object]))?;
-        Ok(Self {
-            tx,
-            base: tx.base().counted(),
-            deletes,
-            inserts,
-        })
+impl<'view, 'engine> PendingAssertions<'view, 'engine> {
+    fn snapshot(snapshot: &'view Snapshot) -> Self {
+        Self {
+            tx: None,
+            snapshot,
+            base: snapshot.counted(),
+            deletes: HashSet::new(),
+            inserts: std::cell::OnceCell::new(),
+        }
+    }
+
+    fn pending(tx: &'view Transaction<'engine>, stop: &dyn Fn() -> bool) -> Result<Self, Stop> {
+        let mut view = Self::snapshot(tx.base());
+        view.tx = Some(tx);
+        view.deletes = nrese_owl::Poll::new(stop)?.collect(tx.deleted())?;
+        Ok(view)
+    }
+
+    fn decode(&self, id: TermId) -> Option<Term> {
+        match self.tx {
+            Some(tx) => tx.decode(id),
+            None => self.snapshot.decode(id),
+        }
+    }
+
+    fn lookup(&self, iri: &str) -> Option<TermId> {
+        let term = NamedNodeRef::new_unchecked(iri).into();
+        match self.tx {
+            Some(tx) => tx.lookup(term),
+            None => self.snapshot.lookup(term),
+        }
+    }
+
+    fn inserted(&self) -> impl Iterator<Item = EncodedQuad> + '_ {
+        self.tx.into_iter().flat_map(|tx| tx.inserted())
     }
 
     fn scan<'a>(
@@ -210,13 +234,10 @@ impl<'tx, 'e> PendingAssertions<'tx, 'e> {
                 Ok(q) if self.deletes.contains(&q) => None,
                 other => Some(other.map_err(|_| Stop::Cancelled)),
             })
-            .chain(self.tx.inserted().map(move |q| {
-                if visit(1) {
-                    Ok(q)
-                } else {
-                    Err(Stop::Cancelled)
-                }
-            }))
+            .chain(
+                self.inserted()
+                    .map(move |q| visit(1).then_some(q).ok_or(Stop::Cancelled)),
+            )
     }
 
     fn contains(
@@ -224,7 +245,16 @@ impl<'tx, 'e> PendingAssertions<'tx, 'e> {
         spo: [TermId; 3],
         visit: nrese_engine::visit::Visitor<'_>,
     ) -> Result<bool, Stop> {
-        if self.inserts.contains(&spo) {
+        let inserts = self.inserts.get_or_init(|| {
+            self.inserted()
+                .map(|q| {
+                    visit(1)
+                        .then_some([q.subject, q.predicate, q.object])
+                        .ok_or(Stop::Cancelled)
+                })
+                .collect()
+        });
+        if inserts.as_ref().map_err(|&stop| stop)?.contains(&spo) {
             return Ok(true);
         }
         let [s, p, o] = spo;
@@ -243,29 +273,36 @@ impl<'tx, 'e> PendingAssertions<'tx, 'e> {
     }
 }
 
-fn folded<I>(
-    scan: impl Fn() -> I,
-    present: impl Fn([nrese_owl::Term; 3]) -> Result<bool, Stop>,
-    terms: &StoreTerms<'_>,
+pub(crate) type LiteralJudge = fn(TermId, &dyn Fn(TermId) -> Option<Term>) -> bool;
+
+fn folded(
+    view: PendingAssertions<'_, '_>,
     treatments: &Treatments,
+    judge: Option<LiteralJudge>,
     stop: &dyn Fn() -> bool,
-) -> Result<FoldedRead, Stop>
-where
-    I: Iterator<Item = Result<EncodedQuad, Stop>>,
-{
-    let mut judged = HashMap::new();
-    let ill_typed = |raw| {
-        let id = TermId::from_raw(raw);
-        id.kind().is_dictionary_literal()
-            && *judged
-                .entry(id)
-                .or_insert_with(|| super::query::is_ill_typed(id, terms.decode))
-    };
+) -> Result<FoldedRead, Stop> {
+    let poll = super::query::polled(stop);
+    let visit = |units| !poll.spend(units);
+    let decode = |id| view.decode(id);
+    let lookup = |iri: &str| view.lookup(iri);
+    let judge = judge.map(|is_ill_typed| {
+        let mut judged = HashMap::new();
+        move |raw| {
+            let id = TermId::from_raw(raw);
+            id.kind().is_dictionary_literal()
+                && *judged
+                    .entry(id)
+                    .or_insert_with(|| is_ill_typed(id, &decode))
+        }
+    });
     let mut read = nrese_owl::read_folded(
-        || scan().map(|quad| quad.map(statement)),
-        present,
-        ill_typed,
-        terms,
+        || view.scan(&visit).map(|quad| quad.map(statement)),
+        |spo| view.contains(spo.map(TermId::from_raw), &visit),
+        judge,
+        &StoreTerms {
+            decode: &decode,
+            lookup: &lookup,
+        },
         stop,
     )?;
     read.ontology.treat(treatments);
@@ -276,21 +313,13 @@ where
 pub(crate) fn fold_pending(
     tx: &Transaction<'_>,
     treatments: &Treatments,
+    judge: Option<LiteralJudge>,
     stop: &dyn Fn() -> bool,
 ) -> Result<FoldedRead, Stop> {
-    let pending = PendingAssertions::new(tx, stop)?;
-    let poll = super::query::polled(stop);
-    let visit = |units| !poll.spend(units);
-    let decode = |id| tx.decode(id);
-    let lookup = |iri: &str| tx.lookup(NamedNodeRef::new_unchecked(iri).into());
     folded(
-        || pending.scan(&visit),
-        |spo| pending.contains(spo.map(TermId::from_raw), &visit),
-        &StoreTerms {
-            decode: &decode,
-            lookup: &lookup,
-        },
+        PendingAssertions::pending(tx, stop)?,
         treatments,
+        judge,
         stop,
     )
 }
@@ -299,41 +328,13 @@ pub(crate) fn fold_pending(
 pub(crate) fn fold_snapshot(
     snapshot: &Snapshot,
     treatments: &Treatments,
+    judge: Option<LiteralJudge>,
     stop: &dyn Fn() -> bool,
 ) -> Result<FoldedRead, Stop> {
-    let snapshot_index = snapshot.counted();
-    let poll = super::query::polled(stop);
-    let visit = |units| !poll.spend(units);
-    let decode = |id| snapshot.decode(id);
-    let lookup = |iri: &str| snapshot.lookup(NamedNodeRef::new_unchecked(iri).into());
     folded(
-        || {
-            snapshot_index
-                .quads(ReadModel::Asserted, &ANY, &visit)
-                .map(|quad| quad.map_err(|_| Stop::Cancelled))
-        },
-        |spo| {
-            let [s, p, o] = spo.map(TermId::from_raw);
-            let pattern = QuadPattern {
-                subject: Some(s),
-                predicate: Some(p),
-                object: Some(o),
-                graph: GraphSelector::Any,
-            };
-            match snapshot_index
-                .quads(ReadModel::Asserted, &pattern, &visit)
-                .next()
-            {
-                Some(Ok(_)) => Ok(true),
-                Some(Err(_)) => Err(Stop::Cancelled),
-                None => Ok(false),
-            }
-        },
-        &StoreTerms {
-            decode: &decode,
-            lookup: &lookup,
-        },
+        PendingAssertions::snapshot(snapshot),
         treatments,
+        judge,
         stop,
     )
 }
@@ -350,27 +351,20 @@ pub(crate) fn read_pending(
 /// The stored ontology of the pending asserted graphs `readable` allows.
 pub(crate) fn read_pending_where(
     tx: &Transaction<'_>,
-    readable: impl Fn(nrese_engine::TermId) -> bool,
+    readable: impl Fn(TermId) -> bool,
     treatments: &Treatments,
     stop: &dyn Fn() -> bool,
 ) -> Result<Ontology, Stop> {
-    let pending = PendingAssertions::new(tx, stop)?;
-    let poll = super::query::polled(stop);
-    let visit = |units| !poll.spend(units);
-    let mut statements = Vec::new();
-    for quad in pending.scan(&visit) {
-        let quad = quad?;
-        if readable(quad.graph) {
-            statements.push(statement(quad));
-        }
-    }
-    let decode = |id| tx.decode(id);
-    let lookup = |iri: &str| tx.lookup(NamedNodeRef::new_unchecked(iri).into());
-    let terms = StoreTerms {
-        decode: &decode,
-        lookup: &lookup,
-    };
-    stored(&statements, &terms, treatments, true, stop)
+    stored(
+        PendingAssertions::pending(tx, stop)?,
+        readable,
+        treatments,
+        true,
+        Vec::new(),
+        push_statement,
+        stop,
+    )
+    .map(|read| read.0)
 }
 
 /// The stored ontology of a snapshot's asserted statements, for exact reasoning.
@@ -390,27 +384,23 @@ pub(crate) fn read_premise(
     membership: bool,
     stop: &dyn Fn() -> bool,
 ) -> Result<(Ontology, Vec<Statement>), Stop> {
-    let poll = super::query::polled(stop);
-    let visit = |units| !poll.spend(units);
-    let statements = snapshot
-        .counted()
-        .quads(ReadModel::Asserted, &ANY, &visit)
-        .map(|quad| quad.map(statement).map_err(|_| Stop::Cancelled))
-        .collect::<Result<Vec<_>, _>>()?;
-    let decode = |id| snapshot.decode(id);
-    let lookup = |iri: &str| snapshot.lookup(NamedNodeRef::new_unchecked(iri).into());
-    let terms = StoreTerms {
-        decode: &decode,
-        lookup: &lookup,
-    };
-    Ok((
-        stored(&statements, &terms, treatments, membership, stop)?,
-        statements,
-    ))
+    stored(
+        PendingAssertions::snapshot(snapshot),
+        |_| true,
+        treatments,
+        membership,
+        Vec::new(),
+        push_statement,
+        stop,
+    )
 }
 
-/// QL's existing full premise and its charged statements, until its admission moves to
-/// the folded interface.
+fn push_statement(rows: &mut Vec<Statement>, statement: Statement) -> Result<(), Stop> {
+    rows.push(statement);
+    Ok(())
+}
+
+/// QL's full premise and its charged statements, until admission uses the folded reader.
 pub(crate) fn read_ql_premise<'a>(
     snapshot: &Snapshot,
     budget: &'a nrese_exec::Budget,
@@ -420,42 +410,52 @@ pub(crate) fn read_ql_premise<'a>(
     Ontology,
     nrese_exec::ChargedVec<Statement, &'a nrese_exec::Budget>,
 )> {
-    let poll = super::query::polled(stop);
-    let visit = |units| !poll.spend(units);
-    let mut statements = nrese_exec::ChargedVec::new(budget);
-    for quad in snapshot.counted().quads(ReadModel::Asserted, &ANY, &visit) {
-        statements.push(statement(
-            quad.map_err(|_| crate::StoreError::MaterialisationCancelled)?,
-        ))?;
-    }
-    let decode = |id| snapshot.decode(id);
-    let lookup = |iri: &str| snapshot.lookup(NamedNodeRef::new_unchecked(iri).into());
-    let terms = StoreTerms {
-        decode: &decode,
-        lookup: &lookup,
-    };
-    let ontology = stored(&statements, &terms, treatments, true, stop)
-        .map_err(|_| crate::StoreError::MaterialisationCancelled)?;
-    Ok((ontology, statements))
+    stored(
+        PendingAssertions::snapshot(snapshot),
+        |_| true,
+        treatments,
+        true,
+        nrese_exec::ChargedVec::new(budget),
+        |rows, statement| rows.push(statement).map_err(Stop::from),
+        stop,
+    )
+    .map_err(|stop| match stop {
+        Stop::Memory(error) => error.into(),
+        _ => crate::StoreError::MaterialisationCancelled,
+    })
 }
 
-fn stored(
-    statements: &[Statement],
-    terms: &dyn Terms,
+fn stored<S: std::ops::Deref<Target = [Statement]>>(
+    view: PendingAssertions<'_, '_>,
+    readable: impl Fn(TermId) -> bool,
     treatments: &Treatments,
     membership: bool,
+    mut statements: S,
+    push: impl Fn(&mut S, Statement) -> Result<(), Stop>,
     stop: &dyn Fn() -> bool,
-) -> Result<Ontology, Stop> {
+) -> Result<(Ontology, S), Stop> {
+    let poll = super::query::polled(stop);
+    let visit = |units| !poll.spend(units);
+    for quad in view.scan(&visit) {
+        let quad = quad?;
+        if readable(quad.graph) {
+            push(&mut statements, statement(quad))?;
+        }
+    }
+    let terms = StoreTerms {
+        decode: &|id| view.decode(id),
+        lookup: &|iri| view.lookup(iri),
+    };
     let mut ontology = nrese_owl::read_within(
-        statements,
+        &statements,
         &[],
-        terms,
+        &terms,
         membership,
         nrese_owl::DisjointReading::Canonical,
         stop,
     )?;
     ontology.treat(treatments);
-    Ok(ontology)
+    Ok((ontology, statements))
 }
 
 /// Why an ontology wasn't read: its statements didn't fit `budget`'s memory.
@@ -464,8 +464,10 @@ pub(crate) fn refused(what: &str) -> String {
 }
 
 /// A stopped read leaves the task undecided.
-pub(crate) fn stopped(what: &str, deadline: nrese_dl::limits::Deadline) -> String {
-    if deadline.passed() {
+pub(crate) fn stopped(what: &str, task: &crate::service::DlStop) -> String {
+    if let Some(error) = task.memory.error(Default::default()) {
+        format!("reading {what}'s statements stopped at the memory watch: {error}")
+    } else if task.deadline.passed() {
         nrese_dl::limits::Limit::Time.reached(format!("reading {what}'s statements"))
     } else {
         format!("reading {what}'s statements was stopped")

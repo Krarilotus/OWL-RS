@@ -1323,10 +1323,6 @@ pub fn of_ontology_within(o: &Ontology, poll: &mut Poll<'_>) -> Result<Profiles,
     let mut w = Walk::new(o, poll);
     let mut profiles = Profiles::ALL;
     if let crate::Assertions::Folded(folded) = &o.assertions {
-        profiles.rl &= !o
-            .builtin
-            .terms()
-            .any(|p| folded.objects.contains_key(&p) || folded.data.contains_key(&p));
         for &literal in &folded.literals {
             w.poll.tick(1)?;
             profiles.rl &= rl_data_assertion(o, literal);

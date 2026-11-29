@@ -296,7 +296,7 @@ fn stopped_before_upper(base: u64, memory_hit: &std::sync::atomic::AtomicBool) -
         decided_by: "upper-bound",
         proves_consistency: false,
         anonymous: None,
-        ontology: None,
+        left_out: None,
     }
 }
 
@@ -903,18 +903,15 @@ pub(crate) struct Preparation {
     pub proves_consistency: bool,
     /// `upper-bound`, or `rules` on the RL route.
     pub decided_by: &'static str,
-    /// The mapping evidence for the commit's status. The exact check reads its own
-    /// stored ontology.
-    pub ontology: Option<Ontology>,
+    /// An omission record from the commit's read. An unread premise has no record.
+    pub left_out: Option<Option<String>>,
 }
 
 impl Preparation {
-    pub(crate) fn record_gate_anonymous(&mut self) {
-        if self.anonymous.is_none()
-            && let Some(ontology) = &self.ontology
-        {
-            self.anonymous = Some(anonymous_report(ontology));
-        }
+    pub(crate) fn record_gate_read(&mut self, ontology: &Ontology, left_out: Option<String>) {
+        self.anonymous
+            .get_or_insert_with(|| anonymous_report(ontology));
+        self.left_out = Some(left_out);
     }
 
     /// The read evidence travels with the engine publication, ahead of writer maintenance.
@@ -992,7 +989,7 @@ pub(crate) fn prepare(
             proves_consistency: rules_prove(tx.base()),
             decided_by: "rules",
             anonymous: None,
-            ontology: None,
+            left_out: None,
         };
     }
     // Off the route only: on it there is no U1, and "nothing U1 is compiled from changed"
@@ -1050,7 +1047,7 @@ pub(crate) fn prepare(
                             proves_consistency,
                             prepared: Prepared::Delta(Box::new((change, published))),
                             anonymous: None,
-                            ontology: None,
+                            left_out: None,
                         };
                     }
                     // The commit equates terms: U1 afresh, by representatives (below).
@@ -1064,7 +1061,7 @@ pub(crate) fn prepare(
                             decided_by: "upper-bound",
                             proves_consistency: false,
                             anonymous: None,
-                            ontology: None,
+                            left_out: None,
                         };
                     }
                 }
@@ -1078,7 +1075,7 @@ pub(crate) fn prepare(
                     decided_by: "upper-bound",
                     proves_consistency: false,
                     anonymous: None,
-                    ontology: None,
+                    left_out: None,
                 };
             }
             _ => {}
@@ -1088,7 +1085,7 @@ pub(crate) fn prepare(
     #[cfg(test)]
     seam::at(&store.dl().bounds, seam::Point::Read);
     let treatments = &store.config().dl.treatments;
-    let Ok(read) = source::fold_pending(tx, treatments, &stop) else {
+    let Ok(read) = source::fold_pending(tx, treatments, None, &stop) else {
         return stopped_before_upper(base, &memory_hit);
     };
     let ontology = read.ontology;
@@ -1112,9 +1109,13 @@ pub(crate) fn prepare(
             proves_consistency: rules_prove(tx.base()),
             decided_by: "rules",
             anonymous,
-            ontology: None,
+            left_out: None,
         };
     }
+    let name = |t| super::consistency::named(tx, t);
+    let Ok(left_out) = super::query::left_out_within(&ontology, &name, &mut poll) else {
+        return stopped_before_upper(base, &memory_hit);
+    };
     let Ok(normalised) =
         nrese_owl::normalise_within(&ontology, nrese_owl::Options::default(), &mut poll)
     else {
@@ -1135,7 +1136,7 @@ pub(crate) fn prepare(
         proves_consistency: upper.as_ref().is_ok_and(|u| u.proves_consistency()),
         prepared: Prepared::Rebuilt(Box::new(upper)),
         anonymous,
-        ontology: Some(ontology),
+        left_out: Some(left_out),
     }
 }
 
@@ -1644,7 +1645,8 @@ fn afresh(store: &StoreService, snapshot: &Snapshot) -> Rebuilt {
     // normalisation polled on the read's deadline and the memory watch, as U1's build is
     // ([`nrese_exec::POLL_UNITS`]'s rule): stopped, nothing is recorded.
     let early = || stops(&deadline);
-    let Ok(read) = source::fold_snapshot(snapshot, &store.config().dl.treatments, &early) else {
+    let Ok(read) = source::fold_snapshot(snapshot, &store.config().dl.treatments, None, &early)
+    else {
         let stopped = GaveUp::new("the upper bound's preparation was stopped");
         return (Err(stopped.by_memory(&memory_hit)), None, None);
     };
@@ -1717,9 +1719,8 @@ fn taxonomy(store: &StoreService, snapshot: &Snapshot, published: &Published) ->
     let build = || -> ForRead {
         #[cfg(test)]
         seam::at(bounds, seam::Point::Taxonomy);
-        let deadline = Deadline::after(store.config().dl.timeout);
-        let memory = store.memory_stop();
-        let stop = || deadline.passed() || memory.exceeded();
+        let task = store.dl_stop(None);
+        let stop = || task.reached();
         let Ok(ontology) = super::query::ontology_at(store, snapshot, &stop) else {
             return Err(refused_taxonomy(store));
         };
@@ -2109,10 +2110,9 @@ fn diagnostic_upper(store: &StoreService, afresh: bool) -> Option<UpperVersion> 
     }
     let latest = engine.snapshot();
     let kept = store.dl().bounds.kept();
-    let memory = store.memory_stop();
-    let deadline = Deadline::after(store.config().dl.timeout);
-    let stop = || deadline.passed() || memory.exceeded();
-    let ontology = source::fold_snapshot(&snapshot, &store.config().dl.treatments, &stop)
+    let task = store.dl_stop(None);
+    let stop = || task.reached();
+    let ontology = source::fold_snapshot(&snapshot, &store.config().dl.treatments, None, &stop)
         .ok()?
         .ontology;
     let mut poll = nrese_owl::Poll::new(&stop).ok()?;
