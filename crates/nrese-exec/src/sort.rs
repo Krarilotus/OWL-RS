@@ -560,6 +560,29 @@ mod tests {
     }
 
     #[test]
+    fn single_ids_match_sorted_distinct_values() {
+        let mut rng = Rng(7);
+        let few = [0, 1, 1u64 << 63, u64::MAX];
+        for n in [0, 1, SMALL, SMALL + 1, RADIX_FROM, 70_001] {
+            let full_width: Vec<_> = keys(&mut rng, n, [64]).into_iter().map(|[v]| v).collect();
+            let few_keys = (0..n)
+                .map(|_| few[rng.next() as usize % few.len()])
+                .collect();
+            for (shape, mut actual) in [
+                ("full width", full_width),
+                ("few keys", few_keys),
+                ("all equal", vec![u64::MAX; n]),
+            ] {
+                let mut expected = actual.clone();
+                expected.sort_unstable();
+                expected.dedup();
+                sort_dedup_ids(&mut actual);
+                assert_eq!(actual, expected, "{shape}, n={n}");
+            }
+        }
+    }
+
+    #[test]
     fn radix_sorts_equal_comparison_sorts() {
         let mut rng = Rng(3);
         for n in [0, 1, 2, 100, RADIX_FROM - 1, RADIX_FROM, 70_001, 200_000] {

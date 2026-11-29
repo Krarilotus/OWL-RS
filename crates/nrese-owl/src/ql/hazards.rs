@@ -499,23 +499,31 @@ fn hazards_with_rules(
                 edges.push((premise, right));
             }
             Axiom::EquivalentClasses(classes) => {
-                let classes = distinct_operands(classes);
+                let distinct;
+                let classes = match mode {
+                    WalkMode::Grouped => {
+                        distinct = distinct_operands(classes);
+                        distinct.as_slice()
+                    }
+                    #[cfg(test)]
+                    WalkMode::Explicit => classes.as_slice(),
+                };
                 let all: Vec<Term> = classes.iter().flat_map(|&c| expr_terms(c)).collect();
                 let give_open = |rhs| {
                     open_conclusion(o, rhs, &mut open, &mut open_individual, &mut open_generates)
                 };
                 match mode {
                     WalkMode::Grouped => open_equivalence(
-                        &classes,
+                        classes,
                         |e| open_left(o, e),
                         |e| read_on_right(o, e),
                         give_open,
                     ),
                     #[cfg(test)]
-                    WalkMode::Explicit => tests::open_pairs(o, &classes, give_open),
+                    WalkMode::Explicit => tests::open_pairs(o, classes, give_open),
                 }
                 let (mut union, mut enumeration) = (false, false);
-                for &c in &classes {
+                for &c in classes {
                     collect.walk(c, Place::LeftTop);
                     collect.walk(c, Place::Right(None));
                     let hazard: fn(Term) -> Hazard = match o.class(c) {
@@ -1575,6 +1583,9 @@ mod tests {
         let other_individual = class(ClassExpr::OneOf(vec![24]));
         let seed = class(ClassExpr::Or(vec![a, nothing]));
         let other_seed = class(ClassExpr::Or(vec![b, nothing]));
+        let (u, v) = (ObjProp::Named(31), ObjProp::Named(32));
+        let asserted_u = class(ClassExpr::Some(u, a));
+        let asserted_v = class(ClassExpr::Some(v, b));
 
         // With only the first seed, the pair from the first operand to the
         // shared operand reaches q before p, selecting q as the global reason.
@@ -1607,6 +1618,8 @@ mod tests {
             individual,
             not_c,
             other_individual,
+            seed,
+            other_seed,
         ];
         let types = [Type {
             role: ObjProp::Named(30),
@@ -1621,7 +1634,7 @@ mod tests {
                 EquivalentClasses(operands.clone()),
                 EquivalentClasses(vec![a, b, not_c]),
                 EquivalentClasses(vec![f, f]),
-                EquivalentClasses(vec![e, e, g, e]),
+                EquivalentClasses(vec![e, e, a, g, e]),
                 DisjointClasses(vec![c, not_c, f]),
                 DisjointUnion(d, vec![e, f]),
                 SubClassOf(e, g),
@@ -1635,6 +1648,11 @@ mod tests {
                 EquivalentDataProperties(vec![21, 22]),
                 ObjectCharacteristic(Characteristic::Functional, p),
                 ObjectCharacteristic(Characteristic::Functional, q),
+                // Both assertions seed one component. Its roles carry no competing
+                // equality reasons, so the comparison isolates seed deduplication.
+                EquivalentObjectProperties(vec![u, v]),
+                ClassAssertion(asserted_u, 40),
+                ClassAssertion(asserted_v, 41),
                 SubClassOf(d, other_seed),
             ];
             for reverse in [false, true] {
