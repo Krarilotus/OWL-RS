@@ -136,30 +136,29 @@ impl VisitsBase for EngineBase<'_> {
         self.inserts.visit(bound, visit);
     }
 
-    /// The engine's count's work counted on `probe` as it goes (under compact
-    /// equality it scans the stored matches); [`Stopped`] where the count stopped.
+    /// The engine's upper bound, its work counted on `probe` as it goes (under equality it
+    /// weighs the stored matches, no copy made); [`Stopped`] where it stopped.
     fn size(&self, bound: [Option<u64>; 3], probe: Probe<'_, '_>) -> Result<usize, Stopped> {
         self.size_up_to(bound, usize::MAX, probe)
     }
 
-    /// The committed count asked up to `limit`, plus the pending inserts (exact, in memory).
+    /// The committed upper bound asked up to `limit` (`CountedSnapshot::upper_bound`), plus
+    /// the pending inserts (exact, in memory). An estimate, never a count: the planner's
+    /// order follows it, never its results.
     fn size_up_to(
         &self,
         bound: [Option<u64>; 3],
         limit: usize,
         probe: Probe<'_, '_>,
     ) -> Result<usize, Stopped> {
-        let committed = self
-            .snapshot
-            .count_up_to(
-                ReadModel::Materialised,
-                &pattern(bound, GraphSelector::Any),
-                u64::try_from(limit).unwrap_or(u64::MAX),
-                &|n| probe.visited(n),
-            )?
-            .at_least();
-        // An expanded count past `u64` reads as its maximum (`Snapshot::count_in`): the sum
-        // saturates too, never wrapping to a smaller estimate.
+        let committed = self.snapshot.upper_bound(
+            ReadModel::Materialised,
+            &pattern(bound, GraphSelector::Any),
+            u64::try_from(limit).unwrap_or(u64::MAX),
+            &|n| probe.visited(n),
+        )?;
+        // A bound past `u64` reads as its maximum: the sum saturates too, never wrapping to
+        // a smaller estimate.
         Ok(usize::try_from(committed)
             .unwrap_or(usize::MAX)
             .saturating_add(self.inserts.size(bound, probe)?))
@@ -247,21 +246,78 @@ pub struct Maintenance {
 
 /// Whether `base` holds an inverse property expression (`_:x owl:inverseOf :p`), OWL 2's
 /// one property that is no IRI: the rules conclude facts with it as their predicate, which
-/// no store holds ([`storable`]), whichever rule concludes them. Its reads count on `poll`
+/// no store holds ([`storable`]), whichever rule concludes them. That is a shown
+/// `owl:inverseOf` statement with a blank endpoint. Its stored statements are read as
+/// stored, each once, and no copy of one is made: a named graph's is read under its own
+/// predicate, so it holds one where it is an `owl:inverseOf` statement with a blank
+/// endpoint; one of the default graph over representatives stands for its copies, so it
+/// holds one where an endpoint's class has a blank identity (each class looked through
+/// once); any other one's copy over representatives stands for it. A copy hidden by an
+/// assertion in a named graph has that assertion's terms, so the answer is the shown
+/// statements'. Its reads, and each identity of a class it looks through, count on `poll`
 /// (REAS-3), as [`EngineBase`]'s do; [`Stopped`] once that has stopped.
 fn has_inverse_expression(base: &Snapshot, poll: &Poller<'_>) -> Result<bool, Stopped> {
     let iri = nrese_rdf::NamedNodeRef::new_unchecked("http://www.w3.org/2002/07/owl#inverseOf");
     let Some(inverse_of) = base.lookup(iri.into()) else {
         return Ok(false);
     };
-    let mut pattern = QuadPattern::all();
-    pattern.predicate = Some(inverse_of);
+    let reads = |n| poll.visit(n);
+    let classes = base.equality_classes_visiting(&reads)?;
+    let classes = classes.as_deref();
     let blank = |t: TermId| t.kind() == TermKind::BlankNode;
-    let (counted, reads) = (base.counted(), |n| poll.visit(n));
-    let mut quads = counted.quads(ReadModel::Materialised, &pattern, &reads);
-    quads.try_fold(false, |found, q| {
-        q.map(|q| found || blank(q.subject) || blank(q.object))
-    })
+    // Whether each class looked through has a blank identity, by its representative.
+    let mut blanks: std::collections::HashMap<TermId, bool> = Default::default();
+    let mut stands_for_blank = |term: TermId| -> Result<bool, Stopped> {
+        let Some(class) = classes.and_then(|c| c.class_of(term)) else {
+            return Ok(blank(term));
+        };
+        let representative = TermId::from_raw(class[0]);
+        if let Some(&found) = blanks.get(&representative) {
+            return Ok(found);
+        }
+        let mut found = false;
+        for part in class.chunks(nrese_exec::POLL_UNITS as usize) {
+            if !poll.visit(part.len() as u64) {
+                return Err(Stopped);
+            }
+            #[cfg(test)]
+            crate::witness::add(crate::witness::Site::ClassIdentity, part.len() as u64);
+            found = part.iter().any(|&m| blank(TermId::from_raw(m)));
+            if found {
+                break;
+            }
+        }
+        blanks.insert(representative, found);
+        Ok(found)
+    };
+    let representative = |t: TermId| classes.map_or(t, |c| c.representative(t));
+    let stored = base.stored().counted();
+    let mut predicates = vec![inverse_of];
+    if representative(inverse_of) != inverse_of {
+        predicates.push(representative(inverse_of));
+    }
+    for predicate in predicates {
+        let mut pattern = QuadPattern::all();
+        pattern.predicate = Some(predicate);
+        for quad in stored.quads(ReadModel::Materialised, &pattern, &reads) {
+            let quad = quad?;
+            let canonical = [quad.subject, quad.predicate, quad.object]
+                .into_iter()
+                .all(|t| representative(t) == t);
+            let holds = match quad.graph.is_default_graph() {
+                false => {
+                    quad.predicate == inverse_of && (blank(quad.subject) || blank(quad.object))
+                }
+                true => {
+                    canonical && (stands_for_blank(quad.subject)? || stands_for_blank(quad.object)?)
+                }
+            };
+            if holds {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
 }
 
 /// Keeps the transaction's inferred stack equal to the closure of its asserted state,
@@ -617,7 +673,16 @@ pub fn maintain_with_report_budget(
     let mut rebuild =
         revived || unkept || relisted || update.policy.plan == delta::policy::Plan::Rebuild;
     if !rebuild && program.stores_representatives() {
-        match store_over_representatives(program, &update, &missing_axioms, tx) {
+        // Its copy of the classes, where it needs one, counts on the commit's stop.
+        let stop: crate::eval::Stop<'_> = &|| operation.fired();
+        let publish = Poller::new(stop).ok_or_else(|| operation.interrupted())?;
+        let stored = store_over_representatives(program, &update, &missing_axioms, tx, &publish)
+            .map_err(|_: Stopped| operation.interrupted())?;
+        // Its writes are not counted: a stop meanwhile is told before the stage returns.
+        if operation.fired() {
+            return Err(operation.interrupted());
+        }
+        match stored {
             Some((added, dropped)) => (inserted, removed) = (added, dropped),
             None => rebuild = true,
         }
@@ -789,43 +854,92 @@ pub fn install_closure(
 /// its inferences, and the store re-materialised in a second revision). Returns the
 /// inferred statements added and removed; `None` if the change deletes an equality,
 /// which may split a class (B3): maintenance rebuilds the stack in this transaction, and
-/// nothing is applied.
+/// nothing is applied. A change whose equalities leave the classes as they were reads the
+/// base's classes; one that merges copies them into a partition of its own and merges it by
+/// its equalities. Each fact the change inserts, as its equalities are found, and each
+/// identity, before it moves in a copy or a merge, is a unit counted on `poll`:
+/// [`Stopped`] once that has stopped.
 fn store_over_representatives(
     program: &Program,
     update: &delta::Update,
     missing_axioms: &[Triple],
     tx: &mut Transaction<'_>,
-) -> Option<(u64, u64)> {
-    let same_as = program.same_as?;
+    poll: &Poller<'_>,
+) -> Result<Option<(u64, u64)>, Stopped> {
+    let Some(same_as) = program.same_as else {
+        return Ok(None);
+    };
     let equates = |t: &Triple| t[1] == same_as && t[0] != t[2];
     if tx.deleted().map(triple).any(|t| equates(&t)) || update.remove.iter().any(equates) {
-        return None;
+        return Ok(None);
     }
-    // The classes after the change: those before, merged by its new equalities.
-    let mut classes = crate::representatives::EqualityClasses::default();
-    if let Some(before) = tx.base().equality_classes() {
-        for (representative, members) in before.iter() {
-            for &member in members {
-                classes.union(representative, member);
-            }
-        }
-    }
-    let equalities: Vec<(u64, u64)> = tx
+    let reads = |n| poll.visit(n);
+    let before = tx.base().equality_classes_visiting(&reads)?;
+    let representative = |id: u64| {
+        before
+            .as_ref()
+            .map_or(id, |c| c.representative(TermId::from_raw(id)).raw())
+    };
+    // Its equalities, each fact it inserts a unit, and whether they all hold already.
+    let (mut equalities, mut joined) = (Vec::new(), true);
+    for t in tx
         .inserted()
         .map(triple)
         .chain(update.insert.iter().copied())
-        .filter(equates)
-        .map(|[a, _, b]| (a, b))
-        .collect();
-    let lost: HashSet<u64> = classes.union_all(&equalities).into_iter().collect();
-    let rewrite = |t: Triple| -> Triple { classes.rewrite(t) };
-    let touches = |t: &Triple| t.iter().any(|&term| classes.class_of(term).is_some());
+    {
+        if !poll.visit(1) {
+            return Err(Stopped);
+        }
+        if equates(&t) {
+            joined &= representative(t[0]) == representative(t[2]);
+            equalities.push((t[0], t[2]));
+        }
+    }
+    // The classes after the change: those before where its equalities hold in them already;
+    // else those before, merged by its new equalities.
+    let merged = match joined {
+        true => None,
+        false => {
+            let mut classes = crate::representatives::EqualityClasses::default();
+            for (first, members) in before.iter().flat_map(|c| c.iter()) {
+                for &member in members {
+                    classes
+                        .union_asking(first, member, |n| poll.visit(n))
+                        .ok_or(Stopped)?;
+                }
+            }
+            let mut lost = HashSet::new();
+            for &(a, b) in &equalities {
+                let union = classes.union_asking(a, b, |n| poll.visit(n));
+                lost.extend(union.ok_or(Stopped)?);
+            }
+            Some((lost, classes))
+        }
+    };
+    let (lost, classes) = match merged {
+        Some((lost, classes)) => (lost, Some(classes)),
+        None => (HashSet::new(), None),
+    };
+    let rewrite = |t: Triple| -> Triple {
+        match &classes {
+            Some(classes) => classes.rewrite(t),
+            None => t.map(representative),
+        }
+    };
+    let touches = |t: &Triple| {
+        t.iter().any(|&term| match &classes {
+            Some(classes) => classes.class_of(term).is_some(),
+            None => before
+                .as_ref()
+                .is_some_and(|c| c.class_of(TermId::from_raw(term)).is_some()),
+        })
+    };
     let (mut inserted, mut removed) = (0, 0);
     // Stored facts that mention a former representative: the inferred ones move to the
     // new representative, the asserted ones get a copy over it; and each former
     // representative is now an identity of its class.
     let mut moved: Vec<Triple> = Vec::new();
-    if !lost.is_empty() {
+    if let Some(classes) = classes.as_ref().filter(|_| !lost.is_empty()) {
         let stored = tx.base().stored();
         // What the commit deletes stays deleted: its asserted statements, and the inferred
         // facts the update removes (over every identity, so their stored form too).
@@ -934,7 +1048,7 @@ fn store_over_representatives(
             inserted += 1;
         }
     }
-    Some((inserted, removed))
+    Ok(Some((inserted, removed)))
 }
 
 #[cfg(test)]
@@ -2088,6 +2202,380 @@ mod tests {
                     "declared {declared}: typed {typed:?}, {:?}",
                     done.work.plan
                 ));
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// One class of `n` identities in the default graph, `c0 owl:sameAs ci` with its
+    /// diagonal `c0 owl:sameAs c0`, `c0 owl:inverseOf c0` where `inverse`, and one statement
+    /// in a named graph (the quad layout, where an expanded read asks each copy whether it
+    /// is shown), with equality installed: the engine and `owl:sameAs`.
+    #[cfg(debug_assertions)]
+    fn one_class(n: usize, inverse: bool) -> (Engine, u64) {
+        let engine = Engine::new(EngineConfig {
+            background_maintenance: false,
+            ..EngineConfig::default()
+        })
+        .unwrap();
+        let mut tx = engine.transaction();
+        let iri = |s: &str| tx.intern(NamedNodeRef::new_unchecked(s).into()).raw();
+        let same_as = iri("http://www.w3.org/2002/07/owl#sameAs");
+        let inverse_of = iri("http://www.w3.org/2002/07/owl#inverseOf");
+        let [p, o, g] = ["p", "o", "g"].map(|t| iri(&format!("http://example.com/{t}")));
+        let class: Vec<u64> = (0..n)
+            .map(|i| iri(&format!("http://example.com/c{i}")))
+            .collect();
+        for &c in &class {
+            tx.insert_encoded(encode([class[0], same_as, c]).in_default_graph());
+        }
+        if inverse {
+            tx.insert_encoded(encode([class[0], inverse_of, class[0]]).in_default_graph());
+        }
+        tx.insert_encoded(EncodedQuad::new(
+            TermId::from_raw(p),
+            TermId::from_raw(p),
+            TermId::from_raw(o),
+            TermId::from_raw(g),
+        ));
+        tx.commit().unwrap();
+        engine
+            .transaction()
+            .install(Some(TermId::from_raw(same_as)), None);
+        (engine, same_as)
+    }
+
+    /// The work a read did in the engine on this thread: the stored positions its scans
+    /// passed, the runs it searched, and the copies of stored statements it made (a read may
+    /// ask each copy whether it is shown; with none made it asks none).
+    #[cfg(debug_assertions)]
+    #[derive(Debug, Clone, Copy)]
+    struct Work {
+        positions: u64,
+        searches: u64,
+        copies: u64,
+    }
+
+    #[cfg(debug_assertions)]
+    impl Work {
+        fn now() -> Self {
+            use nrese_engine::witness::{Site, get};
+            Self {
+                positions: get(Site::ScanSteps),
+                searches: get(Site::RunProbes),
+                copies: get(Site::ExpandCopies),
+            }
+        }
+
+        /// What `read` does, and its answer.
+        fn of<R>(read: impl FnOnce() -> R) -> (R, Self) {
+            let before = Self::now();
+            let answer = read();
+            let after = Self::now();
+            let work = Self {
+                positions: after.positions - before.positions,
+                searches: after.searches - before.searches,
+                copies: after.copies - before.copies,
+            };
+            (answer, work)
+        }
+
+        /// Whether this is within `allowed`, its copies none.
+        fn within(&self, allowed: &Self) -> bool {
+            self.positions <= allowed.positions
+                && self.searches <= allowed.searches
+                && self.copies == 0
+        }
+    }
+
+    /// The fixture's seeks for `pattern`: the runs one read of its stored statements
+    /// searches in `base` (a range search per run of each stack).
+    #[cfg(debug_assertions)]
+    fn seeks(base: &Snapshot, pattern: &QuadPattern) -> u64 {
+        let stored = base.stored();
+        Work::of(|| {
+            stored
+                .quads_for_pattern_in(ReadModel::Materialised, pattern)
+                .count()
+        })
+        .1
+        .searches
+    }
+
+    /// Spec (`Base::estimate`, an upper bound for planning; the unrelated delete under a
+    /// wide class): an engine base's estimate of `[?, owl:sameAs, ?]` over one class works in
+    /// the stored statements it bounds. Over [`one_class`] at 100, 1,000 and 5,000 identities,
+    /// its classes built first, it answers more than zero, passing at most the n stored
+    /// `sameAs` statements, searching no more runs than one stored read of them, and making
+    /// no copy. An exact count makes each of the diagonal's n² pairs a copy and asks whether
+    /// it is shown. Every size is tried before the verdict.
+    #[test]
+    #[cfg(debug_assertions)]
+    fn an_engine_base_estimate_over_one_class_works_in_its_stored_statements() {
+        let mut wrong = Vec::new();
+        for n in [100, 1_000, 5_000] {
+            let (engine, same_as) = one_class(n, false);
+            let tx = engine.transaction();
+            let base = EngineBase::new(&tx, &[]);
+            assert!(tx.base().equality_classes().is_some(), "built first");
+            let read = pattern([None, Some(same_as), None], GraphSelector::Any);
+            let allowed = Work {
+                positions: n as u64,
+                searches: seeks(tx.base(), &read),
+                copies: 0,
+            };
+            let poll = Poller::never();
+            let (estimate, work) = Work::of(|| base.estimate([None, Some(same_as), None], &poll));
+            if !matches!(estimate, Ok(e) if e > 0) || !work.within(&allowed) {
+                wrong.push(format!("{n}: {estimate:?}, {work:?}, at most {allowed:?}"));
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// `facts` committed, each `[s, p, o]` in the graph named, or the default graph, with
+    /// equality installed under `owl:sameAs`: a term `_:x` is a blank node, `sameAs` and
+    /// `inverseOf` OWL's, any other one `http://example.com/{term}`.
+    fn store(facts: &[([&str; 3], Option<&str>)]) -> Engine {
+        let engine = Engine::new(EngineConfig {
+            background_maintenance: false,
+            ..EngineConfig::default()
+        })
+        .unwrap();
+        let mut tx = engine.transaction();
+        let mut id = |term: &str| match term {
+            "sameAs" | "inverseOf" => {
+                let iri = format!("http://www.w3.org/2002/07/owl#{term}");
+                tx.intern(NamedNodeRef::new_unchecked(&iri).into())
+            }
+            _ if term.starts_with("_:") => {
+                tx.intern(BlankNodeRef::new_unchecked(&term[2..]).into())
+            }
+            _ => {
+                let iri = format!("http://example.com/{term}");
+                tx.intern(NamedNodeRef::new_unchecked(&iri).into())
+            }
+        };
+        let same_as = id("sameAs");
+        let quads: Vec<EncodedQuad> = facts
+            .iter()
+            .map(|&([s, p, o], graph)| {
+                let graph = graph.map_or(TermId::DEFAULT_GRAPH, &mut id);
+                EncodedQuad::new(id(s), id(p), id(o), graph)
+            })
+            .collect();
+        for quad in quads {
+            tx.insert_encoded(quad);
+        }
+        tx.commit().unwrap();
+        engine.transaction().install(Some(same_as), None);
+        engine
+    }
+
+    /// Spec (a change runs its delta unless the base holds an inverse property expression):
+    /// the answer is whether a shown `owl:inverseOf` statement has a blank endpoint, as a read
+    /// of every shown one tells. Cases: named rows alone, of IRIs, beside a class of blanks;
+    /// a blank brought in by a default seed's class; a named row with a blank; a default copy
+    /// hidden by its named assertion; a named row under another identity of `owl:inverseOf`.
+    #[test]
+    fn whether_a_base_holds_an_inverse_expression_is_what_its_shown_statements_say() {
+        type Facts<'a> = &'a [([&'a str; 3], Option<&'a str>)];
+        let cases: [(&str, Option<bool>, Facts<'_>); 5] = [
+            (
+                "named rows alone",
+                Some(false),
+                &[
+                    (["a", "sameAs", "_:b1"], None),
+                    (["a", "sameAs", "_:b2"], None),
+                    (["a", "inverseOf", "p1"], Some("g")),
+                    (["a", "inverseOf", "p2"], Some("g")),
+                ],
+            ),
+            (
+                "a blank by a default seed",
+                Some(true),
+                &[
+                    (["a", "sameAs", "_:b"], None),
+                    (["a", "inverseOf", "p"], None),
+                ],
+            ),
+            (
+                "a named blank",
+                Some(true),
+                &[(["_:x", "inverseOf", "p"], Some("g"))],
+            ),
+            (
+                "a copy hidden by its named assertion",
+                Some(true),
+                &[
+                    (["a", "sameAs", "_:b"], None),
+                    (["a", "inverseOf", "p"], None),
+                    (["_:b", "inverseOf", "p"], Some("g")),
+                ],
+            ),
+            (
+                "a named row under another identity",
+                None,
+                &[
+                    (["inverseOf", "sameAs", "q"], None),
+                    (["_:x", "q", "p"], Some("g")),
+                ],
+            ),
+        ];
+        let mut wrong = Vec::new();
+        for (what, expected, facts) in cases {
+            let engine = store(facts);
+            let tx = engine.transaction();
+            let base = tx.base();
+            let inverse_of = base
+                .lookup(
+                    NamedNodeRef::new_unchecked("http://www.w3.org/2002/07/owl#inverseOf").into(),
+                )
+                .expect("interned");
+            let blank = |t: TermId| t.kind() == TermKind::BlankNode;
+            let shown = base
+                .quads_for_pattern_in(
+                    ReadModel::Materialised,
+                    &pattern([None, Some(inverse_of.raw()), None], GraphSelector::Any),
+                )
+                .any(|q| blank(q.subject) || blank(q.object));
+            let found = has_inverse_expression(base, &Poller::never());
+            if found != Ok(shown) || expected.is_some_and(|e| e != shown) {
+                wrong.push(format!(
+                    "{what}: {found:?}, shown {shown}, expected {expected:?}"
+                ));
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// Spec (as above): the question reads the stored `owl:inverseOf` statements once and
+    /// looks through each class an endpoint has at most once, making no copy. Over
+    /// [`one_class`] with `c0 owl:inverseOf c0` (an all-IRI class: no copy has a blank
+    /// endpoint), and over `c0 owl:sameAs _:b{i}` with `c0 owl:inverseOf p{i}` in a named graph
+    /// alone (its rows read as stored), at 1,000 and 5,000, its classes built first: it answers
+    /// no, passing at most the stored `owl:inverseOf` statements, looking through at most n
+    /// identities, searching no more runs than one stored read of those statements, and
+    /// making no copy. Scanning every copy makes n² of them; probing a blank's copies for each
+    /// named row searches n² times. Every case is tried before the verdict.
+    #[test]
+    #[cfg(debug_assertions)]
+    fn whether_a_base_holds_an_inverse_expression_is_asked_in_its_stored_statements() {
+        use crate::witness::{Site, get};
+        let mut wrong = Vec::new();
+        for n in [1_000, 5_000] {
+            let blanks: Vec<([String; 3], Option<&str>)> = (0..n)
+                .flat_map(|i| {
+                    [
+                        (["c0".into(), "sameAs".into(), format!("_:b{i}")], None),
+                        (
+                            ["c0".into(), "inverseOf".into(), format!("p{i}")],
+                            Some("g"),
+                        ),
+                    ]
+                })
+                .collect();
+            let blanks: Vec<([&str; 3], Option<&str>)> = blanks
+                .iter()
+                .map(|(t, g)| ([&*t[0], &*t[1], &*t[2]], *g))
+                .collect();
+            let cases = [
+                ("one class", one_class(n, true).0, 1),
+                ("named rows beside blanks", store(&blanks), n as u64),
+            ];
+            for (what, engine, rows) in cases {
+                let tx = engine.transaction();
+                let base = tx.base();
+                assert!(base.equality_classes().is_some(), "built first");
+                let inverse_of = base
+                    .lookup(
+                        NamedNodeRef::new_unchecked("http://www.w3.org/2002/07/owl#inverseOf")
+                            .into(),
+                    )
+                    .expect("interned");
+                let read = pattern([None, Some(inverse_of.raw()), None], GraphSelector::Any);
+                let allowed = Work {
+                    positions: rows,
+                    searches: seeks(base, &read),
+                    copies: 0,
+                };
+                let identities = get(Site::ClassIdentity);
+                let poll = Poller::never();
+                let (found, work) = Work::of(|| has_inverse_expression(base, &poll));
+                let identities = get(Site::ClassIdentity) - identities;
+                if found != Ok(false) || !work.within(&allowed) || identities > n as u64 {
+                    wrong.push(format!(
+                        "{what}, {n}: {found:?}, {work:?} and {identities} identities, at most \
+                         {allowed:?} and {n}"
+                    ));
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// Spec (a stop tells the commit it stopped, and the revision before it stands): a commit
+    /// that merges two classes of 2 × `POLL_UNITS` identities each, over representatives,
+    /// copies the classes into a partition of its own and merges it, asking its stop as it
+    /// goes. Stopped at each ask an unstopped merge makes after the first, the stage that
+    /// stores the facts over representatives fails, and once its transaction is dropped the
+    /// engine's revision and stacks are as before.
+    #[test]
+    fn a_stop_while_the_classes_merge_leaves_the_revision_before() {
+        let k = 2 * nrese_exec::POLL_UNITS as usize;
+        let engine = Engine::new(EngineConfig {
+            background_maintenance: false,
+            ..EngineConfig::default()
+        })
+        .unwrap();
+        let mut tx = engine.transaction();
+        let program = Program::compile(&crate::rulesets::Ruleset::Owl2Rl.into(), &|t| tx.intern(t))
+            .hiding_unnamed_classes(true)
+            .unwrap()
+            .storing_representatives(true);
+        tx.read_equality_as(program.same_as.map(TermId::from_raw));
+        let same_as = program.same_as.unwrap();
+        let iri = |s: &str| tx.intern(NamedNodeRef::new_unchecked(s).into()).raw();
+        let [a, b] = ["a", "b"].map(|s| iri(&format!("http://example.com/{s}")));
+        let members: Vec<[u64; 3]> = (1..k)
+            .flat_map(|i| {
+                let ai = iri(&format!("http://example.com/a{i}"));
+                let bi = iri(&format!("http://example.com/b{i}"));
+                [[a, same_as, ai], [b, same_as, bi]]
+            })
+            .collect();
+        for fact in members {
+            tx.insert_encoded(encode(fact).in_default_graph());
+        }
+        tx.commit().unwrap();
+        let before = engine.snapshot();
+        assert!(before.equality_classes().is_some(), "built first");
+        let sizes = |s: &Snapshot| [ReadModel::Asserted, ReadModel::Inferred].map(|m| s.len_in(m));
+        let merge = |stop: crate::eval::Stop<'_>| {
+            let mut tx = engine.transaction();
+            tx.insert_encoded(encode([a, same_as, b]).in_default_graph());
+            let poll = Poller::new(stop).expect("not stopped at its first ask");
+            let update = delta::Update::default();
+            store_over_representatives(&program, &update, &[], &mut tx, &poll).map(|_| ())
+        };
+        let asks = AtomicUsize::new(0);
+        let unstopped = merge(&|| {
+            asks.fetch_add(1, Ordering::Relaxed);
+            false
+        });
+        assert_eq!(unstopped, Ok(()));
+        let total = asks.load(Ordering::Relaxed);
+        assert!(total > 4, "the merge asks as it goes ({total})");
+        let mut wrong = Vec::new();
+        for at in 1..total {
+            let asked = AtomicUsize::new(0);
+            let result = merge(&|| asked.fetch_add(1, Ordering::Relaxed) >= at);
+            let now = engine.snapshot();
+            if result != Err(Stopped)
+                || now.revision() != before.revision()
+                || sizes(&now) != sizes(&before)
+            {
+                wrong.push(format!("stopped at ask {at} of {total}: {result:?}"));
             }
         }
         assert!(wrong.is_empty(), "{wrong:#?}");

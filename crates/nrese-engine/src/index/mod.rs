@@ -836,6 +836,30 @@ impl<R: RunReference> IndexVersion<R> {
         Some(u64::try_from(signed).expect("exact deltas never make a range count negative"))
     }
 
+    /// At least the visible quads matching `plan`: the entries of each run's range, its
+    /// tombstones and the inserts they cancel included, a default-graph post-filter not
+    /// applied. Each run's range search counted on `account` before it is made, nothing else
+    /// read: O(r log n) whatever the range holds.
+    pub(crate) fn range_len_with<A: Account>(
+        &self,
+        plan: &AccessPlan,
+        account: &mut A,
+    ) -> Result<u64, Stopped> {
+        let Some(adapted) = self.layout.adapt(plan) else {
+            return Ok(0);
+        };
+        let mut len = 0u64;
+        for run in self.runs.iter() {
+            let perm = run.permutation(adapted.permutation);
+            let (start, end) = perm
+                .keys
+                .range_counted(&adapted.low, &adapted.high, account)
+                .ok_or(Stopped)?;
+            len = len.saturating_add((end - start) as u64);
+        }
+        Ok(len)
+    }
+
     /// True if some visible quad matches `plan`: one bound search per run, where no run has
     /// tombstones (otherwise the exact count decides).
     pub(crate) fn any_plan(&self, plan: &AccessPlan) -> bool {

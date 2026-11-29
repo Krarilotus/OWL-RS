@@ -384,17 +384,21 @@ impl Statistics {
     /// time, by one planner while the others help with it and wait, on Rayon workers
     /// too ([`Build`]); none where that build failed (the next caller builds again). An
     /// unpublished snapshot gets the sets kept, drifted or not, and starts nothing: none if
-    /// none are kept.
+    /// none are kept. A view whose default graph is read expanded gets none and touches
+    /// nothing: no cache, no build, no file.
     pub(crate) fn characteristic_sets(
         self: &Arc<Self>,
         snapshot: &Snapshot,
         model: ReadModel,
     ) -> Option<Arc<CharacteristicSets>> {
+        if Self::reads_expanded(snapshot, model) {
+            return None;
+        }
         let Some(state) = snapshot.shared_state() else {
             return self.sets.lock().get(&model).and_then(Sets::sets);
         };
-        let pattern = QuadPattern::in_graph(TermId::DEFAULT_GRAPH);
-        let size = snapshot.count_in(model, &pattern).at_least();
+        // Measured for a published snapshot alone: a pending one's count reads its delta.
+        let size = Self::set_size(snapshot, model);
         if let Kept::Sets(sets) = self.kept_sets(&state, model, size) {
             return sets;
         }
@@ -405,6 +409,22 @@ impl Statistics {
             // waiter away).
             Claim::Wait(build) => build.wait().ok().flatten(),
         }
+    }
+
+    /// Whether `model`'s default graph is read expanded ([`Snapshot::reads_expanded`]): its
+    /// range scan reads no slice, so it builds no sets. Asked first, before the cache, a
+    /// build or the file is touched: the sets kept and saved are only ever an eligible
+    /// build's.
+    fn reads_expanded(snapshot: &Snapshot, model: ReadModel) -> bool {
+        snapshot.reads_expanded(model, &QuadPattern::in_graph(TermId::DEFAULT_GRAPH))
+    }
+
+    /// The size `model`'s sets are built over, the default graph's statements as stored:
+    /// their held count, no copy made, the one measure of a lookup, a preparation and a
+    /// rebuild alike, of an eligible snapshot ([`Self::reads_expanded`]).
+    fn set_size(snapshot: &Snapshot, model: ReadModel) -> u64 {
+        let pattern = QuadPattern::in_graph(TermId::DEFAULT_GRAPH);
+        snapshot.count_in(model, &pattern).at_least()
     }
 
     /// The build of `model`'s sets for a caller that must build whatever is kept: a build
@@ -458,7 +478,7 @@ impl Statistics {
                 model,
                 armed: true,
             };
-            self.rebuild(state, model, reset);
+            self.rebuild(state, model, size, reset);
         }
         Kept::Sets(found)
     }
@@ -478,13 +498,15 @@ impl Statistics {
     /// thread alone, and replaces them when done; planners go on with the old ones. The
     /// thread owns a clone of the token's snapshot and takes its own token from it for
     /// every later stage: the sets are that snapshot's, whatever
-    /// is published meanwhile. `reset` goes with the thread: it asks for the rebuild again
-    /// at the next drifted use where the thread unwinds, or never starts. Called with no
-    /// lock held.
+    /// is published meanwhile, built at `size`, the size its lookup measured on that
+    /// snapshot, so found not read expanded ([`Self::reads_expanded`]). `reset` goes
+    /// with the thread: it asks for the rebuild again at the next drifted use where the
+    /// thread unwinds, or never starts. Called with no lock held.
     fn rebuild(
         self: &Arc<Self>,
         state: &SharedState<'_>,
         model: ReadModel,
+        size: u64,
         reset: ResetRebuilding,
     ) {
         let (statistics, snapshot) = (Arc::clone(self), state.snapshot().clone());
@@ -498,8 +520,6 @@ impl Statistics {
                 return;
             };
             let builder = statistics.claim_anyway(model);
-            let pattern = QuadPattern::in_graph(TermId::DEFAULT_GRAPH);
-            let size = state.snapshot().count_in(model, &pattern).at_least();
             statistics.build_sets(&builder, &state, model, size, false);
             // `build_sets` reset the flag: a later rebuild's may be set by now.
             reset.disarm();
@@ -529,10 +549,13 @@ impl Statistics {
 
     /// Builds the characteristic sets of `model` now, whatever the size, keeps and saves
     /// them: for a store that has just been loaded, so that no query after a start waits
-    /// for them or competes with their build.
+    /// for them or competes with their build. A view read expanded prepares none and
+    /// touches nothing ([`Self::reads_expanded`]).
     pub(crate) fn prepare_sets(self: &Arc<Self>, state: &SharedState<'_>, model: ReadModel) {
-        let pattern = QuadPattern::in_graph(TermId::DEFAULT_GRAPH);
-        let size = state.snapshot().count_in(model, &pattern).at_least();
+        if Self::reads_expanded(state.snapshot(), model) {
+            return;
+        }
+        let size = Self::set_size(state.snapshot(), model);
         let builder = self.claim_anyway(model);
         self.build_sets(&builder, state, model, size, true);
     }
@@ -982,6 +1005,47 @@ mod tests {
                 budget.used()
             );
         }
+    }
+
+    /// Spec (the sets are built over the stored statements; a view whose default graph is
+    /// read expanded builds none): preparing the sets of such a view counts no copies. One
+    /// class of 300 identities, `c0 sameAs ci` with its diagonal `c0 sameAs c0`, and one
+    /// statement in a named graph (each copy then asked whether it is shown, a probe each):
+    /// the preparation searches fewer runs than the class has identities. An expanded size
+    /// makes each of the diagonal's 90,000 pairs a copy and probes it.
+    #[test]
+    fn preparing_the_sets_of_a_view_read_expanded_counts_no_copies() {
+        use crate::witness::{self, Site};
+        let n = 300;
+        let engine = Engine::new(EngineConfig {
+            background_maintenance: false,
+            ..EngineConfig::default()
+        })
+        .unwrap();
+        let node = |name: &str| NamedNode::new_unchecked(format!("http://example.com/{name}"));
+        let same_as = NamedNode::new_unchecked("http://www.w3.org/2002/07/owl#sameAs");
+        let mut tx = engine.transaction();
+        for i in 0..n {
+            let edge = Quad::new(
+                node("c0"),
+                same_as.clone(),
+                node(&format!("c{i}")),
+                GraphName::DefaultGraph,
+            );
+            tx.insert(edge.as_ref());
+        }
+        let named = Quad::new(node("p"), node("p"), node("o"), node("g"));
+        tx.insert(named.as_ref());
+        let id = tx.intern(same_as.as_ref().into());
+        tx.commit().unwrap();
+        engine.transaction().install(Some(id), None);
+        let before = witness::get(Site::RunProbes);
+        engine.prepare_statistics();
+        let probes = witness::get(Site::RunProbes) - before;
+        assert!(
+            probes < n,
+            "{probes} run searches preparing the sets of a view read expanded"
+        );
     }
 
     /// A read that expands equality classes has no heavy groups (its groups aren't the

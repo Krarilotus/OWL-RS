@@ -218,6 +218,8 @@ mod pending_bound_tests;
 mod point_stop_tests;
 #[cfg(test)]
 mod point_tests;
+#[cfg(test)]
+mod upper_bound_tests;
 
 /// A charge for memory masks and views keep, shared by every holder of it. The last holder
 /// takes the charge out of its box (freeing the box), drops its parts (the charges of what
@@ -973,7 +975,8 @@ impl Snapshot {
 
     /// [`Self::expanding`], a build of the classes counted on `meter`: `Err` where it stopped
     /// (REAS-3, sweep SW012). A canonical snapshot's alias view is made as `expanding` makes
-    /// it: no counted reader reads canonically.
+    /// it, unmetered: a counted bound of a canonical read never comes here
+    /// (`canonical_bound`), and a counted count of one reads through that view.
     fn expanding_with<M: super::equality::Metering>(
         &self,
         model: ReadModel,
@@ -1000,6 +1003,14 @@ impl Snapshot {
                 .ok_or(crate::visit::Stopped)?,
         };
         Ok((!classes.is_empty()).then_some(classes))
+    }
+
+    /// Whether a read of `pattern` in `model` expands equality classes ([`Self::expanding`]
+    /// of its read pattern): then a range scan reads nothing of it, and the characteristic
+    /// sets build none (`Statistics::set_size`).
+    pub(crate) fn reads_expanded(&self, model: ReadModel, pattern: &QuadPattern) -> bool {
+        let pattern = self.read_pattern(model, pattern);
+        self.expanding(model, &pattern).is_some()
     }
 
     /// The classes a read of `pattern` in `model` expands: equality is on, some class
@@ -1222,6 +1233,141 @@ impl Snapshot {
             estimate += stored.count_in(ReadModel::Asserted, pattern).at_least();
         }
         estimate
+    }
+
+    /// An upper bound on [`count_in`](Self::count_in) for planning, unmetered: zero only
+    /// where nothing matches, never an exact count (`CountedSnapshot::upper_bound`).
+    pub fn upper_bound_in(&self, model: ReadModel, pattern: &QuadPattern) -> u64 {
+        self.upper_bound_with(model, pattern, u64::MAX, Unmetered)
+            .expect("never stopped")
+    }
+
+    /// An upper bound on the quads matching `pattern` in `model`, for a planner: what an
+    /// estimate must be (zero only where nothing matches), never an exact count, so it makes
+    /// no copy and asks no copy whether it is shown, which can only count more. Under
+    /// expansion, the stored matches of the read's pattern over representatives, each
+    /// weighed by the copies it stands for (its free positions' class sizes; a bound one
+    /// stands for itself), from every stack as the exact count reads them; and where named
+    /// graphs are read with the pattern's own constants, their range. Past [`BOUND_WORK`]
+    /// units of the stored scan's work (its searches and every position it passes, deleted
+    /// ones too), the stored matches are bounded by their runs' range lengths instead, each
+    /// weighed by the largest class to the power of the free positions: O(r log n) more.
+    /// Saturating at `u64::MAX`. At or past `limit` it may answer with what it has: at least
+    /// `limit`, never more than the whole bound. Without expansion, the held count. Every
+    /// search and position counted on `meter`; `None` once it has stopped.
+    pub(crate) fn upper_bound_with<M: Metering>(
+        &self,
+        model: ReadModel,
+        pattern: &QuadPattern,
+        limit: u64,
+        meter: M,
+    ) -> Option<u64> {
+        if meter.stopped() {
+            return None;
+        }
+        if self.canonical && model != ReadModel::Asserted && self.equality.is_some() {
+            return self.canonical_bound(model, meter);
+        }
+        let read = self.read_pattern(model, pattern);
+        let read = &*read;
+        let Some(classes) = self.expanding_with(model, read, meter).ok()? else {
+            return self
+                .count_with(model, read, u64::MAX, meter)
+                .map(|count| count.at_least());
+        };
+        let data = self.data(model);
+        let normalised = classes.normalised(read);
+        let plan = AccessPlan::for_pattern(&normalised);
+        // Named graphs in the stored scan, as the exact count reads them.
+        let named_here =
+            model == ReadModel::Materialised && (normalised == *read || self.canonical);
+        let mut account = OnMeter::new(meter);
+        let mut bound: u64 = 0;
+        let mut capped = false;
+        {
+            let mut work = Capped {
+                account: &mut account,
+                left: BOUND_WORK,
+                over: false,
+            };
+            'stacks: for stack in Stack::ALL {
+                let mut scan = match data.stack(stack).scan_plan_with(&plan, &mut work) {
+                    Ok(scan) => scan,
+                    Err(_) if work.over => {
+                        capped = true;
+                        break 'stacks;
+                    }
+                    Err(_) => return None,
+                };
+                loop {
+                    if bound >= limit {
+                        return Some(bound);
+                    }
+                    let quad = match scan.step_with(&mut work) {
+                        Ok(Some(quad)) => quad,
+                        Ok(None) => break,
+                        Err(_) if work.over => {
+                            capped = true;
+                            break 'stacks;
+                        }
+                        Err(_) => return None,
+                    };
+                    let copies = match quad.graph.is_default_graph() {
+                        false => u64::from(named_here),
+                        true if classes.is_canonical(&quad) => {
+                            classes.multiplicity(&quad, read).unwrap_or(u64::MAX)
+                        }
+                        // Its copy over representatives stands for it.
+                        true => 0,
+                    };
+                    bound = bound.saturating_add(copies);
+                }
+            }
+        }
+        if capped {
+            let free = [read.subject, read.predicate, read.object]
+                .into_iter()
+                .filter(Option::is_none)
+                .count();
+            let weight = classes.largest().saturating_pow(free as u32);
+            let mut stored: u64 = 0;
+            for stack in Stack::ALL {
+                let len = data.stack(stack).range_len_with(&plan, &mut account).ok()?;
+                stored = stored.saturating_add(len);
+            }
+            bound = stored.saturating_mul(weight);
+        }
+        if bound < limit
+            && model == ReadModel::Materialised
+            && read.graph == GraphSelector::Any
+            && normalised != *read
+            && !self.canonical
+        {
+            let plan = AccessPlan::for_pattern(read);
+            let named = data.asserted.range_len_with(&plan, &mut account).ok()?;
+            bound = bound.saturating_add(named);
+        }
+        Some(bound)
+    }
+
+    /// [`Self::upper_bound_with`] for a canonical read in a model with inferred statements:
+    /// every stored statement its view holds, whatever the pattern. The pattern isn't read
+    /// through the alias view: normalising its constants needs that view, a copy of every
+    /// alias made on a cache miss (a derived snapshot's cell starts cold). Nothing expands in
+    /// a canonical read, so each stored statement is read at most once and their range bounds
+    /// any pattern's count. The range of the pattern's own constants would not: an alias's
+    /// statements are its representative's, under another id. Looser, still a bound (zero
+    /// only where nothing is stored); no in-tree caller bounds a canonical read.
+    fn canonical_bound<M: Metering>(&self, model: ReadModel, meter: M) -> Option<u64> {
+        let data = self.data(model);
+        let plan = AccessPlan::for_pattern(&QuadPattern::all());
+        let mut account = OnMeter::new(meter);
+        let mut bound: u64 = 0;
+        for stack in Stack::ALL {
+            let len = data.stack(stack).range_len_with(&plan, &mut account).ok()?;
+            bound = bound.saturating_add(len);
+        }
+        Some(bound)
     }
 
     /// Whether `other` shows the same version of the same engine (a cache key).
@@ -1876,11 +2022,11 @@ impl Snapshot {
         low: TermId,
         high: TermId,
     ) -> Option<AccessPlan> {
-        let pattern = self.read_pattern(model, pattern);
-        let pattern = &*pattern;
-        if self.expanding(model, pattern).is_some() {
+        if self.reads_expanded(model, pattern) {
             return None;
         }
+        let pattern = self.read_pattern(model, pattern);
+        let pattern = &*pattern;
         let mut plan = AccessPlan::in_permutation(pattern, permutation)?;
         let bound = plan
             .low
@@ -2941,6 +3087,31 @@ fn merge_columns(
         }
     }
     out
+}
+
+/// The stored scan's work an upper bound reads before it bounds the stored matches by their
+/// runs' range lengths ([`Snapshot::upper_bound_with`]): a planner's estimate costs at most
+/// this much more than its O(r log n) searches. In the engine's own tests 64, so that their
+/// small stores are bounded both ways.
+const BOUND_WORK: u64 = if cfg!(test) { 64 } else { 1 << 16 };
+
+/// An account that refuses past `left` units, saying so (`over`), before its own is asked:
+/// a capped read tells where its cap ended it from where its stop did.
+struct Capped<'a, A: Account> {
+    account: &'a mut A,
+    left: u64,
+    over: bool,
+}
+
+impl<A: Account> Account for Capped<'_, A> {
+    fn take(&mut self, n: u64) -> bool {
+        if n > self.left {
+            self.over = true;
+            return false;
+        }
+        self.left -= n;
+        self.account.take(n)
+    }
 }
 
 /// [`Snapshot::quads_for_pattern_in`]'s plain read: the matches in a model's stacks, asserted

@@ -312,3 +312,82 @@ fn inferred_views_refused_anywhere_free_before_they_release() {
         );
     }
 }
+
+/// A counted bound of a canonical read makes no copy of the alias view, on a derived snapshot
+/// too, whose equality cell starts cold: it allocates nothing, and still bounds what the read
+/// shows.
+///
+/// - Input: `alias{i} sameAs rep` for 2,000 aliases, inferred, with 100 statements about `rep`
+///   and one unrelated inferred statement; equality installed and the classes built. The
+///   snapshot read canonically, then restricted to hide the unrelated statement.
+/// - Expected: the restricted snapshot's counted bound of `(alias7, p, ?)` and of every
+///   statement holds nothing beyond its (empty) budget, and is at least the count each read
+///   shows.
+#[test]
+fn a_counted_bound_of_a_canonical_read_copies_no_aliases() {
+    if !measure::alone() {
+        return;
+    }
+    let engine = Engine::new(quiet()).unwrap();
+    let mut tx = engine.transaction();
+    let rep = tx.intern(node("rep").as_ref().into());
+    let same_as = tx.intern(node("sameAs").as_ref().into());
+    let p = tx.intern(node("p").as_ref().into());
+    let mut aliases = Vec::new();
+    for i in 0..2_000 {
+        let alias = tx.intern(node(&format!("alias{i}")).as_ref().into());
+        aliases.push(alias);
+        tx.insert_inferred(EncodedTriple {
+            subject: alias,
+            predicate: same_as,
+            object: rep,
+        });
+    }
+    for i in 0..100 {
+        tx.insert(
+            Quad::new(
+                node("rep"),
+                node("p"),
+                node(&format!("o{i}")),
+                nrese_rdf::GraphName::DefaultGraph,
+            )
+            .as_ref(),
+        );
+    }
+    let (x, y) = (
+        tx.intern(node("x").as_ref().into()),
+        tx.intern(node("y").as_ref().into()),
+    );
+    tx.insert_inferred(EncodedTriple {
+        subject: x,
+        predicate: p,
+        object: y,
+    });
+    tx.commit().unwrap();
+    engine.transaction().install(Some(same_as), None);
+    engine
+        .snapshot()
+        .count_in(ReadModel::Materialised, &QuadPattern::all())
+        .at_least();
+    let hidden = EncodedQuad::new(x, p, y, nrese_engine::TermId::DEFAULT_GRAPH);
+    let restricted = engine
+        .snapshot()
+        .with_canonical_equality()
+        .with_inferred_subset(nrese_engine::InferredSubset::Without(vec![hidden]));
+    let mut about = QuadPattern::all();
+    about.subject = Some(aliases[7]);
+    about.predicate = Some(p);
+    let counted = restricted.counted();
+    let visit = |_: u64| true;
+    for pattern in [about, QuadPattern::all()] {
+        let (bound, excess) = measure::measure_within(&Budget::unlimited(), || {
+            counted.upper_bound(ReadModel::Materialised, &pattern, u64::MAX, &visit)
+        });
+        assert_eq!(excess, 0, "{excess} bytes held by the bound");
+        let shown = restricted
+            .count_in(ReadModel::Materialised, &pattern)
+            .at_least();
+        let bound = bound.expect("never stopped");
+        assert!(bound >= shown, "bound {bound} under the {shown} shown");
+    }
+}
