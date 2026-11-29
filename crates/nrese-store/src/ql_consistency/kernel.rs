@@ -808,40 +808,66 @@ impl ABox {
         let Some(atoms) = self.atoms.get(x) else {
             return;
         };
-        let list = atoms.iter().collect::<Vec<_>>();
         bind(keys, c.clash(closure), &[x.to_owned()]);
         // Range membership and disjoint properties on asserted values.
-        for a in &list {
+        let disjoint_properties = std::cell::OnceCell::new();
+        let mut values = BTreeMap::<&Value, Vec<&String>>::new();
+        for a in atoms {
             let Atom::Data(d, v) = a else { continue };
-            for e in c.upd.get(d).cloned().unwrap_or_default() {
-                for g in c.rng.get(&e).cloned().unwrap_or_default() {
-                    if !datatype::meet(&g).is_some_and(|t| datatype::member(v, t)) {
-                        keys.entry(ClashKey::new(range_denial(&e, &g), vec![x.to_owned()]))
+            let Some(supers) = c.upd.get(d) else { continue };
+            for e in supers {
+                for g in c.rng.get(e).into_iter().flatten() {
+                    if !datatype::meet(g).is_some_and(|t| datatype::member(v, t)) {
+                        keys.entry(ClashKey::new(range_denial(e, g), vec![x.to_owned()]))
                             .or_default()
                             .insert(Support::RangeValue(d.clone(), v.clone()));
                     }
                 }
             }
+            if !c.disd.is_empty()
+                && supers.iter().any(|property| {
+                    disjoint_properties
+                        .get_or_init(|| {
+                            c.disd
+                                .iter()
+                                .map(|(left, _)| left.as_str())
+                                .collect::<BTreeSet<_>>()
+                        })
+                        .contains(property.as_str())
+                })
+            {
+                values.entry(v).or_default().push(d);
+            }
         }
-        for (i, a) in list.iter().enumerate() {
-            for b in list.iter().skip(i + 1) {
-                let (Atom::Data(d1, v1), Atom::Data(d2, v2)) = (a, b) else {
-                    continue;
-                };
-                if v1 != v2 {
-                    continue;
-                }
-                let (left_properties, right_properties) = (
-                    c.upd.get(d1).cloned().unwrap_or_default(),
-                    c.upd.get(d2).cloned().unwrap_or_default(),
-                );
-                for e1 in &left_properties {
-                    for e2 in &right_properties {
-                        if c.disd.contains(&(e1.clone(), e2.clone())) {
-                            keys.entry(ClashKey::new(disjoint_data(e1, e2), vec![x.to_owned()]))
-                                .or_default()
-                                .insert(Support::EqualValue(d1.clone(), d2.clone(), v1.clone()));
-                        }
+        let mut property_pairs = BTreeMap::new();
+        for (value, properties) in values {
+            for (i, &left) in properties.iter().enumerate() {
+                for &right in &properties[i + 1..] {
+                    #[cfg(test)]
+                    super::tests::DATA_DISJOINTNESS_PAIRS.with(|count| count.set(count.get() + 1));
+                    let denials = property_pairs.entry((left, right)).or_insert_with(|| {
+                        c.upd
+                            .get(left)
+                            .into_iter()
+                            .flatten()
+                            .flat_map(|a| {
+                                c.upd
+                                    .get(right)
+                                    .into_iter()
+                                    .flatten()
+                                    .filter(move |&b| c.disd.contains(&(a.clone(), b.clone())))
+                                    .map(move |b| disjoint_data(a, b))
+                            })
+                            .collect::<Vec<_>>()
+                    });
+                    for denial in denials {
+                        keys.entry(ClashKey::new(denial.clone(), vec![x.to_owned()]))
+                            .or_default()
+                            .insert(Support::EqualValue(
+                                left.clone(),
+                                right.clone(),
+                                value.clone(),
+                            ));
                     }
                 }
             }

@@ -229,8 +229,10 @@ impl<'e> BulkLoad<'e> {
         self,
         before_publish: impl FnOnce(super::WriterHeld<'_>) -> EngineResult<Option<super::Certificate>>,
     ) -> EngineResult<CommitSummary> {
-        self.prepare_with(before_publish)?
-            .adopt()
+        let prepared = self.prepare_with(before_publish)?;
+        let certificate = prepared.snapshot().certificate().cloned();
+        prepared
+            .adopt(certificate)
             .map(|finished| finished.summary())
     }
 
@@ -240,7 +242,7 @@ impl<'e> BulkLoad<'e> {
     }
 
     /// Prepares a load, calling `before_stage` for a changed load before writing its prefix.
-    /// The callback's certificate is part of the prepared version.
+    /// The prepared snapshot reads under the callback's certificate.
     pub fn prepare_with(
         self,
         before_stage: impl FnOnce(super::WriterHeld<'_>) -> EngineResult<Option<super::Certificate>>,
@@ -650,7 +652,7 @@ pub struct Prepared<'e> {
 }
 
 impl<'e> Prepared<'e> {
-    /// The exact version to be installed, in its own reading.
+    /// The prepared version in its own reading, under its preparation certificate.
     pub fn snapshot(&self) -> &Snapshot {
         &self.snapshot
     }
@@ -690,7 +692,21 @@ impl<'e> Prepared<'e> {
 
     /// Publishes the prepared version and keeps the writer slot until the returned
     /// value is dropped. An unchanged write still checks that the log can acknowledge it.
-    pub fn adopt(self) -> EngineResult<super::Finished<'e>> {
+    ///
+    /// The installed version carries `certificate` (`None` leaves it uncertified).
+    /// The engine treats the certificates as opaque. The caller must ensure that
+    /// the final certificate states the same facts about the rows as the one used
+    /// to read the prepared snapshot.
+    ///
+    /// ```compile_fail
+    /// # fn publish(prepared: nrese_engine::Prepared<'_>) {
+    /// prepared.adopt().unwrap();
+    /// # }
+    /// ```
+    pub fn adopt(
+        self,
+        certificate: Option<super::Certificate>,
+    ) -> EngineResult<super::Finished<'e>> {
         let Self {
             snapshot,
             install,
@@ -709,17 +725,18 @@ impl<'e> Prepared<'e> {
             Install::Unchanged => shared.acknowledge_unchanged()?,
             Install::Reading => {
                 shared.acknowledge_unchanged()?;
-                let version = snapshot.version();
-                shared.install(version.reading, version.certificate.clone(), publication);
+                shared.install(snapshot.version().reading, certificate, publication);
                 #[cfg(any(test, feature = "fault-points"))]
                 if let Some(durable) = &shared.durable {
                     crate::fault_points::after_bulk_install(durable.root())?;
                 }
             }
             Install::Version(stamp, Some(image)) => {
-                adopt_staged(shared, *image, snapshot, stamp, publication)?
+                adopt_staged(shared, *image, snapshot, stamp, certificate, publication)?
             }
-            Install::Version(stamp, None) => publish_whole(shared, snapshot, stamp, publication)?,
+            Install::Version(stamp, None) => {
+                publish_whole(shared, snapshot, stamp, certificate, publication)?
+            }
         }
         match operation {
             Operation::None => return Ok(super::Finished::new(summary, slot)),
@@ -857,6 +874,7 @@ fn adopt_staged(
     mut image: CommitImage<'_>,
     snapshot: Snapshot,
     stamp: Stamp,
+    certificate: Option<super::Certificate>,
     publication: Option<CommitPublication<'_>>,
 ) -> EngineResult<()> {
     let mapped = image.map.is_some();
@@ -870,6 +888,7 @@ fn adopt_staged(
     } else {
         version.copy_data()
     };
+    data.certificate = certificate;
     // All of our asserted-map holders are gone before the file can be opened for completion.
     drop(snapshot);
     let path = image.adopt(&data.inferred, &mut || {
@@ -900,10 +919,12 @@ fn publish_whole(
     shared: &super::Shared,
     snapshot: Snapshot,
     stamp: Stamp,
+    certificate: Option<super::Certificate>,
     publication: Option<CommitPublication<'_>>,
 ) -> EngineResult<()> {
     let _charge = snapshot.preparation_charge();
     let mut data = snapshot.version().copy_data();
+    data.certificate = certificate;
     let Some(durable) = &shared.durable else {
         data.committed_micros = stamp.take(shared).0;
         drop(snapshot);
@@ -1217,11 +1238,13 @@ impl<'e> Rematerialisation<'e> {
         reading: Option<crate::TermId>,
         certificate: Option<super::Certificate>,
     ) -> EngineResult<super::Finished<'e>> {
-        self.prepare(inferred, reading, certificate)?.adopt()
+        self.prepare(inferred, reading, certificate.clone())?
+            .adopt(certificate)
     }
 
     /// Builds the final inferred stack and its reading before publishing. The prepared
-    /// view can be read under the same writer hold and discarded in place of adoption.
+    /// view reads under `certificate` and can be discarded under the same writer hold.
+    /// Give the certificate to install to [`Prepared::adopt`].
     pub fn prepare(
         self,
         inferred: Vec<EncodedTriple>,

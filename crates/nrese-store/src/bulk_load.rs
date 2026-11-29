@@ -269,7 +269,10 @@ pub(crate) fn bulk_load(
         Ok(withheld)
     });
     let summary = prepared
-        .and_then(|load| load.adopt())
+        .and_then(|load| {
+            let certificate = load.snapshot().certificate().cloned();
+            load.adopt(certificate)
+        })
         .map(|finished| finished.summary());
     let published = run.publication.installed();
     if !published && let Ok(summary) = &summary {
