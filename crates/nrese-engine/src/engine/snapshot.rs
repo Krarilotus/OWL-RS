@@ -1310,7 +1310,9 @@ impl Snapshot {
                     };
                     let copies = match quad.graph.is_default_graph() {
                         false => u64::from(named_here),
-                        true if classes.is_canonical(&quad) => classes.copies(&quad, read) as u64,
+                        true if classes.is_canonical(&quad) => {
+                            classes.multiplicity(&quad, read).unwrap_or(u64::MAX)
+                        }
                         // Its copy over representatives stands for it.
                         true => 0,
                     };

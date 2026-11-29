@@ -248,11 +248,14 @@ pub struct Maintenance {
 /// one property that is no IRI: the rules conclude facts with it as their predicate, which
 /// no store holds ([`storable`]), whichever rule concludes them. That is a shown
 /// `owl:inverseOf` statement with a blank endpoint. Its stored statements are read as
-/// stored, each once: one whose endpoints are no blank node and stand for none (an
-/// endpoint's class has no blank identity) is passed by that, before any copy of it is
-/// made. Only from a blank identity is the base's own read asked, so its graphs'
-/// visibility is kept. Its reads, and each identity of a class it looks through, count on
-/// `poll` (REAS-3), as [`EngineBase`]'s do; [`Stopped`] once that has stopped.
+/// stored, each once, and no copy of one is made: a named graph's is read under its own
+/// predicate, so it holds one where it is an `owl:inverseOf` statement with a blank
+/// endpoint; one of the default graph over representatives stands for its copies, so it
+/// holds one where an endpoint's class has a blank identity (each class looked through
+/// once); any other one's copy over representatives stands for it. A copy hidden by an
+/// assertion in a named graph has that assertion's terms, so the answer is the shown
+/// statements'. Its reads, and each identity of a class it looks through, count on `poll`
+/// (REAS-3), as [`EngineBase`]'s do; [`Stopped`] once that has stopped.
 fn has_inverse_expression(base: &Snapshot, poll: &Poller<'_>) -> Result<bool, Stopped> {
     let iri = nrese_rdf::NamedNodeRef::new_unchecked("http://www.w3.org/2002/07/owl#inverseOf");
     let Some(inverse_of) = base.lookup(iri.into()) else {
@@ -260,60 +263,57 @@ fn has_inverse_expression(base: &Snapshot, poll: &Poller<'_>) -> Result<bool, St
     };
     let reads = |n| poll.visit(n);
     let classes = base.equality_classes_visiting(&reads)?;
+    let classes = classes.as_deref();
     let blank = |t: TermId| t.kind() == TermKind::BlankNode;
-    // The blank identities each class has, by its representative, once looked through.
-    let mut blanks: std::collections::HashMap<TermId, Vec<TermId>> = Default::default();
-    let mut blanks_of = |term: TermId| -> Result<Vec<TermId>, Stopped> {
-        let Some(class) = classes.as_ref().and_then(|c| c.class_of(term)) else {
-            return Ok(if blank(term) { vec![term] } else { Vec::new() });
+    // Whether each class looked through has a blank identity, by its representative.
+    let mut blanks: std::collections::HashMap<TermId, bool> = Default::default();
+    let mut stands_for_blank = |term: TermId| -> Result<bool, Stopped> {
+        let Some(class) = classes.and_then(|c| c.class_of(term)) else {
+            return Ok(blank(term));
         };
         let representative = TermId::from_raw(class[0]);
-        if let Some(found) = blanks.get(&representative) {
-            return Ok(found.clone());
+        if let Some(&found) = blanks.get(&representative) {
+            return Ok(found);
         }
-        let mut found = Vec::new();
+        let mut found = false;
         for part in class.chunks(nrese_exec::POLL_UNITS as usize) {
             if !poll.visit(part.len() as u64) {
                 return Err(Stopped);
             }
-            found.extend(
-                part.iter()
-                    .map(|&m| TermId::from_raw(m))
-                    .filter(|&m| blank(m)),
-            );
+            #[cfg(test)]
+            crate::witness::add(crate::witness::Site::ClassIdentity, part.len() as u64);
+            found = part.iter().any(|&m| blank(TermId::from_raw(m)));
+            if found {
+                break;
+            }
         }
-        blanks.insert(representative, found.clone());
+        blanks.insert(representative, found);
         Ok(found)
     };
-    let (stored, counted) = (base.stored().counted(), base.counted());
-    let representative = classes
-        .as_ref()
-        .map_or(inverse_of, |c| c.representative(inverse_of));
+    let representative = |t: TermId| classes.map_or(t, |c| c.representative(t));
+    let stored = base.stored().counted();
     let mut predicates = vec![inverse_of];
-    if representative != inverse_of {
-        predicates.push(representative);
+    if representative(inverse_of) != inverse_of {
+        predicates.push(representative(inverse_of));
     }
     for predicate in predicates {
         let mut pattern = QuadPattern::all();
         pattern.predicate = Some(predicate);
         for quad in stored.quads(ReadModel::Materialised, &pattern, &reads) {
             let quad = quad?;
-            for (subject, term) in [(true, quad.subject), (false, quad.object)] {
-                for identity in blanks_of(term)? {
-                    let mut probe = QuadPattern::all();
-                    probe.predicate = Some(inverse_of);
-                    match subject {
-                        true => probe.subject = Some(identity),
-                        false => probe.object = Some(identity),
-                    }
-                    if let Some(shown) = counted
-                        .quads(ReadModel::Materialised, &probe, &reads)
-                        .next()
-                    {
-                        shown?;
-                        return Ok(true);
-                    }
+            let canonical = [quad.subject, quad.predicate, quad.object]
+                .into_iter()
+                .all(|t| representative(t) == t);
+            let holds = match quad.graph.is_default_graph() {
+                false => {
+                    quad.predicate == inverse_of && (blank(quad.subject) || blank(quad.object))
                 }
+                true => {
+                    canonical && (stands_for_blank(quad.subject)? || stands_for_blank(quad.object)?)
+                }
+            };
+            if holds {
+                return Ok(true);
             }
         }
     }
@@ -677,6 +677,10 @@ pub fn maintain_with_report_budget(
         let publish = Poller::new(stop).ok_or_else(|| operation.interrupted())?;
         let stored = store_over_representatives(program, &update, &missing_axioms, tx, &publish)
             .map_err(|_: Stopped| operation.interrupted())?;
+        // Its writes are not counted: a stop meanwhile is told before the stage returns.
+        if operation.fired() {
+            return Err(operation.interrupted());
+        }
         match stored {
             Some((added, dropped)) => (inserted, removed) = (added, dropped),
             None => rebuild = true,
@@ -850,8 +854,10 @@ pub fn install_closure(
 /// inferred statements added and removed; `None` if the change deletes an equality,
 /// which may split a class (B3): maintenance rebuilds the stack in this transaction, and
 /// nothing is applied. A change whose equalities leave the classes as they were reads the
-/// base's classes; one that merges copies them into a partition of its own, each identity a
-/// unit counted on `poll` before it moves: [`Stopped`] once that has stopped.
+/// base's classes; one that merges copies them into a partition of its own and merges it by
+/// its equalities. Each fact the change inserts, as its equalities are found, and each
+/// identity, before it moves in a copy or a merge, is a unit counted on `poll`:
+/// [`Stopped`] once that has stopped.
 fn store_over_representatives(
     program: &Program,
     update: &delta::Update,
@@ -868,24 +874,29 @@ fn store_over_representatives(
     }
     let reads = |n| poll.visit(n);
     let before = tx.base().equality_classes_visiting(&reads)?;
-    let equalities: Vec<(u64, u64)> = tx
-        .inserted()
-        .map(triple)
-        .chain(update.insert.iter().copied())
-        .filter(equates)
-        .map(|[a, _, b]| (a, b))
-        .collect();
     let representative = |id: u64| {
         before
             .as_ref()
             .map_or(id, |c| c.representative(TermId::from_raw(id)).raw())
     };
+    // Its equalities, each fact it inserts a unit, and whether they all hold already.
+    let (mut equalities, mut joined) = (Vec::new(), true);
+    for t in tx
+        .inserted()
+        .map(triple)
+        .chain(update.insert.iter().copied())
+    {
+        if !poll.visit(1) {
+            return Err(Stopped);
+        }
+        if equates(&t) {
+            joined &= representative(t[0]) == representative(t[2]);
+            equalities.push((t[0], t[2]));
+        }
+    }
     // The classes after the change: those before where its equalities hold in them already;
     // else those before, merged by its new equalities.
-    let merged = match equalities
-        .iter()
-        .all(|&(a, b)| representative(a) == representative(b))
-    {
+    let merged = match joined {
         true => None,
         false => {
             let mut classes = crate::representatives::EqualityClasses::default();
@@ -896,14 +907,16 @@ fn store_over_representatives(
                         .ok_or(Stopped)?;
                 }
             }
-            Some(classes)
+            let mut lost = HashSet::new();
+            for &(a, b) in &equalities {
+                let union = classes.union_asking(a, b, |n| poll.visit(n));
+                lost.extend(union.ok_or(Stopped)?);
+            }
+            Some((lost, classes))
         }
     };
-    let (lost, classes): (HashSet<u64>, _) = match merged {
-        Some(mut classes) => (
-            classes.union_all(&equalities).into_iter().collect(),
-            Some(classes),
-        ),
+    let (lost, classes) = match merged {
+        Some((lost, classes)) => (lost, Some(classes)),
         None => (HashSet::new(), None),
     };
     let rewrite = |t: Triple| -> Triple {
