@@ -323,16 +323,21 @@ fn free(o: &Ontology, key: Key, mentions: &HashMap<Term, usize>) -> bool {
     top && !builtin.contains(&Some(property)) && mentions.get(&property) == Some(&2)
 }
 
-/// How many axioms mention each property, each axiom a unit of `poll`'s.
+/// How many axioms mention each property, counting expression work within each axiom.
 fn mention_counts(o: &Ontology, poll: &mut Poll<'_>) -> Result<HashMap<Term, usize>, Stop> {
     let seen = std::cell::RefCell::new(HashSet::new());
     let mut counts: HashMap<Term, usize> = HashMap::new();
     for axiom in &o.axioms {
         poll.tick(1)?;
-        crate::properties::mentions(o, axiom, &|t| {
-            seen.borrow_mut().insert(t);
-            false
-        });
+        crate::properties::mentions(
+            o,
+            axiom,
+            &|t| {
+                seen.borrow_mut().insert(t);
+                false
+            },
+            poll,
+        )?;
         for t in seen.borrow_mut().drain() {
             *counts.entry(t).or_default() += 1;
         }

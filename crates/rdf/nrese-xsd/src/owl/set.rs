@@ -662,6 +662,45 @@ impl ValueSet {
         s
     }
 
+    /// A finite enumeration. Partition by value space, then sort and deduplicate each
+    /// partition once into its line or explicit set.
+    pub fn enumeration(values: impl IntoIterator<Item = Value>) -> Self {
+        let mut s = Self::empty();
+        let mut real: [Vec<_>; CLASSES] = Default::default();
+        let (mut float, mut double) = (Vec::new(), Vec::new());
+        let (mut strings, mut tagged) = (Vec::new(), Vec::new());
+        let (mut times, mut hex, mut base64) = (Vec::new(), Vec::new(), Vec::new());
+        let (mut iris, mut xml) = (Vec::new(), Vec::new());
+        for value in values {
+            match value {
+                Value::Real(r) => real[class_of(&r)].push(r),
+                Value::Float(b) if f32::from_bits(b).is_nan() => s.float_nan = true,
+                Value::Float(b) => float.push(ordinal32(b)),
+                Value::Double(b) if f64::from_bits(b).is_nan() => s.double_nan = true,
+                Value::Double(b) => double.push(ordinal64(b)),
+                Value::String(v) => strings.push(v),
+                Value::LangString(v, tag) => tagged.push((v, tag)),
+                Value::Boolean(b) => s.boolean[usize::from(b)] = true,
+                Value::DateTime(t, tz) => times.push((t, tz)),
+                Value::HexBinary(v) => hex.push(v),
+                Value::Base64Binary(v) => base64.push(v),
+                Value::AnyUri(v) => iris.push(v),
+                Value::XmlLiteral(v) => xml.push(v),
+            }
+        }
+        s.real = real.map(Line::from_points);
+        s.float = Line::from_points(float);
+        s.double = Line::from_points(double);
+        s.strings.plus = strings.into_iter().collect();
+        s.tagged.plus = tagged.into_iter().collect();
+        s.times.plus = times.into_iter().collect();
+        s.hex.plus = hex.into_iter().collect();
+        s.base64.plus = base64.into_iter().collect();
+        s.iris.plus = iris.into_iter().collect();
+        s.xml.plus = xml.into_iter().collect();
+        s
+    }
+
     /// A text facet's values for a string datatype: its strings, and for
     /// `rdf:PlainLiteral` (and `rdf:langString`) the tagged strings whose text it holds of.
     fn texts(&mut self, datatype: Datatype, set: Texts<String>) -> Option<()> {

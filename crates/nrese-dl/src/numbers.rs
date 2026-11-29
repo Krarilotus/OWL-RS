@@ -17,6 +17,7 @@
 
 pub mod candidate;
 pub mod closure;
+mod edges;
 pub mod problem;
 pub mod validate;
 
