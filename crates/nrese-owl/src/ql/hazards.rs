@@ -3,10 +3,6 @@
 //! whose answers may then be missing. Conservative: a term may be marked that loses
 //! nothing, never the other way round.
 
-#[cfg(test)]
-#[path = "hazards_tests.rs"]
-mod tests;
-
 use std::collections::{HashMap, HashSet, VecDeque};
 
 use super::tbox::{Basic, Type};
@@ -260,9 +256,9 @@ enum Place {
 struct Collect<'a> {
     o: &'a Ontology,
     found: Vec<Hazard>,
-    /// The terms of a counting restriction's filler, with its [`Hazard::Cardinality`]: a
-    /// membership missed there misses an equality the restriction
-    /// makes.
+    /// Terms in each outermost counting restriction's filler, with its [`Hazard::Cardinality`].
+    /// This includes nested fillers. A membership missed here misses an equality the
+    /// restriction makes.
     counted: Vec<(Term, Hazard)>,
 }
 
@@ -390,8 +386,20 @@ impl Collect<'_> {
 /// The named classes and properties of an expression, in the order of a walk from the
 /// left, with a stack of its own (the nesting depth is no call depth).
 fn terms(o: &Ontology, e: ExprId, out: &mut Vec<Term>) {
+    terms_where(o, e, out, |_| true);
+}
+
+fn terms_where(
+    o: &Ontology,
+    e: ExprId,
+    out: &mut Vec<Term>,
+    mut visit: impl FnMut(ExprId) -> bool,
+) {
     let mut stack = vec![e];
     while let Some(e) = stack.pop() {
+        if !visit(e) {
+            continue;
+        }
         match o.class(e) {
             ClassExpr::Class(c) => out.push(*c),
             ClassExpr::Thing | ClassExpr::Nothing | ClassExpr::OneOf(_) => {}
@@ -434,16 +442,6 @@ pub(crate) fn hazards(
     read: &Read<'_>,
     basic: &dyn Fn(u32) -> Basic,
 ) -> Hazards {
-    hazards_with_walk(o, types, read, basic, Collect::walk)
-}
-
-fn hazards_with_walk<'a>(
-    o: &'a Ontology,
-    types: &[Type],
-    read: &Read<'_>,
-    basic: &dyn Fn(u32) -> Basic,
-    walk: impl Fn(&mut Collect<'a>, ExprId, Place),
-) -> Hazards {
     let (unread, rl) = (read.unread, read.rl);
     let mut found: Vec<Hazard> = Vec::new();
     // Properties connected by inclusions, inverses, equivalences and chains.
@@ -484,8 +482,8 @@ fn hazards_with_walk<'a>(
                     &mut open_individual,
                     &mut open_generates,
                 );
-                walk(&mut collect, *l, Place::LeftTop);
-                walk(&mut collect, *r, Place::Right(None));
+                collect.walk(*l, Place::LeftTop);
+                collect.walk(*r, Place::Right(None));
                 let left = expr_terms(*l);
                 if matches!(o.class(*r), ClassExpr::Or(_)) {
                     found.extend(left.iter().map(|&c| Hazard::Union(c)));
@@ -512,8 +510,8 @@ fn hazards_with_walk<'a>(
                             &mut open_generates,
                         );
                     }
-                    walk(&mut collect, c, Place::LeftTop);
-                    walk(&mut collect, c, Place::Right(None));
+                    collect.walk(c, Place::LeftTop);
+                    collect.walk(c, Place::Right(None));
                     if matches!(o.class(c), ClassExpr::Or(_)) {
                         found.extend(all.iter().map(|&t| Hazard::Union(t)));
                     }
@@ -536,8 +534,8 @@ fn hazards_with_walk<'a>(
                 }
                 let mut all: Vec<Term> = parts.iter().flat_map(|&c| expr_terms(c)).collect();
                 for &p in parts {
-                    walk(&mut collect, p, Place::LeftTop);
-                    walk(&mut collect, p, Place::Right(None));
+                    collect.walk(p, Place::LeftTop);
+                    collect.walk(p, Place::Right(None));
                 }
                 all.extend(class);
                 edges.push((all.clone(), all));
@@ -571,7 +569,7 @@ fn hazards_with_walk<'a>(
             }
             // The class is read too, as a subclass axiom's right side is.
             Axiom::ObjectPropertyDomain(p, c) | Axiom::ObjectPropertyRange(p, c) => {
-                walk(&mut collect, *c, Place::Right(None));
+                collect.walk(*c, Place::Right(None));
                 let class = expr_terms(*c);
                 edges.push((
                     std::iter::once(p.named()).chain(class.clone()).collect(),
@@ -579,7 +577,7 @@ fn hazards_with_walk<'a>(
                 ));
             }
             Axiom::DataPropertyDomain(p, c) => {
-                walk(&mut collect, *c, Place::Right(None));
+                collect.walk(*c, Place::Right(None));
                 let class = expr_terms(*c);
                 edges.push((std::iter::once(*p).chain(class.clone()).collect(), class));
             }
@@ -616,7 +614,7 @@ fn hazards_with_walk<'a>(
                     asserted.extend(expr_terms(*c).into_iter().map(|t| (t, h)));
                 }
                 found.extend(roles.into_iter().map(Hazard::Asserted));
-                walk(&mut collect, *c, Place::Right(None));
+                collect.walk(*c, Place::Right(None));
             }
             _ => {}
         }
@@ -1065,8 +1063,8 @@ fn existential_roles(o: &Ontology, e: ExprId, out: &mut Vec<Term>) {
 /// ways, each (expression, polarity) is walked once, so nested bounds don't double the walk
 /// at each level; elsewhere the walk follows the expression as before and allocates
 /// only its stack (#155's count: a set per walk cost 3.9 % of a compile over 1,000 asserted
-/// restrictions). A successor's filler terms are still collected per restriction that
-/// makes one.
+/// restrictions). When collecting filler terms, scan each expression in those fillers once,
+/// in first-visit order.
 fn generated(
     o: &Ontology,
     e: ExprId,
@@ -1090,6 +1088,7 @@ fn nnf(
     use ClassExpr as C;
     // Its own stack, operands from the left (the nesting depth is no call depth).
     let mut stack = vec![(e, positive, bounded)];
+    let mut collected = HashSet::new();
     while let Some((e, positive, bounded)) = stack.pop() {
         if bounded && !seen.insert((e, positive)) {
             continue;
@@ -1144,8 +1143,12 @@ fn nnf(
         };
         if makes {
             roles.push(p.named());
-            if let Some(fillers) = fillers.as_deref_mut() {
-                terms(o, *f, fillers);
+            // All these terms seed the same hazard. An earlier visit already emitted
+            // every term of the skipped subtree, including through the other polarity.
+            if let Some(fillers) = fillers.as_deref_mut()
+                && !collected.contains(f)
+            {
+                terms_where(o, *f, fillers, |e| collected.insert(e));
             }
         }
         let bounded = bounded || (inside && outside);
@@ -1155,6 +1158,174 @@ fn nnf(
         }
         if inside {
             stack.push((*f, true, bounded));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::ObjProp;
+
+    #[test]
+    fn nested_counting_records_filler_terms_once() {
+        let depth = 4_000;
+        let mut o = Ontology::default();
+        let mut expr = ExprId(o.classes.intern(ClassExpr::Class(1)));
+        for _ in 0..depth {
+            expr = ExprId(o.classes.intern(ClassExpr::Max(1, ObjProp::Named(2), expr)));
+        }
+        let mut collect = Collect {
+            o: &o,
+            found: Vec::new(),
+            counted: Vec::new(),
+        };
+        collect.walk(expr, Place::Right(None));
+        assert_eq!(
+            collect.counted.len(),
+            depth,
+            "each term occurrence in the outer filler is recorded once"
+        );
+    }
+
+    // The original walk recorded the terms of every counted filler, even inside another one.
+    fn walk_all_counted_fillers(collect: &mut Collect<'_>, expr: ExprId, place: Place) {
+        let mut stack = vec![(expr, place, false)];
+        while let Some((expr, place, _)) = stack.pop() {
+            collect.walk_one(expr, place, false, &mut stack);
+        }
+    }
+
+    #[test]
+    fn nested_counting_preserves_first_hazards() {
+        let read = Read {
+            unread: &Default::default(),
+            partial: &[0],
+            rl: false,
+        };
+        let basic = |id| Basic::Class(Term::from(id));
+        for seed in 1..=128_u64 {
+            let mut state = seed;
+            let mut next = || {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                state
+            };
+            let mut o = Ontology::default();
+            let mut add = |expr| ExprId(o.classes.intern(expr));
+            let shared = add(ClassExpr::Class(1));
+            let second_only = add(ClassExpr::Class(2));
+            let other_side = add(ClassExpr::Class(3));
+            let mut nested = add(ClassExpr::Class(4));
+            for _ in 0..1 + next() % 48 {
+                let role = ObjProp::Named(20 + next() % 5);
+                let expr = match next() % 10 {
+                    0 => ClassExpr::Exact(1, role, nested),
+                    1 => ClassExpr::Max(1, role, nested),
+                    2 => ClassExpr::Some(role, nested),
+                    3 => ClassExpr::All(role, nested),
+                    4 => ClassExpr::And(vec![shared, nested]),
+                    5 => ClassExpr::Or(vec![shared, nested]),
+                    6 => {
+                        let leaf = add(ClassExpr::OneOf(vec![30]));
+                        ClassExpr::And(vec![nested.min(leaf), nested.max(leaf)])
+                    }
+                    7 => {
+                        let leaf = add(ClassExpr::HasValue(role, 30));
+                        ClassExpr::Or(vec![nested.min(leaf), nested.max(leaf)])
+                    }
+                    8 => ClassExpr::Not(nested),
+                    _ => ClassExpr::Min(0, role, nested),
+                };
+                nested = add(expr);
+            }
+            let first_filler = add(ClassExpr::And(vec![shared, nested]));
+            let second_filler = add(ClassExpr::And(vec![shared, second_only]));
+            let first = add(ClassExpr::Max(1, ObjProp::Named(10), first_filler));
+            let second = add(ClassExpr::Exact(1, ObjProp::Named(11), second_filler));
+            let counted = add(ClassExpr::And(vec![first, second]));
+            o.axioms.push(Axiom::SubClassOf(other_side, counted));
+
+            let mut filler_terms = Vec::new();
+            terms(&o, first_filler, &mut filler_terms);
+            terms(&o, second_filler, &mut filler_terms);
+            for place in [Place::LeftTop, Place::Right(None)] {
+                let mut current = Collect {
+                    o: &o,
+                    found: Vec::new(),
+                    counted: Vec::new(),
+                };
+                let mut original = Collect {
+                    o: &o,
+                    found: Vec::new(),
+                    counted: Vec::new(),
+                };
+                current.walk(counted, place);
+                walk_all_counted_fillers(&mut original, counted, place);
+                assert_eq!(current.found, original.found, "seed {seed}");
+                assert_eq!(current.counted.len(), filler_terms.len(), "seed {seed}");
+                let first_occurrences = |entries: Vec<(Term, Hazard)>| {
+                    let mut seen = HashSet::new();
+                    entries
+                        .into_iter()
+                        .filter(|(term, _)| seen.insert(*term))
+                        .collect::<Vec<_>>()
+                };
+                assert_eq!(
+                    first_occurrences(current.counted),
+                    first_occurrences(original.counted),
+                    "seed {seed}"
+                );
+            }
+
+            // Probe each filler with its own anonymous type so the chosen reason is visible.
+            for (concept, hazard) in [
+                (1, Hazard::Cardinality(10)),
+                (2, Hazard::Cardinality(11)),
+                (4, Hazard::Cardinality(10)),
+            ] {
+                let types = [Type {
+                    role: ObjProp::Named(40),
+                    data: false,
+                    concepts: HashSet::from([concept]),
+                    children: Vec::new(),
+                }];
+                let actual = hazards(&o, &types, &read, &basic);
+                assert_eq!(actual.global, Some(hazard), "seed {seed}, class {concept}");
+            }
+        }
+    }
+
+    #[test]
+    fn generated_fillers_visit_nested_expressions_once() {
+        let depth = 4_000_u64;
+        let mut o = Ontology::default();
+        let terminal = ExprId(o.classes.intern(ClassExpr::Class(0)));
+        let (mut some, mut max) = (terminal, terminal);
+        for role in 1..=depth {
+            let property = ObjProp::Named(role);
+            some = ExprId(o.classes.intern(ClassExpr::Some(property, some)));
+            max = ExprId(o.classes.intern(ClassExpr::Max(1, property, max)));
+        }
+        let cases = [
+            (
+                some,
+                (1..=depth).rev().collect::<Vec<_>>(),
+                (0..depth).rev().collect::<Vec<_>>(),
+            ),
+            (max, (1..depth).collect(), (0..depth - 1).collect()),
+        ];
+        for (expr, expected_roles, expected_fillers) in cases {
+            let (mut roles, mut fillers) = (Vec::new(), Vec::new());
+            generated(&o, expr, true, &mut roles, Some(&mut fillers));
+            assert_eq!(
+                fillers.len(),
+                expected_fillers.len(),
+                "each nested filler expression is visited once"
+            );
+            assert_eq!(fillers, expected_fillers);
+            assert_eq!(roles, expected_roles);
         }
     }
 }
