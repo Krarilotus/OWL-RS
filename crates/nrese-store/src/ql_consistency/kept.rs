@@ -19,9 +19,9 @@ pub(super) fn reserve(budget: &Arc<Budget>, bytes: usize) -> StoreResult<Reserva
     Ok(reservation)
 }
 
-/// Admission and hub records used about 19 bytes per quad on LUBM. The
+/// Admission and hub records charged up to 13.9 bytes per quad on LUBM. The
 /// reservation covers these inputs provisionally; output keys are charged by size.
-pub(super) const ESTIMATED_BYTES_PER_QUAD: usize = 20;
+pub(super) const ESTIMATED_BYTES_PER_QUAD: usize = 14;
 
 /// A fresh build starts with a reservation and hands it to the entries that
 /// outlive the build. Entries charge any shortfall to the same budget.

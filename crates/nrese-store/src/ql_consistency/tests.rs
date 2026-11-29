@@ -419,7 +419,7 @@ fn budget_store(dir: &std::path::Path) -> StoreConfig {
     config.process_memory_bytes = crate::ProcessMemory::Bytes(0);
     let store = StoreService::new(config.clone()).unwrap();
     let mut data = ":Item a owl:Class . ".to_owned();
-    for i in 0..8192 {
+    for i in 0..10_000 {
         write!(data, ":item{i} a :Item . ").unwrap();
     }
     let mut tx = store.engine().transaction();
