@@ -69,11 +69,6 @@ struct Sets {
 /// fits none, so the first view that can scan rebuilds.
 const INELIGIBLE: u64 = u64::MAX;
 
-/// What a saved file's size measures, written before it: the stored statements
-/// (`Statistics::set_size`). A file without it holds a size of the copies an expanded read
-/// counted, and is read as none.
-const STORED_SIZE: u64 = u64::from_le_bytes(*b"stored\x00\x01");
-
 impl Sets {
     fn fits(&self, size: u64) -> bool {
         size.abs_diff(self.at) <= self.at / 4
@@ -776,7 +771,6 @@ impl Statistics {
         };
         let written =
             crate::term::derived::save(dir, &Self::sets_name(model), covered, fingerprint, |w| {
-                w.u64(STORED_SIZE)?;
                 w.u64(size)?;
                 match sets {
                     Some(sets) => {
@@ -805,9 +799,6 @@ impl Statistics {
             dictionary.fingerprint(covered)
         })?;
         let mut reader = loaded.reader();
-        if reader.u64()? != STORED_SIZE {
-            return None;
-        }
         let size = reader.u64()?;
         let sets = match reader.u32()? {
             0 => None,

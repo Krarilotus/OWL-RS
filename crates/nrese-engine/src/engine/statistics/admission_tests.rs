@@ -711,43 +711,38 @@ fn the_sets_drift_with_the_stored_size_never_with_a_class() {
     });
 }
 
-/// A file saved with the old measure is read as none.
+/// A file a store without classes saved is read and used.
 ///
-/// - Spec: the size a saved file's sets were built at says what it measures; a file of the
-///   old layout (an unqualified size, which counted an expanded read's copies) is invalid when
-///   loaded, and the sets are built again.
-/// - Input: a durable store of 300 subjects whose sets file is written in the old layout (the
-///   store's own 600 quads, no sets); the store reopened and its sets asked for.
-/// - Expected: built (one scan), not read from the file as none at this size.
+/// - Spec: wherever sets exist the saved size is the stored size (without classes the
+///   default graph's expanded and stored sizes are one number, and a view read expanded builds
+///   and loads none), so the file keeps the layout it was saved in before: its size, then its
+///   sets.
+/// - Input: a durable store of 300 subjects (600 quads), its sets prepared and saved; the
+///   store reopened and its sets asked for.
+/// - Expected: the file holds the size 600 first, then its sets; the reopened store reads
+///   them (300 subjects) and scans nothing.
 #[test]
-fn a_saved_size_of_the_old_measure_is_read_as_none() {
+fn a_file_saved_without_classes_is_read_and_used() {
     let dir = tempfile::tempdir().unwrap();
     let engine = Engine::open(dir.path(), config()).unwrap();
     add(&engine, 0..300);
-    let snapshot = engine.snapshot();
-    let covered = snapshot.dictionary_len();
-    let fingerprint = snapshot
-        .shared_dictionary()
-        .and_then(|dictionary| dictionary.fingerprint(covered))
-        .expect("a published snapshot's dictionary");
-    let derived = dir.path().join("derived");
-    std::fs::create_dir_all(&derived).unwrap();
-    crate::term::derived::save(
-        &derived,
-        &Statistics::sets_name(MODEL),
-        covered,
-        fingerprint,
-        |w| {
-            w.u64(600)?;
-            w.u32(0)
-        },
-    )
-    .unwrap();
-    drop(snapshot);
+    engine.prepare_statistics();
     drop(engine);
     let reopened = Engine::open(dir.path(), config()).unwrap();
     let statistics = statistics(&reopened);
-    let sets = reopened.snapshot().characteristic_sets_in(MODEL);
-    assert!(sets.is_some(), "the sets built, not read as none");
-    assert_eq!(statistics.scans(), 1);
+    let snapshot = reopened.snapshot();
+    let dictionary = snapshot.shared_dictionary().expect("published");
+    let derived = dir.path().join("derived");
+    let (_, saved) = crate::term::derived::load(&derived, &Statistics::sets_name(MODEL), |n| {
+        dictionary.fingerprint(n)
+    })
+    .expect("the saved file");
+    let mut reader = saved.reader();
+    assert_eq!(reader.u64(), Some(600), "its size first");
+    assert_eq!(reader.u32(), Some(1), "then its sets");
+    let sets = snapshot
+        .characteristic_sets_in(MODEL)
+        .expect("the saved sets");
+    assert_eq!(sets.subjects(), 300);
+    assert_eq!(statistics.scans(), 0, "read from the file, not built");
 }
