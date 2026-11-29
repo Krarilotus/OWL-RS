@@ -15,6 +15,82 @@ const PREFIXES: &str = "
     @prefix owl: <http://www.w3.org/2002/07/owl#> .
     @prefix xsd: <http://www.w3.org/2001/XMLSchema#> .";
 
+thread_local! {
+    pub(super) static IDENTITY_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(super) static DATA_DISJOINTNESS_PAIRS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[test]
+fn distinct_data_values_bound_disjointness_work() {
+    use std::fmt::Write as _;
+
+    const VALUES: usize = 10_000;
+    let mut assertions = format!("{DATA_PROPERTIES} {DATA_DISJOINT}\n");
+    for value in 0..VALUES {
+        let property = if value % 2 == 0 { "p" } else { "q" };
+        writeln!(assertions, ":a :{property} {value} .").unwrap();
+    }
+    IDENTITY_READS.with(|count| count.set(0));
+    DATA_DISJOINTNESS_PAIRS.with(|count| count.set(0));
+    let result = assess(&assertions);
+    assert_eq!(result.verdict(), Verdict::Consistent);
+    let reads = IDENTITY_READS.with(std::cell::Cell::get);
+    let pairs = DATA_DISJOINTNESS_PAIRS.with(std::cell::Cell::get);
+    eprintln!("{VALUES} values: {reads} identity reads, {pairs} kernel disjointness candidates");
+    assert!(
+        reads <= VALUES && pairs <= VALUES,
+        "pair work exceeds the linear bound"
+    );
+}
+
+#[test]
+fn disjoint_data_properties_follow_owl_value_identity() {
+    let cases = [
+        (
+            "signed float zeros",
+            r#""+0"^^xsd:float"#,
+            r#""-0"^^xsd:float"#,
+            Verdict::Consistent,
+        ),
+        (
+            "float NaNs",
+            r#""NaN"^^xsd:float"#,
+            r#""NaN"^^xsd:float"#,
+            Verdict::Inconsistent,
+        ),
+        (
+            "integer and decimal",
+            r#""1"^^xsd:integer"#,
+            r#""1.0"^^xsd:decimal"#,
+            Verdict::Inconsistent,
+        ),
+        (
+            "language-tag case",
+            r#""a"@en"#,
+            r#""a"@EN"#,
+            Verdict::Inconsistent,
+        ),
+        (
+            "plain and tagged strings",
+            r#""a""#,
+            r#""a"@en"#,
+            Verdict::Consistent,
+        ),
+    ];
+    for (case, left, right, expected) in cases {
+        let assessment = assess(&format!(
+            "{DATA_PROPERTIES} {DATA_DISJOINT} :a :p {left} ; :q {right} ."
+        ));
+        assert_eq!(assessment.verdict(), expected, "{case}");
+        assert_eq!(
+            assessment.clash().is_some(),
+            expected == Verdict::Inconsistent,
+            "{case}"
+        );
+        eprintln!("{case}: {expected:?}");
+    }
+}
+
 fn dataset(batches: impl IntoIterator<Item = impl AsRef<str>>) -> Snapshot {
     let store = StoreService::new(StoreConfig::in_memory()).unwrap();
     for batch in batches {
@@ -723,6 +799,17 @@ impl Evidence for ValueWithMissingRead {
             return None;
         }
         OwlValues.member(fact, expected)
+    }
+
+    fn value_key<'v>(
+        &self,
+        term: Term,
+        value: Option<&'v nrese_xsd::owl::Value>,
+    ) -> Option<&'v nrese_xsd::owl::Value> {
+        if self.missing_identity && term == self.term {
+            return None;
+        }
+        OwlValues.value_key(term, value)
     }
 
     fn identical(
