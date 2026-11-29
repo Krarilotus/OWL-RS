@@ -11,8 +11,10 @@ use nrese_rdf::{
     NamedOrBlankNode, Term as RdfTerm, Triple,
     vocab::{owl, rdf},
 };
+use nrese_xsd::owl::Value;
 
 use super::admission::{DeferredAssertions, Reading};
+use super::atom_counts::AtomCounts;
 use super::kept::{BuildCharge, Heap, reserve, tree_entry};
 use super::kernel::{
     ABox, Atom, ClashKey, Clause, Compiled, Concept, KeySupports, Support, singleton,
@@ -242,46 +244,45 @@ impl Heap for Guard {
 #[derive(Clone, Default)]
 struct Source {
     degree: usize,
-    atoms: BTreeMap<Atom, usize>,
-    closure: BTreeSet<Concept>,
+    atoms: AtomCounts,
+    closure: Arc<BTreeSet<Concept>>,
     kept: Option<Arc<Reservation>>,
 }
 
 impl Source {
-    fn insert(&mut self, name: &str, clause: &Clause) -> bool {
+    fn record(&mut self, name: &str, clause: &Clause) {
         self.degree += 1;
-        let mut changed = false;
         for atom in Atom::at(clause, name).into_iter().flatten() {
-            let count = self.atoms.entry(atom).or_default();
-            *count += 1;
-            changed |= *count == 1;
+            self.atoms.record(atom);
         }
-        changed
     }
 
-    fn remove(&mut self, name: &str, clause: &Clause) -> Option<bool> {
-        self.degree = self.degree.checked_sub(1)?;
+    fn change(
+        &mut self,
+        name: &str,
+        clause: &Clause,
+        insert: bool,
+        budget: &Arc<Budget>,
+    ) -> StoreResult<Option<bool>> {
+        if insert {
+            self.degree += 1;
+        } else if let Some(degree) = self.degree.checked_sub(1) {
+            self.degree = degree;
+        } else {
+            return Ok(None);
+        }
         let mut changed = false;
         for atom in Atom::at(clause, name).into_iter().flatten() {
-            let std::collections::btree_map::Entry::Occupied(mut count) = self.atoms.entry(atom)
-            else {
-                return None;
+            let Some(atom_changed) = self.atoms.change(atom, insert, budget)? else {
+                return Ok(None);
             };
-            *count.get_mut() -= 1;
-            if *count.get() == 0 {
-                count.remove();
-                changed = true;
-            }
+            changed |= atom_changed;
         }
-        Some(changed)
+        Ok(Some(changed))
     }
 
     fn kept_bytes(&self, name: &str) -> usize {
-        size_of::<Self>()
-            + self.atoms.heap()
-            + self.closure.heap()
-            + name.len()
-            + tree_entry::<(String, Arc<Self>)>()
+        size_of::<Self>() + self.closure.heap() + name.len() + tree_entry::<(String, Arc<Self>)>()
     }
 
     fn charge(&mut self, name: &str, budget: &Arc<Budget>) -> StoreResult<()> {
@@ -817,6 +818,7 @@ impl State {
         let mut touched = BTreeMap::<String, Source>::new();
         let mut pairs = BTreeMap::new();
         let mut changed_data = BTreeSet::new();
+        let mut changed_values = BTreeMap::<String, BTreeSet<Value>>::new();
         let mut changed_atoms = BTreeSet::new();
         let mut removed_data_seeds = BTreeMap::<String, BTreeSet<Concept>>::new();
         let mut model_changes = Vec::new();
@@ -865,18 +867,19 @@ impl State {
                     .entry(key.clone())
                     .or_insert_with(|| self.sources.get(&key).cloned().unwrap_or_default());
                 if self.sources.get(&key).is_some() {
-                    let changed = if insert {
-                        entry.insert(name, &clause)
-                    } else {
-                        let Some(changed) = entry.remove(name, &clause) else {
-                            return Ok(None);
-                        };
-                        changed
+                    let Some(changed) =
+                        entry.change(name, &clause, insert, &self.schema.kept_budget)?
+                    else {
+                        return Ok(None);
                     };
                     if !changed {
                         continue;
                     }
                     if let Clause::DataAssertion(property, _, value) = &clause {
+                        changed_values
+                            .entry(key.clone())
+                            .or_default()
+                            .insert(value.clone());
                         let seeds = self.schema.compiled.data_seeds(property, value);
                         if insert {
                             if seeds.iter().any(|seed| !entry.closure.contains(seed)) {
@@ -898,6 +901,7 @@ impl State {
         let exact_reads_decided = self.schema.evidence.exact_reads_decided()
             && base.invalid.is_none()
             && self.schema.omissions.values.is_empty();
+        let mut unchanged_types = BTreeSet::new();
         for (key, source) in &mut touched {
             let was_hub = self.sources.get(key).is_some();
             let data_changed = changed_data.contains(key);
@@ -919,17 +923,53 @@ impl State {
             {
                 return Ok(None);
             }
+            if let Some(old) = self.sources.get(key)
+                && old.closure == source.closure
+                && old.atoms.is_empty() == source.atoms.is_empty()
+            {
+                unchanged_types.insert(key.clone());
+            }
         }
         let reevaluate = |mut keys: KeySupports, proof: bool| -> StoreResult<KeySupports> {
             if shortcut {
                 return Ok(keys);
             }
-            keys.retain(|key, supports| retain_untouched(key, supports, &touched, &pairs));
+            keys.retain(|key, supports| {
+                match key.individuals.as_slice() {
+                    [source] if !proof && unchanged_types.contains(source) => {
+                        // Unary and binary source denials with a closed type
+                        // keep the same supports. Only raw data reads can differ.
+                        supports.retain(|support| match support {
+                            Support::RangeValue(_, value) | Support::EqualValue(_, _, value) => {
+                                !changed_values
+                                    .get(source)
+                                    .is_some_and(|values| values.contains(value))
+                            }
+                            Support::Edge => !pairs.contains_key(&(source.clone(), source.clone())),
+                            _ => true,
+                        });
+                        !supports.is_empty()
+                    }
+                    _ => retain_untouched(key, supports, &touched, &pairs),
+                }
+            });
+            let compiled = self.kernel(proof);
             for (key, source) in &touched {
                 check_stop(stop)?;
-                self.source_keys(source, key, proof, &mut keys, stop)?;
+                if !proof && unchanged_types.contains(key) {
+                    for value in changed_values.get(key).into_iter().flatten() {
+                        check_stop(stop)?;
+                        ABox::data_keys_at(
+                            compiled,
+                            key,
+                            source.atoms.value_group(value),
+                            &mut keys,
+                        );
+                    }
+                } else {
+                    self.source_keys(source, key, proof, &mut keys, stop)?;
+                }
             }
-            let compiled = self.kernel(proof);
             for (pair, &endpoints) in &pairs {
                 let mut facts = ABox::default();
                 self.pair_facts(&at, &mut facts, pair, Some(endpoints), proof, stop)?;
@@ -959,6 +999,9 @@ impl State {
             let was_hub = self.sources.get(&key).is_some();
             let bound = self.schema.hub_degree;
             if source.degree > bound || (was_hub && source.degree >= bound / 2) {
+                source
+                    .atoms
+                    .retain(&mut |bytes| reserve(&self.schema.kept_budget, bytes))?;
                 source.charge(&key, &self.schema.kept_budget)?;
                 next.sources.put(key, Some(source));
             } else if was_hub {
@@ -1014,7 +1057,10 @@ impl State {
                 "stale record at {key}"
             );
             assert_eq!(source.degree, rebuilt.degree, "degree at {key}");
-            assert_eq!(source.atoms, rebuilt.atoms, "atom counts at {key}");
+            assert!(
+                source.atoms.iter().eq(rebuilt.atoms.iter()),
+                "atom counts at {key}"
+            );
             assert_eq!(source.closure, rebuilt.closure, "closure at {key}");
         }
         for (key, _) in fresh.sources.iter() {

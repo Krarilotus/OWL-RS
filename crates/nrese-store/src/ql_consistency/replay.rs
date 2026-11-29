@@ -82,7 +82,7 @@ impl State {
             proof_closure = ABox::closure_of(compiled, atoms());
             &proof_closure
         } else {
-            &source.closure
+            source.closure.as_ref()
         };
         ABox::keys_at(compiled, key, closure, atoms(), keys);
         Ok(())
@@ -108,7 +108,10 @@ impl State {
         #[cfg(test)]
         super::hub_tests::CLOSURE_REBUILDS.with(|count| count.set(count.get() + 1));
         let fixed = self.fixed_atoms(key, false, stop)?;
-        source.closure = ABox::closure_of(self.kernel(false), source.atoms.keys().chain(&fixed));
+        source.closure = Arc::new(ABox::closure_of(
+            self.kernel(false),
+            source.atoms.keys().chain(&fixed),
+        ));
         Ok(())
     }
 
@@ -226,7 +229,7 @@ impl State {
         };
         for fact in self.incident_facts(at, name, stop) {
             let (_, clause) = fact?;
-            source.insert(name, &clause);
+            source.record(name, &clause);
         }
         self.close(&mut source, key, stop)?;
         Ok(source)
@@ -444,7 +447,7 @@ impl State {
                     )
                     && subjects(&clause).any(|subject| subject == name)
                 {
-                    source.insert(name, &clause);
+                    source.record(name, &clause);
                     if let Clause::ObjectAssertion(property, a, b) = &clause
                         && id <= quad.subject
                         && id <= quad.object
@@ -521,6 +524,7 @@ impl State {
         if !proof {
             source.degree += self.fixed_degree(key);
             if source.degree > self.schema.hub_degree {
+                source.atoms.retain(&mut |bytes| charge.take(bytes))?;
                 source.kept = Some(Arc::new(charge.take(source.kept_bytes(key))?));
                 self.sources.put(key.to_owned(), Some(source));
             }
@@ -541,7 +545,7 @@ impl State {
             for fact in self.incident_facts(at, name, &|| false) {
                 let (stmt, clause) = fact.expect("uninterrupted evidence read");
                 statements.insert(stmt);
-                source.insert(name, &clause);
+                source.record(name, &clause);
             }
             let reading = self
                 .read_data(at, key, &source, &|| false, false)

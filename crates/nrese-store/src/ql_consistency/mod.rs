@@ -1,6 +1,7 @@
 //! OWL 2 QL admission and consistency over an asserted snapshot.
 
 mod admission;
+mod atom_counts;
 mod datatype;
 mod kept;
 mod kernel;

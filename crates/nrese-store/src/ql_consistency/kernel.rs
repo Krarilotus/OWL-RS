@@ -688,10 +688,28 @@ pub fn singleton(n: &str) -> String {
     format!("{{{}}}", id(n))
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum Atom {
     Class(Concept),
     Data(String, Value),
+}
+
+impl Ord for Atom {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        use std::cmp::Ordering;
+        match (self, other) {
+            (Self::Class(left), Self::Class(right)) => left.cmp(right),
+            (Self::Class(_), Self::Data(..)) => Ordering::Less,
+            (Self::Data(..), Self::Class(_)) => Ordering::Greater,
+            (Self::Data(left, a), Self::Data(right, b)) => a.cmp(b).then_with(|| left.cmp(right)),
+        }
+    }
+}
+
+impl PartialOrd for Atom {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
 }
 
 impl Atom {
@@ -818,10 +836,21 @@ impl ABox {
         keys: &mut KeySupports,
     ) {
         bind(keys, c.clash(closure), &[x.to_owned()]);
+        Self::data_keys_at(c, x, atoms, keys);
+    }
+
+    pub(super) fn data_keys_at<'a>(
+        c: &Compiled,
+        x: &str,
+        atoms: impl Iterator<Item = &'a Atom>,
+        keys: &mut KeySupports,
+    ) {
         // Range membership and disjoint properties on asserted values.
         let mut values = BTreeMap::<&Value, Vec<&String>>::new();
         for a in atoms {
             let Atom::Data(d, v) = a else { continue };
+            #[cfg(test)]
+            DATA_KEY_ATOMS.with(|count| count.set(count.get() + 1));
             for e in c.upd.get(d).into_iter().flatten() {
                 for g in c.rng.get(e).into_iter().flatten() {
                     if !datatype::meet(g).is_some_and(|t| datatype::member(v, t)) {
@@ -904,6 +933,11 @@ impl ABox {
         }
         Ok(())
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(super) static DATA_KEY_ATOMS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 pub(super) fn merge_keys(into: &mut KeySupports, from: &KeySupports) {

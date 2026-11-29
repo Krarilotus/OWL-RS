@@ -1,7 +1,11 @@
 use super::*;
 use crate::StoreConfig;
+use crate::ql_consistency::atom_counts::NEW_ENTRIES;
+use crate::ql_consistency::kernel::DATA_KEY_ATOMS;
 use crate::ql_consistency::{Binding, Verdict, decide_with_config, tests::raw_quads};
 use nrese_rdf::NamedNode;
+use nrese_xsd::owl::{Datatype, Value};
+use std::fmt::Write as _;
 
 thread_local! {
     pub(super) static SOURCE_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
@@ -50,7 +54,7 @@ fn hub_record_matches_fresh_after_crossing() {
     let record = up.state.as_ref().unwrap().sources.get(&key).unwrap();
     let rebuilt = fresh.state.as_ref().unwrap().sources.get(&key).unwrap();
     assert_eq!(record.degree, rebuilt.degree);
-    assert_eq!(record.atoms, rebuilt.atoms);
+    assert!(record.atoms.iter().eq(rebuilt.atoms.iter()));
     assert_eq!(record.closure, rebuilt.closure);
     tx.commit().unwrap();
 
@@ -242,5 +246,160 @@ fn a_hub_loses_a_data_class_seed_only_with_its_last_value() {
         assert_eq!(holds(&next), expected);
         tx.commit().unwrap();
         base = next;
+    }
+}
+
+fn data_hub(values: usize) -> nrese_engine::Engine {
+    let engine = nrese_engine::Engine::new(nrese_engine::EngineConfig::default()).unwrap();
+    let mut body = String::from(
+        ":p a owl:DatatypeProperty ; owl:propertyDisjointWith :q .
+         :q a owl:DatatypeProperty ; rdfs:range xsd:integer .",
+    );
+    for value in 0..values {
+        let property = if value + 1 == values { "q" } else { "p" };
+        writeln!(body, ":a :{property} {value} .").unwrap();
+    }
+    let mut tx = engine.transaction();
+    for quad in raw_quads(&body) {
+        tx.insert(quad.as_ref());
+    }
+    tx.commit().unwrap();
+    engine
+}
+
+#[test]
+fn a_value_edit_shares_the_hub_and_checks_only_its_value_group() {
+    let engine = data_hub(10_000);
+    let config = StoreConfig::in_memory();
+    let budget = Budget::unlimited();
+    let unresolved = BTreeSet::new();
+    let binding = || Binding {
+        budget: &budget,
+        unresolved: &unresolved,
+        custom_rules: false,
+    };
+    let base = decide_with_config(&engine.snapshot(), binding(), &config, None).unwrap();
+    let key = singleton("http://example.com/a");
+    let value = Value::parse("0", Datatype::Integer, None).unwrap();
+    let group_size = |assessment: &QlAssessment| {
+        assessment
+            .state
+            .as_ref()
+            .unwrap()
+            .sources
+            .get(&key)
+            .unwrap()
+            .atoms
+            .value_group(&value)
+            .count()
+    };
+    assert_eq!(base.verdict(), Verdict::Consistent);
+    assert_eq!(group_size(&base), 1);
+    let quad = raw_quads(":a :q 0 .").remove(0);
+
+    {
+        let mut tx = engine.transaction();
+        assert!(tx.insert(quad.as_ref()));
+        NEW_ENTRIES.with(|count| count.set(0));
+        let stopped = || NEW_ENTRIES.with(std::cell::Cell::get) > 0;
+        assert!(
+            base.maintain(&tx, tx.asserted_identity_after(), &stopped)
+                .is_err()
+        );
+        assert_eq!(group_size(&base), 1);
+    }
+    {
+        let mut tx = engine.transaction();
+        assert!(tx.insert(quad.as_ref()));
+        NEW_ENTRIES.with(|count| count.set(0));
+        DATA_KEY_ATOMS.with(|count| count.set(0));
+        let candidate = base
+            .maintain(&tx, tx.asserted_identity_after(), &|| false)
+            .unwrap()
+            .unwrap();
+        assert_eq!(candidate.verdict(), Verdict::Inconsistent);
+        assert_eq!(group_size(&candidate), 2);
+        assert_eq!(NEW_ENTRIES.with(std::cell::Cell::get), 1);
+        assert_eq!(DATA_KEY_ATOMS.with(std::cell::Cell::get), 2);
+        let at = tx.pending_snapshot();
+        let fresh = decide_with_config(&at, binding(), &config, None).unwrap();
+        candidate.assert_fresh(&fresh);
+        candidate
+            .state
+            .as_ref()
+            .unwrap()
+            .assert_hub_records(fresh.state.as_ref().unwrap(), &at);
+    }
+    assert_eq!(base.verdict(), Verdict::Consistent);
+    assert_eq!(group_size(&base), 1);
+}
+
+#[test]
+fn a_hubs_changed_value_groups_keep_the_other_clashes() {
+    for bound in [256, 4] {
+        let engine = data_hub(520);
+        let config = StoreConfig {
+            ql_hub_degree: bound,
+            ..StoreConfig::in_memory()
+        };
+        let budget = Budget::unlimited();
+        let unresolved = BTreeSet::new();
+        let binding = || Binding {
+            budget: &budget,
+            unresolved: &unresolved,
+            custom_rules: false,
+        };
+        let mut base = decide_with_config(&engine.snapshot(), binding(), &config, None).unwrap();
+        let mut extra = String::from(":a :q 0, 1 .\n");
+        for value in 1_000..1_032 {
+            writeln!(extra, ":a :p {value} .").unwrap();
+        }
+        for (insert, body, groups, ranges) in [
+            (true, extra.as_str(), 2, 0),
+            (false, ":a :p 0 .", 1, 0),
+            (false, ":a :q 0 .", 1, 0),
+            (true, ":a :p 0 .", 1, 0),
+            (true, ":a :q 0 .", 2, 0),
+            (true, r#":a :q "not numeric" ."#, 2, 1),
+            (false, ":a :q 1 .", 1, 1),
+            (false, r#":a :q "not numeric" ."#, 1, 0),
+            (false, ":a :q 0 .", 0, 0),
+        ] {
+            let mut tx = engine.transaction();
+            for quad in raw_quads(body) {
+                assert!(if insert {
+                    tx.insert(quad.as_ref())
+                } else {
+                    tx.remove(quad.as_ref())
+                });
+            }
+            let next = base
+                .maintain(&tx, tx.asserted_identity_after(), &|| false)
+                .unwrap()
+                .unwrap();
+            let at = tx.pending_snapshot();
+            let fresh = decide_with_config(&at, binding(), &config, None).unwrap();
+            next.assert_fresh(&fresh);
+            next.state
+                .as_ref()
+                .unwrap()
+                .assert_hub_records(fresh.state.as_ref().unwrap(), &at);
+            let pairs = next
+                .supports
+                .values()
+                .flatten()
+                .filter(|support| matches!(support, Support::EqualValue(..)))
+                .count();
+            assert_eq!(pairs, groups, "bound {bound}, batch {body}");
+            let violations = next
+                .supports
+                .values()
+                .flatten()
+                .filter(|support| matches!(support, Support::RangeValue(..)))
+                .count();
+            assert_eq!(violations, ranges, "bound {bound}, batch {body}");
+            tx.commit().unwrap();
+            base = next;
+        }
     }
 }
