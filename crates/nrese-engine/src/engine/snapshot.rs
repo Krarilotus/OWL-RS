@@ -544,9 +544,14 @@ impl Snapshot {
         &self,
         fallback: &Arc<nrese_exec::Budget>,
     ) -> Result<Snapshot, nrese_exec::BudgetExceeded> {
+        let canonical_data = canonical_data(&self.version, self.equality, &self.views, fallback)?;
+        // The classes' alias view finished here, not at a counted read's first bound.
+        if let Some(same_as) = self.equality {
+            self.version.equality.canonical(&self.version, same_as);
+        }
         Ok(Snapshot {
             canonical: true,
-            canonical_data: canonical_data(&self.version, self.equality, &self.views, fallback)?,
+            canonical_data,
             ..self.clone()
         })
     }
