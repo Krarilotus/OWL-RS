@@ -78,6 +78,8 @@ pub(crate) fn cancellable<T>(
         let finished = Done(&done);
         let checked = check(cancel);
         drop(finished);
+        #[cfg(test)]
+        crate::service::hooks::run(&crate::service::hooks::BEFORE_WATCHER_JOIN);
         let _ = watcher.join();
         checked
     })
