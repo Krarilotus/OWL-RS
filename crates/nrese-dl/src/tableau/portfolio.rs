@@ -25,7 +25,7 @@ fn race_with(
     variants: &[&Normalised],
     config: &Config,
     workers: &Workers,
-    run: impl Fn(&Ontology, &Normalised, &Config) -> Outcome + Sync + Send,
+    run: impl Fn(&Stored<'_>, &Normalised, &Config) -> Outcome + Sync + Send,
 ) -> Outcome {
     let stop = Cancel::child(config.cancel.as_ref());
     let width = workers.for_items(variants.len());
@@ -59,6 +59,7 @@ fn race_with(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use nrese_owl::Ontology;
     use std::sync::atomic::Ordering;
 
     #[test]
@@ -75,7 +76,7 @@ mod tests {
         let calls = AtomicUsize::new(0);
         let out = workers.install(|| {
             race_with(
-                &ontology,
+                &ontology.as_stored().unwrap(),
                 &[&normalised, &normalised],
                 &config,
                 &workers,
@@ -112,7 +113,7 @@ mod tests {
             },
         ] {
             let out = race_with(
-                &ontology,
+                &ontology.as_stored().unwrap(),
                 &[&normalised, &normalised],
                 &config,
                 &workers,

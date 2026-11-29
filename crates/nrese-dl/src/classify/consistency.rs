@@ -11,7 +11,7 @@
 //! An inconsistency found on a part stands for the whole: the part's models include the
 //! whole's.
 
-use nrese_owl::{Normalised, Ontology, Term};
+use nrese_owl::{Normalised, Stored, Term};
 
 use crate::tableau::{self, Answer, At, Probe, Want};
 
@@ -31,7 +31,7 @@ fn reads_data(n: &Normalised) -> bool {
 
 /// The context core's verdict, `None` where it can't give one.
 pub(crate) fn by_context_core(
-    ontology: &Ontology,
+    ontology: &Stored<'_>,
     normalised: &Normalised,
     classes: &[Term],
     config: &tableau::Config,
