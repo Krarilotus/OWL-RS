@@ -127,9 +127,9 @@ fn receipt_app(
 }
 
 fn receipt_policy() -> Result<PolicyConfig, Box<dyn std::error::Error>> {
-    Ok(policy_of(
+    policy_of(
         "default = \"deny\"\n[[role]]\nname = \"writer\"\nread = [\"http://example.com/open\"]\nwrite = [\"http://example.com/open\"]",
-    )?)
+    )
 }
 
 /// A settings write returns its committed settings and effective reasoning using
