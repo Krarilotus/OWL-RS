@@ -92,17 +92,20 @@ fn inference(engine: &Engine, number: i64) -> EncodedTriple {
 /// statements and reading. The prepared snapshot reads under its own certificate.
 #[test]
 fn adoption_installs_the_supplied_certificate() {
-    for (route, durable, reading_only) in [
-        (Route::Built, true, false),
-        (Route::Streamed, true, false),
-        (Route::Spilled, true, false),
-        (Route::Rebuild, true, false),
-        (Route::Built, false, false),
-        (Route::Rebuild, true, true),
+    for (route, map_checkpoints, reading_only) in [
+        (Route::Built, Some(true), false),
+        (Route::Built, Some(false), false),
+        (Route::Streamed, Some(true), false),
+        (Route::Spilled, Some(true), false),
+        (Route::Rebuild, Some(true), false),
+        (Route::Built, None, false),
+        (Route::Rebuild, Some(true), true),
     ] {
         let dir = tempfile::tempdir().unwrap();
-        let engine = if durable {
-            Engine::open(dir.path(), route.config()).unwrap()
+        let engine = if let Some(mapped) = map_checkpoints {
+            let mut config = route.config();
+            config.durability.map_checkpoints = mapped;
+            Engine::open(dir.path(), config).unwrap()
         } else {
             Engine::new(route.config()).unwrap()
         };
@@ -137,11 +140,39 @@ fn adoption_installs_the_supplied_certificate() {
         let live = engine.snapshot();
         assert!(
             Arc::ptr_eq(live.certificate().unwrap(), &final_certificate),
-            "{route:?} durable={durable} reading_only={reading_only}: adoption certificate"
+            "{route:?} map_checkpoints={map_checkpoints:?} reading_only={reading_only}: adoption certificate"
         );
         assert_eq!(contents(&engine), wanted_statements);
         assert_eq!(live.version().reading, wanted_reading);
     }
+}
+
+/// Spec: adopting an unchanged load drops its new certificate, preserves the
+/// published revision and leaves the publication note uncalled.
+#[test]
+fn unchanged_load_adoption_keeps_the_published_certificate() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = Engine::open(dir.path(), config()).unwrap();
+    let original: Certificate = Arc::new(17_u64);
+    let mut tx = engine.transaction();
+    tx.insert(quad(1).as_ref());
+    tx.vouch(original.clone());
+    let revision = tx.commit().unwrap().revision;
+
+    let load = engine.bulk_load(BulkMode::Append);
+    load.add(&[quad(1)]);
+    let mut noted = false;
+    let mut prepared = load.prepare().unwrap();
+    prepared.note_publication(Box::new(|_| noted = true));
+    prepared.adopt(Some(Arc::new(18_u64))).unwrap();
+
+    let live = engine.snapshot();
+    assert!(
+        Arc::ptr_eq(live.certificate().unwrap(), &original),
+        "unchanged adoption must retain the published certificate"
+    );
+    assert_eq!(live.revision(), revision);
+    assert!(!noted);
 }
 
 fn temporary_count(root: &Path) -> usize {
