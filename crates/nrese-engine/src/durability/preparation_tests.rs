@@ -9,8 +9,8 @@ use super::checkpoint::{Prefix, write_stamped};
 use super::fault::{self, CheckpointCut};
 use super::tests::{commit, config, contents, quad};
 use crate::{
-    BulkLoad, BulkMode, Certificate, EncodedTriple, Engine, EngineConfig, EngineError, Prepared,
-    QuadPattern, TermId,
+    BulkLoad, BulkMode, Certificate, EncodedQuad, EncodedTriple, Engine, EngineConfig, EngineError,
+    Prepared, QuadPattern, ReadModel, TermId,
 };
 
 #[derive(Clone, Copy, Debug)]
@@ -86,6 +86,48 @@ fn inference(engine: &Engine, number: i64) -> EncodedTriple {
         predicate: q.predicate,
         object: TermId::inline_integer(number).unwrap(),
     }
+}
+
+/// Spec: a prepared rebuild stores the inferred rows minus the asserted rows, in
+/// canonical order and without duplicates.
+#[test]
+fn prepared_rebuild_stores_sorted_disjoint_inferences() {
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(4)
+        .build()
+        .unwrap();
+    pool.install(|| {
+        let engine = Engine::new(config()).unwrap();
+        let mut tx = engine.transaction();
+        tx.insert(quad(1).as_ref());
+        tx.insert(quad(3).as_ref());
+        tx.commit().unwrap();
+        let base = engine.snapshot();
+        let first = base.lookup_quad(quad(1).as_ref()).unwrap();
+        let second = base.lookup_quad(quad(3).as_ref()).unwrap();
+        let expected: Vec<_> = (0..4096)
+            .map(|n| EncodedQuad {
+                object: TermId::inline_integer(n).unwrap(),
+                ..first
+            })
+            .collect();
+        let inferred = expected
+            .iter()
+            .rev()
+            .flat_map(|&row| [first.into(), second.into(), row.into(), row.into()])
+            .collect();
+
+        let prepared = engine
+            .rematerialisation()
+            .prepare(inferred, None, None)
+            .unwrap();
+        let snapshot = prepared.snapshot().stored();
+        let mut actual = snapshot.quads_for_pattern_in(ReadModel::Inferred, &QuadPattern::all());
+        for row in expected {
+            assert_eq!(actual.next(), Some(row), "prepared inferred row");
+        }
+        assert_eq!(actual.next(), None, "extra prepared inferred row");
+    });
 }
 
 /// Spec: adoption installs the caller's certificate while preserving the prepared

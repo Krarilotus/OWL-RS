@@ -1266,13 +1266,13 @@ impl<'e> Rematerialisation<'e> {
             .map(|budget| nrese_exec::Reservation::new(Arc::clone(budget)));
         if let Some(scratch) = &mut scratch {
             let len = base.dictionary_len();
-            let terms = inferred
-                .iter()
-                .flat_map(|triple| [triple.subject, triple.predicate, triple.object]);
-            for id in terms.chain(reading) {
-                if id.kind().is_dictionary() && id.payload() >= len {
-                    return Err(EngineError::UnknownTerm(id.raw()));
-                }
+            if let Some(id) = inferred
+                .par_iter()
+                .flat_map_iter(|triple| [triple.subject, triple.predicate, triple.object])
+                .chain(reading)
+                .find_first(|id| id.kind().is_dictionary() && id.payload() >= len)
+            {
+                return Err(EngineError::UnknownTerm(id.raw()));
             }
             let rows = inferred
                 .len()
@@ -1283,13 +1283,19 @@ impl<'e> Rematerialisation<'e> {
         // content) without the compaction slot, which adoption takes to install it: nothing
         // that waits for that slot waits for this parallel work.
         let started = Instant::now();
-        // Indexed collection allocates the length charged above once. Duplicate
-        // removal compacts that same allocation.
+        // Indexed collection allocates the charged length once. All inferred rows are
+        // in the default graph, so a non-default graph marks duplicates until compaction.
         let mut quads: Vec<EncodedQuad> = inferred
             .into_par_iter()
-            .map(EncodedTriple::in_default_graph)
+            .map(|triple| {
+                let mut quad = triple.in_default_graph();
+                if base.stack_contains(Stack::Asserted, &quad) {
+                    quad.graph = crate::TermId::from_raw(1);
+                }
+                quad
+            })
             .collect();
-        quads.retain(|quad| !base.stack_contains(Stack::Asserted, quad));
+        quads.retain(|quad| quad.graph.is_default_graph());
         quads.par_sort_unstable();
         quads.dedup();
         // The stored rows: rows that only read alike (compact and expanded) still change.
