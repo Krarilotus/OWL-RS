@@ -2,8 +2,10 @@ use std::collections::HashSet;
 use std::path::Path;
 use std::sync::Arc;
 
+use nrese_exec::{Budget, Reservation, SharedBudget};
 use nrese_rdf::{GraphName, Literal, NamedNode, Quad, TermRef};
 
+use super::checkpoint::{Prefix, write_stamped};
 use super::fault::{self, CheckpointCut};
 use super::tests::{commit, config, contents, quad};
 use crate::{
@@ -98,6 +100,75 @@ fn temporary_count(root: &Path) -> usize {
                 .is_some_and(|ext| ext == "tmp")
         })
         .count()
+}
+
+/// Spec: a flushed, paused checkpoint prefix holds no buffer charge, and completing
+/// it writes the same bytes as a single write of the version.
+#[test]
+fn prepared_prefix_releases_buffer_charge_while_paused() {
+    let dir = tempfile::tempdir().unwrap();
+    let oracle = tempfile::tempdir().unwrap();
+    let engine = Engine::new(config()).unwrap();
+    commit(&engine, 1).unwrap();
+    engine
+        .rematerialisation()
+        .finish(vec![inference(&engine, 9876)])
+        .unwrap();
+    let snapshot = engine.snapshot();
+    let version = snapshot.version();
+    let admission = SharedBudget::new(8 << 20);
+    let prefix = Prefix::stage(
+        dir.path(),
+        Some(&admission),
+        snapshot.revision(),
+        snapshot.shared_dictionary().unwrap(),
+        snapshot.dictionary_len(),
+        version.asserted.layout(),
+        &mut |p| Ok(version.asserted.packed(p)),
+    )
+    .unwrap();
+    assert_eq!(admission.used(), 0, "paused prefix buffer charge");
+
+    let staged = prefix
+        .complete(
+            dir.path(),
+            version.inferred.layout(),
+            &mut |p| Ok(version.inferred.packed(p)),
+            &mut || (Some(20), 20),
+        )
+        .unwrap();
+    let whole = write_stamped(oracle.path(), &snapshot, None, &mut || (Some(20), 20)).unwrap();
+    assert!(std::fs::read(staged).unwrap() == std::fs::read(whole).unwrap());
+}
+
+/// Spec: a memory refusal before checkpoint placement leaves P serving and removes the
+/// temporary file. The WAL can take the next commit at R (completion error before rename).
+#[test]
+fn prepared_completion_budget_refusal_leaves_revision_reusable() {
+    let dir = tempfile::tempdir().unwrap();
+    let admission = SharedBudget::new(8 << 20);
+    let mut config = Route::Built.config();
+    config.admission = Some(Arc::clone(&admission));
+    let engine = Engine::open(dir.path(), config).unwrap();
+    commit(&engine, 1).unwrap();
+    let prepared = Route::Built.load(&engine);
+    let budget = Budget::unlimited().within(Some(Arc::clone(&admission)));
+    let mut competing = Reservation::new(&budget);
+    competing.charge(admission.remaining() - (1 << 20)).unwrap();
+
+    let result = prepared.adopt().map(|_| ());
+    assert_eq!(
+        (engine.snapshot().revision(), contents(&engine)),
+        (1, HashSet::from([quad(1)])),
+        "P must still serve after completion is refused"
+    );
+    assert_eq!(temporary_count(dir.path()), 0);
+    assert!(
+        matches!(result, Err(EngineError::MemoryLimit(_))),
+        "{result:?}"
+    );
+    drop(competing);
+    assert_eq!(commit(&engine, 20).unwrap().revision, 2);
 }
 
 /// Spec: completing a built or streamed prefix in place produces exactly the bytes of a

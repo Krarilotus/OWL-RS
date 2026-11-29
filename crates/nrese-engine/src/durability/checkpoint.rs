@@ -108,6 +108,7 @@ const WRITER: usize = 1 << 20;
 /// being copied into it (at 64 KiB, every key was copied once more: YAGO's checkpoint
 /// dictionary pass 8 % slower, w6-ckpt-12).
 const BUFFER: usize = WRITER;
+const BUFFER_CHARGE: usize = WRITER + 2 * BUFFER;
 const EXTENSION: &str = "nck";
 /// Dictionary keys copied per lock acquisition, so interning is never blocked for long.
 const KEY_CHUNK: u64 = 64 * 1024;
@@ -674,8 +675,8 @@ pub(crate) fn write_parts<'a>(
 }
 
 /// The asserted part of an image, with its output position and CRC ready for the inferred part.
-pub(crate) struct Prefix {
-    out: Checksummed<BufWriter<File>>,
+pub(crate) struct Prefix<W = PausedFile> {
+    out: Checksummed<W>,
     tmp: Temporary,
     revision: u64,
     asserted_at: usize,
@@ -683,6 +684,9 @@ pub(crate) struct Prefix {
     build: std::time::Duration,
     write: std::time::Duration,
 }
+
+/// The open file in a paused prefix. Only a buffered prefix can write.
+pub(crate) struct PausedFile(File);
 
 enum ImageName {
     Whole(PathBuf),
@@ -731,7 +735,17 @@ impl Prefix {
         prefix.out.inner.flush()?;
         #[cfg(test)]
         super::fault::checkpoint_cut(super::fault::CheckpointCut::PrefixFlushed)?;
-        Ok(prefix)
+        let (file, buffered) = prefix.out.inner.into_parts();
+        drop(buffered);
+        prefix.out.buffer = Vec::new();
+        prefix.out._held.release(BUFFER_CHARGE);
+        Ok(Self {
+            out: Checksummed {
+                inner: PausedFile(file),
+                ..prefix.out
+            },
+            ..prefix
+        })
     }
 
     fn write<'a>(
@@ -742,12 +756,12 @@ impl Prefix {
         dictionary_len: u64,
         layout: Layout,
         packed: &mut dyn FnMut(Permutation) -> EngineResult<Cow<'a, PackedKeys>>,
-    ) -> EngineResult<Self> {
+    ) -> EngineResult<Prefix<BufWriter<File>>> {
         let admission = Arc::new(Budget::unlimited().within(admission.cloned()));
         // The writer's buffers, and keys compressed with tables trained on a sample of them
         // ([`crate::term::vocabulary`]), before the file is made.
         let mut held = Reservation::new(Arc::clone(&admission));
-        held.charge(WRITER + 2 * BUFFER)?;
+        held.charge(BUFFER_CHARGE)?;
         let trained = match vocabulary_encoding() {
             VocabularyEncoding::Fsst => {
                 let sample = dictionary.sample_within(dictionary_len, &admission)?;
@@ -795,7 +809,7 @@ impl Prefix {
         if remove {
             super::fault::checkpoint_cut(super::fault::CheckpointCut::PartialPrefix)?;
         }
-        let mut prefix = Self {
+        let mut prefix = Prefix {
             asserted_at: out.position() as usize,
             out,
             tmp,
@@ -830,6 +844,27 @@ impl Prefix {
         self.tmp.remove = false;
     }
 
+    pub(crate) fn complete<'a>(
+        mut self,
+        dir: &Path,
+        layout: Layout,
+        packed: &mut dyn FnMut(Permutation) -> EngineResult<Cow<'a, PackedKeys>>,
+        stamp: &mut dyn FnMut() -> Times,
+    ) -> EngineResult<PathBuf> {
+        self.out._held.charge(BUFFER_CHARGE)?;
+        Prefix {
+            out: Checksummed {
+                inner: BufWriter::with_capacity(WRITER, self.out.inner.0),
+                buffer: Vec::with_capacity(2 * BUFFER),
+                ..self.out
+            },
+            ..self
+        }
+        .complete(dir, layout, packed, stamp)
+    }
+}
+
+impl Prefix<BufWriter<File>> {
     fn write_stack<'a>(
         &mut self,
         layout: Layout,
@@ -851,7 +886,7 @@ impl Prefix {
         Ok(())
     }
 
-    pub(crate) fn complete<'a>(
+    fn complete<'a>(
         mut self,
         dir: &Path,
         layout: Layout,
