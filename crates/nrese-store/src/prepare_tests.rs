@@ -69,6 +69,17 @@ fn ready(writer: &MutationPipeline) {
     until(|| writer.write_program_metrics().0 == 2);
 }
 
+/// The first metrics reading whose phase is ready. The phase reads the entry without
+/// waiting for its lock, so a reading while a preparer holds it says building.
+fn ready_metrics(writer: &MutationPipeline) -> (u8, u64, u64) {
+    let mut seen = (0, 0, 0);
+    until(|| {
+        seen = writer.write_program_metrics();
+        seen.0 == 2
+    });
+    seen
+}
+
 fn ask(writer: &MutationPipeline, pattern: &str) -> bool {
     let result = writer
         .store()
@@ -290,7 +301,7 @@ fn joined_write_finishes_or_cancels_without_publishing() {
         } else {
             outcome.unwrap();
             assert!(ask(&pipeline, "ex:y a ex:B"));
-            assert_eq!(pipeline.write_program_metrics(), (2, 1, 0));
+            assert_eq!(ready_metrics(&pipeline), (2, 1, 0));
         }
         drop(release);
         client.join().unwrap();
@@ -341,7 +352,7 @@ fn a_head_moved_by_a_joined_write_is_covered_without_a_second_build() {
         thread::sleep(Duration::from_millis(2));
     }
     until(|| pipeline.preparation.builds.is_idle());
-    assert_eq!(pipeline.write_program_metrics(), (2, 1, 0));
+    assert_eq!(ready_metrics(&pipeline), (2, 1, 0));
     drop(release);
     client.join().unwrap();
 }
