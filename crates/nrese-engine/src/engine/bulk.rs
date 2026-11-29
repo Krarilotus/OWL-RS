@@ -698,6 +698,7 @@ fn publish(
     let mut wal = durable.wal.lock();
     shared.versions.install(next);
     pending.disarm();
+    // If a load ever serves before its checkpoint is durable, move the note to the durable point.
     if let Some(note) = publication {
         note(revision);
     }
@@ -954,7 +955,7 @@ impl<'e> Rematerialisation<'e> {
         super::WriterHeld::new()
     }
 
-    /// Notes the installed closure's revision under the writer slot, even when it is unchanged.
+    /// Notes the install under the writer slot if the rows, reading or certificate change.
     pub fn note_publication(&mut self, note: CommitPublication<'e>) {
         self.publication = Some(note);
     }
