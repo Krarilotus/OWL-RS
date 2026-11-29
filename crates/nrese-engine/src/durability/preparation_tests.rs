@@ -10,7 +10,7 @@ use super::fault::{self, CheckpointCut};
 use super::tests::{commit, config, contents, quad};
 use crate::{
     BulkLoad, BulkMode, Certificate, EncodedTriple, Engine, EngineConfig, EngineError, Prepared,
-    TermId,
+    QuadPattern, TermId,
 };
 
 #[derive(Clone, Copy, Debug)]
@@ -88,6 +88,62 @@ fn inference(engine: &Engine, number: i64) -> EncodedTriple {
     }
 }
 
+/// Spec: adoption installs the caller's certificate while preserving the prepared
+/// statements and reading. The prepared snapshot reads under its own certificate.
+#[test]
+fn adoption_installs_the_supplied_certificate() {
+    for (route, durable, reading_only) in [
+        (Route::Built, true, false),
+        (Route::Streamed, true, false),
+        (Route::Spilled, true, false),
+        (Route::Rebuild, true, false),
+        (Route::Built, false, false),
+        (Route::Rebuild, true, true),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = if durable {
+            Engine::open(dir.path(), route.config()).unwrap()
+        } else {
+            Engine::new(route.config()).unwrap()
+        };
+        let mut tx = engine.transaction();
+        let same_as = NamedNode::new_unchecked("http://www.w3.org/2002/07/owl#sameAs");
+        let reading = Some(tx.intern(same_as.as_ref().into()));
+        tx.insert(quad(1).as_ref());
+        tx.commit().unwrap();
+        let inferred = inference(&engine, 9876);
+        if reading_only {
+            engine.rematerialisation().finish(vec![inferred]).unwrap();
+        }
+        let rebuild = if matches!(route, Route::Rebuild) {
+            engine.rematerialisation()
+        } else {
+            route.load(&engine).rematerialisation()
+        };
+        let initial: Certificate = Arc::new(17_u64);
+        let final_certificate: Certificate = Arc::new(18_u64);
+        let prepared = rebuild
+            .prepare(vec![inferred], reading, Some(initial.clone()))
+            .unwrap();
+        let snapshot = prepared.snapshot();
+        assert!(Arc::ptr_eq(snapshot.certificate().unwrap(), &initial));
+        let wanted_reading = snapshot.version().reading;
+        let wanted_statements = snapshot
+            .quads_for_pattern(&QuadPattern::all())
+            .map(|quad| snapshot.decode_quad(quad).unwrap())
+            .collect::<HashSet<_>>();
+
+        prepared.adopt(Some(final_certificate.clone())).unwrap();
+        let live = engine.snapshot();
+        assert!(
+            Arc::ptr_eq(live.certificate().unwrap(), &final_certificate),
+            "{route:?} durable={durable} reading_only={reading_only}: adoption certificate"
+        );
+        assert_eq!(contents(&engine), wanted_statements);
+        assert_eq!(live.version().reading, wanted_reading);
+    }
+}
+
 fn temporary_count(root: &Path) -> usize {
     std::fs::read_dir(root)
         .unwrap()
@@ -156,7 +212,7 @@ fn prepared_completion_budget_refusal_leaves_revision_reusable() {
     let mut competing = Reservation::new(&budget);
     competing.charge(admission.remaining() - (1 << 20)).unwrap();
 
-    let result = prepared.adopt().map(|_| ());
+    let result = prepared.adopt(None).map(|_| ());
     assert_eq!(
         (engine.snapshot().revision(), contents(&engine)),
         (1, HashSet::from([quad(1)])),
@@ -194,7 +250,7 @@ fn prepared_bytes_match_a_single_write() {
             })
             .unwrap();
         fault::CLOCK.set(Some(20));
-        prepared.adopt().unwrap();
+        prepared.adopt(None).unwrap();
         fault::CLOCK.set(None);
         let placed = dir.path().join(original.file_name().unwrap());
         assert!(
@@ -265,7 +321,7 @@ fn prepared_completion_errors_leave_revision_reusable() {
                 }
                 Ok(())
             })));
-            let result = prepared.adopt();
+            let result = prepared.adopt(None);
             fault::CHECKPOINT_CUT.set(None);
             assert_eq!(
                 (engine.snapshot().revision(), contents(&engine)),
@@ -319,7 +375,7 @@ fn prepared_prefix_checks_terms_by_kind_and_freezes_its_length() {
         .prepare(vec![inline], None, Some(certificate.clone()))
         .unwrap();
     let asserted = prepared.snapshot().asserted_identity();
-    prepared.adopt().unwrap();
+    prepared.adopt(Some(certificate.clone())).unwrap();
     assert_eq!(
         contents(&engine),
         HashSet::from([quad(1), quad(10), quad(11), inferred.clone()])
@@ -366,7 +422,10 @@ fn prepared_retained_map_fences_both_adoption_and_drop() {
         let prepared = Route::Streamed.load(&engine);
         let held = prepared.snapshot().clone();
         if adopt {
-            assert!(matches!(prepared.adopt(), Err(EngineError::WalPoisoned)));
+            assert!(matches!(
+                prepared.adopt(None),
+                Err(EngineError::WalPoisoned)
+            ));
         } else {
             drop(prepared);
         }
@@ -567,6 +626,6 @@ fn crash(route: Route, root: &Path, cut: &str, point: Option<CheckpointCut>) -> 
     if cut == "note" {
         prepared.note_publication(Box::new(|_| std::process::exit(CRASHED + 1)));
     }
-    prepared.adopt().unwrap();
+    prepared.adopt(None).unwrap();
     panic!("the process cut was not reached: {route:?} {cut}");
 }
