@@ -2,13 +2,15 @@
 
 mod admission;
 mod datatype;
-mod facts;
 mod kept;
 mod kernel;
 mod maintenance;
 mod singleton;
 mod sources;
 mod witness;
+
+#[cfg(test)]
+mod retention_tests;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -104,23 +106,25 @@ pub(crate) struct ClashCertificate {
     pub keys: BTreeSet<ClashKey>,
     pub supports: KeySupports,
     state: maintenance::State,
+    at: Snapshot,
 }
 
 type CertificateEvidence = (BTreeSet<Statement>, BTreeSet<ValueRead>);
 
 impl ClashCertificate {
-    fn new(supports: KeySupports, state: maintenance::State) -> Self {
+    fn new(supports: KeySupports, state: maintenance::State, at: Snapshot) -> Self {
         assert!(!supports.is_empty(), "a clash certificate requires a proof");
         Self {
             keys: supports.keys().cloned().collect(),
             supports,
             state,
+            at,
         }
     }
 
     fn evidence(&self) -> CertificateEvidence {
         self.state
-            .certificate_evidence(self.keys.first().expect("a clash certificate"))
+            .certificate_evidence(&self.at, self.keys.first().expect("a clash certificate"))
     }
 
     fn statements(&self) -> BTreeSet<Statement> {
@@ -143,7 +147,7 @@ impl Eq for ClashCertificate {}
 
 impl Heap for ClashCertificate {
     fn heap(&self) -> usize {
-        self.keys.heap() + self.supports.heap()
+        self.keys.heap() + self.supports.heap() + size_of::<Snapshot>()
     }
 }
 
@@ -334,6 +338,11 @@ impl QlAssessment {
         tx: &nrese_engine::Transaction<'_>,
         stop: &dyn Fn() -> bool,
     ) -> StoreResult<bool> {
+        if self.clash().is_some()
+            && (tx.inserted().next().is_some() || tx.deleted().next().is_some())
+        {
+            return Ok(false);
+        }
         self.state
             .as_ref()
             .map_or(Ok(false), |state| state.unchanged(tx, stop))
@@ -402,12 +411,13 @@ impl QlAssessment {
 
     pub(crate) fn named_class(
         &self,
+        at: &Snapshot,
         triple: &nrese_rdf::Triple,
         stop: &dyn Fn() -> bool,
     ) -> StoreResult<Option<bool>> {
         self.state
             .as_ref()
-            .map_or(Ok(None), |state| state.positive(triple, stop))
+            .map_or(Ok(None), |state| state.positive(at, triple, stop))
     }
 
     pub(crate) fn refute(
@@ -533,7 +543,7 @@ pub(crate) fn decide_kept(
     #[cfg(test)]
     tests::note_attempt();
     check_stop(stop)?;
-    let Some(charge) = BuildCharge::start(snapshot, budget, stop)? else {
+    let Some(charge) = BuildCharge::start(snapshot, budget)? else {
         return Ok(QlAssessment::assessment_memory_stop());
     };
     let invalid = match invalid {
@@ -559,7 +569,7 @@ fn decide_with_evidence(
 ) -> StoreResult<QlAssessment> {
     check_stop(stop)?;
     let invalid = query::ill_typed(snapshot, stop).ok_or(StoreError::MaterialisationCancelled)?;
-    let charge = BuildCharge::start(snapshot, Arc::new(Budget::unlimited()), stop)?
+    let charge = BuildCharge::start(snapshot, Arc::new(Budget::unlimited()))?
         .expect("unlimited kept budget");
     decide_with_witness(
         snapshot,
@@ -609,7 +619,15 @@ fn decide_with_witness(
         &decode,
         |name| snapshot.lookup(name.into()),
     );
-    let result = maintenance::State::compile(guard, reading, binding.unresolved, &mut charge, stop);
+    let result = maintenance::State::compile(
+        snapshot,
+        guard,
+        reading,
+        binding.unresolved,
+        Arc::clone(&evidence),
+        &mut charge,
+        stop,
+    );
     drop(charge);
     QlAssessment::with_kept_fallback(result.and_then(|(state, keys, certificate)| {
         state.assessment(

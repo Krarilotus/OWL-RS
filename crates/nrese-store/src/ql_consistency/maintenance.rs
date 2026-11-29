@@ -13,13 +13,12 @@ use nrese_rdf::{
 };
 
 use super::admission::{DeferredAssertions, Reading};
-use super::facts::{Endpoints, Facts};
 use super::kept::{BuildCharge, Heap, reserve, tree_entry};
 use super::kernel::{
     ABox, Atom, ClashKey, Clause, Compiled, Concept, KeySupports, Support, singleton,
 };
 use super::sources::Sources;
-use super::witness::{DataAssertion, DataChecks, OwlValues, Premise, ValueRead};
+use super::witness::{DataAssertion, DataChecks, Evidence, Premise, ValueRead};
 use super::{
     Assessment, CertificateEvidence, ClashCertificate, Decision, ExactBasis, Omissions,
     QlAssessment, Refutation, StoreReading, UndecidedBasis, check_stop,
@@ -27,6 +26,24 @@ use super::{
 use crate::StoreResult;
 
 type Decode<'a> = dyn Fn(TermId) -> Option<RdfTerm> + 'a;
+
+#[path = "replay.rs"]
+mod replay;
+
+#[cfg(test)]
+#[path = "hub_tests.rs"]
+mod hub_tests;
+
+type Endpoints = [TermId; 2];
+const DEFAULT_HUB_DEGREE: usize = 256;
+
+fn hub_degree() -> usize {
+    std::env::var("NRESE_QL_HUB_DEGREE")
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .filter(|degree| *degree >= 2)
+        .unwrap_or(DEFAULT_HUB_DEGREE)
+}
 
 #[derive(Debug, Default)]
 pub(super) struct Guard {
@@ -180,6 +197,11 @@ impl Guard {
             .map(|(name, data)| (name.as_str(), *data))
     }
 
+    #[cfg(test)]
+    pub(super) fn declared_properties(&self) -> impl Iterator<Item = (String, bool)> + '_ {
+        self.properties.values().cloned()
+    }
+
     /// The mapper's SHACL classification depends on the whole asserted view.
     /// A SHACL predicate can enter or leave its content vocabulary, and an
     /// occurrence in a subject or object can switch off the content reading.
@@ -229,8 +251,7 @@ impl Heap for Guard {
 
 #[derive(Clone, Default)]
 struct Source {
-    fixed: Vec<Arc<Premise>>,
-    facts: Facts,
+    degree: usize,
     atoms: BTreeMap<Atom, usize>,
     data_reads: BTreeSet<ValueRead>,
     closure: BTreeSet<Concept>,
@@ -238,49 +259,36 @@ struct Source {
 }
 
 impl Source {
-    fn without_atoms(compiled: &Compiled) -> Self {
-        Self {
-            closure: compiled.t0.clone(),
-            ..Self::default()
+    fn insert(&mut self, name: &str, clause: &Clause) -> bool {
+        self.degree += 1;
+        let mut changed = false;
+        for atom in Atom::at(clause, name).into_iter().flatten() {
+            let count = self.atoms.entry(atom).or_default();
+            *count += 1;
+            changed |= *count == 1;
         }
+        changed
     }
 
-    fn fixed_where(&self, keep: impl Fn(&Premise) -> bool) -> impl Iterator<Item = &Clause> {
-        self.fixed
-            .iter()
-            .filter(move |premise| keep(premise))
-            .flat_map(|premise| &premise.clauses)
-    }
-
-    fn insert(&mut self, name: &str, stmt: Statement, clause: Arc<Clause>) {
-        if self.facts.insert(stmt, Arc::clone(&clause)) {
-            for atom in Atom::at(&clause, name).into_iter().flatten() {
-                *self.atoms.entry(atom).or_default() += 1;
-            }
-        }
-    }
-
-    fn remove(&mut self, name: &str, stmt: Statement, clause: &Clause) -> bool {
-        if !self.facts.remove(stmt, clause) {
-            return false;
-        }
+    fn remove(&mut self, name: &str, clause: &Clause) -> Option<bool> {
+        self.degree = self.degree.checked_sub(1)?;
+        let mut changed = false;
         for atom in Atom::at(clause, name).into_iter().flatten() {
             let std::collections::btree_map::Entry::Occupied(mut count) = self.atoms.entry(atom)
             else {
-                unreachable!("each editable statement contributes its atoms");
+                return None;
             };
             *count.get_mut() -= 1;
             if *count.get() == 0 {
                 count.remove();
+                changed = true;
             }
         }
-        true
+        Some(changed)
     }
 
     fn kept_bytes(&self, name: &str) -> usize {
         size_of::<Self>()
-            + self.fixed.heap()
-            + self.facts.heap()
             + self.atoms.heap()
             + self.data_reads.heap()
             + self.closure.heap()
@@ -292,9 +300,25 @@ impl Source {
         self.kept = Some(Arc::new(reserve(budget, self.kept_bytes(name))?));
         Ok(())
     }
+}
 
-    fn fixed_data(&self) -> bool {
-        self.fixed.iter().any(|premise| {
+#[derive(Default)]
+struct Fixed {
+    premises: Vec<Premise>,
+    sources: BTreeMap<String, Vec<usize>>,
+}
+
+impl Fixed {
+    fn at(&self, key: &str) -> impl Iterator<Item = &Premise> {
+        self.sources
+            .get(key)
+            .into_iter()
+            .flatten()
+            .map(|&id| &self.premises[id])
+    }
+
+    fn has_data(&self, key: &str) -> bool {
+        self.at(key).any(|premise| {
             !premise.evidence.is_empty()
                 || premise
                     .clauses
@@ -307,42 +331,15 @@ impl Source {
         })
     }
 
-    fn read_data(&mut self, name: &str, schema: &Schema, decode: &Decode<'_>) -> bool {
-        let Some(facts) = self
-            .facts
-            .iter()
-            .filter_map(|(&statement, clause)| {
-                let Clause::DataAssertion(p, a, _) = clause else {
-                    return None;
-                };
-                Some(data(p, a, statement, decode))
-            })
-            .collect::<Option<Vec<_>>>()
-        else {
-            return false;
-        };
-        let mut reading = Reading::default();
-        schema
-            .data_checks
-            .at_source(&mut reading, name, facts, &OwlValues, &|term| {
-                decode(TermId::from_raw(term))
-                    .expect("a statement's term")
-                    .to_string()
-            });
-        if !reading.omissions.causes.is_empty()
-            || reading
-                .premises
-                .iter()
-                .any(|p| p.clauses.iter().any(|c| !c.abox()))
-        {
-            return false;
+    fn push(&mut self, premise: Premise) {
+        let names: BTreeSet<_> = premise.clauses.iter().flat_map(subjects).collect();
+        if !names.is_empty() {
+            let id = self.premises.len();
+            for name in names {
+                self.sources.entry(singleton(name)).or_default().push(id);
+            }
+            self.premises.push(premise);
         }
-        self.data_reads = reading
-            .premises
-            .into_iter()
-            .flat_map(|p| p.evidence)
-            .collect();
-        true
     }
 }
 
@@ -354,6 +351,9 @@ struct Schema {
     schema_statements: BTreeSet<Statement>,
     fixed_reads: BTreeSet<ValueRead>,
     data_checks: DataChecks,
+    evidence: Arc<dyn Evidence>,
+    fixed: Fixed,
+    hub_degree: usize,
     omissions: Omissions,
     deferred: DeferredAssertions,
     basis: BTreeSet<StoreReading>,
@@ -451,9 +451,11 @@ impl State {
     }
 
     pub(super) fn compile(
+        at: &Snapshot,
         mut guard: Guard,
         reading: Reading,
         unresolved: &BTreeSet<TermId>,
+        evidence: Arc<dyn Evidence>,
         kept_charge: &mut BuildCharge,
         stop: &dyn Fn() -> bool,
     ) -> StoreResult<(Self, KeySupports, Option<ClashCertificate>)> {
@@ -465,95 +467,56 @@ impl State {
             data_checks,
             ..
         } = reading;
-        let clauses = premises.iter().flat_map(|p| &p.clauses).collect::<Vec<_>>();
-        let compiled =
-            Compiled::with_declarations(&clauses, guard.properties.values().cloned(), stop)?;
-        let mut abox = ABox::default();
-        let mut supports = KeySupports::new();
-        compiled.schema_keys(&mut supports);
-        for clause in clauses.into_iter().filter(|clause| clause.abox()) {
-            check_stop(stop)?;
-            abox.add(clause);
-        }
-        let mut by_source = BTreeMap::<String, Source>::new();
-        abox.all_keys(&compiled, &mut supports, stop, |source, closure| {
-            by_source.entry(source.to_owned()).or_default().closure = closure;
-        })?;
-        let imports_resolved = unresolved.is_empty();
-        let eligible = |p: &Premise| p.supports_completion(imports_resolved);
-        let (proof_kernel, proof_keys) = if premises.iter().all(eligible) {
-            (None, supports.clone())
-        } else {
-            let proof = premises
+        let compile = |eligible: &dyn Fn(&Premise) -> bool| {
+            let clauses = premises
                 .iter()
                 .filter(|p| eligible(p))
                 .flat_map(|p| &p.clauses)
                 .collect::<Vec<_>>();
-            let kernel =
-                Compiled::with_declarations(&proof, guard.properties.values().cloned(), stop)?;
-            let mut keys = KeySupports::new();
-            if !supports.is_empty() {
-                kernel.schema_keys(&mut keys);
-                let mut facts = ABox::default();
-                for clause in proof.into_iter().filter(|clause| clause.abox()) {
-                    check_stop(stop)?;
-                    facts.add(clause);
-                }
-                facts.all_keys(&kernel, &mut keys, stop, |_, _| {})?;
-            }
-            (Some(kernel), keys)
+            Compiled::with_declarations(&clauses, guard.properties.values().cloned(), stop)
+        };
+        let imports_resolved = unresolved.is_empty();
+        let eligible = |p: &Premise| p.supports_completion(imports_resolved);
+        let compiled = compile(&|_| true)?;
+        let proof_kernel = if premises.iter().all(eligible) {
+            None
+        } else {
+            Some(compile(&eligible)?)
         };
         let mut schema_statements = BTreeSet::new();
         let mut fixed_reads = BTreeSet::new();
-        for premise in premises {
+        let mut fixed = Fixed::default();
+        let decode = |id| at.decode(id);
+        for premise in &premises {
             check_stop(stop)?;
             if let ([clause], Some(first)) = (premise.clauses.as_slice(), premise.support.first())
                 && premise.sound
                 && premise.local
-                && guard.admits(first.triple, clause)
-                && premise
-                    .support
-                    .iter()
-                    .all(|quad| quad.triple == first.triple)
+                && map_fact(&guard, *first, &decode).as_ref() == Some(clause)
+                && premise.support.iter().all(|quad| {
+                    quad.triple == first.triple && replayable_graph(quad.graph, &decode)
+                })
             {
-                let clause = Arc::new(clause.clone());
-                for source in subjects(&clause) {
-                    let entry = by_source
-                        .entry(singleton(source))
-                        .or_insert_with(|| Source::without_atoms(&compiled));
-                    for &stmt in &premise.support {
-                        entry.insert(source, stmt, Arc::clone(&clause));
-                    }
-                    entry.data_reads.extend(premise.evidence.iter().cloned());
-                }
-            } else {
-                if eligible(&premise) && premise.clauses.iter().any(|clause| !clause.abox()) {
-                    schema_statements.extend(premise.support.iter().copied());
-                    fixed_reads.extend(premise.evidence.iter().cloned());
-                }
-                guard
-                    .locked
-                    .extend(premise.support.iter().map(|quad| quad.triple));
-                let premise = Arc::new(premise);
-                for source in premise
-                    .clauses
-                    .iter()
-                    .flat_map(subjects)
-                    .collect::<BTreeSet<_>>()
-                {
-                    by_source
-                        .entry(singleton(source))
-                        .or_insert_with(|| Source::without_atoms(&compiled))
-                        .fixed
-                        .push(Arc::clone(&premise));
-                }
+                continue;
             }
+            guard
+                .locked
+                .extend(premise.support.iter().map(|quad| quad.triple));
         }
-        let mut sources = Sources::default();
-        for (source, mut entry) in by_source {
+        for premise in premises {
             check_stop(stop)?;
-            entry.kept = Some(Arc::new(kept_charge.take(entry.kept_bytes(&source))?));
-            sources.put(source, Some(entry));
+            if premise
+                .support
+                .iter()
+                .any(|quad| !guard.locked.contains(&quad.triple))
+            {
+                continue;
+            }
+            if eligible(&premise) && premise.clauses.iter().any(|clause| !clause.abox()) {
+                schema_statements.extend(premise.support.iter().copied());
+                fixed_reads.extend(premise.evidence.iter().cloned());
+            }
+            fixed.push(premise);
         }
         let data_checks = data_checks.expect("admission read the value schema");
         let kept = kept_charge.take(
@@ -564,11 +527,13 @@ impl State {
                 + schema_statements.heap()
                 + fixed_reads.heap()
                 + data_checks.heap()
+                + fixed.premises.heap()
+                + fixed.sources.heap()
                 + omissions.heap()
                 + deferred_assertions.heap()
                 + basis.heap(),
         )?;
-        let state = Self {
+        let mut state = Self {
             schema: Arc::new(Schema {
                 compiled,
                 proof_kernel,
@@ -577,40 +542,30 @@ impl State {
                 schema_statements,
                 fixed_reads,
                 data_checks,
+                evidence,
+                fixed,
+                hub_degree: hub_degree(),
                 omissions,
                 deferred: deferred_assertions,
                 basis,
                 kept_budget: Arc::clone(kept_charge.budget()),
                 _kept: kept,
             }),
-            sources,
+            sources: Sources::default(),
             model: None,
             decline: None,
         };
-        let certificate =
-            (!proof_keys.is_empty()).then(|| ClashCertificate::new(proof_keys, state.clone()));
+        let supports = state.stream(at, false, kept_charge, stop)?;
+        let proof_keys = if supports.is_empty() {
+            KeySupports::new()
+        } else if state.schema.proof_kernel.is_some() {
+            state.stream(at, true, kept_charge, stop)?
+        } else {
+            supports.clone()
+        };
+        let certificate = (!proof_keys.is_empty())
+            .then(|| ClashCertificate::new(proof_keys, state.clone(), at.clone()));
         Ok((state, supports, certificate))
-    }
-
-    pub(super) fn certificate_evidence(&self, key: &ClashKey) -> CertificateEvidence {
-        let mut statements = self.schema.schema_statements.clone();
-        let mut reads = self.schema.fixed_reads.clone();
-        for name in &key.individuals {
-            let Some(source) = self.sources.get(name) else {
-                continue;
-            };
-            statements.extend(source.facts.iter().map(|(&stmt, _)| stmt));
-            reads.extend(source.data_reads.iter().cloned());
-            for premise in source
-                .fixed
-                .iter()
-                .filter(|p| p.supports_completion(self.schema.imports_resolved))
-            {
-                statements.extend(premise.support.iter().copied());
-                reads.extend(premise.evidence.iter().cloned());
-            }
-        }
-        (statements, reads)
     }
 
     pub(super) fn assessment(
@@ -683,61 +638,27 @@ impl State {
     }
 
     fn fact(&self, stmt: Statement, decode: &Decode<'_>) -> Option<Clause> {
-        use nrese_owl::diagnostics::reserved_vocabulary;
-        let [s, p, o] = stmt.triple;
-        if self.schema.guard.locked.contains(&stmt.triple) {
-            return None;
-        }
-        if stmt.graph != TermId::DEFAULT_GRAPH.raw()
-            && !iri(decode, stmt.graph).is_some_and(|name| !reserved_vocabulary(&name))
-        {
-            return None;
-        }
-        let subject = iri(decode, s).filter(|name| !reserved_vocabulary(name))?;
-        let predicate = iri(decode, p)?;
-        let clause = if predicate == rdf::TYPE.as_str() {
-            let class = iri(decode, o).filter(|name| !reserved_vocabulary(name))?;
-            Clause::ClassAssertion(Concept::Named(class), subject)
-        } else if predicate == owl::DIFFERENT_FROM.as_str() && s != o {
-            let object = iri(decode, o).filter(|name| !reserved_vocabulary(name))?;
-            Clause::Different(subject, object)
-        } else {
-            let (property, is_data) = self.schema.guard.property(p)?;
-            if reserved_vocabulary(property) {
-                return None;
-            }
-            if is_data {
-                data(property, &subject, stmt, decode)?.into_clause()
-            } else {
-                let object = iri(decode, o).filter(|name| !reserved_vocabulary(name))?;
-                Clause::ObjectAssertion(property.to_owned(), subject, object)
-            }
-        };
-        self.schema
-            .guard
-            .admits(stmt.triple, &clause)
-            .then_some(clause)
+        map_fact(&self.schema.guard, stmt, decode)
     }
 
     pub(super) fn positive(
         &self,
+        at: &Snapshot,
         triple: &Triple,
         stop: &dyn Fn() -> bool,
     ) -> StoreResult<Option<bool>> {
         let Some(Clause::ClassAssertion(class, source)) = class_question(triple) else {
             return Ok(None);
         };
-        let source = singleton(&source);
-        let holds = match &self.schema.proof_kernel {
-            None => self
-                .sources
-                .get(&source)
-                .map_or(&self.schema.compiled.t0, |source| &source.closure)
-                .contains(&class),
-            Some(kernel) => {
+        let key = singleton(&source);
+        let hub = self.sources.get(&key);
+        let holds = match (&self.schema.proof_kernel, hub) {
+            (None, Some(source)) => source.closure.contains(&class),
+            (None, None) => self.read_source(at, &key, stop)?.closure.contains(&class),
+            (Some(kernel), _) => {
                 let mut facts = ABox::default();
-                self.add_proof_facts(&mut facts, [source.as_str()], stop)?;
-                facts.source_closure(kernel, &source).contains(&class)
+                self.add_proof_facts(at, &mut facts, [key.as_str()], stop)?;
+                facts.source_closure(kernel, &key).contains(&class)
             }
         };
         Ok(Some(holds))
@@ -745,21 +666,25 @@ impl State {
 
     fn add_proof_facts<'a>(
         &self,
+        at: &Snapshot,
         facts: &mut ABox,
         sources: impl IntoIterator<Item = &'a str>,
         stop: &dyn Fn() -> bool,
     ) -> StoreResult<()> {
-        for name in sources {
-            if let Some(source) = self.sources.get(name) {
-                for clause in
-                    source.fixed_where(|p| p.supports_completion(self.schema.imports_resolved))
-                {
-                    check_stop(stop)?;
-                    facts.add(clause);
-                }
-                if !source.atoms.is_empty() {
-                    facts.add_atoms(name, source.atoms.keys());
-                }
+        for key in sources {
+            let source;
+            let record = if let Some(hub) = self.sources.get(key) {
+                hub
+            } else {
+                source = self.read_source(at, key, stop)?;
+                &source
+            };
+            for clause in self.fixed_clauses(key, true) {
+                check_stop(stop)?;
+                facts.add(clause);
+            }
+            if !record.atoms.is_empty() {
+                facts.add_atoms(key, record.atoms.keys());
             }
         }
         Ok(())
@@ -805,11 +730,7 @@ impl State {
                 ))
             }
             RdfTerm::Literal(literal) if is_data => {
-                if self
-                    .sources
-                    .get(&singleton(subject.as_str()))
-                    .is_some_and(Source::fixed_data)
-                {
+                if self.schema.fixed.has_data(&singleton(subject.as_str())) {
                     return None;
                 }
                 let datatype = nrese_xsd::owl::Datatype::from_iri(literal.datatype().as_str())?;
@@ -839,7 +760,7 @@ impl State {
         let subjects = subjects(&clause).map(singleton).collect::<Vec<_>>();
         let mut facts = ABox::default();
         facts.add(&clause);
-        self.add_proof_facts(&mut facts, subjects.iter().map(String::as_str), stop)?;
+        self.add_proof_facts(at, &mut facts, subjects.iter().map(String::as_str), stop)?;
         let compiled = self
             .schema
             .proof_kernel
@@ -857,23 +778,20 @@ impl State {
             } else {
                 (right, left)
             };
-            if let Some(source) = self.sources.get(&pair.0)
-                && let Some(a) = at.lookup(nrese_rdf::NamedNodeRef::new_unchecked(a).into())
-                && let Some(b) = at.lookup(nrese_rdf::NamedNodeRef::new_unchecked(b).into())
-            {
-                read_pair(
-                    &mut facts,
-                    source,
-                    [a.raw().min(b.raw()), a.raw().max(b.raw())],
-                    stop,
-                )?;
-            }
+            self.pair_facts(
+                at,
+                &mut facts,
+                &pair,
+                Self::question_pair(at, a, b),
+                true,
+                stop,
+            )?;
             facts.pair_keys(compiled, &pair, &mut keys);
         }
         let Some((key, _)) = keys.first_key_value() else {
             return Ok(Refutation::NoClash);
         };
-        let (statements, _) = self.certificate_evidence(key);
+        let (statements, _) = self.certificate_evidence(at, key);
         let mut evidence = super::explain_statements(&statements, &|id| at.decode(id));
         evidence.push(nrese_reasoner::RejectEvidence {
             role: "opposite",
@@ -903,7 +821,8 @@ impl State {
         let decode = |id| tx.decode(id);
         let mut touched = BTreeMap::<String, Source>::new();
         let mut pairs = BTreeMap::new();
-        let mut changed_data = BTreeMap::new();
+        let mut changed_data = BTreeSet::new();
+        let mut changed_atoms = BTreeSet::new();
         let mut model_changes = Vec::new();
         let mut added = false;
         for (insert, quad) in tx
@@ -935,74 +854,76 @@ impl State {
                 let (a, b) = (singleton(a), singleton(b));
                 pairs.insert(
                     if a <= b { (a, b) } else { (b, a) },
-                    Facts::endpoints(stmt, &clause),
+                    [quad.subject, quad.object],
                 );
             }
-            let clause = Arc::new(clause);
             for name in subjects(&clause) {
-                let source = singleton(name);
-                let entry = touched
-                    .entry(source.clone())
-                    .or_insert_with(|| self.sources.get(&source).cloned().unwrap_or_default());
-                if matches!(clause.as_ref(), Clause::DataAssertion(..)) {
-                    if entry.fixed_data() {
+                let key = singleton(name);
+                if matches!(clause, Clause::DataAssertion(..)) {
+                    if self.schema.fixed.has_data(&key) {
                         return Ok(None);
                     }
-                    changed_data.insert(source, name.to_owned());
+                    changed_data.insert(key.clone());
                 }
-                if insert {
-                    entry.insert(name, stmt, Arc::clone(&clause));
-                } else if !entry.remove(name, stmt, &clause) {
-                    return Ok(None);
+                let entry = touched
+                    .entry(key.clone())
+                    .or_insert_with(|| self.sources.get(&key).cloned().unwrap_or_default());
+                if self.sources.get(&key).is_some() {
+                    let changed = if insert {
+                        entry.insert(name, &clause)
+                    } else {
+                        let Some(changed) = entry.remove(name, &clause) else {
+                            return Ok(None);
+                        };
+                        changed
+                    };
+                    if changed {
+                        changed_atoms.insert(key);
+                    }
                 }
             }
         }
-        for (source, name) in changed_data {
-            if !touched
-                .get_mut(&source)
-                .expect("a changed source")
-                .read_data(&name, &self.schema, &decode)
+        let at = tx.pending_snapshot_within(&self.schema.kept_budget)?;
+        for (key, source) in &mut touched {
+            if self.sources.get(key).is_none() {
+                *source = self.read_source(&at, key, stop)?;
+            } else if changed_atoms.contains(key) {
+                self.close(source, key);
+            }
+            if changed_data.contains(key)
+                || (self.sources.get(key).is_none() && source.degree > self.schema.hub_degree)
             {
-                return Ok(None);
+                let Some(reads) = self.read_data(&at, key, source, stop)? else {
+                    return Ok(None);
+                };
+                source.data_reads = reads;
             }
         }
         let shortcut = !added && base.supports.is_empty();
-        let compiled = &self.schema.compiled;
-        let facts = read_incident(&touched, &pairs, |_| true, stop)?;
-        let mut keys = base.supports.clone();
-        if !shortcut {
+        let reevaluate = |mut keys: KeySupports, proof: bool| -> StoreResult<KeySupports> {
+            if shortcut {
+                return Ok(keys);
+            }
             keys.retain(|key, supports| retain_untouched(key, supports, &touched, &pairs));
-            for pair in pairs.keys() {
+            for (key, source) in &touched {
                 check_stop(stop)?;
+                self.source_keys(source, key, proof, &mut keys);
+            }
+            let compiled = self.kernel(proof);
+            for (pair, &endpoints) in &pairs {
+                let mut facts = ABox::default();
+                self.pair_facts(&at, &mut facts, pair, Some(endpoints), proof, stop)?;
                 facts.pair_keys(compiled, pair, &mut keys);
             }
-        }
-        for (name, source) in &mut touched {
-            check_stop(stop)?;
-            source.closure = facts.source_closure(compiled, name);
-            if !shortcut {
-                facts.source_keys(compiled, name, &source.closure, &mut keys);
-            }
-        }
-        let proof_keys = if shortcut {
-            KeySupports::new()
-        } else if let Some(kernel) = &self.schema.proof_kernel {
-            let eligible = |p: &Premise| p.supports_completion(self.schema.imports_resolved);
-            let proof = read_incident(&touched, &pairs, eligible, stop)?;
-            let mut proof_keys = base
-                .clash()
-                .map_or_else(KeySupports::new, |certificate| certificate.supports.clone());
-            proof_keys.retain(|key, supports| retain_untouched(key, supports, &touched, &pairs));
-            for name in touched.keys() {
-                check_stop(stop)?;
-                let closure = proof.source_closure(kernel, name);
-                proof.source_keys(kernel, name, &closure, &mut proof_keys);
-            }
-            for pair in pairs.keys() {
-                check_stop(stop)?;
-                proof.pair_keys(kernel, pair, &mut proof_keys);
-            }
-            proof_keys
+            Ok(keys)
+        };
+        let keys = reevaluate(base.supports.clone(), false)?;
+        let proof_keys = if self.schema.proof_kernel.is_some() && !keys.is_empty() {
+            reevaluate(
+                base.clash()
+                    .map_or_else(KeySupports::new, |certificate| certificate.supports.clone()),
+                true,
+            )?
         } else {
             keys.clone()
         };
@@ -1013,18 +934,21 @@ impl State {
                 return Ok(None);
             }
         }
-        for (name, mut source) in touched {
+        for (key, mut source) in touched {
             check_stop(stop)?;
-            let exists = !source.facts.is_empty() || !source.fixed.is_empty();
-            if exists {
-                source.charge(&name, &self.schema.kept_budget)?;
+            let was_hub = self.sources.get(&key).is_some();
+            let bound = self.schema.hub_degree;
+            if source.degree > bound || (was_hub && source.degree >= bound / 2) {
+                source.charge(&key, &self.schema.kept_budget)?;
+                next.sources.put(key, Some(source));
+            } else if was_hub {
+                next.sources.put(key, None);
             }
-            next.sources.put(name, exists.then_some(source));
         }
         let certificate = (!proof_keys.is_empty()).then(|| {
             next.model = None;
             next.decline = None;
-            ClashCertificate::new(proof_keys, next.clone())
+            ClashCertificate::new(proof_keys, next.clone(), at)
         });
         let mut read_full = false;
         let assessment = next.assessment(
@@ -1052,43 +976,38 @@ impl State {
     pub(super) fn kept_budget(&self) -> &Arc<Budget> {
         &self.schema.kept_budget
     }
-}
 
-fn read_incident(
-    sources: &BTreeMap<String, Source>,
-    pairs: &BTreeMap<(String, String), Endpoints>,
-    keep: impl Fn(&Premise) -> bool + Copy,
-    stop: &dyn Fn() -> bool,
-) -> StoreResult<ABox> {
-    let mut facts = ABox::default();
-    for (name, source) in sources {
-        for clause in source.fixed_where(keep) {
-            check_stop(stop)?;
-            facts.add(clause);
+    #[cfg(test)]
+    pub(super) fn assert_hub_records(&self, fresh: &Self, at: &Snapshot) {
+        for (key, source) in self.sources.iter() {
+            let from_indexes;
+            let rebuilt = if let Some(record) = fresh.sources.get(key) {
+                record
+            } else {
+                let mut source = fresh.read_source(at, key, &|| false).unwrap();
+                source.data_reads = fresh
+                    .read_data(at, key, &source, &|| false)
+                    .unwrap()
+                    .unwrap();
+                from_indexes = source;
+                &from_indexes
+            };
+            assert!(
+                source.degree >= self.schema.hub_degree / 2,
+                "stale record at {key}"
+            );
+            assert_eq!(source.degree, rebuilt.degree, "degree at {key}");
+            assert_eq!(source.atoms, rebuilt.atoms, "atom counts at {key}");
+            assert_eq!(source.closure, rebuilt.closure, "closure at {key}");
+            assert_eq!(
+                source.data_reads, rebuilt.data_reads,
+                "value reads at {key}"
+            );
         }
-        if !source.atoms.is_empty() {
-            facts.add_atoms(name, source.atoms.keys());
-        }
-    }
-    for ((name, _), &pair) in pairs {
-        read_pair(&mut facts, &sources[name], pair, stop)?;
-    }
-    Ok(facts)
-}
-
-fn read_pair(
-    facts: &mut ABox,
-    source: &Source,
-    pair: Endpoints,
-    stop: &dyn Fn() -> bool,
-) -> StoreResult<()> {
-    for clause in source.facts.between(pair) {
-        check_stop(stop)?;
-        if let Clause::ObjectAssertion(property, a, b) = clause {
-            facts.add_edge(property, a, b);
+        for (key, _) in fresh.sources.iter() {
+            assert!(self.sources.get(key).is_some(), "missing hub at {key}");
         }
     }
-    Ok(())
 }
 
 fn retain_untouched(
@@ -1109,6 +1028,44 @@ fn retain_untouched(
         _ => {}
     }
     !supports.is_empty()
+}
+
+fn replayable_graph(graph: Term, decode: &Decode<'_>) -> bool {
+    graph == TermId::DEFAULT_GRAPH.raw()
+        || iri(decode, graph)
+            .is_some_and(|name| !nrese_owl::diagnostics::reserved_vocabulary(&name))
+}
+
+fn map_fact(guard: &Guard, stmt: Statement, decode: &Decode<'_>) -> Option<Clause> {
+    use nrese_owl::diagnostics::reserved_vocabulary;
+    let [s, p, o] = stmt.triple;
+    if guard.locked.contains(&stmt.triple) {
+        return None;
+    }
+    if !replayable_graph(stmt.graph, decode) {
+        return None;
+    }
+    let subject = iri(decode, s).filter(|name| !reserved_vocabulary(name))?;
+    let predicate = iri(decode, p)?;
+    let clause = if predicate == rdf::TYPE.as_str() {
+        let class = iri(decode, o).filter(|name| !reserved_vocabulary(name))?;
+        Clause::ClassAssertion(Concept::Named(class), subject)
+    } else if predicate == owl::DIFFERENT_FROM.as_str() && s != o {
+        let object = iri(decode, o).filter(|name| !reserved_vocabulary(name))?;
+        Clause::Different(subject, object)
+    } else {
+        let (property, is_data) = guard.property(p)?;
+        if reserved_vocabulary(property) {
+            return None;
+        }
+        if is_data {
+            data(property, &subject, stmt, decode)?.into_clause()
+        } else {
+            let object = iri(decode, o).filter(|name| !reserved_vocabulary(name))?;
+            Clause::ObjectAssertion(property.to_owned(), subject, object)
+        }
+    };
+    guard.admits(stmt.triple, &clause).then_some(clause)
 }
 
 fn class_question(triple: &Triple) -> Option<Clause> {

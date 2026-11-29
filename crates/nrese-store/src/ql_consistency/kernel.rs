@@ -787,15 +787,17 @@ impl ABox {
     }
 
     pub(super) fn source_closure(&self, c: &Compiled, x: &str) -> BTreeSet<Concept> {
-        c.cl(self
-            .atoms
-            .get(x)
-            .into_iter()
-            .flatten()
-            .flat_map(|atom| match atom {
-                Atom::Class(concept) => vec![concept.clone()],
-                Atom::Data(property, value) => c.data_seeds(property, value),
-            }))
+        Self::closure_of(c, self.atoms.get(x).into_iter().flatten())
+    }
+
+    pub(super) fn closure_of<'a>(
+        c: &Compiled,
+        atoms: impl Iterator<Item = &'a Atom>,
+    ) -> BTreeSet<Concept> {
+        c.cl(atoms.flat_map(|atom| match atom {
+            Atom::Class(concept) => vec![concept.clone()],
+            Atom::Data(property, value) => c.data_seeds(property, value),
+        }))
     }
 
     pub(super) fn source_keys(
@@ -808,40 +810,61 @@ impl ABox {
         let Some(atoms) = self.atoms.get(x) else {
             return;
         };
-        let list = atoms.iter().collect::<Vec<_>>();
+        Self::keys_at(c, x, closure, atoms.iter(), keys);
+    }
+
+    pub(super) fn keys_at<'a>(
+        c: &Compiled,
+        x: &str,
+        closure: &BTreeSet<Concept>,
+        atoms: impl Iterator<Item = &'a Atom>,
+        keys: &mut KeySupports,
+    ) {
         bind(keys, c.clash(closure), &[x.to_owned()]);
         // Range membership and disjoint properties on asserted values.
-        for a in &list {
+        let mut values = BTreeMap::<&Value, Vec<&String>>::new();
+        for a in atoms {
             let Atom::Data(d, v) = a else { continue };
-            for e in c.upd.get(d).cloned().unwrap_or_default() {
-                for g in c.rng.get(&e).cloned().unwrap_or_default() {
-                    if !datatype::meet(&g).is_some_and(|t| datatype::member(v, t)) {
-                        keys.entry(ClashKey::new(range_denial(&e, &g), vec![x.to_owned()]))
+            for e in c.upd.get(d).into_iter().flatten() {
+                for g in c.rng.get(e).into_iter().flatten() {
+                    if !datatype::meet(g).is_some_and(|t| datatype::member(v, t)) {
+                        keys.entry(ClashKey::new(range_denial(e, g), vec![x.to_owned()]))
                             .or_default()
                             .insert(Support::RangeValue(d.clone(), v.clone()));
                     }
                 }
             }
+            if !c.disd.is_empty() {
+                values.entry(v).or_default().push(d);
+            }
         }
-        for (i, a) in list.iter().enumerate() {
-            for b in list.iter().skip(i + 1) {
-                let (Atom::Data(d1, v1), Atom::Data(d2, v2)) = (a, b) else {
-                    continue;
-                };
-                if v1 != v2 {
-                    continue;
-                }
-                let (left_properties, right_properties) = (
-                    c.upd.get(d1).cloned().unwrap_or_default(),
-                    c.upd.get(d2).cloned().unwrap_or_default(),
-                );
-                for e1 in &left_properties {
-                    for e2 in &right_properties {
-                        if c.disd.contains(&(e1.clone(), e2.clone())) {
-                            keys.entry(ClashKey::new(disjoint_data(e1, e2), vec![x.to_owned()]))
-                                .or_default()
-                                .insert(Support::EqualValue(d1.clone(), d2.clone(), v1.clone()));
-                        }
+        let mut property_pairs = BTreeMap::new();
+        for (value, properties) in values {
+            for (i, &left) in properties.iter().enumerate() {
+                for &right in &properties[i + 1..] {
+                    let (left, right) = (left.min(right), left.max(right));
+                    let denials = property_pairs.entry((left, right)).or_insert_with(|| {
+                        c.upd
+                            .get(left)
+                            .into_iter()
+                            .flatten()
+                            .flat_map(|a| {
+                                c.upd.get(right).into_iter().flatten().filter_map(move |b| {
+                                    c.disd
+                                        .contains(&(a.clone(), b.clone()))
+                                        .then(|| disjoint_data(a, b))
+                                })
+                            })
+                            .collect::<Vec<_>>()
+                    });
+                    for denial in denials {
+                        keys.entry(ClashKey::new(denial.clone(), vec![x.to_owned()]))
+                            .or_default()
+                            .insert(Support::EqualValue(
+                                left.clone(),
+                                right.clone(),
+                                value.clone(),
+                            ));
                     }
                 }
             }
@@ -870,6 +893,21 @@ impl ABox {
         }
     }
 
+    pub(super) fn edge_keys(
+        &self,
+        c: &Compiled,
+        keys: &mut KeySupports,
+        stop: &dyn Fn() -> bool,
+    ) -> crate::StoreResult<()> {
+        merge_keys(keys, &self.differences);
+        for pair in self.edges.keys() {
+            super::check_stop(stop)?;
+            self.pair_keys(c, pair, keys);
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
     pub(super) fn all_keys(
         &self,
         c: &Compiled,
@@ -899,6 +937,9 @@ pub(super) fn merge_keys(into: &mut KeySupports, from: &KeySupports) {
             .extend(supports.iter().cloned());
     }
 }
+
+#[cfg(test)]
+include!("kernel_oracle_tests.rs");
 
 /// All schema and named keys, including keys alongside an already violated denial.
 #[cfg(test)]

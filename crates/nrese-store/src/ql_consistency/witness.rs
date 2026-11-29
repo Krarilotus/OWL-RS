@@ -128,6 +128,9 @@ impl DataAssertion {
 /// erase the other.
 pub(super) trait Evidence: std::fmt::Debug + Send + Sync {
     fn member(&self, fact: &DataAssertion, expected: QlDatatype) -> Option<bool>;
+    /// Two keyed values have a decided identity read, true exactly when their
+    /// keys agree. An unkeyed value still needs the general evidence read.
+    fn value_key<'v>(&self, term: Term, value: Option<&'v Value>) -> Option<&'v Value>;
     fn identical(
         &self,
         left: (Term, Option<&Value>),
@@ -171,6 +174,10 @@ impl Evidence for OwlValues {
                 .filter(|&known| !datatype::within(expected, known))
                 .map(|_| false)
         }
+    }
+
+    fn value_key<'v>(&self, _term: Term, value: Option<&'v Value>) -> Option<&'v Value> {
+        value
     }
 
     fn identical(
@@ -314,16 +321,36 @@ fn data_at_source(
             }
         }
     }
-    for (index, left) in facts.iter().enumerate() {
-        for (right_index, right) in facts.iter().enumerate().skip(index + 1) {
-            if left.term == right.term
-                || !supers[index].iter().any(|a| {
-                    supers[right_index]
-                        .iter()
-                        .any(|b| checks.disjoint.contains(&(a.clone(), b.clone())))
+    if !checks.disjoint.is_empty() {
+        let mut disjoint = BTreeMap::<&str, BTreeSet<&str>>::new();
+        for (left, right) in &checks.disjoint {
+            disjoint.entry(left).or_default().insert(right);
+        }
+        let mut groups = BTreeMap::<&Value, Vec<usize>>::new();
+        let mut unkeyed = Vec::new();
+        for (index, fact) in facts.iter().enumerate() {
+            if let Some(key) = evidence.value_key(fact.term, fact.value.as_ref()) {
+                groups.entry(key).or_default().push(index);
+            } else {
+                unkeyed.push(index);
+            }
+        }
+        let mut property_pairs = BTreeMap::new();
+        let mut read_pair = |i: usize, j: usize| {
+            let (i, j) = (i.min(j), i.max(j));
+            let (left, right) = (&facts[i], &facts[j]);
+            if left.term == right.term {
+                return;
+            }
+            let properties = (left.property.as_str(), right.property.as_str());
+            if !*property_pairs.entry(properties).or_insert_with(|| {
+                supers[i].iter().any(|a| {
+                    disjoint.get(a.as_str()).is_some_and(|partners| {
+                        supers[j].iter().any(|b| partners.contains(b.as_str()))
+                    })
                 })
-            {
-                continue;
+            }) {
+                return;
             }
             match evidence.identical(
                 (left.term, left.value.as_ref()),
@@ -336,6 +363,20 @@ fn data_at_source(
                 None => {
                     reads.entry(left.term).or_default().gap = true;
                     reads.entry(right.term).or_default().gap = true;
+                }
+            }
+        };
+        for group in groups.values() {
+            for (offset, &i) in group.iter().enumerate() {
+                for &j in &group[offset + 1..] {
+                    read_pair(i, j);
+                }
+            }
+        }
+        for (offset, &i) in unkeyed.iter().enumerate() {
+            for j in 0..facts.len() {
+                if unkeyed[..=offset].binary_search(&j).is_err() {
+                    read_pair(i, j);
                 }
             }
         }

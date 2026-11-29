@@ -206,7 +206,7 @@ impl StoreService {
         let positives = if let Some(ql) = ql {
             let mut unclassified = Vec::new();
             for triple in &split.positive {
-                match ql.named_class(triple, &stop).map_err(reading_error)? {
+                match ql.named_class(at, triple, &stop).map_err(reading_error)? {
                     Some(true) => {}
                     Some(false) if outside_exact => return Ok(RulesEntailment::Closure(false)),
                     Some(false) => return Ok(RulesEntailment::QlCountermodel),

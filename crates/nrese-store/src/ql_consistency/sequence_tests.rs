@@ -1,5 +1,7 @@
 //! Compare the maintained assessment with a fresh read of every generated batch.
 
+#[path = "denial_sequences_tests.rs"]
+mod denial_sequences;
 mod generate;
 
 use super::*;
@@ -108,6 +110,8 @@ fn replay(mixed: usize, deletions: usize, shortcut_floor: usize) {
                 };
                 let same = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     next.assert_fresh(&fresh);
+                    assert_hubs(&next, &fresh, &pending);
+                    assert_oracle(&next, &pending, binding());
                 }));
                 assert!(same.is_ok(), "seed {seed}, batch {batch}");
                 tx.commit().unwrap();
@@ -140,6 +144,41 @@ fn replay(mixed: usize, deletions: usize, shortcut_floor: usize) {
         shortcuts >= shortcut_floor,
         "replay must exercise the deletion shortcut"
     );
+}
+
+pub(super) fn assert_oracle(assessment: &QlAssessment, at: &Snapshot, binding: Binding<'_>) {
+    let (ontology, statements) =
+        source::read_premise(at, binding.budget, &Treatments::default(), true).unwrap();
+    let decode = |id| at.decode(id);
+    let name = |term| match decode(TermId::from_raw(term)).unwrap() {
+        RdfTerm::NamedNode(iri) => iri.into_string(),
+        term => term.to_string(),
+    };
+    let (reading, _) = admission::read(&ontology, &name, &|| false, &OwlValues).unwrap();
+    let guard =
+        maintenance::Guard::new(&ontology, &statements, reading.unstable, &decode, |name| {
+            at.lookup(name.into())
+        });
+    let clauses: Vec<_> = reading.premises.iter().flat_map(|p| &p.clauses).collect();
+    let compiled =
+        kernel::Compiled::with_declarations(&clauses, guard.declared_properties(), &|| false)
+            .unwrap();
+    let mut oracle = kernel::Oracle::default();
+    for clause in clauses {
+        oracle.add(clause);
+    }
+    let mut expected = KeySupports::new();
+    compiled.schema_keys(&mut expected);
+    oracle
+        .all_keys(&compiled, &mut expected, &|| false, |_, _| {})
+        .unwrap();
+    assert_eq!(assessment.supports, expected);
+}
+
+fn assert_hubs(next: &QlAssessment, fresh: &QlAssessment, at: &Snapshot) {
+    if let (Some(next), Some(fresh)) = (&next.state, &fresh.state) {
+        next.assert_hub_records(fresh, at);
+    }
 }
 
 /// Every generated spelling denotes 1. Class and annotation edits cannot

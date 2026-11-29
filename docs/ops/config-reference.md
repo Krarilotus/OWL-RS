@@ -308,6 +308,8 @@ To give the server's request work 2 GiB, set `budgets.total_query_memory = "2GiB
 
 The OWL 2 QL consistency state uses `budgets.total_query_memory` (`NRESE_MAX_TOTAL_QUERY_MEMORY_BYTES`) within `budgets.process_memory` (`NRESE_PROCESS_MEMORY_BYTES`). When the shared query budget is set to `0`, the state draws directly on the process budget. If it cannot fit, `/dataset/info` reports `undecided` with cause `assessment-memory`. Updates carry that verdict forward under `gates.undecided = "mark"` and are refused under `gates.undecided = "refuse"`. Raise the shared query budget or the process budget if that is the binding cap, then reopen or rebuild to run the assessment with the larger budget.
 
+`NRESE_QL_HUB_DEGREE` controls when OWL 2 QL retains counts and closure for a source. The default is `256` incident assertions. An assessment starts retaining a record above that degree and drops an existing record below half the threshold. In the LUBM 10 measurement, this threshold retained 189 records at about 2.6 bytes per asserted quad by the charge model. The same threshold avoids rereading a hub's edges on ordinary writes. Values below `2` and invalid values use the default.
+
 | Key | Environment | Type | Default | Scope | What it bounds |
 |---|---|---|---|---|---|
 | <a id="budgets.query_memory"></a>`budgets.query_memory` | `NRESE_MAX_QUERY_MEMORY_BYTES` | size or share | `4GiB` | start | One query's memory envelope: its intermediate and retained results and, under `owl2-dl`, its DL work (the exact services' compilation scratch and engines). A query whose evaluation needs more is answered `413`; DL candidates past it are left unresolved, the status says so (`422` under `dl.answers = exact`). `0` = unlimited |

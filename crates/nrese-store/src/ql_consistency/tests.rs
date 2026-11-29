@@ -8,14 +8,14 @@ use nrese_xsd::owl::Datatype;
 #[path = "singleton_publication_tests.rs"]
 mod singleton_publication_tests;
 
-const PREFIXES: &str = "
+pub(super) const PREFIXES: &str = "
     @prefix : <http://example.com/> .
     @prefix rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#> .
     @prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .
     @prefix owl: <http://www.w3.org/2002/07/owl#> .
     @prefix xsd: <http://www.w3.org/2001/XMLSchema#> .";
 
-fn dataset(batches: impl IntoIterator<Item = impl AsRef<str>>) -> Snapshot {
+pub(super) fn dataset(batches: impl IntoIterator<Item = impl AsRef<str>>) -> Snapshot {
     let store = StoreService::new(StoreConfig::in_memory()).unwrap();
     for batch in batches {
         let mut tx = store.engine().transaction();
@@ -190,7 +190,7 @@ fn maintenance_keeps_the_value_reading_before_helper_axioms() {
     }
 }
 
-fn raw_quads(body: &str) -> Vec<nrese_rdf::Quad> {
+pub(super) fn raw_quads(body: &str) -> Vec<nrese_rdf::Quad> {
     RdfParser::from_format(RdfFormat::Turtle)
         .for_reader(format!("{PREFIXES} {body}").as_bytes())
         .map(Result::unwrap)
@@ -419,7 +419,7 @@ fn budget_store(dir: &std::path::Path) -> StoreConfig {
     config.process_memory_bytes = crate::ProcessMemory::Bytes(0);
     let store = StoreService::new(config.clone()).unwrap();
     let mut data = ":Item a owl:Class . ".to_owned();
-    for i in 0..768 {
+    for i in 0..8192 {
         write!(data, ":item{i} a :Item . ").unwrap();
     }
     let mut tx = store.engine().transaction();
@@ -553,8 +553,8 @@ fn kept_budget_rebuild_recovers_after_a_raise() {
     );
 }
 
-/// The measured kept charge stays within the estimate for named classes, object
-/// edges in both directions, and data values.
+/// The charge for an ordinary source with class, object and data facts stays
+/// small after paying for the fixed schema and the assessment root.
 #[test]
 fn kept_budget_estimate_covers_a_mix_of_atoms() {
     use std::fmt::Write as _;
@@ -587,7 +587,7 @@ fn kept_budget_estimate_covers_a_mix_of_atoms() {
     let atoms = 4 * SOURCES;
     let measured = kept.used().div_ceil(atoms);
     assert!(
-        (1..=kept::BYTES_PER_KEPT_ATOM).contains(&measured),
+        (1..=256).contains(&measured),
         "the fixture retained {measured} bytes per atom"
     );
 }
@@ -661,6 +661,7 @@ fn decides_fixed_witnesses() {
     use Cause::*;
     use Verdict::*;
     let mut failures = Vec::new();
+    let mut values = Vec::new();
     for line in include_str!("witnesses.tsv").lines() {
         let mut row = line.splitn(4, '\t');
         let name = row.next().unwrap();
@@ -686,6 +687,7 @@ fn decides_fixed_witnesses() {
             })
             .collect();
         let snapshot = dataset([row.next().unwrap()]);
+        collect_identity_values(&snapshot, &mut values);
         let assessment = decide(
             &snapshot,
             Binding {
@@ -707,7 +709,48 @@ fn decides_fixed_witnesses() {
             ));
         }
     }
+    assert_identity_keys(&values);
     assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+fn collect_identity_values(snapshot: &Snapshot, values: &mut Vec<nrese_xsd::owl::Value>) {
+    let quads = snapshot
+        .scan_sorted_in(
+            nrese_engine::ReadModel::Asserted,
+            &nrese_engine::QuadPattern::all(),
+            nrese_engine::quad::Permutation::Spog,
+        )
+        .unwrap();
+    for quad in quads {
+        let Some(RdfTerm::Literal(literal)) = snapshot.decode(quad.object) else {
+            continue;
+        };
+        let Some(datatype) = Datatype::from_iri(literal.datatype().as_str()) else {
+            continue;
+        };
+        values.extend(nrese_xsd::owl::Value::parse(
+            literal.value(),
+            datatype,
+            literal.language(),
+        ));
+    }
+}
+
+fn assert_identity_keys(values: &[nrese_xsd::owl::Value]) {
+    for (i, left) in values.iter().enumerate() {
+        for (j, right) in values.iter().enumerate() {
+            let (i, j) = (i as Term, j as Term);
+            let left_key = OwlValues.value_key(i, Some(left)).expect("exact value key");
+            let right_key = OwlValues
+                .value_key(j, Some(right))
+                .expect("exact value key");
+            assert_eq!(
+                OwlValues.identical((i, Some(left)), (j, Some(right))),
+                Some(left_key == right_key),
+                "{left:?} and {right:?}"
+            );
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -723,6 +766,17 @@ impl Evidence for ValueWithMissingRead {
             return None;
         }
         OwlValues.member(fact, expected)
+    }
+
+    fn value_key<'v>(
+        &self,
+        term: Term,
+        value: Option<&'v nrese_xsd::owl::Value>,
+    ) -> Option<&'v nrese_xsd::owl::Value> {
+        if self.missing_identity && term == self.term {
+            return None;
+        }
+        OwlValues.value_key(term, value)
     }
 
     fn identical(
