@@ -1,0 +1,373 @@
+use std::collections::HashSet;
+use std::path::Path;
+use std::sync::Arc;
+
+use nrese_rdf::{GraphName, Literal, NamedNode, Quad, TermRef};
+
+use super::fault::{self, CheckpointCut};
+use super::tests::{commit, config, contents, quad};
+use crate::{
+    BulkMode, Certificate, EncodedTriple, Engine, EngineConfig, EngineError, Prepared, TermId,
+};
+
+#[derive(Clone, Copy, Debug)]
+enum Route {
+    Built,
+    Streamed,
+    Spilled,
+    Rebuild,
+}
+
+impl Route {
+    fn config(self) -> EngineConfig {
+        let mut config = config();
+        if matches!(self, Self::Spilled) {
+            config.durability.bulk_load_memory = Some(1);
+        }
+        config
+    }
+
+    fn load(self, engine: &Engine) -> Prepared<'_> {
+        let mode = if matches!(self, Self::Built) {
+            BulkMode::Append
+        } else {
+            BulkMode::Replace
+        };
+        let load = engine.bulk_load(mode);
+        load.add(&[quad(10), quad(11)]);
+        load.prepare().unwrap()
+    }
+
+    fn prepare(self, engine: &Engine, inferred: EncodedTriple) -> Prepared<'_> {
+        let rebuild = if matches!(self, Self::Rebuild) {
+            engine.rematerialisation()
+        } else {
+            self.load(engine).rematerialisation()
+        };
+        rebuild.prepare(vec![inferred], None, None).unwrap()
+    }
+
+    fn statements(self) -> HashSet<Quad> {
+        let asserted: &[u64] = match self {
+            Self::Built => &[1, 3, 10, 11],
+            Self::Streamed | Self::Spilled => &[10, 11],
+            Self::Rebuild => &[1, 3],
+        };
+        asserted
+            .iter()
+            .copied()
+            .map(quad)
+            .chain([inferred_quad(9876)])
+            .collect()
+    }
+}
+
+fn inferred_quad(number: i64) -> Quad {
+    let q = quad(1);
+    Quad::new(
+        q.subject,
+        q.predicate,
+        Literal::from(number),
+        GraphName::DefaultGraph,
+    )
+}
+
+fn inference(engine: &Engine, number: i64) -> EncodedTriple {
+    let q = engine.snapshot().lookup_quad(quad(1).as_ref()).unwrap();
+    EncodedTriple {
+        subject: q.subject,
+        predicate: q.predicate,
+        object: TermId::inline_integer(number).unwrap(),
+    }
+}
+
+fn temporary_count(root: &Path) -> usize {
+    std::fs::read_dir(root)
+        .unwrap()
+        .filter(|entry| {
+            entry
+                .as_ref()
+                .unwrap()
+                .path()
+                .extension()
+                .is_some_and(|ext| ext == "tmp")
+        })
+        .count()
+}
+
+/// Spec: completing a built or streamed prefix in place produces exactly the bytes of a
+/// single checkpoint write of the same version and stamp, including its inferred stack.
+#[test]
+fn prepared_bytes_match_a_single_write() {
+    for (route, mapped) in [
+        (Route::Built, true),
+        (Route::Built, false),
+        (Route::Streamed, true),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let oracle = tempfile::tempdir().unwrap();
+        let mut config = route.config();
+        config.durability.map_checkpoints = mapped;
+        let engine = Engine::open(dir.path(), config).unwrap();
+        fault::CLOCK.set(Some(10));
+        commit(&engine, 1).unwrap();
+        let prepared = route.prepare(&engine, inference(&engine, 9876));
+        let original =
+            super::checkpoint::write_stamped(oracle.path(), prepared.snapshot(), None, &mut || {
+                (Some(20), 20)
+            })
+            .unwrap();
+        fault::CLOCK.set(Some(20));
+        prepared.adopt().unwrap();
+        fault::CLOCK.set(None);
+        let placed = dir.path().join(original.file_name().unwrap());
+        assert!(
+            std::fs::read(placed).unwrap() == std::fs::read(original).unwrap(),
+            "{route:?} mapped={mapped}: staged image bytes differ"
+        );
+    }
+}
+
+/// Spec: a dictionary-backed id must be below the prefix's length. Inline integers do
+/// not use the dictionary. A suffix interned after staging is invisible after adoption.
+#[test]
+fn prepared_prefix_checks_terms_by_kind_and_freezes_its_length() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = Engine::open(dir.path(), config()).unwrap();
+    commit(&engine, 1).unwrap();
+    let inline = inference(&engine, 9876);
+    let late = NamedNode::new_unchecked("http://example.com/late");
+    let rebuild = Route::Built.load(&engine).rematerialisation();
+    let late_id = rebuild.intern(late.as_ref().into());
+    let certificate: Certificate = Arc::new(17_u64);
+    let prepared = rebuild
+        .prepare(vec![inline], None, Some(certificate.clone()))
+        .unwrap();
+    let asserted = prepared.snapshot().asserted_identity();
+    prepared.adopt().unwrap();
+    assert_eq!(
+        contents(&engine),
+        HashSet::from([quad(1), quad(10), quad(11), inferred_quad(9876)])
+    );
+    let live = engine.snapshot();
+    assert_eq!(live.asserted_identity(), asserted);
+    assert!(Arc::ptr_eq(live.certificate().unwrap(), &certificate));
+    assert_eq!(live.lookup(late.as_ref().into()), None);
+
+    let rebuild = Route::Streamed.load(&engine).rematerialisation();
+    let later = NamedNode::new_unchecked("http://example.com/later");
+    let id = rebuild.intern(TermRef::NamedNode(later.as_ref()));
+    let result = rebuild.prepare(
+        vec![EncodedTriple {
+            object: id,
+            ..inline
+        }],
+        None,
+        None,
+    );
+    assert!(matches!(result, Err(EngineError::UnknownTerm(raw)) if raw == id.raw()));
+    drop(result);
+    assert!(late_id.kind().is_dictionary());
+    assert_eq!(commit(&engine, 3).unwrap().revision, 3);
+    drop(live);
+    drop(engine);
+    let reopened = Engine::open(dir.path(), config()).unwrap();
+    assert_eq!(
+        contents(&reopened),
+        HashSet::from([quad(1), quad(3), quad(10), quad(11), inferred_quad(9876)])
+    );
+}
+
+/// Spec: a retained mapping prevents adoption or clean discard, fences the WAL, and
+/// leaves the temporary file for crash recovery (retained-map row).
+#[test]
+fn prepared_retained_map_fences_both_adoption_and_drop() {
+    for adopt in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = Engine::open(dir.path(), config()).unwrap();
+        commit(&engine, 1).unwrap();
+        let prepared = Route::Streamed.load(&engine);
+        let held = prepared.snapshot().clone();
+        if adopt {
+            assert!(prepared.adopt().is_err());
+        } else {
+            drop(prepared);
+        }
+        assert!(matches!(commit(&engine, 3), Err(EngineError::WalPoisoned)));
+        assert_eq!(contents(&engine), HashSet::from([quad(1)]));
+        assert_eq!(temporary_count(dir.path()), 1);
+        assert_eq!(held.len_in(crate::ReadModel::Asserted), 2);
+        drop(held);
+        drop(engine);
+        let reopened = Engine::open(dir.path(), config()).unwrap();
+        assert_eq!(contents(&reopened), HashSet::from([quad(1)]));
+        assert_eq!(temporary_count(dir.path()), 0);
+        assert_eq!(commit(&reopened, 3).unwrap().revision, 2);
+    }
+}
+
+/// Spec: refusal before adoption leaves P current and lets the next commit use R. An
+/// unwind before absence is established leaves P current but poisons the log (row 1b).
+#[test]
+fn prepared_drop_reuses_the_revision_but_unwind_keeps_the_fence() {
+    for cut in [CheckpointCut::PartialPrefix, CheckpointCut::Fenced] {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = Engine::open(dir.path(), config()).unwrap();
+        commit(&engine, 1).unwrap();
+        fault::CHECKPOINT_CUT.set(Some(Box::new(move |at| {
+            if at == cut {
+                if cut == CheckpointCut::Fenced {
+                    panic!("the test's unwind before absence is known");
+                }
+                return Err(std::io::Error::other("the test's incomplete prefix").into());
+            }
+            Ok(())
+        })));
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let load = engine.bulk_load(BulkMode::Replace);
+            load.add(&[quad(10)]);
+            load.prepare()
+        }));
+        fault::CHECKPOINT_CUT.set(None);
+        assert_eq!(contents(&engine), HashSet::from([quad(1)]));
+        if cut == CheckpointCut::Fenced {
+            assert!(result.is_err());
+        } else {
+            assert!(matches!(result, Ok(Err(EngineError::Io(_)))));
+        }
+        drop(result);
+        let next = commit(&engine, 3);
+        let wanted = if cut == CheckpointCut::Fenced {
+            assert!(matches!(next, Err(EngineError::WalPoisoned)));
+            HashSet::from([quad(1)])
+        } else {
+            assert_eq!(next.unwrap().revision, 2);
+            HashSet::from([quad(1), quad(3)])
+        };
+        drop(engine);
+        let reopened = Engine::open(dir.path(), config()).unwrap();
+        assert_eq!(contents(&reopened), wanted);
+        assert_eq!(temporary_count(dir.path()), 0);
+    }
+}
+
+const CRASHED: i32 = 53;
+const CHILD_ROOT: &str = "NRESE_PREPARED_CRASH_ROOT";
+const CHILD_ROUTE: &str = "NRESE_PREPARED_CRASH_ROUTE";
+const CHILD_CUT: &str = "NRESE_PREPARED_CRASH_CUT";
+
+/// Spec: a process exit without destructors at each persistence boundary recovers exactly
+/// P before placement, and R with its entire closure after placement (rows 1–5 and 4a).
+#[test]
+fn prepared_process_crash_recovers_old_or_complete_version() {
+    let routes = [
+        Route::Built,
+        Route::Streamed,
+        Route::Spilled,
+        Route::Rebuild,
+    ];
+    let cuts = [
+        ("partial", Some(CheckpointCut::PartialPrefix)),
+        ("flushed", Some(CheckpointCut::PrefixFlushed)),
+        ("append", Some(CheckpointCut::BeforeAppend)),
+        ("file-sync", Some(CheckpointCut::BeforeFileSync)),
+        ("rename", Some(CheckpointCut::BeforeRename)),
+        ("dir-sync", None),
+        ("install", None),
+        ("note", Some(CheckpointCut::BeforeNote)),
+        ("drop-log", None),
+    ];
+    if let Some(root) = std::env::var_os(CHILD_ROOT) {
+        let route = std::env::var(CHILD_ROUTE)
+            .unwrap()
+            .parse::<usize>()
+            .unwrap();
+        let cut = std::env::var(CHILD_CUT).unwrap().parse::<usize>().unwrap();
+        let (name, point) = cuts[cut];
+        crash(routes[route], Path::new(&root), name, point);
+    }
+
+    for (route_index, route) in routes.into_iter().enumerate() {
+        for (cut_index, (cut, _)) in cuts.into_iter().enumerate() {
+            if matches!(route, Route::Rebuild) && matches!(cut, "partial" | "flushed" | "drop-log")
+            {
+                continue;
+            }
+            let dir = tempfile::tempdir().unwrap();
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "durability::preparation_tests::prepared_process_crash_recovers_old_or_complete_version"])
+                .env(CHILD_ROOT, dir.path())
+                .env(CHILD_ROUTE, route_index.to_string())
+                .env(CHILD_CUT, cut_index.to_string())
+                .output().unwrap();
+            let engine = Engine::open(dir.path(), route.config()).unwrap();
+            let (revision, expected) = match cut {
+                "dir-sync" | "install" | "note" => (4, route.statements()),
+                "drop-log" => (
+                    4,
+                    HashSet::from([quad(1), quad(3), quad(20), inferred_quad(4321)]),
+                ),
+                _ => (3, HashSet::from([quad(1), quad(3), inferred_quad(4321)])),
+            };
+            assert_eq!(
+                (engine.snapshot().revision(), contents(&engine)),
+                (revision, expected),
+                "{route:?}: {cut}"
+            );
+            assert_eq!(
+                status.status.code(),
+                Some(CRASHED),
+                "{route:?}: {cut}: {}{}",
+                String::from_utf8_lossy(&status.stdout),
+                String::from_utf8_lossy(&status.stderr)
+            );
+            assert_eq!(temporary_count(dir.path()), 0, "{route:?}: {cut}");
+        }
+    }
+}
+
+fn crash(route: Route, root: &Path, cut: &str, point: Option<CheckpointCut>) -> ! {
+    let engine = Engine::open(root, route.config()).unwrap();
+    commit(&engine, 1).unwrap();
+    engine
+        .rematerialisation()
+        .finish(vec![inference(&engine, 4321)])
+        .unwrap();
+    commit(&engine, 3).unwrap();
+    if cut == "drop-log" {
+        let prepared = route.load(&engine);
+        drop(prepared);
+        assert_eq!(commit(&engine, 20).unwrap().revision, 4);
+        std::process::exit(CRASHED);
+    }
+    if cut == "dir-sync" {
+        let root = root.to_path_buf();
+        fault::ON_DIR_SYNC.set(Some(Box::new(move |_| {
+            if super::checkpoint::placed(&root, 4).unwrap() {
+                std::process::exit(CRASHED);
+            }
+        })));
+    }
+    if cut == "install" {
+        fault::PANIC_AT_VERSION_INSTALL.set(true);
+        std::panic::set_hook(Box::new(|info| {
+            if info.payload().downcast_ref::<&str>().copied() == Some(fault::VERSION_INSTALL_PANIC)
+                || info.payload().downcast_ref::<String>().map(String::as_str)
+                    == Some(fault::VERSION_INSTALL_PANIC)
+            {
+                std::process::exit(CRASHED);
+            }
+        }));
+    }
+    fault::CHECKPOINT_CUT.set(Some(Box::new(move |at| {
+        if point == Some(at) {
+            std::process::exit(CRASHED);
+        }
+        Ok(())
+    })));
+    route
+        .prepare(&engine, inference(&engine, 9876))
+        .adopt()
+        .unwrap();
+    panic!("the process cut was not reached: {route:?} {cut}");
+}

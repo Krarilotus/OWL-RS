@@ -854,9 +854,7 @@ impl Prefix {
         stamp: &mut dyn FnMut() -> Times,
     ) -> EngineResult<PathBuf> {
         #[cfg(test)]
-        if self.tmp.remove {
-            super::fault::checkpoint_cut(super::fault::CheckpointCut::BeforeAppend)?;
-        }
+        super::fault::checkpoint_cut(super::fault::CheckpointCut::BeforeAppend)?;
         self.write_stack(layout, packed)?;
         let Self {
             mut tmp,
@@ -887,15 +885,11 @@ impl Prefix {
         file.write_all(magic)?;
         let flushed = syncing.elapsed();
         #[cfg(test)]
-        if tmp.remove {
-            super::fault::checkpoint_cut(super::fault::CheckpointCut::BeforeFileSync)?;
-        }
+        super::fault::checkpoint_cut(super::fault::CheckpointCut::BeforeFileSync)?;
         file.sync_all()?;
         drop(file);
         #[cfg(test)]
-        if tmp.remove {
-            super::fault::checkpoint_cut(super::fault::CheckpointCut::BeforeRename)?;
-        }
+        super::fault::checkpoint_cut(super::fault::CheckpointCut::BeforeRename)?;
         let path = checkpoint_path(dir, revision, EXTENSION);
         super::place::rename(&tmp.path, &path)?;
         tmp.remove = false;

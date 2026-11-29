@@ -1301,7 +1301,7 @@ impl<'e> Rematerialisation<'e> {
                     + Snapshot::preparation_charge_overhead(),
             )?;
             let (run, run_charge) =
-                Run::from_delta_within_parallel(Layout::DefaultGraph, &quads, &budget)?;
+                Run::from_delta_within_parallel(Layout::DefaultGraph, &quads, &[], &budget)?;
             held.absorb(run_charge);
             (empty.with_run(run), Some(held))
         } else {
