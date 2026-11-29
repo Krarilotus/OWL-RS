@@ -677,6 +677,10 @@ pub(crate) fn write_parts<'a>(
 /// The asserted part of an image, with its output position and CRC ready for the inferred part.
 pub(crate) struct Prefix<W = PausedFile> {
     out: Checksummed<W>,
+    image: PrefixImage,
+}
+
+struct PrefixImage {
     tmp: Temporary,
     revision: u64,
     asserted_at: usize,
@@ -687,6 +691,28 @@ pub(crate) struct Prefix<W = PausedFile> {
 
 /// The open file in a paused prefix. Only a buffered prefix can write.
 pub(crate) struct PausedFile(File);
+
+impl<W> Prefix<W> {
+    fn map_inner<T>(self, map: impl FnOnce(W) -> T) -> Prefix<T> {
+        let Checksummed {
+            inner,
+            crc,
+            buffer,
+            written,
+            _held,
+        } = self.out;
+        Prefix {
+            out: Checksummed {
+                inner: map(inner),
+                crc,
+                buffer,
+                written,
+                _held,
+            },
+            image: self.image,
+        }
+    }
+}
 
 enum ImageName {
     Whole(PathBuf),
@@ -735,17 +761,14 @@ impl Prefix {
         prefix.out.inner.flush()?;
         #[cfg(test)]
         super::fault::checkpoint_cut(super::fault::CheckpointCut::PrefixFlushed)?;
-        let (file, buffered) = prefix.out.inner.into_parts();
-        drop(buffered);
-        prefix.out.buffer = Vec::new();
-        prefix.out._held.release(BUFFER_CHARGE);
-        Ok(Self {
-            out: Checksummed {
-                inner: PausedFile(file),
-                ..prefix.out
-            },
-            ..prefix
-        })
+        let mut paused = prefix.map_inner(|writer| {
+            let (file, buffered) = writer.into_parts();
+            drop(buffered);
+            PausedFile(file)
+        });
+        paused.out.buffer = Vec::new();
+        paused.out._held.release(BUFFER_CHARGE);
+        Ok(paused)
     }
 
     fn write<'a>(
@@ -810,13 +833,15 @@ impl Prefix {
             super::fault::checkpoint_cut(super::fault::CheckpointCut::PartialPrefix)?;
         }
         let mut prefix = Prefix {
-            asserted_at: out.position() as usize,
+            image: PrefixImage {
+                asserted_at: out.position() as usize,
+                tmp,
+                revision,
+                dictionary_ms: started.elapsed().as_millis() as u64,
+                build: std::time::Duration::ZERO,
+                write: std::time::Duration::ZERO,
+            },
             out,
-            tmp,
-            revision,
-            dictionary_ms: started.elapsed().as_millis() as u64,
-            build: std::time::Duration::ZERO,
-            write: std::time::Duration::ZERO,
         };
         prefix.write_stack(layout, packed)?;
         Ok(prefix)
@@ -825,10 +850,10 @@ impl Prefix {
     pub(crate) fn map_asserted(&self) -> EngineResult<(Map, IndexVersion)> {
         #[cfg(test)]
         super::fault::checkpoint_cut(super::fault::CheckpointCut::BeforePrefixMap)?;
-        let map = crate::mapped::map(&self.tmp.path)?;
+        let map = crate::mapped::map(&self.image.tmp.path)?;
         let corrupt = |why| EngineError::Corruption(format!("staged checkpoint: {why}"));
         let body = map
-            .get(self.asserted_at..)
+            .get(self.image.asserted_at..)
             .ok_or_else(|| corrupt("truncated prefix".into()))?;
         let mut reader = Reader::new(body);
         let packed = read_stack(&mut reader, &map, Some(&map), false).map_err(&corrupt)?;
@@ -841,7 +866,7 @@ impl Prefix {
 
     /// A retained mapping owns this name until the process exits.
     pub(crate) fn keep_temporary(&mut self) {
-        self.tmp.remove = false;
+        self.image.tmp.remove = false;
     }
 
     pub(crate) fn complete<'a>(
@@ -852,15 +877,9 @@ impl Prefix {
         stamp: &mut dyn FnMut() -> Times,
     ) -> EngineResult<PathBuf> {
         self.out._held.charge(BUFFER_CHARGE)?;
-        Prefix {
-            out: Checksummed {
-                inner: BufWriter::with_capacity(WRITER, self.out.inner.0),
-                buffer: Vec::with_capacity(2 * BUFFER),
-                ..self.out
-            },
-            ..self
-        }
-        .complete(dir, layout, packed, stamp)
+        let mut prefix = self.map_inner(|file| BufWriter::with_capacity(WRITER, file.0));
+        prefix.out.buffer = Vec::with_capacity(2 * BUFFER);
+        prefix.complete(dir, layout, packed, stamp)
     }
 }
 
@@ -877,11 +896,11 @@ impl Prefix<BufWriter<File>> {
             out.buffer.push(permutation as u8);
             let asked = std::time::Instant::now();
             let keys = packed(permutation)?;
-            self.build += asked.elapsed();
+            self.image.build += asked.elapsed();
             let writing = std::time::Instant::now();
             let at = out.position();
             keys.write(Some(at), &mut |piece| out.write_bytes(piece))?;
-            self.write += writing.elapsed();
+            self.image.write += writing.elapsed();
         }
         Ok(())
     }
@@ -896,15 +915,15 @@ impl Prefix<BufWriter<File>> {
         #[cfg(test)]
         super::fault::checkpoint_cut(super::fault::CheckpointCut::BeforeAppend)?;
         self.write_stack(layout, packed)?;
-        let Self {
+        let PrefixImage {
             mut tmp,
-            mut out,
             revision,
             dictionary_ms,
             build,
             write,
             ..
-        } = self;
+        } = self.image;
+        let mut out = self.out;
         #[cfg(test)]
         if let Some(at) = super::fault::CLOCK_AT_TRAILER.get() {
             super::fault::CLOCK.set(Some(at));
