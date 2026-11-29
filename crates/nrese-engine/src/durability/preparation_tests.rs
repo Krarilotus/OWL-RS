@@ -7,7 +7,8 @@ use nrese_rdf::{GraphName, Literal, NamedNode, Quad, TermRef};
 use super::fault::{self, CheckpointCut};
 use super::tests::{commit, config, contents, quad};
 use crate::{
-    BulkMode, Certificate, EncodedTriple, Engine, EngineConfig, EngineError, Prepared, TermId,
+    BulkLoad, BulkMode, Certificate, EncodedTriple, Engine, EngineConfig, EngineError, Prepared,
+    TermId,
 };
 
 #[derive(Clone, Copy, Debug)]
@@ -27,7 +28,7 @@ impl Route {
         config
     }
 
-    fn load(self, engine: &Engine) -> Prepared<'_> {
+    fn bulk(self, engine: &Engine) -> BulkLoad<'_> {
         let mode = if matches!(self, Self::Built) {
             BulkMode::Append
         } else {
@@ -35,7 +36,11 @@ impl Route {
         };
         let load = engine.bulk_load(mode);
         load.add(&[quad(10), quad(11)]);
-        load.prepare().unwrap()
+        load
+    }
+
+    fn load(self, engine: &Engine) -> Prepared<'_> {
+        self.bulk(engine).prepare().unwrap()
     }
 
     fn prepare(self, engine: &Engine, inferred: EncodedTriple) -> Prepared<'_> {
@@ -128,6 +133,97 @@ fn prepared_bytes_match_a_single_write() {
     }
 }
 
+/// Spec: if the private prefix cannot be mapped, publication still installs R from
+/// heap indexes and reopen recovers R from the completed checkpoint.
+#[test]
+fn prepared_prefix_map_failure_publishes_heap_stack() {
+    for route in [Route::Built, Route::Streamed, Route::Spilled] {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = Engine::open(dir.path(), route.config()).unwrap();
+        commit(&engine, 1).unwrap();
+        fault::CHECKPOINT_CUT.set(Some(Box::new(|at| {
+            if at == CheckpointCut::BeforePrefixMap {
+                return Err(std::io::Error::other("injected prefix map error").into());
+            }
+            Ok(())
+        })));
+        // A heap publication has no final remap either.
+        fault::FAIL_MAP.set(true);
+        let result = route.bulk(&engine).finish();
+        fault::FAIL_MAP.set(false);
+        fault::CHECKPOINT_CUT.set(None);
+        let mut expected = HashSet::from([quad(10), quad(11)]);
+        if matches!(route, Route::Built) {
+            expected.insert(quad(1));
+        }
+        assert_eq!(
+            (engine.snapshot().revision(), contents(&engine)),
+            (2, expected.clone()),
+            "{route:?}: a prefix map failure must publish revision R"
+        );
+        assert!(result.is_ok(), "{route:?}: {result:?}");
+        drop(engine);
+        let reopened = Engine::open(dir.path(), route.config()).unwrap();
+        assert_eq!(
+            (reopened.snapshot().revision(), contents(&reopened)),
+            (2, expected)
+        );
+    }
+}
+
+/// Spec: a completion error before placement keeps P live and removes the temporary
+/// file. The WAL can take R, and reopen recovers that commit (the in-process arm).
+#[test]
+fn prepared_completion_errors_leave_revision_reusable() {
+    let mut leftovers = Vec::new();
+    for route in [Route::Built, Route::Streamed, Route::Spilled] {
+        for cut in [
+            CheckpointCut::BeforeAppend,
+            CheckpointCut::BeforeFileSync,
+            CheckpointCut::BeforeRename,
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let engine = Engine::open(dir.path(), route.config()).unwrap();
+            commit(&engine, 1).unwrap();
+            engine.checkpoint().unwrap();
+            commit(&engine, 3).unwrap();
+            let prepared = route.load(&engine);
+            fault::CHECKPOINT_CUT.set(Some(Box::new(move |at| {
+                if at == cut {
+                    return Err(std::io::Error::other("injected completion error").into());
+                }
+                Ok(())
+            })));
+            let result = prepared.adopt();
+            fault::CHECKPOINT_CUT.set(None);
+            assert_eq!(
+                (engine.snapshot().revision(), contents(&engine)),
+                (2, HashSet::from([quad(1), quad(3)])),
+                "{route:?} {cut:?}: P must still serve"
+            );
+            if temporary_count(dir.path()) != 0 {
+                leftovers.push((route, cut));
+            }
+            assert!(
+                matches!(result, Err(EngineError::Io(ref error)) if error.to_string() == "injected completion error")
+            );
+            drop(result);
+            assert!(matches!(commit(&engine, 20), Ok(summary) if summary.revision == 3));
+            drop(engine);
+            let reopened = Engine::open(dir.path(), route.config()).unwrap();
+            assert_eq!(
+                (reopened.snapshot().revision(), contents(&reopened)),
+                (3, HashSet::from([quad(1), quad(3), quad(20)])),
+                "{route:?} {cut:?}: reopen must recover the WAL commit at R"
+            );
+        }
+    }
+    assert!(
+        leftovers.is_empty(),
+        "temporary checkpoint left after {leftovers:?}"
+    );
+}
+
 /// Spec: a dictionary-backed id must be below the prefix's length. Inline integers do
 /// not use the dictionary. A suffix interned after staging is invisible after adoption.
 #[test]
@@ -187,7 +283,8 @@ fn prepared_prefix_checks_terms_by_kind_and_freezes_its_length() {
 }
 
 /// Spec: a retained mapping prevents adoption or clean discard, fences the WAL, and
-/// leaves the temporary file for crash recovery (retained-map row).
+/// leaves the temporary file for crash recovery. Windows refuses reopen until the
+/// holder drops. Unix unlinks the name and recovers P while the held view stays valid.
 #[test]
 fn prepared_retained_map_fences_both_adoption_and_drop() {
     for adopt in [true, false] {
@@ -197,7 +294,7 @@ fn prepared_retained_map_fences_both_adoption_and_drop() {
         let prepared = Route::Streamed.load(&engine);
         let held = prepared.snapshot().clone();
         if adopt {
-            assert!(prepared.adopt().is_err());
+            assert!(matches!(prepared.adopt(), Err(EngineError::WalPoisoned)));
         } else {
             drop(prepared);
         }
@@ -205,11 +302,26 @@ fn prepared_retained_map_fences_both_adoption_and_drop() {
         assert_eq!(contents(&engine), HashSet::from([quad(1)]));
         assert_eq!(temporary_count(dir.path()), 1);
         assert_eq!(held.len_in(crate::ReadModel::Asserted), 2);
-        drop(held);
         drop(engine);
+        #[cfg(windows)]
+        {
+            // Removal of the still-mapped temporary fails. Once the view drops,
+            // opening can remove the file and recover P.
+            assert!(matches!(
+                Engine::open(dir.path(), config()),
+                Err(EngineError::Io(_))
+            ));
+            assert_eq!(temporary_count(dir.path()), 1);
+            drop(held);
+        }
         let reopened = Engine::open(dir.path(), config()).unwrap();
         assert_eq!(contents(&reopened), HashSet::from([quad(1)]));
         assert_eq!(temporary_count(dir.path()), 0);
+        #[cfg(not(windows))]
+        {
+            assert_eq!(held.len_in(crate::ReadModel::Asserted), 2);
+            drop(held);
+        }
         assert_eq!(commit(&reopened, 3).unwrap().revision, 2);
     }
 }

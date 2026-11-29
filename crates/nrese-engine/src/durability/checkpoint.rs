@@ -809,6 +809,8 @@ impl Prefix {
     }
 
     pub(crate) fn map_asserted(&self) -> EngineResult<(Map, IndexVersion)> {
+        #[cfg(test)]
+        super::fault::checkpoint_cut(super::fault::CheckpointCut::BeforePrefixMap)?;
         let map = crate::mapped::map(&self.tmp.path)?;
         let corrupt = |why| EngineError::Corruption(format!("staged checkpoint: {why}"));
         let body = map

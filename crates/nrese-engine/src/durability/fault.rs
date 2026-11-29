@@ -13,6 +13,7 @@ pub(crate) enum CheckpointCut {
     Fenced,
     PartialPrefix,
     PrefixFlushed,
+    BeforePrefixMap,
     BeforeAppend,
     BeforeFileSync,
     BeforeRename,

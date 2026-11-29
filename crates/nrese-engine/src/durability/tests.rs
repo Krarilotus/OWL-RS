@@ -2,6 +2,8 @@
 //! publication or rotation that fails at a durable step never costs a commit acknowledged
 //! after it.
 
+mod checkpoint_compatibility;
+
 use std::cell::Cell;
 use std::collections::HashSet;
 use std::panic::{AssertUnwindSafe, catch_unwind};
