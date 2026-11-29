@@ -179,6 +179,8 @@ impl State {
         key: &str,
         stop: &dyn Fn() -> bool,
     ) -> StoreResult<Source> {
+        #[cfg(test)]
+        super::hub_tests::SOURCE_READS.with(|count| count.set(count.get() + 1));
         let name = source_name(key);
         let mut source = Source {
             degree: self.fixed_degree(key),

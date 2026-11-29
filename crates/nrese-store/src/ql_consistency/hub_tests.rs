@@ -3,6 +3,10 @@ use crate::StoreConfig;
 use crate::ql_consistency::{Binding, Verdict, decide_with_config, tests::raw_quads};
 use nrese_rdf::NamedNode;
 
+thread_local! {
+    pub(super) static SOURCE_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 #[test]
 fn hub_record_matches_fresh_after_crossing() {
     let engine = nrese_engine::Engine::new(nrese_engine::EngineConfig::default()).unwrap();
@@ -133,4 +137,36 @@ fn a_hub_with_only_fixed_facts_matches_fresh_through_edits() {
         tx.commit().unwrap();
         base = next;
     }
+}
+
+#[test]
+fn deleting_a_fact_without_denials_skips_reading_an_ordinary_source() {
+    let engine = nrese_engine::Engine::new(nrese_engine::EngineConfig::default()).unwrap();
+    let config = StoreConfig::in_memory();
+    let fact = raw_quads(":a a :A .").remove(0);
+    let mut tx = engine.transaction();
+    for quad in raw_quads(":A a owl:Class .") {
+        tx.insert(quad.as_ref());
+    }
+    assert!(tx.insert(fact.as_ref()));
+    tx.commit().unwrap();
+    let budget = Budget::unlimited();
+    let unresolved = BTreeSet::new();
+    let binding = || Binding {
+        budget: &budget,
+        unresolved: &unresolved,
+        custom_rules: false,
+    };
+    let base = decide_with_config(&engine.snapshot(), binding(), &config, None).unwrap();
+    assert_eq!(base.verdict(), Verdict::Consistent);
+    let mut tx = engine.transaction();
+    assert!(tx.remove(fact.as_ref()));
+    SOURCE_READS.with(|count| count.set(0));
+    let next = base
+        .maintain(&tx, tx.asserted_identity_after(), &|| false)
+        .unwrap()
+        .unwrap();
+    let fresh = decide_with_config(&tx.pending_snapshot(), binding(), &config, None).unwrap();
+    next.assert_fresh(&fresh);
+    assert_eq!(SOURCE_READS.with(std::cell::Cell::get), 0);
 }
