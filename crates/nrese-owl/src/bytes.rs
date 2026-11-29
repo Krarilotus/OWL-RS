@@ -1,22 +1,8 @@
-//! What copies of an ontology hold, estimated from its lists' capacities and its
-//! interners' tables: the charge a copy is made against, before it is made.
+//! What a copy of an ontology holds, from its lists' capacities and its interners' tables:
+//! the charge a copy is made against, before it is made.
 
 use crate::Ontology;
 use crate::model::Axiom;
-
-/// What a copy of `ontology` holds, with room for `added` more class expressions and data
-/// ranges: a copy's lists are exactly full, so its first new one doubles its interner.
-pub fn copy_bytes(ontology: &Ontology, added: usize) -> usize {
-    let (classes, ranges) = (ontology.classes.len(), ontology.ranges.len());
-    ontology_bytes(ontology)
-        + match added {
-            0 => 0,
-            _ => {
-                interner::<crate::ClassExpr>(2 * (classes + added))
-                    + interner::<crate::DataRange>(2 * (ranges + added))
-            }
-        }
-}
 
 /// A hash table of `len` entries of `entry` bytes: buckets for a 7/8 load factor, rounded
 /// up to a power of two, and a control byte each.

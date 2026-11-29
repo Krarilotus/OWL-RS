@@ -97,9 +97,9 @@ pub fn normalise_with(ontology: &Ontology, options: Options) -> Normalised {
 }
 
 /// The clauses and facts of `ontology` within a task's limits: `poll`'s stop is polled
-/// every [`nrese_exec::POLL_UNITS`] units of work, and each growth of the output (its
-/// lists, its interners, a clause) is charged to `meter` before it is made. Stopped or
-/// refused, it is that stop, never a partial normalisation.
+/// every [`nrese_exec::POLL_UNITS`] units of work, and a rewrite's copy of the ontology is
+/// charged to `meter` before it is made. The rest of what it holds is watched, not charged.
+/// Stopped or refused, it is that stop, never a partial normalisation.
 pub fn normalise_within(
     ontology: &Ontology,
     options: Options,
@@ -115,8 +115,7 @@ pub fn normalise_within(
     });
     let rewritten = match ontology.builtin.top_object {
         Some(top) if users > 0 => {
-            // The hub's two expressions, and a few for each axiom through it.
-            copies += charge_copy(ontology, 4 * users + 2, meter)?;
+            copies += charge_copy(ontology, meter)?;
             let mut r = crate::universal::rewrite(ontology, top);
             r.ontology.builtin.top_object = None;
             Some(r)
@@ -125,13 +124,7 @@ pub fn normalise_within(
     };
     let ontology = rewritten.as_ref().map_or(ontology, |r| &r.ontology);
     if options.complements {
-        // A negation for each definition it may pair.
-        let definitions = ontology
-            .axioms
-            .iter()
-            .filter(|a| matches!(a, Axiom::EquivalentClasses(_)))
-            .count();
-        match charge_copy(ontology, 2 * definitions + 1, meter) {
+        match charge_copy(ontology, meter) {
             Ok(bytes) => copies += bytes,
             Err(stop) => {
                 meter.release(copies);
@@ -153,7 +146,7 @@ pub fn normalise_within(
                 .map(|&(role, index)| (hub.to_vec(), role, index))
                 .collect()
         });
-    let mut n = Normaliser::new(ontology, &universal, poll, meter);
+    let mut n = Normaliser::new(ontology, &universal, poll);
     n.expand_up_to = options.expand_at_most_up_to.min(Options::MAX_EXPANSION);
     n.exact_provenance = options.exact_provenance;
     n.max_clause_variables = options.max_clause_variables;
@@ -216,19 +209,12 @@ pub fn normalise_within(
     normalised
 }
 
-/// A copy of `o` for a rewrite, with room for the `added` expressions it interns, charged to
-/// `meter`: its bytes, or the refusal.
-fn charge_copy(o: &Ontology, added: usize, meter: &mut dyn Meter) -> Result<usize, Stop> {
-    let bytes = crate::bytes::copy_bytes(o, added);
+/// A copy of `o` for a rewrite, charged to `meter` at what the copy holds: its bytes, or the
+/// refusal. One allocation the size of the ontology, which the watch alone may see too late.
+fn charge_copy(o: &Ontology, meter: &mut dyn Meter) -> Result<usize, Stop> {
+    let bytes = crate::bytes::ontology_bytes(o);
     meter.charge(bytes).map_err(Stop::Memory)?;
     Ok(bytes)
-}
-
-/// What an interner's new entry of `units` ([`ClassExpr::units`]) takes: the value in its
-/// list and as its index's key, the key's id and control byte, the elements twice, with
-/// room for the list and the table to double.
-fn entry_bytes<T>(units: usize, element: usize) -> usize {
-    2 * (2 * size_of::<T>() + size_of::<u32>() + 1 + 2 * units * element)
 }
 
 /// The most GCIs one GCI is distributed into over its conjunctions.
@@ -329,8 +315,6 @@ struct Normaliser<'a, 's> {
     ontology: &'a Ontology,
     /// The task's stop, polled by units of work.
     poll: &'a mut Poll<'s>,
-    /// What each growth of the output is charged to first.
-    meter: &'a mut dyn Meter,
     /// Why the normalisation stopped, once it has: every walk then ends at its next step.
     stopped: Option<Stop>,
     /// Each expression's negation normal form, by its id and polarity (`true`: of its
@@ -386,37 +370,21 @@ struct Normaliser<'a, 's> {
 }
 
 impl<'a, 's> Normaliser<'a, 's> {
-    /// `extra`: role inclusions beside the ontology's, each with its axiom. The copies of
-    /// the ontology's interners are charged before they are made.
+    /// `extra`: role inclusions beside the ontology's, each with its axiom.
     fn new(
         ontology: &'a Ontology,
         extra: &[(Vec<ObjProp>, ObjProp, usize)],
         poll: &'a mut Poll<'s>,
-        meter: &'a mut dyn Meter,
     ) -> Self {
-        let classes = (0..ontology.classes.len() as u32)
-            .map(|e| entry_bytes::<ClassExpr>(ontology.classes.get(e).units(), 4))
-            .sum::<usize>();
-        let ranges = (0..ontology.ranges.len() as u32)
-            .map(|r| entry_bytes::<DataRange>(ontology.ranges.get(r).units(), 8))
-            .sum::<usize>();
-        let stopped = meter.charge(classes + ranges).err().map(Stop::Memory);
         let mut n = Self {
             ontology,
             poll,
-            meter,
-            stopped,
+            stopped: None,
             forms: Vec::new(),
             flattened: HashSet::default(),
             split: HashSet::new(),
-            classes: match stopped {
-                Some(_) => Interner::default(),
-                None => ontology.classes.clone(),
-            },
-            ranges: match stopped {
-                Some(_) => Interner::default(),
-                None => ontology.ranges.clone(),
-            },
+            classes: ontology.classes.clone(),
+            ranges: ontology.ranges.clone(),
             out: Normalised::default(),
             queue: Vec::new(),
             positive: HashMap::new(),
@@ -457,78 +425,35 @@ impl<'a, 's> Normaliser<'a, 's> {
         self.stopped.is_none()
     }
 
-    /// Charges `bytes` before what they are for is made; refused, the task stops.
-    fn charge(&mut self, bytes: usize) -> bool {
-        if self.stopped.is_none()
-            && let Err(refused) = self.meter.charge(bytes)
-        {
-            self.stopped = Some(Stop::Memory(refused));
-        }
-        self.stopped.is_none()
-    }
-
     /// The negation normal form of `e` (`true`: of its complement), if it is made.
     fn form(&self, (e, negated): (ExprId, bool)) -> Option<ExprId> {
         let form = self.forms.get(e.0 as usize)?[usize::from(negated)];
         (form != NO_FORM).then_some(ExprId(form))
     }
 
-    /// Records `form` as the negation normal form of each of `keys`, the table's growth
-    /// charged first (to the next power of two of the interner, so it grows rarely);
-    /// refused, the task stops and nothing more is recorded.
-    fn set_forms(&mut self, keys: impl IntoIterator<Item = (ExprId, bool)>, form: ExprId) -> bool {
+    /// Records `form` as the negation normal form of each of `keys`, the table grown to the
+    /// next power of two of the interner, so it grows rarely.
+    fn set_forms(&mut self, keys: impl IntoIterator<Item = (ExprId, bool)>, form: ExprId) {
         for (e, negated) in keys {
             let at = e.0 as usize;
             if at >= self.forms.len() {
                 let len = (at + 1).max(self.classes.len()).next_power_of_two();
-                if !self.charge((len - self.forms.len()) * size_of::<[u32; 2]>()) {
-                    return false;
-                }
                 self.forms.resize(len, [NO_FORM; 2]);
             }
             self.forms[at][usize::from(negated)] = form.0;
         }
-        true
     }
 
-    /// What `entries` new entries `K ↦ V` of a memo take, with room for its table to double.
-    fn memo_bytes<K, V>(&self, entries: usize) -> usize {
-        entries * 2 * (size_of::<K>() + size_of::<V>() + 1)
-    }
-
-    /// Charges `entries` new entries of a memo before they are added; refused, the task
-    /// stops and they aren't added.
-    fn memo<K, V>(&mut self, entries: usize) -> bool {
-        self.charge(self.memo_bytes::<K, V>(entries))
-    }
-
-    /// `item` onto one of the output's lists, its growth charged first; refused, nothing
-    /// is pushed and the task stops.
+    /// `item` onto one of the output's lists.
     fn put<T>(&mut self, list: fn(&mut Normalised) -> &mut Vec<T>, item: T) {
-        if self.stopped.is_some() {
-            return;
-        }
-        if let Err(refused) = nrese_exec::held::push(&mut *self.meter, list(&mut self.out), item) {
-            self.stopped = Some(Stop::Memory(refused));
-        }
+        list(&mut self.out).push(item);
     }
 
     // Expressions ----------------------------------------------------------------------
 
-    /// `expr` interned: hashed (and, new, cloned and charged) as one unit per element.
+    /// `expr` interned: hashed (and, new, cloned) as one unit per element.
     fn e(&mut self, expr: ClassExpr) -> ExprId {
-        let units = expr.units();
-        self.work(units);
-        if let Some(id) = self.classes.find(&expr) {
-            return ExprId(id);
-        }
-        // Refused, nothing is interned: the normalisation is stopped, and its output goes;
-        // any expression stands in until its walks end.
-        if !self.charge(entry_bytes::<ClassExpr>(units, size_of::<ExprId>()))
-            && !self.classes.is_empty()
-        {
-            return ExprId(0);
-        }
+        self.work(expr.units());
         ExprId(self.classes.intern(expr))
     }
 
@@ -543,16 +468,7 @@ impl<'a, 's> Normaliser<'a, 's> {
 
     /// `range` interned, as [`Self::e`] interns an expression.
     fn range(&mut self, range: DataRange) -> RangeId {
-        let units = range.units();
-        self.work(units);
-        if let Some(id) = self.ranges.find(&range) {
-            return RangeId(id);
-        }
-        if !self.charge(entry_bytes::<DataRange>(units, size_of::<Term>()))
-            && !self.ranges.is_empty()
-        {
-            return RangeId(0);
-        }
+        self.work(range.units());
         RangeId(self.ranges.intern(range))
     }
 
@@ -602,9 +518,7 @@ impl<'a, 's> Normaliser<'a, 's> {
                     }
                 }
             };
-            if !self.set_forms(pairs.drain(start..), found) {
-                return None;
-            }
+            self.set_forms(pairs.drain(start..), found);
             loop {
                 let Some((from, then)) = waiting.pop() else {
                     return Some(found);
@@ -612,9 +526,7 @@ impl<'a, 's> Normaliser<'a, 's> {
                 match self.nnf_resume(then, found)? {
                     Step::Done(x) => {
                         found = x;
-                        if !self.set_forms(pairs.drain(from..), x) {
-                            return None;
-                        }
+                        self.set_forms(pairs.drain(from..), x);
                     }
                     Step::Then(x, negated) => {
                         start = from;
@@ -1300,9 +1212,7 @@ impl<'a, 's> Normaliser<'a, 's> {
             expr: e,
             positive: true,
         });
-        if self.memo::<ExprId, u32>(1) {
-            self.positive.insert(e, q);
-        }
+        self.positive.insert(e, q);
         self.take(q);
         self.define(
             q,
@@ -1330,9 +1240,7 @@ impl<'a, 's> Normaliser<'a, 's> {
             expr: e,
             positive: false,
         });
-        if self.memo::<ExprId, u32>(1) {
-            self.negative.insert(e, q);
-        }
+        self.negative.insert(e, q);
         self.take(q);
         if let Some((r, _)) = through {
             // `∃R.D ⊑ Q` as `D ⊑ ∀R⁻.Q`: Horn through R⁻'s automaton where D is a
@@ -1478,11 +1386,6 @@ impl<'a, 's> Normaliser<'a, 's> {
                 split.dedup();
                 // A shared conjunction splits into equal GCIs along many paths: each is
                 // queued once, with the provenance that makes its clause.
-                let lists =
-                    gci.body.len() * size_of::<BodyAtom>() + split.len() * size_of::<Item>();
-                if !self.charge(2 * lists + self.memo_bytes::<SplitKey, ()>(1)) {
-                    break;
-                }
                 let key = (gci.body.clone(), split.clone(), gci.source, gci.taker);
                 if self.split.insert(key) {
                     self.queue.push(Gci {
@@ -1764,31 +1667,13 @@ impl<'a, 's> Normaliser<'a, 's> {
         let key = (clause.body.clone(), clause.head.clone());
         let at = match self.clause_index.get(&key) {
             Some(&at) => {
-                if !self.out.clauses[at].sources.contains(&needed)
-                    && self.charge(needed.capacity() * size_of::<usize>())
-                    && let Err(refused) = nrese_exec::held::push(
-                        &mut *self.meter,
-                        &mut self.out.clauses[at].sources,
-                        needed,
-                    )
-                {
-                    self.stopped = Some(Stop::Memory(refused));
+                let sources = &mut self.out.clauses[at].sources;
+                if !sources.contains(&needed) {
+                    sources.push(needed);
                 }
                 at
             }
             None => {
-                // The clause's own buffers, held in the output from here on.
-                let bytes = clause.body.capacity() * size_of::<BodyAtom>()
-                    + clause.head.capacity() * size_of::<HeadAtom>()
-                    + clause
-                        .sources
-                        .iter()
-                        .map(|s| s.capacity() * size_of::<usize>())
-                        .sum::<usize>()
-                    + clause.sources.capacity() * size_of::<Vec<usize>>();
-                if !self.charge(bytes) {
-                    return;
-                }
                 let at = self.out.clauses.len();
                 self.clause_index.insert(key, at);
                 self.put(|o| &mut o.clauses, clause);
@@ -1828,14 +1713,7 @@ impl<'a, 's> Normaliser<'a, 's> {
                     set.sort_unstable();
                     set.dedup();
                     if seen.insert(set.clone()) {
-                        let grown = self
-                            .meter
-                            .charge(set.capacity() * size_of::<usize>())
-                            .and_then(|()| nrese_exec::held::push(&mut *self.meter, sources, set));
-                        if let Err(refused) = grown {
-                            self.stopped = Some(Stop::Memory(refused));
-                            return;
-                        }
+                        sources.push(set);
                     }
                 }
             }

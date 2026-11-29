@@ -179,10 +179,6 @@ pub struct Engine<'a> {
     pub memory: Option<std::sync::Arc<nrese_exec::Gauge<nrese_exec::Envelope>>>,
 }
 
-/// How far ahead of what a run holds its memory is charged at each check, at least: what
-/// it may allocate before the next check is charged before it is made.
-pub(super) const AHEAD: usize = 64 << 10;
-
 impl<'a> Engine<'a> {
     pub fn new(p: &'a Program, config: &Config) -> Self {
         Self {
@@ -650,7 +646,7 @@ impl<'a> Engine<'a> {
                 Limit::Memory.reached(format_args!("{} MiB", most >> 20)),
             ));
         }
-        if !self.reserve(used.saturating_add(AHEAD.max(used / 8))) {
+        if !self.reserve(used) {
             return Err(Stop::GaveUp(crate::memory::EXHAUSTED.to_owned()));
         }
         Ok(())

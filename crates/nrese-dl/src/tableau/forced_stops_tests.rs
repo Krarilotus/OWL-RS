@@ -3,10 +3,8 @@
 //! what it charged is all released when it returns; and its charge never passes the
 //! envelope. Each stage is forced by an envelope sized from the stages' own charges.
 
-use std::sync::Arc;
-
-use nrese_exec::{Budget, Envelope, Reservation};
-use nrese_owl::{Axiom, ClassExpr, ExprId, ObjProp, Ontology, Options, Poll, normalise_within};
+use nrese_exec::Envelope;
+use nrese_owl::{Axiom, ClassExpr, ExprId, ObjProp, Ontology, Options, normalise_with};
 
 use super::program::Program;
 use super::{Answer, Config, consistency};
@@ -37,18 +35,13 @@ fn config(memory: &Envelope) -> Config {
     }
 }
 
-/// What each stage charges: the clauses at rest and at their peak, the program's bound
-/// and what it holds once built.
+/// What each stage charges once it exists: the clauses and the program.
 struct Stages {
     clauses: usize,
-    clauses_peak: usize,
-    bound: usize,
     program: usize,
 }
 
 fn stages(o: &Ontology, config: &Config) -> Stages {
-    let budget = Arc::new(Budget::new(usize::MAX >> 2));
-    let mut meter = Reservation::new(Arc::clone(&budget));
     let options = Options {
         expand_at_most_up_to: config.expand_at_most_up_to,
         lazy_definitions: false,
@@ -56,15 +49,11 @@ fn stages(o: &Ontology, config: &Config) -> Stages {
         exact_provenance: false,
         max_clause_variables: super::MAX_CLAUSE_VARIABLES,
     };
-    let normalised =
-        normalise_within(o, options, &mut Poll::unstopped(), &mut meter).expect("nothing stops it");
+    let normalised = normalise_with(o, options);
     let mut program = Program::compile(o, &normalised);
     program.ensure_tables();
     Stages {
-        // At rest, the run holds what the clauses hold (`memory::normalised_charged`).
         clauses: crate::memory::normalised_bytes(&normalised),
-        clauses_peak: budget.peak(),
-        bound: Program::bound(o, &normalised),
         program: program.bytes(),
     }
 }
@@ -93,30 +82,17 @@ fn a_run_stopped_at_any_stage_gives_up_and_releases_its_charge() {
     let o = ontology();
     let unbounded = Envelope::exact(Some(usize::MAX >> 2), None);
     let s = stages(&o, &config(&unbounded));
-    let (answer, peak, after) = run(&o, usize::MAX >> 2, |_| ());
+    let (answer, _, after) = run(&o, usize::MAX >> 2, |_| ());
     assert_eq!(answer, Answer::Consistent, "the run decides with room");
     assert_eq!(after, 0, "charge left after a decided run");
-    println!(
-        "peak clauses {} (at rest {}), program bound {} (holds {}), run peak {peak}",
-        s.clauses_peak, s.clauses, s.bound, s.program
-    );
-    assert!(s.program <= s.bound, "the program past its bound");
-    assert!(
-        s.clauses_peak < s.clauses + s.bound,
-        "no room to stop at compilation"
-    );
-    assert!(
-        s.bound - s.program < super::engine::AHEAD,
-        "no room to stop the engine's growth"
-    );
 
     // Normalisation: the clauses don't fit.
     let limit = s.clauses / 2;
     let (answer, peak, after) = run(&o, limit, |_| ());
     assert_stopped("normalisation", &answer, limit, peak, after);
 
-    // Compilation: the clauses fit, the program's bound doesn't.
-    let limit = (s.clauses_peak.max(s.clauses) + s.clauses + s.bound) / 2;
+    // Compilation: the clauses fit, the program doesn't.
+    let limit = s.clauses + s.program / 2;
     let (answer, peak, after) = run(&o, limit, |_| ());
     assert_stopped("compilation", &answer, limit, peak, after);
     assert!(
@@ -124,12 +100,12 @@ fn a_run_stopped_at_any_stage_gives_up_and_releases_its_charge() {
         "compilation: stopped before the clauses were made"
     );
 
-    // Growth: the program fits, the engine's first chunk ahead doesn't.
-    let limit = s.clauses + s.bound;
+    // Growth: the program fits, the engine's first memory check doesn't.
+    let limit = s.clauses + s.program;
     let (answer, peak, after) = run(&o, limit, |_| ());
     assert_stopped("growth", &answer, limit, peak, after);
     assert!(
-        peak >= s.clauses + s.bound,
+        peak >= s.clauses + s.program,
         "growth: stopped before the program was made"
     );
 
@@ -137,8 +113,5 @@ fn a_run_stopped_at_any_stage_gives_up_and_releases_its_charge() {
     let limit = usize::MAX >> 2;
     let (answer, peak, after) = run(&o, limit, |c| c.max_nodes = Some(60));
     assert_stopped("solving", &answer, limit, peak, after);
-    assert!(
-        peak >= s.clauses + s.program + super::engine::AHEAD,
-        "solving: {peak}"
-    );
+    assert!(peak > s.clauses + s.program, "solving: {peak}");
 }

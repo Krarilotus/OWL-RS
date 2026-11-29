@@ -368,12 +368,10 @@ pub fn prepared_charged<'o>(
     use nrese_owl::{Axiom, ClassExpr, ExprId, ObjProp};
     let non_simple = program::non_simple(ontology);
     let affected = |a: &Axiom| matches!(a, Axiom::NegativeObjectPropertyAssertion(p, _, _) if non_simple.contains(p));
-    let rewritten = ontology.axioms.iter().filter(|a| affected(a)).count();
-    if rewritten == 0 {
+    if !ontology.axioms.iter().any(affected) {
         return Ok(std::borrow::Cow::Borrowed(ontology));
     }
-    // Three class expressions interned per rewritten assertion.
-    meter.charge(crate::memory::copy_bytes(ontology, 3 * rewritten))?;
+    meter.charge(crate::memory::ontology_bytes(ontology))?;
     let mut o = ontology.clone();
     for i in 0..o.axioms.len() {
         if let Axiom::NegativeObjectPropertyAssertion(p, a, b) = o.axioms[i] {
@@ -474,30 +472,19 @@ fn run(
             features: Features::default(),
         };
     }
-    // The program is the run's compilation scratch, held from the request's envelope: a
-    // bound charged before it is compiled, then what it holds.
-    let scratch = crate::memory::Scratch::new(config.memory.as_ref());
-    let bound = Program::bound(ontology, normalised);
+    // The program is the run's compilation scratch, held from the request's envelope with
+    // what it holds, from its compile until it is freed.
     let mut test_concept = None;
-    let Ok(mut program) = Held::charged(scratch, bound, || {
+    let scratch = crate::memory::Scratch::new(config.memory.as_ref());
+    let Ok(program) = Held::build(scratch, |scratch| {
         let mut program = Program::compile(ontology, normalised);
         test_concept = test.map(|c| program.concept(ConceptName::Clause(c)));
         program.ensure_tables();
-        program
+        scratch.charge(|| program.bytes()).map(|()| program)
     }) else {
         return Outcome::stopped(crate::memory::EXHAUSTED);
     };
     let test = test_concept;
-    let held = program.bytes();
-    match held.checked_sub(bound) {
-        // Past its bound (an estimate missed): the rest charged now.
-        Some(more) if more > 0 => {
-            if program.grow(more, |_| ()).is_err() {
-                return Outcome::stopped(crate::memory::EXHAUSTED);
-            }
-        }
-        _ => program.release(bound - held.min(bound)),
-    }
     let compiled = started.elapsed();
     let features = features(&program);
     let mut engine = Engine::new(&program, config);

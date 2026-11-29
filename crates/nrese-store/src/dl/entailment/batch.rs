@@ -233,10 +233,10 @@ impl Batch {
     }
 }
 
-/// Compiles `ontology` for probes over `classes` and `individuals`, each stage's output
-/// charged to `scratch` before it is made, the copy and the clauses as they grow; the
-/// program stays charged (`None`: no room, and what was charged for the stages is
-/// returned).
+/// Compiles `ontology` for probes over `classes` and `individuals`: the copy charged to
+/// `scratch` before it is made, the clauses and the program once they exist. The program
+/// stays charged (`None`: no room, and what was charged for the stages is returned once
+/// they are freed).
 pub(crate) fn compile(
     ontology: &Ontology,
     classes: &[u64],
@@ -261,11 +261,12 @@ pub(crate) fn compile(
         )
         .ok()?;
         let stages = scratch.bytes() - before;
-        let program = Prepared::charged(&prepared, &normalised, classes, individuals, scratch);
+        let program = Prepared::new(&prepared, &normalised, classes, individuals);
+        scratch.charge(|| program.bytes()).ok()?;
         // The copy and the clauses go; the program stays for the probes.
         drop((normalised, prepared));
         scratch.release(stages);
-        program.ok()
+        Some(program)
     })();
     if program.is_none() {
         scratch.release(scratch.bytes().saturating_sub(before));

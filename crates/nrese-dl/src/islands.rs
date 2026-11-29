@@ -49,7 +49,7 @@ use std::collections::{HashMap, HashSet};
 use nrese_owl::{Axiom, BodyAtom, ClassExpr, ExprId, HeadAtom, ObjProp, Ontology, Term, Var};
 use nrese_xsd::owl::{Datatype, Value};
 
-use nrese_exec::{Held, Meter};
+use nrese_exec::Held;
 
 use crate::memory::{EXHAUSTED, Scratch};
 use crate::tableau;
@@ -94,9 +94,9 @@ fn batch_for(config: &tableau::Config) -> usize {
 }
 
 /// [`split`] with batches of about `batch` assertions; `touched`: only the islands with
-/// one of these individuals. What it copies and builds is charged to `config`'s envelope
-/// before it is made, and the split stops with its run: the whole ABox, [`EXHAUSTED`] or
-/// the stop then its reason.
+/// one of these individuals. The batches are charged to `config`'s envelope as they grow,
+/// and the split stops with its run: the whole ABox, [`EXHAUSTED`] or the stop then its
+/// reason.
 fn split_into(
     ontology: &Ontology,
     batch: usize,
@@ -105,12 +105,8 @@ fn split_into(
 ) -> Split {
     // What the tableau decides: a negative assertion over a non-simple property is a
     // universal there (`tableau::prepared`), which reads the edges the property's chains
-    // compose, so the analysis must see it too. Its copy is scratch until the split is
-    // made; the scratch is declared first, so it is released after the copy is freed.
-    let mut scratch = Scratch::new(config.memory.as_ref());
-    let Ok(prepared) = tableau::prepared_charged(ontology, &mut scratch) else {
-        return Split::Whole(EXHAUSTED.into());
-    };
+    // compose, so the analysis must see it too.
+    let prepared = tableau::prepared(ontology);
     let ontology = prepared.as_ref();
     let (roles, keys) = match unsplittable(ontology, config) {
         Ok(analysis) => analysis,
@@ -284,19 +280,17 @@ fn unsplittable(
     ontology: &Ontology,
     config: &tableau::Config,
 ) -> Result<(HashSet<Term>, KeyData), String> {
-    // The analysed TBox and its clauses are scratch until the analysis ends, charged before
-    // they are made and as they grow, polled by the run's stop.
-    let mut scratch = Scratch::new(config.memory.as_ref());
-    let analysed = analysed(ontology, &mut scratch).map_err(|_| EXHAUSTED.to_owned())?;
+    // The analysed TBox's normalisation, polled by the run's stop.
     let stop = || config.stopped().is_some();
-    let stopped = |stop: nrese_exec::Stop| match stop {
-        nrese_exec::Stop::Memory(_) => EXHAUSTED.to_owned(),
-        _ => config.stopped().unwrap_or(EXHAUSTED).to_owned(),
-    };
+    let stopped = |_| config.stopped().unwrap_or(EXHAUSTED).to_owned();
     let mut poll = nrese_owl::Poll::new(&stop).map_err(stopped)?;
-    let normalised =
-        crate::memory::normalised_charged(&analysed, Default::default(), &mut poll, &mut scratch)
-            .map_err(stopped)?;
+    let normalised = nrese_owl::normalise_within(
+        &analysed(ontology),
+        Default::default(),
+        &mut poll,
+        &mut nrese_exec::Unmetered,
+    )
+    .map_err(stopped)?;
     let top = ontology.builtin.top_object;
     let mut out: HashSet<Term> = HashSet::new();
     // `sub → sup`: a role inclusion (an atom over the same pair in the head).
@@ -428,14 +422,8 @@ fn unsplittable(
 }
 
 /// The TBox of `ontology` with each complex class an assertion uses, once: what the
-/// clauses that may read role assertions come from. Charged to `meter` before it is made:
-/// the whole copy its parts come from (its axioms dropped at once), and the kept axioms
-/// with room for their lists to double.
-fn analysed(
-    ontology: &Ontology,
-    meter: &mut dyn Meter,
-) -> Result<Ontology, nrese_exec::BudgetExceeded> {
-    meter.charge(3 * crate::memory::ontology_bytes(ontology))?;
+/// clauses that may read role assertions come from.
+fn analysed(ontology: &Ontology) -> Ontology {
     let mut seen: HashSet<ExprId> = HashSet::new();
     let mut out = Ontology {
         axioms: Vec::new(),
@@ -454,7 +442,7 @@ fn analysed(
             out.sources.push(sources.clone());
         }
     }
-    Ok(out)
+    out
 }
 
 fn term_of(role: ObjProp) -> Term {
@@ -648,18 +636,6 @@ impl Parts {
         for &r in &roots {
             sizes[island_of[&r]] += 1;
         }
-        // What the split builds on its way to the batches, charged before it is made and
-        // released after it is freed: the copy `base` comes from with its stubs (two per
-        // split edge), the TBox's and each island's copies of the axioms, and each batch's
-        // list of them, with room for every list to double.
-        let mut scratch = Scratch::new(config.memory.as_ref());
-        let lists = crate::memory::ontology_bytes(ontology);
-        let building = crate::memory::copy_bytes(ontology, 2 * ontology.axioms.len() + 1)
-            + 4 * lists
-            + count * size_of::<Vec<Axiom>>();
-        if scratch.charge(|| building).is_err() {
-            return Split::Whole(EXHAUSTED.into());
-        }
         // Each island's assertions, a split edge's stubs on each side.
         let mut base = Ontology {
             axioms: Vec::new(),
@@ -709,8 +685,9 @@ impl Parts {
             .collect();
         order.sort_by_key(|&i| std::cmp::Reverse(per[i].len()));
         let mut current: Vec<Axiom> = Vec::new();
-        // A batch: `base`'s copy charged before it is made, and every growth of its lists and
-        // of the batches charged first, to the batches' own scratch.
+        // A batch: `base`'s copy (the ontology's expressions and data, one allocation the size
+        // of the ontology) charged before it is made, and every growth of its axioms and of the
+        // batches charged first, to the batches' own scratch.
         let flush = |current: &mut Vec<Axiom>,
                      batches: &mut Vec<Ontology>,
                      meter: &mut Scratch|
@@ -718,14 +695,13 @@ impl Parts {
             if current.is_empty() {
                 return Ok(());
             }
-            meter.charge(|| crate::memory::copy_bytes(&base, 0))?;
+            meter.charge(|| crate::memory::ontology_bytes(&base))?;
             let mut o = base.clone();
             let mut all: Vec<(Axiom, Vec<nrese_owl::Source>)> = tbox.clone();
             all.extend(current.drain(..).map(|a| (a, Vec::new())));
             all.sort_by(|a, b| a.0.cmp(&b.0));
             all.dedup_by(|a, b| a.0 == b.0);
             for (a, s) in all {
-                Meter::charge(meter, crate::memory::axiom_bytes(&a, &s))?;
                 nrese_exec::held::push(meter, &mut o.axioms, a)?;
                 nrese_exec::held::push(meter, &mut o.sources, s)?;
             }

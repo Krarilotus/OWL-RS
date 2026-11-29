@@ -11,10 +11,10 @@
 //! allocator.
 
 use nrese_exec::{BudgetExceeded, Envelope, Reservation};
+use nrese_owl::Normalised;
+pub use nrese_owl::bytes::ontology_bytes;
 pub(crate) use nrese_owl::bytes::table;
-use nrese_owl::bytes::{axiom_lists, interner, vec};
-pub use nrese_owl::bytes::{copy_bytes, ontology_bytes};
-use nrese_owl::{Axiom, Normalised};
+use nrese_owl::bytes::{interner, vec};
 
 /// Why a DL task stopped when the request's envelope had no room for it: as
 /// [`crate::limits::Limit::Envelope`] reports it.
@@ -84,41 +84,19 @@ pub fn taxonomy_bytes(taxonomy: &crate::classify::Taxonomy) -> usize {
         + taxonomy.incomplete.iter().map(text).sum::<usize>()
 }
 
-/// What a copy of `axiom` and its `sources` hold besides themselves.
-pub fn axiom_bytes(axiom: &Axiom, sources: &[nrese_owl::Source]) -> usize {
-    axiom_lists(axiom)
-        + sources
-            .iter()
-            .map(|s| vec(&s.triples, s.triples.capacity()))
-            .sum::<usize>()
-}
-
-/// [`nrese_owl::normalise_within`] charged to `scratch` as it grows, then trued to what its
-/// output holds ([`normalised_bytes`]): the normaliser's own tables go with it. Stopped or
-/// refused, nothing of it stays charged.
+/// [`nrese_owl::normalise_within`] polled by `poll`, its rewrites' copies charged to
+/// `scratch`, then what its output holds ([`normalised_bytes`]) charged there too: refused,
+/// the clauses are freed and the request's envelope answers.
 pub fn normalised_charged(
     ontology: &nrese_owl::Ontology,
     options: nrese_owl::Options,
     poll: &mut nrese_owl::Poll<'_>,
     scratch: &mut Scratch,
 ) -> Result<Normalised, nrese_exec::Stop> {
-    let before = scratch.bytes();
-    let normalised = match nrese_owl::normalise_within(ontology, options, poll, scratch) {
-        Ok(normalised) => normalised,
-        Err(stop) => {
-            scratch.release(scratch.bytes().saturating_sub(before));
-            return Err(stop);
-        }
-    };
-    let charged = scratch.bytes().saturating_sub(before);
-    let held = normalised_bytes(&normalised);
-    match held.checked_sub(charged) {
-        Some(more) if more > 0 => scratch.charge(|| more).map_err(|refused| {
-            scratch.release(charged);
-            nrese_exec::Stop::Memory(refused)
-        })?,
-        _ => scratch.release(charged - held.min(charged)),
-    }
+    let normalised = nrese_owl::normalise_within(ontology, options, poll, scratch)?;
+    scratch
+        .charge(|| normalised_bytes(&normalised))
+        .map_err(nrese_exec::Stop::Memory)?;
     Ok(normalised)
 }
 

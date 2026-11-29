@@ -11,7 +11,7 @@ use std::mem::{size_of, take};
 
 use nrese_dl::limits::{Deadline, Limit};
 use nrese_dl::memory::Scratch;
-use nrese_exec::{Held, Meter, held};
+use nrese_exec::Held;
 use nrese_owl::{
     Axiom, Characteristic, ClassExpr, DataRange, Diagnostic, ExprId, ObjProp, Ontology, RangeId,
     Terms,
@@ -500,23 +500,16 @@ fn pairs<T: Copy>(v: &[T]) -> impl Iterator<Item = (T, T)> + '_ {
 }
 
 /// A copy of `premise` for tests to extend: compilation scratch, reserved from the
-/// request's envelope before it is made, and growing only through charged growth
-/// ([`Held::grow_with`]).
+/// request's envelope before it is made and held until it is freed ([`Held`]). What the
+/// tests add to it is watched, not charged.
 type PremiseCopy = Held<Ontology, CopyScratch>;
-
-/// The class expressions and ranges a premise copy's tests may intern beyond its own: a
-/// copy's lists are exactly full, so the first new one doubles them.
-const TEST_EXPRESSIONS: usize = 64;
-
-/// What a witness costs in a copy's set of anonymous individuals.
-const WITNESS: usize = 4 * size_of::<u64>();
 
 /// [`PremiseCopy`] of `premise`; `Unknown` where the envelope has no room.
 fn copy(premise: &Ontology, budget: &Budget) -> Result<PremiseCopy, Entailed> {
     let scratch = Scratch::new(budget.memory.as_ref());
     #[cfg(test)]
     let scratch = CopyScratch::copy(scratch);
-    let bytes = nrese_dl::memory::copy_bytes(premise, TEST_EXPRESSIONS);
+    let bytes = nrese_dl::memory::ontology_bytes(premise);
     let copied = Held::charged(scratch, bytes, || premise.clone()).map_err(|_| exhausted())?;
     #[cfg(test)]
     scratch_lifetime_tests::watch_copy(&copied);
@@ -528,20 +521,14 @@ fn exhausted() -> Entailed {
     Entailed::Unknown(nrese_dl::memory::EXHAUSTED.to_owned())
 }
 
-/// `test` in place of the copy's axioms past `base`, its growth charged first.
-fn put_test(
-    o: &mut Ontology,
-    meter: &mut CopyScratch,
-    base: usize,
-    test: Vec<Axiom>,
-) -> Result<(), Entailed> {
+/// `test` in place of the copy's axioms past `base`.
+fn put_test(o: &mut Ontology, base: usize, test: Vec<Axiom>) {
     o.axioms.truncate(base);
     o.sources.truncate(base);
     for a in test {
-        held::push(meter, &mut o.axioms, a).map_err(|_| exhausted())?;
-        held::push(meter, &mut o.sources, Vec::new()).map_err(|_| exhausted())?;
+        o.axioms.push(a);
+        o.sources.push(Vec::new());
     }
-    Ok(())
 }
 
 /// Whether `premise` (consistent) entails `axiom`, an axiom over `premise`'s interners.
@@ -568,18 +555,15 @@ pub(crate) fn entails_within(
         Ok(copy) => copy,
         Err(unknown) => return unknown,
     };
-    // The tests' expressions are within what the copy was charged for
-    // ([`TEST_EXPRESSIONS`]); its witnesses and test axioms are charged as they are added.
-    let tests = copied.grow_with(|o, meter| {
+    let tests = copied.grow_with(|o, _| {
         let tests = negations(o, axiom, fresh).map_err(Entailed::Unknown)?;
         // ¬α over fresh individuals says that *some* individuals are so: they are unnamed
         // (Direct Semantics §2.3.7). Only a key tells unnamed from named ones (§2.3.5), so
         // where the premise has none they stay as they are, on the routes they had.
         if o.axioms.iter().any(|a| matches!(a, Axiom::HasKey(..))) {
             let witnesses = tests.iter().flatten().flat_map(individuals);
-            let witnesses: Vec<u64> = witnesses.filter(|t| fresh.contains(t)).collect();
-            Meter::charge(meter, witnesses.len() * WITNESS).map_err(|_| exhausted())?;
-            o.anonymous.extend(witnesses);
+            o.anonymous
+                .extend(witnesses.filter(|t| fresh.contains(t)).collect::<Vec<_>>());
         }
         Ok::<_, Entailed>(tests)
     });
@@ -590,9 +574,7 @@ pub(crate) fn entails_within(
     let base = copied.axioms.len();
     let mut answer = Entailed::Yes;
     for test in tests {
-        if let Err(unknown) = copied.grow_with(|o, meter| put_test(o, meter, base, test)) {
-            return answer.and(unknown);
-        }
+        copied.grow_with(|o, _| put_test(o, base, test));
         let found = match consistency::check(&copied, &budget.remaining(deadline)).verdict {
             Verdict::Inconsistent => Entailed::Yes,
             Verdict::Consistent => Entailed::No,
@@ -624,13 +606,10 @@ pub(crate) fn nonempty_within(
         Err(unknown) => return unknown,
     };
     let base = copied.axioms.len();
-    let added = copied.grow_with(|o, meter| {
+    copied.grow_with(|o, _| {
         let nothing = intern(o, ClassExpr::Nothing);
-        put_test(o, meter, base, vec![Axiom::SubClassOf(class, nothing)])
+        put_test(o, base, vec![Axiom::SubClassOf(class, nothing)]);
     });
-    if let Err(unknown) = added {
-        return unknown;
-    }
     match consistency::check(&copied, &budget.remaining(deadline)).verdict {
         Verdict::Inconsistent => Entailed::Yes,
         Verdict::Consistent => Entailed::No,

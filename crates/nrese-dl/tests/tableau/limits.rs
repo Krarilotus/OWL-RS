@@ -191,26 +191,6 @@ const NOT_BUDGETS: &[(&str, &str, &str)] = &[
     ("tableau/graph.rs", "pub const", "a node's flag bits"),
     ("tableau/search.rs", "WINDOW", "the restart window"),
     (
-        "tableau/engine.rs",
-        "AHEAD",
-        "how far ahead of its use a run's gauge charges, a charge's step",
-    ),
-    (
-        "tableau/program.rs",
-        "ELEMENT",
-        "what a program's bound takes one element to cost, a size",
-    ),
-    (
-        "dl/entailment.rs",
-        "TEST_EXPRESSIONS",
-        "the room a premise copy keeps for its tests' expressions, a size",
-    ),
-    (
-        "dl/entailment.rs",
-        "WITNESS",
-        "what a witness costs in a premise copy, a size",
-    ),
-    (
         "dl/bounds.rs",
         "REIFIED_CANDIDATES",
         "nodes a commit's reification check walks per changed triple, past which it reads",
