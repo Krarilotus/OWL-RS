@@ -699,8 +699,11 @@ fn hazards_with_rules(
         }
     }
     let mut components: HashMap<Term, Component> = HashMap::new();
-    let mut properties: HashSet<Term> = links.iter().flat_map(|&(a, b)| [a, b]).collect();
+    let mut properties: Vec<Term> = links.iter().flat_map(|&(a, b)| [a, b]).collect();
     properties.extend(types.iter().map(|t| t.role.named()));
+    // Like the profile seeds, component members follow numeric term order.
+    // The lowest member with each kind of reason supplies that reason for the component.
+    nrese_exec::sort::sort_dedup_ids(&mut properties);
     for &p in &properties {
         let root = find(&mut parent, p);
         let component = components.entry(root).or_default();
@@ -1558,6 +1561,57 @@ mod tests {
                 })
                 .collect(),
         )
+    }
+
+    #[test]
+    fn component_hazards_choose_the_lowest_term() {
+        let (p, q, r, s) = (
+            ObjProp::Named(10),
+            ObjProp::Named(11),
+            ObjProp::Named(12),
+            ObjProp::Named(13),
+        );
+        let mut members = vec![q, r, s, p];
+        let mut ontology = Ontology::default();
+        let types = [Type {
+            role: p,
+            data: false,
+            concepts: Default::default(),
+            children: Vec::new(),
+        }];
+        let unread = Default::default();
+        let read = Read {
+            unread: &unread,
+            partial: &[],
+            rl: false,
+        };
+        let reason = Hazard::Functional(p.named());
+        let affected = HashMap::from([p, q, r, s].map(|role| (role.named(), reason)));
+        for _ in 0..members.len() {
+            members.rotate_left(1);
+            ontology.axioms = vec![
+                Axiom::ObjectCharacteristic(Characteristic::Functional, q),
+                Axiom::EquivalentObjectProperties(members.clone()),
+                Axiom::ObjectCharacteristic(Characteristic::Functional, p),
+            ];
+            for reverse in [false, true] {
+                if reverse {
+                    ontology.axioms.reverse();
+                }
+                for _ in 0..8 {
+                    let result = hazards(&ontology, &types, &read, &|_| unreachable!());
+                    assert_eq!(
+                        result.global,
+                        Some(reason),
+                        "property component global reason"
+                    );
+                    assert_eq!(
+                        result.affected, affected,
+                        "property component affected terms"
+                    );
+                }
+            }
+        }
     }
 
     #[test]
