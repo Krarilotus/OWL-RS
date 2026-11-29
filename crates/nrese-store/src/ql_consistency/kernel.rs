@@ -849,11 +849,12 @@ impl ABox {
                             .into_iter()
                             .flatten()
                             .flat_map(|a| {
-                                c.upd.get(right).into_iter().flatten().filter_map(move |b| {
-                                    c.disd
-                                        .contains(&(a.clone(), b.clone()))
-                                        .then(|| disjoint_data(a, b))
-                                })
+                                c.upd
+                                    .get(right)
+                                    .into_iter()
+                                    .flatten()
+                                    .filter(move |b| c.disd.contains(&(a.clone(), (*b).clone())))
+                                    .map(move |b| disjoint_data(a, b))
                             })
                             .collect::<Vec<_>>()
                     });

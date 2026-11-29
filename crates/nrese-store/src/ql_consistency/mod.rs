@@ -106,7 +106,7 @@ pub(crate) struct ClashCertificate {
     pub keys: BTreeSet<ClashKey>,
     pub supports: KeySupports,
     state: maintenance::State,
-    at: Snapshot,
+    at: Arc<Snapshot>,
 }
 
 type CertificateEvidence = (BTreeSet<Statement>, BTreeSet<ValueRead>);
@@ -118,7 +118,7 @@ impl ClashCertificate {
             keys: supports.keys().cloned().collect(),
             supports,
             state,
-            at,
+            at: Arc::new(at),
         }
     }
 
@@ -147,7 +147,7 @@ impl Eq for ClashCertificate {}
 
 impl Heap for ClashCertificate {
     fn heap(&self) -> usize {
-        self.keys.heap() + self.supports.heap() + size_of::<Snapshot>()
+        self.keys.heap() + self.supports.heap() + size_of::<Snapshot>() + 2 * size_of::<usize>()
     }
 }
 
