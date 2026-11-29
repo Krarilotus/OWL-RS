@@ -746,3 +746,89 @@ fn a_file_saved_without_classes_is_read_and_used() {
     assert_eq!(sets.subjects(), 300);
     assert_eq!(statistics.scans(), 0, "read from the file, not built");
 }
+
+/// A record of no sets at a stored size, as a file from before the ineligible mark saved one,
+/// is built again.
+///
+/// - Spec: B4: once a view's last class goes, its first lookup rebuilds, though the size kept
+///   from before would fit; a record of no sets names the ineligible mark alone, so one at any
+///   other size was saved where the view was read expanded.
+/// - Input: a durable store of 300 subjects (600 quads), nothing kept; its file written, before
+///   any lookup, as a record of size 600 with no sets.
+/// - Expected: the lookup scans once and gets sets of 300 subjects.
+#[test]
+fn a_record_of_no_sets_at_a_size_is_built_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = Engine::open(dir.path(), config()).unwrap();
+    add(&engine, 0..300);
+    let statistics = statistics(&engine);
+    no_sets_admitted(&statistics, "before the lookup");
+    let snapshot = engine.snapshot();
+    let covered = snapshot.dictionary_len();
+    let fingerprint = snapshot
+        .shared_dictionary()
+        .and_then(|dictionary| dictionary.fingerprint(covered))
+        .expect("published");
+    let derived = dir.path().join("derived");
+    crate::term::derived::save(
+        &derived,
+        &Statistics::sets_name(MODEL),
+        covered,
+        fingerprint,
+        |w| {
+            w.u64(600)?;
+            w.u32(0)
+        },
+    )
+    .unwrap();
+    let sets = snapshot.characteristic_sets_in(MODEL).expect("built again");
+    assert_eq!(sets.subjects(), 300);
+    assert_eq!(statistics.scans(), 1);
+}
+
+/// A build decided before an ineligible mark neither installs nor saves its sets over it.
+///
+/// - Spec: B4, as above: an older snapshot's sets never replace the mark a newer one made.
+/// - Input: a durable store with sets saved at 600 quads; 300 more subjects committed and a
+///   published read (1,200 quads, a drift) starts the rebuild, held at its first scan; `s0
+///   owl:sameAs s{i}` for 49 identities, equality installed and a lookup (the mark); the
+///   rebuild released and finished.
+/// - Expected: the mark is kept, and the file holds it.
+#[test]
+fn a_build_from_before_the_mark_leaves_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = Engine::open(dir.path(), config()).unwrap();
+    add(&engine, 0..300);
+    engine.prepare_statistics();
+    add(&engine, 300..600);
+    let statistics = statistics(&engine);
+    let (entered, release) = hold_next_build(&statistics);
+    assert!(
+        engine.snapshot().characteristic_sets_in(MODEL).is_some(),
+        "the old ones meanwhile"
+    );
+    entered
+        .recv_timeout(Duration::from_secs(30))
+        .expect("the rebuild began");
+    equate(&engine, 1..50, false);
+    let same_as = engine.snapshot().lookup(
+        NamedNode::new_unchecked("http://www.w3.org/2002/07/owl#sameAs")
+            .as_ref()
+            .into(),
+    );
+    engine.transaction().install(same_as, None);
+    assert!(engine.snapshot().characteristic_sets_in(MODEL).is_none());
+    assert_eq!(kept_at(&statistics), Some(INELIGIBLE), "the mark");
+    drop(release);
+    until(&statistics, "the held rebuild", |s| s.building.is_idle());
+    assert_eq!(kept_at(&statistics), Some(INELIGIBLE), "the mark stays");
+    let snapshot = engine.snapshot();
+    let dictionary = snapshot.shared_dictionary().expect("published");
+    let (_, saved) = crate::term::derived::load(
+        &dir.path().join("derived"),
+        &Statistics::sets_name(MODEL),
+        |n| dictionary.fingerprint(n),
+    )
+    .expect("the saved file");
+    assert_eq!(saved.reader().u64(), Some(INELIGIBLE), "and its file");
+}

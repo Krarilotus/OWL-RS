@@ -7,8 +7,11 @@
 
 use nrese_rdf::{GraphName, Literal, NamedNode, Quad, Term};
 
+use crate::engine::InferredSubset;
 use crate::quad::{GraphSelector, QuadPattern};
-use crate::{EncodedTriple, Engine, EngineConfig, ReadModel, Snapshot, TermId, Transaction};
+use crate::{
+    EncodedQuad, EncodedTriple, Engine, EngineConfig, ReadModel, Snapshot, TermId, Transaction,
+};
 
 const SAME_AS: &str = "http://www.w3.org/2002/07/owl#sameAs";
 
@@ -54,10 +57,6 @@ fn holds(snapshot: &Snapshot, model: ReadModel, pattern: &QuadPattern, what: &st
     assert!(
         bound >= shown,
         "{what}: {model:?} {pattern:?}: bound {bound} under the {shown} rows shown"
-    );
-    assert!(
-        bound > 0 || shown == 0,
-        "{what}: {model:?} {pattern:?}: a bound of 0 over shown rows"
     );
     let counted = snapshot.counted();
     for limit in [0, 1, 2, 7] {
@@ -180,6 +179,41 @@ fn the_bound_covers_every_read_of_the_hidden_copies() {
     }
 }
 
+/// Past the cap on the stored scan's work, the bound of an alias's read still counts the rows
+/// of the named graphs, read with the alias itself.
+///
+/// - Spec: B1, the bound is at least what the read shows, its stored matches bounded by their
+///   runs' range lengths past the cap.
+/// - Input: a class `a, b` represented by `a`; 100 `a p o{i}` in the default graph (more than
+///   the cap's work); 300 `b p n{j}` in a named graph.
+/// - Expected: the bound of `b p ?o` in any graph covers its 400 rows, more than the default
+///   graph's range weighed by the class (100 × 2).
+#[test]
+fn past_the_cap_an_alias_named_rows_are_bounded() {
+    let [a, b, p, g] = ["a", "b", "p", "g"].map(node);
+    let engine = store(|tx| {
+        insert(tx, &a, &same_as(), b.clone(), GraphName::DefaultGraph);
+        for i in 0..100 {
+            insert(tx, &a, &p, node(&format!("o{i}")), GraphName::DefaultGraph);
+        }
+        for j in 0..300 {
+            insert(tx, &b, &p, node(&format!("n{j}")), g.clone().into());
+        }
+    });
+    let snapshot = engine.snapshot();
+    let pattern = QuadPattern {
+        subject: Some(id(&snapshot, b.clone())),
+        predicate: Some(id(&snapshot, p.clone())),
+        object: None,
+        graph: GraphSelector::Any,
+    };
+    let shown = snapshot
+        .quads_for_pattern_in(ReadModel::Materialised, &pattern)
+        .count();
+    assert_eq!(shown, 400, "the fixture: 100 copies and 300 named rows");
+    holds(&snapshot, ReadModel::Materialised, &pattern, "past the cap");
+}
+
 /// A xorshift generator, one seed per store.
 struct Random(u64);
 
@@ -267,10 +301,26 @@ fn the_bound_holds_of_random_stores_over_representatives() {
         let committed = engine.snapshot();
         let mut tx = engine.transaction();
         write(&mut tx, &pending);
+        // A restriction hiding one stored inferred statement, where one is held.
+        let hidden: Vec<EncodedQuad> = facts
+            .iter()
+            .filter(|fact| fact.3 == 3)
+            .map(|(s, p, o, _)| {
+                let [s, p, o] = [s.clone().into(), p.clone().into(), o.clone()];
+                let [s, p, o] = [s, p, o].map(|t: Term| id(&committed, t));
+                EncodedQuad::new(s, p, o, TermId::DEFAULT_GRAPH)
+            })
+            .filter(|quad| committed.version.inferred.contains(quad))
+            .take(1)
+            .collect();
         let snapshots = [
             ("committed", committed.clone()),
             ("pending", tx.pending_snapshot()),
             ("canonical", committed.with_canonical_equality()),
+            (
+                "restricted",
+                committed.with_inferred_subset(InferredSubset::Without(hidden)),
+            ),
         ];
         let terms: Vec<TermId> = objects
             .iter()

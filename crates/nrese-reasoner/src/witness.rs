@@ -38,6 +38,8 @@ pub(crate) enum Site {
     OldWitnessInstance,
     /// Full materialisations started, including runs that keep only a consistency report.
     FullMaterialisation,
+    /// Identities of a class looked through for a blank one (`has_inverse_expression`).
+    ClassIdentity,
     /// Length of the counter array.
     Count,
 }
