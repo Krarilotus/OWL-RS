@@ -9,7 +9,7 @@ license.workspace = true
 
 [dependencies]
 foldhash = { workspace = true }
-# The task's stop, polled by work units, and its memory charged at growth.
+# The task's stop, polled by work units.
 nrese-exec = { path = "../nrese-exec" }
 
 [features]
