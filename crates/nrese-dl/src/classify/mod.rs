@@ -292,21 +292,7 @@ pub fn classify(ontology: &Ontology, options: &Options) -> Taxonomy {
     // With parts left out (an axiom the normaliser or the reader dropped), the context
     // core's taxonomy says nothing of the whole: the driver reports it, after a Horn
     // inconsistency, which stands.
-    let config = deadline.config(&options.tableau);
-    let stopped = || config.stopped().is_some();
-    let left_out = Poll::new(&stopped)
-        .and_then(|mut poll| tableau::left_out_within(&ontology, &normalised, &mut poll));
-    let left_out = match left_out {
-        Ok(left_out) => left_out,
-        Err(failure) => {
-            return Taxonomy::refused(
-                config
-                    .stopped()
-                    .map_or_else(|| failure.to_string(), str::to_owned),
-            );
-        }
-    };
-    if options.context_core && left_out.is_empty() {
+    if options.context_core && tableau::left_out(&ontology, &normalised).is_empty() {
         let core = options.core(deadline.budget(options, None));
         let t = Instant::now();
         if let Ok(saturated) = crate::context::saturate_normalised(
