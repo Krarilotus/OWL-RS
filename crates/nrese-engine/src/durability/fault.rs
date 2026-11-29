@@ -8,7 +8,22 @@ use std::thread::LocalKey;
 pub(crate) type Reader = Box<dyn FnMut(&crate::Snapshot)>;
 type Tail = Box<dyn FnOnce() -> crate::EngineResult<()>>;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CheckpointCut {
+    Fenced,
+    PartialPrefix,
+    PrefixFlushed,
+    BeforePrefixMap,
+    BeforeAppend,
+    BeforeFileSync,
+    BeforeRename,
+    BeforeNote,
+}
+
+type CheckpointHook = Box<dyn FnMut(CheckpointCut) -> crate::EngineResult<()>>;
+
 thread_local! {
+    pub(crate) static CHECKPOINT_CUT: RefCell<Option<CheckpointHook>> = const { RefCell::new(None) };
     /// Runs after a commit publishes and releases the WAL and compaction slots.
     pub(crate) static COMMIT_TAIL: RefCell<Option<Tail>> = const { RefCell::new(None) };
     /// [`Wal::rotate`](super::wal::Wal::rotate) fails before it changes anything.
@@ -58,6 +73,13 @@ thread_local! {
     pub(crate) static RESOLUTIONS: Cell<usize> = const { Cell::new(0) };
     /// A name resolution through `durability::place` fails before it reads anything.
     pub(crate) static FAIL_RESOLUTION: Cell<bool> = const { Cell::new(false) };
+}
+
+pub(crate) fn checkpoint_cut(cut: CheckpointCut) -> crate::EngineResult<()> {
+    CHECKPOINT_CUT.with_borrow_mut(|hook| match hook {
+        Some(hook) => hook(cut),
+        None => Ok(()),
+    })
 }
 
 /// Counts a name resolution, and fails it where [`FAIL_RESOLUTION`] is set.
