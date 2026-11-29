@@ -480,8 +480,14 @@ fn budget_writes(policy: crate::mutation::UndecidedPolicy) {
                 };
                 assert!(matches!(reject.kind, RejectKind::Undecided(_)));
                 assert!(
-                    reject.detail.contains("budgets.total_query_memory"),
-                    "{}",
+                    [
+                        "budgets.total_query_memory (NRESE_MAX_TOTAL_QUERY_MEMORY_BYTES)",
+                        "budgets.process_memory (NRESE_PROCESS_MEMORY_BYTES)",
+                        "reopen or rebuild",
+                    ]
+                    .into_iter()
+                    .all(|advice| reject.detail.contains(advice)),
+                    "the refusal must name both memory settings and the recovery step: {}",
                     reject.detail
                 );
                 assert_eq!(store.current_revision(), revision);

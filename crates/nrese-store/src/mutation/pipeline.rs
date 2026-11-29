@@ -467,8 +467,9 @@ impl MutationPipeline {
                             if ql.is_some_and(|ql| ql.stopped_for_memory()) =>
                         {
                             "consistency under OWL 2 QL is undecided (assessment-memory). Raise \
-                             budgets.total_query_memory (NRESE_MAX_TOTAL_QUERY_MEMORY_BYTES) and \
-                             reopen or rebuild to assess the store with the larger budget."
+                             budgets.total_query_memory (NRESE_MAX_TOTAL_QUERY_MEMORY_BYTES) or, \
+                             if the process limit is binding, budgets.process_memory \
+                             (NRESE_PROCESS_MEMORY_BYTES). Then reopen or rebuild to assess the store."
                                 .to_owned()
                         }
                         (Some(RejectKind::Undecided(_)), _, _) => {
