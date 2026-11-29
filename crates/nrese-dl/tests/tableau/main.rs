@@ -33,7 +33,7 @@ fn answer(o: &nrese_owl::Ontology) -> Answer {
             check_blocking: true,
             ..Config::default()
         };
-        answers.push(consistency(o, &config).answer);
+        answers.push(consistency(&o.as_stored().unwrap(), &config).answer);
     }
     assert!(
         answers.windows(2).all(|w| w[0] == w[1]),
@@ -56,7 +56,7 @@ fn shared_portfolio_matches_plain_search_without_cancelling_its_parent() {
             b.assert(bb, 100);
         }
         let expected = consistency(
-            &b.o,
+            &b.o.as_stored().unwrap(),
             &Config {
                 portfolio: false,
                 lazy_definitions: false,
@@ -72,7 +72,7 @@ fn shared_portfolio_matches_plain_search_without_cancelling_its_parent() {
                 cancel: Some(parent.clone()),
                 ..Config::default()
             };
-            let actual = workers.install(|| consistency(&b.o, &config));
+            let actual = workers.install(|| consistency(&b.o.as_stored().unwrap(), &config));
             assert_eq!(actual.answer, expected, "width {width}");
             assert!(!parent.is_cancelled());
         }
@@ -131,7 +131,8 @@ fn lazily_unfolded_definitions_keep_answers() {
 #[test]
 fn every_conjunct_of_a_wide_conjunction_follows() {
     let r = ObjProp::Named(300);
-    let decided = |o: &nrese_owl::Ontology| consistency(o, &Config::default()).answer;
+    let decided =
+        |o: &nrese_owl::Ontology| consistency(&o.as_stored().unwrap(), &Config::default()).answer;
     for width in [1, 2, 16, 17, 40] {
         for position in ["direct", "union", "nested", "filler", "assertion"] {
             for clash in std::iter::once(None).chain((0..width).map(Some)) {
@@ -254,7 +255,7 @@ fn backjumping_skips_unrelated_choices() {
             backjumping,
             ..Config::default()
         };
-        consistency(&b.o, &config)
+        consistency(&b.o.as_stored().unwrap(), &config)
     };
     let jumped = run(true);
     assert_eq!(jumped.answer, Answer::Inconsistent);
@@ -364,7 +365,7 @@ fn a_reopened_disjunction_passed_as_satisfied_is_reopened_when_its_satisfier_is_
                         portfolio: false,
                         ..Config::default()
                     };
-                    let out = consistency(&b.o, &config);
+                    let out = consistency(&b.o.as_stored().unwrap(), &config);
                     if dynamic {
                         retractions += out.telemetry.retractions;
                     }
@@ -498,7 +499,7 @@ fn at_most_restrictions_merge_successors() {
             let both = b.and(&[at_least, at_most]);
             b.assert(both, 100);
             assert_eq!(
-                consistency(&b.o, &config).answer,
+                consistency(&b.o.as_stored().unwrap(), &config).answer,
                 expected,
                 "{min} {max} {qualified:?} {expand}"
             );
@@ -593,13 +594,16 @@ fn class_satisfiability() {
     let n = normalise(&b.o);
     let config = Config::default();
     assert_eq!(
-        satisfiable(&b.o, &n, 4, &config).answer,
+        satisfiable(&b.o.as_stored().unwrap(), &n, 4, &config).answer,
         Answer::Inconsistent
     );
-    assert_eq!(satisfiable(&b.o, &n, 1, &config).answer, Answer::Consistent);
+    assert_eq!(
+        satisfiable(&b.o.as_stored().unwrap(), &n, 1, &config).answer,
+        Answer::Consistent
+    );
     // A class the clauses never mention.
     assert_eq!(
-        satisfiable(&b.o, &n, 99, &config).answer,
+        satisfiable(&b.o.as_stored().unwrap(), &n, 99, &config).answer,
         Answer::Consistent
     );
 }
@@ -692,7 +696,7 @@ fn data_cardinalities_count_values() {
         let at_least = b.e(ClassExpr::DataMin(n, 400, literal));
         b.assert(at_least, 100);
         assert_eq!(
-            consistency(&b.o, &Config::default()).answer,
+            consistency(&b.o.as_stored().unwrap(), &Config::default()).answer,
             expected,
             "{n}"
         );
@@ -775,7 +779,7 @@ fn budgets_give_up() {
         ..Config::default()
     };
     // The budget a run's give-up names; any other answer fails.
-    let gave_up = |config: &Config| match consistency(&b.o, config).answer {
+    let gave_up = |config: &Config| match consistency(&b.o.as_stored().unwrap(), config).answer {
         Answer::GaveUp(why) => Limit::named_in(&why),
         other => panic!("gave up, not {other:?}"),
     };
@@ -810,7 +814,7 @@ fn the_ni_rule_is_never_skipped_silently() {
             expand_at_most_up_to: expand,
             ..Config::default()
         };
-        let answer = consistency(&b.o, &config).answer;
+        let answer = consistency(&b.o.as_stored().unwrap(), &config).answer;
         eprintln!("caterpillar, expand {expand}: {answer:?}");
         assert_eq!(answer, Answer::Consistent);
     }
@@ -843,7 +847,7 @@ fn premature_blocking_without_the_ni_rule_is_caught() {
             expand_at_most_up_to: expand,
             ..Config::default()
         };
-        let answer = consistency(&b.o, &config).answer;
+        let answer = consistency(&b.o.as_stored().unwrap(), &config).answer;
         eprintln!("premature blocking, expand {expand}: {answer:?}");
         assert_eq!(answer, Answer::Inconsistent, "{expand}");
     }
@@ -1063,11 +1067,14 @@ fn a_branch_too_large_to_expand_is_abandoned_not_the_run() {
         max_memory: Some(256 << 20),
         ..Config::default()
     };
-    assert_eq!(consistency(&b.o, &config).answer, Answer::Consistent);
+    assert_eq!(
+        consistency(&b.o.as_stored().unwrap(), &config).answer,
+        Answer::Consistent
+    );
     // With a ≠ o the other branch clashes: the run gives up, it doesn't refute.
     b.different(100, 300);
     assert!(matches!(
-        consistency(&b.o, &config).answer,
+        consistency(&b.o.as_stored().unwrap(), &config).answer,
         Answer::GaveUp(_)
     ));
 }
@@ -1104,11 +1111,11 @@ fn disjoint_successors_are_no_merge_candidates() {
         max_branch_points: Some(10_000),
         ..Config::default()
     };
-    let out = consistency(&b.o, &config);
+    let out = consistency(&b.o.as_stored().unwrap(), &config);
     assert_eq!(out.answer, Answer::Inconsistent, "{}", out.telemetry);
     assert_eq!(out.telemetry.branch_points, 0, "{}", out.telemetry);
     let off = consistency(
-        &b.o,
+        &b.o.as_stored().unwrap(),
         &Config {
             merge_filter: false,
             ..config
@@ -1145,7 +1152,7 @@ fn an_edge_tries_only_the_plans_its_ends_key() {
         let next = b.class(20_000 + (i + 1) % axioms);
         b.assert(next, 40_000 + i);
     }
-    let out = consistency(&b.o, &Config::default());
+    let out = consistency(&b.o.as_stored().unwrap(), &Config::default());
     assert_eq!(out.answer, Answer::Consistent, "{}", out.telemetry);
     assert!(
         out.telemetry.plans_tried <= 2 * out.telemetry.facts,
@@ -1201,12 +1208,12 @@ fn class_sizes_refute_a_wrong_product() {
         max_branch_points: Some(20_000),
         ..Config::default()
     };
-    let out = consistency(&multiplication(2, 3, 7, true), &config);
+    let out = consistency(&multiplication(2, 3, 7, true).as_stored().unwrap(), &config);
     assert_eq!(out.answer, Answer::Inconsistent, "{}", out.telemetry);
     assert_eq!(out.telemetry.branch_points, 0, "{}", out.telemetry);
     // Without counting the search starts (one branch point is enough to see it).
     let off = consistency(
-        &multiplication(2, 3, 7, true),
+        &multiplication(2, 3, 7, true).as_stored().unwrap(),
         &Config {
             counting: false,
             max_branch_points: Some(1),
@@ -1214,14 +1221,14 @@ fn class_sizes_refute_a_wrong_product() {
         },
     );
     assert!(off.telemetry.branch_points > 0, "{}", off.telemetry);
-    let out = consistency(&multiplication(2, 3, 6, true), &config);
+    let out = consistency(&multiplication(2, 3, 6, true).as_stored().unwrap(), &config);
     assert_eq!(out.answer, Answer::Consistent, "{}", out.telemetry);
     // Nothing refuted: decided consistent, or given up on a small budget.
     let few = Config {
         max_branch_points: Some(2_000),
         ..config.clone()
     };
-    let out = consistency(&multiplication(2, 3, 7, false), &few);
+    let out = consistency(&multiplication(2, 3, 7, false).as_stored().unwrap(), &few);
     assert_ne!(out.answer, Answer::Inconsistent, "{}", out.telemetry);
 }
 
@@ -1249,7 +1256,7 @@ fn keyed_plans_run_on_a_self_loop() {
         b.sub(pad, all);
     }
     b.assert(x, 1000);
-    let out = consistency(&b.o, &Config::default());
+    let out = consistency(&b.o.as_stored().unwrap(), &Config::default());
     assert_eq!(out.answer, Answer::Inconsistent, "{}", out.telemetry);
 }
 
@@ -1277,7 +1284,7 @@ fn a_wide_clause_body_is_never_misread() {
                     b.assert(c, 100);
                 }
             }
-            let answer = consistency(&b.o, &Config::default()).answer;
+            let answer = consistency(&b.o.as_stored().unwrap(), &Config::default()).answer;
             match (n, left_out) {
                 (256, Some(i)) => assert_eq!(answer, Answer::Consistent, "{n}: C{i} left out"),
                 (256, None) => assert_eq!(answer, Answer::Inconsistent, "{n}: none left out"),
@@ -1306,7 +1313,7 @@ fn a_wide_clause_head_is_never_misread() {
         b.assert(a, 100);
         b.role_assertion(200, 100, 101);
         b.assert(bb, 101);
-        let answer = consistency(&b.o, &Config::default()).answer;
+        let answer = consistency(&b.o.as_stored().unwrap(), &Config::default()).answer;
         assert_eq!(answer, Answer::Consistent, "{k} individuals");
     }
 }
@@ -1365,7 +1372,7 @@ fn many_patterns_are_decided_where_each_range_has_few() {
     all.axioms.push(Axiom::ClassAssertion(some, 101));
     all.sources.push(Vec::new());
     assert!(matches!(
-        consistency(&all, &Config::default()).answer,
+        consistency(&all.as_stored().unwrap(), &Config::default()).answer,
         Answer::GaveUp(_) | Answer::Inconsistent
     ));
 }
@@ -1435,7 +1442,8 @@ fn a_disjoint_union_on_the_top_or_bottom_class_is_read_as_that_class() {
     ] {
         let document = format!("Prefix(:=<{}>) Ontology({axioms})", nrese_owl::scope::SCOPE);
         let (o, _) = nrese_dl::scope::read(&document).expect("OWL 2 DL, no diagnostic");
-        let answer = nrese_dl::islands::consistency(&o, &Config::default()).answer;
+        let answer =
+            nrese_dl::islands::consistency(&o.as_stored().unwrap(), &Config::default()).answer;
         eprintln!("DISJOINT UNION {axioms}: {answer:?}");
         if answer != Answer::Inconsistent {
             wrong.push(format!("{axioms}: {answer:?}"));

@@ -179,7 +179,7 @@ fn the_store_classifies_as_the_tableau_driver_on_random_ontologies() {
         let vocabulary = Vocabulary::new(&|iri| table.ids.get(&format!("<{iri}>")).copied());
         let triples = nrese_owl::write(&ontology, &vocabulary, &mut table);
         let reference = classify::classify(
-            &ontology,
+            &ontology.as_stored().unwrap(),
             &classify::Options {
                 context_core: false,
                 ..classify::Options::default()

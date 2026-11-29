@@ -33,7 +33,7 @@ pub mod realise;
 use std::time::{Duration, Instant};
 
 use nrese_exec::workers::Workers;
-use nrese_owl::{Normalised, Ontology, Poll, Term, normalise_within};
+use nrese_owl::{Normalised, Poll, Term, normalise_within};
 
 pub use crate::context::Classification;
 use crate::tableau::{self, Omissions};
@@ -245,7 +245,7 @@ impl Deadline {
 }
 
 fn prepare_program(
-    ontology: &Ontology,
+    ontology: &nrese_owl::Stored<'_>,
     normalised: &Normalised,
     classes: &[Term],
     individuals: &[Term],
@@ -277,8 +277,7 @@ pub(crate) fn trace(what: &str) {
 }
 
 /// Classifies `ontology`.
-pub fn classify(ontology: &Ontology, options: &Options) -> Taxonomy {
-    debug_assert!(matches!(ontology.assertions, nrese_owl::Assertions::Stored));
+pub fn classify(ontology: &nrese_owl::Stored<'_>, options: &Options) -> Taxonomy {
     let started = Instant::now();
     let deadline = Deadline::new(options.timeout);
     let classes = crate::context::signature(ontology);
@@ -333,10 +332,10 @@ pub fn classify(ontology: &Ontology, options: &Options) -> Taxonomy {
 
 /// The prepared ontology and clauses, with the fresh names eliminated that can be ([`inline`]).
 fn clauses<'a>(
-    ontology: &'a Ontology,
+    ontology: &'a nrese_owl::Stored<'_>,
     options: &Options,
     deadline: Deadline,
-) -> Result<(std::borrow::Cow<'a, Ontology>, Normalised, inline::Inlined), String> {
+) -> Result<(nrese_owl::Stored<'a>, Normalised, inline::Inlined), String> {
     let config = deadline.config(&options.tableau);
     let stop = || config.stopped().is_some();
     let stopped = |failure: nrese_exec::Stop| {
@@ -347,6 +346,7 @@ fn clauses<'a>(
     let mut poll = Poll::new(&stop).map_err(stopped)?;
     let ontology = tableau::prepared_charged(ontology, &mut nrese_exec::Unmetered, &mut poll)
         .map_err(stopped)?;
+    let ontology = nrese_owl::Stored::checked(ontology).expect("preparation preserves assertions");
     let normalised = normalise_within(&ontology, options.normalise, &mut poll).map_err(stopped)?;
     let (normalised, inlined) = if options.inline {
         inline::eliminate(&normalised)
@@ -359,7 +359,7 @@ fn clauses<'a>(
 
 /// Classifies `normalised` (of `ontology`, prepared) over `classes` with the tableau driver.
 pub(crate) fn classify_normalised(
-    ontology: &Ontology,
+    ontology: &nrese_owl::Stored<'_>,
     normalised: &Normalised,
     classes: &[Term],
     options: &Options,

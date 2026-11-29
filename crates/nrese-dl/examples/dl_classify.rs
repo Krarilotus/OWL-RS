@@ -230,11 +230,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let ontology = ontology_of(&mut table);
         let owl = started.elapsed();
         if a.real.is_some() {
-            let r = classify::realise(&ontology, &a.options);
+            let r = classify::realise(
+                &ontology
+                    .as_stored()
+                    .expect("the fixture stores its assertions"),
+                &a.options,
+            );
             runs.push((owl, r.profile.clone()));
             last = Some((r.taxonomy.clone(), Some(r)));
         } else {
-            let t = classify::classify(&ontology, &a.options);
+            let t = classify::classify(
+                &ontology
+                    .as_stored()
+                    .expect("the fixture stores its assertions"),
+                &a.options,
+            );
             runs.push((owl, t.profile.clone()));
             last = Some((t, None));
         }

@@ -134,7 +134,7 @@ fn check(vars: u8, clauses: &[Vec<i8>], thrashing: bool) {
         if plain && !thrashing {
             continue;
         }
-        let got = consistency(&o, &config).answer;
+        let got = consistency(&o.as_stored().unwrap(), &config).answer;
         let slow = plain
             && matches!(&got, Answer::GaveUp(why) if Limit::named_in(why) == Some(Limit::BranchPoints));
         assert!(

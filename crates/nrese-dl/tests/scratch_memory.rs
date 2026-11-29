@@ -58,6 +58,8 @@ fn the_compilation_scratch_estimates_are_near_what_each_stage_holds() {
     near("the premise's copy", ontology_bytes(&copy), bytes);
     let (normalised, bytes) = held(|| nrese_owl::normalise(&copy));
     near("the clauses", normalised_bytes(&normalised), bytes);
-    let (program, bytes) = held(|| nrese_dl::tableau::Prepared::new(&copy, &normalised, &[4], &[]));
+    let (program, bytes) = held(|| {
+        nrese_dl::tableau::Prepared::new(&copy.as_stored().unwrap(), &normalised, &[4], &[])
+    });
     near("the program", program.bytes(), bytes);
 }

@@ -1,9 +1,9 @@
 use std::fmt::Write;
-use std::time::Instant;
 
-use super::{Axiom, EX, Statement, Table, load, read};
+use super::{Axiom, EX, Statement, Table, load};
 
-/// Spec: every edge of a high-degree individual reads as an object property assertion.
+/// Spec: every edge of a high-degree individual reads as an object property assertion,
+/// with bounded outgoing group work per statement.
 #[test]
 fn all_edges_of_a_high_degree_individual_read() {
     const EDGES: usize = 160_000;
@@ -19,9 +19,7 @@ fn all_edges_of_a_high_degree_individual_read() {
         graph: 0,
     }));
 
-    let start = Instant::now();
-    let ontology = read(&statements, &table);
-    let elapsed = start.elapsed();
+    let (ontology, work) = nrese_owl::read_counted(&statements, &table);
     assert_eq!(
         ontology
             .axioms_where(|axiom| {
@@ -30,11 +28,14 @@ fn all_edges_of_a_high_degree_individual_read() {
             .count(),
         EDGES
     );
-    eprintln!("read {EDGES} edges in {elapsed:?}");
+    let visits = work.group_visits();
+    eprintln!("{visits} group visits for {} statements", statements.len());
+    assert!(visits <= statements.len(), "{visits} group visits");
 }
 
 /// Spec: OWL 2 Mapping to RDF, Table 17. A reified main matches across graphs even
-/// when many reifications name an edge of the same high-degree subject.
+/// when many reifications name an edge of the same high-degree subject. Main
+/// candidates are visited at most a constant number of times per input row.
 #[test]
 fn reifications_of_a_high_degree_individual_match_a_main_in_another_graph() {
     const EDGES: usize = 160_000;
@@ -62,16 +63,17 @@ fn reifications_of_a_high_degree_individual_match_a_main_in_another_graph() {
         graph,
     });
 
-    let started = Instant::now();
-    let ontology = read(&statements, &table);
-    let elapsed = started.elapsed();
+    let (ontology, work) = nrese_owl::read_counted(&statements, &table);
     assert!(
         ontology.diagnostics.is_empty(),
         "{:?}",
         ontology.diagnostics
     );
     assert_eq!(ontology.annotations, 4 * REIFICATIONS);
-    eprintln!("read {REIFICATIONS} reifications in {elapsed:?}");
+    let probes = work.main_probes();
+    let bound = statements.len() + REIFICATIONS;
+    eprintln!("{probes} main probes for {REIFICATIONS} reifications, bound {bound}");
+    assert!(probes <= bound, "{probes} main probes, bound {bound}");
 }
 
 /// Spec: reasoning-semantics.md § budgets. A reader stopped inside

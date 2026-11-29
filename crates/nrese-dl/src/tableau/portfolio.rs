@@ -3,7 +3,7 @@
 //! down to a timeout; the plain clauses the other way round).
 
 use nrese_exec::workers::Workers;
-use nrese_owl::{Normalised, Ontology};
+use nrese_owl::{Normalised, Stored};
 
 use super::budget::memory_share;
 use super::{Answer, Cancel, Config, Outcome, consistency_of};
@@ -12,7 +12,7 @@ use super::{Answer, Cancel, Config, Outcome, consistency_of};
 /// memory budget. The first decision cancels the siblings (not the request) and the
 /// race waits for them; where several decide, the first in input order is returned.
 pub fn race(
-    ontology: &Ontology,
+    ontology: &Stored<'_>,
     variants: &[&Normalised],
     config: &Config,
     workers: &Workers,
@@ -21,7 +21,7 @@ pub fn race(
 }
 
 fn race_with(
-    ontology: &Ontology,
+    ontology: &Stored<'_>,
     variants: &[&Normalised],
     config: &Config,
     workers: &Workers,

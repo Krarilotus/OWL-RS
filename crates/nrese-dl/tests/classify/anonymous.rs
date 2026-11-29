@@ -21,7 +21,7 @@ fn classified<const N: usize>(axioms: &str, names: [&str; N]) -> (Ontology, Taxo
     reader.read(&text);
     let o = reader.finish();
     let ids = names.map(|n| table.id(NamedNode::new_unchecked(format!("{EX}{n}")).into()));
-    let taxonomy = classify::classify(&o, &classify::Options::default());
+    let taxonomy = classify::classify(&o.as_stored().unwrap(), &classify::Options::default());
     (o, taxonomy, ids)
 }
 

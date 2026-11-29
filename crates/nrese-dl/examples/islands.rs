@@ -182,10 +182,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             ..Config::default()
         };
         let at = Instant::now();
-        let whole = tableau::consistency(&ontology, &config);
+        let whole = tableau::consistency(
+            &ontology
+                .as_stored()
+                .expect("the fixture stores its assertions"),
+            &config,
+        );
         println!("whole ABox: {} in {:.1?}", verdict(&whole), at.elapsed());
         let at = Instant::now();
-        let parts = islands::by_islands(&ontology, &config);
+        let parts = islands::by_islands(
+            &ontology
+                .as_stored()
+                .expect("the fixture stores its assertions"),
+            &config,
+        );
         println!("islands: {} in {:.1?}", verdict(&parts), at.elapsed());
     }
     Ok(())

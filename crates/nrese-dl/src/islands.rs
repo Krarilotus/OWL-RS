@@ -46,7 +46,9 @@
 
 use std::collections::{HashMap, HashSet};
 
-use nrese_owl::{Axiom, BodyAtom, ClassExpr, ExprId, HeadAtom, ObjProp, Ontology, Term, Var};
+use nrese_owl::{
+    Axiom, BodyAtom, ClassExpr, ExprId, HeadAtom, ObjProp, Ontology, Stored, Term, Var,
+};
 use nrese_xsd::owl::{Datatype, Value};
 
 use nrese_exec::Held;
@@ -167,7 +169,7 @@ fn split_into(
 /// by islands costs the split and a run per batch, more than one model of an easy ABox
 /// (LUBM(1): whole 149–160 ms, by islands 167–204 ms; OWL2Bench QL-1: 189–217 against
 /// 256–434 ms); it pays where one model of the whole ABox exceeds the budget.
-pub fn consistency(ontology: &Ontology, config: &tableau::Config) -> tableau::Outcome {
+pub fn consistency(ontology: &Stored<'_>, config: &tableau::Config) -> tableau::Outcome {
     let config = &*config.started();
     let whole = tableau::consistency(ontology, config);
     if !matches!(whole.answer, tableau::Answer::GaveUp(_)) {
@@ -196,7 +198,7 @@ pub fn consistency(ontology: &Ontology, config: &tableau::Config) -> tableau::Ou
 /// [`split`]): inconsistent as soon as an island is, consistent once every island is;
 /// otherwise the first island's reason for not deciding. `config`'s timeout holds for the
 /// whole check.
-pub fn by_islands(ontology: &Ontology, config: &tableau::Config) -> tableau::Outcome {
+pub fn by_islands(ontology: &Stored<'_>, config: &tableau::Config) -> tableau::Outcome {
     let config = &*config.started();
     if let Some(why) = config.stopped() {
         return tableau::Outcome::stopped(why);
@@ -213,7 +215,7 @@ pub fn by_islands(ontology: &Ontology, config: &tableau::Config) -> tableau::Out
 /// with a touched individual are decided (the module docs). `None` where the ABox doesn't
 /// split (the caller decides the whole). O(the split + the touched islands' runs).
 pub fn after_assertions(
-    ontology: &Ontology,
+    ontology: &Stored<'_>,
     touched: &HashSet<Term>,
     config: &tableau::Config,
 ) -> Option<tableau::Outcome> {
@@ -240,7 +242,7 @@ pub fn after_assertions(
 fn decide(
     islands: &Islands,
     config: &tableau::Config,
-    check: impl Fn(&Ontology, &tableau::Config) -> tableau::Outcome + Sync + Send,
+    check: impl Fn(&Stored<'_>, &tableau::Config) -> tableau::Outcome + Sync + Send,
 ) -> Option<tableau::Outcome> {
     if islands.batches.is_empty() {
         return None;
@@ -256,7 +258,10 @@ fn decide(
         // A queued batch doesn't start once the check is stopped.
         match batch_config.stopped() {
             Some(why) => tableau::Outcome::stopped(why),
-            None => check(batch, &batch_config),
+            None => check(
+                &batch.as_stored().expect("an island stores its assertions"),
+                &batch_config,
+            ),
         }
     });
     let mut undecided: Option<tableau::Outcome> = None;

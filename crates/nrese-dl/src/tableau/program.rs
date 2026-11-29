@@ -413,11 +413,10 @@ impl Program {
     /// causes, the numbers' refutation, the data ranges' copy and evaluation, the named
     /// individuals): [`nrese_exec::POLL_UNITS`]'s rule. A stop ends it.
     pub fn compile_within(
-        ontology: &Ontology,
+        ontology: &nrese_owl::Stored<'_>,
         normalised: &Normalised,
         poll: &mut Poll<'_>,
     ) -> Result<Self, Stop> {
-        debug_assert!(matches!(ontology.assertions, nrese_owl::Assertions::Stored));
         let mut p = Program {
             simple: true,
             ..Program::default()

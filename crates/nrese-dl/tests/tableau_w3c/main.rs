@@ -196,7 +196,7 @@ fn entailed(
                     let not = ExprId(test.classes.intern(ClassExpr::Not(c)));
                     test.axioms.push(Axiom::SubClassOf(thing, not));
                     test.sources.push(Vec::new());
-                    let out: Outcome = consistency(&test, &config());
+                    let out: Outcome = consistency(&test.as_stored().unwrap(), &config());
                     merge_features(features, out.features);
                     match out.answer {
                         Answer::Inconsistent => {}
@@ -229,7 +229,7 @@ fn entailed(
                 test.axioms.push(a);
                 test.sources.push(Vec::new());
             }
-            let out: Outcome = consistency(&test, &config());
+            let out: Outcome = consistency(&test.as_stored().unwrap(), &config());
             merge_features(features, out.features);
             match out.answer {
                 Answer::Inconsistent => {}
@@ -328,7 +328,7 @@ fn run_case(case: &Case, kind: &str) -> (Verdict, Features) {
     }
     let verdict = match kind {
         "ConsistencyTest" | "InconsistencyTest" => {
-            let out = consistency(&premise, &config());
+            let out = consistency(&premise.as_stored().unwrap(), &config());
             if std::env::var_os("NRESE_W3C_TRACE").is_some() {
                 eprintln!("  {:?} {}", out.answer, out.telemetry);
             }
@@ -516,7 +516,7 @@ fn the_multiplication_tests_are_decided_by_counting() {
             .expect("it reads");
         let problem = nrese_dl::numbers::problem::extract(&premise);
         assert!(problem.complete(), "{name}: {:?}", problem.outside);
-        let out = consistency(&premise, &config());
+        let out = consistency(&premise.as_stored().unwrap(), &config());
         let expected = if name.ends_with("910") {
             Answer::Inconsistent
         } else {
@@ -557,7 +557,7 @@ fn consistent_answers_are_certified() {
         };
         SMALL.with(|s| s.set(false));
         let started = std::time::Instant::now();
-        let out = consistency(&premise, &config);
+        let out = consistency(&premise.as_stored().unwrap(), &config);
         if std::env::var_os("NRESE_W3C_TRACE").is_some() {
             eprintln!("{}: {:?} in {:?}", case.name, out.answer, started.elapsed());
         }
@@ -661,7 +661,8 @@ fn a_disjoint_union_whose_operands_read_as_one_empties_its_class() {
             "Prefix(ex:=<http://example.org/>) Ontology({axioms})"
         )))
         .expect("OWL 2 DL, no fatal diagnostic");
-        let answer = nrese_dl::islands::consistency(&o, &Config::default()).answer;
+        let answer =
+            nrese_dl::islands::consistency(&o.as_stored().unwrap(), &Config::default()).answer;
         eprintln!("REPEATED DISJOINT UNION {axioms}: {answer:?}");
         if answer != Answer::Inconsistent {
             wrong.push(format!("{axioms}: {answer:?}"));

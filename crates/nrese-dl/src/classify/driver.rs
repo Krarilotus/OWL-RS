@@ -22,7 +22,7 @@ use std::time::{Duration, Instant};
 
 use crate::limits::Limit;
 
-use nrese_owl::{Normalised, Ontology, Term};
+use nrese_owl::{Normalised, Stored, Term};
 
 use super::consistency::{self, Decided};
 use super::known::{self, Lower};
@@ -44,7 +44,7 @@ enum Status {
 }
 
 pub(crate) struct Driver<'a> {
-    ontology: &'a Ontology,
+    ontology: &'a Stored<'a>,
     normalised: &'a Normalised,
     classes: &'a [Term],
     options: &'a Options,
@@ -64,7 +64,7 @@ pub(crate) struct Driver<'a> {
 
 impl<'a> Driver<'a> {
     pub(crate) fn new(
-        ontology: &'a Ontology,
+        ontology: &'a Stored<'a>,
         normalised: &'a Normalised,
         classes: &'a [Term],
         options: &'a Options,
@@ -873,11 +873,16 @@ mod tests {
 
     #[test]
     fn a_queued_probe_observes_the_operation_deadline_even_with_a_base() {
-        use nrese_owl::{Axiom, ClassExpr, ExprId};
+        use nrese_owl::{Axiom, ClassExpr, ExprId, Ontology};
         let mut ontology = Ontology::default();
         let class = ExprId(ontology.classes.intern(ClassExpr::Class(1)));
         ontology.axioms.push(Axiom::ClassAssertion(class, 100));
-        let prepared = Prepared::new(&ontology, &nrese_owl::normalise(&ontology), &[1], &[100]);
+        let prepared = Prepared::new(
+            &ontology.as_stored().unwrap(),
+            &nrese_owl::normalise(&ontology),
+            &[1],
+            &[100],
+        );
         let config = crate::tableau::Config::default();
         let (_, base) = prepared.consistency_with_base(&config, Want::default(), true);
         assert!(base.is_some());

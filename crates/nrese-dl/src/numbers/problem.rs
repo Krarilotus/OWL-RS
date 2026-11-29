@@ -353,7 +353,7 @@ pub(crate) mod tests {
 
     /// The answer the tableau gives `o` under its defaults, the number module first.
     fn answer(o: &Ontology) -> Answer {
-        consistency(o, &Config::default()).answer
+        consistency(&o.as_stored().unwrap(), &Config::default()).answer
     }
 
     /// A-1603's witness: `owl:topObjectProperty` U relates every element to `d`, so
@@ -413,7 +413,7 @@ pub(crate) mod tests {
             max_branch_points: Some(20_000),
             ..Config::default()
         };
-        let answer = consistency(&o, &config).answer;
+        let answer = consistency(&o.as_stored().unwrap(), &config).answer;
         assert_ne!(answer, Answer::Consistent, "∃U.⊤ ⊑ only-d was missed");
     }
 

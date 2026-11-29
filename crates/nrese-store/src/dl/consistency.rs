@@ -9,7 +9,7 @@ use nrese_dl::tableau;
 use nrese_engine::{EncodedQuad, PendingView, QuadPattern, ReadModel, TermId, TermKind};
 use nrese_exec::Stop;
 use nrese_exec::workers::Workers;
-use nrese_owl::{Ontology, Poll};
+use nrese_owl::{Ontology, Poll, Stored};
 
 /// What a consistency check found: the DL engines' one verdict, which classification
 /// states too.
@@ -153,17 +153,16 @@ pub(crate) fn named(tx: &impl PendingView, term: u64) -> String {
 /// source was left out ([`left_out`]), else `Unknown` says so; an inconsistency stands. Where
 /// an axiom reads a name as two kinds, which the engines read as one name ([`joined_kinds`]),
 /// every verdict is `Unknown`, saying so.
-pub fn check(ontology: &Ontology, budget: &Budget) -> Checked {
+pub fn check(ontology: &Stored<'_>, budget: &Budget) -> Checked {
     check_naming(ontology, budget, &nameless)
 }
 
 /// [`check`], its reason naming what was left out as `name` writes it.
 pub(crate) fn check_naming(
-    ontology: &Ontology,
+    ontology: &Stored<'_>,
     budget: &Budget,
     name: &dyn Fn(u64) -> String,
 ) -> Checked {
-    debug_assert!(matches!(ontology.assertions, nrese_owl::Assertions::Stored));
     let started = Instant::now();
     let mut checked = check_read(ontology, budget);
     checked.elapsed = started.elapsed();
@@ -210,11 +209,10 @@ fn joined_kinds(ontology: &Ontology, name: &dyn Fn(u64) -> String) -> Option<Str
 /// decided ([`nrese_dl::islands::after_assertions`]). `None` where the ABox doesn't split;
 /// the caller checks the whole ([`check`]).
 pub(crate) fn check_after_assertions(
-    ontology: &Ontology,
+    ontology: &Stored<'_>,
     touched: &std::collections::HashSet<u64>,
     budget: &Budget,
 ) -> Option<Checked> {
-    debug_assert!(matches!(ontology.assertions, nrese_owl::Assertions::Stored));
     let started = Instant::now();
     if left_out(ontology).is_some() || joined_kinds(ontology, &nameless).is_some() {
         return None;
@@ -251,7 +249,7 @@ fn verdict(answer: tableau::Answer) -> Verdict {
     }
 }
 
-fn check_read(ontology: &Ontology, budget: &Budget) -> Checked {
+fn check_read(ontology: &Stored<'_>, budget: &Budget) -> Checked {
     check_using(ontology, budget, normalisation())
 }
 
@@ -263,7 +261,7 @@ fn normalisation() -> nrese_owl::Options {
     }
 }
 
-fn check_using(ontology: &Ontology, budget: &Budget, normalise: nrese_owl::Options) -> Checked {
+fn check_using(ontology: &Stored<'_>, budget: &Budget, normalise: nrese_owl::Options) -> Checked {
     let started = Instant::now();
     let deadline = Deadline::after(budget.timeout);
     if budget.spent() {
@@ -427,6 +425,7 @@ mod tests {
         ];
         let mut wrong = Vec::new();
         for (name, ontology, budget, expected) in rows {
+            let ontology = ontology.as_stored().unwrap();
             let exact = check_using(&ontology, &budget, nrese_owl::Options::default());
             let actual = check(&ontology, &budget);
             eprintln!(
@@ -459,7 +458,7 @@ mod tests {
             timeout: Some(Duration::ZERO),
             ..budget()
         };
-        let out_of_time = check(&left_out(shared_name()), &expired).verdict;
+        let out_of_time = check(&left_out(shared_name()).as_stored().unwrap(), &expired).verdict;
         assert!(
             matches!(&out_of_time, Verdict::Unknown(why) if why.contains("were left out")),
             "{out_of_time:?}"
@@ -470,7 +469,7 @@ mod tests {
             .axioms
             .push(Axiom::ClassAssertion(nothing, 100));
         inconsistent.sources.push(Vec::new());
-        let found = check(&left_out(inconsistent), &budget()).verdict;
+        let found = check(&left_out(inconsistent).as_stored().unwrap(), &budget()).verdict;
         assert_eq!(found, Verdict::Inconsistent);
     }
 
@@ -483,10 +482,13 @@ mod tests {
         };
         let mut ontology = Ontology::default();
         let class = nrese_owl::ExprId(ontology.classes.intern(nrese_owl::ClassExpr::Class(1)));
-        assert_eq!(check(&ontology, &budget).verdict, Verdict::Consistent);
+        assert_eq!(
+            check(&ontology.as_stored().unwrap(), &budget).verdict,
+            Verdict::Consistent
+        );
         // The already-created nested budget must observe subsequent request cancellation.
         request.cancel();
-        let checked = check(&ontology, &budget);
+        let checked = check(&ontology.as_stored().unwrap(), &budget);
         assert_eq!(checked.engine, "context-core");
         assert_eq!(checked.verdict, Verdict::Unknown("cancelled".to_owned()));
         assert!(matches!(

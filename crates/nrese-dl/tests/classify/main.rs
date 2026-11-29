@@ -71,7 +71,7 @@ fn with(o: &Ontology, a: Term, positive: Option<Term>, negative: Option<Term>) -
 
 /// Whether `o` is consistent; `None` if the tableau can't say.
 fn consistent(o: &Ontology) -> Option<bool> {
-    match tableau::consistency(o, &config()).answer {
+    match tableau::consistency(&o.as_stored().unwrap(), &config()).answer {
         Answer::Consistent => Some(true),
         Answer::Inconsistent => Some(false),
         _ => None,
@@ -341,7 +341,7 @@ fn taxonomies_equal_brute_force() {
         if env("NRESE_FUZZ_ONLY").is_some() {
             let p = tableau::prepared(&o);
             let n = nrese_owl::normalise(&p);
-            let prep = tableau::Prepared::new(&p, &n, &classes, &[]);
+            let prep = tableau::Prepared::new(&p.as_stored().unwrap(), &n, &classes, &[]);
             for i in 0..classes.len() as u32 {
                 let out = prep.probe(
                     &tableau::Probe {
@@ -369,12 +369,12 @@ fn taxonomies_equal_brute_force() {
         if env("NRESE_FUZZ_ONLY").is_some() {
             // Every variant first, for the diagnosis.
             for (name, opts) in variants() {
-                let t = classify::classify(&o, &opts);
+                let t = classify::classify(&o.as_stored().unwrap(), &opts);
                 eprintln!("variant {name}: {:?}", t.classification);
             }
         }
         for (name, opts) in variants() {
-            let t = classify::classify(&o, &opts);
+            let t = classify::classify(&o.as_stored().unwrap(), &opts);
             if env("NRESE_FUZZ_ONLY").is_some() {
                 eprintln!(
                     "{name}: {:?} {:?}
@@ -429,7 +429,7 @@ fn taxonomies_equal_brute_force() {
             context_core: false,
             ..options()
         };
-        let r = classify::classify(&renamed, &opts);
+        let r = classify::classify(&renamed.as_stored().unwrap(), &opts);
         if r.complete() {
             assert_eq!(
                 back(&r.classification),
@@ -438,7 +438,7 @@ fn taxonomies_equal_brute_force() {
                 render(&o)
             );
         }
-        let s = classify::classify(&shuffled, &opts);
+        let s = classify::classify(&shuffled.as_stored().unwrap(), &opts);
         if s.complete() {
             assert_eq!(
                 s.classification,
@@ -483,7 +483,7 @@ fn types_equal_brute_force() {
             Some(true) => {}
             Some(false) => {
                 // Every individual has every type; the canonical form is empty.
-                let r = classify::realise(&o, &options());
+                let r = classify::realise(&o.as_stored().unwrap(), &options());
                 if r.incomplete.is_empty() {
                     assert_eq!(
                         r.taxonomy.classification.consistency,
@@ -506,7 +506,7 @@ fn types_equal_brute_force() {
         };
         for (threads, reuse_model) in [(1, false), (1, true), (3, true)] {
             let r = classify::realise(
-                &o,
+                &o.as_stored().unwrap(),
                 &Options {
                     workers: nrese_exec::workers::Workers::new(threads),
                     reuse_model,
@@ -557,7 +557,7 @@ fn a_subsumption_through_a_disjunction() {
         Axiom::EquivalentClasses(vec![ee, both]),
     ];
     o.sources = vec![Vec::new(); o.axioms.len()];
-    let t = classify::classify(&o, &options());
+    let t = classify::classify(&o.as_stored().unwrap(), &options());
     assert!(t.complete(), "{:?}", t.incomplete);
     let c = &t.classification;
     assert!(c.subsumptions.contains(&(a, d)), "{c:?}");
@@ -597,7 +597,7 @@ fn an_exact_horn_part_needs_no_class_test() {
         nrese_owl::ObjProp::Named(s),
     ));
     o.sources = vec![Vec::new(); o.axioms.len()];
-    let t = classify::classify(&o, &options());
+    let t = classify::classify(&o.as_stored().unwrap(), &options());
     assert!(t.complete(), "{:?}", t.incomplete);
     assert_eq!(t.profile.path, "tableau", "{}", t.profile.line());
     assert_eq!(
@@ -645,7 +645,7 @@ fn a_disjunctive_range_on_a_successor_is_not_exact() {
     ];
     o.sources = vec![Vec::new(); o.axioms.len()];
     for (name, opts) in variants() {
-        let t = classify::classify(&o, &opts);
+        let t = classify::classify(&o.as_stored().unwrap(), &opts);
         assert!(t.complete(), "{name}: {:?}", t.incomplete);
         assert_eq!(t.classification.unsatisfiable, vec![1], "{name}");
     }
@@ -689,7 +689,7 @@ fn classes_away_from_the_individuals_need_no_assertions() {
         exact_lower_bound: false,
         ..options()
     };
-    let t = classify::classify(&o, &opts);
+    let t = classify::classify(&o.as_stored().unwrap(), &opts);
     assert!(t.complete(), "{:?}", t.incomplete);
     // Every test but `D`'s (its model is `a`) stays on the terminology.
     assert_eq!(t.profile.detached, 4, "{}", t.profile.line());
@@ -727,7 +727,7 @@ fn tests_with_individuals_start_from_their_model() {
         exact_lower_bound: false,
         ..options()
     };
-    let t = classify::classify(&o, &opts);
+    let t = classify::classify(&o.as_stored().unwrap(), &opts);
     assert!(t.complete(), "{:?}", t.incomplete);
     let p = &t.profile;
     assert!(p.from_model >= 20, "{}", p.line());
@@ -735,7 +735,7 @@ fn tests_with_individuals_start_from_their_model() {
     // Without the base every one of these tests builds the 301 individuals again.
     assert!(p.nodes_created < 2_000, "{}", p.line());
     let off = classify::classify(
-        &o,
+        &o.as_stored().unwrap(),
         &Options {
             reuse_model: false,
             ..opts
@@ -755,7 +755,7 @@ fn tests_with_individuals_start_from_their_model() {
 /// 20,000 classes searched 600 s, 30 M nodes, to the same answer).
 #[test]
 fn left_out_axioms_answer_from_the_lower_bound_at_once() {
-    let t = classify::classify(&irregular(), &options());
+    let t = classify::classify(&irregular().as_stored().unwrap(), &options());
     assert_eq!(t.profile.tests, 0, "{}", t.profile.line());
     assert!(
         t.incomplete.iter().any(|i| i.contains("irregular")),
@@ -771,7 +771,7 @@ fn left_out_axioms_answer_from_the_lower_bound_at_once() {
 #[test]
 fn a_lower_bound_names_the_causes_it_left_out() {
     let irregular_only = |o: &Ontology| {
-        let t = classify::classify(o, &options());
+        let t = classify::classify(&o.as_stored().unwrap(), &options());
         assert!(!t.left_out.is_empty(), "{:?}", t.incomplete);
         t.left_out
             .only(nrese_owl::Unsupported::IrregularRoleHierarchy)
@@ -841,7 +841,10 @@ fn a_key_of_no_property_left_merges_without_assertions() {
         nrese_owl::Axiom::DifferentIndividuals(vec![100, 101]),
     ];
     o.sources = vec![Vec::new(); 2];
-    let taxonomy = nrese_dl::classify::classify(&o, &nrese_dl::classify::Options::default());
+    let taxonomy = nrese_dl::classify::classify(
+        &o.as_stored().unwrap(),
+        &nrese_dl::classify::Options::default(),
+    );
     assert!(taxonomy.complete());
     assert_eq!(taxonomy.classification.consistency, Verdict::Inconsistent);
 }
@@ -863,7 +866,10 @@ fn a_key_reaches_individuals_no_assertion_mentions() {
         Axiom::ClassAssertion(a, 100),
     ];
     o.sources = vec![Vec::new(); 3];
-    let r = nrese_dl::classify::realise(&o, &nrese_dl::classify::Options::default());
+    let r = nrese_dl::classify::realise(
+        &o.as_stored().unwrap(),
+        &nrese_dl::classify::Options::default(),
+    );
     assert!(r.incomplete.is_empty(), "{:?}", r.incomplete);
     let b = r.individuals.iter().position(|&t| t == 101).expect("b");
     assert!(r.types[b].contains(&1), "{:?}", r.types);

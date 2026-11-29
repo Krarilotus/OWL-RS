@@ -51,7 +51,8 @@ fn stages(o: &Ontology, config: &Config) -> Stages {
     };
     let normalised = normalise_with(o, options);
     let poll = &mut nrese_owl::Poll::unstopped();
-    let program = Program::compile_within(o, &normalised, poll).expect("never stops");
+    let program =
+        Program::compile_within(&o.as_stored().unwrap(), &normalised, poll).expect("never stops");
     Stages {
         clauses: crate::memory::normalised_bytes(&normalised),
         program: program.bytes(),
@@ -64,7 +65,7 @@ fn run(o: &Ontology, limit: usize, with: impl FnOnce(&mut Config)) -> (Answer, u
     let envelope = Envelope::exact(Some(limit), None);
     let mut config = config(&envelope);
     with(&mut config);
-    let outcome = consistency(o, &config);
+    let outcome = consistency(&o.as_stored().unwrap(), &config);
     (outcome.answer, envelope.peak(), envelope.used())
 }
 

@@ -369,7 +369,7 @@ fn hypertableau(ontology: &Ontology) -> Answer {
         max_memory: Some(256 << 20),
         ..Config::default()
     };
-    tableau::consistency(ontology, &config).answer
+    tableau::consistency(&ontology.as_stored().unwrap(), &config).answer
 }
 
 /// Whether the hypertableau proves `ontology` has no model. An answer it can't give (a

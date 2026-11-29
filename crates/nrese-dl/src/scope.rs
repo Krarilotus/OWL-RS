@@ -80,7 +80,7 @@ fn witnessed(
         o.anonymous.insert(x);
     }
     let out = tableau::consistency(
-        &o,
+        &o.as_stored().expect("a witness stores its assertions"),
         &Config {
             keep_model: true,
             ..config(timeout)
@@ -108,12 +108,13 @@ fn kind(a: &Answer) -> Option<(char, String)> {
 /// The answers to case `o` (over `names`), each engine run within `timeout` (`None`: no
 /// limit).
 pub fn answer(o: &Ontology, names: &Names, timeout: Option<Duration>) -> Answers {
-    let plain = tableau::consistency(o, &config(timeout));
+    let stored = o.as_stored().expect("a scope case stores its assertions");
+    let plain = tableau::consistency(&stored, &config(timeout));
     if let Some((k, why)) = kind(&plain.answer) {
         return Answers::undecided(k, &why);
     }
     let kept = tableau::consistency(
-        o,
+        &stored,
         &Config {
             keep_model: true,
             ..config(timeout)
@@ -135,14 +136,14 @@ pub fn answer(o: &Ontology, names: &Names, timeout: Option<Duration>) -> Answers
         timeout,
         ..classify::Options::default()
     };
-    let taxonomy = classify::classify(o, &options);
+    let taxonomy = classify::classify(&stored, &options);
     if !taxonomy.complete() {
         return Answers::undecided(
             'u',
             &format!("classification: {}", taxonomy.incomplete.join("; ")),
         );
     }
-    let realisation = classify::realise(o, &options);
+    let realisation = classify::realise(&stored, &options);
     if !realisation.incomplete.is_empty() || !realisation.taxonomy.complete() {
         let mut why = realisation.incomplete.clone();
         why.extend(realisation.taxonomy.incomplete.iter().cloned());

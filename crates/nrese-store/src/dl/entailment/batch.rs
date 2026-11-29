@@ -282,6 +282,8 @@ pub(crate) fn compile(
     let before = scratch.bytes();
     let program = (|| -> Result<Prepared, Stop> {
         let prepared = tableau::prepared_charged(ontology, scratch, poll)?;
+        let prepared =
+            nrese_owl::Stored::checked(prepared).expect("the probe premise stores its assertions");
         let options = nrese_owl::Options {
             exact_provenance: false,
             max_clause_variables: tableau::MAX_CLAUSE_VARIABLES,

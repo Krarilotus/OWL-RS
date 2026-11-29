@@ -259,7 +259,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 eprintln!("fresh {i}: {f:?}");
             }
         }
-        let out = consistency_of(&ontology, &normalised, &config);
+        let out = consistency_of(
+            &ontology
+                .as_stored()
+                .expect("the fixture stores its assertions"),
+            &normalised,
+            &config,
+        );
         let reason = match &out.answer {
             Answer::Unsupported(why) | Answer::GaveUp(why) => why.clone(),
             _ => String::new(),
