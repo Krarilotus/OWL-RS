@@ -556,10 +556,10 @@ impl MutationPipeline {
                 // record, never "nothing".
                 let name = |t| crate::dl::consistency::named(&tx, t);
                 bounds.record_gate_anonymous();
-                let read = bounds
-                    .ontology
-                    .take()
-                    .map(|o| crate::dl::query::left_out(&o, &name));
+                let read = bounds.ontology.take().map(|o| {
+                    let mut unpolled = nrese_owl::Poll::unstopped();
+                    crate::dl::query::left_out(&o, &name, &mut unpolled).expect("never stops")
+                });
                 let record = read.or_else(|| match &bounds.prepared {
                     crate::dl::bounds::Prepared::Rules(_) => Some(None),
                     crate::dl::bounds::Prepared::Delta(_) => {

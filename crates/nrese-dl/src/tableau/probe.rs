@@ -16,7 +16,7 @@
 
 use std::time::{Duration, Instant};
 
-use nrese_owl::{Concept, Normalised, Ontology, Term};
+use nrese_owl::{Concept, Normalised, Ontology, Poll, Term};
 
 use super::depset::DepSetId;
 use super::engine::Engine;
@@ -125,54 +125,50 @@ impl Prepared {
         classes: &[Term],
         individuals: &[Term],
     ) -> Self {
-        Self::ticked(ontology, normalised, classes, individuals, &mut |_| Ok(()))
-            .expect("never stops")
+        Self::new_within(
+            ontology,
+            normalised,
+            classes,
+            individuals,
+            &mut Poll::unstopped(),
+        )
+        .expect("never stops")
     }
 
-    /// [`Self::new`], its compilation and maps polled by `poll` (a unit a clause, fact,
-    /// class and individual: [`Program::compile_ticked`]).
+    /// [`Self::new`], its compilation, tables, maps and features polled by `poll` (a unit a
+    /// clause, fact, class, individual and table entry: [`Program::compile_within`]).
     pub fn new_within(
         ontology: &Ontology,
         normalised: &Normalised,
         classes: &[Term],
         individuals: &[Term],
-        poll: &mut nrese_owl::Poll<'_>,
-    ) -> Result<Self, nrese_exec::Stop> {
-        Self::ticked(ontology, normalised, classes, individuals, &mut |n| {
-            poll.tick(n)
-        })
-    }
-
-    fn ticked(
-        ontology: &Ontology,
-        normalised: &Normalised,
-        classes: &[Term],
-        individuals: &[Term],
-        tick: &mut impl FnMut(usize) -> Result<(), nrese_exec::Stop>,
+        poll: &mut Poll<'_>,
     ) -> Result<Self, nrese_exec::Stop> {
         let started = Instant::now();
-        let mut program = Program::compile_ticked(ontology, normalised, tick)?;
+        let mut program = Program::compile_within(ontology, normalised, poll)?;
         let mut concept_of: Vec<ConceptId> = Vec::with_capacity(classes.len());
         for &c in classes {
-            tick(1)?;
+            poll.tick(1)?;
             concept_of.push(program.concept(ConceptName::Clause(Concept::Named(c))));
         }
-        program.ensure_tables();
-        let mut class_of = vec![NONE; program.concepts.len()];
+        program.ensure_tables_within(poll)?;
+        let mut class_of = Vec::new();
+        poll.extend(&mut class_of, &program.concepts, |_| NONE)?;
         for (i, &c) in concept_of.iter().enumerate() {
+            poll.tick(1)?;
             class_of[c as usize] = i as u32;
         }
         let mut at = hashbrown::HashMap::with_capacity(program.individuals.len());
         for (i, &t) in program.individuals.iter().enumerate() {
-            tick(1)?;
+            poll.tick(1)?;
             at.insert(t, i as u32);
         }
         let mut individual_of = Vec::with_capacity(individuals.len());
         for t in individuals {
-            tick(1)?;
+            poll.tick(1)?;
             individual_of.push(at.get(t).copied().unwrap_or(NONE));
         }
-        let features = features(&program);
+        let features = features(&program, poll)?;
         Ok(Self {
             program,
             features,

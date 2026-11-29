@@ -146,18 +146,20 @@ impl Batch {
                     &mut poll,
                 )?),
             };
-            Ok((probes, prepared))
+            let left_out = consistency::left_out_within(ontology, &mut poll)?;
+            Ok((probes, prepared, left_out))
         })();
         ontology.axioms.truncate(base);
         ontology.sources.truncate(sources);
-        let (probes, prepared, stopped) = match built {
-            Ok((probes, prepared)) => (probes, prepared, None),
-            Err(stop) => (vec![None; tests.len()], None, Some(stop)),
+        // Stopped, every test is unknown (`stopped`), and none reads what was left out.
+        let (probes, prepared, left_out, stopped) = match built {
+            Ok((probes, prepared, left_out)) => (probes, prepared, left_out, None),
+            Err(stop) => (vec![None; tests.len()], None, None, Some(stop)),
         };
         Self {
             prepared,
             probes,
-            left_out: consistency::left_out(ontology),
+            left_out,
             _scratch: scratch,
             stopped,
         }
@@ -277,7 +279,7 @@ pub(crate) fn compile(
     COMPILATIONS.set(COMPILATIONS.get() + 1);
     let before = scratch.bytes();
     let program = (|| -> Result<Prepared, Stop> {
-        let prepared = tableau::prepared_charged(ontology, scratch)?;
+        let prepared = tableau::prepared_charged(ontology, scratch, poll)?;
         let options = nrese_owl::Options {
             exact_provenance: false,
             max_clause_variables: tableau::MAX_CLAUSE_VARIABLES,

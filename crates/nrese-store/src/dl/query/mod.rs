@@ -776,22 +776,29 @@ fn annotation_reason(snapshot: &Snapshot, property: u64) -> String {
 /// [`reads_differently`]'s reason where the reader left out what the rules may read, or the
 /// rules read a part otherwise than OWL 2 DL does (a name of two kinds, a structure no axiom
 /// uses: `nrese_owl::Diagnostic::reads_otherwise`), its terms as `name` writes them: what
-/// the premise of the rules' closure tells, `None` where it holds.
-pub(crate) fn left_out(ontology: &Ontology, name: &dyn Fn(u64) -> String) -> Option<String> {
-    if let Some(why) = consistency::left_out_by(ontology, nrese_owl::Diagnostic::leaves_out, name) {
-        return Some(format!(
+/// the premise of the rules' closure tells, `None` where it holds. Each diagnostic read a
+/// unit of `poll`'s.
+pub(crate) fn left_out(
+    ontology: &Ontology,
+    name: &dyn Fn(u64) -> String,
+    poll: &mut nrese_owl::Poll<'_>,
+) -> Result<Option<String>, nrese_exec::Stop> {
+    let leaves_out = nrese_owl::Diagnostic::leaves_out;
+    if let Some(why) = consistency::left_out_by(ontology, leaves_out, name, poll)? {
+        return Ok(Some(format!(
             "{why}, whose statements the OWL 2 RL rules may still read: {ONLY}, or remove them"
-        ));
+        )));
     }
-    let otherwise: Vec<_> = (ontology.diagnostics.iter())
-        .filter(|d| d.reads_otherwise())
-        .collect();
-    let first = otherwise.first()?.describe(name);
-    Some(format!(
-        "{} part(s) of the data aren't OWL 2 DL, and the OWL 2 RL rules read them otherwise; \
-         first: {first}: {ONLY}, or remove them, or declare each name as one kind",
-        otherwise.len()
-    ))
+    let Some((first, n)) =
+        consistency::first_of(ontology, nrese_owl::Diagnostic::reads_otherwise, poll)?
+    else {
+        return Ok(None);
+    };
+    Ok(Some(format!(
+        "{n} part(s) of the data aren't OWL 2 DL, and the OWL 2 RL rules read them otherwise; \
+         first: {}: {ONLY}, or remove them, or declare each name as one kind",
+        first.describe(name)
+    )))
 }
 
 /// [`reads_differently`] of `snapshot`'s whole `ontology`.

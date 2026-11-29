@@ -170,6 +170,54 @@ impl Ontology {
         self.ranges.get(id.0)
     }
 
+    /// A copy, each axiom, expression, range, source list, diagnostic, rule and set member
+    /// a unit of `poll`'s ([`Interner::cloned_within`], [`DataTerms::cloned_within`]).
+    pub fn cloned_within(&self, poll: &mut Poll<'_>) -> Result<Self, Stop> {
+        // Destructured: a field added is a field this copies, or it doesn't compile.
+        let Self {
+            classes,
+            ranges,
+            axioms,
+            sources,
+            diagnostics,
+            annotations,
+            annotation_schema,
+            annotation_uses,
+            annotation_axioms,
+            shacl,
+            builtin,
+            data,
+            anonymous,
+            rules,
+            noncanonical_cardinality,
+            empty_list,
+            qualified_data_max,
+            rules_unread,
+            list_cell_outside,
+        } = self;
+        Ok(Self {
+            classes: classes.cloned_within(poll)?,
+            ranges: ranges.cloned_within(poll)?,
+            axioms: poll.collect(axioms.iter().cloned())?,
+            sources: poll.collect(sources.iter().cloned())?,
+            diagnostics: poll.collect(diagnostics.iter().cloned())?,
+            annotations: *annotations,
+            annotation_schema: poll.collect(annotation_schema.iter().copied())?,
+            annotation_uses: poll.collect(annotation_uses.iter().copied())?,
+            annotation_axioms: poll.collect(annotation_axioms.iter().copied())?,
+            shacl: poll.collect(shacl.iter().copied())?,
+            builtin: *builtin,
+            data: data.cloned_within(poll)?,
+            anonymous: poll.collect(anonymous.iter().copied())?,
+            rules: poll.collect(rules.iter().cloned())?,
+            noncanonical_cardinality: *noncanonical_cardinality,
+            empty_list: *empty_list,
+            qualified_data_max: *qualified_data_max,
+            rules_unread: *rules_unread,
+            list_cell_outside: *list_cell_outside,
+        })
+    }
+
     /// The named individuals: declared, asserted about, or in a nominal (blank nodes, the
     /// anonymous individuals, left out, and so is a reserved name the reader left out,
     /// [`Diagnostic::Reserved`]: the nominal or `hasValue` of an axiom left out stays among the
@@ -186,12 +234,13 @@ impl Ontology {
         keep: &dyn Fn(Term) -> bool,
         poll: &mut Poll<'_>,
     ) -> Result<Vec<Term>, Stop> {
-        let reserved: HashSet<Term> = (self.diagnostics.iter())
-            .filter_map(|d| match *d {
-                Diagnostic::Reserved { term } => Some(term),
-                _ => None,
-            })
-            .collect();
+        let mut reserved: HashSet<Term> = HashSet::new();
+        for d in &self.diagnostics {
+            poll.tick(1)?;
+            if let Diagnostic::Reserved { term } = *d {
+                reserved.insert(term);
+            }
+        }
         let named = |t: &Term| keep(*t) && !self.anonymous.contains(t) && !reserved.contains(t);
         let mut out: Vec<Term> = Vec::new();
         for a in &self.axioms {

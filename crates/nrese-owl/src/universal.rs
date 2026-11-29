@@ -329,7 +329,7 @@ pub(crate) fn rewrite(
     mentions: &Mentions,
     poll: &mut Poll<'_>,
 ) -> Result<Rewritten, Stop> {
-    let mut o = ontology.clone();
+    let mut o = ontology.cloned_within(poll)?;
     let (mut unsupported, mut uses) = (Vec::new(), Vec::new());
     let mut rw = Rw {
         o: &mut o,

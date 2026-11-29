@@ -501,13 +501,26 @@ fn pairs<T: Copy>(v: &[T]) -> impl Iterator<Item = (T, T)> + '_ {
 /// tests add to it is watched, not charged.
 type PremiseCopy = Held<Ontology, CopyScratch>;
 
-/// [`PremiseCopy`] of `premise`; `Unknown` where the envelope has no room.
-fn copy(premise: &Ontology, budget: &Budget) -> Result<PremiseCopy, Entailed> {
+/// [`PremiseCopy`] of `premise`; `Unknown` where the envelope has no room or `deadline`
+/// passes. Its charge is counted and the copy made a part at a time, each a unit of a poll
+/// of `deadline` ([`nrese_exec::POLL_UNITS`]'s rule).
+fn copy(premise: &Ontology, budget: &Budget, deadline: Deadline) -> Result<PremiseCopy, Entailed> {
     let scratch = Scratch::new(budget.memory.as_ref());
     #[cfg(test)]
     let scratch = CopyScratch::copy(scratch);
-    let bytes = nrese_dl::memory::ontology_bytes(premise);
-    let copied = Held::charged(scratch, bytes, || premise.clone()).map_err(|_| exhausted())?;
+    let passed = || deadline.passed();
+    let copied = (|| -> Result<PremiseCopy, Stop> {
+        let mut poll = Poll::new(&passed)?;
+        let bytes = nrese_dl::memory::ontology_bytes_within(premise, &mut poll)?;
+        Held::build(scratch, |scratch| -> Result<Ontology, Stop> {
+            nrese_exec::Meter::charge(scratch, bytes)?;
+            premise.cloned_within(&mut poll)
+        })
+    })();
+    let copied = copied.map_err(|stop| match stop {
+        Stop::Memory(_) => exhausted(),
+        _ => Entailed::Unknown(Limit::Time.reached("the deadline passed")),
+    })?;
     #[cfg(test)]
     scratch_lifetime_tests::watch_copy(&copied);
     Ok(copied)
@@ -548,7 +561,7 @@ pub(crate) fn entails_within(
     budget: &Budget,
     deadline: Deadline,
 ) -> Entailed {
-    let mut copied = match copy(premise, budget) {
+    let mut copied = match copy(premise, budget, deadline) {
         Ok(copy) => copy,
         Err(unknown) => return unknown,
     };
@@ -598,7 +611,7 @@ pub(crate) fn nonempty_within(
     budget: &Budget,
     deadline: Deadline,
 ) -> Entailed {
-    let mut copied = match copy(premise, budget) {
+    let mut copied = match copy(premise, budget, deadline) {
         Ok(copy) => copy,
         Err(unknown) => return unknown,
     };
@@ -685,7 +698,7 @@ fn import_into(
     budget: &Budget,
     deadline: Deadline,
 ) -> Result<PreparedCheck, Entailed> {
-    let mut premise = copy(premise, budget)?;
+    let mut premise = copy(premise, budget, deadline)?;
     #[cfg(test)]
     let _entry_guard = test_hooks::on_entry(budget.memory.as_ref());
     let mut memo_scratch = Scratch::new(budget.memory.as_ref());

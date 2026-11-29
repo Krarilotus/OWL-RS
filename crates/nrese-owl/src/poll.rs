@@ -73,6 +73,19 @@ impl<'s> Poll<'s> {
         Ok(())
     }
 
+    /// `items` collected, each a unit counted before it is taken: a stop ends it at a poll.
+    pub fn collect<T, C: Default + Extend<T>>(
+        &mut self,
+        items: impl IntoIterator<Item = T>,
+    ) -> Result<C, Stop> {
+        let mut out = C::default();
+        for item in items {
+            self.tick(1)?;
+            out.extend(std::iter::once(item));
+        }
+        Ok(out)
+    }
+
     /// `items` sorted, its work counted as it goes: runs of 256 sorted one at a time, each
     /// counted at its comparisons, then merged a pass at a time, each element a merge moves
     /// a unit, so the stop is polled within [`nrese_exec::POLL_UNITS`] units however long

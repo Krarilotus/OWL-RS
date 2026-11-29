@@ -106,10 +106,10 @@ pub fn normalise_within(
 ) -> Result<Normalised, Stop> {
     let rewritten = rewrite_universal(ontology, poll)?;
     let ontology = rewritten.as_ref().map_or(ontology, |r| &r.ontology);
-    let complemented = options
-        .complements
-        .then(|| crate::complements::rewrite(ontology))
-        .flatten();
+    let complemented = match options.complements {
+        true => crate::complements::rewrite(ontology, poll)?,
+        false => None,
+    };
     let ontology = complemented.as_ref().unwrap_or(ontology);
     // `u ∘ u⁻ ⊑ R` for each role an axiom makes universal beyond its rewritten form.
     let universal: Vec<(Vec<ObjProp>, ObjProp, usize)> =
@@ -121,7 +121,11 @@ pub fn normalise_within(
                 .collect()
         });
     let mentions = Mentions::of(ontology, poll)?;
-    let mut n = Normaliser::new(ontology, &universal, poll, mentions);
+    let copies = (
+        ontology.classes.cloned_within(poll)?,
+        ontology.ranges.cloned_within(poll)?,
+    );
+    let mut n = Normaliser::new(ontology, &universal, poll, mentions, copies);
     n.expand_up_to = options.expand_at_most_up_to.min(Options::MAX_EXPANSION);
     n.exact_provenance = options.exact_provenance;
     n.max_clause_variables = options.max_clause_variables;
@@ -371,12 +375,13 @@ struct Normaliser<'a, 's> {
 
 impl<'a, 's> Normaliser<'a, 's> {
     /// `extra`: role inclusions beside the ontology's, each with its axiom; `mentions`: the
-    /// ontology's.
+    /// ontology's; `copies`: its classes and ranges, copied to intern into.
     fn new(
         ontology: &'a Ontology,
         extra: &[(Vec<ObjProp>, ObjProp, usize)],
         poll: &'a mut Poll<'s>,
         mentions: Mentions,
+        copies: (Interner<ClassExpr>, Interner<DataRange>),
     ) -> Self {
         let mut n = Self {
             ontology,
@@ -387,8 +392,8 @@ impl<'a, 's> Normaliser<'a, 's> {
             flattened: HashSet::default(),
             split: HashSet::new(),
             distributed: HashMap::new(),
-            classes: ontology.classes.clone(),
-            ranges: ontology.ranges.clone(),
+            classes: copies.0,
+            ranges: copies.1,
             out: Normalised::default(),
             queue: Vec::new(),
             positive: HashMap::new(),

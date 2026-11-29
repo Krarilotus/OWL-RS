@@ -12,9 +12,9 @@
 
 use nrese_exec::{BudgetExceeded, Envelope, Reservation};
 use nrese_owl::Normalised;
-pub use nrese_owl::bytes::ontology_bytes;
 pub(crate) use nrese_owl::bytes::table;
 use nrese_owl::bytes::{interner, vec};
+pub use nrese_owl::bytes::{ontology_bytes, ontology_bytes_within};
 
 /// Why a DL task stopped when the request's envelope had no room for it: as
 /// [`crate::limits::Limit::Envelope`] reports it.

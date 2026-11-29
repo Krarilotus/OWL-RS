@@ -382,15 +382,14 @@ fn prepared_stopped_at(
 }
 
 /// Spec (`Prepared::new_within`: its program compiled a unit a clause, fact and individual,
-/// polled by the task's stop every `nrese_exec::POLL_UNITS`): 300,000 role assertions
-/// between two individuals are some 73 polls of the program's facts and little else, and a
-/// stop at the 40th ends the compile inside them, with the stop and no poll after it.
+/// polled by the task's stop every `nrese_exec::POLL_UNITS`): one axiom making 800
+/// individuals pairwise different is 319,600 facts, some 78 polls of the program's facts
+/// and little else, and a stop at the 40th ends the compile inside them, with the stop and
+/// no poll after it.
 #[test]
 fn a_stop_inside_the_programs_facts_ends_the_compile_there() {
     let mut b = Build::default();
-    for i in 0..300_000 {
-        b.role_assertion(10_000 + i, 1_000, 1_001);
-    }
+    b.axiom(Axiom::DifferentIndividuals((1_000..1_800).collect()));
     let (answer, polls) = prepared_stopped_at(&b, &[], 40);
     assert_eq!(answer, Err(nrese_exec::Stop::Cancelled));
     assert_eq!(polls, 40, "no poll after the stop");
@@ -407,4 +406,19 @@ fn a_stop_inside_the_probe_classes_ends_the_compile_there() {
     let (answer, polls) = prepared_stopped_at(&b, &classes, 40);
     assert_eq!(answer, Err(nrese_exec::Stop::Cancelled));
     assert_eq!(polls, 40, "no poll after the stop");
+}
+
+/// Spec (`Program::compile_within`: the stages before the clauses, the numbers' extraction
+/// among them, a unit an axiom of the task's poll): 500,000 declarations are some 244 polls
+/// of the extraction's two passes, then some 122 of the non-simple properties' walk, and a
+/// stop at the 200th poll ends the compile inside the extraction.
+#[test]
+fn a_stop_inside_the_compiles_stages_ends_it_there() {
+    let mut b = Build::default();
+    for i in 0..500_000 {
+        b.axiom(Axiom::Declaration(nrese_owl::EntityKind::Class, 10_000 + i));
+    }
+    let (answer, polls) = prepared_stopped_at(&b, &[], 200);
+    assert_eq!(answer, Err(nrese_exec::Stop::Cancelled));
+    assert_eq!(polls, 200, "no poll after the stop");
 }

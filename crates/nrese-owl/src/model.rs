@@ -137,6 +137,14 @@ impl DataTerms {
             self.iris.entry(*t).or_insert_with(|| i.clone());
         }
     }
+
+    /// A copy, each term a unit of `poll`'s.
+    pub fn cloned_within(&self, poll: &mut crate::Poll<'_>) -> Result<Self, nrese_exec::Stop> {
+        Ok(Self {
+            literals: poll.collect(self.literals.iter().map(|(t, l)| (*t, l.clone())))?,
+            iris: poll.collect(self.iris.iter().map(|(t, i)| (*t, i.clone())))?,
+        })
+    }
 }
 
 /// What an entity is declared as.
@@ -260,6 +268,14 @@ impl<T: Clone + Eq + Hash> Interner<T> {
 
     pub fn is_empty(&self) -> bool {
         self.values.is_empty()
+    }
+
+    /// A copy, each value a unit of `poll`'s, twice (its slot and its id).
+    pub fn cloned_within(&self, poll: &mut crate::Poll<'_>) -> Result<Self, nrese_exec::Stop> {
+        Ok(Self {
+            values: poll.collect(self.values.iter().cloned())?,
+            ids: poll.collect(self.ids.iter().map(|(v, &id)| (v.clone(), id)))?,
+        })
     }
 }
 

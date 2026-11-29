@@ -1643,10 +1643,6 @@ fn afresh(store: &StoreService, snapshot: &Snapshot) -> Rebuilt {
         Err(_) => return refused("the revision"),
     };
     let anonymous = Some(anonymous_report(&ontology));
-    PublicationBasis::record_left_out(
-        snapshot,
-        super::query::left_out(&ontology, &super::consistency::nameless),
-    );
     let deadline = Deadline::after(store.config().dl.timeout);
     let memory = store.memory_stop();
     // Whether the memory watch stopped U1: then it is refused, never kept (REAS-3, C17).
@@ -1659,11 +1655,15 @@ fn afresh(store: &StoreService, snapshot: &Snapshot) -> Rebuilt {
                 true
             })
     };
-    // The route, its signature and the normalisation polled on the read's deadline and the
-    // memory watch, as U1's build is ([`nrese_exec::POLL_UNITS`]'s rule).
+    // What the reader left out (recorded for the route), the route, its signature and the
+    // normalisation polled on the read's deadline and the memory watch, as U1's build is
+    // ([`nrese_exec::POLL_UNITS`]'s rule): stopped, nothing is recorded.
     let early = || stops(&deadline);
     let prepared = (|| -> Result<_, nrese_exec::Stop> {
         let mut poll = nrese_owl::Poll::new(&early)?;
+        let nameless = &super::consistency::nameless;
+        let left_out = super::query::left_out(&ontology, nameless, &mut poll)?;
+        PublicationBasis::record_left_out(snapshot, left_out);
         if routed_to_rules_within(&ontology, &mut poll)? && !store.lists_left_out(snapshot) {
             let lookup =
                 |iri: &str| snapshot.lookup(nrese_rdf::NamedNodeRef::new_unchecked(iri).into());

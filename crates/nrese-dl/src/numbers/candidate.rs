@@ -10,9 +10,11 @@
 //! only layer 4's validator may turn a candidate into "consistent", and a construction that
 //! fails falls back to the search, never to "inconsistent".
 
-use hashbrown::HashMap;
-use nrese_owl::Term;
+use hashbrown::{HashMap, HashSet};
+use nrese_exec::Stop;
+use nrese_owl::{Poll, Term};
 
+use super::Ticks;
 use super::closure::Counts;
 use super::problem::{Dir, Expr, NumberProblem};
 
@@ -52,38 +54,65 @@ impl CompressedModelCandidate {
 
 /// A candidate for `p`'s counts, if one can be built.
 pub fn construct(p: &NumberProblem, counts: &Counts) -> Option<CompressedModelCandidate> {
+    construct_within(p, counts, &mut Poll::unstopped()).expect("never stops")
+}
+
+/// [`construct`], each inclusion, assertion, count, proxy, domain and block a unit of
+/// `poll`'s, and in the labels' fixpoint each inclusion's proxy: a stop is the `Err`.
+pub fn construct_within(
+    p: &NumberProblem,
+    counts: &Counts,
+    poll: &mut Poll<'_>,
+) -> Result<Option<CompressedModelCandidate>, Stop> {
+    let mut ticks = Ticks::new(poll);
+    let candidate = built(p, counts, &mut ticks);
+    ticks.end(candidate)
+}
+
+/// [`construct_within`]'s work, counted by `ticks`: a stop ends it with `None`.
+fn built(
+    p: &NumberProblem,
+    counts: &Counts,
+    ticks: &mut Ticks<'_, '_>,
+) -> Option<CompressedModelCandidate> {
     if !p.complete() {
         return None;
     }
     // Singleton classes and their individuals.
-    let singleton: HashMap<Term, Term> = p
-        .inclusions
-        .iter()
-        .filter_map(|i| match (i.sub, i.sup) {
-            (Expr::Class(c), Expr::Nominal(a)) => Some((c, a)),
-            _ => None,
-        })
-        .collect();
+    let mut singleton: HashMap<Term, Term> = HashMap::new();
+    let mut singles: HashSet<Term> = HashSet::new();
+    for i in &p.inclusions {
+        ticks.tick(1)?;
+        if let (Expr::Class(c), Expr::Nominal(a)) = (i.sub, i.sup) {
+            singleton.insert(c, a);
+        }
+    }
+    for &a in singleton.values() {
+        ticks.tick(1)?;
+        singles.insert(a);
+    }
     // Every asserted individual must be a singleton class's: an individual of its own
     // would need its own proxy, and its successors.
-    if p.assertions
-        .iter()
-        .any(|&(_, a, _)| !singleton.values().any(|&b| b == a))
-    {
-        return None;
+    for &(_, a, _) in &p.assertions {
+        ticks.tick(1)?;
+        if !singles.contains(&a) {
+            return None;
+        }
     }
     let mut proxies: Vec<Proxy> = Vec::new();
     let mut of_class: HashMap<Term, usize> = HashMap::new();
-    let mut sized: Vec<(Term, u64)> = counts
-        .values
-        .iter()
-        .filter_map(|(u, &v)| match u {
-            super::closure::Unknown::Size(c) if v > 0 => Some((*c, v)),
-            _ => None,
-        })
-        .collect();
-    sized.sort_unstable();
+    let mut sized: Vec<(Term, u64)> = Vec::new();
+    for (u, &v) in &counts.values {
+        ticks.tick(1)?;
+        if let super::closure::Unknown::Size(c) = u
+            && v > 0
+        {
+            sized.push((*c, v));
+        }
+    }
+    ticks.sort(&mut sized)?;
     for (c, v) in sized {
+        ticks.tick(1)?;
         of_class.insert(c, proxies.len());
         proxies.push(Proxy {
             classes: vec![c],
@@ -92,22 +121,24 @@ pub fn construct(p: &NumberProblem, counts: &Counts) -> Option<CompressedModelCa
         });
     }
     // One block per property with known edges, domain and range.
-    let domain: HashMap<Dir, Term> = p
-        .domains
-        .iter()
-        .filter_map(|&(d, c, _)| c.map(|c| (d, c)))
-        .collect();
+    let mut domain: HashMap<Dir, Term> = HashMap::new();
+    for &(d, c, _) in &p.domains {
+        ticks.tick(1)?;
+        domain.extend(c.map(|c| (d, c)));
+    }
     let mut blocks = Vec::new();
-    let mut properties: Vec<(Term, u64)> = counts
-        .values
-        .iter()
-        .filter_map(|(u, &v)| match u {
-            super::closure::Unknown::Edges(t) if v > 0 => Some((*t, v)),
-            _ => None,
-        })
-        .collect();
-    properties.sort_unstable();
+    let mut properties: Vec<(Term, u64)> = Vec::new();
+    for (u, &v) in &counts.values {
+        ticks.tick(1)?;
+        if let super::closure::Unknown::Edges(t) = u
+            && v > 0
+        {
+            properties.push((*t, v));
+        }
+    }
+    ticks.sort(&mut properties)?;
     for (t, edges) in properties {
+        ticks.tick(1)?;
         let (Some(from), Some(to)) = (domain.get(&(t, false)), domain.get(&(t, true))) else {
             return None;
         };
@@ -129,10 +160,12 @@ pub fn construct(p: &NumberProblem, counts: &Counts) -> Option<CompressedModelCa
     loop {
         let mut changed = false;
         for i in &p.inclusions {
+            ticks.tick(1)?;
             let Expr::Class(d) = i.sup else {
                 continue;
             };
             for x in 0..candidate.proxies.len() {
+                ticks.tick(1)?;
                 if !candidate.proxies[x].classes.contains(&d) && holds(&candidate, x, i.sub) {
                     candidate.proxies[x].classes.push(d);
                     candidate.proxies[x].classes.sort_unstable();
