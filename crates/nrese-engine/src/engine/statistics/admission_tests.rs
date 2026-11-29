@@ -230,8 +230,8 @@ fn an_unpublished_snapshot_builds_no_sets() {
 ///   one), before the planner's next check.
 /// - Input: sets kept at 600 quads (300 subjects); every unpublished snapshot of
 ///   [`unpublished`] asks for them.
-/// - Expected: each gets the kept sets themselves, with no search, scan step or tombstone word
-///   read.
+/// - Expected: none reads a search, scan step or tombstone word; each over the engine itself
+///   gets the kept sets themselves (one over a view reads that view's statistics).
 #[test]
 fn an_unpublished_snapshot_counts_nothing_for_the_sets() {
     use crate::witness::{self, Site};
@@ -251,11 +251,13 @@ fn an_unpublished_snapshot_counts_nothing_for_the_sets() {
         let before = sites.map(witness::get);
         let sets = snapshot.characteristic_sets_in(MODEL);
         let after = sites.map(witness::get);
-        assert!(sets.is_some_and(|sets| Arc::ptr_eq(&sets, &kept)), "{name}");
         assert_eq!(
             after, before,
             "{name}: searches, probes, scan steps, tombstone words read for the sets"
         );
+        if !name.contains("over") {
+            assert!(sets.is_some_and(|sets| Arc::ptr_eq(&sets, &kept)), "{name}");
+        }
     }
 }
 
