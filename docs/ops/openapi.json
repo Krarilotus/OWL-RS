@@ -723,7 +723,7 @@
             ]
           },
           "report": {
-            "description": "Its report when done. A failed import whose load's effect is known keeps that effect\nand the settling effect beside its `error`.",
+            "description": "Its report when done. A failed import whose load's effect is known keeps it\nbeside its `error`.",
             "type": [
               "object",
               "null"
