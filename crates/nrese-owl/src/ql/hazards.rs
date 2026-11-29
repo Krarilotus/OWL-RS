@@ -3,6 +3,10 @@
 //! whose answers may then be missing. Conservative: a term may be marked that loses
 //! nothing, never the other way round.
 
+#[cfg(test)]
+#[path = "hazards_tests.rs"]
+mod tests;
+
 use std::collections::{HashMap, HashSet, VecDeque};
 
 use super::tbox::{Basic, Type};
@@ -266,15 +270,21 @@ impl Collect<'_> {
     /// Walked with a stack of its own (the nesting depth is no call depth): each
     /// expression's hazards, then its operands', from the left.
     fn walk(&mut self, e: ExprId, place: Place) {
-        let mut stack = vec![(e, place)];
-        while let Some((e, place)) = stack.pop() {
-            self.walk_one(e, place, &mut stack);
+        let mut stack = vec![(e, place, false)];
+        while let Some((e, place, counted)) = stack.pop() {
+            self.walk_one(e, place, counted, &mut stack);
         }
     }
 
     /// One expression of [`Self::walk`]: its own hazards, and its operands onto `stack`,
     /// the first on top.
-    fn walk_one(&mut self, e: ExprId, place: Place, stack: &mut Vec<(ExprId, Place)>) {
+    fn walk_one(
+        &mut self,
+        e: ExprId,
+        place: Place,
+        counted: bool,
+        stack: &mut Vec<(ExprId, Place, bool)>,
+    ) {
         let o = self.o;
         let partial = |c: &mut Self| {
             if let Place::Right(Some(role)) = place {
@@ -294,7 +304,7 @@ impl Collect<'_> {
                 } else {
                     place
                 };
-                stack.extend(parts.iter().rev().map(|&p| (p, inner)));
+                stack.extend(parts.iter().rev().map(|&p| (p, inner, counted)));
             }
             ClassExpr::Or(parts) => {
                 partial(self);
@@ -303,11 +313,11 @@ impl Collect<'_> {
                 } else {
                     place
                 };
-                stack.extend(parts.iter().rev().map(|&p| (p, inner)));
+                stack.extend(parts.iter().rev().map(|&p| (p, inner, counted)));
             }
             ClassExpr::Not(inner) => {
                 partial(self);
-                stack.push((*inner, Place::Left));
+                stack.push((*inner, Place::Left, counted));
             }
             ClassExpr::OneOf(_) => partial(self),
             // On the left, `≥ 0 R.C` is `⊤` and `≥ n R.C` for n ≥ 2 isn't read (`Tbox`'s
@@ -316,7 +326,7 @@ impl Collect<'_> {
             ClassExpr::Min(n, p, f) if *n != 1 && matches!(place, Place::LeftTop | Place::Left) => {
                 if *n >= 2 || place == Place::Left {
                     self.found.push(Hazard::LeftMinimum(p.named()));
-                    stack.push((*f, Place::Left));
+                    stack.push((*f, Place::Left, counted));
                 }
             }
             ClassExpr::Some(p, f) | ClassExpr::Min(_, p, f) => {
@@ -325,24 +335,28 @@ impl Collect<'_> {
                     Place::LeftTop if thing => {}
                     Place::LeftTop | Place::Left => {
                         self.found.push(Hazard::LeftExistential(p.named()));
-                        stack.push((*f, Place::Left));
+                        stack.push((*f, Place::Left, counted));
                     }
-                    Place::Right(_) => stack.push((*f, Place::Right(Some(p.named())))),
+                    Place::Right(_) => stack.push((*f, Place::Right(Some(p.named())), counted)),
                 }
             }
             ClassExpr::Exact(_, p, f) | ClassExpr::Max(_, p, f) => {
                 partial(self);
                 let h = Hazard::Cardinality(p.named());
                 self.found.push(h);
-                let mut counted = Vec::new();
-                terms(o, *f, &mut counted);
-                self.counted.extend(counted.into_iter().map(|t| (t, h)));
-                stack.push((*f, Place::Left));
+                // An outer restriction already recorded every term in this filler.
+                // The first equating hazard for each term wins.
+                if !counted {
+                    let mut filler = Vec::new();
+                    terms(o, *f, &mut filler);
+                    self.counted.extend(filler.into_iter().map(|t| (t, h)));
+                }
+                stack.push((*f, Place::Left, true));
             }
             ClassExpr::All(p, f) => {
                 partial(self);
                 self.found.push(Hazard::Universal(p.named()));
-                stack.push((*f, Place::Left));
+                stack.push((*f, Place::Left, counted));
             }
             ClassExpr::HasValue(p, _) => {
                 partial(self);
@@ -420,6 +434,16 @@ pub(crate) fn hazards(
     read: &Read<'_>,
     basic: &dyn Fn(u32) -> Basic,
 ) -> Hazards {
+    hazards_with_walk(o, types, read, basic, Collect::walk)
+}
+
+fn hazards_with_walk<'a>(
+    o: &'a Ontology,
+    types: &[Type],
+    read: &Read<'_>,
+    basic: &dyn Fn(u32) -> Basic,
+    walk: impl Fn(&mut Collect<'a>, ExprId, Place),
+) -> Hazards {
     let (unread, rl) = (read.unread, read.rl);
     let mut found: Vec<Hazard> = Vec::new();
     // Properties connected by inclusions, inverses, equivalences and chains.
@@ -460,8 +484,8 @@ pub(crate) fn hazards(
                     &mut open_individual,
                     &mut open_generates,
                 );
-                collect.walk(*l, Place::LeftTop);
-                collect.walk(*r, Place::Right(None));
+                walk(&mut collect, *l, Place::LeftTop);
+                walk(&mut collect, *r, Place::Right(None));
                 let left = expr_terms(*l);
                 if matches!(o.class(*r), ClassExpr::Or(_)) {
                     found.extend(left.iter().map(|&c| Hazard::Union(c)));
@@ -488,8 +512,8 @@ pub(crate) fn hazards(
                             &mut open_generates,
                         );
                     }
-                    collect.walk(c, Place::LeftTop);
-                    collect.walk(c, Place::Right(None));
+                    walk(&mut collect, c, Place::LeftTop);
+                    walk(&mut collect, c, Place::Right(None));
                     if matches!(o.class(c), ClassExpr::Or(_)) {
                         found.extend(all.iter().map(|&t| Hazard::Union(t)));
                     }
@@ -512,8 +536,8 @@ pub(crate) fn hazards(
                 }
                 let mut all: Vec<Term> = parts.iter().flat_map(|&c| expr_terms(c)).collect();
                 for &p in parts {
-                    collect.walk(p, Place::LeftTop);
-                    collect.walk(p, Place::Right(None));
+                    walk(&mut collect, p, Place::LeftTop);
+                    walk(&mut collect, p, Place::Right(None));
                 }
                 all.extend(class);
                 edges.push((all.clone(), all));
@@ -547,7 +571,7 @@ pub(crate) fn hazards(
             }
             // The class is read too, as a subclass axiom's right side is.
             Axiom::ObjectPropertyDomain(p, c) | Axiom::ObjectPropertyRange(p, c) => {
-                collect.walk(*c, Place::Right(None));
+                walk(&mut collect, *c, Place::Right(None));
                 let class = expr_terms(*c);
                 edges.push((
                     std::iter::once(p.named()).chain(class.clone()).collect(),
@@ -555,7 +579,7 @@ pub(crate) fn hazards(
                 ));
             }
             Axiom::DataPropertyDomain(p, c) => {
-                collect.walk(*c, Place::Right(None));
+                walk(&mut collect, *c, Place::Right(None));
                 let class = expr_terms(*c);
                 edges.push((std::iter::once(*p).chain(class.clone()).collect(), class));
             }
@@ -592,7 +616,7 @@ pub(crate) fn hazards(
                     asserted.extend(expr_terms(*c).into_iter().map(|t| (t, h)));
                 }
                 found.extend(roles.into_iter().map(Hazard::Asserted));
-                collect.walk(*c, Place::Right(None));
+                walk(&mut collect, *c, Place::Right(None));
             }
             _ => {}
         }
