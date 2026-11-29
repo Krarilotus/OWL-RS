@@ -6,6 +6,7 @@
 //!
 //! [`StoreConfig::shapes_graph`]: crate::StoreConfig::shapes_graph
 
+use std::borrow::Borrow;
 use std::cmp::Ordering;
 use std::fmt::{self, Write as _};
 use std::sync::{Arc, Mutex};
@@ -15,11 +16,13 @@ use nrese_exec::stop::StopSource;
 use nrese_exec::{Budget, BudgetExceeded, ChargedVec, Envelope, Reservation};
 use nrese_rdf::{GraphName, NamedNode, NamedNodeRef, Term};
 use nrese_shacl::{
-    PropertyPath, Selection, ShapeError, Shapes, ValidationReport, ValidationResult, compile,
-    compile_until, validate, validate_changes, validate_shapes_change,
+    PropertyPath, Selection, ShapeError, Shapes, SparqlFreeShapes, StoredRead, ValidationReport,
+    ValidationResult, ValidationView, compile, compile_change_shapes_until, compile_until,
+    validate, validate_changes, validate_shapes_change_with_outcome,
 };
 use nrese_sparql::{CancellationToken, QueryEvaluationError, ReadView, Resources};
 
+use crate::ShaclCause;
 use crate::error::{StoreError, StoreResult};
 use crate::mutation::evidence::{
     Draft, EvidenceView, READABLE_REASON_FRAMING_BYTES, in_readable_graphs,
@@ -31,7 +34,7 @@ use crate::service::StoreService;
 
 #[cfg(test)]
 #[path = "shacl_gate_state_tests.rs"]
-mod gate_state_tests;
+pub(crate) mod gate_state_tests;
 
 /// Where a request's shapes stay while it runs (never committed): this graph, or the first
 /// of `…-1`, `…-2`, … that holds no statement ([`request_shapes_graph`]).
@@ -297,12 +300,11 @@ fn changes_graph(tx: &Transaction<'_>, graph: TermId) -> bool {
 /// whether they can report nothing ([`Shapes::is_vacuous`]), kept with the publication.
 ///
 /// [`EvidenceView::shapes_error`]: crate::mutation::evidence::EvidenceView::shapes_error
-pub(crate) fn check_shapes(
+pub(crate) fn managed_shapes(
     tx: &Transaction<'_>,
     shapes_graph: &str,
     ticket: &MutationTicket,
-    view: &crate::mutation::evidence::EvidenceView<'_, '_>,
-) -> StoreResult<Option<(usize, bool)>> {
+) -> StoreResult<Option<Shapes>> {
     let iri = graph_iri(shapes_graph)?;
     let Some(shapes_id) = tx.lookup(iri.as_ref().into()) else {
         return Ok(None);
@@ -314,28 +316,30 @@ pub(crate) fn check_shapes(
         &tx.pending_snapshot(),
         Selection::asserted(GraphSelector::Exact(shapes_id)),
     )
-    .map(|shapes| Some((shapes.len(), shapes.is_vacuous())))
-    .map_err(|errors| {
-        commit_shapes_error(ticket, errors, |errors| {
-            view.shapes_error(shapes_graph, shapes_error(errors))
-        })
-    })
+    .map(Some)
+    .map_err(|errors| commit_shapes_error(ticket, errors, shapes_error))
+}
+
+pub(crate) enum Introduced {
+    Checked(ValidationReport, Snapshot),
+    Unchecked(ShaclCause, Option<(ValidationReport, Snapshot)>),
 }
 
 /// What the commit in `tx` introduces against the shapes in the graph `shapes_graph` (the
 /// commit gate, C2): the results present after it and not before, over every data graph.
 /// If the commit changes the shapes, both states are validated in full; otherwise only the
-/// focus nodes the changes can affect ([`validate_changes`]). `None` without shapes. The
+/// focus nodes the changes can affect ([`validate_changes`]). The
 /// validations run on the write's `resources`; a stop is the error, never a report.
 pub(crate) fn introduced(
     tx: &Transaction<'_>,
     shapes_graph: &str,
     resources: &Resources,
     ticket: &MutationTicket,
-) -> StoreResult<Option<(ValidationReport, Snapshot)>> {
+    candidate: Option<Shapes>,
+) -> StoreResult<Introduced> {
     let iri = graph_iri(shapes_graph)?;
     let Some(shapes_id) = tx.lookup(iri.as_ref().into()) else {
-        return Ok(None);
+        return Ok(Introduced::Unchecked(ShaclCause::NoShapes, None));
     };
     let changed = || {
         tx.inserted()
@@ -348,31 +352,37 @@ pub(crate) fn introduced(
             .take_while(|_| resources.check().is_ok())
             .collect()
     };
-    let after = tx.pending_snapshot();
+    let after = tx.pending_snapshot_for_validation();
+    #[cfg(test)]
+    crate::service::hooks::run(&crate::service::hooks::AFTER_SHACL_PENDING);
     let report = introduced_in(
         tx,
         tx.base(),
         &after,
-        (shapes_id, Some(ticket)),
+        (shapes_id, Some(ticket), candidate),
         changed,
-        |_| true,
+        Some,
         resources,
     )?;
-    Ok(report.map(|report| (report, after)))
+    Ok(match report {
+        None => Introduced::Unchecked(ShaclCause::NoShapes, None),
+        Some((report, Some(cause))) => Introduced::Unchecked(cause, Some((report, after))),
+        Some((report, None)) => Introduced::Checked(report, after),
+    })
 }
 
 /// [`introduced`] over the views `before` and `after` of the commit in `tx`, with the
 /// `changed` quads of the views; `None` also for shapes `validated` refuses.
-fn introduced_in<A: ReadView + Sync, B: ReadView + Sync>(
+fn introduced_in<V: ValidationView>(
     tx: &Transaction<'_>,
-    before: &A,
-    after: &B,
-    shapes: (TermId, Option<&MutationTicket>),
+    before: &V,
+    after: &V,
+    shapes: (TermId, Option<&MutationTicket>, Option<V::Compiled>),
     changed: impl FnOnce() -> Vec<EncodedQuad>,
-    validated: impl Fn(&Shapes) -> bool,
+    validated: impl Fn(Shapes) -> Option<V::Compiled>,
     resources: &Resources,
-) -> StoreResult<Option<ValidationReport>> {
-    let (shapes_id, ticket) = shapes;
+) -> StoreResult<Option<(ValidationReport, Option<ShaclCause>)>> {
+    let (shapes_id, ticket, candidate) = shapes;
     let compile_error = |errors| match ticket {
         Some(ticket) => commit_shapes_error(ticket, errors, shapes_error),
         None => shapes_error(errors),
@@ -386,18 +396,26 @@ fn introduced_in<A: ReadView + Sync, B: ReadView + Sync>(
         .take_while(|_| resources.check().is_ok())
         .any(|quad| quad.graph == shapes_id);
     resources.check()?;
+    let compiled = |view: &V| {
+        compile_change_shapes_until(view, shapes_selection, cancellation)
+            .ok_or(QueryEvaluationError::Cancelled)
+            .map(|result| result.map(&validated))
+    };
     if shapes_changed {
-        let shapes_after = compile_until(after, shapes_selection, cancellation)
-            .ok_or(QueryEvaluationError::Cancelled)?
-            .map_err(compile_error)?;
+        let shapes_after = match candidate {
+            Some(shapes) => Some(shapes),
+            None => compiled(after)?.map_err(compile_error)?,
+        };
         // Shapes that didn't compile before had no results.
-        let shapes_before = compile_until(before, shapes_selection, cancellation)
-            .ok_or(QueryEvaluationError::Cancelled)?
-            .ok();
-        if !validated(&shapes_after) || shapes_before.as_ref().is_some_and(|s| !validated(s)) {
+        let shapes_before = compiled(before)?.ok();
+        let Some(shapes_after) = shapes_after else {
+            return Ok(None);
+        };
+        if matches!(shapes_before, Some(None)) {
             return Ok(None);
         }
-        let report = validate_shapes_change(
+        let shapes_before = shapes_before.flatten();
+        let (report, clean) = validate_shapes_change_with_outcome(
             before,
             shapes_before.as_ref(),
             after,
@@ -405,20 +423,26 @@ fn introduced_in<A: ReadView + Sync, B: ReadView + Sync>(
             data,
             resources,
         )?;
-        return Ok(Some(report));
+        let cause = if shapes_after.borrow().is_vacuous() {
+            Some(ShaclCause::NoShapes)
+        } else if !clean {
+            Some(ShaclCause::ShapesChange)
+        } else {
+            None
+        };
+        return Ok(Some((report, cause)));
     }
-    let shapes = compile_until(before, shapes_selection, cancellation)
-        .ok_or(QueryEvaluationError::Cancelled)?
-        .map_err(compile_error)?;
+    let Some(shapes) = compiled(before)?.map_err(compile_error)? else {
+        return Ok(None);
+    };
     // A shapes graph with only `sh:entailment` still makes every validation fail.
-    if shapes.is_vacuous() || !validated(&shapes) {
+    if shapes.borrow().is_vacuous() {
         return Ok(None);
     }
     let changed = changed();
     resources.check()?;
-    Ok(Some(validate_changes(
-        before, after, &shapes, data, &changed, resources,
-    )?))
+    let report = validate_changes(before, after, &shapes, data, &changed, resources)?;
+    Ok(Some((report, None)))
 }
 
 /// A result as a refusal names it: its focus node and component, and its messages
@@ -684,7 +708,7 @@ pub(crate) fn reported(mut report: ValidationReport) -> String {
 
 /// The SHACL reason a restricted committer's view shows: the results the commit introduces
 /// in the statements asserted in graphs it may read, against the shapes of the shapes
-/// graph, if it may read that ([`crate::mutation::evidence::Readable`]). `None` if there
+/// graph, if it may read that. `None` if there
 /// are none, that isn't known within `resources`, or the shapes use SHACL-SPARQL, whose
 /// queries the view can't confine (D16-065).
 pub(crate) fn view_reason(
@@ -697,10 +721,10 @@ pub(crate) fn view_reason(
 ) -> Option<Draft> {
     let tx = view.tx();
     let shapes_id = tx.lookup(graph_iri(shapes_graph).ok()?.as_ref().into())?;
+    let access = view.access()?;
     if !view.graph(shapes_id) {
         return None;
     }
-    let before = view.readable(tx.base(), resources)?;
     let changed = || {
         tx.inserted()
             .chain(tx.deleted())
@@ -708,7 +732,6 @@ pub(crate) fn view_reason(
             .filter(|quad| view.graph(quad.graph))
             .collect()
     };
-    let core = |shapes: &Shapes| !shapes.uses_sparql();
     // Reuse the SHACL gate's indexed snapshot. After an earlier refusal, build one
     // for the whole evidence pass so each pattern read can use its indexes.
     let built;
@@ -721,14 +744,16 @@ pub(crate) fn view_reason(
         }
     };
     resources.check().ok()?;
-    let after = view.readable(pending, resources)?;
-    let report = introduced_in(
+    let allows_before = |graph| access.allows_id(tx.base(), graph);
+    let allows_after = |graph| access.allows_id(pending, graph);
+    let stopped = || resources.check().is_err();
+    let (report, _) = introduced_in(
         tx,
-        &before,
-        &after,
-        (shapes_id, None),
+        &StoredRead::new(tx.base(), &allows_before, &stopped),
+        &StoredRead::new(pending, &allows_after, &stopped),
+        (shapes_id, None, None),
         changed,
-        core,
+        SparqlFreeShapes::new,
         resources,
     )
     .ok()??;
@@ -750,7 +775,7 @@ pub struct ShaclGateState {
     /// where a count isn't available ([`Self::not_counted`]).
     pub shapes: Option<usize>,
     /// Whether the shapes can report nothing: no shape and no `sh:entailment`. An enforcing
-    /// gate then accepts every write. `None` where a count isn't available.
+    /// gate then has no validation decision. `None` where a count isn't available.
     pub vacuous: Option<bool>,
     /// Why the shapes weren't counted.
     pub not_counted: Option<String>,
@@ -916,8 +941,7 @@ impl StoreService {
                 gate,
                 severity,
                 shapes = state.shapes,
-                "SHACL gate: no shapes are compiled from the shapes graph, so it checks nothing \
-                 and every write passes it"
+                "SHACL gate: no shapes are compiled from the shapes graph, so it checks nothing"
             ),
             (None, _)
                 if on

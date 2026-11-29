@@ -469,6 +469,91 @@
         ],
         "type": "object"
       },
+      "ImportCause": {
+        "enum": [
+          "import",
+          "rebuild"
+        ],
+        "type": "string"
+      },
+      "ImportEffect": {
+        "oneOf": [
+          {
+            "properties": {
+              "kind": {
+                "enum": [
+                  "nothing_published"
+                ],
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "kind": {
+                "enum": [
+                  "published"
+                ],
+                "type": "string"
+              },
+              "receipt": {
+                "$ref": "#/components/schemas/ImportReceipt"
+              },
+              "revision": {
+                "format": "int64",
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "revision",
+              "receipt",
+              "kind"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "ImportReceipt": {
+        "oneOf": [
+          {
+            "properties": {
+              "kind": {
+                "enum": [
+                  "off"
+                ],
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "cause": {
+                "$ref": "#/components/schemas/ImportCause"
+              },
+              "kind": {
+                "enum": [
+                  "marked"
+                ],
+                "type": "string"
+              }
+            },
+            "required": [
+              "cause",
+              "kind"
+            ],
+            "type": "object"
+          }
+        ]
+      },
       "ImportReport": {
         "properties": {
           "deleted": {
@@ -498,6 +583,9 @@
               "string",
               "null"
             ]
+          },
+          "load_effect": {
+            "$ref": "#/components/schemas/ImportEffect"
           },
           "parsed": {
             "description": "Statements parsed, duplicates included.",
@@ -536,6 +624,7 @@
         },
         "required": [
           "revision",
+          "load_effect",
           "parsed",
           "inserted",
           "deleted",
@@ -634,7 +723,7 @@
             ]
           },
           "report": {
-            "description": "Its report when done. A failed import that stopped unexpectedly after its load\nreturned has one too, with the `revision` the store serves, beside its `error`; one\nwhose step after the load returned an error (its reasoning, say) has the `error` alone.",
+            "description": "Its report when done. A failed import whose load's effect is known keeps it\nbeside its `error`.",
             "type": [
               "object",
               "null"
@@ -836,7 +925,7 @@
             "type": "string"
           },
           "reasoner_reject": {
-            "description": "For a rejected commit (type `reasoner-reject`, `undecided-reject`, `shacl-reject` or\n`commit-reject`): the rule or constraint and any statements shown. For `shacl-reject`,\nthe first listed result's component and focus node, with an empty evidence list."
+            "description": "For a rejected commit (type `reasoner-reject`, `rule-reject`, `undecided-reject`,\n`shacl-reject` or `commit-reject`): the rule or constraint and any statements shown. For\n`shacl-reject`, the first listed result's component and focus node, with an empty evidence list."
           },
           "request_id": {
             "description": "The request's id, as in the `x-request-id` header and the server's log.",
@@ -992,12 +1081,35 @@
         ],
         "type": "object"
       },
+      "ReasoningConsistency": {
+        "properties": {
+          "causes": {
+            "description": "Causes recorded by the assessment.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "verdict": {
+            "description": "The consistency verdict of the published assertions.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "verdict",
+          "causes"
+        ],
+        "type": "object"
+      },
       "ReasoningRun": {
         "properties": {
           "asserted": {
             "format": "int64",
             "minimum": 0,
             "type": "integer"
+          },
+          "consistency": {
+            "$ref": "#/components/schemas/ReasoningConsistency"
           },
           "elapsed_ms": {
             "minimum": 0,
@@ -1031,6 +1143,7 @@
           "revision",
           "asserted",
           "inferred",
+          "consistency",
           "violations",
           "violations_at_least",
           "elapsed_ms"

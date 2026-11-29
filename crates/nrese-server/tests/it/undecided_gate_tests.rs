@@ -10,6 +10,9 @@ use tower::util::ServiceExt;
 use crate::access_control_tests::{policy_of, token};
 use crate::support::{body_text, test_app_with_store_config, test_state_with_store_config};
 
+#[path = "ql_assessment_cases.rs"]
+mod ql_assessment_cases;
+
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
 const DATA: &str = "/dataset/data?default";
@@ -132,29 +135,39 @@ async fn get(app: &axum::Router, path: &str) -> TestResult<Reply> {
     send(app, Method::GET, path, "", "", &[]).await
 }
 
-fn assert_refused(reply: &Reply) -> TestResult {
+fn assert_refused(reply: &Reply, cause: &str) -> TestResult {
     assert_eq!(reply.status, StatusCode::BAD_REQUEST, "{}", reply.body);
     let problem = reply.json()?;
     assert_eq!(
         problem["type"],
         "https://nrese.dev/problems/undecided-reject"
     );
-    assert_eq!(
-        problem["undecided"],
-        json!({
-            "gate": "consistency", "causes": ["no-decider"], "decided_by": "owl2-dl"
-        })
+    let undecided = &problem["undecided"];
+    assert_eq!(undecided["gate"], "consistency");
+    assert_eq!(undecided["decided_by"], "owl2-dl");
+    assert!(
+        undecided["causes"]
+            .as_array()
+            .unwrap()
+            .contains(&json!(cause)),
+        "{problem}"
     );
     Ok(())
 }
 
 fn assert_marked(info: &Value) {
     assert_eq!(info["consistency"], "undecided", "{info}");
-    assert!(info["violations"].is_null(), "{info}");
+    assert_eq!(info["violations"], 0, "{info}");
     let report = &info["undecided"];
     assert_eq!(report["gate"], "consistency");
     assert_eq!(report["disposition"], "marked");
-    assert_eq!(report["causes"], json!(["no-decider"]));
+    assert!(
+        report["causes"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("omitted-positive")),
+        "{report}"
+    );
 }
 
 // Spec. Refuse returns the typed cause and leaves the revision and quad count unchanged.
@@ -165,14 +178,17 @@ async fn refuses_an_undecided_write() -> TestResult {
     }
     let app = app(gate_config()?, ReasoningMode::Owl2Ql)?;
     let before = get(&app, INFO).await?.json()?;
-    assert_refused(&post(&app, DATA, TURTLE, FIXTURE).await?)?;
+    assert_refused(
+        &post(&app, DATA, TURTLE, FIXTURE).await?,
+        "omitted-positive",
+    )?;
     let after = get(&app, INFO).await?.json()?;
     assert_eq!(before["revision"], after["revision"]);
     assert_eq!(before["quad_count"], after["quad_count"]);
     Ok(())
 }
 
-// Spec. The default accepts a clean QL write, reports the undecided cause, and stays ready.
+// Spec. The default accepts an undecided QL write, reports the omission, and stays ready.
 #[tokio::test]
 async fn marks_an_undecided_write_by_default() -> TestResult {
     let app = app(StoreConfig::in_memory(), ReasoningMode::Owl2Ql)?;
@@ -228,7 +244,7 @@ async fn rebuild_and_reopen_preserve_the_verdict() -> TestResult {
     Ok(())
 }
 
-// Spec. Opening a clean store under refuse quarantines its published undecided verdict.
+// Spec. Opening a marked store under refuse quarantines its published undecided verdict.
 #[tokio::test]
 async fn reopening_a_marked_store_under_refuse_quarantines_it() -> TestResult {
     let directory = tempfile::tempdir()?;
@@ -260,7 +276,10 @@ async fn reopening_a_marked_store_under_refuse_quarantines_it() -> TestResult {
     let info = get(&reopened, INFO).await?.json()?;
     assert_eq!(info["consistency"], "undecided", "{info}");
     assert_eq!(info["undecided"]["disposition"], "quarantined");
-    assert_refused(&post(&reopened, DATA, TURTLE, "<urn:ex:d> a <urn:ex:Person> .").await?)
+    assert_refused(
+        &post(&reopened, DATA, TURTLE, "<urn:ex:d> a <urn:ex:Person> .").await?,
+        "omitted-positive",
+    )
 }
 
 // Spec. A bulk load in mark mode records the same report as an ordinary write.
@@ -294,7 +313,10 @@ async fn quarantines_an_import_under_refuse() -> TestResult {
         ready.body
     );
     assert_eq!(ready.json()?["status"], "quarantined");
-    assert_refused(&post(&app, DATA, TURTLE, "<urn:ex:d> a <urn:ex:Person> .").await?)
+    assert_refused(
+        &post(&app, DATA, TURTLE, "<urn:ex:d> a <urn:ex:Person> .").await?,
+        "omitted-positive",
+    )
 }
 
 // Spec. The consistency reason lowers unrelated reads and composes with QL and negation.
@@ -358,7 +380,7 @@ async fn consistency_reason_composes_and_survives_the_cache() -> TestResult {
     Ok(())
 }
 
-// Spec. A restricted reader always gets 403; the restricted writer gets a fixed refusal.
+// Spec. A restricted reader cannot see the whole-store report.
 #[tokio::test]
 async fn restricted_reader_cannot_see_the_report() -> TestResult {
     let app = restricted_app(StoreConfig::in_memory())?;
@@ -368,10 +390,10 @@ async fn restricted_reader_cannot_see_the_report() -> TestResult {
     Ok(())
 }
 
-// Spec. A restricted writer learns only the fixed no-decider cause.
+// Spec. The whole-store refusal does not disclose its causes to a restricted writer.
 #[tokio::test]
-async fn restricted_writer_gets_the_fixed_cause() -> TestResult {
-    if run_with_refuse("restricted_writer_gets_the_fixed_cause")? {
+async fn restricted_writer_gets_no_whole_store_causes() -> TestResult {
+    if run_with_refuse("restricted_writer_gets_no_whole_store_causes")? {
         return Ok(());
     }
     let app = restricted_app(gate_config()?)?;
@@ -384,24 +406,23 @@ async fn restricted_writer_gets_the_fixed_cause() -> TestResult {
         &["writer"],
     )
     .await?;
-    assert_refused(&reply)
+    assert_eq!(reply.status, StatusCode::BAD_REQUEST, "{}", reply.body);
+    let problem = reply.json()?;
+    assert_eq!(problem["type"], "https://nrese.dev/problems/commit-reject");
+    assert!(problem.get("undecided").is_none(), "{problem}");
+    Ok(())
 }
 
-// Spec. An ill-typed literal keeps consistency unknown and outside the undecided gate.
+// Spec. An ill-typed literal leaves the candidate undecided and subject to refuse.
 #[tokio::test]
-async fn ill_typed_literal_keeps_consistency_unknown_under_refuse() -> TestResult {
-    if run_with_refuse("ill_typed_literal_keeps_consistency_unknown_under_refuse")? {
+async fn ill_typed_literal_is_refused_with_its_cause() -> TestResult {
+    if run_with_refuse("ill_typed_literal_is_refused_with_its_cause")? {
         return Ok(());
     }
     let app = app(gate_config()?, ReasoningMode::Owl2Ql)?;
     let data = r#"<urn:s> <urn:p> "abc"^^<http://www.w3.org/2001/XMLSchema#integer> ."#;
     let write = post(&app, DATA, TURTLE, data).await?;
-    assert_eq!(write.status, StatusCode::NO_CONTENT, "{}", write.body);
-    let info = get(&app, INFO).await?.json()?;
-    assert_eq!(info["consistency"], "unknown", "{info}");
-    assert!(info.get("undecided").is_none());
-    assert_eq!(get(&app, READY).await?.status, StatusCode::OK);
-    Ok(())
+    assert_refused(&write, "invalid-literal")
 }
 
 fn restricted_app(config: StoreConfig) -> TestResult<axum::Router> {

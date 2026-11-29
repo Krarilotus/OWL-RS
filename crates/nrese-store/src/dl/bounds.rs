@@ -34,7 +34,7 @@ use nrese_reasoner::ir::Triple;
 
 use super::source;
 use super::upper::{Change, GaveUp, Upper, UpperVersion};
-use crate::{StoreService, service::ReadBasis};
+use crate::{StoreService, service::PublicationBasis};
 
 #[cfg(test)]
 #[path = "bounds_memory_tests.rs"]
@@ -932,7 +932,7 @@ impl Preparation {
                 "rebuilt",
             ),
             Prepared::Unavailable => {
-                let mut base = ReadBasis::upper(base)
+                let mut base = PublicationBasis::upper(base)
                     .expect("the unavailable bound belongs to the base publication");
                 base.last = "kept";
                 base
@@ -969,7 +969,7 @@ pub(crate) fn prepare(
     };
     // U1 at the base, taken under the state and changed without it (U1-I): readers never
     // wait for a commit's (parallel) change.
-    let compiled = ReadBasis::upper(tx.base()).map(|u| u.compiled);
+    let compiled = PublicationBasis::upper(tx.base()).map(|u| u.compiled);
     let current = lock(&store.dl().bounds.state)
         .as_ref()
         .filter(|s| s.revision == base && compiled.is_some_and(|id| s.compiled == id))
@@ -1040,7 +1040,7 @@ pub(crate) fn prepare(
                 match change {
                     Ok(Some((version, change))) => {
                         let proves_consistency = version.proves_consistency();
-                        let mut published = ReadBasis::upper(before)
+                        let mut published = PublicationBasis::upper(before)
                             .expect("the delta advances the base publication's upper bound");
                         published.upper = Ok(version);
                         published.last = "delta";
@@ -1440,7 +1440,7 @@ pub(crate) fn view_until(
     let bounds = &store.dl().bounds;
     let key = (
         snapshot.identity(),
-        ReadBasis::of(snapshot).map(|basis| basis.id),
+        PublicationBasis::of(snapshot).map(|basis| basis.id),
     );
     let cached = || {
         lock(&bounds.view)
@@ -1477,7 +1477,7 @@ pub(crate) fn view_until(
 }
 
 fn published_for_read(store: &StoreService, snapshot: &Snapshot) -> Published {
-    if let Some(published) = ReadBasis::upper(snapshot).filter(|u| !u.refused()) {
+    if let Some(published) = PublicationBasis::upper(snapshot).filter(|u| !u.refused()) {
         return published;
     }
     let bounds = &store.dl().bounds;
@@ -1499,7 +1499,7 @@ fn published_for_read(store: &StoreService, snapshot: &Snapshot) -> Published {
         last,
     );
     if !upper.as_ref().is_err_and(|g| g.refused) {
-        let recorded = ReadBasis::record_upper(snapshot, published.clone());
+        let recorded = PublicationBasis::record_upper(snapshot, published.clone());
         if recorded.compiled != published.compiled {
             return recorded;
         }
@@ -1643,7 +1643,7 @@ fn afresh(store: &StoreService, snapshot: &Snapshot) -> Rebuilt {
         Err(_) => return refused("the revision"),
     };
     let anonymous = Some(anonymous_report(&ontology));
-    ReadBasis::record_left_out(
+    PublicationBasis::record_left_out(
         snapshot,
         super::query::left_out(&ontology, &super::consistency::nameless),
     );
@@ -2079,7 +2079,7 @@ pub struct BoundsReport {
 /// The bounds at the latest revision (U1 built afresh if it doesn't describe it).
 pub(crate) fn report(store: &StoreService) -> BoundsReport {
     let (snapshot, view) = self::view(store);
-    let current = ReadBasis::upper(&snapshot);
+    let current = PublicationBasis::upper(&snapshot);
     let last = current.as_ref().map_or("read", |s| s.last);
     let upper = current.as_ref().and_then(|s| s.upper.as_ref().ok());
     let literals_by_value = upper.map_or(0, |u| u.literals_by_value);
@@ -2104,7 +2104,7 @@ pub(crate) fn report(store: &StoreService) -> BoundsReport {
 fn diagnostic_upper(store: &StoreService, afresh: bool) -> Option<UpperVersion> {
     if !afresh {
         let (snapshot, _) = view(store);
-        return ReadBasis::upper(&snapshot)?.upper.ok();
+        return PublicationBasis::upper(&snapshot)?.upper.ok();
     }
     let snapshot = store.engine().snapshot();
     // Shared ids (dictionary lifecycle V1): a decoder taken after the build reads them.

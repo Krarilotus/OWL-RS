@@ -66,7 +66,7 @@ pub enum StoreError {
     /// A recomputation published its inferred statements, then couldn't record them (the
     /// reasoning state file): the store holds the new inferences, unrecorded.
     #[error("the inferences were recomputed and published, but not recorded: {0}")]
-    InferencesNotRecorded(Box<StoreError>),
+    InferencesNotRecorded(#[source] Box<StoreError>),
     /// A long operation stopped because the process reached its memory limit
     /// ([`crate::StoreConfig::process_memory_bytes`]); nothing of it was applied.
     #[error(
@@ -87,6 +87,10 @@ pub enum StoreError {
     /// committed.
     #[error("the load was cancelled; nothing of it was committed")]
     LoadCancelled,
+    #[error(
+        "the enforcing SHACL gate cannot check a bulk load. Load with gates.undecided = mark (NRESE_GATES_UNDECIDED=mark) to publish it as not validated."
+    )]
+    ShaclImportRefused,
     #[error(
         "the load completed at published revision {revision}. Its quarantine record couldn't be kept: {reason}.{} Don't send it again.",
         .reason.published_note()
@@ -294,6 +298,7 @@ impl StoreError {
             | Self::InvalidGraphIri(_)
             | Self::RdfParse(RdfParseError::Syntax(_))
             | Self::ShaclShapes(_)
+            | Self::ShaclImportRefused
             | Self::Forbidden(_)
             | Self::Quarantine(_)
             | Self::FileParse { source: RdfParseError::Syntax(_), .. } => true,

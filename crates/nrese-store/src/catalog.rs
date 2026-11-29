@@ -27,7 +27,7 @@ use nrese_reasoner::{ReasonerConfig, ReasonerService, ReasoningMode, UserRules};
 use parking_lot::{Mutex, RwLock};
 use serde::{Deserialize, Serialize};
 
-use crate::{MutationPipeline, StoreConfig, StoreMode, StoreService};
+use crate::{MutationPipeline, RecordPublication, StoreConfig, StoreMode, StoreService};
 
 /// Why the catalogue refused or failed a change.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -230,7 +230,11 @@ impl Effective {
     /// as applied because the saved value didn't change). The setters do nothing for a
     /// value they already have.
     pub fn apply(&self, store: &StoreService) {
-        store.set_ql_rewriting(self.ql_rewriting);
+        self.apply_recording(store, None);
+    }
+
+    fn apply_recording(&self, store: &StoreService, publication: Option<&RecordPublication>) {
+        store.set_ql_rewriting_recording(self.ql_rewriting, publication);
         store.set_search_scope(self.search_scope);
         store.set_reader_corpus_bytes(self.reader_corpus_bytes);
         store.set_outside_profile(self.outside_profile);
@@ -352,23 +356,19 @@ fn tombstone(root: &std::path::Path, id: &str) -> PathBuf {
 }
 
 /// Brings `store`'s inferences in line with `reasoner`: recomputed under its rules, or
-/// cleared without reasoning. A failure says whether the store's inferences changed
-/// (published, then not recorded) or not.
-fn settle(store: &StoreService, reasoner: &ReasonerService) -> Result<(), Unsettled> {
+/// cleared without reasoning.
+fn settle(
+    store: &StoreService,
+    reasoner: &ReasonerService,
+    publication: Option<&RecordPublication>,
+) -> Result<(), CatalogError> {
     match reasoner.config().materialised_program() {
-        Some(program) => store.rematerialise(&program).map(drop),
-        None => store.clear_inferred().map(drop),
+        Some(program) => store
+            .rematerialise_noted(&program, nrese_reasoner::eval::NEVER, publication)
+            .map(drop),
+        None => store.clear_inferred_recording(publication).map(drop),
     }
-    .map_err(|error| Unsettled {
-        published: matches!(error, crate::StoreError::InferencesNotRecorded(_)),
-        error: CatalogError::Store(error.to_string()),
-    })
-}
-
-/// A failed [`settle`]: whether the new inferences were published nonetheless.
-struct Unsettled {
-    published: bool,
-    error: CatalogError,
+    .map_err(|error| CatalogError::Store(error.to_string()))
 }
 
 /// How a removal ended ([`Catalog::delete`]): the repository is gone either way.
@@ -794,6 +794,24 @@ impl Catalog {
         id: &str,
         edit: impl FnOnce(&RepositorySettings) -> Result<RepositorySettings, CatalogError>,
     ) -> Result<(), CatalogError> {
+        self.apply_patch(id, edit, None).map(drop)
+    }
+
+    pub fn patch_recording(
+        &self,
+        id: &str,
+        edit: impl FnOnce(&RepositorySettings) -> Result<RepositorySettings, CatalogError>,
+        publication: RecordPublication,
+    ) -> Result<(RepositorySettings, &'static str), CatalogError> {
+        self.apply_patch(id, edit, Some(publication))
+    }
+
+    fn apply_patch(
+        &self,
+        id: &str,
+        edit: impl FnOnce(&RepositorySettings) -> Result<RepositorySettings, CatalogError>,
+        publication: Option<RecordPublication>,
+    ) -> Result<(RepositorySettings, &'static str), CatalogError> {
         let missing = || CatalogError::NotFound(format!("no repository '{id}'"));
         let repository = self.get(id).ok_or_else(missing)?;
         let _lifecycle = repository.lifecycle.lock();
@@ -854,44 +872,56 @@ impl Catalog {
             // recomputed under it before its write path is published again. If that fails
             // too, the repository serves nothing more until a restart (never old rules over
             // new inferences): its write path stays retired.
+            let local;
+            let recording = if let Some(recording) = &publication {
+                recording
+            } else {
+                local = RecordPublication::default();
+                &local
+            };
             let roll_back = |error: CatalogError| {
-                match settle(&store, previous.reasoner()) {
+                recording.rolled_back();
+                match settle(&store, previous.reasoner(), None) {
                     Ok(()) => restore(),
                     Err(back) => {
-                        self.make_unavailable(id, &store, &back.error.to_string());
+                        self.make_unavailable(id, &store, &back.to_string());
                         return CatalogError::Store(format!(
                             "{error}; the old inferences couldn't be restored ({}): the repository is unavailable until the server restarts",
-                            back.error
+                            back
                         ));
                     }
                 }
                 error
             };
-            match settle(&store, &reasoner) {
+            match settle(&store, &reasoner, Some(recording)) {
                 Ok(()) => {}
                 // One commit that didn't happen: the inferences are the old ones.
-                Err(failed) if !failed.published => {
+                Err(error) if !recording.installed() => {
                     restore();
-                    return Err(failed.error);
+                    return Err(error);
                 }
-                Err(failed) => return Err(roll_back(failed.error)),
-            }
+                Err(error) => return Err(roll_back(error)),
+            };
             match persist() {
                 Ok(()) => {}
                 Err((error, true)) => return Err(error),
                 Err((error, false)) => return Err(roll_back(error)),
             }
-            effective.apply(&store);
+            effective.apply_recording(
+                &store,
+                publication.as_ref().filter(|_| !recording.installed()),
+            );
             Some(MutationPipeline::new(store, Arc::new(reasoner)).prepare_from_start())
         } else {
             persist().map_err(|(error, _)| error)?;
-            effective.apply(repository.pipeline.read().store());
+            effective.apply_recording(repository.pipeline.read().store(), publication.as_ref());
             None
         };
         #[cfg(test)]
         tests::publishing();
         repository.publish(pipeline, settings);
-        Ok(())
+        let (settings, pipeline) = repository.observe();
+        Ok((settings, pipeline.reasoner().mode_name()))
     }
 
     /// Repository `id`'s settings and its write path, as published together

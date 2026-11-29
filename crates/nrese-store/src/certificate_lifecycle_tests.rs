@@ -566,6 +566,49 @@ fn a_query_on_an_inconsistent_ql_publication_reports_the_clash() {
     assert!(claim.reasons.iter().any(|r| r.text.contains("quarantine")));
 }
 
+/// A rules hold ranks before the QL omission reason in the public read claim.
+#[test]
+fn a_rules_hold_ranks_before_the_undecided_ql_reason() {
+    let store = StoreService::new(StoreConfig::in_memory()).unwrap();
+    load(&store, ":A a owl:Class . :a a :A .");
+    let user = nrese_reasoner::UserRules::pie("user.pie",
+        "Prefices { rdf : http://www.w3.org/1999/02/22-rdf-syntax-ns# }\nRules {\nConsistency: require\n  x <rdf:type> <http://example.com/A>\n  ---\n}".to_owned(),
+    ).unwrap();
+    let program = ReasonerConfig::for_mode(ReasoningMode::Owl2Ql)
+        .with_rules(Some(Arc::new(user)))
+        .unwrap()
+        .materialised_program()
+        .unwrap();
+    store.rematerialise(program).unwrap();
+    assert!(store.is_quarantined());
+    assert_eq!(
+        store
+            .publication_report()
+            .claim
+            .ql_report()
+            .unwrap()
+            .verdict,
+        "undecided"
+    );
+    let result = store
+        .execute_query(&SparqlQueryRequest::all(format!(
+            "{PREFIXES} SELECT ?t WHERE {{ :a a ?t }}"
+        )))
+        .unwrap();
+    let claim = result.completeness.unwrap();
+    assert!(
+        claim
+            .consistency_reason()
+            .is_some_and(|reason| reason.contains("quarantine")),
+        "{}",
+        claim.header()
+    );
+    assert_eq!(
+        claim.reasons.first().map(|reason| reason.text.as_str()),
+        claim.consistency_reason()
+    );
+}
+
 /// A complete service decision can report a clash without saying the service result
 /// is incomplete (read contract, consistency independent of coverage).
 #[test]
@@ -1820,13 +1863,9 @@ fn counted() -> nrese_exec::memory::Reading {
     }
 }
 
-/// Under `owl2-ql`, a store far shorter than one poll of the search for an ill-typed literal
-/// (4096 statements), its memory unreadable: the search stops before it starts, so the
-/// consistency is `unknown` and the read isn't `complete`, and nothing is kept. With the memory
-/// readable again, the next need searches, finds none, and the QL no-decider reason applies.
+/// A published QL assessment survives a later failure to read process memory.
 #[test]
-fn an_ill_typed_search_stopped_before_it_starts_keeps_nothing_and_the_next_need_searches() {
-    use crate::ConsistencyStatus::{Undecided, Unknown};
+fn a_ql_read_keeps_its_published_assessment_without_sampling_memory() {
     let store = StoreService::new(StoreConfig::in_memory())
         .expect("store")
         .with_capacity(counted);
@@ -1836,26 +1875,13 @@ fn an_ill_typed_search_stopped_before_it_starts_keeps_nothing_and_the_next_need_
     let stopped = (store.consistency(), status(&store, READ));
     READINGS.set(None);
     let again = (store.consistency(), status(&store, READ));
-    assert!(
-        stopped.0 == Unknown && !stopped.1.starts_with("complete"),
-        "stopped: {stopped:?}"
-    );
-    assert!(
-        again.0
-            == Undecided {
-                violations: 0,
-                why: crate::WhyUndecided::NoQlDecider,
-            }
-            && again.1.starts_with("sound-only")
-            && again.1.contains("consistency:"),
-        "again: {again:?}"
-    );
+    assert_eq!(stopped.0, crate::ConsistencyStatus::Consistent);
+    assert_eq!(stopped, again);
 }
 
-/// A stopped ill-typed search proves nothing even when the rules have found no clash.
-/// Under QL's refuse policy that leaves the write accepted, with consistency unknown.
+/// Resource failure while assessing a QL candidate leaves the publication intact.
 #[test]
-fn a_stopped_ql_literal_check_leaves_the_write_accepted_under_refuse() {
+fn a_stopped_ql_assessment_leaves_the_publication_intact() {
     let store = Arc::new(
         StoreService::new(StoreConfig {
             gates_undecided: crate::UndecidedPolicy::Refuse,
@@ -1869,22 +1895,16 @@ fn a_stopped_ql_literal_check_leaves_the_write_accepted_under_refuse() {
     store.rematerialise(Ruleset::Owl2Ql).expect("reasoned");
     let before = store.current_revision();
 
-    // Let the rules use memory first. The candidate's literal check then cannot get a reading.
-    hooks::AFTER_PREFLIGHT.set(Some(Box::new(|| READINGS.set(Some(1)))));
+    // The request loses its memory reading after preflight, with a published basis still held.
+    hooks::AFTER_PREFLIGHT.set(Some(Box::new(|| READINGS.set(Some(0)))));
     let written = ql.execute_update_str(&format!("{PREFIXES}INSERT DATA {{ :fido a :Dog }}"));
     hooks::AFTER_PREFLIGHT.set(None);
     let status = store.consistency();
     READINGS.set(None);
 
-    assert!(
-        written.is_ok(),
-        "the interrupted check refused: {written:?}"
-    );
-    assert!(
-        store.current_revision() > before,
-        "the write didn't publish"
-    );
-    assert_eq!(status, crate::ConsistencyStatus::Unknown);
+    assert!(written.is_err(), "the interrupted candidate published");
+    assert_eq!(store.current_revision(), before);
+    assert_eq!(status, crate::ConsistencyStatus::Consistent);
 }
 
 /// A stopped ill-typed search proves nothing even when the rules have found no clash.

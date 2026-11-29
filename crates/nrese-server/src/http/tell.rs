@@ -19,7 +19,7 @@ pub async fn execute_tell(
     headers: HeaderMap,
     body: Bytes,
     access: &AccessView,
-) -> Result<StatusCode, ApiError> {
+) -> Result<(StatusCode, HeaderMap), ApiError> {
     state.ensure_serving()?;
     state.policy().enforce_rdf_upload_bytes(body.len())?;
     let target = parse_graph_target(&raw_query)?;
@@ -32,7 +32,7 @@ pub async fn execute_tell(
         payload: body.to_vec(),
     };
 
-    mutation::run(
+    let (_, headers) = mutation::run(
         &state,
         MutationCommand::Tell(request),
         access,
@@ -41,5 +41,5 @@ pub async fn execute_tell(
     )
     .await?;
 
-    Ok(StatusCode::NO_CONTENT)
+    Ok((StatusCode::NO_CONTENT, headers))
 }

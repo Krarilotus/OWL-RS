@@ -1,7 +1,7 @@
 //! Sorted node sets held by the affected walk. The charge follows the storage.
 
 use nrese_engine::TermId;
-use nrese_exec::{Budget, BudgetExceeded, ChargedVec};
+use nrese_exec::{Budget, BudgetExceeded, ChargedVec, POLL_UNITS};
 
 pub(super) struct Reached<'a>(ChargedVec<TermId, &'a Budget>);
 
@@ -22,16 +22,18 @@ impl<'a> Reached<'a> {
     }
 
     pub(super) fn from_unsorted(
-        budget: &'a Budget,
-        nodes: impl IntoIterator<Item = TermId>,
+        mut items: ChargedVec<TermId, &'a Budget>,
+        keep_storage: bool,
     ) -> Result<Self, BudgetExceeded> {
-        let mut items = ChargedVec::new(budget);
-        for node in nodes {
-            items.push(node)?;
-        }
+        let raw_len = items.len();
         items.sort_unstable();
         let mut previous = None;
         items.retain(|&node| previous.replace(node) != Some(node));
+        // The first batch's storage survives while later batches grow. Shrinking
+        // when fewer than half the keys survive avoids holding two raw buffers.
+        if keep_storage && raw_len - items.len() > items.len() {
+            items.shrink_to_fit()?;
+        }
         Ok(Self(items))
     }
 
@@ -56,6 +58,10 @@ impl<'a> Reached<'a> {
         self.0.binary_search(node).is_ok()
     }
 
+    pub(super) fn reserve_exact(&mut self, additional: usize) -> Result<(), BudgetExceeded> {
+        self.0.reserve_exact(additional)
+    }
+
     pub(super) fn union(&mut self, other: Self) -> Result<(), BudgetExceeded> {
         if self.is_empty() {
             *self = other;
@@ -71,20 +77,51 @@ impl<'a> Reached<'a> {
             other.windows(2).all(|pair| pair[0] < pair[1]),
             "union_sorted: the added nodes must be sorted and unique"
         );
+        self.union_sorted_terms(other.iter().copied(), usize::MAX, || Ok(()), || Ok(()))
+            .map(|_| ())
+    }
+
+    /// Merge a sorted, unique batch, or return false if its union would exceed `limit`.
+    /// Count growth before allocating so a cutoff keeps the existing storage.
+    pub(super) fn union_sorted_terms<E: From<BudgetExceeded>>(
+        &mut self,
+        mut other: impl DoubleEndedIterator<Item = TermId> + ExactSizeIterator + Clone,
+        limit: usize,
+        tick: impl Fn() -> Result<(), E>,
+        check: impl Fn() -> Result<(), E>,
+    ) -> Result<bool, E> {
+        if other.len() > limit {
+            return Ok(false);
+        }
         if self.is_empty() {
-            return self.0.extend_from_slice(other);
+            check()?;
+            self.0.reserve_exact(other.len())?;
+            check()?;
+            while other.len() != 0 {
+                let count = other.len().min(POLL_UNITS as usize);
+                self.0.extend_bounded(count, other.by_ref().take(count))?;
+                check()?;
+            }
+            return Ok(true);
         }
         // Count new nodes first so an overlapping set is only charged for actual growth.
-        let mut left = self.0.iter().peekable();
-        let added = other
-            .iter()
-            .filter(|&node| {
-                while left.next_if(|&earlier| earlier < node).is_some() {}
-                left.peek() != Some(&node)
-            })
-            .count();
+        let room = limit - self.len();
+        let mut left = self.0.iter().copied().peekable();
+        let mut added = 0;
+        for node in other.clone() {
+            tick()?;
+            while left.next_if(|&earlier| earlier < node).is_some() {
+                tick()?;
+            }
+            if left.peek() != Some(&node) {
+                if added == room {
+                    return Ok(false);
+                }
+                added += 1;
+            }
+        }
         if added == 0 {
-            return Ok(());
+            return Ok(true);
         }
 
         // Merge from the tail into the reserved space. The prefix that remains when
@@ -92,10 +129,19 @@ impl<'a> Reached<'a> {
         let mut left = self.len();
         let mut end = left + added;
         // Exactly the new nodes: a doubling would hold, and charge, up to twice the set.
+        check()?;
         self.0.reserve_exact(added)?;
-        self.0.resize(end, other[0])?;
-        for &node in other.iter().rev() {
+        let fill = other.clone().next().expect("the batch has new nodes");
+        for start in (left..end).step_by(POLL_UNITS as usize) {
+            check()?;
+            self.0
+                .resize(start + (end - start).min(POLL_UNITS as usize), fill)?;
+        }
+        check()?;
+        for node in other.rev() {
+            tick()?;
             while left > 0 && self.0[left - 1] > node {
+                tick()?;
                 left -= 1;
                 end -= 1;
                 self.0[end] = self.0[left];
@@ -105,7 +151,7 @@ impl<'a> Reached<'a> {
                 self.0[end] = node;
             }
         }
-        Ok(())
+        Ok(true)
     }
 }
 

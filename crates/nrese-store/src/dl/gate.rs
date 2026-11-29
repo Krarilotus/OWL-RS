@@ -186,7 +186,7 @@ pub(crate) fn check_commit(
 /// assertions only: the individuals its added statements mention (empty: it only
 /// removes). `None` otherwise.
 fn assertion_change(tx: &Transaction<'_>) -> Option<HashSet<u64>> {
-    match crate::service::ReadBasis::dl_status(tx.base()) {
+    match crate::service::PublicationBasis::dl_status(tx.base()) {
         Some(DlStatus { consistency, .. }) if consistency.verdict == Verdict::Consistent => {}
         _ => return None,
     }
@@ -287,7 +287,7 @@ fn check_with_budget(
     }
     // Inconsistent after the commit: rejected unless it was so before (quarantine).
     let treatments = &store.config().dl.treatments;
-    let was_inconsistent = match crate::service::ReadBasis::dl_status(tx.base()) {
+    let was_inconsistent = match crate::service::PublicationBasis::dl_status(tx.base()) {
         Some(DlStatus { consistency, .. }) => consistency.verdict == Verdict::Inconsistent,
         // Unread, as undecided: not known to have been inconsistent, so rejected.
         _ => source::read_snapshot(tx.base(), memory, treatments).is_ok_and(|ontology| {

@@ -182,7 +182,7 @@ pub(crate) async fn apply(
     state: &AppState,
     ops: impl Into<nrese_store::StatementOps>,
     access: &AccessView,
-) -> Result<(), ApiError> {
+) -> Result<HeaderMap, ApiError> {
     mutation::run(
         state,
         MutationCommand::Statements(StatementsRequest::new(ops)),
@@ -191,7 +191,7 @@ pub(crate) async fn apply(
         "statement operation exceeded policy timeout",
     )
     .await
-    .map(|_| ())
+    .map(|(_, headers)| headers)
 }
 
 /// [`apply`] of a client transaction's commit, which ends it: so changed rights answer 409.
@@ -204,7 +204,7 @@ pub(crate) async fn commit(state: &AppState, ops: StatementOps, access: &AccessV
     }
 }
 
-type Ended = Result<(), ApiError>;
+type Ended = Result<HeaderMap, ApiError>;
 
 /// A table of terms as SPARQL results, JSON unless the client prefers XML.
 fn table(headers: &HeaderMap, vars: &[&str], rows: Vec<Vec<Option<Term>>>) -> Response {
@@ -429,8 +429,8 @@ pub async fn query_post(
     if form_update || media_type_matches(content_type, "application/sparql-update") {
         let access = guard::update_access(&state, &authenticated).await?;
         let request = update(&state.policy(), &raw, &headers, &body)?;
-        apply(&state, vec![StatementOp::Update(request)], &access).await?;
-        return Ok(StatusCode::NO_CONTENT.into_response());
+        let headers = apply(&state, vec![StatementOp::Update(request)], &access).await?;
+        return Ok((StatusCode::NO_CONTENT, headers).into_response());
     }
     let access = guard::query_access(&state, &authenticated).await?;
     let mut operation =
@@ -509,7 +509,7 @@ pub async fn statements_post(
     raw: RawQuery,
     headers: HeaderMap,
     body: Bytes,
-) -> Result<StatusCode, ApiError> {
+) -> Result<(StatusCode, HeaderMap), ApiError> {
     // Authenticated first; the view is the repository's (workspaces are per repository).
     let identity = guard::enforce_update_write(&state, &authenticated).await?;
     let state = state.for_repository(&id)?;
@@ -523,8 +523,8 @@ pub async fn statements_post(
             contexts: contexts(&pairs(&raw)?)?,
         }
     };
-    apply(&state, vec![op], &access).await?;
-    Ok(StatusCode::NO_CONTENT)
+    let headers = apply(&state, vec![op], &access).await?;
+    Ok((StatusCode::NO_CONTENT, headers))
 }
 
 pub async fn statements_put(
@@ -534,7 +534,7 @@ pub async fn statements_put(
     raw: RawQuery,
     headers: HeaderMap,
     body: Bytes,
-) -> Result<StatusCode, ApiError> {
+) -> Result<(StatusCode, HeaderMap), ApiError> {
     // Authenticated first; the view is the repository's (workspaces are per repository).
     let identity = guard::enforce_update_write(&state, &authenticated).await?;
     let state = state.for_repository(&id)?;
@@ -551,8 +551,8 @@ pub async fn statements_put(
             contexts,
         },
     ];
-    apply(&state, ops, &access).await?;
-    Ok(StatusCode::NO_CONTENT)
+    let headers = apply(&state, ops, &access).await?;
+    Ok((StatusCode::NO_CONTENT, headers))
 }
 
 pub async fn statements_delete(
@@ -560,14 +560,14 @@ pub async fn statements_delete(
     State(state): State<AppState>,
     Path(id): Path<String>,
     raw: RawQuery,
-) -> Result<StatusCode, ApiError> {
+) -> Result<(StatusCode, HeaderMap), ApiError> {
     // Authenticated first; the view is the repository's (workspaces are per repository).
     let identity = guard::enforce_update_write(&state, &authenticated).await?;
     let state = state.for_repository(&id)?;
     let access = guard::view(&state, &identity);
     let pattern = pattern(&pairs(&raw)?)?;
-    apply(&state, vec![StatementOp::RemoveMatching(pattern)], &access).await?;
-    Ok(StatusCode::NO_CONTENT)
+    let headers = apply(&state, vec![StatementOp::RemoveMatching(pattern)], &access).await?;
+    Ok((StatusCode::NO_CONTENT, headers))
 }
 
 pub async fn size(
@@ -729,7 +729,7 @@ pub async fn graph_store_put(
     raw: RawQuery,
     headers: HeaderMap,
     body: Bytes,
-) -> Result<StatusCode, ApiError> {
+) -> Result<(StatusCode, HeaderMap), ApiError> {
     let state = state.for_repository(&id)?;
     graph_store::put_graph(state, authenticated, raw, headers, body).await
 }
@@ -741,7 +741,7 @@ pub async fn graph_store_post(
     raw: RawQuery,
     headers: HeaderMap,
     body: Bytes,
-) -> Result<StatusCode, ApiError> {
+) -> Result<(StatusCode, HeaderMap), ApiError> {
     let state = state.for_repository(&id)?;
     graph_store::post_graph(state, authenticated, raw, headers, body).await
 }
@@ -751,7 +751,7 @@ pub async fn graph_store_delete(
     State(state): State<AppState>,
     Path(id): Path<String>,
     raw: RawQuery,
-) -> Result<StatusCode, ApiError> {
+) -> Result<(StatusCode, HeaderMap), ApiError> {
     let state = state.for_repository(&id)?;
     graph_store::delete_graph(state, authenticated, raw).await
 }
@@ -925,8 +925,8 @@ pub async fn transaction_action(
             let pending = sessions
                 .take(&txid, owner)
                 .ok_or_else(|| ApiError::not_found(format!("no transaction '{txid}'")))?;
-            commit(&state, pending.ops, &access).await?;
-            Ok(StatusCode::OK.into_response())
+            let headers = commit(&state, pending.ops, &access).await?;
+            Ok((StatusCode::OK, headers).into_response())
         }
         "PING" => Ok(text(sessions.idle().as_millis().to_string())),
         // Reads see the transaction's changes (module docs).

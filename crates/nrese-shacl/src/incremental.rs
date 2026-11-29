@@ -19,17 +19,22 @@
 //! changed statement is an `rdfs:subClassOf` (class membership of every node may move).
 //! So is a shape whose affected nodes pass [`MAX_AFFECTED`]. When an active target can
 //! reach a cycle through active shapes, the difference is taken over both full reports.
+//! Changes to equality expansion compare both full reports. Otherwise the walk
+//! reads changed statements through their existing equality classes.
 
+use std::borrow::Borrow;
 use std::cmp::Ordering;
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
-use nrese_engine::{EncodedQuad, GraphSelector, TermId};
-use nrese_exec::{Budget, ChargedMap, ChargedVec, Reservation};
+use nrese_engine::{EncodedQuad, EqualityClasses, GraphSelector, Snapshot, TermId};
+use nrese_exec::{Budget, ChargedMap, ChargedVec, POLL_UNITS, Reservation};
 use nrese_rdf::Term;
 use nrese_sparql::{QueryEvaluationError, ReadView, Resources};
 
+use crate::ValidationView;
 use crate::graph::{GraphView, Selection};
+use crate::input::reader;
 use crate::model::{Constraint, Path, Shape, ShapeRef, Shapes, Target};
 use crate::nested_walk::Suspended;
 use crate::path;
@@ -46,30 +51,52 @@ use reached::Reached;
 
 /// Affected nodes per shape or reverse route pair visits per call before whole-root
 /// validation: following that many nodes back costs about what a full validation does.
-const MAX_AFFECTED: usize = 100_000;
+pub(crate) const MAX_AFFECTED: usize = 100_000;
 
 const RDF_TYPE: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#type";
 const RDFS_SUB_CLASS_OF: &str = "http://www.w3.org/2000/01/rdf-schema#subClassOf";
 
+struct Prepared<'a, V> {
+    reader: &'a V,
+    snapshot: Option<&'a Snapshot>,
+}
+
+fn prepare(
+    view: &impl ValidationView,
+) -> Result<Prepared<'_, impl ReadView + Sync>, QueryEvaluationError> {
+    let snapshot = view.engine_snapshot();
+    if snapshot.is_some_and(Snapshot::reads_canonically) {
+        return Err(QueryEvaluationError::Unsupported(
+            "SHACL validation of canonical equality views".into(),
+        ));
+    }
+    Ok(Prepared {
+        reader: reader(view),
+        snapshot,
+    })
+}
+
 /// The results that `changed` (the statements inserted and deleted, asserted and inferred)
 /// introduce in `data`: results among the affected focus nodes in `after` that no
-/// targeted validation in `before` produced. Both views must share one dictionary (a
+/// targeted validation in `before` produced. A change in equality expansion compares
+/// both full reports. Both views must share one dictionary (a
 /// transaction and its base snapshot do), and `shapes` must be compiled from it.
 ///
 /// Both validations run on `resources` and stop as [`crate::validate`] does: a stop in
 /// either state is the outcome, never a difference of partial results.
-pub fn validate_changes<A: ReadView + Sync, B: ReadView + Sync>(
-    before: &A,
-    after: &B,
-    shapes: &Shapes,
+pub fn validate_changes<V: ValidationView>(
+    before: &V,
+    after: &V,
+    shapes: &V::Compiled,
     data: Selection,
     changed: &[EncodedQuad],
     resources: &Resources,
 ) -> Result<ValidationReport, QueryEvaluationError> {
-    validate_changes_within(
-        before,
-        after,
-        shapes,
+    let before = prepare(before)?;
+    let after = prepare(after)?;
+    validate_prepared_changes(
+        [before, after],
+        shapes.borrow(),
         data,
         changed,
         resources,
@@ -77,18 +104,62 @@ pub fn validate_changes<A: ReadView + Sync, B: ReadView + Sync>(
     )
 }
 
-/// [`validate_changes`] with `route_limit` pair visits for the reverse route searches of
-/// the call, after which their candidates are compared with whole validations.
-fn validate_changes_within<A: ReadView + Sync, B: ReadView + Sync>(
-    before: &A,
-    after: &B,
+fn validate_prepared_changes<V: ReadView + Sync>(
+    views: [Prepared<'_, V>; 2],
     shapes: &Shapes,
     data: Selection,
     changed: &[EncodedQuad],
     resources: &Resources,
     route_limit: usize,
 ) -> Result<ValidationReport, QueryEvaluationError> {
+    let [before, after] = &views;
+    if let Some(report) =
+        validate_data_incrementally(&views, shapes, data, changed, resources, route_limit)?
+    {
+        return Ok(report);
+    }
+    validate_data_full(before.reader, after.reader, shapes, data, resources)
+}
+
+#[cfg(test)]
+pub(crate) fn validate_changes_with_probe<V: ReadView + Sync>(
+    readers: [&V; 2],
+    shapes: &Shapes,
+    data: Selection,
+    changed: &[EncodedQuad],
+    resources: &Resources,
+    route_limit: usize,
+) -> Result<ValidationReport, QueryEvaluationError> {
+    let views = readers.map(|reader| Prepared {
+        reader,
+        snapshot: reader.snapshot(),
+    });
+    validate_prepared_changes(views, shapes, data, changed, resources, route_limit)
+}
+
+/// The affected walk, or `None` when all roots need whole validation.
+fn validate_data_incrementally<V: ReadView + Sync>(
+    [before, after]: &[Prepared<'_, V>; 2],
+    shapes: &Shapes,
+    data: Selection,
+    changed: &[EncodedQuad],
+    resources: &Resources,
+    route_limit: usize,
+) -> Result<Option<ValidationReport>, QueryEvaluationError> {
     resources.check()?;
+    if equality_changes(before.snapshot, after.snapshot) {
+        return Ok(None);
+    }
+    let classes = match before.snapshot {
+        Some(snapshot) if !changed.is_empty() => snapshot
+            .equality_classes_visiting(&|_| resources.check().is_ok())
+            .map_err(|_| QueryEvaluationError::Cancelled)?
+            .filter(|classes| !classes.is_empty()),
+        _ => None,
+    };
+    let (before, after) = (before.reader, after.reader);
+    let classes = classes.as_deref();
+    let default_copies = in_selection(data, TermId::DEFAULT_GRAPH);
     let mut selected = Vec::new();
     for chunk in changed.chunks(CHECK_EVERY) {
         resources.check()?;
@@ -96,21 +167,14 @@ fn validate_changes_within<A: ReadView + Sync, B: ReadView + Sync>(
             chunk
                 .iter()
                 .copied()
-                .filter(|quad| in_selection(data, quad.graph)),
+                .filter(|quad| row_selected(data, *quad, classes, default_copies)),
         );
     }
     let changed = selected;
     if shapes.has_cycles && !changed.is_empty() {
         // A cycle can carry a change arbitrarily far. A finding can also be reached from
         // several targets, so a finding reached by a new route may already be in the report.
-        let (mut results, failures, held) =
-            validate_full_difference(before, Some(shapes), after, shapes, data, resources)?;
-        // Change reports are sets in raw result order.
-        results.sort_unstable();
-        results.dedup();
-        let report = decode(after, shapes, results, failures, resources);
-        drop(held);
-        return report;
+        return Ok(None);
     }
     let graph_before =
         GraphView::new(before, data).with_cancellation(resources.cancellation.as_ref());
@@ -119,9 +183,14 @@ fn validate_changes_within<A: ReadView + Sync, B: ReadView + Sync>(
     let sub_class_of = graph_after.iri(RDFS_SUB_CLASS_OF);
     let mut classes_moved = false;
     if let Some(predicate) = sub_class_of {
+        let class = classes.and_then(|classes| classes.class_of(predicate));
         for chunk in changed.chunks(CHECK_EVERY) {
             resources.check()?;
-            if chunk.iter().any(|q| q.predicate == predicate) {
+            if chunk.iter().any(|q| {
+                q.predicate == predicate
+                    || class
+                        .is_some_and(|members| members.binary_search(&q.predicate.raw()).is_ok())
+            }) {
                 classes_moved = true;
                 break;
             }
@@ -153,16 +222,28 @@ fn validate_changes_within<A: ReadView + Sync, B: ReadView + Sync>(
             let affected = if classes_moved {
                 None
             } else {
-                let seeds = seeds(shapes, shape, &changed, rdf_type, resources, &walk_budget)?;
-                affected(
+                let seeds = seeds(
                     shapes,
                     shape,
-                    seeds.as_slice(),
-                    &graph_before,
-                    &graph_after,
+                    &changed,
+                    rdf_type,
+                    classes,
+                    resources,
                     &walk_budget,
-                )?
-                .filter(|nodes| nodes.len() <= MAX_AFFECTED)
+                )?;
+                match seeds {
+                    Some(seeds) => affected(
+                        shapes,
+                        shape,
+                        seeds.as_slice(),
+                        &graph_before,
+                        &graph_after,
+                        &walk_budget,
+                    )?
+                    .filter(|nodes| nodes.len() <= MAX_AFFECTED),
+                    None if classes.is_some() => return Ok(None),
+                    None => None,
+                }
             };
             resources.check()?;
             let focus = |validator_focus: Vec<TermId>| match &affected {
@@ -253,6 +334,30 @@ fn validate_changes_within<A: ReadView + Sync, B: ReadView + Sync>(
     // The raw results are freed as they are decoded, then their charges returned.
     let report = decode(after, shapes, raw, failures, resources);
     drop((held_after, held_before));
+    report.map(Some)
+}
+
+fn equality_changes(before: Option<&Snapshot>, after: Option<&Snapshot>) -> bool {
+    before
+        .zip(after)
+        .is_some_and(|(before, after)| !before.shares_equality(after))
+}
+
+fn validate_data_full<V: ReadView + Sync>(
+    before: &V,
+    after: &V,
+    shapes: &Shapes,
+    data: Selection,
+    resources: &Resources,
+) -> Result<ValidationReport, QueryEvaluationError> {
+    let ((mut results, failures, held), _) =
+        validate_full_difference(before, Some(shapes), after, shapes, data, resources)?;
+    // Change reports are sets in raw result order.
+    results.sort_unstable();
+    results.dedup();
+    resources.check()?;
+    let report = decode(after, shapes, results, failures, resources);
+    drop(held);
     report
 }
 
@@ -272,34 +377,58 @@ fn validate_changes_within<A: ReadView + Sync, B: ReadView + Sync>(
 /// effect (the result's own, else the shape's) are: compared in place, nothing copied
 /// (`Key`). The comparison's own storage is charged to `resources` before it is filled,
 /// and it checks `resources` as it goes; only the results introduced are decoded.
-pub fn validate_shapes_change<A: ReadView + Sync, B: ReadView + Sync>(
-    before: &A,
-    shapes_before: Option<&Shapes>,
-    after: &B,
-    shapes_after: &Shapes,
+pub fn validate_shapes_change<V: ValidationView>(
+    before: &V,
+    shapes_before: Option<&V::Compiled>,
+    after: &V,
+    shapes_after: &V::Compiled,
     data: Selection,
     resources: &Resources,
 ) -> Result<ValidationReport, QueryEvaluationError> {
-    let (later, failures, held_after) =
-        validate_full_difference(before, shapes_before, after, shapes_after, data, resources)?;
+    validate_shapes_change_with_outcome(before, shapes_before, after, shapes_after, data, resources)
+        .map(|(report, _)| report)
+}
+
+/// The introduced findings, and whether the full validation of `after` found nothing.
+pub fn validate_shapes_change_with_outcome<V: ValidationView>(
+    before: &V,
+    shapes_before: Option<&V::Compiled>,
+    after: &V,
+    shapes_after: &V::Compiled,
+    data: Selection,
+    resources: &Resources,
+) -> Result<(ValidationReport, bool), QueryEvaluationError> {
+    let before = prepare(before)?;
+    let after = prepare(after)?;
+    let (before, after) = (before.reader, after.reader);
+    let shapes_after = shapes_after.borrow();
+    let ((later, failures, held_after), clean) = validate_full_difference(
+        before,
+        shapes_before.map(Borrow::borrow),
+        after,
+        shapes_after,
+        data,
+        resources,
+    )?;
     // The raw results are freed as they are decoded, then their charges returned.
     let report = decode(after, shapes_after, later, failures, resources);
     drop(held_after);
-    report
+    report.map(|report| (report, clean))
 }
 
-fn validate_full_difference<A: ReadView + Sync, B: ReadView + Sync>(
-    before: &A,
+fn validate_full_difference<V: ReadView + Sync>(
+    before: &V,
     shapes_before: Option<&Shapes>,
-    after: &B,
+    after: &V,
     shapes_after: &Shapes,
     data: Selection,
     resources: &Resources,
-) -> Result<validate::Kept, QueryEvaluationError> {
+) -> Result<(validate::Kept, bool), QueryEvaluationError> {
     // Its results are compared only where there were shapes before.
     let compares = shapes_before.is_some();
     let (raw, failures, held_after) =
         validate::validate_raw(after, shapes_after, data, resources, compares)?;
+    let clean = raw.is_empty() && failures.list.is_empty();
     // Declared after their charge, so dropped before it, whatever the outcome.
     let mut later = raw;
     if let Some(shapes_before) = shapes_before
@@ -317,7 +446,7 @@ fn validate_full_difference<A: ReadView + Sync, B: ReadView + Sync>(
         drop(held_before);
         later = kept?;
     }
-    Ok((later, failures, held_after))
+    Ok(((later, failures, held_after), clean))
 }
 
 /// A message in effect, borrowed, as it is compared: a stored one by id, before any a query
@@ -424,7 +553,7 @@ fn introduced(
     }
 }
 
-/// How many keys a comparison handles between two checks of its resources.
+/// How many items the walk and comparison handle between resource checks.
 const CHECK_EVERY: usize = 4096;
 
 fn in_selection(data: Selection, graph: TermId) -> bool {
@@ -436,6 +565,38 @@ fn in_selection(data: Selection, graph: TermId) -> bool {
     selected && !data.excluded.contains(&Some(graph))
 }
 
+fn row_selected(
+    data: Selection,
+    quad: EncodedQuad,
+    classes: Option<&EqualityClasses>,
+    default_copies: bool,
+) -> bool {
+    if in_selection(data, quad.graph) {
+        return true;
+    }
+    let Some(classes) = classes else {
+        return false;
+    };
+    let graph_selected = classes
+        .class_of(quad.graph)
+        .is_some_and(|class| match data.graphs {
+            GraphSelector::Exact(id) => {
+                in_selection(data, id) && class.binary_search(&id.raw()).is_ok()
+            }
+            _ => class
+                .iter()
+                .any(|&id| in_selection(data, TermId::from_raw(id))),
+        });
+    // Inferred rows are in the default graph. A named assertion can hide an expanded
+    // default copy on insertion or show it again on deletion.
+    graph_selected
+        || default_copies
+            && !quad.graph.is_default_graph()
+            && [quad.subject, quad.predicate, quad.object]
+                .into_iter()
+                .any(|term| classes.class_of(term).is_some())
+}
+
 /// The nodes of the changed statements that can matter to `shape`: subjects and objects
 /// of statements whose predicate the shape (with its nested shapes) reads, or that decide
 /// its targets. `None` for any predicate.
@@ -444,31 +605,122 @@ fn seeds<'a>(
     shape: ShapeRef,
     changed: &[EncodedQuad],
     rdf_type: Option<TermId>,
+    classes: Option<&EqualityClasses>,
     resources: &Resources,
     budget: &'a Budget,
-) -> Result<Reached<'a>, QueryEvaluationError> {
+) -> Result<Option<Reached<'a>>, QueryEvaluationError> {
     let mut read = BTreeSet::new();
     let bounded = predicates(shapes, shape, &mut read, resources, budget)?;
     if let Some(rdf_type) = rdf_type {
         read.insert(rdf_type);
     }
+    let cancelled = |_| QueryEvaluationError::Cancelled;
+    let ticker = resources.stop().ticker().map_err(cancelled)?;
+    let tick = || ticker.tick(1).map_err(cancelled);
+    let check = || ticker.check().map_err(cancelled);
     let mut nodes = Reached::new(budget);
-    for chunk in changed.chunks(CHECK_EVERY) {
-        resources.check()?;
-        let batch = Reached::from_unsorted(
-            budget,
-            chunk
-                .iter()
-                .filter(|quad| !bounded || read.contains(&quad.predicate))
-                .flat_map(|quad| [quad.subject, quad.object]),
-        )?;
-        nodes.union(batch)?;
-        // Every seed is itself affected, so this shape will be validated whole.
-        if nodes.len() > MAX_AFFECTED {
-            break;
+    for chunk in changed.chunks(POLL_UNITS as usize) {
+        let mut batch = ChargedVec::new(budget);
+        for quad in chunk {
+            tick()?;
+            let mut matches = !bounded || read.contains(&quad.predicate);
+            if !matches && let Some(class) = classes.and_then(|c| c.class_of(quad.predicate)) {
+                for id in &read {
+                    tick()?;
+                    matches = class.binary_search(&id.raw()).is_ok();
+                    if matches {
+                        break;
+                    }
+                }
+            }
+            if !matches {
+                continue;
+            }
+            if batch.capacity() - batch.len() < 2 {
+                check()?;
+                batch.reserve(2)?;
+                check()?;
+            }
+            // One key per class or singleton, so sorting deduplicates both.
+            let endpoints = [quad.subject, quad.object]
+                .map(|term| classes.map_or(term, |classes| classes.representative(term)));
+            batch.extend_from_slice(&endpoints)?;
+        }
+        check()?;
+        let batch = Reached::from_unsorted(batch, nodes.is_empty())?;
+        check()?;
+        if let Some(classes) = classes {
+            // A reached representative means the entire class is already in nodes.
+            // Count the whole batch before allocating room for any members.
+            let mut room = MAX_AFFECTED - nodes.len();
+            for &term in batch.as_slice() {
+                tick()?;
+                if !nodes.contains(&term) {
+                    let count = classes.members_of(&term.raw()).len();
+                    let Some(left) = room.checked_sub(count) else {
+                        return Ok(None);
+                    };
+                    room = left;
+                }
+            }
+            let mut reserve = MAX_AFFECTED - room - nodes.len();
+            let merge =
+                |nodes: &mut Reached<'a>, term: TermId, skip: usize, reserve: &mut usize| {
+                    let key = term.raw();
+                    let members = classes.members_of(&key);
+                    if members.len() <= 1 {
+                        return Ok(true);
+                    }
+                    // Reserve the batch's full growth once if it expands a class.
+                    // For singletons alone the batch union makes its own reservation.
+                    let additional = std::mem::take(reserve);
+                    if additional != 0 {
+                        check()?;
+                        nodes.reserve_exact(additional)?;
+                        check()?;
+                    }
+                    nodes.union_sorted_terms(
+                        members[skip..].iter().copied().map(TermId::from_raw),
+                        MAX_AFFECTED,
+                        tick,
+                        check,
+                    )
+                };
+            if nodes.is_empty() {
+                nodes = batch;
+                reserve -= nodes.len();
+                if reserve != 0 {
+                    // Classes are sorted with their representative first. Walking the
+                    // original keys backwards leaves the earlier keys in place.
+                    for index in (0..nodes.len()).rev() {
+                        tick()?;
+                        let term = nodes.as_slice()[index];
+                        if !merge(&mut nodes, term, 1, &mut reserve)? {
+                            return Ok(None);
+                        }
+                    }
+                }
+                continue;
+            }
+            for &term in batch.as_slice() {
+                tick()?;
+                if !nodes.contains(&term) && !merge(&mut nodes, term, 0, &mut reserve)? {
+                    return Ok(None);
+                }
+            }
+        }
+        if nodes.is_empty() {
+            nodes = batch;
+        } else if !nodes.union_sorted_terms(
+            batch.as_slice().iter().copied(),
+            MAX_AFFECTED,
+            tick,
+            check,
+        )? {
+            return Ok(None);
         }
     }
-    Ok(nodes)
+    Ok(Some(nodes))
 }
 
 /// Adds the predicates `shape` reads (paths, property pairs, targets) to `read`, through
@@ -578,12 +830,12 @@ impl<'a> AffectedFrame<'a> {
 
 /// The nodes whose validation against `root` (as a focus or value node) `seeds` can
 /// change, in either state; `None` if unbounded. Shape references are acyclic here.
-fn affected<'a, A: ReadView, B: ReadView>(
+fn affected<'a, V: ReadView>(
     shapes: &Shapes,
     root: ShapeRef,
     seeds: &[TermId],
-    before: &GraphView<'_, A>,
-    after: &GraphView<'_, B>,
+    before: &GraphView<'_, V>,
+    after: &GraphView<'_, V>,
     budget: &'a Budget,
 ) -> Result<Option<Reached<'a>>, QueryEvaluationError> {
     if seeds.len() > MAX_AFFECTED || before.cancelled() {
@@ -633,12 +885,12 @@ fn affected<'a, A: ReadView, B: ReadView>(
     }
 }
 
-fn affected_through_path<'a, A: ReadView, B: ReadView>(
+fn affected_through_path<'a, V: ReadView>(
     path: Option<&Path>,
     seeds: &[TermId],
     mut reached: Reached<'a>,
-    before: &GraphView<'_, A>,
-    after: &GraphView<'_, B>,
+    before: &GraphView<'_, V>,
+    after: &GraphView<'_, V>,
     budget: &'a Budget,
 ) -> Result<Option<Reached<'a>>, QueryEvaluationError> {
     let Some(path) = path else {

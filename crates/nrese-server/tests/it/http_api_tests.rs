@@ -780,11 +780,7 @@ async fn query_answers_say_whether_answers_through_existentials_are_complete()
     let response = app.clone().oneshot(query()?).await?;
     assert_eq!(response.status(), StatusCode::OK);
     let completeness = response.headers()["nrese-completeness"].to_str()?;
-    assert!(
-        completeness.starts_with("sound-only; regime=owl2-ql")
-            && completeness.contains("consistency:"),
-        "{completeness}"
-    );
+    assert_eq!(completeness, "complete; regime=owl2-ql");
     // Exposed to a console on another origin (CORS hides unexposed response headers).
     assert_eq!(
         response.headers()["access-control-expose-headers"],

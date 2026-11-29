@@ -110,7 +110,7 @@ fn a_successor_that_really_does_not_fit_drops_u1() {
         )
         .unwrap();
     let before = store.engine().snapshot();
-    let upper = ReadBasis::upper(&before).unwrap().upper.unwrap();
+    let upper = PublicationBasis::upper(&before).unwrap().upper.unwrap();
     let id = |iri| {
         before
             .lookup(nrese_rdf::NamedNodeRef::new_unchecked(iri).into())
@@ -140,7 +140,7 @@ fn a_successor_that_really_does_not_fit_drops_u1() {
     let current = store.engine().snapshot();
     assert!(current.revision() > before.revision());
     assert!(in_view(&current, fact));
-    let published = ReadBasis::upper(&current).unwrap();
+    let published = PublicationBasis::upper(&current).unwrap();
     assert!(published.upper.is_err_and(|g| g.refused));
     assert!(upper.eligible.contains(fact));
     assert_eq!(upper.stack.len(), count);
@@ -151,7 +151,8 @@ fn a_successor_that_really_does_not_fit_drops_u1() {
     let recovered = report(&store);
     assert_eq!(recovered.revision, current.revision());
     assert_eq!(recovered.unavailable, None, "{recovered:?}");
-    let rebuilt = ReadBasis::upper(&current).expect("the pinned revision retains its rebuild");
+    let rebuilt =
+        PublicationBasis::upper(&current).expect("the pinned revision retains its rebuild");
     assert!(rebuilt.upper.is_ok());
     assert_eq!(report(&store).last, "read");
 }
@@ -172,7 +173,7 @@ fn the_cached_ontology_is_charged_with_what_the_bounds_keep() {
     let snapshot = store.engine().snapshot();
     let ontology = super::super::query::ontology_at(&store, &snapshot).unwrap();
     let cached = nrese_dl::memory::ontology_bytes(ontology.value());
-    let stack = ReadBasis::upper(&snapshot)
+    let stack = PublicationBasis::upper(&snapshot)
         .unwrap()
         .upper
         .unwrap()
@@ -371,7 +372,7 @@ fn the_upper_bounds_stack_is_charged_while_it_is_kept() {
     let report = report(&store);
     assert_eq!(report.unavailable, None, "{report:?}");
     let snapshot = store.engine().snapshot();
-    let keys = ReadBasis::upper(&snapshot)
+    let keys = PublicationBasis::upper(&snapshot)
         .unwrap()
         .upper
         .unwrap()

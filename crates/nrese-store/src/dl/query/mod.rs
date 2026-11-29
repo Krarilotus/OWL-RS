@@ -199,7 +199,7 @@ fn consistency_at(
         consistency: checked.clone(),
         left_out: Some(left_out(ontology.value(), &consistency::nameless)),
     };
-    crate::service::ReadBasis::record_dl(snapshot, status.clone());
+    crate::service::PublicationBasis::record_dl(snapshot, status.clone());
     if snapshot.same_version(&store.engine().snapshot()) {
         store.dl().record(status);
     }
@@ -211,7 +211,7 @@ fn consistency_at(
 /// there where it holds an ill-typed literal ([`gate::ILL_TYPED`]) or the search for one stopped
 /// ([`UNCHECKED`], never recorded: a later read searches again).
 fn consistency_known(store: &StoreService, snapshot: &Snapshot, view: &View) -> Option<Verdict> {
-    match crate::service::ReadBasis::dl_status(snapshot) {
+    match crate::service::PublicationBasis::dl_status(snapshot) {
         Some(status) => Some(status.consistency.verdict),
         _ if !(view.proves_consistency || view.rules && super::bounds::rules_prove(snapshot)) => {
             None
@@ -656,7 +656,7 @@ fn reads_differently(store: &StoreService, at: Revision<'_>) -> Option<String> {
     // Named where its commit wrote it: only a reader of every graph is given the status this
     // reason is in (`status_for_its_reader`, service.rs). U1's proof of consistency is no
     // record: it says nothing of what the rules read beyond the ontology (an unused structure).
-    let left_out = crate::service::ReadBasis::left_out(snapshot);
+    let left_out = crate::service::PublicationBasis::left_out(snapshot);
     // A pending read's record is its base's: one that tells nothing says nothing of pending
     // changes that may change what the reader reads (a node typed the ontology reads its
     // statements otherwise, a literal gives an object property a second kind), so it reads
@@ -667,7 +667,7 @@ fn reads_differently(store: &StoreService, at: Revision<'_>) -> Option<String> {
         (Some(None), Some(None)) if keeps_record => return None,
         _ => {}
     }
-    let basis = crate::service::ReadBasis::of(snapshot).filter(|_| !pending);
+    let basis = crate::service::PublicationBasis::of(snapshot).filter(|_| !pending);
     let marked = || basis.map(|basis| basis.omission.lock().unwrap_or_else(|p| p.into_inner()));
     if let Some(why) = marked().and_then(|mark| mark.clone()) {
         return why;
@@ -1296,7 +1296,9 @@ fn conditions(
     if let Some(reason) = told.filter(|_| read.iter().any(literals)) {
         completeness.incomplete(source, reason.to_owned());
     }
-    if let Some(target) = unread_import(snapshot, access) {
+    if (completeness.regime != Some(Owl2Ql) || access.is_some())
+        && let Some(target) = unread_import(snapshot, access)
+    {
         completeness.incomplete(
             source,
             format!(
@@ -1314,30 +1316,11 @@ fn conditions(
                 .to_owned(),
         );
     }
-    let ill_typed = certificate.filter(|_| matches!(completeness.regime, Some(Owl2Dl | Owl2Ql)));
+    let ill_typed = certificate.filter(|_| completeness.regime == Some(Owl2Dl));
     let found = ill_typed.map(|c| {
         let memory = store.memory_stop();
         c.ill_typed(snapshot, &|| memory.exceeded())
     });
-    use crate::{ConsistencyStatus::Undecided, WhyUndecided::NoQlDecider};
-    if completeness.regime == Some(Owl2Ql)
-        && found.is_some()
-        && matches!(
-            store.consistency_at(snapshot, found),
-            Undecided {
-                why: NoQlDecider,
-                ..
-            }
-        )
-    {
-        completeness.incomplete(
-            "consistency",
-            format!(
-                "{}, and inconsistent data entail every answer",
-                NoQlDecider.text(0)
-            ),
-        );
-    }
     match found {
         Some(Some(None)) | None => {}
         Some(None) => completeness.incomplete(source, UNCHECKED.to_owned()),
@@ -1363,13 +1346,6 @@ pub(crate) const UNCHECKED: &str = "the data are not yet checked for an ill-type
                          doesn't admit, so their consistency isn't known";
 
 /// Whether a version reading under `owl2-dl` (`dl`) or under the rules program named `ruleset`
-/// keeps the witness of an ill-typed literal: under `owl2-dl` and a program on `owl2-ql`, user
-/// rules beside it or not (`owl2-ql+custom:…`, its base the name's first part, as the
-/// reasoner reads it), where [`withhold`] reads it, and nowhere else, so no other mode scans.
-pub(crate) fn keeps_ill_typed(dl: bool, ruleset: &str) -> bool {
-    dl || ruleset.split('+').next() == Some("owl2-ql")
-}
-
 /// Whether `id` is an ill-typed literal (RDF 1.1 Concepts §3.3): a datatype of the OWL 2
 /// datatype map, a lexical form outside its lexical space, as the map's owner decides it
 /// (`nrese_xsd::owl::Value::parse`, which the RL datatype rules and the DL reader read too).
@@ -1522,19 +1498,38 @@ fn unread_import(
     snapshot: &Snapshot,
     access: Option<&nrese_sparql::GraphAccess>,
 ) -> Option<String> {
+    unread_imports(snapshot, access, &|| false)
+        .next()
+        .map(|target| {
+            snapshot
+                .decode(target)
+                .map_or_else(|| format!("term {}", target.raw()), |t| t.to_string())
+        })
+}
+
+pub(crate) fn unread_imports<'a>(
+    snapshot: &'a Snapshot,
+    access: Option<&'a nrese_sparql::GraphAccess>,
+    stop: &'a dyn Fn() -> bool,
+) -> impl Iterator<Item = TermId> + 'a {
     let id = |iri: &str| snapshot.lookup(NamedNodeRef::new_unchecked(iri).into());
-    let imports = id("http://www.w3.org/2002/07/owl#imports")?;
-    let readable = |g: TermId| access.is_none_or(|a| a.allows_id(snapshot, g));
-    let held = |pattern: QuadPattern| {
+    let imports = id("http://www.w3.org/2002/07/owl#imports");
+    let readable = move |g: TermId| access.is_none_or(|a| a.allows_id(snapshot, g));
+    let held = move |pattern: QuadPattern| {
         (snapshot.quads_for_pattern_in(ReadModel::Asserted, &pattern)).any(|q| readable(q.graph))
     };
     let (ty, ontology) = (id(RDF_TYPE), id("http://www.w3.org/2002/07/owl#Ontology"));
     let version = id("http://www.w3.org/2002/07/owl#versionIRI");
-    let pattern = any_graph(None, Some(imports), None);
-    (snapshot.quads_for_pattern_in(ReadModel::Asserted, &pattern))
-        .filter(|q| readable(q.graph))
+    imports
+        .into_iter()
+        .flat_map(move |imports| {
+            let pattern = any_graph(None, Some(imports), None);
+            snapshot.quads_for_pattern_in(ReadModel::Asserted, &pattern)
+        })
+        .take_while(move |_| !stop())
+        .filter(move |q| readable(q.graph))
         .map(|q| q.object)
-        .find(|&target| {
+        .filter(move |&target| {
             let built_in = matches!(snapshot.decode(target), Some(Term::NamedNode(iri))
                 if BUILT_IN_ONTOLOGIES.contains(&iri.as_str().trim_end_matches('#')));
             let header = || {
@@ -1544,11 +1539,6 @@ fn unread_import(
             let versioned =
                 || version.is_some_and(|v| held(any_graph(None, Some(v), Some(target))));
             !(built_in || header() || versioned())
-        })
-        .map(|target| {
-            snapshot
-                .decode(target)
-                .map_or_else(|| format!("term {}", target.raw()), |t| t.to_string())
         })
 }
 

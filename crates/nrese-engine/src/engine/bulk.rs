@@ -31,7 +31,10 @@ use parking_lot::{Mutex, MutexGuard};
 use rayon::prelude::*;
 
 use super::spill::{Spill, Spiller};
-use super::{CommitSummary, Inner, ReadModel, Snapshot, Stack, Version, VersionData, Watch};
+use super::{
+    CommitPublication, CommitSummary, Inner, ReadModel, Snapshot, Stack, Version, VersionData,
+    Watch,
+};
 use crate::durability::wal::PendingInstall;
 use crate::durability::{Durable, checkpoint, later};
 use crate::error::{EngineError, EngineResult};
@@ -61,6 +64,7 @@ pub enum BulkMode {
 /// it interned stay unreferenced in the dictionary, as with an aborted transaction.
 pub struct BulkLoad<'e> {
     engine: &'e Inner,
+    publication: Option<CommitPublication<'e>>,
     mode: BulkMode,
     batches: Mutex<Batches>,
     /// Quads per spilled chunk, if the load spills past its memory budget.
@@ -104,6 +108,7 @@ impl<'e> BulkLoad<'e> {
             .map(|budget| (budget as usize / 3 / size_of::<EncodedQuad>()).max(1));
         Self {
             engine,
+            publication: None,
             mode,
             batches: Mutex::default(),
             chunk,
@@ -204,6 +209,11 @@ impl<'e> BulkLoad<'e> {
         self.finish_with(|_| Ok(None))
     }
 
+    /// Notes the revision at installation under the writer slot, for a load that publishes.
+    pub fn note_publication(&mut self, note: CommitPublication<'e>) {
+        self.publication = Some(note);
+    }
+
     /// [`finish`](Self::finish), calling `before_publish` once the load is known to publish,
     /// under its writer slot and before anything of the new version is written (its
     /// checkpoint) or served. A load that changes nothing, or fails before, doesn't call it;
@@ -219,6 +229,7 @@ impl<'e> BulkLoad<'e> {
         }
         let Self {
             engine,
+            publication,
             _slot,
             mode,
             batches,
@@ -282,7 +293,7 @@ impl<'e> BulkLoad<'e> {
         if let Some(spill) = spilled {
             // A load spills only what it holds: it publishes.
             let certificate = before_publish(super::WriterHeld::new())?;
-            return publish_spilled(engine, spill, current, started, certificate);
+            return publish_spilled(engine, spill, current, started, certificate, publication);
         }
         // By radix over the bits the ids use ([`nrese_exec::sort`]).
         nrese_exec::heap::phase("load: sorting");
@@ -427,7 +438,7 @@ impl<'e> BulkLoad<'e> {
             Next::Streamed { certificate, .. } => *certificate = installed,
         }
         let built = started.elapsed();
-        publish(engine, next)?;
+        publish(engine, next, publication)?;
         // The writer slot is held: the latest version is the one just published.
         let summary = CommitSummary {
             asserted: engine.shared.snapshot().asserted_identity(),
@@ -465,6 +476,7 @@ fn publish_spilled(
     current: &Version,
     started: Instant,
     certificate: Option<super::Certificate>,
+    publication: Option<CommitPublication<'_>>,
 ) -> EngineResult<CommitSummary> {
     let revision = current.revision + 1;
     let dictionary_len = engine.shared.dictionary.len();
@@ -473,7 +485,7 @@ fn publish_spilled(
         engine,
         Source::Spilled(spill),
         layout,
-        revision,
+        (revision, publication),
         Stamp {
             previous: current.committed_micros,
         },
@@ -565,7 +577,11 @@ impl Stamp {
 /// under the checkpoint slot, on the caller's pool, and the version installed under the
 /// compaction slot, held for nothing else: a merge or mapped checkpoint published since
 /// `next` was built is replaced (the same statements: the writer slot kept them).
-fn publish(engine: &Inner, next: Next) -> EngineResult<()> {
+fn publish(
+    engine: &Inner,
+    next: Next,
+    publication: Option<CommitPublication<'_>>,
+) -> EngineResult<()> {
     let shared = &engine.shared;
     let (mut next, stamp) = match next {
         Next::Built(version, stamp) => (version, stamp),
@@ -582,7 +598,7 @@ fn publish(engine: &Inner, next: Next) -> EngineResult<()> {
                 engine,
                 source,
                 layout,
-                revision,
+                (revision, publication),
                 stamp,
                 dictionary_len,
                 certificate,
@@ -592,12 +608,16 @@ fn publish(engine: &Inner, next: Next) -> EngineResult<()> {
     };
     let Some(durable) = &shared.durable else {
         let current = shared.versions.load();
+        let revision = next.revision;
         let watch = shared.watch_after_bulk(&current, &next.asserted, next.asserted_content);
         next.committed_micros = stamp.take(shared).0;
         let next = Version::new(watch, next);
         drop(current);
         let compaction = shared.versions.compaction_slot.lock();
         shared.versions.install(next);
+        if let Some(note) = publication {
+            note(revision);
+        }
         drop(compaction);
         shared.versions.notify();
         return Ok(());
@@ -678,6 +698,10 @@ fn publish(engine: &Inner, next: Next) -> EngineResult<()> {
     let mut wal = durable.wal.lock();
     shared.versions.install(next);
     pending.disarm();
+    // If a load ever serves before its checkpoint is durable, move the note to the durable point.
+    if let Some(note) = publication {
+        note(revision);
+    }
     release_covered(&mut wal, durable.root(), revision);
     drop(wal);
     drop(compaction);
@@ -687,6 +711,8 @@ fn publish(engine: &Inner, next: Next) -> EngineResult<()> {
     {
         tracing::warn!(%error, "checkpoint dictionary not mapped; it stays in memory");
     }
+    #[cfg(any(test, feature = "fault-points"))]
+    crate::fault_points::after_bulk_install(durable.root())?;
     Ok(())
 }
 
@@ -697,7 +723,7 @@ fn publish_streamed(
     engine: &Inner,
     mut source: Source,
     layout: Layout,
-    revision: u64,
+    (revision, publication): (u64, Option<CommitPublication<'_>>),
     stamp: Stamp,
     dictionary_len: u64,
     certificate: Option<super::Certificate>,
@@ -727,7 +753,7 @@ fn publish_streamed(
             own: Default::default(),
         };
         let len = next.asserted.len();
-        publish(engine, Next::Built(next, stamp))?;
+        publish(engine, Next::Built(next, stamp), publication)?;
         return Ok(len);
     };
     let _checkpoint = super::admit(&durable.checkpoint_slot, "checkpoint")?;
@@ -814,6 +840,9 @@ fn publish_streamed(
     let mut wal = durable.wal.lock();
     shared.versions.install(next);
     pending.disarm();
+    if let Some(note) = publication {
+        note(revision);
+    }
     release_covered(&mut wal, durable.root(), revision);
     drop(wal);
     drop(compaction);
@@ -821,6 +850,8 @@ fn publish_streamed(
     if let Err(error) = shared.dictionary.rebase(base) {
         tracing::warn!(%error, "checkpoint dictionary not mapped; it stays in memory");
     }
+    #[cfg(any(test, feature = "fault-points"))]
+    crate::fault_points::after_bulk_install(durable.root())?;
     Ok(len)
 }
 
@@ -889,6 +920,7 @@ fn release_covered(wal: &mut crate::durability::wal::Wal, root: &std::path::Path
 /// it without `finish` aborts it.
 pub struct Rematerialisation<'e> {
     engine: &'e Inner,
+    publication: Option<CommitPublication<'e>>,
     /// A bulk phase for the materialisation's life (`budgets.huge_pages = "bulk"`), however
     /// it ends; before the slot, as fields drop in order.
     _huge_pages: HugePagesPhase,
@@ -901,6 +933,7 @@ impl<'e> Rematerialisation<'e> {
         let base = engine.shared.snapshot();
         Self {
             engine,
+            publication: None,
             _huge_pages: HugePagesPhase::begin(),
             _slot: slot,
             base,
@@ -920,6 +953,11 @@ impl<'e> Rematerialisation<'e> {
     /// Proof that this rematerialisation holds the writer slot.
     pub fn writer(&self) -> super::WriterHeld<'_> {
         super::WriterHeld::new()
+    }
+
+    /// Notes the install under the writer slot if the rows, reading or certificate change.
+    pub fn note_publication(&mut self, note: CommitPublication<'e>) {
+        self.publication = Some(note);
     }
 
     /// Replaces the inferred stack with `inferred` (in the default graph). Statements that
@@ -947,6 +985,7 @@ impl<'e> Rematerialisation<'e> {
     ) -> EngineResult<super::Finished<'e>> {
         let Self {
             engine,
+            publication,
             _huge_pages,
             _slot: slot,
             base,
@@ -988,7 +1027,11 @@ impl<'e> Rematerialisation<'e> {
         };
         if inserted + deleted == 0 {
             shared.acknowledge_unchanged()?;
-            shared.install(reading, certificate);
+            shared.install(reading, certificate, publication);
+            #[cfg(any(test, feature = "fault-points"))]
+            if let Some(durable) = &shared.durable {
+                crate::fault_points::after_bulk_install(durable.root())?;
+            }
             let summary = CommitSummary {
                 revision: base.revision(),
                 ..summary
@@ -1021,7 +1064,7 @@ impl<'e> Rematerialisation<'e> {
         let stamp = Stamp {
             previous: current.committed_micros,
         };
-        publish(engine, Next::Built(next, stamp))?;
+        publish(engine, Next::Built(next, stamp), publication)?;
         tracing::info!(
             revision = summary.revision,
             inferred_inserted = summary.inferred_inserted,

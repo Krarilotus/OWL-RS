@@ -97,9 +97,11 @@ Validate RDF data against SHACL shapes, natively and fast enough to run on every
   validating its own readable assertions against the shapes it may read. If the shapes
   graph is unreadable or the shapes use SHACL-SPARQL, this validation supplies no refusal
   details to the restricted committer. See [HTTP problems](../ops/http-api.md#status-codes).
-- **Incremental:** a commit can only change the results of focus nodes it touches. From the inserted and deleted statements (asserted and inferred), the gate computes the affected focus nodes per shape:
-  - subjects and objects of changed statements, carried backwards along each shape's paths to the focus nodes that reach them;
-  - nodes whose target membership changed (a type added or removed).
+- **Incremental:** the gate finds results introduced by inserted and deleted statements, both asserted and inferred.
+  - When equality expansion changes, the validator compares full validation of both views.
+  - With shared equality expansion and strict views, the walk starts from the subject and object classes of changed statements and follows each shape's paths backwards. It tests predicates and graph selection by class, including type and subclass predicates. A named-graph assertion involving a class can also change the visibility of a default-graph copy.
+  - When equality class seeds pass the affected-node limit, the gate compares both full reports.
+  - The validator requires strict views. The store's commit gate and full validation both read strictly under either SPARQL equality answer setting.
 
   It compares results at those foci before and after the change. A result may also have
   been reported at its source shape and focus through another target in the state before.
@@ -138,7 +140,12 @@ Validate RDF data against SHACL shapes, natively and fast enough to run on every
     one-statement change took 2.6 ms under shallow shapes and 3.5 ms under shapes reached
     from several targets, as before the walk. Comparing whole validations takes 56–83 ms.
 - **Existing invalid data** (shapes added later, data loaded in bulk): as with inconsistency, the store reports it and isn't bricked. A commit is rejected for results it introduces, not for ones that were already there.
-- **Changing the shapes graph** recompiles the shapes and revalidates in full.
+- **Changing the shapes graph** recompiles the shapes and revalidates in full. The
+  publication is checked when the new shapes are usable, nonempty and the full result is
+  clean. Otherwise the difference still decides admission and the receipt records why the
+  publication is unchecked.
+- The receipt is installed with the store's publication basis. An import and its settling
+  rebuild each carry their own effect. A reopened store has no recorded gate decision.
 - **Cancellation:** the gate polls the same stop check as commit-path reasoning.
 - **Gate:** on random deltas the reported results equal the full after report less the
   full before report. Incremental validation limits the affected focus and reverse route

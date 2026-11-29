@@ -78,6 +78,48 @@ fn validate(pipeline: &MutationPipeline, graphs: ValidatedGraphs) -> ShaclValida
     validate_with(pipeline, PAYLOAD, graphs)
 }
 
+/// With compact equality, payload Core validation reads the stored default graph.
+/// An unrelated statement in the payload must leave that validation answer unchanged.
+#[test]
+fn request_shapes_read_stored_default_rows_under_compact_equality() {
+    let config = StoreConfig {
+        equality_by_representatives: true,
+        equality_compact: true,
+        ..StoreConfig::in_memory()
+    };
+    let pipeline = MutationPipeline::new(
+        Arc::new(nrese_store::StoreService::new(config).expect("store")),
+        Arc::new(ReasonerService::new(ReasonerConfig::for_mode(
+            ReasoningMode::Owl2Rl,
+        ))),
+    );
+    update(&pipeline, "INSERT DATA { ex:a ex:p ex:o }");
+    update(
+        &pipeline,
+        "INSERT DATA { ex:b <http://www.w3.org/2002/07/owl#sameAs> ex:a }",
+    );
+    let payload = "@prefix ex: <http://example.com/> .
+        @prefix sh: <http://www.w3.org/ns/shacl#> .
+        ex:S sh:targetNode ex:b ; sh:property [ sh:path ex:p ; sh:minCount 1 ] .";
+    let findings = ["", "ex:b ex:p ex:o ."].map(|extra| {
+        validate_with(
+            &pipeline,
+            &format!("{payload} {extra}"),
+            ValidatedGraphs::Default,
+        )
+        .report
+        .results
+        .into_iter()
+        .map(|result| (result.focus_node.to_string(), result.component.to_string()))
+        .collect::<Vec<_>>()
+    });
+    let expected = vec![(
+        "<http://example.com/b>".to_owned(),
+        "<http://www.w3.org/ns/shacl#MinCountConstraintComponent>".to_owned(),
+    )];
+    assert_eq!(findings, [expected.clone(), expected]);
+}
+
 fn validate_with(
     pipeline: &MutationPipeline,
     payload: &str,

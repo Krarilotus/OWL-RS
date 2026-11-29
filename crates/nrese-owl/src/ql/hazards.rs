@@ -116,6 +116,32 @@ pub(crate) fn reads_data_values_within(
 }
 
 impl Hazard {
+    /// The public group that owns this construct.
+    pub fn kind(self) -> &'static str {
+        match self {
+            Self::LeftOut(_) => "left-out",
+            Self::LeftExistential(_) => "left-existential",
+            _ => "outside-profile",
+        }
+    }
+
+    /// The construct itself, independently of the terms on which answers may be missing.
+    pub fn construct(self) -> &'static str {
+        match self {
+            Self::LeftExistential(_) => "qualified someValuesFrom on the left of an axiom",
+            Self::LeftOut(_) => "axiom left out or altered by the reader",
+            _ => "axiom outside the supported OWL 2 QL fragment",
+        }
+    }
+
+    /// The profile that can decide conclusions about this construct.
+    pub fn decided_by(self) -> &'static str {
+        match self {
+            Self::LeftOut(_) | Self::Unread(_) => "owl2-dl where the input is OWL 2 DL",
+            _ => "owl2-dl",
+        }
+    }
+
     /// The property or class it is about; none for [`Self::Equating`].
     pub fn term(self) -> Option<Term> {
         Some(match self {
@@ -208,6 +234,8 @@ impl Hazard {
 /// The hazards of an ontology and the terms they reach.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct Hazards {
+    /// The constructs before selecting a reason for each answer.
+    pub constructs: HashSet<Hazard>,
     /// Terms whose answers may be missing, each with the hazard that reached it.
     pub affected: HashMap<Term, Hazard>,
     /// A hazard that reaches every term (one that can equate individuals).
@@ -414,11 +442,14 @@ pub(crate) fn hazards(
     let mut open_individual: Option<Term> = None;
     // An individual asserted into an anonymous expression the closure doesn't apply.
     let mut asserted_outside: Option<Hazard> = None;
+    let mut constructs = HashSet::new();
+    let mut described = vec![false; o.axioms.len()];
     // Whether such an axiom concludes an existential: anonymous individuals of its own.
     let mut open_generates = false;
     // The terms of expressions individuals are asserted to be in, with an existential.
     let mut asserted: Vec<(Term, Hazard)> = Vec::new();
-    for axiom in &o.axioms {
+    for (i, axiom) in o.axioms.iter().enumerate() {
+        let (first, first_walked) = (found.len(), collect.found.len());
         match axiom {
             Axiom::SubClassOf(l, r) => {
                 open_axiom(
@@ -549,7 +580,9 @@ pub(crate) fn hazards(
                 // which no change of its members alone changes.
                 if !(rl && crate::profile::rl_super(o, *c)) {
                     let named = expr_terms(*c).first().copied().unwrap_or(*a);
-                    asserted_outside.get_or_insert(Hazard::OutsideProfile(named));
+                    let hazard = Hazard::OutsideProfile(named);
+                    asserted_outside.get_or_insert(hazard);
+                    constructs.insert(hazard);
                 }
                 let mut roles = Vec::new();
                 existential_roles(o, *c, &mut roles);
@@ -563,6 +596,13 @@ pub(crate) fn hazards(
             }
             _ => {}
         }
+        let hazards = found[first..].iter().chain(&collect.found[first_walked..]);
+        let qualified_left = hazards
+            .clone()
+            .any(|h| matches!(h, Hazard::LeftExistential(_)));
+        constructs
+            .extend(hazards.filter(|h| !qualified_left || !matches!(h, Hazard::LeftClass(_))));
+        described[i] = found.len() != first || collect.found.len() != first_walked;
     }
     found.extend(collect.found);
     // The ledger: a conclusion the TBox doesn't read leaves the anonymous individuals of
@@ -687,9 +727,15 @@ pub(crate) fn hazards(
             outside_global = Some(name.map_or(Hazard::Equating, Hazard::OutsideProfile));
         }
         let Some(first) = name else {
+            if equality {
+                constructs.insert(Hazard::Equating);
+            }
             continue;
         };
         let h = Hazard::OutsideProfile(first);
+        if !described[i] {
+            constructs.insert(h);
+        }
         outside.extend(concluded.into_iter().map(|t| (t, h, i)));
     }
     // An axiom whose left side any individual may be in meets every anonymous individual,
@@ -793,7 +839,11 @@ pub(crate) fn hazards(
             }
         }
     }
-    Hazards { affected, global }
+    Hazards {
+        constructs,
+        affected,
+        global,
+    }
 }
 
 /// An axiom's links from its premise terms to its conclusion terms, one per direction:

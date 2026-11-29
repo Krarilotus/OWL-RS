@@ -38,7 +38,7 @@ pub use clauses::{
     BodyAtom, Clause, Concept, Facts, Filler, FreshOf, HeadAtom, Normalised, SafeRule, Var,
 };
 pub use diagnostics::{Diagnostic, Strict, Treatment, Treatments};
-pub use functional::{iri_text, literal_text};
+pub use functional::{FunctionalKeys, iri_text, literal_text};
 pub use mapping::{
     BUILTIN_ANNOTATIONS, BuiltinProperties, DECLARATION_KINDS, Ontology, Source, Statement,
     TermKind, Terms, is_shacl_property, may_name_annotation, read, read_beside,

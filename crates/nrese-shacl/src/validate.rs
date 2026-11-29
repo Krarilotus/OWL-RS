@@ -1397,3 +1397,5 @@ fn subclasses<V: ReadView>(
     }
     all
 }
+#[cfg(test)]
+mod tests;
