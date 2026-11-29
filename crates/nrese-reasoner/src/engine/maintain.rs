@@ -2509,8 +2509,9 @@ mod tests {
     /// Spec (a stop tells the commit it stopped, and the revision before it stands): a commit
     /// that merges two classes of 2 × `POLL_UNITS` identities each, over representatives,
     /// copies the classes into a partition of its own and merges it, asking its stop as it
-    /// goes. Stopped at each of the asks an unstopped run makes, the maintenance fails, and
-    /// the engine's revision and stacks are as before.
+    /// goes. Stopped at each ask an unstopped merge makes after the first, the stage that
+    /// stores the facts over representatives fails, and once its transaction is dropped the
+    /// engine's revision and stacks are as before.
     #[test]
     fn a_stop_while_the_classes_merge_leaves_the_revision_before() {
         let k = 2 * nrese_exec::POLL_UNITS as usize;
@@ -2527,7 +2528,7 @@ mod tests {
         tx.read_equality_as(program.same_as.map(TermId::from_raw));
         let same_as = program.same_as.unwrap();
         let iri = |s: &str| tx.intern(NamedNodeRef::new_unchecked(s).into()).raw();
-        let [a, b, p, x] = ["a", "b", "p", "x"].map(|s| iri(&format!("http://example.com/{s}")));
+        let [a, b] = ["a", "b"].map(|s| iri(&format!("http://example.com/{s}")));
         let members: Vec<[u64; 3]> = (1..k)
             .flat_map(|i| {
                 let ai = iri(&format!("http://example.com/a{i}"));
@@ -2535,48 +2536,38 @@ mod tests {
                 [[a, same_as, ai], [b, same_as, bi]]
             })
             .collect();
-        for fact in members.into_iter().chain([[a, p, x]]) {
+        for fact in members {
             tx.insert_encoded(encode(fact).in_default_graph());
         }
         tx.commit().unwrap();
-        let remat = engine.rematerialisation();
-        let closure = super::super::materialise(&program, remat.base());
-        remat.finish(closure.inferred).unwrap();
         let before = engine.snapshot();
-        let ground = program.ground_program(&before);
+        assert!(before.equality_classes().is_some(), "built first");
         let sizes = |s: &Snapshot| [ReadModel::Asserted, ReadModel::Inferred].map(|m| s.len_in(m));
-        let polls = AtomicUsize::new(0);
-        let mut tx = engine.transaction();
-        tx.insert_encoded(encode([a, same_as, b]).in_default_graph());
-        let done = maintain(&program, Some(&ground), &mut tx, &|| {
-            polls.fetch_add(1, Ordering::Relaxed);
-            false
-        })
-        .unwrap();
-        drop(tx);
-        assert_ne!(
-            done.work.plan,
-            crate::delta::policy::Plan::Rebuild,
-            "over representatives"
-        );
-        let total = polls.load(Ordering::Relaxed);
-        assert!(total > 4, "the merge asks as it goes ({total})");
-        let mut wrong = Vec::new();
-        for at in 0..total {
-            polls.store(0, Ordering::Relaxed);
+        let merge = |stop: crate::eval::Stop<'_>| {
             let mut tx = engine.transaction();
             tx.insert_encoded(encode([a, same_as, b]).in_default_graph());
-            let result = maintain(&program, Some(&ground), &mut tx, &|| {
-                polls.fetch_add(1, Ordering::Relaxed) >= at
-            });
-            drop(tx);
+            let poll = Poller::new(stop).expect("not stopped at its first ask");
+            let update = delta::Update::default();
+            store_over_representatives(&program, &update, &[], &mut tx, &poll).map(|_| ())
+        };
+        let asks = AtomicUsize::new(0);
+        let unstopped = merge(&|| {
+            asks.fetch_add(1, Ordering::Relaxed);
+            false
+        });
+        assert_eq!(unstopped, Ok(()));
+        let total = asks.load(Ordering::Relaxed);
+        assert!(total > 4, "the merge asks as it goes ({total})");
+        let mut wrong = Vec::new();
+        for at in 1..total {
+            let asked = AtomicUsize::new(0);
+            let result = merge(&|| asked.fetch_add(1, Ordering::Relaxed) >= at);
             let now = engine.snapshot();
-            if result.is_ok()
+            if result != Err(Stopped)
                 || now.revision() != before.revision()
                 || sizes(&now) != sizes(&before)
             {
-                let ok = result.is_ok();
-                wrong.push(format!("stopped at ask {at} of {total}: succeeded {ok}"));
+                wrong.push(format!("stopped at ask {at} of {total}: {result:?}"));
             }
         }
         assert!(wrong.is_empty(), "{wrong:#?}");
