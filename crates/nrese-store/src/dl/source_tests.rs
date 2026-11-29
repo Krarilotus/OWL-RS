@@ -9,11 +9,13 @@ use crate::dl::bounds::upper_facts;
 use crate::{StoreConfig, StoreError, StoreService};
 
 /// Spec: reasoning-semantics.md §§117–131. Folding keeps the names, roles, datatypes and ordered
-/// diagnostics the stored reader decides, including a malformed statement's literal.
+/// diagnostics the stored reader decides, including a malformed statement's literal. Reified
+/// mains are matched against the assertion union after pending inserts and deletes.
 #[test]
 fn folded_evidence_agrees_with_the_stored_ontology() {
     use nrese_owl::profile::{of_ontology, premise, signature};
     use nrese_owl::{Assertions, Axiom, Diagnostic};
+    use nrese_rdf::{NamedNode, Quad};
 
     let cases = [
         (
@@ -153,6 +155,49 @@ fn folded_evidence_agrees_with_the_stored_ontology() {
             assert_eq!(reified(&folded), 1);
         }
     }
+
+    let store = StoreService::new(StoreConfig::in_memory()).unwrap();
+    store
+        .update_str_ungated(
+            "PREFIX : <urn:fold:> PREFIX owl: <http://www.w3.org/2002/07/owl#>
+             INSERT DATA {
+                 :p a owl:ObjectProperty .
+                 _:old a owl:Axiom ; owl:annotatedSource :a ;
+                     owl:annotatedProperty :p ; owl:annotatedTarget :old .
+                 _:new a owl:Axiom ; owl:annotatedSource :a ;
+                     owl:annotatedProperty :p ; owl:annotatedTarget :new .
+                 GRAPH :data { :a :p :old . }
+             }",
+        )
+        .unwrap();
+    super::intern_system_vocabulary(store.engine()).unwrap();
+    let mut tx = store.engine().transaction();
+    let node = |name| NamedNode::new_unchecked(format!("urn:fold:{name}"));
+    let main = |target| Quad::new(node("a"), node("p"), node(target), node("data"));
+    assert!(tx.remove(main("old").as_ref()));
+    assert!(tx.insert(main("new").as_ref()));
+
+    let treatments = Default::default();
+    let stored = super::read_pending(&tx, &treatments, &|| false).unwrap();
+    let folded = super::fold_pending(&tx, &treatments, None, &|| false)
+        .unwrap()
+        .ontology;
+    assert_eq!(
+        diagnostic_text(&folded),
+        diagnostic_text(&stored),
+        "pending readers must diagnose the deleted reified main"
+    );
+    assert!(matches!(
+        folded.diagnostics.as_slice(),
+        [Diagnostic::Malformed { .. }]
+    ));
+    assert_eq!(premise(&folded), premise(&stored));
+    let term = |name| tx.lookup(node(name).as_ref().into()).unwrap().raw();
+    let inserted = Axiom::ObjectPropertyAssertion(term("p"), term("a"), term("new"));
+    let mut assertions =
+        folded.axioms_where(|axiom| matches!(axiom, Axiom::ObjectPropertyAssertion(..)));
+    assert_eq!(assertions.next(), Some(&inserted));
+    assert_eq!(assertions.next(), None);
 }
 
 /// The U1 a cold read keeps holds valid names until the next commit. Its red is the

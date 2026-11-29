@@ -409,40 +409,23 @@ pub fn read_within(
         poll.tick(1)?;
         reader.index(statement);
     }
-    read_phases(
-        reader,
+    let mut mains = reader.reified_mains(statements, &mut poll)?;
+    if !mains.is_empty() {
+        for statement in statements {
+            poll.tick(1)?;
+            if let Some(present) = mains.get_mut(&statement.triple) {
+                *present = true;
+            }
+        }
+    }
+    reader.read(
         statements,
         beside,
-        || statements.iter().copied().map(Ok),
-        |mains, poll| {
-            for statement in statements {
-                poll.tick(1)?;
-                if let Some(present) = mains.get_mut(&statement.triple) {
-                    *present = true;
-                }
-            }
-            Ok(())
-        },
-        membership,
+        statements.iter().copied().map(Ok),
+        &mains,
         &mut poll,
-    )
-}
-
-fn read_phases<I: Iterator<Item = Result<Statement, Stop>>>(
-    mut reader: Reader<'_>,
-    structural: &[Statement],
-    beside: &[Statement],
-    stream: impl FnOnce() -> I,
-    find_mains: impl FnOnce(&mut FastMap<[Term; 3], bool>, &mut Poll<'_>) -> Result<(), Stop>,
-    membership: bool,
-    poll: &mut Poll<'_>,
-) -> Result<Ontology, Stop> {
-    let mut mains = reader.reified_mains(structural, poll)?;
-    if !mains.is_empty() {
-        find_mains(&mut mains, poll)?;
-    }
-    reader.read(structural, beside, stream(), &mains, poll)?;
-    let ontology = reader.finish(structural, membership, poll)?;
+    )?;
+    let ontology = reader.finish(statements, membership, &mut poll)?;
     poll.check()?;
     Ok(ontology)
 }
@@ -490,21 +473,14 @@ where
             witness = Some(witness.map_or(o, |before: Term| before.min(o)));
         }
     }
-    let ontology = read_phases(
-        reader,
-        &structural,
-        &[],
-        scan,
-        |mains, poll| {
-            for (&spo, found) in mains {
-                poll.tick(1)?;
-                *found = present(spo)?;
-            }
-            Ok(())
-        },
-        true,
-        &mut poll,
-    )?;
+    let mut mains = reader.reified_mains(&structural, &mut poll)?;
+    for (&spo, found) in &mut mains {
+        poll.tick(1)?;
+        *found = present(spo)?;
+    }
+    reader.read(&structural, &[], scan(), &mains, &mut poll)?;
+    let ontology = reader.finish(&structural, true, &mut poll)?;
+    poll.check()?;
     Ok(FoldedRead {
         ontology,
         ill_typed: witness,

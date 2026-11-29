@@ -144,7 +144,6 @@ impl Prepared {
         individuals: &[Term],
         poll: &mut Poll<'_>,
     ) -> Result<Self, nrese_exec::Stop> {
-        debug_assert!(matches!(ontology.assertions, nrese_owl::Assertions::Stored));
         let started = Instant::now();
         let mut program = Program::compile_within(ontology, normalised, poll)?;
         let mut concept_of: Vec<ConceptId> = Vec::with_capacity(classes.len());
