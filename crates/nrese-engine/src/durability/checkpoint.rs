@@ -756,16 +756,19 @@ impl Prefix {
             VocabularyEncoding::Plain => None,
         };
         let codec = trained.as_ref().map(Trained::codec);
-        let (path, remove) = match name {
+        let (temporary_path, remove) = match name {
             ImageName::Whole(path) => (path, false),
             ImageName::Staged(path) => (path, true),
         };
         let mut file = if remove {
-            File::create_new(&path)?
+            File::create_new(&temporary_path)?
         } else {
-            File::create(&path)?
+            File::create(&temporary_path)?
         };
-        let tmp = Temporary { path, remove };
+        let tmp = Temporary {
+            path: temporary_path,
+            remove,
+        };
         // The magic is checksummed apart and combined with the running CRC at completion.
         file.write_all(MAGIC)?;
         let mut out = Checksummed {
