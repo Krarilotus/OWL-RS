@@ -122,6 +122,33 @@ fn lazily_unfolded_definitions_keep_answers() {
     }
 }
 
+/// A conjunction wider than one GCI is distributed into, under a union: `A ⊑ C ⊔ (B₁ ⊓ … ⊓
+/// B₂₀)`. Outside `C`, each `Bᵢ` follows from `A`, so `A(a)` and `¬C(a)` with `¬B₇(a)` are
+/// inconsistent, and without `¬B₇(a)` consistent.
+#[test]
+fn every_conjunct_of_a_wide_conjunction_follows() {
+    for clash in [false, true] {
+        let mut b = Build::default();
+        let (a, c) = (b.class(1), b.class(2));
+        let parts: Vec<ExprId> = (0..20).map(|i| b.class(100 + i)).collect();
+        let all = b.and(&parts);
+        let either = b.or(&[c, all]);
+        b.sub(a, either);
+        b.assert(a, 1_000);
+        let not_c = b.not(c);
+        b.assert(not_c, 1_000);
+        if clash {
+            let not = b.not(parts[7]);
+            b.assert(not, 1_000);
+        }
+        let expected = match clash {
+            true => Answer::Inconsistent,
+            false => Answer::Consistent,
+        };
+        assert_eq!(answer(&b.o), expected, "clash {clash}");
+    }
+}
+
 #[test]
 fn subsumption_and_disjointness() {
     let mut b = Build::default();
