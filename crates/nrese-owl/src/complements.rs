@@ -22,7 +22,7 @@ use std::collections::{HashMap, HashSet};
 
 use nrese_exec::Stop;
 
-use crate::mapping::Ontology;
+use crate::mapping::{AssertionEvidence, OntologyData, ReadView};
 use crate::model::{Axiom, ClassExpr, DataRange, ExprId, ObjProp, RangeId, Term};
 use crate::poll::Poll;
 
@@ -41,14 +41,14 @@ enum Filler {
 }
 
 impl Filler {
-    fn of(o: &Ontology, x: ExprId) -> Self {
+    fn of(o: &ReadView, x: ExprId) -> Self {
         match o.classes.get(x.0) {
             ClassExpr::Not(y) => Self::Not(*y),
             _ => Self::Is(x),
         }
     }
 
-    fn complement(o: &Ontology, x: ExprId) -> Self {
+    fn complement(o: &ReadView, x: ExprId) -> Self {
         match o.classes.get(x.0) {
             ClassExpr::Not(y) => Self::Is(*y),
             _ => Self::Not(x),
@@ -58,7 +58,7 @@ impl Filler {
 
 /// `x` as a key and whether it says at least (`true`) or its negation (`false`); `None`
 /// for `≤ n` whose negation `≥ n + 1` has no `u32` count.
-fn key(o: &Ontology, x: ExprId) -> Option<(Key, bool)> {
+fn key(o: &ReadView, x: ExprId) -> Option<(Key, bool)> {
     // Each complement around the restriction flips what it says.
     let (mut x, mut flipped) = (x, false);
     while let ClassExpr::Not(y) = *o.classes.get(x.0) {
@@ -69,7 +69,7 @@ fn key(o: &Ontology, x: ExprId) -> Option<(Key, bool)> {
 }
 
 /// [`key`] of a restriction, no complement.
-fn restriction_key(o: &Ontology, x: ExprId) -> Option<(Key, bool)> {
+fn restriction_key(o: &ReadView, x: ExprId) -> Option<(Key, bool)> {
     Some(match *o.classes.get(x.0) {
         ClassExpr::Some(r, f) => (Key::Object(r, Filler::of(o, f), 1), true),
         ClassExpr::Min(n, r, f) if n > 0 => (Key::Object(r, Filler::of(o, f), n), true),
@@ -99,7 +99,10 @@ struct Definition {
 /// `ontology` with its complementary definitions rewritten; `None` where it has none. Each
 /// axiom read, operand of an equivalence, candidate pair and copied part a unit of `poll`'s
 /// ([`nrese_exec::POLL_UNITS`]'s rule); stopped, it is that stop.
-pub(crate) fn rewrite(ontology: &Ontology, poll: &mut Poll<'_>) -> Result<Option<Ontology>, Stop> {
+pub(crate) fn rewrite<A: AssertionEvidence>(
+    ontology: &OntologyData<A>,
+    poll: &mut Poll<'_>,
+) -> Result<Option<OntologyData<A>>, Stop> {
     let class = |e: ExprId| match ontology.classes.get(e.0) {
         ClassExpr::Class(a) => Some(*a),
         _ => None,
@@ -220,7 +223,7 @@ pub(crate) fn rewrite(ontology: &Ontology, poll: &mut Poll<'_>) -> Result<Option
 /// up, each operand from the left, with a stack of its own (the nesting depth is no call
 /// depth).
 fn substitute(
-    o: &mut Ontology,
+    o: &mut ReadView,
     e: ExprId,
     replaced: &HashMap<Term, ExprId>,
     memo: &mut HashMap<ExprId, ExprId>,
@@ -310,7 +313,7 @@ fn map_axiom(axiom: &Axiom, f: &mut dyn FnMut(ExprId) -> ExprId) -> Axiom {
 /// Whether a restriction by `key` can be left out of its definition: one successor in `⊤`
 /// (or a value), by a property that isn't built in and that only the pair's two
 /// definitions mention.
-fn free(o: &Ontology, key: Key, mentions: &HashMap<Term, usize>) -> bool {
+fn free(o: &ReadView, key: Key, mentions: &HashMap<Term, usize>) -> bool {
     let b = o.builtin;
     let builtin = [b.top_object, b.bottom_object, b.top_data, b.bottom_data];
     let (property, top) = match key {
@@ -324,7 +327,7 @@ fn free(o: &Ontology, key: Key, mentions: &HashMap<Term, usize>) -> bool {
 }
 
 /// How many axioms mention each property, each axiom a unit of `poll`'s.
-fn mention_counts(o: &Ontology, poll: &mut Poll<'_>) -> Result<HashMap<Term, usize>, Stop> {
+fn mention_counts(o: &ReadView, poll: &mut Poll<'_>) -> Result<HashMap<Term, usize>, Stop> {
     let seen = std::cell::RefCell::new(HashSet::new());
     let mut counts: HashMap<Term, usize> = HashMap::new();
     for axiom in &o.axioms {
@@ -343,6 +346,7 @@ fn mention_counts(o: &Ontology, poll: &mut Poll<'_>) -> Result<HashMap<Term, usi
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::Ontology;
     use crate::normalise::{Options, normalise_with};
 
     /// The clauses that hold of every element with a choice: an empty body, two heads or

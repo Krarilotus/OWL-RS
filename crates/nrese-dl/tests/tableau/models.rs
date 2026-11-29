@@ -77,7 +77,7 @@ fn a_retracted_edge_is_no_edge_of_the_model() {
             portfolio: false,
             ..Config::default()
         };
-        let out = consistency(&b.o.as_stored().unwrap(), &config);
+        let out = consistency(&b.o, &config);
         let what = if dynamic { "dynamic" } else { "chronological" };
         if out.answer != Answer::Consistent {
             wrong.push(format!("{what}: {:?} ({})", out.answer, out.telemetry));

@@ -450,8 +450,7 @@ fn class_queries_answer_as_the_realisation_on_random_ontologies() {
         ontology.axioms.sort();
         ontology.axioms.dedup();
         ontology.sources = vec![Vec::new(); ontology.axioms.len()];
-        let reference =
-            nrese_dl::classify::realise(&ontology.as_stored().unwrap(), &Default::default());
+        let reference = nrese_dl::classify::realise(&ontology, &Default::default());
         if !reference.incomplete.is_empty() || !reference.taxonomy.complete() {
             continue;
         }

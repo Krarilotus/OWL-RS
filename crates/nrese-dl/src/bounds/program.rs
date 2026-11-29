@@ -10,7 +10,7 @@
 use std::collections::{BTreeSet, HashSet};
 use std::fmt::Write as _;
 
-use nrese_owl::{Axiom, ClassExpr, EntityKind, Normalised, ObjProp, Ontology, Term};
+use nrese_owl::{Axiom, ClassExpr, EntityKind, Normalised, ObjProp, ReadView, Term};
 
 /// A position of an atom: a rule variable (numbered densely from 0) or a term id.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -167,7 +167,7 @@ pub struct Signature {
 impl Signature {
     /// The named entities of the ontology and its clauses.
     pub(crate) fn of(
-        ontology: &Ontology,
+        ontology: &ReadView,
         n: &Normalised,
         poll: &mut nrese_owl::Poll<'_>,
     ) -> Result<Self, nrese_exec::Stop> {
@@ -175,7 +175,7 @@ impl Signature {
         let mut roles = BTreeSet::new();
         let mut data = BTreeSet::new();
         let mut individuals = BTreeSet::new();
-        if let nrese_owl::Assertions::Folded(folded) = &ontology.assertions {
+        if let Some(folded) = ontology.folded_assertions() {
             individuals = poll.collect(folded.individuals())?;
             roles = poll.collect(folded.object_properties())?;
             data = poll.collect(folded.data_properties())?;

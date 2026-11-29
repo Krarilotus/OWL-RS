@@ -147,12 +147,7 @@ fn shrink(o: &Ontology) {
         timeout: Some(std::time::Duration::from_secs(300)),
         ..Config::default()
     };
-    let stuck = |o: &Ontology| {
-        matches!(
-            consistency(&o.as_stored().unwrap(), &config).answer,
-            Answer::GaveUp(_)
-        )
-    };
+    let stuck = |o: &Ontology| matches!(consistency(o, &config).answer, Answer::GaveUp(_));
     let mut cur = o.clone();
     let mut i = 0;
     while i < cur.axioms.len() {
@@ -170,7 +165,7 @@ fn shrink(o: &Ontology) {
 {}",
         render(&cur)
     );
-    let out = consistency(&cur.as_stored().unwrap(), &config);
+    let out = consistency(&cur, &config);
     eprintln!("{:?} {}", out.answer, out.telemetry);
 }
 
@@ -226,7 +221,7 @@ fn check_case(
             config.max_nodes = Some(config.max_nodes.map_or(1_000, |n| n.min(1_000)));
             config.max_branch_points = Some(1_000);
         }
-        let out = consistency(&o.as_stored().unwrap(), &config);
+        let out = consistency(o, &config);
         if *name == "default" {
             beyond = matches!(out.answer, Answer::GaveUp(_));
         }
@@ -366,7 +361,7 @@ fn check_case(
         ("complements encoded", encoded.clone(), &base),
         ("complements encoded, not rewritten", encoded, &plain),
     ] {
-        let answer = consistency(&other.as_stored().unwrap(), config).answer;
+        let answer = consistency(&other, config).answer;
         if let Some(f) = &first
             && matches!(f, Answer::Consistent | Answer::Inconsistent)
             && matches!(answer, Answer::Consistent | Answer::Inconsistent)
@@ -479,7 +474,7 @@ fn counted_products_agree_with_the_semantics() {
         for m in 1..=5u32 {
             let k = n * m;
             let o = multiplication(n, m, k);
-            let out = consistency(&o.as_stored().unwrap(), &Config::default());
+            let out = consistency(&o, &Config::default());
             assert_eq!(out.answer, Answer::Consistent, "({n}, {m}, {k})");
             assert_eq!(
                 out.telemetry.nodes_created, 0,
@@ -497,7 +492,7 @@ fn counted_products_agree_with_the_semantics() {
                 "({n}, {m}, {k}): not a model"
             );
             if k <= 6 {
-                let s = consistency(&o.as_stored().unwrap(), &search);
+                let s = consistency(&o, &search);
                 assert!(
                     matches!(s.answer, Answer::Consistent | Answer::GaveUp(_)),
                     "({n}, {m}, {k}): the search says {:?}",
@@ -505,10 +500,7 @@ fn counted_products_agree_with_the_semantics() {
                 );
             }
             for wrong in [k + 1, k - 1] {
-                let out = consistency(
-                    &multiplication(n, m, wrong).as_stored().unwrap(),
-                    &Config::default(),
-                );
+                let out = consistency(&multiplication(n, m, wrong), &Config::default());
                 assert_eq!(out.answer, Answer::Inconsistent, "({n}, {m}, {wrong})");
             }
         }

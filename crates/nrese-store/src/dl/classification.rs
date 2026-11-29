@@ -20,7 +20,7 @@ use nrese_dl::classify::{self, Realisation, Taxonomy};
 use nrese_dl::verdict::Verdict;
 use nrese_engine::{ReadModel, Snapshot, TermId, TermKind};
 use nrese_exec::cell::{BuildCell, Claim, End, Ended, Joined, Kind};
-use nrese_owl::{Axiom, Characteristic, Ontology, Stored, Term, Unsupported};
+use nrese_owl::{Axiom, Characteristic, Ontology, Term, Unsupported};
 use nrese_rdf::{LiteralRef, NamedNodeRef, TermRef};
 use nrese_reasoner::classify::Classification;
 use nrese_reasoner::eval::Stop;
@@ -209,7 +209,7 @@ fn latest<T>(slot: &Slot<T>, revision: u64) -> Option<Arc<T>> {
 fn run<T>(
     store: &StoreService,
     snapshot: &Snapshot,
-    engine: fn(&Stored<'_>, &classify::Options) -> T,
+    engine: fn(&nrese_owl::Ontology, &classify::Options) -> T,
     refused: fn(String) -> T,
     cancelled: Stop<'_>,
 ) -> T {
@@ -696,7 +696,7 @@ mod tests {
             )
             .unwrap();
         let snapshot = store.engine().snapshot();
-        fn no_engine<T>(_: &Stored<'_>, _: &classify::Options) -> T {
+        fn no_engine<T>(_: &nrese_owl::Ontology, _: &classify::Options) -> T {
             panic!("an engine ran after the limit couldn't be found")
         }
         run(&store, &snapshot, no_engine, Taxonomy::refused, &|| false);

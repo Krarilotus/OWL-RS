@@ -121,7 +121,7 @@ fn tableau_copy_is_charged_from_allocation_through_free() {
     };
 
     let (outcome, watch) = watched(layout, &envelope, || {
-        tableau::consistency(&ontology.as_stored().unwrap(), &config)
+        tableau::consistency(&ontology, &config)
     });
 
     assert_eq!(outcome.answer, Answer::Inconsistent);
@@ -159,7 +159,7 @@ fn island_batches_are_charged_from_allocation_through_free() {
     };
 
     let (outcome, watch) = watched(layout, &envelope, || {
-        islands::by_islands(&ontology.as_stored().unwrap(), &config)
+        islands::by_islands(&ontology, &config)
     });
 
     assert_eq!(outcome.answer, Answer::Consistent);

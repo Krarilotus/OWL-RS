@@ -1397,9 +1397,7 @@ fn value_gaps_name_both_literals_whose_identity_was_unavailable() {
 fn a_stray_typing_diagnostic_leaves_unrelated_class_assertions_eligible() {
     let snapshot =
         dataset([":x a :Unused . :A a owl:Class ; rdfs:subClassOf owl:Nothing . :a a :A ."]);
-    let mut ontology = source::read_snapshot(&snapshot, &Treatments::default(), &|| false)
-        .unwrap()
-        .into_ontology();
+    let mut ontology = source::read_snapshot(&snapshot, &Treatments::default(), &|| false).unwrap();
     let term = |iri: &str| {
         snapshot
             .lookup(NamedNodeRef::new_unchecked(iri).into())

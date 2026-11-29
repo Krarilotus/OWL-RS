@@ -23,7 +23,7 @@ fn want() -> Want {
 #[test]
 fn retained_probes_rollback_and_fall_back_like_explicit_assumptions() {
     let b = choice();
-    let p = Prepared::new(&b.o.as_stored().unwrap(), &normalise(&b.o), &[1, 2], &[100]);
+    let p = Prepared::new(&b.o, &normalise(&b.o), &[1, 2], &[100]);
     let config = Config::default();
     let (initial, base) = p.consistency_with_base(&config, want(), true);
     let base = base.unwrap();
@@ -55,7 +55,7 @@ fn retained_probes_rollback_and_fall_back_like_explicit_assumptions() {
             let not = explicit.not(class);
             explicit.assert(not, 100);
         }
-        let expected = tableau::consistency(&explicit.o.as_stored().unwrap(), &config);
+        let expected = tableau::consistency(&explicit.o, &config);
         assert_eq!(out.answer, expected.answer, "negative={negative:?}");
         assert_eq!(out.answer, p.probe(&probe, &config, want()).answer);
         if negative == [chosen] {
@@ -79,7 +79,7 @@ fn a_choice_free_model_is_the_deterministic_base() {
     let mut b = Build::default();
     let a = b.class(1);
     b.assert(a, 100);
-    let p = Prepared::new(&b.o.as_stored().unwrap(), &normalise(&b.o), &[1], &[100]);
+    let p = Prepared::new(&b.o, &normalise(&b.o), &[1], &[100]);
     let config = Config::default();
     let (initial, base) = p.consistency_with_base(&config, want(), true);
     assert_eq!(initial.answer, Answer::Consistent);
@@ -104,12 +104,7 @@ fn retained_probe_assumptions_follow_deterministic_merges() {
         let asserted = if positive { b.not(c) } else { c };
         b.assert(asserted, 100);
         b.same(100, 101);
-        let p = Prepared::new(
-            &b.o.as_stored().unwrap(),
-            &normalise(&b.o),
-            &[1],
-            &[100, 101],
-        );
+        let p = Prepared::new(&b.o, &normalise(&b.o), &[1], &[100, 101]);
         let config = Config::default();
         let (_, base) = p.consistency_with_base(&config, want(), true);
         let base = base.unwrap();
@@ -139,12 +134,7 @@ fn retained_probe_assumptions_preserve_choice_merge_dependencies() {
     b.assert(not, 101);
     let either = b.e(ClassExpr::OneOf(vec![100, 101]));
     b.assert(either, 102);
-    let p = Prepared::new(
-        &b.o.as_stored().unwrap(),
-        &normalise(&b.o),
-        &[1],
-        &[100, 101, 102],
-    );
+    let p = Prepared::new(&b.o, &normalise(&b.o), &[1], &[100, 101, 102]);
     let config = Config::default();
     let (initial, base) = p.consistency_with_base(&config, want(), true);
     assert_eq!(initial.answer, Answer::Consistent);
@@ -166,7 +156,7 @@ fn retained_probe_assumptions_preserve_choice_merge_dependencies() {
         explicit.assert(if positive { c } else { not }, 102);
         assert_eq!(
             out.answer,
-            tableau::consistency(&explicit.o.as_stored().unwrap(), &config).answer
+            tableau::consistency(&explicit.o, &config).answer
         );
         assert_eq!(out.answer, p.probe(&probe, &config, want()).answer);
         assert_eq!(out.answer, Answer::Consistent);
@@ -183,7 +173,7 @@ fn retained_probe_assumptions_preserve_choice_merge_dependencies() {
 #[test]
 fn retained_probes_use_the_requested_controls_and_decline_changed_strategy() {
     let b = choice();
-    let p = Prepared::new(&b.o.as_stored().unwrap(), &normalise(&b.o), &[1, 2], &[100]);
+    let p = Prepared::new(&b.o, &normalise(&b.o), &[1, 2], &[100]);
     let original = Cancel::default();
     let config = Config {
         cancel: Some(original.clone()),
@@ -255,7 +245,7 @@ fn retained_probes_use_the_requested_controls_and_decline_changed_strategy() {
 #[test]
 fn unknown_consistency_keeps_deterministic_state_without_claiming_a_model() {
     let b = choice();
-    let p = Prepared::new(&b.o.as_stored().unwrap(), &normalise(&b.o), &[1, 2], &[100]);
+    let p = Prepared::new(&b.o, &normalise(&b.o), &[1, 2], &[100]);
     let config = Config {
         max_branch_points: Some(0),
         ..Config::default()
@@ -286,7 +276,7 @@ fn unknown_consistency_keeps_deterministic_state_without_claiming_a_model() {
 #[test]
 fn an_unknown_resumed_probe_is_not_retried_and_does_not_poison_the_pool() {
     let b = choice();
-    let p = Prepared::new(&b.o.as_stored().unwrap(), &normalise(&b.o), &[1, 2], &[100]);
+    let p = Prepared::new(&b.o, &normalise(&b.o), &[1, 2], &[100]);
     let config = Config {
         max_nodes: Some(1),
         ..Config::default()
@@ -315,7 +305,7 @@ fn an_unknown_resumed_probe_is_not_retried_and_does_not_poison_the_pool() {
 #[test]
 fn initial_retention_preserves_shortcuts_unknowns_and_no_retention_paths() {
     let b = choice();
-    let p = Prepared::new(&b.o.as_stored().unwrap(), &normalise(&b.o), &[1, 2], &[100]);
+    let p = Prepared::new(&b.o, &normalise(&b.o), &[1, 2], &[100]);
     let cancelled = Cancel::default();
     cancelled.cancel();
     for config in [
@@ -355,12 +345,7 @@ fn initial_retention_preserves_shortcuts_unknowns_and_no_retention_paths() {
     );
 
     let bad_product = super::multiplication(2, 3, 7, true);
-    let product = Prepared::new(
-        &bad_product.as_stored().unwrap(),
-        &normalise(&bad_product),
-        &[],
-        &[],
-    );
+    let product = Prepared::new(&bad_product, &normalise(&bad_product), &[], &[]);
     let (out, base) = product.consistency_with_base(&config, want(), true);
     assert_eq!(out.answer, Answer::Inconsistent);
     assert_eq!(
@@ -373,7 +358,7 @@ fn initial_retention_preserves_shortcuts_unknowns_and_no_retention_paths() {
     tbox.axioms
         .retain(|a| !matches!(a, Axiom::ClassAssertion(..)));
     tbox.sources = vec![vec![]; tbox.axioms.len()];
-    let p = Prepared::new(&tbox.as_stored().unwrap(), &normalise(&tbox), &[1, 2], &[]);
+    let p = Prepared::new(&tbox, &normalise(&tbox), &[1, 2], &[]);
     assert!(p.consistency_with_base(&config, want(), true).1.is_none());
 }
 
@@ -391,15 +376,7 @@ fn prepared_stopped_at(
     };
     let normalised = normalise(&b.o);
     let answer = nrese_owl::Poll::new(&stop)
-        .and_then(|mut poll| {
-            Prepared::new_within(
-                &b.o.as_stored().unwrap(),
-                &normalised,
-                classes,
-                &[],
-                &mut poll,
-            )
-        })
+        .and_then(|mut poll| Prepared::new_within(&b.o, &normalised, classes, &[], &mut poll))
         .map(drop);
     (answer, polls.get())
 }

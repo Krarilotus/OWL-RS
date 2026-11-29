@@ -605,10 +605,7 @@ pub(crate) fn entails_within(
     let mut answer = Entailed::Yes;
     for test in tests {
         copied.grow_with(|o, _| put_test(o, base, test));
-        let stored = copied
-            .as_stored()
-            .expect("the copied premise stores its assertions");
-        let found = match consistency::check(&stored, &budget.remaining(deadline)).verdict {
+        let found = match consistency::check(&copied, &budget.remaining(deadline)).verdict {
             Verdict::Inconsistent => Entailed::Yes,
             Verdict::Consistent => Entailed::No,
             Verdict::Unknown(why) => Entailed::Unknown(why),
@@ -643,10 +640,7 @@ pub(crate) fn nonempty_within(
         let nothing = intern(o, ClassExpr::Nothing);
         put_test(o, base, vec![Axiom::SubClassOf(class, nothing)]);
     });
-    let stored = copied
-        .as_stored()
-        .expect("the copied premise stores its assertions");
-    match consistency::check(&stored, &budget.remaining(deadline)).verdict {
+    match consistency::check(&copied, &budget.remaining(deadline)).verdict {
         Verdict::Inconsistent => Entailed::Yes,
         Verdict::Consistent => Entailed::No,
         Verdict::Unknown(why) => Entailed::Unknown(why),

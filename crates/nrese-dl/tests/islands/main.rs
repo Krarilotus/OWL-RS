@@ -173,16 +173,13 @@ fn islands_decide_where_the_whole_abox_gives_up() {
     };
     for (clash, want) in [(false, Answer::Consistent), (true, Answer::Inconsistent)] {
         let o = chain(400, clash);
-        let whole = tableau::consistency(&o.as_stored().unwrap(), &config);
+        let whole = tableau::consistency(&o, &config);
         assert!(
             matches!(whole.answer, Answer::GaveUp(_)),
             "400 individuals exceed 200 nodes: {:?}",
             whole.answer
         );
-        assert_eq!(
-            islands::consistency(&o.as_stored().unwrap(), &config).answer,
-            want
-        );
+        assert_eq!(islands::consistency(&o, &config).answer, want);
     }
 }
 
@@ -196,7 +193,7 @@ fn a_spent_budget_leaves_the_islands_undecided() {
         ..Config::default()
     };
     for clash in [false, true] {
-        let answer = islands::consistency(&chain(400, clash).as_stored().unwrap(), &config).answer;
+        let answer = islands::consistency(&chain(400, clash), &config).answer;
         assert!(matches!(answer, Answer::GaveUp(_)), "{answer:?}");
     }
 }
@@ -215,23 +212,17 @@ fn shared_island_limits_preserve_verdicts_and_never_raise_tiny_memory() {
         for (clash, want) in [(false, Answer::Consistent), (true, Answer::Inconsistent)] {
             let ontology = chain(400, clash);
             assert!(matches!(
-                tableau::consistency(&ontology.as_stored().unwrap(), &config).answer,
+                tableau::consistency(&ontology, &config).answer,
                 Answer::GaveUp(_)
             ));
-            assert_eq!(
-                islands::by_islands(&ontology.as_stored().unwrap(), &config).answer,
-                want
-            );
-            assert_eq!(
-                islands::consistency(&ontology.as_stored().unwrap(), &config).answer,
-                want
-            );
+            assert_eq!(islands::by_islands(&ontology, &config).answer, want);
+            assert_eq!(islands::consistency(&ontology, &config).answer, want);
         }
         let tiny = Config {
             max_memory: Some(1),
             ..config
         };
-        let out = islands::by_islands(&chain(400, false).as_stored().unwrap(), &tiny);
+        let out = islands::by_islands(&chain(400, false), &tiny);
         assert!(matches!(out.answer, Answer::GaveUp(_)), "{:?}", out.answer);
     }
 }
@@ -251,8 +242,8 @@ fn stopped_island_requests_do_not_split_or_start_search() {
         },
     ] {
         for out in [
-            islands::by_islands(&chain(400, false).as_stored().unwrap(), &config),
-            islands::consistency(&chain(400, false).as_stored().unwrap(), &config),
+            islands::by_islands(&chain(400, false), &config),
+            islands::consistency(&chain(400, false), &config),
         ] {
             assert!(matches!(out.answer, Answer::GaveUp(_)));
             assert_eq!(out.telemetry.compile, std::time::Duration::ZERO);
@@ -371,13 +362,12 @@ fn key_values_the_tbox_gives_keep_their_individuals_together() {
         o.axioms.sort();
         o.axioms.dedup();
         o.sources = vec![Vec::new(); o.axioms.len()];
-        let answer = islands::by_islands(&o.as_stored().unwrap(), &config).answer;
+        let answer = islands::by_islands(&o, &config).answer;
         if answer != Answer::Inconsistent {
             failures.push(format!("{case}: by islands {answer:?}"));
         }
         let touched = std::collections::HashSet::from([b]);
-        let answer = islands::after_assertions(&o.as_stored().unwrap(), &touched, &config)
-            .map(|out| out.answer);
+        let answer = islands::after_assertions(&o, &touched, &config).map(|out| out.answer);
         if !matches!(answer, None | Some(Answer::Inconsistent)) {
             failures.push(format!("{case}: the touched islands {answer:?}"));
         }
@@ -448,8 +438,8 @@ fn islands_decide_as_the_whole_abox_does() {
         if let Split::Islands(_) = islands::split(&o) {
             split += 1;
         }
-        let whole = tableau::consistency(&o.as_stored().unwrap(), &config);
-        let parts = islands::by_islands(&o.as_stored().unwrap(), &config);
+        let whole = tableau::consistency(&o, &config);
+        let parts = islands::by_islands(&o, &config);
         if let (Some(w), Some(p)) = (decided(&whole.answer), decided(&parts.answer)) {
             compared += 1;
             inconsistent += u64::from(!w);
@@ -538,9 +528,7 @@ fn touched_islands_decide_as_a_cold_check_does() {
         let mut before = fuzz::ontology(&mut rng, &sig, profile);
         propagation(&mut rng, &mut before, &sig);
         abox(&mut rng, &mut before, &sig);
-        if decided(&tableau::consistency(&before.as_stored().unwrap(), &config).answer)
-            != Some(true)
-        {
+        if decided(&tableau::consistency(&before, &config).answer) != Some(true) {
             continue;
         }
         eligible += 1;
@@ -585,10 +573,8 @@ fn touched_islands_decide_as_a_cold_check_does() {
         after.axioms.sort();
         after.axioms.dedup();
         after.sources = vec![Vec::new(); after.axioms.len()];
-        let cold = decided(&tableau::consistency(&after.as_stored().unwrap(), &config).answer);
-        let Some(outcome) =
-            islands::after_assertions(&after.as_stored().unwrap(), &touched, &config)
-        else {
+        let cold = decided(&tableau::consistency(&after, &config).answer);
+        let Some(outcome) = islands::after_assertions(&after, &touched, &config) else {
             // Declined: the ABox is decided whole, for a reason the module documents.
             if let islands::Split::Whole(why) = islands::split(&after)
                 && !documented.iter().any(|d| why.starts_with(d))
@@ -641,8 +627,8 @@ fn split_beside(statement: Option<Axiom>, sizes: &[usize]) {
     }
     let config = Config::default();
     assert_eq!(
-        islands::by_islands(&o.as_stored().unwrap(), &config).answer,
-        tableau::consistency(&o.as_stored().unwrap(), &config).answer,
+        islands::by_islands(&o, &config).answer,
+        tableau::consistency(&o, &config).answer,
         "{statement:?}: by islands and whole"
     );
 }
@@ -692,7 +678,7 @@ fn a_split_edge_carries_its_range_across_batches() {
         ..Config::default()
     };
     assert_eq!(
-        islands::by_islands(&o.as_stored().unwrap(), &config).answer,
+        islands::by_islands(&o, &config).answer,
         Answer::Inconsistent
     );
     let Split::Islands(split) = islands::split(&o) else {

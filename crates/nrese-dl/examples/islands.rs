@@ -181,12 +181,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             timeout,
             ..Config::default()
         };
-        let stored = ontology.as_stored().expect("stored input");
         let at = Instant::now();
-        let whole = tableau::consistency(&stored, &config);
+        let whole = tableau::consistency(&ontology, &config);
         println!("whole ABox: {} in {:.1?}", verdict(&whole), at.elapsed());
         let at = Instant::now();
-        let parts = islands::by_islands(&stored, &config);
+        let parts = islands::by_islands(&ontology, &config);
         println!("islands: {} in {:.1?}", verdict(&parts), at.elapsed());
     }
     Ok(())

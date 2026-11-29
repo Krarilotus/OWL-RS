@@ -42,13 +42,13 @@ fn decided(o: &Ontology, quick: bool) -> Answer {
         timeout: Some(Duration::ZERO),
         ..default.clone()
     };
-    let default = consistency(&o.as_stored().unwrap(), &default).answer;
+    let default = consistency(o, &default).answer;
     assert!(
         matches!(default, Answer::Consistent | Answer::Inconsistent),
         "{default:?}"
     );
     // The control on the same words: past its deadline, a run gives up on the clock.
-    let late = consistency(&o.as_stored().unwrap(), &late).answer;
+    let late = consistency(o, &late).answer;
     assert_eq!(budget(&late), Some(Limit::Time), "{late:?}");
     let expansions: &[u32] = if quick { &[0, 2] } else { &[0, 2, 8] };
     for &expand in expansions {
@@ -57,7 +57,7 @@ fn decided(o: &Ontology, quick: bool) -> Answer {
                 expand_at_most_up_to: expand,
                 ..config
             };
-            let answer = consistency(&o.as_stored().unwrap(), &config).answer;
+            let answer = consistency(o, &config).answer;
             // Giving up is allowed on the deterministic budgets the configs set only, never
             // on the clock.
             assert!(
@@ -242,7 +242,7 @@ fn one_equals_two_and_its_unsatisfiable_class() {
     let n = normalise(&o);
     for config in configs() {
         assert_eq!(
-            satisfiable(&o.as_stored().unwrap(), &n, a, &config).answer,
+            satisfiable(&o, &n, a, &config).answer,
             Answer::Inconsistent,
             "{config:?}"
         );

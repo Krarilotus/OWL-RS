@@ -413,7 +413,7 @@ impl Program {
     /// causes, the numbers' refutation, the data ranges' copy and evaluation, the named
     /// individuals): [`nrese_exec::POLL_UNITS`]'s rule. A stop ends it.
     pub fn compile_within(
-        ontology: &nrese_owl::Stored<'_>,
+        ontology: &Ontology,
         normalised: &Normalised,
         poll: &mut Poll<'_>,
     ) -> Result<Self, Stop> {

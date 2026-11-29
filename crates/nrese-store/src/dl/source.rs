@@ -11,7 +11,7 @@ use nrese_engine::{
 use nrese_exec::Stop;
 
 use crate::StoreResult;
-use nrese_owl::{FoldedRead, Statement, Stored, TermKind, Terms, Treatments};
+use nrese_owl::{FoldedRead, Ontology, Statement, TermKind, Terms, Treatments};
 use nrese_rdf::{NamedNodeRef, Term};
 
 /// The individuals entailment tests add to an ontology (`¬(C ⊑ D)` as `(C ⊓ ¬D)(x)`):
@@ -344,7 +344,7 @@ pub(crate) fn read_pending(
     tx: &Transaction<'_>,
     treatments: &Treatments,
     stop: &dyn Fn() -> bool,
-) -> Result<Stored<'static>, Stop> {
+) -> Result<Ontology, Stop> {
     read_pending_where(tx, |_| true, treatments, stop)
 }
 
@@ -354,7 +354,7 @@ pub(crate) fn read_pending_where(
     readable: impl Fn(TermId) -> bool,
     treatments: &Treatments,
     stop: &dyn Fn() -> bool,
-) -> Result<Stored<'static>, Stop> {
+) -> Result<Ontology, Stop> {
     stored(
         PendingAssertions::pending(tx, stop)?,
         readable,
@@ -372,7 +372,7 @@ pub(crate) fn read_snapshot(
     snapshot: &Snapshot,
     treatments: &Treatments,
     stop: &dyn Fn() -> bool,
-) -> Result<Stored<'static>, Stop> {
+) -> Result<Ontology, Stop> {
     Ok(read_premise(snapshot, treatments, true, stop)?.0)
 }
 
@@ -383,7 +383,7 @@ pub(crate) fn read_premise(
     treatments: &Treatments,
     membership: bool,
     stop: &dyn Fn() -> bool,
-) -> Result<(Stored<'static>, Vec<Statement>), Stop> {
+) -> Result<(Ontology, Vec<Statement>), Stop> {
     stored(
         PendingAssertions::snapshot(snapshot),
         |_| true,
@@ -407,7 +407,7 @@ pub(crate) fn read_ql_premise<'a>(
     treatments: &Treatments,
     stop: &dyn Fn() -> bool,
 ) -> StoreResult<(
-    Stored<'static>,
+    Ontology,
     nrese_exec::ChargedVec<Statement, &'a nrese_exec::Budget>,
 )> {
     stored(
@@ -433,7 +433,7 @@ fn stored<S: std::ops::Deref<Target = [Statement]>>(
     mut statements: S,
     push: impl Fn(&mut S, Statement) -> Result<(), Stop>,
     stop: &dyn Fn() -> bool,
-) -> Result<(Stored<'static>, S), Stop> {
+) -> Result<(Ontology, S), Stop> {
     let poll = super::query::polled(stop);
     let visit = |units| !poll.spend(units);
     for quad in view.scan(&visit) {

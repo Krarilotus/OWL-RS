@@ -518,8 +518,7 @@ pub fn consistency(o: &Ontology, options: &Options) -> Decision {
         if let Some(end) = deadline {
             config.deadline = Some(config.deadline.map_or(end, |x| x.min(end)));
         }
-        let stored = work.as_stored().expect("stored rule extension");
-        let out = tableau::consistency(&stored, &config);
+        let out = tableau::consistency(&work, &config);
         let instances = d.chased + d.grounded;
         let model = match out.answer {
             Answer::Inconsistent => {

@@ -45,7 +45,7 @@ use std::borrow::Cow;
 use std::time::{Duration, Instant};
 
 use nrese_exec::{Held, Meter, Unmetered};
-use nrese_owl::{Concept, Normalised, Ontology, Options, Poll, Stored, Term};
+use nrese_owl::{Concept, Normalised, Ontology, Options, Poll, Term};
 
 pub use crate::Cancel;
 pub use model::Model;
@@ -289,7 +289,7 @@ impl Outcome {
 }
 
 /// Whether `ontology` is consistent.
-pub fn consistency(ontology: &Stored<'_>, config: &Config) -> Outcome {
+pub fn consistency(ontology: &Ontology, config: &Config) -> Outcome {
     let config = &*config.started();
     if let Some(why) = config.stopped() {
         return Outcome::stopped(why);
@@ -302,7 +302,7 @@ pub fn consistency(ontology: &Stored<'_>, config: &Config) -> Outcome {
     let prepared =
         Poll::new(&stop).and_then(|mut p| prepared_charged(ontology, &mut scratch, &mut p));
     let ontology = match prepared {
-        Ok(ontology) => Stored::checked(ontology).expect("preparation preserves assertions"),
+        Ok(ontology) => ontology,
         Err(stop) => return stopped_by(stop, config),
     };
     // The engine reads no provenance: minimal automata.
@@ -402,14 +402,14 @@ pub fn prepared_charged<'o>(
 }
 
 /// Whether `ontology`, normalised into `normalised`, is consistent.
-pub fn consistency_of(ontology: &Stored<'_>, normalised: &Normalised, config: &Config) -> Outcome {
+pub fn consistency_of(ontology: &Ontology, normalised: &Normalised, config: &Config) -> Outcome {
     run(ontology, normalised, None, config)
 }
 
 /// Whether the class `class` is satisfiable in `ontology` (with its ABox): `Consistent`
 /// means satisfiable.
 pub fn satisfiable(
-    ontology: &Stored<'_>,
+    ontology: &Ontology,
     normalised: &Normalised,
     class: Term,
     config: &Config,
@@ -468,7 +468,7 @@ pub(crate) fn answer_of(end: End, program: &Program, engine: &Engine<'_>) -> Ans
 }
 
 fn run(
-    ontology: &Stored<'_>,
+    ontology: &Ontology,
     normalised: &Normalised,
     test: Option<Concept>,
     config: &Config,

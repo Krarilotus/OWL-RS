@@ -54,7 +54,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
-use nrese_owl::{Axiom, Characteristic, ClassExpr, Normalised, ObjProp, Ontology, Term};
+use nrese_owl::{Axiom, Characteristic, ClassExpr, Normalised, ObjProp, ReadView, Term};
 
 use super::program::{
     Approximations, Atom, Names, Origin, Program, Provenance, Rule, Signature, Slot,
@@ -90,7 +90,7 @@ impl Default for Options {
 
 /// U1 for `ontology` and its clauses with the default [`Options`].
 pub fn compile(
-    ontology: &Ontology,
+    ontology: &ReadView,
     normalised: &Normalised,
     iri: &mut dyn FnMut(&str) -> Term,
 ) -> Program {
@@ -101,7 +101,7 @@ pub fn compile(
 /// an IRI into the term ids the ontology was read with: the store's dictionary, or a
 /// test's table.
 pub fn compile_with(
-    ontology: &Ontology,
+    ontology: &ReadView,
     normalised: &Normalised,
     options: Options,
     iri: &mut dyn FnMut(&str) -> Term,
@@ -118,7 +118,7 @@ pub fn compile_with(
 
 /// Compiles U1, polling while collecting its entity signature.
 pub fn compile_within(
-    ontology: &Ontology,
+    ontology: &ReadView,
     normalised: &Normalised,
     options: Options,
     iri: &mut dyn FnMut(&str) -> Term,
@@ -395,7 +395,7 @@ impl Compiler<'_> {
     }
 
     /// The ABox axioms whose meaning the input triples don't state in U1's vocabulary.
-    fn assertions(&mut self, ontology: &Ontology) {
+    fn assertions(&mut self, ontology: &ReadView) {
         let facts = &self.normalised.facts;
         let bottom = |source: usize| Provenance {
             origin: Origin::Assertion,

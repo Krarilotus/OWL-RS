@@ -61,7 +61,7 @@ pub fn individuals(ontology: &Ontology) -> Vec<Term> {
 }
 
 /// Classifies `ontology` and realises its individuals.
-pub fn realise(ontology: &nrese_owl::Stored<'_>, options: &Options) -> Realisation {
+pub fn realise(ontology: &Ontology, options: &Options) -> Realisation {
     let started = Instant::now();
     let deadline = Deadline::new(options.timeout);
     let taxonomy = classify(ontology, options);

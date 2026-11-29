@@ -10,7 +10,6 @@
 //! its use (a literal object makes it a data property), with a diagnostic. Blank nodes
 //! that build expressions are read once; one used by two expressions is reported.
 
-use std::borrow::Cow;
 use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
@@ -76,13 +75,48 @@ pub struct Source {
     pub triples: Vec<[Term; 3]>,
 }
 
-/// Plain assertions remain in the axiom list for a stored read. A folded read
-/// records their contributions to subsequent checks and reads their facts from RDF.
-#[derive(Debug, Clone, Default)]
-pub enum Assertions {
-    #[default]
-    Stored,
-    Folded(Box<FoldedAssertions>),
+/// An ontology whose axiom list holds its plain assertions.
+pub type Ontology = OntologyData<()>;
+
+/// The non-plain axioms and the evidence gathered for assertions left in RDF.
+pub type Folded = OntologyData<Box<FoldedAssertions>>;
+
+/// A borrowed read for analyses that can use either assertion representation.
+pub type ReadView = OntologyData<dyn AssertionEvidence>;
+
+/// Evidence available to the analyses shared by the two readers.
+pub trait AssertionEvidence: 'static {
+    fn folded(&self) -> Option<&FoldedAssertions>;
+    fn cloned_within(&self, poll: &mut Poll<'_>) -> Result<Self, Stop>
+    where
+        Self: Sized;
+}
+
+impl AssertionEvidence for () {
+    fn folded(&self) -> Option<&FoldedAssertions> {
+        None
+    }
+
+    fn cloned_within(&self, _: &mut Poll<'_>) -> Result<Self, Stop> {
+        Ok(())
+    }
+}
+
+impl AssertionEvidence for Box<FoldedAssertions> {
+    fn folded(&self) -> Option<&FoldedAssertions> {
+        Some(self)
+    }
+
+    fn cloned_within(&self, poll: &mut Poll<'_>) -> Result<Self, Stop> {
+        Ok(Box::new(FoldedAssertions {
+            individuals: poll.collect(self.individuals())?,
+            classes: poll.collect(self.classes.iter().copied())?,
+            objects: poll.collect(self.objects.iter().map(|(&t, &n)| (t, n)))?,
+            data: poll.collect(self.data.iter().map(|(&t, &n)| (t, n)))?,
+            literals: poll.collect(self.literals.iter().copied())?,
+            statements: self.statements,
+        }))
+    }
 }
 
 type FastSet<T> = HashSet<T, foldhash::fast::RandomState>;
@@ -115,49 +149,20 @@ impl FoldedAssertions {
 
 /// Evidence from the asserted union, for consumers which take plain facts from RDF.
 pub struct FoldedRead {
-    pub ontology: Ontology,
+    pub ontology: Folded,
     /// The requested unfiltered asserted witness, encoded for `TermId::from_raw`.
     pub ill_typed: Option<Term>,
 }
 
-/// An ontology whose ordinary assertions are present for exact reasoning.
-#[derive(Debug)]
-pub struct Stored<'a>(Cow<'a, Ontology>);
-
-impl<'a> Stored<'a> {
-    /// Checks an ontology made or transformed outside the stored RDF reader.
-    pub fn checked(ontology: Cow<'a, Ontology>) -> Option<Self> {
-        matches!(ontology.assertions, Assertions::Stored).then_some(Self(ontology))
-    }
-
-    /// Returns the ontology for callers that need to edit its structure.
-    pub fn into_ontology(self) -> Ontology {
-        self.0.into_owned()
-    }
-
-    pub fn treat(&mut self, treatments: &Treatments) {
-        self.0.to_mut().treat(treatments);
-    }
-}
-
-impl std::ops::Deref for Stored<'_> {
-    type Target = Ontology;
-
-    fn deref(&self) -> &Ontology {
-        &self.0
-    }
-}
-
 /// An ontology read from RDF.
 #[derive(Debug, Clone, Default)]
-pub struct Ontology {
+pub struct OntologyData<A: ?Sized> {
     pub classes: Interner<ClassExpr>,
     pub ranges: Interner<DataRange>,
     /// Every axiom once, sorted.
     pub axioms: Vec<Axiom>,
     /// Per axiom (parallel to `axioms`): where it was read from (once per graph and form).
     pub sources: Vec<Vec<Source>>,
-    pub assertions: Assertions,
     pub diagnostics: Vec<Diagnostic>,
     /// Annotation statements and the ontology header, read past.
     pub annotations: usize,
@@ -211,6 +216,8 @@ pub struct Ontology {
     /// The first list cell a statement outside its list names; the OWL 2 RL rules may equate
     /// it and read sequences the graph doesn't write.
     pub list_cell_outside: Option<Term>,
+    /// The assertion representation, stored in the axiom list when this is `()`.
+    pub assertions: A,
 }
 
 /// The properties OWL 2 gives a fixed meaning, by their ids in the source (`None` where
@@ -251,10 +258,9 @@ impl BuiltinProperties {
     }
 }
 
-impl Ontology {
-    /// Borrows the ontology for exact reasoning if its ordinary assertions are present.
-    pub fn as_stored(&self) -> Option<Stored<'_>> {
-        Stored::checked(Cow::Borrowed(self))
+impl<A: AssertionEvidence + ?Sized> OntologyData<A> {
+    pub fn folded_assertions(&self) -> Option<&FoldedAssertions> {
+        self.assertions.folded()
     }
 
     pub fn class(&self, id: ExprId) -> &ClassExpr {
@@ -267,7 +273,10 @@ impl Ontology {
 
     /// A copy, each axiom, expression, range, source list, diagnostic, rule and set member
     /// a unit of `poll`'s ([`Interner::cloned_within`], [`DataTerms::cloned_within`]).
-    pub fn cloned_within(&self, poll: &mut Poll<'_>) -> Result<Self, Stop> {
+    pub fn cloned_within(&self, poll: &mut Poll<'_>) -> Result<Self, Stop>
+    where
+        A: Sized,
+    {
         // Destructured: a field added is a field this copies, or it doesn't compile.
         let Self {
             classes,
@@ -296,17 +305,7 @@ impl Ontology {
             ranges: ranges.cloned_within(poll)?,
             axioms: poll.cloned(axioms)?,
             sources: poll.cloned(sources)?,
-            assertions: match assertions {
-                Assertions::Stored => Assertions::Stored,
-                Assertions::Folded(folded) => Assertions::Folded(Box::new(FoldedAssertions {
-                    individuals: poll.collect(folded.individuals())?,
-                    classes: poll.collect(folded.classes.iter().copied())?,
-                    objects: poll.collect(folded.objects.iter().map(|(&t, &n)| (t, n)))?,
-                    data: poll.collect(folded.data.iter().map(|(&t, &n)| (t, n)))?,
-                    literals: poll.collect(folded.literals.iter().copied())?,
-                    statements: folded.statements,
-                })),
-            },
+            assertions: assertions.cloned_within(poll)?,
             diagnostics: poll.cloned(diagnostics)?,
             annotations: *annotations,
             annotation_schema: poll.cloned(annotation_schema)?,
@@ -350,7 +349,7 @@ impl Ontology {
         }
         let named = |t: &Term| keep(*t) && !self.anonymous.contains(t) && !reserved.contains(t);
         let mut out: Vec<Term> = Vec::new();
-        if let Assertions::Folded(folded) = &self.assertions {
+        if let Some(folded) = self.folded_assertions() {
             for &term in &folded.individuals {
                 poll.tick(1)?;
                 out.extend(Some(term).filter(named));
@@ -393,42 +392,6 @@ pub fn read(statements: &[Statement], terms: &dyn Terms) -> Ontology {
     read_rdf(statements, &[], terms, true, DisjointReading::Canonical)
 }
 
-/// Work done to resolve reified mains and read outgoing subject groups.
-#[derive(Default)]
-pub struct ReadWork {
-    main_probes: Cell<usize>,
-    group_visits: Cell<usize>,
-}
-
-impl ReadWork {
-    /// Key lookups in the pass that finds mains and in the checks of individual reifications.
-    pub fn main_probes(&self) -> usize {
-        self.main_probes.get()
-    }
-
-    /// Rows visited in outgoing subject groups.
-    pub fn group_visits(&self) -> usize {
-        self.group_visits.get()
-    }
-}
-
-/// Reads as in [`read`], also counting the work of its structural lookups.
-pub fn read_counted(statements: &[Statement], terms: &dyn Terms) -> (Ontology, ReadWork) {
-    let work = ReadWork::default();
-    let ontology = read_stored(
-        statements,
-        &[],
-        terms,
-        true,
-        DisjointReading::Canonical,
-        &|| false,
-        Some(&work),
-    )
-    .expect("an unstopped read")
-    .into_ontology();
-    (ontology, work)
-}
-
 /// [`read`], its SHACL rule ([`Ontology::shacl`]) over `beside` and `statements` as one source:
 /// a conclusion's read beside its premise's statements, which are read for nothing else.
 pub fn read_beside(statements: &[Statement], beside: &[Statement], terms: &dyn Terms) -> Ontology {
@@ -461,7 +424,6 @@ fn read_rdf(
         &|| false,
     )
     .expect("an unstopped read")
-    .into_ontology()
 }
 
 /// The stored RDF reading within the caller's task.
@@ -472,7 +434,7 @@ pub fn read_within(
     membership: bool,
     disjoint_reading: DisjointReading,
     stop: &dyn Fn() -> bool,
-) -> Result<Stored<'static>, Stop> {
+) -> Result<Ontology, Stop> {
     read_stored(
         statements,
         beside,
@@ -484,6 +446,39 @@ pub fn read_within(
     )
 }
 
+#[doc(hidden)]
+#[derive(Clone, Copy, Default)]
+pub struct ReadWork {
+    pub group_visits: usize,
+    pub main_probes: usize,
+}
+
+type Counter<'a> = Option<&'a Cell<ReadWork>>;
+
+fn count(counter: Counter<'_>, add: impl FnOnce(&mut ReadWork)) {
+    if let Some(counter) = counter {
+        let mut work = counter.get();
+        add(&mut work);
+        counter.set(work);
+    }
+}
+
+#[doc(hidden)]
+pub fn read_counted(statements: &[Statement], terms: &dyn Terms) -> (Ontology, ReadWork) {
+    let work = Cell::default();
+    let ontology = read_stored(
+        statements,
+        &[],
+        terms,
+        true,
+        DisjointReading::Canonical,
+        &|| false,
+        Some(&work),
+    )
+    .expect("an unstopped read");
+    (ontology, work.into_inner())
+}
+
 fn read_stored(
     statements: &[Statement],
     beside: &[Statement],
@@ -491,11 +486,12 @@ fn read_stored(
     membership: bool,
     disjoint_reading: DisjointReading,
     stop: &dyn Fn() -> bool,
-    work: Option<&ReadWork>,
-) -> Result<Stored<'static>, Stop> {
+    counter: Counter<'_>,
+) -> Result<Ontology, Stop> {
     let mut poll = Poll::new(stop)?;
     let vocabulary = Vocabulary::new(&|iri| terms.iri(iri));
-    let mut reader = Reader::new(terms, vocabulary, work);
+    let mut reader = Reader::new(terms, vocabulary);
+    reader.subjects.counter = counter;
     reader.disjoint_reading = disjoint_reading;
     for &statement in statements {
         poll.tick(1)?;
@@ -505,12 +501,10 @@ fn read_stored(
     if !mains.is_empty() {
         for statement in statements {
             poll.tick(1)?;
+            count(counter, |work| work.main_probes += 1);
             if let Some(present) = mains.get_mut(&statement.triple) {
                 *present = true;
             }
-        }
-        if let Some(work) = work {
-            work.main_probes.set(statements.len());
         }
     }
     reader.read(
@@ -520,9 +514,9 @@ fn read_stored(
         &mains,
         &mut poll,
     )?;
-    let ontology = reader.finish(statements, membership, &mut poll)?;
+    let ontology = reader.finish(statements, membership, &mut poll, |_| ())?;
     poll.check()?;
-    Ok(Stored(Cow::Owned(ontology)))
+    Ok(ontology)
 }
 
 /// Reads a replayable asserted view. The first scan indexes structural rows and gathers
@@ -541,8 +535,8 @@ where
 {
     let mut poll = Poll::new(stop)?;
     let v = Vocabulary::new(&|iri| terms.iri(iri));
-    let mut reader = Reader::new(terms, v, None);
-    reader.assertions = Assertions::Folded(Box::default());
+    let mut reader = Reader::new(terms, v);
+    reader.assertions = Some(Box::default());
     let shacl: FastSet<_> = shacl_properties().filter_map(|i| terms.iri(&i)).collect();
     let types: FastSet<_> = reader
         .declaration_kinds
@@ -574,7 +568,9 @@ where
         *found = present(spo)?;
     }
     reader.read(&structural, &[], scan(), &mains, &mut poll)?;
-    let ontology = reader.finish(&structural, true, &mut poll)?;
+    let ontology = reader.finish(&structural, true, &mut poll, |summary| {
+        summary.expect("the folded reader gathers assertion evidence")
+    })?;
     poll.check()?;
     Ok(FoldedRead {
         ontology,
@@ -658,7 +654,7 @@ impl ClassExpressionMarkers {
 /// What every reader adds to the axioms it read: the literals' parts, the anonymous
 /// individuals, and the diagnostics of OWL 2 DL's global restrictions.
 pub(crate) fn complete(
-    ontology: &mut Ontology,
+    ontology: &mut ReadView,
     terms: &dyn Terms,
     membership: bool,
     poll: &mut Poll<'_>,
@@ -701,7 +697,7 @@ pub(crate) fn complete(
 }
 
 /// The individuals class expressions name: in nominals and `hasValue`.
-pub(crate) fn in_expressions(ontology: &Ontology) -> impl Iterator<Item = Term> + '_ {
+pub(crate) fn in_expressions(ontology: &ReadView) -> impl Iterator<Item = Term> + '_ {
     (0..ontology.classes.len() as u32).flat_map(|id| match ontology.classes.get(id) {
         ClassExpr::OneOf(v) => v.clone(),
         ClassExpr::HasValue(_, t) => vec![*t],
@@ -724,10 +720,10 @@ fn individuals(axiom: &Axiom) -> Vec<Term> {
 
 /// The literals and datatype and facet IRIs the ontology's data axioms and ranges use,
 /// with their parts as `terms` gives them.
-fn data_terms(o: &Ontology, terms: &dyn Terms, poll: &mut Poll<'_>) -> Result<DataTerms, Stop> {
+fn data_terms(o: &ReadView, terms: &dyn Terms, poll: &mut Poll<'_>) -> Result<DataTerms, Stop> {
     let mut literals: BTreeSet<Term> = BTreeSet::new();
     let mut iris: BTreeSet<Term> = BTreeSet::new();
-    if let Assertions::Folded(folded) = &o.assertions {
+    if let Some(folded) = o.folded_assertions() {
         for &literal in &folded.literals {
             poll.tick(1)?;
             literals.insert(literal);
@@ -886,8 +882,26 @@ enum RangeFrame {
     },
 }
 
+type Outgoing = (Term, Term, Term);
+
+#[derive(Default)]
+struct Subjects<'a> {
+    groups: HashMap<Term, Vec<Outgoing>>,
+    counter: Counter<'a>,
+}
+
+impl Subjects<'_> {
+    fn rows(&self, node: Term) -> impl ExactSizeIterator<Item = &Outgoing> {
+        count(self.counter, |work| work.group_visits += 1);
+        self.groups
+            .get(&node)
+            .map_or(&[][..], Vec::as_slice)
+            .iter()
+            .inspect(|_| count(self.counter, |work| work.group_visits += 1))
+    }
+}
+
 struct Reader<'a> {
-    work: Option<&'a ReadWork>,
     v: Vocabulary,
     disjoint_reading: DisjointReading,
     /// [`DECLARATION_KINDS`] by the source's ids.
@@ -900,7 +914,7 @@ struct Reader<'a> {
     annotation_properties: AnnotationProperties,
     terms: &'a dyn Terms,
     /// Per subject: (predicate, object, graph).
-    by_subject: HashMap<Term, Vec<(Term, Term, Term)>>,
+    subjects: Subjects<'a>,
     /// Distinct outgoing objects per blank subject and predicate, in source order.
     by_predicate: FastMap<[Term; 2], Vec<Term>>,
     blank_triples: FastSet<[Term; 3]>,
@@ -929,7 +943,7 @@ struct Reader<'a> {
     classes: Interner<ClassExpr>,
     ranges: Interner<DataRange>,
     axioms: BTreeMap<Axiom, Vec<Source>>,
-    assertions: Assertions,
+    assertions: Option<Box<FoldedAssertions>>,
     reserved: FastMap<Term, [bool; 2]>,
     diagnostics: Vec<Diagnostic>,
     reported: HashSet<([Term; 3], &'static str)>,
@@ -1099,9 +1113,8 @@ fn is(id: Term, term: Option<Term>) -> bool {
 }
 
 impl<'a> Reader<'a> {
-    fn new(terms: &'a dyn Terms, v: Vocabulary, work: Option<&'a ReadWork>) -> Self {
+    fn new(terms: &'a dyn Terms, v: Vocabulary) -> Self {
         Self {
-            work,
             v,
             disjoint_reading: DisjointReading::Canonical,
             declaration_kinds: DECLARATION_KINDS.map(|(iri, kind)| (terms.iri(iri), kind)),
@@ -1112,7 +1125,7 @@ impl<'a> Reader<'a> {
             ),
             annotation_properties: AnnotationProperties::new(&mut |iri| terms.iri(iri)),
             terms,
-            by_subject: HashMap::new(),
+            subjects: Subjects::default(),
             by_predicate: FastMap::default(),
             blank_triples: FastSet::default(),
             single_pair: FastMap::default(),
@@ -1134,7 +1147,7 @@ impl<'a> Reader<'a> {
             classes: Interner::default(),
             ranges: Interner::default(),
             axioms: BTreeMap::new(),
-            assertions: Assertions::Stored,
+            assertions: None,
             reserved: FastMap::default(),
             diagnostics: Vec::new(),
             reported: HashSet::new(),
@@ -1167,7 +1180,8 @@ impl<'a> Reader<'a> {
         // The readers of outgoing groups are readers of blank-node structures, including
         // facet restrictions and all their outgoing pairs, whatever the predicate.
         if self.kind(s) == TermKind::Blank {
-            self.by_subject
+            self.subjects
+                .groups
                 .entry(s)
                 .or_default()
                 .push((p, o, statement.graph));
@@ -1205,9 +1219,15 @@ impl<'a> Reader<'a> {
     /// The objects of `subject`'s `predicate` statements, each once: the ontology is the
     /// union of the graphs, where a statement in two graphs is one.
     fn objects(&self, subject: Term, predicate: Option<Term>) -> &[Term] {
+        count(self.subjects.counter, |work| work.group_visits += 1);
         predicate
             .and_then(|p| self.by_predicate.get(&[subject, p]))
             .map_or(&[], Vec::as_slice)
+    }
+
+    fn ontology_header(&self, subject: Term) -> bool {
+        count(self.subjects.counter, |work| work.group_visits += 1);
+        self.ontology_headers.contains(&subject)
     }
 
     /// The object of `subject`'s `predicate` where it has exactly one, not collected: evidence
@@ -1252,22 +1272,13 @@ impl<'a> Reader<'a> {
     /// The statements of `node` whose structure property has a second object there: what
     /// [`Self::twice`] reports, without reporting or taking anything.
     fn given_twice(&self, node: Term) -> Vec<[Term; 3]> {
-        let Some(pairs) = self.by_subject.get(&node) else {
-            return Vec::new();
-        };
-        self.count_group(pairs.len());
-        (pairs.iter())
+        self.subjects
+            .rows(node)
             .filter(|&&(p, _, _)| {
                 self.structure_property(p) && self.objects(node, Some(p)).len() > 1
             })
             .map(|&(p, o, _)| [node, p, o])
             .collect()
-    }
-
-    fn count_group(&self, rows: usize) {
-        if let Some(work) = self.work {
-            work.group_visits.set(work.group_visits.get() + rows);
-        }
     }
 
     fn structure_property(&self, p: Term) -> bool {
@@ -2268,7 +2279,7 @@ impl<'a> Reader<'a> {
     }
 
     fn fold(&mut self, axiom: &Axiom, [s, p, o]: [Term; 3]) -> bool {
-        let Assertions::Folded(summary) = &mut self.assertions else {
+        let Some(summary) = &mut self.assertions else {
             return false;
         };
         if self.reified
@@ -2447,6 +2458,7 @@ impl<'a> Reader<'a> {
     fn map_statement(&mut self, statement: Statement, mains: &FastMap<[Term; 3], bool>) {
         if !self.structural.contains(&statement.triple) {
             self.graph = statement.graph;
+            count(self.subjects.counter, |work| work.main_probes += 1);
             self.reified = mains.contains_key(&statement.triple);
             self.collected.clear();
             self.statement(statement.triple);
@@ -2581,9 +2593,7 @@ impl<'a> Reader<'a> {
             return Ok(());
         }
         if !self.reified_main(node).is_some_and(|main| {
-            if let Some(work) = self.work {
-                work.main_probes.set(work.main_probes.get() + 1);
-            }
+            count(self.subjects.counter, |work| work.main_probes += 1);
             mains[&main]
         }) {
             self.report(Diagnostic::Malformed {
@@ -2592,8 +2602,9 @@ impl<'a> Reader<'a> {
             });
         }
         let v = self.v;
-        if let Some(group) = self.by_subject.get(&node) {
-            self.count_group(group.len());
+        let group = self.subjects.rows(node);
+        let rows = group.len();
+        if rows != 0 {
             for &(p, o, _) in group {
                 poll.tick(1)?;
                 self.structural.insert([node, p, o]);
@@ -2603,7 +2614,7 @@ impl<'a> Reader<'a> {
                     self.annotation_uses.insert(p);
                 }
             }
-            reifications.insert(node, group.len());
+            reifications.insert(node, rows);
         }
         Ok(())
     }
@@ -2810,7 +2821,7 @@ impl<'a> Reader<'a> {
         } else if self.declared_as(p, EntityKind::AnnotationProperty)
             || self.is_builtin_annotation(p)
             || self.shacl.contains(&p)
-            || (self.ontology_headers.contains(&s) && !self.logical.contains(&p))
+            || (self.ontology_header(s) && !self.logical.contains(&p))
         {
             // An annotation, SHACL content, or a statement about the ontology: its header's
             // annotations (an anonymous ontology's too: its node is a blank node). A header
@@ -3038,12 +3049,13 @@ impl<'a> Reader<'a> {
         }
     }
 
-    fn finish(
+    fn finish<A: AssertionEvidence>(
         mut self,
         statements: &[Statement],
         membership: bool,
         poll: &mut Poll<'_>,
-    ) -> Result<Ontology, Stop> {
+        assertions: impl FnOnce(Option<Box<FoldedAssertions>>) -> A,
+    ) -> Result<OntologyData<A>, Stop> {
         self.cells_outside_their_lists(statements, poll)?;
         let mut axioms = Vec::with_capacity(self.axioms.len());
         let mut sources = Vec::with_capacity(self.axioms.len());
@@ -3054,12 +3066,12 @@ impl<'a> Reader<'a> {
         }
         self.annotation_schema.sort_unstable();
         self.annotation_schema.dedup();
-        let mut ontology = Ontology {
+        let mut ontology = OntologyData {
             classes: self.classes,
             ranges: self.ranges,
             axioms,
             sources,
-            assertions: self.assertions,
+            assertions: assertions(self.assertions),
             diagnostics: self.diagnostics,
             annotations: self.annotations,
             annotation_schema: self.annotation_schema,

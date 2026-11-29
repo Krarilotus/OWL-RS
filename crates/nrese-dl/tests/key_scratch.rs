@@ -58,7 +58,7 @@ fn self_reaching(properties: u64) -> Ontology {
 /// quadratic in the members of `shared_target`, so its peak can't tell the key's part apart.
 fn key_step(ontology: &Ontology, config: &Config) -> (Answer, usize, usize) {
     heap::start("consistency");
-    let outcome = consistency(&ontology.as_stored().unwrap(), config);
+    let outcome = consistency(ontology, config);
     let steps = heap::steps();
     let _ = heap::finish();
     let held = steps

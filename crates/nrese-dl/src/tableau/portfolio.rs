@@ -3,7 +3,7 @@
 //! down to a timeout; the plain clauses the other way round).
 
 use nrese_exec::workers::Workers;
-use nrese_owl::{Normalised, Stored};
+use nrese_owl::{Normalised, Ontology};
 
 use super::budget::memory_share;
 use super::{Answer, Cancel, Config, Outcome, consistency_of};
@@ -12,7 +12,7 @@ use super::{Answer, Cancel, Config, Outcome, consistency_of};
 /// memory budget. The first decision cancels the siblings (not the request) and the
 /// race waits for them; where several decide, the first in input order is returned.
 pub fn race(
-    ontology: &Stored<'_>,
+    ontology: &Ontology,
     variants: &[&Normalised],
     config: &Config,
     workers: &Workers,
@@ -21,11 +21,11 @@ pub fn race(
 }
 
 fn race_with(
-    ontology: &Stored<'_>,
+    ontology: &Ontology,
     variants: &[&Normalised],
     config: &Config,
     workers: &Workers,
-    run: impl Fn(&Stored<'_>, &Normalised, &Config) -> Outcome + Sync + Send,
+    run: impl Fn(&Ontology, &Normalised, &Config) -> Outcome + Sync + Send,
 ) -> Outcome {
     let stop = Cancel::child(config.cancel.as_ref());
     let width = workers.for_items(variants.len());
@@ -59,7 +59,6 @@ fn race_with(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use nrese_owl::Ontology;
     use std::sync::atomic::Ordering;
 
     #[test]
@@ -76,7 +75,7 @@ mod tests {
         let calls = AtomicUsize::new(0);
         let out = workers.install(|| {
             race_with(
-                &ontology.as_stored().unwrap(),
+                &ontology,
                 &[&normalised, &normalised],
                 &config,
                 &workers,
@@ -113,7 +112,7 @@ mod tests {
             },
         ] {
             let out = race_with(
-                &ontology.as_stored().unwrap(),
+                &ontology,
                 &[&normalised, &normalised],
                 &config,
                 &workers,

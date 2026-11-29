@@ -23,9 +23,9 @@ fn cancellation_and_expiry_precede_compilation() {
                 ..config.clone()
             };
             for outcome in [
-                tableau::consistency(&ontology.as_stored().unwrap(), &config),
-                tableau::consistency_of(&ontology.as_stored().unwrap(), &normalised, &config),
-                tableau::satisfiable(&ontology.as_stored().unwrap(), &normalised, 1, &config),
+                tableau::consistency(&ontology, &config),
+                tableau::consistency_of(&ontology, &normalised, &config),
+                tableau::satisfiable(&ontology, &normalised, 1, &config),
             ] {
                 assert!(
                     matches!(outcome.answer, Answer::GaveUp(_)),

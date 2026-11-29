@@ -30,16 +30,16 @@ use std::collections::HashMap;
 
 use nrese_exec::Stop;
 
-use crate::mapping::Ontology;
+use crate::mapping::{AssertionEvidence, OntologyData, ReadView};
 use crate::model::{Axiom, Characteristic, ClassExpr, ExprId, ObjProp, Term};
 use crate::poll::Poll;
 use crate::properties::{Mentions, TOP_OBJECT};
 
 /// The rewriting of an ontology that uses `owl:topObjectProperty`.
-pub(crate) struct Rewritten {
+pub(crate) struct Rewritten<A> {
     /// The ontology with U encoded; axioms keep their indexes (one left out becomes a
     /// declaration-free `⊤ ⊑ ⊤`).
-    pub ontology: Ontology,
+    pub ontology: OntologyData<A>,
     /// The axioms that can't be encoded.
     pub unsupported: Vec<usize>,
     /// The axioms whose encoding goes through the hub, each a source of the hub axiom
@@ -54,7 +54,7 @@ pub(crate) struct Rewritten {
 }
 
 struct Rw<'a, 'p> {
-    o: &'a mut Ontology,
+    o: &'a mut ReadView,
     top: Term,
     /// The task's stop, a unit an expression and an operand.
     poll: &'a mut Poll<'p>,
@@ -323,12 +323,12 @@ impl Rw<'_, '_> {
 /// `ontology` with `owl:topObjectProperty` (its term `top`) encoded through the hub, the
 /// axioms that mention it found by `mentions` (`ontology`'s): each axiom a unit of
 /// `poll`'s, each expression encoded once. Stopped, it is that stop.
-pub(crate) fn rewrite(
-    ontology: &Ontology,
+pub(crate) fn rewrite<A: AssertionEvidence>(
+    ontology: &OntologyData<A>,
     top: Term,
     mentions: &Mentions,
     poll: &mut Poll<'_>,
-) -> Result<Rewritten, Stop> {
+) -> Result<Rewritten<A>, Stop> {
     let mut o = ontology.cloned_within(poll)?;
     let (mut unsupported, mut uses) = (Vec::new(), Vec::new());
     let mut rw = Rw {
@@ -387,9 +387,10 @@ pub(crate) fn rewrite(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::Ontology;
 
     /// `o` rewritten, nothing stopping it.
-    fn rewrite(o: &Ontology, top: Term) -> Rewritten {
+    fn rewrite(o: &Ontology, top: Term) -> Rewritten<()> {
         let mut poll = Poll::unstopped();
         let mentions = Mentions::of(o, &mut poll).expect("never stops");
         super::rewrite(o, top, &mentions, &mut poll).expect("never stops")

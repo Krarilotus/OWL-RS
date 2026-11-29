@@ -89,8 +89,7 @@ mod tests {
                 ..Config::default()
             },
         ] {
-            let outcome =
-                super::super::consistency_of(&ontology.as_stored().unwrap(), &normalised, &config);
+            let outcome = super::super::consistency_of(&ontology, &normalised, &config);
             assert!(matches!(outcome.answer, Answer::GaveUp(_)));
             assert_eq!(outcome.telemetry.compile, Duration::ZERO);
         }

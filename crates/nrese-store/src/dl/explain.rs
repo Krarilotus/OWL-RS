@@ -92,13 +92,7 @@ impl Search<'_> {
         }
         let budget = self.budget.remaining(self.deadline);
         match self.goal {
-            Goal::Inconsistent => match consistency::check(
-                &o.as_stored()
-                    .expect("the explanation premise stores its assertions"),
-                &budget,
-            )
-            .verdict
-            {
+            Goal::Inconsistent => match consistency::check(&o, &budget).verdict {
                 Verdict::Inconsistent => true,
                 Verdict::Consistent => false,
                 Verdict::Unknown(why) => {

@@ -289,7 +289,7 @@ fn a_left_join_still_classifies_completely() {
     b.sub(to_h, g);
     let o = b.done();
     let left = nrese_dl::classify::classify(
-        &o.as_stored().unwrap(),
+        &o,
         &nrese_dl::classify::Options {
             max_join_steps: Some(2),
             ..Default::default()
@@ -298,7 +298,7 @@ fn a_left_join_still_classifies_completely() {
     assert!(holds(&mut table, &left.classification, "W", "G"));
     // Complete, so the whole taxonomy is the answer, and equal to the uncapped one's.
     assert!(left.complete(), "{:?}", left.incomplete);
-    let whole = nrese_dl::classify::classify(&o.as_stored().unwrap(), &Default::default());
+    let whole = nrese_dl::classify::classify(&o, &Default::default());
     assert!(whole.complete(), "{:?}", whole.incomplete);
     assert_eq!(left.classification, whole.classification);
 }

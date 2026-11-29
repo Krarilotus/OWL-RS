@@ -28,7 +28,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use nrese_engine::{QuadPattern, ReadModel, Snapshot, TermId};
-use nrese_owl::{Axiom, ClassExpr, ExprId, Literal, ObjProp, Ontology, Poll, Stored};
+use nrese_owl::{Axiom, ClassExpr, ExprId, Literal, ObjProp, Ontology, Poll, ReadView};
 use nrese_rdf::{NamedNodeRef, Term};
 use nrese_sparql::CancellationToken;
 use nrese_sparql::completeness::{Bounds, Completeness};
@@ -81,7 +81,7 @@ impl OntologyCache {
 
 /// An ontology with its charge: the charge goes with the last holder, the cache or a reader,
 /// never before (SYN-61). Readers hold this, not the bare ontology.
-pub(crate) type KeptOntology = Arc<nrese_exec::cell::Kept<Stored<'static>>>;
+pub(crate) type KeptOntology = Arc<nrese_exec::cell::Kept<Ontology>>;
 
 /// The asserted ontology at `snapshot`'s revision, read once per revision; its reading's
 /// scratch and the ontology itself charged to the bounds' budget (the store's, within the
@@ -796,7 +796,7 @@ pub(crate) fn left_out(ontology: &Ontology, name: &dyn Fn(u64) -> String) -> Opt
 
 /// [`left_out`], each diagnostic read a unit of `poll`'s.
 pub(crate) fn left_out_within(
-    ontology: &Ontology,
+    ontology: &ReadView,
     name: &dyn Fn(u64) -> String,
     poll: &mut nrese_owl::Poll<'_>,
 ) -> Result<Option<String>, nrese_exec::Stop> {

@@ -42,7 +42,6 @@ pub(crate) fn tbox_taxonomy(store: &StoreService, ontology: &Ontology) -> Taxono
             tbox.sources.push(sources.clone());
         }
     }
-    let tbox = tbox.as_stored().expect("stored TBox");
     classify::classify(&tbox, &super::classification::options(store))
 }
 

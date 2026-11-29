@@ -67,10 +67,7 @@ fn base() -> Config {
 #[test]
 fn each_budget_reached_names_its_setting_and_none_set_decides() {
     let o = case().o;
-    assert_eq!(
-        consistency(&o.as_stored().unwrap(), &base()).answer,
-        Answer::Consistent
-    );
+    assert_eq!(consistency(&o, &base()).answer, Answer::Consistent);
     let tiny = nrese_exec::Envelope::new(Some(1), None);
     let set: [(Limit, Config); 6] = [
         (
@@ -117,7 +114,7 @@ fn each_budget_reached_names_its_setting_and_none_set_decides() {
         ),
     ];
     for (limit, config) in set {
-        match consistency(&o.as_stored().unwrap(), &config).answer {
+        match consistency(&o, &config).answer {
             Answer::GaveUp(why) => assert_eq!(Limit::named_in(&why), Some(limit), "{why}"),
             other => panic!("{limit:?} set small, and the run answered {other:?}"),
         }
@@ -130,7 +127,7 @@ fn each_budget_reached_names_its_setting_and_none_set_decides() {
         },
         ..nrese_dl::classify::Options::default()
     };
-    let taxonomy = nrese_dl::classify::classify(&o.as_stored().unwrap(), &options);
+    let taxonomy = nrese_dl::classify::classify(&o, &options);
     assert!(
         taxonomy
             .incomplete

@@ -259,8 +259,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 eprintln!("fresh {i}: {f:?}");
             }
         }
-        let stored = ontology.as_stored().expect("stored input");
-        let out = consistency_of(&stored, &normalised, &config);
+        let out = consistency_of(&ontology, &normalised, &config);
         let reason = match &out.answer {
             Answer::Unsupported(why) | Answer::GaveUp(why) => why.clone(),
             _ => String::new(),

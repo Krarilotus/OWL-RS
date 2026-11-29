@@ -33,7 +33,7 @@ use crate::automata::Nfa;
 use crate::clauses::{
     BodyAtom, Clause, Concept, Filler, FreshOf, HeadAtom, Normalised, SafeRule, Var,
 };
-use crate::mapping::Ontology;
+use crate::mapping::{AssertionEvidence, Ontology, OntologyData, ReadView};
 use crate::model::{
     Axiom, Characteristic, ClassExpr, DataRange, ExprId, Interner, ObjProp, RangeId, Term,
 };
@@ -99,8 +99,8 @@ pub fn normalise_with(ontology: &Ontology, options: Options) -> Normalised {
 /// The clauses and facts of `ontology` within a task's limits: `poll`'s stop is polled
 /// every [`nrese_exec::POLL_UNITS`] units of work ([`nrese_exec::POLL_UNITS`] says what
 /// may lie between two polls). Stopped, it is that stop, never a partial normalisation.
-pub fn normalise_within(
-    ontology: &Ontology,
+pub fn normalise_within<A: AssertionEvidence>(
+    ontology: &OntologyData<A>,
     options: Options,
     poll: &mut Poll<'_>,
 ) -> Result<Normalised, Stop> {
@@ -184,10 +184,10 @@ pub fn normalise_within(
 /// The universal object property through a hub (`universal.rs`), axiom for axiom: `None`
 /// where no axiom mentions it (each axiom a unit of `poll`'s, its expressions asked of one
 /// pass over them), else the rewrite.
-fn rewrite_universal(
-    ontology: &Ontology,
+fn rewrite_universal<A: AssertionEvidence>(
+    ontology: &OntologyData<A>,
     poll: &mut Poll<'_>,
-) -> Result<Option<crate::universal::Rewritten>, Stop> {
+) -> Result<Option<crate::universal::Rewritten<A>>, Stop> {
     let Some(top) = ontology.builtin.top_object else {
         return Ok(None);
     };
@@ -310,7 +310,7 @@ impl Step {
 }
 
 struct Normaliser<'a, 's> {
-    ontology: &'a Ontology,
+    ontology: &'a ReadView,
     /// The task's stop, polled by units of work.
     poll: &'a mut Poll<'s>,
     /// Why the normalisation stopped, once it has: every walk then ends at its next step.
@@ -377,7 +377,7 @@ impl<'a, 's> Normaliser<'a, 's> {
     /// `extra`: role inclusions beside the ontology's, each with its axiom; `mentions`: the
     /// ontology's; `copies`: its classes and ranges, copied to intern into.
     fn new(
-        ontology: &'a Ontology,
+        ontology: &'a ReadView,
         extra: &[(Vec<ObjProp>, ObjProp, usize)],
         poll: &'a mut Poll<'s>,
         mentions: Mentions,
