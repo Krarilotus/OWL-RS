@@ -109,6 +109,7 @@ impl<'a> FunctionalReader<'a> {
             classes: model.classes,
             ranges: model.ranges,
             sources: vec![Vec::new(); axioms.len()],
+            assertions: Default::default(),
             axioms,
             diagnostics: model.diagnostics,
             annotations: model.annotations,
@@ -125,7 +126,8 @@ impl<'a> FunctionalReader<'a> {
             list_cell_outside: None,
             qualified_data_max: model.qualified_data_max,
         };
-        crate::mapping::complete(&mut ontology, terms, false);
+        crate::mapping::complete(&mut ontology, terms, false, &mut crate::Poll::unstopped())
+            .expect("never stops");
         ontology
     }
 }

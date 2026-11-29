@@ -9,7 +9,9 @@ use crate::{Axiom, DataRange, Diagnostic, Ontology, RangeId, Term, Terms};
 pub fn membership(ontology: &Ontology, terms: &dyn Terms) -> Vec<Diagnostic> {
     let mut found = Vec::new();
     crate::diagnostics::check_global_restrictions(ontology, true, &mut found);
-    let (two_kinds, more) = crate::typing::check(ontology, Some(terms));
+    let (two_kinds, more) =
+        crate::typing::check(ontology, Some(terms), &mut crate::Poll::unstopped())
+            .expect("never stops");
     found.extend(more);
     let treatments = crate::Treatments::default();
     found.extend(two_kinds.into_iter().map(|t| Diagnostic::TwoKinds {

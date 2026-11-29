@@ -43,13 +43,16 @@ pub const PAIRS: [[EntityKind; 2]; 4] = [
 
 /// Every name of `ontology` used as two kinds of a pair of [`PAIRS`], by term, then pair.
 pub fn two_kinds(ontology: &Ontology) -> Vec<TwoKinds> {
-    check(ontology, None).0
+    check(ontology, None, &mut crate::Poll::unstopped())
+        .expect("never stops")
+        .0
 }
 
 pub(crate) fn check(
     ontology: &Ontology,
     terms: Option<&dyn Terms>,
-) -> (Vec<TwoKinds>, Vec<Diagnostic>) {
+    poll: &mut crate::Poll<'_>,
+) -> Result<(Vec<TwoKinds>, Vec<Diagnostic>), nrese_exec::Stop> {
     let mut check = Check {
         o: ontology,
         uses: BTreeMap::new(),
@@ -57,7 +60,22 @@ pub(crate) fn check(
         ranges: HashSet::new(),
         membership: terms.map(|terms| Membership::new(ontology, terms)),
     };
+    if let crate::Assertions::Folded(folded) = &ontology.assertions {
+        for &class in &folded.classes {
+            poll.tick(1)?;
+            check.mark(class, EntityKind::Class, false);
+        }
+        for property in folded.object_properties() {
+            poll.tick(1)?;
+            check.mark(property, EntityKind::ObjectProperty, false);
+        }
+        for property in folded.data_properties() {
+            poll.tick(1)?;
+            check.mark(property, EntityKind::DataProperty, false);
+        }
+    }
     for (index, axiom) in ontology.axioms.iter().enumerate() {
+        poll.tick(1)?;
         if let Some(membership) = &mut check.membership {
             membership.axiom = index;
         }
@@ -94,6 +112,7 @@ pub(crate) fn check(
     }
     let mut out = Vec::new();
     for (&term, uses) in &check.uses {
+        poll.tick(1)?;
         for kinds in PAIRS {
             let [a, b] = kinds.map(bit);
             if uses.any & a != 0 && uses.any & b != 0 {
@@ -106,7 +125,7 @@ pub(crate) fn check(
             }
         }
     }
-    (out, findings)
+    Ok((out, findings))
 }
 
 /// A name's kinds, a bit each ([`bit`]): all, and those something other than an assertion

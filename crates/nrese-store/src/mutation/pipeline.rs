@@ -442,8 +442,10 @@ impl MutationPipeline {
                 // clash isn't stated as an inconsistency (`WhyUndecided`).
                 let dl = self.store.dl();
                 let treatments = &self.store.config().dl.treatments;
+                let deadline = nrese_dl::limits::Deadline::after(self.store.config().dl.timeout);
+                let read_stop = || stop() || deadline.passed();
                 let undecided = (ql.is_none() && dl.active())
-                    .then(|| dl.undecided_after(&tx, lists_left_out, treatments))
+                    .then(|| dl.undecided_after(&tx, lists_left_out, treatments, &read_stop))
                     .flatten();
                 let full = || {
                     let count = match violations.complete() {

@@ -52,13 +52,8 @@ fn evaluate(snapshot: &Snapshot, recipe: &Recipe) -> Option<bool> {
     {
         return Some(false);
     }
-    let (ontology, _) = crate::dl::source::read_premise(
-        snapshot,
-        &Budget::unlimited(),
-        &Treatments::default(),
-        true,
-    )
-    .ok()?;
+    let ontology =
+        crate::dl::source::read_snapshot(snapshot, &Treatments::default(), &|| false).ok()?;
     let definitions = ontology
         .axioms
         .iter()

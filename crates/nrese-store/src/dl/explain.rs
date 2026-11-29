@@ -297,7 +297,14 @@ impl crate::StoreService {
                 "the statement names a term the store doesn't hold".to_owned(),
             ));
         };
-        let base = super::query::ontology_at(self, &snapshot)?;
+        let deadline = Deadline::after(self.config().dl.timeout);
+        let watch = self.memory_stop();
+        let stop = || deadline.passed() || watch.exceeded();
+        let base =
+            super::query::ontology_at(self, &snapshot, &stop).map_err(|failure| match failure {
+                nrese_exec::Stop::Memory(error) => error.into(),
+                _ => undecided(super::source::stopped("the revision", deadline)),
+            })?;
         // The request's envelope: its copy of the premise, and the tests' engines.
         let memory = self.envelope(None);
         let mut scratch = nrese_dl::memory::Scratch::new(Some(&memory));
@@ -327,7 +334,6 @@ impl crate::StoreService {
             .ok_or_else(|| {
                 undecided("the replica hasn't received the entailment tests' terms yet".to_owned())
             })?;
-        let deadline = Deadline::after(self.config().dl.timeout);
         // An entailment oracle can contain several consistency checks. The shared
         // token also stops those inner tests at this operation's deadline.
         let justification = super::gate::cancellable(&|| deadline.passed(), |cancel| {

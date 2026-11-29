@@ -95,17 +95,7 @@ pub(crate) fn taxonomy(
         || match latest(&cache.realisation, revision) {
             Some(realisation) => realisation.taxonomy.clone(),
             None => {
-                let taxonomy = run(
-                    store,
-                    snapshot,
-                    classify::classify,
-                    Taxonomy::refused,
-                    |t, why| {
-                        t.classification.consistency =
-                            nrese_dl::verdict::Verdict::Unknown(why.clone());
-                        t.incomplete.push(why)
-                    },
-                );
+                let taxonomy = run(store, snapshot, classify::classify, Taxonomy::refused, stop);
                 // What the shared workers freed is offered back before the answer is built
                 // from the taxonomy ([`nrese_engine::memory::release_idle`]).
                 nrese_engine::memory::release_idle();
@@ -134,12 +124,7 @@ pub(crate) fn realisation(
                 snapshot,
                 classify::realise,
                 Realisation::refused,
-                |r, why| {
-                    r.taxonomy.classification.consistency =
-                        nrese_dl::verdict::Verdict::Unknown(why.clone());
-                    r.taxonomy.incomplete.push(why.clone());
-                    r.incomplete.push(why)
-                },
+                stop,
             )
         },
     )
@@ -217,10 +202,7 @@ fn latest<T>(slot: &Slot<T>, revision: u64) -> Option<Arc<T>> {
 
 /// `engine` over `snapshot`'s asserted ontology, within one timeout that includes
 /// reading the ontology.
-/// Its reading of the ontology draws on the run's envelope too (SYN-61); where that can't
-/// take it, the engine's result over no axioms with its consistency unknown, `incomplete`
-/// saying why (never kept: a result kept is complete). Over no axioms the engine would say
-/// consistent, which nothing read decided.
+/// A stopped reading leaves the consistency unknown and the classification incomplete.
 /// It offers back nothing the shared workers freed: only a classification does, once this
 /// returns ([`taxonomy`]): its peak is the one the release fixes; whether the other
 /// operations need one is measured separately.
@@ -229,7 +211,7 @@ fn run<T>(
     snapshot: &Snapshot,
     engine: fn(&nrese_owl::Ontology, &classify::Options) -> T,
     refused: fn(String) -> T,
-    incomplete: fn(&mut T, String),
+    cancelled: Stop<'_>,
 ) -> T {
     let started = Instant::now();
     // The process's limit that can't be found (its memory unread) holds no engine to it:
@@ -240,18 +222,19 @@ fn run<T>(
         ));
     }
     let mut options = options(store);
-    let memory = options.tableau.memory.clone().unwrap_or_default();
-    let read = source::read_snapshot(snapshot, memory, &store.config().dl.treatments);
+    let deadline = nrese_dl::limits::Deadline::after(options.timeout);
+    let watch = store.memory_stop();
+    let stop = || cancelled() || deadline.passed() || watch.exceeded();
+    let read = source::read_snapshot(snapshot, &store.config().dl.treatments, &stop);
     options.timeout = options
         .timeout
         .map(|limit| limit.saturating_sub(started.elapsed()));
     match read {
-        Ok(ontology) => engine(&ontology, &options),
-        Err(_) => {
-            let mut none = engine(&nrese_owl::Ontology::default(), &options);
-            incomplete(&mut none, source::refused("the revision"));
-            none
-        }
+        Ok(ontology) => super::gate::cancellable(&stop, |cancel| {
+            options.tableau.cancel = Some(cancel);
+            engine(&ontology, &options)
+        }),
+        Err(_) => refused(source::stopped("the revision", deadline)),
     }
 }
 
@@ -445,7 +428,17 @@ pub(crate) fn el_answer(
     let options = options(store);
     let memory = options.tableau.memory.clone().unwrap_or_default();
     let treatments = &store.config().dl.treatments;
-    let ontology = source::read_snapshot(snapshot, memory.clone(), treatments).ok()?;
+    let deadline = options.timeout.map(|limit| started + limit);
+    let memory_stop = store.memory_stop();
+    let stop = || deadline.is_some_and(|at| Instant::now() >= at) || memory_stop.exceeded();
+    let ontology = match source::read_snapshot(snapshot, treatments, &stop) {
+        Ok(ontology) => ontology,
+        Err(_) => {
+            return Some(ElRoute::Stopped(
+                memory_stop.error(nrese_reasoner::delta::Interrupted::default()),
+            ));
+        }
+    };
     if !el_complete_for(&ontology) {
         return None;
     }
@@ -462,9 +455,6 @@ pub(crate) fn el_answer(
         _ => None,
     });
     drop(ontology);
-    let deadline = options.timeout.map(|limit| started + limit);
-    let memory_stop = store.memory_stop();
-    let stop = || deadline.is_some_and(|at| Instant::now() >= at) || memory_stop.exceeded();
     let room = || memory_stop.room();
     if stop() {
         let interrupted = nrese_reasoner::delta::Interrupted::default();

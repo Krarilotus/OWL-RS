@@ -244,6 +244,25 @@ impl Deadline {
     }
 }
 
+fn prepare_program(
+    ontology: &Ontology,
+    normalised: &Normalised,
+    classes: &[Term],
+    individuals: &[Term],
+    config: &tableau::Config,
+) -> Result<tableau::Prepared, String> {
+    let config = config.started();
+    let stop = || config.stopped().is_some();
+    let program = nrese_owl::Poll::new(&stop).and_then(|mut poll| {
+        tableau::Prepared::new_within(ontology, normalised, classes, individuals, &mut poll)
+    });
+    program.map_err(|failure| {
+        config
+            .stopped()
+            .map_or_else(|| failure.to_string(), str::to_owned)
+    })
+}
+
 /// With `NRESE_CLASSIFY_TRACE` set, the phases as they start, on stderr (for the lab).
 pub(crate) fn trace(what: &str) {
     static ON: std::sync::OnceLock<Option<Instant>> = std::sync::OnceLock::new();

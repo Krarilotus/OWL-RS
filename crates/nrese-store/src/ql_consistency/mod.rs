@@ -583,7 +583,7 @@ fn decide_with_witness(
     tests::note_build();
     check_stop(stop)?;
     let (ontology, statements) =
-        source::read_premise(snapshot, binding.budget, &Treatments::default(), true)?;
+        source::read_ql_premise(snapshot, binding.budget, &Treatments::default(), stop)?;
     let decode = |id| snapshot.decode(id);
     let name = |term| match decode(TermId::from_raw(term)) {
         Some(RdfTerm::NamedNode(iri)) => iri.into_string(),

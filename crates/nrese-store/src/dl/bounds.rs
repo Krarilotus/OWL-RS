@@ -903,8 +903,8 @@ pub(crate) struct Preparation {
     pub proves_consistency: bool,
     /// `upper-bound`, or `rules` on the RL route.
     pub decided_by: &'static str,
-    /// The ontology the commit leaves, where the preparation had to read it (for the
-    /// consistency check, which then needn't read it again).
+    /// The mapping evidence for the commit's status. The exact check reads its own
+    /// stored ontology.
     pub ontology: Option<Ontology>,
 }
 
@@ -1088,19 +1088,10 @@ pub(crate) fn prepare(
     #[cfg(test)]
     seam::at(&store.dl().bounds, seam::Point::Read);
     let treatments = &store.config().dl.treatments;
-    let Ok(ontology) = source::read_pending(tx, Arc::clone(store.dl().bounds.kept()), treatments)
-    else {
-        return Preparation {
-            base,
-            prepared: Prepared::Rebuilt(Box::new(Err(GaveUp::refused(source::refused(
-                "the commit",
-            ))))),
-            decided_by: "upper-bound",
-            proves_consistency: false,
-            anonymous: None,
-            ontology: None,
-        };
+    let Ok(read) = source::fold_pending(tx, treatments, &stop) else {
+        return stopped_before_upper(base, &memory_hit);
     };
+    let ontology = read.ontology;
     let anonymous = Some(anonymous_report(&ontology));
     // The profile's walk and the normalisation poll the commit's stop by their work.
     let Ok(mut poll) = nrese_owl::Poll::new(&stop) else {
@@ -1637,12 +1628,6 @@ fn afresh(store: &StoreService, snapshot: &Snapshot) -> Rebuilt {
         return refused("the vocabulary");
     }
     let latest = store.engine().snapshot();
-    let kept = Arc::clone(store.dl().bounds.kept());
-    let ontology = match source::read_snapshot(snapshot, kept, &store.config().dl.treatments) {
-        Ok(ontology) => ontology,
-        Err(_) => return refused("the revision"),
-    };
-    let anonymous = Some(anonymous_report(&ontology));
     let deadline = Deadline::after(store.config().dl.timeout);
     let memory = store.memory_stop();
     // Whether the memory watch stopped U1: then it is refused, never kept (REAS-3, C17).
@@ -1659,6 +1644,12 @@ fn afresh(store: &StoreService, snapshot: &Snapshot) -> Rebuilt {
     // normalisation polled on the read's deadline and the memory watch, as U1's build is
     // ([`nrese_exec::POLL_UNITS`]'s rule): stopped, nothing is recorded.
     let early = || stops(&deadline);
+    let Ok(read) = source::fold_snapshot(snapshot, &store.config().dl.treatments, &early) else {
+        let stopped = GaveUp::new("the upper bound's reading was stopped");
+        return (Err(stopped.by_memory(&memory_hit)), None, None);
+    };
+    let ontology = read.ontology;
+    let anonymous = Some(anonymous_report(&ontology));
     let prepared = (|| -> Result<_, nrese_exec::Stop> {
         let mut poll = nrese_owl::Poll::new(&early)?;
         let nameless = &super::consistency::nameless;
@@ -1726,7 +1717,10 @@ fn taxonomy(store: &StoreService, snapshot: &Snapshot, published: &Published) ->
     let build = || -> ForRead {
         #[cfg(test)]
         seam::at(bounds, seam::Point::Taxonomy);
-        let Ok(ontology) = super::query::ontology_at(store, snapshot) else {
+        let deadline = Deadline::after(store.config().dl.timeout);
+        let memory = store.memory_stop();
+        let stop = || deadline.passed() || memory.exceeded();
+        let Ok(ontology) = super::query::ontology_at(store, snapshot, &stop) else {
             return Err(refused_taxonomy(store));
         };
         let taxonomy = super::lower::tbox_taxonomy(store, ontology.value());
@@ -2115,12 +2109,15 @@ fn diagnostic_upper(store: &StoreService, afresh: bool) -> Option<UpperVersion> 
     }
     let latest = engine.snapshot();
     let kept = store.dl().bounds.kept();
-    let ontology =
-        source::read_snapshot(&snapshot, Arc::clone(kept), &store.config().dl.treatments).ok()?;
-    let normalised = nrese_owl::normalise(&ontology);
     let memory = store.memory_stop();
     let deadline = Deadline::after(store.config().dl.timeout);
     let stop = || deadline.passed() || memory.exceeded();
+    let ontology = source::fold_snapshot(&snapshot, &store.config().dl.treatments, &stop)
+        .ok()?
+        .ontology;
+    let mut poll = nrese_owl::Poll::new(&stop).ok()?;
+    let normalised =
+        nrese_owl::normalise_within(&ontology, nrese_owl::Options::default(), &mut poll).ok()?;
     Upper::build(
         &ontology,
         &normalised,

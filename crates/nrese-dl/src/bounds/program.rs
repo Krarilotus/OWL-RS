@@ -171,6 +171,11 @@ impl Signature {
         let mut roles = BTreeSet::new();
         let mut data = BTreeSet::new();
         let mut individuals = BTreeSet::new();
+        if let nrese_owl::Assertions::Folded(folded) = &ontology.assertions {
+            individuals.extend(folded.individuals());
+            roles.extend(folded.object_properties());
+            data.extend(folded.data_properties());
+        }
         for id in 0..n.classes.len() as u32 {
             match n.classes.get(id) {
                 ClassExpr::Class(t) => {

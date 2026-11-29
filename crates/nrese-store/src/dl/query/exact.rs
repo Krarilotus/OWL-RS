@@ -61,8 +61,14 @@ pub(super) fn decide_until(
         return unresolved(&Limit::Time.reached("the deadline passed"));
     }
     let config = &store.config().dl;
-    let Ok(base) = ontology_at(store, snapshot) else {
-        return unresolved(nrese_dl::memory::EXHAUSTED);
+    let watch = store.memory_stop();
+    let stop = || cancellation.is_cancelled() || deadline.passed() || watch.exceeded();
+    let base = match ontology_at(store, snapshot, &stop) {
+        Ok(base) => base,
+        Err(nrese_exec::Stop::Cancelled) => {
+            return unresolved(&source::stopped("the revision", deadline));
+        }
+        Err(_) => return unresolved(nrese_dl::memory::EXHAUSTED),
     };
     let mut scratch = nrese_dl::memory::Scratch::new(Some(memory));
     if scratch
@@ -249,7 +255,7 @@ pub(super) fn refuted_by_labels(
                 && matches!(t.object, TermPattern::NamedNode(_))
         })
     });
-    let Some((shape, Ok(base))) = shape.map(|s| (s, ontology_at(store, snapshot))) else {
+    let Some((shape, Ok(base))) = shape.map(|s| (s, ontology_at(store, snapshot, &stop))) else {
         return none();
     };
     let mut scratch = nrese_dl::memory::Scratch::new(Some(memory));

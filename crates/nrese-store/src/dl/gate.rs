@@ -121,8 +121,7 @@ pub(crate) const ILL_TYPED: &str =
 
 /// Checks the state `tx` would commit. Where U1 after the commit proves it consistent
 /// ([`super::bounds::Preparation`]), the cost is U1's change and the ill-typed witness search.
-/// Otherwise O(asserted statements) for reading the ontology (unless the preparation
-/// read it), plus the engine's work.
+/// Otherwise O(asserted statements) for reading the stored ontology, plus the engine's work.
 pub(crate) fn check_commit(
     store: &StoreService,
     tx: &Transaction<'_>,
@@ -238,29 +237,28 @@ fn check_with_budget(
             ill_typed: None,
         };
     }
-    // The check's memory: the request's envelope, its reading of the ontology included.
     let memory = operation.memory.clone().unwrap_or_default();
-    let ontology = match preparation.ontology.take() {
-        Some(ontology) => ontology,
-        None => {
-            source::intern_vocabulary(tx);
-            match source::read_pending(tx, memory.clone(), &store.config().dl.treatments) {
-                Ok(ontology) => ontology,
-                // Unknown, never consistent: the check didn't run.
-                Err(_) => {
-                    return Gate {
-                        checked: Checked {
-                            verdict: Verdict::Unknown(source::refused("the commit")),
-                            engine: "none",
-                            elapsed: started.elapsed(),
-                        },
-                        reject: None,
-                        record_verdict: true,
-                        ill_typed: None,
-                    };
-                }
-            }
-        }
+    let watch = store.memory_stop();
+    let stop = || {
+        deadline.passed()
+            || watch.exceeded()
+            || operation
+                .cancel
+                .as_ref()
+                .is_some_and(nrese_dl::Cancel::is_cancelled)
+    };
+    source::intern_vocabulary(tx);
+    let Ok(ontology) = source::read_pending(tx, &store.config().dl.treatments, &stop) else {
+        return Gate {
+            checked: Checked {
+                verdict: Verdict::Unknown(source::stopped("the commit", deadline)),
+                engine: "none",
+                elapsed: started.elapsed(),
+            },
+            reject: None,
+            record_verdict: true,
+            ill_typed: None,
+        };
     };
     let ontology = &*preparation.ontology.insert(ontology);
     let budget = operation.remaining(deadline);
@@ -292,7 +290,7 @@ fn check_with_budget(
     let was_inconsistent = match crate::service::PublicationBasis::dl_status(tx.base()) {
         Some(DlStatus { consistency, .. }) => consistency.verdict == Verdict::Inconsistent,
         // Unread, as undecided: not known to have been inconsistent, so rejected.
-        _ => source::read_snapshot(tx.base(), memory, treatments).is_ok_and(|ontology| {
+        _ => source::read_snapshot(tx.base(), treatments, &stop).is_ok_and(|ontology| {
             let checked = consistency::check(&ontology, &operation.remaining(deadline));
             checked.verdict == Verdict::Inconsistent
         }),
@@ -509,8 +507,14 @@ fn view_reason(
 ) -> Option<Draft> {
     let memory = operation.memory.clone().unwrap_or_default();
     let readable = |graph| view.graph(graph);
-    let ontology =
-        source::read_pending_where(view.tx(), memory.clone(), readable, treatments).ok()?;
+    let stop = || {
+        deadline.passed()
+            || operation
+                .cancel
+                .as_ref()
+                .is_some_and(nrese_dl::Cancel::is_cancelled)
+    };
+    let ontology = source::read_pending_where(view.tx(), readable, treatments, &stop).ok()?;
     let candidates = canonical_candidates(view.tx(), &ontology, memory, deadline)?;
     let justification = super::explain::justify_among(
         &ontology,
@@ -706,8 +710,7 @@ mod tests {
             nrese_rdf::GraphName::DefaultGraph,
         );
         tx.insert(quad.as_ref());
-        let unlimited = nrese_exec::Envelope::unlimited();
-        let ontology = source::read_pending(&tx, unlimited, &Default::default()).unwrap();
+        let ontology = source::read_pending(&tx, &Default::default(), &|| false).unwrap();
         for stop in ["deadline", "cancelled", "running"] {
             let cancel = Cancel::default();
             if stop == "cancelled" {

@@ -2002,13 +2002,16 @@ impl StoreService {
         // call for, whatever came first. A state with violations: whether `owl2-dl` decides
         // them, derived under the mode now set (`ReasoningState::undecided`).
         let treatments = &self.config.dl.treatments;
+        let deadline = nrese_dl::limits::Deadline::after(self.config.dl.timeout);
+        let memory = self.memory_stop();
+        let stop = || deadline.passed() || memory.exceeded();
         self.recertify(
             &tx,
             self.supports.generation(),
             |state| {
                 if state.violations > 0 {
                     state.undecided = active
-                        .then(|| self.dl.undecided(tx.base(), treatments))
+                        .then(|| self.dl.undecided(tx.base(), treatments, &stop))
                         .flatten();
                 }
             },
@@ -3887,7 +3890,12 @@ impl StoreService {
         );
         // Under `owl2-dl`, whether it decides the violations (`ReasoningState::undecided`).
         let undecided = (violations > 0 && self.dl.active())
-            .then(|| self.dl.undecided(base, &self.config.dl.treatments))
+            .then(|| {
+                let deadline = nrese_dl::limits::Deadline::after(self.config.dl.timeout);
+                self.dl.undecided(base, &self.config.dl.treatments, &|| {
+                    stop() || deadline.passed()
+                })
+            })
             .flatten();
         let kept = std::sync::Arc::clone(&self.ql_kept);
         let ql = self.ql_assessment(

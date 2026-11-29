@@ -713,11 +713,7 @@ impl Walk<'_, '_, '_> {
             // a source that keeps no datatypes, as the W3C runner's, would otherwise put every
             // data assertion outside RL. The store's and the query compiler's sources give one.
             Axiom::DataPropertyAssertion(_, _, v) => Profiles {
-                rl: o
-                    .data
-                    .literals
-                    .get(v)
-                    .is_some_and(|l| l.datatype.as_deref().is_none_or(rl_datatype)),
+                rl: rl_data_assertion(o, *v),
                 ..Profiles::ALL
             },
             Axiom::NegativeObjectPropertyAssertion(..)
@@ -1150,6 +1146,16 @@ pub fn signature_within(o: &Ontology, poll: &mut Poll<'_>) -> Result<Signature, 
     use crate::model::EntityKind::{AnnotationProperty, Class, DataProperty, ObjectProperty};
     let mut w = Walk::new(o, poll);
     let mut s = Signature::default();
+    if let crate::Assertions::Folded(folded) = &o.assertions {
+        for property in folded.object_properties() {
+            w.poll.tick(1)?;
+            s.objects.insert(property);
+        }
+        for property in folded.data_properties() {
+            w.poll.tick(1)?;
+            s.data.insert(property);
+        }
+    }
     // The named classes, a chunk of expressions at a time ([`nrese_exec::POLL_UNITS`]'s rule).
     let (count, chunk) = (o.classes.len() as u32, nrese_exec::POLL_UNITS);
     for start in (0..count).step_by(chunk as usize) {
@@ -1259,6 +1265,7 @@ pub fn premise_within(o: &Ontology, poll: &mut Poll<'_>) -> Result<Premise, Stop
         ranges: _,
         axioms: _,
         sources: _,
+        assertions: _,
         diagnostics,
         // Read past: no axiom (an annotation-property axiom is in `annotation_schema`).
         annotations: _,
@@ -1317,6 +1324,12 @@ pub fn of_ontology(o: &Ontology) -> Profiles {
 pub fn of_ontology_within(o: &Ontology, poll: &mut Poll<'_>) -> Result<Profiles, Stop> {
     let mut w = Walk::new(o, poll);
     let mut profiles = Profiles::ALL;
+    if let crate::Assertions::Folded(folded) = &o.assertions {
+        for &literal in &folded.literals {
+            w.poll.tick(1)?;
+            profiles.rl &= rl_data_assertion(o, literal);
+        }
+    }
     for axiom in &o.axioms {
         if !w.work(1) {
             break;
@@ -1327,4 +1340,11 @@ pub fn of_ontology_within(o: &Ontology, poll: &mut Poll<'_>) -> Result<Profiles,
         Some(stop) => Err(stop),
         None => Ok(profiles),
     }
+}
+
+fn rl_data_assertion(o: &Ontology, literal: Term) -> bool {
+    o.data
+        .literals
+        .get(&literal)
+        .is_some_and(|l| l.datatype.as_deref().is_none_or(rl_datatype))
 }

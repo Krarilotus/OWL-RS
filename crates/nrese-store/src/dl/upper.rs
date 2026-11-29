@@ -602,15 +602,33 @@ fn view_facts(
     budget: &std::sync::Arc<nrese_exec::Budget>,
 ) -> Result<nrese_exec::ChargedVec<Triple>, GaveUp> {
     let mut facts = nrese_exec::ChargedVec::new(std::sync::Arc::clone(budget));
-    for q in view.quads_for_pattern_in(ReadModel::Materialised, &pattern([None, None, None])) {
-        if facts.len() % 1024 == 0 {
-            check_stop(stop)?;
+    let stopped = std::cell::RefCell::new(Ok(()));
+    let stop_scan = || {
+        if stopped.borrow().is_ok() {
+            stopped.replace(check_stop(stop));
         }
+        stopped.borrow().is_err()
+    };
+    let poll = super::query::polled(&stop_scan);
+    let visit = |units| !poll.spend(units);
+    let counted = view.counted();
+    for q in counted.quads(
+        ReadModel::Materialised,
+        &pattern([None, None, None]),
+        &visit,
+    ) {
+        let Ok(q) = q else {
+            return Err(stopped
+                .borrow()
+                .as_ref()
+                .expect_err("the visitor stopped")
+                .clone());
+        };
         facts
             .push([q.subject.raw(), q.predicate.raw(), q.object.raw()])
             .map_err(|_| GaveUp::refused(SCRATCH_REFUSED))?;
     }
-    sort_dedup(&mut facts);
+    check_stop(stop)?;
     Ok(facts)
 }
 
@@ -677,7 +695,24 @@ impl Upper {
         let compared = program.compared_predicates();
         let mut values = Values::default();
         let mut input = view_facts(view, stop, kept)?;
-        values.add_objects(view, input.iter(), compared);
+        input
+            .reserve(program.facts.len())
+            .map_err(|_| GaveUp::refused(SCRATCH_REFUSED))?;
+        // The input's existing charge travels through the sort and the evaluation.
+        let (input, input_held) = input.into_parts();
+        let mut input = input;
+        let stopped = |_| GaveUp::new("the upper bound's evaluation was stopped");
+        let mut poll = nrese_owl::Poll::new(stop).map_err(stopped)?;
+        if !compared.is_empty() {
+            // The first literal of a value in SPO order is its representative.
+            poll.canonical(&mut input).map_err(stopped)?;
+            for &[_, p, o] in &input {
+                poll.tick(1).map_err(stopped)?;
+                if compared.contains(&p) {
+                    values.add(view, o);
+                }
+            }
+        }
         let program_facts: Vec<Triple> = program.facts.iter().map(|(f, _)| *f).collect();
         values.add_objects(view, &program_facts, compared);
         for rule in &program.rules {
@@ -701,17 +736,17 @@ impl Upper {
         }
         rules.retain(ir::Rule::fits);
         let facts: HashSet<Triple> = program_facts.iter().map(|&f| values.map(f)).collect();
-        for t in input.iter_mut() {
-            *t = values.map(*t);
+        if !values.rep.is_empty() {
+            for t in &mut input {
+                poll.tick(1).map_err(stopped)?;
+                *t = values.map(*t);
+            }
         }
         for &fact in &facts {
-            input
-                .push(fact)
-                .map_err(|_| GaveUp::refused(SCRATCH_REFUSED))?;
+            poll.tick(1).map_err(stopped)?;
+            input.push(fact);
         }
-        sort_dedup(&mut input);
-        // The input's charge is held until the evaluation that consumes it returns.
-        let (input, input_held) = input.into_parts();
+        poll.canonical(&mut input).map_err(stopped)?;
         // Equality by representatives: the closure over one term per class, the input's
         // facts that mention a class rewritten beside it, each other identity placed in
         // its class.

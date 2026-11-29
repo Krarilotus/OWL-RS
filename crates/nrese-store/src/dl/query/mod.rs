@@ -90,7 +90,8 @@ pub(crate) type KeptOntology = Arc<nrese_exec::cell::Kept<Ontology>>;
 pub(crate) fn ontology_at(
     store: &StoreService,
     snapshot: &Snapshot,
-) -> Result<KeptOntology, nrese_exec::BudgetExceeded> {
+    stop: &dyn Fn() -> bool,
+) -> Result<KeptOntology, nrese_exec::Stop> {
     let mut cache = store
         .dl()
         .query_ontology
@@ -105,7 +106,7 @@ pub(crate) fn ontology_at(
     // The previous revision's, let go by the cache before this one is read and charged (a
     // reader still holding it keeps its charge).
     drop(cache.take());
-    let held = read_ontology(store, snapshot)?;
+    let held = read_ontology(store, snapshot, stop)?;
     *cache = Some((snapshot.revision(), Arc::clone(&held)));
     drop(cache);
     store
@@ -121,14 +122,11 @@ pub(crate) fn ontology_at(
 fn read_ontology(
     store: &StoreService,
     snapshot: &Snapshot,
-) -> Result<KeptOntology, nrese_exec::BudgetExceeded> {
+    stop: &dyn Fn() -> bool,
+) -> Result<KeptOntology, nrese_exec::Stop> {
     let kept = store.dl().bounds.kept();
     let treatments = &store.config().dl.treatments;
-    let ontology = Arc::new(source::read_snapshot(
-        snapshot,
-        Arc::clone(kept),
-        treatments,
-    )?);
+    let ontology = Arc::new(source::read_snapshot(snapshot, treatments, stop)?);
     let bytes = nrese_dl::memory::ontology_bytes(&ontology);
     Ok(Arc::new(nrese_exec::cell::Kept::charge(
         ontology,
@@ -168,8 +166,15 @@ fn consistency_at(
         return stopped;
     }
     let cancel = nrese_dl::tableau::Cancel::from_flag(cancellation.flag());
-    let Ok(ontology) = ontology_at(store, snapshot) else {
-        return Verdict::Unknown(source::refused("the revision"));
+    let watch = store.memory_stop();
+    let stop = || cancellation.is_cancelled() || deadline.passed() || watch.exceeded();
+    let ontology = match ontology_at(store, snapshot, &stop) {
+        Ok(ontology) => ontology,
+        Err(nrese_exec::Stop::Cancelled) => {
+            return stopped()
+                .unwrap_or_else(|| Verdict::Unknown(source::stopped("the revision", deadline)));
+        }
+        Err(_) => return Verdict::Unknown(source::refused("the revision")),
     };
     let budget = gate::budget(store, Some(cancel), memory).remaining(deadline);
     if let Some(stopped) = stopped() {
@@ -675,11 +680,18 @@ fn reads_differently(store: &StoreService, at: Revision<'_>) -> Option<String> {
     #[cfg(test)]
     cancellation_tests::ONTOLOGY_PASSES.set(cancellation_tests::ONTOLOGY_PASSES.get() + 1);
     let read = if pending { read_ontology } else { ontology_at };
-    let Ok(ontology) = read(store, snapshot) else {
+    let deadline = Deadline::after(store.config().dl.timeout);
+    let watch = store.memory_stop();
+    let stop = || deadline.passed() || watch.exceeded();
+    let Ok(ontology) = read(store, snapshot, &stop) else {
         return Some(format!(
             "whether OWL 2 DL reads the ontology otherwise than the OWL 2 RL rules isn't known \
              ({}): {ONLY}",
-            source::refused("the revision")
+            if stop() {
+                source::stopped("the revision", deadline)
+            } else {
+                source::refused("the revision")
+            }
         ));
     };
     let why = by_ontology(snapshot, ontology.value());
@@ -1422,13 +1434,13 @@ thread_local! {
 /// says stop: the poll of a walk, which a refusal ends with nothing kept. A walk's step spends
 /// one ([`Polled::ask`]); an engine's counted read, what it counts ([`Polled::spend`]). Asked
 /// by shared reference, so one poll serves the walks and the reads of one search.
-struct Polled<'a> {
+pub(super) struct Polled<'a> {
     stop: &'a dyn Fn() -> bool,
     spent: std::cell::Cell<u64>,
     due: std::cell::Cell<u64>,
     stopped: std::cell::Cell<bool>,
 }
-fn polled(stop: &dyn Fn() -> bool) -> Polled<'_> {
+pub(super) fn polled(stop: &dyn Fn() -> bool) -> Polled<'_> {
     let (spent, due, stopped) = Default::default();
     Polled {
         stop,
@@ -1441,7 +1453,7 @@ impl Polled<'_> {
     fn ask(&self) -> bool {
         self.spend(1)
     }
-    fn spend(&self, units: u64) -> bool {
+    pub(super) fn spend(&self, units: u64) -> bool {
         if !self.stopped.get() && self.spent.get() >= self.due.get() {
             self.stopped.set((self.stop)());
             self.due.set(self.spent.get() + 4096);
