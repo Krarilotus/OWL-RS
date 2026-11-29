@@ -967,7 +967,7 @@ pub async fn import(
                 ImportIssue::Load(error) if error.is_request_error() => {
                     ApiError::bad_request(error.to_string())
                 }
-                ImportIssue::Load(error) => after_load(load, "send", Some(error))
+                ImportIssue::Load(_) => after_load(load, "send", None)
                     .map_or_else(super::effect::unknown, ApiError::internal),
                 ImportIssue::Settle { revision, error } => ApiError::internal(format!(
                     "the load completed at published revision {revision}. Reasoning failed: {error}. Don't send it again."
