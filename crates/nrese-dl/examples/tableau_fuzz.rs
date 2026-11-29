@@ -60,13 +60,8 @@ fn witness(
                 let mut next = core.clone();
                 next.axioms.remove(i);
                 next.sources.remove(i);
-                if consistency(
-                    &next.as_stored().expect("the fixture stores its assertions"),
-                    config,
-                )
-                .answer
-                    == Answer::Inconsistent
-                {
+                let stored = next.as_stored().expect("stored input");
+                if consistency(&stored, config).answer == Answer::Inconsistent {
                     core = next;
                 } else {
                     i += 1;
@@ -324,10 +319,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             keep_model: witness_mode,
             ..config.clone()
         };
-        let result = consistency(
-            &o.as_stored().expect("the fixture stores its assertions"),
-            &config,
-        );
+        let stored = o.as_stored().expect("stored input");
+        let result = consistency(&stored, &config);
         let id = format!("fuzz-{seed}-{case}");
         if switches {
             // Every switch combination and at-most encoding: a decided answer other than
@@ -341,11 +334,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     expand_at_most_up_to: if bits & 16 != 0 { 0 } else { 2 },
                     ..config.clone()
                 };
-                let answer = consistency(
-                    &o.as_stored().expect("the fixture stores its assertions"),
-                    &other,
-                )
-                .answer;
+                let answer = consistency(&stored, &other).answer;
                 let decided = |a: &Answer| matches!(a, Answer::Consistent | Answer::Inconsistent);
                 if decided(&answer) && decided(&result.answer) && answer != result.answer {
                     println!("{id}	disagree	switches {bits:05b}: {}", answer.class());

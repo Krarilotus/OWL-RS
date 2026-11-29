@@ -149,12 +149,9 @@ pub fn classify(o: &Ontology, options: &Options, with: &classify::Options) -> Cl
             decision,
         },
         Verdict::Consistent { .. } if separable(o) => {
-            let t = classify::classify(
-                &dl_part(o)
-                    .as_stored()
-                    .expect("the DL part stores its assertions"),
-                with,
-            );
+            let ontology = dl_part(o);
+            let stored = ontology.as_stored().expect("stored DL part");
+            let t = classify::classify(&stored, with);
             let exact = t.complete();
             let mut why = vec![
                 "consistent, and the TBox names no individual: the DL part's classification"
@@ -171,12 +168,8 @@ pub fn classify(o: &Ontology, options: &Options, with: &classify::Options) -> Cl
         Verdict::Consistent { .. } => {
             let mut work = decision.work.clone();
             work.rules.clear();
-            let t = classify::classify(
-                &work
-                    .as_stored()
-                    .expect("the rule extension stores its assertions"),
-                with,
-            );
+            let stored = work.as_stored().expect("stored rule extension");
+            let t = classify::classify(&stored, with);
             let mut why = vec![
                 "consistent, but the TBox names individuals: the DL part with the rule \
                  instances gives the entailed subsumptions; models of the whole input refute \
@@ -204,12 +197,8 @@ pub fn classify(o: &Ontology, options: &Options, with: &classify::Options) -> Cl
         _ => {
             let mut work = decision.work.clone();
             work.rules.clear();
-            let t = classify::classify(
-                &work
-                    .as_stored()
-                    .expect("the rule extension stores its assertions"),
-                with,
-            );
+            let stored = work.as_stored().expect("stored rule extension");
+            let t = classify::classify(&stored, with);
             let mut why = vec![match &decision.verdict {
                 Verdict::Consistent { .. } => {
                     "consistent, but the TBox names individuals: the DL part with the rule \

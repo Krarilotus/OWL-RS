@@ -42,10 +42,8 @@ pub(crate) fn tbox_taxonomy(store: &StoreService, ontology: &Ontology) -> Taxono
             tbox.sources.push(sources.clone());
         }
     }
-    classify::classify(
-        &tbox.as_stored().expect("the TBox stores its axioms"),
-        &super::classification::options(store),
-    )
+    let tbox = tbox.as_stored().expect("stored TBox");
+    classify::classify(&tbox, &super::classification::options(store))
 }
 
 /// The memberships `taxonomy` adds to `snapshot`'s: `(a rdf:type D)` for each member `a`
