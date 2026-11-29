@@ -136,30 +136,29 @@ impl VisitsBase for EngineBase<'_> {
         self.inserts.visit(bound, visit);
     }
 
-    /// The engine's count's work counted on `probe` as it goes (under compact
-    /// equality it scans the stored matches); [`Stopped`] where the count stopped.
+    /// The engine's upper bound, its work counted on `probe` as it goes (under equality it
+    /// weighs the stored matches, no copy made); [`Stopped`] where it stopped.
     fn size(&self, bound: [Option<u64>; 3], probe: Probe<'_, '_>) -> Result<usize, Stopped> {
         self.size_up_to(bound, usize::MAX, probe)
     }
 
-    /// The committed count asked up to `limit`, plus the pending inserts (exact, in memory).
+    /// The committed upper bound asked up to `limit` (`CountedSnapshot::upper_bound`), plus
+    /// the pending inserts (exact, in memory). An estimate, never a count: the planner's
+    /// order follows it, never its results.
     fn size_up_to(
         &self,
         bound: [Option<u64>; 3],
         limit: usize,
         probe: Probe<'_, '_>,
     ) -> Result<usize, Stopped> {
-        let committed = self
-            .snapshot
-            .count_up_to(
-                ReadModel::Materialised,
-                &pattern(bound, GraphSelector::Any),
-                u64::try_from(limit).unwrap_or(u64::MAX),
-                &|n| probe.visited(n),
-            )?
-            .at_least();
-        // An expanded count past `u64` reads as its maximum (`Snapshot::count_in`): the sum
-        // saturates too, never wrapping to a smaller estimate.
+        let committed = self.snapshot.upper_bound(
+            ReadModel::Materialised,
+            &pattern(bound, GraphSelector::Any),
+            u64::try_from(limit).unwrap_or(u64::MAX),
+            &|n| probe.visited(n),
+        )?;
+        // A bound past `u64` reads as its maximum: the sum saturates too, never wrapping to
+        // a smaller estimate.
         Ok(usize::try_from(committed)
             .unwrap_or(usize::MAX)
             .saturating_add(self.inserts.size(bound, probe)?))
@@ -247,21 +246,78 @@ pub struct Maintenance {
 
 /// Whether `base` holds an inverse property expression (`_:x owl:inverseOf :p`), OWL 2's
 /// one property that is no IRI: the rules conclude facts with it as their predicate, which
-/// no store holds ([`storable`]), whichever rule concludes them. Its reads count on `poll`
-/// (REAS-3), as [`EngineBase`]'s do; [`Stopped`] once that has stopped.
+/// no store holds ([`storable`]), whichever rule concludes them. That is a shown
+/// `owl:inverseOf` statement with a blank endpoint. Its stored statements are read as
+/// stored, each once: one whose endpoints are no blank node and stand for none (an
+/// endpoint's class has no blank identity) is passed by that, before any copy of it is
+/// made. Only from a blank identity is the base's own read asked, so its graphs'
+/// visibility is kept. Its reads, and each identity of a class it looks through, count on
+/// `poll` (REAS-3), as [`EngineBase`]'s do; [`Stopped`] once that has stopped.
 fn has_inverse_expression(base: &Snapshot, poll: &Poller<'_>) -> Result<bool, Stopped> {
     let iri = nrese_rdf::NamedNodeRef::new_unchecked("http://www.w3.org/2002/07/owl#inverseOf");
     let Some(inverse_of) = base.lookup(iri.into()) else {
         return Ok(false);
     };
-    let mut pattern = QuadPattern::all();
-    pattern.predicate = Some(inverse_of);
+    let reads = |n| poll.visit(n);
+    let classes = base.equality_classes_visiting(&reads)?;
     let blank = |t: TermId| t.kind() == TermKind::BlankNode;
-    let (counted, reads) = (base.counted(), |n| poll.visit(n));
-    let mut quads = counted.quads(ReadModel::Materialised, &pattern, &reads);
-    quads.try_fold(false, |found, q| {
-        q.map(|q| found || blank(q.subject) || blank(q.object))
-    })
+    // The blank identities each class has, by its representative, once looked through.
+    let mut blanks: std::collections::HashMap<TermId, Vec<TermId>> = Default::default();
+    let mut blanks_of = |term: TermId| -> Result<Vec<TermId>, Stopped> {
+        let Some(class) = classes.as_ref().and_then(|c| c.class_of(term)) else {
+            return Ok(if blank(term) { vec![term] } else { Vec::new() });
+        };
+        let representative = TermId::from_raw(class[0]);
+        if let Some(found) = blanks.get(&representative) {
+            return Ok(found.clone());
+        }
+        let mut found = Vec::new();
+        for part in class.chunks(nrese_exec::POLL_UNITS as usize) {
+            if !poll.visit(part.len() as u64) {
+                return Err(Stopped);
+            }
+            found.extend(
+                part.iter()
+                    .map(|&m| TermId::from_raw(m))
+                    .filter(|&m| blank(m)),
+            );
+        }
+        blanks.insert(representative, found.clone());
+        Ok(found)
+    };
+    let (stored, counted) = (base.stored().counted(), base.counted());
+    let representative = classes
+        .as_ref()
+        .map_or(inverse_of, |c| c.representative(inverse_of));
+    let mut predicates = vec![inverse_of];
+    if representative != inverse_of {
+        predicates.push(representative);
+    }
+    for predicate in predicates {
+        let mut pattern = QuadPattern::all();
+        pattern.predicate = Some(predicate);
+        for quad in stored.quads(ReadModel::Materialised, &pattern, &reads) {
+            let quad = quad?;
+            for (subject, term) in [(true, quad.subject), (false, quad.object)] {
+                for identity in blanks_of(term)? {
+                    let mut probe = QuadPattern::all();
+                    probe.predicate = Some(inverse_of);
+                    match subject {
+                        true => probe.subject = Some(identity),
+                        false => probe.object = Some(identity),
+                    }
+                    if let Some(shown) = counted
+                        .quads(ReadModel::Materialised, &probe, &reads)
+                        .next()
+                    {
+                        shown?;
+                        return Ok(true);
+                    }
+                }
+            }
+        }
+    }
+    Ok(false)
 }
 
 /// Keeps the transaction's inferred stack equal to the closure of its asserted state,
@@ -616,7 +672,12 @@ pub fn maintain_with_report_budget(
     let mut rebuild =
         revived || unkept || relisted || update.policy.plan == delta::policy::Plan::Rebuild;
     if !rebuild && program.stores_representatives() {
-        match store_over_representatives(program, &update, &missing_axioms, tx) {
+        // Its copy of the classes, where it needs one, counts on the commit's stop.
+        let stop: crate::eval::Stop<'_> = &|| operation.fired();
+        let publish = Poller::new(stop).ok_or_else(|| operation.interrupted())?;
+        let stored = store_over_representatives(program, &update, &missing_axioms, tx, &publish)
+            .map_err(|_: Stopped| operation.interrupted())?;
+        match stored {
             Some((added, dropped)) => (inserted, removed) = (added, dropped),
             None => rebuild = true,
         }
@@ -788,27 +849,25 @@ pub fn install_closure(
 /// its inferences, and the store re-materialised in a second revision). Returns the
 /// inferred statements added and removed; `None` if the change deletes an equality,
 /// which may split a class (B3): maintenance rebuilds the stack in this transaction, and
-/// nothing is applied.
+/// nothing is applied. A change whose equalities leave the classes as they were reads the
+/// base's classes; one that merges copies them into a partition of its own, each identity a
+/// unit counted on `poll` before it moves: [`Stopped`] once that has stopped.
 fn store_over_representatives(
     program: &Program,
     update: &delta::Update,
     missing_axioms: &[Triple],
     tx: &mut Transaction<'_>,
-) -> Option<(u64, u64)> {
-    let same_as = program.same_as?;
+    poll: &Poller<'_>,
+) -> Result<Option<(u64, u64)>, Stopped> {
+    let Some(same_as) = program.same_as else {
+        return Ok(None);
+    };
     let equates = |t: &Triple| t[1] == same_as && t[0] != t[2];
     if tx.deleted().map(triple).any(|t| equates(&t)) || update.remove.iter().any(equates) {
-        return None;
+        return Ok(None);
     }
-    // The classes after the change: those before, merged by its new equalities.
-    let mut classes = crate::representatives::EqualityClasses::default();
-    if let Some(before) = tx.base().equality_classes() {
-        for (representative, members) in before.iter() {
-            for &member in members {
-                classes.union(representative, member);
-            }
-        }
-    }
+    let reads = |n| poll.visit(n);
+    let before = tx.base().equality_classes_visiting(&reads)?;
     let equalities: Vec<(u64, u64)> = tx
         .inserted()
         .map(triple)
@@ -816,15 +875,57 @@ fn store_over_representatives(
         .filter(equates)
         .map(|[a, _, b]| (a, b))
         .collect();
-    let lost: HashSet<u64> = classes.union_all(&equalities).into_iter().collect();
-    let rewrite = |t: Triple| -> Triple { classes.rewrite(t) };
-    let touches = |t: &Triple| t.iter().any(|&term| classes.class_of(term).is_some());
+    let representative = |id: u64| {
+        before
+            .as_ref()
+            .map_or(id, |c| c.representative(TermId::from_raw(id)).raw())
+    };
+    // The classes after the change: those before where its equalities hold in them already;
+    // else those before, merged by its new equalities.
+    let merged = match equalities
+        .iter()
+        .all(|&(a, b)| representative(a) == representative(b))
+    {
+        true => None,
+        false => {
+            let mut classes = crate::representatives::EqualityClasses::default();
+            for (first, members) in before.iter().flat_map(|c| c.iter()) {
+                for &member in members {
+                    classes
+                        .union_asking(first, member, |n| poll.visit(n))
+                        .ok_or(Stopped)?;
+                }
+            }
+            Some(classes)
+        }
+    };
+    let (lost, classes): (HashSet<u64>, _) = match merged {
+        Some(mut classes) => (
+            classes.union_all(&equalities).into_iter().collect(),
+            Some(classes),
+        ),
+        None => (HashSet::new(), None),
+    };
+    let rewrite = |t: Triple| -> Triple {
+        match &classes {
+            Some(classes) => classes.rewrite(t),
+            None => t.map(representative),
+        }
+    };
+    let touches = |t: &Triple| {
+        t.iter().any(|&term| match &classes {
+            Some(classes) => classes.class_of(term).is_some(),
+            None => before
+                .as_ref()
+                .is_some_and(|c| c.class_of(TermId::from_raw(term)).is_some()),
+        })
+    };
     let (mut inserted, mut removed) = (0, 0);
     // Stored facts that mention a former representative: the inferred ones move to the
     // new representative, the asserted ones get a copy over it; and each former
     // representative is now an identity of its class.
     let mut moved: Vec<Triple> = Vec::new();
-    if !lost.is_empty() {
+    if let Some(classes) = classes.as_ref().filter(|_| !lost.is_empty()) {
         let stored = tx.base().stored();
         // What the commit deletes stays deleted: its asserted statements, and the inferred
         // facts the update removes (over every identity, so their stored form too).
@@ -933,7 +1034,7 @@ fn store_over_representatives(
             inserted += 1;
         }
     }
-    Some((inserted, removed))
+    Ok(Some((inserted, removed)))
 }
 
 #[cfg(test)]
@@ -2097,7 +2198,7 @@ mod tests {
         })
         .unwrap();
         let mut tx = engine.transaction();
-        let mut iri = |s: &str| tx.intern(NamedNodeRef::new_unchecked(s).into()).raw();
+        let iri = |s: &str| tx.intern(NamedNodeRef::new_unchecked(s).into()).raw();
         let same_as = iri("http://www.w3.org/2002/07/owl#sameAs");
         let inverse_of = iri("http://www.w3.org/2002/07/owl#inverseOf");
         let [p, o, g] = ["p", "o", "g"].map(|t| iri(&format!("http://example.com/{t}")));

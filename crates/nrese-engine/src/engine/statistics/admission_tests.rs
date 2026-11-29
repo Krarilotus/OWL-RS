@@ -642,3 +642,112 @@ fn a_snapshot_that_outlives_its_store_touches_no_later_file() {
         "the later open's file, untouched"
     );
 }
+
+/// `s0 owl:sameAs s{i}` for `i` in `identities`, inserted or (`remove`) deleted.
+fn equate(engine: &Engine, identities: std::ops::Range<u32>, remove: bool) {
+    let same_as = NamedNode::new_unchecked("http://www.w3.org/2002/07/owl#sameAs");
+    let mut tx = engine.transaction();
+    for i in identities {
+        let quad = Quad::new(
+            iri("s0"),
+            same_as.clone(),
+            iri(&format!("s{i}")),
+            GraphName::DefaultGraph,
+        );
+        match remove {
+            true => tx.remove(quad.as_ref()),
+            false => tx.insert(quad.as_ref()),
+        };
+    }
+    tx.commit().unwrap();
+}
+
+/// The sets measure the stored statements they are built over.
+///
+/// - Spec: a drift rebuild fires once the default graph's stored size moves by more than a
+///   quarter; a view read expanded (a class exists) is neither counted nor scanned and has no
+///   sets, whatever its copies number; once its last class goes, its first lookup rebuilds,
+///   though the stored size fits the size kept before.
+/// - Input: 300 subjects (600 quads) and their sets; 20 more subjects (640, a fit); `s0
+///   owl:sameAs s{i}` for 49 identities with equality installed (the subjects' copies past a
+///   quarter more); the equalities deleted; 160 more subjects (960 quads).
+/// - Expected: one scan through the fit; no sets and no scan while the class stands; a second
+///   scan once it goes, kept at 640; a third past the quarter.
+#[test]
+fn the_sets_drift_with_the_stored_size_never_with_a_class() {
+    let engine = Engine::new(config()).unwrap();
+    let statistics = statistics(&engine);
+    add(&engine, 0..300);
+    assert!(engine.snapshot().characteristic_sets_in(MODEL).is_some());
+    assert_eq!(statistics.scans(), 1);
+    add(&engine, 300..320);
+    assert!(engine.snapshot().characteristic_sets_in(MODEL).is_some());
+    assert_eq!(
+        statistics.scans(),
+        1,
+        "640 quads fit the 600 the sets were built at"
+    );
+    equate(&engine, 1..50, false);
+    let same_as = engine.snapshot().lookup(
+        NamedNode::new_unchecked("http://www.w3.org/2002/07/owl#sameAs")
+            .as_ref()
+            .into(),
+    );
+    engine.transaction().install(same_as, None);
+    assert!(
+        engine.snapshot().characteristic_sets_in(MODEL).is_none(),
+        "a view read expanded has no sets"
+    );
+    assert_eq!(statistics.scans(), 1, "nor is it scanned");
+    equate(&engine, 1..50, true);
+    let _ = engine.snapshot().characteristic_sets_in(MODEL);
+    until(&statistics, "the rebuild once the class goes", |s| {
+        s.scans() == 2 && kept_at(s) == Some(640)
+    });
+    add(&engine, 320..480);
+    let _ = engine.snapshot().characteristic_sets_in(MODEL);
+    until(&statistics, "the rebuild past a quarter", |s| {
+        s.scans() == 3
+    });
+}
+
+/// A file saved with the old measure is read as none.
+///
+/// - Spec: the size a saved file's sets were built at says what it measures; a file of the
+///   old layout (an unqualified size, which counted an expanded read's copies) is invalid when
+///   loaded, and the sets are built again.
+/// - Input: a durable store of 300 subjects whose sets file is written in the old layout (the
+///   store's own 600 quads, no sets); the store reopened and its sets asked for.
+/// - Expected: built (one scan), not read from the file as none at this size.
+#[test]
+fn a_saved_size_of_the_old_measure_is_read_as_none() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = Engine::open(dir.path(), config()).unwrap();
+    add(&engine, 0..300);
+    let snapshot = engine.snapshot();
+    let covered = snapshot.dictionary_len();
+    let fingerprint = snapshot
+        .shared_dictionary()
+        .and_then(|dictionary| dictionary.fingerprint(covered))
+        .expect("a published snapshot's dictionary");
+    let derived = dir.path().join("derived");
+    std::fs::create_dir_all(&derived).unwrap();
+    crate::term::derived::save(
+        &derived,
+        &Statistics::sets_name(MODEL),
+        covered,
+        fingerprint,
+        |w| {
+            w.u64(600)?;
+            w.u32(0)
+        },
+    )
+    .unwrap();
+    drop(snapshot);
+    drop(engine);
+    let reopened = Engine::open(dir.path(), config()).unwrap();
+    let statistics = statistics(&reopened);
+    let sets = reopened.snapshot().characteristic_sets_in(MODEL);
+    assert!(sets.is_some(), "the sets built, not read as none");
+    assert_eq!(statistics.scans(), 1);
+}

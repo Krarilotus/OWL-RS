@@ -223,6 +223,22 @@ impl CountedSnapshot {
             .ok_or(Stopped)
     }
 
+    /// An upper bound on [`Self::count`] for a planner, asked up to `limit` (at least the
+    /// smaller of the two, never more than the whole bound): no copy made or asked whether
+    /// it is shown, the stored scan's work capped (`Snapshot::upper_bound_with`). Every
+    /// search and position counted on `visit`; [`Stopped`] once it has stopped.
+    pub fn upper_bound(
+        &self,
+        model: ReadModel,
+        pattern: &QuadPattern,
+        limit: u64,
+        visit: Visitor<'_>,
+    ) -> Result<u64, Stopped> {
+        self.snapshot
+            .upper_bound_with(model, pattern, limit, visit)
+            .ok_or(Stopped)
+    }
+
     /// [`Snapshot::estimate_in`], counted.
     pub fn estimate(
         &self,

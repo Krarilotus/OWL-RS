@@ -375,6 +375,8 @@ pub struct Classes {
     members: HashMap<u64, Box<[u64]>>,
     /// Some identity is a literal ([`Self::relate_literals`]).
     literals: bool,
+    /// The identities of the largest class ([`Self::largest`]).
+    largest: usize,
 }
 
 impl Classes {
@@ -420,7 +422,7 @@ impl Classes {
         let chunk = nrese_exec::POLL_UNITS as usize;
         let mut listed = union.classes();
         let mut copies: Vec<Vec<u64>> = Vec::with_capacity(listed.len());
-        let mut identities_in_all = 0;
+        let (mut identities_in_all, mut largest) = (0, 0);
         loop {
             if !account.take(1) {
                 return None;
@@ -441,6 +443,7 @@ impl Classes {
                 identities.extend_from_slice(part);
             }
             identities_in_all += identities.len();
+            largest = largest.max(identities.len());
             copies.push(identities);
         }
         if !account.take(identities_in_all as u64) {
@@ -450,6 +453,7 @@ impl Classes {
             aliases: HashMap::with_capacity(identities_in_all - copies.len()),
             members: HashMap::with_capacity(copies.len()),
             literals: false,
+            largest,
         };
         for mut identities in copies {
             if !M::COUNTED {
@@ -491,7 +495,14 @@ impl Classes {
             aliases: self.aliases.clone(),
             members: HashMap::new(),
             literals: self.literals,
+            largest: 1,
         }
+    }
+
+    /// The most identities one stored term stands for once expanded: its largest class's
+    /// (1 where none expands). Kept with the build, so a bound needn't walk the classes.
+    pub(crate) fn largest(&self) -> u64 {
+        self.largest.max(1) as u64
     }
 
     /// Whether a literal is an identity of some class (`ex:a owl:sameAs "a"`). Then a

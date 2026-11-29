@@ -65,6 +65,15 @@ struct Sets {
     rebuilding: bool,
 }
 
+/// The size of a model whose default graph is read expanded (`Statistics::ineligible`): it
+/// fits none, so the first view that can scan rebuilds.
+const INELIGIBLE: u64 = u64::MAX;
+
+/// What a saved file's size measures, written before it: the stored statements
+/// (`Statistics::set_size`). A file without it holds a size of the copies an expanded read
+/// counted, and is read as none.
+const STORED_SIZE: u64 = u64::from_le_bytes(*b"stored\x00\x01");
+
 impl Sets {
     fn fits(&self, size: u64) -> bool {
         size.abs_diff(self.at) <= self.at / 4
@@ -393,8 +402,10 @@ impl Statistics {
         let Some(state) = snapshot.shared_state() else {
             return self.sets.lock().get(&model).and_then(Sets::sets);
         };
-        let pattern = QuadPattern::in_graph(TermId::DEFAULT_GRAPH);
-        let size = snapshot.count_in(model, &pattern).at_least();
+        let Some(size) = Self::set_size(snapshot, model) else {
+            self.ineligible(&state, model);
+            return None;
+        };
         if let Kept::Sets(sets) = self.kept_sets(&state, model, size) {
             return sets;
         }
@@ -405,6 +416,43 @@ impl Statistics {
             // waiter away).
             Claim::Wait(build) => build.wait().ok().flatten(),
         }
+    }
+
+    /// The size `model`'s sets are built over, the default graph's statements as stored:
+    /// their held count, no copy made, the one measure of a lookup, a preparation and a
+    /// rebuild alike. `None` where the default graph is read expanded: its range scan reads
+    /// no slice ([`Snapshot::reads_expanded`]), so it builds no sets and is not counted.
+    /// Decided once, before any slice is scheduled.
+    fn set_size(snapshot: &Snapshot, model: ReadModel) -> Option<u64> {
+        let pattern = QuadPattern::in_graph(TermId::DEFAULT_GRAPH);
+        (!snapshot.reads_expanded(model, &pattern))
+            .then(|| snapshot.count_in(model, &pattern).at_least())
+    }
+
+    /// `model`'s default graph is read expanded in the token's snapshot: none of its sets
+    /// are kept and none saved, so that a view whose last class goes builds them again (a
+    /// size kept from before would still fit). Not a failed build: a view that can scan
+    /// again finds this mark, which fits no size, and rebuilds.
+    fn ineligible(&self, state: &SharedState<'_>, model: ReadModel) {
+        let replaced = {
+            let mut sets = self.sets.lock();
+            if let Some(kept) = sets.get_mut(&model)
+                && kept.at == INELIGIBLE
+            {
+                // A rebuild asked for by a view that could scan ends here.
+                kept.rebuilding = false;
+                return;
+            }
+            let ineligible = Sets {
+                built: None,
+                at: INELIGIBLE,
+                rebuilding: false,
+            };
+            sets.insert(model, ineligible)
+        };
+        // The old sets let go outside the lock.
+        drop(replaced);
+        self.save_sets(state, model, INELIGIBLE, None);
     }
 
     /// The build of `model`'s sets for a caller that must build whatever is kept: a build
@@ -497,9 +545,12 @@ impl Statistics {
                 reset.disarm();
                 return;
             };
+            let Some(size) = Statistics::set_size(state.snapshot(), model) else {
+                statistics.ineligible(&state, model);
+                reset.disarm();
+                return;
+            };
             let builder = statistics.claim_anyway(model);
-            let pattern = QuadPattern::in_graph(TermId::DEFAULT_GRAPH);
-            let size = state.snapshot().count_in(model, &pattern).at_least();
             statistics.build_sets(&builder, &state, model, size, false);
             // `build_sets` reset the flag: a later rebuild's may be set by now.
             reset.disarm();
@@ -531,8 +582,10 @@ impl Statistics {
     /// them: for a store that has just been loaded, so that no query after a start waits
     /// for them or competes with their build.
     pub(crate) fn prepare_sets(self: &Arc<Self>, state: &SharedState<'_>, model: ReadModel) {
-        let pattern = QuadPattern::in_graph(TermId::DEFAULT_GRAPH);
-        let size = state.snapshot().count_in(model, &pattern).at_least();
+        let Some(size) = Self::set_size(state.snapshot(), model) else {
+            self.ineligible(state, model);
+            return;
+        };
         let builder = self.claim_anyway(model);
         self.build_sets(&builder, state, model, size, true);
     }
@@ -723,6 +776,7 @@ impl Statistics {
         };
         let written =
             crate::term::derived::save(dir, &Self::sets_name(model), covered, fingerprint, |w| {
+                w.u64(STORED_SIZE)?;
                 w.u64(size)?;
                 match sets {
                     Some(sets) => {
@@ -751,6 +805,9 @@ impl Statistics {
             dictionary.fingerprint(covered)
         })?;
         let mut reader = loaded.reader();
+        if reader.u64()? != STORED_SIZE {
+            return None;
+        }
         let size = reader.u64()?;
         let sets = match reader.u32()? {
             0 => None,
