@@ -467,15 +467,12 @@ impl Compiled {
 
     /// The seeds of an asserted `d(a, v)`: `∃d'.G` for every `d ⊑* d'` and `G ∋ val(v)`.
     pub fn data_seeds(&self, d: &str, v: &Value) -> Vec<Concept> {
-        let ups = self
-            .upd
-            .get(d)
-            .cloned()
-            .unwrap_or_else(|| [d.to_owned()].into());
+        let supers = self.upd.get(d);
         self.bc_data
             .iter()
             .filter(|(e, g)| {
-                ups.contains(e) && datatype::meet(g).is_some_and(|tg| datatype::member(v, tg))
+                supers.map_or(e == d, |properties| properties.contains(e))
+                    && datatype::meet(g).is_some_and(|tg| datatype::member(v, tg))
             })
             .map(|(e, g)| Concept::DataExists(e.clone(), g.clone()))
             .collect()

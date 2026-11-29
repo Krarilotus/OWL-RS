@@ -872,7 +872,14 @@ impl State {
                         };
                         changed
                     };
-                    if changed {
+                    if changed
+                        && match &clause {
+                            Clause::DataAssertion(property, _, value) => {
+                                !self.schema.compiled.data_seeds(property, value).is_empty()
+                            }
+                            _ => true,
+                        }
+                    {
                         changed_atoms.insert(key);
                     }
                 }
