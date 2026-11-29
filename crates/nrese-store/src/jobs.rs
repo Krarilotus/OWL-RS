@@ -10,7 +10,7 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Instant, SystemTime};
 
-use crate::{LoadProgress, PublicationPhase, WriteEffect};
+use crate::LoadProgress;
 
 /// Finished jobs kept for listing.
 pub const KEPT: usize = 100;
@@ -100,18 +100,18 @@ fn stopped(progress: &LoadProgress, running: bool, retry: &str) -> String {
     match (
         running,
         progress.completed_revision(),
-        progress.publications().effect(PublicationPhase::Load),
+        progress.load_effect().revision(),
     ) {
         (false, _, _) => format!(
             "the server stopped before the import started; nothing of it ran. It's safe to {retry} it again."
         ),
-        (true, _, WriteEffect::Published { revision, .. }) => format!(
+        (true, _, Some(revision)) => format!(
             "the load was published at revision {revision}, then the import stopped (an internal error); reasoning may not be up to date. Don't {retry} it again."
         ),
-        (true, Some(_), WriteEffect::NothingPublished) => format!(
+        (true, Some(_), None) => format!(
             "the load published no new revision (nothing in it changed the data), then the import stopped (an internal error). There's no need to {retry} it again; any statements it couldn't read are in the quarantine list."
         ),
-        (true, None, WriteEffect::NothingPublished) => format!(
+        (true, None, None) => format!(
             "the import stopped (an internal error) before it finished; whether any of it took effect is unknown. Check the data and the quarantine list before you {retry} it again."
         ),
     }
@@ -119,11 +119,10 @@ fn stopped(progress: &LoadProgress, running: bool, retry: &str) -> String {
 
 fn failure_report(progress: &LoadProgress) -> Option<serde_json::Value> {
     let revision = progress.completed_revision()?;
-    let publications = progress.publications();
     Some(serde_json::json!({
         "revision": revision,
-        "load_effect": publications.effect(PublicationPhase::Load),
-        "settle_effect": publications.effect(PublicationPhase::Settle),
+        "load_effect": progress.load_effect(),
+        "settle_effect": progress.settle_effect(),
     }))
 }
 

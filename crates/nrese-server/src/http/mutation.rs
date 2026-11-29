@@ -12,7 +12,7 @@ use nrese_store::{
     PublicationPhase, StoreError, WriteEffect,
 };
 
-use crate::error::ApiError;
+use crate::error::{ApiError, PublicationEffects};
 use crate::policy::PolicyConfig;
 use crate::state::AppState;
 
@@ -33,7 +33,7 @@ pub async fn run(
         .access()
         .is_none_or(|read| read.allows(&pipeline.store().config().shapes_graph));
     let ticket = MutationTicket::checking(access.rights.clone());
-    let report = super::effect::run(
+    let answer = super::effect::run(
         ticket.clone(),
         timeout,
         timeout_message,
@@ -45,29 +45,24 @@ pub async fn run(
                 .map_err(|error| map_error(&policy, error, timeout_message))
         },
     )
-    .await
-    .map_err(|error| {
+    .await;
+    publication_reply(answer, gate, reads_shapes, ticket.write_effect(), || {
         let preflight = ticket.publications().effect(PublicationPhase::Preflight);
-        if reads_shapes && preflight != WriteEffect::NothingPublished {
-            error.with_publications(crate::error::PublicationEffects {
-                preflight_effect: Some(preflight),
-                ..crate::error::PublicationEffects::default()
-            })
-        } else {
-            error
-        }
-    })?;
-    Ok((
-        report,
-        shacl_headers(gate, reads_shapes, ticket.write_effect()),
-    ))
+        (reads_shapes && preflight.revision().is_some()).then_some(PublicationEffects {
+            preflight_effect: Some(preflight),
+            ..PublicationEffects::default()
+        })
+    })
 }
 
-pub(super) fn shacl_headers(
+pub(super) fn publication_reply<T>(
+    answer: Result<T, ApiError>,
     gate: nrese_store::ShaclGate,
     reads_shapes: bool,
-    effect: nrese_store::WriteEffect,
-) -> HeaderMap {
+    effect: WriteEffect,
+    on_error: impl FnOnce() -> Option<PublicationEffects>,
+) -> Result<(T, HeaderMap), ApiError> {
+    let answer = answer.map_err(|error| error.with_publications(on_error()))?;
     let mut headers = HeaderMap::new();
     let value = if gate == nrese_store::ShaclGate::Off {
         None
@@ -86,7 +81,7 @@ pub(super) fn shacl_headers(
     if let Some(value) = value {
         headers.insert("nrese-shacl", value);
     }
-    headers
+    Ok((answer, headers))
 }
 
 /// The HTTP status of a failed mutation, including conflicts with the repository's state.

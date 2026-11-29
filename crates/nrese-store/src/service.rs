@@ -722,17 +722,10 @@ impl StoreService {
         // certified stack's is installed before the store is anyone's, with its record. The
         // marker doesn't record whether the rules equated two literals.
         let generation = service.supports.generation();
-        let receipt = Self::open_receipt();
+        let receipt = Self::OPEN_RECEIPT;
         match service.marker_state() {
             Some(state) => {
-                service.certify(
-                    &tx,
-                    state,
-                    Literal::Unknown,
-                    generation,
-                    |_| receipt,
-                    PublicationTarget::default(),
-                );
+                service.certify(&tx, state, Literal::Unknown, generation, |_| receipt, None);
             }
             None => tx.install(None, Some(service.read_basis(None, generation, receipt))),
         }
@@ -781,7 +774,7 @@ impl StoreService {
         tx.install_noted(
             reading,
             Some(self.read_basis(Some(certificate), generation, receipt)),
-            publication.note(receipt),
+            Publications::note(publication, receipt),
         );
     }
 
@@ -801,7 +794,7 @@ impl StoreService {
             tx.install_noted(
                 reading,
                 Some(self.read_basis(Self::without_verdict(record), generation, receipt)),
-                publication.note(receipt),
+                Publications::note(publication, receipt),
             );
             return;
         };
@@ -1097,7 +1090,7 @@ impl StoreService {
     /// Changes when queries are rewritten for OWL 2 QL (a repository's setting), at once.
     /// Under the writer slot: the certificate it reads can't be cleared meanwhile.
     pub fn set_ql_rewriting(&self, mode: crate::QlRewritingMode) {
-        self.set_ql_rewriting_recording(mode, PublicationTarget::default());
+        self.set_ql_rewriting_recording(mode, None);
     }
 
     pub(crate) fn set_ql_rewriting_recording(
@@ -1307,7 +1300,7 @@ impl StoreService {
             .filter(|c| c.exact)
             .and_then(|c| self.note_equality(writer, &c.state));
         let receipt = if self.config.replica {
-            Self::replica_receipt()
+            Self::REPLICA_RECEIPT
         } else {
             self.republication_receipt(tx.reading(), reading)
         };
@@ -1377,7 +1370,7 @@ impl StoreService {
     /// Empties the inferred stack (reasoning switched off), forgetting the marker. The rules
     /// no longer run, so their hold goes with the record.
     pub fn clear_inferred(&self) -> StoreResult<u64> {
-        self.clear_inferred_recording(PublicationTarget::default())
+        self.clear_inferred_recording(None)
     }
 
     pub fn clear_inferred_recording(&self, publication: PublicationTarget<'_>) -> StoreResult<u64> {
@@ -1385,13 +1378,18 @@ impl StoreService {
         self.forget_marker(rematerialisation.writer())?;
         #[cfg(test)]
         hooks::run(&hooks::BEFORE_CLEAR_PUBLICATION);
-        // An empty stack is read as stored, installed even where it was empty already.
-        let receipt = self.rebuild_receipt();
-        let basis = self.read_basis(None, self.supports.generation(), receipt);
-        if let Some(note) = publication.note(receipt) {
-            rematerialisation.note_publication(note);
-        }
-        let finished = rematerialisation.finish_held(Vec::new(), None, Some(basis))?;
+        let base = rematerialisation.base();
+        let basis: Option<nrese_engine::Certificate> =
+            if Certificate::bare(base, false) && base.shares_equality(&base.stored()) {
+                base.certificate().cloned()
+            } else {
+                let receipt = self.rebuild_receipt();
+                if let Some(note) = Publications::note(publication, receipt) {
+                    rematerialisation.note_publication(note);
+                }
+                Some(self.read_basis(None, self.supports.generation(), receipt))
+            };
+        let finished = rematerialisation.finish_held(Vec::new(), None, basis)?;
         Ok(finished.summary().inferred_deleted)
     }
 
@@ -1674,7 +1672,7 @@ impl StoreService {
     /// slot, as every change of the certificate: it waits for a write, a bulk load or a
     /// rematerialisation running meanwhile, and must not be called by a holder of the slot.
     pub fn use_reasoning_rules(&self, rules: Option<nrese_reasoner::RuleProgram>) {
-        self.use_reasoning_rules_recording(rules, PublicationTarget::default());
+        self.use_reasoning_rules_recording(rules, None);
     }
 
     pub(crate) fn use_reasoning_rules_recording(
@@ -1696,7 +1694,7 @@ impl StoreService {
     /// pipeline running the reasoner's `owl2-dl` mode registers it, and whether user rules
     /// run with it.
     pub fn use_dl(&self, active: bool, user_rules: bool) {
-        self.use_dl_recording(active, user_rules, PublicationTarget::default());
+        self.use_dl_recording(active, user_rules, None);
     }
 
     /// Sets the mode while noting its recertification for the writer's operation.
@@ -2990,7 +2988,7 @@ impl StoreService {
             self.invalidate_reasoning()?;
         }
         let before = self.current_revision();
-        let receipt = Self::replica_receipt();
+        let receipt = Self::REPLICA_RECEIPT;
         let applied = self
             .engine
             .apply_log_with_certificate(frames, expected, stop, || {
@@ -3536,7 +3534,7 @@ impl StoreService {
         program: impl Into<nrese_reasoner::RuleProgram>,
         stop: nrese_reasoner::eval::Stop<'_>,
     ) -> StoreResult<crate::reasoning::MaterialisationReport> {
-        self.rematerialise_recording(program, stop, PublicationTarget::default())
+        self.rematerialise_recording(program, stop, None)
     }
 
     pub fn rematerialise_recording(
@@ -3643,7 +3641,7 @@ impl StoreService {
         let certificate = self.certificate(state.clone(), facts, &generation);
         let receipt = self.rebuild_receipt();
         let record = self.read_basis(Some(certificate), generation, receipt);
-        if let Some(note) = publication.note(receipt) {
+        if let Some(note) = Publications::note(publication, receipt) {
             rematerialisation.note_publication(note);
         }
         let finished = rematerialisation.finish_held(closure.inferred, reading, Some(record))?;

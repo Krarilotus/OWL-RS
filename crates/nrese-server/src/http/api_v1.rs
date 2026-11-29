@@ -742,39 +742,27 @@ pub async fn rematerialise(
         .config()
         .materialised_program()
         .ok_or_else(|| ApiError::not_found("reasoning is off: nothing to materialise"))?;
-    let store = state.store();
-    let gate = store.config().shacl_gate;
-    let publications = std::sync::Arc::new(Publications::default());
-    let worker = publications.clone();
-    let answer = super::effect::untracked(move || {
-        store
+    let (report, headers) = admin_publication(state, false, move |state, publications| {
+        state
+            .store()
             .rematerialise_recording(
                 program,
                 nrese_reasoner::eval::NEVER,
-                worker.during(PublicationPhase::Settle),
+                publications.during(PublicationPhase::Settle),
             )
             .map_err(|error| ApiError::internal(error.to_string()))
     })
-    .await;
-    let effect = publications.effect(PublicationPhase::Settle);
-    let report = answer.map_err(|error| {
-        error.with_publications(PublicationEffects {
-            settle_effect: Some(effect),
-            ..PublicationEffects::default()
-        })
-    })?;
-    Ok((
-        super::mutation::shacl_headers(gate, true, effect),
-        Json(ReasoningRun::from(&report)),
-    )
-        .into_response())
+    .await?;
+    Ok((headers, Json(ReasoningRun::from(&report))).into_response())
 }
 
 #[derive(Serialize, utoipa::ToSchema)]
 struct ImportReport {
     revision: u64,
-    load_effect: ImportEffect,
-    settle_effect: ImportEffect,
+    #[schema(value_type = ImportEffect)]
+    load_effect: WriteEffect,
+    #[schema(value_type = ImportEffect)]
+    settle_effect: WriteEffect,
     /// Statements parsed, duplicates included.
     parsed: u64,
     inserted: u64,
@@ -795,7 +783,9 @@ struct ImportReport {
     reasoning: Option<ReasoningRun>,
 }
 
-#[derive(Serialize, utoipa::ToSchema)]
+// The load and settle only use this subset of the publication receipt's wire format.
+#[derive(utoipa::ToSchema)]
+#[expect(dead_code)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 enum ImportEffect {
     NothingPublished,
@@ -805,40 +795,20 @@ enum ImportEffect {
     },
 }
 
-#[derive(Serialize, utoipa::ToSchema)]
+#[derive(utoipa::ToSchema)]
+#[expect(dead_code)]
 #[serde(tag = "kind", content = "cause", rename_all = "snake_case")]
 enum ImportReceipt {
     Off,
     Marked(ImportCause),
 }
 
-#[derive(Serialize, utoipa::ToSchema)]
+#[derive(utoipa::ToSchema)]
+#[expect(dead_code)]
 #[serde(rename_all = "kebab-case")]
 enum ImportCause {
     Import,
     Rebuild,
-}
-
-impl From<WriteEffect> for ImportEffect {
-    fn from(effect: WriteEffect) -> Self {
-        use nrese_store::{ReceiptKind, ShaclCause};
-        match effect {
-            WriteEffect::NothingPublished => Self::NothingPublished,
-            WriteEffect::Published { revision, receipt } => Self::Published {
-                revision,
-                receipt: match receipt.kind() {
-                    ReceiptKind::Off => ImportReceipt::Off,
-                    ReceiptKind::Marked(ShaclCause::Import) => {
-                        ImportReceipt::Marked(ImportCause::Import)
-                    }
-                    ReceiptKind::Marked(ShaclCause::Rebuild) => {
-                        ImportReceipt::Marked(ImportCause::Rebuild)
-                    }
-                    _ => unreachable!("imports only record loads and rebuilds"),
-                },
-            },
-        }
-    }
 }
 
 /// A quarantined statement as a load reports it.
@@ -991,26 +961,21 @@ pub async fn import(
         Ok((loaded, reasoning))
     })
     .await;
-    let effects = import_effects(&progress);
-    let (loaded, reasoning) = outcome.map_err(|error| {
-        let error = match (&error, effects.load_effect) {
-            (ApiError::Internal(detail), Some(WriteEffect::Published { revision, .. }))
-                if detail == super::effect::UNKNOWN_OUTCOME =>
-            {
-                ApiError::internal(format!("the load was published at revision {revision}, then the import stopped. Don't send it again."))
-            }
-            (ApiError::Internal(detail), Some(WriteEffect::Published { revision, .. }))
-                if !detail.contains("Don't send it again") =>
-            {
-                ApiError::internal(format!("the load was published at revision {revision}, then the import stopped. {detail} Don't send it again."))
-            }
-            _ => error,
-        };
-        error.with_publications(effects)
-    })?;
-    let load_effect = progress.publications().effect(PublicationPhase::Load);
-    let headers =
-        super::mutation::shacl_headers(state.store().config().shacl_gate, true, load_effect);
+    let load = progress.load_effect();
+    let outcome = outcome.map_err(|error| published_import_error(error, load));
+    let ((loaded, reasoning), headers) = super::mutation::publication_reply(
+        outcome,
+        state.store().config().shacl_gate,
+        true,
+        load,
+        || {
+            Some(PublicationEffects {
+                load_effect: Some(load),
+                settle_effect: Some(progress.settle_effect()),
+                ..PublicationEffects::default()
+            })
+        },
+    )?;
     Ok((
         headers,
         Json(import_report(&loaded, reasoning.as_ref(), &progress)),
@@ -1018,11 +983,20 @@ pub async fn import(
         .into_response())
 }
 
-fn import_effects(progress: &LoadProgress) -> PublicationEffects {
-    PublicationEffects {
-        load_effect: Some(progress.publications().effect(PublicationPhase::Load)),
-        settle_effect: Some(progress.publications().effect(PublicationPhase::Settle)),
-        ..PublicationEffects::default()
+fn published_import_error(error: ApiError, load: WriteEffect) -> ApiError {
+    if let (ApiError::Internal(detail), Some(revision)) = (&error, load.revision())
+        && !detail.contains("Don't send it again")
+    {
+        let detail = if detail == super::effect::UNKNOWN_OUTCOME {
+            String::new()
+        } else {
+            format!("{detail} ")
+        };
+        ApiError::internal(format!(
+            "the load was published at revision {revision}, then the import stopped. {detail}Don't send it again."
+        ))
+    } else {
+        error
     }
 }
 
@@ -1049,14 +1023,8 @@ fn import_report(
 ) -> ImportReport {
     ImportReport {
         revision: reasoning.map_or(loaded.revision, |r| r.revision),
-        load_effect: progress
-            .publications()
-            .effect(PublicationPhase::Load)
-            .into(),
-        settle_effect: progress
-            .publications()
-            .effect(PublicationPhase::Settle)
-            .into(),
+        load_effect: progress.load_effect(),
+        settle_effect: progress.settle_effect(),
         parsed: loaded.parsed,
         inserted: loaded.inserted,
         deleted: loaded.deleted,
@@ -1122,14 +1090,14 @@ fn start_import(
                 reason.published_note()
             );
             let report = serde_json::json!({ "revision": revision, "warning": warning,
-                "load_effect": job.progress().publications().effect(PublicationPhase::Load),
-                "settle_effect": WriteEffect::NothingPublished });
+                "load_effect": job.progress().load_effect(),
+                "settle_effect": job.progress().settle_effect() });
             job.finish(Ok(report));
             return;
         }
         let outcome = loaded
             .map_err(|error| {
-                if let WriteEffect::Published { revision, .. } = job.progress().publications().effect(PublicationPhase::Load) {
+                if let Some(revision) = job.progress().load_effect().revision() {
                     return JobFailure::Failed(format!("the load was published at revision {revision}, then the import stopped. {error}. Don't {retry} it again."));
                 }
                 JobFailure::of_load(error, retry, Some(state.repositories().data_dir()))
@@ -1481,33 +1449,37 @@ async fn change_repository(
     repository: AppState,
     change: impl FnOnce(&AppState, &Publications) -> Result<(), ApiError> + Send + 'static,
 ) -> Result<HeaderMap, ApiError> {
+    admin_publication(repository, true, change)
+        .await
+        .map(|(_, headers)| headers)
+}
+
+async fn admin_publication<T: Clone + Send + Sync + 'static>(
+    repository: AppState,
+    may_roll_back: bool,
+    work: impl FnOnce(&AppState, &Publications) -> Result<T, ApiError> + Send + 'static,
+) -> Result<(T, HeaderMap), ApiError> {
     let gate = repository.store().config().shacl_gate;
     let publications = std::sync::Arc::new(Publications::default());
     let worker = publications.clone();
-    let answer = super::effect::untracked(move || change(&repository, &worker)).await;
+    let answer = super::effect::untracked(move || work(&repository, &worker)).await;
     let settle = publications.effect(PublicationPhase::Settle);
-    answer.map_err(|error| {
-        let rollback: Vec<_> = publications
-            .entries()
-            .into_iter()
-            .filter_map(|(phase, effect)| (phase == PublicationPhase::Rollback).then_some(effect))
-            .collect();
-        if settle == WriteEffect::NothingPublished && rollback.is_empty() {
-            error
-        } else {
-            error.with_publications(PublicationEffects {
-                settle_effect: Some(settle),
-                rollback_effects: Some(rollback),
-                ..PublicationEffects::default()
-            })
-        }
-    })?;
     let effect = if settle == WriteEffect::NothingPublished {
         publications.effect(PublicationPhase::Commit)
     } else {
         settle
     };
-    Ok(super::mutation::shacl_headers(gate, true, effect))
+    super::mutation::publication_reply(answer, gate, true, effect, || {
+        let rollback = may_roll_back.then(|| publications.effects(PublicationPhase::Rollback));
+        if settle == WriteEffect::NothingPublished && rollback.as_ref().is_some_and(Vec::is_empty) {
+            return None;
+        }
+        Some(PublicationEffects {
+            settle_effect: Some(settle),
+            rollback_effects: rollback,
+            ..PublicationEffects::default()
+        })
+    })
 }
 
 /// The Graph Store target of the repository's shapes graph (`?graph=`).

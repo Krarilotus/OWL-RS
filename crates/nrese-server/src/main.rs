@@ -492,8 +492,7 @@ fn bring_inferences_up_to_date(
             tracing::info!(ruleset = %program.name(), "inferred stack is current");
         }
         Some(program) => {
-            rematerialise(store, program, PublicationTarget::default())
-                .context("startup reasoning failed")?;
+            rematerialise(store, program, None).context("startup reasoning failed")?;
         }
         None => {
             let cleared = store
@@ -611,17 +610,17 @@ fn load_and_settle(
     program: Option<&nrese_reasoner::RuleProgram>,
 ) -> Result<()> {
     let progress = LoadProgress::default();
-    let load = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+    let loaded = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         bulk_load(store, load, &progress)
-    }))
-    .unwrap_or_else(|_| match progress.publications().effect(PublicationPhase::Load) {
-        WriteEffect::Published { revision, .. } => Err(anyhow::anyhow!(
+    }));
+    let load_effect = progress.load_effect();
+    let load = loaded.unwrap_or_else(|_| match load_effect.revision() {
+        Some(revision) => Err(anyhow::anyhow!(
             "the bulk load stopped on a defect after publishing revision {revision}. Don't load it again."
         )),
-        WriteEffect::NothingPublished => Err(anyhow::anyhow!("the bulk load stopped on a defect")),
+        None => Err(anyhow::anyhow!("the bulk load stopped on a defect")),
     });
-    let load_effect = progress.publications().effect(PublicationPhase::Load);
-    tracing::info!(effect = %load_effect, "load publication");
+    log_publication("load", load_effect);
     let loaded = load.is_ok();
     let result = load.and_then(|()| {
         let Some(program) = program else {
@@ -650,14 +649,29 @@ fn load_and_settle(
         }
         Ok(())
     });
-    let settle_effect = progress.publications().effect(PublicationPhase::Settle);
-    tracing::info!(effect = %settle_effect, "settle publication");
-    result.map_err(|error| match load_effect {
-        WriteEffect::Published { revision, .. } if loaded => error.context(format!(
+    log_publication("settle", progress.settle_effect());
+    result.map_err(|error| match load_effect.revision() {
+        Some(revision) if loaded => error.context(format!(
             "the load was published at revision {revision}. Don't load it again."
         )),
         _ => error,
     })
+}
+
+fn log_publication(phase: &str, effect: WriteEffect) {
+    let log = |text: std::fmt::Arguments<'_>| tracing::info!(effect = %text, "{phase} publication");
+    match effect {
+        WriteEffect::NothingPublished => log(format_args!("nothing published")),
+        WriteEffect::Published { revision, receipt } => match receipt.kind() {
+            nrese_store::ReceiptKind::Marked(cause) => {
+                log(format_args!(
+                    "revision {revision}, unchecked ({})",
+                    cause.as_str()
+                ));
+            }
+            kind => log(format_args!("revision {revision}, {kind:?}")),
+        },
+    }
 }
 
 fn bulk_load(store: &StoreService, load: LoadCommand, progress: &LoadProgress) -> Result<()> {
@@ -695,11 +709,11 @@ fn bulk_load(store: &StoreService, load: LoadCommand, progress: &LoadProgress) -
             anyhow::Error::msg(error.unpublished_message("load", Some(data_dir)))
         }
         error @ nrese_store::StoreError::ShaclImportRefused => anyhow::Error::new(error),
-        error => match progress.publications().effect(PublicationPhase::Load) {
-            WriteEffect::Published { revision, .. } => anyhow::Error::new(error).context(
+        error => match progress.load_effect().revision() {
+            Some(revision) => anyhow::Error::new(error).context(
                 format!("the load was published at revision {revision}. Don't load it again."),
             ),
-            WriteEffect::NothingPublished => anyhow::Error::new(error).context("bulk load failed"),
+            None => anyhow::Error::new(error).context("bulk load failed"),
         },
     })?;
     let seconds = report.elapsed.as_secs_f64();

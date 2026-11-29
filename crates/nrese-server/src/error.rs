@@ -87,10 +87,13 @@ pub struct PublicationEffects {
 }
 
 impl ApiError {
-    pub(crate) fn with_publications(self, effects: PublicationEffects) -> Self {
-        Self::WithPublications {
-            source: Box::new(self),
-            effects: Box::new(effects),
+    pub(crate) fn with_publications(self, effects: Option<PublicationEffects>) -> Self {
+        match effects {
+            Some(effects) => Self::WithPublications {
+                source: Box::new(self),
+                effects: Box::new(effects),
+            },
+            None => self,
         }
     }
 

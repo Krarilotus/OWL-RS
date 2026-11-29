@@ -185,7 +185,6 @@ fn shacl_receipt_rebuild_and_clear_are_marked_under_both_policies() {
             ReceiptKind::Marked(ShaclCause::Rebuild),
         );
         assert_receipt(&store, "Marked(Rebuild)");
-        store.update_ungated(&data_insert()).unwrap();
         let clear = Publications::default();
         store
             .clear_inferred_recording(clear.during(PublicationPhase::Settle))
@@ -198,6 +197,28 @@ fn shacl_receipt_rebuild_and_clear_are_marked_under_both_policies() {
         );
         assert_receipt(&store, "Marked(Rebuild)");
     }
+}
+
+/// An empty stack without a reasoning certificate has nothing to clear.
+#[test]
+fn shacl_receipt_clear_of_an_empty_uncertified_stack_publishes_nothing() {
+    let store = StoreService::new(with_gate(
+        StoreConfig::in_memory(),
+        ENFORCE,
+        UndecidedPolicy::Refuse,
+    ))
+    .unwrap();
+    let before = store.published_receipt();
+    let clear = Publications::default();
+    let deleted = store
+        .clear_inferred_recording(clear.during(PublicationPhase::Settle))
+        .unwrap();
+    assert_eq!(deleted, 0);
+    assert_eq!(
+        clear.effect(PublicationPhase::Settle),
+        WriteEffect::NothingPublished
+    );
+    assert_eq!(store.published_receipt(), before);
 }
 
 /// A settings-only patch republishes the basis at the same revision with the same reading.

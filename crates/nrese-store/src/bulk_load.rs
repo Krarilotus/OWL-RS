@@ -114,10 +114,17 @@ pub struct LoadProgress {
 impl LoadProgress {
     /// The result of the load's installation step, once the engine answered it.
     pub fn completed_revision(&self) -> Option<u64> {
-        match self.publications.effect(PublicationPhase::Load) {
-            WriteEffect::Published { revision, .. } => Some(revision),
-            WriteEffect::NothingPublished => *self.completed.lock(),
-        }
+        self.load_effect()
+            .revision()
+            .or_else(|| *self.completed.lock())
+    }
+
+    pub fn load_effect(&self) -> WriteEffect {
+        self.publications.effect(PublicationPhase::Load)
+    }
+
+    pub fn settle_effect(&self) -> WriteEffect {
+        self.publications.effect(PublicationPhase::Settle)
     }
 
     pub fn publications(&self) -> &Publications {
@@ -177,13 +184,11 @@ pub(crate) fn bulk_load(
         false => BulkMode::Append,
     };
     let mut load = engine.bulk_load(mode);
-    if let Some(note) = progress
-        .publications
-        .during(PublicationPhase::Load)
-        .note(receipt)
-    {
-        load.note_publication(note);
-    }
+    load.note_publication(Box::new(
+        progress
+            .publications
+            .prepare(PublicationPhase::Load, receipt),
+    ));
     #[cfg(test)]
     crate::service::hooks::run(&crate::service::hooks::BEFORE_LOAD_READS);
     let blank_nodes = BlankNodeScope::new(engine.snapshot().revision());
@@ -244,10 +249,7 @@ pub(crate) fn bulk_load(
     memory::release_all();
     let summary = summary?;
     // A no-op load can still have a quarantine to record.
-    let published = matches!(
-        progress.publications.effect(PublicationPhase::Load),
-        WriteEffect::Published { .. }
-    );
+    let published = matches!(progress.load_effect(), WriteEffect::Published { .. });
     let quarantined = collector
         .map(|collector| collector.commit(published))
         .transpose()

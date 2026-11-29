@@ -186,12 +186,12 @@ pub(super) fn publishing<'e>(
     let report = ticket.record.report.get_or_init(|| report);
     let record = Arc::clone(&ticket.record);
     let before = tx.base().revision();
+    let note = record
+        .publications
+        .prepare(PublicationPhase::Commit, receipt);
     tx.note_publication(Box::new(move |revision| {
         if revision != before {
-            record
-                .publications
-                .during(PublicationPhase::Commit)
-                .installed(revision, receipt);
+            note(revision);
         }
         record.revision.store(revision, Ordering::Relaxed);
         record.state.store(PUBLISHED, Ordering::Release);

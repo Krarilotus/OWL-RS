@@ -1,3 +1,6 @@
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
 use serde::Serialize;
 
 use super::{ReadBasis, StoreService};
@@ -64,16 +67,11 @@ pub enum WriteEffect {
     },
 }
 
-impl std::fmt::Display for WriteEffect {
-    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl WriteEffect {
+    pub fn revision(self) -> Option<u64> {
         match self {
-            Self::NothingPublished => out.write_str("nothing published"),
-            Self::Published { revision, receipt } => match receipt.kind() {
-                ReceiptKind::Marked(cause) => {
-                    write!(out, "revision {revision}, unchecked ({})", cause.as_str())
-                }
-                kind => write!(out, "revision {revision}, {kind:?}"),
-            },
+            Self::NothingPublished => None,
+            Self::Published { revision, .. } => Some(revision),
         }
     }
 }
@@ -88,49 +86,80 @@ pub enum PublicationPhase {
     Rollback,
 }
 
-/// An operation's publications, in install order. The response owns this record
-/// independently of the worker, so a failure cannot discard an installed entry.
+/// An operation's publications, in install order, held independently of the worker.
+/// Reserve each entry before entering the engine's note. The note can run with the WAL
+/// locked: it may only record, without allocating, locking, doing I/O or calling the engine.
 #[derive(Debug, Default)]
-pub struct Publications(parking_lot::Mutex<Vec<(PublicationPhase, WriteEffect)>>);
+pub struct Publications(parking_lot::Mutex<Vec<PublicationNote>>);
+
+#[derive(Debug)]
+struct PublicationNote {
+    phase: PublicationPhase,
+    receipt: Receipt,
+    install: Arc<Install>,
+}
+
+#[derive(Debug, Default)]
+struct Install {
+    revision: AtomicU64,
+    ready: AtomicBool,
+}
 
 impl Publications {
-    pub fn effect(&self, phase: PublicationPhase) -> WriteEffect {
-        self.0
-            .lock()
+    fn read(
+        notes: &[PublicationNote],
+        phase: PublicationPhase,
+    ) -> impl DoubleEndedIterator<Item = WriteEffect> {
+        notes
             .iter()
-            .rev()
-            .find_map(|&(part, effect)| (part == phase).then_some(effect))
+            .filter(move |note| note.phase == phase && note.install.ready.load(Ordering::Acquire))
+            .map(|note| WriteEffect::Published {
+                revision: note.install.revision.load(Ordering::Relaxed),
+                receipt: note.receipt,
+            })
+    }
+
+    pub fn effect(&self, phase: PublicationPhase) -> WriteEffect {
+        Self::read(&self.0.lock(), phase)
+            .next_back()
             .unwrap_or_default()
     }
 
-    pub fn entries(&self) -> Vec<(PublicationPhase, WriteEffect)> {
-        self.0.lock().clone()
+    pub fn effects(&self, phase: PublicationPhase) -> Vec<WriteEffect> {
+        Self::read(&self.0.lock(), phase).collect()
+    }
+
+    pub(crate) fn prepare(
+        &self,
+        phase: PublicationPhase,
+        receipt: Receipt,
+    ) -> impl FnOnce(u64) + Send + Sync + use<> {
+        let install = Arc::new(Install::default());
+        self.0.lock().push(PublicationNote {
+            phase,
+            receipt,
+            install: Arc::clone(&install),
+        });
+        move |revision| {
+            install.revision.store(revision, Ordering::Relaxed);
+            install.ready.store(true, Ordering::Release);
+        }
     }
 
     pub fn during(&self, phase: PublicationPhase) -> PublicationTarget<'_> {
-        PublicationTarget(Some((self, phase)))
+        Some((self, phase))
+    }
+
+    pub(crate) fn note(
+        target: PublicationTarget<'_>,
+        receipt: Receipt,
+    ) -> Option<nrese_engine::CommitPublication<'static>> {
+        target.map(|(record, phase)| Box::new(record.prepare(phase, receipt)) as _)
     }
 }
 
 /// The destination for one install, if the caller is answering a writer.
-#[derive(Clone, Copy, Default)]
-pub struct PublicationTarget<'a>(Option<(&'a Publications, PublicationPhase)>);
-
-impl<'a> PublicationTarget<'a> {
-    pub(crate) fn installed(self, revision: u64, receipt: Receipt) {
-        if let Some((record, phase)) = self.0 {
-            record
-                .0
-                .lock()
-                .push((phase, WriteEffect::Published { revision, receipt }));
-        }
-    }
-
-    pub(crate) fn note(self, receipt: Receipt) -> Option<nrese_engine::CommitPublication<'a>> {
-        self.0
-            .map(|_| Box::new(move |revision| self.installed(revision, receipt)) as _)
-    }
-}
+pub type PublicationTarget<'a> = Option<(&'a Publications, PublicationPhase)>;
 
 // An arbitrary snapshot can carry its base's certificate. Its receipt is readable
 // only through `published_receipt`, which takes the engine's installed version.
@@ -143,13 +172,8 @@ impl PublicationReceipt {
 }
 
 impl StoreService {
-    pub(super) const fn open_receipt() -> Receipt {
-        Receipt(ReceiptKind::Unknown)
-    }
-
-    pub(super) const fn replica_receipt() -> Receipt {
-        Receipt(ReceiptKind::Replica)
-    }
+    pub(super) const OPEN_RECEIPT: Receipt = Receipt(ReceiptKind::Unknown);
+    pub(super) const REPLICA_RECEIPT: Receipt = Receipt(ReceiptKind::Replica);
 
     pub(super) fn import_receipt(&self) -> Receipt {
         self.make_receipt(ReceiptKind::Marked(ShaclCause::Import))
@@ -172,10 +196,11 @@ impl StoreService {
     }
 
     fn make_receipt(&self, kind: ReceiptKind) -> Receipt {
-        match kind {
-            _ if self.config.shacl_gate == ShaclGate::Off => Receipt(ReceiptKind::Off),
-            _ => Receipt(kind),
-        }
+        Receipt(if self.config.shacl_gate == ShaclGate::Off {
+            ReceiptKind::Off
+        } else {
+            kind
+        })
     }
 
     pub(super) fn republication_receipt(
@@ -265,7 +290,7 @@ impl StoreService {
                 (ReceiptKind::Marked(cause), difference)
             }
         };
-        let receipt = self.make_receipt(kind);
+        let receipt = Receipt(kind);
         let Some((report, pending)) = difference else {
             return Ok(receipt);
         };

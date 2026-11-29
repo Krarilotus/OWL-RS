@@ -57,7 +57,7 @@ impl Drop for MutationPipeline {
 
 impl MutationPipeline {
     pub fn new(store: Arc<StoreService>, reasoner: Arc<ReasonerService>) -> Self {
-        Self::new_recording(store, reasoner, PublicationTarget::default())
+        Self::new_recording(store, reasoner, None)
     }
 
     pub(crate) fn new_recording(

@@ -233,7 +233,7 @@ impl Effective {
     /// as applied because the saved value didn't change). The setters do nothing for a
     /// value they already have.
     pub fn apply(&self, store: &StoreService) {
-        self.apply_recording(store, PublicationTarget::default());
+        self.apply_recording(store, None);
     }
 
     fn apply_recording(&self, store: &StoreService, publication: PublicationTarget<'_>) {
