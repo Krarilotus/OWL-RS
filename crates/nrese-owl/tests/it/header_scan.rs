@@ -76,3 +76,35 @@ fn reified_mains_are_looked_up_without_rescanning_the_hub() {
     eprintln!("read {REIFICATIONS} reifications in {elapsed:?}");
     assert!(elapsed < Duration::from_secs(4), "read took {elapsed:?}");
 }
+
+/// Spec: D16-1301 and reasoning-semantics.md § budgets. A reader stopped inside
+/// either streaming phase returns the stop without publishing partial evidence.
+#[test]
+fn a_stop_in_either_folded_phase_is_distinct_from_end_of_input() {
+    use std::cell::Cell;
+
+    let mut table = Table::default();
+    let mut statements = load(&mut table, "ex:p a owl:ObjectProperty .");
+    let [s, p, o] = ["a", "p", "b"].map(|name| table.iri_id(&format!("{EX}{name}")));
+    statements.extend((0..16_384).map(|graph| Statement {
+        triple: [s, p, o],
+        graph,
+    }));
+    for stopped_phase in [1, 2] {
+        let phase = Cell::new(0);
+        let seen = Cell::new(0);
+        let scan = || {
+            phase.set(phase.get() + 1);
+            seen.set(0);
+            statements.iter().copied().map(|statement| {
+                seen.set(seen.get() + 1);
+                Ok(statement)
+            })
+        };
+        let stop = || phase.get() == stopped_phase && seen.get() >= 4100;
+        let result = nrese_owl::read_folded(scan, |_| Ok(false), |_| false, &table, &stop);
+        assert!(matches!(result, Err(nrese_exec::Stop::Cancelled)));
+        assert_eq!(phase.get(), stopped_phase);
+        assert!((4100..statements.len()).contains(&seen.get()));
+    }
+}

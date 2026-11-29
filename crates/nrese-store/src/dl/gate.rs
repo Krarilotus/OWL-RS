@@ -255,7 +255,8 @@ fn check_with_budget(
                 elapsed: started.elapsed(),
             },
             reject: None,
-            record_verdict: true,
+            // A cancelled or memory-stopped reading can be retried on this revision.
+            record_verdict: deadline.passed(),
             ill_typed: None,
         };
     };
@@ -620,12 +621,10 @@ mod tests {
         assert_eq!(base.remaining(Deadline::NONE).timeout, None);
     }
 
-    /// A commit's check reads its ontology within the request's envelope (SYN-61): where it
-    /// can't hold the commit's statements (half of them), its verdict is unknown for memory,
-    /// never consistent. The commit touches one small island, so the check itself fits: with
-    /// the reading outside the envelope, the touched-islands check answered consistent there.
+    /// Spec: reasoning-semantics.md § budgets. A commit whose exact read is stopped by its
+    /// deadline has an unknown consistency verdict. With time, the same island is consistent.
     #[test]
-    fn a_gate_that_cannot_read_the_ontology_is_unknown_never_consistent() {
+    fn a_gate_whose_ontology_read_reaches_its_deadline_is_unknown() {
         use nrese_reasoner::{ReasonerConfig, ReasonerService, ReasoningMode};
         use std::sync::Arc;
         let store = Arc::new(StoreService::new(crate::StoreConfig::in_memory()).unwrap());
@@ -664,7 +663,7 @@ mod tests {
             )
             .as_ref(),
         );
-        let check = |memory: &nrese_exec::Envelope| {
+        let check = |deadline| {
             let mut prepared =
                 super::super::bounds::prepare(&store, &tx, nrese_reasoner::eval::NEVER, false);
             assert!(!prepared.proves_consistency, "U1 clashes: the gate decides");
@@ -672,22 +671,25 @@ mod tests {
             let reader = crate::ReadScope::All;
             let view = EvidenceView::new(&reader, &tx);
             let then: &Then<'_> = &|_, _| crate::mutation::evidence::nothing_shown();
-            check_commit(&store, &tx, &|| false, &mut prepared, &view, then, memory).checked
+            let operation = budget(&store, None, &nrese_exec::Envelope::unlimited());
+            check_with_budget(
+                &store,
+                &tx,
+                &mut prepared,
+                &view,
+                then,
+                &operation,
+                deadline,
+            )
+            .checked
         };
         // Guard: with room, the commit is consistent (Ann is a man or a woman).
-        let roomy = check(&nrese_exec::Envelope::unlimited());
+        let roomy = check(Deadline::NONE);
         assert_eq!(roomy.verdict, Verdict::Consistent, "{roomy:?}");
-        let asserted = tx
-            .quads_for_pattern_in(
-                nrese_engine::ReadModel::Asserted,
-                &nrese_engine::QuadPattern::all(),
-            )
-            .count();
-        let limit = asserted * std::mem::size_of::<nrese_owl::Statement>() / 2;
-        let tight = check(&store.envelope(Some(limit)));
+        let expired = check(Deadline::at(Instant::now()));
         assert!(
-            matches!(&tight.verdict, Verdict::Unknown(_)),
-            "{limit} bytes for {asserted} statements: {tight:?}"
+            matches!(&expired.verdict, Verdict::Unknown(why) if why.contains("dl.timeout")),
+            "{expired:?}"
         );
     }
 

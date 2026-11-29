@@ -33,7 +33,7 @@ pub mod realise;
 use std::time::{Duration, Instant};
 
 use nrese_exec::workers::Workers;
-use nrese_owl::{Normalised, Ontology, Term, normalise_with};
+use nrese_owl::{Normalised, Ontology, Poll, Term, normalise_within};
 
 pub use crate::context::Classification;
 use crate::tableau::{self, Omissions};
@@ -282,15 +282,31 @@ pub fn classify(ontology: &Ontology, options: &Options) -> Taxonomy {
     let deadline = Deadline::new(options.timeout);
     let classes = crate::context::signature(ontology);
     let t = Instant::now();
-    let ontology = tableau::prepared(ontology);
     trace("normalise");
-    let (normalised, inlined) = clauses(&ontology, options);
+    let (ontology, normalised, inlined) = match clauses(ontology, options, deadline) {
+        Ok(prepared) => prepared,
+        Err(why) => return Taxonomy::refused(why),
+    };
     let normalise = t.elapsed();
     trace("context core");
     // With parts left out (an axiom the normaliser or the reader dropped), the context
     // core's taxonomy says nothing of the whole: the driver reports it, after a Horn
     // inconsistency, which stands.
-    if options.context_core && tableau::left_out(&ontology, &normalised).is_empty() {
+    let config = deadline.config(&options.tableau);
+    let stopped = || config.stopped().is_some();
+    let left_out = Poll::new(&stopped)
+        .and_then(|mut poll| tableau::left_out_within(&ontology, &normalised, &mut poll));
+    let left_out = match left_out {
+        Ok(left_out) => left_out,
+        Err(failure) => {
+            return Taxonomy::refused(
+                config
+                    .stopped()
+                    .map_or_else(|| failure.to_string(), str::to_owned),
+            );
+        }
+    };
+    if options.context_core && left_out.is_empty() {
         let core = options.core(deadline.budget(options, None));
         let t = Instant::now();
         if let Ok(saturated) = crate::context::saturate_normalised(
@@ -328,15 +344,30 @@ pub fn classify(ontology: &Ontology, options: &Options) -> Taxonomy {
     taxonomy
 }
 
-/// The clauses the engines get: `nrese-owl`'s normalisation of `ontology` (prepared),
-/// with the fresh names eliminated that can be ([`inline`]).
-pub(crate) fn clauses(ontology: &Ontology, options: &Options) -> (Normalised, inline::Inlined) {
-    let normalised = normalise_with(ontology, options.normalise);
-    if options.inline {
+/// The prepared ontology and clauses, with the fresh names eliminated that can be ([`inline`]).
+fn clauses<'a>(
+    ontology: &'a Ontology,
+    options: &Options,
+    deadline: Deadline,
+) -> Result<(std::borrow::Cow<'a, Ontology>, Normalised, inline::Inlined), String> {
+    let config = deadline.config(&options.tableau);
+    let stop = || config.stopped().is_some();
+    let stopped = |failure: nrese_exec::Stop| {
+        config
+            .stopped()
+            .map_or_else(|| failure.to_string(), str::to_owned)
+    };
+    let mut poll = Poll::new(&stop).map_err(stopped)?;
+    let ontology = tableau::prepared_charged(ontology, &mut nrese_exec::Unmetered, &mut poll)
+        .map_err(stopped)?;
+    let normalised = normalise_within(&ontology, options.normalise, &mut poll).map_err(stopped)?;
+    let (normalised, inlined) = if options.inline {
         inline::eliminate(&normalised)
     } else {
         (normalised, inline::Inlined::default())
-    }
+    };
+    Poll::new(&stop).map_err(stopped)?;
+    Ok((ontology, normalised, inlined))
 }
 
 /// Classifies `normalised` (of `ontology`, prepared) over `classes` with the tableau driver.

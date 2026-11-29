@@ -1645,7 +1645,7 @@ fn afresh(store: &StoreService, snapshot: &Snapshot) -> Rebuilt {
     // ([`nrese_exec::POLL_UNITS`]'s rule): stopped, nothing is recorded.
     let early = || stops(&deadline);
     let Ok(read) = source::fold_snapshot(snapshot, &store.config().dl.treatments, &early) else {
-        let stopped = GaveUp::new("the upper bound's reading was stopped");
+        let stopped = GaveUp::new("the upper bound's preparation was stopped");
         return (Err(stopped.by_memory(&memory_hit)), None, None);
     };
     let ontology = read.ontology;

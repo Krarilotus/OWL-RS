@@ -79,8 +79,13 @@ pub fn realise(ontology: &Ontology, options: &Options) -> Realisation {
         return r;
     }
     let t = Instant::now();
-    let prepared = tableau::prepared(ontology);
-    let (normalised, _) = super::clauses(&prepared, options);
+    let (prepared, normalised, _) = match super::clauses(ontology, options, deadline) {
+        Ok(prepared) => prepared,
+        Err(why) => {
+            r.incomplete.push(why);
+            return r;
+        }
+    };
     let classes = &r.taxonomy.classification.classes;
     let program = match super::prepare_program(
         &prepared,
