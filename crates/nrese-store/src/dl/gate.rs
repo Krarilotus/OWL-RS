@@ -237,7 +237,6 @@ fn check_with_budget(
             ill_typed: None,
         };
     }
-    let memory = operation.memory.clone().unwrap_or_default();
     let watch = store.memory_stop();
     let stop = || {
         deadline.passed()

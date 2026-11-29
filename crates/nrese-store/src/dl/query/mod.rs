@@ -566,8 +566,11 @@ pub(crate) fn mark(
         Revision::Pending { .. } => read_ontology,
         _ => ontology_at,
     };
+    let deadline = Deadline::after(store.config().dl.timeout);
+    let watch = store.memory_stop();
+    let stop = || deadline.passed() || watch.exceeded();
     if let Some(iri) = named_outside(prepared.query(), held)
-        && read(store, snapshot).ok().is_none_or(|o| {
+        && read(store, snapshot, &stop).ok().is_none_or(|o| {
             o.value()
                 .axioms
                 .iter()

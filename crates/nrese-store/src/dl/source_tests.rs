@@ -8,6 +8,91 @@ use nrese_exec::Budget;
 use crate::dl::bounds::upper_facts;
 use crate::{StoreConfig, StoreError, StoreService};
 
+/// Spec: D16-1301 G1-G5. Folding keeps the names, roles, datatypes and ordered
+/// diagnostics the stored reader decides, including a malformed statement's literal.
+#[test]
+fn folded_evidence_agrees_with_the_stored_ontology() {
+    use nrese_owl::profile::{of_ontology, premise, signature};
+    use nrese_owl::{Assertions, Axiom, Diagnostic};
+
+    let store = StoreService::new(StoreConfig::in_memory()).unwrap();
+    store
+        .update_str_ungated(
+            r#"PREFIX : <urn:fold:>
+          PREFIX owl: <http://www.w3.org/2002/07/owl#>
+          PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
+          PREFIX xsd: <http://www.w3.org/2001/XMLSchema#>
+          INSERT DATA {
+            :a a :C, owl:Nothing ; :p :b, owl:Thing, "bad"^^xsd:integer ;
+               :q "2026-01-01"^^xsd:date ; :r :b .
+            :p a :C ; :p :b .
+            _:a :p _:b ; :r _:b .
+            _:typed a owl:Axiom ; owl:annotatedSource :a ;
+                    owl:annotatedProperty :p ; owl:annotatedTarget :b .
+            :C rdfs:subClassOf [ a owl:Restriction ; owl:onProperty :q ;
+                 owl:someValuesFrom [ a rdfs:Datatype ;
+                     owl:onDatatype xsd:integer ;
+                     owl:withRestrictions ( [ xsd:minInclusive 0 ] ) ] ] .
+            GRAPH :schema {
+              :p a owl:ObjectProperty, owl:FunctionalProperty .
+              :q a owl:DatatypeProperty . :a :p :b .
+            }
+          }"#,
+        )
+        .unwrap();
+    super::intern_system_vocabulary(store.engine()).unwrap();
+    let snapshot = store.engine().snapshot();
+    let stored = super::read_snapshot(&snapshot, &Default::default(), &|| false).unwrap();
+    let folded = super::fold_snapshot(&snapshot, &Default::default(), &|| false).unwrap();
+    let expected = super::super::query::ill_typed(&snapshot, &|| false)
+        .unwrap()
+        .unwrap();
+    assert_eq!(folded.ill_typed, Some(expected.raw()));
+    let folded = folded.ontology;
+    let diagnostic_text = |o: &nrese_owl::Ontology| {
+        o.diagnostics
+            .iter()
+            .map(|d| {
+                (
+                    d.describe(&|t| t.to_string()),
+                    d.is_fatal(),
+                    d.reads_otherwise(),
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(diagnostic_text(&folded), diagnostic_text(&stored));
+    assert!(
+        folded
+            .diagnostics
+            .iter()
+            .any(|d| matches!(d, Diagnostic::Reserved { .. }))
+    );
+    assert_eq!(folded.named_individuals(), stored.named_individuals());
+    assert_eq!(folded.data, stored.data);
+    assert_eq!(of_ontology(&folded), of_ontology(&stored));
+    assert_eq!(premise(&folded), premise(&stored));
+    let (folded_signature, stored_signature) = (signature(&folded), signature(&stored));
+    assert_eq!(folded_signature.names, stored_signature.names);
+    assert_eq!(folded_signature.classes, stored_signature.classes);
+    assert_eq!(folded_signature.objects, stored_signature.objects);
+    assert_eq!(folded_signature.data, stored_signature.data);
+    assert_eq!(folded_signature.annotations, stored_signature.annotations);
+    assert!(matches!(folded.assertions, Assertions::Folded(_)));
+    assert!(folded.axioms.len() < stored.axioms.len());
+    let reified = |o: &nrese_owl::Ontology| {
+        o.axioms
+            .iter()
+            .zip(&o.sources)
+            .filter(|(axiom, sources)| {
+                matches!(axiom, Axiom::ObjectPropertyAssertion(..)) && sources.len() == 2
+            })
+            .count()
+    };
+    assert_eq!(reified(&stored), 1);
+    assert_eq!(reified(&folded), 1);
+}
+
 /// The U1 a cold read keeps holds valid names until the next commit. Its red is the
 /// mutant that gives U1's names a private vocabulary: the
 /// window is between the cold read and the next commit, and terms appended there (an aborted
