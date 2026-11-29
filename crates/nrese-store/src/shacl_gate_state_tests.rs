@@ -10,9 +10,9 @@ use super::{SHAPES_DIAGNOSTIC_BYTES, ShaclGateState};
 use crate::service::hooks::AFTER_WRITE_PUBLICATION;
 use crate::{
     BulkLoadRequest, DEFAULT_SHAPES_GRAPH, GateSeverity, GraphTarget, LoadProgress,
-    MutationCommand, MutationPipeline, MutationTicket, PublicationPhase, Publications, ReceiptKind,
-    Requester, ShaclCause, ShaclGate, SparqlUpdateRequest, StoreConfig, StoreService,
-    UndecidedPolicy, WriteEffect,
+    MutationCommand, MutationPipeline, MutationTicket, Publication, ReceiptKind, Requester,
+    ShaclCause, ShaclGate, SparqlUpdateRequest, StoreConfig, StoreService, UndecidedPolicy,
+    WriteEffect,
 };
 
 const SHAPE: &str = "<urn:shape> a <http://www.w3.org/ns/shacl#NodeShape> .";
@@ -170,28 +170,20 @@ fn shacl_receipt_rebuild_and_clear_are_marked_under_both_policies() {
     for policy in [UndecidedPolicy::Mark, UndecidedPolicy::Refuse] {
         let store =
             StoreService::new(with_gate(StoreConfig::in_memory(), ENFORCE, policy)).unwrap();
-        let rebuild = Publications::default();
+        let (rebuild, recording) = Publication::record();
         store
-            .rematerialise_recording(
-                &program,
-                nrese_reasoner::eval::NEVER,
-                rebuild.during(PublicationPhase::Settle),
-            )
+            .rematerialise_recording(&program, nrese_reasoner::eval::NEVER, recording)
             .unwrap();
         assert_publication(
             &rebuild,
-            PublicationPhase::Settle,
             store.current_revision(),
             ReceiptKind::Marked(ShaclCause::Rebuild),
         );
         assert_receipt(&store, "Marked(Rebuild)");
-        let clear = Publications::default();
-        store
-            .clear_inferred_recording(clear.during(PublicationPhase::Settle))
-            .unwrap();
+        let (clear, recording) = Publication::record();
+        store.clear_inferred_recording(Some(&recording)).unwrap();
         assert_publication(
             &clear,
-            PublicationPhase::Settle,
             store.current_revision(),
             ReceiptKind::Marked(ShaclCause::Rebuild),
         );
@@ -210,15 +202,10 @@ fn shacl_receipt_clear_of_an_empty_uncertified_stack_publishes_nothing() {
     .unwrap();
     let before = store.published_receipt();
     let basis = store.engine().snapshot();
-    let clear = Publications::default();
-    let deleted = store
-        .clear_inferred_recording(clear.during(PublicationPhase::Settle))
-        .unwrap();
+    let (clear, recording) = Publication::record();
+    let deleted = store.clear_inferred_recording(Some(&recording)).unwrap();
     assert_eq!(deleted, 0);
-    assert_eq!(
-        clear.effect(PublicationPhase::Settle),
-        WriteEffect::NothingPublished
-    );
+    assert_eq!(clear.effect(), WriteEffect::NothingPublished);
     assert_eq!(store.published_receipt(), before);
     assert!(Arc::ptr_eq(
         basis.certificate().unwrap(),
@@ -335,7 +322,7 @@ fn shacl_receipt_title_patch_keeps_the_reading_at_the_same_revision() {
     let catalog = crate::catalog::Catalog::open(store.clone(), disabled()).unwrap();
     store.update_ungated(&data_insert()).unwrap();
     let before = store.current_revision();
-    let publications = Publications::default();
+    let (publication, recording) = Publication::record();
     catalog
         .patch_recording(
             "nrese",
@@ -345,16 +332,11 @@ fn shacl_receipt_title_patch_keeps_the_reading_at_the_same_revision() {
                     ..current.clone()
                 })
             },
-            &publications,
+            recording,
         )
         .unwrap();
     assert_eq!(store.current_revision(), before);
-    assert_publication(
-        &publications,
-        PublicationPhase::Commit,
-        before,
-        ReceiptKind::NotAWrite,
-    );
+    assert_publication(&publication, before, ReceiptKind::NotAWrite);
     assert_receipt(&store, "NotAWrite");
 }
 
@@ -435,9 +417,7 @@ fn shacl_receipt_import_and_restart_describe_their_own_publications() {
     assert!(!duplicate.published);
     assert_eq!(duplicate.revision, first.revision);
     assert_eq!(
-        duplicate_progress
-            .publications()
-            .effect(PublicationPhase::Load),
+        duplicate_progress.load_effect(),
         WriteEffect::NothingPublished
     );
     drop(store);
@@ -561,13 +541,9 @@ fn shacl_receipt_rebuild_keeps_its_effect_after_marker_failure() {
     let program = ReasonerConfig::for_mode(ReasoningMode::Rdfs)
         .materialised_program()
         .unwrap();
-    let publications = Publications::default();
+    let (publication, recording) = Publication::record();
     crate::metadata::tests::FAIL_DIR_SYNC.set(true);
-    let result = store.rematerialise_recording(
-        &program,
-        nrese_reasoner::eval::NEVER,
-        publications.during(PublicationPhase::Settle),
-    );
+    let result = store.rematerialise_recording(&program, nrese_reasoner::eval::NEVER, recording);
     crate::metadata::tests::FAIL_DIR_SYNC.set(false);
     let error = result.unwrap_err();
     assert!(
@@ -576,21 +552,15 @@ fn shacl_receipt_rebuild_keeps_its_effect_after_marker_failure() {
     );
     assert_eq!(store.current_revision(), load.revision + 1);
     assert_publication(
-        &publications,
-        PublicationPhase::Settle,
+        &publication,
         load.revision + 1,
         ReceiptKind::Marked(ShaclCause::Rebuild),
     );
     assert_receipt(&store, "Marked(Rebuild)");
 }
 
-fn assert_publication(
-    publications: &Publications,
-    phase: PublicationPhase,
-    revision: u64,
-    kind: ReceiptKind,
-) {
-    let effect = publications.effect(phase);
+fn assert_publication(publication: &Publication, revision: u64, kind: ReceiptKind) {
+    let effect = publication.effect();
     assert!(
         matches!(effect, WriteEffect::Published { revision: at, receipt } if at == revision && receipt.kind() == kind),
         "{effect:?}"

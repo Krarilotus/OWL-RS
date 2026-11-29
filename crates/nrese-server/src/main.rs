@@ -3,8 +3,7 @@ use axum::serve::ListenerExt;
 use nrese_reasoner::{ReasonerConfig, ReasonerService};
 use nrese_store::{
     BulkLoadRequest, CancellationToken, GraphResultFormat, GraphTarget, LoadProgress,
-    PublicationPhase, PublicationTarget, SolutionsResultFormat, SparqlQueryRequest, StoreService,
-    WriteEffect,
+    SolutionsResultFormat, SparqlQueryRequest, StoreService, WriteEffect,
 };
 use tokio::net::TcpListener;
 use tracing_subscriber::EnvFilter;
@@ -492,7 +491,7 @@ fn bring_inferences_up_to_date(
             tracing::info!(ruleset = %program.name(), "inferred stack is current");
         }
         Some(program) => {
-            rematerialise(store, program, None).context("startup reasoning failed")?;
+            rematerialise(store, program).context("startup reasoning failed")?;
         }
         None => {
             let cleared = store
@@ -512,12 +511,11 @@ fn bring_inferences_up_to_date(
 fn rematerialise(
     store: &StoreService,
     program: &nrese_reasoner::RuleProgram,
-    publication: PublicationTarget<'_>,
 ) -> Result<nrese_store::MaterialisationReport> {
     let rebuild = || {
         #[cfg(debug_assertions)]
         assert!(std::env::var_os("NRESE_TEST_PANIC_IN_REBUILD").is_none());
-        store.rematerialise_recording(program, nrese_reasoner::eval::NEVER, publication)
+        store.rematerialise(program)
     };
     match std::panic::catch_unwind(std::panic::AssertUnwindSafe(rebuild)) {
         Ok(report) => Ok(report?),
@@ -620,16 +618,14 @@ fn load_and_settle(
         )),
         None => Err(anyhow::anyhow!("the bulk load stopped on a defect")),
     });
-    log_publication("load", load_effect);
-    let loaded = load.is_ok();
-    let result = load.and_then(|()| {
+    log_publication(load_effect);
+    load.and_then(|()| {
         let Some(program) = program else {
             return Ok(());
         };
-        let settling = progress.publications().during(PublicationPhase::Settle);
-        store.use_dl_recording(reasoner.mode().is_dl(), reasoner.rules.is_some(), settling);
-        let report = rematerialise(store, program, settling)
-            .context("reasoning after the bulk load failed")?;
+        store.use_dl(reasoner.mode().is_dl(), reasoner.rules.is_some());
+        let report =
+            rematerialise(store, program).context("reasoning after the bulk load failed")?;
         if report.violations > 0 {
             if let nrese_store::ConsistencyStatus::Undecided { violations, why } =
                 store.consistency()
@@ -648,18 +644,11 @@ fn load_and_settle(
             );
         }
         Ok(())
-    });
-    log_publication("settle", progress.settle_effect());
-    result.map_err(|error| match load_effect.revision() {
-        Some(revision) if loaded => error.context(format!(
-            "the load was published at revision {revision}. Don't load it again."
-        )),
-        _ => error,
     })
 }
 
-fn log_publication(phase: &str, effect: WriteEffect) {
-    let log = |text: std::fmt::Arguments<'_>| tracing::info!(effect = %text, "{phase} publication");
+fn log_publication(effect: WriteEffect) {
+    let log = |text: std::fmt::Arguments<'_>| tracing::info!(effect = %text, "load publication");
     match effect {
         WriteEffect::NothingPublished => log(format_args!("nothing published")),
         WriteEffect::Published { revision, receipt } => match receipt.kind() {

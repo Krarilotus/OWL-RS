@@ -615,9 +615,6 @@
             "minimum": 0,
             "type": "integer"
           },
-          "settle_effect": {
-            "$ref": "#/components/schemas/ImportEffect"
-          },
           "skipped": {
             "description": "The same count, by its older name.",
             "format": "int64",
@@ -628,7 +625,6 @@
         "required": [
           "revision",
           "load_effect",
-          "settle_effect",
           "parsed",
           "inserted",
           "deleted",

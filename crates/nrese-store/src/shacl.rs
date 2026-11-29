@@ -300,11 +300,11 @@ fn changes_graph(tx: &Transaction<'_>, graph: TermId) -> bool {
 /// whether they can report nothing ([`Shapes::is_vacuous`]), kept with the publication.
 ///
 /// [`EvidenceView::shapes_error`]: crate::mutation::evidence::EvidenceView::shapes_error
-pub(crate) fn check_shapes(
+pub(crate) fn managed_shapes(
     tx: &Transaction<'_>,
     shapes_graph: &str,
     ticket: &MutationTicket,
-) -> StoreResult<Option<(usize, bool)>> {
+) -> StoreResult<Option<Shapes>> {
     let iri = graph_iri(shapes_graph)?;
     let Some(shapes_id) = tx.lookup(iri.as_ref().into()) else {
         return Ok(None);
@@ -316,7 +316,7 @@ pub(crate) fn check_shapes(
         &tx.pending_snapshot(),
         Selection::asserted(GraphSelector::Exact(shapes_id)),
     )
-    .map(|shapes| Some((shapes.len(), shapes.is_vacuous())))
+    .map(Some)
     .map_err(|errors| commit_shapes_error(ticket, errors, shapes_error))
 }
 
@@ -335,6 +335,7 @@ pub(crate) fn introduced(
     shapes_graph: &str,
     resources: &Resources,
     ticket: &MutationTicket,
+    candidate: Option<Shapes>,
 ) -> StoreResult<Introduced> {
     let iri = graph_iri(shapes_graph)?;
     let Some(shapes_id) = tx.lookup(iri.as_ref().into()) else {
@@ -358,7 +359,7 @@ pub(crate) fn introduced(
         tx,
         tx.base(),
         &after,
-        (shapes_id, Some(ticket)),
+        (shapes_id, Some(ticket), candidate),
         changed,
         Some,
         resources,
@@ -376,12 +377,12 @@ fn introduced_in<V: ValidationView>(
     tx: &Transaction<'_>,
     before: &V,
     after: &V,
-    shapes: (TermId, Option<&MutationTicket>),
+    shapes: (TermId, Option<&MutationTicket>, Option<V::Compiled>),
     changed: impl FnOnce() -> Vec<EncodedQuad>,
     validated: impl Fn(Shapes) -> Option<V::Compiled>,
     resources: &Resources,
 ) -> StoreResult<Option<(ValidationReport, Option<ShaclCause>)>> {
-    let (shapes_id, ticket) = shapes;
+    let (shapes_id, ticket, candidate) = shapes;
     let compile_error = |errors| match ticket {
         Some(ticket) => commit_shapes_error(ticket, errors, shapes_error),
         None => shapes_error(errors),
@@ -401,7 +402,10 @@ fn introduced_in<V: ValidationView>(
             .map(|result| result.map(&validated))
     };
     if shapes_changed {
-        let shapes_after = compiled(after)?.map_err(compile_error)?;
+        let shapes_after = match candidate {
+            Some(shapes) => Some(shapes),
+            None => compiled(after)?.map_err(compile_error)?,
+        };
         // Shapes that didn't compile before had no results.
         let shapes_before = compiled(before)?.ok();
         let Some(shapes_after) = shapes_after else {
@@ -747,7 +751,7 @@ pub(crate) fn view_reason(
         tx,
         &StoredRead::new(tx.base(), &allows_before, &stopped),
         &StoredRead::new(pending, &allows_after, &stopped),
-        (shapes_id, None),
+        (shapes_id, None, None),
         changed,
         SparqlFreeShapes::new,
         resources,

@@ -75,8 +75,8 @@ pub struct JobView {
     /// When it started, in seconds since the Unix epoch, and how long it ran.
     pub started: u64,
     pub elapsed_ms: u64,
-    /// Its report when done. A failed import whose load's effect is known keeps that effect
-    /// and the settling effect beside its `error`.
+    /// Its report when done. A failed import whose load's effect is known keeps it
+    /// beside its `error`.
     #[serde(skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "openapi", schema(value_type = Option<Object>))]
     pub report: Option<serde_json::Value>,
@@ -122,7 +122,6 @@ fn failure_report(progress: &LoadProgress) -> Option<serde_json::Value> {
     Some(serde_json::json!({
         "revision": revision,
         "load_effect": progress.load_effect(),
-        "settle_effect": progress.settle_effect(),
     }))
 }
 

@@ -98,19 +98,16 @@ async fn shacl_receipt_import_keeps_the_load_after_an_engine_install_error() {
                 "receipt": {"kind": "marked", "cause": "import"}}),
             "{answer}, {detail}"
         );
-        assert_eq!(
-            answer["settle_effect"],
-            json!({"kind": "nothing_published"})
-        );
+        assert!(answer.get("settle_effect").is_none(), "{answer}");
         assert!(detail.as_str().unwrap().contains("Don't send it again"));
         assert_eq!(store.current_revision(), revision);
     }
 }
 
-/// C3–C4: the import reports both revisions when writing the rebuilt closure's
-/// marker fails, after the load and settle have each installed.
+/// A failed settle leaves its rebuild receipt in the basis. The import's answer
+/// still identifies the load it installed.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn shacl_receipt_import_keeps_both_publications_after_a_marker_error() {
+async fn shacl_receipt_import_keeps_its_load_after_a_marker_error() {
     for asynchronous in [false, true] {
         let dir = tempfile::tempdir().unwrap();
         let mut config = StoreConfig::on_disk(dir.path());
@@ -140,17 +137,13 @@ async fn shacl_receipt_import_keeps_both_publications_after_a_marker_error() {
             assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{answer}");
             answer
         };
-        for (field, revision, cause) in [
-            ("load_effect", load_revision, "import"),
-            ("settle_effect", load_revision + 1, "rebuild"),
-        ] {
-            assert_eq!(
-                report[field],
-                json!({"kind": "published", "revision": revision,
-                    "receipt": {"kind": "marked", "cause": cause}}),
-                "{report}"
-            );
-        }
+        assert_eq!(
+            report["load_effect"],
+            json!({"kind": "published", "revision": load_revision,
+                "receipt": {"kind": "marked", "cause": "import"}}),
+            "{report}"
+        );
+        assert!(report.get("settle_effect").is_none(), "{report}");
         assert_eq!(
             store.published_receipt().kind(),
             nrese_store::ReceiptKind::Marked(nrese_store::ShaclCause::Rebuild)
@@ -199,7 +192,7 @@ async fn shacl_receipt_rebuild_answer_keeps_the_install_on_engine_error() {
         assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
         let problem: Value = serde_json::from_str(&body).unwrap();
         assert_eq!(
-            problem["settle_effect"],
+            problem["write_effect"],
             json!({"kind": "published", "revision": revision,
                 "receipt": {"kind": "marked", "cause": "rebuild"}}),
             "{problem}"
@@ -208,10 +201,9 @@ async fn shacl_receipt_rebuild_answer_keeps_the_install_on_engine_error() {
     }
 }
 
-/// C3: a settings change that fails after settling reports the new closure and
-/// the rollback that restored the old reading.
+/// A rolled-back settings change has no receipt in its answer.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn shacl_receipt_failed_settings_report_settle_and_rollback() {
+async fn shacl_receipt_rolled_back_settings_have_no_receipt_in_the_answer() {
     let dir = tempfile::tempdir().unwrap();
     let mut config = StoreConfig::on_disk(dir.path());
     config.shacl_gate = ShaclGate::Enforce(GateSeverity::Violation);
@@ -244,24 +236,16 @@ async fn shacl_receipt_failed_settings_report_settle_and_rollback() {
     .await;
     assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
     let problem: Value = serde_json::from_str(&body).unwrap();
-    for (effect, at) in [
-        (&problem["settle_effect"], revision + 1),
-        (&problem["rollback_effects"][0], revision + 2),
-    ] {
-        assert_eq!(
-            *effect,
-            json!({"kind":"published", "revision": at,
-            "receipt":{"kind":"marked","cause":"rebuild"}}),
-            "{problem}"
-        );
+    for field in ["write_effect", "settle_effect", "rollback_effects"] {
+        assert!(problem.get(field).is_none(), "{problem}");
     }
     assert_eq!(store.current_revision(), revision + 2);
 }
 
-/// C3: a stale-closure preflight can publish while the candidate is refused.
-/// The answer keeps the original conflict and identifies the auxiliary install.
+/// A stale-closure preflight can publish while the candidate is refused. The
+/// candidate's answer gives its conflict.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn shacl_receipt_refused_candidate_reports_its_published_preflight() {
+async fn shacl_receipt_refused_candidate_only_reports_the_conflict() {
     let dir = tempfile::tempdir().unwrap();
     let mut config = StoreConfig::in_memory();
     config.shacl_gate = ShaclGate::Enforce(GateSeverity::Violation);
@@ -305,12 +289,7 @@ async fn shacl_receipt_refused_candidate_reports_its_published_preflight() {
         problem["type"], "https://nrese.dev/problems/shacl-shapes-unusable",
         "{problem}"
     );
-    assert_eq!(
-        problem["preflight_effect"],
-        json!({"kind":"published", "revision": load.revision,
-        "receipt": {"kind":"marked", "cause":"rebuild"}}),
-        "{problem}"
-    );
+    assert!(problem.get("preflight_effect").is_none(), "{problem}");
     assert_eq!(store.current_revision(), load.revision);
 }
 
@@ -360,10 +339,7 @@ async fn shacl_receipt_job_failure_preserves_both_effects() {
             job["report"]["load_effect"]["receipt"]["kind"], "off",
             "{job}"
         );
-        assert_eq!(
-            job["report"]["settle_effect"]["kind"], "nothing_published",
-            "{job}"
-        );
+        assert!(job["report"].get("settle_effect").is_none(), "{job}");
     }
 }
 

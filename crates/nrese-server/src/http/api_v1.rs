@@ -9,10 +9,10 @@ use axum::extract::{FromRequest, Path, Request, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use nrese_store::jobs::JobFailure;
-use nrese_store::{LoadProgress, PublicationPhase, Publications, WriteEffect};
+use nrese_store::{LoadProgress, Publication, RecordPublication, WriteEffect};
 use serde::Serialize;
 
-use crate::error::{ApiError, PublicationEffects};
+use crate::error::{ApiError, PublicationEffect};
 use crate::http::guard;
 use crate::http::repository::Repository;
 use crate::repositories::DEFAULT_REPOSITORY;
@@ -76,7 +76,7 @@ pub async fn repositories(
     Ok(Json(entries).into_response())
 }
 
-#[derive(Serialize, utoipa::ToSchema)]
+#[derive(Clone, Serialize, utoipa::ToSchema)]
 struct RepositoryView {
     id: String,
     title: String,
@@ -105,9 +105,17 @@ pub async fn repository_get(
     let (settings, reasoning) = repository
         .observe_repository()
         .ok_or_else(|| ApiError::not_found(format!("no repository '{id}'")))?;
+    Ok(Json(repository_view(id, settings, reasoning)).into_response())
+}
+
+fn repository_view(
+    id: String,
+    settings: crate::repository_config::RepositorySettings,
+    reasoning: &'static str,
+) -> RepositoryView {
     let settings = Some(settings)
         .filter(|settings| *settings != crate::repository_config::RepositorySettings::default());
-    Ok(Json(RepositoryView {
+    RepositoryView {
         path: format!("/api/v1/repositories/{id}"),
         title: settings
             .as_ref()
@@ -117,8 +125,7 @@ pub async fn repository_get(
         reasoning,
         settings,
         id,
-    })
-    .into_response())
+    }
 }
 
 #[utoipa::path(put, path = "/api/v1/repositories/{id}", tag = "repositories", params(("id" = String, Path, description = "The repository's id (`nrese` is the default one)")),
@@ -699,7 +706,7 @@ impl From<nrese_store::service::StatementJustification> for Justified {
     }
 }
 
-#[derive(Serialize, utoipa::ToSchema)]
+#[derive(Clone, Serialize, utoipa::ToSchema)]
 struct ReasoningRun {
     ruleset: String,
     revision: u64,
@@ -742,18 +749,14 @@ pub async fn rematerialise(
         .config()
         .materialised_program()
         .ok_or_else(|| ApiError::not_found("reasoning is off: nothing to materialise"))?;
-    let (report, headers) = admin_publication(state, false, move |state, publications| {
+    Ok(admin_publication(state, move |state, publication| {
         state
             .store()
-            .rematerialise_recording(
-                program,
-                nrese_reasoner::eval::NEVER,
-                publications.during(PublicationPhase::Settle),
-            )
+            .rematerialise_recording(program, nrese_reasoner::eval::NEVER, publication)
+            .map(|report| Json(ReasoningRun::from(&report)))
             .map_err(|error| ApiError::internal(error.to_string()))
     })
-    .await?;
-    Ok((headers, Json(ReasoningRun::from(&report))).into_response())
+    .await)
 }
 
 #[derive(Serialize, utoipa::ToSchema)]
@@ -761,8 +764,6 @@ struct ImportReport {
     revision: u64,
     #[schema(value_type = ImportEffect)]
     load_effect: WriteEffect,
-    #[schema(value_type = ImportEffect)]
-    settle_effect: WriteEffect,
     /// Statements parsed, duplicates included.
     parsed: u64,
     inserted: u64,
@@ -936,95 +937,114 @@ pub async fn import(
         );
         return Ok(job.into_response());
     }
-    let store = state.store();
-    let data_dir = state.repositories().data_dir().to_path_buf();
     let progress = std::sync::Arc::new(LoadProgress::default());
     let worker = progress.clone();
-    let program = state.pipeline().reasoner().config().materialised_program();
+    let importing = state.clone();
     let outcome = super::effect::untracked(move || {
-        let _file = file;
-        let loaded = store
-            .bulk_load_with(&request, &worker)
-            .map_err(|error| match error {
-                nrese_store::StoreError::LoadQuarantineNotRecorded(error) => {
-                    ApiError::internal(error.unpublished_message("send", Some(&data_dir)))
-                }
-                error @ nrese_store::StoreError::LoadPublished { .. } => {
-                    ApiError::internal(error.to_string())
-                }
-                error if error.is_request_error() => ApiError::bad_request(error.to_string()),
-                _ => super::effect::unknown(),
-            })?;
-        let reasoning = settle_import(&store, program.as_ref(), &worker).map_err(|error| {
-            ApiError::internal(format!("reasoning after the load failed: {error}"))
-        })?;
-        Ok((loaded, reasoning))
+        Ok(
+            import_worker(&importing, &request, &worker, Some(file), || {})
+                .map_err(std::sync::Arc::new),
+        )
     })
     .await;
     let load = progress.load_effect();
-    let outcome = outcome.map_err(|error| published_import_error(error, load));
-    let ((loaded, reasoning), headers) = super::mutation::publication_reply(
-        outcome,
-        state.store().config().shacl_gate,
-        true,
-        load,
-        || {
-            Some(PublicationEffects {
-                load_effect: Some(load),
-                settle_effect: Some(progress.settle_effect()),
-                ..PublicationEffects::default()
-            })
-        },
-    )?;
-    Ok((
-        headers,
-        Json(import_report(&loaded, reasoning.as_ref(), &progress)),
-    )
-        .into_response())
+    let headers =
+        super::mutation::publication_headers(state.store().config().shacl_gate, true, load);
+    let response = match outcome {
+        Ok(Ok((loaded, reasoning))) => {
+            Json(import_report(&loaded, reasoning.as_ref(), load)).into_response()
+        }
+        Ok(Err(issue)) => {
+            let error = match issue.as_ref() {
+                ImportIssue::Load(nrese_store::StoreError::LoadQuarantineNotRecorded(error)) => {
+                    ApiError::internal(
+                        error.unpublished_message("send", Some(state.repositories().data_dir())),
+                    )
+                }
+                ImportIssue::Load(error @ nrese_store::StoreError::LoadPublished { .. }) => {
+                    ApiError::internal(error.to_string())
+                }
+                ImportIssue::Load(error) if error.is_request_error() => {
+                    ApiError::bad_request(error.to_string())
+                }
+                ImportIssue::Load(error) => after_load(load, "send", Some(error))
+                    .map_or_else(super::effect::unknown, ApiError::internal),
+                ImportIssue::Settle { revision, error } => ApiError::internal(format!(
+                    "the load completed at published revision {revision}. Reasoning failed: {error}. Don't send it again."
+                )),
+            };
+            error.render(Some(PublicationEffect::Import(load)))
+        }
+        Err(error) => after_load(load, "send", None)
+            .map_or(error, ApiError::internal)
+            .render(Some(PublicationEffect::Import(load))),
+    };
+    Ok((headers, response).into_response())
 }
 
-fn published_import_error(error: ApiError, load: WriteEffect) -> ApiError {
-    if let (ApiError::Internal(detail), Some(revision)) = (&error, load.revision())
-        && !detail.contains("Don't send it again")
-    {
-        let detail = if detail == super::effect::UNKNOWN_OUTCOME {
-            String::new()
-        } else {
-            format!("{detail} ")
-        };
-        ApiError::internal(format!(
-            "the load was published at revision {revision}, then the import stopped. {detail}Don't send it again."
-        ))
-    } else {
-        error
-    }
+fn after_load(
+    load: WriteEffect,
+    retry: &str,
+    issue: Option<&nrese_store::StoreError>,
+) -> Option<String> {
+    let revision = load.revision()?;
+    let detail = issue.map_or_else(String::new, |issue| format!("{issue}. "));
+    Some(format!(
+        "the load was published at revision {revision}, then the import stopped. {detail}Don't {retry} it again."
+    ))
 }
 
-fn settle_import(
-    store: &nrese_store::StoreService,
-    program: Option<&nrese_reasoner::RuleProgram>,
+enum ImportIssue {
+    Load(nrese_store::StoreError),
+    Settle {
+        revision: u64,
+        error: nrese_store::StoreError,
+    },
+}
+
+fn import_worker(
+    state: &AppState,
+    request: &nrese_store::BulkLoadRequest,
     progress: &LoadProgress,
-) -> nrese_store::StoreResult<Option<nrese_store::MaterialisationReport>> {
-    program
-        .map(|program| {
-            store.rematerialise_recording(
-                program,
-                nrese_reasoner::eval::NEVER,
-                progress.publications().during(PublicationPhase::Settle),
-            )
-        })
+    remove: Option<tempfile::TempPath>,
+    settling: impl FnOnce(),
+) -> Result<
+    (
+        nrese_store::BulkLoadReport,
+        Option<nrese_store::MaterialisationReport>,
+    ),
+    ImportIssue,
+> {
+    let store = state.store();
+    let loaded = store
+        .bulk_load_with(request, progress)
+        .map_err(ImportIssue::Load)?;
+    #[cfg(feature = "fault-points")]
+    store.load_panic_point(nrese_store::LoadPanic::AfterReturn);
+    drop(remove);
+    settling();
+    let reasoning = state
+        .pipeline()
+        .reasoner()
+        .config()
+        .materialised_program()
+        .map(|program| store.rematerialise(program))
         .transpose()
+        .map_err(|error| ImportIssue::Settle {
+            revision: loaded.revision,
+            error,
+        })?;
+    Ok((loaded, reasoning))
 }
 
 fn import_report(
     loaded: &nrese_store::BulkLoadReport,
     reasoning: Option<&nrese_store::MaterialisationReport>,
-    progress: &LoadProgress,
+    load_effect: WriteEffect,
 ) -> ImportReport {
     ImportReport {
         revision: reasoning.map_or(loaded.revision, |r| r.revision),
-        load_effect: progress.load_effect(),
-        settle_effect: progress.settle_effect(),
+        load_effect,
         parsed: loaded.parsed,
         inserted: loaded.inserted,
         deleted: loaded.deleted,
@@ -1077,45 +1097,30 @@ fn start_import(
     tokio::task::spawn_blocking(move || {
         job.running();
         job.phase("loading");
-        let store = state.store();
-        let loaded = store.bulk_load_with(&request, job.progress());
-        #[cfg(feature = "fault-points")]
-        if loaded.is_ok() {
-            store.load_panic_point(nrese_store::LoadPanic::AfterReturn);
-        }
-        drop(remove);
-        if let Err(nrese_store::StoreError::LoadPublished { revision, reason }) = &loaded {
-            let warning = format!(
-                "the quarantine record couldn't be kept: {reason}.{} Don't {retry} it again.",
-                reason.published_note()
-            );
-            let report = serde_json::json!({ "revision": revision, "warning": warning,
-                "load_effect": job.progress().load_effect(),
-                "settle_effect": job.progress().settle_effect() });
-            job.finish(Ok(report));
-            return;
-        }
-        let outcome = loaded
-            .map_err(|error| {
-                if let Some(revision) = job.progress().load_effect().revision() {
-                    return JobFailure::Failed(format!("the load was published at revision {revision}, then the import stopped. {error}. Don't {retry} it again."));
-                }
-                JobFailure::of_load(error, retry, Some(state.repositories().data_dir()))
-            })
-            .and_then(|loaded| {
-                job.phase("reasoning");
-                let program = state.pipeline().reasoner().config().materialised_program();
-                let reasoning = settle_import(&store, program.as_ref(), job.progress()).map_err(|error| {
-                    let detail = if loaded.published {
-                        format!("the load was published at revision {}. Reasoning failed: {error}. Don't {retry} it again.", loaded.revision)
-                    } else {
-                        format!("the load published no new revision. Reasoning failed: {error}.")
-                    };
-                    JobFailure::Failed(detail)
-                })?;
-                serde_json::to_value(import_report(&loaded, reasoning.as_ref(), job.progress()))
+        let outcome = import_worker(&state, &request, job.progress(), remove, || {
+            job.phase("reasoning")
+        });
+        let load = job.progress().load_effect();
+        let outcome = match outcome {
+            Ok((loaded, reasoning)) => {
+                serde_json::to_value(import_report(&loaded, reasoning.as_ref(), load))
                     .map_err(|error| JobFailure::Failed(error.to_string()))
-            });
+            }
+            Err(ImportIssue::Load(nrese_store::StoreError::LoadPublished { revision, reason })) => {
+                let warning = format!(
+                    "the quarantine record couldn't be kept: {reason}.{} Don't {retry} it again.",
+                    reason.published_note()
+                );
+                Ok(
+                    serde_json::json!({ "revision": revision, "warning": warning, "load_effect": load }),
+                )
+            }
+            Err(ImportIssue::Load(error)) => Err(match after_load(load, retry, Some(&error)) {
+                Some(detail) => JobFailure::Failed(detail),
+                None => JobFailure::of_load(error, retry, Some(state.repositories().data_dir())),
+            }),
+            Err(ImportIssue::Settle { error, .. }) => Err(JobFailure::Failed(error.to_string())),
+        };
         job.finish(outcome);
     });
     let path = format!("/api/v1/jobs/{id}");
@@ -1437,49 +1442,44 @@ pub async fn repository_patch(
         }
         serde_json::from_value(merged).map_err(invalid)
     };
-    let headers = change_repository(repository, move |changing, publications| {
-        changing.patch_repository_settings(publications, merge)
-    })
-    .await?;
-    let response = repository_get(authenticated, State(state), Path(id)).await?;
-    Ok((headers, response).into_response())
+    Ok(change_repository(repository, merge).await)
 }
 
 async fn change_repository(
     repository: AppState,
-    change: impl FnOnce(&AppState, &Publications) -> Result<(), ApiError> + Send + 'static,
-) -> Result<HeaderMap, ApiError> {
-    admin_publication(repository, true, change)
-        .await
-        .map(|(_, headers)| headers)
+    edit: impl FnOnce(
+        &crate::repository_config::RepositorySettings,
+    ) -> Result<
+        crate::repository_config::RepositorySettings,
+        crate::repositories::CatalogError,
+    > + Send
+    + 'static,
+) -> Response {
+    admin_publication(repository, move |changing, publication| {
+        let (settings, reasoning) = changing.patch_repository_settings(publication, edit)?;
+        Ok(Json(repository_view(
+            changing.repository_id().to_owned(),
+            settings,
+            reasoning,
+        )))
+    })
+    .await
 }
 
-async fn admin_publication<T: Clone + Send + Sync + 'static>(
+async fn admin_publication<T: IntoResponse + Clone + Send + Sync + 'static>(
     repository: AppState,
-    may_roll_back: bool,
-    work: impl FnOnce(&AppState, &Publications) -> Result<T, ApiError> + Send + 'static,
-) -> Result<(T, HeaderMap), ApiError> {
+    work: impl FnOnce(&AppState, RecordPublication) -> Result<T, ApiError> + Send + 'static,
+) -> Response {
     let gate = repository.store().config().shacl_gate;
-    let publications = std::sync::Arc::new(Publications::default());
-    let worker = publications.clone();
-    let answer = super::effect::untracked(move || work(&repository, &worker)).await;
-    let settle = publications.effect(PublicationPhase::Settle);
-    let effect = if settle == WriteEffect::NothingPublished {
-        publications.effect(PublicationPhase::Commit)
-    } else {
-        settle
+    let (answer, publication) = Publication::record();
+    let outcome = super::effect::untracked(move || work(&repository, publication)).await;
+    let effect = answer.effect();
+    let headers = super::mutation::publication_headers(gate, true, effect);
+    let response = match outcome {
+        Ok(body) => body.into_response(),
+        Err(error) => error.render(effect.revision().map(|_| PublicationEffect::Write(effect))),
     };
-    super::mutation::publication_reply(answer, gate, true, effect, || {
-        let rollback = may_roll_back.then(|| publications.effects(PublicationPhase::Rollback));
-        if settle == WriteEffect::NothingPublished && rollback.as_ref().is_some_and(Vec::is_empty) {
-            return None;
-        }
-        Some(PublicationEffects {
-            settle_effect: Some(settle),
-            rollback_effects: rollback,
-            ..PublicationEffects::default()
-        })
-    })
+    (headers, response).into_response()
 }
 
 /// The Graph Store target of the repository's shapes graph (`?graph=`).
@@ -1592,26 +1592,20 @@ pub async fn rules_put(
     };
     let text = String::from_utf8(body.to_vec())
         .map_err(|_| ApiError::bad_request("the rules are not UTF-8"))?;
-    let headers = change_repository(repository, move |changing, publications| {
-        changing.patch_repository_settings(publications, |current| {
-            let mut settings = current.clone();
-            if settings.reasoning.is_none() {
-                // The mode in effect now, under the change's lock.
-                settings.reasoning = Some(match (format.as_str(), changing.reasoner_mode_name()) {
-                    ("pie", _) | (_, "disabled") => "custom".to_owned(),
-                    (_, mode) => mode.to_owned(),
-                });
-            }
-            settings.rules = Some(crate::repository_config::RepositoryRules { name, format, text });
-            Ok(settings)
-        })
+    let changing = repository.clone();
+    Ok(change_repository(repository, move |current| {
+        let mut settings = current.clone();
+        if settings.reasoning.is_none() {
+            // The mode in effect now, under the change's lock.
+            settings.reasoning = Some(match (format.as_str(), changing.reasoner_mode_name()) {
+                ("pie", _) | (_, "disabled") => "custom".to_owned(),
+                (_, mode) => mode.to_owned(),
+            });
+        }
+        settings.rules = Some(crate::repository_config::RepositoryRules { name, format, text });
+        Ok(settings)
     })
-    .await?;
-    Ok((
-        headers,
-        repository_get(authenticated, State(state), Path(id)).await?,
-    )
-        .into_response())
+    .await)
 }
 
 #[utoipa::path(delete, path = "/api/v1/repositories/{id}/rules", tag = "reasoning",
@@ -1625,8 +1619,8 @@ pub async fn rules_delete(
     Repository(state): Repository,
 ) -> Result<Response, ApiError> {
     guard::enforce_admin_write(&state, &authenticated).await?;
-    let headers = change_repository(state, |changing, publications| {
-        changing.patch_repository_settings(publications, |current| {
+    Ok(admin_publication(state, |changing, publication| {
+        changing.patch_repository_settings(publication, |current| {
             let mut settings = current.clone();
             if settings.rules.take().is_none() {
                 return Err(crate::repositories::CatalogError::NotFound(
@@ -1638,10 +1632,10 @@ pub async fn rules_delete(
                 settings.reasoning = None;
             }
             Ok(settings)
-        })
+        })?;
+        Ok(StatusCode::NO_CONTENT)
     })
-    .await?;
-    Ok((StatusCode::NO_CONTENT, headers).into_response())
+    .await)
 }
 
 #[cfg(test)]

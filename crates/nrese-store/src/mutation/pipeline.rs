@@ -17,7 +17,6 @@ use crate::error::StoreError;
 use crate::graph_store::{GraphDeleteReport, GraphTarget, GraphWriteReport, GraphWriteRequest};
 use crate::service::{Certificate, StoreService, severity};
 use crate::update::{SparqlUpdateRequest, UpdateExecutionReport};
-use crate::{PublicationPhase, PublicationTarget};
 
 #[cfg(test)]
 #[path = "../prepare_tests.rs"]
@@ -57,20 +56,11 @@ impl Drop for MutationPipeline {
 
 impl MutationPipeline {
     pub fn new(store: Arc<StoreService>, reasoner: Arc<ReasonerService>) -> Self {
-        Self::new_recording(store, reasoner, None)
-    }
-
-    pub(crate) fn new_recording(
-        store: Arc<StoreService>,
-        reasoner: Arc<ReasonerService>,
-        publication: PublicationTarget<'_>,
-    ) -> Self {
         let rules = reasoner.config().materialised_program();
-        store.use_reasoning_rules_recording(rules.clone(), publication);
-        store.use_dl_recording(
+        store.use_reasoning_rules(rules.clone());
+        store.use_dl(
             reasoner.config().mode().is_dl(),
             reasoner.config().rules.is_some(),
-            publication,
         );
         Self {
             preparation: Arc::new(Preparation::new(&store, rules)),
@@ -234,11 +224,7 @@ impl MutationPipeline {
                 && !self.store.reasoning_is_current(rules)
             {
                 let stop = || ticket.stop_requested() || self.is_retired();
-                match self.store.rematerialise_recording(
-                    rules,
-                    &stop,
-                    ticket.publications().during(PublicationPhase::Preflight),
-                ) {
+                match self.store.rematerialise_until(rules, &stop) {
                     Ok(_) => {}
                     Err(StoreError::MaterialisationCancelled) if self.is_retired() => {
                         return Err(known_error(MutationError::Retired));
@@ -523,15 +509,10 @@ impl MutationPipeline {
                 None
             };
             let shacl_view = evidence::EvidenceView::new(&requester.read, &tx);
-            let shapes = crate::shacl::check_shapes(&tx, &self.store.config().shapes_graph, ticket)
-                .map_err(|error| {
-                    self.store
-                        .shacl_compile_error(&shacl_view, error, store_error)
-                })?;
             // The view's OWL 2 DL reason is looked for even where the whole data is
             // consistent: the RDF mapping isn't monotone (an annotation property declared in
             // another graph changes what the view's statements say).
-            let receipt = self.store.shacl_gate(
+            let (receipt, shapes) = self.store.shacl_gate(
                 &tx,
                 ticket,
                 &resources,
@@ -584,7 +565,7 @@ impl MutationPipeline {
                 tx.vouch(certificate);
             }
             if let Some(shapes) = shapes {
-                tx.keep_watched(Arc::new(crate::shacl::ShapesCounted(Ok(shapes))));
+                tx.keep_watched(Arc::new(shapes));
             }
             let tagging = preparation.tagging.lock();
             let committed = publishing(ticket, report, tx, receipt, |tx| tx.commit());
@@ -642,13 +623,7 @@ impl MutationPipeline {
             crate::service::hooks::run(&crate::service::hooks::BEFORE_REVALIDATION);
             // In quarantine the commit checked only its own facts: revalidate everything, so
             // the store leaves quarantine once the data is repaired. The commit itself stands.
-            if quarantined
-                && let Err(error) = self.store.rematerialise_recording(
-                    &rules,
-                    nrese_reasoner::eval::NEVER,
-                    ticket.publications().during(PublicationPhase::Settle),
-                )
-            {
+            if quarantined && let Err(error) = self.store.rematerialise(&rules) {
                 tracing::error!(%error, "revalidation after a commit in quarantine failed");
             }
             return Ok(report);
@@ -657,14 +632,9 @@ impl MutationPipeline {
         // Without reasoning, commits don't maintain the inferred stack, and no rules' hold is
         // carried: the rules don't run.
         let shacl_view = evidence::EvidenceView::new(&requester.read, &tx);
-        let shapes = crate::shacl::check_shapes(&tx, &self.store.config().shapes_graph, ticket)
-            .map_err(|error| {
-                self.store
-                    .shacl_compile_error(&shacl_view, error, store_error)
-            })?;
         // No OWL 2 reasoning: no OWL 2 reason to look for.
         let resources = context.resources();
-        let receipt = self.store.shacl_gate(
+        let (receipt, shapes) = self.store.shacl_gate(
             &tx,
             ticket,
             &resources,
@@ -683,7 +653,7 @@ impl MutationPipeline {
         }
         tx.vouch(self.store.unreasoned_basis(receipt));
         if let Some(shapes) = shapes {
-            tx.keep_watched(Arc::new(crate::shacl::ShapesCounted(Ok(shapes))));
+            tx.keep_watched(Arc::new(shapes));
         }
         let (_, report) =
             publishing(ticket, report, tx, receipt, |tx| tx.commit()).map_err(|error| {

@@ -10,7 +10,9 @@ use nrese_store::{GateSeverity, ShaclGate, StoreConfig, UndecidedPolicy};
 use tower::util::ServiceExt;
 
 use crate::access_control_tests::{policy_of, token};
-use crate::support::{body_text, query_text, test_app, test_app_with_store_config};
+use crate::support::{
+    body_text, query_text, test_app, test_app_with_store_config, test_state_with_store_config,
+};
 use crate::upgrade_tests::{Server, configure};
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
@@ -210,51 +212,69 @@ async fn shacl_receipt_refusals_have_one_response_for_unreadable_causes() -> Tes
     let writer = format!("Bearer {}", token(&["writer"]));
     let gate = ShaclGate::Enforce(GateSeverity::Violation);
     let mut replies = Vec::new();
-    for (mode, shapes) in [
+    const UNUSABLE: &str = "ex:S a sh:PropertyShape ; sh:targetNode ex:a ; sh:path \"bad\" .";
+    for (mode, shapes, preflight) in [
         (
             gate,
             Some(
                 "ex:S a sh:PropertyShape ; sh:targetClass ex:Target ; sh:path ex:p ; sh:maxCount 0 .",
             ),
+            false,
         ),
-        (
-            gate,
-            Some("ex:S a sh:PropertyShape ; sh:targetNode ex:a ; sh:path \"bad\" ."),
-        ),
-        (gate, None),
-        (
-            ShaclGate::Report,
-            Some("ex:S a sh:PropertyShape ; sh:targetNode ex:a ; sh:path \"bad\" ."),
-        ),
+        (gate, Some(UNUSABLE), false),
+        (gate, None, false),
+        (ShaclGate::Report, Some(UNUSABLE), false),
+        (gate, Some(UNUSABLE), true),
     ] {
         let dir = tempfile::tempdir()?;
         let mut config = StoreConfig::on_disk(dir.path().join("store"));
-        if let Some(shapes) = shapes {
-            let input = dir.path().join("seed.trig");
-            std::fs::write(
-                &input,
-                format!(
-                    "{PREFIXES}
+        let seed = shapes
+            .map(|shapes| -> Result<_, std::io::Error> {
+                let input = dir.path().join("seed.trig");
+                std::fs::write(
+                    &input,
+                    format!(
+                        "{PREFIXES}
                  <http://example.com/hidden> {{ ex:a a ex:Target . }}
                  <{SHAPES_GRAPH}> {{ {shapes} }}"
-                ),
-            )?;
-            nrese_store::StoreService::new(config.clone())?.bulk_load(
-                &nrese_store::BulkLoadRequest {
+                    ),
+                )?;
+                Ok(nrese_store::BulkLoadRequest {
                     files: vec![input],
                     replace: false,
                     graph: nrese_store::GraphTarget::DefaultGraph,
                     invalid: None,
-                },
-            )?;
+                })
+            })
+            .transpose()?;
+        if !preflight && let Some(seed) = &seed {
+            nrese_store::StoreService::new(config.clone())?.bulk_load(seed)?;
         }
         config.shacl_gate = mode;
-        config.gates_undecided = UndecidedPolicy::Refuse;
-        let app = test_app_with_store_config(
+        config.gates_undecided = if preflight {
+            UndecidedPolicy::Mark
+        } else {
+            UndecidedPolicy::Refuse
+        };
+        let reasoning = if preflight {
+            ReasoningMode::Rdfs
+        } else {
+            ReasoningMode::Disabled
+        };
+        let state = test_state_with_store_config(
             config,
             receipt_policy()?,
-            ReasonerConfig::for_mode(ReasoningMode::Disabled),
+            ReasonerConfig::for_mode(reasoning),
         )?;
+        let store = state.store();
+        if preflight {
+            store.bulk_load(seed.as_ref().unwrap())?;
+            assert_eq!(
+                store.published_receipt().kind(),
+                nrese_store::ReceiptKind::Marked(nrese_store::ShaclCause::Import)
+            );
+        }
+        let app = nrese_server::build_app(state);
         let response = receipt_update(&app, &writer, "ex:a ex:p ex:o").await?;
         let status = response.status();
         let headers = response.headers().clone();
@@ -267,11 +287,18 @@ async fn shacl_receipt_refusals_have_one_response_for_unreadable_causes() -> Tes
         let problem: serde_json::Value = serde_json::from_str(&body)?;
         assert_eq!(problem["type"], "https://nrese.dev/problems/commit-reject");
         assert!(problem.get("shacl").is_none(), "{problem}");
+        if preflight {
+            assert_eq!(
+                store.published_receipt().kind(),
+                nrese_store::ReceiptKind::Marked(nrese_store::ShaclCause::Rebuild)
+            );
+        }
         replies.push((headers, problem));
     }
     assert_eq!(replies[0], replies[1]);
     assert_eq!(replies[0], replies[2]);
     assert_eq!(replies[0], replies[3]);
+    assert_eq!(replies[0], replies[4]);
     Ok(())
 }
 
@@ -353,10 +380,7 @@ async fn shacl_receipt_import_reports_the_load_and_settle_separately() -> TestRe
         let status = response.status();
         let report: serde_json::Value = serde_json::from_str(&body_text(response).await?)?;
         assert_eq!(status, StatusCode::OK, "{report}");
-        assert_eq!(
-            report["settle_effect"]["kind"], "nothing_published",
-            "{report}"
-        );
+        assert!(report.get("settle_effect").is_none(), "{report}");
         if first {
             loaded_revision = report["revision"].as_u64();
             assert_eq!(report["load_effect"]["kind"], "published", "{report}");

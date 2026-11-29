@@ -5,7 +5,7 @@ use nrese_engine::{CommitSummary, EngineError, Transaction};
 use nrese_sparql::CancellationToken;
 
 use super::{MutationCommitReport, MutationError};
-use crate::{PublicationPhase, Publications, Receipt, WriteEffect};
+use crate::{Receipt, WriteEffect};
 
 type RightsHeld<'a> = std::sync::RwLockReadGuard<'a, Arc<crate::access::AccessState>>;
 
@@ -31,7 +31,7 @@ struct Record {
     state: AtomicU8,
     report: OnceLock<MutationCommitReport>,
     revision: AtomicU64,
-    publications: Publications,
+    publication: OnceLock<(u64, Receipt)>,
 }
 
 /// Records the race between a cancellation, a known error and the claim to commit,
@@ -166,11 +166,15 @@ impl MutationTicket {
     }
 
     pub fn write_effect(&self) -> WriteEffect {
-        self.publications().effect(PublicationPhase::Commit)
-    }
-
-    pub fn publications(&self) -> &Publications {
-        &self.record.publications
+        if self.state() == MutationState::Published
+            && let Some(&(before, receipt)) = self.record.publication.get()
+        {
+            let revision = self.record.revision.load(Ordering::Relaxed);
+            if revision != before {
+                return WriteEffect::Published { revision, receipt };
+            }
+        }
+        WriteEffect::NothingPublished
     }
 }
 
@@ -185,14 +189,10 @@ pub(super) fn publishing<'e>(
 ) -> Result<(CommitSummary, MutationCommitReport), EngineError> {
     let report = ticket.record.report.get_or_init(|| report);
     let record = Arc::clone(&ticket.record);
-    let before = tx.base().revision();
-    let note = record
-        .publications
-        .prepare(PublicationPhase::Commit, receipt);
+    record
+        .publication
+        .get_or_init(|| (tx.base().revision(), receipt));
     tx.note_publication(Box::new(move |revision| {
-        if revision != before {
-            note(revision);
-        }
         record.revision.store(revision, Ordering::Relaxed);
         record.state.store(PUBLISHED, Ordering::Release);
     }));

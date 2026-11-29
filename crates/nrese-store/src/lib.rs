@@ -137,8 +137,8 @@ pub use scope::{EntryPoint, ReadContext, ReadScope, Requester, WriteScope};
 #[cfg(feature = "fault-points")]
 pub use service::LoadPanic;
 pub use service::{
-    PublicationPhase, PublicationTarget, Publications, QueryRun, Receipt, ReceiptKind, ShaclCause,
-    StoreService, WriteEffect,
+    Publication, QueryRun, Receipt, ReceiptKind, RecordPublication, ShaclCause, StoreService,
+    WriteEffect,
 };
 pub use sessions::{SESSION_IDLE, Sessions};
 pub use shacl::{

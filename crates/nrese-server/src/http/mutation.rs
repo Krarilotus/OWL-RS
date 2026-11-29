@@ -8,11 +8,11 @@ use axum::http::{HeaderMap, HeaderValue};
 use std::time::Duration;
 
 use nrese_store::{
-    MutationCommand, MutationCommitReport, MutationError, MutationKind, MutationTicket,
-    PublicationPhase, StoreError, WriteEffect,
+    MutationCommand, MutationCommitReport, MutationError, MutationKind, MutationTicket, StoreError,
+    WriteEffect,
 };
 
-use crate::error::{ApiError, PublicationEffects};
+use crate::error::ApiError;
 use crate::policy::PolicyConfig;
 use crate::state::AppState;
 
@@ -46,23 +46,19 @@ pub async fn run(
         },
     )
     .await;
-    publication_reply(answer, gate, reads_shapes, ticket.write_effect(), || {
-        let preflight = ticket.publications().effect(PublicationPhase::Preflight);
-        (reads_shapes && preflight.revision().is_some()).then_some(PublicationEffects {
-            preflight_effect: Some(preflight),
-            ..PublicationEffects::default()
-        })
+    answer.map(|answer| {
+        (
+            answer,
+            publication_headers(gate, reads_shapes, ticket.write_effect()),
+        )
     })
 }
 
-pub(super) fn publication_reply<T>(
-    answer: Result<T, ApiError>,
+pub(super) fn publication_headers(
     gate: nrese_store::ShaclGate,
     reads_shapes: bool,
     effect: WriteEffect,
-    on_error: impl FnOnce() -> Option<PublicationEffects>,
-) -> Result<(T, HeaderMap), ApiError> {
-    let answer = answer.map_err(|error| error.with_publications(on_error()))?;
+) -> HeaderMap {
     let mut headers = HeaderMap::new();
     let value = if gate == nrese_store::ShaclGate::Off {
         None
@@ -81,7 +77,7 @@ pub(super) fn publication_reply<T>(
     if let Some(value) = value {
         headers.insert("nrese-shacl", value);
     }
-    Ok((answer, headers))
+    headers
 }
 
 /// The HTTP status of a failed mutation, including conflicts with the repository's state.

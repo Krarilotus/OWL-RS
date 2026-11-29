@@ -88,18 +88,16 @@ sites "(\.|\bStoreService${separator})[[:space:]]*(r#)?($methods)[[:space:]]*\("
 awk '
 BEGIN {
     allow["main.rs|store.use_dl("] = "CLI store startup"
-    allow["main.rs|store.use_dl_recording(reasoner.mode().is_dl(), reasoner.rules.is_some(), settling);"] = "CLI import"
+    allow["main.rs|store.use_dl(reasoner.mode().is_dl(), reasoner.rules.is_some());"] = "CLI import"
     allow["main.rs|.clear_inferred()"] = "CLI store startup"
-    allow["main.rs|store.rematerialise_recording(program, nrese_reasoner::eval::NEVER, publication)"] = "CLI rematerialisation"
+    allow["main.rs|store.rematerialise(program)"] = "CLI rematerialisation"
     allow["main.rs|let report = store.bulk_load_with(&request, progress).map_err(|error| match error {"] = "CLI import"
     allow["replication.rs|let applied = store.apply_replication_log(&frames, &expected, &stop);"] = "v1.6 replication apply"
-    allow["http/api_v1.rs|.bulk_load_with(&request, &worker)"] = "synchronous import through effect::untracked"
-    allow["http/api_v1.rs|let loaded = store.bulk_load_with(&request, job.progress());"] = "v1.6 async import"
-    allow["http/api_v1.rs|.rematerialise_recording("] = "explicit rebuild"
-    allow["http/api_v1.rs|store.rematerialise_recording("] = "import settle"
-    allow["http/api_v1.rs|changing.patch_repository_settings(publications, merge)"] = "settings patch through effect::untracked"
-    allow["http/api_v1.rs|changing.patch_repository_settings(publications, |current| {"] = "rules changes through effect::untracked"
-    count["http/api_v1.rs|changing.patch_repository_settings(publications, |current| {"] = 2
+    allow["http/api_v1.rs|.bulk_load_with(request, progress)"] = "import worker"
+    allow["http/api_v1.rs|.rematerialise_recording(program, nrese_reasoner::eval::NEVER, publication)"] = "explicit rebuild"
+    allow["http/api_v1.rs|.map(|program| store.rematerialise(program))"] = "import settle"
+    allow["http/api_v1.rs|let (settings, reasoning) = changing.patch_repository_settings(publication, edit)?;"] = "settings patch through effect::untracked"
+    allow["http/api_v1.rs|changing.patch_repository_settings(publication, |current| {"] = "rules removal through effect::untracked"
     allow["http/cache_api.rs|state.store().clear_query_cache();"] = "v1.6 cache clear"
     allow["http/cache_api.rs|let pinning = tokio::task::spawn_blocking(move || store.pin_query(&name, &request, &token));"] = "v1.6 cache pin"
     allow["http/cache_api.rs|match state.store().unpin_query(&name) {"] = "v1.6 cache unpin"
@@ -121,8 +119,8 @@ awk '
 {
     if ($0 ~ /^crates\/nrese-store\/src\/mutation\/pipeline\.rs:/) {
         # v1.6 rematerialise preflight and quarantine revalidation.
-        if ($0 ~ /match self\.store\.rematerialise_recording\($/ && ++preflight == 1) next
-        if ($0 ~ /&& let Err\(error\) = self\.store\.rematerialise_recording\($/ && ++revalidation == 1) next
+        if ($0 ~ /match self\.store\.rematerialise_until\(rules, &stop\) \{$/ && ++preflight == 1) next
+        if ($0 ~ /if quarantined && let Err\(error\) = self\.store\.rematerialise\(&rules\) \{$/ && ++revalidation == 1) next
         if ($0 ~ /\(self\.store\.lists\)\.commit\(before, summary\.revision, lists_left_out\);$/ && ++lists == 1) next
     }
     line = $0

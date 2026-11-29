@@ -67,36 +67,17 @@ pub enum ApiError {
     RightsChanged(String),
     #[error("internal server error: {0}")]
     Internal(String),
-    #[error("{source}")]
-    WithPublications {
-        source: Box<ApiError>,
-        effects: Box<PublicationEffects>,
-    },
 }
 
-#[derive(Clone, Debug, Default, Serialize)]
-pub struct PublicationEffects {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub(crate) load_effect: Option<nrese_store::WriteEffect>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub(crate) settle_effect: Option<nrese_store::WriteEffect>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub(crate) preflight_effect: Option<nrese_store::WriteEffect>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub(crate) rollback_effects: Option<Vec<nrese_store::WriteEffect>>,
+#[derive(Debug, Serialize)]
+pub(crate) enum PublicationEffect {
+    #[serde(rename = "load_effect")]
+    Import(nrese_store::WriteEffect),
+    #[serde(rename = "write_effect")]
+    Write(nrese_store::WriteEffect),
 }
 
 impl ApiError {
-    pub(crate) fn with_publications(self, effects: Option<PublicationEffects>) -> Self {
-        match effects {
-            Some(effects) => Self::WithPublications {
-                source: Box::new(self),
-                effects: Box::new(effects),
-            },
-            None => self,
-        }
-    }
-
     pub fn bad_request(message: impl Into<String>) -> Self {
         Self::BadRequest(message.into())
     }
@@ -183,15 +164,12 @@ impl ApiError {
 
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
-        match self {
-            Self::WithPublications { source, effects } => source.render(Some(*effects)),
-            error => error.render(None),
-        }
+        self.render(None)
     }
 }
 
 impl ApiError {
-    fn render(self, publications: Option<PublicationEffects>) -> Response {
+    pub(crate) fn render(self, publications: Option<PublicationEffect>) -> Response {
         // Server faults are logged once, here; the request span carries the request id,
         // which the response returns in `x-request-id` and the problem in `request_id`.
         if let Self::Internal(detail) = &self {
@@ -265,7 +243,6 @@ impl ApiError {
                 (StatusCode::CONFLICT, detail)
             }
             Self::Rejected { .. }
-            | Self::WithPublications { .. }
             | Self::IncompleteAnswer(_)
             | Self::Busy(_)
             | Self::NotImplemented(..) => {
@@ -505,7 +482,7 @@ struct ProblemJson<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     undecided: Option<UndecidedReason>,
     #[serde(flatten)]
-    publications: Option<PublicationEffects>,
+    publications: Option<PublicationEffect>,
 }
 
 #[cfg(test)]

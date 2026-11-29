@@ -1,5 +1,5 @@
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
 
 use serde::Serialize;
 
@@ -76,90 +76,66 @@ impl WriteEffect {
     }
 }
 
-/// Which part of the writer's operation installed a publication.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PublicationPhase {
-    Commit,
-    Preflight,
-    Load,
-    Settle,
-    Rollback,
-}
-
-/// An operation's publications, in install order, held independently of the worker.
-/// Reserve each entry before entering the engine's note. The note can run with the WAL
-/// locked: it may only record, without allocating, locking, doing I/O or calling the engine.
-#[derive(Debug, Default)]
-pub struct Publications(parking_lot::Mutex<Vec<PublicationNote>>);
-
+/// The answer's own publication, held independently of its worker.
 #[derive(Debug)]
-struct PublicationNote {
-    phase: PublicationPhase,
-    receipt: Receipt,
-    install: Arc<Install>,
-}
+pub struct Publication(Arc<Install>);
+
+/// The worker's end of a publication record. A request consumes this end once.
+#[derive(Default)]
+pub struct RecordPublication(Arc<Install>);
 
 #[derive(Debug, Default)]
 struct Install {
+    receipt: OnceLock<Receipt>,
     revision: AtomicU64,
     ready: AtomicBool,
 }
 
-impl Publications {
-    fn read(
-        notes: &[PublicationNote],
-        phase: PublicationPhase,
-    ) -> impl DoubleEndedIterator<Item = WriteEffect> {
-        notes
-            .iter()
-            .filter(move |note| note.phase == phase && note.install.ready.load(Ordering::Acquire))
-            .map(|note| WriteEffect::Published {
-                revision: note.install.revision.load(Ordering::Relaxed),
-                receipt: note.receipt,
-            })
+impl Publication {
+    pub fn record() -> (Self, RecordPublication) {
+        let writer = RecordPublication::default();
+        (Self(writer.0.clone()), writer)
     }
 
-    pub fn effect(&self, phase: PublicationPhase) -> WriteEffect {
-        Self::read(&self.0.lock(), phase)
-            .next_back()
-            .unwrap_or_default()
-    }
-
-    pub fn effects(&self, phase: PublicationPhase) -> Vec<WriteEffect> {
-        Self::read(&self.0.lock(), phase).collect()
-    }
-
-    pub(crate) fn prepare(
-        &self,
-        phase: PublicationPhase,
-        receipt: Receipt,
-    ) -> impl FnOnce(u64) + Send + Sync + use<> {
-        let install = Arc::new(Install::default());
-        self.0.lock().push(PublicationNote {
-            phase,
-            receipt,
-            install: Arc::clone(&install),
-        });
-        move |revision| {
-            install.revision.store(revision, Ordering::Relaxed);
-            install.ready.store(true, Ordering::Release);
+    pub fn effect(&self) -> WriteEffect {
+        if self.0.ready.load(Ordering::Acquire) {
+            WriteEffect::Published {
+                revision: self.0.revision.load(Ordering::Relaxed),
+                receipt: *self
+                    .0
+                    .receipt
+                    .get()
+                    .expect("the install note has a receipt"),
+            }
+        } else {
+            WriteEffect::NothingPublished
         }
-    }
-
-    pub fn during(&self, phase: PublicationPhase) -> PublicationTarget<'_> {
-        Some((self, phase))
-    }
-
-    pub(crate) fn note(
-        target: PublicationTarget<'_>,
-        receipt: Receipt,
-    ) -> Option<nrese_engine::CommitPublication<'static>> {
-        target.map(|(record, phase)| Box::new(record.prepare(phase, receipt)) as _)
     }
 }
 
-/// The destination for one install, if the caller is answering a writer.
-pub type PublicationTarget<'a> = Option<(&'a Publications, PublicationPhase)>;
+impl RecordPublication {
+    /// Prepare before entering the engine. Its note takes no lock, allocates
+    /// nothing, performs no I/O and never calls the engine.
+    pub(crate) fn note(&self, receipt: Receipt) -> nrese_engine::CommitPublication<'static> {
+        self.0
+            .receipt
+            .set(receipt)
+            .expect("one note per publication");
+        let install = Arc::clone(&self.0);
+        Box::new(move |revision| {
+            install.revision.store(revision, Ordering::Relaxed);
+            install.ready.store(true, Ordering::Release);
+        })
+    }
+
+    pub(crate) fn installed(&self) -> bool {
+        self.0.ready.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn rolled_back(&self) {
+        self.0.ready.store(false, Ordering::Release);
+    }
+}
 
 // An arbitrary snapshot can carry its base's certificate. Its receipt is readable
 // only through `published_receipt`, which takes the engine's installed version.
@@ -229,35 +205,52 @@ impl StoreService {
         tx: &nrese_engine::Transaction<'_>,
         ticket: &MutationTicket,
         resources: &nrese_sparql::Resources,
-        stopped: impl FnOnce(StoreError) -> MutationError,
+        store_error: impl Fn(StoreError) -> MutationError,
         view: &evidence::EvidenceView<'_, '_>,
         restricted: impl FnOnce(
             &evidence::EvidenceView<'_, '_>,
             &nrese_engine::Snapshot,
         ) -> evidence::Draft,
-    ) -> Result<crate::Receipt, MutationError> {
+    ) -> Result<(Receipt, Option<crate::shacl::ShapesCounted>), MutationError> {
         use crate::ReceiptKind;
         use crate::shacl::Introduced;
+        let gate = self.config().shacl_gate;
         if tx.pending() == (0, 0) && tx.inferred_pending() == (0, 0) {
             // The engine will acknowledge this without installing another basis.
-            return Ok(self.make_receipt(ReceiptKind::NotAWrite));
-        }
-        let gate = self.config().shacl_gate;
-        if gate == ShaclGate::Off {
-            return Ok(self.make_receipt(ReceiptKind::Off));
+            return Ok((self.make_receipt(ReceiptKind::NotAWrite), None));
         }
         let shapes_graph = &self.config().shapes_graph;
-        let report = match crate::shacl::introduced(tx, shapes_graph, resources, ticket) {
+        let compile_error = |error, managed| {
+            if gate != ShaclGate::Off
+                && matches!(error, StoreError::ShaclShapes(_))
+                && !view.reads_graph(shapes_graph)
+            {
+                return view.hidden_shacl();
+            }
+            let error = view.shapes_error(shapes_graph, error);
+            if managed {
+                return store_error(error);
+            }
+            match error {
+                StoreError::ShaclShapes(problems) => MutationError::ShaclShapesUnusable(problems),
+                error => MutationError::Gate(error.to_string()),
+            }
+        };
+        let candidate = crate::shacl::managed_shapes(tx, shapes_graph, ticket)
+            .map_err(|error| compile_error(error, true))?;
+        let count = candidate
+            .as_ref()
+            .map(|shapes| crate::shacl::ShapesCounted(Ok((shapes.len(), shapes.is_vacuous()))));
+        if gate == ShaclGate::Off {
+            return Ok((self.make_receipt(ReceiptKind::Off), count));
+        }
+        let report = match crate::shacl::introduced(tx, shapes_graph, resources, ticket, candidate)
+        {
             Ok(report) => report,
-            Err(error @ StoreError::SparqlEvaluation(_)) => return Err(stopped(error)),
+            Err(error @ StoreError::SparqlEvaluation(_)) => return Err(store_error(error)),
             Err(error) => {
                 ticket.claim_error()?;
-                return Err(self.shacl_compile_error(view, error, |error| match error {
-                    StoreError::ShaclShapes(problems) => {
-                        MutationError::ShaclShapesUnusable(problems)
-                    }
-                    error => MutationError::Gate(error.to_string()),
-                }));
+                return Err(compile_error(error, false));
             }
         };
         let (kind, difference) = match report {
@@ -290,7 +283,7 @@ impl StoreService {
                 (ReceiptKind::Marked(cause), difference)
             }
         };
-        let receipt = Receipt(kind);
+        let receipt = (Receipt(kind), count);
         let Some((report, pending)) = difference else {
             return Ok(receipt);
         };
@@ -324,22 +317,6 @@ impl StoreService {
                 crate::shacl::reported(report)
             );
             Ok(receipt)
-        }
-    }
-
-    pub(crate) fn shacl_compile_error(
-        &self,
-        view: &evidence::EvidenceView<'_, '_>,
-        error: StoreError,
-        visible: impl FnOnce(StoreError) -> MutationError,
-    ) -> MutationError {
-        if self.config().shacl_gate != ShaclGate::Off
-            && matches!(error, StoreError::ShaclShapes(_))
-            && !view.reads_graph(&self.config().shapes_graph)
-        {
-            view.hidden_shacl()
-        } else {
-            visible(view.shapes_error(&self.config().shapes_graph, error))
         }
     }
 }

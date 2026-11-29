@@ -33,10 +33,7 @@ pub(crate) use claim::{Evidence, RulesEntailment};
 
 mod receipt;
 pub(crate) use receipt::severity;
-pub use receipt::{
-    PublicationPhase, PublicationTarget, Publications, Receipt, ReceiptKind, ShaclCause,
-    WriteEffect,
-};
+pub use receipt::{Publication, Receipt, ReceiptKind, RecordPublication, ShaclCause, WriteEffect};
 
 /// One run of a prepared query, opened by the store that runs it ([`StoreService::open_run`]),
 /// with the memory envelope everything of the run draws on: its evaluations, retained results
@@ -745,7 +742,7 @@ impl StoreService {
         literal: Literal,
         generation: crate::support::Generation,
         receipt_for: impl FnOnce(Option<TermId>) -> Receipt,
-        publication: PublicationTarget<'_>,
+        publication: Option<&RecordPublication>,
     ) {
         let writer = tx.writer().expect("a transaction holds the writer slot");
         let base = Certificate::record(tx.base()).filter(|c| c.exact);
@@ -774,7 +771,7 @@ impl StoreService {
         tx.install_noted(
             reading,
             Some(self.read_basis(Some(certificate), generation, receipt)),
-            Publications::note(publication, receipt),
+            publication.map(|record| record.note(receipt)),
         );
     }
 
@@ -785,7 +782,7 @@ impl StoreService {
         tx: &nrese_engine::Transaction<'_>,
         generation: crate::support::Generation,
         edit: impl FnOnce(&mut crate::ReasoningState),
-        publication: PublicationTarget<'_>,
+        publication: Option<&RecordPublication>,
     ) {
         let record = Certificate::record(tx.base());
         let reading = tx.reading();
@@ -794,7 +791,7 @@ impl StoreService {
             tx.install_noted(
                 reading,
                 Some(self.read_basis(Self::without_verdict(record), generation, receipt)),
-                Publications::note(publication, receipt),
+                publication.map(|record| record.note(receipt)),
             );
             return;
         };
@@ -1096,7 +1093,7 @@ impl StoreService {
     pub(crate) fn set_ql_rewriting_recording(
         &self,
         mode: crate::QlRewritingMode,
-        publication: PublicationTarget<'_>,
+        publication: Option<&RecordPublication>,
     ) {
         let tx = self.engine.transaction();
         *self.ql_mode.write().unwrap_or_else(|p| p.into_inner()) = mode;
@@ -1373,7 +1370,10 @@ impl StoreService {
         self.clear_inferred_recording(None)
     }
 
-    pub fn clear_inferred_recording(&self, publication: PublicationTarget<'_>) -> StoreResult<u64> {
+    pub(crate) fn clear_inferred_recording(
+        &self,
+        publication: Option<&RecordPublication>,
+    ) -> StoreResult<u64> {
         let mut rematerialisation = self.engine.rematerialisation();
         self.forget_marker(rematerialisation.writer())?;
         #[cfg(test)]
@@ -1384,8 +1384,8 @@ impl StoreService {
                 base.certificate().cloned()
             } else {
                 let receipt = self.rebuild_receipt();
-                if let Some(note) = Publications::note(publication, receipt) {
-                    rematerialisation.note_publication(note);
+                if let Some(record) = publication {
+                    rematerialisation.note_publication(record.note(receipt));
                 }
                 Some(self.read_basis(None, self.supports.generation(), receipt))
             };
@@ -1672,21 +1672,13 @@ impl StoreService {
     /// slot, as every change of the certificate: it waits for a write, a bulk load or a
     /// rematerialisation running meanwhile, and must not be called by a holder of the slot.
     pub fn use_reasoning_rules(&self, rules: Option<nrese_reasoner::RuleProgram>) {
-        self.use_reasoning_rules_recording(rules, None);
-    }
-
-    pub(crate) fn use_reasoning_rules_recording(
-        &self,
-        rules: Option<nrese_reasoner::RuleProgram>,
-        publication: PublicationTarget<'_>,
-    ) {
         let tx = self.engine.transaction();
         // The record made under the new rules is installed before the slot goes back; a
         // reader judges each version by its own record.
         let generation = self.supports.generation().with_rules(rules);
         #[cfg(test)]
         hooks::run(&hooks::AFTER_RULES_REGISTERED);
-        self.recertify(&tx, generation.clone(), |_| {}, publication);
+        self.recertify(&tx, generation.clone(), |_| {}, None);
         self.supports.set_generation(generation);
     }
 
@@ -1694,16 +1686,6 @@ impl StoreService {
     /// pipeline running the reasoner's `owl2-dl` mode registers it, and whether user rules
     /// run with it.
     pub fn use_dl(&self, active: bool, user_rules: bool) {
-        self.use_dl_recording(active, user_rules, None);
-    }
-
-    /// Sets the mode while noting its recertification for the writer's operation.
-    pub fn use_dl_recording(
-        &self,
-        active: bool,
-        user_rules: bool,
-        publication: PublicationTarget<'_>,
-    ) {
         // The writer slot covers the mode change and installation of its record.
         let tx = self.engine.transaction();
         self.dl.set_active(active, user_rules);
@@ -1722,7 +1704,7 @@ impl StoreService {
                         .flatten();
                 }
             },
-            publication,
+            None,
         );
     }
 
@@ -3135,6 +3117,7 @@ impl StoreService {
         request: &BulkLoadRequest,
         progress: &crate::LoadProgress,
     ) -> StoreResult<BulkLoadReport> {
+        let run = progress.begin();
         self.check_bulk_load()?;
         #[cfg(feature = "fault-points")]
         self.load_panic_point(LoadPanic::BeforeRead);
@@ -3145,7 +3128,7 @@ impl StoreService {
         let loaded = bulk_load(
             &self.engine,
             request,
-            progress,
+            &run,
             invalid,
             &self.quarantine,
             receipt,
@@ -3534,14 +3517,23 @@ impl StoreService {
         program: impl Into<nrese_reasoner::RuleProgram>,
         stop: nrese_reasoner::eval::Stop<'_>,
     ) -> StoreResult<crate::reasoning::MaterialisationReport> {
-        self.rematerialise_recording(program, stop, None)
+        self.rematerialise_noted(program, stop, None)
     }
 
     pub fn rematerialise_recording(
         &self,
         program: impl Into<nrese_reasoner::RuleProgram>,
         stop: nrese_reasoner::eval::Stop<'_>,
-        publication: PublicationTarget<'_>,
+        publication: RecordPublication,
+    ) -> StoreResult<crate::MaterialisationReport> {
+        self.rematerialise_noted(program, stop, Some(&publication))
+    }
+
+    pub(crate) fn rematerialise_noted(
+        &self,
+        program: impl Into<nrese_reasoner::RuleProgram>,
+        stop: nrese_reasoner::eval::Stop<'_>,
+        publication: Option<&RecordPublication>,
     ) -> StoreResult<crate::reasoning::MaterialisationReport> {
         let rules = &program.into();
         let started = std::time::Instant::now();
@@ -3641,8 +3633,8 @@ impl StoreService {
         let certificate = self.certificate(state.clone(), facts, &generation);
         let receipt = self.rebuild_receipt();
         let record = self.read_basis(Some(certificate), generation, receipt);
-        if let Some(note) = Publications::note(publication, receipt) {
-            rematerialisation.note_publication(note);
+        if let Some(record) = publication {
+            rematerialisation.note_publication(record.note(receipt));
         }
         let finished = rematerialisation.finish_held(closure.inferred, reading, Some(record))?;
         let summary = finished.summary();
@@ -4527,21 +4519,15 @@ mod marker_tests {
         let before = store.current_revision();
         let tx = store.engine().transaction();
         assert!(tx.base().equality_classes().is_none());
-        let publications = crate::Publications::default();
         store.recertify(
             &tx,
             store.supports.generation(),
             |state| state.compact_equality = true,
-            publications.during(crate::PublicationPhase::Commit),
+            None,
         );
         drop(tx);
         assert_eq!(store.current_revision(), before);
         assert!(store.engine().snapshot().equality_classes().is_some());
-        assert!(matches!(
-            publications.effect(crate::PublicationPhase::Commit),
-            crate::WriteEffect::Published { revision, receipt } if revision == before
-                && receipt.kind() == crate::ReceiptKind::Marked(crate::ShaclCause::Rebuild)
-        ));
         crate::shacl::gate_state_tests::assert_receipt(&store, "Marked(Rebuild)");
     }
 
