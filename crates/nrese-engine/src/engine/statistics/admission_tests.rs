@@ -223,6 +223,42 @@ fn an_unpublished_snapshot_builds_no_sets() {
     assert_eq!(statistics.scans(), 1);
 }
 
+/// An unpublished snapshot gets the kept sets without counting its default graph.
+///
+/// - Spec: the sets kept are an unpublished snapshot's answer, drifted or not, so its size is
+///   never measured: a pending snapshot's count reads its delta (each tombstone word of a large
+///   one), before the planner's next check.
+/// - Input: sets kept at 600 quads (300 subjects); every unpublished snapshot of
+///   [`unpublished`] asks for them.
+/// - Expected: each gets the kept sets themselves, with no search, scan step or tombstone word
+///   read.
+#[test]
+fn an_unpublished_snapshot_counts_nothing_for_the_sets() {
+    use crate::witness::{self, Site};
+    let engine = Engine::new(config()).unwrap();
+    add(&engine, 0..300);
+    let kept = engine
+        .snapshot()
+        .characteristic_sets_in(MODEL)
+        .expect("built");
+    let sites = [
+        Site::SearchWork,
+        Site::RunProbes,
+        Site::ScanSteps,
+        Site::TombstoneWords,
+    ];
+    for (name, snapshot) in unpublished(&engine) {
+        let before = sites.map(witness::get);
+        let sets = snapshot.characteristic_sets_in(MODEL);
+        let after = sites.map(witness::get);
+        assert!(sets.is_some_and(|sets| Arc::ptr_eq(&sets, &kept)), "{name}");
+        assert_eq!(
+            after, before,
+            "{name}: searches, probes, scan steps, tombstone words read for the sets"
+        );
+    }
+}
+
 /// T3: an unpublished snapshot reads drifted kept sets and starts no rebuild.
 ///
 /// - Spec: without a token, kept sets are read "whether they fit the size or

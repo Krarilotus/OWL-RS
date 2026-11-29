@@ -391,10 +391,14 @@ impl Statistics {
         snapshot: &Snapshot,
         model: ReadModel,
     ) -> Option<Arc<CharacteristicSets>> {
-        let size = Self::set_size(snapshot, model)?;
+        if Self::reads_expanded(snapshot, model) {
+            return None;
+        }
         let Some(state) = snapshot.shared_state() else {
             return self.sets.lock().get(&model).and_then(Sets::sets);
         };
+        // Measured for a published snapshot alone: a pending one's count reads its delta.
+        let size = Self::set_size(snapshot, model);
         if let Kept::Sets(sets) = self.kept_sets(&state, model, size) {
             return sets;
         }
@@ -407,16 +411,20 @@ impl Statistics {
         }
     }
 
+    /// Whether `model`'s default graph is read expanded ([`Snapshot::reads_expanded`]): its
+    /// range scan reads no slice, so it builds no sets. Asked first, before the cache, a
+    /// build or the file is touched: the sets kept and saved are only ever an eligible
+    /// build's.
+    fn reads_expanded(snapshot: &Snapshot, model: ReadModel) -> bool {
+        snapshot.reads_expanded(model, &QuadPattern::in_graph(TermId::DEFAULT_GRAPH))
+    }
+
     /// The size `model`'s sets are built over, the default graph's statements as stored:
     /// their held count, no copy made, the one measure of a lookup, a preparation and a
-    /// rebuild alike. `None` where the default graph is read expanded: its range scan reads
-    /// no slice ([`Snapshot::reads_expanded`]), so it builds no sets and is not counted.
-    /// Decided first, before the cache, a build or the file is touched: the sets kept and
-    /// saved are only ever an eligible build's.
-    fn set_size(snapshot: &Snapshot, model: ReadModel) -> Option<u64> {
+    /// rebuild alike, of an eligible snapshot ([`Self::reads_expanded`]).
+    fn set_size(snapshot: &Snapshot, model: ReadModel) -> u64 {
         let pattern = QuadPattern::in_graph(TermId::DEFAULT_GRAPH);
-        (!snapshot.reads_expanded(model, &pattern))
-            .then(|| snapshot.count_in(model, &pattern).at_least())
+        snapshot.count_in(model, &pattern).at_least()
     }
 
     /// The build of `model`'s sets for a caller that must build whatever is kept: a build
@@ -491,7 +499,7 @@ impl Statistics {
     /// thread owns a clone of the token's snapshot and takes its own token from it for
     /// every later stage: the sets are that snapshot's, whatever
     /// is published meanwhile, built at `size`, the size its lookup measured on that
-    /// snapshot, so found not read expanded ([`Self::set_size`]). `reset` goes
+    /// snapshot, so found not read expanded ([`Self::reads_expanded`]). `reset` goes
     /// with the thread: it asks for the rebuild again at the next drifted use where the
     /// thread unwinds, or never starts. Called with no lock held.
     fn rebuild(
@@ -542,11 +550,12 @@ impl Statistics {
     /// Builds the characteristic sets of `model` now, whatever the size, keeps and saves
     /// them: for a store that has just been loaded, so that no query after a start waits
     /// for them or competes with their build. A view read expanded prepares none and
-    /// touches nothing ([`Self::set_size`]).
+    /// touches nothing ([`Self::reads_expanded`]).
     pub(crate) fn prepare_sets(self: &Arc<Self>, state: &SharedState<'_>, model: ReadModel) {
-        let Some(size) = Self::set_size(state.snapshot(), model) else {
+        if Self::reads_expanded(state.snapshot(), model) {
             return;
-        };
+        }
+        let size = Self::set_size(state.snapshot(), model);
         let builder = self.claim_anyway(model);
         self.build_sets(&builder, state, model, size, true);
     }

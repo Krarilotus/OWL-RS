@@ -544,14 +544,9 @@ impl Snapshot {
         &self,
         fallback: &Arc<nrese_exec::Budget>,
     ) -> Result<Snapshot, nrese_exec::BudgetExceeded> {
-        let canonical_data = canonical_data(&self.version, self.equality, &self.views, fallback)?;
-        // The classes' alias view finished here, not at a counted read's first bound.
-        if let Some(same_as) = self.equality {
-            self.version.equality.canonical(&self.version, same_as);
-        }
         Ok(Snapshot {
             canonical: true,
-            canonical_data,
+            canonical_data: canonical_data(&self.version, self.equality, &self.views, fallback)?,
             ..self.clone()
         })
     }
@@ -980,7 +975,8 @@ impl Snapshot {
 
     /// [`Self::expanding`], a build of the classes counted on `meter`: `Err` where it stopped
     /// (REAS-3, sweep SW012). A canonical snapshot's alias view is made as `expanding` makes
-    /// it: no counted reader reads canonically.
+    /// it, unmetered: a counted bound of a canonical read never comes here
+    /// (`canonical_bound`), and a counted count of one reads through that view.
     fn expanding_with<M: super::equality::Metering>(
         &self,
         model: ReadModel,
@@ -1269,6 +1265,9 @@ impl Snapshot {
         if meter.stopped() {
             return None;
         }
+        if self.canonical && model != ReadModel::Asserted && self.equality.is_some() {
+            return self.canonical_bound(model, meter);
+        }
         let read = self.read_pattern(model, pattern);
         let read = &*read;
         let Some(classes) = self.expanding_with(model, read, meter).ok()? else {
@@ -1347,6 +1346,26 @@ impl Snapshot {
             let plan = AccessPlan::for_pattern(read);
             let named = data.asserted.range_len_with(&plan, &mut account).ok()?;
             bound = bound.saturating_add(named);
+        }
+        Some(bound)
+    }
+
+    /// [`Self::upper_bound_with`] for a canonical read in a model with inferred statements:
+    /// every stored statement its view holds, whatever the pattern. The pattern isn't read
+    /// through the alias view: normalising its constants needs that view, a copy of every
+    /// alias made on a cache miss (a derived snapshot's cell starts cold). Nothing expands in
+    /// a canonical read, so each stored statement is read at most once and their range bounds
+    /// any pattern's count. The range of the pattern's own constants would not: an alias's
+    /// statements are its representative's, under another id. Looser, still a bound (zero
+    /// only where nothing is stored); no in-tree caller bounds a canonical read.
+    fn canonical_bound<M: Metering>(&self, model: ReadModel, meter: M) -> Option<u64> {
+        let data = self.data(model);
+        let plan = AccessPlan::for_pattern(&QuadPattern::all());
+        let mut account = OnMeter::new(meter);
+        let mut bound: u64 = 0;
+        for stack in Stack::ALL {
+            let len = data.stack(stack).range_len_with(&plan, &mut account).ok()?;
+            bound = bound.saturating_add(len);
         }
         Some(bound)
     }
