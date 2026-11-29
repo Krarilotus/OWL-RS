@@ -47,6 +47,8 @@ fn node(
     charge: &mut Charge<'_>,
 ) -> StoreResult<Arc<Node>> {
     let kept = charge(size_of::<Node>() + 2 * size_of::<usize>())?;
+    #[cfg(test)]
+    NEW_NODES.with(|count| count.set(count.get() + 1));
     Ok(Arc::new(Node {
         entry,
         count,
@@ -306,4 +308,5 @@ impl<'a> Iterator for TreeIter<'a> {
 #[cfg(test)]
 thread_local! {
     pub(super) static NEW_ENTRIES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(super) static NEW_NODES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }

@@ -1,8 +1,8 @@
 use super::*;
-use crate::StoreConfig;
-use crate::ql_consistency::atom_counts::NEW_ENTRIES;
+use crate::ql_consistency::atom_counts::{NEW_ENTRIES, NEW_NODES};
 use crate::ql_consistency::kernel::DATA_KEY_ATOMS;
 use crate::ql_consistency::{Binding, Verdict, decide_with_config, tests::raw_quads};
+use crate::{StoreConfig, StoreError};
 use nrese_rdf::NamedNode;
 use nrese_xsd::owl::{Datatype, Value};
 use std::fmt::Write as _;
@@ -302,16 +302,17 @@ fn a_value_edit_shares_the_hub_and_checks_only_its_value_group() {
         assert!(tx.insert(quad.as_ref()));
         NEW_ENTRIES.with(|count| count.set(0));
         let stopped = || NEW_ENTRIES.with(std::cell::Cell::get) > 0;
-        assert!(
-            base.maintain(&tx, tx.asserted_identity_after(), &stopped)
-                .is_err()
-        );
+        assert!(matches!(
+            base.maintain(&tx, tx.asserted_identity_after(), &stopped),
+            Err(StoreError::MaterialisationCancelled)
+        ));
         assert_eq!(group_size(&base), 1);
     }
     {
         let mut tx = engine.transaction();
         assert!(tx.insert(quad.as_ref()));
         NEW_ENTRIES.with(|count| count.set(0));
+        NEW_NODES.with(|count| count.set(0));
         DATA_KEY_ATOMS.with(|count| count.set(0));
         let candidate = base
             .maintain(&tx, tx.asserted_identity_after(), &|| false)
@@ -320,6 +321,8 @@ fn a_value_edit_shares_the_hub_and_checks_only_its_value_group() {
         assert_eq!(candidate.verdict(), Verdict::Inconsistent);
         assert_eq!(group_size(&candidate), 2);
         assert_eq!(NEW_ENTRIES.with(std::cell::Cell::get), 1);
+        let nodes = NEW_NODES.with(std::cell::Cell::get);
+        assert!((1..=40).contains(&nodes), "allocated {nodes} tree nodes");
         assert_eq!(DATA_KEY_ATOMS.with(std::cell::Cell::get), 2);
         let at = tx.pending_snapshot();
         let fresh = decide_with_config(&at, binding(), &config, None).unwrap();
@@ -332,6 +335,79 @@ fn a_value_edit_shares_the_hub_and_checks_only_its_value_group() {
     }
     assert_eq!(base.verdict(), Verdict::Consistent);
     assert_eq!(group_size(&base), 1);
+}
+
+#[test]
+fn a_stable_hub_keeps_self_loop_support_until_the_loop_is_deleted() {
+    let engine = nrese_engine::Engine::new(nrese_engine::EngineConfig::default()).unwrap();
+    let config = StoreConfig {
+        ql_hub_degree: 4,
+        ..StoreConfig::in_memory()
+    };
+    let mut tx = engine.transaction();
+    for quad in raw_quads(
+        ":r a owl:ObjectProperty, owl:IrreflexiveProperty .
+         :a :r :b, :c .
+         :d :r :a .
+         :e :r :a .
+         :f :r :a .",
+    ) {
+        assert!(tx.insert(quad.as_ref()));
+    }
+    tx.commit().unwrap();
+    let budget = Budget::unlimited();
+    let unresolved = BTreeSet::new();
+    let binding = || Binding {
+        budget: &budget,
+        unresolved: &unresolved,
+        custom_rules: false,
+    };
+    let key = singleton("http://example.com/a");
+    let mut base = decide_with_config(&engine.snapshot(), binding(), &config, None).unwrap();
+    assert_eq!(base.verdict(), Verdict::Consistent);
+    let closure = base
+        .state
+        .as_ref()
+        .unwrap()
+        .sources
+        .get(&key)
+        .unwrap()
+        .closure
+        .clone();
+    let self_loop = raw_quads(":a :r :a .").remove(0);
+    let other_edge = raw_quads(":a :r :g .").remove(0);
+
+    for (quad, insert, expected, edge_supports) in [
+        (&self_loop, true, Verdict::Inconsistent, 1),
+        (&other_edge, true, Verdict::Inconsistent, 1),
+        (&self_loop, false, Verdict::Consistent, 0),
+    ] {
+        let mut tx = engine.transaction();
+        assert!(if insert {
+            tx.insert(quad.as_ref())
+        } else {
+            tx.remove(quad.as_ref())
+        });
+        let next = base
+            .maintain(&tx, tx.asserted_identity_after(), &|| false)
+            .unwrap()
+            .unwrap();
+        assert_eq!(next.verdict(), expected);
+        let fresh = decide_with_config(&tx.pending_snapshot(), binding(), &config, None).unwrap();
+        next.assert_fresh(&fresh);
+        let record = next.state.as_ref().unwrap().sources.get(&key).unwrap();
+        assert_eq!(record.closure, closure);
+        assert_eq!(
+            next.supports
+                .values()
+                .flatten()
+                .filter(|support| matches!(support, Support::Edge))
+                .count(),
+            edge_supports
+        );
+        tx.commit().unwrap();
+        base = next;
+    }
 }
 
 #[test]

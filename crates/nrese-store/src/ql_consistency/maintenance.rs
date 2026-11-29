@@ -937,8 +937,8 @@ impl State {
             keys.retain(|key, supports| {
                 match key.individuals.as_slice() {
                     [source] if !proof && unchanged_types.contains(source) => {
-                        // Unary and binary source denials with a closed type
-                        // keep the same supports. Only raw data reads can differ.
+                        // A stable closure keeps its class supports. Self-loop
+                        // keys and raw data supports depend on their own facts.
                         supports.retain(|support| match support {
                             Support::RangeValue(_, value) | Support::EqualValue(_, _, value) => {
                                 !changed_values
