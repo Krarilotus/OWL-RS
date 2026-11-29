@@ -30,6 +30,8 @@ mod lock;
 #[cfg(test)]
 mod note_tests;
 pub mod place;
+#[cfg(test)]
+mod preparation_tests;
 pub(crate) mod tail;
 #[cfg(test)]
 mod tests;
