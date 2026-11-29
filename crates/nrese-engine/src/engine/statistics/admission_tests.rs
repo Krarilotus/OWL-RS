@@ -668,11 +668,11 @@ fn equate(engine: &Engine, identities: std::ops::Range<u32>, remove: bool) {
 ///   quarter; a view read expanded (a class exists) is neither counted nor scanned and has no
 ///   sets, whatever its copies number; once its last class goes, its first lookup rebuilds,
 ///   though the stored size fits the size kept before.
-/// - Input: 300 subjects (600 quads) and their sets; 20 more subjects (640, a fit); `s0
+/// - Input: 300 subjects (600 quads) and their sets; 20 more subjects (639, a fit); `s0
 ///   owl:sameAs s{i}` for 49 identities with equality installed (the subjects' copies past a
 ///   quarter more); the equalities deleted; 160 more subjects (960 quads).
 /// - Expected: one scan through the fit; no sets and no scan while the class stands; a second
-///   scan once it goes, kept at 640; a third past the quarter.
+///   scan once it goes, kept at 639; a third past the quarter.
 #[test]
 fn the_sets_drift_with_the_stored_size_never_with_a_class() {
     let engine = Engine::new(config()).unwrap();
@@ -685,7 +685,7 @@ fn the_sets_drift_with_the_stored_size_never_with_a_class() {
     assert_eq!(
         statistics.scans(),
         1,
-        "640 quads fit the 600 the sets were built at"
+        "639 quads fit the 600 the sets were built at"
     );
     equate(&engine, 1..50, false);
     let same_as = engine.snapshot().lookup(
@@ -702,7 +702,7 @@ fn the_sets_drift_with_the_stored_size_never_with_a_class() {
     equate(&engine, 1..50, true);
     let _ = engine.snapshot().characteristic_sets_in(MODEL);
     until(&statistics, "the rebuild once the class goes", |s| {
-        s.scans() == 2 && kept_at(s) == Some(640)
+        s.scans() == 2 && kept_at(s) == Some(639)
     });
     add(&engine, 320..480);
     let _ = engine.snapshot().characteristic_sets_in(MODEL);

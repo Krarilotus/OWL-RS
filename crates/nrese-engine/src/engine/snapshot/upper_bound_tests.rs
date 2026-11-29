@@ -112,6 +112,9 @@ fn id(snapshot: &Snapshot, term: impl Into<Term>) -> TermId {
     snapshot.lookup(term.as_ref()).expect("interned")
 }
 
+/// A case's name and its `b p z` statements, each in a named graph or (`None`) the default.
+type Case<'a> = (&'a str, &'a [(&'a NamedNode, Option<&'a NamedNode>)]);
+
 /// The reads the attack on an exact count found its holes in, bounded as every read is:
 /// a class `a, b` represented by `a` (interned first), `a p z` asserted in the default graph,
 /// and (A1) nothing else, read inferred only; (A2) `b p z` in a named graph, read with `b`
@@ -122,7 +125,7 @@ fn id(snapshot: &Snapshot, term: impl Into<Term>) -> TermId {
 #[test]
 fn the_bound_covers_every_read_of_the_hidden_copies() {
     let [a, b, p, z, q, g1, g2] = ["a", "b", "p", "z", "q", "g1", "g2"].map(node);
-    let cases: [(&str, &[(&NamedNode, Option<&NamedNode>)]); 4] = [
+    let cases: [Case<'_>; 4] = [
         ("A1, inferred only", &[]),
         ("A2 and the hidden copy, b p z named", &[(&b, Some(&g1))]),
         (
