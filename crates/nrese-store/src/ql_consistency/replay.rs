@@ -110,6 +110,26 @@ impl State {
         Ok(())
     }
 
+    pub(super) fn data_seeds_survive(
+        &self,
+        source: &Source,
+        mut removed: BTreeSet<Concept>,
+    ) -> bool {
+        // A remaining direct witness suffices to keep the closure. Limit the
+        // search to the ordinary-source bound before taking the rebuild path.
+        for atom in source.atoms.keys().take(self.schema.hub_degree) {
+            if let Atom::Data(property, value) = atom {
+                for seed in self.schema.compiled.data_seeds(property, value) {
+                    removed.remove(&seed);
+                }
+                if removed.is_empty() {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
     fn fixed_degree(&self, key: &str) -> usize {
         self.schema
             .fixed

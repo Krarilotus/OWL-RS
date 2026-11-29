@@ -818,6 +818,7 @@ impl State {
         let mut pairs = BTreeMap::new();
         let mut changed_data = BTreeSet::new();
         let mut changed_atoms = BTreeSet::new();
+        let mut removed_data_seeds = BTreeMap::<String, BTreeSet<Concept>>::new();
         let mut model_changes = Vec::new();
         let mut added = false;
         for (insert, quad) in tx
@@ -872,14 +873,19 @@ impl State {
                         };
                         changed
                     };
-                    if changed
-                        && match &clause {
-                            Clause::DataAssertion(property, _, value) => {
-                                !self.schema.compiled.data_seeds(property, value).is_empty()
+                    if !changed {
+                        continue;
+                    }
+                    if let Clause::DataAssertion(property, _, value) = &clause {
+                        let seeds = self.schema.compiled.data_seeds(property, value);
+                        if insert {
+                            if seeds.iter().any(|seed| !entry.closure.contains(seed)) {
+                                changed_atoms.insert(key);
                             }
-                            _ => true,
+                        } else if !seeds.is_empty() {
+                            removed_data_seeds.entry(key).or_default().extend(seeds);
                         }
-                    {
+                    } else {
                         changed_atoms.insert(key);
                     }
                 }
@@ -900,7 +906,11 @@ impl State {
                     continue;
                 }
                 *source = self.read_source(&at, key, stop)?;
-            } else if changed_atoms.contains(key) {
+            } else if changed_atoms.contains(key)
+                || removed_data_seeds
+                    .remove(key)
+                    .is_some_and(|seeds| !self.data_seeds_survive(source, seeds))
+            {
                 self.close(source, key, stop)?;
             }
             if data_changed

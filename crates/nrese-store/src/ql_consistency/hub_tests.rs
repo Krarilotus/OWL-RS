@@ -170,3 +170,69 @@ fn deleting_a_fact_without_denials_skips_reading_an_ordinary_source() {
     next.assert_fresh(&fresh);
     assert_eq!(SOURCE_READS.with(std::cell::Cell::get), 0);
 }
+
+#[test]
+fn a_hub_loses_a_data_class_seed_only_with_its_last_value() {
+    let engine = nrese_engine::Engine::new(nrese_engine::EngineConfig::default()).unwrap();
+    let config = StoreConfig {
+        ql_hub_degree: 4,
+        ..StoreConfig::in_memory()
+    };
+    let mut tx = engine.transaction();
+    for quad in raw_quads(
+        r#"
+        :p a owl:DatatypeProperty .
+        :A a owl:Class .
+        [ owl:onProperty :p ; owl:someValuesFrom xsd:integer ] rdfs:subClassOf :A .
+        :a :p 1, 2, "a", "b", "c", "d" .
+    "#,
+    ) {
+        tx.insert(quad.as_ref());
+    }
+    tx.commit().unwrap();
+    let budget = Budget::unlimited();
+    let unresolved = BTreeSet::new();
+    let binding = || Binding {
+        budget: &budget,
+        unresolved: &unresolved,
+        custom_rules: false,
+    };
+    let mut base = decide_with_config(&engine.snapshot(), binding(), &config, None).unwrap();
+    let key = singleton("http://example.com/a");
+    let class = Concept::Named("http://example.com/A".to_owned());
+    let holds = |assessment: &QlAssessment| {
+        assessment
+            .state
+            .as_ref()
+            .unwrap()
+            .sources
+            .get(&key)
+            .unwrap()
+            .closure
+            .contains(&class)
+    };
+    assert!(holds(&base));
+    for (literal, insert, expected) in [(1, false, true), (2, false, false), (3, true, true)] {
+        let quad = raw_quads(&format!(":a :p {literal} .")).remove(0);
+        let mut tx = engine.transaction();
+        assert!(if insert {
+            tx.insert(quad.as_ref())
+        } else {
+            tx.remove(quad.as_ref())
+        });
+        let next = base
+            .maintain(&tx, tx.asserted_identity_after(), &|| false)
+            .unwrap()
+            .unwrap();
+        let at = tx.pending_snapshot();
+        let fresh = decide_with_config(&at, binding(), &config, None).unwrap();
+        next.assert_fresh(&fresh);
+        next.state
+            .as_ref()
+            .unwrap()
+            .assert_hub_records(fresh.state.as_ref().unwrap(), &at);
+        assert_eq!(holds(&next), expected);
+        tx.commit().unwrap();
+        base = next;
+    }
+}
