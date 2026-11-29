@@ -4215,6 +4215,8 @@ pub(crate) mod hooks {
         /// An `owl2-dl` entailment check has checked the premise and is about to test the
         /// conclusion.
         pub(crate) static AFTER_DL_PREMISE: Hook = const { RefCell::new(None) };
+        /// A cancellable check has ended, its watcher told to stop, and is about to join it.
+        pub(crate) static BEFORE_WATCHER_JOIN: Hook = const { RefCell::new(None) };
         /// Invalidation is about to remove the marker. The old record is still published.
         pub(crate) static INSIDE_INVALIDATION: Hook = const { RefCell::new(None) };
         /// What a read reads is fixed and its status is still to come: an `owl2-dl` query has

@@ -28,7 +28,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use nrese_engine::{QuadPattern, ReadModel, Snapshot, TermId};
-use nrese_owl::{Axiom, ClassExpr, ExprId, Literal, ObjProp, Ontology};
+use nrese_owl::{Axiom, ClassExpr, ExprId, Literal, ObjProp, Ontology, Poll};
 use nrese_rdf::{NamedNodeRef, Term};
 use nrese_sparql::CancellationToken;
 use nrese_sparql::completeness::{Bounds, Completeness};
@@ -778,20 +778,31 @@ fn annotation_reason(snapshot: &Snapshot, property: u64) -> String {
 /// uses: `nrese_owl::Diagnostic::reads_otherwise`), its terms as `name` writes them: what
 /// the premise of the rules' closure tells, `None` where it holds.
 pub(crate) fn left_out(ontology: &Ontology, name: &dyn Fn(u64) -> String) -> Option<String> {
-    if let Some(why) = consistency::left_out_by(ontology, nrese_owl::Diagnostic::leaves_out, name) {
-        return Some(format!(
+    left_out_within(ontology, name, &mut Poll::unstopped()).expect("never stops")
+}
+
+/// [`left_out`], each diagnostic read a unit of `poll`'s.
+pub(crate) fn left_out_within(
+    ontology: &Ontology,
+    name: &dyn Fn(u64) -> String,
+    poll: &mut nrese_owl::Poll<'_>,
+) -> Result<Option<String>, nrese_exec::Stop> {
+    let leaves_out = nrese_owl::Diagnostic::leaves_out;
+    if let Some(why) = consistency::left_out_by(ontology, leaves_out, name, poll)? {
+        return Ok(Some(format!(
             "{why}, whose statements the OWL 2 RL rules may still read: {ONLY}, or remove them"
-        ));
+        )));
     }
-    let otherwise: Vec<_> = (ontology.diagnostics.iter())
-        .filter(|d| d.reads_otherwise())
-        .collect();
-    let first = otherwise.first()?.describe(name);
-    Some(format!(
-        "{} part(s) of the data aren't OWL 2 DL, and the OWL 2 RL rules read them otherwise; \
-         first: {first}: {ONLY}, or remove them, or declare each name as one kind",
-        otherwise.len()
-    ))
+    let Some((first, n)) =
+        consistency::first_of(ontology, nrese_owl::Diagnostic::reads_otherwise, poll)?
+    else {
+        return Ok(None);
+    };
+    Ok(Some(format!(
+        "{n} part(s) of the data aren't OWL 2 DL, and the OWL 2 RL rules read them otherwise; \
+         first: {}: {ONLY}, or remove them, or declare each name as one kind",
+        first.describe(name)
+    )))
 }
 
 /// [`reads_differently`] of `snapshot`'s whole `ontology`.

@@ -44,7 +44,7 @@ pub(crate) struct Gate {
 }
 
 /// Runs `check` with a [`Cancel`] that fires when `cancelled` does (a cancelled commit).
-pub(super) fn cancellable<T>(
+pub(crate) fn cancellable<T>(
     cancelled: &(dyn Fn() -> bool + Sync),
     check: impl FnOnce(Cancel) -> T,
 ) -> T {
@@ -78,6 +78,8 @@ pub(super) fn cancellable<T>(
         let finished = Done(&done);
         let checked = check(cancel);
         drop(finished);
+        #[cfg(test)]
+        crate::service::hooks::run(&crate::service::hooks::BEFORE_WATCHER_JOIN);
         let _ = watcher.join();
         checked
     })

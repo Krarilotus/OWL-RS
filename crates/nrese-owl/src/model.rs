@@ -68,6 +68,31 @@ pub enum ClassExpr {
     DataExact(u32, Term, RangeId),
 }
 
+impl ClassExpr {
+    /// The units of work visiting it takes: one, and one per element it holds (an
+    /// operand, a member of an enumeration), each cloned, hashed or sorted with it. The
+    /// task's stop is polled by these units (`crate::poll::Poll`).
+    pub fn units(&self) -> usize {
+        1 + match self {
+            Self::And(xs) | Self::Or(xs) => xs.len(),
+            Self::OneOf(xs) => xs.len(),
+            _ => 0,
+        }
+    }
+}
+
+impl DataRange {
+    /// [`ClassExpr::units`] of a data range.
+    pub fn units(&self) -> usize {
+        1 + match self {
+            Self::And(rs) | Self::Or(rs) => rs.len(),
+            Self::OneOf(vs) => vs.len(),
+            Self::Restriction(_, facets) => facets.len(),
+            _ => 0,
+        }
+    }
+}
+
 /// A data range; operands are interned.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum DataRange {
@@ -111,6 +136,14 @@ impl DataTerms {
         for (t, i) in &other.iris {
             self.iris.entry(*t).or_insert_with(|| i.clone());
         }
+    }
+
+    /// A copy, each term a unit of `poll`'s.
+    pub fn cloned_within(&self, poll: &mut crate::Poll<'_>) -> Result<Self, nrese_exec::Stop> {
+        Ok(Self {
+            literals: poll.collect(self.literals.iter().map(|(t, l)| (*t, l.clone())))?,
+            iris: poll.collect(self.iris.iter().map(|(t, i)| (*t, i.clone())))?,
+        })
     }
 }
 
@@ -209,13 +242,15 @@ impl<T> Default for Interner<T> {
 impl<T: Clone + Eq + Hash> Interner<T> {
     /// The id of `value`, added if new.
     pub fn intern(&mut self, value: T) -> u32 {
-        if let Some(&id) = self.ids.get(&value) {
-            return id;
+        use std::collections::hash_map::Entry;
+        match self.ids.entry(value) {
+            Entry::Occupied(at) => *at.get(),
+            Entry::Vacant(at) => {
+                let id = self.values.len() as u32;
+                self.values.push(at.key().clone());
+                *at.insert(id)
+            }
         }
-        let id = self.values.len() as u32;
-        self.values.push(value.clone());
-        self.ids.insert(value, id);
-        id
     }
 
     pub fn get(&self, id: u32) -> &T {
@@ -233,6 +268,14 @@ impl<T: Clone + Eq + Hash> Interner<T> {
 
     pub fn is_empty(&self) -> bool {
         self.values.is_empty()
+    }
+
+    /// A copy, each value a unit of `poll`'s, twice (its slot and its id).
+    pub fn cloned_within(&self, poll: &mut crate::Poll<'_>) -> Result<Self, nrese_exec::Stop> {
+        Ok(Self {
+            values: poll.cloned(&self.values)?,
+            ids: poll.collect(self.ids.iter().map(|(v, &id)| (v.clone(), id)))?,
+        })
     }
 }
 

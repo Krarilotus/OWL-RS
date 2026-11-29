@@ -9,7 +9,8 @@ fn batches(n: usize) -> Islands {
     Islands {
         sizes: vec![1; n],
         split_edges: 0,
-        batches: vec![Ontology::default(); n],
+        batches: Held::charged(Scratch::default(), 0, || vec![Ontology::default(); n])
+            .expect("nothing to refuse"),
     }
 }
 
@@ -135,7 +136,7 @@ fn a_budgeted_split_gives_the_target_its_incoming_stub() {
         max_nodes: Some(64),
         ..Config::default()
     };
-    let Split::Islands(split) = split_into(&o, batch_for(&config), None) else {
+    let Split::Islands(split) = split_into(&o, batch_for(&config), None, &config) else {
         panic!("decided whole");
     };
     assert_eq!(split.batches.len(), 2);

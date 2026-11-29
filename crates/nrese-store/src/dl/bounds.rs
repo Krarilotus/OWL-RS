@@ -275,9 +275,29 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 /// (`nrese_owl::profile::premise`, the one place that tells it; `query::reads_differently`
 /// says what a break costs). Its callers also leave the route where the closure leaves out
 /// a list axiom (`StoreService::lists_left_out`), the store's own: the rules lack that
-/// axiom's conclusions.
-fn routed_to_rules(ontology: &Ontology) -> bool {
-    nrese_owl::profile::of_ontology(ontology).rl && nrese_owl::profile::premise(ontology).exact()
+/// axiom's conclusions. The profile's walk polled by `poll`: a stop is its own answer.
+fn routed_to_rules_within(
+    ontology: &Ontology,
+    poll: &mut nrese_owl::Poll<'_>,
+) -> Result<bool, nrese_exec::Stop> {
+    Ok(nrese_owl::profile::of_ontology_within(ontology, poll)?.rl
+        && nrese_owl::profile::premise_within(ontology, poll)?.exact())
+}
+
+/// The preparation a stop ended before U1 was built: U1 gave up, refused where the
+/// process's memory stopped it.
+fn stopped_before_upper(base: u64, memory_hit: &std::sync::atomic::AtomicBool) -> Preparation {
+    Preparation {
+        base,
+        prepared: Prepared::Rebuilt(Box::new(Err(GaveUp::new(
+            "the upper bound's preparation was stopped",
+        )
+        .by_memory(memory_hit)))),
+        decided_by: "upper-bound",
+        proves_consistency: false,
+        anonymous: None,
+        ontology: None,
+    }
 }
 
 /// What the RL route was decided on: the TBox signature as the reader typed it, the
@@ -293,21 +313,26 @@ pub(crate) struct Kinds {
 }
 
 impl Kinds {
-    fn of(ontology: &Ontology, lookup: &dyn Fn(&str) -> Option<TermId>) -> Arc<Self> {
+    /// The kinds of `ontology`, its signature's walk polled by `poll`.
+    fn of(
+        ontology: &Ontology,
+        lookup: &dyn Fn(&str) -> Option<TermId>,
+        poll: &mut nrese_owl::Poll<'_>,
+    ) -> Result<Arc<Self>, nrese_exec::Stop> {
         let id = |iri: &str| lookup(iri).map(TermId::raw);
-        let mut signature = nrese_owl::profile::signature(ontology);
+        let mut signature = nrese_owl::profile::signature_within(ontology, poll)?;
         signature.annotations.extend(
             nrese_owl::BUILTIN_ANNOTATIONS
                 .iter()
                 .filter_map(|iri| id(iri)),
         );
-        Arc::new(Self {
+        Ok(Arc::new(Self {
             signature,
             shacl: ontology.shacl.clone(),
             rdf_type: id("http://www.w3.org/1999/02/22-rdf-syntax-ns#type"),
             same_as: id("http://www.w3.org/2002/07/owl#sameAs"),
             first: id("http://www.w3.org/1999/02/22-rdf-syntax-ns#first"),
-        })
+        }))
     }
 
     /// Whether `t` is a list's cell at `tx`'s base: a blank node with an asserted `rdf:first`
@@ -1077,19 +1102,33 @@ pub(crate) fn prepare(
         };
     };
     let anonymous = Some(anonymous_report(&ontology));
-    if routed_to_rules(&ontology) && !lists_left_out {
+    // The profile's walk and the normalisation poll the commit's stop by their work.
+    let Ok(mut poll) = nrese_owl::Poll::new(&stop) else {
+        return stopped_before_upper(base, &memory_hit);
+    };
+    let Ok(routed) = routed_to_rules_within(&ontology, &mut poll) else {
+        return stopped_before_upper(base, &memory_hit);
+    };
+    if routed && !lists_left_out {
         // The RL gate that ran before has decided the commit's consistency.
         let lookup = |iri: &str| tx.lookup(nrese_rdf::NamedNodeRef::new_unchecked(iri).into());
+        let Ok(kinds) = Kinds::of(&ontology, &lookup, &mut poll) else {
+            return stopped_before_upper(base, &memory_hit);
+        };
         return Preparation {
             base,
-            prepared: Prepared::Rules(Kinds::of(&ontology, &lookup)),
+            prepared: Prepared::Rules(kinds),
             proves_consistency: rules_prove(tx.base()),
             decided_by: "rules",
             anonymous,
             ontology: None,
         };
     }
-    let normalised = nrese_owl::normalise(&ontology);
+    let Ok(normalised) =
+        nrese_owl::normalise_within(&ontology, nrese_owl::Options::default(), &mut poll)
+    else {
+        return stopped_before_upper(base, &memory_hit);
+    };
     let upper = Upper::build(
         &ontology,
         &normalised,
@@ -1604,38 +1643,51 @@ fn afresh(store: &StoreService, snapshot: &Snapshot) -> Rebuilt {
         Err(_) => return refused("the revision"),
     };
     let anonymous = Some(anonymous_report(&ontology));
-    PublicationBasis::record_left_out(
-        snapshot,
-        super::query::left_out(&ontology, &super::consistency::nameless),
-    );
-    if routed_to_rules(&ontology) && !store.lists_left_out(snapshot) {
-        let lookup =
-            |iri: &str| snapshot.lookup(nrese_rdf::NamedNodeRef::new_unchecked(iri).into());
-        return (
-            Err(not_compiled()),
-            Some(Kinds::of(&ontology, &lookup)),
-            anonymous,
-        );
-    }
-    let normalised = nrese_owl::normalise(&ontology);
     let deadline = Deadline::after(store.config().dl.timeout);
-    #[cfg(test)]
-    let deadline = if seam::at(&store.dl().bounds, seam::Point::BuildDeadline) {
-        Deadline::at(std::time::Instant::now())
-    } else {
-        deadline
-    };
     let memory = store.memory_stop();
     // Whether the memory watch stopped U1: then it is refused, never kept (REAS-3, C17).
     let memory_hit = std::sync::atomic::AtomicBool::new(false);
     let hit = &memory_hit;
-    let stop = move || {
+    let stops = |deadline: &Deadline| {
         deadline.passed()
             || (memory.exceeded() && {
                 hit.store(true, std::sync::atomic::Ordering::Relaxed);
                 true
             })
     };
+    // What the reader left out (recorded for the route), the route, its signature and the
+    // normalisation polled on the read's deadline and the memory watch, as U1's build is
+    // ([`nrese_exec::POLL_UNITS`]'s rule): stopped, nothing is recorded.
+    let early = || stops(&deadline);
+    let prepared = (|| -> Result<_, nrese_exec::Stop> {
+        let mut poll = nrese_owl::Poll::new(&early)?;
+        let nameless = &super::consistency::nameless;
+        let left_out = super::query::left_out_within(&ontology, nameless, &mut poll)?;
+        PublicationBasis::record_left_out(snapshot, left_out);
+        if routed_to_rules_within(&ontology, &mut poll)? && !store.lists_left_out(snapshot) {
+            let lookup =
+                |iri: &str| snapshot.lookup(nrese_rdf::NamedNodeRef::new_unchecked(iri).into());
+            return Ok(Err(Kinds::of(&ontology, &lookup, &mut poll)?));
+        }
+        let options = nrese_owl::Options::default();
+        let normalised = nrese_owl::normalise_within(&ontology, options, &mut poll)?;
+        Ok(Ok(normalised))
+    })();
+    let normalised = match prepared {
+        Ok(Ok(normalised)) => normalised,
+        Ok(Err(kinds)) => return (Err(not_compiled()), Some(kinds), anonymous),
+        Err(_) => {
+            let stopped = GaveUp::new("the upper bound's preparation was stopped");
+            return (Err(stopped.by_memory(&memory_hit)), None, anonymous);
+        }
+    };
+    #[cfg(test)]
+    let deadline = if seam::at(&store.dl().bounds, seam::Point::BuildDeadline) {
+        Deadline::at(std::time::Instant::now())
+    } else {
+        deadline
+    };
+    let stop = || stops(&deadline);
     let engine = store.engine();
     let resolve = |t: nrese_rdf::TermRef<'_>| source::resolve_system(replica, engine, &latest, t);
     #[cfg(test)]

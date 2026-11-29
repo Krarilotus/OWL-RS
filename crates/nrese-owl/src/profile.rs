@@ -11,9 +11,12 @@
 //! grammar (EL's on property chains and ranges, QL's and RL's on anonymous individuals in
 //! assertions); an axiom outside every profile is still OWL 2 DL.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+
+use nrese_exec::Stop;
 
 use crate::model::{Axiom, Characteristic, ClassExpr, DataRange, ExprId, ObjProp, RangeId};
+use crate::poll::Poll;
 use crate::{Ontology, Term};
 
 /// The profiles an axiom (or an ontology: each of its axioms) is in.
@@ -29,6 +32,12 @@ impl Profiles {
         el: true,
         ql: true,
         rl: true,
+    };
+
+    pub const NONE: Self = Self {
+        el: false,
+        ql: false,
+        rl: false,
     };
 
     /// In both.
@@ -134,141 +143,231 @@ fn datatype(o: &Ontology, datatype: Term) -> Profiles {
     }
 }
 
-/// Which profiles admit the data range `r`: those admitting every range in it, read with a
-/// stack of its own (the nesting depth is no call depth).
-fn range(o: &Ontology, r: RangeId) -> Profiles {
-    let mut out = Profiles::ALL;
-    let mut stack = vec![r];
-    while let Some(r) = stack.pop() {
-        let own = match o.range(r) {
-            DataRange::Literal => Profiles::ALL,
-            DataRange::Datatype(t) => datatype(o, *t),
-            DataRange::And(rs) => {
-                stack.extend(rs.iter().rev());
-                Profiles::ALL
-            }
-            // EL: one literal only.
-            DataRange::OneOf(xs) => Profiles {
-                el: xs.len() == 1,
-                ql: false,
-                rl: false,
-            },
-            DataRange::Or(_) | DataRange::Not(_) | DataRange::Restriction(..) => Profiles {
-                el: false,
-                ql: false,
-                rl: false,
-            },
-        };
-        out = out.and(own);
+/// Which profiles admit a data range by itself, its operands aside.
+fn range_own(o: &Ontology, r: &DataRange) -> Profiles {
+    match r {
+        DataRange::Literal | DataRange::And(_) => Profiles::ALL,
+        DataRange::Datatype(t) => datatype(o, *t),
+        // EL: one literal only.
+        DataRange::OneOf(xs) => Profiles {
+            el: xs.len() == 1,
+            ..Profiles::NONE
+        },
+        DataRange::Or(_) | DataRange::Not(_) | DataRange::Restriction(..) => Profiles::NONE,
     }
-    out
+}
+
+/// A walk of an ontology's expressions for its profiles and signature, after mapping (the
+/// datatype context fixed): each data range decided once ([`Walk::range`]), each class
+/// expression once per grammar position ([`Walk::admits`]), each expression visited once
+/// per collecting walk, and the task's stop polled by the units the walks do ([`Poll`]).
+pub(crate) struct Walk<'o, 'p, 's> {
+    o: &'o Ontology,
+    poll: &'p mut Poll<'s>,
+    /// Why the walk stopped, once it has: every walk then ends at its next step, with an
+    /// answer nothing reads.
+    stopped: Option<Stop>,
+    ranges: HashMap<RangeId, Profiles, foldhash::fast::RandomState>,
+    admitted: HashMap<(ExprId, Rule), bool, foldhash::fast::RandomState>,
+    /// Whether an expression names a built-in property ([`Walk::names_builtin`]).
+    builtin: HashMap<(ExprId, ()), bool, foldhash::fast::RandomState>,
+}
+
+impl<'o, 'p, 's> Walk<'o, 'p, 's> {
+    pub(crate) fn new(o: &'o Ontology, poll: &'p mut Poll<'s>) -> Self {
+        Self {
+            o,
+            poll,
+            stopped: None,
+            ranges: HashMap::default(),
+            admitted: HashMap::default(),
+            builtin: HashMap::default(),
+        }
+    }
+
+    /// Counts `units` of work: false once the task is stopped.
+    fn work(&mut self, units: usize) -> bool {
+        if self.stopped.is_none()
+            && let Err(stop) = self.poll.tick(units)
+        {
+            self.stopped = Some(stop);
+        }
+        self.stopped.is_none()
+    }
+
+    /// Which profiles admit the data range `r`: those admitting every range in it. Each
+    /// range is decided once, after its operands, with a stack of its own (the nesting
+    /// depth is no call depth).
+    fn range(&mut self, r: RangeId) -> Profiles {
+        let mut stack = vec![(r, false)];
+        while let Some((r, expanded)) = stack.pop() {
+            if self.ranges.contains_key(&r) {
+                continue;
+            }
+            let range = self.o.range(r);
+            match range {
+                DataRange::And(rs) if !expanded => {
+                    if !self.work(1 + rs.len()) {
+                        return Profiles::NONE;
+                    }
+                    stack.push((r, true));
+                    stack.extend(rs.iter().rev().map(|&r| (r, false)));
+                }
+                DataRange::And(rs) => {
+                    let flags = rs
+                        .iter()
+                        .fold(Profiles::ALL, |acc, r| acc.and(self.ranges[r]));
+                    self.ranges.insert(r, flags);
+                }
+                _ => {
+                    if !self.work(1) {
+                        return Profiles::NONE;
+                    }
+                    self.ranges.insert(r, range_own(self.o, range));
+                }
+            }
+        }
+        self.ranges[&r]
+    }
 }
 
 fn named(p: ObjProp) -> bool {
     matches!(p, ObjProp::Named(_))
 }
 
-/// `e`, through intersections of one operand (an OWL 1 form the reader keeps), which
-/// mean their operand.
-fn unwrap(o: &Ontology, mut e: ExprId) -> ExprId {
-    while let ClassExpr::And(es) = o.class(e) {
-        match es.as_slice() {
-            [only] => e = *only,
-            _ => break,
+/// `e` through intersections of one operand (an OWL 1 form the reader keeps), which
+/// mean their operand, each expression on the way added to `seen`; `None` where one was
+/// there already (what it unwraps to is decided, or being).
+fn unwrap_unseen(o: &Ontology, mut e: ExprId, seen: &mut HashSet<ExprId>) -> Option<ExprId> {
+    loop {
+        if !seen.insert(e) {
+            return None;
+        }
+        match o.class(e) {
+            ClassExpr::And(es) if es.len() == 1 => e = es[0],
+            _ => return Some(e),
         }
     }
-    e
 }
 
-/// The grammar rules below, decided over nested expressions by [`admits`].
-#[derive(Clone, Copy)]
-enum Rule {
+/// The grammar rules below, decided over nested expressions by [`Walk::admits`].
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum Rule {
+    /// EL's class expressions (EL has one grammar for every position): a class,
+    /// intersections of them, `∃R.C` over a named `R`, values, a single nominal, `∃D` over
+    /// an EL range.
     El,
+    /// QL's `subClassExpression` (§3.2.3): a class, `∃R.⊤`, `∃D.Literal`.
+    QlSub,
     QlSuper,
+    /// A class of a QL class assertion: a class only.
+    QlClass,
     RlSub,
     RlSuper,
+    /// RL's `equivClassExpression`: a class other than `owl:Thing`, intersections, values.
     RlEquiv,
 }
 
-/// Whether `rule` admits `e`, with a stack of its own (the nesting depth is no call depth).
-/// Each rule says what an expression needs of itself and of its operands, by rule.
-fn admits(o: &Ontology, e: ExprId, rule: Rule) -> bool {
-    use crate::walk::Holds::{All, Is};
-    let one = std::slice::from_ref;
-    let thing = |f: &ExprId| matches!(o.class(*f), ClassExpr::Thing);
-    crate::walk::holds(e, rule, |e, rule| {
-        let e = unwrap(o, e);
-        match (rule, o.class(e)) {
-            (Rule::El, expr) => match expr {
-                ClassExpr::Class(_) | ClassExpr::Thing | ClassExpr::Nothing => Is(true),
-                ClassExpr::And(es) => All(es, Rule::El),
-                ClassExpr::Some(p, f) if named(*p) => All(one(f), Rule::El),
-                ClassExpr::HasValue(p, _) | ClassExpr::HasSelf(p) => Is(named(*p)),
-                ClassExpr::OneOf(xs) => Is(xs.len() == 1),
-                ClassExpr::DataSome(_, r) => Is(range(o, *r).el),
-                ClassExpr::DataHasValue(..) => Is(true),
-                _ => Is(false),
-            },
-            (Rule::QlSuper, expr) => match expr {
-                ClassExpr::Class(_) | ClassExpr::Thing | ClassExpr::Nothing => Is(true),
-                ClassExpr::And(es) => All(es, Rule::QlSuper),
-                ClassExpr::Not(e) => Is(ql_sub(o, *e)),
-                ClassExpr::Some(_, f) => Is(matches!(
-                    o.class(*f),
-                    ClassExpr::Class(_) | ClassExpr::Thing
+impl Walk<'_, '_, '_> {
+    /// Whether `rule` admits `e`, with a stack of its own (the nesting depth is no call
+    /// depth). Each rule says what an expression needs of itself and of its operands, by
+    /// rule; each expression is decided once per rule ([`crate::walk::holds_once`]).
+    fn admits(&mut self, e: ExprId, rule: Rule) -> bool {
+        use crate::walk::Holds::{All, Is};
+        let o = self.o;
+        let one = std::slice::from_ref;
+        let thing = |f: &ExprId| matches!(o.class(*f), ClassExpr::Thing);
+        let mut admitted = std::mem::take(&mut self.admitted);
+        let holds = crate::walk::holds_once(e, rule, &mut admitted, |e, rule| {
+            let expr = o.class(e);
+            if !self.work(expr.units()) {
+                return None;
+            }
+            // `⊓ C` is `C`, one wrapper a step: a chain of them is decided once a level.
+            if let ClassExpr::And(es) = expr
+                && es.len() == 1
+            {
+                return Some(All(es, rule));
+            }
+            Some(match (rule, expr) {
+                (Rule::El, expr) => match expr {
+                    ClassExpr::Class(_) | ClassExpr::Thing | ClassExpr::Nothing => Is(true),
+                    ClassExpr::And(es) => All(es, Rule::El),
+                    ClassExpr::Some(p, f) if named(*p) => All(one(f), Rule::El),
+                    ClassExpr::HasValue(p, _) | ClassExpr::HasSelf(p) => Is(named(*p)),
+                    ClassExpr::OneOf(xs) => Is(xs.len() == 1),
+                    ClassExpr::DataSome(_, r) => Is(self.range(*r).el),
+                    ClassExpr::DataHasValue(..) => Is(true),
+                    _ => Is(false),
+                },
+                (Rule::QlSub, expr) => match expr {
+                    ClassExpr::Class(_) | ClassExpr::Thing | ClassExpr::Nothing => Is(true),
+                    ClassExpr::Some(_, f) => Is(thing(f)),
+                    ClassExpr::DataSome(_, r) => Is(matches!(o.range(*r), DataRange::Literal)),
+                    _ => Is(false),
+                },
+                (Rule::QlClass, expr) => Is(matches!(
+                    expr,
+                    ClassExpr::Class(_) | ClassExpr::Thing | ClassExpr::Nothing
                 )),
-                ClassExpr::DataSome(_, r) => Is(range(o, *r).ql),
-                _ => Is(false),
-            },
-            (Rule::RlSub, expr) => match expr {
-                ClassExpr::Class(_) | ClassExpr::Nothing => Is(true),
-                ClassExpr::And(es) | ClassExpr::Or(es) => All(es, Rule::RlSub),
-                ClassExpr::OneOf(_) => Is(true),
-                ClassExpr::Some(_, f) if thing(f) => Is(true),
-                ClassExpr::Some(_, f) => All(one(f), Rule::RlSub),
-                ClassExpr::DataSome(_, r) => Is(range(o, *r).rl),
-                ClassExpr::HasValue(..) | ClassExpr::DataHasValue(..) => Is(true),
-                _ => Is(false),
-            },
-            (Rule::RlSuper, expr) => match expr {
-                ClassExpr::Class(_) | ClassExpr::Nothing => Is(true),
-                ClassExpr::And(es) => All(es, Rule::RlSuper),
-                ClassExpr::Not(e) => All(one(e), Rule::RlSub),
-                ClassExpr::All(_, f) => All(one(f), Rule::RlSuper),
-                ClassExpr::HasValue(..) | ClassExpr::DataHasValue(..) => Is(true),
-                ClassExpr::Max(n, _, _) if *n > 1 => Is(false),
-                ClassExpr::Max(_, _, f) if thing(f) => Is(true),
-                ClassExpr::Max(_, _, f) => All(one(f), Rule::RlSub),
-                ClassExpr::DataAll(_, r) => Is(range(o, *r).rl),
-                ClassExpr::DataMax(n, _, r) => Is(*n <= 1 && range(o, *r).rl),
-                _ => Is(false),
-            },
-            (Rule::RlEquiv, expr) => match expr {
-                ClassExpr::Class(_) | ClassExpr::Nothing => Is(true),
-                ClassExpr::And(es) => All(es, Rule::RlEquiv),
-                ClassExpr::HasValue(..) | ClassExpr::DataHasValue(..) => Is(true),
-                _ => Is(false),
-            },
-        }
-    })
-}
-
-/// Whether EL admits the class expression `e` (EL has one grammar for every position): a
-/// class, intersections of them, `∃R.C` over a named `R`, values, a single nominal, `∃D`
-/// over an EL range.
-fn el(o: &Ontology, e: ExprId) -> bool {
-    admits(o, e, Rule::El)
-}
-
-/// QL's `subClassExpression` (§3.2.3): a class, `∃R.⊤`, `∃D.Literal`.
-fn ql_sub(o: &Ontology, e: ExprId) -> bool {
-    let e = unwrap(o, e);
-    match o.class(e) {
-        ClassExpr::Class(_) | ClassExpr::Thing | ClassExpr::Nothing => true,
-        ClassExpr::Some(_, f) => matches!(o.class(*f), ClassExpr::Thing),
-        ClassExpr::DataSome(_, r) => matches!(o.range(*r), DataRange::Literal),
-        _ => false,
+                (Rule::QlSuper, expr) => match expr {
+                    ClassExpr::Class(_) | ClassExpr::Thing | ClassExpr::Nothing => Is(true),
+                    ClassExpr::And(es) => All(es, Rule::QlSuper),
+                    ClassExpr::Not(e) => All(one(e), Rule::QlSub),
+                    ClassExpr::Some(_, f) => Is(matches!(
+                        o.class(*f),
+                        ClassExpr::Class(_) | ClassExpr::Thing
+                    )),
+                    ClassExpr::DataSome(_, r) => Is(self.range(*r).ql),
+                    _ => Is(false),
+                },
+                (Rule::RlSub, expr) => match expr {
+                    ClassExpr::Class(_) | ClassExpr::Nothing => Is(true),
+                    ClassExpr::And(es) | ClassExpr::Or(es) => All(es, Rule::RlSub),
+                    ClassExpr::OneOf(_) => Is(true),
+                    ClassExpr::Some(_, f) if thing(f) => Is(true),
+                    ClassExpr::Some(_, f) => All(one(f), Rule::RlSub),
+                    ClassExpr::DataSome(_, r) => Is(self.range(*r).rl),
+                    ClassExpr::HasValue(..) | ClassExpr::DataHasValue(..) => Is(true),
+                    _ => Is(false),
+                },
+                (Rule::RlSuper, expr) => match expr {
+                    ClassExpr::Class(_) | ClassExpr::Nothing => Is(true),
+                    ClassExpr::And(es) => All(es, Rule::RlSuper),
+                    ClassExpr::Not(e) => All(one(e), Rule::RlSub),
+                    ClassExpr::All(_, f) => All(one(f), Rule::RlSuper),
+                    ClassExpr::HasValue(..) | ClassExpr::DataHasValue(..) => Is(true),
+                    ClassExpr::Max(n, _, _) if *n > 1 => Is(false),
+                    ClassExpr::Max(_, _, f) if thing(f) => Is(true),
+                    ClassExpr::Max(_, _, f) => All(one(f), Rule::RlSub),
+                    ClassExpr::DataAll(_, r) => Is(self.range(*r).rl),
+                    ClassExpr::DataMax(n, _, r) => Is(*n <= 1 && self.range(*r).rl),
+                    _ => Is(false),
+                },
+                (Rule::RlEquiv, expr) => match expr {
+                    ClassExpr::Class(_) | ClassExpr::Nothing => Is(true),
+                    ClassExpr::And(es) => All(es, Rule::RlEquiv),
+                    ClassExpr::HasValue(..) | ClassExpr::DataHasValue(..) => Is(true),
+                    _ => Is(false),
+                },
+            })
+        });
+        self.admitted = admitted;
+        holds.unwrap_or(false)
     }
+}
+
+/// `f` of a walk of `o` that nothing stops: a walk for one question.
+fn walked<R>(o: &Ontology, f: impl FnOnce(&mut Walk<'_, '_, '_>) -> R) -> R {
+    f(&mut Walk::new(o, &mut Poll::unstopped()))
+}
+
+fn admits(o: &Ontology, e: ExprId, rule: Rule) -> bool {
+    walked(o, |w| w.admits(e, rule))
+}
+
+fn ql_sub(o: &Ontology, e: ExprId) -> bool {
+    admits(o, e, Rule::QlSub)
 }
 
 /// QL's `superClassExpression`: a class, an intersection of them, the complement of a
@@ -290,11 +389,6 @@ pub(crate) fn rl_super(o: &Ontology, e: ExprId) -> bool {
     admits(o, e, Rule::RlSuper)
 }
 
-/// RL's `equivClassExpression`: a class other than `owl:Thing`, intersections, values.
-fn rl_equiv(o: &Ontology, e: ExprId) -> bool {
-    admits(o, e, Rule::RlEquiv)
-}
-
 /// The individuals an assertion names.
 fn individuals(axiom: &Axiom) -> Vec<Term> {
     match axiom {
@@ -311,37 +405,9 @@ fn individuals(axiom: &Axiom) -> Vec<Term> {
     }
 }
 
-/// The properties an expression names, with those of its fillers, in the order of a walk
-/// from the left, with a stack of its own (the nesting depth is no call depth).
-fn expr_properties(o: &Ontology, e: ExprId, out: &mut Vec<Term>) {
-    let mut stack = vec![e];
-    while let Some(e) = stack.pop() {
-        match o.class(e) {
-            ClassExpr::And(es) | ClassExpr::Or(es) => stack.extend(es.iter().rev()),
-            ClassExpr::Not(e) => stack.push(*e),
-            ClassExpr::Some(p, f)
-            | ClassExpr::All(p, f)
-            | ClassExpr::Min(_, p, f)
-            | ClassExpr::Max(_, p, f)
-            | ClassExpr::Exact(_, p, f) => {
-                out.push(p.named());
-                stack.push(*f);
-            }
-            ClassExpr::HasValue(p, _) | ClassExpr::HasSelf(p) => out.push(p.named()),
-            ClassExpr::DataSome(d, _)
-            | ClassExpr::DataAll(d, _)
-            | ClassExpr::DataHasValue(d, _)
-            | ClassExpr::DataMin(_, d, _)
-            | ClassExpr::DataMax(_, d, _)
-            | ClassExpr::DataExact(_, d, _) => out.push(*d),
-            _ => {}
-        }
-    }
-}
-
-/// The properties an axiom names, in its expressions too.
-pub(crate) fn properties(o: &Ontology, axiom: &Axiom) -> Vec<Term> {
-    let mut out = Vec::new();
+/// The properties an axiom names by itself, given to `out` in order, and the class
+/// expressions it holds, whose properties follow.
+fn axiom_properties(axiom: &Axiom, out: &mut impl FnMut(Term)) -> Vec<ExprId> {
     let mut exprs: Vec<ExprId> = Vec::new();
     match axiom {
         Axiom::SubClassOf(a, b) => exprs.extend([*a, *b]),
@@ -349,191 +415,319 @@ pub(crate) fn properties(o: &Ontology, axiom: &Axiom) -> Vec<Term> {
             exprs.extend(v)
         }
         Axiom::SubObjectPropertyOf(chain, q) => {
-            out.extend(chain.iter().map(|p| p.named()));
-            out.push(q.named());
+            chain.iter().for_each(|p| out(p.named()));
+            out(q.named());
         }
         Axiom::EquivalentObjectProperties(v) | Axiom::DisjointObjectProperties(v) => {
-            out.extend(v.iter().map(|p| p.named()))
+            v.iter().for_each(|p| out(p.named()))
         }
-        Axiom::InverseObjectProperties(p, q) => out.extend([p.named(), q.named()]),
+        Axiom::InverseObjectProperties(p, q) => {
+            [p.named(), q.named()].into_iter().for_each(&mut *out)
+        }
         Axiom::ObjectPropertyDomain(p, c) | Axiom::ObjectPropertyRange(p, c) => {
-            out.push(p.named());
+            out(p.named());
             exprs.push(*c);
         }
-        Axiom::ObjectCharacteristic(_, p) => out.push(p.named()),
-        Axiom::SubDataPropertyOf(a, b) => out.extend([*a, *b]),
-        Axiom::EquivalentDataProperties(v) | Axiom::DisjointDataProperties(v) => out.extend(v),
+        Axiom::ObjectCharacteristic(_, p) => out(p.named()),
+        Axiom::SubDataPropertyOf(a, b) => [*a, *b].into_iter().for_each(&mut *out),
+        Axiom::EquivalentDataProperties(v) | Axiom::DisjointDataProperties(v) => {
+            v.iter().copied().for_each(&mut *out)
+        }
         Axiom::DataPropertyDomain(d, c) => {
-            out.push(*d);
+            out(*d);
             exprs.push(*c);
         }
-        Axiom::DataPropertyRange(d, _) | Axiom::FunctionalDataProperty(d) => out.push(*d),
+        Axiom::DataPropertyRange(d, _) | Axiom::FunctionalDataProperty(d) => out(*d),
         Axiom::HasKey(c, ps, ds) => {
             exprs.push(*c);
-            out.extend(ps.iter().map(|p| p.named()));
-            out.extend(ds);
+            ps.iter().for_each(|p| out(p.named()));
+            ds.iter().copied().for_each(&mut *out);
         }
         Axiom::ClassAssertion(c, _) => exprs.push(*c),
         Axiom::ObjectPropertyAssertion(p, ..)
         | Axiom::NegativeObjectPropertyAssertion(p, ..)
         | Axiom::DataPropertyAssertion(p, ..)
-        | Axiom::NegativeDataPropertyAssertion(p, ..) => out.push(*p),
+        | Axiom::NegativeDataPropertyAssertion(p, ..) => out(*p),
         _ => {}
     }
-    for e in exprs {
-        expr_properties(o, e, &mut out);
+    exprs
+}
+
+/// A set of expression ids, hashed fast (ids aren't chosen by an adversary).
+type ExprSet = HashSet<ExprId, foldhash::fast::RandomState>;
+
+impl Walk<'_, '_, '_> {
+    /// The properties the expressions `roots` name, with those of their fillers, given to
+    /// `out` in the order of a walk from the left, with a stack of its own (the nesting
+    /// depth is no call depth). An expression in `seen` is passed over with all it holds:
+    /// each is visited once, however many paths reach it, and each property is first given
+    /// where a walk of every path would first give it.
+    fn expr_properties(
+        &mut self,
+        roots: &[ExprId],
+        seen: &mut ExprSet,
+        out: &mut impl FnMut(Term),
+    ) {
+        let o = self.o;
+        let mut stack: Vec<ExprId> = roots.iter().rev().copied().collect();
+        while let Some(e) = stack.pop() {
+            if !seen.insert(e) {
+                continue;
+            }
+            let expr = o.class(e);
+            if !self.work(expr.units()) {
+                return;
+            }
+            match expr {
+                ClassExpr::And(es) | ClassExpr::Or(es) => stack.extend(es.iter().rev()),
+                ClassExpr::Not(e) => stack.push(*e),
+                ClassExpr::Some(p, f)
+                | ClassExpr::All(p, f)
+                | ClassExpr::Min(_, p, f)
+                | ClassExpr::Max(_, p, f)
+                | ClassExpr::Exact(_, p, f) => {
+                    out(p.named());
+                    stack.push(*f);
+                }
+                ClassExpr::HasValue(p, _) | ClassExpr::HasSelf(p) => out(p.named()),
+                ClassExpr::DataSome(d, _)
+                | ClassExpr::DataAll(d, _)
+                | ClassExpr::DataHasValue(d, _)
+                | ClassExpr::DataMin(_, d, _)
+                | ClassExpr::DataMax(_, d, _)
+                | ClassExpr::DataExact(_, d, _) => out(*d),
+                _ => {}
+            }
+        }
     }
-    out
+
+    /// The properties an axiom names, in its expressions too: each once, where it is
+    /// first named.
+    fn properties(&mut self, axiom: &Axiom) -> Vec<Term> {
+        let mut out = Vec::new();
+        let mut named = TermSet::default();
+        let mut give = |t: Term| {
+            if named.insert(t) {
+                out.push(t);
+            }
+        };
+        let exprs = axiom_properties(axiom, &mut give);
+        self.expr_properties(&exprs, &mut ExprSet::default(), &mut give);
+        out
+    }
+
+    /// [`of`], in this walk.
+    fn of(&mut self, axiom: &Axiom) -> Profiles {
+        let o = self.o;
+        let mut profiles = self.grammar(axiom);
+        if individuals(axiom).iter().any(|a| o.anonymous.contains(a)) {
+            profiles.el = false;
+            profiles.ql = false;
+        }
+        if self.names_builtin(axiom) {
+            profiles.rl = false;
+        }
+        profiles
+    }
+
+    /// Whether `axiom` names a built-in top or bottom property, in its expressions too:
+    /// each expression decided once over the walk ([`crate::walk::holds_once`]), so an
+    /// expression shared by many axioms is walked once, not once an axiom.
+    fn names_builtin(&mut self, axiom: &Axiom) -> bool {
+        use crate::walk::Holds::{Any, Is};
+        let o = self.o;
+        let b = o.builtin;
+        let builtin = [b.top_object, b.bottom_object, b.top_data, b.bottom_data];
+        let is = |t: Term| builtin.contains(&Some(t));
+        let mut direct = false;
+        let exprs = axiom_properties(axiom, &mut |t| direct |= is(t));
+        if direct {
+            return true;
+        }
+        let one = std::slice::from_ref;
+        let mut memo = std::mem::take(&mut self.builtin);
+        let mut found = false;
+        for e in exprs {
+            let names = crate::walk::holds_once(e, (), &mut memo, |e, ()| {
+                let expr = o.class(e);
+                if !self.work(expr.units()) {
+                    return None;
+                }
+                Some(match expr {
+                    ClassExpr::And(es) | ClassExpr::Or(es) => Any(es, ()),
+                    ClassExpr::Not(f) => Any(one(f), ()),
+                    ClassExpr::Some(p, f)
+                    | ClassExpr::All(p, f)
+                    | ClassExpr::Min(_, p, f)
+                    | ClassExpr::Max(_, p, f)
+                    | ClassExpr::Exact(_, p, f) => match is(p.named()) {
+                        true => Is(true),
+                        false => Any(one(f), ()),
+                    },
+                    ClassExpr::HasValue(p, _) | ClassExpr::HasSelf(p) => Is(is(p.named())),
+                    ClassExpr::DataSome(d, _)
+                    | ClassExpr::DataAll(d, _)
+                    | ClassExpr::DataHasValue(d, _)
+                    | ClassExpr::DataMin(_, d, _)
+                    | ClassExpr::DataMax(_, d, _)
+                    | ClassExpr::DataExact(_, d, _) => Is(is(*d)),
+                    _ => Is(false),
+                })
+            });
+            if names != Some(false) {
+                found = names.unwrap_or(false);
+                break;
+            }
+        }
+        self.builtin = memo;
+        found
+    }
+}
+
+/// The properties an axiom names, in its expressions too: each once, where it is first
+/// named.
+pub(crate) fn properties(o: &Ontology, axiom: &Axiom) -> Vec<Term> {
+    walked(o, |w| w.properties(axiom))
 }
 
 /// The profiles that admit `axiom` (of `o`'s interners). EL and QL admit no anonymous
 /// individual (`Individual := NamedIndividual`); RL admits none of the built-in top and
 /// bottom properties (§4.2.1).
 pub fn of(o: &Ontology, axiom: &Axiom) -> Profiles {
-    let mut profiles = grammar(o, axiom);
-    if individuals(axiom).iter().any(|a| o.anonymous.contains(a)) {
-        profiles.el = false;
-        profiles.ql = false;
-    }
-    let b = o.builtin;
-    let builtin = [b.top_object, b.bottom_object, b.top_data, b.bottom_data];
-    if properties(o, axiom)
-        .iter()
-        .any(|p| builtin.contains(&Some(*p)))
-    {
-        profiles.rl = false;
-    }
-    profiles
+    walked(o, |w| w.of(axiom))
 }
 
 /// The profiles whose grammar admits `axiom`.
 fn grammar(o: &Ontology, axiom: &Axiom) -> Profiles {
-    let all = |v: &[ExprId], f: &dyn Fn(ExprId) -> bool| v.iter().all(|&e| f(e));
-    let el_ = |e: ExprId| el(o, e);
-    let none = Profiles {
-        el: false,
-        ql: false,
-        rl: false,
-    };
-    match axiom {
-        Axiom::Declaration(..) => Profiles::ALL,
-        Axiom::SubClassOf(a, b) => Profiles {
-            el: el_(*a) && el_(*b),
-            ql: ql_sub(o, *a) && ql_super(o, *b),
-            rl: rl_sub(o, *a) && rl_super(o, *b),
-        },
-        Axiom::EquivalentClasses(v) => Profiles {
-            el: all(v, &el_),
-            ql: all(v, &|e| ql_sub(o, e)),
-            rl: all(v, &|e| rl_equiv(o, e)),
-        },
-        Axiom::DisjointClasses(v) => Profiles {
-            el: all(v, &el_),
-            ql: all(v, &|e| ql_sub(o, e)),
-            rl: all(v, &|e| rl_sub(o, e)),
-        },
-        Axiom::DisjointUnion(..) => none,
-        Axiom::SubObjectPropertyOf(chain, q) => Profiles {
-            el: chain.iter().all(|&p| named(p)) && named(*q),
-            ql: chain.len() == 1,
-            rl: true,
-        },
-        Axiom::EquivalentObjectProperties(v) => Profiles {
-            el: v.iter().all(|&p| named(p)),
-            ql: true,
-            rl: true,
-        },
-        Axiom::DisjointObjectProperties(_) | Axiom::InverseObjectProperties(..) => Profiles {
-            el: false,
-            ql: true,
-            rl: true,
-        },
-        Axiom::ObjectPropertyDomain(p, c) | Axiom::ObjectPropertyRange(p, c) => Profiles {
-            el: named(*p) && el_(*c),
-            ql: ql_super(o, *c),
-            rl: rl_super(o, *c),
-        },
-        Axiom::ObjectCharacteristic(c, p) => match c {
-            Characteristic::Reflexive => Profiles {
-                el: named(*p),
+    walked(o, |w| w.grammar(axiom))
+}
+
+impl Walk<'_, '_, '_> {
+    /// Whether `rule` admits every expression of `v`.
+    fn all(&mut self, v: &[ExprId], rule: Rule) -> bool {
+        v.iter().all(|&e| self.admits(e, rule))
+    }
+
+    /// [`grammar`], in this walk: each expression and data range decided once.
+    fn grammar(&mut self, axiom: &Axiom) -> Profiles {
+        let o = self.o;
+        match axiom {
+            Axiom::Declaration(..) => Profiles::ALL,
+            Axiom::SubClassOf(a, b) => Profiles {
+                el: self.admits(*a, Rule::El) && self.admits(*b, Rule::El),
+                ql: self.admits(*a, Rule::QlSub) && self.admits(*b, Rule::QlSuper),
+                rl: self.admits(*a, Rule::RlSub) && self.admits(*b, Rule::RlSuper),
+            },
+            Axiom::EquivalentClasses(v) => Profiles {
+                el: self.all(v, Rule::El),
+                ql: self.all(v, Rule::QlSub),
+                rl: self.all(v, Rule::RlEquiv),
+            },
+            Axiom::DisjointClasses(v) => Profiles {
+                el: self.all(v, Rule::El),
+                ql: self.all(v, Rule::QlSub),
+                rl: self.all(v, Rule::RlSub),
+            },
+            Axiom::DisjointUnion(..) => Profiles::NONE,
+            Axiom::SubObjectPropertyOf(chain, q) => Profiles {
+                el: chain.iter().all(|&p| named(p)) && named(*q),
+                ql: chain.len() == 1,
+                rl: true,
+            },
+            Axiom::EquivalentObjectProperties(v) => Profiles {
+                el: v.iter().all(|&p| named(p)),
                 ql: true,
+                rl: true,
+            },
+            Axiom::DisjointObjectProperties(_) | Axiom::InverseObjectProperties(..) => Profiles {
+                el: false,
+                ql: true,
+                rl: true,
+            },
+            Axiom::ObjectPropertyDomain(p, c) | Axiom::ObjectPropertyRange(p, c) => Profiles {
+                el: named(*p) && self.admits(*c, Rule::El),
+                ql: self.admits(*c, Rule::QlSuper),
+                rl: self.admits(*c, Rule::RlSuper),
+            },
+            Axiom::ObjectCharacteristic(c, p) => match c {
+                Characteristic::Reflexive => Profiles {
+                    el: named(*p),
+                    ql: true,
+                    rl: false,
+                },
+                Characteristic::Transitive => Profiles {
+                    el: named(*p),
+                    ql: false,
+                    rl: true,
+                },
+                Characteristic::Symmetric | Characteristic::Asymmetric => Profiles {
+                    el: false,
+                    ql: true,
+                    rl: true,
+                },
+                Characteristic::Irreflexive => Profiles {
+                    el: false,
+                    ql: false,
+                    rl: true,
+                },
+                Characteristic::Functional | Characteristic::InverseFunctional => Profiles {
+                    el: false,
+                    ql: false,
+                    rl: true,
+                },
+            },
+            Axiom::SubDataPropertyOf(..) | Axiom::EquivalentDataProperties(_) => Profiles::ALL,
+            Axiom::DisjointDataProperties(_) => Profiles {
+                el: false,
+                ql: true,
+                rl: true,
+            },
+            Axiom::DataPropertyDomain(_, c) => Profiles {
+                el: self.admits(*c, Rule::El),
+                ql: self.admits(*c, Rule::QlSuper),
+                rl: self.admits(*c, Rule::RlSuper),
+            },
+            Axiom::DataPropertyRange(_, r) => self.range(*r),
+            Axiom::FunctionalDataProperty(_) => Profiles {
+                el: true,
+                ql: false,
+                rl: true,
+            },
+            Axiom::DatatypeDefinition(_, r) => Profiles {
                 rl: false,
+                ..self.range(*r)
             },
-            Characteristic::Transitive => Profiles {
-                el: named(*p),
+            Axiom::HasKey(c, ps, _) => Profiles {
+                el: self.admits(*c, Rule::El) && ps.iter().all(|&p| named(p)),
+                ql: false,
+                rl: self.admits(*c, Rule::RlSub),
+            },
+            Axiom::ClassAssertion(c, _) => Profiles {
+                el: self.admits(*c, Rule::El),
+                ql: self.admits(*c, Rule::QlClass),
+                rl: self.admits(*c, Rule::RlSuper),
+            },
+            Axiom::ObjectPropertyAssertion(..) | Axiom::DifferentIndividuals(_) => Profiles::ALL,
+            // RL's rules judge only RL's datatypes. A literal the source didn't give is outside RL;
+            // one whose datatype the source doesn't know (`Terms::datatype`'s `None`) is admitted:
+            // a source that keeps no datatypes, as the W3C runner's, would otherwise put every
+            // data assertion outside RL. The store's and the query compiler's sources give one.
+            Axiom::DataPropertyAssertion(_, _, v) => Profiles {
+                rl: o
+                    .data
+                    .literals
+                    .get(v)
+                    .is_some_and(|l| l.datatype.as_deref().is_none_or(rl_datatype)),
+                ..Profiles::ALL
+            },
+            Axiom::NegativeObjectPropertyAssertion(..)
+            | Axiom::NegativeDataPropertyAssertion(..)
+            | Axiom::SameIndividual(_) => Profiles {
+                el: true,
                 ql: false,
                 rl: true,
             },
-            Characteristic::Symmetric | Characteristic::Asymmetric => Profiles {
-                el: false,
-                ql: true,
-                rl: true,
-            },
-            Characteristic::Irreflexive => Profiles {
-                el: false,
-                ql: false,
-                rl: true,
-            },
-            Characteristic::Functional | Characteristic::InverseFunctional => Profiles {
-                el: false,
-                ql: false,
-                rl: true,
-            },
-        },
-        Axiom::SubDataPropertyOf(..) | Axiom::EquivalentDataProperties(_) => Profiles::ALL,
-        Axiom::DisjointDataProperties(_) => Profiles {
-            el: false,
-            ql: true,
-            rl: true,
-        },
-        Axiom::DataPropertyDomain(_, c) => Profiles {
-            el: el_(*c),
-            ql: ql_super(o, *c),
-            rl: rl_super(o, *c),
-        },
-        Axiom::DataPropertyRange(_, r) => range(o, *r),
-        Axiom::FunctionalDataProperty(_) => Profiles {
-            el: true,
-            ql: false,
-            rl: true,
-        },
-        Axiom::DatatypeDefinition(_, r) => Profiles {
-            rl: false,
-            ..range(o, *r)
-        },
-        Axiom::HasKey(c, ps, _) => Profiles {
-            el: el_(*c) && ps.iter().all(|&p| named(p)),
-            ql: false,
-            rl: rl_sub(o, *c),
-        },
-        Axiom::ClassAssertion(c, _) => Profiles {
-            el: el_(*c),
-            ql: matches!(
-                o.class(unwrap(o, *c)),
-                ClassExpr::Class(_) | ClassExpr::Thing | ClassExpr::Nothing
-            ),
-            rl: rl_super(o, *c),
-        },
-        Axiom::ObjectPropertyAssertion(..) | Axiom::DifferentIndividuals(_) => Profiles::ALL,
-        // RL's rules judge only RL's datatypes. A literal the source didn't give is outside RL;
-        // one whose datatype the source doesn't know (`Terms::datatype`'s `None`) is admitted:
-        // a source that keeps no datatypes, as the W3C runner's, would otherwise put every
-        // data assertion outside RL. The store's and the query compiler's sources give one.
-        Axiom::DataPropertyAssertion(_, _, v) => Profiles {
-            rl: o
-                .data
-                .literals
-                .get(v)
-                .is_some_and(|l| l.datatype.as_deref().is_none_or(rl_datatype)),
-            ..Profiles::ALL
-        },
-        Axiom::NegativeObjectPropertyAssertion(..)
-        | Axiom::NegativeDataPropertyAssertion(..)
-        | Axiom::SameIndividual(_) => Profiles {
-            el: true,
-            ql: false,
-            rl: true,
-        },
+        }
     }
 }
 
@@ -542,12 +736,16 @@ fn grammar(o: &Ontology, axiom: &Axiom) -> Profiles {
 /// with n ≥ 1, for any filler, and their data forms. Its generators and the TBox's ledger
 /// of unread conclusions seed them (I24b).
 ///
-/// Decided with a stack of its own (the nesting depth is no call depth): every expression
-/// reached must be covered.
+/// Decided with a stack of its own (the nesting depth is no call depth), each expression
+/// once: every expression reached must be covered.
 fn super_covered(o: &Ontology, e: ExprId, rl: bool) -> bool {
+    let mut seen: HashSet<ExprId> = HashSet::new();
     let mut stack = vec![e];
     while let Some(e) = stack.pop() {
-        let e = unwrap(o, e);
+        // `⊓ C` is `C`: each wrapper of a chain once.
+        let Some(e) = unwrap_unseen(o, e, &mut seen) else {
+            continue;
+        };
         let plain = match rl {
             true => rl_super(o, e),
             false => ql_super(o, e),
@@ -684,10 +882,14 @@ pub fn concluded_terms(o: &Ontology, axiom: &Axiom, rl: bool) -> Vec<Term> {
 /// Equality is [`concludes_equality`]'s.
 ///
 /// Walked with a stack of its own (the nesting depth is no call depth), each expression
-/// before its operands and the operands from the left.
+/// once per polarity, before its operands and the operands from the left.
 pub(crate) fn positive_terms(o: &Ontology, e: ExprId, positive: bool, out: &mut Vec<Term>) {
+    let mut seen: HashSet<(ExprId, bool)> = HashSet::new();
     let mut stack = vec![(e, positive)];
     while let Some((e, positive)) = stack.pop() {
+        if !seen.insert((e, positive)) {
+            continue;
+        }
         match (o.class(e), positive) {
             (ClassExpr::Class(c), true) => out.push(*c),
             (ClassExpr::And(es) | ClassExpr::Or(es), p) => {
@@ -732,11 +934,16 @@ pub(crate) fn positive_terms(o: &Ontology, e: ExprId, positive: bool, out: &mut 
 /// A term to name an axiom's hazard by: a property, else a class or an individual of its
 /// expressions (`C ⊑ {a}` names no property).
 pub(crate) fn label(o: &Ontology, axiom: &Axiom) -> Option<Term> {
-    /// The first class or individual from the left, with a stack of its own (the nesting
-    /// depth is no call depth).
-    fn any(o: &Ontology, e: ExprId) -> Option<Term> {
-        let mut stack = vec![e];
+    /// The first class or individual from the left of `roots`, with a stack of its own
+    /// (the nesting depth is no call depth). An expression seen is passed over with all it
+    /// holds: it named none, or the walk had ended.
+    fn any(o: &Ontology, roots: &[ExprId]) -> Option<Term> {
+        let mut seen = ExprSet::default();
+        let mut stack: Vec<ExprId> = roots.iter().rev().copied().collect();
         while let Some(e) = stack.pop() {
+            if !seen.insert(e) {
+                continue;
+            }
             match o.class(e) {
                 ClassExpr::Class(c) => return Some(*c),
                 ClassExpr::OneOf(xs) => {
@@ -770,7 +977,7 @@ pub(crate) fn label(o: &Ontology, axiom: &Axiom) -> Option<Term> {
     properties(o, axiom)
         .first()
         .copied()
-        .or_else(|| exprs.iter().find_map(|&e| any(o, e)))
+        .or_else(|| any(o, &exprs))
 }
 
 /// The properties whose edges can make individuals equal: functional, inverse functional,
@@ -841,11 +1048,15 @@ pub fn concludes_equality(
     equating: &std::collections::HashSet<Term>,
 ) -> bool {
     /// Whether `e` or an expression in it equates, with a stack of its own (the nesting
-    /// depth is no call depth).
+    /// depth is no call depth), each expression once.
     fn contains(o: &Ontology, e: ExprId, equating: &std::collections::HashSet<Term>) -> bool {
         let p = |r: &ObjProp| equating.contains(&r.named());
+        let mut seen: HashSet<ExprId> = HashSet::new();
         let mut stack = vec![e];
         while let Some(e) = stack.pop() {
+            if !seen.insert(e) {
+                continue;
+            }
             // Whether `e` equates by itself, its operands aside.
             let equates = match o.class(e) {
                 ClassExpr::OneOf(_) | ClassExpr::HasValue(..) | ClassExpr::HasSelf(_) => true,
@@ -930,14 +1141,33 @@ pub type TermSet = HashSet<Term, foldhash::fast::RandomState>;
 /// [`Signature`] of `o`. O(axioms + class expressions); an assertion of a property or a
 /// named class costs a lookup or two, no walk.
 pub fn signature(o: &Ontology) -> Signature {
+    signature_within(o, &mut Poll::unstopped()).expect("never stops")
+}
+
+/// [`signature`], the task's stop polled by the units of its walk: one walk of every
+/// axiom's expressions, each visited once.
+pub fn signature_within(o: &Ontology, poll: &mut Poll<'_>) -> Result<Signature, Stop> {
     use crate::model::EntityKind::{AnnotationProperty, Class, DataProperty, ObjectProperty};
+    let mut w = Walk::new(o, poll);
     let mut s = Signature::default();
-    for e in 0..o.classes.len() as u32 {
-        if let ClassExpr::Class(c) = o.classes.get(e) {
-            s.classes.insert(*c);
+    // The named classes, a chunk of expressions at a time ([`nrese_exec::POLL_UNITS`]'s rule).
+    let (count, chunk) = (o.classes.len() as u32, nrese_exec::POLL_UNITS);
+    for start in (0..count).step_by(chunk as usize) {
+        let end = start.saturating_add(chunk).min(count);
+        if !w.work((end - start) as usize) {
+            break;
+        }
+        for e in start..end {
+            if let ClassExpr::Class(c) = o.classes.get(e) {
+                s.classes.insert(*c);
+            }
         }
     }
+    let mut seen = ExprSet::default();
     for axiom in &o.axioms {
+        if !w.work(1) {
+            break;
+        }
         let _ = match axiom {
             Axiom::Declaration(Class, t) => s.classes.insert(*t),
             Axiom::Declaration(ObjectProperty, t) | Axiom::ObjectPropertyAssertion(t, ..) => {
@@ -951,17 +1181,24 @@ pub fn signature(o: &Ontology) -> Signature {
             Axiom::Declaration(AnnotationProperty, t) => s.annotations.insert(*t),
             Axiom::ClassAssertion(c, _) if matches!(o.class(*c), ClassExpr::Class(_)) => false,
             _ => {
-                s.names.extend(properties(o, axiom));
+                let mut name = |t: Term| {
+                    s.names.insert(t);
+                };
+                let exprs = axiom_properties(axiom, &mut name);
+                w.expr_properties(&exprs, &mut seen, &mut name);
                 false
             }
         };
+    }
+    if let Some(stop) = w.stopped {
+        return Err(stop);
     }
     // A property declared and never used is a name too, and so is a SHACL term read as SHACL
     // content: its use as an individual puns.
     let declared = [&s.classes, &s.annotations, &s.objects, &s.data];
     s.names
         .extend(declared.into_iter().flatten().chain(&o.shacl));
-    s
+    Ok(s)
 }
 
 /// The names `o` puns (OWL 2 Structural Specification §5.9): each read both as a named
@@ -969,10 +1206,13 @@ pub fn signature(o: &Ontology) -> Signature {
 /// Profiles §4.3) needs none, and an equality the RL rules carry to such a name (eq-rep-p,
 /// eq-rep-o) equates the class or property, which the Direct Semantics doesn't. Sorted.
 pub fn punned(o: &Ontology) -> Vec<Term> {
-    let names = signature(o).names;
-    let mut punned = o.named_individuals();
-    punned.retain(|t| names.contains(t));
-    punned
+    punned_within(o, &mut Poll::unstopped()).expect("never stops")
+}
+
+/// [`punned`], its walks polled by `poll`.
+fn punned_within(o: &Ontology, poll: &mut Poll<'_>) -> Result<Vec<Term>, Stop> {
+    let names = signature_within(o, poll)?.names;
+    o.named_individuals_within(&|t| names.contains(&t), poll)
 }
 
 /// Whether the OWL 2 RL rules over the source read what OWL 2 DL reads of the ontology read:
@@ -1008,6 +1248,11 @@ impl Premise {
 /// axioms they would, or an axiom whose rules would compare or type data values
 /// ([`crate::ql::reads_data_values`]: the rule set has no dt-eq or dt-type2).
 pub fn premise(o: &Ontology) -> Premise {
+    premise_within(o, &mut Poll::unstopped()).expect("never stops")
+}
+
+/// [`premise`], its walks polled by `poll`: a stop is its own answer.
+pub fn premise_within(o: &Ontology, poll: &mut Poll<'_>) -> Result<Premise, Stop> {
     let Ontology {
         // The axioms read and their parts: what the checks below and the profile read.
         classes: _,
@@ -1038,29 +1283,48 @@ pub fn premise(o: &Ontology) -> Premise {
         rules_unread,
         list_cell_outside: _,
     } = o;
-    Premise {
+    Ok(Premise {
         fatal: diagnostics.iter().any(crate::Diagnostic::is_fatal),
-        reads_otherwise: rules_read_differently(o),
+        reads_otherwise: rules_read_differently_within(o, poll)?,
         reads_less: noncanonical_cardinality.is_some()
             || rules_unread.is_some()
-            || crate::ql::reads_data_values(o).is_some(),
-    }
+            || crate::ql::reads_data_values_within(o, poll)?.is_some(),
+    })
 }
 
 /// Whether the OWL 2 RL rules may read `o` otherwise than OWL 2 DL does
 /// ([`Premise::reads_otherwise`], as [`premise`] says): what a clash of theirs needs to be a
 /// verdict.
 pub fn rules_read_differently(o: &Ontology) -> bool {
-    !o.annotation_schema.is_empty()
-        || !punned(o).is_empty()
+    rules_read_differently_within(o, &mut Poll::unstopped()).expect("never stops")
+}
+
+fn rules_read_differently_within(o: &Ontology, poll: &mut Poll<'_>) -> Result<bool, Stop> {
+    Ok(!o.annotation_schema.is_empty()
+        || !punned_within(o, poll)?.is_empty()
         || o.empty_list.is_some()
         || o.list_cell_outside.is_some()
-        || o.diagnostics.iter().any(crate::Diagnostic::reads_otherwise)
+        || o.diagnostics.iter().any(crate::Diagnostic::reads_otherwise))
 }
 
 /// The profiles every axiom of `o` is in.
 pub fn of_ontology(o: &Ontology) -> Profiles {
-    o.axioms
-        .iter()
-        .fold(Profiles::ALL, |acc, a| acc.and(of(o, a)))
+    of_ontology_within(o, &mut Poll::unstopped()).expect("never stops")
+}
+
+/// [`of_ontology`], the task's stop polled by the units of its walk: one walk for every
+/// axiom, each expression decided once per grammar position and each data range once.
+pub fn of_ontology_within(o: &Ontology, poll: &mut Poll<'_>) -> Result<Profiles, Stop> {
+    let mut w = Walk::new(o, poll);
+    let mut profiles = Profiles::ALL;
+    for axiom in &o.axioms {
+        if !w.work(1) {
+            break;
+        }
+        profiles = profiles.and(w.of(axiom));
+    }
+    match w.stopped {
+        Some(stop) => Err(stop),
+        None => Ok(profiles),
+    }
 }

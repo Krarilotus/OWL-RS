@@ -26,6 +26,8 @@ mod data;
 pub(crate) mod depset;
 mod engine;
 mod expand;
+#[cfg(test)]
+mod forced_stops_tests;
 mod graph;
 mod hyper;
 mod keys;
@@ -42,14 +44,15 @@ mod telemetry;
 use std::borrow::Cow;
 use std::time::{Duration, Instant};
 
-use nrese_owl::{Concept, Normalised, Ontology, Options, Term, normalise_with};
+use nrese_exec::{Held, Meter, Unmetered};
+use nrese_owl::{Concept, Normalised, Ontology, Options, Poll, Term};
 
 pub use crate::Cancel;
 pub use model::Model;
 pub use probe::{At, Base, From, Label, Labels, Prepared, Probe, ProbeOutcome, Want};
 pub(crate) use program::leaves_out;
 pub(crate) use program::non_simple;
-pub use program::{Omissions, left_out};
+pub use program::{MAX_VARS as MAX_CLAUSE_VARIABLES, Omissions, left_out};
 pub use telemetry::Telemetry;
 
 use engine::Engine;
@@ -291,43 +294,52 @@ pub fn consistency(ontology: &Ontology, config: &Config) -> Outcome {
     if let Some(why) = config.stopped() {
         return Outcome::stopped(why);
     }
-    let ontology = prepared(ontology);
+    // The request's compilation scratch, held until the runs end. It is declared before
+    // what it holds, the copy preparing makes and the clauses, so they are freed first, and
+    // each is charged before it is made.
+    let mut scratch = crate::memory::Scratch::new(config.memory.as_ref());
+    let stop = || config.stopped().is_some();
+    let prepared =
+        Poll::new(&stop).and_then(|mut p| prepared_charged(ontology, &mut scratch, &mut p));
+    let ontology = match prepared {
+        Ok(ontology) => ontology,
+        Err(stop) => return stopped_by(stop, config),
+    };
     // The engine reads no provenance: minimal automata.
     let options = |lazy_definitions| Options {
         expand_at_most_up_to: config.expand_at_most_up_to,
         lazy_definitions,
         complements: config.complements && !config.keep_model,
         exact_provenance: false,
+        max_clause_variables: MAX_CLAUSE_VARIABLES,
     };
-    // The request's compilation scratch, held until the runs end: its copy of the
-    // ontology, where preparing made one, and the clauses.
-    let mut scratch = crate::memory::Scratch::new(config.memory.as_ref());
-    let copied = || match &ontology {
-        std::borrow::Cow::Owned(copy) => crate::memory::ontology_bytes(copy),
-        std::borrow::Cow::Borrowed(_) => 0,
-    };
-    if scratch.charge(copied).is_err() {
-        return Outcome::stopped(crate::memory::EXHAUSTED);
-    }
+    // The clauses, charged as they grow and polled by the request's stop; what stays
+    // charged is what they hold.
     let mut normalise = |lazy_definitions| {
-        let normalised = normalise_with(&ontology, options(lazy_definitions));
-        let bytes = || crate::memory::normalised_bytes(&normalised);
-        scratch.charge(bytes).is_ok().then_some(normalised)
+        let mut poll = Poll::new(&stop)?;
+        crate::memory::normalised_charged(
+            &ontology,
+            options(lazy_definitions),
+            &mut poll,
+            &mut scratch,
+        )
     };
     if !config.lazy_definitions || config.keep_model {
         return match normalise(false) {
-            Some(plain) => consistency_of(&ontology, &plain, config),
-            None => Outcome::stopped(crate::memory::EXHAUSTED),
+            Ok(plain) => consistency_of(&ontology, &plain, config),
+            Err(stop) => stopped_by(stop, config),
         };
     }
-    let Some(unfolded) = normalise(true) else {
-        return Outcome::stopped(crate::memory::EXHAUSTED);
+    let unfolded = match normalise(true) {
+        Ok(unfolded) => unfolded,
+        Err(stop) => return stopped_by(stop, config),
     };
     if unfolded.unfolded == 0 || !config.portfolio {
         return consistency_of(&ontology, &unfolded, config);
     }
-    let Some(plain) = normalise(false) else {
-        return Outcome::stopped(crate::memory::EXHAUSTED);
+    let plain = match normalise(false) {
+        Ok(plain) => plain,
+        Err(stop) => return stopped_by(stop, config),
     };
     let workers = budget::workers(config, 2);
     if workers.width() < 2 {
@@ -336,17 +348,46 @@ pub fn consistency(ontology: &Ontology, config: &Config) -> Outcome {
     portfolio::race(&ontology, &[&plain, &unfolded], config, &workers)
 }
 
+/// The outcome of a preparation `stop` ended: the envelope's refusal, or the request's
+/// stop.
+fn stopped_by(stop: nrese_exec::Stop, config: &Config) -> Outcome {
+    match stop {
+        nrese_exec::Stop::Memory(_) => Outcome::stopped(crate::memory::EXHAUSTED),
+        _ => Outcome::stopped(config.stopped().unwrap_or(TIME_BUDGET.as_str())),
+    }
+}
+
 /// `ontology` with each negative assertion over a non-simple property `¬R(a, b)` as the
 /// equivalent `a : ∀R.¬{b}`, which the normalisation takes through `R`'s automaton.
 pub fn prepared(ontology: &Ontology) -> std::borrow::Cow<'_, Ontology> {
+    prepared_charged(ontology, &mut Unmetered, &mut Poll::unstopped()).expect("nothing stops")
+}
+
+/// [`prepared`], a copy charged to `meter` before it is made: refused, none is made. Each
+/// axiom read and copied part a unit of `poll`'s.
+pub fn prepared_charged<'o>(
+    ontology: &'o Ontology,
+    meter: &mut dyn Meter,
+    poll: &mut Poll<'_>,
+) -> Result<std::borrow::Cow<'o, Ontology>, nrese_exec::Stop> {
     use nrese_owl::{Axiom, ClassExpr, ExprId, ObjProp};
-    let non_simple = program::non_simple(ontology);
+    let non_simple = program::non_simple_within(ontology, poll)?;
     let affected = |a: &Axiom| matches!(a, Axiom::NegativeObjectPropertyAssertion(p, _, _) if non_simple.contains(p));
-    if !ontology.axioms.iter().any(affected) {
-        return std::borrow::Cow::Borrowed(ontology);
+    let mut any = false;
+    for a in &ontology.axioms {
+        poll.tick(1)?;
+        if affected(a) {
+            any = true;
+            break;
+        }
     }
-    let mut o = ontology.clone();
+    if !any {
+        return Ok(std::borrow::Cow::Borrowed(ontology));
+    }
+    meter.charge(crate::memory::ontology_bytes_within(ontology, poll)?)?;
+    let mut o = ontology.cloned_within(poll)?;
     for i in 0..o.axioms.len() {
+        poll.tick(1)?;
         if let Axiom::NegativeObjectPropertyAssertion(p, a, b) = o.axioms[i] {
             if !non_simple.contains(&p) {
                 continue;
@@ -357,7 +398,7 @@ pub fn prepared(ontology: &Ontology) -> std::borrow::Cow<'_, Ontology> {
             o.axioms[i] = Axiom::ClassAssertion(all, a);
         }
     }
-    std::borrow::Cow::Owned(o)
+    Ok(std::borrow::Cow::Owned(o))
 }
 
 /// Whether `ontology`, normalised into `normalised`, is consistent.
@@ -376,20 +417,26 @@ pub fn satisfiable(
     run(ontology, normalised, Some(Concept::Named(class)), config)
 }
 
-pub(crate) fn features(p: &Program) -> Features {
+/// What `p` uses, each clause and lower bound a unit of `poll`'s.
+pub(crate) fn features(p: &Program, poll: &mut Poll<'_>) -> Result<Features, nrese_exec::Stop> {
     let mut f = Features {
         inverses: !p.simple,
-        numbers: !p.at_most.is_empty() || p.at_least.iter().any(|n| n.n > 1),
+        numbers: !p.at_most.is_empty(),
         nominals: p.nominals,
         disjunctions: false,
         datatypes: p.data.is_some() || !p.keys.is_empty(),
         weakened: !p.weakened.is_empty(),
     };
+    for n in &p.at_least {
+        poll.tick(1)?;
+        f.numbers |= n.n > 1;
+    }
     for c in &p.clauses {
+        poll.tick(1)?;
         f.disjunctions |= c.head.len() > 1;
         f.numbers |= c.head.iter().any(|h| matches!(h, Head::Equal(..)));
     }
-    f
+    Ok(f)
 }
 
 /// The answer a run's end gives: a model is an answer only if nothing was left out.
@@ -434,7 +481,22 @@ fn run(
     // A model from the counts (docs/design/owl2-dl.md#number-reasoning-layers), checked
     // against every axiom, answers before any search; it is compressed, so not where the
     // caller wants the model.
-    if test.is_none() && !config.keep_model && crate::numbers::model(ontology).is_some() {
+    // Its stages polled by the request's stop, a unit an axiom, clause or table entry
+    // ([`nrese_exec::POLL_UNITS`]'s rule).
+    let stop = || config.stopped().is_some();
+    let mut poll = match Poll::new(&stop) {
+        Ok(poll) => poll,
+        Err(stop) => return stopped_by(stop, config),
+    };
+    let counted = match test.is_none() && !config.keep_model {
+        true => crate::numbers::model_within(ontology, &mut poll),
+        false => Ok(None),
+    };
+    let counted = match counted {
+        Ok(counted) => counted,
+        Err(stop) => return stopped_by(stop, config),
+    };
+    if counted.is_some() {
         return Outcome {
             answer: Answer::Consistent,
             telemetry: Telemetry {
@@ -445,16 +507,27 @@ fn run(
             features: Features::default(),
         };
     }
-    let mut program = Program::compile(ontology, normalised);
-    let test = test.map(|c| program.concept(ConceptName::Clause(c)));
-    program.ensure_tables();
-    // The program is the run's compilation scratch, held from the request's envelope.
-    let mut scratch = crate::memory::Scratch::new(config.memory.as_ref());
-    if scratch.charge(|| program.bytes()).is_err() {
-        return Outcome::stopped(crate::memory::EXHAUSTED);
-    }
+    // The program is the run's compilation scratch, held from the request's envelope with
+    // what it holds, from its compile until it is freed.
+    let mut test_concept = None;
+    let scratch = crate::memory::Scratch::new(config.memory.as_ref());
+    let built = Held::build(scratch, |scratch| -> Result<Program, nrese_exec::Stop> {
+        let mut program = Program::compile_within(ontology, normalised, &mut poll)?;
+        test_concept = test.map(|c| program.concept(ConceptName::Clause(c)));
+        program.ensure_tables_within(&mut poll)?;
+        scratch.charge(|| program.bytes())?;
+        Ok(program)
+    });
+    let program = match built {
+        Ok(program) => program,
+        Err(stop) => return stopped_by(stop, config),
+    };
+    let test = test_concept;
     let compiled = started.elapsed();
-    let features = features(&program);
+    let features = match features(&program, &mut poll) {
+        Ok(features) => features,
+        Err(stop) => return stopped_by(stop, config),
+    };
     let mut engine = Engine::new(&program, config);
     engine.stats.compile = compiled;
     let seed = match test {

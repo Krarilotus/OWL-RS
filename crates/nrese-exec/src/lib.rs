@@ -22,6 +22,7 @@
 //! - [`memory`]: the process's memory, and a watch for limits on long operations
 //! - [`region`]: growable arrays in pages of their own, charged before they grow
 //! - [`heap`]: heap profiles by phase, for memory guards and profiles
+//! - [`held`]: plain values held with their charge, and their growth charged first
 //! - [`stop`]: stopping long work at bounded checkpoints ([`StopSource`], [`Ticker`])
 //! - [`narrow`]: narrow representations, refused typed at their exact limit
 //! - [`slices`]: parallel work under a lock that pool jobs may wait for, on threads of no
@@ -43,6 +44,7 @@ pub mod classes;
 pub mod graph;
 pub mod group;
 pub mod heap;
+pub mod held;
 pub mod join;
 #[cfg(any(test, feature = "lifecycle-explorer"))]
 pub mod lifecycle_explorer;
@@ -64,6 +66,7 @@ pub use budget::{
     Reservation, Room, RowsPast, Share, SharedBudget, limit_text,
 };
 pub use charged_map::ChargedMap;
+pub use held::{Held, Meter, Unmetered};
 
 /// The unit tests' allocator: the system's, counting what measured operations hold.
 #[cfg(test)]

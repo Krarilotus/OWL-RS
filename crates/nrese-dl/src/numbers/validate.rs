@@ -13,9 +13,13 @@
 //! proxy's elements or of none, and checking an axiom proxy by proxy is checking it on
 //! the interpretation. An axiom or expression the check doesn't cover makes it decline.
 
-use hashbrown::{HashMap, HashSet};
-use nrese_owl::{Axiom, Characteristic, ClassExpr, ExprId, ObjProp, Ontology, Term};
+use std::cell::RefCell;
 
+use hashbrown::{HashMap, HashSet};
+use nrese_exec::Stop;
+use nrese_owl::{Axiom, Characteristic, ClassExpr, ExprId, ObjProp, Ontology, Poll, Term};
+
+use super::Ticks;
 use super::candidate::CompressedModelCandidate;
 
 /// A candidate checked against every axiom: the ontology has a model.
@@ -152,25 +156,60 @@ pub fn validate(
     ontology: &Ontology,
     candidate: &CompressedModelCandidate,
 ) -> Result<Validated, Declined> {
+    validate_within(ontology, candidate, &mut Poll::unstopped()).expect("never stops")
+}
+
+/// [`validate`], each diagnostic, proxy, class, axiom and block a unit of `poll`'s, and
+/// each proxy an expression is read at: a stop is the outer `Err`.
+pub fn validate_within(
+    ontology: &Ontology,
+    candidate: &CompressedModelCandidate,
+    poll: &mut Poll<'_>,
+) -> Result<Result<Validated, Declined>, Stop> {
+    let ticks = RefCell::new(Ticks::new(poll));
+    let checked = checked(ontology, candidate, &|n| {
+        (ticks.borrow_mut().tick(n)).ok_or_else(|| Declined("stopped".into()))
+    });
+    ticks.into_inner().end(checked)
+}
+
+/// [`validate_within`]'s check, `tick` counting it: a stop ends it with `tick`'s refusal.
+fn checked(
+    ontology: &Ontology,
+    candidate: &CompressedModelCandidate,
+    tick: &dyn Fn(usize) -> Result<(), Declined>,
+) -> Result<Validated, Declined> {
     let no = |why: String| Err(Declined(why));
-    if ontology.diagnostics.iter().any(|d| d.is_fatal()) {
-        return no("the reader left axioms out".into());
+    for d in &ontology.diagnostics {
+        tick(1)?;
+        if d.is_fatal() {
+            return no("the reader left axioms out".into());
+        }
     }
     let proxies = &candidate.proxies;
-    if proxies.is_empty() || proxies.iter().any(|p| p.multiplicity == 0) {
+    for p in proxies {
+        tick(1)?;
+        if p.multiplicity == 0 {
+            return no("an empty proxy, or none".into());
+        }
+    }
+    if proxies.is_empty() {
         return no("an empty proxy, or none".into());
     }
     // Every degree sum below is at most the elements (a property's blocks from one proxy
     // run to different proxies), which a `u64` then holds.
-    if (proxies.iter())
-        .try_fold(0u64, |n, p| n.checked_add(p.multiplicity))
-        .is_none()
-    {
+    let mut elements = Some(0u64);
+    for p in proxies {
+        tick(1)?;
+        elements = elements.and_then(|n| n.checked_add(p.multiplicity));
+    }
+    if elements.is_none() {
         return no("more elements than a u64 counts".into());
     }
     // Individuals: one element each.
     let mut individual = HashMap::new();
     for (x, p) in proxies.iter().enumerate() {
+        tick(1)?;
         if let Some(a) = p.individual
             && (p.multiplicity != 1 || individual.insert(a, x).is_some())
         {
@@ -181,6 +220,7 @@ pub fn validate(
     // use only makes the check stricter).
     let mut named: Vec<Term> = Vec::new();
     for i in 0..ontology.classes.len() as u32 {
+        tick(1)?;
         match ontology.classes.get(i) {
             ClassExpr::OneOf(xs) => named.extend(xs),
             ClassExpr::HasValue(_, a) => named.push(*a),
@@ -188,18 +228,23 @@ pub fn validate(
         }
     }
     for a in &ontology.axioms {
+        tick(1)?;
         if let Axiom::ClassAssertion(_, x) = a {
             named.push(*x);
         }
     }
-    if let Some(a) = named.iter().find(|a| !individual.contains_key(*a)) {
-        return no(format!("individual {a} has no element"));
+    for a in &named {
+        tick(1)?;
+        if !individual.contains_key(a) {
+            return no(format!("individual {a} has no element"));
+        }
     }
     // One inverse per property, which its blocks give (below): overlapping pairs relate
     // more properties than one block's reversal does, and a built-in property is fixed.
     let fixed = [ontology.builtin.top_object, ontology.builtin.bottom_object];
     let mut inverse: HashMap<Term, Term> = HashMap::new();
     for axiom in &ontology.axioms {
+        tick(1)?;
         if let Axiom::InverseObjectProperties(ObjProp::Named(a), ObjProp::Named(b)) = *axiom {
             for (x, y) in [(a, b), (b, a)] {
                 if fixed.contains(&Some(x)) || *inverse.entry(x).or_insert(y) != y {
@@ -209,9 +254,15 @@ pub fn validate(
         }
     }
     // Blocks: realisable, and one per property and pair of proxies.
+    let mut with_blocks = HashSet::new();
+    for b in &candidate.blocks {
+        tick(1)?;
+        with_blocks.insert(b.property);
+    }
     let mut pairs = HashSet::new();
     let mut edges: HashMap<Term, Vec<Edges>> = HashMap::new();
     for b in &candidate.blocks {
+        tick(1)?;
         let (Some(f), Some(t)) = (proxies.get(b.from), proxies.get(b.to)) else {
             return no("a block between proxies that aren't there".into());
         };
@@ -226,7 +277,7 @@ pub fn validate(
             return no(format!("{b:?} isn't one simple relation"));
         }
         if let Some(&u) = inverse.get(&b.property)
-            && candidate.blocks.iter().any(|c| c.property == u)
+            && with_blocks.contains(&u)
         {
             return no(format!(
                 "blocks for both {} and its inverse {u}",
@@ -251,9 +302,12 @@ pub fn validate(
     };
     let all = 0..proxies.len();
     let every = |e: ExprId| -> Result<Vec<bool>, Declined> {
-        all.clone().map(|x| m.holds(ontology, x, e)).collect()
+        (all.clone())
+            .map(|x| tick(1).and_then(|()| m.holds(ontology, x, e)))
+            .collect()
     };
     for axiom in &ontology.axioms {
+        tick(1)?;
         let ok = match axiom {
             Axiom::Declaration(..) => true,
             Axiom::SubClassOf(a, b) => {
@@ -266,7 +320,12 @@ pub fn validate(
             }
             Axiom::DisjointClasses(xs) => {
                 let vs: Vec<Vec<bool>> = xs.iter().map(|&x| every(x)).collect::<Result<_, _>>()?;
-                all.clone().all(|x| vs.iter().filter(|v| v[x]).count() <= 1)
+                let mut one = true;
+                for x in all.clone() {
+                    tick(vs.len())?;
+                    one &= vs.iter().filter(|v| v[x]).count() <= 1;
+                }
+                one
             }
             Axiom::ClassAssertion(c, a) => {
                 let Some(&x) = m.individual.get(a) else {

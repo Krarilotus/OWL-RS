@@ -122,6 +122,72 @@ fn lazily_unfolded_definitions_keep_answers() {
     }
 }
 
+/// Every conjunct of a conjunction `W = B₁ ⊓ … ⊓ Bₙ` follows wherever `W` must hold, at widths
+/// on both sides of what one GCI is distributed into (16) and in each position: directly
+/// (`A ⊑ W`), under a union (`A ⊑ C ⊔ W`), nested in a conjunction under a union (`A ⊑ C ⊔ (D ⊓
+/// W)`), in a filler (`A ⊑ ∀R.(C ⊔ W)` over an edge `R(a, b)`), and in an assertion (`(C ⊔
+/// W)(a)`). With `A(a)` and `¬C` at the individual `W` reaches, each `¬Bᵢ` there is
+/// inconsistent, and with no `¬Bᵢ` the ontology is consistent.
+#[test]
+fn every_conjunct_of_a_wide_conjunction_follows() {
+    let r = ObjProp::Named(300);
+    let decided = |o: &nrese_owl::Ontology| consistency(o, &Config::default()).answer;
+    for width in [1, 2, 16, 17, 40] {
+        for position in ["direct", "union", "nested", "filler", "assertion"] {
+            for clash in std::iter::once(None).chain((0..width).map(Some)) {
+                let mut b = Build::default();
+                let (a, c, d) = (b.class(1), b.class(2), b.class(3));
+                let parts: Vec<ExprId> = (0..width).map(|i| b.class(100 + i)).collect();
+                let all = b.and(&parts);
+                let either = b.or(&[c, all]);
+                match position {
+                    "direct" => b.sub(a, all),
+                    "union" => b.sub(a, either),
+                    "nested" => {
+                        let inner = b.and(&[d, all]);
+                        let either = b.or(&[c, inner]);
+                        b.sub(a, either)
+                    }
+                    "filler" => {
+                        let every = b.all(r, either);
+                        b.sub(a, every);
+                        b.role_assertion(300, 1_000, 1_001);
+                    }
+                    _ => b.assert(either, 1_000),
+                }
+                // Where `W` must hold: `a`, or `b` past the edge.
+                let individual = if position == "filler" { 1_001 } else { 1_000 };
+                b.assert(a, 1_000);
+                let not_c = b.not(c);
+                b.assert(not_c, individual);
+                if let Some(i) = clash {
+                    let not = b.not(parts[i as usize]);
+                    b.assert(not, individual);
+                }
+                let expected = match clash {
+                    Some(_) => Answer::Inconsistent,
+                    None => Answer::Consistent,
+                };
+                let case = format!("width {width}, {position}, clash on {clash:?}");
+                assert_eq!(decided(&b.o), expected, "{case}");
+            }
+        }
+    }
+    // Every switch agrees on the widest case under a union.
+    let mut b = Build::default();
+    let (a, c) = (b.class(1), b.class(2));
+    let parts: Vec<ExprId> = (0..40).map(|i| b.class(100 + i)).collect();
+    let all = b.and(&parts);
+    let either = b.or(&[c, all]);
+    b.sub(a, either);
+    b.assert(a, 1_000);
+    let not_c = b.not(c);
+    b.assert(not_c, 1_000);
+    let not = b.not(parts[39]);
+    b.assert(not, 1_000);
+    assert_eq!(answer(&b.o), Answer::Inconsistent);
+}
+
 #[test]
 fn subsumption_and_disjointness() {
     let mut b = Build::default();

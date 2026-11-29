@@ -6,7 +6,7 @@
 
 use std::time::Instant;
 
-use nrese_owl::{Axiom, ClassExpr, EntityKind, Ontology, ProofGraph, Term, normalise_with};
+use nrese_owl::{Axiom, ClassExpr, EntityKind, Ontology, ProofGraph, Term};
 
 use super::abox::Individuals;
 use super::atoms::{Atom, CTerm, ConceptId};
@@ -157,17 +157,20 @@ pub fn saturate_with_workers(
         return Err(Unsupported::Budget);
     }
     let started = Instant::now();
-    let normalised = normalise_with(ontology, options.normalise);
-    let normalise = started.elapsed();
     // The clauses are the request's compilation scratch until the saturation ends (the
-    // compiled program is the engine's, which its observer holds).
+    // compiled program is the engine's, which its observer holds): charged as they grow,
+    // the scratch declared first so that it is released after they are freed.
     let mut scratch = crate::memory::Scratch::new(options.budget.memory.as_ref());
-    if scratch
-        .charge(|| crate::memory::normalised_bytes(&normalised))
-        .is_err()
-    {
-        return Err(Unsupported::Budget);
-    }
+    let deadline = options.budget.deadline;
+    let stop = || {
+        cancel.as_ref().is_some_and(crate::Cancel::is_cancelled)
+            || deadline.is_some_and(|d| Instant::now() >= d)
+    };
+    let mut poll = nrese_owl::Poll::new(&stop).map_err(|_| Unsupported::Budget)?;
+    let normalised =
+        crate::memory::normalised_charged(ontology, options.normalise, &mut poll, &mut scratch)
+            .map_err(|_| Unsupported::Budget)?;
+    let normalise = started.elapsed();
     let classes = signature(ontology);
     let mut saturated = saturate_normalised(&normalised, &classes, options, cancel, workers)?;
     saturated.profile.normalise = normalise;

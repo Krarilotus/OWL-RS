@@ -730,6 +730,7 @@ fn clauses_and_ontologies_have_the_same_models() {
                 complements: false,
                 // Minimal automata accept the same words: the same models.
                 exact_provenance: case % 3 != 0,
+                max_clause_variables: usize::MAX,
             },
         );
         assert!(
