@@ -46,7 +46,7 @@ pub(crate) fn unfolded(ontology: &Ontology, poll: &mut Poll<'_>) -> Result<Unfol
     let mut excluded: HashSet<Term> = HashSet::new();
     // What `in_fillers` has walked, over every axiom: an expression shared between
     // axioms or along a DAG's paths is walked once per side of a filler.
-    let mut walked: HashSet<(ExprId, bool)> = HashSet::new();
+    let mut walked = Walked::default();
     // What the keys' `names` have walked: their classes are excluded alike.
     let mut keyed: HashSet<ExprId> = HashSet::new();
     for (index, axiom) in ontology.axioms.iter().enumerate() {
@@ -173,6 +173,10 @@ fn cyclic(
 /// What a test over definitions has decided, by expression.
 type Memo = HashMap<(ExprId, ()), bool, foldhash::fast::RandomState>;
 
+/// What `in_fillers` has walked, each expression with whether it is inside a filler,
+/// hashed fast: it holds an entry per expression of every axiom.
+type Walked = HashSet<(ExprId, bool), foldhash::fast::RandomState>;
+
 /// Whether `step` holds of `d`, each expression decided once (over every call with the same
 /// `memo`) and counted on `poll`.
 fn holds_of<'a>(
@@ -281,16 +285,21 @@ fn in_fillers(
     ontology: &Ontology,
     e: ExprId,
     poll: &mut Poll<'_>,
-    walked: &mut HashSet<(ExprId, bool)>,
+    walked: &mut Walked,
     out: &mut HashSet<Term>,
 ) -> Result<(), Stop> {
     // Each expression with whether it is inside a cardinality's filler.
     let mut stack = vec![(e, false)];
     while let Some((e, inside)) = stack.pop() {
-        if !walked.insert((e, inside)) {
+        let x = ontology.classes.get(e.0);
+        // Only an expression with operands is remembered: a name, walked again, is one unit.
+        let leaf = matches!(
+            x,
+            ClassExpr::Class(_) | ClassExpr::Thing | ClassExpr::Nothing
+        );
+        if !leaf && !walked.insert((e, inside)) {
             continue;
         }
-        let x = ontology.classes.get(e.0);
         poll.tick(x.units())?;
         match x {
             ClassExpr::Class(a) if inside => {
