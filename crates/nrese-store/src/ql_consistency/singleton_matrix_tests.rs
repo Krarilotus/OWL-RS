@@ -1,7 +1,7 @@
 #[test]
-fn lemma_n_baseline_matrix_and_flips() {
+fn baseline_matrix_and_flips() {
     let mut observed = Vec::new();
-    const P: &str = r#"
+    const POSITIVE: &str = r#"
         :A a owl:Class . :B a owl:Class . :C a owl:Class .
         :r a owl:ObjectProperty, owl:TransitiveProperty .
         :a a owl:NamedIndividual, :C ; :r :b . :b a owl:NamedIndividual, :B .
@@ -12,140 +12,155 @@ fn lemma_n_baseline_matrix_and_flips() {
     const D: &str = ":d a owl:DatatypeProperty .";
     const E: &str = ":e a owl:DatatypeProperty .";
     let rows = [
-        ("P", ""),
-        ("L1", ":A rdfs:subClassOf owl:Nothing ."),
+        ("positive_omissions", ""),
+        ("empty_class", ":A rdfs:subClassOf owl:Nothing ."),
         (
-            "L2",
+            "bottom_object_subproperty",
             ":s a owl:ObjectProperty ; rdfs:subPropertyOf owl:bottomObjectProperty . :a :s :b .",
         ),
         (
-            "L3",
+            "bottom_data_subproperty",
             ":d a owl:DatatypeProperty ; rdfs:subPropertyOf owl:bottomDataProperty . :a :d \"x\" .",
         ),
         (
-            "L4",
+            "class_complement",
             ":A rdfs:subClassOf [ a owl:Class ; owl:complementOf :C ] .",
         ),
         (
-            "L5",
+            "data_complement",
             r#":d rdfs:range [ a rdfs:Datatype ; owl:datatypeComplementOf xsd:string ] . :a :d "x" ."#,
         ),
-        ("L6", ":A owl:disjointWith :C ."),
-        ("L7", ":U a owl:Class ; owl:disjointUnionOf (:A :C) ."),
+        ("disjoint_classes", ":A owl:disjointWith :C ."),
         (
-            "L8",
+            "disjoint_union",
+            ":U a owl:Class ; owl:disjointUnionOf (:A :C) .",
+        ),
+        (
+            "disjoint_object_subproperty",
             ":t a owl:ObjectProperty ; rdfs:subPropertyOf :s ; owl:propertyDisjointWith :s . :a :t :b .",
         ),
         (
-            "L9",
+            "disjoint_data_subproperty",
             r#":d rdfs:subPropertyOf :e ; owl:propertyDisjointWith :e . :a :d "x" ."#,
         ),
         (
-            "L10",
+            "irreflexive_self",
             ":s a owl:IrreflexiveProperty . :C rdfs:subClassOf [ a owl:Restriction ; owl:onProperty :s ; owl:hasSelf true ] .",
         ),
         (
-            "L11",
+            "asymmetric_symmetric_edge",
             ":s a owl:AsymmetricProperty, owl:SymmetricProperty . :a :s :b .",
         ),
         (
-            "L12",
+            "negative_object_assertion",
             "[] a owl:NegativePropertyAssertion ; owl:sourceIndividual :a ; owl:assertionProperty :r ; owl:targetIndividual :b .",
         ),
         (
-            "L13",
+            "negative_data_assertion",
             r#":a :d "x" . [] a owl:NegativePropertyAssertion ; owl:sourceIndividual :a ; owl:assertionProperty :d ; owl:targetValue "x" ."#,
         ),
-        ("L14", ":a owl:differentFrom :b ."),
+        ("different_individuals", ":a owl:differentFrom :b ."),
         (
-            "L15",
+            "zero_object_bound",
             r#":C rdfs:subClassOf [ a owl:Restriction ; owl:onProperty :s ; owl:maxCardinality "0"^^xsd:nonNegativeInteger ] . :a :s :b ."#,
         ),
         (
-            "L16",
+            "two_object_successors",
             r#":C rdfs:subClassOf [ a owl:Restriction ; owl:onProperty :s ; owl:minCardinality "2"^^xsd:nonNegativeInteger ] ."#,
         ),
         (
-            "L16g-max",
+            "zero_on_transitive_role",
             r#":C rdfs:subClassOf [ a owl:Restriction ; owl:onProperty :r ; owl:maxCardinality "0"^^xsd:nonNegativeInteger ] ."#,
         ),
         (
-            "L16g-min",
+            "minimum_on_transitive_role",
             r#":C rdfs:subClassOf [ a owl:Restriction ; owl:onProperty :r ; owl:minCardinality "2"^^xsd:nonNegativeInteger ] ."#,
         ),
         (
-            "L17",
+            "exactly_two_data_values",
             r#":C rdfs:subClassOf [ a owl:Restriction ; owl:onProperty :d ; owl:qualifiedCardinality "2"^^xsd:nonNegativeInteger ; owl:onDataRange xsd:string ] ."#,
         ),
-        ("L18", r#":d rdfs:range xsd:integer . :a :d "x" ."#),
         (
-            "L19",
+            "range_mismatch",
+            r#":d rdfs:range xsd:integer . :a :d "x" ."#,
+        ),
+        (
+            "inherited_range_mismatch",
             r#":d rdfs:subPropertyOf :e . :e rdfs:range xsd:integer . :a :d "x" ."#,
         ),
         (
-            "L20",
+            "universal_mismatch",
             r#":C rdfs:subClassOf [ a owl:Restriction ; owl:onProperty :d ; owl:allValuesFrom xsd:integer ] . :a :d "x" ."#,
         ),
         (
-            "L21",
+            "has_value_mismatch",
             r#":d rdfs:range xsd:integer . :C rdfs:subClassOf [ a owl:Restriction ; owl:onProperty :d ; owl:hasValue "x" ] ."#,
         ),
         (
-            "L22",
+            "existential_range_mismatch",
             ":d rdfs:range xsd:string . :C rdfs:subClassOf [ a owl:Restriction ; owl:onProperty :d ; owl:someValuesFrom xsd:integer ] .",
         ),
-        ("L23", r#":d a owl:FunctionalProperty . :a :d "1", "2" ."#),
         (
-            "L24",
+            "functional_property_two_values",
+            r#":d a owl:FunctionalProperty . :a :d "1", "2" ."#,
+        ),
+        (
+            "functional_property_distinct_subjects",
             r#":d a owl:FunctionalProperty . :a :d "1" . :b :d "2" ."#,
         ),
         (
-            "L25",
+            "qualified_data_bound",
             r#":C rdfs:subClassOf [ a owl:Restriction ; owl:onProperty :d ; owl:maxCardinality "1"^^xsd:nonNegativeInteger ] . :a :d "1", "2" ."#,
         ),
         (
-            "L26",
+            "unavailable_membership",
             r#":d rdfs:range xsd:string . :a :d "1000000000000000000000000000000000000000"^^xsd:integer ."#,
         ),
-        ("L27", ":two a owl:ObjectProperty, owl:DatatypeProperty ."),
         (
-            "L28",
+            "property_kind_conflict",
+            ":two a owl:ObjectProperty, owl:DatatypeProperty .",
+        ),
+        (
+            "unresolved_import",
             "<urn:test:root> a owl:Ontology ; owl:imports <urn:test:unread> .",
         ),
-        ("L29", ""),
-        ("L30", ":d rdfs:subPropertyOf owl:topDataProperty ."),
+        ("custom_rules", ""),
         (
-            "L31",
+            "top_data_superproperty",
+            ":d rdfs:subPropertyOf owl:topDataProperty .",
+        ),
+        (
+            "functional_alias",
             r#":q a owl:DatatypeProperty ; rdfs:subPropertyOf :d . :d a owl:FunctionalProperty . :a :q "01"^^xsd:integer ; :d "1"^^xsd:integer ."#,
         ),
         (
-            "L31v",
+            "unavailable_alias_identity",
             r#":q a owl:DatatypeProperty ; rdfs:subPropertyOf :d . :d a owl:FunctionalProperty . :a :q "01"^^xsd:integer ; :d "1"^^xsd:integer ."#,
         ),
         (
-            "L32",
+            "functional_distinct_values",
             r#":q a owl:DatatypeProperty ; rdfs:subPropertyOf :d . :d a owl:FunctionalProperty . :a :q "01"^^xsd:integer ; :d "2"^^xsd:integer ."#,
         ),
         (
-            "L31-negative-twin",
+            "negative_alias_assertion",
             r#":q a owl:DatatypeProperty ; rdfs:subPropertyOf :d . :a :q "01"^^xsd:integer ; :d "1"^^xsd:integer . [] a owl:NegativePropertyAssertion ; owl:sourceIndividual :a ; owl:assertionProperty :d ; owl:targetValue "1"^^xsd:integer ."#,
         ),
     ];
     let budget = Budget::unlimited();
     for (id, axioms) in rows {
-        let snapshot = dataset([[P, S, D, E, axioms].join("\n")]);
+        let snapshot = dataset([[POSITIVE, S, D, E, axioms].join("\n")]);
         let mut unresolved = BTreeSet::new();
-        if id == "L28" {
+        if id == "unresolved_import" {
             let iri = NamedNodeRef::new_unchecked("urn:test:unread");
             unresolved.insert(snapshot.lookup(iri.into()).unwrap());
         }
         let binding = Binding {
             budget: &budget,
             unresolved: &unresolved,
-            custom_rules: id == "L29",
+            custom_rules: id == "custom_rules",
         };
-        let result = if matches!(id, "L26" | "L31v") {
-            let (lexical, missing_membership) = if id == "L26" {
+        let result = if matches!(id, "unavailable_membership" | "unavailable_alias_identity") {
+            let (lexical, missing_membership) = if id == "unavailable_membership" {
                 (
                     "1000000000000000000000000000000000000000",
                     Some(Datatype::String),
@@ -161,7 +176,7 @@ fn lemma_n_baseline_matrix_and_flips() {
             let evidence = ValueWithMissingRead {
                 term,
                 missing_membership,
-                missing_identity: id == "L31v",
+                missing_identity: id == "unavailable_alias_identity",
             };
             decide_with_evidence(&snapshot, binding, &|| false, &evidence).unwrap()
         } else {
@@ -177,10 +192,10 @@ fn lemma_n_baseline_matrix_and_flips() {
         ));
     }
     for (id, xml) in [
-        ("FS2RDF-propertychain-2-ar", include_str!("lemma-chain.rdf")),
+        ("property_chain", include_str!("property-chain.rdf")),
         (
-            "FS2RDF-propertychain-2-annotated-ar",
-            include_str!("lemma-chain-annotated.rdf"),
+            "annotated_property_chain",
+            include_str!("annotated-property-chain.rdf"),
         ),
     ] {
         let store = StoreService::new(StoreConfig::in_memory()).unwrap();
@@ -210,7 +225,7 @@ fn lemma_n_baseline_matrix_and_flips() {
         ));
     }
 
-    let expected = include_str!("lemma_n_baseline.tsv").lines().skip(1);
+    let expected = include_str!("singleton_matrix.tsv").lines().skip(1);
     let mut expected_count = 0;
     let mut mismatches = Vec::new();
     for row in expected {
@@ -219,10 +234,11 @@ fn lemma_n_baseline_matrix_and_flips() {
         let (baseline, causes) = expected.split_once('\t').unwrap();
         let target = if matches!(
             name,
-            "P" | "L30"
-                | "L31"
-                | "FS2RDF-propertychain-2-ar"
-                | "FS2RDF-propertychain-2-annotated-ar"
+            "positive_omissions"
+                | "top_data_superproperty"
+                | "functional_alias"
+                | "property_chain"
+                | "annotated_property_chain"
         ) {
             "Consistent"
         } else {
@@ -230,7 +246,7 @@ fn lemma_n_baseline_matrix_and_flips() {
         };
         let (_, verdict, actual) = observed.iter().find(|(id, _, _)| *id == name).unwrap();
         let verdict = format!("{verdict:?}");
-        println!("LEMMA_N\t{name}\t{verdict}\t{actual}");
+        println!("{name}\t{verdict}\t{actual}");
         if verdict != target || actual != causes {
             mismatches.push(format!(
                 "{name}: got {verdict} {actual}, expected {target} {causes}"

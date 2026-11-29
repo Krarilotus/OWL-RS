@@ -74,7 +74,7 @@ fn matches_fresh(at: &Snapshot) {
 /// An empty nominal denotes bottom, including as the filler that an assertion requires.
 /// An explicitly nonempty nominal permits the singleton interpretation.
 #[test]
-fn lemma_n_empty_enumerations_follow_mapping() {
+fn empty_enumerations_follow_mapping() {
     for data in [
         ":C a owl:Class ; owl:oneOf rdf:nil . :x a owl:NamedIndividual, :C .",
         ":p a owl:ObjectProperty . :x a owl:NamedIndividual, \
@@ -107,15 +107,18 @@ fn lemma_n_empty_enumerations_follow_mapping() {
         typed.axioms.push(Axiom::ClassAssertion(outer, x));
         assert!(
             singleton::check(
-                &typed,
+                &admission::Selected {
+                    ontology: &typed,
+                    data: Vec::new()
+                },
                 &at,
                 &Omissions::default(),
-                &OwlValues,
+                Arc::new(OwlValues),
                 &Arc::new(Budget::unlimited()),
                 &|| false,
             )
             .unwrap()
-            .is_none()
+            .is_err()
         );
     }
     let mut typed = Ontology::default();
@@ -124,21 +127,24 @@ fn lemma_n_empty_enumerations_follow_mapping() {
     typed.axioms.push(Axiom::ClassAssertion(outer, x));
     assert!(
         singleton::check(
-            &typed,
+            &admission::Selected {
+                ontology: &typed,
+                data: Vec::new()
+            },
             &at,
             &Omissions::default(),
-            &OwlValues,
+            Arc::new(OwlValues),
             &Arc::new(Budget::unlimited()),
             &|| false,
         )
         .unwrap()
-        .is_none()
+        .is_err()
     );
 }
 
 /// Adding an inert annotation preserves the model and changes its asserted publication.
 #[test]
-fn lemma_n_annotation_write_rebinds_recipe() {
+fn annotation_write_rebinds_recipe() {
     let store = store(StoreConfig::in_memory(), SAME);
     let before = store.engine().snapshot();
     pipeline(&store)
@@ -161,7 +167,7 @@ fn lemma_n_annotation_write_rebinds_recipe() {
 
 /// Rebuilding exact RDF content in another term order and reopening it preserves its model.
 #[test]
-fn lemma_n_binding_replays_across_publication_paths() {
+fn binding_replays_across_publication_paths() {
     let dir = tempfile::tempdir().unwrap();
     let mut config = StoreConfig::on_disk(dir.path());
     config.process_memory_bytes = crate::ProcessMemory::Bytes(0);
@@ -239,9 +245,18 @@ fn lemma_n_binding_replays_across_publication_paths() {
     ));
     assert!(!singleton::replay::verifies(&restored, attached(&original)));
 
+    // A bulk import assigns its own blank labels. Use the same named input
+    // for this comparison, including an edge recorded in the recipe.
+    let bulk_original = store(
+        StoreConfig::in_memory(),
+        &format!(
+            "{SAME} :q a owl:DatatypeProperty ; rdfs:subPropertyOf :d . :d a owl:DatatypeProperty ."
+        ),
+    );
+    let original_bulk_at = bulk_original.engine().snapshot();
     let bulk = StoreService::new(StoreConfig::in_memory()).unwrap();
     let input = dir.path().join("assertions.nt");
-    let rows = singleton::replay::manifest(&original)
+    let rows = singleton::replay::manifest(&original_bulk_at)
         .into_iter()
         .collect::<Vec<_>>();
     std::fs::write(&input, rows.join("\n")).unwrap();
@@ -254,10 +269,13 @@ fn lemma_n_binding_replays_across_publication_paths() {
     .unwrap();
     bulk.rematerialise(RULES).unwrap();
     let bulk_at = bulk.engine().snapshot();
-    attached(&bulk_at);
+    assert!(singleton::replay::same_recipe(
+        attached(&original_bulk_at),
+        attached(&bulk_at),
+    ));
     assert_eq!(
         bulk_at.len_in(ReadModel::Asserted),
-        original.len_in(ReadModel::Asserted)
+        original_bulk_at.len_in(ReadModel::Asserted)
     );
 
     let old = first.engine().snapshot();
@@ -296,7 +314,7 @@ fn lemma_n_binding_replays_across_publication_paths() {
 /// The chosen singleton certifies consistency. A named-class miss or an unrefuted
 /// opposite requires an exact basis to give a negative answer.
 #[test]
-fn lemma_n_entailment_requires_exact_basis() {
+fn entailment_requires_exact_basis() {
     let same = store(StoreConfig::in_memory(), SAME);
     let class = raw_quads(":b a :A .").remove(0).into();
     let answer = same.entails(RULES, &[class]);
@@ -332,7 +350,7 @@ fn lemma_n_entailment_requires_exact_basis() {
 
 /// Both graph copies and value aliases support the same single functional row.
 #[test]
-fn lemma_n_alias_supports_match_fresh() {
+fn alias_supports_match_fresh() {
     let store = store(
         StoreConfig::in_memory(),
         r#":q a owl:DatatypeProperty ; owl:equivalentProperty :d .
@@ -340,6 +358,64 @@ fn lemma_n_alias_supports_match_fresh() {
            :b a owl:NamedIndividual ; :d "1.0"^^xsd:decimal ."#,
     );
     let writer = pipeline(&store);
+    let budget = Budget::unlimited();
+    let imports = BTreeSet::new();
+    let reading = || Binding {
+        budget: &budget,
+        unresolved: &imports,
+        custom_rules: false,
+    };
+    let check = |base: &QlAssessment, tx: &nrese_engine::Transaction<'_>, local: Option<bool>| {
+        let publication = tx.asserted_identity_after();
+        let result = base.maintain(tx, publication, &|| false).unwrap();
+        if let Some(local) = local {
+            assert_eq!(result.is_some(), local, "route for the candidate edit");
+        }
+        let mut fresh = decide(&tx.pending_snapshot(), reading(), &|| false).unwrap();
+        fresh.bind(publication);
+        if let Some(maintained) = result {
+            maintained.assert_fresh(&fresh);
+        }
+        fresh
+    };
+    let copy = |graph: &str| {
+        let mut quad = raw_quads(r#":a :q "01"^^xsd:integer ."#).remove(0);
+        quad.graph_name = NamedNode::new_unchecked(format!("http://example.com/{graph}")).into();
+        quad
+    };
+    let check_row = |expected: &str| {
+        let at = store.engine().snapshot();
+        let ql = crate::service::ReadBasis::ql_at(&at).unwrap();
+        let property = at
+            .lookup(NamedNodeRef::new_unchecked("http://example.com/d").into())
+            .unwrap()
+            .raw();
+        let values = ql
+            .state
+            .as_ref()
+            .unwrap()
+            .model
+            .as_ref()
+            .unwrap()
+            .bounded_values(property);
+        assert_eq!(
+            values,
+            BTreeSet::from([
+                nrese_xsd::owl::Value::parse(expected, Datatype::Integer, None).unwrap()
+            ])
+        );
+    };
+    {
+        let old = store.engine().snapshot();
+        let mut tx = store.engine().transaction();
+        tx.insert(copy("g1").as_ref());
+        tx.insert(copy("g2").as_ref());
+        check(
+            crate::service::ReadBasis::ql_at(&old).unwrap(),
+            &tx,
+            Some(true),
+        );
+    }
     writer
         .execute_update_str(&format!(
             r#"{SPARQL_PREFIX}
@@ -348,16 +424,34 @@ fn lemma_n_alias_supports_match_fresh() {
         ))
         .unwrap();
     matches_fresh(&store.engine().snapshot());
-    for change in [
+    check_row("1");
+    let changes = [
         r#"DELETE DATA { GRAPH :g1 { :a :q "01"^^xsd:integer } }"#,
         r#"DELETE DATA { GRAPH :g2 { :a :q "01"^^xsd:integer } }"#,
         r#"DELETE DATA { :b :d "1.0"^^xsd:decimal }; INSERT DATA { :c :d "2"^^xsd:integer }"#,
-    ] {
+    ];
+    for (index, change) in changes.into_iter().enumerate() {
+        let old = store.engine().snapshot();
+        {
+            let mut tx = store.engine().transaction();
+            if index < 2 {
+                tx.remove(copy(["g1", "g2"][index]).as_ref());
+            } else {
+                tx.remove(raw_quads(r#":b :d "1.0"^^xsd:decimal ."#)[0].as_ref());
+                tx.insert(raw_quads(r#":c :d "2"^^xsd:integer ."#)[0].as_ref());
+            }
+            check(
+                crate::service::ReadBasis::ql_at(&old).unwrap(),
+                &tx,
+                Some(true),
+            );
+        }
         writer
             .execute_update_str(&format!("{SPARQL_PREFIX} {change}"))
             .unwrap();
         assert_eq!(report(&store), ConsistencyStatus::Consistent, "{change}");
         matches_fresh(&store.engine().snapshot());
+        check_row(if index < 2 { "1" } else { "2" });
     }
     let revision = store.current_revision();
     assert!(
@@ -373,29 +467,12 @@ fn lemma_n_alias_supports_match_fresh() {
     let bound = crate::service::ReadBasis::ql_at(&at).unwrap();
     let mut tx = store.engine().transaction();
     assert!(tx.insert(bad.as_ref()));
-    let budget = Budget::unlimited();
-    let imports = BTreeSet::new();
-    let reading = || Binding {
-        budget: &budget,
-        unresolved: &imports,
-        custom_rules: false,
-    };
-    let check = |base: &QlAssessment, tx: &nrese_engine::Transaction<'_>| {
-        let publication = tx.asserted_identity_after();
-        let result = base.maintain(tx, publication, &|| false).unwrap();
-        let mut fresh = decide(&tx.pending_snapshot(), reading(), &|| false).unwrap();
-        fresh.bind(publication);
-        if let Some(maintained) = result {
-            maintained.assert_fresh(&fresh);
-        }
-        fresh
-    };
-    let failed = check(bound, &tx);
+    let failed = check(bound, &tx, None);
     assert_eq!(failed.verdict(), Verdict::Inconsistent);
     tx.commit().unwrap();
     let mut tx = store.engine().transaction();
     assert!(tx.remove(bad.as_ref()));
-    let repaired = check(&failed, &tx);
+    let repaired = check(&failed, &tx, Some(false));
     assert_eq!(repaired.verdict(), Verdict::Consistent);
     tx.commit().unwrap();
 
@@ -417,6 +494,7 @@ fn lemma_n_alias_supports_match_fresh() {
     };
     let before = decide_with_evidence(&read, reading(), &|| false, &evidence).unwrap();
     assert_eq!(before.verdict(), Verdict::Undecided);
+    assert!(before.omissions.causes.contains(&Cause::Unsupported));
     assert!(before.omissions.values.contains_key(&term));
     assert!(tx.remove(raw_quads(r#":a :q "01"^^xsd:integer ."#)[0].as_ref()));
     let final_at = tx.pending_snapshot();
@@ -428,7 +506,7 @@ fn lemma_n_alias_supports_match_fresh() {
 /// The singleton clears the consistency reason; policy still applies if a
 /// later assertion makes the full-reading check unable to establish a model.
 #[test]
-fn lemma_n_write_disposition() {
+fn write_disposition() {
     use crate::mutation::{MutationError, RejectKind, UndecidedPolicy};
     let axioms = ":A a owl:Class ; rdfs:subClassOf [ a owl:Restriction ;
         owl:onProperty :d ; owl:allValuesFrom xsd:integer ] .
@@ -470,4 +548,97 @@ fn lemma_n_write_disposition() {
     }
 }
 
-include!("lemma_n_matrix_tests.rs");
+include!("singleton_matrix_tests.rs");
+
+/// A fixed-schema fact write keeps its kernel assessment when disjointness
+/// rules out a singleton, even if another axiom was omitted.
+#[test]
+fn a_schema_decline_keeps_fact_writes_local() {
+    let store = store(
+        StoreConfig::in_memory(),
+        &format!("{SAME} :B a owl:Class . :A owl:disjointWith :B ."),
+    );
+    let at = store.engine().snapshot();
+    let base = crate::service::ReadBasis::ql_at(&at).unwrap();
+    assert_eq!(base.verdict(), Verdict::Undecided);
+    let mut tx = store.engine().transaction();
+    tx.insert(raw_quads(":b a :A .")[0].as_ref());
+    let identity = tx.asserted_identity_after();
+    let maintained = base
+        .maintain(&tx, identity, &|| false)
+        .unwrap()
+        .expect("a disjoint schema continues to rule out a singleton");
+    let mut fresh = decide(
+        &tx.pending_snapshot(),
+        Binding {
+            budget: &Budget::unlimited(),
+            unresolved: &BTreeSet::new(),
+            custom_rules: false,
+        },
+        &|| false,
+    )
+    .unwrap();
+    fresh.bind(identity);
+    maintained.assert_fresh(&fresh);
+}
+
+/// A stale model attachment makes the published QL reading undecided.
+#[test]
+fn a_mismatched_model_reports_undecided() {
+    let store = store(StoreConfig::in_memory(), SAME);
+    let old = store.engine().snapshot();
+    attached(&old);
+    asserted(&store, r#":a rdfs:label "new" ."#);
+    let tx = store.engine().transaction();
+    tx.install(None, old.certificate().cloned());
+    drop(tx);
+    let at = store.engine().snapshot();
+    assert!(matches!(
+        crate::service::ReadBasis::ql_at(&at).map(|ql| ql.status()),
+        Some(ConsistencyStatus::Undecided { .. })
+    ));
+    assert!(matches!(
+        report(&store),
+        ConsistencyStatus::Undecided { .. }
+    ));
+}
+
+/// A retained row may merge distinct spellings only when its evidence
+/// authority can read their identity.
+#[test]
+fn a_fact_write_respects_unavailable_identity_evidence() {
+    let store = StoreService::new(StoreConfig::in_memory()).unwrap();
+    asserted(
+        &store,
+        r#":q a owl:DatatypeProperty ; rdfs:subPropertyOf :d .
+        :d a owl:DatatypeProperty, owl:FunctionalProperty . :a :d "1"^^xsd:integer ."#,
+    );
+    let alias = raw_quads(r#":a :q "01"^^xsd:integer ."#).remove(0);
+    let mut tx = store.engine().transaction();
+    let term = tx.intern(alias.object.as_ref()).raw();
+    tx.insert(alias.as_ref());
+    let evidence = ValueWithMissingRead {
+        term,
+        missing_membership: None,
+        missing_identity: true,
+    };
+    let budget = Budget::unlimited();
+    let imports = BTreeSet::new();
+    let binding = || Binding {
+        budget: &budget,
+        unresolved: &imports,
+        custom_rules: false,
+    };
+    let initial = decide_with_evidence(tx.base(), binding(), &|| false, &evidence).unwrap();
+    assert_eq!(initial.verdict(), Verdict::Consistent);
+    assert!(
+        initial
+            .maintain(&tx, tx.asserted_identity_after(), &|| false)
+            .unwrap()
+            .is_none()
+    );
+    let fresh =
+        decide_with_evidence(&tx.pending_snapshot(), binding(), &|| false, &evidence).unwrap();
+    assert_eq!(fresh.verdict(), Verdict::Undecided);
+    assert!(fresh.omissions.causes.contains(&Cause::Unsupported));
+}

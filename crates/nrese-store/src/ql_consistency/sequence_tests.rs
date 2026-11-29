@@ -17,7 +17,8 @@ fn product_matches_fresh_over_full_generated_sequences() {
 }
 
 fn replay(mixed: usize, deletions: usize, shortcut_floor: usize) {
-    let (mut batches, mut local_writes, mut shortcuts, mut fresh_reads) = (0, 0, 0, 0);
+    let (mut batches, mut local_writes, mut shortcuts) = (0, 0, 0);
+    let (mut fresh_reads, mut fresh_with_witness, mut declined_local) = (0, 0, 0);
     let budget = Budget::unlimited();
     for (stream, count, deletion_only) in [(3, mixed, false), (4, deletions, true)] {
         for index in 0..count {
@@ -63,23 +64,33 @@ fn replay(mixed: usize, deletions: usize, shortcut_floor: usize) {
                             base.maintain(&tx, publication, &|| false).unwrap()
                         {
                             local_writes += 1;
+                            declined_local += usize::from(matches!(
+                                base.decision,
+                                Decision::Undecided(UndecidedBasis::NoCheckedModel(
+                                    singleton::Decline::Schema
+                                ))
+                            ));
                             shortcuts += usize::from(
-                                base.verdict() == Verdict::Consistent
+                                base.supports.is_empty()
                                     && tx.inserted().next().is_none()
                                     && tx.deleted().next().is_some(),
                             );
                             prepare(next)
                         } else if let Some(invalid) = base.invalid_after(&tx, &|| false).unwrap() {
-                            fresh_reads += 1;
+                            fresh_with_witness += 1;
                             prepare(
                                 decide_from_witness(&pending, binding(), &|| false, invalid)
                                     .unwrap(),
                             )
                         } else {
+                            fresh_reads += 1;
                             Arc::clone(&fresh)
                         }
                     }
-                    _ => Arc::clone(&fresh),
+                    _ => {
+                        fresh_reads += usize::from(batch != 0);
+                        Arc::clone(&fresh)
+                    }
                 };
                 let same = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     next.assert_fresh(&fresh);
@@ -103,12 +114,12 @@ fn replay(mixed: usize, deletions: usize, shortcut_floor: usize) {
         }
     }
     println!(
-        "sequences={} batches={batches} fact_local={local_writes} fresh_with_witness={fresh_reads} shortcuts={shortcuts}",
+        "sequences={} batches={batches} fact_local={local_writes} declined_local={declined_local} fresh={fresh_reads} fresh_with_witness={fresh_with_witness} shortcuts={shortcuts}",
         mixed + deletions
     );
     assert_eq!(batches, (mixed + deletions) * 20);
     assert!(
-        local_writes > shortcuts && fresh_reads > 0,
+        local_writes > shortcuts && fresh_with_witness > 0,
         "replay must exercise local inserts and fresh reads"
     );
     assert!(

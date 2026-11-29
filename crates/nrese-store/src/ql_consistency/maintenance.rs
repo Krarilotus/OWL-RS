@@ -366,6 +366,7 @@ pub(super) struct State {
     schema: Arc<Schema>,
     sources: Sources<Source>,
     pub(super) model: Option<super::singleton::Checked>,
+    pub(super) decline: Option<super::singleton::Decline>,
 }
 
 impl std::fmt::Debug for State {
@@ -584,6 +585,7 @@ impl State {
             }),
             sources,
             model: None,
+            decline: None,
         };
         let certificate =
             (!proof_keys.is_empty()).then(|| ClashCertificate::new(proof_keys, state.clone()));
@@ -621,7 +623,9 @@ impl State {
         model: impl FnOnce(
             &mut Self,
             &mut Omissions,
-        ) -> StoreResult<Option<super::singleton::BoundModel>>,
+        ) -> StoreResult<
+            Result<super::singleton::BoundModel, super::singleton::Decline>,
+        >,
     ) -> StoreResult<QlAssessment> {
         let mut omissions = self.schema.omissions.clone();
         self.schema.deferred.classify_assertions(
@@ -632,14 +636,17 @@ impl State {
         )?;
         let decision = if let Some(proof) = certificate {
             self.model = None;
+            self.decline = None;
             Decision::Inconsistent(proof)
         } else if keys.is_empty() && omissions.causes.is_empty() {
             self.model = None;
+            self.decline = None;
             Decision::Exact(ExactBasis(self.schema.basis.clone()))
-        } else if let Some(model) = model(&mut self, &mut omissions)? {
-            Decision::Singleton(model)
         } else {
-            Decision::Undecided(UndecidedBasis::NoCheckedModel)
+            match model(&mut self, &mut omissions)? {
+                Ok(model) => Decision::Singleton(model),
+                Err(decline) => Decision::Undecided(UndecidedBasis::NoCheckedModel(decline)),
+            }
         };
         check_stop(stop)?;
         let bindings: BTreeSet<_> = keys.keys().cloned().collect();
@@ -1016,6 +1023,7 @@ impl State {
         }
         let certificate = (!proof_keys.is_empty()).then(|| {
             next.model = None;
+            next.decline = None;
             ClashCertificate::new(proof_keys, next.clone())
         });
         let mut read_full = false;
@@ -1029,8 +1037,11 @@ impl State {
                 if let Some(model) = &next.model {
                     Ok(model.model(publication, omissions))
                 } else {
-                    read_full = super::singleton::eligible(omissions);
-                    Ok(None)
+                    use super::singleton::{Decline, eligible};
+                    // A fixed-schema edit cannot remove this obstacle. After
+                    // an assertion decline or a skipped check, try the whole view.
+                    read_full = eligible(omissions) && next.decline != Some(Decline::Schema);
+                    Ok(Err(next.decline.unwrap_or(Decline::Ineligible)))
                 }
             },
         )?;

@@ -5,8 +5,8 @@ use nrese_rdf::{Literal, NamedNode, NamedNodeRef};
 use nrese_rdf_io::{RdfFormat, RdfParser};
 use nrese_xsd::owl::Datatype;
 
-#[path = "lemma_n_tests.rs"]
-mod lemma_n_tests;
+#[path = "singleton_publication_tests.rs"]
+mod singleton_publication_tests;
 
 const PREFIXES: &str = "
     @prefix : <http://example.com/> .
@@ -710,6 +710,7 @@ fn decides_fixed_witnesses() {
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
+#[derive(Clone, Debug)]
 struct ValueWithMissingRead {
     term: Term,
     missing_membership: Option<Datatype>,
@@ -724,8 +725,12 @@ impl Evidence for ValueWithMissingRead {
         OwlValues.member(fact, expected)
     }
 
-    fn identical(&self, left: &DataAssertion, right: &DataAssertion) -> Option<bool> {
-        if self.missing_identity && [left.term, right.term].contains(&self.term) {
+    fn identical(
+        &self,
+        left: (Term, Option<&nrese_xsd::owl::Value>),
+        right: (Term, Option<&nrese_xsd::owl::Value>),
+    ) -> Option<bool> {
+        if self.missing_identity && [left.0, right.0].contains(&self.term) {
             return None;
         }
         OwlValues.identical(left, right)

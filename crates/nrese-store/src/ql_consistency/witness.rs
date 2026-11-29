@@ -67,7 +67,7 @@ pub(super) struct DataAssertion {
     source: String,
     pub(super) term: Term,
     datatype: Option<Datatype>,
-    value: Option<Value>,
+    pub(super) value: Option<Value>,
     decimal_integer: Option<bool>,
     premise: Premise,
 }
@@ -126,11 +126,16 @@ impl DataAssertion {
 
 /// A check asks for either read separately. An unavailable answer to one does not
 /// erase the other.
-pub(super) trait Evidence {
+pub(super) trait Evidence: std::fmt::Debug + Send + Sync {
     fn member(&self, fact: &DataAssertion, expected: QlDatatype) -> Option<bool>;
-    fn identical(&self, left: &DataAssertion, right: &DataAssertion) -> Option<bool>;
+    fn identical(
+        &self,
+        left: (Term, Option<&Value>),
+        right: (Term, Option<&Value>),
+    ) -> Option<bool>;
 }
 
+#[derive(Clone, Debug)]
 pub(super) struct OwlValues;
 
 impl Evidence for OwlValues {
@@ -168,8 +173,12 @@ impl Evidence for OwlValues {
         }
     }
 
-    fn identical(&self, left: &DataAssertion, right: &DataAssertion) -> Option<bool> {
-        Some(left.value.as_ref()? == right.value.as_ref()?)
+    fn identical(
+        &self,
+        left: (Term, Option<&Value>),
+        right: (Term, Option<&Value>),
+    ) -> Option<bool> {
+        Some(left.1? == right.1?)
     }
 }
 
@@ -316,7 +325,10 @@ fn data_at_source(
             {
                 continue;
             }
-            match evidence.identical(left, right) {
+            match evidence.identical(
+                (left.term, left.value.as_ref()),
+                (right.term, right.value.as_ref()),
+            ) {
                 Some(true) => {
                     identities.insert((left.term.min(right.term), left.term.max(right.term)));
                 }

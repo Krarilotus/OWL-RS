@@ -100,10 +100,17 @@ struct Reader<'a> {
     disputed: BTreeSet<Term>,
     reading: Reading,
     data: Vec<DataAssertion>,
+    selected_data: Vec<SelectedData>,
 }
 
 pub(super) struct Selected<'a> {
     pub(super) ontology: &'a Ontology,
+    pub(super) data: Vec<SelectedData>,
+}
+
+pub(super) struct SelectedData {
+    pub(super) axiom: usize,
+    pub(super) value: Option<nrese_xsd::owl::Value>,
 }
 
 /// Read a touched assertion after the fixed-schema guard has checked its
@@ -130,7 +137,6 @@ pub(super) fn read<'a>(
     stop: &dyn Fn() -> bool,
     evidence: &dyn super::witness::Evidence,
 ) -> crate::StoreResult<(Reading, Selected<'a>)> {
-    let selected = Selected { ontology };
     let mut reader = Reader {
         ontology,
         name,
@@ -144,6 +150,7 @@ pub(super) fn read<'a>(
         readings: BTreeSet::new(),
         reading: Reading::default(),
         data: Vec::new(),
+        selected_data: Vec::new(),
     };
     for (index, axiom) in ontology.axioms.iter().enumerate() {
         match axiom {
@@ -173,7 +180,13 @@ pub(super) fn read<'a>(
     reader.reading.data_checks = Some(data_checks);
     reader.reading.unstable.extend(reader.readings);
     reader.reading.unstable.extend(reader.disputed);
-    Ok((reader.reading, selected))
+    Ok((
+        reader.reading,
+        Selected {
+            ontology,
+            data: reader.selected_data,
+        },
+    ))
 }
 
 impl Reader<'_> {
@@ -778,6 +791,10 @@ impl Reader<'_> {
                         .or_default()
                         .push(Cause::OmittedPositive);
                 }
+                self.selected_data.push(SelectedData {
+                    axiom: index,
+                    value: fact.value.clone(),
+                });
                 self.data.push(fact);
             }
             DifferentIndividuals(individuals) => {

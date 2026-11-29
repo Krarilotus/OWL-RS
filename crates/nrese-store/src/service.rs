@@ -214,10 +214,12 @@ impl ReadBasis {
     pub(crate) fn ql_at(
         snapshot: &Snapshot,
     ) -> Option<&std::sync::Arc<crate::ql_consistency::QlAssessment>> {
-        Self::of(snapshot)?
-            .ql
-            .as_ref()
-            .filter(|ql| ql.is_for(snapshot.asserted_identity()))
+        let assessment = Self::of(snapshot)?.ql.as_ref()?;
+        Some(if assessment.is_for(snapshot.asserted_identity()) {
+            assessment
+        } else {
+            crate::ql_consistency::QlAssessment::mismatched_binding()
+        })
     }
 
     pub(crate) fn dl_status(snapshot: &Snapshot) -> Option<crate::dl::DlStatus> {
@@ -821,6 +823,7 @@ impl StoreService {
         };
         let reading = self.note_equality(writer, &state);
         let certificate = self.certificate(state, facts, &generation);
+        let ql = ql.map(|ql| (ql, tx.base().asserted_identity()));
         let basis = self.read_basis(Some(certificate), generation, ql, ReadBasis::of(tx.base()));
         tx.install(reading, Some(basis));
     }
@@ -1002,6 +1005,7 @@ impl StoreService {
                 base.literal
             },
         };
+        let ql = ql.map(|ql| (ql, tx.asserted_identity_after()));
         let next = self.read_basis(Some(certificate), basis.generation.clone(), ql, Some(basis));
         finish(next)
     }
@@ -1045,10 +1049,17 @@ impl StoreService {
         &self,
         certificate: Option<Certificate>,
         generation: crate::support::Generation,
-        ql: Option<std::sync::Arc<crate::ql_consistency::QlAssessment>>,
+        ql: Option<(
+            std::sync::Arc<crate::ql_consistency::QlAssessment>,
+            nrese_engine::AssertedIdentity,
+        )>,
         previous: Option<&ReadBasis>,
     ) -> std::sync::Arc<ReadBasis> {
         static BASIS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let ql = ql.map(|(ql, identity)| {
+            debug_assert!(ql.is_for(identity));
+            ql
+        });
         use crate::ql_consistency::Decision::{Exact, Inconsistent, Singleton, Undecided};
         let ql_held = ql.as_ref().is_some_and(|next| match next.decision {
             Exact(_) | Singleton(_) => false,
@@ -3814,6 +3825,7 @@ impl StoreService {
         let reading = program.stored_equality();
         let generation = self.supports.generation();
         let certificate = self.certificate(state.clone(), facts, &generation);
+        let ql = ql.map(|ql| (ql, base.asserted_identity()));
         let record = self.read_basis(Some(certificate), generation, ql, None);
         let finished = rematerialisation.finish_held(closure.inferred, reading, Some(record))?;
         let summary = finished.summary();

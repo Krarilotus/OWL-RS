@@ -161,7 +161,8 @@ pub(crate) struct ExactBasis(BTreeSet<StoreReading>);
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum UndecidedBasis {
     AssessmentMemory,
-    NoCheckedModel,
+    NoCheckedModel(singleton::Decline),
+    BindingMismatch,
 }
 
 impl Heap for Decision {
@@ -209,10 +210,24 @@ pub(crate) enum Refutation {
 
 impl QlAssessment {
     pub(crate) fn assessment_memory_stop() -> Self {
+        Self::without_state(UndecidedBasis::AssessmentMemory, Cause::AssessmentMemory)
+    }
+
+    pub(crate) fn mismatched_binding() -> &'static Arc<Self> {
+        static MISMATCH: std::sync::OnceLock<Arc<QlAssessment>> = std::sync::OnceLock::new();
+        MISMATCH.get_or_init(|| {
+            Arc::new(Self::without_state(
+                UndecidedBasis::BindingMismatch,
+                Cause::Unsupported,
+            ))
+        })
+    }
+
+    fn without_state(blocker: UndecidedBasis, cause: Cause) -> Self {
         let mut omissions = Omissions::default();
-        omissions.note(Cause::AssessmentMemory);
+        omissions.note(cause);
         Self {
-            decision: Decision::Undecided(UndecidedBasis::AssessmentMemory),
+            decision: Decision::Undecided(blocker),
             shared: Arc::new(Assessment {
                 omissions,
                 unresolved: Default::default(),
@@ -525,7 +540,14 @@ pub(crate) fn decide_kept(
         Some(invalid) => invalid,
         None => query::ill_typed(snapshot, stop).ok_or(StoreError::MaterialisationCancelled)?,
     };
-    decide_with_witness(snapshot, binding, stop, &OwlValues, invalid, charge)
+    decide_with_witness(
+        snapshot,
+        binding,
+        stop,
+        Arc::new(OwlValues),
+        invalid,
+        charge,
+    )
 }
 
 #[cfg(test)]
@@ -533,20 +555,27 @@ fn decide_with_evidence(
     snapshot: &Snapshot,
     binding: Binding<'_>,
     stop: &dyn Fn() -> bool,
-    evidence: &dyn Evidence,
+    evidence: &(impl Evidence + Clone + 'static),
 ) -> StoreResult<QlAssessment> {
     check_stop(stop)?;
     let invalid = query::ill_typed(snapshot, stop).ok_or(StoreError::MaterialisationCancelled)?;
     let charge = BuildCharge::start(snapshot, Arc::new(Budget::unlimited()), stop)?
         .expect("unlimited kept budget");
-    decide_with_witness(snapshot, binding, stop, evidence, invalid, charge)
+    decide_with_witness(
+        snapshot,
+        binding,
+        stop,
+        Arc::new(evidence.clone()),
+        invalid,
+        charge,
+    )
 }
 
 fn decide_with_witness(
     snapshot: &Snapshot,
     binding: Binding<'_>,
     stop: &dyn Fn() -> bool,
-    evidence: &dyn Evidence,
+    evidence: Arc<dyn Evidence>,
     invalid: Option<TermId>,
     mut charge: BuildCharge,
 ) -> StoreResult<QlAssessment> {
@@ -561,7 +590,7 @@ fn decide_with_witness(
         Some(term) => term.to_string(),
         None => unreachable!("the ontology is read in this snapshot's vocabulary"),
     };
-    let (mut reading, selected) = admission::read(&ontology, &name, stop, evidence)?;
+    let (mut reading, selected) = admission::read(&ontology, &name, stop, evidence.as_ref())?;
     if let Some(term) = invalid {
         reading
             .omissions
@@ -590,18 +619,25 @@ fn decide_with_witness(
             binding.unresolved.clone(),
             stop,
             |state, omissions| {
-                state.model = singleton::check(
-                    selected.ontology,
+                let check = singleton::check(
+                    &selected,
                     snapshot,
                     omissions,
                     evidence,
                     state.kept_budget(),
                     stop,
                 )?;
-                Ok(state
-                    .model
-                    .as_ref()
-                    .and_then(|model| model.model(snapshot.asserted_identity(), omissions)))
+                match check {
+                    Ok(model) => {
+                        let bound = model.model(snapshot.asserted_identity(), omissions);
+                        state.model = Some(model);
+                        Ok(bound)
+                    }
+                    Err(decline) => {
+                        state.decline = Some(decline);
+                        Ok(Err(decline))
+                    }
+                }
             },
         )
     }))
