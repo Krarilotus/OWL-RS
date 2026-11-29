@@ -660,7 +660,7 @@ pub(crate) fn write_parts<'a>(
     packed: &mut dyn FnMut(Stack, Permutation) -> EngineResult<Cow<'a, PackedKeys>>,
 ) -> EngineResult<PathBuf> {
     let [asserted, inferred] = layouts;
-    let tmp = checkpoint_path(dir, revision, "tmp");
+    let tmp = ImageName::Whole(checkpoint_path(dir, revision, "tmp"));
     Prefix::write(
         tmp,
         admission,
@@ -676,16 +676,66 @@ pub(crate) fn write_parts<'a>(
 /// The asserted part of an image, with its output position and CRC ready for the inferred part.
 pub(crate) struct Prefix {
     out: Checksummed<BufWriter<File>>,
-    tmp: PathBuf,
+    tmp: Temporary,
     revision: u64,
+    asserted_at: usize,
     dictionary_ms: u64,
     build: std::time::Duration,
     write: std::time::Duration,
 }
 
+enum ImageName {
+    Whole(PathBuf),
+    Staged(PathBuf),
+}
+
+struct Temporary {
+    path: PathBuf,
+    remove: bool,
+}
+
+impl Drop for Temporary {
+    fn drop(&mut self) {
+        if self.remove
+            && let Err(error) = fs::remove_file(&self.path)
+        {
+            tracing::debug!(%error, path = %self.path.display(), "temporary checkpoint kept until reopen");
+        }
+    }
+}
+
 impl Prefix {
-    pub(crate) fn write<'a>(
-        tmp: PathBuf,
+    pub(crate) fn stage<'a>(
+        dir: &Path,
+        admission: Option<&Arc<SharedBudget>>,
+        revision: u64,
+        dictionary: &Dictionary,
+        dictionary_len: u64,
+        layout: Layout,
+        packed: &mut dyn FnMut(Permutation) -> EngineResult<Cow<'a, PackedKeys>>,
+    ) -> EngineResult<Self> {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let nonce = NEXT.fetch_add(1, Ordering::Relaxed);
+        let name = ImageName::Staged(dir.join(format!("checkpoint-{revision:020}-{nonce}.tmp")));
+        let mut prefix = Self::write(
+            name,
+            admission,
+            revision,
+            dictionary,
+            dictionary_len,
+            layout,
+            packed,
+        )?;
+        prefix.out.flush_buffer()?;
+        prefix.out.inner.flush()?;
+        #[cfg(test)]
+        super::fault::checkpoint_cut(super::fault::CheckpointCut::PrefixFlushed)?;
+        Ok(prefix)
+    }
+
+    fn write<'a>(
+        name: ImageName,
         admission: Option<&Arc<SharedBudget>>,
         revision: u64,
         dictionary: &Dictionary,
@@ -706,7 +756,16 @@ impl Prefix {
             VocabularyEncoding::Plain => None,
         };
         let codec = trained.as_ref().map(Trained::codec);
-        let mut file = File::create(&tmp)?;
+        let (path, remove) = match name {
+            ImageName::Whole(path) => (path, false),
+            ImageName::Staged(path) => (path, true),
+        };
+        let mut file = if remove {
+            File::create_new(&path)?
+        } else {
+            File::create(&path)?
+        };
+        let tmp = Temporary { path, remove };
         // The magic is checksummed apart and combined with the running CRC at completion.
         file.write_all(MAGIC)?;
         let mut out = Checksummed {
@@ -729,7 +788,12 @@ impl Prefix {
         let started = std::time::Instant::now();
         write_dictionary(&mut out, dictionary, dictionary_len, codec, &admission)?;
         write_text_order(&mut out, dictionary, dictionary_len, &admission)?;
+        #[cfg(test)]
+        if remove {
+            super::fault::checkpoint_cut(super::fault::CheckpointCut::PartialPrefix)?;
+        }
         let mut prefix = Self {
+            asserted_at: out.position() as usize,
             out,
             tmp,
             revision,
@@ -739,6 +803,26 @@ impl Prefix {
         };
         prefix.write_stack(layout, packed)?;
         Ok(prefix)
+    }
+
+    pub(crate) fn map_asserted(&self) -> EngineResult<(Map, IndexVersion)> {
+        let map = crate::mapped::map(&self.tmp.path)?;
+        let corrupt = |why| EngineError::Corruption(format!("staged checkpoint: {why}"));
+        let body = map
+            .get(self.asserted_at..)
+            .ok_or_else(|| corrupt("truncated prefix".into()))?;
+        let mut reader = Reader::new(body);
+        let packed = read_stack(&mut reader, &map, Some(&map), false).map_err(&corrupt)?;
+        if !reader.is_done() {
+            return Err(corrupt("trailing bytes after asserted stack".into()));
+        }
+        let asserted = stack_index(Stack::Asserted, packed).map_err(corrupt)?;
+        Ok((map, asserted))
+    }
+
+    /// A retained mapping owns this name until the process exits.
+    pub(crate) fn keep_temporary(&mut self) {
+        self.tmp.remove = false;
     }
 
     fn write_stack<'a>(
@@ -769,14 +853,19 @@ impl Prefix {
         packed: &mut dyn FnMut(Permutation) -> EngineResult<Cow<'a, PackedKeys>>,
         stamp: &mut dyn FnMut() -> Times,
     ) -> EngineResult<PathBuf> {
+        #[cfg(test)]
+        if self.tmp.remove {
+            super::fault::checkpoint_cut(super::fault::CheckpointCut::BeforeAppend)?;
+        }
         self.write_stack(layout, packed)?;
         let Self {
+            mut tmp,
             mut out,
-            tmp,
             revision,
             dictionary_ms,
             build,
             write,
+            ..
         } = self;
         #[cfg(test)]
         if let Some(at) = super::fault::CLOCK_AT_TRAILER.get() {
@@ -797,10 +886,19 @@ impl Prefix {
         file.seek(std::io::SeekFrom::Start(0))?;
         file.write_all(magic)?;
         let flushed = syncing.elapsed();
+        #[cfg(test)]
+        if tmp.remove {
+            super::fault::checkpoint_cut(super::fault::CheckpointCut::BeforeFileSync)?;
+        }
         file.sync_all()?;
         drop(file);
+        #[cfg(test)]
+        if tmp.remove {
+            super::fault::checkpoint_cut(super::fault::CheckpointCut::BeforeRename)?;
+        }
         let path = checkpoint_path(dir, revision, EXTENSION);
-        super::place::rename(&tmp, &path)?;
+        super::place::rename(&tmp.path, &path)?;
+        tmp.remove = false;
         #[cfg(test)]
         super::fault::check(&super::fault::FAIL_DIR_SYNC, "directory sync")?;
         super::sync_dir(dir)?;
@@ -1014,28 +1112,37 @@ fn read_stacks<'a>(
     map: Option<&Map>,
     verify: bool,
 ) -> Result<[Vec<(Permutation, PackedKeys)>; 2], String> {
-    let mut stacks: [Vec<(Permutation, PackedKeys)>; 2] = Default::default();
-    for stack in &mut stacks {
-        let count = reader.u32().ok_or("truncated stack")?;
-        for _ in 0..count {
-            let id = reader.bytes(1).ok_or("truncated stack")?[0];
-            let permutation = *Permutation::ALL
-                .get(id as usize)
-                .ok_or("unknown permutation")?;
-            let rest = reader.bytes(reader.remaining()).expect("remaining bytes");
-            let at = (rest.as_ptr() as usize - bytes.as_ptr() as usize) as u64;
-            let (keys, used) = match map {
-                Some(map) => PackedKeys::read(rest, Some(at), Some(map), verify),
-                None => PackedKeys::read(rest, None, None, true),
-            }?;
-            *reader = Reader::new(&rest[used..]);
-            stack.push((permutation, keys));
-        }
-    }
+    let asserted = read_stack(reader, bytes, map, verify)?;
+    let inferred = read_stack(reader, bytes, map, verify)?;
     if !reader.is_done() {
         return Err("trailing bytes".into());
     }
-    Ok(stacks)
+    Ok([asserted, inferred])
+}
+
+fn read_stack<'a>(
+    reader: &mut Reader<'a>,
+    bytes: &'a [u8],
+    map: Option<&Map>,
+    verify: bool,
+) -> Result<Vec<(Permutation, PackedKeys)>, String> {
+    let mut stack = Vec::new();
+    let count = reader.u32().ok_or("truncated stack")?;
+    for _ in 0..count {
+        let id = reader.bytes(1).ok_or("truncated stack")?[0];
+        let permutation = *Permutation::ALL
+            .get(id as usize)
+            .ok_or("unknown permutation")?;
+        let rest = reader.bytes(reader.remaining()).expect("remaining bytes");
+        let at = (rest.as_ptr() as usize - bytes.as_ptr() as usize) as u64;
+        let (keys, used) = match map {
+            Some(map) => PackedKeys::read(rest, Some(at), Some(map), verify),
+            None => PackedKeys::read(rest, None, None, true),
+        }?;
+        *reader = Reader::new(&rest[used..]);
+        stack.push((permutation, keys));
+    }
+    Ok(stack)
 }
 
 /// The checkpoint at `path`, which this engine has just written, mapped: its dictionary
