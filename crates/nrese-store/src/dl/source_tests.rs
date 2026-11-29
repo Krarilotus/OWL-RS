@@ -8,7 +8,7 @@ use nrese_exec::Budget;
 use crate::dl::bounds::upper_facts;
 use crate::{StoreConfig, StoreError, StoreService};
 
-/// Spec: D16-1301 G1-G5. Folding keeps the names, roles, datatypes and ordered
+/// Spec: reasoning-semantics.md §§117–131. Folding keeps the names, roles, datatypes and ordered
 /// diagnostics the stored reader decides, including a malformed statement's literal.
 #[test]
 fn folded_evidence_agrees_with_the_stored_ontology() {

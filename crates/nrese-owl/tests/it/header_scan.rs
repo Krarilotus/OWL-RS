@@ -35,7 +35,7 @@ fn a_high_degree_individual_reads_without_repeated_group_scans() {
     assert!(elapsed < Duration::from_secs(4), "read took {elapsed:?}");
 }
 
-/// Spec: D16-1301 G5. Reified mains are matched across graphs, with bounded work per
+/// Spec: OWL 2 Mapping to RDF, Table 17. Reified mains are matched across graphs, with bounded work per
 /// lookup even where every reification names a high-degree subject.
 #[test]
 fn reified_mains_are_looked_up_without_rescanning_the_hub() {
@@ -77,7 +77,7 @@ fn reified_mains_are_looked_up_without_rescanning_the_hub() {
     assert!(elapsed < Duration::from_secs(4), "read took {elapsed:?}");
 }
 
-/// Spec: D16-1301 and reasoning-semantics.md § budgets. A reader stopped inside
+/// Spec: reasoning-semantics.md § budgets. A reader stopped inside
 /// either streaming phase returns the stop without publishing partial evidence.
 #[test]
 fn a_stop_in_either_folded_phase_is_distinct_from_end_of_input() {
