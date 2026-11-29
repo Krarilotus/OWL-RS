@@ -20,11 +20,8 @@ BEGIN {
     allow["http/admin_dataset.rs|let written = tokio::task::spawn_blocking(move || {"] = "v1.6 image backup"
     allow["http/api_v1.rs|tokio::task::spawn_blocking(move || repositories.repositories().create(&created, settings))"] = "v1.6 repository creation"
     allow["http/rdf4j.rs|tokio::task::spawn_blocking(move || repositories.repositories().create(&id, settings))"] = "v1.6 RDF4J repository creation"
-    allow["http/api_v1.rs|tokio::task::spawn_blocking(move || store.rematerialise(program))"] = "v1.6 rematerialisation"
     allow["http/api_v1.rs|let file = tokio::task::spawn_blocking(move || {"] = "v1.6 import upload staging"
-    allow["http/api_v1.rs|tokio::task::spawn_blocking(move || {"] = "v1.6 async import, rule upload and rule removal"
-    count["http/api_v1.rs|tokio::task::spawn_blocking(move || {"] = 3
-    allow["http/api_v1.rs|tokio::task::spawn_blocking(move || changing.patch_repository_settings(merge))"] = "v1.6 settings patch"
+    allow["http/api_v1.rs|tokio::task::spawn_blocking(move || {"] = "v1.6 async import"
     allow["http/cache_api.rs|let pinning = tokio::task::spawn_blocking(move || store.pin_query(&name, &request, &token));"] = "v1.6 cache pin"
     allow["replication.rs|let applied = tokio::task::spawn_blocking(move || {"] = "v1.6 replication apply"
     allow["replication.rs|let (dir, manifest) = tokio::task::spawn_blocking(move || {"] = "v1.6 replication image staging"
@@ -86,22 +83,21 @@ BEGIN {
 END { exit failed }
 '
 
-methods='bulk_load(_with)?|rematerialise(_until)?|execute_update(_str)?|execute_graph_(write|delete)|execute_statements|apply_replication_log|patch_repository_settings|pin_query|unpin_query|clear_query_cache|clear_inferred|use_dl|use_reasoning_rules'
+methods='bulk_load(_with)?|rematerialise(_until|_recording)?|execute_update(_str)?|execute_graph_(write|delete)|execute_statements|apply_replication_log|patch_repository_settings|pin_query|unpin_query|clear_query_cache|clear_inferred|use_dl(_recording)?|use_reasoning_rules'
 sites "(\.|\bStoreService${separator})[[:space:]]*(r#)?($methods)[[:space:]]*\(" -- "$server" "$effect" |
 awk '
 BEGIN {
     allow["main.rs|store.use_dl("] = "CLI store startup"
+    allow["main.rs|store.use_dl(reasoner.mode().is_dl(), reasoner.rules.is_some());"] = "CLI import"
     allow["main.rs|.clear_inferred()"] = "CLI store startup"
     allow["main.rs|store.rematerialise(program)"] = "CLI rematerialisation"
-    allow["main.rs|let report = store.bulk_load(&request).map_err(|error| match error {"] = "CLI import"
+    allow["main.rs|let report = store.bulk_load_with(&request, progress).map_err(|error| match error {"] = "CLI import"
     allow["replication.rs|let applied = store.apply_replication_log(&frames, &expected, &stop);"] = "v1.6 replication apply"
-    allow["http/api_v1.rs|tokio::task::spawn_blocking(move || store.rematerialise(program))"] = "v1.6 rematerialisation"
-    allow["http/api_v1.rs|store.bulk_load(&request).map_err(|error| match error {"] = "synchronous import through effect::untracked"
-    allow["http/api_v1.rs|let loaded = store.bulk_load_with(&request, job.progress());"] = "v1.6 async import"
-    allow["http/api_v1.rs|.rematerialise(program)"] = "v1.6 async import reasoning"
-    allow["http/api_v1.rs|tokio::task::spawn_blocking(move || changing.patch_repository_settings(merge))"] = "v1.6 settings patch"
-    allow["http/api_v1.rs|changing.patch_repository_settings(|current| {"] = "v1.6 rules upload"
-    allow["http/api_v1.rs|state.patch_repository_settings(|current| {"] = "v1.6 rules removal"
+    allow["http/api_v1.rs|.bulk_load_with(request, progress)"] = "import worker"
+    allow["http/api_v1.rs|.rematerialise_recording(program, nrese_reasoner::eval::NEVER, publication)"] = "explicit rebuild"
+    allow["http/api_v1.rs|.map(|program| store.rematerialise(program))"] = "import settle"
+    allow["http/api_v1.rs|let (settings, reasoning) = changing.patch_repository_settings(publication, edit)?;"] = "settings patch through effect::untracked"
+    allow["http/api_v1.rs|changing.patch_repository_settings(publication, |current| {"] = "rules removal through effect::untracked"
     allow["http/cache_api.rs|state.store().clear_query_cache();"] = "v1.6 cache clear"
     allow["http/cache_api.rs|let pinning = tokio::task::spawn_blocking(move || store.pin_query(&name, &request, &token));"] = "v1.6 cache pin"
     allow["http/cache_api.rs|match state.store().unpin_query(&name) {"] = "v1.6 cache unpin"
@@ -110,7 +106,7 @@ BEGIN {
     key = $0
     sub("^crates/nrese-server/src/", "", key)
     sub(/:[0-9]+:[[:space:]]*/, "|", key)
-    if (!(key in allow) || ++seen[key] > 1) {
+    if (!(key in allow) || ++seen[key] > (key in count ? count[key] : 1)) {
         print "unlisted store write: " $0
         failed = 1
     }
@@ -118,7 +114,7 @@ BEGIN {
 END { exit failed }
 '
 
-sites '(\.|::)[[:space:]]*(r#)?(commit|rematerialise(_until)?)\b' -- crates/nrese-store/src/mutation |
+sites '(\.|::)[[:space:]]*(r#)?(commit|rematerialise(_until|_recording)?)\b' -- crates/nrese-store/src/mutation |
 awk '
 {
     if ($0 ~ /^crates\/nrese-store\/src\/mutation\/pipeline\.rs:/) {
@@ -128,8 +124,8 @@ awk '
         if ($0 ~ /\(self\.store\.lists\)\.commit\(before, summary\.revision, lists_left_out\);$/ && ++lists == 1) next
     }
     line = $0
-    sub(/(^|[^[:alnum:]_#])publishing\(ticket, report, tx, \|tx\| (tx\.commit\(\)|ql\.commit\(tx\))\)/, "", line)
-    if (line ~ /(\.|::)[[:space:]]*(r#)?(commit|rematerialise(_until)?)([^[:alnum:]_]|$)/) {
+    sub(/(^|[^[:alnum:]_#])publishing\(ticket, report, tx, receipt, \|tx\| (tx\.commit\(\)|ql\.commit\(tx\))\)/, "", line)
+    if (line ~ /(\.|::)[[:space:]]*(r#)?(commit|rematerialise(_until|_recording)?)([^[:alnum:]_]|$)/) {
         print "unwrapped transaction publication: " $0
         failed = 1
     }

@@ -1,5 +1,5 @@
 use super::error::{RejectKind, UndecidedCause};
-use crate::StoreService;
+use crate::{ShaclCause, ShaclGate, StoreService};
 
 /// What the consistency gate does when the active profile cannot decide.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -24,6 +24,7 @@ pub(crate) enum Route<'a> {
         candidate: &'a crate::ql_consistency::QlAssessment,
         rule_violation: bool,
     },
+    Shacl(ShaclCause),
     /// The published OWL 2 QL verdict. For OWL 2 DL the record's hold decides quarantine.
     Published,
 }
@@ -35,6 +36,22 @@ pub(crate) enum Disposition {
     Inconsistent,
     RulePolicy,
     Quarantined,
+}
+
+impl crate::StoreConfig {
+    fn refuses_unchecked_shacl(&self) -> bool {
+        matches!(self.shacl_gate, ShaclGate::Enforce(_))
+            && self.gates_undecided == UndecidedPolicy::Refuse
+    }
+
+    /// Loads are unchecked. Check before opening inputs, including an ontology preload.
+    pub fn check_bulk_load(&self) -> crate::StoreResult<()> {
+        if self.refuses_unchecked_shacl() {
+            Err(crate::StoreError::ShaclImportRefused)
+        } else {
+            Ok(())
+        }
+    }
 }
 
 impl Disposition {
@@ -61,9 +78,13 @@ impl Disposition {
 impl StoreService {
     pub(crate) fn dispose(&self, route: Route<'_>) -> Disposition {
         use crate::ql_consistency::Verdict;
-        use Route::{DlCommit, Published, QlCommit};
+        use Route::{DlCommit, Published, QlCommit, Shacl};
         use UndecidedPolicy::{Mark, Refuse};
         match (route, self.config().gates_undecided) {
+            (Shacl(cause @ ShaclCause::NoShapes), _) if self.config().refuses_unchecked_shacl() => {
+                Disposition::Refused(UndecidedCause::Shacl(cause))
+            }
+            (Shacl(_), _) => Disposition::Marked,
             (
                 QlCommit {
                     base,

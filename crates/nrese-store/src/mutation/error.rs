@@ -88,6 +88,8 @@ pub enum RejectKind {
 pub enum UndecidedCause {
     /// The OWL 2 RL rules found a clash whose interpretation under OWL 2 DL is unsettled.
     ReadsDifferently,
+    /// The enforcing SHACL gate could not check this write.
+    Shacl(crate::ShaclCause),
     /// The OWL 2 QL assessment could establish neither consistency nor a clash.
     OutsideQl,
     /// The certification of a surviving QL repair key changed.

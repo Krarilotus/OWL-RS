@@ -662,7 +662,12 @@ impl Shared {
     /// nothing is right: neither is stored, every open derives them again from the store's
     /// marker. Published where either differs: the reading by value, the certificate by
     /// pointer.
-    fn install(&self, reading: Option<TermId>, certificate: Option<Certificate>) {
+    fn install(
+        &self,
+        reading: Option<TermId>,
+        certificate: Option<Certificate>,
+        publication: Option<CommitPublication<'_>>,
+    ) {
         let current = self.versions.load();
         let at = |c: &Option<Certificate>| c.as_ref().map(|c| Arc::as_ptr(c).cast::<()>());
         if current.reading != reading || at(&current.certificate) != at(&certificate) {
@@ -674,6 +679,9 @@ impl Shared {
                 };
                 Version::new(Watch::Keep(current), data)
             });
+            if let Some(note) = publication {
+                note(current.revision);
+            }
             self.versions.notify();
         }
     }

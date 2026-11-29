@@ -203,7 +203,7 @@ impl StoreService {
         let snapshot = at.snapshot();
         let basis = at.base();
         let ql = super::Certificate::of(basis)
-            .and_then(|_| super::ReadBasis::of(basis).and_then(|basis| basis.ql.as_deref()));
+            .and_then(|_| super::PublicationBasis::of(basis).and_then(|basis| basis.ql.as_deref()));
         let ql_report = matches!(&evidence, Evidence::Publication(_))
             .then(|| ql.map(|ql| ql.report().clone()))
             .flatten();

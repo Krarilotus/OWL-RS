@@ -10,6 +10,38 @@ use std::time::Duration;
 
 use parking_lot::Mutex;
 
+static BULK_INSTALL_FAILURES: Mutex<std::collections::BTreeSet<PathBuf>> =
+    Mutex::new(std::collections::BTreeSet::new());
+
+/// A one-shot error after a bulk publication is installed in this store.
+pub struct BulkInstallFailure(PathBuf);
+
+impl BulkInstallFailure {
+    pub fn arm(dir: &Path) -> Self {
+        let dir = dir.canonicalize().expect("bulk test directory");
+        assert!(BULK_INSTALL_FAILURES.lock().insert(dir.clone()));
+        Self(dir)
+    }
+}
+
+impl Drop for BulkInstallFailure {
+    fn drop(&mut self) {
+        BULK_INSTALL_FAILURES.lock().remove(&self.0);
+    }
+}
+
+pub(crate) fn after_bulk_install(dir: &Path) -> crate::error::EngineResult<()> {
+    if let Ok(dir) = dir.canonicalize()
+        && BULK_INSTALL_FAILURES.lock().remove(&dir)
+    {
+        return Err(std::io::Error::other(
+            "bulk installation completed before a simulated failure",
+        )
+        .into());
+    }
+    Ok(())
+}
+
 thread_local! {
     /// The directory whose sync fails, canonicalized, and how.
     static FAIL_DIR_SYNC_OF: RefCell<Option<(PathBuf, ErrorKind)>> = const { RefCell::new(None) };
