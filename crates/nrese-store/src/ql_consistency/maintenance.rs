@@ -21,8 +21,8 @@ use super::kernel::{
 use super::sources::Sources;
 use super::witness::{DataAssertion, DataChecks, OwlValues, Premise, ValueRead};
 use super::{
-    Certificate, CertificateEvidence, Omissions, QlAssessment, Refutation, StoreReading, Verdict,
-    check_stop,
+    Assessment, CertificateEvidence, ClashCertificate, Decision, ExactBasis, Omissions,
+    QlAssessment, Refutation, StoreReading, UndecidedBasis, check_stop,
 };
 use crate::StoreResult;
 
@@ -365,6 +365,8 @@ struct Schema {
 pub(super) struct State {
     schema: Arc<Schema>,
     sources: Sources<Source>,
+    pub(super) model: Option<super::singleton::Checked>,
+    pub(super) decline: Option<super::singleton::Decline>,
 }
 
 impl std::fmt::Debug for State {
@@ -454,7 +456,7 @@ impl State {
         unresolved: &BTreeSet<TermId>,
         kept_charge: &mut BuildCharge,
         stop: &dyn Fn() -> bool,
-    ) -> StoreResult<(Self, KeySupports, Option<Certificate>)> {
+    ) -> StoreResult<(Self, KeySupports, Option<ClashCertificate>)> {
         let Reading {
             premises,
             omissions,
@@ -582,9 +584,11 @@ impl State {
                 _kept: kept,
             }),
             sources,
+            model: None,
+            decline: None,
         };
         let certificate =
-            (!proof_keys.is_empty()).then(|| Certificate::new(proof_keys, state.clone()));
+            (!proof_keys.is_empty()).then(|| ClashCertificate::new(proof_keys, state.clone()));
         Ok((state, supports, certificate))
     }
 
@@ -610,12 +614,18 @@ impl State {
     }
 
     pub(super) fn assessment(
-        self,
+        mut self,
         keys: KeySupports,
-        certificate: Option<Certificate>,
+        certificate: Option<ClashCertificate>,
         invalid: Option<TermId>,
         unresolved: BTreeSet<TermId>,
         stop: &dyn Fn() -> bool,
+        model: impl FnOnce(
+            &mut Self,
+            &mut Omissions,
+        ) -> StoreResult<
+            Result<super::singleton::BoundModel, super::singleton::Decline>,
+        >,
     ) -> StoreResult<QlAssessment> {
         let mut omissions = self.schema.omissions.clone();
         self.schema.deferred.classify_assertions(
@@ -624,43 +634,50 @@ impl State {
             &keys,
             stop,
         )?;
-        let verdict = if certificate.is_some() {
-            Verdict::Inconsistent
+        let decision = if let Some(proof) = certificate {
+            self.model = None;
+            self.decline = None;
+            Decision::Inconsistent(proof)
         } else if keys.is_empty() && omissions.causes.is_empty() {
-            Verdict::Consistent
+            self.model = None;
+            self.decline = None;
+            Decision::Exact(ExactBasis(self.schema.basis.clone()))
         } else {
-            Verdict::Undecided
+            match model(&mut self, &mut omissions)? {
+                Ok(model) => Decision::Singleton(model),
+                Err(decline) => Decision::Undecided(UndecidedBasis::NoCheckedModel(decline)),
+            }
         };
         check_stop(stop)?;
-        let basis = if verdict == Verdict::Consistent {
-            self.schema.basis.clone()
-        } else {
-            BTreeSet::new()
-        };
         let bindings: BTreeSet<_> = keys.keys().cloned().collect();
         let kept = reserve(
             &self.schema.kept_budget,
             size_of::<QlAssessment>()
+                + size_of::<Assessment>()
                 + self.sources.path_bytes()
+                + self
+                    .model
+                    .as_ref()
+                    .map_or(0, super::singleton::Checked::heap)
                 + omissions.heap()
                 + unresolved.heap()
-                + certificate.heap()
-                + basis.heap()
+                + decision.heap()
                 + bindings.heap()
                 + keys.heap(),
         )?;
         Ok(QlAssessment {
-            verdict,
-            omissions,
-            unresolved,
-            certificate,
-            basis,
-            keys: bindings,
-            supports: keys,
-            state: Some(self),
-            invalid,
-            report: Default::default(),
-            _kept: Some(kept),
+            decision,
+            shared: Arc::new(Assessment {
+                omissions,
+                unresolved,
+                keys: bindings,
+                supports: keys,
+                state: Some(self),
+                invalid,
+                report: Default::default(),
+                _kept: Some(kept),
+            }),
+            _rebind: None,
         }
         .with_report())
     }
@@ -878,6 +895,7 @@ impl State {
         &self,
         base: &QlAssessment,
         tx: &Transaction<'_>,
+        publication: nrese_engine::AssertedIdentity,
         stop: &dyn Fn() -> bool,
     ) -> StoreResult<Option<QlAssessment>> {
         // Imports are bound by the ontology header and version-IRI statements.
@@ -886,6 +904,7 @@ impl State {
         let mut touched = BTreeMap::<String, Source>::new();
         let mut pairs = BTreeMap::new();
         let mut changed_data = BTreeMap::new();
+        let mut model_changes = Vec::new();
         let mut added = false;
         for (insert, quad) in tx
             .deleted()
@@ -903,6 +922,14 @@ impl State {
             let Some(clause) = self.fact(stmt, &decode) else {
                 return Ok(None);
             };
+            if self.model.is_some() {
+                let Some(selected) = super::admission::selected_delta(stmt, &clause) else {
+                    return Ok(None);
+                };
+                if let Some(change) = selected {
+                    model_changes.push((insert, change));
+                }
+            }
             added |= insert;
             if let Clause::ObjectAssertion(_, a, b) = &clause {
                 let (a, b) = (singleton(a), singleton(b));
@@ -939,7 +966,7 @@ impl State {
                 return Ok(None);
             }
         }
-        let shortcut = !added && base.verdict == Verdict::Consistent;
+        let shortcut = !added && base.supports.is_empty();
         let compiled = &self.schema.compiled;
         let facts = read_incident(&touched, &pairs, |_| true, stop)?;
         let mut keys = base.supports.clone();
@@ -957,12 +984,13 @@ impl State {
                 facts.source_keys(compiled, name, &source.closure, &mut keys);
             }
         }
-        let proof_keys = if let Some(kernel) = &self.schema.proof_kernel {
+        let proof_keys = if shortcut {
+            KeySupports::new()
+        } else if let Some(kernel) = &self.schema.proof_kernel {
             let eligible = |p: &Premise| p.supports_completion(self.schema.imports_resolved);
             let proof = read_incident(&touched, &pairs, eligible, stop)?;
             let mut proof_keys = base
-                .certificate
-                .as_ref()
+                .clash()
                 .map_or_else(KeySupports::new, |certificate| certificate.supports.clone());
             proof_keys.retain(|key, supports| retain_untouched(key, supports, &touched, &pairs));
             for name in touched.keys() {
@@ -979,6 +1007,12 @@ impl State {
             keys.clone()
         };
         let mut next = self.clone();
+        if let Some(model) = &self.model {
+            next.model = model.advance(model_changes, stop)?;
+            if next.model.is_none() {
+                return Ok(None);
+            }
+        }
         for (name, mut source) in touched {
             check_stop(stop)?;
             let exists = !source.facts.is_empty() || !source.fixed.is_empty();
@@ -987,16 +1021,36 @@ impl State {
             }
             next.sources.put(name, exists.then_some(source));
         }
-        let certificate =
-            (!proof_keys.is_empty()).then(|| Certificate::new(proof_keys, next.clone()));
-        next.assessment(
+        let certificate = (!proof_keys.is_empty()).then(|| {
+            next.model = None;
+            next.decline = None;
+            ClashCertificate::new(proof_keys, next.clone())
+        });
+        let mut read_full = false;
+        let assessment = next.assessment(
             keys,
             certificate,
             base.invalid,
             base.unresolved.clone(),
             stop,
-        )
-        .map(Some)
+            |next, omissions| {
+                if let Some(model) = &next.model {
+                    Ok(model.model(publication, omissions))
+                } else {
+                    use super::singleton::{Decline, eligible};
+                    // Guarded writes preserve a completed decline. A newly
+                    // eligible view still needs a check if the old one was skipped.
+                    read_full = eligible(omissions)
+                        && matches!(next.decline, None | Some(Decline::Ineligible));
+                    Ok(Err(next.decline.unwrap_or(Decline::Ineligible)))
+                }
+            },
+        )?;
+        Ok((!read_full).then_some(assessment))
+    }
+
+    pub(super) fn kept_budget(&self) -> &Arc<Budget> {
+        &self.schema.kept_budget
     }
 }
 

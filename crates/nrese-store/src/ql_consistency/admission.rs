@@ -100,14 +100,49 @@ struct Reader<'a> {
     disputed: BTreeSet<Term>,
     reading: Reading,
     data: Vec<DataAssertion>,
+    selected_data: Vec<SelectedData>,
 }
 
-pub(super) fn read(
-    ontology: &Ontology,
+pub(super) struct Selected<'a> {
+    pub(super) ontology: &'a Ontology,
+    pub(super) data: Vec<SelectedData>,
+}
+
+pub(super) struct SelectedData {
+    pub(super) axiom: usize,
+    pub(super) value: Option<nrese_xsd::owl::Value>,
+}
+
+pub(super) enum SelectedDelta {
+    Data(Term, Term, nrese_xsd::owl::Value),
+    Difference,
+}
+
+/// Read a touched assertion after the fixed-schema guard has checked its
+/// mapping and selected form. Data assertions keep their lexical term for
+/// support counting even when two spellings denote the same value.
+pub(super) fn selected_delta(
+    statement: Statement,
+    clause: &Clause,
+) -> Option<Option<SelectedDelta>> {
+    match clause {
+        Clause::ClassAssertion(..) | Clause::ObjectAssertion(..) => Some(None),
+        Clause::DataAssertion(_, _, value) => Some(Some(SelectedDelta::Data(
+            statement.triple[1],
+            statement.triple[2],
+            value.clone(),
+        ))),
+        Clause::Different(..) => Some(Some(SelectedDelta::Difference)),
+        _ => None,
+    }
+}
+
+pub(super) fn read<'a>(
+    ontology: &'a Ontology,
     name: &dyn Fn(Term) -> String,
     stop: &dyn Fn() -> bool,
     evidence: &dyn super::witness::Evidence,
-) -> crate::StoreResult<Reading> {
+) -> crate::StoreResult<(Reading, Selected<'a>)> {
     let mut reader = Reader {
         ontology,
         name,
@@ -121,6 +156,7 @@ pub(super) fn read(
         readings: BTreeSet::new(),
         reading: Reading::default(),
         data: Vec::new(),
+        selected_data: Vec::new(),
     };
     for (index, axiom) in ontology.axioms.iter().enumerate() {
         match axiom {
@@ -150,7 +186,13 @@ pub(super) fn read(
     reader.reading.data_checks = Some(data_checks);
     reader.reading.unstable.extend(reader.readings);
     reader.reading.unstable.extend(reader.disputed);
-    Ok(reader.reading)
+    Ok((
+        reader.reading,
+        Selected {
+            ontology,
+            data: reader.selected_data,
+        },
+    ))
 }
 
 impl Reader<'_> {
@@ -755,6 +797,10 @@ impl Reader<'_> {
                         .or_default()
                         .push(Cause::OmittedPositive);
                 }
+                self.selected_data.push(SelectedData {
+                    axiom: index,
+                    value: fact.value.clone(),
+                });
                 self.data.push(fact);
             }
             DifferentIndividuals(individuals) => {

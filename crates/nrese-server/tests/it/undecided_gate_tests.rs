@@ -26,6 +26,8 @@ const STUDENTS: &str = "SELECT ?s WHERE { ?s a <urn:ex:Student> }";
 const UNRELATED: &str = "SELECT ?s WHERE { ?s <urn:ex:unrelated> ?o }";
 const TURTLE: &str = "text/turtle";
 const SPARQL: &str = "application/sparql-query";
+// Two unused disjoint classes keep the fixture outside the singleton check
+// without adding a rewriting reason to any query below.
 const FIXTURE: &str = r#"
 @prefix : <urn:ex:> .
 @prefix owl: <http://www.w3.org/2002/07/owl#> .
@@ -37,6 +39,8 @@ const FIXTURE: &str = r#"
 :Course a owl:Class .
 :takesCourse a owl:ObjectProperty .
 :subOrganizationOf a owl:TransitiveProperty .
+:IsolatedA a owl:Class ; owl:disjointWith :IsolatedB .
+:IsolatedB a owl:Class .
 :alice a :Student .
 :bob a :Person ; :takesCourse :c .
 :c a :Course .

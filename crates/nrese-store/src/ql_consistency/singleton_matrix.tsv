@@ -1,0 +1,41 @@
+case	baseline verdict	baseline causes
+positive_omissions	Undecided	{OmittedPositive}
+empty_class	Undecided	{OmittedPositive}
+bottom_object_subproperty	Inconsistent	{OmittedPositive}
+bottom_data_subproperty	Inconsistent	{OmittedPositive}
+class_complement	Undecided	{OmittedPositive}
+data_complement	Undecided	{OmittedPositive, OmittedNegative}
+disjoint_classes	Undecided	{OmittedPositive}
+disjoint_union	Undecided	{OmittedPositive, OmittedNegative}
+disjoint_object_subproperty	Inconsistent	{OmittedPositive}
+disjoint_data_subproperty	Inconsistent	{OmittedPositive}
+irreflexive_self	Undecided	{OmittedPositive}
+asymmetric_symmetric_edge	Inconsistent	{OmittedPositive}
+negative_object_assertion	Undecided	{OmittedPositive, OmittedNegative}
+negative_data_assertion	Undecided	{OmittedPositive, OmittedNegative}
+different_individuals	Undecided	{OmittedPositive}
+zero_object_bound	Undecided	{OmittedPositive, OmittedNegative}
+two_object_successors	Undecided	{OmittedPositive, OmittedNegative}
+zero_on_transitive_role	Undecided	{OmittedPositive, GlobalRestriction}
+minimum_on_transitive_role	Undecided	{OmittedPositive, GlobalRestriction}
+exactly_two_data_values	Undecided	{OmittedPositive, OmittedNegative}
+range_mismatch	Inconsistent	{OmittedPositive}
+inherited_range_mismatch	Inconsistent	{OmittedPositive}
+universal_mismatch	Undecided	{OmittedPositive, OmittedNegative}
+has_value_mismatch	Undecided	{OmittedPositive, OmittedNegative}
+existential_range_mismatch	Inconsistent	{OmittedPositive}
+functional_property_two_values	Undecided	{OmittedPositive, OmittedNegative}
+functional_property_distinct_subjects	Undecided	{OmittedPositive, OmittedNegative}
+qualified_data_bound	Undecided	{OmittedPositive, OmittedNegative}
+unavailable_membership	Undecided	{OmittedPositive, Unsupported}
+property_kind_conflict	Undecided	{OmittedPositive, TwoKinds}
+unresolved_import	Undecided	{OmittedPositive, Unresolved}
+custom_rules	Undecided	{OmittedPositive, CustomRules}
+top_data_superproperty	Undecided	{OmittedPositive}
+functional_alias	Undecided	{OmittedPositive, OmittedNegative}
+unavailable_alias_identity	Undecided	{OmittedPositive, OmittedNegative, Unsupported}
+unavailable_alias_identity_with_difference	Undecided	{OmittedPositive, OmittedNegative, Unsupported}
+functional_distinct_values	Undecided	{OmittedPositive, OmittedNegative}
+negative_alias_assertion	Undecided	{OmittedPositive, OmittedNegative}
+property_chain	Undecided	{OmittedPositive}
+annotated_property_chain	Undecided	{OmittedPositive}

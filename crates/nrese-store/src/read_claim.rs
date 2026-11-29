@@ -203,7 +203,7 @@ impl StoreService {
         let snapshot = at.snapshot();
         let basis = at.base();
         let ql = super::Certificate::of(basis)
-            .and_then(|_| super::PublicationBasis::of(basis).and_then(|basis| basis.ql.as_deref()));
+            .and_then(|_| super::PublicationBasis::ql_at(basis).map(AsRef::as_ref));
         let ql_report = matches!(&evidence, Evidence::Publication(_))
             .then(|| ql.map(|ql| ql.report().clone()))
             .flatten();
@@ -325,7 +325,10 @@ impl StoreService {
                 let mut status = Completeness::under(regime);
                 entailment = match evidence {
                     _ if let Some(ql) = ql
-                        && ql.verdict == crate::ql_consistency::Verdict::Inconsistent =>
+                        && matches!(
+                            ql.decision,
+                            crate::ql_consistency::Decision::Inconsistent(_)
+                        ) =>
                     {
                         entailment_certificates =
                             ql.explanation(&|id| basis.decode(id)).into_iter().collect();
@@ -337,7 +340,7 @@ impl StoreService {
                         None
                     }
                     _ if let Some(ql) = ql
-                        && ql.verdict == crate::ql_consistency::Verdict::Undecided =>
+                        && matches!(ql.decision, crate::ql_consistency::Decision::Undecided(_)) =>
                     {
                         status.incomplete(
                             "consistency",
@@ -396,11 +399,11 @@ impl StoreService {
         }
         let dl_clash = matches!(claim.dl_verdict, Some(Verdict::Inconsistent));
         let lowers = claim.reported && (query.is_some() || printing.is_some());
-        let ql_reason = ql.and_then(|ql| match ql.verdict {
-            crate::ql_consistency::Verdict::Inconsistent => {
+        let ql_reason = ql.and_then(|ql| match ql.decision {
+            crate::ql_consistency::Decision::Inconsistent(_) => {
                 Some(if restricted { QL_SCOPE_HOLD } else { QL_CLASH }.to_owned())
             }
-            crate::ql_consistency::Verdict::Undecided if !restricted && !base.held => claim
+            crate::ql_consistency::Decision::Undecided(_) if !restricted && !base.held => claim
                 .consistency_reason()
                 .filter(|reason| {
                     reason.starts_with(QL_UNDECIDED) || reason.starts_with(QL_PREMISE_UNDECIDED)

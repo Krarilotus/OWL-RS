@@ -356,7 +356,7 @@ impl MutationPipeline {
                 materialisation.consistency = ql.report().clone();
             }
             let ql_refusal = ql.and_then(|candidate| {
-                let base = PublicationBasis::of(tx.base()).and_then(|basis| basis.ql.as_deref());
+                let base = PublicationBasis::ql_at(tx.base()).map(AsRef::as_ref);
                 self.store
                     .dispose(Route::QlCommit {
                         base,

@@ -5,6 +5,9 @@ use nrese_rdf::{Literal, NamedNode, NamedNodeRef};
 use nrese_rdf_io::{RdfFormat, RdfParser};
 use nrese_xsd::owl::Datatype;
 
+#[path = "singleton_publication_tests.rs"]
+mod singleton_publication_tests;
+
 const PREFIXES: &str = "
     @prefix : <http://example.com/> .
     @prefix rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#> .
@@ -70,7 +73,7 @@ fn maintenance_keeps_the_last_asserted_support() {
         custom_rules: false,
     };
     let mut assessment = decide(&store.engine().snapshot(), binding(), &|| false).unwrap();
-    assert_eq!(assessment.verdict, Verdict::Inconsistent);
+    assert_eq!(assessment.verdict(), Verdict::Inconsistent);
     let copies = graph_facts
         .iter()
         .filter(|quad| !quad.graph_name.is_default_graph());
@@ -78,10 +81,10 @@ fn maintenance_keeps_the_last_asserted_support() {
         let mut tx = store.engine().transaction();
         assert!(tx.remove(quad.as_ref()));
         let next = assessment
-            .maintain(&tx, &|| false)
+            .maintain(&tx, tx.asserted_identity_after(), &|| false)
             .unwrap()
             .expect("a fixed-schema edit");
-        assert_eq!(next.verdict, expected);
+        assert_eq!(next.verdict(), expected);
         next.assert_fresh(&decide(&tx.pending_snapshot(), binding(), &|| false).unwrap());
         tx.commit().unwrap();
         assessment = next;
@@ -109,7 +112,7 @@ fn maintenance_keeps_the_abstraction_at_the_touched_source() {
         custom_rules: false,
     };
     let before = decide(&store.engine().snapshot(), binding(), &|| false).unwrap();
-    assert_eq!(before.verdict, Verdict::Undecided);
+    assert_eq!(before.verdict(), Verdict::Undecided);
     let mut tx = store.engine().transaction();
     let fact = format!("{PREFIXES} :x a :A .");
     let quad = RdfParser::from_format(RdfFormat::Turtle)
@@ -119,10 +122,10 @@ fn maintenance_keeps_the_abstraction_at_the_touched_source() {
         .unwrap();
     tx.insert(quad.as_ref());
     let after = before
-        .maintain(&tx, &|| false)
+        .maintain(&tx, tx.asserted_identity_after(), &|| false)
         .unwrap()
         .expect("a fixed-schema edit");
-    assert_eq!(after.verdict, Verdict::Inconsistent);
+    assert_eq!(after.verdict(), Verdict::Inconsistent);
     after.assert_fresh(&decide(&tx.pending_snapshot(), binding(), &|| false).unwrap());
 }
 
@@ -169,8 +172,10 @@ fn maintenance_keeps_the_value_reading_before_helper_axioms() {
         let fact = format!("{PREFIXES} {target} :q \"4\"^^xsd:integer .");
         tx.insert(raw(&fact)[0].as_ref());
         let fresh = decide(&tx.pending_snapshot(), binding(), &|| false).unwrap();
-        assert_eq!(fresh.verdict, expected, "{constraint}");
-        let after = before.maintain(&tx, &|| false).unwrap();
+        assert_eq!(fresh.verdict(), expected, "{constraint}");
+        let after = before
+            .maintain(&tx, tx.asserted_identity_after(), &|| false)
+            .unwrap();
         if target == ":a" {
             after
                 .expect("the other source keeps its helper schema")
@@ -227,10 +232,10 @@ fn maintenance_keeps_an_annotation_write_local() {
             tx.insert(changes[1].as_ref());
         }
         let next = assessment
-            .maintain(&tx, &|| false)
+            .maintain(&tx, tx.asserted_identity_after(), &|| false)
             .unwrap()
             .expect("an annotation leaves W(S) unchanged");
-        assert_eq!(next.verdict, want);
+        assert_eq!(next.verdict(), want);
         next.assert_fresh(&decide(&tx.pending_snapshot(), binding(), &|| false).unwrap());
         tx.commit().unwrap();
         assessment = next;
@@ -264,12 +269,17 @@ fn check_shacl_reading(base: &str, delta: &str, expected: &[bool]) {
         let snapshot = tx.pending_snapshot();
         let fresh = decide(&snapshot, binding(), &|| false).unwrap();
         assert_eq!(
-            fresh.basis.contains(&StoreReading::UndeclaredProperty(
-                "http://www.w3.org/ns/shacl#path".to_owned()
-            )),
+            fresh
+                .exact_readings()
+                .unwrap()
+                .contains(&StoreReading::UndeclaredProperty(
+                    "http://www.w3.org/ns/shacl#path".to_owned()
+                )),
             undeclared
         );
-        let kept = before.maintain(&tx, &|| false).unwrap();
+        let kept = before
+            .maintain(&tx, tx.asserted_identity_after(), &|| false)
+            .unwrap();
         let next = if before.unchanged(&tx, &|| false).unwrap() {
             &before
         } else if let Some(kept) = &kept {
@@ -331,7 +341,7 @@ fn maintenance_recompiles_the_helper_schema_in_both_directions() {
         custom_rules: false,
     };
     let mut assessment = decide(&store.engine().snapshot(), binding(), &|| false).unwrap();
-    assert_eq!(assessment.verdict, Verdict::Undecided);
+    assert_eq!(assessment.verdict(), Verdict::Undecided);
     let initial_gaps = assessment.omissions.values.clone();
     for (insert, expected) in [(true, Verdict::Inconsistent), (false, Verdict::Undecided)] {
         let mut tx = store.engine().transaction();
@@ -340,9 +350,14 @@ fn maintenance_recompiles_the_helper_schema_in_both_directions() {
         } else {
             tx.remove(extra);
         }
-        assert!(assessment.maintain(&tx, &|| false).unwrap().is_none());
+        assert!(
+            assessment
+                .maintain(&tx, tx.asserted_identity_after(), &|| false)
+                .unwrap()
+                .is_none()
+        );
         let fresh = decide(&tx.pending_snapshot(), binding(), &|| false).unwrap();
-        assert_eq!(fresh.verdict, expected);
+        assert_eq!(fresh.verdict(), expected);
         if insert {
             assert!(!fresh.keys.is_empty());
         } else {
@@ -567,7 +582,7 @@ fn kept_budget_estimate_covers_a_mix_of_atoms() {
         Arc::clone(&kept),
     )
     .unwrap();
-    assert_eq!(assessment.verdict, Verdict::Consistent);
+    assert_eq!(assessment.verdict(), Verdict::Consistent);
     // Each row admits a named class, two existential role atoms, and a data atom.
     let atoms = 4 * SOURCES;
     let measured = kept.used().div_ceil(atoms);
@@ -584,19 +599,20 @@ fn verify(
     cause: Option<Cause>,
     failures: &mut Vec<String>,
 ) {
-    let certified = assessment.certificate.as_ref().is_some_and(|cert| {
+    let certified = assessment.clash().is_some_and(|cert| {
         !cert.keys.is_empty()
             && cert.keys.is_subset(&assessment.keys)
             && !cert.statements().is_empty()
     });
-    let matched = assessment.verdict == verdict
+    let matched = assessment.verdict() == verdict
         && (verdict == Verdict::Inconsistent) == certified
         && cause.is_none_or(|cause| assessment.omissions.causes.contains(&cause));
-    println!("{name}\t{verdict:?}\t{:?}\t{matched}", assessment.verdict);
+    println!("{name}\t{verdict:?}\t{:?}\t{matched}", assessment.verdict());
     if !matched {
         failures.push(format!(
             "{name}: expected {verdict:?} {cause:?}, got {:?} {:?}, certified={certified}",
-            assessment.verdict, assessment.omissions
+            assessment.verdict(),
+            assessment.omissions
         ));
     }
 }
@@ -613,6 +629,7 @@ fn decides_acceptance_cases_and_controls() {
         let name = row.next().unwrap();
         let (verdict, cause) = match row.next().unwrap() {
             "C" => (Consistent, None),
+            "CN" => (Consistent, Some(OmittedNegative)),
             "I" => (Inconsistent, None),
             "N" => (Undecided, Some(OmittedNegative)),
             "P" => (Undecided, Some(OmittedPositive)),
@@ -629,6 +646,9 @@ fn decides_acceptance_cases_and_controls() {
             &|| false,
         )
         .unwrap();
+        if let Decision::Singleton(model) = &result.decision {
+            assert!(singleton::replay::verifies(&snapshot, model), "{name}");
+        }
         verify(name, &result, verdict, cause, &mut failures);
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
@@ -665,7 +685,20 @@ fn decides_fixed_witnesses() {
                 value => panic!("invalid expected cause {value}"),
             })
             .collect();
-        let assessment = assess(row.next().unwrap());
+        let snapshot = dataset([row.next().unwrap()]);
+        let assessment = decide(
+            &snapshot,
+            Binding {
+                budget: &Budget::unlimited(),
+                unresolved: &BTreeSet::new(),
+                custom_rules: false,
+            },
+            &|| false,
+        )
+        .unwrap();
+        if let Decision::Singleton(model) = &assessment.decision {
+            assert!(singleton::replay::verifies(&snapshot, model), "{name}");
+        }
         verify(name, &assessment, verdict, None, &mut failures);
         if assessment.omissions.causes != causes {
             failures.push(format!(
@@ -677,6 +710,7 @@ fn decides_fixed_witnesses() {
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
+#[derive(Clone, Debug)]
 struct ValueWithMissingRead {
     term: Term,
     missing_membership: Option<Datatype>,
@@ -691,8 +725,12 @@ impl Evidence for ValueWithMissingRead {
         OwlValues.member(fact, expected)
     }
 
-    fn identical(&self, left: &DataAssertion, right: &DataAssertion) -> Option<bool> {
-        if self.missing_identity && [left.term, right.term].contains(&self.term) {
+    fn identical(
+        &self,
+        left: (Term, Option<&nrese_xsd::owl::Value>),
+        right: (Term, Option<&nrese_xsd::owl::Value>),
+    ) -> Option<bool> {
+        if self.missing_identity && [left.0, right.0].contains(&self.term) {
             return None;
         }
         OwlValues.identical(left, right)
@@ -826,11 +864,11 @@ fn keeps_known_evidence_when_another_value_read_is_unavailable() {
 fn removing_one_disjoint_property_assertion_repairs_equal_values() {
     let schema = format!("{DATA_PROPERTIES} {DATA_DISJOINT}");
     assert_eq!(
-        assess(&format!("{schema} {SAME_NUMBER}")).verdict,
+        assess(&format!("{schema} {SAME_NUMBER}")).verdict(),
         Verdict::Inconsistent
     );
     assert_eq!(
-        assess(&format!(r#"{schema} :a :p "1.0"^^xsd:decimal ."#)).verdict,
+        assess(&format!(r#"{schema} :a :p "1.0"^^xsd:decimal ."#)).verdict(),
         Verdict::Consistent
     );
 }
@@ -854,7 +892,7 @@ fn a_custom_program_withholds_a_positive_verdict_on_either_input_shape() {
             &|| false,
         )
         .unwrap();
-        assert_eq!(result.verdict, Verdict::Undecided);
+        assert_eq!(result.verdict(), Verdict::Undecided);
         assert_eq!(result.omissions.causes, [Cause::CustomRules].into());
     }
 }
@@ -876,8 +914,8 @@ fn a_second_empty_class_or_disjoint_pair_has_its_own_key() {
     for (base, extra, arity) in [(unary, ":a a :B .", 1), (binary, ":a :q :b .", 2)] {
         let before = assess(base);
         let after = assess(&format!("{base} {extra}"));
-        assert_eq!(before.verdict, Verdict::Inconsistent);
-        assert_eq!(after.verdict, Verdict::Inconsistent);
+        assert_eq!(before.verdict(), Verdict::Inconsistent);
+        assert_eq!(after.verdict(), Verdict::Inconsistent);
         assert!(before.keys.is_subset(&after.keys));
         assert_eq!(
             after
@@ -900,12 +938,12 @@ fn an_empty_datatype_requirement_preserves_the_other_ranges_key() {
         :a a owl:NamedIndividual, :A .";
     let string = ":d rdfs:range xsd:string .";
     let integer = ":d rdfs:range xsd:integer .";
-    assert_eq!(assess(base).verdict, Verdict::Consistent);
+    assert_eq!(assess(base).verdict(), Verdict::Consistent);
     let with_both = assess(&format!("{base} {string} {integer}"));
     let with_string = assess(&format!("{base} {string}"));
     let with_integer = assess(&format!("{base} {integer}"));
     for reduced in [&with_string, &with_integer] {
-        assert_eq!(reduced.verdict, Verdict::Inconsistent);
+        assert_eq!(reduced.verdict(), Verdict::Inconsistent);
         assert!(!reduced.keys.is_empty());
         assert!(reduced.keys.is_subset(&with_both.keys));
     }
@@ -930,9 +968,9 @@ fn a_local_contradiction_certifies_beside_an_unresolved_import() {
         &|| false,
     )
     .unwrap();
-    assert_eq!(result.verdict, Verdict::Inconsistent);
+    assert_eq!(result.verdict(), Verdict::Inconsistent);
     assert_eq!(result.unresolved, [missing].into());
-    assert!(result.certificate.is_some());
+    assert!(result.clash().is_some());
 }
 
 #[test]
@@ -1003,8 +1041,8 @@ fn two_routes_to_one_denial_keep_the_same_repair_key() {
     ] {
         let before = assess(base);
         let after = assess(&format!("{base} {extra}"));
-        assert_eq!(before.verdict, Verdict::Inconsistent);
-        assert_eq!(after.verdict, Verdict::Inconsistent);
+        assert_eq!(before.verdict(), Verdict::Inconsistent);
+        assert_eq!(after.verdict(), Verdict::Inconsistent);
         if before.keys.len() != 1 || before.keys != after.keys {
             failures.push(format!("{name}: {:?} -> {:?}", before.keys, after.keys));
         } else {
@@ -1023,29 +1061,29 @@ fn a_qualified_data_existential_is_admitted_on_the_left() {
     let result = assess("
         :d a owl:DatatypeProperty . :A a owl:Class .
         [ a owl:Restriction ; owl:onProperty :d ; owl:someValuesFrom xsd:integer ] rdfs:subClassOf :A .");
-    assert_eq!(result.verdict, Verdict::Consistent);
+    assert_eq!(result.verdict(), Verdict::Consistent);
     assert!(result.omissions.causes.is_empty());
 }
 
 #[test]
 fn consistency_names_undeclared_property_and_single_repeated_operand() {
     let inferred = assess(":p rdfs:domain :C . :a :p :b .");
-    assert_eq!(inferred.verdict, Verdict::Consistent);
+    assert_eq!(inferred.verdict(), Verdict::Consistent);
     let repeated = assess(":C a owl:Class ; owl:disjointWith :C .");
-    assert_eq!(repeated.verdict, Verdict::Consistent);
+    assert_eq!(repeated.verdict(), Verdict::Consistent);
     let multiple = assess("[] a owl:AllDifferent ; owl:members (:a :a :b) .");
-    assert_eq!(multiple.verdict, Verdict::Consistent);
-    assert!(multiple.basis.is_empty());
+    assert_eq!(multiple.verdict(), Verdict::Consistent);
+    assert!(multiple.exact_readings().unwrap().is_empty());
     assert_eq!(
-        inferred.basis,
+        *inferred.exact_readings().unwrap(),
         [StoreReading::UndeclaredProperty(
             "http://example.com/p".into()
         )]
         .into()
     );
-    assert_eq!(repeated.basis.len(), 1);
+    assert_eq!(repeated.exact_readings().unwrap().len(), 1);
     assert!(matches!(
-        repeated.basis.first(),
+        repeated.exact_readings().unwrap().first(),
         Some(StoreReading::RepeatedOperand(_))
     ));
 }
@@ -1068,8 +1106,8 @@ fn a_guard_excludes_a_reading_that_an_unresolved_import_could_change() {
     )
     .unwrap();
     assert!(!result.keys.is_empty(), "the full reading clashes");
-    assert_eq!(result.verdict, Verdict::Undecided);
-    assert!(result.certificate.is_none());
+    assert_eq!(result.verdict(), Verdict::Undecided);
+    assert!(result.clash().is_none());
 }
 
 #[test]
@@ -1081,8 +1119,8 @@ fn a_guard_excludes_a_premise_that_names_a_disputed_class() {
     );
     assert!(!result.keys.is_empty(), "the full reading clashes");
     assert!(result.omissions.causes.contains(&Cause::TwoKinds));
-    assert_eq!(result.verdict, Verdict::Undecided);
-    assert!(result.certificate.is_none());
+    assert_eq!(result.verdict(), Verdict::Undecided);
+    assert!(result.clash().is_none());
 }
 
 #[test]
@@ -1116,8 +1154,8 @@ fn opaque_value_helper_keys_are_stable_across_dictionary_orders() {
         )
         .unwrap()
     });
-    assert_eq!(first.verdict, Verdict::Inconsistent);
-    assert_eq!(second.verdict, Verdict::Inconsistent);
+    assert_eq!(first.verdict(), Verdict::Inconsistent);
+    assert_eq!(second.verdict(), Verdict::Inconsistent);
     assert_eq!(first.keys, second.keys);
     assert_eq!(first.supports, second.supports);
 }
@@ -1130,8 +1168,8 @@ fn a_witness_class_keeps_its_repair_key_when_operands_change_order() {
              :C a owl:Class . :x a _:ab, :C ."
         ))
     });
-    assert_eq!(first.verdict, Verdict::Inconsistent);
-    assert_eq!(second.verdict, Verdict::Inconsistent);
+    assert_eq!(first.verdict(), Verdict::Inconsistent);
+    assert_eq!(second.verdict(), Verdict::Inconsistent);
     assert!(!first.keys.is_empty());
     assert_eq!(first.keys, second.keys);
 }
@@ -1166,7 +1204,8 @@ fn a_certificate_names_its_assertion_range_and_exact_value_reads() {
     let value =
         Literal::new_typed_literal(decimal, NamedNode::new_unchecked(Datatype::Decimal.iri()));
     let value = snapshot.lookup(value.as_ref().into()).unwrap().raw();
-    let cert = assess_snapshot(&snapshot).certificate.unwrap();
+    let assessment = assess_snapshot(&snapshot);
+    let cert = assessment.clash().unwrap();
     assert!(
         cert.value_reads()
             .contains(&ValueRead::Membership(value, Datatype::Integer, false))
@@ -1183,7 +1222,8 @@ fn a_certificate_names_its_assertion_range_and_exact_value_reads() {
     assert!(cert.statements().iter().any(|s| s.triple == [a, p, value]));
 
     let snapshot = dataset([format!("{DATA_PROPERTIES} {DATA_DISJOINT} {SAME_NUMBER}")]);
-    let cert = assess_snapshot(&snapshot).certificate.unwrap();
+    let assessment = assess_snapshot(&snapshot);
+    let cert = assessment.clash().unwrap();
     let values = [("1.0", Datatype::Decimal), ("01", Datatype::Integer)].map(|(text, datatype)| {
         let literal = Literal::new_typed_literal(text, NamedNode::new_unchecked(datatype.iri()));
         snapshot.lookup(literal.as_ref().into()).unwrap().raw()
@@ -1226,7 +1266,7 @@ fn value_gaps_name_both_literals_whose_identity_was_unavailable() {
             [Cause::Unsupported].into(),
         )
     });
-    assert_eq!(result.verdict, Verdict::Undecided);
+    assert_eq!(result.verdict(), Verdict::Undecided);
     assert_eq!(result.omissions.values, expected.into());
 }
 
@@ -1255,7 +1295,7 @@ fn a_stray_typing_diagnostic_leaves_unrelated_class_assertions_eligible() {
         };
         iri.into_string()
     };
-    let reading = admission::read(&ontology, &name, &|| false, &OwlValues).unwrap();
+    let (reading, _) = admission::read(&ontology, &name, &|| false, &OwlValues).unwrap();
     assert!(reading.omissions.causes.contains(&Cause::Residue));
     let clauses = reading
         .premises
@@ -1274,6 +1314,11 @@ fn a_language_tagged_value_keeps_its_builtin_datatype() {
         :p a owl:DatatypeProperty ; rdfs:range rdf:langString .
         :a a owl:NamedIndividual ; :p \"hello\"@en .",
     );
-    assert_eq!(result.verdict, Verdict::Undecided, "{:?}", result.omissions);
+    assert_eq!(
+        result.verdict(),
+        Verdict::Undecided,
+        "{:?}",
+        result.omissions
+    );
     assert!(result.omissions.causes.contains(&Cause::GlobalRestriction));
 }

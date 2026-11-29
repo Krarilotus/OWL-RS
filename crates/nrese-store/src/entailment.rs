@@ -38,7 +38,7 @@ use nrese_sparql::{QueryOptions, QueryResults};
 use nrese_sparql_syntax::SparqlParser;
 
 use crate::error::{StoreError, StoreResult};
-use crate::ql_consistency::{Refutation, Verdict as QlVerdict};
+use crate::ql_consistency::{Decision as QlDecision, Refutation};
 use crate::service::{Certificate, Evidence, Premise, RulesEntailment, StoreService};
 
 /// Why a conclusion is entailed, or that it isn't.
@@ -152,9 +152,9 @@ impl StoreService {
                     "OWL 2 QL entailment is available on the primary".to_owned(),
                 ));
             }
-            let ql = crate::service::PublicationBasis::of(at).and_then(|basis| basis.ql.as_deref());
+            let ql = crate::service::PublicationBasis::ql_at(at).map(AsRef::as_ref);
             match ql {
-                Some(ql) if ql.verdict != QlVerdict::Inconsistent => {
+                Some(ql) if !matches!(ql.decision, QlDecision::Inconsistent(_)) => {
                     self.shown_by_rules(at, program, &split(conclusion), Some(ql))?
                 }
                 _ => RulesEntailment::Undecided("no certified OWL 2 QL premise".to_owned()),
@@ -192,7 +192,7 @@ impl StoreService {
         split: &Split,
         ql: Option<&crate::ql_consistency::QlAssessment>,
     ) -> StoreResult<RulesEntailment> {
-        let undecided_ql = ql.is_some_and(|ql| ql.verdict == QlVerdict::Undecided);
+        let outside_exact = ql.is_some_and(|ql| !matches!(ql.decision, QlDecision::Exact(_)));
         let watched = std::cell::OnceCell::new();
         let memory = || watched.get_or_init(|| self.memory_stop());
         let stop = || memory().exceeded();
@@ -208,7 +208,7 @@ impl StoreService {
             for triple in &split.positive {
                 match ql.named_class(triple, &stop).map_err(reading_error)? {
                     Some(true) => {}
-                    Some(false) if undecided_ql => return Ok(RulesEntailment::Closure(false)),
+                    Some(false) if outside_exact => return Ok(RulesEntailment::Closure(false)),
                     Some(false) => return Ok(RulesEntailment::QlCountermodel),
                     None => unclassified.push(triple.clone()),
                 }
@@ -218,8 +218,8 @@ impl StoreService {
         } else {
             &split.positive
         };
-        // An undecided basis needs a completion-safe proof for every conjunct.
-        let asked = positives.is_empty() || (!undecided_ql && self.ask(at, positives)?);
+        // Outside exact admission each conjunct needs a completion-safe proof.
+        let asked = positives.is_empty() || (!outside_exact && self.ask(at, positives)?);
         #[cfg(test)]
         crate::service::hooks::run(&crate::service::hooks::BETWEEN_ENTAILMENT_HALVES);
         if !asked {
@@ -227,7 +227,7 @@ impl StoreService {
         }
         let mut certificates = Vec::new();
         for opposite in &split.refutations {
-            if undecided_ql && matches!(opposite, Opposite::Equality(_)) {
+            if outside_exact && matches!(opposite, Opposite::Equality(_)) {
                 return Ok(RulesEntailment::Closure(false));
             }
             let evidence = match ql {
@@ -237,7 +237,7 @@ impl StoreService {
                         .map_err(reading_error)?;
                     match candidate {
                         Refutation::Clash(proof) => RulesEntailment::QlRefuted(vec![proof]),
-                        Refutation::NoClash if undecided_ql => RulesEntailment::Closure(false),
+                        Refutation::NoClash if outside_exact => RulesEntailment::Closure(false),
                         Refutation::NoClash => RulesEntailment::QlCountermodel,
                         Refutation::Outside => RulesEntailment::Undecided(
                             "the opposite needs a different OWL 2 QL schema or admission"
@@ -254,7 +254,7 @@ impl StoreService {
             }
         }
         if certificates.is_empty() {
-            Ok(if undecided_ql {
+            Ok(if outside_exact {
                 RulesEntailment::QlProved
             } else {
                 RulesEntailment::Closure(true)

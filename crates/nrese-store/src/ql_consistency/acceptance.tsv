@@ -25,7 +25,7 @@ equality would join disjoint memberships	P	:A a owl:Class ; owl:disjointWith :B 
 distinct values on disjoint data properties	C	:p a owl:DatatypeProperty ; owl:propertyDisjointWith :q . :q a owl:DatatypeProperty . :a :p "1"^^xsd:integer ; :q "2"^^xsd:integer .
 disjoint class without universal range	C	:B a owl:Class ; owl:disjointWith :C . :C a owl:Class . :x a :C .
 unrelated object assertion	C	:p a owl:ObjectProperty . :x :p :y .
-data universal with no incompatible value	N	:d a owl:DatatypeProperty . :C a owl:Class ; rdfs:subClassOf [ a owl:Restriction ; owl:onProperty :d ; owl:allValuesFrom xsd:integer ] . :a a :C .
+data universal with no incompatible value	CN	:d a owl:DatatypeProperty . :C a owl:Class ; rdfs:subClassOf [ a owl:Restriction ; owl:onProperty :d ; owl:allValuesFrom xsd:integer ] . :a a :C .
 has-value schema without a member	N	:d a owl:DatatypeProperty ; rdfs:range xsd:integer . :C a owl:Class ; owl:equivalentClass [ a owl:Restriction ; owl:onProperty :d ; owl:hasValue "x" ] .
 two distinct named individuals	C	[] a owl:AllDifferent ; owl:members ( :a :b ) .
 repeated individual with two distinct operands	C	[] a owl:AllDifferent ; owl:members ( :a :a :b ) .

@@ -1024,7 +1024,8 @@ fn a_complement_with_an_undecided_opposite_gives_its_cause() {
     let (store, _reasoning) = rebuilt(
         mode,
         QlRewritingMode::Auto,
-        ":Item a owl:Class . :p a owl:TransitiveProperty .",
+        ":Item a owl:Class ; owl:disjointWith :Other . :Other a owl:Class .
+         :p a owl:TransitiveProperty .",
     );
     let conclusion = complement_assertion("http://example.com/Item");
     let answer = store.entails(program(mode), &conclusion);
