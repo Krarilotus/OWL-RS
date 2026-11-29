@@ -69,7 +69,7 @@ use crate::index::{CompactionPolicy, IndexVersion, Layout};
 use crate::quad::{EncodedQuad, EncodedTriple};
 use crate::term::{Dictionary, DictionaryStats, TermId};
 
-pub use bulk::{BulkLoad, BulkMode, Rematerialisation};
+pub use bulk::{BulkLoad, BulkMode, Prepared, Rematerialisation};
 pub use corpora::{CorpusTuning, DEFAULT_READER_CORPUS_BYTES, TextCorpusStats};
 pub use equality::Classes as EqualityClasses;
 pub use pending_traits::{PendingView, PendingWrite};
