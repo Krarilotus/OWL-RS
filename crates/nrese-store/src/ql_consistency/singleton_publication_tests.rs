@@ -592,7 +592,7 @@ fn individual_difference_tracks_graph_copies_locally() {
     let difference = raw_quads(DISTINCT).remove(0);
     let mut copy = difference.clone();
     copy.graph_name = NamedNode::new_unchecked("http://example.com/g").into();
-    check_difference_trace(
+    check_local_assertion_trace(
         "",
         &[
             (true, difference.clone(), Verdict::Undecided),
@@ -608,10 +608,20 @@ fn individual_difference_tracks_graph_copies_locally() {
 #[test]
 fn individual_difference_keeps_unrelated_fact_writes_local() {
     let assertion = raw_quads(":a a :A .").remove(0);
-    check_difference_trace(DISTINCT, &[(true, assertion, Verdict::Undecided)]);
+    check_local_assertion_trace(DISTINCT, &[(true, assertion, Verdict::Undecided)]);
 }
 
-fn check_difference_trace(initial: &str, edits: &[(bool, nrese_rdf::Quad, Verdict)]) {
+/// The timestamp is well typed, but the value reader cannot represent its
+/// precision. An unrelated edge preserves that obstacle to the model.
+#[test]
+fn unavailable_literal_keeps_unrelated_fact_writes_local() {
+    let initial = r#":d a owl:DatatypeProperty .
+        :x :d "2000-01-01T00:00:00.0000000000000000002Z"^^xsd:dateTimeStamp ."#;
+    let edge = raw_quads(":y :p :x .").remove(0);
+    check_local_assertion_trace(initial, &[(true, edge, Verdict::Undecided)]);
+}
+
+fn check_local_assertion_trace(initial: &str, edits: &[(bool, nrese_rdf::Quad, Verdict)]) {
     let store = store(
         StoreConfig::in_memory(),
         &format!("{SINGLETON_SCHEMA} {initial}"),

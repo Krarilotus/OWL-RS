@@ -637,6 +637,7 @@ struct Draft {
 pub(crate) enum Decline {
     Schema,
     Assertion,
+    UnreadableData,
     Ineligible,
     Identity,
     Values,
@@ -889,7 +890,7 @@ fn prepare(
         let Axiom::DataPropertyAssertion(property, _, term) = ontology.axioms[fact.axiom] else {
             unreachable!("admission selects the data assertions");
         };
-        let v = fact.value.as_ref().ok_or(Decline::Assertion)?;
+        let v = fact.value.as_ref().ok_or(Decline::UnreadableData)?;
         let supports = ontology.sources[fact.axiom].len();
         if supports == 0 {
             return Err(Decline::Assertion);

@@ -1038,9 +1038,13 @@ impl State {
                     Ok(model.model(publication, omissions))
                 } else {
                     use super::singleton::{Decline, eligible};
-                    // A fixed-schema edit cannot remove this obstacle. After
-                    // an assertion decline or a skipped check, try the whole view.
-                    read_full = eligible(omissions) && next.decline != Some(Decline::Schema);
+                    // The fact guard requires an exact data value and preserves
+                    // the schema. Either obstacle survives a guarded write.
+                    read_full = eligible(omissions)
+                        && !matches!(
+                            next.decline,
+                            Some(Decline::Schema | Decline::UnreadableData)
+                        );
                     Ok(Err(next.decline.unwrap_or(Decline::Ineligible)))
                 }
             },
