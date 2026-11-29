@@ -420,6 +420,16 @@ pub(crate) fn hazards(
     read: &Read<'_>,
     basic: &dyn Fn(u32) -> Basic,
 ) -> Hazards {
+    hazards_with_edges(o, types, read, basic, directed_edges)
+}
+
+fn hazards_with_edges(
+    o: &Ontology,
+    types: &[Type],
+    read: &Read<'_>,
+    basic: &dyn Fn(u32) -> Basic,
+    directed_edges: impl Fn(&Ontology, &Axiom) -> DirectedEdges,
+) -> Hazards {
     let (unread, rl) = (read.unread, read.rl);
     let mut found: Vec<Hazard> = Vec::new();
     // Properties connected by inclusions, inverses, equivalences and chains.
@@ -795,18 +805,34 @@ pub(crate) fn hazards(
     // axiom back to its premise, which holds wherever its conclusion is missed. A term
     // reached through another axiom follows every axiom, its seed's included.
     // Built only for seeds to walk from: without an uncovered conclusion, nothing.
-    let mut forward: HashMap<Term, Vec<(usize, Term)>> = HashMap::new();
+    let mut forward: HashMap<Term, Vec<(usize, ForwardTarget)>> = HashMap::new();
+    let mut equivalences = HashMap::new();
     let axioms = match outside.is_empty() {
         true => &[][..],
         false => &o.axioms[..],
     };
     for (i, axiom) in axioms.iter().enumerate() {
-        for (premise, conclusion) in directed_edges(o, axiom) {
-            for &a in &premise {
-                forward
-                    .entry(a)
-                    .or_default()
-                    .extend(conclusion.iter().map(|&c| (i, c)));
+        match directed_edges(o, axiom) {
+            DirectedEdges::Pairs(pairs) => {
+                for (premise, conclusion) in pairs {
+                    for a in premise {
+                        forward
+                            .entry(a)
+                            .or_default()
+                            .extend(conclusion.iter().map(|&c| (i, ForwardTarget::Term(c))));
+                    }
+                }
+            }
+            DirectedEdges::Equivalence(operands) => {
+                for (premise, _) in &operands {
+                    for &a in premise {
+                        let targets = forward.entry(a).or_default();
+                        if targets.last().is_none_or(|&(j, _)| i != j) {
+                            targets.push((i, ForwardTarget::Equivalence));
+                        }
+                    }
+                }
+                equivalences.insert(i, operands);
             }
         }
     }
@@ -828,14 +854,24 @@ pub(crate) fn hazards(
         if global.is_none() {
             global = equating.get(&t).copied();
         }
-        for &(j, u) in forward.get(&t).into_iter().flatten() {
-            if Some(j) == skip {
-                continue;
-            }
+        let mut reach = |u| {
             // Reached through another axiom: every edge from it, once.
             if reached.get(&u) != Some(&None) {
                 reached.insert(u, None);
                 queue.push_back((u, h, None));
+            }
+        };
+        for &(j, target) in forward.get(&t).into_iter().flatten() {
+            if Some(j) == skip {
+                continue;
+            }
+            match target {
+                ForwardTarget::Term(u) => reach(u),
+                ForwardTarget::Equivalence => {
+                    if let Some(operands) = equivalences.remove(&j) {
+                        reach_equivalence(&operands, t, &mut reach);
+                    }
+                }
             }
         }
     }
@@ -846,11 +882,43 @@ pub(crate) fn hazards(
     }
 }
 
-/// An axiom's links from its premise terms to its conclusion terms, one per direction:
-/// a subclass, domain or range axiom one way, each ordered pair of an equivalence on its
-/// own, property inclusions, inverses and equivalences as they link. Assertions have
-/// none.
-fn directed_edges(o: &Ontology, axiom: &Axiom) -> Vec<(Vec<Term>, Vec<Term>)> {
+type DirectedLink = (Vec<Term>, Vec<Term>);
+
+enum DirectedEdges {
+    Pairs(Vec<DirectedLink>),
+    Equivalence(Vec<DirectedLink>),
+}
+
+#[derive(Clone, Copy)]
+enum ForwardTarget {
+    Term(Term),
+    Equivalence,
+}
+
+/// Visit the first occurrences of the old ordered pairs' conclusions for `term`.
+fn reach_equivalence(operands: &[DirectedLink], term: Term, mut reach: impl FnMut(Term)) {
+    let Some(((first, _), rest)) = operands.split_first() else {
+        return;
+    };
+    // The pairs starting at the first operand can read the term on either side.
+    let in_first = first.contains(&term);
+    for (premise, conclusion) in rest {
+        if in_first || premise.contains(&term) {
+            conclusion.iter().copied().for_each(&mut reach);
+        }
+    }
+    // If the term is in the first operand, only its conclusions are new. Otherwise
+    // the first operand containing the term can reach all operands in order: its own
+    // conclusions were already reached above. Every conclusion is now fully reached,
+    // so subsequent visits to this equivalence have no effect.
+    for (_, conclusion) in operands {
+        conclusion.iter().copied().for_each(&mut reach);
+    }
+}
+
+/// An axiom's links from terms it reads to terms it can add positive facts on.
+/// Class equivalences store their operands in order and share their conclusions.
+fn directed_edges(o: &Ontology, axiom: &Axiom) -> DirectedEdges {
     // Premises by every term they read, the conclusion's own included: `A ⊑ ∀R.B`
     // reads `R`, so an `R` edge missed misses a `B`. Conclusions by the terms they
     // can add positive facts on (`profile::positive_terms`: `∀R.D` adds none on
@@ -867,20 +935,30 @@ fn directed_edges(o: &Ontology, axiom: &Axiom) -> Vec<(Vec<Term>, Vec<Term>)> {
         crate::profile::positive_terms(o, e, positive, &mut out);
         out
     };
-    let pairs = |v: &[ExprId], positive: bool| -> Vec<(Vec<Term>, Vec<Term>)> {
-        v.iter()
-            .flat_map(|&a| v.iter().filter(move |&&b| b != a).map(move |&b| (a, b)))
-            .map(|(a, b)| (t(&[a, b]), c(b, positive)))
-            .collect()
-    };
     let with = |mut premise: Vec<Term>, e: ExprId| {
         premise.extend(t(&[e]));
         premise
     };
-    match axiom {
+    DirectedEdges::Pairs(match axiom {
         Axiom::SubClassOf(l, r) => vec![(t(&[*l, *r]), c(*r, true))],
-        Axiom::EquivalentClasses(v) => pairs(v, true),
-        Axiom::DisjointClasses(v) => pairs(v, false),
+        Axiom::EquivalentClasses(v) => {
+            let mut seen = HashSet::new();
+            let mut operands: Vec<_> = v
+                .iter()
+                .copied()
+                .filter(|&e| seen.insert(e))
+                .map(|e| (t(&[e]), c(e, true)))
+                .collect();
+            if operands.len() < 2 {
+                operands.clear();
+            }
+            return DirectedEdges::Equivalence(operands);
+        }
+        Axiom::DisjointClasses(v) => v
+            .iter()
+            .flat_map(|&a| v.iter().filter(move |&&b| b != a).map(move |&b| (a, b)))
+            .map(|(a, b)| (t(&[a, b]), c(b, false)))
+            .collect(),
         Axiom::DisjointUnion(class, parts) => parts
             .iter()
             .flat_map(|&p| {
@@ -910,7 +988,7 @@ fn directed_edges(o: &Ontology, axiom: &Axiom) -> Vec<(Vec<Term>, Vec<Term>)> {
         Axiom::SubDataPropertyOf(a, b) => vec![(vec![*a], vec![*b])],
         Axiom::EquivalentDataProperties(ps) => vec![(ps.clone(), ps.clone())],
         _ => Vec::new(),
-    }
+    })
 }
 
 /// For an axiom `l ⊑ r` whose left side any individual may be in with none of its terms,
@@ -1131,6 +1209,155 @@ fn nnf(
         }
         if inside {
             stack.push((*f, true, bounded));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::ObjProp;
+
+    #[test]
+    fn equivalence_edges_grow_linearly() {
+        let size: Term = 10_000;
+        let mut ontology = Ontology::default();
+        let axiom = Axiom::EquivalentClasses(
+            (0..size)
+                .map(|term| ExprId(ontology.classes.intern(ClassExpr::Class(term))))
+                .collect(),
+        );
+        let records = match directed_edges(&ontology, &axiom) {
+            DirectedEdges::Pairs(records) | DirectedEdges::Equivalence(records) => records.len(),
+        };
+        assert!(
+            records <= size as usize,
+            "expected at most {size} equivalence edge records, got {records}"
+        );
+    }
+
+    fn pair_list(o: &Ontology, axiom: &Axiom) -> DirectedEdges {
+        let Axiom::EquivalentClasses(operands) = axiom else {
+            return directed_edges(o, axiom);
+        };
+        DirectedEdges::Pairs(
+            operands
+                .iter()
+                .flat_map(|&a| {
+                    operands
+                        .iter()
+                        .filter(move |&&b| b != a)
+                        .map(move |&b| (a, b))
+                })
+                .map(|(a, b)| {
+                    let (mut premise, mut conclusion) = (Vec::new(), Vec::new());
+                    terms(o, a, &mut premise);
+                    terms(o, b, &mut premise);
+                    crate::profile::positive_terms(o, b, true, &mut conclusion);
+                    (premise, conclusion)
+                })
+                .collect(),
+        )
+    }
+
+    #[test]
+    fn equivalence_groups_preserve_hazards_from_ordered_pairs() {
+        use Axiom::*;
+        let mut ontology = Ontology::default();
+        let mut class = |expr| ExprId(ontology.classes.intern(expr));
+        let [a, b, c, d, e, f, g] =
+            std::array::from_fn(|term| class(ClassExpr::Class(term as Term)));
+        let (p, q, r, s) = (
+            ObjProp::Named(10),
+            ObjProp::Named(11),
+            ObjProp::Named(12),
+            ObjProp::Named(13),
+        );
+        let thing = class(ClassExpr::Thing);
+        let nothing = class(ClassExpr::Nothing);
+        let first = class(ClassExpr::Some(p, thing));
+        let shared = class(ClassExpr::Some(q, a));
+        let read_only = class(ClassExpr::All(r, a));
+        let not_c = class(ClassExpr::Not(c));
+        let seed = class(ClassExpr::Or(vec![a, nothing]));
+        let other_seed = class(ClassExpr::Or(vec![b, nothing]));
+
+        // With only the first seed, the pair from the first operand to the
+        // shared operand reaches q before p, selecting q as the global reason.
+        ontology.axioms = vec![
+            EquivalentClasses(vec![first, shared, a]),
+            SubClassOf(d, seed),
+            ObjectCharacteristic(Characteristic::Functional, p),
+            ObjectCharacteristic(Characteristic::Functional, q),
+        ];
+        let unread = Default::default();
+        let read = Read {
+            unread: &unread,
+            partial: &[1],
+            rl: false,
+        };
+        let basic = |_| unreachable!("the test has no anonymous types");
+        assert_eq!(
+            hazards(&ontology, &[], &read, &basic).global,
+            Some(Hazard::Functional(q.named()))
+        );
+
+        // Mix overlapping equivalences with all the other forward edge forms.
+        // Vary operand and axiom order, and whether the equivalence is itself a seed.
+        let mut operands = vec![first, shared, a, read_only];
+        for _ in 0..operands.len() {
+            operands.rotate_left(1);
+            ontology.axioms = vec![
+                SubClassOf(d, seed),
+                EquivalentClasses(operands.clone()),
+                EquivalentClasses(vec![a, b, not_c]),
+                EquivalentClasses(vec![f, f]),
+                EquivalentClasses(vec![e, e, g, e]),
+                DisjointClasses(vec![c, not_c, f]),
+                DisjointUnion(d, vec![e, f]),
+                SubClassOf(e, g),
+                ObjectPropertyDomain(q, b),
+                ObjectPropertyRange(r, c),
+                DataPropertyDomain(20, a),
+                SubObjectPropertyOf(vec![p, q], r),
+                EquivalentObjectProperties(vec![q, s]),
+                InverseObjectProperties(r, s),
+                SubDataPropertyOf(20, 21),
+                EquivalentDataProperties(vec![21, 22]),
+                ObjectCharacteristic(Characteristic::Functional, p),
+                ObjectCharacteristic(Characteristic::Functional, q),
+                SubClassOf(d, other_seed),
+            ];
+            for reverse in [false, true] {
+                if reverse {
+                    ontology.axioms.reverse();
+                }
+                let last = ontology.axioms.len() - 1;
+                let equivalence = if reverse { last - 1 } else { 1 };
+                for rl in [false, true] {
+                    for partial in [&[0][..], &[equivalence][..], &[0, equivalence, last][..]] {
+                        let read = Read {
+                            unread: &unread,
+                            partial,
+                            rl,
+                        };
+                        let expected = hazards_with_edges(&ontology, &[], &read, &basic, pair_list);
+                        let actual = hazards(&ontology, &[], &read, &basic);
+                        assert_eq!(
+                            actual.constructs, expected.constructs,
+                            "{operands:?} {reverse} {rl} {partial:?}"
+                        );
+                        assert_eq!(
+                            actual.affected, expected.affected,
+                            "{operands:?} {reverse} {rl} {partial:?}"
+                        );
+                        assert_eq!(
+                            actual.global, expected.global,
+                            "{operands:?} {reverse} {rl} {partial:?}"
+                        );
+                    }
+                }
+            }
         }
     }
 }
