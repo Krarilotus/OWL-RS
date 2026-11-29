@@ -218,6 +218,47 @@ fn a_header_statement_is_an_annotation_only_by_its_property() {
     assert!(diagnostics.is_empty(), "{diagnostics:?}");
 }
 
+/// Spec (*Mapping to RDF* Tables 4 and 10, W3C FS2RDF-ontology-annotation-annotation-ar):
+/// an anonymous ontology's undeclared header property reads as an annotation alongside
+/// logical assertions with declared properties, even when its type statement comes last.
+#[test]
+fn an_anonymous_header_keeps_its_annotation_among_logical_statements() {
+    let mut table = Table::default();
+    let mut statements = load(
+        &mut table,
+        r#"
+        ex:p a owl:ObjectProperty . ex:d a owl:DatatypeProperty .
+        _:ont ex:note "n" ; ex:d "v" ; a owl:Ontology .
+        "#,
+    );
+    let [header, note, _] = statements[2].triple;
+    let [_, data, value] = statements[3].triple;
+    let property = statements[0].triple[0];
+    let mut typing = statements.pop().expect("ontology type");
+    typing.graph = table.iri_id(&format!("{}header", super::EX));
+    use nrese_owl::Axiom::{DataPropertyAssertion, Declaration, ObjectPropertyAssertion};
+    let mut expected = vec![
+        Declaration(EntityKind::ObjectProperty, property),
+        Declaration(EntityKind::DataProperty, data),
+        DataPropertyAssertion(data, header, value),
+    ];
+    for i in 0..512 {
+        let object = table.iri_id(&format!("{}spoke{i}", super::EX));
+        statements.push(super::Statement {
+            triple: [header, property, object],
+            graph: 0,
+        });
+        expected.push(ObjectPropertyAssertion(property, header, object));
+    }
+    statements.push(typing);
+    expected.sort_unstable();
+
+    let ontology = read(&statements, &table);
+    assert_eq!(ontology.axioms, expected);
+    assert_eq!(ontology.annotation_uses, [note].into());
+    assert_eq!(ontology.annotations, 2);
+}
+
 /// Spec (*Mapping to RDF* Tables 10 and 17, §3.2.5): the properties of the statements read
 /// past as annotations, of an annotated axiom's reification but its vocabulary, and of an
 /// annotation property's sub-property axiom, are annotation properties' uses; the
