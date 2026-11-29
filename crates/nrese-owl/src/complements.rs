@@ -20,8 +20,11 @@
 
 use std::collections::{HashMap, HashSet};
 
+use nrese_exec::Stop;
+
 use crate::mapping::Ontology;
 use crate::model::{Axiom, ClassExpr, DataRange, ExprId, ObjProp, RangeId, Term};
+use crate::poll::Poll;
 
 /// What a restriction says, up to its polarity: at least `n` successors over the
 /// property in the filler (`Not`: in the filler's complement).
@@ -93,8 +96,10 @@ struct Definition {
     positive: bool,
 }
 
-/// `ontology` with its complementary definitions rewritten; `None` where it has none.
-pub(crate) fn rewrite(ontology: &Ontology) -> Option<Ontology> {
+/// `ontology` with its complementary definitions rewritten; `None` where it has none. Each
+/// axiom read, operand of an equivalence, candidate pair and copied part a unit of `poll`'s
+/// ([`nrese_exec::POLL_UNITS`]'s rule); stopped, it is that stop.
+pub(crate) fn rewrite(ontology: &Ontology, poll: &mut Poll<'_>) -> Result<Option<Ontology>, Stop> {
     let class = |e: ExprId| match ontology.classes.get(e.0) {
         ClassExpr::Class(a) => Some(*a),
         _ => None,
@@ -103,6 +108,7 @@ pub(crate) fn rewrite(ontology: &Ontology) -> Option<Ontology> {
     let mut named: HashSet<Term> = HashSet::new();
     let mut by_key: HashMap<Key, (Vec<Definition>, Vec<Definition>)> = HashMap::new();
     for (index, axiom) in ontology.axioms.iter().enumerate() {
+        poll.tick(1)?;
         if let Axiom::DisjointUnion(a, _) = axiom
             && let Some(a) = class(*a)
         {
@@ -112,6 +118,7 @@ pub(crate) fn rewrite(ontology: &Ontology) -> Option<Ontology> {
         let Axiom::EquivalentClasses(xs) = axiom else {
             continue;
         };
+        poll.tick(xs.len())?;
         for &x in xs {
             if let Some(a) = class(x) {
                 *definitions.entry(a).or_default() += 1;
@@ -136,23 +143,28 @@ pub(crate) fn rewrite(ontology: &Ontology) -> Option<Ontology> {
             (if positive { &mut sides.0 } else { &mut sides.1 }).push(d);
         }
     }
-    // Pairs in axiom order, each class in one pair at most.
-    let mut pairs: Vec<(&Definition, &Definition)> = by_key
-        .values()
-        .filter_map(|(at_least, not)| Some((at_least.first()?, not.first()?)))
-        .filter(|(a, b)| a.class != b.class)
-        .collect();
-    if pairs.is_empty() {
-        return None;
+    // Pairs in axiom order (by the first side's axiom, one definition an axiom), each class
+    // in one pair at most.
+    let mut pairs: Vec<(&Definition, &Definition)> = Vec::new();
+    let mut order: Vec<(usize, usize)> = Vec::new();
+    for (at_least, not) in by_key.values() {
+        poll.tick(1)?;
+        if let (Some(a), Some(b)) = (at_least.first(), not.first())
+            && a.class != b.class
+        {
+            order.push((a.index, pairs.len()));
+            pairs.push((a, b));
+        }
     }
-    pairs.sort_by_key(|(a, _)| a.index);
-    let mentions = mention_counts(ontology);
-    let mut o = ontology.clone();
-    let thing = ExprId(o.classes.intern(ClassExpr::Thing));
+    if pairs.is_empty() {
+        return Ok(None);
+    }
+    poll.sort(&mut order)?;
     let mut used: HashSet<Term> = HashSet::new();
-    let mut replaced: HashMap<Term, ExprId> = HashMap::new();
-    let mut left_out: HashSet<usize> = HashSet::new();
-    for (a, b) in pairs {
+    let mut chosen: Vec<(&Definition, &Definition)> = Vec::new();
+    for (_, at) in order {
+        poll.tick(1)?;
+        let (a, b) = pairs[at];
         if used.contains(&a.class) || used.contains(&b.class) {
             continue;
         }
@@ -168,6 +180,19 @@ pub(crate) fn rewrite(ontology: &Ontology) -> Option<Ontology> {
         };
         debug_assert!(gone.positive != kept.positive);
         used.extend([a.class, b.class]);
+        chosen.push((gone, kept));
+    }
+    // Copied only now, for a replacement.
+    if chosen.is_empty() {
+        return Ok(None);
+    }
+    let mentions = mention_counts(ontology, poll)?;
+    let mut o = ontology.cloned_within(poll)?;
+    let thing = ExprId(o.classes.intern(ClassExpr::Thing));
+    let mut replaced: HashMap<Term, ExprId> = HashMap::new();
+    let mut left_out: HashSet<usize> = HashSet::new();
+    for (gone, kept) in chosen {
+        poll.tick(1)?;
         let kept_class = ExprId(o.classes.intern(ClassExpr::Class(kept.class)));
         replaced.insert(
             gone.class,
@@ -178,11 +203,9 @@ pub(crate) fn rewrite(ontology: &Ontology) -> Option<Ontology> {
             left_out.insert(kept.index);
         }
     }
-    if replaced.is_empty() {
-        return None;
-    }
     let mut memo: HashMap<ExprId, ExprId> = HashMap::new();
     for index in 0..o.axioms.len() {
+        poll.tick(1)?;
         o.axioms[index] = if left_out.contains(&index) {
             Axiom::SubClassOf(thing, thing)
         } else {
@@ -190,7 +213,7 @@ pub(crate) fn rewrite(ontology: &Ontology) -> Option<Ontology> {
             map_axiom(&axiom, &mut |e| substitute(&mut o, e, &replaced, &mut memo))
         };
     }
-    Some(o)
+    Ok(Some(o))
 }
 
 /// `e` with each class in `replaced` replaced by its expression. Rebuilt from its operands
@@ -300,11 +323,12 @@ fn free(o: &Ontology, key: Key, mentions: &HashMap<Term, usize>) -> bool {
     top && !builtin.contains(&Some(property)) && mentions.get(&property) == Some(&2)
 }
 
-/// How many axioms mention each property.
-fn mention_counts(o: &Ontology) -> HashMap<Term, usize> {
+/// How many axioms mention each property, each axiom a unit of `poll`'s.
+fn mention_counts(o: &Ontology, poll: &mut Poll<'_>) -> Result<HashMap<Term, usize>, Stop> {
     let seen = std::cell::RefCell::new(HashSet::new());
     let mut counts: HashMap<Term, usize> = HashMap::new();
     for axiom in &o.axioms {
+        poll.tick(1)?;
         crate::properties::mentions(o, axiom, &|t| {
             seen.borrow_mut().insert(t);
             false
@@ -313,7 +337,7 @@ fn mention_counts(o: &Ontology) -> HashMap<Term, usize> {
             *counts.entry(t).or_default() += 1;
         }
     }
-    counts
+    Ok(counts)
 }
 
 #[cfg(test)]
@@ -333,6 +357,11 @@ mod tests {
             .iter()
             .filter(|c| c.body.is_empty() && c.head.len() > 1)
             .count()
+    }
+
+    /// `o` rewritten, nothing stopping it.
+    fn rewrite(o: &Ontology) -> Option<Ontology> {
+        super::rewrite(o, &mut Poll::unstopped()).expect("never stops")
     }
 
     fn e(o: &mut Ontology, x: ClassExpr) -> ExprId {
@@ -452,5 +481,64 @@ mod tests {
             push(&mut o, Axiom::EquivalentClasses(vec![xc, y]));
         }
         assert!(rewrite(&o).is_none(), "{:?}", rewrite(&o).map(|r| r.axioms));
+    }
+
+    /// Spec (`rewrite`: the pairs chosen first, the copy made only for a replacement): where
+    /// each class of a pair has a second definition, nothing is rewritten, and the rewrite
+    /// reads each axiom once and copies nothing: fewer units than twice the axioms.
+    #[test]
+    fn no_pair_to_rewrite_makes_no_copy() {
+        let mut o = Ontology::default();
+        oiled(&mut o, 1, 2, 3, 4, 5);
+        for (named, other) in [(1, 6), (2, 7)] {
+            let (a, b) = (
+                e(&mut o, ClassExpr::Class(named)),
+                e(&mut o, ClassExpr::Class(other)),
+            );
+            push(&mut o, Axiom::EquivalentClasses(vec![a, b]));
+        }
+        for t in 10..100_010 {
+            let (a, b) = (
+                e(&mut o, ClassExpr::Class(t)),
+                e(&mut o, ClassExpr::Class(t + 1)),
+            );
+            push(&mut o, Axiom::SubClassOf(a, b));
+        }
+        let mut poll = Poll::unstopped();
+        assert!(
+            super::rewrite(&o, &mut poll)
+                .expect("never stops")
+                .is_none()
+        );
+        let axioms = o.axioms.len() as u64;
+        assert!(
+            poll.units() < 2 * axioms,
+            "{} units, {axioms} axioms",
+            poll.units()
+        );
+    }
+
+    /// Spec (`rewrite`: each axiom, candidate pair and copied part a unit of its poll, polled
+    /// every `nrese_exec::POLL_UNITS`): a pair rewritten among 100,000 other axioms is some
+    /// 195 polls, and a stop at the 100th ends it inside them, with the stop and no poll after.
+    #[test]
+    fn a_stop_inside_the_rewrite_ends_it_there() {
+        let mut o = Ontology::default();
+        oiled(&mut o, 1, 2, 3, 4, 5);
+        for t in 10..100_010 {
+            let (a, b) = (
+                e(&mut o, ClassExpr::Class(t)),
+                e(&mut o, ClassExpr::Class(t + 1)),
+            );
+            push(&mut o, Axiom::SubClassOf(a, b));
+        }
+        let polls = std::cell::Cell::new(0);
+        let stop = || {
+            polls.set(polls.get() + 1);
+            polls.get() >= 100
+        };
+        let answer = Poll::new(&stop).and_then(|mut poll| super::rewrite(&o, &mut poll));
+        assert_eq!(answer.map(drop), Err(Stop::Cancelled));
+        assert_eq!(polls.get(), 100, "no poll after the stop");
     }
 }

@@ -20,7 +20,8 @@
 
 use std::collections::HashMap;
 
-use nrese_owl::{DataRange, DataTerms, Interner, Normalised, Ontology, RangeId, Term};
+use nrese_exec::Stop;
+use nrese_owl::{DataRange, DataTerms, Interner, Normalised, Ontology, Poll, RangeId, Term};
 use nrese_xsd::owl::{Datatype, Facet, LiteralError, Value, ValueSet, facet};
 
 /// A data range's values: exactly (`over == under`), or between two sets.
@@ -136,12 +137,21 @@ pub struct Ranges {
 impl Ranges {
     /// The ranges of `normalised` (of `ontology`), with its literals and definitions.
     pub fn new(ontology: &Ontology, normalised: &Normalised) -> Self {
-        Self {
-            table: normalised.ranges.clone(),
-            data: ontology.data.clone(),
-            definitions: normalised.definitions.iter().copied().collect(),
+        Self::new_within(ontology, normalised, &mut Poll::unstopped()).expect("never stops")
+    }
+
+    /// [`Self::new`], each range, term and definition copied a unit of `poll`'s.
+    pub fn new_within(
+        ontology: &Ontology,
+        normalised: &Normalised,
+        poll: &mut Poll<'_>,
+    ) -> Result<Self, Stop> {
+        Ok(Self {
+            table: normalised.ranges.cloned_within(poll)?,
+            data: ontology.data.cloned_within(poll)?,
+            definitions: poll.collect(normalised.definitions.iter().copied())?,
             evals: Vec::new(),
-        }
+        })
     }
 
     /// The ranges of `normalised` with only the literals they name: for a reader of the
@@ -192,11 +202,19 @@ impl Ranges {
 
     /// Evaluates every range (call once all are interned).
     pub fn finish(&mut self) {
+        self.finish_within(&mut Poll::unstopped())
+            .expect("never stops")
+    }
+
+    /// [`Self::finish`], each range and each range a range's value reads a unit of `poll`'s.
+    pub fn finish_within(&mut self, poll: &mut Poll<'_>) -> Result<(), Stop> {
         let mut evals: Vec<Option<Eval>> = vec![None; self.table.len()];
         for id in 0..self.table.len() as u32 {
-            self.compute(RangeId(id), &mut evals);
+            poll.tick(1)?;
+            self.compute(RangeId(id), &mut evals, poll)?;
         }
-        self.evals = evals.into_iter().map(|e| e.expect("evaluated")).collect();
+        self.evals = poll.collect(evals.into_iter().map(|e| e.expect("evaluated")))?;
+        Ok(())
     }
 
     pub fn eval(&self, id: RangeId) -> &Eval {
@@ -232,7 +250,12 @@ impl Ranges {
     /// `id`'s value, with a stack of its own (the nesting depth is no call depth): each range
     /// from its operands' values in order, a defined datatype from its definition's. A value
     /// found inside no definition is kept in `evals`.
-    fn compute(&self, id: RangeId, evals: &mut [Option<Eval>]) -> Eval {
+    fn compute(
+        &self,
+        id: RangeId,
+        evals: &mut [Option<Eval>],
+        poll: &mut Poll<'_>,
+    ) -> Result<Eval, Stop> {
         /// What a range waits for: its operands' values (with the value so far and the
         /// operands left), its one operand's, or its definition's.
         enum Waiting {
@@ -246,6 +269,7 @@ impl Ranges {
         let mut definitions: Vec<Term> = Vec::new();
         let mut next = id;
         'compute: loop {
+            poll.tick(1)?;
             let mut found = if let Some(Some(e)) = evals.get(next.0 as usize) {
                 Some(e.clone())
             } else {
@@ -304,7 +328,7 @@ impl Ranges {
             // Up through what waits, as far as it has every operand's value.
             loop {
                 let Some((id, waits)) = waiting.pop() else {
-                    return found.expect("the range's value");
+                    return Ok(found.expect("the range's value"));
                 };
                 let (waits, operand) = match waits {
                     Waiting::And(e, mut rest) => {

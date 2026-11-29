@@ -39,6 +39,7 @@ mod role_regularity;
 mod routing;
 mod safety;
 mod shapes;
+mod shared_expressions;
 mod speculative;
 mod symmetric_chains;
 mod u1_limits;

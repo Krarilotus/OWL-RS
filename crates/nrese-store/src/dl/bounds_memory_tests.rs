@@ -482,6 +482,23 @@ fn an_upper_bound_the_process_memory_stopped_is_not_kept() {
     );
 }
 
+/// Spec (`afresh`: the route, its signature and the normalisation polled on the memory watch,
+/// as U1's build is): a watch past its limit at the preparation's first poll stops U1 there,
+/// before the normalisation's work and the build, as the preparation's stop by memory.
+#[test]
+fn an_upper_bound_the_process_memory_stops_is_stopped_in_its_preparation() {
+    if !nrese_exec::memory::READS_MEMORY {
+        return;
+    }
+    let store = store(1);
+    let unavailable = report(&store).unavailable.expect("U1 is stopped");
+    assert!(
+        unavailable.contains("the upper bound's preparation was stopped")
+            && unavailable.contains("memory"),
+        "{unavailable}"
+    );
+}
+
 #[test]
 fn embedded_zero_memory_policy_leaves_bounds_enabled() {
     let store = store(0);

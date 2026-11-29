@@ -52,7 +52,7 @@ fn one_program_matches_independent_reductions_without_leaking_assumptions() {
         })
         .collect();
     COMPILATIONS.set(0);
-    let compiled = Batch::new(&mut o, &tests, None);
+    let compiled = Batch::new(&mut o, &tests, None, &|| false);
     assert!(
         compiled.prepared.is_some(),
         "one compiled input for the whole batch"
@@ -91,7 +91,7 @@ fn cancellation_and_fresh_class_name_collisions_stay_local() {
         Test::Axiom(Axiom::ClassAssertion(c, 1)),
         Test::Axiom(Axiom::ClassAssertion(c, 2)),
     ];
-    let compiled = Batch::new(&mut o, &tests, None);
+    let compiled = Batch::new(&mut o, &tests, None, &|| false);
     let token = nrese_sparql::CancellationToken::new();
     let mut cancelled = budget();
     cancelled.cancel = Some(tableau::Cancel::from_flag(token.flag()));
@@ -103,13 +103,102 @@ fn cancellation_and_fresh_class_name_collisions_stay_local() {
     assert_eq!(check(1, &budget()), Entailed::No);
 }
 
+/// Spec (`Batch::new`: its compile polled by the task's stop): a stop that comes while the
+/// premise is normalised leaves the test unknown for its time. It never goes to the scalar
+/// reduction that a form the probe lacks takes, which would decide it.
+#[test]
+fn a_compile_stopped_by_the_task_leaves_its_tests_unknown() {
+    let mut o = Ontology::default();
+    for i in 0..20_000 {
+        let c = intern(&mut o, ClassExpr::Class(1_000 + i));
+        o.axioms.push(Axiom::ClassAssertion(c, i));
+    }
+    let c = intern(&mut o, ClassExpr::Class(1_000));
+    let tests = [Test::Axiom(Axiom::ClassAssertion(c, 0))];
+    // Held from the second poll on: inside the normalisation, past its first chunk.
+    let polls = std::cell::Cell::new(0);
+    let stop = || {
+        polls.set(polls.get() + 1);
+        polls.get() > 1
+    };
+    let stopped = Batch::new(&mut o, &tests, None, &stop);
+    assert!(polls.get() > 1, "the stop was asked inside the compile");
+    assert!(stopped.prepared.is_none());
+    let answer = stopped.check(0, &tests[0], &o, &[], &budget(), Deadline::NONE);
+    assert!(
+        matches!(&answer, Entailed::Unknown(why) if why.contains("deadline")),
+        "{answer:?}"
+    );
+    // Unstopped, the probe decides it: room for a node per individual.
+    let roomy = Budget {
+        max_nodes: None,
+        max_branch_points: None,
+        ..budget()
+    };
+    let unstopped = Batch::new(&mut o, &tests, None, &|| false);
+    let decided = unstopped.check(0, &tests[0], &o, &[], &roomy, Deadline::NONE);
+    assert_eq!(decided, Entailed::Yes);
+}
+
+/// Spec (`Batch::new`: the probes' inputs polled by the task's stop, a unit an expression,
+/// axiom and test): 100,000 expressions are some 24 polls of the scan for their names, and a
+/// stop at the 10th poll ends the batch inside it: with the stop, no poll after it, no
+/// compile begun and no test probed.
+#[test]
+fn a_stop_inside_the_probes_inputs_ends_the_batch_before_its_compile() {
+    let mut o = Ontology::default();
+    for i in 0..100_000 {
+        intern(&mut o, ClassExpr::Class(1_000 + i));
+    }
+    let c = intern(&mut o, ClassExpr::Class(1_000));
+    o.axioms.push(Axiom::ClassAssertion(c, 1));
+    let tests = [Test::Axiom(Axiom::ClassAssertion(c, 1))];
+    let polls = std::cell::Cell::new(0);
+    let stop = || {
+        polls.set(polls.get() + 1);
+        polls.get() >= 10
+    };
+    COMPILATIONS.set(0);
+    let stopped = Batch::new(&mut o, &tests, None, &stop);
+    assert_eq!(polls.get(), 10, "no poll after the stop");
+    assert_eq!(COMPILATIONS.get(), 0, "no compile began");
+    assert_eq!(stopped.stopped, Some(Stop::Cancelled));
+    assert!(stopped.probes.iter().all(Option::is_none) && stopped.prepared.is_none());
+}
+
+/// Spec (`Batch::new`: the left-out sentence read on the build's poll, before the compile,
+/// so a stop in it holds no program): with 200,000 diagnostics, a stop at the 120th poll
+/// ends the batch with nothing left reserved from its envelope, wherever it falls.
+#[test]
+fn a_stop_in_the_left_out_scan_holds_no_program() {
+    let mut o = Ontology::default();
+    let c = intern(&mut o, ClassExpr::Class(7));
+    o.axioms.push(Axiom::ClassAssertion(c, 1));
+    o.diagnostics = (0..200_000)
+        .map(|p| nrese_owl::Diagnostic::UndeclaredProperty {
+            property: 10_000 + p,
+        })
+        .collect();
+    let tests = [Test::Axiom(Axiom::ClassAssertion(c, 1))];
+    let envelope = nrese_exec::Envelope::new(Some(1 << 30), None);
+    let polls = std::cell::Cell::new(0);
+    let stop = || {
+        polls.set(polls.get() + 1);
+        polls.get() >= 120
+    };
+    let stopped = Batch::new(&mut o, &tests, Some(&envelope), &stop);
+    assert_eq!(stopped.stopped, Some(Stop::Cancelled));
+    assert_eq!(polls.get(), 120, "no poll after the stop");
+    assert_eq!(envelope.used(), 0, "nothing reserved");
+}
+
 /// `:a` (1) is a `C`, and the probe of that over the premise: entailed when it runs.
 fn probed() -> (Batch, Ontology, [Test; 1]) {
     let mut o = Ontology::default();
     let c = intern(&mut o, ClassExpr::Class(7));
     o.axioms.push(Axiom::ClassAssertion(c, 1));
     let tests = [Test::Axiom(Axiom::ClassAssertion(c, 1))];
-    let compiled = Batch::new(&mut o, &tests, None);
+    let compiled = Batch::new(&mut o, &tests, None, &|| false);
     assert!(compiled.probes[0].is_some(), "the test has a probe");
     (compiled, o, tests)
 }
@@ -158,7 +247,7 @@ fn transitive_role_values_use_the_existing_non_simple_role_normalisation() {
         Test::Axiom(Axiom::ObjectPropertyAssertion(7, 1, 3)),
         Test::Axiom(Axiom::ObjectPropertyAssertion(7, 3, 1)),
     ];
-    let compiled = Batch::new(&mut o, &tests, None);
+    let compiled = Batch::new(&mut o, &tests, None, &|| false);
     assert_eq!(
         compiled.check(0, &tests[0], &o, &[], &budget(), Deadline::NONE),
         Entailed::Yes

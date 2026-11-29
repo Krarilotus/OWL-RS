@@ -119,9 +119,6 @@ pub struct Done {
 pub struct Engine<'a> {
     pub p: &'a Program,
     pub config: Config,
-    /// What the run holds, reserved from the request's envelope ([`Config::memory`]);
-    /// shared with its checkpoints, which a restored run continues from.
-    pub memory: Option<std::sync::Arc<nrese_exec::Gauge<nrese_exec::Envelope>>>,
     pub g: Graph,
     pub deps: DepSets,
     pub done: Done,
@@ -176,6 +173,10 @@ pub struct Engine<'a> {
     /// retraction: the point a restart goes back to (no retraction reaches its
     /// checkpoint; a re-decided frame's own checkpoint is newer).
     pub restart_point: Option<Frame>,
+    /// What the run holds, reserved from the request's envelope ([`Config::memory`]);
+    /// shared with its checkpoints, which a restored run continues from. Declared last, so
+    /// it is released after the graph and every other store is freed.
+    pub memory: Option<std::sync::Arc<nrese_exec::Gauge<nrese_exec::Envelope>>>,
 }
 
 impl<'a> Engine<'a> {

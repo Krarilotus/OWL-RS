@@ -9,6 +9,8 @@ license.workspace = true
 
 [dependencies]
 foldhash = { workspace = true }
+# The task's stop, polled by work units.
+nrese-exec = { path = "../nrese-exec" }
 
 [features]
 # Test-only work counters for other crates' tests (debug builds only).

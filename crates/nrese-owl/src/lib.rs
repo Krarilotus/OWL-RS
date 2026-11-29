@@ -8,6 +8,7 @@
 //! store or an engine.
 
 mod automata;
+pub mod bytes;
 pub mod clauses;
 mod complements;
 mod definitions;
@@ -19,6 +20,7 @@ mod membership;
 pub mod model;
 pub mod normalise;
 pub mod ofn;
+pub mod poll;
 pub mod profile;
 pub mod proof;
 mod properties;
@@ -47,8 +49,9 @@ pub use model::{
     Axiom, Characteristic, ClassExpr, DataRange, DataTerms, DisjointReading, EntityKind, ExprId,
     Interner, Literal, ObjProp, RangeId, Term,
 };
-pub use normalise::{Options, normalise, normalise_with};
+pub use normalise::{Options, normalise, normalise_with, normalise_within};
 pub use ofn::{Document, FunctionalReader, Intern, read_functional};
+pub use poll::Poll;
 pub use profile::Profiles;
 pub use proof::{Inference, Justifications, Proof, ProofError, ProofGraph};
 pub use rules::Rule;

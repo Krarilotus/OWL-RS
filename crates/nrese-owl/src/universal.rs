@@ -26,8 +26,14 @@
 //! irreflexive, asymmetric and disjoint property axioms. (`Self` over U holds of
 //! everything and is kept.)
 
+use std::collections::HashMap;
+
+use nrese_exec::Stop;
+
 use crate::mapping::Ontology;
 use crate::model::{Axiom, Characteristic, ClassExpr, ExprId, ObjProp, Term};
+use crate::poll::Poll;
+use crate::properties::{Mentions, TOP_OBJECT};
 
 /// The rewriting of an ontology that uses `owl:topObjectProperty`.
 pub(crate) struct Rewritten {
@@ -47,16 +53,24 @@ pub(crate) struct Rewritten {
     pub universal: Vec<(ObjProp, usize)>,
 }
 
-struct Rw<'a> {
+struct Rw<'a, 'p> {
     o: &'a mut Ontology,
     top: Term,
+    /// The task's stop, a unit an expression and an operand.
+    poll: &'a mut Poll<'p>,
+    /// Why the rewrite stopped, once it has: every walk then answers `None`.
+    stopped: Option<Stop>,
+    /// Each expression encoded so far, by its original id, with whether its encoding goes
+    /// through the hub; `None` where it can't be encoded. A shared expression is encoded
+    /// once per rewrite, whichever axioms reach it.
+    memo: HashMap<ExprId, Option<(ExprId, bool)>>,
     /// The axiom being rewritten went through the hub.
     hubbed: bool,
     /// The roles the axiom being rewritten makes universal beyond its rewritten form.
     universal: Vec<ObjProp>,
 }
 
-impl Rw<'_> {
+impl Rw<'_, '_> {
     fn e(&mut self, x: ClassExpr) -> ExprId {
         ExprId(self.o.classes.intern(x))
     }
@@ -65,9 +79,30 @@ impl Rw<'_> {
         r.named() == self.top
     }
 
+    /// Counts `units` of work: false once stopped.
+    fn tick(&mut self, units: usize) -> bool {
+        if self.stopped.is_none()
+            && let Err(stop) = self.poll.tick(units)
+        {
+            self.stopped = Some(stop);
+        }
+        self.stopped.is_none()
+    }
+
+    /// `xs` sorted ([`Poll::sort`]), deduplicated where `dedup`: false once stopped.
+    fn sort(&mut self, xs: &mut Vec<ExprId>, dedup: bool) -> bool {
+        let sorted = match dedup {
+            true => self.poll.canonical(xs),
+            false => self.poll.sort(xs),
+        };
+        if let Err(stop) = sorted {
+            self.stopped.get_or_insert(stop);
+        }
+        self.stopped.is_none()
+    }
+
     /// `∃U.C` or `∀U.C` through the hub.
     fn through_hub(&mut self, some: bool, c: ExprId) -> ExprId {
-        self.hubbed = true;
         let (u, back) = (ObjProp::Named(self.top), ObjProp::Inverse(self.top));
         if some {
             let inner = self.e(ClassExpr::Some(back, c));
@@ -98,88 +133,109 @@ impl Rw<'_> {
         Axiom::SubObjectPropertyOf(self.chain(&[top]), r)
     }
 
-    /// `e` with U encoded; `None` where it can't be. Rebuilt from its operands up, each from
-    /// the left, with a stack of its own (the nesting depth is no call depth).
+    /// `e` with U encoded; `None` where it can't be, or once stopped. Rebuilt from its
+    /// operands up, each from the left, with a stack of its own (the nesting depth is no
+    /// call depth), each expression read in place and encoded once per rewrite (`memo`).
     fn expr(&mut self, e: ExprId) -> Option<ExprId> {
-        // The expressions waiting for their operands, each with those encoded so far.
-        let mut open: Vec<(ClassExpr, Vec<ExprId>)> = Vec::new();
+        // The expressions waiting for their operands, each with those encoded so far and
+        // whether one of them goes through the hub.
+        let mut open: Vec<(ExprId, Vec<ExprId>, bool)> = Vec::new();
         let mut next = e;
         loop {
-            let x = self.o.classes.get(next.0).clone();
-            let mut done = match x {
-                // Every element is U-related to every individual and to itself.
-                ClassExpr::HasValue(r, _) | ClassExpr::HasSelf(r) if self.is_top(r) => {
-                    Some(self.e(ClassExpr::Thing))
-                }
-                ClassExpr::Min(_, r, _) | ClassExpr::Max(_, r, _) | ClassExpr::Exact(_, r, _)
-                    if self.is_top(r) =>
-                {
-                    return None;
-                }
-                ClassExpr::And(_)
-                | ClassExpr::Or(_)
-                | ClassExpr::Not(_)
-                | ClassExpr::Some(..)
-                | ClassExpr::All(..)
-                | ClassExpr::Min(..)
-                | ClassExpr::Max(..)
-                | ClassExpr::Exact(..) => {
-                    open.push((x, Vec::new()));
-                    None
-                }
-                ClassExpr::DataAll(..)
-                | ClassExpr::DataSome(..)
-                | ClassExpr::DataHasValue(..)
-                | ClassExpr::DataMin(..)
-                | ClassExpr::DataMax(..)
-                | ClassExpr::DataExact(..)
-                | ClassExpr::Class(_)
-                | ClassExpr::Thing
-                | ClassExpr::Nothing
-                | ClassExpr::OneOf(_)
-                | ClassExpr::HasValue(..)
-                | ClassExpr::HasSelf(_) => Some(next),
+            if !self.tick(1) {
+                return None;
+            }
+            let mut done = match self.memo.get(&next).copied() {
+                Some(Some(found)) => Some(found),
+                Some(None) => return self.unsupported(open),
+                None => match *self.o.classes.get(next.0) {
+                    // Every element is U-related to every individual and to itself.
+                    ClassExpr::HasValue(r, _) | ClassExpr::HasSelf(r) if self.is_top(r) => {
+                        Some((self.e(ClassExpr::Thing), false))
+                    }
+                    ClassExpr::Min(_, r, _)
+                    | ClassExpr::Max(_, r, _)
+                    | ClassExpr::Exact(_, r, _)
+                        if self.is_top(r) =>
+                    {
+                        self.memo.insert(next, None);
+                        return self.unsupported(open);
+                    }
+                    ClassExpr::And(_)
+                    | ClassExpr::Or(_)
+                    | ClassExpr::Not(_)
+                    | ClassExpr::Some(..)
+                    | ClassExpr::All(..)
+                    | ClassExpr::Min(..)
+                    | ClassExpr::Max(..)
+                    | ClassExpr::Exact(..) => {
+                        open.push((next, Vec::new(), false));
+                        None
+                    }
+                    _ => Some((next, false)),
+                },
             };
             loop {
-                let Some((x, encoded)) = open.last_mut() else {
-                    return done;
+                let Some((x, encoded, hub)) = open.last_mut() else {
+                    let (x, hub) = done.expect("an expression is encoded");
+                    self.hubbed |= hub;
+                    return Some(x);
                 };
-                encoded.extend(done.take());
-                let operands = match x {
-                    ClassExpr::And(xs) | ClassExpr::Or(xs) => &xs[..],
+                if let Some((y, through)) = done.take() {
+                    encoded.push(y);
+                    *hub |= through;
+                }
+                let operand = match self.o.classes.get(x.0) {
+                    ClassExpr::And(xs) | ClassExpr::Or(xs) => xs.get(encoded.len()).copied(),
                     ClassExpr::Not(c)
                     | ClassExpr::Some(_, c)
                     | ClassExpr::All(_, c)
                     | ClassExpr::Min(_, _, c)
                     | ClassExpr::Max(_, _, c)
-                    | ClassExpr::Exact(_, _, c) => std::slice::from_ref(c),
-                    _ => &[],
+                    | ClassExpr::Exact(_, _, c) => encoded.is_empty().then_some(*c),
+                    _ => None,
                 };
-                if let Some(&operand) = operands.get(encoded.len()) {
+                if let Some(operand) = operand {
                     next = operand;
                     break;
                 }
-                let (x, xs) = open.pop().expect("an open expression");
-                let list = |mut xs: Vec<ExprId>| {
-                    xs.sort();
-                    xs.dedup();
-                    xs
-                };
-                done = Some(match x {
-                    ClassExpr::And(_) => self.e(ClassExpr::And(list(xs))),
-                    ClassExpr::Or(_) => self.e(ClassExpr::Or(list(xs))),
-                    ClassExpr::Not(_) => self.e(ClassExpr::Not(xs[0])),
-                    ClassExpr::Some(r, _) if self.is_top(r) => self.through_hub(true, xs[0]),
-                    ClassExpr::All(r, _) if self.is_top(r) => self.through_hub(false, xs[0]),
-                    ClassExpr::Some(r, _) => self.e(ClassExpr::Some(r, xs[0])),
-                    ClassExpr::All(r, _) => self.e(ClassExpr::All(r, xs[0])),
-                    ClassExpr::Min(n, r, _) => self.e(ClassExpr::Min(n, r, xs[0])),
-                    ClassExpr::Max(n, r, _) => self.e(ClassExpr::Max(n, r, xs[0])),
-                    ClassExpr::Exact(n, r, _) => self.e(ClassExpr::Exact(n, r, xs[0])),
+                let (x, mut xs, hub) = open.pop().expect("an open expression");
+                let set = matches!(
+                    self.o.classes.get(x.0),
+                    ClassExpr::And(_) | ClassExpr::Or(_)
+                );
+                if set && !self.sort(&mut xs, true) {
+                    return None;
+                }
+                let (id, through) = match *self.o.classes.get(x.0) {
+                    ClassExpr::And(_) => (self.e(ClassExpr::And(xs)), false),
+                    ClassExpr::Or(_) => (self.e(ClassExpr::Or(xs)), false),
+                    ClassExpr::Not(_) => (self.e(ClassExpr::Not(xs[0])), false),
+                    ClassExpr::Some(r, _) if self.is_top(r) => {
+                        (self.through_hub(true, xs[0]), true)
+                    }
+                    ClassExpr::All(r, _) if self.is_top(r) => {
+                        (self.through_hub(false, xs[0]), true)
+                    }
+                    ClassExpr::Some(r, _) => (self.e(ClassExpr::Some(r, xs[0])), false),
+                    ClassExpr::All(r, _) => (self.e(ClassExpr::All(r, xs[0])), false),
+                    ClassExpr::Min(n, r, _) => (self.e(ClassExpr::Min(n, r, xs[0])), false),
+                    ClassExpr::Max(n, r, _) => (self.e(ClassExpr::Max(n, r, xs[0])), false),
+                    ClassExpr::Exact(n, r, _) => (self.e(ClassExpr::Exact(n, r, xs[0])), false),
                     _ => unreachable!("only an expression with operands waits for them"),
-                });
+                };
+                self.memo.insert(x, Some((id, hub || through)));
+                done = Some((id, hub || through));
             }
         }
+    }
+
+    /// The expressions `open` waited for can't be encoded either, and are kept so.
+    fn unsupported(&mut self, open: Vec<(ExprId, Vec<ExprId>, bool)>) -> Option<ExprId> {
+        for (x, ..) in open {
+            self.memo.insert(x, None);
+        }
+        None
     }
 
     /// `xs` rewritten, sorted, repeats kept: two operands of a disjointness that become
@@ -187,15 +243,12 @@ impl Rw<'_> {
     /// would lose (the normaliser takes the pair as `X ⊑ ⊥`).
     fn disjoint(&mut self, xs: &[ExprId]) -> Option<Vec<ExprId>> {
         let mut out: Vec<ExprId> = xs.iter().map(|&x| self.expr(x)).collect::<Option<_>>()?;
-        out.sort();
-        Some(out)
+        self.sort(&mut out, false).then_some(out)
     }
 
     fn exprs(&mut self, xs: &[ExprId]) -> Option<Vec<ExprId>> {
         let mut out: Vec<ExprId> = xs.iter().map(|&x| self.expr(x)).collect::<Option<_>>()?;
-        out.sort();
-        out.dedup();
-        Some(out)
+        self.sort(&mut out, true).then_some(out)
     }
 
     /// `axiom` with U encoded: `Some(None)` where it holds and is left out, `None` where
@@ -267,26 +320,40 @@ impl Rw<'_> {
     }
 }
 
-/// `ontology` with `owl:topObjectProperty` (its term `top`) encoded through the hub.
-pub(crate) fn rewrite(ontology: &Ontology, top: Term) -> Rewritten {
-    let mut o = ontology.clone();
+/// `ontology` with `owl:topObjectProperty` (its term `top`) encoded through the hub, the
+/// axioms that mention it found by `mentions` (`ontology`'s): each axiom a unit of
+/// `poll`'s, each expression encoded once. Stopped, it is that stop.
+pub(crate) fn rewrite(
+    ontology: &Ontology,
+    top: Term,
+    mentions: &Mentions,
+    poll: &mut Poll<'_>,
+) -> Result<Rewritten, Stop> {
+    let mut o = ontology.cloned_within(poll)?;
     let (mut unsupported, mut uses) = (Vec::new(), Vec::new());
     let mut rw = Rw {
         o: &mut o,
         top,
+        poll,
+        stopped: None,
+        memo: HashMap::new(),
         hubbed: false,
         universal: Vec::new(),
     };
     let mut universal = Vec::new();
-    let mut axioms = Vec::with_capacity(ontology.axioms.len());
     for (index, axiom) in ontology.axioms.iter().enumerate() {
-        if !crate::properties::mentions(ontology, axiom, &|t| t == top) {
-            axioms.push(axiom.clone());
+        if !rw.tick(1) {
+            break;
+        }
+        if !mentions.in_axiom(axiom, TOP_OBJECT) {
             continue;
         }
         let thing = rw.e(ClassExpr::Thing);
         rw.hubbed = false;
         let rewritten = rw.axiom(axiom);
+        if rw.stopped.is_some() {
+            break;
+        }
         universal.extend(rw.universal.drain(..).map(|r| (r, index)));
         // Only an axiom that goes through the hub needs it: `R ⊑ U`, a domain of U and
         // the like hold or become plain axioms, and a hub there would only add a nominal
@@ -295,28 +362,38 @@ pub(crate) fn rewrite(ontology: &Ontology, top: Term) -> Rewritten {
         if rw.hubbed {
             uses.push(index);
         }
-        axioms.push(match rewritten {
+        // In place: the copy's other axioms are as they were.
+        rw.o.axioms[index] = match rewritten {
             Some(Some(a)) => a,
             Some(None) => Axiom::SubClassOf(thing, thing),
             None => {
                 unsupported.push(index);
                 Axiom::SubClassOf(thing, thing)
             }
-        });
+        };
     }
-    o.axioms = axioms;
-    Rewritten {
+    if let Some(stop) = rw.stopped {
+        return Err(stop);
+    }
+    Ok(Rewritten {
         ontology: o,
         unsupported,
         uses,
         hub: top,
         universal,
-    }
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `o` rewritten, nothing stopping it.
+    fn rewrite(o: &Ontology, top: Term) -> Rewritten {
+        let mut poll = Poll::unstopped();
+        let mentions = Mentions::of(o, &mut poll).expect("never stops");
+        super::rewrite(o, top, &mentions, &mut poll).expect("never stops")
+    }
 
     /// Guard: `R ⊑ U` holds and is left out; with no axiom going through the hub, the
     /// clauses get no hub (a hub's nominal would reach every element: no class could be

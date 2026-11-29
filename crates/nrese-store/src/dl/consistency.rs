@@ -7,8 +7,9 @@ use std::time::{Duration, Instant};
 use nrese_dl::limits::{Deadline, Limit};
 use nrese_dl::tableau;
 use nrese_engine::{EncodedQuad, PendingView, QuadPattern, ReadModel, TermId, TermKind};
+use nrese_exec::Stop;
 use nrese_exec::workers::Workers;
-use nrese_owl::Ontology;
+use nrese_owl::{Ontology, Poll};
 
 /// What a consistency check found: the DL engines' one verdict, which classification
 /// states too.
@@ -69,21 +70,48 @@ impl Budget {
 /// read (fatal diagnostics), so they may have no model. An inconsistency found stands.
 /// Names nothing ([`nameless`]).
 pub fn left_out(ontology: &Ontology) -> Option<String> {
-    left_out_by(ontology, nrese_owl::Diagnostic::is_fatal, &nameless)
+    left_out_within(ontology, &mut Poll::unstopped()).expect("never stops")
 }
 
-/// [`left_out`]'s sentence, of the diagnostics `which` picks, its terms as `name` writes them.
+/// [`left_out`], each diagnostic a unit of `poll`'s.
+pub fn left_out_within(ontology: &Ontology, poll: &mut Poll<'_>) -> Result<Option<String>, Stop> {
+    left_out_by(ontology, nrese_owl::Diagnostic::is_fatal, &nameless, poll)
+}
+
+/// [`left_out`]'s sentence, of the diagnostics `which` picks, its terms as `name` writes them;
+/// each diagnostic a unit of `poll`'s.
 pub(crate) fn left_out_by(
     ontology: &Ontology,
     which: fn(&nrese_owl::Diagnostic) -> bool,
     name: &dyn Fn(u64) -> String,
-) -> Option<String> {
-    let found: Vec<_> = ontology.diagnostics.iter().filter(|d| which(d)).collect();
-    let first = found.first()?.describe(name);
-    Some(format!(
-        "{} part(s) of the data aren't OWL 2 DL and were left out; first: {first}",
-        found.len()
-    ))
+    poll: &mut Poll<'_>,
+) -> Result<Option<String>, Stop> {
+    let Some((first, n)) = first_of(ontology, which, poll)? else {
+        return Ok(None);
+    };
+    Ok(Some(format!(
+        "{n} part(s) of the data aren't OWL 2 DL and were left out; first: {}",
+        first.describe(name)
+    )))
+}
+
+/// The first of `ontology`'s diagnostics `which` picks, and how many it picks; each
+/// diagnostic a unit of `poll`'s.
+pub(crate) fn first_of<'o>(
+    ontology: &'o Ontology,
+    which: impl Fn(&nrese_owl::Diagnostic) -> bool,
+    poll: &mut Poll<'_>,
+) -> Result<Option<(&'o nrese_owl::Diagnostic, usize)>, Stop> {
+    let mut found = None;
+    let mut n = 0;
+    for d in &ontology.diagnostics {
+        poll.tick(1)?;
+        if which(d) {
+            found = found.or(Some(d));
+            n += 1;
+        }
+    }
+    Ok(found.map(|d| (d, n)))
 }
 
 /// Names no term: what a read writes, which decodes none.
@@ -144,7 +172,14 @@ pub(crate) fn check_naming(
     let why = joined_kinds(ontology, name).or_else(|| match checked.verdict {
         Verdict::Inconsistent => None,
         Verdict::Consistent | Verdict::Unknown(_) => {
-            left_out_by(ontology, nrese_owl::Diagnostic::is_fatal, name)
+            let mut unpolled = Poll::unstopped();
+            left_out_by(
+                ontology,
+                nrese_owl::Diagnostic::is_fatal,
+                name,
+                &mut unpolled,
+            )
+            .expect("never stops")
         }
     });
     if let Some(why) = why {

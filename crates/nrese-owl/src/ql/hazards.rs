@@ -9,6 +9,8 @@ use super::tbox::{Basic, Type};
 use crate::diagnostics::Diagnostic;
 use crate::mapping::Ontology;
 use crate::model::{Axiom, Characteristic, ClassExpr, ExprId, Term};
+use crate::poll::Poll;
+use nrese_exec::Stop;
 
 /// An axiom the rewriting doesn't follow, by the property or class it is about.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -80,20 +82,37 @@ pub enum Hazard {
 /// cls-maxqc1-4 don't read: [`Ontology::qualified_data_max`]) on it. `None`: the closure's
 /// answers don't rest on these.
 pub fn reads_data_values(ontology: &Ontology) -> Option<Term> {
-    let axiom = ontology.axioms.iter().find_map(|axiom| match axiom {
-        Axiom::HasKey(_, _, data) => data.first().copied(),
-        Axiom::NegativeDataPropertyAssertion(p, ..) => Some(*p),
-        Axiom::DisjointDataProperties(ps) => ps.first().copied(),
-        _ => None,
-    });
-    let classes = &ontology.classes;
-    axiom.or(ontology.qualified_data_max).or_else(|| {
-        (0..classes.len() as u32).find_map(|e| match *classes.get(e) {
-            ClassExpr::DataHasValue(p, _) => Some(p),
-            ClassExpr::DataSome(p, _) => Some(p),
+    reads_data_values_within(ontology, &mut Poll::unstopped()).expect("never stops")
+}
+
+/// [`reads_data_values`], each axiom and class expression a unit of `poll`'s.
+pub(crate) fn reads_data_values_within(
+    ontology: &Ontology,
+    poll: &mut Poll<'_>,
+) -> Result<Option<Term>, Stop> {
+    for axiom in &ontology.axioms {
+        poll.tick(1)?;
+        let found = match axiom {
+            Axiom::HasKey(_, _, data) => data.first().copied(),
+            Axiom::NegativeDataPropertyAssertion(p, ..) => Some(*p),
+            Axiom::DisjointDataProperties(ps) => ps.first().copied(),
             _ => None,
-        })
-    })
+        };
+        if found.is_some() {
+            return Ok(found);
+        }
+    }
+    if ontology.qualified_data_max.is_some() {
+        return Ok(ontology.qualified_data_max);
+    }
+    let classes = &ontology.classes;
+    for e in 0..classes.len() as u32 {
+        poll.tick(1)?;
+        if let ClassExpr::DataHasValue(p, _) | ClassExpr::DataSome(p, _) = *classes.get(e) {
+            return Ok(Some(p));
+        }
+    }
+    Ok(None)
 }
 
 impl Hazard {

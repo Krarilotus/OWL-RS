@@ -398,7 +398,8 @@ pub fn process_limit_exceeded() -> bool {
 /// Whether the process has gone past a memory limit, for the stop callbacks of long
 /// operations. The memory is read at most every [`MemoryWatch::INTERVAL_MICROS`], so a
 /// check in a hot loop costs an atomic load and a clock read; once stopped, it stays
-/// stopped, and [`Self::cause`] says why.
+/// stopped, and [`Self::cause`] says why. What a walk may do between two of its checks:
+/// [`crate::POLL_UNITS`].
 #[derive(Debug)]
 pub struct MemoryWatch {
     limit: u64,

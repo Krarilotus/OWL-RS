@@ -10,10 +10,11 @@
 //! expression's own lists not. `tests/scratch_memory.rs` holds them against the
 //! allocator.
 
-use std::mem::size_of;
-
 use nrese_exec::{BudgetExceeded, Envelope, Reservation};
-use nrese_owl::{Axiom, Normalised, Ontology};
+use nrese_owl::Normalised;
+pub(crate) use nrese_owl::bytes::table;
+use nrese_owl::bytes::{interner, vec};
+pub use nrese_owl::bytes::{ontology_bytes, ontology_bytes_within};
 
 /// Why a DL task stopped when the request's envelope had no room for it: as
 /// [`crate::limits::Limit::Envelope`] reports it.
@@ -53,25 +54,15 @@ impl Scratch {
     }
 }
 
-/// A hash table of `len` entries of `entry` bytes: buckets for a 7/8 load factor, rounded
-/// up to a power of two, and a control byte each.
-pub(crate) fn table(len: usize, entry: usize) -> usize {
-    if len == 0 {
-        return 0;
+/// A builder's growth charged to the scratch: what [`nrese_exec::Held`] charges to.
+impl nrese_exec::Meter for Scratch {
+    fn charge(&mut self, bytes: usize) -> Result<(), BudgetExceeded> {
+        Scratch::charge(self, || bytes)
     }
-    len.saturating_mul(8)
-        .div_ceil(7)
-        .next_power_of_two()
-        .saturating_mul(entry + 1)
-}
 
-fn vec<T>(v: &[T], capacity: usize) -> usize {
-    capacity.max(v.len()) * size_of::<T>()
-}
-
-/// An interner of `len` values: each value in its list and again as its index's key.
-fn interner<T>(len: usize) -> usize {
-    len * size_of::<T>() + table(len, size_of::<T>() + size_of::<u32>())
+    fn release(&mut self, bytes: usize) {
+        Scratch::release(self, bytes);
+    }
 }
 
 /// What `taxonomy` holds besides itself: its lists by capacity and the text of its reasons.
@@ -92,83 +83,20 @@ pub fn taxonomy_bytes(taxonomy: &crate::classify::Taxonomy) -> usize {
         + taxonomy.incomplete.iter().map(text).sum::<usize>()
 }
 
-/// What a copy of `ontology` holds. O(axioms + sources + interners).
-pub fn ontology_bytes(ontology: &Ontology) -> usize {
-    let axioms = vec(&ontology.axioms, ontology.axioms.capacity())
-        + ontology.axioms.iter().map(axiom_lists).sum::<usize>();
-    let sources = vec(&ontology.sources, ontology.sources.capacity())
-        + ontology
-            .sources
-            .iter()
-            .map(|sources| {
-                vec(sources, sources.capacity())
-                    + sources
-                        .iter()
-                        .map(|s| vec(&s.triples, s.triples.capacity()))
-                        .sum::<usize>()
-            })
-            .sum::<usize>();
-    let data = &ontology.data;
-    let literals = table(
-        data.literals.len(),
-        size_of::<(nrese_owl::Term, nrese_owl::Literal)>(),
-    ) + data
-        .literals
-        .values()
-        .map(|l| {
-            l.lexical.capacity()
-                + l.datatype.as_ref().map_or(0, String::capacity)
-                + l.language.as_ref().map_or(0, String::capacity)
-        })
-        .sum::<usize>();
-    let iris = table(data.iris.len(), size_of::<(nrese_owl::Term, String)>())
-        + data.iris.values().map(String::capacity).sum::<usize>();
-    let class_lists: usize = (0..ontology.classes.len() as u32)
-        .map(|id| match ontology.classes.get(id) {
-            nrese_owl::ClassExpr::And(v) | nrese_owl::ClassExpr::Or(v) => vec(v, v.capacity()),
-            nrese_owl::ClassExpr::OneOf(v) => vec(v, v.capacity()),
-            _ => 0,
-        })
-        .sum();
-    let range_lists: usize = (0..ontology.ranges.len() as u32)
-        .map(|id| match ontology.ranges.get(id) {
-            nrese_owl::DataRange::And(v) | nrese_owl::DataRange::Or(v) => vec(v, v.capacity()),
-            nrese_owl::DataRange::OneOf(v) => vec(v, v.capacity()),
-            nrese_owl::DataRange::Restriction(_, v) => vec(v, v.capacity()),
-            _ => 0,
-        })
-        .sum();
-    axioms
-        + sources
-        + interner::<nrese_owl::ClassExpr>(ontology.classes.len())
-        + interner::<nrese_owl::DataRange>(ontology.ranges.len())
-        + 2 * (class_lists + range_lists)
-        + vec(&ontology.diagnostics, ontology.diagnostics.capacity())
-        + literals
-        + iris
-        + ontology.anonymous.len() * (size_of::<nrese_owl::Term>() + 8)
-        + (ontology.annotation_uses.len() + ontology.annotation_axioms.len())
-            * (size_of::<nrese_owl::Term>() + 8)
-}
-
-/// The lists an axiom holds besides itself.
-fn axiom_lists(axiom: &Axiom) -> usize {
-    match axiom {
-        Axiom::EquivalentClasses(v) | Axiom::DisjointClasses(v) | Axiom::DisjointUnion(_, v) => {
-            vec(v, v.capacity())
-        }
-        Axiom::SubObjectPropertyOf(v, _)
-        | Axiom::EquivalentObjectProperties(v)
-        | Axiom::DisjointObjectProperties(v) => vec(v, v.capacity()),
-        Axiom::EquivalentDataProperties(v)
-        | Axiom::DisjointDataProperties(v)
-        | Axiom::SameIndividual(v)
-        | Axiom::DifferentIndividuals(v) => vec(v, v.capacity()),
-        Axiom::HasKey(_, objects, data) => {
-            vec(objects, objects.capacity()) + vec(data, data.capacity())
-        }
-        _ => 0,
-    }
+/// [`nrese_owl::normalise_within`] polled by `poll`, then what its output holds
+/// ([`normalised_bytes`]) charged to `scratch`: refused, the clauses are freed and the
+/// request's envelope answers.
+pub fn normalised_charged(
+    ontology: &nrese_owl::Ontology,
+    options: nrese_owl::Options,
+    poll: &mut nrese_owl::Poll<'_>,
+    scratch: &mut Scratch,
+) -> Result<Normalised, nrese_exec::Stop> {
+    let normalised = nrese_owl::normalise_within(ontology, options, poll)?;
+    scratch
+        .charge(|| normalised_bytes(&normalised))
+        .map_err(nrese_exec::Stop::Memory)?;
+    Ok(normalised)
 }
 
 /// What `normalised` holds. O(clauses).

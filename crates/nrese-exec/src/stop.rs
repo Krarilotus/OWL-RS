@@ -22,7 +22,12 @@ use std::time::Instant;
 use crate::budget::BudgetExceeded;
 use crate::narrow::RepresentationLimit;
 
-/// The units of work between two polls of a ticker.
+/// The units of work between two polls of a ticker, of its stop and of the process's
+/// [`crate::memory::MemoryWatch`] where the stop reads one.
+///
+/// The rule every walk's poll keeps: between two polls the work is bounded by the size of
+/// one input structure (one axiom, expression, list or enumeration), never by the
+/// ontology, the ABox or a product of sizes.
 pub const POLL_UNITS: u32 = 4096;
 
 /// Why work stopped: a refused charge, a row limit, cancellation (a passed deadline too), or
