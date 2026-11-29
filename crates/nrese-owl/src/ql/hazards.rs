@@ -7,7 +7,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 
 use super::tbox::{Basic, Type};
 use crate::diagnostics::Diagnostic;
-use crate::mapping::Ontology;
+use crate::mapping::{Ontology, ReadView};
 use crate::model::{Axiom, Characteristic, ClassExpr, ExprId, Term};
 use crate::poll::Poll;
 use nrese_exec::Stop;
@@ -87,7 +87,7 @@ pub fn reads_data_values(ontology: &Ontology) -> Option<Term> {
 
 /// [`reads_data_values`], each axiom and class expression a unit of `poll`'s.
 pub(crate) fn reads_data_values_within(
-    ontology: &Ontology,
+    ontology: &ReadView,
     poll: &mut Poll<'_>,
 ) -> Result<Option<Term>, Stop> {
     for axiom in &ontology.axioms {

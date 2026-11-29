@@ -98,7 +98,7 @@ pub(crate) fn left_out_by(
 /// The first of `ontology`'s diagnostics `which` picks, and how many it picks; each
 /// diagnostic a unit of `poll`'s.
 pub(crate) fn first_of<'o>(
-    ontology: &'o Ontology,
+    ontology: &'o ReadView,
     which: impl Fn(&nrese_owl::Diagnostic) -> bool,
     poll: &mut Poll<'_>,
 ) -> Result<Option<(&'o nrese_owl::Diagnostic, usize)>, Stop> {
