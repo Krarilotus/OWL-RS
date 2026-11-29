@@ -589,17 +589,16 @@ const SINGLETON_SCHEMA: &str = ":A a owl:Class . :p a owl:ObjectProperty, owl:Tr
 /// last copy restores it, without rereading the selected ontology.
 #[test]
 fn individual_difference_tracks_graph_copies_locally() {
+    let difference = raw_quads(DISTINCT).remove(0);
+    let mut copy = difference.clone();
+    copy.graph_name = NamedNode::new_unchecked("http://example.com/g").into();
     check_difference_trace(
         "",
         &[
-            (true, DISTINCT, Verdict::Undecided),
-            (true, ":g { :a owl:differentFrom :b . }", Verdict::Undecided),
-            (false, DISTINCT, Verdict::Undecided),
-            (
-                false,
-                ":g { :a owl:differentFrom :b . }",
-                Verdict::Consistent,
-            ),
+            (true, difference.clone(), Verdict::Undecided),
+            (true, copy.clone(), Verdict::Undecided),
+            (false, difference, Verdict::Undecided),
+            (false, copy, Verdict::Consistent),
         ],
     );
 }
@@ -608,10 +607,11 @@ fn individual_difference_tracks_graph_copies_locally() {
 /// after adding an unrelated class assertion through the maintained path.
 #[test]
 fn individual_difference_keeps_unrelated_fact_writes_local() {
-    check_difference_trace(DISTINCT, &[(true, ":a a :A .", Verdict::Undecided)]);
+    let assertion = raw_quads(":a a :A .").remove(0);
+    check_difference_trace(DISTINCT, &[(true, assertion, Verdict::Undecided)]);
 }
 
-fn check_difference_trace(initial: &str, edits: &[(bool, &str, Verdict)]) {
+fn check_difference_trace(initial: &str, edits: &[(bool, nrese_rdf::Quad, Verdict)]) {
     let store = store(
         StoreConfig::in_memory(),
         &format!("{SINGLETON_SCHEMA} {initial}"),
@@ -632,23 +632,21 @@ fn check_difference_trace(initial: &str, edits: &[(bool, &str, Verdict)]) {
             Verdict::Undecided
         }
     );
-    for &(insert, data, verdict) in edits {
+    for (insert, quad, verdict) in edits {
         let mut tx = store.engine().transaction();
-        for quad in raw_quads(data) {
-            assert!(if insert {
-                tx.insert(quad.as_ref())
-            } else {
-                tx.remove(quad.as_ref())
-            });
-        }
+        assert!(if *insert {
+            tx.insert(quad.as_ref())
+        } else {
+            tx.remove(quad.as_ref())
+        });
         let identity = tx.asserted_identity_after();
         let mut fresh = decide(&tx.pending_snapshot(), binding(), &|| false).unwrap();
         fresh.bind(identity);
-        assert_eq!(fresh.verdict(), verdict, "{data}");
+        assert_eq!(fresh.verdict(), *verdict, "{quad}");
         base = base
             .maintain(&tx, identity, &|| false)
             .unwrap()
-            .unwrap_or_else(|| panic!("the changed assertion is local: {data}"));
+            .unwrap_or_else(|| panic!("the changed assertion is local: {quad}"));
         base.assert_fresh(&fresh);
         tx.commit().unwrap();
     }
