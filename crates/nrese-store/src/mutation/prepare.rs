@@ -139,6 +139,8 @@ impl Preparation {
                 #[cfg(any(test, feature = "fault-points"))]
                 super::write_program_hooks::install(hooks);
                 prep.run(reply);
+                #[cfg(any(test, feature = "fault-points"))]
+                super::write_program_hooks::run(super::write_program_hooks::Stage::Returned);
             })
             .map(drop)
     }
@@ -158,11 +160,18 @@ impl Preparation {
             }) else {
                 break;
             };
+            #[cfg(any(test, feature = "fault-points"))]
+            super::write_program_hooks::run(super::write_program_hooks::Stage::BeforeLookup);
             if cached(&self.entry.lock(), key).is_some() {
                 if let Some(reply) = reply {
                     reply.finish(Handoff::Covered);
                 }
                 return;
+            }
+            // A write that committed since the head was read moved the entry to its own
+            // head: look that one up.
+            if self.with_store(|store| ground_key(&store.engine().snapshot())) != Some(key) {
+                continue;
             }
             if !current || (!requested && *self.failed.lock() == Some(key)) {
                 return;
