@@ -1326,34 +1326,38 @@ fn value_gaps_name_both_literals_whose_identity_was_unavailable() {
 
 #[test]
 fn a_certificate_keeps_exact_value_reads_beside_a_gap() {
-    let snapshot = dataset([format!(
-        r#"
-        {DATA_PROPERTIES} {DATA_DISJOINT}
-        :q rdfs:range xsd:string .
-        :a :p "1234567890123456789012345678901234567890"^^xsd:integer ;
-           :q "1"^^xsd:integer .
-        "#
-    )]);
-    let result = decide(
-        &snapshot,
-        Binding {
-            budget: &Budget::unlimited(),
-            unresolved: &BTreeSet::new(),
-            custom_rules: false,
-        },
-        &|| false,
-    )
-    .unwrap();
-    assert_eq!(result.verdict(), Verdict::Inconsistent);
-    let exact = Literal::new_typed_literal("1", NamedNode::new_unchecked(Datatype::Integer.iri()));
-    let term = snapshot.lookup(exact.as_ref().into()).unwrap().raw();
-    assert!(
-        result
-            .clash()
-            .unwrap()
-            .value_reads()
-            .contains(&ValueRead::Membership(term, Datatype::String, false))
-    );
+    for extra in [
+        r#":a :p "1234567890123456789012345678901234567890"^^xsd:integer ."#,
+        r#":a :q "bad"^^xsd:integer ."#,
+    ] {
+        let snapshot = dataset([format!(
+            r#"{DATA_PROPERTIES} {DATA_DISJOINT}
+               :q rdfs:range xsd:string .
+               :a :q "1"^^xsd:integer . {extra}"#
+        )]);
+        let result = decide(
+            &snapshot,
+            Binding {
+                budget: &Budget::unlimited(),
+                unresolved: &BTreeSet::new(),
+                custom_rules: false,
+            },
+            &|| false,
+        )
+        .unwrap();
+        assert_eq!(result.verdict(), Verdict::Inconsistent, "{extra}");
+        let exact =
+            Literal::new_typed_literal("1", NamedNode::new_unchecked(Datatype::Integer.iri()));
+        let term = snapshot.lookup(exact.as_ref().into()).unwrap().raw();
+        assert!(
+            result
+                .clash()
+                .unwrap()
+                .value_reads()
+                .contains(&ValueRead::Membership(term, Datatype::String, false,)),
+            "{extra}"
+        );
+    }
 }
 
 #[test]
