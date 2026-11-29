@@ -536,9 +536,7 @@ impl Walk<'_, '_, '_> {
     fn names_builtin(&mut self, axiom: &Axiom) -> bool {
         use crate::walk::Holds::{Any, Is};
         let o = self.o;
-        let b = o.builtin;
-        let builtin = [b.top_object, b.bottom_object, b.top_data, b.bottom_data];
-        let is = |t: Term| builtin.contains(&Some(t));
+        let is = |t: Term| o.builtin.terms().any(|property| property == t);
         let mut direct = false;
         let exprs = axiom_properties(axiom, &mut |t| direct |= is(t));
         if direct {
@@ -1325,6 +1323,10 @@ pub fn of_ontology_within(o: &Ontology, poll: &mut Poll<'_>) -> Result<Profiles,
     let mut w = Walk::new(o, poll);
     let mut profiles = Profiles::ALL;
     if let crate::Assertions::Folded(folded) = &o.assertions {
+        profiles.rl &= !o
+            .builtin
+            .terms()
+            .any(|p| folded.objects.contains_key(&p) || folded.data.contains_key(&p));
         for &literal in &folded.literals {
             w.poll.tick(1)?;
             profiles.rl &= rl_data_assertion(o, literal);

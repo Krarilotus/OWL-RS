@@ -207,6 +207,17 @@ impl BuiltinProperties {
             bottom_data: v.owl_bottom_data_property,
         }
     }
+
+    pub(crate) fn terms(self) -> impl Iterator<Item = Term> {
+        [
+            self.top_object,
+            self.bottom_object,
+            self.top_data,
+            self.bottom_data,
+        ]
+        .into_iter()
+        .flatten()
+    }
 }
 
 impl Ontology {
