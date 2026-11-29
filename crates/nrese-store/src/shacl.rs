@@ -304,7 +304,6 @@ pub(crate) fn check_shapes(
     tx: &Transaction<'_>,
     shapes_graph: &str,
     ticket: &MutationTicket,
-    view: &crate::mutation::evidence::EvidenceView<'_, '_>,
 ) -> StoreResult<Option<(usize, bool)>> {
     let iri = graph_iri(shapes_graph)?;
     let Some(shapes_id) = tx.lookup(iri.as_ref().into()) else {
@@ -318,11 +317,7 @@ pub(crate) fn check_shapes(
         Selection::asserted(GraphSelector::Exact(shapes_id)),
     )
     .map(|shapes| Some((shapes.len(), shapes.is_vacuous())))
-    .map_err(|errors| {
-        commit_shapes_error(ticket, errors, |errors| {
-            view.shapes_error(shapes_graph, shapes_error(errors))
-        })
-    })
+    .map_err(|errors| commit_shapes_error(ticket, errors, shapes_error))
 }
 
 pub(crate) enum Introduced {

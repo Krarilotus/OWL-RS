@@ -8,7 +8,8 @@ use axum::http::{HeaderMap, HeaderValue};
 use std::time::Duration;
 
 use nrese_store::{
-    MutationCommand, MutationCommitReport, MutationError, MutationKind, MutationTicket, StoreError,
+    MutationCommand, MutationCommitReport, MutationError, MutationKind, MutationTicket,
+    PublicationPhase, StoreError, WriteEffect,
 };
 
 use crate::error::ApiError;
@@ -44,7 +45,18 @@ pub async fn run(
                 .map_err(|error| map_error(&policy, error, timeout_message))
         },
     )
-    .await?;
+    .await
+    .map_err(|error| {
+        let preflight = ticket.publications().effect(PublicationPhase::Preflight);
+        if reads_shapes && preflight != WriteEffect::NothingPublished {
+            error.with_publications(crate::error::PublicationEffects {
+                preflight_effect: Some(preflight),
+                ..crate::error::PublicationEffects::default()
+            })
+        } else {
+            error
+        }
+    })?;
     Ok((
         report,
         shacl_headers(gate, reads_shapes, ticket.write_effect()),

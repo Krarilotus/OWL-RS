@@ -5,7 +5,7 @@ use nrese_engine::{CommitSummary, EngineError, Transaction};
 use nrese_sparql::CancellationToken;
 
 use super::{MutationCommitReport, MutationError};
-use crate::{Receipt, WriteEffect};
+use crate::{PublicationPhase, Publications, Receipt, WriteEffect};
 
 type RightsHeld<'a> = std::sync::RwLockReadGuard<'a, Arc<crate::access::AccessState>>;
 
@@ -31,8 +31,7 @@ struct Record {
     state: AtomicU8,
     report: OnceLock<MutationCommitReport>,
     revision: AtomicU64,
-    effect: OnceLock<WriteEffect>,
-    preflight: std::sync::Mutex<WriteEffect>,
+    publications: Publications,
 }
 
 /// Records the race between a cancellation, a known error and the claim to commit,
@@ -114,7 +113,7 @@ impl MutationTicket {
             .is_ok()
     }
 
-    pub(super) fn claim_error(&self) -> Result<(), MutationError> {
+    pub(crate) fn claim_error(&self) -> Result<(), MutationError> {
         if self.end_pending() == MutationState::Cancelled {
             Err(MutationError::Cancelled)
         } else {
@@ -167,32 +166,11 @@ impl MutationTicket {
     }
 
     pub fn write_effect(&self) -> WriteEffect {
-        if self.state() == MutationState::Published {
-            self.record.effect.get().copied().unwrap_or_default()
-        } else {
-            WriteEffect::NothingPublished
-        }
+        self.publications().effect(PublicationPhase::Commit)
     }
 
-    pub(crate) fn preflight(&self, effect: WriteEffect) {
-        if effect != WriteEffect::NothingPublished {
-            *self
-                .record
-                .preflight
-                .lock()
-                .unwrap_or_else(|p| p.into_inner()) = effect;
-        }
-    }
-
-    pub fn effect_on_failure(&self) -> WriteEffect {
-        match self.write_effect() {
-            WriteEffect::NothingPublished => *self
-                .record
-                .preflight
-                .lock()
-                .unwrap_or_else(|p| p.into_inner()),
-            effect => effect,
-        }
+    pub fn publications(&self) -> &Publications {
+        &self.record.publications
     }
 }
 
@@ -209,9 +187,12 @@ pub(super) fn publishing<'e>(
     let record = Arc::clone(&ticket.record);
     let before = tx.base().revision();
     tx.note_publication(Box::new(move |revision| {
-        let _ = record
-            .effect
-            .set(WriteEffect::commit(before, revision, receipt));
+        if revision != before {
+            record
+                .publications
+                .during(PublicationPhase::Commit)
+                .installed(revision, receipt);
+        }
         record.revision.store(revision, Ordering::Relaxed);
         record.state.store(PUBLISHED, Ordering::Release);
     }));

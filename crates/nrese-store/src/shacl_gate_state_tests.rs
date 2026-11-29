@@ -10,8 +10,9 @@ use super::{SHAPES_DIAGNOSTIC_BYTES, ShaclGateState};
 use crate::service::hooks::AFTER_WRITE_PUBLICATION;
 use crate::{
     BulkLoadRequest, DEFAULT_SHAPES_GRAPH, GateSeverity, GraphTarget, LoadProgress,
-    MutationCommand, MutationPipeline, MutationTicket, Requester, ShaclGate, SparqlUpdateRequest,
-    StoreConfig, StoreService, UndecidedPolicy,
+    MutationCommand, MutationPipeline, MutationTicket, PublicationPhase, Publications, ReceiptKind,
+    Requester, ShaclCause, ShaclGate, SparqlUpdateRequest, StoreConfig, StoreService,
+    UndecidedPolicy, WriteEffect,
 };
 
 const SHAPE: &str = "<urn:shape> a <http://www.w3.org/ns/shacl#NodeShape> .";
@@ -169,10 +170,32 @@ fn shacl_receipt_rebuild_and_clear_are_marked_under_both_policies() {
     for policy in [UndecidedPolicy::Mark, UndecidedPolicy::Refuse] {
         let store =
             StoreService::new(with_gate(StoreConfig::in_memory(), ENFORCE, policy)).unwrap();
-        store.rematerialise(&program).unwrap();
+        let rebuild = Publications::default();
+        store
+            .rematerialise_recording(
+                &program,
+                nrese_reasoner::eval::NEVER,
+                rebuild.during(PublicationPhase::Settle),
+            )
+            .unwrap();
+        assert_publication(
+            &rebuild,
+            PublicationPhase::Settle,
+            store.current_revision(),
+            ReceiptKind::Marked(ShaclCause::Rebuild),
+        );
         assert_receipt(&store, "Marked(Rebuild)");
         store.update_ungated(&data_insert()).unwrap();
-        store.clear_inferred().unwrap();
+        let clear = Publications::default();
+        store
+            .clear_inferred_recording(clear.during(PublicationPhase::Settle))
+            .unwrap();
+        assert_publication(
+            &clear,
+            PublicationPhase::Settle,
+            store.current_revision(),
+            ReceiptKind::Marked(ShaclCause::Rebuild),
+        );
         assert_receipt(&store, "Marked(Rebuild)");
     }
 }
@@ -189,15 +212,26 @@ fn shacl_receipt_title_patch_keeps_the_reading_at_the_same_revision() {
     let catalog = crate::catalog::Catalog::open(store.clone(), disabled()).unwrap();
     store.update_ungated(&data_insert()).unwrap();
     let before = store.current_revision();
+    let publications = Publications::default();
     catalog
-        .patch("nrese", |current| {
-            Ok(crate::catalog::RepositorySettings {
-                title: Some("New title".into()),
-                ..current.clone()
-            })
-        })
+        .patch_recording(
+            "nrese",
+            |current| {
+                Ok(crate::catalog::RepositorySettings {
+                    title: Some("New title".into()),
+                    ..current.clone()
+                })
+            },
+            &publications,
+        )
         .unwrap();
     assert_eq!(store.current_revision(), before);
+    assert_publication(
+        &publications,
+        PublicationPhase::Commit,
+        before,
+        ReceiptKind::NotAWrite,
+    );
     assert_receipt(&store, "NotAWrite");
 }
 
@@ -273,9 +307,16 @@ fn shacl_receipt_import_and_restart_describe_their_own_publications() {
     assert!(first.published);
     assert_eq!(first.revision, before + 1);
     assert_receipt(&store, "Marked(Import)");
-    let duplicate = store.bulk_load(&request).unwrap();
+    let duplicate_progress = LoadProgress::default();
+    let duplicate = store.bulk_load_with(&request, &duplicate_progress).unwrap();
     assert!(!duplicate.published);
     assert_eq!(duplicate.revision, first.revision);
+    assert_eq!(
+        duplicate_progress
+            .publications()
+            .effect(PublicationPhase::Load),
+        WriteEffect::NothingPublished
+    );
     drop(store);
     let reopened = StoreService::new(config).unwrap();
     assert_eq!(reopened.current_revision(), first.revision);
@@ -344,10 +385,7 @@ fn shacl_receipt_duplicate_commit_publishes_nothing() {
             "{policy:?}: {answer:?}"
         );
         assert_eq!(store.current_revision(), before);
-        assert_eq!(
-            ticket.effect_on_failure(),
-            crate::WriteEffect::NothingPublished
-        );
+        assert_eq!(ticket.write_effect(), crate::WriteEffect::NothingPublished);
     }
 }
 
@@ -400,8 +438,13 @@ fn shacl_receipt_rebuild_keeps_its_effect_after_marker_failure() {
     let program = ReasonerConfig::for_mode(ReasoningMode::Rdfs)
         .materialised_program()
         .unwrap();
+    let publications = Publications::default();
     crate::metadata::tests::FAIL_DIR_SYNC.set(true);
-    let result = store.rematerialise(&program);
+    let result = store.rematerialise_recording(
+        &program,
+        nrese_reasoner::eval::NEVER,
+        publications.during(PublicationPhase::Settle),
+    );
     crate::metadata::tests::FAIL_DIR_SYNC.set(false);
     let error = result.unwrap_err();
     assert!(
@@ -409,11 +452,26 @@ fn shacl_receipt_rebuild_keeps_its_effect_after_marker_failure() {
         "{error}"
     );
     assert_eq!(store.current_revision(), load.revision + 1);
-    assert!(
-        matches!(error.write_effect(), crate::WriteEffect::Published { revision, receipt }
-        if revision == load.revision + 1 && receipt.kind() == crate::ReceiptKind::Marked(crate::ShaclCause::Rebuild))
+    assert_publication(
+        &publications,
+        PublicationPhase::Settle,
+        load.revision + 1,
+        ReceiptKind::Marked(ShaclCause::Rebuild),
     );
     assert_receipt(&store, "Marked(Rebuild)");
+}
+
+fn assert_publication(
+    publications: &Publications,
+    phase: PublicationPhase,
+    revision: u64,
+    kind: ReceiptKind,
+) {
+    let effect = publications.effect(phase);
+    assert!(
+        matches!(effect, WriteEffect::Published { revision: at, receipt } if at == revision && receipt.kind() == kind),
+        "{effect:?}"
+    );
 }
 
 /// Spec (docs/ops/http-api.md): newly published shapes are either already counted

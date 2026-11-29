@@ -32,7 +32,11 @@ pub use claim::Claim;
 pub(crate) use claim::{Evidence, RulesEntailment};
 
 mod receipt;
-pub use receipt::{Receipt, ReceiptKind, ShaclCause, WriteEffect};
+pub(crate) use receipt::severity;
+pub use receipt::{
+    PublicationPhase, PublicationTarget, Publications, Receipt, ReceiptKind, ShaclCause,
+    WriteEffect,
+};
 
 /// One run of a prepared query, opened by the store that runs it ([`StoreService::open_run`]),
 /// with the memory envelope everything of the run draws on: its evaluations, retained results
@@ -718,10 +722,17 @@ impl StoreService {
         // certified stack's is installed before the store is anyone's, with its record. The
         // marker doesn't record whether the rules equated two literals.
         let generation = service.supports.generation();
-        let receipt = service.make_receipt(ReceiptKind::Unknown);
+        let receipt = Self::open_receipt();
         match service.marker_state() {
             Some(state) => {
-                service.certify(&tx, state, Literal::Unknown, generation, |_| receipt);
+                service.certify(
+                    &tx,
+                    state,
+                    Literal::Unknown,
+                    generation,
+                    |_| receipt,
+                    PublicationTarget::default(),
+                );
             }
             None => tx.install(None, Some(service.read_basis(None, generation, receipt))),
         }
@@ -741,7 +752,8 @@ impl StoreService {
         literal: Literal,
         generation: crate::support::Generation,
         receipt_for: impl FnOnce(Option<TermId>) -> Receipt,
-    ) -> WriteEffect {
+        publication: PublicationTarget<'_>,
+    ) {
         let writer = tx.writer().expect("a transaction holds the writer slot");
         let base = Certificate::record(tx.base()).filter(|c| c.exact);
         let hide = self.config.hide_unnamed_classes;
@@ -766,14 +778,11 @@ impl StoreService {
         let reading = self.note_equality(writer, &state);
         let receipt = receipt_for(reading);
         let certificate = self.certificate(state, facts, &generation);
-        tx.install(
+        tx.install_noted(
             reading,
             Some(self.read_basis(Some(certificate), generation, receipt)),
+            publication.note(receipt),
         );
-        WriteEffect::Published {
-            revision: tx.base().revision(),
-            receipt,
-        }
     }
 
     /// The current record made again under the settings now (a registration, the QL setting,
@@ -783,26 +792,29 @@ impl StoreService {
         tx: &nrese_engine::Transaction<'_>,
         generation: crate::support::Generation,
         edit: impl FnOnce(&mut crate::ReasoningState),
-    ) -> WriteEffect {
+        publication: PublicationTarget<'_>,
+    ) {
         let record = Certificate::record(tx.base());
         let reading = tx.reading();
         let Some(base) = record.filter(|c| c.exact) else {
             let receipt = self.republication_receipt(reading, reading);
-            tx.install_certificate(self.read_basis(
-                Self::without_verdict(record),
-                generation,
-                receipt,
-            ));
-            return WriteEffect::Published {
-                revision: tx.base().revision(),
-                receipt,
-            };
+            tx.install_noted(
+                reading,
+                Some(self.read_basis(Self::without_verdict(record), generation, receipt)),
+                publication.note(receipt),
+            );
+            return;
         };
         let (mut state, literal) = (base.state.clone(), base.literal);
         edit(&mut state);
-        self.certify(tx, state, literal, generation, |after| {
-            self.republication_receipt(reading, after)
-        })
+        self.certify(
+            tx,
+            state,
+            literal,
+            generation,
+            |after| self.republication_receipt(reading, after),
+            publication,
+        );
     }
 
     /// The record a maintained commit `tx` publishes, from its base's: the same stack's state
@@ -814,8 +826,7 @@ impl StoreService {
     pub(crate) fn successor(
         &self,
         tx: &nrese_engine::Transaction<'_>,
-        literal_equality: bool,
-        witness: Option<IllTyped>,
+        (literal_equality, witness): (bool, Option<IllTyped>),
         dl_status: Option<crate::dl::DlStatus>,
         dl_upper: Option<crate::dl::bounds::Published>,
         left_out: Option<Option<String>>,
@@ -1086,15 +1097,19 @@ impl StoreService {
     /// Changes when queries are rewritten for OWL 2 QL (a repository's setting), at once.
     /// Under the writer slot: the certificate it reads can't be cleared meanwhile.
     pub fn set_ql_rewriting(&self, mode: crate::QlRewritingMode) {
-        self.set_ql_rewriting_with_effect(mode);
+        self.set_ql_rewriting_recording(mode, PublicationTarget::default());
     }
 
-    pub fn set_ql_rewriting_with_effect(&self, mode: crate::QlRewritingMode) -> WriteEffect {
+    pub(crate) fn set_ql_rewriting_recording(
+        &self,
+        mode: crate::QlRewritingMode,
+        publication: PublicationTarget<'_>,
+    ) {
         let tx = self.engine.transaction();
         *self.ql_mode.write().unwrap_or_else(|p| p.into_inner()) = mode;
         #[cfg(test)]
         hooks::run(&hooks::AFTER_QL_READ);
-        self.recertify(&tx, self.supports.generation(), |_| {})
+        self.recertify(&tx, self.supports.generation(), |_| {}, publication);
     }
 
     /// The store's namespace prefixes ([`crate::namespaces`]).
@@ -1284,7 +1299,7 @@ impl StoreService {
     /// Forgets what the inferred stack is exact for, taking the writer slot to do so: no
     /// rematerialisation certifies it meanwhile. Never call it under the slot (it isn't
     /// reentrant): a holder calls `Self::invalidate_held`.
-    pub fn invalidate_reasoning(&self) -> StoreResult<WriteEffect> {
+    pub fn invalidate_reasoning(&self) -> StoreResult<()> {
         let tx = self.engine.transaction();
         let writer = tx.writer().expect("a transaction holds the writer slot");
         // The stack stays, read as it was; the version vouches for nothing, its hold kept.
@@ -1292,16 +1307,13 @@ impl StoreService {
             .filter(|c| c.exact)
             .and_then(|c| self.note_equality(writer, &c.state));
         let receipt = if self.config.replica {
-            self.make_receipt(ReceiptKind::Replica)
+            Self::replica_receipt()
         } else {
             self.republication_receipt(tx.reading(), reading)
         };
         let withheld = self.invalidate_held(writer, receipt)?;
         tx.install(reading, withheld);
-        Ok(WriteEffect::Published {
-            revision: tx.base().revision(),
-            receipt,
-        })
+        Ok(())
     }
 
     /// [`Self::invalidate_reasoning`] by a holder of the writer slot, before a publication that
@@ -1365,27 +1377,22 @@ impl StoreService {
     /// Empties the inferred stack (reasoning switched off), forgetting the marker. The rules
     /// no longer run, so their hold goes with the record.
     pub fn clear_inferred(&self) -> StoreResult<u64> {
-        self.clear_inferred_with_effect()
-            .map(|(deleted, _)| deleted)
+        self.clear_inferred_recording(PublicationTarget::default())
     }
 
-    pub fn clear_inferred_with_effect(&self) -> StoreResult<(u64, WriteEffect)> {
-        let rematerialisation = self.engine.rematerialisation();
+    pub fn clear_inferred_recording(&self, publication: PublicationTarget<'_>) -> StoreResult<u64> {
+        let mut rematerialisation = self.engine.rematerialisation();
         self.forget_marker(rematerialisation.writer())?;
         #[cfg(test)]
         hooks::run(&hooks::BEFORE_CLEAR_PUBLICATION);
         // An empty stack is read as stored, installed even where it was empty already.
-        let receipt = self.make_receipt(ReceiptKind::Marked(ShaclCause::Rebuild));
+        let receipt = self.rebuild_receipt();
         let basis = self.read_basis(None, self.supports.generation(), receipt);
+        if let Some(note) = publication.note(receipt) {
+            rematerialisation.note_publication(note);
+        }
         let finished = rematerialisation.finish_held(Vec::new(), None, Some(basis))?;
-        let summary = finished.summary();
-        Ok((
-            summary.inferred_deleted,
-            WriteEffect::Published {
-                revision: summary.revision,
-                receipt,
-            },
-        ))
+        Ok(finished.summary().inferred_deleted)
     }
 
     /// Waits until the engine's background maintenance has nothing requested or running
@@ -1667,32 +1674,38 @@ impl StoreService {
     /// slot, as every change of the certificate: it waits for a write, a bulk load or a
     /// rematerialisation running meanwhile, and must not be called by a holder of the slot.
     pub fn use_reasoning_rules(&self, rules: Option<nrese_reasoner::RuleProgram>) {
-        self.use_reasoning_rules_with_effect(rules);
+        self.use_reasoning_rules_recording(rules, PublicationTarget::default());
     }
 
-    pub fn use_reasoning_rules_with_effect(
+    pub(crate) fn use_reasoning_rules_recording(
         &self,
         rules: Option<nrese_reasoner::RuleProgram>,
-    ) -> WriteEffect {
+        publication: PublicationTarget<'_>,
+    ) {
         let tx = self.engine.transaction();
         // The record made under the new rules is installed before the slot goes back; a
         // reader judges each version by its own record.
         let generation = self.supports.generation().with_rules(rules);
         #[cfg(test)]
         hooks::run(&hooks::AFTER_RULES_REGISTERED);
-        let effect = self.recertify(&tx, generation.clone(), |_| {});
+        self.recertify(&tx, generation.clone(), |_| {}, publication);
         self.supports.set_generation(generation);
-        effect
     }
 
     /// Switches the `owl2-dl` mode's work on or off ([`crate::dl`]): the mutation
     /// pipeline running the reasoner's `owl2-dl` mode registers it, and whether user rules
     /// run with it.
     pub fn use_dl(&self, active: bool, user_rules: bool) {
-        self.use_dl_with_effect(active, user_rules);
+        self.use_dl_recording(active, user_rules, PublicationTarget::default());
     }
 
-    pub fn use_dl_with_effect(&self, active: bool, user_rules: bool) -> WriteEffect {
+    /// Sets the mode while noting its recertification for the writer's operation.
+    pub fn use_dl_recording(
+        &self,
+        active: bool,
+        user_rules: bool,
+        publication: PublicationTarget<'_>,
+    ) {
         // The writer slot covers the mode change and installation of its record.
         let tx = self.engine.transaction();
         self.dl.set_active(active, user_rules);
@@ -1701,13 +1714,18 @@ impl StoreService {
         // call for, whatever came first. A state with violations: whether `owl2-dl` decides
         // them, derived under the mode now set (`ReasoningState::undecided`).
         let treatments = &self.config.dl.treatments;
-        self.recertify(&tx, self.supports.generation(), |state| {
-            if state.violations > 0 {
-                state.undecided = active
-                    .then(|| self.dl.undecided(tx.base(), treatments))
-                    .flatten();
-            }
-        })
+        self.recertify(
+            &tx,
+            self.supports.generation(),
+            |state| {
+                if state.violations > 0 {
+                    state.undecided = active
+                        .then(|| self.dl.undecided(tx.base(), treatments))
+                        .flatten();
+                }
+            },
+            publication,
+        );
     }
 
     /// The `owl2-dl` mode's state.
@@ -2966,36 +2984,18 @@ impl StoreService {
         expected: &nrese_engine::LogExpectation,
         stop: &StopSource,
     ) -> StoreResult<nrese_engine::Applied> {
-        self.apply_replication_log_with_effect(frames, expected, stop)
-            .0
-    }
-
-    pub fn apply_replication_log_with_effect(
-        &self,
-        frames: &[u8],
-        expected: &nrese_engine::LogExpectation,
-        stop: &StopSource,
-    ) -> (StoreResult<nrese_engine::Applied>, WriteEffect) {
         // A marker left from a start as a primary would vouch, after a restart, for the
         // records applied here (nothing reasons on a replica to write one again).
-        let mut effect = WriteEffect::NothingPublished;
         if self.marker.load(std::sync::atomic::Ordering::Acquire) {
-            match self.invalidate_reasoning() {
-                Ok(invalidation) => effect = invalidation,
-                Err(error) => return (Err(error), effect),
-            }
+            self.invalidate_reasoning()?;
         }
         let before = self.current_revision();
-        let receipt = self.make_receipt(ReceiptKind::Replica);
-        let applied = self.engine.apply_log_reporting(
-            frames,
-            expected,
-            stop,
-            || Some(self.unreasoned_basis(receipt)),
-            |revision| {
-                effect = WriteEffect::Published { revision, receipt };
-            },
-        );
+        let receipt = Self::replica_receipt();
+        let applied = self
+            .engine
+            .apply_log_with_certificate(frames, expected, stop, || {
+                Some(self.unreasoned_basis(receipt))
+            });
         #[cfg(test)]
         hooks::run(&hooks::AFTER_WRITE_PUBLICATION);
         let view = self.engine.snapshot();
@@ -3005,7 +3005,7 @@ impl StoreService {
             self.supports().forget();
         }
         self.refresh_kept_shapes(&view, stop);
-        (applied.map_err(crate::StoreError::Engine), effect)
+        applied.map_err(crate::StoreError::Engine)
     }
 
     /// At most `limit` resources whose labels' or local names' words begin with the words
@@ -3062,10 +3062,9 @@ impl StoreService {
         &self,
         command: &MutationCommand,
         requester: &crate::Requester,
-    ) -> StoreResult<(MutationCommitReport, WriteEffect)> {
+    ) -> StoreResult<MutationCommitReport> {
         let mut tx = self.engine.transaction();
-        let before = tx.base().revision();
-        let receipt = self.make_receipt(ReceiptKind::Marked(ShaclCause::Ungated));
+        let receipt = self.ungated_receipt();
         let withheld = self.invalidate_held(
             tx.writer().expect("a transaction holds the writer slot"),
             receipt,
@@ -3080,10 +3079,7 @@ impl StoreService {
         #[cfg(test)]
         hooks::run(&hooks::AFTER_WRITE_PUBLICATION);
         self.refresh_kept_shapes(&self.engine.snapshot(), &StopSource::none());
-        Ok((
-            report.committed(summary.revision),
-            WriteEffect::commit(before, summary.revision, receipt),
-        ))
+        Ok(report.committed(summary.revision))
     }
 
     // The store's own writes, every graph, no gates (see `apply`). Everything else goes
@@ -3093,13 +3089,10 @@ impl StoreService {
         &self,
         request: &SparqlUpdateRequest,
     ) -> StoreResult<UpdateExecutionReport> {
-        match self
-            .apply_ungated(
-                &MutationCommand::Update(request.clone()),
-                &crate::Requester::all(),
-            )?
-            .0
-        {
+        match self.apply_ungated(
+            &MutationCommand::Update(request.clone()),
+            &crate::Requester::all(),
+        )? {
             MutationCommitReport::Applied { revision } => Ok(UpdateExecutionReport {
                 applied: true,
                 revision,
@@ -3117,13 +3110,10 @@ impl StoreService {
         &self,
         request: &GraphWriteRequest,
     ) -> StoreResult<GraphWriteReport> {
-        match self
-            .apply_ungated(
-                &MutationCommand::GraphWrite(request.clone()),
-                &crate::Requester::all(),
-            )?
-            .0
-        {
+        match self.apply_ungated(
+            &MutationCommand::GraphWrite(request.clone()),
+            &crate::Requester::all(),
+        )? {
             MutationCommitReport::GraphWrite(report) => Ok(report),
             other => unreachable!("graph write produced {other:?}"),
         }
@@ -3138,14 +3128,7 @@ impl StoreService {
 
     /// The import policy is fixed for the store's lifetime.
     pub fn check_bulk_load(&self) -> StoreResult<()> {
-        if self
-            .dispose(Route::Shacl(ShaclCause::Import))
-            .refusal()
-            .is_some()
-        {
-            return Err(crate::StoreError::ShaclImportRefused);
-        }
-        Ok(())
+        self.config.check_bulk_load()
     }
 
     /// [`Self::bulk_load`], reporting to `progress` and stopping when it is cancelled.
@@ -3154,12 +3137,11 @@ impl StoreService {
         request: &BulkLoadRequest,
         progress: &crate::LoadProgress,
     ) -> StoreResult<BulkLoadReport> {
-        progress.clear_completed_effect();
         self.check_bulk_load()?;
         #[cfg(feature = "fault-points")]
         self.load_panic_point(LoadPanic::BeforeRead);
         let invalid = request.invalid.unwrap_or(self.config.invalid_statements);
-        let receipt = self.make_receipt(ReceiptKind::Marked(ShaclCause::Import));
+        let receipt = self.import_receipt();
         let invalidate =
             |writer: nrese_engine::WriterHeld<'_>, receipt| self.invalidate_held(writer, receipt);
         let loaded = bulk_load(
@@ -3554,9 +3536,18 @@ impl StoreService {
         program: impl Into<nrese_reasoner::RuleProgram>,
         stop: nrese_reasoner::eval::Stop<'_>,
     ) -> StoreResult<crate::reasoning::MaterialisationReport> {
+        self.rematerialise_recording(program, stop, PublicationTarget::default())
+    }
+
+    pub fn rematerialise_recording(
+        &self,
+        program: impl Into<nrese_reasoner::RuleProgram>,
+        stop: nrese_reasoner::eval::Stop<'_>,
+        publication: PublicationTarget<'_>,
+    ) -> StoreResult<crate::reasoning::MaterialisationReport> {
         let rules = &program.into();
         let started = std::time::Instant::now();
-        let rematerialisation = self.engine.rematerialisation();
+        let mut rematerialisation = self.engine.rematerialisation();
         let asserted = rematerialisation
             .base()
             .len_in(nrese_engine::ReadModel::Asserted);
@@ -3650,25 +3641,20 @@ impl StoreService {
         let reading = program.stored_equality();
         let generation = self.supports.generation();
         let certificate = self.certificate(state.clone(), facts, &generation);
-        let receipt = self.make_receipt(ReceiptKind::Marked(ShaclCause::Rebuild));
+        let receipt = self.rebuild_receipt();
         let record = self.read_basis(Some(certificate), generation, receipt);
+        if let Some(note) = publication.note(receipt) {
+            rematerialisation.note_publication(note);
+        }
         let finished = rematerialisation.finish_held(closure.inferred, reading, Some(record))?;
         let summary = finished.summary();
-        let effect = WriteEffect::Published {
-            revision: summary.revision,
-            receipt,
-        };
         nrese_exec::heap::phase("store: done");
         nrese_engine::memory::release_all();
         #[cfg(test)]
         hooks::run(&hooks::AFTER_PUBLICATION);
         // From here the new inferences are published: a failure says so.
         self.record_reasoning(finished.writer(), &state)
-            .map_err(|source| {
-                crate::StoreError::InferencesNotRecorded(Box::new(
-                    crate::error::InferencesNotRecorded { source, effect },
-                ))
-            })?;
+            .map_err(|source| crate::StoreError::InferencesNotRecorded(Box::new(source)))?;
         self.engine.notify_publication();
         drop(finished);
         if let Some(why) = undecided {
@@ -3698,7 +3684,6 @@ impl StoreService {
         let report = crate::reasoning::MaterialisationReport {
             ruleset: rules.name(),
             revision: summary.revision,
-            effect,
             asserted,
             inferred,
             inferred_inserted: summary.inferred_inserted,
@@ -4542,12 +4527,21 @@ mod marker_tests {
         let before = store.current_revision();
         let tx = store.engine().transaction();
         assert!(tx.base().equality_classes().is_none());
-        store.recertify(&tx, store.supports.generation(), |state| {
-            state.compact_equality = true
-        });
+        let publications = crate::Publications::default();
+        store.recertify(
+            &tx,
+            store.supports.generation(),
+            |state| state.compact_equality = true,
+            publications.during(crate::PublicationPhase::Commit),
+        );
         drop(tx);
         assert_eq!(store.current_revision(), before);
         assert!(store.engine().snapshot().equality_classes().is_some());
+        assert!(matches!(
+            publications.effect(crate::PublicationPhase::Commit),
+            crate::WriteEffect::Published { revision, receipt } if revision == before
+                && receipt.kind() == crate::ReceiptKind::Marked(crate::ShaclCause::Rebuild)
+        ));
         crate::shacl::gate_state_tests::assert_receipt(&store, "Marked(Rebuild)");
     }
 

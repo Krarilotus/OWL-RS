@@ -31,6 +31,22 @@ pub(crate) enum Disposition {
     Quarantined,
 }
 
+impl crate::StoreConfig {
+    fn refuses_unchecked_shacl(&self) -> bool {
+        matches!(self.shacl_gate, ShaclGate::Enforce(_))
+            && self.gates_undecided == UndecidedPolicy::Refuse
+    }
+
+    /// Loads are unchecked. Check before opening inputs, including an ontology preload.
+    pub fn check_bulk_load(&self) -> crate::StoreResult<()> {
+        if self.refuses_unchecked_shacl() {
+            Err(crate::StoreError::ShaclImportRefused)
+        } else {
+            Ok(())
+        }
+    }
+}
+
 impl Disposition {
     pub(crate) fn refusal(self) -> Option<RejectKind> {
         match self {
@@ -58,9 +74,7 @@ impl StoreService {
             (Commit(NoQlDecider) | Published, Mark) => Disposition::Marked,
             (Commit(NoQlDecider), Refuse) => Disposition::Refused(UndecidedCause::NoDecider),
             (Commit(_), _) => Disposition::Refused(UndecidedCause::ReadsDifferently),
-            (Shacl(cause @ (ShaclCause::NoShapes | ShaclCause::Import)), Refuse)
-                if matches!(self.config().shacl_gate, ShaclGate::Enforce(_)) =>
-            {
+            (Shacl(cause @ ShaclCause::NoShapes), _) if self.config().refuses_unchecked_shacl() => {
                 Disposition::Refused(UndecidedCause::Shacl(cause))
             }
             (Shacl(_), _) => Disposition::Marked,

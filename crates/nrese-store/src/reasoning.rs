@@ -139,7 +139,6 @@ pub struct MaterialisationReport {
     pub ruleset: String,
     /// The revision holding the new inferred stack (for commits: the commit's).
     pub revision: u64,
-    pub effect: crate::WriteEffect,
     pub asserted: u64,
     pub inferred: u64,
     pub inferred_inserted: u64,

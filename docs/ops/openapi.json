@@ -469,6 +469,91 @@
         ],
         "type": "object"
       },
+      "ImportCause": {
+        "enum": [
+          "import",
+          "rebuild"
+        ],
+        "type": "string"
+      },
+      "ImportEffect": {
+        "oneOf": [
+          {
+            "properties": {
+              "kind": {
+                "enum": [
+                  "nothing_published"
+                ],
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "kind": {
+                "enum": [
+                  "published"
+                ],
+                "type": "string"
+              },
+              "receipt": {
+                "$ref": "#/components/schemas/ImportReceipt"
+              },
+              "revision": {
+                "format": "int64",
+                "minimum": 0,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "revision",
+              "receipt",
+              "kind"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "ImportReceipt": {
+        "oneOf": [
+          {
+            "properties": {
+              "kind": {
+                "enum": [
+                  "off"
+                ],
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "cause": {
+                "$ref": "#/components/schemas/ImportCause"
+              },
+              "kind": {
+                "enum": [
+                  "marked"
+                ],
+                "type": "string"
+              }
+            },
+            "required": [
+              "cause",
+              "kind"
+            ],
+            "type": "object"
+          }
+        ]
+      },
       "ImportReport": {
         "properties": {
           "deleted": {
@@ -500,7 +585,7 @@
             ]
           },
           "load_effect": {
-            "$ref": "#/components/schemas/WriteEffect"
+            "$ref": "#/components/schemas/ImportEffect"
           },
           "parsed": {
             "description": "Statements parsed, duplicates included.",
@@ -531,7 +616,7 @@
             "type": "integer"
           },
           "settle_effect": {
-            "$ref": "#/components/schemas/WriteEffect"
+            "$ref": "#/components/schemas/ImportEffect"
           },
           "skipped": {
             "description": "The same count, by its older name.",
@@ -1044,102 +1129,6 @@
           "elapsed_ms"
         ],
         "type": "object"
-      },
-      "Receipt": {
-        "$ref": "#/components/schemas/ReceiptKind"
-      },
-      "ReceiptKind": {
-        "description": "The gate's decision for one publication.",
-        "oneOf": [
-          {
-            "properties": {
-              "kind": {
-                "enum": [
-                  "checked"
-                ],
-                "type": "string"
-              }
-            },
-            "required": [
-              "kind"
-            ],
-            "type": "object"
-          },
-          {
-            "properties": {
-              "cause": {
-                "$ref": "#/components/schemas/ShaclCause"
-              },
-              "kind": {
-                "enum": [
-                  "marked"
-                ],
-                "type": "string"
-              }
-            },
-            "required": [
-              "cause",
-              "kind"
-            ],
-            "type": "object"
-          },
-          {
-            "properties": {
-              "kind": {
-                "enum": [
-                  "not_a_write"
-                ],
-                "type": "string"
-              }
-            },
-            "required": [
-              "kind"
-            ],
-            "type": "object"
-          },
-          {
-            "properties": {
-              "kind": {
-                "enum": [
-                  "replica"
-                ],
-                "type": "string"
-              }
-            },
-            "required": [
-              "kind"
-            ],
-            "type": "object"
-          },
-          {
-            "properties": {
-              "kind": {
-                "enum": [
-                  "unknown"
-                ],
-                "type": "string"
-              }
-            },
-            "required": [
-              "kind"
-            ],
-            "type": "object"
-          },
-          {
-            "properties": {
-              "kind": {
-                "enum": [
-                  "off"
-                ],
-                "type": "string"
-              }
-            },
-            "required": [
-              "kind"
-            ],
-            "type": "object"
-          }
-        ]
       },
       "ReplicationStatus": {
         "description": "`GET /api/v1/replication/status`.",
@@ -1717,17 +1706,6 @@
         },
         "type": "object"
       },
-      "ShaclCause": {
-        "description": "Why a publication did not get a SHACL check.",
-        "enum": [
-          "no-shapes",
-          "shapes-change",
-          "import",
-          "rebuild",
-          "ungated"
-        ],
-        "type": "string"
-      },
       "SparqlForm": {
         "description": "A query or an update sent as a form to the combined endpoint: exactly one of `query`\n(with [`QueryForm`]'s parameters) or `update` (with [`UpdateForm`]'s); both, or neither,\nis a 400.",
         "properties": {
@@ -1931,49 +1909,6 @@
           "members"
         ],
         "type": "object"
-      },
-      "WriteEffect": {
-        "description": "The change a write actually installed. Acknowledging an unchanged commit is a no-op.",
-        "oneOf": [
-          {
-            "properties": {
-              "kind": {
-                "enum": [
-                  "nothing_published"
-                ],
-                "type": "string"
-              }
-            },
-            "required": [
-              "kind"
-            ],
-            "type": "object"
-          },
-          {
-            "properties": {
-              "kind": {
-                "enum": [
-                  "published"
-                ],
-                "type": "string"
-              },
-              "receipt": {
-                "$ref": "#/components/schemas/Receipt"
-              },
-              "revision": {
-                "format": "int64",
-                "minimum": 0,
-                "type": "integer"
-              }
-            },
-            "required": [
-              "revision",
-              "receipt",
-              "kind"
-            ],
-            "type": "object"
-          }
-        ]
       }
     }
   },

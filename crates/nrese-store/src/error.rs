@@ -66,7 +66,7 @@ pub enum StoreError {
     /// A recomputation published its inferred statements, then couldn't record them (the
     /// reasoning state file): the store holds the new inferences, unrecorded.
     #[error("the inferences were recomputed and published, but not recorded: {0}")]
-    InferencesNotRecorded(Box<InferencesNotRecorded>),
+    InferencesNotRecorded(#[source] Box<StoreError>),
     /// A long operation stopped because the process reached its memory limit
     /// ([`crate::StoreConfig::process_memory_bytes`]); nothing of it was applied.
     #[error(
@@ -97,7 +97,6 @@ pub enum StoreError {
     )]
     LoadPublished {
         revision: u64,
-        receipt: crate::Receipt,
         #[source]
         reason: crate::quarantine::QuarantineCommitError,
     },
@@ -188,28 +187,7 @@ impl From<nrese_engine::SearchRefused> for StoreError {
     }
 }
 
-#[derive(Debug, Error)]
-#[error("{source}")]
-pub struct InferencesNotRecorded {
-    #[source]
-    pub(crate) source: StoreError,
-    pub(crate) effect: crate::WriteEffect,
-}
-
 impl StoreError {
-    /// The operation's effect when it failed after publication.
-    pub fn write_effect(&self) -> crate::WriteEffect {
-        match self {
-            Self::LoadPublished {
-                revision, receipt, ..
-            } => crate::WriteEffect::Published {
-                revision: *revision,
-                receipt: *receipt,
-            },
-            Self::InferencesNotRecorded(error) => error.effect,
-            _ => crate::WriteEffect::NothingPublished,
-        }
-    }
     /// This error with a memory refusal's bytes held and asked for left out (for a reader
     /// of some graphs: a scan of graphs it may not read can size them); any other as it is.
     pub(crate) fn without_amounts(self) -> Self {

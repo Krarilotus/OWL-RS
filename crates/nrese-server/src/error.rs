@@ -67,15 +67,33 @@ pub enum ApiError {
     RightsChanged(String),
     #[error("internal server error: {0}")]
     Internal(String),
-    #[error("internal server error: {detail}")]
-    ImportFailed {
-        detail: String,
-        load_effect: nrese_store::WriteEffect,
-        settle_effect: nrese_store::WriteEffect,
+    #[error("{source}")]
+    WithPublications {
+        source: Box<ApiError>,
+        effects: Box<PublicationEffects>,
     },
 }
 
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct PublicationEffects {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) load_effect: Option<nrese_store::WriteEffect>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) settle_effect: Option<nrese_store::WriteEffect>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) preflight_effect: Option<nrese_store::WriteEffect>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) rollback_effects: Option<Vec<nrese_store::WriteEffect>>,
+}
+
 impl ApiError {
+    pub(crate) fn with_publications(self, effects: PublicationEffects) -> Self {
+        Self::WithPublications {
+            source: Box::new(self),
+            effects: Box::new(effects),
+        }
+    }
+
     pub fn bad_request(message: impl Into<String>) -> Self {
         Self::BadRequest(message.into())
     }
@@ -162,28 +180,15 @@ impl ApiError {
 
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
-        if let Self::ImportFailed {
-            detail,
-            load_effect,
-            settle_effect,
-        } = self
-        {
-            tracing::error!(%detail, "request failed on the server side");
-            let status = StatusCode::INTERNAL_SERVER_ERROR;
-            let (problem_type, title) = kind(status);
-            return problem(
-                status,
-                &serde_json::json!({
-                    "type": problem_type,
-                    "title": title,
-                    "status": status.as_u16(),
-                    "detail": detail,
-                    "reasoner_reject": null,
-                    "load_effect": load_effect,
-                    "settle_effect": settle_effect,
-                }),
-            );
+        match self {
+            Self::WithPublications { source, effects } => source.render(Some(*effects)),
+            error => error.render(None),
         }
+    }
+}
+
+impl ApiError {
+    fn render(self, publications: Option<PublicationEffects>) -> Response {
         // Server faults are logged once, here; the request span carries the request id,
         // which the response returns in `x-request-id` and the problem in `request_id`.
         if let Self::Internal(detail) = &self {
@@ -206,6 +211,7 @@ impl IntoResponse for ApiError {
                 shacl: shacl.as_deref().map(crate::http::refusal_json),
                 undecided: (kind == RejectKind::Undecided(UndecidedCause::NoDecider))
                     .then_some(UndecidedReason::NO_DECIDER),
+                publications,
             };
             return match shacl.as_deref() {
                 Some(refusal) => shacl_problem(body, refusal),
@@ -229,7 +235,7 @@ impl IntoResponse for ApiError {
         let rights_changed = matches!(self, Self::RightsChanged(_));
         let shapes_unusable = matches!(self, Self::ShaclShapesUnusable(_));
         if let Self::Busy(detail) = self {
-            let mut response = Self::ServiceUnavailable(detail).into_response();
+            let mut response = Self::ServiceUnavailable(detail).render(publications);
             response
                 .headers_mut()
                 .insert(header::RETRY_AFTER, HeaderValue::from_static("1"));
@@ -256,7 +262,7 @@ impl IntoResponse for ApiError {
                 (StatusCode::CONFLICT, detail)
             }
             Self::Rejected { .. }
-            | Self::ImportFailed { .. }
+            | Self::WithPublications { .. }
             | Self::IncompleteAnswer(_)
             | Self::Busy(_)
             | Self::NotImplemented(..) => {
@@ -296,6 +302,7 @@ impl IntoResponse for ApiError {
                 reasoner_reject: None,
                 shacl: None,
                 undecided: None,
+                publications,
             },
         );
         if let Some(challenge) = challenge {
@@ -494,6 +501,8 @@ struct ProblemJson<'a> {
     shacl: Option<crate::http::RefusalJson<'a>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     undecided: Option<UndecidedReason>,
+    #[serde(flatten)]
+    publications: Option<PublicationEffects>,
 }
 
 #[cfg(test)]

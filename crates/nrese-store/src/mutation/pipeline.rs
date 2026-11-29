@@ -11,12 +11,13 @@ use super::prepare::{Preparation, cached, ground_key};
 use super::record::ReasoningRunRecord;
 use super::ticket::{MutationTicket, publishing};
 use crate::WhyUndecided;
-use crate::config::{GateSeverity, ShaclGate};
+use crate::config::ShaclGate;
 use crate::delta::MutationDeltaPreview;
 use crate::error::StoreError;
 use crate::graph_store::{GraphDeleteReport, GraphTarget, GraphWriteReport, GraphWriteRequest};
-use crate::service::{Certificate, StoreService};
+use crate::service::{Certificate, StoreService, severity};
 use crate::update::{SparqlUpdateRequest, UpdateExecutionReport};
+use crate::{PublicationPhase, PublicationTarget};
 
 #[cfg(test)]
 #[path = "../prepare_tests.rs"]
@@ -56,28 +57,27 @@ impl Drop for MutationPipeline {
 
 impl MutationPipeline {
     pub fn new(store: Arc<StoreService>, reasoner: Arc<ReasonerService>) -> Self {
-        Self::new_with_effect(store, reasoner).0
+        Self::new_recording(store, reasoner, PublicationTarget::default())
     }
 
-    pub(crate) fn new_with_effect(
+    pub(crate) fn new_recording(
         store: Arc<StoreService>,
         reasoner: Arc<ReasonerService>,
-    ) -> (Self, crate::WriteEffect) {
+        publication: PublicationTarget<'_>,
+    ) -> Self {
         let rules = reasoner.config().materialised_program();
-        store.use_reasoning_rules(rules.clone());
-        let effect = store.use_dl_with_effect(
+        store.use_reasoning_rules_recording(rules.clone(), publication);
+        store.use_dl_recording(
             reasoner.config().mode().is_dl(),
             reasoner.config().rules.is_some(),
+            publication,
         );
-        (
-            Self {
-                preparation: Arc::new(Preparation::new(&store, rules)),
-                store,
-                reasoner,
-                last_reasoning_run: RwLock::new(None),
-            },
-            effect,
-        )
+        Self {
+            preparation: Arc::new(Preparation::new(&store, rules)),
+            store,
+            reasoner,
+            last_reasoning_run: RwLock::new(None),
+        }
     }
 
     pub(crate) fn prepare_from_start(self) -> Arc<Self> {
@@ -197,26 +197,6 @@ impl MutationPipeline {
         self.apply_noted(command, requester, ticket, None)
     }
 
-    /// The draft's committed report and the effect of the candidate. A failure's effect
-    /// remains on the ticket, including a rebuild that the preflight installed.
-    pub fn apply_with_effect(
-        &self,
-        command: MutationCommand,
-        requester: &crate::Requester,
-        ticket: &MutationTicket,
-    ) -> (
-        Result<MutationCommitReport, MutationError>,
-        crate::WriteEffect,
-    ) {
-        let answer = self.apply(command, requester, ticket);
-        let effect = if answer.is_ok() {
-            ticket.write_effect()
-        } else {
-            ticket.effect_on_failure()
-        };
-        (answer, effect)
-    }
-
     /// [`Self::apply`], its commit noted in a journal beside the store's log by `note`
     /// ([`nrese_engine::Transaction::note_commit`]): a quarantine readmission's resolution.
     pub(crate) fn apply_noted<'p>(
@@ -254,18 +234,19 @@ impl MutationPipeline {
                 && !self.store.reasoning_is_current(rules)
             {
                 let stop = || ticket.stop_requested() || self.is_retired();
-                match self.store.rematerialise_until(rules, &stop) {
-                    Ok(report) => ticket.preflight(report.effect),
+                match self.store.rematerialise_recording(
+                    rules,
+                    &stop,
+                    ticket.publications().during(PublicationPhase::Preflight),
+                ) {
+                    Ok(_) => {}
                     Err(StoreError::MaterialisationCancelled) if self.is_retired() => {
                         return Err(known_error(MutationError::Retired));
                     }
                     Err(StoreError::MaterialisationCancelled) => {
                         return Err(known_error(MutationError::Cancelled));
                     }
-                    Err(error) => {
-                        ticket.preflight(error.write_effect());
-                        return Err(store_error(error));
-                    }
+                    Err(error) => return Err(store_error(error)),
                 }
             }
             #[cfg(test)]
@@ -542,17 +523,15 @@ impl MutationPipeline {
                 None
             };
             let shacl_view = evidence::EvidenceView::new(&requester.read, &tx);
-            let shapes = crate::shacl::check_shapes(
-                &tx,
-                &self.store.config().shapes_graph,
-                ticket,
-                &shacl_view,
-            )
-            .map_err(|error| self.shacl_compile_error(&shacl_view, error, store_error))?;
+            let shapes = crate::shacl::check_shapes(&tx, &self.store.config().shapes_graph, ticket)
+                .map_err(|error| {
+                    self.store
+                        .shacl_compile_error(&shacl_view, error, store_error)
+                })?;
             // The view's OWL 2 DL reason is looked for even where the whole data is
             // consistent: the RDF mapping isn't monotone (an annotation property declared in
             // another graph changes what the view's statements say).
-            let receipt = self.shacl_gate(
+            let receipt = self.store.shacl_gate(
                 &tx,
                 ticket,
                 &resources,
@@ -577,8 +556,7 @@ impl MutationPipeline {
             let left_out = dl.as_ref().and_then(|(_, _, note)| note.clone());
             let certificate = self.store.successor(
                 &tx,
-                literal_equality,
-                witness,
+                (literal_equality, witness),
                 dl_status,
                 dl_upper.clone(),
                 left_out,
@@ -664,7 +642,13 @@ impl MutationPipeline {
             crate::service::hooks::run(&crate::service::hooks::BEFORE_REVALIDATION);
             // In quarantine the commit checked only its own facts: revalidate everything, so
             // the store leaves quarantine once the data is repaired. The commit itself stands.
-            if quarantined && let Err(error) = self.store.rematerialise(&rules) {
+            if quarantined
+                && let Err(error) = self.store.rematerialise_recording(
+                    &rules,
+                    nrese_reasoner::eval::NEVER,
+                    ticket.publications().during(PublicationPhase::Settle),
+                )
+            {
                 tracing::error!(%error, "revalidation after a commit in quarantine failed");
             }
             return Ok(report);
@@ -672,16 +656,15 @@ impl MutationPipeline {
 
         // Without reasoning, commits don't maintain the inferred stack, and no rules' hold is
         // carried: the rules don't run.
-        self.store
-            .forget_marker(tx.writer().expect("a transaction holds the writer slot"))
-            .map_err(store_error)?;
         let shacl_view = evidence::EvidenceView::new(&requester.read, &tx);
-        let shapes =
-            crate::shacl::check_shapes(&tx, &self.store.config().shapes_graph, ticket, &shacl_view)
-                .map_err(|error| self.shacl_compile_error(&shacl_view, error, store_error))?;
+        let shapes = crate::shacl::check_shapes(&tx, &self.store.config().shapes_graph, ticket)
+            .map_err(|error| {
+                self.store
+                    .shacl_compile_error(&shacl_view, error, store_error)
+            })?;
         // No OWL 2 reasoning: no OWL 2 reason to look for.
         let resources = context.resources();
-        let receipt = self.shacl_gate(
+        let receipt = self.store.shacl_gate(
             &tx,
             ticket,
             &resources,
@@ -693,6 +676,11 @@ impl MutationPipeline {
             return Err(MutationError::Cancelled);
         }
         let rights = ticket.hold_rights()?;
+        if tx.pending() != (0, 0) || tx.inferred_pending() != (0, 0) {
+            self.store
+                .forget_marker(tx.writer().expect("a transaction holds the writer slot"))
+                .map_err(store_error)?;
+        }
         tx.vouch(self.store.unreasoned_basis(receipt));
         if let Some(shapes) = shapes {
             tx.keep_watched(Arc::new(crate::shacl::ShapesCounted(Ok(shapes))));
@@ -708,132 +696,6 @@ impl MutationPipeline {
         #[cfg(test)]
         crate::service::hooks::run(&crate::service::hooks::AFTER_WRITE_PUBLICATION);
         Ok(report)
-    }
-
-    /// The SHACL commit gate (C2): validates what the transaction's changes can affect,
-    /// after reasoning, and rejects the commit if the policy says so. It runs on the write's
-    /// `resources` (its cancellation and envelope). A validation they stop fails the write
-    /// as `stopped` maps it, under every policy: it is no verdict on the data, so neither a
-    /// rejection nor a warning to commit past.
-    ///
-    /// A restricted committer is told what `restricted` tells of its view ([`evidence`]).
-    fn shacl_gate(
-        &self,
-        tx: &nrese_engine::Transaction<'_>,
-        ticket: &MutationTicket,
-        resources: &nrese_sparql::Resources,
-        stopped: impl FnOnce(StoreError) -> MutationError,
-        view: &evidence::EvidenceView<'_, '_>,
-        restricted: impl FnOnce(
-            &evidence::EvidenceView<'_, '_>,
-            &nrese_engine::Snapshot,
-        ) -> evidence::Draft,
-    ) -> Result<crate::Receipt, MutationError> {
-        use crate::ReceiptKind;
-        use crate::shacl::Introduced;
-        let gate = self.store.config().shacl_gate;
-        if gate == ShaclGate::Off {
-            return Ok(self.store.make_receipt(ReceiptKind::Off));
-        }
-        let shapes_graph = &self.store.config().shapes_graph;
-        let report = match crate::shacl::introduced(tx, shapes_graph, resources, ticket) {
-            Ok(report) => report,
-            Err(error @ StoreError::SparqlEvaluation(_)) => return Err(stopped(error)),
-            Err(error) => {
-                ticket.claim_error()?;
-                return Err(self.shacl_compile_error(view, error, |error| match error {
-                    StoreError::ShaclShapes(problems) => {
-                        MutationError::ShaclShapesUnusable(problems)
-                    }
-                    error => MutationError::Gate(error.to_string()),
-                }));
-            }
-        };
-        let (kind, difference) = match report {
-            Introduced::Checked(report, pending) => (ReceiptKind::Checked, Some((report, pending))),
-            Introduced::Unchecked(cause, difference) => {
-                let disposition = if difference.is_some() {
-                    crate::ShaclCause::ShapesChange
-                } else {
-                    cause
-                };
-                if let Some(kind) = self
-                    .store
-                    .dispose(super::disposition::Route::Shacl(disposition))
-                    .refusal()
-                {
-                    ticket.claim_error()?;
-                    if !view.reads_graph(shapes_graph) {
-                        return Err(view.hidden_shacl());
-                    }
-                    let draft = || evidence::Draft {
-                        kind,
-                        detail: format!(
-                            "the write is refused: the SHACL gate could not check it ({}). Set gates.undecided to mark to accept it marked.",
-                            cause.as_str()
-                        ),
-                        explanation: None,
-                        attribution: None,
-                        shacl: None,
-                    };
-                    return Err(MutationError::Rejected(Box::new(
-                        view.reject(draft, |_| draft()),
-                    )));
-                }
-                (ReceiptKind::Marked(cause), difference)
-            }
-        };
-        let receipt = self.store.make_receipt(kind);
-        let Some((report, pending)) = difference else {
-            return Ok(receipt);
-        };
-        if report.results.is_empty() && report.failures.is_empty() {
-            return Ok(receipt);
-        }
-        let rejects = |result: &nrese_shacl::ValidationResult| matches!(gate, ShaclGate::Enforce(least) if severity(result.severity.as_str()) >= least);
-        if matches!(gate, ShaclGate::Enforce(_))
-            && (!report.failures.is_empty() || report.results.iter().any(rejects))
-        {
-            ticket.claim_error()?;
-            if !view.reads_graph(shapes_graph) {
-                return Err(view.hidden_shacl());
-            }
-            let full = || {
-                crate::shacl::refusal(
-                    report,
-                    rejects,
-                    self.store.config().shacl_reject_results,
-                    &resources.memory,
-                    false,
-                    || true,
-                )
-                .expect("the gate rejected a result or a validation failure")
-            };
-            let reject = view.reject(full, |view| restricted(view, &pending));
-            Err(MutationError::Rejected(Box::new(reject)))
-        } else {
-            tracing::warn!(
-                "{} (SHACL gate: not rejected)",
-                crate::shacl::reported(report)
-            );
-            Ok(receipt)
-        }
-    }
-
-    fn shacl_compile_error(
-        &self,
-        view: &evidence::EvidenceView<'_, '_>,
-        error: StoreError,
-        visible: impl FnOnce(StoreError) -> MutationError,
-    ) -> MutationError {
-        if self.store.config().shacl_gate != ShaclGate::Off
-            && matches!(error, StoreError::ShaclShapes(_))
-            && !view.reads_graph(&self.store.config().shapes_graph)
-        {
-            view.hidden_shacl()
-        } else {
-            visible(error)
-        }
     }
 
     /// What a committer that may read only some graphs is told of a rejection, whichever
@@ -886,15 +748,5 @@ impl MutationPipeline {
         if let Ok(mut slot) = self.last_reasoning_run.write() {
             *slot = Some(run);
         }
-    }
-}
-
-/// A SHACL result's severity, as the gate's policy ranks it (a shape's own severity IRI
-/// ranks as a violation).
-fn severity(iri: &str) -> GateSeverity {
-    match iri {
-        "http://www.w3.org/ns/shacl#Info" => GateSeverity::Info,
-        "http://www.w3.org/ns/shacl#Warning" => GateSeverity::Warning,
-        _ => GateSeverity::Violation,
     }
 }

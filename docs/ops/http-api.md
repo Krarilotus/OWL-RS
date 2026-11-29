@@ -307,6 +307,8 @@ These are its limits.
 
 Under `enforce` with `gates.undecided = refuse`, both import routes reject the request before reading RDF. Use `gates.undecided = mark` to allow unchecked imports while imports have no SHACL check. The synchronous response and the job report give `load_effect` and `settle_effect`. Each has `kind: "published"`, its own `revision` and `receipt`, or `kind: "nothing_published"`. If the import fails after publication, the response preserves those effects. Administrators can read all graphs and are the only callers of these routes.
 
+A rebuild problem includes `settle_effect`. If changing settings or rules fails after publishing, the problem gives the new closure's `settle_effect` and the ordered `rollback_effects`. A mutation problem can include a separate `preflight_effect` for a closure installed before the candidate failed. That field is available to writers who can read the shapes graph.
+
 ## Draft checks (`/api/v1/draft-check`)
 
 A draft check validates, queries or reasons over inputs sent with the request, before they are stored anywhere: data, a schema, SHACL shapes and a query, each pinned by its SHA-256. Each check runs in a throwaway in-memory store, and no repository is read or written. The permission asked is the one to query.
@@ -453,8 +455,8 @@ For a write answered with `500`, follow the response's `detail`.
 
 | Detail | What to do |
 |---|---|
-| `not run: nothing of this write was applied; send it again` | Send the write again. |
-| `nothing of this write was published` | The write can be sent again once the failure is resolved. |
+| `the requested change was not published; send it again` | Send the write again. |
+| `the requested change was not published` | The write can be sent again once the failure is resolved. |
 | `the load published nothing` with `It's safe to send it again once the cause is resolved` | Send the document again once the cause is resolved. |
 | `the load published nothing` with a quarantine that may have been kept as a file in the server's data directory (`quarantine/load-<id>.jsonl` for the default repository, `repositories/<repository>/quarantine/load-<id>.jsonl` for another) | If the file the detail names is there, don't send the document again. If it isn't, sending it again is safe. If the server restarts before you send it again, check again. |
 | `whether it was applied is unknown: read the data before sending it again` | Check the data first. Send the write again only if it still needs to be applied. |

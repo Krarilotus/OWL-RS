@@ -34,6 +34,7 @@ use crate::error::{StoreError, StoreResult};
 use crate::graph_store::GraphTarget;
 use crate::quarantine::{Collector, InvalidStatements, LoadFile, Quarantine, QuarantinedStatement};
 use crate::rdf_io::file_base_iri;
+use crate::{PublicationPhase, Publications, WriteEffect};
 
 /// Quads per interning batch: large enough to amortise the dictionary lock, small enough
 /// to keep all cores busy.
@@ -59,7 +60,6 @@ pub struct BulkLoadRequest {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BulkLoadReport {
     pub revision: u64,
-    pub effect: crate::WriteEffect,
     /// Whether the load published `revision`; `false`: it changed nothing, whether its
     /// statements were there already or none could be read (its quarantine may still be
     /// recorded), and `revision` is the one the store served before.
@@ -107,17 +107,21 @@ pub struct LoadProgress {
     files: AtomicU64,
     parsed: AtomicU64,
     cancelled: nrese_sparql::CancellationToken,
-    completed: std::sync::Mutex<Option<(u64, crate::WriteEffect)>>,
+    completed: parking_lot::Mutex<Option<u64>>,
+    publications: Publications,
 }
 
 impl LoadProgress {
     /// The result of the load's installation step, once the engine answered it.
-    pub fn completed_effect(&self) -> Option<(u64, crate::WriteEffect)> {
-        *self.completed.lock().unwrap_or_else(|p| p.into_inner())
+    pub fn completed_revision(&self) -> Option<u64> {
+        match self.publications.effect(PublicationPhase::Load) {
+            WriteEffect::Published { revision, .. } => Some(revision),
+            WriteEffect::NothingPublished => *self.completed.lock(),
+        }
     }
 
-    pub(crate) fn clear_completed_effect(&self) {
-        *self.completed.lock().unwrap_or_else(|p| p.into_inner()) = None;
+    pub fn publications(&self) -> &Publications {
+        &self.publications
     }
     /// Files loaded, of how many.
     pub fn files(&self) -> (u64, u64) {
@@ -172,7 +176,14 @@ pub(crate) fn bulk_load(
         true => BulkMode::Replace,
         false => BulkMode::Append,
     };
-    let load = engine.bulk_load(mode);
+    let mut load = engine.bulk_load(mode);
+    if let Some(note) = progress
+        .publications
+        .during(PublicationPhase::Load)
+        .note(receipt)
+    {
+        load.note_publication(note);
+    }
     #[cfg(test)]
     crate::service::hooks::run(&crate::service::hooks::BEFORE_LOAD_READS);
     let blank_nodes = BlankNodeScope::new(engine.snapshot().revision());
@@ -227,30 +238,22 @@ pub(crate) fn bulk_load(
         crate::service::hooks::run(&crate::service::hooks::AFTER_INVALIDATION);
         Ok(withheld)
     });
-    let summary = summary.map(|summary| {
-        let effect = if summary.inserted + summary.deleted + summary.inferred_deleted > 0 {
-            crate::WriteEffect::Published {
-                revision: summary.revision,
-                receipt,
-            }
-        } else {
-            crate::WriteEffect::NothingPublished
-        };
-        *progress.completed.lock().unwrap_or_else(|p| p.into_inner()) =
-            Some((summary.revision, effect));
-        (summary, effect)
-    });
+    if let Ok(summary) = &summary {
+        *progress.completed.lock() = Some(summary.revision);
+    }
     memory::release_all();
-    let (summary, effect) = summary?;
+    let summary = summary?;
     // A no-op load can still have a quarantine to record.
-    let published = matches!(effect, crate::WriteEffect::Published { .. });
+    let published = matches!(
+        progress.publications.effect(PublicationPhase::Load),
+        WriteEffect::Published { .. }
+    );
     let quarantined = collector
         .map(|collector| collector.commit(published))
         .transpose()
         .map_err(|error| match published {
             true => StoreError::LoadPublished {
                 revision: summary.revision,
-                receipt,
                 reason: error,
             },
             false => StoreError::LoadQuarantineNotRecorded(error),
@@ -265,7 +268,6 @@ pub(crate) fn bulk_load(
     }
     Ok(BulkLoadReport {
         revision: summary.revision,
-        effect,
         published,
         parsed,
         inserted: summary.inserted,

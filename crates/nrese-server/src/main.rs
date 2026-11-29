@@ -1,9 +1,10 @@
 use anyhow::{Context, Result};
 use axum::serve::ListenerExt;
-use nrese_reasoner::ReasonerService;
+use nrese_reasoner::{ReasonerConfig, ReasonerService};
 use nrese_store::{
-    BulkLoadRequest, CancellationToken, GraphResultFormat, GraphTarget, SolutionsResultFormat,
-    SparqlQueryRequest, StoreService,
+    BulkLoadRequest, CancellationToken, GraphResultFormat, GraphTarget, LoadProgress,
+    PublicationPhase, PublicationTarget, SolutionsResultFormat, SparqlQueryRequest, StoreService,
+    WriteEffect,
 };
 use tokio::net::TcpListener;
 use tracing_subscriber::EnvFilter;
@@ -224,10 +225,14 @@ async fn run() -> Result<()> {
                 files: print.schema.clone(),
                 ..LoadCommand::default()
             },
+            &LoadProgress::default(),
         )?;
         return print_query(&store, print.clone());
     }
     let config = ServerConfig::load_with(cli.config_path.as_deref(), &cli.overrides)?;
+    if matches!(&cli.command, CliCommand::Load(_)) {
+        config.store.check_bulk_load()?;
+    }
     config.install_process_memory_policy()?;
     config.install_process_settings()?;
     // The default repository's settings as changed through the engine API (kept in the data
@@ -340,35 +345,7 @@ async fn run() -> Result<()> {
         return print_query(&store, print);
     }
     if let CliCommand::Load(load) = cli.command {
-        bulk_load(&store, load)?;
-        if let Some(program) = &program {
-            // The rebuild under the mode the server will run, as its pipeline sets it.
-            store.use_dl(
-                default_reasoner.mode().is_dl(),
-                default_reasoner.rules.is_some(),
-            );
-            let report =
-                rematerialise(&store, program).context("reasoning after the bulk load failed")?;
-            if report.violations > 0 {
-                // The data stays loaded (for diagnosis and repair); the server will start
-                // in quarantine.
-                if let nrese_store::ConsistencyStatus::Undecided { violations, why } =
-                    store.consistency()
-                {
-                    anyhow::bail!("the loaded data: {}", why.text(violations));
-                }
-                anyhow::bail!(
-                    "the loaded data is inconsistent under {}: {}{} violation(s)",
-                    program.name(),
-                    if report.violations_at_least {
-                        "at least "
-                    } else {
-                        ""
-                    },
-                    report.violations
-                );
-            }
-        }
+        load_and_settle(&store, load, &default_reasoner, program.as_ref())?;
         // The planner's statistics belong to the loaded store: built here, saved beside
         // the checkpoint, read by the server at its first query.
         let started = std::time::Instant::now();
@@ -515,7 +492,8 @@ fn bring_inferences_up_to_date(
             tracing::info!(ruleset = %program.name(), "inferred stack is current");
         }
         Some(program) => {
-            rematerialise(store, program).context("startup reasoning failed")?;
+            rematerialise(store, program, PublicationTarget::default())
+                .context("startup reasoning failed")?;
         }
         None => {
             let cleared = store
@@ -535,11 +513,12 @@ fn bring_inferences_up_to_date(
 fn rematerialise(
     store: &StoreService,
     program: &nrese_reasoner::RuleProgram,
+    publication: PublicationTarget<'_>,
 ) -> Result<nrese_store::MaterialisationReport> {
     let rebuild = || {
         #[cfg(debug_assertions)]
         assert!(std::env::var_os("NRESE_TEST_PANIC_IN_REBUILD").is_none());
-        store.rematerialise(program)
+        store.rematerialise_recording(program, nrese_reasoner::eval::NEVER, publication)
     };
     match std::panic::catch_unwind(std::panic::AssertUnwindSafe(rebuild)) {
         Ok(report) => Ok(report?),
@@ -625,7 +604,63 @@ fn print_query(store: &StoreService, command: PrintQueryCommand) -> Result<()> {
 }
 
 /// `nrese-server load`: bulk-loads files into the configured store and exits.
-fn bulk_load(store: &StoreService, load: LoadCommand) -> Result<()> {
+fn load_and_settle(
+    store: &StoreService,
+    load: LoadCommand,
+    reasoner: &ReasonerConfig,
+    program: Option<&nrese_reasoner::RuleProgram>,
+) -> Result<()> {
+    let progress = LoadProgress::default();
+    let load = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        bulk_load(store, load, &progress)
+    }))
+    .unwrap_or_else(|_| match progress.publications().effect(PublicationPhase::Load) {
+        WriteEffect::Published { revision, .. } => Err(anyhow::anyhow!(
+            "the bulk load stopped on a defect after publishing revision {revision}. Don't load it again."
+        )),
+        WriteEffect::NothingPublished => Err(anyhow::anyhow!("the bulk load stopped on a defect")),
+    });
+    let load_effect = progress.publications().effect(PublicationPhase::Load);
+    tracing::info!(effect = %load_effect, "load publication");
+    let loaded = load.is_ok();
+    let result = load.and_then(|()| {
+        let Some(program) = program else {
+            return Ok(());
+        };
+        let settling = progress.publications().during(PublicationPhase::Settle);
+        store.use_dl_recording(reasoner.mode().is_dl(), reasoner.rules.is_some(), settling);
+        let report = rematerialise(store, program, settling)
+            .context("reasoning after the bulk load failed")?;
+        if report.violations > 0 {
+            if let nrese_store::ConsistencyStatus::Undecided { violations, why } =
+                store.consistency()
+            {
+                anyhow::bail!("the loaded data: {}", why.text(violations));
+            }
+            anyhow::bail!(
+                "the loaded data is inconsistent under {}: {}{} violation(s)",
+                program.name(),
+                if report.violations_at_least {
+                    "at least "
+                } else {
+                    ""
+                },
+                report.violations
+            );
+        }
+        Ok(())
+    });
+    let settle_effect = progress.publications().effect(PublicationPhase::Settle);
+    tracing::info!(effect = %settle_effect, "settle publication");
+    result.map_err(|error| match load_effect {
+        WriteEffect::Published { revision, .. } if loaded => error.context(format!(
+            "the load was published at revision {revision}. Don't load it again."
+        )),
+        _ => error,
+    })
+}
+
+fn bulk_load(store: &StoreService, load: LoadCommand, progress: &LoadProgress) -> Result<()> {
     #[cfg(feature = "fault-points")]
     if std::env::var_os("NRESE_TEST_FAIL_QUARANTINE_COMMIT").is_some() {
         store.quarantine().fail_next_commit();
@@ -650,7 +685,7 @@ fn bulk_load(store: &StoreService, load: LoadCommand) -> Result<()> {
             .map_or(GraphTarget::DefaultGraph, GraphTarget::NamedGraph),
         invalid: load.invalid,
     };
-    let report = store.bulk_load(&request).map_err(|error| match error {
+    let report = store.bulk_load_with(&request, progress).map_err(|error| match error {
         nrese_store::StoreError::LoadPublished { revision, reason, .. } => anyhow::anyhow!(
             "the load completed at published revision {revision}. Its quarantine record couldn't be kept: {reason}.{} Don't load it again.",
             reason.published_note()
@@ -660,7 +695,12 @@ fn bulk_load(store: &StoreService, load: LoadCommand) -> Result<()> {
             anyhow::Error::msg(error.unpublished_message("load", Some(data_dir)))
         }
         error @ nrese_store::StoreError::ShaclImportRefused => anyhow::Error::new(error),
-        error => anyhow::Error::new(error).context("bulk load failed"),
+        error => match progress.publications().effect(PublicationPhase::Load) {
+            WriteEffect::Published { revision, .. } => anyhow::Error::new(error).context(
+                format!("the load was published at revision {revision}. Don't load it again."),
+            ),
+            WriteEffect::NothingPublished => anyhow::Error::new(error).context("bulk load failed"),
+        },
     })?;
     let seconds = report.elapsed.as_secs_f64();
     tracing::info!(
