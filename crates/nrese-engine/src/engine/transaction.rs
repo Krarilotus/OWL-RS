@@ -105,8 +105,20 @@ impl<'e> Transaction<'e> {
     /// time unchanged, nothing logged or checkpointed. A store's open, whose reading and
     /// certificate aren't on disk. Nothing for a speculative transaction.
     pub fn install(&self, same_as: Option<TermId>, certificate: Option<super::Certificate>) {
+        self.install_noted(same_as, certificate, None);
+    }
+
+    /// Installs the certificate and notes the revision before notifying readers.
+    pub fn install_noted(
+        &self,
+        same_as: Option<TermId>,
+        certificate: Option<super::Certificate>,
+        publication: Option<super::CommitPublication<'_>>,
+    ) {
         if self._slot.is_some() {
-            self.engine.shared.install(same_as, certificate);
+            self.engine
+                .shared
+                .install(same_as, certificate, publication);
         }
     }
 
