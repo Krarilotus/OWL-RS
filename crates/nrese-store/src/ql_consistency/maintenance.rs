@@ -381,15 +381,33 @@ impl Fixed {
         })
     }
 
-    fn push(&mut self, premise: Premise) {
+    fn push(
+        &mut self,
+        premise: Premise,
+        capacity: &mut Option<Reservation<&Budget>>,
+    ) -> StoreResult<()> {
+        if let Some(capacity) = capacity {
+            capacity.charge(super::kept::tree_bytes::<&str>(2 * premise.clauses.len()))?;
+        }
         let names: BTreeSet<_> = premise.clauses.iter().flat_map(subjects).collect();
         if !names.is_empty() {
             let id = self.premises.len();
+            if let Some(capacity) = capacity {
+                capacity.charge(2 * size_of::<Premise>())?;
+                for name in &names {
+                    capacity.charge(
+                        super::kept::tree_bytes::<(String, Vec<usize>)>(1)
+                            + name.len()
+                            + 2 * size_of::<usize>(),
+                    )?;
+                }
+            }
             for name in names {
                 self.sources.entry(singleton(name)).or_default().push(id);
             }
             self.premises.push(premise);
         }
+        Ok(())
     }
 }
 
@@ -540,15 +558,18 @@ impl State {
         let mut schema_statements = BTreeSet::new();
         let mut fixed_reads = BTreeSet::new();
         let mut fixed = Fixed::default();
+        let mut capacity = scratch.map(Reservation::new);
         let decode = |id| at.decode(id);
         for premise in &premises {
             check_stop(stop)?;
             if guard.replays(premise, &decode) {
                 continue;
             }
-            guard
-                .locked
-                .extend(premise.support.iter().map(|quad| quad.triple));
+            extend_charged(
+                &mut guard.locked,
+                premise.support.iter().map(|quad| quad.triple),
+                &mut capacity,
+            )?;
         }
         for premise in premises {
             check_stop(stop)?;
@@ -560,12 +581,21 @@ impl State {
                 continue;
             }
             if eligible(&premise) && premise.clauses.iter().any(|clause| !clause.abox()) {
-                schema_statements.extend(premise.support.iter().copied());
-                fixed_reads.extend(premise.evidence.iter().cloned());
+                extend_charged(
+                    &mut schema_statements,
+                    premise.support.iter().copied(),
+                    &mut capacity,
+                )?;
+                extend_charged(
+                    &mut fixed_reads,
+                    premise.evidence.iter().cloned(),
+                    &mut capacity,
+                )?;
             }
-            fixed.push(premise);
+            fixed.push(premise, &mut capacity)?;
         }
         let data_checks = data_checks.expect("admission read the value schema");
+        drop(capacity);
         let kept = kept_charge.take(
             size_of::<Schema>()
                 + compiled.heap()
@@ -1143,6 +1173,25 @@ impl State {
             assert!(self.sources.get(key).is_some(), "missing hub at {key}");
         }
     }
+}
+
+fn extend_charged<T: Ord + Heap>(
+    set: &mut BTreeSet<T>,
+    entries: impl IntoIterator<Item = T>,
+    capacity: &mut Option<Reservation<&Budget>>,
+) -> StoreResult<()> {
+    let Some(capacity) = capacity else {
+        set.extend(entries);
+        return Ok(());
+    };
+    for item in entries {
+        if !set.contains(&item) {
+            let bytes = super::kept::tree_bytes::<T>;
+            capacity.charge(bytes(set.len() + 1) - bytes(set.len()) + item.heap())?;
+            set.insert(item);
+        }
+    }
+    Ok(())
 }
 
 fn retain_untouched(
