@@ -86,12 +86,11 @@ fn record_difference(store: &StoreService) -> Option<String> {
             .kinds
             .clone()
     };
-    let ontology = super::super::source::read_snapshot(
-        &snapshot,
-        Arc::new(nrese_exec::Budget::unlimited()),
-        &Default::default(),
-    )
-    .unwrap();
+    // As the bounds read it.
+    let ontology =
+        super::super::source::fold_snapshot(&snapshot, &Default::default(), None, &|| false)
+            .unwrap()
+            .ontology;
     let mut poll = nrese_owl::Poll::unstopped();
     let rules =
         routed_to_rules_within(&ontology, &mut poll).unwrap() && !store.lists_left_out(&snapshot);
@@ -267,12 +266,8 @@ fn indexed_property_kind_matches_the_pending_mapper() {
     let property = tx.lookup(iri("p").as_ref().into()).unwrap();
     let check = |tx: &nrese_engine::Transaction<'_>, expected| {
         let pending = tx.pending_snapshot();
-        let ontology = super::super::source::read_snapshot(
-            &pending,
-            Arc::new(nrese_exec::Budget::unlimited()),
-            &Default::default(),
-        )
-        .unwrap();
+        let ontology =
+            super::super::source::read_snapshot(&pending, &Default::default(), &|| false).unwrap();
         assert!(ontology.axioms.iter().any(|axiom| match axiom {
             Axiom::DataPropertyDomain(p, _) => expected && *p == property.raw(),
             Axiom::ObjectPropertyDomain(p, _) => !expected && p.named() == property.raw(),
@@ -447,12 +442,11 @@ fn quad(s: &str, p: &str, o: &str, graph: &str) -> nrese_rdf::Quad {
 
 /// The kinds a fresh read of `snapshot` gives the RL route.
 fn kinds_at(snapshot: &nrese_engine::Snapshot) -> Arc<Kinds> {
-    let ontology = super::super::source::read_snapshot(
-        snapshot,
-        Arc::new(nrese_exec::Budget::unlimited()),
-        &Default::default(),
-    )
-    .unwrap();
+    // As the bounds read it.
+    let ontology =
+        super::super::source::fold_snapshot(snapshot, &Default::default(), None, &|| false)
+            .unwrap()
+            .ontology;
     let lookup = |iri: &str| snapshot.lookup(NamedNodeRef::new_unchecked(iri).into());
     Kinds::of(&ontology, &lookup, &mut nrese_owl::Poll::unstopped()).unwrap()
 }

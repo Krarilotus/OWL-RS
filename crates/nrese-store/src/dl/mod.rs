@@ -134,18 +134,15 @@ impl Dl {
         &self,
         snapshot: &nrese_engine::Snapshot,
         treatments: &nrese_owl::Treatments,
+        stop: &dyn Fn() -> bool,
     ) -> Option<WhyUndecided> {
-        why(source::read_snapshot(
-            snapshot,
-            std::sync::Arc::clone(self.bounds.kept()),
-            treatments,
-        ))
+        why(source::fold_snapshot(snapshot, treatments, None, stop).map(|read| read.ontology))
     }
 
     /// [`Self::undecided`] for the data a commit `tx` leaves (`lists_left_out`: whether its
     /// closure leaves out a list axiom). Where `tx` keeps its base's RL route, no read: the
-    /// kinds the route was decided on prove the rules read the data as OWL 2 DL does. Its
-    /// probes ask `stop`, the mutation's.
+    /// kinds the route was decided on prove the rules read the data as OWL 2 DL does. The
+    /// route's probes and the read ask `stop`.
     pub(crate) fn undecided_after(
         &self,
         tx: &nrese_engine::Transaction<'_>,
@@ -156,11 +153,7 @@ impl Dl {
         if self.bounds.keeps_route(tx, lists_left_out, stop) {
             return None;
         }
-        why(source::read_pending(
-            tx,
-            std::sync::Arc::clone(self.bounds.kept()),
-            treatments,
-        ))
+        why(source::fold_pending(tx, treatments, None, stop).map(|read| read.ontology))
     }
 }
 

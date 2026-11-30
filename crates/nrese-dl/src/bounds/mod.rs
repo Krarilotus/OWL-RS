@@ -36,4 +36,4 @@ pub use program::{
     Approximations, Atom, Names, Origin, Program, Provenance, RenderError, Rule, Signature, Slot,
 };
 pub use telemetry::{ProgramSize, Telemetry};
-pub use upper::{Options, compile, compile_with};
+pub use upper::{Options, compile, compile_with, compile_within};

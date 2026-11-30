@@ -163,6 +163,7 @@ pub(crate) fn check_naming(
     budget: &Budget,
     name: &dyn Fn(u64) -> String,
 ) -> Checked {
+    debug_assert!(matches!(ontology.assertions, nrese_owl::Assertions::Stored));
     let started = Instant::now();
     let mut checked = check_read(ontology, budget);
     checked.elapsed = started.elapsed();
@@ -213,6 +214,7 @@ pub(crate) fn check_after_assertions(
     touched: &std::collections::HashSet<u64>,
     budget: &Budget,
 ) -> Option<Checked> {
+    debug_assert!(matches!(ontology.assertions, nrese_owl::Assertions::Stored));
     let started = Instant::now();
     if left_out(ontology).is_some() || joined_kinds(ontology, &nameless).is_some() {
         return None;

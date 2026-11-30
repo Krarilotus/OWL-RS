@@ -5,8 +5,6 @@
 //! of than one structure says, break it: the rules then derive what OWL 2 DL doesn't entail,
 //! and an answer drawn from them is never told sound. A valid ontology keeps the route.
 
-use std::time::Duration;
-
 use nrese_store::{DlConfig, MutationError, MutationPipeline, RejectKind};
 
 use super::queries::query;
@@ -225,23 +223,20 @@ fn unused_structures_equated_as_individuals_leave_the_rules_route() {
     true_never_sound(&dl, ":y a :D");
 }
 
-/// Off the route, with the upper bound given up (no time for it), a commit that only adds an
-/// assertion keeps it as it was; `:a :p "x"` makes `:p`, which has a domain, a name of two
-/// kinds. The record of that revision comes from the gate's own read of the data, never
-/// from "nothing left out".
+/// An off-route property used as two kinds makes U1 inconclusive. An assertion with a
+/// known kind uses the delta, so the exact gate's read supplies the new revision's record.
 #[test]
 fn a_kept_upper_bound_takes_the_premise_from_the_gates_read() {
-    let config = DlConfig {
-        timeout: Some(Duration::from_nanos(1)),
-        ..DlConfig::default()
-    };
-    let (dl, _, _) = committed_with(
-        config,
-        ":C a owl:Class . :p rdfs:domain :C . :b :p :c . \
+    let (dl, _, _) = committed(
+        ":C a owl:Class . :p rdfs:domain :C . :b :p :c . :seed :p \"seed\" . \
          :Pet rdfs:subClassOf [ owl:unionOf ( :Dog :Cat ) ] .",
     );
-    insert(&dl, ":a :p \"x\" .").expect("admitted");
-    assert_eq!(dl.store().dl_bounds().last, "kept", "setup: the bound kept");
+    insert(&dl, ":a a :C .").expect("admitted");
+    assert_eq!(
+        dl.store().dl_bounds().last,
+        "delta",
+        "setup: the bound updated by the delta"
+    );
     // The record is the gate's, of the commit's revision: without one a read would read the
     // ontology again and tell the same.
     let status = dl.store().dl().status().expect("a DL status");
@@ -256,7 +251,7 @@ fn a_kept_upper_bound_takes_the_premise_from_the_gates_read() {
         "the record names the pair: {:?}",
         status.left_out
     );
-    true_never_sound(&dl, ":a a :C");
+    true_never_sound(&dl, ":seed a :C");
 }
 
 /// A gate read of the committed ontology reports a tree with two named attachments
@@ -264,28 +259,21 @@ fn a_kept_upper_bound_takes_the_premise_from_the_gates_read() {
 #[test]
 fn a_kept_upper_bound_reports_anonymous_findings_from_the_gates_read() {
     for (attachments, expected) in [(":y", false), (":y, :z", true)] {
-        let config = DlConfig {
-            timeout: Some(Duration::from_nanos(1)),
-            ..DlConfig::default()
-        };
-        let (dl, _, _) = committed_with(
-            config,
-            &format!(
-                ":C a owl:Class . :p rdfs:domain :C . :b :p :c .
+        let (dl, _, _) = committed(&format!(
+            ":C a owl:Class . :p rdfs:domain :C . :b :p :c . :seed :p \"seed\" .
                  :Pet rdfs:subClassOf [ owl:unionOf ( :Dog :Cat ) ] .
                  :q a owl:ObjectProperty . :y a owl:NamedIndividual .
                  :z a owl:NamedIndividual . _:b :q {attachments} ."
-            ),
-        );
+        ));
         let before = dl.store().current_revision();
-        let revision = insert(&dl, ":a :p \"x\" .").expect("admitted");
+        let revision = insert(&dl, ":a a :C .").expect("admitted");
         assert!(revision > before);
-        assert_eq!(dl.store().dl_bounds().last, "kept");
+        assert_eq!(dl.store().dl_bounds().last, "delta");
         let status = dl.store().dl().status().expect("a DL status");
         assert_eq!(status.revision, revision);
         let recorded = status.left_out.flatten().expect("the gate's report");
         assert!(recorded.contains("two kinds"), "{recorded}");
-        let reasons = true_never_sound(&dl, ":a a :C");
+        let reasons = true_never_sound(&dl, ":seed a :C");
         let anonymous: Vec<_> = reasons
             .iter()
             .filter(|reason| reason.contains("anonymous"))

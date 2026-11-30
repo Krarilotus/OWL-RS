@@ -627,12 +627,13 @@ impl StoreService {
             ));
         }
         let memory = self.envelope(None);
-        // Undecided where the request's envelope can't take reading the premise (SYN-61).
         let treatments = &self.config().dl.treatments;
+        let task = self.dl_stop(Some(deadline));
+        let stop = || cancel.is_cancelled() || task.reached();
         let Ok((premise, read_statements)) =
-            source::read_premise(snapshot, memory.clone(), treatments, true)
+            source::read_premise(snapshot, treatments, true, &stop)
         else {
-            let why = source::refused("the premise");
+            let why = source::stopped("the premise", &task);
             return Ok(DlEvidence {
                 answer: Entailed::Unknown(format!("the premise: {why}")),
                 premise: Verdict::Unknown(why),

@@ -536,9 +536,7 @@ impl Walk<'_, '_, '_> {
     fn names_builtin(&mut self, axiom: &Axiom) -> bool {
         use crate::walk::Holds::{Any, Is};
         let o = self.o;
-        let b = o.builtin;
-        let builtin = [b.top_object, b.bottom_object, b.top_data, b.bottom_data];
-        let is = |t: Term| builtin.contains(&Some(t));
+        let is = |t: Term| o.builtin.terms().any(|property| property == t);
         let mut direct = false;
         let exprs = axiom_properties(axiom, &mut |t| direct |= is(t));
         if direct {
@@ -713,11 +711,7 @@ impl Walk<'_, '_, '_> {
             // a source that keeps no datatypes, as the W3C runner's, would otherwise put every
             // data assertion outside RL. The store's and the query compiler's sources give one.
             Axiom::DataPropertyAssertion(_, _, v) => Profiles {
-                rl: o
-                    .data
-                    .literals
-                    .get(v)
-                    .is_some_and(|l| l.datatype.as_deref().is_none_or(rl_datatype)),
+                rl: rl_data_assertion(o, *v),
                 ..Profiles::ALL
             },
             Axiom::NegativeObjectPropertyAssertion(..)
@@ -800,9 +794,11 @@ pub fn covered(o: &Ontology, axiom: &Axiom, rl: bool) -> bool {
         Axiom::SubClassOf(a, b) => sub(*a) && sup(*b),
         // Each direction on its own: `Chair ≡ Person ⊓ ∃headOf.Department` is covered
         // one way under QL and not the other.
-        Axiom::EquivalentClasses(v) => v
-            .iter()
-            .all(|&a| v.iter().all(|&b| a == b || (sub(a) && sup(b)))),
+        Axiom::EquivalentClasses(v) => {
+            // With two distinct operands, each must be covered on both sides.
+            v.first().is_none_or(|first| v.iter().all(|e| e == first))
+                || v.iter().all(|&e| sub(e) && sup(e))
+        }
         Axiom::ObjectPropertyDomain(_, c)
         | Axiom::ObjectPropertyRange(_, c)
         | Axiom::DataPropertyDomain(_, c) => sup(*c),
@@ -829,11 +825,24 @@ pub fn concluded_terms(o: &Ontology, axiom: &Axiom, rl: bool) -> Vec<Term> {
             positive_terms(o, *b, true, &mut out);
         }
         Axiom::EquivalentClasses(v) => {
-            for &a in v {
-                for &b in v.iter().filter(|&&b| b != a) {
-                    if !(sub(a) && super_covered(o, b, rl)) {
-                        positive_terms(o, a, false, &mut out);
-                        positive_terms(o, b, true, &mut out);
+            let mut seen = ExprSet::default();
+            let sides: Vec<_> = v
+                .iter()
+                .copied()
+                .filter(|&e| seen.insert(e))
+                .map(|e| (e, sub(e), super_covered(o, e, rl)))
+                .collect();
+            if sides.len() > 1 {
+                let bad_left = sides.iter().filter(|(_, left, _)| !left).count();
+                let bad_right = sides.iter().filter(|(_, _, right)| !right).count();
+                for (e, left, right) in sides {
+                    // A direction is uncovered if either side fails. Exclude the
+                    // operand itself when counting potential opposite sides.
+                    if !left || bad_right > usize::from(!right) {
+                        positive_terms(o, e, false, &mut out);
+                    }
+                    if !right || bad_left > usize::from(!left) {
+                        positive_terms(o, e, true, &mut out);
                     }
                 }
             }
@@ -865,9 +874,30 @@ pub fn concluded_terms(o: &Ontology, axiom: &Axiom, rl: bool) -> Vec<Term> {
         }
         _ => out.extend(properties(o, axiom)),
     }
+    nrese_exec::sort::sort_dedup_ids(&mut out);
+    out
+}
+
+#[cfg(test)]
+pub(crate) fn pair_list_conclusions(o: &Ontology, axiom: &Axiom, rl: bool) -> Option<Vec<Term>> {
+    let Axiom::EquivalentClasses(operands) = axiom else {
+        return (!covered(o, axiom, rl)).then(|| concluded_terms(o, axiom, rl));
+    };
+    let sub = |e| if rl { rl_sub(o, e) } else { ql_sub(o, e) };
+    let mut out = Vec::new();
+    let mut uncovered = false;
+    for &a in operands {
+        for &b in operands.iter().filter(|&&b| b != a) {
+            if !(sub(a) && super_covered(o, b, rl)) {
+                uncovered = true;
+                positive_terms(o, a, false, &mut out);
+                positive_terms(o, b, true, &mut out);
+            }
+        }
+    }
     out.sort_unstable();
     out.dedup();
-    out
+    uncovered.then_some(out)
 }
 
 /// The named classes and properties on which concluding `e` (`positive`), or its
@@ -1150,6 +1180,16 @@ pub fn signature_within(o: &Ontology, poll: &mut Poll<'_>) -> Result<Signature, 
     use crate::model::EntityKind::{AnnotationProperty, Class, DataProperty, ObjectProperty};
     let mut w = Walk::new(o, poll);
     let mut s = Signature::default();
+    if let crate::Assertions::Folded(folded) = &o.assertions {
+        for property in folded.object_properties() {
+            w.poll.tick(1)?;
+            s.objects.insert(property);
+        }
+        for property in folded.data_properties() {
+            w.poll.tick(1)?;
+            s.data.insert(property);
+        }
+    }
     // The named classes, a chunk of expressions at a time ([`nrese_exec::POLL_UNITS`]'s rule).
     let (count, chunk) = (o.classes.len() as u32, nrese_exec::POLL_UNITS);
     for start in (0..count).step_by(chunk as usize) {
@@ -1259,6 +1299,7 @@ pub fn premise_within(o: &Ontology, poll: &mut Poll<'_>) -> Result<Premise, Stop
         ranges: _,
         axioms: _,
         sources: _,
+        assertions: _,
         diagnostics,
         // Read past: no axiom (an annotation-property axiom is in `annotation_schema`).
         annotations: _,
@@ -1310,11 +1351,12 @@ pub enum Outside {
     /// or the statement that uses OWL's vocabulary outside the mapping
     /// ([`crate::Diagnostic::NotOwl`]); sorted. While they stand, the reader reads the same.
     Statements(Vec<[Term; 3]>),
-    /// A part the premise ([`premise`]) is decided on by a term and its uses: a pun, a name of
-    /// two kinds, an annotation property given a schema, an empty list, a list's cell used
-    /// outside its list, a cardinality spelled otherwise, a statement the rules don't read,
-    /// a data value they would compare, or a fatal diagnostic's node. It stands while no
-    /// statement naming the term is deleted.
+    /// A folded data assertion's literal outside RL's datatypes, or a part the premise
+    /// ([`premise`]) is decided on by a term and its uses: a pun, a name of two kinds, an
+    /// annotation property given a schema, an empty list, a list's cell used outside its list,
+    /// a cardinality spelled otherwise, a statement the rules don't read, a data value they
+    /// would compare, or a fatal diagnostic's node. It stands while no statement naming the
+    /// term is deleted.
     Term(Term),
     /// Stated by no statement or term: a DL-safe rule ([`crate::Diagnostic::Rule`]), text
     /// the functional-syntax reader can't read, an axiom read from no statement.
@@ -1352,12 +1394,26 @@ impl Outside {
     }
 }
 
-/// Why the RL rules don't decide `o` (theorem PR1): the first axiom outside OWL 2 RL, by the
-/// statements it was read from, else the first part that breaks the rules' premise
-/// ([`premise`]); `None` where they decide it, which is [`of_ontology`]'s `rl` and an
-/// [`exact`](Premise::exact) premise. One reason is enough: a route carried to a new revision
-/// stays off while it stands ([`Outside::stands_without`]). Its walks polled by `poll`.
+/// Why the RL rules don't decide `o` (theorem PR1): a folded data assertion's literal outside
+/// OWL 2 RL's datatypes, by the literal (the least, so the same one each read); else the first
+/// axiom outside OWL 2 RL, by the statements it was read from; else the first part that
+/// breaks the rules' premise ([`premise`]). `None` where they decide it, which is
+/// [`of_ontology`]'s `rl` and an [`exact`](Premise::exact) premise. One reason is enough: a
+/// route carried to a new revision stays off while it stands ([`Outside::stands_without`]).
+/// Its walks polled by `poll`.
 pub fn outside_rl_within(o: &Ontology, poll: &mut Poll<'_>) -> Result<Option<Outside>, Stop> {
+    if let crate::Assertions::Folded(folded) = &o.assertions {
+        let mut least = None;
+        for &literal in &folded.literals {
+            poll.tick(1)?;
+            if !rl_data_assertion(o, literal) && least.is_none_or(|l| literal < l) {
+                least = Some(literal);
+            }
+        }
+        if let Some(literal) = least {
+            return Ok(Some(Outside::Term(literal)));
+        }
+    }
     let first = {
         let mut w = Walk::new(o, poll);
         let found = (o.axioms.iter()).position(|axiom| !w.work(1) || !w.of(axiom).rl);
@@ -1423,6 +1479,12 @@ pub fn of_ontology(o: &Ontology) -> Profiles {
 pub fn of_ontology_within(o: &Ontology, poll: &mut Poll<'_>) -> Result<Profiles, Stop> {
     let mut w = Walk::new(o, poll);
     let mut profiles = Profiles::ALL;
+    if let crate::Assertions::Folded(folded) = &o.assertions {
+        for &literal in &folded.literals {
+            w.poll.tick(1)?;
+            profiles.rl &= rl_data_assertion(o, literal);
+        }
+    }
     for axiom in &o.axioms {
         if !w.work(1) {
             break;
@@ -1433,4 +1495,11 @@ pub fn of_ontology_within(o: &Ontology, poll: &mut Poll<'_>) -> Result<Profiles,
         Some(stop) => Err(stop),
         None => Ok(profiles),
     }
+}
+
+fn rl_data_assertion(o: &Ontology, literal: Term) -> bool {
+    o.data
+        .literals
+        .get(&literal)
+        .is_some_and(|l| l.datatype.as_deref().is_none_or(rl_datatype))
 }

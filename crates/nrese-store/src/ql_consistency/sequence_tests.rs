@@ -159,7 +159,7 @@ fn replay(mixed: usize, deletions: usize, shortcut_floor: usize, hub_degree: usi
 
 pub(super) fn assert_oracle(assessment: &QlAssessment, at: &Snapshot, binding: Binding<'_>) {
     let (ontology, statements) =
-        source::read_premise(at, binding.budget, &Treatments::default(), true).unwrap();
+        source::read_ql_premise(at, binding.budget, &Treatments::default(), &|| false).unwrap();
     let decode = |id| at.decode(id);
     let name = |term| match decode(TermId::from_raw(term)).unwrap() {
         RdfTerm::NamedNode(iri) => iri.into_string(),

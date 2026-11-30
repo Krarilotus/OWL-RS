@@ -446,7 +446,7 @@ fn a_cold_build_keeps_the_cached_ontology_of_its_own_revision() {
         .update_str_ungated("PREFIX : <urn:test:> INSERT DATA { :b a :A . }")
         .unwrap();
     let snapshot = store.engine().snapshot();
-    drop(ontology_at(&store, &snapshot).unwrap());
+    drop(ontology_at(&store, &snapshot, &|| false).unwrap());
     let seen = cached_as_a_build_begins(&store);
     let after = super::super::bounds::report(&store);
     assert_eq!(after.revision, snapshot.revision());
@@ -759,7 +759,7 @@ fn marks_and_passes(
         reads.push((marks, ONTOLOGY_PASSES.get()));
     }
     let snapshot = store.engine().snapshot();
-    let whole = read_ontology(&store, &snapshot).expect("the ontology");
+    let whole = read_ontology(&store, &snapshot, &|| false).expect("the ontology");
     (reads, by_ontology(&snapshot, whole.value()))
 }
 
@@ -911,7 +911,7 @@ fn a_deleted_triple_a_surviving_reification_names_is_told_as_a_fresh_read_tells_
         let committed = marks(status);
         // A fresh read of that data.
         let snapshot = store.engine().snapshot();
-        let whole = read_ontology(&store, &snapshot).expect("the ontology");
+        let whole = read_ontology(&store, &snapshot, &|| false).expect("the ontology");
         let fresh = by_ontology(&snapshot, whole.value());
         if !fresh.as_ref().is_some_and(|f| f.contains("were left out")) {
             wrong.push(format!("{route}: setup: a fresh read tells {fresh:?}"));
@@ -983,7 +983,7 @@ fn a_reinserted_triple_a_surviving_reification_names_is_told_as_a_fresh_read_tel
         }
         commit(&pipeline, "INSERT DATA { :tib :owner :ann . }");
         let snapshot = store.engine().snapshot();
-        let whole = read_ontology(&store, &snapshot).expect("the ontology");
+        let whole = read_ontology(&store, &snapshot, &|| false).expect("the ontology");
         let fresh = by_ontology(&snapshot, whole.value());
         let inserted = marks();
         if fresh.is_some() {
@@ -1068,7 +1068,7 @@ fn record_and_fresh(store: &StoreService) -> (Option<String>, Option<String>) {
     let Some(record) = record else {
         panic!("the commit published no record of what the reader left out");
     };
-    let whole = read_ontology(store, &snapshot).expect("the ontology");
+    let whole = read_ontology(store, &snapshot, &|| false).expect("the ontology");
     (record, by_ontology(&snapshot, whole.value()))
 }
 
@@ -1781,7 +1781,7 @@ fn the_mark_by_the_indexes_is_the_mark_of_the_whole_ontology_on_random_stores() 
             .filter(|s| s.revision == snapshot.revision())
             .and_then(|s| s.left_out);
         for (of, at, read) in reads {
-            let Ok(whole) = read_ontology(&store, read) else {
+            let Ok(whole) = read_ontology(&store, read, &|| false) else {
                 refused += 1;
                 continue;
             };

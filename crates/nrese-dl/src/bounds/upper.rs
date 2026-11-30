@@ -106,6 +106,24 @@ pub fn compile_with(
     options: Options,
     iri: &mut dyn FnMut(&str) -> Term,
 ) -> Program {
+    compile_within(
+        ontology,
+        normalised,
+        options,
+        iri,
+        &mut nrese_owl::Poll::unstopped(),
+    )
+    .expect("the poll never stops")
+}
+
+/// Compiles U1, polling while collecting its entity signature.
+pub fn compile_within(
+    ontology: &Ontology,
+    normalised: &Normalised,
+    options: Options,
+    iri: &mut dyn FnMut(&str) -> Term,
+    poll: &mut nrese_owl::Poll<'_>,
+) -> Result<Program, nrese_exec::Stop> {
     let names = Names {
         rdf_type: iri(&format!("{RDF}type")),
         same_as: iri(&format!("{OWL}sameAs")),
@@ -128,7 +146,7 @@ pub fn compile_with(
     ]
     .map(|local| iri(&format!("{OWL}{local}")));
     let mut c = Compiler {
-        program: Program::new(names, Signature::of(ontology, normalised)),
+        program: Program::new(names, Signature::of(ontology, normalised, poll)?),
         normalised,
         iri,
         nominals: HashMap::new(),
@@ -154,13 +172,13 @@ pub fn compile_with(
         c.axiom(index, axiom);
     }
     c.assertions(ontology);
-    c.thing(named_individual);
+    c.thing(named_individual, poll)?;
     c.bottom([bottom_object, bottom_data]);
     c.equality();
     c.compared_values();
     c.program.incomplete.sort_unstable();
     c.program.incomplete.dedup();
-    c.program
+    Ok(c.program)
 }
 
 /// The compiler's state: the program so far, the clauses' expressions, and the interner.
@@ -479,7 +497,11 @@ impl Compiler<'_> {
     /// property, the subject of a data property, and every declared individual; and one
     /// element of U1's own, since the domain is never empty (Direct Semantics, §2.2): a
     /// TBox alone (`⊤ ⊑ A`, `A ⊑ ⊥`) clashes at it.
-    fn thing(&mut self, named_individual: Term) {
+    fn thing(
+        &mut self,
+        named_individual: Term,
+        poll: &mut nrese_owl::Poll<'_>,
+    ) -> Result<(), nrese_exec::Stop> {
         let (x, y) = (Slot::Var(0), Slot::Var(1));
         let thing = self.program.names.thing;
         let provenance = Provenance {
@@ -490,7 +512,7 @@ impl Compiler<'_> {
         let domain = self.skolem(&u1("domain"));
         let fact = [domain, self.program.names.rdf_type, thing];
         self.program.facts.push((fact, provenance.clone()));
-        let sig = self.program.signature.clone();
+        let sig = std::mem::take(&mut self.program.signature);
         let classes = sig
             .classes
             .iter()
@@ -505,15 +527,19 @@ impl Compiler<'_> {
             self.push(format!("u1-thing-c{c}"), body, head, provenance.clone());
         }
         for &p in &sig.object_properties {
+            poll.tick(1)?;
             let body = vec![Atom([x, Slot::Const(p), y])];
             let head = vec![self.type_atom(x, thing), self.type_atom(y, thing)];
             self.push(format!("u1-thing-p{p}"), body, head, provenance.clone());
         }
         for &d in &sig.data_properties {
+            poll.tick(1)?;
             let body = vec![Atom([x, Slot::Const(d), y])];
             let head = vec![self.type_atom(x, thing)];
             self.push(format!("u1-thing-d{d}"), body, head, provenance.clone());
         }
+        self.program.signature = sig;
+        Ok(())
     }
 
     /// `owl:bottomObjectProperty` and `owl:bottomDataProperty` hold for no pair (Direct
@@ -522,7 +548,10 @@ impl Compiler<'_> {
         let sig = &self.program.signature;
         let named: Vec<Term> = properties
             .into_iter()
-            .filter(|p| sig.object_properties.contains(p) || sig.data_properties.contains(p))
+            .filter(|p| {
+                sig.object_properties.binary_search(p).is_ok()
+                    || sig.data_properties.binary_search(p).is_ok()
+            })
             .collect();
         for p in named {
             let (x, y) = (Slot::Var(0), Slot::Var(1));
