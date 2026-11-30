@@ -204,6 +204,7 @@ pub(crate) struct PublicationBasis {
     pub(crate) id: u64,
     certificate: Option<Certificate>,
     pub(crate) ql: Option<std::sync::Arc<crate::ql_consistency::QlAssessment>>,
+    ql_identity: Option<nrese_engine::AssertedIdentity>,
     pub(crate) ql_held: bool,
     pub(crate) generation: crate::support::Generation,
     dl_route: (bool, bool),
@@ -1118,9 +1119,9 @@ impl StoreService {
         receipt: Receipt,
     ) -> std::sync::Arc<PublicationBasis> {
         static BASIS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        let ql = ql.map(|(ql, identity)| {
+        let (ql, ql_identity) = ql.map_or((None, None), |(ql, identity)| {
             debug_assert!(ql.is_for(identity));
-            ql
+            (Some(ql), Some(identity))
         });
         use crate::ql_consistency::Decision::{Exact, Inconsistent, Singleton, Undecided};
         let ql_held = ql.as_ref().is_some_and(|next| match next.decision {
@@ -1135,6 +1136,7 @@ impl StoreService {
             id: BASIS.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             certificate,
             ql,
+            ql_identity,
             ql_held,
             generation,
             dl_route: (self.dl.active(), self.dl.user_rules()),
@@ -1156,10 +1158,10 @@ impl StoreService {
         invalid: Option<Option<nrese_engine::TermId>>,
         kept: std::sync::Arc<nrese_exec::Budget>,
     ) -> StoreResult<Option<std::sync::Arc<crate::ql_consistency::QlAssessment>>> {
-        let (base, custom_rules) = ruleset
-            .split_once("+custom:")
-            .map_or((ruleset, false), |(base, _)| (base, true));
-        if self.config.replica || base != "owl2-ql" {
+        let Some(custom_rules) = crate::ql_consistency::QlAssessment::ruleset(ruleset) else {
+            return Ok(None);
+        };
+        if self.config.replica {
             return Ok(None);
         }
         let started = std::time::Instant::now();
@@ -3935,15 +3937,36 @@ impl StoreService {
                 })
             })
             .flatten();
-        let kept = std::sync::Arc::clone(&self.ql_kept);
-        let ql = self.ql_assessment(
-            base,
-            &rules.name(),
-            &self.operation_memory(),
-            AssessmentStop::new(caller, &|| memory.exceeded()),
-            None,
-            kept,
-        )?;
+        let ruleset = rules.name();
+        let previous = PublicationBasis::of(base).and_then(|basis| {
+            Some((
+                basis.ql.as_ref()?,
+                basis.ql_identity?,
+                &basis.certificate.as_ref()?.state.ruleset,
+            ))
+        });
+        let reused = match previous {
+            Some((ql, identity, previous_ruleset)) => ql.reuse_at(
+                identity,
+                base,
+                &self.engine.snapshot(),
+                previous_ruleset,
+                &ruleset,
+            )?,
+            None => None,
+        };
+        let ql = if reused.is_some() {
+            reused
+        } else {
+            self.ql_assessment(
+                base,
+                &ruleset,
+                &self.operation_memory(),
+                AssessmentStop::new(caller, &|| memory.exceeded()),
+                None,
+                std::sync::Arc::clone(&self.ql_kept),
+            )?
+        };
         // QL scratch is gone. The outer operation takes its own fresh reading.
         if caller() {
             return Err(StoreError::MaterialisationCancelled);

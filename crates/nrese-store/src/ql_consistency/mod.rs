@@ -223,6 +223,40 @@ pub(crate) enum Refutation {
 }
 
 impl QlAssessment {
+    /// The QL base and whether a separate user rule program contributes to the reading.
+    pub(crate) fn ruleset(ruleset: &str) -> Option<bool> {
+        let (base, custom) = ruleset
+            .split_once("+custom:")
+            .map_or((ruleset, false), |(base, _)| (base, true));
+        (base == "owl2-ql").then_some(custom)
+    }
+
+    /// A completed assessment can follow the same asserted reading into a new
+    /// publication. The writer supplies its current full view separately from
+    /// the view being checked, since a scoped view can share its asserted identity.
+    pub(crate) fn reuse_at(
+        self: &Arc<Self>,
+        assessed: nrese_engine::AssertedIdentity,
+        at: &Snapshot,
+        full: &Snapshot,
+        before: &str,
+        after: &str,
+    ) -> StoreResult<Option<Arc<Self>>> {
+        let identity = at.asserted_identity();
+        let Some(reading) = Self::ruleset(after) else {
+            return Ok(None);
+        };
+        if assessed != identity
+            || at.identity().content != full.identity().content
+            || Self::ruleset(before) != Some(reading)
+            || self.state.is_none()
+            || !self.is_for(identity)
+        {
+            return Ok(None);
+        }
+        self.for_publication(identity).map(Some)
+    }
+
     pub(crate) fn assessment_memory_stop() -> Self {
         Self::without_state(UndecidedBasis::AssessmentMemory, Cause::AssessmentMemory)
     }

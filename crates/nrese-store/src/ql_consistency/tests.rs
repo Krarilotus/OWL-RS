@@ -551,6 +551,47 @@ fn an_inferred_only_rebuild_reuses_ql_assessment() {
     );
 }
 
+/// Only the same full asserted view under the same QL reading can reuse a verdict.
+#[test]
+fn reuse_requires_the_full_asserted_ql_reading() {
+    let at = dataset([":Item a owl:Class . :item a :Item ."]);
+    let changed = dataset([":Item a owl:Class . :other a :Item ."]);
+    let masked = at.with_inferred_subset(nrese_engine::InferredSubset::Without(Vec::new()));
+    let identity = at.asserted_identity();
+    assert_eq!(masked.asserted_identity(), identity);
+    let assessment = Arc::new(
+        decide(
+            &at,
+            Binding {
+                budget: &Budget::unlimited(),
+                unresolved: &BTreeSet::new(),
+                custom_rules: false,
+            },
+            &|| false,
+        )
+        .unwrap(),
+    );
+    let stop = Arc::new(QlAssessment::assessment_memory_stop());
+    for (prior, view, full, before, after, expected) in [
+        (&assessment, &at, &at, "owl2-ql", "owl2-ql", true),
+        (&assessment, &changed, &changed, "owl2-ql", "owl2-ql", false),
+        (&assessment, &masked, &at, "owl2-ql", "owl2-ql", false),
+        (&assessment, &at, &at, "owl2-ql", "rdfs", false),
+        (
+            &assessment,
+            &at,
+            &at,
+            "owl2-ql",
+            "owl2-ql+custom:rules",
+            false,
+        ),
+        (&stop, &at, &at, "owl2-ql", "owl2-ql", false),
+    ] {
+        let reused = prior.reuse_at(identity, view, full, before, after).unwrap();
+        assert_eq!(reused.is_some(), expected, "{before} to {after}");
+    }
+}
+
 /// The fresh route reports an assessment budget refusal and still honours caller cancellation.
 #[test]
 fn fresh_assessment_distinguishes_memory_refusal_and_cancellation() {
