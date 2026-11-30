@@ -1,4 +1,4 @@
-//! Spec (D16-1327): after each commit, the retained rules decision and kinds equal
+//! Spec: after each commit, the retained rules decision and kinds equal
 //! a fresh map of the same asserted revision, and a commit that changes neither keeps them
 //! without reading the store.
 
@@ -250,7 +250,7 @@ fn a_property_with_many_node_values_keeps_the_route_without_a_read() {
     }
 }
 
-/// Spec (D16-1327 C1): the carry-over's kind of a property, by index seeks, is the whole
+/// Spec: the carry-over's kind of a property, by index seeks, is the whole
 /// reader's on the same pending state, across graphs, past any sample's count, and back.
 #[test]
 fn indexed_property_kind_matches_the_pending_mapper() {
@@ -360,7 +360,7 @@ fn the_route_follows_the_profile_when_an_excluded_value_comes_or_goes() {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
-/// Spec (D16-1327 C3): a cached upper bound that gave up carries the route by the same
+/// Spec: a cached upper bound that gave up carries the route by the same
 /// reason as any other. With DL consistency checking off and the seed's U1 given up, a commit
 /// deleting the date, the store's one reason to be off the RL route, takes the route a fresh
 /// read takes.
@@ -378,7 +378,7 @@ fn an_unavailable_upper_bound_keeps_the_route_only_by_its_reason() {
     assert_eq!(record_difference(&store), None, "date deleted");
 }
 
-/// Spec (D16-1327 round 4): an unavailable upper bound carries the route only through the
+/// Spec: an unavailable upper bound carries the route only through the
 /// guards every carry-over takes. The seed's one reason to be off the RL route is a reifier
 /// whose main triple is missing, which the reader reports; with DL consistency checking off
 /// and the seed's U1 given up, a commit inserting only that main triple, a plain assertion,
@@ -484,7 +484,7 @@ fn kinds_at(snapshot: &nrese_engine::Snapshot) -> Arc<Kinds> {
     Kinds::of(&ontology, &lookup, &mut nrese_owl::Poll::unstopped()).unwrap()
 }
 
-/// Spec (D16-1327 C4): the carry-over's search for a reified triple is a bounded probe. A
+/// Spec: the carry-over's search for a reified triple is a bounded probe. A
 /// subject whose `owl:annotatedSource` row at the base holds many statements inserted and
 /// deleted again, not yet compacted away, costs a commit about it a bounded number of scan
 /// steps (counted on this thread), not one per cancelled statement, and the search stopped
@@ -528,7 +528,7 @@ fn a_cancelled_annotation_row_is_searched_in_bounded_work() {
     assert!(!kept, "a reification search that stopped kept the route");
 }
 
-/// Spec (D16-1327 C5): a deleted assertion keeps its class's or property's kind only by what
+/// Spec: a deleted assertion keeps its class's or property's kind only by what
 /// the carry-over proves. Where the declaration probe can't tell, past a declaration inserted
 /// and deleted again in more graphs than its allowance passes, the commit reads, whatever
 /// other assertion of that kind is left.

@@ -846,9 +846,9 @@ fn changes_reified(tx: &impl PendingView, probe: &carry::Probe<'_>) -> bool {
 
 /// How many nodes naming one subject as their `owl:annotatedSource` [`changes_reified`] checks
 /// per changed triple of it: so many annotated statements of one subject are rare, and past
-/// them a commit reads the ontology, as any other it can't carry over, once. Kept (D16-1327
-/// C2(a)): no index answers the join of a node's three roles in a fixed number of seeks, and
-/// a commit past it reads, which is correct.
+/// them a commit reads the ontology, as any other it can't carry over, once. Kept: no index
+/// answers the join of a node's three roles in a fixed number of seeks, and a commit past it
+/// reads, which is correct.
 const REIFIED_CANDIDATES: usize = 32;
 
 impl Bounds {
