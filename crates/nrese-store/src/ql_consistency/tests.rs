@@ -53,8 +53,7 @@ fn distinct_data_values_bound_disjointness_work() {
         writeln!(unrelated, r#":a :r "{value}"^^:custom ."#).unwrap();
     }
     let snapshot = dataset([unrelated]);
-    let ontology =
-        source::read_snapshot(&snapshot, &Budget::unlimited(), &Treatments::default()).unwrap();
+    let ontology = source::read_snapshot(&snapshot, &Treatments::default(), &|| false).unwrap();
     DATA_IDENTITY_PAIRS.with(|count| count.set(0));
     let (_, selected) = admission::read(
         &ontology,
@@ -1435,8 +1434,7 @@ fn a_certificate_keeps_exact_value_reads_beside_a_gap() {
 fn a_stray_typing_diagnostic_leaves_unrelated_class_assertions_eligible() {
     let snapshot =
         dataset([":x a :Unused . :A a owl:Class ; rdfs:subClassOf owl:Nothing . :a a :A ."]);
-    let mut ontology =
-        source::read_snapshot(&snapshot, &Budget::unlimited(), &Treatments::default()).unwrap();
+    let mut ontology = source::read_snapshot(&snapshot, &Treatments::default(), &|| false).unwrap();
     let term = |iri: &str| {
         snapshot
             .lookup(NamedNodeRef::new_unchecked(iri).into())

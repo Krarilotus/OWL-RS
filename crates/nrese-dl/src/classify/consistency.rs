@@ -13,7 +13,7 @@
 
 use nrese_owl::{Normalised, Ontology, Term};
 
-use crate::tableau::{self, Answer, At, Prepared, Probe, Want};
+use crate::tableau::{self, Answer, At, Probe, Want};
 
 /// A decided consistency.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -67,7 +67,7 @@ pub(crate) fn by_context_core(
         classes: normalised.classes.clone(),
         ..Normalised::default()
     };
-    let program = Prepared::new(ontology, &literals, &[], &[]);
+    let program = super::prepare_program(ontology, &literals, &[], &[], config).ok()?;
     let probe = Probe {
         at: At::Nothing,
         positive: &[],

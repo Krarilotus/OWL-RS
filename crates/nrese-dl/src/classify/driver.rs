@@ -172,11 +172,23 @@ impl<'a> Driver<'a> {
         }
         // Decided by the context core, else by the hypertableau below.
         let mut consistency = Verdict::Consistent;
-        let full = (by_core.is_none() || !exact).then(|| {
-            let program = Prepared::new(self.ontology, self.normalised, self.classes, &[]);
-            self.profile.compile += program.compile_time();
-            program
-        });
+        let full = if by_core.is_none() || !exact {
+            match super::prepare_program(
+                self.ontology,
+                self.normalised,
+                self.classes,
+                &[],
+                &self.config(),
+            ) {
+                Ok(program) => {
+                    self.profile.compile += program.compile_time();
+                    Some(program)
+                }
+                Err(why) => return Taxonomy::refused(why),
+            }
+        } else {
+            None
+        };
         let mut base = None;
         match by_core {
             Some(_) => self.profile.consistency_by = "context-core",
@@ -333,7 +345,22 @@ impl<'a> Driver<'a> {
         let first = if terminology_first {
             let mut terminology = self.normalised.clone();
             terminology.facts = Default::default();
-            tbox = Prepared::new(self.ontology, &terminology, self.classes, &[]);
+            tbox = match super::prepare_program(
+                self.ontology,
+                &terminology,
+                self.classes,
+                &[],
+                &self.config(),
+            ) {
+                Ok(program) => program,
+                Err(why) => {
+                    self.incomplete.push(why);
+                    return (
+                        self.known.clone(),
+                        self.top_known.take().unwrap_or_default(),
+                    );
+                }
+            };
             self.profile.compile += tbox.compile_time();
             self.profile.tbox_only = true;
             // With nominals, the individuals can matter: a model counts only where the

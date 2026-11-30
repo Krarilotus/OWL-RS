@@ -171,7 +171,7 @@ fn the_cached_ontology_is_charged_with_what_the_bounds_keep() {
     let report = report(&store);
     assert_eq!(report.unavailable, None, "{report:?}");
     let snapshot = store.engine().snapshot();
-    let ontology = super::super::query::ontology_at(&store, &snapshot).unwrap();
+    let ontology = super::super::query::ontology_at(&store, &snapshot, &|| false).unwrap();
     let cached = nrese_dl::memory::ontology_bytes(ontology.value());
     let stack = PublicationBasis::upper(&snapshot)
         .unwrap()
@@ -198,11 +198,13 @@ fn a_cached_ontology_a_reader_holds_stays_charged_after_the_cache_moves_on() {
     }
     data.push('}');
     let store = pooled(&data);
-    let first = super::super::query::ontology_at(&store, &store.engine().snapshot()).unwrap();
+    let first =
+        super::super::query::ontology_at(&store, &store.engine().snapshot(), &|| false).unwrap();
     store
         .update_str_ungated("PREFIX : <urn:test:> INSERT DATA { :a0 :note \"more\" . }")
         .unwrap();
-    let second = super::super::query::ontology_at(&store, &store.engine().snapshot()).unwrap();
+    let second =
+        super::super::query::ontology_at(&store, &store.engine().snapshot(), &|| false).unwrap();
     let both = nrese_dl::memory::ontology_bytes(first.value())
         + nrese_dl::memory::ontology_bytes(second.value());
     let kept = store.dl().bounds.kept().used();
@@ -252,7 +254,8 @@ fn a_late_build_of_a_revision_a_read_let_go_publishes_nothing() {
     assert_eq!(first.unavailable, None, "{first:?}");
     // A reader holds the first revision's ontology, so its charge stays when the cache lets
     // it go before the next cold build (N1): the squeeze below leaves U1 itself no room.
-    let reader = super::super::query::ontology_at(&store, &store.engine().snapshot()).unwrap();
+    let reader =
+        super::super::query::ontology_at(&store, &store.engine().snapshot(), &|| false).unwrap();
     store
         .update_str_ungated("PREFIX : <urn:test:> INSERT DATA { :extra a :A . }")
         .unwrap();
@@ -524,8 +527,7 @@ fn embedded_low_memory_stops_maintenance_of_an_existing_upper_bound() {
     // A writer's ids: the seeded U1 is published state, whose names are shared.
     let mut tx = store.engine().transaction();
     source::intern_vocabulary(&tx);
-    let kept = Arc::clone(store.dl().bounds.kept());
-    let ontology = source::read_snapshot(tx.base(), kept, &Default::default()).unwrap();
+    let ontology = source::read_snapshot(tx.base(), &Default::default(), &|| false).unwrap();
     let normalised = nrese_owl::normalise(&ontology);
     // Seed the existing U1 without a watch, as if the process had been below its
     // budget at the prior revision. The next preparation must carry its own watch.
@@ -574,8 +576,7 @@ fn a_change_s_deleted_facts_are_looked_up_until_its_stop() {
     let store = pooled(&members(1));
     let tx = store.engine().transaction();
     source::intern_vocabulary(&tx);
-    let kept = Arc::clone(store.dl().bounds.kept());
-    let ontology = source::read_snapshot(tx.base(), kept, &Default::default()).unwrap();
+    let ontology = source::read_snapshot(tx.base(), &Default::default(), &|| false).unwrap();
     let normalised = nrese_owl::normalise(&ontology);
     let upper = Upper::build(
         &ontology,

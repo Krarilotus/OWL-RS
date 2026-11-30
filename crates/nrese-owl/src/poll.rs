@@ -44,6 +44,10 @@ impl<'s> Poll<'s> {
         self.ticker.tick(units)
     }
 
+    pub(crate) fn check(&self) -> Result<(), Stop> {
+        self.ticker.check()
+    }
+
     /// A poll of a task that nothing stops.
     pub fn unstopped() -> Poll<'static> {
         static NEVER: fn() -> bool = || false;

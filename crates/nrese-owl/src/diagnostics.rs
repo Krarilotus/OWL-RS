@@ -750,7 +750,11 @@ pub fn reserved_vocabulary(iri: &str) -> bool {
 /// reading it as a fresh name would decide what the input doesn't say; left out, what
 /// follows from the rest still follows. Terms whose IRI the source doesn't give
 /// ([`Terms::iri_text`]) aren't checked.
-pub(crate) fn leave_out_reserved(ontology: &mut Ontology, terms: &dyn Terms) {
+pub(crate) fn leave_out_reserved(
+    ontology: &mut Ontology,
+    terms: &dyn Terms,
+    poll: &mut crate::Poll<'_>,
+) -> Result<(), nrese_exec::Stop> {
     // Per term: reserved as a class or property, and as an individual.
     let mut cache: HashMap<Term, [bool; 2], foldhash::fast::RandomState> = HashMap::default();
     let mut reserved = |t: Term, individual: bool| -> bool {
@@ -771,6 +775,7 @@ pub(crate) fn leave_out_reserved(ontology: &mut Ontology, terms: &dyn Terms) {
     let axioms = std::mem::take(&mut ontology.axioms);
     let all_sources = std::mem::take(&mut ontology.sources);
     for (axiom, source) in axioms.into_iter().zip(all_sources) {
+        poll.tick(1)?;
         let mut any = false;
         let (names, individuals) = entities_of(&ontology.classes, &axiom, &mut walk);
         let roles =
@@ -791,11 +796,12 @@ pub(crate) fn leave_out_reserved(ontology: &mut Ontology, terms: &dyn Terms) {
     ontology.axioms = kept;
     ontology.sources = sources;
     ontology.diagnostics.extend(found);
+    Ok(())
 }
 
 /// Whether `t`'s IRI is reserved as a class or property ([`reserved_name`]), and where an
 /// individual goes ([`reserved_as_individual`]); neither where the source gives no IRI.
-fn reserved_roles(terms: &dyn Terms, t: Term) -> [bool; 2] {
+pub(crate) fn reserved_roles(terms: &dyn Terms, t: Term) -> [bool; 2] {
     (terms.iri_text(t)).map_or([false; 2], |iri| {
         [reserved_name(&iri), reserved_as_individual(&iri)]
     })
