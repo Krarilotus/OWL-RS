@@ -3,10 +3,11 @@
 //! would also be refused with its parallel parts run one at a time.
 //!
 //! Each test finds, through the public evaluator, the least limit under which a query answers
-//! on a pool of one worker, and on a pool of eight trial after trial, and holds the second to
-//! the first ([`many_never_above_one`]). A pool of one runs a parallel operator's parts one
+//! on a pool of one worker, and checks that a pool of eight answers under it, trial after
+//! trial ([`many_never_above_one`]). A pool of one runs a parallel operator's parts one
 //! after another, in order. One test per operator whose parallel parts charge the query's
-//! budget.
+//! budget. The full form (the nightly tier, `NRESE_CHECK_TIER=nightly`) judges each limit on
+//! three runs, over 10 trials; the default form on one run, in one trial.
 
 use super::pass_fallback_tests::{grouped, options, repeated, snapshot};
 use super::*;
@@ -40,14 +41,24 @@ fn rows_under(
     })
 }
 
-/// The least limit, to the byte, under which `answers` answers on `pool` in each of three
+/// The runs each limit is judged on, and the trials on eight workers: the full form's under
+/// the nightly tier, else the default form's.
+fn form() -> (usize, usize) {
+    match crate::check_tier::nightly() {
+        true => (3, 10),
+        false => (1, 1),
+    }
+}
+
+/// The least limit, to the byte, under which `answers` answers on `pool` in each of `runs`
 /// runs, between `refused`, where it doesn't, and `fits`, where it does.
 fn least_answering(
     answers: &Answers<'_>,
     pool: &rayon::ThreadPool,
     (mut refused, mut fits): (usize, usize),
+    runs: usize,
 ) -> usize {
-    let always = |limit| (0..3).all(|_| answers(limit, pool));
+    let always = |limit| (0..runs).all(|_| answers(limit, pool));
     while fits - refused > 1 {
         let mid = refused + (fits - refused) / 2;
         if always(mid) {
@@ -68,29 +79,24 @@ fn pool(threads: usize) -> rayon::ThreadPool {
 
 /// Spec: see the module. The least limit under which `answers` answers on one worker, found
 /// in `bracket` (refused at its lower end, answered at its upper); then on eight workers, in
-/// each of 10 trials, the least limit under which it answers, which must not be above it.
+/// each trial, an answer under it. Where eight workers are refused there, the least limit
+/// they need is found for the failure's message.
 fn many_never_above_one(answers: &Answers<'_>, (low, high): (usize, usize)) {
+    let (runs, trials) = form();
     let one_worker = pool(1);
     assert!(!answers(low, &one_worker), "refused at {low}");
     assert!(answers(high, &one_worker), "answers at {high}");
-    let one = least_answering(answers, &one_worker, (low, high));
+    let one = least_answering(answers, &one_worker, (low, high), runs);
+    eprintln!("one worker answers from {one} bytes");
     let many = pool(8);
-    let figures: Vec<usize> = (0..10)
-        .map(|_| {
-            if !(0..3).all(|_| answers(one, &many)) {
-                return least_answering(answers, &many, (one, high));
-            }
-            match answers(one / 2, &many) {
-                // At most this (an answer one worker can't give: allowed).
-                true => one / 2,
-                false => least_answering(answers, &many, (one / 2, one)),
-            }
-        })
+    let above: Vec<usize> = (0..trials)
+        .filter(|_| !(0..runs).all(|_| answers(one, &many)))
+        .map(|_| least_answering(answers, &many, (one, high), runs))
         .collect();
-    let above: Vec<usize> = figures.iter().copied().filter(|&f| f > one).collect();
     assert!(
         above.is_empty(),
-        "one worker answers from {one} bytes; eight needed {above:?} (all: {figures:?})"
+        "one worker answers from {one} bytes; eight needed {above:?} in {} of {trials} trials",
+        above.len()
     );
 }
 
@@ -129,24 +135,47 @@ fn grouped_parts_on_many_workers_are_refused_only_where_one_worker_is() {
     many_never_above_one(&answers, (200_000, 6_000_000));
 }
 
-/// Spec: see the module. An index join of 8,192 rows probed in two chunks
-/// ([`Context::probe_join`]) whose outputs differ: each of the first 4,096 keys matches eight
-/// statements, each of the others one. A chunk's output doubles where the budget has room,
-/// so what it keeps, and the cost of joining the chunks, follow the order they ran in.
+/// Spec: see the module. An index join of 65,536 keys probed in 16 chunks of 4,096
+/// ([`Context::probe_join`], [`PROBE_CHUNK`]), two columns wide: the last chunk's first key
+/// matches 4,097 statements, no other key any. A chunk's table starts with a row a key
+/// (64 KiB) and doubles where the budget has room. In order, the last chunk grows beside
+/// every other chunk's table and grows by what it needs; where it grows before others have
+/// started, it doubles, and joining the chunks then costs 64 KiB more. (Other subjects'
+/// `<urn:p>` statements make that pattern the larger one, so the join starts from the keys.)
 #[test]
 fn index_join_chunks_on_many_workers_are_refused_only_where_one_worker_is() {
-    let marked = (0..8_192).map(|i| (node(&format!("s{i}")), node("k"), node("yes").into()));
-    let matches = (0..8_192).flat_map(|i| {
-        let fanout = if i < 4_096 { 8 } else { 1 };
-        (0..fanout).map(move |j| {
-            (
-                node(&format!("s{i}")),
-                node("p"),
-                node(&format!("o{i}-{j}")).into(),
-            )
+    let keys = 16 * PROBE_CHUNK;
+    let engine = store((0..keys).map(|i| (node(&format!("s{i}")), node("k"), node("yes").into())));
+    // The keys in the order the join reads them (by id): the last chunk's first.
+    let read = engine.snapshot();
+    let mut ids: Vec<(u64, usize)> = (0..keys)
+        .map(|i| {
+            let id = read.lookup(node(&format!("s{i}")).as_ref().into());
+            (id.expect("stored").raw(), i)
         })
-    });
-    let engine = store(marked.chain(matches));
+        .collect();
+    ids.sort_unstable();
+    let grower = node(&format!("s{}", ids[15 * PROBE_CHUNK].1));
+    let mut tx = engine.transaction();
+    for j in 0..=PROBE_CHUNK {
+        let quad = Quad::new(
+            grower.clone(),
+            node("p"),
+            node(&format!("o{j}")),
+            GraphName::DefaultGraph,
+        );
+        tx.insert(quad.as_ref());
+    }
+    for i in 0..2 * keys - (PROBE_CHUNK + 1) {
+        let quad = Quad::new(
+            node(&format!("u{i}")),
+            node("p"),
+            node("x"),
+            GraphName::DefaultGraph,
+        );
+        tx.insert(quad.as_ref());
+    }
+    tx.commit().unwrap();
     let snapshot = engine.snapshot();
     let text = "SELECT ?s ?o WHERE { ?s <urn:k> <urn:yes> . ?s <urn:p> ?o }";
     let query = SparqlParser::new().parse_query(text).unwrap();
@@ -156,40 +185,46 @@ fn index_join_chunks_on_many_workers_are_refused_only_where_one_worker_is() {
             ..options(Some(limit))
         };
         rows_under(&snapshot, &query, &options, pool)
-            .inspect(|rows| assert_eq!(rows.len(), 4_096 * 8 + 4_096, "every match"))
+            .inspect(|rows| assert_eq!(rows.len(), PROBE_CHUNK + 1, "every match"))
             .is_some()
     };
     many_never_above_one(&answers, (10_000, 64 << 20));
 }
 
 /// Spec: see the module. A spatial filter's literals from the index ([`Context::seed_literals`]):
-/// 24,576 points within one polygon of 256 vertices, tested in three parallel chunks. A
-/// chunk's workspace holds the polygon's bound with the index's shapes where the budget has
-/// room, else charges each pair's.
+/// 16,384 points in two parallel chunks, each within the box of a triangle and outside it,
+/// so that no chunk keeps any. A chunk's output is reserved for all its candidates (64 KiB),
+/// and its workspace is held until it ends: the triangle's bound with the index's largest
+/// shape (a multipoint outside the box) where the budget has room, else a point's with the
+/// triangle. In order, one chunk's workspace is held at a time; in parallel, both.
 #[test]
 fn spatial_chunks_on_many_workers_are_refused_only_where_one_worker_is() {
     const GEO: &str = "http://www.opengis.net/ont/geosparql#";
     let wkt = NamedNode::new_unchecked(format!("{GEO}wktLiteral"));
     let as_wkt = NamedNode::new_unchecked(format!("{GEO}asWKT"));
-    let points = 24_576;
-    let engine = store((0..points).map(|i| {
-        let point = Literal::new_typed_literal(format!("POINT({i} {i})"), wkt.clone());
-        (node(&format!("g{i}")), as_wkt.clone(), point.into())
-    }));
-    let snapshot = engine.snapshot();
-    // A square from (-1, -1) to (30000, 30000), 64 vertices a side.
-    let side = |k: usize| -1.0 + 30_001.0 * k as f64 / 64.0;
-    let ring: Vec<String> = (0..64)
-        .map(|k| format!("{} -1", side(k)))
-        .chain((0..64).map(|k| format!("30000 {}", side(k))))
-        .chain((0..64).map(|k| format!("{} 30000", side(64 - k))))
-        .chain((0..64).map(|k| format!("-1 {}", side(64 - k))))
-        .chain(std::iter::once("-1 -1".to_owned()))
+    let points = 2 * PARALLEL_EXPRESSION_ROWS;
+    let far: Vec<String> = (0..512)
+        .map(|k| format!("({} {})", -5_000 - k, -5_000 - k))
         .collect();
+    let multipoint =
+        Literal::new_typed_literal(format!("MULTIPOINT({})", far.join(", ")), wkt.clone());
+    let engine = store(
+        (1..=points)
+            .map(|i| {
+                let point = Literal::new_typed_literal(format!("POINT({i} {i})"), wkt.clone());
+                (node(&format!("g{i}")), as_wkt.clone(), point.into())
+            })
+            .chain(std::iter::once((
+                node("far"),
+                as_wkt.clone(),
+                multipoint.into(),
+            ))),
+    );
+    let snapshot = engine.snapshot();
+    // Above the line y = x + 1: its box holds every point, the triangle none.
     let text = format!(
-        "SELECT ?g WHERE {{ ?g <{GEO}asWKT> ?w FILTER(<{}sfWithin>(?w, \"POLYGON(({}))\"^^<{GEO}wktLiteral>)) }}",
+        "SELECT ?g WHERE {{ ?g <{GEO}asWKT> ?w FILTER(<{}sfWithin>(?w, \"POLYGON((0 1, 0 30000, 29999 30000, 0 1))\"^^<{GEO}wktLiteral>)) }}",
         super::geo::GEOF,
-        ring.join(", ")
     );
     let query = SparqlParser::new().parse_query(&text).unwrap();
     let answers = |limit: usize, pool: &rayon::ThreadPool| {
@@ -198,7 +233,7 @@ fn spatial_chunks_on_many_workers_are_refused_only_where_one_worker_is() {
             ..options(Some(limit))
         };
         rows_under(&snapshot, &query, &options, pool)
-            .inspect(|rows| assert_eq!(rows.len(), points, "every point"))
+            .inspect(|rows| assert!(rows.is_empty(), "no point within"))
             .is_some()
     };
     many_never_above_one(&answers, (10_000, 256 << 20));

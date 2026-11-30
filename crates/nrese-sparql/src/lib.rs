@@ -16,6 +16,9 @@
 //! - [`cache`]: the results of query plan parts, shared by a store's queries
 
 pub mod cache;
+#[cfg(test)]
+#[path = "../tests/it/support.rs"]
+mod check_tier;
 pub mod compat;
 pub mod completeness;
 pub mod dataset;
