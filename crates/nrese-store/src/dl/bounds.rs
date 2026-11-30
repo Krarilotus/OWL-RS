@@ -369,7 +369,7 @@ impl Kinds {
     /// commit's whole asserted state. Each arm accepts only by asking the fact's owner, and
     /// any other edit is read:
     /// - a statement of a SHACL property the reader read as content: the property still has
-    ///   an asserted statement ([`carry::shacl_use`]); its first content, or a statement that
+    ///   an asserted statement ([`carry::Probe::shacl_use`]); its first content, or a statement that
     ///   names one elsewhere, reaches [`reserved_named`] below;
     /// - a known annotation property's, which is no SHACL property, and one the mapper lets
     ///   name an annotation property (`nrese_owl::may_name_annotation`);
@@ -382,11 +382,12 @@ impl Kinds {
     /// - a deleted one leaves its class or property a declaration or another plain assertion
     ///   of the same kind ([`Self::assertion_witness`]).
     ///
-    /// A statement that names a list's cell ([`Self::cell`]), an annotation too, is read.
+    /// A statement that names a list's cell ([`Self::cell`]), an annotation too, is read, and
+    /// so is one where a probe of `probe`'s answers unknown.
     fn keep(
         &self,
         tx: &impl PendingView,
-        (pending, ids): (&Snapshot, &carry::Ids),
+        (pending, probe): (&Snapshot, &carry::Probe<'_>),
         triple @ [s, p, o]: Triple,
         deleted: bool,
     ) -> bool {
@@ -399,7 +400,7 @@ impl Kinds {
         }
         let (predicate, object) = (TermId::from_raw(p), TermId::from_raw(o));
         if self.shacl.contains(&p) {
-            return carry::shacl_use(pending, predicate);
+            return probe.shacl_use(pending, predicate) == Some(true);
         }
         if k.annotations.contains(&p) && !named(tx, p, None) {
             return iri(tx, p).is_some_and(|iri| nrese_owl::may_name_annotation(&iri));
@@ -414,10 +415,12 @@ impl Kinds {
         if Some(p) == self.rdf_type {
             k.classes.contains(&o)
                 && (!deleted
-                    || carry::is_declared(pending, ids, object, EntityKind::Class)
+                    || probe.is_declared(pending, object, EntityKind::Class) == Some(true)
                     || self.assertion_witness(
                         tx,
-                        carry::first(pending, None, predicate, Some(object)),
+                        probe
+                            .first(pending, None, predicate, Some(object))
+                            .flatten(),
                     ))
         } else if Some(p) == self.same_as {
             object.kind() == TermKind::Iri && !k.names.contains(&o)
@@ -425,31 +428,34 @@ impl Kinds {
             !k.names.contains(&o)
                 && k.objects.contains(&p)
                 && !k.data.contains(&p)
-                && !may_retype(tx.base(), pending, ids, predicate)
+                && !may_retype(tx.base(), pending, probe, predicate)
                 && (!deleted
-                    || carry::is_declared(pending, ids, predicate, EntityKind::ObjectProperty)
+                    || probe.is_declared(pending, predicate, EntityKind::ObjectProperty)
+                        == Some(true)
                     || self.assertion_witness(
                         tx,
-                        carry::first_value(pending, predicate, TermKind::Iri, TermKind::Iri)
+                        probe
+                            .first_value(pending, predicate, TermKind::Iri, TermKind::Iri)
                             .flatten(),
                     ))
         } else {
             k.data.contains(&p)
                 && !k.objects.contains(&p)
                 && carry::rl_literal(pending, object)
-                && !may_retype(tx.base(), pending, ids, predicate)
+                && !may_retype(tx.base(), pending, probe, predicate)
                 && (!deleted
                     || k.declared_data.contains(&p)
                     || self.assertion_witness(
                         tx,
-                        carry::first_value(
-                            pending,
-                            predicate,
-                            TermKind::String,
-                            TermKind::DerivedInteger,
-                        )
-                        .flatten()
-                        .filter(|q| carry::rl_literal(pending, q.object)),
+                        probe
+                            .first_value(
+                                pending,
+                                predicate,
+                                TermKind::String,
+                                TermKind::DerivedInteger,
+                            )
+                            .flatten()
+                            .filter(|q| carry::rl_literal(pending, q.object)),
                     ))
         }
     }
@@ -663,16 +669,23 @@ impl Bounds {
             .as_ref()
             .filter(|s| s.revision == base)
             .and_then(|s| s.kinds.clone());
-        !lists_left_out && kinds.is_some_and(|kinds| route_kept(&kinds, tx, &tx.pending_snapshot()))
+        let kept = |kinds: Arc<Kinds>| route_kept(&kinds, tx, &tx.pending_snapshot(), &|| false);
+        !lists_left_out && kinds.is_some_and(kept)
     }
 }
 
 /// Whether the commit `tx`, whose state is `pending`, keeps the RL route `kinds` was decided
 /// on: no asserted change gives a term a new kind or takes its last support
-/// ([`Kinds::keep`]), and none is a reified triple ([`changes_reified`]). The caller also
-/// checks that the closure leaves out no list axiom.
-fn route_kept(kinds: &Kinds, tx: &impl PendingView, pending: &Snapshot) -> bool {
-    let views = (pending, &carry::Ids::of(pending));
+/// ([`Kinds::keep`]), and none is a reified triple ([`changes_reified`]). Its probes ask
+/// `stop`, the commit's ([`carry::Probe`]). The caller also checks that the closure leaves
+/// out no list axiom.
+fn route_kept(
+    kinds: &Kinds,
+    tx: &impl PendingView,
+    pending: &Snapshot,
+    stop: &dyn Fn() -> bool,
+) -> bool {
+    let views = (pending, &carry::Probe::of(pending, stop));
     tx.inserted()
         .all(|q| kinds.keep(tx, views, quad_triple(q), false))
         && tx
@@ -684,8 +697,13 @@ fn route_kept(kinds: &Kinds, tx: &impl PendingView, pending: &Snapshot) -> bool 
 /// Whether the delta executor changes `upper` for `tx`'s asserted changes, which leave what
 /// the reader reads of the base as it was but for them: the transaction's part
 /// ([`probed_assertions`]) and U1's ([`upper_keeps`]).
-fn assertions_only(upper: &Upper, tx: &impl PendingView, pending: &Snapshot) -> bool {
-    probed_assertions(tx, pending).is_some_and(|triples| upper_keeps(upper, &triples))
+fn assertions_only(
+    upper: &Upper,
+    tx: &impl PendingView,
+    pending: &Snapshot,
+    stop: &dyn Fn() -> bool,
+) -> bool {
+    probed_assertions(tx, pending, stop).is_some_and(|triples| upper_keeps(upper, &triples))
 }
 
 /// The delta's carry-over as far as the transaction tells it, which reads the engine and the
@@ -694,16 +712,23 @@ fn assertions_only(upper: &Upper, tx: &impl PendingView, pending: &Snapshot) -> 
 /// names a reserved name or SHACL property ([`reserved_named`]) or says something about the
 /// ontology's node ([`header`]), no changed statement's property changes its kind between
 /// the base and `pending` ([`may_retype`]), and none is a reified triple
-/// ([`changes_reified`]); `None` otherwise.
-fn probed_assertions(tx: &impl PendingView, pending: &Snapshot) -> Option<Vec<Triple>> {
+/// ([`changes_reified`]); `None` otherwise. Off the RL route a deletion may also remove the
+/// last reason the ontology is outside RL: one the profile judges outside RL on its own
+/// ([`carry::outside_rl`]) is read. Its probes ask `stop`, the commit's.
+fn probed_assertions(
+    tx: &impl PendingView,
+    pending: &Snapshot,
+    stop: &dyn Fn() -> bool,
+) -> Option<Vec<Triple>> {
     let triples: Vec<Triple> = tx.inserted().chain(tx.deleted()).map(quad_triple).collect();
-    let ids = carry::Ids::of(pending);
+    let probe = carry::Probe::of(pending, stop);
     let probed = triples.iter().all(|&t| {
         !vocabulary_predicate(tx, t[1])
             && !reserved_named(tx, t)
             && !header(tx, t[0])
-            && !may_retype(tx.base(), pending, &ids, TermId::from_raw(t[1]))
-    }) && !changes_reified(tx);
+            && !may_retype(tx.base(), pending, &probe, TermId::from_raw(t[1]))
+    }) && !tx.deleted().any(|q| carry::outside_rl(pending, q.object))
+        && !changes_reified(tx);
     probed.then_some(triples)
 }
 
@@ -803,9 +828,9 @@ impl Bounds {
             return false;
         };
         match kinds {
-            Some(Some(kinds)) => route_kept(&kinds, tx, &pending),
+            Some(Some(kinds)) => route_kept(&kinds, tx, &pending, &|| false),
             Some(None) => {
-                let Some(triples) = probed_assertions(tx, &pending) else {
+                let Some(triples) = probed_assertions(tx, &pending, &|| false) else {
                     return false;
                 };
                 let state = lock(&self.state);
@@ -1048,7 +1073,7 @@ pub(crate) fn prepare(
     // and so the route, as they were; any other is read again below.
     if let Some((Some(kinds), _)) = &current
         && !lists_left_out
-        && route_kept(kinds, tx, &pending)
+        && route_kept(kinds, tx, &pending, &stop)
     {
         return Preparation {
             base,
@@ -1066,7 +1091,7 @@ pub(crate) fn prepare(
         && reading.is_none_or(|id| !changed().any(|[s, p, o]| p == id.raw() && s != o));
     if let Some((None, upper)) = current {
         match upper.as_deref() {
-            Ok(upper) if stable_equality && assertions_only(upper, tx, &pending) => {
+            Ok(upper) if stable_equality && assertions_only(upper, tx, &pending, &stop) => {
                 let before = tx.base();
                 let inserted: Vec<Triple> = tx
                     .inserted()
@@ -1244,16 +1269,17 @@ fn named(tx: &impl PendingView, t: u64, reserved: Option<fn(&str) -> bool>) -> b
 
 /// Whether `property`'s kind for the reader may differ between `base` and `pending`, each the
 /// whole asserted state: the mapper's own function (`nrese_owl::mapping::use_kind`) over
-/// existence facts each read by an index seek ([`carry::property_kind`]). Both directions
+/// existence facts each read by a bounded index seek ([`carry::Probe::property_kind`]). Both directions
 /// follow from it: a first literal, a last one, a node value added and removed in one
-/// commit. An index that can't answer by range may. `rdf:type` and `owl:sameAs` type no
-/// property. `ids`: the commit's, looked up once in `pending`.
-fn may_retype(base: &Snapshot, pending: &Snapshot, ids: &carry::Ids, property: TermId) -> bool {
-    if [ids.rdf_type, ids.same_as].contains(&Some(property)) {
+/// commit. A probe that answers unknown may. `rdf:type` and `owl:sameAs` type no property.
+/// `probe`: the commit's, its ids looked up once in `pending`.
+fn may_retype(base: &Snapshot, pending: &Snapshot, probe: &carry::Probe, property: TermId) -> bool {
+    if [probe.rdf_type, probe.same_as].contains(&Some(property)) {
         return false;
     }
-    carry::property_kind(base, ids, property)
-        .zip(carry::property_kind(pending, ids, property))
+    probe
+        .property_kind(base, property)
+        .zip(probe.property_kind(pending, property))
         .is_none_or(|(before, after)| before != after)
 }
 

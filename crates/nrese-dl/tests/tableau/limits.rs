@@ -196,6 +196,11 @@ const NOT_BUDGETS: &[(&str, &str, &str)] = &[
         "nodes a commit's reification check walks per changed triple, past which it reads",
     ),
     (
+        "dl/bounds_carry.rs",
+        "PROBE_UNITS",
+        "work one carry-over probe does, past which the commit reads",
+    ),
+    (
         "dl/source.rs",
         "FRESH",
         "fresh individuals the entailment tests use",
