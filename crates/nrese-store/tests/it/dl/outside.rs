@@ -669,7 +669,7 @@ fn words(why: WhyUndecided) -> String {
 /// disagree on: each of their questions asked once more, alone, against its answer `entailed`
 /// in the first ask, one of `batch` questions, asked of `reference`, a process of its own. A fact
 /// for the row, never its class: a reference answering otherwise alone than in a batch is still
-/// judged by hand, and a second ask that fails is written as such.
+/// judged by hand, and a second ask that fails is written as such. `None`: no row is disputed.
 fn reasked(
     reference: &mut Reference,
     reasoner: &str,
@@ -678,14 +678,14 @@ fn reasked(
     rows: &Rows,
     entailed: &BTreeMap<String, bool>,
     batch: usize,
-) -> String {
+) -> Option<String> {
     let all = |qs: &[String]| qs.iter().all(|q| entailed[q]);
     let holds =
         |(_, p, n): &&(Vec<String>, Vec<String>, Vec<String>)| all(p) && (n.is_empty() || !all(n));
     let disputed = rows.iter().filter(|r| holds(r) != a.rows.contains(&r.0));
     let questions: BTreeSet<&String> = disputed.flat_map(|(_, p, n)| p.iter().chain(n)).collect();
     if questions.is_empty() {
-        return format!("; first asked with {batch} questions, none to reask");
+        return None;
     }
     let mut differs = Vec::new();
     for &q in &questions {
@@ -701,10 +701,10 @@ fn reasked(
         "first asked with {batch} questions, {} reasked alone",
         questions.len()
     );
-    match differs.is_empty() {
+    Some(match differs.is_empty() {
         true => format!("; {shape}: same"),
         false => format!("; {shape}: differs: {}", differs.join(", ")),
-    }
+    })
 }
 
 /// A verdict on a query or the write: its index, class, what each side gave, and the answer's
@@ -934,8 +934,9 @@ impl Case {
 
     /// The verdict, with what each side gave, on each query of `picked` (one past the
     /// inferred statements: the write) under `reasoner`, the store having answered `got`;
-    /// with `reask`, a failing answer's questions are asked once more of that process, never
-    /// of `reference` ([`reasked`]): its timeout or failure can't change a later verdict.
+    /// with `reask`, the questions of every row the reference and the store disagree on, in
+    /// any class, are asked once more of that process, never of `reference` ([`reasked`]):
+    /// its timeout or failure can't change a later verdict, and the class stays.
     fn verdicts(
         &self,
         skip: &BTreeSet<usize>,
@@ -1029,9 +1030,16 @@ impl Case {
                 let inferred = i + 1 == write;
                 let (class, mut detail, keys) =
                     Self::judge(a, inferred, &rows, &entailed, reasoner);
-                if let (Some(again), true) = (reask.as_deref_mut(), fails(&class)) {
+                if let Some(again) = reask.as_deref_mut() {
                     let batch = asked.len();
-                    detail += &reasked(again, reasoner, turtle, a, &rows, &entailed, batch);
+                    match reasked(again, reasoner, turtle, a, &rows, &entailed, batch) {
+                        Some(reasked) => detail += &reasked,
+                        None if fails(&class) => {
+                            detail +=
+                                &format!("; first asked with {batch} questions, none to reask");
+                        }
+                        None => {}
+                    }
                 }
                 (i, class, detail, keys)
             }
@@ -1387,6 +1395,24 @@ fn planted_answers_are_judged_by_kind_and_label() {
         "{v:?}"
     );
     assert!(detail.ends_with(", true alone"), "{v:?}");
+    // Every disputed row is asked once more, in any class: a sound-only answer that lacks an
+    // entailed row, and a row marked unsound that the reference doesn't entail.
+    let yes = r#"awk -W interactive -F'\t' '{ printf "c"; for (i = 3; i <= NF; i++)
+        if ($i != "") printf "1"; print ""; fflush() }'"#;
+    let mut yes_again = Reference::new(yes.to_owned(), Duration::from_secs(10));
+    let mut yes = Reference::new(yes.to_owned(), Duration::from_secs(10));
+    let served_as = |label: &str, rows: BTreeSet<Vec<String>>| {
+        let (label, paths) = (label.to_owned(), String::new());
+        Ok((vec![Ok(Answer { label, paths, rows })], String::new()))
+    };
+    let got = served_as("sound-only", BTreeSet::new());
+    let v = case.verdicts(&none, &[t], &got, &mut yes, "hermit", Some(&mut yes_again));
+    assert_eq!(v[0].1, "sound-only-missing", "{v:?}");
+    assert!(v[0].2.contains(" reasked alone: same"), "{v:?}");
+    let got = served_as("unsound", BTreeSet::from([vec![a(1)]]));
+    let v = case.verdicts(&none, &[t], &got, &mut nothing, "hermit", Some(&mut steady));
+    assert_eq!(v[0].1, "unsound-wrong", "{v:?}");
+    assert!(v[0].2.ends_with("1 reasked alone: same"), "{v:?}");
     let plain: BTreeSet<usize> = (1..case.groups.len()).collect();
     // Both of OWL 2 DL's reasons arrive as the one typed cause, in the store's own words.
     let mut declined = |why: WhyUndecided| {
