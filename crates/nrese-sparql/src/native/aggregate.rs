@@ -48,7 +48,7 @@ pub(super) struct Aggregator<'a> {
 /// interns them ([`Kept::results`]). A refusal is kept: the caller ends the aggregation at
 /// the group it happened in. All three through one [`Grant`] (a term costs one atomic, no
 /// call up the levels), each kind's share counted here: one grant per aggregation part, so
-/// the room it holds ahead is one grant's.
+/// the room it holds ahead is one grant's share of `workers` ([`Grant::with_workers`]).
 pub(super) struct Kept {
     grant: RefCell<Grant>,
     /// What each [`Held`] kind holds of the grant's charge.
@@ -72,9 +72,9 @@ fn kept_bytes(term: &Term) -> usize {
 }
 
 impl Kept {
-    pub(super) fn new(budget: &Arc<Budget>) -> Self {
+    pub(super) fn new(budget: &Arc<Budget>, workers: usize) -> Self {
         Self {
-            grant: RefCell::new(Grant::new(Arc::clone(budget))),
+            grant: RefCell::new(Grant::with_workers(Arc::clone(budget), workers)),
             held: [Cell::new(0), Cell::new(0), Cell::new(0)],
             prepaid: Cell::new(0),
             refused: Cell::new(None),
@@ -117,13 +117,13 @@ impl Kept {
         self.refused.get()
     }
 
-    /// The results' charge, handed to the caller (the bytes, which it releases once the
-    /// results are interned and dropped); what was remembered is released with `self`.
-    pub(super) fn results(self) -> usize {
+    /// The results' charge, handed to the caller as a reservation, which it drops once the
+    /// results are interned and dropped; what was remembered is released with `self`.
+    pub(super) fn results(self) -> Reservation {
         let others = self.held[Held::Memo as usize].get() + self.held[Held::Values as usize].get();
         let mut grant = self.grant.into_inner();
         grant.give_back(others);
-        grant.transfer()
+        grant.into_reservation()
     }
 }
 
@@ -870,12 +870,12 @@ impl Context<'_> {
         members: &[Vec<usize>],
         aggregate: &(Variable, AggregateExpression),
     ) -> NativeResult<Vec<u64>> {
-        let (values, charged) =
+        let (values, charge) =
             self.aggregate_groups(solutions, members, std::slice::from_ref(aggregate))?;
         let ids = self.interned(values.iter().map(|group| &group[0]), members.len());
         // Interned (or refused), the results are let go, then their charge.
         drop(values);
-        self.budget.release(charged);
+        drop(charge);
         ids
     }
 

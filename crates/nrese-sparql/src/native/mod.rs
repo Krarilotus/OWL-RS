@@ -110,8 +110,8 @@ use nrese_exec::join::{
     left_join, outer_join_with_undef,
 };
 use nrese_exec::{
-    Budget, BudgetExceeded, ChargedMap, ChargedVec, Grant, IdTable, Reservation, UNDEF,
-    computed_id, computed_index,
+    Budget, BudgetExceeded, ChargedMap, ChargedVec, Grant, IdTable, PartStop, Parts, Reservation,
+    UNDEF, computed_id, computed_index,
 };
 use nrese_rdf::{Term, Variable};
 use nrese_sparql_syntax::Query;
@@ -5798,17 +5798,17 @@ impl<'a> Context<'a> {
     /// each distinct id is decoded once, the distinct terms are sorted, and every row gets its
     /// term's rank: equal-ordering terms (1 and 1.0) share a rank.
     /// Every aggregate of every group (`members` lists each group's rows), in parallel
-    /// chunks of groups for large inputs. The terms the aggregation keeps are charged as
-    /// they are made ([`aggregate::Kept`]); with the results comes their charge (bytes the
-    /// caller releases once it let them go).
+    /// chunks of groups for large inputs ([`Parts`]: refused only where the chunks, run one
+    /// at a time, are). The terms the aggregation keeps are charged as they are made
+    /// ([`aggregate::Kept`]); with the results comes their charge, which the caller drops
+    /// once it let them go.
     fn aggregate_groups(
         &self,
         solutions: &Solutions,
         members: &[Vec<usize>],
         aggregates: &[(Variable, AggregateExpression)],
-    ) -> NativeResult<(Vec<Vec<Agg>>, usize)> {
+    ) -> NativeResult<(Vec<Vec<Agg>>, Reservation)> {
         let shared: &Arc<Budget> = &self.budget;
-        let budget: &Budget = shared;
         // The aggregates of `groups`, with their results' charge; the refusal that ended
         // them, if one did.
         let aggregate = |aggregator: &Aggregator<'_>,
@@ -5831,7 +5831,7 @@ impl<'a> Context<'a> {
         };
         if solutions.table.len() < 2 * PARALLEL_EXPRESSION_ROWS || members.len() < 2 {
             let term = |id: u64| self.term(id);
-            let kept = aggregate::Kept::new(&self.budget);
+            let kept = aggregate::Kept::new(&self.budget, rayon::current_num_threads());
             let aggregator = Aggregator {
                 evaluator: &self.evaluator,
                 term: &term,
@@ -5860,60 +5860,40 @@ impl<'a> Context<'a> {
         let computed = self.computed.borrow();
         let computed: &[Term] = &computed;
         let token = self.cancellation.as_ref();
+        let cancelled = || token.is_some_and(CancellationToken::is_cancelled);
         let (snapshot, evaluator): (&Snapshot, _) = (&self.snapshot, &self.evaluator);
         let decodes = &self.decodes;
-        // A part's aggregates and their charge; `Err(None)` once cancelled.
-        type Part = Result<(Vec<Vec<Agg>>, usize), Option<BudgetExceeded>>;
-        let parts: Vec<Part> = bounds
-            .par_windows(2)
-            .map(|window| {
-                if token.is_some_and(CancellationToken::is_cancelled) {
-                    return Err(None);
-                }
-                let decoder = Decoder::new(snapshot, computed, decodes, shared);
-                let term = |id: u64| decoder.term(id);
-                let kept = aggregate::Kept::new(shared);
-                let aggregator = Aggregator {
-                    evaluator,
-                    term: &term,
-                    memo: RefCell::default(),
-                    numbers: RefCell::default(),
-                    kept: Some(&kept),
-                };
-                let part = aggregate(&aggregator, &kept, &members[window[0]..window[1]]);
-                drop(aggregator);
-                let charged = kept.results();
-                match part {
-                    Ok(part) => Ok((part, charged)),
-                    Err(refused) => {
-                        budget.release(charged);
-                        Err(Some(refused))
-                    }
-                }
-            })
-            .collect();
-        let (mut out, mut charged) = (Vec::with_capacity(members.len()), 0usize);
-        let mut stop = None;
-        for part in parts {
-            match part {
-                Ok((part, bytes)) => {
-                    out.extend(part);
-                    charged = charged.saturating_add(bytes);
-                }
-                Err(why) => stop = Some(stop.flatten().or(why)),
-            }
+        // A part's aggregates, then their charge (dropped in that order).
+        let parts = Parts::new(bounds.len() - 1, &cancelled).run(|part| {
+            let (start, end) = (bounds[part.index()], bounds[part.index() + 1]);
+            let decoder = Decoder::sharing(snapshot, computed, decodes, shared, part.shares());
+            let term = |id: u64| decoder.term(id);
+            let kept = aggregate::Kept::new(shared, part.shares());
+            let aggregator = Aggregator {
+                evaluator,
+                term: &term,
+                memo: RefCell::default(),
+                numbers: RefCell::default(),
+                kept: Some(&kept),
+            };
+            let out = aggregate(&aggregator, &kept, &members[start..end]);
+            drop(aggregator);
+            // Refused, the part's charge goes with `kept`.
+            Ok((out?, kept.results()))
+        });
+        let parts = parts.map_err(|stop| match stop {
+            PartStop::Refused(refused) => QueryEvaluationError::MemoryLimit(refused),
+            PartStop::Cancelled => QueryEvaluationError::Cancelled,
+        })?;
+        let (mut out, mut charge) = (
+            Vec::with_capacity(members.len()),
+            Reservation::new(Arc::clone(shared)),
+        );
+        for (part, held) in parts {
+            out.extend(part);
+            charge.absorb(held);
         }
-        if let Some(why) = stop {
-            // Let go of what the other parts made, then of their charge.
-            drop(out);
-            budget.release(charged);
-            return Err(match why {
-                Some(refused) => QueryEvaluationError::MemoryLimit(refused),
-                None => QueryEvaluationError::Cancelled,
-            }
-            .into());
-        }
-        Ok((out, charged))
+        Ok((out, charge))
     }
 
     /// Ranks of `column`'s values in SPARQL's order. With `top = (k, descending)` only the
@@ -7254,14 +7234,31 @@ impl<'a> Decoder<'a> {
         decodes: &'a AtomicU64,
         budget: &Arc<Budget>,
     ) -> Self {
+        // As many fill theirs at once as the pool has threads.
+        Self::sharing(
+            snapshot,
+            computed,
+            decodes,
+            budget,
+            rayon::current_num_threads(),
+        )
+    }
+
+    /// As [`Self::new`], for one of `workers` filling theirs at once.
+    fn sharing(
+        snapshot: &'a Snapshot,
+        computed: &'a [Term],
+        decodes: &'a AtomicU64,
+        budget: &Arc<Budget>,
+        workers: usize,
+    ) -> Self {
         Self {
             snapshot,
             computed,
-            // As many fill theirs at once as the pool has threads.
             cache: RefCell::new(decode_cache::DecodeCache::new(
                 budget,
                 DECODER_CACHE_ENTRIES,
-                rayon::current_num_threads(),
+                workers,
             )),
             decodes,
         }

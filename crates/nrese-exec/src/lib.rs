@@ -25,6 +25,8 @@
 //! - [`held`]: plain values held with their charge, and their growth charged first
 //! - [`stop`]: stopping long work at bounded checkpoints ([`StopSource`], [`Ticker`])
 //! - [`narrow`]: narrow representations, refused typed at their exact limit
+//! - [`parts`]: the parts of a parallel operator that charge the query's budget, refused
+//!   only where they are refused run one at a time
 //! - [`slices`]: parallel work under a lock that pool jobs may wait for, on threads of no
 //!   pool that the caller joins
 //! - [`sort`]: sorting and deduplicating id keys by radix over their significant bits
@@ -52,6 +54,7 @@ pub mod lifecycle_explorer;
 pub mod measure;
 pub mod memory;
 pub mod narrow;
+pub mod parts;
 pub mod region;
 pub mod search;
 pub mod slices;
@@ -74,6 +77,7 @@ pub use held::{Held, Meter, Unmetered};
 static MEASURED: measure::Measured<std::alloc::System> = measure::Measured(std::alloc::System);
 pub use join::RowLimit;
 pub use narrow::RepresentationLimit;
+pub use parts::{PartRun, PartStop, Parts};
 pub use region::{BoundTooLarge, Pages, Region, Settled};
 pub use stop::{POLL_UNITS, Stop, StopCheck, StopSource, Ticker};
 pub use table::IdTable;

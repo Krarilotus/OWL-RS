@@ -1,0 +1,247 @@
+//! Spec (the module, and `docs/limits.md`, "Memory and stopping"): a parallel operator's parts
+//! are refused only where they are refused run one at a time in index order; letting go undoes
+//! their rows; nothing stays charged after either outcome; cancellation wins; a refusal by a
+//! level shared between queries is final.
+//!
+//! The parts here have fixed charge traces: part `j` charges its peak `H_j` at once, gives
+//! back all but `R_j` and keeps `R_j` with its output until the operator's caller drops it.
+//! Run one at a time in index order, part `j` then finds `R_0 + … + R_(j-1)` held: it answers
+//! where that and `H_j` fit the limit. A forced order runs the parallel phase's parts one after
+//! another in that order, which makes every order of two and three parts a schedule to test.
+
+use super::order::force;
+use super::*;
+use crate::{Budget, Reservation, SharedBudget};
+use std::sync::Mutex;
+
+/// A part's charge trace: its peak above what it finds, and what it keeps.
+#[derive(Clone, Copy, Debug)]
+struct Trace {
+    peak: usize,
+    kept: usize,
+    rows: usize,
+}
+
+const fn trace(peak: usize, kept: usize, rows: usize) -> Trace {
+    Trace { peak, kept, rows }
+}
+
+/// Whether `traces` answer under `limit`, run one after another in `order`: a part that is
+/// refused holds nothing after, and the parts after it find what the others kept.
+fn answers_in(traces: &[Trace], order: &[usize], limit: usize) -> bool {
+    let mut held = 0;
+    let mut answered = true;
+    for &j in order {
+        if held + traces[j].peak <= limit {
+            held += traces[j].kept;
+        } else {
+            answered = false;
+        }
+    }
+    answered
+}
+
+/// What one run of the parts gave: per part, how often it ran and what its row counts
+/// returned in its last run; the answer's kept bytes per part in order, or the stop.
+struct Outcome {
+    runs: Vec<usize>,
+    seen_rows: Vec<usize>,
+    answer: Result<Vec<usize>, PartStop>,
+    rows_after: usize,
+    used_after: usize,
+}
+
+/// `traces` through [`Parts::run`] on `budget`, the parallel phase in `order`; part `stop`
+/// (if any) ends with that stop instead of its trace.
+fn run(
+    budget: &Budget,
+    traces: &[Trace],
+    order: &[usize],
+    stop: Option<(usize, PartStop)>,
+    cancelled: &(dyn Fn() -> bool + Sync),
+) -> Outcome {
+    let runs: Vec<AtomicUsize> = traces.iter().map(|_| AtomicUsize::new(0)).collect();
+    let seen = Mutex::new(vec![0; traces.len()]);
+    let parts = Parts::new(traces.len(), cancelled);
+    force(Some(order.to_vec()));
+    let answer = parts.run(|part| {
+        let j = part.index();
+        runs[j].fetch_add(1, Ordering::Relaxed);
+        let rows = part.count_rows(traces[j].rows);
+        seen.lock().unwrap()[j] = rows;
+        if let Some((at, stop)) = stop
+            && at == j
+        {
+            return Err(stop);
+        }
+        let mut held = Reservation::new(budget);
+        held.charge(traces[j].peak)?;
+        held.release(traces[j].peak - traces[j].kept);
+        Ok(held)
+    });
+    force(None);
+    let rows_after = parts.rows();
+    let answer = answer.map(|kept| kept.iter().map(Reservation::bytes).collect());
+    Outcome {
+        runs: runs.iter().map(|n| n.load(Ordering::Relaxed)).collect(),
+        seen_rows: seen.into_inner().unwrap(),
+        answer,
+        rows_after,
+        used_after: budget.used(),
+    }
+}
+
+/// Every order of `n` parts, for `n` of 2 and 3.
+fn orders(n: usize) -> Vec<Vec<usize>> {
+    match n {
+        2 => vec![vec![0, 1], vec![1, 0]],
+        3 => vec![
+            vec![0, 1, 2],
+            vec![0, 2, 1],
+            vec![1, 0, 2],
+            vec![1, 2, 0],
+            vec![2, 0, 1],
+            vec![2, 1, 0],
+        ],
+        _ => unreachable!(),
+    }
+}
+
+/// Traces that refuse in some orders and not in others: a part that peaks high and keeps
+/// little, one that keeps much, one between.
+const TRACES: [Trace; 3] = [trace(60, 5, 3), trace(30, 25, 5), trace(40, 15, 7)];
+
+/// Every list of two and three of [`TRACES`] (repeats included), every order of it, every
+/// limit from 0 to 150 bytes.
+fn cases() -> Vec<(Vec<Trace>, Vec<usize>, usize)> {
+    let mut cases = Vec::new();
+    for n in [2, 3] {
+        for pick in 0..TRACES.len().pow(n as u32) {
+            let traces: Vec<Trace> = (0..n)
+                .map(|k| TRACES[pick / TRACES.len().pow(k as u32) % TRACES.len()])
+                .collect();
+            for order in orders(n) {
+                for limit in 0..=150 {
+                    cases.push((traces.clone(), order.clone(), limit));
+                }
+            }
+        }
+    }
+    cases
+}
+
+const NEVER: &(dyn Fn() -> bool + Sync) = &|| false;
+
+/// Spec: refused only where the run one at a time in index order is refused, whatever the
+/// order of the parallel phase; and answered there with every part's output, in index order.
+#[test]
+fn parts_are_refused_only_where_their_run_in_index_order_is() {
+    let mut wrong = Vec::new();
+    for (traces, order, limit) in cases() {
+        let budget = Budget::new(limit);
+        let in_order: Vec<usize> = (0..traces.len()).collect();
+        let serial = answers_in(&traces, &in_order, limit);
+        let outcome = run(&budget, &traces, &order, None, NEVER);
+        let kept: Vec<usize> = traces.iter().map(|t| t.kept).collect();
+        match outcome.answer {
+            Err(PartStop::Refused(_)) if !serial => {}
+            Ok(answer) if answer == kept => {}
+            other => wrong.push(format!(
+                "{traces:?} in order {order:?} at {limit}: {other:?}, one at a time {}",
+                if serial { "answers" } else { "is refused" }
+            )),
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// Spec: whichever way the parts end, nothing stays charged once their outputs are dropped,
+/// and the rows counted are those of the run kept: every part's once where they answer, none
+/// where they are refused. A part run again one at a time counts from the rows of the parts
+/// before it in index order, nothing of the phase let go.
+#[test]
+fn letting_go_undoes_rows_and_nothing_stays_charged() {
+    let mut wrong = Vec::new();
+    for (traces, order, limit) in cases() {
+        let budget = Budget::new(limit);
+        let outcome = run(&budget, &traces, &order, None, NEVER);
+        let all: usize = traces.iter().map(|t| t.rows).sum();
+        let rows = match outcome.answer {
+            Ok(_) => all,
+            Err(_) => 0,
+        };
+        let again = outcome.runs.iter().all(|&n| n == 2);
+        let before: Vec<usize> = traces
+            .iter()
+            .scan(0, |sum, t| {
+                *sum += t.rows;
+                Some(*sum)
+            })
+            .collect();
+        if outcome.used_after != 0 || outcome.rows_after != rows {
+            wrong.push(format!(
+                "{traces:?} in order {order:?} at {limit}: {} bytes and {} rows after, {rows} \
+                 rows wanted",
+                outcome.used_after, outcome.rows_after
+            ));
+        }
+        if again && outcome.answer.is_ok() && outcome.seen_rows != before {
+            wrong.push(format!(
+                "{traces:?} in order {order:?} at {limit}: run again, the parts counted {:?}, \
+                 not {before:?}",
+                outcome.seen_rows
+            ));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// Spec: a part cancelled in the parallel phase ends the operator cancelled, before any run
+/// one at a time, even beside a refusal; a cancellation that comes while the parts run stops
+/// the run one at a time. Nothing stays charged, no rows stay counted.
+#[test]
+fn cancellation_wins() {
+    // Part 0 is refused at 50 bytes in every order; part 1 is cancelled.
+    let traces = [trace(60, 5, 3), trace(30, 25, 5)];
+    for order in orders(2) {
+        let budget = Budget::new(50);
+        let outcome = run(
+            &budget,
+            &traces,
+            &order,
+            Some((1, PartStop::Cancelled)),
+            NEVER,
+        );
+        assert_eq!(outcome.answer, Err(PartStop::Cancelled), "order {order:?}");
+        assert_eq!(outcome.runs, [1, 1], "no part runs again, order {order:?}");
+        assert_eq!((outcome.used_after, outcome.rows_after), (0, 0));
+    }
+    // Refused in the parallel phase (order 1, 0 at 60 bytes: part 0 finds 25 held), cancelled
+    // before the parts run again.
+    let budget = Budget::new(60);
+    let calls = AtomicUsize::new(0);
+    // Cancelled from its third look on: after the parallel phase's two parts.
+    let late = || calls.fetch_add(1, Ordering::Relaxed) >= 2;
+    let outcome = run(&budget, &traces, &[1, 0], None, &late);
+    assert_eq!(outcome.answer, Err(PartStop::Cancelled));
+    assert_eq!(outcome.runs, [1, 1], "no part runs again once cancelled");
+    assert_eq!((outcome.used_after, outcome.rows_after), (0, 0));
+}
+
+/// Spec: a refusal by the server's budget, shared between queries, ends the operator with
+/// that refusal: no part runs again.
+#[test]
+fn a_refusal_by_a_shared_level_is_final() {
+    let traces = [trace(60, 5, 3), trace(30, 25, 5)];
+    // At 60 bytes, one at a time answers (60, then 5 + 30); in order 1, 0 part 0 finds 25.
+    assert!(answers_in(&traces, &[0, 1], 60) && !answers_in(&traces, &[1, 0], 60));
+    let server = SharedBudget::new(60);
+    let budget = Budget::unlimited().within(Some(server));
+    let outcome = run(&budget, &traces, &[1, 0], None, NEVER);
+    match outcome.answer {
+        Err(PartStop::Refused(refused)) => assert!(refused.shared, "{refused:?}"),
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(outcome.runs, [1, 1], "no part runs again");
+    assert_eq!((outcome.used_after, outcome.rows_after), (0, 0));
+}
