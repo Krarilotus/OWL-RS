@@ -955,6 +955,8 @@ pub struct ReadingContext {
     reified_mains: FastMap<[Term; 3], bool>,
 }
 
+mod context_bytes;
+
 /// How a term was used in the asserted source.
 pub struct TermReading<'a> {
     context: &'a ReadingContext,

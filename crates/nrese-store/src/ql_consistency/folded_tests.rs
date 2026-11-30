@@ -3,6 +3,36 @@ use super::*;
 use nrese_rdf_io::{RdfFormat, RdfParser};
 
 #[test]
+fn a_blank_restriction_fixture_needs_more_than_the_folded_read_estimate() {
+    use std::fmt::Write as _;
+
+    let mut body = String::from(":p a owl:ObjectProperty .\n");
+    for i in 0..1024 {
+        writeln!(
+            body,
+            ":A{i} rdfs:subClassOf [ a owl:Restriction ; owl:onProperty :p ; owl:someValuesFrom :B{i} ] ."
+        )
+        .unwrap();
+    }
+    let at = super::tests::dataset([body]);
+    let asserted = at.len_in(nrese_engine::ReadModel::Asserted);
+    let (read, context) =
+        source::fold_snapshot_with_context(&at, &Treatments::default(), &|| false).unwrap();
+    let mut poll = nrese_owl::Poll::unstopped();
+    let ontology = nrese_owl::bytes::folded_body_bytes_within(&read.ontology, &mut poll).unwrap();
+    let context = context.allocated_bytes();
+    let summary = nrese_owl::bytes::folded_assertion_bytes(&read.ontology.assertions);
+    let estimate = 42 * asserted as usize;
+    eprintln!(
+        "blank restrictions: asserted {asserted}, old estimate {estimate} B, ontology {ontology} B, context {context} B, assertion summary {summary} B"
+    );
+    assert!(
+        ontology + context > estimate,
+        "the completed reading exceeds the pre-read estimate"
+    );
+}
+
+#[test]
 fn a_high_degree_binding_can_exhaust_the_budget_after_the_mapper_fits() {
     use std::fmt::Write as _;
 

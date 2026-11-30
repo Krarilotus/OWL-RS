@@ -1,6 +1,7 @@
 //! Fresh assessment from the folded ontology and the asserted indexes.
 
 use nrese_engine::{QuadPattern, ReadModel, quad::Permutation};
+use nrese_owl::bytes::{folded_assertion_bytes, folded_body_bytes_within};
 use nrese_owl::mapping::ReadingContext;
 use nrese_owl::{Axiom, EntityKind, Folded, Ontology, OntologyData, Statement, Vocabulary};
 use nrese_rdf::NamedNodeRef;
@@ -19,7 +20,8 @@ mod faults;
 
 // The folded reader peaked at 3,703,235 bytes for 100,836 LUBM 1 quads
 // (36.73 bytes per quad) and 29,842,617 bytes for 1,272,868 LUBM 10 quads
-// (23.45 bytes per quad). Allow room above the larger measured ratio.
+// (23.45 bytes per quad). Reserve above that observed peak before entering
+// the budget-unaware reader. Replace this estimate before admitting its result.
 const FOLDED_BYTES_PER_QUAD: usize = 42;
 
 #[derive(Clone, Copy)]
@@ -70,6 +72,19 @@ pub(super) fn decide_with_witness(
                 _ => StoreError::MaterialisationCancelled,
             },
         )?;
+    let (context_bytes, summary_bytes) = if binding.budget.is_bounded() {
+        let context_bytes = context.allocated_bytes();
+        let summary_bytes = folded_assertion_bytes(&read.ontology.assertions);
+        // Size the resident metadata before admission can allocate from it.
+        let mut poll =
+            nrese_owl::Poll::new(stop).map_err(|_| StoreError::MaterialisationCancelled)?;
+        let body_bytes = folded_body_bytes_within(&read.ontology, &mut poll)
+            .map_err(|_| StoreError::MaterialisationCancelled)?;
+        folded_charge.resize(context_bytes + body_bytes + summary_bytes)?;
+        (context_bytes, summary_bytes)
+    } else {
+        (0, 0)
+    };
     let decode = |id| snapshot.decode(id);
     let mut retained = Reservation::new(binding.budget);
     let mut guard = Guard::from_ontology(&read.ontology, BTreeSet::new(), &decode);
@@ -87,6 +102,7 @@ pub(super) fn decide_with_witness(
     #[cfg(debug_assertions)]
     let folded_statements = read.ontology.assertions.statements;
     let ontology = into_ontology(read.ontology);
+    folded_charge.release(summary_bytes);
     #[cfg(test)]
     let ontology = faults::ontology(ontology);
     let mut admission = admission::prepare(&ontology, &|term| label(snapshot, term), stop)?;
@@ -132,6 +148,7 @@ pub(super) fn decide_with_witness(
         ..
     } = inputs;
     drop(context);
+    folded_charge.release(context_bytes);
     admission.reading.data_checks = Some(admission.checks);
     let (state, keys, certificate) = maintenance::State::compile(
         snapshot,
