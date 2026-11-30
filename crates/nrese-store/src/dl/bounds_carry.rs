@@ -8,10 +8,41 @@ use nrese_owl::mapping::{
 };
 use nrese_rdf::{NamedNodeRef, Term};
 
-use super::RDF_TYPE;
+use super::{OWL_SAME_AS, RDF_TYPE};
 
-pub(super) fn lookup(snapshot: &Snapshot, iri: &str) -> Option<TermId> {
+fn lookup(snapshot: &Snapshot, iri: &str) -> Option<TermId> {
     snapshot.lookup(NamedNodeRef::new_unchecked(iri).into())
+}
+
+/// The ids the seeks name, looked up once per commit in its pending state, whose vocabulary
+/// holds the base's: an id the base lacks finds nothing there.
+pub(super) struct Ids {
+    pub(super) rdf_type: Option<TermId>,
+    pub(super) same_as: Option<TermId>,
+    /// The mapper's declaring classes ([`nrese_owl::DECLARATION_KINDS`]), each with its kind.
+    declaring: Vec<(TermId, EntityKind)>,
+    object_only: Vec<TermId>,
+    built_in: Vec<(TermId, EntityKind)>,
+}
+
+impl Ids {
+    pub(super) fn of(pending: &Snapshot) -> Self {
+        let ids = |iris: &[(&str, EntityKind)]| {
+            let found = iris
+                .iter()
+                .map(|&(iri, kind)| Some((lookup(pending, iri)?, kind)));
+            found.flatten().collect()
+        };
+        Self {
+            rdf_type: lookup(pending, RDF_TYPE),
+            same_as: lookup(pending, OWL_SAME_AS),
+            declaring: ids(&nrese_owl::DECLARATION_KINDS),
+            object_only: (OBJECT_PROPERTY_CHARACTERISTIC_CLASSES.iter())
+                .filter_map(|iri| lookup(pending, iri))
+                .collect(),
+            built_in: ids(&BUILTIN_LOGICAL_PROPERTIES),
+        }
+    }
 }
 
 /// One asserted witness in the graph union, including for a fully bound SPO.
@@ -32,18 +63,19 @@ pub(super) fn first(
         .next()
 }
 
-pub(super) fn has_type(snapshot: &Snapshot, subject: TermId, class: &str) -> bool {
-    lookup(snapshot, RDF_TYPE)
-        .zip(lookup(snapshot, class))
-        .is_some_and(|(rdf_type, class)| {
-            first(snapshot, Some(subject), rdf_type, Some(class)).is_some()
-        })
+fn has_type(snapshot: &Snapshot, ids: &Ids, subject: TermId, class: TermId) -> bool {
+    ids.rdf_type
+        .is_some_and(|rdf_type| first(snapshot, Some(subject), rdf_type, Some(class)).is_some())
 }
 
-pub(super) fn is_declared(snapshot: &Snapshot, subject: TermId, kind: EntityKind) -> bool {
-    nrese_owl::DECLARATION_KINDS
-        .iter()
-        .any(|&(class, declared)| declared == kind && has_type(snapshot, subject, class))
+pub(super) fn is_declared(
+    snapshot: &Snapshot,
+    ids: &Ids,
+    subject: TermId,
+    kind: EntityKind,
+) -> bool {
+    (ids.declaring.iter())
+        .any(|&(class, declared)| declared == kind && has_type(snapshot, ids, subject, class))
 }
 
 /// The first asserted statement of `predicate`, in any graph, whose object's tag is in
@@ -73,21 +105,13 @@ pub(super) fn first_value(
 /// `property` in any graph with an object of the literal side or the node side, as the
 /// mapper's term adapter splits them (one range of term tags each). `None` where the index
 /// can't answer by range. A predicate is always an IRI.
-pub(super) fn property_kind(snapshot: &Snapshot, property: TermId) -> Option<bool> {
-    let built_in = |kind| {
-        BUILTIN_LOGICAL_PROPERTIES
-            .iter()
-            .any(|&(iri, declaration)| {
-                declaration == kind && lookup(snapshot, iri) == Some(property)
-            })
-    };
-    let declared_data = is_declared(snapshot, property, EntityKind::DataProperty)
+pub(super) fn property_kind(snapshot: &Snapshot, ids: &Ids, property: TermId) -> Option<bool> {
+    let built_in = |kind| ids.built_in.contains(&(property, kind));
+    let declared_data = is_declared(snapshot, ids, property, EntityKind::DataProperty)
         || built_in(EntityKind::DataProperty);
-    let declared_object = is_declared(snapshot, property, EntityKind::ObjectProperty)
+    let declared_object = is_declared(snapshot, ids, property, EntityKind::ObjectProperty)
         || built_in(EntityKind::ObjectProperty)
-        || OBJECT_PROPERTY_CHARACTERISTIC_CLASSES
-            .iter()
-            .any(|class| has_type(snapshot, property, class));
+        || (ids.object_only.iter()).any(|&class| has_type(snapshot, ids, property, class));
     // The use bits are immaterial for a declaration. Large declared rows need no range read.
     let (literal_use, node_use) = if declared_data || declared_object {
         (false, false)

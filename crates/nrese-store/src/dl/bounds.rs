@@ -386,7 +386,7 @@ impl Kinds {
     fn keep(
         &self,
         tx: &impl PendingView,
-        pending: &Snapshot,
+        (pending, ids): (&Snapshot, &carry::Ids),
         triple @ [s, p, o]: Triple,
         deleted: bool,
     ) -> bool {
@@ -414,7 +414,7 @@ impl Kinds {
         if Some(p) == self.rdf_type {
             k.classes.contains(&o)
                 && (!deleted
-                    || carry::is_declared(pending, object, EntityKind::Class)
+                    || carry::is_declared(pending, ids, object, EntityKind::Class)
                     || self.assertion_witness(
                         tx,
                         carry::first(pending, None, predicate, Some(object)),
@@ -425,9 +425,9 @@ impl Kinds {
             !k.names.contains(&o)
                 && k.objects.contains(&p)
                 && !k.data.contains(&p)
-                && !may_retype(tx.base(), pending, predicate)
+                && !may_retype(tx.base(), pending, ids, predicate)
                 && (!deleted
-                    || carry::is_declared(pending, predicate, EntityKind::ObjectProperty)
+                    || carry::is_declared(pending, ids, predicate, EntityKind::ObjectProperty)
                     || self.assertion_witness(
                         tx,
                         carry::first_value(pending, predicate, TermKind::Iri, TermKind::Iri)
@@ -437,7 +437,7 @@ impl Kinds {
             k.data.contains(&p)
                 && !k.objects.contains(&p)
                 && carry::rl_literal(pending, object)
-                && !may_retype(tx.base(), pending, predicate)
+                && !may_retype(tx.base(), pending, ids, predicate)
                 && (!deleted
                     || k.declared_data.contains(&p)
                     || self.assertion_witness(
@@ -672,11 +672,12 @@ impl Bounds {
 /// ([`Kinds::keep`]), and none is a reified triple ([`changes_reified`]). The caller also
 /// checks that the closure leaves out no list axiom.
 fn route_kept(kinds: &Kinds, tx: &impl PendingView, pending: &Snapshot) -> bool {
+    let views = (pending, &carry::Ids::of(pending));
     tx.inserted()
-        .all(|q| kinds.keep(tx, pending, quad_triple(q), false))
+        .all(|q| kinds.keep(tx, views, quad_triple(q), false))
         && tx
             .deleted()
-            .all(|q| kinds.keep(tx, pending, quad_triple(q), true))
+            .all(|q| kinds.keep(tx, views, quad_triple(q), true))
         && !changes_reified(tx)
 }
 
@@ -696,11 +697,12 @@ fn assertions_only(upper: &Upper, tx: &impl PendingView, pending: &Snapshot) -> 
 /// ([`changes_reified`]); `None` otherwise.
 fn probed_assertions(tx: &impl PendingView, pending: &Snapshot) -> Option<Vec<Triple>> {
     let triples: Vec<Triple> = tx.inserted().chain(tx.deleted()).map(quad_triple).collect();
+    let ids = carry::Ids::of(pending);
     let probed = triples.iter().all(|&t| {
         !vocabulary_predicate(tx, t[1])
             && !reserved_named(tx, t)
             && !header(tx, t[0])
-            && !may_retype(tx.base(), pending, TermId::from_raw(t[1]))
+            && !may_retype(tx.base(), pending, &ids, TermId::from_raw(t[1]))
     }) && !changes_reified(tx);
     probed.then_some(triples)
 }
@@ -1245,16 +1247,13 @@ fn named(tx: &impl PendingView, t: u64, reserved: Option<fn(&str) -> bool>) -> b
 /// existence facts each read by an index seek ([`carry::property_kind`]). Both directions
 /// follow from it: a first literal, a last one, a node value added and removed in one
 /// commit. An index that can't answer by range may. `rdf:type` and `owl:sameAs` type no
-/// property.
-fn may_retype(base: &Snapshot, pending: &Snapshot, property: TermId) -> bool {
-    if [RDF_TYPE, OWL_SAME_AS]
-        .iter()
-        .any(|iri| carry::lookup(pending, iri) == Some(property))
-    {
+/// property. `ids`: the commit's, looked up once in `pending`.
+fn may_retype(base: &Snapshot, pending: &Snapshot, ids: &carry::Ids, property: TermId) -> bool {
+    if [ids.rdf_type, ids.same_as].contains(&Some(property)) {
         return false;
     }
-    carry::property_kind(base, property)
-        .zip(carry::property_kind(pending, property))
+    carry::property_kind(base, ids, property)
+        .zip(carry::property_kind(pending, ids, property))
         .is_none_or(|(before, after)| before != after)
 }
 

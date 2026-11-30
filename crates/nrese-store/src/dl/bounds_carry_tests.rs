@@ -245,7 +245,7 @@ fn indexed_property_kind_matches_the_pending_mapper() {
             _ => false,
         }));
         assert_eq!(
-            super::carry::property_kind(&pending, property),
+            super::carry::property_kind(&pending, &super::carry::Ids::of(&pending), property),
             Some(expected)
         );
     };
