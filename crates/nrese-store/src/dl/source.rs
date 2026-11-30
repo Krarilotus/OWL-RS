@@ -401,6 +401,7 @@ fn push_statement(rows: &mut Vec<Statement>, statement: Statement) -> Result<(),
 }
 
 /// QL's full premise and its charged statements, until admission uses the folded reader.
+#[cfg(test)]
 pub(crate) fn read_ql_premise<'a>(
     snapshot: &Snapshot,
     budget: &'a nrese_exec::Budget,

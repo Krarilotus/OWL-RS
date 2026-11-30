@@ -3,12 +3,14 @@
 mod admission;
 mod atom_counts;
 mod datatype;
+mod folded;
 mod kept;
 mod kernel;
 mod maintenance;
 mod singleton;
 mod sources;
 mod stop;
+#[cfg(test)]
 mod stored;
 mod witness;
 
@@ -29,7 +31,6 @@ use crate::{StoreError, StoreResult};
 use kept::{BuildCharge, Heap};
 use kernel::{ClashKey, KeySupports};
 pub(crate) use stop::AssessmentStop;
-use stored::decide_with_witness;
 use witness::{Evidence, OwlValues, ValueRead};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -558,7 +559,14 @@ pub(crate) fn decide(
     binding: Binding<'_>,
     stop: &dyn Fn() -> bool,
 ) -> StoreResult<QlAssessment> {
-    decide_with_evidence(snapshot, binding, stop, &OwlValues)
+    decide_kept(
+        snapshot,
+        binding,
+        stop,
+        None,
+        Arc::new(Budget::unlimited()),
+        crate::config::DEFAULT_QL_HUB_DEGREE,
+    )
 }
 
 #[cfg(test)]
@@ -613,14 +621,8 @@ pub(crate) fn decide_kept(
         Some(invalid) => invalid,
         None => query::ill_typed(snapshot, stop).ok_or(StoreError::MaterialisationCancelled)?,
     };
-    QlAssessment::with_kept_fallback(decide_with_witness(
-        snapshot,
-        binding,
-        stop,
-        Arc::new(OwlValues),
-        invalid,
-        charge,
-        hub_degree,
+    QlAssessment::with_kept_fallback(folded::decide_with_witness(
+        snapshot, binding, stop, invalid, charge, hub_degree,
     ))
 }
 
@@ -635,7 +637,7 @@ fn decide_with_evidence(
     let invalid = query::ill_typed(snapshot, stop).ok_or(StoreError::MaterialisationCancelled)?;
     let charge = BuildCharge::start(snapshot, Arc::new(Budget::unlimited()))?
         .expect("unlimited kept budget");
-    decide_with_witness(
+    stored::decide_with_witness(
         snapshot,
         binding,
         stop,

@@ -103,6 +103,7 @@ struct Reader<'a> {
     selected_data: Vec<SelectedData>,
 }
 
+#[cfg(test)]
 pub(super) struct Selected<'a> {
     pub(super) ontology: &'a Ontology,
     pub(super) data: Vec<SelectedData>,
@@ -111,6 +112,28 @@ pub(super) struct Selected<'a> {
 pub(super) struct SelectedData {
     pub(super) axiom: usize,
     pub(super) value: Option<nrese_xsd::owl::Value>,
+}
+
+pub(super) struct Prepared {
+    pub reading: Reading,
+    pub selected_data: Vec<SelectedData>,
+    pub data: BTreeMap<String, Vec<DataAssertion>>,
+    pub checks: DataChecks,
+    undeclared: BTreeSet<Term>,
+    disputed: BTreeSet<Term>,
+}
+
+impl Prepared {
+    pub(super) fn premise(&self, support: BTreeSet<Statement>) -> Premise {
+        let terms = || support.iter().flat_map(|statement| statement.triple);
+        Premise {
+            local: !terms().any(|term| self.undeclared.contains(&term)),
+            sound: !terms().any(|term| self.disputed.contains(&term)),
+            support,
+            clauses: Vec::new(),
+            evidence: BTreeSet::new(),
+        }
+    }
 }
 
 pub(super) enum SelectedDelta {
@@ -137,12 +160,33 @@ pub(super) fn selected_delta(
     }
 }
 
+#[cfg(test)]
 pub(super) fn read<'a>(
     ontology: &'a Ontology,
     name: &dyn Fn(Term) -> String,
     stop: &dyn Fn() -> bool,
     evidence: &dyn super::witness::Evidence,
 ) -> crate::StoreResult<(Reading, Selected<'a>)> {
+    let mut reader = read_axioms(ontology, name, stop)?;
+    let data_checks = DataChecks::new(&reader.reading.premises, stop)?;
+    data_checks.read(&mut reader.reading, reader.data, name, stop, evidence)?;
+    reader.reading.data_checks = Some(data_checks);
+    reader.reading.unstable.extend(reader.readings);
+    reader.reading.unstable.extend(reader.disputed);
+    Ok((
+        reader.reading,
+        Selected {
+            ontology,
+            data: reader.selected_data,
+        },
+    ))
+}
+
+fn read_axioms<'a>(
+    ontology: &'a Ontology,
+    name: &'a dyn Fn(Term) -> String,
+    stop: &'a dyn Fn() -> bool,
+) -> crate::StoreResult<Reader<'a>> {
     let mut reader = Reader {
         ontology,
         name,
@@ -181,18 +225,40 @@ pub(super) fn read<'a>(
             reader.axiom(index, axiom)?;
         }
     }
-    let data_checks = DataChecks::new(&reader.reading.premises, stop)?;
-    data_checks.read(&mut reader.reading, reader.data, name, stop, evidence)?;
-    reader.reading.data_checks = Some(data_checks);
-    reader.reading.unstable.extend(reader.readings);
-    reader.reading.unstable.extend(reader.disputed);
-    Ok((
-        reader.reading,
-        Selected {
-            ontology,
-            data: reader.selected_data,
-        },
-    ))
+    Ok(reader)
+}
+
+pub(super) fn prepare(
+    ontology: &Ontology,
+    name: &dyn Fn(Term) -> String,
+    stop: &dyn Fn() -> bool,
+) -> crate::StoreResult<Prepared> {
+    let Reader {
+        mut reading,
+        data,
+        selected_data,
+        readings: undeclared,
+        disputed,
+        ..
+    } = read_axioms(ontology, name, stop)?;
+    let checks = DataChecks::new(&reading.premises, stop)?;
+    reading.unstable.extend(&undeclared);
+    reading.unstable.extend(&disputed);
+    let mut by_source = BTreeMap::<_, Vec<_>>::new();
+    for fact in data {
+        by_source
+            .entry(fact.source().to_owned())
+            .or_default()
+            .push(fact);
+    }
+    Ok(Prepared {
+        reading,
+        selected_data,
+        data: by_source,
+        checks,
+        undeclared,
+        disputed,
+    })
 }
 
 impl Reader<'_> {

@@ -73,6 +73,10 @@ pub(super) struct DataAssertion {
 }
 
 impl DataAssertion {
+    pub(super) fn source(&self) -> &str {
+        &self.source
+    }
+
     pub(super) fn read(
         property: String,
         source: String,
@@ -263,6 +267,7 @@ impl DataChecks {
         })
     }
 
+    #[cfg(test)]
     pub(super) fn read(
         &self,
         reading: &mut Reading,

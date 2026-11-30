@@ -6,6 +6,7 @@ use std::sync::Arc;
 
 use nrese_engine::{EncodedQuad, Snapshot, TermId, TermKind, Transaction};
 use nrese_exec::{Budget, Reservation};
+use nrese_owl::mapping::ReadView;
 use nrese_owl::{Axiom, EntityKind, Ontology, Statement, Term};
 use nrese_rdf::{
     NamedOrBlankNode, Term as RdfTerm, Triple,
@@ -51,12 +52,41 @@ pub(super) struct Guard {
 }
 
 impl Guard {
+    #[cfg(test)]
     pub(super) fn new(
         ontology: &Ontology,
         statements: &[Statement],
         unstable: BTreeSet<Term>,
         decode: &Decode<'_>,
         lookup: impl Fn(nrese_rdf::NamedNodeRef<'static>) -> Option<TermId>,
+    ) -> Self {
+        let mut guard = Self::from_ontology(ontology, unstable, decode);
+        let triples: std::collections::HashSet<_> = ontology
+            .sources
+            .iter()
+            .flatten()
+            .flat_map(|source| source.triples.iter().copied())
+            .collect();
+        let ontology_type =
+            nrese_rdf::NamedNodeRef::new_unchecked(nrese_owl::Vocabulary::iri("owl_ontology"));
+        let header = lookup(rdf::TYPE)
+            .zip(lookup(ontology_type))
+            .map(|(predicate, class)| [predicate.raw(), class.raw()]);
+        for statement in statements {
+            let [subject, predicate, object] = statement.triple;
+            if header == Some([predicate, object]) {
+                guard.headers.insert(subject);
+            } else if !triples.contains(&statement.triple) {
+                guard.note_unmapped(ontology, statement.triple);
+            }
+        }
+        guard
+    }
+
+    pub(super) fn from_ontology(
+        ontology: &ReadView,
+        unstable: BTreeSet<Term>,
+        decode: &Decode<'_>,
     ) -> Self {
         let signature = nrese_owl::profile::signature(ontology);
         let mut guard = Self {
@@ -114,38 +144,40 @@ impl Guard {
         // an existing axiom use a punned name for the first time.
         guard.non_classes.extend(ontology.named_individuals());
         guard.non_classes.extend(declared_individuals);
-        let mut read = nrese_owl::profile::TermSet::default();
-        let mut triples = std::collections::HashSet::new();
         for source in ontology.sources.iter().flatten() {
-            for &triple in &source.triples {
-                triples.insert(triple);
-            }
             for [subject, ..] in source.triples.iter().skip(1) {
-                read.insert(*subject);
-            }
-        }
-        guard.footprints.extend(read);
-        let ontology_type =
-            nrese_rdf::NamedNodeRef::new_unchecked(nrese_owl::Vocabulary::iri("owl_ontology"));
-        let header = lookup(rdf::TYPE)
-            .zip(lookup(ontology_type))
-            .map(|(predicate, class)| [predicate.raw(), class.raw()]);
-        for statement in statements {
-            let [subject, predicate, object] = statement.triple;
-            if header == Some([predicate, object]) {
-                guard.headers.insert(subject);
-                continue;
-            }
-            if triples.contains(&statement.triple) {
-                continue;
-            }
-            if !ontology.annotation_uses.contains(&predicate)
-                && !ontology.shacl.contains(&predicate)
-            {
-                guard.footprints.extend([subject, predicate, object]);
+                guard.footprints.insert(*subject);
             }
         }
         guard
+    }
+
+    pub(super) fn note_unmapped(&mut self, ontology: &ReadView, triple: [Term; 3]) {
+        let [_, predicate, _] = triple;
+        if !ontology.annotation_uses.contains(&predicate) && !ontology.shacl.contains(&predicate) {
+            self.footprints.extend(triple);
+        }
+    }
+
+    pub(super) fn note_header(&mut self, term: Term) {
+        self.headers.insert(term);
+    }
+
+    pub(super) fn add_unstable(&mut self, unstable: BTreeSet<Term>) {
+        self.footprints.extend(unstable);
+    }
+
+    pub(super) fn replays(&self, premise: &Premise, decode: &Decode<'_>) -> bool {
+        let ([clause], Some(first)) = (premise.clauses.as_slice(), premise.support.first()) else {
+            return false;
+        };
+        premise.sound
+            && premise.local
+            && map_fact(self, *first, decode, None).as_ref() == Some(clause)
+            && premise
+                .support
+                .iter()
+                .all(|quad| quad.triple == first.triple && replayable_graph(quad.graph, decode))
     }
 
     fn term_is_clear(&self, term: Term) -> bool {
@@ -464,7 +496,8 @@ impl State {
                 .filter(|p| eligible(p))
                 .flat_map(|p| &p.clauses)
                 .collect::<Vec<_>>();
-            Compiled::with_declarations(&clauses, guard.properties.values().cloned(), stop)
+            let properties = guard.properties.values().cloned();
+            Compiled::with_declarations(&clauses, properties, stop)
         };
         let imports_resolved = unresolved.is_empty();
         let eligible = |p: &Premise| p.supports_completion(imports_resolved);
@@ -480,14 +513,7 @@ impl State {
         let decode = |id| at.decode(id);
         for premise in &premises {
             check_stop(stop)?;
-            if let ([clause], Some(first)) = (premise.clauses.as_slice(), premise.support.first())
-                && premise.sound
-                && premise.local
-                && map_fact(&guard, *first, &decode, None).as_ref() == Some(clause)
-                && premise.support.iter().all(|quad| {
-                    quad.triple == first.triple && replayable_graph(quad.graph, &decode)
-                })
-            {
+            if guard.replays(premise, &decode) {
                 continue;
             }
             guard
