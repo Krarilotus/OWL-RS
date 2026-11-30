@@ -2379,8 +2379,12 @@ mod tests {
         let mut options = QueryOptions::default();
         options.resources.cancellation = Some(token.clone());
         let ctx = Context::new(&snapshot, &options, None, None);
-        let index = ctx.spatial_index().ok().expect("an index");
-        let scope = ctx.spatial_scope().ok().flatten().expect("a scope");
+        let Ok(index) = ctx.spatial_index() else {
+            panic!("an index")
+        };
+        let Ok(Some(scope)) = ctx.spatial_scope() else {
+            panic!("a scope")
+        };
         let shape = parse_literal(square, &format!("{GEO}wktLiteral")).expect("a polygon");
         let b = bbox(&shape).expect("a box");
         nrese_exec::parts::force_order(Some(vec![0, 1]));

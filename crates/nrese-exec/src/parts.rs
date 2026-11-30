@@ -411,15 +411,19 @@ mod order {
         None
     }
 
+    /// A test's hook after each part run in a forced order, given the part's index.
+    #[cfg(any(test, feature = "forced-order"))]
+    pub(super) type Hook = Box<dyn Fn(usize)>;
+
     #[cfg(any(test, feature = "forced-order"))]
     thread_local! {
-        static AFTER: std::cell::RefCell<Option<Box<dyn Fn(usize)>>> = const {
+        static AFTER: std::cell::RefCell<Option<Hook>> = const {
             std::cell::RefCell::new(None)
         };
     }
 
     #[cfg(any(test, feature = "forced-order"))]
-    pub(super) fn after_each(hook: Option<Box<dyn Fn(usize)>>) {
+    pub(super) fn after_each(hook: Option<Hook>) {
         AFTER.with(|after| *after.borrow_mut() = hook);
     }
 
