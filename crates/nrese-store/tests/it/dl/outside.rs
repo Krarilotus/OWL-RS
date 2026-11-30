@@ -1460,6 +1460,40 @@ fn planted_answers_are_judged_by_kind_and_label() {
         "undecided-unfounded"
     );
     assert_eq!(declined(WhyUndecided::Unchecked), "undecided-unchecked");
+    // Each guard decides: the same refusal, of a case whose one group is a pun's or an
+    // annotation property's axiom, is declined with the reference's word; of any other group,
+    // it fails.
+    let mut one = generate(0);
+    one.groups.truncate(1);
+    let mut judged = |tag: &'static str, why: WhyUndecided, reference: &mut Reference| {
+        one.groups[0].tag = tag;
+        let detail = format!("{}; the write is refused.", why.text(3));
+        let got = Err((Failed::Refused(reads_differently), detail, String::new()));
+        one.verdicts(&BTreeSet::new(), &[], &got, reference, "hermit", None)[0]
+            .1
+            .clone()
+    };
+    for why in [WhyUndecided::ReadsDifferently, WhyUndecided::Unchecked] {
+        let reads = why == WhyUndecided::ReadsDifferently;
+        let unguarded = ["undecided-unchecked", "undecided-unfounded"][reads as usize];
+        assert_eq!(judged("axiom", why, &mut nothing), unguarded);
+        for tag in ["pun-class", "annotation"] {
+            assert_eq!(
+                judged(tag, why, &mut nothing),
+                "declined-consistent",
+                "{tag}"
+            );
+        }
+    }
+    let says = |word: &str| {
+        let line = format!(r#"awk -W interactive '{{ print "{word}"; fflush() }}'"#);
+        Reference::new(line, Duration::from_secs(10))
+    };
+    let why = WhyUndecided::ReadsDifferently;
+    let inconsistent = judged("pun-class", why, &mut says("i"));
+    assert_eq!(inconsistent, "declined-inconsistent");
+    let no_answer = judged("annotation", WhyUndecided::Unchecked, &mut says("x"));
+    assert_eq!(no_answer, "declined-no-answer");
     let keyed = |key: &str| {
         let mut case = generate(0);
         case.groups.truncate(1);
