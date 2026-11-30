@@ -9,7 +9,7 @@ use nrese_rdf::NamedNodeRef;
 use nrese_reasoner::{ReasonerConfig, ReasonerService, ReasoningMode};
 
 use super::seam::{self, Point};
-use super::{Kinds, lock, routed_to_rules_within};
+use super::{Kinds, lock, route_kept, routed_to_rules_within};
 use crate::{
     MutationCommand, MutationPipeline, MutationTicket, Requester, SparqlUpdateRequest, StoreConfig,
     StoreService,
@@ -20,7 +20,11 @@ const PREFIXES: &str = "PREFIX : <urn:case:> PREFIX owl: <http://www.w3.org/2002
 const SENTINEL: &str = ":Sentinel a owl:Class . :marker a :Sentinel .";
 
 fn open() -> (Arc<StoreService>, MutationPipeline) {
-    let store = Arc::new(StoreService::new(StoreConfig::in_memory()).unwrap());
+    open_with(StoreConfig::in_memory())
+}
+
+fn open_with(config: StoreConfig) -> (Arc<StoreService>, MutationPipeline) {
+    let store = Arc::new(StoreService::new(config).unwrap());
     let reasoner = Arc::new(ReasonerService::new(ReasonerConfig::for_mode(
         ReasoningMode::Owl2Dl,
     )));
@@ -50,6 +54,25 @@ fn reads(store: &StoreService, pipeline: &MutationPipeline, text: &str) -> bool 
     // An unfired hook would fire at a later commit's read.
     seam::set(&store.dl().bounds, Point::Read, || {});
     read
+}
+
+/// A store whose commits aren't checked for DL consistency (`dl.consistency = off`), so a
+/// commit's only DL work is the bounds' own.
+fn unchecked() -> (Arc<StoreService>, MutationPipeline) {
+    let mut config = StoreConfig::in_memory();
+    config.dl.consistency = super::super::config::DlConsistency::Off;
+    open_with(config)
+}
+
+/// Leaves the current revision's U1, off the RL route, as a build stopped at its deadline
+/// leaves it: given up, so the next commit carries it as unavailable.
+fn give_up(store: &StoreService) {
+    let mut state = lock(&store.dl().bounds.state);
+    if let Some(off_route) = state.get_mut().filter(|s| s.kinds.is_none()) {
+        off_route.upper = Err(super::GaveUp::new(
+            "the upper bound's preparation was stopped",
+        ));
+    }
 }
 
 fn record_difference(store: &StoreService) -> Option<String> {
@@ -151,6 +174,8 @@ fn generated_commits_match_a_fresh_read() {
         "\"2020-01-01\"^^xsd:date",
         "<<( :t :q :u )>>",
     ];
+    // Each of the profile's kinds of reason to be off the RL route comes and goes: a date
+    // (above), a class assertion of `owl:Thing`, and a pun (`:C` a class and an individual).
     let prefix = [
         ":a a :C .",
         ":a sh:path :b .",
@@ -158,10 +183,16 @@ fn generated_commits_match_a_fresh_read() {
         ":a :q sh:path .",
         ":q a owl:AnnotationProperty .",
         ":p a owl:DatatypeProperty .",
+        ":a a owl:Thing .",
+        "owl:Thing a owl:Class .",
+        ":C a :D .",
+        ":D a owl:Class .",
     ];
     let mut random: u64 = 1327;
     for sequence in 0..8 {
-        let (store, pipeline) = open();
+        // Odd sequences: off the route, every base's U1 has given up.
+        let unavailable = sequence % 2 == 1;
+        let (store, pipeline) = if unavailable { unchecked() } else { open() };
         let mut feed = prefix.map(str::to_owned).to_vec();
         let graph = [":g0", ":g1"];
         for g in graph {
@@ -176,6 +207,9 @@ fn generated_commits_match_a_fresh_read() {
                 None,
                 "sequence {sequence}, step {step}: {change}"
             );
+            if unavailable {
+                give_up(&store);
+            }
             random = random.wrapping_mul(6364136223846793005).wrapping_add(1);
             let slot = ((random >> 32) as usize) % feed.len();
             change = match (step % 12, present[slot]) {
@@ -273,12 +307,17 @@ fn indexed_property_kind_matches_the_pending_mapper() {
     check(&tx, false);
 }
 
-/// The route follows the profile both ways: an undeclared property's date value keeps the
-/// store off the RL route, and deleting the date, its last reason to be off it, brings it
-/// back; inserting a date on the route takes it off. Each record equals a fresh read's.
+/// The route follows the profile both ways, for each kind of reason it gives to be off the
+/// RL route: an undeclared property's date value, a class assertion of `owl:Thing`
+/// (`RlSuper` excludes it), and a pun, `:C` a class and an individual. Deleting the last
+/// such statement brings the store back to the route; inserting one on the route takes it
+/// off. Each record equals a fresh read's.
 #[test]
 fn the_route_follows_the_profile_when_an_excluded_value_comes_or_goes() {
     let date = r#""2020-01-01"^^xsd:date"#;
+    let thing = "owl:Thing a owl:Class . :C a owl:Class . :a a :C .";
+    let pun = ":C a owl:Class . :D a owl:Class . :b a :D .";
+    let mut wrong = Vec::new();
     for (name, base, change) in [
         (
             "date deleted",
@@ -290,13 +329,54 @@ fn the_route_follows_the_profile_when_an_excluded_value_comes_or_goes() {
             r#":a :p "kept" ."#.to_owned(),
             format!("INSERT DATA {{ :a :p {date} . }}"),
         ),
+        (
+            "owl:Thing assertion deleted",
+            format!("{thing} :a a owl:Thing ."),
+            "DELETE DATA { :a a owl:Thing . }".to_owned(),
+        ),
+        (
+            "owl:Thing assertion inserted",
+            thing.to_owned(),
+            "INSERT DATA { :a a owl:Thing . }".to_owned(),
+        ),
+        (
+            "pun's individual deleted",
+            format!("{pun} :C a :D ."),
+            "DELETE DATA { :C a :D . }".to_owned(),
+        ),
+        (
+            "pun's individual inserted",
+            pun.to_owned(),
+            "INSERT DATA { :C a :D . }".to_owned(),
+        ),
     ] {
         let (store, pipeline) = open();
         update(&pipeline, &format!("INSERT DATA {{ {SENTINEL} {base} }}"));
         assert_eq!(record_difference(&store), None, "{name}, seed");
         update(&pipeline, &change);
-        assert_eq!(record_difference(&store), None, "{name}");
+        if let Some(difference) = record_difference(&store) {
+            wrong.push(format!("{name}: {difference}"));
+        }
     }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// Spec (D16-1327 C3): a cached upper bound that gave up carries the route by the same
+/// reason as any other. With DL consistency checking off and the seed's U1 given up, a commit
+/// deleting the date, the store's one reason to be off the RL route, takes the route a fresh
+/// read takes.
+#[test]
+fn an_unavailable_upper_bound_keeps_the_route_only_by_its_reason() {
+    let date = r#""2020-01-01"^^xsd:date"#;
+    let (store, pipeline) = unchecked();
+    update(
+        &pipeline,
+        &format!(r#"INSERT DATA {{ {SENTINEL} :a :p "kept" , {date} . }}"#),
+    );
+    assert_eq!(record_difference(&store), None, "seed");
+    give_up(&store);
+    update(&pipeline, &format!("DELETE DATA {{ :a :p {date} . }}"));
+    assert_eq!(record_difference(&store), None, "date deleted");
 }
 
 /// The carry-over's work on one commit is bounded by the commit's size, not by its square:
@@ -329,4 +409,154 @@ fn deleting_many_values_in_one_commit_does_bounded_carry_over_work() {
         steps <= 20 * VALUES as u64,
         "{steps} scan steps for {VALUES} deleted values"
     );
+}
+
+/// An engine that merges no runs: what a commit cancels stays in its base as tombstones, as
+/// it does until a compaction reaches it.
+fn uncompacted() -> nrese_engine::Engine {
+    nrese_engine::Engine::new(nrese_engine::EngineConfig {
+        background_maintenance: false,
+        compaction: nrese_engine::CompactionPolicy {
+            fanout: 0,
+            inline_entry_limit: 0,
+        },
+        ..nrese_engine::EngineConfig::default()
+    })
+    .unwrap()
+}
+
+fn commit(engine: &nrese_engine::Engine, change: impl FnOnce(&mut nrese_engine::Transaction<'_>)) {
+    let mut tx = engine.transaction();
+    change(&mut tx);
+    tx.commit().unwrap();
+}
+
+/// `owl:` and `rdf:` names, any other under `urn:case:`.
+fn node(name: &str) -> nrese_rdf::NamedNode {
+    let iri = match name.split_once(':') {
+        Some(("owl", local)) => format!("http://www.w3.org/2002/07/owl#{local}"),
+        Some(("rdf", local)) => format!("http://www.w3.org/1999/02/22-rdf-syntax-ns#{local}"),
+        _ => format!("urn:case:{name}"),
+    };
+    nrese_rdf::NamedNode::new_unchecked(iri)
+}
+
+fn quad(s: &str, p: &str, o: &str, graph: &str) -> nrese_rdf::Quad {
+    nrese_rdf::Quad::new(node(s), node(p), node(o), node(graph))
+}
+
+/// The kinds a fresh read of `snapshot` gives the RL route.
+fn kinds_at(snapshot: &nrese_engine::Snapshot) -> Arc<Kinds> {
+    let ontology = super::super::source::read_snapshot(
+        snapshot,
+        Arc::new(nrese_exec::Budget::unlimited()),
+        &Default::default(),
+    )
+    .unwrap();
+    let lookup = |iri: &str| snapshot.lookup(NamedNodeRef::new_unchecked(iri).into());
+    Kinds::of(&ontology, &lookup, &mut nrese_owl::Poll::unstopped()).unwrap()
+}
+
+/// Spec (D16-1327 C4): the carry-over's search for a reified triple is a bounded probe. A
+/// subject whose `owl:annotatedSource` row at the base holds many statements inserted and
+/// deleted again, not yet compacted away, costs a commit about it a bounded number of scan
+/// steps (counted on this thread), not one per cancelled statement, and the search stopped
+/// there declines the route.
+#[cfg(debug_assertions)]
+#[test]
+fn a_cancelled_annotation_row_is_searched_in_bounded_work() {
+    use nrese_engine::witness::{Site, get};
+
+    const SOURCES: usize = 20_000;
+    let engine = uncompacted();
+    let source = |i: usize| quad(&format!("r{i:05}"), "owl:annotatedSource", "a", "g");
+    commit(&engine, |tx| {
+        for q in [
+            quad("p", "rdf:type", "owl:ObjectProperty", "g"),
+            quad("x", "owl:annotatedProperty", "p", "g"),
+            quad("x", "owl:annotatedTarget", "b", "g"),
+        ] {
+            assert!(tx.insert(q.as_ref()));
+        }
+        for i in 0..SOURCES {
+            assert!(tx.insert(source(i).as_ref()));
+        }
+    });
+    commit(&engine, |tx| {
+        for i in 0..SOURCES {
+            assert!(tx.remove(source(i).as_ref()));
+        }
+    });
+    let kinds = kinds_at(&engine.snapshot());
+    let mut tx = engine.transaction();
+    assert!(tx.insert(quad("a", "p", "b", "g").as_ref()));
+    let pending = tx.pending_snapshot();
+    let before = get(Site::ScanSteps);
+    let kept = route_kept(&kinds, &tx, &pending, &|| false);
+    let steps = get(Site::ScanSteps) - before;
+    assert!(
+        steps <= (SOURCES / 4) as u64,
+        "{steps} scan steps past {SOURCES} cancelled sources"
+    );
+    assert!(!kept, "a reification search that stopped kept the route");
+}
+
+/// Spec (D16-1327 C5): a deleted assertion keeps its class's or property's kind only by what
+/// the carry-over proves. Where the declaration probe can't tell, past a declaration inserted
+/// and deleted again in more graphs than its allowance passes, the commit reads, whatever
+/// other assertion of that kind is left.
+#[test]
+fn an_unknown_declaration_probe_declines_whatever_assertion_is_left() {
+    use nrese_owl::EntityKind;
+
+    // A declaration probe counts a word of 64 tombstones a unit (`nrese_engine::visit`).
+    const GRAPHS: usize = 131_072;
+    let mut wrong = Vec::new();
+    for (name, term, kind, declaring, deleted, left) in [
+        (
+            "class",
+            "C",
+            EntityKind::Class,
+            "owl:Class",
+            quad("a", "rdf:type", "C", "g"),
+            quad("b", "rdf:type", "C", "g"),
+        ),
+        (
+            "object property",
+            "p",
+            EntityKind::ObjectProperty,
+            "owl:ObjectProperty",
+            quad("a", "p", "o", "g"),
+            quad("b", "p", "o", "g"),
+        ),
+    ] {
+        let engine = uncompacted();
+        let declaration = |i: usize| quad(term, "rdf:type", declaring, &format!("g{i:06}"));
+        commit(&engine, |tx| {
+            assert!(tx.insert(deleted.as_ref()) && tx.insert(left.as_ref()));
+            for i in 0..GRAPHS {
+                assert!(tx.insert(declaration(i).as_ref()));
+            }
+        });
+        commit(&engine, |tx| {
+            for i in 0..GRAPHS {
+                assert!(tx.remove(declaration(i).as_ref()));
+            }
+        });
+        let kinds = kinds_at(&engine.snapshot());
+        let mut tx = engine.transaction();
+        assert!(tx.remove(deleted.as_ref()));
+        let pending = tx.pending_snapshot();
+        let id = pending.lookup(node(term).as_ref().into()).unwrap();
+        let probe = super::carry::Probe::of(&pending, &|| false);
+        assert_eq!(
+            probe.is_declared(&pending, id, kind),
+            None,
+            "{name}: the declaration probe can tell"
+        );
+        if route_kept(&kinds, &tx, &pending, &|| false) {
+            wrong.push(format!("{name}: kept after an unknown declaration probe"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
