@@ -1132,20 +1132,38 @@ impl Case {
         }
     }
 
-    /// The case under `skip` as one Turtle file, `fail-<seed>-<i><suffix>.ttl`: the query and
-    /// what the store and both references gave, as comments, then the triples kept; its
-    /// questions asked once more of `again`.
+    /// The case under `skip` as one Turtle file, `fail-<seed>-<i>.ttl`: the query and what the
+    /// store and both references gave on it, asked afresh, as comments, then the triples kept;
+    /// its questions asked once more of `again`.
     fn report(
         &self,
         out: &Path,
         i: usize,
         skip: &BTreeSet<usize>,
         (reference, again): (&mut Reference, &mut Reference),
-        suffix: &str,
     ) {
         let picked = self.picked(i);
         let texts: Vec<String> = picked.iter().map(|&k| self.text(k)).collect();
         let got = store(&self.commits(skip), &texts);
+        let mut verdicts = String::new();
+        for reasoner in ["hermit", "openllet"] {
+            let again = Some(&mut *again);
+            for v in self.verdicts(skip, &picked, &got, reference, reasoner, again) {
+                verdicts += &self.line(reasoner, &v);
+            }
+        }
+        self.write(out, i, skip, &verdicts, "");
+    }
+
+    /// A verdict as a case file's comment line.
+    fn line(&self, reasoner: &str, (j, class, detail, _): &Verdict) -> String {
+        let detail = detail.replace('\n', " ");
+        format!("# {reasoner}\t{}\t{class}\t{detail}\n", self.name(*j))
+    }
+
+    /// The case under `skip` as one Turtle file, `fail-<seed>-<i><suffix>.ttl`: the query and
+    /// the `verdicts` lines, then the triples kept.
+    fn write(&self, out: &Path, i: usize, skip: &BTreeSet<usize>, verdicts: &str, suffix: &str) {
         let (seed, shape, name) = (self.seed, self.shape, self.name(i));
         let query = match i > self.queries.len() {
             true => "the commits of these triples".into(),
@@ -1153,14 +1171,7 @@ impl Case {
         };
         let steps = env("NRESE_DL_STEPS").map_or(String::new(), |n| format!(", {n} steps"));
         let mut ttl = format!("# seed {seed}, shape {shape}{steps}, {name} (query {i}): {query}\n");
-        for reasoner in ["hermit", "openllet"] {
-            let again = Some(&mut *again);
-            let verdicts = self.verdicts(skip, &picked, &got, reference, reasoner, again);
-            for (j, class, detail, _) in verdicts {
-                let detail = detail.replace('\n', " ");
-                ttl += &format!("# {reasoner}\t{}\t{class}\t{detail}\n", self.name(j));
-            }
-        }
+        ttl += verdicts;
         ttl += &format!("{PREFIXES}\n");
         let xsd = "http://www.w3.org/2001/XMLSchema#";
         let short = [
@@ -1251,7 +1262,7 @@ fn dl_answers_agree_with_outside_reasoners() {
                         // Written whole, to be read by hand: it shrinks against HermiT alone.
                         if outcome == "set-aside" || outcome == "control-split" {
                             let both = (&mut reference, &mut again);
-                            case.report(out, *i, &BTreeSet::new(), both, "");
+                            case.report(out, *i, &BTreeSet::new(), both);
                         }
                         if outcome.starts_with("FAIL") || outcome == "control-split" {
                             failures.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -1259,9 +1270,13 @@ fn dl_answers_agree_with_outside_reasoners() {
                         if outcome.starts_with("FAIL") {
                             // With NRESE_DL_WHOLE=1, each failure's whole case too, beside the
                             // shrunk one: the shrinker keeps a removal by HermiT's class alone.
+                            // Its verdicts are this row's, as asked and asked again above.
                             if env("NRESE_DL_WHOLE") == Some(1) {
-                                let both = (&mut reference, &mut again);
-                                case.report(out, *i, &BTreeSet::new(), both, "-whole");
+                                let mut verdicts = case.line("hermit", v);
+                                if let Some(o) = openllet {
+                                    verdicts += &case.line("openllet", o);
+                                }
+                                case.write(out, *i, &BTreeSet::new(), &verdicts, "-whole");
                             }
                             // Shrunk: 20 per verdict and query; written: 3 per template set left;
                             // every other failure listed in unwritten.tsv, with why.
@@ -1277,7 +1292,7 @@ fn dl_answers_agree_with_outside_reasoners() {
                                 let left: Vec<&str> = left.collect();
                                 if count(format!("{class} {name} {}", left.join(","))) <= 3 {
                                     let both = (&mut reference, &mut again);
-                                    case.report(out, *i, &skip, both, "");
+                                    case.report(out, *i, &skip, both);
                                     continue;
                                 }
                                 why = format!("3 shrunk to {} were written", left.join(","));
