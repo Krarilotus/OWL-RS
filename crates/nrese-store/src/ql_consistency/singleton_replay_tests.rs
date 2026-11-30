@@ -2,7 +2,7 @@
 
 use super::*;
 use nrese_engine::{QuadPattern, ReadModel};
-use nrese_owl::{BuiltinProperties, ObjProp, Ontology, Treatments};
+use nrese_owl::{BuiltinProperties, ObjProp, Treatments};
 use nrese_rdf::NamedNodeRef;
 
 pub(crate) fn manifest(snapshot: &Snapshot) -> BTreeSet<String> {

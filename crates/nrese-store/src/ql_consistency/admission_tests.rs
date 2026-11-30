@@ -1,6 +1,5 @@
 use super::*;
 use crate::ql_consistency::witness::Evidence;
-use nrese_owl::Ontology;
 
 pub(in crate::ql_consistency) struct Selected<'a> {
     pub(in crate::ql_consistency) ontology: &'a Ontology,

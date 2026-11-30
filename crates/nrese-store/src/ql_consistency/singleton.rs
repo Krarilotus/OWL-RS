@@ -7,7 +7,7 @@ use nrese_dl::datatypes::Ranges;
 use nrese_engine::{AssertedIdentity, Snapshot, TermId};
 use nrese_exec::{Budget, Reservation};
 use nrese_owl::{
-    Axiom, Characteristic, ClassExpr, DataRange, DataTerms, ExprId, RangeId, ReadView, Term,
+    Axiom, Characteristic, ClassExpr, DataRange, DataTerms, ExprId, Ontology, RangeId, Term,
 };
 use nrese_xsd::owl::{Datatype, Value, ValueSet};
 
@@ -94,11 +94,11 @@ impl Schema {
         self.edges.entry((property, into)).or_default().insert(at);
     }
 
-    fn object(ontology: &ReadView, property: nrese_owl::ObjProp) -> Option<()> {
+    fn object(ontology: &Ontology, property: nrese_owl::ObjProp) -> Option<()> {
         (Some(property.named()) != ontology.builtin.bottom_object).then_some(())
     }
 
-    fn data(ontology: &ReadView, property: Term) -> Option<()> {
+    fn data(ontology: &Ontology, property: Term) -> Option<()> {
         (Some(property) != ontology.builtin.bottom_data
             && Some(property) != ontology.builtin.top_data)
             .then_some(())
@@ -106,7 +106,7 @@ impl Schema {
 
     fn classes(
         &mut self,
-        ontology: &ReadView,
+        ontology: &Ontology,
         root: &[ExprId],
         source: usize,
         stop: &dyn Fn() -> bool,
@@ -169,7 +169,7 @@ impl Schema {
         Option::Some(())
     }
 
-    fn axiom(&mut self, ontology: &ReadView, at: usize, stop: &dyn Fn() -> bool) -> Option<()> {
+    fn axiom(&mut self, ontology: &Ontology, at: usize, stop: &dyn Fn() -> bool) -> Option<()> {
         use Axiom::*;
         match &ontology.axioms[at] {
             Declaration(..) | SameIndividual(_) => {}
@@ -334,7 +334,7 @@ impl RangeInputs {
     }
 }
 
-fn schema_ranges(ontology: &ReadView, schema: &Schema) -> Option<(Ranges, RangeInputs)> {
+fn schema_ranges(ontology: &Ontology, schema: &Schema) -> Option<(Ranges, RangeInputs)> {
     let mut data = DataTerms {
         iris: ontology.data.iris.clone(),
         ..DataTerms::default()
@@ -390,7 +390,7 @@ fn schema_ranges(ontology: &ReadView, schema: &Schema) -> Option<(Ranges, RangeI
         .then_some((ranges, inputs))
 }
 
-fn read_support(snapshot: &Snapshot, ontology: &ReadView, at: usize) -> Option<BTreeSet<String>> {
+fn read_support(snapshot: &Snapshot, ontology: &Ontology, at: usize) -> Option<BTreeSet<String>> {
     use nrese_engine::{GraphSelector, QuadPattern, ReadModel};
 
     let mut result = BTreeSet::new();
@@ -750,7 +750,7 @@ impl Reduction {
     }
 
     pub(super) fn new(
-        ontology: &ReadView,
+        ontology: &Ontology,
         snapshot: &Snapshot,
         evidence: &dyn Evidence,
         stop: &dyn Fn() -> bool,
@@ -964,7 +964,7 @@ impl Reduction {
 
     pub(super) fn finish(
         mut self,
-        ontology: &ReadView,
+        ontology: &Ontology,
         snapshot: &Snapshot,
     ) -> Result<Draft, Decline> {
         let name = |term| match snapshot.decode(TermId::from_raw(term))? {

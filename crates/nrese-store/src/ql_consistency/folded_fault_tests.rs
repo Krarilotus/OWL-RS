@@ -20,7 +20,7 @@ thread_local! {
     static FAULT: Cell<Option<Fault>> = const { Cell::new(None) };
 }
 
-pub(super) fn ontology(mut ontology: Folded) -> Folded {
+pub(super) fn ontology(mut ontology: Ontology) -> Ontology {
     if FAULT.get() == Some(Fault::GraphSources) {
         let at = ontology
             .axioms

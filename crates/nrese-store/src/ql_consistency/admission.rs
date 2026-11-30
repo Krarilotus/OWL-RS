@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use nrese_owl::{
     Axiom, Characteristic, ClassExpr, DataRange, Diagnostic, EntityKind, ExprId, FunctionalKeys,
-    ObjProp, RangeId, ReadView, Statement, Term,
+    ObjProp, Ontology, RangeId, Statement, Term,
 };
 use nrese_xsd::owl::Datatype;
 use sha2::{Digest, Sha256};
@@ -94,7 +94,7 @@ mod tests;
 pub(super) use tests::{Selected, read};
 
 struct Reader<'a> {
-    ontology: &'a ReadView,
+    ontology: &'a Ontology,
     name: &'a dyn Fn(Term) -> String,
     stop: &'a dyn Fn() -> bool,
     class_keys: RefCell<FunctionalKeys>,
@@ -161,7 +161,7 @@ pub(super) fn selected_delta(
 }
 
 fn read_axioms<'a>(
-    ontology: &'a nrese_owl::ReadView,
+    ontology: &'a Ontology,
     name: &'a dyn Fn(Term) -> String,
     stop: &'a dyn Fn() -> bool,
 ) -> crate::StoreResult<Reader<'a>> {
@@ -207,7 +207,7 @@ fn read_axioms<'a>(
 }
 
 pub(super) fn prepare(
-    ontology: &ReadView,
+    ontology: &Ontology,
     name: &dyn Fn(Term) -> String,
     stop: &dyn Fn() -> bool,
 ) -> crate::StoreResult<Prepared> {
@@ -977,7 +977,7 @@ impl Abstraction<'_, '_> {
     }
 }
 
-fn conjuncts(ontology: &ReadView, root: ExprId) -> impl Iterator<Item = ExprId> + '_ {
+fn conjuncts(ontology: &Ontology, root: ExprId) -> impl Iterator<Item = ExprId> + '_ {
     let mut work = vec![root];
     let mut seen = BTreeSet::new();
     std::iter::from_fn(move || {

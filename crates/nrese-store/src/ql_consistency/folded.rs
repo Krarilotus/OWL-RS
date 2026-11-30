@@ -2,7 +2,7 @@
 
 use nrese_engine::{QuadPattern, ReadModel, quad::Permutation};
 use nrese_owl::mapping::ReadingContext;
-use nrese_owl::{Axiom, EntityKind, Folded, Statement, Vocabulary};
+use nrese_owl::{Axiom, EntityKind, Folded, Ontology, OntologyData, Statement, Vocabulary};
 use nrese_rdf::NamedNodeRef;
 
 use super::admission::Prepared;
@@ -32,7 +32,7 @@ pub(super) enum Assertion {
 struct StoreWide {
     context: ReadingContext,
     vocabulary: Vocabulary,
-    ontology: Folded,
+    ontology: Ontology,
     #[cfg(debug_assertions)]
     folded_statements: usize,
     admission: Prepared,
@@ -86,12 +86,9 @@ pub(super) fn decide_with_witness(
             }
         }
     }
-    let mut ontology = read.ontology;
     #[cfg(debug_assertions)]
-    let folded_statements = ontology.assertions.statements;
-    // Admission and the singleton use the exceptional axioms. The guard has
-    // already consumed the summary of the ordinary assertions.
-    *ontology.assertions = Default::default();
+    let folded_statements = read.ontology.assertions.statements;
+    let ontology = into_ontology(read.ontology);
     #[cfg(test)]
     let ontology = faults::ontology(ontology);
     let mut admission = admission::prepare(&ontology, &|term| label(snapshot, term), stop)?;
@@ -465,6 +462,53 @@ fn reduce(
         }
     }
     Ok(())
+}
+
+pub(super) fn into_ontology(folded: Folded) -> Ontology {
+    let OntologyData {
+        classes,
+        ranges,
+        axioms,
+        sources,
+        diagnostics,
+        annotations,
+        annotation_schema,
+        annotation_uses,
+        annotation_axioms,
+        shacl,
+        builtin,
+        data,
+        anonymous,
+        rules,
+        noncanonical_cardinality,
+        empty_list,
+        qualified_data_max,
+        rules_unread,
+        list_cell_outside,
+        assertions: _,
+    } = folded;
+    OntologyData {
+        classes,
+        ranges,
+        axioms,
+        sources,
+        diagnostics,
+        annotations,
+        annotation_schema,
+        annotation_uses,
+        annotation_axioms,
+        shacl,
+        builtin,
+        data,
+        anonymous,
+        rules,
+        noncanonical_cardinality,
+        empty_list,
+        qualified_data_max,
+        rules_unread,
+        list_cell_outside,
+        assertions: (),
+    }
 }
 
 pub(super) fn assertion(
