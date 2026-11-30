@@ -19,6 +19,7 @@ thread_local! {
     pub(super) static IDENTITY_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     pub(super) static DATA_IDENTITY_PAIRS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     pub(super) static DATA_DISJOINTNESS_PAIRS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(super) static BINDING_REFUSALS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 #[test]
@@ -520,6 +521,190 @@ pub(super) fn note_attempt() {
 
 pub(super) fn note_build() {
     ASSESSMENT_BUILDS.set(ASSESSMENT_BUILDS.get() + 1);
+    crate::service::ql_process_memory_tests::begin_assessment();
+}
+
+/// Rebuilding inferred rows over the same assertions and QL rules reuses the assessment.
+#[test]
+fn an_inferred_only_rebuild_reuses_ql_assessment() {
+    let store = StoreService::new(StoreConfig {
+        process_memory_bytes: crate::ProcessMemory::Bytes(0),
+        ..StoreConfig::in_memory()
+    })
+    .unwrap();
+    let mut tx = store.engine().transaction();
+    for quad in raw_quads(":Item a owl:Class . :item a :Item .") {
+        tx.insert(quad.as_ref());
+    }
+    tx.commit().unwrap();
+    let rules = nrese_reasoner::rulesets::Ruleset::Owl2Ql;
+    let report = store.rematerialise(rules).unwrap();
+    assert_eq!(report.consistency.verdict, "consistent");
+    let identity = store.engine().snapshot().asserted_identity();
+    let calls = ASSESSMENT_CALLS.get();
+
+    let rebuilt = store.rematerialise(rules).unwrap();
+    assert_eq!(rebuilt.consistency.verdict, "consistent");
+    assert_eq!(store.engine().snapshot().asserted_identity(), identity);
+    assert_eq!(
+        ASSESSMENT_CALLS.get(),
+        calls,
+        "the rebuild reuses its assessment"
+    );
+}
+
+/// Only the same full asserted view under the same QL reading can reuse a verdict.
+#[test]
+fn reuse_requires_the_full_asserted_ql_reading() {
+    let at = dataset([":Item a owl:Class . :item a :Item ."]);
+    let changed = dataset([":Item a owl:Class . :other a :Item ."]);
+    let masked = at.with_inferred_subset(nrese_engine::InferredSubset::Without(Vec::new()));
+    let identity = at.asserted_identity();
+    assert_eq!(masked.asserted_identity(), identity);
+    let assessment = Arc::new(
+        decide(
+            &at,
+            Binding {
+                budget: &Budget::unlimited(),
+                unresolved: &BTreeSet::new(),
+                custom_rules: false,
+            },
+            &|| false,
+        )
+        .unwrap(),
+    );
+    let stop = Arc::new(QlAssessment::assessment_memory_stop());
+    for (prior, view, full, before, after, expected) in [
+        (&assessment, &at, &at, "owl2-ql", "owl2-ql", true),
+        (&assessment, &changed, &changed, "owl2-ql", "owl2-ql", false),
+        (&assessment, &masked, &at, "owl2-ql", "owl2-ql", false),
+        (&assessment, &at, &at, "owl2-ql", "rdfs", false),
+        (
+            &assessment,
+            &at,
+            &at,
+            "owl2-ql",
+            "owl2-ql+custom:rules",
+            false,
+        ),
+        (&stop, &at, &at, "owl2-ql", "owl2-ql", false),
+    ] {
+        let reused = prior.reuse_at(identity, view, full, before, after).unwrap();
+        assert_eq!(reused.is_some(), expected, "{before} to {after}");
+    }
+}
+
+/// The fresh route reports an assessment budget refusal and still honours caller cancellation.
+#[test]
+fn fresh_assessment_distinguishes_memory_refusal_and_cancellation() {
+    let at = dataset([":Item a owl:Class . :item a :Item ."]);
+    let budget = Budget::new(1);
+    let unresolved = BTreeSet::new();
+    let assess = |stop: &dyn Fn() -> bool| {
+        decide_kept(
+            &at,
+            Binding {
+                budget: &budget,
+                unresolved: &unresolved,
+                custom_rules: false,
+            },
+            stop,
+            None,
+            Arc::new(Budget::unlimited()),
+            crate::config::DEFAULT_QL_HUB_DEGREE,
+        )
+    };
+    assert!(matches!(
+        assess(&|| true),
+        Err(StoreError::MaterialisationCancelled)
+    ));
+    let assessment = assess(&|| false).expect("QL memory refusal produces a verdict");
+    assert_eq!(assessment.verdict(), Verdict::Undecided);
+    assert!(assessment.stopped_for_memory());
+}
+
+/// A candidate can fit its pending snapshot while its fresh QL assessment runs out of room.
+#[test]
+fn a_schema_write_reports_assessment_memory() {
+    use std::fmt::Write as _;
+
+    let store = StoreService::new(StoreConfig {
+        process_memory_bytes: crate::ProcessMemory::Bytes(0),
+        ..StoreConfig::in_memory()
+    })
+    .unwrap();
+    let mut input = ":Item a owl:Class . ".to_owned();
+    for i in 0..4096 {
+        write!(input, ":item{i} a :Item . ").unwrap();
+    }
+    let mut initial = store.engine().transaction();
+    for quad in raw_quads(&input) {
+        initial.insert(quad.as_ref());
+    }
+    initial.commit().unwrap();
+    store
+        .rematerialise(nrese_reasoner::rulesets::Ruleset::Owl2Ql)
+        .unwrap();
+
+    let mut tx = store.engine().transaction();
+    for quad in raw_quads(":Sub rdfs:subClassOf :Item .") {
+        tx.insert(quad.as_ref());
+    }
+    let budget = Arc::new(Budget::new(64 << 10));
+    drop(tx.pending_snapshot_within(&budget).unwrap());
+    assert!(matches!(
+        store.ql_candidate(&tx, &budget, AssessmentStop::new(&|| true, &|| false)),
+        Err(StoreError::MaterialisationCancelled)
+    ));
+    let assessment = store
+        .ql_candidate(&tx, &budget, AssessmentStop::new(&|| false, &|| false))
+        .expect("memory refusal in the fresh candidate produces a verdict")
+        .expect("QL candidate");
+    assert_eq!(assessment.verdict(), Verdict::Undecided);
+    assert!(assessment.stopped_for_memory());
+}
+
+/// Refusing a local update's QL allocations leaves an undecided assessment.
+#[test]
+fn a_guarded_write_reports_assessment_memory() {
+    let store = StoreService::new(StoreConfig::in_memory()).unwrap();
+    let mut initial = store.engine().transaction();
+    for quad in raw_quads(":Item a owl:Class . :item a :Item .") {
+        initial.insert(quad.as_ref());
+    }
+    initial.commit().unwrap();
+    let kept = Arc::new(Budget::new(1 << 20));
+    let assessment = decide_kept(
+        &store.engine().snapshot(),
+        Binding {
+            budget: &Budget::unlimited(),
+            unresolved: &BTreeSet::new(),
+            custom_rules: false,
+        },
+        &|| false,
+        None,
+        Arc::clone(&kept),
+        crate::config::DEFAULT_QL_HUB_DEGREE,
+    )
+    .unwrap();
+    assert_eq!(assessment.verdict(), Verdict::Consistent);
+    let mut tx = store.engine().transaction();
+    for quad in raw_quads(":other a :Item .") {
+        tx.insert(quad.as_ref());
+    }
+    let identity = tx.asserted_identity_after();
+    assert!(matches!(
+        assessment.maintain(&tx, identity, &|| true),
+        Err(StoreError::MaterialisationCancelled)
+    ));
+    let mut held = Reservation::new(Arc::clone(&kept));
+    held.charge(kept.limit() - kept.used()).unwrap();
+    let assessment = assessment
+        .maintain(&tx, identity, &|| false)
+        .unwrap()
+        .expect("the guarded path decided its resource failure");
+    assert_eq!(assessment.verdict(), Verdict::Undecided);
+    assert!(assessment.stopped_for_memory());
 }
 
 const SMALL_QUERY_POOL: usize = 128 << 10;
@@ -1098,7 +1283,7 @@ fn a_local_contradiction_certifies_beside_an_unresolved_import() {
 }
 
 #[test]
-fn cancelled_or_budget_refused_assessment_returns_a_resource_error() {
+fn cancelled_assessment_stops_and_a_refused_fit_marks_memory() {
     let snapshot = dataset([":A a owl:Class ."]);
     let budget = Budget::unlimited();
     let empty = BTreeSet::new();
@@ -1117,12 +1302,8 @@ fn cancelled_or_budget_refused_assessment_returns_a_resource_error() {
         unresolved: &empty,
         custom_rules: false,
     };
-    assert!(
-        decide(&snapshot, binding, &|| false)
-            .unwrap_err()
-            .memory_refusal()
-            .is_some()
-    );
+    let result = decide(&snapshot, binding, &|| false).unwrap();
+    assert!(result.stopped_for_memory());
 }
 
 #[test]
