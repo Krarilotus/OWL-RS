@@ -23,7 +23,10 @@ use std::time::Duration;
 use nrese_owl::fuzz::{self, Name, Profile, Rng, Signature, Sizes};
 use nrese_owl::mapping::Ontology;
 use nrese_owl::model::Axiom;
-use nrese_store::{DlConfig, MutationError, MutationPipeline, SparqlQueryRequest};
+use nrese_store::{
+    DlConfig, MutationError, MutationPipeline, RejectKind, SparqlQueryRequest, UndecidedCause,
+    WhyUndecided,
+};
 use serde_json::Value;
 
 use super::queries::Table;
@@ -428,9 +431,15 @@ struct Answer {
     rows: BTreeSet<Vec<String>>,
 }
 
-/// The answers and the state the reference reads; or a failed commit: its kind as the store
-/// types it (never read from its sentence), why, and the state it would have made.
-type Answers = Result<(Vec<Result<Answer, String>>, String), (String, String, String)>;
+/// A failed commit's kind: a refusal's as the store types it, or another error's text.
+enum Failed {
+    Refused(RejectKind),
+    Error(String),
+}
+
+/// The answers and the state the reference reads; or a failed commit: its kind (never read
+/// from its sentence), why, and the state it would have made.
+type Answers = Result<(Vec<Result<Answer, String>>, String), (Failed, String, String)>;
 
 /// The store's answers to `texts` after `commits` (each an update and the state the check
 /// expects after it, passed on to the references: nothing they read comes from the store).
@@ -444,8 +453,8 @@ fn store(commits: &[(String, String)], texts: &[String]) -> Answers {
     for (write, after) in commits {
         if let Err(e) = update(&dl, &format!("PREFIX f: <{F}> PREFIX rdf: <{RDF}> {write}")) {
             let kind = match &e {
-                MutationError::Rejected(r) => format!("{:?}", r.kind),
-                other => format!("{other:?}"),
+                MutationError::Rejected(r) => Failed::Refused(r.kind),
+                other => Failed::Error(format!("{other:?}")),
             };
             return Err((kind, e.to_string(), after.clone()));
         }
@@ -642,6 +651,18 @@ fn fails(class: &str) -> bool {
         class,
         "missing" | "wrong" | "wrong-refusal" | "wrong-acceptance" | "unclassified"
     ) || class.starts_with("undecided-")
+        || class.starts_with("unexpected-refusal-")
+}
+
+/// The words a commit's undecided refusal gives for `why` ([`WhyUndecided::text`]). Its typed
+/// cause is `ReadsDifferently` whether OWL 2 DL may read the data otherwise or the check ran
+/// out of its budget, so only the reason's own words, the store's, tell the two apart.
+fn words(why: WhyUndecided) -> String {
+    let text = why.text(0);
+    let reason = text
+        .split_once(", and ")
+        .and_then(|(_, r)| r.split_once("; this release"));
+    reason.map_or(text.clone(), |(reason, _)| reason.to_owned())
 }
 
 /// A verdict on a query or the write: its index, class, what each side gave, and the answer's
@@ -887,18 +908,40 @@ impl Case {
                     Reply::Answers(_) => ("wrong-refusal", "consistent".to_owned()),
                     Reply::Undecided(why) => ("reference-undecided", why),
                 };
-                // Declined as undecided: honest, so no failure, but never a pass; a kind the
-                // check doesn't know fails the run. As OWL 2 DL reads the case otherwise than
-                // the rules, only with a punned name or an annotation property's axiom.
+                // Declined as undecided: honest, so no failure, but never a pass. As OWL 2 DL
+                // reads the case otherwise than the rules, only with a punned name or an
+                // annotation property's axiom. Every kind and cause is matched by name, so a
+                // new one fails the build here; one that isn't a refusal under `owl2-dl`
+                // fails the run under its own name, an error that isn't a refusal as such.
                 let pun = |g: &Group| g.tag == "annotation" || g.tag.starts_with("pun-");
-                let unfounded = |text: &str| why.contains(text) && !self.kept(skip).any(pun);
-                let class = match kind.as_str() {
-                    "Inconsistent" => class.to_owned(),
-                    "Undecided" if unfounded("reads differently") => "undecided-unfounded".into(),
-                    "Undecided" if unfounded("within its budget") => "undecided-unchecked".into(),
-                    "Undecided" if class == "reference-undecided" => "declined-no-answer".into(),
-                    "Undecided" => format!("declined-{said}"),
-                    _ => "unclassified".into(),
+                let unfounded = |reason| why.contains(&words(reason)) && !self.kept(skip).any(pun);
+                let unexpected = |cause: &str| format!("unexpected-refusal-{cause}");
+                let class = match kind {
+                    Failed::Refused(RejectKind::Inconsistent) => class.to_owned(),
+                    Failed::Refused(RejectKind::Undecided(cause)) => match cause {
+                        UndecidedCause::ReadsDifferently => {
+                            if unfounded(WhyUndecided::ReadsDifferently) {
+                                "undecided-unfounded".into()
+                            } else if unfounded(WhyUndecided::Unchecked) {
+                                "undecided-unchecked".into()
+                            } else if class == "reference-undecided" {
+                                "declined-no-answer".into()
+                            } else {
+                                format!("declined-{said}")
+                            }
+                        }
+                        UndecidedCause::OutsideQl => unexpected("outside-ql"),
+                        UndecidedCause::IndeterminateRepair => unexpected("indeterminate-repair"),
+                        UndecidedCause::Shacl(c) => unexpected(&format!("shacl-{}", c.as_str())),
+                    },
+                    Failed::Refused(RejectKind::RulePolicy) => unexpected("rule-policy"),
+                    Failed::Refused(RejectKind::ShapesViolated) => unexpected("shapes-violated"),
+                    Failed::Refused(RejectKind::NotShown) => unexpected("not-shown"),
+                    Failed::Error(_) => "unclassified".into(),
+                };
+                let kind = match kind {
+                    Failed::Refused(kind) => format!("{kind:?}"),
+                    Failed::Error(error) => error.clone(),
                 };
                 let detail = format!("store: refused, {kind} ({why}); {reasoner}: {said}");
                 return vec![(write, class, detail + "; no query judged", on_write)];
@@ -1152,8 +1195,9 @@ fn dl_answers_agree_with_outside_reasoners() {
 }
 
 /// Planted answers, with a stand-in reference that calls all data consistent and entails
-/// nothing. A refusal is read by its kind: one declined as undecided is counted as such,
-/// neither a pass nor a wrong verdict; one of a kind the check doesn't know fails the run.
+/// nothing. A refusal is read by its typed kind: one declined as undecided is counted as such,
+/// neither a pass nor a wrong verdict; one of a kind no `owl2-dl` write is refused for fails
+/// the run under its own name.
 /// A read is judged by its label, the inferred statements' too: a row the references don't
 /// entail is counted under `unsound` and fails under any other label. A refusal as undecided
 /// of declarations alone (no pun, no annotation property's axiom) fails, apart by its reason.
@@ -1161,7 +1205,7 @@ fn dl_answers_agree_with_outside_reasoners() {
 #[test]
 #[cfg(unix)]
 fn planted_answers_are_judged_by_kind_and_label() {
-    use nrese_store::{RejectKind, ShaclCause, UndecidedCause, WhyUndecided};
+    use nrese_store::ShaclCause;
     let command = r#"awk -W interactive -F'\t' '{ printf "c"; for (i = 3; i <= NF; i++)
         if ($i != "") printf "0"; print ""; fflush() }'"#;
     let mut nothing = Reference::new(command.to_owned(), Duration::from_secs(10));
@@ -1174,8 +1218,7 @@ fn planted_answers_are_judged_by_kind_and_label() {
         v[0].1.clone()
     };
     // A refusal planted as the store gives it ([`store`]), by its typed kind.
-    let refused =
-        |kind: RejectKind| Err((format!("{kind:?}"), "planted".to_owned(), String::new()));
+    let refused = |kind| Err((Failed::Refused(kind), "planted".to_owned(), String::new()));
     let reads_differently = RejectKind::Undecided(UndecidedCause::ReadsDifferently);
     assert_eq!(
         verdict(&[], &refused(reads_differently)),
@@ -1206,6 +1249,12 @@ fn planted_answers_are_judged_by_kind_and_label() {
         assert_eq!(class, format!("unexpected-refusal-{name}"));
         assert!(fails(&class), "{class}");
     }
+    let error = Err((
+        Failed::Error("planted".into()),
+        String::new(),
+        String::new(),
+    ));
+    assert_eq!(verdict(&[], &error), "unclassified");
     let rows = BTreeSet::from([vec![n("a", 0), format!("{RDF}type"), n("C", 0)]]);
     let read = |label: &str| {
         let (label, paths, rows) = (label.to_owned(), String::new(), rows.clone());
@@ -1234,7 +1283,7 @@ fn planted_answers_are_judged_by_kind_and_label() {
     // Both of OWL 2 DL's reasons arrive as the one typed cause, in the store's own words.
     let mut declined = |why: WhyUndecided| {
         let detail = format!("{}; the write is refused.", why.text(1));
-        let got = Err((format!("{reads_differently:?}"), detail, String::new()));
+        let got = Err((Failed::Refused(reads_differently), detail, String::new()));
         let v = case.verdicts(&plain, &[], &got, &mut nothing, "hermit");
         v[0].1.clone()
     };
