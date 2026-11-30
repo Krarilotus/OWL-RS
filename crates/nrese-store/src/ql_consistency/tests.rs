@@ -610,11 +610,11 @@ fn a_schema_write_reports_assessment_memory() {
     let budget = Arc::new(Budget::new(64 << 10));
     drop(tx.pending_snapshot_within(&budget).unwrap());
     assert!(matches!(
-        store.ql_candidate(&tx, &budget, &|| true),
+        store.ql_candidate(&tx, &budget, AssessmentStop::new(&|| true, &|| false)),
         Err(StoreError::MaterialisationCancelled)
     ));
     let assessment = store
-        .ql_candidate(&tx, &budget, &|| false)
+        .ql_candidate(&tx, &budget, AssessmentStop::new(&|| false, &|| false))
         .expect("memory refusal in the fresh candidate produces a verdict")
         .expect("QL candidate");
     assert_eq!(assessment.verdict(), Verdict::Undecided);

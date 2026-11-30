@@ -8,6 +8,7 @@ mod kernel;
 mod maintenance;
 mod singleton;
 mod sources;
+mod stop;
 mod stored;
 mod witness;
 
@@ -27,6 +28,7 @@ use crate::{StoreError, StoreResult};
 
 use kept::{BuildCharge, Heap};
 use kernel::{ClashKey, KeySupports};
+pub(crate) use stop::AssessmentStop;
 use stored::decide_with_witness;
 use witness::{Evidence, OwlValues, ValueRead};
 
@@ -577,7 +579,7 @@ pub(crate) fn decide_kept(
         Some(invalid) => invalid,
         None => query::ill_typed(snapshot, stop).ok_or(StoreError::MaterialisationCancelled)?,
     };
-    decide_with_witness(
+    QlAssessment::with_kept_fallback(decide_with_witness(
         snapshot,
         binding,
         stop,
@@ -585,7 +587,7 @@ pub(crate) fn decide_kept(
         invalid,
         charge,
         hub_degree,
-    )
+    ))
 }
 
 #[cfg(test)]

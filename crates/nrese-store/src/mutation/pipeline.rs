@@ -311,7 +311,8 @@ impl MutationPipeline {
             // the asserted and the inferred changes, and releases the writer.
             // So does the process's memory limit: the commit is refused, not the machine.
             let memory = self.store.memory_stop();
-            let stop = || ticket.stop_requested() || memory.exceeded();
+            let caller = || ticket.stop_requested() || self.is_retired();
+            let stop = || caller() || memory.exceeded();
             let room = || memory.room();
             let operation = nrese_reasoner::eval::OperationStop::new(&stop)
                 .within(&room)
@@ -344,14 +345,29 @@ impl MutationPipeline {
             let rule_violation = !violations.consistent();
             let ql_assessment = self
                 .store
-                .ql_candidate(&tx, &report_memory, &stop)
+                .ql_candidate(
+                    &tx,
+                    &report_memory,
+                    crate::ql_consistency::AssessmentStop::new(&caller, &|| memory.exceeded()),
+                )
                 .map_err(|error| match error {
-                    StoreError::MaterialisationCancelled => memory
-                        .error(nrese_reasoner::delta::Interrupted::default())
-                        .map_or_else(|| known_error(MutationError::Cancelled), &store_error),
+                    StoreError::MaterialisationCancelled if self.is_retired() => {
+                        known_error(MutationError::Retired)
+                    }
+                    StoreError::MaterialisationCancelled => known_error(MutationError::Cancelled),
                     error => store_error(error),
                 })?;
             let ql = ql_assessment.as_deref();
+            if ql.is_some_and(|ql| ql.stopped_for_memory()) {
+                nrese_engine::memory::release_between_rounds();
+                let current_memory = self.store.memory_stop();
+                if current_memory.exceeded()
+                    && let Some(error) =
+                        current_memory.error(nrese_reasoner::delta::Interrupted::default())
+                {
+                    return Err(store_error(error));
+                }
+            }
             if let Some(ql) = ql {
                 materialisation.consistency = ql.report().clone();
             }

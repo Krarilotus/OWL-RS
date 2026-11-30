@@ -17,6 +17,7 @@ use crate::graph_store_executor::{graph_exists, write_graph};
 use crate::loader::preload_ontology;
 use crate::mutation::disposition::{Disposition, Route};
 use crate::mutation::{MutationCommand, MutationCommitReport};
+use crate::ql_consistency::AssessmentStop;
 use crate::query::{SerializedQueryResult, SparqlQueryRequest};
 use crate::query_executor::{PreparedQuery, explain_prepared, plan_prepared, run_query};
 use crate::stats::{StoreStats, collect_stats};
@@ -780,26 +781,10 @@ impl StoreService {
                     tx.base(),
                     &state.ruleset,
                     &service.operation_memory(),
-                    &|| memory.exceeded(),
+                    AssessmentStop::new(&|| false, &|| memory.exceeded()),
                     None,
                     std::sync::Arc::clone(&service.ql_kept),
-                );
-                let ql = match ql {
-                    Err(error)
-                        if error.memory_refusal().is_some()
-                            || matches!(
-                                error,
-                                StoreError::MaterialisationCancelled
-                                    | StoreError::ProcessMemoryLimit { .. }
-                                    | StoreError::MemoryUnreadable { .. }
-                            ) =>
-                    {
-                        Some(std::sync::Arc::new(
-                            crate::ql_consistency::QlAssessment::assessment_memory_stop(),
-                        ))
-                    }
-                    result => result?,
-                };
+                )?;
                 service.certify(
                     &tx,
                     (state, Literal::Unknown),
@@ -915,8 +900,14 @@ impl StoreService {
         &self,
         tx: &nrese_engine::Transaction<'_>,
         budget: &std::sync::Arc<nrese_exec::Budget>,
-        stop: &dyn Fn() -> bool,
+        stop: AssessmentStop<'_>,
     ) -> StoreResult<Option<std::sync::Arc<crate::ql_consistency::QlAssessment>>> {
+        stop.check_caller()?;
+        let memory_answer = || {
+            Some(std::sync::Arc::new(
+                crate::ql_consistency::QlAssessment::assessment_memory_stop(),
+            ))
+        };
         let Some(base) = Certificate::of(tx.base()).filter(|base| base.uses_owl2_ql()) else {
             return Ok(None);
         };
@@ -927,14 +918,19 @@ impl StoreService {
         }
         let started = std::time::Instant::now();
         let publication = tx.asserted_identity_after();
-        let local = match previous {
-            Some(assessment) if assessment.unchanged(tx, stop)? => {
-                Some(assessment.for_publication(publication)?)
-            }
-            Some(assessment) => assessment
-                .maintain(tx, publication, stop)?
-                .map(std::sync::Arc::new),
-            None => None,
+        let local = stop.run(|stop| {
+            Ok(match previous {
+                Some(assessment) if assessment.unchanged(tx, stop)? => {
+                    Some(assessment.for_publication(publication)?)
+                }
+                Some(assessment) => assessment
+                    .maintain(tx, publication, stop)?
+                    .map(std::sync::Arc::new),
+                None => None,
+            })
+        })?;
+        let Ok(local) = local else {
+            return Ok(memory_answer());
         };
         let mut ql = if let Some(local) = local {
             tracing::debug!(
@@ -948,9 +944,12 @@ impl StoreService {
             );
             Some(local)
         } else {
-            let invalid = match previous {
-                Some(assessment) => assessment.invalid_after(tx, stop)?,
-                None => None,
+            let invalid = stop.run(|stop| match previous {
+                Some(assessment) => assessment.invalid_after(tx, stop),
+                None => Ok(None),
+            })?;
+            let Ok(invalid) = invalid else {
+                return Ok(memory_answer());
             };
             let snapshot = tx.pending_snapshot_within(budget)?;
             self.ql_assessment(
@@ -980,7 +979,9 @@ impl StoreService {
             std::sync::Arc::get_mut(&mut reference)
                 .expect("a newly made assessment")
                 .bind(publication);
-            ql.assert_fresh(&reference);
+            if !reference.stopped_for_memory() {
+                ql.assert_fresh(&reference);
+            }
         }
         Ok(ql)
     }
@@ -1151,7 +1152,7 @@ impl StoreService {
         snapshot: &Snapshot,
         ruleset: &str,
         budget: &nrese_exec::Budget,
-        stop: &dyn Fn() -> bool,
+        stop: AssessmentStop<'_>,
         invalid: Option<Option<nrese_engine::TermId>>,
         kept: std::sync::Arc<nrese_exec::Budget>,
     ) -> StoreResult<Option<std::sync::Arc<crate::ql_consistency::QlAssessment>>> {
@@ -1162,20 +1163,28 @@ impl StoreService {
             return Ok(None);
         }
         let started = std::time::Instant::now();
-        let unresolved = crate::dl::query::unread_imports(snapshot, None, stop).collect();
-        let binding = crate::ql_consistency::Binding {
-            budget,
-            unresolved: &unresolved,
-            custom_rules,
-        };
-        let assessment = crate::ql_consistency::decide_kept(
-            snapshot,
-            binding,
-            stop,
-            invalid,
-            kept,
-            self.config.ql_hub_degree,
-        );
+        let assessment = stop
+            .run(|stop| {
+                let unresolved = crate::dl::query::unread_imports(snapshot, None, stop).collect();
+                let binding = crate::ql_consistency::Binding {
+                    budget,
+                    unresolved: &unresolved,
+                    custom_rules,
+                };
+                crate::ql_consistency::decide_kept(
+                    snapshot,
+                    binding,
+                    stop,
+                    invalid,
+                    kept,
+                    self.config.ql_hub_degree,
+                )
+            })
+            .map(|result| {
+                result.unwrap_or_else(|_| {
+                    crate::ql_consistency::QlAssessment::assessment_memory_stop()
+                })
+            });
         tracing::debug!(
             revision = snapshot.revision(),
             asserted = snapshot.len_in(ReadModel::Asserted),
@@ -3887,7 +3896,8 @@ impl StoreService {
                 .by_representatives(self.config.equality_by_representatives)
                 .storing_representatives(self.config.equality_compact);
         let memory = self.memory_stop();
-        let stop = || stop() || memory.exceeded();
+        let caller = stop;
+        let stop = || caller() || memory.exceeded();
         let room = || memory.room();
         let stopped = |interrupted| {
             memory
@@ -3930,13 +3940,24 @@ impl StoreService {
             base,
             &rules.name(),
             &self.operation_memory(),
-            &stop,
+            AssessmentStop::new(caller, &|| memory.exceeded()),
             None,
             kept,
         )?;
-        // The last word under the writer slot: a caller whose claim ended meanwhile (a
-        // retired pipeline, a cancelled request) changes nothing.
-        if stop() {
+        // QL scratch is gone. The outer operation takes its own fresh reading.
+        if caller() {
+            return Err(StoreError::MaterialisationCancelled);
+        }
+        if ql.as_ref().is_some_and(|ql| ql.stopped_for_memory()) {
+            nrese_engine::memory::release_between_rounds();
+            let current_memory = self.memory_stop();
+            if current_memory.exceeded()
+                && let Some(error) =
+                    current_memory.error(nrese_reasoner::delta::Interrupted::default())
+            {
+                return Err(error);
+            }
+        } else if stop() {
             return Err(stopped(nrese_reasoner::delta::Interrupted::default()));
         }
         // The marker of the closure about to be replaced goes first, durably: a stop or a
