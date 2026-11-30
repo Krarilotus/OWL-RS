@@ -1218,11 +1218,11 @@ pub(crate) fn prepare(
                 }
             }
             // A change naming a reserved name or a SHACL property may change what the reader
-            // reads (`reserved_named`): U1 is built again. So is one that retypes a property,
-            // which the route's reason assumes the reader types as before ([`stays_off`]).
+            // reads (`reserved_named`): U1 is built again. So is one that retypes a property
+            // the route's reason names, which it assumes the reader types as before.
             Err(_)
                 if !asserted().any(|t| changes_schema(tx, t) || reserved_named(tx, t))
-                    && retypes_none(tx, &pending, &stop) =>
+                    && keeps_reason_typed(off.as_deref(), tx, &pending, &stop) =>
             {
                 return Preparation {
                     base,
@@ -1350,12 +1350,24 @@ fn may_retype(base: &Snapshot, pending: &Snapshot, probe: &carry::Probe, propert
         .is_none_or(|(before, after)| before != after)
 }
 
-/// Whether no changed statement of `tx`, whose state is `pending`, may retype its property
-/// ([`may_retype`]). Its probes ask `stop`, the commit's.
-fn retypes_none(tx: &impl PendingView, pending: &Snapshot, stop: &dyn Fn() -> bool) -> bool {
+/// Whether no changed statement of `tx`, whose state is `pending`, may retype a property the
+/// reason `off` names ([`may_retype`], `nrese_owl::profile::Outside::names`): a retype
+/// changes how the reader reads the statements that name the property, and only those, so a
+/// reason naming none of them stands. Its probes ask `stop`, the commit's.
+fn keeps_reason_typed(
+    off: Option<&Off>,
+    tx: &impl PendingView,
+    pending: &Snapshot,
+    stop: &dyn Fn() -> bool,
+) -> bool {
+    let Some(Off::Profile(outside)) = off else {
+        return true;
+    };
     let probe = carry::Probe::of(pending, stop);
     let mut changed = tx.inserted().chain(tx.deleted());
-    changed.all(|q| !may_retype(tx.base(), pending, &probe, q.predicate))
+    changed.all(|q| {
+        !outside.names(q.predicate.raw()) || !may_retype(tx.base(), pending, &probe, q.predicate)
+    })
 }
 
 /// Whether a changed statement may change the ontology's schema (and so U1's rules),
