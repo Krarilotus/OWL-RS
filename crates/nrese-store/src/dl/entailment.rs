@@ -211,7 +211,7 @@ impl<'a> Import<'a> {
     /// operands in order, each range interned once its operands are.
     fn range(&mut self, id: RangeId) -> Result<RangeId, Stopped> {
         // The ranges waiting for their operands, each with those copied so far.
-        let mut waiting: Vec<(RangeId, DataRange, Vec<RangeId>)> = Vec::new();
+        let mut waiting: Vec<(RangeId, Vec<RangeId>)> = Vec::new();
         let mut next = id;
         loop {
             #[cfg(test)]
@@ -223,13 +223,26 @@ impl<'a> Import<'a> {
             tick(&mut self.work, units as u64, self.deadline)?;
             let mut found = match self.ranges[next.0 as usize] {
                 Some(mapped) => Some(mapped),
-                None => match self.from.range(next).clone() {
-                    range @ (DataRange::And(_) | DataRange::Or(_) | DataRange::Not(_)) => {
-                        waiting.push((next, range, Vec::new()));
+                None => match self.from.range(next) {
+                    DataRange::And(_) | DataRange::Or(_) | DataRange::Not(_) => {
+                        waiting.push((next, Vec::new()));
                         None
                     }
                     leaf => {
-                        let mapped = RangeId(self.to.ranges.intern(leaf));
+                        let mut copied = DataRange::Literal;
+                        self.bulk(|poll| {
+                            copied = match leaf {
+                                DataRange::OneOf(literals) => {
+                                    DataRange::OneOf(poll.cloned(literals)?)
+                                }
+                                DataRange::Restriction(datatype, facets) => {
+                                    DataRange::Restriction(*datatype, poll.cloned(facets)?)
+                                }
+                                _ => leaf.clone(),
+                            };
+                            Ok(())
+                        })?;
+                        let mapped = RangeId(self.to.ranges.intern(copied));
                         self.ranges[next.0 as usize] = Some(mapped);
                         Some(mapped)
                     }
@@ -237,11 +250,11 @@ impl<'a> Import<'a> {
             };
             // Up through what waits, as far as it has every operand.
             loop {
-                let Some((_, range, done)) = waiting.last_mut() else {
+                let Some((src, done)) = waiting.last_mut() else {
                     return Ok(found.expect("the range is copied"));
                 };
                 done.extend(found.take());
-                let operands = match range {
+                let operands = match self.from.range(*src) {
                     DataRange::And(v) | DataRange::Or(v) => &v[..],
                     DataRange::Not(r) => std::slice::from_ref(r),
                     _ => &[],
@@ -250,9 +263,9 @@ impl<'a> Import<'a> {
                     next = operand;
                     break;
                 }
-                let (src, range, mut done) = waiting.pop().expect("a waiting range");
+                let (src, mut done) = waiting.pop().expect("a waiting range");
                 self.bulk(|poll| poll.canonical(&mut done))?;
-                let copy = match range {
+                let copy = match self.from.range(src) {
                     DataRange::And(_) => DataRange::And(done),
                     DataRange::Or(_) => DataRange::Or(done),
                     _ => DataRange::Not(done[0]),

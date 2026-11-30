@@ -91,6 +91,36 @@ fn ask(store: &StoreService, pattern: &str) -> (bool, String) {
     (String::from_utf8(out).unwrap().contains("true"), status)
 }
 
+/// Spec: reasoning-semantics.md §118. Off-RL U1 keeps the answers of a full
+/// rebuild after a real assertion insert and delete. The existential entails
+/// the domain membership for each member of the subclass.
+#[test]
+fn folded_upper_bound_matches_a_rebuild_after_insert_and_delete() {
+    let (store, pipeline) = opened(StoreConfig::in_memory());
+    commit(
+        &store,
+        &pipeline,
+        ":A rdfs:subClassOf [ a owl:Restriction ; owl:onProperty :p ; owl:someValuesFrom :B ] .
+         :p rdfs:domain :D . :a a :A . :b a :Seen .",
+    );
+    let check = |b_expected| {
+        let kept = super::upper_facts(&store, false).expect("the bound is available");
+        let rebuilt = super::upper_facts(&store, true).expect("the rebuild is available");
+        assert_eq!(kept, rebuilt);
+        assert!(ask(&store, ":a a :D").0);
+        assert_eq!(ask(&store, ":b a :D").0, b_expected);
+    };
+    check(false);
+    let base = store.current_revision();
+    commit(&store, &pipeline, ":b a :A .");
+    assert!(store.current_revision() > base);
+    check(true);
+    let inserted = store.current_revision();
+    update(&store, &pipeline, "DELETE DATA { :b a :A . }");
+    assert!(store.current_revision() > inserted);
+    check(false);
+}
+
 /// Two property names, then an equality of them: it makes them individuals too.
 #[test]
 fn a_later_equality_of_property_names_reads_again() {
@@ -175,8 +205,7 @@ fn deleting_the_literal_that_makes_a_property_data_valued_leaves_the_route() {
     assert!(update(&store, &pipeline, "DELETE DATA { :a :p 1 . }"));
     assert_ne!(store.dl_bounds().last, "rules");
     let snapshot = store.read_snapshot(None).unwrap();
-    let budget = Arc::new(nrese_exec::Budget::unlimited());
-    let read = super::source::read_snapshot(&snapshot, budget, &Default::default()).unwrap();
+    let read = super::source::read_snapshot(&snapshot, &Default::default(), &|| false).unwrap();
     assert!(
         read.diagnostics
             .iter()
