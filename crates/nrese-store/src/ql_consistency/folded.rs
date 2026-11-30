@@ -6,6 +6,7 @@ use nrese_owl::{Axiom, EntityKind, Folded, Ontology, OntologyData, Statement, Vo
 use nrese_rdf::NamedNodeRef;
 
 use super::admission::Prepared;
+use super::kept::{tree_bytes, tree_entry};
 use super::kernel::{Clause, Concept};
 use super::maintenance::Guard;
 use super::singleton::{Decline, Reduction};
@@ -97,7 +98,14 @@ pub(super) fn decide_with_witness(
         guard,
         singleton,
     };
-    inputs.collect(snapshot, evidence.as_ref(), stop)?;
+    let mut retained = Reservation::new(binding.budget);
+    inputs.collect(
+        snapshot,
+        evidence.as_ref(),
+        binding.budget,
+        &mut retained,
+        stop,
+    )?;
     let StoreWide {
         ontology,
         mut admission,
@@ -113,6 +121,7 @@ pub(super) fn decide_with_witness(
         binding.unresolved,
         Arc::clone(&evidence),
         &mut charge,
+        binding.budget.is_bounded().then_some(binding.budget),
         stop,
         hub_degree,
     )?;
@@ -155,10 +164,20 @@ impl StoreWide {
         &mut self,
         snapshot: &Snapshot,
         evidence: &dyn Evidence,
+        budget: &Budget,
+        retained: &mut Reservation<&Budget>,
         stop: &dyn Fn() -> bool,
     ) -> StoreResult<()> {
         let decode = |id| snapshot.decode(id);
         let name = |term| label(snapshot, term);
+        let coverage = self
+            .ontology
+            .sources
+            .iter()
+            .flatten()
+            .map(|source| source.triples.len())
+            .sum::<usize>();
+        let coverage_charge = reserve_scratch(budget, tree_bytes::<[Term; 3]>(coverage))?;
         let covered: BTreeSet<_> = self
             .ontology
             .sources
@@ -179,12 +198,14 @@ impl StoreWide {
             check_stop(stop)?;
             let [s, p, o] = statement.triple;
             if Some(p) == self.vocabulary.rdf_type && Some(o) == self.vocabulary.owl_ontology {
-                self.guard.note_header(s);
+                self.guard.note_header(s, retained)?;
             } else if !covered.contains(&statement.triple) && self.classify(statement).is_none() {
-                self.guard.note_unmapped(&self.ontology, statement.triple);
+                self.guard
+                    .note_unmapped_within(&self.ontology, statement.triple, retained)?;
             }
         }
         drop(covered);
+        drop(coverage_charge);
         for selected in &self.admission.selected_data {
             check_stop(stop)?;
             let Axiom::DataPropertyAssertion(property, _, term) =
@@ -199,11 +220,13 @@ impl StoreWide {
                 selected.value.as_ref(),
                 self.ontology.sources[selected.axiom].len(),
                 evidence,
-            );
+                retained,
+            )?;
         }
         let mut statements = scan().peekable();
         while let Some(first) = statements.next() {
             check_stop(stop)?;
+            let mut local = Reservation::new(budget);
             let s = first.triple[0];
             let mut owner = None;
             let mut data = Vec::new();
@@ -212,9 +235,15 @@ impl StoreWide {
                 check_stop(stop)?;
                 let kind = self.classify(first);
                 let mut support = BTreeSet::new();
+                if kind.is_some() {
+                    local.charge(tree_bytes::<Statement>(1))?;
+                }
                 support.extend(kind.map(|_| first));
                 while let Some(copy) = statements.next_if(|copy| copy.triple == first.triple) {
                     check_stop(stop)?;
+                    if kind.is_some() {
+                        local.charge(tree_entry::<Statement>())?;
+                    }
                     support.extend(kind.map(|_| copy));
                 }
                 if let Some(kind) = kind {
@@ -228,7 +257,8 @@ impl StoreWide {
                                 Concept::Named(name(o)),
                                 name_s.clone(),
                             ));
-                            self.keep_exception(premise, &decode);
+                            local.release(support_bytes(&premise));
+                            self.keep_exception(premise, &decode, retained)?;
                         }
                         Assertion::Object => {
                             premise.clauses.push(Clause::ObjectAssertion(
@@ -236,7 +266,8 @@ impl StoreWide {
                                 name_s.clone(),
                                 name(o),
                             ));
-                            self.keep_exception(premise, &decode);
+                            local.release(support_bytes(&premise));
+                            self.keep_exception(premise, &decode, retained)?;
                         }
                         Assertion::Data => {
                             if let Some(literal) = self.ontology.data.literals.get(&o) {
@@ -260,7 +291,9 @@ impl StoreWide {
                                         fact.value.as_ref(),
                                         copies,
                                         evidence,
-                                    );
+                                        retained,
+                                    )?;
+                                    local.charge(2 * size_of::<DataAssertion>())?;
                                     data.push(fact);
                                 } else {
                                     self.admission.reading.omissions.note(Cause::InvalidLiteral);
@@ -276,12 +309,12 @@ impl StoreWide {
             if !data.is_empty() {
                 let owner = owner.expect("a classified data assertion has an owner");
                 data.extend(self.admission.data.remove(&owner).into_iter().flatten());
-                self.read_data(&owner, data, evidence, &name, &decode);
+                self.read_data(&owner, data, evidence, &name, &decode, retained)?;
             }
         }
         for (owner, data) in std::mem::take(&mut self.admission.data) {
             check_stop(stop)?;
-            self.read_data(&owner, data, evidence, &name, &decode);
+            self.read_data(&owner, data, evidence, &name, &decode, retained)?;
         }
         Ok(())
     }
@@ -293,11 +326,13 @@ impl StoreWide {
         evidence: &dyn Evidence,
         name: &dyn Fn(Term) -> String,
         decode: &dyn Fn(TermId) -> Option<RdfTerm>,
-    ) {
+        retained: &mut Reservation<&Budget>,
+    ) -> StoreResult<()> {
         let mut reading = admission::Reading::default();
         self.admission
             .checks
             .at_source(&mut reading, owner, data, evidence, name);
+        retained.charge(reading.omissions.heap())?;
         self.admission
             .reading
             .omissions
@@ -309,15 +344,33 @@ impl StoreWide {
             .values
             .extend(reading.omissions.values);
         for premise in reading.premises {
-            self.keep_exception(premise, decode);
+            self.keep_exception(premise, decode, retained)?;
         }
+        Ok(())
     }
 
-    fn keep_exception(&mut self, premise: Premise, decode: &dyn Fn(TermId) -> Option<RdfTerm>) {
+    fn keep_exception(
+        &mut self,
+        premise: Premise,
+        decode: &dyn Fn(TermId) -> Option<RdfTerm>,
+        retained: &mut Reservation<&Budget>,
+    ) -> StoreResult<()> {
         if !self.guard.replays(&premise, decode) {
+            retained.charge(2 * size_of::<Premise>() + premise.heap())?;
             self.admission.reading.premises.push(premise);
         }
+        Ok(())
     }
+}
+
+fn support_bytes(premise: &Premise) -> usize {
+    tree_bytes::<Statement>(1) + (premise.support.len() - 1) * tree_entry::<Statement>()
+}
+
+fn reserve_scratch(budget: &Budget, bytes: usize) -> StoreResult<Reservation<&Budget>> {
+    let mut reservation = Reservation::new(budget);
+    reservation.charge(bytes)?;
+    Ok(reservation)
 }
 
 fn label(snapshot: &Snapshot, term: Term) -> String {
@@ -335,12 +388,17 @@ fn reduce(
     value: Option<&nrese_xsd::owl::Value>,
     copies: usize,
     evidence: &dyn Evidence,
-) {
-    if let Ok(reduction) = singleton
-        && let Err(decline) = reduction.assertion(property, term, value, copies, evidence)
-    {
-        *singleton = Err(decline);
+    retained: &mut Reservation<&Budget>,
+) -> StoreResult<()> {
+    if let Ok(reduction) = singleton {
+        if let Some(value) = value {
+            retained.charge(reduction.assertion_bytes(property, term, value))?;
+        }
+        if let Err(decline) = reduction.assertion(property, term, value, copies, evidence) {
+            *singleton = Err(decline);
+        }
     }
+    Ok(())
 }
 
 pub(super) fn into_ontology(folded: Folded) -> Ontology {

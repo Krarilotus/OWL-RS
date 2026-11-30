@@ -15,6 +15,8 @@ mod stored;
 mod witness;
 
 #[cfg(test)]
+mod folded_tests;
+#[cfg(test)]
 mod retention_tests;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -217,6 +219,7 @@ impl std::ops::Deref for QlAssessment {
     }
 }
 
+#[cfg_attr(test, derive(Debug, PartialEq, Eq))]
 pub(crate) enum Refutation {
     Clash(nrese_reasoner::RejectExplanation),
     NoClash,
@@ -420,6 +423,26 @@ impl QlAssessment {
         assert_eq!(self.unresolved, fresh.unresolved, "QL imports");
         assert_eq!(self.keys, fresh.keys, "QL repair keys");
         assert_eq!(self.supports, fresh.supports, "QL repair key supports");
+    }
+
+    #[cfg(test)]
+    fn assert_reference(&self, expected: &Self, at: &Snapshot) {
+        self.assert_fresh(expected);
+        assert_eq!(self.invalid, expected.invalid, "QL lexical witness");
+        if let (Some(actual), Some(expected)) = (self.clash(), expected.clash()) {
+            assert_eq!(actual.keys, expected.keys, "QL proof keys");
+            for key in &actual.keys {
+                assert_eq!(
+                    actual.state.certificate_evidence(&actual.at, key),
+                    expected.state.certificate_evidence(&expected.at, key),
+                    "QL certificate evidence for {key:?}"
+                );
+            }
+        }
+        if let (Some(actual), Some(expected)) = (&self.state, &expected.state) {
+            actual.assert_inputs(expected);
+            actual.assert_hub_records(expected, at);
+        }
     }
 
     pub(crate) fn status(&self) -> crate::ConsistencyStatus {

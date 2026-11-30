@@ -1281,7 +1281,7 @@ fn a_local_contradiction_certifies_beside_an_unresolved_import() {
 }
 
 #[test]
-fn cancelled_or_budget_refused_assessment_returns_a_resource_error() {
+fn cancelled_assessment_stops_and_a_refused_fit_marks_memory() {
     let snapshot = dataset([":A a owl:Class ."]);
     let budget = Budget::unlimited();
     let empty = BTreeSet::new();
@@ -1300,12 +1300,8 @@ fn cancelled_or_budget_refused_assessment_returns_a_resource_error() {
         unresolved: &empty,
         custom_rules: false,
     };
-    assert!(
-        decide(&snapshot, binding, &|| false)
-            .unwrap_err()
-            .memory_refusal()
-            .is_some()
-    );
+    let result = decide(&snapshot, binding, &|| false).unwrap();
+    assert!(result.stopped_for_memory());
 }
 
 #[test]

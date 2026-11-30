@@ -48,6 +48,7 @@ pub(super) fn decide_with_witness(
         binding.unresolved,
         Arc::clone(&evidence),
         &mut charge,
+        None,
         stop,
         hub_degree,
     );

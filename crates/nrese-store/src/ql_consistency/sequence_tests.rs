@@ -122,9 +122,8 @@ fn replay(mixed: usize, deletions: usize, shortcut_floor: usize, hub_degree: usi
                     }
                 };
                 let same = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    fresh.assert_fresh(&reference);
-                    next.assert_fresh(&reference);
-                    assert_hubs(&next, &reference, &pending);
+                    fresh.assert_reference(&reference, &pending);
+                    next.assert_reference(&reference, &pending);
                     assert_oracle(&next, &pending, binding());
                 }));
                 assert!(same.is_ok(), "seed {seed}, batch {batch}");

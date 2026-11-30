@@ -394,6 +394,7 @@ impl State {
         at: &Snapshot,
         proof: bool,
         charge: &mut BuildCharge,
+        scratch: Option<&Budget>,
         stop: &dyn Fn() -> bool,
     ) -> StoreResult<KeySupports> {
         let mut keys = KeySupports::new();
@@ -430,6 +431,7 @@ impl State {
                 .or_else(|| name.as_deref().map(singleton));
             let mut source = Source::default();
             let mut pairs = ABox::default();
+            let mut binding = scratch.map(Reservation::new);
             while let Some((quad, from_incoming)) = outgoing
                 .next_if(|q| q.subject == id)
                 .map(|q| (q, false))
@@ -447,6 +449,7 @@ impl State {
                     )
                     && subjects(&clause).any(|subject| subject == name)
                 {
+                    charge_fact(&mut binding, &clause)?;
                     source.record(name, &clause);
                     if let Clause::ObjectAssertion(property, a, b) = &clause
                         && id <= quad.subject
@@ -466,6 +469,7 @@ impl State {
                     proof,
                     &mut keys,
                     charge,
+                    &mut binding,
                     stop,
                 )?;
             }
@@ -481,6 +485,7 @@ impl State {
                 proof,
                 &mut keys,
                 charge,
+                &mut scratch.map(Reservation::new),
                 stop,
             )?;
         }
@@ -498,11 +503,13 @@ impl State {
         proof: bool,
         keys: &mut KeySupports,
         charge: &mut BuildCharge,
+        binding: &mut Option<Reservation<&Budget>>,
         stop: &dyn Fn() -> bool,
     ) -> StoreResult<()> {
         let name = source_name(key);
         for clause in self.fixed_clauses(key, proof) {
             check_stop(stop)?;
+            charge_fact(binding, clause)?;
             match clause {
                 Clause::ObjectAssertion(property, a, b) => {
                     let other = if a == name { b } else { a };
@@ -575,4 +582,13 @@ impl State {
         }
         (statements, reads)
     }
+}
+
+fn charge_fact(binding: &mut Option<Reservation<&Budget>>, clause: &Clause) -> StoreResult<()> {
+    if let Some(binding) = binding {
+        // A local atom and its closure entry, and the pair's endpoints and
+        // role if this binding owns the edge.
+        binding.charge(4 * (tree_entry::<(Atom, usize)>() + clause.heap()))?;
+    }
+    Ok(())
 }

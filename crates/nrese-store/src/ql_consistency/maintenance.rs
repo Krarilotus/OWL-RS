@@ -6,8 +6,10 @@ use std::sync::Arc;
 
 use nrese_engine::{EncodedQuad, Snapshot, TermId, TermKind, Transaction};
 use nrese_exec::{Budget, Reservation};
+#[cfg(test)]
+use nrese_owl::Ontology;
 use nrese_owl::mapping::ReadView;
-use nrese_owl::{Axiom, EntityKind, Ontology, Statement, Term};
+use nrese_owl::{Axiom, EntityKind, Statement, Term};
 use nrese_rdf::{
     NamedOrBlankNode, Term as RdfTerm, Triple,
     vocab::{owl, rdf},
@@ -152,15 +154,42 @@ impl Guard {
         guard
     }
 
-    pub(super) fn note_unmapped(&mut self, ontology: &ReadView, triple: [Term; 3]) {
+    #[cfg(test)]
+    fn note_unmapped(&mut self, ontology: &ReadView, triple: [Term; 3]) {
         let [_, predicate, _] = triple;
         if !ontology.annotation_uses.contains(&predicate) && !ontology.shacl.contains(&predicate) {
             self.footprints.extend(triple);
         }
     }
 
-    pub(super) fn note_header(&mut self, term: Term) {
+    pub(super) fn note_unmapped_within(
+        &mut self,
+        ontology: &ReadView,
+        triple: [Term; 3],
+        charge: &mut Reservation<&Budget>,
+    ) -> StoreResult<()> {
+        let [_, predicate, _] = triple;
+        if !ontology.annotation_uses.contains(&predicate) && !ontology.shacl.contains(&predicate) {
+            for term in triple {
+                if !self.footprints.contains(&term) {
+                    charge.charge(super::kept::tree_entry::<Term>())?;
+                    self.footprints.insert(term);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn note_header(
+        &mut self,
+        term: Term,
+        charge: &mut Reservation<&Budget>,
+    ) -> StoreResult<()> {
+        if !self.headers.contains(&term) {
+            charge.charge(super::kept::tree_entry::<Term>())?;
+        }
         self.headers.insert(term);
+        Ok(())
     }
 
     pub(super) fn add_unstable(&mut self, unstable: BTreeSet<Term>) {
@@ -479,6 +508,7 @@ impl State {
         unresolved: &BTreeSet<TermId>,
         evidence: Arc<dyn Evidence>,
         kept_charge: &mut BuildCharge,
+        scratch: Option<&Budget>,
         stop: &dyn Fn() -> bool,
         hub_degree: usize,
     ) -> StoreResult<(Self, KeySupports, Option<ClashCertificate>)> {
@@ -572,11 +602,11 @@ impl State {
             model: None,
             decline: None,
         };
-        let supports = state.stream(at, false, kept_charge, stop)?;
+        let supports = state.stream(at, false, kept_charge, scratch, stop)?;
         let proof_keys = if supports.is_empty() {
             KeySupports::new()
         } else if state.schema.proof_kernel.is_some() {
-            state.stream(at, true, kept_charge, stop)?
+            state.stream(at, true, kept_charge, scratch, stop)?
         } else {
             supports.clone()
         };
@@ -1066,6 +1096,21 @@ impl State {
 
     pub(super) fn kept_budget(&self) -> &Arc<Budget> {
         &self.schema.kept_budget
+    }
+
+    #[cfg(test)]
+    pub(super) fn assert_inputs(&self, fresh: &Self) {
+        assert_eq!(self.kernel(false), fresh.kernel(false), "full QL kernel");
+        assert_eq!(self.kernel(true), fresh.kernel(true), "proof QL kernel");
+        assert_eq!(self.decline, fresh.decline, "singleton decline");
+        assert_eq!(
+            self.model.is_some(),
+            fresh.model.is_some(),
+            "singleton state"
+        );
+        if let (Some(actual), Some(expected)) = (&self.model, &fresh.model) {
+            actual.assert_rows(expected);
+        }
     }
 
     #[cfg(test)]

@@ -495,6 +495,32 @@ pub(super) struct Checked {
 
 impl Checked {
     #[cfg(test)]
+    pub(super) fn assert_rows(&self, fresh: &Self) {
+        let actual = self.rows.iter().map(|(p, row)| (p, &row.supports));
+        let expected = fresh.rows.iter().map(|(p, row)| (p, &row.supports));
+        assert!(actual.eq(expected), "singleton value and lexical supports");
+        assert_eq!(self.plan.recipe, fresh.plan.recipe, "singleton recipe");
+        assert_eq!(self.plan.bounds, fresh.plan.bounds, "singleton bounds");
+        assert_eq!(
+            self.plan.witnesses, fresh.plan.witnesses,
+            "singleton witnesses"
+        );
+        assert_eq!(self.failures, fresh.failures, "singleton range failures");
+        assert_eq!(
+            self.exceeded_bounds, fresh.exceeded_bounds,
+            "singleton bound failures"
+        );
+        assert_eq!(
+            self.missing_identity, fresh.missing_identity,
+            "singleton identity gaps"
+        );
+        assert_eq!(
+            self.difference_supports, fresh.difference_supports,
+            "singleton differences"
+        );
+    }
+
+    #[cfg(test)]
     pub(super) fn bounded_values(&self, property: Term) -> BTreeSet<Value> {
         self.rows
             .get(&property)
@@ -748,6 +774,32 @@ pub(super) struct Reduction {
 }
 
 impl Reduction {
+    pub(super) fn assertion_bytes(&self, property: Term, term: Term, value: &Value) -> usize {
+        use super::kept::{tree_bytes, tree_entry};
+        self.draft
+            .projected_bounds
+            .get(&property)
+            .into_iter()
+            .flatten()
+            .map(|target| {
+                let row = self.draft.rows.get(target);
+                let lexical = row.and_then(|row| row.supports.get(value));
+                let mut bytes = if row.is_none() {
+                    tree_bytes::<(Term, Row)>(1)
+                } else {
+                    0
+                };
+                if lexical.is_none() {
+                    bytes += tree_bytes::<(Value, BTreeMap<Term, usize>)>(1) + value.heap();
+                }
+                if lexical.is_none_or(|terms| !terms.contains_key(&term)) {
+                    bytes += tree_bytes::<(Term, usize)>(1) + tree_entry::<(Term, Term)>();
+                }
+                bytes
+            })
+            .sum()
+    }
+
     pub(super) fn new(
         ontology: &Ontology,
         snapshot: &Snapshot,
