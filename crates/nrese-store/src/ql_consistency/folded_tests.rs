@@ -3,7 +3,7 @@ use super::*;
 use nrese_rdf_io::{RdfFormat, RdfParser};
 
 #[test]
-fn a_blank_restriction_fixture_needs_more_than_the_folded_read_estimate() {
+fn the_fresh_assessment_refuses_when_the_folded_read_outgrows_its_budget() {
     use std::fmt::Write as _;
 
     let mut body = String::from(":p a owl:ObjectProperty .\n");
@@ -15,21 +15,35 @@ fn a_blank_restriction_fixture_needs_more_than_the_folded_read_estimate() {
         .unwrap();
     }
     let at = super::tests::dataset([body]);
-    let asserted = at.len_in(nrese_engine::ReadModel::Asserted);
-    let (read, context) =
-        source::fold_snapshot_with_context(&at, &Treatments::default(), &|| false).unwrap();
-    let mut poll = nrese_owl::Poll::unstopped();
-    let ontology = nrese_owl::bytes::folded_body_bytes_within(&read.ontology, &mut poll).unwrap();
-    let context = context.allocated_bytes();
-    let summary = nrese_owl::bytes::folded_assertion_bytes(&read.ontology.assertions);
-    let estimate = 42 * asserted as usize;
-    eprintln!(
-        "blank restrictions: asserted {asserted}, old estimate {estimate} B, ontology {ontology} B, context {context} B, assertion summary {summary} B"
+    let imports = BTreeSet::new();
+    let assess = |limit| {
+        let budget = Budget::new(limit);
+        let kept = BuildCharge::start(&at, Arc::new(Budget::unlimited()))
+            .unwrap()
+            .unwrap();
+        folded::decide_with_witness(
+            &at,
+            Binding {
+                budget: &budget,
+                unresolved: &imports,
+                custom_rules: false,
+            },
+            &|| false,
+            None,
+            kept,
+            crate::config::DEFAULT_QL_HUB_DEGREE,
+        )
+    };
+    // The initial estimate fits, but the completed folded read must fit before
+    // admission can proceed. On this fixture those charges are 172 KB and 784 KB.
+    let result = assess(768_000);
+    let refusal = result.as_ref().err().and_then(StoreError::memory_refusal);
+    assert_eq!(
+        refusal.map(|refusal| refusal.used),
+        Some(42 * 4_097),
+        "the completed folded read should refuse the smaller budget while only the initial estimate is held: {refusal:?}"
     );
-    assert!(
-        ontology + context > estimate,
-        "the completed reading exceeds the pre-read estimate"
-    );
+    assert!(assess(4 << 20).is_ok());
 }
 
 #[test]
