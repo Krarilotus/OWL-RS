@@ -67,6 +67,8 @@ mod optimise_tests;
 #[cfg(test)]
 mod overlap_tests;
 #[cfg(test)]
+mod parallel_refusal_tests;
+#[cfg(test)]
 mod pass_fallback_tests;
 pub(crate) mod ql;
 mod ranges;

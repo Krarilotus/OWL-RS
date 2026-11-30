@@ -20,7 +20,7 @@ use nrese_sparql_syntax::{Query, SparqlParser};
 const XSD_DOUBLE: &str = "<http://www.w3.org/2001/XMLSchema#double>";
 
 /// `SELECT ?g (aggregates) … GROUP BY ?g` over VALUES rows `(g v)`.
-fn grouped(values: &[(u32, u32)], aggregates: &str) -> String {
+pub(super) fn grouped(values: &[(u32, u32)], aggregates: &str) -> String {
     let rows: String = values.iter().map(|(g, v)| format!("({g} {v}) ")).collect();
     format!("SELECT ?g {aggregates} WHERE {{ VALUES (?g ?v) {{ {rows}}} }} GROUP BY ?g")
 }
@@ -35,7 +35,7 @@ fn single() -> Vec<(u32, u32)> {
     (0..4_096).map(|g| (g, g)).collect()
 }
 
-fn options(limit: Option<usize>) -> QueryOptions {
+pub(super) fn options(limit: Option<usize>) -> QueryOptions {
     QueryOptions {
         as_written: true,
         resources: crate::Resources {
@@ -46,7 +46,7 @@ fn options(limit: Option<usize>) -> QueryOptions {
     }
 }
 
-fn snapshot() -> Snapshot {
+pub(super) fn snapshot() -> Snapshot {
     let config = EngineConfig {
         background_maintenance: false,
         ..EngineConfig::default()
@@ -311,7 +311,7 @@ fn a_refused_pass_releases_decoded_inputs_before_the_per_column_route() {
 /// `i % 4096`. Enough rows that the per-column route aggregates in parallel, each worker
 /// decoding into a cache of its own ([`Decoder`]); few enough distinct values that the
 /// numeric pass decodes them into the query's ([`Context::term`]).
-fn repeated() -> Vec<(u32, u32)> {
+pub(super) fn repeated() -> Vec<(u32, u32)> {
     (0..20_480).map(|i| (i % 4_096, i % 8_192)).collect()
 }
 
