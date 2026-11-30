@@ -5,9 +5,11 @@ use std::sync::atomic::Ordering::Relaxed;
 use nrese_exec::{Budget, BudgetExceeded, ChargedVec, Reservation};
 
 use super::compaction::merge_triples;
-use super::{CompactionPolicy, IndexVersion, Layout, Run};
-use crate::quad::{AccessPlan, EncodedQuad, QuadPattern};
+use super::run::PermutationRun;
+use super::{CompactionPolicy, IndexVersion, Layout, QuadScan, Run};
+use crate::quad::{AccessPlan, EncodedQuad, Key, Permutation, QuadPattern};
 use crate::term::ChargedArc;
+use crate::visit::{Account, Ledger};
 use crate::{Stopped, TermId, Visitor};
 
 type Triple = [u64; 3];
@@ -273,14 +275,38 @@ impl TripleVersion {
         visit: Visitor<'v>,
     ) -> Result<impl Iterator<Item = Result<Triple, Stopped>> + use<'a, 'v>, Stopped> {
         let plan = AccessPlan::for_pattern(&pattern(bound));
-        let mut scan = self.0.index.scan_plan_counted(&plan, visit)?;
+        let index = &self.0.index;
+        let mut scan = if let ([run], [Some(_), Some(_), _]) = (index.runs(), bound) {
+            let run = run.permutation(Permutation::Spog);
+            let mut ledger = Ledger::new(visit);
+            let at = run
+                .keys
+                .bound_counted(&plan.low, &mut ledger)
+                .ok_or(Stopped)?;
+            #[cfg(any(test, all(feature = "witness", debug_assertions)))]
+            crate::witness::add(crate::witness::Site::RunProbes, 1);
+            CountedTripleScan::Bounded(BoundedScan {
+                run,
+                at,
+                high: plan.high,
+                ledger,
+            })
+        } else {
+            CountedTripleScan::Merge(index.scan_plan_counted(&plan, visit)?)
+        };
         let mut stopped = false;
         Ok(std::iter::from_fn(move || {
             if stopped {
                 return None;
             }
-            match scan.next_counted(visit) {
-                Ok(next) => next.map(|quad| Ok(triple(quad))),
+            let next = match &mut scan {
+                CountedTripleScan::Merge(scan) => {
+                    scan.next_counted(visit).map(|next| next.map(triple))
+                }
+                CountedTripleScan::Bounded(scan) => scan.next(),
+            };
+            match next {
+                Ok(next) => next.map(Ok),
                 Err(error) => {
                     stopped = true;
                     Some(Err(error))
@@ -299,6 +325,46 @@ impl TripleVersion {
             .next()
             .transpose()?
             .is_some())
+    }
+}
+
+enum CountedTripleScan<'a, 'v> {
+    Merge(QuadScan<'a>),
+    Bounded(BoundedScan<'a, 'v>),
+}
+
+/// One seek for a subject/predicate bound on one SPOG run. The next key also tests
+/// the upper bound, so a caller that needs only a few triples pays for only those steps.
+struct BoundedScan<'a, 'v> {
+    run: &'a PermutationRun,
+    at: usize,
+    high: Key,
+    ledger: Ledger<'v>,
+}
+
+impl BoundedScan<'_, '_> {
+    #[inline]
+    fn next(&mut self) -> Result<Option<Triple>, Stopped> {
+        loop {
+            if !self.ledger.take(4) {
+                return Err(Stopped);
+            }
+            if self.at == self.run.keys.len() {
+                return Ok(None);
+            }
+            let key = self.run.keys.get(self.at);
+            if key > self.high {
+                self.at = self.run.keys.len();
+                return Ok(None);
+            }
+            #[cfg(any(test, all(feature = "witness", debug_assertions)))]
+            crate::witness::add(crate::witness::Site::ScanSteps, 1);
+            let deleted = self.run.is_tombstone(self.at);
+            self.at += 1;
+            if !deleted {
+                return Ok(Some([key[0], key[1], key[2]]));
+            }
+        }
     }
 }
 
