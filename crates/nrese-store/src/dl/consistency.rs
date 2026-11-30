@@ -9,7 +9,7 @@ use nrese_dl::tableau;
 use nrese_engine::{EncodedQuad, PendingView, QuadPattern, ReadModel, TermId, TermKind};
 use nrese_exec::Stop;
 use nrese_exec::workers::Workers;
-use nrese_owl::{Ontology, Poll};
+use nrese_owl::{Ontology, Poll, ReadView};
 
 /// What a consistency check found: the DL engines' one verdict, which classification
 /// states too.
@@ -81,7 +81,7 @@ pub fn left_out_within(ontology: &Ontology, poll: &mut Poll<'_>) -> Result<Optio
 /// [`left_out`]'s sentence, of the diagnostics `which` picks, its terms as `name` writes them;
 /// each diagnostic a unit of `poll`'s.
 pub(crate) fn left_out_by(
-    ontology: &Ontology,
+    ontology: &ReadView,
     which: fn(&nrese_owl::Diagnostic) -> bool,
     name: &dyn Fn(u64) -> String,
     poll: &mut Poll<'_>,
@@ -98,7 +98,7 @@ pub(crate) fn left_out_by(
 /// The first of `ontology`'s diagnostics `which` picks, and how many it picks; each
 /// diagnostic a unit of `poll`'s.
 pub(crate) fn first_of<'o>(
-    ontology: &'o Ontology,
+    ontology: &'o ReadView,
     which: impl Fn(&nrese_owl::Diagnostic) -> bool,
     poll: &mut Poll<'_>,
 ) -> Result<Option<(&'o nrese_owl::Diagnostic, usize)>, Stop> {
@@ -163,7 +163,6 @@ pub(crate) fn check_naming(
     budget: &Budget,
     name: &dyn Fn(u64) -> String,
 ) -> Checked {
-    debug_assert!(matches!(ontology.assertions, nrese_owl::Assertions::Stored));
     let started = Instant::now();
     let mut checked = check_read(ontology, budget);
     checked.elapsed = started.elapsed();
@@ -214,7 +213,6 @@ pub(crate) fn check_after_assertions(
     touched: &std::collections::HashSet<u64>,
     budget: &Budget,
 ) -> Option<Checked> {
-    debug_assert!(matches!(ontology.assertions, nrese_owl::Assertions::Stored));
     let started = Instant::now();
     if left_out(ontology).is_some() || joined_kinds(ontology, &nameless).is_some() {
         return None;

@@ -3,8 +3,8 @@
 //! three, and a class is no datatype. Each kind a name has comes from its declarations (and
 //! the built-in ones of Table 5) and from every place an axiom, a class expression, a data
 //! range or a rule atom puts it, each named below by an exhaustive match; an annotation
-//! property's from the statements read past as annotations ([`Ontology::annotation_uses`]),
-//! by an axiom where an annotation axiom names it ([`Ontology::annotation_axioms`]).
+//! property's from the statements read past as annotations ([`crate::Ontology::annotation_uses`]),
+//! by an axiom where an annotation axiom names it ([`crate::Ontology::annotation_axioms`]).
 //! Individuals take part in no constraint: a name may be an individual and anything else
 //! (punning).
 //!
@@ -14,7 +14,7 @@
 use std::collections::{BTreeMap, HashSet};
 
 use crate::Diagnostic;
-use crate::mapping::{Ontology, Terms};
+use crate::mapping::{ReadView, Terms};
 use crate::membership::Membership;
 use crate::model::{Axiom, ClassExpr, DataRange, EntityKind, ExprId, ObjProp, RangeId, Term};
 use crate::rules::Atom;
@@ -42,14 +42,14 @@ pub const PAIRS: [[EntityKind; 2]; 4] = [
 ];
 
 /// Every name of `ontology` used as two kinds of a pair of [`PAIRS`], by term, then pair.
-pub fn two_kinds(ontology: &Ontology) -> Vec<TwoKinds> {
+pub fn two_kinds(ontology: &ReadView) -> Vec<TwoKinds> {
     check(ontology, None, &mut crate::Poll::unstopped())
         .expect("never stops")
         .0
 }
 
 pub(crate) fn check(
-    ontology: &Ontology,
+    ontology: &ReadView,
     terms: Option<&dyn Terms>,
     poll: &mut crate::Poll<'_>,
 ) -> Result<(Vec<TwoKinds>, Vec<Diagnostic>), nrese_exec::Stop> {
@@ -60,7 +60,7 @@ pub(crate) fn check(
         ranges: HashSet::new(),
         membership: terms.map(|terms| Membership::new(ontology, terms)),
     };
-    if let crate::Assertions::Folded(folded) = &ontology.assertions {
+    if let Some(folded) = ontology.folded_assertions() {
         for &class in &folded.classes {
             poll.tick(1)?;
             check.mark(class, EntityKind::Class, false);
@@ -149,7 +149,7 @@ fn bit(kind: EntityKind) -> u8 {
 }
 
 struct Check<'o> {
-    o: &'o Ontology,
+    o: &'o ReadView,
     uses: BTreeMap<Term, Uses>,
     /// The class expressions and data ranges walked from an axiom ([`Self::expression`]).
     classes: HashSet<ExprId>,

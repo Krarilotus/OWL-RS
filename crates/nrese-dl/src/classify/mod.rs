@@ -278,7 +278,6 @@ pub(crate) fn trace(what: &str) {
 
 /// Classifies `ontology`.
 pub fn classify(ontology: &Ontology, options: &Options) -> Taxonomy {
-    debug_assert!(matches!(ontology.assertions, nrese_owl::Assertions::Stored));
     let started = Instant::now();
     let deadline = Deadline::new(options.timeout);
     let classes = crate::context::signature(ontology);

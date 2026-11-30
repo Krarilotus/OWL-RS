@@ -113,12 +113,13 @@ fn saturate(
     workers: &nrese_exec::workers::Workers,
     cancel: Option<crate::Cancel>,
 ) -> Option<Lower> {
-    let build = |part: &[usize]| Normalised {
-        clauses: part.iter().map(|&i| n.clauses[i].clone()).collect(),
-        fresh: n.fresh.clone(),
-        classes: n.classes.clone(),
-        ranges: n.ranges.clone(),
-        ..Normalised::default()
+    let build = |part: &[usize]| {
+        let mut subset = Normalised::default();
+        subset.clauses = part.iter().map(|&i| n.clauses[i].clone()).collect();
+        subset.fresh = n.fresh.clone();
+        subset.classes = n.classes.clone();
+        subset.ranges = n.ranges.clone();
+        subset
     };
     for _ in 0..RETRIES {
         let why = match crate::context::saturate_normalised(

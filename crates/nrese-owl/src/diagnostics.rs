@@ -4,7 +4,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 
-use crate::mapping::{Ontology, Terms};
+use crate::mapping::{OntologyData, ReadView, Terms};
 use crate::model::{Axiom, Characteristic, ClassExpr, EntityKind, Interner, ObjProp, Term};
 
 /// What the store does with a part of the data that breaks the premise of the OWL 2 RL rules'
@@ -71,7 +71,7 @@ impl Default for Treatments {
     }
 }
 
-impl Ontology {
+impl<A: ?Sized> OntologyData<A> {
     /// Gives each name of two kinds and each unused structure its kind's treatment (the readers
     /// give the defaults).
     pub fn treat(&mut self, treatments: &Treatments) {
@@ -138,7 +138,7 @@ pub enum Diagnostic {
     },
     /// A global restriction of OWL 2 DL broken: a non-simple property where only simple
     /// ones may be (cardinalities, `Self`, functional, inverse-functional, irreflexive,
-    /// asymmetric, disjoint properties). `axiom` indexes [`Ontology::axioms`].
+    /// asymmetric, disjoint properties). `axiom` indexes [`crate::Ontology::axioms`].
     NonSimpleProperty {
         property: Term,
         axiom: usize,
@@ -178,7 +178,7 @@ pub enum Diagnostic {
     /// Structural Specification* §2.4): the axioms that do are left out.
     Reserved { term: Term },
     /// A DL-safe rule (SWRL, not OWL 2: *OWL 2 Structural Specification* §9 has no rule
-    /// axiom), kept in [`Ontology::rules`] at this index.
+    /// axiom), kept in [`crate::Ontology::rules`] at this index.
     Rule { rule: usize },
 }
 
@@ -388,7 +388,7 @@ impl Diagnostic {
 /// `owl:topObjectProperty` and `owl:bottomObjectProperty`. The bottom seed belongs to
 /// the stored ontology's membership check.
 pub(crate) fn check_global_restrictions(
-    ontology: &Ontology,
+    ontology: &ReadView,
     membership: bool,
     out: &mut Vec<Diagnostic>,
 ) {
@@ -514,7 +514,7 @@ pub(crate) fn check_global_restrictions(
 }
 
 /// The first impossible pair in the least strict order required by §11.2.
-fn impossible_role_order(ontology: &Ontology) -> Option<(ObjProp, ObjProp)> {
+fn impossible_role_order(ontology: &ReadView) -> Option<(ObjProp, ObjProp)> {
     let top = ontology.builtin.top_object.map(ObjProp::Named);
     let mut pairs = VecDeque::new();
     for axiom in &ontology.axioms {
@@ -658,7 +658,7 @@ fn class_children(expr: &ClassExpr) -> &[crate::ExprId] {
 // Child-before-parent: Interner::intern is append-only and immutable (model.rs:211-219), the RDF
 // reader guards against cycles (mapping.rs:1205-1210), and the importer interns children first.
 fn build_non_simple_memo(
-    ontology: &Ontology,
+    ontology: &ReadView,
     needing: &HashMap<u32, (Term, &'static str)>,
 ) -> Vec<u32> {
     let n = ontology.classes.len();
@@ -751,7 +751,7 @@ pub fn reserved_vocabulary(iri: &str) -> bool {
 /// follows from the rest still follows. Terms whose IRI the source doesn't give
 /// ([`Terms::iri_text`]) aren't checked.
 pub(crate) fn leave_out_reserved(
-    ontology: &mut Ontology,
+    ontology: &mut ReadView,
     terms: &dyn Terms,
     poll: &mut crate::Poll<'_>,
 ) -> Result<(), nrese_exec::Stop> {
@@ -837,9 +837,9 @@ pub(crate) fn reserved_in(
 /// Reports each reserved name a nominal or a `hasValue` puts where an individual goes, which
 /// the reader read no axiom of, once: an expression stays interned where the axiom using it is
 /// left out, or the structure around it rejected after it was read (a disjoint union of one
-/// class), and [`Ontology::named_individuals`], which the DL engines realise, leaves out what
+/// class), and [`crate::Ontology::named_individuals`], which the DL engines realise, leaves out what
 /// is reported so.
-pub(crate) fn report_reserved_in_expressions(ontology: &mut Ontology, terms: &dyn Terms) {
+pub(crate) fn report_reserved_in_expressions(ontology: &mut ReadView, terms: &dyn Terms) {
     let mut met: HashSet<Term> = (ontology.diagnostics.iter())
         .filter_map(|d| match *d {
             Diagnostic::Reserved { term } => Some(term),
@@ -986,6 +986,7 @@ fn entities_of<'w>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::Ontology;
     use crate::model::ExprId;
 
     /// Spec (Structural Specification §11.2): memoising non-simple-property reachability

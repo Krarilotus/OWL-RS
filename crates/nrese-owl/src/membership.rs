@@ -2,11 +2,11 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
-use crate::{Axiom, DataRange, Diagnostic, Ontology, RangeId, Term, Terms};
+use crate::{Axiom, DataRange, Diagnostic, RangeId, ReadView, Term, Terms};
 
 /// Runs OWL 2 DL membership and typing checks over `ontology`, returning
 /// findings without mutating it.
-pub fn membership(ontology: &Ontology, terms: &dyn Terms) -> Vec<Diagnostic> {
+pub fn membership(ontology: &ReadView, terms: &dyn Terms) -> Vec<Diagnostic> {
     let mut found = Vec::new();
     crate::diagnostics::check_global_restrictions(ontology, true, &mut found);
     let (two_kinds, more) =
@@ -28,7 +28,7 @@ pub fn membership(ontology: &Ontology, terms: &dyn Terms) -> Vec<Diagnostic> {
 }
 
 pub(crate) struct Membership<'a> {
-    ontology: &'a Ontology,
+    ontology: &'a ReadView,
     terms: &'a dyn Terms,
     pub(crate) axiom: usize,
     pub(crate) occurs: BTreeMap<Term, usize>,
@@ -37,7 +37,7 @@ pub(crate) struct Membership<'a> {
 }
 
 impl<'a> Membership<'a> {
-    pub(crate) fn new(ontology: &'a Ontology, terms: &'a dyn Terms) -> Self {
+    pub(crate) fn new(ontology: &'a ReadView, terms: &'a dyn Terms) -> Self {
         Self {
             ontology,
             terms,
@@ -158,7 +158,7 @@ fn root(sets: &mut HashMap<Term, (Term, usize, Option<usize>)>, mut node: Term) 
     }
 }
 
-fn anonymous(ontology: &Ontology, found: &mut Vec<Diagnostic>) {
+fn anonymous(ontology: &ReadView, found: &mut Vec<Diagnostic>) {
     if ontology.anonymous.is_empty() {
         return;
     }

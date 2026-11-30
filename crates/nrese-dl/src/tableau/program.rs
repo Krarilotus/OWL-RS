@@ -417,7 +417,6 @@ impl Program {
         normalised: &Normalised,
         poll: &mut Poll<'_>,
     ) -> Result<Self, Stop> {
-        debug_assert!(matches!(ontology.assertions, nrese_owl::Assertions::Stored));
         let mut p = Program {
             simple: true,
             ..Program::default()

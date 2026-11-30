@@ -28,7 +28,7 @@ use nrese_engine::{
     CompactionPolicy, EncodedQuad, EncodedTriple, PendingView, ReadModel, Snapshot, TermId,
     Transaction, TripleVersion,
 };
-use nrese_owl::Ontology;
+use nrese_owl::{Ontology, ReadView};
 use nrese_reasoner::eval::Stop;
 use nrese_reasoner::ir::Triple;
 
@@ -277,7 +277,7 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 /// a list axiom (`StoreService::lists_left_out`), the store's own: the rules lack that
 /// axiom's conclusions. The profile's walk polled by `poll`: a stop is its own answer.
 fn routed_to_rules_within(
-    ontology: &Ontology,
+    ontology: &ReadView,
     poll: &mut nrese_owl::Poll<'_>,
 ) -> Result<bool, nrese_exec::Stop> {
     Ok(nrese_owl::profile::of_ontology_within(ontology, poll)?.rl
@@ -315,7 +315,7 @@ pub(crate) struct Kinds {
 impl Kinds {
     /// The kinds of `ontology`, its signature's walk polled by `poll`.
     fn of(
-        ontology: &Ontology,
+        ontology: &ReadView,
         lookup: &dyn Fn(&str) -> Option<TermId>,
         poll: &mut nrese_owl::Poll<'_>,
     ) -> Result<Arc<Self>, nrese_exec::Stop> {
@@ -1602,7 +1602,7 @@ pub(crate) fn find_ill_typed_after(
     super::query::ill_typed_after(tx, base, &stop)
 }
 
-fn anonymous_report(ontology: &Ontology) -> Option<String> {
+fn anonymous_report(ontology: &ReadView) -> Option<String> {
     ontology
         .diagnostics
         .iter()
