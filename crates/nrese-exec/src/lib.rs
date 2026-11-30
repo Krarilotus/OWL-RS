@@ -77,7 +77,7 @@ pub use held::{Held, Meter, Unmetered};
 static MEASURED: measure::Measured<std::alloc::System> = measure::Measured(std::alloc::System);
 pub use join::RowLimit;
 pub use narrow::RepresentationLimit;
-pub use parts::{NEVER_CANCELLED, PartRun, PartStop, Parts};
+pub use parts::{Finish, NEVER_CANCELLED, PartRun, PartStop, Parts};
 pub use region::{BoundTooLarge, Pages, Region, Settled};
 pub use stop::{POLL_UNITS, Stop, StopCheck, StopSource, Ticker};
 pub use table::IdTable;

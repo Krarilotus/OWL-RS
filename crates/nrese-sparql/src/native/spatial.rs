@@ -1539,27 +1539,33 @@ impl Context<'_> {
         list.charge(
             count.saturating_mul(size_of::<(Result<Scratch<'_, u64>, PartStop>, usize)>()),
         )?;
-        // The chunks through [`Parts`]: refused only where they are, run one at a time.
+        // The chunks through [`Parts`]: refused only where they are, run one at a time; their
+        // literals joined in one list with them, so that a cancellation seen once that is done
+        // ends the seed too. The list's size is the chunks' matches, whatever their order.
         let parts = Parts::new(count, budget, &cancelled);
-        let chunks: Result<Vec<_>, PartStop> = parts.run(|part| {
-            let start = part.index() * PARALLEL_EXPRESSION_ROWS;
-            let chunk = &found[start..(start + PARALLEL_EXPRESSION_ROWS).min(found.len())];
-            Ok(kept_literals(part.budget(), chunk, known, largest, &holds)?)
-        });
-        let chunks = match chunks {
-            Ok(chunks) => chunks,
+        let literals: Result<_, PartStop> = parts.run_and(
+            |part| {
+                let start = part.index() * PARALLEL_EXPRESSION_ROWS;
+                let chunk = &found[start..(start + PARALLEL_EXPRESSION_ROWS).min(found.len())];
+                Ok(kept_literals(part.budget(), chunk, known, largest, &holds)?)
+            },
+            |finish, chunks| {
+                let total = chunks.iter().map(|chunk| chunk.len()).sum();
+                let mut literals = ChargedVec::with_capacity(finish.budget(), total)?;
+                for chunk in &chunks {
+                    literals.extend_from_slice(chunk)?;
+                }
+                Ok(literals)
+            },
+        );
+        drop(list);
+        match literals {
+            Ok(literals) => Ok(literals),
             // Nothing, which the query's next check ends.
-            Err(PartStop::Cancelled) => return Ok(ChargedVec::new(budget)),
-            Err(PartStop::Refused(refused)) => return Err(refused),
+            Err(PartStop::Cancelled) => Ok(ChargedVec::new(budget)),
+            Err(PartStop::Refused(refused)) => Err(refused),
             Err(PartStop::Other(never)) => match never {},
-        };
-        let total = chunks.iter().map(|chunk| chunk.len()).sum();
-        let mut literals = ChargedVec::with_capacity(budget, total)?;
-        for chunk in &chunks {
-            literals.extend_from_slice(chunk)?;
         }
-        drop((chunks, list));
-        Ok(literals)
     }
 
     /// The scope of a spatial pattern in the active graph; `None` while `GRAPH ?g` is

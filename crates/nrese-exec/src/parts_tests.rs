@@ -413,3 +413,82 @@ fn a_refusal_in_the_parallel_phase_is_recorded_nowhere() {
     );
     operator.release(1);
 }
+
+/// Parts whose outputs follow the room they find, and a finish: part 0 keeps 40 bytes; part 1
+/// keeps 50 where it finds room for a peak of 70 (a table doubled), else 20; the finish
+/// charges 30 beside them. One at a time in index order part 1 finds 40 held and keeps 20, and
+/// the finish fits 100 bytes (90); in order 1, 0 every part answers (50 + 40), but the finish
+/// then doesn't (120).
+fn soft_parts_then_finish(
+    operator: &Budget,
+    order: &[usize],
+    cancelled: &(dyn Fn() -> bool + Sync),
+    finish_hook: &dyn Fn(),
+) -> (Result<Vec<usize>, PartStop>, usize) {
+    let runs = AtomicUsize::new(0);
+    let parts = Parts::new(2, operator, cancelled);
+    force(Some(order.to_vec()));
+    let answer = parts.run_and(
+        |part| {
+            runs.fetch_add(1, Ordering::Relaxed);
+            let mut held = Reservation::new(part.budget());
+            match part.index() {
+                0 => held.charge(40)?,
+                _ if part.budget().remaining() >= 70 => {
+                    held.charge(70)?;
+                    held.release(20);
+                }
+                _ => held.charge(20)?,
+            }
+            Ok(held)
+        },
+        |finish, kept| {
+            let mut held = Reservation::new(finish.budget());
+            finish_hook();
+            finish.charge(&mut held, 30)?;
+            Ok(kept
+                .iter()
+                .map(Reservation::bytes)
+                .chain([held.bytes()])
+                .collect())
+        },
+    );
+    force(None);
+    (answer, runs.load(Ordering::Relaxed))
+}
+
+/// Spec: what the operator makes of its parts' outputs is judged with them: refused after a
+/// parallel phase in which every part answered, the parts run again one at a time, and the
+/// operator answers where that run does; that refusal is recorded nowhere.
+#[test]
+fn a_finish_refused_after_the_parallel_phase_runs_again_one_at_a_time() {
+    let envelope = Envelope::new(Some(100), None);
+    let operator = envelope.part();
+    let (answer, runs) = soft_parts_then_finish(&operator, &[1, 0], NEVER, &|| {});
+    assert_eq!(answer, Ok(vec![40, 20, 30]), "as one at a time");
+    assert_eq!(runs, 4, "the parts ran again");
+    assert!(
+        !operator.refused() && !envelope.refused(),
+        "recorded nowhere"
+    );
+    assert_eq!(envelope.used(), 0);
+}
+
+/// Spec: a cancellation that comes while the finish runs ends the operator cancelled, whether
+/// the finish then answers or is refused; nothing stays charged.
+#[test]
+fn a_cancellation_while_the_finish_runs_wins_over_its_end() {
+    // Order 0, 1 at 100 bytes: the finish answers after the parallel phase; order 1, 0: it is
+    // refused there, and the finish after the run one at a time answers.
+    for order in orders(2) {
+        let envelope = Envelope::new(Some(100), None);
+        let operator = envelope.part();
+        let flag = AtomicBool::new(false);
+        let cancelled = || flag.load(Ordering::Relaxed);
+        let (answer, _) = soft_parts_then_finish(&operator, &order, &cancelled, &|| {
+            flag.store(true, Ordering::Relaxed)
+        });
+        assert_eq!(answer, Err(PartStop::Cancelled), "order {order:?}");
+        assert_eq!(envelope.used(), 0, "order {order:?}");
+    }
+}

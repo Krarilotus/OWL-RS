@@ -1117,13 +1117,23 @@ impl<B: Deref<Target = Budget>> Reservation<B> {
     /// without a call up the budget's levels: an empty table's charge, resize and release cost
     /// nothing (D16-039's timing: three such calls an empty scan, NOT EXISTS ×1.06).
     pub fn charge(&mut self, bytes: usize) -> Result<(), BudgetExceeded> {
+        self.charge_as(bytes, true)
+    }
+
+    /// [`Self::charge`], with a refusal recorded on the budget and above only if `record`:
+    /// for a charge of work that runs again where it is refused ([`crate::Parts::run_and`]).
+    pub fn charge_as(&mut self, bytes: usize, record: bool) -> Result<(), BudgetExceeded> {
         if bytes == 0 {
             return Ok(());
         }
         let Some(total) = self.bytes.checked_add(bytes) else {
-            return Err(self.budget.refuse(bytes, self.budget.used()));
+            let used = self.budget.used();
+            return Err(match record {
+                true => self.budget.refuse(bytes, used),
+                false => self.budget.exceeded(bytes, used),
+            });
         };
-        self.budget.take(bytes)?;
+        self.budget.take_as(bytes, record)?;
         self.bytes = total;
         #[cfg(any(test, feature = "measure"))]
         crate::measure::reserved(&self.budget, self.tag, bytes);

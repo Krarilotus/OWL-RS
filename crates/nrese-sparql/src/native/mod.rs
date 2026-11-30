@@ -110,8 +110,8 @@ use nrese_exec::join::{
     left_join, outer_join_with_undef,
 };
 use nrese_exec::{
-    Budget, BudgetExceeded, ChargedMap, ChargedVec, Grant, IdTable, PartStop, Parts, Reservation,
-    UNDEF, computed_id, computed_index,
+    Budget, BudgetExceeded, ChargedMap, ChargedVec, Finish, Grant, IdTable, PartStop, Parts,
+    Reservation, UNDEF, computed_id, computed_index,
 };
 use nrese_rdf::{Term, Variable};
 use nrese_sparql_syntax::Query;
@@ -5335,7 +5335,6 @@ impl<'a> Context<'a> {
             shared_positions: &shared_positions,
             positions: &positions,
             graphs: self.merge_set.as_ref().filter(|_| scan.merged()),
-            budget: &self.budget,
             width: vars.len(),
             max_rows: self.max_rows(vars.len()),
             seeks: std::sync::Mutex::default(),
@@ -5349,7 +5348,7 @@ impl<'a> Context<'a> {
                 produced.set(produced.get() + rows);
                 produced.get()
             };
-            probe.rows(&self.budget, 0..rows, &cancelled, &count)
+            probe.rows(&self.snapshot, &self.budget, 0..rows, &cancelled, &count)
         } else {
             // The chunks' lists (their results, then their tables and their charges apart,
             // then the tables joined) and each chunk's own column list and row buffer, a
@@ -5364,26 +5363,43 @@ impl<'a> Context<'a> {
                 Err(exceeded) => Err(ProbeStop::Memory(exceeded)),
                 Ok(()) => {
                     // The chunks through [`Parts`]: their rows counted as their own, let go
-                    // with them where they run again one at a time.
-                    let parts = Parts::new(chunks, &self.budget, &cancelled);
-                    let joined = parts.run(|part| {
-                        let i = part.index();
-                        let range = i * PROBE_CHUNK..((i + 1) * PROBE_CHUNK).min(rows);
-                        let count = |rows| part.count_rows(rows);
-                        probe
-                            .rows(part.budget(), range, &cancelled, &count)
-                            .map_err(|stop| match stop {
-                                ProbeStop::Cancelled => PartStop::Cancelled,
-                                ProbeStop::Memory(exceeded) => PartStop::Refused(exceeded),
-                                ProbeStop::TooManyRows => PartStop::Other(ProbeStop::TooManyRows),
-                            })
-                    });
-                    let joined = joined.map_err(|stop| match stop {
-                        PartStop::Cancelled => ProbeStop::Cancelled,
-                        PartStop::Refused(exceeded) => ProbeStop::Memory(exceeded),
-                        PartStop::Other(stop) => stop,
-                    });
-                    joined.and_then(|parts| probe.concat(parts))
+                    // with them where they run again one at a time; each reads the index with a
+                    // reader of its own, on the budget its run charges, whose refusal is the
+                    // chunk's ([`Snapshot::reading_within`]); and their join into one table is
+                    // judged with them ([`Parts::run_and`]).
+                    let as_part = |stop| match stop {
+                        ProbeStop::Cancelled => PartStop::Cancelled,
+                        ProbeStop::Memory(exceeded) => PartStop::Refused(exceeded),
+                        ProbeStop::TooManyRows => PartStop::Other(ProbeStop::TooManyRows),
+                    };
+                    let operator = &self.budget;
+                    let parts =
+                        Parts::sharing(chunks, operator, &cancelled).map_err(ProbeStop::Memory);
+                    parts.and_then(|parts| {
+                        let joined = parts.run_and(
+                            |part| {
+                                let i = part.index();
+                                let range = i * PROBE_CHUNK..((i + 1) * PROBE_CHUNK).min(rows);
+                                let count = |rows| part.count_rows(rows);
+                                let budget = part.shared_budget(operator);
+                                let read = probe.snapshot.reading_within(budget)?;
+                                let out = probe
+                                    .rows(&read, part.budget(), range, &cancelled, &count)
+                                    .map_err(as_part)?;
+                                // A read its reader refused may have stopped short.
+                                match read.read_refused() {
+                                    Some(refused) => Err(PartStop::Refused(refused)),
+                                    None => Ok(out),
+                                }
+                            },
+                            |finish, parts| probe.concat(finish, parts).map_err(as_part),
+                        );
+                        joined.map_err(|stop| match stop {
+                            PartStop::Cancelled => ProbeStop::Cancelled,
+                            PartStop::Refused(exceeded) => ProbeStop::Memory(exceeded),
+                            PartStop::Other(stop) => stop,
+                        })
+                    })
                 }
             }
         };
@@ -7336,7 +7352,7 @@ impl FilterMask<'_> {
 
 /// An index nested-loop join of a key-sorted `table` with `scan`: the index is probed once
 /// per distinct key. Holds only thread-safe state, so chunks of rows run in parallel.
-struct Probe<'a, 'b> {
+struct Probe<'a> {
     snapshot: &'a Snapshot,
     model: ReadModel,
     table: &'a IdTable,
@@ -7349,8 +7365,6 @@ struct Probe<'a, 'b> {
     /// For a merged default graph of listed graphs, the graphs ([`Context::merge_set`]):
     /// the index's matches in other graphs are skipped.
     graphs: Option<&'a crate::dataset::GraphSet>,
-    /// The query's budget: the chunks' rows joined into one table are charged to it.
-    budget: &'b Budget,
     width: usize,
     /// Output rows allowed in total (the query's memory budget).
     max_rows: usize,
@@ -7365,7 +7379,7 @@ enum ProbeStop {
     Memory(BudgetExceeded),
 }
 
-impl<'b> Probe<'_, 'b> {
+impl Probe<'_> {
     /// The joined rows for `table` rows `rows`, in order. One probe cursor reads the index
     /// for all of them: the keys ascend in its order (`probe_join`), so each probe seeks
     /// forward from the last instead of searching every run from the root. The matches
@@ -7374,6 +7388,7 @@ impl<'b> Probe<'_, 'b> {
     /// join's count of them and gives the count then.
     fn rows<'r>(
         &self,
+        snapshot: &Snapshot,
         budget: &'r Budget,
         rows: Range<usize>,
         cancelled: &(dyn Fn() -> bool + Sync),
@@ -7385,7 +7400,7 @@ impl<'b> Probe<'_, 'b> {
         // The reservation before the table: locals drop in reverse, the table first.
         let mut held = Reservation::new(budget);
         let mut out = IdTable::new(self.width);
-        let mut cursor = self.snapshot.probe_cursor(self.model);
+        let mut cursor = snapshot.probe_cursor(self.model);
         // The new variables' values of each match of the current key, and their number
         // (a pattern binding nothing new matches without values).
         let mut matches = ChargedVec::new(budget);
@@ -7482,20 +7497,27 @@ impl<'b> Probe<'_, 'b> {
         Ok((out, held))
     }
 
-    /// The chunks' rows as one table, charged before they are copied; each chunk's charge
-    /// goes with it.
-    fn concat(
+    /// The chunks' rows as one table, charged before they are copied, through `finish` (on the
+    /// query's budget); each chunk's charge goes with it.
+    fn concat<'f>(
         &self,
+        finish: Finish<'f>,
         parts: Vec<(IdTable, Reservation<&Budget>)>,
-    ) -> Result<(IdTable, Reservation<&'b Budget>), ProbeStop> {
+    ) -> Result<(IdTable, Reservation<&'f Budget>), ProbeStop> {
         let rows: usize = parts.iter().map(|(part, _)| part.len()).sum();
-        let mut held = Reservation::new(self.budget);
-        held.charge(rows.saturating_mul(8 * self.width))
+        let mut held = Reservation::new(finish.budget());
+        finish
+            .charge(&mut held, rows.saturating_mul(8 * self.width))
             .map_err(ProbeStop::Memory)?;
         let (parts, charges): (Vec<IdTable>, Vec<_>) = parts.into_iter().unzip();
         let out = IdTable::concat(self.width, parts);
         drop(charges);
-        held.resize(out.memory_bytes()).map_err(ProbeStop::Memory)?;
+        // An allocator may hand out more than asked: held too.
+        let actual = out.memory_bytes();
+        match actual.checked_sub(held.bytes()) {
+            Some(more) => finish.charge(&mut held, more).map_err(ProbeStop::Memory)?,
+            None => held.release(held.bytes() - actual),
+        }
         Ok((out, held))
     }
 
