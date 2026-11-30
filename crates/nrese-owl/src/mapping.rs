@@ -1211,18 +1211,20 @@ impl<'a> Reader<'a> {
     /// Whether `property` is a data property: declared so, or undeclared and used with
     /// literals.
     fn is_data_property(&mut self, property: Term) -> bool {
-        let predicate = self.kind(property);
         let declared_data = self.declared_as(property, EntityKind::DataProperty);
         let declared_object = self.declared_as(property, EntityKind::ObjectProperty);
-        if predicate == TermKind::Iri && !declared_data && !declared_object {
+        let predicate = self.kind(property);
+        // `use_kind` reads the uses only for an undeclared IRI: look them up only there.
+        let undeclared = predicate == TermKind::Iri && !declared_data && !declared_object;
+        if undeclared {
             self.report(Diagnostic::UndeclaredProperty { property });
         }
         use_kind(UseKindFacts {
             predicate,
             declared_data,
             declared_object,
-            literal_use: self.used_with_literals.contains(&property),
-            node_use: self.used_with_nodes.contains(&property),
+            literal_use: undeclared && self.used_with_literals.contains(&property),
+            node_use: undeclared && self.used_with_nodes.contains(&property),
         })
     }
 
