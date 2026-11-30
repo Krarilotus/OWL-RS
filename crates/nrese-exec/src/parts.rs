@@ -25,7 +25,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use rayon::prelude::*;
 
-use crate::{Budget, BudgetExceeded, Reservation};
+use crate::{Budget, BudgetExceeded, ChargedVec, Reservation};
 
 /// What a part's grant or cache divides its budget's spare by ([`PartRun::shares`]) where an
 /// operator has more parts: as many as run at once on a pool of that many threads.
@@ -205,6 +205,7 @@ impl<'c, 'k> Parts<'c, 'k> {
                 let mut slots: Vec<Option<_>> = (0..this.count).map(|_| None).collect();
                 for index in order {
                     slots[index] = Some(attempt(index, phase, beside));
+                    order::after(index);
                 }
                 slots
                     .into_iter()
@@ -339,6 +340,14 @@ impl<'f> Finish<'f> {
     ) -> Result<(), BudgetExceeded> {
         held.charge_as(bytes, self.record)
     }
+
+    /// Room for `capacity` items on [`Self::budget`], charged before it is allocated.
+    pub fn vec_with_capacity<T>(
+        &self,
+        capacity: usize,
+    ) -> Result<ChargedVec<T, &'f Budget>, BudgetExceeded> {
+        ChargedVec::with_capacity(self.operator, capacity)
+    }
 }
 
 /// The parallel phase of the [`Parts::run`]s on this thread with `order.len()` parts runs
@@ -348,6 +357,13 @@ impl<'f> Finish<'f> {
 #[cfg(any(test, feature = "forced-order"))]
 pub fn force_order(order: Option<Vec<usize>>) {
     order::force(order);
+}
+
+/// `hook` called with each part's index once it has run in a forced order
+/// ([`force_order`]), on this thread; `None` ends it. For tests, as [`force_order`].
+#[cfg(any(test, feature = "forced-order"))]
+pub fn after_forced_part(hook: Option<Box<dyn Fn(usize)>>) {
+    order::after_each(hook);
 }
 
 /// The order a test runs the parallel phase's parts in, one after another on its thread.
@@ -375,6 +391,32 @@ mod order {
     pub(super) fn forced(_: usize) -> Option<Vec<usize>> {
         None
     }
+
+    #[cfg(any(test, feature = "forced-order"))]
+    thread_local! {
+        static AFTER: std::cell::RefCell<Option<Box<dyn Fn(usize)>>> = const {
+            std::cell::RefCell::new(None)
+        };
+    }
+
+    #[cfg(any(test, feature = "forced-order"))]
+    pub(super) fn after_each(hook: Option<Box<dyn Fn(usize)>>) {
+        AFTER.with(|after| *after.borrow_mut() = hook);
+    }
+
+    /// The test's hook after part `index` ran in a forced order, if it set one.
+    #[cfg(any(test, feature = "forced-order"))]
+    pub(super) fn after(index: usize) {
+        AFTER.with(|after| {
+            if let Some(hook) = &*after.borrow() {
+                hook(index);
+            }
+        });
+    }
+
+    #[cfg(not(any(test, feature = "forced-order")))]
+    #[inline(always)]
+    pub(super) fn after(_: usize) {}
 }
 
 #[cfg(test)]

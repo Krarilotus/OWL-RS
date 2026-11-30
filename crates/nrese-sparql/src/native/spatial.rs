@@ -1551,7 +1551,7 @@ impl Context<'_> {
             },
             |finish, chunks| {
                 let total = chunks.iter().map(|chunk| chunk.len()).sum();
-                let mut literals = ChargedVec::with_capacity(finish.budget(), total)?;
+                let mut literals = finish.vec_with_capacity(total)?;
                 for chunk in &chunks {
                     literals.extend_from_slice(chunk)?;
                 }
@@ -2366,6 +2366,39 @@ mod tests {
         assert_eq!(envelope.used(), 0);
         // Past the constant's charge: the candidates were charged as they grew.
         assert!(envelope.peak() > shape_bound(square.len()) && envelope.peak() <= limit);
+    }
+
+    /// Spec: a seed cancelled while its chunks run returns its cancellation, typed, before
+    /// its caller charges anything more for it: nothing in its place, which a charge after it
+    /// with no room left (another query's taken) would turn into a refusal for memory. 16,384
+    /// points in two parallel chunks, run in index order; the query is cancelled once the last
+    /// one has run.
+    #[test]
+    fn a_seed_cancelled_while_its_chunks_run_returns_its_cancellation() {
+        let snapshot = snapshot_of(&vec![GraphName::DefaultGraph; 2 * PARALLEL_EXPRESSION_ROWS]);
+        let square = "POLYGON((-1 -1, 20000 -1, 20000 20000, -1 20000, -1 -1))";
+        let token = CancellationToken::new();
+        let mut options = QueryOptions::default();
+        options.resources.cancellation = Some(token.clone());
+        let ctx = Context::new(&snapshot, &options, None, None);
+        let index = ctx.spatial_index().ok().expect("an index");
+        let scope = ctx.spatial_scope().ok().flatten().expect("a scope");
+        let shape = parse_literal(square, &format!("{GEO}wktLiteral")).expect("a polygon");
+        let b = bbox(&shape).expect("a box");
+        nrese_exec::parts::force_order(Some(vec![0, 1]));
+        nrese_exec::parts::after_forced_part(Some(Box::new(move |index| {
+            if index == 1 {
+                token.cancel();
+            }
+        })));
+        let seeded = ctx.seed_literals(&index.scoped(&scope), &b, &shape, |_, _| Ok(true));
+        nrese_exec::parts::after_forced_part(None);
+        nrese_exec::parts::force_order(None);
+        let seeded = seeded.map(|literals| literals.len());
+        assert!(
+            matches!(&seeded, Err(stop) if format!("{stop:?}") == "Cancelled"),
+            "{seeded:?}"
+        );
     }
 
     /// Package C3: a charged decode charges in increments, more than one where a

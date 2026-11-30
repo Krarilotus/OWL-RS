@@ -418,12 +418,14 @@ fn a_refusal_in_the_parallel_phase_is_recorded_nowhere() {
 /// keeps 50 where it finds room for a peak of 70 (a table doubled), else 20; the finish
 /// charges 30 beside them. One at a time in index order part 1 finds 40 held and keeps 20, and
 /// the finish fits 100 bytes (90); in order 1, 0 every part answers (50 + 40), but the finish
-/// then doesn't (120).
+/// then doesn't (120). The finish's 30 bytes are a vector's where `vector`
+/// ([`Finish::vec_with_capacity`]), else a reservation's.
 fn soft_parts_then_finish(
     operator: &Budget,
     order: &[usize],
     cancelled: &(dyn Fn() -> bool + Sync),
     finish_hook: &dyn Fn(),
+    vector: bool,
 ) -> (Result<Vec<usize>, PartStop>, usize) {
     let runs = AtomicUsize::new(0);
     let parts = Parts::new(2, operator, cancelled);
@@ -443,13 +445,19 @@ fn soft_parts_then_finish(
             Ok(held)
         },
         |finish, kept| {
-            let mut held = Reservation::new(finish.budget());
             finish_hook();
-            finish.charge(&mut held, 30)?;
+            let finished = match vector {
+                true => finish.vec_with_capacity::<u8>(30)?.charged(),
+                false => {
+                    let mut held = Reservation::new(finish.budget());
+                    finish.charge(&mut held, 30)?;
+                    held.bytes()
+                }
+            };
             Ok(kept
                 .iter()
                 .map(Reservation::bytes)
-                .chain([held.bytes()])
+                .chain([finished])
                 .collect())
         },
     );
@@ -464,7 +472,7 @@ fn soft_parts_then_finish(
 fn a_finish_refused_after_the_parallel_phase_runs_again_one_at_a_time() {
     let envelope = Envelope::new(Some(100), None);
     let operator = envelope.part();
-    let (answer, runs) = soft_parts_then_finish(&operator, &[1, 0], NEVER, &|| {});
+    let (answer, runs) = soft_parts_then_finish(&operator, &[1, 0], NEVER, &|| {}, false);
     assert_eq!(answer, Ok(vec![40, 20, 30]), "as one at a time");
     assert_eq!(runs, 4, "the parts ran again");
     assert!(
@@ -485,10 +493,167 @@ fn a_cancellation_while_the_finish_runs_wins_over_its_end() {
         let operator = envelope.part();
         let flag = AtomicBool::new(false);
         let cancelled = || flag.load(Ordering::Relaxed);
-        let (answer, _) = soft_parts_then_finish(&operator, &order, &cancelled, &|| {
-            flag.store(true, Ordering::Relaxed)
-        });
+        let (answer, _) = soft_parts_then_finish(
+            &operator,
+            &order,
+            &cancelled,
+            &|| flag.store(true, Ordering::Relaxed),
+            false,
+        );
         assert_eq!(answer, Err(PartStop::Cancelled), "order {order:?}");
         assert_eq!(envelope.used(), 0, "order {order:?}");
+    }
+}
+
+/// Spec: a cancellation that comes while the finish after the run one at a time runs ends the
+/// operator cancelled, whether that finish then answers or is refused; nothing stays charged.
+/// In order 1, 0 at 100 bytes the finish after the parallel phase is refused; the second
+/// finish is the one after the run one at a time, refused where 35 bytes more are held while
+/// it runs. Guard: the implementation checked this already.
+#[test]
+fn a_cancellation_while_the_finish_after_the_run_one_at_a_time_runs_wins_over_its_end() {
+    for refuse in [false, true] {
+        let envelope = Envelope::new(Some(100), None);
+        let operator = envelope.part();
+        let flag = AtomicBool::new(false);
+        let cancelled = || flag.load(Ordering::Relaxed);
+        let finishes = AtomicUsize::new(0);
+        let hook = || {
+            if finishes.fetch_add(1, Ordering::Relaxed) == 1 {
+                flag.store(true, Ordering::Relaxed);
+                if refuse {
+                    envelope.charge(35).unwrap();
+                }
+            }
+        };
+        let (answer, runs) = soft_parts_then_finish(&operator, &[1, 0], &cancelled, &hook, false);
+        assert_eq!(
+            (answer, runs),
+            (Err(PartStop::Cancelled), 4),
+            "refused {refuse}"
+        );
+        if refuse {
+            envelope.release(35);
+        }
+        assert_eq!(envelope.used(), 0, "refused {refuse}");
+    }
+}
+
+/// Spec: a vector the finish makes is charged as the finish's other charges are. Refused after
+/// the parallel phase, it is recorded nowhere: the parts run again one at a time and answer.
+/// Refused as a cancellation comes, it is recorded nowhere either: the operator ends
+/// cancelled.
+#[test]
+fn a_finish_vector_refused_after_the_parallel_phase_is_recorded_nowhere() {
+    let envelope = Envelope::new(Some(100), None);
+    let operator = envelope.part();
+    let (answer, runs) = soft_parts_then_finish(&operator, &[1, 0], NEVER, &|| {}, true);
+    assert_eq!(
+        (answer, runs),
+        (Ok(vec![40, 20, 30]), 4),
+        "as one at a time"
+    );
+    assert!(
+        !operator.refused() && !envelope.refused(),
+        "answered, recorded: operator {}, envelope {}",
+        operator.refused(),
+        envelope.refused()
+    );
+    let envelope = Envelope::new(Some(100), None);
+    let operator = envelope.part();
+    let flag = AtomicBool::new(false);
+    let cancelled = || flag.load(Ordering::Relaxed);
+    let (answer, runs) = soft_parts_then_finish(
+        &operator,
+        &[1, 0],
+        &cancelled,
+        &|| flag.store(true, Ordering::Relaxed),
+        true,
+    );
+    assert_eq!((answer, runs), (Err(PartStop::Cancelled), 2), "cancelled");
+    assert!(
+        !operator.refused() && !envelope.refused(),
+        "cancelled, recorded: operator {}, envelope {}",
+        operator.refused(),
+        envelope.refused()
+    );
+    assert_eq!(envelope.used(), 0);
+}
+
+/// An output that raises its flag as it is let go.
+struct Raises<'f>(&'f AtomicBool);
+
+impl Drop for Raises<'_> {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+}
+
+/// Spec: a cancellation that comes while the parallel phase's outputs are let go, its verdict
+/// a refusal by a shared level, ends the operator cancelled, as it would after the run one at
+/// a time; the refusal is recorded nowhere, and nothing stays charged. Part 0 answers with an
+/// output that raises the cancellation as it is let go; part 1 is refused by the server's
+/// budget.
+#[test]
+fn a_cancellation_while_the_outputs_are_let_go_wins_over_a_shared_refusal() {
+    for order in orders(2) {
+        let server = SharedBudget::new(60);
+        let envelope = Envelope::new(None, Some(Arc::clone(&server)));
+        let operator = envelope.part();
+        let flag = AtomicBool::new(false);
+        let cancelled = || flag.load(Ordering::Relaxed);
+        let parts = Parts::new(2, &operator, &cancelled);
+        force(Some(order.clone()));
+        let answer = parts.run(|part| {
+            if part.index() == 1 {
+                Reservation::new(part.budget()).charge(100)?;
+            }
+            Ok::<_, PartStop>(Raises(&flag))
+        });
+        force(None);
+        assert_eq!(
+            answer.map(|kept| kept.len()),
+            Err(PartStop::Cancelled),
+            "order {order:?}"
+        );
+        assert!(
+            !operator.refused() && !envelope.refused(),
+            "order {order:?}: recorded"
+        );
+        assert_eq!((envelope.used(), server.used()), (0, 0), "order {order:?}");
+    }
+}
+
+/// Spec: a stop of the operator's own in the parallel phase (a row limit) is its verdict only
+/// where no part there was refused by the query's own limit; beside such a refusal the parts
+/// run again one at a time, whose verdict is final. In the parallel phase a refused part's
+/// rows count towards another part's limit; one at a time in index order the refusal comes
+/// first. Part 0 counts 5 rows and is refused, in every run; part 1 stops past 8 rows counted.
+#[test]
+fn a_stop_of_the_operators_own_beside_a_refusal_by_the_querys_limit_runs_again() {
+    for order in orders(2) {
+        let budget = Budget::new(1_000);
+        let runs = AtomicUsize::new(0);
+        let parts = Parts::new(2, &budget, NEVER);
+        force(Some(order.clone()));
+        let answer = parts.run(|part| {
+            runs.fetch_add(1, Ordering::Relaxed);
+            let counted = part.count_rows(5);
+            match part.index() {
+                0 => Err(PartStop::Refused(own_refusal())),
+                _ if counted > 8 => Err(PartStop::Other("too many rows")),
+                _ => Ok(()),
+            }
+        });
+        force(None);
+        match answer.map(|kept| kept.len()) {
+            Err(PartStop::Refused(refused)) => assert!(!refused.shared, "order {order:?}"),
+            other => panic!("order {order:?}: {other:?}; one at a time, part 0 is refused"),
+        }
+        assert_eq!(
+            (runs.load(Ordering::Relaxed), parts.rows()),
+            (3, 0),
+            "order {order:?}"
+        );
     }
 }

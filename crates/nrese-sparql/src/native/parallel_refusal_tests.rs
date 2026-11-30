@@ -333,6 +333,82 @@ fn index_join_chunks_reading_with_equality_are_refused_only_where_in_index_order
     every_order_answers_where_index_order_does(&answers, &[vec![1, 0]], (10_000, 64 << 20));
 }
 
+/// Spec: see the module; a chunk whose read was refused is refused for that read, whatever it
+/// meets after it. An index join of 8,192 keys ([`marked`]) in two chunks of 4,096, read with
+/// early equality expansion, against `?s ?o ?o`, under a server's budget of `limit` bytes
+/// (shared between queries), the parallel phase in index order: the first chunk's first key
+/// has one statement, to a term with 65,536 aliases (`owl:sameAs`, inferred), whose expansion
+/// (2 MiB) has room under none of these limits; each other key of that chunk has two
+/// statements that match, 8,190 rows, past the join's row limit under some of them. Expected
+/// under every limit: refused by the shared level for memory, not for its rows, and that
+/// refusal recorded on the query's envelope.
+#[test]
+fn an_index_join_chunk_whose_read_was_refused_is_refused_for_it() {
+    let keys = 2 * PROBE_CHUNK;
+    let (engine, read) = marked(keys);
+    let mut tx = engine.transaction();
+    let rep = tx.intern(node("rep").as_ref().into());
+    let same_as = tx.intern(node("sameAs").as_ref().into());
+    for i in 0..65_536 {
+        let alias = tx.intern(node(&format!("alias{i}")).as_ref().into());
+        tx.insert_inferred(nrese_engine::EncodedTriple {
+            subject: alias,
+            predicate: same_as,
+            object: rep,
+        });
+    }
+    let first = node(&format!("s{}", read[0]));
+    tx.insert(Quad::new(first, node("p"), node("rep"), GraphName::DefaultGraph).as_ref());
+    for &i in &read[1..PROBE_CHUNK] {
+        for t in ["ta", "tb"] {
+            let quad = Quad::new(
+                node(&format!("s{i}")),
+                node(t),
+                node(t),
+                GraphName::DefaultGraph,
+            );
+            tx.insert(quad.as_ref());
+        }
+    }
+    tx.commit().unwrap();
+    engine.transaction().install(Some(same_as), None);
+    let snapshot = engine.snapshot();
+    let text = "SELECT ?s ?o WHERE { ?s <urn:k> <urn:yes> . ?s ?o ?o }";
+    let query = SparqlParser::new().parse_query(text).unwrap();
+    let mut wrong = Vec::new();
+    for limit in (160_000..=1_000_000).step_by(8_192) {
+        let server = nrese_exec::SharedBudget::new(limit);
+        let envelope = nrese_exec::Envelope::new(None, Some(server));
+        let options = QueryOptions {
+            index_joins: Some(true),
+            equality_early_expansion: true,
+            resources: crate::Resources {
+                memory: envelope.clone(),
+                ..crate::Resources::default()
+            },
+            ..options(None)
+        };
+        nrese_exec::parts::force_order(Some(vec![0, 1]));
+        let answered =
+            crate::evaluate_query(&snapshot, &query, &options).and_then(|results| match results {
+                crate::QueryResults::Solutions(rows) => {
+                    rows.into_iter().collect::<Result<Vec<_>, _>>()
+                }
+                _ => panic!("not solutions"),
+            });
+        nrese_exec::parts::force_order(None);
+        match answered.map(|rows| rows.len()) {
+            Err(QueryEvaluationError::MemoryLimit(refused))
+                if refused.shared && refused.rows.is_none() && envelope.refused() => {}
+            other => wrong.push(format!(
+                "{limit}: {other:?}, recorded {}",
+                envelope.refused()
+            )),
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
 /// Spec: see the module. A spatial filter's literals from the index ([`Context::seed_literals`]):
 /// 16,384 points in two parallel chunks, each within the box of a triangle and outside it,
 /// so that no chunk keeps any. A chunk's output is reserved for all its candidates (64 KiB),
