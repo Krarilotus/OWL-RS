@@ -588,7 +588,12 @@ fn charge_fact(binding: &mut Option<Reservation<&Budget>>, clause: &Clause) -> S
     if let Some(binding) = binding {
         // A local atom and its closure entry, and the pair's endpoints and
         // role if this binding owns the edge.
-        binding.charge(4 * (tree_entry::<(Atom, usize)>() + clause.heap()))?;
+        let charge = binding.charge(4 * (tree_entry::<(Atom, usize)>() + clause.heap()));
+        #[cfg(test)]
+        if charge.is_err() {
+            super::super::tests::BINDING_REFUSALS.with(|count| count.set(count.get() + 1));
+        }
+        charge?;
     }
     Ok(())
 }

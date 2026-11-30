@@ -3,6 +3,103 @@ use super::*;
 use nrese_rdf_io::{RdfFormat, RdfParser};
 
 #[test]
+fn a_high_degree_binding_can_exhaust_the_budget_after_the_mapper_fits() {
+    use std::fmt::Write as _;
+
+    let mut body = String::from(":p a owl:ObjectProperty .\n");
+    for i in 0..1024 {
+        writeln!(body, ":hub :p :target{i} .").unwrap();
+    }
+    let at = super::tests::dataset([body]);
+    let budget = Budget::new(128 << 10);
+    let imports = BTreeSet::new();
+    let binding = Binding {
+        budget: &budget,
+        unresolved: &imports,
+        custom_rules: false,
+    };
+    super::tests::BINDING_REFUSALS.set(0);
+    let result = decide(&at, binding, &|| false).unwrap();
+    assert!(result.stopped_for_memory());
+    assert_eq!(super::tests::BINDING_REFUSALS.get(), 1);
+}
+
+#[test]
+fn generated_named_inputs_agree_with_the_unsatisfiability_query() {
+    // For this grammar, backward chaining A into B and the inverse edge
+    // into the domain accounts for every possible way to force B. The
+    // other denial is either an explicit C/D clash or a generated successor.
+    let schema = "
+        :A a owl:Class ; rdfs:subClassOf :B .
+        :B a owl:Class ; owl:disjointWith :E .
+        :E a owl:Class .
+        :C a owl:Class ; owl:disjointWith :D .
+        :D a owl:Class .
+        :H a owl:Class ; rdfs:subClassOf [ a owl:Restriction ;
+            owl:onProperty :p ; owl:someValuesFrom :C ] .
+        :p a owl:ObjectProperty ; owl:inverseOf :q ; rdfs:range :D .
+        :q a owl:ObjectProperty ; rdfs:domain :B .
+    ";
+    let families = [
+        ":a a :A .",
+        ":a a :B .",
+        ":a a :E .",
+        ":b :p :a .",
+        ":a :q :b .",
+        ":b a :H .",
+        ":a a :C .",
+    ];
+    let q_unsat = "
+        PREFIX : <http://example.com/>
+        ASK {
+          { ?x a :E, :A } UNION { ?x a :E, :B }
+          UNION { ?x a :E ; :q ?y } UNION { ?x a :E . ?y :p ?x }
+          UNION { ?x a :H }
+          UNION { ?x a :C ; :q ?y } UNION { ?x a :C . ?y :p ?x }
+        }
+    ";
+    let budget = Budget::unlimited();
+    let imports = BTreeSet::new();
+    for subset in 0..(1 << families.len()) {
+        let store = crate::StoreService::new(crate::StoreConfig::in_memory()).unwrap();
+        let mut tx = store.engine().transaction();
+        let asserted = families
+            .iter()
+            .enumerate()
+            .filter_map(|(i, &text)| (subset & (1 << i) != 0).then_some(text))
+            .collect::<Vec<_>>()
+            .join("\n");
+        for row in super::tests::raw_quads(&format!("{schema}{asserted}")) {
+            tx.insert(row.as_ref());
+        }
+        tx.commit().unwrap();
+        let at = store.engine().snapshot();
+        let decision = decide(
+            &at,
+            Binding {
+                budget: &budget,
+                unresolved: &imports,
+                custom_rules: false,
+            },
+            &|| false,
+        )
+        .unwrap();
+        let response = store.execute_query_str(q_unsat).unwrap();
+        let answer: serde_json::Value = serde_json::from_slice(&response.payload).unwrap();
+        let expected = if answer["boolean"].as_bool().unwrap() {
+            Verdict::Inconsistent
+        } else {
+            Verdict::Consistent
+        };
+        assert_eq!(
+            decision.verdict(),
+            expected,
+            "asserted subset {subset}: {asserted}"
+        );
+    }
+}
+
+#[test]
 fn remote_inputs_and_graph_copies_match_the_stored_read() {
     let cases = [
         (":p rdfs:domain owl:Nothing . :a :p \"x\" .", ":b :p :c ."),

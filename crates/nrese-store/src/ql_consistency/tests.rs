@@ -19,6 +19,7 @@ thread_local! {
     pub(super) static IDENTITY_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     pub(super) static DATA_IDENTITY_PAIRS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     pub(super) static DATA_DISJOINTNESS_PAIRS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(super) static BINDING_REFUSALS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 #[test]

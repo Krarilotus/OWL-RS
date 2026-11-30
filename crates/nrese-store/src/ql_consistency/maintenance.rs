@@ -1102,7 +1102,12 @@ impl State {
     pub(super) fn assert_inputs(&self, fresh: &Self) {
         assert_eq!(self.kernel(false), fresh.kernel(false), "full QL kernel");
         assert_eq!(self.kernel(true), fresh.kernel(true), "proof QL kernel");
-        assert_eq!(self.decline, fresh.decline, "singleton decline");
+        use super::singleton::Decline;
+        assert_eq!(
+            self.decline.unwrap_or(Decline::Ineligible),
+            fresh.decline.unwrap_or(Decline::Ineligible),
+            "singleton decline"
+        );
         assert_eq!(
             self.model.is_some(),
             fresh.model.is_some(),

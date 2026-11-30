@@ -13,6 +13,10 @@ use super::singleton::{Decline, Reduction};
 use super::witness::{DataAssertion, Premise};
 use super::*;
 
+#[cfg(test)]
+#[path = "folded_fault_tests.rs"]
+mod faults;
+
 const FOLDED_BYTES_PER_QUAD: usize = 32;
 
 #[derive(Clone, Copy)]
@@ -61,6 +65,8 @@ pub(super) fn decide_with_witness(
     let decode = |id| snapshot.decode(id);
     let mut guard = Guard::from_ontology(&read.ontology, BTreeSet::new(), &decode);
     let ontology = into_ontology(read.ontology);
+    #[cfg(test)]
+    let ontology = faults::ontology(ontology);
     if binding.budget.is_bounded() {
         let bytes = nrese_owl::bytes::ontology_bytes_within(
             &ontology,
@@ -98,6 +104,8 @@ pub(super) fn decide_with_witness(
         guard,
         singleton,
     };
+    #[cfg(test)]
+    faults::before_collect(&mut inputs);
     let mut retained = Reservation::new(binding.budget);
     inputs.collect(
         snapshot,
@@ -106,6 +114,8 @@ pub(super) fn decide_with_witness(
         &mut retained,
         stop,
     )?;
+    #[cfg(test)]
+    faults::after_collect(&mut inputs);
     let StoreWide {
         ontology,
         mut admission,
