@@ -224,6 +224,7 @@ pub type Normalised = NormalisedData<()>;
 pub type FoldedNormalised = NormalisedData<Box<crate::FoldedAssertions>>;
 
 /// DL-clauses carrying their source ontology's assertion form.
+/// Exact engines require [`Normalised`]. Its fields must never come from [`FoldedNormalised`].
 #[derive(Debug, Clone, Default)]
 pub struct NormalisedData<A> {
     pub clauses: Vec<Clause>,
