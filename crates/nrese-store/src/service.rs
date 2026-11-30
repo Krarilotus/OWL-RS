@@ -17,6 +17,7 @@ use crate::graph_store_executor::{graph_exists, write_graph};
 use crate::loader::preload_ontology;
 use crate::mutation::disposition::{Disposition, Route};
 use crate::mutation::{MutationCommand, MutationCommitReport};
+use crate::ql_consistency::AssessmentStop;
 use crate::query::{SerializedQueryResult, SparqlQueryRequest};
 use crate::query_executor::{PreparedQuery, explain_prepared, plan_prepared, run_query};
 use crate::stats::{StoreStats, collect_stats};
@@ -203,6 +204,7 @@ pub(crate) struct PublicationBasis {
     pub(crate) id: u64,
     certificate: Option<Certificate>,
     pub(crate) ql: Option<std::sync::Arc<crate::ql_consistency::QlAssessment>>,
+    ql_identity: Option<nrese_engine::AssertedIdentity>,
     pub(crate) ql_held: bool,
     pub(crate) generation: crate::support::Generation,
     dl_route: (bool, bool),
@@ -780,26 +782,10 @@ impl StoreService {
                     tx.base(),
                     &state.ruleset,
                     &service.operation_memory(),
-                    &|| memory.exceeded(),
+                    AssessmentStop::new(&|| false, &|| memory.exceeded()),
                     None,
                     std::sync::Arc::clone(&service.ql_kept),
-                );
-                let ql = match ql {
-                    Err(error)
-                        if error.memory_refusal().is_some()
-                            || matches!(
-                                error,
-                                StoreError::MaterialisationCancelled
-                                    | StoreError::ProcessMemoryLimit { .. }
-                                    | StoreError::MemoryUnreadable { .. }
-                            ) =>
-                    {
-                        Some(std::sync::Arc::new(
-                            crate::ql_consistency::QlAssessment::assessment_memory_stop(),
-                        ))
-                    }
-                    result => result?,
-                };
+                )?;
                 service.certify(
                     &tx,
                     (state, Literal::Unknown),
@@ -915,8 +901,14 @@ impl StoreService {
         &self,
         tx: &nrese_engine::Transaction<'_>,
         budget: &std::sync::Arc<nrese_exec::Budget>,
-        stop: &dyn Fn() -> bool,
+        stop: AssessmentStop<'_>,
     ) -> StoreResult<Option<std::sync::Arc<crate::ql_consistency::QlAssessment>>> {
+        stop.check_caller()?;
+        let memory_answer = || {
+            Some(std::sync::Arc::new(
+                crate::ql_consistency::QlAssessment::assessment_memory_stop(),
+            ))
+        };
         let Some(base) = Certificate::of(tx.base()).filter(|base| base.uses_owl2_ql()) else {
             return Ok(None);
         };
@@ -927,14 +919,19 @@ impl StoreService {
         }
         let started = std::time::Instant::now();
         let publication = tx.asserted_identity_after();
-        let local = match previous {
-            Some(assessment) if assessment.unchanged(tx, stop)? => {
-                Some(assessment.for_publication(publication)?)
-            }
-            Some(assessment) => assessment
-                .maintain(tx, publication, stop)?
-                .map(std::sync::Arc::new),
-            None => None,
+        let local = stop.run(|stop| {
+            Ok(match previous {
+                Some(assessment) if assessment.unchanged(tx, stop)? => {
+                    Some(assessment.for_publication(publication)?)
+                }
+                Some(assessment) => assessment
+                    .maintain(tx, publication, stop)?
+                    .map(std::sync::Arc::new),
+                None => None,
+            })
+        })?;
+        let Ok(local) = local else {
+            return Ok(memory_answer());
         };
         let mut ql = if let Some(local) = local {
             tracing::debug!(
@@ -948,9 +945,12 @@ impl StoreService {
             );
             Some(local)
         } else {
-            let invalid = match previous {
-                Some(assessment) => assessment.invalid_after(tx, stop)?,
-                None => None,
+            let invalid = stop.run(|stop| match previous {
+                Some(assessment) => assessment.invalid_after(tx, stop),
+                None => Ok(None),
+            })?;
+            let Ok(invalid) = invalid else {
+                return Ok(memory_answer());
             };
             let snapshot = tx.pending_snapshot_within(budget)?;
             self.ql_assessment(
@@ -980,7 +980,9 @@ impl StoreService {
             std::sync::Arc::get_mut(&mut reference)
                 .expect("a newly made assessment")
                 .bind(publication);
-            ql.assert_fresh(&reference);
+            if !reference.stopped_for_memory() {
+                ql.assert_fresh(&reference);
+            }
         }
         Ok(ql)
     }
@@ -1117,9 +1119,9 @@ impl StoreService {
         receipt: Receipt,
     ) -> std::sync::Arc<PublicationBasis> {
         static BASIS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        let ql = ql.map(|(ql, identity)| {
+        let (ql, ql_identity) = ql.map_or((None, None), |(ql, identity)| {
             debug_assert!(ql.is_for(identity));
-            ql
+            (Some(ql), Some(identity))
         });
         use crate::ql_consistency::Decision::{Exact, Inconsistent, Singleton, Undecided};
         let ql_held = ql.as_ref().is_some_and(|next| match next.decision {
@@ -1134,6 +1136,7 @@ impl StoreService {
             id: BASIS.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             certificate,
             ql,
+            ql_identity,
             ql_held,
             generation,
             dl_route: (self.dl.active(), self.dl.user_rules()),
@@ -1151,31 +1154,39 @@ impl StoreService {
         snapshot: &Snapshot,
         ruleset: &str,
         budget: &nrese_exec::Budget,
-        stop: &dyn Fn() -> bool,
+        stop: AssessmentStop<'_>,
         invalid: Option<Option<nrese_engine::TermId>>,
         kept: std::sync::Arc<nrese_exec::Budget>,
     ) -> StoreResult<Option<std::sync::Arc<crate::ql_consistency::QlAssessment>>> {
-        let (base, custom_rules) = ruleset
-            .split_once("+custom:")
-            .map_or((ruleset, false), |(base, _)| (base, true));
-        if self.config.replica || base != "owl2-ql" {
+        let Some(custom_rules) = crate::ql_consistency::QlAssessment::ruleset(ruleset) else {
+            return Ok(None);
+        };
+        if self.config.replica {
             return Ok(None);
         }
         let started = std::time::Instant::now();
-        let unresolved = crate::dl::query::unread_imports(snapshot, None, stop).collect();
-        let binding = crate::ql_consistency::Binding {
-            budget,
-            unresolved: &unresolved,
-            custom_rules,
-        };
-        let assessment = crate::ql_consistency::decide_kept(
-            snapshot,
-            binding,
-            stop,
-            invalid,
-            kept,
-            self.config.ql_hub_degree,
-        );
+        let assessment = stop
+            .run(|stop| {
+                let unresolved = crate::dl::query::unread_imports(snapshot, None, stop).collect();
+                let binding = crate::ql_consistency::Binding {
+                    budget,
+                    unresolved: &unresolved,
+                    custom_rules,
+                };
+                crate::ql_consistency::decide_kept(
+                    snapshot,
+                    binding,
+                    stop,
+                    invalid,
+                    kept,
+                    self.config.ql_hub_degree,
+                )
+            })
+            .map(|result| {
+                result.unwrap_or_else(|_| {
+                    crate::ql_consistency::QlAssessment::assessment_memory_stop()
+                })
+            });
         tracing::debug!(
             revision = snapshot.revision(),
             asserted = snapshot.len_in(ReadModel::Asserted),
@@ -3779,6 +3790,10 @@ impl StoreService {
     /// where it can't be, the watch reads as unread: the operation has no room and stops
     /// ([`nrese_exec::memory::MemoryStopCause::Unread`]).
     pub(crate) fn memory_stop(&self) -> MemoryStop {
+        #[cfg(test)]
+        if let Some(watch) = ql_process_memory_tests::watch() {
+            return watch;
+        }
         MemoryStop::of(self.process_memory_bytes())
     }
 
@@ -3887,7 +3902,8 @@ impl StoreService {
                 .by_representatives(self.config.equality_by_representatives)
                 .storing_representatives(self.config.equality_compact);
         let memory = self.memory_stop();
-        let stop = || stop() || memory.exceeded();
+        let caller = stop;
+        let stop = || caller() || memory.exceeded();
         let room = || memory.room();
         let stopped = |interrupted| {
             memory
@@ -3925,18 +3941,52 @@ impl StoreService {
                 })
             })
             .flatten();
-        let kept = std::sync::Arc::clone(&self.ql_kept);
-        let ql = self.ql_assessment(
-            base,
-            &rules.name(),
-            &self.operation_memory(),
-            &stop,
-            None,
-            kept,
-        )?;
-        // The last word under the writer slot: a caller whose claim ended meanwhile (a
-        // retired pipeline, a cancelled request) changes nothing.
-        if stop() {
+        let ruleset = rules.name();
+        let previous = PublicationBasis::of(base).and_then(|basis| {
+            Some((
+                basis.ql.as_ref()?,
+                basis.ql_identity?,
+                &basis.certificate.as_ref()?.state.ruleset,
+            ))
+        });
+        let reused = match previous {
+            Some((ql, identity, previous_ruleset)) => ql.reuse_at(
+                identity,
+                base,
+                &self.engine.snapshot(),
+                previous_ruleset,
+                &ruleset,
+            )?,
+            None => None,
+        };
+        let ql = if reused.is_some() {
+            reused
+        } else {
+            self.ql_assessment(
+                base,
+                &ruleset,
+                &self.operation_memory(),
+                AssessmentStop::new(caller, &|| memory.exceeded()),
+                None,
+                std::sync::Arc::clone(&self.ql_kept),
+            )?
+        };
+        // QL scratch is gone. The outer operation takes its own fresh reading.
+        if caller() {
+            return Err(StoreError::MaterialisationCancelled);
+        }
+        if ql.as_ref().is_some_and(|ql| ql.stopped_for_memory()) {
+            nrese_engine::memory::release_between_rounds();
+            #[cfg(test)]
+            hooks::run(&hooks::AFTER_QL_MEMORY_RELEASE);
+            let current_memory = self.memory_stop();
+            if current_memory.exceeded()
+                && let Some(error) =
+                    current_memory.error(nrese_reasoner::delta::Interrupted::default())
+            {
+                return Err(error);
+            }
+        } else if stop() {
             return Err(stopped(nrese_reasoner::delta::Interrupted::default()));
         }
         // The marker of the closure about to be replaced goes first, durably: a stop or a
@@ -4207,6 +4257,10 @@ fn for_its_reader<T>(
     Ok(whole)
 }
 
+#[cfg(test)]
+#[path = "ql_consistency/process_memory_tests.rs"]
+pub(crate) mod ql_process_memory_tests;
+
 /// Test seams in the reasoning certificate's lifecycle: each runs a test's closure once, on the
 /// thread that reaches it.
 #[cfg(test)]
@@ -4227,6 +4281,8 @@ pub(crate) mod hooks {
         /// A rematerialisation has dropped the old certificate and computed its inferences, and
         /// is about to publish them.
         pub(crate) static BEFORE_PUBLICATION: Hook = const { RefCell::new(None) };
+        /// QL scratch was released and the writer is about to sample process memory again.
+        pub(crate) static AFTER_QL_MEMORY_RELEASE: Hook = const { RefCell::new(None) };
         /// A rematerialisation has published its inferences and is about to certify them.
         pub(crate) static AFTER_PUBLICATION: Hook = const { RefCell::new(None) };
         /// A write has published and is about to return or refresh its shapes count.

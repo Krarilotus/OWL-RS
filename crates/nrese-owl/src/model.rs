@@ -240,6 +240,11 @@ impl<T> Default for Interner<T> {
 }
 
 impl<T: Clone + Eq + Hash> Interner<T> {
+    pub(crate) fn allocated_bytes(&self) -> usize {
+        self.values.capacity() * size_of::<T>()
+            + crate::bytes::hash_capacity::<(T, u32)>(self.ids.capacity())
+    }
+
     /// The id of `value`, added if new.
     pub fn intern(&mut self, value: T) -> u32 {
         use std::collections::hash_map::Entry;

@@ -87,6 +87,10 @@ fn schema(choices: &mut Choices) -> String {
 }
 
 fn replay_denials(schemas: usize, batches: usize, hub_degree: usize) {
+    let questions = raw_quads(":a0 a :C0, :C1 ; :p0 :a1 ; :d0 1 .")
+        .into_iter()
+        .map(nrese_rdf::Triple::from)
+        .collect::<Vec<_>>();
     let config = crate::StoreConfig {
         ql_hub_degree: hub_degree,
         ..crate::StoreConfig::in_memory()
@@ -165,7 +169,7 @@ fn replay_denials(schemas: usize, batches: usize, hub_degree: usize) {
                 *present = !*present;
             }
             let at = tx.pending_snapshot();
-            let fresh = decide_with_config(&at, binding(), &config, None).unwrap();
+            let fresh = stored::reference(&at, binding(), &config, None).unwrap();
             let next = if let Some(next) = base
                 .maintain(&tx, tx.asserted_identity_after(), &|| false)
                 .unwrap()
@@ -176,8 +180,8 @@ fn replay_denials(schemas: usize, batches: usize, hub_degree: usize) {
                 decide_with_config(&at, binding(), &config, None).unwrap()
             };
             let equal = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                next.assert_fresh(&fresh);
-                assert_hubs(&next, &fresh, &at);
+                next.assert_reference(&fresh, &at);
+                next.assert_questions(&fresh, &at, &questions);
                 assert_oracle(&next, &at, binding());
             }));
             assert!(equal.is_ok(), "seed {seed}, schema {index}, batch {batch}");
