@@ -33,7 +33,7 @@ use crate::automata::Nfa;
 use crate::clauses::{
     BodyAtom, Clause, Concept, Filler, FreshOf, HeadAtom, Normalised, NormalisedData, SafeRule, Var,
 };
-use crate::mapping::{AssertionEvidence, Ontology, OntologyData, ReadView};
+use crate::mapping::{AssertionEvidence, Ontology, OntologyData};
 use crate::model::{
     Axiom, Characteristic, ClassExpr, DataRange, ExprId, Interner, ObjProp, RangeId, Term,
 };
@@ -310,7 +310,7 @@ impl Step {
 }
 
 struct Normaliser<'a, 's, A> {
-    ontology: &'a ReadView,
+    ontology: &'a OntologyData<A>,
     /// The task's stop, polled by units of work.
     poll: &'a mut Poll<'s>,
     /// Why the normalisation stopped, once it has: every walk then ends at its next step.
@@ -373,11 +373,11 @@ struct Normaliser<'a, 's, A> {
     mentions: Mentions,
 }
 
-impl<'a, 's, A: Default> Normaliser<'a, 's, A> {
+impl<'a, 's, A: AssertionEvidence + Default> Normaliser<'a, 's, A> {
     /// `extra`: role inclusions beside the ontology's, each with its axiom; `mentions`: the
     /// ontology's; `copies`: its classes and ranges, copied to intern into.
     fn new(
-        ontology: &'a ReadView,
+        ontology: &'a OntologyData<A>,
         extra: &[(Vec<ObjProp>, ObjProp, usize)],
         poll: &'a mut Poll<'s>,
         mentions: Mentions,
