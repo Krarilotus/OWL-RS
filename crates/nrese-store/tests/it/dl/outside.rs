@@ -1161,6 +1161,7 @@ fn dl_answers_agree_with_outside_reasoners() {
 #[test]
 #[cfg(unix)]
 fn planted_answers_are_judged_by_kind_and_label() {
+    use nrese_store::{RejectKind, ShaclCause, UndecidedCause, WhyUndecided};
     let command = r#"awk -W interactive -F'\t' '{ printf "c"; for (i = 3; i <= NF; i++)
         if ($i != "") printf "0"; print ""; fflush() }'"#;
     let mut nothing = Reference::new(command.to_owned(), Duration::from_secs(10));
@@ -1172,10 +1173,39 @@ fn planted_answers_are_judged_by_kind_and_label() {
         let v = case.verdicts(&none, picked, got, &mut nothing, "hermit");
         v[0].1.clone()
     };
-    let refused = |kind: &str| Err((kind.to_owned(), "planted".to_owned(), String::new()));
-    assert_eq!(verdict(&[], &refused("Undecided")), "declined-consistent");
-    assert_eq!(verdict(&[], &refused("Inconsistent")), "wrong-refusal");
-    assert!(fails(&verdict(&[], &refused("Planted"))));
+    // A refusal planted as the store gives it ([`store`]), by its typed kind.
+    let refused =
+        |kind: RejectKind| Err((format!("{kind:?}"), "planted".to_owned(), String::new()));
+    let reads_differently = RejectKind::Undecided(UndecidedCause::ReadsDifferently);
+    assert_eq!(
+        verdict(&[], &refused(reads_differently)),
+        "declined-consistent"
+    );
+    assert_eq!(
+        verdict(&[], &refused(RejectKind::Inconsistent)),
+        "wrong-refusal"
+    );
+    // None of these is a refusal under `owl2-dl`: each fails the run under its own name.
+    let undecided = RejectKind::Undecided;
+    let unexpected = [
+        (undecided(UndecidedCause::OutsideQl), "outside-ql"),
+        (
+            undecided(UndecidedCause::IndeterminateRepair),
+            "indeterminate-repair",
+        ),
+        (
+            undecided(UndecidedCause::Shacl(ShaclCause::NoShapes)),
+            "shacl-no-shapes",
+        ),
+        (RejectKind::RulePolicy, "rule-policy"),
+        (RejectKind::ShapesViolated, "shapes-violated"),
+        (RejectKind::NotShown, "not-shown"),
+    ];
+    for (kind, name) in unexpected {
+        let class = verdict(&[], &refused(kind));
+        assert_eq!(class, format!("unexpected-refusal-{name}"));
+        assert!(fails(&class), "{class}");
+    }
     let rows = BTreeSet::from([vec![n("a", 0), format!("{RDF}type"), n("C", 0)]]);
     let read = |label: &str| {
         let (label, paths, rows) = (label.to_owned(), String::new(), rows.clone());
@@ -1201,13 +1231,18 @@ fn planted_answers_are_judged_by_kind_and_label() {
     let v = served(t + 1, BTreeSet::from([vec![a(0), a(0)]]));
     assert_eq!(v.1, "wrong", "{v:?}");
     let plain: BTreeSet<usize> = (1..case.groups.len()).collect();
-    let mut undecided = |why: &str| {
-        let got = Err(("Undecided".to_owned(), why.to_owned(), String::new()));
+    // Both of OWL 2 DL's reasons arrive as the one typed cause, in the store's own words.
+    let mut declined = |why: WhyUndecided| {
+        let detail = format!("{}; the write is refused.", why.text(1));
+        let got = Err((format!("{reads_differently:?}"), detail, String::new()));
         let v = case.verdicts(&plain, &[], &got, &mut nothing, "hermit");
         v[0].1.clone()
     };
-    assert_eq!(undecided("reads differently"), "undecided-unfounded");
-    assert_eq!(undecided("within its budget"), "undecided-unchecked");
+    assert_eq!(
+        declined(WhyUndecided::ReadsDifferently),
+        "undecided-unfounded"
+    );
+    assert_eq!(declined(WhyUndecided::Unchecked), "undecided-unchecked");
     let keyed = |key: &str| {
         let mut case = generate(0);
         case.groups.truncate(1);
