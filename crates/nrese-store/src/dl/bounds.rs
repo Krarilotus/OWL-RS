@@ -53,6 +53,10 @@ mod lock_tests;
 mod kinds_tests;
 
 #[cfg(test)]
+#[path = "bounds_carry_tests.rs"]
+mod carry_tests;
+
+#[cfg(test)]
 #[path = "bounds_shapes_tests.rs"]
 mod shapes_tests;
 
