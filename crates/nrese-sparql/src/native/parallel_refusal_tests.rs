@@ -19,26 +19,77 @@ use nrese_sparql_syntax::SparqlParser;
 /// refuses it).
 type Answers<'a> = dyn Fn(usize, &rayon::ThreadPool) -> bool + 'a;
 
-/// The rows `query` answers on `snapshot` under `options` on `pool`; `None` where its memory
-/// limit refuses it. Any other error fails the test.
-fn rows_under(
+/// The rows `query` answers on `snapshot` under `options`; `None` where its memory limit
+/// refuses it. Any other error fails the test.
+fn rows_of(
     snapshot: &Snapshot,
     query: &Query,
     options: &QueryOptions,
-    pool: &rayon::ThreadPool,
 ) -> Option<Vec<crate::QuerySolution>> {
     let refused = |error: QueryEvaluationError| match error {
         QueryEvaluationError::MemoryLimit(_) => None,
         other => panic!("{other:?}"),
     };
-    pool.install(|| match crate::evaluate_query(snapshot, query, options) {
+    match crate::evaluate_query(snapshot, query, options) {
         Ok(crate::QueryResults::Solutions(rows)) => rows
             .into_iter()
             .collect::<Result<Vec<_>, _>>()
             .map_or_else(refused, Some),
         Ok(_) => panic!("not solutions"),
         Err(error) => refused(error),
-    })
+    }
+}
+
+/// [`rows_of`] on `pool`.
+fn rows_under(
+    snapshot: &Snapshot,
+    query: &Query,
+    options: &QueryOptions,
+    pool: &rayon::ThreadPool,
+) -> Option<Vec<crate::QuerySolution>> {
+    pool.install(|| rows_of(snapshot, query, options))
+}
+
+/// [`rows_of`] on this thread, the parallel phase of an operator with `order.len()` parts run
+/// in `order`, one part after another ([`nrese_exec::parts::force_order`]).
+fn rows_in_order(
+    snapshot: &Snapshot,
+    query: &Query,
+    options: &QueryOptions,
+    order: &[usize],
+) -> Option<Vec<crate::QuerySolution>> {
+    nrese_exec::parts::force_order(Some(order.to_vec()));
+    let rows = rows_of(snapshot, query, options);
+    nrese_exec::parts::force_order(None);
+    rows
+}
+
+/// Spec: see the module, for orders of the parallel phase given, not found by a pool. The
+/// least limit under which `answers` answers with its parts in index order, to the byte, in
+/// `bracket` (refused at its lower end, answered at its upper); then each of `orders` answers
+/// under it.
+fn every_order_answers_where_index_order_does(
+    answers: &dyn Fn(usize, &[usize]) -> bool,
+    orders: &[Vec<usize>],
+    (mut refused, mut fits): (usize, usize),
+) {
+    let in_order: Vec<usize> = (0..orders[0].len()).collect();
+    assert!(!answers(refused, &in_order), "refused at {refused}");
+    assert!(answers(fits, &in_order), "answers at {fits}");
+    while fits - refused > 1 {
+        let mid = refused + (fits - refused) / 2;
+        if answers(mid, &in_order) {
+            fits = mid;
+        } else {
+            refused = mid;
+        }
+    }
+    eprintln!("in index order, answers from {fits} bytes");
+    let other: Vec<&Vec<usize>> = orders.iter().filter(|o| !answers(fits, o)).collect();
+    assert!(
+        other.is_empty(),
+        "in index order answers from {fits} bytes; refused there in orders {other:?}"
+    );
 }
 
 /// The runs each limit is judged on, and the trials on eight workers: the full form's under
@@ -135,18 +186,10 @@ fn grouped_parts_on_many_workers_are_refused_only_where_one_worker_is() {
     many_never_above_one(&answers, (200_000, 6_000_000));
 }
 
-/// Spec: see the module. An index join of 65,536 keys probed in 16 chunks of 4,096
-/// ([`Context::probe_join`], [`PROBE_CHUNK`]), two columns wide: the last chunk's first key
-/// matches 4,097 statements, no other key any. A chunk's table starts with a row a key
-/// (64 KiB) and doubles where the budget has room. In order, the last chunk grows beside
-/// every other chunk's table and grows by what it needs; where it grows before others have
-/// started, it doubles, and joining the chunks then costs 64 KiB more. (Other subjects'
-/// `<urn:p>` statements make that pattern the larger one, so the join starts from the keys.)
-#[test]
-fn index_join_chunks_on_many_workers_are_refused_only_where_one_worker_is() {
-    let keys = 16 * PROBE_CHUNK;
+/// `keys` subjects `s0`, `s1`, … each with `<urn:k> <urn:yes>`, and their numbers in the order
+/// an index join reads them (by id).
+fn marked(keys: usize) -> (Engine, Vec<usize>) {
     let engine = store((0..keys).map(|i| (node(&format!("s{i}")), node("k"), node("yes").into())));
-    // The keys in the order the join reads them (by id): the last chunk's first.
     let read = engine.snapshot();
     let mut ids: Vec<(u64, usize)> = (0..keys)
         .map(|i| {
@@ -155,7 +198,17 @@ fn index_join_chunks_on_many_workers_are_refused_only_where_one_worker_is() {
         })
         .collect();
     ids.sort_unstable();
-    let grower = node(&format!("s{}", ids[15 * PROBE_CHUNK].1));
+    (engine, ids.into_iter().map(|(_, i)| i).collect())
+}
+
+/// 65,536 keys ([`marked`]) for an index join in 16 chunks of 4,096 ([`PROBE_CHUNK`]): the
+/// last chunk's first key matches 4,097 `<urn:p>` statements, no other key any. (Other
+/// subjects' `<urn:p>` statements make that pattern the larger one, so the join starts from
+/// the keys.)
+fn sixteen_chunks() -> Engine {
+    let keys = 16 * PROBE_CHUNK;
+    let (engine, read) = marked(keys);
+    let grower = node(&format!("s{}", read[15 * PROBE_CHUNK]));
     let mut tx = engine.transaction();
     for j in 0..=PROBE_CHUNK {
         let quad = Quad::new(
@@ -176,6 +229,17 @@ fn index_join_chunks_on_many_workers_are_refused_only_where_one_worker_is() {
         tx.insert(quad.as_ref());
     }
     tx.commit().unwrap();
+    engine
+}
+
+/// Spec: see the module. An index join of [`sixteen_chunks`], two columns wide
+/// ([`Context::probe_join`]). A chunk's table starts with a row a key (64 KiB) and doubles
+/// where the budget has room. In order, the last chunk grows beside every other chunk's table
+/// and grows by what it needs; where it grows before others have started, it doubles, and
+/// joining the chunks then costs 64 KiB more.
+#[test]
+fn index_join_chunks_on_many_workers_are_refused_only_where_one_worker_is() {
+    let engine = sixteen_chunks();
     let snapshot = engine.snapshot();
     let text = "SELECT ?s ?o WHERE { ?s <urn:k> <urn:yes> . ?s <urn:p> ?o }";
     let query = SparqlParser::new().parse_query(text).unwrap();
@@ -189,6 +253,84 @@ fn index_join_chunks_on_many_workers_are_refused_only_where_one_worker_is() {
             .is_some()
     };
     many_never_above_one(&answers, (10_000, 64 << 20));
+}
+
+/// Spec: see the module; the join of the chunks' tables is the operator's, judged with them.
+/// An index join of [`sixteen_chunks`] from a two-column input (`?s ?k`), one new column
+/// (`?o`): with the last chunk run first, its table doubles (it finds room) and it keeps
+/// that capacity; every chunk answers, but joining their tables then costs more than in index
+/// order, where the last chunk finds the others' tables held and grows by what it needs. The
+/// same chunks in both orders, one after another.
+#[test]
+fn index_join_chunks_joined_are_refused_only_where_in_index_order() {
+    let engine = sixteen_chunks();
+    let snapshot = engine.snapshot();
+    let text = "SELECT ?s ?k ?o WHERE { ?s <urn:k> ?k . ?s <urn:p> ?o }";
+    let query = SparqlParser::new().parse_query(text).unwrap();
+    let answers = |limit: usize, order: &[usize]| {
+        let options = QueryOptions {
+            index_joins: Some(true),
+            ..options(Some(limit))
+        };
+        rows_in_order(&snapshot, &query, &options, order)
+            .inspect(|rows| assert_eq!(rows.len(), PROBE_CHUNK + 1, "every match"))
+            .is_some()
+    };
+    let last_first: Vec<usize> = std::iter::once(15).chain(0..15).collect();
+    every_order_answers_where_index_order_does(&answers, &[last_first], (10_000, 64 << 20));
+}
+
+/// Spec: see the module; what a chunk's reads of the index hold is the chunk's, judged with
+/// it. An index join of 8,192 keys ([`marked`]) in two chunks of 4,096, read with early
+/// equality expansion, against `?s ?o ?o` (a statement whose predicate is its object): the
+/// first chunk's first key has one statement, to a term with 8,192 aliases (`owl:sameAs`,
+/// inferred), which its read expands, holding the class's merge while it reads, and which
+/// none of the expansions match; each key of the second chunk has one statement that
+/// matches. In index order the first chunk reads with nothing else held; with the second
+/// chunk first, its table is held then, and the read is refused part way. Expected in both
+/// orders: the second chunk's 4,096 rows, and no refusal left behind for the query.
+#[test]
+fn index_join_chunks_reading_with_equality_are_refused_only_where_in_index_order() {
+    let keys = 2 * PROBE_CHUNK;
+    let (engine, read) = marked(keys);
+    let mut tx = engine.transaction();
+    let rep = tx.intern(node("rep").as_ref().into());
+    let same_as = tx.intern(node("sameAs").as_ref().into());
+    for i in 0..8_192 {
+        let alias = tx.intern(node(&format!("alias{i}")).as_ref().into());
+        tx.insert_inferred(nrese_engine::EncodedTriple {
+            subject: alias,
+            predicate: same_as,
+            object: rep,
+        });
+    }
+    let first = node(&format!("s{}", read[0]));
+    tx.insert(Quad::new(first, node("p"), node("rep"), GraphName::DefaultGraph).as_ref());
+    for &i in &read[PROBE_CHUNK..] {
+        let quad = Quad::new(
+            node(&format!("s{i}")),
+            node("t"),
+            node("t"),
+            GraphName::DefaultGraph,
+        );
+        tx.insert(quad.as_ref());
+    }
+    tx.commit().unwrap();
+    engine.transaction().install(Some(same_as), None);
+    let snapshot = engine.snapshot();
+    let text = "SELECT ?s ?o WHERE { ?s <urn:k> <urn:yes> . ?s ?o ?o }";
+    let query = SparqlParser::new().parse_query(text).unwrap();
+    let answers = |limit: usize, order: &[usize]| {
+        let options = QueryOptions {
+            index_joins: Some(true),
+            equality_early_expansion: true,
+            ..options(Some(limit))
+        };
+        rows_in_order(&snapshot, &query, &options, order)
+            .inspect(|rows| assert_eq!(rows.len(), PROBE_CHUNK, "the second chunk's"))
+            .is_some()
+    };
+    every_order_answers_where_index_order_does(&answers, &[vec![1, 0]], (10_000, 64 << 20));
 }
 
 /// Spec: see the module. A spatial filter's literals from the index ([`Context::seed_literals`]):

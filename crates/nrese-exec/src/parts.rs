@@ -255,32 +255,36 @@ impl<'c> Parts<'c> {
     }
 }
 
+/// The parallel phase of the [`Parts::run`]s on this thread with `order.len()` parts runs
+/// them in `order`, one after another on this thread; `None` ends it. For tests, here and in
+/// other crates (the `forced-order` feature of a dev-dependency; never in product builds,
+/// `scripts/check-features.sh`).
+#[cfg(any(test, feature = "forced-order"))]
+pub fn force_order(order: Option<Vec<usize>>) {
+    order::force(order);
+}
+
 /// The order a test runs the parallel phase's parts in, one after another on its thread.
 mod order {
-    #[cfg(test)]
+    #[cfg(any(test, feature = "forced-order"))]
     thread_local! {
         static FORCED: std::cell::RefCell<Option<Vec<usize>>> = const {
             std::cell::RefCell::new(None)
         };
     }
 
-    /// The parallel phase of [`super::Parts::run`]s on this thread runs its parts in `order`.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "forced-order"))]
     pub(super) fn force(order: Option<Vec<usize>>) {
         FORCED.with(|forced| *forced.borrow_mut() = order);
     }
 
-    /// The forced order of `count` parts, if a test set one.
-    #[cfg(test)]
+    /// The forced order of `count` parts, if a test set one for so many.
+    #[cfg(any(test, feature = "forced-order"))]
     pub(super) fn forced(count: usize) -> Option<Vec<usize>> {
-        FORCED.with(|forced| {
-            forced.borrow().clone().inspect(|order| {
-                assert_eq!(order.len(), count, "a forced order names every part once");
-            })
-        })
+        FORCED.with(|forced| forced.borrow().clone().filter(|order| order.len() == count))
     }
 
-    #[cfg(not(test))]
+    #[cfg(not(any(test, feature = "forced-order")))]
     #[inline(always)]
     pub(super) fn forced(_: usize) -> Option<Vec<usize>> {
         None

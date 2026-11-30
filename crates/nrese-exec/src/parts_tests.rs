@@ -13,6 +13,7 @@ use super::order::force;
 use super::*;
 use crate::{Budget, Envelope, Reservation, SharedBudget};
 use std::sync::Mutex;
+use std::sync::atomic::AtomicBool;
 
 /// A part's charge trace: its peak above what it finds, and what it keeps.
 #[derive(Clone, Copy, Debug)]
@@ -240,6 +241,122 @@ fn cancellation_wins() {
     assert_eq!(outcome.answer, Err(PartStop::Cancelled));
     assert_eq!(outcome.runs, [1, 1], "no part runs again once cancelled");
     assert_eq!((outcome.used_after, outcome.rows_after), (0, 0));
+}
+
+/// A refusal by the query's own limit, for a part to return.
+fn own_refusal() -> BudgetExceeded {
+    Budget::new(0).charge(1).unwrap_err()
+}
+
+/// Spec: a cancellation that comes while the last part of the parallel phase runs ends the
+/// operator cancelled, whether that part then answers or is refused; nothing stays charged,
+/// no rows stay counted.
+#[test]
+fn a_cancellation_while_the_last_part_runs_wins_over_its_end() {
+    for refuse in [false, true] {
+        for order in orders(2) {
+            let budget = Budget::new(1_000);
+            let flag = AtomicBool::new(false);
+            let cancelled = || flag.load(Ordering::Relaxed);
+            let last = order[1];
+            let parts = Parts::new(2, &budget, &cancelled);
+            force(Some(order.clone()));
+            let answer = parts.run(|part| {
+                let _ = part.count_rows(1);
+                let mut held = Reservation::new(part.budget());
+                held.charge(10)?;
+                if part.index() == last {
+                    flag.store(true, Ordering::Relaxed);
+                    if refuse {
+                        return Err(PartStop::<Infallible>::Refused(own_refusal()));
+                    }
+                }
+                Ok(held)
+            });
+            force(None);
+            let answer = answer.map(|kept| kept.len());
+            assert_eq!(
+                answer,
+                Err(PartStop::Cancelled),
+                "order {order:?}, refused {refuse}"
+            );
+            assert_eq!((budget.used(), parts.rows()), (0, 0), "order {order:?}");
+        }
+    }
+}
+
+/// Spec: a cancellation that comes while the last part of the run one at a time runs ends the
+/// operator cancelled, whether that part then answers or is refused; nothing stays charged,
+/// no rows stay counted.
+#[test]
+fn a_cancellation_while_the_last_part_runs_one_at_a_time_wins_over_its_end() {
+    let traces = [trace(60, 5, 3), trace(30, 25, 5)];
+    // At 60 bytes, one at a time answers (60, then 5 + 30); in order 1, 0 part 0 finds 25.
+    assert!(answers_in(&traces, &[0, 1], 60) && !answers_in(&traces, &[1, 0], 60));
+    for refuse in [false, true] {
+        let budget = Budget::new(60);
+        let flag = AtomicBool::new(false);
+        let cancelled = || flag.load(Ordering::Relaxed);
+        let runs = AtomicUsize::new(0);
+        let parts = Parts::new(2, &budget, &cancelled);
+        force(Some(vec![1, 0]));
+        let answer = parts.run(|part| {
+            let j = part.index();
+            let _ = part.count_rows(traces[j].rows);
+            // Part 1's second run is the run one at a time's last part.
+            if j == 1 && runs.fetch_add(1, Ordering::Relaxed) == 1 {
+                flag.store(true, Ordering::Relaxed);
+                if refuse {
+                    return Err(PartStop::<Infallible>::Refused(own_refusal()));
+                }
+            }
+            let mut held = Reservation::new(part.budget());
+            held.charge(traces[j].peak)?;
+            held.release(traces[j].peak - traces[j].kept);
+            Ok(held)
+        });
+        force(None);
+        assert_eq!(
+            runs.load(Ordering::Relaxed),
+            2,
+            "run again, refused {refuse}"
+        );
+        let answer = answer.map(|kept| kept.len());
+        assert_eq!(answer, Err(PartStop::Cancelled), "refused {refuse}");
+        assert_eq!((budget.used(), parts.rows()), (0, 0), "refused {refuse}");
+    }
+}
+
+/// Spec: a refusal by the server's budget, shared between queries, is the operator's verdict
+/// beside a stop of the operator's own (here a part's row limit) in a part before it: that
+/// refusal is returned, and recorded on the operator's budget and its envelope.
+#[test]
+fn a_refusal_by_a_shared_level_wins_over_an_earlier_parts_own_stop() {
+    for order in orders(2) {
+        let server = SharedBudget::new(60);
+        let envelope = Envelope::new(None, Some(Arc::clone(&server)));
+        let operator = envelope.part();
+        let parts = Parts::new(2, &operator, NEVER);
+        force(Some(order.clone()));
+        let answer = parts.run(|part| match part.index() {
+            0 => Err(PartStop::Other("too many rows")),
+            _ => {
+                let mut held = Reservation::new(part.budget());
+                held.charge(100)?;
+                Ok(held)
+            }
+        });
+        force(None);
+        match answer.map(|kept| kept.len()) {
+            Err(PartStop::Refused(refused)) => assert!(refused.shared, "order {order:?}"),
+            other => panic!("order {order:?}: {other:?}"),
+        }
+        assert!(
+            operator.refused() && envelope.refused(),
+            "order {order:?}: recorded"
+        );
+        assert_eq!((envelope.used(), server.used()), (0, 0), "order {order:?}");
+    }
 }
 
 /// Spec: a refusal by the server's budget, shared between queries, ends the operator with
