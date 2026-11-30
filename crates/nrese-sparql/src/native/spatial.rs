@@ -1493,7 +1493,11 @@ impl Context<'_> {
                         false => work.holds(local, found, &shape),
                     }
                 })
-                .map_err(QueryEvaluationError::MemoryLimit)?;
+                .map_err(|stop| match stop {
+                    PartStop::Refused(refused) => QueryEvaluationError::MemoryLimit(refused),
+                    PartStop::Cancelled => QueryEvaluationError::Cancelled,
+                    PartStop::Other(never) => match never {},
+                })?;
             charge_header(self, [variable], 1).map_err(QueryEvaluationError::MemoryLimit)?;
             let seed = Solutions {
                 vars: vec![variable.clone()],
@@ -1509,15 +1513,15 @@ impl Context<'_> {
 
     /// The literals of `index` whose box meets `b` and whose shape `holds` (with `known`):
     /// the candidates, and in parallel chunks for many of them the chunks' results, charged
-    /// to the evaluation's budget before they are allocated. A cancelled query stops at its
-    /// next check.
+    /// to the evaluation's budget before they are allocated. Their chunks' verdict typed: a
+    /// cancellation seen while they run is returned as such, before anything more is charged.
     fn seed_literals(
         &self,
         index: &Scoped<'_>,
         b: &Bbox,
         known: &Shape,
         holds: impl Fn(&mut Workspace<'_>, u64) -> Result<bool, BudgetExceeded> + Sync,
-    ) -> Result<Scratch<'_, u64>, BudgetExceeded> {
+    ) -> Result<Scratch<'_, u64>, PartStop> {
         let budget: &Budget = &self.budget;
         let mut found: Scratch<'_, (u64, u64)> = ChargedVec::new(budget);
         let mut refused = Ok(());
@@ -1529,7 +1533,7 @@ impl Context<'_> {
         refused?;
         let largest = index.index.largest;
         if found.len() < 2 * PARALLEL_EXPRESSION_ROWS {
-            return kept_literals(budget, &found, known, largest, &holds);
+            return Ok(kept_literals(budget, &found, known, largest, &holds)?);
         }
         let token = self.cancellation.as_ref();
         let cancelled = || token.is_some_and(CancellationToken::is_cancelled);
@@ -1543,7 +1547,7 @@ impl Context<'_> {
         // literals joined in one list with them, so that a cancellation seen once that is done
         // ends the seed too. The list's size is the chunks' matches, whatever their order.
         let parts = Parts::new(count, budget, &cancelled);
-        let literals: Result<_, PartStop> = parts.run_and(
+        let literals = parts.run_and(
             |part| {
                 let start = part.index() * PARALLEL_EXPRESSION_ROWS;
                 let chunk = &found[start..(start + PARALLEL_EXPRESSION_ROWS).min(found.len())];
@@ -1559,13 +1563,7 @@ impl Context<'_> {
             },
         );
         drop(list);
-        match literals {
-            Ok(literals) => Ok(literals),
-            // Nothing, which the query's next check ends.
-            Err(PartStop::Cancelled) => Ok(ChargedVec::new(budget)),
-            Err(PartStop::Refused(refused)) => Err(refused),
-            Err(PartStop::Other(never)) => match never {},
-        }
+        literals
     }
 
     /// The scope of a spatial pattern in the active graph; `None` while `GRAPH ?g` is

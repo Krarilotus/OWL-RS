@@ -5383,13 +5383,14 @@ impl<'a> Context<'a> {
                                 let count = |rows| part.count_rows(rows);
                                 let budget = part.shared_budget(operator);
                                 let read = probe.snapshot.reading_within(budget)?;
-                                let out = probe
-                                    .rows(&read, part.budget(), range, &cancelled, &count)
-                                    .map_err(as_part)?;
-                                // A read its reader refused may have stopped short.
+                                let out =
+                                    probe.rows(&read, part.budget(), range, &cancelled, &count);
+                                // A read its reader refused may have stopped short: that
+                                // refusal is the chunk's stop, before whatever the chunk met
+                                // after it (its row limit) and whatever it made.
                                 match read.read_refused() {
                                     Some(refused) => Err(PartStop::Refused(refused)),
-                                    None => Ok(out),
+                                    None => out.map_err(as_part),
                                 }
                             },
                             |finish, parts| probe.concat(finish, parts).map_err(as_part),
@@ -7505,9 +7506,8 @@ impl Probe<'_> {
         parts: Vec<(IdTable, Reservation<&Budget>)>,
     ) -> Result<(IdTable, Reservation<&'f Budget>), ProbeStop> {
         let rows: usize = parts.iter().map(|(part, _)| part.len()).sum();
-        let mut held = Reservation::new(finish.budget());
-        finish
-            .charge(&mut held, rows.saturating_mul(8 * self.width))
+        let mut held = finish
+            .reserve(rows.saturating_mul(8 * self.width))
             .map_err(ProbeStop::Memory)?;
         let (parts, charges): (Vec<IdTable>, Vec<_>) = parts.into_iter().unzip();
         let out = IdTable::concat(self.width, parts);

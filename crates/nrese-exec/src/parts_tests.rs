@@ -448,11 +448,7 @@ fn soft_parts_then_finish(
             finish_hook();
             let finished = match vector {
                 true => finish.vec_with_capacity::<u8>(30)?.charged(),
-                false => {
-                    let mut held = Reservation::new(finish.budget());
-                    finish.charge(&mut held, 30)?;
-                    held.bytes()
-                }
+                false => finish.reserve(30)?.bytes(),
             };
             Ok(kept
                 .iter()

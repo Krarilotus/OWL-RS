@@ -1732,6 +1732,27 @@ impl<T, B: Deref<Target = Budget>> Charged<T, Reservation<B>> {
         Ok(vec)
     }
 
+    /// [`Self::with_capacity`], a refusal recorded on the budget and above only if `record`
+    /// ([`Reservation::charge_as`]): a finish's vector ([`crate::Finish::vec_with_capacity`]).
+    pub(crate) fn with_capacity_as(
+        budget: B,
+        capacity: usize,
+        record: bool,
+    ) -> Result<Self, BudgetExceeded> {
+        let mut vec = Self::new(budget);
+        let Some(bytes) = Self::bytes(capacity) else {
+            let (budget, used) = (&vec.held.budget, vec.held.budget.used());
+            return Err(match record {
+                true => budget.refuse(usize::MAX, used),
+                false => budget.exceeded(usize::MAX, used),
+            });
+        };
+        vec.held.charge_as(bytes, record)?;
+        vec.items.reserve_exact(capacity);
+        debug_assert_eq!(Self::bytes(vec.items.capacity()), Some(bytes));
+        Ok(vec)
+    }
+
     /// `items`, at most `bound` of them: the room for `bound` reserved first.
     pub fn collect(
         budget: B,

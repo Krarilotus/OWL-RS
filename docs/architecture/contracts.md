@@ -57,12 +57,14 @@ index's group walks and the node count's two walks. Where the operator's budget 
 envelope, the parts charge a budget beside it, an optional part of the same envelope, which records no refusal
 (`Budget::unrecorded_beside`); for any other budget they charge the operator's own. What the operator makes of
 their outputs (the index join's one table, the spatial filter's one list) is judged with them (`Parts::run_and`:
-it charges the operator's budget without recording a refusal there), and an index join's chunk reads the index
-with a reader of its own, on the budget its run charges, whose refusal is the chunk's
-(`Snapshot::reading_within`). On a refusal by the query's own limit they are let go, their rows counted included,
-and run again one at a time in index order, whose verdict is final and recorded. Cancellation wins, wherever it is
-seen: before a part starts, once the parts have ended, once that finishing has; then a refusal by the shared
-limit, final and recorded; then an operator's own stop, the first in index order. A part takes its grant's and
+it charges the operator's budget only through `Finish`, which records a refusal only after the run one at a time),
+and an index join's chunk reads the index with a reader of its own, on the budget its run charges, whose refusal
+is the chunk's stop, before any it met after (`Snapshot::reading_within`). On a refusal by the query's own limit
+they are let go, their rows counted included, and run again one at a time in index order, whose verdict is final
+and recorded. Cancellation wins, wherever it is seen: before a part starts, once the parts have ended, once they
+are let go, once that finishing has; then a refusal by the shared limit, final and recorded; then, where no part
+was refused by the query's own limit, an operator's own stop, the first in index order. Sites decide no stop of
+their own: a cancellation reaches the operator's caller typed, before it charges more. A part takes its grant's and
 cache's share from the number of parts (at most 64), never from the pool, so the run one at a time is the run on
 one worker.
 

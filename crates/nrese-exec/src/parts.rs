@@ -11,8 +11,14 @@
 //!   outputs, with the charges they hold, and the rows they counted), and the parts run again
 //!   one at a time, in index order, on the calling thread, charging the operator's budget;
 //!   that run's verdict is final, and its refusal is recorded as any charge's is;
-//! - cancellation wins; a refusal by a level shared between queries (the server's) and a
-//!   part's own stop ([`PartStop::Other`]) are final, the shared refusal recorded.
+//! - cancellation wins, wherever it is seen, also as what the parts made is let go; a refusal
+//!   by a level shared between queries (the server's) is final, and recorded; a part's own
+//!   stop ([`PartStop::Other`]) is final where no part was refused by the query's own limit
+//!   (beside such a refusal the parts run again: the stop may follow from the refused part's
+//!   rows, which one at a time it would not have counted);
+//! - a site neither records nor turns a stop into an answer: a part returns the first stop it
+//!   met (a read its reader refused, before what it met after), its operator's finish charges
+//!   only through [`Finish`], and the operator returns the verdict typed.
 //!
 //! A part reads nothing of the pool it runs on: its boundaries and the share it takes of a
 //! grant's or a cache's spare ([`PartRun::shares`]) come from the operator. So the run one
@@ -220,9 +226,10 @@ impl<'c, 'k> Parts<'c, 'k> {
         let counted: usize = first.iter().map(|(_, rows)| rows).sum();
         let cancelled = || (this.cancelled)();
         // The phase's verdict: cancellation, seen in a part or now, wins; then a refusal by a
-        // shared level (final, and recorded as the operator's budget would have recorded it),
-        // then the first of the operator's own stops in index order; a refusal by the query's
-        // own limit runs the parts again.
+        // shared level (final, and recorded as the operator's budget would have recorded it);
+        // a refusal by the query's own limit runs the parts again, also beside one of the
+        // operator's own stops, which the refused part's rows may have brought on; else the
+        // first of those stops in index order.
         let (mut stopped, mut shared, mut other, mut own) = (cancelled(), None, None, false);
         for (index, (out, _)) in first.iter().enumerate() {
             match out {
@@ -241,7 +248,12 @@ impl<'c, 'k> Parts<'c, 'k> {
             operator: this.operator,
             record: false,
         };
-        let stop = match (stopped, shared.or(other), own) {
+        let last = match (shared, own) {
+            (Some(index), _) => Some(index),
+            (None, true) => None,
+            (None, false) => other,
+        };
+        let stop = match (stopped, last, own) {
             (true, ..) => {
                 drop(first);
                 Some(PartStop::Cancelled)
@@ -273,6 +285,11 @@ impl<'c, 'k> Parts<'c, 'k> {
         // Everything the parts made is let go by now; then the rows they counted.
         this.rows.fetch_sub(counted, Ordering::Relaxed);
         if let Some(stop) = stop {
+            // A cancellation that came as they were let go wins too, as after the run one at a
+            // time: nothing recorded.
+            if cancelled() {
+                return Err(PartStop::Cancelled);
+            }
             if let PartStop::Refused(_) = stop {
                 this.operator.record_refusal();
             }
@@ -318,7 +335,8 @@ impl<'c, 'k> Parts<'c, 'k> {
 }
 
 /// What [`Parts::run_and`]'s finishing step charges: the operator's budget, a refusal recorded
-/// only where it is final (after the parts' run one at a time).
+/// only where it is final (after the parts' run one at a time). It hands out no budget: every
+/// charge of the finish goes through it, so none records a refusal of an attempt let go.
 #[derive(Clone, Copy)]
 pub struct Finish<'f> {
     operator: &'f Budget,
@@ -326,13 +344,14 @@ pub struct Finish<'f> {
 }
 
 impl<'f> Finish<'f> {
-    /// The operator's budget.
-    pub fn budget(&self) -> &'f Budget {
-        self.operator
+    /// A reservation of `bytes` on the operator's budget.
+    pub fn reserve(&self, bytes: usize) -> Result<Reservation<&'f Budget>, BudgetExceeded> {
+        let mut held = Reservation::new(self.operator);
+        self.charge(&mut held, bytes)?;
+        Ok(held)
     }
 
-    /// Charges `bytes` to `held`, a reservation on [`Self::budget`], recording a refusal only
-    /// where it is final.
+    /// Charges `bytes` to `held`, a reservation on the operator's budget ([`Self::reserve`]).
     pub fn charge(
         &self,
         held: &mut Reservation<&'f Budget>,
@@ -341,12 +360,12 @@ impl<'f> Finish<'f> {
         held.charge_as(bytes, self.record)
     }
 
-    /// Room for `capacity` items on [`Self::budget`], charged before it is allocated.
+    /// Room for `capacity` items on the operator's budget, charged before it is allocated.
     pub fn vec_with_capacity<T>(
         &self,
         capacity: usize,
     ) -> Result<ChargedVec<T, &'f Budget>, BudgetExceeded> {
-        ChargedVec::with_capacity(self.operator, capacity)
+        ChargedVec::with_capacity_as(self.operator, capacity, self.record)
     }
 }
 
