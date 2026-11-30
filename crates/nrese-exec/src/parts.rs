@@ -357,7 +357,10 @@ impl<'f> Finish<'f> {
         held: &mut Reservation<&'f Budget>,
         bytes: usize,
     ) -> Result<(), BudgetExceeded> {
-        held.charge_as(bytes, self.record)
+        match self.record {
+            true => held.charge(bytes),
+            false => held.charge_unrecorded(bytes),
+        }
     }
 
     /// Room for `capacity` items on the operator's budget, charged before it is allocated.
@@ -365,7 +368,10 @@ impl<'f> Finish<'f> {
         &self,
         capacity: usize,
     ) -> Result<ChargedVec<T, &'f Budget>, BudgetExceeded> {
-        ChargedVec::with_capacity_as(self.operator, capacity, self.record)
+        match self.record {
+            true => ChargedVec::with_capacity(self.operator, capacity),
+            false => ChargedVec::with_capacity_unrecorded(self.operator, capacity),
+        }
     }
 }
 
