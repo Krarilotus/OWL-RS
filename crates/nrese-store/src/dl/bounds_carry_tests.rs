@@ -9,7 +9,7 @@ use nrese_rdf::NamedNodeRef;
 use nrese_reasoner::{ReasonerConfig, ReasonerService, ReasoningMode};
 
 use super::seam::{self, Point};
-use super::{Kinds, lock, route_kept, routed_to_rules_within};
+use super::{Kinds, listed, lock, route_kept, routed_to_rules_within};
 use crate::{
     MutationCommand, MutationPipeline, MutationTicket, Requester, SparqlUpdateRequest, StoreConfig,
     StoreService,
@@ -174,12 +174,9 @@ fn generated_commits_match_a_fresh_read() {
         "<<( :t :q :u )>>",
     ];
     // Each of the profile's kinds of reason to be off the RL route comes and goes: a date
-    // (above), a class assertion of `owl:Thing`, a pun (`:C` a class and an individual), and
-    // a reifier whose main triple (`:a :k :b`) comes and goes.
+    // (above), a class assertion of `owl:Thing`, a pun (`:C` a class and an individual), and,
+    // on the odd sequences, a reifier's main triple (`:a :k :b`).
     let prefix = [
-        ":k a owl:ObjectProperty . :r a owl:Axiom ; owl:annotatedSource :a ; \
-         owl:annotatedProperty :k ; owl:annotatedTarget :b .",
-        ":a :k :b .",
         ":a a :C .",
         ":a sh:path :b .",
         ":a sh:targetClass :C .",
@@ -193,7 +190,8 @@ fn generated_commits_match_a_fresh_read() {
     ];
     let mut random: u64 = 1327;
     for sequence in 0..8 {
-        // Odd sequences: off the route, every base's U1 has given up.
+        // Odd sequences: off the route, every base's U1 has given up, and a blank reifier
+        // (seeded once: `DELETE DATA` takes no blank node) whose main triple comes and goes.
         let unavailable = sequence % 2 == 1;
         let (store, pipeline) = if unavailable { unchecked() } else { open() };
         let mut feed = prefix.map(str::to_owned).to_vec();
@@ -202,7 +200,13 @@ fn generated_commits_match_a_fresh_read() {
             feed.extend(values.map(|v| format!("GRAPH {g} {{ :a :p {v} . }}")));
         }
         let mut present = vec![false; feed.len()];
-        let mut change = format!("INSERT DATA {{ {SENTINEL} }}");
+        let reifier = ":k a owl:ObjectProperty . _:r a owl:Axiom ; owl:annotatedSource :a ; \
+                       owl:annotatedProperty :k ; owl:annotatedTarget :b .";
+        let mut change = format!(
+            "INSERT DATA {{ {SENTINEL} {} }}",
+            if unavailable { reifier } else { "" }
+        );
+        let mut main = false;
         for step in 0..=48 {
             update(&pipeline, &change);
             assert_eq!(
@@ -220,6 +224,11 @@ fn generated_commits_match_a_fresh_read() {
                 (1, _) => "DELETE WHERE { GRAPH :g0 { :blank :p ?value } }".into(),
                 (2, _) => {
                     "INSERT DATA { :cancelled :p \"cancelled\" }; DELETE DATA { :cancelled :p \"cancelled\" }".into()
+                }
+                (3, _) if unavailable => {
+                    main = !main;
+                    let verb = if main { "INSERT" } else { "DELETE" };
+                    format!("{verb} DATA {{ :a :k :b . }}")
                 }
                 (_, before) => {
                     present[slot] = !before;
@@ -526,6 +535,40 @@ fn a_cancelled_annotation_row_is_searched_in_bounded_work() {
         "{steps} scan steps past {SOURCES} cancelled sources"
     );
     assert!(!kept, "a reification search that stopped kept the route");
+}
+
+/// Spec: the short list a read takes its base's record by searches a reification's node in
+/// bounded work. A subject whose own `owl:annotatedSource` row at the base holds many
+/// statements inserted and deleted again, not yet compacted away, costs a pending insert about
+/// it a bounded number of scan steps (counted on this thread), not one per cancelled statement.
+#[cfg(debug_assertions)]
+#[test]
+fn a_cancelled_annotation_row_is_listed_in_bounded_work() {
+    use nrese_engine::witness::{Site, get};
+
+    const SOURCES: usize = 20_000;
+    let engine = uncompacted();
+    let source = |i: usize| quad("a", "owl:annotatedSource", &format!("r{i:05}"), "g");
+    commit(&engine, |tx| {
+        assert!(tx.insert(quad("p", "rdf:type", "owl:ObjectProperty", "g").as_ref()));
+        for i in 0..SOURCES {
+            assert!(tx.insert(source(i).as_ref()));
+        }
+    });
+    commit(&engine, |tx| {
+        for i in 0..SOURCES {
+            assert!(tx.remove(source(i).as_ref()));
+        }
+    });
+    let mut tx = engine.transaction();
+    assert!(tx.insert(quad("a", "p", "b", "g").as_ref()));
+    let before = get(Site::ScanSteps);
+    let _ = listed(&tx);
+    let steps = get(Site::ScanSteps) - before;
+    assert!(
+        steps <= (SOURCES / 4) as u64,
+        "{steps} scan steps past {SOURCES} cancelled sources"
+    );
 }
 
 /// Spec: a deleted assertion keeps its class's or property's kind only by what
