@@ -563,7 +563,7 @@ fn a_cancelled_annotation_row_is_listed_in_bounded_work() {
     let mut tx = engine.transaction();
     assert!(tx.insert(quad("a", "p", "b", "g").as_ref()));
     let before = get(Site::ScanSteps);
-    let _ = listed(&tx);
+    let _ = listed(&tx, &|| false);
     let steps = get(Site::ScanSteps) - before;
     assert!(
         steps <= (SOURCES / 4) as u64,

@@ -1305,7 +1305,7 @@ fn a_pending_read_takes_its_bases_record_only_for_changes_on_the_list() {
         for &change in deleted {
             tx.remove(quad(change).as_ref()).unwrap();
         }
-        let keeps_record = store.dl().bounds.keeps_record(&tx);
+        let keeps_record = store.dl().bounds.keeps_record(&tx, &|| false);
         if keeps_record != takes {
             wrong.push(format!(
                 "{case} (from {route}): takes the record: {keeps_record}"
@@ -1762,7 +1762,7 @@ fn the_mark_by_the_indexes_is_the_mark_of_the_whole_ontology_on_random_stores() 
             })
             .collect();
         let pending = tx.pending_snapshot().unwrap();
-        let keeps_record = store.dl().bounds.keeps_record(&tx);
+        let keeps_record = store.dl().bounds.keeps_record(&tx, &|| false);
         keeping += usize::from(keeps_record);
         let at = Revision::Pending {
             base: &snapshot,
@@ -1994,7 +1994,7 @@ fn a_kept_record_marks_a_pending_read_as_its_own_ontology_does() {
                 }
             }
             let pending = tx.pending_snapshot().unwrap();
-            let keeps_record = store.dl().bounds.keeps_record(&tx);
+            let keeps_record = store.dl().bounds.keeps_record(&tx, &|| false);
             let at = |keeps_record| Revision::Pending {
                 base: &snapshot,
                 snapshot: &pending,

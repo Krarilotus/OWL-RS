@@ -2922,7 +2922,8 @@ impl StoreService {
         .map_err(crate::StoreError::refusal_within)?;
         let rules = generation.and_then(|generation| generation.rules.clone());
         self.rebuild_pending_declarations(&mut tx, rules, &budget, cancellation)?;
-        let keeps_record = self.dl().bounds.keeps_record(&tx);
+        let cancelled = || cancellation.is_cancelled();
+        let keeps_record = self.dl().bounds.keeps_record(&tx, &cancelled);
         let view = match self.reading(scope.access(), memory, Some(cancellation)) {
             Some(reading) => reading.pending(&tx, &budget)?,
             // Operations that touch no input of the list scan (a list fact; under compact
