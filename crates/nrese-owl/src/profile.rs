@@ -1160,8 +1160,7 @@ pub struct Signature {
     pub objects: TermSet,
     pub data: TermSet,
     pub annotations: TermSet,
-    /// The data properties declared so: the others are data properties only while they
-    /// have a literal (`mapping.rs`, `is_data_property`).
+    /// The data properties declared so: the others' kind is [`crate::mapping::use_kind`]'s.
     pub declared_data: TermSet,
 }
 

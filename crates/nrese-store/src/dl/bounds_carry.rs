@@ -15,7 +15,8 @@ use nrese_engine::{
 };
 use nrese_owl::EntityKind;
 use nrese_owl::mapping::{
-    BUILTIN_LOGICAL_PROPERTIES, OBJECT_PROPERTY_CHARACTERISTIC_CLASSES, UseKindFacts, use_kind,
+    BUILTIN_LOGICAL_PROPERTIES, OBJECT_PROPERTY_CHARACTERISTIC_CLASSES, UseKindFacts, reads_uses,
+    use_kind,
 };
 use nrese_rdf::{NamedNodeRef, Term};
 
@@ -210,10 +211,9 @@ impl<'a> Probe<'a> {
             || characteristics.try_fold(false, |found, &class| {
                 Some(found || self.has_type(snapshot, property, class)?)
             })?;
-        // The use bits are immaterial for a declaration. Large declared rows need no range read.
-        let (literal_use, node_use) = if declared_data || declared_object {
-            (false, false)
-        } else {
+        let predicate = nrese_owl::TermKind::Iri;
+        // Large declared rows need no range read.
+        let (literal_use, node_use) = if reads_uses(predicate, declared_data, declared_object) {
             let (literal, node) = (
                 (TermKind::String, TermKind::DerivedInteger),
                 (TermKind::Iri, TermKind::BlankNode),
@@ -224,9 +224,11 @@ impl<'a> Probe<'a> {
                 self.first_value(snapshot, property, node.0, node.1)?
                     .is_some(),
             )
+        } else {
+            (false, false)
         };
         Some(use_kind(UseKindFacts {
-            predicate: nrese_owl::TermKind::Iri,
+            predicate,
             declared_data,
             declared_object,
             literal_use,

@@ -1029,7 +1029,7 @@ fn opened(config: crate::StoreConfig, base: &str) -> (Arc<StoreService>, crate::
 }
 
 /// Spec (the reader types an undeclared property by its uses, every statement of it counted:
-/// a data property while its values are literals only, `nrese_owl::mapping`): `:p` has an IRI
+/// `nrese_owl::mapping::use_kind`): `:p` has an IRI
 /// value and, on the ontology's node, a literal one, so it is an object property (and, by the
 /// header statement, an annotation property: a name of two kinds), whose range is a class's
 /// complement. Deleting the IRI value leaves it a data property by the literal, whose range
