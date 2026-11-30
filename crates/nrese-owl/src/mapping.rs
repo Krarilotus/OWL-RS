@@ -30,6 +30,33 @@ pub enum TermKind {
     Literal,
 }
 
+/// The inputs to the RDF mapper's property-kind decision. Uses span every statement
+/// of the source, before the reader distinguishes assertions from other statements.
+pub struct UseKindFacts {
+    pub predicate: TermKind,
+    pub declared_data: bool,
+    pub declared_object: bool,
+    pub literal_use: bool,
+    pub node_use: bool,
+}
+
+/// Whether a property reads as data from its effective declarations and uses.
+pub fn use_kind(facts: UseKindFacts) -> bool {
+    if facts.declared_data {
+        !facts.declared_object
+    } else {
+        !facts.declared_object
+            && facts.predicate == TermKind::Iri
+            && facts.literal_use
+            && !facts.node_use
+    }
+}
+
+/// Whether [`use_kind`] reads a property's uses: only for an undeclared IRI.
+pub fn reads_uses(predicate: TermKind, declared_data: bool, declared_object: bool) -> bool {
+    predicate == TermKind::Iri && !declared_data && !declared_object
+}
+
 /// The source's terms, as far as the mapping needs them.
 pub trait Terms {
     fn kind(&self, term: Term) -> TermKind;
@@ -971,9 +998,21 @@ impl TermReading<'_> {
             .is_some_and(|kinds| kinds.contains(&kind))
     }
 
-    pub fn infers_data_property(&self) -> bool {
-        self.context.used_with_literals.contains(&self.term)
-            && !self.context.used_with_nodes.contains(&self.term)
+    /// Whether the term, as a property whose kind is `predicate`, reads as data ([`use_kind`]
+    /// over its declarations and uses), and whether that read its uses ([`reads_uses`]).
+    pub fn reads_as_data(&self, predicate: TermKind) -> (bool, bool) {
+        let declared_data = self.declared_as(EntityKind::DataProperty);
+        let declared_object = self.declared_as(EntityKind::ObjectProperty);
+        let uses = reads_uses(predicate, declared_data, declared_object);
+        let used = |set: &HashSet<Term>| uses && set.contains(&self.term);
+        let data = use_kind(UseKindFacts {
+            predicate,
+            declared_data,
+            declared_object,
+            literal_use: used(&self.context.used_with_literals),
+            node_use: used(&self.context.used_with_nodes),
+        });
+        (data, uses)
     }
 
     pub fn annotation_property(&self) -> bool {
@@ -1119,6 +1158,37 @@ pub const DECLARATION_KINDS: [(&str, EntityKind); 9] = [
     (
         Vocabulary::iri("owl_named_individual"),
         EntityKind::NamedIndividual,
+    ),
+];
+
+/// Types that supply the mapper's effective object-property declaration, in addition to
+/// `owl:ObjectProperty`. Functionality alone leaves the kind to declarations and uses.
+pub const OBJECT_PROPERTY_CHARACTERISTIC_CLASSES: [&str; 6] = [
+    Vocabulary::iri("owl_inverse_functional"),
+    Vocabulary::iri("owl_reflexive"),
+    Vocabulary::iri("owl_irreflexive"),
+    Vocabulary::iri("owl_symmetric"),
+    Vocabulary::iri("owl_asymmetric"),
+    Vocabulary::iri("owl_transitive"),
+];
+
+/// OWL's own declarations of the top and bottom properties.
+pub const BUILTIN_LOGICAL_PROPERTIES: [(&str, EntityKind); 4] = [
+    (
+        Vocabulary::iri("owl_top_object_property"),
+        EntityKind::ObjectProperty,
+    ),
+    (
+        Vocabulary::iri("owl_bottom_object_property"),
+        EntityKind::ObjectProperty,
+    ),
+    (
+        Vocabulary::iri("owl_top_data_property"),
+        EntityKind::DataProperty,
+    ),
+    (
+        Vocabulary::iri("owl_bottom_data_property"),
+        EntityKind::DataProperty,
     ),
 ];
 
@@ -1521,16 +1591,10 @@ impl<'a> Reader<'a> {
 
     // Declarations ---------------------------------------------------------------------
 
+    /// The object-only characteristics' ids (`OBJECT_PROPERTY_CHARACTERISTIC_CLASSES`, the
+    /// list the store's carry-over probes too).
     fn object_characteristics(&self) -> [Option<Term>; 6] {
-        let v = self.v;
-        [
-            v.owl_inverse_functional,
-            v.owl_reflexive,
-            v.owl_irreflexive,
-            v.owl_symmetric,
-            v.owl_asymmetric,
-            v.owl_transitive,
-        ]
+        OBJECT_PROPERTY_CHARACTERISTIC_CLASSES.map(|iri| self.terms.iri(iri))
     }
 
     fn declarations(&mut self, statements: &[Statement], poll: &mut Poll<'_>) -> Result<(), Stop> {
@@ -1571,13 +1635,8 @@ impl<'a> Reader<'a> {
             }
         }
         // The built-in properties are declared by OWL 2 itself.
-        for (property, kind) in [
-            (v.owl_top_object_property, EntityKind::ObjectProperty),
-            (v.owl_bottom_object_property, EntityKind::ObjectProperty),
-            (v.owl_top_data_property, EntityKind::DataProperty),
-            (v.owl_bottom_data_property, EntityKind::DataProperty),
-        ] {
-            if let Some(property) = property {
+        for (iri, kind) in BUILTIN_LOGICAL_PROPERTIES {
+            if let Some(property) = self.terms.iri(iri) {
                 let entry = self.context.declared.entry(property).or_default();
                 if !entry.contains(&kind) {
                     entry.push(kind);
@@ -1640,19 +1699,15 @@ impl<'a> Reader<'a> {
         Ok(())
     }
 
-    /// Whether `property` is a data property: declared so, or undeclared and used with
-    /// literals.
+    /// [`use_kind`] over the property's reading ([`TermReading::reads_as_data`]), reporting an
+    /// undeclared IRI.
     fn is_data_property(&mut self, property: Term) -> bool {
-        if self.declared_as(property, EntityKind::DataProperty) {
-            return !self.declared_as(property, EntityKind::ObjectProperty);
+        let reading = self.context.reading(property);
+        let (reads_data, undeclared) = reading.reads_as_data(self.kind(property));
+        if undeclared {
+            self.report(Diagnostic::UndeclaredProperty { property });
         }
-        if self.declared_as(property, EntityKind::ObjectProperty)
-            || self.kind(property) != TermKind::Iri
-        {
-            return false;
-        }
-        self.report(Diagnostic::UndeclaredProperty { property });
-        self.context.reading(property).infers_data_property()
+        reads_data
     }
 
     // Lists ----------------------------------------------------------------------------

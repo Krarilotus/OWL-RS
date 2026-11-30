@@ -1029,7 +1029,7 @@ fn opened(config: crate::StoreConfig, base: &str) -> (Arc<StoreService>, crate::
 }
 
 /// Spec (the reader types an undeclared property by its uses, every statement of it counted:
-/// a data property while its values are literals only, `nrese_owl::mapping`): `:p` has an IRI
+/// `nrese_owl::mapping::use_kind`): `:p` has an IRI
 /// value and, on the ontology's node, a literal one, so it is an object property (and, by the
 /// header statement, an annotation property: a name of two kinds), whose range is a class's
 /// complement. Deleting the IRI value leaves it a data property by the literal, whose range
@@ -1305,7 +1305,7 @@ fn a_pending_read_takes_its_bases_record_only_for_changes_on_the_list() {
         for &change in deleted {
             tx.remove(quad(change).as_ref()).unwrap();
         }
-        let keeps_record = store.dl().bounds.keeps_record(&tx);
+        let keeps_record = store.dl().bounds.keeps_record(&tx, &|| false);
         if keeps_record != takes {
             wrong.push(format!(
                 "{case} (from {route}): takes the record: {keeps_record}"
@@ -1762,7 +1762,7 @@ fn the_mark_by_the_indexes_is_the_mark_of_the_whole_ontology_on_random_stores() 
             })
             .collect();
         let pending = tx.pending_snapshot().unwrap();
-        let keeps_record = store.dl().bounds.keeps_record(&tx);
+        let keeps_record = store.dl().bounds.keeps_record(&tx, &|| false);
         keeping += usize::from(keeps_record);
         let at = Revision::Pending {
             base: &snapshot,
@@ -1994,7 +1994,7 @@ fn a_kept_record_marks_a_pending_read_as_its_own_ontology_does() {
                 }
             }
             let pending = tx.pending_snapshot().unwrap();
-            let keeps_record = store.dl().bounds.keeps_record(&tx);
+            let keeps_record = store.dl().bounds.keeps_record(&tx, &|| false);
             let at = |keeps_record| Revision::Pending {
                 base: &snapshot,
                 snapshot: &pending,

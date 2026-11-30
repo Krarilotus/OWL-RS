@@ -196,9 +196,9 @@ const NOT_BUDGETS: &[(&str, &str, &str)] = &[
         "nodes a commit's reification check walks per changed triple, past which it reads",
     ),
     (
-        "dl/bounds.rs",
-        "RETYPE_VALUES",
-        "a property's values a deleted value's retyping check looks through, past which it reads",
+        "dl/bounds_carry.rs",
+        "PROBE_UNITS",
+        "work one carry-over probe does, past which the commit reads",
     ),
     (
         "dl/source.rs",

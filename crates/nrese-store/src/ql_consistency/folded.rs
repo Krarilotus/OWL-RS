@@ -576,6 +576,8 @@ pub(super) fn assertion(
     if object_kind != nrese_engine::TermKind::Iri {
         return None;
     }
-    let reads_data = !object_property && (data || property.infers_data_property());
+    // The context indexes every statement this scan yields, from the same snapshot
+    // (`fold_snapshot_with_context`), so `use_kind`'s predicate-kind test changes no answer here.
+    let (reads_data, _) = property.reads_as_data(crate::dl::source::mapper_kind(p));
     (!reads_data && object.reserved_roles() == Some([false, false])).then_some(Assertion::Object)
 }

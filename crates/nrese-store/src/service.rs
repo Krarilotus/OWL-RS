@@ -2933,7 +2933,11 @@ impl StoreService {
         .map_err(crate::StoreError::refusal_within)?;
         let rules = generation.and_then(|generation| generation.rules.clone());
         self.rebuild_pending_declarations(&mut tx, rules, &budget, cancellation)?;
-        let keeps_record = self.dl().bounds.keeps_record(&tx);
+        let cancelled = || cancellation.is_cancelled();
+        let keeps_record = self.dl().bounds.keeps_record(&tx, &cancelled);
+        // A stop inside the check answers "don't keep" for this request alone: it ends
+        // cancelled, as its other stops end it, and its session keeps nothing of it.
+        cancellation.check()?;
         let view = match self.reading(scope.access(), memory, Some(cancellation)) {
             Some(reading) => reading.pending(&tx, &budget)?,
             // Operations that touch no input of the list scan (a list fact; under compact
@@ -5206,6 +5210,10 @@ mod read_basis_tests;
 #[cfg(test)]
 #[path = "run_envelope_tests.rs"]
 mod run_envelope_tests;
+
+#[cfg(test)]
+#[path = "record_stop_tests.rs"]
+mod record_stop_tests;
 
 /// A rematerialisation under `reasoner.equality = "compact"` is read as it will be certified
 /// from the moment its stack is published: a reader between the publication and the

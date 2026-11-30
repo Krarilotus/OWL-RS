@@ -52,6 +52,13 @@ mod lock_tests;
 #[path = "bounds_kinds_tests.rs"]
 mod kinds_tests;
 
+#[path = "bounds_carry.rs"]
+mod carry;
+
+#[cfg(test)]
+#[path = "bounds_carry_tests.rs"]
+mod carry_tests;
+
 #[cfg(test)]
 #[path = "bounds_shapes_tests.rs"]
 mod shapes_tests;
@@ -84,6 +91,8 @@ pub(crate) mod seam {
         View,
         /// A commit's ontology read again, not begun.
         Read,
+        /// A read's check whether its pending operations keep their base's record, not begun.
+        Record,
     }
 
     type Hook = Box<dyn FnOnce() + Send>;
@@ -169,6 +178,9 @@ struct State {
     /// Profiles: complete for its assertions and its consistency) and U1 isn't compiled;
     /// with the kinds the route was decided on.
     kinds: Option<Arc<Kinds>>,
+    /// Off the route, why ([`Off`]): a commit keeps it off only while it stands. `None` there:
+    /// not known (the read stopped first), so the next commit reads.
+    off: Option<Arc<Off>>,
 }
 
 /// The published half of U1. Taxonomy work is shared by publications of one compilation.
@@ -269,19 +281,56 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// The route the ontology's profile gives (`nrese_owl::profile`): an OWL 2 RL ontology (its
-/// data's literals of RL's datatypes too) to the RL rules alone where the premise of their
-/// closure holds, the graph exactly the mapping of what the reader read
-/// (`nrese_owl::profile::premise`, the one place that tells it; `query::reads_differently`
-/// says what a break costs). Its callers also leave the route where the closure leaves out
-/// a list axiom (`StoreService::lists_left_out`), the store's own: the rules lack that
-/// axiom's conclusions. The profile's walk polled by `poll`: a stop is its own answer.
+/// Why the store is off the RL route, recorded with it: what a commit has to leave standing
+/// to keep the route off without reading the store ([`stays_off`]).
+enum Off {
+    /// The profile's reason (`nrese_owl::profile::Outside`).
+    Profile(nrese_owl::profile::Outside),
+    /// The ontology is in OWL 2 RL, but the closure leaves out a list axiom.
+    Lists,
+}
+
+/// The route the ontology's profile gives (`nrese_owl::profile::outside_rl_within`): an OWL 2
+/// RL ontology (its data's literals of RL's datatypes too) to the RL rules alone where the
+/// premise of their closure holds, the graph exactly the mapping of what the reader read
+/// (`nrese_owl::profile::premise`; `query::reads_differently` says what a break costs), and
+/// the closure, the store's own, leaves out no list axiom (`lists_left_out`, asked only on
+/// the profile's route): the rules lack that axiom's conclusions. `None`: the RL route; else
+/// why the store is off it. The profile's walk polled by `poll`: a stop is its own answer.
+fn off_route_within(
+    ontology: &ReadView,
+    lists_left_out: impl FnOnce() -> bool,
+    poll: &mut nrese_owl::Poll<'_>,
+) -> Result<Option<Off>, nrese_exec::Stop> {
+    let off = match nrese_owl::profile::outside_rl_within(ontology, poll)? {
+        Some(outside) => Some(Off::Profile(outside)),
+        None => lists_left_out().then_some(Off::Lists),
+    };
+    Ok(off)
+}
+
+/// Whether the profile alone puts `ontology` on the RL route ([`off_route_within`]): a fresh
+/// read's route, for the tests to compare a carried one with.
+#[cfg(test)]
 fn routed_to_rules_within(
     ontology: &ReadView,
     poll: &mut nrese_owl::Poll<'_>,
 ) -> Result<bool, nrese_exec::Stop> {
-    Ok(nrese_owl::profile::of_ontology_within(ontology, poll)?.rl
-        && nrese_owl::profile::premise_within(ontology, poll)?.exact())
+    Ok(off_route_within(ontology, || false, poll)?.is_none())
+}
+
+/// Whether the commit `tx` leaves standing `off`, the reason its base is off the RL route,
+/// so the store stays off it: no statement of the profile's reason deleted
+/// (`nrese_owl::profile::Outside::stands_without`), or the closure still leaving out a list
+/// axiom (`lists_left_out`, the commit's; `None` where it isn't known). An insert takes no
+/// reason away: one that changes how the reader types a term changes the schema or retypes a
+/// property, which every carry-over reads. `None`, no reason recorded: the commit reads.
+fn stays_off(off: Option<&Off>, tx: &impl PendingView, lists_left_out: Option<bool>) -> bool {
+    match off {
+        Some(Off::Profile(outside)) => tx.deleted().all(|q| outside.stands_without(quad_triple(q))),
+        Some(Off::Lists) => lists_left_out == Some(true),
+        None => false,
+    }
 }
 
 /// The preparation a stop ended before U1 was built: U1 gave up, refused where the
@@ -297,6 +346,7 @@ fn stopped_before_upper(base: u64, memory_hit: &std::sync::atomic::AtomicBool) -
         proves_consistency: false,
         anonymous: None,
         left_out: None,
+        off: None,
     }
 }
 
@@ -335,79 +385,157 @@ impl Kinds {
         }))
     }
 
-    /// Whether `t` is a list's cell at `tx`'s base: a blank node with an asserted `rdf:first`
-    /// there (one probe of the committed index; the pending changes aren't scanned, so a
-    /// commit's cost stays linear in its statements). The reader reports a cell that a
-    /// statement outside its list names (`Ontology::list_cell_outside`), so such a statement
-    /// is read. A cell new in the commit has its own pending `rdf:first`, which
-    /// [`changes_schema`] already sends to the reader; without `rdf:first` in the dictionary
-    /// at the route's revision there was no cell at the base.
-    fn cell(&self, tx: &impl PendingView, t: u64) -> bool {
+    /// Whether `t` may be a list's cell at `tx`'s base: a blank node with an asserted
+    /// `rdf:first` there, or one `probe` can't tell (a bounded probe of the committed index;
+    /// the pending changes aren't scanned, so a commit's cost stays linear in its
+    /// statements). The reader reports a cell that a statement outside its list names
+    /// (`Ontology::list_cell_outside`), so such a statement is read. A cell new in the commit
+    /// has its own pending `rdf:first`, which [`changes_schema`] already sends to the reader;
+    /// without `rdf:first` in the dictionary at the route's revision there was no cell at the
+    /// base.
+    fn cell(&self, tx: &impl PendingView, probe: &carry::Probe<'_>, t: u64) -> bool {
         let id = TermId::from_raw(t);
         let Some(first) = self.first else {
             return false;
         };
-        if id.kind() != nrese_engine::TermKind::BlankNode {
-            return false;
-        }
-        let mut pattern = nrese_engine::QuadPattern::all();
-        (pattern.subject, pattern.predicate) = (Some(id), Some(TermId::from_raw(first)));
-        let base = tx.base();
-        let mut found = base.quads_for_pattern_in(ReadModel::Asserted, &pattern);
-        found.next().is_some()
+        id.kind() == nrese_engine::TermKind::BlankNode
+            && probe.exists(tx.base(), Some(id), TermId::from_raw(first), None) != Some(false)
     }
 
-    /// Whether an asserted triple, inserted or deleted, leaves every term the kinds the
-    /// reader gave it, which it gives by use (`nrese_owl::profile::Signature`): a statement of
-    /// a SHACL property the reader read as SHACL content gives none (it has no OWL meaning),
-    /// nor one of a known annotation property that is no SHACL property; a SHACL property's
-    /// first content may change how the reader reads the whole source (`Ontology::shacl`), so
-    /// it reads again, whatever the property is declared; any other leaves the schema as it is,
-    /// names no class or property, and no name of the reserved vocabulary, which the reader
-    /// leaves out (`nrese_owl::diagnostics::reserved_name`), as subject or IRI object, and
-    /// its predicate is `rdf:type` with a known class, `owl:sameAs`, or a property known
-    /// only as the kind its object needs (a literal a data property, an IRI an object
-    /// property). A deleted value needs a property declared its kind ([`may_retype`]): one
-    /// that is data only by its literals may lose the last one, and its other axioms then
-    /// read it as an object property, and the other way round. A statement that names a
-    /// list's cell ([`Self::cell`]), an annotation too, is read, and so is one about the
-    /// ontology's node ([`header`]) but a known annotation property's.
-    fn keep(&self, tx: &impl PendingView, triple @ [s, p, o]: Triple, deleted: bool) -> bool {
+    /// Whether an asserted triple, inserted or deleted, leaves the kinds the reader gave
+    /// (`nrese_owl::profile::Signature`) and the RL route as they were, `pending` being the
+    /// commit's whole asserted state. Each arm accepts only by asking the fact's owner, and
+    /// any other edit is read:
+    /// - a statement of a SHACL property the reader read as content: the property still has
+    ///   an asserted statement ([`carry::Probe::shacl_use`]); its first content, or a statement that
+    ///   names one elsewhere, reaches [`reserved_named`] below;
+    /// - a known annotation property's, which is no SHACL property, and one the mapper lets
+    ///   name an annotation property (`nrese_owl::may_name_annotation`);
+    /// - any other leaves the schema as it is, names no class or property, and no name of the
+    ///   reserved vocabulary, as subject or IRI object, nor the ontology's node ([`header`]);
+    ///   its predicate is `rdf:type` with a known class, `owl:sameAs` between individuals, or
+    ///   a property of the kind its object needs whose kind by the mapper's own function is
+    ///   the same before and after ([`may_retype`]); a literal is one the profile admits
+    ///   (`nrese_owl::profile::rl_datatype` on its decoded datatype);
+    /// - a deleted one leaves its class or property a declaration or, where the probe says
+    ///   there is none, another plain assertion of the same kind ([`Self::kept_by`]).
+    ///
+    /// A statement that names a list's cell ([`Self::cell`]), an annotation too, is read, and
+    /// so is one where a probe of `probe`'s answers unknown.
+    fn keep(
+        &self,
+        tx: &impl PendingView,
+        (pending, probe): (&Snapshot, &carry::Probe<'_>),
+        triple @ [s, p, o]: Triple,
+        deleted: bool,
+    ) -> bool {
+        use nrese_engine::TermKind;
+        use nrese_owl::EntityKind;
+
         let k = &self.signature;
-        if self.cell(tx, s) || self.cell(tx, o) {
+        if self.cell(tx, probe, s) || self.cell(tx, probe, o) {
             return false;
         }
-        if self.shacl.contains(&p) || (k.annotations.contains(&p) && !named(tx, p, None)) {
-            return true;
+        let (predicate, object) = (TermId::from_raw(p), TermId::from_raw(o));
+        if self.shacl.contains(&p) {
+            return probe.shacl_use(pending, predicate) == Some(true);
+        }
+        if k.annotations.contains(&p) && !named(tx, p, None) {
+            return iri(tx, p).is_some_and(|iri| nrese_owl::may_name_annotation(&iri));
         }
         if changes_schema(tx, triple)
             || k.names.contains(&s)
             || reserved_named(tx, triple)
-            || header(tx, s)
+            || header(tx, probe, s)
         {
             return false;
         }
-        let iri = TermId::from_raw(o).kind() == nrese_engine::TermKind::Iri;
         if Some(p) == self.rdf_type {
             k.classes.contains(&o)
-        } else if !iri {
+                && (!deleted
+                    || self.kept_by(
+                        tx,
+                        probe,
+                        probe.is_declared(pending, object, EntityKind::Class),
+                        || probe.first(pending, None, predicate, Some(object)),
+                    ))
+        } else if Some(p) == self.same_as {
+            object.kind() == TermKind::Iri && !k.names.contains(&o)
+        } else if object.kind() == TermKind::Iri {
+            !k.names.contains(&o)
+                && k.objects.contains(&p)
+                && !k.data.contains(&p)
+                && !may_retype(tx.base(), pending, probe, predicate)
+                && (!deleted
+                    || self.kept_by(
+                        tx,
+                        probe,
+                        probe.is_declared(pending, predicate, EntityKind::ObjectProperty),
+                        || probe.first_value(pending, predicate, TermKind::Iri, TermKind::Iri),
+                    ))
+        } else {
             k.data.contains(&p)
                 && !k.objects.contains(&p)
-                && !may_retype(tx, triple, deleted)
-                && (deleted || rl_literal(tx, o))
-        } else {
-            let property = k.objects.contains(&p) && !k.data.contains(&p);
-            let property = property && !may_retype(tx, triple, deleted);
-            !k.names.contains(&o) && (Some(p) == self.same_as || property)
+                && carry::rl_literal(pending, object)
+                && !may_retype(tx.base(), pending, probe, predicate)
+                && (!deleted
+                    || k.declared_data.contains(&p)
+                    || self.assertion_witness(
+                        tx,
+                        probe,
+                        probe
+                            .first_value(
+                                pending,
+                                predicate,
+                                TermKind::String,
+                                TermKind::DerivedInteger,
+                            )
+                            .flatten()
+                            .filter(|q| carry::rl_literal(pending, q.object)),
+                    ))
         }
+    }
+
+    /// Whether a deleted assertion's class or property keeps its kind: `declared` so, or, only
+    /// where the probe says it isn't (`Some(false)`), by `first`, the first assertion of that
+    /// kind left ([`Self::assertion_witness`]). A declaration probe that can't tell declines.
+    fn kept_by(
+        &self,
+        tx: &impl PendingView,
+        probe: &carry::Probe<'_>,
+        declared: Option<bool>,
+        first: impl FnOnce() -> Option<Option<EncodedQuad>>,
+    ) -> bool {
+        declared.is_some_and(|declared| {
+            declared || self.assertion_witness(tx, probe, first().flatten())
+        })
+    }
+
+    /// Whether `quad`, the first asserted statement left of the deleted one's kind, is a
+    /// plain assertion, which gives its class or property that kind: an IRI subject that is
+    /// no name, no reserved name and not the ontology's node. A first one that isn't sends
+    /// the commit to the reader, without searching the rest of the row.
+    fn assertion_witness(
+        &self,
+        tx: &impl PendingView,
+        probe: &carry::Probe<'_>,
+        quad: Option<EncodedQuad>,
+    ) -> bool {
+        quad.is_some_and(|q| {
+            q.subject.kind() == nrese_engine::TermKind::Iri
+                && !self.signature.names.contains(&q.subject.raw())
+                && !reserved_named(tx, quad_triple(q))
+                && !header(tx, probe, q.subject.raw())
+        })
     }
 }
 
-/// Whether `s` is the ontology's node at `tx`'s base: typed `owl:Ontology` there (one probe
-/// of the committed index). A statement about it is an annotation or an assertion by its
-/// property's declarations (*Mapping to RDF* Table 10), which only the reader tells: so it is
-/// read. A node typed so in the commit itself is read by that statement, OWL's vocabulary.
-fn header(tx: &impl PendingView, s: u64) -> bool {
+/// Whether `s` may be the ontology's node at `tx`'s base: typed `owl:Ontology` there, or
+/// `probe` can't tell (a bounded probe of the committed index). A statement about it is an
+/// annotation or an assertion by its property's declarations (*Mapping to RDF* Table 10),
+/// which only the reader tells: so it is read. A node typed so in the commit itself is read
+/// by that statement, OWL's vocabulary.
+fn header(tx: &impl PendingView, probe: &carry::Probe<'_>, s: u64) -> bool {
     let id = |iri: &str| tx.lookup(nrese_rdf::NamedNodeRef::new_unchecked(iri).into());
     let (Some(ty), Some(ontology)) = (
         id("http://www.w3.org/1999/02/22-rdf-syntax-ns#type"),
@@ -415,27 +543,8 @@ fn header(tx: &impl PendingView, s: u64) -> bool {
     ) else {
         return false;
     };
-    let mut pattern = nrese_engine::QuadPattern::all();
-    (pattern.subject, pattern.predicate, pattern.object) =
-        (Some(TermId::from_raw(s)), Some(ty), Some(ontology));
-    let base = tx.base();
-    let mut found = base.quads_for_pattern_in(ReadModel::Asserted, &pattern);
-    found.next().is_some()
-}
-
-/// Whether OWL 2 RL admits the literal `o`'s datatype (`nrese_owl::profile::rl_datatype`):
-/// every inline kind's is the map's but `xsd:date`'s; any other literal is read.
-fn rl_literal(tx: &impl PendingView, o: u64) -> bool {
-    match TermId::from_raw(o).kind() {
-        nrese_engine::TermKind::Date => false,
-        nrese_engine::TermKind::TypedLiteral => match tx.decode(TermId::from_raw(o)) {
-            Some(nrese_rdf::Term::Literal(l)) => {
-                nrese_owl::profile::rl_datatype(l.datatype().as_str())
-            }
-            _ => false,
-        },
-        _ => true,
-    }
+    let node = Some(TermId::from_raw(s));
+    probe.exists(tx.base(), node, ty, Some(ontology)) != Some(false)
 }
 
 /// U1's place on the RL route: not compiled.
@@ -607,48 +716,84 @@ impl Bounds {
 
     /// Whether the commit `tx` keeps the RL route its base is on ([`route_kept`]), by the kinds
     /// kept at the base's revision; taken under the state, checked without it.
-    pub(crate) fn keeps_route(&self, tx: &Transaction<'_>, lists_left_out: bool) -> bool {
+    /// Its probes ask `stop`, the commit's.
+    pub(crate) fn keeps_route(
+        &self,
+        tx: &Transaction<'_>,
+        lists_left_out: bool,
+        stop: &dyn Fn() -> bool,
+    ) -> bool {
         let base = tx.base().revision();
         let kinds = lock(&self.state)
             .as_ref()
             .filter(|s| s.revision == base)
             .and_then(|s| s.kinds.clone());
-        kinds.is_some_and(|kinds| route_kept(&kinds, tx, lists_left_out))
+        let kept = |kinds: Arc<Kinds>| route_kept(&kinds, tx, &tx.pending_snapshot(), stop);
+        !lists_left_out && kinds.is_some_and(kept)
     }
 }
 
-/// Whether the commit `tx` keeps the RL route `kinds` was decided on: the closure it leaves
-/// leaves out no list axiom, no asserted change gives a term a new kind ([`Kinds::keep`]), and
-/// none is a reified triple ([`changes_reified`]).
-fn route_kept(kinds: &Kinds, tx: &impl PendingView, lists_left_out: bool) -> bool {
-    !lists_left_out
-        && tx.inserted().all(|q| kinds.keep(tx, quad_triple(q), false))
-        && tx.deleted().all(|q| kinds.keep(tx, quad_triple(q), true))
-        && !changes_reified(tx)
+/// Whether the commit `tx`, whose state is `pending`, keeps the RL route `kinds` was decided
+/// on: no asserted change gives a term a new kind or takes its last support
+/// ([`Kinds::keep`]), and none is a reified triple ([`changes_reified`]). Its probes ask
+/// `stop`, the commit's ([`carry::Probe`]). The caller also checks that the closure leaves
+/// out no list axiom.
+fn route_kept(
+    kinds: &Kinds,
+    tx: &impl PendingView,
+    pending: &Snapshot,
+    stop: &dyn Fn() -> bool,
+) -> bool {
+    let probe = carry::Probe::of(pending, stop);
+    let views = (pending, &probe);
+    tx.inserted()
+        .all(|q| kinds.keep(tx, views, quad_triple(q), false))
+        && tx
+            .deleted()
+            .all(|q| kinds.keep(tx, views, quad_triple(q), true))
+        && !changes_reified(tx, &probe)
 }
 
-/// Whether the delta executor changes `upper` for `tx`'s asserted changes, which leave what
-/// the reader reads of the base as it was but for them: the transaction's part
-/// ([`probed_assertions`]) and U1's ([`upper_keeps`]).
-fn assertions_only(upper: &Upper, tx: &impl PendingView) -> bool {
-    probed_assertions(tx).is_some_and(|triples| upper_keeps(upper, &triples))
+/// The one guard list of every carry-over that keeps the store off the RL route without
+/// reading it (the delta, an unavailable U1, [`Bounds::keeps_record`]): the base's reason
+/// stands ([`stays_off`]) and the transaction's changes leave what the reader reads of the
+/// base as it was but for them ([`probed_assertions`]). `tx`'s changed triples, for U1's own
+/// part ([`upper_keeps`]); `None`: the commit reads. Its probes ask `stop`, the commit's.
+fn carried_off_route(
+    off: Option<&Off>,
+    tx: &impl PendingView,
+    pending: &Snapshot,
+    lists_left_out: Option<bool>,
+    stop: &dyn Fn() -> bool,
+) -> Option<Vec<Triple>> {
+    if !stays_off(off, tx, lists_left_out) {
+        return None;
+    }
+    probed_assertions(tx, pending, stop)
 }
 
 /// The delta's carry-over as far as the transaction tells it, which reads the engine and the
-/// dictionary: `tx`'s changed triples, inserted and deleted, where none has OWL's, RDF's or
-/// RDFS's vocabulary as predicate but `rdf:type` and `owl:sameAs` ([`vocabulary_predicate`]),
-/// names a reserved name or SHACL property ([`reserved_named`]) or says something about the
-/// ontology's node ([`header`]), no changed value may retype its property ([`may_retype`]),
-/// and none is a reified triple ([`changes_reified`]); `None` otherwise.
-fn probed_assertions(tx: &impl PendingView) -> Option<Vec<Triple>> {
+/// dictionary: `tx`'s changed triples, inserted and deleted, where none may change the schema
+/// ([`changes_schema`]: a blank node, OWL's, RDF's or RDFS's vocabulary as predicate but
+/// `rdf:type` with another class and `owl:sameAs`), names a reserved name or SHACL property
+/// ([`reserved_named`]) or says something about the ontology's node ([`header`]), no changed
+/// statement's property changes its kind between the base and `pending` ([`may_retype`]),
+/// and none is a reified triple ([`changes_reified`]); `None` otherwise. Whether the route
+/// stays off RL is the route's own reason's to tell ([`stays_off`]). Its probes ask `stop`,
+/// the commit's.
+fn probed_assertions(
+    tx: &impl PendingView,
+    pending: &Snapshot,
+    stop: &dyn Fn() -> bool,
+) -> Option<Vec<Triple>> {
     let triples: Vec<Triple> = tx.inserted().chain(tx.deleted()).map(quad_triple).collect();
-    let retypes = |q, deleted| may_retype(tx, quad_triple(q), deleted);
-    let probed = triples
-        .iter()
-        .all(|&t| !vocabulary_predicate(tx, t[1]) && !reserved_named(tx, t) && !header(tx, t[0]))
-        && !tx.inserted().any(|q| retypes(q, false))
-        && !tx.deleted().any(|q| retypes(q, true))
-        && !changes_reified(tx);
+    let probe = carry::Probe::of(pending, stop);
+    let probed = triples.iter().all(|&t| {
+        !changes_schema(tx, t)
+            && !reserved_named(tx, t)
+            && !header(tx, &probe, t[0])
+            && !may_retype(tx.base(), pending, &probe, TermId::from_raw(t[1]))
+    }) && !changes_reified(tx, &probe);
     probed.then_some(triples)
 }
 
@@ -670,11 +815,11 @@ fn upper_keeps(upper: &Upper, triples: &[Triple]) -> bool {
 ///
 /// The base's nodes: an edit of a node's role statements uses OWL's vocabulary as predicate,
 /// which both carry-overs refuse beside this ([`changes_schema`], [`vocabulary_predicate`]),
-/// so where this answer counts, the roles are the base's. Its cost: one probe of the base's
-/// indexes per changed triple, and two per node it finds, at most [`REIFIED_CANDIDATES`] of
-/// them; more is told as a reified triple, so the carry-over reads again; none of the
-/// pending changes.
-fn changes_reified(tx: &impl PendingView) -> bool {
+/// so where this answer counts, the roles are the base's. Its cost: one bounded probe of the
+/// base's indexes ([`carry::Probe`]) per changed triple, and two per node it finds, at most
+/// [`REIFIED_CANDIDATES`] of them; more is told as a reified triple, so the carry-over reads
+/// again, as is a probe that can't tell; none of the pending changes.
+fn changes_reified(tx: &impl PendingView, probe: &carry::Probe<'_>) -> bool {
     let base = tx.base();
     let id = |local: &str| {
         let iri = format!("http://www.w3.org/2002/07/owl#{local}");
@@ -688,42 +833,32 @@ fn changes_reified(tx: &impl PendingView) -> bool {
         return false;
     };
     // One past the bound: more than it are told by their count alone.
-    let nodes = |s: u64| -> Vec<TermId> {
-        let mut pattern = nrese_engine::QuadPattern::all();
-        (pattern.predicate, pattern.object) = (Some(source), Some(TermId::from_raw(s)));
-        let found = base.quads_for_pattern_in(ReadModel::Asserted, &pattern);
-        found
-            .map(|q| q.subject)
-            .take(REIFIED_CANDIDATES + 1)
-            .collect()
-    };
+    let sources =
+        |s: u64| probe.subjects(base, source, TermId::from_raw(s), REIFIED_CANDIDATES + 1);
     let holds = |node: TermId, role: TermId, term: u64| {
-        let mut pattern = nrese_engine::QuadPattern::all();
-        (pattern.subject, pattern.predicate, pattern.object) =
-            (Some(node), Some(role), Some(TermId::from_raw(term)));
-        let mut found = base.quads_for_pattern_in(ReadModel::Asserted, &pattern);
-        found.next().is_some()
+        probe.exists(base, Some(node), role, Some(TermId::from_raw(term))) != Some(false)
     };
     let mut changed = tx.inserted().chain(tx.deleted()).map(quad_triple);
     changed.any(|[s, p, o]| {
-        let nodes = nodes(s);
-        nodes.len() > REIFIED_CANDIDATES
-            || nodes
-                .iter()
-                .any(|&node| holds(node, property, p) && holds(node, target, o))
+        sources(s).is_none_or(|nodes| {
+            nodes.len() > REIFIED_CANDIDATES
+                || (nodes.iter()).any(|&node| holds(node, property, p) && holds(node, target, o))
+        })
     })
 }
 
 /// How many nodes naming one subject as their `owl:annotatedSource` [`changes_reified`] checks
 /// per changed triple of it: so many annotated statements of one subject are rare, and past
-/// them a commit reads the ontology, as any other it can't carry over, once.
+/// them a commit reads the ontology, as any other it can't carry over, once. Kept: no index
+/// answers the join of a node's three roles in a fixed number of seeks, and a commit past it
+/// reads, which is correct.
 const REIFIED_CANDIDATES: usize = 32;
 
 impl Bounds {
     /// Whether what the reader left out at `tx`'s base, as the base's commit recorded it, is
     /// what it leaves out of the data as `tx`'s changes leave it: where their commit would
     /// take its record without reading the ontology (the commit's record: the RL route kept,
-    /// or the delta executor's change, [`assertions_only`]), and every change is on the short
+    /// or the delta executor's change, [`carried_off_route`]), and every change is on the short
     /// list whose effect on the reader the base's declarations fix ([`listed`]). `false`
     /// where the bounds describe another revision than the base's. The list axioms the
     /// closure leaves out are no part of the record.
@@ -732,17 +867,28 @@ impl Bounds {
     /// the engine or the dictionary (`docs/architecture/contracts.md`). Under the state only
     /// the revision check, the RL route's kinds (an `Arc`, cloned), and U1's part
     /// ([`upper_keeps`], which reads U1 alone, never keeping it: a commit installs its change
-    /// in place); every probe of the transaction runs without it.
-    pub(crate) fn keeps_record(&self, tx: &impl PendingView) -> bool {
+    /// in place); every probe of the transaction runs without it. Its probes ask `stop`, the
+    /// reading request's.
+    pub(crate) fn keeps_record(&self, tx: &impl PendingView, stop: &dyn Fn() -> bool) -> bool {
+        #[cfg(test)]
+        seam::at(self, seam::Point::Record);
         let base = tx.base().revision();
-        let kinds = lock(&self.state)
+        let route = lock(&self.state)
             .as_ref()
             .filter(|s| s.revision == base)
-            .map(|s| s.kinds.clone());
-        match kinds {
-            Some(Some(kinds)) => route_kept(&kinds, tx, false) && listed(tx),
-            Some(None) => {
-                let Some(triples) = probed_assertions(tx).filter(|_| listed(tx)) else {
+            .map(|s| (s.kinds.clone(), s.off.clone()));
+        if route.is_none() || !listed(tx, stop) {
+            return false;
+        }
+        let Ok(pending) = tx.pending_snapshot_within(self.kept()) else {
+            return false;
+        };
+        match route {
+            Some((Some(kinds), _)) => route_kept(&kinds, tx, &pending, stop),
+            // Off the route: kept while its reason stands, the closure's lists not known here.
+            Some((None, off)) => {
+                let Some(triples) = carried_off_route(off.as_deref(), tx, &pending, None, stop)
+                else {
                     return false;
                 };
                 let state = lock(&self.state);
@@ -774,8 +920,9 @@ impl Bounds {
 /// found another change that alters what the reader reports. A change on this list alters
 /// nothing the reader reads but an individual's membership or value under a name whose
 /// kind the base declares; any other reads its own ontology, the cost before the record
-/// was taken at all, never another record.
-fn listed(tx: &impl PendingView) -> bool {
+/// was taken at all, never another record. Each lookup is a counted probe asking `stop`, the
+/// reading request's ([`carry::Probe`]); one that can't tell declines.
+fn listed(tx: &impl PendingView, stop: &dyn Fn() -> bool) -> bool {
     use nrese_owl::EntityKind;
     let base = tx.base();
     let id = |iri: &str| base.lookup(nrese_rdf::NamedNodeRef::new_unchecked(iri).into());
@@ -788,23 +935,22 @@ fn listed(tx: &impl PendingView) -> bool {
     let declaring: Vec<(TermId, EntityKind)> = (nrese_owl::DECLARATION_KINDS.iter())
         .filter_map(|&(iri, kind)| id(iri).map(|t| (t, kind)))
         .collect();
-    let has = |s: u64, p: TermId, o: Option<TermId>| {
-        let mut pattern = nrese_engine::QuadPattern::all();
-        (pattern.subject, pattern.predicate, pattern.object) =
-            (Some(TermId::from_raw(s)), Some(p), o);
-        let mut found = base.quads_for_pattern_in(ReadModel::Asserted, &pattern);
-        found.next().is_some()
-    };
+    let probe = carry::Probe::of(base, stop);
+    let has =
+        |s: u64, p: TermId, o: Option<TermId>| probe.exists(base, Some(TermId::from_raw(s)), p, o);
     // Whether `t` is declared `kind` by `admitting` and by no class of another kind.
     let only = |t: u64, admitting: Option<TermId>, kind: EntityKind| {
-        admitting.is_some_and(|a| has(t, rdf_type, Some(a)))
-            && (declaring.iter()).all(|&(d, k)| k == kind || !has(t, rdf_type, Some(d)))
+        admitting.is_some_and(|a| has(t, rdf_type, Some(a)) == Some(true))
+            && (declaring.iter())
+                .all(|&(d, k)| k == kind || has(t, rdf_type, Some(d)) == Some(false))
     };
     let named = |t: u64| {
         TermId::from_raw(t).kind() == nrese_engine::TermKind::Iri
             && !iri(tx, t).is_some_and(|i| vocabulary(&i) || own_namespace(&i))
     };
-    let plain = |t: u64| !header(tx, t) && !source.is_some_and(|source| has(t, source, None));
+    let plain = |t: u64| {
+        !header(tx, &probe, t) && source.is_none_or(|source| has(t, source, None) == Some(false))
+    };
     let (class, object, data) = (owl("Class"), owl("ObjectProperty"), owl("DatatypeProperty"));
     let mut changed = tx.inserted().chain(tx.deleted()).map(quad_triple);
     changed.all(|triple @ [s, p, o]| {
@@ -905,6 +1051,9 @@ pub(crate) struct Preparation {
     pub decided_by: &'static str,
     /// An omission record from the commit's read. An unread premise has no record.
     pub left_out: Option<Option<String>>,
+    /// Off the RL route, why, where U1 is rebuilt ([`State::off`]); a change or an unavailable
+    /// U1 keeps its base's.
+    off: Option<Arc<Off>>,
 }
 
 impl Preparation {
@@ -970,7 +1119,7 @@ pub(crate) fn prepare(
     let current = lock(&store.dl().bounds.state)
         .as_ref()
         .filter(|s| s.revision == base && compiled.is_some_and(|id| s.compiled == id))
-        .map(|s| (s.kinds.clone(), s.upper.clone()));
+        .map(|s| (s.kinds.clone(), s.upper.clone(), s.off.clone()));
     // The commit's asserted changes, read from the transaction each time: no copy of them.
     let asserted = || tx.inserted().chain(tx.deleted()).map(quad_triple);
     let changed = || {
@@ -980,8 +1129,9 @@ pub(crate) fn prepare(
     };
     // On the RL route, a commit that gives no term a new kind leaves what the reader reads,
     // and so the route, as they were; any other is read again below.
-    if let Some((Some(kinds), _)) = &current
-        && route_kept(kinds, tx, lists_left_out)
+    if let Some((Some(kinds), ..)) = &current
+        && !lists_left_out
+        && route_kept(kinds, tx, &pending, &stop)
     {
         return Preparation {
             base,
@@ -990,16 +1140,22 @@ pub(crate) fn prepare(
             decided_by: "rules",
             anonymous: None,
             left_out: None,
+            off: None,
         };
     }
     // Off the route only: on it there is no U1, and "nothing U1 is compiled from changed"
-    // would keep a route the commit may change.
+    // would keep a route the commit may change. Both arms keep the route off only through the
+    // one guard list ([`carried_off_route`]).
     let reading = pending.identity().equality;
     let stable_equality = tx.base().identity().equality == reading
         && reading.is_none_or(|id| !changed().any(|[s, p, o]| p == id.raw() && s != o));
-    if let Some((None, upper)) = current {
+    if let Some((None, upper, off)) = current
+        && let Some(triples) =
+            carried_off_route(off.as_deref(), tx, &pending, Some(lists_left_out), &stop)
+    {
         match upper.as_deref() {
-            Ok(upper) if stable_equality && assertions_only(upper, tx) => {
+            // The delta executor changes U1 for `tx`'s asserted changes, U1's part told by U1.
+            Ok(upper) if stable_equality && upper_keeps(upper, &triples) => {
                 let before = tx.base();
                 let inserted: Vec<Triple> = tx
                     .inserted()
@@ -1048,6 +1204,7 @@ pub(crate) fn prepare(
                             prepared: Prepared::Delta(Box::new((change, published))),
                             anonymous: None,
                             left_out: None,
+                            off: None,
                         };
                     }
                     // The commit equates terms: U1 afresh, by representatives (below).
@@ -1062,13 +1219,13 @@ pub(crate) fn prepare(
                             proves_consistency: false,
                             anonymous: None,
                             left_out: None,
+                            off,
                         };
                     }
                 }
             }
-            // A change naming a reserved name or a SHACL property may change what the reader
-            // reads (`reserved_named`): U1 is built again.
-            Err(_) if !asserted().any(|t| changes_schema(tx, t) || reserved_named(tx, t)) => {
+            // No U1 to tell its part: the guard list alone carries it.
+            Err(_) => {
                 return Preparation {
                     base,
                     prepared: Prepared::Unavailable,
@@ -1076,6 +1233,7 @@ pub(crate) fn prepare(
                     proves_consistency: false,
                     anonymous: None,
                     left_out: None,
+                    off: None,
                 };
             }
             _ => {}
@@ -1094,10 +1252,10 @@ pub(crate) fn prepare(
     let Ok(mut poll) = nrese_owl::Poll::new(&stop) else {
         return stopped_before_upper(base, &memory_hit);
     };
-    let Ok(routed) = routed_to_rules_within(&ontology, &mut poll) else {
+    let Ok(off) = off_route_within(&ontology, || lists_left_out, &mut poll) else {
         return stopped_before_upper(base, &memory_hit);
     };
-    if routed && !lists_left_out {
+    let Some(off) = off else {
         // The RL gate that ran before has decided the commit's consistency.
         let lookup = |iri: &str| tx.lookup(nrese_rdf::NamedNodeRef::new_unchecked(iri).into());
         let Ok(kinds) = Kinds::of(&ontology, &lookup, &mut poll) else {
@@ -1110,8 +1268,9 @@ pub(crate) fn prepare(
             decided_by: "rules",
             anonymous,
             left_out: None,
+            off: None,
         };
-    }
+    };
     let name = |t| super::consistency::named(tx, t);
     let Ok(left_out) = super::query::left_out_within(&ontology, &name, &mut poll) else {
         return stopped_before_upper(base, &memory_hit);
@@ -1137,6 +1296,7 @@ pub(crate) fn prepare(
         prepared: Prepared::Rebuilt(Box::new(upper)),
         anonymous,
         left_out: Some(left_out),
+        off: Some(Arc::new(off)),
     }
 }
 
@@ -1170,59 +1330,21 @@ fn named(tx: &impl PendingView, t: u64, reserved: Option<fn(&str) -> bool>) -> b
     }
 }
 
-/// Whether deleting (`deleted`) or inserting a statement may change its property's kind for
-/// the reader, which types an undeclared property by its uses, every statement of it counted
-/// (`nrese_owl::mapping`, `is_data_property`): a data property while it has a literal value
-/// and no other, an object property otherwise. So a deleted literal value of a property not
-/// declared a data property may be its last; and a value that is no literal, of a property
-/// not declared an object property, deleted may be its last other one, inserted its first,
-/// where the property has a literal value too (one the reader reads as no assertion, about
-/// the ontology's node for one: [`Kinds::keep`] and [`Upper::is_assertion`] refuse a
-/// property asserted with both). That literal is looked for among at most [`RETYPE_VALUES`]
-/// of its values in the base; past them, it may. An inserted literal makes a data property
-/// only of one with no value, which neither carry-over knows as one. Declared in the base:
-/// deleting a declaration is OWL's vocabulary, which both carry-overs refuse.
-/// `rdf:type` and `owl:sameAs` type no property.
-pub(crate) fn may_retype(tx: &impl PendingView, [_, p, o]: Triple, deleted: bool) -> bool {
-    let id = |iri: &str| tx.lookup(nrese_rdf::NamedNodeRef::new_unchecked(iri).into());
-    let (rdf_type, same_as) = (id(RDF_TYPE), id(OWL_SAME_AS));
-    let property = Some(TermId::from_raw(p));
-    if property == rdf_type || property == same_as {
+/// Whether `property`'s kind for the reader may differ between `base` and `pending`, each the
+/// whole asserted state: the mapper's own function (`nrese_owl::mapping::use_kind`) over
+/// existence facts each read by a bounded index seek ([`carry::Probe::property_kind`]). Both directions
+/// follow from it: a first literal, a last one, a node value added and removed in one
+/// commit. A probe that answers unknown may. `rdf:type` and `owl:sameAs` type no property.
+/// `probe`: the commit's, its ids looked up once in `pending`.
+fn may_retype(base: &Snapshot, pending: &Snapshot, probe: &carry::Probe, property: TermId) -> bool {
+    if [probe.rdf_type, probe.same_as].contains(&Some(property)) {
         return false;
     }
-    let literal = TermId::from_raw(o).kind().is_literal();
-    if literal && !deleted {
-        return false;
-    }
-    let kind = if literal {
-        "http://www.w3.org/2002/07/owl#DatatypeProperty"
-    } else {
-        "http://www.w3.org/2002/07/owl#ObjectProperty"
-    };
-    let base = tx.base();
-    let mut pattern = nrese_engine::QuadPattern::all();
-    (pattern.subject, pattern.predicate, pattern.object) = (property, rdf_type, id(kind));
-    let declared = pattern.predicate.is_some()
-        && pattern.object.is_some()
-        && (base.quads_for_pattern_in(ReadModel::Asserted, &pattern))
-            .next()
-            .is_some();
-    if declared || literal {
-        return !declared;
-    }
-    let mut pattern = nrese_engine::QuadPattern::all();
-    pattern.predicate = property;
-    let values: Vec<bool> = (base.quads_for_pattern_in(ReadModel::Asserted, &pattern))
-        .map(|q| q.object.kind().is_literal())
-        .take(RETYPE_VALUES + 1)
-        .collect();
-    values.len() > RETYPE_VALUES || values.contains(&true)
+    probe
+        .property_kind(base, property)
+        .zip(probe.property_kind(pending, property))
+        .is_none_or(|(before, after)| before != after)
 }
-
-/// How many of an undeclared property's values [`may_retype`] looks through for a literal
-/// one, per changed value: past them a commit reads the ontology, as any other it can't
-/// carry over.
-const RETYPE_VALUES: usize = 32;
 
 /// Whether a changed statement may change the ontology's schema (and so U1's rules),
 /// judged without U1's signature: a blank node, OWL's, RDF's or RDFS's vocabulary as
@@ -1356,6 +1478,7 @@ pub(crate) fn install(
                 last: "rebuilt",
                 compiled,
                 kinds: None,
+                off: preparation.off,
             },
         ),
         Prepared::Rules(kinds) => publish(
@@ -1366,6 +1489,7 @@ pub(crate) fn install(
                 last: "rules",
                 compiled,
                 kinds: Some(kinds),
+                off: None,
             },
         ),
         Prepared::Delta(change) => match state.get_mut() {
@@ -1480,7 +1604,7 @@ fn published_for_read(store: &StoreService, snapshot: &Snapshot) -> Published {
         drop(superseded);
         store.dl().query_ontology.evict_below(revision);
     }
-    let (upper, kinds, anonymous) = afresh(store, snapshot);
+    let (upper, kinds, anonymous, off) = afresh(store, snapshot);
     let last = if kinds.is_some() { "rules" } else { "read" };
     let published = Published::new(
         bounds,
@@ -1507,6 +1631,7 @@ fn published_for_read(store: &StoreService, snapshot: &Snapshot) -> Published {
                     last,
                     compiled: published.compiled,
                     kinds,
+                    off,
                 },
             );
         }
@@ -1616,15 +1741,23 @@ type Rebuilt = (
     Result<Upper, GaveUp>,
     Option<Arc<Kinds>>,
     Option<Option<String>>,
+    Option<Arc<Off>>,
 );
 
-/// U1 compiled and evaluated afresh over `snapshot` (or, with the kinds it was decided on,
-/// the RL route's place).
+/// U1 compiled and evaluated afresh over `snapshot`, with why the store is off the RL route
+/// (or, with the kinds it was decided on, the RL route's place).
 fn afresh(store: &StoreService, snapshot: &Snapshot) -> Rebuilt {
     let replica = store.dl().replica();
     // U1's names are system vocabulary: the bounds keep them for every later read, so they
     // take shared ids (dictionary lifecycle V1), never a request's private ones.
-    let refused = |what| (Err(GaveUp::refused(source::refused(what))), None, None);
+    let refused = |what| {
+        (
+            Err(GaveUp::refused(source::refused(what))),
+            None,
+            None,
+            None,
+        )
+    };
     if !replica && source::intern_system_vocabulary(store.engine()).is_err() {
         return refused("the vocabulary");
     }
@@ -1648,7 +1781,7 @@ fn afresh(store: &StoreService, snapshot: &Snapshot) -> Rebuilt {
     let Ok(read) = source::fold_snapshot(snapshot, &store.config().dl.treatments, None, &early)
     else {
         let stopped = GaveUp::new("the upper bound's preparation was stopped");
-        return (Err(stopped.by_memory(&memory_hit)), None, None);
+        return (Err(stopped.by_memory(&memory_hit)), None, None, None);
     };
     let ontology = read.ontology;
     let anonymous = Some(anonymous_report(&ontology));
@@ -1657,21 +1790,22 @@ fn afresh(store: &StoreService, snapshot: &Snapshot) -> Rebuilt {
         let nameless = &super::consistency::nameless;
         let left_out = super::query::left_out_within(&ontology, nameless, &mut poll)?;
         PublicationBasis::record_left_out(snapshot, left_out);
-        if routed_to_rules_within(&ontology, &mut poll)? && !store.lists_left_out(snapshot) {
+        let lists_left_out = || store.lists_left_out(snapshot);
+        let Some(off) = off_route_within(&ontology, lists_left_out, &mut poll)? else {
             let lookup =
                 |iri: &str| snapshot.lookup(nrese_rdf::NamedNodeRef::new_unchecked(iri).into());
             return Ok(Err(Kinds::of(&ontology, &lookup, &mut poll)?));
-        }
+        };
         let options = nrese_owl::Options::default();
         let normalised = nrese_owl::normalise_within(&ontology, options, &mut poll)?;
-        Ok(Ok(normalised))
+        Ok(Ok((normalised, off)))
     })();
-    let normalised = match prepared {
-        Ok(Ok(normalised)) => normalised,
-        Ok(Err(kinds)) => return (Err(not_compiled()), Some(kinds), anonymous),
+    let (normalised, off) = match prepared {
+        Ok(Ok(ready)) => ready,
+        Ok(Err(kinds)) => return (Err(not_compiled()), Some(kinds), anonymous, None),
         Err(_) => {
             let stopped = GaveUp::new("the upper bound's preparation was stopped");
-            return (Err(stopped.by_memory(&memory_hit)), None, anonymous);
+            return (Err(stopped.by_memory(&memory_hit)), None, anonymous, None);
         }
     };
     #[cfg(test)]
@@ -1688,7 +1822,7 @@ fn afresh(store: &StoreService, snapshot: &Snapshot) -> Rebuilt {
     let kept = store.dl().bounds.kept();
     let upper = Upper::build(&ontology, &normalised, snapshot, &resolve, &stop, kept)
         .map_err(|gave_up| gave_up.by_memory(&memory_hit));
-    (upper, None, anonymous)
+    (upper, None, anonymous, Some(Arc::new(off)))
 }
 
 /// A taxonomy for a read: kept, with its charge, or (`Err`) one only this read uses, never

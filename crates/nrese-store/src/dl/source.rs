@@ -117,13 +117,18 @@ pub(crate) struct StoreTerms<'a> {
     pub lookup: &'a dyn Fn(&str) -> Option<TermId>,
 }
 
+/// A store term's kind as the mapper reads it.
+pub(crate) fn mapper_kind(term: nrese_owl::Term) -> TermKind {
+    match TermId::from_raw(term).kind() {
+        nrese_engine::TermKind::Iri => TermKind::Iri,
+        nrese_engine::TermKind::BlankNode => TermKind::Blank,
+        _ => TermKind::Literal,
+    }
+}
+
 impl Terms for StoreTerms<'_> {
     fn kind(&self, term: nrese_owl::Term) -> TermKind {
-        match TermId::from_raw(term).kind() {
-            nrese_engine::TermKind::Iri => TermKind::Iri,
-            nrese_engine::TermKind::BlankNode => TermKind::Blank,
-            _ => TermKind::Literal,
-        }
+        mapper_kind(term)
     }
 
     fn is_literal(&self, term: nrese_owl::Term) -> bool {

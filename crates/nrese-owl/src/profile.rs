@@ -1160,8 +1160,7 @@ pub struct Signature {
     pub objects: TermSet,
     pub data: TermSet,
     pub annotations: TermSet,
-    /// The data properties declared so: the others are data properties only while they
-    /// have a literal (`mapping.rs`, `is_data_property`).
+    /// The data properties declared so: the others' kind is [`crate::mapping::use_kind`]'s.
     pub declared_data: TermSet,
 }
 
@@ -1317,20 +1316,120 @@ pub fn premise_within(o: &ReadView, poll: &mut Poll<'_>) -> Result<Premise, Stop
         anonymous: _,
         // Each is a `Diagnostic::Rule`, fatal.
         rules: _,
-        noncanonical_cardinality,
+        // Read by `reads_less`, as is `rules_unread`.
+        noncanonical_cardinality: _,
         empty_list: _,
         // Read by `reads_data_values`.
         qualified_data_max: _,
-        rules_unread,
+        rules_unread: _,
         list_cell_outside: _,
     } = o;
     Ok(Premise {
         fatal: diagnostics.iter().any(crate::Diagnostic::is_fatal),
         reads_otherwise: rules_read_differently_within(o, poll)?,
-        reads_less: noncanonical_cardinality.is_some()
-            || rules_unread.is_some()
-            || crate::ql::reads_data_values_within(o, poll)?.is_some(),
+        reads_less: reads_less(o, poll)?.is_some(),
     })
+}
+
+/// The first part of `o` the OWL 2 RL rules read less of than the ontology says
+/// ([`Premise::reads_less`]): a cardinality spelled otherwise than they name it, a statement
+/// they don't read that was read as axioms they would, or a data value they would compare.
+fn reads_less(o: &ReadView, poll: &mut Poll<'_>) -> Result<Option<Outside>, Stop> {
+    let term = match o.noncanonical_cardinality.or(o.rules_unread) {
+        Some(term) => Some(term),
+        None => crate::ql::reads_data_values_within(o, poll)?,
+    };
+    Ok(term.map(Outside::Term))
+}
+
+/// Why an ontology is off the RL rules' route ([`outside_rl_within`]): what must stand for it
+/// to stay off, the reader's typing of its terms as it was.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Outside {
+    /// The statements an axiom outside OWL 2 RL was read from, in each of its graphs and forms,
+    /// or the statement that uses OWL's vocabulary outside the mapping
+    /// ([`crate::Diagnostic::NotOwl`]); sorted. While they stand, the reader reads the same.
+    Statements(Vec<[Term; 3]>),
+    /// A folded data assertion's literal outside RL's datatypes, or a part the premise
+    /// ([`premise`]) is decided on by a term and its uses: a pun, a name of two kinds, an
+    /// annotation property given a schema, an empty list, a list's cell used outside its list,
+    /// a cardinality spelled otherwise, a statement the rules don't read, a data value they
+    /// would compare, or a fatal diagnostic's node. It stands while no statement naming the
+    /// term is deleted.
+    Term(Term),
+    /// Stated by no statement or term: a DL-safe rule ([`crate::Diagnostic::Rule`]), text
+    /// the functional-syntax reader can't read, an axiom read from no statement.
+    Any,
+}
+
+impl Outside {
+    /// Whether the reason stands once `triple` is deleted, all else as it was.
+    pub fn stands_without(&self, triple: [Term; 3]) -> bool {
+        match self {
+            Self::Statements(triples) => triples.binary_search(&triple).is_err(),
+            Self::Term(term) => !triple.contains(term),
+            Self::Any => false,
+        }
+    }
+
+    fn of(diagnostic: &crate::Diagnostic) -> Self {
+        use crate::Diagnostic::{NotOwl, RepeatedOperand, Rule, Syntax};
+        match *diagnostic {
+            NotOwl { triple } => Self::Statements(vec![triple]),
+            Rule { .. } | Syntax { .. } | RepeatedOperand => Self::Any,
+            // Every other kind is reported by one term (`Diagnostic::key`).
+            _ => Self::Term(diagnostic.key().0[0]),
+        }
+    }
+}
+
+/// Why the RL rules don't decide `o` (theorem PR1): a folded data assertion's literal outside
+/// OWL 2 RL's datatypes, by the literal (the least, so the same one each read); else the first
+/// axiom outside OWL 2 RL, by the statements it was read from; else the first part that
+/// breaks the rules' premise ([`premise`]). `None` where they decide it, which is
+/// [`of_ontology`]'s `rl` and an [`exact`](Premise::exact) premise. One reason is enough: a
+/// route carried to a new revision stays off while it stands ([`Outside::stands_without`]).
+/// Its walks polled by `poll`.
+pub fn outside_rl_within(o: &ReadView, poll: &mut Poll<'_>) -> Result<Option<Outside>, Stop> {
+    if let Some(folded) = o.folded_assertions() {
+        let mut least = None;
+        for &literal in &folded.literals {
+            poll.tick(1)?;
+            if !rl_data_assertion(o, literal) && least.is_none_or(|l| literal < l) {
+                least = Some(literal);
+            }
+        }
+        if let Some(literal) = least {
+            return Ok(Some(Outside::Term(literal)));
+        }
+    }
+    let first = {
+        let mut w = Walk::new(o, poll);
+        let found = (o.axioms.iter()).position(|axiom| !w.work(1) || !w.of(axiom).rl);
+        if let Some(stop) = w.stopped {
+            return Err(stop);
+        }
+        found
+    };
+    if let Some(i) = first {
+        let sources = o.sources.get(i).into_iter().flatten();
+        let mut triples: Vec<[Term; 3]> = sources.flat_map(|s| s.triples.clone()).collect();
+        triples.sort_unstable();
+        triples.dedup();
+        let read_from = if triples.is_empty() {
+            Outside::Any
+        } else {
+            Outside::Statements(triples)
+        };
+        return Ok(Some(read_from));
+    }
+    if let Some(fatal) = o.diagnostics.iter().find(|d| d.is_fatal()) {
+        return Ok(Some(Outside::of(fatal)));
+    }
+    if let Some(otherwise) = reads_otherwise(o, poll)? {
+        return Ok(Some(otherwise));
+    }
+    reads_less(o, poll)
 }
 
 /// Whether the OWL 2 RL rules may read `o` otherwise than OWL 2 DL does
@@ -1341,11 +1440,22 @@ pub fn rules_read_differently(o: &ReadView) -> bool {
 }
 
 fn rules_read_differently_within(o: &ReadView, poll: &mut Poll<'_>) -> Result<bool, Stop> {
-    Ok(!o.annotation_schema.is_empty()
-        || !punned_within(o, poll)?.is_empty()
-        || o.empty_list.is_some()
-        || o.list_cell_outside.is_some()
-        || o.diagnostics.iter().any(crate::Diagnostic::reads_otherwise))
+    Ok(reads_otherwise(o, poll)?.is_some())
+}
+
+/// The first part the OWL 2 RL rules may read otherwise than OWL 2 DL does
+/// ([`rules_read_differently`]), the puns' walk last.
+fn reads_otherwise(o: &ReadView, poll: &mut Poll<'_>) -> Result<Option<Outside>, Stop> {
+    let named = (o.annotation_schema.first().copied())
+        .or(o.empty_list)
+        .or(o.list_cell_outside);
+    if let Some(term) = named {
+        return Ok(Some(Outside::Term(term)));
+    }
+    if let Some(d) = o.diagnostics.iter().find(|d| d.reads_otherwise()) {
+        return Ok(Some(Outside::of(d)));
+    }
+    Ok(punned_within(o, poll)?.first().copied().map(Outside::Term))
 }
 
 /// The profiles every axiom of `o` is in.
