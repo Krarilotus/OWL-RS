@@ -91,6 +91,8 @@ pub(crate) mod seam {
         View,
         /// A commit's ontology read again, not begun.
         Read,
+        /// A read's check whether its pending operations keep their base's record, not begun.
+        Record,
     }
 
     type Hook = Box<dyn FnOnce() + Send>;
@@ -868,6 +870,8 @@ impl Bounds {
     /// in place); every probe of the transaction runs without it. Its probes ask `stop`, the
     /// reading request's.
     pub(crate) fn keeps_record(&self, tx: &impl PendingView, stop: &dyn Fn() -> bool) -> bool {
+        #[cfg(test)]
+        seam::at(self, seam::Point::Record);
         let base = tx.base().revision();
         let route = lock(&self.state)
             .as_ref()

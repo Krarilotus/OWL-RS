@@ -5152,6 +5152,10 @@ mod read_basis_tests;
 #[path = "run_envelope_tests.rs"]
 mod run_envelope_tests;
 
+#[cfg(test)]
+#[path = "record_stop_tests.rs"]
+mod record_stop_tests;
+
 /// A rematerialisation under `reasoner.equality = "compact"` is read as it will be certified
 /// from the moment its stack is published: a reader between the publication and the
 /// certificate (`hooks::AFTER_PUBLICATION`) answers as a reader after both, its rows and their

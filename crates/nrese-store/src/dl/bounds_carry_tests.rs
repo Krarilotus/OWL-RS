@@ -547,19 +547,7 @@ fn a_cancelled_annotation_row_is_listed_in_bounded_work() {
     use nrese_engine::witness::{Site, get};
 
     const SOURCES: usize = 20_000;
-    let engine = uncompacted();
-    let source = |i: usize| quad("a", "owl:annotatedSource", &format!("r{i:05}"), "g");
-    commit(&engine, |tx| {
-        assert!(tx.insert(quad("p", "rdf:type", "owl:ObjectProperty", "g").as_ref()));
-        for i in 0..SOURCES {
-            assert!(tx.insert(source(i).as_ref()));
-        }
-    });
-    commit(&engine, |tx| {
-        for i in 0..SOURCES {
-            assert!(tx.remove(source(i).as_ref()));
-        }
-    });
+    let engine = cancelled_source_row(SOURCES);
     let mut tx = engine.transaction();
     assert!(tx.insert(quad("a", "p", "b", "g").as_ref()));
     let before = get(Site::ScanSteps);
@@ -569,6 +557,48 @@ fn a_cancelled_annotation_row_is_listed_in_bounded_work() {
         steps <= (SOURCES / 4) as u64,
         "{steps} scan steps past {SOURCES} cancelled sources"
     );
+}
+
+/// Spec: a lookup of the short list that can't tell declines. Past more cancelled statements in
+/// a subject's `owl:annotatedSource` row than the probe's allowance reads (a unit for each word
+/// of 64 tombstones), the search for a reification's node can't tell, and the change isn't
+/// listed.
+#[test]
+fn an_undecided_annotation_row_declines_the_list() {
+    let engine = cancelled_source_row(131_072);
+    let mut tx = engine.transaction();
+    assert!(tx.insert(quad("a", "p", "b", "g").as_ref()));
+    let base = tx.base();
+    let id = |name: &str| base.lookup(node(name).as_ref().into()).unwrap();
+    let probe = super::carry::Probe::of(base, &|| false);
+    assert_eq!(
+        probe.exists(base, Some(id("a")), id("owl:annotatedSource"), None),
+        None,
+        "setup: the probe can't tell"
+    );
+    assert!(
+        !listed(&tx, &|| false),
+        "a reification search that couldn't tell listed the change"
+    );
+}
+
+/// An engine that merges no runs, `:p` declared an object property, and `sources` statements
+/// `:a owl:annotatedSource :r…` inserted and deleted again.
+fn cancelled_source_row(sources: usize) -> nrese_engine::Engine {
+    let engine = uncompacted();
+    let source = |i: usize| quad("a", "owl:annotatedSource", &format!("r{i:06}"), "g");
+    commit(&engine, |tx| {
+        assert!(tx.insert(quad("p", "rdf:type", "owl:ObjectProperty", "g").as_ref()));
+        for i in 0..sources {
+            assert!(tx.insert(source(i).as_ref()));
+        }
+    });
+    commit(&engine, |tx| {
+        for i in 0..sources {
+            assert!(tx.remove(source(i).as_ref()));
+        }
+    });
+    engine
 }
 
 /// Spec: a deleted assertion keeps its class's or property's kind only by what
