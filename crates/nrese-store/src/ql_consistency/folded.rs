@@ -17,7 +17,10 @@ use super::*;
 #[path = "folded_fault_tests.rs"]
 mod faults;
 
-const FOLDED_BYTES_PER_QUAD: usize = 32;
+// The folded reader peaked at 3,703,235 bytes for 100,836 LUBM 1 quads
+// (36.73 bytes per quad) and 29,842,617 bytes for 1,272,868 LUBM 10 quads
+// (23.45 bytes per quad). Allow room above the larger measured ratio.
+const FOLDED_BYTES_PER_QUAD: usize = 42;
 
 #[derive(Clone, Copy)]
 pub(super) enum Assertion {
@@ -319,16 +322,25 @@ impl StoreWide {
             if !data.is_empty() {
                 let owner = owner.expect("a classified data assertion has an owner");
                 data.extend(self.admission.data.remove(&owner).into_iter().flatten());
-                self.read_data(&owner, data, evidence, &name, &decode, retained)?;
+                self.read_data(&owner, data, evidence, &name, &decode, &mut local, retained)?;
             }
         }
         for (owner, data) in std::mem::take(&mut self.admission.data) {
             check_stop(stop)?;
-            self.read_data(&owner, data, evidence, &name, &decode, retained)?;
+            self.read_data(
+                &owner,
+                data,
+                evidence,
+                &name,
+                &decode,
+                &mut Reservation::new(budget),
+                retained,
+            )?;
         }
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn read_data(
         &mut self,
         owner: &str,
@@ -336,23 +348,33 @@ impl StoreWide {
         evidence: &dyn Evidence,
         name: &dyn Fn(Term) -> String,
         decode: &dyn Fn(TermId) -> Option<RdfTerm>,
+        scratch: &mut Reservation<&Budget>,
         retained: &mut Reservation<&Budget>,
     ) -> StoreResult<()> {
         let mut reading = admission::Reading::default();
-        self.admission
-            .checks
-            .at_source(&mut reading, owner, data, evidence, name);
+        self.admission.checks.at_source_within(
+            &mut reading,
+            owner,
+            data,
+            evidence,
+            name,
+            Some(scratch),
+        )?;
         retained.charge(reading.omissions.heap())?;
         self.admission
             .reading
             .omissions
             .causes
             .extend(reading.omissions.causes);
-        self.admission
-            .reading
-            .omissions
-            .values
-            .extend(reading.omissions.values);
+        for (term, causes) in reading.omissions.values {
+            self.admission
+                .reading
+                .omissions
+                .values
+                .entry(term)
+                .or_default()
+                .extend(causes);
+        }
         for premise in reading.premises {
             self.keep_exception(premise, decode, retained)?;
         }

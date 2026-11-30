@@ -2,13 +2,14 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use nrese_exec::{Budget, Reservation};
 use nrese_owl::{Literal, Statement, Term};
 use nrese_xsd::owl::{Datatype, LiteralError, Value};
 
 use super::Cause;
 use super::admission::Reading;
 use super::datatype::{self, QlDatatype};
-use super::kept::Heap;
+use super::kept::{Heap, tree_bytes};
 use super::kernel::{Clause, Compiled, Concept, Role};
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -298,7 +299,20 @@ impl DataChecks {
         evidence: &dyn Evidence,
         name: &dyn Fn(Term) -> String,
     ) {
-        data_at_source(reading, source, facts, self, evidence, name);
+        self.at_source_within(reading, source, facts, evidence, name, None)
+            .expect("unbudgeted evidence read");
+    }
+
+    pub(super) fn at_source_within(
+        &self,
+        reading: &mut Reading,
+        source: &str,
+        facts: Vec<DataAssertion>,
+        evidence: &dyn Evidence,
+        name: &dyn Fn(Term) -> String,
+        scratch: Option<&mut Reservation<&Budget>>,
+    ) -> crate::StoreResult<()> {
+        data_at_source(reading, source, facts, self, evidence, name, scratch)
     }
 }
 
@@ -309,7 +323,25 @@ fn data_at_source(
     checks: &DataChecks,
     evidence: &dyn Evidence,
     name: &dyn Fn(Term) -> String,
-) {
+    mut scratch: Option<&mut Reservation<&Budget>>,
+) -> crate::StoreResult<()> {
+    let mut charge = |bytes| -> crate::StoreResult<()> {
+        if let Some(scratch) = &mut scratch {
+            scratch.charge(bytes)?;
+        }
+        Ok(())
+    };
+    charge(
+        tree_bytes::<(Term, Reads)>(facts.len())
+            + tree_bytes::<(Term, Vec<DataAssertion>)>(facts.len())
+            + 2 * facts.len() * size_of::<DataAssertion>(),
+    )?;
+    for fact in &facts {
+        charge(
+            2 * (fact.premise.heap() + fact.property.heap() + fact.value.heap())
+                + checks.supers.get(&fact.property).map_or(0, Heap::heap),
+        )?;
+    }
     let mut reads = BTreeMap::<Term, Reads>::new();
     let mut identities = BTreeSet::new();
     let supers = facts
@@ -328,15 +360,23 @@ fn data_at_source(
             for range in checks.ranges.get(property).into_iter().flatten() {
                 // Each conjunct must hold, and a known false conjunct suffices.
                 for &datatype in range {
+                    charge(tree_growth(&read.yes) + tree_growth(&read.no))?;
                     read.member(evidence.member(fact, datatype), datatype, true);
                 }
             }
             for &datatype in checks.datatypes.get(property).into_iter().flatten() {
+                charge(tree_growth(&read.yes))?;
                 read.member(evidence.member(fact, datatype), datatype, false);
             }
         }
     }
     if !checks.disjoint.is_empty() {
+        charge(
+            tree_bytes::<(&str, BTreeSet<&str>)>(checks.disjoint.len())
+                + checks.disjoint.len() * tree_bytes::<&str>(1)
+                + tree_bytes::<(&Value, Vec<usize>)>(facts.len())
+                + 3 * facts.len() * size_of::<usize>(),
+        )?;
         let mut disjoint = BTreeMap::<&str, BTreeSet<&str>>::new();
         for (left, right) in &checks.disjoint {
             disjoint.entry(left).or_default().insert(right);
@@ -357,15 +397,18 @@ fn data_at_source(
             }
         }
         let mut property_pairs = BTreeMap::new();
-        let mut read_pair = |i: usize, j: usize| {
+        let mut read_pair = |i: usize, j: usize| -> crate::StoreResult<()> {
             #[cfg(test)]
             super::tests::DATA_IDENTITY_PAIRS.with(|count| count.set(count.get() + 1));
             let (i, j) = (i.min(j), i.max(j));
             let (left, right) = (&facts[i], &facts[j]);
             if left.term == right.term {
-                return;
+                return Ok(());
             }
             let properties = (left.property.as_str(), right.property.as_str());
+            if !property_pairs.contains_key(&properties) {
+                charge(tree_bytes::<((&str, &str), bool)>(1))?;
+            }
             if !*property_pairs.entry(properties).or_insert_with(|| {
                 supers[i].iter().any(|a| {
                     disjoint.get(a.as_str()).is_some_and(|partners| {
@@ -373,14 +416,18 @@ fn data_at_source(
                     })
                 })
             }) {
-                return;
+                return Ok(());
             }
             match evidence.identical(
                 (left.term, left.value.as_ref()),
                 (right.term, right.value.as_ref()),
             ) {
                 Some(true) => {
-                    identities.insert((left.term.min(right.term), left.term.max(right.term)));
+                    let pair = (left.term.min(right.term), left.term.max(right.term));
+                    if !identities.contains(&pair) {
+                        charge(tree_growth(&identities))?;
+                        identities.insert(pair);
+                    }
                 }
                 Some(false) => {}
                 None => {
@@ -388,17 +435,18 @@ fn data_at_source(
                     reads.entry(right.term).or_default().gap = true;
                 }
             }
+            Ok(())
         };
         for group in groups.values() {
             for (offset, &i) in group.iter().enumerate() {
                 for &j in &group[offset + 1..] {
-                    read_pair(i, j);
+                    read_pair(i, j)?;
                 }
             }
         }
         for (offset, &i) in unkeyed.iter().enumerate() {
             for &j in groups.values().flatten().chain(&unkeyed[offset + 1..]) {
-                read_pair(i, j);
+                read_pair(i, j)?;
             }
         }
     }
@@ -472,6 +520,11 @@ fn data_at_source(
             }
         }
     }
+    Ok(())
+}
+
+fn tree_growth<T>(set: &BTreeSet<T>) -> usize {
+    tree_bytes::<T>(set.len() + 1) - tree_bytes::<T>(set.len())
 }
 
 fn translate(
