@@ -409,6 +409,119 @@ fn an_index_join_chunk_whose_read_was_refused_is_refused_for_it() {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
+/// Spec: see the module; a key's first hard stop is its chunk's, whatever its read meets after
+/// it. An index join of 8,192 keys ([`marked`]) in two chunks, read with early equality
+/// expansion, against `?s ?o ?o`, under a query limit of 1 MiB within a server's budget shared
+/// between queries, the parallel phase in index order. The second chunk's first key has two
+/// statements: one that matches, read first, and one to a term with 65,536 aliases, whose
+/// expansion (2 MiB) the query's own limit refuses. Once the first chunk has run, another query
+/// takes all but `room` bytes of the server's budget, and gives them back once the second chunk
+/// has run. Under the most room in which the query is still refused by the shared level, it is
+/// refused for the key's match (8 bytes), and that refusal is recorded; the expansion after the
+/// match, refused by the query's own limit, doesn't take its place.
+#[test]
+fn an_index_join_keeps_the_first_shared_refusal_in_a_key() {
+    let keys = 2 * PROBE_CHUNK;
+    let (engine, read) = marked(keys);
+    let mut tx = engine.transaction();
+    // The matching statement's term the least of four, interned before the class, so that its
+    // statement is read first.
+    let mut terms: Vec<(u64, &str)> = ["m0", "m1", "m2", "m3"]
+        .into_iter()
+        .map(|t| (tx.intern(node(t).as_ref().into()).raw(), t))
+        .collect();
+    terms.sort_unstable();
+    let (least, matched) = terms[0];
+    let expanded = terms[3].1;
+    let rep = tx.intern(node("rep").as_ref().into());
+    let same_as = tx.intern(node("sameAs").as_ref().into());
+    for i in 0..65_536 {
+        let alias = tx.intern(node(&format!("alias{i}")).as_ref().into());
+        assert!(least < alias.raw(), "the matching statement sorts first");
+        tx.insert_inferred(nrese_engine::EncodedTriple {
+            subject: alias,
+            predicate: same_as,
+            object: rep,
+        });
+    }
+    assert!(least < rep.raw(), "the matching statement sorts first");
+    let key = node(&format!("s{}", read[PROBE_CHUNK]));
+    let matching = Quad::new(
+        key.clone(),
+        node(matched),
+        node(matched),
+        GraphName::DefaultGraph,
+    );
+    tx.insert(matching.as_ref());
+    tx.insert(Quad::new(key, node(expanded), node("rep"), GraphName::DefaultGraph).as_ref());
+    tx.commit().unwrap();
+    engine.transaction().install(Some(same_as), None);
+    let snapshot = engine.snapshot();
+    let text = "SELECT ?s ?o WHERE { ?s <urn:k> <urn:yes> . ?s ?o ?o }";
+    let query = SparqlParser::new().parse_query(text).unwrap();
+    // The query's verdict with `room` bytes of the server's budget left to it once the first
+    // chunk has run, and whether its envelope recorded a refusal.
+    let run = |room: usize| {
+        let server = nrese_exec::SharedBudget::new(64 << 20);
+        let envelope = nrese_exec::Envelope::new(Some(1 << 20), Some(Arc::clone(&server)));
+        let other = nrese_exec::Envelope::new(None, Some(Arc::clone(&server)));
+        let options = QueryOptions {
+            index_joins: Some(true),
+            equality_early_expansion: true,
+            resources: crate::Resources {
+                memory: envelope.clone(),
+                ..crate::Resources::default()
+            },
+            ..options(None)
+        };
+        let (taker, left) = (other.clone(), Arc::clone(&server));
+        nrese_exec::parts::force_order(Some(vec![0, 1]));
+        nrese_exec::parts::after_forced_part(Some(Box::new(move |index| match index {
+            0 => taker
+                .charge(left.remaining().saturating_sub(room))
+                .expect("room taken"),
+            _ => taker.release(taker.used()),
+        })));
+        let answered =
+            crate::evaluate_query(&snapshot, &query, &options).and_then(|results| match results {
+                crate::QueryResults::Solutions(rows) => {
+                    rows.into_iter().collect::<Result<Vec<_>, _>>()
+                }
+                _ => panic!("not solutions"),
+            });
+        nrese_exec::parts::after_forced_part(None);
+        nrese_exec::parts::force_order(None);
+        other.release(other.used());
+        (answered.map(|rows| rows.len()), envelope.refused())
+    };
+    let shared = |room: usize| match run(room).0 {
+        Err(QueryEvaluationError::MemoryLimit(refused)) => refused.shared,
+        _ => false,
+    };
+    let (mut low, mut high) = (0, 4 << 20);
+    assert!(shared(low), "no room: refused by the shared level");
+    assert!(
+        !shared(high),
+        "4 MiB: refused by the query's own limit only"
+    );
+    while high - low > 1 {
+        let mid = low + (high - low) / 2;
+        if shared(mid) {
+            low = mid;
+        } else {
+            high = mid;
+        }
+    }
+    match run(low) {
+        (Err(QueryEvaluationError::MemoryLimit(refused)), true)
+            if refused.shared && refused.requested == size_of::<u64>() => {}
+        other => panic!(
+            "with {low} bytes left, the most refused by the shared level: {other:?}; the key's \
+             match (8 bytes) refused there by the shared level, and recorded, expected"
+        ),
+    }
+}
+
 /// Spec: see the module. A spatial filter's literals from the index ([`Context::seed_literals`]):
 /// 16,384 points in two parallel chunks, each within the box of a triangle and outside it,
 /// so that no chunk keeps any. A chunk's output is reserved for all its candidates (64 KiB),
