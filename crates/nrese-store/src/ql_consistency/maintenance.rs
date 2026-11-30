@@ -1231,8 +1231,8 @@ impl State {
                 "stale record at {key}"
             );
             assert_eq!(source.degree, rebuilt.degree, "degree at {key}");
-            let mut expected_atoms = rebuilt.atoms.clone();
             // The stored reference counts these graph copies through Fixed.
+            let mut additional = BTreeMap::new();
             for premise in fresh.schema.fixed.at(key) {
                 let predicate = premise.support.first().map(|stmt| stmt.triple[1]);
                 if predicate.is_some_and(|p| self.schema.guard.read_only_roles.contains_key(&p))
@@ -1242,16 +1242,22 @@ impl State {
                         .into_iter()
                         .flatten()
                     {
-                        for _ in &premise.support {
-                            expected_atoms.record(atom.clone());
-                        }
+                        *additional.entry(atom).or_default() += premise.support.len();
                     }
                 }
             }
-            assert!(
-                source.atoms.iter().eq(expected_atoms.iter()),
-                "atom counts at {key}"
-            );
+            let matches = if additional.is_empty() {
+                source.atoms.iter().eq(rebuilt.atoms.iter())
+            } else {
+                for (atom, count) in rebuilt.atoms.iter() {
+                    *additional.entry(atom.clone()).or_default() += count;
+                }
+                source
+                    .atoms
+                    .iter()
+                    .eq(additional.iter().map(|(atom, &count)| (atom, count)))
+            };
+            assert!(matches, "atom counts at {key}");
             assert_eq!(source.closure, rebuilt.closure, "closure at {key}");
         }
         for (key, _) in fresh.sources.iter() {
