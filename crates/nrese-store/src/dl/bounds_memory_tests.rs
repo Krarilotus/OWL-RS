@@ -276,6 +276,7 @@ fn a_late_build_of_a_revision_a_read_let_go_publishes_nothing() {
         last: "read",
         compiled: store.dl().bounds.compiled(),
         kinds: None,
+        off: None,
     };
     publish(&mut lock(&store.dl().bounds.state), state);
     assert_eq!(
@@ -548,6 +549,8 @@ fn embedded_low_memory_stops_maintenance_of_an_existing_upper_bound() {
             last: "read",
             compiled: store.dl().bounds.compiled(),
             kinds: None,
+            // Off the RL route for a reason an insert leaves standing: the commit is a change.
+            off: Some(Arc::new(Off::Profile(nrese_owl::profile::Outside::Any))),
         },
     );
     let quad = nrese_rdf::Quad::new(
