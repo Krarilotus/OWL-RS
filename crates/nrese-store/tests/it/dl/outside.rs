@@ -1104,9 +1104,16 @@ impl Case {
         }
     }
 
-    /// The shrunk case as one Turtle file: the query and what the store and both references
-    /// gave, as comments, then the triples kept.
-    fn report(&self, out: &Path, i: usize, skip: &BTreeSet<usize>, reference: &mut Reference) {
+    /// The case under `skip` as one Turtle file, `fail-<seed>-<i><suffix>.ttl`: the query and
+    /// what the store and both references gave, as comments, then the triples kept.
+    fn report(
+        &self,
+        out: &Path,
+        i: usize,
+        skip: &BTreeSet<usize>,
+        reference: &mut Reference,
+        suffix: &str,
+    ) {
         let picked = self.picked(i);
         let texts: Vec<String> = picked.iter().map(|&k| self.text(k)).collect();
         let got = store(&self.commits(skip), &texts);
@@ -1144,7 +1151,7 @@ impl Case {
             let gone = [", deleted in the last commit", ""][(self.deleted != Some(g)) as usize];
             ttl += &format!("# {tag}, commit {}{gone}\n{turtle}\n", self.commits[g] + 1);
         }
-        std::fs::write(out.join(format!("fail-{seed}-{i}.ttl")), ttl).expect("the case");
+        std::fs::write(out.join(format!("fail-{seed}-{i}{suffix}.ttl")), ttl).expect("the case");
     }
 }
 
@@ -1209,12 +1216,17 @@ fn dl_answers_agree_with_outside_reasoners() {
                         writeln!(summary.lock().expect("summary"), "{row}").expect("summary.tsv");
                         // Written whole, to be read by hand: it shrinks against HermiT alone.
                         if outcome == "set-aside" || outcome == "control-split" {
-                            case.report(out, *i, &BTreeSet::new(), &mut reference);
+                            case.report(out, *i, &BTreeSet::new(), &mut reference, "");
                         }
                         if outcome.starts_with("FAIL") || outcome == "control-split" {
                             failures.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                         }
                         if outcome.starts_with("FAIL") {
+                            // With NRESE_DL_WHOLE=1, each failure's whole case too, beside the
+                            // shrunk one: the shrinker keeps a removal by HermiT's class alone.
+                            if env("NRESE_DL_WHOLE") == Some(1) {
+                                case.report(out, *i, &BTreeSet::new(), &mut reference, "-whole");
+                            }
                             // Shrunk: 20 per verdict and query; written: 3 per template set left;
                             // every other failure listed in unwritten.tsv, with why.
                             let count = |key: String| {
@@ -1228,7 +1240,7 @@ fn dl_answers_agree_with_outside_reasoners() {
                                 let left = left.filter(|t| !["axiom", "declarations"].contains(t));
                                 let left: Vec<&str> = left.collect();
                                 if count(format!("{class} {name} {}", left.join(","))) <= 3 {
-                                    case.report(out, *i, &skip, &mut reference);
+                                    case.report(out, *i, &skip, &mut reference, "");
                                     continue;
                                 }
                                 why = format!("3 shrunk to {} were written", left.join(","));
