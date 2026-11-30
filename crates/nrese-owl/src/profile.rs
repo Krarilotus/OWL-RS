@@ -794,9 +794,11 @@ pub fn covered(o: &Ontology, axiom: &Axiom, rl: bool) -> bool {
         Axiom::SubClassOf(a, b) => sub(*a) && sup(*b),
         // Each direction on its own: `Chair ≡ Person ⊓ ∃headOf.Department` is covered
         // one way under QL and not the other.
-        Axiom::EquivalentClasses(v) => v
-            .iter()
-            .all(|&a| v.iter().all(|&b| a == b || (sub(a) && sup(b)))),
+        Axiom::EquivalentClasses(v) => {
+            // With two distinct operands, each must be covered on both sides.
+            v.first().is_none_or(|first| v.iter().all(|e| e == first))
+                || v.iter().all(|&e| sub(e) && sup(e))
+        }
         Axiom::ObjectPropertyDomain(_, c)
         | Axiom::ObjectPropertyRange(_, c)
         | Axiom::DataPropertyDomain(_, c) => sup(*c),
@@ -823,11 +825,24 @@ pub fn concluded_terms(o: &Ontology, axiom: &Axiom, rl: bool) -> Vec<Term> {
             positive_terms(o, *b, true, &mut out);
         }
         Axiom::EquivalentClasses(v) => {
-            for &a in v {
-                for &b in v.iter().filter(|&&b| b != a) {
-                    if !(sub(a) && super_covered(o, b, rl)) {
-                        positive_terms(o, a, false, &mut out);
-                        positive_terms(o, b, true, &mut out);
+            let mut seen = ExprSet::default();
+            let sides: Vec<_> = v
+                .iter()
+                .copied()
+                .filter(|&e| seen.insert(e))
+                .map(|e| (e, sub(e), super_covered(o, e, rl)))
+                .collect();
+            if sides.len() > 1 {
+                let bad_left = sides.iter().filter(|(_, left, _)| !left).count();
+                let bad_right = sides.iter().filter(|(_, _, right)| !right).count();
+                for (e, left, right) in sides {
+                    // A direction is uncovered if either side fails. Exclude the
+                    // operand itself when counting potential opposite sides.
+                    if !left || bad_right > usize::from(!right) {
+                        positive_terms(o, e, false, &mut out);
+                    }
+                    if !right || bad_left > usize::from(!left) {
+                        positive_terms(o, e, true, &mut out);
                     }
                 }
             }
@@ -859,9 +874,30 @@ pub fn concluded_terms(o: &Ontology, axiom: &Axiom, rl: bool) -> Vec<Term> {
         }
         _ => out.extend(properties(o, axiom)),
     }
+    nrese_exec::sort::sort_dedup_ids(&mut out);
+    out
+}
+
+#[cfg(test)]
+pub(crate) fn pair_list_conclusions(o: &Ontology, axiom: &Axiom, rl: bool) -> Option<Vec<Term>> {
+    let Axiom::EquivalentClasses(operands) = axiom else {
+        return (!covered(o, axiom, rl)).then(|| concluded_terms(o, axiom, rl));
+    };
+    let sub = |e| if rl { rl_sub(o, e) } else { ql_sub(o, e) };
+    let mut out = Vec::new();
+    let mut uncovered = false;
+    for &a in operands {
+        for &b in operands.iter().filter(|&&b| b != a) {
+            if !(sub(a) && super_covered(o, b, rl)) {
+                uncovered = true;
+                positive_terms(o, a, false, &mut out);
+                positive_terms(o, b, true, &mut out);
+            }
+        }
+    }
     out.sort_unstable();
     out.dedup();
-    out
+    uncovered.then_some(out)
 }
 
 /// The named classes and properties on which concluding `e` (`positive`), or its
