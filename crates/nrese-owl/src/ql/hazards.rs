@@ -442,12 +442,35 @@ pub(crate) fn hazards(
     read: &Read<'_>,
     basic: &dyn Fn(u32) -> Basic,
 ) -> Hazards {
+    hazards_with_rules(o, types, read, basic, WalkMode::Grouped)
+}
+
+#[derive(Clone, Copy)]
+enum WalkMode {
+    Grouped,
+    #[cfg(test)]
+    Explicit,
+}
+
+impl WalkMode {
+    fn grouped(self) -> bool {
+        matches!(self, Self::Grouped)
+    }
+}
+
+fn hazards_with_rules(
+    o: &Ontology,
+    types: &[Type],
+    read: &Read<'_>,
+    basic: &dyn Fn(u32) -> Basic,
+    mode: WalkMode,
+) -> Hazards {
     let (unread, rl) = (read.unread, read.rl);
     let mut found: Vec<Hazard> = Vec::new();
     // Properties connected by inclusions, inverses, equivalences and chains.
     let mut links: Vec<(Term, Term)> = Vec::new();
     // Premise terms -> conclusion terms, per axiom.
-    let mut edges: Vec<(Vec<Term>, Vec<Term>)> = Vec::new();
+    let mut edges: Vec<DirectedLink> = Vec::new();
     let expr_terms = |e: ExprId| {
         let mut out = Vec::new();
         terms(o, e, &mut out);
@@ -498,26 +521,47 @@ pub(crate) fn hazards(
                 edges.push((premise, right));
             }
             Axiom::EquivalentClasses(classes) => {
-                let all: Vec<Term> = classes.iter().flat_map(|&c| expr_terms(c)).collect();
-                for &c in classes {
-                    for &d in classes.iter().filter(|&&d| d != c) {
-                        open_axiom(
-                            o,
-                            c,
-                            d,
-                            &mut open,
-                            &mut open_individual,
-                            &mut open_generates,
-                        );
+                let distinct;
+                let classes = match mode {
+                    WalkMode::Grouped => {
+                        distinct = distinct_operands(classes);
+                        distinct.as_slice()
                     }
+                    #[cfg(test)]
+                    WalkMode::Explicit => classes.as_slice(),
+                };
+                let all: Vec<Term> = classes.iter().flat_map(|&c| expr_terms(c)).collect();
+                let give_open = |rhs| {
+                    open_conclusion(o, rhs, &mut open, &mut open_individual, &mut open_generates)
+                };
+                match mode {
+                    WalkMode::Grouped => open_equivalence(
+                        classes,
+                        |e| open_left(o, e),
+                        |e| read_on_right(o, e),
+                        give_open,
+                    ),
+                    #[cfg(test)]
+                    WalkMode::Explicit => tests::open_pairs(o, classes, give_open),
+                }
+                let (mut union, mut enumeration) = (false, false);
+                for &c in classes {
                     collect.walk(c, Place::LeftTop);
                     collect.walk(c, Place::Right(None));
-                    if matches!(o.class(c), ClassExpr::Or(_)) {
-                        found.extend(all.iter().map(|&t| Hazard::Union(t)));
-                    }
-                    if matches!(o.class(c), ClassExpr::OneOf(_)) {
-                        found.extend(all.iter().map(|&t| Hazard::Enumeration(t)));
-                    }
+                    let hazard: fn(Term) -> Hazard = match o.class(c) {
+                        ClassExpr::Or(_)
+                            if !std::mem::replace(&mut union, true) || !mode.grouped() =>
+                        {
+                            Hazard::Union
+                        }
+                        ClassExpr::OneOf(_)
+                            if !std::mem::replace(&mut enumeration, true) || !mode.grouped() =>
+                        {
+                            Hazard::Enumeration
+                        }
+                        _ => continue,
+                    };
+                    found.extend(all.iter().copied().map(hazard));
                 }
                 edges.push((all.clone(), all));
             }
@@ -660,12 +704,14 @@ pub(crate) fn hazards(
     // Connected properties (union-find over the links).
     let mut parent: HashMap<Term, Term> = HashMap::new();
     fn find(parent: &mut HashMap<Term, Term>, t: Term) -> Term {
-        let p = *parent.get(&t).unwrap_or(&t);
-        if p == t {
-            return t;
+        let mut root = t;
+        while let Some(&next) = parent.get(&root) {
+            root = next;
         }
-        let root = find(parent, p);
-        parent.insert(t, root);
+        let mut current = t;
+        while current != root {
+            current = parent.insert(current, root).expect("path to root");
+        }
         root
     }
     for &(a, b) in &links {
@@ -674,23 +720,27 @@ pub(crate) fn hazards(
             parent.insert(ra, rb);
         }
     }
-    let mut components: HashMap<Term, Vec<Term>> = HashMap::new();
-    let mut properties: HashSet<Term> = links.iter().flat_map(|&(a, b)| [a, b]).collect();
+    let mut components: HashMap<Term, Component> = HashMap::new();
+    let mut properties: Vec<Term> = links.iter().flat_map(|&(a, b)| [a, b]).collect();
     properties.extend(types.iter().map(|t| t.role.named()));
+    // Like the profile seeds, component members follow numeric term order.
+    // The lowest member with each kind of reason supplies that reason for the component.
+    nrese_exec::sort::sort_dedup_ids(&mut properties);
     for &p in &properties {
         let root = find(&mut parent, p);
-        components.entry(root).or_default().push(p);
+        let component = components.entry(root).or_default();
+        component.terms.push(p);
+        component.hazard = component.hazard.or_else(|| by_term.get(&p).copied());
+        component.equating = component.equating.or_else(|| equating.get(&p).copied());
     }
-    let component = |parent: &mut HashMap<Term, Term>, p: Term| -> Vec<Term> {
-        let root = find(parent, p);
-        components.get(&root).cloned().unwrap_or_else(|| vec![p])
-    };
 
     // Where the hazards meet anonymous individuals: their terms.
     let mut start: Vec<(Term, Hazard)> = Vec::new();
     let mut global: Option<Hazard> = None;
     for ty in types {
-        let props = component(&mut parent, ty.role.named());
+        let component = components
+            .get_mut(&find(&mut parent, ty.role.named()))
+            .expect("all type roles are indexed");
         let classes: Vec<Term> = ty
             .concepts
             .iter()
@@ -699,13 +749,16 @@ pub(crate) fn hazards(
                 _ => None,
             })
             .collect();
-        let terms = || props.iter().chain(&classes);
         if global.is_none() {
-            global = terms().find_map(|t| equating.get(t).copied());
+            global = component
+                .equating
+                .or_else(|| classes.iter().find_map(|t| equating.get(t).copied()));
         }
-        let hazard = terms().find_map(|t| by_term.get(t).copied());
+        let hazard = component
+            .hazard
+            .or_else(|| classes.iter().find_map(|t| by_term.get(t).copied()));
         if let Some(h) = hazard {
-            start.extend(props.iter().map(|&p| (p, h)));
+            component.seed(&mut start, h, mode);
             start.extend(classes.iter().map(|&c| (c, h)));
         }
     }
@@ -713,7 +766,11 @@ pub(crate) fn hazards(
     // anonymous individuals of their own.
     for &h in &found {
         if let Hazard::Asserted(p) | Hazard::Untyped(p) = h {
-            start.extend(component(&mut parent, p).into_iter().map(|q| (q, h)));
+            if let Some(component) = components.get_mut(&find(&mut parent, p)) {
+                component.seed(&mut start, h, mode);
+            } else {
+                start.push((p, h));
+            }
         }
     }
     start.extend(asserted);
@@ -729,10 +786,13 @@ pub(crate) fn hazards(
     // Read whole, the rewriting answers an axiom; in the closure's profile, its rules do.
     for &i in read.partial {
         let axiom = &o.axioms[i];
-        if crate::profile::covered(o, axiom, rl) {
-            continue;
-        }
-        let concluded = crate::profile::concluded_terms(o, axiom, rl);
+        let concluded = match mode {
+            WalkMode::Grouped => (!crate::profile::covered(o, axiom, rl))
+                .then(|| crate::profile::concluded_terms(o, axiom, rl)),
+            #[cfg(test)]
+            WalkMode::Explicit => crate::profile::pair_list_conclusions(o, axiom, rl),
+        };
+        let Some(concluded) = concluded else { continue };
         let equating =
             equating_properties.get_or_insert_with(|| crate::profile::equating_properties(o));
         let equality = crate::profile::concludes_equality(o, axiom, equating);
@@ -774,14 +834,7 @@ pub(crate) fn hazards(
     };
 
     // Upward along the axioms.
-    let mut next: HashMap<Term, Vec<Term>> = HashMap::new();
-    for (premise, conclusion) in &edges {
-        for &a in premise {
-            next.entry(a)
-                .or_default()
-                .extend(conclusion.iter().copied());
-        }
-    }
+    let mut next = upward_graph(edges, mode);
     let mut affected: HashMap<Term, Hazard> = HashMap::new();
     let mut queue: VecDeque<(Term, Hazard)> = VecDeque::new();
     for seeds in [start, open] {
@@ -797,12 +850,12 @@ pub(crate) fn hazards(
             if global.is_none() {
                 global = equating.get(&t).copied();
             }
-            for &u in next.get(&t).into_iter().flatten() {
+            next.visit(t, None, |u| {
                 if let std::collections::hash_map::Entry::Vacant(e) = affected.entry(u) {
                     e.insert(h);
                     queue.push_back((u, h));
                 }
-            }
+            });
         }
     }
     // An enumeration such an axiom concludes can make every individual one.
@@ -817,21 +870,11 @@ pub(crate) fn hazards(
     // axiom back to its premise, which holds wherever its conclusion is missed. A term
     // reached through another axiom follows every axiom, its seed's included.
     // Built only for seeds to walk from: without an uncovered conclusion, nothing.
-    let mut forward: HashMap<Term, Vec<(usize, Term)>> = HashMap::new();
-    let axioms = match outside.is_empty() {
-        true => &[][..],
-        false => &o.axioms[..],
+    let mut forward = if outside.is_empty() {
+        HazardGraph::default()
+    } else {
+        forward_graph(o, mode)
     };
-    for (i, axiom) in axioms.iter().enumerate() {
-        for (premise, conclusion) in directed_edges(o, axiom) {
-            for &a in &premise {
-                forward
-                    .entry(a)
-                    .or_default()
-                    .extend(conclusion.iter().map(|&c| (i, c)));
-            }
-        }
-    }
     // Per term: the axiom whose edges it skips (`Some`), or none (`None`: every edge).
     let mut reached: HashMap<Term, Option<usize>> = HashMap::new();
     let mut queue: VecDeque<(Term, Hazard, Option<usize>)> = VecDeque::new();
@@ -850,16 +893,13 @@ pub(crate) fn hazards(
         if global.is_none() {
             global = equating.get(&t).copied();
         }
-        for &(j, u) in forward.get(&t).into_iter().flatten() {
-            if Some(j) == skip {
-                continue;
-            }
+        forward.visit(t, skip, |u| {
             // Reached through another axiom: every edge from it, once.
             if reached.get(&u) != Some(&None) {
                 reached.insert(u, None);
                 queue.push_back((u, h, None));
             }
-        }
+        });
     }
     Hazards {
         constructs,
@@ -868,11 +908,185 @@ pub(crate) fn hazards(
     }
 }
 
-/// An axiom's links from its premise terms to its conclusion terms, one per direction:
-/// a subclass, domain or range axiom one way, each ordered pair of an equivalence on its
-/// own, property inclusions, inverses and equivalences as they link. Assertions have
-/// none.
-fn directed_edges(o: &Ontology, axiom: &Axiom) -> Vec<(Vec<Term>, Vec<Term>)> {
+#[derive(Default)]
+struct Component {
+    terms: Vec<Term>,
+    hazard: Option<Hazard>,
+    equating: Option<Hazard>,
+    seeded: bool,
+}
+
+impl Component {
+    fn seed(&mut self, start: &mut Vec<(Term, Hazard)>, hazard: Hazard, mode: WalkMode) {
+        if !std::mem::replace(&mut self.seeded, true) || !mode.grouped() {
+            start.extend(self.terms.iter().map(|&t| (t, hazard)));
+        }
+    }
+}
+
+type DirectedLink = (Vec<Term>, Vec<Term>);
+
+enum DirectedEdges {
+    Links(Vec<DirectedLink>),
+    DistinctPairs(Vec<DirectedLink>),
+}
+
+#[derive(Clone, Copy)]
+enum Target {
+    Group(usize),
+    #[cfg(test)]
+    Direct(usize, Term),
+}
+
+enum Conclusions {
+    Shared(Vec<Term>),
+    DistinctPairs(Vec<DirectedLink>),
+}
+
+#[derive(Default)]
+struct HazardGraph {
+    by_term: HashMap<Term, Vec<Target>>,
+    groups: Vec<(usize, Option<Conclusions>)>,
+}
+
+fn upward_graph(edges: Vec<DirectedLink>, mode: WalkMode) -> HazardGraph {
+    let mut graph = HazardGraph::default();
+    for (premise, conclusion) in edges {
+        graph.add_link(0, premise, conclusion, mode);
+    }
+    graph
+}
+
+fn forward_graph(o: &Ontology, mode: WalkMode) -> HazardGraph {
+    let mut graph = HazardGraph::default();
+    for (i, axiom) in o.axioms.iter().enumerate() {
+        let edges = match mode {
+            WalkMode::Grouped => directed_edges(o, axiom),
+            #[cfg(test)]
+            WalkMode::Explicit => tests::pair_list(o, axiom),
+        };
+        match edges {
+            DirectedEdges::Links(links) => {
+                for (premise, conclusion) in links {
+                    graph.add_link(i, premise, conclusion, mode);
+                }
+            }
+            DirectedEdges::DistinctPairs(operands) => graph.add_pairs(i, operands),
+        }
+    }
+    graph
+}
+
+impl HazardGraph {
+    fn add_link(
+        &mut self,
+        axiom: usize,
+        premise: Vec<Term>,
+        conclusion: Vec<Term>,
+        _mode: WalkMode,
+    ) {
+        if conclusion.is_empty() {
+            return;
+        }
+        #[cfg(test)]
+        if !_mode.grouped() {
+            for term in premise {
+                self.by_term
+                    .entry(term)
+                    .or_default()
+                    .extend(conclusion.iter().map(|&u| Target::Direct(axiom, u)));
+            }
+            return;
+        }
+        let group = self.groups.len();
+        for term in premise {
+            self.index(term, group);
+        }
+        self.groups
+            .push((axiom, Some(Conclusions::Shared(conclusion))));
+    }
+
+    fn add_pairs(&mut self, axiom: usize, operands: Vec<DirectedLink>) {
+        if operands.len() < 2 || operands.iter().all(|(_, conclusion)| conclusion.is_empty()) {
+            return;
+        }
+        let group = self.groups.len();
+        for (premise, _) in &operands {
+            for &term in premise {
+                self.index(term, group);
+            }
+        }
+        self.groups
+            .push((axiom, Some(Conclusions::DistinctPairs(operands))));
+    }
+
+    fn index(&mut self, term: Term, group: usize) {
+        let targets = self.by_term.entry(term).or_default();
+        if !matches!(targets.last(), Some(Target::Group(last)) if *last == group) {
+            targets.push(Target::Group(group));
+        }
+    }
+
+    fn visit(&mut self, term: Term, skip: Option<usize>, mut reach: impl FnMut(Term)) {
+        for &target in self.by_term.get(&term).into_iter().flatten() {
+            match target {
+                Target::Group(group) => {
+                    let (axiom, conclusions) = &mut self.groups[group];
+                    if Some(*axiom) == skip {
+                        continue;
+                    }
+                    // The first eligible visit reaches every conclusion. The walk can
+                    // then skip this group because reaching the same terms has no effect.
+                    match conclusions.take() {
+                        Some(Conclusions::Shared(terms)) => terms.into_iter().for_each(&mut reach),
+                        Some(Conclusions::DistinctPairs(operands)) => {
+                            reach_distinct_pairs(&operands, term, &mut reach);
+                        }
+                        None => {}
+                    }
+                }
+                #[cfg(test)]
+                Target::Direct(axiom, u) if Some(axiom) != skip => reach(u),
+                #[cfg(test)]
+                Target::Direct(..) => {}
+            }
+        }
+    }
+}
+
+/// Reach each conclusion in the order specified by ordered pairs of distinct operands.
+/// A pair reads the terms of both operands and concludes the terms of its second operand.
+fn reach_distinct_pairs(operands: &[DirectedLink], term: Term, mut reach: impl FnMut(Term)) {
+    let Some(((first, _), rest)) = operands.split_first() else {
+        return;
+    };
+    // Give priority to conclusions from pairs whose first operand is first in the axiom.
+    let in_first = first.contains(&term);
+    for (premise, conclusion) in rest {
+        if in_first || premise.contains(&term) {
+            conclusion.iter().copied().for_each(&mut reach);
+        }
+    }
+    // If the term is in the first operand, only its conclusions are new. Otherwise
+    // the first operand containing the term can reach all operands in order: its own
+    // conclusions were already reached above.
+    for (_, conclusion) in operands {
+        conclusion.iter().copied().for_each(&mut reach);
+    }
+}
+
+fn distinct_operands(operands: &[ExprId]) -> Vec<ExprId> {
+    let mut seen = HashSet::new();
+    operands
+        .iter()
+        .copied()
+        .filter(|&e| seen.insert(e))
+        .collect()
+}
+
+/// An axiom's links from terms it reads to terms it can add positive facts on.
+/// Class equivalence and disjointness keep one record per distinct operand.
+fn directed_edges(o: &Ontology, axiom: &Axiom) -> DirectedEdges {
     // Premises by every term they read, the conclusion's own included: `A ⊑ ∀R.B`
     // reads `R`, so an `R` edge missed misses a `B`. Conclusions by the terms they
     // can add positive facts on (`profile::positive_terms`: `∀R.D` adds none on
@@ -889,20 +1103,21 @@ fn directed_edges(o: &Ontology, axiom: &Axiom) -> Vec<(Vec<Term>, Vec<Term>)> {
         crate::profile::positive_terms(o, e, positive, &mut out);
         out
     };
-    let pairs = |v: &[ExprId], positive: bool| -> Vec<(Vec<Term>, Vec<Term>)> {
-        v.iter()
-            .flat_map(|&a| v.iter().filter(move |&&b| b != a).map(move |&b| (a, b)))
-            .map(|(a, b)| (t(&[a, b]), c(b, positive)))
-            .collect()
-    };
     let with = |mut premise: Vec<Term>, e: ExprId| {
         premise.extend(t(&[e]));
         premise
     };
-    match axiom {
+    DirectedEdges::Links(match axiom {
         Axiom::SubClassOf(l, r) => vec![(t(&[*l, *r]), c(*r, true))],
-        Axiom::EquivalentClasses(v) => pairs(v, true),
-        Axiom::DisjointClasses(v) => pairs(v, false),
+        Axiom::EquivalentClasses(v) | Axiom::DisjointClasses(v) => {
+            let positive = matches!(axiom, Axiom::EquivalentClasses(_));
+            return DirectedEdges::DistinctPairs(
+                distinct_operands(v)
+                    .into_iter()
+                    .map(|e| (t(&[e]), c(e, positive)))
+                    .collect(),
+            );
+        }
         Axiom::DisjointUnion(class, parts) => parts
             .iter()
             .flat_map(|&p| {
@@ -932,7 +1147,45 @@ fn directed_edges(o: &Ontology, axiom: &Axiom) -> Vec<(Vec<Term>, Vec<Term>)> {
         Axiom::SubDataPropertyOf(a, b) => vec![(vec![*a], vec![*b])],
         Axiom::EquivalentDataProperties(ps) => vec![(ps.clone(), ps.clone())],
         _ => Vec::new(),
+    })
+}
+
+/// Visit each right side in the order of its first eligible open inclusion. A left side
+/// read as top can only open an unread right side. Among left sides of either kind,
+/// the first two suffice because a right side excludes only itself.
+fn open_equivalence(
+    classes: &[ExprId],
+    mut left_kind: impl FnMut(ExprId) -> Option<bool>,
+    mut read_on_right: impl FnMut(ExprId) -> bool,
+    mut open: impl FnMut(ExprId),
+) {
+    let mut candidates = [(0, false); 4];
+    let mut count = [0; 2];
+    let mut len = 0;
+    for (i, &left) in classes.iter().enumerate() {
+        if let Some(top) = left_kind(left) {
+            let count = &mut count[usize::from(top)];
+            if *count < 2 {
+                candidates[len] = (i, top);
+                len += 1;
+                *count += 1;
+            }
+        }
     }
+    let mut by_left: [Vec<ExprId>; 4] = Default::default();
+    for (i, &right) in classes.iter().enumerate() {
+        let mut read = None;
+        if let Some(first) = candidates[..len].iter().position(|&(left, top)| {
+            left != i && (!top || !*read.get_or_insert_with(|| read_on_right(right)))
+        }) {
+            by_left[first].push(right);
+        }
+    }
+    by_left.into_iter().flatten().for_each(&mut open);
+}
+
+fn open_left(o: &Ontology, e: ExprId) -> Option<bool> {
+    needs_no_term(o, e).then(|| read_as_top(o, e))
 }
 
 /// For an axiom `l ⊑ r` whose left side any individual may be in with none of its terms,
@@ -947,9 +1200,19 @@ fn open_axiom(
     individual: &mut Option<Term>,
     generates: &mut bool,
 ) {
-    if !needs_no_term(o, l) || (read_as_top(o, l) && read_on_right(o, r)) {
+    if !open_left(o, l).is_some_and(|top| !top || !read_on_right(o, r)) {
         return;
     }
+    open_conclusion(o, r, terms_out, individual, generates);
+}
+
+fn open_conclusion(
+    o: &Ontology,
+    r: ExprId,
+    terms_out: &mut Vec<Term>,
+    individual: &mut Option<Term>,
+    generates: &mut bool,
+) {
     terms(o, r, terms_out);
     if individual.is_none() {
         *individual = enumerated(o, r);
@@ -1166,6 +1429,351 @@ fn nnf(
 mod tests {
     use super::*;
     use crate::model::ObjProp;
+
+    fn graph_records(graph: &HazardGraph) -> usize {
+        let memberships: usize = graph.by_term.values().map(Vec::len).sum();
+        memberships
+            + graph
+                .groups
+                .iter()
+                .map(|(_, group)| match group {
+                    Some(Conclusions::Shared(terms)) => terms.len(),
+                    Some(Conclusions::DistinctPairs(operands)) => operands
+                        .iter()
+                        .map(|(premise, conclusion)| premise.len() + conclusion.len())
+                        .sum(),
+                    None => 0,
+                })
+                .sum::<usize>()
+    }
+
+    #[test]
+    fn equivalence_edges_grow_linearly() {
+        let size: Term = 10_000;
+        let mut ontology = Ontology::default();
+        let axiom = Axiom::EquivalentClasses(
+            (0..size)
+                .map(|term| ExprId(ontology.classes.intern(ClassExpr::Class(term))))
+                .collect(),
+        );
+        let DirectedEdges::DistinctPairs(records) = directed_edges(&ontology, &axiom) else {
+            panic!("class equivalence must retain its ordered operands");
+        };
+        assert!(
+            records.len() <= size as usize,
+            "expected at most {size} equivalence edge records, got {}",
+            records.len()
+        );
+        let stored: usize = records.iter().map(|(p, c)| p.len() + c.len()).sum();
+        assert!(stored <= 2 * size as usize, "stored {stored} operand terms");
+    }
+
+    #[test]
+    fn upward_graph_stores_conclusions_once_per_link() {
+        let size: Term = 10_000;
+        let terms: Vec<_> = (0..size).collect();
+        let graph = upward_graph(vec![(terms.clone(), terms)], WalkMode::Grouped);
+        let records = graph_records(&graph);
+        assert!(
+            records <= 2 * size as usize,
+            "stored {records} upward records"
+        );
+    }
+
+    #[test]
+    fn open_equivalence_classifies_each_operand_at_most_once_per_side() {
+        let size = 10_000;
+        let operands: Vec<_> = (0..size).map(ExprId).collect();
+        let (mut left, mut right, mut open) = (0, 0, 0);
+        open_equivalence(
+            &operands,
+            |_| {
+                left += 1;
+                Some(true)
+            },
+            |_| {
+                right += 1;
+                false
+            },
+            |_| open += 1,
+        );
+        assert!(left <= size, "classified {left} left sides");
+        assert!(right <= size, "classified {right} right sides");
+        assert_eq!(open, size, "each right side has an eligible left side");
+    }
+
+    #[test]
+    fn disjointness_and_property_equivalence_store_one_group() {
+        let size: Term = 10_000;
+        let mut ontology = Ontology::default();
+        let negated = (0..size)
+            .map(|t| {
+                let class = ExprId(ontology.classes.intern(ClassExpr::Class(t)));
+                ExprId(ontology.classes.intern(ClassExpr::Not(class)))
+            })
+            .collect();
+        for (axiom, bound) in [
+            (Axiom::DisjointClasses(negated), 3 * size),
+            (
+                Axiom::EquivalentObjectProperties((0..size).map(ObjProp::Named).collect()),
+                2 * size,
+            ),
+            (
+                Axiom::EquivalentDataProperties((0..size).collect()),
+                2 * size,
+            ),
+        ] {
+            ontology.axioms = vec![axiom];
+            let graph = forward_graph(&ontology, WalkMode::Grouped);
+            let records = graph_records(&graph);
+            assert!(
+                records <= bound as usize,
+                "stored {records} forward records, bound {bound}"
+            );
+        }
+    }
+
+    #[test]
+    fn wide_profile_conclusions_keep_numeric_order() {
+        let mut ontology = Ontology::default();
+        let mut operands: Vec<_> = (1..=64)
+            .map(|i: Term| {
+                let term = i.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+                ExprId(ontology.classes.intern(ClassExpr::Class(term)))
+            })
+            .collect();
+        operands.push(ExprId(ontology.classes.intern(ClassExpr::Not(operands[0]))));
+        let axiom = Axiom::EquivalentClasses(operands);
+        for rl in [false, true] {
+            let expected = crate::profile::pair_list_conclusions(&ontology, &axiom, rl).unwrap();
+            assert_eq!(expected.len(), 64);
+            assert_eq!(
+                crate::profile::concluded_terms(&ontology, &axiom, rl),
+                expected
+            );
+        }
+    }
+
+    pub(super) fn open_pairs(o: &Ontology, operands: &[ExprId], mut open: impl FnMut(ExprId)) {
+        for &left in operands {
+            for &right in operands.iter().filter(|&&r| r != left) {
+                if needs_no_term(o, left) && (!read_as_top(o, left) || !read_on_right(o, right)) {
+                    open(right);
+                }
+            }
+        }
+    }
+
+    pub(super) fn pair_list(o: &Ontology, axiom: &Axiom) -> DirectedEdges {
+        let (operands, positive) = match axiom {
+            Axiom::EquivalentClasses(operands) => (operands, true),
+            Axiom::DisjointClasses(operands) => (operands, false),
+            _ => return directed_edges(o, axiom),
+        };
+        DirectedEdges::Links(
+            operands
+                .iter()
+                .flat_map(|&a| {
+                    operands
+                        .iter()
+                        .filter(move |&&b| b != a)
+                        .map(move |&b| (a, b))
+                })
+                .map(|(a, b)| {
+                    let (mut premise, mut conclusion) = (Vec::new(), Vec::new());
+                    terms(o, a, &mut premise);
+                    terms(o, b, &mut premise);
+                    crate::profile::positive_terms(o, b, positive, &mut conclusion);
+                    (premise, conclusion)
+                })
+                .collect(),
+        )
+    }
+
+    #[test]
+    fn component_hazards_choose_the_lowest_term() {
+        let (p, q, r, s) = (
+            ObjProp::Named(10),
+            ObjProp::Named(11),
+            ObjProp::Named(12),
+            ObjProp::Named(13),
+        );
+        let mut members = vec![q, r, s, p];
+        let mut ontology = Ontology::default();
+        let types = [Type {
+            role: p,
+            data: false,
+            concepts: Default::default(),
+            children: Vec::new(),
+        }];
+        let unread = Default::default();
+        let read = Read {
+            unread: &unread,
+            partial: &[],
+            rl: false,
+        };
+        let reason = Hazard::Functional(p.named());
+        let affected = HashMap::from([p, q, r, s].map(|role| (role.named(), reason)));
+        for _ in 0..members.len() {
+            members.rotate_left(1);
+            ontology.axioms = vec![
+                Axiom::ObjectCharacteristic(Characteristic::Functional, q),
+                Axiom::EquivalentObjectProperties(members.clone()),
+                Axiom::ObjectCharacteristic(Characteristic::Functional, p),
+            ];
+            for reverse in [false, true] {
+                if reverse {
+                    ontology.axioms.reverse();
+                }
+                for _ in 0..8 {
+                    let result = hazards(&ontology, &types, &read, &|_| unreachable!());
+                    assert_eq!(
+                        result.global,
+                        Some(reason),
+                        "property component global reason"
+                    );
+                    assert_eq!(
+                        result.affected, affected,
+                        "property component affected terms"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn equivalence_groups_preserve_hazards_from_ordered_pairs() {
+        use Axiom::*;
+        let mut ontology = Ontology::default();
+        let mut class = |expr| ExprId(ontology.classes.intern(expr));
+        let [a, b, c, d, e, f, g] =
+            std::array::from_fn(|term| class(ClassExpr::Class(term as Term)));
+        let (p, q, r, s) = (
+            ObjProp::Named(10),
+            ObjProp::Named(11),
+            ObjProp::Named(12),
+            ObjProp::Named(13),
+        );
+        let thing = class(ClassExpr::Thing);
+        let nothing = class(ClassExpr::Nothing);
+        let first = class(ClassExpr::Some(p, thing));
+        let shared = class(ClassExpr::Some(q, a));
+        let read_only = class(ClassExpr::All(r, a));
+        let not_c = class(ClassExpr::Not(c));
+        let individual = class(ClassExpr::OneOf(vec![23]));
+        let other_individual = class(ClassExpr::OneOf(vec![24]));
+        let seed = class(ClassExpr::Or(vec![a, nothing]));
+        let other_seed = class(ClassExpr::Or(vec![b, nothing]));
+        let (u, v) = (ObjProp::Named(31), ObjProp::Named(32));
+        let asserted_u = class(ClassExpr::Some(u, a));
+        let asserted_v = class(ClassExpr::Some(v, b));
+
+        // With only the first seed, the pair from the first operand to the
+        // shared operand reaches q before p, selecting q as the global reason.
+        ontology.axioms = vec![
+            EquivalentClasses(vec![first, shared, a]),
+            SubClassOf(d, seed),
+            ObjectCharacteristic(Characteristic::Functional, p),
+            ObjectCharacteristic(Characteristic::Functional, q),
+        ];
+        let unread = Default::default();
+        let read = Read {
+            unread: &unread,
+            partial: &[1],
+            rl: false,
+        };
+        let basic = |_| unreachable!("the test has no anonymous types");
+        assert_eq!(
+            hazards(&ontology, &[], &read, &basic).global,
+            Some(Hazard::Functional(q.named()))
+        );
+
+        // Mix overlapping equivalences with all the other forward edge forms.
+        // Vary operand and axiom order, and whether the equivalence is itself a seed.
+        let mut operands = vec![
+            first,
+            shared,
+            a,
+            read_only,
+            thing,
+            individual,
+            not_c,
+            other_individual,
+            seed,
+            other_seed,
+        ];
+        let types = [Type {
+            role: ObjProp::Named(30),
+            data: false,
+            concepts: Default::default(),
+            children: Vec::new(),
+        }];
+        for _ in 0..operands.len() {
+            operands.rotate_left(1);
+            ontology.axioms = vec![
+                SubClassOf(d, seed),
+                EquivalentClasses(operands.clone()),
+                EquivalentClasses(vec![a, b, not_c]),
+                EquivalentClasses(vec![f, f]),
+                EquivalentClasses(vec![e, e, a, g, e]),
+                DisjointClasses(vec![c, not_c, f]),
+                DisjointUnion(d, vec![e, f]),
+                SubClassOf(e, g),
+                ObjectPropertyDomain(q, b),
+                ObjectPropertyRange(r, c),
+                DataPropertyDomain(20, a),
+                SubObjectPropertyOf(vec![p, q], r),
+                EquivalentObjectProperties(vec![q, s]),
+                InverseObjectProperties(r, s),
+                SubDataPropertyOf(20, 21),
+                EquivalentDataProperties(vec![21, 22]),
+                ObjectCharacteristic(Characteristic::Functional, p),
+                ObjectCharacteristic(Characteristic::Functional, q),
+                // Both assertions seed one component. Its roles carry no competing
+                // equality reasons, so the comparison isolates seed deduplication.
+                EquivalentObjectProperties(vec![u, v]),
+                ClassAssertion(asserted_u, 40),
+                ClassAssertion(asserted_v, 41),
+                SubClassOf(d, other_seed),
+            ];
+            for reverse in [false, true] {
+                if reverse {
+                    ontology.axioms.reverse();
+                }
+                let last = ontology.axioms.len() - 1;
+                let equivalence = if reverse { last - 1 } else { 1 };
+                for rl in [false, true] {
+                    for partial in [&[0][..], &[equivalence][..], &[0, equivalence, last][..]] {
+                        let read = Read {
+                            unread: &unread,
+                            partial,
+                            rl,
+                        };
+                        let expected = hazards_with_rules(
+                            &ontology,
+                            &types,
+                            &read,
+                            &basic,
+                            WalkMode::Explicit,
+                        );
+                        let actual = hazards(&ontology, &types, &read, &basic);
+                        assert_eq!(
+                            actual.constructs, expected.constructs,
+                            "{operands:?} {reverse} {rl} {partial:?}"
+                        );
+                        assert_eq!(
+                            actual.affected, expected.affected,
+                            "{operands:?} {reverse} {rl} {partial:?}"
+                        );
+                        assert_eq!(
+                            actual.global, expected.global,
+                            "{operands:?} {reverse} {rl} {partial:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn nested_counting_records_filler_terms_once() {

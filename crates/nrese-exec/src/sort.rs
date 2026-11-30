@@ -48,6 +48,19 @@ pub fn sort_dedup_keys<const N: usize>(keys: &mut [[u64; N]]) -> usize {
     sort_inner(keys, true)
 }
 
+/// Sorts single ids in ascending order and removes repeats. The radix pass uses a
+/// separate buffer because a one-word key has no space for in-place packing.
+pub fn sort_dedup_ids(ids: &mut Vec<u64>) {
+    if ids.len() <= SMALL {
+        ids.sort_unstable();
+    } else {
+        let mut sorted = vec![[0]; ids.len()];
+        bucket_sort(ids.as_chunks_mut::<1>().0, &mut sorted, u64::BITS);
+        ids.copy_from_slice(sorted.as_flattened());
+    }
+    ids.dedup();
+}
+
 /// What a sort did, for tests and lab counters.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Method {
@@ -544,6 +557,29 @@ mod tests {
         let kept = sort_dedup_keys(&mut deduped);
         deduped.truncate(kept);
         assert_eq!(deduped, expected);
+    }
+
+    #[test]
+    fn single_ids_match_sorted_distinct_values() {
+        let mut rng = Rng(7);
+        let few = [0, 1, 1u64 << 63, u64::MAX];
+        for n in [0, 1, SMALL, SMALL + 1, RADIX_FROM, 70_001] {
+            let full_width: Vec<_> = keys(&mut rng, n, [64]).into_iter().map(|[v]| v).collect();
+            let few_keys = (0..n)
+                .map(|_| few[rng.next() as usize % few.len()])
+                .collect();
+            for (shape, mut actual) in [
+                ("full width", full_width),
+                ("few keys", few_keys),
+                ("all equal", vec![u64::MAX; n]),
+            ] {
+                let mut expected = actual.clone();
+                expected.sort_unstable();
+                expected.dedup();
+                sort_dedup_ids(&mut actual);
+                assert_eq!(actual, expected, "{shape}, n={n}");
+            }
+        }
     }
 
     #[test]
