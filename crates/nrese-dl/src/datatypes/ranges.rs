@@ -21,7 +21,9 @@
 use std::collections::HashMap;
 
 use nrese_exec::Stop;
-use nrese_owl::{DataRange, DataTerms, Interner, Normalised, Ontology, Poll, RangeId, Term};
+use nrese_owl::{
+    DataRange, DataTerms, Interner, Normalised, NormalisedData, Ontology, Poll, RangeId, Term,
+};
 use nrese_xsd::owl::{Datatype, Facet, LiteralError, Value, ValueSet, facet};
 
 /// A data range's values: exactly (`over == under`), or between two sets.
@@ -156,9 +158,14 @@ impl Ranges {
 
     /// The ranges of `normalised` with only the literals they name: for a reader of the
     /// ranges alone (the upper bound), not a copy of every literal the input asserts.
-    pub fn of_ranges(ontology: &Ontology, normalised: &Normalised) -> Self {
-        let mut ranges = Self::new(&Ontology::default(), normalised);
-        ranges.data.iris = ontology.data.iris.clone();
+    pub(crate) fn of_ranges<A>(data: &DataTerms, normalised: &NormalisedData<A>) -> Self {
+        let table = normalised
+            .ranges
+            .cloned_within(&mut Poll::unstopped())
+            .expect("never stops");
+        let definitions = normalised.definitions.iter().copied().collect();
+        let mut ranges = Self::from_parts(table, DataTerms::default(), definitions);
+        ranges.data.iris = data.iris.clone();
         for id in 0..normalised.ranges.len() as u32 {
             let named: Vec<Term> = match normalised.ranges.get(id) {
                 DataRange::OneOf(values) => values.clone(),
@@ -167,7 +174,7 @@ impl Ranges {
             };
             let literals = named
                 .into_iter()
-                .filter_map(|t| Some((t, ontology.data.literals.get(&t)?.clone())));
+                .filter_map(|t| Some((t, data.literals.get(&t)?.clone())));
             ranges.data.literals.extend(literals);
         }
         ranges

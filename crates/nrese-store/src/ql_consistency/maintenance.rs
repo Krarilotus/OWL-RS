@@ -6,7 +6,8 @@ use std::sync::Arc;
 
 use nrese_engine::{EncodedQuad, Snapshot, TermId, TermKind, Transaction};
 use nrese_exec::{Budget, Reservation};
-use nrese_owl::{Axiom, EntityKind, Ontology, Statement, Term};
+use nrese_owl::mapping::ReadView;
+use nrese_owl::{Axiom, EntityKind, Statement, Term};
 use nrese_rdf::{
     NamedOrBlankNode, Term as RdfTerm, Triple,
     vocab::{owl, rdf},
@@ -40,6 +41,7 @@ type Endpoints = [TermId; 2];
 #[derive(Debug, Default)]
 pub(super) struct Guard {
     properties: BTreeMap<Term, (String, bool)>,
+    read_only_roles: BTreeMap<Term, ReadOnlyRole>,
     classes: BTreeSet<Term>,
     non_classes: BTreeSet<Term>,
     non_individuals: BTreeSet<Term>,
@@ -50,13 +52,18 @@ pub(super) struct Guard {
     locked: BTreeSet<[Term; 3]>,
 }
 
+#[derive(Debug)]
+struct ReadOnlyRole {
+    // A characteristic can let the mapper read a role without making it editable.
+    name: String,
+    has_replayed_fact: bool,
+}
+
 impl Guard {
-    pub(super) fn new(
-        ontology: &Ontology,
-        statements: &[Statement],
+    pub(super) fn from_ontology(
+        ontology: &ReadView,
         unstable: BTreeSet<Term>,
         decode: &Decode<'_>,
-        lookup: impl Fn(nrese_rdf::NamedNodeRef<'static>) -> Option<TermId>,
     ) -> Self {
         let signature = nrese_owl::profile::signature(ontology);
         let mut guard = Self {
@@ -114,38 +121,88 @@ impl Guard {
         // an existing axiom use a punned name for the first time.
         guard.non_classes.extend(ontology.named_individuals());
         guard.non_classes.extend(declared_individuals);
-        let mut read = nrese_owl::profile::TermSet::default();
-        let mut triples = std::collections::HashSet::new();
         for source in ontology.sources.iter().flatten() {
-            for &triple in &source.triples {
-                triples.insert(triple);
-            }
             for [subject, ..] in source.triples.iter().skip(1) {
-                read.insert(*subject);
-            }
-        }
-        guard.footprints.extend(read);
-        let ontology_type =
-            nrese_rdf::NamedNodeRef::new_unchecked(nrese_owl::Vocabulary::iri("owl_ontology"));
-        let header = lookup(rdf::TYPE)
-            .zip(lookup(ontology_type))
-            .map(|(predicate, class)| [predicate.raw(), class.raw()]);
-        for statement in statements {
-            let [subject, predicate, object] = statement.triple;
-            if header == Some([predicate, object]) {
-                guard.headers.insert(subject);
-                continue;
-            }
-            if triples.contains(&statement.triple) {
-                continue;
-            }
-            if !ontology.annotation_uses.contains(&predicate)
-                && !ontology.shacl.contains(&predicate)
-            {
-                guard.footprints.extend([subject, predicate, object]);
+                guard.footprints.insert(*subject);
             }
         }
         guard
+    }
+
+    pub(super) fn note_unmapped_within(
+        &mut self,
+        ontology: &ReadView,
+        triple: [Term; 3],
+        charge: &mut Reservation<&Budget>,
+    ) -> StoreResult<()> {
+        let [_, predicate, _] = triple;
+        if !ontology.annotation_uses.contains(&predicate) && !ontology.shacl.contains(&predicate) {
+            for term in triple {
+                if !self.footprints.contains(&term) {
+                    charge.charge(super::kept::tree_entry::<Term>())?;
+                    self.footprints.insert(term);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn note_header(
+        &mut self,
+        term: Term,
+        charge: &mut Reservation<&Budget>,
+    ) -> StoreResult<()> {
+        if !self.headers.contains(&term) {
+            charge.charge(super::kept::tree_entry::<Term>())?;
+        }
+        self.headers.insert(term);
+        Ok(())
+    }
+
+    pub(super) fn add_unstable(&mut self, unstable: BTreeSet<Term>) {
+        self.footprints.extend(unstable);
+    }
+
+    pub(super) fn add_read_only_role(
+        &mut self,
+        term: Term,
+        decode: &Decode<'_>,
+        retained: &mut Reservation<&Budget>,
+    ) -> StoreResult<()> {
+        if !self.properties.contains_key(&term)
+            && let Some(name) = iri(decode, term)
+        {
+            retained.charge(super::kept::tree_entry::<(Term, ReadOnlyRole)>() + name.heap())?;
+            self.read_only_roles.insert(
+                term,
+                ReadOnlyRole {
+                    name,
+                    has_replayed_fact: false,
+                },
+            );
+        }
+        Ok(())
+    }
+
+    pub(super) fn note_replayed_role(&mut self, premise: &Premise) {
+        if let Some(first) = premise.support.first()
+            && let Some(role) = self.read_only_roles.get_mut(&first.triple[1])
+        {
+            role.has_replayed_fact = true;
+        }
+    }
+
+    pub(super) fn replays(&self, premise: &Premise, decode: &Decode<'_>) -> bool {
+        let ([clause], Some(first)) = (premise.clauses.as_slice(), premise.support.first()) else {
+            return false;
+        };
+        premise.sound
+            && premise.local
+            && map_fact(self, *first, decode, None).as_ref() == Some(clause)
+            && premise
+                .support
+                .iter()
+                .all(|quad| quad.triple == first.triple && replayable_graph(quad.graph, decode))
     }
 
     fn term_is_clear(&self, term: Term) -> bool {
@@ -171,7 +228,8 @@ impl Guard {
                 Clause::ObjectAssertion(..) => {
                     self.plain_individual(o)
                         && self.term_is_clear(p)
-                        && self.properties.get(&p).is_some_and(|(_, data)| !data)
+                        && self.replay_property(p).is_some_and(|(_, data)| !data)
+                        && (!self.read_only_roles.contains_key(&p) || !self.headers.contains(&s))
                 }
                 Clause::Different(..) => s != o && self.plain_individual(o),
                 Clause::DataAssertion(..) => {
@@ -189,9 +247,12 @@ impl Guard {
             .map(|(name, data)| (name.as_str(), *data))
     }
 
-    #[cfg(test)]
-    pub(super) fn declared_properties(&self) -> impl Iterator<Item = (String, bool)> + '_ {
-        self.properties.values().cloned()
+    fn replay_property(&self, id: Term) -> Option<(&str, bool)> {
+        self.property(id).or_else(|| {
+            self.read_only_roles
+                .get(&id)
+                .map(|role| (role.name.as_str(), false))
+        })
     }
 
     /// The mapper's SHACL classification depends on the whole asserted view.
@@ -230,6 +291,7 @@ impl Guard {
 impl Heap for Guard {
     fn heap(&self) -> usize {
         self.properties.heap()
+            + self.read_only_roles.heap()
             + self.classes.heap()
             + self.non_classes.heap()
             + self.non_individuals.heap()
@@ -238,6 +300,12 @@ impl Heap for Guard {
             + self.logical_properties.heap()
             + self.footprints.heap()
             + self.locked.heap()
+    }
+}
+
+impl Heap for ReadOnlyRole {
+    fn heap(&self) -> usize {
+        self.name.heap()
     }
 }
 
@@ -320,15 +388,33 @@ impl Fixed {
         })
     }
 
-    fn push(&mut self, premise: Premise) {
+    fn push(
+        &mut self,
+        premise: Premise,
+        capacity: &mut Option<Reservation<&Budget>>,
+    ) -> StoreResult<()> {
+        if let Some(capacity) = capacity {
+            capacity.charge(super::kept::tree_bytes::<&str>(2 * premise.clauses.len()))?;
+        }
         let names: BTreeSet<_> = premise.clauses.iter().flat_map(subjects).collect();
         if !names.is_empty() {
             let id = self.premises.len();
+            if let Some(capacity) = capacity {
+                capacity.charge(2 * size_of::<Premise>())?;
+                for name in &names {
+                    capacity.charge(
+                        super::kept::tree_bytes::<(String, Vec<usize>)>(1)
+                            + name.len()
+                            + 2 * size_of::<usize>(),
+                    )?;
+                }
+            }
             for name in names {
                 self.sources.entry(singleton(name)).or_default().push(id);
             }
             self.premises.push(premise);
         }
+        Ok(())
     }
 }
 
@@ -447,6 +533,7 @@ impl State {
         unresolved: &BTreeSet<TermId>,
         evidence: Arc<dyn Evidence>,
         kept_charge: &mut BuildCharge,
+        scratch: Option<&Budget>,
         stop: &dyn Fn() -> bool,
         hub_degree: usize,
     ) -> StoreResult<(Self, KeySupports, Option<ClashCertificate>)> {
@@ -464,7 +551,14 @@ impl State {
                 .filter(|p| eligible(p))
                 .flat_map(|p| &p.clauses)
                 .collect::<Vec<_>>();
-            Compiled::with_declarations(&clauses, guard.properties.values().cloned(), stop)
+            let properties = guard.properties.values().cloned().chain(
+                guard
+                    .read_only_roles
+                    .values()
+                    .filter(|role| role.has_replayed_fact)
+                    .map(|role| (role.name.clone(), false)),
+            );
+            Compiled::with_declarations(&clauses, properties, stop)
         };
         let imports_resolved = unresolved.is_empty();
         let eligible = |p: &Premise| p.supports_completion(imports_resolved);
@@ -477,22 +571,18 @@ impl State {
         let mut schema_statements = BTreeSet::new();
         let mut fixed_reads = BTreeSet::new();
         let mut fixed = Fixed::default();
+        let mut capacity = scratch.map(Reservation::new);
         let decode = |id| at.decode(id);
         for premise in &premises {
             check_stop(stop)?;
-            if let ([clause], Some(first)) = (premise.clauses.as_slice(), premise.support.first())
-                && premise.sound
-                && premise.local
-                && map_fact(&guard, *first, &decode, None).as_ref() == Some(clause)
-                && premise.support.iter().all(|quad| {
-                    quad.triple == first.triple && replayable_graph(quad.graph, &decode)
-                })
-            {
+            if guard.replays(premise, &decode) {
                 continue;
             }
-            guard
-                .locked
-                .extend(premise.support.iter().map(|quad| quad.triple));
+            extend_charged(
+                &mut guard.locked,
+                premise.support.iter().map(|quad| quad.triple),
+                &mut capacity,
+            )?;
         }
         for premise in premises {
             check_stop(stop)?;
@@ -504,12 +594,21 @@ impl State {
                 continue;
             }
             if eligible(&premise) && premise.clauses.iter().any(|clause| !clause.abox()) {
-                schema_statements.extend(premise.support.iter().copied());
-                fixed_reads.extend(premise.evidence.iter().cloned());
+                extend_charged(
+                    &mut schema_statements,
+                    premise.support.iter().copied(),
+                    &mut capacity,
+                )?;
+                extend_charged(
+                    &mut fixed_reads,
+                    premise.evidence.iter().cloned(),
+                    &mut capacity,
+                )?;
             }
-            fixed.push(premise);
+            fixed.push(premise, &mut capacity)?;
         }
         let data_checks = data_checks.expect("admission read the value schema");
+        drop(capacity);
         let kept = kept_charge.take(
             size_of::<Schema>()
                 + compiled.heap()
@@ -546,11 +645,11 @@ impl State {
             model: None,
             decline: None,
         };
-        let supports = state.stream(at, false, kept_charge, stop)?;
+        let supports = state.stream(at, false, kept_charge, scratch, stop)?;
         let proof_keys = if supports.is_empty() {
             KeySupports::new()
         } else if state.schema.proof_kernel.is_some() {
-            state.stream(at, true, kept_charge, stop)?
+            state.stream(at, true, kept_charge, scratch, stop)?
         } else {
             supports.clone()
         };
@@ -836,6 +935,14 @@ impl State {
                 continue;
             }
             let stmt = statement(quad);
+            if self
+                .schema
+                .guard
+                .read_only_roles
+                .contains_key(&stmt.triple[1])
+            {
+                return Ok(None);
+            }
             let Some(clause) = self.fact(stmt, &decode) else {
                 return Ok(None);
             };
@@ -1041,32 +1148,25 @@ impl State {
     pub(super) fn kept_budget(&self) -> &Arc<Budget> {
         &self.schema.kept_budget
     }
+}
 
-    #[cfg(test)]
-    pub(super) fn assert_hub_records(&self, fresh: &Self, at: &Snapshot) {
-        for (key, source) in self.sources.iter() {
-            let from_indexes;
-            let rebuilt = if let Some(record) = fresh.sources.get(key) {
-                record
-            } else {
-                from_indexes = fresh.read_source(at, key, &|| false).unwrap();
-                &from_indexes
-            };
-            assert!(
-                source.degree >= self.schema.hub_degree / 2,
-                "stale record at {key}"
-            );
-            assert_eq!(source.degree, rebuilt.degree, "degree at {key}");
-            assert!(
-                source.atoms.iter().eq(rebuilt.atoms.iter()),
-                "atom counts at {key}"
-            );
-            assert_eq!(source.closure, rebuilt.closure, "closure at {key}");
-        }
-        for (key, _) in fresh.sources.iter() {
-            assert!(self.sources.get(key).is_some(), "missing hub at {key}");
+fn extend_charged<T: Ord + Heap>(
+    set: &mut BTreeSet<T>,
+    entries: impl IntoIterator<Item = T>,
+    capacity: &mut Option<Reservation<&Budget>>,
+) -> StoreResult<()> {
+    let Some(capacity) = capacity else {
+        set.extend(entries);
+        return Ok(());
+    };
+    for item in entries {
+        if !set.contains(&item) {
+            let bytes = super::kept::tree_bytes::<T>;
+            capacity.charge(bytes(set.len() + 1) - bytes(set.len()) + item.heap())?;
+            set.insert(item);
         }
     }
+    Ok(())
 }
 
 fn retain_untouched(
@@ -1117,7 +1217,7 @@ fn map_fact(
         .filter(|name| !reserved_vocabulary(name))
     };
     let subject = endpoint(s)?;
-    let property = guard.property(p);
+    let property = guard.replay_property(p);
     let decoded_predicate;
     let predicate = if let Some((name, _)) = property {
         name

@@ -3,13 +3,22 @@
 mod admission;
 mod atom_counts;
 mod datatype;
+mod folded;
 mod kept;
 mod kernel;
 mod maintenance;
 mod singleton;
 mod sources;
+mod stop;
+#[cfg(test)]
+#[path = "stored_tests.rs"]
+mod stored;
+#[cfg(test)]
+use stored::decide_with_evidence;
 mod witness;
 
+#[cfg(test)]
+mod folded_tests;
 #[cfg(test)]
 mod retention_tests;
 
@@ -26,6 +35,7 @@ use crate::{StoreError, StoreResult};
 
 use kept::{BuildCharge, Heap};
 use kernel::{ClashKey, KeySupports};
+pub(crate) use stop::AssessmentStop;
 use witness::{Evidence, OwlValues, ValueRead};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -212,6 +222,7 @@ impl std::ops::Deref for QlAssessment {
     }
 }
 
+#[cfg_attr(test, derive(Debug, PartialEq, Eq))]
 pub(crate) enum Refutation {
     Clash(nrese_reasoner::RejectExplanation),
     NoClash,
@@ -219,6 +230,40 @@ pub(crate) enum Refutation {
 }
 
 impl QlAssessment {
+    /// The QL base and whether a separate user rule program contributes to the reading.
+    pub(crate) fn ruleset(ruleset: &str) -> Option<bool> {
+        let (base, custom) = ruleset
+            .split_once("+custom:")
+            .map_or((ruleset, false), |(base, _)| (base, true));
+        (base == "owl2-ql").then_some(custom)
+    }
+
+    /// A completed assessment can follow the same asserted reading into a new
+    /// publication. The writer supplies its current full view separately from
+    /// the view being checked, since a scoped view can share its asserted identity.
+    pub(crate) fn reuse_at(
+        self: &Arc<Self>,
+        assessed: nrese_engine::AssertedIdentity,
+        at: &Snapshot,
+        full: &Snapshot,
+        before: &str,
+        after: &str,
+    ) -> StoreResult<Option<Arc<Self>>> {
+        let identity = at.asserted_identity();
+        let Some(reading) = Self::ruleset(after) else {
+            return Ok(None);
+        };
+        if assessed != identity
+            || at.identity().content != full.identity().content
+            || Self::ruleset(before) != Some(reading)
+            || self.state.is_none()
+            || !self.is_for(identity)
+        {
+            return Ok(None);
+        }
+        self.for_publication(identity).map(Some)
+    }
+
     pub(crate) fn assessment_memory_stop() -> Self {
         Self::without_state(UndecidedBasis::AssessmentMemory, Cause::AssessmentMemory)
     }
@@ -520,7 +565,14 @@ pub(crate) fn decide(
     binding: Binding<'_>,
     stop: &dyn Fn() -> bool,
 ) -> StoreResult<QlAssessment> {
-    decide_with_evidence(snapshot, binding, stop, &OwlValues)
+    decide_kept(
+        snapshot,
+        binding,
+        stop,
+        None,
+        Arc::new(Budget::unlimited()),
+        crate::config::DEFAULT_QL_HUB_DEGREE,
+    )
 }
 
 #[cfg(test)]
@@ -575,119 +627,9 @@ pub(crate) fn decide_kept(
         Some(invalid) => invalid,
         None => query::ill_typed(snapshot, stop).ok_or(StoreError::MaterialisationCancelled)?,
     };
-    decide_with_witness(
-        snapshot,
-        binding,
-        stop,
-        Arc::new(OwlValues),
-        invalid,
-        charge,
-        hub_degree,
-    )
-}
-
-#[cfg(test)]
-fn decide_with_evidence(
-    snapshot: &Snapshot,
-    binding: Binding<'_>,
-    stop: &dyn Fn() -> bool,
-    evidence: &(impl Evidence + Clone + 'static),
-) -> StoreResult<QlAssessment> {
-    check_stop(stop)?;
-    let invalid = query::ill_typed(snapshot, stop).ok_or(StoreError::MaterialisationCancelled)?;
-    let charge = BuildCharge::start(snapshot, Arc::new(Budget::unlimited()))?
-        .expect("unlimited kept budget");
-    decide_with_witness(
-        snapshot,
-        binding,
-        stop,
-        Arc::new(evidence.clone()),
-        invalid,
-        charge,
-        crate::config::DEFAULT_QL_HUB_DEGREE,
-    )
-}
-
-fn decide_with_witness(
-    snapshot: &Snapshot,
-    binding: Binding<'_>,
-    stop: &dyn Fn() -> bool,
-    evidence: Arc<dyn Evidence>,
-    invalid: Option<TermId>,
-    mut charge: BuildCharge,
-    hub_degree: usize,
-) -> StoreResult<QlAssessment> {
-    #[cfg(test)]
-    tests::note_build();
-    check_stop(stop)?;
-    let (ontology, statements) =
-        source::read_ql_premise(snapshot, binding.budget, &Treatments::default(), stop)?;
-    let decode = |id| snapshot.decode(id);
-    let name = |term| match decode(TermId::from_raw(term)) {
-        Some(RdfTerm::NamedNode(iri)) => iri.into_string(),
-        Some(term) => term.to_string(),
-        None => unreachable!("the ontology is read in this snapshot's vocabulary"),
-    };
-    let (mut reading, selected) = admission::read(&ontology, &name, stop, evidence.as_ref())?;
-    if let Some(term) = invalid {
-        reading
-            .omissions
-            .value_gap(term.raw(), Cause::InvalidLiteral);
-    }
-    if !binding.unresolved.is_empty() {
-        reading.omissions.note(Cause::Unresolved);
-    }
-    if binding.custom_rules {
-        reading.omissions.note(Cause::CustomRules);
-    }
-    let guard = maintenance::Guard::new(
-        &ontology,
-        &statements,
-        std::mem::take(&mut reading.unstable),
-        &decode,
-        |name| snapshot.lookup(name.into()),
-    );
-    let result = maintenance::State::compile(
-        snapshot,
-        guard,
-        reading,
-        binding.unresolved,
-        Arc::clone(&evidence),
-        &mut charge,
-        stop,
-        hub_degree,
-    );
-    drop(charge);
-    QlAssessment::with_kept_fallback(result.and_then(|(state, keys, certificate)| {
-        state.assessment(
-            keys,
-            certificate,
-            invalid,
-            binding.unresolved.clone(),
-            stop,
-            |state, omissions| {
-                let check = singleton::check(
-                    &selected,
-                    snapshot,
-                    omissions,
-                    evidence,
-                    state.kept_budget(),
-                    stop,
-                )?;
-                match check {
-                    Ok(model) => {
-                        let bound = model.model(snapshot.asserted_identity(), omissions);
-                        state.model = Some(model);
-                        Ok(bound)
-                    }
-                    Err(decline) => {
-                        state.decline = Some(decline);
-                        Ok(Err(decline))
-                    }
-                }
-            },
-        )
-    }))
+    QlAssessment::with_kept_fallback(folded::decide_with_witness(
+        snapshot, binding, stop, invalid, charge, hub_degree,
+    ))
 }
 
 #[cfg(test)]

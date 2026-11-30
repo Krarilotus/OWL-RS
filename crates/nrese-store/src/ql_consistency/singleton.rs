@@ -9,7 +9,7 @@ use nrese_exec::{Budget, Reservation};
 use nrese_owl::{
     Axiom, Characteristic, ClassExpr, DataRange, DataTerms, ExprId, Ontology, RangeId, Term,
 };
-use nrese_xsd::owl::{Datatype, Value};
+use nrese_xsd::owl::{Datatype, Value, ValueSet};
 
 use super::admission::SelectedDelta;
 use super::kept::{Heap, reserve};
@@ -24,6 +24,12 @@ const SELECTION: &str = "asserted union with default OWL 2 mapping";
 #[cfg(test)]
 #[path = "singleton_replay_tests.rs"]
 pub(super) mod replay;
+
+#[cfg(test)]
+#[path = "singleton_input_tests.rs"]
+mod tests;
+#[cfg(test)]
+pub(super) use tests::check;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct BoundModel {
@@ -494,15 +500,6 @@ pub(super) struct Checked {
 }
 
 impl Checked {
-    #[cfg(test)]
-    pub(super) fn bounded_values(&self, property: Term) -> BTreeSet<Value> {
-        self.rows
-            .get(&property)
-            .into_iter()
-            .flat_map(|row| row.supports.keys().cloned())
-            .collect()
-    }
-
     pub(super) fn model(
         &self,
         publication: AssertedIdentity,
@@ -620,7 +617,7 @@ pub(super) fn eligible(omissions: &Omissions) -> bool {
         && omissions.values.is_empty()
 }
 
-struct Draft {
+pub(super) struct Draft {
     recipe: Recipe,
     allowed: BTreeMap<Term, Vec<RangeId>>,
     ranges: Option<RangeInputs>,
@@ -643,24 +640,12 @@ pub(crate) enum Decline {
     Values,
 }
 
-pub(super) fn check(
-    selected: &super::admission::Selected<'_>,
-    snapshot: &Snapshot,
-    omissions: &Omissions,
+pub(super) fn retain(
+    draft: Draft,
     evidence: Arc<dyn Evidence>,
     budget: &Arc<Budget>,
     stop: &dyn Fn() -> bool,
-) -> StoreResult<Result<Checked, Decline>> {
-    if !eligible(omissions) {
-        return Ok(Err(Decline::Ineligible));
-    }
-    let draft = match prepare(selected, snapshot, evidence.as_ref(), stop) {
-        Ok(draft) => draft,
-        Err(decline) => {
-            check_stop(stop)?;
-            return Ok(Err(decline));
-        }
-    };
+) -> StoreResult<Checked> {
     let Draft {
         recipe,
         allowed,
@@ -716,231 +701,316 @@ pub(super) fn check(
         row.charge(budget)?;
         kept_rows.insert(property, Arc::new(row));
     }
-    Ok(Ok(Checked {
+    Ok(Checked {
         plan,
         rows: kept_rows,
         failures,
         exceeded_bounds,
         missing_identity,
         difference_supports,
-    }))
+    })
 }
 
-fn prepare(
-    selected: &super::admission::Selected<'_>,
-    snapshot: &Snapshot,
-    evidence: &dyn Evidence,
-    stop: &dyn Fn() -> bool,
-) -> Result<Draft, Decline> {
-    let ontology = selected.ontology;
-    let mut schema = Schema::default();
-    let mut fact_dependent = false;
-    let mut difference_supports = 0;
-    for (at, axiom) in ontology.axioms.iter().enumerate() {
-        if stop() {
-            return Err(Decline::Assertion);
+/// The one-element interpretation's property projection and ranges, ready to
+/// consume data assertions without retaining a separate list of the assertions.
+pub(super) struct Reduction {
+    draft: Draft,
+    ranges: Ranges,
+    intersections: BTreeMap<Term, ValueSet>,
+    witness_inputs: BTreeSet<(Term, RangeId, usize)>,
+    unproved: BTreeMap<Term, BTreeMap<Term, Term>>,
+    plan_decline: Decline,
+}
+
+impl Reduction {
+    pub(super) fn assertion_bytes(&self, property: Term, term: Term, value: &Value) -> usize {
+        use super::kept::{tree_bytes, tree_entry};
+        self.draft
+            .projected_bounds
+            .get(&property)
+            .into_iter()
+            .flatten()
+            .map(|target| {
+                let row = self.draft.rows.get(target);
+                let lexical = row.and_then(|row| row.supports.get(value));
+                let mut bytes = if row.is_none() {
+                    tree_bytes::<(Term, Row)>(1)
+                } else {
+                    0
+                };
+                if lexical.is_none() {
+                    bytes += tree_bytes::<(Value, BTreeMap<Term, usize>)>(1) + value.heap();
+                }
+                if lexical.is_none_or(|terms| !terms.contains_key(&term)) {
+                    bytes += tree_bytes::<(Term, usize)>(1) + tree_entry::<(Term, Term)>();
+                }
+                bytes
+            })
+            .sum()
+    }
+
+    pub(super) fn new(
+        ontology: &Ontology,
+        snapshot: &Snapshot,
+        evidence: &dyn Evidence,
+        stop: &dyn Fn() -> bool,
+    ) -> Result<Self, Decline> {
+        let mut schema = Schema::default();
+        let mut fact_dependent = false;
+        let mut difference_supports = 0;
+        for (at, axiom) in ontology.axioms.iter().enumerate() {
+            if stop() {
+                return Err(Decline::Assertion);
+            }
+            if matches!(axiom, Axiom::DifferentIndividuals(..)) {
+                // The fixed interpretation fails while any difference is asserted.
+                // Keep the plan so deleting the last support can restore the model.
+                difference_supports += ontology.sources[at].len().max(1);
+                continue;
+            }
+            let assertion = matches!(
+                axiom,
+                Axiom::ClassAssertion(..)
+                    | Axiom::ObjectPropertyAssertion(..)
+                    | Axiom::DataPropertyAssertion(..)
+                    | Axiom::NegativeObjectPropertyAssertion(..)
+                    | Axiom::NegativeDataPropertyAssertion(..)
+                    | Axiom::SameIndividual(..)
+            );
+            schema.axiom(ontology, at, stop).ok_or(if assertion {
+                Decline::Assertion
+            } else {
+                Decline::Schema
+            })?;
+            fact_dependent |= matches!(axiom, Axiom::ClassAssertion(class, _)
+                if !matches!(ontology.class(*class), ClassExpr::Class(_) | ClassExpr::Thing));
         }
-        if matches!(axiom, Axiom::DifferentIndividuals(..)) {
-            // The fixed interpretation fails while any difference is asserted.
-            // Keep the plan so deleting the last support can restore the model.
-            difference_supports += ontology.sources[at].len().max(1);
-            continue;
-        }
-        let assertion = matches!(
-            axiom,
-            Axiom::ClassAssertion(..)
-                | Axiom::ObjectPropertyAssertion(..)
-                | Axiom::DataPropertyAssertion(..)
-                | Axiom::NegativeObjectPropertyAssertion(..)
-                | Axiom::NegativeDataPropertyAssertion(..)
-                | Axiom::SameIndividual(..)
-        );
-        schema.axiom(ontology, at, stop).ok_or(if assertion {
+        let plan_decline = if fact_dependent {
             Decline::Assertion
         } else {
             Decline::Schema
-        })?;
-        fact_dependent |= matches!(axiom, Axiom::ClassAssertion(class, _)
-            if !matches!(ontology.class(*class), ClassExpr::Class(_) | ClassExpr::Thing));
-    }
-    let plan_decline = if fact_dependent {
-        Decline::Assertion
-    } else {
-        Decline::Schema
-    };
-    let (ranges, range_inputs) = schema_ranges(ontology, &schema).ok_or(plan_decline)?;
-    let properties = schema
-        .below
-        .keys()
-        .chain(schema.restrictions.keys())
-        .chain(schema.bounded.keys())
-        .copied()
-        .chain(schema.below.values().flatten().copied())
-        .chain(schema.seeds.iter().map(|&(p, _, _)| p))
-        .chain(schema.witnesses.iter().map(|&(p, _, _)| p))
-        .collect::<BTreeSet<_>>();
-    let projected = properties
-        .iter()
-        .map(|&p| (p, schema.project(p)))
-        .collect::<BTreeMap<_, _>>();
-    let mut intersections = BTreeMap::new();
-    let mut allowed = BTreeMap::new();
-    for (&p, supers) in &projected {
-        let restrictions = supers
-            .iter()
-            .filter_map(|q| schema.restrictions.get(q))
-            .flatten()
+        };
+        let (ranges, range_inputs) = schema_ranges(ontology, &schema).ok_or(plan_decline)?;
+        let properties = schema
+            .below
+            .keys()
+            .chain(schema.restrictions.keys())
+            .chain(schema.bounded.keys())
             .copied()
-            .collect::<BTreeSet<_>>()
-            .into_iter()
-            .collect::<Vec<_>>();
-        if let Some((&first, rest)) = restrictions.split_first() {
-            let mut set = ranges.eval(first).under.clone();
-            for &range in rest {
-                let range = &ranges.eval(range).under;
-                if !set.combines(range) {
-                    return Err(plan_decline);
-                }
-                set = set.intersection(range);
-            }
-            intersections.insert(p, set);
-            allowed.insert(p, restrictions);
-        }
-    }
-    let name = |term| match snapshot.decode(TermId::from_raw(term))? {
-        nrese_rdf::Term::NamedNode(node) => Some(node.into_string()),
-        _ => None,
-    };
-    let mut recipe = Recipe {
-        interpretation: INTERPRETATION_VERSION,
-        datatype_map: DATATYPE_MAP_VERSION,
-        selection: SELECTION,
-        projection: BTreeSet::new(),
-        projection_supports: BTreeMap::new(),
-        imports: imports(snapshot).ok_or(Decline::Schema)?,
-        values: BTreeSet::new(),
-    };
-    for (&p, supers) in &projected {
-        for &q in supers {
-            recipe
-                .projection
-                .insert((name(p).ok_or(plan_decline)?, name(q).ok_or(plan_decline)?));
-        }
-    }
-    for (&(p, q), axioms) in &schema.edges {
-        let mut supports = BTreeSet::new();
-        for &at in axioms {
-            supports.extend(read_support(snapshot, ontology, at).ok_or(Decline::Schema)?);
-        }
-        recipe.projection_supports.insert(
-            (name(p).ok_or(plan_decline)?, name(q).ok_or(plan_decline)?),
-            supports,
-        );
-    }
-    let projected_bounds = projected
-        .iter()
-        .filter_map(|(&p, supers)| {
-            let bounded = supers
+            .chain(schema.below.values().flatten().copied())
+            .chain(schema.seeds.iter().map(|&(p, _, _)| p))
+            .chain(schema.witnesses.iter().map(|&(p, _, _)| p))
+            .collect::<BTreeSet<_>>();
+        let projected = properties
+            .iter()
+            .map(|&p| (p, schema.project(p)))
+            .collect::<BTreeMap<_, _>>();
+        let mut intersections = BTreeMap::new();
+        let mut allowed = BTreeMap::new();
+        for (&p, supers) in &projected {
+            let restrictions = supers
                 .iter()
-                .filter(|q| schema.bounded.contains_key(q))
+                .filter_map(|q| schema.restrictions.get(q))
+                .flatten()
                 .copied()
-                .collect::<BTreeSet<_>>();
-            (!bounded.is_empty()).then_some((p, bounded))
-        })
-        .collect::<BTreeMap<_, _>>();
-    let targets = |p| projected_bounds.get(&p).into_iter().flatten().copied();
-    let mut rows = BTreeMap::<Term, Row>::new();
-    let mut failures = 0;
-    let mut unproved = BTreeMap::<Term, BTreeMap<Term, Term>>::new();
-    let mut put = |property, term, v: &Value, copies| {
-        for q in targets(property) {
-            let other = rows.entry(q).or_default().add(term, v, copies);
-            if !agrees(evidence, other, term, v) {
-                unproved.entry(q).or_default().insert(term, other);
+                .collect::<BTreeSet<_>>()
+                .into_iter()
+                .collect::<Vec<_>>();
+            if let Some((&first, rest)) = restrictions.split_first() {
+                let mut set = ranges.eval(first).under.clone();
+                for &range in rest {
+                    let range = &ranges.eval(range).under;
+                    if !set.combines(range) {
+                        return Err(plan_decline);
+                    }
+                    set = set.intersection(range);
+                }
+                intersections.insert(p, set);
+                allowed.insert(p, restrictions);
             }
         }
-    };
-    let accepts = |property, v: &Value| {
-        intersections
+        let name = |term| match snapshot.decode(TermId::from_raw(term))? {
+            nrese_rdf::Term::NamedNode(node) => Some(node.into_string()),
+            _ => None,
+        };
+        let mut recipe = Recipe {
+            interpretation: INTERPRETATION_VERSION,
+            datatype_map: DATATYPE_MAP_VERSION,
+            selection: SELECTION,
+            projection: BTreeSet::new(),
+            projection_supports: BTreeMap::new(),
+            imports: imports(snapshot).ok_or(Decline::Schema)?,
+            values: BTreeSet::new(),
+        };
+        for (&p, supers) in &projected {
+            for &q in supers {
+                recipe
+                    .projection
+                    .insert((name(p).ok_or(plan_decline)?, name(q).ok_or(plan_decline)?));
+            }
+        }
+        for (&(p, q), axioms) in &schema.edges {
+            let mut supports = BTreeSet::new();
+            for &at in axioms {
+                supports.extend(read_support(snapshot, ontology, at).ok_or(Decline::Schema)?);
+            }
+            recipe.projection_supports.insert(
+                (name(p).ok_or(plan_decline)?, name(q).ok_or(plan_decline)?),
+                supports,
+            );
+        }
+        let projected_bounds = projected
+            .iter()
+            .filter_map(|(&p, supers)| {
+                let bounded = supers
+                    .iter()
+                    .filter(|q| schema.bounded.contains_key(q))
+                    .copied()
+                    .collect::<BTreeSet<_>>();
+                (!bounded.is_empty()).then_some((p, bounded))
+            })
+            .collect::<BTreeMap<_, _>>();
+        let mut reduction = Self {
+            draft: Draft {
+                recipe,
+                ranges: (!allowed.is_empty()).then_some(range_inputs),
+                allowed,
+                bounds: schema.bounded,
+                projected_bounds,
+                witnesses: BTreeMap::new(),
+                rows: BTreeMap::new(),
+                failures: 0,
+                missing_identity: BTreeSet::new(),
+                difference_supports,
+            },
+            ranges,
+            intersections,
+            witness_inputs: schema.witnesses,
+            unproved: BTreeMap::new(),
+            plan_decline,
+        };
+        for (property, term, at) in schema.seeds {
+            let v = ontology
+                .data
+                .literals
+                .get(&term)
+                .and_then(value)
+                .ok_or(plan_decline)?;
+            if !reduction.accepts(property, &v) {
+                return Err(plan_decline);
+            }
+            reduction.put(property, term, &v, 1, evidence);
+            reduction.draft.recipe.values.insert(SchemaValue {
+                property: name(property).ok_or(plan_decline)?,
+                value: v,
+                witness: false,
+                support: read_support(snapshot, ontology, at).ok_or(plan_decline)?,
+            });
+        }
+        Ok(reduction)
+    }
+
+    fn put(
+        &mut self,
+        property: Term,
+        term: Term,
+        value: &Value,
+        copies: usize,
+        evidence: &dyn Evidence,
+    ) {
+        for &target in self
+            .draft
+            .projected_bounds
             .get(&property)
-            .is_none_or(|set| set.contains(v))
-    };
-    for &(property, term, at) in &schema.seeds {
-        let v = ontology
-            .data
-            .literals
-            .get(&term)
-            .and_then(value)
-            .ok_or(plan_decline)?;
-        if !accepts(property, &v) {
-            return Err(plan_decline);
+            .into_iter()
+            .flatten()
+        {
+            let other = self
+                .draft
+                .rows
+                .entry(target)
+                .or_default()
+                .add(term, value, copies);
+            if !agrees(evidence, other, term, value) {
+                self.unproved.entry(target).or_default().insert(term, other);
+            }
         }
-        put(property, term, &v, 1);
-        recipe.values.insert(SchemaValue {
-            property: name(property).ok_or(plan_decline)?,
-            value: v,
-            witness: false,
-            support: read_support(snapshot, ontology, at).ok_or(plan_decline)?,
-        });
     }
-    for fact in &selected.data {
-        if stop() {
+
+    fn accepts(&self, property: Term, value: &Value) -> bool {
+        self.intersections
+            .get(&property)
+            .is_none_or(|set| set.contains(value))
+    }
+
+    pub(super) fn assertion(
+        &mut self,
+        property: Term,
+        term: Term,
+        value: Option<&Value>,
+        copies: usize,
+        evidence: &dyn Evidence,
+    ) -> Result<(), Decline> {
+        let value = value.ok_or(Decline::UnreadableData)?;
+        if copies == 0 {
             return Err(Decline::Assertion);
         }
-        let Axiom::DataPropertyAssertion(property, _, term) = ontology.axioms[fact.axiom] else {
-            unreachable!("admission selects the data assertions");
+        if !self.accepts(property, value) {
+            self.draft.failures += copies;
+        }
+        self.put(property, term, value, copies, evidence);
+        Ok(())
+    }
+
+    pub(super) fn finish(
+        mut self,
+        ontology: &Ontology,
+        snapshot: &Snapshot,
+    ) -> Result<Draft, Decline> {
+        let name = |term| match snapshot.decode(TermId::from_raw(term))? {
+            nrese_rdf::Term::NamedNode(node) => Some(node.into_string()),
+            _ => None,
         };
-        let v = fact.value.as_ref().ok_or(Decline::UnreadableData)?;
-        let supports = ontology.sources[fact.axiom].len();
-        if supports == 0 {
-            return Err(Decline::Assertion);
+        let decline = self.plan_decline;
+        for (property, filler, at) in self.witness_inputs {
+            let range = &self.ranges.eval(filler).under;
+            let set = match self.intersections.get(&property) {
+                Some(allowed) if allowed.combines(range) => allowed.intersection(range),
+                Some(_) => return Err(decline),
+                None => range.clone(),
+            };
+            let v = set.sample(1).into_iter().next().ok_or(decline)?;
+            if !set.contains(&v) {
+                return Err(decline);
+            }
+            for &target in self
+                .draft
+                .projected_bounds
+                .get(&property)
+                .into_iter()
+                .flatten()
+            {
+                *self.draft.witnesses.entry(target).or_default() += 1;
+            }
+            self.draft.recipe.values.insert(SchemaValue {
+                property: name(property).ok_or(decline)?,
+                value: v,
+                witness: true,
+                support: read_support(snapshot, ontology, at).ok_or(decline)?,
+            });
         }
-        if !accepts(property, v) {
-            failures += supports;
+        for (target, unproved) in self.unproved {
+            let required = self.draft.rows[&target].supports.len()
+                + self.draft.witnesses.get(&target).copied().unwrap_or(0);
+            let limit = self.draft.bounds[&target];
+            if required <= limit && required + unproved.len() > limit {
+                self.draft
+                    .missing_identity
+                    .extend(unproved.into_iter().flat_map(|(a, b)| [a, b]));
+            }
         }
-        put(property, term, v, supports);
+        Ok(self.draft)
     }
-    let mut witnesses = BTreeMap::<Term, usize>::new();
-    for &(property, filler, at) in &schema.witnesses {
-        let range = &ranges.eval(filler).under;
-        let set = match intersections.get(&property) {
-            Some(allowed) if allowed.combines(range) => allowed.intersection(range),
-            Some(_) => return Err(plan_decline),
-            None => range.clone(),
-        };
-        let v = set.sample(1).into_iter().next().ok_or(plan_decline)?;
-        if !set.contains(&v) {
-            return Err(plan_decline);
-        }
-        for q in targets(property) {
-            *witnesses.entry(q).or_default() += 1;
-        }
-        recipe.values.insert(SchemaValue {
-            property: name(property).ok_or(plan_decline)?,
-            value: v,
-            witness: true,
-            support: read_support(snapshot, ontology, at).ok_or(plan_decline)?,
-        });
-    }
-    let mut missing_identity = BTreeSet::new();
-    for (q, unproved) in unproved {
-        let required = rows[&q].supports.len() + witnesses.get(&q).copied().unwrap_or(0);
-        if required <= schema.bounded[&q] && required + unproved.len() > schema.bounded[&q] {
-            missing_identity.extend(unproved.into_iter().flat_map(|(a, b)| [a, b]));
-        }
-    }
-    Ok(Draft {
-        recipe,
-        ranges: (!allowed.is_empty()).then_some(range_inputs),
-        allowed,
-        bounds: schema.bounded,
-        projected_bounds,
-        witnesses,
-        rows,
-        failures,
-        missing_identity,
-        difference_supports,
-    })
 }
 
 fn imports(snapshot: &Snapshot) -> Option<BTreeSet<String>> {

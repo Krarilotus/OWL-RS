@@ -51,6 +51,13 @@ const CHANGES: &[&str] = &[
     ":S sh:path :q .",
     ":o :note sh:path .",
     ":x :q sh:path .",
+    ":x a _:bound . _:bound owl:onProperty :d ; owl:maxCardinality 3 .",
+    ":e rdfs:subPropertyOf :d .",
+    ":y :e 2 . :z :d 3 .",
+    ":w :d 4 .",
+    ":values { :x :d 1 . }",
+    ":D a rdfs:Datatype .",
+    ":x a :D .",
 ];
 
 fn quads(body: &str) -> Vec<Quad> {
@@ -152,7 +159,11 @@ pub(super) fn sequence(seed: u64, deletion_only: bool) -> Vec<Batch> {
             .into_iter()
             .map(|q| (true, q)),
     );
-    let imported = quads(":imported a owl:Ontology . :A rdfs:subClassOf :C .");
+    let imported = if rng.pick(2) == 0 {
+        quads(":imported a owl:Ontology . :A rdfs:subClassOf :C .")
+    } else {
+        quads(":header a owl:Ontology ; owl:versionIRI :imported . :A rdfs:subClassOf :C .")
+    };
     start.missing_import = true;
     for (active, quads) in &mut slots {
         *active = rng.pick(4) == 0;

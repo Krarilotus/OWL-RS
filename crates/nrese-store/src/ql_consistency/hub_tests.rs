@@ -1,7 +1,7 @@
 use super::*;
 use crate::ql_consistency::atom_counts::{NEW_ENTRIES, NEW_NODES};
 use crate::ql_consistency::kernel::DATA_KEY_ATOMS;
-use crate::ql_consistency::{Binding, Verdict, decide_with_config, tests::raw_quads};
+use crate::ql_consistency::{Binding, Verdict, decide_with_config, stored, tests::raw_quads};
 use crate::{StoreConfig, StoreError};
 use nrese_rdf::NamedNode;
 use nrese_xsd::owl::{Datatype, Value};
@@ -49,7 +49,7 @@ fn hub_record_matches_fresh_after_crossing() {
         .maintain(&tx, tx.asserted_identity_after(), &|| false)
         .unwrap()
         .unwrap();
-    let fresh = decide_with_config(&tx.pending_snapshot(), binding(), &config, None).unwrap();
+    let fresh = stored::reference(&tx.pending_snapshot(), binding(), &config, None).unwrap();
     up.assert_fresh(&fresh);
     let record = up.state.as_ref().unwrap().sources.get(&key).unwrap();
     let rebuilt = fresh.state.as_ref().unwrap().sources.get(&key).unwrap();
@@ -65,7 +65,7 @@ fn hub_record_matches_fresh_after_crossing() {
         .unwrap()
         .unwrap();
     let at = tx.pending_snapshot();
-    let fresh = decide_with_config(&at, binding(), &config, None).unwrap();
+    let fresh = stored::reference(&at, binding(), &config, None).unwrap();
     inside.assert_fresh(&fresh);
     inside
         .state
@@ -83,7 +83,7 @@ fn hub_record_matches_fresh_after_crossing() {
         .maintain(&tx, tx.asserted_identity_after(), &|| false)
         .unwrap()
         .unwrap();
-    let fresh = decide_with_config(&tx.pending_snapshot(), binding(), &config, None).unwrap();
+    let fresh = stored::reference(&tx.pending_snapshot(), binding(), &config, None).unwrap();
     down.assert_fresh(&fresh);
     assert_eq!(down.verdict(), Verdict::Consistent);
     assert!(down.state.as_ref().unwrap().sources.get(&key).is_none());
@@ -131,7 +131,7 @@ fn a_hub_with_only_fixed_facts_matches_fresh_through_edits() {
             .unwrap()
             .unwrap();
         let at = tx.pending_snapshot();
-        let fresh = decide_with_config(&at, binding(), &config, None).unwrap();
+        let fresh = stored::reference(&at, binding(), &config, None).unwrap();
         next.assert_fresh(&fresh);
         let state = next.state.as_ref().unwrap();
         state.assert_hub_records(fresh.state.as_ref().unwrap(), &at);
@@ -171,7 +171,7 @@ fn deleting_a_fact_without_denials_skips_reading_an_ordinary_source() {
         .maintain(&tx, tx.asserted_identity_after(), &|| false)
         .unwrap()
         .unwrap();
-    let fresh = decide_with_config(&tx.pending_snapshot(), binding(), &config, None).unwrap();
+    let fresh = stored::reference(&tx.pending_snapshot(), binding(), &config, None).unwrap();
     next.assert_fresh(&fresh);
     assert_eq!(SOURCE_READS.with(std::cell::Cell::get), 0);
 }
@@ -237,7 +237,7 @@ fn a_hub_loses_a_data_class_seed_only_with_its_last_value() {
             .unwrap();
         assert_eq!(CLOSURE_REBUILDS.with(std::cell::Cell::get), rebuilds);
         let at = tx.pending_snapshot();
-        let fresh = decide_with_config(&at, binding(), &config, None).unwrap();
+        let fresh = stored::reference(&at, binding(), &config, None).unwrap();
         next.assert_fresh(&fresh);
         next.state
             .as_ref()
@@ -325,7 +325,7 @@ fn a_value_edit_shares_the_hub_and_checks_only_its_value_group() {
         assert!((1..=40).contains(&nodes), "allocated {nodes} tree nodes");
         assert_eq!(DATA_KEY_ATOMS.with(std::cell::Cell::get), 2);
         let at = tx.pending_snapshot();
-        let fresh = decide_with_config(&at, binding(), &config, None).unwrap();
+        let fresh = stored::reference(&at, binding(), &config, None).unwrap();
         candidate.assert_fresh(&fresh);
         candidate
             .state
@@ -393,7 +393,7 @@ fn a_stable_hub_keeps_self_loop_support_until_the_loop_is_deleted() {
             .unwrap()
             .unwrap();
         assert_eq!(next.verdict(), expected);
-        let fresh = decide_with_config(&tx.pending_snapshot(), binding(), &config, None).unwrap();
+        let fresh = stored::reference(&tx.pending_snapshot(), binding(), &config, None).unwrap();
         next.assert_fresh(&fresh);
         let record = next.state.as_ref().unwrap().sources.get(&key).unwrap();
         assert_eq!(record.closure, closure);
@@ -454,7 +454,7 @@ fn a_hubs_changed_value_groups_keep_the_other_clashes() {
                 .unwrap()
                 .unwrap();
             let at = tx.pending_snapshot();
-            let fresh = decide_with_config(&at, binding(), &config, None).unwrap();
+            let fresh = stored::reference(&at, binding(), &config, None).unwrap();
             next.assert_fresh(&fresh);
             next.state
                 .as_ref()
@@ -476,6 +476,121 @@ fn a_hubs_changed_value_groups_keep_the_other_clashes() {
             assert_eq!(violations, ranges, "bound {bound}, batch {body}");
             tx.commit().unwrap();
             base = next;
+        }
+    }
+}
+
+impl Guard {
+    pub(in crate::ql_consistency) fn new(
+        ontology: &nrese_owl::Ontology,
+        statements: &[Statement],
+        unstable: BTreeSet<Term>,
+        decode: &Decode<'_>,
+        lookup: impl Fn(nrese_rdf::NamedNodeRef<'static>) -> Option<TermId>,
+    ) -> Self {
+        let mut guard = Self::from_ontology(ontology, unstable, decode);
+        let triples: std::collections::HashSet<_> = ontology
+            .sources
+            .iter()
+            .flatten()
+            .flat_map(|source| source.triples.iter().copied())
+            .collect();
+        let ontology_type =
+            nrese_rdf::NamedNodeRef::new_unchecked(nrese_owl::Vocabulary::iri("owl_ontology"));
+        let header = lookup(rdf::TYPE)
+            .zip(lookup(ontology_type))
+            .map(|(predicate, class)| [predicate.raw(), class.raw()]);
+        for statement in statements {
+            let [subject, predicate, object] = statement.triple;
+            if header == Some([predicate, object]) {
+                guard.headers.insert(subject);
+            } else if !triples.contains(&statement.triple) {
+                guard.note_unmapped(ontology, statement.triple);
+            }
+        }
+        guard
+    }
+
+    fn note_unmapped(&mut self, ontology: &ReadView, triple: [Term; 3]) {
+        let [_, predicate, _] = triple;
+        if !ontology.annotation_uses.contains(&predicate) && !ontology.shacl.contains(&predicate) {
+            self.footprints.extend(triple);
+        }
+    }
+
+    pub(in crate::ql_consistency) fn declared_properties(
+        &self,
+    ) -> impl Iterator<Item = (String, bool)> + '_ {
+        self.properties.values().cloned()
+    }
+}
+
+impl State {
+    pub(in crate::ql_consistency) fn assert_inputs(&self, fresh: &Self) {
+        assert_eq!(self.kernel(false), fresh.kernel(false), "full QL kernel");
+        assert_eq!(self.kernel(true), fresh.kernel(true), "proof QL kernel");
+        use crate::ql_consistency::singleton::Decline;
+        assert_eq!(
+            self.decline.unwrap_or(Decline::Ineligible),
+            fresh.decline.unwrap_or(Decline::Ineligible),
+            "singleton decline"
+        );
+        assert_eq!(
+            self.model.is_some(),
+            fresh.model.is_some(),
+            "singleton state"
+        );
+        if let (Some(actual), Some(expected)) = (&self.model, &fresh.model) {
+            actual.assert_rows(expected);
+        }
+    }
+
+    pub(in crate::ql_consistency) fn assert_hub_records(&self, fresh: &Self, at: &Snapshot) {
+        let decode = |id| at.decode(id);
+        for (key, source) in self.sources.iter() {
+            let from_indexes;
+            let rebuilt = if let Some(record) = fresh.sources.get(key) {
+                record
+            } else {
+                from_indexes = fresh.read_source(at, key, &|| false).unwrap();
+                &from_indexes
+            };
+            assert!(
+                source.degree >= self.schema.hub_degree / 2,
+                "stale record at {key}"
+            );
+            assert_eq!(source.degree, rebuilt.degree, "degree at {key}");
+            // The stored reference counts these graph copies through Fixed.
+            let mut additional = BTreeMap::new();
+            for premise in fresh.schema.fixed.at(key) {
+                let predicate = premise.support.first().map(|stmt| stmt.triple[1]);
+                if predicate.is_some_and(|p| self.schema.guard.read_only_roles.contains_key(&p))
+                    && self.schema.guard.replays(premise, &decode)
+                {
+                    for atom in Atom::at(&premise.clauses[0], replay::source_name(key))
+                        .into_iter()
+                        .flatten()
+                    {
+                        *additional.entry(atom).or_default() += premise.support.len();
+                    }
+                }
+            }
+            let matches = if additional.is_empty() {
+                source.atoms.iter().eq(rebuilt.atoms.iter())
+            } else {
+                for (atom, count) in rebuilt.atoms.iter() {
+                    *additional.entry(atom.clone()).or_default() += count;
+                }
+                source
+                    .atoms
+                    .iter()
+                    .eq(additional.iter().map(|(atom, &count)| (atom, count)))
+            };
+            assert!(matches, "atom counts at {key}");
+            assert_eq!(source.closure, rebuilt.closure, "closure at {key}");
+        }
+        for (key, _) in fresh.sources.iter() {
+            assert!(self.sources.get(key).is_some(), "missing hub at {key}");
         }
     }
 }

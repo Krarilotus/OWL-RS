@@ -22,7 +22,7 @@ use std::collections::{HashMap, HashSet};
 
 use nrese_exec::Stop;
 
-use crate::mapping::Ontology;
+use crate::mapping::ReadView;
 use crate::model::{Axiom, ClassExpr, ExprId, Term};
 use crate::poll::Poll;
 use crate::walk::{self, Holds};
@@ -36,7 +36,7 @@ pub(crate) struct Unfolded {
 
 /// The definitions to unfold, each expression walked once per question and counted on
 /// `poll`, or the poll's stop.
-pub(crate) fn unfolded(ontology: &Ontology, poll: &mut Poll<'_>) -> Result<Unfolded, Stop> {
+pub(crate) fn unfolded(ontology: &ReadView, poll: &mut Poll<'_>) -> Result<Unfolded, Stop> {
     let class = |e: ExprId| match ontology.classes.get(e.0) {
         ClassExpr::Class(a) => Some(*a),
         _ => None,
@@ -112,7 +112,7 @@ pub(crate) fn unfolded(ontology: &Ontology, poll: &mut Poll<'_>) -> Result<Unfol
 /// definitions in turn): each expression is visited once, depth first, with a stack of its
 /// own, and is done once its operands are, with whether one of them reaches a cycle.
 fn cyclic(
-    ontology: &Ontology,
+    ontology: &ReadView,
     candidates: &HashMap<Term, (usize, ExprId, ExprId)>,
     poll: &mut Poll<'_>,
 ) -> Result<HashSet<Term>, Stop> {
@@ -180,7 +180,7 @@ type Walked = HashSet<(ExprId, bool), foldhash::fast::RandomState>;
 /// Whether `step` holds of `d`, each expression decided once (over every call with the same
 /// `memo`) and counted on `poll`.
 fn holds_of<'a>(
-    ontology: &'a Ontology,
+    ontology: &'a ReadView,
     d: ExprId,
     poll: &mut Poll<'_>,
     memo: &mut Memo,
@@ -202,7 +202,7 @@ fn holds_of<'a>(
 
 /// Whether `D ⊑ A` is a Horn clause: `D` holds only of what body atoms say.
 fn horn_reverse(
-    ontology: &Ontology,
+    ontology: &ReadView,
     d: ExprId,
     poll: &mut Poll<'_>,
     memo: &mut Memo,
@@ -218,7 +218,7 @@ fn horn_reverse(
 
 /// Whether `d` is a Boolean combination of names.
 fn propositional(
-    ontology: &Ontology,
+    ontology: &ReadView,
     d: ExprId,
     poll: &mut Poll<'_>,
     memo: &mut Memo,
@@ -251,7 +251,7 @@ fn expressions(axiom: &Axiom) -> Vec<ExprId> {
 /// Every named class in `e` not under an expression `seen` holds, from the left, each
 /// expression once, with a stack of its own (the nesting depth is no call depth).
 fn names(
-    ontology: &Ontology,
+    ontology: &ReadView,
     e: ExprId,
     poll: &mut Poll<'_>,
     seen: &mut HashSet<ExprId>,
@@ -282,7 +282,7 @@ fn names(
 /// Adds every named class inside a cardinality's filler in `e` to `out`, skipping what
 /// `walked` holds, with a stack of its own (the nesting depth is no call depth).
 fn in_fillers(
-    ontology: &Ontology,
+    ontology: &ReadView,
     e: ExprId,
     poll: &mut Poll<'_>,
     walked: &mut Walked,

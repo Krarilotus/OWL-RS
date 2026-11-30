@@ -35,15 +35,16 @@ mod walk;
 pub mod write;
 
 pub use clauses::{
-    BodyAtom, Clause, Concept, Facts, Filler, FreshOf, HeadAtom, Normalised, SafeRule, Var,
+    BodyAtom, Clause, Concept, Facts, Filler, FoldedNormalised, FreshOf, HeadAtom, Normalised,
+    NormalisedData, SafeRule, Var,
 };
 pub use diagnostics::{Diagnostic, Strict, Treatment, Treatments};
 pub use functional::{FunctionalKeys, iri_text, literal_text};
 pub use mapping::{
-    Assertions, BUILTIN_ANNOTATIONS, BuiltinProperties, DECLARATION_KINDS, FoldedAssertions,
-    FoldedRead, Ontology, Source, Statement, TermKind, Terms, is_shacl_property,
-    may_name_annotation, read, read_beside, read_folded, read_with_disjoint_reading, read_within,
-    shacl_properties,
+    AssertionEvidence, BUILTIN_ANNOTATIONS, BuiltinProperties, DECLARATION_KINDS, Folded,
+    FoldedAssertions, FoldedRead, Ontology, OntologyData, ReadView, Source, Statement, TermKind,
+    Terms, is_shacl_property, may_name_annotation, read, read_beside, read_folded,
+    read_with_disjoint_reading, read_within, shacl_properties,
 };
 pub use membership::membership;
 pub use model::{

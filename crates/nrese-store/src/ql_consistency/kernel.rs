@@ -111,6 +111,7 @@ impl Clause {
 }
 
 #[derive(Debug)]
+#[cfg_attr(test, derive(PartialEq, Eq))]
 pub struct Compiled {
     pub pi: BTreeMap<Concept, BTreeSet<Concept>>,
     empty: BTreeSet<Concept>,

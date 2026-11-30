@@ -14,7 +14,7 @@ use crate::{StoreConfig, StoreError, StoreService};
 #[test]
 fn folded_evidence_agrees_with_the_stored_ontology() {
     use nrese_owl::profile::{of_ontology, premise, signature};
-    use nrese_owl::{Assertions, Axiom, Diagnostic};
+    use nrese_owl::{Axiom, Diagnostic};
     use nrese_rdf::{NamedNode, Quad};
 
     let cases = [
@@ -59,7 +59,7 @@ fn folded_evidence_agrees_with_the_stored_ontology() {
                  owl:topDataProperty 1 ; owl:bottomDataProperty 1 .",
         ),
     ];
-    let diagnostic_text = |o: &nrese_owl::Ontology| {
+    let diagnostic_text = |o: &nrese_owl::ReadView| {
         o.diagnostics
             .iter()
             .map(|d| {
@@ -72,7 +72,7 @@ fn folded_evidence_agrees_with_the_stored_ontology() {
             })
             .collect::<Vec<_>>()
     };
-    let reified = |o: &nrese_owl::Ontology| {
+    let reified = |o: &nrese_owl::ReadView| {
         o.axioms
             .iter()
             .zip(&o.sources)
@@ -136,7 +136,6 @@ fn folded_evidence_agrees_with_the_stored_ontology() {
             folded_signature.annotations, stored_signature.annotations,
             "{label}"
         );
-        assert!(matches!(folded.assertions, Assertions::Folded(_)));
         if index == 0 {
             assert!(
                 expected.is_some(),

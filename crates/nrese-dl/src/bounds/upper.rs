@@ -54,7 +54,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
-use nrese_owl::{Axiom, Characteristic, ClassExpr, Normalised, ObjProp, Ontology, Term};
+use nrese_owl::{Axiom, Characteristic, ClassExpr, NormalisedData, ObjProp, ReadView, Term};
 
 use super::program::{
     Approximations, Atom, Names, Origin, Program, Provenance, Rule, Signature, Slot,
@@ -89,9 +89,9 @@ impl Default for Options {
 }
 
 /// U1 for `ontology` and its clauses with the default [`Options`].
-pub fn compile(
-    ontology: &Ontology,
-    normalised: &Normalised,
+pub fn compile<A>(
+    ontology: &ReadView,
+    normalised: &NormalisedData<A>,
     iri: &mut dyn FnMut(&str) -> Term,
 ) -> Program {
     compile_with(ontology, normalised, Options::default(), iri)
@@ -100,9 +100,9 @@ pub fn compile(
 /// U1 for `ontology` and its clauses (`normalised` must be `ontology`'s). `iri` interns
 /// an IRI into the term ids the ontology was read with: the store's dictionary, or a
 /// test's table.
-pub fn compile_with(
-    ontology: &Ontology,
-    normalised: &Normalised,
+pub fn compile_with<A>(
+    ontology: &ReadView,
+    normalised: &NormalisedData<A>,
     options: Options,
     iri: &mut dyn FnMut(&str) -> Term,
 ) -> Program {
@@ -117,9 +117,9 @@ pub fn compile_with(
 }
 
 /// Compiles U1, polling while collecting its entity signature.
-pub fn compile_within(
-    ontology: &Ontology,
-    normalised: &Normalised,
+pub fn compile_within<A>(
+    ontology: &ReadView,
+    normalised: &NormalisedData<A>,
     options: Options,
     iri: &mut dyn FnMut(&str) -> Term,
     poll: &mut nrese_owl::Poll<'_>,
@@ -136,7 +136,7 @@ pub fn compile_within(
         projections: Vec::new(),
     };
     let named_individual = iri(&format!("{OWL}NamedIndividual"));
-    let mut ranges = Ranges::of_ranges(ontology, normalised);
+    let mut ranges = Ranges::of_ranges(&ontology.data, normalised);
     ranges.finish();
     let [top_object, top_data, bottom_object, bottom_data] = [
         "topObjectProperty",
@@ -182,9 +182,9 @@ pub fn compile_within(
 }
 
 /// The compiler's state: the program so far, the clauses' expressions, and the interner.
-pub(super) struct Compiler<'a> {
+pub(super) struct Compiler<'a, A> {
     pub(super) program: Program,
-    pub(super) normalised: &'a Normalised,
+    pub(super) normalised: &'a NormalisedData<A>,
     pub(super) iri: &'a mut dyn FnMut(&str) -> Term,
     /// The class `{a}` of each individual a rule body names.
     nominals: HashMap<Term, Term>,
@@ -200,7 +200,7 @@ pub(super) struct Compiler<'a> {
     pub(super) top_data: Term,
 }
 
-impl Compiler<'_> {
+impl<A> Compiler<'_, A> {
     /// The class `{a}`, with the fact `a ∈ {a}`. Rule bodies test it instead of naming
     /// `a`: an engine that does equality by representatives (the store's) rewrites facts
     /// to them, not the constants of rules, so a body naming `a` would miss a fact about
@@ -395,7 +395,7 @@ impl Compiler<'_> {
     }
 
     /// The ABox axioms whose meaning the input triples don't state in U1's vocabulary.
-    fn assertions(&mut self, ontology: &Ontology) {
+    fn assertions(&mut self, ontology: &ReadView) {
         let facts = &self.normalised.facts;
         let bottom = |source: usize| Provenance {
             origin: Origin::Assertion,
