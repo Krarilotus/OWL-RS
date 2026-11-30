@@ -1420,14 +1420,27 @@ fn planted_answers_are_judged_by_kind_and_label() {
         print ""; fflush() }'"#;
     let mut again = Reference::new(alone.to_owned(), Duration::from_secs(10));
     let mut alone = Reference::new(alone.to_owned(), Duration::from_secs(10));
-    let v = case.verdicts(&none, &[t], &got, &mut alone, "hermit", Some(&mut again));
+    // Two rows in dispute: each question must be asked by itself, for the stand-in denies
+    // anything asked with another.
+    let (label, paths) = ("complete".to_owned(), String::new());
+    let rows = BTreeSet::from([vec![a(1)], vec![a(2)]]);
+    let two = Ok((vec![Ok(Answer { label, paths, rows })], String::new()));
+    let v = case.verdicts(&none, &[t], &two, &mut alone, "hermit", Some(&mut again));
     assert_eq!(v[0].1, "wrong", "{v:?}");
-    let (detail, asked) = (&v[0].2, format!("T {} {}: false with ", n("C", 0), a(1)));
+    let detail = &v[0].2;
+    assert!(detail.contains("; first asked with "), "{v:?}");
     assert!(
-        detail.contains(&format!("1 reasked alone: differs: {asked}")),
+        detail.contains(" questions, 2 reasked alone: differs: "),
         "{v:?}"
     );
-    assert!(detail.ends_with(", true alone"), "{v:?}");
+    for x in [a(1), a(2)] {
+        let asked = format!("T {} {x}: false with ", n("C", 0));
+        let answer = detail.split(&asked).nth(1).unwrap_or_default();
+        assert!(
+            answer.split(", ").nth(1) == Some("true alone"),
+            "{x}: {v:?}"
+        );
+    }
     // Every disputed row is asked once more, in any class: a sound-only answer that lacks an
     // entailed row, and a row marked unsound that the reference doesn't entail.
     let yes = r#"awk -W interactive -F'\t' '{ printf "c"; for (i = 3; i <= NF; i++)
