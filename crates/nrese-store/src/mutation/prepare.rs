@@ -1,5 +1,8 @@
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::{Arc, OnceLock, Weak, atomic::AtomicU64};
+use std::sync::{
+    Arc, OnceLock, Weak,
+    atomic::{AtomicBool, AtomicU64, Ordering},
+};
 
 use nrese_engine::engine::PublicationListener;
 use nrese_engine::{Snapshot, TermId, Transaction};
@@ -42,7 +45,9 @@ pub(super) struct Preparation {
     pub(super) failed: Mutex<Option<GroundKey>>,
     pub(super) commit_groundings: AtomicU64,
     pub(super) builds: BuildCell<(), GroundProgram>,
-    pub(super) retired: Mutex<bool>,
+    retired: AtomicBool,
+    // Keep retiring and installing prepared work mutually exclusive.
+    installation: Mutex<()>,
     // Only this thread defers its own commit notification until its entry is tagged.
     pub(super) tagging: ReentrantMutex<()>,
 }
@@ -63,13 +68,23 @@ impl Preparation {
             failed: Mutex::default(),
             commit_groundings: AtomicU64::default(),
             builds: BuildCell::default(),
-            retired: Mutex::default(),
+            retired: AtomicBool::default(),
+            installation: Mutex::default(),
             tagging: ReentrantMutex::default(),
         }
     }
 
     pub(super) fn close(&self) {
         *self.store.lock() = Weak::new();
+    }
+
+    pub(super) fn retire(&self) {
+        let _installation = self.installation.lock();
+        self.retired.store(true, Ordering::Release);
+    }
+
+    pub(super) fn is_retired(&self) -> bool {
+        self.retired.load(Ordering::Acquire)
     }
 
     fn with_store<T>(&self, run: impl FnOnce(&StoreService) -> T) -> Option<T> {
@@ -108,7 +123,7 @@ impl Preparation {
         store: &StoreService,
         ticket: &MutationTicket,
     ) -> Result<(), StoreError> {
-        let stop = || ticket.stop_requested() || *self.retired.lock();
+        let stop = || ticket.stop_requested() || self.is_retired();
         let (handoff, reply) = terminal(|| Handoff::Failed);
         self.launch(Some(reply))?;
         let outcome = handoff.wait_stopped(&stop);
@@ -150,7 +165,7 @@ impl Preparation {
         super::write_program_hooks::run(super::write_program_hooks::Stage::BeforeClaim);
         let requested = reply.is_some();
         let rules = self.rules.as_ref().expect("preparation requires rules");
-        while !*self.retired.lock() {
+        while !self.is_retired() {
             let Some((key, current)) = self.with_store(|store| {
                 (
                     ground_key(&store.engine().snapshot()),
@@ -197,7 +212,7 @@ impl Preparation {
                     owner.end(end);
                 }
             }
-            if requested || matches!(build.join(None, &|| *self.retired.lock()), Joined::Left) {
+            if requested || matches!(build.join(None, &|| self.is_retired()), Joined::Left) {
                 return;
             }
         }
@@ -211,7 +226,7 @@ impl Preparation {
         let mut pin = |store: &StoreService| {
             let tx = store.engine().transaction_if_idle().ok_or(None)?;
             if store.engine().check_writable().is_err()
-                || *self.retired.lock()
+                || self.is_retired()
                 || !store.reasoning_is_current_held(tx.writer().expect("writer"), rules)
             {
                 return Err(Some(End::Later));
@@ -236,7 +251,7 @@ impl Preparation {
             match self.with_store(&mut pin) {
                 Some(Ok(pinned)) => break pinned,
                 Some(Err(Some(end))) => return end,
-                Some(Err(None)) if !*self.retired.lock() => {
+                Some(Err(None)) if !self.is_retired() => {
                     #[cfg(test)]
                     super::write_program_hooks::run(
                         super::write_program_hooks::Stage::WaitingForWriter,
@@ -252,7 +267,7 @@ impl Preparation {
         let stop = || {
             #[cfg(any(test, feature = "fault-points"))]
             super::write_program_hooks::run(super::write_program_hooks::Stage::DuringGrounding);
-            *self.retired.lock() || moved() || memory.exceeded()
+            self.is_retired() || moved() || memory.exceeded()
         };
         let room = || memory.room();
         let operation = OperationStop::new(&stop).within(&room);
@@ -260,8 +275,8 @@ impl Preparation {
         #[cfg(any(test, feature = "fault-points"))]
         super::write_program_hooks::run(super::write_program_hooks::Stage::BeforeInstall);
         let mut entry = self.entry.lock();
-        let retired = self.retired.lock();
-        if *retired || moved() {
+        let _installation = self.installation.lock();
+        if self.is_retired() || moved() {
             return End::Later;
         }
         let Ok(built) = built else { return End::Empty };
@@ -286,7 +301,7 @@ impl Preparation {
 impl PublicationListener for Preparation {
     fn published(self: Arc<Self>, revision: u64, reading: Option<TermId>) {
         if !self.tagging.is_owned_by_current_thread()
-            && !*self.retired.lock()
+            && !self.is_retired()
             && !self.covers((revision, reading))
         {
             self.wake();

@@ -115,12 +115,12 @@ impl MutationPipeline {
     /// Retires this pipeline: another one with other rules takes over its store, and this
     /// one's writes are refused ([`MutationError::Retired`]) from now on.
     pub fn retire(&self) {
-        *self.preparation.retired.lock() = true;
+        self.preparation.retire();
     }
 
     /// Whether [`Self::retire`] was called.
     pub fn is_retired(&self) -> bool {
-        *self.preparation.retired.lock()
+        self.preparation.is_retired()
     }
 
     /// Applies `command` as the store's owner ([`crate::Requester::all`]: every graph)
