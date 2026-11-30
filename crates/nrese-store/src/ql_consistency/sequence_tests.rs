@@ -70,6 +70,8 @@ fn replay(mixed: usize, deletions: usize, shortcut_floor: usize, hub_degree: usi
                 };
                 let fresh =
                     prepare(decide_with_config(&pending, binding(), &config, None).unwrap());
+                let reference =
+                    prepare(stored::reference(&pending, binding(), &config, None).unwrap());
                 let next = match previous {
                     Some(base) if unresolved == base.unresolved => {
                         if base.unchanged(&tx, &|| false).unwrap() {
@@ -120,8 +122,9 @@ fn replay(mixed: usize, deletions: usize, shortcut_floor: usize, hub_degree: usi
                     }
                 };
                 let same = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    next.assert_fresh(&fresh);
-                    assert_hubs(&next, &fresh, &pending);
+                    fresh.assert_fresh(&reference);
+                    next.assert_fresh(&reference);
+                    assert_hubs(&next, &reference, &pending);
                     assert_oracle(&next, &pending, binding());
                 }));
                 assert!(same.is_ok(), "seed {seed}, batch {batch}");

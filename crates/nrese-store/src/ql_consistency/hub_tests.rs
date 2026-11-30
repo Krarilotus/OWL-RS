@@ -49,7 +49,7 @@ fn hub_record_matches_fresh_after_crossing() {
         .maintain(&tx, tx.asserted_identity_after(), &|| false)
         .unwrap()
         .unwrap();
-    let fresh = decide_with_config(&tx.pending_snapshot(), binding(), &config, None).unwrap();
+    let fresh = stored::reference(&tx.pending_snapshot(), binding(), &config, None).unwrap();
     up.assert_fresh(&fresh);
     let record = up.state.as_ref().unwrap().sources.get(&key).unwrap();
     let rebuilt = fresh.state.as_ref().unwrap().sources.get(&key).unwrap();
@@ -65,7 +65,7 @@ fn hub_record_matches_fresh_after_crossing() {
         .unwrap()
         .unwrap();
     let at = tx.pending_snapshot();
-    let fresh = decide_with_config(&at, binding(), &config, None).unwrap();
+    let fresh = stored::reference(&at, binding(), &config, None).unwrap();
     inside.assert_fresh(&fresh);
     inside
         .state
@@ -83,7 +83,7 @@ fn hub_record_matches_fresh_after_crossing() {
         .maintain(&tx, tx.asserted_identity_after(), &|| false)
         .unwrap()
         .unwrap();
-    let fresh = decide_with_config(&tx.pending_snapshot(), binding(), &config, None).unwrap();
+    let fresh = stored::reference(&tx.pending_snapshot(), binding(), &config, None).unwrap();
     down.assert_fresh(&fresh);
     assert_eq!(down.verdict(), Verdict::Consistent);
     assert!(down.state.as_ref().unwrap().sources.get(&key).is_none());
@@ -131,7 +131,7 @@ fn a_hub_with_only_fixed_facts_matches_fresh_through_edits() {
             .unwrap()
             .unwrap();
         let at = tx.pending_snapshot();
-        let fresh = decide_with_config(&at, binding(), &config, None).unwrap();
+        let fresh = stored::reference(&at, binding(), &config, None).unwrap();
         next.assert_fresh(&fresh);
         let state = next.state.as_ref().unwrap();
         state.assert_hub_records(fresh.state.as_ref().unwrap(), &at);
@@ -171,7 +171,7 @@ fn deleting_a_fact_without_denials_skips_reading_an_ordinary_source() {
         .maintain(&tx, tx.asserted_identity_after(), &|| false)
         .unwrap()
         .unwrap();
-    let fresh = decide_with_config(&tx.pending_snapshot(), binding(), &config, None).unwrap();
+    let fresh = stored::reference(&tx.pending_snapshot(), binding(), &config, None).unwrap();
     next.assert_fresh(&fresh);
     assert_eq!(SOURCE_READS.with(std::cell::Cell::get), 0);
 }
@@ -237,7 +237,7 @@ fn a_hub_loses_a_data_class_seed_only_with_its_last_value() {
             .unwrap();
         assert_eq!(CLOSURE_REBUILDS.with(std::cell::Cell::get), rebuilds);
         let at = tx.pending_snapshot();
-        let fresh = decide_with_config(&at, binding(), &config, None).unwrap();
+        let fresh = stored::reference(&at, binding(), &config, None).unwrap();
         next.assert_fresh(&fresh);
         next.state
             .as_ref()
@@ -325,7 +325,7 @@ fn a_value_edit_shares_the_hub_and_checks_only_its_value_group() {
         assert!((1..=40).contains(&nodes), "allocated {nodes} tree nodes");
         assert_eq!(DATA_KEY_ATOMS.with(std::cell::Cell::get), 2);
         let at = tx.pending_snapshot();
-        let fresh = decide_with_config(&at, binding(), &config, None).unwrap();
+        let fresh = stored::reference(&at, binding(), &config, None).unwrap();
         candidate.assert_fresh(&fresh);
         candidate
             .state
@@ -393,7 +393,7 @@ fn a_stable_hub_keeps_self_loop_support_until_the_loop_is_deleted() {
             .unwrap()
             .unwrap();
         assert_eq!(next.verdict(), expected);
-        let fresh = decide_with_config(&tx.pending_snapshot(), binding(), &config, None).unwrap();
+        let fresh = stored::reference(&tx.pending_snapshot(), binding(), &config, None).unwrap();
         next.assert_fresh(&fresh);
         let record = next.state.as_ref().unwrap().sources.get(&key).unwrap();
         assert_eq!(record.closure, closure);
@@ -454,7 +454,7 @@ fn a_hubs_changed_value_groups_keep_the_other_clashes() {
                 .unwrap()
                 .unwrap();
             let at = tx.pending_snapshot();
-            let fresh = decide_with_config(&at, binding(), &config, None).unwrap();
+            let fresh = stored::reference(&at, binding(), &config, None).unwrap();
             next.assert_fresh(&fresh);
             next.state
                 .as_ref()

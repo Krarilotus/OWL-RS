@@ -165,7 +165,7 @@ fn replay_denials(schemas: usize, batches: usize, hub_degree: usize) {
                 *present = !*present;
             }
             let at = tx.pending_snapshot();
-            let fresh = decide_with_config(&at, binding(), &config, None).unwrap();
+            let fresh = stored::reference(&at, binding(), &config, None).unwrap();
             let next = if let Some(next) = base
                 .maintain(&tx, tx.asserted_identity_after(), &|| false)
                 .unwrap()
