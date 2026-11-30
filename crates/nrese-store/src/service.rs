@@ -2924,6 +2924,9 @@ impl StoreService {
         self.rebuild_pending_declarations(&mut tx, rules, &budget, cancellation)?;
         let cancelled = || cancellation.is_cancelled();
         let keeps_record = self.dl().bounds.keeps_record(&tx, &cancelled);
+        // A stop inside the check answers "don't keep" for this request alone: it ends
+        // cancelled, as its other stops end it, and its session keeps nothing of it.
+        cancellation.check()?;
         let view = match self.reading(scope.access(), memory, Some(cancellation)) {
             Some(reading) => reading.pending(&tx, &budget)?,
             // Operations that touch no input of the list scan (a list fact; under compact
