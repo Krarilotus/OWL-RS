@@ -200,7 +200,14 @@ fn a_rebuild_uses_the_process_reading_after_ql_memory_release() {
     for policy in [UndecidedPolicy::Mark, UndecidedPolicy::Refuse] {
         for reading in [Ok(0), Ok(ABOVE), Err(Unread::Failed)] {
             let store = store(policy);
-            store.update_str_ungated(SCHEMA_WRITE).unwrap();
+            MutationPipeline::new(
+                Arc::clone(&store),
+                Arc::new(ReasonerService::new(ReasonerConfig::for_mode(
+                    ReasoningMode::Disabled,
+                ))),
+            )
+            .execute_update_str(SCHEMA_WRITE)
+            .unwrap();
             let before = store.current_revision();
             let outcome =
                 with_process_exit(&store, reading, || store.rematerialise(Ruleset::Owl2Ql));
