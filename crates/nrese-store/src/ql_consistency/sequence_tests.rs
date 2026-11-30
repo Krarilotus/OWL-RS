@@ -33,7 +33,7 @@ fn replay(mixed: usize, deletions: usize, shortcut_floor: usize, hub_degree: usi
     let (mut fresh_reads, mut fresh_with_witness) = (0, 0);
     let mut declined_local = BTreeMap::<_, usize>::new();
     let budget = Budget::unlimited();
-    let questions = tests::raw_quads(":x a :A, :C ; :p :y ; :d 1 .")
+    let questions = tests::raw_quads(":x a :A, :C, :D ; :p :y ; :d 1 .")
         .into_iter()
         .map(nrese_rdf::Triple::from)
         .collect::<Vec<_>>();

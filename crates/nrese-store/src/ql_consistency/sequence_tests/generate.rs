@@ -56,6 +56,8 @@ const CHANGES: &[&str] = &[
     ":y :e 2 . :z :d 3 .",
     ":w :d 4 .",
     ":values { :x :d 1 . }",
+    ":D a rdfs:Datatype .",
+    ":x a :D .",
 ];
 
 fn quads(body: &str) -> Vec<Quad> {
