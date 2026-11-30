@@ -4,39 +4,57 @@
 //! Inside parallel parts, a charge is judged against what the siblings hold at that moment,
 //! so a refusal there can follow the schedule. Here a query is refused only where its parts,
 //! run one at a time in index order, are refused:
-//! - the parts run in parallel;
+//! - the parts run in parallel, charging a budget beside the operator's that records no
+//!   refusal ([`Budget::unrecorded_beside`]): a refusal there marks nothing refused, so it
+//!   changes neither what is published of the query's answer nor its credit at the server;
 //! - on a refusal by the query's own limit inside them, everything they made is let go (their
 //!   outputs, with the charges they hold, and the rows they counted), and the parts run again
-//!   one at a time, in index order, on the calling thread; that run's verdict is final;
-//! - cancellation wins; a refusal by a level shared between queries (the server's) is final.
+//!   one at a time, in index order, on the calling thread, charging the operator's budget;
+//!   that run's verdict is final, and its refusal is recorded as any charge's is;
+//! - cancellation wins; a refusal by a level shared between queries (the server's) and a
+//!   part's own stop ([`PartStop::Other`]) are final, the shared refusal recorded.
 //!
 //! A part reads nothing of the pool it runs on: its boundaries and the share it takes of a
-//! grant's or a cache's spare ([`PartRun::shares`]) come from the operator's input. So the
-//! run one at a time is the run on one worker.
+//! grant's or a cache's spare ([`PartRun::shares`]) come from the operator. So the run one
+//! at a time is the run on one worker.
 
 use std::cell::Cell;
+use std::convert::Infallible;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use rayon::prelude::*;
 
-use crate::BudgetExceeded;
+use crate::{Budget, BudgetExceeded};
 
-/// Why a part, or its operator, ended without its output.
+/// What a part's grant or cache divides its budget's spare by ([`PartRun::shares`]) where an
+/// operator has more parts: as many as run at once on a pool of that many threads.
+const MOST_SHARES: usize = 64;
+
+/// Why a part, or its operator, ended without its output: refused for memory, cancelled, or
+/// stopped for a reason of the operator's own (`E`), which is final.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PartStop {
+pub enum PartStop<E = Infallible> {
     Refused(BudgetExceeded),
     Cancelled,
+    Other(E),
 }
 
-impl From<BudgetExceeded> for PartStop {
+impl<E> From<BudgetExceeded> for PartStop<E> {
     fn from(refused: BudgetExceeded) -> Self {
         Self::Refused(refused)
     }
 }
 
-/// A parallel operator's parts: `count` of them, cut from its input.
+/// The cancellation of an operator that is never cancelled ([`Parts::new`]).
+pub const NEVER_CANCELLED: &(dyn Fn() -> bool + Sync) = &|| false;
+
+/// A parallel operator's parts: `count` of them, cut from its input, charging `operator`.
 pub struct Parts<'c> {
     count: usize,
+    operator: &'c Budget,
+    /// What the parallel phase charges ([`Budget::unrecorded_beside`]).
+    beside: Option<Arc<Budget>>,
     cancelled: &'c (dyn Fn() -> bool + Sync),
     /// The rows the parts counted ([`PartRun::count_rows`]), of the run under way.
     rows: AtomicUsize,
@@ -46,21 +64,45 @@ pub struct Parts<'c> {
 pub struct PartRun<'p> {
     index: usize,
     shares: usize,
+    budget: &'p Budget,
+    /// `budget`, where it is the parallel phase's own.
+    beside: Option<&'p Arc<Budget>>,
     rows: &'p AtomicUsize,
     /// What this part added to `rows`.
     counted: Cell<usize>,
 }
 
-impl PartRun<'_> {
+impl<'p> PartRun<'p> {
     /// Its place among the parts, from 0.
     pub fn index(&self) -> usize {
         self.index
     }
 
-    /// The most parts live at once: what a part's grant or cache divides its budget's
-    /// spare by ([`crate::Grant::with_workers`]). The number of parts, whatever the pool.
+    /// What a part's grant or cache divides its budget's spare by
+    /// ([`crate::Grant::with_workers`]): the number of parts, up to 64, whatever the pool, so
+    /// that at most one grant's cap of spare is held while up to 64 parts run at once.
     pub fn shares(&self) -> usize {
         self.shares
+    }
+
+    /// The budget this run of the part charges: the parallel phase's, or the operator's.
+    pub fn budget(&self) -> &'p Budget {
+        self.budget
+    }
+
+    /// [`Self::budget`] as a shared handle: the parallel phase's, or `operator`, the
+    /// operator's own (the [`Parts`]'s), for holders that keep one.
+    pub fn shared_budget(&self, operator: &Arc<Budget>) -> Arc<Budget> {
+        match self.beside {
+            Some(beside) => Arc::clone(beside),
+            None => {
+                debug_assert!(
+                    std::ptr::eq(&**operator, self.budget),
+                    "the operator's budget"
+                );
+                Arc::clone(operator)
+            }
+        }
     }
 
     /// Adds `rows` to the operator's count; the count then.
@@ -71,10 +113,16 @@ impl PartRun<'_> {
 }
 
 impl<'c> Parts<'c> {
-    /// `count` parts, stopped once `cancelled` says so.
-    pub fn new(count: usize, cancelled: &'c (dyn Fn() -> bool + Sync)) -> Self {
+    /// `count` parts charging `operator`, stopped once `cancelled` says so.
+    pub fn new(
+        count: usize,
+        operator: &'c Budget,
+        cancelled: &'c (dyn Fn() -> bool + Sync),
+    ) -> Self {
         Self {
             count,
+            operator,
+            beside: operator.unrecorded_beside().map(Arc::new),
             cancelled,
             rows: AtomicUsize::new(0),
         }
@@ -86,73 +134,94 @@ impl<'c> Parts<'c> {
     }
 
     /// Every part's output, in index order. A part's output holds its charges, released when
-    /// it drops; a part that stops has let go of what it charged.
-    pub fn run<T: Send>(
-        &self,
-        part: impl Fn(&PartRun<'_>) -> Result<T, PartStop> + Sync,
-    ) -> Result<Vec<T>, PartStop> {
-        let attempt = |index: usize| {
+    /// it drops (it may borrow the budget its run charged, [`PartRun::budget`]); a part that
+    /// stops has let go of what it charged.
+    pub fn run<'s, T: Send, E: Send>(
+        &'s self,
+        part: impl Fn(&PartRun<'s>) -> Result<T, PartStop<E>> + Sync,
+    ) -> Result<Vec<T>, PartStop<E>> {
+        let this = self;
+        let shares = this.count.clamp(1, MOST_SHARES);
+        let attempt = |index: usize, budget: &'s Budget, beside: Option<&'s Arc<Budget>>| {
             let run = PartRun {
                 index,
-                shares: self.count,
-                rows: &self.rows,
+                shares,
+                budget,
+                beside,
+                rows: &this.rows,
                 counted: Cell::new(0),
             };
-            let out = if (self.cancelled)() {
+            let out = if (this.cancelled)() {
                 Err(PartStop::Cancelled)
             } else {
                 part(&run)
             };
             (out, run.counted.get())
         };
-        let first: Vec<(Result<T, PartStop>, usize)> = match order::forced(self.count) {
+        let beside = this.beside.as_ref();
+        let phase = beside.map_or(this.operator, |beside| &**beside);
+        let first: Vec<(Result<T, PartStop<E>>, usize)> = match order::forced(this.count) {
             Some(order) => {
-                let mut slots: Vec<Option<_>> = (0..self.count).map(|_| None).collect();
+                let mut slots: Vec<Option<_>> = (0..this.count).map(|_| None).collect();
                 for index in order {
-                    slots[index] = Some(attempt(index));
+                    slots[index] = Some(attempt(index, phase, beside));
                 }
                 slots
                     .into_iter()
                     .map(|slot| slot.expect("every part"))
                     .collect()
             }
-            None => (0..self.count).into_par_iter().map(attempt).collect(),
+            None => (0..this.count)
+                .into_par_iter()
+                .map(|index| attempt(index, phase, beside))
+                .collect(),
         };
         let counted: usize = first.iter().map(|(_, rows)| rows).sum();
-        let (mut cancelled, mut shared, mut own) = (false, None, false);
-        for (out, _) in &first {
+        // Cancellation wins; then the first final stop, in index order: a shared level's
+        // refusal, or the operator's own; a refusal by the query's own limit runs the parts
+        // again.
+        let (mut cancelled, mut last, mut own) = (false, None, false);
+        for (index, (out, _)) in first.iter().enumerate() {
             match out {
                 Ok(_) => {}
                 Err(PartStop::Cancelled) => cancelled = true,
-                Err(PartStop::Refused(refused)) if refused.shared => {
-                    shared = shared.or(Some(*refused));
+                Err(PartStop::Refused(refused)) if !refused.shared => own = true,
+                Err(_) => {
+                    last.get_or_insert(index);
                 }
-                Err(PartStop::Refused(_)) => own = true,
             }
         }
-        // Cancellation wins; then a shared level's refusal is final.
-        let stop = if cancelled {
-            Some(PartStop::Cancelled)
-        } else {
-            shared.map(PartStop::Refused)
-        };
-        if stop.is_none() && !own {
+        if !cancelled && last.is_none() && !own {
             return first.into_iter().map(|(out, _)| out).collect();
         }
         // Let go of everything the parts made, then of the rows they counted.
+        let mut first = first;
+        let stop = if cancelled {
+            Some(PartStop::Cancelled)
+        } else {
+            last.map(|index| match first.swap_remove(index).0 {
+                Err(stop) => stop,
+                Ok(_) => unreachable!("a stop"),
+            })
+        };
         drop(first);
-        self.rows.fetch_sub(counted, Ordering::Relaxed);
+        this.rows.fetch_sub(counted, Ordering::Relaxed);
         if let Some(stop) = stop {
+            if let PartStop::Refused(_) = stop {
+                // As the operator's budget would have recorded it.
+                this.operator.record_refusal();
+            }
             return Err(stop);
         }
-        // One at a time, in index order, on this thread: the verdict of one worker.
-        let mut kept = Vec::with_capacity(self.count);
-        for index in 0..self.count {
-            match attempt(index) {
+        // One at a time, in index order, on this thread, charging the operator's budget: the
+        // verdict of one worker.
+        let mut kept = Vec::with_capacity(this.count);
+        for index in 0..this.count {
+            match attempt(index, this.operator, None) {
                 (Ok(out), _) => kept.push(out),
                 (Err(stop), _) => {
                     drop(kept);
-                    self.rows.store(0, Ordering::Relaxed);
+                    this.rows.store(0, Ordering::Relaxed);
                     return Err(stop);
                 }
             }

@@ -2498,10 +2498,39 @@ impl Snapshot {
                     })
             };
             let peaks = peak(by_subject).saturating_add(peak(by_object));
+            // At once, the two walks are the two parts of one [`nrese_exec::Parts`]: refused
+            // only where they are, walked one after the other, each in parts.
+            let walks = nrese_exec::Parts::new(2, budget, nrese_exec::NEVER_CANCELLED);
             let (subjects, objects) = if budget.remaining() >= peaks {
-                let (subjects, objects) =
-                    rayon::join(|| distinct(by_subject, true), || distinct(by_object, true));
-                (subjects?, objects?)
+                let walked = walks.run(|walk| {
+                    let permutation = [by_subject, by_object][walk.index()];
+                    let groups = self.group_counts_on(
+                        model,
+                        &pattern,
+                        permutation,
+                        None,
+                        walk.budget(),
+                        Some(true),
+                    );
+                    groups.map_err(nrese_exec::PartStop::<std::convert::Infallible>::Refused)
+                });
+                let mut both = match walked {
+                    Ok(both) => both,
+                    Err(stop) => {
+                        let error = match stop {
+                            nrese_exec::PartStop::Refused(error) => error,
+                            nrese_exec::PartStop::Cancelled => unreachable!("never cancelled"),
+                            nrese_exec::PartStop::Other(never) => match never {},
+                        };
+                        refused
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .get_or_insert(error);
+                        return None;
+                    }
+                };
+                let objects = both.pop().expect("two walks");
+                (both.pop().expect("two walks")?, objects?)
             } else {
                 let subjects = distinct(by_subject, false)?;
                 (subjects, distinct(by_object, false)?)

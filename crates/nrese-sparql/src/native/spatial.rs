@@ -48,12 +48,13 @@ use std::sync::{Arc, Mutex};
 use nrese_engine::{
     GraphSelector, QuadPattern, ReadModel, Snapshot, SnapshotIdentity, TermId, TermKind,
 };
-use nrese_exec::{Budget, BudgetExceeded, ChargedVec, IdTable, Reservation, UNDEF};
+use nrese_exec::{
+    Budget, BudgetExceeded, ChargedVec, IdTable, PartStop, Parts, Reservation, UNDEF,
+};
 use nrese_rdf::{Literal, NamedNodeRef, Term, Variable};
 use nrese_sparql_syntax::algebra::{Expression, Function};
 use nrese_sparql_syntax::internal::blank_variable;
 use nrese_sparql_syntax::term::{NamedNodePattern, TermPattern, TriplePattern};
-use rayon::prelude::*;
 
 use crate::dataset::GraphSet;
 
@@ -1277,6 +1278,27 @@ struct Workspace<'b> {
     covered: Option<*const Shape>,
 }
 
+/// The literals of `candidates` (literal, position) whose shape `holds` with `known`, from
+/// one workspace covering `known` with an index's shapes of at most `largest`: charged to
+/// `budget` before they are allocated.
+fn kept_literals<'k>(
+    budget: &'k Budget,
+    candidates: &[(u64, u64)],
+    known: &Shape,
+    largest: Size,
+    holds: &impl Fn(&mut Workspace<'_>, u64) -> Result<bool, BudgetExceeded>,
+) -> Result<Scratch<'k, u64>, BudgetExceeded> {
+    let mut kept = ChargedVec::with_capacity(budget, candidates.len())?;
+    let mut work = Workspace::new(budget);
+    work.cover(known, largest);
+    for &(literal, p) in candidates {
+        if holds(&mut work, p)? {
+            kept.push(literal)?;
+        }
+    }
+    Ok(kept)
+}
+
 impl<'b> Workspace<'b> {
     fn new(budget: &'b Budget) -> Self {
         Self {
@@ -1505,50 +1527,38 @@ impl Context<'_> {
             }
         });
         refused?;
-        let keep = |chunk: &[(u64, u64)]| -> Result<Scratch<'_, u64>, BudgetExceeded> {
-            let mut kept = ChargedVec::with_capacity(budget, chunk.len())?;
-            let mut work = Workspace::new(budget);
-            work.cover(known, index.index.largest);
-            for &(literal, p) in chunk {
-                if holds(&mut work, p)? {
-                    kept.push(literal)?;
-                }
-            }
-            Ok(kept)
-        };
+        let largest = index.index.largest;
         if found.len() < 2 * PARALLEL_EXPRESSION_ROWS {
-            return keep(&found);
+            return kept_literals(budget, &found, known, largest, &holds);
         }
         let token = self.cancellation.as_ref();
-        // The chunks' results, in room reserved for all of them first: collecting into it
-        // doesn't grow it.
+        let cancelled = || token.is_some_and(CancellationToken::is_cancelled);
+        // The chunks' results' list, charged first.
         let count = found.len().div_ceil(PARALLEL_EXPRESSION_ROWS);
-        let (mut parts, parts_held) = ChargedVec::with_capacity(budget, count)?.into_parts();
-        found
-            .par_chunks(PARALLEL_EXPRESSION_ROWS)
-            .map(
-                |chunk| match token.is_some_and(CancellationToken::is_cancelled) {
-                    true => Ok(ChargedVec::new(budget)),
-                    false => keep(chunk),
-                },
-            )
-            .collect_into_vec(&mut parts);
-        let mut total = 0;
-        for part in parts.iter() {
-            match part {
-                Ok(part) => total += part.len(),
-                Err(refused) => {
-                    let refused = *refused;
-                    drop((parts, parts_held));
-                    return Err(refused);
-                }
-            }
-        }
+        let mut list = Reservation::new(budget);
+        list.charge(
+            count.saturating_mul(size_of::<(Result<Scratch<'_, u64>, PartStop>, usize)>()),
+        )?;
+        // The chunks through [`Parts`]: refused only where they are, run one at a time.
+        let parts = Parts::new(count, budget, &cancelled);
+        let chunks: Result<Vec<_>, PartStop> = parts.run(|part| {
+            let start = part.index() * PARALLEL_EXPRESSION_ROWS;
+            let chunk = &found[start..(start + PARALLEL_EXPRESSION_ROWS).min(found.len())];
+            Ok(kept_literals(part.budget(), chunk, known, largest, &holds)?)
+        });
+        let chunks = match chunks {
+            Ok(chunks) => chunks,
+            // Nothing, which the query's next check ends.
+            Err(PartStop::Cancelled) => return Ok(ChargedVec::new(budget)),
+            Err(PartStop::Refused(refused)) => return Err(refused),
+            Err(PartStop::Other(never)) => match never {},
+        };
+        let total = chunks.iter().map(|chunk| chunk.len()).sum();
         let mut literals = ChargedVec::with_capacity(budget, total)?;
-        for part in parts.iter().flatten() {
-            literals.extend_from_slice(part)?;
+        for chunk in &chunks {
+            literals.extend_from_slice(chunk)?;
         }
-        drop((parts, parts_held));
+        drop((chunks, list));
         Ok(literals)
     }
 

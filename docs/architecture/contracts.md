@@ -51,6 +51,14 @@ observes process memory (`crates/nrese-exec/src/memory.rs:297`). Reserve before 
 and account old-plus-new transient buffers and nested owned payloads. Request parts share one envelope under the shared root. `Gauge` estimates and
 sampled `MemoryWatch` are not exact pre-allocation admission. See [resource lifetimes](../design/execution-core.md#execution-and-resource-lifetime).
 
+A parallel operator whose parts charge a query's budget runs them through `nrese_exec::parts::Parts`
+(`crates/nrese-exec/src/parts.rs`): grouped aggregation, the index join's chunks, a spatial filter's chunks, the
+index's group walks and the node count's two walks. The parts charge a budget beside the operator's that records
+no refusal (`Budget::unrecorded_beside`); on a refusal by the query's own limit they are let go, their rows
+counted included, and run again one at a time in index order, whose verdict is final and recorded. Cancellation
+wins; a refusal by the shared limit is final. A part takes its grant's and cache's share from the number of parts
+(at most 64), never from the pool, so the run one at a time is the run on one worker.
+
 Known bypasses:
 
 - `crates/nrese-store/src/statements.rs:212`: Pattern matching materializes decoded quads in a plain growing vector.

@@ -5338,39 +5338,52 @@ impl<'a> Context<'a> {
             budget: &self.budget,
             width: vars.len(),
             max_rows: self.max_rows(vars.len()),
-            produced: AtomicUsize::new(0),
             seeks: std::sync::Mutex::default(),
         };
         let token = self.cancellation.clone();
         let cancelled = move || token.as_ref().is_some_and(CancellationToken::is_cancelled);
         let rows = result.table.len();
         let out = if rows < 2 * PROBE_CHUNK {
-            probe.rows(0..rows, &cancelled)
+            let produced = Cell::new(0);
+            let count = |rows: usize| {
+                produced.set(produced.get() + rows);
+                produced.get()
+            };
+            probe.rows(&self.budget, 0..rows, &cancelled, &count)
         } else {
             // The chunks' lists (their results, then their tables and their charges apart,
             // then the tables joined) and each chunk's own column list and row buffer, a
             // column header and a value a column, charged first: the chunks grow with the
             // input's rows.
             let chunks = rows.div_ceil(PROBE_CHUNK);
-            let entry = size_of::<Result<(IdTable, Reservation<&Budget>), ProbeStop>>();
+            type Chunk<'r> = Result<(IdTable, Reservation<&'r Budget>), PartStop<ProbeStop>>;
+            let entry = size_of::<(Chunk<'_>, usize)>();
             let columns = vars.len() * (size_of::<Vec<u64>>() + size_of::<u64>());
             let mut lists = Reservation::new(&*self.budget);
             match lists.charge(chunks.saturating_mul(4 * entry + columns)) {
                 Err(exceeded) => Err(ProbeStop::Memory(exceeded)),
                 Ok(()) => {
-                    let parts: Vec<Result<_, ProbeStop>> = (0..chunks)
-                        .into_par_iter()
-                        .map(|i| {
-                            probe.rows(
-                                i * PROBE_CHUNK..((i + 1) * PROBE_CHUNK).min(rows),
-                                &cancelled,
-                            )
-                        })
-                        .collect();
-                    parts
-                        .into_iter()
-                        .collect::<Result<Vec<_>, ProbeStop>>()
-                        .and_then(|parts| probe.concat(parts))
+                    // The chunks through [`Parts`]: their rows counted as their own, let go
+                    // with them where they run again one at a time.
+                    let parts = Parts::new(chunks, &self.budget, &cancelled);
+                    let joined = parts.run(|part| {
+                        let i = part.index();
+                        let range = i * PROBE_CHUNK..((i + 1) * PROBE_CHUNK).min(rows);
+                        let count = |rows| part.count_rows(rows);
+                        probe
+                            .rows(part.budget(), range, &cancelled, &count)
+                            .map_err(|stop| match stop {
+                                ProbeStop::Cancelled => PartStop::Cancelled,
+                                ProbeStop::Memory(exceeded) => PartStop::Refused(exceeded),
+                                ProbeStop::TooManyRows => PartStop::Other(ProbeStop::TooManyRows),
+                            })
+                    });
+                    let joined = joined.map_err(|stop| match stop {
+                        PartStop::Cancelled => ProbeStop::Cancelled,
+                        PartStop::Refused(exceeded) => ProbeStop::Memory(exceeded),
+                        PartStop::Other(stop) => stop,
+                    });
+                    joined.and_then(|parts| probe.concat(parts))
                 }
             }
         };
@@ -5800,14 +5813,14 @@ impl<'a> Context<'a> {
     /// Every aggregate of every group (`members` lists each group's rows), in parallel
     /// chunks of groups for large inputs ([`Parts`]: refused only where the chunks, run one
     /// at a time, are). The terms the aggregation keeps are charged as they are made
-    /// ([`aggregate::Kept`]); with the results comes their charge, which the caller drops
-    /// once it let them go.
+    /// ([`aggregate::Kept`]); with the results comes their charge, a reservation per chunk,
+    /// which the caller drops once it let them go.
     fn aggregate_groups(
         &self,
         solutions: &Solutions,
         members: &[Vec<usize>],
         aggregates: &[(Variable, AggregateExpression)],
-    ) -> NativeResult<(Vec<Vec<Agg>>, Reservation)> {
+    ) -> NativeResult<(Vec<Vec<Agg>>, Vec<Reservation>)> {
         let shared: &Arc<Budget> = &self.budget;
         // The aggregates of `groups`, with their results' charge; the refusal that ended
         // them, if one did.
@@ -5842,7 +5855,7 @@ impl<'a> Context<'a> {
             let out = aggregate(&aggregator, &kept, members)
                 .map_err(QueryEvaluationError::MemoryLimit)?;
             drop(aggregator);
-            return Ok((out, kept.results()));
+            return Ok((out, vec![kept.results()]));
         }
         // Chunks of groups holding about PARALLEL_EXPRESSION_ROWS rows each.
         let mut bounds = vec![0];
@@ -5864,11 +5877,13 @@ impl<'a> Context<'a> {
         let (snapshot, evaluator): (&Snapshot, _) = (&self.snapshot, &self.evaluator);
         let decodes = &self.decodes;
         // A part's aggregates, then their charge (dropped in that order).
-        let parts = Parts::new(bounds.len() - 1, &cancelled).run(|part| {
+        let parts = Parts::new(bounds.len() - 1, shared, &cancelled);
+        let parts = parts.run(|part| {
             let (start, end) = (bounds[part.index()], bounds[part.index() + 1]);
-            let decoder = Decoder::sharing(snapshot, computed, decodes, shared, part.shares());
+            let budget = part.shared_budget(shared);
+            let decoder = Decoder::sharing(snapshot, computed, decodes, &budget, part.shares());
             let term = |id: u64| decoder.term(id);
-            let kept = aggregate::Kept::new(shared, part.shares());
+            let kept = aggregate::Kept::new(&budget, part.shares());
             let aggregator = Aggregator {
                 evaluator,
                 term: &term,
@@ -5881,19 +5896,20 @@ impl<'a> Context<'a> {
             // Refused, the part's charge goes with `kept`.
             Ok((out?, kept.results()))
         });
-        let parts = parts.map_err(|stop| match stop {
+        let parts = parts.map_err(|stop: PartStop| match stop {
             PartStop::Refused(refused) => QueryEvaluationError::MemoryLimit(refused),
             PartStop::Cancelled => QueryEvaluationError::Cancelled,
+            PartStop::Other(never) => match never {},
         })?;
-        let (mut out, mut charge) = (
+        let (mut out, mut charges) = (
             Vec::with_capacity(members.len()),
-            Reservation::new(Arc::clone(shared)),
+            Vec::with_capacity(parts.len()),
         );
         for (part, held) in parts {
             out.extend(part);
-            charge.absorb(held);
+            charges.push(held);
         }
-        Ok((out, charge))
+        Ok((out, charges))
     }
 
     /// Ranks of `column`'s values in SPARQL's order. With `top = (k, descending)` only the
@@ -7332,13 +7348,11 @@ struct Probe<'a, 'b> {
     /// For a merged default graph of listed graphs, the graphs ([`Context::merge_set`]):
     /// the index's matches in other graphs are skipped.
     graphs: Option<&'a crate::dataset::GraphSet>,
-    /// The query's budget: each chunk's output and scratch are charged to it before they
-    /// grow.
+    /// The query's budget: the chunks' rows joined into one table are charged to it.
     budget: &'b Budget,
     width: usize,
-    /// Output rows allowed in total (the query's memory budget), and produced so far.
+    /// Output rows allowed in total (the query's memory budget).
     max_rows: usize,
-    produced: AtomicUsize,
     /// The index seeks of all chunks.
     seeks: std::sync::Mutex<nrese_engine::SeekStats>,
 }
@@ -7355,28 +7369,32 @@ impl<'b> Probe<'_, 'b> {
     /// for all of them: the keys ascend in its order (`probe_join`), so each probe seeks
     /// forward from the last instead of searching every run from the root. The matches
     /// of a key are kept flat, `positions.len()` values each: nothing is allocated per
-    /// match. The rows come with their charge.
-    fn rows(
+    /// match. The rows come with their charge, to `budget`; `produced` adds rows to the
+    /// join's count of them and gives the count then.
+    fn rows<'r>(
         &self,
+        budget: &'r Budget,
         rows: Range<usize>,
         cancelled: &(dyn Fn() -> bool + Sync),
-    ) -> Result<(IdTable, Reservation<&'b Budget>), ProbeStop> {
+        produced: &dyn Fn(usize) -> usize,
+    ) -> Result<(IdTable, Reservation<&'r Budget>), ProbeStop> {
         let table = self.table;
         let width = table.width();
         let stride = self.positions.len();
         // The reservation before the table: locals drop in reverse, the table first.
-        let mut held = Reservation::new(self.budget);
+        let mut held = Reservation::new(budget);
         let mut out = IdTable::new(self.width);
         let mut cursor = self.snapshot.probe_cursor(self.model);
         // The new variables' values of each match of the current key, and their number
         // (a pattern binding nothing new matches without values).
-        let mut matches = ChargedVec::new(self.budget);
+        let mut matches = ChargedVec::new(budget);
         let mut refused = None;
         let mut found = 0usize;
         // A key's distinct records of several values in a merged default graph
         // ([`distinct`]): scratch kept from key to key, charged only when it grows.
         let mut scratch = (self.scan.merged() && stride > 1)
-            .then(|| (ChargedVec::new(self.budget), ChargedVec::new(self.budget)));
+            .then(|| (ChargedVec::new(budget), ChargedVec::new(budget)));
+        let grow = |rows: usize| self.within_rows(produced(rows));
         // The rows `out` has room for: below it, a key's matches need no charge. A row a
         // key to start with.
         reserve_rows(&mut out, &mut held, rows.len(), usize::MAX).map_err(ProbeStop::Memory)?;
@@ -7394,7 +7412,7 @@ impl<'b> Probe<'_, 'b> {
                 if cancelled() {
                     return Err(ProbeStop::Cancelled);
                 }
-                self.grow(out.len() - counted)?;
+                grow(out.len() - counted)?;
                 counted = out.len();
             }
             let same_key = r > first
@@ -7454,12 +7472,12 @@ impl<'b> Probe<'_, 'b> {
             }
             // One key can match a whole index range: check within large fan-outs too.
             if out.len() - counted > 1 << 16 {
-                self.grow(out.len() - counted)?;
+                grow(out.len() - counted)?;
                 counted = out.len();
             }
         }
         finish(&cursor);
-        self.grow(out.len() - counted)?;
+        grow(out.len() - counted)?;
         Ok((out, held))
     }
 
@@ -7467,7 +7485,7 @@ impl<'b> Probe<'_, 'b> {
     /// goes with it.
     fn concat(
         &self,
-        parts: Vec<(IdTable, Reservation<&'b Budget>)>,
+        parts: Vec<(IdTable, Reservation<&Budget>)>,
     ) -> Result<(IdTable, Reservation<&'b Budget>), ProbeStop> {
         let rows: usize = parts.iter().map(|(part, _)| part.len()).sum();
         let mut held = Reservation::new(self.budget);
@@ -7480,8 +7498,8 @@ impl<'b> Probe<'_, 'b> {
         Ok((out, held))
     }
 
-    fn grow(&self, rows: usize) -> Result<(), ProbeStop> {
-        let total = self.produced.fetch_add(rows, AtomicOrdering::Relaxed) + rows;
+    /// Whether the join's `total` rows are within its rows allowed.
+    fn within_rows(&self, total: usize) -> Result<(), ProbeStop> {
         if total > self.max_rows {
             return Err(ProbeStop::TooManyRows);
         }

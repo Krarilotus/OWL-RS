@@ -30,13 +30,13 @@ mod triples;
 use std::ops::{Deref, Range};
 use std::sync::Arc;
 
-use rayon::prelude::*;
-
 use std::borrow::Cow;
 
 use keys::PackedKeys;
 use merge::SignedMerge;
-use nrese_exec::{Budget, BudgetExceeded, ChargedVec, Reservation};
+use nrese_exec::{
+    Budget, BudgetExceeded, ChargedVec, NEVER_CANCELLED, PartStop, Parts, Reservation,
+};
 pub(crate) use run::Forms;
 use run::{PermutationRun, Run};
 
@@ -170,12 +170,14 @@ const PART_BLOCK: usize = 64;
 /// at most `2(S + k) + 4`, the slab and the finished parts at most `pC + 2k`. That is
 /// `3S + 5k + pC + 4` groups, within `5·keys + (4 + C)·parts + 4`, as each run's slab and
 /// parts are dropped before the next run is walked (its `4·parts`, the parts' first vectors
-/// before the slab, is now a margin).
+/// before the slab, is now a margin); and beside them the parts' lists, [`PART_LISTS`] bytes
+/// a part.
 pub(crate) fn group_walk_peak(keys: usize, parts: usize) -> usize {
     keys.saturating_mul(5)
         .saturating_add(parts.saturating_mul(4 + PART_BLOCK))
         .saturating_add(4)
         .saturating_mul(size_of::<(u64, i64)>())
+        .saturating_add(parts.saturating_mul(PART_LISTS))
 }
 
 /// The groups up to which a walk whose large runs could go in parallel parts is walked
@@ -252,9 +254,14 @@ enum Part<'b> {
     Owned(ChargedVec<(u64, i64), &'b Budget>),
 }
 
+/// What a parallel part of a group walk adds to the walk's lists, charged before the parts
+/// start: its block's lock, its entry in [`Parts`]' list of outcomes, and its entry in the
+/// list of the parts collected.
+const PART_LISTS: usize = size_of::<std::sync::Mutex<&'static mut [(u64, i64)]>>()
+    + size_of::<(Result<Part<'static>, PartStop>, usize)>()
+    + size_of::<Part<'static>>();
+
 const _: () = assert!(GROUP_PART.is_multiple_of(keys::BLOCK));
-const _: () =
-    assert!(size_of::<Part<'static>>() <= size_of::<ChargedVec<(u64, i64), &'static Budget>>());
 
 #[derive(Debug, Clone, Default)]
 pub(crate) struct IndexVersion<R = Arc<Run>> {
@@ -1014,21 +1021,29 @@ impl<R: RunReference> IndexVersion<R> {
             // Each part writes its groups into its block of one slab, charged here, serially;
             // only a part past its block grows a vector of its own ([`PART_BLOCK`]). A count
             // of blocks no vector can hold saturates, and the slab is refused, typed.
-            let blocks = (cuts.len() - 1).saturating_mul(PART_BLOCK);
+            let count = cuts.len() - 1;
+            let blocks = count.saturating_mul(PART_BLOCK);
             let mut slab = ChargedVec::<(u64, i64), _>::with_capacity(budget, blocks)?;
             slab.resize(blocks, (0, 0))?;
-            // The refusal of the first part in cut order that was refused is kept beside the
-            // parts, so each part collected is no larger than its vector was ([`Part`]). Which
-            // one is returned doesn't hang on the order the refused parts end in: its `shared`
-            // tells a request's limit from the server's.
-            let refused = std::sync::Mutex::new(None::<(usize, BudgetExceeded)>);
-            let mut parts = Vec::new();
-            cuts.par_windows(2)
-                .zip(slab.par_chunks_mut(PART_BLOCK))
-                .enumerate()
-                .map(|(at, (cut, block))| {
-                    let (mut len, mut own, mut refusal) = (0, ChargedVec::new(budget), None);
-                    perm.keys.groups(cut[0], cut[1], position, |value, i, j| {
+            // The parts' lists, charged first ([`PART_LISTS`]).
+            let mut lists = Reservation::new(budget);
+            lists.charge(count.saturating_mul(PART_LISTS))?;
+            // Each part writes into its own block, behind a lock only it takes.
+            let slots: Vec<std::sync::Mutex<&mut [(u64, i64)]>> = slab
+                .chunks_mut(PART_BLOCK)
+                .map(std::sync::Mutex::new)
+                .collect();
+            // The parts through [`Parts`]: refused only where they are, walked one at a time
+            // in cut order, that refusal the first in cut order. A part refused gives up its
+            // own vector at once.
+            let walk_parts = Parts::new(count, budget, NEVER_CANCELLED);
+            let walked = walk_parts.run(|part| {
+                let at = part.index();
+                let mut block = slots[at].lock().unwrap_or_else(|p| p.into_inner());
+                let block: &mut [(u64, i64)] = &mut block;
+                let (mut len, mut own, mut refusal) = (0, ChargedVec::new(part.budget()), None);
+                perm.keys
+                    .groups(cuts[at], cuts[at + 1], position, |value, i, j| {
                         let count = (j - i) as i64 - 2 * perm.tombstones_in(i, j) as i64;
                         if let Some(slot) = block.get_mut(len) {
                             *slot = (value, count);
@@ -1037,23 +1052,21 @@ impl<R: RunReference> IndexVersion<R> {
                             overflow_then_push(&mut own, block, group, &mut refusal);
                         }
                     });
-                    if let Some(error) = refusal {
-                        let mut first = refused.lock().unwrap_or_else(|p| p.into_inner());
-                        if first.as_ref().is_none_or(|&(before, _)| at < before) {
-                            *first = Some((at, error));
-                        }
-                    }
-                    match own.is_empty() {
-                        true => Part::Inline(len),
-                        false => Part::Owned(own),
-                    }
+                if let Some(error) = refusal {
+                    return Err(PartStop::Refused(error));
+                }
+                Ok(match own.is_empty() {
+                    true => Part::Inline(len),
+                    false => Part::Owned(own),
                 })
-                .collect_into_vec(&mut parts);
-            // That refusal, once every part has ended; the slab and the parts' own vectors are
-            // released as they drop.
-            if let Some((_, error)) = refused.into_inner().unwrap_or_else(|p| p.into_inner()) {
-                return Err(error);
-            }
+            });
+            drop(slots);
+            // The slab and the parts' own vectors are released as they drop.
+            let parts = walked.map_err(|stop: PartStop| match stop {
+                PartStop::Refused(error) => error,
+                PartStop::Cancelled => unreachable!("a walk is never cancelled"),
+                PartStop::Other(never) => match never {},
+            })?;
             // A part's groups: its block's first `len`, or its own vector, never an unused
             // slot.
             let each_part = || {

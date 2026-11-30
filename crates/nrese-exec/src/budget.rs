@@ -580,6 +580,33 @@ impl Budget {
     pub fn limit(&self) -> usize {
         self.limit
     }
+    /// A budget beside this one whose refusals neither it nor any level above records: an
+    /// optional part ([`Envelope::optional_part`]) of the envelope this is an unlimited part
+    /// of, so that it charges the same levels, with the same room and grant cap. `None` for
+    /// any other budget (an envelope, a root, a part with a limit of its own). For work that
+    /// runs again, charging this budget, where it is refused ([`crate::Parts`]).
+    pub fn unrecorded_beside(&self) -> Option<Budget> {
+        match &self.parent {
+            Some(Parent::Envelope(envelope)) if self.limit == usize::MAX => {
+                Some(envelope.optional_part())
+            }
+            _ => None,
+        }
+    }
+
+    /// Records a refusal here and above, as a charge refused here records one: for a refusal
+    /// judged on a budget beside this one that recorded none ([`Self::unrecorded_beside`]).
+    pub(crate) fn record_refusal(&self) {
+        // Before the credit is returned: see `add_credit`.
+        self.refused.store(true, Ordering::SeqCst);
+        self.return_credit();
+        if let Some(Parent::Envelope(envelope)) = &self.parent
+            && !self.optional
+        {
+            envelope.record_refusal();
+        }
+    }
+
     /// Whether a charge can ever fail: a finite limit here or above.
     pub fn is_bounded(&self) -> bool {
         self.limit != usize::MAX
