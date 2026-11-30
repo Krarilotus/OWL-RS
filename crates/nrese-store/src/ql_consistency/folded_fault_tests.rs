@@ -20,6 +20,12 @@ thread_local! {
     static FAULT: Cell<Option<Fault>> = const { Cell::new(None) };
 }
 
+/// Allow the reference comparison to see deliberately damaged classifier inputs.
+#[cfg(debug_assertions)]
+pub(super) fn changed_classifier_inputs() -> bool {
+    matches!(FAULT.get(), Some(Fault::Readings | Fault::Vocabulary))
+}
+
 pub(super) fn ontology(mut ontology: Ontology) -> Ontology {
     if FAULT.get() == Some(Fault::GraphSources) {
         let at = ontology

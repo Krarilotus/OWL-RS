@@ -350,10 +350,7 @@ impl StoreWide {
             }
         }
         #[cfg(debug_assertions)]
-        assert_eq!(
-            classified, self.folded_statements,
-            "the classifier and mapper must fold the same number of asserted quads"
-        );
+        self.check_folded_count(classified);
         for (owner, data) in std::mem::take(&mut self.admission.data) {
             check_stop(stop)?;
             self.read_data(
@@ -367,6 +364,18 @@ impl StoreWide {
             )?;
         }
         Ok(())
+    }
+
+    #[cfg(debug_assertions)]
+    fn check_folded_count(&self, classified: usize) {
+        #[cfg(test)]
+        if faults::changed_classifier_inputs() {
+            return;
+        }
+        assert_eq!(
+            classified, self.folded_statements,
+            "the classifier and mapper must fold the same number of asserted quads"
+        );
     }
 
     #[allow(clippy::too_many_arguments)]
