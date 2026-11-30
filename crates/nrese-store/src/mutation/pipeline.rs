@@ -443,7 +443,7 @@ impl MutationPipeline {
                 let dl = self.store.dl();
                 let treatments = &self.store.config().dl.treatments;
                 let undecided = (ql.is_none() && dl.active())
-                    .then(|| dl.undecided_after(&tx, lists_left_out, treatments))
+                    .then(|| dl.undecided_after(&tx, lists_left_out, treatments, &stop))
                     .flatten();
                 let full = || {
                     let count = match violations.complete() {

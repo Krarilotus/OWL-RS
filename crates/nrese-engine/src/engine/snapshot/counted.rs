@@ -94,7 +94,9 @@ impl CountedSnapshot {
         Some(Ended::new(quads, visit))
     }
 
-    /// [`Snapshot::scan_range_in`], counted as [`Self::quads`]; `None` as there.
+    /// [`Snapshot::scan_range_in`] of the asserted model, counted as [`Self::quads`]; `None` as
+    /// there, and for any other model before any planning: an inferred read's plan may build an
+    /// equality class, which this read doesn't count.
     pub fn scan_range<'a>(
         &'a self,
         model: ReadModel,
@@ -103,6 +105,9 @@ impl CountedSnapshot {
         [low, high]: [TermId; 2],
         visit: Visitor<'a>,
     ) -> Option<impl Iterator<Item = Result<EncodedQuad, Stopped>> + use<'a>> {
+        if !matches!(model, ReadModel::Asserted) {
+            return None;
+        }
         let quads =
             (self.snapshot).scan_range_visited(model, pattern, permutation, [low, high], visit)?;
         Some(Ended::new(quads, visit))

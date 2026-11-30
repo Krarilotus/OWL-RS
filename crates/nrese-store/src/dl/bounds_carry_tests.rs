@@ -403,7 +403,7 @@ fn deleting_many_values_in_one_commit_does_bounded_carry_over_work() {
         assert!(tx.remove(value(i).as_ref()));
     }
     let before = get(Site::ScanSteps);
-    let _ = store.dl().bounds.keeps_route(&tx, false);
+    let _ = store.dl().bounds.keeps_route(&tx, false, &|| false);
     let steps = get(Site::ScanSteps) - before;
     assert!(
         steps <= 20 * VALUES as u64,

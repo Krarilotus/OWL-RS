@@ -106,19 +106,51 @@ impl<'a> Probe<'a> {
         })
     }
 
-    fn has_type(&self, snapshot: &Snapshot, subject: TermId, class: TermId) -> Option<bool> {
-        let Some(rdf_type) = self.rdf_type else {
-            return Some(false);
-        };
+    /// Whether an asserted statement `subject predicate object` is in `snapshot`, in any
+    /// graph, either end open where `None`; `None` where unknown.
+    pub(super) fn exists(
+        &self,
+        snapshot: &Snapshot,
+        subject: Option<TermId>,
+        predicate: TermId,
+        object: Option<TermId>,
+    ) -> Option<bool> {
         let pattern = QuadPattern {
-            subject: Some(subject),
-            predicate: Some(rdf_type),
-            object: Some(class),
+            subject,
+            predicate: Some(predicate),
+            object,
             ..QuadPattern::all()
         };
         self.bounded(snapshot, |counted, visit| {
             counted.exists(ReadModel::Asserted, &pattern, visit)
         })
+    }
+
+    /// The subjects of the first `limit` asserted statements `? predicate object`, in any
+    /// graph; `None` where unknown.
+    pub(super) fn subjects(
+        &self,
+        snapshot: &Snapshot,
+        predicate: TermId,
+        object: TermId,
+        limit: usize,
+    ) -> Option<Vec<TermId>> {
+        let pattern = QuadPattern {
+            predicate: Some(predicate),
+            object: Some(object),
+            ..QuadPattern::all()
+        };
+        self.bounded(snapshot, |counted, visit| {
+            let found = counted.quads(ReadModel::Asserted, &pattern, visit);
+            found.take(limit).map(|q| q.map(|q| q.subject)).collect()
+        })
+    }
+
+    fn has_type(&self, snapshot: &Snapshot, subject: TermId, class: TermId) -> Option<bool> {
+        let Some(rdf_type) = self.rdf_type else {
+            return Some(false);
+        };
+        self.exists(snapshot, Some(subject), rdf_type, Some(class))
     }
 
     /// Whether `subject` has one of the mapper's declaring types of `kind`; `None` where
@@ -221,11 +253,4 @@ pub(super) fn rl_literal(snapshot: &Snapshot, object: TermId) -> bool {
         Some(Term::Literal(value)) => nrese_owl::profile::rl_datatype(value.datatype().as_str()),
         _ => false,
     }
-}
-
-/// Whether the profile judges a statement with `object` outside OWL 2 RL on its own: an
-/// object of the literal side ([`Probe::first_value`]) that [`rl_literal`] doesn't admit.
-/// Deleting one may remove the last reason the ontology is outside RL.
-pub(super) fn outside_rl(snapshot: &Snapshot, object: TermId) -> bool {
-    !matches!(object.kind(), TermKind::Iri | TermKind::BlankNode) && !rl_literal(snapshot, object)
 }
