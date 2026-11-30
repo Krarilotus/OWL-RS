@@ -445,6 +445,22 @@ impl QlAssessment {
         }
     }
 
+    #[cfg(test)]
+    fn assert_questions(&self, expected: &Self, at: &Snapshot, questions: &[nrese_rdf::Triple]) {
+        for triple in questions {
+            assert_eq!(
+                self.named_class(at, triple, &|| false).unwrap(),
+                expected.named_class(at, triple, &|| false).unwrap(),
+                "positive answer for {triple}"
+            );
+            assert_eq!(
+                self.refute(at, triple, &|| false).unwrap(),
+                expected.refute(at, triple, &|| false).unwrap(),
+                "refutation for {triple}"
+            );
+        }
+    }
+
     pub(crate) fn status(&self) -> crate::ConsistencyStatus {
         use crate::ConsistencyStatus;
         match &self.decision {

@@ -171,19 +171,11 @@ fn remote_inputs_and_graph_copies_match_the_stored_read() {
             let actual = decide_with_config(&at, binding(), &cfg, None).unwrap();
             let expected = stored::reference(&at, binding(), &cfg, None).unwrap();
             actual.assert_reference(&expected, &at);
-            for question in parse(":a a :A, :C . :a :d 2 . :a :p :c .") {
-                let triple = nrese_rdf::Triple::from(question);
-                assert_eq!(
-                    actual.named_class(&at, &triple, &|| false).unwrap(),
-                    expected.named_class(&at, &triple, &|| false).unwrap(),
-                    "positive answer for {triple}"
-                );
-                assert_eq!(
-                    actual.refute(&at, &triple, &|| false).unwrap(),
-                    expected.refute(&at, &triple, &|| false).unwrap(),
-                    "refutation for {triple}"
-                );
-            }
+            let questions = parse(":a a :A, :C . :a :d 2 . :a :p :c .")
+                .into_iter()
+                .map(nrese_rdf::Triple::from)
+                .collect::<Vec<_>>();
+            actual.assert_questions(&expected, &at, &questions);
             tx.commit().unwrap();
         }
     }

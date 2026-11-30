@@ -33,6 +33,10 @@ fn replay(mixed: usize, deletions: usize, shortcut_floor: usize, hub_degree: usi
     let (mut fresh_reads, mut fresh_with_witness) = (0, 0);
     let mut declined_local = BTreeMap::<_, usize>::new();
     let budget = Budget::unlimited();
+    let questions = tests::raw_quads(":x a :A, :C ; :p :y ; :d 1 .")
+        .into_iter()
+        .map(nrese_rdf::Triple::from)
+        .collect::<Vec<_>>();
     for (stream, count, deletion_only) in [(3, mixed, false), (4, deletions, true)] {
         for index in 0..count {
             let seed = generate::seed(stream, index);
@@ -124,6 +128,8 @@ fn replay(mixed: usize, deletions: usize, shortcut_floor: usize, hub_degree: usi
                 let same = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     fresh.assert_reference(&reference, &pending);
                     next.assert_reference(&reference, &pending);
+                    fresh.assert_questions(&reference, &pending, &questions);
+                    next.assert_questions(&reference, &pending, &questions);
                     assert_oracle(&next, &pending, binding());
                 }));
                 assert!(same.is_ok(), "seed {seed}, batch {batch}");
@@ -186,12 +192,6 @@ pub(super) fn assert_oracle(assessment: &QlAssessment, at: &Snapshot, binding: B
         .all_keys(&compiled, &mut expected, &|| false, |_, _| {})
         .unwrap();
     assert_eq!(assessment.supports, expected);
-}
-
-fn assert_hubs(next: &QlAssessment, fresh: &QlAssessment, at: &Snapshot) {
-    if let (Some(next), Some(fresh)) = (&next.state, &fresh.state) {
-        next.assert_hub_records(fresh, at);
-    }
 }
 
 /// Every generated spelling denotes 1. Class and annotation edits cannot
