@@ -212,3 +212,63 @@ fn a_property_with_many_node_values_keeps_the_route_without_a_read() {
         assert_eq!(record_difference(&store), None, "{change}");
     }
 }
+
+/// Spec (D16-1327 C1): the carry-over's kind of a property, by index seeks, is the whole
+/// reader's on the same pending state, across graphs, past any sample's count, and back.
+#[test]
+fn indexed_property_kind_matches_the_pending_mapper() {
+    use nrese_owl::Axiom;
+    use nrese_rdf::{Literal, NamedNode, Quad};
+
+    let iri = |local: &str| NamedNode::new_unchecked(format!("urn:case:{local}"));
+    let (store, pipeline) = open();
+    update(
+        &pipeline,
+        &format!(
+            "PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#> \
+             INSERT DATA {{ {SENTINEL} :p rdfs:domain :C . }}"
+        ),
+    );
+    let mut tx = store.engine().transaction();
+    let property = tx.lookup(iri("p").as_ref().into()).unwrap();
+    let check = |tx: &nrese_engine::Transaction<'_>, expected| {
+        let pending = tx.pending_snapshot();
+        let ontology = super::super::source::read_snapshot(
+            &pending,
+            Arc::new(nrese_exec::Budget::unlimited()),
+            &Default::default(),
+        )
+        .unwrap();
+        assert!(ontology.axioms.iter().any(|axiom| match axiom {
+            Axiom::DataPropertyDomain(p, _) => expected && *p == property.raw(),
+            Axiom::ObjectPropertyDomain(p, _) => !expected && p.named() == property.raw(),
+            _ => false,
+        }));
+        assert_eq!(
+            super::carry::property_kind(&pending, property),
+            Some(expected)
+        );
+    };
+    let literal = Quad::new(
+        iri("a"),
+        iri("p"),
+        Literal::new_simple_literal("value"),
+        iri("g1"),
+    );
+    let ordinary = |i| Quad::new(iri("a"), iri("p"), iri(&format!("object{i}")), iri("g2"));
+    check(&tx, false);
+    assert!(tx.insert(literal.as_ref()));
+    check(&tx, true);
+    for i in 0..40 {
+        assert!(tx.insert(ordinary(i).as_ref()));
+    }
+    check(&tx, false);
+    for i in 0..39 {
+        assert!(tx.remove(ordinary(i).as_ref()));
+    }
+    check(&tx, false);
+    assert!(tx.remove(ordinary(39).as_ref()));
+    check(&tx, true);
+    assert!(tx.remove(literal.as_ref()));
+    check(&tx, false);
+}

@@ -29,6 +29,28 @@ pub enum TermKind {
     Literal,
 }
 
+/// The inputs to the RDF mapper's property-kind decision. Uses span every statement
+/// of the source, before the reader distinguishes assertions from other statements.
+pub struct UseKindFacts {
+    pub predicate: TermKind,
+    pub declared_data: bool,
+    pub declared_object: bool,
+    pub literal_use: bool,
+    pub node_use: bool,
+}
+
+/// Whether a property reads as data from its effective declarations and uses.
+pub fn use_kind(facts: UseKindFacts) -> bool {
+    if facts.declared_data {
+        !facts.declared_object
+    } else {
+        !facts.declared_object
+            && facts.predicate == TermKind::Iri
+            && facts.literal_use
+            && !facts.node_use
+    }
+}
+
 /// The source's terms, as far as the mapping needs them.
 pub trait Terms {
     fn kind(&self, term: Term) -> TermKind;
@@ -686,6 +708,37 @@ pub const DECLARATION_KINDS: [(&str, EntityKind); 9] = [
     ),
 ];
 
+/// Types that supply the mapper's effective object-property declaration, in addition to
+/// `owl:ObjectProperty`. Functionality alone leaves the kind to declarations and uses.
+pub const OBJECT_PROPERTY_CHARACTERISTIC_CLASSES: [&str; 6] = [
+    Vocabulary::iri("owl_inverse_functional"),
+    Vocabulary::iri("owl_reflexive"),
+    Vocabulary::iri("owl_irreflexive"),
+    Vocabulary::iri("owl_symmetric"),
+    Vocabulary::iri("owl_asymmetric"),
+    Vocabulary::iri("owl_transitive"),
+];
+
+/// OWL's own declarations of the top and bottom properties.
+pub const BUILTIN_LOGICAL_PROPERTIES: [(&str, EntityKind); 4] = [
+    (
+        Vocabulary::iri("owl_top_object_property"),
+        EntityKind::ObjectProperty,
+    ),
+    (
+        Vocabulary::iri("owl_bottom_object_property"),
+        EntityKind::ObjectProperty,
+    ),
+    (
+        Vocabulary::iri("owl_top_data_property"),
+        EntityKind::DataProperty,
+    ),
+    (
+        Vocabulary::iri("owl_bottom_data_property"),
+        EntityKind::DataProperty,
+    ),
+];
+
 /// The annotation properties OWL 2 builds in (Structural Specification §5.5): the reader
 /// reads a statement of one as an annotation, which gives its terms no kind.
 pub const BUILTIN_ANNOTATIONS: [&str; 9] = [
@@ -1078,14 +1131,7 @@ impl<'a> Reader<'a> {
         let v = self.v;
         let kinds = self.declaration_kinds;
         // Characteristics other than functional make an object property.
-        let object_only = [
-            v.owl_inverse_functional,
-            v.owl_reflexive,
-            v.owl_irreflexive,
-            v.owl_symmetric,
-            v.owl_asymmetric,
-            v.owl_transitive,
-        ];
+        let object_only = OBJECT_PROPERTY_CHARACTERISTIC_CLASSES.map(|iri| self.terms.iri(iri));
         let statements = self.statements;
         for statement in statements {
             let [s, p, o] = statement.triple;
@@ -1117,13 +1163,8 @@ impl<'a> Reader<'a> {
             }
         }
         // The built-in properties are declared by OWL 2 itself.
-        for (property, kind) in [
-            (v.owl_top_object_property, EntityKind::ObjectProperty),
-            (v.owl_bottom_object_property, EntityKind::ObjectProperty),
-            (v.owl_top_data_property, EntityKind::DataProperty),
-            (v.owl_bottom_data_property, EntityKind::DataProperty),
-        ] {
-            if let Some(property) = property {
+        for (iri, kind) in BUILTIN_LOGICAL_PROPERTIES {
+            if let Some(property) = self.terms.iri(iri) {
                 let entry = self.declared.entry(property).or_default();
                 if !entry.contains(&kind) {
                     entry.push(kind);
@@ -1170,16 +1211,19 @@ impl<'a> Reader<'a> {
     /// Whether `property` is a data property: declared so, or undeclared and used with
     /// literals.
     fn is_data_property(&mut self, property: Term) -> bool {
-        if self.declared_as(property, EntityKind::DataProperty) {
-            return !self.declared_as(property, EntityKind::ObjectProperty);
+        let predicate = self.kind(property);
+        let declared_data = self.declared_as(property, EntityKind::DataProperty);
+        let declared_object = self.declared_as(property, EntityKind::ObjectProperty);
+        if predicate == TermKind::Iri && !declared_data && !declared_object {
+            self.report(Diagnostic::UndeclaredProperty { property });
         }
-        if self.declared_as(property, EntityKind::ObjectProperty)
-            || self.kind(property) != TermKind::Iri
-        {
-            return false;
-        }
-        self.report(Diagnostic::UndeclaredProperty { property });
-        self.used_with_literals.contains(&property) && !self.used_with_nodes.contains(&property)
+        use_kind(UseKindFacts {
+            predicate,
+            declared_data,
+            declared_object,
+            literal_use: self.used_with_literals.contains(&property),
+            node_use: self.used_with_nodes.contains(&property),
+        })
     }
 
     // Lists ----------------------------------------------------------------------------

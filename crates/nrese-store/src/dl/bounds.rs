@@ -52,6 +52,9 @@ mod lock_tests;
 #[path = "bounds_kinds_tests.rs"]
 mod kinds_tests;
 
+#[path = "bounds_carry.rs"]
+mod carry;
+
 #[cfg(test)]
 #[path = "bounds_carry_tests.rs"]
 mod carry_tests;
@@ -361,28 +364,45 @@ impl Kinds {
         found.next().is_some()
     }
 
-    /// Whether an asserted triple, inserted or deleted, leaves every term the kinds the
-    /// reader gave it, which it gives by use (`nrese_owl::profile::Signature`): a statement of
-    /// a SHACL property the reader read as SHACL content gives none (it has no OWL meaning),
-    /// nor one of a known annotation property that is no SHACL property; a SHACL property's
-    /// first content may change how the reader reads the whole source (`Ontology::shacl`), so
-    /// it reads again, whatever the property is declared; any other leaves the schema as it is,
-    /// names no class or property, and no name of the reserved vocabulary, which the reader
-    /// leaves out (`nrese_owl::diagnostics::reserved_name`), as subject or IRI object, and
-    /// its predicate is `rdf:type` with a known class, `owl:sameAs`, or a property known
-    /// only as the kind its object needs (a literal a data property, an IRI an object
-    /// property). A deleted value needs a property declared its kind ([`may_retype`]): one
-    /// that is data only by its literals may lose the last one, and its other axioms then
-    /// read it as an object property, and the other way round. A statement that names a
-    /// list's cell ([`Self::cell`]), an annotation too, is read, and so is one about the
-    /// ontology's node ([`header`]) but a known annotation property's.
-    fn keep(&self, tx: &impl PendingView, triple @ [s, p, o]: Triple, deleted: bool) -> bool {
+    /// Whether an asserted triple, inserted or deleted, leaves the kinds the reader gave
+    /// (`nrese_owl::profile::Signature`) and the RL route as they were, `pending` being the
+    /// commit's whole asserted state. Each arm accepts only by asking the fact's owner, and
+    /// any other edit is read:
+    /// - a statement of a SHACL property the reader read as content: the property still has
+    ///   an asserted statement ([`carry::shacl_use`]); its first content, or a statement that
+    ///   names one elsewhere, reaches [`reserved_named`] below;
+    /// - a known annotation property's, which is no SHACL property, and one the mapper lets
+    ///   name an annotation property (`nrese_owl::may_name_annotation`);
+    /// - any other leaves the schema as it is, names no class or property, and no name of the
+    ///   reserved vocabulary, as subject or IRI object, nor the ontology's node ([`header`]);
+    ///   its predicate is `rdf:type` with a known class, `owl:sameAs` between individuals, or
+    ///   a property of the kind its object needs whose kind by the mapper's own function is
+    ///   the same before and after ([`may_retype`]); a literal is one the profile admits
+    ///   (`nrese_owl::profile::rl_datatype` on its decoded datatype);
+    /// - a deleted one leaves its class or property a declaration or another plain assertion
+    ///   of the same kind ([`Self::assertion_witness`]).
+    ///
+    /// A statement that names a list's cell ([`Self::cell`]), an annotation too, is read.
+    fn keep(
+        &self,
+        tx: &impl PendingView,
+        pending: &Snapshot,
+        triple @ [s, p, o]: Triple,
+        deleted: bool,
+    ) -> bool {
+        use nrese_engine::TermKind;
+        use nrese_owl::EntityKind;
+
         let k = &self.signature;
         if self.cell(tx, s) || self.cell(tx, o) {
             return false;
         }
-        if self.shacl.contains(&p) || (k.annotations.contains(&p) && !named(tx, p, None)) {
-            return true;
+        let (predicate, object) = (TermId::from_raw(p), TermId::from_raw(o));
+        if self.shacl.contains(&p) {
+            return carry::shacl_use(pending, predicate);
+        }
+        if k.annotations.contains(&p) && !named(tx, p, None) {
+            return iri(tx, p).is_some_and(|iri| nrese_owl::may_name_annotation(&iri));
         }
         if changes_schema(tx, triple)
             || k.names.contains(&s)
@@ -391,19 +411,60 @@ impl Kinds {
         {
             return false;
         }
-        let iri = TermId::from_raw(o).kind() == nrese_engine::TermKind::Iri;
         if Some(p) == self.rdf_type {
             k.classes.contains(&o)
-        } else if !iri {
+                && (!deleted
+                    || carry::is_declared(pending, object, EntityKind::Class)
+                    || self.assertion_witness(
+                        tx,
+                        carry::first(pending, None, predicate, Some(object)),
+                    ))
+        } else if Some(p) == self.same_as {
+            object.kind() == TermKind::Iri && !k.names.contains(&o)
+        } else if object.kind() == TermKind::Iri {
+            !k.names.contains(&o)
+                && k.objects.contains(&p)
+                && !k.data.contains(&p)
+                && !may_retype(tx.base(), pending, predicate)
+                && (!deleted
+                    || carry::is_declared(pending, predicate, EntityKind::ObjectProperty)
+                    || self.assertion_witness(
+                        tx,
+                        carry::first_value(pending, predicate, TermKind::Iri, TermKind::Iri)
+                            .flatten(),
+                    ))
+        } else {
             k.data.contains(&p)
                 && !k.objects.contains(&p)
-                && !may_retype(tx, triple, deleted)
-                && (deleted || rl_literal(tx, o))
-        } else {
-            let property = k.objects.contains(&p) && !k.data.contains(&p);
-            let property = property && !may_retype(tx, triple, deleted);
-            !k.names.contains(&o) && (Some(p) == self.same_as || property)
+                && carry::rl_literal(pending, object)
+                && !may_retype(tx.base(), pending, predicate)
+                && (!deleted
+                    || k.declared_data.contains(&p)
+                    || self.assertion_witness(
+                        tx,
+                        carry::first_value(
+                            pending,
+                            predicate,
+                            TermKind::String,
+                            TermKind::DerivedInteger,
+                        )
+                        .flatten()
+                        .filter(|q| carry::rl_literal(pending, q.object)),
+                    ))
         }
+    }
+
+    /// Whether `quad`, the first asserted statement left of the deleted one's kind, is a
+    /// plain assertion, which gives its class or property that kind: an IRI subject that is
+    /// no name, no reserved name and not the ontology's node. A first one that isn't sends
+    /// the commit to the reader, without searching the rest of the row.
+    fn assertion_witness(&self, tx: &impl PendingView, quad: Option<EncodedQuad>) -> bool {
+        quad.is_some_and(|q| {
+            q.subject.kind() == nrese_engine::TermKind::Iri
+                && !self.signature.names.contains(&q.subject.raw())
+                && !reserved_named(tx, quad_triple(q))
+                && !header(tx, q.subject.raw())
+        })
     }
 }
 
@@ -425,21 +486,6 @@ fn header(tx: &impl PendingView, s: u64) -> bool {
     let base = tx.base();
     let mut found = base.quads_for_pattern_in(ReadModel::Asserted, &pattern);
     found.next().is_some()
-}
-
-/// Whether OWL 2 RL admits the literal `o`'s datatype (`nrese_owl::profile::rl_datatype`):
-/// every inline kind's is the map's but `xsd:date`'s; any other literal is read.
-fn rl_literal(tx: &impl PendingView, o: u64) -> bool {
-    match TermId::from_raw(o).kind() {
-        nrese_engine::TermKind::Date => false,
-        nrese_engine::TermKind::TypedLiteral => match tx.decode(TermId::from_raw(o)) {
-            Some(nrese_rdf::Term::Literal(l)) => {
-                nrese_owl::profile::rl_datatype(l.datatype().as_str())
-            }
-            _ => false,
-        },
-        _ => true,
-    }
 }
 
 /// U1's place on the RL route: not compiled.
@@ -617,42 +663,45 @@ impl Bounds {
             .as_ref()
             .filter(|s| s.revision == base)
             .and_then(|s| s.kinds.clone());
-        kinds.is_some_and(|kinds| route_kept(&kinds, tx, lists_left_out))
+        !lists_left_out && kinds.is_some_and(|kinds| route_kept(&kinds, tx, &tx.pending_snapshot()))
     }
 }
 
-/// Whether the commit `tx` keeps the RL route `kinds` was decided on: the closure it leaves
-/// leaves out no list axiom, no asserted change gives a term a new kind ([`Kinds::keep`]), and
-/// none is a reified triple ([`changes_reified`]).
-fn route_kept(kinds: &Kinds, tx: &impl PendingView, lists_left_out: bool) -> bool {
-    !lists_left_out
-        && tx.inserted().all(|q| kinds.keep(tx, quad_triple(q), false))
-        && tx.deleted().all(|q| kinds.keep(tx, quad_triple(q), true))
+/// Whether the commit `tx`, whose state is `pending`, keeps the RL route `kinds` was decided
+/// on: no asserted change gives a term a new kind or takes its last support
+/// ([`Kinds::keep`]), and none is a reified triple ([`changes_reified`]). The caller also
+/// checks that the closure leaves out no list axiom.
+fn route_kept(kinds: &Kinds, tx: &impl PendingView, pending: &Snapshot) -> bool {
+    tx.inserted()
+        .all(|q| kinds.keep(tx, pending, quad_triple(q), false))
+        && tx
+            .deleted()
+            .all(|q| kinds.keep(tx, pending, quad_triple(q), true))
         && !changes_reified(tx)
 }
 
 /// Whether the delta executor changes `upper` for `tx`'s asserted changes, which leave what
 /// the reader reads of the base as it was but for them: the transaction's part
 /// ([`probed_assertions`]) and U1's ([`upper_keeps`]).
-fn assertions_only(upper: &Upper, tx: &impl PendingView) -> bool {
-    probed_assertions(tx).is_some_and(|triples| upper_keeps(upper, &triples))
+fn assertions_only(upper: &Upper, tx: &impl PendingView, pending: &Snapshot) -> bool {
+    probed_assertions(tx, pending).is_some_and(|triples| upper_keeps(upper, &triples))
 }
 
 /// The delta's carry-over as far as the transaction tells it, which reads the engine and the
 /// dictionary: `tx`'s changed triples, inserted and deleted, where none has OWL's, RDF's or
 /// RDFS's vocabulary as predicate but `rdf:type` and `owl:sameAs` ([`vocabulary_predicate`]),
 /// names a reserved name or SHACL property ([`reserved_named`]) or says something about the
-/// ontology's node ([`header`]), no changed value may retype its property ([`may_retype`]),
-/// and none is a reified triple ([`changes_reified`]); `None` otherwise.
-fn probed_assertions(tx: &impl PendingView) -> Option<Vec<Triple>> {
+/// ontology's node ([`header`]), no changed statement's property changes its kind between
+/// the base and `pending` ([`may_retype`]), and none is a reified triple
+/// ([`changes_reified`]); `None` otherwise.
+fn probed_assertions(tx: &impl PendingView, pending: &Snapshot) -> Option<Vec<Triple>> {
     let triples: Vec<Triple> = tx.inserted().chain(tx.deleted()).map(quad_triple).collect();
-    let retypes = |q, deleted| may_retype(tx, quad_triple(q), deleted);
-    let probed = triples
-        .iter()
-        .all(|&t| !vocabulary_predicate(tx, t[1]) && !reserved_named(tx, t) && !header(tx, t[0]))
-        && !tx.inserted().any(|q| retypes(q, false))
-        && !tx.deleted().any(|q| retypes(q, true))
-        && !changes_reified(tx);
+    let probed = triples.iter().all(|&t| {
+        !vocabulary_predicate(tx, t[1])
+            && !reserved_named(tx, t)
+            && !header(tx, t[0])
+            && !may_retype(tx.base(), pending, TermId::from_raw(t[1]))
+    }) && !changes_reified(tx);
     probed.then_some(triples)
 }
 
@@ -720,7 +769,9 @@ fn changes_reified(tx: &impl PendingView) -> bool {
 
 /// How many nodes naming one subject as their `owl:annotatedSource` [`changes_reified`] checks
 /// per changed triple of it: so many annotated statements of one subject are rare, and past
-/// them a commit reads the ontology, as any other it can't carry over, once.
+/// them a commit reads the ontology, as any other it can't carry over, once. Kept (D16-1327
+/// C2(a)): no index answers the join of a node's three roles in a fixed number of seeks, and
+/// a commit past it reads, which is correct.
 const REIFIED_CANDIDATES: usize = 32;
 
 impl Bounds {
@@ -743,10 +794,16 @@ impl Bounds {
             .as_ref()
             .filter(|s| s.revision == base)
             .map(|s| s.kinds.clone());
+        if kinds.is_none() || !listed(tx) {
+            return false;
+        }
+        let Ok(pending) = tx.pending_snapshot_within(self.kept()) else {
+            return false;
+        };
         match kinds {
-            Some(Some(kinds)) => route_kept(&kinds, tx, false) && listed(tx),
+            Some(Some(kinds)) => route_kept(&kinds, tx, &pending),
             Some(None) => {
-                let Some(triples) = probed_assertions(tx).filter(|_| listed(tx)) else {
+                let Some(triples) = probed_assertions(tx, &pending) else {
                     return false;
                 };
                 let state = lock(&self.state);
@@ -988,7 +1045,8 @@ pub(crate) fn prepare(
     // On the RL route, a commit that gives no term a new kind leaves what the reader reads,
     // and so the route, as they were; any other is read again below.
     if let Some((Some(kinds), _)) = &current
-        && route_kept(kinds, tx, lists_left_out)
+        && !lists_left_out
+        && route_kept(kinds, tx, &pending)
     {
         return Preparation {
             base,
@@ -1006,7 +1064,7 @@ pub(crate) fn prepare(
         && reading.is_none_or(|id| !changed().any(|[s, p, o]| p == id.raw() && s != o));
     if let Some((None, upper)) = current {
         match upper.as_deref() {
-            Ok(upper) if stable_equality && assertions_only(upper, tx) => {
+            Ok(upper) if stable_equality && assertions_only(upper, tx, &pending) => {
                 let before = tx.base();
                 let inserted: Vec<Triple> = tx
                     .inserted()
@@ -1182,59 +1240,23 @@ fn named(tx: &impl PendingView, t: u64, reserved: Option<fn(&str) -> bool>) -> b
     }
 }
 
-/// Whether deleting (`deleted`) or inserting a statement may change its property's kind for
-/// the reader, which types an undeclared property by its uses, every statement of it counted
-/// (`nrese_owl::mapping`, `is_data_property`): a data property while it has a literal value
-/// and no other, an object property otherwise. So a deleted literal value of a property not
-/// declared a data property may be its last; and a value that is no literal, of a property
-/// not declared an object property, deleted may be its last other one, inserted its first,
-/// where the property has a literal value too (one the reader reads as no assertion, about
-/// the ontology's node for one: [`Kinds::keep`] and [`Upper::is_assertion`] refuse a
-/// property asserted with both). That literal is looked for among at most [`RETYPE_VALUES`]
-/// of its values in the base; past them, it may. An inserted literal makes a data property
-/// only of one with no value, which neither carry-over knows as one. Declared in the base:
-/// deleting a declaration is OWL's vocabulary, which both carry-overs refuse.
-/// `rdf:type` and `owl:sameAs` type no property.
-pub(crate) fn may_retype(tx: &impl PendingView, [_, p, o]: Triple, deleted: bool) -> bool {
-    let id = |iri: &str| tx.lookup(nrese_rdf::NamedNodeRef::new_unchecked(iri).into());
-    let (rdf_type, same_as) = (id(RDF_TYPE), id(OWL_SAME_AS));
-    let property = Some(TermId::from_raw(p));
-    if property == rdf_type || property == same_as {
+/// Whether `property`'s kind for the reader may differ between `base` and `pending`, each the
+/// whole asserted state: the mapper's own function (`nrese_owl::mapping::use_kind`) over
+/// existence facts each read by an index seek ([`carry::property_kind`]). Both directions
+/// follow from it: a first literal, a last one, a node value added and removed in one
+/// commit. An index that can't answer by range may. `rdf:type` and `owl:sameAs` type no
+/// property.
+fn may_retype(base: &Snapshot, pending: &Snapshot, property: TermId) -> bool {
+    if [RDF_TYPE, OWL_SAME_AS]
+        .iter()
+        .any(|iri| carry::lookup(pending, iri) == Some(property))
+    {
         return false;
     }
-    let literal = TermId::from_raw(o).kind().is_literal();
-    if literal && !deleted {
-        return false;
-    }
-    let kind = if literal {
-        "http://www.w3.org/2002/07/owl#DatatypeProperty"
-    } else {
-        "http://www.w3.org/2002/07/owl#ObjectProperty"
-    };
-    let base = tx.base();
-    let mut pattern = nrese_engine::QuadPattern::all();
-    (pattern.subject, pattern.predicate, pattern.object) = (property, rdf_type, id(kind));
-    let declared = pattern.predicate.is_some()
-        && pattern.object.is_some()
-        && (base.quads_for_pattern_in(ReadModel::Asserted, &pattern))
-            .next()
-            .is_some();
-    if declared || literal {
-        return !declared;
-    }
-    let mut pattern = nrese_engine::QuadPattern::all();
-    pattern.predicate = property;
-    let values: Vec<bool> = (base.quads_for_pattern_in(ReadModel::Asserted, &pattern))
-        .map(|q| q.object.kind().is_literal())
-        .take(RETYPE_VALUES + 1)
-        .collect();
-    values.len() > RETYPE_VALUES || values.contains(&true)
+    carry::property_kind(base, property)
+        .zip(carry::property_kind(pending, property))
+        .is_none_or(|(before, after)| before != after)
 }
-
-/// How many of an undeclared property's values [`may_retype`] looks through for a literal
-/// one, per changed value: past them a commit reads the ontology, as any other it can't
-/// carry over.
-const RETYPE_VALUES: usize = 32;
 
 /// Whether a changed statement may change the ontology's schema (and so U1's rules),
 /// judged without U1's signature: a blank node, OWL's, RDF's or RDFS's vocabulary as
