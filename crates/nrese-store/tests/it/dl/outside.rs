@@ -654,15 +654,29 @@ fn fails(class: &str) -> bool {
         || class.starts_with("unexpected-refusal-")
 }
 
-/// The words a commit's undecided refusal gives for `why` ([`WhyUndecided::text`]). Its typed
-/// cause is `ReadsDifferently` whether OWL 2 DL may read the data otherwise or the check ran
-/// out of its budget, so only the reason's own words, the store's, tell the two apart.
-fn words(why: WhyUndecided) -> String {
-    let text = why.text(0);
-    let reason = text
-        .split_once(", and ")
-        .and_then(|(_, r)| r.split_once("; this release"));
-    reason.map_or(text.clone(), |(reason, _)| reason.to_owned())
+/// Whether a commit's undecided refusal `detail` gives `why` in the store's own words
+/// ([`WhyUndecided::text`]), for any count of clashes. Its typed cause is `ReadsDifferently`
+/// whether OWL 2 DL may read the data otherwise or the check ran out of its budget, so only
+/// the reason's own words tell the two apart. The count is where the texts for one and for
+/// two clashes differ: the words before it and after it must both be there, digits between.
+fn gives(detail: &str, why: WhyUndecided) -> bool {
+    let (one, two) = (why.text(1), why.text(2));
+    let head = one
+        .bytes()
+        .zip(two.bytes())
+        .take_while(|(a, b)| a == b)
+        .count();
+    if head == one.len() && head == two.len() {
+        return detail.contains(&one);
+    }
+    let tail = one.bytes().rev().zip(two.bytes().rev());
+    let tail = tail.take_while(|(a, b)| a == b).count();
+    let (before, after) = (&one[..head], &one[one.len() - tail..]);
+    detail.match_indices(before).any(|(at, _)| {
+        let rest = &detail[at + before.len()..];
+        let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
+        digits > 0 && rest[digits..].starts_with(after)
+    })
 }
 
 /// Whether `reasoner` repeats itself on the rows of `rows` it and the store's answer `a`
@@ -958,18 +972,22 @@ impl Case {
                 // reads the case otherwise than the rules, only with a punned name or an
                 // annotation property's axiom. Every kind and cause is matched by name, so a
                 // new one fails the build here; one that isn't a refusal under `owl2-dl`
-                // fails the run under its own name, an error that isn't a refusal as such.
+                // fails the run under its own name, an error that isn't a refusal as such, and
+                // an undecided refusal that gives neither of OWL 2 DL's reasons as its own.
                 let pun = |g: &Group| g.tag == "annotation" || g.tag.starts_with("pun-");
-                let unfounded = |reason| why.contains(&words(reason)) && !self.kept(skip).any(pun);
+                let guarded = self.kept(skip).any(pun);
                 let unexpected = |cause: &str| format!("unexpected-refusal-{cause}");
                 let class = match kind {
                     Failed::Refused(RejectKind::Inconsistent) => class.to_owned(),
                     Failed::Refused(RejectKind::Undecided(cause)) => match cause {
                         UndecidedCause::ReadsDifferently => {
-                            if unfounded(WhyUndecided::ReadsDifferently) {
-                                "undecided-unfounded".into()
-                            } else if unfounded(WhyUndecided::Unchecked) {
-                                "undecided-unchecked".into()
+                            let reads = gives(why, WhyUndecided::ReadsDifferently);
+                            let unchecked = gives(why, WhyUndecided::Unchecked);
+                            if !reads && !unchecked {
+                                "undecided-unmatched-reason".into()
+                            } else if !guarded {
+                                ["undecided-unchecked", "undecided-unfounded"][reads as usize]
+                                    .into()
                             } else if class == "reference-undecided" {
                                 "declined-no-answer".into()
                             } else {
@@ -1303,10 +1321,10 @@ fn planted_answers_are_judged_by_kind_and_label() {
     // A refusal planted as the store gives it ([`store`]), by its typed kind.
     let refused = |kind| Err((Failed::Refused(kind), "planted".to_owned(), String::new()));
     let reads_differently = RejectKind::Undecided(UndecidedCause::ReadsDifferently);
-    assert_eq!(
-        verdict(&[], &refused(reads_differently)),
-        "declined-consistent"
-    );
+    // One that gives neither of OWL 2 DL's reasons fails as such, never as declined.
+    let unmatched = verdict(&[], &refused(reads_differently));
+    assert_eq!(unmatched, "undecided-unmatched-reason");
+    assert!(fails(&unmatched));
     assert_eq!(
         verdict(&[], &refused(RejectKind::Inconsistent)),
         "wrong-refusal"
@@ -1414,9 +1432,10 @@ fn planted_answers_are_judged_by_kind_and_label() {
     assert_eq!(v[0].1, "unsound-wrong", "{v:?}");
     assert!(v[0].2.ends_with("1 reasked alone: same"), "{v:?}");
     let plain: BTreeSet<usize> = (1..case.groups.len()).collect();
-    // Both of OWL 2 DL's reasons arrive as the one typed cause, in the store's own words.
+    // Both of OWL 2 DL's reasons arrive as the one typed cause, in the store's own words,
+    // with any count of clashes.
     let mut declined = |why: WhyUndecided| {
-        let detail = format!("{}; the write is refused.", why.text(1));
+        let detail = format!("{}; the write is refused.", why.text(12));
         let got = Err((Failed::Refused(reads_differently), detail, String::new()));
         let v = case.verdicts(&plain, &[], &got, &mut nothing, "hermit", None);
         v[0].1.clone()
