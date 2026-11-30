@@ -25,7 +25,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use rayon::prelude::*;
 
-use crate::{Budget, BudgetExceeded};
+use crate::{Budget, BudgetExceeded, Reservation};
 
 /// What a part's grant or cache divides its budget's spare by ([`PartRun::shares`]) where an
 /// operator has more parts: as many as run at once on a pool of that many threads.
@@ -53,8 +53,10 @@ pub const NEVER_CANCELLED: &(dyn Fn() -> bool + Sync) = &|| false;
 pub struct Parts<'c> {
     count: usize,
     operator: &'c Budget,
-    /// What the parallel phase charges ([`Budget::unrecorded_beside`]).
-    beside: Option<Arc<Budget>>,
+    /// What the parallel phase charges ([`Budget::unrecorded_beside`]), held here.
+    beside: Option<Budget>,
+    /// Or held shared ([`Self::sharing`]), with the charge of its allocation on `operator`.
+    shared: Option<(Arc<Budget>, Reservation<&'c Budget>)>,
     cancelled: &'c (dyn Fn() -> bool + Sync),
     /// The rows the parts counted ([`PartRun::count_rows`]), of the run under way.
     rows: AtomicUsize,
@@ -65,7 +67,7 @@ pub struct PartRun<'p> {
     index: usize,
     shares: usize,
     budget: &'p Budget,
-    /// `budget`, where it is the parallel phase's own.
+    /// `budget` as a shared handle, where it is the parallel phase's ([`Parts::sharing`]).
     beside: Option<&'p Arc<Budget>>,
     rows: &'p AtomicUsize,
     /// What this part added to `rows`.
@@ -90,8 +92,8 @@ impl<'p> PartRun<'p> {
         self.budget
     }
 
-    /// [`Self::budget`] as a shared handle: the parallel phase's, or `operator`, the
-    /// operator's own (the [`Parts`]'s), for holders that keep one.
+    /// [`Self::budget`] as a shared handle, for holders that keep one: the parallel phase's,
+    /// or `operator`, the operator's own (the one [`Parts::sharing`] was given).
     pub fn shared_budget(&self, operator: &Arc<Budget>) -> Arc<Budget> {
         match self.beside {
             Some(beside) => Arc::clone(beside),
@@ -122,10 +124,29 @@ impl<'c> Parts<'c> {
         Self {
             count,
             operator,
-            beside: operator.unrecorded_beside().map(Arc::new),
+            beside: operator.unrecorded_beside(),
+            shared: None,
             cancelled,
             rows: AtomicUsize::new(0),
         }
+    }
+
+    /// [`Self::new`] for parts whose holders keep their budget as a shared handle
+    /// ([`PartRun::shared_budget`]): the parallel phase's budget is then allocated, that
+    /// allocation charged to `operator` first.
+    pub fn sharing(
+        count: usize,
+        operator: &'c Arc<Budget>,
+        cancelled: &'c (dyn Fn() -> bool + Sync),
+    ) -> Result<Self, BudgetExceeded> {
+        let mut parts = Self::new(count, operator, cancelled);
+        if let Some(beside) = parts.beside.take() {
+            // An `Arc`'s allocation: its two counts and the budget.
+            let mut held = Reservation::new(&**operator);
+            held.charge(size_of::<Budget>() + 2 * size_of::<usize>())?;
+            parts.shared = Some((Arc::new(beside), held));
+        }
+        Ok(parts)
     }
 
     /// The rows the parts counted: once [`Self::run`] answered, those of the run it kept.
@@ -158,8 +179,12 @@ impl<'c> Parts<'c> {
             };
             (out, run.counted.get())
         };
-        let beside = this.beside.as_ref();
-        let phase = beside.map_or(this.operator, |beside| &**beside);
+        let beside = this.shared.as_ref().map(|(shared, _)| shared);
+        let phase = match (beside, &this.beside) {
+            (Some(shared), _) => &**shared,
+            (None, Some(beside)) => beside,
+            (None, None) => this.operator,
+        };
         let first: Vec<(Result<T, PartStop<E>>, usize)> = match order::forced(this.count) {
             Some(order) => {
                 let mut slots: Vec<Option<_>> = (0..this.count).map(|_| None).collect();

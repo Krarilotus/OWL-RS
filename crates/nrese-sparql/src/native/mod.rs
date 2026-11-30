@@ -5877,7 +5877,8 @@ impl<'a> Context<'a> {
         let (snapshot, evaluator): (&Snapshot, _) = (&self.snapshot, &self.evaluator);
         let decodes = &self.decodes;
         // A part's aggregates, then their charge (dropped in that order).
-        let parts = Parts::new(bounds.len() - 1, shared, &cancelled);
+        let parts = Parts::sharing(bounds.len() - 1, shared, &cancelled)
+            .map_err(QueryEvaluationError::MemoryLimit)?;
         let parts = parts.run(|part| {
             let (start, end) = (bounds[part.index()], bounds[part.index() + 1]);
             let budget = part.shared_budget(shared);
