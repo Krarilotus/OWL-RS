@@ -1,9 +1,10 @@
 use std::fmt::Write;
-use std::time::Instant;
 
-use super::{Axiom, EX, Statement, Table, load, read};
+use nrese_owl::mapping::read_counted;
 
-/// Spec: every edge of a high-degree individual reads as an object property assertion.
+use super::{Axiom, EX, Statement, Table, load};
+
+/// Spec: every edge of a high-degree individual reads with bounded group work per row.
 #[test]
 fn all_edges_of_a_high_degree_individual_read() {
     const EDGES: usize = 160_000;
@@ -19,9 +20,7 @@ fn all_edges_of_a_high_degree_individual_read() {
         graph: 0,
     }));
 
-    let start = Instant::now();
-    let ontology = read(&statements, &table);
-    let elapsed = start.elapsed();
+    let (ontology, work) = read_counted(&statements, &table);
     assert_eq!(
         ontology
             .axioms_where(|axiom| {
@@ -30,11 +29,14 @@ fn all_edges_of_a_high_degree_individual_read() {
             .count(),
         EDGES
     );
-    eprintln!("read {EDGES} edges in {elapsed:?}");
+    let bound = 2 * statements.len();
+    eprintln!("{} group visits, bound {bound}", work.group_visits);
+    assert!(work.group_visits <= bound);
 }
 
 /// Spec: OWL 2 Mapping to RDF, Table 17. A reified main matches across graphs even
-/// when many reifications name an edge of the same high-degree subject.
+/// when many reifications name an edge of the same high-degree subject, with bounded
+/// work per input row to find the reified mains.
 #[test]
 fn reifications_of_a_high_degree_individual_match_a_main_in_another_graph() {
     const EDGES: usize = 160_000;
@@ -62,16 +64,20 @@ fn reifications_of_a_high_degree_individual_match_a_main_in_another_graph() {
         graph,
     });
 
-    let started = Instant::now();
-    let ontology = read(&statements, &table);
-    let elapsed = started.elapsed();
+    let (ontology, work) = read_counted(&statements, &table);
     assert!(
         ontology.diagnostics.is_empty(),
         "{:?}",
         ontology.diagnostics
     );
     assert_eq!(ontology.annotations, 4 * REIFICATIONS);
-    eprintln!("read {REIFICATIONS} reifications in {elapsed:?}");
+    let probes = work.main_probes + work.group_visits;
+    let bound = 8 * statements.len();
+    eprintln!(
+        "{} main probes and {} group visits, bound {bound}",
+        work.main_probes, work.group_visits
+    );
+    assert!(probes <= bound);
 }
 
 /// Spec: reasoning-semantics.md § budgets. A reader stopped inside

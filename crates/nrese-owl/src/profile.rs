@@ -17,7 +17,7 @@ use nrese_exec::Stop;
 
 use crate::model::{Axiom, Characteristic, ClassExpr, DataRange, ExprId, ObjProp, RangeId};
 use crate::poll::Poll;
-use crate::{Ontology, Term};
+use crate::{ReadView, Term};
 
 /// The profiles an axiom (or an ontology: each of its axioms) is in.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -131,7 +131,7 @@ fn short(iri: &str) -> Option<String> {
 
 /// Which profiles' datatypes include `datatype` (a datatype the ontology defines itself,
 /// outside the standard vocabularies, counts as in every profile's).
-fn datatype(o: &Ontology, datatype: Term) -> Profiles {
+fn datatype(o: &ReadView, datatype: Term) -> Profiles {
     let Some(name) = o.data.iris.get(&datatype).and_then(|iri| short(iri)) else {
         return Profiles::ALL;
     };
@@ -144,7 +144,7 @@ fn datatype(o: &Ontology, datatype: Term) -> Profiles {
 }
 
 /// Which profiles admit a data range by itself, its operands aside.
-fn range_own(o: &Ontology, r: &DataRange) -> Profiles {
+fn range_own(o: &ReadView, r: &DataRange) -> Profiles {
     match r {
         DataRange::Literal | DataRange::And(_) => Profiles::ALL,
         DataRange::Datatype(t) => datatype(o, *t),
@@ -162,7 +162,7 @@ fn range_own(o: &Ontology, r: &DataRange) -> Profiles {
 /// expression once per grammar position ([`Walk::admits`]), each expression visited once
 /// per collecting walk, and the task's stop polled by the units the walks do ([`Poll`]).
 pub(crate) struct Walk<'o, 'p, 's> {
-    o: &'o Ontology,
+    o: &'o ReadView,
     poll: &'p mut Poll<'s>,
     /// Why the walk stopped, once it has: every walk then ends at its next step, with an
     /// answer nothing reads.
@@ -174,7 +174,7 @@ pub(crate) struct Walk<'o, 'p, 's> {
 }
 
 impl<'o, 'p, 's> Walk<'o, 'p, 's> {
-    pub(crate) fn new(o: &'o Ontology, poll: &'p mut Poll<'s>) -> Self {
+    pub(crate) fn new(o: &'o ReadView, poll: &'p mut Poll<'s>) -> Self {
         Self {
             o,
             poll,
@@ -238,7 +238,7 @@ fn named(p: ObjProp) -> bool {
 /// `e` through intersections of one operand (an OWL 1 form the reader keeps), which
 /// mean their operand, each expression on the way added to `seen`; `None` where one was
 /// there already (what it unwraps to is decided, or being).
-fn unwrap_unseen(o: &Ontology, mut e: ExprId, seen: &mut HashSet<ExprId>) -> Option<ExprId> {
+fn unwrap_unseen(o: &ReadView, mut e: ExprId, seen: &mut HashSet<ExprId>) -> Option<ExprId> {
     loop {
         if !seen.insert(e) {
             return None;
@@ -358,34 +358,34 @@ impl Walk<'_, '_, '_> {
 }
 
 /// `f` of a walk of `o` that nothing stops: a walk for one question.
-fn walked<R>(o: &Ontology, f: impl FnOnce(&mut Walk<'_, '_, '_>) -> R) -> R {
+fn walked<R>(o: &ReadView, f: impl FnOnce(&mut Walk<'_, '_, '_>) -> R) -> R {
     f(&mut Walk::new(o, &mut Poll::unstopped()))
 }
 
-fn admits(o: &Ontology, e: ExprId, rule: Rule) -> bool {
+fn admits(o: &ReadView, e: ExprId, rule: Rule) -> bool {
     walked(o, |w| w.admits(e, rule))
 }
 
-fn ql_sub(o: &Ontology, e: ExprId) -> bool {
+fn ql_sub(o: &ReadView, e: ExprId) -> bool {
     admits(o, e, Rule::QlSub)
 }
 
 /// QL's `superClassExpression`: a class, an intersection of them, the complement of a
 /// `subClassExpression`, `∃R.A`, `∃D.range`.
-fn ql_super(o: &Ontology, e: ExprId) -> bool {
+fn ql_super(o: &ReadView, e: ExprId) -> bool {
     admits(o, e, Rule::QlSuper)
 }
 
 /// RL's `subClassExpression` (§4.2.3): a class other than `owl:Thing`, intersections and
 /// unions of them, enumerations, `∃R.sub` (or `∃R.⊤`), `∃D.range`, values.
-fn rl_sub(o: &Ontology, e: ExprId) -> bool {
+fn rl_sub(o: &ReadView, e: ExprId) -> bool {
     admits(o, e, Rule::RlSub)
 }
 
 /// RL's `superClassExpression`: a class other than `owl:Thing`, intersections, the
 /// complement of a `subClassExpression`, `∀R.super`, values, `≤ 0/1 R(.sub)`, `∀D.range`,
 /// `≤ 0/1 D(.range)`.
-pub(crate) fn rl_super(o: &Ontology, e: ExprId) -> bool {
+pub(crate) fn rl_super(o: &ReadView, e: ExprId) -> bool {
     admits(o, e, Rule::RlSuper)
 }
 
@@ -584,19 +584,19 @@ impl Walk<'_, '_, '_> {
 
 /// The properties an axiom names, in its expressions too: each once, where it is first
 /// named.
-pub(crate) fn properties(o: &Ontology, axiom: &Axiom) -> Vec<Term> {
+pub(crate) fn properties(o: &ReadView, axiom: &Axiom) -> Vec<Term> {
     walked(o, |w| w.properties(axiom))
 }
 
 /// The profiles that admit `axiom` (of `o`'s interners). EL and QL admit no anonymous
 /// individual (`Individual := NamedIndividual`); RL admits none of the built-in top and
 /// bottom properties (§4.2.1).
-pub fn of(o: &Ontology, axiom: &Axiom) -> Profiles {
+pub fn of(o: &ReadView, axiom: &Axiom) -> Profiles {
     walked(o, |w| w.of(axiom))
 }
 
 /// The profiles whose grammar admits `axiom`.
-fn grammar(o: &Ontology, axiom: &Axiom) -> Profiles {
+fn grammar(o: &ReadView, axiom: &Axiom) -> Profiles {
     walked(o, |w| w.grammar(axiom))
 }
 
@@ -732,7 +732,7 @@ impl Walk<'_, '_, '_> {
 ///
 /// Decided with a stack of its own (the nesting depth is no call depth), each expression
 /// once: every expression reached must be covered.
-fn super_covered(o: &Ontology, e: ExprId, rl: bool) -> bool {
+fn super_covered(o: &ReadView, e: ExprId, rl: bool) -> bool {
     let mut seen: HashSet<ExprId> = HashSet::new();
     let mut stack = vec![e];
     while let Some(e) = stack.pop() {
@@ -780,7 +780,7 @@ fn super_covered(o: &Ontology, e: ExprId, rl: bool) -> bool {
 ///
 /// A disjoint union is never covered: its covering direction is a union on the right. The
 /// anonymous individuals of assertions aren't checked: only the schema is read.
-pub fn covered(o: &Ontology, axiom: &Axiom, rl: bool) -> bool {
+pub fn covered(o: &ReadView, axiom: &Axiom, rl: bool) -> bool {
     let sub = |e: ExprId| match rl {
         true => rl_sub(o, e),
         false => ql_sub(o, e),
@@ -813,7 +813,7 @@ pub fn covered(o: &Ontology, axiom: &Axiom, rl: bool) -> bool {
 /// `≥ 1 R.(≤ 0 R.C) ⊑ ⊥` concludes `R` and `C`, D16-492), the class of a domain or range,
 /// every part of a disjointness (negated), a disjoint union's class and parts, and a
 /// characteristic's (not irreflexivity's or asymmetry's) or chain's property.
-pub fn concluded_terms(o: &Ontology, axiom: &Axiom, rl: bool) -> Vec<Term> {
+pub fn concluded_terms(o: &ReadView, axiom: &Axiom, rl: bool) -> Vec<Term> {
     let mut out = Vec::new();
     let sub = |e: ExprId| match rl {
         true => rl_sub(o, e),
@@ -879,7 +879,7 @@ pub fn concluded_terms(o: &Ontology, axiom: &Axiom, rl: bool) -> Vec<Term> {
 }
 
 #[cfg(test)]
-pub(crate) fn pair_list_conclusions(o: &Ontology, axiom: &Axiom, rl: bool) -> Option<Vec<Term>> {
+pub(crate) fn pair_list_conclusions(o: &ReadView, axiom: &Axiom, rl: bool) -> Option<Vec<Term>> {
     let Axiom::EquivalentClasses(operands) = axiom else {
         return (!covered(o, axiom, rl)).then(|| concluded_terms(o, axiom, rl));
     };
@@ -913,7 +913,7 @@ pub(crate) fn pair_list_conclusions(o: &Ontology, axiom: &Axiom, rl: bool) -> Op
 ///
 /// Walked with a stack of its own (the nesting depth is no call depth), each expression
 /// once per polarity, before its operands and the operands from the left.
-pub(crate) fn positive_terms(o: &Ontology, e: ExprId, positive: bool, out: &mut Vec<Term>) {
+pub(crate) fn positive_terms(o: &ReadView, e: ExprId, positive: bool, out: &mut Vec<Term>) {
     let mut seen: HashSet<(ExprId, bool)> = HashSet::new();
     let mut stack = vec![(e, positive)];
     while let Some((e, positive)) = stack.pop() {
@@ -963,11 +963,11 @@ pub(crate) fn positive_terms(o: &Ontology, e: ExprId, positive: bool, out: &mut 
 
 /// A term to name an axiom's hazard by: a property, else a class or an individual of its
 /// expressions (`C ⊑ {a}` names no property).
-pub(crate) fn label(o: &Ontology, axiom: &Axiom) -> Option<Term> {
+pub(crate) fn label(o: &ReadView, axiom: &Axiom) -> Option<Term> {
     /// The first class or individual from the left of `roots`, with a stack of its own
     /// (the nesting depth is no call depth). An expression seen is passed over with all it
     /// holds: it named none, or the walk had ended.
-    fn any(o: &Ontology, roots: &[ExprId]) -> Option<Term> {
+    fn any(o: &ReadView, roots: &[ExprId]) -> Option<Term> {
         let mut seen = ExprSet::default();
         let mut stack: Vec<ExprId> = roots.iter().rev().copied().collect();
         while let Some(e) = stack.pop() {
@@ -1014,7 +1014,7 @@ pub(crate) fn label(o: &Ontology, axiom: &Axiom) -> Option<Term> {
 /// in a key, functional on data; and, closed downward, every property whose edges are
 /// theirs: sub-, equivalent and inverse properties, and a chain's
 /// links.
-pub fn equating_properties(o: &Ontology) -> std::collections::HashSet<Term> {
+pub fn equating_properties(o: &ReadView) -> std::collections::HashSet<Term> {
     let mut out = std::collections::HashSet::new();
     for axiom in &o.axioms {
         match axiom {
@@ -1073,13 +1073,13 @@ pub fn equating_properties(o: &Ontology) -> std::collections::HashSet<Term> {
 ///
 /// Then any fact may follow, and its hazard reaches every term.
 pub fn concludes_equality(
-    o: &Ontology,
+    o: &ReadView,
     axiom: &Axiom,
     equating: &std::collections::HashSet<Term>,
 ) -> bool {
     /// Whether `e` or an expression in it equates, with a stack of its own (the nesting
     /// depth is no call depth), each expression once.
-    fn contains(o: &Ontology, e: ExprId, equating: &std::collections::HashSet<Term>) -> bool {
+    fn contains(o: &ReadView, e: ExprId, equating: &std::collections::HashSet<Term>) -> bool {
         let p = |r: &ObjProp| equating.contains(&r.named());
         let mut seen: HashSet<ExprId> = HashSet::new();
         let mut stack = vec![e];
@@ -1170,17 +1170,17 @@ pub type TermSet = HashSet<Term, foldhash::fast::RandomState>;
 
 /// [`Signature`] of `o`. O(axioms + class expressions); an assertion of a property or a
 /// named class costs a lookup or two, no walk.
-pub fn signature(o: &Ontology) -> Signature {
+pub fn signature(o: &ReadView) -> Signature {
     signature_within(o, &mut Poll::unstopped()).expect("never stops")
 }
 
 /// [`signature`], the task's stop polled by the units of its walk: one walk of every
 /// axiom's expressions, each visited once.
-pub fn signature_within(o: &Ontology, poll: &mut Poll<'_>) -> Result<Signature, Stop> {
+pub fn signature_within(o: &ReadView, poll: &mut Poll<'_>) -> Result<Signature, Stop> {
     use crate::model::EntityKind::{AnnotationProperty, Class, DataProperty, ObjectProperty};
     let mut w = Walk::new(o, poll);
     let mut s = Signature::default();
-    if let crate::Assertions::Folded(folded) = &o.assertions {
+    if let Some(folded) = o.folded_assertions() {
         for property in folded.object_properties() {
             w.poll.tick(1)?;
             s.objects.insert(property);
@@ -1245,12 +1245,12 @@ pub fn signature_within(o: &Ontology, poll: &mut Poll<'_>) -> Result<Signature, 
 /// individual and as a class or a property ([`Signature::names`]). Theorem PR1 (OWL 2
 /// Profiles §4.3) needs none, and an equality the RL rules carry to such a name (eq-rep-p,
 /// eq-rep-o) equates the class or property, which the Direct Semantics doesn't. Sorted.
-pub fn punned(o: &Ontology) -> Vec<Term> {
+pub fn punned(o: &ReadView) -> Vec<Term> {
     punned_within(o, &mut Poll::unstopped()).expect("never stops")
 }
 
 /// [`punned`], its walks polled by `poll`.
-fn punned_within(o: &Ontology, poll: &mut Poll<'_>) -> Result<Vec<Term>, Stop> {
+fn punned_within(o: &ReadView, poll: &mut Poll<'_>) -> Result<Vec<Term>, Stop> {
     let names = signature_within(o, poll)?.names;
     o.named_individuals_within(&|t| names.contains(&t), poll)
 }
@@ -1280,20 +1280,20 @@ impl Premise {
 /// [`Premise`] of `o`: the one place that tells it, from every diagnostic (each kind decided
 /// by [`crate::Diagnostic::is_fatal`] and [`crate::Diagnostic::reads_otherwise`], with no
 /// catch-all arm) and every part of `o`, each given its verdict below, so that a part added
-/// to [`Ontology`] doesn't compile here until it has one. Otherwise: annotation-property axioms
+/// to [`crate::Ontology`] doesn't compile here until it has one. Otherwise: annotation-property axioms
 /// or puns ([`punned`]), which PR1 excludes; an empty intersection or union, where a rule
 /// naming `owl:Thing` sees a blank node; a list's cell used outside its list, which the rules
 /// may equate with another and so read sequences the graph doesn't write. Less: a cardinality
 /// spelled otherwise than the rules name it, a statement the rules don't read that was read as
 /// axioms they would, or an axiom whose rules would compare or type data values
 /// ([`crate::ql::reads_data_values`]: the rule set has no dt-eq or dt-type2).
-pub fn premise(o: &Ontology) -> Premise {
+pub fn premise(o: &ReadView) -> Premise {
     premise_within(o, &mut Poll::unstopped()).expect("never stops")
 }
 
 /// [`premise`], its walks polled by `poll`: a stop is its own answer.
-pub fn premise_within(o: &Ontology, poll: &mut Poll<'_>) -> Result<Premise, Stop> {
-    let Ontology {
+pub fn premise_within(o: &ReadView, poll: &mut Poll<'_>) -> Result<Premise, Stop> {
+    let ReadView {
         // The axioms read and their parts: what the checks below and the profile read.
         classes: _,
         ranges: _,
@@ -1335,7 +1335,7 @@ pub fn premise_within(o: &Ontology, poll: &mut Poll<'_>) -> Result<Premise, Stop
 /// The first part of `o` the OWL 2 RL rules read less of than the ontology says
 /// ([`Premise::reads_less`]): a cardinality spelled otherwise than they name it, a statement
 /// they don't read that was read as axioms they would, or a data value they would compare.
-fn reads_less(o: &Ontology, poll: &mut Poll<'_>) -> Result<Option<Outside>, Stop> {
+fn reads_less(o: &ReadView, poll: &mut Poll<'_>) -> Result<Option<Outside>, Stop> {
     let term = match o.noncanonical_cardinality.or(o.rules_unread) {
         Some(term) => Some(term),
         None => crate::ql::reads_data_values_within(o, poll)?,
@@ -1391,8 +1391,8 @@ impl Outside {
 /// [`of_ontology`]'s `rl` and an [`exact`](Premise::exact) premise. One reason is enough: a
 /// route carried to a new revision stays off while it stands ([`Outside::stands_without`]).
 /// Its walks polled by `poll`.
-pub fn outside_rl_within(o: &Ontology, poll: &mut Poll<'_>) -> Result<Option<Outside>, Stop> {
-    if let crate::Assertions::Folded(folded) = &o.assertions {
+pub fn outside_rl_within(o: &ReadView, poll: &mut Poll<'_>) -> Result<Option<Outside>, Stop> {
+    if let Some(folded) = o.folded_assertions() {
         let mut least = None;
         for &literal in &folded.literals {
             poll.tick(1)?;
@@ -1436,17 +1436,17 @@ pub fn outside_rl_within(o: &Ontology, poll: &mut Poll<'_>) -> Result<Option<Out
 /// Whether the OWL 2 RL rules may read `o` otherwise than OWL 2 DL does
 /// ([`Premise::reads_otherwise`], as [`premise`] says): what a clash of theirs needs to be a
 /// verdict.
-pub fn rules_read_differently(o: &Ontology) -> bool {
+pub fn rules_read_differently(o: &ReadView) -> bool {
     rules_read_differently_within(o, &mut Poll::unstopped()).expect("never stops")
 }
 
-fn rules_read_differently_within(o: &Ontology, poll: &mut Poll<'_>) -> Result<bool, Stop> {
+fn rules_read_differently_within(o: &ReadView, poll: &mut Poll<'_>) -> Result<bool, Stop> {
     Ok(reads_otherwise(o, poll)?.is_some())
 }
 
 /// The first part the OWL 2 RL rules may read otherwise than OWL 2 DL does
 /// ([`rules_read_differently`]), the puns' walk last.
-fn reads_otherwise(o: &Ontology, poll: &mut Poll<'_>) -> Result<Option<Outside>, Stop> {
+fn reads_otherwise(o: &ReadView, poll: &mut Poll<'_>) -> Result<Option<Outside>, Stop> {
     let named = (o.annotation_schema.first().copied())
         .or(o.empty_list)
         .or(o.list_cell_outside);
@@ -1460,16 +1460,16 @@ fn reads_otherwise(o: &Ontology, poll: &mut Poll<'_>) -> Result<Option<Outside>,
 }
 
 /// The profiles every axiom of `o` is in.
-pub fn of_ontology(o: &Ontology) -> Profiles {
+pub fn of_ontology(o: &ReadView) -> Profiles {
     of_ontology_within(o, &mut Poll::unstopped()).expect("never stops")
 }
 
 /// [`of_ontology`], the task's stop polled by the units of its walk: one walk for every
 /// axiom, each expression decided once per grammar position and each data range once.
-pub fn of_ontology_within(o: &Ontology, poll: &mut Poll<'_>) -> Result<Profiles, Stop> {
+pub fn of_ontology_within(o: &ReadView, poll: &mut Poll<'_>) -> Result<Profiles, Stop> {
     let mut w = Walk::new(o, poll);
     let mut profiles = Profiles::ALL;
-    if let crate::Assertions::Folded(folded) = &o.assertions {
+    if let Some(folded) = o.folded_assertions() {
         for &literal in &folded.literals {
             w.poll.tick(1)?;
             profiles.rl &= rl_data_assertion(o, literal);
@@ -1487,7 +1487,7 @@ pub fn of_ontology_within(o: &Ontology, poll: &mut Poll<'_>) -> Result<Profiles,
     }
 }
 
-fn rl_data_assertion(o: &Ontology, literal: Term) -> bool {
+fn rl_data_assertion(o: &ReadView, literal: Term) -> bool {
     o.data
         .literals
         .get(&literal)

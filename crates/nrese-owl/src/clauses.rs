@@ -217,9 +217,16 @@ pub struct SafeRule {
     pub reach: Vec<Vec<Concept>>,
 }
 
-/// An ontology in DL-clauses.
+/// A stored ontology in DL-clauses, including its plain assertions.
+pub type Normalised = NormalisedData<()>;
+
+/// DL-clauses whose plain assertions still reside in RDF.
+pub type FoldedNormalised = NormalisedData<Box<crate::FoldedAssertions>>;
+
+/// DL-clauses carrying their source ontology's assertion form.
+/// Exact engines require [`Normalised`]. Its fields must never come from [`FoldedNormalised`].
 #[derive(Debug, Clone, Default)]
-pub struct Normalised {
+pub struct NormalisedData<A> {
     pub clauses: Vec<Clause>,
     pub facts: Facts,
     /// What each fresh name stands for.
@@ -239,4 +246,5 @@ pub struct Normalised {
     pub definitions: Vec<(Term, RangeId)>,
     /// How many class definitions are lazily unfolded (`Options::lazy_definitions`).
     pub unfolded: usize,
+    _form: std::marker::PhantomData<fn() -> A>,
 }

@@ -6,13 +6,13 @@ use std::collections::HashSet;
 
 use nrese_exec::Stop;
 
-use crate::mapping::Ontology;
+use crate::mapping::ReadView;
 use crate::model::{Axiom, ClassExpr, ExprId, ObjProp, Term};
 use crate::poll::Poll;
 
 /// Whether `axiom` mentions a property `wanted` holds of (not counting a declaration).
 pub(crate) fn mentions(
-    ontology: &Ontology,
+    ontology: &ReadView,
     axiom: &Axiom,
     wanted: &dyn Fn(Term) -> bool,
     poll: &mut Poll<'_>,
@@ -51,7 +51,7 @@ const UNSETTLED: u8 = u8::MAX;
 const SETTLING: u8 = u8::MAX - 1;
 
 impl Mentions {
-    pub(crate) fn of(o: &Ontology, poll: &mut Poll<'_>) -> Result<Self, Stop> {
+    pub(crate) fn of(o: &ReadView, poll: &mut Poll<'_>) -> Result<Self, Stop> {
         let b = o.builtin;
         let terms = [b.top_object, b.bottom_object, b.top_data, b.bottom_data];
         let bits = |t: Term| {
@@ -189,7 +189,7 @@ fn mentions_with(
 }
 
 fn in_expr(
-    ontology: &Ontology,
+    ontology: &ReadView,
     wanted: &dyn Fn(Term) -> bool,
     seen: &mut HashSet<ExprId>,
     stack: &mut Vec<ExprId>,

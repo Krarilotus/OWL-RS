@@ -28,7 +28,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use nrese_engine::{QuadPattern, ReadModel, Snapshot, TermId};
-use nrese_owl::{Axiom, ClassExpr, ExprId, Literal, ObjProp, Ontology, Poll};
+use nrese_owl::{Axiom, ClassExpr, ExprId, Literal, ObjProp, Ontology, Poll, ReadView};
 use nrese_rdf::{NamedNodeRef, Term};
 use nrese_sparql::CancellationToken;
 use nrese_sparql::completeness::{Bounds, Completeness};
@@ -796,7 +796,7 @@ pub(crate) fn left_out(ontology: &Ontology, name: &dyn Fn(u64) -> String) -> Opt
 
 /// [`left_out`], each diagnostic read a unit of `poll`'s.
 pub(crate) fn left_out_within(
-    ontology: &Ontology,
+    ontology: &ReadView,
     name: &dyn Fn(u64) -> String,
     poll: &mut nrese_owl::Poll<'_>,
 ) -> Result<Option<String>, nrese_exec::Stop> {
