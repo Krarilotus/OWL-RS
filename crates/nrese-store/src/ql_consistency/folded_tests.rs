@@ -37,8 +37,7 @@ fn a_characteristic_supplies_readable_edges_without_enabling_guarded_edits() {
     for quad in parse(
         ":p a owl:IrreflexiveProperty .
          :a :p :a, :b, :c, :d, :e, :f .
-         :g { :a :p :b . }
-         :header a owl:Ontology ; :p :header .",
+         :g { :a :p :b . }",
     ) {
         tx.insert(quad.as_ref());
     }
@@ -62,7 +61,7 @@ fn a_characteristic_supplies_readable_edges_without_enabling_guarded_edits() {
     actual.assert_questions(
         &expected,
         &at,
-        &parse(":a :p :a, :b . :header :p :header .")
+        &parse(":a :p :a, :b .")
             .into_iter()
             .map(nrese_rdf::Triple::from)
             .collect::<Vec<_>>(),
@@ -79,6 +78,16 @@ fn a_characteristic_supplies_readable_edges_without_enabling_guarded_edits() {
                 .is_none()
         );
     }
+    drop(tx);
+
+    let mut tx = engine.transaction();
+    for quad in parse(":header a owl:Ontology ; :p :header .") {
+        tx.insert(quad.as_ref());
+    }
+    let at = tx.pending_snapshot();
+    let actual = decide_with_config(&at, binding(), &cfg, None).unwrap();
+    let expected = stored::reference(&at, binding(), &cfg, None).unwrap();
+    actual.assert_reference(&expected, &at);
 }
 
 #[test]
