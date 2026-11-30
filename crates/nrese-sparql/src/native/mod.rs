@@ -5387,7 +5387,9 @@ impl<'a> Context<'a> {
                                     probe.rows(&read, part.budget(), range, &cancelled, &count);
                                 // A read its reader refused may have stopped short: that
                                 // refusal is the chunk's stop, before whatever the chunk met
-                                // after it (its row limit) and whatever it made.
+                                // after it (its row limit) and whatever it made. A refused
+                                // match ends the only read its reader charges (one that
+                                // expands equality classes), so the reader's is earlier.
                                 match read.read_refused() {
                                     Some(refused) => Err(PartStop::Refused(refused)),
                                     None => out.map_err(as_part),
@@ -7446,7 +7448,10 @@ impl Probe<'_> {
                         bound.slots[i] = Slot::Const(id);
                     }
                 }
-                cursor.for_each(&bound.quad_pattern(), |quad| {
+                // A refused match ends a read that expands equality classes, the one read
+                // that charges as it goes: nothing it would make after is made or charged.
+                let stopped = Cell::new(false);
+                let visit = |quad: nrese_engine::EncodedQuad| {
                     if refused.is_some()
                         || self.graphs.is_some_and(|graphs| {
                             !graphs.contains(self.snapshot, self.model, &quad)
@@ -7464,11 +7469,13 @@ impl Probe<'_> {
                         }
                         if let Err(exceeded) = matches.push(value) {
                             refused = Some(exceeded);
+                            stopped.set(true);
                             return;
                         }
                     }
                     found += 1;
-                });
+                };
+                cursor.for_each_until(&bound.quad_pattern(), visit, || stopped.get());
                 if let Some(exceeded) = refused.take() {
                     return Err(ProbeStop::Memory(exceeded));
                 }

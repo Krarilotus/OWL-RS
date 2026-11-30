@@ -11,6 +11,8 @@
 //! Reads that expand equality classes, or that ask for the named graphs only, are
 //! answered by the snapshot's own scans (each counted as a search from the root).
 
+use std::ops::ControlFlow;
+
 use super::Snapshot;
 use crate::engine::{ReadModel, Stack, Version};
 use crate::index::cursor::{SeekStats, StackCursor};
@@ -73,7 +75,19 @@ impl Snapshot {
 impl<'a> ProbeCursor<'a> {
     /// Calls `f` with each quad matching `pattern`: what
     /// [`Snapshot::quads_for_pattern_in`] yields, asserted matches first.
-    pub fn for_each(&mut self, pattern: &QuadPattern, mut f: impl FnMut(EncodedQuad)) {
+    pub fn for_each(&mut self, pattern: &QuadPattern, f: impl FnMut(EncodedQuad)) {
+        self.for_each_until(pattern, f, || false);
+    }
+
+    /// [`Self::for_each`], where a read that expands equality classes ends once `stop` holds
+    /// after a quad: its copies are made and charged as it goes, so nothing it would make after
+    /// that quad is made or charged. Any other read charges nothing and visits every match.
+    pub fn for_each_until(
+        &mut self,
+        pattern: &QuadPattern,
+        mut f: impl FnMut(EncodedQuad),
+        stop: impl Fn() -> bool,
+    ) {
         let normalised;
         let pattern = match self.canonical {
             true => {
@@ -83,9 +97,16 @@ impl<'a> ProbeCursor<'a> {
             false => pattern,
         };
         if self.unseekable(pattern) {
-            self.snapshot
+            let _ = self
+                .snapshot
                 .quads_for_pattern_in(self.model, pattern)
-                .for_each(f);
+                .try_for_each(|quad| {
+                    f(quad);
+                    match stop() {
+                        true => ControlFlow::Break(()),
+                        false => ControlFlow::Continue(()),
+                    }
+                });
             return;
         }
         let plan = AccessPlan::for_pattern(pattern);
