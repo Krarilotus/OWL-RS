@@ -1,7 +1,7 @@
 use super::*;
 use crate::ql_consistency::atom_counts::{NEW_ENTRIES, NEW_NODES};
 use crate::ql_consistency::kernel::DATA_KEY_ATOMS;
-use crate::ql_consistency::{Binding, Verdict, decide_with_config, tests::raw_quads};
+use crate::ql_consistency::{Binding, Verdict, decide_with_config, stored, tests::raw_quads};
 use crate::{StoreConfig, StoreError};
 use nrese_rdf::NamedNode;
 use nrese_xsd::owl::{Datatype, Value};

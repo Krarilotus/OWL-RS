@@ -580,6 +580,90 @@ fn fresh_assessment_distinguishes_memory_refusal_and_cancellation() {
     assert!(assessment.stopped_for_memory());
 }
 
+/// A candidate can fit its pending snapshot while its fresh QL assessment runs out of room.
+#[test]
+fn a_schema_write_reports_assessment_memory() {
+    use std::fmt::Write as _;
+
+    let store = StoreService::new(StoreConfig {
+        process_memory_bytes: crate::ProcessMemory::Bytes(0),
+        ..StoreConfig::in_memory()
+    })
+    .unwrap();
+    let mut input = ":Item a owl:Class . ".to_owned();
+    for i in 0..4096 {
+        write!(input, ":item{i} a :Item . ").unwrap();
+    }
+    let mut initial = store.engine().transaction();
+    for quad in raw_quads(&input) {
+        initial.insert(quad.as_ref());
+    }
+    initial.commit().unwrap();
+    store
+        .rematerialise(nrese_reasoner::rulesets::Ruleset::Owl2Ql)
+        .unwrap();
+
+    let mut tx = store.engine().transaction();
+    for quad in raw_quads(":Sub rdfs:subClassOf :Item .") {
+        tx.insert(quad.as_ref());
+    }
+    let budget = Arc::new(Budget::new(64 << 10));
+    drop(tx.pending_snapshot_within(&budget).unwrap());
+    assert!(matches!(
+        store.ql_candidate(&tx, &budget, &|| true),
+        Err(StoreError::MaterialisationCancelled)
+    ));
+    let assessment = store
+        .ql_candidate(&tx, &budget, &|| false)
+        .expect("memory refusal in the fresh candidate produces a verdict")
+        .expect("QL candidate");
+    assert_eq!(assessment.verdict(), Verdict::Undecided);
+    assert!(assessment.stopped_for_memory());
+}
+
+/// Refusing a local update's QL allocations leaves an undecided assessment.
+#[test]
+fn a_guarded_write_reports_assessment_memory() {
+    let store = StoreService::new(StoreConfig::in_memory()).unwrap();
+    let mut initial = store.engine().transaction();
+    for quad in raw_quads(":Item a owl:Class . :item a :Item .") {
+        initial.insert(quad.as_ref());
+    }
+    initial.commit().unwrap();
+    let kept = Arc::new(Budget::new(1 << 20));
+    let assessment = decide_kept(
+        &store.engine().snapshot(),
+        Binding {
+            budget: &Budget::unlimited(),
+            unresolved: &BTreeSet::new(),
+            custom_rules: false,
+        },
+        &|| false,
+        None,
+        Arc::clone(&kept),
+        crate::config::DEFAULT_QL_HUB_DEGREE,
+    )
+    .unwrap();
+    assert_eq!(assessment.verdict(), Verdict::Consistent);
+    let mut tx = store.engine().transaction();
+    for quad in raw_quads(":other a :Item .") {
+        tx.insert(quad.as_ref());
+    }
+    let identity = tx.asserted_identity_after();
+    assert!(matches!(
+        assessment.maintain(&tx, identity, &|| true),
+        Err(StoreError::MaterialisationCancelled)
+    ));
+    let mut held = Reservation::new(Arc::clone(&kept));
+    held.charge(kept.limit() - kept.used()).unwrap();
+    let assessment = assessment
+        .maintain(&tx, identity, &|| false)
+        .unwrap()
+        .expect("the guarded path decided its resource failure");
+    assert_eq!(assessment.verdict(), Verdict::Undecided);
+    assert!(assessment.stopped_for_memory());
+}
+
 const SMALL_QUERY_POOL: usize = 128 << 10;
 
 fn budget_store(dir: &std::path::Path) -> StoreConfig {
