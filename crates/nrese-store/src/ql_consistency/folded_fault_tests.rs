@@ -11,6 +11,9 @@ enum Fault {
     Admission,
     ReplayGuard,
     Singleton,
+    UnresolvedImport,
+    InvalidLiteral,
+    CustomRules,
 }
 
 thread_local! {
@@ -41,6 +44,9 @@ pub(super) fn before_collect(inputs: &mut StoreWide) {
                 .context;
         }
         Some(Fault::Vocabulary) => inputs.vocabulary.rdf_type = None,
+        Some(Fault::UnresolvedImport) => inputs.unresolved.clear(),
+        Some(Fault::InvalidLiteral) => inputs.invalid = None,
+        Some(Fault::CustomRules) => inputs.custom_rules = false,
         _ => {}
     }
 }
@@ -64,12 +70,6 @@ fn the_stored_reference_detects_lost_inputs() {
     let singleton = ":p a owl:DatatypeProperty, owl:FunctionalProperty . :a :p 1 .";
     let config = crate::StoreConfig::in_memory();
     let budget = Budget::unlimited();
-    let imports = BTreeSet::new();
-    let binding = || Binding {
-        budget: &budget,
-        unresolved: &imports,
-        custom_rules: false,
-    };
     for (fault, body) in [
         (Fault::Readings, denial),
         (Fault::Vocabulary, denial),
@@ -77,6 +77,15 @@ fn the_stored_reference_detects_lost_inputs() {
         (Fault::Admission, denial),
         (Fault::ReplayGuard, denial),
         (Fault::Singleton, singleton),
+        (
+            Fault::UnresolvedImport,
+            ":o a owl:Ontology ; owl:imports :missing .",
+        ),
+        (
+            Fault::InvalidLiteral,
+            ":note rdfs:label \"no\"^^xsd:boolean .",
+        ),
+        (Fault::CustomRules, ":A a owl:Class . :a a :A ."),
     ] {
         let engine = nrese_engine::Engine::new(nrese_engine::EngineConfig::default()).unwrap();
         let mut tx = engine.transaction();
@@ -86,6 +95,12 @@ fn the_stored_reference_detects_lost_inputs() {
             tx.insert(quad.unwrap().as_ref());
         }
         let at = tx.pending_snapshot();
+        let imports = query::unread_imports(&at, None, &|| false).collect();
+        let binding = || Binding {
+            budget: &budget,
+            unresolved: &imports,
+            custom_rules: fault == Fault::CustomRules,
+        };
         let expected = stored::reference(&at, binding(), &config, None).unwrap();
         let unmodified = decide_with_config(&at, binding(), &config, None).unwrap();
         unmodified.assert_reference(&expected, &at);

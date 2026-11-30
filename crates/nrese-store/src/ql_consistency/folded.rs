@@ -36,6 +36,9 @@ struct StoreWide {
     admission: Prepared,
     guard: Guard,
     singleton: Result<Reduction, Decline>,
+    unresolved: BTreeSet<TermId>,
+    invalid: Option<TermId>,
+    custom_rules: bool,
 }
 
 pub(super) fn decide_with_witness(
@@ -70,29 +73,21 @@ pub(super) fn decide_with_witness(
     let ontology = into_ontology(read.ontology);
     #[cfg(test)]
     let ontology = faults::ontology(ontology);
-    if binding.budget.is_bounded() {
+    let context_bytes = if binding.budget.is_bounded() {
+        let context_bytes = read.context.allocated_bytes();
         let bytes = nrese_owl::bytes::ontology_bytes_within(
             &ontology,
             &mut nrese_owl::Poll::new(stop).map_err(|_| StoreError::MaterialisationCancelled)?,
         )
         .map_err(|_| StoreError::MaterialisationCancelled)?
-            + read.context.allocated_bytes();
+            + context_bytes;
         folded_charge.resize(bytes)?;
-    }
+        context_bytes
+    } else {
+        0
+    };
     let mut admission = admission::prepare(&ontology, &|term| label(snapshot, term), stop)?;
     guard.add_unstable(std::mem::take(&mut admission.reading.unstable));
-    if let Some(term) = invalid {
-        admission
-            .reading
-            .omissions
-            .value_gap(term.raw(), Cause::InvalidLiteral);
-    }
-    if !binding.unresolved.is_empty() {
-        admission.reading.omissions.note(Cause::Unresolved);
-    }
-    if binding.custom_rules {
-        admission.reading.omissions.note(Cause::CustomRules);
-    }
     let vocabulary = Vocabulary::new(&|iri| {
         snapshot
             .lookup(NamedNodeRef::new_unchecked(iri).into())
@@ -106,6 +101,9 @@ pub(super) fn decide_with_witness(
         admission,
         guard,
         singleton,
+        unresolved: binding.unresolved.clone(),
+        invalid,
+        custom_rules: binding.custom_rules,
     };
     #[cfg(test)]
     faults::before_collect(&mut inputs);
@@ -120,18 +118,23 @@ pub(super) fn decide_with_witness(
     #[cfg(test)]
     faults::after_collect(&mut inputs);
     let StoreWide {
+        context,
         ontology,
         mut admission,
         guard,
         singleton,
+        unresolved,
+        invalid,
         ..
     } = inputs;
+    drop(context);
+    folded_charge.release(context_bytes);
     admission.reading.data_checks = Some(admission.checks);
     let (state, keys, certificate) = maintenance::State::compile(
         snapshot,
         guard,
         admission.reading,
-        binding.unresolved,
+        &unresolved,
         Arc::clone(&evidence),
         &mut charge,
         binding.budget.is_bounded().then_some(binding.budget),
@@ -143,7 +146,7 @@ pub(super) fn decide_with_witness(
         keys,
         certificate,
         invalid,
-        binding.unresolved.clone(),
+        unresolved,
         stop,
         |state, omissions| {
             check_stop(stop)?;
@@ -181,6 +184,16 @@ impl StoreWide {
         retained: &mut Reservation<&Budget>,
         stop: &dyn Fn() -> bool,
     ) -> StoreResult<()> {
+        let omissions = &mut self.admission.reading.omissions;
+        if let Some(term) = self.invalid {
+            omissions.value_gap(term.raw(), Cause::InvalidLiteral);
+        }
+        if !self.unresolved.is_empty() {
+            omissions.note(Cause::Unresolved);
+        }
+        if self.custom_rules {
+            omissions.note(Cause::CustomRules);
+        }
         let decode = |id| snapshot.decode(id);
         let name = |term| label(snapshot, term);
         let coverage = self
