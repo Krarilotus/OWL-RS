@@ -279,6 +279,7 @@ fn folded(
     view: PendingAssertions<'_, '_>,
     treatments: &Treatments,
     judge: Option<LiteralJudge>,
+    keep_context: bool,
     stop: &dyn Fn() -> bool,
 ) -> Result<FoldedRead, Stop> {
     let poll = super::query::polled(stop);
@@ -303,6 +304,7 @@ fn folded(
             decode: &decode,
             lookup: &lookup,
         },
+        keep_context,
         stop,
     )?;
     read.ontology.treat(treatments);
@@ -320,6 +322,7 @@ pub(crate) fn fold_pending(
         PendingAssertions::pending(tx, stop)?,
         treatments,
         judge,
+        false,
         stop,
     )
 }
@@ -335,6 +338,22 @@ pub(crate) fn fold_snapshot(
         PendingAssertions::snapshot(snapshot),
         treatments,
         judge,
+        false,
+        stop,
+    )
+}
+
+/// The folded asserted union together with the context for its assertion classifier.
+pub(crate) fn fold_snapshot_with_context(
+    snapshot: &Snapshot,
+    treatments: &Treatments,
+    stop: &dyn Fn() -> bool,
+) -> Result<FoldedRead, Stop> {
+    folded(
+        PendingAssertions::snapshot(snapshot),
+        treatments,
+        None,
+        true,
         stop,
     )
 }

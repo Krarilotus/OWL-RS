@@ -151,7 +151,7 @@ impl FoldedAssertions {
 /// Evidence from the asserted union, for consumers which take plain facts from RDF.
 pub struct FoldedRead {
     pub ontology: Folded,
-    pub context: ReadingContext,
+    pub context: Option<ReadingContext>,
     /// The requested unfiltered asserted witness, encoded for `TermId::from_raw`.
     pub ill_typed: Option<Term>,
 }
@@ -524,12 +524,14 @@ fn read_stored(
 /// Reads a replayable asserted view. The first scan indexes structural rows and gathers
 /// the evidence needed to type the entire input. The second maps IRI statements in source
 /// order, with the same decisions as the stored read. `present` seeks a reified main in
-/// the same asserted union.
+/// the same asserted union. Request the context when classifying the folded assertions
+/// against the mapper's final reading.
 pub fn read_folded<I>(
     scan: impl Fn() -> I,
     present: impl Fn([Term; 3]) -> Result<bool, Stop>,
     mut ill_typed: Option<impl FnMut(Term) -> bool>,
     terms: &dyn Terms,
+    keep_context: bool,
     stop: &dyn Fn() -> bool,
 ) -> Result<FoldedRead, Stop>
 where
@@ -570,13 +572,15 @@ where
         *found = present(spo)?;
     }
     reader.read(&structural, &[], scan(), &mains, &mut poll)?;
-    reader.context.reified_mains = mains;
+    if keep_context {
+        reader.context.reified_mains = mains;
+    }
     let (ontology, context) = reader.finish(
         &structural,
         true,
         &mut poll,
         |summary| summary.expect("the folded reader gathers assertion evidence"),
-        true,
+        keep_context,
     )?;
     poll.check()?;
     Ok(FoldedRead {
@@ -3207,7 +3211,7 @@ impl<'a> Reader<'a> {
         poll: &mut Poll<'_>,
         assertions: impl FnOnce(Option<Box<FoldedAssertions>>) -> A,
         keep_context: bool,
-    ) -> Result<(OntologyData<A>, ReadingContext), Stop> {
+    ) -> Result<(OntologyData<A>, Option<ReadingContext>), Stop> {
         self.cells_outside_their_lists(statements, poll)?;
         let mut axioms = Vec::with_capacity(self.axioms.len());
         let mut sources = Vec::with_capacity(self.axioms.len());
@@ -3245,6 +3249,6 @@ impl<'a> Reader<'a> {
             list_cell_outside: self.list_cell_outside,
         };
         complete(&mut ontology, self.terms, membership, poll)?;
-        Ok((ontology, self.context))
+        Ok((ontology, keep_context.then_some(self.context)))
     }
 }

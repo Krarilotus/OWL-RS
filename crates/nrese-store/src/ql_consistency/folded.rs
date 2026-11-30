@@ -61,20 +61,21 @@ pub(super) fn decide_with_witness(
     #[cfg(test)]
     tests::note_build();
     check_stop(stop)?;
-    let read =
-        source::fold_snapshot(snapshot, &Treatments::default(), None, stop).map_err(|stop| {
-            match stop {
-                nrese_exec::Stop::Memory(error) => error.into(),
-                _ => StoreError::MaterialisationCancelled,
-            }
-        })?;
+    let read = source::fold_snapshot_with_context(snapshot, &Treatments::default(), stop).map_err(
+        |stop| match stop {
+            nrese_exec::Stop::Memory(error) => error.into(),
+            _ => StoreError::MaterialisationCancelled,
+        },
+    )?;
+    let context = read
+        .context
+        .expect("the assertion classifier requests the context");
     let decode = |id| snapshot.decode(id);
     let mut retained = Reservation::new(binding.budget);
     let mut guard = Guard::from_ontology(&read.ontology, BTreeSet::new(), &decode);
     if let Some(assertions) = read.ontology.folded_assertions() {
         for role in assertions.object_properties() {
-            if read
-                .context
+            if context
                 .reading(role)
                 .declared_as(EntityKind::ObjectProperty)
             {
@@ -87,7 +88,7 @@ pub(super) fn decide_with_witness(
     #[cfg(test)]
     let ontology = faults::ontology(ontology);
     let context_bytes = if binding.budget.is_bounded() {
-        let context_bytes = read.context.allocated_bytes();
+        let context_bytes = context.allocated_bytes();
         let bytes = nrese_owl::bytes::ontology_bytes_within(
             &ontology,
             &mut nrese_owl::Poll::new(stop).map_err(|_| StoreError::MaterialisationCancelled)?,
@@ -108,7 +109,7 @@ pub(super) fn decide_with_witness(
     });
     let singleton = Reduction::new(&ontology, snapshot, evidence.as_ref(), stop);
     let mut inputs = StoreWide {
-        context: read.context,
+        context,
         vocabulary,
         ontology,
         admission,

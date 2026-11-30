@@ -39,9 +39,11 @@ pub(super) fn before_collect(inputs: &mut StoreWide) {
     match FAULT.get() {
         Some(Fault::Readings) => {
             let empty = crate::ql_consistency::tests::dataset([""]);
-            inputs.context = source::fold_snapshot(&empty, &Treatments::default(), None, &|| false)
-                .unwrap()
-                .context;
+            inputs.context =
+                source::fold_snapshot_with_context(&empty, &Treatments::default(), &|| false)
+                    .unwrap()
+                    .context
+                    .unwrap();
         }
         Some(Fault::Vocabulary) => inputs.vocabulary.rdf_type = None,
         Some(Fault::UnresolvedImport) => inputs.unresolved.clear(),

@@ -107,6 +107,7 @@ fn folded_evidence_agrees_with_the_stored_ontology() {
             .unwrap()
             .map(nrese_engine::TermId::raw);
         assert_eq!(folded.ill_typed, expected, "{label}");
+        assert!(folded.context.is_none(), "{label}");
         let folded = folded.ontology;
         assert_eq!(
             diagnostic_text(&folded),
