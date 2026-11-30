@@ -576,6 +576,6 @@ pub(super) fn assertion(
     if object_kind != nrese_engine::TermKind::Iri {
         return None;
     }
-    let reads_data = !object_property && (data || property.infers_data_property());
+    let reads_data = property.reads_as_data(crate::dl::source::mapper_kind(p));
     (!reads_data && object.reserved_roles() == Some([false, false])).then_some(Assertion::Object)
 }

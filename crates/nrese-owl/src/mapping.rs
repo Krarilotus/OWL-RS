@@ -993,9 +993,20 @@ impl TermReading<'_> {
             .is_some_and(|kinds| kinds.contains(&kind))
     }
 
-    pub fn infers_data_property(&self) -> bool {
-        self.context.used_with_literals.contains(&self.term)
-            && !self.context.used_with_nodes.contains(&self.term)
+    /// Whether the term, as a property whose kind is `predicate`, reads as data: [`use_kind`]
+    /// over its declarations and, for an undeclared IRI alone, its uses.
+    pub fn reads_as_data(&self, predicate: TermKind) -> bool {
+        let declared_data = self.declared_as(EntityKind::DataProperty);
+        let declared_object = self.declared_as(EntityKind::ObjectProperty);
+        let undeclared = predicate == TermKind::Iri && !declared_data && !declared_object;
+        let used = |uses: &HashSet<Term>| undeclared && uses.contains(&self.term);
+        use_kind(UseKindFacts {
+            predicate,
+            declared_data,
+            declared_object,
+            literal_use: used(&self.context.used_with_literals),
+            node_use: used(&self.context.used_with_nodes),
+        })
     }
 
     pub fn annotation_property(&self) -> bool {
@@ -1685,21 +1696,16 @@ impl<'a> Reader<'a> {
     /// Whether `property` is a data property: declared so, or undeclared and used with
     /// literals.
     fn is_data_property(&mut self, property: Term) -> bool {
-        let declared_data = self.declared_as(property, EntityKind::DataProperty);
-        let declared_object = self.declared_as(property, EntityKind::ObjectProperty);
         let predicate = self.kind(property);
-        // `use_kind` reads the uses only for an undeclared IRI: look them up only there.
-        let undeclared = predicate == TermKind::Iri && !declared_data && !declared_object;
+        let reading = self.context.reading(property);
+        let reads_data = reading.reads_as_data(predicate);
+        let undeclared = predicate == TermKind::Iri
+            && !reading.declared_as(EntityKind::DataProperty)
+            && !reading.declared_as(EntityKind::ObjectProperty);
         if undeclared {
             self.report(Diagnostic::UndeclaredProperty { property });
         }
-        use_kind(UseKindFacts {
-            predicate,
-            declared_data,
-            declared_object,
-            literal_use: undeclared && self.context.used_with_literals.contains(&property),
-            node_use: undeclared && self.context.used_with_nodes.contains(&property),
-        })
+        reads_data
     }
 
     // Lists ----------------------------------------------------------------------------
