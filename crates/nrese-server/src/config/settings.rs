@@ -401,6 +401,13 @@ pub const SETTINGS: &[Setting] = &[
          under owl2-ql, on under owl2-ql and owl2-rl, or off.",
     ),
     setting(
+        "reasoner.ql_hub_degree",
+        names::QL_HUB_DEGREE,
+        Integer,
+        Unset::Number(nrese_store::config::DEFAULT_QL_HUB_DEGREE as u64),
+        "Incident statements above which OWL 2 QL keeps a source record (at least 2).",
+    ),
+    setting(
         "reasoner.support_sets",
         names::REASONING_SUPPORT_SETS,
         Integer,

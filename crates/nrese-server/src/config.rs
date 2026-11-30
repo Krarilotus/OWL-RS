@@ -173,6 +173,7 @@ impl ServerConfig {
                 "reasoner.ql_rewriting",
                 store.ql_rewriting.name().to_owned(),
             ),
+            ("reasoner.ql_hub_degree", store.ql_hub_degree.to_string()),
             ("reasoner.support_sets", store.support_sets.to_string()),
             (
                 "reasoner.semantics",

@@ -313,15 +313,25 @@ impl Ranges {
                         continue 'compute;
                     }
                     DataRange::OneOf(literals) => {
-                        let mut e = Eval::exact(ValueSet::empty());
+                        let mut values = Vec::with_capacity(literals.len());
+                        let mut approximate = None;
                         for l in literals {
-                            let one = match self.value(l) {
-                                Ok(v) => Eval::exact(ValueSet::single(&v)),
-                                Err(why) => Eval::unknown(why),
-                            };
-                            e = e.or(&one);
+                            poll.tick(1)?;
+                            match self.value(l) {
+                                Ok(v) => values.push(v),
+                                Err(why) => {
+                                    approximate.get_or_insert(why);
+                                }
+                            }
                         }
-                        Some(e)
+                        let under = ValueSet::enumeration(values);
+                        Some(match approximate {
+                            None => Eval::exact(under),
+                            Some(why) => Eval {
+                                under,
+                                ..Eval::unknown(why)
+                            },
+                        })
                     }
                     DataRange::Restriction(t, facets) => Some(self.restriction(t, &facets)),
                 };

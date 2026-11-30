@@ -58,4 +58,16 @@ impl<T> Sources<T> {
     pub(super) fn path_bytes(&self) -> usize {
         size_of::<[Page<T>; FANOUT]>() + FANOUT * size_of::<[Bucket<T>; FANOUT]>()
     }
+
+    #[cfg(test)]
+    pub(super) fn iter(&self) -> impl Iterator<Item = (&str, &T)> {
+        self.pages
+            .iter()
+            .flat_map(|page| page.iter())
+            .flat_map(|bucket| {
+                bucket
+                    .iter()
+                    .map(|(key, source)| (key.as_str(), source.as_ref()))
+            })
+    }
 }

@@ -11,8 +11,21 @@ use crate::model::{Axiom, ClassExpr, ExprId, ObjProp, Term};
 use crate::poll::Poll;
 
 /// Whether `axiom` mentions a property `wanted` holds of (not counting a declaration).
-pub(crate) fn mentions(ontology: &ReadView, axiom: &Axiom, wanted: &dyn Fn(Term) -> bool) -> bool {
-    mentions_with(axiom, wanted, &|x| in_expr(ontology, x, wanted))
+pub(crate) fn mentions(
+    ontology: &ReadView,
+    axiom: &Axiom,
+    wanted: &dyn Fn(Term) -> bool,
+    poll: &mut Poll<'_>,
+) -> Result<bool, Stop> {
+    let mut seen = HashSet::new();
+    let mut stack = Vec::new();
+    let mut result = Ok(false);
+    let found = mentions_with(axiom, wanted, |root| {
+        stack.push(root);
+        result = in_expr(ontology, wanted, &mut seen, &mut stack, poll);
+        !matches!(result, Ok(false))
+    });
+    result.map(|_| found)
 }
 
 /// The built-in object and data properties, in this order: [`Mentions`]'s bits.
@@ -114,7 +127,7 @@ impl Mentions {
             return false;
         };
         let bit = 1u8 << which;
-        mentions_with(axiom, &|t| t == term, &|x| {
+        mentions_with(axiom, &|t| t == term, |x: ExprId| {
             (self.masks[x.0 as usize] & bit) != 0
         })
     }
@@ -141,12 +154,12 @@ const CHUNK: usize = nrese_exec::POLL_UNITS as usize;
 fn mentions_with(
     axiom: &Axiom,
     wanted: &dyn Fn(Term) -> bool,
-    in_expr: &dyn Fn(ExprId) -> bool,
+    mut in_expr: impl FnMut(ExprId) -> bool,
 ) -> bool {
     let p = |r: &ObjProp| wanted(r.named());
     let ps = |rs: &[ObjProp]| rs.iter().any(p);
     let ds = |ts: &[Term]| ts.iter().any(|&t| wanted(t));
-    let in_exprs = |xs: &[ExprId]| xs.iter().any(|&x| in_expr(x));
+    let mut in_exprs = |xs: &[ExprId]| xs.iter().copied().any(&mut in_expr);
     match axiom {
         Axiom::Declaration(..) => false,
         Axiom::SubClassOf(a, b) => in_exprs(&[*a, *b]),
@@ -175,53 +188,108 @@ fn mentions_with(
     }
 }
 
-fn in_expr(ontology: &ReadView, id: ExprId, wanted: &dyn Fn(Term) -> bool) -> bool {
-    let mut stack = vec![id];
-    let mut seen = HashSet::new();
+fn in_expr(
+    ontology: &ReadView,
+    wanted: &dyn Fn(Term) -> bool,
+    seen: &mut HashSet<ExprId>,
+    stack: &mut Vec<ExprId>,
+    poll: &mut Poll<'_>,
+) -> Result<bool, Stop> {
     while let Some(id) = stack.pop() {
+        poll.tick(1)?;
         if !seen.insert(id) {
             continue;
         }
-        match ontology.class(id) {
-            ClassExpr::Class(_) | ClassExpr::Thing | ClassExpr::Nothing | ClassExpr::OneOf(_) => {}
-            ClassExpr::And(xs) | ClassExpr::Or(xs) => stack.extend(xs),
-            ClassExpr::Not(x) => stack.push(*x),
-            ClassExpr::Some(r, x)
-            | ClassExpr::All(r, x)
-            | ClassExpr::Min(_, r, x)
-            | ClassExpr::Max(_, r, x)
-            | ClassExpr::Exact(_, r, x) => {
-                if wanted(r.named()) {
-                    return true;
-                }
-                stack.push(*x);
-            }
-            ClassExpr::HasValue(r, _) | ClassExpr::HasSelf(r) => {
-                if wanted(r.named()) {
-                    return true;
-                }
-            }
+        let expr = ontology.class(id);
+        let found = match expr {
+            ClassExpr::Some(r, _)
+            | ClassExpr::All(r, _)
+            | ClassExpr::Min(_, r, _)
+            | ClassExpr::Max(_, r, _)
+            | ClassExpr::Exact(_, r, _)
+            | ClassExpr::HasValue(r, _)
+            | ClassExpr::HasSelf(r) => wanted(r.named()),
             ClassExpr::DataSome(d, _)
             | ClassExpr::DataAll(d, _)
             | ClassExpr::DataHasValue(d, _)
             | ClassExpr::DataMin(_, d, _)
             | ClassExpr::DataMax(_, d, _)
-            | ClassExpr::DataExact(_, d, _) => {
-                if wanted(*d) {
-                    return true;
-                }
-            }
+            | ClassExpr::DataExact(_, d, _) => wanted(*d),
+            _ => false,
+        };
+        if found {
+            return Ok(true);
         }
+        poll.extend(stack, operands(expr), |x| x)?;
     }
-    false
+    Ok(false)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{Mentions, TOP_OBJECT};
+    use std::cell::Cell;
+    use std::hint::black_box;
+    use std::time::Instant;
+
+    use super::{Mentions, TOP_OBJECT, mentions};
     use crate::mapping::Ontology;
     use crate::model::{Axiom, ClassExpr, ExprId, ObjProp};
     use crate::poll::Poll;
+
+    fn shared_tail(n: u32) -> (Ontology, Axiom) {
+        let mut o = Ontology::default();
+        let mut tail = ExprId(o.classes.intern(ClassExpr::Thing));
+        for _ in 0..n {
+            tail = ExprId(o.classes.intern(ClassExpr::Some(ObjProp::Named(0), tail)));
+        }
+        let roots = (1..=n)
+            .map(|r| {
+                ExprId(
+                    o.classes
+                        .intern(ClassExpr::Some(ObjProp::Named(r.into()), tail)),
+                )
+            })
+            .collect();
+        (o, Axiom::EquivalentClasses(roots))
+    }
+
+    /// A property absent from a shared expression DAG is tested for once per expression.
+    #[test]
+    fn an_axioms_roots_share_the_mention_walk() {
+        let n = 32;
+        let (o, axiom) = shared_tail(n);
+        let visits = Cell::new(0);
+        assert!(
+            !mentions(
+                &o,
+                &axiom,
+                &|_| {
+                    visits.set(visits.get() + 1);
+                    false
+                },
+                &mut Poll::unstopped(),
+            )
+            .unwrap()
+        );
+        assert_eq!(visits.get(), 2 * n);
+    }
+
+    #[test]
+    #[ignore = "timed growth cell"]
+    fn shared_mention_tail() {
+        for n in [2048, 4096, 8192] {
+            let (o, axiom) = shared_tail(n);
+            for _ in 0..5 {
+                let start = Instant::now();
+                let answer = black_box(
+                    mentions(&o, &axiom, &|r| r == u64::MAX, &mut Poll::unstopped()).unwrap(),
+                );
+                let elapsed = start.elapsed().as_nanos();
+                assert!(!answer);
+                println!("growth shared_mention_tail {n} {elapsed} {answer}");
+            }
+        }
+    }
 
     /// A library caller's interner may hold an expression before the operand it names: the
     /// masks follow the operands, not the ids.
