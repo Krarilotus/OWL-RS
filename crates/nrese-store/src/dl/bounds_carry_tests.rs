@@ -174,8 +174,12 @@ fn generated_commits_match_a_fresh_read() {
         "<<( :t :q :u )>>",
     ];
     // Each of the profile's kinds of reason to be off the RL route comes and goes: a date
-    // (above), a class assertion of `owl:Thing`, and a pun (`:C` a class and an individual).
+    // (above), a class assertion of `owl:Thing`, a pun (`:C` a class and an individual), and
+    // a reifier whose main triple (`:a :k :b`) comes and goes.
     let prefix = [
+        ":k a owl:ObjectProperty . :r a owl:Axiom ; owl:annotatedSource :a ; \
+         owl:annotatedProperty :k ; owl:annotatedTarget :b .",
+        ":a :k :b .",
         ":a a :C .",
         ":a sh:path :b .",
         ":a sh:targetClass :C .",
@@ -372,6 +376,35 @@ fn an_unavailable_upper_bound_keeps_the_route_only_by_its_reason() {
     give_up(&store);
     update(&pipeline, &format!("DELETE DATA {{ :a :p {date} . }}"));
     assert_eq!(record_difference(&store), None, "date deleted");
+}
+
+/// Spec (D16-1327 round 4): an unavailable upper bound carries the route only through the
+/// guards every carry-over takes. The seed's one reason to be off the RL route is a reifier
+/// whose main triple is missing, which the reader reports; with DL consistency checking off
+/// and the seed's U1 given up, a commit inserting only that main triple, a plain assertion,
+/// takes the route a fresh read takes.
+#[test]
+fn an_unavailable_upper_bound_reads_for_a_reified_triple_inserted() {
+    let (store, pipeline) = unchecked();
+    update(
+        &pipeline,
+        &format!(
+            "INSERT DATA {{ {SENTINEL} :p a owl:ObjectProperty . \
+             _:r a owl:Axiom ; owl:annotatedSource :a ; owl:annotatedProperty :p ; \
+             owl:annotatedTarget :b . }}"
+        ),
+    );
+    assert_eq!(record_difference(&store), None, "seed");
+    let off_route = lock(&store.dl().bounds.state)
+        .as_ref()
+        .is_some_and(|s| s.kinds.is_none());
+    assert!(
+        off_route,
+        "setup: the dangling reifier keeps the seed off the RL route"
+    );
+    give_up(&store);
+    update(&pipeline, "INSERT DATA { :a :p :b . }");
+    assert_eq!(record_difference(&store), None, "main triple inserted");
 }
 
 /// The carry-over's work on one commit is bounded by the commit's size, not by its square:
