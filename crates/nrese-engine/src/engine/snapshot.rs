@@ -3351,6 +3351,89 @@ mod count_visiting_tests {
 }
 
 #[cfg(test)]
+mod range_visiting_tests {
+    use super::*;
+    use crate::visit::Stopped;
+    use crate::witness::{self, Site};
+    use nrese_rdf::{GraphName, NamedNode};
+
+    /// REAS-3, counted range reads. Spec (`CountedSnapshot::scan_range`'s contract, as
+    /// `quads`'): with a visitor that never stops it answers what `Snapshot::scan_range_in`
+    /// answers; with one that answers "stop" at its first call it answers `Stopped` and
+    /// nothing else, after at most `POLL_UNITS` plus one run of steps, though the range holds
+    /// 4 × `POLL_UNITS` deleted positions before its one survivor (runs kept apart).
+    #[test]
+    fn a_counted_range_read_stops_where_its_visitor_does() {
+        let interval = u64::from(nrese_exec::POLL_UNITS);
+        let n = 4 * interval;
+        let ex = |local: &str| NamedNode::new_unchecked(format!("http://example.com/{local}"));
+        let engine = crate::Engine::new(crate::EngineConfig {
+            background_maintenance: false,
+            compaction: crate::CompactionPolicy {
+                fanout: 0,
+                inline_entry_limit: 0,
+            },
+            ..crate::EngineConfig::default()
+        })
+        .unwrap();
+        let statement = |i: u64| {
+            Quad::new(
+                ex("s"),
+                ex("p"),
+                ex(&format!("o{i:06}")),
+                GraphName::DefaultGraph,
+            )
+        };
+        let mut tx = engine.transaction();
+        for i in 0..=n {
+            tx.insert(statement(i).as_ref());
+        }
+        tx.commit().unwrap();
+        let mut tx = engine.transaction();
+        for i in 0..n {
+            tx.remove(statement(i).as_ref());
+        }
+        tx.commit().unwrap();
+        let snapshot = engine.snapshot();
+        let p = snapshot.lookup(ex("p").as_ref().into()).unwrap();
+        let pattern = QuadPattern {
+            predicate: Some(p),
+            ..QuadPattern::all()
+        };
+        let (low, high) = (
+            TermId::kind_range(crate::TermKind::Iri).0,
+            TermId::kind_range(crate::TermKind::BlankNode).1,
+        );
+        let range = (ReadModel::Asserted, Permutation::Posg);
+        let plain: Vec<_> = (snapshot.scan_range_in(range.0, &pattern, range.1, low, high))
+            .unwrap()
+            .collect();
+        let counted = snapshot.counted();
+        let all: Vec<_> = (counted.scan_range(range.0, &pattern, range.1, [low, high], &|_| true))
+            .unwrap()
+            .collect();
+        assert_eq!(all, plain.into_iter().map(Ok).collect::<Vec<_>>());
+        assert_eq!(all.len(), 1, "the survivor alone");
+        let before = witness::get(Site::ScanSteps);
+        let stopped: Vec<_> =
+            (counted.scan_range(range.0, &pattern, range.1, [low, high], &|_| false))
+                .unwrap()
+                .collect();
+        let steps = witness::get(Site::ScanSteps) - before;
+        assert_eq!(
+            stopped,
+            vec![Err(Stopped)],
+            "a stopped read answers nothing else"
+        );
+        assert!(
+            steps <= 2 * interval,
+            "{steps} scan steps after the visitor was first due: more than {interval} plus one \
+             run of {interval}"
+        );
+    }
+}
+
+#[cfg(test)]
 mod node_count_tests {
     use super::*;
     use nrese_rdf::NamedNode;

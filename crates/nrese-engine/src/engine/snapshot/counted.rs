@@ -94,6 +94,20 @@ impl CountedSnapshot {
         Some(Ended::new(quads, visit))
     }
 
+    /// [`Snapshot::scan_range_in`], counted as [`Self::quads`]; `None` as there.
+    pub fn scan_range<'a>(
+        &'a self,
+        model: ReadModel,
+        pattern: &QuadPattern,
+        permutation: Permutation,
+        [low, high]: [TermId; 2],
+        visit: Visitor<'a>,
+    ) -> Option<impl Iterator<Item = Result<EncodedQuad, Stopped>> + use<'a>> {
+        let quads =
+            (self.snapshot).scan_range_visited(model, pattern, permutation, [low, high], visit)?;
+        Some(Ended::new(quads, visit))
+    }
+
     /// The graphs of the quads of `[s, p, o]`, as [`Self::quads`] answers them, each handed to
     /// `each` in that order.
     /// One ask of whether the read expands equality classes chooses its path:
@@ -360,6 +374,27 @@ impl Snapshot {
         };
         let step = Merged::new(scan(Stack::Asserted), scan(Stack::Inferred), permutation);
         Some(Either::Right(Read { step, account }))
+    }
+
+    /// [`Snapshot::scan_range_in`]'s work, counted as [`Self::scan_sorted_visited`]'s: one
+    /// account for both stacks' scans. A range read never expands (`range_plan`).
+    fn scan_range_visited<'a>(
+        &'a self,
+        model: ReadModel,
+        pattern: &QuadPattern,
+        permutation: Permutation,
+        [low, high]: [TermId; 2],
+        visit: Visitor<'a>,
+    ) -> Option<impl Iterator<Item = EncodedQuad> + use<'a>> {
+        let plan = self.range_plan(model, pattern, permutation, low, high)?;
+        let mut account = Ledger::new(visit);
+        let mut scan = |stack: Stack| {
+            model
+                .includes(stack)
+                .then(|| scan_on(self.data(model).stack(stack), &plan, &mut account))
+        };
+        let step = Merged::new(scan(Stack::Asserted), scan(Stack::Inferred), permutation);
+        Some(Read { step, account })
     }
 
     /// `Snapshot::expanded_sorted`'s work, counted: its stored scans, their merge, its copies,
