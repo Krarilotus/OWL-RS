@@ -3790,6 +3790,10 @@ impl StoreService {
     /// where it can't be, the watch reads as unread: the operation has no room and stops
     /// ([`nrese_exec::memory::MemoryStopCause::Unread`]).
     pub(crate) fn memory_stop(&self) -> MemoryStop {
+        #[cfg(test)]
+        if let Some(watch) = ql_process_memory_tests::watch() {
+            return watch;
+        }
         MemoryStop::of(self.process_memory_bytes())
     }
 
@@ -3973,6 +3977,8 @@ impl StoreService {
         }
         if ql.as_ref().is_some_and(|ql| ql.stopped_for_memory()) {
             nrese_engine::memory::release_between_rounds();
+            #[cfg(test)]
+            hooks::run(&hooks::AFTER_QL_MEMORY_RELEASE);
             let current_memory = self.memory_stop();
             if current_memory.exceeded()
                 && let Some(error) =
@@ -4251,6 +4257,10 @@ fn for_its_reader<T>(
     Ok(whole)
 }
 
+#[cfg(test)]
+#[path = "ql_consistency/process_memory_tests.rs"]
+pub(crate) mod ql_process_memory_tests;
+
 /// Test seams in the reasoning certificate's lifecycle: each runs a test's closure once, on the
 /// thread that reaches it.
 #[cfg(test)]
@@ -4271,6 +4281,8 @@ pub(crate) mod hooks {
         /// A rematerialisation has dropped the old certificate and computed its inferences, and
         /// is about to publish them.
         pub(crate) static BEFORE_PUBLICATION: Hook = const { RefCell::new(None) };
+        /// QL scratch was released and the writer is about to sample process memory again.
+        pub(crate) static AFTER_QL_MEMORY_RELEASE: Hook = const { RefCell::new(None) };
         /// A rematerialisation has published its inferences and is about to certify them.
         pub(crate) static AFTER_PUBLICATION: Hook = const { RefCell::new(None) };
         /// A write has published and is about to return or refresh its shapes count.

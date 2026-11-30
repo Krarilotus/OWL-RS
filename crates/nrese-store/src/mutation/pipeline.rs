@@ -360,6 +360,8 @@ impl MutationPipeline {
             let ql = ql_assessment.as_deref();
             if ql.is_some_and(|ql| ql.stopped_for_memory()) {
                 nrese_engine::memory::release_between_rounds();
+                #[cfg(test)]
+                crate::service::hooks::run(&crate::service::hooks::AFTER_QL_MEMORY_RELEASE);
                 let current_memory = self.store.memory_stop();
                 if current_memory.exceeded()
                     && let Some(error) =

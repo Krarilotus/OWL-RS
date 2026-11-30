@@ -521,6 +521,7 @@ pub(super) fn note_attempt() {
 
 pub(super) fn note_build() {
     ASSESSMENT_BUILDS.set(ASSESSMENT_BUILDS.get() + 1);
+    crate::service::ql_process_memory_tests::begin_assessment();
 }
 
 /// Rebuilding inferred rows over the same assertions and QL rules reuses the assessment.
