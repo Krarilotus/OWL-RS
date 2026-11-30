@@ -665,6 +665,47 @@ fn words(why: WhyUndecided) -> String {
     reason.map_or(text.clone(), |(reason, _)| reason.to_owned())
 }
 
+/// Whether `reasoner` repeats itself on the rows of `rows` it and the store's answer `a`
+/// disagree on: each of their questions asked once more, alone, against its answer `entailed`
+/// in the first ask, one of `batch` questions. A fact for the row, never its class: a reference
+/// answering otherwise alone than in a batch is still judged by hand.
+fn reasked(
+    reference: &mut Reference,
+    reasoner: &str,
+    turtle: &str,
+    a: &Answer,
+    rows: &Rows,
+    entailed: &BTreeMap<String, bool>,
+    batch: usize,
+) -> String {
+    let all = |qs: &[String]| qs.iter().all(|q| entailed[q]);
+    let holds =
+        |(_, p, n): &&(Vec<String>, Vec<String>, Vec<String>)| all(p) && (n.is_empty() || !all(n));
+    let disputed = rows.iter().filter(|r| holds(r) != a.rows.contains(&r.0));
+    let questions: BTreeSet<&String> = disputed.flat_map(|(_, p, n)| p.iter().chain(n)).collect();
+    if questions.is_empty() {
+        return format!("; first asked with {batch} questions, none to reask");
+    }
+    let mut differs = Vec::new();
+    for &q in &questions {
+        let again = match reference.ask(reasoner, turtle, &BTreeSet::from([q.clone()])) {
+            Reply::Answers(alone) if alone[q] == entailed[q] => continue,
+            Reply::Answers(alone) => alone[q].to_string(),
+            Reply::Inconsistent => "inconsistent".to_owned(),
+            Reply::Undecided(why) => format!("undecided ({why})"),
+        };
+        differs.push(format!("{q}: {} with {batch}, {again} alone", entailed[q]));
+    }
+    let shape = format!(
+        "first asked with {batch} questions, {} reasked alone",
+        questions.len()
+    );
+    match differs.is_empty() {
+        true => format!("; {shape}: same"),
+        false => format!("; {shape}: differs: {}", differs.join(", ")),
+    }
+}
+
 /// A verdict on a query or the write: its index, class, what each side gave, and the answer's
 /// keys (the rows expected, each wrong row, each missing row a `complete` answer lacks; a
 /// write's is `write`).
@@ -891,7 +932,8 @@ impl Case {
     }
 
     /// The verdict, with what each side gave, on each query of `picked` (one past the
-    /// inferred statements: the write) under `reasoner`, the store having answered `got`.
+    /// inferred statements: the write) under `reasoner`, the store having answered `got`;
+    /// with `reask`, a failing answer's reference is asked once more ([`reasked`]).
     fn verdicts(
         &self,
         skip: &BTreeSet<usize>,
@@ -899,6 +941,7 @@ impl Case {
         got: &Answers,
         reference: &mut Reference,
         reasoner: &str,
+        reask: bool,
     ) -> Vec<Verdict> {
         let (write, on_write) = (self.queries.len() + 1, BTreeSet::from(["write".to_owned()]));
         let (answers, turtle) = match got {
@@ -982,7 +1025,12 @@ impl Case {
         let judged = judged.map(|((&i, a), rows)| match a {
             Ok(a) => {
                 let inferred = i + 1 == write;
-                let (class, detail, keys) = Self::judge(a, inferred, &rows, &entailed, reasoner);
+                let (class, mut detail, keys) =
+                    Self::judge(a, inferred, &rows, &entailed, reasoner);
+                if reask && fails(&class) {
+                    let batch = asked.len();
+                    detail += &reasked(reference, reasoner, turtle, a, &rows, &entailed, batch);
+                }
                 (i, class, detail, keys)
             }
             Err(why) => (i, "not-judged".into(), why.clone(), BTreeSet::new()),
@@ -1044,7 +1092,7 @@ impl Case {
             for g in 1..self.groups.len() {
                 if skip.insert(g) {
                     let got = store(&self.commits(&skip), &texts);
-                    let v = self.verdicts(&skip, &picked, &got, reference, "hermit");
+                    let v = self.verdicts(&skip, &picked, &got, reference, "hermit", false);
                     if !v.iter().any(|(j, c, ..)| *j == i && c == class) {
                         skip.remove(&g);
                     }
@@ -1070,7 +1118,8 @@ impl Case {
         let steps = env("NRESE_DL_STEPS").map_or(String::new(), |n| format!(", {n} steps"));
         let mut ttl = format!("# seed {seed}, shape {shape}{steps}, {name} (query {i}): {query}\n");
         for reasoner in ["hermit", "openllet"] {
-            for (j, class, detail, _) in self.verdicts(skip, &picked, &got, reference, reasoner) {
+            let verdicts = self.verdicts(skip, &picked, &got, reference, reasoner, true);
+            for (j, class, detail, _) in verdicts {
                 let detail = detail.replace('\n', " ");
                 ttl += &format!("# {reasoner}\t{}\t{class}\t{detail}\n", self.name(j));
             }
@@ -1137,11 +1186,14 @@ fn dl_answers_agree_with_outside_reasoners() {
                     let (none, picked) = (BTreeSet::new(), case.picked(case.queries.len() + 1));
                     let texts: Vec<String> = picked.iter().map(|&k| case.text(k)).collect();
                     let got = store(&case.commits(&none), &texts);
-                    let hermit = case.verdicts(&none, &picked, &got, &mut reference, "hermit");
+                    let hermit =
+                        case.verdicts(&none, &picked, &got, &mut reference, "hermit", true);
                     let twice = |c: &String| fails(c) || c.starts_with("declined");
                     let control = case.queries.iter().any(|q| q.alone == Some(false));
                     let openllet = match control || hermit.iter().any(|(_, c, ..)| twice(c)) {
-                        true => case.verdicts(&none, &picked, &got, &mut reference, "openllet"),
+                        true => {
+                            case.verdicts(&none, &picked, &got, &mut reference, "openllet", true)
+                        }
                         false => Vec::new(),
                     };
                     for v in &hermit {
@@ -1214,7 +1266,7 @@ fn planted_answers_are_judged_by_kind_and_label() {
     case.queries.push(query("type", "T f:C0 x", &mut r));
     case.queries.push(query("same", "S x y", &mut r));
     let mut verdict = |picked: &[usize], got: &Answers| {
-        let v = case.verdicts(&none, picked, got, &mut nothing, "hermit");
+        let v = case.verdicts(&none, picked, got, &mut nothing, "hermit", false);
         v[0].1.clone()
     };
     // A refusal planted as the store gives it ([`store`]), by its typed kind.
@@ -1269,7 +1321,7 @@ fn planted_answers_are_judged_by_kind_and_label() {
     let mut served = |q: usize, rows: BTreeSet<Vec<String>>| {
         let (label, paths) = ("complete".to_owned(), String::new());
         let got = Ok((vec![Ok(Answer { label, paths, rows })], String::new()));
-        let mut v = case.verdicts(&none, &[q], &got, &mut nothing, "hermit");
+        let mut v = case.verdicts(&none, &[q], &got, &mut nothing, "hermit", false);
         v.remove(0)
     };
     // A wrong named row beside a blank node: the one judged, the other counted unchecked.
@@ -1279,12 +1331,33 @@ fn planted_answers_are_judged_by_kind_and_label() {
     // A row the query's filter rules out, `?v0 != ?v1`, is wrong, not unchecked.
     let v = served(t + 1, BTreeSet::from([vec![a(0), a(0)]]));
     assert_eq!(v.1, "wrong", "{v:?}");
+    // A failing row's questions are asked once more, each alone: a stand-in that repeats
+    // itself is recorded as the same; one that entails alone what it denied in a batch is
+    // recorded as differing, with both answers. The class stays.
+    let (label, paths) = ("complete".to_owned(), String::new());
+    let rows = BTreeSet::from([vec![a(1)]]);
+    let got = Ok((vec![Ok(Answer { label, paths, rows })], String::new()));
+    let v = case.verdicts(&none, &[t], &got, &mut nothing, "hermit", true);
+    assert_eq!(v[0].1, "wrong", "{v:?}");
+    assert!(v[0].2.ends_with("1 reasked alone: same"), "{v:?}");
+    let alone = r#"awk -W interactive -F'\t' '{ n = 0; for (i = 3; i <= NF; i++) if ($i != "") n++
+        printf "c"; for (i = 3; i <= NF; i++) if ($i != "") printf (n == 1 ? "1" : "0")
+        print ""; fflush() }'"#;
+    let mut alone = Reference::new(alone.to_owned(), Duration::from_secs(10));
+    let v = case.verdicts(&none, &[t], &got, &mut alone, "hermit", true);
+    assert_eq!(v[0].1, "wrong", "{v:?}");
+    let (detail, asked) = (&v[0].2, format!("T {} {}: false with ", n("C", 0), a(1)));
+    assert!(
+        detail.contains(&format!("1 reasked alone: differs: {asked}")),
+        "{v:?}"
+    );
+    assert!(detail.ends_with(", true alone"), "{v:?}");
     let plain: BTreeSet<usize> = (1..case.groups.len()).collect();
     // Both of OWL 2 DL's reasons arrive as the one typed cause, in the store's own words.
     let mut declined = |why: WhyUndecided| {
         let detail = format!("{}; the write is refused.", why.text(1));
         let got = Err((Failed::Refused(reads_differently), detail, String::new()));
-        let v = case.verdicts(&plain, &[], &got, &mut nothing, "hermit");
+        let v = case.verdicts(&plain, &[], &got, &mut nothing, "hermit", false);
         v[0].1.clone()
     };
     assert_eq!(
@@ -1349,7 +1422,7 @@ fn planted_writes_lost() {
     let (mut reference, texts) = (references(), vec![case.text(0)]);
     let mut verdict = |commits: Vec<(String, String)>| {
         let got = store(&commits, &texts);
-        let v = case.verdicts(&none, &[0], &got, &mut reference, "hermit");
+        let v = case.verdicts(&none, &[0], &got, &mut reference, "hermit", false);
         v[0].1.clone()
     };
     let (mut undone, mut lost) = (case.commits(&none), case.commits(&none));
@@ -1372,7 +1445,7 @@ fn planted_long_chain_clash_accepted() {
     for label in ["complete", "none"] {
         let (label, paths, rows) = (label.to_owned(), String::new(), BTreeSet::new());
         let accepted = Ok((vec![Ok(Answer { label, paths, rows })], state.clone()));
-        let v = case.verdicts(&none, &[0], &accepted, &mut references(), "hermit");
+        let v = case.verdicts(&none, &[0], &accepted, &mut references(), "hermit", false);
         assert_eq!(v[0].1, "wrong-acceptance", "{v:?}");
     }
 }
