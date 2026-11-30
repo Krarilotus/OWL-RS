@@ -196,7 +196,7 @@ impl State {
             || self
                 .schema
                 .guard
-                .property(predicate.raw())
+                .replay_property(predicate.raw())
                 .is_some_and(|(_, data)| !data)
     }
 

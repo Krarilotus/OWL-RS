@@ -69,7 +69,20 @@ pub(super) fn decide_with_witness(
             }
         })?;
     let decode = |id| snapshot.decode(id);
+    let mut retained = Reservation::new(binding.budget);
     let mut guard = Guard::from_ontology(&read.ontology, BTreeSet::new(), &decode);
+    if let Some(assertions) = read.ontology.folded_assertions() {
+        for role in assertions.object_properties() {
+            if read
+                .context
+                .reading(role)
+                .declared_as(EntityKind::ObjectProperty)
+            {
+                check_stop(stop)?;
+                guard.add_read_only_role(role, &decode, &mut retained)?;
+            }
+        }
+    }
     let ontology = into_ontology(read.ontology);
     #[cfg(test)]
     let ontology = faults::ontology(ontology);
@@ -107,7 +120,6 @@ pub(super) fn decide_with_witness(
     };
     #[cfg(test)]
     faults::before_collect(&mut inputs);
-    let mut retained = Reservation::new(binding.budget);
     inputs.collect(
         snapshot,
         evidence.as_ref(),
@@ -400,7 +412,9 @@ impl StoreWide {
         decode: &dyn Fn(TermId) -> Option<RdfTerm>,
         retained: &mut Reservation<&Budget>,
     ) -> StoreResult<()> {
-        if !self.guard.replays(&premise, decode) {
+        if self.guard.replays(&premise, decode) {
+            self.guard.note_replayed_role(&premise);
+        } else {
             retained.charge(2 * size_of::<Premise>() + premise.heap())?;
             self.admission.reading.premises.push(premise);
         }

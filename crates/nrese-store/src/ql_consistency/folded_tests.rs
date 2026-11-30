@@ -25,6 +25,63 @@ fn a_high_degree_binding_can_exhaust_the_budget_after_the_mapper_fits() {
 }
 
 #[test]
+fn a_characteristic_supplies_readable_edges_without_enabling_guarded_edits() {
+    let engine = nrese_engine::Engine::new(nrese_engine::EngineConfig::default()).unwrap();
+    let mut tx = engine.transaction();
+    let parse = |body: &str| {
+        RdfParser::from_format(RdfFormat::TriG)
+            .for_reader(format!("{PREFIXES} {body}").as_bytes())
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap()
+    };
+    for quad in parse(
+        ":p a owl:IrreflexiveProperty .
+         :a :p :a, :b, :c, :d, :e, :f .
+         :g { :a :p :b . }
+         :header a owl:Ontology ; :p :header .",
+    ) {
+        tx.insert(quad.as_ref());
+    }
+    tx.commit().unwrap();
+    let at = engine.snapshot();
+    let cfg = crate::StoreConfig {
+        ql_hub_degree: 4,
+        ..crate::StoreConfig::in_memory()
+    };
+    let budget = Budget::unlimited();
+    let imports = BTreeSet::new();
+    let binding = || Binding {
+        budget: &budget,
+        unresolved: &imports,
+        custom_rules: false,
+    };
+    let actual = decide_with_config(&at, binding(), &cfg, None).unwrap();
+    let expected = stored::reference(&at, binding(), &cfg, None).unwrap();
+    assert_eq!(actual.verdict(), Verdict::Inconsistent);
+    actual.assert_reference(&expected, &at);
+    actual.assert_questions(
+        &expected,
+        &at,
+        &parse(":a :p :a, :b . :header :p :header .")
+            .into_iter()
+            .map(nrese_rdf::Triple::from)
+            .collect::<Vec<_>>(),
+    );
+    let mut tx = engine.transaction();
+    for quad in parse(":a :p :new .") {
+        tx.insert(quad.as_ref());
+    }
+    for assessment in [actual, expected] {
+        assert!(
+            assessment
+                .maintain(&tx, tx.asserted_identity_after(), &|| false)
+                .unwrap()
+                .is_none()
+        );
+    }
+}
+
+#[test]
 fn generated_named_inputs_agree_with_the_unsatisfiability_query() {
     // For this grammar, backward chaining A into B and the inverse edge
     // into the domain accounts for every possible way to force B. The

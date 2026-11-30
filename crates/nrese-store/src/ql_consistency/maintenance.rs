@@ -43,6 +43,7 @@ type Endpoints = [TermId; 2];
 #[derive(Debug, Default)]
 pub(super) struct Guard {
     properties: BTreeMap<Term, (String, bool)>,
+    read_only_roles: BTreeMap<Term, ReadOnlyRole>,
     classes: BTreeSet<Term>,
     non_classes: BTreeSet<Term>,
     non_individuals: BTreeSet<Term>,
@@ -51,6 +52,13 @@ pub(super) struct Guard {
     logical_properties: BTreeSet<Term>,
     footprints: BTreeSet<Term>,
     locked: BTreeSet<[Term; 3]>,
+}
+
+#[derive(Debug)]
+struct ReadOnlyRole {
+    // A characteristic can let the mapper read a role without making it editable.
+    name: String,
+    has_replayed_fact: bool,
 }
 
 impl Guard {
@@ -196,6 +204,35 @@ impl Guard {
         self.footprints.extend(unstable);
     }
 
+    pub(super) fn add_read_only_role(
+        &mut self,
+        term: Term,
+        decode: &Decode<'_>,
+        retained: &mut Reservation<&Budget>,
+    ) -> StoreResult<()> {
+        if !self.properties.contains_key(&term)
+            && let Some(name) = iri(decode, term)
+        {
+            retained.charge(super::kept::tree_entry::<(Term, ReadOnlyRole)>() + name.heap())?;
+            self.read_only_roles.insert(
+                term,
+                ReadOnlyRole {
+                    name,
+                    has_replayed_fact: false,
+                },
+            );
+        }
+        Ok(())
+    }
+
+    pub(super) fn note_replayed_role(&mut self, premise: &Premise) {
+        if let Some(first) = premise.support.first()
+            && let Some(role) = self.read_only_roles.get_mut(&first.triple[1])
+        {
+            role.has_replayed_fact = true;
+        }
+    }
+
     pub(super) fn replays(&self, premise: &Premise, decode: &Decode<'_>) -> bool {
         let ([clause], Some(first)) = (premise.clauses.as_slice(), premise.support.first()) else {
             return false;
@@ -232,7 +269,8 @@ impl Guard {
                 Clause::ObjectAssertion(..) => {
                     self.plain_individual(o)
                         && self.term_is_clear(p)
-                        && self.properties.get(&p).is_some_and(|(_, data)| !data)
+                        && self.replay_property(p).is_some_and(|(_, data)| !data)
+                        && (!self.read_only_roles.contains_key(&p) || !self.headers.contains(&s))
                 }
                 Clause::Different(..) => s != o && self.plain_individual(o),
                 Clause::DataAssertion(..) => {
@@ -248,6 +286,14 @@ impl Guard {
         self.properties
             .get(&id)
             .map(|(name, data)| (name.as_str(), *data))
+    }
+
+    fn replay_property(&self, id: Term) -> Option<(&str, bool)> {
+        self.property(id).or_else(|| {
+            self.read_only_roles
+                .get(&id)
+                .map(|role| (role.name.as_str(), false))
+        })
     }
 
     #[cfg(test)]
@@ -291,6 +337,7 @@ impl Guard {
 impl Heap for Guard {
     fn heap(&self) -> usize {
         self.properties.heap()
+            + self.read_only_roles.heap()
             + self.classes.heap()
             + self.non_classes.heap()
             + self.non_individuals.heap()
@@ -299,6 +346,12 @@ impl Heap for Guard {
             + self.logical_properties.heap()
             + self.footprints.heap()
             + self.locked.heap()
+    }
+}
+
+impl Heap for ReadOnlyRole {
+    fn heap(&self) -> usize {
+        self.name.heap()
     }
 }
 
@@ -544,7 +597,13 @@ impl State {
                 .filter(|p| eligible(p))
                 .flat_map(|p| &p.clauses)
                 .collect::<Vec<_>>();
-            let properties = guard.properties.values().cloned();
+            let properties = guard.properties.values().cloned().chain(
+                guard
+                    .read_only_roles
+                    .values()
+                    .filter(|role| role.has_replayed_fact)
+                    .map(|role| (role.name.clone(), false)),
+            );
             Compiled::with_declarations(&clauses, properties, stop)
         };
         let imports_resolved = unresolved.is_empty();
@@ -922,6 +981,14 @@ impl State {
                 continue;
             }
             let stmt = statement(quad);
+            if self
+                .schema
+                .guard
+                .read_only_roles
+                .contains_key(&stmt.triple[1])
+            {
+                return Ok(None);
+            }
             let Some(clause) = self.fact(stmt, &decode) else {
                 return Ok(None);
             };
@@ -1150,6 +1217,7 @@ impl State {
 
     #[cfg(test)]
     pub(super) fn assert_hub_records(&self, fresh: &Self, at: &Snapshot) {
+        let decode = |id| at.decode(id);
         for (key, source) in self.sources.iter() {
             let from_indexes;
             let rebuilt = if let Some(record) = fresh.sources.get(key) {
@@ -1163,8 +1231,25 @@ impl State {
                 "stale record at {key}"
             );
             assert_eq!(source.degree, rebuilt.degree, "degree at {key}");
+            let mut expected_atoms = rebuilt.atoms.clone();
+            // The stored reference counts these graph copies through Fixed.
+            for premise in fresh.schema.fixed.at(key) {
+                let predicate = premise.support.first().map(|stmt| stmt.triple[1]);
+                if predicate.is_some_and(|p| self.schema.guard.read_only_roles.contains_key(&p))
+                    && self.schema.guard.replays(premise, &decode)
+                {
+                    for atom in Atom::at(&premise.clauses[0], replay::source_name(key))
+                        .into_iter()
+                        .flatten()
+                    {
+                        for _ in &premise.support {
+                            expected_atoms.record(atom.clone());
+                        }
+                    }
+                }
+            }
             assert!(
-                source.atoms.iter().eq(rebuilt.atoms.iter()),
+                source.atoms.iter().eq(expected_atoms.iter()),
                 "atom counts at {key}"
             );
             assert_eq!(source.closure, rebuilt.closure, "closure at {key}");
@@ -1242,7 +1327,7 @@ fn map_fact(
         .filter(|name| !reserved_vocabulary(name))
     };
     let subject = endpoint(s)?;
-    let property = guard.property(p);
+    let property = guard.replay_property(p);
     let decoded_predicate;
     let predicate = if let Some((name, _)) = property {
         name
