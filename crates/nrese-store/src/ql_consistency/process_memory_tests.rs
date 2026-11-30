@@ -13,7 +13,7 @@ use crate::{MutationPipeline, ProcessMemory, StoreConfig, StoreError};
 const LIMIT: u64 = 1 << 30;
 const ABOVE: u64 = LIMIT + 1;
 const SCHEMA_WRITE: &str =
-    "INSERT DATA { <urn:sub> +    <http://www.w3.org/2000/01/rdf-schema#subClassOf> <urn:class> }";
+    "INSERT DATA { <urn:sub> <http://www.w3.org/2000/01/rdf-schema#subClassOf> <urn:class> }";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Phase {
@@ -72,7 +72,11 @@ pub(crate) fn begin_assessment() {
     }
 }
 
-fn with_process_exit<T>(store: &Arc<StoreService>, reading: Reading, run: impl FnOnce() -> T) -> T {
+fn with_process_exit<T: std::fmt::Debug>(
+    store: &Arc<StoreService>,
+    reading: Reading,
+    run: impl FnOnce() -> T,
+) -> T {
     READINGS.set(Some(Readings {
         phase: Phase::BeforeAssessment,
         after_release: reading,
@@ -91,7 +95,7 @@ fn with_process_exit<T>(store: &Arc<StoreService>, reading: Reading, run: impl F
     assert_eq!(
         phase,
         Phase::Reread,
-        "the operation takes a new reading after release"
+        "the operation takes a new reading after release: {result:?}"
     );
     result
 }
