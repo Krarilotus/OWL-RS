@@ -272,3 +272,61 @@ fn indexed_property_kind_matches_the_pending_mapper() {
     assert!(tx.remove(literal.as_ref()));
     check(&tx, false);
 }
+
+/// The route follows the profile both ways: an undeclared property's date value keeps the
+/// store off the RL route, and deleting the date, its last reason to be off it, brings it
+/// back; inserting a date on the route takes it off. Each record equals a fresh read's.
+#[test]
+fn the_route_follows_the_profile_when_an_excluded_value_comes_or_goes() {
+    let date = r#""2020-01-01"^^xsd:date"#;
+    for (name, base, change) in [
+        (
+            "date deleted",
+            format!(r#":a :p "kept" , {date} ."#),
+            format!("DELETE DATA {{ :a :p {date} . }}"),
+        ),
+        (
+            "date inserted",
+            r#":a :p "kept" ."#.to_owned(),
+            format!("INSERT DATA {{ :a :p {date} . }}"),
+        ),
+    ] {
+        let (store, pipeline) = open();
+        update(&pipeline, &format!("INSERT DATA {{ {SENTINEL} {base} }}"));
+        assert_eq!(record_difference(&store), None, "{name}, seed");
+        update(&pipeline, &change);
+        assert_eq!(record_difference(&store), None, "{name}");
+    }
+}
+
+/// The carry-over's work on one commit is bounded by the commit's size, not by its square:
+/// deleting all but the last of an undeclared property's many IRI values in one commit
+/// passes each deleted key a bounded number of times (the engine's scan steps, counted on
+/// this thread), whatever the carry-over then decides.
+#[cfg(debug_assertions)]
+#[test]
+fn deleting_many_values_in_one_commit_does_bounded_carry_over_work() {
+    use nrese_engine::witness::{Site, get};
+    use nrese_rdf::{NamedNode, Quad};
+
+    const VALUES: usize = 2000;
+    let iri = |local: &str| NamedNode::new_unchecked(format!("urn:case:{local}"));
+    let value = |i: usize| Quad::new(iri("a"), iri("p"), iri(&format!("o{i:05}")), iri("g"));
+    let (store, pipeline) = open();
+    let values: String = (0..=VALUES)
+        .map(|i| format!("GRAPH :g {{ :a :p :o{i:05} . }} "))
+        .collect();
+    update(&pipeline, &format!("INSERT DATA {{ {SENTINEL} {values} }}"));
+    assert_eq!(record_difference(&store), None, "seed");
+    let mut tx = store.engine().transaction();
+    for i in 0..VALUES {
+        assert!(tx.remove(value(i).as_ref()));
+    }
+    let before = get(Site::ScanSteps);
+    let _ = store.dl().bounds.keeps_route(&tx, false);
+    let steps = get(Site::ScanSteps) - before;
+    assert!(
+        steps <= 20 * VALUES as u64,
+        "{steps} scan steps for {VALUES} deleted values"
+    );
+}
