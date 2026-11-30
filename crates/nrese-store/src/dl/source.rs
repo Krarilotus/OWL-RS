@@ -279,7 +279,6 @@ fn folded(
     view: PendingAssertions<'_, '_>,
     treatments: &Treatments,
     judge: Option<LiteralJudge>,
-    keep_context: bool,
     stop: &dyn Fn() -> bool,
 ) -> Result<FoldedRead, Stop> {
     let poll = super::query::polled(stop);
@@ -304,7 +303,6 @@ fn folded(
             decode: &decode,
             lookup: &lookup,
         },
-        keep_context,
         stop,
     )?;
     read.ontology.treat(treatments);
@@ -322,7 +320,6 @@ pub(crate) fn fold_pending(
         PendingAssertions::pending(tx, stop)?,
         treatments,
         judge,
-        false,
         stop,
     )
 }
@@ -338,7 +335,6 @@ pub(crate) fn fold_snapshot(
         PendingAssertions::snapshot(snapshot),
         treatments,
         judge,
-        false,
         stop,
     )
 }
@@ -348,14 +344,22 @@ pub(crate) fn fold_snapshot_with_context(
     snapshot: &Snapshot,
     treatments: &Treatments,
     stop: &dyn Fn() -> bool,
-) -> Result<FoldedRead, Stop> {
-    folded(
-        PendingAssertions::snapshot(snapshot),
-        treatments,
-        None,
-        true,
+) -> Result<(FoldedRead, nrese_owl::mapping::ReadingContext), Stop> {
+    let view = PendingAssertions::snapshot(snapshot);
+    let poll = super::query::polled(stop);
+    let visit = |units| !poll.spend(units);
+    let (mut read, context) = nrese_owl::mapping::read_folded_with_context(
+        || view.scan(&visit).map(|quad| quad.map(statement)),
+        |spo| view.contains(spo.map(TermId::from_raw), &visit),
+        None::<fn(u64) -> bool>,
+        &StoreTerms {
+            decode: &|id| view.decode(id),
+            lookup: &|iri| view.lookup(iri),
+        },
         stop,
-    )
+    )?;
+    read.ontology.treat(treatments);
+    Ok((read, context))
 }
 
 /// The stored ontology of a transaction's asserted union, for exact reasoning.

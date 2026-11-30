@@ -63,15 +63,13 @@ pub(super) fn decide_with_witness(
     #[cfg(test)]
     tests::note_build();
     check_stop(stop)?;
-    let read = source::fold_snapshot_with_context(snapshot, &Treatments::default(), stop).map_err(
-        |stop| match stop {
-            nrese_exec::Stop::Memory(error) => error.into(),
-            _ => StoreError::MaterialisationCancelled,
-        },
-    )?;
-    let context = read
-        .context
-        .expect("the assertion classifier requests the context");
+    let (read, context) =
+        source::fold_snapshot_with_context(snapshot, &Treatments::default(), stop).map_err(
+            |stop| match stop {
+                nrese_exec::Stop::Memory(error) => error.into(),
+                _ => StoreError::MaterialisationCancelled,
+            },
+        )?;
     let decode = |id| snapshot.decode(id);
     let mut retained = Reservation::new(binding.budget);
     let mut guard = Guard::from_ontology(&read.ontology, BTreeSet::new(), &decode);

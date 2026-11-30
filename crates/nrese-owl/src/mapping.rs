@@ -151,7 +151,6 @@ impl FoldedAssertions {
 /// Evidence from the asserted union, for consumers which take plain facts from RDF.
 pub struct FoldedRead {
     pub ontology: Folded,
-    pub context: Option<ReadingContext>,
     /// The requested unfiltered asserted witness, encoded for `TermId::from_raw`.
     pub ill_typed: Option<Term>,
 }
@@ -516,7 +515,7 @@ fn read_stored(
         &mains,
         &mut poll,
     )?;
-    let (ontology, _) = reader.finish(statements, membership, &mut poll, |_| (), false)?;
+    let (ontology, _) = reader.finish(statements, membership, &mut poll, |_| ())?;
     poll.check()?;
     Ok(ontology)
 }
@@ -524,19 +523,40 @@ fn read_stored(
 /// Reads a replayable asserted view. The first scan indexes structural rows and gathers
 /// the evidence needed to type the entire input. The second maps IRI statements in source
 /// order, with the same decisions as the stored read. `present` seeks a reified main in
-/// the same asserted union. Request the context when classifying the folded assertions
-/// against the mapper's final reading.
+/// the same asserted union.
 pub fn read_folded<I>(
     scan: impl Fn() -> I,
     present: impl Fn([Term; 3]) -> Result<bool, Stop>,
-    mut ill_typed: Option<impl FnMut(Term) -> bool>,
+    ill_typed: Option<impl FnMut(Term) -> bool>,
     terms: &dyn Terms,
-    keep_context: bool,
     stop: &dyn Fn() -> bool,
 ) -> Result<FoldedRead, Stop>
 where
     I: Iterator<Item = Result<Statement, Stop>>,
 {
+    read_folded_inner(scan, present, ill_typed, terms, stop).map(|(read, _)| read)
+}
+
+/// The folded ontology and the mapper's final reading for an assertion classifier.
+pub fn read_folded_with_context<I: Iterator<Item = Result<Statement, Stop>>>(
+    scan: impl Fn() -> I,
+    present: impl Fn([Term; 3]) -> Result<bool, Stop>,
+    ill_typed: Option<impl FnMut(Term) -> bool>,
+    terms: &dyn Terms,
+    stop: &dyn Fn() -> bool,
+) -> Result<(FoldedRead, ReadingContext), Stop> {
+    let (read, mut context) = read_folded_inner(scan, present, ill_typed, terms, stop)?;
+    context.shacl.clone_from(&read.ontology.shacl);
+    Ok((read, context))
+}
+
+fn read_folded_inner<I: Iterator<Item = Result<Statement, Stop>>>(
+    scan: impl Fn() -> I,
+    present: impl Fn([Term; 3]) -> Result<bool, Stop>,
+    mut ill_typed: Option<impl FnMut(Term) -> bool>,
+    terms: &dyn Terms,
+    stop: &dyn Fn() -> bool,
+) -> Result<(FoldedRead, ReadingContext), Stop> {
     let mut poll = Poll::new(stop)?;
     let v = Vocabulary::new(&|iri| terms.iri(iri));
     let mut reader = Reader::new(terms, v);
@@ -572,22 +592,18 @@ where
         *found = present(spo)?;
     }
     reader.read(&structural, &[], scan(), &mains, &mut poll)?;
-    if keep_context {
-        reader.context.reified_mains = mains;
-    }
-    let (ontology, context) = reader.finish(
-        &structural,
-        true,
-        &mut poll,
-        |summary| summary.expect("the folded reader gathers assertion evidence"),
-        keep_context,
-    )?;
+    reader.context.reified_mains = mains;
+    let (ontology, context) = reader.finish(&structural, true, &mut poll, |summary| {
+        summary.expect("the folded reader gathers assertion evidence")
+    })?;
     poll.check()?;
-    Ok(FoldedRead {
-        ontology,
+    Ok((
+        FoldedRead {
+            ontology,
+            ill_typed: witness,
+        },
         context,
-        ill_typed: witness,
-    })
+    ))
 }
 
 /// What makes a blank node a class expression to [`read`], by the source's ids: its types,
@@ -3151,8 +3167,7 @@ impl<'a> Reader<'a> {
         membership: bool,
         poll: &mut Poll<'_>,
         assertions: impl FnOnce(Option<Box<FoldedAssertions>>) -> A,
-        keep_context: bool,
-    ) -> Result<(OntologyData<A>, Option<ReadingContext>), Stop> {
+    ) -> Result<(OntologyData<A>, ReadingContext), Stop> {
         self.cells_outside_their_lists(statements, poll)?;
         let mut axioms = Vec::with_capacity(self.axioms.len());
         let mut sources = Vec::with_capacity(self.axioms.len());
@@ -3174,11 +3189,7 @@ impl<'a> Reader<'a> {
             annotation_schema: self.annotation_schema,
             annotation_uses: self.annotation_uses,
             annotation_axioms: self.annotation_axioms,
-            shacl: if keep_context {
-                self.context.shacl.clone()
-            } else {
-                std::mem::take(&mut self.context.shacl)
-            },
+            shacl: std::mem::take(&mut self.context.shacl),
             builtin: BuiltinProperties::of(&self.v),
             data: DataTerms::default(),
             anonymous: BTreeSet::new(),
@@ -3190,6 +3201,6 @@ impl<'a> Reader<'a> {
             list_cell_outside: self.list_cell_outside,
         };
         complete(&mut ontology, self.terms, membership, poll)?;
-        Ok((ontology, keep_context.then_some(self.context)))
+        Ok((ontology, self.context))
     }
 }

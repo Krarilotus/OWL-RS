@@ -48,8 +48,7 @@ pub(super) fn before_collect(inputs: &mut StoreWide) {
             inputs.context =
                 source::fold_snapshot_with_context(&empty, &Treatments::default(), &|| false)
                     .unwrap()
-                    .context
-                    .unwrap();
+                    .1;
         }
         Some(Fault::Vocabulary) => inputs.vocabulary.rdf_type = None,
         Some(Fault::UnresolvedImport) => inputs.unresolved.clear(),

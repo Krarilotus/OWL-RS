@@ -105,14 +105,8 @@ fn a_stop_in_either_folded_phase_is_distinct_from_end_of_input() {
             })
         };
         let stop = || phase.get() == stopped_phase && seen.get() >= 4100;
-        let result = nrese_owl::read_folded(
-            scan,
-            |_| Ok(false),
-            None::<fn(u64) -> bool>,
-            &table,
-            false,
-            &stop,
-        );
+        let result =
+            nrese_owl::read_folded(scan, |_| Ok(false), None::<fn(u64) -> bool>, &table, &stop);
         assert!(matches!(result, Err(nrese_exec::Stop::Cancelled)));
         assert_eq!(phase.get(), stopped_phase);
         assert!((4100..statements.len()).contains(&seen.get()));
