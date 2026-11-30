@@ -33,6 +33,14 @@ pub enum Seek {
     Missing,
 }
 
+/// A read the cursors can't answer ([`ProbeCursor::unseekable`]).
+enum Unseekable {
+    /// It expands equality classes: its copies are made and charged as it goes.
+    Expanding,
+    /// It asks for the named graphs only: it expands nothing and charges nothing.
+    Named,
+}
+
 /// Which positions of a pattern are bound (subject, predicate, object, graph), and the
 /// component a leapfrog step asks for.
 type Shape = ([bool; 4], usize);
@@ -81,7 +89,8 @@ impl<'a> ProbeCursor<'a> {
 
     /// [`Self::for_each`], where a read that expands equality classes ends once `stop` holds
     /// after a quad: its copies are made and charged as it goes, so nothing it would make after
-    /// that quad is made or charged. Any other read charges nothing and visits every match.
+    /// that quad is made or charged. Any other read, one of the named graphs only included,
+    /// charges nothing and visits every match whatever `stop` says.
     pub fn for_each_until(
         &mut self,
         pattern: &QuadPattern,
@@ -96,18 +105,27 @@ impl<'a> ProbeCursor<'a> {
             }
             false => pattern,
         };
-        if self.unseekable(pattern) {
-            let _ = self
-                .snapshot
-                .quads_for_pattern_in(self.model, pattern)
-                .try_for_each(|quad| {
-                    f(quad);
-                    match stop() {
-                        true => ControlFlow::Break(()),
-                        false => ControlFlow::Continue(()),
-                    }
-                });
-            return;
+        match self.unseekable_read(pattern) {
+            Some(Unseekable::Expanding) => {
+                let _ = self
+                    .snapshot
+                    .quads_for_pattern_in(self.model, pattern)
+                    .try_for_each(|quad| {
+                        f(quad);
+                        match stop() {
+                            true => ControlFlow::Break(()),
+                            false => ControlFlow::Continue(()),
+                        }
+                    });
+                return;
+            }
+            Some(Unseekable::Named) => {
+                self.snapshot
+                    .quads_for_pattern_in(self.model, pattern)
+                    .for_each(f);
+                return;
+            }
+            None => {}
         }
         let plan = AccessPlan::for_pattern(pattern);
         self.scan(&plan, |quad| {
@@ -339,9 +357,19 @@ impl<'a> ProbeCursor<'a> {
 
     /// Reads the cursors can't answer: equality expanded, or the named graphs only.
     fn unseekable(&mut self, pattern: &QuadPattern) -> bool {
-        let unseekable = pattern.graph == GraphSelector::AnyNamed
-            || self.snapshot.expanding(self.model, pattern).is_some();
-        if unseekable {
+        self.unseekable_read(pattern).is_some()
+    }
+
+    /// [`Self::unseekable`], with which of the two the read is.
+    fn unseekable_read(&mut self, pattern: &QuadPattern) -> Option<Unseekable> {
+        let unseekable = match pattern.graph == GraphSelector::AnyNamed {
+            true => Some(Unseekable::Named),
+            false => self
+                .snapshot
+                .expanding(self.model, pattern)
+                .map(|_| Unseekable::Expanding),
+        };
+        if unseekable.is_some() {
             self.stats.seeks += 1;
             self.stats.root_searches += 1;
         }

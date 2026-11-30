@@ -61,7 +61,8 @@ it charges the operator's budget only through `Finish`, which records a refusal 
 and an index join's chunk reads the index with a reader of its own, on the budget its run charges, whose refusal
 is the chunk's stop, before any it met after (`Snapshot::reading_within`); a refused match ends its read
 where the read expands equality classes, the only read its reader charges, so that nothing after it is made or
-charged there (`ProbeCursor::for_each_until`). On a refusal by the query's own limit
+charged there (`ProbeCursor::for_each_until`); every other read, one of the named graphs only included, visits
+every match, as before. On a refusal by the query's own limit
 they are let go, their rows counted included, and run again one at a time in index order, whose verdict is final
 and recorded. Cancellation wins, wherever it is seen: before a part starts, once the parts have ended, once they
 are let go, once that finishing has; then a refusal by the shared limit, final and recorded; then, where no part
