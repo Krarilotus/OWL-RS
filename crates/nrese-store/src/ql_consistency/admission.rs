@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use nrese_owl::{
     Axiom, Characteristic, ClassExpr, DataRange, Diagnostic, EntityKind, ExprId, FunctionalKeys,
-    ObjProp, Ontology, RangeId, Statement, Term,
+    ObjProp, RangeId, ReadView, Statement, Term,
 };
 use nrese_xsd::owl::Datatype;
 use sha2::{Digest, Sha256};
@@ -87,8 +87,14 @@ impl DeferredAssertions {
     }
 }
 
+#[cfg(test)]
+#[path = "admission_tests.rs"]
+mod tests;
+#[cfg(test)]
+pub(super) use tests::{Selected, read};
+
 struct Reader<'a> {
-    ontology: &'a Ontology,
+    ontology: &'a ReadView,
     name: &'a dyn Fn(Term) -> String,
     stop: &'a dyn Fn() -> bool,
     class_keys: RefCell<FunctionalKeys>,
@@ -101,12 +107,6 @@ struct Reader<'a> {
     reading: Reading,
     data: Vec<DataAssertion>,
     selected_data: Vec<SelectedData>,
-}
-
-#[cfg(test)]
-pub(super) struct Selected<'a> {
-    pub(super) ontology: &'a Ontology,
-    pub(super) data: Vec<SelectedData>,
 }
 
 pub(super) struct SelectedData {
@@ -160,30 +160,8 @@ pub(super) fn selected_delta(
     }
 }
 
-#[cfg(test)]
-pub(super) fn read<'a>(
-    ontology: &'a Ontology,
-    name: &dyn Fn(Term) -> String,
-    stop: &dyn Fn() -> bool,
-    evidence: &dyn super::witness::Evidence,
-) -> crate::StoreResult<(Reading, Selected<'a>)> {
-    let mut reader = read_axioms(ontology, name, stop)?;
-    let data_checks = DataChecks::new(&reader.reading.premises, stop)?;
-    data_checks.read(&mut reader.reading, reader.data, name, stop, evidence)?;
-    reader.reading.data_checks = Some(data_checks);
-    reader.reading.unstable.extend(reader.readings);
-    reader.reading.unstable.extend(reader.disputed);
-    Ok((
-        reader.reading,
-        Selected {
-            ontology,
-            data: reader.selected_data,
-        },
-    ))
-}
-
 fn read_axioms<'a>(
-    ontology: &'a Ontology,
+    ontology: &'a nrese_owl::ReadView,
     name: &'a dyn Fn(Term) -> String,
     stop: &'a dyn Fn() -> bool,
 ) -> crate::StoreResult<Reader<'a>> {
@@ -229,7 +207,7 @@ fn read_axioms<'a>(
 }
 
 pub(super) fn prepare(
-    ontology: &Ontology,
+    ontology: &ReadView,
     name: &dyn Fn(Term) -> String,
     stop: &dyn Fn() -> bool,
 ) -> crate::StoreResult<Prepared> {
@@ -999,7 +977,7 @@ impl Abstraction<'_, '_> {
     }
 }
 
-fn conjuncts(ontology: &Ontology, root: ExprId) -> impl Iterator<Item = ExprId> + '_ {
+fn conjuncts(ontology: &ReadView, root: ExprId) -> impl Iterator<Item = ExprId> + '_ {
     let mut work = vec![root];
     let mut seen = BTreeSet::new();
     std::iter::from_fn(move || {

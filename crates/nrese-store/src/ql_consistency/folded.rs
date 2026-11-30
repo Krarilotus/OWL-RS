@@ -1,8 +1,8 @@
-//! The ordinary assertions omitted from the folded ontology.
+//! Fresh assessment from the folded ontology and the asserted indexes.
 
 use nrese_engine::{QuadPattern, ReadModel, quad::Permutation};
 use nrese_owl::mapping::ReadingContext;
-use nrese_owl::{Axiom, EntityKind, Folded, Ontology, OntologyData, Statement, Vocabulary};
+use nrese_owl::{Axiom, EntityKind, Folded, Statement, Vocabulary};
 use nrese_rdf::NamedNodeRef;
 
 use super::admission::Prepared;
@@ -32,7 +32,9 @@ pub(super) enum Assertion {
 struct StoreWide {
     context: ReadingContext,
     vocabulary: Vocabulary,
-    ontology: Ontology,
+    ontology: Folded,
+    #[cfg(debug_assertions)]
+    folded_statements: usize,
     admission: Prepared,
     guard: Guard,
     singleton: Result<Reduction, Decline>,
@@ -84,22 +86,14 @@ pub(super) fn decide_with_witness(
             }
         }
     }
-    let ontology = into_ontology(read.ontology);
+    let mut ontology = read.ontology;
+    #[cfg(debug_assertions)]
+    let folded_statements = ontology.assertions.statements;
+    // Admission and the singleton use the exceptional axioms. The guard has
+    // already consumed the summary of the ordinary assertions.
+    *ontology.assertions = Default::default();
     #[cfg(test)]
     let ontology = faults::ontology(ontology);
-    let context_bytes = if binding.budget.is_bounded() {
-        let context_bytes = context.allocated_bytes();
-        let bytes = nrese_owl::bytes::ontology_bytes_within(
-            &ontology,
-            &mut nrese_owl::Poll::new(stop).map_err(|_| StoreError::MaterialisationCancelled)?,
-        )
-        .map_err(|_| StoreError::MaterialisationCancelled)?
-            + context_bytes;
-        folded_charge.resize(bytes)?;
-        context_bytes
-    } else {
-        0
-    };
     let mut admission = admission::prepare(&ontology, &|term| label(snapshot, term), stop)?;
     guard.add_unstable(std::mem::take(&mut admission.reading.unstable));
     let vocabulary = Vocabulary::new(&|iri| {
@@ -112,6 +106,8 @@ pub(super) fn decide_with_witness(
         context,
         vocabulary,
         ontology,
+        #[cfg(debug_assertions)]
+        folded_statements,
         admission,
         guard,
         singleton,
@@ -141,7 +137,6 @@ pub(super) fn decide_with_witness(
         ..
     } = inputs;
     drop(context);
-    folded_charge.release(context_bytes);
     admission.reading.data_checks = Some(admission.checks);
     let (state, keys, certificate) = maintenance::State::compile(
         snapshot,
@@ -263,6 +258,8 @@ impl StoreWide {
             )?;
         }
         let mut statements = scan().peekable();
+        #[cfg(debug_assertions)]
+        let mut classified = 0;
         while let Some(first) = statements.next() {
             check_stop(stop)?;
             let mut local = Reservation::new(budget);
@@ -289,6 +286,10 @@ impl StoreWide {
                     let [_, p, o] = first.triple;
                     let name_s = owner.get_or_insert_with(|| name(s));
                     let copies = support.len();
+                    #[cfg(debug_assertions)]
+                    {
+                        classified += copies;
+                    }
                     let mut premise = self.admission.premise(support);
                     match kind {
                         Assertion::Class => {
@@ -351,6 +352,11 @@ impl StoreWide {
                 self.read_data(&owner, data, evidence, &name, &decode, &mut local, retained)?;
             }
         }
+        #[cfg(debug_assertions)]
+        assert_eq!(
+            classified, self.folded_statements,
+            "the classifier and mapper must fold the same number of asserted quads"
+        );
         for (owner, data) in std::mem::take(&mut self.admission.data) {
             check_stop(stop)?;
             self.read_data(
@@ -459,53 +465,6 @@ fn reduce(
         }
     }
     Ok(())
-}
-
-pub(super) fn into_ontology(folded: Folded) -> Ontology {
-    let OntologyData {
-        classes,
-        ranges,
-        axioms,
-        sources,
-        diagnostics,
-        annotations,
-        annotation_schema,
-        annotation_uses,
-        annotation_axioms,
-        shacl,
-        builtin,
-        data,
-        anonymous,
-        rules,
-        noncanonical_cardinality,
-        empty_list,
-        qualified_data_max,
-        rules_unread,
-        list_cell_outside,
-        assertions: _,
-    } = folded;
-    OntologyData {
-        classes,
-        ranges,
-        axioms,
-        sources,
-        diagnostics,
-        annotations,
-        annotation_schema,
-        annotation_uses,
-        annotation_axioms,
-        shacl,
-        builtin,
-        data,
-        anonymous,
-        rules,
-        noncanonical_cardinality,
-        empty_list,
-        qualified_data_max,
-        rules_unread,
-        list_cell_outside,
-        assertions: (),
-    }
 }
 
 pub(super) fn assertion(

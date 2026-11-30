@@ -11,7 +11,10 @@ mod singleton;
 mod sources;
 mod stop;
 #[cfg(test)]
+#[path = "stored_tests.rs"]
 mod stored;
+#[cfg(test)]
+use stored::decide_with_evidence;
 mod witness;
 
 #[cfg(test)]
@@ -425,42 +428,6 @@ impl QlAssessment {
         assert_eq!(self.supports, fresh.supports, "QL repair key supports");
     }
 
-    #[cfg(test)]
-    fn assert_reference(&self, expected: &Self, at: &Snapshot) {
-        self.assert_fresh(expected);
-        assert_eq!(self.invalid, expected.invalid, "QL lexical witness");
-        if let (Some(actual), Some(expected)) = (self.clash(), expected.clash()) {
-            assert_eq!(actual.keys, expected.keys, "QL proof keys");
-            for key in &actual.keys {
-                assert_eq!(
-                    actual.state.certificate_evidence(&actual.at, key),
-                    expected.state.certificate_evidence(&expected.at, key),
-                    "QL certificate evidence for {key:?}"
-                );
-            }
-        }
-        if let (Some(actual), Some(expected)) = (&self.state, &expected.state) {
-            actual.assert_inputs(expected);
-            actual.assert_hub_records(expected, at);
-        }
-    }
-
-    #[cfg(test)]
-    fn assert_questions(&self, expected: &Self, at: &Snapshot, questions: &[nrese_rdf::Triple]) {
-        for triple in questions {
-            assert_eq!(
-                self.named_class(at, triple, &|| false).unwrap(),
-                expected.named_class(at, triple, &|| false).unwrap(),
-                "positive answer for {triple}"
-            );
-            assert_eq!(
-                self.refute(at, triple, &|| false).unwrap(),
-                expected.refute(at, triple, &|| false).unwrap(),
-                "refutation for {triple}"
-            );
-        }
-    }
-
     pub(crate) fn status(&self) -> crate::ConsistencyStatus {
         use crate::ConsistencyStatus;
         match &self.decision {
@@ -663,28 +630,6 @@ pub(crate) fn decide_kept(
     QlAssessment::with_kept_fallback(folded::decide_with_witness(
         snapshot, binding, stop, invalid, charge, hub_degree,
     ))
-}
-
-#[cfg(test)]
-fn decide_with_evidence(
-    snapshot: &Snapshot,
-    binding: Binding<'_>,
-    stop: &dyn Fn() -> bool,
-    evidence: &(impl Evidence + Clone + 'static),
-) -> StoreResult<QlAssessment> {
-    check_stop(stop)?;
-    let invalid = query::ill_typed(snapshot, stop).ok_or(StoreError::MaterialisationCancelled)?;
-    let charge = BuildCharge::start(snapshot, Arc::new(Budget::unlimited()))?
-        .expect("unlimited kept budget");
-    stored::decide_with_witness(
-        snapshot,
-        binding,
-        stop,
-        Arc::new(evidence.clone()),
-        invalid,
-        charge,
-        crate::config::DEFAULT_QL_HUB_DEGREE,
-    )
 }
 
 #[cfg(test)]

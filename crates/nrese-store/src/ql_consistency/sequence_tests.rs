@@ -2,6 +2,7 @@
 
 #[path = "denial_sequences_tests.rs"]
 mod denial_sequences;
+#[path = "sequence_tests/generate_tests.rs"]
 mod generate;
 
 use super::*;

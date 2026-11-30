@@ -6,8 +6,6 @@ use std::sync::Arc;
 
 use nrese_engine::{EncodedQuad, Snapshot, TermId, TermKind, Transaction};
 use nrese_exec::{Budget, Reservation};
-#[cfg(test)]
-use nrese_owl::Ontology;
 use nrese_owl::mapping::ReadView;
 use nrese_owl::{Axiom, EntityKind, Statement, Term};
 use nrese_rdf::{
@@ -62,37 +60,6 @@ struct ReadOnlyRole {
 }
 
 impl Guard {
-    #[cfg(test)]
-    pub(super) fn new(
-        ontology: &Ontology,
-        statements: &[Statement],
-        unstable: BTreeSet<Term>,
-        decode: &Decode<'_>,
-        lookup: impl Fn(nrese_rdf::NamedNodeRef<'static>) -> Option<TermId>,
-    ) -> Self {
-        let mut guard = Self::from_ontology(ontology, unstable, decode);
-        let triples: std::collections::HashSet<_> = ontology
-            .sources
-            .iter()
-            .flatten()
-            .flat_map(|source| source.triples.iter().copied())
-            .collect();
-        let ontology_type =
-            nrese_rdf::NamedNodeRef::new_unchecked(nrese_owl::Vocabulary::iri("owl_ontology"));
-        let header = lookup(rdf::TYPE)
-            .zip(lookup(ontology_type))
-            .map(|(predicate, class)| [predicate.raw(), class.raw()]);
-        for statement in statements {
-            let [subject, predicate, object] = statement.triple;
-            if header == Some([predicate, object]) {
-                guard.headers.insert(subject);
-            } else if !triples.contains(&statement.triple) {
-                guard.note_unmapped(ontology, statement.triple);
-            }
-        }
-        guard
-    }
-
     pub(super) fn from_ontology(
         ontology: &ReadView,
         unstable: BTreeSet<Term>,
@@ -160,14 +127,6 @@ impl Guard {
             }
         }
         guard
-    }
-
-    #[cfg(test)]
-    fn note_unmapped(&mut self, ontology: &ReadView, triple: [Term; 3]) {
-        let [_, predicate, _] = triple;
-        if !ontology.annotation_uses.contains(&predicate) && !ontology.shacl.contains(&predicate) {
-            self.footprints.extend(triple);
-        }
     }
 
     pub(super) fn note_unmapped_within(
@@ -294,11 +253,6 @@ impl Guard {
                 .get(&id)
                 .map(|role| (role.name.as_str(), false))
         })
-    }
-
-    #[cfg(test)]
-    pub(super) fn declared_properties(&self) -> impl Iterator<Item = (String, bool)> + '_ {
-        self.properties.values().cloned()
     }
 
     /// The mapper's SHACL classification depends on the whole asserted view.
@@ -1193,76 +1147,6 @@ impl State {
 
     pub(super) fn kept_budget(&self) -> &Arc<Budget> {
         &self.schema.kept_budget
-    }
-
-    #[cfg(test)]
-    pub(super) fn assert_inputs(&self, fresh: &Self) {
-        assert_eq!(self.kernel(false), fresh.kernel(false), "full QL kernel");
-        assert_eq!(self.kernel(true), fresh.kernel(true), "proof QL kernel");
-        use super::singleton::Decline;
-        assert_eq!(
-            self.decline.unwrap_or(Decline::Ineligible),
-            fresh.decline.unwrap_or(Decline::Ineligible),
-            "singleton decline"
-        );
-        assert_eq!(
-            self.model.is_some(),
-            fresh.model.is_some(),
-            "singleton state"
-        );
-        if let (Some(actual), Some(expected)) = (&self.model, &fresh.model) {
-            actual.assert_rows(expected);
-        }
-    }
-
-    #[cfg(test)]
-    pub(super) fn assert_hub_records(&self, fresh: &Self, at: &Snapshot) {
-        let decode = |id| at.decode(id);
-        for (key, source) in self.sources.iter() {
-            let from_indexes;
-            let rebuilt = if let Some(record) = fresh.sources.get(key) {
-                record
-            } else {
-                from_indexes = fresh.read_source(at, key, &|| false).unwrap();
-                &from_indexes
-            };
-            assert!(
-                source.degree >= self.schema.hub_degree / 2,
-                "stale record at {key}"
-            );
-            assert_eq!(source.degree, rebuilt.degree, "degree at {key}");
-            // The stored reference counts these graph copies through Fixed.
-            let mut additional = BTreeMap::new();
-            for premise in fresh.schema.fixed.at(key) {
-                let predicate = premise.support.first().map(|stmt| stmt.triple[1]);
-                if predicate.is_some_and(|p| self.schema.guard.read_only_roles.contains_key(&p))
-                    && self.schema.guard.replays(premise, &decode)
-                {
-                    for atom in Atom::at(&premise.clauses[0], replay::source_name(key))
-                        .into_iter()
-                        .flatten()
-                    {
-                        *additional.entry(atom).or_default() += premise.support.len();
-                    }
-                }
-            }
-            let matches = if additional.is_empty() {
-                source.atoms.iter().eq(rebuilt.atoms.iter())
-            } else {
-                for (atom, count) in rebuilt.atoms.iter() {
-                    *additional.entry(atom.clone()).or_default() += count;
-                }
-                source
-                    .atoms
-                    .iter()
-                    .eq(additional.iter().map(|(atom, &count)| (atom, count)))
-            };
-            assert!(matches, "atom counts at {key}");
-            assert_eq!(source.closure, rebuilt.closure, "closure at {key}");
-        }
-        for (key, _) in fresh.sources.iter() {
-            assert!(self.sources.get(key).is_some(), "missing hub at {key}");
-        }
     }
 }
 

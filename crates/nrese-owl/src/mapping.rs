@@ -1006,65 +1006,6 @@ impl ReadingContext {
         }
     }
 
-    /// Heap storage retained with the completed readings.
-    pub fn allocated_bytes(&self) -> usize {
-        fn table<T>(capacity: usize) -> usize {
-            if capacity == 0 {
-                0
-            } else {
-                // Small tables have fewer than eight buckets. Otherwise
-                // capacity is the bucket count after the 7/8 load factor.
-                capacity
-                    .div_ceil(7)
-                    .saturating_mul(8)
-                    .saturating_mul(size_of::<T>() + 1)
-                    + 16
-            }
-        }
-        fn tree<T>(len: usize) -> usize {
-            if len == 0 {
-                0
-            } else {
-                (1 + (len - 1) / 5) * (11 * size_of::<T>() + 14 * size_of::<usize>())
-            }
-        }
-        let Self {
-            annotation_properties: AnnotationProperties(declaration_markers, annotation_names),
-            ontology_headers,
-            rdfs_datatypes,
-            declared,
-            used_with_literals,
-            used_with_nodes,
-            class_memo,
-            range_memo,
-            uses,
-            structural,
-            reserved,
-            logical,
-            shacl,
-            reified_mains,
-        } = self;
-        declaration_markers.capacity() * size_of::<[Option<Term>; 2]>()
-            + table::<Term>(annotation_names.capacity())
-            + table::<Term>(ontology_headers.capacity())
-            + table::<Term>(rdfs_datatypes.capacity())
-            + tree::<(Term, Vec<EntityKind>)>(declared.len())
-            + declared
-                .values()
-                .map(|kinds| kinds.capacity() * size_of::<EntityKind>())
-                .sum::<usize>()
-            + table::<Term>(used_with_literals.capacity())
-            + table::<Term>(used_with_nodes.capacity())
-            + table::<(Term, Option<ExprId>)>(class_memo.capacity())
-            + table::<(Term, Option<RangeId>)>(range_memo.capacity())
-            + table::<(Term, u32)>(uses.capacity())
-            + table::<[Term; 3]>(structural.capacity())
-            + table::<(Term, [bool; 2])>(reserved.capacity())
-            + table::<Term>(logical.capacity())
-            + tree::<Term>(shacl.len())
-            + table::<([Term; 3], bool)>(reified_mains.capacity())
-    }
-
     /// Whether the staged reader reserved this statement for a structural form.
     pub fn is_structural(&self, triple: [Term; 3]) -> bool {
         self.structural.contains(&triple)

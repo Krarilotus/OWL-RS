@@ -1,5 +1,9 @@
 //! Witness clauses for qualified existentials and partially known data values.
 
+#[cfg(test)]
+#[path = "witness_tests.rs"]
+mod tests;
+
 use std::collections::{BTreeMap, BTreeSet};
 
 use nrese_exec::{Budget, Reservation};
@@ -266,29 +270,6 @@ impl DataChecks {
             disjoint: disd,
             datatypes,
         })
-    }
-
-    #[cfg(test)]
-    pub(super) fn read(
-        &self,
-        reading: &mut Reading,
-        facts: Vec<DataAssertion>,
-        name: &dyn Fn(Term) -> String,
-        stop: &dyn Fn() -> bool,
-        evidence: &dyn Evidence,
-    ) -> crate::StoreResult<()> {
-        let mut sources = BTreeMap::<String, Vec<DataAssertion>>::new();
-        for assertion in facts {
-            sources
-                .entry(assertion.source.clone())
-                .or_default()
-                .push(assertion);
-        }
-        for (source, facts) in sources {
-            super::check_stop(stop)?;
-            self.at_source(reading, &source, facts, evidence, name);
-        }
-        Ok(())
     }
 
     pub(super) fn at_source(

@@ -7,7 +7,7 @@ use nrese_dl::datatypes::Ranges;
 use nrese_engine::{AssertedIdentity, Snapshot, TermId};
 use nrese_exec::{Budget, Reservation};
 use nrese_owl::{
-    Axiom, Characteristic, ClassExpr, DataRange, DataTerms, ExprId, Ontology, RangeId, Term,
+    Axiom, Characteristic, ClassExpr, DataRange, DataTerms, ExprId, RangeId, ReadView, Term,
 };
 use nrese_xsd::owl::{Datatype, Value, ValueSet};
 
@@ -24,6 +24,12 @@ const SELECTION: &str = "asserted union with default OWL 2 mapping";
 #[cfg(test)]
 #[path = "singleton_replay_tests.rs"]
 pub(super) mod replay;
+
+#[cfg(test)]
+#[path = "singleton_input_tests.rs"]
+mod tests;
+#[cfg(test)]
+pub(super) use tests::check;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct BoundModel {
@@ -88,11 +94,11 @@ impl Schema {
         self.edges.entry((property, into)).or_default().insert(at);
     }
 
-    fn object(ontology: &Ontology, property: nrese_owl::ObjProp) -> Option<()> {
+    fn object(ontology: &ReadView, property: nrese_owl::ObjProp) -> Option<()> {
         (Some(property.named()) != ontology.builtin.bottom_object).then_some(())
     }
 
-    fn data(ontology: &Ontology, property: Term) -> Option<()> {
+    fn data(ontology: &ReadView, property: Term) -> Option<()> {
         (Some(property) != ontology.builtin.bottom_data
             && Some(property) != ontology.builtin.top_data)
             .then_some(())
@@ -100,7 +106,7 @@ impl Schema {
 
     fn classes(
         &mut self,
-        ontology: &Ontology,
+        ontology: &ReadView,
         root: &[ExprId],
         source: usize,
         stop: &dyn Fn() -> bool,
@@ -163,7 +169,7 @@ impl Schema {
         Option::Some(())
     }
 
-    fn axiom(&mut self, ontology: &Ontology, at: usize, stop: &dyn Fn() -> bool) -> Option<()> {
+    fn axiom(&mut self, ontology: &ReadView, at: usize, stop: &dyn Fn() -> bool) -> Option<()> {
         use Axiom::*;
         match &ontology.axioms[at] {
             Declaration(..) | SameIndividual(_) => {}
@@ -328,7 +334,7 @@ impl RangeInputs {
     }
 }
 
-fn schema_ranges(ontology: &Ontology, schema: &Schema) -> Option<(Ranges, RangeInputs)> {
+fn schema_ranges(ontology: &ReadView, schema: &Schema) -> Option<(Ranges, RangeInputs)> {
     let mut data = DataTerms {
         iris: ontology.data.iris.clone(),
         ..DataTerms::default()
@@ -384,7 +390,7 @@ fn schema_ranges(ontology: &Ontology, schema: &Schema) -> Option<(Ranges, RangeI
         .then_some((ranges, inputs))
 }
 
-fn read_support(snapshot: &Snapshot, ontology: &Ontology, at: usize) -> Option<BTreeSet<String>> {
+fn read_support(snapshot: &Snapshot, ontology: &ReadView, at: usize) -> Option<BTreeSet<String>> {
     use nrese_engine::{GraphSelector, QuadPattern, ReadModel};
 
     let mut result = BTreeSet::new();
@@ -494,41 +500,6 @@ pub(super) struct Checked {
 }
 
 impl Checked {
-    #[cfg(test)]
-    pub(super) fn assert_rows(&self, fresh: &Self) {
-        let actual = self.rows.iter().map(|(p, row)| (p, &row.supports));
-        let expected = fresh.rows.iter().map(|(p, row)| (p, &row.supports));
-        assert!(actual.eq(expected), "singleton value and lexical supports");
-        assert_eq!(self.plan.recipe, fresh.plan.recipe, "singleton recipe");
-        assert_eq!(self.plan.bounds, fresh.plan.bounds, "singleton bounds");
-        assert_eq!(
-            self.plan.witnesses, fresh.plan.witnesses,
-            "singleton witnesses"
-        );
-        assert_eq!(self.failures, fresh.failures, "singleton range failures");
-        assert_eq!(
-            self.exceeded_bounds, fresh.exceeded_bounds,
-            "singleton bound failures"
-        );
-        assert_eq!(
-            self.missing_identity, fresh.missing_identity,
-            "singleton identity gaps"
-        );
-        assert_eq!(
-            self.difference_supports, fresh.difference_supports,
-            "singleton differences"
-        );
-    }
-
-    #[cfg(test)]
-    pub(super) fn bounded_values(&self, property: Term) -> BTreeSet<Value> {
-        self.rows
-            .get(&property)
-            .into_iter()
-            .flat_map(|row| row.supports.keys().cloned())
-            .collect()
-    }
-
     pub(super) fn model(
         &self,
         publication: AssertedIdentity,
@@ -669,28 +640,6 @@ pub(crate) enum Decline {
     Values,
 }
 
-#[cfg(test)]
-pub(super) fn check(
-    selected: &super::admission::Selected<'_>,
-    snapshot: &Snapshot,
-    omissions: &Omissions,
-    evidence: Arc<dyn Evidence>,
-    budget: &Arc<Budget>,
-    stop: &dyn Fn() -> bool,
-) -> StoreResult<Result<Checked, Decline>> {
-    if !eligible(omissions) {
-        return Ok(Err(Decline::Ineligible));
-    }
-    let draft = match prepare(selected, snapshot, evidence.as_ref(), stop) {
-        Ok(draft) => draft,
-        Err(decline) => {
-            check_stop(stop)?;
-            return Ok(Err(decline));
-        }
-    };
-    retain(draft, evidence, budget, stop).map(Ok)
-}
-
 pub(super) fn retain(
     draft: Draft,
     evidence: Arc<dyn Evidence>,
@@ -801,7 +750,7 @@ impl Reduction {
     }
 
     pub(super) fn new(
-        ontology: &Ontology,
+        ontology: &ReadView,
         snapshot: &Snapshot,
         evidence: &dyn Evidence,
         stop: &dyn Fn() -> bool,
@@ -1015,7 +964,7 @@ impl Reduction {
 
     pub(super) fn finish(
         mut self,
-        ontology: &Ontology,
+        ontology: &ReadView,
         snapshot: &Snapshot,
     ) -> Result<Draft, Decline> {
         let name = |term| match snapshot.decode(TermId::from_raw(term))? {
@@ -1062,33 +1011,6 @@ impl Reduction {
         }
         Ok(self.draft)
     }
-}
-
-#[cfg(test)]
-fn prepare(
-    selected: &super::admission::Selected<'_>,
-    snapshot: &Snapshot,
-    evidence: &dyn Evidence,
-    stop: &dyn Fn() -> bool,
-) -> Result<Draft, Decline> {
-    let ontology = selected.ontology;
-    let mut reduction = Reduction::new(ontology, snapshot, evidence, stop)?;
-    for fact in &selected.data {
-        if stop() {
-            return Err(Decline::Assertion);
-        }
-        let Axiom::DataPropertyAssertion(property, _, term) = ontology.axioms[fact.axiom] else {
-            unreachable!("admission selects the data assertions");
-        };
-        reduction.assertion(
-            property,
-            term,
-            fact.value.as_ref(),
-            ontology.sources[fact.axiom].len(),
-            evidence,
-        )?;
-    }
-    reduction.finish(ontology, snapshot)
 }
 
 fn imports(snapshot: &Snapshot) -> Option<BTreeSet<String>> {
