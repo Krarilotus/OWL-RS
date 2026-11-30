@@ -522,6 +522,64 @@ pub(super) fn note_build() {
     ASSESSMENT_BUILDS.set(ASSESSMENT_BUILDS.get() + 1);
 }
 
+/// Rebuilding inferred rows over the same assertions and QL rules reuses the assessment.
+#[test]
+fn an_inferred_only_rebuild_reuses_ql_assessment() {
+    let store = StoreService::new(StoreConfig {
+        process_memory_bytes: crate::ProcessMemory::Bytes(0),
+        ..StoreConfig::in_memory()
+    })
+    .unwrap();
+    let mut tx = store.engine().transaction();
+    for quad in raw_quads(":Item a owl:Class . :item a :Item .") {
+        tx.insert(quad.as_ref());
+    }
+    tx.commit().unwrap();
+    let rules = nrese_reasoner::rulesets::Ruleset::Owl2Ql;
+    let report = store.rematerialise(rules).unwrap();
+    assert_eq!(report.consistency.verdict, "consistent");
+    let identity = store.engine().snapshot().asserted_identity();
+    let calls = ASSESSMENT_CALLS.get();
+
+    let rebuilt = store.rematerialise(rules).unwrap();
+    assert_eq!(rebuilt.consistency.verdict, "consistent");
+    assert_eq!(store.engine().snapshot().asserted_identity(), identity);
+    assert_eq!(
+        ASSESSMENT_CALLS.get(),
+        calls,
+        "the rebuild reuses its assessment"
+    );
+}
+
+/// The fresh route reports an assessment budget refusal and still honours caller cancellation.
+#[test]
+fn fresh_assessment_distinguishes_memory_refusal_and_cancellation() {
+    let at = dataset([":Item a owl:Class . :item a :Item ."]);
+    let budget = Budget::new(Some(1), None);
+    let unresolved = BTreeSet::new();
+    let assess = |stop: &dyn Fn() -> bool| {
+        decide_kept(
+            &at,
+            Binding {
+                budget: &budget,
+                unresolved: &unresolved,
+                custom_rules: false,
+            },
+            stop,
+            None,
+            Arc::new(Budget::unlimited()),
+            crate::config::DEFAULT_QL_HUB_DEGREE,
+        )
+    };
+    assert!(matches!(
+        assess(&|| true),
+        Err(StoreError::MaterialisationCancelled)
+    ));
+    let assessment = assess(&|| false).expect("QL memory refusal produces a verdict");
+    assert_eq!(assessment.verdict(), Verdict::Undecided);
+    assert!(assessment.stopped_for_memory());
+}
+
 const SMALL_QUERY_POOL: usize = 128 << 10;
 
 fn budget_store(dir: &std::path::Path) -> StoreConfig {
