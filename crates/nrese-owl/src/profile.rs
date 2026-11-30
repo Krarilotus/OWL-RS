@@ -1373,16 +1373,6 @@ impl Outside {
         }
     }
 
-    /// Whether the reason names `term`: one of its statements does, or it is the term. `Any`
-    /// names every term.
-    pub fn names(&self, term: Term) -> bool {
-        match self {
-            Self::Statements(triples) => triples.iter().any(|t| t.contains(&term)),
-            Self::Term(named) => *named == term,
-            Self::Any => true,
-        }
-    }
-
     fn of(diagnostic: &crate::Diagnostic) -> Self {
         use crate::Diagnostic::{NotOwl, RepeatedOperand, Rule, Syntax};
         match *diagnostic {

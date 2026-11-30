@@ -752,16 +752,22 @@ fn route_kept(
         && !changes_reified(tx, &probe)
 }
 
-/// Whether the delta executor changes `upper` for `tx`'s asserted changes, which leave what
-/// the reader reads of the base as it was but for them: the transaction's part
-/// ([`probed_assertions`]) and U1's ([`upper_keeps`]).
-fn assertions_only(
-    upper: &Upper,
+/// The one guard list of every carry-over that keeps the store off the RL route without
+/// reading it (the delta, an unavailable U1, [`Bounds::keeps_record`]): the base's reason
+/// stands ([`stays_off`]) and the transaction's changes leave what the reader reads of the
+/// base as it was but for them ([`probed_assertions`]). `tx`'s changed triples, for U1's own
+/// part ([`upper_keeps`]); `None`: the commit reads. Its probes ask `stop`, the commit's.
+fn carried_off_route(
+    off: Option<&Off>,
     tx: &impl PendingView,
     pending: &Snapshot,
+    lists_left_out: Option<bool>,
     stop: &dyn Fn() -> bool,
-) -> bool {
-    probed_assertions(tx, pending, stop).is_some_and(|triples| upper_keeps(upper, &triples))
+) -> Option<Vec<Triple>> {
+    if !stays_off(off, tx, lists_left_out) {
+        return None;
+    }
+    probed_assertions(tx, pending, stop)
 }
 
 /// The delta's carry-over as far as the transaction tells it, which reads the engine and the
@@ -849,7 +855,7 @@ impl Bounds {
     /// Whether what the reader left out at `tx`'s base, as the base's commit recorded it, is
     /// what it leaves out of the data as `tx`'s changes leave it: where their commit would
     /// take its record without reading the ontology (the commit's record: the RL route kept,
-    /// or the delta executor's change, [`assertions_only`]), and every change is on the short
+    /// or the delta executor's change, [`carried_off_route`]), and every change is on the short
     /// list whose effect on the reader the base's declarations fix ([`listed`]). `false`
     /// where the bounds describe another revision than the base's. The list axioms the
     /// closure leaves out are no part of the record.
@@ -875,10 +881,9 @@ impl Bounds {
             Some((Some(kinds), _)) => route_kept(&kinds, tx, &pending, &|| false),
             // Off the route: kept while its reason stands, the closure's lists not known here.
             Some((None, off)) => {
-                if !stays_off(off.as_deref(), tx, None) {
-                    return false;
-                }
-                let Some(triples) = probed_assertions(tx, &pending, &|| false) else {
+                let Some(triples) =
+                    carried_off_route(off.as_deref(), tx, &pending, None, &|| false)
+                else {
                     return false;
                 };
                 let state = lock(&self.state);
@@ -1136,16 +1141,18 @@ pub(crate) fn prepare(
         };
     }
     // Off the route only: on it there is no U1, and "nothing U1 is compiled from changed"
-    // would keep a route the commit may change. Each arm keeps the route off only while its
-    // reason stands ([`stays_off`]).
+    // would keep a route the commit may change. Both arms keep the route off only through the
+    // one guard list ([`carried_off_route`]).
     let reading = pending.identity().equality;
     let stable_equality = tx.base().identity().equality == reading
         && reading.is_none_or(|id| !changed().any(|[s, p, o]| p == id.raw() && s != o));
     if let Some((None, upper, off)) = current
-        && stays_off(off.as_deref(), tx, Some(lists_left_out))
+        && let Some(triples) =
+            carried_off_route(off.as_deref(), tx, &pending, Some(lists_left_out), &stop)
     {
         match upper.as_deref() {
-            Ok(upper) if stable_equality && assertions_only(upper, tx, &pending, &stop) => {
+            // The delta executor changes U1 for `tx`'s asserted changes, U1's part told by U1.
+            Ok(upper) if stable_equality && upper_keeps(upper, &triples) => {
                 let before = tx.base();
                 let inserted: Vec<Triple> = tx
                     .inserted()
@@ -1214,13 +1221,9 @@ pub(crate) fn prepare(
                     }
                 }
             }
-            // A change naming a reserved name or a SHACL property may change what the reader
-            // reads (`reserved_named`): U1 is built again. So is one that retypes a property
-            // the route's reason names, which it assumes the reader types as before.
-            Err(_)
-                if !asserted().any(|t| changes_schema(tx, t) || reserved_named(tx, t))
-                    && keeps_reason_typed(off.as_deref(), tx, &pending, &stop) =>
-            {
+            // No U1 to tell its part: a change of the schema (and so of U1's rules) builds U1
+            // again.
+            Err(_) if !asserted().any(|t| changes_schema(tx, t)) => {
                 return Preparation {
                     base,
                     prepared: Prepared::Unavailable,
@@ -1339,26 +1342,6 @@ fn may_retype(base: &Snapshot, pending: &Snapshot, probe: &carry::Probe, propert
         .property_kind(base, property)
         .zip(probe.property_kind(pending, property))
         .is_none_or(|(before, after)| before != after)
-}
-
-/// Whether no changed statement of `tx`, whose state is `pending`, may retype a property the
-/// reason `off` names ([`may_retype`], `nrese_owl::profile::Outside::names`): a retype
-/// changes how the reader reads the statements that name the property, and only those, so a
-/// reason naming none of them stands. Its probes ask `stop`, the commit's.
-fn keeps_reason_typed(
-    off: Option<&Off>,
-    tx: &impl PendingView,
-    pending: &Snapshot,
-    stop: &dyn Fn() -> bool,
-) -> bool {
-    let Some(Off::Profile(outside)) = off else {
-        return true;
-    };
-    let probe = carry::Probe::of(pending, stop);
-    let mut changed = tx.inserted().chain(tx.deleted());
-    changed.all(|q| {
-        !outside.names(q.predicate.raw()) || !may_retype(tx.base(), pending, &probe, q.predicate)
-    })
 }
 
 /// Whether a changed statement may change the ontology's schema (and so U1's rules),
