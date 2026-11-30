@@ -555,7 +555,7 @@ fn an_inferred_only_rebuild_reuses_ql_assessment() {
 #[test]
 fn fresh_assessment_distinguishes_memory_refusal_and_cancellation() {
     let at = dataset([":Item a owl:Class . :item a :Item ."]);
-    let budget = Budget::new(Some(1), None);
+    let budget = Budget::new(1);
     let unresolved = BTreeSet::new();
     let assess = |stop: &dyn Fn() -> bool| {
         decide_kept(
