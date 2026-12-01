@@ -312,6 +312,22 @@ leave something out.
   other spelling: a count is off by such duplicates, and a `FILTER` on the spelling (`STR`) can
   differ, while a `FILTER` on the value (`?v = 1`) finds it either way. A rebuild of the
   inferences (`POST …/reasoning/rematerialise`) restores it.
+- <a id="unnamed-data-values"></a>Under `owl2-dl`, where the ontology says an individual has
+  some value of a data property without naming it, and the value isn't one of a listed set,
+  every query is answered `sound-only`, not `complete`, and a query with negation, such as
+  `NOT EXISTS`, may be `unsound`. One example: every member of a class has some integer age.
+  The reason says the upper bound invents a data value. The answers given are certain, but the
+  store doesn't promise that they're all of them. The store doesn't yet reason about which
+  value a data range, a functional data property, a cardinality, a key or an exclusion forces
+  such a value to be. The OWL 2 RL route is unaffected. Version 1.5.0 told such queries
+  `complete`, and could miss rows.
+- Under `owl2-dl`, a read replica can lose the upper bound after a commit on its primary, or
+  after a bulk load or a rebuild of the inferences followed by a read on the primary. Its
+  answers are then uncertified and may be incomplete where the upper bound would have been
+  needed. They are never marked complete when they aren't. Its primary's answers are
+  unaffected. The replica regains the upper bound when a later commit on the primary brings
+  the missing terms; starting the replica again from a fresh image doesn't help. Version 1.5.0
+  has the same limit. A fix is planned within the 1.5 series.
 - A value the store can't represent (an `xsd:dateTime` with a year beyond 10¹¹, say) is checked
   neither for a clash nor for being in its datatype, so a store that holds one is told consistent.
 - Under `owl2-dl`, a key or a negative property assertion over a value the store's quick
@@ -631,6 +647,11 @@ leave something out.
   - A design that bounds the rest follows this release.
 - A query can be refused while part of what it reserved is still unused, since reservations are taken ahead. That
   part has no stated bound in this release.
+- Under `owl2-dl`, the working memory of reading the ontology for the upper bound isn't yet counted against a
+  request's memory budget. Only the process-wide memory limit and the reasoning timeout stop it. It is much smaller
+  than in 1.5.0: on a test corpus of about 1.3 million statements (the LUBM benchmark at 10 universities, with its
+  schema), the read holds about 30 MB. In 1.5.0 it held about 610 MB, of which about 100 MB was counted. Counting it
+  fully is planned for 1.5.2.
 - Near the memory limit, a cached decoding can cause a refusal while memory the cache could give back is still
   held. The output is never wrong.
 - Under a per-query memory limit, parallel scheduling never causes a refusal: a query is refused only where it would
