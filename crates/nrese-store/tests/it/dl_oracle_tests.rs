@@ -13,9 +13,10 @@
 //! owl2-dl's certain answers come by refutation: a tuple is certain where the case with its
 //! negation committed is inconsistent, which owl2-dl's commit gate decides with the DL
 //! engines, whether or not its upper bound bounds the read ([`certain_by_refutation`]).
-//! When owl2-dl can't decide (a refutation it can't settle, a deadline), the case has no
-//! verdict. That is never agreement. Where its read proves it can't answer exactly, the
-//! case is declined, and says nothing of `complete`.
+//! When owl2-dl can't decide (a load or a refutation it can't settle, a deadline), the case
+//! has no verdict. That is never agreement. Where a fresh individual is an answer, every
+//! element is, so owl2-dl can't list the answers: the case is declined, and says nothing of
+//! `complete`.
 
 use std::collections::BTreeSet;
 
@@ -63,9 +64,13 @@ pub(crate) enum Verdict {
 }
 
 /// The store's proven refusal of a read every element answers, as its reason words it.
-/// Until the refusal carries its cause as a type, the test reads it here and nowhere else;
-/// [`a_read_every_element_answers_is_declined`] fails first if the wording changes.
+/// Until the refusal carries its cause as a type, the test reads it here and nowhere else:
+/// in cross-check mode, as owl2-dl's read path's decline.
 const EVERY_ELEMENT: &str = "> holds of every element: ";
+
+/// An individual named in no case: where the case with it typed `¬C_q` is inconsistent, the
+/// case entails `⊤ ⊑ C_q`, and every element answers the query.
+const FRESH: &str = "<urn:x-oracle:fresh>";
 
 /// The terms of a Turtle document as N-Triples lines, with the case's signature: its IRIs
 /// outside the RDF, RDFS, OWL and XSD vocabularies, sorted into classes, properties and
@@ -123,6 +128,9 @@ fn parse(turtle: &str) -> Parsed {
             parsed
                 .properties
                 .extend(oi.iter().filter(|t| own(t)).cloned());
+        } else if pi == format!("{OWL}sameAs") || pi == format!("{OWL}differentFrom") {
+            // An equality or a difference: its ends are individuals.
+            parsed.individuals.extend(si.iter().chain(&oi).cloned());
         }
     }
     parsed.properties.retain(|p| !data.contains(p));
@@ -148,19 +156,66 @@ pub(crate) struct Expiry {
 impl Expiry {
     pub(crate) fn at(deadline: std::time::Instant) -> Self {
         let cancel = nrese_store::CancellationToken::new();
-        let (ended, run) = std::sync::mpsc::channel::<()>();
         let fire = cancel.clone();
-        std::thread::spawn(move || {
-            let wait = deadline.saturating_duration_since(std::time::Instant::now());
-            if let Err(std::sync::mpsc::RecvTimeoutError::Timeout) = run.recv_timeout(wait) {
-                fire.cancel();
-            }
-        });
         Self {
             deadline,
             cancel,
-            _ended: ended,
+            _ended: watch(deadline, move || {
+                fire.cancel();
+            }),
         }
+    }
+}
+
+/// A watcher that calls `fire` at `deadline`, unless the returned sender is dropped first.
+fn watch(
+    deadline: std::time::Instant,
+    fire: impl FnOnce() + Send + 'static,
+) -> std::sync::mpsc::Sender<()> {
+    let (ended, run) = std::sync::mpsc::channel::<()>();
+    std::thread::spawn(move || {
+        let wait = deadline.saturating_duration_since(std::time::Instant::now());
+        if let Err(std::sync::mpsc::RecvTimeoutError::Timeout) = run.recv_timeout(wait) {
+            fire();
+        }
+    });
+    ended
+}
+
+/// Commits `text` to the DL store `dl` within `expiry`: at the deadline the commit's ticket
+/// is cancelled, which the commit's bounds and consistency gate poll as their stop. The
+/// outer `Err` where the expiry fired before the commit ended, so its result isn't used.
+fn commit(
+    dl: &nrese_store::MutationPipeline,
+    text: &str,
+    expiry: &Expiry,
+) -> Result<Result<u64, nrese_store::MutationError>, String> {
+    let ticket = nrese_store::MutationTicket::new();
+    let stop = ticket.clone();
+    let _watch = watch(expiry.deadline, move || {
+        stop.cancel();
+    });
+    let expired = || left(expiry.deadline).is_none() || expiry.cancel.is_cancelled();
+    if expired() {
+        return Err("the run's expiry fired".to_owned());
+    }
+    let result = crate::dl::insert_with(dl, text, &ticket);
+    match expired() {
+        true => Err("the run's expiry fired during a commit".to_owned()),
+        false => Ok(result),
+    }
+}
+
+/// `Ok` where owl2-dl's consistency status at `revision` is decided consistent.
+fn consistent_at(dl: &nrese_store::MutationPipeline, revision: u64) -> Result<(), String> {
+    match dl.store().dl().status() {
+        Some(s)
+            if s.revision == revision
+                && s.consistency.verdict == nrese_store::dl::Verdict::Consistent =>
+        {
+            Ok(())
+        }
+        other => Err(format!("consistency not decided: {other:?}")),
     }
 }
 
@@ -199,40 +254,32 @@ fn dl_config(time: std::time::Duration) -> nrese_store::DlConfig {
 /// `true`; accepted with consistency decided: `false`; anything else, `Err` with why.
 fn refuted(parsed: &Parsed, negation: &str, expiry: &Expiry) -> Result<bool, String> {
     let time = left(expiry.deadline).ok_or("the deadline passed")?;
-    if expiry.cancel.is_cancelled() {
-        return Err("the run's expiry fired".to_owned());
-    }
     let dl = crate::dl::pipeline_with(dl_config(time));
     let text = format!("{}\n{negation}", parsed.lines.join("\n"));
-    match crate::dl::insert(&dl, &text) {
+    match commit(&dl, &text, expiry)? {
         Err(nrese_store::MutationError::Rejected(r))
             if r.kind == nrese_store::RejectKind::Inconsistent =>
         {
             Ok(true)
         }
         Err(e) => Err(format!("refutation: {e}")),
-        Ok(revision) => match dl.store().dl().status() {
-            Some(s)
-                if s.revision == revision
-                    && s.consistency.verdict == nrese_store::dl::Verdict::Consistent =>
-            {
-                Ok(false)
-            }
-            other => Err(format!("refutation: accepted, {other:?}")),
-        },
+        Ok(revision) => consistent_at(&dl, revision)
+            .map(|()| false)
+            .map_err(|e| format!("refutation: accepted, {e}")),
     }
 }
 
 /// `query`'s certain answers by refutation. The query is a tree of class and object-property
 /// atoms, rooted at `SELECT ?x`'s variable or at an ASK's individual; it rolls up to a class
 /// `C_q` at its root, and a candidate (each named individual, or the ASK's) is a certain
-/// answer where the case with it typed `¬C_q` is inconsistent. `Err` where one can't be
-/// decided, or the query is no such tree.
+/// answer where the case with it typed `¬C_q` is inconsistent. `None` where [`FRESH`] is
+/// one for a SELECT: every element answers it, so no list of names is its answers. `Err`
+/// where one can't be decided, or the query is no such tree.
 fn certain_by_refutation(
     parsed: &Parsed,
     query: &str,
     expiry: &Expiry,
-) -> Result<BTreeSet<String>, String> {
+) -> Result<Option<BTreeSet<String>>, String> {
     let shape = || format!("not a tree query of class and property atoms: {query}");
     let (_, body) = query.split_once('{').ok_or_else(shape)?;
     let (body, _) = body.rsplit_once('}').ok_or_else(shape)?;
@@ -261,6 +308,11 @@ fn certain_by_refutation(
     if used.contains(&false) {
         return Err(shape());
     }
+    let negated =
+        |a: &str| format!("{a} <{RDF_TYPE}> [ a <{OWL}Class> ; <{OWL}complementOf> {c_q} ] .");
+    if select && refuted(parsed, &negated(FRESH), expiry)? {
+        return Ok(None);
+    }
     let candidates: Vec<String> = match select {
         true => parsed
             .individuals
@@ -271,8 +323,7 @@ fn certain_by_refutation(
     };
     let mut rows = BTreeSet::new();
     for a in candidates {
-        let negation = format!("{a} <{RDF_TYPE}> [ a <{OWL}Class> ; <{OWL}complementOf> {c_q} ] .");
-        if refuted(parsed, &negation, expiry)? {
+        if refuted(parsed, &negated(&a), expiry)? {
             let iri = serde_json::Value::from(&a[1..a.len() - 1]);
             rows.insert(match select {
                 true => format!("{}={iri}", &root[1..]),
@@ -280,7 +331,7 @@ fn certain_by_refutation(
             });
         }
     }
-    Ok(rows)
+    Ok(Some(rows))
 }
 
 /// The class `node` stands for in the tree of `atoms` rooted at `root`: its classes, and an
@@ -334,44 +385,59 @@ fn roll(
 
 /// Whether the old oracle (owl2-dl's read path) runs beside the refutation and the two certain
 /// sets are compared wherever the old one decides (`NRESE_ORACLE_CROSS_CHECK=1`): the
-/// refutation's acceptance, once. Each case prints a `CROSS` line; a difference is counted in
-/// [`CROSS_DIFFERS`], which the tests assert is none.
+/// refutation's acceptance, once. Each pair prints a `CROSS` line (`query`, `decline` or
+/// `saturation`), and [`assert_cross_check`] fails a test that compared none, met a
+/// difference, or lost a decision of the old oracle.
 fn cross_check() -> bool {
     std::env::var("NRESE_ORACLE_CROSS_CHECK").is_ok_and(|v| v == "1")
 }
 
-static CROSS_DIFFERS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+thread_local! {
+    /// This test's cross-check pairs (each test runs in a thread of its own): compared,
+    /// different, decided by the old oracle alone.
+    static CROSS: std::cell::Cell<[usize; 3]> = const { std::cell::Cell::new([0; 3]) };
+}
 
-/// In cross-check mode, the old oracle's `old` set (`Err` where it can't decide) against the
-/// refutation's `new` one, for `what` of `case`.
+/// In cross-check mode, the old oracle's `old` answer (`Err` where it can't decide) against
+/// the refutation's `new` one, for `what` of `case`.
 fn cross<T: PartialEq + std::fmt::Debug>(
     case: &Case,
     what: &str,
     old: &Result<T, String>,
     new: &Result<T, String>,
 ) {
-    let line = match (old, new) {
-        (Ok(o), Ok(n)) if o == n => "same".to_owned(),
-        (Ok(o), Ok(n)) => {
-            CROSS_DIFFERS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    let (tally, line) = match (old, new) {
+        (Ok(o), Ok(n)) if o == n => ([1, 0, 0], "same".to_owned()),
+        (Ok(o), Ok(n)) => (
+            [1, 1, 0],
             format!(
                 "DIFFERS old {o:?} new {n:?}\n{}\n{}",
                 case.query, case.turtle
-            )
-        }
-        (Ok(_), Err(e)) => format!("new-undecided {e}"),
-        (Err(e), Ok(_)) => format!("old-undecided {}", e.chars().take(120).collect::<String>()),
-        (Err(_), Err(_)) => "both-undecided".to_owned(),
+            ),
+        ),
+        (Ok(_), Err(e)) => ([0, 0, 1], format!("new-undecided {e}")),
+        (Err(e), Ok(_)) => (
+            [0; 3],
+            format!("old-undecided {}", e.chars().take(120).collect::<String>()),
+        ),
+        (Err(_), Err(_)) => ([0; 3], "both-undecided".to_owned()),
     };
+    CROSS.with(|c| {
+        let mut counts = c.get();
+        counts.iter_mut().zip(tally).for_each(|(n, t)| *n += t);
+        c.set(counts);
+    });
     eprintln!("CROSS {what} {}: {line}", case.name);
 }
 
-/// In cross-check mode, no difference between the old oracle and the refutation.
-fn assert_no_cross_difference() {
-    let differs = CROSS_DIFFERS.load(std::sync::atomic::Ordering::SeqCst);
+/// In cross-check mode: this test compared a pair at least, with no difference, and the
+/// refutation decided wherever the old oracle did.
+fn assert_cross_check() {
+    let [compared, differs, lost] = CROSS.with(std::cell::Cell::get);
     assert!(
-        !cross_check() || differs == 0,
-        "{differs} cross-check difference(s)"
+        !cross_check() || (compared > 0 && differs == 0 && lost == 0),
+        "cross-check: {compared} pair(s) compared, {differs} different, \
+         {lost} decided by the old oracle alone"
     );
 }
 
@@ -488,30 +554,47 @@ pub(crate) fn verdicts(
     };
     let parsed = parse(case.turtle);
     let dl = crate::dl::pipeline_with(dl_config(time));
-    if let Err(e) = crate::dl::insert(&dl, &parsed.lines.join("\n")) {
-        // The commit gate names what it found ("violates … consistency check(s)").
-        let text = e.to_string();
-        let inconsistent = text.contains("inconsisten") || text.contains("consistency check");
-        return both(match inconsistent {
-            true => Verdict::Inconsistent,
-            false => Verdict::Undecided(format!("load: {e}")),
-        });
-    }
-    // owl2-dl's read path is asked first, for the one thing only it proves: a read every
-    // element answers declines the case. The certain answers come by refutation, which the
-    // commit gate decides wherever the read path's upper bound can't bound them.
-    let old = certain(&dl, case.query, expiry);
-    if let Err(e) = &old
-        && e.contains(EVERY_ELEMENT)
-    {
-        return both(Verdict::Declined(e.clone()));
+    match commit(&dl, &parsed.lines.join("\n"), expiry) {
+        Err(e) => return both(Verdict::Undecided(format!("load: {e}"))),
+        Ok(Err(e)) => {
+            // The commit gate names what it found ("violates … consistency check(s)").
+            let text = e.to_string();
+            let inconsistent = text.contains("inconsisten") || text.contains("consistency check");
+            return both(match inconsistent {
+                true => Verdict::Inconsistent,
+                false => Verdict::Undecided(format!("load: {e}")),
+            });
+        }
+        // A refutation over a case not known consistent proves nothing.
+        Ok(Ok(revision)) => {
+            if let Err(e) = consistent_at(&dl, revision) {
+                return both(Verdict::Undecided(format!("load: {e}")));
+            }
+        }
     }
     let new = certain_by_refutation(&parsed, case.query, expiry);
     if cross_check() {
-        cross(case, "query", &old, &new);
+        // The old oracle: owl2-dl's read path, whose own decline is a read every element
+        // answers.
+        let old = certain(&dl, case.query, expiry).map(Some).or_else(|e| {
+            match e.contains(EVERY_ELEMENT) {
+                true => Ok(None),
+                false => Err(e),
+            }
+        });
+        let what = match matches!(old, Ok(None)) || matches!(new, Ok(None)) {
+            true => "decline",
+            false => "query",
+        };
+        cross(case, what, &old, &new);
     }
     let expected = match new {
-        Ok(rows) => rows,
+        Ok(Some(rows)) => rows,
+        Ok(None) => {
+            return both(Verdict::Declined(format!(
+                "{FRESH} answers it, so every element does"
+            )));
+        }
         Err(e) => return both(Verdict::Undecided(format!("query: {e}"))),
     };
     let facts = match relation {
@@ -732,7 +815,7 @@ fn the_review_fixtures_answer_as_the_dl_oracle() {
         }
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
-    assert_no_cross_difference();
+    assert_cross_check();
 }
 
 /// owl2-dl's work stops at the run's deadline, whatever its own timeout leaves (each DL call had a fresh timeout, so one begun before the deadline could run
@@ -997,7 +1080,7 @@ fn generated_cases_answer_as_the_dl_oracle() {
     let expiry = Expiry::at(std::time::Instant::now() + std::time::Duration::from_secs(deadline_s));
     if pinned {
         pinned_oracle_witnesses(&expiry);
-        assert_no_cross_difference();
+        assert_cross_check();
         return;
     }
     let deadline = expiry.deadline;
@@ -1078,7 +1161,7 @@ fn generated_cases_answer_as_the_dl_oracle() {
     inconclusive.extend(judge(&counts, deadline));
     assert!(failures.is_empty(), "{}", failures.join("\n\n"));
     assert!(inconclusive.is_empty(), "{}", inconclusive.join("\n"));
-    assert_no_cross_difference();
+    assert_cross_check();
 }
 
 /// How often a case is drawn again while owl2-dl finds it inconsistent or declines it. About
@@ -1251,9 +1334,10 @@ fn undecided_verdicts_past_a_fifth_fail_their_family_and_the_total() {
 ///   individual, and a union takes the data off the rules route; the read is `?x a C0`.
 /// - Then the same with a data existential, whose invented value leaves owl2-dl's read
 ///   unbounded: the decline mustn't depend on the read.
-/// - Expected: owl2-dl proves C0 holds of every element and refuses an exact answer, so
-///   the case is declined under both regimes, not undecided. It fails first if the store's
-///   reason no longer reads as [`EVERY_ELEMENT`].
+/// - Expected: owl2-dl proves C0 holds of every element (a fresh individual is in it), so
+///   the case is declined under both regimes, not undecided. In cross-check mode its read
+///   declines the first case alike, and the test fails first if the store's reason no
+///   longer reads as [`EVERY_ELEMENT`].
 #[test]
 fn a_read_every_element_answers_is_declined() {
     let base = format!(
@@ -1285,6 +1369,7 @@ fn a_read_every_element_answers_is_declined() {
             );
         }
     }
+    assert_cross_check();
 }
 
 /// - Input: an ill-typed literal (`"x"^^xsd:integer`), which no rule types, so the load is
