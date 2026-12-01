@@ -38,6 +38,9 @@
 //! - **`owl:Thing`** is axiomatised as in §2.2, and binds head variables a clause's body
 //!   doesn't (`⊤ ⊑ C` becomes `Thing(x) → C(x)`).
 //!
+//! These hold of the clauses U1 compiles; a clause too wide for a rule, an axiom U1 doesn't
+//! support and an invented data value (below) are listed in [`Program::incomplete`].
+//!
 //! Where the clauses and PAGOdA's construction don't meet, the choice made:
 //! - The clauses leave role chains and transitivity to automata, which are exact only on
 //!   interpretations closed under the role inclusions. U1 adds the chains and
@@ -46,9 +49,10 @@
 //!   (more equalities: still an upper bound).
 //! - Data values have no theory here: what a range surely holds is the datatype theory's
 //!   evaluation (`datatypes::Ranges`). Head atoms over values (`DataIn`, data equality,
-//!   data at-most) are dropped: no body reads them, so no class, role or data property
-//!   atom is lost. A data existential derives its value if that is one literal, else a
-//!   Skolem constant. A contradiction among data values the evaluation doesn't rule out
+//!   data at-most) are dropped. A data existential derives its values if its range is an
+//!   enumeration, else a Skolem constant, which a dropped head (or a key) may fix to a
+//!   literal U1 then lacks: its axioms are listed in [`Program::incomplete`]. Without such a
+//!   constant, dropping those heads loses no named atom. A contradiction among data values the evaluation doesn't rule out
 //!   then derives no clash: such clauses are listed in [`Program::unchecked`], and a
 //!   clash-free U1 proves consistency only without them ([`Program::proves_consistency`]).
 

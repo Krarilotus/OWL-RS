@@ -271,6 +271,10 @@ impl Signature {
     }
 }
 
+/// Why a data existential's axioms are in [`Program::incomplete`] where U1 invents its value.
+pub const INVENTED_VALUE: &str = "a data value the upper bound invents may be fixed by a data \
+    range, an equality or exclusion of data values, a cardinality or a key";
+
 /// The upper-bound program U1 (PAGOdA's datalog strengthening `str(K)`, §5.1).
 #[derive(Debug, Clone, Default)]
 pub struct Program {
@@ -286,8 +290,9 @@ pub struct Program {
     pub incomplete: Vec<(usize, &'static str)>,
     /// Clauses (by index into [`nrese_owl::Normalised::clauses`]) whose datatype
     /// conditions U1 doesn't check, and why: U1 has no theory of data ranges, so a
-    /// contradiction they hold derives no clash. Their answers are all in U1; only
-    /// [`Program::proves_consistency`] depends on this.
+    /// contradiction they hold derives no clash. Only [`Program::proves_consistency`]
+    /// depends on this. The answers U1 misses where a dropped head fixes a value U1 invents
+    /// are covered by the clause that invents it: its axioms are in [`Program::incomplete`].
     pub unchecked: Vec<(usize, &'static str)>,
     /// Whether the reader left part of the source out (a fatal diagnostic), or read a name
     /// of two kinds as one (`Diagnostic::joins_kinds`): U1 is of what was read, so it proves
@@ -386,9 +391,12 @@ impl Program {
     }
 
     /// Whether a clash-free U1 proves the ontology consistent (PAGOdA, Theorem 5.5 (i)):
-    /// U1 covers every axiom and checks every clause's `⊥`, and nothing was left out.
+    /// U1 covers every axiom but for the values it invents ([`INVENTED_VALUE`]), checks
+    /// every clause's `⊥`, and nothing was left out.
     pub fn proves_consistency(&self) -> bool {
-        self.incomplete.is_empty() && self.unchecked.is_empty() && !self.left_out
+        // An invented value removes no atom, and what could fix it is in `unchecked`.
+        let invented = |&(_, why): &(usize, &str)| why == INVENTED_VALUE;
+        self.incomplete.iter().all(invented) && self.unchecked.is_empty() && !self.left_out
     }
 
     /// The rules of an origin.

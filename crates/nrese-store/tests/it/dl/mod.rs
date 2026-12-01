@@ -7,6 +7,7 @@ mod cache_admission;
 pub(crate) mod classification;
 pub(crate) mod consistency;
 mod counterexample_witness;
+mod data_equality;
 mod dataset_reasons;
 mod datatypes;
 mod deep_expressions;
@@ -84,16 +85,33 @@ pub fn pipeline() -> MutationPipeline {
 
 /// Commits `INSERT DATA { data }` (Turtle-style, with [`PREFIXES`]).
 pub fn insert(pipeline: &MutationPipeline, data: &str) -> Result<u64, MutationError> {
-    update(pipeline, &format!("INSERT DATA {{ {data} }}"))
+    insert_with(pipeline, data, &MutationTicket::new())
+}
+
+/// [`insert`] under `ticket`, whose cancellation stops the commit's work.
+pub fn insert_with(
+    pipeline: &MutationPipeline,
+    data: &str,
+    ticket: &MutationTicket,
+) -> Result<u64, MutationError> {
+    update_with(pipeline, &format!("INSERT DATA {{ {data} }}"), ticket)
 }
 
 /// Commits a SPARQL update (with [`PREFIXES`]); the revision after it.
 pub fn update(pipeline: &MutationPipeline, update: &str) -> Result<u64, MutationError> {
+    update_with(pipeline, update, &MutationTicket::new())
+}
+
+fn update_with(
+    pipeline: &MutationPipeline,
+    update: &str,
+    ticket: &MutationTicket,
+) -> Result<u64, MutationError> {
     pipeline
         .apply(
             MutationCommand::Update(SparqlUpdateRequest::new(format!("{PREFIXES}{update}"))),
             &Requester::all(),
-            &MutationTicket::new(),
+            ticket,
         )
         .map(|report| match report {
             nrese_store::MutationCommitReport::Applied { revision } => revision,

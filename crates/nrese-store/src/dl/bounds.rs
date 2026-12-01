@@ -2091,11 +2091,15 @@ fn parts(
         lower_facts: lower.len(),
         upper: None,
         unavailable: (!upper.program.incomplete.is_empty()).then(|| {
-            format!(
-                "the upper bound doesn't cover {} axiom(s) (first: {})",
-                upper.program.incomplete.len(),
-                upper.program.incomplete[0].1
-            )
+            let incomplete = &upper.program.incomplete;
+            let invented = nrese_dl::bounds::INVENTED_VALUE;
+            // An invented data value is named beside whichever gap comes first.
+            let also = match incomplete.iter().any(|&(_, why)| why == invented) {
+                true if incomplete[0].1 != invented => format!("; {invented}"),
+                _ => String::new(),
+            };
+            let (n, first) = (incomplete.len(), incomplete[0].1);
+            format!("the upper bound doesn't cover {n} axiom(s) (first: {first}{also})")
         }),
         gap_classes: HashSet::new(),
         gap_predicates: HashSet::new(),

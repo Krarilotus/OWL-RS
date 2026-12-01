@@ -6,7 +6,7 @@ use nrese_owl::{
     BodyAtom, Clause, Concept, DataRange, Filler, HeadAtom, ObjProp, RangeId, Term, Var,
 };
 
-use super::program::{Approximations, Atom, Origin, Provenance, Slot};
+use super::program::{Approximations, Atom, INVENTED_VALUE, Origin, Provenance, Slot};
 use super::project::Projections;
 use super::upper::Compiler;
 use crate::internal::u1;
@@ -188,6 +188,12 @@ impl<A> Compiler<'_, A> {
                     }
                     let s = self.bind(*var, &mut body, &mut b);
                     let (values, skolem) = self.data_values((index, k), *range);
+                    if skolem {
+                        // U1 drops the heads over values, so it can't tell which one is meant.
+                        for &axiom in sources.iter().flatten() {
+                            self.program.incomplete.push((axiom, INVENTED_VALUE));
+                        }
+                    }
                     approx.skolem |= skolem;
                     approx.split |= values.len() > 1;
                     for value in values {
