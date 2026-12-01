@@ -62,7 +62,7 @@ use super::geo::{
     RELATIONS, Shape, Size, holds_apart, parse_literal, relate_bound, relation, sized_bound,
 };
 use super::{
-    CancellationToken, Context, GraphScope, NativeResult, PARALLEL_EXPRESSION_ROWS,
+    CancellationToken, Context, GraphScope, NativeResult, PARALLEL_EXPRESSION_ROWS, Passed,
     QueryEvaluationError, Solutions, unsupported,
 };
 
@@ -416,6 +416,15 @@ impl Scope {
 
 type Cached = (SnapshotIdentity, ReadModel, Arc<SpatialIndex>);
 static CACHE: Mutex<Option<Cached>> = Mutex::new(None);
+
+/// `entry` put into the held `cache`, the index's only way in, after a stop check passed
+/// ([`Passed`]). Its index, for that request to read. The marker doesn't say whose check it
+/// was or when: [`Context::spatial_index`] takes it from the building request after the build.
+fn publish(cache: &mut Option<Cached>, entry: Cached, _passed: Passed) -> Arc<SpatialIndex> {
+    let index = Arc::clone(&entry.2);
+    *cache = Some(entry);
+    index
+}
 
 /// The relation a triple pattern's predicate names, if it is one.
 fn relation_of(triple: &TriplePattern) -> Option<&str> {
@@ -1439,7 +1448,8 @@ impl Context<'_> {
     /// shape's, and the relation is computed on their indexed shapes, as `geof:` computes
     /// it on a literal's ([`super::geo::call`]: the same parse, one reference system):
     /// every row's value of the variable is one of them. An index the budget has no room
-    /// for gives no seed (the filter runs without it).
+    /// for gives no seed (the filter runs without it); a stop the request's check sees after
+    /// the build ends the request with that stop ([`Self::spatial_index`]).
     pub(super) fn spatial_seed(
         &self,
         conjuncts: &[&Expression],
@@ -1482,7 +1492,7 @@ impl Context<'_> {
                     None => Scope::Graphs(GraphSelector::AnyNamed),
                 },
             };
-            let Ok(index) = self.spatial_index() else {
+            let Ok(index) = self.spatial_index()? else {
                 return Ok(None);
             };
             let literals = self
@@ -1605,8 +1615,15 @@ impl Context<'_> {
 
     /// The index of this snapshot in this read model: the cached one, or one built and
     /// charged to a part of this request's envelope, which the index keeps while it lives
-    /// (in the cache, and in queries still reading it after it is replaced).
-    fn spatial_index(&self) -> Result<Arc<SpatialIndex>, BudgetExceeded> {
+    /// (in the cache, and in queries still reading it after it is replaced). Inside: the
+    /// index, or the refusal of the build's own charges, which the request may go on without.
+    /// The request's stop check runs after every build, answered or refused: a stop it sees
+    /// is the outer error, the request's own, whatever the build gave (a request whose read
+    /// was refused may have read only part of the snapshot, and a cancelled one is over). A
+    /// built index is published, and used, only once that check has passed.
+    fn spatial_index(
+        &self,
+    ) -> Result<Result<Arc<SpatialIndex>, BudgetExceeded>, QueryEvaluationError> {
         let (identity, model) = (self.snapshot.identity(), self.model);
         let lock = || {
             CACHE
@@ -1620,12 +1637,26 @@ impl Context<'_> {
                 .map(|(_, _, index)| Arc::clone(index))
         };
         if let Some(index) = cached(&lock()) {
-            return Ok(index);
+            return Ok(Ok(index));
         }
-        // Built without the lock: no other query waits for this one's build. Builds that
-        // race are each charged to their own request. The part's own allocation and the
-        // index's are charged to the part before they are made (the first through the
-        // request, until the part exists to hold it).
+        let built = self.build_spatial_index();
+        let passed = self.passed().map_err(QueryEvaluationError::from)?;
+        let index = match built {
+            Ok(index) => index,
+            Err(refused) => return Ok(Err(refused)),
+        };
+        let mut cache = lock();
+        if let Some(built) = cached(&cache) {
+            return Ok(Ok(built));
+        }
+        Ok(Ok(publish(&mut cache, (identity, model, index), passed)))
+    }
+
+    /// [`Self::spatial_index`]'s build, without the lock: no other query waits for this one's
+    /// build. Builds that race are each charged to their own request. The part's own
+    /// allocation and the index's are charged to the part before they are made (the first
+    /// through the request, until the part exists to hold it).
+    fn build_spatial_index(&self) -> Result<Arc<SpatialIndex>, BudgetExceeded> {
         let shared = |size: usize| 2 * size_of::<usize>() + size;
         let part = shared(size_of::<Budget>());
         self.memory.charge(part)?;
@@ -1633,15 +1664,9 @@ impl Context<'_> {
         let charged = budget.charge(part);
         self.memory.release(part);
         charged?;
-        let mut index = SpatialIndex::build(&self.snapshot, model, &budget)?;
+        let mut index = SpatialIndex::build(&self.snapshot, self.model, &budget)?;
         index._held.charge(shared(size_of::<SpatialIndex>()))?;
-        let index = Arc::new(index);
-        let mut cache = lock();
-        if let Some(built) = cached(&cache) {
-            return Ok(built);
-        }
-        *cache = Some((identity, model, Arc::clone(&index)));
-        Ok(index)
+        Ok(Arc::new(index))
     }
 
     fn side(
@@ -1683,7 +1708,7 @@ impl Context<'_> {
             return unsupported("a spatial relation read in all graphs at once");
         };
         let index = self
-            .spatial_index()
+            .spatial_index()?
             .map_err(QueryEvaluationError::MemoryLimit)?;
         let index = index.scoped(&scope);
         let budget: &Budget = &self.budget;
@@ -2270,7 +2295,7 @@ mod tests {
         let point = g0(&snapshot);
         let (related, excess) = pool.install(|| {
             let warm = Context::new(&snapshot, &QueryOptions::default(), None, None);
-            assert!(warm.spatial_index().is_ok());
+            assert!(matches!(warm.spatial_index(), Ok(Ok(_))));
             let ctx = Context::new(&snapshot, &options, None, None);
             measure_within(&envelope, || {
                 let rows = at(&ctx, point).expect("room");
@@ -2293,7 +2318,7 @@ mod tests {
         let g0 = g0(&snapshot);
         let (related, excess) = pool.install(|| {
             let warm = Context::new(&snapshot, &QueryOptions::default(), None, None);
-            assert!(warm.spatial_index().is_ok());
+            assert!(matches!(warm.spatial_index(), Ok(Ok(_))));
             let ctx = Context::new(&snapshot, &options, None, None);
             measure_within(&envelope, || {
                 at(&ctx, g0).is_some_and(|rows| ctx.spatial_join(rows, &relation).is_ok())
@@ -2312,7 +2337,7 @@ mod tests {
         options.resources.memory = envelope.clone();
         let (seeded, excess) = pool.install(|| {
             let warm = Context::new(&snapshot, &QueryOptions::default(), None, None);
-            assert!(warm.spatial_index().is_ok());
+            assert!(matches!(warm.spatial_index(), Ok(Ok(_))));
             let ctx = Context::new(&snapshot, &options, None, None);
             measure_within(&envelope, || {
                 ctx.spatial_seed(&[&filter], std::slice::from_ref(&pattern))
@@ -2379,7 +2404,7 @@ mod tests {
         let mut options = QueryOptions::default();
         options.resources.cancellation = Some(token.clone());
         let ctx = Context::new(&snapshot, &options, None, None);
-        let Ok(index) = ctx.spatial_index() else {
+        let Ok(Ok(index)) = ctx.spatial_index() else {
             panic!("an index")
         };
         let Ok(Some(scope)) = ctx.spatial_scope() else {
@@ -2427,5 +2452,297 @@ mod tests {
         });
         assert_eq!(fit, Ok(("decoded", 90)));
         assert_eq!((held.bytes(), budget.used()), (100, 100));
+    }
+
+    /// Empties the process's spatial index cache.
+    fn clear_cache() {
+        *CACHE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+    }
+
+    /// Spec: the spatial index a query reads is the snapshot's whole index, whatever an
+    /// earlier request's budget: a request whose read its budget refused publishes nothing
+    /// to the index cache.
+    ///
+    /// - Input, in a process of its own (the index cache is the process's): `urn:g asWKT
+    ///   POINT(0 0)` and `urn:region asWKT` a square around it, `urn:g` a class of 20,001
+    ///   identities (each alias `sameAs urn:g`, inferred), read expanded;
+    ///   `SELECT ?g WHERE { ?g geo:sfWithin <urn:region> }` with ample memory, the index cache
+    ///   cleared first; every budget on a 1 KiB grid up to 512 KiB under which a request's
+    ///   read is refused while it builds the index, whether its build then answers or is
+    ///   refused itself (the cache cleared before each try); then the query again with ample
+    ///   memory.
+    /// - Expected: with ample memory, 20,002 rows (`urn:g`, its 20,000 aliases, `urn:region`);
+    ///   such budgets exist, and each such request's index call answers the request's memory
+    ///   refusal as its outer error (never an index, never the build's own refusal) and leaves
+    ///   the cache empty; then the query with ample memory gives the 20,002 rows.
+    #[test]
+    fn a_request_whose_read_was_refused_publishes_no_spatial_index() {
+        use nrese_engine::EncodedTriple;
+        use nrese_exec::measure::alone;
+        use nrese_sparql_syntax::Query;
+
+        if !alone() {
+            return;
+        }
+        let config = EngineConfig {
+            background_maintenance: false,
+            ..EngineConfig::default()
+        };
+        let engine = Engine::new(config).unwrap();
+        let mut tx = engine.transaction();
+        let wkt = |text: &str| Literal::new_typed_literal(text, node(format!("{GEO}wktLiteral")));
+        let region = "POLYGON((-1 -1, 1 -1, 1 1, -1 1, -1 -1))";
+        for (subject, text) in [("urn:g", "POINT(0 0)"), ("urn:region", region)] {
+            let quad = Quad::new(
+                node(subject.to_owned()),
+                node(format!("{GEO}asWKT")),
+                wkt(text),
+                GraphName::DefaultGraph,
+            );
+            tx.insert(quad.as_ref());
+        }
+        let same_as = node("http://www.w3.org/2002/07/owl#sameAs".to_owned());
+        let same_as = tx.intern(same_as.as_ref().into());
+        let g = tx.intern(node("urn:g".to_owned()).as_ref().into());
+        for n in 0..20_000 {
+            let alias = tx.intern(node(format!("urn:alias{n}")).as_ref().into());
+            assert!(tx.insert_inferred(EncodedTriple::new(alias, same_as, g)));
+        }
+        tx.commit().unwrap();
+        engine.transaction().install(Some(same_as), None);
+        let snapshot = engine.snapshot();
+
+        let query = Query::parse(
+            &format!("SELECT ?g WHERE {{ ?g <{GEO}sfWithin> <urn:region> }}"),
+            None,
+        )
+        .unwrap();
+        let rows =
+            || match crate::evaluate_query(&snapshot, &query, &QueryOptions::default()).unwrap() {
+                crate::QueryResults::Solutions(rows) => {
+                    rows.collect::<Result<Vec<_>, _>>().unwrap().len()
+                }
+                _ => panic!("a SELECT answers solutions"),
+            };
+        // `urn:g`, its 20,000 aliases, and `urn:region` (a region is within itself).
+        const EXPECTED: usize = 20_002;
+        clear_cache();
+        assert_eq!(rows(), EXPECTED, "with ample memory on a cleared cache");
+        // Every budget on the grid under which a request that builds the index has its read
+        // refused: what its index call answered, as the call answers it (the request's stop
+        // outside, the build's own refusal inside), and whether the cache holds an index after.
+        let mut refused = 0;
+        for limit in (1..=512).map(|k| k << 10) {
+            clear_cache();
+            let options = QueryOptions {
+                resources: crate::Resources {
+                    memory: Envelope::new(Some(limit), None),
+                    ..crate::Resources::default()
+                },
+                ..QueryOptions::default()
+            };
+            let ctx = Context::new(&snapshot, &options, None, None);
+            let answered = ctx.spatial_index().map(|built| built.map(|_| "an index"));
+            if ctx.snapshot.read_refused().is_none() {
+                continue;
+            }
+            refused += 1;
+            assert!(
+                matches!(answered, Err(QueryEvaluationError::MemoryLimit(_))),
+                "the index call of a request of {limit} bytes whose read was refused: {answered:?}"
+            );
+            assert!(
+                cached_index(&snapshot).is_none(),
+                "the cache after a request of {limit} bytes whose read was refused"
+            );
+        }
+        assert!(
+            refused > 0,
+            "a budget on the grid under which the build's read is refused"
+        );
+        assert_eq!(
+            rows(),
+            EXPECTED,
+            "the query with ample memory after {refused} requests whose read was refused"
+        );
+    }
+
+    /// The index a request gets from [`Context::spatial_index`], its build's own refusal as
+    /// a memory refusal.
+    fn requested_index(ctx: &Context<'_>) -> Result<Arc<SpatialIndex>, QueryEvaluationError> {
+        ctx.spatial_index()
+            .and_then(|built| built.map_err(QueryEvaluationError::MemoryLimit))
+    }
+
+    /// The index the process's cache holds for `snapshot`, if any.
+    fn cached_index(snapshot: &Snapshot) -> Option<Arc<SpatialIndex>> {
+        CACHE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            .filter(|(identity, _, _)| *identity == snapshot.identity())
+            .map(|(_, _, index)| Arc::clone(index))
+    }
+
+    /// Spec: a stop the request's check sees after it built the index ends the request with
+    /// that stop: the filter's seed answers the stop, never a fallback to the plain pattern
+    /// (whose own charges could then report a refusal in its place), and the index is not
+    /// published.
+    ///
+    /// - Input, in a process of its own: three geometries, the index cache cleared (cold);
+    ///   a request whose cancellation is set before its seed builds the index (nothing checks
+    ///   it between); a filter within a square around them all over `?g geo:asWKT ?w`.
+    /// - Expected: the seed answers `Cancelled`, and the cache holds nothing for the snapshot.
+    #[test]
+    fn a_stop_seen_after_the_build_ends_the_seed_with_its_own_cause() {
+        use nrese_exec::measure::alone;
+
+        if !alone() {
+            return;
+        }
+        let snapshot = snapshot_of(&vec![GraphName::DefaultGraph; 3]);
+        let square = "POLYGON((-1 -1, 20000 -1, 20000 20000, -1 20000, -1 -1))";
+        let (filter, pattern) = (within(square.to_owned()), as_wkt());
+        clear_cache();
+        let token = CancellationToken::new();
+        let mut options = QueryOptions::default();
+        options.resources.cancellation = Some(token.clone());
+        let ctx = Context::new(&snapshot, &options, None, None);
+        token.cancel();
+        let seeded = ctx
+            .spatial_seed(&[&filter], std::slice::from_ref(&pattern))
+            .map(|seed| match seed {
+                Some(_) => "a seed",
+                None => "no seed: the plain pattern runs",
+            })
+            .map_err(QueryEvaluationError::from);
+        assert!(
+            matches!(seeded, Err(QueryEvaluationError::Cancelled)),
+            "the seed after its request was cancelled: {seeded:?}"
+        );
+        assert!(
+            cached_index(&snapshot).is_none(),
+            "the cache after a cancelled build"
+        );
+    }
+
+    /// 17,000 geometries; a filter within a square around them all over `?g geo:asWKT ?w`;
+    /// a request within 64 KiB: room for the filter's constant, none for the index.
+    fn too_large_to_index() -> (Snapshot, Expression, TriplePattern, QueryOptions) {
+        let snapshot = snapshot_of(&vec![GraphName::DefaultGraph; 17_000]);
+        let square = "POLYGON((-1 -1, 20000 -1, 20000 20000, -1 20000, -1 -1))";
+        let mut options = QueryOptions::default();
+        options.resources.memory = Envelope::new(Some(64 << 10), None);
+        (snapshot, within(square.to_owned()), as_wkt(), options)
+    }
+
+    /// What a seed answered, told apart.
+    fn seed_told(
+        seed: NativeResult<Option<(Solutions, usize)>>,
+    ) -> Result<&'static str, QueryEvaluationError> {
+        seed.map(|seed| match seed {
+            Some(_) => "a seed",
+            None => "no seed: the plain pattern runs",
+        })
+        .map_err(QueryEvaluationError::from)
+    }
+
+    /// Spec: a refusal of the index build's own charges, in a request that is otherwise
+    /// clean, is the build's alone: the lookup answers it inside, the request's stop check
+    /// passes, and the filter's seed falls back to the plain pattern.
+    ///
+    /// - Input, in a process of its own, on a cold cache: [`too_large_to_index`], its
+    ///   request's read never refused (plain statements); the lookup, then the seed, each in a
+    ///   request of its own.
+    /// - Expected: the lookup answers the build's refusal inside; the seed answers no seed;
+    ///   neither request has a stop; the cache holds nothing.
+    #[test]
+    fn a_build_refused_alone_lets_the_seed_fall_back() {
+        use nrese_exec::measure::alone;
+
+        if !alone() {
+            return;
+        }
+        let (snapshot, filter, pattern, options) = too_large_to_index();
+        clear_cache();
+        let ctx = Context::new(&snapshot, &options, None, None);
+        let looked_up = ctx.spatial_index().map(|built| built.map(|_| "an index"));
+        assert!(
+            matches!(looked_up, Ok(Err(_))),
+            "the lookup within 64 KiB: {looked_up:?}"
+        );
+        assert!(ctx.snapshot.read_refused().is_none(), "no read refused");
+        let ctx = Context::new(&snapshot, &options, None, None);
+        let seeded = seed_told(ctx.spatial_seed(&[&filter], std::slice::from_ref(&pattern)));
+        assert!(
+            matches!(seeded, Ok("no seed: the plain pattern runs")),
+            "the seed within 64 KiB: {seeded:?}"
+        );
+        assert!(
+            ctx.check().is_ok(),
+            "the request after the seed fell back has no stop"
+        );
+        assert!(cached_index(&snapshot).is_none(), "the cache");
+    }
+
+    /// Spec: a request stopped while its index build is refused ends with its own stop: the
+    /// filter's seed answers the cancellation, never a fallback to the plain pattern on the
+    /// build's refusal.
+    ///
+    /// - Input, in a process of its own, on a cold cache: [`too_large_to_index`]; the
+    ///   request's cancellation set before its seed builds the index.
+    /// - Expected: the seed answers `Cancelled`; the cache holds nothing.
+    #[test]
+    fn a_stop_with_a_refused_build_ends_the_seed_with_the_stop() {
+        use nrese_exec::measure::alone;
+
+        if !alone() {
+            return;
+        }
+        let (snapshot, filter, pattern, mut options) = too_large_to_index();
+        clear_cache();
+        let token = CancellationToken::new();
+        options.resources.cancellation = Some(token.clone());
+        let ctx = Context::new(&snapshot, &options, None, None);
+        token.cancel();
+        let seeded = seed_told(ctx.spatial_seed(&[&filter], std::slice::from_ref(&pattern)));
+        assert!(
+            matches!(seeded, Err(QueryEvaluationError::Cancelled)),
+            "the cancelled seed whose build was refused: {seeded:?}"
+        );
+        assert!(cached_index(&snapshot).is_none(), "the cache");
+    }
+
+    /// Spec: a request whose stop check passes publishes the index it built, and a later
+    /// request on the same snapshot reads that index instead of building one.
+    ///
+    /// - Input, in a process of its own: three geometries, the index cache cleared; a request
+    ///   with ample memory builds the index; then another request on the same snapshot.
+    /// - Expected: the cache holds the first request's index for the snapshot, and the
+    ///   second request gets that same index.
+    #[test]
+    fn a_request_whose_check_passes_publishes_its_spatial_index() {
+        use nrese_exec::measure::alone;
+
+        if !alone() {
+            return;
+        }
+        let snapshot = snapshot_of(&vec![GraphName::DefaultGraph; 3]);
+        clear_cache();
+        let options = QueryOptions::default();
+        let first = requested_index(&Context::new(&snapshot, &options, None, None))
+            .expect("an index with ample memory");
+        assert!(
+            cached_index(&snapshot).is_some_and(|index| Arc::ptr_eq(&index, &first)),
+            "the cache holds the index the request built"
+        );
+        let second = requested_index(&Context::new(&snapshot, &options, None, None))
+            .expect("an index with ample memory");
+        assert!(
+            Arc::ptr_eq(&first, &second),
+            "the second request reads the published index"
+        );
     }
 }
