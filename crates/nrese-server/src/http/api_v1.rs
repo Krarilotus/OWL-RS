@@ -492,14 +492,14 @@ impl From<nrese_store::dl::explain::DlExplanation> for DlJustified {
 
 #[derive(Serialize, utoipa::ToSchema)]
 struct ExplanationStep {
-    /// The statement's terms; left out for a `hidden` step.
+    /// The statement's terms.
     #[serde(skip_serializing_if = "String::is_empty")]
     subject: String,
     #[serde(skip_serializing_if = "String::is_empty")]
     predicate: String,
     #[serde(skip_serializing_if = "String::is_empty")]
     object: String,
-    /// `asserted`, `inferred`, or `hidden` (asserted in no graph the requester may read).
+    /// `asserted`, `inferred`, or `axiom`.
     origin: &'static str,
     /// The rule that derives it, for an inferred step.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -529,11 +529,6 @@ pub async fn explain(
     if !access.reads_everything() {
         return Err(ApiError::ExplanationNeedsEveryGraph);
     }
-    if !access.sees_inferred() {
-        return Err(ApiError::forbidden(
-            "explanations show inferred statements, which the requester doesn't see",
-        ));
-    }
     let pairs = super::rdf4j::pairs(&raw)?;
     let get = |name: &str| -> Result<nrese_rdf::Term, ApiError> {
         let text = pairs
@@ -549,10 +544,6 @@ pub async fn explain(
     };
     let store = state.store();
     let scope = nrese_store::ReadScope::of(access.read.clone());
-    let map_error = |error| match error {
-        nrese_store::StoreError::ExplanationNeedsEveryGraph => ApiError::ExplanationNeedsEveryGraph,
-        error => super::sparql::map_query_error(&state.policy(), error),
-    };
     let param = |name: &str| {
         pairs
             .iter()
@@ -590,7 +581,7 @@ pub async fn explain(
         })
         .await
         .map_err(|error| ApiError::internal(error.to_string()))?
-        .map_err(map_error)?
+        .map_err(|error| super::sparql::map_query_error(&state.policy(), error))?
         .ok_or_else(|| ApiError::not_found("the statement doesn't hold"))?;
         let claim = super::sparql::claim_header(&answer.claim);
         let mut response = Json(Justified::from(answer)).into_response();
@@ -616,7 +607,7 @@ pub async fn explain(
     })
     .await
     .map_err(|error| ApiError::internal(error.to_string()))?
-    .map_err(map_error)?
+    .map_err(|error| super::sparql::map_query_error(&state.policy(), error))?
     .ok_or_else(|| ApiError::not_found("the statement doesn't hold"))?;
     let (steps, owl2_dl) = found;
     let claim = owl2_dl
@@ -666,14 +657,14 @@ struct Justified {
 
 #[derive(Serialize, utoipa::ToSchema)]
 struct JustifiedStatement {
-    /// The statement's terms; left out for a `hidden` statement.
+    /// The statement's terms.
     #[serde(skip_serializing_if = "String::is_empty")]
     subject: String,
     #[serde(skip_serializing_if = "String::is_empty")]
     predicate: String,
     #[serde(skip_serializing_if = "String::is_empty")]
     object: String,
-    /// `asserted`, or `hidden` (asserted in no graph the requester may read).
+    /// `asserted` or `axiom`.
     origin: &'static str,
 }
 

@@ -131,10 +131,6 @@ entry_points! {
     Statements,
     /// RDF4J's `/size` ([`crate::StoreService::count`]).
     Size,
-    /// Why the rules derive a statement ([`crate::StoreService::explain_statement`]).
-    ExplainStatement,
-    /// A statement's justifications ([`crate::StoreService::justify_statement`]).
-    JustifyStatement,
 }
 
 /// The graphs a write may change.
