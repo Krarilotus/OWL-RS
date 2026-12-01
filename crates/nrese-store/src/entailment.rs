@@ -148,7 +148,11 @@ impl StoreService {
         // decide, the premise's consistency too.
         let decided = crate::dl::query::Revision::Committed(at);
         let rules = if program.base() == Some(Ruleset::Owl2Ql) && dl.is_none() {
-            if self.config().replica {
+            let split = split(conclusion);
+            if self.config().replica
+                && (self.config().ql_consistency == crate::QlConsistency::On
+                    || !split.refutations.is_empty())
+            {
                 return Err(StoreError::Configuration(
                     "OWL 2 QL entailment is available on the primary".to_owned(),
                 ));
@@ -159,7 +163,12 @@ impl StoreService {
                 {
                     RulesEntailment::InconsistentPremise
                 } else {
-                    RulesEntailment::Undecided("consistency not assessed".to_owned())
+                    match self.shown_by_rules(at, program, &split, None)? {
+                        RulesEntailment::Closure(false) => {
+                            RulesEntailment::Undecided("consistency not assessed".to_owned())
+                        }
+                        evidence => evidence,
+                    }
                 };
                 return self
                     .assess(decided, Evidence::RulesEntailment(rules))
@@ -169,7 +178,7 @@ impl StoreService {
             let ql = crate::service::PublicationBasis::ql_at(at).map(AsRef::as_ref);
             match ql {
                 Some(ql) if !matches!(ql.decision, QlDecision::Inconsistent(_)) => {
-                    self.shown_by_rules(at, program, &split(conclusion), Some(ql))?
+                    self.shown_by_rules(at, program, &split, Some(ql))?
                 }
                 _ => RulesEntailment::Undecided("no certified OWL 2 QL premise".to_owned()),
             }
