@@ -597,15 +597,17 @@ impl Catalog {
         if let Some(services) = services {
             store.set_service_client(services.0);
         }
-        match reasoner.config().materialised_program() {
-            Some(program) if !store.reasoning_is_current(&program) => {
-                store
-                    .rematerialise(&program)
-                    .map_err(|error| error.to_string())?;
-            }
-            Some(_) => {}
-            None => {
-                store.clear_inferred().map_err(|error| error.to_string())?;
+        if !self.template.replica {
+            match reasoner.config().materialised_program() {
+                Some(program) if !store.reasoning_is_current(&program) => {
+                    store
+                        .rematerialise(&program)
+                        .map_err(|error| error.to_string())?;
+                }
+                Some(_) => {}
+                None => {
+                    store.clear_inferred().map_err(|error| error.to_string())?;
+                }
             }
         }
         store.log_shacl_gate_state(id);

@@ -864,7 +864,7 @@ pub(crate) fn store(
         } else {
             nrese_store::QlRewritingMode::Off
         },
-        ..StoreConfig::in_memory()
+        ..StoreConfig::in_memory().with_ql_consistency(nrese_store::QlConsistency::On)
     })
     .unwrap();
     store
@@ -2325,7 +2325,7 @@ fn an_unreadable_equality_names_no_individual() {
 
     let store = StoreService::new(StoreConfig {
         ql_rewriting: nrese_store::QlRewritingMode::On,
-        ..StoreConfig::in_memory()
+        ..StoreConfig::in_memory().with_ql_consistency(nrese_store::QlConsistency::On)
     })
     .unwrap();
     store
@@ -2384,7 +2384,7 @@ fn rewritten_answers_follow_the_readers_graph_access() {
     // Rewriting over the owl2-rl closure is asked for (`auto` is owl2-ql only).
     let store = StoreService::new(StoreConfig {
         ql_rewriting: nrese_store::QlRewritingMode::On,
-        ..StoreConfig::in_memory()
+        ..StoreConfig::in_memory().with_ql_consistency(nrese_store::QlConsistency::On)
     })
     .unwrap();
     store
@@ -2577,7 +2577,7 @@ fn raw_store(turtle: &str, dir: &std::path::Path) -> StoreService {
     std::fs::write(&file, turtle).unwrap();
     let store = StoreService::new(StoreConfig {
         ql_rewriting: nrese_store::QlRewritingMode::Off,
-        ..StoreConfig::in_memory()
+        ..StoreConfig::in_memory().with_ql_consistency(nrese_store::QlConsistency::On)
     })
     .unwrap();
     store
@@ -2929,7 +2929,7 @@ fn restricted_readers_get_nothing_from_graphs_they_cant_read() {
 
     let store = StoreService::new(StoreConfig {
         ql_rewriting: nrese_store::QlRewritingMode::On,
-        ..StoreConfig::in_memory()
+        ..StoreConfig::in_memory().with_ql_consistency(nrese_store::QlConsistency::On)
     })
     .unwrap();
     // Ann is an employee; that she works for Acme is inferred from a secret graph only.
@@ -2998,7 +2998,7 @@ fn quarantine_case(ruleset: Ruleset, ql: QlRewritingMode, clean: bool) -> StoreS
 fn quarantine_store(ruleset: Ruleset, ql: QlRewritingMode, more: &str) -> StoreService {
     let store = StoreService::new(StoreConfig {
         ql_rewriting: ql,
-        ..StoreConfig::in_memory()
+        ..StoreConfig::in_memory().with_ql_consistency(nrese_store::QlConsistency::On)
     })
     .unwrap();
     crate::support::load_past_the_pipeline(
@@ -3173,7 +3173,7 @@ fn a_reader_of_some_graphs_over_a_store_in_quarantine_under_owl2_ql_is_not_compl
 fn annotation_store(ruleset: Ruleset, ql: QlRewritingMode, data: &str) -> StoreService {
     let store = StoreService::new(StoreConfig {
         ql_rewriting: ql,
-        ..StoreConfig::in_memory()
+        ..StoreConfig::in_memory().with_ql_consistency(nrese_store::QlConsistency::On)
     })
     .unwrap();
     crate::support::load_past_the_pipeline(
@@ -3401,7 +3401,12 @@ fn ql_completeness_for_a_reader_by_support_depends_on_the_grant() {
     let mut restricted = Vec::new();
     let mut wrong = Vec::new();
     for hidden in [true, false] {
-        let store = Arc::new(StoreService::new(StoreConfig::in_memory()).unwrap());
+        let store = Arc::new(
+            StoreService::new(
+                StoreConfig::in_memory().with_ql_consistency(nrese_store::QlConsistency::On),
+            )
+            .unwrap(),
+        );
         let pipeline = MutationPipeline::new(
             Arc::clone(&store),
             Arc::new(ReasonerService::new(ReasonerConfig::for_mode(

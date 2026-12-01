@@ -99,6 +99,10 @@ pub(super) fn parse_store_config(
             Some(2) => nrese_store::QlRewritingMode::Off,
             _ => nrese_store::QlRewritingMode::Auto,
         },
+        ql_consistency: match choice(source, names::QL_CONSISTENCY, &["off", "on"])? {
+            Some(1) => nrese_store::QlConsistency::On,
+            _ => nrese_store::QlConsistency::Off,
+        },
         ql_hub_degree: super::env_values::parse_usize(
             source,
             names::QL_HUB_DEGREE,

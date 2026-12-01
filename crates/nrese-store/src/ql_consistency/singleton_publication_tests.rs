@@ -19,7 +19,8 @@ fn asserted(store: &StoreService, data: &str) {
 }
 
 fn store(config: StoreConfig, data: &str) -> Arc<StoreService> {
-    let store = Arc::new(StoreService::new(config).unwrap());
+    let store =
+        Arc::new(StoreService::new(config.with_ql_consistency(crate::QlConsistency::On)).unwrap());
     asserted(&store, data);
     store.rematerialise(RULES).unwrap();
     store
@@ -169,7 +170,7 @@ fn annotation_write_rebinds_recipe() {
 #[test]
 fn binding_replays_across_publication_paths() {
     let dir = tempfile::tempdir().unwrap();
-    let mut config = StoreConfig::on_disk(dir.path());
+    let mut config = StoreConfig::on_disk(dir.path()).with_ql_consistency(crate::QlConsistency::On);
     config.process_memory_bytes = crate::ProcessMemory::Bytes(0);
     let assertions = format!(
         "{SAME} :B a owl:Class . :q a owl:DatatypeProperty ; rdfs:subPropertyOf :d .
@@ -179,7 +180,10 @@ fn binding_replays_across_publication_paths() {
          :A rdfs:subClassOf _:requiredA . :B rdfs:subClassOf _:requiredB ."
     );
     let mut reversed = raw_quads(&assertions);
-    let first = Arc::new(StoreService::new(StoreConfig::in_memory()).unwrap());
+    let first = Arc::new(
+        StoreService::new(StoreConfig::in_memory().with_ql_consistency(crate::QlConsistency::On))
+            .unwrap(),
+    );
     let mut tx = first.engine().transaction();
     for quad in &reversed {
         tx.insert(quad.as_ref());
@@ -223,7 +227,7 @@ fn binding_replays_across_publication_paths() {
     second.rematerialise(RULES).unwrap();
     second.settle().unwrap();
     drop(second);
-    let reopened = StoreService::new(config).unwrap();
+    let reopened = StoreService::new(config.with_ql_consistency(crate::QlConsistency::On)).unwrap();
     let original = first.engine().snapshot();
     assert_eq!(
         report(&first),
@@ -254,7 +258,9 @@ fn binding_replays_across_publication_paths() {
         ),
     );
     let original_bulk_at = bulk_original.engine().snapshot();
-    let bulk = StoreService::new(StoreConfig::in_memory()).unwrap();
+    let bulk =
+        StoreService::new(StoreConfig::in_memory().with_ql_consistency(crate::QlConsistency::On))
+            .unwrap();
     let input = dir.path().join("assertions.nt");
     let rows = singleton::replay::manifest(&original_bulk_at)
         .into_iter()
@@ -479,7 +485,9 @@ fn alias_supports_match_fresh() {
     let alias = r#":q a owl:DatatypeProperty ; rdfs:subPropertyOf :d .
         :d a owl:DatatypeProperty, owl:FunctionalProperty .
         :a :q "01"^^xsd:integer ; :d "1"^^xsd:integer ."#;
-    let store = StoreService::new(StoreConfig::in_memory()).unwrap();
+    let store =
+        StoreService::new(StoreConfig::in_memory().with_ql_consistency(crate::QlConsistency::On))
+            .unwrap();
     asserted(&store, alias);
     let mut tx = store.engine().transaction();
     let read = tx.pending_snapshot();
@@ -512,7 +520,7 @@ fn write_disposition() {
         owl:onProperty :d ; owl:allValuesFrom xsd:integer ] .
         :d a owl:DatatypeProperty . :a a owl:NamedIndividual, :A .";
     for policy in [UndecidedPolicy::Mark, UndecidedPolicy::Refuse] {
-        let mut config = StoreConfig::in_memory();
+        let mut config = StoreConfig::in_memory().with_ql_consistency(crate::QlConsistency::On);
         config.gates_undecided = policy;
         let store = store(config, axioms);
         let writer = pipeline(&store);
@@ -718,7 +726,9 @@ fn a_mismatched_model_reports_undecided() {
 /// authority can read their identity.
 #[test]
 fn a_fact_write_respects_unavailable_identity_evidence() {
-    let store = StoreService::new(StoreConfig::in_memory()).unwrap();
+    let store =
+        StoreService::new(StoreConfig::in_memory().with_ql_consistency(crate::QlConsistency::On))
+            .unwrap();
     asserted(
         &store,
         r#":q a owl:DatatypeProperty ; rdfs:subPropertyOf :d .

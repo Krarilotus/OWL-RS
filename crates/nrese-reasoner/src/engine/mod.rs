@@ -107,6 +107,7 @@ impl Program {
     /// outside OWL 2. RL still checks them under its RDF-based rule semantics.
     fn lexical_invalidity_clashes(&self) -> bool {
         self.program.base() != Some(crate::rulesets::Ruleset::Owl2Ql)
+            || self.program.has_closure_denials()
     }
 
     /// The list vocabulary by `snapshot`'s ids: an IRI it doesn't hold gets an id no statement

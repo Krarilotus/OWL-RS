@@ -94,19 +94,14 @@ impl StoreService {
         // Under owl2-dl, one dl.timeout from the call, the caller's conversion of its program
         // included.
         let from_the_call = Deadline::after(self.config().dl.timeout);
-        let program = program.into();
+        let program = self.program(program.into());
         // One version for the whole answer: its record says whether its closure is
         // `program`'s, its consistency and its mode, and every read is of it.
         let at = self.engine().snapshot();
         let record = Certificate::record(&at).filter(|c| c.exact);
         let premise = Certificate::assessment(&at, self.config().replica).premise();
-        let (hide, compact) = (
-            self.config().hide_unnamed_classes,
-            self.config().equality_compact,
-        );
-        let nil = || crate::reasoning_state::nil_equated(&at);
         if premise == Premise::Unassessed
-            || !record.is_some_and(|c| c.state.is_current_with(&program, hide, compact, nil))
+            || !record.is_some_and(|c| self.program_is_current_at(&c.state, &program, &at))
         {
             return Err(StoreError::Configuration(format!(
                 "the inferred statements aren't {}'s closure: rematerialise first",
@@ -157,6 +152,19 @@ impl StoreService {
                 return Err(StoreError::Configuration(
                     "OWL 2 QL entailment is available on the primary".to_owned(),
                 ));
+            }
+            if !self.assesses_ql(Ruleset::Owl2Ql.name()) {
+                let rules = if premise == Premise::HeldInconsistent
+                    || matches!(consistency, crate::ConsistencyStatus::Inconsistent { .. })
+                {
+                    RulesEntailment::InconsistentPremise
+                } else {
+                    RulesEntailment::Undecided("consistency not assessed".to_owned())
+                };
+                return self
+                    .assess(decided, Evidence::RulesEntailment(rules))
+                    .entailment()
+                    .map(|answer| (answer, Duration::ZERO));
             }
             let ql = crate::service::PublicationBasis::ql_at(at).map(AsRef::as_ref);
             match ql {

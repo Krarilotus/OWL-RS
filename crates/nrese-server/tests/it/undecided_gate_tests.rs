@@ -3,7 +3,7 @@ use axum::http::{Method, Request, StatusCode};
 use nrese_reasoner::{ReasonerConfig, ReasoningMode};
 use nrese_server::config::ServerConfig;
 use nrese_server::policy::PolicyConfig;
-use nrese_store::{StoreConfig, UndecidedPolicy};
+use nrese_store::{QlConsistency, StoreConfig, UndecidedPolicy};
 use serde_json::{Value, json};
 use tower::util::ServiceExt;
 
@@ -54,7 +54,7 @@ const CLASH: &str = r#"
 
 fn app(config: StoreConfig, mode: ReasoningMode) -> TestResult<axum::Router> {
     test_app_with_store_config(
-        config,
+        config.with_ql_consistency(QlConsistency::On),
         PolicyConfig::default(),
         ReasonerConfig::for_mode(mode),
     )
@@ -329,7 +329,7 @@ async fn consistency_reason_composes_and_survives_the_cache() -> TestResult {
     let state = test_state_with_store_config(
         StoreConfig {
             query_cache_bytes: 1 << 20,
-            ..StoreConfig::in_memory()
+            ..StoreConfig::in_memory().with_ql_consistency(QlConsistency::On)
         },
         PolicyConfig::default(),
         ReasonerConfig::for_mode(ReasoningMode::Owl2Ql),
@@ -441,7 +441,7 @@ write = ["urn:allowed"]
 "#,
     )?;
     test_app_with_store_config(
-        config,
+        config.with_ql_consistency(QlConsistency::On),
         policy,
         ReasonerConfig::for_mode(ReasoningMode::Owl2Ql),
     )

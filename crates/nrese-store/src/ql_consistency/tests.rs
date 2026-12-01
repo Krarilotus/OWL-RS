@@ -630,7 +630,7 @@ fn a_schema_write_reports_assessment_memory() {
 
     let store = StoreService::new(StoreConfig {
         process_memory_bytes: crate::ProcessMemory::Bytes(0),
-        ..StoreConfig::in_memory()
+        ..StoreConfig::in_memory().with_ql_consistency(crate::QlConsistency::On)
     })
     .unwrap();
     let mut input = ":Item a owl:Class . ".to_owned();
@@ -652,12 +652,18 @@ fn a_schema_write_reports_assessment_memory() {
     }
     let budget = Arc::new(Budget::new(64 << 10));
     drop(tx.pending_snapshot_within(&budget).unwrap());
+    let ruleset = Some(nrese_reasoner::rulesets::Ruleset::Owl2Ql);
     assert!(matches!(
-        store.ql_candidate(&tx, &budget, AssessmentStop::new(&|| true, &|| false)),
+        store.ql_candidate(ruleset, &tx, &budget, || AssessmentStop::new(
+            &|| true,
+            &|| false
+        )),
         Err(StoreError::MaterialisationCancelled)
     ));
     let assessment = store
-        .ql_candidate(&tx, &budget, AssessmentStop::new(&|| false, &|| false))
+        .ql_candidate(ruleset, &tx, &budget, || {
+            AssessmentStop::new(&|| false, &|| false)
+        })
         .expect("memory refusal in the fresh candidate produces a verdict")
         .expect("QL candidate");
     assert_eq!(assessment.verdict(), Verdict::Undecided);

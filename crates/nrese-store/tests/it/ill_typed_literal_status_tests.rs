@@ -47,7 +47,9 @@ fn mode(ruleset: &str) -> ReasoningMode {
 }
 
 fn open(ruleset: &str, dir: Option<&Path>) -> MutationPipeline {
-    let config = dir.map_or_else(StoreConfig::in_memory, StoreConfig::on_disk);
+    let config = dir
+        .map_or_else(StoreConfig::in_memory, StoreConfig::on_disk)
+        .with_ql_consistency(nrese_store::QlConsistency::On);
     let store = Arc::new(StoreService::new(config).expect("store"));
     over(&store, ruleset)
 }

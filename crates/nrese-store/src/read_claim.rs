@@ -105,6 +105,7 @@ impl Claim {
                         | DL_CLASH
                         | QL_CLASH
                         | QL_SCOPE_HOLD
+                        | QL_NOT_ASSESSED
                 ) || (r.source == "consistency"
                     && (r.text.starts_with(QL_UNDECIDED)
                         || r.text.starts_with(QL_PREMISE_UNDECIDED)))
@@ -198,6 +199,8 @@ pub(crate) enum RulesEntailment {
     Undecided(String),
 }
 
+const QL_NOT_ASSESSED: &str = "consistency-not-assessed";
+
 impl StoreService {
     pub(crate) fn assess(&self, at: Revision<'_>, evidence: Evidence<'_>) -> Claim {
         let snapshot = at.snapshot();
@@ -224,6 +227,12 @@ impl StoreService {
             }
             _ => false,
         };
+        let ql_not_assessed = !restricted
+            && !dl_query
+            && !self.config.replica
+            && super::Certificate::of(basis).is_some_and(|record| {
+                !record.dl && record.uses_owl2_ql() && !self.assesses_ql(&record.state.ruleset)
+            });
         let mut entailment = None;
         let mut entailment_certificates = Vec::new();
         let mut dl_answer = None;
@@ -294,11 +303,11 @@ impl StoreService {
                 (Some(status), ConsistencyStatus::Unknown, Some(verdict))
             }
             Evidence::Printed { query, mut status } => {
-                status.regime = Some(if ql.is_some() {
-                    nrese_sparql::Regime::Owl2Ql
-                } else {
-                    nrese_sparql::Regime::Owl2Rl
-                });
+                status.regime = Some(
+                    super::Certificate::of(basis).map_or(nrese_sparql::Regime::Owl2Rl, |record| {
+                        nrese_sparql::Regime::of_ruleset(&record.state.ruleset)
+                    }),
+                );
                 let reads = crate::dl::query::Reads::default();
                 crate::dl::query::certify_report(
                     Some(&mut status),
@@ -310,7 +319,11 @@ impl StoreService {
                 if let Some(ql) = ql {
                     ql.mark(basis, &mut status, (query, &reads));
                 }
-                (Some(status), ConsistencyStatus::Unknown, None)
+                (
+                    Some(status),
+                    ql.map_or(ConsistencyStatus::Unknown, |ql| ql.status()),
+                    None,
+                )
             }
             Evidence::Publication(verdict) => (None, self.consistency_at(snapshot, None), verdict),
             Evidence::RulesEntailment(evidence) => {
@@ -399,6 +412,10 @@ impl StoreService {
         }
         let dl_clash = matches!(claim.dl_verdict, Some(Verdict::Inconsistent));
         let lowers = claim.reported && (query.is_some() || printing.is_some());
+        let skipped = lowers && ql_not_assessed && claim.regime.is_some();
+        if skipped && !clash && !base.held {
+            claim.consistency = ConsistencyStatus::NotAssessed;
+        }
         let ql_reason = ql.and_then(|ql| match ql.decision {
             crate::ql_consistency::Decision::Inconsistent(_) => {
                 Some(if restricted { QL_SCOPE_HOLD } else { QL_CLASH }.to_owned())
@@ -427,6 +444,8 @@ impl StoreService {
             Some(RULES_CLASH)
         } else if clash || dl_clash {
             Some(CLASH)
+        } else if skipped {
+            Some(QL_NOT_ASSESSED)
         } else {
             None
         };
@@ -444,7 +463,7 @@ impl StoreService {
                     claim.note(source, QL_SCOPE_HOLD);
                 }
                 claim.lower(source, reason);
-                if newly_incomplete || reason == QL_SCOPE_HOLD {
+                if newly_incomplete || matches!(reason, QL_SCOPE_HOLD | QL_NOT_ASSESSED) {
                     let reads = crate::dl::query::Reads::default();
                     if let Some(query) = query.or(printing.map(|query| (query, &reads))) {
                         crate::dl::query::negation_rule(&mut claim.status, query, "consistency");
@@ -463,6 +482,7 @@ impl StoreService {
                 Some(QL_CLASH) => 6,
                 Some(QL_SCOPE_HOLD) => 7,
                 Some(reason) if reason.starts_with(QL_UNDECIDED) => 8,
+                Some(QL_NOT_ASSESSED) => 9,
                 Some(_) => 1,
                 None => 0,
             });

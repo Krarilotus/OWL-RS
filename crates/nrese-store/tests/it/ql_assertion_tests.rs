@@ -37,7 +37,7 @@ fn ask(
         equality_by_representatives: equality != "replicate",
         equality_compact: equality == "compact",
         ql_rewriting: ql,
-        ..in_memory_store_config()
+        ..in_memory_store_config().with_ql_consistency(nrese_store::QlConsistency::On)
     })
     .expect("store");
     let pipeline = MutationPipeline::new(

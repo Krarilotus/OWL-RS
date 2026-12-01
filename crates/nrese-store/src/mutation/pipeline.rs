@@ -55,7 +55,10 @@ impl Drop for MutationPipeline {
 
 impl MutationPipeline {
     pub fn new(store: Arc<StoreService>, reasoner: Arc<ReasonerService>) -> Self {
-        let rules = reasoner.config().materialised_program();
+        let rules = reasoner
+            .config()
+            .materialised_program()
+            .map(|rules| store.program(rules));
         store.use_reasoning_rules(rules.clone());
         store.use_dl(
             reasoner.config().mode().is_dl(),
@@ -343,13 +346,18 @@ impl MutationPipeline {
                         .map_or_else(|| known_error(MutationError::Cancelled), &store_error)
                 })?;
             let rule_violation = !violations.consistent();
+            if self.is_retired() {
+                return Err(known_error(MutationError::Retired));
+            }
+            if ticket.stop_requested() {
+                return Err(known_error(MutationError::Cancelled));
+            }
+            let memory_exceeded = || memory.exceeded();
             let ql_assessment = self
                 .store
-                .ql_candidate(
-                    &tx,
-                    &report_memory,
-                    crate::ql_consistency::AssessmentStop::new(&caller, &|| memory.exceeded()),
-                )
+                .ql_candidate(rules.base(), &tx, &report_memory, || {
+                    crate::ql_consistency::AssessmentStop::new(&caller, &memory_exceeded)
+                })
                 .map_err(|error| match error {
                     StoreError::MaterialisationCancelled if self.is_retired() => {
                         known_error(MutationError::Retired)
@@ -372,6 +380,19 @@ impl MutationPipeline {
             }
             if let Some(ql) = ql {
                 materialisation.consistency = ql.report().clone();
+            } else if rules.base() == Some(nrese_reasoner::rulesets::Ruleset::Owl2Ql)
+                && !self.store.assesses_ql("owl2-ql")
+                && !replica
+                && !self.store.dl().active()
+            {
+                let status = if rule_violation {
+                    crate::ConsistencyStatus::Inconsistent {
+                        violations: violations.at_least(),
+                    }
+                } else {
+                    crate::ConsistencyStatus::NotAssessed
+                };
+                materialisation.consistency = crate::ConsistencyReport::of(status, Vec::new());
             }
             let ql_refusal = ql.and_then(|candidate| {
                 let base = PublicationBasis::ql_at(tx.base()).map(AsRef::as_ref);

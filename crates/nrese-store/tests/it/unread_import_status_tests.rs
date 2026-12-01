@@ -39,7 +39,7 @@ const AXIOM: &str = ":Cat rdfs:subClassOf :Animal .";
 const RULESETS: [&str; 3] = ["owl2-dl", "owl2-ql", "owl2-rl"];
 
 fn open(ruleset: &str) -> MutationPipeline {
-    let mut config = StoreConfig::in_memory();
+    let mut config = StoreConfig::in_memory().with_ql_consistency(nrese_store::QlConsistency::On);
     let mode = match ruleset {
         "owl2-dl" => ReasoningMode::Owl2Dl,
         "owl2-ql" => ReasoningMode::Owl2Ql,

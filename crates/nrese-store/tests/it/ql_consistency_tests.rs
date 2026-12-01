@@ -119,6 +119,7 @@ fn store(ql: QlRewritingMode) -> Arc<StoreService> {
         StoreService::new(StoreConfig {
             ql_rewriting: ql,
             ..crate::support::in_memory_store_config()
+                .with_ql_consistency(nrese_store::QlConsistency::On)
         })
         .expect("store"),
     )
@@ -730,7 +731,7 @@ fn a_replica_follows_its_primary_across_a_declaration() {
         let store = Arc::new(
             StoreService::new(StoreConfig {
                 replica,
-                ..StoreConfig::on_disk(dir)
+                ..StoreConfig::on_disk(dir).with_ql_consistency(nrese_store::QlConsistency::On)
             })
             .expect("store"),
         );
@@ -1146,7 +1147,8 @@ fn ql_class_entailment_uses_the_published_type() {
 #[test]
 fn ql_complement_refuses_on_a_replica() {
     let dir = tempfile::tempdir().unwrap();
-    let mut config = StoreConfig::on_disk(dir.path());
+    let mut config =
+        StoreConfig::on_disk(dir.path()).with_ql_consistency(nrese_store::QlConsistency::On);
     config.process_memory_bytes = nrese_store::ProcessMemory::Bytes(0);
     let mode = ReasoningMode::Owl2Ql;
     {
@@ -1176,7 +1178,8 @@ fn ql_complement_refuses_on_a_replica() {
 #[test]
 fn ql_open_with_an_assessment_memory_stop() {
     let dir = tempfile::tempdir().unwrap();
-    let mut config = StoreConfig::on_disk(dir.path());
+    let mut config =
+        StoreConfig::on_disk(dir.path()).with_ql_consistency(nrese_store::QlConsistency::On);
     config.process_memory_bytes = nrese_store::ProcessMemory::Bytes(0);
     {
         let primary = StoreService::new(config.clone()).unwrap();
