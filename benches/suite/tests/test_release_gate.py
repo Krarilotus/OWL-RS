@@ -1944,6 +1944,8 @@ class Parts(unittest.TestCase):
         log = "\n".join([
             "W3C OWL 2 QL test cases (Direct Semantics): 120 passed, 9 failed (9 expected), 4 skipped; 30 conclusions "
             "asked as queries, 2 through anonymous individuals",
+            "W3C OWL 2 QL test cases (Direct Semantics), assessment Off: 53 passed, 7 failed (7 expected), 2 skipped",
+            "W3C OWL 2 QL test cases (Direct Semantics), assessment On: 55 passed, 5 failed (5 expected), 2 skipped",
             "W3C RDF syntax suites: passed / failed",
             "  untested http://x/y: the test type rdft:X is not run by this runner",
             "  rdf11/rdf-turtle: 290 / 1",
@@ -1966,6 +1968,8 @@ class Parts(unittest.TestCase):
         ])
         counts = gate_module.log_counts(log)
         self.assertEqual(counts["OWL 2 QL"], {"passed": 120, "failed": 0, "known": 9, "skipped": 4})
+        self.assertEqual(counts["OWL 2 QL (Off)"], {"passed": 53, "failed": 0, "known": 7, "skipped": 2})
+        self.assertEqual(counts["OWL 2 QL (On)"], {"passed": 55, "failed": 0, "known": 5, "skipped": 2})
         self.assertEqual(counts["RDF 1.1 syntax"], {"passed": 450, "known": 1, "groups": 2})
         self.assertEqual(counts["RDF 1.2 syntax"], {"passed": 80, "known": 0, "groups": 1})
         self.assertEqual(counts["JSON-LD 1.1"], {"passed": 750, "failed": 0, "skipped": 70, "groups": 2})

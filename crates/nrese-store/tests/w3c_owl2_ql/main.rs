@@ -15,8 +15,8 @@
 //!   negative statements), as in the RL runner.
 //! - Two positive conclusions are bare class expressions. The OWL 2 DL path checks
 //!   those entailments, as in the RL runner.
-//! - The tests the store can't pass are listed in `expected-failures.txt`; the run fails on
-//!   any failure not in the list, and on any listed test that passes.
+//! - Each setting's expected failures are listed beside this runner. The run fails on
+//!   any unlisted failure and on any listed test that passes.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -29,7 +29,7 @@ mod suite;
 
 use suite::{Case, RDF_TYPE, cases, parse_rdf_xml, quoted_entities, suite_path};
 
-const SHARED_FAILURES: &str = include_str!("expected-failures.txt");
+const ON_FAILURES: &str = include_str!("expected-failures.txt");
 const OFF_FAILURES: &str = include_str!("expected-failures-off.txt");
 const OWL: &str = "http://www.w3.org/2002/07/owl#";
 const RDFS: &str = "http://www.w3.org/2000/01/rdf-schema#";
@@ -205,7 +205,7 @@ fn run(
 
 #[test]
 fn w3c_owl2_ql_test_cases() {
-    check_cases(QlConsistency::On, "");
+    check_cases(QlConsistency::On, ON_FAILURES);
 }
 
 #[test]
@@ -213,7 +213,7 @@ fn w3c_owl2_ql_test_cases_at_the_default() {
     check_cases(QlConsistency::Off, OFF_FAILURES);
 }
 
-fn check_cases(setting: QlConsistency, extra_failures: &str) {
+fn check_cases(setting: QlConsistency, expected_failures: &str) {
     let path = suite_path();
     if !path.exists() {
         assert!(
@@ -255,9 +255,8 @@ fn check_cases(setting: QlConsistency, extra_failures: &str) {
             }
         }
     }
-    let expected: BTreeSet<&str> = SHARED_FAILURES
+    let expected: BTreeSet<&str> = expected_failures
         .lines()
-        .chain(extra_failures.lines())
         .map(|line| line.split('#').next().unwrap_or("").trim())
         .filter(|name| !name.is_empty())
         .collect();

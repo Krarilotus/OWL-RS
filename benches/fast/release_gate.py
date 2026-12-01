@@ -1601,9 +1601,10 @@ def log_counts(text: str) -> dict[str, dict]:
             title = None
         elif m := re.match(r"(W3C SHACL[^:]*): (\d+) of (\d+) pass$", line):
             put(m[1].removeprefix("W3C "), "summary", passed=int(m[2]), failed=int(m[3]) - int(m[2]), skipped=0)
-        elif m := re.match(r"W3C (OWL 2 (?:RL|QL))[^:]*: (\d+) passed, (\d+) failed \((\d+) expected\), (\d+) skipped"
+        elif m := re.match(r"W3C (OWL 2 (?:RL|QL))[^:,]*(?:, assessment (Off|On))?: (\d+) passed, (\d+) failed \((\d+) expected\), (\d+) skipped"
                            r"(?:; \d+ conclusions asked as queries, \d+ through anonymous individuals)?$", line):
-            put(m[1], "summary", passed=int(m[2]), failed=int(m[3]) - int(m[4]), known=int(m[4]), skipped=int(m[5]))
+            suite = f"{m[1]} ({m[2]})" if m[2] else m[1]
+            put(suite, "summary", passed=int(m[3]), failed=int(m[4]) - int(m[5]), known=int(m[5]), skipped=int(m[6]))
         elif m := re.match(r"W3C RDFC-1\.0: (\d+) of (\d+) passed$", line):
             put("RDFC-1.0", "summary", passed=int(m[1]), failed=int(m[2]) - int(m[1]))
         elif m := re.match(r"N3 reasoner tests: (\d+) in scope, (\d+) passed; (\d+) out of scope:$", line):
