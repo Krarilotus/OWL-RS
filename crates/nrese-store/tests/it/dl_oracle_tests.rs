@@ -1249,27 +1249,64 @@ fn undecided_verdicts_past_a_fifth_fail_their_family_and_the_total() {
 
 /// - Input: every element is in C0 (`owl:Thing ⊑ C0`), the classes are names with no
 ///   individual, and a union takes the data off the rules route; the read is `?x a C0`.
+/// - Then the same with a data existential, whose invented value leaves owl2-dl's read
+///   unbounded: the decline mustn't depend on the read.
 /// - Expected: owl2-dl proves C0 holds of every element and refuses an exact answer, so
 ///   the case is declined under both regimes, not undecided. It fails first if the store's
 ///   reason no longer reads as [`EVERY_ELEMENT`].
 #[test]
 fn a_read_every_element_answers_is_declined() {
-    let turtle = format!(
+    let base = format!(
         "{HEAD}:C0 a owl:Class . :C2 a owl:Class . :a0 a owl:NamedIndividual . \
          owl:Thing rdfs:subClassOf :C0 . :a0 a :C2 . \
          :Pet rdfs:subClassOf [ owl:unionOf ( :Dog :Cat ) ] . :tib a :Pet ."
     );
+    let invented = format!(
+        "{base} :d a owl:DatatypeProperty . \
+         :a0 a [ a owl:Restriction ; owl:onProperty :d ; owl:someValuesFrom xsd:integer ] ."
+    );
+    let expiry = Expiry::at(std::time::Instant::now() + std::time::Duration::from_secs(120));
+    for (name, turtle) in [
+        ("every-element", &base),
+        ("every-element-invented", &invented),
+    ] {
+        let case = Case {
+            name,
+            turtle,
+            query: "SELECT ?x { ?x a <http://e/C0> }",
+        };
+        let found = verdicts(&case, Relation::Direct, &expiry);
+        assert_eq!(found.len(), 2, "{name}: {found:?}");
+        for (ruleset, verdict) in found {
+            assert!(
+                matches!(verdict, Verdict::Declined(_)),
+                "{name}, {}: {verdict:?}",
+                ruleset.name()
+            );
+        }
+    }
+}
+
+/// - Input: an ill-typed literal (`"x"^^xsd:integer`), which no rule types, so the load is
+///   accepted with its consistency unknown; the read is `?x a C`, which `a` holds.
+/// - Expected: no verdict under either regime. The case with `a` typed `¬C` added is
+///   inconsistent, but so may the case be alone, so that says nothing of the answer.
+#[test]
+fn a_load_of_unknown_consistency_is_undecided() {
+    let turtle = format!(
+        "{HEAD}:C a owl:Class . :d a owl:DatatypeProperty . :a a :C . :a :d \"x\"^^xsd:integer ."
+    );
     let case = Case {
-        name: "every-element",
+        name: "ill-typed",
         turtle: &turtle,
-        query: "SELECT ?x { ?x a <http://e/C0> }",
+        query: "SELECT ?x { ?x a <http://e/C> }",
     };
     let expiry = Expiry::at(std::time::Instant::now() + std::time::Duration::from_secs(120));
     let found = verdicts(&case, Relation::Direct, &expiry);
     assert_eq!(found.len(), 2, "{found:?}");
     for (ruleset, verdict) in found {
         assert!(
-            matches!(verdict, Verdict::Declined(_)),
+            matches!(verdict, Verdict::Undecided(_)),
             "{}: {verdict:?}",
             ruleset.name()
         );
