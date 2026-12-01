@@ -14,7 +14,7 @@ use crate::config::ShaclGate;
 use crate::delta::MutationDeltaPreview;
 use crate::error::StoreError;
 use crate::graph_store::{GraphDeleteReport, GraphTarget, GraphWriteReport, GraphWriteRequest};
-use crate::service::{PublicationBasis, StoreService, severity};
+use crate::service::{ConsistencyReport, PublicationBasis, StoreService, severity};
 use crate::update::{SparqlUpdateRequest, UpdateExecutionReport};
 
 #[cfg(test)]
@@ -392,7 +392,7 @@ impl MutationPipeline {
                 } else {
                     crate::ConsistencyStatus::NotAssessed
                 };
-                materialisation.consistency = crate::ConsistencyReport::of(status, Vec::new());
+                materialisation.consistency = ConsistencyReport::of(status, Vec::new());
             }
             let ql_refusal = ql.and_then(|candidate| {
                 let base = PublicationBasis::ql_at(tx.base()).map(AsRef::as_ref);
