@@ -551,8 +551,8 @@ mod tests {
         let tx = engine.transaction();
         let program = Program::compile(&Ruleset::Owl2Ql.into(), &|term| tx.intern(term));
         assert!(std::ptr::eq::<[super::Rule]>(
-            &program.rules_with(None),
-            &program.rules,
+            &program.rules_with(None)[..],
+            &program.rules[..],
         ));
         for seed in 0..16 {
             for ids in [
