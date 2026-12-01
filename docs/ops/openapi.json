@@ -408,7 +408,7 @@
             "type": "string"
           },
           "origin": {
-            "description": "`asserted`, `inferred`, or `hidden` (asserted in no graph the requester may read).",
+            "description": "`asserted`, `inferred`, or `axiom`.",
             "type": "string"
           },
           "predicate": {
@@ -430,7 +430,7 @@
             ]
           },
           "subject": {
-            "description": "The statement's terms; left out for a `hidden` step.",
+            "description": "The statement's terms.",
             "type": "string"
           }
         },
@@ -4326,7 +4326,7 @@
                 }
               }
             },
-            "description": "The requester doesn't see inferred statements"
+            "description": "Statement explanations require a grant to read every graph (problem type `https://nrese.dev/problems/explanation-needs-every-graph`)"
           },
           "404": {
             "content": {
@@ -4339,7 +4339,7 @@
             "description": "The statement doesn't hold, or reasoning is off; under `owl2-dl`, a statement the rules don't derive is explained by `owl2_dl` (a minimal set of axioms) if OWL 2 DL entails it"
           }
         },
-        "summary": "Why the statement `subj pred obj` (N-Triples terms, as RDF4J's parameters) holds: a\nderivation from asserted statements, the statement first. 404 if it doesn't hold or\nreasoning is off; 403 for users who don't see inferred statements.",
+        "summary": "Why the statement `subj pred obj` (N-Triples terms, as RDF4J's parameters) holds: a\nderivation from asserted statements, the statement first. 404 if it doesn't hold or\nreasoning is off; 403 for users whose grant covers only some graphs.",
         "tags": [
           "reasoning"
         ]
