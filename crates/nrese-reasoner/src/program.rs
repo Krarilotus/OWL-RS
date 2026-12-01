@@ -277,13 +277,7 @@ impl RuleProgram {
     /// part has the equality rules), so queries may rely on it.
     pub fn closes_equality(name: &str) -> bool {
         let base = name.split('+').next().unwrap_or(name);
-        Ruleset::from_name(base).is_some_and(|ruleset| {
-            ruleset
-                .owl_rules()
-                .map_or(ruleset == Ruleset::Owl2Rl, |rules| {
-                    rules.contains(&"eq-rep-s")
-                })
-        })
+        Ruleset::from_name(base).is_some_and(Ruleset::may_equate_literals)
     }
 }
 
