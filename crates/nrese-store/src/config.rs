@@ -180,6 +180,17 @@ pub enum QlConsistency {
     On,
 }
 
+/// The assessment this store can run for the configured ruleset and role.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum QlAssessmentMode {
+    /// The setting is off or this ruleset does not use the assessment.
+    Off,
+    /// The setting is on and this OWL 2 QL primary runs the assessment.
+    On,
+    /// The setting is on and this store is a replica, so the assessment runs only on its primary.
+    PrimaryOnly,
+}
+
 /// When queries get the OWL 2 QL answers through existentials (`reasoner.ql_rewriting`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum QlRewritingMode {
@@ -506,8 +517,21 @@ impl StoreConfig {
         self
     }
 
+    /// Whether this ruleset uses the assessment here or needs a primary to run it.
+    pub(crate) fn ql_assessment_mode(&self, ruleset: &str) -> QlAssessmentMode {
+        if self.ql_consistency == QlConsistency::Off
+            || crate::ql_consistency::QlAssessment::ruleset(ruleset).is_none()
+        {
+            QlAssessmentMode::Off
+        } else if self.replica {
+            QlAssessmentMode::PrimaryOnly
+        } else {
+            QlAssessmentMode::On
+        }
+    }
+
     pub(crate) fn program(&self, program: RuleProgram) -> RuleProgram {
-        program.with_closure_denials(self.replica || self.ql_consistency == QlConsistency::Off)
+        program.with_closure_denials(self.ql_assessment_mode("owl2-ql") != QlAssessmentMode::On)
     }
 
     /// The reasoning identity a primary writes to its marker with this configuration.

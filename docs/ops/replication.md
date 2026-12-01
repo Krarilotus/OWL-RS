@@ -100,3 +100,5 @@ primary, only bulk loads and rematerialisations send replicas back to an image.
 - A replica computes no inferences, so it keeps a closure an older build wrote: after an
   upgrade that changes the reasoning semantics (`reasoning_semantics` on `/version`), start
   it again from an empty data directory.
+  A replica reports the OWL 2 QL identity with assessment off and accepts either primary marker,
+  so a difference due to this setting alone does not require a new image.

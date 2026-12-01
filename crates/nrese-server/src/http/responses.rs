@@ -112,6 +112,7 @@ pub struct VersionResponse {
     pub reasoning_semantic_tier: &'static str,
     /// Ruleset, semantics version and configured reasoning fingerprint from the same
     /// program and store settings that determine the primary's marker.
+    /// A replica reports the OWL 2 QL identity with consistency assessment off.
     pub reasoning_semantics: Option<String>,
     /// What a query without a dataset reads: `default` (the default graph) or `union`
     /// (the merge of all graphs).
