@@ -1409,7 +1409,7 @@ fn dl_answers_agree_with_outside_reasoners() {
                     let got = store(&case.commits(&none), &texts);
                     // The seed's verdicts and its reports' first, every failing row's second
                     // asks among them; then the passing rows' while the seed's bound lasts; then
-                    // the rows and files are written, each with its second asks.
+                    // the files are written, then the rows, each with its second asks.
                     let mut reasks = Reasks::new(&mut again, PASSING_REASKS);
                     let judged = case.seed_verdicts(&picked, &got, &mut reference, &mut reasks);
                     let mut lists = vec![judged.hermit, judged.openllet];
@@ -1464,6 +1464,19 @@ fn dl_answers_agree_with_outside_reasoners() {
                         }
                     }
                     let left_out = reasks.finish(&mut lists);
+                    // The files first: a write that fails stops the seed before its rows count.
+                    for &i in &whole {
+                        let of = |list: &Vec<Verdict>| list.iter().find(|v| v.0 == i).cloned();
+                        let mut verdicts =
+                            of(&lists[0]).map_or(String::new(), |v| case.line("hermit", &v));
+                        if let Some(o) = of(&lists[1]) {
+                            verdicts += &case.line("openllet", &o);
+                        }
+                        case.write(out, i, &BTreeSet::new(), &verdicts, "-whole");
+                    }
+                    for (_, report) in &reports {
+                        case.write_report(out, report, &lists);
+                    }
                     for (h, outcome) in outcomes.iter().enumerate() {
                         let v = &lists[0][h];
                         let (i, class, detail) = (v.0, &v.1, &v.2);
@@ -1483,18 +1496,6 @@ fn dl_answers_agree_with_outside_reasoners() {
                         };
                         let row = format!("{row}\t{detail}; openllet: {second}{cut}");
                         writeln!(summary.lock().expect("summary"), "{row}").expect("summary.tsv");
-                    }
-                    for i in whole {
-                        let of = |list: &Vec<Verdict>| list.iter().find(|v| v.0 == i).cloned();
-                        let mut verdicts =
-                            of(&lists[0]).map_or(String::new(), |v| case.line("hermit", &v));
-                        if let Some(o) = of(&lists[1]) {
-                            verdicts += &case.line("openllet", &o);
-                        }
-                        case.write(out, i, &BTreeSet::new(), &verdicts, "-whole");
-                    }
-                    for (_, report) in &reports {
-                        case.write_report(out, report, &lists);
                     }
                 }
             });
