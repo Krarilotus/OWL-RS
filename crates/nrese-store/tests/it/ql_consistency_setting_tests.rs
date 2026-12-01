@@ -163,3 +163,62 @@ fn ql_assessment_off_keeps_denials_and_annotation_reading() {
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
+
+/// Spec: an unchecked OWL 2 QL marker can supply rows on an off open, and
+/// the first read is capped even before the store registers its program.
+#[test]
+fn ql_assessment_off_caps_the_first_read_after_a_bare_open() {
+    let dir = tempfile::tempdir().expect("directory");
+    let config = || StoreConfig::on_disk(dir.path());
+    {
+        let pipeline = pipeline(config());
+        insert(&pipeline, ":x a :A . :A rdfs:subClassOf :B .").expect("write");
+    }
+    let store = StoreService::new(config()).expect("open without rules");
+    let answer = store
+        .execute_query(&SparqlQueryRequest::all(format!(
+            "{PREFIXES}ASK {{ :x a :B }}"
+        )))
+        .expect("read before registration");
+    let json: serde_json::Value = serde_json::from_slice(&answer.payload).expect("result");
+    assert_eq!(json["boolean"], true);
+    let claim = answer.completeness.expect("a reasoning claim");
+    assert_eq!(claim.as_str(), "sound-only");
+    assert_eq!(claim.consistency_reason(), Some("consistency-not-assessed"));
+    assert_eq!(store.consistency().as_str(), "unknown");
+    assert!(!store.is_quarantined());
+    store.use_reasoning_rules(Some(Ruleset::Owl2Ql.into()));
+    assert!(store.reasoning_is_current(Ruleset::Owl2Ql));
+    assert_eq!(store.consistency().as_str(), "not-assessed");
+}
+
+/// Spec: OWL 2 QL entailment on a matching built closure distinguishes a
+/// proved rules clash from a premise whose consistency was skipped.
+#[test]
+fn ql_assessment_off_entailment_distinguishes_rules_clash_and_skipped_assessment() {
+    use nrese_store::Entailment;
+
+    let pipeline = pipeline(crate::support::in_memory_store_config());
+    let store = pipeline.store();
+    insert(&pipeline, ":x a :A .").expect("write");
+    let result = store.entails(Ruleset::Owl2Ql, &[]);
+    let error = result.expect_err("the clean premise is unassessed");
+    assert!(
+        error.to_string().contains("consistency not assessed"),
+        "{error}"
+    );
+
+    crate::support::load_past_the_pipeline(
+        store,
+        &format!("{PREFIXES}:A owl:disjointWith :B . :x a :A, :B ."),
+    );
+    let error = store
+        .entails(Ruleset::Owl2Ql, &[])
+        .expect_err("the previous closure is stale");
+    assert!(error.to_string().contains("rematerialise first"), "{error}");
+    store.rematerialise(Ruleset::Owl2Ql).expect("rebuild");
+    assert!(matches!(
+        store.entails(Ruleset::Owl2Ql, &[]),
+        Ok(Entailment::InconsistentPremise)
+    ));
+}

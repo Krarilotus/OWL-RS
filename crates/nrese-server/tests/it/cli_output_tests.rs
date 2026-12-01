@@ -153,6 +153,65 @@ fn ql_assessment_setting_controls_load_exit() -> Result<(), Box<dyn std::error::
     Ok(())
 }
 
+/// Spec: the Owl 2 QL startup setting takes its value from the file,
+/// then the environment, then the command line, and rejects invalid input.
+#[test]
+fn ql_consistency_startup_setting_precedence() -> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    let source = dir.path().join("clash.nt");
+    std::fs::write(
+        &source,
+        "<http://www.w3.org/2002/07/owl#Thing> <http://www.w3.org/2000/01/rdf-schema#subClassOf> <http://www.w3.org/2002/07/owl#Nothing> .\n",
+    )?;
+    let config = dir.path().join("server.toml");
+    std::fs::write(&config, "[reasoner]\nql_consistency = \"on\"\n")?;
+    for (name, env, overrides, succeeds, message) in [
+        ("file", None, None, false, "inconsistent"),
+        ("env", Some("off"), None, true, "not-assessed"),
+        (
+            "cli",
+            Some("off"),
+            Some("reasoner.ql_consistency=on"),
+            false,
+            "inconsistent",
+        ),
+        (
+            "invalid",
+            None,
+            Some("reasoner.ql_consistency=sometimes"),
+            false,
+            "sometimes",
+        ),
+    ] {
+        let mut command = nrese(dir.path(), &dir.path().join(name));
+        command
+            .env("NRESE_REASONING_MODE", "owl2-ql")
+            .env_remove("NRESE_QL_CONSISTENCY")
+            .arg("--config")
+            .arg(&config);
+        if let Some(value) = env {
+            command.env("NRESE_QL_CONSISTENCY", value);
+        }
+        if let Some(value) = overrides {
+            command.args(["--set", value]);
+        }
+        let output = run(command.arg("load").arg(&source))?;
+        assert_eq!(
+            output.status.success(),
+            succeeds,
+            "{name}: {}",
+            output.stderr
+        );
+        let text = if succeeds {
+            output.stdout
+        } else {
+            output.stderr
+        };
+        assert!(text.contains(message), "{name}: {text}");
+    }
+    Ok(())
+}
+
 #[cfg(feature = "fault-points")]
 #[test]
 fn published_answer_followup_cli_reports_quarantine_failure()
