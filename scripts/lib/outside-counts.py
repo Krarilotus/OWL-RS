@@ -13,12 +13,13 @@ store declined every write (declined-*), or missing (no row: it never reached th
 case's FAIL and FAIL-one rows, both references against the store, are its disagreements.
 
 A block's run ended cleanly when outside.sh exited 0, or 101 (its test found failing rows) with a
-FAIL, FAIL-one or control-split row in its summary. Anything else (a seed missing, a planted fault
-missed, a key control not established, a crash, a timeout) is an error in either block.
+FAIL, FAIL-one or control-split row in its summary, and every drawn seed has a row. Anything else (a
+seed missing, a planted fault missed, a key control not established, a crash, a timeout) is an error in
+either block: outside.sh's exit when it ended otherwise, else the seeds missing.
 
 The test asks a passing row's disputed questions once more only while its seed's bound lasts; each row's
-detail counts those it left out ("N not reasked", Openllet's too). Each block sums them over its seeds
-(not_reasked, and "N not re-asked" on its line). The count decides nothing.
+detail counts those it left out ("N not reasked", Openllet's and its reports' too). Each block sums them
+over its seeds (not_reasked, and "N not re-asked" on its line). The count decides nothing.
 
 Writes OUT/outside.json and prints one gate-log line per block. The fixed block decides: an error, a
 disagreement, or fewer than half of its drawn cases compared (an empty run) is a failure (exit 1). The
@@ -70,6 +71,8 @@ def block(directory, seeds):
         code = "none"
     failing = any(c[5].startswith("FAIL") or c[5] == "control-split" for r in rows.values() for c in r)
     error = None if code == "0" or (code == "101" and failing) else f"outside.sh exit {code}"
+    if error is None and reasons["missing"]:
+        error = f"{reasons['missing']} seed(s) missing"
     return {"drawn": len(seeds), "first": seeds[0] if seeds else None, "compared": compared,
             "dropped": dict(reasons), "not_reasked": not_reasked, "error": error}, differ
 
