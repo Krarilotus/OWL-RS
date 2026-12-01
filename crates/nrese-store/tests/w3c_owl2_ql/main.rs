@@ -22,7 +22,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use nrese_rdf::{Term, Triple};
 use nrese_reasoner::rulesets::Ruleset;
-use nrese_store::{BulkLoadRequest, GraphTarget, StoreConfig, StoreService};
+use nrese_store::{BulkLoadRequest, GraphTarget, QlConsistency, StoreConfig, StoreService};
 
 #[path = "../w3c_owl2_suite/mod.rs"]
 mod suite;
@@ -109,7 +109,8 @@ fn run(
     let premise = case.premise.as_ref().ok_or("no RDF premise")?;
     let file = dir.join(format!("{stem}.rdf"));
     std::fs::write(&file, quoted_entities(premise)).map_err(|e| e.to_string())?;
-    let store = StoreService::new(StoreConfig::in_memory()).map_err(|e| e.to_string())?;
+    let store = StoreService::new(StoreConfig::in_memory().with_ql_consistency(QlConsistency::On))
+        .map_err(|e| e.to_string())?;
     store
         .bulk_load(&BulkLoadRequest {
             files: vec![file],
