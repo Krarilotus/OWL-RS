@@ -910,9 +910,7 @@ impl StoreService {
     }
 
     pub(crate) fn assesses_ql(&self, ruleset: &str) -> bool {
-        self.config.ql_consistency == crate::QlConsistency::On
-            && !self.config.replica
-            && crate::ql_consistency::QlAssessment::ruleset(ruleset).is_some()
+        self.config.ql_assessment_mode(ruleset) == crate::config::QlAssessmentMode::On
     }
 
     /// The assessment used by the QL gate and recorded if the candidate publishes.

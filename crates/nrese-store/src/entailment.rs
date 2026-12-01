@@ -38,6 +38,7 @@ use nrese_reasoner::{RuleProgram, rulesets::Ruleset};
 use nrese_sparql::{QueryOptions, QueryResults};
 use nrese_sparql_syntax::SparqlParser;
 
+use crate::config::QlAssessmentMode;
 use crate::error::{StoreError, StoreResult};
 use crate::ql_consistency::{Decision as QlDecision, Refutation};
 use crate::service::{Certificate, Evidence, Premise, RulesEntailment, StoreService};
@@ -149,22 +150,22 @@ impl StoreService {
         let decided = crate::dl::query::Revision::Committed(at);
         let rules = if program.base() == Some(Ruleset::Owl2Ql) && dl.is_none() {
             let split = split(conclusion);
+            let assessment = self.config().ql_assessment_mode(Ruleset::Owl2Ql.name());
             if self.config().replica
-                && (self.config().ql_consistency == crate::QlConsistency::On
-                    || !split.refutations.is_empty())
+                && (assessment == QlAssessmentMode::PrimaryOnly || !split.refutations.is_empty())
             {
                 return Err(StoreError::Configuration(
                     "OWL 2 QL entailment is available on the primary".to_owned(),
                 ));
             }
-            if !self.assesses_ql(Ruleset::Owl2Ql.name()) {
+            if assessment != QlAssessmentMode::On {
                 let rules = if premise == Premise::HeldInconsistent
                     || matches!(consistency, crate::ConsistencyStatus::Inconsistent { .. })
                 {
                     RulesEntailment::InconsistentPremise
                 } else {
                     match self.shown_by_rules(at, program, &split, None)? {
-                        RulesEntailment::Closure(false) => {
+                        RulesEntailment::Closure(false) | RulesEntailment::Undecided(_) => {
                             RulesEntailment::Undecided("consistency not assessed".to_owned())
                         }
                         evidence => evidence,
