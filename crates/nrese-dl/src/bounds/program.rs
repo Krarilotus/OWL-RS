@@ -391,7 +391,8 @@ impl Program {
     }
 
     /// Whether a clash-free U1 proves the ontology consistent (PAGOdA, Theorem 5.5 (i)):
-    /// U1 covers every axiom and checks every clause's `⊥`, and nothing was left out.
+    /// U1 covers every axiom but for the values it invents ([`INVENTED_VALUE`]), checks
+    /// every clause's `⊥`, and nothing was left out.
     pub fn proves_consistency(&self) -> bool {
         // An invented value removes no atom, and what could fix it is in `unchecked`.
         let invented = |&(_, why): &(usize, &str)| why == INVENTED_VALUE;
