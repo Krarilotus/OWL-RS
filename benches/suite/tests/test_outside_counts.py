@@ -18,11 +18,13 @@ READS = ("scripts/lib/outside-counts.py",)
 
 
 def summary(directory, rows, code):
-    """A summary.tsv of outside.sh's shape (seed, shape, tags, name, class, outcome, detail), and its exit
-    CODE as scripts/check.sh keeps it (None: no exit kept)."""
+    """A summary.tsv of outside.sh's shape (seed, shape, tags, name, class, outcome, detail; a row's detail
+    is "detail" unless it gives its own), and its exit CODE as scripts/check.sh keeps it (None: no exit
+    kept)."""
     directory.mkdir(parents=True, exist_ok=True)
-    (directory / "summary.tsv").write_text("".join(f"{seed}\tshape\ttags\t{name}\tclass\t{outcome}\tdetail\n"
-                                                   for seed, name, outcome in rows), encoding="utf-8")
+    (directory / "summary.tsv").write_text("".join(f"{seed}\tshape\ttags\t{name}\tclass\t{outcome}\t"
+                                                   f"{detail[0] if detail else 'detail'}\n"
+                                                   for seed, name, outcome, *detail in rows), encoding="utf-8")
     if code is not None:
         (directory / "exit").write_text(f"{code}\n", encoding="utf-8")
 
@@ -54,9 +56,9 @@ class OutsideCounts(unittest.TestCase):
         # Spec: fewer than half of the fixed block's drawn cases compared is an empty run (exit 1); half
         # passes. The fresh block's counts never decide it.
         half = [(0, "q", "pass"), (1, "q", "pass-one"), (2, "q", "reference-undecided"), (3, "w", "declined-x")]
-        code, out, _ = self.counts(half, [])
-        self.assertEqual((code, out["fixed"]["empty"], out["fresh"]["dropped"]), (0, False, {"missing": 2}),
-                         "SPEC outside-floor: half compared, the fresh block empty")
+        code, out, _ = self.counts(half, [(100, "q", "reference-undecided"), (101, "w", "declined-x")])
+        self.assertEqual((code, out["fixed"]["empty"], out["fresh"]["compared"]), (0, False, 0),
+                         "SPEC outside-floor: half compared, the fresh block's none")
         code, out, _ = self.counts(half[1:], [(100, "q", "pass"), (101, "q", "pass")])
         self.assertEqual((code, out["fixed"]["empty"]), (1, True), "SPEC outside-floor: 1 of 4")
 
@@ -71,7 +73,8 @@ class OutsideCounts(unittest.TestCase):
         self.assertEqual((code, out["fixed"]["dropped"], out["fixed"]["disagreements"], out["new_disagreements"]),
                          (0, {"references split": 1}, [], []), f"SPEC outside-split: {said}")
         self.assertEqual(out["fresh"]["dropped"], {"references split": 1}, "SPEC outside-split: the fresh block")
-        code, out, said = self.counts(split + [(1, "type", "FAIL")], [], drawn=3, fixed_exit=101)
+        code, out, said = self.counts(split + [(1, "type", "FAIL")], [(100, "q", "pass"), (101, "q", "pass")],
+                                      drawn=3, fixed_exit=101)
         self.assertEqual((code, out["fixed"]["disagreements"]), (1, [{"seed": 1, "query": "type", "verdict": "FAIL"}]),
                          "SPEC outside-disagreement: a fixed seed's difference is red")
         self.assertIn("disagreements 1", said, "SPEC outside-log")
@@ -103,6 +106,42 @@ class OutsideCounts(unittest.TestCase):
             self.assertIn(f"; ERROR: outside.sh exit {code_kept or 'none'}", said.splitlines()[1], "SPEC outside-log")
         code, out, _ = self.counts(fixed, fresh, fixed_exit=5)
         self.assertEqual((code, out["fixed"]["error"]), (1, "outside.sh exit 5"), "SPEC outside-error: the fixed block")
+
+    def test_a_block_with_a_seed_missing_is_red_whatever_its_exit(self):
+        # Spec (scripts/lib/outside-counts.py, its docs: a block ended cleanly only when every drawn seed has a
+        # row): a seed with no row is an error even where the exit kept is 0, in either block, named by its
+        # count; where outside.sh also ended otherwise (124, over its time), the error keeps the exit's text.
+        fixed = [(s, "q", "pass") for s in range(4)]
+        code, out, said = self.counts(fixed, [(100, "q", "pass")])
+        self.assertEqual((code, out["fresh"]["error"]), (1, "1 seed(s) missing"), f"SPEC outside-missing: {said}")
+        self.assertIn("; ERROR: 1 seed(s) missing", said.splitlines()[1], "SPEC outside-log")
+        code, out, _ = self.counts(fixed[1:], [(100, "q", "pass"), (101, "q", "pass")])
+        self.assertEqual((code, out["fixed"]["error"]), (1, "1 seed(s) missing"), "SPEC outside-missing: the fixed block")
+        code, out, _ = self.counts(fixed, [(100, "q", "pass")], fresh_exit=124)
+        self.assertEqual((code, out["fresh"]["error"]), (1, "outside.sh exit 124"), "SPEC outside-missing: a timeout's text")
+
+    def test_the_questions_left_unasked_are_summed_per_block_and_never_hide_an_error(self):
+        # Spec (the outside test bounds a seed's second asks of passing rows; each row's detail, its own,
+        # Openllet's and its reports', counts what it left out as "N not reasked"): each block's line sums
+        # them over its seeds as "N not re-asked", before any ERROR, and outside.json keeps them as
+        # not_reasked. The count decides nothing: a block that ran to its end stays green with questions
+        # left out, and one that ran out of time (exit 124) stays an error with them. Worked by hand: 3 + 4
+        # + 2 in the fixed block (two rows of seed 0, one giving Openllet's and its reports' too), 0 for a
+        # row that asked all; 5 in the fresh.
+        cut = "store: sound-only [] {}; first asked with 9 questions, 2 reasked alone: same; 3 not reasked"
+        both = ("store: sound-only [] {}; first asked with 9 questions, 4 reasked alone: same; openllet: "
+                "sound-only-missing, first asked with 9 questions, none reasked; 4 not reasked; "
+                "its reports: 2 not reasked")
+        fixed = [(0, "q", "pass", cut), (0, "r", "pass", both), (1, "q", "pass"), (2, "q", "pass"), (3, "q", "pass")]
+        fresh = [(100, "q", "pass", cut.replace("3 not", "5 not")), (101, "q", "pass")]
+        code, out, said = self.counts(fixed, fresh)
+        self.assertEqual((code, out["fixed"].get("not_reasked"), out["fresh"].get("not_reasked")), (0, 9, 5),
+                         f"SPEC outside-not-reasked: {said}")
+        self.assertIn("disagreements 0; 9 not re-asked", said.splitlines()[0], "SPEC outside-log")
+        self.assertTrue(said.splitlines()[1].endswith("new disagreements 0; 5 not re-asked"), "SPEC outside-log")
+        code, out, said = self.counts(fixed, fresh, fresh_exit=124)
+        self.assertEqual((code, out["fresh"]["error"]), (1, "outside.sh exit 124"), "SPEC outside-error: cut and out of time")
+        self.assertIn("; 5 not re-asked; ERROR: outside.sh exit 124", said.splitlines()[1], "SPEC outside-log")
 
 
 if __name__ == "__main__":
