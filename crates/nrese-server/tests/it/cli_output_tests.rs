@@ -255,6 +255,32 @@ fn ql_print_query_uses_the_stored_basis() -> Result<(), Box<dyn std::error::Erro
     Ok(())
 }
 
+/// Spec: the printed query uses OWL 2 RL semantics over a non-QL store,
+/// including inverse properties that the RDFS closure does not derive.
+#[test]
+fn ql_print_query_over_rdfs_reports_owl2_rl() -> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    let data = dir.path().join("data");
+    let source = dir.path().join("facts.nt");
+    std::fs::write(
+        &source,
+        "<urn:p> <http://www.w3.org/2002/07/owl#inverseOf> <urn:q> .\n\
+         <urn:a> <urn:p> <urn:b> .\n",
+    )?;
+    let cli = || {
+        let mut command = nrese(dir.path(), &data);
+        command.env("NRESE_REASONING_MODE", "rdfs");
+        command
+    };
+    let loaded = run(cli().arg("load").arg(source))?;
+    assert!(loaded.status.success(), "{}", loaded.stderr);
+    let printed = run(cli().args(["print-query", "ASK { <urn:b> <urn:q> <urn:a> }"]))?;
+    assert!(printed.status.success(), "{}", printed.stderr);
+    let header = printed.stdout.lines().next().unwrap();
+    assert!(header.contains("; regime=owl2-rl"), "{header}");
+    Ok(())
+}
+
 /// Spec: the Owl 2 QL startup setting takes its value from the file,
 /// then the environment, then the command line, and rejects invalid input.
 #[test]
