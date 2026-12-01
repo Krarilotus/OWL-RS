@@ -118,6 +118,41 @@ fn ql_load_exits_with_its_owl_verdict() -> Result<(), Box<dyn std::error::Error>
     Ok(())
 }
 
+/// Spec: a default OWL 2 QL load reports a skipped assessment and succeeds.
+/// Enabling assessment makes the same QL-only clash fail the load.
+#[test]
+fn ql_assessment_setting_controls_load_exit() -> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    let source = dir.path().join("empty-domain.nt");
+    std::fs::write(
+        &source,
+        "<http://www.w3.org/2002/07/owl#Thing> <http://www.w3.org/2000/01/rdf-schema#subClassOf> <http://www.w3.org/2002/07/owl#Nothing> .\n",
+    )?;
+    let default = run(nrese(dir.path(), &dir.path().join("off"))
+        .env("NRESE_REASONING_MODE", "owl2-ql")
+        .env_remove("NRESE_QL_CONSISTENCY")
+        .arg("load")
+        .arg(&source))?;
+    assert!(default.status.success(), "{}", default.stderr);
+    assert!(
+        default.stdout.contains("consistency: not-assessed"),
+        "{}",
+        default.stdout
+    );
+    let enabled = run(nrese(dir.path(), &dir.path().join("on"))
+        .env("NRESE_REASONING_MODE", "owl2-ql")
+        .env("NRESE_QL_CONSISTENCY", "on")
+        .arg("load")
+        .arg(&source))?;
+    assert!(!enabled.status.success(), "{}", enabled.stdout);
+    assert!(
+        enabled.stderr.contains("inconsistent"),
+        "{}",
+        enabled.stderr
+    );
+    Ok(())
+}
+
 #[cfg(feature = "fault-points")]
 #[test]
 fn published_answer_followup_cli_reports_quarantine_failure()
