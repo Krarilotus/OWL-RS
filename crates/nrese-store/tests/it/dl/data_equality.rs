@@ -1,4 +1,4 @@
-//! The upper bound and the data values it invents (D16-1368). U1 has no theory of data values:
+//! The upper bound and the data values it invents. U1 has no theory of data values:
 //! a data existential over a range that isn't an enumeration derives a Skolem constant, and the
 //! heads over values (a data range, an equality or exclusion of values, a data at-most) are
 //! dropped. Any of those can fix the invented value to one of the data's literals, or to two,
