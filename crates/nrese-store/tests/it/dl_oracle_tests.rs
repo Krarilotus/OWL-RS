@@ -10,9 +10,12 @@
 //! - a miss that remains comes through anonymous individuals (the I24b ledger);
 //! - one that goes away is a named individual's (the I24c classification).
 //!
-//! When owl2-dl can't decide (an error under `Exact`, a fact it can't settle, a deadline),
-//! the case has no verdict. That is never agreement. Where it proves it can't answer
-//! exactly, the case is declined, and says nothing of `complete`.
+//! owl2-dl's certain answers come by refutation: a tuple is certain where the case with its
+//! negation committed is inconsistent, which owl2-dl's commit gate decides with the DL
+//! engines, whether or not its upper bound bounds the read ([`certain_by_refutation`]).
+//! When owl2-dl can't decide (a refutation it can't settle, a deadline), the case has no
+//! verdict. That is never agreement. Where its read proves it can't answer exactly, the
+//! case is declined, and says nothing of `complete`.
 
 use std::collections::BTreeSet;
 
@@ -179,6 +182,199 @@ fn certain(
     }
 }
 
+/// The DL store's configuration for `time`: the tableau's node and branch budgets decide;
+/// past them it can't decide, never agrees. What is left of the deadline only stops a hung
+/// task.
+fn dl_config(time: std::time::Duration) -> nrese_store::DlConfig {
+    nrese_store::DlConfig {
+        timeout: Some(time),
+        max_nodes: Some(100_000),
+        max_branch_points: Some(100_000),
+        ..nrese_store::DlConfig::default()
+    }
+}
+
+/// Whether the case's statements with `negation` added are inconsistent under owl2-dl: a
+/// fresh store commits both at once, and its commit gate decides. Refused as inconsistent:
+/// `true`; accepted with consistency decided: `false`; anything else, `Err` with why.
+fn refuted(parsed: &Parsed, negation: &str, expiry: &Expiry) -> Result<bool, String> {
+    let time = left(expiry.deadline).ok_or("the deadline passed")?;
+    if expiry.cancel.is_cancelled() {
+        return Err("the run's expiry fired".to_owned());
+    }
+    let dl = crate::dl::pipeline_with(dl_config(time));
+    let text = format!("{}\n{negation}", parsed.lines.join("\n"));
+    match crate::dl::insert(&dl, &text) {
+        Err(nrese_store::MutationError::Rejected(r))
+            if r.kind == nrese_store::RejectKind::Inconsistent =>
+        {
+            Ok(true)
+        }
+        Err(e) => Err(format!("refutation: {e}")),
+        Ok(revision) => match dl.store().dl().status() {
+            Some(s)
+                if s.revision == revision
+                    && s.consistency.verdict == nrese_store::dl::Verdict::Consistent =>
+            {
+                Ok(false)
+            }
+            other => Err(format!("refutation: accepted, {other:?}")),
+        },
+    }
+}
+
+/// `query`'s certain answers by refutation. The query is a tree of class and object-property
+/// atoms, rooted at `SELECT ?x`'s variable or at an ASK's individual; it rolls up to a class
+/// `C_q` at its root, and a candidate (each named individual, or the ASK's) is a certain
+/// answer where the case with it typed `¬C_q` is inconsistent. `Err` where one can't be
+/// decided, or the query is no such tree.
+fn certain_by_refutation(
+    parsed: &Parsed,
+    query: &str,
+    expiry: &Expiry,
+) -> Result<BTreeSet<String>, String> {
+    let shape = || format!("not a tree query of class and property atoms: {query}");
+    let (_, body) = query.split_once('{').ok_or_else(shape)?;
+    let (body, _) = body.rsplit_once('}').ok_or_else(shape)?;
+    let atoms: Vec<[&str; 3]> = (body.split(" . "))
+        .map(|a| {
+            a.split_whitespace()
+                .collect::<Vec<_>>()
+                .try_into()
+                .map_err(|_| shape())
+        })
+        .collect::<Result<_, _>>()?;
+    let select = query.trim_start().starts_with("SELECT");
+    let nodes = atoms
+        .iter()
+        .flat_map(|[s, p, o]| [Some(*s), (*p != "a").then_some(*o)]);
+    let root = match select {
+        true => query.split_whitespace().nth(1).ok_or_else(shape)?,
+        false => nodes
+            .flatten()
+            .find(|t| t.starts_with('<'))
+            .ok_or_else(shape)?,
+    };
+    let mut used = vec![false; atoms.len()];
+    let c_q =
+        roll(&atoms, root, root, &mut used, &mut BTreeSet::new()).map_err(|e| e + ": " + query)?;
+    if used.contains(&false) {
+        return Err(shape());
+    }
+    let candidates: Vec<String> = match select {
+        true => parsed
+            .individuals
+            .iter()
+            .map(|a| format!("<{a}>"))
+            .collect(),
+        false => vec![root.to_owned()],
+    };
+    let mut rows = BTreeSet::new();
+    for a in candidates {
+        let negation = format!("{a} <{RDF_TYPE}> [ a <{OWL}Class> ; <{OWL}complementOf> {c_q} ] .");
+        if refuted(parsed, &negation, expiry)? {
+            let iri = serde_json::Value::from(&a[1..a.len() - 1]);
+            rows.insert(match select {
+                true => format!("{}={iri}", &root[1..]),
+                false => "true".to_owned(),
+            });
+        }
+    }
+    Ok(rows)
+}
+
+/// The class `node` stands for in the tree of `atoms` rooted at `root`: its classes, and an
+/// existential per edge not yet `used` (an inverse one where `node` is the object). Another
+/// individual is a nominal; the root, met again, is one too. A variable met twice is a cycle.
+fn roll(
+    atoms: &[[&str; 3]],
+    node: &str,
+    root: &str,
+    used: &mut [bool],
+    seen: &mut BTreeSet<String>,
+) -> Result<String, String> {
+    let nominal = |a: &str| format!("[ a <{OWL}Class> ; <{OWL}oneOf> ( {a} ) ]");
+    if !seen.insert(node.to_owned()) {
+        return Err(format!("a cycle at {node}"));
+    }
+    let mut parts = Vec::new();
+    if node != root && node.starts_with('<') {
+        parts.push(nominal(node));
+    }
+    for (i, &[s, p, o]) in atoms.iter().enumerate() {
+        if used[i] || (s != node && o != node) {
+            continue;
+        }
+        used[i] = true;
+        if p == "a" {
+            parts.push(o.to_owned());
+            continue;
+        }
+        let (property, next) = match s == node {
+            true => (p.to_owned(), o),
+            false => (format!("[ <{OWL}inverseOf> {p} ]"), s),
+        };
+        let filler = match next == root && root.starts_with('<') {
+            true => nominal(root),
+            false => roll(atoms, next, root, used, seen)?,
+        };
+        parts.push(format!(
+            "[ a <{OWL}Restriction> ; <{OWL}onProperty> {property} ; <{OWL}someValuesFrom> {filler} ]"
+        ));
+    }
+    Ok(match parts.len() {
+        0 => format!("<{OWL}Thing>"),
+        1 => parts.remove(0),
+        _ => format!(
+            "[ a <{OWL}Class> ; <{OWL}intersectionOf> ( {} ) ]",
+            parts.join(" ")
+        ),
+    })
+}
+
+/// Whether the old oracle (owl2-dl's read path) runs beside the refutation and the two certain
+/// sets are compared wherever the old one decides (`NRESE_ORACLE_CROSS_CHECK=1`): the
+/// refutation's acceptance, once. Each case prints a `CROSS` line; a difference is counted in
+/// [`CROSS_DIFFERS`], which the tests assert is none.
+fn cross_check() -> bool {
+    std::env::var("NRESE_ORACLE_CROSS_CHECK").is_ok_and(|v| v == "1")
+}
+
+static CROSS_DIFFERS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// In cross-check mode, the old oracle's `old` set (`Err` where it can't decide) against the
+/// refutation's `new` one, for `what` of `case`.
+fn cross<T: PartialEq + std::fmt::Debug>(
+    case: &Case,
+    what: &str,
+    old: &Result<T, String>,
+    new: &Result<T, String>,
+) {
+    let line = match (old, new) {
+        (Ok(o), Ok(n)) if o == n => "same".to_owned(),
+        (Ok(o), Ok(n)) => {
+            CROSS_DIFFERS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            format!(
+                "DIFFERS old {o:?} new {n:?}\n{}\n{}",
+                case.query, case.turtle
+            )
+        }
+        (Ok(_), Err(e)) => format!("new-undecided {e}"),
+        (Err(e), Ok(_)) => format!("old-undecided {}", e.chars().take(120).collect::<String>()),
+        (Err(_), Err(_)) => "both-undecided".to_owned(),
+    };
+    eprintln!("CROSS {what} {}: {line}", case.name);
+}
+
+/// In cross-check mode, no difference between the old oracle and the refutation.
+fn assert_no_cross_difference() {
+    let differs = CROSS_DIFFERS.load(std::sync::atomic::Ordering::SeqCst);
+    assert!(
+        !cross_check() || differs == 0,
+        "{differs} cross-check difference(s)"
+    );
+}
+
 /// A store's answers as rows: `true` for an ASK that holds, nothing for one that doesn't,
 /// and per solution its bindings, sorted by variable.
 fn rows(json: &[u8]) -> BTreeSet<String> {
@@ -230,31 +426,49 @@ fn left(deadline: std::time::Instant) -> Option<std::time::Duration> {
 /// - its properties between them;
 /// - equality between them.
 ///
-/// `Err` where one can't be decided, or the deadline has passed.
+/// `Err` where one can't be decided, or the deadline has passed. Each fact is decided by
+/// refutation, its negation committed ([`refuted`]): a class's complement, a negative
+/// property assertion, a difference; with `old`, by owl2-dl's read path instead (an ASK).
 fn saturation(
-    dl: &nrese_store::MutationPipeline,
+    old: Option<&nrese_store::MutationPipeline>,
     parsed: &Parsed,
     expiry: &Expiry,
 ) -> Result<Vec<String>, String> {
     let mut facts = Vec::new();
-    let mut ask = |triple: String| -> Result<(), String> {
+    let mut ask = |triple: String, negation: String| -> Result<(), String> {
         left(expiry.deadline).ok_or("the deadline passed")?;
-        if !certain(dl, &format!("ASK {{ {triple} }}"), expiry)?.is_empty() {
+        let holds = match old {
+            Some(dl) => !certain(dl, &format!("ASK {{ {triple} }}"), expiry)?.is_empty(),
+            None => refuted(parsed, &negation, expiry)?,
+        };
+        if holds {
             facts.push(format!("{triple} ."));
         }
         Ok(())
     };
     for a in &parsed.individuals {
         for c in &parsed.classes {
-            ask(format!("<{a}> <{RDF_TYPE}> <{c}>"))?;
+            ask(
+                format!("<{a}> <{RDF_TYPE}> <{c}>"),
+                format!("<{a}> <{RDF_TYPE}> [ a <{OWL}Class> ; <{OWL}complementOf> <{c}> ] ."),
+            )?;
         }
         for p in &parsed.properties {
             for b in &parsed.individuals {
-                ask(format!("<{a}> <{p}> <{b}>"))?;
+                ask(
+                    format!("<{a}> <{p}> <{b}>"),
+                    format!(
+                        "[ a <{OWL}NegativePropertyAssertion> ; <{OWL}sourceIndividual> <{a}> ; \
+                         <{OWL}assertionProperty> <{p}> ; <{OWL}targetIndividual> <{b}> ] ."
+                    ),
+                )?;
             }
         }
         for b in parsed.individuals.iter().filter(|b| *b > a) {
-            ask(format!("<{a}> <{OWL}sameAs> <{b}>"))?;
+            ask(
+                format!("<{a}> <{OWL}sameAs> <{b}>"),
+                format!("<{a}> <{OWL}differentFrom> <{b}> ."),
+            )?;
         }
     }
     Ok(facts)
@@ -273,14 +487,7 @@ pub(crate) fn verdicts(
         return both(Verdict::Undecided("the deadline passed".to_owned()));
     };
     let parsed = parse(case.turtle);
-    // The tableau's node and branch budgets decide: past them it can't decide, never agrees.
-    // What is left of the deadline only stops a hung task.
-    let dl = crate::dl::pipeline_with(nrese_store::DlConfig {
-        timeout: Some(time),
-        max_nodes: Some(100_000),
-        max_branch_points: Some(100_000),
-        ..nrese_store::DlConfig::default()
-    });
+    let dl = crate::dl::pipeline_with(dl_config(time));
     if let Err(e) = crate::dl::insert(&dl, &parsed.lines.join("\n")) {
         // The commit gate names what it found ("violates … consistency check(s)").
         let text = e.to_string();
@@ -290,17 +497,41 @@ pub(crate) fn verdicts(
             false => Verdict::Undecided(format!("load: {e}")),
         });
     }
-    let expected = match certain(&dl, case.query, expiry) {
+    // owl2-dl's read path is asked first, for the one thing only it proves: a read every
+    // element answers declines the case. The certain answers come by refutation, which the
+    // commit gate decides wherever the read path's upper bound can't bound them.
+    let old = certain(&dl, case.query, expiry);
+    if let Err(e) = &old
+        && e.contains(EVERY_ELEMENT)
+    {
+        return both(Verdict::Declined(e.clone()));
+    }
+    let new = certain_by_refutation(&parsed, case.query, expiry);
+    if cross_check() {
+        cross(case, "query", &old, &new);
+    }
+    let expected = match new {
         Ok(rows) => rows,
-        Err(e) if e.contains(EVERY_ELEMENT) => return both(Verdict::Declined(e)),
         Err(e) => return both(Verdict::Undecided(format!("query: {e}"))),
     };
     let facts = match relation {
-        Relation::Direct => Vec::new(),
-        Relation::Claim => match saturation(&dl, &parsed, expiry) {
-            Ok(facts) => facts,
-            Err(e) => return both(Verdict::Undecided(format!("saturation: {e}"))),
-        },
+        Relation::Direct => Ok(Vec::new()),
+        Relation::Claim => {
+            let new = saturation(None, &parsed, expiry);
+            if cross_check() {
+                cross(
+                    case,
+                    "saturation",
+                    &saturation(Some(&dl), &parsed, expiry),
+                    &new,
+                );
+            }
+            new
+        }
+    };
+    let facts = match facts {
+        Ok(facts) => facts,
+        Err(e) => return both(Verdict::Undecided(format!("saturation: {e}"))),
     };
     let saturated = format!("{}\n{}", parsed.lines.join("\n"), facts.join("\n"));
     let mut out = Vec::new();
@@ -501,6 +732,7 @@ fn the_review_fixtures_answer_as_the_dl_oracle() {
         }
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    assert_no_cross_difference();
 }
 
 /// owl2-dl's work stops at the run's deadline, whatever its own timeout leaves (each DL call had a fresh timeout, so one begun before the deadline could run
@@ -765,6 +997,7 @@ fn generated_cases_answer_as_the_dl_oracle() {
     let expiry = Expiry::at(std::time::Instant::now() + std::time::Duration::from_secs(deadline_s));
     if pinned {
         pinned_oracle_witnesses(&expiry);
+        assert_no_cross_difference();
         return;
     }
     let deadline = expiry.deadline;
@@ -845,6 +1078,7 @@ fn generated_cases_answer_as_the_dl_oracle() {
     inconclusive.extend(judge(&counts, deadline));
     assert!(failures.is_empty(), "{}", failures.join("\n\n"));
     assert!(inconclusive.is_empty(), "{}", inconclusive.join("\n"));
+    assert_no_cross_difference();
 }
 
 /// How often a case is drawn again while owl2-dl finds it inconsistent or declines it. About
