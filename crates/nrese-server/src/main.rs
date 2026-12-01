@@ -593,12 +593,12 @@ fn print_query(
         .context("printing the query failed")?
     {
         Printed::Query { text, completeness } => {
-            let completeness = if ql_without_basis {
-                nrese_sparql::Completeness::not_certified()
+            let header = if ql_without_basis {
+                nrese_sparql::Completeness::not_certified().header()
             } else {
-                completeness
+                completeness.header()
             };
-            println!("# NRESE completeness: {}", completeness.header());
+            println!("# NRESE completeness: {header}");
             println!("{text}");
             Ok(())
         }
