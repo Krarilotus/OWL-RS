@@ -1,9 +1,9 @@
 use std::sync::Arc;
 
 use nrese_rdf::{NamedNode, Triple, vocab::owl};
-use nrese_reasoner::{ReasonerConfig, ReasonerService, ReasoningMode};
+use nrese_reasoner::{ReasonerConfig, ReasonerService, ReasoningMode, UserRules};
 
-use super::{StoreService, hooks};
+use super::{Certificate, Literal, PublicationBasis, StoreService, hooks};
 use crate::{
     CancellationToken, MutationPipeline, QlRewritingMode, SparqlQueryRequest, SparqlUpdateRequest,
     StatementOp, StatementsRequest, StoreConfig, StoreError,
@@ -12,6 +12,84 @@ use crate::{
 const PREFIXES: &str = "PREFIX : <http://example.com/> \
     PREFIX owl: <http://www.w3.org/2002/07/owl#> \
     PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#> ";
+
+// Pipeline registration reissues the read basis at the current revision, vouching
+// for the materialised stack when its program matches.
+#[test]
+fn registration_preserves_the_published_stack_and_verdict() {
+    let rule = "{ ?x <http://e/alias> ?y } => { ?x <http://www.w3.org/2002/07/owl#sameAs> ?y } .";
+    let user = UserRules::n3("rules.n3", rule).expect("valid user rules");
+    for mode in ReasoningMode::REASONING
+        .into_iter()
+        .chain([ReasoningMode::Custom, ReasoningMode::Disabled])
+    {
+        let custom = mode == ReasoningMode::Custom;
+        let rules = custom.then(|| Arc::new(user.clone()));
+        let config = ReasonerConfig::for_mode(mode).with_rules(rules).unwrap();
+        let program = config.materialised_program();
+        let reasoner = Arc::new(ReasonerService::new(config));
+        let config = StoreConfig::in_memory().with_ql_consistency(crate::QlConsistency::On);
+        let store = Arc::new(StoreService::new(config).expect("store"));
+        if let Some(program) = &program {
+            store
+                .rematerialise(program.clone())
+                .expect("materialised stack");
+        }
+        let base = store.engine.snapshot();
+        let initial = PublicationBasis::of(&base).expect("initial basis");
+        let (mut previous_id, mut epoch) = (initial.id, initial.generation.epoch);
+        let closes = matches!(
+            mode,
+            ReasoningMode::RdfsPlus | ReasoningMode::OwlHorst | ReasoningMode::Owl2Rl
+        );
+        let expected = program.as_ref().map(|_| closes || custom);
+        for _ in 0..2 {
+            let _pipeline = MutationPipeline::new(Arc::clone(&store), Arc::clone(&reasoner));
+            let installed = store.engine.snapshot();
+            let basis = PublicationBasis::of(&installed).expect("registered basis");
+            assert_ne!(basis.id, previous_id, "{mode:?}");
+            assert_eq!(basis.generation.epoch, epoch + 1, "{mode:?}");
+            (previous_id, epoch) = (basis.id, basis.generation.epoch);
+            assert_eq!(basis.generation.ever, expected.is_some(), "{mode:?}");
+            assert_eq!(installed.revision(), base.revision(), "{mode:?}");
+            assert_eq!(installed.asserted_identity(), base.asserted_identity());
+            let ql = |basis: &PublicationBasis| basis.ql.as_ref().map(Arc::as_ptr);
+            assert_eq!(ql(basis), ql(initial), "{mode:?}");
+            assert_eq!(basis.ql_identity, initial.ql_identity, "{mode:?}");
+            assert_eq!(basis.ql_held, initial.ql_held, "{mode:?}");
+            assert_eq!(basis.dl_route, (false, false), "{mode:?}");
+            assert!(basis.dl_status.lock().unwrap().is_none());
+            assert!(basis.upper.lock().unwrap().is_none());
+            assert!(basis.left_out.lock().unwrap().is_none());
+            assert!(basis.omission.lock().unwrap().is_none());
+            assert_eq!(store.published_receipt().kind(), crate::ReceiptKind::Off);
+            let capability = basis
+                .generation
+                .rules
+                .as_ref()
+                .map(|p| p.may_equate_literals());
+            assert_eq!(capability, expected, "{mode:?}");
+            assert_eq!(basis.certificate.is_some(), expected.is_some(), "{mode:?}");
+            if let Some(c) = Certificate::record(&installed) {
+                let before = Certificate::record(&base).expect("materialised certificate");
+                assert_eq!(c.state, before.state, "{mode:?}");
+                assert!(c.exact && c.vouched && c.checked && c.rebuilt_here && c.assessed);
+                assert!(!c.held && !c.dl && !c.user_rules && c.ill_typed.is_none());
+                assert_eq!(c.literal, Literal::Clear, "{mode:?}");
+                assert_eq!(c.ql.is_some(), before.ql.is_some(), "{mode:?}");
+                assert_eq!(c.equality_closed, closes, "{mode:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn registration_with_dl_off_does_not_read_dl_memory_capacity() {
+    let store = StoreService::new(StoreConfig::in_memory())
+        .expect("store")
+        .with_capacity(|| panic!("DL off read process memory capacity"));
+    store.use_dl(false, false);
+}
 
 fn pipeline(mode: ReasoningMode, data: &str) -> MutationPipeline {
     let config = StoreConfig::in_memory().with_ql_consistency(crate::QlConsistency::On);
