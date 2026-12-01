@@ -1764,6 +1764,10 @@ fn plan_status_built(
         ));
         return status;
     }
+    // Before every path below: none of them holds where U1 doesn't bound the answers.
+    if let Some(why) = &view.unavailable {
+        status.add(why.clone());
+    }
     if let Some(what) = untyped_same_as(prepared.query(), view) {
         status.add(format!("the query reads {what}: {DENIED}"));
         return status;
@@ -1780,8 +1784,7 @@ fn plan_status_built(
         status.path("closed-predicates");
         return status;
     }
-    if let Some(why) = &view.unavailable {
-        status.add(why.clone());
+    if view.unavailable.is_some() {
         return status;
     }
     status.add(
@@ -1936,6 +1939,10 @@ fn decide_answers(
         ));
         return Ok(status.stream(lower_view(view)));
     }
+    // Before every path below: none of them holds where U1 doesn't bound the answers.
+    if let Some(why) = &view.unavailable {
+        status.add(why.clone());
+    }
     if let Some(what) = untyped_same_as(prepared.query(), view) {
         status.add(format!("the query reads {what}: {DENIED}"));
         return Ok(status.stream(lower_view(view)));
@@ -1963,8 +1970,7 @@ fn decide_answers(
         #[cfg(not(debug_assertions))]
         return Ok(status.stream(lower_view(view)));
     }
-    if let Some(why) = &view.unavailable {
-        status.add(why.clone());
+    if view.unavailable.is_some() {
         return Ok(status.stream(lower_view(view)));
     }
     if mode == DlAnswers::Sound {

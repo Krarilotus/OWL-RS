@@ -291,8 +291,8 @@ pub struct Program {
     /// Clauses (by index into [`nrese_owl::Normalised::clauses`]) whose datatype
     /// conditions U1 doesn't check, and why: U1 has no theory of data ranges, so a
     /// contradiction they hold derives no clash. Only [`Program::proves_consistency`]
-    /// depends on this: a clause whose dropped heads could fix a value U1 invents has its
-    /// axioms in [`Program::incomplete`] too.
+    /// depends on this. The answers U1 misses where a dropped head fixes a value U1 invents
+    /// are covered by the clause that invents it: its axioms are in [`Program::incomplete`].
     pub unchecked: Vec<(usize, &'static str)>,
     /// Whether the reader left part of the source out (a fatal diagnostic), or read a name
     /// of two kinds as one (`Diagnostic::joins_kinds`): U1 is of what was read, so it proves

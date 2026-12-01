@@ -44,6 +44,9 @@ pub enum Answer {
         candidates: Vec<Triple>,
         open: Vec<Term>,
     },
+    /// U1 doesn't contain every certain answer ([`Program::incomplete`]): L's answers,
+    /// certain, maybe not all.
+    Unbounded(Vec<Triple>),
 }
 
 /// One predicate's bounds: a class (`rdf:type` facts) or a property.
@@ -95,6 +98,8 @@ pub struct Bounds {
     open: HashMap<Term, HashSet<Term>>,
     /// [`Program::proves_consistency`].
     proves: bool,
+    /// Whether [`Program::incomplete`] lists an axiom: then no answer is exact.
+    incomplete: bool,
 }
 
 impl Bounds {
@@ -134,6 +139,7 @@ impl Bounds {
         let mut bounds = Self {
             rdf_type: names.rdf_type,
             proves: program.proves_consistency(),
+            incomplete: !program.incomplete.is_empty(),
             ..Self::default()
         };
         for t in lower {
@@ -207,7 +213,8 @@ impl Bounds {
         }
     }
 
-    /// The bounds' answer to `query`: exact, or L's answers and the candidates.
+    /// The bounds' answer to `query`: exact, L's answers and the candidates, or L's alone
+    /// where U1 doesn't bound them.
     pub fn answer(&self, query: AtomicQuery) -> Answer {
         let key = self.key_of(query);
         let matches = |t: &Triple| match query {
@@ -219,6 +226,9 @@ impl Bounds {
             .get(&key)
             .map(|l| l.iter().filter(|t| matches(t)).copied().collect())
             .unwrap_or_default();
+        if self.incomplete {
+            return Answer::Unbounded(certain);
+        }
         let lower: HashSet<Triple> = certain.iter().copied().collect();
         let mut candidates: Vec<Triple> = self
             .upper

@@ -19,6 +19,8 @@
 //!   disjoint: `a0`'s `d0`-value isn't `true`, so `(a0, false)`.
 //! - **Two values of a finite range.** `C0 ⊑ ≥ 2 d0.xsd:boolean`, `a0 ∈ C0`: `(a0, true)` and
 //!   `(a0, false)`.
+//! - **Three values of a range of two.** `C0 ⊑ (≥ 3 d0.xsd:boolean) ⊔ C1`, `a0 ∈ C0`: the first
+//!   disjunct is a contradiction, so `C1(a0)`.
 //! - **A key over a fixed value.** The singleton range, `C1 hasKey (d0)`, `a0 ∈ C0, C1`, `a1 ∈ C1,
 //!   C2`, `a1 d0 "fixed"`: `a0`'s value is `"fixed"`, so the key makes `a0 = a1` and `a0 ∈ C2`.
 //!   Read `?x a C2`: `a0`, `a1`.
@@ -47,6 +49,7 @@ const INT: &str = "http://www.w3.org/2001/XMLSchema#integer";
 const D1: &str = "SELECT ?v0 ?v1 { ?v0 <http://example.org/fuzz#d1> ?v1 . }";
 const D0: &str = "SELECT ?v0 ?v1 { ?v0 <http://example.org/fuzz#d0> ?v1 . }";
 const IN_C2: &str = "SELECT ?v0 { ?v0 a <http://example.org/fuzz#C2> . }";
+const IN_C1: &str = "SELECT ?v0 { ?v0 a <http://example.org/fuzz#C1> . }";
 /// The reason U1 gives where its program invents a data value.
 const WHY: &str = "a data value the upper bound invents may be fixed by a data range, an \
     equality or exclusion of data values, a cardinality or a key";
@@ -138,15 +141,9 @@ fn rows(of: &[&[&str]]) -> BTreeSet<Vec<String>> {
         .collect()
 }
 
-/// U1 says it doesn't bound the answers, for [`WHY`]; `query` is `sound-only` with that reason,
-/// and whatever rows it gives are entailed ones (`entailed`).
+/// `query` is `sound-only`, its rows entailed ones (`entailed`), with the reason [`WHY`], which
+/// U1's report gives too.
 fn says_sound_only(dl: &MutationPipeline, query: &str, entailed: &[&[&str]]) {
-    let bounds = dl.store().dl_bounds();
-    let unavailable = bounds.unavailable.clone().unwrap_or_default();
-    assert!(
-        unavailable.contains(WHY),
-        "U1 says why it bounds nothing: {bounds:?}"
-    );
     let (got, status) = read(dl, query);
     let reasons = status.reasons();
     assert!(
@@ -155,8 +152,11 @@ fn says_sound_only(dl: &MutationPipeline, query: &str, entailed: &[&[&str]]) {
         status.shared.as_str(),
         status.paths.join("+")
     );
-    assert!(reasons.iter().any(|r| r.contains(WHY)), "{reasons:?}");
     assert!(got.is_subset(&rows(entailed)), "{got:?}");
+    assert!(reasons.iter().any(|r| r.contains(WHY)), "{reasons:?}");
+    let bounds = dl.store().dl_bounds();
+    let unavailable = bounds.unavailable.clone().unwrap_or_default();
+    assert!(unavailable.contains(WHY), "U1's report: {bounds:?}");
 }
 
 /// `query` is complete with exactly `entailed`, U1 available.
@@ -220,6 +220,19 @@ fn two_values_of_a_finite_range_are_sound_only() {
     says_sound_only(&dl, D0, &[&["a0", "true"], &["a0", "false"]]);
 }
 
+/// `≥ 3` over a range of two values is a contradiction U1 leaves unchecked, so `C0 ⊑ (≥ 3
+/// d0.xsd:boolean) ⊔ C1`, `a0 ∈ C0` entails `C1(a0)`; U1 splits the union, inventing a value in
+/// the first disjunct, and the read of `C1` says so.
+#[test]
+fn three_values_of_a_range_of_two_are_sound_only() {
+    let union =
+        "f:C0 rdfs:subClassOf [ rdf:type owl:Class ; owl:unionOf ( [ rdf:type owl:Restriction ;
+        owl:onProperty f:d0 ; owl:minQualifiedCardinality \"3\"^^xsd:nonNegativeInteger ;
+        owl:onDataRange xsd:boolean ] f:C1 ) ] . f:a0 a f:C0 .";
+    let dl = committed(&[DECLARATIONS], &[union]);
+    says_sound_only(&dl, IN_C1, &[&["a0"]]);
+}
+
 #[test]
 fn a_key_over_a_fixed_value_is_sound_only() {
     let key = "f:C1 owl:hasKey ( f:d0 ) . f:a0 a f:C1 . f:a1 a f:C1 , f:C2 ; f:d0 \"fixed\" .";
@@ -281,4 +294,13 @@ fn an_asserted_value_beside_an_invented_one_is_sound_only_by_design() {
 fn a_data_existential_with_no_constraint_on_its_value_is_sound_only_by_design() {
     let dl = committed(&[DECLARATIONS, SUB, A0_P1_A1], &[RANGE, A1_VALUE]);
     says_sound_only(&dl, D1, &[]);
+}
+
+/// A ground `owl:sameAs` read of a name the data holds nowhere leaves before the bounds' paths;
+/// it gives the reason too.
+#[test]
+fn a_ground_same_as_read_gives_the_reason_too() {
+    let same = "SELECT * { <http://example.org/fuzz#a1> \
+        <http://www.w3.org/2002/07/owl#sameAs> <http://example.org/fuzz#nowhere> . }";
+    says_sound_only(&smallest(), same, &[]);
 }
