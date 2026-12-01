@@ -111,6 +111,7 @@ fn ql_load_exits_with_its_owl_verdict() -> Result<(), Box<dyn std::error::Error>
     )?;
     let output = run(nrese(dir.path(), &dir.path().join("data"))
         .env("NRESE_REASONING_MODE", "owl2-ql")
+        .env("NRESE_QL_CONSISTENCY", "on")
         .arg("load")
         .arg(source))?;
     assert!(!output.status.success(), "{}", output.stdout);
@@ -187,6 +188,7 @@ fn ql_consistency_startup_setting_precedence() -> Result<(), Box<dyn std::error:
         command
             .env("NRESE_REASONING_MODE", "owl2-ql")
             .env_remove("NRESE_QL_CONSISTENCY")
+            .arg("load")
             .arg("--config")
             .arg(&config);
         if let Some(value) = env {
@@ -195,7 +197,7 @@ fn ql_consistency_startup_setting_precedence() -> Result<(), Box<dyn std::error:
         if let Some(value) = overrides {
             command.args(["--set", value]);
         }
-        let output = run(command.arg("load").arg(&source))?;
+        let output = run(command.arg(&source))?;
         assert_eq!(
             output.status.success(),
             succeeds,

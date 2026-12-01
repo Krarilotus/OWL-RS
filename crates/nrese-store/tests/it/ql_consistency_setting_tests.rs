@@ -76,7 +76,11 @@ fn ql_assessment_off_refuses_an_ill_typed_literal_through_the_rules() {
         gates_undecided: UndecidedPolicy::Refuse,
         ..crate::support::in_memory_store_config()
     });
-    insert(&pipeline, ":d rdfs:range xsd:integer .").expect("range");
+    insert(
+        &pipeline,
+        ":d a owl:DatatypeProperty ; rdfs:range xsd:integer .",
+    )
+    .expect("range");
     let result = insert(&pipeline, ":x :d \"abc\"^^xsd:integer .");
     let Err(MutationError::Rejected(rejection)) = result else {
         panic!("expected a rules refusal, got {result:?}");
