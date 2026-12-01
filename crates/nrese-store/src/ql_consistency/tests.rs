@@ -490,7 +490,7 @@ fn maintenance_charges_the_published_sources() {
     let runtime = Arc::new(crate::Runtime::new(64 << 20, 8 << 20));
     let config = StoreConfig {
         process_memory_bytes: crate::ProcessMemory::Bytes(0),
-        ..StoreConfig::in_memory()
+        ..StoreConfig::in_memory().with_ql_consistency(crate::QlConsistency::On)
     };
     let store = StoreService::with_runtime(config, Arc::clone(&runtime)).unwrap();
     let mut data = ":A a owl:Class . ".to_owned();
@@ -529,7 +529,7 @@ pub(super) fn note_build() {
 fn an_inferred_only_rebuild_reuses_ql_assessment() {
     let store = StoreService::new(StoreConfig {
         process_memory_bytes: crate::ProcessMemory::Bytes(0),
-        ..StoreConfig::in_memory()
+        ..StoreConfig::in_memory().with_ql_consistency(crate::QlConsistency::On)
     })
     .unwrap();
     let mut tx = store.engine().transaction();
@@ -718,7 +718,7 @@ const SMALL_QUERY_POOL: usize = 128 << 10;
 fn budget_store(dir: &std::path::Path) -> StoreConfig {
     use std::fmt::Write as _;
 
-    let mut config = StoreConfig::on_disk(dir);
+    let mut config = StoreConfig::on_disk(dir).with_ql_consistency(crate::QlConsistency::On);
     config.process_memory_bytes = crate::ProcessMemory::Bytes(0);
     let store = StoreService::new(config.clone()).unwrap();
     let mut data = ":Item a owl:Class . ".to_owned();

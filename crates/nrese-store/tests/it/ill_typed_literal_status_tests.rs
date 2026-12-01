@@ -393,7 +393,12 @@ fn owl2_ql_with_user_rules_beside_it_is_told_neither_complete_nor_consistent() {
     let n3 = "{ ?x <http://example.org/p> ?y } => { ?x <http://example.org/q> ?y } .";
     let rules = nrese_reasoner::UserRules::n3("beside.n3", n3).expect("the rules parse");
     let config = ReasonerConfig::for_mode(ReasoningMode::Owl2Ql).with_rules(Some(Arc::new(rules)));
-    let store = Arc::new(StoreService::new(StoreConfig::in_memory()).expect("store"));
+    let store = Arc::new(
+        StoreService::new(
+            StoreConfig::in_memory().with_ql_consistency(nrese_store::QlConsistency::On),
+        )
+        .expect("store"),
+    );
     let reasoner = Arc::new(ReasonerService::new(config.expect("rules beside owl2-ql")));
     let pipeline = MutationPipeline::new(Arc::clone(&store), reasoner);
     update(&pipeline, "INSERT DATA { :a :d \"abc\"^^xsd:integer }");

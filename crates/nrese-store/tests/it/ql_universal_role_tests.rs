@@ -120,7 +120,7 @@ fn reads_of_universal_roles() {
             let store = Arc::new(
                 StoreService::new(StoreConfig {
                     ql_rewriting: QlRewritingMode::Auto,
-                    ..in_memory_store_config()
+                    ..in_memory_store_config().with_ql_consistency(nrese_store::QlConsistency::On)
                 })
                 .unwrap(),
             );

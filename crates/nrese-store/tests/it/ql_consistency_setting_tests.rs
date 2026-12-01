@@ -427,10 +427,9 @@ fn ql_catalogue_replica_keeps_its_secondarys_copied_inferences() {
     );
     insert(&primary, ":x a :A . :A rdfs:subClassOf :B .").unwrap();
     assert_eq!(primary.store().consistency().as_str(), "consistent");
-    let image = tempfile::tempdir().unwrap();
-    primary.store().replication_image(image.path()).unwrap();
-
     for mode in ["disabled", "rdfs"] {
+        let image = tempfile::tempdir().unwrap();
+        primary.store().replication_image(image.path()).unwrap();
         let replica_dir = tempfile::tempdir().unwrap();
         let secondary_dir = replica_dir.path().join("repositories/secondary");
         nrese_store::image_backup::restore_image(image.path(), &secondary_dir).unwrap();
@@ -450,6 +449,7 @@ fn ql_catalogue_replica_keeps_its_secondarys_copied_inferences() {
         )
         .unwrap();
         let repository = catalog.get("secondary").expect("secondary opens");
+        assert!(!secondary_dir.join("reasoning.state").exists(), "{mode}");
         let pipe = repository.pipeline.read();
         let replica = pipe.store();
         let query = |store: &StoreService| {

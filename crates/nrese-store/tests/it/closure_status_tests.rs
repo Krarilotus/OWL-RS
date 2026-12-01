@@ -131,7 +131,7 @@ fn loaded(data: &str, ql: QlRewritingMode) -> StoreService {
     std::fs::write(&file, format!("{prefixes}\n{data}")).unwrap();
     let store = StoreService::new(StoreConfig {
         ql_rewriting: ql,
-        ..StoreConfig::in_memory()
+        ..StoreConfig::in_memory().with_ql_consistency(nrese_store::QlConsistency::On)
     })
     .unwrap();
     store

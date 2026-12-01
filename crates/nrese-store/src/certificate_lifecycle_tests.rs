@@ -569,7 +569,9 @@ fn a_query_on_an_inconsistent_ql_publication_reports_the_clash() {
 /// A rules hold ranks before the QL omission reason in the public read claim.
 #[test]
 fn a_rules_hold_ranks_before_the_undecided_ql_reason() {
-    let store = StoreService::new(StoreConfig::in_memory()).unwrap();
+    let store =
+        StoreService::new(StoreConfig::in_memory().with_ql_consistency(crate::QlConsistency::On))
+            .unwrap();
     load(&store, ":A a owl:Class . :a a :A .");
     let user = nrese_reasoner::UserRules::pie("user.pie",
         "Prefices { rdf : http://www.w3.org/1999/02/22-rdf-syntax-ns# }\nRules {\nConsistency: require\n  x <rdf:type> <http://example.com/A>\n  ---\n}".to_owned(),
@@ -1866,9 +1868,10 @@ fn counted() -> nrese_exec::memory::Reading {
 /// A published QL assessment survives a later failure to read process memory.
 #[test]
 fn a_ql_read_keeps_its_published_assessment_without_sampling_memory() {
-    let store = StoreService::new(StoreConfig::in_memory())
-        .expect("store")
-        .with_capacity(counted);
+    let store =
+        StoreService::new(StoreConfig::in_memory().with_ql_consistency(crate::QlConsistency::On))
+            .expect("store")
+            .with_capacity(counted);
     load(&store, DATA);
     store.rematerialise(Ruleset::Owl2Ql).expect("reasoned");
     READINGS.set(Some(0));
@@ -1885,7 +1888,7 @@ fn a_stopped_ql_assessment_leaves_the_publication_intact() {
     let store = Arc::new(
         StoreService::new(StoreConfig {
             gates_undecided: crate::UndecidedPolicy::Refuse,
-            ..StoreConfig::in_memory()
+            ..StoreConfig::in_memory().with_ql_consistency(crate::QlConsistency::On)
         })
         .expect("store")
         .with_capacity(counted),
