@@ -6,7 +6,7 @@ use nrese_owl::{
     BodyAtom, Clause, Concept, DataRange, Filler, HeadAtom, ObjProp, RangeId, Term, Var,
 };
 
-use super::program::{Approximations, Atom, Origin, Provenance, Slot};
+use super::program::{Approximations, Atom, INVENTED_VALUE, Origin, Provenance, Slot};
 use super::project::Projections;
 use super::upper::Compiler;
 use crate::internal::u1;
@@ -190,10 +190,8 @@ impl<A> Compiler<'_, A> {
                     let (values, skolem) = self.data_values((index, k), *range);
                     if skolem {
                         // U1 drops the heads over values, so it can't tell which one is meant.
-                        let why = "a data value the upper bound invents may be fixed by a data \
-                            range, an equality or exclusion of data values, a cardinality or a key";
                         for &axiom in sources.iter().flatten() {
-                            self.program.incomplete.push((axiom, why));
+                            self.program.incomplete.push((axiom, INVENTED_VALUE));
                         }
                     }
                     approx.skolem |= skolem;

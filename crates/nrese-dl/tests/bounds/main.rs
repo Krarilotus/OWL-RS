@@ -16,7 +16,7 @@ mod w3c;
 
 use std::collections::{BTreeSet, HashMap};
 
-use nrese_dl::bounds::{Answer, AtomicQuery, Bounds, Origin};
+use nrese_dl::bounds::{Answer, AtomicQuery, Bounds, INVENTED_VALUE, Origin};
 use nrese_rdf_io::RdfFormat;
 use nrese_reasoner::{ir, rulesets::Ruleset};
 use support::{Table, Triple};
@@ -696,6 +696,30 @@ fn a_proof_of_consistency_needs_a_model() {
         }
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// A value U1 invents makes its answers incomplete, not its proof of consistency: the
+/// invented value removes no atom, and whatever could fix it is unchecked. So `A ⊑
+/// ∃d.xsd:dateTime`, `a : A` (a model gives `a` any `dateTime`) is proved consistent, with
+/// the existential's axiom in `incomplete` for that reason alone.
+#[test]
+fn an_invented_data_value_alone_keeps_the_proof_of_consistency() {
+    let e = example(
+        "@prefix : <http://example.org/kex#> .
+@prefix owl: <http://www.w3.org/2002/07/owl#> .
+@prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .
+@prefix xsd: <http://www.w3.org/2001/XMLSchema#> .
+:A a owl:Class . :d a owl:DatatypeProperty . :a a :A .
+:A rdfs:subClassOf [ a owl:Restriction ; owl:onProperty :d ; owl:someValuesFrom xsd:dateTime ] .",
+    );
+    let incomplete = &e.program.incomplete;
+    assert!(!incomplete.is_empty(), "U1 invents a value");
+    assert!(
+        incomplete.iter().all(|&(_, why)| why == INVENTED_VALUE),
+        "{incomplete:?}"
+    );
+    assert!(!e.upper.facts.iter().any(|f| f[1] == e.program.names.clash));
+    assert!(e.program.proves_consistency(), "{:?}", e.program.unchecked);
 }
 
 /// U1's equality rules are OWL 2 RL's that conclude facts, as the reasoner's ruleset states

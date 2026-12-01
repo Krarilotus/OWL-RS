@@ -271,6 +271,10 @@ impl Signature {
     }
 }
 
+/// Why a data existential's axioms are in [`Program::incomplete`] where U1 invents its value.
+pub const INVENTED_VALUE: &str = "a data value the upper bound invents may be fixed by a data \
+    range, an equality or exclusion of data values, a cardinality or a key";
+
 /// The upper-bound program U1 (PAGOdA's datalog strengthening `str(K)`, §5.1).
 #[derive(Debug, Clone, Default)]
 pub struct Program {
@@ -389,7 +393,9 @@ impl Program {
     /// Whether a clash-free U1 proves the ontology consistent (PAGOdA, Theorem 5.5 (i)):
     /// U1 covers every axiom and checks every clause's `⊥`, and nothing was left out.
     pub fn proves_consistency(&self) -> bool {
-        self.incomplete.is_empty() && self.unchecked.is_empty() && !self.left_out
+        // An invented value removes no atom, and what could fix it is in `unchecked`.
+        let invented = |&(_, why): &(usize, &str)| why == INVENTED_VALUE;
+        self.incomplete.iter().all(invented) && self.unchecked.is_empty() && !self.left_out
     }
 
     /// The rules of an origin.
