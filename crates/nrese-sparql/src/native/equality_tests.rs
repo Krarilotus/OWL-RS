@@ -822,3 +822,147 @@ fn a_refused_published_build_answers_without_classes_and_publishes_nothing() {
         "under the least budget ({high} bytes) the classes were refused"
     );
 }
+
+/// The ASK the result cache guard below asks: `ASK { <k1> <p0> ?o }`.
+fn ask() -> Query {
+    Query::parse(&format!("ASK {{ <{EX}k1> <{EX}p0> ?o }}"), None).unwrap()
+}
+
+/// Default options within `limit` bytes with `cache` (none: no result cache).
+fn asking(cache: Option<&Arc<crate::ResultCache>>, limit: usize) -> QueryOptions {
+    QueryOptions {
+        result_cache: cache.cloned(),
+        resources: crate::Resources {
+            memory: Envelope::new(Some(limit), None),
+            ..crate::Resources::default()
+        },
+        ..QueryOptions::default()
+    }
+}
+
+/// [`ask`] evaluated on `snapshot` within `limit` bytes with `cache`: its answer, or the
+/// refusal's error.
+fn ask_within(
+    snapshot: &Snapshot,
+    cache: Option<&Arc<crate::ResultCache>>,
+    limit: usize,
+) -> Result<bool, crate::QueryEvaluationError> {
+    match crate::evaluate_query(snapshot, &ask(), &asking(cache, limit)) {
+        Ok(QueryResults::Boolean(answer)) => Ok(answer),
+        Ok(_) => panic!("an ASK answers a boolean"),
+        Err(refused) => Err(refused),
+    }
+}
+
+/// The media type the output cache keys [`ask`]'s written answer by here.
+const JSON: &str = "application/sparql-results+json";
+
+/// [`ask`] answered on `snapshot` within `limit` bytes as a store answers it: from the
+/// output cache's bytes where it holds them, else written as JSON and, once written whole,
+/// offered to it. The bytes, or the write's error as text.
+fn ask_written(
+    snapshot: &Snapshot,
+    cache: &Arc<crate::ResultCache>,
+    limit: usize,
+) -> Result<String, String> {
+    let (query, options) = (ask(), asking(Some(cache), limit));
+    let slot = match crate::cached_output(snapshot, &query, &options, JSON, b"") {
+        crate::CachedOutput::Hit(bytes, _) => return Ok(String::from_utf8_lossy(&bytes).into()),
+        crate::CachedOutput::Miss(slot) => slot,
+        crate::CachedOutput::Off => panic!("a published snapshot's ASK is cached"),
+    };
+    let mut out = Vec::new();
+    let started = std::time::Instant::now();
+    match crate::write_results(
+        snapshot,
+        &query,
+        &options,
+        crate::ResultsFormat::Json,
+        None,
+        &mut out,
+    ) {
+        Some(Ok(())) => {
+            slot.offer(out.clone(), None, started.elapsed());
+            Ok(String::from_utf8_lossy(&out).into())
+        }
+        Some(Err(error)) => Err(format!("{error:?}")),
+        None => panic!("an ASK is written as JSON"),
+    }
+}
+
+/// What the output cache holds of [`ask`]'s answer written as JSON, under the options of a
+/// request within `limit` bytes: its bytes, if any.
+fn output_held(
+    snapshot: &Snapshot,
+    cache: &Arc<crate::ResultCache>,
+    limit: usize,
+) -> Option<String> {
+    match crate::cached_output(snapshot, &ask(), &asking(Some(cache), limit), JSON, b"") {
+        crate::CachedOutput::Hit(bytes, _) => Some(String::from_utf8_lossy(&bytes).into()),
+        _ => None,
+    }
+}
+
+fn cache() -> Arc<crate::ResultCache> {
+    Arc::new(crate::ResultCache::new(1 << 24).admitting_all())
+}
+
+/// Spec: a result cache gives a query the answer it would compute; a request its budget
+/// refused leaves nothing in it that a later request reads as an answer, neither a part
+/// nor an answer's written bytes. (Today the projection's check over the ASK's limited scan
+/// catches the refused read before the part is kept: this test holds that, whatever the
+/// plan's shape.)
+///
+/// - Input: [`one_large_class`] (`k1 p0 a` asserted, `a` a class of 20,001 identities), read
+///   expanded; [`ask`] with a result cache admitting every part; the least budget under
+///   which it answers with a fresh cache (a search), and half that: the expansion's waiting
+///   copies don't fit. Asked by evaluation, then as a store answers it (the output cache
+///   first); then with ample memory on the same cache, both ways.
+/// - Expected: `true` with ample memory and no cache (and plainly: `k1 p0 a` is asserted);
+///   under half the least budget both requests are refused for memory, and the output cache
+///   holds no answer for the ASK; then with ample memory on that cache the ASK answers
+///   `true`, its written answer says `true`, and the output cache holds that answer under the
+///   refused request's options too (the budget is no part of its key).
+#[test]
+fn an_ask_refused_for_memory_leaves_no_false_in_the_result_cache() {
+    let (engine, _) = one_large_class();
+    let snapshot = engine.snapshot();
+    let answer = ask_within(&snapshot, None, AMPLE);
+    assert!(
+        matches!(answer, Ok(true)),
+        "the answer, with ample memory and no cache: {answer:?}"
+    );
+    let high = least(|limit| matches!(ask_within(&snapshot, Some(&cache()), limit), Ok(true)));
+    let low = high / 2;
+    let shared = cache();
+    let refused = ask_within(&snapshot, Some(&shared), low);
+    assert!(
+        matches!(refused, Err(crate::QueryEvaluationError::MemoryLimit(_))),
+        "under {low} bytes (the least budget is {high}): {refused:?}"
+    );
+    let written = ask_written(&snapshot, &shared, low);
+    assert!(
+        matches!(&written, Err(error) if error.contains("MemoryLimit")),
+        "written under {low} bytes: {written:?}"
+    );
+    assert_eq!(
+        output_held(&snapshot, &shared, AMPLE),
+        None,
+        "the output cache after the refused requests"
+    );
+    let parts = shared.stats();
+    let after = ask_within(&snapshot, Some(&shared), AMPLE);
+    assert!(
+        matches!(after, Ok(true)),
+        "the same ASK with ample memory on the cache the refused requests used: {after:?} \
+         (its counts after them: {parts:?})"
+    );
+    let answer = ask_written(&snapshot, &shared, AMPLE).expect("written with ample memory");
+    assert!(answer.contains("\"boolean\":true"), "{answer}");
+    let held = output_held(&snapshot, &shared, low);
+    assert!(
+        held.as_deref()
+            .is_some_and(|bytes| bytes.contains("\"boolean\":true")),
+        "the output cache under the refused request's options: {held:?}"
+    );
+}

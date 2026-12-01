@@ -2428,4 +2428,146 @@ mod tests {
         assert_eq!(fit, Ok(("decoded", 90)));
         assert_eq!((held.bytes(), budget.used()), (100, 100));
     }
+
+    /// Empties the process's spatial index cache.
+    fn clear_cache() {
+        *CACHE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+    }
+
+    /// Spec: the spatial index a query reads is the snapshot's whole index, whatever an
+    /// earlier request's budget: a request whose read its budget refused publishes nothing
+    /// to the index cache.
+    ///
+    /// - Input, in a process of its own (the index cache is the process's): `urn:g asWKT
+    ///   POINT(0 0)` and `urn:region asWKT` a square around it, `urn:g` a class of 20,001
+    ///   identities (each alias `sameAs urn:g`, inferred), read expanded;
+    ///   `SELECT ?g WHERE { ?g geo:sfWithin <urn:region> }` with ample memory, the index cache
+    ///   cleared first; the first budget on a 64 KiB grid under which a request's read is
+    ///   refused while it builds the index (the cache cleared before each try); then the query
+    ///   again with ample memory.
+    /// - Expected: with ample memory, more than 20,000 rows (`urn:g` and its aliases); such a
+    ///   budget exists; then the query with ample memory gives the same rows as before.
+    #[test]
+    fn a_request_whose_read_was_refused_publishes_no_spatial_index() {
+        use nrese_engine::EncodedTriple;
+        use nrese_exec::measure::alone;
+        use nrese_sparql_syntax::Query;
+
+        if !alone() {
+            return;
+        }
+        let config = EngineConfig {
+            background_maintenance: false,
+            ..EngineConfig::default()
+        };
+        let engine = Engine::new(config).unwrap();
+        let mut tx = engine.transaction();
+        let wkt = |text: &str| Literal::new_typed_literal(text, node(format!("{GEO}wktLiteral")));
+        let region = "POLYGON((-1 -1, 1 -1, 1 1, -1 1, -1 -1))";
+        for (subject, text) in [("urn:g", "POINT(0 0)"), ("urn:region", region)] {
+            let quad = Quad::new(
+                node(subject.to_owned()),
+                node(format!("{GEO}asWKT")),
+                wkt(text),
+                GraphName::DefaultGraph,
+            );
+            tx.insert(quad.as_ref());
+        }
+        let same_as = node("http://www.w3.org/2002/07/owl#sameAs".to_owned());
+        let same_as = tx.intern(same_as.as_ref().into());
+        let g = tx.intern(node("urn:g".to_owned()).as_ref().into());
+        for n in 0..20_000 {
+            let alias = tx.intern(node(format!("urn:alias{n}")).as_ref().into());
+            assert!(tx.insert_inferred(EncodedTriple::new(alias, same_as, g)));
+        }
+        tx.commit().unwrap();
+        engine.transaction().install(Some(same_as), None);
+        let snapshot = engine.snapshot();
+
+        let query = Query::parse(
+            &format!("SELECT ?g WHERE {{ ?g <{GEO}sfWithin> <urn:region> }}"),
+            None,
+        )
+        .unwrap();
+        let rows =
+            || match crate::evaluate_query(&snapshot, &query, &QueryOptions::default()).unwrap() {
+                crate::QueryResults::Solutions(rows) => {
+                    rows.collect::<Result<Vec<_>, _>>().unwrap().len()
+                }
+                _ => panic!("a SELECT answers solutions"),
+            };
+        clear_cache();
+        let expected = rows();
+        assert!(
+            expected > 20_000,
+            "with ample memory: {expected} rows, urn:g and its aliases"
+        );
+        // Whether a request within `limit` bytes that builds the index has its read refused.
+        let refused_within = |limit: usize| {
+            let options = QueryOptions {
+                resources: crate::Resources {
+                    memory: Envelope::new(Some(limit), None),
+                    ..crate::Resources::default()
+                },
+                ..QueryOptions::default()
+            };
+            let ctx = Context::new(&snapshot, &options, None, None);
+            let _ = ctx.spatial_index();
+            ctx.snapshot.read_refused().is_some()
+        };
+        let limit = (1..64)
+            .map(|k| k * (64 << 10))
+            .find(|&limit| {
+                clear_cache();
+                refused_within(limit)
+            })
+            .expect("a budget on the grid under which the build's read is refused");
+        assert_eq!(
+            rows(),
+            expected,
+            "the query with ample memory after a request of {limit} bytes whose read was refused \
+             built the index"
+        );
+    }
+
+    /// Spec: a request whose stop check passes publishes the index it built, and a later
+    /// request on the same snapshot reads that index instead of building one.
+    ///
+    /// - Input, in a process of its own: three geometries, the index cache cleared; a request
+    ///   with ample memory builds the index; then another request on the same snapshot.
+    /// - Expected: the cache holds the first request's index for the snapshot, and the
+    ///   second request gets that same index.
+    #[test]
+    fn a_request_whose_check_passes_publishes_its_spatial_index() {
+        use nrese_exec::measure::alone;
+
+        if !alone() {
+            return;
+        }
+        let snapshot = snapshot_of(&vec![GraphName::DefaultGraph; 3]);
+        clear_cache();
+        let options = QueryOptions::default();
+        let first = Context::new(&snapshot, &options, None, None)
+            .spatial_index()
+            .expect("an index with ample memory");
+        let cached = CACHE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            .filter(|(identity, _, _)| *identity == snapshot.identity())
+            .map(|(_, _, index)| Arc::clone(index));
+        assert!(
+            cached.is_some_and(|index| Arc::ptr_eq(&index, &first)),
+            "the cache holds the index the request built"
+        );
+        let second = Context::new(&snapshot, &options, None, None)
+            .spatial_index()
+            .expect("an index with ample memory");
+        assert!(
+            Arc::ptr_eq(&first, &second),
+            "the second request reads the published index"
+        );
+    }
 }
