@@ -26,6 +26,8 @@ mod explain;
 mod maintain;
 mod materialise;
 
+use std::sync::{Arc, Mutex};
+
 use nrese_engine::{
     EncodedQuad, EncodedTriple, GraphSelector, QuadPattern, ReadModel, Snapshot, TermId, TermKind,
 };
@@ -58,7 +60,7 @@ pub use materialise::{
 /// schema vocabulary as engine ids. Ids never change once interned, so it is built once.
 pub struct Program {
     pub program: RuleProgram,
-    rules: Vec<Rule>,
+    rules: Arc<[Rule]>,
     lists: Option<ListVocabulary>,
     schema: Schema,
     /// Leave out memberships in unnamed classes nothing consumes (W7).
@@ -91,6 +93,8 @@ pub struct Program {
     /// Where a rule reads the data's annotation properties ([`Guard::NotAnnotation`]): the
     /// built-in ones and the declaring statements, by the OWL reader's rule.
     annotations: Option<AnnotationProperties>,
+    /// The last bound rules and their annotation set, guarded by a leaf lock.
+    annotation_binding: Mutex<Option<(AnnotationIds, Arc<[Rule]>)>>,
 }
 
 impl std::fmt::Debug for Program {
@@ -175,7 +179,7 @@ impl Program {
 
     /// The rules for a run over `snapshot`: where a rule reads the annotation properties,
     /// with [`Self::annotation_ids`], fixed for the run.
-    fn rules_for(&self, snapshot: &Snapshot) -> std::borrow::Cow<'_, [Rule]> {
+    fn rules_for(&self, snapshot: &Snapshot) -> Arc<[Rule]> {
         self.rules_with(self.annotation_ids(snapshot).as_ref())
     }
 
@@ -184,6 +188,8 @@ impl Program {
     /// graph, and the built-in ones); `None` where none does.
     fn annotation_ids(&self, snapshot: &Snapshot) -> Option<AnnotationIds> {
         let annotations = self.annotations.as_ref()?;
+        #[cfg(test)]
+        tests::ANNOTATION_SCANS.set(tests::ANNOTATION_SCANS.get() + 1);
         let mut read = annotations.clone();
         let named = |s: TermId| match snapshot.decode(s) {
             Some(nrese_rdf::Term::NamedNode(n)) => nrese_owl::may_name_annotation(n.as_str()),
@@ -199,13 +205,26 @@ impl Program {
     }
 
     /// The rules, where a rule reads the annotation properties, with `set`.
-    fn rules_with(&self, set: Option<&AnnotationIds>) -> std::borrow::Cow<'_, [Rule]> {
+    fn rules_with(&self, set: Option<&AnnotationIds>) -> Arc<[Rule]> {
         let Some(set) = set else {
-            return std::borrow::Cow::Borrowed(&self.rules);
+            return Arc::clone(&self.rules);
         };
-        let mut rules = self.rules.clone();
+        let mut binding = self
+            .annotation_binding
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some((saved, rules)) = &*binding
+            && saved == set
+        {
+            return Arc::clone(rules);
+        }
+        let mut rules = self.rules.to_vec();
+        #[cfg(test)]
+        tests::ANNOTATION_BINDS.set(tests::ANNOTATION_BINDS.get() + 1);
         crate::rulesets::bind_annotations(&mut rules, set);
-        std::borrow::Cow::Owned(rules)
+        let rules: Arc<[Rule]> = rules.into();
+        *binding = Some((set.clone(), Arc::clone(&rules)));
+        rules
     }
 
     /// The rules as the delta executor takes them; a rule that reads the annotation
@@ -269,7 +288,7 @@ impl Program {
         }
         Ok(Self {
             program: program.clone(),
-            rules,
+            rules: rules.into(),
             lists,
             schema,
             hide_unnamed_classes: false,
@@ -283,6 +302,7 @@ impl Program {
             plan: None,
             axioms_storable: std::sync::OnceLock::new(),
             annotations,
+            annotation_binding: Mutex::default(),
         })
     }
 
@@ -525,12 +545,65 @@ pub(crate) fn pattern([s, p, o]: [Option<u64>; 3], graph: GraphSelector) -> Quad
 
 #[cfg(test)]
 mod tests {
+    use std::cell::Cell;
     use std::sync::Arc;
 
-    use super::{Program, RuleProgram};
+    use super::{AnnotationIds, Program, RuleProgram, encode, maintain};
     use crate::program::{EQUALITY_RULES_N3, UserRules};
     use crate::rulesets::{ALL, Ruleset};
     use nrese_engine::{Engine, EngineConfig};
+    use nrese_rdf::NamedNodeRef;
+
+    thread_local! {
+        pub(super) static ANNOTATION_SCANS: Cell<usize> = const { Cell::new(0) };
+        pub(super) static ANNOTATION_BINDS: Cell<usize> = const { Cell::new(0) };
+    }
+
+    /// Equal sorted sets yield the same rules as a fresh binding, even after
+    /// another set was used. A run with no set shares the unbound rules.
+    #[test]
+    fn ql_annotation_binding_matches_fresh_rules() {
+        let engine = Engine::new(EngineConfig::default()).unwrap();
+        let tx = engine.transaction();
+        let program = Program::compile(&Ruleset::Owl2Ql.into(), &|term| tx.intern(term));
+        assert!(Arc::ptr_eq(&program.rules_with(None), &program.rules));
+        for seed in 0..16 {
+            for ids in [
+                vec![seed, seed + 3],
+                vec![seed + 3, seed, seed],
+                vec![seed + 7],
+                vec![seed, seed + 3],
+            ] {
+                let set = AnnotationIds::new(ids);
+                let mut fresh = program.rules.to_vec();
+                crate::rulesets::bind_annotations(&mut fresh, &set);
+                assert_eq!(&program.rules_with(Some(&set))[..], &fresh[..]);
+            }
+        }
+    }
+
+    /// Ordinary writes each read the declarations and share the first binding
+    /// while the asserted annotation set stays equal.
+    #[test]
+    fn ql_annotation_binding_is_reused_by_ordinary_writes() {
+        let engine = Engine::new(EngineConfig::default()).unwrap();
+        let mut tx = engine.transaction();
+        let program = Program::compile(&Ruleset::Owl2Ql.into(), &|term| tx.intern(term));
+        let id = |iri| tx.intern(NamedNodeRef::new_unchecked(iri).into()).raw();
+        let [a, b, c, d, p, o] = ["urn:a", "urn:b", "urn:c", "urn:d", "urn:p", "urn:o"].map(id);
+        tx.insert_encoded(encode([a, p, o]).in_default_graph());
+        tx.commit().unwrap();
+        ANNOTATION_SCANS.set(0);
+        ANNOTATION_BINDS.set(0);
+        for subject in [b, c, d] {
+            let mut tx = engine.transaction();
+            tx.insert_encoded(encode([subject, p, o]).in_default_graph());
+            maintain(&program, None, &mut tx, crate::eval::NEVER).unwrap();
+            tx.commit().unwrap();
+        }
+        assert_eq!(ANNOTATION_SCANS.get(), 3);
+        assert_eq!(ANNOTATION_BINDS.get(), 1);
+    }
 
     /// The reopen verdict for each built-in program must agree with the gate that
     /// lets the engine act on an `owl:sameAs` and report literal equality. User
