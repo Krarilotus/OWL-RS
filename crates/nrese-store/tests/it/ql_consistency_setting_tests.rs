@@ -34,6 +34,46 @@ fn insert(pipeline: &MutationPipeline, data: &str) -> Result<(), MutationError> 
         .map(|_| ())
 }
 
+/// Annotation declarations take effect in the first load and on later edits.
+/// The last removal restores domain inference and the irreflexive denial.
+#[test]
+fn ql_annotation_binding_follows_the_asserted_set() {
+    let pipe = pipeline(StoreConfig::in_memory());
+    insert(
+        &pipe,
+        ":note a owl:IrreflexiveProperty ; rdfs:domain :Doc . :x :note :y . \
+         :first a owl:AnnotationProperty, owl:IrreflexiveProperty ; rdfs:domain :Other . \
+         :z :first :z .",
+    )
+    .expect("the first load reads its own annotation declaration");
+    let ask = |pattern| {
+        let answer = pipe
+            .store()
+            .execute_query_str(&format!("{PREFIXES}ASK {{ {pattern} }}"))
+            .unwrap();
+        serde_json::from_slice::<serde_json::Value>(&answer.payload).unwrap()["boolean"]
+            .as_bool()
+            .unwrap()
+    };
+    assert!(!ask(":z a :Other"));
+    assert!(ask(":x a :Doc"));
+    assert!(matches!(
+        insert(&pipe, ":x :note :x ."),
+        Err(MutationError::Rejected(_))
+    ));
+    insert(&pipe, ":note a owl:AnnotationProperty .").unwrap();
+    assert!(!ask(":x a :Doc"));
+    pipe.execute_update_str(&format!(
+        "{PREFIXES}DELETE DATA {{ :note a owl:AnnotationProperty }}"
+    ))
+    .unwrap();
+    assert!(ask(":x a :Doc"));
+    assert!(matches!(
+        insert(&pipe, ":x :note :x ."),
+        Err(MutationError::Rejected(_))
+    ));
+}
+
 /// Spec: with OWL 2 QL consistency assessment off, a clash that requires the
 /// assessment does not refuse a write, and the rules closure remains usable.
 #[test]
