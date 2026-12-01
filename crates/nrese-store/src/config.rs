@@ -180,10 +180,14 @@ pub enum QlConsistency {
     On,
 }
 
+/// The assessment this store can run for the configured ruleset and role.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum QlAssessmentMode {
+    /// The setting is off or this ruleset does not use the assessment.
     Off,
+    /// The setting is on and this OWL 2 QL primary runs the assessment.
     On,
+    /// The setting is on and this store is a replica, so the assessment runs only on its primary.
     PrimaryOnly,
 }
 

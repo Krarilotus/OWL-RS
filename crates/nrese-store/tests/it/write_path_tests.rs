@@ -211,6 +211,64 @@ fn sources(root: &Path, dir: &Path, out: &mut Vec<(String, String)>) {
     }
 }
 
+/// Program selection, assessment and replica entailment share one setting decision.
+#[test]
+fn ql_setting_has_one_decider() {
+    let crates = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("..");
+    for krate in ["nrese-store", "nrese-server"] {
+        let root = crates.join(krate);
+        let mut files = Vec::new();
+        sources(&root, &root.join("src"), &mut files);
+        for (file, source) in files {
+            let allowed: &[&str] = match (krate, file.as_str()) {
+                ("nrese-store", "src/config.rs") => &[
+                    "pub ql_consistency: QlConsistency,",
+                    "ql_consistency: QlConsistency::Off,",
+                    "ql_consistency: QlConsistency::Off,",
+                    "self.ql_consistency = setting;",
+                    "if self.ql_consistency == QlConsistency::Off",
+                ],
+                ("nrese-store", "src/lib.rs") => &["mod ql_consistency;"],
+                ("nrese-store", "src/service.rs") => {
+                    &["#[path = \"ql_consistency/process_memory_tests.rs\"]"]
+                }
+                ("nrese-server", "src/config/settings.rs") => &["\"reasoner.ql_consistency\","],
+                ("nrese-server", "src/config/store_env.rs") => &[
+                    "ql_consistency: match choice(source, names::QL_CONSISTENCY, &[\"off\", \"on\"])? {",
+                ],
+                _ => &[],
+            };
+            let mentions: Vec<_> = source
+                .lines()
+                .map(str::trim)
+                .filter(|line| {
+                    !line.starts_with("//")
+                        && line
+                            .replace("crate::ql_consistency", "")
+                            .replace("ql_consistency::", "")
+                            .split(|c: char| !c.is_alphanumeric() && c != '_')
+                            .any(|token| token == "ql_consistency")
+                })
+                .collect();
+            assert_eq!(
+                mentions, allowed,
+                "{krate}/{file}: setting reads belong in StoreConfig"
+            );
+            if krate == "nrese-store"
+                && matches!(
+                    file.as_str(),
+                    "src/config.rs" | "src/service.rs" | "src/entailment.rs"
+                )
+            {
+                assert!(
+                    source.contains(".ql_assessment_mode("),
+                    "{file} must use the decider"
+                );
+            }
+        }
+    }
+}
+
 /// The signature line of the function around line `at` of `lines`.
 fn enclosing_fn<'a>(lines: &[&'a str], at: usize) -> &'a str {
     lines[..=at]
