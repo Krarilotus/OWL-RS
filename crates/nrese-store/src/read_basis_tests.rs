@@ -5,8 +5,8 @@ use nrese_reasoner::{ReasonerConfig, ReasonerService, ReasoningMode, UserRules};
 
 use super::{Certificate, Literal, PublicationBasis, StoreService, hooks};
 use crate::{
-    CancellationToken, MutationPipeline, QlRewritingMode, SparqlQueryRequest, SparqlUpdateRequest,
-    StatementOp, StatementsRequest, StoreConfig, StoreError,
+    CancellationToken, MutationPipeline, QlConsistency, QlRewritingMode, SparqlQueryRequest,
+    SparqlUpdateRequest, StatementOp, StatementsRequest, StoreConfig, StoreError,
 };
 
 const PREFIXES: &str = "PREFIX : <http://example.com/> \
@@ -19,16 +19,18 @@ const PREFIXES: &str = "PREFIX : <http://example.com/> \
 fn registration_preserves_the_published_stack_and_verdict() {
     let rule = "{ ?x <http://e/alias> ?y } => { ?x <http://www.w3.org/2002/07/owl#sameAs> ?y } .";
     let user = UserRules::n3("rules.n3", rule).expect("valid user rules");
-    for mode in ReasoningMode::REASONING
+    for (mode, assessment) in ReasoningMode::REASONING
         .into_iter()
         .chain([ReasoningMode::Custom, ReasoningMode::Disabled])
+        .map(|mode| (mode, QlConsistency::On))
+        .chain([(ReasoningMode::Owl2Ql, QlConsistency::Off)])
     {
         let custom = mode == ReasoningMode::Custom;
         let rules = custom.then(|| Arc::new(user.clone()));
         let config = ReasonerConfig::for_mode(mode).with_rules(rules).unwrap();
         let program = config.materialised_program();
         let reasoner = Arc::new(ReasonerService::new(config));
-        let config = StoreConfig::in_memory().with_ql_consistency(crate::QlConsistency::On);
+        let config = StoreConfig::in_memory().with_ql_consistency(assessment);
         let store = Arc::new(StoreService::new(config).expect("store"));
         if let Some(program) = &program {
             store
