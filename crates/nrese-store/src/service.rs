@@ -4562,7 +4562,7 @@ mod certificate_tests {
         let store_dir = dir.path().join("store");
         let config = || StoreConfig {
             ql_rewriting: crate::QlRewritingMode::On,
-            ..StoreConfig::on_disk(&store_dir)
+            ..StoreConfig::on_disk(&store_dir).with_ql_consistency(crate::QlConsistency::On)
         };
         let marker = || std::fs::read(store_dir.join(super::REASONING_MARKER)).ok();
         let ask = |store: &StoreService, query: &str| {

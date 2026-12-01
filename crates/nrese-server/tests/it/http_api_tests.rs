@@ -742,7 +742,8 @@ async fn the_console_is_served_from_the_binary() -> Result<(), Box<dyn std::erro
 async fn query_answers_say_whether_answers_through_existentials_are_complete()
 -> Result<(), Box<dyn std::error::Error>> {
     // `auto`, the default: on under owl2-ql.
-    let app = test_app_with_settings(
+    let app = crate::support::test_app_with_store_config(
+        nrese_store::StoreConfig::in_memory().with_ql_consistency(nrese_store::QlConsistency::On),
         PolicyConfig::default(),
         ReasonerConfig::for_mode(nrese_reasoner::ReasoningMode::Owl2Ql),
     )?;

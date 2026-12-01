@@ -1,7 +1,9 @@
 use std::sync::Arc;
 
 use nrese_rdf::{NamedNodeRef, vocab::rdf};
-use nrese_reasoner::{RuleProgram, UserRules, rulesets::Ruleset};
+use nrese_reasoner::{
+    ReasonerConfig, ReasonerService, ReasoningMode, RuleProgram, UserRules, rulesets::Ruleset,
+};
 
 use super::{StoreService, hooks::PROGRAM_COMPILED};
 use crate::{QlConsistency, ReadScope, StoreConfig, reasoning::JustificationMode};
@@ -32,9 +34,11 @@ fn ql_program_normalises_in_both_directions() {
 fn ql_proof_and_equality_entries_compile_the_receiving_program() {
     let bare = RuleProgram::from(Ruleset::Owl2Ql);
     for (setting, denials) in [(QlConsistency::On, false), (QlConsistency::Off, true)] {
-        let store =
-            StoreService::new(StoreConfig::in_memory().with_ql_consistency(setting)).unwrap();
-        store.update_str_ungated("INSERT DATA { <urn:A> <http://www.w3.org/2000/01/rdf-schema#subClassOf> <urn:B> . <urn:x> a <urn:A> }").unwrap();
+        let config = StoreConfig::in_memory().with_ql_consistency(setting);
+        let store = Arc::new(StoreService::new(config).unwrap());
+        let reasoner = ReasonerService::new(ReasonerConfig::for_mode(ReasoningMode::Disabled));
+        let writer = crate::MutationPipeline::new(Arc::clone(&store), Arc::new(reasoner));
+        writer.execute_update_str("INSERT DATA { <urn:A> <http://www.w3.org/2000/01/rdf-schema#subClassOf> <urn:B> . <urn:x> a <urn:A> }").unwrap();
         store.rematerialise(&bare).unwrap();
         let supplied = bare.clone().with_closure_denials(!denials);
         let expected = bare.clone().with_closure_denials(denials).fingerprint();
@@ -72,7 +76,6 @@ fn ql_proof_and_equality_entries_compile_the_receiving_program() {
 #[test]
 fn ql_catalogue_change_assesses_within_the_kept_budget() {
     use crate::catalog::{Catalog, DEFAULT_REPOSITORY, RepositorySettings};
-    use nrese_reasoner::{ReasonerConfig, ReasonerService, ReasoningMode};
     use std::fmt::Write as _;
 
     let bytes = 8 << 20;

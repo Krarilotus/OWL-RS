@@ -63,7 +63,7 @@ fn a_harmless_declaration_does_not_reject_old_clashes() {
     let store = Arc::new(
         StoreService::new(StoreConfig {
             total_query_memory_bytes: KEPT + SCRATCH + SHARED_MARGIN,
-            ..StoreConfig::in_memory()
+            ..StoreConfig::in_memory().with_ql_consistency(nrese_store::QlConsistency::On)
         })
         .unwrap(),
     );

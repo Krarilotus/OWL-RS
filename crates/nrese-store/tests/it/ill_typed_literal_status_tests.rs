@@ -353,7 +353,8 @@ fn the_dl_verdict_is_not_consistent_while_an_ill_typed_literal_is_held() {
 /// repair ends the quarantine; then the store says `unknown`, as the literal is still held.
 #[test]
 fn a_quarantined_store_holding_an_ill_typed_literal_revalidates_on_every_commit() {
-    let store = Arc::new(StoreService::new(StoreConfig::in_memory()).expect("store"));
+    let config = StoreConfig::in_memory().with_ql_consistency(nrese_store::QlConsistency::On);
+    let store = Arc::new(StoreService::new(config).expect("store"));
     store
         .execute_update(&SparqlUpdateRequest::new(format!(
             "{PREFIXES}INSERT DATA {{ :A owl:disjointWith :B . :x a :A , :B . \

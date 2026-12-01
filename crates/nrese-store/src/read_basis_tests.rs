@@ -14,7 +14,8 @@ const PREFIXES: &str = "PREFIX : <http://example.com/> \
     PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#> ";
 
 fn pipeline(mode: ReasoningMode, data: &str) -> MutationPipeline {
-    let store = Arc::new(StoreService::new(StoreConfig::in_memory()).expect("store"));
+    let config = StoreConfig::in_memory().with_ql_consistency(crate::QlConsistency::On);
+    let store = Arc::new(StoreService::new(config).expect("store"));
     let reasoner = Arc::new(ReasonerService::new(ReasonerConfig::for_mode(mode)));
     let pipeline = MutationPipeline::new(store, reasoner);
     pipeline
