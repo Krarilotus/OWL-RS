@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use nrese_rdf::{
-    NamedNode, Triple,
+    BlankNode, NamedNode, Triple,
     vocab::{owl, rdf},
 };
 use nrese_reasoner::{ReasonerConfig, ReasonerService, ReasoningMode, rulesets::Ruleset};
@@ -244,6 +244,40 @@ fn ql_assessment_off_entailment_leaves_a_missing_proof_undecided() {
                 .unwrap_err()
                 .to_string()
                 .contains("consistency not assessed")
+    );
+}
+
+/// Spec: Off keeps proofs by refutation and reports why an unrefuted conclusion is undecided.
+#[test]
+fn ql_assessment_off_entailment_refutes_an_opposite() {
+    let pipe = pipeline(StoreConfig::in_memory());
+    insert(&pipe, ":A owl:disjointWith :B . :x a :B . :y a :A .").unwrap();
+    let complement_of_a = |subject| {
+        let complement = BlankNode::new_unchecked("complement");
+        [
+            Triple::new(
+                NamedNode::new_unchecked(subject),
+                rdf::TYPE,
+                complement.clone(),
+            ),
+            Triple::new(
+                complement,
+                owl::COMPLEMENT_OF,
+                NamedNode::new_unchecked("http://example.org/A"),
+            ),
+        ]
+    };
+    let store = pipe.store();
+    assert_eq!(
+        store
+            .entails(Ruleset::Owl2Ql, &complement_of_a("http://example.org/x"))
+            .unwrap(),
+        Entailment::Entailed
+    );
+    let answer = store.entails(Ruleset::Owl2Ql, &complement_of_a("http://example.org/y"));
+    assert!(
+        matches!(&answer, Err(StoreError::Undecided(why)) if why.contains("consistency not assessed")),
+        "{answer:?}"
     );
 }
 

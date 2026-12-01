@@ -8,6 +8,26 @@ use nrese_reasoner::{
 use super::{StoreService, hooks::PROGRAM_COMPILED};
 use crate::{QlConsistency, ReadScope, StoreConfig, reasoning::JustificationMode};
 
+/// Spec: program selection, assessment and replica entailment share one setting decision.
+#[test]
+fn ql_setting_has_one_decider() {
+    for (consumer, source, field_uses) in [
+        ("configuration", include_str!("../config.rs"), 2),
+        ("service", include_str!("../service.rs"), 0),
+        ("entailment", include_str!("../entailment.rs"), 0),
+    ] {
+        assert_eq!(
+            source.matches(".ql_consistency").count(),
+            field_uses,
+            "{consumer} must leave the setting decision to StoreConfig"
+        );
+        assert!(
+            source.contains(".ql_assessment_mode("),
+            "{consumer} must use the decider"
+        );
+    }
+}
+
 /// Spec: the receiving store chooses whether the OWL 2 QL program carries its
 /// closure denials, retaining named keys and the user's rules.
 #[test]
