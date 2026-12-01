@@ -726,6 +726,13 @@ fn reasked(
 /// write's is `write`).
 type Verdict = (usize, String, String, BTreeSet<String>);
 
+/// A seed's verdicts ([`Case::seed_verdicts`]): HermiT's, and Openllet's if asked.
+#[derive(Debug)]
+struct Judged {
+    hermit: Vec<Verdict>,
+    openllet: Vec<Verdict>,
+}
+
 /// A row's outcome from HermiT's verdict and Openllet's, if asked. A failure needs both to fail
 /// it on the same answer: the same expected rows, or a counterexample in common. A row HermiT
 /// finds missing from a `complete` answer that Openllet doesn't is a failure to be judged by the
@@ -944,6 +951,27 @@ impl Case {
         let kept = tuples.into_iter().filter(|t| !(distinct && t[0] == t[1]));
         kept.map(|t| (t.clone(), ask(&t, &q.pos), ask(&t, &q.neg)))
             .collect()
+    }
+
+    /// A seed's verdicts on `picked`, the store having answered `got`: HermiT's on every query,
+    /// and Openllet's when a query is a key control or HermiT fails or declines one; each
+    /// disputed row's questions asked once more of `again` ([`reasked`]).
+    fn seed_verdicts(
+        &self,
+        picked: &[usize],
+        got: &Answers,
+        reference: &mut Reference,
+        again: &mut Reference,
+    ) -> Judged {
+        let none = BTreeSet::new();
+        let hermit = self.verdicts(&none, picked, got, reference, "hermit", Some(&mut *again));
+        let twice = |c: &String| fails(c) || c.starts_with("declined");
+        let control = self.queries.iter().any(|q| q.alone == Some(false));
+        let openllet = match control || hermit.iter().any(|(_, c, ..)| twice(c)) {
+            true => self.verdicts(&none, picked, got, reference, "openllet", Some(again)),
+            false => Vec::new(),
+        };
+        Judged { hermit, openllet }
     }
 
     /// The verdict, with what each side gave, on each query of `picked` (one past the
@@ -1236,18 +1264,8 @@ fn dl_answers_agree_with_outside_reasoners() {
                     let (none, picked) = (BTreeSet::new(), case.picked(case.queries.len() + 1));
                     let texts: Vec<String> = picked.iter().map(|&k| case.text(k)).collect();
                     let got = store(&case.commits(&none), &texts);
-                    let reask = Some(&mut again);
-                    let hermit =
-                        case.verdicts(&none, &picked, &got, &mut reference, "hermit", reask);
-                    let twice = |c: &String| fails(c) || c.starts_with("declined");
-                    let control = case.queries.iter().any(|q| q.alone == Some(false));
-                    let openllet = match control || hermit.iter().any(|(_, c, ..)| twice(c)) {
-                        true => {
-                            let reask = Some(&mut again);
-                            case.verdicts(&none, &picked, &got, &mut reference, "openllet", reask)
-                        }
-                        false => Vec::new(),
-                    };
+                    let Judged { hermit, openllet } =
+                        case.seed_verdicts(&picked, &got, &mut reference, &mut again);
                     for v in &hermit {
                         let (i, class, detail) = (&v.0, &v.1, &v.2);
                         let openllet = openllet.iter().find(|o| o.0 == *i);
@@ -1540,6 +1558,72 @@ fn planted_answers_are_judged_by_kind_and_label() {
     assert_eq!(outcome(&wrong, Some(&two), None), "set-aside");
     let unjudged = (0, "not-judged".to_owned(), String::new(), BTreeSet::new());
     assert_eq!(outcome(&unjudged, None, None), "not-judged");
+}
+
+/// A seed's second asks are bounded: every failing row's questions are asked once more, all of
+/// them and before any passing row's; passing rows' are asked while 20 last, over every query and
+/// both references in the seed, and each row counts the questions it leaves out as not reasked.
+/// Here six sound-only answers lack every row a stand-in entailing everything holds (passing,
+/// four questions each), and one `complete` answer lacks them too (failing, so Openllet is asked
+/// as well): 48 passing questions over the two references, 8 failing. The second asks' stand-in
+/// repeats itself for its first 8 asks only, so a failing row reasked first reads "same".
+#[test]
+#[cfg(unix)]
+fn a_seed_reasks_every_failing_question_first_and_at_most_20_passing() {
+    let yes = r#"awk -W interactive -F'\t' '{ printf "c"; for (i = 3; i <= NF; i++)
+        if ($i != "") printf "1"; print ""; fflush() }'"#;
+    let first_eight = r#"awk -W interactive -F'\t' '{ n++; printf "c"; for (i = 3; i <= NF; i++)
+        if ($i != "") printf (n <= 8 ? "1" : "0"); print ""; fflush() }'"#;
+    let mut reference = Reference::new(yes.to_owned(), Duration::from_secs(10));
+    let mut again = Reference::new(first_eight.to_owned(), Duration::from_secs(10));
+    let (mut case, mut r) = (generate(0), Rng::new(0));
+    let first = case.queries.len();
+    for c in 0..7 {
+        case.queries
+            .push(query("type", &format!("T f:C{c} x"), &mut r));
+    }
+    let picked: Vec<usize> = (first..first + 7).collect();
+    let served = |label: &str| -> Result<Answer, String> {
+        let (label, paths, rows) = (label.to_owned(), String::new(), BTreeSet::new());
+        Ok(Answer { label, paths, rows })
+    };
+    let mut answers: Vec<_> = (0..6).map(|_| served("sound-only")).collect();
+    answers.push(served("complete"));
+    let got = Ok((answers, String::new()));
+    let judged = case.seed_verdicts(&picked, &got, &mut reference, &mut again);
+    // The count a row's second-ask text gives before `what`: "N reasked alone", "N not reasked".
+    let count = |detail: &str, what: &str| -> usize {
+        let tail = detail
+            .rsplit("; first asked with ")
+            .next()
+            .unwrap_or_default();
+        let parts = tail
+            .split(", ")
+            .filter_map(|p| p.split(':').next()?.strip_suffix(what));
+        parts.filter_map(|n| n.parse::<usize>().ok()).sum()
+    };
+    let (mut reasked, mut left_out) = (0, 0);
+    for (name, verdicts) in [("hermit", &judged.hermit), ("openllet", &judged.openllet)] {
+        assert_eq!(verdicts.len(), 7, "{name}: {verdicts:?}");
+        for (k, (_, class, detail, _)) in verdicts.iter().enumerate() {
+            let (asked, not) = (
+                count(detail, " reasked alone"),
+                count(detail, " not reasked"),
+            );
+            if k == 6 {
+                assert_eq!(class, "missing", "{name}");
+                assert!(
+                    detail.ends_with("4 reasked alone: same"),
+                    "{name}: {detail}"
+                );
+                continue;
+            }
+            assert_eq!(class, "sound-only-missing", "{name}");
+            assert_eq!(asked + not, 4, "{name} {k}: {detail}");
+            (reasked, left_out) = (reasked + asked, left_out + not);
+        }
+    }
+    assert_eq!((reasked, left_out), (20, 28), "{judged:?}");
 }
 
 /// The real references, for the planted faults below (run by outside.sh before a campaign).
