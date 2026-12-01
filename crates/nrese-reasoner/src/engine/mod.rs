@@ -60,7 +60,7 @@ pub use materialise::{
 /// schema vocabulary as engine ids. Ids never change once interned, so it is built once.
 pub struct Program {
     pub program: RuleProgram,
-    rules: Vec<Rule>,
+    rules: Arc<[Rule]>,
     lists: Option<ListVocabulary>,
     schema: Schema,
     /// Leave out memberships in unnamed classes nothing consumes (W7).
@@ -93,23 +93,8 @@ pub struct Program {
     /// Where a rule reads the data's annotation properties ([`Guard::NotAnnotation`]): the
     /// built-in ones and the declaring statements, by the OWL reader's rule.
     annotations: Option<AnnotationProperties>,
+    /// The last bound rules and their annotation set, guarded by a leaf lock.
     annotation_binding: Mutex<Option<(AnnotationIds, Arc<[Rule]>)>>,
-}
-
-enum RuleSlice<'a> {
-    Borrowed(&'a [Rule]),
-    Shared(Arc<[Rule]>),
-}
-
-impl std::ops::Deref for RuleSlice<'_> {
-    type Target = [Rule];
-
-    fn deref(&self) -> &[Rule] {
-        match self {
-            Self::Borrowed(rules) => rules,
-            Self::Shared(rules) => rules,
-        }
-    }
 }
 
 impl std::fmt::Debug for Program {
@@ -194,7 +179,7 @@ impl Program {
 
     /// The rules for a run over `snapshot`: where a rule reads the annotation properties,
     /// with [`Self::annotation_ids`], fixed for the run.
-    fn rules_for(&self, snapshot: &Snapshot) -> RuleSlice<'_> {
+    fn rules_for(&self, snapshot: &Snapshot) -> Arc<[Rule]> {
         self.rules_with(self.annotation_ids(snapshot).as_ref())
     }
 
@@ -220,23 +205,26 @@ impl Program {
     }
 
     /// The rules, where a rule reads the annotation properties, with `set`.
-    fn rules_with(&self, set: Option<&AnnotationIds>) -> RuleSlice<'_> {
+    fn rules_with(&self, set: Option<&AnnotationIds>) -> Arc<[Rule]> {
         let Some(set) = set else {
-            return RuleSlice::Borrowed(&self.rules);
+            return Arc::clone(&self.rules);
         };
-        let mut binding = self.annotation_binding.lock().unwrap();
+        let mut binding = self
+            .annotation_binding
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some((saved, rules)) = &*binding
             && saved == set
         {
-            return RuleSlice::Shared(Arc::clone(rules));
+            return Arc::clone(rules);
         }
-        let mut rules = self.rules.clone();
+        let mut rules = self.rules.to_vec();
         #[cfg(test)]
         tests::ANNOTATION_BINDS.set(tests::ANNOTATION_BINDS.get() + 1);
         crate::rulesets::bind_annotations(&mut rules, set);
         let rules: Arc<[Rule]> = rules.into();
         *binding = Some((set.clone(), Arc::clone(&rules)));
-        RuleSlice::Shared(rules)
+        rules
     }
 
     /// The rules as the delta executor takes them; a rule that reads the annotation
@@ -300,7 +288,7 @@ impl Program {
         }
         Ok(Self {
             program: program.clone(),
-            rules,
+            rules: rules.into(),
             lists,
             schema,
             hide_unnamed_classes: false,
@@ -572,16 +560,13 @@ mod tests {
     }
 
     /// Equal sorted sets yield the same rules as a fresh binding, even after
-    /// another set was used. A run with no set borrows the unbound rules.
+    /// another set was used. A run with no set shares the unbound rules.
     #[test]
     fn ql_annotation_binding_matches_fresh_rules() {
         let engine = Engine::new(EngineConfig::default()).unwrap();
         let tx = engine.transaction();
         let program = Program::compile(&Ruleset::Owl2Ql.into(), &|term| tx.intern(term));
-        assert!(std::ptr::eq::<[super::Rule]>(
-            &program.rules_with(None)[..],
-            &program.rules[..],
-        ));
+        assert!(Arc::ptr_eq(&program.rules_with(None), &program.rules));
         for seed in 0..16 {
             for ids in [
                 vec![seed, seed + 3],
