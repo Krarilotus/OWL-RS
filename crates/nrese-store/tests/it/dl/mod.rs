@@ -7,6 +7,7 @@ mod cache_admission;
 pub(crate) mod classification;
 pub(crate) mod consistency;
 mod counterexample_witness;
+mod data_equality;
 mod dataset_reasons;
 mod datatypes;
 mod deep_expressions;

@@ -313,3 +313,72 @@ fn w3c_inconsistencies_clash_and_entailed_assertions_are_in_u1() {
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
+
+/// Which W3C OWL 2 DL cases (premises, direct semantics, none importing) have a data
+/// existential (`∃d.R`, `≥ n d.R` or `= n d.R` with `n ≥ 1`; a `d value v` apart: its one value
+/// needs no Skolem constant), and of those which also have an equality of data values (a
+/// functional data property, `≤ n d.R`, `= n d.R`, or a key over data properties). A census,
+/// printed: the cases a bound on such values may touch. Run alone, `--ignored --nocapture`.
+#[test]
+#[ignore = "a census of the W3C test cases, printed"]
+fn w3c_census_of_data_existentials_and_data_equalities() {
+    let path = suite_path();
+    let text = std::fs::read_to_string(&path).expect("the W3C OWL 2 test cases");
+    let (mut cases_read, mut existential, mut both) = (0, Vec::new(), Vec::new());
+    for case in cases(&text) {
+        let mut table = Table::default();
+        let Some(premise) = case.premise.as_deref().and_then(parse) else {
+            continue;
+        };
+        let input = ids(&mut table, premise);
+        let imports = table.named(&format!("{OWL}imports"));
+        if input.iter().any(|t| t[1] == imports) {
+            continue;
+        }
+        let (ontology, _) = support::read(&mut table, &input);
+        cases_read += 1;
+        let exprs = (0..ontology.classes.len()).map(|i| ontology.classes.get(i as u32));
+        let (mut some, mut value, mut equal) = (false, false, false);
+        for expr in exprs {
+            match expr {
+                ClassExpr::DataSome(..) => some = true,
+                ClassExpr::DataMin(n, ..) if *n >= 1 => some = true,
+                ClassExpr::DataExact(n, ..) => {
+                    some |= *n >= 1;
+                    equal = true;
+                }
+                ClassExpr::DataMax(..) => equal = true,
+                ClassExpr::DataHasValue(..) => value = true,
+                _ => {}
+            }
+        }
+        for axiom in &ontology.axioms {
+            match axiom {
+                Axiom::FunctionalDataProperty(_) => equal = true,
+                Axiom::HasKey(_, _, data) if !data.is_empty() => equal = true,
+                _ => {}
+            }
+        }
+        if some {
+            existential.push(case.name.clone());
+            if equal {
+                both.push(case.name.clone());
+            }
+        } else if value {
+            println!("CENSUS\tvalue only\t{}", case.name);
+        }
+    }
+    for name in &existential {
+        let with = if both.contains(name) {
+            "with a data equality"
+        } else {
+            "no data equality"
+        };
+        println!("CENSUS\tdata existential\t{with}\t{name}");
+    }
+    println!(
+        "CENSUS\ttotal\t{cases_read} cases read, {} with a data existential, {} of them with a data equality",
+        existential.len(),
+        both.len()
+    );
+}
