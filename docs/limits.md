@@ -287,7 +287,9 @@ leave something out.
   them. Such input is outside OWL 2 DL.
 - A literal value under an inverse, symmetric or functional object property gives a fact no
   store holds, with the literal as its subject. A read after a later commit may miss what
-  follows from it, and `owl2-ql` and `owl2-dl` still tell it `complete`; `owl2-rl` doesn't. For
+  follows from it. `owl2-dl` can still report `complete`, as can `owl2-ql` with
+  `reasoner.ql_consistency = "on"`. With assessment off by default, these `owl2-ql` inference
+  answers cannot report `complete`. `owl2-rl` also withholds that label. For
   one: `:p owl:inverseOf :q . :a :p "v"`, then `:q rdfs:range :D`, asked `:a a :D`. That input
   is outside OWL 2 DL. A literal typed by a range is such a fact too, in valid OWL 2 DL: read
   back by `someValuesFrom` that datatype in a later commit (`:p rdfs:range xsd:integer .
