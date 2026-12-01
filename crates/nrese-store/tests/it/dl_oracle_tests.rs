@@ -1398,6 +1398,32 @@ fn a_load_of_unknown_consistency_is_undecided() {
     }
 }
 
+/// - Input: the case types `C` an individual it names `urn:x-oracle:fresh`, which a probe
+///   for a class of every element could take for a name of its own; `b` may be outside
+///   `C`. The read is `?x a C`.
+/// - Expected: compared under both regimes, not declined: `C` holds of a named individual,
+///   not of every element.
+#[test]
+fn a_probe_for_every_element_takes_no_name_of_the_case() {
+    let turtle =
+        format!("{HEAD}:C a owl:Class . <urn:x-oracle:fresh> a :C . :b a owl:NamedIndividual .");
+    let case = Case {
+        name: "named-probe",
+        turtle: &turtle,
+        query: "SELECT ?x { ?x a <http://e/C> }",
+    };
+    let expiry = Expiry::at(std::time::Instant::now() + std::time::Duration::from_secs(120));
+    let found = verdicts(&case, Relation::Direct, &expiry);
+    assert_eq!(found.len(), 2, "{found:?}");
+    for (ruleset, verdict) in found {
+        assert!(
+            matches!(verdict, Verdict::Agree | Verdict::Reported),
+            "{}: {verdict:?}",
+            ruleset.name()
+        );
+    }
+}
+
 /// - Input: case 95 of the generated run with `NRESE_FUZZ_SEED=158`, inconsistent in
 ///   its first four draws (D16-460): kept so, it was 8 of its family's 34 verdicts, over
 ///   the family's fifth, and the run was inconclusive on a draw. Then a family whose every
