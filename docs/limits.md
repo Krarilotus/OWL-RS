@@ -624,6 +624,10 @@ leave something out.
   part has no stated bound in this release.
 - Near the memory limit, a cached decoding can cause a refusal while memory the cache could give back is still
   held. The output is never wrong.
+- Under a per-query memory limit, parallel scheduling never causes a refusal: a query is refused only where it would
+  also be refused with its parallel parts run one at a time. Where its parts are refused in parallel, they run again
+  one at a time, which costs that time. The promise is about one query's own limit: under the limit shared between
+  queries, a refusal depends on what the others hold.
 - A published snapshot's `owl:sameAs` classes are built by the first query that needs them, charged to its memory.
   Where they don't fit, that query runs without them and nothing is kept, until a query with room builds them: the
   answer is the same, only slower. Earlier versions built them in the first query whatever its budget.

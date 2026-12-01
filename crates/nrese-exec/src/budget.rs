@@ -580,6 +580,33 @@ impl Budget {
     pub fn limit(&self) -> usize {
         self.limit
     }
+    /// A budget beside this one whose refusals neither it nor any level above records: an
+    /// optional part ([`Envelope::optional_part`]) of the envelope this is an unlimited part
+    /// of, so that it charges the same levels, with the same room and grant cap. `None` for
+    /// any other budget (an envelope, a root, a part with a limit of its own). For work that
+    /// runs again, charging this budget, where it is refused ([`crate::Parts`]).
+    pub fn unrecorded_beside(&self) -> Option<Budget> {
+        match &self.parent {
+            Some(Parent::Envelope(envelope)) if self.limit == usize::MAX => {
+                Some(envelope.optional_part())
+            }
+            _ => None,
+        }
+    }
+
+    /// Records a refusal here and above, as a charge refused here records one: for a refusal
+    /// judged on a budget beside this one that recorded none ([`Self::unrecorded_beside`]).
+    pub(crate) fn record_refusal(&self) {
+        // Before the credit is returned: see `add_credit`.
+        self.refused.store(true, Ordering::SeqCst);
+        self.return_credit();
+        if let Some(Parent::Envelope(envelope)) = &self.parent
+            && !self.optional
+        {
+            envelope.record_refusal();
+        }
+    }
+
     /// Whether a charge can ever fail: a finite limit here or above.
     pub fn is_bounded(&self) -> bool {
         self.limit != usize::MAX
@@ -1097,6 +1124,23 @@ impl<B: Deref<Target = Budget>> Reservation<B> {
             return Err(self.budget.refuse(bytes, self.budget.used()));
         };
         self.budget.take(bytes)?;
+        self.bytes = total;
+        #[cfg(any(test, feature = "measure"))]
+        crate::measure::reserved(&self.budget, self.tag, bytes);
+        Ok(())
+    }
+
+    /// [`Self::charge`] with no refusal recorded, on the budget or above: for a charge of work
+    /// that runs again where it is refused ([`crate::Finish::charge`]). Its own method, so the
+    /// ordinary charge carries no choice of whether to record.
+    pub(crate) fn charge_unrecorded(&mut self, bytes: usize) -> Result<(), BudgetExceeded> {
+        if bytes == 0 {
+            return Ok(());
+        }
+        let Some(total) = self.bytes.checked_add(bytes) else {
+            return Err(self.budget.exceeded(bytes, self.budget.used()));
+        };
+        self.budget.take_as(bytes, false)?;
         self.bytes = total;
         #[cfg(any(test, feature = "measure"))]
         crate::measure::reserved(&self.budget, self.tag, bytes);
@@ -1692,6 +1736,24 @@ impl<T, B: Deref<Target = Budget>> Charged<T, Reservation<B>> {
     pub fn with_capacity(budget: B, capacity: usize) -> Result<Self, BudgetExceeded> {
         let mut vec = Self::new(budget);
         vec.reserve_exact(capacity)?;
+        Ok(vec)
+    }
+
+    /// [`Self::with_capacity`] with no refusal recorded, on the budget or above
+    /// ([`Reservation::charge_unrecorded`]): a finish's vector
+    /// ([`crate::Finish::vec_with_capacity`]).
+    pub(crate) fn with_capacity_unrecorded(
+        budget: B,
+        capacity: usize,
+    ) -> Result<Self, BudgetExceeded> {
+        let mut vec = Self::new(budget);
+        let Some(bytes) = Self::bytes(capacity) else {
+            let budget = &vec.held.budget;
+            return Err(budget.exceeded(usize::MAX, budget.used()));
+        };
+        vec.held.charge_unrecorded(bytes)?;
+        vec.items.reserve_exact(capacity);
+        debug_assert_eq!(Self::bytes(vec.items.capacity()), Some(bytes));
         Ok(vec)
     }
 

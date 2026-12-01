@@ -67,6 +67,8 @@ mod optimise_tests;
 #[cfg(test)]
 mod overlap_tests;
 #[cfg(test)]
+mod parallel_refusal_tests;
+#[cfg(test)]
 mod pass_fallback_tests;
 pub(crate) mod ql;
 mod ranges;
@@ -108,8 +110,8 @@ use nrese_exec::join::{
     left_join, outer_join_with_undef,
 };
 use nrese_exec::{
-    Budget, BudgetExceeded, ChargedMap, ChargedVec, Grant, IdTable, Reservation, UNDEF,
-    computed_id, computed_index,
+    Budget, BudgetExceeded, ChargedMap, ChargedVec, Finish, Grant, IdTable, PartStop, Parts,
+    Reservation, UNDEF, computed_id, computed_index,
 };
 use nrese_rdf::{Term, Variable};
 use nrese_sparql_syntax::Query;
@@ -5333,42 +5335,74 @@ impl<'a> Context<'a> {
             shared_positions: &shared_positions,
             positions: &positions,
             graphs: self.merge_set.as_ref().filter(|_| scan.merged()),
-            budget: &self.budget,
             width: vars.len(),
             max_rows: self.max_rows(vars.len()),
-            produced: AtomicUsize::new(0),
             seeks: std::sync::Mutex::default(),
         };
         let token = self.cancellation.clone();
         let cancelled = move || token.as_ref().is_some_and(CancellationToken::is_cancelled);
         let rows = result.table.len();
         let out = if rows < 2 * PROBE_CHUNK {
-            probe.rows(0..rows, &cancelled)
+            let produced = Cell::new(0);
+            let count = |rows: usize| {
+                produced.set(produced.get() + rows);
+                produced.get()
+            };
+            probe.rows(&self.snapshot, &self.budget, 0..rows, &cancelled, &count)
         } else {
             // The chunks' lists (their results, then their tables and their charges apart,
             // then the tables joined) and each chunk's own column list and row buffer, a
             // column header and a value a column, charged first: the chunks grow with the
             // input's rows.
             let chunks = rows.div_ceil(PROBE_CHUNK);
-            let entry = size_of::<Result<(IdTable, Reservation<&Budget>), ProbeStop>>();
+            type Chunk<'r> = Result<(IdTable, Reservation<&'r Budget>), PartStop<ProbeStop>>;
+            let entry = size_of::<(Chunk<'_>, usize)>();
             let columns = vars.len() * (size_of::<Vec<u64>>() + size_of::<u64>());
             let mut lists = Reservation::new(&*self.budget);
             match lists.charge(chunks.saturating_mul(4 * entry + columns)) {
                 Err(exceeded) => Err(ProbeStop::Memory(exceeded)),
                 Ok(()) => {
-                    let parts: Vec<Result<_, ProbeStop>> = (0..chunks)
-                        .into_par_iter()
-                        .map(|i| {
-                            probe.rows(
-                                i * PROBE_CHUNK..((i + 1) * PROBE_CHUNK).min(rows),
-                                &cancelled,
-                            )
+                    // The chunks through [`Parts`]: their rows counted as their own, let go
+                    // with them where they run again one at a time; each reads the index with a
+                    // reader of its own, on the budget its run charges, whose refusal is the
+                    // chunk's ([`Snapshot::reading_within`]); and their join into one table is
+                    // judged with them ([`Parts::run_and`]).
+                    let as_part = |stop| match stop {
+                        ProbeStop::Cancelled => PartStop::Cancelled,
+                        ProbeStop::Memory(exceeded) => PartStop::Refused(exceeded),
+                        ProbeStop::TooManyRows => PartStop::Other(ProbeStop::TooManyRows),
+                    };
+                    let operator = &self.budget;
+                    let parts =
+                        Parts::sharing(chunks, operator, &cancelled).map_err(ProbeStop::Memory);
+                    parts.and_then(|parts| {
+                        let joined = parts.run_and(
+                            |part| {
+                                let i = part.index();
+                                let range = i * PROBE_CHUNK..((i + 1) * PROBE_CHUNK).min(rows);
+                                let count = |rows| part.count_rows(rows);
+                                let budget = part.shared_budget(operator);
+                                let read = probe.snapshot.reading_within(budget)?;
+                                let out =
+                                    probe.rows(&read, part.budget(), range, &cancelled, &count);
+                                // A read its reader refused may have stopped short: that
+                                // refusal is the chunk's stop, before whatever the chunk met
+                                // after it (its row limit) and whatever it made. A refused
+                                // match ends the only read its reader charges (one that
+                                // expands equality classes), so the reader's is earlier.
+                                match read.read_refused() {
+                                    Some(refused) => Err(PartStop::Refused(refused)),
+                                    None => out.map_err(as_part),
+                                }
+                            },
+                            |finish, parts| probe.concat(finish, parts).map_err(as_part),
+                        );
+                        joined.map_err(|stop| match stop {
+                            PartStop::Cancelled => ProbeStop::Cancelled,
+                            PartStop::Refused(exceeded) => ProbeStop::Memory(exceeded),
+                            PartStop::Other(stop) => stop,
                         })
-                        .collect();
-                    parts
-                        .into_iter()
-                        .collect::<Result<Vec<_>, ProbeStop>>()
-                        .and_then(|parts| probe.concat(parts))
+                    })
                 }
             }
         };
@@ -5796,17 +5830,17 @@ impl<'a> Context<'a> {
     /// each distinct id is decoded once, the distinct terms are sorted, and every row gets its
     /// term's rank: equal-ordering terms (1 and 1.0) share a rank.
     /// Every aggregate of every group (`members` lists each group's rows), in parallel
-    /// chunks of groups for large inputs. The terms the aggregation keeps are charged as
-    /// they are made ([`aggregate::Kept`]); with the results comes their charge (bytes the
-    /// caller releases once it let them go).
+    /// chunks of groups for large inputs ([`Parts`]: refused only where the chunks, run one
+    /// at a time, are). The terms the aggregation keeps are charged as they are made
+    /// ([`aggregate::Kept`]); with the results comes their charge, a reservation per chunk,
+    /// which the caller drops once it let them go.
     fn aggregate_groups(
         &self,
         solutions: &Solutions,
         members: &[Vec<usize>],
         aggregates: &[(Variable, AggregateExpression)],
-    ) -> NativeResult<(Vec<Vec<Agg>>, usize)> {
+    ) -> NativeResult<(Vec<Vec<Agg>>, Vec<Reservation>)> {
         let shared: &Arc<Budget> = &self.budget;
-        let budget: &Budget = shared;
         // The aggregates of `groups`, with their results' charge; the refusal that ended
         // them, if one did.
         let aggregate = |aggregator: &Aggregator<'_>,
@@ -5829,7 +5863,7 @@ impl<'a> Context<'a> {
         };
         if solutions.table.len() < 2 * PARALLEL_EXPRESSION_ROWS || members.len() < 2 {
             let term = |id: u64| self.term(id);
-            let kept = aggregate::Kept::new(&self.budget);
+            let kept = aggregate::Kept::new(&self.budget, rayon::current_num_threads());
             let aggregator = Aggregator {
                 evaluator: &self.evaluator,
                 term: &term,
@@ -5840,7 +5874,7 @@ impl<'a> Context<'a> {
             let out = aggregate(&aggregator, &kept, members)
                 .map_err(QueryEvaluationError::MemoryLimit)?;
             drop(aggregator);
-            return Ok((out, kept.results()));
+            return Ok((out, vec![kept.results()]));
         }
         // Chunks of groups holding about PARALLEL_EXPRESSION_ROWS rows each.
         let mut bounds = vec![0];
@@ -5858,60 +5892,44 @@ impl<'a> Context<'a> {
         let computed = self.computed.borrow();
         let computed: &[Term] = &computed;
         let token = self.cancellation.as_ref();
+        let cancelled = || token.is_some_and(CancellationToken::is_cancelled);
         let (snapshot, evaluator): (&Snapshot, _) = (&self.snapshot, &self.evaluator);
         let decodes = &self.decodes;
-        // A part's aggregates and their charge; `Err(None)` once cancelled.
-        type Part = Result<(Vec<Vec<Agg>>, usize), Option<BudgetExceeded>>;
-        let parts: Vec<Part> = bounds
-            .par_windows(2)
-            .map(|window| {
-                if token.is_some_and(CancellationToken::is_cancelled) {
-                    return Err(None);
-                }
-                let decoder = Decoder::new(snapshot, computed, decodes, shared);
-                let term = |id: u64| decoder.term(id);
-                let kept = aggregate::Kept::new(shared);
-                let aggregator = Aggregator {
-                    evaluator,
-                    term: &term,
-                    memo: RefCell::default(),
-                    numbers: RefCell::default(),
-                    kept: Some(&kept),
-                };
-                let part = aggregate(&aggregator, &kept, &members[window[0]..window[1]]);
-                drop(aggregator);
-                let charged = kept.results();
-                match part {
-                    Ok(part) => Ok((part, charged)),
-                    Err(refused) => {
-                        budget.release(charged);
-                        Err(Some(refused))
-                    }
-                }
-            })
-            .collect();
-        let (mut out, mut charged) = (Vec::with_capacity(members.len()), 0usize);
-        let mut stop = None;
-        for part in parts {
-            match part {
-                Ok((part, bytes)) => {
-                    out.extend(part);
-                    charged = charged.saturating_add(bytes);
-                }
-                Err(why) => stop = Some(stop.flatten().or(why)),
-            }
+        // A part's aggregates, then their charge (dropped in that order).
+        let parts = Parts::sharing(bounds.len() - 1, shared, &cancelled)
+            .map_err(QueryEvaluationError::MemoryLimit)?;
+        let parts = parts.run(|part| {
+            let (start, end) = (bounds[part.index()], bounds[part.index() + 1]);
+            let budget = part.shared_budget(shared);
+            let decoder = Decoder::sharing(snapshot, computed, decodes, &budget, part.shares());
+            let term = |id: u64| decoder.term(id);
+            let kept = aggregate::Kept::new(&budget, part.shares());
+            let aggregator = Aggregator {
+                evaluator,
+                term: &term,
+                memo: RefCell::default(),
+                numbers: RefCell::default(),
+                kept: Some(&kept),
+            };
+            let out = aggregate(&aggregator, &kept, &members[start..end]);
+            drop(aggregator);
+            // Refused, the part's charge goes with `kept`.
+            Ok((out?, kept.results()))
+        });
+        let parts = parts.map_err(|stop: PartStop| match stop {
+            PartStop::Refused(refused) => QueryEvaluationError::MemoryLimit(refused),
+            PartStop::Cancelled => QueryEvaluationError::Cancelled,
+            PartStop::Other(never) => match never {},
+        })?;
+        let (mut out, mut charges) = (
+            Vec::with_capacity(members.len()),
+            Vec::with_capacity(parts.len()),
+        );
+        for (part, held) in parts {
+            out.extend(part);
+            charges.push(held);
         }
-        if let Some(why) = stop {
-            // Let go of what the other parts made, then of their charge.
-            drop(out);
-            budget.release(charged);
-            return Err(match why {
-                Some(refused) => QueryEvaluationError::MemoryLimit(refused),
-                None => QueryEvaluationError::Cancelled,
-            }
-            .into());
-        }
-        Ok((out, charged))
+        Ok((out, charges))
     }
 
     /// Ranks of `column`'s values in SPARQL's order. With `top = (k, descending)` only the
@@ -7252,14 +7270,31 @@ impl<'a> Decoder<'a> {
         decodes: &'a AtomicU64,
         budget: &Arc<Budget>,
     ) -> Self {
+        // As many fill theirs at once as the pool has threads.
+        Self::sharing(
+            snapshot,
+            computed,
+            decodes,
+            budget,
+            rayon::current_num_threads(),
+        )
+    }
+
+    /// As [`Self::new`], for one of `workers` filling theirs at once.
+    fn sharing(
+        snapshot: &'a Snapshot,
+        computed: &'a [Term],
+        decodes: &'a AtomicU64,
+        budget: &Arc<Budget>,
+        workers: usize,
+    ) -> Self {
         Self {
             snapshot,
             computed,
-            // As many fill theirs at once as the pool has threads.
             cache: RefCell::new(decode_cache::DecodeCache::new(
                 budget,
                 DECODER_CACHE_ENTRIES,
-                rayon::current_num_threads(),
+                workers,
             )),
             decodes,
         }
@@ -7320,7 +7355,7 @@ impl FilterMask<'_> {
 
 /// An index nested-loop join of a key-sorted `table` with `scan`: the index is probed once
 /// per distinct key. Holds only thread-safe state, so chunks of rows run in parallel.
-struct Probe<'a, 'b> {
+struct Probe<'a> {
     snapshot: &'a Snapshot,
     model: ReadModel,
     table: &'a IdTable,
@@ -7333,13 +7368,9 @@ struct Probe<'a, 'b> {
     /// For a merged default graph of listed graphs, the graphs ([`Context::merge_set`]):
     /// the index's matches in other graphs are skipped.
     graphs: Option<&'a crate::dataset::GraphSet>,
-    /// The query's budget: each chunk's output and scratch are charged to it before they
-    /// grow.
-    budget: &'b Budget,
     width: usize,
-    /// Output rows allowed in total (the query's memory budget), and produced so far.
+    /// Output rows allowed in total (the query's memory budget).
     max_rows: usize,
-    produced: AtomicUsize,
     /// The index seeks of all chunks.
     seeks: std::sync::Mutex<nrese_engine::SeekStats>,
 }
@@ -7351,33 +7382,38 @@ enum ProbeStop {
     Memory(BudgetExceeded),
 }
 
-impl<'b> Probe<'_, 'b> {
+impl Probe<'_> {
     /// The joined rows for `table` rows `rows`, in order. One probe cursor reads the index
     /// for all of them: the keys ascend in its order (`probe_join`), so each probe seeks
     /// forward from the last instead of searching every run from the root. The matches
     /// of a key are kept flat, `positions.len()` values each: nothing is allocated per
-    /// match. The rows come with their charge.
-    fn rows(
+    /// match. The rows come with their charge, to `budget`; `produced` adds rows to the
+    /// join's count of them and gives the count then.
+    fn rows<'r>(
         &self,
+        snapshot: &Snapshot,
+        budget: &'r Budget,
         rows: Range<usize>,
         cancelled: &(dyn Fn() -> bool + Sync),
-    ) -> Result<(IdTable, Reservation<&'b Budget>), ProbeStop> {
+        produced: &dyn Fn(usize) -> usize,
+    ) -> Result<(IdTable, Reservation<&'r Budget>), ProbeStop> {
         let table = self.table;
         let width = table.width();
         let stride = self.positions.len();
         // The reservation before the table: locals drop in reverse, the table first.
-        let mut held = Reservation::new(self.budget);
+        let mut held = Reservation::new(budget);
         let mut out = IdTable::new(self.width);
-        let mut cursor = self.snapshot.probe_cursor(self.model);
+        let mut cursor = snapshot.probe_cursor(self.model);
         // The new variables' values of each match of the current key, and their number
         // (a pattern binding nothing new matches without values).
-        let mut matches = ChargedVec::new(self.budget);
+        let mut matches = ChargedVec::new(budget);
         let mut refused = None;
         let mut found = 0usize;
         // A key's distinct records of several values in a merged default graph
         // ([`distinct`]): scratch kept from key to key, charged only when it grows.
         let mut scratch = (self.scan.merged() && stride > 1)
-            .then(|| (ChargedVec::new(self.budget), ChargedVec::new(self.budget)));
+            .then(|| (ChargedVec::new(budget), ChargedVec::new(budget)));
+        let grow = |rows: usize| self.within_rows(produced(rows));
         // The rows `out` has room for: below it, a key's matches need no charge. A row a
         // key to start with.
         reserve_rows(&mut out, &mut held, rows.len(), usize::MAX).map_err(ProbeStop::Memory)?;
@@ -7395,7 +7431,7 @@ impl<'b> Probe<'_, 'b> {
                 if cancelled() {
                     return Err(ProbeStop::Cancelled);
                 }
-                self.grow(out.len() - counted)?;
+                grow(out.len() - counted)?;
                 counted = out.len();
             }
             let same_key = r > first
@@ -7412,7 +7448,10 @@ impl<'b> Probe<'_, 'b> {
                         bound.slots[i] = Slot::Const(id);
                     }
                 }
-                cursor.for_each(&bound.quad_pattern(), |quad| {
+                // A refused match ends a read that expands equality classes, the one read
+                // that charges as it goes: nothing it would make after is made or charged.
+                let stopped = Cell::new(false);
+                let visit = |quad: nrese_engine::EncodedQuad| {
                     if refused.is_some()
                         || self.graphs.is_some_and(|graphs| {
                             !graphs.contains(self.snapshot, self.model, &quad)
@@ -7430,11 +7469,13 @@ impl<'b> Probe<'_, 'b> {
                         }
                         if let Err(exceeded) = matches.push(value) {
                             refused = Some(exceeded);
+                            stopped.set(true);
                             return;
                         }
                     }
                     found += 1;
-                });
+                };
+                cursor.for_each_until(&bound.quad_pattern(), visit, || stopped.get());
                 if let Some(exceeded) = refused.take() {
                     return Err(ProbeStop::Memory(exceeded));
                 }
@@ -7455,34 +7496,40 @@ impl<'b> Probe<'_, 'b> {
             }
             // One key can match a whole index range: check within large fan-outs too.
             if out.len() - counted > 1 << 16 {
-                self.grow(out.len() - counted)?;
+                grow(out.len() - counted)?;
                 counted = out.len();
             }
         }
         finish(&cursor);
-        self.grow(out.len() - counted)?;
+        grow(out.len() - counted)?;
         Ok((out, held))
     }
 
-    /// The chunks' rows as one table, charged before they are copied; each chunk's charge
-    /// goes with it.
-    fn concat(
+    /// The chunks' rows as one table, charged before they are copied, through `finish` (on the
+    /// query's budget); each chunk's charge goes with it.
+    fn concat<'f>(
         &self,
-        parts: Vec<(IdTable, Reservation<&'b Budget>)>,
-    ) -> Result<(IdTable, Reservation<&'b Budget>), ProbeStop> {
+        finish: Finish<'f>,
+        parts: Vec<(IdTable, Reservation<&Budget>)>,
+    ) -> Result<(IdTable, Reservation<&'f Budget>), ProbeStop> {
         let rows: usize = parts.iter().map(|(part, _)| part.len()).sum();
-        let mut held = Reservation::new(self.budget);
-        held.charge(rows.saturating_mul(8 * self.width))
+        let mut held = finish
+            .reserve(rows.saturating_mul(8 * self.width))
             .map_err(ProbeStop::Memory)?;
         let (parts, charges): (Vec<IdTable>, Vec<_>) = parts.into_iter().unzip();
         let out = IdTable::concat(self.width, parts);
         drop(charges);
-        held.resize(out.memory_bytes()).map_err(ProbeStop::Memory)?;
+        // An allocator may hand out more than asked: held too.
+        let actual = out.memory_bytes();
+        match actual.checked_sub(held.bytes()) {
+            Some(more) => finish.charge(&mut held, more).map_err(ProbeStop::Memory)?,
+            None => held.release(held.bytes() - actual),
+        }
         Ok((out, held))
     }
 
-    fn grow(&self, rows: usize) -> Result<(), ProbeStop> {
-        let total = self.produced.fetch_add(rows, AtomicOrdering::Relaxed) + rows;
+    /// Whether the join's `total` rows are within its rows allowed.
+    fn within_rows(&self, total: usize) -> Result<(), ProbeStop> {
         if total > self.max_rows {
             return Err(ProbeStop::TooManyRows);
         }

@@ -237,6 +237,35 @@ fn leapfrog_seeks_name_the_next_value() {
     assert!(skips > 100, "{skips} skips");
 }
 
+/// Spec: a read of the named graphs only expands no equality class and charges nothing, so
+/// [`nrese_engine::ProbeCursor::for_each_until`] visits every match of it, as
+/// [`Snapshot::quads_for_pattern_in`] yields them, even with a stop that holds from the first
+/// quad on: only a read that expands equality classes ends at the stop.
+#[test]
+fn a_named_graphs_read_visits_every_match_whatever_the_stop() {
+    let (engine, _) = store(2, true);
+    let snapshot = engine.snapshot();
+    for model in MODELS {
+        let p = QuadPattern {
+            graph: GraphSelector::AnyNamed,
+            ..QuadPattern::all()
+        };
+        let expected: Vec<EncodedQuad> = snapshot.quads_for_pattern_in(model, &p).collect();
+        if model != ReadModel::Inferred {
+            assert!(
+                expected.len() >= 2,
+                "{model:?}: {} named quads",
+                expected.len()
+            );
+        }
+        let mut got = Vec::new();
+        snapshot
+            .probe_cursor(model)
+            .for_each_until(&p, |quad| got.push(quad), || true);
+        assert_eq!(got, expected, "{model:?}");
+    }
+}
+
 /// Probes in ascending order search each run from the root once, then gallop.
 #[test]
 fn ascending_probes_search_each_run_from_the_root_once() {

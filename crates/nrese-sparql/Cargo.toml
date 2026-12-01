@@ -38,8 +38,8 @@ thiserror.workspace = true
 
 [dev-dependencies]
 # The unit tests' counting allocator (src/lib.rs): measured operations hold no more than
-# they charge.
-nrese-exec = { path = "../nrese-exec", features = ["measure"] }
+# they charge; and parallel parts in a given order (native/parallel_refusal_tests.rs).
+nrese-exec = { path = "../nrese-exec", features = ["measure", "forced-order"] }
 # The GeoSPARQL compliance runner reasons over the benchmark's dataset (RDFS).
 nrese-reasoner = { path = "../nrese-reasoner" }
 # The differential tests' reference: the specification's algebra, evaluated plainly.

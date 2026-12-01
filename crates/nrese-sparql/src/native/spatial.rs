@@ -48,12 +48,13 @@ use std::sync::{Arc, Mutex};
 use nrese_engine::{
     GraphSelector, QuadPattern, ReadModel, Snapshot, SnapshotIdentity, TermId, TermKind,
 };
-use nrese_exec::{Budget, BudgetExceeded, ChargedVec, IdTable, Reservation, UNDEF};
+use nrese_exec::{
+    Budget, BudgetExceeded, ChargedVec, IdTable, PartStop, Parts, Reservation, UNDEF,
+};
 use nrese_rdf::{Literal, NamedNodeRef, Term, Variable};
 use nrese_sparql_syntax::algebra::{Expression, Function};
 use nrese_sparql_syntax::internal::blank_variable;
 use nrese_sparql_syntax::term::{NamedNodePattern, TermPattern, TriplePattern};
-use rayon::prelude::*;
 
 use crate::dataset::GraphSet;
 
@@ -1277,6 +1278,27 @@ struct Workspace<'b> {
     covered: Option<*const Shape>,
 }
 
+/// The literals of `candidates` (literal, position) whose shape `holds` with `known`, from
+/// one workspace covering `known` with an index's shapes of at most `largest`: charged to
+/// `budget` before they are allocated.
+fn kept_literals<'k>(
+    budget: &'k Budget,
+    candidates: &[(u64, u64)],
+    known: &Shape,
+    largest: Size,
+    holds: &impl Fn(&mut Workspace<'_>, u64) -> Result<bool, BudgetExceeded>,
+) -> Result<Scratch<'k, u64>, BudgetExceeded> {
+    let mut kept = ChargedVec::with_capacity(budget, candidates.len())?;
+    let mut work = Workspace::new(budget);
+    work.cover(known, largest);
+    for &(literal, p) in candidates {
+        if holds(&mut work, p)? {
+            kept.push(literal)?;
+        }
+    }
+    Ok(kept)
+}
+
 impl<'b> Workspace<'b> {
     fn new(budget: &'b Budget) -> Self {
         Self {
@@ -1471,7 +1493,11 @@ impl Context<'_> {
                         false => work.holds(local, found, &shape),
                     }
                 })
-                .map_err(QueryEvaluationError::MemoryLimit)?;
+                .map_err(|stop| match stop {
+                    PartStop::Refused(refused) => QueryEvaluationError::MemoryLimit(refused),
+                    PartStop::Cancelled => QueryEvaluationError::Cancelled,
+                    PartStop::Other(never) => match never {},
+                })?;
             charge_header(self, [variable], 1).map_err(QueryEvaluationError::MemoryLimit)?;
             let seed = Solutions {
                 vars: vec![variable.clone()],
@@ -1487,15 +1513,15 @@ impl Context<'_> {
 
     /// The literals of `index` whose box meets `b` and whose shape `holds` (with `known`):
     /// the candidates, and in parallel chunks for many of them the chunks' results, charged
-    /// to the evaluation's budget before they are allocated. A cancelled query stops at its
-    /// next check.
+    /// to the evaluation's budget before they are allocated. Their chunks' verdict typed: a
+    /// cancellation seen while they run is returned as such, before anything more is charged.
     fn seed_literals(
         &self,
         index: &Scoped<'_>,
         b: &Bbox,
         known: &Shape,
         holds: impl Fn(&mut Workspace<'_>, u64) -> Result<bool, BudgetExceeded> + Sync,
-    ) -> Result<Scratch<'_, u64>, BudgetExceeded> {
+    ) -> Result<Scratch<'_, u64>, PartStop> {
         let budget: &Budget = &self.budget;
         let mut found: Scratch<'_, (u64, u64)> = ChargedVec::new(budget);
         let mut refused = Ok(());
@@ -1505,51 +1531,39 @@ impl Context<'_> {
             }
         });
         refused?;
-        let keep = |chunk: &[(u64, u64)]| -> Result<Scratch<'_, u64>, BudgetExceeded> {
-            let mut kept = ChargedVec::with_capacity(budget, chunk.len())?;
-            let mut work = Workspace::new(budget);
-            work.cover(known, index.index.largest);
-            for &(literal, p) in chunk {
-                if holds(&mut work, p)? {
-                    kept.push(literal)?;
-                }
-            }
-            Ok(kept)
-        };
+        let largest = index.index.largest;
         if found.len() < 2 * PARALLEL_EXPRESSION_ROWS {
-            return keep(&found);
+            return Ok(kept_literals(budget, &found, known, largest, &holds)?);
         }
         let token = self.cancellation.as_ref();
-        // The chunks' results, in room reserved for all of them first: collecting into it
-        // doesn't grow it.
+        let cancelled = || token.is_some_and(CancellationToken::is_cancelled);
+        // The chunks' results' list, charged first.
         let count = found.len().div_ceil(PARALLEL_EXPRESSION_ROWS);
-        let (mut parts, parts_held) = ChargedVec::with_capacity(budget, count)?.into_parts();
-        found
-            .par_chunks(PARALLEL_EXPRESSION_ROWS)
-            .map(
-                |chunk| match token.is_some_and(CancellationToken::is_cancelled) {
-                    true => Ok(ChargedVec::new(budget)),
-                    false => keep(chunk),
-                },
-            )
-            .collect_into_vec(&mut parts);
-        let mut total = 0;
-        for part in parts.iter() {
-            match part {
-                Ok(part) => total += part.len(),
-                Err(refused) => {
-                    let refused = *refused;
-                    drop((parts, parts_held));
-                    return Err(refused);
+        let mut list = Reservation::new(budget);
+        list.charge(
+            count.saturating_mul(size_of::<(Result<Scratch<'_, u64>, PartStop>, usize)>()),
+        )?;
+        // The chunks through [`Parts`]: refused only where they are, run one at a time; their
+        // literals joined in one list with them, so that a cancellation seen once that is done
+        // ends the seed too. The list's size is the chunks' matches, whatever their order.
+        let parts = Parts::new(count, budget, &cancelled);
+        let literals = parts.run_and(
+            |part| {
+                let start = part.index() * PARALLEL_EXPRESSION_ROWS;
+                let chunk = &found[start..(start + PARALLEL_EXPRESSION_ROWS).min(found.len())];
+                Ok(kept_literals(part.budget(), chunk, known, largest, &holds)?)
+            },
+            |finish, chunks| {
+                let total = chunks.iter().map(|chunk| chunk.len()).sum();
+                let mut literals = finish.vec_with_capacity(total)?;
+                for chunk in &chunks {
+                    literals.extend_from_slice(chunk)?;
                 }
-            }
-        }
-        let mut literals = ChargedVec::with_capacity(budget, total)?;
-        for part in parts.iter().flatten() {
-            literals.extend_from_slice(part)?;
-        }
-        drop((parts, parts_held));
-        Ok(literals)
+                Ok(literals)
+            },
+        );
+        drop(list);
+        literals
     }
 
     /// The scope of a spatial pattern in the active graph; `None` while `GRAPH ?g` is
@@ -2350,6 +2364,43 @@ mod tests {
         assert_eq!(envelope.used(), 0);
         // Past the constant's charge: the candidates were charged as they grew.
         assert!(envelope.peak() > shape_bound(square.len()) && envelope.peak() <= limit);
+    }
+
+    /// Spec: a seed cancelled while its chunks run returns its cancellation, typed, before
+    /// its caller charges anything more for it: nothing in its place, which a charge after it
+    /// with no room left (another query's taken) would turn into a refusal for memory. 16,384
+    /// points in two parallel chunks, run in index order; the query is cancelled once the last
+    /// one has run.
+    #[test]
+    fn a_seed_cancelled_while_its_chunks_run_returns_its_cancellation() {
+        let snapshot = snapshot_of(&vec![GraphName::DefaultGraph; 2 * PARALLEL_EXPRESSION_ROWS]);
+        let square = "POLYGON((-1 -1, 20000 -1, 20000 20000, -1 20000, -1 -1))";
+        let token = CancellationToken::new();
+        let mut options = QueryOptions::default();
+        options.resources.cancellation = Some(token.clone());
+        let ctx = Context::new(&snapshot, &options, None, None);
+        let Ok(index) = ctx.spatial_index() else {
+            panic!("an index")
+        };
+        let Ok(Some(scope)) = ctx.spatial_scope() else {
+            panic!("a scope")
+        };
+        let shape = parse_literal(square, &format!("{GEO}wktLiteral")).expect("a polygon");
+        let b = bbox(&shape).expect("a box");
+        nrese_exec::parts::force_order(Some(vec![0, 1]));
+        nrese_exec::parts::after_forced_part(Some(Box::new(move |index| {
+            if index == 1 {
+                token.cancel();
+            }
+        })));
+        let seeded = ctx.seed_literals(&index.scoped(&scope), &b, &shape, |_, _| Ok(true));
+        nrese_exec::parts::after_forced_part(None);
+        nrese_exec::parts::force_order(None);
+        let seeded = seeded.map(|literals| literals.len());
+        assert!(
+            matches!(&seeded, Err(stop) if format!("{stop:?}") == "Cancelled"),
+            "{seeded:?}"
+        );
     }
 
     /// Package C3: a charged decode charges in increments, more than one where a
