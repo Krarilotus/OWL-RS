@@ -499,9 +499,9 @@ struct ExplanationStep {
     predicate: String,
     #[serde(skip_serializing_if = "String::is_empty")]
     object: String,
-    /// `asserted`, `inferred`, or `axiom`.
+    /// `asserted` or `inferred`.
     origin: &'static str,
-    /// The rule that derives it, for an inferred step.
+    /// The rule that derives it, for an inferred step. An axiom's rule is `axiom`.
     #[serde(skip_serializing_if = "Option::is_none")]
     rule: Option<String>,
     /// The steps (indexes) it is derived from.
@@ -664,7 +664,7 @@ struct JustifiedStatement {
     predicate: String,
     #[serde(skip_serializing_if = "String::is_empty")]
     object: String,
-    /// `asserted` or `axiom`.
+    /// `asserted` or `inferred`.
     origin: &'static str,
 }
 

@@ -1015,6 +1015,16 @@
           "type": "string",
           "x-env": "NRESE_REASONING_MODE"
         },
+        "ql_consistency": {
+          "default": "off",
+          "description": "Run the OWL 2 QL consistency assessment on a primary. Fixed at open.",
+          "enum": [
+            "off",
+            "on"
+          ],
+          "type": "string",
+          "x-env": "NRESE_QL_CONSISTENCY"
+        },
         "ql_hub_degree": {
           "default": 256,
           "description": "Incident statements above which OWL 2 QL keeps a source record (at least 2).",

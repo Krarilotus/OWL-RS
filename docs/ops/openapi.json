@@ -408,7 +408,7 @@
             "type": "string"
           },
           "origin": {
-            "description": "`asserted`, `inferred`, or `axiom`.",
+            "description": "`asserted` or `inferred`.",
             "type": "string"
           },
           "predicate": {
@@ -423,7 +423,7 @@
             "type": "array"
           },
           "rule": {
-            "description": "The rule that derives it, for an inferred step.",
+            "description": "The rule that derives it, for an inferred step. An axiom's rule is `axiom`.",
             "type": [
               "string",
               "null"

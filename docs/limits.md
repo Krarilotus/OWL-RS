@@ -154,6 +154,12 @@ leave something out.
   [the rule](spec/reasoning-semantics.md#what-may-be-complete) names. The query result, plan
   and EXPLAIN report that status. Lists with accepting walks use their rule conclusions
   at any length.
+- An `owl2-ql` store with the default `reasoner.ql_consistency = "off"` checks the
+  closure's denials and ranged datatypes. A clean closure says `not-assessed` because
+  the store has not checked whether the full ontology has an OWL 2 QL model. For
+  example, it can miss an empty domain implied by making `owl:Thing` a subclass of two
+  disjoint classes. Enable the assessment before opening a primary repository if
+  it needs OWL 2 QL consistency verdicts and `complete` answers where the query qualifies.
 - Without the OWL 2 QL rewriting, every answer over a
   ruleset's closure is `sound-only`. The rewriting runs by default under `owl2-ql` only;
   under `owl2-rl`, `reasoner.ql_rewriting = "on"` checks each query as under `owl2-ql`.
