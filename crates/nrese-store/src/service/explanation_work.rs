@@ -1,6 +1,6 @@
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-/// Explanation work observed in fault-point builds, shared by a store's clones.
+/// Read and proof stages observed in fault-point builds, shared by a store's clones.
 #[derive(Default)]
 pub(super) struct ExplanationWork([AtomicUsize; 6]);
 
@@ -8,10 +8,10 @@ pub(super) struct ExplanationWork([AtomicUsize; 6]);
 pub(crate) enum Stage {
     Snapshot,
     Envelope,
-    View,
+    ViewAdmission,
     Program,
     Proof,
-    Ontology,
+    OntologyLookup,
 }
 
 impl ExplanationWork {

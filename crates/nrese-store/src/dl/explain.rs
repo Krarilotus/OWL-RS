@@ -300,6 +300,8 @@ impl crate::StoreService {
         let task = self.dl_stop(None);
         let deadline = task.deadline;
         let stop = || task.reached();
+        #[cfg(feature = "fault-points")]
+        self.record_explanation_work(crate::service::ExplanationStage::OntologyLookup);
         let base =
             super::query::ontology_at(self, &snapshot, &stop).map_err(|failure| match failure {
                 nrese_exec::Stop::Memory(error) => error.into(),

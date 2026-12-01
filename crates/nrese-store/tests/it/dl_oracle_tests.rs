@@ -569,7 +569,7 @@ fn generated_test_settings_refuse_zero_and_invalid_values() {
 
 /// A generated case (`nrese_owl::fuzz::templates::case`, all of SROIQ(D)) as N-Triples,
 /// with its family and its queries.
-pub(super) fn generated(seed: u64) -> (String, &'static str, Vec<String>) {
+fn generated(seed: u64) -> (String, &'static str, Vec<String>) {
     use nrese_owl::fuzz::{Name, Profile, Rng, Signature, Sizes, templates};
     let mut table = crate::dl::classification::Table::default();
     for (_, iri) in nrese_owl::Vocabulary::iris() {

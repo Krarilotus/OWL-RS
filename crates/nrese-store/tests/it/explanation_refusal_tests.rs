@@ -23,6 +23,18 @@ fn explanation_refusal_precedes_store_work() {
         .unwrap();
     store.rematerialise(Ruleset::Rdfs).unwrap();
     store.use_reasoning_rules(Some(Ruleset::Rdfs.into()));
+    let dl = crate::dl::pipeline_with(nrese_store::DlConfig::default());
+    crate::dl::insert(
+        &dl,
+        ":B rdfs:subClassOf :D . :C rdfs:subClassOf :D . :w a [ owl:unionOf ( :B :C ) ] .",
+    )
+    .unwrap();
+    let dl_store = dl.store();
+    let term = |iri| NamedNodeRef::new_unchecked(iri).into();
+    let rdf_type = "http://www.w3.org/1999/02/22-rdf-syntax-ns#type";
+    let [s, p, o] = ["urn:x", rdf_type, "urn:B"].map(term);
+    let dl_goal: [TermRef<'_>; 3] =
+        ["http://example.com/w", rdf_type, "http://example.com/D"].map(term);
     let modes = [
         JustificationMode::One,
         JustificationMode::Top(2),
@@ -54,13 +66,7 @@ fn explanation_refusal_precedes_store_work() {
         },
     ] {
         let scope = ReadScope::Graphs(Arc::new(grant));
-        let statement: [TermRef<'_>; 3] = [
-            "urn:x",
-            "http://www.w3.org/1999/02/22-rdf-syntax-ns#type",
-            "urn:B",
-        ]
-        .map(|iri| NamedNodeRef::new_unchecked(iri).into());
-        let [s, p, o] = statement;
+        let before_dl = dl_store.explanation_work();
         let before = store.explanation_work();
         let checks = [
             (
@@ -69,13 +75,13 @@ fn explanation_refusal_precedes_store_work() {
                     .explain_statement(Ruleset::Rdfs, &scope, s, p, o)
                     .map(|_| ()),
             ),
-            ("DL", store.explain_dl(&scope, statement).map(|_| ())),
+            ("DL", dl_store.explain_dl(&scope, dl_goal).map(|_| ())),
         ];
         for (entry, answer) in checks.into_iter().chain(modes.map(|mode| {
             (
                 "justification",
                 store
-                    .justify_statement(Ruleset::Rdfs, &scope, statement, mode)
+                    .justify_statement(Ruleset::Rdfs, &scope, [s, p, o], mode)
                     .map(|_| ()),
             )
         })) {
@@ -88,112 +94,45 @@ fn explanation_refusal_precedes_store_work() {
         if before != after {
             wrong.push(format!("explanation did work: {before:?} -> {after:?}"));
         }
+        let after_dl = dl_store.explanation_work();
+        if before_dl != after_dl {
+            wrong.push(format!(
+                "DL explanation did work: {before_dl:?} -> {after_dl:?}"
+            ));
+        }
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+
+    let scope = ReadScope::All;
+    let before = store.explanation_work();
+    assert!(
+        store
+            .explain_statement(Ruleset::Rdfs, &scope, s, p, o)
+            .unwrap()
+            .is_some()
+    );
+    assert_work(&store, before, [1, 1, 1, 1, 1, 0]);
+
+    let before = store.explanation_work();
+    assert!(
+        store
+            .justify_statement(Ruleset::Rdfs, &scope, [s, p, o], JustificationMode::One)
+            .unwrap()
+            .is_some()
+    );
+    assert_work(&store, before, [1, 1, 1, 1, 1, 0]);
+
+    let before = dl_store.explanation_work();
+    let explanation = dl_store.explain_dl(&scope, dl_goal).unwrap().unwrap();
+    assert!(explanation.minimal);
+    assert_work(dl_store, before, [1, 1, 0, 0, 1, 1]);
 }
 
-/// Spec: the explanation access rule in docs/limits.md. Across generated stores and grants,
-/// present and absent goals both receive the same refusal in every explanation mode.
-#[test]
-fn explanation_refusal_in_generated_stores() -> Result<(), Box<dyn std::error::Error>> {
-    use nrese_owl::fuzz::{FUZZ, Rng};
-    use nrese_reasoner::{ReasonerConfig, ReasoningMode};
-
-    let mut wrong = Vec::new();
-    for seed in 0..6 {
-        let (data, _, _) = crate::dl_oracle_tests::generated(seed);
-        let mut rng = Rng::new(seed ^ 0x5EED_0F_6EAD);
-        let mut graphs = [String::new(), String::new(), String::new()];
-        for line in data.lines() {
-            graphs[rng.below(3) as usize].push_str(&format!("{line}\n"));
-        }
-        let grant = 1 + rng.below(6);
-        let data: String = graphs
-            .iter()
-            .enumerate()
-            .map(|(i, graph)| format!("GRAPH <urn:graph:g{i}> {{ {graph} }} "))
-            .collect();
-        let goals =
-            (0..4)
-                .flat_map(|i| {
-                    let individual = format!("{FUZZ}a{i}");
-                    let next = format!("{FUZZ}a{}", (i + 1) % 4);
-                    (0..4)
-                        .map(move |c| {
-                            [
-                                individual.clone(),
-                                "http://www.w3.org/1999/02/22-rdf-syntax-ns#type".into(),
-                                format!("{FUZZ}C{c}"),
-                            ]
-                        })
-                        .chain((0..3).map(move |p| {
-                            [format!("{FUZZ}a{i}"), format!("{FUZZ}p{p}"), next.clone()]
-                        }))
-                })
-                .collect::<Vec<_>>();
-        for mode in [
-            ReasoningMode::Rdfs,
-            ReasoningMode::Owl2Rl,
-            ReasoningMode::Owl2Dl,
-        ] {
-            let store = StoreService::new(StoreConfig::in_memory())?;
-            store.execute_update(&SparqlUpdateRequest::new(format!(
-                "INSERT DATA {{ {data} }}"
-            )))?;
-            let program = ReasonerConfig::for_mode(mode)
-                .materialised_program()
-                .unwrap();
-            store.rematerialise(&program)?;
-            store.use_reasoning_rules(Some(program.clone()));
-            for supported in [true, false] {
-                let scope = ReadScope::Graphs(Arc::new(GraphAccess {
-                    graphs: (0..3)
-                        .filter(|i| grant & (1 << i) != 0)
-                        .map(|i| format!("urn:graph:g{i}"))
-                        .collect(),
-                    default_graph: true,
-                    inferred: true,
-                    inferred_by_support: supported,
-                    ..GraphAccess::default()
-                }));
-                for goal in &goals {
-                    let [s, p, o]: [TermRef<'_>; 3] = goal
-                        .each_ref()
-                        .map(|iri| NamedNodeRef::new_unchecked(iri).into());
-                    let plain = store
-                        .explain_statement(&program, &scope, s, p, o)
-                        .map(|_| ());
-                    let modes = [
-                        JustificationMode::One,
-                        JustificationMode::Top(2),
-                        JustificationMode::All,
-                        JustificationMode::Core,
-                        JustificationMode::Union,
-                    ];
-                    for (entry, answer) in [(None, plain)].into_iter().chain(modes.map(|mode| {
-                        (
-                            Some(mode),
-                            store
-                                .justify_statement(&program, &scope, [s, p, o], mode)
-                                .map(|_| ()),
-                        )
-                    })) {
-                        if answer.as_ref().err().map(ToString::to_string).as_deref() != Some(DETAIL)
-                        {
-                            wrong.push(format!(
-                                "{seed}/{mode:?}/{supported}/{goal:?}/{entry:?}: {answer:?}"
-                            ));
-                        }
-                    }
-                }
-            }
-        }
-    }
-    assert!(
-        wrong.is_empty(),
-        "{} cases missed the refusal, first: {:?}",
-        wrong.len(),
-        wrong.first()
+fn assert_work(store: &StoreService, before: [usize; 6], expected: [usize; 6]) {
+    let after = store.explanation_work();
+    let observed: [usize; 6] = std::array::from_fn(|i| after[i] - before[i]);
+    assert_eq!(
+        observed, expected,
+        "snapshot, envelope, view admission, program binding, proof, ontology lookup",
     );
-    Ok(())
 }

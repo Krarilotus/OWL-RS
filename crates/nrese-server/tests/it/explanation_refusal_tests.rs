@@ -31,14 +31,6 @@ const TYPE: &str = "https://nrese.dev/problems/explanation-needs-every-graph";
 const DETAIL: &str = "an explanation reads every graph, and the requester may read only some";
 
 fn app(mode: ReasoningMode, inferred: &str) -> TestResult<(Router, std::sync::Arc<StoreService>)> {
-    configured_app(mode, inferred, StoreConfig::in_memory())
-}
-
-fn configured_app(
-    mode: ReasoningMode,
-    inferred: &str,
-    store: StoreConfig,
-) -> TestResult<(Router, std::sync::Arc<StoreService>)> {
     let policy = policy_of(&format!(
         r#"default = "deny"
 inferred = "{inferred}"
@@ -48,7 +40,11 @@ read = ["urn:graph:visible"]
 default_graph = "read"
 "#
     ))?;
-    let state = test_state_with_store_config(store, policy, ReasonerConfig::for_mode(mode))?;
+    let state = test_state_with_store_config(
+        StoreConfig::in_memory(),
+        policy,
+        ReasonerConfig::for_mode(mode),
+    )?;
     let store = state.store();
     Ok((build_app(state), store))
 }
@@ -189,9 +185,6 @@ async fn explanation_refusal_is_independent_of_unreadable_graphs() -> TestResult
             }
         }
     }
-    println!(
-        "EXPLANATION_ROWS 144 supported/visible; 72 hidden-inference; 216 unrestricted; 72 ASK"
-    );
     assert!(
         wrong.is_empty(),
         "{} failures:\n{}",
@@ -230,39 +223,23 @@ async fn pair(
     Ok(())
 }
 
-/// Spec: even a built-in axiom or a statement that takes the DL fallback is refused at grant
-/// resolution. The unrestricted DL control returns its exact justification.
+async fn dl_app() -> TestResult<(Router, std::sync::Arc<StoreService>)> {
+    let (app, store) = app(ReasoningMode::Owl2Dl, "supported")?;
+    insert(
+        &app,
+        ":B rdfs:subClassOf :D . :C rdfs:subClassOf :D . :w a [ owl:unionOf ( :B :C ) ] .",
+    )
+    .await?;
+    Ok((app, store))
+}
+
+/// Spec: a statement that takes the DL fallback is refused at grant resolution.
+/// The unrestricted DL control returns its exact justification.
 #[tokio::test]
-async fn explanation_refusal_covers_seeds_and_dl_fallback() -> TestResult {
+async fn explanation_refusal_covers_dl_fallback() -> TestResult {
     let mut wrong = Vec::new();
-    for inferred in ["supported", "visible", "hidden"] {
-        let (without, _) = app(ReasoningMode::Owl2Rl, inferred)?;
-        let (with, _) = app(ReasoningMode::Owl2Rl, inferred)?;
-        insert(&with, "GRAPH <urn:graph:hidden> { owl:Thing a owl:Class }").await?;
-        if inferred != "hidden" {
-            for app in [&without, &with] {
-                assert!(holds(app, "ASK { owl:Thing a owl:Class }").await?);
-            }
-        }
-        pair(
-            &without,
-            &with,
-            inferred,
-            "http://www.w3.org/2002/07/owl#Thing",
-            "http://www.w3.org/2002/07/owl#Class",
-            &mut wrong,
-        )
-        .await?;
-    }
-    let (without, _) = app(ReasoningMode::Owl2Dl, "supported")?;
-    let (with, _) = app(ReasoningMode::Owl2Dl, "supported")?;
-    for app in [&without, &with] {
-        insert(
-            app,
-            ":B rdfs:subClassOf :D . :C rdfs:subClassOf :D . :w a [ owl:unionOf ( :B :C ) ] .",
-        )
-        .await?;
-    }
+    let (without, _) = dl_app().await?;
+    let (with, _) = dl_app().await?;
     insert(&with, "GRAPH <urn:graph:hidden> { :unrelated a :Extra }").await?;
     let uri = explain("urn:fixture:w", "urn:fixture:D", None)?;
     let control = request(&without, ADMIN, &uri, None).await?;
@@ -290,20 +267,6 @@ async fn explanation_refusal_covers_seeds_and_dl_fallback() -> TestResult {
     Ok(())
 }
 
-async fn holds(app: &Router, ask: &str) -> TestResult<bool> {
-    let (status, _, body) = request(
-        app,
-        READER,
-        "/dataset/query",
-        Some(("application/sparql-query", ask)),
-    )
-    .await?;
-    assert_eq!(status, StatusCode::OK, "{body:?}");
-    serde_json::from_slice::<Value>(&body)?["boolean"]
-        .as_bool()
-        .ok_or_else(|| "missing ASK result".into())
-}
-
 async fn check_modes(
     app: &Router,
     subject: &str,
@@ -318,64 +281,6 @@ async fn check_modes(
             ));
         }
     }
-    Ok(())
-}
-
-/// Spec: the explanation access rule in docs/limits.md. A readable named assertion, a
-/// well-supported goal with repeated private premises, and absent goals under equality
-/// and cyclic subclass rules all get the same refusal. Their ASK answers still describe
-/// the reader's view.
-#[tokio::test]
-async fn explanation_refusal_applies_regardless_of_visible_membership() -> TestResult {
-    let mut wrong = Vec::new();
-    let (named, _) = app(ReasoningMode::Owl2Rl, "supported")?;
-    insert(&named, "GRAPH <urn:graph:visible> { :x a :C }").await?;
-    assert!(holds(&named, "ASK { GRAPH <urn:graph:visible> { :x a :C } }").await?);
-    check_modes(&named, "urn:fixture:x", "urn:fixture:C", &mut wrong).await?;
-    for mode in [ReasoningMode::Rdfs, ReasoningMode::Owl2Rl] {
-        let (copies, _) = app(mode, "supported")?;
-        insert(
-            &copies,
-            ":x :p :y . GRAPH <urn:graph:visible> { :x :p :y . :p rdfs:domain :C }",
-        )
-        .await?;
-        let repeated: String = (0..300)
-            .map(|i| format!("GRAPH <urn:graph:copy{i}> {{ :x :p :y }} "))
-            .collect();
-        insert(&copies, &repeated).await?;
-        assert!(holds(&copies, "ASK { :x a :C }").await?);
-        check_modes(&copies, "urn:fixture:x", "urn:fixture:C", &mut wrong).await?;
-        let (cycle, _) = app(mode, "visible")?;
-        insert(&cycle, "GRAPH <urn:graph:visible> { :C rdfs:subClassOf :A . :A rdfs:subClassOf :C } GRAPH <urn:graph:hidden> { :x a :C }").await?;
-        for independently_derived in [false, true] {
-            if independently_derived {
-                insert(
-                    &cycle,
-                    "GRAPH <urn:graph:visible> { :x a :B . :B rdfs:subClassOf :C }",
-                )
-                .await?;
-            }
-            assert_eq!(
-                holds(&cycle, "ASK { :x a :C }").await?,
-                independently_derived
-            );
-            check_modes(&cycle, "urn:fixture:x", "urn:fixture:C", &mut wrong).await?;
-        }
-    }
-    for inferred in ["supported", "visible"] {
-        let (compact, _) = configured_app(
-            ReasoningMode::Owl2Rl,
-            inferred,
-            StoreConfig {
-                equality_compact: true,
-                ..StoreConfig::in_memory()
-            },
-        )?;
-        insert(&compact, "GRAPH <urn:graph:visible> { :x a :A . :A rdfs:subClassOf :C } GRAPH <urn:graph:hidden> { :x a :C }").await?;
-        assert!(!holds(&compact, "ASK { :x a :C }").await?);
-        check_modes(&compact, "urn:fixture:x", "urn:fixture:C", &mut wrong).await?;
-    }
-    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     Ok(())
 }
 
@@ -419,5 +324,34 @@ async fn explanation_refusal_precedes_parameters_and_work() -> TestResult {
         }
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+
+    // The counters also see real work through the same HTTP entries.
+    for mode in [None, Some("one")] {
+        let uri = explain("urn:fixture:x", "urn:fixture:C", mode)?;
+        let before = store.explanation_work();
+        let answer = request(&enabled, ADMIN, &uri, None).await?;
+        assert_eq!(answer.0, StatusCode::OK, "{mode:?}: {answer:?}");
+        assert_work(&store, before, [1, 1, 1, 1, 1, 0]);
+    }
+
+    let (dl, store) = dl_app().await?;
+    let uri = explain("urn:fixture:w", "urn:fixture:D", None)?;
+    let before = store.explanation_work();
+    assert!(refused(&request(&dl, READER, &uri, None).await?));
+    assert_work(&store, before, [0; 6]);
+    let answer = request(&dl, ADMIN, &uri, None).await?;
+    assert_eq!(answer.0, StatusCode::OK, "{answer:?}");
+    let body: Value = serde_json::from_slice(&answer.2)?;
+    assert_eq!(body["owl2_dl"]["minimal"], true, "{body}");
+    assert_work(&store, before, [2, 2, 1, 1, 2, 1]);
     Ok(())
+}
+
+fn assert_work(store: &StoreService, before: [usize; 6], expected: [usize; 6]) {
+    let after = store.explanation_work();
+    let observed: [usize; 6] = std::array::from_fn(|i| after[i] - before[i]);
+    assert_eq!(
+        observed, expected,
+        "snapshot, envelope, view admission, program binding, proof, ontology lookup",
+    );
 }

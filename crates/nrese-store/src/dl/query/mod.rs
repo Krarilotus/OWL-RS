@@ -92,8 +92,6 @@ pub(crate) fn ontology_at(
     snapshot: &Snapshot,
     stop: &dyn Fn() -> bool,
 ) -> Result<KeptOntology, nrese_exec::Stop> {
-    #[cfg(feature = "fault-points")]
-    store.record_explanation_work(crate::service::ExplanationStage::Ontology);
     let mut cache = store
         .dl()
         .query_ontology

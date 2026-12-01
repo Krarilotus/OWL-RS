@@ -1929,7 +1929,7 @@ impl StoreService {
         cancellation: Option<&CancellationToken>,
     ) -> StoreResult<nrese_engine::Snapshot> {
         #[cfg(feature = "fault-points")]
-        self.record_explanation_work(ExplanationStage::View);
+        self.record_explanation_work(ExplanationStage::ViewAdmission);
         match self.reading(access, memory, cancellation) {
             Some(reading) => Ok(reading.committed(snapshot)?),
             None => Ok(snapshot.clone()),
@@ -3681,7 +3681,8 @@ impl StoreService {
         self.envelope(None)
     }
 
-    /// Calls to snapshot, envelope, view, binding, proof search and ontology read.
+    /// Counts, in order: explanation snapshots and envelopes, read view admissions,
+    /// program bindings, explanation proof searches and DL explanation ontology lookups.
     #[cfg(feature = "fault-points")]
     pub fn explanation_work(&self) -> [usize; 6] {
         self.explanation_work.counts()
