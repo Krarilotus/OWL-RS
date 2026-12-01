@@ -718,36 +718,41 @@ fn reasked(
     }
     let left = match not {
         0 => String::new(),
-        n => format!(", {n} not reasked"),
+        n => format!("; {n} not reasked"),
     };
-    let shape = match questions.len() {
-        0 => return format!("; first asked with {batch} questions, none reasked{left}"),
-        n => format!("first asked with {batch} questions, {n} reasked alone{left}"),
+    let text = match (questions.len(), differs.is_empty()) {
+        (0, _) => format!("; first asked with {batch} questions, none reasked"),
+        (n, true) => format!("; first asked with {batch} questions, {n} reasked alone: same"),
+        (n, false) => format!(
+            "; first asked with {batch} questions, {n} reasked alone: differs: {}",
+            differs.join(", ")
+        ),
     };
-    match differs.is_empty() {
-        true => format!("; {shape}: same"),
-        false => format!("; {shape}: differs: {}", differs.join(", ")),
-    }
+    text + &left
 }
 
-/// Passing rows' questions a seed asks once more, at most, over its queries and both references.
+/// Passing rows' questions a seed asks once more, at most, over its queries, both references and
+/// its reports.
 const PASSING_REASKS: usize = 20;
 
 /// A seed's second asks ([`reasked`]), of `again`, a process of its own, never of the first
 /// asks' process: its timeout or failure can't change a later verdict. A failing row's
 /// questions are asked at once, all of them; a passing row's are held in `later` until
-/// [`Reasks::finish`], after every failing row's, and asked while `left` lasts.
+/// [`Reasks::finish`], after every failing row's of the seed, its reports' included, and asked
+/// while `left` lasts. `at`: the list of verdicts the next ones held go to.
 struct Reasks<'a> {
     again: &'a mut Reference,
     left: usize,
     later: Vec<Later>,
+    at: usize,
 }
 
-/// A passing row's second asks, held: its reference and query, the state, its disputed
-/// questions with their first answers, and the first ask's count of questions.
+/// A passing row's second asks, held: its list of verdicts and query, its reference, the state,
+/// its disputed questions with their first answers, and the first ask's count of questions.
 struct Later {
-    reasoner: String,
+    list: usize,
     query: usize,
+    reasoner: String,
     turtle: String,
     questions: Vec<(String, bool)>,
     batch: usize,
@@ -755,24 +760,30 @@ struct Later {
 
 impl<'a> Reasks<'a> {
     fn new(again: &'a mut Reference, left: usize) -> Self {
-        let later = Vec::new();
-        Self { again, left, later }
+        let (later, at) = (Vec::new(), 0);
+        Self {
+            again,
+            left,
+            later,
+            at,
+        }
     }
 
     /// The held rows' questions asked in turn while `left` lasts, each row's text added to its
-    /// verdict in `lists` (by reference and query), with the questions it left out counted.
-    fn finish(&mut self, lists: &mut [(&str, Vec<Verdict>)]) {
+    /// verdict in `lists` (by list and query), with the questions it left out counted; those
+    /// counts, a list's in its place.
+    fn finish(&mut self, lists: &mut [Vec<Verdict>]) -> Vec<usize> {
+        let mut left_out = vec![0; lists.len()];
         for l in std::mem::take(&mut self.later) {
             let n = l.questions.len().min(self.left);
             self.left -= n;
             let (asked, not) = (&l.questions[..n], l.questions.len() - n);
             let text = reasked(self.again, &l.reasoner, &l.turtle, asked, l.batch, not);
-            let list = lists.iter_mut().filter(|(r, _)| *r == l.reasoner);
-            let verdict = list
-                .flat_map(|(_, v)| v.iter_mut())
-                .find(|v| v.0 == l.query);
+            let verdict = lists[l.list].iter_mut().find(|v| v.0 == l.query);
             verdict.expect("a held row's verdict").2 += &text;
+            left_out[l.list] += not;
         }
+        left_out
     }
 }
 
@@ -781,13 +792,19 @@ impl<'a> Reasks<'a> {
 /// write's is `write`).
 type Verdict = (usize, String, String, BTreeSet<String>);
 
-/// A seed's verdicts ([`Case::seed_verdicts`]): HermiT's, and Openllet's if asked; and the
-/// passing rows' second asks left to the seed, for its reports.
+/// A seed's verdicts ([`Case::seed_verdicts`]): HermiT's, and Openllet's if asked.
 #[derive(Debug)]
 struct Judged {
     hermit: Vec<Verdict>,
     openllet: Vec<Verdict>,
-    left: usize,
+}
+
+/// A report to write once the seed's second asks are done: the query, the groups left out, and
+/// where its verdicts are among the seed's lists (HermiT's, then Openllet's).
+struct Report {
+    i: usize,
+    skip: BTreeSet<usize>,
+    at: usize,
 }
 
 /// A row's outcome from HermiT's verdict and Openllet's, if asked. A failure needs both to fail
@@ -1012,36 +1029,30 @@ impl Case {
 
     /// A seed's verdicts on `picked`, the store having answered `got`: HermiT's on every query,
     /// and Openllet's when a query is a key control or HermiT fails or declines one; each
-    /// disputed row's questions asked once more of `again`, a failing row's all and first, the
-    /// passing rows' at most [`PASSING_REASKS`] ([`Reasks`]).
+    /// disputed row's questions asked once more of `reasks`' process: a failing row's at once,
+    /// a passing row's held for [`Reasks::finish`] (HermiT's in list 0, Openllet's in list 1).
     fn seed_verdicts(
         &self,
         picked: &[usize],
         got: &Answers,
         reference: &mut Reference,
-        again: &mut Reference,
+        reasks: &mut Reasks,
     ) -> Judged {
         let none = BTreeSet::new();
-        let mut reasks = Reasks::new(again, PASSING_REASKS);
-        let reask = Some(&mut reasks);
+        reasks.at = 0;
+        let reask = Some(&mut *reasks);
         let hermit = self.verdicts_reasking(&none, picked, got, reference, "hermit", reask);
         let twice = |c: &String| fails(c) || c.starts_with("declined");
         let control = self.queries.iter().any(|q| q.alone == Some(false));
         let openllet = match control || hermit.iter().any(|(_, c, ..)| twice(c)) {
             true => {
-                let reask = Some(&mut reasks);
+                reasks.at = 1;
+                let reask = Some(reasks);
                 self.verdicts_reasking(&none, picked, got, reference, "openllet", reask)
             }
             false => Vec::new(),
         };
-        let mut lists = [("hermit", hermit), ("openllet", openllet)];
-        reasks.finish(&mut lists);
-        let [(_, hermit), (_, openllet)] = lists;
-        Judged {
-            hermit,
-            openllet,
-            left: reasks.left,
-        }
+        Judged { hermit, openllet }
     }
 
     /// [`Case::verdicts_reasking`], with every disputed row's questions asked once more of
@@ -1057,11 +1068,11 @@ impl Case {
     ) -> Vec<Verdict> {
         let mut reasks = reask.map(|again| Reasks::new(again, usize::MAX));
         let v = self.verdicts_reasking(skip, picked, got, reference, reasoner, reasks.as_mut());
-        let mut lists = [(reasoner, v)];
+        let mut lists = [v];
         if let Some(reasks) = reasks.as_mut() {
             reasks.finish(&mut lists);
         }
-        let [(_, v)] = lists;
+        let [v] = lists;
         v
     }
 
@@ -1181,8 +1192,9 @@ impl Case {
                     } else {
                         let (reasoner, query, turtle) = (reasoner.to_owned(), i, turtle.clone());
                         let later = Later {
-                            reasoner,
+                            list: reasks.at,
                             query,
+                            reasoner,
                             turtle,
                             questions,
                             batch,
@@ -1263,32 +1275,55 @@ impl Case {
         }
     }
 
-    /// The case under `skip` as one Turtle file, `fail-<seed>-<i>.ttl`: the query and what the
-    /// store and both references gave on it, asked afresh, as comments, then the triples kept;
-    /// its questions asked once more of `again`, the passing rows' from the seed's `left`.
+    /// The case under `skip` reported on query `i`: what the store and both references give on
+    /// it, asked afresh ([`Case::report_verdicts`]), to be written once the seed's second asks
+    /// are done ([`Case::write_report`]).
     fn report(
         &self,
-        out: &Path,
         i: usize,
-        skip: &BTreeSet<usize>,
-        (reference, again): (&mut Reference, &mut Reference),
-        left: &mut usize,
-    ) {
+        skip: BTreeSet<usize>,
+        reference: &mut Reference,
+        reasks: &mut Reasks,
+        lists: &mut Vec<Vec<Verdict>>,
+    ) -> Report {
         let picked = self.picked(i);
         let texts: Vec<String> = picked.iter().map(|&k| self.text(k)).collect();
-        let got = store(&self.commits(skip), &texts);
-        let mut reasks = Reasks::new(again, *left);
-        let mut lists = ["hermit", "openllet"].map(|reasoner| {
-            let reask = Some(&mut reasks);
-            let v = self.verdicts_reasking(skip, &picked, &got, reference, reasoner, reask);
-            (reasoner, v)
-        });
-        reasks.finish(&mut lists);
-        *left = reasks.left;
-        let lines = lists
-            .iter()
-            .flat_map(|(r, vs)| vs.iter().map(|v| self.line(r, v)));
-        self.write(out, i, skip, &lines.collect::<String>(), "");
+        let got = store(&self.commits(&skip), &texts);
+        self.report_verdicts(i, skip, &picked, &got, reference, reasks, lists)
+    }
+
+    /// A report's verdicts on `picked`, the store having answered `got`: HermiT's and Openllet's,
+    /// added to `lists`, their questions asked once more of `reasks`' process as the seed's are.
+    #[allow(clippy::too_many_arguments)]
+    fn report_verdicts(
+        &self,
+        i: usize,
+        skip: BTreeSet<usize>,
+        picked: &[usize],
+        got: &Answers,
+        reference: &mut Reference,
+        reasks: &mut Reasks,
+        lists: &mut Vec<Vec<Verdict>>,
+    ) -> Report {
+        let at = lists.len();
+        for reasoner in ["hermit", "openllet"] {
+            reasks.at = lists.len();
+            let reask = Some(&mut *reasks);
+            lists.push(self.verdicts_reasking(&skip, picked, got, reference, reasoner, reask));
+        }
+        Report { i, skip, at }
+    }
+
+    /// `report` as one Turtle file, `fail-<seed>-<i>.ttl`: the query and its verdicts as comments,
+    /// then the triples kept.
+    fn write_report(&self, out: &Path, report: &Report, lists: &[Vec<Verdict>]) {
+        let mut verdicts = String::new();
+        for (reasoner, list) in [("hermit", report.at), ("openllet", report.at + 1)] {
+            for v in &lists[list] {
+                verdicts += &self.line(reasoner, v);
+            }
+        }
+        self.write(out, report.i, &report.skip, &verdicts, "");
     }
 
     /// A verdict as a case file's comment line.
@@ -1372,24 +1407,28 @@ fn dl_answers_agree_with_outside_reasoners() {
                     let (none, picked) = (BTreeSet::new(), case.picked(case.queries.len() + 1));
                     let texts: Vec<String> = picked.iter().map(|&k| case.text(k)).collect();
                     let got = store(&case.commits(&none), &texts);
-                    let judged = case.seed_verdicts(&picked, &got, &mut reference, &mut again);
-                    let (hermit, openllet, mut reasks_left) =
-                        (judged.hermit, judged.openllet, judged.left);
-                    for v in &hermit {
-                        let (i, class, detail) = (&v.0, &v.1, &v.2);
-                        let openllet = openllet.iter().find(|o| o.0 == *i);
-                        let alone = case.queries.get(*i).and_then(|q| q.alone);
-                        let outcome = outcome(v, openllet, alone);
-                        let (shape, name) = (case.shape, case.name(*i));
-                        let row = format!("{seed}\t{shape}\t{tags}\t{name}\t{class}\t{outcome}");
-                        let second =
-                            openllet.map_or("not asked".into(), |o| format!("{}, {}", o.1, o.2));
-                        let row = format!("{row}\t{detail}; openllet: {second}");
-                        writeln!(summary.lock().expect("summary"), "{row}").expect("summary.tsv");
+                    // The seed's verdicts and its reports' first, every failing row's second
+                    // asks among them; then the passing rows' while the seed's bound lasts; then
+                    // the rows and files are written, each with its second asks.
+                    let mut reasks = Reasks::new(&mut again, PASSING_REASKS);
+                    let judged = case.seed_verdicts(&picked, &got, &mut reference, &mut reasks);
+                    let mut lists = vec![judged.hermit, judged.openllet];
+                    let (mut outcomes, mut reports, mut whole) =
+                        (Vec::new(), Vec::new(), Vec::new());
+                    for h in 0..lists[0].len() {
+                        let (i, class, outcome) = {
+                            let v = &lists[0][h];
+                            let openllet = lists[1].iter().find(|o| o.0 == v.0);
+                            let alone = case.queries.get(v.0).and_then(|q| q.alone);
+                            (v.0, v.1.clone(), outcome(v, openllet, alone))
+                        };
+                        let name = case.name(i);
+                        outcomes.push(outcome.clone());
                         // Written whole, to be read by hand: it shrinks against HermiT alone.
                         if outcome == "set-aside" || outcome == "control-split" {
-                            let both = (&mut reference, &mut again);
-                            case.report(out, *i, &BTreeSet::new(), both, &mut reasks_left);
+                            let skip = BTreeSet::new();
+                            let r = case.report(i, skip, &mut reference, &mut reasks, &mut lists);
+                            reports.push((h, r));
                         }
                         if outcome.starts_with("FAIL") || outcome == "control-split" {
                             failures.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -1397,13 +1436,9 @@ fn dl_answers_agree_with_outside_reasoners() {
                         if outcome.starts_with("FAIL") {
                             // With NRESE_DL_WHOLE=1, each failure's whole case too, beside the
                             // shrunk one: the shrinker keeps a removal by HermiT's class alone.
-                            // Its verdicts are this row's, as asked and asked again above.
+                            // Its verdicts are this row's, as asked and asked again.
                             if env("NRESE_DL_WHOLE") == Some(1) {
-                                let mut verdicts = case.line("hermit", v);
-                                if let Some(o) = openllet {
-                                    verdicts += &case.line("openllet", o);
-                                }
-                                case.write(out, *i, &BTreeSet::new(), &verdicts, "-whole");
+                                whole.push(i);
                             }
                             // Shrunk: 20 per verdict and query; written: 3 per template set left;
                             // every other failure listed in unwritten.tsv, with why.
@@ -1413,13 +1448,13 @@ fn dl_answers_agree_with_outside_reasoners() {
                             };
                             let mut why = "20 of its verdict and query were shrunk".to_owned();
                             if count(format!("{class} {name}")) <= 20 {
-                                let skip = case.shrink(*i, class, &mut reference);
+                                let skip = case.shrink(i, &class, &mut reference);
                                 let left = case.kept(&skip).map(|g| g.tag);
                                 let left = left.filter(|t| !["axiom", "declarations"].contains(t));
                                 let left: Vec<&str> = left.collect();
                                 if count(format!("{class} {name} {}", left.join(","))) <= 3 {
-                                    let both = (&mut reference, &mut again);
-                                    case.report(out, *i, &skip, both, &mut reasks_left);
+                                    let (r, l) = (&mut reference, &mut lists);
+                                    reports.push((h, case.report(i, skip, r, &mut reasks, l)));
                                     continue;
                                 }
                                 why = format!("3 shrunk to {} were written", left.join(","));
@@ -1427,6 +1462,39 @@ fn dl_answers_agree_with_outside_reasoners() {
                             let mut file = unwritten.lock().expect("unwritten");
                             writeln!(file, "{seed}\t{name}\t{class}\t{why}").expect("unwritten");
                         }
+                    }
+                    let left_out = reasks.finish(&mut lists);
+                    for (h, outcome) in outcomes.iter().enumerate() {
+                        let v = &lists[0][h];
+                        let (i, class, detail) = (v.0, &v.1, &v.2);
+                        let openllet = lists[1].iter().find(|o| o.0 == i);
+                        let (shape, name) = (case.shape, case.name(i));
+                        let row = format!("{seed}\t{shape}\t{tags}\t{name}\t{class}\t{outcome}");
+                        let second =
+                            openllet.map_or("not asked".into(), |o| format!("{}, {}", o.1, o.2));
+                        // The questions the row's reports left out, counted beside its own.
+                        let of_reports = reports.iter().filter(|(k, _)| *k == h);
+                        let cut: usize = of_reports
+                            .map(|(_, r)| left_out[r.at] + left_out[r.at + 1])
+                            .sum();
+                        let cut = match cut {
+                            0 => String::new(),
+                            n => format!("; its reports: {n} not reasked"),
+                        };
+                        let row = format!("{row}\t{detail}; openllet: {second}{cut}");
+                        writeln!(summary.lock().expect("summary"), "{row}").expect("summary.tsv");
+                    }
+                    for i in whole {
+                        let of = |list: &Vec<Verdict>| list.iter().find(|v| v.0 == i).cloned();
+                        let mut verdicts =
+                            of(&lists[0]).map_or(String::new(), |v| case.line("hermit", &v));
+                        if let Some(o) = of(&lists[1]) {
+                            verdicts += &case.line("openllet", &o);
+                        }
+                        case.write(out, i, &BTreeSet::new(), &verdicts, "-whole");
+                    }
+                    for (_, report) in &reports {
+                        case.write_report(out, report, &lists);
                     }
                 }
             });
@@ -1670,21 +1738,23 @@ fn planted_answers_are_judged_by_kind_and_label() {
 }
 
 /// A seed's second asks are bounded: every failing row's questions are asked once more, all of
-/// them and before any passing row's; passing rows' are asked while 20 last, over every query and
-/// both references in the seed, and each row counts the questions it leaves out as not reasked.
-/// Here six sound-only answers lack every row a stand-in entailing everything holds (passing,
-/// four questions each), and one `complete` answer lacks them too (failing, so Openllet is asked
-/// as well): 48 passing questions over the two references, 8 failing. The second asks' stand-in
-/// repeats itself for its first 8 asks only, so a failing row reasked first reads "same".
+/// them and before any passing row's, a report's failing rows included; passing rows' are asked
+/// while 20 last, over every query, both references and the seed's reports, and each row counts
+/// the questions it leaves out as not reasked. Here six sound-only answers lack every row a
+/// stand-in entailing everything holds (passing, four questions each), and one `complete` answer
+/// lacks them too (failing, so Openllet is asked as well): 48 passing questions over the two
+/// references, 8 failing; a report on the failing query gives as many again. The second asks'
+/// stand-in repeats itself for its first 16 asks only, so a failing row reasked first reads
+/// "same".
 #[test]
 #[cfg(unix)]
 fn a_seed_reasks_every_failing_question_first_and_at_most_20_passing() {
     let yes = r#"awk -W interactive -F'\t' '{ printf "c"; for (i = 3; i <= NF; i++)
         if ($i != "") printf "1"; print ""; fflush() }'"#;
-    let first_eight = r#"awk -W interactive -F'\t' '{ n++; printf "c"; for (i = 3; i <= NF; i++)
-        if ($i != "") printf (n <= 8 ? "1" : "0"); print ""; fflush() }'"#;
+    let first_sixteen = r#"awk -W interactive -F'\t' '{ n++; printf "c"; for (i = 3; i <= NF; i++)
+        if ($i != "") printf (n <= 16 ? "1" : "0"); print ""; fflush() }'"#;
     let mut reference = Reference::new(yes.to_owned(), Duration::from_secs(10));
-    let mut again = Reference::new(first_eight.to_owned(), Duration::from_secs(10));
+    let mut again = Reference::new(first_sixteen.to_owned(), Duration::from_secs(10));
     let (mut case, mut r) = (generate(0), Rng::new(0));
     let first = case.queries.len();
     for c in 0..7 {
@@ -1699,26 +1769,54 @@ fn a_seed_reasks_every_failing_question_first_and_at_most_20_passing() {
     let mut answers: Vec<_> = (0..6).map(|_| served("sound-only")).collect();
     answers.push(served("complete"));
     let got = Ok((answers, String::new()));
-    let judged = case.seed_verdicts(&picked, &got, &mut reference, &mut again);
-    // The count a row's second-ask text gives before `what`: "N reasked alone", "N not reasked".
-    let count = |detail: &str, what: &str| -> usize {
-        let tail = detail
+    let mut reasks = Reasks::new(&mut again, PASSING_REASKS);
+    let judged = case.seed_verdicts(&picked, &got, &mut reference, &mut reasks);
+    let mut lists = vec![judged.hermit, judged.openllet];
+    let (i, skip) = (first + 6, BTreeSet::new());
+    let report = case.report_verdicts(
+        i,
+        skip,
+        &picked,
+        &got,
+        &mut reference,
+        &mut reasks,
+        &mut lists,
+    );
+    assert_eq!(report.at, 2);
+    let counted = reasks.finish(&mut lists);
+    // The counts a row's second-ask text gives: "N reasked alone", and "; N not reasked" after it.
+    let tail = |detail: &str| {
+        detail
             .rsplit("; first asked with ")
             .next()
-            .unwrap_or_default();
-        let parts = tail
+            .unwrap_or_default()
+            .to_owned()
+    };
+    let asked = |detail: &str| -> usize {
+        let parts = tail(detail)
             .split(", ")
-            .filter_map(|p| p.split(':').next()?.strip_suffix(what));
-        parts.filter_map(|n| n.parse::<usize>().ok()).sum()
+            .filter_map(|p| {
+                p.split(':')
+                    .next()?
+                    .strip_suffix(" reasked alone")?
+                    .parse()
+                    .ok()
+            })
+            .collect::<Vec<usize>>();
+        parts.into_iter().sum()
+    };
+    let not = |detail: &str| -> usize {
+        let parts = tail(detail)
+            .split("; ")
+            .filter_map(|p| p.strip_suffix(" not reasked")?.parse().ok())
+            .collect::<Vec<usize>>();
+        parts.into_iter().sum()
     };
     let (mut reasked, mut left_out) = (0, 0);
-    for (name, verdicts) in [("hermit", &judged.hermit), ("openllet", &judged.openllet)] {
+    let names = ["hermit", "openllet", "report's hermit", "report's openllet"];
+    for (name, verdicts) in names.iter().zip(&lists) {
         assert_eq!(verdicts.len(), 7, "{name}: {verdicts:?}");
         for (k, (_, class, detail, _)) in verdicts.iter().enumerate() {
-            let (asked, not) = (
-                count(detail, " reasked alone"),
-                count(detail, " not reasked"),
-            );
             if k == 6 {
                 assert_eq!(class, "missing", "{name}");
                 assert!(
@@ -1728,11 +1826,17 @@ fn a_seed_reasks_every_failing_question_first_and_at_most_20_passing() {
                 continue;
             }
             assert_eq!(class, "sound-only-missing", "{name}");
-            assert_eq!(asked + not, 4, "{name} {k}: {detail}");
-            (reasked, left_out) = (reasked + asked, left_out + not);
+            assert_eq!(asked(detail) + not(detail), 4, "{name} {k}: {detail}");
+            (reasked, left_out) = (reasked + asked(detail), left_out + not(detail));
         }
     }
-    assert_eq!((reasked, left_out), (20, 28), "{judged:?}");
+    assert_eq!((reasked, left_out), (20, 76), "{lists:?}");
+    assert_eq!(counted.iter().sum::<usize>(), 76, "{counted:?}");
+    assert_eq!(
+        counted[2] + counted[3],
+        48,
+        "the report's, counted for its row: {counted:?}"
+    );
 }
 
 /// The real references, for the planted faults below (run by outside.sh before a campaign).
