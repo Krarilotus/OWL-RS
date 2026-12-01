@@ -1,0 +1,3 @@
+# Additional known failures at the default, with consistency assessment off.
+WebOnt-Thing-003 # owl:Thing equivalent to owl:Nothing without an individual for a rule to fire on
+WebOnt-description-logic-104 # complement on the right of a subclass axiom is outside the closure checks

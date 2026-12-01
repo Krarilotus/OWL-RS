@@ -1,9 +1,14 @@
 use std::sync::Arc;
 
+use nrese_rdf::{
+    NamedNode, Triple,
+    vocab::{owl, rdf},
+};
 use nrese_reasoner::{ReasonerConfig, ReasonerService, ReasoningMode, rulesets::Ruleset};
 use nrese_store::{
-    MutationCommand, MutationError, MutationPipeline, MutationTicket, RejectKind, Requester,
-    SparqlQueryRequest, SparqlUpdateRequest, StoreConfig, StoreService, UndecidedPolicy,
+    Entailment, MutationCommand, MutationError, MutationPipeline, MutationTicket, RejectKind,
+    Requester, SparqlQueryRequest, SparqlUpdateRequest, StoreConfig, StoreError, StoreService,
+    UndecidedPolicy,
 };
 
 const PREFIXES: &str = "PREFIX : <http://example.org/> \
@@ -163,22 +168,84 @@ fn ql_assessment_off_caps_the_first_read_after_a_bare_open() {
     assert_eq!(store.consistency().as_str(), "not-assessed");
 }
 
-/// Spec: OWL 2 QL entailment on a matching built closure distinguishes a
-/// proved rules clash from a premise whose consistency was skipped.
-#[test]
-fn ql_assessment_off_entailment_distinguishes_rules_clash_and_skipped_assessment() {
-    use nrese_store::Entailment;
+fn membership(class: &str) -> Triple {
+    Triple::new(
+        NamedNode::new_unchecked("http://example.org/x"),
+        rdf::TYPE,
+        NamedNode::new_unchecked(format!("http://example.org/{class}")),
+    )
+}
 
+/// Spec: the closure's positive proof suffices when OWL 2 QL assessment is off.
+#[test]
+fn ql_assessment_off_entailment_keeps_a_closure_proof() {
+    let pipeline = pipeline(crate::support::in_memory_store_config());
+    insert(&pipeline, ":x a :A . :A rdfs:subClassOf :B .").expect("write");
+    let answer = pipeline
+        .store()
+        .entails(Ruleset::Owl2Ql, &[membership("B")]);
+    assert_eq!(
+        answer.expect("a proof in the closure"),
+        Entailment::Entailed
+    );
+}
+
+/// Spec: a failed lookup on a clean Off premise leaves entailment undecided.
+#[test]
+fn ql_assessment_off_entailment_leaves_a_missing_proof_undecided() {
+    let pipeline = pipeline(crate::support::in_memory_store_config());
+    insert(&pipeline, ":x a :A .").expect("write");
+    let answer = pipeline
+        .store()
+        .entails(Ruleset::Owl2Ql, &[membership("B")]);
+    assert!(
+        matches!(&answer, Err(StoreError::Undecided(_)))
+            && answer
+                .unwrap_err()
+                .to_string()
+                .contains("consistency not assessed")
+    );
+}
+
+/// Spec: a matching Off replica can look up a proof without attempting a refutation.
+#[test]
+fn ql_assessment_off_replica_entailment_uses_only_lookup() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = StoreConfig::on_disk(dir.path());
+    {
+        let primary = pipeline(config.clone());
+        insert(&primary, ":x a :A . :A rdfs:subClassOf :B .").expect("write");
+    }
+    config.replica = true;
+    let replica = StoreService::new(config).expect("open replica over the exact marker");
+    assert_eq!(
+        replica
+            .entails(Ruleset::Owl2Ql, &[membership("B")])
+            .unwrap(),
+        Entailment::Entailed
+    );
+    assert!(matches!(
+        replica.entails(Ruleset::Owl2Ql, &[membership("C")]),
+        Err(StoreError::Undecided(_))
+    ));
+    let different = Triple::new(
+        NamedNode::new_unchecked("http://example.org/x"),
+        owl::DIFFERENT_FROM,
+        NamedNode::new_unchecked("http://example.org/y"),
+    );
+    let refusal = replica.entails(Ruleset::Owl2Ql, &[different]);
+    assert!(
+        matches!(&refusal, Err(StoreError::Configuration(why)) if why.contains("available on the primary")),
+        "{refusal:?}"
+    );
+}
+
+/// Spec: entailment rejects a stale closure and reports an established rules clash.
+#[test]
+fn ql_assessment_off_entailment_requires_a_current_closure_and_reports_clashes() {
     let pipeline = pipeline(crate::support::in_memory_store_config());
     let store = pipeline.store();
     insert(&pipeline, ":x a :A .").expect("write");
-    let result = store.entails(Ruleset::Owl2Ql, &[]);
-    let error = result.expect_err("the clean premise is unassessed");
-    assert!(
-        error.to_string().contains("consistency not assessed"),
-        "{error}"
-    );
-
     crate::support::load_past_the_pipeline(
         store,
         &format!("{PREFIXES}:A owl:disjointWith :B . :x a :A, :B ."),

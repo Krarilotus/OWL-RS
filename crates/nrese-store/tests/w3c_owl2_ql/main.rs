@@ -29,7 +29,8 @@ mod suite;
 
 use suite::{Case, RDF_TYPE, cases, parse_rdf_xml, quoted_entities, suite_path};
 
-const EXPECTED_FAILURES: &str = include_str!("expected-failures.txt");
+const SHARED_FAILURES: &str = include_str!("expected-failures.txt");
+const OFF_FAILURES: &str = include_str!("expected-failures-off.txt");
 const OWL: &str = "http://www.w3.org/2002/07/owl#";
 const RDFS: &str = "http://www.w3.org/2000/01/rdf-schema#";
 const RDF: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#";
@@ -104,13 +105,17 @@ fn run(
     case: &Case,
     dir: &std::path::Path,
     tally: &mut Tally,
+    setting: QlConsistency,
 ) -> Result<Passed, String> {
     let stem = name.replace(|c: char| !c.is_ascii_alphanumeric(), "_");
     let premise = case.premise.as_ref().ok_or("no RDF premise")?;
     let file = dir.join(format!("{stem}.rdf"));
     std::fs::write(&file, quoted_entities(premise)).map_err(|e| e.to_string())?;
-    let store = StoreService::new(StoreConfig::in_memory().with_ql_consistency(QlConsistency::On))
-        .map_err(|e| e.to_string())?;
+    let config = match setting {
+        QlConsistency::Off => StoreConfig::in_memory(),
+        QlConsistency::On => StoreConfig::in_memory().with_ql_consistency(setting),
+    };
+    let store = StoreService::new(config).map_err(|e| e.to_string())?;
     store
         .bulk_load(&BulkLoadRequest {
             files: vec![file],
@@ -200,6 +205,15 @@ fn run(
 
 #[test]
 fn w3c_owl2_ql_test_cases() {
+    check_cases(QlConsistency::On, "");
+}
+
+#[test]
+fn w3c_owl2_ql_test_cases_at_the_default() {
+    check_cases(QlConsistency::Off, OFF_FAILURES);
+}
+
+fn check_cases(setting: QlConsistency, extra_failures: &str) {
     let path = suite_path();
     if !path.exists() {
         assert!(
@@ -229,7 +243,7 @@ fn w3c_owl2_ql_test_cases() {
             skipped.push(format!("{name}: its premise is in functional syntax only"));
             continue;
         }
-        match run(name, case, dir.path(), &mut tally) {
+        match run(name, case, dir.path(), &mut tally, setting) {
             Ok(path) => {
                 passed += 1;
                 if let Passed::Dl = path {
@@ -241,8 +255,9 @@ fn w3c_owl2_ql_test_cases() {
             }
         }
     }
-    let expected: BTreeSet<&str> = EXPECTED_FAILURES
+    let expected: BTreeSet<&str> = SHARED_FAILURES
         .lines()
+        .chain(extra_failures.lines())
         .map(|line| line.split('#').next().unwrap_or("").trim())
         .filter(|name| !name.is_empty())
         .collect();
@@ -253,7 +268,7 @@ fn w3c_owl2_ql_test_cases() {
         .collect();
     let fixed: Vec<_> = expected.difference(&failed_names).collect();
     eprintln!(
-        "W3C OWL 2 QL test cases (Direct Semantics): {passed} passed, {} failed ({} expected), {} skipped; {} conclusions asked as queries, {} through anonymous individuals",
+        "W3C OWL 2 QL test cases (Direct Semantics), assessment {setting:?}: {passed} passed, {} failed ({} expected), {} skipped; {} conclusions asked as queries, {} through anonymous individuals",
         failed.len(),
         failed.len() - new.len(),
         skipped.len(),
@@ -265,7 +280,7 @@ fn w3c_owl2_ql_test_cases() {
     }
     assert!(
         new.is_empty() && fixed.is_empty(),
-        "failures not in expected-failures.txt: {new:#?}\nlisted but now passing (remove from expected-failures.txt): {fixed:#?}"
+        "unexpected failures with assessment {setting:?}: {new:#?}\nlisted but now passing: {fixed:#?}"
     );
     assert_eq!(
         through_dl,
