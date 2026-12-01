@@ -26,6 +26,8 @@ mod explain;
 mod maintain;
 mod materialise;
 
+use std::sync::{Arc, Mutex};
+
 use nrese_engine::{
     EncodedQuad, EncodedTriple, GraphSelector, QuadPattern, ReadModel, Snapshot, TermId, TermKind,
 };
@@ -91,6 +93,23 @@ pub struct Program {
     /// Where a rule reads the data's annotation properties ([`Guard::NotAnnotation`]): the
     /// built-in ones and the declaring statements, by the OWL reader's rule.
     annotations: Option<AnnotationProperties>,
+    annotation_binding: Mutex<Option<(AnnotationIds, Arc<[Rule]>)>>,
+}
+
+enum RuleSlice<'a> {
+    Borrowed(&'a [Rule]),
+    Shared(Arc<[Rule]>),
+}
+
+impl std::ops::Deref for RuleSlice<'_> {
+    type Target = [Rule];
+
+    fn deref(&self) -> &[Rule] {
+        match self {
+            Self::Borrowed(rules) => rules,
+            Self::Shared(rules) => rules,
+        }
+    }
 }
 
 impl std::fmt::Debug for Program {
@@ -175,7 +194,7 @@ impl Program {
 
     /// The rules for a run over `snapshot`: where a rule reads the annotation properties,
     /// with [`Self::annotation_ids`], fixed for the run.
-    fn rules_for(&self, snapshot: &Snapshot) -> std::borrow::Cow<'_, [Rule]> {
+    fn rules_for(&self, snapshot: &Snapshot) -> RuleSlice<'_> {
         self.rules_with(self.annotation_ids(snapshot).as_ref())
     }
 
@@ -201,15 +220,23 @@ impl Program {
     }
 
     /// The rules, where a rule reads the annotation properties, with `set`.
-    fn rules_with(&self, set: Option<&AnnotationIds>) -> std::borrow::Cow<'_, [Rule]> {
+    fn rules_with(&self, set: Option<&AnnotationIds>) -> RuleSlice<'_> {
         let Some(set) = set else {
-            return std::borrow::Cow::Borrowed(&self.rules);
+            return RuleSlice::Borrowed(&self.rules);
         };
+        let mut binding = self.annotation_binding.lock().unwrap();
+        if let Some((saved, rules)) = &*binding
+            && saved == set
+        {
+            return RuleSlice::Shared(Arc::clone(rules));
+        }
         let mut rules = self.rules.clone();
         #[cfg(test)]
         tests::ANNOTATION_BINDS.set(tests::ANNOTATION_BINDS.get() + 1);
         crate::rulesets::bind_annotations(&mut rules, set);
-        std::borrow::Cow::Owned(rules)
+        let rules: Arc<[Rule]> = rules.into();
+        *binding = Some((set.clone(), Arc::clone(&rules)));
+        RuleSlice::Shared(rules)
     }
 
     /// The rules as the delta executor takes them; a rule that reads the annotation
@@ -287,6 +314,7 @@ impl Program {
             plan: None,
             axioms_storable: std::sync::OnceLock::new(),
             annotations,
+            annotation_binding: Mutex::default(),
         })
     }
 
