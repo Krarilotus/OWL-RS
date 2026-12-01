@@ -419,7 +419,7 @@ async fn updates_change_only_writable_graphs() -> Result<(), Box<dyn std::error:
     Ok(())
 }
 
-/// Spec (S4, `ReadScope::require_all`): an explanation under OWL 2 DL reads every graph, so
+/// Spec (docs/limits.md, access control): an explanation under OWL 2 DL reads every graph, so
 /// a reader of some graphs is refused it (403), though it sees inferred statements; a
 /// reader of every graph gets it.
 #[tokio::test]
@@ -462,7 +462,11 @@ default_graph = "read"
     );
     let (status, body) = send(&app, &["reader"], Method::GET, &explain, None, "").await?;
     assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
-    assert!(body.contains("reads every graph"), "{body}");
+    let problem: serde_json::Value = serde_json::from_str(&body)?;
+    assert_eq!(
+        problem["type"],
+        "https://nrese.dev/problems/explanation-needs-every-graph"
+    );
     let (status, body) = send(&app, &["nrese.admin"], Method::GET, &explain, None, "").await?;
     assert_eq!(status, StatusCode::OK, "{body}");
     Ok(())

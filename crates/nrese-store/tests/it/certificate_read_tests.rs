@@ -651,15 +651,10 @@ fn a_reader_of_some_graphs_learns_nothing_from_a_hidden_graph_under_another_prog
     cells.finish();
 }
 
-/// A reader of `open` who sees inferences, by support or every one, learns nothing from a
-/// graph it can't read through an explanation or a justification either, while nothing
-/// vouches that the stack is the closure of the rules in place: `ex:a ex:q ex:b` is in both
-/// stacks, made under P0 from `open`, and under P1 it follows only
-/// with the premise `secret` asserts. Explained or justified under P1 over P0's certificate,
-/// or once the certificate is gone (`invalidate_reasoning`), the request is refused, with
-/// `secret` or without it; under P0, its certificate's, it is answered alike.
+/// Spec: the explanation access rule in docs/limits.md. A scoped reader is refused
+/// before considering the closure's certificate, under either inference policy.
 #[test]
-fn an_explanation_learns_nothing_from_a_hidden_premise_over_an_unvouched_stack() {
+fn explanation_refusal_precedes_certificate_admission() {
     const EX: &str = "http://example.com/";
     let program = |rule: &str| {
         let text = format!("@prefix ex: <{EX}> .\n{rule}\n");
@@ -723,21 +718,22 @@ fn an_explanation_learns_nothing_from_a_hidden_premise_over_an_unvouched_stack()
         match answer {
             Ok(Some(found)) => found.to_owned(),
             Ok(None) => "none".to_owned(),
+            Err(error) if error.to_string() == super::explanation_refusal_tests::DETAIL => {
+                "access refusal".to_owned()
+            }
             Err(error) if error.to_string().contains("rematerialis") => "refused".to_owned(),
             Err(error) => format!("refused otherwise: {error}"),
         }
     };
-    for (entry, explain, answered) in [
-        ("the explanation", true, "explained / explained"),
-        ("the justification", false, "justified / justified"),
-    ] {
+    for (entry, explain) in [("the explanation", true), ("the justification", false)] {
         for (kind, by_support) in [("visible", false), ("supported", true)] {
             let scope = reader(by_support);
-            for (row, live, forgotten, want) in [
-                ("P0", &p0, false, answered),
-                ("P1 over P0's certificate", &p1, false, "refused / refused"),
-                ("P1, no certificate", &p1, true, "refused / refused"),
+            for (row, live, forgotten) in [
+                ("P0", &p0, false),
+                ("P1 over P0's certificate", &p1, false),
+                ("P1, no certificate", &p1, true),
             ] {
+                let want = "access refusal / access refusal";
                 let (without, with) = (
                     told(&scope, live, forgotten, false, explain),
                     told(&scope, live, forgotten, true, explain),

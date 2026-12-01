@@ -109,29 +109,28 @@ fn readers_see_the_inferences_their_graphs_support() {
         "{names}"
     );
 
-    // Explanations of statements the reader doesn't see are refused.
+    // The statement-explanation access rule applies even when ASK sees the inference.
     let explain = |subject: &str, class: &str| {
-        store
-            .explain_statement(
-                Ruleset::Owl2Rl,
-                &supported,
-                nrese_rdf::NamedNode::new_unchecked(format!("{EX}{subject}"))
-                    .as_ref()
-                    .into(),
-                nrese_rdf::NamedNode::new_unchecked(
-                    "http://www.w3.org/1999/02/22-rdf-syntax-ns#type",
-                )
+        store.explain_statement(
+            Ruleset::Owl2Rl,
+            &supported,
+            nrese_rdf::NamedNode::new_unchecked(format!("{EX}{subject}"))
                 .as_ref()
                 .into(),
-                nrese_rdf::NamedNode::new_unchecked(format!("{EX}{class}"))
-                    .as_ref()
-                    .into(),
-            )
-            .unwrap()
+            nrese_rdf::NamedNode::new_unchecked("http://www.w3.org/1999/02/22-rdf-syntax-ns#type")
+                .as_ref()
+                .into(),
+            nrese_rdf::NamedNode::new_unchecked(format!("{EX}{class}"))
+                .as_ref()
+                .into(),
+        )
     };
-    assert!(explain("a", "E").is_some());
-    assert!(explain("a", "F").is_none());
-    assert!(explain("b", "D").is_none());
+    for (subject, class) in [("a", "E"), ("a", "F"), ("b", "D")] {
+        assert_eq!(
+            explain(subject, class).unwrap_err().to_string(),
+            super::explanation_refusal_tests::DETAIL,
+        );
+    }
 }
 
 /// A new revision gets its own sets: data the reader may read, added later, supports

@@ -751,6 +751,16 @@ fn memory_refusals_tell_a_restricted_requester_nothing_of_hidden_sizes() {
                 By::Scan => (&scans, public(), server_memory),
                 By::View => (&views, supported.clone(), server_class),
             };
+            if matches!(
+                entry,
+                EntryPoint::ExplainStatement | EntryPoint::JustifyStatement
+            ) {
+                for pipeline in stores {
+                    let error = read(pipeline, &restricted).unwrap_err();
+                    assert_eq!(error.to_string(), super::explanation_refusal_tests::DETAIL);
+                }
+                continue;
+            }
             let refused = |scope: &ReadScope| {
                 stores
                     .each_ref()
