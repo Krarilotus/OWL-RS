@@ -16,6 +16,10 @@ A block's run ended cleanly when outside.sh exited 0, or 101 (its test found fai
 FAIL, FAIL-one or control-split row in its summary. Anything else (a seed missing, a planted fault
 missed, a key control not established, a crash, a timeout) is an error in either block.
 
+The test asks a passing row's disputed questions once more only while its seed's bound lasts; each row's
+detail counts those it left out ("N not reasked", Openllet's too). Each block sums them over its seeds
+(not_reasked, and "N not re-asked" on its line). The count decides nothing.
+
 Writes OUT/outside.json and prints one gate-log line per block. The fixed block decides: an error, a
 disagreement, or fewer than half of its drawn cases compared (an empty run) is a failure (exit 1). The
 fresh block's disagreements never are; they are listed as new_disagreements, for a reader to file; its
@@ -24,6 +28,7 @@ Exit: 0, 1 (a failure), 2 (a usage error).
 """
 import json
 import os
+import re
 import sys
 from collections import Counter
 
@@ -47,6 +52,8 @@ def block(directory, seeds):
     except OSError:
         pass
     reasons, compared, differ = Counter(), 0, []
+    not_reasked = sum(int(n) for seed in seeds for cols in rows.get(seed, []) if len(cols) > 6
+                      for n in re.findall(r"(\d+) not reasked", cols[6]))
     for seed in seeds:
         outcomes = {cols[5] for cols in rows.get(seed, [])}
         if outcomes & COMPARED and "control-split" not in outcomes:
@@ -64,7 +71,7 @@ def block(directory, seeds):
     failing = any(c[5].startswith("FAIL") or c[5] == "control-split" for r in rows.values() for c in r)
     error = None if code == "0" or (code == "101" and failing) else f"outside.sh exit {code}"
     return {"drawn": len(seeds), "first": seeds[0] if seeds else None, "compared": compared,
-            "dropped": dict(reasons), "error": error}, differ
+            "dropped": dict(reasons), "not_reasked": not_reasked, "error": error}, differ
 
 
 if len(sys.argv) != 5 or not all(a.isdigit() for a in sys.argv[2:]):
@@ -81,7 +88,8 @@ with open(os.path.join(out, "outside.json"), "w", encoding="utf-8") as f:
 
 def said(counts):
     dropped = ", ".join(f"{k} {v}" for k, v in sorted(counts["dropped"].items())) or "none"
-    return dropped, f"; ERROR: {counts['error']}" if counts["error"] else ""
+    cut = f"; {counts['not_reasked']} not re-asked"
+    return dropped, cut + (f"; ERROR: {counts['error']}" if counts["error"] else "")
 
 
 dropped, error = said(fixed)

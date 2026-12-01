@@ -527,7 +527,7 @@ class NightlyTier(unittest.TestCase):
         self.assertEqual((code, steps["outside counts"], len(new)), (0, 0, 1), f"SPEC outside-fresh-never-red\n{out}")
         code, steps, _, out = self.outside(OUTSIDE="crash-fresh")
         self.assertEqual((code, steps["outside counts"]), (1, 1), f"SPEC outside-error\n{out}")
-        self.assertIn("new disagreements 0; ERROR: outside.sh exit 5", out, "SPEC outside-error")
+        self.assertIn("new disagreements 0; 0 not re-asked; ERROR: outside.sh exit 5", out, "SPEC outside-error")
         code, steps, _, out = self.outside(OUTSIDE="starve")
         self.assertEqual((code, steps["outside counts"]), (1, 1), f"SPEC outside-empty-run\n{out}")
         self.assertIn("EMPTY RUN", out, "SPEC outside-empty-run")

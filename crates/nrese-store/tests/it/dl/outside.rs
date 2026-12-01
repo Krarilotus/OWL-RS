@@ -679,46 +679,101 @@ fn gives(detail: &str, why: WhyUndecided) -> bool {
     })
 }
 
-/// Whether `reasoner` repeats itself on the rows of `rows` it and the store's answer `a`
-/// disagree on: each of their questions asked once more, alone, against its answer `entailed`
-/// in the first ask, one of `batch` questions, asked of `reference`, a process of its own. A fact
-/// for the row, never its class: a reference answering otherwise alone than in a batch is still
-/// judged by hand, and a second ask that fails is written as such. `None`: no row is disputed.
-fn reasked(
-    reference: &mut Reference,
-    reasoner: &str,
-    turtle: &str,
-    a: &Answer,
-    rows: &Rows,
-    entailed: &BTreeMap<String, bool>,
-    batch: usize,
-) -> Option<String> {
+/// The questions of the rows of `rows` the reference and the store's answer `a` disagree on,
+/// each with its answer `entailed` in the first ask.
+fn disputed(a: &Answer, rows: &Rows, entailed: &BTreeMap<String, bool>) -> Vec<(String, bool)> {
     let all = |qs: &[String]| qs.iter().all(|q| entailed[q]);
     let holds =
         |(_, p, n): &&(Vec<String>, Vec<String>, Vec<String>)| all(p) && (n.is_empty() || !all(n));
     let disputed = rows.iter().filter(|r| holds(r) != a.rows.contains(&r.0));
     let questions: BTreeSet<&String> = disputed.flat_map(|(_, p, n)| p.iter().chain(n)).collect();
-    if questions.is_empty() {
-        return None;
-    }
+    questions
+        .into_iter()
+        .map(|q| (q.clone(), entailed[q]))
+        .collect()
+}
+
+/// Whether `reasoner` repeats itself on a row's disputed `questions`: each asked once more,
+/// alone, against its answer in the first ask, one of `batch` questions, asked of `reference`, a
+/// process of its own; `not`, the row's questions the bound left out ([`Reasks`]). A fact for
+/// the row, never its class: a reference answering otherwise alone than in a batch is still
+/// judged by hand, and a second ask that fails is written as such.
+fn reasked(
+    reference: &mut Reference,
+    reasoner: &str,
+    turtle: &str,
+    questions: &[(String, bool)],
+    batch: usize,
+    not: usize,
+) -> String {
     let mut differs = Vec::new();
-    for &q in &questions {
+    for (q, first) in questions {
         let again = match reference.ask(reasoner, turtle, &BTreeSet::from([q.clone()])) {
-            Reply::Answers(alone) if alone[q] == entailed[q] => continue,
+            Reply::Answers(alone) if alone[q] == *first => continue,
             Reply::Answers(alone) => alone[q].to_string(),
             Reply::Inconsistent => "inconsistent".to_owned(),
             Reply::Undecided(why) => format!("undecided ({why})"),
         };
-        differs.push(format!("{q}: {} with {batch}, {again} alone", entailed[q]));
+        differs.push(format!("{q}: {first} with {batch}, {again} alone"));
     }
-    let shape = format!(
-        "first asked with {batch} questions, {} reasked alone",
-        questions.len()
-    );
-    Some(match differs.is_empty() {
+    let left = match not {
+        0 => String::new(),
+        n => format!(", {n} not reasked"),
+    };
+    let shape = match questions.len() {
+        0 => return format!("; first asked with {batch} questions, none reasked{left}"),
+        n => format!("first asked with {batch} questions, {n} reasked alone{left}"),
+    };
+    match differs.is_empty() {
         true => format!("; {shape}: same"),
         false => format!("; {shape}: differs: {}", differs.join(", ")),
-    })
+    }
+}
+
+/// Passing rows' questions a seed asks once more, at most, over its queries and both references.
+const PASSING_REASKS: usize = 20;
+
+/// A seed's second asks ([`reasked`]), of `again`, a process of its own, never of the first
+/// asks' process: its timeout or failure can't change a later verdict. A failing row's
+/// questions are asked at once, all of them; a passing row's are held in `later` until
+/// [`Reasks::finish`], after every failing row's, and asked while `left` lasts.
+struct Reasks<'a> {
+    again: &'a mut Reference,
+    left: usize,
+    later: Vec<Later>,
+}
+
+/// A passing row's second asks, held: its reference and query, the state, its disputed
+/// questions with their first answers, and the first ask's count of questions.
+struct Later {
+    reasoner: String,
+    query: usize,
+    turtle: String,
+    questions: Vec<(String, bool)>,
+    batch: usize,
+}
+
+impl<'a> Reasks<'a> {
+    fn new(again: &'a mut Reference, left: usize) -> Self {
+        let later = Vec::new();
+        Self { again, left, later }
+    }
+
+    /// The held rows' questions asked in turn while `left` lasts, each row's text added to its
+    /// verdict in `lists` (by reference and query), with the questions it left out counted.
+    fn finish(&mut self, lists: &mut [(&str, Vec<Verdict>)]) {
+        for l in std::mem::take(&mut self.later) {
+            let n = l.questions.len().min(self.left);
+            self.left -= n;
+            let (asked, not) = (&l.questions[..n], l.questions.len() - n);
+            let text = reasked(self.again, &l.reasoner, &l.turtle, asked, l.batch, not);
+            let list = lists.iter_mut().filter(|(r, _)| *r == l.reasoner);
+            let verdict = list
+                .flat_map(|(_, v)| v.iter_mut())
+                .find(|v| v.0 == l.query);
+            verdict.expect("a held row's verdict").2 += &text;
+        }
+    }
 }
 
 /// A verdict on a query or the write: its index, class, what each side gave, and the answer's
@@ -726,11 +781,13 @@ fn reasked(
 /// write's is `write`).
 type Verdict = (usize, String, String, BTreeSet<String>);
 
-/// A seed's verdicts ([`Case::seed_verdicts`]): HermiT's, and Openllet's if asked.
+/// A seed's verdicts ([`Case::seed_verdicts`]): HermiT's, and Openllet's if asked; and the
+/// passing rows' second asks left to the seed, for its reports.
 #[derive(Debug)]
 struct Judged {
     hermit: Vec<Verdict>,
     openllet: Vec<Verdict>,
+    left: usize,
 }
 
 /// A row's outcome from HermiT's verdict and Openllet's, if asked. A failure needs both to fail
@@ -955,7 +1012,8 @@ impl Case {
 
     /// A seed's verdicts on `picked`, the store having answered `got`: HermiT's on every query,
     /// and Openllet's when a query is a key control or HermiT fails or declines one; each
-    /// disputed row's questions asked once more of `again` ([`reasked`]).
+    /// disputed row's questions asked once more of `again`, a failing row's all and first, the
+    /// passing rows' at most [`PASSING_REASKS`] ([`Reasks`]).
     fn seed_verdicts(
         &self,
         picked: &[usize],
@@ -964,21 +1022,30 @@ impl Case {
         again: &mut Reference,
     ) -> Judged {
         let none = BTreeSet::new();
-        let hermit = self.verdicts(&none, picked, got, reference, "hermit", Some(&mut *again));
+        let mut reasks = Reasks::new(again, PASSING_REASKS);
+        let reask = Some(&mut reasks);
+        let hermit = self.verdicts_reasking(&none, picked, got, reference, "hermit", reask);
         let twice = |c: &String| fails(c) || c.starts_with("declined");
         let control = self.queries.iter().any(|q| q.alone == Some(false));
         let openllet = match control || hermit.iter().any(|(_, c, ..)| twice(c)) {
-            true => self.verdicts(&none, picked, got, reference, "openllet", Some(again)),
+            true => {
+                let reask = Some(&mut reasks);
+                self.verdicts_reasking(&none, picked, got, reference, "openllet", reask)
+            }
             false => Vec::new(),
         };
-        Judged { hermit, openllet }
+        let mut lists = [("hermit", hermit), ("openllet", openllet)];
+        reasks.finish(&mut lists);
+        let [(_, hermit), (_, openllet)] = lists;
+        Judged {
+            hermit,
+            openllet,
+            left: reasks.left,
+        }
     }
 
-    /// The verdict, with what each side gave, on each query of `picked` (one past the
-    /// inferred statements: the write) under `reasoner`, the store having answered `got`;
-    /// with `reask`, the questions of every row the reference and the store disagree on, in
-    /// any class, are asked once more of that process, never of `reference` ([`reasked`]):
-    /// its timeout or failure can't change a later verdict, and the class stays.
+    /// [`Case::verdicts_reasking`], with every disputed row's questions asked once more of
+    /// `reask` if given, unbounded.
     fn verdicts(
         &self,
         skip: &BTreeSet<usize>,
@@ -986,7 +1053,31 @@ impl Case {
         got: &Answers,
         reference: &mut Reference,
         reasoner: &str,
-        mut reask: Option<&mut Reference>,
+        reask: Option<&mut Reference>,
+    ) -> Vec<Verdict> {
+        let mut reasks = reask.map(|again| Reasks::new(again, usize::MAX));
+        let v = self.verdicts_reasking(skip, picked, got, reference, reasoner, reasks.as_mut());
+        let mut lists = [(reasoner, v)];
+        if let Some(reasks) = reasks.as_mut() {
+            reasks.finish(&mut lists);
+        }
+        let [(_, v)] = lists;
+        v
+    }
+
+    /// The verdict, with what each side gave, on each query of `picked` (one past the
+    /// inferred statements: the write) under `reasoner`, the store having answered `got`;
+    /// with `reask`, the questions of every row the reference and the store disagree on, in
+    /// any class, are asked once more of its process, never of `reference` ([`Reasks`]): a
+    /// failing row's at once, a passing row's held for [`Reasks::finish`]. The class stays.
+    fn verdicts_reasking(
+        &self,
+        skip: &BTreeSet<usize>,
+        picked: &[usize],
+        got: &Answers,
+        reference: &mut Reference,
+        reasoner: &str,
+        mut reask: Option<&mut Reasks>,
     ) -> Vec<Verdict> {
         let (write, on_write) = (self.queries.len() + 1, BTreeSet::from(["write".to_owned()]));
         let (answers, turtle) = match got {
@@ -1076,15 +1167,27 @@ impl Case {
                 let inferred = i + 1 == write;
                 let (class, mut detail, keys) =
                     Self::judge(a, inferred, &rows, &entailed, reasoner);
-                if let Some(again) = reask.as_deref_mut() {
+                if let Some(reasks) = reask.as_deref_mut() {
                     let batch = asked.len();
-                    match reasked(again, reasoner, turtle, a, &rows, &entailed, batch) {
-                        Some(reasked) => detail += &reasked,
-                        None if fails(&class) => {
+                    let questions = disputed(a, &rows, &entailed);
+                    if questions.is_empty() {
+                        if fails(&class) {
                             detail +=
                                 &format!("; first asked with {batch} questions, none to reask");
                         }
-                        None => {}
+                    } else if fails(&class) {
+                        let again = &mut *reasks.again;
+                        detail += &reasked(again, reasoner, turtle, &questions, batch, 0);
+                    } else {
+                        let (reasoner, query, turtle) = (reasoner.to_owned(), i, turtle.clone());
+                        let later = Later {
+                            reasoner,
+                            query,
+                            turtle,
+                            questions,
+                            batch,
+                        };
+                        reasks.later.push(later);
                     }
                 }
                 (i, class, detail, keys)
@@ -1162,25 +1265,30 @@ impl Case {
 
     /// The case under `skip` as one Turtle file, `fail-<seed>-<i>.ttl`: the query and what the
     /// store and both references gave on it, asked afresh, as comments, then the triples kept;
-    /// its questions asked once more of `again`.
+    /// its questions asked once more of `again`, the passing rows' from the seed's `left`.
     fn report(
         &self,
         out: &Path,
         i: usize,
         skip: &BTreeSet<usize>,
         (reference, again): (&mut Reference, &mut Reference),
+        left: &mut usize,
     ) {
         let picked = self.picked(i);
         let texts: Vec<String> = picked.iter().map(|&k| self.text(k)).collect();
         let got = store(&self.commits(skip), &texts);
-        let mut verdicts = String::new();
-        for reasoner in ["hermit", "openllet"] {
-            let again = Some(&mut *again);
-            for v in self.verdicts(skip, &picked, &got, reference, reasoner, again) {
-                verdicts += &self.line(reasoner, &v);
-            }
-        }
-        self.write(out, i, skip, &verdicts, "");
+        let mut reasks = Reasks::new(again, *left);
+        let mut lists = ["hermit", "openllet"].map(|reasoner| {
+            let reask = Some(&mut reasks);
+            let v = self.verdicts_reasking(skip, &picked, &got, reference, reasoner, reask);
+            (reasoner, v)
+        });
+        reasks.finish(&mut lists);
+        *left = reasks.left;
+        let lines = lists
+            .iter()
+            .flat_map(|(r, vs)| vs.iter().map(|v| self.line(r, v)));
+        self.write(out, i, skip, &lines.collect::<String>(), "");
     }
 
     /// A verdict as a case file's comment line.
@@ -1264,8 +1372,9 @@ fn dl_answers_agree_with_outside_reasoners() {
                     let (none, picked) = (BTreeSet::new(), case.picked(case.queries.len() + 1));
                     let texts: Vec<String> = picked.iter().map(|&k| case.text(k)).collect();
                     let got = store(&case.commits(&none), &texts);
-                    let Judged { hermit, openllet } =
-                        case.seed_verdicts(&picked, &got, &mut reference, &mut again);
+                    let judged = case.seed_verdicts(&picked, &got, &mut reference, &mut again);
+                    let (hermit, openllet, mut reasks_left) =
+                        (judged.hermit, judged.openllet, judged.left);
                     for v in &hermit {
                         let (i, class, detail) = (&v.0, &v.1, &v.2);
                         let openllet = openllet.iter().find(|o| o.0 == *i);
@@ -1280,7 +1389,7 @@ fn dl_answers_agree_with_outside_reasoners() {
                         // Written whole, to be read by hand: it shrinks against HermiT alone.
                         if outcome == "set-aside" || outcome == "control-split" {
                             let both = (&mut reference, &mut again);
-                            case.report(out, *i, &BTreeSet::new(), both);
+                            case.report(out, *i, &BTreeSet::new(), both, &mut reasks_left);
                         }
                         if outcome.starts_with("FAIL") || outcome == "control-split" {
                             failures.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -1310,7 +1419,7 @@ fn dl_answers_agree_with_outside_reasoners() {
                                 let left: Vec<&str> = left.collect();
                                 if count(format!("{class} {name} {}", left.join(","))) <= 3 {
                                     let both = (&mut reference, &mut again);
-                                    case.report(out, *i, &skip, both);
+                                    case.report(out, *i, &skip, both, &mut reasks_left);
                                     continue;
                                 }
                                 why = format!("3 shrunk to {} were written", left.join(","));
