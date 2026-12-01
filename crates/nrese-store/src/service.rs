@@ -2085,16 +2085,15 @@ impl StoreService {
         // call for, whatever came first. A state with violations: whether `owl2-dl` decides
         // them, derived under the mode now set (`ReasoningState::undecided`).
         let treatments = &self.config.dl.treatments;
-        let task = self.dl_stop(None);
-        let stop = || task.reached();
+        let task = active.then(|| self.dl_stop(None));
         self.recertify(
             &tx,
             self.supports.generation(),
             |state| {
                 if state.violations > 0 {
-                    state.undecided = active
-                        .then(|| self.dl.undecided(tx.base(), treatments, &stop))
-                        .flatten();
+                    state.undecided = task.as_ref().and_then(|task| {
+                        self.dl.undecided(tx.base(), treatments, &|| task.reached())
+                    });
                 }
             },
             None,
