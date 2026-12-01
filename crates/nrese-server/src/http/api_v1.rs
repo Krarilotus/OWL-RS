@@ -492,14 +492,14 @@ impl From<nrese_store::dl::explain::DlExplanation> for DlJustified {
 
 #[derive(Serialize, utoipa::ToSchema)]
 struct ExplanationStep {
-    /// The statement's terms; left out for a `hidden` step.
+    /// The statement's terms.
     #[serde(skip_serializing_if = "String::is_empty")]
     subject: String,
     #[serde(skip_serializing_if = "String::is_empty")]
     predicate: String,
     #[serde(skip_serializing_if = "String::is_empty")]
     object: String,
-    /// `asserted`, `inferred`, or `hidden` (asserted in no graph the requester may read).
+    /// `asserted`, `inferred`, or `axiom`.
     origin: &'static str,
     /// The rule that derives it, for an inferred step.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -515,21 +515,19 @@ struct ExplanationStep {
         ("k" = Option<usize>, Query, description = "For `justifications=top-k`: how many (default 3)")),
     responses((status = 200, description = "`{\"steps\": [...]}`: the statement first, each step with its premises; with `justifications`, `{\"mode\", \"justifications\" | \"statements\", \"complete\", \"verified\"}`", body = Explanation),
         (status = 400, description = "An unknown `justifications` mode", body = crate::http::openapi::Problem),
-        (status = 403, description = "The requester doesn't see inferred statements", body = crate::http::openapi::Problem),
+        (status = 403, description = "Statement explanations require a grant to read every graph (problem type `https://nrese.dev/problems/explanation-needs-every-graph`)", body = crate::http::openapi::Problem),
         (status = 404, description = "The statement doesn't hold, or reasoning is off; under `owl2-dl`, a statement the rules don't derive is explained by `owl2_dl` (a minimal set of axioms) if OWL 2 DL entails it", body = crate::http::openapi::Problem)))]
 /// Why the statement `subj pred obj` (N-Triples terms, as RDF4J's parameters) holds: a
 /// derivation from asserted statements, the statement first. 404 if it doesn't hold or
-/// reasoning is off; 403 for users who don't see inferred statements.
+/// reasoning is off; 403 for users whose grant covers only some graphs.
 pub async fn explain(
     authenticated: crate::auth::Authenticated,
     Repository(state): Repository,
     raw: axum::extract::RawQuery,
 ) -> Result<Response, ApiError> {
     let access = guard::query_access(&state, &authenticated).await?;
-    if !access.sees_inferred() {
-        return Err(ApiError::forbidden(
-            "explanations show inferred statements, which the requester doesn't see",
-        ));
+    if !access.reads_everything() {
+        return Err(ApiError::ExplanationNeedsEveryGraph);
     }
     let pairs = super::rdf4j::pairs(&raw)?;
     let get = |name: &str| -> Result<nrese_rdf::Term, ApiError> {
@@ -659,14 +657,14 @@ struct Justified {
 
 #[derive(Serialize, utoipa::ToSchema)]
 struct JustifiedStatement {
-    /// The statement's terms; left out for a `hidden` statement.
+    /// The statement's terms.
     #[serde(skip_serializing_if = "String::is_empty")]
     subject: String,
     #[serde(skip_serializing_if = "String::is_empty")]
     predicate: String,
     #[serde(skip_serializing_if = "String::is_empty")]
     object: String,
-    /// `asserted`, or `hidden` (asserted in no graph the requester may read).
+    /// `asserted` or `axiom`.
     origin: &'static str,
 }
 

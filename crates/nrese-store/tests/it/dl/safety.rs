@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use nrese_sparql::GraphAccess;
 use nrese_store::{
-    DlConfig, MutationCommand, MutationError, MutationTicket, ReadScope, Refusal, Requester,
+    DlConfig, MutationCommand, MutationError, MutationTicket, ReadScope, Requester,
     SparqlUpdateRequest, StoreError, WriteScope,
 };
 
@@ -163,12 +163,12 @@ fn explanations_are_only_for_readers_of_every_graph() {
             missing.as_ref().into(),
         ],
     );
-    let (Err(StoreError::Forbidden(hidden)), Err(StoreError::Forbidden(absent))) = (hidden, absent)
-    else {
-        panic!("refused to the open reader");
-    };
-    assert!(matches!(hidden, Refusal::ReadAll(_)), "{hidden:?}");
-    assert_eq!(hidden, absent);
+    for answer in [hidden, absent] {
+        assert_eq!(
+            answer.unwrap_err().to_string(),
+            crate::explanation_refusal_tests::DETAIL,
+        );
+    }
 }
 
 /// Consistency on commit (and the islands deciding it): a committer who may read and

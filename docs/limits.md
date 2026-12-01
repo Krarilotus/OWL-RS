@@ -467,7 +467,8 @@ leave something out.
         && !STRSTARTS(STR(?property), STR(owl:)))
   }
   ```
-- An explanation of what the rules derived (`/explain`) examines at most 4,096 statements.
+- For a reader of every graph, an explanation of what the rules derived (`/explain`) examines
+  at most 4,096 statements.
   Outside `owl2-dl`, a derivation it doesn't find within them is answered 404, the same as for a
   statement that doesn't hold, so you can't tell the two apart. Justifications
   (`justifications=…`) say `complete: false` when a budget cut them short, and under `owl2-dl`
@@ -684,6 +685,34 @@ leave something out.
 - Endpoints over the whole dataset (classification, SHACL validation, autocomplete) are
   only for readers of every graph
   ([access control](ops/http-api.md#graph-level-access-control)).
+- **Statement explanations.** A user who can read only some graphs gets no statement explanation.
+  - Once the request is admitted to a serving repository, every statement-explanation request by such a user, plain
+    or with any `justifications=` mode, is refused with `403` (problem type `explanation-needs-every-graph`).
+  - The refusal is decided from the user's access alone, before the explanation's parameters are read and before any
+    proof work, so it says nothing about graphs the user can't read.
+  - Query plans and traces (`explain=true`, `explain=plan`) aren't statement explanations, and are unaffected.
+  - Explanations for such users are planned for a later release.
+- **Writes are checked against every graph.** Where a consistency check runs on a write, it reads every graph,
+  including graphs the writing user can't read.
+  - Whether a write is accepted can therefore depend on statements the user can't read: the same write can be
+    accepted or refused depending only on such a statement.
+  - A single refusal doesn't by itself show that: it can come from the user's own graphs too.
+  - A refusal can name a reason found in the graphs the user can read, or a limit on the check.
+  - Stores without reasoning or an enforcing gate don't run this check, and neither does a bulk load.
+- **Readiness.** `/readyz` needs no access grant. It answers `503` with `quarantined` while the default repository
+  is held, for example because the closure's rules found a contradiction, in whichever graph. So anyone who can reach
+  the endpoint can see that the default repository is held, even when the reason lies in graphs they can't read.
+- **Unnamed classes.** With `reasoner.unnamed_classes = "skip"`, an unnamed class expression in a graph a user can't
+  read can change the types the user's own queries find for one of its individuals. Under the default, `derive`, our
+  tests showed no such change.
+- **Annotation properties under `owl2-ql`.** Under `owl2-ql`, an answer that uses inferences can differ for a user
+  who reads only some graphs, depending on whether a graph it can't read declares one of the user's properties an
+  annotation property, when no graph the user can read declares it. Such answers are never labelled `complete`, but
+  the answer itself can differ. A user who can write a suitable witness into its own graph can therefore test, one
+  property at a time, whether some graph it can't read holds such a declaration, though not which graph. A later
+  release computes these users' answers from their own graphs.
+- **Repository availability.** A repository whose startup rebuild stops under its resource limit is unavailable to
+  every user, and the statements that cause it can be in any graph.
 - A reader of some graphs who sees inferred statements by support (`inferred = "supported"`) is
   told `not-certified` for every read at a revision where a statement it can derive is also
   asserted in a graph it can't read. The status tells that reader that such an assertion exists.

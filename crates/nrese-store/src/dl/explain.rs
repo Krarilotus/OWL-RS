@@ -271,9 +271,9 @@ impl crate::StoreService {
         use nrese_rdf::NamedNodeRef;
         // Before any term is looked up: the refusal is the same whatever the statement, so
         // the reader can't tell a term of a hidden graph from one the store doesn't hold.
-        scope.require_all("an explanation under OWL 2 DL")?;
+        scope.require_explanation_access()?;
         let started = Instant::now();
-        let snapshot = self.engine().snapshot();
+        let snapshot = self.explanation_snapshot();
         let undecided = |why: String| {
             let mut status = nrese_sparql::Completeness::under(nrese_sparql::Regime::Owl2Dl);
             status.incomplete("dl", why);
@@ -300,13 +300,15 @@ impl crate::StoreService {
         let task = self.dl_stop(None);
         let deadline = task.deadline;
         let stop = || task.reached();
+        #[cfg(feature = "fault-points")]
+        self.record_explanation_work(crate::service::ExplanationStage::OntologyLookup);
         let base =
             super::query::ontology_at(self, &snapshot, &stop).map_err(|failure| match failure {
                 nrese_exec::Stop::Memory(error) => error.into(),
                 _ => undecided(super::source::stopped("the revision", &task)),
             })?;
         // The request's envelope: its copy of the premise, and the tests' engines.
-        let memory = self.envelope(None);
+        let memory = self.explanation_envelope();
         let mut scratch = nrese_dl::memory::Scratch::new(Some(&memory));
         scratch.charge(|| nrese_dl::memory::ontology_bytes(base.value()))?;
         let mut ontology = (**base.value()).clone();
@@ -336,6 +338,8 @@ impl crate::StoreService {
             })?;
         // An entailment oracle can contain several consistency checks. The shared
         // token also stops those inner tests at this operation's deadline.
+        #[cfg(feature = "fault-points")]
+        self.record_explanation_work(crate::service::ExplanationStage::Proof);
         let justification = super::gate::cancellable(&|| deadline.passed(), |cancel| {
             justify(
                 &ontology,

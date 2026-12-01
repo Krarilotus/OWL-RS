@@ -632,24 +632,6 @@ fn memory_refusals_tell_a_restricted_requester_nothing_of_hidden_sizes() {
             )
             .map(|_| ())
     };
-    // `<urn:visible> <urn:q> <urn:o>`, which the public graph derives alone.
-    let derived: [nrese_rdf::Term; 3] = ["urn:visible", "urn:q", "urn:o"]
-        .map(|iri| nrese_rdf::NamedNode::new_unchecked(iri).into());
-    let explain_statement = |pipeline: &MutationPipeline, scope: &ReadScope| {
-        let [s, p, o] = derived.each_ref().map(nrese_rdf::Term::as_ref);
-        pipeline
-            .store()
-            .explain_statement(Ruleset::Owl2Rl, scope, s, p, o)
-            .map(|_| ())
-    };
-    let justify_statement = |pipeline: &MutationPipeline, scope: &ReadScope| {
-        let statement = derived.each_ref().map(nrese_rdf::Term::as_ref);
-        let mode = nrese_store::reasoning::JustificationMode::One;
-        pipeline
-            .store()
-            .justify_statement(Ruleset::Owl2Rl, scope, statement, mode)
-            .map(|_| ())
-    };
     // Two stores each that differ only in how many statements the secret graph holds, with
     // `memory` bytes of query memory.
     let store_with = |memory: usize, hidden: usize, public: &str| {
@@ -743,8 +725,6 @@ fn memory_refusals_tell_a_restricted_requester_nothing_of_hidden_sizes() {
             EntryPoint::GraphExists => (&[By::View], &graph_exists),
             EntryPoint::Statements => (&[By::View], &statements),
             EntryPoint::Size => (&[By::View], &size),
-            EntryPoint::ExplainStatement => (&[By::View], &explain_statement),
-            EntryPoint::JustifyStatement => (&[By::View], &justify_statement),
         };
         for by in bys {
             let (stores, restricted, told_as) = match by {

@@ -148,7 +148,14 @@ pub struct StoreService {
     /// Where the next bulk load panics ([`Self::panic_next_bulk_load`]).
     #[cfg(feature = "fault-points")]
     load_panic: std::sync::Arc<std::sync::Mutex<Option<LoadPanic>>>,
+    #[cfg(feature = "fault-points")]
+    explanation_work: std::sync::Arc<explanation_work::ExplanationWork>,
 }
+
+#[cfg(feature = "fault-points")]
+mod explanation_work;
+#[cfg(feature = "fault-points")]
+pub(crate) use explanation_work::Stage as ExplanationStage;
 
 /// Where a test makes the next bulk load panic ([`StoreService::panic_next_bulk_load`]).
 #[cfg(feature = "fault-points")]
@@ -755,6 +762,8 @@ impl StoreService {
             shapes_deferred: Default::default(),
             #[cfg(feature = "fault-points")]
             load_panic: std::sync::Arc::default(),
+            #[cfg(feature = "fault-points")]
+            explanation_work: std::sync::Arc::default(),
         };
         // Every store a replica server opens is a replica's from its open on, the default and
         // the catalog's others alike: its `owl2-dl` mode interns no term (the default's
@@ -1919,6 +1928,8 @@ impl StoreService {
         memory: &nrese_exec::Envelope,
         cancellation: Option<&CancellationToken>,
     ) -> StoreResult<nrese_engine::Snapshot> {
+        #[cfg(feature = "fault-points")]
+        self.record_explanation_work(ExplanationStage::ViewAdmission);
         match self.reading(access, memory, cancellation) {
             Some(reading) => Ok(reading.committed(snapshot)?),
             None => Ok(snapshot.clone()),
@@ -3539,10 +3550,7 @@ impl StoreService {
     /// it from asserted statements, the statement first ([`crate::reasoning::explain_fact`]).
     /// `None` if it doesn't hold (or no derivation was found within the budget).
     ///
-    /// Within `scope`: the statement must be one the requester sees (an inferred statement
-    /// where the scope shows inferences, an asserted one in a readable graph), else the
-    /// answer is `None` as for a statement that doesn't hold (no existence oracle for
-    /// hidden statements); asserted premises in no readable graph are `hidden` steps.
+    /// Requires a grant to read every graph.
     pub fn explain_statement(
         &self,
         program: impl Into<nrese_reasoner::RuleProgram>,
@@ -3551,57 +3559,31 @@ impl StoreService {
         predicate: nrese_rdf::TermRef<'_>,
         object: nrese_rdf::TermRef<'_>,
     ) -> StoreResult<Option<Vec<crate::reasoning::InferenceStep>>> {
-        let whole =
-            self.explain_statement_whole(program.into(), scope, [subject, predicate, object]);
-        scope.told(crate::EntryPoint::ExplainStatement, whole)
+        scope.require_explanation_access()?;
+        self.explain_statement_whole(program.into(), [subject, predicate, object])
     }
 
     fn explain_statement_whole(
         &self,
         program: nrese_reasoner::RuleProgram,
-        scope: &crate::ReadScope,
         statement: [nrese_rdf::TermRef<'_>; 3],
     ) -> StoreResult<Option<Vec<crate::reasoning::InferenceStep>>> {
-        let snapshot = self.engine.snapshot();
-        // Admitted as every read is ([`Self::view_of`]) before anything of the snapshot is
-        // read: a proof under rules nothing vouches its stack for would show a reader of
-        // some graphs what a premise it can't read decides.
-        let envelope = self.settings.envelope(None);
-        self.view_of(&snapshot, scope.access(), &envelope, None)?;
+        let snapshot = self.explanation_snapshot();
+        let envelope = self.explanation_envelope();
+        self.view_of(&snapshot, None, &envelope, None)?;
         let program = self.bound_program(&snapshot, program)?;
         let Some(fact) = Self::fact_of(&snapshot, statement) else {
             return Ok(None);
         };
-        let explain = |readable| {
-            self.proof_within(|stop| {
-                nrese_reasoner::engine::explain_fact_until(
-                    &program, &snapshot, fact, readable, stop,
-                )
-            })
-        };
-        let crate::ReadScope::Graphs(access) = scope else {
-            return explain(None);
-        };
-        let readable = |fact: [u64; 3]| {
-            crate::support::asserted(&snapshot, access.as_ref(), fact)
-                == crate::support::Asserted::InReach
-        };
-        let Some(steps) = explain(Some(&readable))? else {
-            return Ok(None);
-        };
-        let visible = match steps.first().map(|step| step.origin) {
-            Some("inferred") => self.inferred_visible(&snapshot, access, fact)?,
-            Some("asserted") => true,
-            _ => false,
-        };
-        Ok(visible.then_some(steps))
+        self.proof_within(|stop| {
+            nrese_reasoner::engine::explain_fact_until(&program, &snapshot, fact, None, stop)
+        })
     }
 
     /// The justifications of the statement `subject predicate object` under `program`:
     /// minimal sets of asserted statements it follows from, as `mode` asks
-    /// ([`crate::reasoning::justify_fact`]). `None` if it doesn't hold. Within `scope` as
-    /// [`Self::explain_statement`]: a statement the requester doesn't see is `None`, and
-    /// asserted statements in no readable graph are `hidden`.
+    /// ([`crate::reasoning::justify_fact`]). `None` if it doesn't hold.
+    /// Requires a grant to read every graph.
     pub fn justify_statement(
         &self,
         program: impl Into<nrese_reasoner::RuleProgram>,
@@ -3609,74 +3591,58 @@ impl StoreService {
         statement: [nrese_rdf::TermRef<'_>; 3],
         mode: crate::reasoning::JustificationMode,
     ) -> StoreResult<Option<StatementJustification>> {
-        let whole = self.justify_statement_whole(program.into(), scope, statement, mode);
-        scope.told(crate::EntryPoint::JustifyStatement, whole)
+        scope.require_explanation_access()?;
+        self.justify_statement_whole(program.into(), statement, mode)
     }
 
     fn justify_statement_whole(
         &self,
         program: nrese_reasoner::RuleProgram,
-        scope: &crate::ReadScope,
         statement: [nrese_rdf::TermRef<'_>; 3],
         mode: crate::reasoning::JustificationMode,
     ) -> StoreResult<Option<StatementJustification>> {
-        let snapshot = self.engine.snapshot();
-        // Admitted before anything of it is read, as [`Self::explain_statement_whole`].
-        let envelope = self.settings.envelope(None);
-        self.view_of(&snapshot, scope.access(), &envelope, None)?;
+        let snapshot = self.explanation_snapshot();
+        let envelope = self.explanation_envelope();
+        self.view_of(&snapshot, None, &envelope, None)?;
         let regime = nrese_sparql::Regime::of_ruleset(&program.name());
         let program = self.bound_program(&snapshot, program)?;
         let Some(fact) = Self::fact_of(&snapshot, statement) else {
             return Ok(None);
         };
-        let justify = |readable| {
-            let found = self.proof_within(|stop| {
-                nrese_reasoner::engine::justify_fact_until(
-                    &program, &snapshot, fact, mode, readable, stop,
-                )
-            })?;
-            Ok(found.map(|answer| {
-                let mut status = nrese_sparql::Completeness::under(regime);
-                if !answer.complete {
-                    status.incomplete(
-                        "rules",
-                        "the search could not finish enumerating justifications".to_owned(),
-                    );
-                }
-                let claim = self.assess(
-                    Revision::Committed(&snapshot),
-                    Evidence::Service {
-                        status,
-                        verdict: None,
-                    },
+        let found = self.proof_within(|stop| {
+            nrese_reasoner::engine::justify_fact_until(&program, &snapshot, fact, mode, None, stop)
+        })?;
+        Ok(found.map(|answer| {
+            let mut status = nrese_sparql::Completeness::under(regime);
+            if !answer.complete {
+                status.incomplete(
+                    "rules",
+                    "the search could not finish enumerating justifications".to_owned(),
                 );
-                StatementJustification {
-                    mode: answer.mode,
-                    sets: answer.sets,
-                    complete: claim.complete,
-                    verified: answer.verified,
-                    claim,
-                }
-            }))
-        };
-        let crate::ReadScope::Graphs(access) = scope else {
-            return justify(None);
-        };
-        let readable = |fact: [u64; 3]| {
-            crate::support::asserted(&snapshot, access.as_ref(), fact)
-                == crate::support::Asserted::InReach
-        };
-        let visible = readable(fact) || self.inferred_visible(&snapshot, access, fact)?;
-        if !visible {
-            return Ok(None);
-        }
-        justify(Some(&readable))
+            }
+            let claim = self.assess(
+                Revision::Committed(&snapshot),
+                Evidence::Service {
+                    status,
+                    verdict: None,
+                },
+            );
+            StatementJustification {
+                mode: answer.mode,
+                sets: answer.sets,
+                complete: claim.complete,
+                verified: answer.verified,
+                claim,
+            }
+        }))
     }
 
     fn proof_within<T>(
         &self,
         read: impl FnOnce(nrese_reasoner::eval::Stop<'_>) -> Option<T>,
     ) -> StoreResult<Option<T>> {
+        #[cfg(feature = "fault-points")]
+        self.record_explanation_work(ExplanationStage::Proof);
         let memory = self.memory_stop();
         let answer = read(&|| memory.exceeded());
         memory.error(Default::default()).map_or(Ok(answer), Err)
@@ -3690,6 +3656,8 @@ impl StoreService {
         snapshot: &nrese_engine::Snapshot,
         program: nrese_reasoner::RuleProgram,
     ) -> StoreResult<crate::reasoning::Program> {
+        #[cfg(feature = "fault-points")]
+        self.record_explanation_work(ExplanationStage::Program);
         let unknown = std::cell::Cell::new(u64::MAX >> 1);
         crate::reasoning::Program::compile(&program, &|term| {
             snapshot.lookup(term).unwrap_or_else(|| {
@@ -3699,6 +3667,30 @@ impl StoreService {
         })
         .hiding_unnamed_classes(self.config.hide_unnamed_classes)
         .map_err(|interrupted| self.interruption_refusal(interrupted))
+    }
+
+    pub(crate) fn explanation_snapshot(&self) -> Snapshot {
+        #[cfg(feature = "fault-points")]
+        self.record_explanation_work(ExplanationStage::Snapshot);
+        self.engine.snapshot()
+    }
+
+    pub(crate) fn explanation_envelope(&self) -> nrese_exec::Envelope {
+        #[cfg(feature = "fault-points")]
+        self.record_explanation_work(ExplanationStage::Envelope);
+        self.envelope(None)
+    }
+
+    /// Counts, in order: explanation snapshots and envelopes, read view admissions,
+    /// program bindings, explanation proof searches and DL explanation ontology lookups.
+    #[cfg(feature = "fault-points")]
+    pub fn explanation_work(&self) -> [usize; 6] {
+        self.explanation_work.counts()
+    }
+
+    #[cfg(feature = "fault-points")]
+    pub(crate) fn record_explanation_work(&self, stage: ExplanationStage) {
+        self.explanation_work.record(stage);
     }
 
     /// A revision no commit here recorded (a reopened store's, a replica's) is scanned. Only
@@ -3766,26 +3758,6 @@ impl StoreService {
             snapshot.lookup(p)?.raw(),
             snapshot.lookup(o)?.raw(),
         ])
-    }
-
-    /// Whether the requester sees `fact` as an inferred statement; `Err` if its view
-    /// couldn't be made.
-    fn inferred_visible(
-        &self,
-        snapshot: &nrese_engine::Snapshot,
-        access: &std::sync::Arc<nrese_sparql::GraphAccess>,
-        fact: [u64; 3],
-    ) -> StoreResult<bool> {
-        match self.reading(Some(access), &self.settings.envelope(None), None) {
-            Some(reading) if access.inferred_by_support => {
-                let [s, p, o] = fact.map(nrese_engine::TermId::from_raw);
-                Ok(reading.committed(snapshot)?.contains_in(
-                    ReadModel::Inferred,
-                    &nrese_engine::EncodedQuad::new(s, p, o, nrese_engine::TermId::DEFAULT_GRAPH),
-                ))
-            }
-            _ => Ok(access.inferred),
-        }
     }
 
     /// An operation's stop under this store's process-memory policy; zero disables it.

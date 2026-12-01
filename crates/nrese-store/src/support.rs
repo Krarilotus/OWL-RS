@@ -58,7 +58,7 @@ use nrese_reasoner::graph_sets::{
     closure_within, rederived, rederived_candidates, support_sets, update_support_sets,
 };
 use nrese_reasoner::ir::Triple;
-use nrese_sparql::{CancellationToken, GraphAccess, PendingRead, ReadView};
+use nrese_sparql::{CancellationToken, GraphAccess, PendingRead};
 
 use crate::reasoning::Program;
 
@@ -1419,7 +1419,7 @@ fn starts_with(
         })
 }
 
-/// Where a statement is asserted, for one reader ([`asserted`]).
+/// Where a statement is asserted, for one reader.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Asserted {
     Nowhere,
@@ -1429,24 +1429,7 @@ pub(crate) enum Asserted {
     OutOfReach,
 }
 
-/// Where `fact` is asserted in `view` (a snapshot, or a transaction with its pending
-/// changes), for a reader with `access`: the one test of whether a reader may know a
-/// statement is asserted, for its views, its pending reads and what it is told.
-///
-/// One fact's answer, run to its end (an explanation's reader, a commit's report); loops
-/// over many facts use [`asserted_counted`].
-pub(crate) fn asserted(view: &impl ReadView, access: &GraphAccess, fact: Triple) -> Asserted {
-    let mut found = Asserted::Nowhere;
-    for quad in view.quads_for_pattern_in(ReadModel::Asserted, &pattern(fact, GraphSelector::Any)) {
-        if access.allows_id(view, quad.graph) {
-            return Asserted::InReach;
-        }
-        found = Asserted::OutOfReach;
-    }
-    found
-}
-
-/// [`asserted`] over `view` read through `counted` (the same snapshot, read counted),
+/// Where `fact` is asserted for a reader with `access`, over `view` read through `counted`,
 /// counting the call and each asserting quad it reads on `poll`, and the engine's work below
 /// them (REAS-3, sweep SW024); `None` once that has stopped (REAS-2, sweep M15: a loop over
 /// facts, each read scanning its copies).

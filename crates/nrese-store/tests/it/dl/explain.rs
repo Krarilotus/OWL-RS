@@ -7,7 +7,7 @@ use std::sync::Arc;
 use nrese_rdf::{NamedNode, TermRef};
 use nrese_rdf_io::{RdfFormat, RdfParser};
 use nrese_sparql::GraphAccess;
-use nrese_store::{DatasetBackupFormat, DlConfig, MutationError, ReadScope, Refusal, StoreError};
+use nrese_store::{DatasetBackupFormat, DlConfig, MutationError, ReadScope, StoreError};
 
 use super::{insert, pipeline, pipeline_with};
 
@@ -99,9 +99,9 @@ fn a_dl_answer_is_explained_by_a_minimal_set_of_axioms() {
         d.as_ref().into(),
     ];
     let answer = dl.store().explain_dl(&restricted, statement);
-    assert!(
-        matches!(answer, Err(StoreError::Forbidden(Refusal::ReadAll(_)))),
-        "{answer:?}"
+    assert_eq!(
+        answer.unwrap_err().to_string(),
+        crate::explanation_refusal_tests::DETAIL,
     );
 }
 
@@ -160,9 +160,9 @@ fn graphs_explained(data: &str) -> Vec<Vec<(Option<String>, Vec<String>)>> {
         ..GraphAccess::default()
     }));
     let answer = dl.store().explain_dl(&some, statement);
-    assert!(
-        matches!(answer, Err(StoreError::Forbidden(Refusal::ReadAll(_)))),
-        "{answer:?}"
+    assert_eq!(
+        answer.unwrap_err().to_string(),
+        crate::explanation_refusal_tests::DETAIL,
     );
     let local = |t: &str| {
         let iri = t.trim_end_matches('>');

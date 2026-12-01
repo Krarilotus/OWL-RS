@@ -1,6 +1,8 @@
 //! The support graph sets and the closure that decides what their cap left open, when the
 //! rules change (`Supports::use_rules`) between a read's steps.
 
+use nrese_sparql::ReadView;
+
 use super::*;
 
 const EX: &str = "http://example.com/";
@@ -154,6 +156,22 @@ impl Seeded {
         z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
         (z ^ (z >> 31)) % n
     }
+}
+
+/// Where `fact` is asserted in `view` (a snapshot, or a transaction with its pending
+/// changes), for a reader with `access`.
+///
+/// The test oracle reads one fact's assertions to completion. The store uses
+/// [`asserted_counted`] to account for the work and stop when needed.
+fn asserted(view: &impl ReadView, access: &GraphAccess, fact: Triple) -> Asserted {
+    let mut found = Asserted::Nowhere;
+    for quad in view.quads_for_pattern_in(ReadModel::Asserted, &pattern(fact, GraphSelector::Any)) {
+        if access.allows_id(view, quad.graph) {
+            return Asserted::InReach;
+        }
+        found = Asserted::OutOfReach;
+    }
+    found
 }
 
 /// The spec of a pending read (D5; what `Reading::pending` gathered before it was delta-sized):

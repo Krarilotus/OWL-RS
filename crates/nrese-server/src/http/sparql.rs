@@ -314,6 +314,7 @@ pub(crate) fn map_query_error(policy: &PolicyConfig, error: StoreError) -> ApiEr
         )),
         // Graph access refused it: a read of every graph by a reader of some.
         error @ StoreError::Forbidden(_) => ApiError::forbidden(error.to_string()),
+        StoreError::ExplanationNeedsEveryGraph => ApiError::ExplanationNeedsEveryGraph,
         error if error.is_request_error() => {
             policy.bad_request_for_sparql_parse_error(error.to_string())
         }

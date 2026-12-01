@@ -66,6 +66,14 @@ impl ReadScope {
         }
     }
 
+    pub(crate) fn require_explanation_access(&self) -> StoreResult<()> {
+        if self.reads_everything() {
+            Ok(())
+        } else {
+            Err(crate::StoreError::ExplanationNeedsEveryGraph)
+        }
+    }
+
     /// `result` as this read's requester may be told it, the one boundary every read and
     /// update entry point returns through, naming itself (`_entry`: each has a row in the
     /// table that checks this boundary, [`EntryPoint`]). A reader of every graph is told
@@ -123,10 +131,6 @@ entry_points! {
     Statements,
     /// RDF4J's `/size` ([`crate::StoreService::count`]).
     Size,
-    /// Why the rules derive a statement ([`crate::StoreService::explain_statement`]).
-    ExplainStatement,
-    /// A statement's justifications ([`crate::StoreService::justify_statement`]).
-    JustifyStatement,
 }
 
 /// The graphs a write may change.
