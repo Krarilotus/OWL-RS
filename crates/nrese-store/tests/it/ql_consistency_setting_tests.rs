@@ -303,13 +303,20 @@ fn ql_assessment_open_restores_or_settles_repair_holds() {
     for setting in [Off, On] {
         let dir = tempfile::tempdir().unwrap();
         let config = || StoreConfig::on_disk(dir.path()).with_ql_consistency(setting);
+        let clash = match setting {
+            Off => ":A owl:disjointWith :B . :x a :A, :B .",
+            On => "[] a owl:AllDisjointClasses ; owl:members ( :A :B :C ) . :x a :A, :B .",
+        };
         {
             let pipe = pipeline(config());
-            crate::support::load_past_the_pipeline(
-                pipe.store(),
-                &format!("{PREFIXES}:A owl:disjointWith :B . :x a :A, :B ."),
-            );
-            pipe.store().rematerialise(Ruleset::Owl2Ql).unwrap();
+            crate::support::load_past_the_pipeline(pipe.store(), &format!("{PREFIXES}{clash}"));
+            let report = pipe.store().rematerialise(Ruleset::Owl2Ql).unwrap();
+            if setting == On {
+                assert_eq!(
+                    report.violations, 0,
+                    "the assessment alone found this clash"
+                );
+            }
             assert!(pipe.store().is_quarantined());
         }
         let reopened = StoreService::new(config()).unwrap();
@@ -319,6 +326,16 @@ fn ql_assessment_open_restores_or_settles_repair_holds() {
             "inconsistent",
             "{setting:?}"
         );
+        drop(reopened);
+        if setting == On {
+            let off = StoreService::new(StoreConfig::on_disk(dir.path())).unwrap();
+            let result = off
+                .execute_query(&SparqlQueryRequest::all(format!(
+                    "{PREFIXES}ASK {{ :x a :A }}"
+                )))
+                .unwrap();
+            assert_ne!(result.completeness.unwrap().as_str(), "complete");
+        }
     }
 
     let dir = tempfile::tempdir().unwrap();
