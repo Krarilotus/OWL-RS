@@ -62,7 +62,7 @@ use super::geo::{
     RELATIONS, Shape, Size, holds_apart, parse_literal, relate_bound, relation, sized_bound,
 };
 use super::{
-    CancellationToken, Context, GraphScope, NativeResult, PARALLEL_EXPRESSION_ROWS,
+    CancellationToken, Context, GraphScope, NativeResult, PARALLEL_EXPRESSION_ROWS, Passed,
     QueryEvaluationError, Solutions, unsupported,
 };
 
@@ -416,6 +416,14 @@ impl Scope {
 
 type Cached = (SnapshotIdentity, ReadModel, Arc<SpatialIndex>);
 static CACHE: Mutex<Option<Cached>> = Mutex::new(None);
+
+/// `entry` put into the held `cache`, the index's only way in: by a request whose stop
+/// check passed after it built the index. Its index, for that request to read.
+fn publish(cache: &mut Option<Cached>, entry: Cached, _passed: Passed) -> Arc<SpatialIndex> {
+    let index = Arc::clone(&entry.2);
+    *cache = Some(entry);
+    index
+}
 
 /// The relation a triple pattern's predicate names, if it is one.
 fn relation_of(triple: &TriplePattern) -> Option<&str> {
@@ -1605,8 +1613,10 @@ impl Context<'_> {
 
     /// The index of this snapshot in this read model: the cached one, or one built and
     /// charged to a part of this request's envelope, which the index keeps while it lives
-    /// (in the cache, and in queries still reading it after it is replaced).
-    fn spatial_index(&self) -> Result<Arc<SpatialIndex>, BudgetExceeded> {
+    /// (in the cache, and in queries still reading it after it is replaced). A built index
+    /// is published, and used, only once this request's stop check has passed: a request
+    /// whose read was refused may have read only part of the snapshot.
+    fn spatial_index(&self) -> Result<Arc<SpatialIndex>, QueryEvaluationError> {
         let (identity, model) = (self.snapshot.identity(), self.model);
         let lock = || {
             CACHE
@@ -1627,21 +1637,28 @@ impl Context<'_> {
         // index's are charged to the part before they are made (the first through the
         // request, until the part exists to hold it).
         let shared = |size: usize| 2 * size_of::<usize>() + size;
+        let memory = QueryEvaluationError::MemoryLimit;
         let part = shared(size_of::<Budget>());
-        self.memory.charge(part)?;
+        self.memory.charge(part).map_err(memory)?;
         let budget = Arc::new(self.memory.part());
         let charged = budget.charge(part);
         self.memory.release(part);
-        charged?;
-        let mut index = SpatialIndex::build(&self.snapshot, model, &budget)?;
-        index._held.charge(shared(size_of::<SpatialIndex>()))?;
-        let index = Arc::new(index);
+        charged.map_err(memory)?;
+        let mut index = SpatialIndex::build(&self.snapshot, model, &budget).map_err(memory)?;
+        index
+            ._held
+            .charge(shared(size_of::<SpatialIndex>()))
+            .map_err(memory)?;
+        let passed = self.passed().map_err(QueryEvaluationError::from)?;
         let mut cache = lock();
         if let Some(built) = cached(&cache) {
             return Ok(built);
         }
-        *cache = Some((identity, model, Arc::clone(&index)));
-        Ok(index)
+        Ok(publish(
+            &mut cache,
+            (identity, model, Arc::new(index)),
+            passed,
+        ))
     }
 
     fn side(
@@ -1682,9 +1699,7 @@ impl Context<'_> {
         let Some(scope) = self.spatial_scope()? else {
             return unsupported("a spatial relation read in all graphs at once");
         };
-        let index = self
-            .spatial_index()
-            .map_err(QueryEvaluationError::MemoryLimit)?;
+        let index = self.spatial_index()?;
         let index = index.scoped(&scope);
         let budget: &Budget = &self.budget;
         let memory = QueryEvaluationError::MemoryLimit;

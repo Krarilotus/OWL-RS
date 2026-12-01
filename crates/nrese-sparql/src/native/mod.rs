@@ -215,6 +215,21 @@ fn exact_count(count: nrese_engine::Count) -> NativeResult<u64> {
 
 type NativeResult<T> = Result<T, NativeError>;
 
+mod passed {
+    /// Proof that a request's stop check passed: only [`Context::passed`] makes one, so a
+    /// shared cache that takes one is filled only by a request that was not stopped.
+    pub(super) struct Passed(());
+
+    impl super::Context<'_> {
+        /// This request's stop check ([`Self::check`]), its pass as a [`Passed`].
+        pub(super) fn passed(&self) -> super::NativeResult<Passed> {
+            self.check()?;
+            Ok(Passed(()))
+        }
+    }
+}
+use passed::Passed;
+
 /// Runs `query` on `snapshot` (borrowed from the view, or owned: a transaction's pending
 /// state). The solutions are computed here and decoded as they are read.
 pub(crate) fn evaluate<'a>(
