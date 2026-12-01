@@ -1780,6 +1780,10 @@ fn plan_status_built(
         status.path("closed-predicates");
         return status;
     }
+    if let Some(why) = &view.unavailable {
+        status.add(why.clone());
+        return status;
+    }
     status.add(
         "the upper bound has candidates for what the query reads: decided when it runs".to_owned(),
     );

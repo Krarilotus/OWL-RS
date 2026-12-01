@@ -188,6 +188,14 @@ impl<A> Compiler<'_, A> {
                     }
                     let s = self.bind(*var, &mut body, &mut b);
                     let (values, skolem) = self.data_values((index, k), *range);
+                    if skolem {
+                        // U1 drops the heads over values, so it can't tell which one is meant.
+                        let why = "a data value the upper bound invents may be fixed by a data \
+                            range, an equality or exclusion of data values, a cardinality or a key";
+                        for &axiom in sources.iter().flatten() {
+                            self.program.incomplete.push((axiom, why));
+                        }
+                    }
                     approx.skolem |= skolem;
                     approx.split |= values.len() > 1;
                     for value in values {
