@@ -942,6 +942,8 @@ impl StoreService {
             return Ok(Some(std::sync::Arc::clone(assessment)));
         }
         let started = std::time::Instant::now();
+        #[cfg(feature = "fault-points")]
+        crate::ql_consistency::witness_skipped("asserted identity reservation", false);
         let publication = tx.asserted_identity_after();
         let local = stop.run(|stop| {
             Ok(match previous {
@@ -976,6 +978,8 @@ impl StoreService {
             let Ok(invalid) = invalid else {
                 return Ok(memory_answer());
             };
+            #[cfg(feature = "fault-points")]
+            crate::ql_consistency::witness_skipped("assessment pending snapshot", false);
             let snapshot = tx.pending_snapshot_within(budget)?;
             self.ql_assessment(
                 &snapshot,
@@ -1142,6 +1146,11 @@ impl StoreService {
         previous: Option<&PublicationBasis>,
         receipt: Receipt,
     ) -> std::sync::Arc<PublicationBasis> {
+        #[cfg(feature = "fault-points")]
+        crate::ql_consistency::witness_skipped(
+            "retained assessment",
+            ql.is_none() && self.ql_kept.used() == 0,
+        );
         static BASIS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let (ql, ql_identity) = ql.map_or((None, None), |(ql, identity)| {
             debug_assert!(ql.is_for(identity));
@@ -1185,6 +1194,8 @@ impl StoreService {
         let Some(custom_rules) = crate::ql_consistency::QlAssessment::ruleset(ruleset) else {
             return Ok(None);
         };
+        #[cfg(feature = "fault-points")]
+        crate::ql_consistency::witness_skipped("fresh assessment", false);
         let started = std::time::Instant::now();
         let assessment = stop
             .run(|stop| {
@@ -3716,14 +3727,17 @@ impl StoreService {
         #[cfg(feature = "fault-points")]
         self.record_explanation_work(ExplanationStage::Program);
         let unknown = std::cell::Cell::new(u64::MAX >> 1);
-        crate::reasoning::Program::compile(&program, &|term| {
+        let compiled = crate::reasoning::Program::compile(&program, &|term| {
             snapshot.lookup(term).unwrap_or_else(|| {
                 unknown.set(unknown.get() - 1);
                 nrese_engine::TermId::from_raw(unknown.get())
             })
-        })
-        .hiding_unnamed_classes(self.config.hide_unnamed_classes)
-        .map_err(|interrupted| self.interruption_refusal(interrupted))
+        });
+        #[cfg(test)]
+        hooks::PROGRAM_COMPILED.set(Some(compiled.program.fingerprint()));
+        compiled
+            .hiding_unnamed_classes(self.config.hide_unnamed_classes)
+            .map_err(|interrupted| self.interruption_refusal(interrupted))
     }
 
     pub(crate) fn explanation_snapshot(&self) -> Snapshot {
@@ -3869,6 +3883,8 @@ impl StoreService {
         let program = crate::reasoning::Program::compile(&self.program(program.into()), &|term| {
             tx.intern(term)
         });
+        #[cfg(test)]
+        hooks::PROGRAM_COMPILED.set(Some(program.program.fingerprint()));
         nrese_reasoner::engine::equality_report_with(&program, tx.base(), &operation)
             .unwrap_or_else(|interrupted| match memory.error(interrupted) {
                 Some(unread @ crate::StoreError::MemoryUnreadable { .. }) => {
@@ -4300,6 +4316,10 @@ fn for_its_reader<T>(
 #[path = "ql_consistency/process_memory_tests.rs"]
 pub(crate) mod ql_process_memory_tests;
 
+#[cfg(test)]
+#[path = "service/ql_setting_tests.rs"]
+mod ql_setting_tests;
+
 /// Test seams in the reasoning certificate's lifecycle: each runs a test's closure once, on the
 /// thread that reaches it.
 #[cfg(test)]
@@ -4311,6 +4331,7 @@ pub(crate) mod hooks {
     type QueryView = Box<dyn FnOnce(&nrese_engine::Snapshot) -> nrese_engine::Snapshot>;
 
     thread_local! {
+        pub(crate) static PROGRAM_COMPILED: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
         /// Supply a withheld view for a test after the committed base has been pinned.
         pub(crate) static QUERY_VIEW: RefCell<Option<QueryView>> = const { RefCell::new(None) };
         /// A bulk load holds the writer slot and is about to read its files.

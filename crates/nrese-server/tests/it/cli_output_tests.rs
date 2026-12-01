@@ -132,6 +132,7 @@ fn ql_assessment_setting_controls_load_exit() -> Result<(), Box<dyn std::error::
     let default = run(nrese(dir.path(), &dir.path().join("off"))
         .env("NRESE_REASONING_MODE", "owl2-ql")
         .env_remove("NRESE_QL_CONSISTENCY")
+        .env("NRESE_TEST_REQUIRE_SKIPPED_QL", "1")
         .arg("load")
         .arg(&source))?;
     assert!(default.status.success(), "{}", default.stderr);
@@ -151,6 +152,62 @@ fn ql_assessment_setting_controls_load_exit() -> Result<(), Box<dyn std::error::
         "{}",
         enabled.stderr
     );
+    Ok(())
+}
+
+/// Spec: a replica's one-shot query can read either OWL 2 QL marker produced
+/// by its primary. A different ruleset or changed user rules cannot use that marker.
+#[test]
+fn ql_replica_query_checks_the_retained_primary_marker() -> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    let source = dir.path().join("facts.nt");
+    let rules = dir.path().join("rules.n3");
+    std::fs::write(&source, "<urn:x> <urn:p> <urn:y> .\n")?;
+    let p_to_q = "{ ?x <urn:p> ?y } => { ?x <urn:q> ?y } .\n";
+    for (primary, replica) in [("off", "on"), ("on", "off")] {
+        let data = dir.path().join(primary);
+        std::fs::write(&rules, p_to_q)?;
+        let loaded = run(nrese(dir.path(), &data)
+            .env("NRESE_REASONING_MODE", "owl2-ql")
+            .env("NRESE_REASONING_RULES", &rules)
+            .env("NRESE_QL_CONSISTENCY", primary)
+            .arg("load")
+            .arg(&source))?;
+        assert!(loaded.status.success(), "{}", loaded.stderr);
+        let query = |mode: &str| {
+            run(nrese(dir.path(), &data)
+                .env("NRESE_REASONING_MODE", mode)
+                .env("NRESE_REASONING_RULES", &rules)
+                .env("NRESE_QL_CONSISTENCY", replica)
+                .env("NRESE_REPLICATION_MODE", "replica")
+                .env("NRESE_REPLICATION_PRIMARY", "http://127.0.0.1:1")
+                .args([
+                    "query",
+                    "--format",
+                    "json",
+                    "ASK { <urn:x> <urn:q> <urn:y> }",
+                ]))
+        };
+        let accepted = query("owl2-ql")?;
+        assert!(accepted.status.success(), "{}", accepted.stderr);
+        let result: serde_json::Value = serde_json::from_str(&accepted.stdout)?;
+        assert_eq!(result["boolean"], true);
+        let other_ruleset = query("owl2-rl")?;
+        assert!(!other_ruleset.status.success());
+        assert!(
+            other_ruleset.stderr.contains("other rules or semantics"),
+            "{}",
+            other_ruleset.stderr
+        );
+        std::fs::write(&rules, "{ ?x <urn:p> ?y } => { ?x <urn:r> ?y } .\n")?;
+        let changed_rules = query("owl2-ql")?;
+        assert!(!changed_rules.status.success());
+        assert!(
+            changed_rules.stderr.contains("other rules or semantics"),
+            "{}",
+            changed_rules.stderr
+        );
+    }
     Ok(())
 }
 

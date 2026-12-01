@@ -38,6 +38,110 @@ pub(crate) async fn send(
 
 const COUNT: &str = "SELECT (COUNT(*) AS ?n) WHERE { ?s ?p ?o }";
 
+/// Spec: versioned mutation, rebuild and import routes under the default QL
+/// policy publish without assessment work, even when imports use a worker.
+#[cfg(feature = "fault-points")]
+#[tokio::test]
+async fn ql_assessment_off_versioned_routes_skip_work() {
+    if std::env::var_os("NRESE_TEST_REQUIRE_SKIPPED_QL").is_none() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "engine_api_tests::ql_assessment_off_versioned_routes_skip_work",
+            ])
+            .env("NRESE_TEST_REQUIRE_SKIPPED_QL", "1")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+        return;
+    }
+
+    let files = tempfile::tempdir().unwrap();
+    std::fs::write(files.path().join("input.nt"), "<urn:a> <urn:p> <urn:b> .\n").unwrap();
+    let app = test_app_with_store_config(
+        StoreConfig::in_memory(),
+        PolicyConfig {
+            import_directory: Some(files.path().to_owned()),
+            ..PolicyConfig::default()
+        },
+        ReasonerConfig::for_mode(nrese_reasoner::ReasoningMode::Owl2Ql),
+    )
+    .unwrap();
+    let base = "/api/v1/repositories/nrese";
+    let json = Some("application/json");
+    for (suffix, body, expected) in [
+        (
+            "/data?default",
+            "<urn:x> a <urn:C> .",
+            StatusCode::NO_CONTENT,
+        ),
+        (
+            "/data?default",
+            "<urn:y> a <urn:C> .",
+            StatusCode::NO_CONTENT,
+        ),
+        ("/import", "<urn:s> a <urn:C> .", StatusCode::OK),
+        ("/reasoning/rematerialise", "", StatusCode::OK),
+    ] {
+        let (status, result) = send(
+            &app,
+            Method::POST,
+            &format!("{base}{suffix}"),
+            Some("text/turtle"),
+            body,
+        )
+        .await;
+        assert_eq!(status, expected, "{suffix}: {result}");
+        if status == StatusCode::OK {
+            let report: serde_json::Value = serde_json::from_str(&result).unwrap();
+            let reasoning = report.get("reasoning").unwrap_or(&report);
+            assert_eq!(
+                reasoning["consistency"]["verdict"], "not-assessed",
+                "{report}"
+            );
+        }
+    }
+    let (status, body) = send(
+        &app,
+        Method::POST,
+        &format!("{base}/import/files"),
+        json,
+        r#"{"files":["input.nt"]}"#,
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    let job: serde_json::Value = serde_json::from_str(&body).unwrap();
+    let report = finished(&app, job["path"].as_str().unwrap()).await;
+    assert_eq!(report["state"], "done", "{report}");
+    assert_eq!(
+        report["report"]["reasoning"]["consistency"]["verdict"], "not-assessed",
+        "{report}"
+    );
+    for patch in [
+        r#"{"ql_rewriting":"off"}"#,
+        r#"{"reasoning":"rdfs"}"#,
+        r#"{"reasoning":"owl2-ql"}"#,
+    ] {
+        let (status, body) = send(&app, Method::PATCH, base, json, patch).await;
+        assert_eq!(status, StatusCode::OK, "{patch}: {body}");
+    }
+    let (status, body) = send(
+        &app,
+        Method::PATCH,
+        base,
+        json,
+        r#"{"ql_consistency":"on"}"#,
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    let (status, _) = send(&app, Method::GET, "/readyz", None, "").await;
+    assert_eq!(status, StatusCode::OK);
+}
+
 fn count_of(json: &str) -> u64 {
     let value: serde_json::Value = serde_json::from_str(json).unwrap();
     value["results"]["bindings"][0]["n"]["value"]

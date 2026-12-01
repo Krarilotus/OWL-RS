@@ -353,6 +353,8 @@ impl MutationPipeline {
                 return Err(known_error(MutationError::Cancelled));
             }
             let memory_exceeded = || memory.exceeded();
+            #[cfg(feature = "fault-points")]
+            let before_ql = report_memory.peak();
             let ql_assessment = self
                 .store
                 .ql_candidate(rules.base(), &tx, &report_memory, || {
@@ -365,6 +367,11 @@ impl MutationPipeline {
                     StoreError::MaterialisationCancelled => known_error(MutationError::Cancelled),
                     error => store_error(error),
                 })?;
+            #[cfg(feature = "fault-points")]
+            crate::ql_consistency::witness_skipped(
+                "write budget peak",
+                before_ql == report_memory.peak(),
+            );
             let ql = ql_assessment.as_deref();
             if ql.is_some_and(|ql| ql.stopped_for_memory()) {
                 nrese_engine::memory::release_between_rounds();
