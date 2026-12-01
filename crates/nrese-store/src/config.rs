@@ -1,6 +1,7 @@
 use std::path::PathBuf;
 
 use crate::error::{StoreError, StoreResult};
+use nrese_reasoner::{ReasonerConfig, RuleProgram};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum StoreMode {
@@ -90,6 +91,8 @@ pub struct StoreConfig {
     /// (`reasoner.ql_rewriting`, docs/design/ql-rewriting.md §4); a repository's settings
     /// may choose another.
     pub ql_rewriting: QlRewritingMode,
+    /// Full OWL 2 QL consistency assessment, selected when the store opens.
+    pub ql_consistency: QlConsistency,
     /// Retain an OWL 2 QL source record above this incident-statement count.
     pub ql_hub_degree: usize,
     /// Full materialisations with equality rules compute the closure over representatives
@@ -165,6 +168,16 @@ pub struct StoreConfig {
     /// reasoned reads carry no certificate, from the open on, whatever marker the data
     /// directory holds; its primary's records carry no certificate either (until v1.6).
     pub replica: bool,
+}
+
+/// Whether an OWL 2 QL primary runs the consistency assessment.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum QlConsistency {
+    /// Keep the closure's consistency rules and skip the full assessment.
+    #[default]
+    Off,
+    /// Run the OWL 2 QL consistency assessment.
+    On,
 }
 
 /// When queries get the OWL 2 QL answers through existentials (`reasoner.ql_rewriting`).
@@ -413,6 +426,7 @@ impl StoreConfig {
             federation: FederationConfig::default(),
             hide_unnamed_classes: false,
             ql_rewriting: QlRewritingMode::Auto,
+            ql_consistency: QlConsistency::Off,
             ql_hub_degree: DEFAULT_QL_HUB_DEGREE,
             equality_by_representatives: true,
             equality_compact: false,
@@ -456,6 +470,7 @@ impl StoreConfig {
             federation: FederationConfig::default(),
             hide_unnamed_classes: false,
             ql_rewriting: QlRewritingMode::Auto,
+            ql_consistency: QlConsistency::Off,
             ql_hub_degree: DEFAULT_QL_HUB_DEGREE,
             equality_by_representatives: true,
             equality_compact: false,
@@ -483,6 +498,27 @@ impl StoreConfig {
     pub fn with_ontology(mut self, path: impl Into<PathBuf>) -> Self {
         self.ontology_path = Some(path.into());
         self
+    }
+
+    /// Selects the OWL 2 QL consistency setting before the store opens.
+    pub fn with_ql_consistency(mut self, setting: QlConsistency) -> Self {
+        self.ql_consistency = setting;
+        self
+    }
+
+    pub(crate) fn program(&self, program: RuleProgram) -> RuleProgram {
+        program.with_closure_denials(self.replica || self.ql_consistency == QlConsistency::Off)
+    }
+
+    /// The reasoning identity a primary writes to its marker with this configuration.
+    pub fn reasoning_semantics(&self, reasoner: &ReasonerConfig) -> Option<String> {
+        let program = self.program(reasoner.materialised_program()?);
+        let fingerprint = crate::reasoning_state::fingerprint(
+            &program,
+            self.hide_unnamed_classes,
+            self.equality_compact,
+        );
+        Some(program.describe_semantics(fingerprint))
     }
 
     pub fn validate(&self) -> StoreResult<()> {

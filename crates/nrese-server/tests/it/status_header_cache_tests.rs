@@ -75,7 +75,7 @@ fn server(cache_bytes: usize) -> Result<(axum::Router, AppState), Box<dyn std::e
     let state = test_state_with_store_config(
         StoreConfig {
             query_cache_bytes: cache_bytes,
-            ..StoreConfig::default()
+            ..StoreConfig::default().with_ql_consistency(nrese_store::QlConsistency::On)
         },
         policy,
         ReasonerConfig::for_mode(ReasoningMode::Owl2Ql),

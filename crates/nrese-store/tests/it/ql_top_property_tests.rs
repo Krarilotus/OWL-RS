@@ -35,7 +35,7 @@ fn check_ql_reads(premises: &[(&str, Option<&str>)], query: &str, expected: Valu
             let store = Arc::new(
                 StoreService::new(StoreConfig {
                     ql_rewriting: QlRewritingMode::Auto,
-                    ..in_memory_store_config()
+                    ..in_memory_store_config().with_ql_consistency(nrese_store::QlConsistency::On)
                 })
                 .unwrap(),
             );

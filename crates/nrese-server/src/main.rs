@@ -226,7 +226,7 @@ async fn run() -> Result<()> {
             },
             &LoadProgress::default(),
         )?;
-        return print_query(&store, print.clone());
+        return print_query(&store, print.clone(), false);
     }
     let config = ServerConfig::load_with(cli.config_path.as_deref(), &cli.overrides)?;
     if matches!(&cli.command, CliCommand::Load(_)) {
@@ -290,7 +290,7 @@ async fn run() -> Result<()> {
         );
         return Ok(());
     }
-    let replica = config.replication.mode == nrese_server::replication::ReplicationMode::Replica;
+    let replica = config.store.replica;
     if replica && cli.command == CliCommand::Serve {
         // A replica's start: the primary's image, if the data directory holds no store.
         if let Some(revision) =
@@ -302,10 +302,7 @@ async fn run() -> Result<()> {
         }
     }
     // The role is the store's before it opens: a replica takes no certificate at its open.
-    let store = StoreService::new(nrese_store::StoreConfig {
-        replica,
-        ..config.store.clone()
-    })?;
+    let store = StoreService::new(config.store.clone())?;
     default.apply(&store);
     if let CliCommand::Backup(dir) = &cli.command {
         let manifest = store
@@ -341,7 +338,10 @@ async fn run() -> Result<()> {
     if let CliCommand::PrintQuery(print) = cli.command {
         // Its schema and its equality check read the asserted statements alone: no
         // inference to bring up to date.
-        return print_query(&store, print);
+        let ql_without_basis = program.as_ref().and_then(|program| program.base())
+            == Some(nrese_reasoner::rulesets::Ruleset::Owl2Ql)
+            && store.reasoning_state().is_none();
+        return print_query(&store, print, ql_without_basis);
     }
     if let CliCommand::Load(load) = cli.command {
         load_and_settle(&store, load, &default_reasoner, program.as_ref())?;
@@ -567,7 +567,11 @@ fn query_once(store: &StoreService, command: QueryCommand) -> Result<()> {
 /// `nrese-server print-query`: the query as standard SPARQL 1.1 for a store without
 /// reasoning on standard output, after a comment with the completeness of its answers; what
 /// keeps it from being written exactly on standard error, with exit status 2.
-fn print_query(store: &StoreService, command: PrintQueryCommand) -> Result<()> {
+fn print_query(
+    store: &StoreService,
+    command: PrintQueryCommand,
+    ql_without_basis: bool,
+) -> Result<()> {
     use nrese_sparql::ql::{PrintForm, Printed};
     let text = match (command.query, command.file) {
         (Some(text), _) => text,
@@ -586,7 +590,12 @@ fn print_query(store: &StoreService, command: PrintQueryCommand) -> Result<()> {
         .context("printing the query failed")?
     {
         Printed::Query { text, completeness } => {
-            println!("# NRESE completeness: {}", completeness.header());
+            let header = if ql_without_basis {
+                nrese_sparql::Completeness::not_certified().header()
+            } else {
+                completeness.header()
+            };
+            println!("# NRESE completeness: {header}");
             println!("{text}");
             Ok(())
         }
@@ -627,7 +636,7 @@ fn load_and_settle(
         let report =
             rematerialise(store, program).context("reasoning after the bulk load failed")?;
         let publication = store.publication_report();
-        use nrese_store::ConsistencyStatus::{Inconsistent, Undecided};
+        use nrese_store::ConsistencyStatus::{Inconsistent, NotAssessed, Undecided};
         if let Inconsistent { violations } = publication.claim.consistency() {
             anyhow::bail!(
                 "the loaded data is inconsistent under {}: {}{} violation(s)",
@@ -650,6 +659,9 @@ fn load_and_settle(
                 format!(" ({})", report.reason.causes.join(", "))
             });
             anyhow::bail!("the loaded data: {}{causes}", why.text(violations));
+        }
+        if publication.claim.consistency() == NotAssessed {
+            println!("consistency: not-assessed");
         }
         Ok(())
     })

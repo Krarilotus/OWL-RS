@@ -91,6 +91,34 @@ async fn version_endpoint_names_the_reasoning_semantics() -> Result<(), Box<dyn 
     Ok(())
 }
 
+/// Spec: the OWL 2 QL program that /version identifies also makes the store's
+/// reasoning marker when the default consistency setting is off.
+#[tokio::test]
+async fn ql_version_endpoint_matches_the_reasoning_marker() -> Result<(), Box<dyn std::error::Error>>
+{
+    let dir = tempfile::tempdir()?;
+    let state = crate::support::test_state_with_store_config(
+        nrese_store::StoreConfig::on_disk(dir.path()),
+        PolicyConfig::default(),
+        ReasonerConfig::for_mode(ReasoningMode::Owl2Ql),
+    )?;
+    let marker = state.store().reasoning_state().expect("reasoning marker");
+    let response = nrese_server::build_app(state)
+        .oneshot(Request::builder().uri("/version").body(Body::empty())?)
+        .await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = axum::body::to_bytes(response.into_body(), usize::MAX).await?;
+    let json: serde_json::Value = serde_json::from_slice(&body)?;
+    let expected = format!(
+        "{} v{} {:016x}",
+        marker.ruleset,
+        nrese_reasoner::rulesets::SEMANTICS_VERSION,
+        marker.fingerprint
+    );
+    assert_eq!(json["reasoning_semantics"], expected);
+    Ok(())
+}
+
 #[tokio::test]
 async fn version_endpoint_reflects_disabled_optional_surfaces()
 -> Result<(), Box<dyn std::error::Error>> {
@@ -742,7 +770,8 @@ async fn the_console_is_served_from_the_binary() -> Result<(), Box<dyn std::erro
 async fn query_answers_say_whether_answers_through_existentials_are_complete()
 -> Result<(), Box<dyn std::error::Error>> {
     // `auto`, the default: on under owl2-ql.
-    let app = test_app_with_settings(
+    let app = crate::support::test_app_with_store_config(
+        nrese_store::StoreConfig::in_memory().with_ql_consistency(nrese_store::QlConsistency::On),
         PolicyConfig::default(),
         ReasonerConfig::for_mode(nrese_reasoner::ReasoningMode::Owl2Ql),
     )?;

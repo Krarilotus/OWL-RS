@@ -45,6 +45,8 @@ pub enum ConsistencyStatus {
     /// `owl2-dl`, no clash while the data hold an ill-typed literal, which OWL 2
     /// doesn't admit, or before they are checked for one (`StoreService::consistency`).
     Unknown,
+    /// The OWL 2 QL consistency assessment was skipped.
+    NotAssessed,
     Consistent,
     /// Known clashes in the assessed publication.
     Inconsistent {
@@ -58,9 +60,19 @@ pub enum ConsistencyStatus {
 }
 
 impl ConsistencyStatus {
+    /// With the full OWL 2 QL assessment skipped, keep any rules verdict of a
+    /// clash and the status of a held publication.
+    pub(crate) fn without_ql_assessment(self, held: bool) -> Self {
+        match (self, held) {
+            (Self::Consistent | Self::Unknown, false) => Self::NotAssessed,
+            _ => self,
+        }
+    }
+
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Unknown => "unknown",
+            Self::NotAssessed => "not-assessed",
             Self::Consistent => "consistent",
             Self::Inconsistent { .. } => "inconsistent",
             Self::Undecided { .. } => "undecided",

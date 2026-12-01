@@ -105,7 +105,7 @@ fn store(policy: UndecidedPolicy) -> Arc<StoreService> {
         StoreService::new(StoreConfig {
             gates_undecided: policy,
             process_memory_bytes: ProcessMemory::Bytes(0),
-            ..StoreConfig::in_memory()
+            ..StoreConfig::in_memory().with_ql_consistency(crate::QlConsistency::On)
         })
         .unwrap(),
     )

@@ -490,7 +490,7 @@ fn maintenance_charges_the_published_sources() {
     let runtime = Arc::new(crate::Runtime::new(64 << 20, 8 << 20));
     let config = StoreConfig {
         process_memory_bytes: crate::ProcessMemory::Bytes(0),
-        ..StoreConfig::in_memory()
+        ..StoreConfig::in_memory().with_ql_consistency(crate::QlConsistency::On)
     };
     let store = StoreService::with_runtime(config, Arc::clone(&runtime)).unwrap();
     let mut data = ":A a owl:Class . ".to_owned();
@@ -529,7 +529,7 @@ pub(super) fn note_build() {
 fn an_inferred_only_rebuild_reuses_ql_assessment() {
     let store = StoreService::new(StoreConfig {
         process_memory_bytes: crate::ProcessMemory::Bytes(0),
-        ..StoreConfig::in_memory()
+        ..StoreConfig::in_memory().with_ql_consistency(crate::QlConsistency::On)
     })
     .unwrap();
     let mut tx = store.engine().transaction();
@@ -630,7 +630,7 @@ fn a_schema_write_reports_assessment_memory() {
 
     let store = StoreService::new(StoreConfig {
         process_memory_bytes: crate::ProcessMemory::Bytes(0),
-        ..StoreConfig::in_memory()
+        ..StoreConfig::in_memory().with_ql_consistency(crate::QlConsistency::On)
     })
     .unwrap();
     let mut input = ":Item a owl:Class . ".to_owned();
@@ -652,12 +652,18 @@ fn a_schema_write_reports_assessment_memory() {
     }
     let budget = Arc::new(Budget::new(64 << 10));
     drop(tx.pending_snapshot_within(&budget).unwrap());
+    let ruleset = Some(nrese_reasoner::rulesets::Ruleset::Owl2Ql);
     assert!(matches!(
-        store.ql_candidate(&tx, &budget, AssessmentStop::new(&|| true, &|| false)),
+        store.ql_candidate(ruleset, &tx, &budget, || AssessmentStop::new(
+            &|| true,
+            &|| false
+        )),
         Err(StoreError::MaterialisationCancelled)
     ));
     let assessment = store
-        .ql_candidate(&tx, &budget, AssessmentStop::new(&|| false, &|| false))
+        .ql_candidate(ruleset, &tx, &budget, || {
+            AssessmentStop::new(&|| false, &|| false)
+        })
         .expect("memory refusal in the fresh candidate produces a verdict")
         .expect("QL candidate");
     assert_eq!(assessment.verdict(), Verdict::Undecided);
@@ -712,7 +718,7 @@ const SMALL_QUERY_POOL: usize = 128 << 10;
 fn budget_store(dir: &std::path::Path) -> StoreConfig {
     use std::fmt::Write as _;
 
-    let mut config = StoreConfig::on_disk(dir);
+    let mut config = StoreConfig::on_disk(dir).with_ql_consistency(crate::QlConsistency::On);
     config.process_memory_bytes = crate::ProcessMemory::Bytes(0);
     let store = StoreService::new(config.clone()).unwrap();
     let mut data = ":Item a owl:Class . ".to_owned();

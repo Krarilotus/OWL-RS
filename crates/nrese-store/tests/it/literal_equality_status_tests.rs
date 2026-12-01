@@ -373,7 +373,7 @@ fn reopened_literal_reads_by_support_follow_the_matching_program() {
         let dir = tempfile::tempdir().expect("dir");
         let config = || StoreConfig {
             ql_rewriting: ql,
-            ..StoreConfig::on_disk(dir.path())
+            ..StoreConfig::on_disk(dir.path()).with_ql_consistency(nrese_store::QlConsistency::On)
         };
         let reads = |store: &StoreService, phase: &str, reopened, unmet: &mut Vec<String>| {
             [

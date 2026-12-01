@@ -1320,7 +1320,7 @@ fn conditions(
     if let Some(reason) = told.filter(|_| read.iter().any(literals)) {
         completeness.incomplete(source, reason.to_owned());
     }
-    if (completeness.regime != Some(Owl2Ql) || access.is_some())
+    if (completeness.regime != Some(Owl2Ql) || access.is_some() || !store.assesses_ql("owl2-ql"))
         && let Some(target) = unread_import(snapshot, access)
     {
         completeness.incomplete(

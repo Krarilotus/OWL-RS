@@ -14,7 +14,7 @@ use crate::config::ShaclGate;
 use crate::delta::MutationDeltaPreview;
 use crate::error::StoreError;
 use crate::graph_store::{GraphDeleteReport, GraphTarget, GraphWriteReport, GraphWriteRequest};
-use crate::service::{PublicationBasis, StoreService, severity};
+use crate::service::{ConsistencyReport, PublicationBasis, StoreService, severity};
 use crate::update::{SparqlUpdateRequest, UpdateExecutionReport};
 
 #[cfg(test)]
@@ -55,7 +55,10 @@ impl Drop for MutationPipeline {
 
 impl MutationPipeline {
     pub fn new(store: Arc<StoreService>, reasoner: Arc<ReasonerService>) -> Self {
-        let rules = reasoner.config().materialised_program();
+        let rules = reasoner
+            .config()
+            .materialised_program()
+            .map(|rules| store.program(rules));
         store.use_reasoning_rules(rules.clone());
         store.use_dl(
             reasoner.config().mode().is_dl(),
@@ -343,13 +346,20 @@ impl MutationPipeline {
                         .map_or_else(|| known_error(MutationError::Cancelled), &store_error)
                 })?;
             let rule_violation = !violations.consistent();
+            if self.is_retired() {
+                return Err(known_error(MutationError::Retired));
+            }
+            if ticket.stop_requested() {
+                return Err(known_error(MutationError::Cancelled));
+            }
+            let memory_exceeded = || memory.exceeded();
+            #[cfg(feature = "fault-points")]
+            let before_ql = report_memory.peak();
             let ql_assessment = self
                 .store
-                .ql_candidate(
-                    &tx,
-                    &report_memory,
-                    crate::ql_consistency::AssessmentStop::new(&caller, &|| memory.exceeded()),
-                )
+                .ql_candidate(rules.base(), &tx, &report_memory, || {
+                    crate::ql_consistency::AssessmentStop::new(&caller, &memory_exceeded)
+                })
                 .map_err(|error| match error {
                     StoreError::MaterialisationCancelled if self.is_retired() => {
                         known_error(MutationError::Retired)
@@ -357,6 +367,11 @@ impl MutationPipeline {
                     StoreError::MaterialisationCancelled => known_error(MutationError::Cancelled),
                     error => store_error(error),
                 })?;
+            #[cfg(feature = "fault-points")]
+            crate::ql_consistency::witness_skipped(
+                "write budget peak",
+                before_ql == report_memory.peak(),
+            );
             let ql = ql_assessment.as_deref();
             if ql.is_some_and(|ql| ql.stopped_for_memory()) {
                 nrese_engine::memory::release_between_rounds();
@@ -372,6 +387,20 @@ impl MutationPipeline {
             }
             if let Some(ql) = ql {
                 materialisation.consistency = ql.report().clone();
+            } else if rules.base() == Some(nrese_reasoner::rulesets::Ruleset::Owl2Ql)
+                && !self.store.assesses_ql("owl2-ql")
+                && !replica
+                && !self.store.dl().active()
+            {
+                let status = if rule_violation {
+                    crate::ConsistencyStatus::Inconsistent {
+                        violations: violations.at_least(),
+                    }
+                } else {
+                    crate::ConsistencyStatus::Consistent
+                };
+                materialisation.consistency =
+                    ConsistencyReport::of(status.without_ql_assessment(false), Vec::new());
             }
             let ql_refusal = ql.and_then(|candidate| {
                 let base = PublicationBasis::ql_at(tx.base()).map(AsRef::as_ref);

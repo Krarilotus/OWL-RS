@@ -76,7 +76,7 @@ pub use bulk_load::{BulkLoadReport, BulkLoadRequest, LoadProgress};
 pub use classification::{ClassificationReport, RealisationReport};
 pub use config::{
     DEFAULT_QUERY_CACHE_BYTES, DEFAULT_SHAPES_GRAPH, FederationConfig, GateSeverity, ProcessMemory,
-    QlRewritingMode, ShaclGate, StoreConfig, StoreMode,
+    QlConsistency, QlRewritingMode, ShaclGate, StoreConfig, StoreMode,
 };
 pub use delta::MutationDeltaPreview;
 pub use dl::{DlAnswers, DlConfig, DlConsistency, DlDetail, OutsideProfile};

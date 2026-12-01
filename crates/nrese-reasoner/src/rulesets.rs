@@ -121,6 +121,8 @@ pub enum SemanticPart {
     /// ([`Ruleset::parts`]). 1 (21 Nov 2026): `owl2-ql`'s rules no longer read an annotation
     /// property's assertions, domains, ranges or sub-properties, so its stores rebuild once.
     AnnotationReadings,
+    /// OWL 2 QL's closure checks when full consistency assessment is off.
+    ClosureDenials,
 }
 
 impl SemanticPart {
@@ -130,6 +132,7 @@ impl SemanticPart {
             Self::GuardsOverClasses => ("guards-over-classes", 1),
             Self::EqualityRules => ("equality-rules", 1),
             Self::AnnotationReadings => ("annotation-readings", 1),
+            Self::ClosureDenials => ("closure-denials", 1),
         }
     }
 }
@@ -147,11 +150,17 @@ impl Ruleset {
     pub fn fingerprint(self) -> u64 {
         static FINGERPRINTS: OnceLock<[u64; ALL.len()]> = OnceLock::new();
         // `ALL` lists the variants in declaration order, so a variant's discriminant is its index.
-        FINGERPRINTS.get_or_init(|| ALL.map(Self::hash_parts))[self as usize]
+        FINGERPRINTS.get_or_init(|| ALL.map(|ruleset| ruleset.hash_parts(false)))[self as usize]
+    }
+
+    pub(crate) fn fingerprint_with_denials(self) -> u64 {
+        static FINGERPRINT: OnceLock<u64> = OnceLock::new();
+        debug_assert_eq!(self, Self::Owl2Ql);
+        *FINGERPRINT.get_or_init(|| self.hash_parts(true))
     }
 
     /// The FNV-1a hash [`Ruleset::fingerprint`] returns.
-    fn hash_parts(self) -> u64 {
+    fn hash_parts(self, closure_denials: bool) -> u64 {
         let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
         let mut feed = |bytes: &[u8]| {
             for &byte in bytes {
@@ -162,12 +171,13 @@ impl Ruleset {
         feed(&SEMANTICS_VERSION.to_le_bytes());
         feed(self.name().as_bytes());
         feed(self.text().as_bytes());
-        for rule in self.added_rules() {
+        for rule in self.added_rules(closure_denials) {
             feed(rule.name.as_bytes());
             feed(rule.source.as_bytes());
         }
         feed(self.axioms().as_bytes());
-        for part in self.parts() {
+        let denials = closure_denials.then_some(SemanticPart::ClosureDenials);
+        for part in self.parts().iter().copied().chain(denials) {
             let (name, version) = part.version();
             feed(name.as_bytes());
             feed(&version.to_le_bytes());
@@ -256,8 +266,19 @@ impl Ruleset {
     /// Compiles the rule templates. For evaluation over facts in a local vocabulary, use
     /// [`Self::rules_for`] to bind any guards that read the asserted annotation properties.
     pub fn rules(self, vocabulary: &mut impl Vocabulary) -> Result<Vec<Rule>, ParseError> {
+        self.rules_with_denials(vocabulary, false)
+    }
+
+    pub(crate) fn rules_with_denials(
+        self,
+        vocabulary: &mut impl Vocabulary,
+        closure_denials: bool,
+    ) -> Result<Vec<Rule>, ParseError> {
         let mut rules = parse_rules(self.text(), vocabulary)?;
-        rules.extend(parse_sources(self.added_rules(), vocabulary)?);
+        rules.extend(parse_sources(
+            self.added_rules(closure_denials),
+            vocabulary,
+        )?);
         if self.parts().contains(&SemanticPart::AnnotationReadings) {
             guard_annotation_readings(&mut rules, vocabulary);
         }
@@ -295,14 +316,17 @@ impl Ruleset {
 
     /// The OWL 2 RL rules [`Ruleset::owl_rules`] names, as written in [`OWL2_RL`]: what
     /// [`Ruleset::rules`] compiles and [`Ruleset::fingerprint`] hashes.
-    fn added_rules(self) -> Vec<RuleSource> {
+    fn added_rules(self, closure_denials: bool) -> Vec<RuleSource> {
         let Some(names) = self.owl_rules() else {
             return Vec::new();
         };
         rule_sources(OWL2_RL)
             .expect("the OWL 2 RL text starts with a rule")
             .into_iter()
-            .filter(|rule| names.contains(&rule.name.as_str()))
+            .filter(|rule| {
+                let name = rule.name.as_str();
+                names.contains(&name) || (closure_denials && QL_CLOSURE_DENIALS.contains(&name))
+            })
             .collect()
     }
 
@@ -575,6 +599,8 @@ pub const OWL2_QL: &[&str] = &[
     "scm-rng2",
 ];
 
+const QL_CLOSURE_DENIALS: &[&str] = &["prp-asyp", "prp-irp", "prp-pdw", "cls-nothing2", "cax-dw"];
+
 /// OWL 2 RL/RDF, tables 4-7 and 9 (list rules in `lists`), with the empty `owl:Thing` check.
 pub const OWL2_RL: &str = r#"
 # Table 4: equality
@@ -707,7 +733,7 @@ mod tests {
     #[test]
     fn every_added_rule_is_in_the_owl2_rl_text() {
         for ruleset in ALL {
-            let added = ruleset.added_rules();
+            let added = ruleset.added_rules(false);
             for name in ruleset.owl_rules().unwrap_or_default() {
                 assert!(
                     added.iter().any(|rule| rule.name == *name),
@@ -775,7 +801,7 @@ mod tests {
         }
         for ruleset in ALL {
             let version = SEMANTICS_VERSION.to_le_bytes();
-            let added = ruleset.added_rules();
+            let added = ruleset.added_rules(false);
             let mut parts: Vec<&[u8]> = vec![
                 &version,
                 ruleset.name().as_bytes(),

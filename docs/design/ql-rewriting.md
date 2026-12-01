@@ -257,9 +257,11 @@ Tree witnesses can be exponential in the query: k independent ones give 2^k bran
   more seeds on 5 October with 571 answers found only through the rewriting: no
   difference).
 - The W3C OWL 2 test cases of the QL profile under the Direct Semantics, query-shaped
-  conclusions as `ASK` (`nrese-store/tests/w3c_owl2_ql`): 51 pass, 9 fail as listed with
-  their causes (difference without equality rules, class expressions without an axiom,
-  two inconsistencies the `owl2-ql` ruleset doesn't detect), 2 import other ontologies. No
+  conclusions as `ASK` (`nrese-store/tests/w3c_owl2_ql`). With assessment off by
+  default, 53 pass and 7 fail. With assessment on, 55 pass and 5 fail.
+  `WebOnt-Thing-003` and `WebOnt-description-logic-104` pass only with assessment on.
+  Two cases pass through `owl2-dl` in either setting, and two are skipped because they import
+  other ontologies. No
   conclusion of the suite goes through an anonymous individual, so the suite checks that
   the rewriting breaks nothing; the differential test checks what it adds.
 - NPD (Lanti et al., EDBT 2015; ontology and queries at a pinned commit,

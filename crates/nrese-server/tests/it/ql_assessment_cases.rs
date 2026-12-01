@@ -303,6 +303,7 @@ async fn published_omissions_group_constructs_and_explain_affected_reads() -> Te
             StoreConfig {
                 query_cache_bytes: 1 << 20,
                 ..StoreConfig::on_disk(dir.path())
+                    .with_ql_consistency(nrese_store::QlConsistency::On)
             },
             PolicyConfig::default(),
             ReasonerConfig::for_mode(ReasoningMode::Owl2Ql),
@@ -458,7 +459,11 @@ fn with_user_rule(rule: &str) -> TestResult<axum::Router> {
     let user = nrese_reasoner::UserRules::pie("user.pie", text)?;
     let reasoner =
         ReasonerConfig::for_mode(ReasoningMode::Owl2Ql).with_rules(Some(Arc::new(user)))?;
-    test_app_with_store_config(StoreConfig::in_memory(), PolicyConfig::default(), reasoner)
+    test_app_with_store_config(
+        StoreConfig::in_memory().with_ql_consistency(nrese_store::QlConsistency::On),
+        PolicyConfig::default(),
+        reasoner,
+    )
 }
 
 fn user_rule_input() -> String {

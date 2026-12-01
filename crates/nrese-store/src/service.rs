@@ -786,15 +786,19 @@ impl StoreService {
         let receipt = Self::OPEN_RECEIPT;
         match service.marker_state() {
             Some(state) => {
-                let memory = service.memory_stop();
-                let ql = service.ql_assessment(
-                    tx.base(),
-                    &state.ruleset,
-                    &service.operation_memory(),
-                    AssessmentStop::new(&|| false, &|| memory.exceeded()),
-                    None,
-                    std::sync::Arc::clone(&service.ql_kept),
-                )?;
+                let ql = if service.assesses_ql(&state.ruleset) {
+                    let memory = service.memory_stop();
+                    service.ql_assessment(
+                        tx.base(),
+                        &state.ruleset,
+                        &service.operation_memory(),
+                        AssessmentStop::new(&|| false, &|| memory.exceeded()),
+                        None,
+                        std::sync::Arc::clone(&service.ql_kept),
+                    )?
+                } else {
+                    None
+                };
                 service.certify(
                     &tx,
                     (state, Literal::Unknown),
@@ -905,13 +909,24 @@ impl StoreService {
         );
     }
 
+    pub(crate) fn assesses_ql(&self, ruleset: &str) -> bool {
+        self.config.ql_consistency == crate::QlConsistency::On
+            && !self.config.replica
+            && crate::ql_consistency::QlAssessment::ruleset(ruleset).is_some()
+    }
+
     /// The assessment used by the QL gate and recorded if the candidate publishes.
-    pub(crate) fn ql_candidate(
+    pub(crate) fn ql_candidate<'a>(
         &self,
+        ruleset: Option<nrese_reasoner::rulesets::Ruleset>,
         tx: &nrese_engine::Transaction<'_>,
         budget: &std::sync::Arc<nrese_exec::Budget>,
-        stop: AssessmentStop<'_>,
+        stop: impl FnOnce() -> AssessmentStop<'a>,
     ) -> StoreResult<Option<std::sync::Arc<crate::ql_consistency::QlAssessment>>> {
+        if !ruleset.is_some_and(|ruleset| self.assesses_ql(ruleset.name())) {
+            return Ok(None);
+        }
+        let stop = stop();
         stop.check_caller()?;
         let memory_answer = || {
             Some(std::sync::Arc::new(
@@ -927,6 +942,8 @@ impl StoreService {
             return Ok(Some(std::sync::Arc::clone(assessment)));
         }
         let started = std::time::Instant::now();
+        #[cfg(feature = "fault-points")]
+        crate::ql_consistency::witness_skipped("asserted identity reservation", false);
         let publication = tx.asserted_identity_after();
         let local = stop.run(|stop| {
             Ok(match previous {
@@ -961,6 +978,8 @@ impl StoreService {
             let Ok(invalid) = invalid else {
                 return Ok(memory_answer());
             };
+            #[cfg(feature = "fault-points")]
+            crate::ql_consistency::witness_skipped("assessment pending snapshot", false);
             let snapshot = tx.pending_snapshot_within(budget)?;
             self.ql_assessment(
                 &snapshot,
@@ -1127,6 +1146,11 @@ impl StoreService {
         previous: Option<&PublicationBasis>,
         receipt: Receipt,
     ) -> std::sync::Arc<PublicationBasis> {
+        #[cfg(feature = "fault-points")]
+        crate::ql_consistency::witness_skipped(
+            "retained assessment",
+            ql.is_none() && self.ql_kept.used() == 0,
+        );
         static BASIS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let (ql, ql_identity) = ql.map_or((None, None), |(ql, identity)| {
             debug_assert!(ql.is_for(identity));
@@ -1170,9 +1194,8 @@ impl StoreService {
         let Some(custom_rules) = crate::ql_consistency::QlAssessment::ruleset(ruleset) else {
             return Ok(None);
         };
-        if self.config.replica {
-            return Ok(None);
-        }
+        #[cfg(feature = "fault-points")]
+        crate::ql_consistency::witness_skipped("fresh assessment", false);
         let started = std::time::Instant::now();
         let assessment = stop
             .run(|stop| {
@@ -1461,6 +1484,21 @@ impl StoreService {
             return Certificate::of(snapshot).map_or(Unknown, |_| ql.status());
         }
         let status = Certificate::assessment(snapshot, self.config.replica).rules;
+        if !self.config.replica
+            && let Some(record) = Certificate::record(snapshot)
+            && record.exact
+            && record.assessed
+            && !record.dl
+            && record.uses_owl2_ql()
+            && !self.assesses_ql(&record.state.ruleset)
+        {
+            let rules = match status {
+                Unknown if record.state.violations == 0 => return status,
+                Unknown => record.state.consistency(),
+                _ => status,
+            };
+            return rules.without_ql_assessment(record.held);
+        }
         let Some(certificate) = Certificate::of(snapshot).filter(|_| status == Consistent) else {
             return status;
         };
@@ -2025,7 +2063,10 @@ impl StoreService {
         let tx = self.engine.transaction();
         // The record made under the new rules is installed before the slot goes back; a
         // reader judges each version by its own record.
-        let generation = self.supports.generation().with_rules(rules);
+        let generation = self
+            .supports
+            .generation()
+            .with_rules(rules.map(|rules| self.program(rules)));
         #[cfg(test)]
         hooks::run(&hooks::AFTER_RULES_REGISTERED);
         self.recertify(&tx, generation.clone(), |_| {}, None);
@@ -3532,18 +3573,41 @@ impl StoreService {
         self.engine.prepare_statistics();
     }
 
-    /// Whether the inferred stack is `program`'s closure as this store computes it.
+    /// Applies this store's consistency setting to the supplied rule program.
+    pub(crate) fn program(
+        &self,
+        program: nrese_reasoner::RuleProgram,
+    ) -> nrese_reasoner::RuleProgram {
+        self.config.program(program)
+    }
+
+    /// Whether the inferred stack is current for the supplied program under this store's
+    /// consistency setting. Replicas accept either OWL 2 QL fingerprint for the same rows.
     pub fn reasoning_is_current(&self, program: impl Into<nrese_reasoner::RuleProgram>) -> bool {
-        let program = program.into();
+        let program = self.program(program.into());
         let snapshot = self.engine.snapshot();
-        Self::reasoning_state_at(&snapshot).is_some_and(|state| {
+        Self::reasoning_state_at(&snapshot)
+            .is_some_and(|state| self.program_is_current_at(state, &program, &snapshot))
+    }
+
+    pub(crate) fn program_is_current_at(
+        &self,
+        state: &crate::ReasoningState,
+        program: &nrese_reasoner::RuleProgram,
+        snapshot: &Snapshot,
+    ) -> bool {
+        let current = |program| {
             state.is_current_with(
-                &program,
+                program,
                 self.config.hide_unnamed_classes,
                 self.config.equality_compact,
-                || crate::reasoning_state::nil_equated(&snapshot),
+                || crate::reasoning_state::nil_equated(snapshot),
             )
-        })
+        };
+        current(program)
+            || (self.config.replica
+                && program.base() == Some(nrese_reasoner::rulesets::Ruleset::Owl2Ql)
+                && current(&program.clone().with_closure_denials(false)))
     }
 
     /// Why the statement `subject predicate object` holds under `program`: a derivation of
@@ -3571,7 +3635,7 @@ impl StoreService {
         let snapshot = self.explanation_snapshot();
         let envelope = self.explanation_envelope();
         self.view_of(&snapshot, None, &envelope, None)?;
-        let program = self.bound_program(&snapshot, program)?;
+        let program = self.bound_program(&snapshot, self.program(program))?;
         let Some(fact) = Self::fact_of(&snapshot, statement) else {
             return Ok(None);
         };
@@ -3605,7 +3669,7 @@ impl StoreService {
         let envelope = self.explanation_envelope();
         self.view_of(&snapshot, None, &envelope, None)?;
         let regime = nrese_sparql::Regime::of_ruleset(&program.name());
-        let program = self.bound_program(&snapshot, program)?;
+        let program = self.bound_program(&snapshot, self.program(program))?;
         let Some(fact) = Self::fact_of(&snapshot, statement) else {
             return Ok(None);
         };
@@ -3659,14 +3723,17 @@ impl StoreService {
         #[cfg(feature = "fault-points")]
         self.record_explanation_work(ExplanationStage::Program);
         let unknown = std::cell::Cell::new(u64::MAX >> 1);
-        crate::reasoning::Program::compile(&program, &|term| {
+        let compiled = crate::reasoning::Program::compile(&program, &|term| {
             snapshot.lookup(term).unwrap_or_else(|| {
                 unknown.set(unknown.get() - 1);
                 nrese_engine::TermId::from_raw(unknown.get())
             })
-        })
-        .hiding_unnamed_classes(self.config.hide_unnamed_classes)
-        .map_err(|interrupted| self.interruption_refusal(interrupted))
+        });
+        #[cfg(test)]
+        hooks::PROGRAM_COMPILED.set(Some(compiled.program.fingerprint()));
+        compiled
+            .hiding_unnamed_classes(self.config.hide_unnamed_classes)
+            .map_err(|interrupted| self.interruption_refusal(interrupted))
     }
 
     pub(crate) fn explanation_snapshot(&self) -> Snapshot {
@@ -3809,7 +3876,11 @@ impl StoreService {
         let (stop, room) = (|| memory.exceeded(), || memory.room());
         let operation = nrese_reasoner::eval::OperationStop::new(&stop).within(&room);
         let tx = self.engine.transaction();
-        let program = crate::reasoning::Program::compile(&program.into(), &|term| tx.intern(term));
+        let program = crate::reasoning::Program::compile(&self.program(program.into()), &|term| {
+            tx.intern(term)
+        });
+        #[cfg(test)]
+        hooks::PROGRAM_COMPILED.set(Some(program.program.fingerprint()));
         nrese_reasoner::engine::equality_report_with(&program, tx.base(), &operation)
             .unwrap_or_else(|interrupted| match memory.error(interrupted) {
                 Some(unread @ crate::StoreError::MemoryUnreadable { .. }) => {
@@ -3865,7 +3936,7 @@ impl StoreService {
         stop: nrese_reasoner::eval::Stop<'_>,
         publication: Option<&RecordPublication>,
     ) -> StoreResult<crate::reasoning::MaterialisationReport> {
-        let rules = &program.into();
+        let rules = &self.program(program.into());
         let started = std::time::Instant::now();
         let mut rematerialisation = self.engine.rematerialisation();
         let asserted = rematerialisation
@@ -3918,34 +3989,38 @@ impl StoreService {
             })
             .flatten();
         let ruleset = rules.name();
-        let previous = PublicationBasis::of(base).and_then(|basis| {
-            Some((
-                basis.ql.as_ref()?,
-                basis.ql_identity?,
-                &basis.certificate.as_ref()?.state.ruleset,
-            ))
-        });
-        let reused = match previous {
-            Some((ql, identity, previous_ruleset)) => ql.reuse_at(
-                identity,
-                base,
-                &self.engine.snapshot(),
-                previous_ruleset,
-                &ruleset,
-            )?,
-            None => None,
-        };
-        let ql = if reused.is_some() {
-            reused
+        let ql = if self.assesses_ql(&ruleset) {
+            let previous = PublicationBasis::of(base).and_then(|basis| {
+                Some((
+                    basis.ql.as_ref()?,
+                    basis.ql_identity?,
+                    &basis.certificate.as_ref()?.state.ruleset,
+                ))
+            });
+            let reused = match previous {
+                Some((ql, identity, previous_ruleset)) => ql.reuse_at(
+                    identity,
+                    base,
+                    &self.engine.snapshot(),
+                    previous_ruleset,
+                    &ruleset,
+                )?,
+                None => None,
+            };
+            if reused.is_some() {
+                reused
+            } else {
+                self.ql_assessment(
+                    base,
+                    &ruleset,
+                    &self.operation_memory(),
+                    AssessmentStop::new(caller, &|| memory.exceeded()),
+                    None,
+                    std::sync::Arc::clone(&self.ql_kept),
+                )?
+            }
         } else {
-            self.ql_assessment(
-                base,
-                &ruleset,
-                &self.operation_memory(),
-                AssessmentStop::new(caller, &|| memory.exceeded()),
-                None,
-                std::sync::Arc::clone(&self.ql_kept),
-            )?
+            None
         };
         // QL scratch is gone. The outer operation takes its own fresh reading.
         if caller() {
@@ -4237,6 +4312,10 @@ fn for_its_reader<T>(
 #[path = "ql_consistency/process_memory_tests.rs"]
 pub(crate) mod ql_process_memory_tests;
 
+#[cfg(test)]
+#[path = "service/ql_setting_tests.rs"]
+mod ql_setting_tests;
+
 /// Test seams in the reasoning certificate's lifecycle: each runs a test's closure once, on the
 /// thread that reaches it.
 #[cfg(test)]
@@ -4248,6 +4327,7 @@ pub(crate) mod hooks {
     type QueryView = Box<dyn FnOnce(&nrese_engine::Snapshot) -> nrese_engine::Snapshot>;
 
     thread_local! {
+        pub(crate) static PROGRAM_COMPILED: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
         /// Supply a withheld view for a test after the committed base has been pinned.
         pub(crate) static QUERY_VIEW: RefCell<Option<QueryView>> = const { RefCell::new(None) };
         /// A bulk load holds the writer slot and is about to read its files.
@@ -4478,7 +4558,7 @@ mod certificate_tests {
         let store_dir = dir.path().join("store");
         let config = || StoreConfig {
             ql_rewriting: crate::QlRewritingMode::On,
-            ..StoreConfig::on_disk(&store_dir)
+            ..StoreConfig::on_disk(&store_dir).with_ql_consistency(crate::QlConsistency::On)
         };
         let marker = || std::fs::read(store_dir.join(super::REASONING_MARKER)).ok();
         let ask = |store: &StoreService, query: &str| {

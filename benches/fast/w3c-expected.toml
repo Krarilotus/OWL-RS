@@ -41,7 +41,7 @@ suites = ["OWL 2 RDF/XML round trip", "OWL 2 profiles", "OWL 2 functional syntax
 suites = ["N3 reasoner"]
 
 [kit."nrese-store:w3c_owl2_ql"]
-suites = ["OWL 2 QL"]
+suites = ["OWL 2 QL (Off)", "OWL 2 QL (On)"]
 
 [kit."nrese-rdf-io:w3c_rdf"]
 suites = ["RDF 1.1 syntax", "RDF 1.2 syntax"]
@@ -106,10 +106,13 @@ checked = 77
 passed = 13
 skipped = 76
 
-# OWL 2 QL (Direct Semantics): 5 listed failures (crates/nrese-store/tests/w3c_owl2_ql/
-# expected-failures.txt) and 2 skips. `known` changes in the same commit as the list (the list-count
-# contract, test_w3c_list_counts.py, fails until it does).
-[suite."OWL 2 QL"]
+# OWL 2 QL (Direct Semantics): each setting has its own known failures and skips the same two imports.
+[suite."OWL 2 QL (Off)"]
+passed = 53
+known = 7
+skipped = 2
+
+[suite."OWL 2 QL (On)"]
 passed = 55
 known = 5
 skipped = 2

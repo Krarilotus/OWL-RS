@@ -716,7 +716,7 @@ async fn a_store_written_by_main_opens_with_its_data_answers_and_settings()
         };
         assert_eq!(
             after["fingerprint"],
-            format!("{:016x}", program.fingerprint()),
+            format!("{:016x}", program.with_closure_denials(true).fingerprint()),
             "{id}: not current"
         );
     }

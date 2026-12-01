@@ -111,10 +111,200 @@ fn ql_load_exits_with_its_owl_verdict() -> Result<(), Box<dyn std::error::Error>
     )?;
     let output = run(nrese(dir.path(), &dir.path().join("data"))
         .env("NRESE_REASONING_MODE", "owl2-ql")
+        .env("NRESE_QL_CONSISTENCY", "on")
         .arg("load")
         .arg(source))?;
     assert!(!output.status.success(), "{}", output.stdout);
     assert!(output.stderr.contains("inconsistent"), "{}", output.stderr);
+    Ok(())
+}
+
+/// Spec: a replica's one-shot query can read either OWL 2 QL marker produced
+/// by its primary. A different ruleset or changed user rules cannot use that marker.
+#[test]
+fn ql_replica_query_checks_the_retained_primary_marker() -> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    let source = dir.path().join("facts.nt");
+    let rules = dir.path().join("rules.n3");
+    std::fs::write(&source, "<urn:x> <urn:p> <urn:y> .\n")?;
+    let p_to_q = "{ ?x <urn:p> ?y } => { ?x <urn:q> ?y } .\n";
+    for (primary, replica) in [("off", "on"), ("on", "off")] {
+        let data = dir.path().join(primary);
+        std::fs::write(&rules, p_to_q)?;
+        let loaded = run(nrese(dir.path(), &data)
+            .env("NRESE_REASONING_MODE", "owl2-ql")
+            .env("NRESE_REASONING_RULES", &rules)
+            .env("NRESE_QL_CONSISTENCY", primary)
+            .arg("load")
+            .arg(&source))?;
+        assert!(loaded.status.success(), "{}", loaded.stderr);
+        let query = |mode: &str| {
+            run(nrese(dir.path(), &data)
+                .env("NRESE_REASONING_MODE", mode)
+                .env("NRESE_REASONING_RULES", &rules)
+                .env("NRESE_QL_CONSISTENCY", replica)
+                .env("NRESE_REPLICATION_MODE", "replica")
+                .env("NRESE_REPLICATION_PRIMARY", "http://127.0.0.1:1")
+                .args([
+                    "query",
+                    "--format",
+                    "json",
+                    "ASK { <urn:x> <urn:q> <urn:y> }",
+                ]))
+        };
+        let accepted = query("owl2-ql")?;
+        assert!(accepted.status.success(), "{}", accepted.stderr);
+        let result: serde_json::Value = serde_json::from_str(&accepted.stdout)?;
+        assert_eq!(result["boolean"], true);
+        let other_ruleset = query("owl2-rl")?;
+        assert!(!other_ruleset.status.success());
+        assert!(
+            other_ruleset.stderr.contains("other rules or semantics"),
+            "{}",
+            other_ruleset.stderr
+        );
+        std::fs::write(&rules, "{ ?x <urn:p> ?y } => { ?x <urn:r> ?y } .\n")?;
+        let changed_rules = query("owl2-ql")?;
+        assert!(!changed_rules.status.success());
+        assert!(
+            changed_rules.stderr.contains("other rules or semantics"),
+            "{}",
+            changed_rules.stderr
+        );
+    }
+    Ok(())
+}
+
+/// Spec: printing a query reports its OWL 2 QL answer status when a basis
+/// exists, and withholds certification on a store that has never been reasoned.
+#[test]
+fn ql_print_query_uses_the_stored_basis() -> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    let data = dir.path().join("data");
+    let query = "ASK { <urn:x> a <urn:B> }";
+    let cli = |setting| {
+        let mut command = nrese(dir.path(), &data);
+        command
+            .env("NRESE_REASONING_MODE", "owl2-ql")
+            .env("NRESE_QL_CONSISTENCY", setting);
+        command
+    };
+    let empty = run(cli("off").args(["print-query", query]))?;
+    assert!(empty.status.success(), "{}", empty.stderr);
+    assert_eq!(
+        empty.stdout.lines().next(),
+        Some("# NRESE completeness: not-certified"),
+    );
+    let source = dir.path().join("facts.nt");
+    std::fs::write(
+        &source,
+        "<urn:A> <http://www.w3.org/2000/01/rdf-schema#subClassOf> <urn:B> .\n\
+         <urn:x> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <urn:A> .\n",
+    )?;
+    for (setting, expected) in [("off", "sound-only"), ("on", "complete")] {
+        let load = run(cli(setting).args(["load", "--replace"]).arg(&source))?;
+        assert!(load.status.success(), "{}", load.stderr);
+        let printed = run(cli(setting).args(["print-query", query]))?;
+        assert!(printed.status.success(), "{}", printed.stderr);
+        let header = printed.stdout.lines().next().unwrap();
+        assert!(
+            header.starts_with(&format!("# NRESE completeness: {expected}; regime=owl2-ql")),
+            "{header}"
+        );
+        assert_eq!(
+            header.contains("consistency-not-assessed"),
+            setting == "off"
+        );
+    }
+    Ok(())
+}
+
+/// Spec: the printed query uses OWL 2 RL semantics over a non-QL store,
+/// including inverse properties that the RDFS closure does not derive.
+#[test]
+fn ql_print_query_over_rdfs_reports_owl2_rl() -> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    let data = dir.path().join("data");
+    let source = dir.path().join("facts.nt");
+    std::fs::write(
+        &source,
+        "<urn:p> <http://www.w3.org/2002/07/owl#inverseOf> <urn:q> .\n\
+         <urn:a> <urn:p> <urn:b> .\n",
+    )?;
+    let cli = || {
+        let mut command = nrese(dir.path(), &data);
+        command.env("NRESE_REASONING_MODE", "rdfs");
+        command
+    };
+    let loaded = run(cli().arg("load").arg(source))?;
+    assert!(loaded.status.success(), "{}", loaded.stderr);
+    let printed = run(cli().args(["print-query", "ASK { <urn:b> <urn:q> <urn:a> }"]))?;
+    assert!(printed.status.success(), "{}", printed.stderr);
+    let header = printed.stdout.lines().next().unwrap();
+    assert!(header.contains("; regime=owl2-rl"), "{header}");
+    Ok(())
+}
+
+/// Spec: the Owl 2 QL startup setting takes its value from the file,
+/// then the environment, then the command line, and rejects invalid input.
+#[test]
+fn ql_consistency_startup_setting_precedence() -> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    let source = dir.path().join("clash.nt");
+    std::fs::write(
+        &source,
+        "<http://www.w3.org/2002/07/owl#Thing> <http://www.w3.org/2000/01/rdf-schema#subClassOf> <http://www.w3.org/2002/07/owl#Nothing> .\n",
+    )?;
+    let config = dir.path().join("server.toml");
+    std::fs::write(&config, "[reasoner]\nql_consistency = \"on\"\n")?;
+    for (name, env, overrides, succeeds, message) in [
+        ("file", None, None, false, "inconsistent"),
+        ("env", Some("off"), None, true, "not-assessed"),
+        (
+            "cli",
+            Some("off"),
+            Some("reasoner.ql_consistency=on"),
+            false,
+            "inconsistent",
+        ),
+        (
+            "invalid",
+            None,
+            Some("reasoner.ql_consistency=sometimes"),
+            false,
+            "sometimes",
+        ),
+    ] {
+        let mut command = nrese(dir.path(), &dir.path().join(name));
+        command
+            .env("NRESE_REASONING_MODE", "owl2-ql")
+            .env_remove("NRESE_QL_CONSISTENCY")
+            .arg("load")
+            .arg("--config")
+            .arg(&config);
+        if let Some(value) = env {
+            command.env("NRESE_QL_CONSISTENCY", value);
+        }
+        if let Some(value) = overrides {
+            command.args(["--set", value]);
+        }
+        if succeeds {
+            command.env("NRESE_TEST_REQUIRE_SKIPPED_QL", "1");
+        }
+        let output = run(command.arg(&source))?;
+        assert_eq!(
+            output.status.success(),
+            succeeds,
+            "{name}: {}",
+            output.stderr
+        );
+        let text = if succeeds {
+            output.stdout
+        } else {
+            output.stderr
+        };
+        assert!(text.contains(message), "{name}: {text}");
+    }
     Ok(())
 }
 

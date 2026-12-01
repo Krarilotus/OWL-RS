@@ -1,4 +1,4 @@
-# Known failures of the store (owl2-ql ruleset with the tree-witness rewriting) on the
+# Known failures with OWL 2 QL consistency assessment on, with tree-witness rewriting, on the
 # W3C OWL 2 test cases of the QL profile under the Direct Semantics
 # (scripts/fetch-w3c-tests.sh). Format: <test identifier> # reason.
 #

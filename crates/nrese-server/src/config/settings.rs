@@ -401,6 +401,13 @@ pub const SETTINGS: &[Setting] = &[
          under owl2-ql, on under owl2-ql and owl2-rl, or off.",
     ),
     setting(
+        "reasoner.ql_consistency",
+        names::QL_CONSISTENCY,
+        Choice(&["off", "on"]),
+        Unset::Text("off"),
+        "Run the OWL 2 QL consistency assessment on a primary. Fixed at open.",
+    ),
+    setting(
         "reasoner.ql_hub_degree",
         names::QL_HUB_DEGREE,
         Integer,

@@ -249,6 +249,8 @@ impl QlAssessment {
         before: &str,
         after: &str,
     ) -> StoreResult<Option<Arc<Self>>> {
+        #[cfg(feature = "fault-points")]
+        witness_skipped("reuse", false);
         let identity = at.asserted_identity();
         let Some(reading) = Self::ruleset(after) else {
             return Ok(None);
@@ -529,6 +531,16 @@ impl QlAssessment {
             evidence: explain_statements(&proof.statements(), decode),
         })
     }
+}
+
+/// Lets integration tests demand that an entry point skip assessment work, including
+/// tests that invoke the server binary or dispatch an import to a worker thread.
+#[cfg(feature = "fault-points")]
+pub(crate) fn witness_skipped(work: &str, skipped: bool) {
+    assert!(
+        skipped || std::env::var_os("NRESE_TEST_REQUIRE_SKIPPED_QL").is_none(),
+        "unexpected OWL 2 QL assessment work: {work}",
+    );
 }
 
 fn explain_statements(

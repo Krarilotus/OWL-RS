@@ -538,7 +538,7 @@ fn a_load_that_stops_keeps_the_answers_and_the_certificate() {
     let store_dir = dir.path().join("store");
     let config = || StoreConfig {
         ql_rewriting: QlRewritingMode::On,
-        ..StoreConfig::on_disk(&store_dir)
+        ..StoreConfig::on_disk(&store_dir).with_ql_consistency(nrese_store::QlConsistency::On)
     };
     let request = |files: &[&Path], replace, invalid| BulkLoadRequest {
         files: files.iter().map(|f| f.to_path_buf()).collect(),

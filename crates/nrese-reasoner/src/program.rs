@@ -121,6 +121,7 @@ impl UserRules {
 pub struct RuleProgram {
     base: Option<Ruleset>,
     user: Option<Arc<UserRules>>,
+    closure_denials: bool,
     /// Keys bind named individuals only, as under the Direct Semantics (`owl2-dl`).
     pub(crate) named_keys: bool,
 }
@@ -131,6 +132,7 @@ impl RuleProgram {
         (base.is_some() || user.is_some()).then_some(Self {
             base,
             user,
+            closure_denials: false,
             named_keys: false,
         })
     }
@@ -139,6 +141,7 @@ impl RuleProgram {
         Self {
             base: Some(ruleset),
             user: None,
+            closure_denials: false,
             named_keys: false,
         }
     }
@@ -152,6 +155,16 @@ impl RuleProgram {
 
     pub fn base(&self) -> Option<Ruleset> {
         self.base
+    }
+
+    /// Selects the closure's denial rules for a built-in OWL 2 QL base.
+    pub fn with_closure_denials(mut self, enabled: bool) -> Self {
+        self.closure_denials = enabled && self.base == Some(Ruleset::Owl2Ql);
+        self
+    }
+
+    pub(crate) fn has_closure_denials(&self) -> bool {
+        self.closure_denials
     }
 
     pub fn user(&self) -> Option<&UserRules> {
@@ -168,6 +181,11 @@ impl RuleProgram {
         }
     }
 
+    /// The program and semantics version, with the supplied closure fingerprint.
+    pub fn describe_semantics(&self, fingerprint: u64) -> String {
+        format!("{} v{SEMANTICS_VERSION} {fingerprint:016x}", self.name())
+    }
+
     /// Identifies what the program derives: the built-in ruleset's fingerprint, and
     /// FNV-1a over [`SEMANTICS_VERSION`], the user rules' text, the relations their
     /// contexts compile to and the versions of the semantic parts they use, and the
@@ -179,12 +197,17 @@ impl RuleProgram {
 
     /// [`Self::fingerprint`] of the rules alone.
     fn rules_fingerprint(&self) -> u64 {
+        let base = self.base.map(|ruleset| {
+            if self.closure_denials {
+                ruleset.fingerprint_with_denials()
+            } else {
+                ruleset.fingerprint()
+            }
+        });
         let Some(user) = &self.user else {
-            return self.base.map_or(0, Ruleset::fingerprint);
+            return base.unwrap_or(0);
         };
-        let mut hash: u64 = self
-            .base
-            .map_or(0xcbf2_9ce4_8422_2325, Ruleset::fingerprint);
+        let mut hash: u64 = base.unwrap_or(0xcbf2_9ce4_8422_2325);
         let mut feed = |bytes: &[u8]| {
             for &byte in bytes {
                 hash ^= u64::from(byte);
@@ -213,7 +236,7 @@ impl RuleProgram {
     /// The rules: the built-in ruleset's, then the user's.
     pub fn rules(&self, vocabulary: &mut impl Vocabulary) -> Result<Vec<Rule>, ParseError> {
         let mut rules = match self.base {
-            Some(base) => base.rules(vocabulary)?,
+            Some(base) => base.rules_with_denials(vocabulary, self.closure_denials)?,
             None => Vec::new(),
         };
         if let Some(user) = &self.user {
