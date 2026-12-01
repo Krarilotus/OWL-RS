@@ -294,6 +294,54 @@ fn ql_assessment_setting_reopen_settles_under_the_receiving_program() {
     }
 }
 
+/// Spec: an unchanged rules program restores a repair hold at open. Changing
+/// the setting to On can replace a rules hold with an undecided assessment.
+#[test]
+fn ql_assessment_open_restores_or_settles_repair_holds() {
+    use nrese_store::QlConsistency::{Off, On};
+
+    for setting in [Off, On] {
+        let dir = tempfile::tempdir().unwrap();
+        let config = || StoreConfig::on_disk(dir.path()).with_ql_consistency(setting);
+        {
+            let pipe = pipeline(config());
+            crate::support::load_past_the_pipeline(
+                pipe.store(),
+                &format!("{PREFIXES}:A owl:disjointWith :B . :x a :A, :B ."),
+            );
+            pipe.store().rematerialise(Ruleset::Owl2Ql).unwrap();
+            assert!(pipe.store().is_quarantined());
+        }
+        let reopened = StoreService::new(config()).unwrap();
+        assert!(reopened.is_quarantined(), "{setting:?}");
+        assert_eq!(
+            reopened.consistency().as_str(),
+            "inconsistent",
+            "{setting:?}"
+        );
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    {
+        let pipe = pipeline(StoreConfig::on_disk(dir.path()));
+        crate::support::load_past_the_pipeline(
+            pipe.store(),
+            &format!(
+                "{PREFIXES}:d a owl:DatatypeProperty ; rdfs:range xsd:integer . :x :d \"abc\"^^xsd:integer ."
+            ),
+        );
+        pipe.store().rematerialise(Ruleset::Owl2Ql).unwrap();
+        assert!(pipe.store().is_quarantined());
+    }
+    let reopened = pipeline(StoreConfig::on_disk(dir.path()).with_ql_consistency(On));
+    let store = reopened.store();
+    assert!(!store.reasoning_is_current(Ruleset::Owl2Ql));
+    let report = store.rematerialise(Ruleset::Owl2Ql).unwrap();
+    assert_eq!(report.consistency.verdict, "undecided");
+    assert_eq!(store.consistency().as_str(), "undecided");
+    assert!(!store.is_quarantined());
+}
+
 /// Spec: startup, first and later writes, an explicit rebuild, recertification and
 /// replica replay need no assessment work with the default policy.
 #[test]

@@ -211,6 +211,50 @@ fn ql_replica_query_checks_the_retained_primary_marker() -> Result<(), Box<dyn s
     Ok(())
 }
 
+/// Spec: printing a query reports its OWL 2 QL answer status when a basis
+/// exists, and withholds certification on a store that has never been reasoned.
+#[test]
+fn ql_print_query_uses_the_stored_basis() -> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    let data = dir.path().join("data");
+    let query = "ASK { <urn:x> a <urn:B> }";
+    let cli = |setting| {
+        let mut command = nrese(dir.path(), &data);
+        command
+            .env("NRESE_REASONING_MODE", "owl2-ql")
+            .env("NRESE_QL_CONSISTENCY", setting);
+        command
+    };
+    let empty = run(cli("off").args(["print-query", query]))?;
+    assert!(empty.status.success(), "{}", empty.stderr);
+    assert_eq!(
+        empty.stdout.lines().next(),
+        Some("# NRESE completeness: not-certified"),
+    );
+    let source = dir.path().join("facts.nt");
+    std::fs::write(
+        &source,
+        "<urn:A> <http://www.w3.org/2000/01/rdf-schema#subClassOf> <urn:B> .\n\
+         <urn:x> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <urn:A> .\n",
+    )?;
+    for (setting, expected) in [("off", "sound-only"), ("on", "complete")] {
+        let load = run(cli(setting).args(["load", "--replace"]).arg(&source))?;
+        assert!(load.status.success(), "{}", load.stderr);
+        let printed = run(cli(setting).args(["print-query", query]))?;
+        assert!(printed.status.success(), "{}", printed.stderr);
+        let header = printed.stdout.lines().next().unwrap();
+        assert!(
+            header.starts_with(&format!("# NRESE completeness: {expected}; regime=owl2-ql")),
+            "{header}"
+        );
+        assert_eq!(
+            header.contains("consistency-not-assessed"),
+            setting == "off"
+        );
+    }
+    Ok(())
+}
+
 /// Spec: the Owl 2 QL startup setting takes its value from the file,
 /// then the environment, then the command line, and rejects invalid input.
 #[test]

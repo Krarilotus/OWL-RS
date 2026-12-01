@@ -142,6 +142,66 @@ async fn ql_assessment_off_versioned_routes_skip_work() {
     assert_eq!(status, StatusCode::OK);
 }
 
+/// Spec: the OWL 2 QL consistency basis applies to the actual query, its
+/// trace and its plan. Asserted-only answers still carry their own status.
+#[tokio::test]
+async fn ql_consistency_is_shared_by_the_query_plan_and_trace() {
+    use nrese_store::QlConsistency::{Off, On};
+
+    for (setting, label) in [(Off, "sound-only"), (On, "complete")] {
+        let app = test_app_with_store_config(
+            StoreConfig::in_memory().with_ql_consistency(setting),
+            PolicyConfig::default(),
+            ReasonerConfig::for_mode(nrese_reasoner::ReasoningMode::Owl2Ql),
+        )
+        .unwrap();
+        let (status, body) = send(
+            &app,
+            Method::POST,
+            "/dataset/update",
+            Some("application/sparql-update"),
+            "INSERT DATA { <urn:x> a <urn:A> . <urn:A> <http://www.w3.org/2000/01/rdf-schema#subClassOf> <urn:B> }",
+        )
+        .await;
+        assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+        for suffix in ["", "?explain=plan", "?explain=true", "?infer=false"] {
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::post(format!("/dataset/query{suffix}"))
+                        .header(header::CONTENT_TYPE, "application/sparql-query")
+                        .body(Body::from("ASK { <urn:x> a <urn:B> }"))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK, "{suffix}");
+            let completeness = response.headers()["nrese-completeness"]
+                .to_str()
+                .unwrap()
+                .to_owned();
+            let content = body_text(response).await.unwrap();
+            let result: serde_json::Value = serde_json::from_str(&content).unwrap();
+            if suffix == "?infer=false" {
+                assert_eq!(completeness, "complete");
+                assert_eq!(result["boolean"], false);
+            } else {
+                assert_eq!(completeness.split(';').next(), Some(label), "{suffix}");
+                assert_eq!(
+                    completeness.contains("consistency-not-assessed"),
+                    setting == Off,
+                    "{suffix}"
+                );
+                if suffix.is_empty() {
+                    assert_eq!(result["boolean"], true);
+                } else {
+                    assert_eq!(result["completeness"]["status"], label, "{suffix}");
+                }
+            }
+        }
+    }
+}
+
 fn count_of(json: &str) -> u64 {
     let value: serde_json::Value = serde_json::from_str(json).unwrap();
     value["results"]["bindings"][0]["n"]["value"]
