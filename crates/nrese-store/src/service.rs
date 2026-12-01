@@ -3550,10 +3550,7 @@ impl StoreService {
     /// it from asserted statements, the statement first ([`crate::reasoning::explain_fact`]).
     /// `None` if it doesn't hold (or no derivation was found within the budget).
     ///
-    /// Within `scope`: the statement must be one the requester sees (an inferred statement
-    /// where the scope shows inferences, an asserted one in a readable graph), else the
-    /// answer is `None` as for a statement that doesn't hold (no existence oracle for
-    /// hidden statements); asserted premises in no readable graph are `hidden` steps.
+    /// Requires a grant to read every graph.
     pub fn explain_statement(
         &self,
         program: impl Into<nrese_reasoner::RuleProgram>,
@@ -3562,6 +3559,7 @@ impl StoreService {
         predicate: nrese_rdf::TermRef<'_>,
         object: nrese_rdf::TermRef<'_>,
     ) -> StoreResult<Option<Vec<crate::reasoning::InferenceStep>>> {
+        scope.require_explanation_access()?;
         let whole =
             self.explain_statement_whole(program.into(), scope, [subject, predicate, object]);
         scope.told(crate::EntryPoint::ExplainStatement, whole)
@@ -3610,9 +3608,8 @@ impl StoreService {
 
     /// The justifications of the statement `subject predicate object` under `program`:
     /// minimal sets of asserted statements it follows from, as `mode` asks
-    /// ([`crate::reasoning::justify_fact`]). `None` if it doesn't hold. Within `scope` as
-    /// [`Self::explain_statement`]: a statement the requester doesn't see is `None`, and
-    /// asserted statements in no readable graph are `hidden`.
+    /// ([`crate::reasoning::justify_fact`]). `None` if it doesn't hold.
+    /// Requires a grant to read every graph.
     pub fn justify_statement(
         &self,
         program: impl Into<nrese_reasoner::RuleProgram>,
@@ -3620,6 +3617,7 @@ impl StoreService {
         statement: [nrese_rdf::TermRef<'_>; 3],
         mode: crate::reasoning::JustificationMode,
     ) -> StoreResult<Option<StatementJustification>> {
+        scope.require_explanation_access()?;
         let whole = self.justify_statement_whole(program.into(), scope, statement, mode);
         scope.told(crate::EntryPoint::JustifyStatement, whole)
     }

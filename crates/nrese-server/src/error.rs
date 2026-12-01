@@ -34,6 +34,8 @@ pub enum ApiError {
     Unauthorized(String, Option<&'static str>),
     #[error("forbidden: {0}")]
     Forbidden(String),
+    #[error("forbidden: {}", nrese_store::StoreError::ExplanationNeedsEveryGraph)]
+    ExplanationNeedsEveryGraph,
     #[error("not found: {0}")]
     NotFound(String),
     #[error("conflict: {0}")]
@@ -231,6 +233,7 @@ impl ApiError {
         }
         let rights_changed = matches!(self, Self::RightsChanged(_));
         let shapes_unusable = matches!(self, Self::ShaclShapesUnusable(_));
+        let explanation_refused = matches!(self, Self::ExplanationNeedsEveryGraph);
         if let Self::Busy(detail) = self {
             let mut response = Self::ServiceUnavailable(detail).render(publications);
             response
@@ -254,6 +257,10 @@ impl ApiError {
             }
             Self::Unauthorized(detail, _) => (StatusCode::UNAUTHORIZED, detail),
             Self::Forbidden(detail) => (StatusCode::FORBIDDEN, detail),
+            Self::ExplanationNeedsEveryGraph => (
+                StatusCode::FORBIDDEN,
+                nrese_store::StoreError::ExplanationNeedsEveryGraph.to_string(),
+            ),
             Self::NotFound(detail) => (StatusCode::NOT_FOUND, detail),
             Self::Conflict(detail) | Self::ShaclShapesUnusable(detail) => {
                 (StatusCode::CONFLICT, detail)
@@ -284,6 +291,11 @@ impl ApiError {
             (
                 Cow::Borrowed("https://nrese.dev/problems/shacl-shapes-unusable"),
                 Cow::Borrowed("SHACL Shapes Unusable"),
+            )
+        } else if explanation_refused {
+            (
+                Cow::Borrowed("https://nrese.dev/problems/explanation-needs-every-graph"),
+                Cow::Borrowed("Explanation needs every graph"),
             )
         } else {
             kind(status)

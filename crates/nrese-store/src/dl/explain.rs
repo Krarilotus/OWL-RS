@@ -271,7 +271,7 @@ impl crate::StoreService {
         use nrese_rdf::NamedNodeRef;
         // Before any term is looked up: the refusal is the same whatever the statement, so
         // the reader can't tell a term of a hidden graph from one the store doesn't hold.
-        scope.require_all("an explanation under OWL 2 DL")?;
+        scope.require_explanation_access()?;
         let started = Instant::now();
         let snapshot = self.explanation_snapshot();
         let undecided = |why: String| {

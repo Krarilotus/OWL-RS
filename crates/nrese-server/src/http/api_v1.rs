@@ -526,6 +526,9 @@ pub async fn explain(
     raw: axum::extract::RawQuery,
 ) -> Result<Response, ApiError> {
     let access = guard::query_access(&state, &authenticated).await?;
+    if !access.reads_everything() {
+        return Err(ApiError::ExplanationNeedsEveryGraph);
+    }
     if !access.sees_inferred() {
         return Err(ApiError::forbidden(
             "explanations show inferred statements, which the requester doesn't see",
@@ -546,6 +549,10 @@ pub async fn explain(
     };
     let store = state.store();
     let scope = nrese_store::ReadScope::of(access.read.clone());
+    let map_error = |error| match error {
+        nrese_store::StoreError::ExplanationNeedsEveryGraph => ApiError::ExplanationNeedsEveryGraph,
+        error => super::sparql::map_query_error(&state.policy(), error),
+    };
     let param = |name: &str| {
         pairs
             .iter()
@@ -583,7 +590,7 @@ pub async fn explain(
         })
         .await
         .map_err(|error| ApiError::internal(error.to_string()))?
-        .map_err(|error| super::sparql::map_query_error(&state.policy(), error))?
+        .map_err(map_error)?
         .ok_or_else(|| ApiError::not_found("the statement doesn't hold"))?;
         let claim = super::sparql::claim_header(&answer.claim);
         let mut response = Json(Justified::from(answer)).into_response();
@@ -609,7 +616,7 @@ pub async fn explain(
     })
     .await
     .map_err(|error| ApiError::internal(error.to_string()))?
-    .map_err(|error| super::sparql::map_query_error(&state.policy(), error))?
+    .map_err(map_error)?
     .ok_or_else(|| ApiError::not_found("the statement doesn't hold"))?;
     let (steps, owl2_dl) = found;
     let claim = owl2_dl

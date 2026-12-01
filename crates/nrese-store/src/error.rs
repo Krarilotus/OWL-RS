@@ -128,6 +128,9 @@ pub enum StoreError {
     /// Graph-level access control refused the request; nothing of it is applied.
     #[error(transparent)]
     Forbidden(#[from] Refusal),
+    /// Statement explanation requires a grant to read every graph.
+    #[error("an explanation reads every graph, and the requester may read only some")]
+    ExplanationNeedsEveryGraph,
     /// A query's memory refusal as a reader of some graphs is told it
     /// (`Self::without_amounts`): the limit, not the bytes held and asked for. Its view's
     /// refusal, no limit either (`None`, `shared`: `crate::support::Reading::committed`).
@@ -300,6 +303,7 @@ impl StoreError {
             | Self::ShaclShapes(_)
             | Self::ShaclImportRefused
             | Self::Forbidden(_)
+            | Self::ExplanationNeedsEveryGraph
             | Self::Quarantine(_)
             | Self::FileParse { source: RdfParseError::Syntax(_), .. } => true,
             Self::SparqlEvaluation(_) => unreachable!("classified above"),
