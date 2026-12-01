@@ -217,7 +217,9 @@ type NativeResult<T> = Result<T, NativeError>;
 
 mod passed {
     /// Proof that a request's stop check passed: only [`Context::passed`] makes one, so a
-    /// shared cache that takes one is filled only by a request that was not stopped.
+    /// shared cache that takes one is filled only after a check that passed. It carries
+    /// neither the context nor the value: that the check is the building request's own and
+    /// comes after its build is held by the caller's order of calls, not by this type.
     pub(super) struct Passed(());
 
     impl super::Context<'_> {
