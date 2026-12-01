@@ -290,7 +290,7 @@ async fn run() -> Result<()> {
         );
         return Ok(());
     }
-    let replica = config.replication.mode == nrese_server::replication::ReplicationMode::Replica;
+    let replica = config.store.replica;
     if replica && cli.command == CliCommand::Serve {
         // A replica's start: the primary's image, if the data directory holds no store.
         if let Some(revision) =
@@ -302,10 +302,7 @@ async fn run() -> Result<()> {
         }
     }
     // The role is the store's before it opens: a replica takes no certificate at its open.
-    let store = StoreService::new(nrese_store::StoreConfig {
-        replica,
-        ..config.store.clone()
-    })?;
+    let store = StoreService::new(config.store.clone())?;
     default.apply(&store);
     if let CliCommand::Backup(dir) = &cli.command {
         let manifest = store

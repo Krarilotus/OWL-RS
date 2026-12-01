@@ -397,9 +397,10 @@ impl MutationPipeline {
                         violations: violations.at_least(),
                     }
                 } else {
-                    crate::ConsistencyStatus::NotAssessed
+                    crate::ConsistencyStatus::Consistent
                 };
-                materialisation.consistency = ConsistencyReport::of(status, Vec::new());
+                materialisation.consistency =
+                    ConsistencyReport::of(status.without_ql_assessment(false), Vec::new());
             }
             let ql_refusal = ql.and_then(|candidate| {
                 let base = PublicationBasis::ql_at(tx.base()).map(AsRef::as_ref);

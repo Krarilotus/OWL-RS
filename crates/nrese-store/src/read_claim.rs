@@ -304,9 +304,11 @@ impl StoreService {
             }
             Evidence::Printed { query, mut status } => {
                 status.regime = Some(
-                    super::Certificate::of(basis).map_or(nrese_sparql::Regime::Owl2Rl, |record| {
-                        nrese_sparql::Regime::of_ruleset(&record.state.ruleset)
-                    }),
+                    super::Certificate::of(basis)
+                        .filter(|record| record.uses_owl2_ql())
+                        .map_or(nrese_sparql::Regime::Owl2Rl, |_| {
+                            nrese_sparql::Regime::Owl2Ql
+                        }),
                 );
                 let reads = crate::dl::query::Reads::default();
                 crate::dl::query::certify_report(
@@ -413,8 +415,8 @@ impl StoreService {
         let dl_clash = matches!(claim.dl_verdict, Some(Verdict::Inconsistent));
         let lowers = claim.reported && (query.is_some() || printing.is_some());
         let skipped = lowers && ql_not_assessed && claim.regime.is_some();
-        if skipped && !clash && !base.held {
-            claim.consistency = ConsistencyStatus::NotAssessed;
+        if skipped {
+            claim.consistency = claim.consistency.without_ql_assessment(base.held);
         }
         let ql_reason = ql.and_then(|ql| match ql.decision {
             crate::ql_consistency::Decision::Inconsistent(_) => {

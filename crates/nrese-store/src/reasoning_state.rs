@@ -60,6 +60,15 @@ pub enum ConsistencyStatus {
 }
 
 impl ConsistencyStatus {
+    /// With the full OWL 2 QL assessment skipped, keep any rules verdict of a
+    /// clash and the status of a held publication.
+    pub(crate) fn without_ql_assessment(self, held: bool) -> Self {
+        match (self, held) {
+            (Self::Consistent | Self::Unknown, false) => Self::NotAssessed,
+            _ => self,
+        }
+    }
+
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Unknown => "unknown",

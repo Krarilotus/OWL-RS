@@ -1492,11 +1492,12 @@ impl StoreService {
             && record.uses_owl2_ql()
             && !self.assesses_ql(&record.state.ruleset)
         {
-            return match status {
-                Consistent => crate::ConsistencyStatus::NotAssessed,
-                Unknown if record.state.violations > 0 => record.state.consistency(),
+            let rules = match status {
+                Unknown if record.state.violations == 0 => return status,
+                Unknown => record.state.consistency(),
                 _ => status,
             };
+            return rules.without_ql_assessment(record.held);
         }
         let Some(certificate) = Certificate::of(snapshot).filter(|_| status == Consistent) else {
             return status;
@@ -3577,12 +3578,7 @@ impl StoreService {
         &self,
         program: nrese_reasoner::RuleProgram,
     ) -> nrese_reasoner::RuleProgram {
-        use nrese_reasoner::rulesets::Ruleset::Owl2Ql;
-        if program.base() == Some(Owl2Ql) {
-            program.with_closure_denials(!self.assesses_ql(Owl2Ql.name()))
-        } else {
-            program
-        }
+        self.config.program(program)
     }
 
     /// Whether the inferred stack is current for the supplied program under this store's

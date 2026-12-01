@@ -46,14 +46,8 @@ impl ReasonerService {
     /// materialised closure means. It changes exactly when a build or the user's rules
     /// derive something different for the same data. `None` without reasoning.
     pub fn semantics(&self) -> Option<String> {
-        self.config.materialised_program().map(|program| {
-            format!(
-                "{} v{} {:016x}",
-                program.name(),
-                crate::rulesets::SEMANTICS_VERSION,
-                program.fingerprint()
-            )
-        })
+        let program = self.config.materialised_program()?;
+        Some(program.describe_semantics(program.fingerprint()))
     }
 
     pub fn capabilities(&self) -> &[ReasonerCapability] {

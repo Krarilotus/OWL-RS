@@ -177,8 +177,8 @@ impl ServerConfig {
             ("reasoner.support_sets", store.support_sets.to_string()),
             (
                 "reasoner.semantics",
-                nrese_reasoner::ReasonerService::new(self.reasoner.clone())
-                    .semantics()
+                store
+                    .reasoning_semantics(&self.reasoner)
                     .unwrap_or_else(|| "(none)".to_owned()),
             ),
             ("policy.auth.mode", self.policy.auth.mode_name().to_owned()),
@@ -277,11 +277,12 @@ impl ServerConfig {
             parse_deployment_posture(source.get(names::DEPLOYMENT_POSTURE).as_deref())?;
         // Resolve all memory shares against one reading of the process's capacity.
         let machine = units::machine_memory_bytes();
-        let store = parse_store_config(source, machine)?;
+        let mut store = parse_store_config(source, machine)?;
         let reasoner = parse_reasoner_config(source)?;
         let policy = parse_policy_config(source, machine)?;
         let ai = parse_ai_config(source)?;
         let replication = replication_env::parse_replication_config(source)?;
+        store.replica = replication.mode == crate::replication::ReplicationMode::Replica;
         if replication.mode != crate::replication::ReplicationMode::Off
             && store.mode != nrese_store::StoreMode::OnDisk
         {

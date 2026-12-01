@@ -110,8 +110,8 @@ pub struct VersionResponse {
     pub reasoning_profile: &'static str,
     pub reasoning_read_model: &'static str,
     pub reasoning_semantic_tier: &'static str,
-    /// Ruleset, semantics version and fingerprint; changes exactly when this build's
-    /// closure differs. The contract: `docs/spec/reasoning-semantics.md`.
+    /// Ruleset, semantics version and configured reasoning fingerprint from the same
+    /// program and store settings that determine the primary's marker.
     pub reasoning_semantics: Option<String>,
     /// What a query without a dataset reads: `default` (the default graph) or `union`
     /// (the merge of all graphs).
@@ -294,6 +294,8 @@ pub fn build_ready_response(
 
 pub fn build_version_response(state: &AppState) -> VersionResponse {
     let posture = state.runtime_posture();
+    let pipeline = state.pipeline();
+    let store = pipeline.store().config();
     VersionResponse {
         service: "nrese-server",
         version: env!("CARGO_PKG_VERSION"),
@@ -306,8 +308,8 @@ pub fn build_version_response(state: &AppState) -> VersionResponse {
         reasoning_profile: posture.reasoning_profile,
         reasoning_read_model: posture.reasoning_read_model,
         reasoning_semantic_tier: posture.reasoning_semantic_tier,
-        reasoning_semantics: state.reasoner().semantics(),
-        default_graph: if state.store().config().union_default_graph {
+        reasoning_semantics: store.reasoning_semantics(pipeline.reasoner().config()),
+        default_graph: if store.union_default_graph {
             "union"
         } else {
             "default"

@@ -68,52 +68,12 @@ fn ql_assessment_off_admits_a_clash_outside_the_closure_checks() {
     }
 }
 
-/// Spec: with assessment off, the OWL 2 QL rule gate still checks the
-/// datatype of a literal under a range, even under the refuse policy.
-#[test]
-fn ql_assessment_off_refuses_an_ill_typed_literal_through_the_rules() {
-    let pipeline = pipeline(StoreConfig {
-        gates_undecided: UndecidedPolicy::Refuse,
-        ..crate::support::in_memory_store_config()
-    });
-    insert(
-        &pipeline,
-        ":d a owl:DatatypeProperty ; rdfs:range xsd:integer .",
-    )
-    .expect("range");
-    let result = insert(&pipeline, ":x :d \"abc\"^^xsd:integer .");
-    let Err(MutationError::Rejected(rejection)) = result else {
-        panic!("expected a rules refusal, got {result:?}");
-    };
-    assert_eq!(rejection.kind, RejectKind::Inconsistent);
-    let run = pipeline.last_reasoning_run().expect("refused delta report");
-    assert_eq!(run.consistency.verdict, "inconsistent");
-    assert_eq!(pipeline.store().consistency().as_str(), "not-assessed");
-}
-
-/// Spec: rebuilding an OWL 2 QL closure with assessment off counts
-/// the same rules denials as the rules gate and holds the publication.
-#[test]
-fn ql_assessment_off_rebuild_holds_a_disjoint_class_clash() {
-    let pipeline = pipeline(crate::support::in_memory_store_config());
-    let store = pipeline.store();
-    crate::support::load_past_the_pipeline(
-        store,
-        &format!("{PREFIXES}:A owl:disjointWith :B . :x a :A, :B ."),
-    );
-    assert_eq!(store.consistency().as_str(), "unknown");
-    let report = store.rematerialise(Ruleset::Owl2Ql).expect("rebuild");
-    assert_eq!(report.violations, 1);
-    assert_eq!(report.consistency.verdict, "inconsistent");
-    assert_eq!(store.consistency().as_str(), "inconsistent");
-    assert!(store.is_quarantined());
-    assert!(store.reasoning_is_current(Ruleset::Owl2Ql));
-}
-
-/// Spec: with assessment off, OWL 2 QL retains the closure's denials.
+/// Spec: with assessment off, OWL 2 QL retains the closure's denials even
+/// under the policy that refuses undecided writes.
 /// A guarded premise contributes to a clash only for a logical property.
 #[test]
 fn ql_assessment_off_keeps_denials_and_annotation_reading() {
+    let ill_typed_literal = ":x :p \"abc\"^^xsd:integer .";
     let cases = [
         (":A owl:disjointWith :B . :x a :A .", ":x a :B .", false),
         (
@@ -133,11 +93,7 @@ fn ql_assessment_off_keeps_denials_and_annotation_reading() {
             ":x :p :y .",
             true,
         ),
-        (
-            ":p rdfs:range xsd:integer .",
-            ":x :p \"abc\"^^xsd:integer .",
-            true,
-        ),
+        (":p rdfs:range xsd:integer .", ill_typed_literal, true),
     ];
     let mut failures = Vec::new();
     for (schema, fact, annotation_control) in cases {
@@ -147,7 +103,10 @@ fn ql_assessment_off_keeps_denials_and_annotation_reading() {
             &[""]
         };
         for &declaration in declarations {
-            let pipeline = pipeline(crate::support::in_memory_store_config());
+            let pipeline = pipeline(StoreConfig {
+                gates_undecided: UndecidedPolicy::Refuse,
+                ..crate::support::in_memory_store_config()
+            });
             insert(&pipeline, &format!("{schema} {declaration}")).expect("setup");
             let result = insert(&pipeline, fact);
             let expected = if declaration.is_empty() {
@@ -162,6 +121,14 @@ fn ql_assessment_off_keeps_denials_and_annotation_reading() {
             };
             if !expected {
                 failures.push(format!("{schema} {declaration} + {fact}: {result:?}"));
+            } else if declaration.is_empty() && fact == ill_typed_literal {
+                let run = pipeline.last_reasoning_run().expect("refused delta report");
+                assert_eq!(run.consistency.verdict, "inconsistent", "{fact}");
+                assert_eq!(
+                    pipeline.store().consistency().as_str(),
+                    "not-assessed",
+                    "{fact}"
+                );
             }
         }
     }
@@ -310,12 +277,20 @@ fn ql_assessment_open_restores_or_settles_repair_holds() {
         {
             let pipe = pipeline(config());
             crate::support::load_past_the_pipeline(pipe.store(), &format!("{PREFIXES}{clash}"));
+            if setting == Off {
+                assert_eq!(pipe.store().consistency().as_str(), "unknown");
+            }
             let report = pipe.store().rematerialise(Ruleset::Owl2Ql).unwrap();
             if setting == On {
                 assert_eq!(
                     report.violations, 0,
                     "the assessment alone found this clash"
                 );
+            } else {
+                assert_eq!(report.violations, 1);
+                assert_eq!(report.consistency.verdict, "inconsistent");
+                assert_eq!(pipe.store().consistency().as_str(), "inconsistent");
+                assert!(pipe.store().reasoning_is_current(Ruleset::Owl2Ql));
             }
             assert!(pipe.store().is_quarantined());
         }

@@ -1,6 +1,7 @@
 use std::path::PathBuf;
 
 use crate::error::{StoreError, StoreResult};
+use nrese_reasoner::{ReasonerConfig, RuleProgram};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum StoreMode {
@@ -503,6 +504,21 @@ impl StoreConfig {
     pub fn with_ql_consistency(mut self, setting: QlConsistency) -> Self {
         self.ql_consistency = setting;
         self
+    }
+
+    pub(crate) fn program(&self, program: RuleProgram) -> RuleProgram {
+        program.with_closure_denials(self.replica || self.ql_consistency == QlConsistency::Off)
+    }
+
+    /// The reasoning identity a primary writes to its marker with this configuration.
+    pub fn reasoning_semantics(&self, reasoner: &ReasonerConfig) -> Option<String> {
+        let program = self.program(reasoner.materialised_program()?);
+        let fingerprint = crate::reasoning_state::fingerprint(
+            &program,
+            self.hide_unnamed_classes,
+            self.equality_compact,
+        );
+        Some(program.describe_semantics(fingerprint))
     }
 
     pub fn validate(&self) -> StoreResult<()> {

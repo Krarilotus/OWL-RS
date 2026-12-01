@@ -181,6 +181,11 @@ impl RuleProgram {
         }
     }
 
+    /// The program and semantics version, with the supplied closure fingerprint.
+    pub fn describe_semantics(&self, fingerprint: u64) -> String {
+        format!("{} v{SEMANTICS_VERSION} {fingerprint:016x}", self.name())
+    }
+
     /// Identifies what the program derives: the built-in ruleset's fingerprint, and
     /// FNV-1a over [`SEMANTICS_VERSION`], the user rules' text, the relations their
     /// contexts compile to and the versions of the semantic parts they use, and the
