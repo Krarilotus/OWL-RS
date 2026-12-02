@@ -537,8 +537,10 @@ impl Rewriter<'_> {
             }
             Outcome::Rewritten(r) => r,
         };
-        for &term in &rewriting.unlisted {
-            let name = self.name(term);
+        // In the order of the text told, the same in every load order.
+        let mut unlisted: Vec<String> = rewriting.unlisted.iter().map(|&t| self.name(t)).collect();
+        unlisted.sort_unstable();
+        for name in unlisted {
             self.report.completeness.incomplete(
                 "ql",
                 format!(
@@ -846,14 +848,12 @@ impl Rewriter<'_> {
         decode(&self.unseen, self.snapshot, id)
     }
 
-    /// A term as a reason names it: a blank node as every blank node is (its label is the
-    /// store's), as the hazards order it.
+    /// A term as a reason names it: the text the hazards order it by.
     fn name(&self, t: u64) -> String {
-        match self.decode(t) {
-            Some(Term::BlankNode(_)) => nrese_owl::BLANK_NODE.to_owned(),
-            Some(term) => term.to_string(),
-            None => format!("term {t}"),
-        }
+        self.decode(t).map_or_else(
+            || nrese_owl::UNREADABLE.to_owned(),
+            |term| crate::ql::reader_text(term.as_ref()),
+        )
     }
 
     /// Notes that patterns under `node` (`place` says where) run without the rewriting,

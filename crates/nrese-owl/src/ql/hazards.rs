@@ -114,14 +114,15 @@ fn data_values(
     let mut found = Vec::new();
     for axiom in &ontology.axioms {
         poll.tick(1)?;
-        match axiom {
-            Axiom::HasKey(_, _, data) => found.extend(data),
-            Axiom::NegativeDataPropertyAssertion(p, ..) => found.push(*p),
-            Axiom::DisjointDataProperties(ps) => found.extend(ps),
-            _ => {}
-        }
-        if !least && !found.is_empty() {
-            return Ok(found.first().copied());
+        let properties = match axiom {
+            Axiom::HasKey(_, _, data) => data.as_slice(),
+            Axiom::NegativeDataPropertyAssertion(p, ..) => std::slice::from_ref(p),
+            Axiom::DisjointDataProperties(ps) => ps.as_slice(),
+            _ => &[],
+        };
+        match properties.first() {
+            Some(&p) if !least => return Ok(Some(p)),
+            _ => found.extend_from_slice(properties),
         }
     }
     if !found.is_empty() {

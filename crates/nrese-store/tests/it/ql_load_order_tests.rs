@@ -106,11 +106,12 @@ fn a_term_free_expression_names_none_of_its_members() {
     }
 }
 
-/// Spec (the blank rule and the value order, S2 and S3): where the reader leaves out or alters
-/// an axiom, the reason writes its diagnostic's terms by value, a blank node as every blank
-/// node is and a literal by its value. Two broken lists with blank heads, or two literals where
-/// OWL's vocabulary takes none, loaded in either order, tell the reader the same, compared
-/// raw, and name no blank node.
+/// Spec (the blank rule and the value order): where the reader leaves out or alters an axiom,
+/// the reason writes its diagnostic's terms as the reader is told them, every blank node alike
+/// at any depth, and is chosen by that text. Two broken lists with blank heads; two literals
+/// where OWL's vocabulary takes none, plain, differing only by language or by direction; and
+/// two triple terms two deep with blank nodes inside: each pair, loaded in either order, tells
+/// the reader the same, compared raw, and names no blank node.
 #[test]
 fn a_left_out_axiom_is_told_by_value() {
     let cases = [
@@ -119,7 +120,20 @@ fn a_left_out_axiom_is_told_by_value() {
             ":a owl:onProperty \"left\" .",
             ":a owl:onProperty \"right\" .",
         ),
+        (
+            ":a owl:onProperty \"a\"@en .",
+            ":a owl:onProperty \"a\"@fr .",
+        ),
+        (
+            ":a owl:onProperty \"x\"@en--ltr .",
+            ":a owl:onProperty \"x\"@en--rtl .",
+        ),
+        (
+            ":a owl:onProperty <<( _:s1 :q <<( _:t1 :r \"one\" )>> )>> .",
+            ":a owl:onProperty <<( _:s2 :q <<( _:t2 :r \"two\" )>> )>> .",
+        ),
     ];
+    let mut wrong = Vec::new();
     for (one, two) in cases {
         let orders = [
             format!("{one}\n{two}\n:x a :C ."),
@@ -134,12 +148,18 @@ fn a_left_out_axiom_is_told_by_value() {
             seen[0].contains("leaves out or alters"),
             "setup: {one} {two} must leave an axiom out: {seen:?}"
         );
-        assert_eq!(seen[0], seen[1], "the two load orders tell differently");
-        assert!(
-            !seen[0].contains("_:"),
-            "a reason names a blank node: {seen:?}"
-        );
+        if seen[0] != seen[1] {
+            wrong.push(format!(
+                "{one} {two}: the two load orders tell differently: {seen:?}"
+            ));
+        }
+        if seen.iter().any(|s| s.contains("_:")) {
+            wrong.push(format!(
+                "{one} {two}: a reason names a blank node: {seen:?}"
+            ));
+        }
     }
+    assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
 const DATA_PREFIXES: &str = "@prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .\n\
@@ -189,13 +209,31 @@ fn restriction(property: String, rest: &str) -> String {
 /// One random statement over a fixed vocabulary, in Turtle: QL axioms and the outside-profile
 /// ones a hazard names (universals, maximum cardinalities, unions, transitive and functional
 /// properties, class assertions into expressions), the members of one expression with no
-/// class or property (`_:free`), broken lists with blank heads (`_:bad0`, `_:bad1`), and
-/// literals where OWL's vocabulary takes none. Other blank nodes are written inline.
+/// class or property (`_:free`), broken lists with blank heads (`_:bad0`, `_:bad1`), literals
+/// where OWL's vocabulary takes none (plain, differing by language, by direction) and triple
+/// terms two deep with blank nodes inside there, and classes every individual is in. Other
+/// blank nodes are written inline.
 fn statement(random: &mut Lcg) -> String {
     let c = |random: &mut Lcg| format!(":C{}", random.below(CLASSES));
     let p = |random: &mut Lcg| format!(":p{}", random.below(PROPERTIES));
     let a = |random: &mut Lcg| format!(":a{}", random.below(INDIVIDUALS));
-    match random.below(15) {
+    match random.below(19) {
+        15 => {
+            let language = ["en", "fr"][random.below(2)];
+            format!("{} owl:onProperty \"a\"@{language} .", a(random))
+        }
+        16 => {
+            let direction = ["ltr", "rtl"][random.below(2)];
+            format!("{} owl:onProperty \"x\"@en--{direction} .", a(random))
+        }
+        17 => {
+            let (n, m) = (random.below(2), random.below(2));
+            format!(
+                "{} owl:onProperty <<( _:s{n} :q <<( _:t{m} :r \"{n}\" )>> )>> .",
+                a(random)
+            )
+        }
+        18 => format!("owl:Thing rdfs:subClassOf {} .", c(random)),
         12 => format!(
             "{} a _:free .\n_:free a owl:Class ; owl:complementOf owl:Nothing .",
             a(random)
@@ -239,13 +277,18 @@ fn statement(random: &mut Lcg) -> String {
     }
 }
 
-/// Everything a reader of every graph is told of each query on the vocabulary, and the store's
-/// undecided report: the reasons and the report raw, where the blank rule allows no blank
-/// node; elsewhere (rows, EXPLAIN) blank labels written `_:b`.
+/// Everything a reader of every graph is told of each query on the vocabulary (one class, two
+/// classes by two variables, one property), and the store's undecided report: the reasons and
+/// the report raw, where the blank rule allows no blank node; elsewhere (rows, EXPLAIN) blank
+/// labels written `_:b`.
 fn everything(store: &StoreService) -> String {
     let mut out = String::new();
     for i in 0..CLASSES {
         let query = format!("SELECT ?x WHERE {{ ?x a :C{i} }}");
+        out += &told(store, &query, ReadScope::All);
+    }
+    for i in 1..CLASSES {
+        let query = format!("SELECT ?x ?y WHERE {{ ?x a :C{} . ?y a :C{i} }}", i - 1);
         out += &told(store, &query, ReadScope::All);
     }
     for i in 0..PROPERTIES {

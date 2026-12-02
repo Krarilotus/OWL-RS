@@ -221,20 +221,20 @@ pub struct OntologyData<A: ?Sized> {
     pub anonymous: BTreeSet<Term>,
     /// DL-safe rules (`crate::rules`; not OWL 2), each with a [`Diagnostic::Rule`].
     pub rules: Vec<crate::rules::Rule>,
-    /// The least by IRI ([`keep_least_iri`]; from triples, else the first) of the restrictions
+    /// The least ([`keep_least`]; from triples, else the first) of the restrictions
     /// whose max cardinality (qualified or not; the only ones the RL
     /// rules read) isn't written as the RDF mapping writes it,
     /// `"n"^^xsd:nonNegativeInteger` with `n` canonical (`1`, not `01`; Turtle's `1` is an
     /// xsd:integer): read here by its value, but OWL 2 RL's rules (cls-maxc1/2,
     /// cls-maxqc1-4) name the mapping's literal, so they don't read it.
     pub noncanonical_cardinality: Option<Term>,
-    /// The least by IRI ([`keep_least_iri`]) of the empty `owl:intersectionOf` or
+    /// The least ([`keep_least`]) of the empty `owl:intersectionOf` or
     /// `owl:unionOf` lists, `owl:Thing` or
     /// `owl:Nothing` (OWL 2 Mapping to RDF, Tables 15 and 18), which OWL 2 RL's rules don't
     /// read: they build no rule from it, so no clash from an instance of the empty union, and
     /// where a rule names `owl:Thing` they see a blank node.
     pub empty_list: Option<Term>,
-    /// The least by IRI ([`keep_least_iri`]; from triples, else the first) of the data
+    /// The least ([`keep_least`]; from triples, else the first) of the data
     /// properties with a maximum written with a data range (`owl:onDataRange`,
     /// `rdfs:Literal` too), which OWL 2 RL's rules don't read: its range can't tell it from
     /// an unqualified maximum.
@@ -247,10 +247,9 @@ pub struct OntologyData<A: ?Sized> {
     /// The first list cell a statement outside its list names; the OWL 2 RL rules may equate
     /// it and read sequences the graph doesn't write.
     pub list_cell_outside: Option<Term>,
-    /// The value of each term a QL hazard may name, by id: an IRI's text, a literal's lexical
-    /// form with its language or datatype ([`value_text`]); none for a blank node. By it the
-    /// QL hazards choose which term a reason names, and order a diagnostic's text, the same in
-    /// every load order. Read only for the QL TBox ([`read_with_disjoint_reading`]), and only
+    /// The text a reader is told of each term a QL hazard may name, by id ([`QlTerms::text`],
+    /// [`UNREADABLE`]); none for a blank node. By it the QL hazards choose which term a reason
+    /// names, and order a diagnostic's text, the same in every load order. Read only for the QL TBox ([`read_with_disjoint_reading`]), and only
     /// for the terms a reason may name (`crate::ql::nameable`; a member's individual is none);
     /// `None` where it wasn't, and the hazards then follow the id order.
     pub values: Option<BTreeMap<Term, String>>,
@@ -299,7 +298,7 @@ impl BuiltinProperties {
 /// The order in which a choice among terms is made ([`OntologyData::term_key`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum TermKey<'a> {
-    /// By value ([`OntologyData::values`] read).
+    /// By the text a reader is told ([`OntologyData::values`] read).
     Value(&'a str),
     /// By id ([`OntologyData::values`] not read).
     Id(Term),
@@ -324,9 +323,8 @@ impl<A: AssertionEvidence + ?Sized> OntologyData<A> {
         }
     }
 
-    /// `t` written by its [`Self::term_key`], for ordering texts that hold terms: its value,
-    /// its id zero-padded, or every blank node alike, as a reader is told it (a blank node's
-    /// label is the store's).
+    /// `t` written by its [`Self::term_key`], for ordering texts that hold terms: the text a
+    /// reader is told ([`QlTerms::text`]), or its id zero-padded where none was read.
     pub(crate) fn term_text(&self, t: Term) -> String {
         match self.term_key(t) {
             TermKey::Value(value) => value.to_owned(),
@@ -480,28 +478,58 @@ impl<A: AssertionEvidence + ?Sized> OntologyData<A> {
 
 /// Reads the ontology of `statements` (any graphs, the union of them).
 pub fn read(statements: &[Statement], terms: &dyn Terms) -> Ontology {
-    read_rdf(statements, &[], terms, true, DisjointReading::Canonical)
+    read_rdf(
+        statements,
+        &[],
+        terms,
+        None,
+        true,
+        DisjointReading::Canonical,
+    )
 }
 
 /// [`read`], its SHACL rule ([`Ontology::shacl`]) over `beside` and `statements` as one source:
 /// a conclusion's read beside its premise's statements, which are read for nothing else.
 pub fn read_beside(statements: &[Statement], beside: &[Statement], terms: &dyn Terms) -> Ontology {
-    read_rdf(statements, beside, terms, false, DisjointReading::Canonical)
+    read_rdf(
+        statements,
+        beside,
+        terms,
+        None,
+        false,
+        DisjointReading::Canonical,
+    )
+}
+
+/// The terms of the QL read ([`read_with_disjoint_reading`]), each with the text a reader is
+/// told of it: must return `nrese_sparql::ql::reader_text`, the text its reasons print.
+pub trait QlTerms: Terms {
+    /// The text a reader is told of `term`; `None` where the source can't give the term back,
+    /// which a reader is told as [`UNREADABLE`].
+    fn text(&self, term: Term) -> Option<String>;
 }
 
 /// Reads as in [`read`] (a stored ontology, membership checked), with the given reading of
-/// repeated disjoint operands, for the QL TBox: with the value of each term its hazards may
-/// name ([`Ontology::values`], `crate::ql::nameable`), by which they choose one.
+/// repeated disjoint operands, for the QL TBox: with the text of each term its hazards may
+/// name ([`Ontology::values`], `crate::ql::nameable`), by which they choose one, and its
+/// slots kept by that text.
 pub fn read_with_disjoint_reading(
     statements: &[Statement],
     beside: &[Statement],
-    terms: &dyn Terms,
+    terms: &impl QlTerms,
     disjoint_reading: DisjointReading,
 ) -> Ontology {
-    let mut ontology = read_rdf(statements, beside, terms, true, disjoint_reading);
+    let mut ontology = read_rdf(
+        statements,
+        beside,
+        terms,
+        Some(terms),
+        true,
+        disjoint_reading,
+    );
     let values = crate::ql::nameable(&ontology)
         .into_iter()
-        .filter_map(|t| Some((t, value_text(terms, t)?)))
+        .filter_map(|t| Some((t, told(terms, t)?)))
         .collect();
     ontology.values = Some(values);
     ontology
@@ -510,32 +538,30 @@ pub fn read_with_disjoint_reading(
 /// How a reader is told every blank node, whichever it is: its label is the store's.
 pub const BLANK_NODE: &str = "a blank node";
 
-/// `t`'s value, one text per value: an IRI's text; a literal's lexical form, quoted (`"` and
-/// `\` escaped), with `@` and its language or `^^` and its datatype; `None` for a blank node.
-/// An IRI never starts with `"`, so no IRI's text is a literal's.
-fn value_text(terms: &dyn Terms, t: Term) -> Option<String> {
-    if let Some(iri) = terms.iri_text(t) {
-        return Some(iri);
-    }
-    if !terms.is_literal(t) {
+/// How a reader is told a term the source can't give back ([`QlTerms::text`]).
+pub const UNREADABLE: &str = "an unreadable term";
+
+/// `t` as a reader is told it ([`QlTerms::text`], [`UNREADABLE`]); `None` for a blank node,
+/// which is never named.
+fn told(terms: &dyn QlTerms, t: Term) -> Option<String> {
+    if terms.kind(t) == TermKind::Blank {
         return None;
     }
-    let lexical = terms.lexical(t).unwrap_or_default();
-    let quoted = lexical.replace('\\', "\\\\").replace('"', "\\\"");
-    Some(match terms.language(t) {
-        Some(language) => format!("\"{quoted}\"@{language}"),
-        None => format!("\"{quoted}\"^^{}", terms.datatype(t).unwrap_or_default()),
-    })
+    Some(terms.text(t).unwrap_or_else(|| UNREADABLE.to_owned()))
 }
 
-/// `t` kept in `slot` where its IRI is less than that of the term there, a term without one
-/// (a blank node) after every IRI: of several, the one kept is the same in every load order
-/// where any has an IRI ([`OntologyData::noncanonical_cardinality`], `empty_list`,
+/// `t` kept in `slot` where it is less than the term there: on the QL read (`text`) by the
+/// text a reader is told ([`told`]), else by IRI; a blank node, or a term without an IRI
+/// where it is by IRI, after every other. Of several, the one kept is the same in every load
+/// order where any is named ([`OntologyData::noncanonical_cardinality`], `empty_list`,
 /// `qualified_data_max`).
-fn keep_least_iri(terms: &dyn Terms, slot: &mut Option<Term>, t: Term) {
+fn keep_least(terms: &dyn Terms, text: Option<&dyn QlTerms>, slot: &mut Option<Term>, t: Term) {
     let key = |t: Term| {
-        let iri = terms.iri_text(t);
-        (iri.is_none(), iri)
+        let named = match text {
+            Some(text) => told(text, t),
+            None => terms.iri_text(t),
+        };
+        (named.is_none(), named)
     };
     if slot.is_none_or(|kept| key(t) < key(kept)) {
         *slot = Some(t);
@@ -546,16 +572,19 @@ fn read_rdf(
     statements: &[Statement],
     beside: &[Statement],
     terms: &dyn Terms,
+    text: Option<&dyn QlTerms>,
     membership: bool,
     disjoint_reading: DisjointReading,
 ) -> Ontology {
-    read_within(
+    read_stored(
         statements,
         beside,
         terms,
+        text,
         membership,
         disjoint_reading,
         &|| false,
+        None,
     )
     .expect("an unstopped read")
 }
@@ -573,6 +602,7 @@ pub fn read_within(
         statements,
         beside,
         terms,
+        None,
         membership,
         disjoint_reading,
         stop,
@@ -604,6 +634,7 @@ pub fn read_counted(statements: &[Statement], terms: &dyn Terms) -> (Ontology, R
         statements,
         &[],
         terms,
+        None,
         true,
         DisjointReading::Canonical,
         &|| false,
@@ -613,10 +644,12 @@ pub fn read_counted(statements: &[Statement], terms: &dyn Terms) -> (Ontology, R
     (ontology, work.into_inner())
 }
 
+#[expect(clippy::too_many_arguments, reason = "the read's source and settings")]
 fn read_stored(
     statements: &[Statement],
     beside: &[Statement],
     terms: &dyn Terms,
+    text: Option<&dyn QlTerms>,
     membership: bool,
     disjoint_reading: DisjointReading,
     stop: &dyn Fn() -> bool,
@@ -625,6 +658,7 @@ fn read_stored(
     let mut poll = Poll::new(stop)?;
     let vocabulary = Vocabulary::new(&|iri| terms.iri(iri));
     let mut reader = Reader::new(terms, vocabulary);
+    reader.text = text;
     reader.subjects.counter = counter;
     reader.disjoint_reading = disjoint_reading;
     for &statement in statements {
@@ -1201,6 +1235,9 @@ struct Reader<'a> {
     /// read: [`Self::is_builtin_annotation`] meets them on every assertion.
     builtin_annotations: ([Option<Term>; 9], Option<Term>),
     terms: &'a dyn Terms,
+    /// The QL read's terms ([`read_with_disjoint_reading`]): its slots kept by the text a
+    /// reader is told ([`keep_least`]). `None` on every other read.
+    text: Option<&'a dyn QlTerms>,
     context: ReadingContext,
     /// Per subject: (predicate, object, graph).
     subjects: Subjects<'a>,
@@ -1424,6 +1461,7 @@ impl<'a> Reader<'a> {
                 terms.iri("http://www.w3.org/2002/07/owl#versionIRI"),
             ),
             terms,
+            text: None,
             context: ReadingContext::new(terms),
             subjects: Subjects::default(),
             by_predicate: FastMap::default(),
@@ -2082,7 +2120,7 @@ impl<'a> Reader<'a> {
             // Mapping to RDF, Tables 15 and 18), which the rules don't read
             // ([`Ontology::empty_list`]). The other short lists keep their form, which no
             // OWL 2 RL check takes.
-            keep_least_iri(self.terms, &mut self.empty_list, operand);
+            keep_least(self.terms, self.text, &mut self.empty_list, operand);
         }
         Some(ClassRead::Set(members, union))
     }
@@ -2221,7 +2259,12 @@ impl<'a> Reader<'a> {
             // to none.
             let max = [reader.v.owl_max_cardinality, reader.v.owl_max_qualified];
             if max.contains(&predicate) && !mapped {
-                keep_least_iri(reader.terms, &mut reader.noncanonical_cardinality, node);
+                keep_least(
+                    reader.terms,
+                    reader.text,
+                    &mut reader.noncanonical_cardinality,
+                    node,
+                );
             }
             Some(parsed)
         };
@@ -2263,7 +2306,12 @@ impl<'a> Reader<'a> {
                     let filler = self.one(node, v.owl_on_data_range)?;
                     let range = self.range(filler)?;
                     if qualified == v.owl_max_qualified {
-                        keep_least_iri(self.terms, &mut self.qualified_data_max, property);
+                        keep_least(
+                            self.terms,
+                            self.text,
+                            &mut self.qualified_data_max,
+                            property,
+                        );
                     }
                     return Some(ClassRead::Ready(make(n?, property, range)));
                 }
