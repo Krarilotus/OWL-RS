@@ -1272,6 +1272,16 @@ const STEPS: usize = 30;
 /// compared: the fresh rewriting asks its probes again, which the kept one answers from
 /// its cache; the fresh one asks fewer than the limit allows, so no probe is left unasked
 /// on either side and warmth can't change the rewriting (probe warmth pinned).
+///
+/// One more history runs past the ring of notes ([`NOTES`]): `3 * NOTES` commits, each
+/// noted, read only after its first commit, after commit `2 * NOTES` (the notes of the
+/// first `NOTES` commits since gone, so no chain leads from the readers' entries) and after
+/// its last (a chain within the ring), with the snapshot held from its start. Its first
+/// `NOTES` commits change memberships and ordinary statements, those up to the read after
+/// commit `2 * NOTES` ordinary ones alone, the rest any. So at that read the schema's core
+/// and equality flag are those the readers read, and the notes the ring keeps touch no
+/// expression: the memberships the evicted commits changed reach it only by its reading
+/// every expression afresh.
 #[test]
 fn a_kept_rewriting_reads_as_a_fresh_one_over_random_histories() {
     let seed: u64 = std::env::var("NRESE_QL_HISTORY_SEED")
@@ -1297,7 +1307,9 @@ fn a_kept_rewriting_reads_as_a_fresh_one_over_random_histories() {
     let readers = [None, Some(supported("g0")), Some(supported("g1"))].map(|a| a.map(Arc::new));
     let mut wrong = Vec::new();
     let mut reads = 0;
-    for history in 1..=HISTORIES {
+    for history in 1..=HISTORIES + 1 {
+        let long = history > HISTORIES;
+        let steps = if long { 3 * NOTES } else { STEPS };
         let mut state = (seed + history).wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
         let mut below = |n: usize| {
             state ^= state >> 12;
@@ -1358,9 +1370,10 @@ fn a_kept_rewriting_reads_as_a_fresh_one_over_random_histories() {
         expressions.sort_unstable();
         drop(snapshot);
         let members: Vec<TermId> = individuals.iter().chain(&reserved).copied().collect();
-        // One random change: 6 in 10 a membership, else an ordinary or a schema statement.
-        let change = |below: &mut dyn FnMut(usize) -> usize| {
-            let kind = below(10);
+        // One random change of a kind in `kinds`: 0 to 5 a membership, 6 and 7 an ordinary
+        // statement, 8 and 9 a schema one.
+        let change = |below: &mut dyn FnMut(usize) -> usize, kinds: std::ops::Range<usize>| {
+            let kind = kinds.start + below(kinds.len());
             let mut pick = |of: &[TermId]| of[below(of.len())];
             let graph = pick(&graphs);
             let (s, p, o) = match kind {
@@ -1386,26 +1399,35 @@ fn a_kept_rewriting_reads_as_a_fresh_one_over_random_histories() {
         };
         let kept = Arc::new(QlRewriting::new(closure));
         let mut held = engine.snapshot();
-        for step in 0..STEPS {
+        for step in 0..steps {
+            let kinds = match long {
+                true if step < NOTES => 0..8,
+                true if step <= 2 * NOTES => 6..8,
+                _ => 0..10,
+            };
             let mut tx = engine.transaction();
             for _ in 0..1 + below(3) {
-                let quad = change(&mut below);
+                let quad = change(&mut below, kinds.clone());
                 if !tx.insert_encoded(quad) {
                     tx.remove_encoded(quad);
                 }
             }
             match below(10) {
-                0 => tx.commit().map(drop),
+                0 if !long => tx.commit().map(drop),
                 _ => kept.commit(tx).map(drop),
             }
             .unwrap();
-            if below(5) < 2 {
+            let skipped = match long {
+                true => ![0, 2 * NOTES, steps - 1].contains(&step),
+                false => below(5) < 2,
+            };
+            if skipped {
                 continue;
             }
             let published = engine.snapshot();
             let budget = Arc::new(nrese_exec::Budget::unlimited());
             let mut private = engine.speculative_over(&published, budget).unwrap();
-            let quad = change(&mut below);
+            let quad = change(&mut below, 0..10);
             if has(&published, quad) {
                 private.try_remove_encoded(quad).unwrap();
             } else {
@@ -1455,7 +1477,7 @@ fn a_kept_rewriting_reads_as_a_fresh_one_over_random_histories() {
                     }
                 }
             }
-            if below(3) == 0 {
+            if !long && below(3) == 0 {
                 held = published;
             }
         }
