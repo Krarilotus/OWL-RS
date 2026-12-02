@@ -459,41 +459,40 @@ const OPEN_CLAUSE: [&str; 12] = [
     "self-disjoint-merge",
 ];
 
-/// Spec: the settled verdict takes no side where the semantics page is silent: on every
-/// witness of the open clause it is unresolved. Each witness's verdict is reported by name.
+/// Spec: where the semantics page is silent the settled verdict takes no side, and the store
+/// keeps its present verdict: on every witness of the open clause the settled verdict is
+/// unresolved and the warm, cold and reopened writers refuse the edit, so a change in the
+/// writers' verdict there fails this test. Each witness's outcome is reported by name.
 #[test]
-fn prepared_writes_settled_verdict_is_unresolved_where_an_edit_gives_a_clash_a_new_member() {
-    let rules = rl().config().materialised_program().unwrap();
-    let config = StoreConfig {
-        hide_unnamed_classes: true,
-        equality_compact: false,
-        ..StoreConfig::in_memory()
-    };
-    let verdicts: Vec<_> = (OPEN_CLAUSE.iter())
+fn prepared_writes_refuse_an_edit_giving_a_clash_a_new_member_left_unresolved() {
+    let outcomes: Vec<(&str, Result<_, String>)> = (OPEN_CLAUSE.iter())
         .map(|&name| {
-            let (setup, edit) = witness(name);
-            let store = fill(config.clone(), &setup, &rules);
-            (name, settled(&store, &edit, &rules))
+            let outcome = std::panic::catch_unwind(|| witness_verdicts(name));
+            (name, outcome.map_err(panic_text))
         })
         .collect();
-    for (name, verdict) in &verdicts {
-        eprintln!("witness {name}: settled {verdict:?}");
+    for (name, outcome) in &outcomes {
+        eprintln!("witness {name}: {outcome:?}");
     }
-    let sided: Vec<_> = (verdicts.iter())
-        .filter(|(_, verdict)| *verdict != Settled::Unresolved)
+    let wrong: Vec<String> = (outcomes.iter())
+        .filter(|(_, outcome)| *outcome != Ok(([false; 3], Settled::Unresolved)))
+        .map(|(name, outcome)| format!("witness {name}: {outcome:?}"))
         .collect();
     assert!(
-        sided.is_empty(),
-        "{} of {} witnesses get a side: {sided:?}",
-        sided.len(),
-        verdicts.len()
+        wrong.is_empty(),
+        "{} of {} witnesses are not refused by all three writers with the settled verdict \
+         unresolved:\n{}",
+        wrong.len(),
+        OPEN_CLAUSE.len(),
+        wrong.join("\n")
     );
 }
 
 /// Known open faults (scripts/lib/known-faults.tsv), one test a witness so the nightly names each
 /// one still open. The writers refuse the witness's edit (a change there is the product's, and
-/// fails with its own message), the settled verdict takes no side, and the test fails with the
-/// open question. Run alone by the nightly tier; a pass is red there.
+/// fails with its own message here and fails the open-clause test above), the settled verdict
+/// takes no side, and the test fails with the open question. Run alone by the nightly tier; a
+/// pass is red there.
 fn replay_open_clause_witness(name: &str) {
     let (writers, verdict) = witness_verdicts(name);
     assert_eq!(
