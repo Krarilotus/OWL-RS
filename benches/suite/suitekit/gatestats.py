@@ -221,11 +221,11 @@ def upper_percent(reading: dict, within_step: bool = False) -> float | None:
     has scaled the floor to the units); None where it bounds nothing: under two units, below the counter's step.
     A discrete counter (under four distinct units: its ties are the step's) is bounded at least one step above its
     mean, the quantisation; None where its step is unknown. WITHIN_STEP: the sampling part of a reading within the
-    counter's step, whose quantisation the caller bounds by the step itself: neither exclusion applies, but it
-    needs three units (two tied ones with no floor would cover under 95 %)."""
+    counter's step, whose quantisation the caller bounds by the step itself: neither exclusion applies (a limit:
+    two tied units with no floor cover about 94 %, not 95 %, a loss just above a step near 3 %)."""
     n = reading.get("units") or 0
     mean = reading.get("mean_log")
-    if n < (3 if within_step else 2) or mean is None or not within_step and reading.get("below_resolution"):
+    if n < 2 or mean is None or not within_step and reading.get("below_resolution"):
         return None
     sd = max(reading["sample_sd"], reading.get("floor", 0.0))
     bound = mean + t_ppf(0.95, n - 1) * sd / math.sqrt(n)
