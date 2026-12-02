@@ -34,6 +34,7 @@ mod mutation_safety_tests;
 mod ql_assertion_tests;
 mod ql_consistency_setting_tests;
 mod ql_consistency_tests;
+mod ql_load_order_tests;
 mod ql_rewriting_tests;
 mod ql_scope_member_tests;
 mod ql_top_property_tests;

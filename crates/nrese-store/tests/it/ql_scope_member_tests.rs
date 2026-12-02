@@ -36,7 +36,7 @@ const QUERIES: &[&str] = &[
 
 /// A store under `owl2-ql`, the QL settings at their defaults, loaded from the one TriG
 /// document `data`.
-fn store(data: &str) -> Arc<StoreService> {
+pub(crate) fn store(data: &str) -> Arc<StoreService> {
     let store = StoreService::new(StoreConfig::in_memory()).unwrap();
     let dir = tempfile::tempdir().unwrap();
     let file = dir.path().join("data.trig");
@@ -115,7 +115,7 @@ fn reader() -> ReadScope {
 }
 
 /// `text` with every blank-node label written `_:b`.
-fn stable(text: &str) -> String {
+pub(crate) fn stable(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut chars = text.chars().peekable();
     while let Some(c) = chars.next() {
@@ -132,7 +132,7 @@ fn stable(text: &str) -> String {
 }
 
 /// Everything the reader of `scope` is told of `query`, raw.
-fn told(store: &StoreService, query: &str, scope: ReadScope) -> String {
+pub(crate) fn told(store: &StoreService, query: &str, scope: ReadScope) -> String {
     let text = format!("{QUERY_PREFIXES}{query}");
     let mut request = SparqlQueryRequest::new(&text, scope);
     request.solutions_format = SolutionsResultFormat::Tsv;
@@ -211,7 +211,11 @@ fn compare(form: &str, stores: &[(&str, Arc<StoreService>)]) -> Vec<String> {
 /// Runs `queries` as the reader on each of `stores` (a name and its store), all equal in
 /// the reader's graphs; prints everything; returns the `query: first against other` pairs
 /// that differ with labels written `_:b`.
-fn compare_on(form: &str, stores: &[(&str, Arc<StoreService>)], queries: &[&str]) -> Vec<String> {
+pub(crate) fn compare_on(
+    form: &str,
+    stores: &[(&str, Arc<StoreService>)],
+    queries: &[&str],
+) -> Vec<String> {
     let mut differ = Vec::new();
     for query in queries {
         let seen: Vec<(&str, String)> = stores

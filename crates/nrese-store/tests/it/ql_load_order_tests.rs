@@ -1,0 +1,210 @@
+//! Load-order invariance of an OWL 2 QL read: the same statements, loaded in another order,
+//! give their terms other dictionary ids, and must tell a reader the same rows, status,
+//! reasons, QL report and EXPLAIN, and the store the same undecided report. Blank-node labels
+//! are compared written `_:b` ([`stable`]): a label is the store's, not the data's.
+
+use nrese_store::{ReadScope, StoreService};
+
+use super::ql_scope_member_tests::{compare_on, stable, store, told};
+
+/// Spec (scope invariance): two outside-profile class assertions, each on its own property; a
+/// graph the reader can't read that mentions the second's individual, property and filler,
+/// loaded first or last, tells the reader nothing.
+#[test]
+fn the_hidden_graph_loaded_first_or_last_tells_the_reader_the_same() {
+    let readable = ":a1 a [ a owl:Restriction ; owl:onProperty :p1 ; owl:allValuesFrom :X ] .\n\
+                    :a2 a [ a owl:Restriction ; owl:onProperty :p2 ; owl:allValuesFrom :Y ] .\n\
+                    :b a :X .";
+    let hidden = ":closed { :a2 :seen :g . :p2 :seen :g . :Y :seen :g . }";
+    let differ = compare_on(
+        "hidden graph first or last",
+        &[
+            ("A", store(readable)),
+            (
+                "B, hidden graph last",
+                store(&format!("{readable}\n{hidden}")),
+            ),
+            (
+                "B, hidden graph first",
+                store(&format!("{hidden}\n{readable}")),
+            ),
+        ],
+        &["SELECT ?x WHERE { ?x a :X }", "SELECT ?x WHERE { ?x a :Y }"],
+    );
+    assert!(differ.is_empty(), "{differ:#?}");
+}
+
+/// Spec: a completeness reason names no blank node: a blank node's label is the store's, and
+/// which blank node an axiom has first follows the load order. Here an anonymous individual
+/// is asserted into an enumeration, an expression with no class or property of its own.
+#[test]
+fn a_reason_never_names_a_blank_node() {
+    let store = store("_:x a [ a owl:Class ; owl:oneOf ( :i ) ] .\n:b a :X .");
+    let text = told(&store, "SELECT ?x WHERE { ?x a :X }", ReadScope::All);
+    eprintln!("{text}");
+    let reasons: Vec<&str> = text
+        .lines()
+        .filter(|line| line.trim_start().starts_with("reason") || line.contains("ql reason"))
+        .collect();
+    assert!(
+        !reasons.is_empty(),
+        "setup: the case must give a reason:\n{text}"
+    );
+    let blank: Vec<&&str> = reasons.iter().filter(|line| line.contains("_:")).collect();
+    assert!(blank.is_empty(), "reasons naming a blank node: {blank:#?}");
+}
+
+const DATA_PREFIXES: &str = "@prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .\n\
+                             @prefix xsd: <http://www.w3.org/2001/XMLSchema#> .\n";
+
+const CLASSES: usize = 4;
+const PROPERTIES: usize = 3;
+const INDIVIDUALS: usize = 4;
+
+/// `seed` varied by `NRESE_FUZZ_SEED` (a number) for sweeps over many seeds; without it, the
+/// same cases on every run.
+fn fuzz(seed: u64) -> u64 {
+    let fuzz: u64 = std::env::var("NRESE_FUZZ_SEED")
+        .ok()
+        .and_then(|value| value.trim().parse().ok())
+        .unwrap_or(0);
+    seed ^ fuzz.wrapping_mul(0x9e37_79b9_7f4a_7c15)
+}
+
+/// A small deterministic generator (the tests need no randomness crate).
+struct Lcg(u64);
+
+impl Lcg {
+    fn below(&mut self, n: usize) -> usize {
+        self.0 = self
+            .0
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        ((self.0 >> 33) % n as u64) as usize
+    }
+
+    /// `items` in a random order.
+    fn shuffled<T: Clone>(&mut self, items: &[T]) -> Vec<T> {
+        let mut out = items.to_vec();
+        for i in (1..out.len()).rev() {
+            out.swap(i, self.below(i + 1));
+        }
+        out
+    }
+}
+
+/// An `owl:Restriction` on `property`, with `rest` its other property, written inline.
+fn restriction(property: String, rest: &str) -> String {
+    format!("[ a owl:Restriction ; owl:onProperty {property} ; {rest} ]")
+}
+
+/// One random statement over a fixed vocabulary, in Turtle, its blank nodes written inline:
+/// QL axioms and the outside-profile ones a hazard names (universals, maximum cardinalities,
+/// unions, transitive and functional properties, class assertions into expressions).
+fn statement(random: &mut Lcg) -> String {
+    let c = |random: &mut Lcg| format!(":C{}", random.below(CLASSES));
+    let p = |random: &mut Lcg| format!(":p{}", random.below(PROPERTIES));
+    let a = |random: &mut Lcg| format!(":a{}", random.below(INDIVIDUALS));
+    match random.below(12) {
+        0 => format!("{} rdfs:subClassOf {} .", c(random), c(random)),
+        1 => {
+            let (sub, p, f) = (c(random), p(random), c(random));
+            let r = restriction(p, &format!("owl:someValuesFrom {f}"));
+            format!("{sub} rdfs:subClassOf {r} .")
+        }
+        2 => {
+            let (x, p, f) = (a(random), p(random), c(random));
+            let r = restriction(p, &format!("owl:allValuesFrom {f}"));
+            format!("{x} a {r} .")
+        }
+        3 => format!("{} a owl:TransitiveProperty .", p(random)),
+        4 => format!("{} a owl:FunctionalProperty .", p(random)),
+        5 => {
+            let (sub, p, f) = (c(random), p(random), c(random));
+            let r = restriction(p, &format!("owl:allValuesFrom {f}"));
+            format!("{sub} rdfs:subClassOf {r} .")
+        }
+        6 => format!("{} a {} .", a(random), c(random)),
+        7 => format!("{} {} {} .", a(random), p(random), a(random)),
+        8 => format!("{} rdfs:subPropertyOf {} .", p(random), p(random)),
+        9 => {
+            let (sub, p) = (c(random), p(random));
+            let r = restriction(p, "owl:maxCardinality \"1\"^^xsd:nonNegativeInteger");
+            format!("{sub} rdfs:subClassOf {r} .")
+        }
+        10 => format!("{} owl:inverseOf {} .", p(random), p(random)),
+        _ => {
+            let (x, l, r) = (a(random), c(random), c(random));
+            format!("{x} a [ a owl:Class ; owl:unionOf ( {l} {r} ) ] .")
+        }
+    }
+}
+
+/// Everything a reader of every graph is told of each query on the vocabulary, and the store's
+/// undecided report, blank labels written `_:b`.
+fn everything(store: &StoreService) -> String {
+    let mut out = String::new();
+    for i in 0..CLASSES {
+        let query = format!("SELECT ?x WHERE {{ ?x a :C{i} }}");
+        out += &told(store, &query, ReadScope::All);
+    }
+    for i in 0..PROPERTIES {
+        let query = format!("SELECT ?x ?y WHERE {{ ?x :p{i} ?y }}");
+        out += &told(store, &query, ReadScope::All);
+    }
+    out += &format!("undecided report: {:?}\n", store.undecided_report());
+    stable(&out)
+}
+
+/// Spec (load-order invariance): a small store with QL and outside-profile axioms, its
+/// statements loaded in three orders (as drawn, reversed, shuffled), tells a reader of every
+/// graph the same rows, status, reasons, QL report and EXPLAIN, and gives the same undecided
+/// report. Eight cases a seed; `NRESE_FUZZ_SEED` varies them. A differing case is reported with
+/// its first differing line and the data of both orders.
+#[test]
+fn a_ql_store_tells_the_same_in_every_load_order() {
+    let mut differ = Vec::new();
+    for case in 1..=8u64 {
+        let mut random = Lcg(fuzz(case));
+        let count = 4 + random.below(6);
+        let drawn: Vec<String> = (0..count).map(|_| statement(&mut random)).collect();
+        let reversed: Vec<String> = drawn.iter().rev().cloned().collect();
+        let shuffled = random.shuffled(&drawn);
+        let orders = [
+            ("as drawn", drawn),
+            ("reversed", reversed),
+            ("shuffled", shuffled),
+        ];
+        let seen: Vec<(&str, String, String)> = orders
+            .iter()
+            .map(|(name, order)| {
+                let data = format!("{DATA_PREFIXES}{}", order.join("\n"));
+                let text = everything(&store(&data));
+                (*name, data, text)
+            })
+            .collect();
+        let (first, first_data, first_text) = &seen[0];
+        for (name, data, text) in &seen[1..] {
+            if text == first_text {
+                continue;
+            }
+            let line = (text.lines().zip(first_text.lines()))
+                .find(|(a, b)| a != b)
+                .map(|(a, b)| format!("{first}: {b}\n{name}: {a}"))
+                .unwrap_or_else(|| "the texts differ in length".to_owned());
+            differ.push(format!(
+                "case {case}, {first} against {name}:\n{line}\n--- {first}:\n{first_data}\n\
+                 --- {name}:\n{data}"
+            ));
+        }
+    }
+    for d in &differ {
+        eprintln!("=== {d}\n");
+    }
+    assert!(
+        differ.is_empty(),
+        "{} orders differ:\n{}",
+        differ.len(),
+        differ.join("\n\n")
+    );
+}
