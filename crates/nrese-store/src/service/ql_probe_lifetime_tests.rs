@@ -54,7 +54,8 @@ fn long() -> String {
 /// A reader holds the publication its first read answered from (the nine witnesses'
 /// pattern, then the long query); the rewriting is switched off and on, and a query runs on
 /// the new publication. Expected: the held reader's long query answers as it did before,
-/// from its own publication's kept answers (`:a`, no bound reached).
+/// from its own publication's kept answers (`:a`, no bound reached), asking the data nothing
+/// (a rewriting shared with the new publication would have to ask its questions again).
 #[test]
 fn a_reader_holding_a_publication_keeps_its_answers_across_the_rewriting_started_anew() {
     let store = StoreService::new(StoreConfig {
@@ -93,21 +94,29 @@ fn a_reader_holding_a_publication_keeps_its_answers_across_the_rewriting_started
             .map(|row| row.unwrap().get("x").unwrap().to_string())
             .collect();
         rows.sort();
-        (rows, report.limits, format!("{:?}", report.completeness))
+        let answer = (rows, report.limits, format!("{:?}", report.completeness));
+        (answer, report.checks)
     };
     read(&format!("SELECT ?x WHERE {{ {} }}", nine()));
-    let before = read(&long());
+    let (before, _) = read(&long());
     assert_eq!(
         (&before.0, &before.1),
         (&vec!["<http://e/a>".to_owned()], &Vec::<&str>::new()),
         "the held reader's long query, its nine answers kept: {before:?}"
+    );
+    // Both of its reads kept their answers: read again now, it asks nothing.
+    assert_eq!(
+        read(&long()),
+        (before.clone(), 0),
+        "the held reader's long query read again"
     );
     store.set_ql_rewriting(QlRewritingMode::Off);
     store.set_ql_rewriting(QlRewritingMode::On);
     store.execute_query_str(&long()).unwrap();
     assert_eq!(
         read(&long()),
-        before,
-        "the held reader's long query after the rewriting was started anew"
+        (before, 0),
+        "the held reader's long query after the rewriting was started anew: its answer and \
+         the questions it asked of the data"
     );
 }

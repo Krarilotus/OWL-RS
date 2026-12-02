@@ -1,8 +1,9 @@
 //! What the QL rewriting asked of the data (docs/design/ql-rewriting.md §3) is kept for a
 //! publication and those that follow it with the same rewriting, never across a publication
-//! that starts it anew: the rewriting switched off and on, its closure changed, or the
-//! `owl2-dl` mode switched on and off. A query read after such a change answers as on a
-//! store opened on the same data.
+//! that starts it anew: the rewriting switched off and on, its closure changed, the
+//! `owl2-dl` mode switched on and off, or other rules registered and the original
+//! registration restored. A query read after such a change answers as on a store opened on
+//! the same data.
 
 use crate::ql_rewriting_tests::store;
 use nrese_reasoner::rulesets::Ruleset;
@@ -105,7 +106,9 @@ fn a_query_after_the_rewriting_switched_off_and_on_answers_as_a_store_opened_on_
     });
 }
 
-/// Across the closure changed to `owl2-rl` and back to `owl2-ql` on the same data.
+/// Across the closure changed to `owl2-rl` and back to `owl2-ql` on the same data. A guard,
+/// not a red: `owl2-rl`'s axioms change the inferred stack, so the first publication's
+/// snapshot identity can't come back and even a rewriting shared across the change passes.
 #[test]
 fn a_query_after_the_closure_changed_and_back_answers_as_a_store_opened_on_its_data() {
     after("the closure changed to owl2-rl and back", |store| {
@@ -121,5 +124,15 @@ fn a_query_after_the_dl_mode_switched_on_and_off_answers_as_a_store_opened_on_it
     after("the owl2-dl mode switched on and off", |store| {
         store.use_dl(true, false);
         store.use_dl(false, false);
+    });
+}
+
+/// Across other rules registered (the stack read as stored, no rewriting for its queries) and
+/// the original registration restored, with no write: neither changes the snapshot identity.
+#[test]
+fn a_query_after_other_rules_registered_and_restored_answers_as_a_store_opened_on_its_data() {
+    after("RDFS registered and the registration cleared", |store| {
+        store.use_reasoning_rules(Some(Ruleset::Rdfs.into()));
+        store.use_reasoning_rules(None);
     });
 }
