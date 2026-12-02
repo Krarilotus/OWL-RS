@@ -31,6 +31,13 @@ def harness_body(ran: Path, listed: str = "http_fuzz_tests::random_requests: tes
             f"  '--list --ignored') printf '%s' '{ignored}' ;;\n  *) echo \"$@\" > '{ran.as_posix()}' ;;\nesac\n")
 
 
+def outside(test: unittest.TestCase, root: Path) -> Path:
+    """An output directory of the campaign's own, outside its checkout ROOT, removed after TEST."""
+    out = Path(tempfile.mkdtemp(prefix="fuzz-out-"))
+    test.addCleanup(shutil.rmtree, out, True)
+    return out
+
+
 def executable(path: Path, body: str) -> Path:
     path.write_text("#!/bin/sh\n" + body, newline="\n")
     path.chmod(0o755)
@@ -56,7 +63,7 @@ class BuildDiagnostics(unittest.TestCase):
             root = Path(directory)
             campaign = campaign_checkout(root, "nrese-engine:lib:witness\n")
             executable(root / "scripts/cargo-guarded.sh", f"printf '%s\\n' '{diagnostic}' >&2\nexit 101\n")
-            out = root / "out"
+            out = outside(self, root)
             done = subprocess.run([shutil.which("bash"), campaign.as_posix(), "0", out.as_posix()],
                                   env=isolation.environment(), capture_output=True, text=True, timeout=10)
             self.assertIn(diagnostic, done.stderr)
@@ -86,7 +93,8 @@ class TestHarness(unittest.TestCase):
                    f"[ $(wc -l < '{calls.as_posix()}') -le 2 ] && echo 100 || echo 999999\n")
         env = isolation.environment()
         env["PATH"] = str(bin_dir) + os.pathsep + env["PATH"]
-        return subprocess.run([shutil.which("bash"), campaign.as_posix(), "1", (root / "out").as_posix()],
+        self.out = outside(self, root)
+        return subprocess.run([shutil.which("bash"), campaign.as_posix(), "1", self.out.as_posix()],
                               env=env, capture_output=True, text=True, timeout=30)
 
     def test_the_harness_runs_when_the_crate_s_program_is_listed_after_it(self):
@@ -101,7 +109,7 @@ class TestHarness(unittest.TestCase):
             done = self.campaign(root, messages)
             self.assertIn("DONE runs=1 seeds=1 failures=0", done.stdout, done.stdout + done.stderr)
             self.assertEqual(ran.read_text().split(), ["http_fuzz_tests::", "-q"])
-            out = root / "out"
+            out = self.out
             self.assertEqual((out / "build-nrese-server-it.json").read_text().splitlines(), messages)
             self.assertEqual((out / "binaries.txt").read_text(), f"nrese-server:it {harness.as_posix()}\n")
 
@@ -170,10 +178,38 @@ class ListGrammar(unittest.TestCase):
                 campaign = campaign_checkout(root, text)
                 built = root / "built"
                 executable(root / "scripts/cargo-guarded.sh", f"touch '{built.as_posix()}'\nexit 0\n")
-                done = subprocess.run([shutil.which("bash"), campaign.as_posix(), "0", (root / "out").as_posix()],
+                done = subprocess.run([shutil.which("bash"), campaign.as_posix(), "0", outside(self, root).as_posix()],
                                       env=isolation.environment(), capture_output=True, text=True, timeout=10)
                 self.assertEqual(done.returncode, 2, "SPEC refused")
                 self.assertIn("fuzz-targets.txt:1:", done.stderr)
+                self.assertFalse(built.exists(), "SPEC nothing built")
+
+
+@unittest.skipUnless(shutil.which("bash"), "the campaign runs in Bash")
+class OutputDirectory(unittest.TestCase):
+    def test_an_output_directory_not_the_campaign_s_own_is_refused_before_anything_is_written(self):
+        """2 Dec 2026: the campaign copied its list into OUT; OUT=scripts/lib truncated the
+        list itself and the campaign ran nothing and exited 0; two campaigns on one OUT overwrote each other's
+        copy. Spec: a campaign runs with an output directory of its own: one inside the checkout, or one that
+        isn't empty (another campaign's included), is refused (2) before anything is written or built."""
+        text = "nrese-engine:lib:witness\n"
+        for where in ("inside the checkout", "not empty"):
+            with self.subTest(where=where), tempfile.TemporaryDirectory(prefix="fuzz-out-dir-") as directory:
+                root = Path(directory)
+                campaign = campaign_checkout(root, text)
+                built = root / "built"
+                executable(root / "scripts/cargo-guarded.sh", f"touch '{built.as_posix()}'\nexit 0\n")
+                if where == "inside the checkout":
+                    out = root / "scripts/lib"
+                else:
+                    out = outside(self, root)
+                    (out / "campaign.claim").write_text("")
+                before = sorted(p.name for p in out.iterdir())
+                done = subprocess.run([shutil.which("bash"), campaign.as_posix(), "0", out.as_posix()],
+                                      env=isolation.environment(), capture_output=True, text=True, timeout=10)
+                self.assertEqual(done.returncode, 2, f"SPEC refused\n{done.stdout}{done.stderr}")
+                self.assertEqual((root / "scripts/lib/fuzz-targets.txt").read_text(), text, "SPEC the list intact")
+                self.assertEqual(sorted(p.name for p in out.iterdir()), before, "SPEC nothing written")
                 self.assertFalse(built.exists(), "SPEC nothing built")
 
 

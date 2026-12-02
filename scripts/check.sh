@@ -107,6 +107,9 @@ export CARGO_BUILD_WARNINGS=deny
 [ "$mode" = --changed ] && mode=commit
 guarded=scripts/cargo-guarded.sh
 declare -a results=()
+# The temporary files and directories this run made, removed however it ends (an `exit` deep in a step too).
+declare -a temps=()
+trap 'rm -rf -- "${temps[@]}"' EXIT
 step() {
   local name=$1
   shift
@@ -399,19 +402,22 @@ run_seeds() {
 # Cargo no longer builds fail here, the line named. The list is read once, into a copy both the check and the
 # runs read: the lines checked are the lines run, whatever changes the file meanwhile.
 run_targets() {
-  local what=$1 list=$2 seeds=$3 copy code
+  local what=$1 list=$2 seeds=$3
   shift 3
   [ $# -gt 0 ] || return 0
-  copy=$(mktemp -d) || return 2
-  if cat -- "$list" > "$copy/${list##*/}"; then
-    listed_targets "$what" "$list" "$copy/${list##*/}" "$seeds" "$@"
-    code=$?
-  else
-    echo "$what: the list $list is refused (can't read it)" >&2
-    code=2
-  fi
-  rm -rf -- "${copy:?}"
-  return $code
+  snapshot_of "$list" || { echo "$what: the list $list is refused (can't read it)" >&2; return 2; }
+  listed_targets "$what" "$list" "$snapshot" "$seeds" "$@"
+}
+
+# A private copy of LIST, read once, at $snapshot (its own directory, the same file name). A reader runs on
+# a checkout nothing else edits; the copy keeps what a step checks and what it runs one read of the list even
+# so. It goes with the run (temps).
+snapshot_of() {
+  local dir
+  dir=$(mktemp -d) || return 2
+  temps+=("$dir")
+  snapshot=$dir/${1##*/}
+  cat -- "$1" > "$snapshot"
 }
 
 # run_targets on its copy (COPY) of the list LIST.
@@ -476,12 +482,13 @@ listed_targets() {
   return $code
 }
 
-# The crates whose state-explorer targets (scripts/lib/explorer-targets.txt) a change of the given
-# crates runs: each listed crate that is one of them or depends on one (dependents_of). Fails (2)
-# where the list is refused or can't be read (its one parser, scripts/lib/target_list.py) or the
-# dependents can't be told.
+# The crates whose state-explorer targets (LIST: quick's copy of scripts/lib/explorer-targets.txt, which
+# its run then reads too) a change of the given crates runs: each listed crate that is one of them or
+# depends on one (dependents_of). Fails (2) where the list is refused (its one parser,
+# scripts/lib/target_list.py) or the dependents can't be told.
 explorer_crates() {
-  local list=scripts/lib/explorer-targets.txt dependents lines
+  local list=$1 dependents lines
+  shift
   local -a listed=()
   lines=$(python scripts/lib/target_list.py lines "$list") || { echo "the list $list is refused" >&2; return 2; }
   mapfile -t listed < <(printf '%s\n' "$lines" | cut -f1 | grep . | sort -u)
@@ -760,7 +767,7 @@ if [[ $mode =~ ^(windows|push|quick|nightly)$ ]] && [ -z "${NRESE_ON_BUILD_HOST:
   . scripts/lib/gate-key.sh
   list=$(mktemp)
   where=$(mktemp)
-  trap 'rm -f "$list" "$where"' EXIT
+  temps+=("$list" "$where")
   if [ "$mode" = push ] || [ "$mode" = quick ]; then
     changed_files push > "$list" || { echo "the range $push_base..$push_commit isn't all here: fetch first" >&2; exit 2; }
   elif [ "$mode" = windows ]; then
@@ -934,11 +941,12 @@ case "$mode" in
     step "generated views" run_tests --empty fail --in it generated_views nrese-server
     if [ ${#changed[@]} -gt 0 ]; then
       step seeds run_seeds 1 "${changed[@]}"
-      if ! found=$(explorer_crates "${changed[@]}"); then
+      # One read of the explorer list: the crates found and the lines run come from the same copy.
+      if ! snapshot_of scripts/lib/explorer-targets.txt || ! found=$(explorer_crates "$snapshot" "${changed[@]}"); then
         step explorer false  # its targets couldn't be told (above): never a pass that ran none
       elif [ -n "$found" ]; then
         mapfile -t explored <<< "$found"
-        step explorer run_targets "explorer tests" scripts/lib/explorer-targets.txt "" "${explored[@]}"
+        step explorer listed_targets "explorer tests" scripts/lib/explorer-targets.txt "$snapshot" "" "${explored[@]}"
       fi
       # Push's checks that build no test, on every crate change as push has them: the lock files, the
       # test-only features, and each changed crate compiled on its own (push's dependents are built by

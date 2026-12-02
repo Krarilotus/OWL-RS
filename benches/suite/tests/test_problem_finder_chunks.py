@@ -174,7 +174,7 @@ class SweepResume(unittest.TestCase):
         inventory.start()
         self.addCleanup(inventory.stop)
         # The rows the tests write are this selection's, as a sweep under it records them.
-        (self.out / "selection.txt").write_text("c:t:f\n", encoding="utf-8")
+        (self.out / "selection.txt").write_text("c:t:f = f\n", encoding="utf-8")
 
     def sweep_with(self, commands):
         """The sweep, each seed's test a capped chunk (budget 1.2 s) of the given command; by
@@ -242,18 +242,20 @@ class SweepResume(unittest.TestCase):
         (a cap reached at the target's cap is the sweep's setting, not a finding)."""
         def verdict(rows, chosen="1-2"):
             (self.out / "results.tsv").write_text(rows, encoding="utf-8")
-            return subprocess.run([sys.executable, str(ROOT / "scripts/seed-sweep.py"), "--targets",
-                                   str(self.args.targets), "verdict", str(self.out), "--seeds", chosen],
-                                  capture_output=True, text=True).returncode
+            return self.verdict_of(chosen).returncode
         self.assertEqual(verdict("1\tc:t\tok\t1.0\t8192\n2\tc:t\tFAILED(101)\t1.0\t8192\n"), 1)
         self.assertEqual(verdict("1\tc:t\tok\t1.0\t8192\n2\tc:t\tINTERRUPTED\t1.0\t8192\n"), 1)
         self.assertEqual(verdict("1\tc:t\tok\t1.0\t8192\n"), 1)  # seed 2 never ran
         self.assertEqual(verdict("1\tc:t\tok\t1.0\t8192\n", "2-1"), 1)  # no seed: nothing judged
         self.assertEqual(verdict("1\tc:t\tok\t1.0\t8192\n2\tc:t\tCAP-REACHED\t3.0\t8192\n"), 0)
 
-    def verdict_of(self) -> subprocess.CompletedProcess:
-        return subprocess.run([sys.executable, str(ROOT / "scripts/seed-sweep.py"), "--targets", str(self.args.targets),
-                               "verdict", str(self.out), "--seeds", "1-4"], capture_output=True, text=True)
+    def verdict_of(self, chosen="1-4") -> SimpleNamespace:
+        """The chunk's verdict, in process: its inventory is the harness's stand-in (self.listed)."""
+        out = io.StringIO()
+        with redirect_stdout(out):
+            code = sweep.verdict(SimpleNamespace(out=str(self.out), targets=self.args.targets, seeds=chosen, first="",
+                                                 memory_mib=self.args.memory_mib))
+        return SimpleNamespace(returncode=code, stdout=out.getvalue())
 
     def no_seed_runs(self):
         """A sweep chunk that must stop before its first seed: the capped run fails the test if it starts."""
@@ -275,7 +277,7 @@ class SweepResume(unittest.TestCase):
         self.listed = ("f: test\ng: test\n", "")
         code, out = self.no_seed_runs()
         self.assertEqual(code, 2, "SPEC another selection")
-        self.assertIn("another selection (now added: c:t:g; gone: none)", out)
+        self.assertIn("another selection (now added: c:t:g = g; gone: none)", out)
         done = self.verdict_of()
         self.assertEqual(done.returncode, 1, "SPEC another selection's verdict")
         self.assertIn("another selection", done.stdout)
@@ -290,7 +292,37 @@ class SweepResume(unittest.TestCase):
         recorded.unlink()
         self.sweep_with({})
         self.assertTrue(recorded.is_file(), "SPEC recorded")
-        self.assertEqual(recorded.read_text(encoding="utf-8"), "c:t:f\n", "SPEC recorded")
+        self.assertEqual(recorded.read_text(encoding="utf-8"), "c:t:f = f\n", "SPEC recorded")
+
+    def test_a_filter_that_now_matches_another_test_is_another_selection(self):
+        """2 Dec 2026: the record held each filter's text; a resumed sweep in a checkout where
+        the same prefix matched one more test kept the old rows, ran no seed, and its verdict passed. Spec: the
+        record holds the tests each line resolves to; a resume that now resolves another runs no seed, and its
+        verdict is red."""
+        (self.out / "selection.txt").unlink()
+        self.sweep_with({})  # seeds 1-4 pass, f alone
+        self.listed = ("f: test\nf_too: test\n", "")
+        code, out = self.no_seed_runs()
+        self.assertEqual(code, 2, f"SPEC another selection\n{out}")
+        self.assertIn("another selection", out)
+        self.assertEqual(self.verdict_of().returncode, 1, "SPEC its verdict")
+
+    def test_a_record_is_never_seen_half_written(self):
+        """2 Dec 2026: the record was created, then written; a sweep reading it in between saw an empty record,
+        and one stopped in between left it empty. Spec: a record that can't be written whole leaves none."""
+        recorded = self.out / "selection.txt"
+        recorded.unlink()
+        real = open
+
+        def stops_writing(path, mode="r", *args, **kwargs):
+            opened = real(path, mode, *args, **kwargs)
+            if set(mode) & set("wxa"):  # any file the sweep opens to write
+                opened.close()
+                raise OSError("stopped before the record was written")
+            return opened
+        with patch.object(sweep, "open", stops_writing, create=True), self.assertRaises(OSError):
+            self.no_seed_runs()
+        self.assertFalse(recorded.exists(), "SPEC no half record")
 
     def test_of_two_sweeps_starting_on_one_directory_the_first_record_decides(self):
         """Sol's fix check of 2 Dec 2026: two sweeps under different selections started on one empty directory;

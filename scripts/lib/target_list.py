@@ -2,6 +2,8 @@
 """A target list's grammar (scripts/lib/fuzz-targets.txt, scripts/lib/explorer-targets.txt): the one parser,
 with one set of refusals, that every reader uses: the suite's contract, scripts/check.sh (push and quick),
 scripts/fuzz-campaign.sh and scripts/seed-sweep.py. A list it refuses, or can't read, runs nothing anywhere.
+Every reader assumes a checkout nothing else edits while it runs, and an output directory of its own; it reads
+the list once and checks and runs that one read.
 
 A run line is `crate:target:filter`, then at most ` memory_mib=N` (N > 0: a seed sweep's cap for the target).
 The crate is a package's name; the target `lib` (the unit tests) or an integration test's name; the filter a

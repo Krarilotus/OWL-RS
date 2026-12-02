@@ -7,20 +7,31 @@
 #
 #   NRESE_FUZZ_SEED=<seed> cargo test --release -p <crate> --test <target> -- <test>
 #
-#   scripts/fuzz-campaign.sh [HOURS] [OUT_DIR]     (default 2 hours, ./fuzz-out)
+#   scripts/fuzz-campaign.sh [HOURS] [OUT_DIR]     (default 2 hours, a new directory under $TMPDIR)
 #
-# Runs niced; the release test binaries are built once through cargo-guarded.sh.
+# Runs niced; the release test binaries are built once through cargo-guarded.sh. A campaign runs on a
+# checkout nothing else edits, with an output directory of its own: OUT_DIR lies outside the checkout
+# and is empty or new, and the campaign claims it before writing anything (exit 2 otherwise).
 set -u
 cd "$(dirname "$0")/.."
 hours="${1:-2}"
-out="${2:-fuzz-out}"
-mkdir -p "$out"
+if [ $# -ge 2 ]; then
+  out=$2
+  mkdir -p -- "$out" || exit 2
+else
+  out=$(mktemp -d "${TMPDIR:-/tmp}/fuzz-out.XXXXXX") || exit 2
+  echo "output directory: $out"
+fi
+whole=$(cd -- "$out" && pwd -P) || exit 2
+case "$whole/" in "$(pwd -P)"/*) echo "the output directory $out lies inside the checkout: give one outside it" >&2; exit 2 ;; esac
+[ -z "$(ls -A -- "$out")" ] || { echo "the output directory $out isn't empty: give a new one" >&2; exit 2; }
+( set -C; : > "$out/campaign.claim" ) 2> /dev/null || { echo "another campaign claimed $out first" >&2; exit 2; }
 deadline=$(( $(date +%s) + ${hours%.*} * 3600 ))
 
 # The test binaries (crate:target) and, per binary, the tests in it that draw random cases (one a
 # line of the list, read by its one parser, scripts/lib/target_list.py, which refuses a malformed list
-# before anything is built): each binary is built and run once a seed. The list is read once, into
-# OUT/fuzz-targets.txt, which the check below reads too: the lines checked are the lines run.
+# before anything is built): each binary is built and run once a seed. The list is read once, into the
+# campaign's own OUT/fuzz-targets.txt, which the check below reads too: the lines checked are the lines run.
 python=${NRESE_PYTHON:-$(command -v python3 || command -v python)}
 list=$out/fuzz-targets.txt
 cat -- scripts/lib/fuzz-targets.txt > "$list" || { echo "the list scripts/lib/fuzz-targets.txt is refused (can't read it)" >&2; exit 2; }

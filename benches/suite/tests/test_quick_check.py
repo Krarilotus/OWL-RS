@@ -152,8 +152,14 @@ CARGO = """#!/bin/sh
 echo "cargo $*" >> "$CALLS"
 case "$1" in
   metadata) echo '{"packages":[{"name":"alpha"},{"name":"beta"},{"name":"gamma"},{"name":"nrese-server"}]}' ;;
-  nextest) [ -n "${HAS_NEXTEST:-}" ] || exit 1 ;;
-  tree) case "${TREE_FAILS:-}" in 1|"$3") exit 101 ;; esac
+  nextest) [ -n "${HAS_NEXTEST:-}" ] || exit 1
+    # NEXTEST_GONE_DURING_SEEDS: the required nextest is gone once the seeds' copy of their list exists.
+    if [ -n "${NEXTEST_GONE_DURING_SEEDS:-}" ] && [ "$2" = --version ]; then
+      if ls "$TMPDIR"/tmp.*/fuzz-targets.txt > /dev/null 2>&1; then echo "cargo-nextest 0.0.1"
+      else echo "cargo-nextest $NRESE_NEXTEST_REQUIRED"; fi
+    fi ;;
+  tree) [ -z "${EDIT_EXPLORER:-}" ] || printf '%s\\n' "$EDIT_EXPLORER" > scripts/lib/explorer-targets.txt
+    case "${TREE_FAILS:-}" in 1|"$3") exit 101 ;; esac
     case "$3" in alpha) printf 'alpha v0.1.0\\nbeta v0.1.0\\n' ;; *) printf '%s v0.1.0\\n' "$3" ;; esac ;;
 esac
 exit 0
@@ -416,6 +422,30 @@ class QuickTier(unittest.TestCase):
         self.assertEqual((code, steps.get("seeds", 0) != 0), (1, True), f"SPEC the line read is checked\n{out}")
         self.assertIn("alpha:lib:gone: selects no test", out)
         self.assertFalse([c for c in calls if "seed=" in c], f"SPEC before any seed\n{calls}")
+
+    def test_the_explorer_lines_found_are_the_lines_run(self):
+        # Spec (2 Dec 2026): quick found the explorer's crates in one read of its list and ran
+        # them from another; beta's row, replaced by an alpha row while the dependents were looked up, found beta
+        # and ran nothing. One read: beta's explorer test runs.
+        path = self.repo / "scripts/lib/explorer-targets.txt"
+        original = path.read_text()
+        try:
+            code, steps, calls, out = self.tier("quick", ALPHA, HAS_NEXTEST="1", EDIT_EXPLORER="alpha:lib:random_walk")
+        finally:
+            path.write_text(original, newline="\n")
+        self.assertEqual((steps.get("explorer"), bool([c for c in calls if "test(explore::)" in c])), (0, True),
+                         f"SPEC the lines found run\n{out}\n{calls}")
+
+    def test_a_run_that_ends_inside_a_step_leaves_no_copy_of_a_list(self):
+        # Spec (2 Dec 2026): the seeds' copy of their list was removed at the step's end, and a run ended
+        # inside it (the required nextest gone: exit 3, no verdict) left it in the temporary directory. Every
+        # temporary file and directory goes with the run, however it ends.
+        tmp = self.root / f"tmp-{QuickTier.runs + 1}"
+        tmp.mkdir()
+        code, steps, calls, out = self.tier("quick", ALPHA, HAS_NEXTEST="1", NRESE_NEXTEST_REQUIRED="0.9.146",
+                                            NEXTEST_GONE_DURING_SEEDS="1", TMPDIR=tmp.as_posix())
+        self.assertEqual(code, 3, f"the run ends inside the seeds step\n{out}")
+        self.assertEqual(sorted(p.name for p in tmp.iterdir()), [], "SPEC nothing left")
 
     def test_an_explorer_list_its_parser_refuses_fails_its_step(self):
         # Spec (Sol's fix check of 2 Dec 2026): the explorer list's crates come from the one parser too; its
