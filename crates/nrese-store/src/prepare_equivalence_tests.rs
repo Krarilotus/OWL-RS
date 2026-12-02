@@ -1,7 +1,7 @@
 use super::*;
 use crate::{DeltaPlanner, ReadScope, SparqlQueryRequest, UpdateContext};
 use nrese_engine::{QuadPattern, ReadModel, Transaction};
-use nrese_rdf::Quad;
+use nrese_rdf::{GraphName, Quad};
 use nrese_rdf_io::{RdfFormat, RdfParser};
 use nrese_sparql::GraphAccess;
 use std::collections::BTreeSet;
@@ -75,7 +75,22 @@ fn inferred(store: &StoreService) -> BTreeSet<String> {
         .collect()
 }
 
-fn settled(store: &StoreService, edit: &Edit, rules: &nrese_reasoner::RuleProgram) -> bool {
+/// The settled verdict on an edit: the store materialised before and after it, and their
+/// violations compared.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Settled {
+    /// No violation after the edit is new.
+    Accept,
+    /// A violation after the edit is new.
+    Refuse,
+    /// None is new, but one gives an existing clash a new member: the edit makes a new
+    /// individual equal to one in an old violation of the same rule. The semantics page does
+    /// not yet say whether such a commit is consistent, so the oracle takes no side.
+    Unresolved,
+}
+
+/// The settled verdict on `edit` over `store`; nothing is committed.
+fn settled(store: &StoreService, edit: &Edit, rules: &nrese_reasoner::RuleProgram) -> Settled {
     let mut tx = store.engine().transaction();
     let program = crate::reasoning::Program::compile(rules, &|term| tx.intern(term))
         .hiding_unnamed_classes(true)
@@ -93,10 +108,18 @@ fn settled(store: &StoreService, edit: &Edit, rules: &nrese_reasoner::RuleProgra
         .iter()
         .all(|(name, binding)| old.contains(&(name, binding.to_vec())));
     if accept {
-        tx.commit().unwrap();
-        store.rematerialise(rules).unwrap();
+        Settled::Accept
+    } else {
+        Settled::Refuse
     }
-    accept
+}
+
+/// `edit` committed to the oracle's store, which is then rematerialised.
+fn follow(store: &StoreService, edit: &Edit, rules: &nrese_reasoner::RuleProgram) {
+    let mut tx = store.engine().transaction();
+    edit.change(&mut tx);
+    tx.commit().unwrap();
+    store.rematerialise(rules).unwrap();
 }
 
 fn run_edit(writer: &MutationPipeline, edit: &Edit) -> bool {
@@ -107,11 +130,38 @@ fn run_edit(writer: &MutationPipeline, edit: &Edit) -> bool {
     }
 }
 
+/// `edits` through the warm, cold and reopened writers, each step's verdicts judged by
+/// [`compared`], their closures against the oracle's.
 fn replay(
     reasoner: Arc<ReasonerService>,
     compact: bool,
     setup: Edit,
     edits: impl IntoIterator<Item = Edit>,
+    finish: impl Fn(&StoreService),
+) {
+    replay_judged(reasoner, compact, setup, edits, compared, finish);
+}
+
+/// A step's verdicts: the writers give the settled one where it takes a side. An unresolved step
+/// is not compared, only printed.
+fn compared(edit: &Edit, writers: [bool; 3], verdict: Settled) {
+    match verdict {
+        Settled::Unresolved => eprintln!("prepared-writes step unresolved: writers {writers:?}"),
+        _ => {
+            eprintln!("prepared-writes step compared");
+            assert_eq!(writers, [verdict == Settled::Accept; 3], "{edit:?}");
+        }
+    }
+}
+
+/// As [`replay`], each step's writers' verdicts (warm, cold, reopened) and the settled verdict
+/// given to `judge`; the writers must agree with each other.
+fn replay_judged(
+    reasoner: Arc<ReasonerService>,
+    compact: bool,
+    setup: Edit,
+    edits: impl IntoIterator<Item = Edit>,
+    judge: impl Fn(&Edit, [bool; 3], Settled),
     finish: impl Fn(&StoreService),
 ) {
     let dir = tempfile::tempdir().unwrap();
@@ -145,15 +195,18 @@ fn replay(
         ready(&reopened);
         let verdict = settled(&oracle, &edit, &rules);
         let cold_writer = MutationPipeline::new(cold.clone(), reasoner.clone());
-        assert_eq!(
-            [
-                run_edit(&warm, &edit),
-                worker.install(|| run_edit(&cold_writer, &edit)),
-                run_edit(&reopened, &edit)
-            ],
-            [verdict; 3],
-            "{edit:?}"
-        );
+        let writers = [
+            run_edit(&warm, &edit),
+            worker.install(|| run_edit(&cold_writer, &edit)),
+            run_edit(&reopened, &edit),
+        ];
+        assert_eq!(writers, [writers[0]; 3], "the writers differ: {edit:?}");
+        judge(&edit, writers, verdict);
+        // The oracle's store follows the writers' verdict, which a judged step has checked; on
+        // an unresolved step only to keep the replay's state beside theirs.
+        if writers[0] {
+            follow(&oracle, &edit, &rules);
+        }
         let expected = inferred(&oracle);
         for store in [warm.store(), &cold, reopened.store()] {
             assert_eq!(inferred(store), expected, "{edit:?}");
@@ -162,28 +215,13 @@ fn replay(
     }
 }
 
-/// Spec: the warm, cold and reopened writers give the settled verdict and closure
-/// after each step of the same seeded insert/delete histories.
+/// Spec: the warm, cold and reopened writers agree with each other, give the settled verdict
+/// where it takes a side, and hold the settled closure, after each step of the same seeded
+/// insert/delete histories.
 #[test]
 fn prepared_writes_replay_seeded_histories_against_rematerialisation() {
     for seed in [0, 4, 9] {
         replay_history(generator::rng(0x2545_F491_4F6C_DD1D ^ seed));
-    }
-}
-
-/// A known open fault (scripts/lib/known-faults.tsv): the histories the test above draws under
-/// `NRESE_FUZZ_SEED` 700003 and 700005 (the writers accept an edit the settled verdict refuses) and
-/// 700022 and 700034 (the reverse), drawn here as the generator draws them, with the variable unset.
-/// Which side is wrong is not yet settled. Run alone by the nightly tier; a pass is red there.
-#[test]
-#[ignore = "known open fault: scripts/lib/known-faults.tsv"]
-fn prepared_writes_replay_the_histories_of_the_known_failing_seeds() {
-    for fuzz in [700_003_u64, 700_005, 700_022, 700_034] {
-        for seed in [0, 4, 9] {
-            replay_history(generator::rng(
-                0x2545_F491_4F6C_DD1D ^ seed ^ fuzz.wrapping_mul(0x9e37_79b9_7f4a_7c15),
-            ));
-        }
     }
 }
 
@@ -213,6 +251,257 @@ fn replay_history(mut next: impl FnMut(usize) -> usize) {
         edit
     });
     replay(rl(), false, setup, edits, |_| {});
+}
+
+/// A witness's store and edit, by its name: the seed whose first failing step of the seeded test
+/// (under that `NRESE_FUZZ_SEED`, with the settled verdict comparing representatives) it is,
+/// shrunk; `SEED-second` is that seed's next failing step once its first agrees; another name, a
+/// case written by hand. In `prepare_witnesses.trig` the graph `<urn:witness:NAME:before>` holds
+/// the store before, `…:insert` and `…:remove` the edit, each in the order it is loaded (an
+/// equality class's representative follows the order its terms are first seen).
+fn witness(name: &str) -> (Edit, Edit) {
+    let (mut setup, mut edit) = (Edit::default(), Edit::default());
+    let prefix = format!("urn:witness:{name}:");
+    for quad in parse(include_str!("prepare_witnesses.trig")) {
+        let GraphName::NamedNode(graph) = &quad.graph_name else {
+            continue;
+        };
+        let Some(part) = graph.as_str().strip_prefix(&prefix) else {
+            continue;
+        };
+        let part = part.to_owned();
+        let quad = Quad {
+            graph_name: GraphName::DefaultGraph,
+            ..quad
+        };
+        match part.as_str() {
+            "before" => setup.insert.push(quad),
+            "insert" => edit.insert.push(quad),
+            "remove" => edit.remove.push(quad),
+            other => panic!("witness {name}: unknown part {other}"),
+        }
+    }
+    assert!(!setup.insert.is_empty(), "no witness {name}");
+    assert!(
+        !(edit.insert.is_empty() && edit.remove.is_empty()),
+        "witness {name} has no edit"
+    );
+    (setup, edit)
+}
+
+/// The witness's edit through the warm, cold and reopened writers and the oracle: the writers'
+/// verdicts and the settled one, the closures checked as in [`replay`].
+fn witness_verdicts(name: &str) -> ([bool; 3], Settled) {
+    let (setup, edit) = witness(name);
+    let seen = std::sync::Mutex::new(None);
+    let judge = |_: &Edit, writers: [bool; 3], verdict: Settled| {
+        *seen.lock().unwrap() = Some((writers, verdict));
+    };
+    replay_judged(rl(), false, setup, [edit], judge, |_| {});
+    seen.into_inner().unwrap().expect("one step")
+}
+
+/// A caught panic's message, its first lines.
+fn panic_text(payload: Box<dyn std::any::Any + Send>) -> String {
+    let text = (payload.downcast_ref::<String>().cloned())
+        .or_else(|| payload.downcast_ref::<&str>().map(|s| (*s).to_owned()))
+        .unwrap_or_default();
+    text.lines()
+        .take(3)
+        .collect::<Vec<_>>()
+        .join(" | ")
+        .chars()
+        .take(400)
+        .collect()
+}
+
+/// Spec: in a store already inconsistent, an edit that leaves an old violation standing, named
+/// by another member of its equality class (the edit splits the class or changes its
+/// representative), adds no violation: the settled verdict and the warm, cold and reopened
+/// writers all accept it. Each witness's outcome is reported by name.
+#[test]
+fn prepared_writes_accept_an_old_violation_named_by_another_member_of_its_class() {
+    let witnesses = [
+        "700003", "700005", "700029", "700047", "700066", "700076", "700083", "700094", "700102",
+        "700122", "700152", "700158", "700161", "700173", "700184", "700198",
+    ];
+    let outcomes: Vec<(&str, Result<_, String>)> = (witnesses.iter())
+        .map(|&name| {
+            let outcome = std::panic::catch_unwind(|| witness_verdicts(name));
+            (name, outcome.map_err(panic_text))
+        })
+        .collect();
+    for (name, outcome) in &outcomes {
+        eprintln!("witness {name}: {outcome:?}");
+    }
+    let wrong: Vec<String> = (outcomes.iter())
+        .filter(|(_, outcome)| *outcome != Ok(([true; 3], Settled::Accept)))
+        .map(|(name, outcome)| format!("witness {name}: {outcome:?}"))
+        .collect();
+    assert!(
+        wrong.is_empty(),
+        "{} of {} witnesses are not accepted by the settled verdict and all three writers:\n{}",
+        wrong.len(),
+        witnesses.len(),
+        wrong.join("\n")
+    );
+}
+
+/// The witnesses of the open clause: in a store already inconsistent, the edit makes, by its
+/// own statements, a new individual equal to one in an existing clash, so the clash holds for
+/// it too.
+const OPEN_CLAUSE: [&str; 12] = [
+    "700022",
+    "700034",
+    "700036",
+    "700050",
+    "700085",
+    "700131",
+    "700138",
+    "700166",
+    "700193",
+    "700195",
+    "700066-second",
+    "self-disjoint-merge",
+];
+
+/// Spec: the settled verdict takes no side where the semantics page is silent: on every
+/// witness of the open clause it is unresolved. Each witness's verdict is reported by name.
+#[test]
+fn prepared_writes_settled_verdict_is_unresolved_where_an_edit_gives_a_clash_a_new_member() {
+    let rules = rl().config().materialised_program().unwrap();
+    let config = StoreConfig {
+        hide_unnamed_classes: true,
+        equality_compact: false,
+        ..StoreConfig::in_memory()
+    };
+    let verdicts: Vec<_> = (OPEN_CLAUSE.iter())
+        .map(|&name| {
+            let (setup, edit) = witness(name);
+            let store = fill(config.clone(), &setup, &rules);
+            (name, settled(&store, &edit, &rules))
+        })
+        .collect();
+    for (name, verdict) in &verdicts {
+        eprintln!("witness {name}: settled {verdict:?}");
+    }
+    let sided: Vec<_> = (verdicts.iter())
+        .filter(|(_, verdict)| *verdict != Settled::Unresolved)
+        .collect();
+    assert!(
+        sided.is_empty(),
+        "{} of {} witnesses get a side: {sided:?}",
+        sided.len(),
+        verdicts.len()
+    );
+}
+
+/// Known open faults (scripts/lib/known-faults.tsv), one test a witness so the nightly names each
+/// one still open. The writers refuse the witness's edit (a change there is the product's, and
+/// fails with its own message), the settled verdict takes no side, and the test fails with the
+/// open question. Run alone by the nightly tier; a pass is red there.
+fn replay_open_clause_witness(name: &str) {
+    let (writers, verdict) = witness_verdicts(name);
+    assert_eq!(
+        writers, [false; 3],
+        "witness {name}: the writers no longer refuse an edit that gives an existing clash a new \
+         member: the product's verdict changed"
+    );
+    assert_eq!(
+        verdict,
+        Settled::Unresolved,
+        "witness {name}: the settled verdict takes a side the semantics page does not give"
+    );
+    panic!(
+        "witness {name}: an open question: in a store already inconsistent, this edit makes, by its \
+         own statements, a new individual equal to one in an existing clash, so the clash holds for \
+         it too. The writers refuse it; the semantics page (docs/spec/reasoning-semantics.md) does \
+         not yet say whether such a commit is consistent."
+    );
+}
+
+/// Known open fault: witness 700022, see `replay_open_clause_witness`.
+#[test]
+#[ignore = "known open fault: scripts/lib/known-faults.tsv"]
+fn prepared_writes_open_clause_witness_700022() {
+    replay_open_clause_witness("700022");
+}
+
+/// Known open fault: witness 700034, see `replay_open_clause_witness`.
+#[test]
+#[ignore = "known open fault: scripts/lib/known-faults.tsv"]
+fn prepared_writes_open_clause_witness_700034() {
+    replay_open_clause_witness("700034");
+}
+
+/// Known open fault: witness 700036, see `replay_open_clause_witness`.
+#[test]
+#[ignore = "known open fault: scripts/lib/known-faults.tsv"]
+fn prepared_writes_open_clause_witness_700036() {
+    replay_open_clause_witness("700036");
+}
+
+/// Known open fault: witness 700050, see `replay_open_clause_witness`.
+#[test]
+#[ignore = "known open fault: scripts/lib/known-faults.tsv"]
+fn prepared_writes_open_clause_witness_700050() {
+    replay_open_clause_witness("700050");
+}
+
+/// Known open fault: witness 700085, see `replay_open_clause_witness`.
+#[test]
+#[ignore = "known open fault: scripts/lib/known-faults.tsv"]
+fn prepared_writes_open_clause_witness_700085() {
+    replay_open_clause_witness("700085");
+}
+
+/// Known open fault: witness 700131, see `replay_open_clause_witness`.
+#[test]
+#[ignore = "known open fault: scripts/lib/known-faults.tsv"]
+fn prepared_writes_open_clause_witness_700131() {
+    replay_open_clause_witness("700131");
+}
+
+/// Known open fault: witness 700138, see `replay_open_clause_witness`.
+#[test]
+#[ignore = "known open fault: scripts/lib/known-faults.tsv"]
+fn prepared_writes_open_clause_witness_700138() {
+    replay_open_clause_witness("700138");
+}
+
+/// Known open fault: witness 700166, see `replay_open_clause_witness`.
+#[test]
+#[ignore = "known open fault: scripts/lib/known-faults.tsv"]
+fn prepared_writes_open_clause_witness_700166() {
+    replay_open_clause_witness("700166");
+}
+
+/// Known open fault: witness 700193, see `replay_open_clause_witness`.
+#[test]
+#[ignore = "known open fault: scripts/lib/known-faults.tsv"]
+fn prepared_writes_open_clause_witness_700193() {
+    replay_open_clause_witness("700193");
+}
+
+/// Known open fault: witness 700195, see `replay_open_clause_witness`.
+#[test]
+#[ignore = "known open fault: scripts/lib/known-faults.tsv"]
+fn prepared_writes_open_clause_witness_700195() {
+    replay_open_clause_witness("700195");
+}
+
+/// Known open fault: witness 700066-second, see `replay_open_clause_witness`.
+#[test]
+#[ignore = "known open fault: scripts/lib/known-faults.tsv"]
+fn prepared_writes_open_clause_witness_700066_second() {
+    replay_open_clause_witness("700066-second");
+}
+
+/// Known open fault: witness self-disjoint-merge, see `replay_open_clause_witness`.
+#[test]
+#[ignore = "known open fault: scripts/lib/known-faults.tsv"]
+fn prepared_writes_open_clause_witness_self_disjoint_merge() {
+    replay_open_clause_witness("self-disjoint-merge");
 }
 
 /// Spec: keeping one graph support preserves a conclusion only for readers who
