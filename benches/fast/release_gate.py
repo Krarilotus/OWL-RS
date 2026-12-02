@@ -678,6 +678,9 @@ def dimension(base: list[list[float]], base_blocks: list, new: list[list[float]]
         out["status"] = "loss shown"         # this round: screened, a confirmation is due
     elif r.get("below_resolution") or below:
         out["status"] = "unresolved"         # within the counter's step: undecided below it
+        # Its readings bound it by the step itself, whatever the layouts: cleared when that is within
+        # CLEARANCE_PERCENT of its value, never below it.
+        out["upper"] = gatestats._ceil_percent(math.log1p(step / b)) if b and step else None
     elif out["upper"] is not None and out["upper"] <= gatestats.CLEARANCE_PERCENT:
         out["status"] = "cleared"            # no loss above CLEARANCE_PERCENT shown, layouts as units
     else:

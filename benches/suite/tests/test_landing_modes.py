@@ -13,7 +13,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from test_landing_timing import CASE, MEASURED, SIDES  # noqa: E402
+from test_landing_timing import CASE, MEASURED, NOTHING_SCREENED, SIDES  # noqa: E402
 from test_release_acceptance import attempt_record, write_attempts  # noqa: E402
 from test_release_gate import HARNESS, REVS, gate_module, passes, record  # noqa: E402
 
@@ -321,7 +321,7 @@ class LandingRoundJob(PlanningFixtures):
     # first report's harness. A bad second round leaves the first word standing, and cleanup comes last.
     # Missing declared evidence refuses publication. A completed confirmation exits 0 and has no evidence errors.
     def test_last_step_with_cleared_and_screened_reports(self):
-        runs = [(CALM, None, "cleared"), (LOSS, None, "confirmed loss"),
+        runs = [(CALM, None, NOTHING_SCREENED), (LOSS, None, "confirmed loss"),
                 (LOSS, "schedule", "needs a second round"), (LOSS, "provenance", "needs a second round"),
                 (LOSS, "missing evidence", "needs a second round")]
         for contrasts, fault, word in runs:
@@ -355,7 +355,7 @@ class LandingRoundJob(PlanningFixtures):
         with tempfile.TemporaryDirectory() as tmp:
             code, first, final, _, _, _ = self.continue_fixture(Path(tmp), second_contrasts=CALM, failed_other=True)
         self.assertEqual(final["candidate_failures"].get(OTHER), first["candidate_failures"][OTHER])
-        self.assertEqual((code, final["word"], final["passed"]), (0, "cleared", False))
+        self.assertEqual((code, final["word"], final["passed"]), (0, NOTHING_SCREENED, False))
         self.assertTrue(any(line.startswith(f"{OTHER}:") for line in final["blocking"]))
         self.assertTrue(any(line.startswith(f"{OTHER}:") for line in final["other_blocking"]))
 

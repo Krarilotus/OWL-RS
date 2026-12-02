@@ -279,6 +279,13 @@ def passes(records_of=None, blocks=2, layouts=None, sides=SIDES, order_of=None):
     return sorted(out, key=lambda p: p["n"])
 
 
+def jitter(side, n):
+    """records_of: the candidate's q06 the baselines' give or take 0.4 % run by run, no loss (its
+    q01 the same as theirs, within the counter's step)."""
+    factor = 1 + 0.002 * ((n * 7) % 5 - 2) if side == "cand" else 1
+    return [record(samples={"q01": [10.0, 10.1, 9.9], "q06": [v * factor for v in (4.8, 4.85, 4.8)]})]
+
+
 def run_gate(ps, sides=("cand", "base", "main"), require=("base", "main"), **kw):
     kw.setdefault("context", CONTEXT)
     summary = gate_module.gate(ps, {s: REVS[s] for s in sides}, "cand", list(require), HARNESS, **kw)
@@ -563,6 +570,59 @@ class Rounds(unittest.TestCase):
         self.assertIn("**confirmed loss**: lab-olympics against base: time/q06", text)
         self.assertTrue(gate_module.verdict([first, self.round_(1.0, 1)], self.W3C, self.GUARDS)[0])
 
+    def test_round_two_decides_alone_over_the_rows_round_one_screened(self):
+        """Spec: notes/2026-12-02-gate-method/confirmation.md section 2, points 2 to 4: round 1 screens
+        (p at most 0.045); round 2 decides alone, Holm over the screened rows at 0.9 alpha; a row round 2
+        ran but round 1 didn't screen is tested again on round 3. In a family of 1,000 with 21 screened,
+        a screened row at p2 = 1e-4 is a loss (Holm's first step 0.045 / 21 = 0.0021)."""
+        family = [f"base|c{i}|time/q" for i in range(1000)]
+        loss, others, later = family[0], family[1:21], family[21]
+        r1 = {"family": family, "pvalues": {**{h: 0.5 for h in family}, loss: 0.04, **{h: 0.03 for h in others}}}
+        r2 = {"pvalues": {loss: 1e-4, **{h: 0.5 for h in others}, later: 1e-9}}
+        d = gate_module.decide([[r1, r2]])
+        self.assertEqual(d["losses"], [loss], "SPEC the screened row round 2 shows is a loss")
+        self.assertEqual(d["pending"], [later], "SPEC the row first shown in round 2 waits for round 3")
+
+    def test_a_row_is_cleared_only_by_a_bound_from_layouts_as_units(self):
+        """Spec: the method note, section 5: "no loss above 3 % shown" only when its one-sided 95 % upper
+        bound, from layouts as units, is below 3 %; one build per side (one layout) clears nothing, and a
+        row neither shown nor bounded is undecided, never "no loss" (jitter(): no loss, a bound near
+        0.2 %)."""
+        seeds = [2, 3, 4, 5, 6, 7]
+        for layouts, context, want in ((seeds, {"layout_seeds": "2-7"}, "cleared"), (None, {}, "undecided")):
+            with self.subTest(layouts=layouts):
+                summary = run_gate(passes(jitter, blocks=6, layouts=layouts), context={**CONTEXT, **context})
+                q06 = summary["comparisons"]["base"]["lab-olympics"]["dimensions"]["time/q06"]
+                self.assertEqual(q06["status"], want, q06)
+
+    def test_a_gate_whose_rows_are_not_all_decided_is_undecided_never_passed(self):
+        """Spec: the master, 2 Dec 04:43, on the gate's method: it "never prints 'passed' when no row could
+        be confirmed or cleared; the word then is 'undecided'". A one-layout gate with nothing else
+        blocking clears no row (jitter(): no loss, its rows bounded only by layouts as units)."""
+        passed, text = gate_module.verdict([run_gate(passes(jitter, blocks=6))], self.W3C, self.GUARDS)
+        self.assertEqual((passed, text.rstrip().splitlines()[-1]), (False, "**UNDECIDED**"), text)
+
+    def test_a_one_layout_round_says_it_is_no_release_gate(self):
+        """Spec: the master, 2 Dec 04:43: a gate rendered with one layout says so in its first line, and its
+        renderer refuses to call itself a release gate."""
+        text = gate_module.render(self.round_(1.0))
+        title = next(line for line in text.splitlines() if line.startswith("# "))
+        self.assertTrue(title.startswith("# Timing round 0: "), title)
+        self.assertIn("\n\n**One layout (seed 1): the layout is untested", text.split(title, 1)[1][:200])
+
+    def test_a_confirmation_is_sized_from_the_round_before_it(self):
+        """Spec: the method note, section 2, condition (b) and section 3: a confirmation's units are fixed
+        from the round before it, enough to show CONFIRM_LOSS with 90 % power at the path's first Holm
+        step, at most CONFIRM_MAX_LAYOUTS; a wider spread needs more, none measured takes the cap."""
+        h = "base|lab-olympics|time/q06"
+
+        def units(sd):
+            reading = {"comparisons": {"base": {"lab-olympics": {"dimensions": {"time/q06": {"sample_sd": sd}}}}}}
+            return gate_module.confirm_units([reading], [h])
+        self.assertLess(units(0.01), units(0.03))
+        self.assertEqual(units(0.0), gate_module.CONFIRM_MAX_LAYOUTS)
+        self.assertEqual(units(1.0), gate_module.CONFIRM_MAX_LAYOUTS)
+
     def test_a_loss_first_seen_while_confirming_another_is_confirmed_not_dropped(self):
         """Round 8: combine() followed only round 1's flags, so a loss round 2 showed passed."""
         family = ["base|a|time/q", "base|b|time/q"]
@@ -572,11 +632,14 @@ class Rounds(unittest.TestCase):
         self.assertEqual((d["losses"], d["pending"]), ([family[0]], [family[1]]))
         d = gate_module.decide([[r1, r2, {"pvalues": {family[1]: 0.0002}}]])
         self.assertEqual(sorted(d["losses"]), family)
-        # Round 3 only where it could still decide: in a family of a thousand, a round-2 p of
-        # 0.004 can't reach Holm's alpha / m.
+        # Round 3's Holm runs over round 2's screened rows alone (the method note of 2 Dec 2026), not the
+        # family: in a family of a thousand a round-2 p of 0.004 can still be rejected there, so it waits;
+        # one above the screen can't, so it doesn't.
         many = family + [f"base|c{i}|time/q" for i in range(1000)]
         r1 = {"family": many, "pvalues": {**{h: 0.5 for h in many}, family[0]: 0.001}}
         d = gate_module.decide([[r1, {"pvalues": {family[0]: 0.5, family[1]: 0.004}}]])
+        self.assertEqual(d["pending"], [family[1]])
+        d = gate_module.decide([[r1, {"pvalues": {family[0]: 0.5, family[1]: 0.05}}]])
         self.assertEqual(d["pending"], [])
 
     def test_the_test_is_one_sided_holm_and_the_rounds_as_declared(self):
@@ -598,13 +661,11 @@ class Rounds(unittest.TestCase):
         for cand, main, sides in (("b", "m", 3), ("m", "m", 3), ("b", "b", 2), ("c", "m", 3), ("c", "b", 2)):
             with self.subTest(cand=cand, main=main), patch.dict(REVS, {"cand": cand * 40, "base": "b" * 40, "main": main * 40}):
                 summary = run_gate(passes(slower(1.08), blocks=6))
-                for calibrated in (None, 3):
-                    measure = {"lab-olympics": {"blocks": calibrated}} if calibrated else None
-                    with patch.object(gate_module, "checkout_rev", return_value="x"):
-                        job = gate_module.confirm_job([summary], "C:/repo", measure=measure)
-                    n = len([s for s in job["steps"] if s[2] == "block"])
-                    self.assertEqual(n % sides, 0, (cand, main, calibrated, n))
-                    self.assertGreaterEqual(n, calibrated or gate_module.CONFIRM_BLOCKS[0])
+                with patch.object(gate_module, "checkout_rev", return_value="x"):
+                    job = gate_module.confirm_job([summary], "C:/repo")
+                n = len([s for s in job["steps"] if s[2] == "block"])
+                self.assertEqual(n % sides, 0, (cand, main, n))
+                self.assertGreaterEqual(n, 2)
 
     def test_a_hypothesis_no_round_compared_is_never_a_pass(self):
         """A baseline that reports no memory leaves
