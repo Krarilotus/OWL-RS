@@ -216,23 +216,25 @@ def split_rule(family: list[str], rounds_p: dict, rounds_run: dict) -> dict:
             "deciding": {h: 1.0 if v is None else v for h, v in deciding.items()}}
 
 
-def upper_percent(reading: dict, within_step: bool = False) -> float | None:
+def upper_percent(reading: dict, within_step: bool = False, steps: bool = True) -> float | None:
     """A reading's one-sided 95 % upper bound of its loss, in percent, its spread raised to its floor (loss_test
     has scaled the floor to the units); None where it bounds nothing: under two units, below the counter's step
-    unless WITHIN_STEP. A quantised reading (WITHIN_STEP, the caller's row within the counter's step, or a discrete
-    counter: under four distinct units) is bounded at least a step above its mean, as each unit's truth lies within
-    a step of its reading and ties hide its spread; two steps under five units, where every unit tying on the
-    wrong side is likelier than 5 % (2^-n); None where its step is unknown."""
+    unless WITHIN_STEP. A reading on a counter with a step is bounded a step further up, on top of its sampling
+    bound: each unit's truth lies within a step of its reading, and a base read at a step's bottom shifts every
+    unit alike, which their spread doesn't show; two steps under five units, where every unit falling on the wrong
+    side is likelier than 5 % (2^-n). Without a known step, a reading within it (WITHIN_STEP) or of a discrete
+    counter (under four distinct units: its ties hide its spread) bounds nothing. STEPS false: the sampling bound
+    alone (the after-landing timing's own rule, landing_lines, which reaches here only above the step)."""
     n = reading.get("units") or 0
     mean = reading.get("mean_log")
     if n < 2 or mean is None or not within_step and reading.get("below_resolution"):
         return None
     sd = max(reading["sample_sd"], reading.get("floor", 0.0))
     bound = mean + t_ppf(0.95, n - 1) * sd / math.sqrt(n)
-    if within_step or reading.get("distinct_units", n) < 4:
-        if not reading.get("log_step"):
-            return None
-        bound = max(bound, mean + (1 if n >= 5 else 2) * reading["log_step"])
+    if reading.get("log_step") and steps:
+        bound += (1 if n >= 5 else 2) * reading["log_step"]
+    elif within_step or reading.get("distinct_units", n) < 4:
+        return None
     return _ceil_percent(bound)
 
 
@@ -352,7 +354,7 @@ def landing_lines(reading: dict | None, m: int, p: float | None, *, below_step: 
     elif discrete:
         out["clearance"] = "not resolved to 3 % (discrete counter)"
     else:
-        upper = upper_percent(reading)
+        upper = upper_percent(reading, steps=False)
         out["clearance"] = (f"not resolved to 3 % ({upper:.2f} %)" if upper > CLEARANCE_PERCENT
                             else f"no loss above {upper:.2f} % shown")
     if p is not None and sd > 0 and not discrete and not below_step:

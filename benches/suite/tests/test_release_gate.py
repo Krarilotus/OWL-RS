@@ -675,7 +675,14 @@ class Rounds(unittest.TestCase):
             blocks = list(range(1, layouts + 1))
             return gate_module.dimension([base] * layouts, blocks, [new] * layouts, blocks,
                                          {b: b + 1 for b in blocks}, "ms", step=1.0)
-        for name, r in (("whole step", row([34.0], [35.0], 2)), ("half step", row([40.0, 40.0], [40.0, 41.0], 4))):
+        spread = [[v] for v in (33.0, 33.0, 34.0, 34.0, 34.0, 34.0, 35.0, 35.0)]
+        blocks = list(range(1, 9))
+        # Review r4 of 2 Dec, Q1: a base read at a step's bottom shifts every unit alike, so the step adds to the
+        # spread's bound: mean -0.02 %, t term 1.47 %, step 2.88 % -> above 3 % (the head took the larger, 2.88 %).
+        spread_row = gate_module.dimension([[34.0]] * 8, blocks, spread, blocks, {b: b + 1 for b in blocks}, "ms",
+                                           step=1.0)
+        for name, r in (("whole step", row([34.0], [35.0], 2)), ("half step", row([40.0, 40.0], [40.0, 41.0], 4)),
+                        ("spread about a tied base", spread_row)):
             with self.subTest(name):
                 self.assertFalse(r["upper"] is not None and r["upper"] <= gatestats.CLEARANCE_PERCENT,
                                  f"SPEC a tied reading near a step is no bound below 3 %: {r}")
