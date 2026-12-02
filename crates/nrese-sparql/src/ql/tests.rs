@@ -1111,6 +1111,372 @@ fn a_reserved_names_only_membership_lowers_the_kept_schema_as_a_fresh_read() {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
+/// Two reserved names as the only members of an expression, added by commits through
+/// [`QlRewriting::commit`] in either order: the kept schema's global hazard names the
+/// reserved name a fresh read names, which takes the first in scan order where none is
+/// read. With the intersection `_:e` of `:C` and `:D`, the schema read memberless, then
+/// `rdf:List a _:e` and `rdf:Property a _:e`, one commit each, both orders, each on a
+/// store of its own; the kept schema is compared with a fresh one after each commit.
+#[test]
+fn two_reserved_names_replay_to_the_one_a_fresh_read_names_in_either_order() {
+    let names = [format!("{RDF}List"), format!("{RDF}Property")];
+    let mut wrong = Vec::new();
+    for order in [[0, 1], [1, 0]] {
+        let engine = Engine::new(EngineConfig::default()).unwrap();
+        let text = "@prefix owl: <http://www.w3.org/2002/07/owl#> .
+            <http://example.org/c> a <http://example.org/C> .
+            [ owl:intersectionOf ( <http://example.org/C> <http://example.org/D> ) ] .";
+        let mut tx = engine.transaction();
+        for q in RdfParser::from_format(RdfFormat::Turtle).for_reader(text.as_bytes()) {
+            tx.insert(q.unwrap().as_ref());
+        }
+        // Both names interned in one order whichever is added first: the scan order is
+        // the same in both runs.
+        let ids = names
+            .clone()
+            .map(|name| tx.intern(NamedNodeRef::new_unchecked(&name).into()));
+        tx.commit().unwrap();
+        let snapshot = engine.snapshot();
+        let operator = iri(&snapshot, OWL, "intersectionOf").unwrap();
+        let rdf_type = iri(&snapshot, RDF, "type").unwrap();
+        let e = snapshot
+            .quads_for_pattern_in(
+                ReadModel::Asserted,
+                &QuadPattern {
+                    subject: None,
+                    predicate: Some(operator),
+                    object: None,
+                    graph: GraphSelector::Any,
+                },
+            )
+            .next()
+            .unwrap()
+            .subject;
+        drop(snapshot);
+        let ql = QlRewriting::new(Closure { lists: false });
+        let global = |ql: &QlRewriting| {
+            let snapshot = engine.snapshot();
+            let name = |t: nrese_owl::Term| {
+                (snapshot.decode(TermId::from_raw(t)))
+                    .map(|t| t.to_string())
+                    .unwrap_or_default()
+            };
+            ql.tbox(&snapshot, None)
+                .global_hazard()
+                .map(|h| h.describe(&name))
+        };
+        assert_eq!(global(&ql), None, "memberless");
+        for (step, &i) in order.iter().enumerate() {
+            let mut tx = engine.transaction();
+            assert!(tx.insert_encoded(EncodedQuad::new(
+                ids[i],
+                rdf_type,
+                e,
+                TermId::DEFAULT_GRAPH
+            )));
+            ql.commit(tx).unwrap();
+            let (kept, fresh) = (
+                global(&ql),
+                global(&QlRewriting::new(Closure { lists: false })),
+            );
+            if kept != fresh || fresh.is_none() {
+                wrong.push(format!(
+                    "added {:?}, step {step}: kept {kept:?}, fresh {fresh:?}",
+                    order.map(|i| &names[i])
+                ));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// A read that fails while it compiles a schema brought forward (a panic, which a server
+/// isolates per request) leaves the kept entry as the read found it: the next read of the
+/// same snapshot answers as a fresh read. With the intersection `_:e` of `:C` and `:D` read
+/// memberless, a commit through [`QlRewriting::commit`] adds `rdf:List a _:e`; the first
+/// read after it panics in its compile. Expected: the next read's global hazard is a fresh
+/// read's, which names `rdf:List`.
+#[test]
+fn a_read_failing_in_its_compile_leaves_the_next_read_of_its_snapshot_fresh() {
+    let engine = Engine::new(EngineConfig::default()).unwrap();
+    let text = "@prefix owl: <http://www.w3.org/2002/07/owl#> .
+        <http://example.org/c> a <http://example.org/C> .
+        [ owl:intersectionOf ( <http://example.org/C> <http://example.org/D> ) ] .";
+    let mut tx = engine.transaction();
+    for q in RdfParser::from_format(RdfFormat::Turtle).for_reader(text.as_bytes()) {
+        tx.insert(q.unwrap().as_ref());
+    }
+    let list = tx.intern(NamedNodeRef::new_unchecked(&format!("{RDF}List")).into());
+    tx.commit().unwrap();
+    let snapshot = engine.snapshot();
+    let operator = iri(&snapshot, OWL, "intersectionOf").unwrap();
+    let rdf_type = iri(&snapshot, RDF, "type").unwrap();
+    let e = snapshot
+        .quads_for_pattern_in(
+            ReadModel::Asserted,
+            &QuadPattern {
+                subject: None,
+                predicate: Some(operator),
+                object: None,
+                graph: GraphSelector::Any,
+            },
+        )
+        .next()
+        .unwrap()
+        .subject;
+    drop(snapshot);
+    let ql = QlRewriting::new(Closure { lists: false });
+    let global = |ql: &QlRewriting| {
+        let snapshot = engine.snapshot();
+        let name = |t: nrese_owl::Term| {
+            (snapshot.decode(TermId::from_raw(t)))
+                .map(|t| t.to_string())
+                .unwrap_or_default()
+        };
+        ql.tbox(&snapshot, None)
+            .global_hazard()
+            .map(|h| h.describe(&name))
+    };
+    assert_eq!(global(&ql), None, "memberless");
+    let mut tx = engine.transaction();
+    assert!(tx.insert_encoded(EncodedQuad::new(list, rdf_type, e, TermId::DEFAULT_GRAPH)));
+    ql.commit(tx).unwrap();
+    COMPILING.with(|hook| *hook.borrow_mut() = Some(Box::new(|| panic!("the compile fails"))));
+    let failed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| global(&ql)));
+    COMPILING.with(|hook| *hook.borrow_mut() = None);
+    assert!(failed.is_err(), "the read whose compile fails");
+    let fresh = global(&QlRewriting::new(Closure { lists: false }));
+    assert!(fresh.is_some(), "a fresh read names rdf:List");
+    assert_eq!(
+        global(&ql),
+        fresh,
+        "the next read of the snapshot, kept against fresh"
+    );
+}
+
+/// Random histories the differential below runs, each with its own seed (`seed + 1` to
+/// `seed + HISTORIES`), of [`STEPS`] commits each.
+const HISTORIES: u64 = 40;
+const STEPS: usize = 30;
+
+/// A rewriting kept across commits answers every read as a fresh one does (design §7: what
+/// the TBox reads of a snapshot is that snapshot's alone). Random histories under owl2-ql
+/// (no list rules) over three generating restrictions `:Bi ⊑ ∃:Si.:A` and the intersection
+/// of `:C` and `:D`, each commit through [`QlRewriting::commit`] (one in ten without its
+/// note), changing one to three statements at random:
+/// - memberships of the four expressions, by `:m0` to `:m3`, `rdf:List` and `rdf:Property`
+///   (two reserved names, added and removed in either order), in the default graph or
+///   `:g0` or `:g1`;
+/// - ordinary statements (`:mi :Sj :mk`, `:mi a :Bj`), and schema ones (`:Bj ⊑ :A`, and
+///   `owl:sameAs` between individuals, which makes the equality flag).
+///
+/// About two commits in five publish a snapshot no read sees (a skipped publication).
+/// After each other commit, three queries are read through the kept rewriting and through a
+/// new one each, on: the published snapshot unrestricted; the same by two readers who see
+/// the inferences their graphs support (`:g0` and `:g1` beside the default graph); a
+/// snapshot held from an earlier commit; and a private overlay of the published one with
+/// one more membership changed. The rows and the rewriting's report must be equal: its
+/// completeness (the QL warning and its claim), limits and counts. Its `checks` aren't
+/// compared: the fresh rewriting asks its probes again, which the kept one answers from
+/// its cache; the fresh one asks fewer than the limit allows, so no probe is left unasked
+/// on either side and warmth can't change the rewriting (probe warmth pinned).
+#[test]
+fn a_kept_rewriting_reads_as_a_fresh_one_over_random_histories() {
+    let seed: u64 = std::env::var("NRESE_QL_HISTORY_SEED")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0x5eed_0002);
+    let closure = Closure { lists: false };
+    let queries: Vec<_> = [
+        format!("SELECT ?x WHERE {{ ?x <{EX}S0> ?y }}"),
+        format!("SELECT ?x ?y WHERE {{ ?x <{EX}S1> ?y . ?y a <{EX}A> }}"),
+        format!("SELECT ?x WHERE {{ ?x a <{EX}C> }}"),
+    ]
+    .iter()
+    .map(|q| SparqlParser::new().parse_query(q).unwrap())
+    .collect();
+    let supported = |graph: &str| GraphAccess {
+        default_graph: true,
+        inferred: true,
+        inferred_by_support: true,
+        graphs: vec![format!("{EX}{graph}")],
+        ..GraphAccess::default()
+    };
+    let readers = [None, Some(supported("g0")), Some(supported("g1"))].map(|a| a.map(Arc::new));
+    let mut wrong = Vec::new();
+    let mut reads = 0;
+    for history in 1..=HISTORIES {
+        let mut state = (seed + history).wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
+        let mut below = |n: usize| {
+            state ^= state >> 12;
+            state ^= state << 25;
+            state ^= state >> 27;
+            (state.wrapping_mul(0x2545_f491_4f6c_dd1d) % n as u64) as usize
+        };
+        let engine = Engine::new(EngineConfig::default()).unwrap();
+        let mut text = String::from(
+            "@prefix : <http://example.org/> . @prefix owl: <http://www.w3.org/2002/07/owl#> .
+             @prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .
+             _:x owl:intersectionOf ( :C :D ) . :m0 a :B0 . :m1 :S1 :m2 .\n",
+        );
+        for i in 0..3 {
+            text.push_str(&format!(
+                "_:e{i} a owl:Restriction ; owl:onProperty :S{i} ; owl:someValuesFrom :A .
+                 :B{i} rdfs:subClassOf _:e{i} .\n"
+            ));
+        }
+        let mut tx = engine.transaction();
+        for q in RdfParser::from_format(RdfFormat::Turtle).for_reader(text.as_bytes()) {
+            tx.insert(q.unwrap().as_ref());
+        }
+        let id = |iri: &str| tx.intern(NamedNodeRef::new_unchecked(iri).into());
+        let ids = |names: &[&str]| -> Vec<TermId> {
+            names.iter().map(|n| id(&format!("{EX}{n}"))).collect()
+        };
+        let individuals = ids(&["m0", "m1", "m2", "m3"]);
+        let reserved = vec![id(&format!("{RDF}List")), id(&format!("{RDF}Property"))];
+        let mut graphs = vec![TermId::DEFAULT_GRAPH];
+        graphs.extend(ids(&["g0", "g1"]));
+        let classes = ids(&["B0", "B1", "B2"]);
+        let roles = ids(&["S0", "S1", "S2"]);
+        let a = id(&format!("{EX}A"));
+        let (rdf_type, sub_class, same_as) = (
+            id(&format!("{RDF}type")),
+            id("http://www.w3.org/2000/01/rdf-schema#subClassOf"),
+            id(&format!("{OWL}sameAs")),
+        );
+        tx.commit().unwrap();
+        let snapshot = engine.snapshot();
+        let mut expressions: Vec<TermId> = ["onProperty", "intersectionOf"]
+            .iter()
+            .flat_map(|p| {
+                let p = iri(&snapshot, OWL, p).unwrap();
+                snapshot
+                    .quads_for_pattern_in(
+                        ReadModel::Asserted,
+                        &QuadPattern {
+                            predicate: Some(p),
+                            ..QuadPattern::all()
+                        },
+                    )
+                    .map(|q| q.subject)
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        expressions.sort_unstable();
+        drop(snapshot);
+        let members: Vec<TermId> = individuals.iter().chain(&reserved).copied().collect();
+        // One random change: 6 in 10 a membership, else an ordinary or a schema statement.
+        let change = |below: &mut dyn FnMut(usize) -> usize| {
+            let kind = below(10);
+            let mut pick = |of: &[TermId]| of[below(of.len())];
+            let graph = pick(&graphs);
+            let (s, p, o) = match kind {
+                0..=5 => (pick(&members), rdf_type, pick(&expressions)),
+                6 => (pick(&individuals), pick(&roles), pick(&individuals)),
+                7 => (pick(&individuals), rdf_type, pick(&classes)),
+                8 => (pick(&classes), sub_class, a),
+                _ => (pick(&individuals), same_as, pick(&individuals)),
+            };
+            EncodedQuad::new(s, p, o, graph)
+        };
+        let has = |snapshot: &Snapshot, q: EncodedQuad| {
+            let pattern = QuadPattern {
+                subject: Some(q.subject),
+                predicate: Some(q.predicate),
+                object: Some(q.object),
+                graph: GraphSelector::Exact(q.graph),
+            };
+            snapshot
+                .quads_for_pattern_in(ReadModel::Asserted, &pattern)
+                .next()
+                .is_some()
+        };
+        let kept = Arc::new(QlRewriting::new(closure));
+        let mut held = engine.snapshot();
+        for step in 0..STEPS {
+            let mut tx = engine.transaction();
+            for _ in 0..1 + below(3) {
+                let quad = change(&mut below);
+                if !tx.insert_encoded(quad) {
+                    tx.remove_encoded(quad);
+                }
+            }
+            match below(10) {
+                0 => tx.commit().map(drop),
+                _ => kept.commit(tx).map(drop),
+            }
+            .unwrap();
+            if below(5) < 2 {
+                continue;
+            }
+            let published = engine.snapshot();
+            let budget = Arc::new(nrese_exec::Budget::unlimited());
+            let mut private = engine.speculative_over(&published, budget).unwrap();
+            let quad = change(&mut below);
+            if has(&published, quad) {
+                private.try_remove_encoded(quad).unwrap();
+            } else {
+                private.try_insert_encoded(quad).unwrap();
+            }
+            let mut views: Vec<(String, Snapshot, Option<Arc<GraphAccess>>)> = readers
+                .iter()
+                .enumerate()
+                .map(|(i, r)| (format!("reader {i}"), published.clone(), r.clone()))
+                .collect();
+            views.push(("held".to_owned(), held.clone(), None));
+            views.push((
+                "private".to_owned(),
+                private.pending_snapshot().unwrap(),
+                None,
+            ));
+            for (view, snapshot, access) in &views {
+                for (q, query) in queries.iter().enumerate() {
+                    let read = |ql: Arc<QlRewriting>| {
+                        let options = QueryOptions {
+                            ql: Some(ql),
+                            access: access.clone(),
+                            ..QueryOptions::default()
+                        };
+                        let mut report = plan_query(snapshot, query, &options).unwrap().ql;
+                        let QueryResults::Solutions(rows) =
+                            evaluate_query(snapshot, query, &options).unwrap()
+                        else {
+                            panic!("solutions expected");
+                        };
+                        let mut rows: Vec<String> =
+                            rows.map(|row| format!("{:?}", row.unwrap())).collect();
+                        rows.sort();
+                        let checks = report.as_mut().map_or(0, |r| std::mem::take(&mut r.checks));
+                        (rows, report, checks)
+                    };
+                    let (rows, report, _) = read(Arc::clone(&kept));
+                    let (fresh_rows, fresh_report, checks) =
+                        read(Arc::new(QlRewriting::new(closure)));
+                    reads += 1;
+                    if checks >= kept.limits().checks {
+                        wrong.push(format!("history {history}, step {step}, {view}, query {q}: the fresh read asked {checks} probes, warmth not pinned"));
+                    } else if (&rows, &report) != (&fresh_rows, &fresh_report) {
+                        wrong.push(format!(
+                            "history {history}, step {step}, {view}, query {q}:\n kept  {rows:?} {report:?}\n fresh {fresh_rows:?} {fresh_report:?}"
+                        ));
+                    }
+                }
+            }
+            if below(3) == 0 {
+                held = published;
+            }
+        }
+    }
+    assert!(reads > HISTORIES as usize * STEPS, "{reads} reads compared");
+    assert!(
+        wrong.is_empty(),
+        "seed {seed:#x}: {} of {reads} reads differ:\n{}",
+        wrong.len(),
+        wrong.iter().take(8).cloned().collect::<Vec<_>>().join("\n")
+    );
+}
+
 #[test]
 fn introducing_owl_thing_without_changing_the_schema_matches_fresh_preparation() {
     let engine = engine("");

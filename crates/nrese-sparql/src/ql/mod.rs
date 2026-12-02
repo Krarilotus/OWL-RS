@@ -732,7 +732,7 @@ impl QlRewriting {
             let Some(member) = c.members.of.get(&node).copied() else {
                 continue;
             };
-            #[cfg(test)]
+            #[cfg(any(test, all(feature = "witness", debug_assertions)))]
             count(&EXPRESSIONS_WALKED, 1);
             let next = match (member, change.added) {
                 (None, true) if keep(change.statement.graph) => {
@@ -947,7 +947,7 @@ fn fresh_members(
         access.is_none_or(|access| access.allows_id(snapshot, TermId::from_raw(graph)))
     };
     let expressions = expressions_of(snapshot, core);
-    #[cfg(test)]
+    #[cfg(any(test, all(feature = "witness", debug_assertions)))]
     count(&EXPRESSIONS_WALKED, expressions.len());
     let of = expressions
         .iter()
@@ -1091,18 +1091,27 @@ fn schema_statements(snapshot: &Snapshot, keep: &dyn Fn(u64) -> bool) -> Vec<nre
     with_members(&core, members.iter())
 }
 
-#[cfg(test)]
+#[cfg(any(test, all(feature = "witness", debug_assertions)))]
 thread_local! {
     /// What schema reads did on this thread (the reuse tests count it): memberships
-    /// scanned, expressions walked, membership statements written into a schema.
+    /// scanned, expressions walked, membership statements written into a schema, TBoxes
+    /// compiled.
     static MEMBER_SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static EXPRESSIONS_WALKED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static MEMBERS_WRITTEN: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static COMPILES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-#[cfg(test)]
+#[cfg(any(test, all(feature = "witness", debug_assertions)))]
 fn count(cell: &'static std::thread::LocalKey<std::cell::Cell<usize>>, n: usize) {
     cell.set(cell.get() + n);
+}
+
+/// What schema reads did on this thread since this was last asked, then nothing: expressions
+/// walked and TBoxes compiled (other crates' tests, debug builds only).
+#[cfg(any(test, all(feature = "witness", debug_assertions)))]
+pub fn take_schema_work() -> (usize, usize) {
+    (EXPRESSIONS_WALKED.take(), COMPILES.take())
 }
 
 #[cfg(test)]
@@ -1110,6 +1119,12 @@ thread_local! {
     /// Called on this thread as a schema read starts its membership build or its compile
     /// (the lock tests look at which locks are held then).
     static BUILDING: std::cell::RefCell<Option<Box<dyn Fn()>>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Called on this thread as a TBox compile starts (a test makes the compile fail).
+    static COMPILING: std::cell::RefCell<Option<Box<dyn Fn()>>> = const { std::cell::RefCell::new(None) };
 }
 
 #[cfg(test)]
@@ -1256,7 +1271,7 @@ fn expressions_of(snapshot: &Snapshot, core: &[nrese_owl::Statement]) -> Vec<u64
 /// out and reports ([`Kept`]); `None` without one. What the hazards read of it is the
 /// expression, not who is in it.
 fn member_of(snapshot: &Snapshot, node: u64, keep: &dyn Fn(u64) -> bool) -> Member {
-    #[cfg(test)]
+    #[cfg(any(test, all(feature = "witness", debug_assertions)))]
     count(&MEMBER_SCANS, 1);
     let rdf_type = iri(snapshot, RDF, "type")?;
     let mut kept = snapshot
@@ -1297,9 +1312,9 @@ fn with_members<'a>(
     let mut out = core.to_vec();
     let before = out.len();
     out.extend(members.flatten().map(|k| k.statement));
-    #[cfg(test)]
+    #[cfg(any(test, all(feature = "witness", debug_assertions)))]
     count(&MEMBERS_WRITTEN, out.len() - before);
-    #[cfg(not(test))]
+    #[cfg(not(any(test, all(feature = "witness", debug_assertions))))]
     let _ = before;
     out.sort();
     out.dedup();
@@ -1362,6 +1377,14 @@ fn compile(
     thing: Option<nrese_owl::Term>,
     equality: bool,
 ) -> Tbox {
+    #[cfg(any(test, all(feature = "witness", debug_assertions)))]
+    count(&COMPILES, 1);
+    #[cfg(test)]
+    COMPILING.with(|hook| {
+        if let Some(hook) = hook.borrow().as_ref() {
+            hook();
+        }
+    });
     let ontology = read_schema(snapshot, statements, closure);
     let tbox = Tbox::compile(&ontology, closure, thing);
     match equality {

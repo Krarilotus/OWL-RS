@@ -429,6 +429,15 @@ impl Tbox {
         Ok(alternatives)
     }
 
+    /// The classes [`Self::class_alternatives`] keeps an answer for.
+    #[cfg(test)]
+    pub(crate) fn memoised(&self) -> usize {
+        self.alternatives
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .len()
+    }
+
     fn compute_class_alternatives(
         &self,
         class: Term,

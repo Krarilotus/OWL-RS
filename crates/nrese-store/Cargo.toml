@@ -54,6 +54,8 @@ nrese-exec = { path = "../nrese-exec", features = ["lifecycle-explorer", "measur
 # a directory sync the store's own tests make fail (nrese_engine::fault_points): DUR-4.
 nrese-engine = { path = "../nrese-engine", features = ["witness", "fault-points"] }
 nrese-owl = { path = "../nrese-owl", features = ["witness"] }
+# The QL schema reads' work, for the tests of what a read after a commit does again.
+nrese-sparql = { path = "../nrese-sparql", features = ["witness"] }
 tempfile = { workspace = true }
 
 [lints]
