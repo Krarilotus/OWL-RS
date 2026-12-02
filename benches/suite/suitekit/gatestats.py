@@ -200,26 +200,30 @@ def split_rule(family: list[str], rounds_p: dict, rounds_run: dict) -> dict:
     p2 <= SCREEN; round 3, fresh again, Holm over S2 on p3 at 0.1 alpha. Given the rounds before it a round's
     p-values of true nulls are uniform or larger, so the family-wise error stays at most alpha. `rounds_p`: a
     hypothesis's p of rounds 1 to 3 (None: not tested); `rounds_run`: the rounds its part ran. `pending`: a round
-    that could reject it hasn't run; `deciding`: the p its outcome rests on."""
+    that could reject it hasn't run; `level`: a pending hypothesis's first Holm step in that round, over the whole
+    family's S1 or S2 (what its confirmation is sized for); `deciding`: the p its outcome rests on."""
     def p(h: str, k: int) -> float | None:
         return (list(rounds_p.get(h) or []) + [None] * 3)[k]
     s1 = [h for h in family if p(h, 0) is not None and p(h, 0) <= SCREEN]
     rejected = holm({h: 1.0 if p(h, 1) is None else p(h, 1) for h in s1}, ALPHA * PAIR_WEIGHTS[0])
     s2 = [h for h in family if h not in rejected and p(h, 1) is not None and p(h, 1) <= SCREEN]
     rejected |= holm({h: 1.0 if p(h, 2) is None else p(h, 2) for h in s2}, ALPHA * PAIR_WEIGHTS[1])
-    pending = ([h for h in s1 if rounds_run.get(h, 1) < 2]
-               + [h for h in s2 if h not in rejected and rounds_run.get(h, 1) < 3])
+    level = {h: ALPHA * PAIR_WEIGHTS[0] / len(s1) for h in s1 if rounds_run.get(h, 1) < 2}
+    level.update({h: ALPHA * PAIR_WEIGHTS[1] / len(s2) for h in s2 if h not in rejected and rounds_run.get(h, 1) < 3})
     deciding = {h: (p(h, 2) if h in s2 else p(h, 1) if h in s1 else p(h, 0)) for h in family}
-    return {"rejected": rejected, "pending": pending, "s1": s1, "s2": s2,
+    return {"rejected": rejected, "pending": list(level), "level": level, "s1": s1, "s2": s2,
             "deciding": {h: 1.0 if v is None else v for h, v in deciding.items()}}
 
 
-def upper_percent(reading: dict) -> float | None:
+def upper_percent(reading: dict, within_step: bool = False) -> float | None:
     """A reading's one-sided 95 % upper bound of its loss, in percent, its spread raised to its floor (loss_test
     has scaled the floor to the units); None where it bounds nothing: under two units, a discrete counter (under
-    four distinct units), below the counter's step."""
+    four distinct units), below the counter's step. WITHIN_STEP: the sampling part of a reading within the
+    counter's step, whose quantisation the caller bounds by the step itself: ties there are the step's, so
+    neither exclusion applies (its spread stays the units' own, at least the floor)."""
     n = reading.get("units") or 0
-    if n < 2 or reading.get("distinct_units", n) < 4 or reading.get("below_resolution") or reading["mean_log"] is None:
+    if n < 2 or reading.get("mean_log") is None or not within_step and (
+            reading.get("distinct_units", n) < 4 or reading.get("below_resolution")):
         return None
     sd = max(reading["sample_sd"], reading.get("floor", 0.0))
     return _ceil_percent(reading["mean_log"] + t_ppf(0.95, n - 1) * sd / math.sqrt(n))

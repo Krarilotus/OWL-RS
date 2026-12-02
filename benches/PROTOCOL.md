@@ -294,20 +294,27 @@ the timed host and the big host); a declared hypothesis a round doesn't test cou
   identical binaries is checked below; an exact sign-flip p is reported beside it where the
   units are 16 or fewer, as a check on the tails, not used to decide (with few units it can't
   reach Holm's thresholds: its smallest p is 2^-n).
-- *Rounds are prespecified.* A loss counts when two consecutive rounds show it: rounds 1 and 2,
-  or 2 and 3 for one first seen in round 2 (while confirming another case's: kept, never
-  dropped). A hypothesis's p is min(max(p1, p2) / 0.9, max(p2, p3) / 0.1), a round not run
-  counting 1 (a Bonferroni split over the two paths). Round 2 runs (`release-gate.sh confirm`:
-  `rg-<h8>-confirm`, its cases on the same host, their calibrated blocks, 2 to 30) the cases
-  with a hypothesis at p1 <= 0.045; round 3 those whose round-2 p Holm could still reject if
-  round 3 came out at 0 (with a thousand hypotheses that takes about alpha / m, not 0.005).
-- *Holm over the whole family* at alpha 0.05 decides: what it rejects is a confirmed loss
-  (blocks unless a trade-off covers it); a tested hypothesis it doesn't reject passes at the end
-  of its budget; one that any round given didn't compare (not compared, above) never does. No
-  interim look: no block early and no pass early, so the error needs no spending.
+- *Rounds split the sample* (since 2 Dec 2026). Round 1 screens: S1, the hypotheses at
+  p1 <= 0.045. Round 2, on layouts of its own, decides alone: Holm over S1, over every timed
+  part together, on p2 at 0.045 (a hypothesis it didn't test counts 1). S2 is what round 2
+  tested and didn't reject at p2 <= 0.045, screened in round 1 or not (a loss first seen while
+  confirming another's is kept, never dropped); round 3, fresh again, decides it alone: Holm over
+  S2 on p3 at 0.005. A later round decides only on layouts no earlier round of its part timed,
+  at least two (`GATE_LAYOUT_SEEDS`); one that isn't decides nothing, and its rows wait for one
+  that is. The confirmation (`release_gate.py confirm`: `rg-<h8>-confirm`, the pending cases on
+  the same host) is planned from the decision over every part and sized from the round before
+  it: the layouts at which its widest pending row would show a 5 % loss with 90 % power at its
+  first Holm step, 2 to 30.
+- *A row is decided or undecided.* What Holm rejects is a confirmed loss (blocks unless a
+  trade-off covers it). Any other row is cleared only by its one-sided 95 % upper bound, from
+  layouts as units, at most 3 %; else it is *undecided*, never "no loss", and the verdict is
+  UNDECIDED: it passes only with every row decided and no round due. One that any round given
+  didn't compare (not compared, above) never passes. No interim look: no block early and no pass
+  early, so the error needs no spending.
 - *The counter's resolution is no verdict either way.* A difference within the counter's step
   (1 µs, 1 µs / K batched, a coarser reported step, a byte) that the test doesn't reject is
-  *unresolved*, reported; a consistent one is tested like any other. No relative tolerance.
+  *unresolved*, reported; its bound is the larger of the step and its layouts' bound (one layout:
+  none); a consistent one is tested like any other. No relative tolerance.
   A reading below one step (a block's median under it, a phase printing 0.0) is a reading, never
   dropped: it stands for half a step. Below it on both sides in every block, a hypothesis is
   *below resolution*: outside the Holm family, and covered by its case's measured whole run

@@ -253,7 +253,7 @@ def passes(records_of=None, blocks=2, layouts=None, sides=SIDES, order_of=None):
     timing = gate_module.round_inputs(MACHINE["fleet_host"])
     out, t = [], 1000
     for b in range(1, blocks + 1):
-        layout = layouts[b - 1] if layouts else 1
+        layout = gate_module.block_layout(b, layouts) if layouts else 1
         order = order_of(b) if order_of else fast.palindrome(list(sides), b)
         runs = {}
         for i, (side, run) in enumerate(order):
@@ -277,6 +277,13 @@ def passes(records_of=None, blocks=2, layouts=None, sides=SIDES, order_of=None):
             out.append({"n": n, "side": side, "path": f"pass-{n}-{side}.json", "report": rep})
         t += 100
     return sorted(out, key=lambda p: p["n"])
+
+
+def seeded(k=0, n=2):
+    """Round k's own layouts, n of them after every earlier round's (the gate's method, 2 Dec 2026: a round
+    decides only on fresh layouts, at least two as units), and its context naming them."""
+    seeds = list(range(2 + n * k, 2 + n * (k + 1)))
+    return seeds, {**CONTEXT, "round": k, "layout_seeds": f"{seeds[0]}-{seeds[-1]}"}
 
 
 def jitter(side, n):
@@ -551,7 +558,8 @@ class Rounds(unittest.TestCase):
     GUARDS = {"passed": True, "errors": [], "guards": 81}
 
     def round_(self, factor, k=0, **kw):
-        return run_gate(passes(slower(factor), **kw), context={**CONTEXT, "round": k})
+        seeds, context = seeded(k)
+        return run_gate(passes(slower(factor), layouts=seeds, **kw), context=context)
 
     def test_a_loss_needs_two_rounds_and_the_family_s_holm(self):
         first = self.round_(1.08)
@@ -578,7 +586,7 @@ class Rounds(unittest.TestCase):
         family = [f"base|c{i}|time/q" for i in range(1000)]
         loss, others, later = family[0], family[1:21], family[21]
         r1 = {"family": family, "pvalues": {**{h: 0.5 for h in family}, loss: 0.04, **{h: 0.03 for h in others}}}
-        r2 = {"pvalues": {loss: 1e-4, **{h: 0.5 for h in others}, later: 1e-9}}
+        r2 = {"pvalues": {loss: 1e-4, **{h: 0.5 for h in others}, later: 1e-9}, "context": seeded(1)[1]}
         d = gate_module.decide([[r1, r2]])
         self.assertEqual(d["losses"], [loss], "SPEC the screened row round 2 shows is a loss")
         self.assertEqual(d["pending"], [later], "SPEC the row first shown in round 2 waits for round 3")
@@ -605,7 +613,7 @@ class Rounds(unittest.TestCase):
     def test_a_one_layout_round_says_it_is_no_release_gate(self):
         """Spec: the master, 2 Dec 04:43: a gate rendered with one layout says so in its first line, and its
         renderer refuses to call itself a release gate."""
-        text = gate_module.render(self.round_(1.0))
+        text = gate_module.render(run_gate(passes(slower(1.0)), context={**CONTEXT, "round": 0}))
         title = next(line for line in text.splitlines() if line.startswith("# "))
         self.assertTrue(title.startswith("# Timing round 0: "), title)
         self.assertIn("\n\n**One layout (seed 1): the layout is untested", text.split(title, 1)[1][:200])
@@ -623,23 +631,91 @@ class Rounds(unittest.TestCase):
         self.assertEqual(units(0.0), gate_module.CONFIRM_MAX_LAYOUTS)
         self.assertEqual(units(1.0), gate_module.CONFIRM_MAX_LAYOUTS)
 
+    def test_a_row_within_the_step_is_bounded_by_its_layouts_spread_too(self):
+        """Spec: the method note, section 5: an unresolved row is "undecided below the step, never 'no loss'";
+        review r1 of 2 Dec, B1: the step bounds the counter's quantisation, not the sampling. A peak at 50 MiB
+        (step 1 MiB, 2 %) whose six layouts read +6, -4, +5, -5, +4, -5 % has its mean within the step and a
+        one-sided 95 % bound of about 0.05 + 2.015 x 5.0 / 2.45 = 4.2 % (hand-worked): not cleared. Six layouts
+        that read alike are the step's ties: the step bounds them. One layout bounds nothing."""
+        blocks = list(range(1, 7))
+
+        def peak(shifts, layouts):
+            return gate_module.dimension([[50.0]] * 6, blocks, [[50.0 * (1 + s)] for s in shifts], blocks, layouts,
+                                         "MiB")
+        seeds = {b: b + 1 for b in blocks}
+        wide = peak((0.06, -0.04, 0.05, -0.05, 0.04, -0.05), seeds)
+        self.assertEqual(wide["status"], "unresolved", wide)
+        self.assertGreater(wide["upper"], gatestats.CLEARANCE_PERCENT, "SPEC a wide spread within the step is no bound")
+        tied = peak((0.0,) * 6, seeds)
+        self.assertLessEqual(tied["upper"], gatestats.CLEARANCE_PERCENT, tied)
+        self.assertIsNone(peak((0.0,) * 6, {})["upper"], "SPEC one layout bounds nothing")
+
+    def test_a_round_on_an_earlier_round_s_layouts_decides_nothing(self):
+        """Spec: the method note, section 2, condition (a): a later round decides alone, on layouts of its own;
+        review r1 of 2 Dec, B2: two rounds on seed 1 (tonight's gate, or a report from before seeds per round)
+        with a screened row at p2 = 1e-6 confirm no loss; the row waits for a fresh round. Neither does a round
+        of one fresh layout, nor one sharing a layout with round 1."""
+        h = "base|c|time/q"
+        first = {"family": [h], "pvalues": {h: 0.01}, "context": {"layout_seeds": "1-2"}}
+        for seeds in ("1-2", "3", "2-4"):
+            with self.subTest(seeds=seeds):
+                d = gate_module.decide([[first, {"pvalues": {h: 1e-6}, "context": {"layout_seeds": seeds}}]])
+                self.assertEqual((d["losses"], d["pending"]), ([], [h]), "SPEC a round not fresh confirms nothing")
+                self.assertEqual(len(d["stale"]), 1, d["stale"])
+        legacy = [{"family": [h], "pvalues": {h: 0.01}}, {"pvalues": {h: 1e-6}}]
+        self.assertEqual(gate_module.decide([legacy])["losses"], [])
+        fresh = gate_module.decide([[first, {"pvalues": {h: 1e-6}, "context": {"layout_seeds": "3-4"}}]])
+        self.assertEqual(fresh["losses"], [h])
+
+    def test_a_confirmation_is_planned_from_the_whole_family(self):
+        """Spec: the method note, section 2: round 2 decides by Holm over the rows round 1 screened in every timed
+        part together; review r1 of 2 Dec, B3: a row its own part's Holm would reject but the family's doesn't is
+        pending, and `confirm` writes the round that decides it. Part A screens one row, part B four; A's row at
+        p2 = 0.02 is below 0.045 / 1 but above Holm's first step 0.045 / 5, so it waits for round 3."""
+        a = "base|lab-olympics|time/q06"
+        others = [f"base|elsewhere-{i}|time/q" for i in range(4)]
+
+        def part(family, p1, p2, prefix):
+            rounds = [self.round_(1.0, k) for k in (0, 1)]
+            for r, ps in zip(rounds, (p1, p2)):
+                r.update(family=family, pvalues=ps)
+                r["context"]["prefix"] = prefix
+            return rounds
+        parts = [part([a], {a: 0.01}, {a: 0.02}, "rg-a"),
+                 part(others, {h: 0.01 for h in others}, {h: 0.5 for h in others}, "rg-b")]
+        written = []
+        with tempfile.TemporaryDirectory() as tmp:
+            paths = []
+            for n, r in enumerate(parts[0] + parts[1]):
+                paths.append(Path(tmp) / f"round-{n}.json")
+                paths[-1].write_text(json.dumps(r), encoding="utf-8")
+            argv = ["release_gate.py", "confirm", "--reports", *map(str, paths), "--out", str(Path(tmp) / "jobs")]
+            with patch.object(sys, "argv", argv), \
+                    patch.object(gate_module, "checkout_rev", lambda checkout, cand, harness: harness), \
+                    patch.object(gate_module.hosts_registry, "write_job",
+                                 side_effect=lambda path, text, checkout, jobs: written.extend(jobs) or path), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(gate_module.main(), 0)
+        self.assertEqual([j["id"] for j in written], ["rg-a-confirm2"], "SPEC the family's pending row gets its round")
+        self.assertEqual(written[0]["steps"][1][2:], ["plan-cases", "lab-olympics"])
+
     def test_a_loss_first_seen_while_confirming_another_is_confirmed_not_dropped(self):
         """Round 8: combine() followed only round 1's flags, so a loss round 2 showed passed."""
         family = ["base|a|time/q", "base|b|time/q"]
         r1 = {"family": family, "pvalues": {family[0]: 0.001, family[1]: 0.5}}
-        r2 = {"pvalues": {family[0]: 0.001, family[1]: 0.0001}}
+        r2 = {"pvalues": {family[0]: 0.001, family[1]: 0.0001}, "context": seeded(1)[1]}
         d = gate_module.decide([[r1, r2]])
         self.assertEqual((d["losses"], d["pending"]), ([family[0]], [family[1]]))
-        d = gate_module.decide([[r1, r2, {"pvalues": {family[1]: 0.0002}}]])
+        d = gate_module.decide([[r1, r2, {"pvalues": {family[1]: 0.0002}, "context": seeded(2)[1]}]])
         self.assertEqual(sorted(d["losses"]), family)
         # Round 3's Holm runs over round 2's screened rows alone (the method note of 2 Dec 2026), not the
         # family: in a family of a thousand a round-2 p of 0.004 can still be rejected there, so it waits;
         # one above the screen can't, so it doesn't.
         many = family + [f"base|c{i}|time/q" for i in range(1000)]
         r1 = {"family": many, "pvalues": {**{h: 0.5 for h in many}, family[0]: 0.001}}
-        d = gate_module.decide([[r1, {"pvalues": {family[0]: 0.5, family[1]: 0.004}}]])
+        d = gate_module.decide([[r1, {"pvalues": {family[0]: 0.5, family[1]: 0.004}, "context": seeded(1)[1]}]])
         self.assertEqual(d["pending"], [family[1]])
-        d = gate_module.decide([[r1, {"pvalues": {family[0]: 0.5, family[1]: 0.05}}]])
+        d = gate_module.decide([[r1, {"pvalues": {family[0]: 0.5, family[1]: 0.05}, "context": seeded(1)[1]}]])
         self.assertEqual(d["pending"], [])
 
     def test_the_test_is_one_sided_holm_and_the_rounds_as_declared(self):
@@ -699,8 +775,8 @@ class Rounds(unittest.TestCase):
                                anon=1_000_000 if side == "cand" else base_anon)]
             return of
         family = [f"{s}|lab-olympics|memory/anon_kernel" for s in ("base", "main")]
-        rounds = [run_gate(passes(records_of(1_000_000 if k < 3 else None), blocks=4), family=family,
-                           context={**CONTEXT, "round": k}) for k in range(4)]
+        rounds = [run_gate(passes(records_of(1_000_000 if k < 3 else None), blocks=4, layouts=seeded(k)[0]),
+                           family=family, context=seeded(k)[1]) for k in range(4)]
         passed, text = gate_module.verdict(rounds, self.W3C, self.GUARDS)
         self.assertFalse(passed)
         self.assertIn("**not compared**: lab-olympics against base: memory/anon_kernel", text)
@@ -1372,13 +1448,14 @@ class Verdicts(unittest.TestCase):
 
     def test_cases_not_run_block_and_those_left_to_the_big_host_must_be_timed_there(self):
         self.assertFalse(run_gate(passes(), not_run={"bsbm-bi-100m": "its cap is 28 GB"})["passed"])
-        here = run_gate(passes(), elsewhere={"bsbm-bi-100m": "timed on dev-a-wsl"})
+        seeds, context = seeded()
+        here = run_gate(passes(layouts=seeds), elsewhere={"bsbm-bi-100m": "timed on dev-a-wsl"}, context=context)
         ok = {"passed": True, "errors": [], "guards": 81}
         w3c = {"passed": True, "errors": []}
         passed, text = gate_module.verdict([here], w3c, ok)
         self.assertFalse(passed)
         self.assertIn("NOT timed anywhere: bsbm-bi-100m", text)
-        big = {**here, "planned": ["bsbm-bi-100m"], "elsewhere": {}, "context": {**CONTEXT, "host": "dev-a-wsl"}}
+        big = {**here, "planned": ["bsbm-bi-100m"], "elsewhere": {}, "context": {**context, "host": "dev-a-wsl"}}
         self.assertTrue(gate_module.verdict([here, big], w3c, ok)[0])
 
     def test_a_series_the_candidate_lost_blocks(self):
@@ -1875,7 +1952,8 @@ class BelowResolution(unittest.TestCase):
             prepare = [5.0] * 5 if side == "cand" else [0.0] * 5
             return [record(samples={"read": [10.0, 10.1, 9.9, 10.0, 10.2], "prepare": prepare,
                                     "wall": [300.0, 301.0, 299.5, 300.2, 300.4]})]
-        summary = run_gate(passes(records_of, blocks=3))
+        seeds, context = seeded(n=3)
+        summary = run_gate(passes(records_of, blocks=3, layouts=seeds), context=context)
         passed, text = gate_module.verdict([summary], Rounds.W3C, Rounds.GUARDS)
         self.assertFalse(passed, text)
         self.assertIn("**emerged**: lab-olympics against base: time/prepare: 0 -> 5 ms", text)
