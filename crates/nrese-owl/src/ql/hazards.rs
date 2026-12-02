@@ -63,8 +63,8 @@ pub enum Hazard {
     /// [`Self::OutsideProfile`] where the only term to name it by is an anonymous individual
     /// (a blank node), which a reason never names: its label is the store's.
     OutsideProfileAnonymous,
-    /// An axiom outside the profile, as [`Self::OutsideProfile`], that equates individuals
-    /// and names no term: global, which needs none.
+    /// An axiom outside the profile, as [`Self::OutsideProfile`], that equates individuals:
+    /// global, named by no term whether or not one could name it.
     Equating,
     /// An axiom the reader leaves out or alters ([`Diagnostic::alters_axioms`]), with its
     /// diagnostic: any term may miss the axiom's conclusions (I24c-2): global.
@@ -946,9 +946,11 @@ fn hazards_with_rules(
             None => None,
         };
         // An equating axiom is global whether or not a term names it: a global hazard
-        // reaches every term.
-        if equality && outside_global.is_none() {
-            outside_global = Some(name.map_or(Hazard::Equating, |t| outside_profile(o, t)));
+        // reaches every term. It is [`Hazard::Equating`] whichever term would name it, so no
+        // first by id picks among several; and `Equating` is the cautious reading: the reader
+        // takes every predicate, one with no id too, as one whose answers may be missing.
+        if equality {
+            outside_global = Some(Hazard::Equating);
         }
         let Some(first) = name else {
             if equality {
