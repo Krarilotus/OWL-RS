@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""A seed sweep of the seeded random and fuzz tests (benches/seed-sweeps.toml): every target's
+"""A seed sweep of the seeded random and fuzz tests (scripts/lib/fuzz-targets.txt, the one list): every target's
 seeded tests once per seed (NRESE_FUZZ_SEED), seed after seed, in the working tree it runs in
 (a queue job's checkout). A problem-finder: untimed, resumable, a chunk at a time.
 
@@ -9,7 +9,7 @@ seeded tests once per seed (NRESE_FUZZ_SEED), seed after seed, in the working tr
 
 `build` compiles every target's tests (release with debug assertions and overflow checks:
 release speed, the checks a debug build has). Each test run sits under its target's own memory
-cap (`memory_mib` in the targets file, else --memory-mib, 4000) through scripts/capped-chunk.py;
+cap (a line's `memory_mib=N` in the list, else --memory-mib, 4000) through scripts/capped-chunk.py;
 a run that reaches it is CAP-REACHED, the sweep's setting, never counted as a finding. A chunk's
 own cap must hold the largest target's (`run` says which). `run` writes OUT/results.tsv (seed, target,
 status, seconds, cap, cargo's result lines) as it goes and a failure's whole output to OUT/failures/.
@@ -34,7 +34,6 @@ import re
 import subprocess
 import sys
 import time
-import tomllib
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -42,8 +41,23 @@ ENV = {"CARGO_PROFILE_RELEASE_DEBUG_ASSERTIONS": "true", "CARGO_PROFILE_RELEASE_
 
 
 def targets(path: Path) -> list[dict]:
-    with open(path, "rb") as f:
-        return tomllib.load(f)["target"]
+    """The list's tests by target, in its order: crate, `lib` or `test`, the filters, and `memory_mib` (the
+    largest a line of the target gives) when one does. A line: crate:target:filter[ memory_mib=N]."""
+    out: dict[tuple[str, str], dict] = {}
+    for line in path.read_text(encoding="utf-8").splitlines():
+        if not line.strip() or line.startswith("#"):
+            continue
+        entry, *settings = line.split()
+        crate, target, test = entry.split(":", 2)
+        t = out.setdefault((crate, target), {"crate": crate, "filters": [],
+                                             **({"lib": True} if target == "lib" else {"test": target})})
+        t["filters"].append(test)
+        for setting in settings:
+            key, _, value = setting.partition("=")
+            if key != "memory_mib" or not value.isdigit():
+                raise SystemExit(f"{path}: {line!r}: a line's only setting is memory_mib=N")
+            t["memory_mib"] = max(t.get("memory_mib", 0), int(value))
+    return list(out.values())
 
 
 def name(t: dict) -> str:
@@ -207,7 +221,7 @@ def verdict(args) -> int:
 
 def main() -> int:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("--targets", type=Path, default=ROOT / "benches" / "seed-sweeps.toml")
+    p.add_argument("--targets", type=Path, default=ROOT / "scripts" / "lib" / "fuzz-targets.txt")
     sub = p.add_subparsers(dest="command", required=True)
     sub.add_parser("build")
     r = sub.add_parser("run")

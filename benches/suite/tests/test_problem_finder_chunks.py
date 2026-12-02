@@ -20,7 +20,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
-READS = ("benches/seed-sweeps.toml", "benches/suite/suitekit/__init__.py", "benches/suite/suitekit/lock.py",
+READS = ("scripts/lib/fuzz-targets.txt", "benches/suite/suitekit/__init__.py", "benches/suite/suitekit/lock.py",
          "benches/suite/suitekit/ns.py", "benches/suite/suitekit/runtime.py", "scripts/capped-chunk.py",
          "scripts/seed-sweep.py")
 
@@ -126,7 +126,7 @@ class SeedSweep(unittest.TestCase):
         self.assertEqual(sweep.seeds("1-5", "52580,3"), [52580, 3, 1, 2, 4, 5])
 
     def test_every_target_names_a_crate_and_its_seeded_tests(self):
-        targets = sweep.targets(ROOT / "benches/seed-sweeps.toml")
+        targets = sweep.targets(ROOT / "scripts/lib/fuzz-targets.txt")
         self.assertGreaterEqual(len(targets), 13)
         for t in targets:
             with self.subTest(target=sweep.name(t)):
@@ -136,7 +136,7 @@ class SeedSweep(unittest.TestCase):
 
     def test_each_target_runs_under_its_own_cap(self):
         # 14 Oct 2026: tableau_fuzz's seed 600026 needs 6 GB, every answer right.
-        targets = {sweep.name(t): t for t in sweep.targets(ROOT / "benches/seed-sweeps.toml")}
+        targets = {sweep.name(t): t for t in sweep.targets(ROOT / "scripts/lib/fuzz-targets.txt")}
         fuzz = sweep.capped(targets["nrese-dl:tableau_fuzz"], ["--", "x"], 4000, 20)
         self.assertEqual(fuzz[fuzz.index("--memory-mib") + 1], "8192")
         self.assertEqual(fuzz[fuzz.index("--") + 1:][:2], ["cargo", "test"])
@@ -164,8 +164,8 @@ class SweepResume(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.out = Path(self.tmp.name)
-        targets = self.out / "targets.toml"
-        targets.write_text('[[target]]\ncrate = "c"\ntest = "t"\nfilters = ["f"]\nmemory_mib = 8192\n', encoding="utf-8")
+        targets = self.out / "targets.txt"
+        targets.write_text("c:t:f memory_mib=8192\n", encoding="utf-8")
         self.args = SimpleNamespace(out=str(self.out), targets=targets, seeds="1-4", first="", budget_min=5,
                                     memory_mib=4000)
 

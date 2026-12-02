@@ -17,8 +17,14 @@ out="${2:-fuzz-out}"
 mkdir -p "$out"
 deadline=$(( $(date +%s) + ${hours%.*} * 3600 ))
 
-# The test binaries (crate:target) and the tests in them that draw random cases.
-mapfile -t targets < <(grep -v '^#' scripts/lib/fuzz-targets.txt | tr -d '\r' | grep .)
+# The test binaries (crate:target) and, per binary, the tests in it that draw random cases (one a
+# line of the list, a seed sweep's ` memory_mib=N` after it): each binary is built and run once a seed.
+declare -A filters
+targets=()
+while IFS=: read -r crate target filter; do
+  [ -n "${filters[$crate:$target]+set}" ] || targets+=("$crate:$target")
+  filters[$crate:$target]+=" ${filter%% *}"
+done < <(grep -v '^#' scripts/lib/fuzz-targets.txt | tr -d '\r' | grep .)
 
 # A build's test harness: the one executable cargo built for the requested target (an
 # integration test by its name, or the library) in the test profile. The build of an
@@ -54,7 +60,7 @@ EOF
 declare -A binary
 : >"$out/binaries.txt"
 for entry in "${targets[@]}"; do
-  IFS=: read -r crate target filter <<<"$entry"
+  IFS=: read -r crate target <<<"$entry"
   if [ "$target" = lib ]; then kind=(--lib); else kind=(--test "$target"); fi
   build_log="$out/build-$crate-$target.log"
   build_json="$out/build-$crate-$target.json"
@@ -75,9 +81,10 @@ runs=0
 failures=0
 while [ "$(date +%s)" -lt "$deadline" ]; do
   for entry in "${targets[@]}"; do
-    IFS=: read -r crate target filter <<<"$entry"
+    IFS=: read -r crate target <<<"$entry"
     log="$out/$crate-$target-$seed.log"
-    if NRESE_FUZZ_SEED=$seed nice "${binary[$crate:$target]}" $filter -q >"$log" 2>&1; then
+    # shellcheck disable=SC2086  # one word a filter
+    if NRESE_FUZZ_SEED=$seed nice "${binary[$entry]}" ${filters[$entry]} -q >"$log" 2>&1; then
       rm -f "$log"
     else
       failures=$((failures + 1))

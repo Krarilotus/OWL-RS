@@ -391,7 +391,7 @@ run_seeds() {
   run_targets "random tests" scripts/lib/fuzz-targets.txt "$seeds" "$@"
 }
 
-# The tests a target list names (LIST: crate:target:filter, target `lib` for the unit tests) of the
+# The tests a target list names (LIST: crate:target:filter[ memory_mib=N], target `lib` for the unit tests) of the
 # given crates: once for each seed of SEEDS, or once as they are for none. WHAT names them in a failure.
 run_targets() {
   local what=$1 list=$2 seeds=$3
@@ -403,6 +403,7 @@ run_targets() {
   content=$(cat -- "$list") || { echo "$what: can't read the list $list" >&2; return 2; }
   for name in "$@"; do wanted[$name]=1; done
   while IFS=: read -r crate target filter; do
+    filter=${filter%% *}  # a seed sweep's ` memory_mib=N` after it
     [ -n "${wanted[$crate]:-}" ] || continue
     crates+=("$crate") targets+=("$target") filters+=("$filter")
     binary=$crate
