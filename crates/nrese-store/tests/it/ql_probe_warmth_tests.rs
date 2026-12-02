@@ -1,7 +1,8 @@
 //! What the QL rewriting asked of the data (docs/design/ql-rewriting.md §3) is kept for a
 //! publication and those that follow it with the same rewriting, never across a publication
-//! that starts it anew: the rewriting switched off and on. A query read after such a change
-//! answers as on a store opened on the same data.
+//! that starts it anew: the rewriting switched off and on, its closure changed, or the
+//! `owl2-dl` mode switched on and off. A query read after such a change answers as on a
+//! store opened on the same data.
 
 use crate::ql_rewriting_tests::store;
 use nrese_reasoner::rulesets::Ruleset;
@@ -101,5 +102,24 @@ fn a_query_after_the_rewriting_switched_off_and_on_answers_as_a_store_opened_on_
     after("the rewriting switched off and on", |store| {
         store.set_ql_rewriting(QlRewritingMode::Off);
         store.set_ql_rewriting(QlRewritingMode::On);
+    });
+}
+
+/// Across the closure changed to `owl2-rl` and back to `owl2-ql` on the same data.
+#[test]
+fn a_query_after_the_closure_changed_and_back_answers_as_a_store_opened_on_its_data() {
+    after("the closure changed to owl2-rl and back", |store| {
+        store.rematerialise(Ruleset::Owl2Rl).unwrap();
+        store.rematerialise(Ruleset::Owl2Ql).unwrap();
+    });
+}
+
+/// Across the `owl2-dl` mode switched on (no QL rewriting: its bounds answer) and off again
+/// with no write.
+#[test]
+fn a_query_after_the_dl_mode_switched_on_and_off_answers_as_a_store_opened_on_its_data() {
+    after("the owl2-dl mode switched on and off", |store| {
+        store.use_dl(true, false);
+        store.use_dl(false, false);
     });
 }

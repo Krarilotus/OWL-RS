@@ -4340,6 +4340,10 @@ pub(crate) mod ql_process_memory_tests;
 #[path = "service/ql_setting_tests.rs"]
 mod ql_setting_tests;
 
+#[cfg(test)]
+#[path = "service/ql_probe_lifetime_tests.rs"]
+mod ql_probe_lifetime_tests;
+
 /// Test seams in the reasoning certificate's lifecycle: each runs a test's closure once, on the
 /// thread that reaches it.
 #[cfg(test)]
