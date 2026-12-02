@@ -4,8 +4,8 @@ fuzz campaign and the seed sweep read.
 Spec (the seeds list, the master's form of 2 Dec 2026 and his ruling of 11:47): the list and the code
 cannot drift. Every test that draws from NRESE_FUZZ_SEED, directly or through a function of its target,
 has a line, or a `# not run: crate:target:path - reason` line saying why it isn't run. Every line names
-a test of its target by its libtest path, so a line whose test moved or was renamed fails here instead
-of selecting nothing; and no line's filter (a substring, to libtest and nextest) selects a test the
+a test of its target by its libtest path, so a line whose test moved, was renamed or is ignored fails
+here instead of running nothing; and no line's filter (a substring, to libtest and nextest) selects a test the
 list doesn't name. Which tests draw from the seed: seeded_tests.py.
 
 Run: python benches/suite/tests/isolation.py discover -s benches/suite/tests -p test_fuzz_targets.py
@@ -39,7 +39,8 @@ def listed(text: str) -> tuple[list[tuple[str, str, str]], dict[tuple[str, str, 
 
 def problems(root: Path, text: str) -> dict[str, list[str]]:
     """What the contract refuses in a tree and a list, each as crate:target:path: `missing`, a test drawing
-    from the seed with neither a line nor a reason; `dead`, a line naming no test of its target; `also`, a
+    from the seed with neither a line nor a reason; `dead`, a line naming no test of its target (a run line, no
+    test that runs: the runners skip an ignored test unless asked); `also`, a
     test a line's filter selects that the list doesn't name."""
     run, not_run = listed(text)
     seeded_tests.code_of.cache_clear()  # the sources as they are now
@@ -52,9 +53,10 @@ def problems(root: Path, text: str) -> dict[str, list[str]]:
                            if t.seeded and (crate, target, t.path) not in named]
     for crate, target, path in [*run, *not_run]:
         found = tests.get((crate, target), [])
-        if path not in {t.path for t in found}:
+        ran = (crate, target, path) in set(run)
+        if path not in {t.path for t in found if not (ran and t.ignored)}:
             out["dead"].append(f"{crate}:{target}:{path}")
-        elif (crate, target, path) in set(run):
+        elif ran:
             out["also"] += [f"{crate}:{target}:{t.path} (by {path})" for t in found
                             if path in t.path and t.path != path and (crate, target, t.path) not in set(run)]
     return out
@@ -138,6 +140,19 @@ class Planted(unittest.TestCase):
                                          "nrese-reasoner:lib:graph_sets::tests::updates_equal_recomputation"],
                          "SPEC a line naming no test of its target is refused")
         self.assertIn("nrese-reasoner:lib:graph_sets::moved::updates_equal_recomputation", found["missing"])
+
+    def test_a_line_whose_test_is_ignored_is_refused(self):
+        """The test runners skip an ignored test unless asked, so its line would run nothing on every seed; the
+        list names such a test as not run, with its reason."""
+        source = self.crate / "src" / "graph_sets.rs"
+        text = source.read_text(encoding="utf-8")
+        old = "    #[test]\n    fn updates_equal_recomputation() {"
+        self.assertEqual(text.count(old), 1)
+        source.write_text(text.replace(old, "    #[test]\n    #[ignore]\n    fn updates_equal_recomputation() {"),
+                          encoding="utf-8")
+        self.assertEqual(problems(self.root, self.list)["dead"],
+                         ["nrese-reasoner:lib:graph_sets::tests::updates_equal_recomputation"],
+                         "SPEC a line naming an ignored test is refused: it would run nothing")
 
 
 if __name__ == "__main__":
