@@ -659,6 +659,10 @@ def dimension(base: list[list[float]], base_blocks: list, new: list[list[float]]
         out["ci"] = [math.exp(-hi), math.exp(-lo)] if higher_is_better else [math.exp(lo), math.exp(hi)]
         if higher_is_better:
             out["ratio"] = math.exp(-r["mean_log"])
+    # Its loss's upper bound only from layouts as units: one build per side times one layout, and its
+    # interval is about those two builds (the method note: a one-layout round clears nothing).
+    out["layouts"] = len(set(lays))
+    out["upper"] = gatestats.upper_percent(r) if out["layouts"] > 1 else None
     below = shapes["both below"] + shapes["base below"] + shapes["new below"]
     if shapes["zero"] or shapes["missing"]:
         out["status"] = "incomplete"         # a zero where the counter has no step, or a block without readings
@@ -670,12 +674,14 @@ def dimension(base: list[list[float]], base_blocks: list, new: list[list[float]]
         out["status"] = "emerged"            # OUTSIDE_FAMILY: blocks unless the owner accepts it
     elif r["verdict"] == "incomplete":
         out["status"] = "incomplete"
-    elif r["p"] <= gatestats.ALPHA * gatestats.PAIR_WEIGHTS[0]:
-        out["status"] = "loss shown"         # this round: a confirmation is due (rounds_needed)
+    elif r["p"] <= gatestats.SCREEN:
+        out["status"] = "loss shown"         # this round: screened, a confirmation is due
     elif r.get("below_resolution") or below:
-        out["status"] = "unresolved"         # within the counter's step, no loss shown
+        out["status"] = "unresolved"         # within the counter's step: undecided below it
+    elif out["upper"] is not None and out["upper"] <= gatestats.CLEARANCE_PERCENT:
+        out["status"] = "cleared"            # no loss above CLEARANCE_PERCENT shown, layouts as units
     else:
-        out["status"] = "no loss shown"
+        out["status"] = "undecided"          # neither screened nor bounded: never "no loss"
     return out
 
 
@@ -773,13 +779,13 @@ def block_step(gate_: list[str], n: int, harness: str, layout: int, plan_: str |
 
 
 def decide(parts: list[list[dict]]) -> dict:
-    """Every declared hypothesis of every timed part through its rounds: its p-value per round, the
-    combined p (gatestats.combine_rounds), and Holm over the whole family. `losses`: rejected
-    (blocks unless an approved trade-off covers it); `pending`: a round that could still reject it
-    hasn't run (round 2 for a round-1 p within 0.9 alpha; round 3 for one measured in round 2 that
-    round 3 could still get rejected, whether or not round 1 flagged it: a loss first seen while
-    confirming another is confirmed too, not dropped); everything else passes at the end of its
-    budget."""
+    """Every declared hypothesis of every timed part through its rounds: its p-value per round and the
+    split rule over the whole family (gatestats.split_rule: round 1 screens, a later round decides alone).
+    `losses`: rejected (blocks unless an approved trade-off covers it); `pending`: a round that could still
+    reject it hasn't run (round 2 for one round 1 screened; round 3 for one round 2 screened and didn't
+    reject, whether or not round 1 screened it: a loss first seen while confirming another is confirmed
+    too, not dropped); `undecided`: neither rejected nor bounded below CLEARANCE_PERCENT, which no pass
+    says is no loss."""
     family, rounds_p, where, untested, resolution = [], {}, {}, {}, {}
     for rounds in parts:
         declared = rounds[0].get("family") or list(rounds[0].get("pvalues", {}))
@@ -805,26 +811,20 @@ def decide(parts: list[list[dict]]) -> dict:
     outside = {h: sorted(resolution[h]) for h in family
                if h in resolution and h not in untested and all(p is None for p in rounds_p.get(h, [None]))}
     family = [h for h in family if h not in outside]
-    combined = {h: gatestats.combine_rounds(rounds_p.get(h, [None, None, None])) for h in family}
-    rejected = gatestats.holm(combined)
-    # Round 3 where it could still decide: Holm rejects it if every hypothesis measured in round 2
-    # came out of round 3 at p = 0 (Holm only rejects more as p-values fall, so nothing outside
-    # that set ever can). With a large family that takes a round-2 p near alpha / m, not 0.1 alpha.
-    third = {h for h in family
-             if h not in rejected and len(where[h]) == 2 and rounds_p.get(h, [None] * 3)[1] is not None}
-    best = gatestats.holm({h: gatestats.combine_rounds([*rounds_p[h][:2], 0.0]) if h in third else p
-                           for h, p in combined.items()})
-    pending = []
+    split = gatestats.split_rule(family, rounds_p, {h: len(where[h]) for h in family})
+    combined, rejected = split["deciding"], split["rejected"]
+    # Decided "no loss above CLEARANCE_PERCENT": its bound in the latest round that tested it, from
+    # layouts as units (dimension()'s `upper`); any other row not rejected is undecided.
+    upper = {}
     for h in family:
-        if h in rejected:
-            continue
-        ps = rounds_p.get(h, [None, None, None])
-        if ps[0] is not None and ps[0] <= gatestats.ALPHA * gatestats.PAIR_WEIGHTS[0] and len(where[h]) < 2:
-            pending.append(h)
-        elif h in third and h in best:
-            pending.append(h)
+        for report in where[h][:3]:
+            if h in (report.get("pvalues") or {}):
+                upper[h] = (report.get("upper") or {}).get(h)
+    undecided = [h for h in family if h not in rejected and h not in untested
+                 and not (upper.get(h) is not None and upper[h] <= gatestats.CLEARANCE_PERCENT)]
     return {"family": family, "m": len(family), "combined": combined, "rounds": rounds_p,
-            "losses": sorted(rejected, key=lambda h: combined[h]), "pending": pending,
+            "losses": sorted(rejected, key=lambda h: combined[h]), "pending": split["pending"],
+            "screened": split["s1"], "undecided": undecided, "upper": upper,
             "not_compared": {h: untested[h] for h in family if h in untested}, "outside": outside}
 
 
@@ -1236,7 +1236,7 @@ def gate(passes: list[dict], sides: dict[str, str], candidate: str, required: li
                            "run": p["report"].get("run"), "layout": p["report"].get("layout")}
                           for p in ordered_passes],
                "diagnostic": diagnostic or min_blocks < CAMPAIGN_BLOCKS, "required": required,
-               "context": context, "flagged": [], "other_blocking": [], "pvalues": {}, "resolution": {}, "emerged": [],
+               "context": context, "flagged": [], "other_blocking": [], "pvalues": {}, "upper": {}, "resolution": {}, "emerged": [],
                "not_run": not_run, "elsewhere": elsewhere, "errors": list(timing_errors or ()),
                "candidate_failures": {}, "known_issues": {}, "fixed": {}, "comparisons": {}, "blocking": []}
     if missing := [s for s in required if s not in baselines]:
@@ -1332,7 +1332,7 @@ def gate(passes: list[dict], sides: dict[str, str], candidate: str, required: li
                         summary["emerged"].append({"side": side, "case": case, "dimension": d, "base": r["base"],
                                                    "new": r["new"], "unit": r["unit"], "step": r["step"]})
                     continue
-                summary["pvalues"][h] = r["p"]
+                summary["pvalues"][h], summary["upper"][h] = r["p"], r.get("upper")
                 if r["status"] == "incomplete":
                     summary["blocking"].append(f"{case} against {side}: {d}: incomplete ({describe(r)})")
                 elif r["status"] == "loss shown":
@@ -1452,22 +1452,54 @@ def landing_opening(summary: dict, first: dict | None) -> list[str]:
     return [*lines, ""]
 
 
+def could_decide(summary: dict) -> list[str]:
+    """The round's first lines: what it could decide. Its layouts (one: a timing round, not a release
+    gate, clearing nothing); how many tested rows it bounded below CLEARANCE_PERCENT; the loss its rows
+    could show with 90 % power at their round's threshold (round 1 the screen, a later one Holm's first
+    step over the rows it tested)."""
+    seeds = round_seeds(summary["context"])
+    tested = list(summary["pvalues"])
+    k = int(summary["context"].get("round", 0) or 0)
+    alpha = gatestats.SCREEN if k == 0 else gatestats.ALPHA * gatestats.PAIR_WEIGHTS[0] / max(1, len(tested))
+    shows = sorted(x for h in tested if (r := dimension_in(summary, *h.split("|", 2)))
+                   and (x := gatestats.detectable_percent(r, alpha)) is not None)
+    cleared = [h for h, u in summary.get("upper", {}).items() if u is not None and u <= gatestats.CLEARANCE_PERCENT]
+    lines = []
+    if len(seeds) < 2:
+        lines.append(f"**One layout (seed {seeds[0]}): the layout is untested. A timing round, not a release gate: "
+                     "it clears no row, and an interval that excludes 1 is about these two builds.**")
+    lines.append(f"What this round could decide: {len(seeds)} layouts as units; {len(cleared)} of {len(tested)} "
+                 f"tested rows bounded below {gatestats.CLEARANCE_PERCENT:g} %; "
+                 + (f"with 90 % power its rows show a loss of {shows[len(shows) // 2]:.1f} % (median), "
+                    f"{shows[(3 * len(shows)) // 4]:.1f} % (a quarter need more) at one-sided {alpha:.3g}."
+                    if shows else "no row has the units and spread to show a loss."))
+    return [*lines, ""]
+
+
 def render(summary: dict, first: dict | None = None) -> str:
     c = summary["candidate"]
-    verdict_ = "PASSED" if summary["passed"] else ("DIAGNOSTIC ONLY, not a release verdict" if summary["diagnostic"]
-                                                   else "NOT PASSED on its own (verdict combines the rounds)")
+    tested = summary["pvalues"]
+    cleared = all((summary.get("upper") or {}).get(h) is not None
+                  and summary["upper"][h] <= gatestats.CLEARANCE_PERCENT for h in tested)
+    verdict_ = (("PASSED" if cleared else "UNDECIDED: no loss confirmed, not every row bounded") if summary["passed"]
+                else "DIAGNOSTIC ONLY, not a release verdict" if summary["diagnostic"]
+                else "NOT PASSED on its own (verdict combines the rounds)")
     blocks = sorted({p["block"] for p in summary["passes"] if p.get("block") is not None}, key=str)
     landing = "word" in summary
     lines = landing_opening(summary, first) if landing else []
-    lines += [f"# Release gate round {summary['context'].get('round', 0)}: {c['name']} {c['revision']}", "",
+    one = len(round_seeds(summary["context"])) < 2
+    lines += [f"# {'Timing' if one else 'Release gate'} round {summary['context'].get('round', 0)}: "
+              f"{c['name']} {c['revision']}", "", *could_decide(summary),
              f"Against {', '.join(f'{s} {r}' for s, r in summary['baselines'].items())}; harness {summary['harness']}; "
              f"host {', '.join(map(str, summary['host']))}; {len(blocks)} blocks, {len(summary['passes'])} side-runs."
              + "".join(f" {s} is {t}'s build (one revision): timed once, as {t}; its hypotheses are {t}'s."
                        for s, t in summary.get("aliases", {}).items()), "",
              f"**{verdict_}.** Each declared hypothesis (case x series or metric x baseline: {len(summary['family'])}) "
-             "gets a one-sided p-value of a loss from its block contrasts (layouts the outer unit); a loss counts "
-             f"when two consecutive rounds show it and Holm over the family rejects at {gatestats.ALPHA} "
-             "(benches/PROTOCOL.md §5)." + ("" if landing else " Flagged here: due for confirmation."), ""]
+             "gets a one-sided p-value of a loss from its block contrasts (layouts the outer unit). Round 1 screens "
+             f"(p at most {gatestats.SCREEN:g}); a later round on layouts of its own decides alone, Holm over the "
+             f"screened rows at {gatestats.ALPHA} (benches/PROTOCOL.md §5). A row neither confirmed nor bounded "
+             f"below {gatestats.CLEARANCE_PERCENT:g} % is undecided, never \"no loss\"."
+             + ("" if landing else " Flagged here: screened, due for confirmation."), ""]
     if summary["errors"]:
         lines += ["## The passes don't qualify", ""] + [f"- {e}" for e in summary["errors"]] + [""]
     floor = summary["policy"].get("floor")
@@ -1510,7 +1542,7 @@ def render(summary: dict, first: dict | None = None) -> str:
         unresolved = [f"{case} {d}" for case, row in rows.items() for d, r in row["dimensions"].items()
                       if r["status"] == "unresolved"]
         if unresolved:
-            lines += [f"Unresolved (within the counter's step, no loss shown): {', '.join(unresolved)}", ""]
+            lines += [f"Unresolved (within the counter's step: undecided below it): {', '.join(unresolved)}", ""]
         for status, what in (("below resolution", f"below the counter's step on both sides; {COVER} covers each, or it blocks"),
                              ("vanished", "below the counter's step on the candidate alone, a gain"),
                              ("emerged", "below the counter's step on the baseline alone: blocks unless the owner "
@@ -3376,7 +3408,25 @@ def latest(parts: list, side: str, case: str, dimension: str) -> dict | None:
     return found[-1] if found else None
 
 
-CONFIRM_BLOCKS = (2, 30)  # blocks of a confirmation round: its cases' calibrated blocks, within these
+# A confirmation's size, set from the round before it alone (the method note's condition (b)): per case the units
+# (one block a layout) at which its widest pending hypothesis would show CONFIRM_LOSS with CONFIRM_POWER at its
+# path's first Holm step, at most CONFIRM_MAX_LAYOUTS. The loss is the owner's choice (5 % or 2 %; provisional).
+CONFIRM_LOSS = 0.05
+CONFIRM_POWER = 0.90
+CONFIRM_MAX_LAYOUTS = 30
+
+
+def confirm_units(rounds: list[dict], pending: list[str]) -> int:
+    """The units the next round needs (CONFIRM_LOSS above), from the latest round's spread of each pending
+    hypothesis (its unit sd, raised to the floor); a hypothesis without one takes the cap."""
+    alpha = gatestats.ALPHA * gatestats.PAIR_WEIGHTS[0 if len(rounds) == 1 else 1] / len(pending)
+    need = []
+    for h in pending:
+        r = dimension_in(rounds[-1], *h.split("|", 2)) or {}
+        sd = max(r.get("sample_sd") or 0.0, r.get("floor") or 0.0)
+        need.append(gatestats.units_needed(sd, alpha, CONFIRM_LOSS, CONFIRM_POWER, CONFIRM_MAX_LAYOUTS)
+                    if sd > 0 else CONFIRM_MAX_LAYOUTS)
+    return max(need)
 
 
 def landing_screen_cases(report: dict) -> list[str]:
@@ -3420,9 +3470,9 @@ def landing_round_two(out: Path) -> None:
     publish(output, paired)
 
 
-def confirm_job(rounds: list[dict], checkout: str, measure: dict | None = None) -> dict | None:
-    """The next round's fleet job for one timed part: the cases of its pending hypotheses, each
-    for its calibrated blocks (measure.toml), one block a layout, on layouts of its own: the seeds
+def confirm_job(rounds: list[dict], checkout: str) -> dict | None:
+    """The next round's fleet job for one timed part: the cases of its pending hypotheses, sized by
+    confirm_units() from the round before it, one block a layout, on layouts of its own: the seeds
     after every earlier round's, built there first; None when nothing is pending."""
     if errors := round_input_errors([rounds]):
         raise SystemExit("confirmation refused: " + ", ".join(errors))
@@ -3438,13 +3488,12 @@ def confirm_job(rounds: list[dict], checkout: str, measure: dict | None = None) 
     if round_inputs(ctx["host"], overlay) != first["timing_inputs"]:
         raise SystemExit("confirmation refused: its overlay or floor differs from round 1")
     cases = sorted({h.split("|")[1] for h in pending})
-    low, high = CONFIRM_BLOCKS
     revs = {"cand": first["candidate"]["revision"], **first["baselines"]}
     # In whole Latin squares of the timed sides: the candidate always, and each baseline that isn't
     # an earlier one's build (gate()'s aliases; release-gate.sh skips only such a main).
     # Counting revisions dropped a candidate that shares base's, so three timed sides got 2.
     timed = 1 + len(set(first["baselines"].values()))
-    n = whole_squares(min(high, max([low, *(int((measure or {}).get(c, {}).get("blocks", low)) for c in cases)])), timed)
+    n = whole_squares(confirm_units(rounds, pending), timed)
     harness = first["harness"]
     k = len(rounds)
     prefix = ctx.get("prefix") or f"rg-{revs['cand'][:8]}"
@@ -3528,7 +3577,10 @@ def verdict(timed: list[dict], w3c: dict, guards: dict, policy: Policy = NO_POLI
     d = decide(parts)
     lines = ["# Release verdict", "",
              f"Family: {d['m']} hypotheses declared (case x series or metric x baseline, every timed part); "
-             f"Holm at {gatestats.ALPHA} over p = min(max(p1, p2) / 0.9, max(p2, p3) / 0.1)"
+             f"round 1 screened {len(d['screened'])} (p at most {gatestats.SCREEN:g}); a later round decides alone, "
+             f"Holm over the screened at {gatestats.ALPHA * gatestats.PAIR_WEIGHTS[0]:g}, then over round 2's at "
+             f"{gatestats.ALPHA * gatestats.PAIR_WEIGHTS[1]:g}; a row neither confirmed nor bounded below "
+             f"{gatestats.CLEARANCE_PERCENT:g} % is undecided"
              + (f"; {len(d['outside'])} more decided below the counter's resolution, outside it" if d["outside"] else "")
              + ".", ""]
     lines += [f"- decided below the counter's step: {h.split('|')[1]} against {h.split('|')[0]}: {h.split('|', 2)[2]}: "
@@ -3553,12 +3605,13 @@ def verdict(timed: list[dict], w3c: dict, guards: dict, policy: Policy = NO_POLI
         # there): one round within the bound never waives another beyond it. A round that showed no
         # loss neither needs nor gives cover: its interval, too broad to show the loss, says nothing
         # of its size (a 3-block round's is t(2) = 4.30 errors wide). A confirmed loss always has two
-        # rounds that showed it (combine_rounds: two p at most ALPHA * PAIR_WEIGHTS[0]); none, none covers it.
+        # rounds that showed it (split_rule: the screening round and the deciding one, each at most
+        # SCREEN); none, none covers it.
         shown = [(r, report) for rounds in parts for report in rounds
                  if (r := dimension_in(report, side, case, dim)) is not None and r.get("status") == "loss shown"]
         covers = [accepted(policy.tradeoffs, side, case, dim, r, report.get("comparisons", {})) for r, report in shown]
         accepted_ = covers[0] if covers and all(covers) else None
-        text = f"{case} against {side}: {dim}: p per round {ps}, combined {d['combined'][h]:.3g}"
+        text = f"{case} against {side}: {dim}: p per round {ps}, deciding {d['combined'][h]:.3g}"
         if accepted_:
             lines.append(f"- accepted trade-off: {text} (at most {accepted_['max_ratio']}, approved "
                          f"{accepted_['approved']} by {accepted_['by']}, {accepted_['source']})")
@@ -3577,6 +3630,12 @@ def verdict(timed: list[dict], w3c: dict, guards: dict, policy: Policy = NO_POLI
             blocking_emerged.append(text)
     lines += [f"- **emerged**: {t}" for t in blocking_emerged]
     lines += [f"- **pending** (a round that could reject it hasn't run): {h}" for h in d["pending"]]
+    undecided = [h for h in d["undecided"] if h not in d["pending"]]
+    if undecided:
+        lines.append(f"- **undecided** ({len(undecided)}: not confirmed, not bounded below "
+                     f"{gatestats.CLEARANCE_PERCENT:g} % from layouts as units): "
+                     + ", ".join(f"{h} (+{d['upper'][h]:.2f} %)" if d["upper"].get(h) is not None else h
+                                 for h in undecided[:40]) + (" ..." if len(undecided) > 40 else ""))
     # A baseline absent by product (the harness's catalogue, in each report) declared no hypothesis;
     # one the owner's absence entry names (the candidate's policy) is not compared by his decision;
     # any other hypothesis not compared blocks.
@@ -3630,12 +3689,15 @@ def verdict(timed: list[dict], w3c: dict, guards: dict, policy: Policy = NO_POLI
     lines.append("- known open faults: "
                  + (f"no list ({KNOWN_FAULTS})" if open_faults is None else str(len(open_faults)))
                  + ("; a cut that claims full correctness needs a list, and an empty one" if unclaimed else ""))
-    passed = (not unclaimed
-              and not blocking_losses and not blocking_emerged and not d["pending"] and not not_compared and not other
-              and not errors
-              and not diagnostic and not missing and not empty and w3c_ok and guards_ok
-              and not evidence and not policy.errors and not wrong)
-    lines += ["", f"**{'PASSED' if passed else 'NOT PASSED'}**"]
+    otherwise = (not unclaimed
+                 and not blocking_losses and not blocking_emerged and not not_compared and not other
+                 and not errors
+                 and not diagnostic and not missing and not empty and w3c_ok and guards_ok
+                 and not evidence and not policy.errors and not wrong)
+    # Passed only with every row decided: an undecided row, or a round still due, is no pass and no loss.
+    passed = otherwise and not d["pending"] and not d["undecided"]
+    word = "PASSED" if passed else "UNDECIDED" if otherwise else "NOT PASSED"
+    lines += ["", f"**{word}**"]
     return passed, "\n".join(lines) + "\n"
 
 
@@ -4234,10 +4296,8 @@ def main() -> int:
         parts = rounds_of(reports)
         if errors := round_input_errors(parts):
             raise SystemExit("confirmation refused: " + ", ".join(errors))
-        shown = (ROOT / "benches" / "fast" / "measure.toml")
-        measure = read_measure(shown.read_text(encoding="utf-8")) if shown.is_file() else {}
         for rounds in parts:
-            job = confirm_job(rounds, args.checkout, measure)
+            job = confirm_job(rounds, args.checkout)
             d = decide([rounds])
             print(f"{(rounds[0].get('context') or {}).get('host')}: {len(d['losses'])} losses, "
                   f"{len(d['pending'])} pending of {d['m']}" + (": " + ", ".join(d["pending"][:20]) if d["pending"] else ""))
