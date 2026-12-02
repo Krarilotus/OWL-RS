@@ -1,7 +1,7 @@
 use super::*;
 use crate::{DeltaPlanner, ReadScope, SparqlQueryRequest, UpdateContext};
-use nrese_engine::{QuadPattern, ReadModel, Transaction};
-use nrese_rdf::{GraphName, Quad};
+use nrese_engine::{QuadPattern, ReadModel, TermId, Transaction};
+use nrese_rdf::{GraphName, Quad, vocab::owl};
 use nrese_rdf_io::{RdfFormat, RdfParser};
 use nrese_sparql::GraphAccess;
 use std::collections::BTreeSet;
@@ -97,22 +97,43 @@ fn settled(store: &StoreService, edit: &Edit, rules: &nrese_reasoner::RuleProgra
         .unwrap()
         .by_representatives(store.config().equality_by_representatives)
         .storing_representatives(store.config().equality_compact);
-    let before = crate::reasoning::materialise(&program, tx.base()).violations;
+    let same_as = tx.intern(owl::SAME_AS.into());
+    let before = crate::reasoning::materialise(&program, tx.base());
+    let was = equality_classes(tx.base(), &before.inferred, same_as);
     edit.change(&mut tx);
-    let after = crate::reasoning::materialise(&program, &tx.pending_snapshot()).violations;
-    let old: BTreeSet<_> = before
-        .iter()
-        .map(|(name, binding)| (name, binding.to_vec()))
-        .collect();
-    let accept = after
-        .iter()
-        .all(|(name, binding)| old.contains(&(name, binding.to_vec())));
-    if accept {
-        Settled::Accept
-    } else {
-        Settled::Refuse
+    let pending = tx.pending_snapshot();
+    let after = crate::reasoning::materialise(&program, &pending);
+    let is = equality_classes(&pending, &after.inferred, same_as);
+    // A violation names its individuals by their class's representative, which an edit can
+    // change while the violation stands. So each term of a violation after the edit is read as
+    // its class after it, against the matching term's class before, in an old violation of the
+    // same rule: within it (the same individuals, or fewer) is old; sharing a member but gaining
+    // one is an existing clash with a new member, which the oracle leaves unresolved; anything
+    // else is new.
+    let pairwise = |binding: &[u64], old: &[u64], holds: &dyn Fn(&Members, &Members) -> bool| {
+        binding.len() == old.len()
+            && binding
+                .iter()
+                .zip(old)
+                .all(|(now, then)| holds(&is(*now), &was(*then)))
+    };
+    let mut verdict = Settled::Accept;
+    for (name, binding) in after.violations.iter() {
+        let olds = || before.violations.iter().filter(|(old, _)| *old == name);
+        if olds().any(|(_, old)| pairwise(binding, old, &|now, then| now.is_subset(then))) {
+            continue;
+        }
+        if olds().any(|(_, old)| pairwise(binding, old, &|now, then| !now.is_disjoint(then))) {
+            verdict = Settled::Unresolved;
+            continue;
+        }
+        return Settled::Refuse;
     }
+    verdict
 }
+
+/// An equality class's members, as term ids.
+type Members = BTreeSet<u64>;
 
 /// `edit` committed to the oracle's store, which is then rematerialised.
 fn follow(store: &StoreService, edit: &Edit, rules: &nrese_reasoner::RuleProgram) {
@@ -120,6 +141,47 @@ fn follow(store: &StoreService, edit: &Edit, rules: &nrese_reasoner::RuleProgram
     edit.change(&mut tx);
     tx.commit().unwrap();
     store.rematerialise(rules).unwrap();
+}
+
+/// Each term's equality class, its members: a union over the `owl:sameAs` statements asserted in
+/// `snapshot` and those of `inferred`, the closure the oracle materialised from them itself, so
+/// never the writers' stored closure. Literals stand in the generator only as cardinality
+/// constants, so no binding names one, and their equality (a value's two spellings) is out of
+/// this helper's scope.
+fn equality_classes(
+    snapshot: &nrese_engine::Snapshot,
+    inferred: &[nrese_engine::EncodedTriple],
+    same_as: TermId,
+) -> impl Fn(u64) -> Members + use<> {
+    let mut up = std::collections::BTreeMap::<u64, u64>::new();
+    let find = |up: &std::collections::BTreeMap<u64, u64>, mut id: u64| {
+        while let Some(&next) = up.get(&id) {
+            id = next;
+        }
+        id
+    };
+    let pattern = QuadPattern {
+        predicate: Some(same_as),
+        ..QuadPattern::all()
+    };
+    let asserted = (snapshot.quads_for_pattern_in(ReadModel::Asserted, &pattern))
+        .map(|quad| (quad.subject, quad.object));
+    let derived = (inferred.iter())
+        .filter(|triple| triple.predicate == same_as)
+        .map(|triple| (triple.subject, triple.object));
+    let mut seen = Members::new();
+    for (subject, object) in asserted.chain(derived) {
+        let (a, b) = (find(&up, subject.raw()), find(&up, object.raw()));
+        if a != b {
+            up.insert(a.max(b), a.min(b));
+        }
+        seen.extend([subject.raw(), object.raw()]);
+    }
+    let mut members = std::collections::BTreeMap::<u64, Members>::new();
+    for id in seen {
+        members.entry(find(&up, id)).or_default().insert(id);
+    }
+    move |id| (members.get(&find(&up, id)).cloned()).unwrap_or_else(|| Members::from([id]))
 }
 
 fn run_edit(writer: &MutationPipeline, edit: &Edit) -> bool {
