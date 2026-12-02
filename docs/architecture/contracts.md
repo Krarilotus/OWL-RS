@@ -148,6 +148,10 @@ the snapshot and its other slots. The engine takes it under none of its own lock
 The reasoner's `Program::annotation_binding` has a leaf lock held only to compare or replace the last annotation binding.
 It takes no other lock and does no engine work while held.
 
+The store's QL rewriting (`QlRewriting`, `crates/nrese-sparql/src/ql/mod.rs`, one per closure for the store's life): a read takes its `cached`
+mutex, then `notes` inside it, then reads the snapshot and its dictionary under `cached`; a commit takes `notes` alone, under the writer slot and
+the access state's read lock, after it has read its changes. `notes` is a leaf, released before any engine call.
+
 The `owl2-dl` bounds (U1) are `Bounds` in `crates/nrese-store/src/dl/bounds.rs:145`. Its `state` and `view` mutexes guard
 serial work only: taking what a read or a commit needs, a revision check, publishing, applying a computed change. The engine's writer slot and
 the mutation pipeline's ground cache (`crates/nrese-store/src/mutation/pipeline.rs:227`) come before the mutation-side `state`, which `install`

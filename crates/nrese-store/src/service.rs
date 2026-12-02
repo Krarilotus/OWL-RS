@@ -139,6 +139,8 @@ pub struct StoreService {
     dl: std::sync::Arc<crate::dl::Dl>,
     /// The envelope for OWL 2 QL state held by published read bases.
     ql_kept: std::sync::Arc<nrese_exec::Budget>,
+    /// The QL rewriting per closure, `owl2-ql`'s and `owl2-rl`'s ([`Self::rewriting`]).
+    ql_rewritings: std::sync::Arc<[std::sync::OnceLock<Rewriting>; 2]>,
     /// Why the store can't serve any more until the server restarts, if it can't
     /// ([`Self::unavailable`]): its state is neither the one before a failed change nor the
     /// one after it. Set once.
@@ -193,8 +195,10 @@ pub(crate) struct Certificate {
     held: bool,
     /// Whether the rules equated a literal with another term in this version.
     pub(crate) literal: Literal,
-    /// The QL rewriting its queries get, the same object a commit that maintains the closure
-    /// notes its memberships in and vouches with.
+    /// The QL rewriting its queries get: the store's for its closure
+    /// ([`StoreService::rewriting`]), shared with the store's other publications of that
+    /// closure, which a commit that maintains the closure notes its memberships in where its
+    /// own record has it. `None`: no rewriting, and nothing noted.
     pub(crate) ql: Ql,
     /// [`nrese_sparql::QueryOptions::equality_closed`].
     pub(crate) equality_closed: bool,
@@ -369,8 +373,11 @@ const NO_BOUNDS: &str = " (no DL bounds)";
 const DELETES: &str = "the pending operations may delete statements whose inferences remain \
                        until the commit";
 
+/// A QL rewriting, shared.
+type Rewriting = std::sync::Arc<nrese_sparql::ql::QlRewriting>;
+
 /// A certificate's QL rewriting, if it has one.
-type Ql = Option<std::sync::Arc<nrese_sparql::ql::QlRewriting>>;
+type Ql = Option<Rewriting>;
 
 /// The whole-store explanation of an undecided OWL 2 QL verdict.
 #[derive(Debug, serde::Serialize)]
@@ -453,6 +460,13 @@ impl Certificate {
     /// A withheld view has only the certificate for producing rows ([`Self::for_rows`]).
     pub(crate) fn record(snapshot: &Snapshot) -> Option<&Self> {
         PublicationBasis::of(snapshot)?.certificate.as_ref()
+    }
+
+    /// The QL rewriting the publication `basis` gets, if its record has one: where a commit
+    /// publishing it notes its membership changes ([`nrese_sparql::ql::QlRewriting::commit`]).
+    pub(crate) fn rewriting_in(basis: &nrese_engine::Certificate) -> Ql {
+        let basis = basis.downcast_ref::<PublicationBasis>()?;
+        basis.certificate.as_ref()?.ql.clone()
     }
 
     /// `snapshot`'s record where the store vouches for its rows; any other reads as none.
@@ -750,6 +764,7 @@ impl StoreService {
             supports: std::sync::Arc::new(supports),
             dl: std::sync::Arc::default(),
             ql_kept,
+            ql_rewritings: std::sync::Arc::default(),
             config,
             engine,
             preloaded_ontology,
@@ -1014,8 +1029,9 @@ impl StoreService {
     }
 
     /// The record a maintained commit `tx` publishes, from its base's: the same stack's state
-    /// and settings, with its own rewriting; its literal mark `Set` where the commit derived a literal
-    /// equality; the gate's ill-typed witness, or its own search under the memory stop where
+    /// and settings, with the store's rewriting where the base has one ([`Self::rewriting`]);
+    /// its literal mark `Set` where the commit derived a literal equality; the gate's
+    /// ill-typed witness, or its own search under the memory stop where
     /// the gate didn't search and the base's witness is known; assessed where the base isn't
     /// held (a commit in quarantine checks only its own facts: the hold carried, not assessed).
     /// `None` where no record describes the base's stack.
@@ -1063,10 +1079,7 @@ impl StoreService {
         });
         let certificate = Certificate {
             state: base.state.clone(),
-            ql: base
-                .ql
-                .as_ref()
-                .map(|ql| std::sync::Arc::new(nrese_sparql::ql::QlRewriting::new(ql.closure()))),
+            ql: base.ql.as_ref().map(|ql| self.rewriting(ql.closure())),
             equality_closed: base.equality_closed,
             dl: base.dl,
             user_rules: base.user_rules,
@@ -1289,7 +1302,7 @@ impl StoreService {
     /// with its list rules; the others don't close inverses or the domains of restrictions.
     /// Under `owl2-dl` the bounds give those answers ([`crate::dl`]): no rewriting.
     fn ql_for(&self, state: &crate::ReasoningState) -> Ql {
-        use nrese_sparql::ql::{Closure, QlRewriting};
+        use nrese_sparql::ql::Closure;
         let closure = match state.ruleset.as_str() {
             "owl2-rl" => Some(Closure { lists: true }),
             "owl2-ql" => Some(Closure { lists: false }),
@@ -1297,7 +1310,21 @@ impl StoreService {
         };
         let closure =
             closure.filter(|_| self.ql_rewriting().applies_to(&state.ruleset) && !self.dl.active());
-        closure.map(|closure| std::sync::Arc::new(QlRewriting::new(closure)))
+        closure.map(|closure| self.rewriting(closure))
+    }
+
+    /// The store's QL rewriting over `closure`: one per closure, made at its first need and
+    /// kept while the store is open, so its compiled schema and its notes of commits
+    /// outlive each publication; a closure left and taken again gets the same one back.
+    /// What it keeps is a cache over the schema's content, right by its key, so
+    /// publications may share it. Only a publication's basis takes it ([`Self::ql_for`],
+    /// [`Self::successor`]): a read reaches it through its basis's `ql` alone, never as a
+    /// fallback, so a publication without the rewriting gets nothing from it.
+    fn rewriting(&self, closure: nrese_sparql::ql::Closure) -> Rewriting {
+        let slot = &self.ql_rewritings[usize::from(closure.lists)];
+        let rewriting =
+            slot.get_or_init(|| std::sync::Arc::new(nrese_sparql::ql::QlRewriting::new(closure)));
+        std::sync::Arc::clone(rewriting)
     }
 
     /// When queries are rewritten for OWL 2 QL.
