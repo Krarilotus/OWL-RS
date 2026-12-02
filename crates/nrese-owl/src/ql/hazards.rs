@@ -470,23 +470,31 @@ pub(crate) fn unread_hazard(o: &Ontology, t: Term) -> Hazard {
     naming(o, t, Hazard::Unread, Hazard::UnreadAnonymous)
 }
 
+/// [`hazard_key`]'s value.
+type HazardKey<'a> = (bool, Option<TermKey<'a>>, u8, Option<(bool, String)>);
+
 /// A hazard's place in a choice among hazards, the same in every load order: the term it
 /// names by value ([`Ontology::term_key`]), one that names none after every one that names
-/// one; then its kind ([`Hazard::rank`]); then, for a diagnostic, its text with each term
-/// written by value.
-fn hazard_key(o: &Ontology, h: Hazard) -> (bool, Option<TermKey<'_>>, u8, Option<String>) {
+/// one; then its kind ([`Hazard::rank`]); then, for a diagnostic, the reader's catch-all
+/// ([`Diagnostic::Malformed`]) after every specific kind, and among those of equal rank its
+/// text with each term written by value.
+fn hazard_key(o: &Ontology, h: Hazard) -> HazardKey<'_> {
     let t = h.term();
     let text = match h {
-        Hazard::LeftOut(d) => Some(d.describe(&|t| o.term_text(t))),
+        Hazard::LeftOut(d) => Some((
+            matches!(d, Diagnostic::Malformed { .. }),
+            d.describe(&|t| o.term_text(t)),
+        )),
         _ => None,
     };
     (t.is_none(), t.map(|t| o.term_key(t)), h.rank(), text)
 }
 
-/// The lesser of `current` and `h` by [`hazard_key`]; `current` on a tie.
+/// The lesser of `current` and `h` by [`hazard_key`]; `current` on a tie, and where they are
+/// one hazard (no key is read then).
 fn least_hazard(o: &Ontology, current: Option<Hazard>, h: Hazard) -> Hazard {
     match current {
-        Some(c) if hazard_key(o, c) <= hazard_key(o, h) => c,
+        Some(c) if c == h || hazard_key(o, c) <= hazard_key(o, h) => c,
         _ => h,
     }
 }
@@ -499,13 +507,21 @@ pub(crate) fn least_of(o: &Ontology, current: Option<Hazard>, h: Option<Hazard>)
     }
 }
 
-/// `seeds` grouped by hazard, in the order of [`hazard_key`] and then of each term's
-/// [`Ontology::term_key`]: the order the walks take them in, the same in every load order.
-fn by_hazard(o: &Ontology, mut seeds: Vec<(Term, Hazard)>) -> Vec<(Hazard, Vec<Term>)> {
-    seeds.sort_by_cached_key(|&(t, h)| (hazard_key(o, h), o.term_key(t)));
-    (seeds.chunk_by(|a, b| a.1 == b.1))
-        .map(|group| (group[0].1, group.iter().map(|&(t, _)| t).collect()))
-        .collect()
+/// `seeds` grouped by hazard, the groups in the order of [`hazard_key`]: the order the walks
+/// take them in, the same in every load order. Only the distinct hazards are sorted: within
+/// a group the walk gives every term it reaches the group's hazard, so which seed goes
+/// first doesn't change what it reaches.
+fn by_hazard<S>(
+    o: &Ontology,
+    seeds: impl IntoIterator<Item = (S, Hazard)>,
+) -> Vec<(Hazard, Vec<S>)> {
+    let mut groups: HashMap<Hazard, Vec<S>> = HashMap::new();
+    for (s, h) in seeds {
+        groups.entry(h).or_default().push(s);
+    }
+    let mut groups: Vec<(Hazard, Vec<S>)> = groups.into_iter().collect();
+    groups.sort_by_cached_key(|&(h, _)| hazard_key(o, h));
+    groups
 }
 
 /// `h` kept for `t` in `map` where it is less ([`least_hazard`]) than the one there.
@@ -553,6 +569,105 @@ fn terms_where(
             | ClassExpr::DataExact(_, p, _) => out.push(*p),
         }
     }
+}
+
+/// The terms a reason of these hazards may name, or choose among by value
+/// ([`Ontology::term_key`]), each once: every term of a class expression; every term of an
+/// axiom other than an assertion; an assertion's property; the individual of a class
+/// assertion whose expression has no class or property ([`terms`]), which then names its
+/// hazard; every term a diagnostic's text writes; and the terms the reader kept for the
+/// hazards ([`Ontology::empty_list`] and the others). Never an assertion's individuals
+/// otherwise, a list's cells or the vocabulary of the statements: no reason names those, so
+/// the read takes the IRIs of these terms only ([`crate::read_with_disjoint_reading`]).
+pub(crate) fn nameable(o: &Ontology) -> Vec<Term> {
+    let mut out: Vec<Term> = Vec::new();
+    for e in 0..o.classes.len() as u32 {
+        match o.classes.get(e) {
+            ClassExpr::Class(c) => out.push(*c),
+            ClassExpr::OneOf(individuals) => out.extend(individuals),
+            ClassExpr::HasValue(p, x) => out.extend([p.named(), *x]),
+            ClassExpr::Some(p, _)
+            | ClassExpr::All(p, _)
+            | ClassExpr::Min(_, p, _)
+            | ClassExpr::Max(_, p, _)
+            | ClassExpr::Exact(_, p, _)
+            | ClassExpr::HasSelf(p) => out.push(p.named()),
+            ClassExpr::DataSome(p, _)
+            | ClassExpr::DataAll(p, _)
+            | ClassExpr::DataHasValue(p, _)
+            | ClassExpr::DataMin(_, p, _)
+            | ClassExpr::DataMax(_, p, _)
+            | ClassExpr::DataExact(_, p, _) => out.push(*p),
+            ClassExpr::Thing
+            | ClassExpr::Nothing
+            | ClassExpr::And(_)
+            | ClassExpr::Or(_)
+            | ClassExpr::Not(_) => {}
+        }
+    }
+    let mut no_term = Vec::new();
+    // Every variant spelled out: an axiom added is a choice here, or it doesn't compile. An
+    // axiom's expressions are among the class expressions above.
+    for axiom in &o.axioms {
+        match axiom {
+            Axiom::ClassAssertion(c, a) => {
+                no_term.clear();
+                terms(o, *c, &mut no_term);
+                if no_term.is_empty() {
+                    out.push(*a);
+                }
+            }
+            Axiom::ObjectPropertyAssertion(p, ..)
+            | Axiom::NegativeObjectPropertyAssertion(p, ..)
+            | Axiom::DataPropertyAssertion(p, ..)
+            | Axiom::NegativeDataPropertyAssertion(p, ..) => out.push(*p),
+            Axiom::SameIndividual(v) | Axiom::DifferentIndividuals(v) => out.extend(v),
+            Axiom::Declaration(_, t)
+            | Axiom::FunctionalDataProperty(t)
+            | Axiom::DataPropertyDomain(t, _)
+            | Axiom::DataPropertyRange(t, _)
+            | Axiom::DatatypeDefinition(t, _) => out.push(*t),
+            Axiom::SubDataPropertyOf(a, b) => out.extend([*a, *b]),
+            Axiom::EquivalentDataProperties(v) | Axiom::DisjointDataProperties(v) => out.extend(v),
+            Axiom::SubObjectPropertyOf(chain, q) => {
+                out.extend(chain.iter().chain([q]).map(|p| p.named()))
+            }
+            Axiom::EquivalentObjectProperties(v) | Axiom::DisjointObjectProperties(v) => {
+                out.extend(v.iter().map(|p| p.named()))
+            }
+            Axiom::InverseObjectProperties(p, q) => out.extend([p.named(), q.named()]),
+            Axiom::ObjectPropertyDomain(p, _)
+            | Axiom::ObjectPropertyRange(p, _)
+            | Axiom::ObjectCharacteristic(_, p) => out.push(p.named()),
+            Axiom::HasKey(_, ps, ds) => {
+                out.extend(ps.iter().map(|p| p.named()).chain(ds.iter().copied()))
+            }
+            Axiom::SubClassOf(..)
+            | Axiom::EquivalentClasses(_)
+            | Axiom::DisjointClasses(_)
+            | Axiom::DisjointUnion(..) => {}
+        }
+    }
+    // The terms a diagnostic's text writes, as it writes them.
+    let written = std::cell::RefCell::new(Vec::new());
+    for d in &o.diagnostics {
+        d.describe(&|t| {
+            written.borrow_mut().push(t);
+            String::new()
+        });
+    }
+    out.extend(written.into_inner());
+    out.extend(
+        [
+            o.empty_list,
+            o.noncanonical_cardinality,
+            o.qualified_data_max,
+        ]
+        .into_iter()
+        .flatten(),
+    );
+    nrese_exec::sort::sort_dedup_ids(&mut out);
+    out
 }
 
 /// What the TBox read of an ontology, for its hazards.
@@ -618,6 +733,7 @@ fn hazards_with_rules(
     let mut open_individual: Option<Term> = None;
     // An individual asserted into an anonymous expression the closure doesn't apply.
     let mut asserted_outside: Option<Hazard> = None;
+    let mut asserted_by_expr: HashMap<ExprId, Hazard> = HashMap::new();
     let mut constructs = HashSet::new();
     let mut described = vec![false; o.axioms.len()];
     // Whether such an axiom concludes an existential: anonymous individuals of its own.
@@ -777,8 +893,18 @@ fn hazards_with_rules(
                 // value ([`Ontology::least`]), which neither a change of its members alone nor
                 // the load order changes; the least such axiom's is the global one.
                 if !(rl && crate::profile::rl_super(o, *c)) {
-                    let named = o.least(expr_terms(*c)).unwrap_or(*a);
-                    let hazard = outside_profile(o, named);
+                    // Chosen once per expression with a term: its members share it.
+                    let hazard = match asserted_by_expr.get(c) {
+                        Some(&hazard) => hazard,
+                        None => match o.least(expr_terms(*c)) {
+                            Some(named) => {
+                                let hazard = outside_profile(o, named);
+                                asserted_by_expr.insert(*c, hazard);
+                                hazard
+                            }
+                            None => outside_profile(o, *a),
+                        },
+                    };
                     asserted_outside = Some(least_hazard(o, asserted_outside, hazard));
                     constructs.insert(hazard);
                 }
@@ -1028,12 +1154,14 @@ fn hazards_with_rules(
     };
     // Per term: the axiom whose edges it skips (`Some`), or none (`None`: every edge).
     let mut reached: HashMap<Term, Option<usize>> = HashMap::new();
-    // By value as above: each hazard's seeds and walk before the next hazard's.
-    let mut outside: Vec<(Term, Hazard, usize)> = outside;
-    outside.sort_by_cached_key(|&(t, h, i)| (hazard_key(o, h), o.term_key(t), i));
-    for group in outside.chunk_by(|a, b| a.1 == b.1) {
+    // By value as above: each hazard's seeds and walk before the next hazard's. Within a
+    // group the seeds' order doesn't change what is reached: a term seeded by two axioms
+    // follows every edge whichever came first, and every term reached gets the group's
+    // hazard.
+    let groups = by_hazard(o, outside.into_iter().map(|(t, h, i)| ((t, i), h)));
+    for (h, group) in groups {
         let mut queue: VecDeque<(Term, Hazard, Option<usize>)> = VecDeque::new();
-        for &(t, h, i) in group {
+        for (t, i) in group {
             // Seeded by a second axiom: missed with another premise, so every edge.
             let skip = match reached.get(&t) {
                 None => Some(i),

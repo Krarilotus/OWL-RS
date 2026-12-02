@@ -247,10 +247,11 @@ pub struct OntologyData<A: ?Sized> {
     /// The first list cell a statement outside its list names; the OWL 2 RL rules may equate
     /// it and read sequences the graph doesn't write.
     pub list_cell_outside: Option<Term>,
-    /// The IRI of each term of the statements read that is one, by id: the value by which the
+    /// The IRI of each term a QL hazard may name that is one, by id: the value by which the
     /// QL hazards choose which term a reason names, the same in every load order. Read only
-    /// for the QL TBox ([`read_with_disjoint_reading`]); `None` where it wasn't, and the
-    /// hazards then follow the id order.
+    /// for the QL TBox ([`read_with_disjoint_reading`]), and only for the terms a reason may
+    /// name (`crate::ql::nameable`; a member's individual is none); `None` where it
+    /// wasn't, and the hazards then follow the id order.
     pub iris: Option<BTreeMap<Term, String>>,
     /// The assertion representation, stored in the axiom list when this is `()`.
     pub assertions: A,
@@ -302,7 +303,7 @@ pub(crate) enum TermKey<'a> {
     /// By id ([`OntologyData::iris`] not read).
     Id(Term),
     /// A term without an IRI where they were read (a blank node): after every IRI, and never
-    /// named.
+    /// named. Only a term a reason may name is ever keyed (`crate::ql::nameable`).
     Anonymous(Term),
 }
 
@@ -332,9 +333,18 @@ impl<A: AssertionEvidence + ?Sized> OntologyData<A> {
         }
     }
 
-    /// The least of `terms` by [`Self::term_key`].
+    /// The least of `terms` by [`Self::term_key`]. One term, once or many times, is the least
+    /// without a key read: a key is read only where there is a choice.
     pub(crate) fn least(&self, terms: impl IntoIterator<Item = Term>) -> Option<Term> {
-        terms.into_iter().min_by_key(|&t| self.term_key(t))
+        let mut terms = terms.into_iter();
+        let first = terms.next()?;
+        let mut others = terms.filter(|&t| t != first).peekable();
+        if others.peek().is_none() {
+            return Some(first);
+        }
+        std::iter::once(first)
+            .chain(others)
+            .min_by_key(|&t| self.term_key(t))
     }
 
     pub fn class(&self, id: ExprId) -> &ClassExpr {
@@ -478,8 +488,8 @@ pub fn read_beside(statements: &[Statement], beside: &[Statement], terms: &dyn T
 }
 
 /// Reads as in [`read`] (a stored ontology, membership checked), with the given reading of
-/// repeated disjoint operands, for the QL TBox: with the IRI of each term of the statements
-/// ([`Ontology::iris`]), by which its hazards name a term.
+/// repeated disjoint operands, for the QL TBox: with the IRI of each term its hazards may
+/// name ([`Ontology::iris`], `crate::ql::nameable`), by which they choose one.
 pub fn read_with_disjoint_reading(
     statements: &[Statement],
     beside: &[Statement],
@@ -487,16 +497,10 @@ pub fn read_with_disjoint_reading(
     disjoint_reading: DisjointReading,
 ) -> Ontology {
     let mut ontology = read_rdf(statements, beside, terms, true, disjoint_reading);
-    let mut iris = BTreeMap::new();
-    for statement in statements.iter().chain(beside) {
-        for &t in &statement.triple {
-            if let std::collections::btree_map::Entry::Vacant(entry) = iris.entry(t)
-                && let Some(iri) = terms.iri_text(t)
-            {
-                entry.insert(iri);
-            }
-        }
-    }
+    let iris = crate::ql::nameable(&ontology)
+        .into_iter()
+        .filter_map(|t| Some((t, terms.iri_text(t)?)))
+        .collect();
     ontology.iris = Some(iris);
     ontology
 }
