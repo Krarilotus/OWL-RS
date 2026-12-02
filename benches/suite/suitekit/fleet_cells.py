@@ -179,7 +179,8 @@ def jobs(groups, args):
                         "has": sorted(set(adapter_needs + workload_needs + asked.get("has", [])))},
                         "env": {"SUITE_CELL": json.dumps(payload), "CARGO_BUILD_JOBS": str(build_jobs), "GATE_MAX_GB": str(cap),
                                 "NRESE_SUITE_MEMORY_GB": f"{cap:g}", **data_env,
-                                "NRESE_GATE_DIR": f"~/owlrs/{member}", "GATE_NAME": member, "GATE_CASES": case["name"]},
+                                "NRESE_GATE_DIR": f"~/owlrs/{member}", "GATE_NAME": member, "GATE_CASES": case["name"],
+                                "GATE_LAYOUT_SEEDS": "1"},  # its build (release-gate.sh) times the plain build
                         "inputs": [{"name": "checkout", "source": {"git": str(args.checkout), "rev": args.harness}}]
                                   + abba.rg.side_inputs(str(args.checkout), args.harness, [args.nrese])}, overlay))
     return members

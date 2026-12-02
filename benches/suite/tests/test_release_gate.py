@@ -454,6 +454,18 @@ class Layouts(unittest.TestCase):
         self.assertEqual((refused.exception.code, "--layout-seeds" in err.getvalue()), (2, True), err.getvalue())
         planned.assert_not_called()
 
+    def test_a_round_that_ran_an_undeclared_layout_is_refused(self):
+        """Spec: notes/2026-12-02-gate-method/confirmation.md, condition (a): a confirmation's seeds
+        follow the earlier rounds' declared ones, so a round whose blocks ran a layout it didn't
+        declare could have that layout timed again; its report says so as an error."""
+        ran = passes(slower(1.0), blocks=6, layouts=[2, 3, 4, 5, 6, 9])
+        summary = run_gate(ran, context={**CONTEXT, "layout_seeds": "2-7"})
+        self.assertTrue(any("ran layout [9], not one of the round's seeds" in e for e in summary["errors"]),
+                        summary["errors"])
+        clean = run_gate(passes(slower(1.0), blocks=6, layouts=[2, 3, 4, 5, 6, 7]),
+                         context={**CONTEXT, "layout_seeds": "2-7"})
+        self.assertFalse([e for e in clean["errors"] if "layout" in e], clean["errors"])
+
     def test_a_confirmation_times_layouts_no_earlier_round_timed(self):
         """Spec: notes/2026-12-02-gate-method/confirmation.md, section 2 point 1 and condition (a):
         each round draws its own layouts, the seeds after the earlier rounds', one block a layout,

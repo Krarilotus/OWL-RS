@@ -172,6 +172,14 @@ class FleetCells(unittest.TestCase):
         self.assertNotIn("BENCH_INPUTS", [i["name"] for i in job["inputs"]])
         self.assertEqual(json.loads(job["env"]["SUITE_CELL"])["identity"].get("overlay"), OVERLAY_HEAD)
 
+    def test_a_cell_names_the_layout_its_build_times(self):
+        # Spec: release-gate.sh build refuses a build whose layouts aren't named (GATE_LAYOUT_SEEDS
+        # has no default: the gate method of 2 Dec 2026). A cell's member step builds through it
+        # with the job's environment, and a cell times the plain build, layout 1.
+        code, text = self.run_plan("--budget-hours", "50", "--plan")
+        self.assertEqual(code, 0, text)
+        self.assertEqual(self.document()["job"][0]["env"].get("GATE_LAYOUT_SEEDS"), "1")
+
     def test_check_refusal_cannot_submit(self):
         # Spec point 3: fleet's refusal is final; --submit must not bypass it.
         with patch.object(abba.rg, "fleet_call", side_effect=lambda *a: (1, "refused") if a[0] == "check" else self.fleet(*a)) as call:

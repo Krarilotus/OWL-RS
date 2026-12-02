@@ -367,7 +367,8 @@ arises, the same for every side:
   optimisation, not the layout). The K seeds rotate over the blocks on every side, so any K blocks
   in a row run all K; the layout is the test's unit (above). A confirmation round times the next
   seeds after every earlier round's, one block a layout, so no round shares a layout draw with
-  another. Built once per revision and layout, reused by every case and gate. Each process also gets an environment pad of random size (its initial stack moves,
+  another. Built once per revision and layout, reused by every case and gate.
+  Each process also gets an environment pad of random size (its initial stack moves,
   on top of address randomisation). `probes/gate-power.py layout` splits each series' variance,
   per revision, into the layouts' and the rest's.
 - *Builds are what they say* (`scripts/lib/gate-publish.sh`). The linker is the toolchain's own

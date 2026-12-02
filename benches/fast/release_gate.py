@@ -128,6 +128,9 @@ def schedule_errors(passes: list[dict], sides: list[str], min_blocks: int,
         layout = {p["report"].get("layout", 1) for p in members}
         if len(layout) != 1:
             errors.append(f"block {b}: its sides ran different layouts {sorted(layout)}")
+        if stray := layout - set(layouts):
+            # A later round's seeds follow the declared ones: an undeclared layout could be timed again.
+            errors.append(f"block {b}: ran layout {sorted(stray)}, not one of the round's seeds {sorted(layouts)}")
         records = sorted(((rec.get("started_ns") or 0, rec.get("finished_ns") or 0, rec["case"], p["side"])
                           for p in members for rec in p["report"].get("records", [])), key=lambda x: x[0])
         if not records:
@@ -3458,7 +3461,8 @@ def confirm_job(rounds: list[dict], checkout: str, measure: dict | None = None) 
     return overlay_job({"id": name, "group": "release", "kind": "owlrs.timed", "class": "exclusive",
             "priority_class": "merge-gate", "env": env,
             "est_min": round(n * (seconds / 60 + 2) + LAYOUT_MIN * n * len(built) + 5), "stall_after_min": 60,
-            "step_deadline_min": LAYOUT_MIN * n * len(built) + 120,
+            # Per step: the builds, or the longest block.
+            "step_deadline_min": round(max(LAYOUT_MIN * n * len(built), seconds / 60 + 2)) + 120,
             "steps": [["bash", "-c", 'set -e; for rev in "$@"; do bash scripts/release-gate.sh build "$rev"; done',
                        "build", *built],
                       [*gate_, "plan-cases", ",".join(cases)]]
