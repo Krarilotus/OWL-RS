@@ -869,6 +869,14 @@ def decide(parts: list[list[dict]], fresh_layouts: bool = True) -> dict:
             "not_compared": {h: untested[h] for h in family if h in untested}, "outside": outside}
 
 
+def statistical_word(d: dict) -> str | None:
+    """Why a decision (decide()) can't say "no loss": "pending" (a round that could reject a row is due),
+    "undecided" (a row neither confirmed nor bounded below CLEARANCE_PERCENT); None when every row is decided.
+    The one place a timing's word on its rows comes from (verdict(), abba.py report): none says no loss
+    without a bound (the owner's bar; the master, 2 Dec)."""
+    return "pending" if d["pending"] else "undecided" if d["undecided"] else None
+
+
 # --- the owner's policy: trade-offs and exceptions (benches/release-tradeoffs.toml) -------------
 
 # The one file that accepts what the bar forbids, read at the candidate's commit by `verdict`
@@ -3759,8 +3767,7 @@ def verdict(timed: list[dict], w3c: dict, guards: dict, policy: Policy = NO_POLI
                  and not errors
                  and not diagnostic and not missing and not empty and w3c_ok and guards_ok
                  and not evidence and not policy.errors and not wrong)
-    # Passed only with every row decided: an undecided row, or a round still due, is no pass and no loss.
-    passed = otherwise and not d["pending"] and not d["undecided"]
+    passed = otherwise and statistical_word(d) is None
     word = "PASSED" if passed else "UNDECIDED" if otherwise else "NOT PASSED"
     lines += ["", f"**{word}**"]
     return passed, "\n".join(lines) + "\n"
