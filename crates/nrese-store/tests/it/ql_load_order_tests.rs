@@ -1,7 +1,8 @@
 //! Load-order invariance of an OWL 2 QL read: the same statements, loaded in another order,
 //! give their terms other dictionary ids, and must tell a reader the same rows, status,
-//! reasons, QL report and EXPLAIN, and the store the same undecided report. Blank-node labels
-//! are compared written `_:b` ([`stable`]): a label is the store's, not the data's.
+//! reasons, QL report and EXPLAIN, and the store the same undecided report. Reasons and the
+//! report are compared raw: no blank node may appear in them. Elsewhere, blank-node labels are
+//! compared written `_:b` ([`stable`]): a label is the store's, not the data's.
 
 use nrese_store::{ReadScope, StoreService};
 
@@ -185,14 +186,25 @@ fn restriction(property: String, rest: &str) -> String {
     format!("[ a owl:Restriction ; owl:onProperty {property} ; {rest} ]")
 }
 
-/// One random statement over a fixed vocabulary, in Turtle, its blank nodes written inline:
-/// QL axioms and the outside-profile ones a hazard names (universals, maximum cardinalities,
-/// unions, transitive and functional properties, class assertions into expressions).
+/// One random statement over a fixed vocabulary, in Turtle: QL axioms and the outside-profile
+/// ones a hazard names (universals, maximum cardinalities, unions, transitive and functional
+/// properties, class assertions into expressions), the members of one expression with no
+/// class or property (`_:free`), broken lists with blank heads (`_:bad0`, `_:bad1`), and
+/// literals where OWL's vocabulary takes none. Other blank nodes are written inline.
 fn statement(random: &mut Lcg) -> String {
     let c = |random: &mut Lcg| format!(":C{}", random.below(CLASSES));
     let p = |random: &mut Lcg| format!(":p{}", random.below(PROPERTIES));
     let a = |random: &mut Lcg| format!(":a{}", random.below(INDIVIDUALS));
-    match random.below(12) {
+    match random.below(15) {
+        12 => format!(
+            "{} a _:free .\n_:free a owl:Class ; owl:complementOf owl:Nothing .",
+            a(random)
+        ),
+        13 => format!("{} owl:unionOf _:bad{} .", c(random), random.below(2)),
+        14 => {
+            let literal = ["left", "right"][random.below(2)];
+            format!("{} owl:onProperty \"{literal}\" .", a(random))
+        }
         0 => format!("{} rdfs:subClassOf {} .", c(random), c(random)),
         1 => {
             let (sub, p, f) = (c(random), p(random), c(random));
@@ -228,7 +240,8 @@ fn statement(random: &mut Lcg) -> String {
 }
 
 /// Everything a reader of every graph is told of each query on the vocabulary, and the store's
-/// undecided report, blank labels written `_:b`.
+/// undecided report: the reasons and the report raw, where the blank rule allows no blank
+/// node; elsewhere (rows, EXPLAIN) blank labels written `_:b`.
 fn everything(store: &StoreService) -> String {
     let mut out = String::new();
     for i in 0..CLASSES {
@@ -240,7 +253,14 @@ fn everything(store: &StoreService) -> String {
         out += &told(store, &query, ReadScope::All);
     }
     out += &format!("undecided report: {:?}\n", store.undecided_report());
-    stable(&out)
+    (out.lines())
+        .map(
+            |line| match line.contains("reason [") || line.starts_with("undecided report") {
+                true => format!("{line}\n"),
+                false => stable(&format!("{line}\n")),
+            },
+        )
+        .collect()
 }
 
 /// Spec (load-order invariance): a small store with QL and outside-profile axioms, its
