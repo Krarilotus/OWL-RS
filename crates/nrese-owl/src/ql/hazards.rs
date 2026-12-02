@@ -1340,9 +1340,13 @@ impl HazardGraph {
                     // then skip this group because reaching the same terms has no effect.
                     match conclusions.take() {
                         Some(Conclusions::Shared(terms)) => terms.into_iter().for_each(&mut reach),
-                        Some(Conclusions::DistinctPairs(operands)) => {
-                            reach_distinct_pairs(&operands, term, &mut reach);
-                        }
+                        // Every operand's conclusions: whichever operand holds the term, a
+                        // pair with it first concludes each other operand, and one with it
+                        // second, its own. The order is none: every term reached in a walk
+                        // gets one hazard.
+                        Some(Conclusions::DistinctPairs(operands)) => (operands.into_iter())
+                            .flat_map(|(_, conclusion)| conclusion)
+                            .for_each(&mut reach),
                         None => {}
                     }
                 }
@@ -1352,27 +1356,6 @@ impl HazardGraph {
                 Target::Direct(..) => {}
             }
         }
-    }
-}
-
-/// Reach each conclusion in the order specified by ordered pairs of distinct operands.
-/// A pair reads the terms of both operands and concludes the terms of its second operand.
-fn reach_distinct_pairs(operands: &[DirectedLink], term: Term, mut reach: impl FnMut(Term)) {
-    let Some(((first, _), rest)) = operands.split_first() else {
-        return;
-    };
-    // Give priority to conclusions from pairs whose first operand is first in the axiom.
-    let in_first = first.contains(&term);
-    for (premise, conclusion) in rest {
-        if in_first || premise.contains(&term) {
-            conclusion.iter().copied().for_each(&mut reach);
-        }
-    }
-    // If the term is in the first operand, only its conclusions are new. Otherwise
-    // the first operand containing the term can reach all operands in order: its own
-    // conclusions were already reached above.
-    for (_, conclusion) in operands {
-        conclusion.iter().copied().for_each(&mut reach);
     }
 }
 
@@ -1451,9 +1434,9 @@ fn directed_edges(o: &Ontology, axiom: &Axiom) -> DirectedEdges {
     })
 }
 
-/// Visit each right side in the order of its first eligible open inclusion. A left side
-/// read as top can only open an unread right side. Among left sides of either kind,
-/// the first two suffice because a right side excludes only itself.
+/// Visit each right side that has an eligible open inclusion, once. A left side read as top
+/// can only open an unread right side. Among left sides of either kind, the first two
+/// suffice because a right side excludes only itself.
 fn open_equivalence(
     classes: &[ExprId],
     mut left_kind: impl FnMut(ExprId) -> Option<bool>,
@@ -1473,16 +1456,14 @@ fn open_equivalence(
             }
         }
     }
-    let mut by_left: [Vec<ExprId>; 4] = Default::default();
     for (i, &right) in classes.iter().enumerate() {
         let mut read = None;
-        if let Some(first) = candidates[..len].iter().position(|&(left, top)| {
+        if candidates[..len].iter().any(|&(left, top)| {
             left != i && (!top || !*read.get_or_insert_with(|| read_on_right(right)))
         }) {
-            by_left[first].push(right);
+            open(right);
         }
     }
-    by_left.into_iter().flatten().for_each(&mut open);
 }
 
 fn open_left(o: &Ontology, e: ExprId) -> Option<bool> {
