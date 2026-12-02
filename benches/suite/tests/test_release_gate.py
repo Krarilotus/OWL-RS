@@ -678,7 +678,7 @@ class Rounds(unittest.TestCase):
         spread = [[v] for v in (33.0, 33.0, 34.0, 34.0, 34.0, 34.0, 35.0, 35.0)]
         blocks = list(range(1, 9))
         # Review r4 of 2 Dec, Q1: a base read at a step's bottom shifts every unit alike, so the step adds to the
-        # spread's bound: mean -0.02 %, t term 1.47 %, step 2.88 % -> above 3 % (the head took the larger, 2.88 %).
+        # spread's bound: t term 1.49 % plus step 2.90 % -> 4.47 % (2cda3ec75 took the larger and cleared it).
         spread_row = gate_module.dimension([[34.0]] * 8, blocks, spread, blocks, {b: b + 1 for b in blocks}, "ms",
                                            step=1.0)
         for name, r in (("whole step", row([34.0], [35.0], 2)), ("half step", row([40.0, 40.0], [40.0, 41.0], 4)),

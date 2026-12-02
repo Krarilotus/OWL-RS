@@ -678,8 +678,8 @@ def dimension(base: list[list[float]], base_blocks: list, new: list[list[float]]
         out["status"] = "loss shown"         # this round: screened, a confirmation is due
     elif r.get("below_resolution") or below:
         out["status"] = "unresolved"         # within the counter's step: undecided below it
-        # Bounded by its layouts as units (the sampling) and a step above its mean (the quantisation), the
-        # larger (gatestats.upper_percent). One layout bounds nothing.
+        # Bounded by its layouts as units (the sampling) plus a step (the quantisation), two under five
+        # layouts (gatestats.upper_percent). One layout bounds nothing.
         out["upper"] = gatestats.upper_percent(r, within_step=True) if out["layouts"] > 1 else None
     elif out["upper"] is not None and out["upper"] <= gatestats.CLEARANCE_PERCENT:
         out["status"] = "cleared"            # no loss above CLEARANCE_PERCENT shown, layouts as units
