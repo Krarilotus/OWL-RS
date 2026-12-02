@@ -156,11 +156,11 @@ def schedule_errors(passes: list[dict], sides: list[str], min_blocks: int,
         if s2 < e1:
             errors.append(f"blocks {a} and {b} overlap")
     for case, seen in sorted(case_blocks.items()):
-        least = 1 if case in (status_only or set()) else min_blocks
-        if len(seen) < least:
-            errors.append(f"{case}: {len(seen)} blocks, at least {least}")
-        # The seeds' coverage, round 1's plain blocks beside them left out.
+        # The seeds' blocks, round 1's plain blocks beside them left out: those never stand in for a seeded one.
         counts = Counter({k: n for k, n in case_layouts[case].items() if k in layouts})
+        least, n = (1, len(seen)) if case in (status_only or set()) else (min_blocks, sum(counts.values()))
+        if n < least:
+            errors.append(f"{case}: {n} blocks, at least {least}")
         if len(layouts) > 1 and case not in (status_only or set()):
             want = set(layouts)
             if sum(counts.values()) >= len(layouts) and set(counts) != want:
@@ -3251,6 +3251,8 @@ def jobs(candidate: str, harness: str, checkout: str, prefix: str, blocks_per_ro
         raise SystemExit("layout seeds count from 1")
     if len(layouts) > 1 and 1 in layouts:
         raise SystemExit("seed 1 is the plain build, never a unit of the verdict: time it in --plain-blocks")
+    if plain < 0:
+        raise SystemExit("the number of plain blocks can't be negative")
     if plain and layouts == [1]:
         raise SystemExit("plain blocks go beside shuffled layouts; a one-layout round times the plain build alone")
     seeds = ",".join(map(str, layouts))

@@ -39,7 +39,7 @@ A family file (benches/abba/NAME.toml, or what `run` writes):
 
 Every case needs a content check (`check`): a run whose check fails, on any side, has no verdict.
 
-Exit codes of report: 0 no loss above 3 % shown, every row bounded from layouts as units; 1 a loss
+Exit codes of report: 0 no loss above 3 % shown, every row bounded or gone below the step on b; 1 a loss
 shown, a confirmation round due (jobs --round 2); 2 the family is invalid; 3 no verdict (evidence
 missing, incomplete or failed, or the A-A' arm itself differs); 4 a confirmed loss (Holm over the
 family, the rounds combined); 5 not compared: the round ran and is complete, but some hypotheses
@@ -674,7 +674,8 @@ def report(family: dict, rounds: list[Path]) -> tuple[int, str, dict]:
                                  "rows not bounded below 3 % from layouts as units (one layout: an interval is about "
                                  "these two builds)")
     else:
-        code, word = NO_LOSS, "**No loss above 3 % shown** (exit 0): every row bounded from layouts as units"
+        code, word = NO_LOSS, ("**No loss above 3 % shown** (exit 0): every row bounded below 3 % from layouts as "
+                               "units, or gone below the counter's step on b")
     out["exit"] = code
     lines.insert(4, word + ".\n")
     for k, (_, _, ab, _) in enumerate(judged, 1):

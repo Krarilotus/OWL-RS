@@ -48,7 +48,8 @@ fleet results set:abba-<name>-<b8>     # its member's results hold abba-verdict.
   runs from any file; one with cases of its own must be committed, since the harness reads them there.
 
 The verdict's exit codes:
-- 0: no loss above 3 % shown: every row bounded from layouts as units.
+- 0: no loss above 3 % shown: every row bounded below 3 % from layouts as units, or gone below the
+  counter's step on b.
 - 1: a loss shown. Run a confirmation round (`--round 2`), then `abba.py report FAMILY R1 R2`. A
   round-2 job's own report alone says 3: it isn't rounds 1..2.
 - 2: the family is invalid.

@@ -593,6 +593,16 @@ class PlainBuild(unittest.TestCase):
         self.assertEqual([int(s[5]) for s in timed["steps"] if s[2] == "block"], [1, 1, 2, 3, 4, 5])
         self.assertEqual(timed["env"]["GATE_PLAIN_BLOCKS"], "2")
 
+    def test_plain_blocks_never_stand_in_for_a_missing_seeded_block(self):
+        """Review r1 of part 2b (2 Dec), N1: a case's blocks fixed before the round are its seeded blocks; two plain
+        blocks beside four seeds, the last seeded block missing, is a short round, as it is without plain blocks."""
+        seeds, plain = [2, 3, 4, 5], 2
+        whole = passes(blocks=6, layouts=[1, 1, *seeds])
+        short = [p for p in whole if p["report"]["block"] != 6]
+        errors = gate_module.schedule_errors(short, list(SIDES), 4, layouts=seeds, plain=plain)
+        self.assertIn("lab-olympics: 3 blocks, at least 4", errors, "SPEC plain blocks are no seeded blocks")
+        self.assertEqual(gate_module.schedule_errors(whole, list(SIDES), 4, layouts=seeds, plain=plain), [])
+
 
 class Rounds(unittest.TestCase):
     W3C = {"passed": True, "errors": []}
