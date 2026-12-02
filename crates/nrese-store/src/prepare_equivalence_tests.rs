@@ -83,9 +83,9 @@ enum Settled {
     Accept,
     /// A violation after the edit is new.
     Refuse,
-    /// None is new, but one gives an existing clash a new member: the edit makes a new
-    /// individual equal to one in an old violation of the same rule. The semantics page does
-    /// not yet say whether such a commit is consistent, so the oracle takes no side.
+    /// None is new, but one gives an existing clash a new member: the edit makes an individual
+    /// that did not have it equal to one in an old violation of the same rule. The semantics
+    /// page does not yet say whether such a commit is consistent, so the oracle takes no side.
     Unresolved,
 }
 
@@ -105,35 +105,49 @@ fn settled(store: &StoreService, edit: &Edit, rules: &nrese_reasoner::RuleProgra
     let after = crate::reasoning::materialise(&program, &pending);
     let is = equality_classes(&pending, &after.inferred, same_as);
     // A violation names its individuals by their class's representative, which an edit can
-    // change while the violation stands. So each term of a violation after the edit is read as
-    // its class after it, against the matching term's class before, in an old violation of the
-    // same rule: within it (the same individuals, or fewer) is old; sharing a member but gaining
-    // one is an existing clash with a new member, which the oracle leaves unresolved; anything
-    // else is new.
-    let pairwise = |binding: &[u64], old: &[u64], holds: &dyn Fn(&Members, &Members) -> bool| {
-        binding.len() == old.len()
-            && binding
-                .iter()
-                .zip(old)
-                .all(|(now, then)| holds(&is(*now), &was(*then)))
-    };
+    // change while the violation stands. So a violation is read as every tuple of its terms'
+    // class members: before the edit by the classes before, after it by the classes after. A
+    // violation after the edit whose tuples all held one of its rule before is old (a rename, a
+    // split, or a merge of individuals that each had it); one with some tuples held before and
+    // some not is an existing clash with a new member, which the oracle leaves unresolved; one
+    // with none is new.
+    let held: BTreeSet<(&str, Vec<u64>)> = (before.violations.iter())
+        .flat_map(|(name, old)| members(old, &was).into_iter().map(move |m| (name, m)))
+        .collect();
     let mut verdict = Settled::Accept;
     for (name, binding) in after.violations.iter() {
-        let olds = || before.violations.iter().filter(|(old, _)| *old == name);
-        if olds().any(|(_, old)| pairwise(binding, old, &|now, then| now.is_subset(then))) {
+        let now = members(binding, &is);
+        let old = now
+            .iter()
+            .filter(|m| held.contains(&(name, m.to_vec())))
+            .count();
+        if old == now.len() {
             continue;
         }
-        if olds().any(|(_, old)| pairwise(binding, old, &|now, then| !now.is_disjoint(then))) {
-            verdict = Settled::Unresolved;
-            continue;
+        if old == 0 {
+            return Settled::Refuse;
         }
-        return Settled::Refuse;
+        verdict = Settled::Unresolved;
     }
     verdict
 }
 
 /// An equality class's members, as term ids.
 type Members = BTreeSet<u64>;
+
+/// Every tuple of `binding`'s terms' class members, by `class`.
+fn members(binding: &[u64], class: &dyn Fn(u64) -> Members) -> Vec<Vec<u64>> {
+    binding.iter().fold(vec![Vec::new()], |tuples, &term| {
+        let class = class(term);
+        (tuples.iter())
+            .flat_map(|tuple| {
+                class
+                    .iter()
+                    .map(move |&m| [tuple.as_slice(), &[m]].concat())
+            })
+            .collect()
+    })
+}
 
 /// `edit` committed to the oracle's store, which is then rematerialised.
 fn follow(store: &StoreService, edit: &Edit, rules: &nrese_reasoner::RuleProgram) {
