@@ -870,8 +870,10 @@ impl StoreService {
         };
         let reading = self.note_equality(writer, &state);
         let receipt = receipt_for(reading);
-        // The same stack recorded again: its rewriting stays where the closure does.
-        let kept = base.and_then(|c| c.ql.clone());
+        // The same stack recorded again: its rewriting stays where the closure does, from a
+        // record the store vouched for. One it didn't (other rules registered) gave its
+        // queries no rewriting, so the record made after it starts the rewriting anew.
+        let kept = base.filter(|c| c.vouched).and_then(|c| c.ql.clone());
         let certificate = self.certificate(state, facts, &generation, kept);
         let ql = ql.map(|ql| (ql, tx.base().asserted_identity()));
         let basis = self.read_basis(
