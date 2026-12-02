@@ -403,7 +403,7 @@ run_targets() {
   content=$(cat -- "$list") || { echo "$what: can't read the list $list" >&2; return 2; }
   for name in "$@"; do wanted[$name]=1; done
   while IFS=: read -r crate target filter; do
-    filter=${filter%% *}  # a seed sweep's ` memory_mib=N` after it
+    filter=${filter%%[[:space:]]*}  # a seed sweep's ` memory_mib=N` after it
     [ -n "${wanted[$crate]:-}" ] || continue
     crates+=("$crate") targets+=("$target") filters+=("$filter")
     binary=$crate

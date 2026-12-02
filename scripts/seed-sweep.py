@@ -48,6 +48,8 @@ def targets(path: Path) -> list[dict]:
         if not line.strip() or line.startswith("#"):
             continue
         entry, *settings = line.split()
+        if entry.count(":") < 2:
+            raise SystemExit(f"{path}: {line!r}: a line is crate:target:filter")
         crate, target, test = entry.split(":", 2)
         t = out.setdefault((crate, target), {"crate": crate, "filters": [],
                                              **({"lib": True} if target == "lib" else {"test": target})})

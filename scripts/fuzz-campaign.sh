@@ -23,7 +23,7 @@ declare -A filters
 targets=()
 while IFS=: read -r crate target filter; do
   [ -n "${filters[$crate:$target]+set}" ] || targets+=("$crate:$target")
-  filters[$crate:$target]+=" ${filter%% *}"
+  filters[$crate:$target]+=" ${filter%%[[:space:]]*}"
 done < <(grep -v '^#' scripts/lib/fuzz-targets.txt | tr -d '\r' | grep .)
 
 # A build's test harness: the one executable cargo built for the requested target (an

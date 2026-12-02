@@ -6,7 +6,8 @@ draws its cases from NRESE_FUZZ_SEED; the seed sweep reads it; a suite contract 
 reading the variable has an entry for its crate and target, a test it reads it in but doesn't run
 named with its reason (`# not run: crate:target:path - reason`). A line names its test by its whole
 path: a line whose test is gone selects nothing, and one whose filter also matches a test the list
-doesn't name runs that test on every seed.
+doesn't name runs that test on every seed. What this reads is the test's name in its target, not its
+module path: a test moved to another module or file under its old name is not seen here.
 
 Run: python benches/suite/tests/isolation.py discover -s benches/suite/tests -p test_fuzz_targets.py
 An assertion tagged `SPEC <tag>` states the behaviour its test is for.
@@ -18,7 +19,7 @@ from functools import lru_cache
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[3]
-READS = ("scripts/lib/fuzz-targets.txt", "crates/**/src/**/*.rs", "crates/**/tests/**/*.rs", "crates/**/Cargo.toml")
+READS = ("scripts/lib/fuzz-targets.txt", "crates/**/*.rs", "crates/**/Cargo.toml")
 
 NOT_RUN = re.compile(r"^# not run: (\S+) - (\S.*)$")
 READ = re.compile(r'"NRESE_FUZZ_SEED"')
