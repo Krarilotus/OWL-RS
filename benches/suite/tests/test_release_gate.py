@@ -3265,7 +3265,7 @@ find "$b" -maxdepth 2 -exec touch -d "$4" {} +'''
         plans = tmp / "plans"
         for start in ("first", "next"):
             output = self.run_gate(tmp, "jobs", "jobs", "HEAD", "--base", "HEAD", "--main", "HEAD", "--no-checks",
-                                   "--out", os.path.relpath(plans, self.repo))
+                                   "--layout-seeds", "1", "--out", os.path.relpath(plans, self.repo))
             written = sorted(plans.glob("*.toml"))
             self.assertTrue(written, f"SPEC the {start} start writes the jobs where the caller said:\n{output}")
         for file in written:
