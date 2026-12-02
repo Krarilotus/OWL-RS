@@ -218,21 +218,21 @@ def split_rule(family: list[str], rounds_p: dict, rounds_run: dict) -> dict:
 
 def upper_percent(reading: dict, within_step: bool = False) -> float | None:
     """A reading's one-sided 95 % upper bound of its loss, in percent, its spread raised to its floor (loss_test
-    has scaled the floor to the units); None where it bounds nothing: under two units, below the counter's step.
-    A discrete counter (under four distinct units: its ties are the step's) is bounded at least one step above its
-    mean, the quantisation; None where its step is unknown. WITHIN_STEP: the sampling part of a reading within the
-    counter's step, whose quantisation the caller bounds by the step itself: neither exclusion applies (a limit:
-    two tied units with no floor cover about 94 %, not 95 %, a loss just above a step near 3 %)."""
+    has scaled the floor to the units); None where it bounds nothing: under two units, below the counter's step
+    unless WITHIN_STEP. A quantised reading (WITHIN_STEP, the caller's row within the counter's step, or a discrete
+    counter: under four distinct units) is bounded at least a step above its mean, as each unit's truth lies within
+    a step of its reading and ties hide its spread; two steps under five units, where every unit tying on the
+    wrong side is likelier than 5 % (2^-n); None where its step is unknown."""
     n = reading.get("units") or 0
     mean = reading.get("mean_log")
     if n < 2 or mean is None or not within_step and reading.get("below_resolution"):
         return None
     sd = max(reading["sample_sd"], reading.get("floor", 0.0))
     bound = mean + t_ppf(0.95, n - 1) * sd / math.sqrt(n)
-    if not within_step and reading.get("distinct_units", n) < 4:
+    if within_step or reading.get("distinct_units", n) < 4:
         if not reading.get("log_step"):
             return None
-        bound = max(bound, mean + reading["log_step"])
+        bound = max(bound, mean + (1 if n >= 5 else 2) * reading["log_step"])
     return _ceil_percent(bound)
 
 

@@ -479,6 +479,8 @@ def main() -> int:
             args.out.write_text(json.dumps(out, indent=1), encoding="utf-8")
         return 0
     if args.command == "aa":
+        if len({d.resolve() for d in args.rounds}) < len(args.rounds):
+            p.error("aa: each round needs passes of its own (its rounds decide as fresh draws)")
         out = aa([sorted(d.glob("pass-*.json")) for d in args.rounds], args.splits, args.seed)
         print(json.dumps(out, indent=1))
         if args.out:

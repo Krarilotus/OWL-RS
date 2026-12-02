@@ -665,6 +665,20 @@ class Rounds(unittest.TestCase):
         self.assertLessEqual(gain["upper"], 0.0, gain)
         self.assertEqual(peak(51.0)["status"], "loss shown")
 
+    def test_a_tied_reading_near_a_step_is_bounded_a_step_above_its_mean(self):
+        """Spec: the method note, section 5: cleared only by a one-sided 95 % bound, at most 3 %; review r3 of
+        2 Dec, W1: each unit's truth lies within a step of its reading, not of zero. A time at 34 -> 35 ms read in
+        whole ms in every layout may be a loss of up to 36/34 - 1 = 5.9 %; runs of 40, 40 against 40, 41 (median on
+        a half step) up to 41.5/40 - 1 = 3.75 %. Neither is cleared (the head bounded them at 2.95 % and 2.50 %)."""
+        def row(base, new, layouts):
+            blocks = list(range(1, layouts + 1))
+            return gate_module.dimension([base] * layouts, blocks, [new] * layouts, blocks,
+                                         {b: b + 1 for b in blocks}, "ms", step=1.0)
+        for name, r in (("whole step", row([34.0], [35.0], 2)), ("half step", row([40.0, 40.0], [40.0, 41.0], 4))):
+            with self.subTest(name):
+                self.assertFalse(r["upper"] is not None and r["upper"] <= gatestats.CLEARANCE_PERCENT,
+                                 f"SPEC a tied reading near a step is no bound below 3 %: {r}")
+
     def test_a_round_on_an_earlier_round_s_layouts_decides_nothing(self):
         """Spec: the method note, section 2, condition (a): a later round decides alone, on layouts of its own;
         review r1 of 2 Dec, B2: two rounds on seed 1 (tonight's gate, or a report from before seeds per round)

@@ -313,8 +313,9 @@ the timed host and the big host); a declared hypothesis a round doesn't test cou
   early, so the error needs no spending.
 - *The counter's resolution is no verdict either way.* A difference within the counter's step
   (1 µs, 1 µs / K batched, a coarser reported step, a byte) that the test doesn't reject is
-  *unresolved*, reported; its bound is the larger of the step and its layouts' bound (one layout:
-  none); a consistent one is tested like any other. No relative tolerance.
+  *unresolved*, reported; its bound, like a discrete counter's, is the larger of its layouts' bound
+  and a step above its mean, two under five layouts (one layout: none); a consistent one is tested
+  like any other. No relative tolerance.
   A reading below one step (a block's median under it, a phase printing 0.0) is a reading, never
   dropped: it stands for half a step. Below it on both sides in every block, a hypothesis is
   *below resolution*: outside the Holm family, and covered by its case's measured whole run
