@@ -317,8 +317,9 @@ fn replay_history(mut next: impl FnMut(usize) -> usize) {
 
 /// A witness's store and edit, by its name: the seed whose first failing step of the seeded test
 /// (under that `NRESE_FUZZ_SEED`, with the settled verdict comparing representatives) it is,
-/// shrunk; `SEED-second` is that seed's next failing step once its first agrees; another name, a
-/// case written by hand. In `prepare_witnesses.trig` the graph `<urn:witness:NAME:before>` holds
+/// shrunk; `SEED-second` is that seed's next failing step once its first agrees; `SEED-merge`
+/// its step that merges individuals which each had a violation; another name, a case written by
+/// hand. In `prepare_witnesses.trig` the graph `<urn:witness:NAME:before>` holds
 /// the store before, `…:insert` and `…:remove` the edit, each in the order it is loaded (an
 /// equality class's representative follows the order its terms are first seen).
 fn witness(name: &str) -> (Edit, Edit) {
@@ -378,14 +379,31 @@ fn panic_text(payload: Box<dyn std::any::Any + Send>) -> String {
 }
 
 /// Spec: in a store already inconsistent, an edit that leaves an old violation standing, named
-/// by another member of its equality class (the edit splits the class or changes its
-/// representative), adds no violation: the settled verdict and the warm, cold and reopened
-/// writers all accept it. Each witness's outcome is reported by name.
+/// by another member of its equality class (the edit splits the class, changes its
+/// representative, or merges individuals that each had the violation), adds no violation: the
+/// settled verdict and the warm, cold and reopened writers all accept it. Each witness's outcome
+/// is reported by name.
 #[test]
 fn prepared_writes_accept_an_old_violation_named_by_another_member_of_its_class() {
     let witnesses = [
-        "700003", "700005", "700029", "700047", "700066", "700076", "700083", "700094", "700102",
-        "700122", "700152", "700158", "700161", "700173", "700184", "700198",
+        "700003",
+        "700005",
+        "700029",
+        "700047",
+        "700066",
+        "700076",
+        "700083",
+        "700094",
+        "700102",
+        "700122",
+        "700152",
+        "700158",
+        "700161",
+        "700173",
+        "700184",
+        "700198",
+        "700092-merge",
+        "700133-merge",
     ];
     let outcomes: Vec<(&str, Result<_, String>)> = (witnesses.iter())
         .map(|&name| {

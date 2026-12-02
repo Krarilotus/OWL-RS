@@ -1,6 +1,7 @@
 # Witnesses of the prepared-writes replay (prepare_equivalence_tests.rs): each one the first failing
 # step of the seeded test under one NRESE_FUZZ_SEED value (SEED-second: its next one, once the first
-# agrees), shrunk to the store before and the edit that keep its verdicts. Graph
+# agrees; SEED-merge: its step that merges individuals which each had a violation; another name: a
+# case written by hand), shrunk to the store before and the edit that keep its verdicts. Graph
 # <urn:witness:NAME:before> holds the store before, :insert and :remove the edit, each in the order
 # it is loaded. The test's parser declares the prefixes ex:, owl:, rdfs: and rdf:.
 
@@ -367,4 +368,29 @@
 <urn:witness:self-disjoint-merge:insert> {
     ex:b ex:p ex:b .
     ex:a owl:sameAs ex:b .
+}
+
+<urn:witness:700092-merge:before> {
+    ex:C1 rdfs:subClassOf ex:C4 .
+    ex:p0 rdfs:domain ex:C0 .
+    ex:i3 rdf:type ex:C0 .
+    ex:C4 owl:disjointWith ex:C0 .
+    ex:i3 rdf:type ex:C1 .
+    ex:i1 rdf:type ex:C1 .
+    ex:i1 ex:p0 ex:i0 .
+}
+<urn:witness:700092-merge:insert> {
+    ex:i3 owl:sameAs ex:i1 .
+}
+
+<urn:witness:700133-merge:before> {
+    ex:C3 rdfs:subClassOf ex:C0 .
+    ex:C0 owl:complementOf ex:C0 .
+    ex:i1 ex:p2 ex:i5 .
+    ex:i1 rdf:type ex:C3 .
+    ex:C0 owl:onProperty ex:p2 .
+    ex:C0 owl:allValuesFrom ex:C3 .
+}
+<urn:witness:700133-merge:insert> {
+    ex:i5 owl:sameAs ex:i1 .
 }
