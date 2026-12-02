@@ -1582,15 +1582,22 @@ impl Draw {
 }
 
 /// A reason without the part left out it names first (`left_out`): the commit's read and a
-/// later one may meet the parts in another order.
+/// later one may meet the parts in another order. Of the part read otherwise, its kind stays
+/// and its name goes (`Diagnostic::describe`'s "<kind>: <name>", a name may hold ": "): the
+/// commit's record names it, a fresh read writes `_`.
 fn first_named(reason: &Option<String>) -> Option<String> {
     let reason = reason.as_ref()?;
-    Some(
-        match (reason.find("; first: "), reason.find(", whose statements")) {
-            (Some(a), Some(b)) if a < b => format!("{}{}", &reason[..a], &reason[b..]),
-            _ => reason.clone(),
-        },
-    )
+    let first = reason.find("; first: ");
+    let tail = reason.rfind(&format!(": {ONLY}"));
+    Some(match (first, reason.find(", whose statements"), tail) {
+        (Some(a), Some(b), _) if a < b => format!("{}{}", &reason[..a], &reason[b..]),
+        (Some(a), _, Some(b)) if a < b => {
+            let kind = a + "; first: ".len();
+            let end = reason[kind..b].find(": ").map_or(b, |k| kind + k);
+            format!("{}{}", &reason[..end], &reason[b..])
+        }
+        _ => reason.clone(),
+    })
 }
 
 /// What the store's indexes decide of the mark is what the whole ontology decides. Random
