@@ -34,6 +34,7 @@ mod mutation_safety_tests;
 mod ql_assertion_tests;
 mod ql_consistency_setting_tests;
 mod ql_consistency_tests;
+mod ql_probe_warmth_tests;
 mod ql_rewriting_tests;
 // The schema reads' work counters it reads are in debug builds only.
 #[cfg(debug_assertions)]
