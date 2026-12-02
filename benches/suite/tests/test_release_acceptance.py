@@ -146,7 +146,8 @@ def rounds(candidate: str, records_of=None) -> list[dict]:
     confirmation (a verdict decides over both)."""
     out = []
     for k in (0, 1):
-        summary = fixtures.run_gate(fixtures.passes(records_of), context={**fixtures.CONTEXT, "round": k})
+        seeds, context = fixtures.seeded(k)
+        summary = fixtures.run_gate(fixtures.passes(records_of, layouts=seeds), context=context)
         summary["candidate"]["revision"] = candidate
         out.append(summary)
     return out
@@ -1118,8 +1119,9 @@ class DeclaredAbsence(Scratch):
         family = gate_module.family_of(catalog, ["lab-olympics"])
         out = []
         for k in (0, 1):
-            summary = fixtures.run_gate(fixtures.passes(records_of), catalog=catalog, family=family,
-                                        context={**fixtures.CONTEXT, "round": k})
+            seeds, context = fixtures.seeded(k)
+            summary = fixtures.run_gate(fixtures.passes(records_of, layouts=seeds), catalog=catalog, family=family,
+                                        context=context)
             summary["candidate"]["revision"] = candidate
             out.append(summary)
         return out
@@ -1208,7 +1210,7 @@ class Tradeoffs(Scratch):
 
         def factor(loss, n):
             # n: the pass number, six a block (three sides, two runs each; fixtures.passes).
-            return loss[(n - 1) // 6] if isinstance(loss, tuple) else fixtures.worse(loss, n)
+            return loss[(n - 1) // 6 % len(loss)] if isinstance(loss, tuple) else fixtures.worse(loss, n)
 
         def records_of(loss, win):
             def records(side, n):
@@ -1220,12 +1222,14 @@ class Tradeoffs(Scratch):
                                         samples={"triangles": [v * (fixtures.worse(win, n) if cand else 1)
                                                                for v in [140.0, 140.5]]})]
             return records
-        # Three blocks: with two, the 8 % loss sat on Holm's threshold (combined p 0.0082 against
-        # 0.0083), and which runs a side got in the block's order decided it.
+        # Four blocks, each its own layout: the paying win is bounded only from four distinct units as a
+        # round with layouts as units reports it (the gate's method, 2 Dec 2026); with two blocks the 8 %
+        # loss sat on Holm's threshold, and which runs a side got in the block's order decided it.
         out = []
         for k, (loss, win) in enumerate(zip(losses, wins)):
-            summary = fixtures.run_gate(fixtures.passes(records_of(loss, win), blocks=3),
-                                        context={**fixtures.CONTEXT, "round": k})
+            seeds, context = fixtures.seeded(k, 4)
+            summary = fixtures.run_gate(fixtures.passes(records_of(loss, win), blocks=4, layouts=seeds),
+                                        context=context)
             summary["candidate"]["revision"] = candidate
             out.append(summary)
         return out

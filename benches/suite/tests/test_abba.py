@@ -130,7 +130,7 @@ class Abba(unittest.TestCase):
         """A baseline may use its own optimizer, with checked answers;
         B's route and the interleaved A-A' control remain required (PROTOCOL section5)."""
         for name, side, scale, wrong, expected in (
-            ("baseline", "a", 1.0, False, abba.NO_LOSS),
+            ("baseline", "a", 1.0, False, abba.UNDECIDED),
             ("aa-differs", "a", 1.8, False, abba.NO_VERDICT),
             ("candidate", "b", 1.0, False, abba.NO_VERDICT),
             ("wrong-answer", "a", 1.0, True, abba.NO_VERDICT),
@@ -172,7 +172,7 @@ class Abba(unittest.TestCase):
                     return out
                 code, text = self.verdict(self.round_(records_of, name=f"r-{len(wrong)}"))
                 self.assertNotEqual(code, abba.NO_LOSS)
-                self.assertNotIn("No loss shown", text)
+                self.assertNotIn("No loss", text)
                 self.assertEqual(code, abba.NOT_COMPARED)
                 self.assertIn(f"{len(wrong)} of 2 hypotheses not compared", text)
                 for s in wrong:
@@ -220,7 +220,7 @@ class Abba(unittest.TestCase):
                 self.assertEqual([c.args[0] for c in fleet.call_args_list], ["check"])  # never submitted
 
     def test_missing_evidence_is_no_verdict_never_a_pass(self):
-        self.assertEqual(self.verdict(self.round_(records()))[0], abba.NO_LOSS)
+        self.assertEqual(self.verdict(self.round_(records()))[0], abba.UNDECIDED)
         cases = [("a slot missing", dict(drop=lambda p: p["n"] == 9)),
                  ("a block missing", dict(drop=lambda p: p["report"]["block"] == 6)),
                  ("no manifest", dict(manifest=False))]
@@ -228,6 +228,16 @@ class Abba(unittest.TestCase):
             with self.subTest(case):
                 code, text = self.verdict(self.round_(records(), name=f"m{k}", **kwargs))
                 self.assertEqual(code, abba.NO_VERDICT, text)
+
+    def test_a_round_nothing_bounds_is_undecided_never_no_loss(self):
+        """Spec: the master, 2 Dec (the promise has one place): no word says no loss without a bound.
+        A complete round with no loss shown times one layout, so it bounds no row below 3 %; the report
+        said "No loss shown" (exit 0). It says Undecided (exit 6), the release gate's word."""
+        code, text = self.verdict(self.round_(records()))
+        self.assertNotEqual(code, 0, text)
+        self.assertNotIn("No loss", text)
+        self.assertEqual(code, 6)
+        self.assertIn("**Undecided** (exit 6)", text)
 
     def test_the_a_a_arm_runs_interleaved_and_a_copy_that_differs_voids_the_round(self):
         code, text = self.verdict(self.round_(records(), drop=lambda p: p["side"] == "a2"))
@@ -256,7 +266,7 @@ class Abba(unittest.TestCase):
         code, text = self.verdict(self.round_(records(), name="unsaid", ran_on=lambda p: None))
         self.assertEqual(code, abba.NO_VERDICT, text)
         self.assertIn("don't say which fleet host ran them", text)
-        self.assertEqual(self.verdict(self.round_(records(), name="stayed"))[0], abba.NO_LOSS)
+        self.assertEqual(self.verdict(self.round_(records(), name="stayed"))[0], abba.UNDECIDED)
 
     def test_a_failed_content_check_or_too_few_samples_on_any_side_voids_the_round(self):
         code, text = self.verdict(self.round_(records(broken=lambda side, n: side == "a2" and n == 2)))
@@ -291,7 +301,7 @@ class Abba(unittest.TestCase):
         self.assertEqual(family["sides"], {"a": a, "b": b})
         self.family = family
         with patch.dict(fixture.REVS, {"a": a, "a2": a, "b": b}):
-            self.assertEqual(self.verdict(self.round_(records(), name="short"))[0], abba.NO_LOSS)
+            self.assertEqual(self.verdict(self.round_(records(), name="short"))[0], abba.UNDECIDED)
         self.path.write_text(FAMILY.replace(A, "abcdef1"), encoding="utf-8")
         with self.assertRaises(abba.Invalid) as refused:
             self.load()
@@ -552,7 +562,7 @@ systems = []
         self.assertEqual(job["steps"][0][4], abba.ENV_FAMILY)
         # Its rounds are judged against the family whichever way it was read.
         self.family = carried
-        self.assertEqual(self.verdict(self.round_(records(), name="carried"))[0], abba.NO_LOSS)
+        self.assertEqual(self.verdict(self.round_(records(), name="carried"))[0], abba.UNDECIDED)
         # An empty variable is no family; a family with cases of its own stays in the repository.
         with patch.dict(abba.os.environ, {"ABBA_FAMILY": ""}), self.assertRaises(abba.Invalid):
             abba.load_family(abba.ENV_FAMILY, self.repo)

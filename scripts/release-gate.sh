@@ -13,7 +13,7 @@
 #                                           block N: each of HARNESS's cases run base, main, cand,
 #                                           cand, main, base back to back (a palindrome per case:
 #                                           every side's runs centred on the same time), on each
-#                                           side's build of layout LAYOUT (GATE_LAYOUTS), copied
+#                                           side's build of layout LAYOUT (a seed), copied
 #                                           for the block; orientation and case order from GATE_SEED
 #   release-gate.sh report HARNESS [--round-one FILE] SIDE=REV ...   the timed part's report
 #   release-gate.sh w3c                     the W3C suites with their data required, their counts checked
@@ -174,12 +174,18 @@ worktree() {  # REV [DIR [built]]: a clean worktree of the revision, made once, 
 . scripts/lib/gate-publish.sh
 # The checks' build identity (gate_identity: toolchain, flags, tools), named in their receipts.
 . scripts/lib/gate-key.sh
-# Layout L of a revision (GATE_LAYOUTS): 1 the plain build, L > 1 the same with its functions
-# linked in another order (rust-lld --shuffle-sections, seed L): a layout, not other code. Each
-# layout is a build of its own identity (build_identity REV L) and this gate's pointer.
+# Layout L of a revision: 1 the plain build, L > 1 the same with its functions linked in another
+# order (rust-lld --shuffle-sections, seed L): a layout, not other code. Each layout is a build of
+# its own identity (build_identity REV L) and this gate's pointer. GATE_LAYOUT_SEEDS names the
+# layouts a round times ("1", "2-13"; a later round the seeds after: release_gate.py
+# layout_seeds()). It has no default; GATE_LAYOUTS, a count of layouts 1..K, is refused.
 layout_bin() { bin_of "$1" "${2:-1}"; }
 verified() { build_verified "$1" "$2"; }
-LAYOUTS=${GATE_LAYOUTS:-1}
+named_layouts() {
+  [ -z "${GATE_LAYOUTS+set}" ] || { log "GATE_LAYOUTS (layouts 1..K) is gone: name the seeds in GATE_LAYOUT_SEEDS" >&2; return 2; }
+  [ -n "${GATE_LAYOUT_SEEDS:-}" ] || { log "GATE_LAYOUT_SEEDS is not set: name the layouts this round times (1 the plain build, 2-13 twelve shuffled links)" >&2; return 2; }
+}
+seeds() { named_layouts && py benches/fast/release_gate.py layout-seeds "$GATE_LAYOUT_SEEDS"; }
 
 # The environment of a fast.py run on HARNESS's tree: native, the gate's data, nothing
 # written into the tree (the compact records go to the gate).
@@ -279,16 +285,18 @@ build)
   # is taken: the identity hashes the flags the build gets.
   export RUSTFLAGS=$GATE_RUSTFLAGS
   unset CARGO_ENCODED_RUSTFLAGS  # it would take precedence over RUSTFLAGS
-  # Each layout's build by its identity: one there from before counts, the others are built.
+  # Each layout's build by its identity: one there from before counts, the others are built. The
+  # plain build always: the shuffled ones copy its untimed binaries.
+  seeds=$(seeds) || { log "build $rev: no layouts named"; exit 2; }
   todo=()
-  for L in $(seq 1 "$LAYOUTS"); do
+  for L in $(printf '%s\n' 1 $seeds | sort -nu); do
     lbin=$(identity_dir "$at" "$L")
     if build_verified "$lbin" "$rev"; then point "$rev" "$lbin" "$L"; else todo+=("$L"); fi
   done
   bin=$(identity_dir "$at" 1)
   if [ ${#todo[@]} -eq 0 ]; then
     cp "$bin/BUILD.txt" "$OUT/build-$(short "$rev").txt"
-    log "build $rev: verified binaries of its identity there from before ($bin, $LAYOUTS layouts)"; exit 0
+    log "build $rev: verified binaries of its identity there from before ($bin, layouts $(echo $seeds))"; exit 0
   fi
   # The source and build trees are this gate's own; the build is published under its identity.
   mkdir -p "$SPACE/build" && src=$(worktree "$at" "$SPACE/build" built) || exit 2
@@ -718,6 +726,7 @@ p = sys.argv[1]; v = json.load(open(p)); v["repeat"] = True; json.dump(v, open(p
 report)
   harness=$(git rev-parse "$2") || exit 2
   shift 2
+  named_layouts || exit 2  # the report reads them (release_gate.py round_seeds)
   args=() candidate= round_one=
   if [ "${1:-}" = --round-one ]; then
     round_one=$(cd "$launch" && anchored "${2:?report --round-one needs a file}") || exit 2
@@ -766,7 +775,7 @@ report)
      --inputs "$own_inputs" \
      --context "host=${GATE_HOST:-}" --context "round=${GATE_ROUND:-0}" --context "prefix=${GATE_PREFIX:-}" \
      --context "gate_name=${GATE_NAME:-}" --context "max_gb=$MAX_GB" --context "ram_gb=${GATE_RAM_GB:-$MAX_GB}" \
-     --context "layouts=$LAYOUTS" \
+     --context "layout_seeds=$GATE_LAYOUT_SEEDS" --context "plain_blocks=${GATE_PLAIN_BLOCKS:-0}" \
      --out "$report_out/release-gate.md" --json "$report_out/release-gate.json") > "$OUT/report.log" 2>&1
   code=$?
   if [ -n "$round_one" ]; then
@@ -879,12 +888,13 @@ verdict)
 pack)
   # The binaries of every revision, verified, with their modes, for a host that builds nothing.
   shift
+  seeds=$(seeds) || exit 2
   dirs=()
   for spec in "$@"; do
     rev=$(git rev-parse "$spec") || exit 2
     bin=$(bin_of "$rev")
     dirs+=("$(basename "$bin")")
-    for L in $(seq 1 "$LAYOUTS"); do
+    for L in $seeds; do
       verified "$(layout_bin "$rev" "$L")" "$rev" "$L" || { log "pack: no verified layout $L of $rev"; exit 2; }
       dirs+=("$(basename "$(layout_bin "$rev" "$L")")")
     done

@@ -58,7 +58,7 @@ class OverlayProvenance(unittest.TestCase):
         isolation.overlay_repo(inputs)
         os.environ["BENCH_INPUTS_GIT"] = str(inputs)
         base = ["release_gate.py", "jobs", revision, "--checkout", str(checkout), "--base", revision,
-                "--main", revision, "--plan", "--id", "overlay-test"]
+                "--main", revision, "--plan", "--id", "overlay-test", "--layout-seeds", "1"]
         # Only preparation/calibration is stubbed. Argument defaults, writer and fleet check path are real.
         job = {"id": "overlay-test-timed", "requires": {}, "inputs": [{"name": "checkout", "source": {"git": str(checkout)}}],
                "env": hosts.overlay_env(), "steps": [], "kind": "owlrs.timed"}
@@ -186,7 +186,7 @@ class OverlayProvenance(unittest.TestCase):
             in_job, text = fixture.verdict(saved)
         with patch.object(rg, "harness_tables", release_fixture.LOCAL_TABLES, create=True):
             replay, replay_text = fixture.verdict(saved)
-        self.assertEqual((in_job, replay), (abba.NO_LOSS, abba.NO_LOSS), text + "\n" + replay_text)
+        self.assertEqual((in_job, replay), (abba.UNDECIDED, abba.UNDECIDED), text + "\n" + replay_text)
         self.assertIn("or shared-a's where larger", replay_text)
         saved_manifest = saved / "abba-manifest.json"
         data = json.loads(saved_manifest.read_text(encoding="utf-8"))

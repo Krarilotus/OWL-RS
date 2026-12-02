@@ -34,7 +34,7 @@ blocks on identical binaries.
         (SCREEN_DIR's splits the screen, CONFIRM_DIR's the confirmation) and the hours a gate
         takes on each host.
     gate-power.py layout PASS.json... [--out layout.json]
-        passes of one revision built in several layouts (release-gate.sh GATE_LAYOUTS, each pass's
+        passes of one revision built in several layouts (release-gate.sh GATE_LAYOUT_SEEDS, each pass's
         `binaries.layout`): per series, a one-way analysis of variance of the log pass medians by
         layout; the layout's own component (sd), the rest's, and per case family (the case's area)
         the median and the share of series whose layout component exceeds 0.5 % and 1 %. Passes
@@ -291,7 +291,8 @@ def aa(rounds: list[list[Path]], splits: int, seed: int) -> dict:
             again, also = round_report(1, i, [h for h in family if h.split("|")[1] in cases])
             reports.append({k: v for k, v in again.items() if k != "family"})
             blocked |= also
-        d = rg.decide([reports])
+        # Each round is its own A/A run (its own passes): fresh by construction, though their reports name no seeds.
+        d = rg.decide([reports], fresh_layouts=False)
         false_loss += bool(d["losses"])
         false_block += bool(d["losses"] or blocked)
         third += len(reports) == 2 and bool(d["pending"])
@@ -478,6 +479,8 @@ def main() -> int:
             args.out.write_text(json.dumps(out, indent=1), encoding="utf-8")
         return 0
     if args.command == "aa":
+        if len({d.resolve() for d in args.rounds}) < len(args.rounds):
+            p.error("aa: each round needs passes of its own (its rounds decide as fresh draws)")
         out = aa([sorted(d.glob("pass-*.json")) for d in args.rounds], args.splits, args.seed)
         print(json.dumps(out, indent=1))
         if args.out:

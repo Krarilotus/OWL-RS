@@ -13,7 +13,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from test_landing_timing import CASE, MEASURED, SIDES  # noqa: E402
+from test_landing_timing import CASE, MEASURED, NOTHING_SCREENED, SIDES  # noqa: E402
 from test_release_acceptance import attempt_record, write_attempts  # noqa: E402
 from test_release_gate import HARNESS, REVS, gate_module, passes, record  # noqa: E402
 
@@ -69,7 +69,7 @@ class PlanningFixtures(unittest.TestCase):
                                      (gate_module.hosts_registry, "overlay_env", {})]:
             self.enterContext(patch.object(owner, member, return_value=value))
 
-    def plan(self, blocks=2, layouts=1, mode=None, main=None):
+    def plan(self, blocks=2, layouts=(1,), mode=None, main=None):
         measure = gate_module.read_measure((gate_module.HERE / "measure.toml").read_text(encoding="utf-8")) if mode else {}
         catalog = gate_module.cases_registry.load() if mode else [{"name": "a", "cap_gb": 4}]
         main = main or REVS["base"]
@@ -188,18 +188,19 @@ class LandingPlans(PlanningFixtures):
         self.assertIn("no product change: nothing to time", plan.splitlines())
 
     # Spec: design §3 D5. Two blocks are refused for three layouts. Six cover each layout twice.
+    # Seeds 2-4 here: seed 1, the plain build, is never among several seeds (part 2b).
     def test_blocks_must_cover_every_layout_evenly(self):
-        job, reason = self.plan(blocks=2, layouts=3)
+        job, reason = self.plan(blocks=2, layouts=[2, 3, 4])
         self.assertIsNone(job, reason)
         self.assertIn("multiple", reason)
-        job, plan = self.plan(blocks=6, layouts=3)
-        self.assertEqual(job and [s[5] for s in timed_steps(job)], ["1", "2", "3", "1", "2", "3"], plan)
+        job, plan = self.plan(blocks=6, layouts=[2, 3, 4])
+        self.assertEqual(job and [s[5] for s in timed_steps(job)], ["2", "3", "4", "2", "3", "4"], plan)
 
     # Spec: fix pass 2 H4. With three distinct timed sides, four requested blocks round to six
     # before the planner checks that the schedule covers all three layouts.
     def test_layout_validation_uses_the_rounded_block_count(self):
-        job, reason = self.plan(blocks=4, layouts=3, main=REVS["main"])
-        self.assertEqual(job and [s[5] for s in timed_steps(job)], ["1", "2", "3", "1", "2", "3"], reason)
+        job, reason = self.plan(blocks=4, layouts=[2, 3, 4], main=REVS["main"])
+        self.assertEqual(job and [s[5] for s in timed_steps(job)], ["2", "3", "4", "2", "3", "4"], reason)
 
     # Spec: fix pass 1 R2. A request for zero blocks is refused before it produces a build plan.
     def test_zero_blocks_are_refused(self):
@@ -209,7 +210,7 @@ class LandingPlans(PlanningFixtures):
 
     # Spec: fix pass 1 R3. The preparation-only revision builds once even when timed sides use three layouts.
     def test_only_timed_revisions_build_extra_layouts(self):
-        job, plan = self.plan(blocks=6, layouts=3)
+        job, plan = self.plan(blocks=6, layouts=[2, 3, 4])
         self.assertIsNotNone(job, plan)
         bash = fixture_bash()
         self.assertTrue(bash, "the generated build step requires bash")
@@ -217,13 +218,13 @@ class LandingPlans(PlanningFixtures):
             scripts = Path(tmp) / "scripts"
             scripts.mkdir()
             (scripts / "release-gate.sh").write_bytes(
-                b'if [ "$1" = build ]; then printf "%s %s\n" "$2" "${GATE_LAYOUTS:-1}"; fi\n')
+                b'if [ "$1" = build ]; then printf "%s %s\n" "$2" "$GATE_LAYOUT_SEEDS"; fi\n')
             step = job["steps"][0]
             path = str(Path(bash).parent) + os.pathsep + os.environ["PATH"]
             result = subprocess.run([bash, *step[1:]], cwd=tmp, text=True, capture_output=True, check=True,
                                     env={**os.environ, **job["env"], "PATH": path})
         self.assertCountEqual(result.stdout.splitlines(),
-                              [f"{REVS['base']} 3", f"{REVS['cand']} 3", f"{HARNESS} 1"])
+                              [f"{REVS['base']} 2,3,4", f"{REVS['cand']} 2,3,4", f"{HARNESS} 1"])
 
     # Spec: slice 2 §1 preserves the legacy two-side uncalibrated plan and its step order.
     def test_no_mode_preserves_the_legacy_plan(self):
@@ -321,7 +322,7 @@ class LandingRoundJob(PlanningFixtures):
     # first report's harness. A bad second round leaves the first word standing, and cleanup comes last.
     # Missing declared evidence refuses publication. A completed confirmation exits 0 and has no evidence errors.
     def test_last_step_with_cleared_and_screened_reports(self):
-        runs = [(CALM, None, "cleared"), (LOSS, None, "confirmed loss"),
+        runs = [(CALM, None, NOTHING_SCREENED), (LOSS, None, "confirmed loss"),
                 (LOSS, "schedule", "needs a second round"), (LOSS, "provenance", "needs a second round"),
                 (LOSS, "missing evidence", "needs a second round")]
         for contrasts, fault, word in runs:
@@ -355,7 +356,7 @@ class LandingRoundJob(PlanningFixtures):
         with tempfile.TemporaryDirectory() as tmp:
             code, first, final, _, _, _ = self.continue_fixture(Path(tmp), second_contrasts=CALM, failed_other=True)
         self.assertEqual(final["candidate_failures"].get(OTHER), first["candidate_failures"][OTHER])
-        self.assertEqual((code, final["word"], final["passed"]), (0, "cleared", False))
+        self.assertEqual((code, final["word"], final["passed"]), (0, NOTHING_SCREENED, False))
         self.assertTrue(any(line.startswith(f"{OTHER}:") for line in final["blocking"]))
         self.assertTrue(any(line.startswith(f"{OTHER}:") for line in final["other_blocking"]))
 
@@ -433,7 +434,7 @@ raise SystemExit(first.get("exit", 0))
         self.json_out = self.out / "release-gate.json"
         self.md_out = self.out / "release-gate.md"
         self.env = {**os.environ, "NRESE_GATE_DIR": gate.as_posix(), "FLEET_OUT": self.out.as_posix(),
-                    "GATE_BIN": (tmp / "bin").as_posix(), "FIXTURE_PYTHON": Path(sys.executable).as_posix(),
+                    "GATE_BIN": (tmp / "bin").as_posix(), "GATE_LAYOUT_SEEDS": "1", "FIXTURE_PYTHON": Path(sys.executable).as_posix(),
                     "PATH": os.pathsep.join([str(shim.parent), str(Path(self.bash).parent), os.environ["PATH"]])}
         for key in ("FLEET_HOST", "GATE_HOST", "NRESE_BENCH_PRIVATE", "BENCH_INPUTS_GIT", "NRESE_BENCH_HOSTS",
                     "NRESE_BENCH_FLOORS", "NRESE_BENCH_OVERLAY_REV"):

@@ -169,13 +169,15 @@ def simulate(profiles, mode: str, blocks: int, gates: int, family: list[str], ca
         if not due:
             continue
         reports.append({"family": family, "pvalues": round_([h for c in due for h in cases[c]])})
-        decided = rg.decide([reports])
+        # Simulated rounds name no seeds, so the seed check is off: each is a fresh draw, except that old-kept
+        # keeps round 1's instances on purpose, the reuse it measures.
+        decided = rg.decide([reports], fresh_layouts=False)
         if not decided["losses"]:
             third = {h.split("|")[1] for h in decided["pending"]}
             if not third:
                 continue
             reports.append({"family": family, "pvalues": round_([h for c in third for h in cases[c]])})
-            decided = rg.decide([reports])
+            decided = rg.decide([reports], fresh_layouts=False)
         hits += bool(decided["losses"])
     return hits
 

@@ -98,7 +98,7 @@ def units(contrasts: list[float], layouts: list) -> list[float]:
     """The outer units: the mean contrast of each layout's blocks (each block its own unit when
     every block has its own layout, or none is recorded). With one layout the blocks are the
     units: one build per side has no layout variance to show, its layout is part of the binaries
-    as built (the gate with GATE_LAYOUTS = 1)."""
+    as built (the gate with GATE_LAYOUT_SEEDS = 1)."""
     if not layouts or len(set(layouts)) in (1, len(layouts)):
         return list(contrasts)
     by: dict = {}
@@ -161,7 +161,8 @@ def loss_test(contrasts: list[float], layouts: list | None = None, higher_is_bet
         half = t_ppf(0.975, len(u) - 1) * sd / math.sqrt(len(u))
         out["ci"] = [mean - half, mean + half]
     out["verdict"] = "measured"
-    if abs(mean) < _log_counter_step(resolution, scale):
+    out["log_step"] = _log_counter_step(resolution, scale)
+    if abs(mean) < out["log_step"]:
         out["below_resolution"] = True
     return out
 
@@ -190,6 +191,73 @@ def holm(pvalues: dict, alpha: float = ALPHA) -> set:
     return rejected
 
 
+SCREEN = ALPHA * PAIR_WEIGHTS[0]  # a round's p at most this screens a hypothesis for the next round
+
+
+def split_rule(family: list[str], rounds_p: dict, rounds_run: dict) -> dict:
+    """The rounds decided by sample splitting (Cox 1975; Wasserman and Roeder 2009; the gate's method note of
+    2 Dec 2026): round 1 screens, S1 the hypotheses with p1 <= SCREEN; round 2, on layouts and blocks of its own,
+    decides alone, Holm over S1 on p2 at 0.9 alpha; S2 the hypotheses round 2 tested, not rejected, with
+    p2 <= SCREEN; round 3, fresh again, Holm over S2 on p3 at 0.1 alpha. Given the rounds before it a round's
+    p-values of true nulls are uniform or larger, so the family-wise error stays at most alpha. `rounds_p`: a
+    hypothesis's p of rounds 1 to 3 (None: not tested); `rounds_run`: the rounds its part ran. `pending`: a round
+    that could reject it hasn't run; `level`: a pending hypothesis's first Holm step in that round, over the whole
+    family's S1 or S2 (what its confirmation is sized for); `deciding`: the p its outcome rests on."""
+    def p(h: str, k: int) -> float | None:
+        return (list(rounds_p.get(h) or []) + [None] * 3)[k]
+    s1 = [h for h in family if p(h, 0) is not None and p(h, 0) <= SCREEN]
+    rejected = holm({h: 1.0 if p(h, 1) is None else p(h, 1) for h in s1}, ALPHA * PAIR_WEIGHTS[0])
+    s2 = [h for h in family if h not in rejected and p(h, 1) is not None and p(h, 1) <= SCREEN]
+    rejected |= holm({h: 1.0 if p(h, 2) is None else p(h, 2) for h in s2}, ALPHA * PAIR_WEIGHTS[1])
+    level = {h: ALPHA * PAIR_WEIGHTS[0] / len(s1) for h in s1 if rounds_run.get(h, 1) < 2}
+    level.update({h: ALPHA * PAIR_WEIGHTS[1] / len(s2) for h in s2 if h not in rejected and rounds_run.get(h, 1) < 3})
+    deciding = {h: (p(h, 2) if h in s2 else p(h, 1) if h in s1 else p(h, 0)) for h in family}
+    return {"rejected": rejected, "pending": list(level), "level": level, "s1": s1, "s2": s2,
+            "deciding": {h: 1.0 if v is None else v for h, v in deciding.items()}}
+
+
+def upper_percent(reading: dict, within_step: bool = False, steps: bool = True) -> float | None:
+    """A reading's one-sided 95 % upper bound of its loss, in percent, its spread raised to its floor (loss_test
+    has scaled the floor to the units); None where it bounds nothing: under two units, below the counter's step
+    unless WITHIN_STEP. A reading on a counter with a step is bounded a step further up, on top of its sampling
+    bound: each unit's truth lies within a step of its reading, and a base read at a step's bottom shifts every
+    unit alike, which their spread doesn't show; two steps under five units, where every unit falling on the wrong
+    side is likelier than 5 % (2^-n). Without a known step, a reading within it (WITHIN_STEP) or of a discrete
+    counter (under four distinct units: its ties hide its spread) bounds nothing. STEPS false: the sampling bound
+    alone (the after-landing timing's own rule, landing_lines, which reaches here only above the step)."""
+    n = reading.get("units") or 0
+    mean = reading.get("mean_log")
+    if n < 2 or mean is None or not within_step and reading.get("below_resolution"):
+        return None
+    sd = max(reading["sample_sd"], reading.get("floor", 0.0))
+    bound = mean + t_ppf(0.95, n - 1) * sd / math.sqrt(n)
+    if reading.get("log_step") and steps:
+        bound += (1 if n >= 5 else 2) * reading["log_step"]
+    elif within_step or reading.get("distinct_units", n) < 4:
+        return None
+    return _ceil_percent(bound)
+
+
+def detectable_percent(reading: dict, alpha: float, power: float = 0.90) -> float | None:
+    """The loss a reading's units and spread would show at one-sided `alpha` with `power` (the normal-t
+    approximation (t_{1-alpha} + t_power) sd / sqrt(n)), in percent; None with under two units or no spread."""
+    n = reading.get("units") or 0
+    sd = max(reading.get("sample_sd") or 0.0, reading.get("floor", 0.0))
+    if n < 2 or sd <= 0:
+        return None
+    return _ceil_percent((t_ppf(1 - alpha, n - 1) + t_ppf(power, n - 1)) * sd / math.sqrt(n))
+
+
+def units_needed(sd: float, alpha: float, loss: float, power: float, cap: int) -> int:
+    """The fewest units (at least 2, at most `cap`) at which a unit spread `sd` shows a `loss` at one-sided
+    `alpha` with `power` (the same approximation as detectable_percent)."""
+    target = math.log1p(loss)
+    for n in range(2, cap + 1):
+        if (t_ppf(1 - alpha, n - 1) + t_ppf(power, n - 1)) * sd / math.sqrt(n) <= target:
+            return n
+    return cap
+
+
 def rejectable(p: float, m: int, alpha: float = ALPHA) -> bool:
     """Whether a hypothesis with this p-value could still be rejected by Holm in a family of m
     (the most lenient threshold is alpha itself, the last step)."""
@@ -210,7 +278,8 @@ def landing_words(family: list[str], first: dict[str, float], second: dict[str, 
     """Screen the frozen family, then apply Holm to the first two rounds only."""
     cutoff = LANDING_SCREEN / len(family) if family else 0
     screened = [h for h in family if first.get(h, 1.0) <= cutoff]
-    result = {"word": "cleared", "screened": screened, "confirmed": []}
+    # Nothing screened says nothing of a loss's size: each dimension's own line bounds it (landing_lines).
+    result = {"word": "undecided: nothing passed the screen", "screened": screened, "confirmed": []}
     if not screened:
         return result
     if second is None:
@@ -285,8 +354,7 @@ def landing_lines(reading: dict | None, m: int, p: float | None, *, below_step: 
     elif discrete:
         out["clearance"] = "not resolved to 3 % (discrete counter)"
     else:
-        log_upper = reading["mean_log"] + t_ppf(0.95, n - 1) * sd / math.sqrt(n)
-        upper = _ceil_percent(log_upper)
+        upper = upper_percent(reading, steps=False)
         out["clearance"] = (f"not resolved to 3 % ({upper:.2f} %)" if upper > CLEARANCE_PERCENT
                             else f"no loss above {upper:.2f} % shown")
     if p is not None and sd > 0 and not discrete and not below_step:

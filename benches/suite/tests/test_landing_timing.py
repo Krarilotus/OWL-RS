@@ -14,6 +14,9 @@ from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from test_release_gate import CONTEXT, HARNESS, REVS, gate_module, gatestats, passes, record, run_gate  # noqa: E402
 
+# The landing word when nothing passed the screen: undecided, never "cleared" (the gate's method, 2 Dec 2026).
+NOTHING_SCREENED = "undecided: nothing passed the screen"
+
 CASE = "lab-olympics"
 MEASURED = f"base|{CASE}|time/q06"
 MISSING = f"base|{CASE}|memory/live"
@@ -86,12 +89,12 @@ class LandingWords(unittest.TestCase):
             paired_words[gatestats.landing_words(FAMILY, first, second)["word"]] += 1
 
         with self.subTest(round="first"):
-            self.assertEqual(first_words["cleared"] + first_words["needs a second round"], TRIALS, first_words)
+            self.assertEqual(first_words[NOTHING_SCREENED] + first_words["needs a second round"], TRIALS, first_words)
             rate = first_words["needs a second round"] / TRIALS
             print(f"Normal null screen {rate:.2%}, cap 10 %, with 3 SE {0.10 + three_se(0.10):.2%}", flush=True)
             self.assertLessEqual(rate, 0.10 + three_se(0.10))
         with self.subTest(round="paired"):
-            self.assertEqual(paired_words["cleared"] + paired_words["confirmed loss"], TRIALS, paired_words)
+            self.assertEqual(paired_words[NOTHING_SCREENED] + paired_words["confirmed loss"], TRIALS, paired_words)
             rate = paired_words["confirmed loss"] / TRIALS
             print(f"Normal null confirmation {rate:.2%}, cap 5 %, with 3 SE {0.05 + three_se(0.05):.2%}", flush=True)
             self.assertLessEqual(rate, 0.05 + three_se(0.05))
@@ -118,7 +121,7 @@ class LandingWords(unittest.TestCase):
             self.assertEqual(reading.get("p"), 1)
             self.assertEqual(set(report["lines"]), {ANON, *(f"base|{CASE}|time/{s}" for s in series)})
         with self.subTest(answer="screen cutoff"):
-            self.assertEqual(report.get("word"), "cleared")
+            self.assertEqual(report.get("word"), NOTHING_SCREENED)
             self.assertEqual(summary(contrasts)["word"], "needs a second round")
 
     # Spec: fix pass 1 F1 says an unavailable plan family leaves the report's opening
@@ -126,7 +129,7 @@ class LandingWords(unittest.TestCase):
     def test_without_a_plan_the_report_keeps_its_legacy_opening(self):
         report = summary([0.05 + i * 0.001 for i in range(UNITS)], family=None)
         text = gate_module.render(report)
-        self.assertTrue(text.startswith("# Release gate round "), text.splitlines()[0])
+        self.assertTrue(text.startswith("# Timing round "), text.splitlines()[0])  # one layout: no release gate
         self.assertIn("## Flagged: a loss shown this round, a confirmation due", text)
         self.assertNotIn("word", report)
 
@@ -162,7 +165,7 @@ class LandingWords(unittest.TestCase):
         contrasts = [math.log1p(x / 100) for x in (5, 6, 7, 5, 6, 7, 5, 6)]
         report = summary(contrasts, baseline=100)
         self.assertEqual(lines_for(report).get("clearance"), "not resolved to 3 % (discrete counter)")
-        self.assertEqual(report["word"], "cleared")
+        self.assertEqual(report["word"], NOTHING_SCREENED)
         self.assertEqual(report["screened"], [])
 
     # Spec: landing timing design §3 D4 says all-equal units without a floor

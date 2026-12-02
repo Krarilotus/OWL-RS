@@ -39,12 +39,14 @@ A family file (benches/abba/NAME.toml, or what `run` writes):
 
 Every case needs a content check (`check`): a run whose check fails, on any side, has no verdict.
 
-Exit codes of report: 0 no loss shown; 1 a loss shown, a confirmation round due (jobs --round 2);
-2 the family is invalid; 3 no verdict (evidence missing, incomplete or failed, or the A-A' arm
-itself differs); 4 a confirmed loss (Holm over the family, the rounds combined); 5 not compared:
-the round ran and is complete, but some hypotheses have no test, each for a stated reason (A's
-answer differs from the pinned one, a metric A doesn't report) and no loss shows on the rest. Not
-a pass, and not 3: running it again gives the same, the reason needs a decision.
+Exit codes of report: 0 no loss above 3 % shown, every row bounded or gone below the step on b; 1 a loss
+shown, a confirmation round due (jobs --round 2); 2 the family is invalid; 3 no verdict (evidence
+missing, incomplete or failed, or the A-A' arm itself differs); 4 a confirmed loss (Holm over the
+family, the rounds combined); 5 not compared: the round ran and is complete, but some hypotheses
+have no test, each for a stated reason (A's answer differs from the pinned one, a metric A doesn't
+report) and no loss is confirmed on the rest. Not a pass, and not 3: running it again gives the
+same, the reason needs a decision; 6 undecided: no loss confirmed, a row not bounded below 3 %
+(release_gate.statistical_word: one layout bounds nothing, so A-B-B-A's one-layout rounds end here).
 """
 from __future__ import annotations
 
@@ -72,7 +74,7 @@ spec.loader.exec_module(rg)
 
 SIDES = ("a", "a2", "b")  # A, A' (A's build, another copy), B: the palindrome's order
 MIN_BLOCKS = 3  # one whole Latin square of A, A' and B; a family may ask for more
-NO_LOSS, LOSS_SHOWN, INVALID, NO_VERDICT, CONFIRMED, NOT_COMPARED = 0, 1, 2, 3, 4, 5
+NO_LOSS, LOSS_SHOWN, INVALID, NO_VERDICT, CONFIRMED, NOT_COMPARED, UNDECIDED = 0, 1, 2, 3, 4, 5, 6
 NAME = re.compile(r"^[a-z0-9][a-z0-9-]*$")
 REV = re.compile(r"^[0-9a-f]{7,40}$")
 # A family carried in a job's environment (`run`, and `jobs` of a family of registry cases): its
@@ -315,7 +317,7 @@ def jobs(family: dict, harness: str, checkout: str, host: str = "", round_: int 
     # deliberately shared; another request never meets it on a host.
     env = {"GATE_NAME": f"abba-{family['name']}-{b[:8]}-{family['sha256'][:8]}",
            "GATE_CASES": ",".join(c["name"] for c in family["cases"]), "GATE_BASELINES": "a",
-           "GATE_MAX_GB": str(cap), "NRESE_QUIET_SLOT": "0",
+           "GATE_MAX_GB": str(cap), "NRESE_QUIET_SLOT": "0", "GATE_LAYOUT_SEEDS": "1",
            "GATE_MIN_BLOCKS": str(family["blocks"]), "GATE_ROUND": str(round_ - 1),
            "GATE_PREFIX": prefix, "ABBA_HARNESS": harness, "ABBA_ROUND": str(round_)}
     if family["own"]:
@@ -640,7 +642,8 @@ def report(family: dict, rounds: list[Path]) -> tuple[int, str, dict]:
     if errors := rg.round_input_errors(parts):
         out.update(exit=NO_VERDICT, rounds_errors=errors)
         return NO_VERDICT, "\n".join([*lines, "**No verdict** (exit 3).", *errors]), out
-    decided = rg.decide(parts)
+    # About these two builds (GATE_LAYOUT_SEEDS 1): its rounds re-time them, so a round needs no layouts of its own.
+    decided = rg.decide(parts, fresh_layouts=False)
     out["decided"] = {k: decided[k] for k in ("losses", "pending", "m")}
     # A hypothesis the gate didn't test in some round, for its stated reason: no part of a pass
     # (every hypothesis untested, decided over none, read "no loss"); the
@@ -657,15 +660,22 @@ def report(family: dict, rounds: list[Path]) -> tuple[int, str, dict]:
             (["Holm over the family rejects, the rounds combined"] if decided["losses"] else [])
             + [f"round {k}: {e['case']} {e['dimension']} emerged from below the counter's step "
                f"({rg.fmt(e['base'])} -> {rg.fmt(e['new'])} {e['unit']})" for k, e in emerged]))
-    elif decided["pending"]:
+    elif rg.statistical_word(decided) == "pending":
         code, word = LOSS_SHOWN, "**Loss shown** (exit 1): a confirmation round is due (abba.py jobs --round 2)"
     elif untested:
         code, word = NOT_COMPARED, (f"**Not compared** (exit 5): {len(untested)} of {m} hypotheses not compared "
                                     "(below, with why), " + ("none tested" if len(untested) == m else
-                                                             f"no loss shown on the other {m - len(untested)}")
+                                                             f"no loss confirmed on the other {m - len(untested)}")
                                     + ": not a pass")
+    elif rg.statistical_word(decided) == "undecided":
+        # The release gate's word (release_gate.statistical_word): one layout bounds nothing, so a row neither
+        # confirmed nor bounded is undecided, never "no loss".
+        code, word = UNDECIDED, (f"**Undecided** (exit 6): no loss confirmed; {len(decided['undecided'])} of {m} "
+                                 "rows not bounded below 3 % from layouts as units (one layout: an interval is about "
+                                 "these two builds)")
     else:
-        code, word = NO_LOSS, "**No loss shown** (exit 0)"
+        code, word = NO_LOSS, ("**No loss above 3 % shown** (exit 0): every row bounded below 3 % from layouts as "
+                               "units, or gone below the counter's step on b")
     out["exit"] = code
     lines.insert(4, word + ".\n")
     for k, (_, _, ab, _) in enumerate(judged, 1):
