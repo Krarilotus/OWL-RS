@@ -181,11 +181,11 @@ worktree() {  # REV [DIR [built]]: a clean worktree of the revision, made once, 
 # layout_seeds()). It has no default; GATE_LAYOUTS, a count of layouts 1..K, is refused.
 layout_bin() { bin_of "$1" "${2:-1}"; }
 verified() { build_verified "$1" "$2"; }
-seeds() {
+named_layouts() {
   [ -z "${GATE_LAYOUTS+set}" ] || { log "GATE_LAYOUTS (layouts 1..K) is gone: name the seeds in GATE_LAYOUT_SEEDS" >&2; return 2; }
   [ -n "${GATE_LAYOUT_SEEDS:-}" ] || { log "GATE_LAYOUT_SEEDS is not set: name the layouts this round times (1 the plain build, 2-13 twelve shuffled links)" >&2; return 2; }
-  py benches/fast/release_gate.py layout-seeds "$GATE_LAYOUT_SEEDS"
 }
+seeds() { named_layouts && py benches/fast/release_gate.py layout-seeds "$GATE_LAYOUT_SEEDS"; }
 
 # The environment of a fast.py run on HARNESS's tree: native, the gate's data, nothing
 # written into the tree (the compact records go to the gate).
@@ -726,7 +726,7 @@ p = sys.argv[1]; v = json.load(open(p)); v["repeat"] = True; json.dump(v, open(p
 report)
   harness=$(git rev-parse "$2") || exit 2
   shift 2
-  seeds=$(seeds) || exit 2
+  named_layouts || exit 2  # the report reads them (release_gate.py round_seeds)
   args=() candidate= round_one=
   if [ "${1:-}" = --round-one ]; then
     round_one=$(cd "$launch" && anchored "${2:?report --round-one needs a file}") || exit 2
@@ -775,7 +775,7 @@ report)
      --inputs "$own_inputs" \
      --context "host=${GATE_HOST:-}" --context "round=${GATE_ROUND:-0}" --context "prefix=${GATE_PREFIX:-}" \
      --context "gate_name=${GATE_NAME:-}" --context "max_gb=$MAX_GB" --context "ram_gb=${GATE_RAM_GB:-$MAX_GB}" \
-     --context "layout_seeds=$(echo $seeds | tr ' ' ,)" \
+     --context "layout_seeds=$GATE_LAYOUT_SEEDS" \
      --out "$report_out/release-gate.md" --json "$report_out/release-gate.json") > "$OUT/report.log" 2>&1
   code=$?
   if [ -n "$round_one" ]; then

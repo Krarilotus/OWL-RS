@@ -742,10 +742,11 @@ def layout_seeds(spec: str) -> list[int]:
     condition (a)). There is no default."""
     seeds: set[int] = set()
     for part in (spec or "").split(","):
-        low, _, high = part.strip().partition("-")
-        if not (low.isdigit() and (not high or high.isdigit()) and 1 <= int(low) <= int(high or low)):
+        low, dash, high = part.strip().partition("-")
+        high = high if dash else low
+        if not (low.isdigit() and high.isdigit() and 1 <= int(low) <= int(high)):
             raise SystemExit(f"layout seeds {spec!r}: not N or N-M from 1, comma-separated")
-        seeds.update(range(int(low), int(high or low) + 1))
+        seeds.update(range(int(low), int(high) + 1))
     return sorted(seeds)
 
 

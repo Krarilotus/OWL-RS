@@ -469,7 +469,8 @@ class Layouts(unittest.TestCase):
                                  "SPEC one block a layout, the next seeds")
                 self.assertEqual(job["env"]["GATE_LAYOUT_SEEDS"], f"{timed[0]}-{timed[-1]}")
                 build = job["steps"][0]
-                self.assertEqual((build[3], sorted(build[4:])), ("build", sorted(set(REVS.values()))),
+                self.assertEqual((build[3], sorted(build[4:])),
+                                 ("build", sorted({REVS["cand"], REVS["base"], REVS["main"]})),
                                  "SPEC built where it runs, every timed revision")
 
     def test_the_layout_is_the_unit_and_one_build_s_blocks_are_their_own(self):
