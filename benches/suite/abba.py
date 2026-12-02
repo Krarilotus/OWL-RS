@@ -315,7 +315,7 @@ def jobs(family: dict, harness: str, checkout: str, host: str = "", round_: int 
     # deliberately shared; another request never meets it on a host.
     env = {"GATE_NAME": f"abba-{family['name']}-{b[:8]}-{family['sha256'][:8]}",
            "GATE_CASES": ",".join(c["name"] for c in family["cases"]), "GATE_BASELINES": "a",
-           "GATE_MAX_GB": str(cap), "NRESE_QUIET_SLOT": "0",
+           "GATE_MAX_GB": str(cap), "NRESE_QUIET_SLOT": "0", "GATE_LAYOUT_SEEDS": "1",
            "GATE_MIN_BLOCKS": str(family["blocks"]), "GATE_ROUND": str(round_ - 1),
            "GATE_PREFIX": prefix, "ABBA_HARNESS": harness, "ABBA_ROUND": str(round_)}
     if family["own"]:

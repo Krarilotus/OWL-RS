@@ -360,13 +360,14 @@ arises, the same for every side:
   (an older perf lab's open time in whole milliseconds, the EL classifier's phases to a tenth)
   has its step as resolution (`release_gate.py quantum`).
 - *Code layout measured, not argued* (Mytkowicz et al., ASPLOS 2009; Curtsinger and Berger,
-  STABILIZER, ASPLOS 2013). With `GATE_LAYOUTS=K` (`release_gate.py jobs --layouts K`) each
-  side is built K times: layout 1 the plain build, layout L its timed tools linked with their
-  functions in another order (rust-lld `--shuffle-sections=.text*=L`: the same code, other
-  addresses; codegen units are not varied, that would change the optimisation, not the layout).
-  Block b runs layout (b - 1) mod K + 1 on every side, so any K blocks in a row run all K; the
-  layout is the test's unit (above). Built once per revision and layout, reused by every case
-  and gate. Each process also gets an environment pad of random size (its initial stack moves,
+  STABILIZER, ASPLOS 2013). A round names its layouts by seed (`GATE_LAYOUT_SEEDS`,
+  `release_gate.py jobs --layout-seeds 2-13`; no default): layout 1 the plain build, layout L its
+  timed tools linked with their functions in another order (rust-lld `--shuffle-sections=.text*=L`:
+  the same code, other addresses; codegen units are not varied, that would change the
+  optimisation, not the layout). The K seeds rotate over the blocks on every side, so any K blocks
+  in a row run all K; the layout is the test's unit (above). A confirmation round times the next
+  seeds after every earlier round's, one block a layout, so no round shares a layout draw with
+  another. Built once per revision and layout, reused by every case and gate. Each process also gets an environment pad of random size (its initial stack moves,
   on top of address randomisation). `probes/gate-power.py layout` splits each series' variance,
   per revision, into the layouts' and the rest's.
 - *Builds are what they say* (`scripts/lib/gate-publish.sh`). The linker is the toolchain's own

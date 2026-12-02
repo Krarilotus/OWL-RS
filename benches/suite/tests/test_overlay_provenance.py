@@ -58,7 +58,7 @@ class OverlayProvenance(unittest.TestCase):
         isolation.overlay_repo(inputs)
         os.environ["BENCH_INPUTS_GIT"] = str(inputs)
         base = ["release_gate.py", "jobs", revision, "--checkout", str(checkout), "--base", revision,
-                "--main", revision, "--plan", "--id", "overlay-test"]
+                "--main", revision, "--plan", "--id", "overlay-test", "--layout-seeds", "1"]
         # Only preparation/calibration is stubbed. Argument defaults, writer and fleet check path are real.
         job = {"id": "overlay-test-timed", "requires": {}, "inputs": [{"name": "checkout", "source": {"git": str(checkout)}}],
                "env": hosts.overlay_env(), "steps": [], "kind": "owlrs.timed"}

@@ -415,11 +415,62 @@ class NothingTimed(unittest.TestCase):
 
 class Layouts(unittest.TestCase):
     def test_any_k_blocks_in_a_row_run_every_layout(self):
-        # Round 8: the old rotation never ran a third of the layouts when 3 divided K.
+        # Round 8: the old rotation never ran a third of the layouts when 3 divided K. A round's
+        # seeds need not start at 1: a confirmation's follow the earlier rounds'.
         for k in range(2, 10):
-            for first in range(1, k + 1):
-                self.assertEqual({gate_module.block_layout(b, k) for b in range(first, first + k)},
-                                 set(range(1, k + 1)), (k, first))
+            for after in (0, 13):
+                seeds = list(range(after + 1, after + k + 1))
+                for first in range(1, k + 1):
+                    self.assertEqual({gate_module.block_layout(b, seeds) for b in range(first, first + k)},
+                                     set(seeds), (k, after, first))
+
+    def test_layout_seeds_are_named_never_defaulted(self):
+        """Spec: the master, 2 Dec 04:43, on the gate's layouts: "a missing value is an error, not
+        1". A round names its seeds: N or N-M from 1, comma-separated."""
+        for bad in ("", "0", "3-2", "a", "2-", "-2", "1,,2"):
+            with self.subTest(bad=bad), self.assertRaises(SystemExit):
+                gate_module.layout_seeds(bad)
+        self.assertEqual(gate_module.layout_seeds("2-13"), list(range(2, 14)))
+        self.assertEqual(gate_module.layout_seeds("14-15,1"), [1, 14, 15])
+
+    def test_a_gate_planned_without_layout_seeds_is_refused(self):
+        """Spec: the master, 2 Dec 04:43: the gate's one layout was a default nobody decided; a
+        missing value is an error. `jobs` without --layout-seeds plans nothing (mode C, the
+        landing timing, times layout 1 by its definition)."""
+        with tempfile.TemporaryDirectory() as tmp:
+            checkout = Path(tmp) / "checkout"
+            isolation.repo(checkout, 1)
+            err = io.StringIO()
+            with patch.object(sys, "argv", ["release_gate.py", "jobs", "HEAD", "--base", "HEAD", "--main", "HEAD",
+                                            "--checkout", str(checkout), "--out", str(Path(tmp) / "out"), "--plan"]), \
+                    patch.object(gate_module, "jobs", return_value={"rg-x": {"id": "rg-x"}}) as planned, \
+                    patch.object(gate_module, "set_plan", return_value="plan"), \
+                    patch.object(gate_module, "toml_set", return_value=""), \
+                    patch.object(gate_module.cases_registry, "load_at", return_value=[]), \
+                    patch.object(gate_module, "fleet_call", return_value=(0, "")), \
+                    contextlib.redirect_stdout(io.TextIOWrapper(io.BytesIO(), encoding="utf-8")), \
+                    contextlib.redirect_stderr(err), self.assertRaises(SystemExit) as refused:
+                gate_module.main()
+        self.assertEqual((refused.exception.code, "--layout-seeds" in err.getvalue()), (2, True), err.getvalue())
+        planned.assert_not_called()
+
+    def test_a_confirmation_times_layouts_no_earlier_round_timed(self):
+        """Spec: notes/2026-12-02-gate-method/confirmation.md, section 2 point 1 and condition (a):
+        each round draws its own layouts, the seeds after the earlier rounds', one block a layout,
+        built where it runs. Round 1 named its layouts by a count (1..6) or by seeds (2-7)."""
+        for context, seeds in (({"layouts": 6}, [1, 2, 3, 4, 5, 6]), ({"layout_seeds": "2-7"}, [2, 3, 4, 5, 6, 7])):
+            with self.subTest(context=context):
+                first = run_gate(passes(slower(1.08), blocks=6, layouts=seeds), context={**CONTEXT, **context})
+                with patch.object(gate_module, "checkout_rev", lambda checkout, cand, harness: harness):
+                    job = gate_module.confirm_job([first], "C:/repo")
+                timed = [int(s[5]) for s in job["steps"] if s[2] == "block"]
+                self.assertEqual(set(timed) & set(seeds), set(), "SPEC no layout round 1 timed")
+                self.assertEqual(timed, list(range(seeds[-1] + 1, seeds[-1] + 1 + len(timed))),
+                                 "SPEC one block a layout, the next seeds")
+                self.assertEqual(job["env"]["GATE_LAYOUT_SEEDS"], f"{timed[0]}-{timed[-1]}")
+                build = job["steps"][0]
+                self.assertEqual((build[3], sorted(build[4:])), ("build", sorted(set(REVS.values()))),
+                                 "SPEC built where it runs, every timed revision")
 
     def test_the_layout_is_the_unit_and_one_build_s_blocks_are_their_own(self):
         """Round 8: blocks of one layout aren't independent (its effect, tau^2 / K, stays however
@@ -492,8 +543,8 @@ class Rounds(unittest.TestCase):
         with patch.object(gate_module, "checkout_rev", lambda checkout, cand, harness: harness):  # no repository
             job = gate_module.confirm_job([first], "C:/repo")
         self.assertEqual((job["id"], job["requires"]["hosts"]), ("rg-cccccccc-confirm", ["timed-host"]))
-        self.assertEqual(job["steps"][0][2:], ["plan-cases", "lab-olympics"])
-        self.assertEqual({s[2] for s in job["steps"][1:-2]}, {"block"})
+        self.assertEqual(job["steps"][1][2:], ["plan-cases", "lab-olympics"])
+        self.assertEqual({s[2] for s in job["steps"][2:-2]}, {"block"})
         confirmed, text = gate_module.verdict([first, self.round_(1.08, 1)], self.W3C, self.GUARDS)
         self.assertFalse(confirmed)
         self.assertIn("**confirmed loss**: lab-olympics against base: time/q06", text)
@@ -591,7 +642,7 @@ class Rounds(unittest.TestCase):
                 with self.subTest(fleet_check=code), \
                         patch.object(sys, "argv", ["release_gate.py", "jobs", "HEAD", "--base", "HEAD", "--main", "HEAD",
                                                    "--checkout", str(checkout), "--out", str(Path(tmp) / "out"),
-                                                   "--plan"]), \
+                                                   "--plan", "--layout-seeds", "1"]), \
                         patch.object(gate_module, "jobs", return_value={"rg-x": {"id": "rg-x"}}), \
                         patch.object(gate_module, "set_plan", return_value="plan"), \
                         patch.object(gate_module, "toml_set", return_value=""), \
@@ -2986,7 +3037,7 @@ class MeasurementSides(unittest.TestCase):
 
         def build(gate: str) -> str:
             env = {**os.environ, "NRESE_GATE_DIR": (tmp / gate / "gate").as_posix(),
-                   "GATE_BIN": (tmp / gate / "bin").as_posix(), "FLEET_OUT": (tmp / gate / "out").as_posix()}
+                   "GATE_BIN": (tmp / gate / "bin").as_posix(), "FLEET_OUT": (tmp / gate / "out").as_posix(), "GATE_LAYOUT_SEEDS": "1"}
             done = subprocess.run([bash, "scripts/release-gate.sh", "build", self.side], cwd=self.repo, env=env,
                                   capture_output=True, text=True)
             return done.stdout + done.stderr
@@ -3336,7 +3387,7 @@ exec "{Path(shutil.which("git")).as_posix()}" "$@"
 ''', encoding="utf-8", newline="\n")
         hold.chmod(0o755)
         path = hold.parent.as_posix() + os.pathsep + os.environ.get("PATH", "")
-        jobs = lambda out: ("jobs", "HEAD", "--base", "HEAD", "--main", "HEAD", "--no-checks", "--out",
+        jobs = lambda out: ("jobs", "HEAD", "--base", "HEAD", "--main", "HEAD", "--no-checks", "--layout-seeds", "1", "--out",
                             (tmp / out).as_posix())
         start = lambda out: subprocess.Popen(
             [shutil.which("bash"), "scripts/release-gate.sh", *jobs(out)], cwd=self.repo,
@@ -3558,6 +3609,24 @@ exec "{git}" "$@"
         space, = (gate / "run").glob("space-*")
         return space
 
+    def test_a_build_without_named_layouts_is_refused(self):
+        """Spec: the master, 2 Dec 04:43: the default GATE_LAYOUTS=1 nobody decided goes; a missing
+        value is an error, not 1. GATE_LAYOUTS, the old count of layouts 1..K, is refused too: read
+        as a seed it would time one layout where K were meant."""
+        if shutil.which("bash") is None or shutil.which("flock") is None:
+            self.skipTest("the gate builds on Linux hosts (bash, flock)")
+        loop = self.commit({self.PERF_LAB: "fn main() { arm(); }\n"}, "its perf lab", self.side)
+        tmp = self.gate_beside(loop)
+        for name, env, said in (("unnamed", {"GATE_LAYOUT_SEEDS": ""}, "GATE_LAYOUT_SEEDS is not set"),
+                                ("counted", {"GATE_LAYOUTS": "3"}, "GATE_LAYOUTS (layouts 1..K) is gone")):
+            with self.subTest(name):
+                done = subprocess.run([shutil.which("bash"), "scripts/release-gate.sh", "build", self.side],
+                                      cwd=self.repo, env={**self.gate_env(tmp, name), **env},
+                                      capture_output=True, text=True)
+                output = done.stdout + done.stderr
+                self.assertNotIn(f"build {self.side} at {loop}", output, "SPEC nothing is built")
+                self.assertEqual((done.returncode, said in output), (2, True), output)
+
     def gate_env(self, tmp: Path, name: str, path: str | None = None) -> dict[str, str]:
         """A release-gate.sh run's environment: its gate, binaries and results under TMP/NAME, its
         python3 this Python (bytecode planted for it carries its tag), then PATH (this process's by
@@ -3569,7 +3638,7 @@ exec "{git}" "$@"
                             encoding="utf-8", newline="\n")
             shim.chmod(0o755)
         gate = tmp / name
-        return {**os.environ, "NRESE_GATE_DIR": (gate / "gate").as_posix(), "GATE_BIN": (gate / "bin").as_posix(),
+        return {**os.environ, "NRESE_GATE_DIR": (gate / "gate").as_posix(), "GATE_BIN": (gate / "bin").as_posix(), "GATE_LAYOUT_SEEDS": "1",
                 "FLEET_OUT": (gate / "out").as_posix(),
                 "PATH": shim.parent.as_posix() + os.pathsep + (path or os.environ.get("PATH", ""))}
 
@@ -3604,7 +3673,7 @@ printf '%s\\n' "$out"; exit $code
         for name, inject in (("no replace ref", ""), ("one made after the check", f"{tree(loop)} {tree(engine)}")):
             gate = tmp / name.replace(" ", "-")
             env = {**os.environ, "NRESE_GATE_DIR": (gate / "gate").as_posix(), "GATE_BIN": (gate / "bin").as_posix(),
-                   "FLEET_OUT": (gate / "out").as_posix(), "INJECT": inject,
+                   "FLEET_OUT": (gate / "out").as_posix(), "INJECT": inject, "GATE_LAYOUT_SEEDS": "1",
                    "PATH": (tmp / "shim").as_posix() + os.pathsep + os.environ.get("PATH", "")}
             done = subprocess.run([bash, "scripts/release-gate.sh", "build", self.side], cwd=self.repo, env=env,
                                   capture_output=True, text=True)

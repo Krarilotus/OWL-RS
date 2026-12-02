@@ -99,14 +99,14 @@ def load_passes(directory: Path) -> list[dict]:
 
 
 def schedule_errors(passes: list[dict], sides: list[str], min_blocks: int,
-                    status_only: set[str] | None = None, layouts: int = 1) -> list[str]:
+                    status_only: set[str] | None = None, layouts: list[int] = (1,)) -> list[str]:
     """What the passes' schedule must be. A pass is one side's run of one block (fast.py block:
     pass-<n>-<side>.json with its block, run and layout). Every block has every side's two runs;
     within a block each case ran on the sides as a palindrome (A B C C B A, or a rotation), its six
     runs back to back (no other case between them: each side's two runs are then centred on the
     same instant whatever the runs' durations, research round 8); blocks didn't overlap. Every case
     is in at least `min_blocks` blocks (a declared outcome's in one, `status_only`) and, with
-    `layouts` > 1, its blocks cover every layout, each as often to within one."""
+    several `layouts` (their seeds), its blocks cover every one, each as often to within one."""
     errors = []
     blocks: dict[int, list[dict]] = {}
     for p in passes:
@@ -155,10 +155,10 @@ def schedule_errors(passes: list[dict], sides: list[str], min_blocks: int,
         if len(seen) < least:
             errors.append(f"{case}: {len(seen)} blocks, at least {least}")
         counts = case_layouts[case]
-        if layouts > 1 and case not in (status_only or set()):
-            want = set(range(1, layouts + 1))
-            if len(seen) >= layouts and set(counts) != want:
-                errors.append(f"{case}: its blocks ran layouts {sorted(counts)}, not all of 1..{layouts}")
+        if len(layouts) > 1 and case not in (status_only or set()):
+            want = set(layouts)
+            if len(seen) >= len(layouts) and set(counts) != want:
+                errors.append(f"{case}: its blocks ran layouts {sorted(counts)}, not all of {sorted(want)}")
             if counts and max(counts.values()) - min(counts.get(k, 0) for k in want) > 1:
                 errors.append(f"{case}: layouts unevenly covered {dict(sorted(counts.items()))}")
     return errors
@@ -242,7 +242,7 @@ def provenance_errors(passes: list[dict], sides: dict[str, str], harness: str, p
     if verified_binaries is not None and all_verified and all(len(shas) == 1 for shas in binaries.values()):
         for (side, layout), shas in binaries.items():
             verified_binaries.setdefault(side, {})[str(layout)] = json.loads(next(iter(shas)))
-    # Builds of several layouts (release-gate.sh GATE_LAYOUTS): every side the same layouts as
+    # Builds of several layouts (release-gate.sh GATE_LAYOUT_SEEDS): every side the same layouts as
     # often, so that a layout's luck falls on all alike.
     if len({json.dumps(sorted(c.items())) for c in layouts.values()}) > 1:
         errors.append("the sides ran different layouts: " +
@@ -735,10 +735,32 @@ def declared_absent(catalog: list[dict], policy: "Policy") -> dict[tuple[str, st
     return out
 
 
-def block_layout(block: int, layouts: int) -> int:
+def layout_seeds(spec: str) -> list[int]:
+    """The layouts a round times (GATE_LAYOUT_SEEDS, `jobs --layout-seeds`), by seed: "1" the plain
+    build, "2-13" twelve links shuffled with seeds 2..13, comma-separated parts. Each round names
+    its own: a round that reuses an earlier round's seed shares its draw (notes: the split rule's
+    condition (a)). There is no default."""
+    seeds: set[int] = set()
+    for part in (spec or "").split(","):
+        low, _, high = part.strip().partition("-")
+        if not (low.isdigit() and (not high or high.isdigit()) and 1 <= int(low) <= int(high or low)):
+            raise SystemExit(f"layout seeds {spec!r}: not N or N-M from 1, comma-separated")
+        seeds.update(range(int(low), int(high or low) + 1))
+    return sorted(seeds)
+
+
+def round_seeds(context: dict) -> list[int]:
+    """The layout seeds a round's report names; a report from before seeds per round named a count
+    K of layouts 1..K."""
+    if "layout_seeds" in context:
+        return layout_seeds(str(context["layout_seeds"]))
+    return list(range(1, int(context.get("layouts", 1) or 1) + 1))
+
+
+def block_layout(block: int, seeds: list[int]) -> int:
     """The layout block `block` (from 1) runs: they rotate, so any K blocks in a row cover all K
     (research round 8: the old rotation never ran a third of the layouts when 3 divided K)."""
-    return (block - 1) % layouts + 1 if layouts > 1 else 1
+    return seeds[(block - 1) % len(seeds)]
 
 
 def block_step(gate_: list[str], n: int, harness: str, layout: int, plan_: str | None, revs: dict) -> list[str]:
@@ -1220,7 +1242,7 @@ def gate(passes: list[dict], sides: dict[str, str], candidate: str, required: li
     status_only = {c["name"] for c in (catalog or []) if c.get("outcome", "ok") != "ok"}
     summary["aliases"] = aliases
     summary["errors"] += schedule_errors(passes, [s for s in sides if s not in aliases], min_blocks, status_only,
-                                         int(context.get("layouts", 1) or 1))
+                                         round_seeds(context))
     planned = sorted({c for p in passes for c in p["report"].get("planned_cases", [])})
     summary["planned"] = planned
     # Fail closed: a part that timed nothing (no pass, or none that planned a case) passes nothing.
@@ -2531,6 +2553,7 @@ def checkout_rev(checkout: str, candidate: str, harness: str) -> str:
 # the host held from there) and so needs no binaries staged from elsewhere.
 TIMING_ROLES = ["measure", "build"]
 BUILD_MIN = 25  # a revision's build, at most; one of the same identity on that host is reused
+LAYOUT_MIN = 6  # a shuffled layout's build of a revision (its four timed tools relinked): 4 min on 9 Nov 2026
 ASSETS = "owlrs-bench-assets"
 # The SPARQL data step's maker: the catalogue's [makers] entry with `sparql` (SPARQL_PREPARE, below,
 # its one source for planning and preparation alike); this where a catalogue names none.
@@ -3109,27 +3132,30 @@ def product_changed(checkout: str, base: str, candidate: str) -> bool:
 def jobs(candidate: str, harness: str, checkout: str, prefix: str, blocks_per_round: int, cases: str | None,
          base: str = BASE, main: str | None = None, max_gb: float = 24, checks: bool = True,
          big_gb: float | None = 28, measure: dict | None = None, batch: bool = False,
-         layouts: int = 1, catalog: list[dict] | None = None, *, mode: str | None = None) -> dict[str, dict]:
+         layouts: list[int] = (1,), catalog: list[dict] | None = None, *,
+         mode: str | None = None) -> dict[str, dict]:
     """The gate's fleet jobs, one set: its timed part (the cases up to `max_gb`) and its big part
     (those up to `big_gb`), each one owlrs.timed job on a timing host the fleet picks by capability
     (TIMING_ROLES, Linux: ELF binaries, never native Windows; the memory; the data its cases read):
     each builds every side and prepares the data there first, then times round 1's
     blocks alone and reports; and the W3C suites and the guards on any test host. With `measure` the
-    k-th block runs the cases needing k blocks; blocks rotate through `layouts` builds. Each job's
-    `est_min` is its planned minutes (plan_minutes())."""
+    k-th block runs the cases needing k blocks; blocks rotate through the builds of the `layouts`
+    seeds (layout_seeds()). Each job's `est_min` is its planned minutes (plan_minutes())."""
     if blocks_per_round < 1:
         raise SystemExit("the number of blocks must be positive")
     if mode not in (None, "C"):
         raise SystemExit("the landing timing mode is C")
     landing = mode == "C"
     main = main or (base if landing else MAIN)
+    layouts = sorted(set(layouts))
     if landing:
-        if cases or main != base or layouts != 1:
+        if cases or main != base or layouts != [1]:
             raise SystemExit("mode C uses the landing cases, one baseline and layout 1")
         cases = ",".join(LANDING_CASES)
         blocks_per_round = LANDING_BLOCKS
-    if layouts < 1:
-        raise SystemExit("the number of layouts must be positive")
+    if not layouts or layouts[0] < 1:
+        raise SystemExit("layout seeds count from 1")
+    seeds = ",".join(map(str, layouts))
     catalog = cases_registry.load() if catalog is None else catalog
     selection = cases.split(",") if cases else None
     run, _, elsewhere = plan(catalog, max_gb, selection, 0, big_gb)
@@ -3141,13 +3167,13 @@ def jobs(candidate: str, harness: str, checkout: str, prefix: str, blocks_per_ro
     # request's and the part's own: placed by capability, two requests at one candidate, or a part and
     # the checks, may meet on one host. The shared binaries and data caches stay
     # shared (GATE_BIN, SPARQL_DATA).
-    request = json.dumps([candidate, harness, base, main, cases, blocks_per_round, max_gb, big_gb, layouts, batch,
+    request = json.dumps([candidate, harness, base, main, cases, blocks_per_round, max_gb, big_gb, seeds, batch,
                           prefix] + ([mode] if landing else []))
     gate_name = f"gate-v2-{candidate[:8]}-{hashlib.sha256(request.encode()).hexdigest()[:8]}"
     env = {"GATE_NAME": gate_name, "GATE_MAX_GB": str(max_gb), "NRESE_QUIET_SLOT": "0",
            "GATE_MIN_BLOCKS": str(blocks_per_round), **({"GATE_CASES": cases} if cases else {}),
            **({"GATE_BIG_GB": str(big_gb)} if big_gb else {}),
-           **({"GATE_BATCH": "1"} if batch else {}), **({"GATE_LAYOUTS": str(layouts)} if layouts > 1 else {})}
+           **({"GATE_BATCH": "1"} if batch else {}), "GATE_LAYOUT_SEEDS": seeds}
     source = [{"name": "checkout", "source": {"git": checkout, "rev": checkout_rev(checkout, candidate, harness)}}]
     gate_ = ["bash", "scripts/release-gate.sh"]
     revs = {"base": base, "main": main, "cand": candidate}
@@ -3158,7 +3184,8 @@ def jobs(candidate: str, harness: str, checkout: str, prefix: str, blocks_per_ro
     # keeps an exclusive job's host only before an exclusive step and while the host takes exclusive
     # work, so the part starts only where it can time and every step runs where these binaries are
     # (an untimed first step built on a host outside its timing window).
-    harness_build = 'GATE_LAYOUTS=1 bash scripts/release-gate.sh build "$harness"; ' if harness not in timed_revisions else ""
+    harness_build = ('GATE_LAYOUT_SEEDS=1 bash scripts/release-gate.sh build "$harness"; '
+                     if harness not in timed_revisions else "")
     builds = [["bash", "-c", 'set -e; harness=$1; shift; bash scripts/release-gate.sh begin; '
                'for rev in "$@"; do bash scripts/release-gate.sh build "$rev"; '
                'done; ' + harness_build + 'bash scripts/release-gate.sh prepare "$harness"',
@@ -3173,14 +3200,15 @@ def jobs(candidate: str, harness: str, checkout: str, prefix: str, blocks_per_ro
     need = {c: whole_squares(int(e.get("blocks", blocks_per_round)), sides) for c, e in (calibrated or {}).items()}
     count = max([blocks_per_round, *need.values()])
     layout_plan = None
-    if layouts > 1:
+    if len(layouts) > 1:
+        k = len(layouts)
         checked = {c for c in run if by_name[c].get("outcome", "ok") != "ok"}
         layout_plan = (blocks(run, calibrated, blocks_per_round, square=sides, checked=checked)
                        if calibrated else [run] * blocks_per_round)
         count = len(layout_plan)
         visits = Counter(c for row in layout_plan for c in row if c not in checked)
-        if (not visits or count % layouts or any(n % layouts for n in visits.values())
-                or (elsewhere and blocks_per_round % layouts)):
+        if (not visits or count % k or any(n % k for n in visits.values())
+                or (elsewhere and blocks_per_round % k)):
             raise SystemExit("planned timed blocks must be a multiple of the layouts after rounding for side order")
     finish = ["python3", "benches/fast/release_gate.py", "landing-round-two"] if landing else [*gate_, "clean"]
     report = [[*gate_, "report", harness, f"cand={candidate}", f"base={base}", f"main={main}"], finish]
@@ -3202,7 +3230,7 @@ def jobs(candidate: str, harness: str, checkout: str, prefix: str, blocks_per_ro
         fetched = bench_inputs(mine)
         if fetched:
             part_env = {**part_env, "BENCH_INPUTS_REV": fetched[0]["source"]["rev"]}
-        est = plan_minutes(len(revisions), sides, block_cases, measure)
+        est = plan_minutes(len(revisions), sides, block_cases, measure, shuffled)
         if landing:
             part_env["GATE_LANDING"] = "1"
             est["landing"] = True
@@ -3212,8 +3240,10 @@ def jobs(candidate: str, harness: str, checkout: str, prefix: str, blocks_per_ro
                 "steps": steps,
                 # Builds ask the part's whole memory: a host too small for its blocks would end the hold
                 # after them.
-                "step_deadline_min": BUILD_MIN * len(revisions) + 120,
+                "step_deadline_min": BUILD_MIN * len(revisions) + LAYOUT_MIN * shuffled + 120,
                 "requires": requires, "inputs": inputs + fetched}, overlay)
+
+    shuffled = sum(1 for s in layouts if s > 1) * len(timed_revisions)
 
     timed_steps = [[*gate_, "plan-blocks", harness]] if calibrated else []
     for k in range(1, count + 1):
@@ -3245,15 +3275,17 @@ def jobs(candidate: str, harness: str, checkout: str, prefix: str, blocks_per_ro
     return out
 
 
-def plan_minutes(revisions: int, sides: int, block_cases: list[list[str]], measure: dict | None) -> dict:
-    """A timed part's minutes: its builds and data (at most BUILD_MIN a revision, shareable), and
+def plan_minutes(revisions: int, sides: int, block_cases: list[list[str]], measure: dict | None,
+                 shuffled: int = 0) -> dict:
+    """A timed part's minutes: its builds and data (at most BUILD_MIN a revision and LAYOUT_MIN a
+    shuffled layout's build, `shuffled` of them; shareable), and
     its blocks alone on its host, each every timed side twice over the block's cases (their
     calibrated seconds a pass, else a minute) plus a pass's own overhead. `guessed`: the cases
     without a calibration."""
     guessed = sorted({c for cases in block_cases for c in cases if case_seconds(measure, c) is None})
     timed = sum(2 * sides * (sum(case_seconds(measure, c) or 60.0 for c in cases) + PASS_OVERHEAD_S) / 60
                 for cases in block_cases)
-    built = BUILD_MIN * revisions + 10
+    built = BUILD_MIN * revisions + LAYOUT_MIN * shuffled + 10
     return {"build_min": built, "timed_min": round(timed, 1), "total_min": built + timed + 3, "guessed": guessed}
 
 
@@ -3386,7 +3418,8 @@ def landing_round_two(out: Path) -> None:
 
 def confirm_job(rounds: list[dict], checkout: str, measure: dict | None = None) -> dict | None:
     """The next round's fleet job for one timed part: the cases of its pending hypotheses, each
-    for its calibrated blocks (measure.toml), layouts rotating; None when nothing is pending."""
+    for its calibrated blocks (measure.toml), one block a layout, on layouts of its own: the seeds
+    after every earlier round's, built there first; None when nothing is pending."""
     if errors := round_input_errors([rounds]):
         raise SystemExit("confirmation refused: " + ", ".join(errors))
     pending = decide([rounds])["pending"]
@@ -3414,15 +3447,20 @@ def confirm_job(rounds: list[dict], checkout: str, measure: dict | None = None) 
     name = f"{prefix}-confirm" if k == 1 else f"{prefix}-confirm{k}"
     seconds = sum(first.get("case_seconds", {}).get(c, {}).get(side, 60) for c in cases for side in revs) * 2
     gate_ = ["bash", "scripts/release-gate.sh"]
-    layouts = int(ctx.get("layouts", 1) or 1)
+    after = max(s for r in rounds for s in round_seeds(r.get("context") or {}))
+    layouts = list(range(after + 1, after + n + 1))
+    built = list(dict.fromkeys(revs.values()))
     env = {"GATE_NAME": ctx.get("gate_name") or f"gate-v2-{revs['cand'][:8]}", "GATE_HOST": ctx.get("host", ""),
            "GATE_ROUND": str(k), "GATE_PREFIX": prefix, "GATE_MIN_BLOCKS": str(n), "NRESE_QUIET_SLOT": "0",
            "GATE_PLAN": f"plan-confirm{k}.json", "GATE_MAX_GB": str(ctx.get("max_gb", 24)),
-           **({"GATE_LAYOUTS": str(layouts)} if layouts > 1 else {})}
+           "GATE_LAYOUT_SEEDS": f"{layouts[0]}-{layouts[-1]}"}
     return overlay_job({"id": name, "group": "release", "kind": "owlrs.timed", "class": "exclusive",
             "priority_class": "merge-gate", "env": env,
-            "est_min": round(n * (seconds / 60 + 2) + 5), "stall_after_min": 60,
-            "steps": [[*gate_, "plan-cases", ",".join(cases)]]
+            "est_min": round(n * (seconds / 60 + 2) + LAYOUT_MIN * n * len(built) + 5), "stall_after_min": 60,
+            "step_deadline_min": LAYOUT_MIN * n * len(built) + 120,
+            "steps": [["bash", "-c", 'set -e; for rev in "$@"; do bash scripts/release-gate.sh build "$rev"; done',
+                       "build", *built],
+                      [*gate_, "plan-cases", ",".join(cases)]]
             + [block_step(gate_, b, harness, block_layout(b, layouts), None, revs) for b in range(1, n + 1)]
             + [[*gate_, "report", harness, f"cand={revs['cand']}", *(f"{s}={r}" for s, r in first["baselines"].items())],
                [*gate_, "clean"]],
@@ -3812,7 +3850,7 @@ def main() -> int:
     s.add_argument("--inputs", type=Path, help="the datasets the passes read, as prepare recorded them")
     s.add_argument("--context", action="append", default=[], metavar="KEY=VALUE",
                    help="the job: host (fleet's name), round (0 the first run), prefix, gate_name, max_gb, ram_gb, "
-                        "layouts")
+                        "layout_seeds")
     s.add_argument("--floor", type=Path, help="check that this file supplies the floor recorded by the passes")
     s.add_argument("--round-one", type=Path, help="the first round's release-gate.json, for the landing timing word")
     s.add_argument("--out", type=Path)
@@ -3862,7 +3900,9 @@ def main() -> int:
     s.add_argument("--no-big", action="store_true", help="without the big part")
     s.add_argument("--plan", action="store_true", help="the plan and fleet's check of the set only: nothing queued")
     s.add_argument("--submit", action="store_true", help="submit the set (fleet submit) once fleet's check takes it")
-    s.add_argument("--layouts", type=int, default=1, help="builds a side in different layouts (GATE_LAYOUTS)")
+    s.add_argument("--layout-seeds", type=layout_seeds, metavar="SEEDS",
+                   help="the layouts round 1 times, by seed: 1 the plain build, 2-13 twelve shuffled links "
+                        "(GATE_LAYOUT_SEEDS; required but in mode C, which times layout 1)")
     s.add_argument("--out", type=Path, help="private plan directory (default: overlay/jobs)")
     s = sub.add_parser("data", help="what this host holds of the cases' frozen inputs (exit 1: something missing)")
     s.add_argument("--cases", help="comma-separated; default every registry case")
@@ -3902,8 +3942,13 @@ def main() -> int:
     s.add_argument("ref")
     s.add_argument("commit")
     s.add_argument("--remote", help="the remote the ref is pushed to, whose branches must have its side")
+    s = sub.add_parser("layout-seeds", help="GATE_LAYOUT_SEEDS's seeds, one a line (release-gate.sh build, report)")
+    s.add_argument("spec")
     args = p.parse_args()
 
+    if args.command == "layout-seeds":
+        print("\n".join(map(str, layout_seeds(args.spec))))
+        return 0
     if args.command == "measured-at":
         print(measured_at(str(ROOT), args.rev))
         return 0
@@ -4194,7 +4239,8 @@ def main() -> int:
             if job:
                 out = args.out or hosts_registry.jobs_dir()
                 path = hosts_registry.write_job(out / f"{job['id']}.toml", toml_job(job), args.checkout, [job])
-                print(f"  {path}: {len(job['steps']) - 3} blocks, est {job['est_min']} min")
+                print(f"  {path}: {len(job['steps']) - 4} blocks on layouts {job['env']['GATE_LAYOUT_SEEDS']}, "
+                      f"est {job['est_min']} min")
         return 0
     if args.command == "jobs":
         rev = lambda r: subprocess.run(["git", "-C", args.checkout, "rev-parse", r], capture_output=True,  # noqa: E731
@@ -4203,6 +4249,9 @@ def main() -> int:
         base = rev(args.base)
         if args.blocks < 1:
             p.error("the number of blocks must be positive")
+        if args.layout_seeds is None and args.mode != "C":
+            p.error("--layout-seeds names the layouts round 1 times (1 the plain build, 2-13 twelve shuffled links): "
+                    "none given")
         if args.mode == "C" and not product_changed(args.checkout, base, candidate):
             print("no product change: nothing to time")
             return 0
@@ -4223,7 +4272,7 @@ def main() -> int:
         found = jobs(candidate, harness, args.checkout, prefix,
                      args.blocks, args.cases, base, main_side, max_gb=args.max_gb,
                      checks=not args.no_checks, big_gb=None if args.no_big else args.big_gb,
-                     measure=measure, batch=batch, layouts=args.layouts,
+                     measure=measure, batch=batch, layouts=args.layout_seeds or [1],
                      catalog=cases_registry.load_at(args.checkout, harness), mode=args.mode)
         out = args.out or hosts_registry.jobs_dir()
         path = hosts_registry.write_job(out / f"{prefix}.set.toml",

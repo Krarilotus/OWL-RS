@@ -34,7 +34,7 @@ blocks on identical binaries.
         (SCREEN_DIR's splits the screen, CONFIRM_DIR's the confirmation) and the hours a gate
         takes on each host.
     gate-power.py layout PASS.json... [--out layout.json]
-        passes of one revision built in several layouts (release-gate.sh GATE_LAYOUTS, each pass's
+        passes of one revision built in several layouts (release-gate.sh GATE_LAYOUT_SEEDS, each pass's
         `binaries.layout`): per series, a one-way analysis of variance of the log pass medians by
         layout; the layout's own component (sd), the rest's, and per case family (the case's area)
         the median and the share of series whose layout component exceeds 0.5 % and 1 %. Passes

@@ -98,7 +98,7 @@ def units(contrasts: list[float], layouts: list) -> list[float]:
     """The outer units: the mean contrast of each layout's blocks (each block its own unit when
     every block has its own layout, or none is recorded). With one layout the blocks are the
     units: one build per side has no layout variance to show, its layout is part of the binaries
-    as built (the gate with GATE_LAYOUTS = 1)."""
+    as built (the gate with GATE_LAYOUT_SEEDS = 1)."""
     if not layouts or len(set(layouts)) in (1, len(layouts)):
         return list(contrasts)
     by: dict = {}
