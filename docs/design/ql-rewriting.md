@@ -177,7 +177,9 @@ reader of every graph (a restricted reader keeps the whole rewriting), and EXPLA
 the witnesses left out (`ql.realised`) and the questions asked (`ql.checks`). Bounded like
 the rewriting (§5), counted, not timed: at most 16 questions per query and 1,000,000
 statements per question (the concept's and the tree's predicates', counted before it
-runs); past them a witness is folded unasked. A question runs under the query's own
+runs); past them a witness is folded unasked. Within one snapshot a later query can finish
+`complete` where a first one says `sound-only`, because answers kept from earlier queries
+are neither counted nor asked again; both are sound. A question runs under the query's own
 options (cancellation, memory budget). The printer doesn't ask: its queries hold for any
 data. On NPD's data 9 of the 12 rewritten queries have their witness in the data and run
 as written (`benches/reasoning/queries/npd-stress/README.md`); the random cases of the
