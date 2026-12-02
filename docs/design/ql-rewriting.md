@@ -334,7 +334,11 @@ conservatively:
 bound (§5), when a predicate or class is a variable, or when a pattern the rewriting doesn't
 enter (`SERVICE`, a property path, an aggregate's `EXISTS`) reads a term the rewriting
 would change or an affected term; otherwise `complete`. Under a negation each of these is `unsound` instead
-(§1). Each reason names the term and the hazard.
+(§1). Each reason names the term and the hazard. Where several hazards or terms could be
+named, the reason takes the least by value (the term's IRI, then the hazard's kind), never the
+first by the store's ids, so it is the same whatever order the statements were loaded in. A
+blank node is never named ("… on an anonymous individual"), and an axiom outside the profile
+that can equate individuals is always told as one that equates individuals.
 
 **Reported** in EXPLAIN (`ql.completeness`, `ql.sound`, `ql.complete`, `ql.reasons`, both
 forms), in the store's results, and with every answer over HTTP: the header
