@@ -207,11 +207,14 @@ GAUSS_LEGENDRE_8 = ((0.1834346424956498, 0.3626837833783620), (0.525532409916329
 
 
 def landing_words(family: list[str], first: dict[str, float], second: dict[str, float] | None = None) -> dict:
-    """Screen the frozen family, then apply Holm to the first two rounds only. `pair_due`: a first round
-    that screened a row, whose pair (the second round) is due; what schedules it, never the word."""
+    """Screen the frozen family, then apply Holm to the first two rounds only. The word says what the
+    rounds showed and no more (nothing here bounds a loss): `nothing screened` (no row's first-round p
+    within the cutoff), `needs a second round`, then `confirmed loss` or `screened, not confirmed`.
+    `pair_due`: a first round that screened a row, whose pair (the second round) is due; what schedules
+    it, never the word."""
     cutoff = LANDING_SCREEN / len(family) if family else 0
     screened = [h for h in family if first.get(h, 1.0) <= cutoff]
-    result = {"word": "cleared", "screened": screened, "confirmed": [], "pair_due": False}
+    result = {"word": "nothing screened", "screened": screened, "confirmed": [], "pair_due": False}
     if not screened:
         return result
     if second is None:
@@ -221,8 +224,8 @@ def landing_words(family: list[str], first: dict[str, float], second: dict[str, 
                 for h in family}
     rejected = holm(adjusted)
     if rejected:
-        result.update(word="confirmed loss", confirmed=[h for h in screened if h in rejected])
-    return result
+        return {**result, "word": "confirmed loss", "confirmed": [h for h in screened if h in rejected]}
+    return {**result, "word": "screened, not confirmed"}
 
 
 @lru_cache(maxsize=256)
