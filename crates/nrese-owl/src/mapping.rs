@@ -221,18 +221,21 @@ pub struct OntologyData<A: ?Sized> {
     pub anonymous: BTreeSet<Term>,
     /// DL-safe rules (`crate::rules`; not OWL 2), each with a [`Diagnostic::Rule`].
     pub rules: Vec<crate::rules::Rule>,
-    /// The first restriction whose max cardinality (qualified or not; the only ones the RL
+    /// The least by IRI ([`keep_least_iri`]; from triples, else the first) of the restrictions
+    /// whose max cardinality (qualified or not; the only ones the RL
     /// rules read) isn't written as the RDF mapping writes it,
     /// `"n"^^xsd:nonNegativeInteger` with `n` canonical (`1`, not `01`; Turtle's `1` is an
     /// xsd:integer): read here by its value, but OWL 2 RL's rules (cls-maxc1/2,
     /// cls-maxqc1-4) name the mapping's literal, so they don't read it.
     pub noncanonical_cardinality: Option<Term>,
-    /// The first empty `owl:intersectionOf` or `owl:unionOf` list, `owl:Thing` or
+    /// The least by IRI ([`keep_least_iri`]) of the empty `owl:intersectionOf` or
+    /// `owl:unionOf` lists, `owl:Thing` or
     /// `owl:Nothing` (OWL 2 Mapping to RDF, Tables 15 and 18), which OWL 2 RL's rules don't
     /// read: they build no rule from it, so no clash from an instance of the empty union, and
     /// where a rule names `owl:Thing` they see a blank node.
     pub empty_list: Option<Term>,
-    /// The first data property with a maximum written with a data range (`owl:onDataRange`,
+    /// The least by IRI ([`keep_least_iri`]; from triples, else the first) of the data
+    /// properties with a maximum written with a data range (`owl:onDataRange`,
     /// `rdfs:Literal` too), which OWL 2 RL's rules don't read: its range can't tell it from
     /// an unqualified maximum.
     pub qualified_data_max: Option<Term>,
@@ -316,6 +319,16 @@ impl<A: AssertionEvidence + ?Sized> OntologyData<A> {
             Some(iris) => iris
                 .get(&t)
                 .map_or(TermKey::Anonymous(t), |iri| TermKey::Iri(iri)),
+        }
+    }
+
+    /// `t` written by its [`Self::term_key`], for ordering texts that hold terms: its IRI, its
+    /// id zero-padded, or `_:` for a blank node.
+    pub(crate) fn term_text(&self, t: Term) -> String {
+        match self.term_key(t) {
+            TermKey::Iri(iri) => iri.to_owned(),
+            TermKey::Id(t) => format!("{t:020}"),
+            TermKey::Anonymous(_) => "_:".to_owned(),
         }
     }
 
@@ -486,6 +499,20 @@ pub fn read_with_disjoint_reading(
     }
     ontology.iris = Some(iris);
     ontology
+}
+
+/// `t` kept in `slot` where its IRI is less than that of the term there, a term without one
+/// (a blank node) after every IRI: of several, the one kept is the same in every load order
+/// where any has an IRI ([`OntologyData::noncanonical_cardinality`], `empty_list`,
+/// `qualified_data_max`).
+fn keep_least_iri(terms: &dyn Terms, slot: &mut Option<Term>, t: Term) {
+    let key = |t: Term| {
+        let iri = terms.iri_text(t);
+        (iri.is_none(), iri)
+    };
+    if slot.is_none_or(|kept| key(t) < key(kept)) {
+        *slot = Some(t);
+    }
 }
 
 fn read_rdf(
@@ -2028,7 +2055,7 @@ impl<'a> Reader<'a> {
             // Mapping to RDF, Tables 15 and 18), which the rules don't read
             // ([`Ontology::empty_list`]). The other short lists keep their form, which no
             // OWL 2 RL check takes.
-            self.empty_list.get_or_insert(operand);
+            keep_least_iri(self.terms, &mut self.empty_list, operand);
         }
         Some(ClassRead::Set(members, union))
     }
@@ -2167,7 +2194,7 @@ impl<'a> Reader<'a> {
             // to none.
             let max = [reader.v.owl_max_cardinality, reader.v.owl_max_qualified];
             if max.contains(&predicate) && !mapped {
-                reader.noncanonical_cardinality.get_or_insert(node);
+                keep_least_iri(reader.terms, &mut reader.noncanonical_cardinality, node);
             }
             Some(parsed)
         };
@@ -2209,7 +2236,7 @@ impl<'a> Reader<'a> {
                     let filler = self.one(node, v.owl_on_data_range)?;
                     let range = self.range(filler)?;
                     if qualified == v.owl_max_qualified {
-                        self.qualified_data_max.get_or_insert(property);
+                        keep_least_iri(self.terms, &mut self.qualified_data_max, property);
                     }
                     return Some(ClassRead::Ready(make(n?, property, range)));
                 }
