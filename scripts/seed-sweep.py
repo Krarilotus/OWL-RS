@@ -3,7 +3,7 @@
 seeded tests once per seed (NRESE_FUZZ_SEED), seed after seed, in the working tree it runs in
 (a queue job's checkout). A problem-finder: untimed, resumable, a chunk at a time.
 
-    python scripts/seed-sweep.py build [--targets FILE]
+    python scripts/seed-sweep.py [--targets FILE] build
     python scripts/seed-sweep.py run OUT [--seeds 1-100000] [--first 52580,...] [--budget-min 27]
     python scripts/seed-sweep.py verdict OUT [--seeds 1-100000] [--first 52580,...]
 
@@ -80,8 +80,17 @@ def selection(ts: list[dict]) -> str:
 def receipt(out: Path, ts: list[dict], record: bool) -> str | None:
     """Why OUT's results can't stand for this selection, or None. A row says a seed passed a target, not which
     tests it ran: rows made under another selection (a target that gained a line since) would credit tests
-    that never ran that seed. RECORD: a new directory records this selection."""
+    that never ran that seed. RECORD: a new directory records this selection, by exclusive creation: of two
+    sweeps starting on one directory, the first to record decides and the other compares against it."""
     path, want = out / "selection.txt", selection(ts)
+    results = out / "results.tsv"
+    if record and not path.exists() and not (results.exists() and results.read_text(encoding="utf-8").strip()):
+        try:
+            with open(path, "x", encoding="utf-8", newline="\n") as recorded:
+                recorded.write(want)
+            return None
+        except FileExistsError:
+            pass  # another sweep recorded first: its record decides, below
     if path.exists():
         have = path.read_text(encoding="utf-8")
         if have == want:
@@ -90,12 +99,9 @@ def receipt(out: Path, ts: list[dict], record: bool) -> str | None:
         gone = sorted(set(have.splitlines()) - set(want.splitlines()))
         return (f"{out} was swept under another selection (now added: {', '.join(added) or 'none'}; gone: "
                 f"{', '.join(gone) or 'none'}): its results stand for that one only; start a new directory")
-    results = out / "results.tsv"
     if results.exists() and results.read_text(encoding="utf-8").strip():
         return (f"{out} holds results with no record of what they ran (made before the sweep recorded its "
                 f"selection): start a new directory")
-    if record:
-        path.write_text(want, encoding="utf-8", newline="\n")
     return None
 
 

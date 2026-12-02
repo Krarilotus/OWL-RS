@@ -19,9 +19,11 @@ deadline=$(( $(date +%s) + ${hours%.*} * 3600 ))
 
 # The test binaries (crate:target) and, per binary, the tests in it that draw random cases (one a
 # line of the list, read by its one parser, scripts/lib/target_list.py, which refuses a malformed list
-# before anything is built): each binary is built and run once a seed.
+# before anything is built): each binary is built and run once a seed. The list is read once, into
+# OUT/fuzz-targets.txt, which the check below reads too: the lines checked are the lines run.
 python=${NRESE_PYTHON:-$(command -v python3 || command -v python)}
-list=scripts/lib/fuzz-targets.txt
+list=$out/fuzz-targets.txt
+cat -- scripts/lib/fuzz-targets.txt > "$list" || { echo "the list scripts/lib/fuzz-targets.txt is refused (can't read it)" >&2; exit 2; }
 lines=$("$python" scripts/lib/target_list.py lines "$list") || { echo "the list $list is refused" >&2; exit 2; }
 declare -A filters
 targets=()

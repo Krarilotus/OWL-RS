@@ -286,9 +286,33 @@ class SweepResume(unittest.TestCase):
         self.assertEqual(self.verdict_of().returncode, 1, "SPEC rows with no record")
 
     def test_a_new_directory_records_its_selection(self):
-        (self.out / "selection.txt").unlink()
+        recorded = self.out / "selection.txt"
+        recorded.unlink()
         self.sweep_with({})
-        self.assertEqual((self.out / "selection.txt").read_text(encoding="utf-8"), "c:t:f\n", "SPEC recorded")
+        self.assertTrue(recorded.is_file(), "SPEC recorded")
+        self.assertEqual(recorded.read_text(encoding="utf-8"), "c:t:f\n", "SPEC recorded")
+
+    def test_of_two_sweeps_starting_on_one_directory_the_first_record_decides(self):
+        """Sol's fix check of 2 Dec 2026: two sweeps under different selections started on one empty directory;
+        both found no record, the first recorded its own and ran a seed, the second overwrote the record and took
+        that seed's row as its own. Spec: the record is created exclusively; the later sweep compares against the
+        first's and runs no seed."""
+        recorded = self.out / "selection.txt"
+        recorded.unlink()
+        real, looked = Path.exists, []
+
+        def exists(path):
+            # This sweep looked for a record before the other sweep wrote it.
+            if path.name == "selection.txt" and not looked:
+                looked.append(path)
+                recorded.write_text("c:t:g\n", encoding="utf-8")
+                return False
+            return real(path)
+        with patch.object(Path, "exists", exists):
+            code, out = self.no_seed_runs()
+        self.assertEqual(code, 2, "SPEC the first record decides")
+        self.assertIn("another selection", out)
+        self.assertEqual(recorded.read_text(encoding="utf-8"), "c:t:g\n", "SPEC the first record stays")
 
     def test_a_line_selecting_no_test_its_harness_runs_runs_no_seed(self):
         """Sol's review (B2): a line on a test that is ignored, or left out of the build, ran nothing while the

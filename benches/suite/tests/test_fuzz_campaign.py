@@ -23,10 +23,12 @@ def campaign_checkout(root: Path, targets: str) -> Path:
     return campaign
 
 
-def harness_body(ran: Path, listed: str = "http_fuzz_tests::random_requests: test\n", ignored: str = "") -> str:
-    """A test harness: its `--list` and `--list --ignored` as given; any other call recorded in RAN."""
-    return (f"case \"$*\" in\n  --list) printf '%s' '{listed}' ;;\n  '--list --ignored') printf '%s' '{ignored}' ;;\n"
-            f"  *) echo \"$@\" > '{ran.as_posix()}' ;;\nesac\n")
+def harness_body(ran: Path, listed: str = "http_fuzz_tests::random_requests: test\n", ignored: str = "",
+                 on_list: str = "") -> str:
+    """A test harness: its `--list` (after the shell ON_LIST) and `--list --ignored` as given; any other call
+    recorded in RAN."""
+    return (f"case \"$*\" in\n  --list) {on_list}printf '%s' '{listed}' ;;\n"
+            f"  '--list --ignored') printf '%s' '{ignored}' ;;\n  *) echo \"$@\" > '{ran.as_posix()}' ;;\nesac\n")
 
 
 def executable(path: Path, body: str) -> Path:
@@ -140,6 +142,21 @@ class TestHarness(unittest.TestCase):
                 self.assertIn("nrese-server:it:http_fuzz_tests::: selects no test", done.stderr, "SPEC named")
                 self.assertFalse(ran.exists(), "SPEC no seed ran")
                 self.assertNotIn("DONE", done.stdout)
+
+    def test_the_lines_checked_are_the_lines_run(self):
+        """Sol's fix check of 2 Dec 2026: the campaign read its list to build and again to check; a line edited
+        between the two reads was checked as edited and run as first read. Spec: one read, which the check and
+        the runs both use."""
+        with tempfile.TemporaryDirectory(prefix="fuzz-harness-") as directory:
+            root = Path(directory)
+            ran = root / "harness-ran"
+            edit = (f"printf '%s\\n' 'nrese-server:it:http_fuzz_tests::' "
+                    f"> '{(root / 'scripts/lib/fuzz-targets.txt').as_posix()}'; ")
+            harness = executable(root / "it-harness", harness_body(ran, on_list=edit))
+            done = self.campaign(root, [artifact("test", "it", True, harness)], targets="nrese-server:it:gone::\n")
+            self.assertEqual(done.returncode, 1, done.stdout + done.stderr)
+            self.assertIn("nrese-server:it:gone::: selects no test", done.stderr, "SPEC the line read is checked")
+            self.assertFalse(ran.exists(), "SPEC no seed ran")
 
 
 @unittest.skipUnless(shutil.which("bash"), "the campaign runs in Bash")

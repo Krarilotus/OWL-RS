@@ -163,8 +163,12 @@ echo "guarded${NRESE_FUZZ_SEED:+ seed=$NRESE_FUZZ_SEED} $*" >> "$CALLS"
 case "$*" in *"${FAIL:-no failure planted}"*) exit 1 ;; esac
 case "$*" in
   "nextest list"*)
-    printf '{"rust-suites":{"alpha":{"testcases":{"random_walk":{"ignored":%s}}},"beta":{"testcases":{"random_walk":%s,"explore::walk":%s}}}}\\n' \\
-      "$([ -n "${IGNORED:-}" ] && echo true || echo false)" '{"ignored":false}' '{"ignored":false}' ;;
+    [ -z "${EDIT_LIST:-}" ] || printf '%s\\n' "$EDIT_LIST" > scripts/lib/fuzz-targets.txt
+    runs='{"ignored":false,"filter-match":{"status":"matches"}}'
+    alpha=$runs
+    [ -z "${IGNORED:-}" ] || alpha='{"ignored":true,"filter-match":{"status":"mismatch","reason":"ignored"}}'
+    printf '{"rust-suites":{"alpha":{"testcases":{"random_walk":%s}},"beta":{"testcases":{"random_walk":%s,"explore::walk":%s}}}}\\n' \\
+      "$alpha" "$runs" "$runs" ;;
   *"${EMPTY:-no empty selection}"*|*"${EMPTY_AT_END:-no empty selection}")
     case "$*" in nextest*--no-tests=pass*) ;; nextest*) exit 4 ;; *) echo "test result: ok. 0 passed; 0 failed" ;; esac ;;
   test*) echo "test result: ok. 1 passed; 0 failed" ;;
@@ -397,6 +401,36 @@ class QuickTier(unittest.TestCase):
                 self.assertIn("fuzz-targets.txt:1:", out)
                 self.assertFalse([c for c in calls if "seed=" in c or "test(random)" in c or "-- random" in c],
                                  f"SPEC runs nothing\n{calls}")
+
+    def test_the_lines_checked_are_the_lines_run(self):
+        # Spec (Sol's fix check of 2 Dec 2026): run_targets read the list to build its runs and again to check
+        # them; a line edited between the two (here while nextest lists) was checked as edited and run as first
+        # read. One read, which the check and the runs both use: the unrunnable line read fails the step.
+        path = self.repo / "scripts/lib/fuzz-targets.txt"
+        original = path.read_text()
+        path.write_text("alpha:lib:gone\n", newline="\n")
+        try:
+            code, steps, calls, out = self.tier("quick", ALPHA, HAS_NEXTEST="1", EDIT_LIST="alpha:lib:random")
+        finally:
+            path.write_text(original, newline="\n")
+        self.assertEqual((code, steps.get("seeds", 0) != 0), (1, True), f"SPEC the line read is checked\n{out}")
+        self.assertIn("alpha:lib:gone: selects no test", out)
+        self.assertFalse([c for c in calls if "seed=" in c], f"SPEC before any seed\n{calls}")
+
+    def test_an_explorer_list_its_parser_refuses_fails_its_step(self):
+        # Spec (Sol's fix check of 2 Dec 2026): the explorer list's crates come from the one parser too; its
+        # sole line with a leading space was read as crate " beta", matched no changed crate, and quick skipped
+        # the step, the parser never called.
+        path = self.repo / "scripts/lib/explorer-targets.txt"
+        original = path.read_text()
+        path.write_text(" beta:lib:explore::\n", newline="\n")
+        try:
+            code, steps, calls, out = self.tier("quick", ALPHA, HAS_NEXTEST="1")
+        finally:
+            path.write_text(original, newline="\n")
+        self.assertEqual((code, steps.get("explorer", 0) != 0), (1, True), f"SPEC refused\n{out}")
+        self.assertIn("explorer-targets.txt:1:", out)
+        self.assertFalse([c for c in calls if "explore" in c], f"SPEC runs nothing\n{calls}")
 
     def test_targets_that_cant_be_told_fail_their_step(self):
         # Spec (review r1, 5): a failed lookup of the dependents and a target list that can't be read

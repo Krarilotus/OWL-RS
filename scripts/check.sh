@@ -396,14 +396,31 @@ run_seeds() {
 # none. WHAT names them in a failure. A list the parser refuses or can't read fails (2): it never selects
 # nothing. Before any seed, each line must select a test its binary runs, by the compiled inventory (nextest's
 # list; without nextest, the line's own run must run one): an ignored test, one a `cfg` leaves out, a target
-# Cargo no longer builds fail here, the line named.
+# Cargo no longer builds fail here, the line named. The list is read once, into a copy both the check and the
+# runs read: the lines checked are the lines run, whatever changes the file meanwhile.
 run_targets() {
-  local what=$1 list=$2 seeds=$3
+  local what=$1 list=$2 seeds=$3 copy code
   shift 3
   [ $# -gt 0 ] || return 0
+  copy=$(mktemp -d) || return 2
+  if cat -- "$list" > "$copy/${list##*/}"; then
+    listed_targets "$what" "$list" "$copy/${list##*/}" "$seeds" "$@"
+    code=$?
+  else
+    echo "$what: the list $list is refused (can't read it)" >&2
+    code=2
+  fi
+  rm -rf -- "${copy:?}"
+  return $code
+}
+
+# run_targets on its copy (COPY) of the list LIST.
+listed_targets() {
+  local what=$1 list=$2 copy=$3 seeds=$4
+  shift 4
   local -a crates=() targets=() filters=() exprs=()
   local crate target filter memory seed binary code=0 expr out i how lines inventory ran
-  lines=$(python scripts/lib/target_list.py lines "$list" "$@") || { echo "$what: the list $list is refused" >&2; return 2; }
+  lines=$(python scripts/lib/target_list.py lines "$copy" "$@") || { echo "$what: the list $list is refused" >&2; return 2; }
   while IFS=$'\t' read -r crate target filter memory; do
     crates+=("$crate") targets+=("$target") filters+=("$filter")
     binary=$crate
@@ -416,7 +433,7 @@ run_targets() {
     inventory=$(mktemp) || return 2
     # shellcheck disable=SC2046
     if ! "$guarded" nextest list --locked --message-format json $(package_args "${crates[@]}") > "$inventory" \
-        || ! python scripts/lib/target_list.py runnable "$list" --nextest "$inventory" "$@"; then
+        || ! python scripts/lib/target_list.py runnable "$copy" --nextest "$inventory" "$@"; then
       echo "$what: a line of $list selects no test that runs (above), or the inventory failed"
       rm -f -- "$inventory"
       return 1
@@ -461,12 +478,13 @@ run_targets() {
 
 # The crates whose state-explorer targets (scripts/lib/explorer-targets.txt) a change of the given
 # crates runs: each listed crate that is one of them or depends on one (dependents_of). Fails (2)
-# where the list can't be read or the dependents can't be told.
+# where the list is refused or can't be read (its one parser, scripts/lib/target_list.py) or the
+# dependents can't be told.
 explorer_crates() {
-  local list=scripts/lib/explorer-targets.txt dependents content
+  local list=scripts/lib/explorer-targets.txt dependents lines
   local -a listed=()
-  content=$(cat -- "$list") || { echo "can't read the list $list" >&2; return 2; }
-  mapfile -t listed < <(printf '%s\n' "$content" | grep -v '^#' | tr -d '\r' | grep . | cut -d: -f1 | sort -u)
+  lines=$(python scripts/lib/target_list.py lines "$list") || { echo "the list $list is refused" >&2; return 2; }
+  mapfile -t listed < <(printf '%s\n' "$lines" | cut -f1 | grep . | sort -u)
   [ ${#listed[@]} -gt 0 ] || return 0
   dependents=$(dependents_of "$@") || return 2
   printf '%s\n' "$@" "$dependents" | sort -u | grep -Fx -f <(printf '%s\n' "${listed[@]}")

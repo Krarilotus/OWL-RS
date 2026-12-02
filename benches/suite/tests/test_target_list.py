@@ -84,8 +84,10 @@ class Runnable(unittest.TestCase):
         # `cargo nextest list --message-format json`, cut to what the parser reads: a crate's ignored test is
         # listed and marked; a test a `cfg` left out isn't listed; a target no longer built has no suite.
         return json.dumps({"rust-suites": {
-            "a": {"testcases": {"m::run_one": {"ignored": False}, "m::ignored_one": {"ignored": True}}},
-            "c": {"testcases": {"other": {"ignored": False}}},
+            "a": {"testcases": {"m::run_one": {"ignored": False, "filter-match": {"status": "matches"}},
+                                "m::ignored_one": {"ignored": True,
+                                                   "filter-match": {"status": "mismatch", "reason": "ignored"}}}},
+            "c": {"testcases": {"other": {"ignored": False, "filter-match": {"status": "matches"}}}},
         }})
 
     def test_a_line_selecting_no_test_its_binary_runs_is_named_by_nextest_s_inventory(self):
@@ -93,6 +95,18 @@ class Runnable(unittest.TestCase):
         bad = target_list.runnable(run, target_list.nextest_inventory(self.nextest_json()))
         self.assertEqual([m.split(": selects")[0] for m in bad], ["a:lib:m::ignored", "b:it:gone", "c:lib:left_out"],
                          "SPEC named")
+
+    def test_a_test_the_profile_s_default_filter_leaves_out_runs_nothing(self):
+        """Sol's fix check of 2 Dec 2026: a nextest profile's default filter leaves a test listed and not ignored,
+        its `filter-match` a mismatch; the run skips it while another line of the same binary keeps the step
+        green. Spec: such a line selects no test that runs (pinned nextest's list schema, gate-tools.txt)."""
+        inventory = json.dumps({"rust-suites": {"a": {"testcases": {
+            "m::run_one": {"ignored": False, "filter-match": {"status": "matches"}},
+            "m::filtered_one": {"ignored": False, "filter-match": {"status": "mismatch", "reason": "default-filter"}},
+        }}}})
+        run, _ = target_list.parse("a:lib:m::run\na:lib:m::filtered\n", "list")
+        bad = target_list.runnable(run, target_list.nextest_inventory(inventory))
+        self.assertEqual([m.split(": selects")[0] for m in bad], ["a:lib:m::filtered"], "SPEC the filtered line")
 
     def test_libtest_s_lists_give_the_same_answer(self):
         with tempfile.TemporaryDirectory() as directory:

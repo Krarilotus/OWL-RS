@@ -17,8 +17,8 @@ in CRLF.
         whether each of those lines selects a test its binary runs, by the compiled inventory: nextest's
         (`cargo nextest list --message-format json`) or libtest's (DIR/<crate>@<target>.all and .ignored,
         the harness's `--list` and `--list --ignored`). An ignored test doesn't run; neither does one a
-        `cfg` left out of the build, nor a target Cargo no longer builds. Each line that selects none is
-        named.
+        `cfg` left out of the build, one nextest's default filter leaves out, nor a target Cargo no longer
+        builds. Each line that selects none is named.
 
 Exit 2: a list refused or unreadable (each refusal named, with its file and line). Exit 1: a line selecting
 no test its binary runs.
@@ -116,9 +116,12 @@ def runnable(lines: list[Line], inventory: dict[str, set[str]]) -> list[str]:
 
 
 def nextest_inventory(text: str) -> dict[str, set[str]]:
-    """Each binary's tests that run, from `cargo nextest list --message-format json`."""
+    """Each binary's tests that run, from `cargo nextest list --message-format json` under the run's profile: not
+    ignored, and matched by its filters (`filter-match` `matches`; a profile's default filter leaves a test listed,
+    not ignored, with `mismatch`, and the run skips it)."""
     suites = json.loads(text).get("rust-suites") or {}
-    return {binary: {name for name, case in (suite.get("testcases") or {}).items() if not case.get("ignored")}
+    return {binary: {name for name, case in (suite.get("testcases") or {}).items()
+                     if not case.get("ignored") and (case.get("filter-match") or {}).get("status") == "matches"}
             for binary, suite in suites.items()}
 
 
