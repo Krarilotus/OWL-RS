@@ -169,13 +169,14 @@ def simulate(profiles, mode: str, blocks: int, gates: int, family: list[str], ca
         if not due:
             continue
         reports.append({"family": family, "pvalues": round_([h for c in due for h in cases[c]])})
-        decided = rg.decide([reports])
+        # Each simulated round is a fresh draw: the condition the gate checks on seeds holds by construction.
+        decided = rg.decide([reports], fresh_layouts=False)
         if not decided["losses"]:
             third = {h.split("|")[1] for h in decided["pending"]}
             if not third:
                 continue
             reports.append({"family": family, "pvalues": round_([h for c in third for h in cases[c]])})
-            decided = rg.decide([reports])
+            decided = rg.decide([reports], fresh_layouts=False)
         hits += bool(decided["losses"])
     return hits
 

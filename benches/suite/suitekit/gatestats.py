@@ -161,7 +161,8 @@ def loss_test(contrasts: list[float], layouts: list | None = None, higher_is_bet
         half = t_ppf(0.975, len(u) - 1) * sd / math.sqrt(len(u))
         out["ci"] = [mean - half, mean + half]
     out["verdict"] = "measured"
-    if abs(mean) < _log_counter_step(resolution, scale):
+    out["log_step"] = _log_counter_step(resolution, scale)
+    if abs(mean) < out["log_step"]:
         out["below_resolution"] = True
     return out
 
@@ -217,16 +218,22 @@ def split_rule(family: list[str], rounds_p: dict, rounds_run: dict) -> dict:
 
 def upper_percent(reading: dict, within_step: bool = False) -> float | None:
     """A reading's one-sided 95 % upper bound of its loss, in percent, its spread raised to its floor (loss_test
-    has scaled the floor to the units); None where it bounds nothing: under two units, a discrete counter (under
-    four distinct units), below the counter's step. WITHIN_STEP: the sampling part of a reading within the
-    counter's step, whose quantisation the caller bounds by the step itself: ties there are the step's, so
-    neither exclusion applies (its spread stays the units' own, at least the floor)."""
+    has scaled the floor to the units); None where it bounds nothing: under two units, below the counter's step.
+    A discrete counter (under four distinct units: its ties are the step's) is bounded at least one step above its
+    mean, the quantisation; None where its step is unknown. WITHIN_STEP: the sampling part of a reading within the
+    counter's step, whose quantisation the caller bounds by the step itself: neither exclusion applies, but it
+    needs three units (two tied ones with no floor would cover under 95 %)."""
     n = reading.get("units") or 0
-    if n < 2 or reading.get("mean_log") is None or not within_step and (
-            reading.get("distinct_units", n) < 4 or reading.get("below_resolution")):
+    mean = reading.get("mean_log")
+    if n < (3 if within_step else 2) or mean is None or not within_step and reading.get("below_resolution"):
         return None
     sd = max(reading["sample_sd"], reading.get("floor", 0.0))
-    return _ceil_percent(reading["mean_log"] + t_ppf(0.95, n - 1) * sd / math.sqrt(n))
+    bound = mean + t_ppf(0.95, n - 1) * sd / math.sqrt(n)
+    if not within_step and reading.get("distinct_units", n) < 4:
+        if not reading.get("log_step"):
+            return None
+        bound = max(bound, mean + reading["log_step"])
+    return _ceil_percent(bound)
 
 
 def detectable_percent(reading: dict, alpha: float, power: float = 0.90) -> float | None:

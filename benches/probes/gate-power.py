@@ -291,7 +291,8 @@ def aa(rounds: list[list[Path]], splits: int, seed: int) -> dict:
             again, also = round_report(1, i, [h for h in family if h.split("|")[1] in cases])
             reports.append({k: v for k, v in again.items() if k != "family"})
             blocked |= also
-        d = rg.decide([reports])
+        # Each round is its own A/A run (its own passes): fresh by construction, though their reports name no seeds.
+        d = rg.decide([reports], fresh_layouts=False)
         false_loss += bool(d["losses"])
         false_block += bool(d["losses"] or blocked)
         third += len(reports) == 2 and bool(d["pending"])

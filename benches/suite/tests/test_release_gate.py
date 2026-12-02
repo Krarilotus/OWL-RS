@@ -650,6 +650,21 @@ class Rounds(unittest.TestCase):
         self.assertLessEqual(tied["upper"], gatestats.CLEARANCE_PERCENT, tied)
         self.assertIsNone(peak((0.0,) * 6, {})["upper"], "SPEC one layout bounds nothing")
 
+    def test_a_whole_step_gain_on_a_discrete_counter_is_cleared(self):
+        """Spec: the method note, section 5: a row is cleared by its bound from layouts as units, at most 3 %;
+        review r2 of 2 Dec, O1: a peak at 50 MiB that reads 49 MiB in all six layouts (one distinct unit, a gain
+        of one step) had no bound and kept every gate undecided. Its ties are the counter's: bounded one step
+        above its mean, log(49/50) + log(51/50) = -0.04 % (hand-worked), it is cleared; the same peak one step
+        up is a loss shown (p = 2^-6)."""
+        blocks = list(range(1, 7))
+
+        def peak(mib):
+            return gate_module.dimension([[50.0]] * 6, blocks, [[mib]] * 6, blocks, {b: b + 1 for b in blocks}, "MiB")
+        gain = peak(49.0)
+        self.assertEqual(gain["status"], "cleared", gain)
+        self.assertLessEqual(gain["upper"], 0.0, gain)
+        self.assertEqual(peak(51.0)["status"], "loss shown")
+
     def test_a_round_on_an_earlier_round_s_layouts_decides_nothing(self):
         """Spec: the method note, section 2, condition (a): a later round decides alone, on layouts of its own;
         review r1 of 2 Dec, B2: two rounds on seed 1 (tonight's gate, or a report from before seeds per round)
