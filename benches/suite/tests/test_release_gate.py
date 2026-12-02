@@ -227,7 +227,8 @@ def observation(samples, peak=500, cgroup=900, estimator="samples", rows=None, p
 
 
 def record(case="lab-olympics", samples=None, status="ok", expected="ok", **kw):
-    samples = samples if samples is not None else {"q01": [10.0, 10.1, 9.9, 10.0, 10.2], "q06": [4.8, 4.9, 4.8]}
+    # q06 in hundredths (its counter's step, quantum(), 0.2 % of it): a tie in two layouts bounds it within 3 %.
+    samples = samples if samples is not None else {"q01": [10.0, 10.1, 9.9, 10.0, 10.2], "q06": [4.8, 4.85, 4.8]}
     obs = observation(samples, **kw)
     return {"case": case, "rep": 1, "status": status, "expected_outcome": expected, "checks": [], "routes": [],
             "samples": samples, "observations": [obs], "peak_mib": obs["peak_mib"], "notes": [], "counters": {}}
