@@ -53,8 +53,9 @@ from suitekit.checkout import STORED_OBJECTS, checkout_differs  # noqa: E402,F40
 
 CAMPAIGN_BLOCKS = 2  # blocks a round at least (each: every case on every side, twice, as a palindrome)
 LANDING_BLOCKS = 8
-# A complete pair exits zero even when it records a release verdict failure.
-PAIRED_REPORT_VERSION = 1
+# A complete pair exits zero even when it records a release verdict failure (1); the first report says
+# whether its pair is due, `pair_due`, which schedules it (2). Mode C plans only with a harness of this one.
+PAIRED_REPORT_VERSION = 2
 LANDING_CASES = ("load-entities", "load-threads", "q-snowflake", "q-star", "op-group", "commits-plain",
                  "commits-rdfs", "custom-tc", "rl-single-thread", "rl-clique", "ql-lubm10", "dl-pipeline",
                  "shacl-lubm", "deletes-tail", "writes-under-readers")
@@ -617,6 +618,8 @@ def block_contrasts(base: list[list[float]], base_blocks: list, new: list[list[f
 # doesn't reject is `unresolved`, never neutral): times to the reported step (quantum(), batches
 # dividing it), peaks in bytes where reported, else whole MiB.
 COUNTER_STEP = {"ms": 0.001, "MiB": 1.0, "bytes": 1.0, "qps": 0.0}
+# `verdict`'s exit when nothing else blocks and a timed row is neither confirmed nor bounded (verdict()): no pass.
+UNDECIDED_EXIT = 6
 # Verdicts below the counter's resolution, decided by the readings themselves and kept out of the
 # Holm family (an untestable hypothesis there would only lower every other's alpha / m), each
 # reported (the below-resolution design, 14 Nov 2026): every block below one step on both sides,
@@ -670,9 +673,9 @@ def dimension(base: list[list[float]], base_blocks: list, new: list[list[float]]
     elif r["p"] <= gatestats.ALPHA * gatestats.PAIR_WEIGHTS[0]:
         out["status"] = "loss shown"         # this round: a confirmation is due (rounds_needed)
     elif r.get("below_resolution") or below:
-        out["status"] = "unresolved"         # within the counter's step, no loss shown
+        out["status"] = "unresolved"         # within the counter's step: undecided below it
     else:
-        out["status"] = "no loss shown"
+        out["status"] = "undecided"          # not screened, and this gate bounds no loss: never "no loss"
     return out
 
 
@@ -752,8 +755,9 @@ def decide(parts: list[list[dict]]) -> dict:
     (blocks unless an approved trade-off covers it); `pending`: a round that could still reject it
     hasn't run (round 2 for a round-1 p within 0.9 alpha; round 3 for one measured in round 2 that
     round 3 could still get rejected, whether or not round 1 flagged it: a loss first seen while
-    confirming another is confirmed too, not dropped); everything else passes at the end of its
-    budget."""
+    confirming another is confirmed too, not dropped); `undecided`: every other row compared and not
+    rejected. This gate bounds no loss, so none of them is shown to be no loss: a timed part with
+    one is undecided, never passed (the owner's bar: no word says "no loss" without a bound)."""
     family, rounds_p, where, untested, resolution = [], {}, {}, {}, {}
     for rounds in parts:
         declared = rounds[0].get("family") or list(rounds[0].get("pvalues", {}))
@@ -797,8 +801,9 @@ def decide(parts: list[list[dict]]) -> dict:
             pending.append(h)
         elif h in third and h in best:
             pending.append(h)
+    undecided = [h for h in family if h not in rejected and h not in pending and h not in untested]
     return {"family": family, "m": len(family), "combined": combined, "rounds": rounds_p,
-            "losses": sorted(rejected, key=lambda h: combined[h]), "pending": pending,
+            "losses": sorted(rejected, key=lambda h: combined[h]), "pending": pending, "undecided": undecided,
             "not_compared": {h: untested[h] for h in family if h in untested}, "outside": outside}
 
 
@@ -1426,10 +1431,18 @@ def landing_opening(summary: dict, first: dict | None) -> list[str]:
     return [*lines, ""]
 
 
+def round_timing(summary: dict) -> str:
+    """A round's timing word, its Markdown's and its JSON's (`timing`) alike. `passed` says only that nothing
+    blocks the round, so its report stands for the verdict and a confirmation; this gate bounds no loss, so
+    such a round is undecided, never passed (the verdict combines the rounds)."""
+    return "undecided" if summary["passed"] else "diagnostic" if summary["diagnostic"] else "not passed"
+
+
 def render(summary: dict, first: dict | None = None) -> str:
     c = summary["candidate"]
-    verdict_ = "PASSED" if summary["passed"] else ("DIAGNOSTIC ONLY, not a release verdict" if summary["diagnostic"]
-                                                   else "NOT PASSED on its own (verdict combines the rounds)")
+    verdict_ = {"undecided": "UNDECIDED: nothing blocks, and no row is bounded (verdict combines the rounds)",
+                "diagnostic": "DIAGNOSTIC ONLY, not a release verdict",
+                "not passed": "NOT PASSED on its own (verdict combines the rounds)"}[round_timing(summary)]
     blocks = sorted({p["block"] for p in summary["passes"] if p.get("block") is not None}, key=str)
     landing = "word" in summary
     lines = landing_opening(summary, first) if landing else []
@@ -1484,7 +1497,7 @@ def render(summary: dict, first: dict | None = None) -> str:
         unresolved = [f"{case} {d}" for case, row in rows.items() for d, r in row["dimensions"].items()
                       if r["status"] == "unresolved"]
         if unresolved:
-            lines += [f"Unresolved (within the counter's step, no loss shown): {', '.join(unresolved)}", ""]
+            lines += [f"Unresolved (within the counter's step, undecided): {', '.join(unresolved)}", ""]
         for status, what in (("below resolution", f"below the counter's step on both sides; {COVER} covers each, or it blocks"),
                              ("vanished", "below the counter's step on the candidate alone, a gain"),
                              ("emerged", "below the counter's step on the baseline alone: blocks unless the owner "
@@ -3354,7 +3367,10 @@ def landing_round_two(out: Path) -> None:
     attempt, error = newest_attempt(out, "timed")
     if not attempt or first.get("attempt") != attempt["attempt"] or not first.get("landing"):
         raise SystemExit(f"landing round 2 needs the current attempt's landing report: {error or output}")
-    if first["word"] != "needs a second round":
+    # Its field schedules the pair, never its word (a word may change; gatestats.landing_words).
+    if not isinstance(first.get("pair_due"), bool):
+        raise SystemExit(f"landing round 2 needs a report that says whether its pair is due (pair_due): {output}")
+    if not first["pair_due"]:
         return
     cases = landing_screen_cases(first)
     if not cases or not set(cases) <= set(first["planned"]):
@@ -3472,13 +3488,15 @@ def known_faults(text: str | None) -> list[tuple[str, str]] | None:
 
 def verdict(timed: list[dict], w3c: dict, guards: dict, policy: Policy = NO_POLICY,
             evidence: list[str] | None = None, open_faults: list[tuple[str, str]] | None = (),
-            full_correctness: bool = False) -> tuple[bool, str]:
+            full_correctness: bool = False) -> tuple[bool | None, str]:
     """Every part together: the family over every timed part decided (decide()), the other blocks
     of every round, the cases one part left to another, the W3C counts and the guards, under the
     owner's POLICY (none: nothing the bar forbids is accepted). EVIDENCE: what binding the parts to
     the candidate found (release_verdict(), the command's only way here). OPEN_FAULTS: the candidate's
     known open faults (known_faults(); None: it lists none, not even an empty list), named for the cut's
-    notes; a cut that claims FULL_CORRECTNESS needs a list, and an empty one."""
+    notes; a cut that claims FULL_CORRECTNESS needs a list, and an empty one. Its word: True PASSED;
+    None UNDECIDED, nothing else blocks and a timed row is neither confirmed nor bounded (decide()'s
+    `undecided`; this gate bounds none); False NOT PASSED."""
     parts = rounds_of(timed)
     if errors := round_input_errors(parts):
         return False, "# Release verdict\n\n" + "\n".join(f"- {e}" for e in errors) + "\n\n**NOT PASSED**\n"
@@ -3534,6 +3552,9 @@ def verdict(timed: list[dict], w3c: dict, guards: dict, policy: Policy = NO_POLI
             blocking_emerged.append(text)
     lines += [f"- **emerged**: {t}" for t in blocking_emerged]
     lines += [f"- **pending** (a round that could reject it hasn't run): {h}" for h in d["pending"]]
+    if d["undecided"]:
+        lines.append(f"- **undecided**: {len(d['undecided'])} of {d['m']} timed rows neither confirmed nor bounded "
+                     "(this gate bounds no loss: none of them is shown to be no loss)")
     # A baseline absent by product (the harness's catalogue, in each report) declared no hypothesis;
     # one the owner's absence entry names (the candidate's policy) is not compared by his decision;
     # any other hypothesis not compared blocks.
@@ -3592,8 +3613,9 @@ def verdict(timed: list[dict], w3c: dict, guards: dict, policy: Policy = NO_POLI
               and not errors
               and not diagnostic and not missing and not empty and w3c_ok and guards_ok
               and not evidence and not policy.errors and not wrong)
-    lines += ["", f"**{'PASSED' if passed else 'NOT PASSED'}**"]
-    return passed, "\n".join(lines) + "\n"
+    word = (None if passed and d["undecided"] else passed)
+    lines += ["", f"**{ {True: 'PASSED', None: 'UNDECIDED', False: 'NOT PASSED'}[word] }**"]
+    return word, "\n".join(lines) + "\n"
 
 
 class Candidate(NamedTuple):
@@ -3756,7 +3778,7 @@ def release_verdict(timed: list[dict], w3c: dict | None, guards: dict | None, ca
                     attempts: dict[str, tuple[dict | None, str | None]],
                     timed_attempts: list[tuple[dict | None, str | None]],
                     open_faults: list[tuple[str, str]] | None = (),
-                    full_correctness: bool = False) -> tuple[bool, str]:
+                    full_correctness: bool = False) -> tuple[bool | None, str]:
     """`verdict`: the parts bound to the candidate, each check to its step's latest attempt (ATTEMPTS)
     and each timed part's report to its part's (TIMED_ATTEMPTS)
     and to its tree's contract (evidence_errors()), under its tree's policy. A check without a result
@@ -4004,6 +4026,7 @@ def main() -> int:
             results = args.passes.parent if first is not None else args.json.parent
             record, _ = newest_attempt(results, "timed")
         summary["attempt"] = record["attempt"] if record else None
+        summary["timing"] = round_timing(summary)
         text = render(summary, first)
         print(text)
         if output:
@@ -4278,7 +4301,8 @@ def main() -> int:
     if args.out:
         hosts_registry.evidence_path(args.out, any(private_report(report) for report in timed),
                                      args.checkout).write_text(text, encoding="utf-8")
-    return 0 if passed else 1
+    # Undecided is its own exit, never a pass's: nothing else blocks, a timed row is neither confirmed nor bounded.
+    return 0 if passed else UNDECIDED_EXIT if passed is None else 1
 
 
 if __name__ == "__main__":

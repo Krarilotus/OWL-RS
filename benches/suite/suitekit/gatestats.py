@@ -207,14 +207,15 @@ GAUSS_LEGENDRE_8 = ((0.1834346424956498, 0.3626837833783620), (0.525532409916329
 
 
 def landing_words(family: list[str], first: dict[str, float], second: dict[str, float] | None = None) -> dict:
-    """Screen the frozen family, then apply Holm to the first two rounds only."""
+    """Screen the frozen family, then apply Holm to the first two rounds only. `pair_due`: a first round
+    that screened a row, whose pair (the second round) is due; what schedules it, never the word."""
     cutoff = LANDING_SCREEN / len(family) if family else 0
     screened = [h for h in family if first.get(h, 1.0) <= cutoff]
-    result = {"word": "cleared", "screened": screened, "confirmed": []}
+    result = {"word": "cleared", "screened": screened, "confirmed": [], "pair_due": False}
     if not screened:
         return result
     if second is None:
-        return {**result, "word": "needs a second round"}
+        return {**result, "word": "needs a second round", "pair_due": True}
     eligible = set(screened)
     adjusted = {h: combine_rounds([first.get(h, 1.0), second.get(h, 1.0) if h in eligible else 1.0])
                 for h in family}
