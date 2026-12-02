@@ -554,6 +554,46 @@ class Layouts(unittest.TestCase):
                 self.assertLessEqual(share, high, out)
 
 
+class PlainBuild(unittest.TestCase):
+    """Spec: notes/2026-12-02-gate-method/confirmation.md, section 2 point 1 (accepted 2 Dec): the plain build, the
+    artifact shipped, is never a unit of a verdict; round 1 times it in a few blocks of its own, and each row gives
+    the shipped build against the last shipped as a line of information beside the verdict."""
+
+    def test_the_plain_build_is_a_line_of_information_never_a_unit(self):
+        """The candidate's plain build is 20 % slower, its four shuffled layouts are not: the verdict counts the
+        four layouts and no loss; the plain build's line shows x1.2."""
+        def records_of(side, n):  # n: six passes a block (three sides, two runs)
+            factor = (1 + 0.002 * ((n * 7) % 5 - 2)) * (1.2 if (n - 1) // 6 < 2 else 1) if side == "cand" else 1
+            return [record(samples={"q01": [10.0, 10.1, 9.9], "q06": [v * factor for v in (4.8, 4.85, 4.8)]})]
+        summary = run_gate(passes(records_of, blocks=6, layouts=[1, 1, 2, 3, 4, 5]),
+                           context={**CONTEXT, "layout_seeds": "2-5", "plain_blocks": 2})
+        row = summary["comparisons"]["base"]["lab-olympics"]
+        self.assertEqual((row["dimensions"]["time/q06"]["layouts"], row["dimensions"]["time/q06"]["status"] == "loss shown"),
+                         (4, False), "SPEC the plain build is no unit of the verdict")
+        self.assertAlmostEqual(row["shipped"]["time/q06"]["ratio"], 1.2, delta=0.01)
+        self.assertEqual([e for e in summary["errors"] if "layout" in e], [])
+        self.assertIn("The plain build, as shipped, against base's", gate_module.render(summary))
+
+    def test_round_one_times_the_plain_build_first_and_never_as_a_seed(self):
+        """Review r1 of 2 Dec, N5: seed 1 among a round's seeds made the plain build a unit; `jobs` refuses it and
+        puts its plain blocks first (whole squares of the timed sides), then rotates the seeds."""
+        for owner, member, value in [(gate_module, "data_job", ({"roles": ["measure"], "cores": 16, "ram_gb": 24}, {}, {})),
+                                     (gate_module, "side_inputs", []), (gate_module, "bench_inputs", []),
+                                     (gate_module, "checkout_rev", HARNESS),
+                                     (gate_module.hosts_registry, "overlay_env", {})]:
+            self.enterContext(patch.object(owner, member, return_value=value))
+
+        def plan(layouts, **kw):
+            return gate_module.jobs(REVS["cand"], HARNESS, "repo", "test", 4, "a", REVS["base"], REVS["base"],
+                                    checks=False, big_gb=None, layouts=layouts, catalog=[{"name": "a", "cap_gb": 4}],
+                                    **kw)["test-timed"]
+        with self.assertRaises(SystemExit, msg="SPEC seed 1 is never among several seeds"):
+            plan([1, 2, 3, 4])
+        timed = plan([2, 3, 4, 5], plain=2)
+        self.assertEqual([int(s[5]) for s in timed["steps"] if s[2] == "block"], [1, 1, 2, 3, 4, 5])
+        self.assertEqual(timed["env"]["GATE_PLAIN_BLOCKS"], "2")
+
+
 class Rounds(unittest.TestCase):
     W3C = {"passed": True, "errors": []}
     GUARDS = {"passed": True, "errors": [], "guards": 81}

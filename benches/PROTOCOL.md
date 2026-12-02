@@ -376,6 +376,10 @@ arises, the same for every side:
   in a row run all K; the layout is the test's unit (above). A confirmation round times the next
   seeds after every earlier round's, one block a layout, so no round shares a layout draw with
   another. Built once per revision and layout, reused by every case and gate.
+  The plain build, the artifact shipped, is never a unit of a verdict, and seed 1 is never among
+  several seeds: round 1 times it first in a few blocks of its own (`GATE_PLAIN_BLOCKS`,
+  `jobs --plain-blocks 3`, required with several seeds), and each row's report gives the plain
+  build against each baseline's as a line of information beside the verdict.
   Each process also gets an environment pad of random size (its initial stack moves,
   on top of address randomisation). `probes/gate-power.py layout` splits each series' variance,
   per revision, into the layouts' and the rest's.
