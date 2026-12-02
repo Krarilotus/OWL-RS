@@ -16,8 +16,6 @@
 # not run: nrese-store:it:ql_rewriting_tests::rewritten_answers_are_the_certain_answers_of_random_ql_cases - its stream is NRESE_QL_SEED's: the variable only widens it, as the nightly tier does
 # not run: nrese-store:it:ql_rewriting_tests::negation_and_exists_answer_as_the_chase - its stream is NRESE_QL_SEED's: the variable only widens it, as the nightly tier does
 # not run: nrese-shacl:it:change_differential::matrix - its rows are fixed: the variable only goes into the replay command it prints
-# not run: nrese-store:lib:mutation::pipeline::prepare_tests::equivalence::prepared_writes_replay_seeded_histories_against_rematerialisation - an open fault: it fails on 26 of 200 fresh seeds (700001-700200); four of those histories run nightly as a known open fault (scripts/lib/known-faults.tsv) until the cause is fixed, and this becomes a run line in that fix, swept over those seeds
-# not run: nrese-store:lib:mutation::pipeline::prepare_tests::equivalence::prepared_writes_replay_the_histories_of_the_known_failing_seeds - that known open fault: ignored, the nightly tier runs it alone
 nrese-dl:bounds:fuzz::u1_is_a_model_when_clash_free_and_contains_l
 nrese-dl:classify:taxonomies_equal_brute_force
 nrese-dl:classify:types_equal_brute_force
@@ -98,3 +96,7 @@ nrese-store:it:mutation_pipeline_tests::owl2_rl_commits_keep_the_inferred_stack_
 nrese-store:it:session_schedule_tests::replayed_schedules_match_atomic_commits_and_private_pending_writes
 nrese-store:lib:dl::query::cancellation_tests::a_kept_record_marks_a_pending_read_as_its_own_ontology_does
 nrese-store:lib:dl::query::cancellation_tests::the_mark_by_the_indexes_is_the_mark_of_the_whole_ontology_on_random_stores
+# The prepared-writes replay: 200 of 200 fresh seeds (700001-700200) pass; of their 2,400 steps 2,380
+# are compared and 20 unresolved (an existing clash given a new member, on which the semantics page is
+# silent: not compared; the writers refuse all 20).
+nrese-store:lib:mutation::pipeline::prepare_tests::equivalence::prepared_writes_replay_seeded_histories_against_rematerialisation
