@@ -592,7 +592,7 @@ fn terms_where(
 /// axiom other than an assertion; an assertion's property; every term a diagnostic's text
 /// writes; and the terms the reader kept for the hazards ([`Ontology::empty_list`] and the
 /// others). Never an assertion's individuals, a list's cells or the vocabulary of the
-/// statements: no reason names those, so the read takes the IRIs of these terms only
+/// statements: no reason names those, so the read takes the values of these terms only
 /// ([`crate::read_with_disjoint_reading`]).
 pub(crate) fn nameable(o: &Ontology) -> Vec<Term> {
     let mut out: Vec<Term> = Vec::new();

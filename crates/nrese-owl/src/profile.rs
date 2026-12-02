@@ -1317,7 +1317,7 @@ pub fn premise_within(o: &ReadView, poll: &mut Poll<'_>) -> Result<Premise, Stop
         rules_unread: _,
         list_cell_outside: _,
         // Values that name a hazard's term, not axioms.
-        iris: _,
+        values: _,
     } = o;
     Ok(Premise {
         fatal: diagnostics.iter().any(crate::Diagnostic::is_fatal),

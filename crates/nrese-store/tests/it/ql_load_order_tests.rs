@@ -105,6 +105,42 @@ fn a_term_free_expression_names_none_of_its_members() {
     }
 }
 
+/// Spec (the blank rule and the value order, S2 and S3): where the reader leaves out or alters
+/// an axiom, the reason writes its diagnostic's terms by value, a blank node as every blank
+/// node is and a literal by its value. Two broken lists with blank heads, or two literals where
+/// OWL's vocabulary takes none, loaded in either order, tell the reader the same, compared
+/// raw, and name no blank node.
+#[test]
+fn a_left_out_axiom_is_told_by_value() {
+    let cases = [
+        (":A owl:unionOf _:bad1 .", ":B owl:unionOf _:bad2 ."),
+        (
+            ":a owl:onProperty \"left\" .",
+            ":a owl:onProperty \"right\" .",
+        ),
+    ];
+    for (one, two) in cases {
+        let orders = [
+            format!("{one}\n{two}\n:x a :C ."),
+            format!("{two}\n{one}\n:x a :C ."),
+        ];
+        let seen = orders.map(|data| {
+            let text = told(&store(&data), "SELECT ?x WHERE { ?x a :C }", ReadScope::All);
+            eprintln!("=== {data}\n{text}");
+            reasons(&text)
+        });
+        assert!(
+            seen[0].contains("leaves out or alters"),
+            "setup: {one} {two} must leave an axiom out: {seen:?}"
+        );
+        assert_eq!(seen[0], seen[1], "the two load orders tell differently");
+        assert!(
+            !seen[0].contains("_:"),
+            "a reason names a blank node: {seen:?}"
+        );
+    }
+}
+
 const DATA_PREFIXES: &str = "@prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .\n\
                              @prefix xsd: <http://www.w3.org/2001/XMLSchema#> .\n";
 

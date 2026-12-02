@@ -247,12 +247,13 @@ pub struct OntologyData<A: ?Sized> {
     /// The first list cell a statement outside its list names; the OWL 2 RL rules may equate
     /// it and read sequences the graph doesn't write.
     pub list_cell_outside: Option<Term>,
-    /// The IRI of each term a QL hazard may name that is one, by id: the value by which the
-    /// QL hazards choose which term a reason names, the same in every load order. Read only
-    /// for the QL TBox ([`read_with_disjoint_reading`]), and only for the terms a reason may
-    /// name (`crate::ql::nameable`; a member's individual is none); `None` where it
-    /// wasn't, and the hazards then follow the id order.
-    pub iris: Option<BTreeMap<Term, String>>,
+    /// The value of each term a QL hazard may name, by id: an IRI's text, a literal's lexical
+    /// form with its language or datatype ([`value_text`]); none for a blank node. By it the
+    /// QL hazards choose which term a reason names, and order a diagnostic's text, the same in
+    /// every load order. Read only for the QL TBox ([`read_with_disjoint_reading`]), and only
+    /// for the terms a reason may name (`crate::ql::nameable`; a member's individual is none);
+    /// `None` where it wasn't, and the hazards then follow the id order.
+    pub values: Option<BTreeMap<Term, String>>,
     /// The assertion representation, stored in the axiom list when this is `()`.
     pub assertions: A,
 }
@@ -298,12 +299,12 @@ impl BuiltinProperties {
 /// The order in which a choice among terms is made ([`OntologyData::term_key`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum TermKey<'a> {
-    /// By IRI ([`OntologyData::iris`] read).
-    Iri(&'a str),
-    /// By id ([`OntologyData::iris`] not read).
+    /// By value ([`OntologyData::values`] read).
+    Value(&'a str),
+    /// By id ([`OntologyData::values`] not read).
     Id(Term),
-    /// A term without an IRI where they were read (a blank node): after every IRI, and never
-    /// named. Only a term a reason may name is ever keyed (`crate::ql::nameable`).
+    /// A term without a value where they were read (a blank node): after every value, and
+    /// never named. Only a term a reason may name is ever keyed (`crate::ql::nameable`).
     Anonymous(Term),
 }
 
@@ -312,24 +313,25 @@ impl<A: AssertionEvidence + ?Sized> OntologyData<A> {
         self.assertions.folded()
     }
 
-    /// Where a term stands in a choice among terms: by its IRI where [`Self::iris`] was read,
-    /// the same in every load order; by id where it wasn't.
+    /// Where a term stands in a choice among terms: by its value where [`Self::values`] was
+    /// read, the same in every load order; by id where it wasn't.
     pub(crate) fn term_key(&self, t: Term) -> TermKey<'_> {
-        match &self.iris {
+        match &self.values {
             None => TermKey::Id(t),
-            Some(iris) => iris
+            Some(values) => values
                 .get(&t)
-                .map_or(TermKey::Anonymous(t), |iri| TermKey::Iri(iri)),
+                .map_or(TermKey::Anonymous(t), |value| TermKey::Value(value)),
         }
     }
 
-    /// `t` written by its [`Self::term_key`], for ordering texts that hold terms: its IRI, its
-    /// id zero-padded, or `_:` for a blank node.
+    /// `t` written by its [`Self::term_key`], for ordering texts that hold terms: its value,
+    /// its id zero-padded, or every blank node alike, as a reader is told it (a blank node's
+    /// label is the store's).
     pub(crate) fn term_text(&self, t: Term) -> String {
         match self.term_key(t) {
-            TermKey::Iri(iri) => iri.to_owned(),
+            TermKey::Value(value) => value.to_owned(),
             TermKey::Id(t) => format!("{t:020}"),
-            TermKey::Anonymous(_) => "_:".to_owned(),
+            TermKey::Anonymous(_) => BLANK_NODE.to_owned(),
         }
     }
 
@@ -383,7 +385,7 @@ impl<A: AssertionEvidence + ?Sized> OntologyData<A> {
             qualified_data_max,
             rules_unread,
             list_cell_outside,
-            iris,
+            values,
         } = self;
         Ok(Self {
             classes: classes.cloned_within(poll)?,
@@ -406,9 +408,9 @@ impl<A: AssertionEvidence + ?Sized> OntologyData<A> {
             qualified_data_max: *qualified_data_max,
             rules_unread: *rules_unread,
             list_cell_outside: *list_cell_outside,
-            iris: iris
+            values: values
                 .as_ref()
-                .map(|iris| poll.collect(iris.iter().map(|(&t, iri)| (t, iri.clone()))))
+                .map(|values| poll.collect(values.iter().map(|(&t, v)| (t, v.clone()))))
                 .transpose()?,
         })
     }
@@ -488,8 +490,8 @@ pub fn read_beside(statements: &[Statement], beside: &[Statement], terms: &dyn T
 }
 
 /// Reads as in [`read`] (a stored ontology, membership checked), with the given reading of
-/// repeated disjoint operands, for the QL TBox: with the IRI of each term its hazards may
-/// name ([`Ontology::iris`], `crate::ql::nameable`), by which they choose one.
+/// repeated disjoint operands, for the QL TBox: with the value of each term its hazards may
+/// name ([`Ontology::values`], `crate::ql::nameable`), by which they choose one.
 pub fn read_with_disjoint_reading(
     statements: &[Statement],
     beside: &[Statement],
@@ -497,12 +499,33 @@ pub fn read_with_disjoint_reading(
     disjoint_reading: DisjointReading,
 ) -> Ontology {
     let mut ontology = read_rdf(statements, beside, terms, true, disjoint_reading);
-    let iris = crate::ql::nameable(&ontology)
+    let values = crate::ql::nameable(&ontology)
         .into_iter()
-        .filter_map(|t| Some((t, terms.iri_text(t)?)))
+        .filter_map(|t| Some((t, value_text(terms, t)?)))
         .collect();
-    ontology.iris = Some(iris);
+    ontology.values = Some(values);
     ontology
+}
+
+/// How a reader is told every blank node, whichever it is: its label is the store's.
+pub const BLANK_NODE: &str = "a blank node";
+
+/// `t`'s value, one text per value: an IRI's text; a literal's lexical form, quoted (`"` and
+/// `\` escaped), with `@` and its language or `^^` and its datatype; `None` for a blank node.
+/// An IRI never starts with `"`, so no IRI's text is a literal's.
+fn value_text(terms: &dyn Terms, t: Term) -> Option<String> {
+    if let Some(iri) = terms.iri_text(t) {
+        return Some(iri);
+    }
+    if !terms.is_literal(t) {
+        return None;
+    }
+    let lexical = terms.lexical(t).unwrap_or_default();
+    let quoted = lexical.replace('\\', "\\\\").replace('"', "\\\"");
+    Some(match terms.language(t) {
+        Some(language) => format!("\"{quoted}\"@{language}"),
+        None => format!("\"{quoted}\"^^{}", terms.datatype(t).unwrap_or_default()),
+    })
 }
 
 /// `t` kept in `slot` where its IRI is less than that of the term there, a term without one
@@ -3339,7 +3362,7 @@ impl<'a> Reader<'a> {
             qualified_data_max: self.qualified_data_max,
             rules_unread: self.rules_unread,
             list_cell_outside: self.list_cell_outside,
-            iris: None,
+            values: None,
         };
         complete(&mut ontology, self.terms, membership, poll)?;
         Ok((ontology, self.context))

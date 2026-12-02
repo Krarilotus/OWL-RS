@@ -846,9 +846,11 @@ impl Rewriter<'_> {
         decode(&self.unseen, self.snapshot, id)
     }
 
-    /// A term as a reason names it.
+    /// A term as a reason names it: a blank node as every blank node is (its label is the
+    /// store's), as the hazards order it.
     fn name(&self, t: u64) -> String {
         match self.decode(t) {
+            Some(Term::BlankNode(_)) => nrese_owl::BLANK_NODE.to_owned(),
             Some(term) => term.to_string(),
             None => format!("term {t}"),
         }
