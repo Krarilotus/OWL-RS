@@ -7,13 +7,13 @@ use nrese_sparql::{QueryOptions, QueryResults, evaluate_query, ql_report};
 use nrese_sparql_syntax::SparqlParser;
 
 use super::{Certificate, StoreService};
-use crate::{QlRewritingMode, StoreConfig};
+use crate::{BulkLoadRequest, GraphTarget, InvalidStatements, QlRewritingMode, StoreConfig};
 
 /// Nine generating classes `:Gi ⊑ ∃:Pi.:Ai`, `:a` in each, the trees of the first eight
 /// stated; sixteen more `:Hj ⊑ ∃:Qj.:Cj` with no individual.
 fn data() -> String {
-    let mut text = "PREFIX : <http://e/> PREFIX owl: <http://www.w3.org/2002/07/owl#>
-        PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#> INSERT DATA {\n"
+    let mut text = "@prefix : <http://e/> . @prefix owl: <http://www.w3.org/2002/07/owl#> .
+        @prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .\n"
         .to_owned();
     for i in 0..9 {
         text.push_str(&format!(
@@ -30,7 +30,6 @@ fn data() -> String {
                  owl:someValuesFrom :C{j} ] .\n"
         ));
     }
-    text.push('}');
     text
 }
 
@@ -63,7 +62,17 @@ fn a_reader_holding_a_publication_keeps_its_answers_across_the_rewriting_started
         ..StoreConfig::in_memory()
     })
     .unwrap();
-    store.update_str_ungated(&data()).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("case.ttl");
+    std::fs::write(&file, data()).unwrap();
+    store
+        .bulk_load(&BulkLoadRequest {
+            files: vec![file],
+            replace: false,
+            graph: GraphTarget::DefaultGraph,
+            invalid: Some(InvalidStatements::Strict),
+        })
+        .unwrap();
     store.rematerialise(Ruleset::Owl2Ql).unwrap();
     let held = store.engine.snapshot();
     let ql = held
