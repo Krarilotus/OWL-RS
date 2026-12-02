@@ -776,7 +776,8 @@ fn more_members_of_a_class_expression_keep_the_compiled_tbox() {
 /// A commit's note keeps the other expressions' memberships for the next schema read
 /// (P2-C1, the read loss of 8 Nov: each new snapshot scanned every expression's members).
 /// With 20 restrictions, 3 members each:
-/// - a noted commit adding a member to one rescans that one; an ordinary edge, none;
+/// - a noted commit adding a member to one walks that change and scans nothing, the member
+///   coming after the held one in a fresh read's order; an ordinary edge, nothing;
 /// - deleting the member the schema holds while others remain rescans it and compiles
 ///   again, holding the next member's statement, as a fresh read does; deleting the last
 ///   ones too: none left;
@@ -784,7 +785,8 @@ fn more_members_of_a_class_expression_keep_the_compiled_tbox() {
 ///
 /// Each read counts three things: memberships scanned, membership changes walked,
 /// membership statements written into a schema. A noted commit walks only its changes,
-/// scans each expression they touch once, and writes a schema, every expression's
+/// scans an expression they touch only where its held member is removed, and writes a
+/// schema, every expression's
 /// statement, only where the membership statement it holds changes (P2-C1 probes, 8 Nov:
 /// 188 us a snapshot for the rebuild, 1 us for each touched rescan). Each read's kept
 /// schema is compared with a fresh one, statement by statement: the TBox reads the
@@ -896,7 +898,7 @@ fn a_noted_commit_rescans_only_the_memberships_it_touched() {
         },
         true,
     );
-    check("a member added", [1, 1, 0]);
+    check("a member added", [0, 1, 0]);
     commit(
         &|tx| {
             tx.insert(quad("ann", &format!("{EX}knows"), "bob").as_ref());
@@ -991,8 +993,9 @@ fn member_of_e0(engine: &Engine, name: &str) -> EncodedQuad {
 /// A commit that never published leaves the next commit from the same state noted (DUR's
 /// condition 5 for `asserted_identity_after`, 8 Nov): a note to a state no snapshot has
 /// (a transaction's pending one), then a commit through [`QlRewriting::commit`] adding a
-/// member to `_:e0`. Expected: the read after it walks that change and scans that one
-/// expression, `[1, 1, 0]` (scanned, walked, written), as after any noted commit.
+/// member to `_:e0`, after the one the schema holds. Expected: the read after it walks that
+/// change and scans nothing, `[0, 1, 0]` (scanned, walked, written), as after any noted
+/// commit; without the note it would scan every expression.
 #[test]
 fn a_note_of_a_commit_that_never_published_leaves_the_next_noted() {
     let engine = restrictions(20);
@@ -1018,7 +1021,7 @@ fn a_note_of_a_commit_that_never_published_leaves_the_next_noted() {
         EXPRESSIONS_WALKED.get(),
         MEMBERS_WRITTEN.get(),
     ];
-    assert_eq!(counted, [1, 1, 0], "(scanned, walked, written)");
+    assert_eq!(counted, [0, 1, 0], "(scanned, walked, written)");
 }
 
 /// A reserved name's membership the reader leaves out reaches it where it is the
@@ -1243,6 +1246,254 @@ fn a_read_failing_in_its_compile_leaves_the_next_read_of_its_snapshot_fresh() {
         global(&ql),
         fresh,
         "the next read of the snapshot, kept against fresh"
+    );
+}
+
+/// A store with the intersection `_:e` of `:C` and `:D` and no member, and the IRIs `names`
+/// interned: the store, `_:e`'s id, `rdf:type`'s and the names'.
+fn intersection(names: &[String]) -> (Engine, TermId, TermId, Vec<TermId>) {
+    let engine = Engine::new(EngineConfig::default()).unwrap();
+    let text = "@prefix : <http://example.org/> . @prefix owl: <http://www.w3.org/2002/07/owl#> .
+        :c a :C . [ owl:intersectionOf ( :C :D ) ] .";
+    let mut tx = engine.transaction();
+    for q in RdfParser::from_format(RdfFormat::Turtle).for_reader(text.as_bytes()) {
+        tx.insert(q.unwrap().as_ref());
+    }
+    let ids = names
+        .iter()
+        .map(|name| tx.intern(NamedNodeRef::new_unchecked(name).into()))
+        .collect();
+    tx.commit().unwrap();
+    let snapshot = engine.snapshot();
+    let operator = iri(&snapshot, OWL, "intersectionOf").unwrap();
+    let e = snapshot
+        .quads_for_pattern_in(
+            ReadModel::Asserted,
+            &QuadPattern {
+                predicate: Some(operator),
+                ..QuadPattern::all()
+            },
+        )
+        .next()
+        .unwrap()
+        .subject;
+    let rdf_type = iri(&snapshot, RDF, "type").unwrap();
+    drop(snapshot);
+    (engine, e, rdf_type, ids)
+}
+
+/// A reader of `graph` and the default graph who sees the inferences its graphs support.
+fn reader_of(graph: &str) -> GraphAccess {
+    GraphAccess {
+        default_graph: true,
+        inferred: true,
+        inferred_by_support: true,
+        graphs: vec![format!("{EX}{graph}")],
+        ..GraphAccess::default()
+    }
+}
+
+/// The membership of `e` that `ql`'s kept schema for `access` holds, and the one a fresh
+/// read of `snapshot` takes.
+fn kept_and_fresh(
+    ql: &QlRewriting,
+    snapshot: &Snapshot,
+    access: Option<&GraphAccess>,
+    e: TermId,
+) -> (Member, Member) {
+    let cached = ql.cached.lock().unwrap();
+    let kept = cached
+        .iter()
+        .find(|c| c.access.as_ref() == access)
+        .unwrap()
+        .members
+        .of[&e.raw()];
+    drop(cached);
+    let keep = |graph: u64| access.is_none_or(|a| a.allows_id(snapshot, TermId::from_raw(graph)));
+    (kept, member_of(snapshot, e.raw(), &keep))
+}
+
+/// A noted commit adding a member costs the next read no membership row, however many
+/// members the expression has: one the reader's graphs leave out, or one after the held
+/// member in a fresh read's order, can't change the statement the schema holds, and one
+/// that comes first is taken without a scan. The intersection `_:e` of `:C` and `:D`, with
+/// N = 1, 16 and 64:
+/// - members `:m0` to `:m{N-1}` in `:secret`, read by a reader of `:open` and the default
+///   graph, who sees none of them; then `:hidden a _:e` in `:secret`, then `:seen a _:e` in
+///   `:open`, the first member it sees;
+/// - `rdf:List a _:e` in N graphs, a reserved name the OWL reader leaves out, read by a
+///   reader of every graph; then `rdf:Property a _:e`, reserved too, then `:seen a _:e`,
+///   the first member it reads; both in the default graph.
+///
+/// Each step is one commit through [`QlRewriting::commit`]. Expected after each: the read
+/// visits no membership row and opens no scan, and the membership its kept schema holds is
+/// a fresh read's.
+#[test]
+fn an_added_member_costs_the_next_read_no_rows_however_many_the_expression_has() {
+    let mut wrong = Vec::new();
+    let mut run = |case: String,
+                   engine: &Engine,
+                   e: TermId,
+                   access: Option<&GraphAccess>,
+                   steps: &[(&str, EncodedQuad)]| {
+        let ql = QlRewriting::new(Closure { lists: false });
+        ql.tbox(&engine.snapshot(), access);
+        for (step, quad) in steps {
+            let mut tx = engine.transaction();
+            assert!(tx.insert_encoded(*quad), "{case}, {step}");
+            ql.commit(tx).unwrap();
+            let snapshot = engine.snapshot();
+            MEMBER_ROWS.set(0);
+            MEMBER_SCANS.set(0);
+            ql.tbox(&snapshot, access);
+            let work = [MEMBER_ROWS.get(), MEMBER_SCANS.get()];
+            let (kept, fresh) = kept_and_fresh(&ql, &snapshot, access, e);
+            if work != [0, 0] || kept != fresh {
+                wrong.push(format!(
+                    "{case}, {step}: {work:?} (rows, scans), kept {kept:?}, fresh {fresh:?}"
+                ));
+            }
+        }
+    };
+    for n in [1, 16, 64] {
+        let mut names: Vec<String> = (0..n).map(|i| format!("{EX}m{i}")).collect();
+        names.extend(["hidden", "seen", "secret", "open"].map(|s| format!("{EX}{s}")));
+        let (engine, e, rdf_type, ids) = intersection(&names);
+        let [hidden, seen, secret, open] = ids[n..] else {
+            panic!("four names");
+        };
+        let mut tx = engine.transaction();
+        for &m in &ids[..n] {
+            assert!(tx.insert_encoded(EncodedQuad::new(m, rdf_type, e, secret)));
+        }
+        tx.commit().unwrap();
+        let reader = reader_of("open");
+        let steps = [
+            (
+                "a hidden member added",
+                EncodedQuad::new(hidden, rdf_type, e, secret),
+            ),
+            (
+                "a member in :open added",
+                EncodedQuad::new(seen, rdf_type, e, open),
+            ),
+        ];
+        run(
+            format!("{n} hidden members"),
+            &engine,
+            e,
+            Some(&reader),
+            &steps,
+        );
+
+        let mut names = vec![
+            format!("{RDF}List"),
+            format!("{RDF}Property"),
+            format!("{EX}seen"),
+        ];
+        names.extend((0..n).map(|i| format!("{EX}g{i}")));
+        let (engine, e, rdf_type, ids) = intersection(&names);
+        let [list, property, seen] = ids[..3] else {
+            panic!("three names");
+        };
+        let mut tx = engine.transaction();
+        for &g in &ids[3..] {
+            assert!(tx.insert_encoded(EncodedQuad::new(list, rdf_type, e, g)));
+        }
+        tx.commit().unwrap();
+        let default = TermId::DEFAULT_GRAPH;
+        let steps = [
+            (
+                "rdf:Property added",
+                EncodedQuad::new(property, rdf_type, e, default),
+            ),
+            (":seen added", EncodedQuad::new(seen, rdf_type, e, default)),
+        ];
+        run(format!("rdf:List in {n} graphs"), &engine, e, None, &steps);
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// Every order of `0..n`.
+fn orders(n: usize) -> Vec<Vec<usize>> {
+    match n {
+        0 => vec![Vec::new()],
+        _ => orders(n - 1)
+            .into_iter()
+            .flat_map(|order| {
+                (0..n).map(move |at| {
+                    let mut order = order.clone();
+                    order.insert(at, n - 1);
+                    order
+                })
+            })
+            .collect(),
+    }
+}
+
+/// The membership a kept schema holds is the one a fresh read takes, in every order its
+/// members come and go: the order a fresh read meets them in decides, an individual's
+/// statements in two graphs (a tie broken by the graph) and the reserved names' fallback
+/// included. The intersection `_:e` of `:C` and `:D`, with six memberships: `:m` in `:g0`
+/// and in `:g1`, `:n` in the default graph, `rdf:List` in `:g0` and in `:g1`, and
+/// `rdf:Property` in the default graph (reserved names, which a fresh read takes only
+/// where it reads no other member). In each of the 720 orders: each added, then each
+/// removed in the same order, one commit each through [`QlRewriting::commit`]. After each
+/// commit a reader of every graph and a reader of `:g0` and the default graph read the
+/// schema. Expected: the membership each one's kept schema holds is a fresh read's.
+#[test]
+fn a_kept_membership_is_a_fresh_reads_in_every_order_of_its_members() {
+    let names = ["m", "n", "g0", "g1"]
+        .map(|s| format!("{EX}{s}"))
+        .into_iter()
+        .chain([format!("{RDF}List"), format!("{RDF}Property")])
+        .collect::<Vec<_>>();
+    let (engine, e, rdf_type, ids) = intersection(&names);
+    let [m, n, g0, g1, list, property] = ids[..] else {
+        panic!("six names");
+    };
+    let default = TermId::DEFAULT_GRAPH;
+    let members = [
+        (m, g0),
+        (m, g1),
+        (n, default),
+        (list, g0),
+        (list, g1),
+        (property, default),
+    ]
+    .map(|(s, g)| EncodedQuad::new(s, rdf_type, e, g));
+    let reader = reader_of("g0");
+    let readers = [None, Some(&reader)];
+    let ql = QlRewriting::new(Closure { lists: false });
+    let mut wrong = Vec::new();
+    for order in orders(members.len()) {
+        for added in [true, false] {
+            for (step, &i) in order.iter().enumerate() {
+                let mut tx = engine.transaction();
+                match added {
+                    true => assert!(tx.insert_encoded(members[i])),
+                    false => assert!(tx.remove_encoded(members[i])),
+                }
+                ql.commit(tx).unwrap();
+                let snapshot = engine.snapshot();
+                for access in readers {
+                    ql.tbox(&snapshot, access);
+                    let (kept, fresh) = kept_and_fresh(&ql, &snapshot, access, e);
+                    if kept != fresh {
+                        wrong.push(format!(
+                            "order {order:?}, {} step {step}, reader {access:?}: kept {kept:?}, fresh {fresh:?}",
+                            if added { "adding" } else { "removing" }
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    assert!(
+        wrong.is_empty(),
+        "{} reads differ:\n{}",
+        wrong.len(),
+        wrong[..wrong.len().min(8)].join("\n")
     );
 }
 

@@ -1080,9 +1080,10 @@ fn schema_statements(snapshot: &Snapshot, keep: &dyn Fn(u64) -> bool) -> Vec<nre
 #[cfg(any(test, all(feature = "witness", debug_assertions)))]
 thread_local! {
     /// What schema reads did on this thread (the reuse tests count it): memberships
-    /// scanned, expressions walked, membership statements written into a schema, TBoxes
-    /// compiled.
+    /// scanned and the rows those scans visited, expressions walked, membership statements
+    /// written into a schema, TBoxes compiled.
     static MEMBER_SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static MEMBER_ROWS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static EXPRESSIONS_WALKED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static MEMBERS_WRITTEN: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static COMPILES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
@@ -1265,6 +1266,10 @@ fn member_of(snapshot: &Snapshot, node: u64, keep: &dyn Fn(u64) -> bool) -> Memb
                 graph: GraphSelector::Any,
             },
         )
+        .inspect(|_| {
+            #[cfg(any(test, all(feature = "witness", debug_assertions)))]
+            count(&MEMBER_ROWS, 1);
+        })
         .map(|q| nrese_owl::Statement {
             triple: [q.subject.raw(), q.predicate.raw(), q.object.raw()],
             graph: q.graph.raw(),
