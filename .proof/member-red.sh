@@ -15,7 +15,8 @@ status=0
 for name in \
   the_load_order_of_a_hidden_graph_changes_no_member_the_reader_is_told \
   a_hidden_earlier_member_changes_nothing_the_reader_is_told \
-  a_deleted_hidden_earlier_member_changes_nothing_the_reader_is_told; do
+  a_deleted_hidden_earlier_member_changes_nothing_the_reader_is_told \
+  a_hidden_mention_of_a_member_changes_no_axiom_the_reader_is_told; do
   log="$out/$name.log"
   timeout 1800 cargo test --locked -p nrese-store --test it -- --exact \
     "ql_scope_member_tests::$name" --nocapture > "$log" 2>&1

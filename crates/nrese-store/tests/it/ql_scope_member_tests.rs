@@ -203,12 +203,17 @@ fn told(store: &StoreService, query: &str, scope: ReadScope) -> String {
     out
 }
 
-/// Runs [`QUERIES`] as the reader on each of `stores` (a name and its store), all equal in
+/// [`compare_on`] with [`QUERIES`].
+fn compare(form: &str, stores: &[(&str, Arc<StoreService>)]) -> Vec<String> {
+    compare_on(form, stores, QUERIES)
+}
+
+/// Runs `queries` as the reader on each of `stores` (a name and its store), all equal in
 /// the reader's graphs; prints everything; returns the `query: first against other` pairs
 /// that differ with labels written `_:b`.
-fn compare(form: &str, stores: &[(&str, Arc<StoreService>)]) -> Vec<String> {
+fn compare_on(form: &str, stores: &[(&str, Arc<StoreService>)], queries: &[&str]) -> Vec<String> {
     let mut differ = Vec::new();
-    for query in QUERIES {
+    for query in queries {
         let seen: Vec<(&str, String)> = stores
             .iter()
             .map(|(name, store)| (*name, told(store, query, reader())))
@@ -291,6 +296,42 @@ fn a_deleted_hidden_earlier_member_changes_nothing_the_reader_is_told() {
                 updated(&data, delete, true),
             ),
         ],
+    );
+    assert!(differ.is_empty(), "{differ:#?}");
+}
+
+/// Spec (scope invariance): two expressions, each with one readable member; which member has
+/// the lower id, which a graph the reader can't read decides when it mentions only the
+/// second member's individual (or, as a second case, only the second expression's property)
+/// and is loaded first, tells the reader nothing. Here a reason names an expression's
+/// property, so the order of the members' axioms can show in the text.
+#[test]
+fn a_hidden_mention_of_a_member_changes_no_axiom_the_reader_is_told() {
+    let readable = ":m1 a _:e1 .\n\
+                    _:e1 a owl:Restriction ; owl:onProperty :p1 ; owl:allValuesFrom :X .\n\
+                    :m2 a _:e2 .\n\
+                    _:e2 a owl:Restriction ; owl:onProperty :p2 ; owl:allValuesFrom :Y .\n\
+                    :b a :X .";
+    let member = ":closed { :m2 :seen :g . }";
+    let property = ":closed { :p2 :seen :g . }";
+    let differ = compare_on(
+        "two expressions",
+        &[
+            ("A", store(readable)),
+            (
+                "B, the member's individual, hidden graph last",
+                store(&format!("{readable}\n{member}")),
+            ),
+            (
+                "B, the member's individual, hidden graph first",
+                store(&format!("{member}\n{readable}")),
+            ),
+            (
+                "B, the property, hidden graph first",
+                store(&format!("{property}\n{readable}")),
+            ),
+        ],
+        &["SELECT ?x WHERE { ?x a :X }", "SELECT ?x WHERE { ?x a :Y }"],
     );
     assert!(differ.is_empty(), "{differ:#?}");
 }
