@@ -167,31 +167,52 @@ fn replay(
 #[test]
 fn prepared_writes_replay_seeded_histories_against_rematerialisation() {
     for seed in [0, 4, 9] {
-        let mut next = generator::rng(0x2545_F491_4F6C_DD1D ^ seed);
-        let text = generator::random_ontology(&mut next).join(" .\n") + " .";
-        let pool: Vec<_> = parse(&text);
-        let mut active: BTreeSet<_> = (0..pool.len()).filter(|_| next(10) < 7).collect();
-        let setup = Edit {
-            insert: active.iter().map(|&i| pool[i].clone()).collect(),
-            ..Edit::default()
-        };
-        let edits = (0..4).map(|_| {
-            let mut edit = Edit::default();
-            for (index, quad) in pool.iter().enumerate() {
-                if active.contains(&index) {
-                    if next(6) == 0 {
-                        edit.remove.push(quad.clone());
-                        active.remove(&index);
-                    }
-                } else if next(4) == 0 {
-                    edit.insert.push(quad.clone());
-                    active.insert(index);
-                }
-            }
-            edit
-        });
-        replay(rl(), false, setup, edits, |_| {});
+        replay_history(generator::rng(0x2545_F491_4F6C_DD1D ^ seed));
     }
+}
+
+/// A known open fault (scripts/lib/known-faults.tsv): the histories the test above draws under
+/// `NRESE_FUZZ_SEED` 700003 and 700005 (the writers accept an edit the settled verdict refuses) and
+/// 700022 and 700034 (the reverse), drawn here as the generator draws them, with the variable unset.
+/// Which side is wrong is not yet settled. Run alone by the nightly tier; a pass is red there.
+#[test]
+#[ignore = "known open fault: scripts/lib/known-faults.tsv"]
+fn prepared_writes_replay_the_histories_of_the_known_failing_seeds() {
+    for fuzz in [700_003_u64, 700_005, 700_022, 700_034] {
+        for seed in [0, 4, 9] {
+            replay_history(generator::rng(
+                0x2545_F491_4F6C_DD1D ^ seed ^ fuzz.wrapping_mul(0x9e37_79b9_7f4a_7c15),
+            ));
+        }
+    }
+}
+
+/// A random ontology's statements, some of them set up, then four edits each inserting and removing
+/// some, replayed through the three writers against the settled verdict.
+fn replay_history(mut next: impl FnMut(usize) -> usize) {
+    let text = generator::random_ontology(&mut next).join(" .\n") + " .";
+    let pool: Vec<_> = parse(&text);
+    let mut active: BTreeSet<_> = (0..pool.len()).filter(|_| next(10) < 7).collect();
+    let setup = Edit {
+        insert: active.iter().map(|&i| pool[i].clone()).collect(),
+        ..Edit::default()
+    };
+    let edits = (0..4).map(|_| {
+        let mut edit = Edit::default();
+        for (index, quad) in pool.iter().enumerate() {
+            if active.contains(&index) {
+                if next(6) == 0 {
+                    edit.remove.push(quad.clone());
+                    active.remove(&index);
+                }
+            } else if next(4) == 0 {
+                edit.insert.push(quad.clone());
+                active.insert(index);
+            }
+        }
+        edit
+    });
+    replay(rl(), false, setup, edits, |_| {});
 }
 
 /// Spec: keeping one graph support preserves a conclusion only for readers who

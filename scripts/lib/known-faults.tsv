@@ -9,3 +9,4 @@
 # One line each: the test (binary id, a space, its path in the binary), a tab, what is wrong.
 nrese-store::rule_table_oracle cells::irreflexive_same_as_is_inconsistent	Declaring owl:sameAs an owl:IrreflexiveProperty is accepted, though every term is the same as itself, so the data have no model.
 nrese-store::rule_table_oracle cells::functional_literal_equality_reaches_later_writes	A functional property's two forms of one value (an integer and a decimal) are equated within a commit, but not carried into a later one (docs/limits.md#two-spellings-across-commits).
+nrese-store mutation::pipeline::prepare_tests::equivalence::prepared_writes_replay_the_histories_of_the_known_failing_seeds	On 26 of 200 fresh seeds (700001-700200) the warm, cold and reopened writers agree on an edit's verdict and the settled verdict (materialise before and after, refuse a new violation) is the opposite, either way; which side is wrong is not yet settled.

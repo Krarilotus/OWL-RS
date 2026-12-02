@@ -146,13 +146,20 @@ class QuickOnTheFleet(fixture.Repo):
 # generated views' crate); alpha and gamma have probes. HAS_NEXTEST says whether cargo-nextest is there;
 # TREE_FAILS makes cargo tree fail (1: for every crate, else for the one it names); a build admission call
 # holding FAIL fails, one holding EMPTY selects no test (nextest then fails, 4, unless told
-# --no-tests=pass; cargo test passes, 0 passed).
+# --no-tests=pass; cargo test passes, 0 passed), as does one ending in EMPTY_AT_END. nextest's list: alpha's random_walk, ignored under
+# IGNORED; beta's random_walk and explore::walk.
 CARGO = """#!/bin/sh
 echo "cargo $*" >> "$CALLS"
 case "$1" in
   metadata) echo '{"packages":[{"name":"alpha"},{"name":"beta"},{"name":"gamma"},{"name":"nrese-server"}]}' ;;
-  nextest) [ -n "${HAS_NEXTEST:-}" ] || exit 1 ;;
-  tree) case "${TREE_FAILS:-}" in 1|"$3") exit 101 ;; esac
+  nextest) [ -n "${HAS_NEXTEST:-}" ] || exit 1
+    # NEXTEST_GONE_DURING_SEEDS: the required nextest is gone once the seeds' copy of their list exists.
+    if [ -n "${NEXTEST_GONE_DURING_SEEDS:-}" ] && [ "$2" = --version ]; then
+      if ls "$TMPDIR"/tmp.*/fuzz-targets.txt > /dev/null 2>&1; then echo "cargo-nextest 0.0.1"
+      else echo "cargo-nextest $NRESE_NEXTEST_REQUIRED"; fi
+    fi ;;
+  tree) [ -z "${EDIT_EXPLORER:-}" ] || printf '%s\\n' "$EDIT_EXPLORER" > scripts/lib/explorer-targets.txt
+    case "${TREE_FAILS:-}" in 1|"$3") exit 101 ;; esac
     case "$3" in alpha) printf 'alpha v0.1.0\\nbeta v0.1.0\\n' ;; *) printf '%s v0.1.0\\n' "$3" ;; esac ;;
 esac
 exit 0
@@ -161,7 +168,14 @@ GUARDED = """#!/bin/sh
 echo "guarded${NRESE_FUZZ_SEED:+ seed=$NRESE_FUZZ_SEED} $*" >> "$CALLS"
 case "$*" in *"${FAIL:-no failure planted}"*) exit 1 ;; esac
 case "$*" in
-  *"${EMPTY:-no empty selection}"*)
+  "nextest list"*)
+    [ -z "${EDIT_LIST:-}" ] || printf '%s\\n' "$EDIT_LIST" > scripts/lib/fuzz-targets.txt
+    runs='{"ignored":false,"filter-match":{"status":"matches"}}'
+    alpha=$runs
+    [ -z "${IGNORED:-}" ] || alpha='{"ignored":true,"filter-match":{"status":"mismatch","reason":"ignored"}}'
+    printf '{"rust-suites":{"alpha":{"testcases":{"random_walk":%s}},"beta":{"testcases":{"random_walk":%s,"explore::walk":%s}}}}\\n' \\
+      "$alpha" "$runs" "$runs" ;;
+  *"${EMPTY:-no empty selection}"*|*"${EMPTY_AT_END:-no empty selection}")
     case "$*" in nextest*--no-tests=pass*) ;; nextest*) exit 4 ;; *) echo "test result: ok. 0 passed; 0 failed" ;; esac ;;
   test*) echo "test result: ok. 1 passed; 0 failed" ;;
 esac
@@ -224,6 +238,8 @@ class QuickTier(unittest.TestCase):
         shutil.copy(ROOT / "scripts/check.sh", cls.repo / "scripts/check.sh")
         (cls.repo / "benches/suite/tests").mkdir(parents=True)
         shutil.copy(ROOT / "benches/suite/tests/contracts.py", cls.repo / "benches/suite/tests/contracts.py")
+        (cls.repo / "scripts/lib").mkdir()
+        shutil.copy(ROOT / "scripts/lib/target_list.py", cls.repo / "scripts/lib/target_list.py")
         for rel, text in STUBS.items():
             (cls.repo / rel).parent.mkdir(parents=True, exist_ok=True)
             (cls.repo / rel).write_text(text, newline="\n")
@@ -271,7 +287,9 @@ class QuickTier(unittest.TestCase):
                    "& test(probes::)",
                    "guarded nextest run --locked --no-fail-fast --no-tests=fail -p nrese-server "
                    "-E (binary_id(nrese-server::it)) & test(generated_views)",
+                   "guarded nextest list --locked --message-format json -p alpha",
                    "guarded seed=SEED nextest run --locked --no-fail-fast -p alpha -E (binary_id(alpha) & test(random))",
+                   "guarded nextest list --locked --message-format json -p beta",
                    "guarded nextest run --locked --no-fail-fast -p beta -E (binary_id(beta) & test(explore::))", alone]
         steps = {"fmt", "message strings", "clippy", "unit tests", "probes", "generated views", "seeds", "explorer",
                  "locks", "features", "crates alone", "crate scan"}
@@ -351,14 +369,98 @@ class QuickTier(unittest.TestCase):
     def test_no_unit_tests_or_probes_pass_and_no_drift_test_fails_under_both_runners(self):
         # Spec (review r1, 3): a changed crate with no unit tests, or a probes module with none, passes
         # those steps; the generated views' test gone fails its step; the same under nextest and cargo test.
-        cases = (("-p alpha --lib", 0, "unit tests"), ("probes::", 0, "probes"),
-                 ("generated_views", 1, "generated views"))
+        # The unit tests' run ends in `-p alpha --lib`; the seeds step's fallback run of alpha's lib goes on
+        # (`-- random`), and its own empty run fails that step (test_a_line_selecting_no_test_that_runs...).
+        cases = (({"EMPTY_AT_END": "-p alpha --lib"}, 0, "unit tests"), ({"EMPTY": "probes::"}, 0, "probes"),
+                 ({"EMPTY": "generated_views"}, 1, "generated views"))
         for has in ("", "1"):
             for empty, want, step in cases:
                 with self.subTest(nextest=bool(has), empty=empty):
-                    code, steps, _, out = self.tier("quick", ALPHA, HAS_NEXTEST=has, EMPTY=empty)
+                    code, steps, _, out = self.tier("quick", ALPHA, HAS_NEXTEST=has, **empty)
                     self.assertEqual((code, step in steps, steps.get(step) == 0), (want, True, want == 0),
                                      f"SPEC quick-empty\n{out}")
+
+    def test_a_line_selecting_no_test_that_runs_fails_its_step_before_any_seed(self):
+        # Spec (Sol's review of 2 Dec 2026, B2): a line on an ignored test (by nextest's inventory) or one
+        # whose run runs none (cargo test's own count) fails the seeds step, the line named; under nextest
+        # before any seed runs. Controls: the same tier passes in test_a_changed_crate_gets_the_quick_steps.
+        for has, env in (("1", {"IGNORED": "1"}), ("", {"EMPTY": "-- random"})):
+            with self.subTest(nextest=bool(has)):
+                code, steps, calls, out = self.tier("quick", ALPHA, HAS_NEXTEST=has, **env)
+                self.assertEqual((code, steps.get("seeds", 0) != 0), (1, True), f"SPEC runnable\n{out}")
+                self.assertIn("alpha:lib:random", out, "SPEC the line named")
+                if has:
+                    self.assertFalse([c for c in calls if "seed=" in c], f"SPEC before any seed\n{calls}")
+
+    def test_a_list_its_parser_refuses_fails_its_step_and_runs_nothing(self):
+        # Spec (Sol's review, B3): a leading space, a malformed cap: the one parser's refusals, here too.
+        path = self.repo / "scripts/lib/fuzz-targets.txt"
+        original = path.read_text()
+        for text in (" alpha:lib:random\n", "alpha:lib:random memory_mib=8GiB\n"):
+            with self.subTest(text=text):
+                path.write_text(text, newline="\n")
+                try:
+                    code, steps, calls, out = self.tier("quick", ALPHA, HAS_NEXTEST="1")
+                finally:
+                    path.write_text(original, newline="\n")
+                self.assertEqual((code, steps.get("seeds", 0) != 0), (1, True), f"SPEC refused\n{out}")
+                self.assertIn("fuzz-targets.txt:1:", out)
+                self.assertFalse([c for c in calls if "seed=" in c or "test(random)" in c or "-- random" in c],
+                                 f"SPEC runs nothing\n{calls}")
+
+    def test_the_lines_checked_are_the_lines_run(self):
+        # Spec (Sol's fix check of 2 Dec 2026): run_targets read the list to build its runs and again to check
+        # them; a line edited between the two (here while nextest lists) was checked as edited and run as first
+        # read. One read, which the check and the runs both use: the unrunnable line read fails the step.
+        path = self.repo / "scripts/lib/fuzz-targets.txt"
+        original = path.read_text()
+        path.write_text("alpha:lib:gone\n", newline="\n")
+        try:
+            code, steps, calls, out = self.tier("quick", ALPHA, HAS_NEXTEST="1", EDIT_LIST="alpha:lib:random")
+        finally:
+            path.write_text(original, newline="\n")
+        self.assertEqual((code, steps.get("seeds", 0) != 0), (1, True), f"SPEC the line read is checked\n{out}")
+        self.assertIn("alpha:lib:gone: selects no test", out)
+        self.assertFalse([c for c in calls if "seed=" in c], f"SPEC before any seed\n{calls}")
+
+    def test_the_explorer_lines_found_are_the_lines_run(self):
+        # Spec (2 Dec 2026): quick found the explorer's crates in one read of its list and ran
+        # them from another; beta's row, replaced by an alpha row while the dependents were looked up, found beta
+        # and ran nothing. One read: beta's explorer test runs.
+        path = self.repo / "scripts/lib/explorer-targets.txt"
+        original = path.read_text()
+        try:
+            code, steps, calls, out = self.tier("quick", ALPHA, HAS_NEXTEST="1", EDIT_EXPLORER="alpha:lib:random_walk")
+        finally:
+            path.write_text(original, newline="\n")
+        self.assertEqual((steps.get("explorer"), bool([c for c in calls if "test(explore::)" in c])), (0, True),
+                         f"SPEC the lines found run\n{out}\n{calls}")
+
+    def test_a_run_that_ends_inside_a_step_leaves_no_copy_of_a_list(self):
+        # Spec (2 Dec 2026): the seeds' copy of their list was removed at the step's end, and a run ended
+        # inside it (the required nextest gone: exit 3, no verdict) left it in the temporary directory. Every
+        # temporary file and directory goes with the run, however it ends.
+        tmp = self.root / f"tmp-{QuickTier.runs + 1}"
+        tmp.mkdir()
+        code, steps, calls, out = self.tier("quick", ALPHA, HAS_NEXTEST="1", NRESE_NEXTEST_REQUIRED="0.9.146",
+                                            NEXTEST_GONE_DURING_SEEDS="1", TMPDIR=tmp.as_posix())
+        self.assertEqual(code, 3, f"the run ends inside the seeds step\n{out}")
+        self.assertEqual(sorted(p.name for p in tmp.iterdir()), [], "SPEC nothing left")
+
+    def test_an_explorer_list_its_parser_refuses_fails_its_step(self):
+        # Spec (Sol's fix check of 2 Dec 2026): the explorer list's crates come from the one parser too; its
+        # sole line with a leading space was read as crate " beta", matched no changed crate, and quick skipped
+        # the step, the parser never called.
+        path = self.repo / "scripts/lib/explorer-targets.txt"
+        original = path.read_text()
+        path.write_text(" beta:lib:explore::\n", newline="\n")
+        try:
+            code, steps, calls, out = self.tier("quick", ALPHA, HAS_NEXTEST="1")
+        finally:
+            path.write_text(original, newline="\n")
+        self.assertEqual((code, steps.get("explorer", 0) != 0), (1, True), f"SPEC refused\n{out}")
+        self.assertIn("explorer-targets.txt:1:", out)
+        self.assertFalse([c for c in calls if "explore" in c], f"SPEC runs nothing\n{calls}")
 
     def test_targets_that_cant_be_told_fail_their_step(self):
         # Spec (review r1, 5): a failed lookup of the dependents and a target list that can't be read

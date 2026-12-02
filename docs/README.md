@@ -38,7 +38,7 @@ its manual.
 | Timing a change against its base, or bisecting a slowdown (one family per candidate commit) | `benches/suite/abba.py` on the fleet, [benches/abba/README.md](../benches/abba/README.md), and the rules in [benches/PROTOCOL.md](../benches/PROTOCOL.md) |
 | Proving HTTP behaviour on a real server | [scripts/verify/README.md](../scripts/verify/README.md), with [which scenario to run](../scripts/verify/README.md#choose-a-scenario) |
 | W3C and other conformance suites | `scripts/fetch-w3c-tests.sh`, and each suite's runner and expected failures in its crate's `tests/` |
-| Fuzzing, seed sweeps, Miri | [fuzz/README.md](../fuzz/README.md) and `scripts/fuzz-campaign.sh`, `scripts/seed-sweep.py` with `benches/seed-sweeps.toml`, and `scripts/miri.sh` |
+| Fuzzing, seed sweeps, Miri | [fuzz/README.md](../fuzz/README.md) and `scripts/fuzz-campaign.sh`, `scripts/seed-sweep.py`, both reading `scripts/lib/fuzz-targets.txt` through its one parser, `scripts/lib/target_list.py` (the sweep's `--targets` takes that list format, no longer TOML; each reader assumes a checkout nothing else edits and an output directory of its own), and `scripts/miri.sh` |
 | Checked files and lints | `scripts/check-locks.sh` (Cargo lock files current), `scripts/check-names.sh` (Docker names), `scripts/check-doc-paths.py` (paths the docs name exist) |
 | Client compatibility | [tests/compat/README.md](../tests/compat/README.md) |
 | Plan and state | [ROADMAP.md](ROADMAP.md), [STATUS.md](STATUS.md), the merge checklist above |

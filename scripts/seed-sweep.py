@@ -1,15 +1,15 @@
 #!/usr/bin/env python3
-"""A seed sweep of the seeded random and fuzz tests (benches/seed-sweeps.toml): every target's
+"""A seed sweep of the seeded random and fuzz tests (scripts/lib/fuzz-targets.txt, the one list): every target's
 seeded tests once per seed (NRESE_FUZZ_SEED), seed after seed, in the working tree it runs in
 (a queue job's checkout). A problem-finder: untimed, resumable, a chunk at a time.
 
-    python scripts/seed-sweep.py build [--targets FILE]
+    python scripts/seed-sweep.py [--targets FILE] build
     python scripts/seed-sweep.py run OUT [--seeds 1-100000] [--first 52580,...] [--budget-min 27]
     python scripts/seed-sweep.py verdict OUT [--seeds 1-100000] [--first 52580,...]
 
 `build` compiles every target's tests (release with debug assertions and overflow checks:
 release speed, the checks a debug build has). Each test run sits under its target's own memory
-cap (`memory_mib` in the targets file, else --memory-mib, 4000) through scripts/capped-chunk.py;
+cap (a line's `memory_mib=N` in the list, else --memory-mib, 4000) through scripts/capped-chunk.py;
 a run that reaches it is CAP-REACHED, the sweep's setting, never counted as a finding. A chunk's
 own cap must hold the largest target's (`run` says which). `run` writes OUT/results.tsv (seed, target,
 status, seconds, cap, cargo's result lines) as it goes and a failure's whole output to OUT/failures/.
@@ -23,6 +23,16 @@ and says FAILED with the seed, and every chunk's summary counts the sweep's find
 the earlier chunks' included (the queue goes on with the sweep). A sweep's job ends with `verdict`
 on each chunk: red for a finding or a seed not passed (18 Nov 2026: six failing seeds ended done).
 
+The list (`--targets`, before the command; the default scripts/lib/fuzz-targets.txt) is a target list,
+`crate:target:filter[ memory_mib=N]` a line, read by its one parser (scripts/lib/target_list.py), which
+refuses a malformed line before anything runs. A TOML manifest (`[[target]]`, the sweep's format before
+2 Dec 2026) is no longer read: write its targets as such lines. Before the first seed, each line must select a
+test its harness runs (its `--list`, less `--list --ignored`). `run` records what it selects in
+OUT/selection.txt, each line with the tests it resolves to, and refuses a directory swept under another
+selection (a line, or a test a line now matches, added or gone), or one with results and no record (a row says
+a seed passed a target, not which tests it ran); `verdict` is red for both. A sweep runs on a checkout nothing
+else edits, with an output directory of its own.
+
 A failure found on a host under diagnosis (hosts.toml [[host.<key>.unstable]], the development machine since
 12 Oct 2026) is reproduced on another host before anyone acts on it.
 """
@@ -34,20 +44,102 @@ import re
 import subprocess
 import sys
 import time
-import tomllib
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 ENV = {"CARGO_PROFILE_RELEASE_DEBUG_ASSERTIONS": "true", "CARGO_PROFILE_RELEASE_OVERFLOW_CHECKS": "true"}
+sys.path.insert(0, str(ROOT / "scripts" / "lib"))
+import target_list  # noqa: E402  (the list's one parser)
 
 
 def targets(path: Path) -> list[dict]:
-    with open(path, "rb") as f:
-        return tomllib.load(f)["target"]
+    """The list's tests by target, in its order: crate, `lib` or `test`, the filters, and `memory_mib` (the
+    largest a line of the target gives) when one does. The grammar and its refusals: scripts/lib/target_list.py
+    (a refused list stops the sweep before anything runs)."""
+    try:
+        run, _ = target_list.read(path)
+    except target_list.Refused as refused:
+        raise SystemExit(str(refused)) from None
+    out: dict[tuple[str, str], dict] = {}
+    for line in run:
+        t = out.setdefault((line.crate, line.target), {
+            "crate": line.crate, "filters": [], **({"lib": True} if line.target == "lib" else {"test": line.target})})
+        t["filters"].append(line.filter)
+        if line.memory_mib:
+            t["memory_mib"] = max(t.get("memory_mib", 0), line.memory_mib)
+    return list(out.values())
 
 
 def name(t: dict) -> str:
     return f"{t['crate']}:{'lib' if t.get('lib') else t['test']}"
+
+
+def selection(names: dict[str, list[str]]) -> str:
+    """What a sweep runs, as its OUT/selection.txt records it: each line and the tests it resolves to in the
+    compiled inventory (resolved()), `crate:target:filter = test test`, one a line, sorted. The filter's text
+    alone isn't enough: a prefix that matches one more test in a newer checkout is another selection."""
+    return "".join(f"{line} = {' '.join(tests)}\n" for line, tests in sorted(names.items()))
+
+
+def receipt(out: Path, want: str, record: bool) -> str | None:
+    """Why OUT's results can't stand for this selection (WANT, selection()), or None. A row says a seed passed a
+    target, not which tests it ran: rows made under another selection (a target that gained a line or a test
+    since) would credit tests that never ran that seed. RECORD: a new directory records this selection, whole
+    (written aside, then linked into place, which fails where a record is there): of two sweeps starting on one
+    directory, the first to record decides and the other compares against it; neither sees half a record."""
+    path, results = out / "selection.txt", out / "results.tsv"
+    if record and not path.exists() and not (results.exists() and results.read_text(encoding="utf-8").strip()):
+        aside = out / f".selection.{os.getpid()}"  # this process's own
+        try:
+            with open(aside, "w", encoding="utf-8", newline="\n") as recorded:
+                recorded.write(want)
+            try:
+                os.link(aside, path)
+                return None
+            except FileExistsError:
+                pass  # another sweep recorded first: its record decides, below
+        finally:
+            aside.unlink(missing_ok=True)
+    if path.exists():
+        have = path.read_text(encoding="utf-8")
+        if have == want:
+            return None
+        added = sorted(set(want.splitlines()) - set(have.splitlines()))
+        gone = sorted(set(have.splitlines()) - set(want.splitlines()))
+        return (f"{out} was swept under another selection (now added: {', '.join(added) or 'none'}; gone: "
+                f"{', '.join(gone) or 'none'}): its results stand for that one only; start a new directory")
+    if results.exists() and results.read_text(encoding="utf-8").strip():
+        return (f"{out} holds results with no record of what they ran (made before the sweep recorded its "
+                f"selection): start a new directory")
+    return None
+
+
+def inventory(t: dict) -> tuple[str, str]:
+    """A target's harness's own lists: every test it has (`--list`) and the ignored ones (`--list --ignored`)."""
+    env = {**os.environ, **ENV}
+    lists = []
+    for flags in ([], ["--ignored"]):
+        done = subprocess.run(cargo(t, ["--", "--list", *flags]), env=env, cwd=Path.cwd(), capture_output=True,
+                              text=True, encoding="utf-8", errors="replace")
+        if done.returncode:
+            raise SystemExit(f"{name(t)}: can't list its tests (exit {done.returncode}):\n{done.stderr[-2000:]}")
+        lists.append(done.stdout)
+    return lists[0], lists[1]
+
+
+def resolved(ts: list[dict]) -> tuple[dict[str, list[str]], list[str]]:
+    """Each line's tests its harness runs (listed, not ignored, the path holding its filter), by each target's
+    compiled inventory, and the lines that select none (none listed, or each ignored or left out of the build:
+    scripts/lib/target_list.py runnable)."""
+    lines, tests = [], {}
+    for t in ts:
+        target = "lib" if t.get("lib") else t["test"]
+        own = [target_list.Line(t["crate"], target, f, None, 0) for f in t["filters"]]
+        lines += own
+        listed, ignored = inventory(t)
+        tests[own[0].binary] = target_list.libtest_tests(listed) - target_list.libtest_tests(ignored)
+    names = {str(line): sorted(test for test in tests[line.binary] if line.filter in test) for line in lines}
+    return names, target_list.runnable(lines, tests)
 
 
 CAP_REACHED = 86  # scripts/capped-chunk.py's exit status at its memory cap
@@ -143,14 +235,20 @@ def run(args) -> int:
     out = Path(args.out)
     (out / "failures").mkdir(parents=True, exist_ok=True)
     results = out / "results.tsv"
+    ts = targets(args.targets)
+    names, unrunnable = resolved(ts)
+    refused = "; ".join(unrunnable) or receipt(out, selection(names), record=True)
+    if refused:
+        print(f"no seed runs: {refused}", flush=True)
+        return 2
     latest = recorded(results)
     deadline = time.monotonic() + args.budget_min * 60
     found = 0
-    largest = max(t.get("memory_mib", args.memory_mib) for t in targets(args.targets))
+    largest = max(t.get("memory_mib", args.memory_mib) for t in ts)
     print(f"each test under its target's cap; the largest is {largest} MiB: the chunk's own cap must hold it",
           flush=True)
     for seed in seeds(args.seeds, args.first):
-        for t in targets(args.targets):
+        for t in ts:
             cap = t.get("memory_mib", args.memory_mib)
             row = latest.get((str(seed), name(t)))
             if row and final(row[2], row[4] if len(row) > 4 else "", cap):
@@ -195,6 +293,10 @@ def verdict(args) -> int:
     interrupted, unbuilt, no test, a cap below the target's), or for no seed or no target to judge."""
     chosen, ts = seeds(args.seeds, args.first), targets(args.targets)
     latest, red = recorded(Path(args.out) / "results.tsv"), [] if chosen and ts else ["no seed or no target"]
+    names, unrunnable = resolved(ts) if ts else ({}, [])
+    if problem := "; ".join(unrunnable) or receipt(Path(args.out), selection(names), record=False):
+        red.append(problem)
+        chosen = []
     for seed in chosen:
         for t in ts:
             row = latest.get((str(seed), name(t)), ["", "", "not run"])
@@ -207,7 +309,7 @@ def verdict(args) -> int:
 
 def main() -> int:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("--targets", type=Path, default=ROOT / "benches" / "seed-sweeps.toml")
+    p.add_argument("--targets", type=Path, default=ROOT / "scripts" / "lib" / "fuzz-targets.txt")
     sub = p.add_subparsers(dest="command", required=True)
     sub.add_parser("build")
     r = sub.add_parser("run")

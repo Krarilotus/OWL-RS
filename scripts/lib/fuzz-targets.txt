@@ -1,17 +1,100 @@
-# The tests that draw random cases from NRESE_FUZZ_SEED, as crate:target:filter (target
-# `lib` for the unit tests). Read by scripts/fuzz-campaign.sh (many seeds, hours) and by the
-# push tier of scripts/check.sh (a few seeds, for the crates a push changes).
-nrese-sparql:it:native_differential_tests::
-nrese-store:it:equality_compact_tests::
+# Every test that draws its random cases from NRESE_FUZZ_SEED, one a line, as crate:target:filter
+# (target `lib` for the unit tests), the filter the test's whole path, so it selects that test
+# (libtest and nextest match a substring). An optional ` memory_mib=N` gives a seed sweep's cap for
+# the target (else its --memory-mib). The one list: scripts/fuzz-campaign.sh (many seeds, hours),
+# the push tier of scripts/check.sh (a few seeds, for the crates a push changes) and
+# scripts/seed-sweep.py (a range of seeds) read it, each through its one parser, scripts/lib/target_list.py
+# (the grammar and its refusals), and each first checks that every line selects a test its binary runs.
+# Add a line with the test; the suite's contract (benches/suite/tests/test_fuzz_targets.py) refuses a test
+# that draws from the variable, directly or through a function of its target, with no line, and a line
+# naming no test of its target.
+#
+# Tests that read the variable but are not run here, each with its reason (the contract reads these):
+# not run: nrese-store:it:dl::outside::dl_answers_agree_with_outside_reasoners - ignored: it needs the DL kit's reference reasoners (benches/reasoning/dl/outside.sh)
+# not run: nrese-dl:tableau:sat::random_sat_through_nominals - its cases are fixed: the variable only widens them, as the nightly tier does
+# not run: nrese-owl:justifications:the_enumeration_equals_a_brute_force_mus_enumerator - its cases are fixed: the variable only widens them, as the nightly tier does
+# not run: nrese-store:it:ql_rewriting_tests::rewritten_answers_are_the_certain_answers_of_random_ql_cases - its stream is NRESE_QL_SEED's: the variable only widens it, as the nightly tier does
+# not run: nrese-store:it:ql_rewriting_tests::negation_and_exists_answer_as_the_chase - its stream is NRESE_QL_SEED's: the variable only widens it, as the nightly tier does
+# not run: nrese-shacl:it:change_differential::matrix - its rows are fixed: the variable only goes into the replay command it prints
+# not run: nrese-store:lib:mutation::pipeline::prepare_tests::equivalence::prepared_writes_replay_seeded_histories_against_rematerialisation - an open fault: it fails on 26 of 200 fresh seeds (700001-700200); four of those histories run nightly as a known open fault (scripts/lib/known-faults.tsv) until the cause is fixed, and this becomes a run line in that fix, swept over those seeds
+# not run: nrese-store:lib:mutation::pipeline::prepare_tests::equivalence::prepared_writes_replay_the_histories_of_the_known_failing_seeds - that known open fault: ignored, the nightly tier runs it alone
+nrese-dl:bounds:fuzz::u1_is_a_model_when_clash_free_and_contains_l
+nrese-dl:classify:taxonomies_equal_brute_force
+nrese-dl:classify:types_equal_brute_force
+nrese-dl:islands:islands_decide_as_the_whole_abox_does
+nrese-dl:islands:touched_islands_decide_as_a_cold_check_does
+# Seed 600026 needs 6,062 MiB (14 Oct 2026, every answer right).
+nrese-dl:tableau_fuzz:answers_agree_with_the_semantics memory_mib=8192
+nrese-dl:tableau_fuzz:ni_pattern_answers_agree_with_the_semantics memory_mib=8192
+nrese-engine:it:inferred_stack_tests::both_stacks_match_the_model_with_compaction
+nrese-engine:it:inferred_stack_tests::both_stacks_survive_checkpoints_and_reopening
+nrese-engine:lib:engine::snapshot::point_tests::a_point_read_answers_the_quads_a_pattern_read_answers
+nrese-engine:lib:index::model_tests::arbitrary_compaction_windows_preserve_contents
+nrese-engine:lib:index::model_tests::default_graph_versions_turn_into_quad_versions_at_a_named_graph
+nrese-engine:lib:index::model_tests::old_versions_are_unaffected_by_later_writes
+nrese-engine:lib:index::model_tests::random_commits_with_policy_compaction_match_the_model
+nrese-fuzz:it:parsers_hold_on_their_corpora_and_mutations
+nrese-owl:it:order::what_the_reader_leaves_out_is_the_same_in_every_order
+nrese-owl:models:clauses_and_ontologies_have_the_same_models
+nrese-reasoner:lib:engine::maintain::tests::every_maintenance_plan_keeps_the_stack_equal_to_recomputation
+nrese-reasoner:lib:graph_sets::tests::support_sets_give_the_closure_of_each_set_of_graphs
+nrese-reasoner:lib:graph_sets::tests::updates_equal_recomputation
+nrese-reasoner:lib:tests::a_merge_s_rewrites_answer_the_same_scanned_or_looked_up
+nrese-reasoner:lib:tests::a_named_only_key_over_representatives_answers_as_over_the_classes
+nrese-reasoner:lib:tests::batch_equals_naive_on_random_ontologies
+nrese-reasoner:lib:tests::delta_equality_equals_rematerialisation
+nrese-reasoner:lib:tests::delta_equals_rematerialisation_under_random_changes
+nrese-reasoner:lib:tests::every_profile_batch_equals_naive
+nrese-reasoner:lib:tests::guarded_maintenance_equals_rematerialisation_over_representatives
+nrese-reasoner:lib:tests::hidden_unnamed_classes_leave_the_rest_of_the_closure
+nrese-reasoner:lib:tests::in_place_drivers_visit_what_a_scan_visits
+nrese-reasoner:lib:tests::materialisation_stops_when_asked
+nrese-reasoner:lib:tests::owl2_ql_hierarchy_over_representatives_matches_every_copy
+nrese-reasoner:lib:tests::representatives_expand_to_the_replicated_closure
+nrese-server:it:http_fuzz_tests::random_requests_get_answers_not_server_errors
+nrese-server:it:http_fuzz_tests::random_requests_with_tokens_get_answers_not_server_errors
+nrese-shacl:it:change_differential::random_changes
+nrese-shacl:it:incremental_tests::incremental_validation_equals_the_difference_of_full_validations
+nrese-shacl:it:incremental_tests::incremental_validation_equals_the_difference_under_shapes_reached_from_several_targets
+nrese-shacl:it:incremental_tests::incremental_validation_equals_the_difference_under_shapes_that_refer_back
+nrese-sparql:it:native_differential_tests::computed_values_equal_the_reference
+nrese-sparql:it:native_differential_tests::construct_equals_the_reference
+nrese-sparql:it:native_differential_tests::cyclic_bgps_equal_the_reference
+nrese-sparql:it:native_differential_tests::datasets_and_graph_patterns_equal_the_reference
+nrese-sparql:it:native_differential_tests::describe_equals_the_reference
+nrese-sparql:it:native_differential_tests::direct_results_equal_the_results_serialiser
+nrese-sparql:it:native_differential_tests::duplicate_insensitive_queries_equal_both_evaluations
+nrese-sparql:it:native_differential_tests::eager_aggregation_equals_the_reference_on_random_groups
+nrese-sparql:it:native_differential_tests::equalities_across_patterns_equal_the_reference
+nrese-sparql:it:native_differential_tests::exists_equal_the_reference
+nrese-sparql:it:native_differential_tests::graph_patterns_equal_the_reference
+nrese-sparql:it:native_differential_tests::grouped_cross_products_equal_the_reference
+nrese-sparql:it:native_differential_tests::identity_classes_shrink_detached_optionals
+nrese-sparql:it:native_differential_tests::joins_on_unbound_variables_equal_the_reference
+nrese-sparql:it:native_differential_tests::joins_over_graph_sets_by_probes_and_by_scans_equal_the_reference
+nrese-sparql:it:native_differential_tests::multi_operation_updates_equal_the_reference
+nrese-sparql:it:native_differential_tests::native_results_equal_the_reference_on_random_queries
+nrese-sparql:it:native_differential_tests::native_updates_equal_the_reference
+nrese-sparql:it:native_differential_tests::open_closures_and_their_counts_equal_the_reference
+nrese-sparql:it:native_differential_tests::paths_from_bound_values_equal_the_reference
+nrese-sparql:it:native_differential_tests::paths_ordered_with_patterns_equal_the_reference
+nrese-sparql:it:native_differential_tests::paths_over_a_merge_of_graphs_answer_as_over_one_graph
+nrese-sparql:it:native_differential_tests::pushed_filters_equal_the_reference
+nrese-sparql:it:native_differential_tests::reified_edges_hop_through_triple_terms_as_the_reference
+nrese-sparql:it:native_differential_tests::sideways_joins_equal_the_reference
+nrese-sparql:it:native_differential_tests::streamed_groups_equal_the_reference
+nrese-sparql:it:native_differential_tests::string_functions_casts_and_group_concat_equal_the_reference
+nrese-sparql:it:native_differential_tests::the_merged_default_graph_equals_the_reference
+nrese-sparql:it:native_differential_tests::the_remaining_functions_run_natively
+nrese-sparql:it:native_differential_tests::triple_terms_and_base_directions_equal_the_reference
+nrese-sparql:it:native_differential_tests::updates_over_the_merged_default_graph_equal_the_reference
+nrese-sparql:it:native_differential_tests::updates_with_a_dataset_equal_the_reference
+nrese-sparql:it:result_cache_tests::answers_with_the_cache_equal_answers_without_it_over_random_commits
+nrese-sparql:it:result_cache_tests::serialised_answers_equal_fresh_ones_over_random_commits
 nrese-store:it:dl_oracle_tests::generated_cases_answer_as_the_dl_oracle
-nrese-shacl:it:incremental_tests::
-nrese-shacl:it:change_differential::
-nrese-engine:it:inferred_stack_tests::
-nrese-engine:lib:index::model_tests
-nrese-reasoner:lib:
-nrese-fuzz:it:parsers_hold
-nrese-server:it:http_fuzz_tests::
-nrese-dl:classify:brute_force
-nrese-dl:tableau_fuzz:agree_with_the_semantics
-nrese-dl:bounds:fuzz::
-nrese-owl:models:same_models
+nrese-store:it:equality_compact_tests::compact_equality_answers_as_replication_on_random_data
+nrese-store:it:equality_compact_tests::late_expansion_answers_as_early_expansion_and_replication
+nrese-store:it:mutation_pipeline_tests::owl2_rl_commits_keep_the_inferred_stack_exact
+nrese-store:it:session_schedule_tests::replayed_schedules_match_atomic_commits_and_private_pending_writes
+nrese-store:lib:dl::query::cancellation_tests::a_kept_record_marks_a_pending_read_as_its_own_ontology_does
+nrese-store:lib:dl::query::cancellation_tests::the_mark_by_the_indexes_is_the_mark_of_the_whole_ontology_on_random_stores
