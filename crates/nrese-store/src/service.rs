@@ -139,8 +139,9 @@ pub struct StoreService {
     dl: std::sync::Arc<crate::dl::Dl>,
     /// The envelope for OWL 2 QL state held by published read bases.
     ql_kept: std::sync::Arc<nrese_exec::Budget>,
-    /// The QL rewriting per closure, `owl2-ql`'s and `owl2-rl`'s ([`Self::rewriting`]).
-    ql_rewritings: std::sync::Arc<[std::sync::OnceLock<Rewriting>; 2]>,
+    /// The last QL rewriting made per closure, `owl2-ql`'s and `owl2-rl`'s
+    /// ([`Self::rewriting`]).
+    ql_rewritings: std::sync::Arc<[std::sync::Mutex<Option<Rewriting>>; 2]>,
     /// Why the store can't serve any more until the server restarts, if it can't
     /// ([`Self::unavailable`]): its state is neither the one before a failed change nor the
     /// one after it. Set once.
@@ -869,7 +870,9 @@ impl StoreService {
         };
         let reading = self.note_equality(writer, &state);
         let receipt = receipt_for(reading);
-        let certificate = self.certificate(state, facts, &generation);
+        // The same stack recorded again: its rewriting stays where the closure does.
+        let kept = base.and_then(|c| c.ql.clone());
+        let certificate = self.certificate(state, facts, &generation, kept);
         let ql = ql.map(|ql| (ql, tx.base().asserted_identity()));
         let basis = self.read_basis(
             Some(certificate),
@@ -1079,7 +1082,7 @@ impl StoreService {
         });
         let certificate = Certificate {
             state: base.state.clone(),
-            ql: base.ql.as_ref().map(|ql| self.rewriting(ql.closure())),
+            ql: base.ql.clone(),
             equality_closed: base.equality_closed,
             dl: base.dl,
             user_rules: base.user_rules,
@@ -1259,9 +1262,10 @@ impl StoreService {
         state: crate::ReasoningState,
         facts: Facts,
         generation: &crate::support::Generation,
+        kept: Ql,
     ) -> Certificate {
         Certificate {
-            ql: self.ql_for(&state),
+            ql: self.ql_for(&state, kept),
             equality_closed: nrese_reasoner::RuleProgram::closes_equality(&state.ruleset),
             dl: self.dl.active(),
             user_rules: self.dl.user_rules(),
@@ -1301,7 +1305,10 @@ impl StoreService {
     /// ql-rewriting.md §4): `owl2-ql` and `owl2-rl` make the data H-complete, `owl2-rl`
     /// with its list rules; the others don't close inverses or the domains of restrictions.
     /// Under `owl2-dl` the bounds give those answers ([`crate::dl`]): no rewriting.
-    fn ql_for(&self, state: &crate::ReasoningState) -> Ql {
+    /// `kept`, the rewriting of the publication this one replaces, stays where its closure is
+    /// the one `state` calls for, with what it asked of the data; any other publication
+    /// starts the rewriting anew ([`Self::rewriting`]).
+    fn ql_for(&self, state: &crate::ReasoningState, kept: Ql) -> Ql {
         use nrese_sparql::ql::Closure;
         let closure = match state.ruleset.as_str() {
             "owl2-rl" => Some(Closure { lists: true }),
@@ -1310,21 +1317,26 @@ impl StoreService {
         };
         let closure =
             closure.filter(|_| self.ql_rewriting().applies_to(&state.ruleset) && !self.dl.active());
-        closure.map(|closure| self.rewriting(closure))
+        kept.filter(|q| Some(q.closure()) == closure)
+            .or_else(|| closure.map(|closure| self.rewriting(closure)))
     }
 
-    /// The store's QL rewriting over `closure`: one per closure, made at its first need and
-    /// kept while the store is open, so its compiled schema and its notes of commits
-    /// outlive each publication; a closure left and taken again gets the same one back.
-    /// What it keeps is a cache over the schema's content, right by its key, so
-    /// publications may share it. Only a publication's basis takes it ([`Self::ql_for`],
-    /// [`Self::successor`]): a read reaches it through its basis's `ql` alone, never as a
-    /// fallback, so a publication without the rewriting gets nothing from it.
+    /// The QL rewriting over `closure` for a publication that starts it anew: with the
+    /// compiled schema and the notes of commits of the last one made over `closure` (kept
+    /// while the store is open, a cache over the schema's content, right by its key), but
+    /// none of its answers of what the data has (design §3): those live with the
+    /// publications that had them, as long as they do. A read reaches a rewriting through its
+    /// publication's basis alone, never as a fallback.
     fn rewriting(&self, closure: nrese_sparql::ql::Closure) -> Rewriting {
-        let slot = &self.ql_rewritings[usize::from(closure.lists)];
-        let rewriting =
-            slot.get_or_init(|| std::sync::Arc::new(nrese_sparql::ql::QlRewriting::new(closure)));
-        std::sync::Arc::clone(rewriting)
+        let mut slot = self.ql_rewritings[usize::from(closure.lists)]
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let rewriting = std::sync::Arc::new(match slot.as_deref() {
+            Some(last) => last.without_probes(),
+            None => nrese_sparql::ql::QlRewriting::new(closure),
+        });
+        *slot = Some(std::sync::Arc::clone(&rewriting));
+        rewriting
     }
 
     /// When queries are rewritten for OWL 2 QL.
@@ -4108,7 +4120,8 @@ impl StoreService {
         };
         let reading = program.stored_equality();
         let generation = self.supports.generation();
-        let certificate = self.certificate(state.clone(), facts, &generation);
+        // A new stack starts the rewriting anew.
+        let certificate = self.certificate(state.clone(), facts, &generation, None);
         let ql = ql.map(|ql| (ql, base.asserted_identity()));
         let receipt = self.rebuild_receipt();
         let record = self.read_basis(Some(certificate), generation, ql, None, receipt);

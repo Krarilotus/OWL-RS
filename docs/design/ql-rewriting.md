@@ -170,7 +170,9 @@ concept). If so, every branch that folds it gives only what the same branch with
 gives, so the witness goes, as a witness the rest of the query implies does (§2,
 Ontop's CQ subsumption, decided here by the data instead of the TBox). Where no witness is
 left the pattern runs as written. The answer is cached per snapshot revision and question
-in the store's rewriting (the first query after a commit asks again), asked only for a
+in the rewriting the publication carries (the first query after a commit asks again; a
+publication that starts the rewriting anew, a rebuild or the rewriting switched on or the
+`owl2-dl` mode switched off, keeps the compiled schema and asks again), asked only for a
 reader of every graph (a restricted reader keeps the whole rewriting), and EXPLAIN counts
 the witnesses left out (`ql.realised`) and the questions asked (`ql.checks`). Bounded like
 the rewriting (§5), counted, not timed: at most 16 questions per query and 1,000,000

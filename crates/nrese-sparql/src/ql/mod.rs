@@ -226,13 +226,14 @@ pub struct QlReport<C = crate::Completeness> {
 pub struct QlRewriting {
     closure: Closure,
     limits: Limits,
-    cached: Mutex<Vec<Cached>>,
+    /// Shared with the rewritings made from this one ([`Self::without_probes`]).
+    cached: Arc<Mutex<Vec<Cached>>>,
     /// Whether the data has a witness's tree wherever it folds, per probe, for one
-    /// snapshot view (design §3).
+    /// snapshot view (design §3): this rewriting's own.
     realised: Mutex<(Option<SnapshotIdentity>, Probes)>,
     /// The latest commits' changes to memberships of class expressions
-    /// ([`Self::note_commit`]), oldest first, at most [`NOTES`].
-    notes: Mutex<std::collections::VecDeque<Note>>,
+    /// ([`Self::note_commit`]), oldest first, at most [`NOTES`]; shared as `cached` is.
+    notes: Arc<Mutex<std::collections::VecDeque<Note>>>,
 }
 
 /// Schemas compiled for different readers kept at once.
@@ -324,9 +325,23 @@ impl QlRewriting {
         Self {
             closure,
             limits: Limits::default(),
-            cached: Mutex::new(Vec::new()),
+            cached: Arc::default(),
             realised: Mutex::new((None, Probes::default())),
-            notes: Mutex::new(std::collections::VecDeque::new()),
+            notes: Arc::default(),
+        }
+    }
+
+    /// This rewriting with no answers of what the data has (design §3): its compiled schemas
+    /// and its notes of commits are shared with `self`, its answers are its own and none yet.
+    /// What a store's publication takes where the rewriting starts anew, while publications
+    /// made before keep `self` and its answers.
+    pub fn without_probes(&self) -> Self {
+        Self {
+            closure: self.closure,
+            limits: self.limits,
+            cached: Arc::clone(&self.cached),
+            realised: Mutex::new((None, Probes::default())),
+            notes: Arc::clone(&self.notes),
         }
     }
 
