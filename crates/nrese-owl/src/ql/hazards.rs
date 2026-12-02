@@ -89,17 +89,27 @@ pub enum Hazard {
 /// assertion of it (prp-npa2), disjoint data properties (prp-pdw, prp-adp), a hasValue
 /// (cls-hv2), a someValuesFrom (cls-svf1) or a qualified maximum (`owl:onDataRange`, which
 /// cls-maxqc1-4 don't read: [`Ontology::qualified_data_max`]) on it. `None`: the closure's
-/// answers don't rest on these.
+/// answers don't rest on these. The property a QL reason names: of several, the least by
+/// value ([`ReadView::least`]).
 pub fn reads_data_values(ontology: &Ontology) -> Option<Term> {
-    reads_data_values_within(ontology, &mut Poll::unstopped()).expect("never stops")
+    data_values(ontology, &mut Poll::unstopped(), true).expect("never stops")
 }
 
-/// [`reads_data_values`], each axiom and class expression a unit of `poll`'s. The property
-/// named is the least ([`ReadView::least`]) of the axioms' if any, else the qualified maximum's,
-/// else the expressions'.
+/// [`reads_data_values`] for the OWL 2 RL premise, which asks whether there is one: the first
+/// found, the scan stopped there, each axiom and class expression a unit of `poll`'s.
 pub(crate) fn reads_data_values_within(
     ontology: &ReadView,
     poll: &mut Poll<'_>,
+) -> Result<Option<Term>, Stop> {
+    data_values(ontology, poll, false)
+}
+
+/// The axioms' properties if any, else the qualified maximum's, else the expressions': the
+/// least of them by value where `least`, else the first found.
+fn data_values(
+    ontology: &ReadView,
+    poll: &mut Poll<'_>,
+    least: bool,
 ) -> Result<Option<Term>, Stop> {
     let mut found = Vec::new();
     for axiom in &ontology.axioms {
@@ -109,6 +119,9 @@ pub(crate) fn reads_data_values_within(
             Axiom::NegativeDataPropertyAssertion(p, ..) => found.push(*p),
             Axiom::DisjointDataProperties(ps) => found.extend(ps),
             _ => {}
+        }
+        if !least && !found.is_empty() {
+            return Ok(found.first().copied());
         }
     }
     if !found.is_empty() {
@@ -121,6 +134,9 @@ pub(crate) fn reads_data_values_within(
     for e in 0..classes.len() as u32 {
         poll.tick(1)?;
         if let ClassExpr::DataHasValue(p, _) | ClassExpr::DataSome(p, _) = *classes.get(e) {
+            if !least {
+                return Ok(Some(p));
+            }
             found.push(p);
         }
     }
