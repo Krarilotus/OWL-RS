@@ -8,6 +8,7 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
+use nrese_engine::quad::Permutation;
 use nrese_engine::{
     Admission, AssertedIdentity, GraphSelector, OwnState, QuadPattern, ReadModel, SharedState,
     Snapshot, SnapshotIdentity, TermId,
@@ -710,10 +711,11 @@ impl QlRewriting {
     }
 
     /// Brings entry `c`'s memberships forward to the published snapshot `state` gives, by
-    /// the noted `changes`: each expression they touch is read again, once, as a fresh read
-    /// reads it ([`member_of`]), and the TBox is compiled again where the membership
-    /// statement it holds changed, the compiler reading that statement (design §7). Its
-    /// `thing`, equality flag and `core` are the snapshot's.
+    /// the noted `changes`, in commit order: each change to an expression is replayed on
+    /// the membership the entry holds ([`replay`]), and an expression whose held member is
+    /// removed is read again, once, as a fresh read reads it ([`member_of`]). The TBox is
+    /// compiled again where the membership statement it holds changed, the compiler reading
+    /// that statement (design §7). Its `thing`, equality flag and `core` are the snapshot's.
     fn bring_forward(
         &self,
         state: &SharedState<'_>,
@@ -726,23 +728,35 @@ impl QlRewriting {
         let keep = |graph: u64| {
             access.is_none_or(|access| access.allows_id(snapshot, TermId::from_raw(graph)))
         };
-        // The expressions of the core the changes touch; a change to any other node is
-        // nothing the schema reads.
-        let mut touched: Vec<u64> = changes
-            .iter()
-            .map(|change| change.statement.triple[2])
-            .filter(|node| c.members.of.contains_key(node))
-            .collect();
-        #[cfg(any(test, all(feature = "witness", debug_assertions)))]
-        count(&EXPRESSIONS_WALKED, touched.len());
-        touched.sort_unstable();
-        touched.dedup();
+        // Each expression of the core the changes touch, with what a fresh read takes after
+        // them, `None` where only a scan says; a change to any other node is nothing the
+        // schema reads.
+        let mut replayed: HashMap<u64, Option<Member>> = HashMap::new();
+        for change in &changes {
+            let node = change.statement.triple[2];
+            let Some(&held) = c.members.of.get(&node) else {
+                continue;
+            };
+            #[cfg(any(test, all(feature = "witness", debug_assertions)))]
+            count(&EXPRESSIONS_WALKED, 1);
+            let next = match replayed.get(&node) {
+                Some(None) => continue,
+                Some(&Some(now)) => replay(snapshot, now, change, &keep),
+                None => replay(snapshot, held, change, &keep),
+            };
+            replayed.insert(node, next);
+        }
         // Read and compiled first, then written: a read that fails on the way (a panic the
         // server isolates) leaves the entry as it found it, never keyed to a TBox of other
         // memberships.
-        let read: HashMap<u64, Member> = touched
+        let read: HashMap<u64, Member> = replayed
             .into_iter()
-            .map(|node| (node, member_of(snapshot, node, &keep)))
+            .map(|(node, next)| {
+                (
+                    node,
+                    next.unwrap_or_else(|| member_of(snapshot, node, &keep)),
+                )
+            })
             .collect();
         // The membership statements are what the TBox reads of the memberships (design §7).
         let changed = read.iter().any(|(node, next)| {
@@ -1141,6 +1155,43 @@ impl Kept {
         let read = !reserved_individual(snapshot, &statement);
         Self { statement, read }
     }
+
+    /// Of two memberships, a fresh read takes the lower ([`member_of`]): one the OWL reader
+    /// reads before a reserved name's, then the first in [`MEMBER_ORDER`].
+    fn precedence(&self) -> (bool, [u64; 4]) {
+        let [s, p, o] = self.statement.triple;
+        let components = [s, p, o, self.statement.graph];
+        (!self.read, MEMBER_ORDER.order().map(|i| components[i]))
+    }
+}
+
+/// The order [`member_of`] meets an expression's members in: its scan of `(?, rdf:type,
+/// expression, any graph)` is sorted by this permutation's key, so by individual, then by
+/// graph.
+const MEMBER_ORDER: Permutation = Permutation::Posg;
+
+/// What a fresh read takes of an expression's members ([`member_of`]) after `change`, from
+/// `now`, what it took before; `None` where only a scan says: the member taken removed, or
+/// a member removed where none was taken. A member in a graph `keep` leaves out changes
+/// nothing; an added one is taken where it comes first ([`Kept::precedence`]); another
+/// one removed leaves the one taken.
+fn replay(
+    snapshot: &Snapshot,
+    now: Member,
+    change: &MembershipChange,
+    keep: &dyn Fn(u64) -> bool,
+) -> Option<Member> {
+    if !keep(change.statement.graph) {
+        return Some(now);
+    }
+    match (change.added, now) {
+        (true, _) => {
+            let added = Kept::of(snapshot, change.statement);
+            Some(now.into_iter().chain([added]).min_by_key(Kept::precedence))
+        }
+        (false, Some(now)) if now.statement != change.statement => Some(Some(now)),
+        (false, _) => None,
+    }
 }
 
 /// The schema without its memberships, sorted, in every graph; and the class expressions
@@ -1247,17 +1298,17 @@ fn expressions_of(snapshot: &Snapshot, core: &[nrese_owl::Statement]) -> Vec<u64
 
 /// The membership the schema reads of class expression `node` (design §7: individuals
 /// asserted to be in it have anonymous individuals of their own): one `rdf:type`
-/// statement in a graph `keep` admits, the first whose individual the OWL reader keeps;
-/// failing that, the first, a reserved name's (`rdf:type a _:e`), which the reader leaves
-/// out and reports ([`Kept`]); `None` without one. The statement itself reaches the
-/// compiled TBox (a warning names the first class assertion in axiom order), so a kept
-/// schema holds the one this picks.
+/// statement in a graph `keep` admits, the first in [`MEMBER_ORDER`] whose individual the
+/// OWL reader keeps; failing that, the first, a reserved name's (`rdf:type a _:e`), which
+/// the reader leaves out and reports ([`Kept`]); `None` without one. The statement itself
+/// reaches the compiled TBox (a warning names the first class assertion in axiom order), so
+/// a kept schema holds the one this picks ([`replay`]).
 fn member_of(snapshot: &Snapshot, node: u64, keep: &dyn Fn(u64) -> bool) -> Member {
     #[cfg(any(test, all(feature = "witness", debug_assertions)))]
     count(&MEMBER_SCANS, 1);
     let rdf_type = iri(snapshot, RDF, "type")?;
     let mut kept = snapshot
-        .quads_for_pattern_in(
+        .scan_sorted_in(
             ReadModel::Asserted,
             &QuadPattern {
                 subject: None,
@@ -1265,7 +1316,9 @@ fn member_of(snapshot: &Snapshot, node: u64, keep: &dyn Fn(u64) -> bool) -> Memb
                 object: Some(TermId::from_raw(node)),
                 graph: GraphSelector::Any,
             },
+            MEMBER_ORDER,
         )
+        .expect("the asserted stack keeps POSG")
         .inspect(|_| {
             #[cfg(any(test, all(feature = "witness", debug_assertions)))]
             count(&MEMBER_ROWS, 1);
