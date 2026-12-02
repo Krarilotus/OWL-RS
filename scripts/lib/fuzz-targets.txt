@@ -4,8 +4,8 @@
 # the target (else its --memory-mib). The one list: scripts/fuzz-campaign.sh (many seeds, hours),
 # the push tier of scripts/check.sh (a few seeds, for the crates a push changes) and
 # scripts/seed-sweep.py (a range of seeds) read it. Add a line with the test; the suite's contract
-# (benches/suite/tests/test_fuzz_targets.py) refuses a file that reads the variable in a target
-# with no line, and a line whose test is gone.
+# (benches/suite/tests/test_fuzz_targets.py) refuses a test that draws from the variable, directly or
+# through a function of its target, with no line, and a line naming no test of its target.
 #
 # Tests that read the variable but are not run here, each with its reason (the contract reads these):
 # not run: nrese-store:it:dl::outside::dl_answers_agree_with_outside_reasoners - ignored: it needs the DL kit's reference reasoners (benches/reasoning/dl/outside.sh)
@@ -13,6 +13,7 @@
 # not run: nrese-owl:justifications:the_enumeration_equals_a_brute_force_mus_enumerator - its cases are fixed: the variable only widens them, as the nightly tier does
 # not run: nrese-store:it:ql_rewriting_tests::rewritten_answers_are_the_certain_answers_of_random_ql_cases - its stream is NRESE_QL_SEED's: the variable only widens it, as the nightly tier does
 # not run: nrese-store:it:ql_rewriting_tests::negation_and_exists_answer_as_the_chase - its stream is NRESE_QL_SEED's: the variable only widens it, as the nightly tier does
+# not run: nrese-shacl:it:change_differential::matrix - its rows are fixed: the variable only goes into the replay command it prints
 nrese-dl:bounds:fuzz::u1_is_a_model_when_clash_free_and_contains_l
 nrese-dl:classify:taxonomies_equal_brute_force
 nrese-dl:classify:types_equal_brute_force
@@ -93,3 +94,4 @@ nrese-store:it:mutation_pipeline_tests::owl2_rl_commits_keep_the_inferred_stack_
 nrese-store:it:session_schedule_tests::replayed_schedules_match_atomic_commits_and_private_pending_writes
 nrese-store:lib:dl::query::cancellation_tests::a_kept_record_marks_a_pending_read_as_its_own_ontology_does
 nrese-store:lib:dl::query::cancellation_tests::the_mark_by_the_indexes_is_the_mark_of_the_whole_ontology_on_random_stores
+nrese-store:lib:mutation::pipeline::prepare_tests::equivalence::prepared_writes_replay_seeded_histories_against_rematerialisation

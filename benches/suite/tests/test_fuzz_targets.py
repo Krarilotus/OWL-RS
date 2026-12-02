@@ -1,34 +1,35 @@
 """The one list of seeded tests (scripts/lib/fuzz-targets.txt), which the push tier's seeds step, the
 fuzz campaign and the seed sweep read.
 
-Spec (the seeds-list package, form accepted 2 Dec 2026): the list is the one list of every test that
-draws its cases from NRESE_FUZZ_SEED; the seed sweep reads it; a suite contract checks that every file
-reading the variable has an entry for its crate and target, a test it reads it in but doesn't run
-named with its reason (`# not run: crate:target:path - reason`). A line names its test by its whole
-path: a line whose test is gone selects nothing, and one whose filter also matches a test the list
-doesn't name runs that test on every seed. What this reads is the test's name in its target, not its
-module path: a test moved to another module or file under its old name is not seen here.
+Spec (the seeds list, the master's form of 2 Dec 2026 and his ruling of 11:47): the list and the code
+cannot drift. Every test that draws from NRESE_FUZZ_SEED, directly or through a function of its target,
+has a line, or a `# not run: crate:target:path - reason` line saying why it isn't run. Every line names
+a test of its target by its libtest path, so a line whose test moved or was renamed fails here instead
+of selecting nothing; and no line's filter (a substring, to libtest and nextest) selects a test the
+list doesn't name. Which tests draw from the seed: seeded_tests.py.
 
 Run: python benches/suite/tests/isolation.py discover -s benches/suite/tests -p test_fuzz_targets.py
 An assertion tagged `SPEC <tag>` states the behaviour its test is for.
 """
 import re
-import tomllib
+import shutil
+import tempfile
 import unittest
-from functools import lru_cache
 from pathlib import Path
 
+import seeded_tests
+
 ROOT = Path(__file__).resolve().parents[3]
-READS = ("scripts/lib/fuzz-targets.txt", "crates/**/*.rs", "crates/**/Cargo.toml")
+READS = ("scripts/lib/fuzz-targets.txt", "crates/**/*.rs", "crates/**/Cargo.toml",
+         "benches/suite/tests/seeded_tests.py")
 
 NOT_RUN = re.compile(r"^# not run: (\S+) - (\S.*)$")
-READ = re.compile(r'"NRESE_FUZZ_SEED"')
 
 
-def listed() -> tuple[list[tuple[str, str, str]], dict[tuple[str, str, str], str]]:
-    """The list's lines (crate, target, path) and its tests not run, with their reasons."""
+def listed(text: str) -> tuple[list[tuple[str, str, str]], dict[tuple[str, str, str], str]]:
+    """A list's lines (crate, target, path) and its tests not run, with their reasons."""
     run, not_run = [], {}
-    for line in (ROOT / "scripts" / "lib" / "fuzz-targets.txt").read_text(encoding="utf-8").splitlines():
+    for line in text.splitlines():
         if m := NOT_RUN.match(line):
             not_run[tuple(m[1].split(":", 2))] = m[2]
         elif line.strip() and not line.startswith("#"):
@@ -36,65 +37,107 @@ def listed() -> tuple[list[tuple[str, str, str]], dict[tuple[str, str, str], str
     return run, not_run
 
 
-@lru_cache(maxsize=None)
-def package(crate_dir: Path) -> str | None:
-    manifest = tomllib.loads((crate_dir / "Cargo.toml").read_text(encoding="utf-8"))
-    return manifest.get("package", {}).get("name")
-
-
-def place(path: Path) -> tuple[str, str] | None:
-    """A Rust source's crate (its Cargo.toml's package) and test target: `lib` under src/, the
-    integration test under tests/ (tests/<t>.rs or tests/<t>/...); None elsewhere."""
-    crate_dir = next((d for d in path.parents if (d / "Cargo.toml").is_file()), None)
-    if crate_dir is None or not (name := package(crate_dir)):
-        return None
-    parts = path.relative_to(crate_dir).parts
-    if len(parts) > 1 and parts[0] == "src":
-        return name, "lib"
-    if len(parts) > 1 and parts[0] == "tests":
-        return name, Path(parts[1]).stem
-    return None
-
-
-@lru_cache(maxsize=None)
-def placed() -> dict[Path, tuple[str, str] | None]:
-    """Every Rust source under crates/ with its crate and target."""
-    return {p: place(p) for p in sorted(ROOT.glob("crates/**/*.rs"))}
-
-
-def sources(crate: str, target: str) -> list[Path]:
-    """The Rust sources of a crate's target (`lib` or an integration test)."""
-    return [p for p, where in placed().items() if where == (crate, target)]
+def problems(root: Path, text: str) -> dict[str, list[str]]:
+    """What the contract refuses in a tree and a list, each as crate:target:path: `missing`, a test drawing
+    from the seed with neither a line nor a reason; `dead`, a line naming no test of its target; `also`, a
+    test a line's filter selects that the list doesn't name."""
+    run, not_run = listed(text)
+    seeded_tests.code_of.cache_clear()  # the sources as they are now
+    tests = {(crate, target): seeded_tests.tests_of(d, target)
+             for crate, d in seeded_tests.crate_dirs(root).items() for target in seeded_tests.targets(d)}
+    named = set(run) | set(not_run)
+    out = {"missing": [], "dead": [], "also": []}
+    for (crate, target), found in sorted(tests.items()):
+        out["missing"] += [f"{crate}:{target}:{t.path}" for t in found
+                           if t.seeded and (crate, target, t.path) not in named]
+    for crate, target, path in [*run, *not_run]:
+        found = tests.get((crate, target), [])
+        if path not in {t.path for t in found}:
+            out["dead"].append(f"{crate}:{target}:{path}")
+        elif (crate, target, path) in set(run):
+            out["also"] += [f"{crate}:{target}:{t.path} (by {path})" for t in found
+                            if path in t.path and t.path != path and (crate, target, t.path) not in set(run)]
+    return out
 
 
 class FuzzTargets(unittest.TestCase):
-    def test_every_file_that_reads_the_seed_has_a_line_for_its_target(self):
-        run, not_run = listed()
-        targets = {(c, t) for c, t, _ in run} | {(c, t) for c, t, _ in not_run}
-        missing = []
-        for path, where in placed().items():
-            if READ.search(path.read_text(encoding="utf-8")) and where not in targets:
-                missing.append(f"{path.relative_to(ROOT).as_posix()} ({where and ':'.join(where)})")
-        self.assertEqual(missing, [], "SPEC every file reading NRESE_FUZZ_SEED has a line for its crate and target")
+    """The list at this tree."""
 
-    def test_every_line_names_one_test_of_its_target(self):
-        run, not_run = listed()
-        by_target: dict[tuple[str, str], set[str]] = {}
-        for crate, target, path in run:
-            by_target.setdefault((crate, target), set()).add(path.rsplit("::", 1)[-1])
-        functions: dict[tuple[str, str], set[str]] = {}
-        for crate, target, path in [*run, *not_run]:
-            with self.subTest(f"{crate}:{target}:{path}"):
-                names = functions.setdefault((crate, target), {
-                    n for p in sources(crate, target) for n in re.findall(r"\bfn (\w+)", p.read_text(encoding="utf-8"))})
-                name = path.rsplit("::", 1)[-1]
-                self.assertIn(name, names, "SPEC a line names a test of its target")
-                # libtest and nextest match a substring of the test's path: another test whose name holds
-                # this one (begins with it, behind the line's module path) is run too, which is right
-                # only when the list names it as well.
-                also = [n for n in names if n != name and (n.startswith(name) if "::" in path else name in n)]
-                self.assertEqual(sorted(set(also) - by_target.get((crate, target), set())), [],
-                                 "SPEC a line selects only tests the list names")
+    @classmethod
+    def setUpClass(cls):
+        cls.found = problems(ROOT, (ROOT / "scripts" / "lib" / "fuzz-targets.txt").read_text(encoding="utf-8"))
+
+    def test_every_test_that_draws_from_the_seed_has_a_line_or_a_reason(self):
+        self.assertEqual(self.found["missing"], [], "SPEC every seeded test has a line or a not-run reason")
+
+    def test_every_line_names_a_test_of_its_target(self):
+        self.assertEqual(self.found["dead"], [], "SPEC a line names a test, by its libtest path")
+
+    def test_a_line_selects_only_tests_the_list_names(self):
+        self.assertEqual(self.found["also"], [], "SPEC a line's filter selects only tests the list names")
+
+
+PLANTED = '''
+
+#[test]
+fn a_planted_test_drawing_through_the_generator() {
+    let mut next = rng(7);
+    assert!(next(3) < 3);
+}
+
+#[test]
+fn a_planted_test_reading_the_seed() {
+    let seed = std::env::var("NRESE_FUZZ_SEED").unwrap_or_default();
+    assert!(seed.len() < 100);
+}
+
+#[test]
+fn a_planted_test_with_fixed_cases() {
+    // NRESE_FUZZ_SEED is not read here: "NRESE_FUZZ_SEED" in a comment.
+    let cases = ["NRESE_FUZZ_SEED_NOT"];
+    assert_eq!(cases.len(), 1);
+}
+'''
+
+
+class Planted(unittest.TestCase):
+    """The contract over a copy of nrese-reasoner (its fifteen lines) changed as a commit could change it."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory(prefix="fuzz-targets-")
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        crate = self.root / "crates" / "nrese-reasoner"
+        shutil.copytree(ROOT / "crates" / "nrese-reasoner" / "src", crate / "src")
+        shutil.copyfile(ROOT / "crates" / "nrese-reasoner" / "Cargo.toml", crate / "Cargo.toml")
+        self.crate = crate
+        self.list = "\n".join(line for line in (ROOT / "scripts" / "lib" / "fuzz-targets.txt")
+                              .read_text(encoding="utf-8").splitlines() if line.startswith("nrese-reasoner:"))
+
+    def test_a_new_seeded_test_in_a_listed_target_is_refused_until_it_has_a_line(self):
+        """The list's gap of 2 Dec: a target with lines took any new seeded test as covered."""
+        self.assertEqual(problems(self.root, self.list), {"missing": [], "dead": [], "also": []})
+        with open(self.crate / "src" / "tests" / "mod.rs", "a", encoding="utf-8") as f:
+            f.write(PLANTED)
+        found = problems(self.root, self.list)
+        self.assertEqual(found["missing"], ["nrese-reasoner:lib:tests::a_planted_test_drawing_through_the_generator",
+                                            "nrese-reasoner:lib:tests::a_planted_test_reading_the_seed"],
+                         "SPEC a new test drawing from the seed, directly or through a helper, needs its line")
+        with_lines = self.list + "\n" + "\n".join(f"nrese-reasoner:lib:tests::a_planted_test_{n}" for n in
+                                                 ("drawing_through_the_generator", "reading_the_seed"))
+        self.assertEqual(problems(self.root, with_lines)["missing"], [])
+
+    def test_a_line_whose_test_moved_is_refused(self):
+        """A test moved to another module keeps its name: its old line would select nothing."""
+        source = self.crate / "src" / "graph_sets.rs"
+        text = source.read_text(encoding="utf-8")
+        self.assertEqual(text.count("\nmod tests {"), 1)
+        source.write_text(text.replace("\nmod tests {", "\nmod moved {"), encoding="utf-8")
+        found = problems(self.root, self.list)
+        self.assertEqual(found["dead"], ["nrese-reasoner:lib:graph_sets::tests::support_sets_give_the_closure_of_each_set_of_graphs",
+                                         "nrese-reasoner:lib:graph_sets::tests::updates_equal_recomputation"],
+                         "SPEC a line naming no test of its target is refused")
+        self.assertIn("nrese-reasoner:lib:graph_sets::moved::updates_equal_recomputation", found["missing"])
 
 
 if __name__ == "__main__":
