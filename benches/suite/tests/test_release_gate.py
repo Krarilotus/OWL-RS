@@ -694,7 +694,7 @@ class Rounds(unittest.TestCase):
                     patch.object(gate_module, "checkout_rev", lambda checkout, cand, harness: harness), \
                     patch.object(gate_module.hosts_registry, "write_job",
                                  side_effect=lambda path, text, checkout, jobs: written.extend(jobs) or path), \
-                    contextlib.redirect_stdout(io.StringIO()):
+                    contextlib.redirect_stdout(io.TextIOWrapper(io.BytesIO(), encoding="utf-8")):
                 self.assertEqual(gate_module.main(), 0)
         self.assertEqual([j["id"] for j in written], ["rg-a-confirm2"], "SPEC the family's pending row gets its round")
         self.assertEqual(written[0]["steps"][1][2:], ["plan-cases", "lab-olympics"])
@@ -2805,9 +2805,10 @@ echo '{{"run": ["lab-olympics"]}}' > "$GATE/plan.json"
     def test_report_writes_markdown_and_json(self):
         with tempfile.TemporaryDirectory() as tmp:
             directory = Path(tmp)
-            for p in passes():
+            seeds, context = seeded()
+            for p in passes(layouts=seeds):
                 (directory / p["path"]).write_text(json.dumps(p["report"]), encoding="utf-8")
-            summary = run_gate(gate_module.load_passes(directory))
+            summary = run_gate(gate_module.load_passes(directory), context=context)
             text = gate_module.render(summary)
             self.assertIn("**PASSED.**", text)
             self.assertIn("## Against main", text)

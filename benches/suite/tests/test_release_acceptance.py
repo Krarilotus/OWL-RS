@@ -1210,7 +1210,7 @@ class Tradeoffs(Scratch):
 
         def factor(loss, n):
             # n: the pass number, six a block (three sides, two runs each; fixtures.passes).
-            return loss[(n - 1) // 6] if isinstance(loss, tuple) else fixtures.worse(loss, n)
+            return loss[(n - 1) // 6 % len(loss)] if isinstance(loss, tuple) else fixtures.worse(loss, n)
 
         def records_of(loss, win):
             def records(side, n):

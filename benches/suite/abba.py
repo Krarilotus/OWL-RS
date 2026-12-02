@@ -640,7 +640,8 @@ def report(family: dict, rounds: list[Path]) -> tuple[int, str, dict]:
     if errors := rg.round_input_errors(parts):
         out.update(exit=NO_VERDICT, rounds_errors=errors)
         return NO_VERDICT, "\n".join([*lines, "**No verdict** (exit 3).", *errors]), out
-    decided = rg.decide(parts)
+    # About these two builds (GATE_LAYOUT_SEEDS 1): its rounds re-time them, so a round needs no layouts of its own.
+    decided = rg.decide(parts, fresh_layouts=False)
     out["decided"] = {k: decided[k] for k in ("losses", "pending", "m")}
     # A hypothesis the gate didn't test in some round, for its stated reason: no part of a pass
     # (every hypothesis untested, decided over none, read "no loss"); the

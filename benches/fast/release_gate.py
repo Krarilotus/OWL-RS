@@ -783,7 +783,7 @@ def block_step(gate_: list[str], n: int, harness: str, layout: int, plan_: str |
             *(f"{side}={revs[side]}" for side in ("base", "main", "cand"))]
 
 
-def decide(parts: list[list[dict]]) -> dict:
+def decide(parts: list[list[dict]], fresh_layouts: bool = True) -> dict:
     """Every declared hypothesis of every timed part through its rounds: its p-value per round and the
     split rule over the whole family (gatestats.split_rule: round 1 screens, a later round decides alone).
     `losses`: rejected (blocks unless an approved trade-off covers it); `pending`: a round that could still
@@ -792,7 +792,8 @@ def decide(parts: list[list[dict]]) -> dict:
     too, not dropped); `undecided`: neither rejected nor bounded below CLEARANCE_PERCENT, which no pass
     says is no loss. Only fresh rounds decide (condition (a) of the method note): a later round that times
     fewer than two layouts, or a layout an earlier round of its part timed, is in `stale` and decides
-    nothing; its rows wait for a fresh one."""
+    nothing; its rows wait for a fresh one. FRESH_LAYOUTS false: a comparison of two given builds (A-B-B-A,
+    one layout by design), whose rounds re-time those builds and say nothing of the code's other layouts."""
     family, rounds_p, where, untested, resolution, tested, stale = [], {}, {}, {}, {}, set(), []
     for i, rounds in enumerate(parts):
         declared = rounds[0].get("family") or list(rounds[0].get("pvalues", {}))
@@ -800,7 +801,7 @@ def decide(parts: list[list[dict]]) -> dict:
         fresh, seen = rounds[:1], set(round_seeds(rounds[0].get("context") or {}))
         for k, report in enumerate(rounds[1:], start=2):
             seeds = set(round_seeds(report.get("context") or {}))
-            why = ("one layout" if len(seeds) < 2 else
+            why = ("" if not fresh_layouts else "one layout" if len(seeds) < 2 else
                    f"layouts {', '.join(map(str, sorted(seeds & seen)))} an earlier round timed" if seeds & seen else "")
             seen |= seeds
             if why:
