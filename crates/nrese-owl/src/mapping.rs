@@ -244,6 +244,11 @@ pub struct OntologyData<A: ?Sized> {
     /// The first list cell a statement outside its list names; the OWL 2 RL rules may equate
     /// it and read sequences the graph doesn't write.
     pub list_cell_outside: Option<Term>,
+    /// The IRI of each term of the statements read that is one, by id: the value by which the
+    /// QL hazards choose which term a reason names, the same in every load order. Read only
+    /// for the QL TBox ([`read_with_disjoint_reading`]); `None` where it wasn't, and the
+    /// hazards then follow the id order.
+    pub iris: Option<BTreeMap<Term, String>>,
     /// The assertion representation, stored in the axiom list when this is `()`.
     pub assertions: A,
 }
@@ -286,9 +291,37 @@ impl BuiltinProperties {
     }
 }
 
+/// The order in which a choice among terms is made ([`OntologyData::term_key`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum TermKey<'a> {
+    /// By IRI ([`OntologyData::iris`] read).
+    Iri(&'a str),
+    /// By id ([`OntologyData::iris`] not read).
+    Id(Term),
+    /// A term without an IRI where they were read (a blank node): after every IRI, and never
+    /// named.
+    Anonymous(Term),
+}
+
 impl<A: AssertionEvidence + ?Sized> OntologyData<A> {
     pub fn folded_assertions(&self) -> Option<&FoldedAssertions> {
         self.assertions.folded()
+    }
+
+    /// Where a term stands in a choice among terms: by its IRI where [`Self::iris`] was read,
+    /// the same in every load order; by id where it wasn't.
+    pub(crate) fn term_key(&self, t: Term) -> TermKey<'_> {
+        match &self.iris {
+            None => TermKey::Id(t),
+            Some(iris) => iris
+                .get(&t)
+                .map_or(TermKey::Anonymous(t), |iri| TermKey::Iri(iri)),
+        }
+    }
+
+    /// The least of `terms` by [`Self::term_key`].
+    pub(crate) fn least(&self, terms: impl IntoIterator<Item = Term>) -> Option<Term> {
+        terms.into_iter().min_by_key(|&t| self.term_key(t))
     }
 
     pub fn class(&self, id: ExprId) -> &ClassExpr {
@@ -327,6 +360,7 @@ impl<A: AssertionEvidence + ?Sized> OntologyData<A> {
             qualified_data_max,
             rules_unread,
             list_cell_outside,
+            iris,
         } = self;
         Ok(Self {
             classes: classes.cloned_within(poll)?,
@@ -349,6 +383,10 @@ impl<A: AssertionEvidence + ?Sized> OntologyData<A> {
             qualified_data_max: *qualified_data_max,
             rules_unread: *rules_unread,
             list_cell_outside: *list_cell_outside,
+            iris: iris
+                .as_ref()
+                .map(|iris| poll.collect(iris.iter().map(|(&t, iri)| (t, iri.clone()))))
+                .transpose()?,
         })
     }
 
@@ -426,14 +464,28 @@ pub fn read_beside(statements: &[Statement], beside: &[Statement], terms: &dyn T
     read_rdf(statements, beside, terms, false, DisjointReading::Canonical)
 }
 
-/// Reads as in [`read`] (a stored ontology, membership checked), with the given reading of repeated disjoint operands.
+/// Reads as in [`read`] (a stored ontology, membership checked), with the given reading of
+/// repeated disjoint operands, for the QL TBox: with the IRI of each term of the statements
+/// ([`Ontology::iris`]), by which its hazards name a term.
 pub fn read_with_disjoint_reading(
     statements: &[Statement],
     beside: &[Statement],
     terms: &dyn Terms,
     disjoint_reading: DisjointReading,
 ) -> Ontology {
-    read_rdf(statements, beside, terms, true, disjoint_reading)
+    let mut ontology = read_rdf(statements, beside, terms, true, disjoint_reading);
+    let mut iris = BTreeMap::new();
+    for statement in statements.iter().chain(beside) {
+        for &t in &statement.triple {
+            if let std::collections::btree_map::Entry::Vacant(entry) = iris.entry(t)
+                && let Some(iri) = terms.iri_text(t)
+            {
+                entry.insert(iri);
+            }
+        }
+    }
+    ontology.iris = Some(iris);
+    ontology
 }
 
 fn read_rdf(
@@ -3256,6 +3308,7 @@ impl<'a> Reader<'a> {
             qualified_data_max: self.qualified_data_max,
             rules_unread: self.rules_unread,
             list_cell_outside: self.list_cell_outside,
+            iris: None,
         };
         complete(&mut ontology, self.terms, membership, poll)?;
         Ok((ontology, self.context))

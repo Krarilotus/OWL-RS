@@ -7,7 +7,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 
 use super::tbox::{Basic, Type};
 use crate::diagnostics::Diagnostic;
-use crate::mapping::{Ontology, ReadView};
+use crate::mapping::{Ontology, ReadView, TermKey};
 use crate::model::{Axiom, Characteristic, ClassExpr, ExprId, Term};
 use crate::poll::Poll;
 use nrese_exec::Stop;
@@ -57,6 +57,9 @@ pub enum Hazard {
     /// are complete only for that profile, so named individuals may miss its conclusions
     /// (I24c).
     OutsideProfile(Term),
+    /// [`Self::OutsideProfile`] where the only term to name it by is an anonymous individual
+    /// (a blank node), which a reason never names: its label is the store's.
+    OutsideProfileAnonymous,
     /// An axiom outside the profile, as [`Self::OutsideProfile`], that equates individuals
     /// and names no term: global, which needs none.
     Equating,
@@ -165,7 +168,7 @@ impl Hazard {
             | Self::OutsideProfile(t)
             | Self::DataValues(t)
             | Self::Unread(t) => t,
-            Self::Equating | Self::LeftOut(_) => return None,
+            Self::OutsideProfileAnonymous | Self::Equating | Self::LeftOut(_) => return None,
         })
     }
 
@@ -211,6 +214,11 @@ impl Hazard {
             }
             Self::OutsideProfile(_) => {
                 format!("an axiom on {t} outside the profile whose rules the closure applies")
+            }
+            Self::OutsideProfileAnonymous => {
+                "an axiom outside the profile whose rules the closure applies, on an anonymous \
+                 individual"
+                    .to_owned()
             }
             Self::Equating => "an axiom outside the profile equates individuals".to_owned(),
             Self::LeftOut(d) => format!(
@@ -380,6 +388,30 @@ impl Collect<'_> {
                 self.found.push(Hazard::Cardinality(*p));
             }
         }
+    }
+}
+
+/// [`Hazard::OutsideProfile`] on `t`; [`Hazard::OutsideProfileAnonymous`] where `t` is an
+/// anonymous individual ([`TermKey::Anonymous`]), which a reason never names.
+fn outside_profile(o: &Ontology, t: Term) -> Hazard {
+    match o.term_key(t) {
+        TermKey::Anonymous(_) => Hazard::OutsideProfileAnonymous,
+        _ => Hazard::OutsideProfile(t),
+    }
+}
+
+/// A hazard's place in a choice among hazards: the term it names by value
+/// ([`Ontology::term_key`]), one that names none after every one that names one.
+fn hazard_key(o: &Ontology, h: Hazard) -> (bool, Option<TermKey<'_>>) {
+    let t = h.term();
+    (t.is_none(), t.map(|t| o.term_key(t)))
+}
+
+/// The lesser of `current` and `h` by [`hazard_key`]; `current` on a tie.
+fn least_hazard(o: &Ontology, current: Option<Hazard>, h: Hazard) -> Hazard {
+    match current {
+        Some(c) if hazard_key(o, c) <= hazard_key(o, h) => c,
+        _ => h,
     }
 }
 
@@ -642,12 +674,13 @@ fn hazards_with_rules(
                 // OWL 2 QL asserts named classes only (OWL 2 Profiles §3.2.5), and the
                 // rewriting answers a class through its named subclasses: where the
                 // closure's rules don't apply the expression, any read may miss what it
-                // entails, a contradiction included. Named by the expression's first term,
-                // which no change of its members alone changes.
+                // entails, a contradiction included. Named by the expression's least term by
+                // value ([`Ontology::least`]), which neither a change of its members alone nor
+                // the load order changes; the least such axiom's is the global one.
                 if !(rl && crate::profile::rl_super(o, *c)) {
-                    let named = expr_terms(*c).first().copied().unwrap_or(*a);
-                    let hazard = Hazard::OutsideProfile(named);
-                    asserted_outside.get_or_insert(hazard);
+                    let named = o.least(expr_terms(*c)).unwrap_or(*a);
+                    let hazard = outside_profile(o, named);
+                    asserted_outside = Some(least_hazard(o, asserted_outside, hazard));
                     constructs.insert(hazard);
                 }
                 let mut roles = Vec::new();
@@ -796,17 +829,18 @@ fn hazards_with_rules(
         let equating =
             equating_properties.get_or_insert_with(|| crate::profile::equating_properties(o));
         let equality = crate::profile::concludes_equality(o, axiom, equating);
-        // A conclusion that equates may name no term of its own (`∀R.{a}`, `C ⊑ {a}`): its
-        // hazard is global, named by any term of the axiom.
-        let name = match concluded.first() {
-            Some(&t) => Some(t),
+        // Named by its least concluded term by value ([`Ontology::least`]). A conclusion that
+        // equates may name no term of its own (`∀R.{a}`, `C ⊑ {a}`): its hazard is global,
+        // named by the least term of the axiom ([`crate::profile::label`]).
+        let name = match o.least(concluded.iter().copied()) {
+            Some(t) => Some(t),
             None if equality => crate::profile::label(o, axiom),
             None => None,
         };
         // An equating axiom is global whether or not a term names it: a global hazard
         // reaches every term.
         if equality && outside_global.is_none() {
-            outside_global = Some(name.map_or(Hazard::Equating, Hazard::OutsideProfile));
+            outside_global = Some(name.map_or(Hazard::Equating, |t| outside_profile(o, t)));
         }
         let Some(first) = name else {
             if equality {
@@ -814,7 +848,7 @@ fn hazards_with_rules(
             }
             continue;
         };
-        let h = Hazard::OutsideProfile(first);
+        let h = outside_profile(o, first);
         if !described[i] {
             constructs.insert(h);
         }
