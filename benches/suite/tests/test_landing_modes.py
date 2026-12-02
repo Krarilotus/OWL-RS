@@ -188,18 +188,19 @@ class LandingPlans(PlanningFixtures):
         self.assertIn("no product change: nothing to time", plan.splitlines())
 
     # Spec: design §3 D5. Two blocks are refused for three layouts. Six cover each layout twice.
+    # Seeds 2-4 here: seed 1, the plain build, is never among several seeds (part 2b).
     def test_blocks_must_cover_every_layout_evenly(self):
-        job, reason = self.plan(blocks=2, layouts=[1, 2, 3])
+        job, reason = self.plan(blocks=2, layouts=[2, 3, 4])
         self.assertIsNone(job, reason)
         self.assertIn("multiple", reason)
-        job, plan = self.plan(blocks=6, layouts=[1, 2, 3])
-        self.assertEqual(job and [s[5] for s in timed_steps(job)], ["1", "2", "3", "1", "2", "3"], plan)
+        job, plan = self.plan(blocks=6, layouts=[2, 3, 4])
+        self.assertEqual(job and [s[5] for s in timed_steps(job)], ["2", "3", "4", "2", "3", "4"], plan)
 
     # Spec: fix pass 2 H4. With three distinct timed sides, four requested blocks round to six
     # before the planner checks that the schedule covers all three layouts.
     def test_layout_validation_uses_the_rounded_block_count(self):
-        job, reason = self.plan(blocks=4, layouts=[1, 2, 3], main=REVS["main"])
-        self.assertEqual(job and [s[5] for s in timed_steps(job)], ["1", "2", "3", "1", "2", "3"], reason)
+        job, reason = self.plan(blocks=4, layouts=[2, 3, 4], main=REVS["main"])
+        self.assertEqual(job and [s[5] for s in timed_steps(job)], ["2", "3", "4", "2", "3", "4"], reason)
 
     # Spec: fix pass 1 R2. A request for zero blocks is refused before it produces a build plan.
     def test_zero_blocks_are_refused(self):
@@ -209,7 +210,7 @@ class LandingPlans(PlanningFixtures):
 
     # Spec: fix pass 1 R3. The preparation-only revision builds once even when timed sides use three layouts.
     def test_only_timed_revisions_build_extra_layouts(self):
-        job, plan = self.plan(blocks=6, layouts=[1, 2, 3])
+        job, plan = self.plan(blocks=6, layouts=[2, 3, 4])
         self.assertIsNotNone(job, plan)
         bash = fixture_bash()
         self.assertTrue(bash, "the generated build step requires bash")
@@ -223,7 +224,7 @@ class LandingPlans(PlanningFixtures):
             result = subprocess.run([bash, *step[1:]], cwd=tmp, text=True, capture_output=True, check=True,
                                     env={**os.environ, **job["env"], "PATH": path})
         self.assertCountEqual(result.stdout.splitlines(),
-                              [f"{REVS['base']} 1,2,3", f"{REVS['cand']} 1,2,3", f"{HARNESS} 1"])
+                              [f"{REVS['base']} 2,3,4", f"{REVS['cand']} 2,3,4", f"{HARNESS} 1"])
 
     # Spec: slice 2 §1 preserves the legacy two-side uncalibrated plan and its step order.
     def test_no_mode_preserves_the_legacy_plan(self):
