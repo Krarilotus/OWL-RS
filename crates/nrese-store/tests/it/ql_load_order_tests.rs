@@ -35,22 +35,36 @@ fn the_hidden_graph_loaded_first_or_last_tells_the_reader_the_same() {
 }
 
 /// Spec: a completeness reason names no blank node: a blank node's label is the store's, and
-/// which blank node an axiom has first follows the load order. Here an anonymous individual
-/// is asserted into an enumeration, an expression with no class or property of its own.
+/// which blank node an axiom has first follows the load order. Each case asserts an
+/// individual into an expression with no class or property of its own, so a reason can name
+/// only an individual: a named one in an enumeration, an anonymous one in an enumeration, and
+/// an anonymous one in a complement.
 #[test]
 fn a_reason_never_names_a_blank_node() {
-    let store = store("_:x a [ a owl:Class ; owl:oneOf ( :i ) ] .\n:b a :X .");
-    let text = told(&store, "SELECT ?x WHERE { ?x a :X }", ReadScope::All);
-    eprintln!("{text}");
-    let reasons: Vec<&str> = text
-        .lines()
-        .filter(|line| line.trim_start().starts_with("reason") || line.contains("ql reason"))
-        .collect();
-    assert!(
-        !reasons.is_empty(),
-        "setup: the case must give a reason:\n{text}"
-    );
-    let blank: Vec<&&str> = reasons.iter().filter(|line| line.contains("_:")).collect();
+    let cases = [
+        "_:x a [ a owl:Class ; owl:oneOf ( :i ) ] .",
+        "_:x a [ a owl:Class ; owl:oneOf ( _:y ) ] .",
+        "_:x a [ a owl:Class ; owl:complementOf owl:Nothing ] .",
+    ];
+    let mut blank = Vec::new();
+    for case in cases {
+        let store = store(&format!("{case}\n:b a :X ."));
+        let text = told(&store, "SELECT ?x WHERE { ?x a :X }", ReadScope::All);
+        eprintln!("=== {case}\n{text}");
+        let reasons: Vec<&str> = text
+            .lines()
+            .filter(|line| line.trim_start().starts_with("reason") || line.contains("ql reason"))
+            .collect();
+        assert!(
+            !reasons.is_empty(),
+            "setup: {case} must give a reason:\n{text}"
+        );
+        blank.extend(
+            (reasons.iter())
+                .filter(|line| line.contains("_:"))
+                .map(|line| format!("{case}: {line}")),
+        );
+    }
     assert!(blank.is_empty(), "reasons naming a blank node: {blank:#?}");
 }
 
