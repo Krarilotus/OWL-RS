@@ -248,31 +248,34 @@ fn unpublished_schema_reads_leave_the_kept_tbox() {
     assert_eq!((kept_entries(&ql), MEMBER_SCANS.get()), (before, 0));
 }
 
-/// Published-only admission, the memberships family (G2): snapshots no commit published that leave the
-/// same expressions with a member (one more, one swapped, or no change) reuse the kept
-/// TBox and leave its key and memberships as they were. The next published read scans no
+/// Published-only admission, the memberships family (G2): snapshots no commit published leave
+/// the kept TBox's key and memberships as they were. They reuse the kept TBox where every
+/// expression's membership statement is the one it holds (a member gained after the held
+/// one in scan order, or no change), and compile their own where one isn't (a member gained
+/// before it, or the held one swapped for another). The next published read scans no
 /// membership.
 #[test]
 fn unpublished_membership_reads_leave_the_kept_memberships() {
-    let engine = engine(":m0 a _:restriction .");
+    // `:ann`, the schema's, is scanned before `:m0`; `:zed`, interned after it, after it.
+    let engine = engine(":m0 a _:restriction . :zed :knows :m0 .");
     let ql = QlRewriting::new(Closure { lists: true });
     let published = engine.snapshot();
     let original = ql.tbox(&published, None);
     let before = kept_entries(&ql);
     let class = restriction(&published);
-    let (added, kept) = (
-        membership(&published, "ann", class),
-        membership(&published, "m0", class),
-    );
-    for changes in [
-        &[(added, true)][..],
-        &[(added, true), (kept, false)][..],
-        &[][..],
+    let [before_held, after_held, held] =
+        ["ann", "zed", "m0"].map(|s| membership(&published, s, class));
+    for (changes, reuses) in [
+        (&[(after_held, true)][..], true),
+        (&[][..], true),
+        (&[(before_held, true)][..], false),
+        (&[(after_held, true), (held, false)][..], false),
     ] {
         for (name, snapshot) in unpublished(&engine, changes) {
             let tbox = ql.tbox(&snapshot, None);
-            assert!(
+            assert_eq!(
                 Arc::ptr_eq(&original, &tbox),
+                reuses,
                 "{name} snapshot, {changes:?}"
             );
             assert_eq!(kept_entries(&ql), before, "{name} snapshot, {changes:?}");
@@ -348,8 +351,11 @@ fn a_retained_pending_snapshot_reads_its_schema_once() {
     for (data, gains, reuses) in [
         // The memberless restriction gains a member: its own TBox.
         ("", "ann", false),
-        // The restriction has one, and gets another: the published TBox.
-        (":m0 a _:restriction .", "ann", true),
+        // The restriction has one, and gains one scanned before it (`:ann`, the schema's):
+        // the membership statement changes, its own TBox.
+        (":m0 a _:restriction .", "ann", false),
+        // It gains one scanned after it (`:zed`, interned after `:m0`): the published TBox.
+        (":m0 a _:restriction . :zed :knows :m0 .", "zed", true),
     ] {
         let engine = engine(data);
         let ql = QlRewriting::new(Closure { lists: true });
@@ -723,9 +729,10 @@ fn unchanged_schema_reuses_the_compiled_tbox_across_views_and_commits() {
     assert!(Arc::ptr_eq(&original, &ql.tbox(&engine.snapshot(), None)));
 }
 
-/// What the schema reads of individuals in a class expression is that the expression has
-/// one: more members of a restriction that has one keep the compiled TBox (P2-C1 timing,
-/// 7 Nov: every membership read made each commit's first query 10 ms at 10,000 members).
+/// What the schema reads of individuals in a class expression is one membership statement,
+/// the first in scan order: more members of a restriction, each scanned after the one it
+/// holds, keep the compiled TBox (P2-C1 timing, 7 Nov: every membership read made each
+/// commit's first query 10 ms at 10,000 members).
 #[test]
 fn more_members_of_a_class_expression_keep_the_compiled_tbox() {
     let engine = engine(":m0 a _:restriction .");
@@ -770,16 +777,18 @@ fn more_members_of_a_class_expression_keep_the_compiled_tbox() {
 /// (P2-C1, the read loss of 8 Nov: each new snapshot scanned every expression's members).
 /// With 20 restrictions, 3 members each:
 /// - a noted commit adding a member to one rescans that one; an ordinary edge, none;
-/// - deleting the member the schema holds while others remain rescans it, and the schema
-///   read equals a fresh one (still one member); deleting the last ones too: none left;
+/// - deleting the member the schema holds while others remain rescans it and compiles
+///   again, holding the next member's statement, as a fresh read does; deleting the last
+///   ones too: none left;
 /// - a commit without a note, and a transaction's pending state, rescan every one.
 ///
 /// Each read counts three things: memberships scanned, membership changes walked,
 /// membership statements written into a schema. A noted commit walks only its changes,
-/// scans only where it removed the kept member, and writes a schema only where an
-/// expression gains or loses its last member (P2-C1 probes, 8 Nov: 188 us a snapshot for
-/// the rebuild, 1 us for each touched rescan). Each read is compared with a fresh one by
-/// what the TBox reads: the core, and which expressions have a member.
+/// scans each expression they touch once, and writes a schema, every expression's
+/// statement, only where the membership statement it holds changes (P2-C1 probes, 8 Nov:
+/// 188 us a snapshot for the rebuild, 1 us for each touched rescan). Each read's kept
+/// schema is compared with a fresh one, statement by statement: the TBox reads the
+/// membership statements themselves.
 #[test]
 fn a_noted_commit_rescans_only_the_memberships_it_touched() {
     let restrictions = 20;
@@ -812,24 +821,7 @@ fn a_noted_commit_rescans_only_the_memberships_it_touched() {
             MEMBERS_WRITTEN.get(),
         ]
     };
-    // What the TBox reads of a schema: its core, and which expressions have a member
-    // (the kept statement's identity is read by nothing).
-    let presence = |schema: &[nrese_owl::Statement], snapshot: &Snapshot| {
-        let rdf_type = iri(snapshot, RDF, "type").map(TermId::raw);
-        let mut core = Vec::new();
-        let mut members = Vec::new();
-        for s in schema {
-            let blank = TermId::from_raw(s.triple[2]).kind() == nrese_engine::TermKind::BlankNode;
-            match Some(s.triple[1]) == rdf_type && blank {
-                true => members.push(s.triple[2]),
-                false => core.push(*s),
-            }
-        }
-        members.sort_unstable();
-        members.dedup();
-        (core, members)
-    };
-    let fresh = |snapshot: &Snapshot| presence(&schema_statements(snapshot, &|_| true), snapshot);
+    let fresh = |snapshot: &Snapshot| schema_statements(snapshot, &|_| true);
     let mut wrong = Vec::new();
     let all = scans(&engine.snapshot());
     if all != [restrictions; 3] {
@@ -881,7 +873,7 @@ fn a_noted_commit_rescans_only_the_memberships_it_touched() {
         let snapshot = engine.snapshot();
         let n = scans(&snapshot);
         let cached = ql.cached.lock().unwrap();
-        let read = presence(&cached[0].schema(&snapshot), &snapshot);
+        let read = cached[0].schema(&snapshot);
         drop(cached);
         if n != expected || read != fresh(&snapshot) {
             wrong.push(format!(
@@ -904,7 +896,7 @@ fn a_noted_commit_rescans_only_the_memberships_it_touched() {
         },
         true,
     );
-    check("a member added", [0, 1, 0]);
+    check("a member added", [1, 1, 0]);
     commit(
         &|tx| {
             tx.insert(quad("ann", &format!("{EX}knows"), "bob").as_ref());
@@ -919,7 +911,7 @@ fn a_noted_commit_rescans_only_the_memberships_it_touched() {
         },
         true,
     );
-    check("the held member deleted", [1, 1, 0]);
+    check("the held member deleted", [1, 1, restrictions]);
     commit(
         &|tx| {
             for m in &members[1..] {
@@ -999,8 +991,8 @@ fn member_of_e0(engine: &Engine, name: &str) -> EncodedQuad {
 /// A commit that never published leaves the next commit from the same state noted (DUR's
 /// condition 5 for `asserted_identity_after`, 8 Nov): a note to a state no snapshot has
 /// (a transaction's pending one), then a commit through [`QlRewriting::commit`] adding a
-/// member to `_:e0`. Expected: the read after it walks that change and scans nothing,
-/// `[0, 1, 0]` (scanned, walked, written), as after any noted commit.
+/// member to `_:e0`. Expected: the read after it walks that change and scans that one
+/// expression, `[1, 1, 0]` (scanned, walked, written), as after any noted commit.
 #[test]
 fn a_note_of_a_commit_that_never_published_leaves_the_next_noted() {
     let engine = restrictions(20);
@@ -1026,7 +1018,7 @@ fn a_note_of_a_commit_that_never_published_leaves_the_next_noted() {
         EXPRESSIONS_WALKED.get(),
         MEMBERS_WRITTEN.get(),
     ];
-    assert_eq!(counted, [0, 1, 0], "(scanned, walked, written)");
+    assert_eq!(counted, [1, 1, 0], "(scanned, walked, written)");
 }
 
 /// A reserved name's membership the reader leaves out reaches it where it is the

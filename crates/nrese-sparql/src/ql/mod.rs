@@ -573,10 +573,9 @@ impl QlRewriting {
         // from its memberships' asserted state to this one: its memberships are brought
         // forward by the noted changes, in place (P2-C1 probes, 8 Nov: rebuilding every
         // expression's took 188 us a snapshot, rescanning each touched one 1 us). What the
-        // schema keeps of an expression is that it has a member, one the reader may see
-        // and the OWL reader keeps, else a reserved name's, which it reports ([`Kept`]): an
-        // added statement stands in where there was none or only a reserved name's, and
-        // only the removal of the kept one is read again.
+        // schema keeps of an expression is one membership statement, the one a fresh read
+        // takes ([`member_of`]): each expression a change touches is read again, so the
+        // schema holds what a fresh read would.
         if let Some(i) = at {
             let c = &mut cached[i];
             let changes = (c.thing == thing
@@ -711,8 +710,10 @@ impl QlRewriting {
     }
 
     /// Brings entry `c`'s memberships forward to the published snapshot `state` gives, by
-    /// the noted `changes`, and recompiles its TBox where an expression gained or lost its
-    /// last member (design §7). Its `thing`, equality flag and `core` are the snapshot's.
+    /// the noted `changes`: each expression they touch is read again, once, as a fresh read
+    /// reads it ([`member_of`]), and the TBox is compiled again where the membership
+    /// statement it holds changed, the compiler reading that statement (design §7). Its
+    /// `thing`, equality flag and `core` are the snapshot's.
     fn bring_forward(
         &self,
         state: &SharedState<'_>,
@@ -725,52 +726,51 @@ impl QlRewriting {
         let keep = |graph: u64| {
             access.is_none_or(|access| access.allows_id(snapshot, TermId::from_raw(graph)))
         };
-        let mut changed = false;
-        for change in changes {
-            let node = change.statement.triple[2];
-            // Not an expression of the core: nothing the schema reads.
-            let Some(member) = c.members.of.get(&node).copied() else {
-                continue;
-            };
-            #[cfg(any(test, all(feature = "witness", debug_assertions)))]
-            count(&EXPRESSIONS_WALKED, 1);
-            let next = match (member, change.added) {
-                (None, true) if keep(change.statement.graph) => {
-                    Some(Kept::of(snapshot, change.statement))
-                }
-                // A reserved name's, kept for want of another: one the reader reads replaces it.
-                (Some(kept), true)
-                    if !kept.read
-                        && keep(change.statement.graph)
-                        && !reserved_individual(snapshot, &change.statement) =>
-                {
-                    Some(Kept::of(snapshot, change.statement))
-                }
-                (Some(kept), false) if kept.statement == change.statement => {
-                    member_of(snapshot, node, &keep)
-                }
-                _ => continue,
-            };
-            changed |= next.map(|k| k.read_as()) != member.map(|k| k.read_as());
-            c.members.of.insert(node, next);
-        }
+        // The expressions of the core the changes touch; a change to any other node is
+        // nothing the schema reads.
+        let mut touched: Vec<u64> = changes
+            .iter()
+            .map(|change| change.statement.triple[2])
+            .filter(|node| c.members.of.contains_key(node))
+            .collect();
+        #[cfg(any(test, all(feature = "witness", debug_assertions)))]
+        count(&EXPRESSIONS_WALKED, touched.len());
+        touched.sort_unstable();
+        touched.dedup();
+        // Read and compiled first, then written: a read that fails on the way (a panic the
+        // server isolates) leaves the entry as it found it, never keyed to a TBox of other
+        // memberships.
+        let read: HashMap<u64, Member> = touched
+            .into_iter()
+            .map(|node| (node, member_of(snapshot, node, &keep)))
+            .collect();
+        // The membership statements are what the TBox reads of the memberships (design §7).
+        let changed = read.iter().any(|(node, next)| {
+            c.members.of[node].map(|k| k.statement) != next.map(|k| k.statement)
+        });
+        let tbox = changed.then(|| {
+            let statements = with_members(
+                &reader_core(snapshot, core, access),
+                c.expressions
+                    .iter()
+                    .map(|e| read.get(e).unwrap_or(&c.members.of[e])),
+            );
+            Arc::new(compile(
+                snapshot,
+                &statements,
+                self.closure,
+                c.thing,
+                c.equality,
+            ))
+        });
+        c.members.of.extend(read);
         c.key = snapshot.identity();
         c.members.at = snapshot.asserted_identity();
-        // Which expressions have a member is what the TBox reads (design §7).
-        if !changed {
-            return Arc::clone(&c.tbox);
+        if let Some(tbox) = tbox {
+            c.tbox = tbox;
+            c.bound = snapshot.shared_bound();
         }
-        let statements = filtered_schema(c, snapshot, core, access);
-        let tbox = Arc::new(compile(
-            snapshot,
-            &statements,
-            self.closure,
-            c.thing,
-            c.equality,
-        ));
-        c.tbox = Arc::clone(&tbox);
-        c.bound = snapshot.shared_bound();
-        tbox
+        Arc::clone(&c.tbox)
     }
 }
 
@@ -902,8 +902,8 @@ impl Schema {
     }
 
     /// Whether entry `c`'s TBox is this schema's with `members`: what the TBox reads of
-    /// them is which expressions have one, and the name of one the reader leaves out
-    /// (design §7, [`Kept`]).
+    /// them is each expression's membership statement (design §7, [`Kept`]), whose
+    /// individual decides the order of the axioms and so what a warning names.
     fn reuses(&self, c: &Cached, members: &Members) -> bool {
         c.thing == self.thing
             && c.equality == self.equality
@@ -985,20 +985,6 @@ fn admit(state: &SharedState<'_>, cached: &mut Vec<Cached>, at: Option<usize>, e
     });
 }
 
-/// The schema of entry `c` as its reader compiles it: `core` in the reader's graphs, with
-/// `c`'s memberships.
-fn filtered_schema(
-    c: &Cached,
-    snapshot: &Snapshot,
-    core: &[nrese_owl::Statement],
-    access: Option<&GraphAccess>,
-) -> Vec<nrese_owl::Statement> {
-    with_members(
-        &reader_core(snapshot, core, access),
-        c.expressions.iter().map(|e| &c.members.of[e]),
-    )
-}
-
 /// `core` in the graphs `access` admits.
 fn reader_core(
     snapshot: &Snapshot,
@@ -1028,12 +1014,12 @@ fn has_equality(snapshot: &Snapshot, access: Option<&GraphAccess>) -> bool {
     })
 }
 
-/// The expressions with a member in `of`, sorted, each with [`Kept::read_as`]: what the
-/// TBox reads of the memberships.
-fn present(of: &HashMap<u64, Member>) -> Vec<(u64, Option<u64>)> {
-    let mut out: Vec<(u64, Option<u64>)> = of
+/// The expressions with a member in `of`, sorted, each with its membership statement: what
+/// the TBox reads of the memberships.
+fn present(of: &HashMap<u64, Member>) -> Vec<(u64, nrese_owl::Statement)> {
+    let mut out: Vec<(u64, nrese_owl::Statement)> = of
         .iter()
-        .filter_map(|(&e, m)| m.map(|k| (e, k.read_as())))
+        .filter_map(|(&e, m)| m.map(|k| (e, k.statement)))
         .collect();
     out.sort_unstable();
     out
@@ -1154,12 +1140,6 @@ impl Kept {
         let read = !reserved_individual(snapshot, &statement);
         Self { statement, read }
     }
-
-    /// What the TBox reads of it (design §7): that the expression has a member, and of one
-    /// the reader leaves out, the name it reports.
-    fn read_as(&self) -> Option<u64> {
-        (!self.read).then_some(self.statement.triple[0])
-    }
 }
 
 /// The schema without its memberships, sorted, in every graph; and the class expressions
@@ -1268,8 +1248,9 @@ fn expressions_of(snapshot: &Snapshot, core: &[nrese_owl::Statement]) -> Vec<u64
 /// asserted to be in it have anonymous individuals of their own): one `rdf:type`
 /// statement in a graph `keep` admits, the first whose individual the OWL reader keeps;
 /// failing that, the first, a reserved name's (`rdf:type a _:e`), which the reader leaves
-/// out and reports ([`Kept`]); `None` without one. What the hazards read of it is the
-/// expression, not who is in it.
+/// out and reports ([`Kept`]); `None` without one. The statement itself reaches the
+/// compiled TBox (a warning names the first class assertion in axiom order), so a kept
+/// schema holds the one this picks.
 fn member_of(snapshot: &Snapshot, node: u64, keep: &dyn Fn(u64) -> bool) -> Member {
     #[cfg(any(test, all(feature = "witness", debug_assertions)))]
     count(&MEMBER_SCANS, 1);
