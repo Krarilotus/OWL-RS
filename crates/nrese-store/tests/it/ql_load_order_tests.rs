@@ -68,6 +68,43 @@ fn a_reason_never_names_a_blank_node() {
     assert!(blank.is_empty(), "reasons naming a blank node: {blank:#?}");
 }
 
+/// The reason lines of [`told`]'s text, raw.
+fn reasons(text: &str) -> String {
+    (text.lines())
+        .filter(|line| line.contains("reason ["))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Spec (the blank rule, S1): an individual asserted into an expression with no class or
+/// property of its own is told without naming any of the expression's members: which member
+/// the schema read keeps follows the load order. Two members, loaded in either order, give the
+/// reader the same reasons and the store the same undecided report, compared raw.
+#[test]
+fn a_term_free_expression_names_none_of_its_members() {
+    let expression = "_:e a owl:Class ; owl:complementOf owl:Nothing .";
+    let orders = [
+        format!("{expression}\n:a a _:e .\n:z a _:e .\n:b a :X ."),
+        format!(":z a _:e .\n:a a _:e .\n{expression}\n:b a :X ."),
+    ];
+    let seen: Vec<(String, String)> = (orders.iter())
+        .map(|data| {
+            let store = store(data);
+            let text = told(&store, "SELECT ?x WHERE { ?x a :X }", ReadScope::All);
+            eprintln!("=== {data}\n{text}");
+            (reasons(&text), format!("{:?}", store.undecided_report()))
+        })
+        .collect();
+    assert!(!seen[0].0.is_empty(), "setup: the read must give a reason");
+    assert_eq!(seen[0], seen[1], "the two load orders tell differently");
+    for member in ["<http://e/a>", "<http://e/z>"] {
+        assert!(
+            !seen[0].0.contains(member) && !seen[0].1.contains(member),
+            "a member is named: {seen:?}"
+        );
+    }
+}
+
 const DATA_PREFIXES: &str = "@prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .\n\
                              @prefix xsd: <http://www.w3.org/2001/XMLSchema#> .\n";
 

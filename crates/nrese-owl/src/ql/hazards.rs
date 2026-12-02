@@ -573,12 +573,11 @@ fn terms_where(
 
 /// The terms a reason of these hazards may name, or choose among by value
 /// ([`Ontology::term_key`]), each once: every term of a class expression; every term of an
-/// axiom other than an assertion; an assertion's property; the individual of a class
-/// assertion whose expression has no class or property ([`terms`]), which then names its
-/// hazard; every term a diagnostic's text writes; and the terms the reader kept for the
-/// hazards ([`Ontology::empty_list`] and the others). Never an assertion's individuals
-/// otherwise, a list's cells or the vocabulary of the statements: no reason names those, so
-/// the read takes the IRIs of these terms only ([`crate::read_with_disjoint_reading`]).
+/// axiom other than an assertion; an assertion's property; every term a diagnostic's text
+/// writes; and the terms the reader kept for the hazards ([`Ontology::empty_list`] and the
+/// others). Never an assertion's individuals, a list's cells or the vocabulary of the
+/// statements: no reason names those, so the read takes the IRIs of these terms only
+/// ([`crate::read_with_disjoint_reading`]).
 pub(crate) fn nameable(o: &Ontology) -> Vec<Term> {
     let mut out: Vec<Term> = Vec::new();
     for e in 0..o.classes.len() as u32 {
@@ -605,18 +604,10 @@ pub(crate) fn nameable(o: &Ontology) -> Vec<Term> {
             | ClassExpr::Not(_) => {}
         }
     }
-    let mut no_term = Vec::new();
     // Every variant spelled out: an axiom added is a choice here, or it doesn't compile. An
     // axiom's expressions are among the class expressions above.
     for axiom in &o.axioms {
         match axiom {
-            Axiom::ClassAssertion(c, a) => {
-                no_term.clear();
-                terms(o, *c, &mut no_term);
-                if no_term.is_empty() {
-                    out.push(*a);
-                }
-            }
             Axiom::ObjectPropertyAssertion(p, ..)
             | Axiom::NegativeObjectPropertyAssertion(p, ..)
             | Axiom::DataPropertyAssertion(p, ..)
@@ -645,7 +636,8 @@ pub(crate) fn nameable(o: &Ontology) -> Vec<Term> {
             Axiom::SubClassOf(..)
             | Axiom::EquivalentClasses(_)
             | Axiom::DisjointClasses(_)
-            | Axiom::DisjointUnion(..) => {}
+            | Axiom::DisjointUnion(..)
+            | Axiom::ClassAssertion(..) => {}
         }
     }
     // The terms a diagnostic's text writes, as it writes them.
@@ -885,7 +877,7 @@ fn hazards_with_rules(
                 found.extend(ops.iter().map(|p| Hazard::Key(p.named())));
                 found.extend(dps.iter().map(|&p| Hazard::Key(p)));
             }
-            Axiom::ClassAssertion(c, a) if !matches!(o.class(*c), ClassExpr::Class(_)) => {
+            Axiom::ClassAssertion(c, _) if !matches!(o.class(*c), ClassExpr::Class(_)) => {
                 // OWL 2 QL asserts named classes only (OWL 2 Profiles §3.2.5), and the
                 // rewriting answers a class through its named subclasses: where the
                 // closure's rules don't apply the expression, any read may miss what it
@@ -893,18 +885,13 @@ fn hazards_with_rules(
                 // value ([`Ontology::least`]), which neither a change of its members alone nor
                 // the load order changes; the least such axiom's is the global one.
                 if !(rl && crate::profile::rl_super(o, *c)) {
-                    // Chosen once per expression with a term: its members share it.
-                    let hazard = match asserted_by_expr.get(c) {
-                        Some(&hazard) => hazard,
-                        None => match o.least(expr_terms(*c)) {
-                            Some(named) => {
-                                let hazard = outside_profile(o, named);
-                                asserted_by_expr.insert(*c, hazard);
-                                hazard
-                            }
-                            None => outside_profile(o, *a),
-                        },
-                    };
+                    // Chosen once per expression: its members share it. An expression with
+                    // no class or property names no individual either: which member the
+                    // schema read keeps follows the load order.
+                    let hazard = *asserted_by_expr.entry(*c).or_insert_with(|| {
+                        o.least(expr_terms(*c))
+                            .map_or(Hazard::OutsideProfileAnonymous, |t| outside_profile(o, t))
+                    });
                     asserted_outside = Some(least_hazard(o, asserted_outside, hazard));
                     constructs.insert(hazard);
                 }
