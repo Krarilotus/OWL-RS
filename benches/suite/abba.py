@@ -39,7 +39,7 @@ A family file (benches/abba/NAME.toml, or what `run` writes):
 
 Every case needs a content check (`check`): a run whose check fails, on any side, has no verdict.
 
-Exit codes of report: 0 no loss shown; 1 a loss shown, a confirmation round due (jobs --round 2);
+Exit codes of report: 0 undecided (no loss confirmed, none bounded: not "no loss"); 1 a loss shown, a confirmation round due (jobs --round 2);
 2 the family is invalid; 3 no verdict (evidence missing, incomplete or failed, or the A-A' arm
 itself differs); 4 a confirmed loss (Holm over the family, the rounds combined); 5 not compared:
 the round ran and is complete, but some hypotheses have no test, each for a stated reason (A's
@@ -641,7 +641,11 @@ def report(family: dict, rounds: list[Path]) -> tuple[int, str, dict]:
         out.update(exit=NO_VERDICT, rounds_errors=errors)
         return NO_VERDICT, "\n".join([*lines, "**No verdict** (exit 3).", *errors]), out
     decided = rg.decide(parts)
-    out["decided"] = {k: decided[k] for k in ("losses", "pending", "m")}
+    out["decided"] = {k: decided[k] for k in ("losses", "pending", "undecided", "m")}
+    # The rows neither confirmed nor bounded (decide()'s `undecided`); rows decided below the counter's step
+    # (a gain that vanished, a tie) are outside the family and said as such.
+    undecided, below = len(decided["undecided"]), len(decided["outside"])
+    also = f"; {below} decided below the counter's step" if below else ""
     # A hypothesis the gate didn't test in some round, for its stated reason: no part of a pass
     # (every hypothesis untested, decided over none, read "no loss"); the
     # decision's own, as the release verdict reads it (release_gate.decide).
@@ -662,10 +666,12 @@ def report(family: dict, rounds: list[Path]) -> tuple[int, str, dict]:
     elif untested:
         code, word = NOT_COMPARED, (f"**Not compared** (exit 5): {len(untested)} of {m} hypotheses not compared "
                                     "(below, with why), " + ("none tested" if len(untested) == m else
-                                                             f"no loss shown on the other {m - len(untested)}")
+                                                             f"{undecided} of the other {m - len(untested)} undecided{also}")
                                     + ": not a pass")
     else:
-        code, word = NO_LOSS, "**No loss shown** (exit 0)"
+        # Nothing confirmed, and the gate bounds no loss: undecided, never "no loss" (release_gate.decide).
+        code, word = NO_LOSS, (f"**Undecided** (exit 0): no loss confirmed; {undecided} rows neither confirmed "
+                               f"nor bounded{also}")
     out["exit"] = code
     lines.insert(4, word + ".\n")
     for k, (_, _, ab, _) in enumerate(judged, 1):

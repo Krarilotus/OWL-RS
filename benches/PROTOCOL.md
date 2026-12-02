@@ -302,9 +302,13 @@ the timed host and the big host); a declared hypothesis a round doesn't test cou
   with a hypothesis at p1 <= 0.045; round 3 those whose round-2 p Holm could still reject if
   round 3 came out at 0 (with a thousand hypotheses that takes about alpha / m, not 0.005).
 - *Holm over the whole family* at alpha 0.05 decides: what it rejects is a confirmed loss
-  (blocks unless a trade-off covers it); a tested hypothesis it doesn't reject passes at the end
-  of its budget; one that any round given didn't compare (not compared, above) never does. No
-  interim look: no block early and no pass early, so the error needs no spending.
+  (blocks unless a trade-off covers it); a tested hypothesis it doesn't reject, with no
+  confirmation round due, is *undecided*: the gate bounds no loss, so it never shows one to be
+  no loss, and a verdict with one says UNDECIDED (exit 6) where nothing else blocks (else NOT
+  PASSED, exit 1), never PASSED; one that any round given didn't compare (not compared, above)
+  is NOT PASSED. A round that blocks nothing says UNDECIDED too (its JSON's `timing`;
+  its `passed` says only that its report stands, and the report step ends 0). No interim look:
+  no block early, so the error needs no spending.
 - *The counter's resolution is no verdict either way.* A difference within the counter's step
   (1 µs, 1 µs / K batched, a coarser reported step, a byte) that the test doesn't reject is
   *unresolved*, reported; a consistent one is tested like any other. No relative tolerance.

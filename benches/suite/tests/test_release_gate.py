@@ -380,7 +380,24 @@ class NothingTimed(unittest.TestCase):
         self.assertFalse(summary["passed"])
         self.assertNotIn("**PASSED.**", text)
         self.assertNotEqual(code, 0)
-        self.assertFalse(gate_module.verdict([summary], Rounds.W3C, Rounds.GUARDS)[0])
+        self.assertIs(gate_module.verdict([summary], Rounds.W3C, Rounds.GUARDS)[0], False)
+
+    def test_a_round_that_blocks_nothing_stands_and_its_markdown_and_json_say_undecided(self):
+        """Spec (the owner's bar, 2 Dec 2026: no word says "no loss" without a bound, and this gate bounds
+        none): `report` on a clean round nothing screens. Its report stands (exit 0: the fleet step
+        succeeds; the verdict and a confirmation read it), and its Markdown and JSON say undecided. With its
+        fleet plan's family, as release-gate.sh gives it."""
+        family = run_gate(passes())["family"]
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp) / "passes"
+            directory.mkdir()
+            for p in passes():
+                (directory / p["path"]).write_text(json.dumps(p["report"]), encoding="utf-8")
+            code, summary, text = self.report(Path(tmp), family)
+        self.assertEqual(summary.get("timing"), "undecided", text)
+        self.assertIn("**UNDECIDED: nothing blocks", text)
+        self.assertNotIn("**PASSED", text)
+        self.assertEqual((code, summary["passed"]), (0, True), "SPEC the round's report stands")
 
     def test_a_report_over_no_passes_is_not_passed(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -487,7 +504,7 @@ class Rounds(unittest.TestCase):
         self.assertEqual({(f["side"], f["dimension"]) for f in first["flagged"]},
                          {("base", "time/q06"), ("main", "time/q06")})
         passed, text = gate_module.verdict([first], self.W3C, self.GUARDS)
-        self.assertFalse(passed)
+        self.assertIs(passed, False, "a confirmation due blocks: NOT PASSED, never undecided")
         self.assertIn("**pending**", text)
         with patch.object(gate_module, "checkout_rev", lambda checkout, cand, harness: harness):  # no repository
             job = gate_module.confirm_job([first], "C:/repo")
@@ -495,9 +512,28 @@ class Rounds(unittest.TestCase):
         self.assertEqual(job["steps"][0][2:], ["plan-cases", "lab-olympics"])
         self.assertEqual({s[2] for s in job["steps"][1:-2]}, {"block"})
         confirmed, text = gate_module.verdict([first, self.round_(1.08, 1)], self.W3C, self.GUARDS)
-        self.assertFalse(confirmed)
+        self.assertIs(confirmed, False)
         self.assertIn("**confirmed loss**: lab-olympics against base: time/q06", text)
-        self.assertTrue(gate_module.verdict([first, self.round_(1.0, 1)], self.W3C, self.GUARDS)[0])
+        # Not confirmed: undecided (None), never passed: this gate bounds no loss.
+        self.assertIsNone(gate_module.verdict([first, self.round_(1.0, 1)], self.W3C, self.GUARDS)[0])
+
+    def test_rows_no_round_confirms_are_undecided_never_passed(self):
+        """The owner's bar (the master, 2 Dec 2026): no word says "no loss" without a bound, and this gate
+        bounds none. Two clean rounds that confirm nothing passed the timed part: at the v1.5.1 head 1,006
+        row-rounds read "no loss shown" and the verdict's timing would have passed. Spec: each such row is
+        undecided; the verdict says UNDECIDED, never PASSED; a round that blocks nothing says UNDECIDED."""
+        first, second = self.round_(0.99), self.round_(0.99, 1)  # 1 % faster: measured, nothing screened
+        word, text = gate_module.verdict([first, second], self.W3C, self.GUARDS)
+        self.assertIsNone(word, f"SPEC undecided\n{text}")
+        self.assertIn("**UNDECIDED**", text)
+        self.assertNotIn("**PASSED**", text)
+        self.assertIn("- **undecided**: ", text)
+        statuses = {r["status"] for rows in first["comparisons"].values() for row in rows.values()
+                    for r in row["dimensions"].values()}
+        self.assertNotIn("no loss shown", statuses)
+        self.assertIn("undecided", statuses)
+        self.assertIn("**UNDECIDED: nothing blocks", gate_module.render(first))
+        self.assertNotIn("**PASSED", gate_module.render(first))
 
     def test_a_loss_first_seen_while_confirming_another_is_confirmed_not_dropped(self):
         """Round 8: combine() followed only round 1's flags, so a loss round 2 showed passed."""
@@ -556,7 +592,7 @@ class Rounds(unittest.TestCase):
             with self.subTest(hypotheses=len(family)):
                 s = run_gate(passes(records_of, blocks=4), family=family)
                 passed, text = gate_module.verdict([s], self.W3C, self.GUARDS)
-                self.assertFalse(passed)
+                self.assertIs(passed, False, "a row not compared blocks: NOT PASSED, never undecided")
                 self.assertNotIn("**PASSED**", text)
                 for h in memory:
                     side = h.split("|")[0]
@@ -577,9 +613,10 @@ class Rounds(unittest.TestCase):
         rounds = [run_gate(passes(records_of(1_000_000 if k < 3 else None), blocks=4), family=family,
                            context={**CONTEXT, "round": k}) for k in range(4)]
         passed, text = gate_module.verdict(rounds, self.W3C, self.GUARDS)
-        self.assertFalse(passed)
+        self.assertIs(passed, False, "a row not compared blocks: NOT PASSED, never undecided")
         self.assertIn("**not compared**: lab-olympics against base: memory/anon_kernel", text)
-        self.assertTrue(gate_module.verdict(rounds[:3], self.W3C, self.GUARDS)[0])  # the three alone pass
+        # The three alone block nothing: undecided (None), their rows unbounded.
+        self.assertIsNone(gate_module.verdict(rounds[:3], self.W3C, self.GUARDS)[0])
 
     def test_a_refused_plan_of_the_gate_s_jobs_exits_as_refused(self):
         """`release_gate.py jobs --plan` returned 0 when the
@@ -604,7 +641,7 @@ class Rounds(unittest.TestCase):
     def test_nothing_flagged_needs_no_confirmation(self):
         clean = self.round_(1.0)
         self.assertIsNone(gate_module.confirm_job([clean], "C:/repo"))
-        self.assertTrue(gate_module.verdict([clean], self.W3C, self.GUARDS)[0])
+        self.assertIsNone(gate_module.verdict([clean], self.W3C, self.GUARDS)[0])  # nothing blocks: undecided
 
     def test_two_parts_on_one_host_are_not_rounds_of_each_other(self):
         """Placed by capability, the timed and the big part may land on one host: grouped by host,
@@ -1254,7 +1291,7 @@ class Verdicts(unittest.TestCase):
         self.assertFalse(passed)
         self.assertIn("NOT timed anywhere: bsbm-bi-100m", text)
         big = {**here, "planned": ["bsbm-bi-100m"], "elsewhere": {}, "context": {**CONTEXT, "host": "dev-a-wsl"}}
-        self.assertTrue(gate_module.verdict([here, big], w3c, ok)[0])
+        self.assertIsNone(gate_module.verdict([here, big], w3c, ok)[0])  # nothing blocks: undecided
 
     def test_a_series_the_candidate_lost_blocks(self):
         def records_of(side, n):
@@ -1765,7 +1802,7 @@ class BelowResolution(unittest.TestCase):
                 self.assertEqual(entry(bad).errors, [f"emerged 1: max: a finite number above 0, not {read}"])
         self.assertEqual(entry(5.0).errors, [])
         passed, text = gate_module.verdict([summary], Rounds.W3C, Rounds.GUARDS, entry(5.0))
-        self.assertTrue(passed, text)
+        self.assertIsNone(passed, text)  # covered: nothing blocks, the other rows undecided
         self.assertIn("accepted emerged cost: lab-olympics against base: time/prepare", text)
         self.assertFalse(gate_module.verdict([summary], Rounds.W3C, Rounds.GUARDS, entry(4.9))[0])
 
@@ -2606,7 +2643,7 @@ echo '{{"run": ["lab-olympics"]}}' > "$GATE/plan.json"
                 (directory / p["path"]).write_text(json.dumps(p["report"]), encoding="utf-8")
             summary = run_gate(gate_module.load_passes(directory))
             text = gate_module.render(summary)
-            self.assertIn("**PASSED.**", text)
+            self.assertIn("**UNDECIDED: nothing blocks", text)  # a round bounds no loss: never PASSED
             self.assertIn("## Against main", text)
 
 
@@ -3305,6 +3342,38 @@ exec "{Path(sys.executable).as_posix()}" "$@"
         self.assertNotEqual(done.returncode, 0, done.stdout + done.stderr)
         # The rerun's own report failed where the reviewer's did: reading the empty pass file.
         self.assertIn("JSONDecodeError", (out / "report.log").read_text(encoding="utf-8"))
+
+    def test_the_report_step_keeps_a_round_that_blocks_nothing_and_logs_it_undecided(self):
+        """Spec (the owner's bar, 2 Dec 2026: no word says "no loss" without a bound, and this gate bounds
+        none): the reporter's exit 0 is a round that blocks nothing. The step keeps its report for the
+        verdict and a confirmation, ends 0, and its log says undecided, never passed."""
+        bash = shutil.which("bash")
+        if bash is None:
+            self.skipTest("needs bash")
+        loop = self.commit({self.PERF_LAB: "fn main() { arm(); }\n"}, "its perf lab", self.side)
+        tmp = self.gate_beside(loop)
+        head = self.git("rev-parse", "HEAD")
+        (tmp / "shim").mkdir()
+        (tmp / "shim" / "python3").write_text(f"""#!/usr/bin/env bash
+case " $* " in *" benches/fast/release_gate.py report "*)
+  echo '{{"timing": "undecided"}}' > "$FLEET_OUT/release-gate.json"; exit 0 ;; esac
+exec "{Path(sys.executable).as_posix()}" "$@"
+""", encoding="utf-8", newline="\n")
+        (tmp / "shim" / "python3").chmod(0o755)
+        env = self.gate_env(tmp, "undecided")
+        gate, out = Path(env["NRESE_GATE_DIR"]), Path(env["FLEET_OUT"])
+        gate.mkdir(parents=True)
+        out.mkdir(parents=True)
+        (out / "plan.json").write_text(json.dumps({"run": ["lab-olympics"], "not_run": {}, "elsewhere": {},
+                                                   "family": []}), encoding="utf-8")
+        (out / "inputs.txt").write_text("inputs\n", encoding="utf-8")
+        done = subprocess.run([bash, "scripts/release-gate.sh", "report", head, f"cand={head}", f"base={head}"],
+                              cwd=self.repo, env=env, capture_output=True, text=True)
+        said = done.stdout + done.stderr
+        self.assertIn("timed part: undecided (", said)
+        self.assertNotIn("timed part: passed", said)
+        self.assertEqual(done.returncode, 0, said)
+        self.assertTrue((out / "release-gate.json").is_file(), "SPEC the round's report stands")
 
     def test_callers_at_once_share_no_code_checkout(self):
         """PR #60: the code checkout, shared under the launching commit's name,

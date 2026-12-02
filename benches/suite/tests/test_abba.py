@@ -172,7 +172,9 @@ class Abba(unittest.TestCase):
                     return out
                 code, text = self.verdict(self.round_(records_of, name=f"r-{len(wrong)}"))
                 self.assertNotEqual(code, abba.NO_LOSS)
-                self.assertNotIn("No loss shown", text)
+                self.assertNotIn("no loss shown", text.lower(), "SPEC the gate bounds no loss: the rest are undecided")
+                self.assertIn("none tested" if len(wrong) == 2 else "1 of the other 1 undecided", text,
+                              "SPEC the compared row's outcome is said")
                 self.assertEqual(code, abba.NOT_COMPARED)
                 self.assertIn(f"{len(wrong)} of 2 hypotheses not compared", text)
                 for s in wrong:
@@ -218,6 +220,18 @@ class Abba(unittest.TestCase):
                         contextlib.redirect_stdout(io.StringIO()):
                     self.assertEqual(abba.run(args), expected)
                 self.assertEqual([c.args[0] for c in fleet.call_args_list], ["check"])  # never submitted
+
+    def test_a_round_with_nothing_confirmed_is_undecided_never_no_loss(self):
+        """Spec (the owner's bar, 2 Dec 2026): no word says "no loss" without a bound, and this gate bounds
+        none. A clean round whose rows nothing confirms says undecided; its exit stays 0 (callers' code)."""
+        code, text = self.verdict(self.round_(records()))
+        self.assertIn("**Undecided** (exit 0): no loss confirmed; 2 rows neither confirmed nor bounded.", text)
+        self.assertNotIn("no loss shown", text.lower())
+        self.assertEqual(code, abba.NO_LOSS)
+        # A row B reads below the counter's step (a gain that vanished) is decided, outside the family: not undecided.
+        code, text = self.verdict(self.round_(records(zero=("b",)), name="vanished"))
+        self.assertIn("1 rows neither confirmed nor bounded; 1 decided below the counter's step", text)
+        self.assertEqual(code, abba.NO_LOSS)
 
     def test_missing_evidence_is_no_verdict_never_a_pass(self):
         self.assertEqual(self.verdict(self.round_(records()))[0], abba.NO_LOSS)
