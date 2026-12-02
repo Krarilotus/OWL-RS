@@ -1837,8 +1837,10 @@ mod tests {
         let asserted_u = class(ClassExpr::Some(u, a));
         let asserted_v = class(ClassExpr::Some(v, b));
 
-        // With only the first seed, the pair from the first operand to the
-        // shared operand reaches q before p, selecting q as the global reason.
+        // With only the first seed, the walk reaches both p and q (the pair from the
+        // first operand to the shared operand reaches q first); the global reason is the
+        // least of their equating hazards by value, not the first reached: p (by id here,
+        // as no IRIs are read).
         ontology.axioms = vec![
             EquivalentClasses(vec![first, shared, a]),
             SubClassOf(d, seed),
@@ -1854,7 +1856,7 @@ mod tests {
         let basic = |_| unreachable!("the test has no anonymous types");
         assert_eq!(
             hazards(&ontology, &[], &read, &basic).global,
-            Some(Hazard::Functional(q.named()))
+            Some(Hazard::Functional(p.named()))
         );
 
         // Mix overlapping equivalences with all the other forward edge forms.
