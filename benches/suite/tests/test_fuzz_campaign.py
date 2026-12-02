@@ -10,7 +10,7 @@ import unittest
 
 import isolation
 
-READS = ("scripts/fuzz-campaign.sh",)
+READS = ("scripts/fuzz-campaign.sh", "scripts/lib/target_list.py")
 
 
 def campaign_checkout(root: Path, targets: str) -> Path:
@@ -18,8 +18,15 @@ def campaign_checkout(root: Path, targets: str) -> Path:
     (scripts / "lib").mkdir(parents=True)
     campaign = scripts / "fuzz-campaign.sh"
     shutil.copyfile(isolation.ROOT / "scripts/fuzz-campaign.sh", campaign)
+    shutil.copyfile(isolation.ROOT / "scripts/lib/target_list.py", scripts / "lib/target_list.py")
     (scripts / "lib/fuzz-targets.txt").write_text(targets)
     return campaign
+
+
+def harness_body(ran: Path, listed: str = "http_fuzz_tests::random_requests: test\n", ignored: str = "") -> str:
+    """A test harness: its `--list` and `--list --ignored` as given; any other call recorded in RAN."""
+    return (f"case \"$*\" in\n  --list) printf '%s' '{listed}' ;;\n  '--list --ignored') printf '%s' '{ignored}' ;;\n"
+            f"  *) echo \"$@\" > '{ran.as_posix()}' ;;\nesac\n")
 
 
 def executable(path: Path, body: str) -> Path:
@@ -63,8 +70,9 @@ class TestHarness(unittest.TestCase):
     harness (its kind and name, test profile), and refuses a build without exactly one, or one
     that failed after building it."""
 
-    def campaign(self, root: Path, messages: list[str], then: str = "") -> subprocess.CompletedProcess:
-        campaign = campaign_checkout(root, "nrese-server:it:http_fuzz_tests::\n")
+    def campaign(self, root: Path, messages: list[str], then: str = "",
+                 targets: str = "nrese-server:it:http_fuzz_tests::\n") -> subprocess.CompletedProcess:
+        campaign = campaign_checkout(root, targets)
         listing = root / "cargo.json"
         listing.write_text("".join(m + "\n" for m in messages), newline="\n")
         executable(root / "scripts/cargo-guarded.sh", f"cat '{listing.as_posix()}'\n{then}")
@@ -83,7 +91,7 @@ class TestHarness(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix="fuzz-harness-") as directory:
             root = Path(directory)
             ran = root / "harness-ran"
-            harness = executable(root / "it-harness", f"echo \"$@\" > '{ran.as_posix()}'\n")
+            harness = executable(root / "it-harness", harness_body(ran))
             program = executable(root / "nrese-server",
                                  "echo 'Error: unsupported argument: \"'$1'\"'\nexit 1\n")
             messages = [artifact("test", "it", True, harness), artifact("bin", "nrese-server", False, program),
@@ -116,6 +124,40 @@ class TestHarness(unittest.TestCase):
             self.assertNotEqual(done.returncode, 0, done.stdout)
             self.assertIn("no test binary for nrese-server it", done.stderr)
             self.assertNotIn("DONE", done.stdout)
+
+    def test_a_line_selecting_no_test_its_harness_runs_runs_no_seed(self):
+        """Sol's review of 2 Dec 2026 (B2): a line on an ignored test, or one the build left out, ran nothing
+        every seed. Spec: the harness's own lists decide before the first seed, the line named."""
+        for listed, ignored, why in (("http_fuzz_tests::random_requests: test\n",
+                                      "http_fuzz_tests::random_requests: test\n", "ignored"),
+                                     ("other::test: test\n", "", "left out")):
+            with self.subTest(why=why), tempfile.TemporaryDirectory(prefix="fuzz-harness-") as directory:
+                root = Path(directory)
+                ran = root / "harness-ran"
+                harness = executable(root / "it-harness", harness_body(ran, listed, ignored))
+                done = self.campaign(root, [artifact("test", "it", True, harness)])
+                self.assertEqual(done.returncode, 1, done.stdout + done.stderr)
+                self.assertIn("nrese-server:it:http_fuzz_tests::: selects no test", done.stderr, "SPEC named")
+                self.assertFalse(ran.exists(), "SPEC no seed ran")
+                self.assertNotIn("DONE", done.stdout)
+
+
+@unittest.skipUnless(shutil.which("bash"), "the campaign runs in Bash")
+class ListGrammar(unittest.TestCase):
+    def test_a_malformed_list_is_refused_before_anything_is_built(self):
+        """Sol's review (B3): the campaign passed a leading space on to Cargo and dropped a bad cap. Spec: the
+        one parser's refusals, before any build."""
+        for text in (" nrese-engine:lib:witness\n", "nrese-engine:lib:witness memory_mib=8GiB\n"):
+            with self.subTest(text=text), tempfile.TemporaryDirectory(prefix="fuzz-grammar-") as directory:
+                root = Path(directory)
+                campaign = campaign_checkout(root, text)
+                built = root / "built"
+                executable(root / "scripts/cargo-guarded.sh", f"touch '{built.as_posix()}'\nexit 0\n")
+                done = subprocess.run([shutil.which("bash"), campaign.as_posix(), "0", (root / "out").as_posix()],
+                                      env=isolation.environment(), capture_output=True, text=True, timeout=10)
+                self.assertEqual(done.returncode, 2, "SPEC refused")
+                self.assertIn("fuzz-targets.txt:1:", done.stderr)
+                self.assertFalse(built.exists(), "SPEC nothing built")
 
 
 if __name__ == "__main__":

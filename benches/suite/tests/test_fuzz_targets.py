@@ -10,11 +10,16 @@ list doesn't name. A file reading the variable is one the contract places in a t
 see (an include!d file, a binary, an example) fails here too. Which tests draw from the seed, and what the
 walk doesn't see: seeded_tests.py.
 
+Interim: this reads the sources, so a seeded test reached only through a method, a function pointer, a
+renaming `use`, a macro that writes the test, a doc test or a bench target goes unseen; whether a line's test
+runs is checked by the compiled inventory where the list is read (scripts/lib/target_list.py runnable). The
+next package records which tests read the variable as they run and deletes this source walk.
+
 Run: python benches/suite/tests/isolation.py discover -s benches/suite/tests -p test_fuzz_targets.py
 An assertion tagged `SPEC <tag>` states the behaviour its test is for.
 """
-import re
 import shutil
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -22,21 +27,17 @@ from pathlib import Path
 import seeded_tests
 
 ROOT = Path(__file__).resolve().parents[3]
-READS = ("scripts/lib/fuzz-targets.txt", "crates/**/*.rs", "crates/**/Cargo.toml",
+READS = ("scripts/lib/fuzz-targets.txt", "scripts/lib/target_list.py", "crates/**/*.rs", "crates/**/Cargo.toml",
          "benches/suite/tests/seeded_tests.py")
-
-NOT_RUN = re.compile(r"^# not run: (\S+) - (\S.*)$")
+sys.path.insert(0, str(ROOT / "scripts" / "lib"))
+import target_list  # noqa: E402  (the list's one parser, as every reader reads it)
 
 
 def listed(text: str) -> tuple[list[tuple[str, str, str]], dict[tuple[str, str, str], str]]:
-    """A list's lines (crate, target, path) and its tests not run, with their reasons."""
-    run, not_run = [], {}
-    for line in text.splitlines():
-        if m := NOT_RUN.match(line):
-            not_run[tuple(m[1].split(":", 2))] = m[2]
-        elif line.strip() and not line.startswith("#"):
-            run.append(tuple(line.split()[0].split(":", 2)))
-    return run, not_run
+    """A list's lines (crate, target, path) and its tests not run, with their reasons, as the one parser
+    reads them (a list it refuses fails here as it fails every reader)."""
+    run, not_run = target_list.parse(text, "the list")
+    return [line.key for line in run], not_run
 
 
 def problems(root: Path, text: str) -> dict[str, list[str]]:
@@ -163,6 +164,20 @@ class Planted(unittest.TestCase):
         self.assertEqual(problems(self.root, self.list)["dead"],
                          ["nrese-reasoner:lib:graph_sets::tests::updates_equal_recomputation"],
                          "SPEC a line naming an ignored test is refused: it would run nothing")
+
+    def test_an_unlisted_test_a_line_also_selects_is_refused(self):
+        """libtest and nextest match a filter as a substring: a fixed test whose path holds a line's filter
+        runs on every seed of that line, unnamed by the list."""
+        source = self.crate / "src" / "graph_sets.rs"
+        text = source.read_text(encoding="utf-8")
+        old = "    #[test]\n    fn updates_equal_recomputation() {"
+        self.assertEqual(text.count(old), 1)
+        sibling = "    #[test]\n    fn updates_equal_recomputation_of_nothing() {}\n\n"
+        source.write_text(text.replace(old, sibling + old), encoding="utf-8")
+        self.assertEqual(problems(self.root, self.list)["also"],
+                         ["nrese-reasoner:lib:graph_sets::tests::updates_equal_recomputation_of_nothing"
+                          " (by graph_sets::tests::updates_equal_recomputation)"],
+                         "SPEC a line's filter selects only tests the list names")
 
     def test_a_file_reading_the_seed_that_no_target_places_is_refused(self):
         """The walk doesn't follow include!, macros, binaries or examples: a seed read there would go unseen."""

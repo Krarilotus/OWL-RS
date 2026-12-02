@@ -18,20 +18,23 @@ mkdir -p "$out"
 deadline=$(( $(date +%s) + ${hours%.*} * 3600 ))
 
 # The test binaries (crate:target) and, per binary, the tests in it that draw random cases (one a
-# line of the list, a seed sweep's ` memory_mib=N` after it): each binary is built and run once a seed.
+# line of the list, read by its one parser, scripts/lib/target_list.py, which refuses a malformed list
+# before anything is built): each binary is built and run once a seed.
+python=${NRESE_PYTHON:-$(command -v python3 || command -v python)}
+list=scripts/lib/fuzz-targets.txt
+lines=$("$python" scripts/lib/target_list.py lines "$list") || { echo "the list $list is refused" >&2; exit 2; }
 declare -A filters
 targets=()
-while IFS=: read -r crate target filter; do
+while IFS=$'\t' read -r crate target filter memory; do
   [ -n "${filters[$crate:$target]+set}" ] || targets+=("$crate:$target")
-  filters[$crate:$target]+=" ${filter%%[[:space:]]*}"
-done < <(grep -v '^#' scripts/lib/fuzz-targets.txt | tr -d '\r' | grep .)
+  filters[$crate:$target]+=" $filter"
+done < <(printf '%s\n' "$lines" | tr -d '\r' | grep .)
 
 # A build's test harness: the one executable cargo built for the requested target (an
 # integration test by its name, or the library) in the test profile. The build of an
 # integration test also gives its crate's program, and a warm build listed it last: on
 # 12 November every server run of a campaign was the program refusing the test filter.
 # Dependencies are never built in the test profile; -p names the crate.
-python=${NRESE_PYTHON:-$(command -v python3 || command -v python)}
 harness() {  # CARGO_JSON TARGET: its path, or why there isn't exactly one
   "$python" - "$1" "$2" <<'EOF'
 import json, sys
@@ -74,7 +77,21 @@ for entry in "${targets[@]}"; do
   fi
   binary["$crate:$target"]="$path"
   echo "$crate:$target $path" >>"$out/binaries.txt"
+  # The harness's own inventory: the tests it lists, and those of them it ignores.
+  mkdir -p "$out/inventory"
+  if ! "$path" --list >"$out/inventory/$crate@$target.all" 2>>"$build_log" \
+     || ! "$path" --list --ignored >"$out/inventory/$crate@$target.ignored" 2>>"$build_log"; then
+    cat "$build_log" >&2
+    echo "the test binary for $crate $target can't list its tests" >&2
+    exit 1
+  fi
 done
+
+# Each line selects a test its harness runs (not ignored, not left out of the build), or nothing runs.
+if ! "$python" scripts/lib/target_list.py runnable "$list" --libtest "$out/inventory"; then
+  echo "a line of $list selects no test that runs (above)" >&2
+  exit 1
+fi
 
 seed=${NRESE_FUZZ_FIRST:-1}
 runs=0

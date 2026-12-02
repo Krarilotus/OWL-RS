@@ -22,7 +22,7 @@ from unittest.mock import patch
 
 READS = ("scripts/lib/fuzz-targets.txt", "benches/suite/suitekit/__init__.py", "benches/suite/suitekit/lock.py",
          "benches/suite/suitekit/ns.py", "benches/suite/suitekit/runtime.py", "scripts/capped-chunk.py",
-         "scripts/seed-sweep.py")
+         "scripts/seed-sweep.py", "scripts/lib/target_list.py")
 
 ROOT = Path(__file__).resolve().parents[3]
 
@@ -168,6 +168,13 @@ class SweepResume(unittest.TestCase):
         targets.write_text("c:t:f memory_mib=8192\n", encoding="utf-8")
         self.args = SimpleNamespace(out=str(self.out), targets=targets, seeds="1-4", first="", budget_min=5,
                                     memory_mib=4000)
+        # The harness's own lists: f, which runs (a test below gives other answers).
+        self.listed = ("f: test\n", "")
+        inventory = patch.object(sweep, "inventory", lambda t: self.listed, create=True)
+        inventory.start()
+        self.addCleanup(inventory.stop)
+        # The rows the tests write are this selection's, as a sweep under it records them.
+        (self.out / "selection.txt").write_text("c:t:f\n", encoding="utf-8")
 
     def sweep_with(self, commands):
         """The sweep, each seed's test a capped chunk (budget 1.2 s) of the given command; by
@@ -243,6 +250,64 @@ class SweepResume(unittest.TestCase):
         self.assertEqual(verdict("1\tc:t\tok\t1.0\t8192\n"), 1)  # seed 2 never ran
         self.assertEqual(verdict("1\tc:t\tok\t1.0\t8192\n", "2-1"), 1)  # no seed: nothing judged
         self.assertEqual(verdict("1\tc:t\tok\t1.0\t8192\n2\tc:t\tCAP-REACHED\t3.0\t8192\n"), 0)
+
+    def verdict_of(self) -> subprocess.CompletedProcess:
+        return subprocess.run([sys.executable, str(ROOT / "scripts/seed-sweep.py"), "--targets", str(self.args.targets),
+                               "verdict", str(self.out), "--seeds", "1-4"], capture_output=True, text=True)
+
+    def no_seed_runs(self):
+        """A sweep chunk that must stop before its first seed: the capped run fails the test if it starts."""
+        def capped(*args):
+            raise AssertionError("a seed ran")
+        out = io.StringIO()
+        with patch.object(sweep, "capped", capped), redirect_stdout(out):
+            code = sweep.run(self.args)
+        return code, out.getvalue()
+
+    def test_rows_made_under_another_selection_never_stand_for_this_one(self):
+        """Sol's review of 2 Dec 2026 (B4): a target that gained a line kept its old ok rows, which satisfied
+        run and verdict though the new test never saw those seeds. Spec: a sweep's directory records its
+        selection; one made under another, or with rows and no record, runs no seed and its verdict is red."""
+        rows = "".join(f"{seed}\tc:t\tok\t1.0\t8192\n" for seed in range(1, 5))
+        (self.out / "results.tsv").write_text(rows, encoding="utf-8")
+        self.assertEqual(self.verdict_of().returncode, 0, "the rows stand for their own selection")
+        self.args.targets.write_text("c:t:f memory_mib=8192\nc:t:g\n", encoding="utf-8")
+        self.listed = ("f: test\ng: test\n", "")
+        code, out = self.no_seed_runs()
+        self.assertEqual(code, 2, "SPEC another selection")
+        self.assertIn("another selection (now added: c:t:g; gone: none)", out)
+        done = self.verdict_of()
+        self.assertEqual(done.returncode, 1, "SPEC another selection's verdict")
+        self.assertIn("another selection", done.stdout)
+        (self.out / "selection.txt").unlink()
+        code, out = self.no_seed_runs()
+        self.assertEqual(code, 2, "SPEC rows with no record")
+        self.assertIn("no record of what they ran", out)
+        self.assertEqual(self.verdict_of().returncode, 1, "SPEC rows with no record")
+
+    def test_a_new_directory_records_its_selection(self):
+        (self.out / "selection.txt").unlink()
+        self.sweep_with({})
+        self.assertEqual((self.out / "selection.txt").read_text(encoding="utf-8"), "c:t:f\n", "SPEC recorded")
+
+    def test_a_line_selecting_no_test_its_harness_runs_runs_no_seed(self):
+        """Sol's review (B2): a line on a test that is ignored, or left out of the build, ran nothing while the
+        target's other lines kept it green. Spec: by the harness's own lists, before the first seed."""
+        for listed, why in ((("f: test\n", "f: test\n"), "ignored"), (("g: test\n", ""), "not listed")):
+            with self.subTest(why=why):
+                self.listed = listed
+                code, out = self.no_seed_runs()
+                self.assertEqual(code, 2, "SPEC runnable")
+                self.assertIn("c:t:f: selects no test c::t runs", out)
+
+    def test_a_malformed_list_is_refused_before_anything_runs(self):
+        """Sol's review (B3): the same line read four ways. Spec: the one parser's refusals, here too."""
+        for text in (" c:t:f\n", "c:t:f memory_mib=8GiB\n"):
+            with self.subTest(text=text):
+                self.args.targets.write_text(text, encoding="utf-8")
+                with self.assertRaises(SystemExit, msg="SPEC refused") as refused:
+                    self.no_seed_runs()
+                self.assertIn("targets.txt:1:", str(refused.exception))
 
 
 if __name__ == "__main__":

@@ -3,9 +3,11 @@
 # (libtest and nextest match a substring). An optional ` memory_mib=N` gives a seed sweep's cap for
 # the target (else its --memory-mib). The one list: scripts/fuzz-campaign.sh (many seeds, hours),
 # the push tier of scripts/check.sh (a few seeds, for the crates a push changes) and
-# scripts/seed-sweep.py (a range of seeds) read it. Add a line with the test; the suite's contract
-# (benches/suite/tests/test_fuzz_targets.py) refuses a test that draws from the variable, directly or
-# through a function of its target, with no line, and a line naming no test of its target.
+# scripts/seed-sweep.py (a range of seeds) read it, each through its one parser, scripts/lib/target_list.py
+# (the grammar and its refusals), and each first checks that every line selects a test its binary runs.
+# Add a line with the test; the suite's contract (benches/suite/tests/test_fuzz_targets.py) refuses a test
+# that draws from the variable, directly or through a function of its target, with no line, and a line
+# naming no test of its target.
 #
 # Tests that read the variable but are not run here, each with its reason (the contract reads these):
 # not run: nrese-store:it:dl::outside::dl_answers_agree_with_outside_reasoners - ignored: it needs the DL kit's reference reasoners (benches/reasoning/dl/outside.sh)

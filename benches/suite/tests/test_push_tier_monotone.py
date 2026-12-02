@@ -27,7 +27,7 @@ import unittest
 
 import isolation  # the suite's git environment policy (inherit())
 
-READS = ("scripts/check.sh",)
+READS = ("scripts/check.sh", "scripts/lib/target_list.py")
 
 ROOT = Path(__file__).resolve().parents[3]
 BASH = shutil.which("bash")
@@ -49,7 +49,9 @@ RECORD = '#!/bin/sh\necho "{name} $*" >> "$CALLS"\nexit 0\n'
 # ALONE_FAILS ("crate:exit ..."): `check` of each crate it names, with its test targets, exits so: one
 # whose tests don't compile alone (101), or the guard refusing the build (75).
 STUBS = {
+    # A test run reports one test run, as libtest's result line does (the seeds step counts them).
     "scripts/cargo-guarded.sh": '#!/bin/sh\necho "guarded ${NRESE_FUZZ_SEED:+seed=$NRESE_FUZZ_SEED }$*" >> "$CALLS"\n'
+                                '[ "$1" != test ] || echo "test result: ok. 1 passed; 0 failed; 0 ignored"\n'
                                 '[ "$1" = check ] || exit 0\ncase " $* " in *" --tests "*) ;; *) exit 0 ;; esac\n'
                                 'for fail in ${ALONE_FAILS:-}; do [ "${fail%%:*}" != "$4" ] || exit "${fail#*:}"; done\n'
                                 'exit 0\n',
@@ -168,6 +170,7 @@ class PushTierMonotone(unittest.TestCase):
             (cls.repo / rel).parent.mkdir(parents=True, exist_ok=True)
             (cls.repo / rel).write_text(text, newline="\n")
         shutil.copy(ROOT / "benches/suite/tests/contracts.py", cls.repo / "benches/suite/tests/contracts.py")
+        shutil.copy(ROOT / "scripts/lib/target_list.py", cls.repo / "scripts/lib/target_list.py")
         (cls.repo / "scripts/cargo-guarded.sh").chmod(0o755)  # check.sh runs it, as the tree's is
         for args in (["add", "-A"], ["commit", "-q", "-m", "base"],
                      ["update-ref", "refs/remotes/origin/refactor/engine-v2", "HEAD"]):

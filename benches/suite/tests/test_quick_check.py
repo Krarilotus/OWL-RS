@@ -146,7 +146,8 @@ class QuickOnTheFleet(fixture.Repo):
 # generated views' crate); alpha and gamma have probes. HAS_NEXTEST says whether cargo-nextest is there;
 # TREE_FAILS makes cargo tree fail (1: for every crate, else for the one it names); a build admission call
 # holding FAIL fails, one holding EMPTY selects no test (nextest then fails, 4, unless told
-# --no-tests=pass; cargo test passes, 0 passed).
+# --no-tests=pass; cargo test passes, 0 passed), as does one ending in EMPTY_AT_END. nextest's list: alpha's random_walk, ignored under
+# IGNORED; beta's random_walk and explore::walk.
 CARGO = """#!/bin/sh
 echo "cargo $*" >> "$CALLS"
 case "$1" in
@@ -161,7 +162,10 @@ GUARDED = """#!/bin/sh
 echo "guarded${NRESE_FUZZ_SEED:+ seed=$NRESE_FUZZ_SEED} $*" >> "$CALLS"
 case "$*" in *"${FAIL:-no failure planted}"*) exit 1 ;; esac
 case "$*" in
-  *"${EMPTY:-no empty selection}"*)
+  "nextest list"*)
+    printf '{"rust-suites":{"alpha":{"testcases":{"random_walk":{"ignored":%s}}},"beta":{"testcases":{"random_walk":%s,"explore::walk":%s}}}}\\n' \\
+      "$([ -n "${IGNORED:-}" ] && echo true || echo false)" '{"ignored":false}' '{"ignored":false}' ;;
+  *"${EMPTY:-no empty selection}"*|*"${EMPTY_AT_END:-no empty selection}")
     case "$*" in nextest*--no-tests=pass*) ;; nextest*) exit 4 ;; *) echo "test result: ok. 0 passed; 0 failed" ;; esac ;;
   test*) echo "test result: ok. 1 passed; 0 failed" ;;
 esac
@@ -224,6 +228,8 @@ class QuickTier(unittest.TestCase):
         shutil.copy(ROOT / "scripts/check.sh", cls.repo / "scripts/check.sh")
         (cls.repo / "benches/suite/tests").mkdir(parents=True)
         shutil.copy(ROOT / "benches/suite/tests/contracts.py", cls.repo / "benches/suite/tests/contracts.py")
+        (cls.repo / "scripts/lib").mkdir()
+        shutil.copy(ROOT / "scripts/lib/target_list.py", cls.repo / "scripts/lib/target_list.py")
         for rel, text in STUBS.items():
             (cls.repo / rel).parent.mkdir(parents=True, exist_ok=True)
             (cls.repo / rel).write_text(text, newline="\n")
@@ -271,7 +277,9 @@ class QuickTier(unittest.TestCase):
                    "& test(probes::)",
                    "guarded nextest run --locked --no-fail-fast --no-tests=fail -p nrese-server "
                    "-E (binary_id(nrese-server::it)) & test(generated_views)",
+                   "guarded nextest list --locked --message-format json -p alpha",
                    "guarded seed=SEED nextest run --locked --no-fail-fast -p alpha -E (binary_id(alpha) & test(random))",
+                   "guarded nextest list --locked --message-format json -p beta",
                    "guarded nextest run --locked --no-fail-fast -p beta -E (binary_id(beta) & test(explore::))", alone]
         steps = {"fmt", "message strings", "clippy", "unit tests", "probes", "generated views", "seeds", "explorer",
                  "locks", "features", "crates alone", "crate scan"}
@@ -351,14 +359,44 @@ class QuickTier(unittest.TestCase):
     def test_no_unit_tests_or_probes_pass_and_no_drift_test_fails_under_both_runners(self):
         # Spec (review r1, 3): a changed crate with no unit tests, or a probes module with none, passes
         # those steps; the generated views' test gone fails its step; the same under nextest and cargo test.
-        cases = (("-p alpha --lib", 0, "unit tests"), ("probes::", 0, "probes"),
-                 ("generated_views", 1, "generated views"))
+        # The unit tests' run ends in `-p alpha --lib`; the seeds step's fallback run of alpha's lib goes on
+        # (`-- random`), and its own empty run fails that step (test_a_line_selecting_no_test_that_runs...).
+        cases = (({"EMPTY_AT_END": "-p alpha --lib"}, 0, "unit tests"), ({"EMPTY": "probes::"}, 0, "probes"),
+                 ({"EMPTY": "generated_views"}, 1, "generated views"))
         for has in ("", "1"):
             for empty, want, step in cases:
                 with self.subTest(nextest=bool(has), empty=empty):
-                    code, steps, _, out = self.tier("quick", ALPHA, HAS_NEXTEST=has, EMPTY=empty)
+                    code, steps, _, out = self.tier("quick", ALPHA, HAS_NEXTEST=has, **empty)
                     self.assertEqual((code, step in steps, steps.get(step) == 0), (want, True, want == 0),
                                      f"SPEC quick-empty\n{out}")
+
+    def test_a_line_selecting_no_test_that_runs_fails_its_step_before_any_seed(self):
+        # Spec (Sol's review of 2 Dec 2026, B2): a line on an ignored test (by nextest's inventory) or one
+        # whose run runs none (cargo test's own count) fails the seeds step, the line named; under nextest
+        # before any seed runs. Controls: the same tier passes in test_a_changed_crate_gets_the_quick_steps.
+        for has, env in (("1", {"IGNORED": "1"}), ("", {"EMPTY": "-- random"})):
+            with self.subTest(nextest=bool(has)):
+                code, steps, calls, out = self.tier("quick", ALPHA, HAS_NEXTEST=has, **env)
+                self.assertEqual((code, steps.get("seeds", 0) != 0), (1, True), f"SPEC runnable\n{out}")
+                self.assertIn("alpha:lib:random", out, "SPEC the line named")
+                if has:
+                    self.assertFalse([c for c in calls if "seed=" in c], f"SPEC before any seed\n{calls}")
+
+    def test_a_list_its_parser_refuses_fails_its_step_and_runs_nothing(self):
+        # Spec (Sol's review, B3): a leading space, a malformed cap: the one parser's refusals, here too.
+        path = self.repo / "scripts/lib/fuzz-targets.txt"
+        original = path.read_text()
+        for text in (" alpha:lib:random\n", "alpha:lib:random memory_mib=8GiB\n"):
+            with self.subTest(text=text):
+                path.write_text(text, newline="\n")
+                try:
+                    code, steps, calls, out = self.tier("quick", ALPHA, HAS_NEXTEST="1")
+                finally:
+                    path.write_text(original, newline="\n")
+                self.assertEqual((code, steps.get("seeds", 0) != 0), (1, True), f"SPEC refused\n{out}")
+                self.assertIn("fuzz-targets.txt:1:", out)
+                self.assertFalse([c for c in calls if "seed=" in c or "test(random)" in c or "-- random" in c],
+                                 f"SPEC runs nothing\n{calls}")
 
     def test_targets_that_cant_be_told_fail_their_step(self):
         # Spec (review r1, 5): a failed lookup of the dependents and a target list that can't be read

@@ -391,27 +391,38 @@ run_seeds() {
   run_targets "random tests" scripts/lib/fuzz-targets.txt "$seeds" "$@"
 }
 
-# The tests a target list names (LIST: crate:target:filter[ memory_mib=N], target `lib` for the unit tests) of the
-# given crates: once for each seed of SEEDS, or once as they are for none. WHAT names them in a failure.
+# The tests a target list names (LIST, read by its one parser, scripts/lib/target_list.py: crate:target:filter,
+# target `lib` for the unit tests) of the given crates: once for each seed of SEEDS, or once as they are for
+# none. WHAT names them in a failure. A list the parser refuses or can't read fails (2): it never selects
+# nothing. Before any seed, each line must select a test its binary runs, by the compiled inventory (nextest's
+# list; without nextest, the line's own run must run one): an ignored test, one a `cfg` leaves out, a target
+# Cargo no longer builds fail here, the line named.
 run_targets() {
   local what=$1 list=$2 seeds=$3
   shift 3
-  local -A wanted=()
+  [ $# -gt 0 ] || return 0
   local -a crates=() targets=() filters=() exprs=()
-  local name crate target filter seed binary code=0 expr out i how content
-  # A list that can't be read fails: it never selects nothing.
-  content=$(cat -- "$list") || { echo "$what: can't read the list $list" >&2; return 2; }
-  for name in "$@"; do wanted[$name]=1; done
-  while IFS=: read -r crate target filter; do
-    filter=${filter%%[[:space:]]*}  # a seed sweep's ` memory_mib=N` after it
-    [ -n "${wanted[$crate]:-}" ] || continue
+  local crate target filter memory seed binary code=0 expr out i how lines inventory ran
+  lines=$(python scripts/lib/target_list.py lines "$list" "$@") || { echo "$what: the list $list is refused" >&2; return 2; }
+  while IFS=$'\t' read -r crate target filter memory; do
     crates+=("$crate") targets+=("$target") filters+=("$filter")
     binary=$crate
     [ "$target" = lib ] || binary="$crate::$target"
-    exprs+=("(binary_id($binary)${filter:+ & test($filter)})")
-  done < <(printf '%s\n' "$content" | grep -v '^#' | tr -d '\r' | grep .)
+    exprs+=("(binary_id($binary) & test($filter))")
+  done < <(printf '%s\n' "$lines" | tr -d '\r' | grep .)
   [ ${#exprs[@]} -gt 0 ] || return 0
   expr=$(IFS='|'; echo "${exprs[*]}")
+  if nextest; then
+    inventory=$(mktemp) || return 2
+    # shellcheck disable=SC2046
+    if ! "$guarded" nextest list --locked --message-format json $(package_args "${crates[@]}") > "$inventory" \
+        || ! python scripts/lib/target_list.py runnable "$list" --nextest "$inventory" "$@"; then
+      echo "$what: a line of $list selects no test that runs (above), or the inventory failed"
+      rm -f -- "$inventory"
+      return 1
+    fi
+    rm -f -- "$inventory"
+  fi
   for seed in ${seeds:-none}; do
     local -a with=()
     how=""
@@ -431,8 +442,16 @@ run_targets() {
       local kind=(--test "${targets[i]}")
       [ "${targets[i]}" = lib ] && kind=(--lib)
       # shellcheck disable=SC2086
-      if ! env "${with[@]}" "$guarded" test --locked -q -p "${crates[i]}" "${kind[@]}" -- ${filters[i]} > /dev/null 2>&1; then
+      if ! out=$(env "${with[@]}" "$guarded" test --locked -q -p "${crates[i]}" "${kind[@]}" -- ${filters[i]} 2>&1); then
         echo "$what fail: ${how}cargo test -p ${crates[i]} ${kind[*]} -- ${filters[i]}"
+        code=1
+        continue
+      fi
+      # libtest's count of the tests it ran (passed and failed; an ignored one didn't run).
+      ran=$(printf '%s\n' "$out" | sed -n 's/^test result: [a-zA-Z]*\. \([0-9]*\) passed; \([0-9]*\) failed.*/\1 \2/p' \
+        | awk '{ n += $1 + $2 } END { print n + 0 }')
+      if [ "$ran" -eq 0 ]; then
+        echo "$what fail: ${list}: ${crates[i]}:${targets[i]}:${filters[i]} ran no test (${how}none listed, or each ignored or left out of the build)"
         code=1
       fi
     done
