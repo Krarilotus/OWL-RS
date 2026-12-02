@@ -161,18 +161,19 @@ class LandingPlans(PlanningFixtures):
             commit_fixture(root)
             refuses(self.cli_plan(checkout=root, harness="HEAD^"))
 
-        # Spec (2 Dec 2026): a harness whose first report says nothing of its pair (pair_due, version 2) is
-        # refused before the timing starts, not after it, when the second round would find no field.
-        with self.subTest(harness="paired report version 1"), tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            git_fixture(root, "init", "-q")
-            runner = root / "benches" / "fast" / "release_gate.py"
-            runner.parent.mkdir(parents=True)
-            runner.write_text('summary["landing"] = True\nPAIRED_REPORT_VERSION = 1\n', encoding="utf-8")
-            commit_fixture(root)
-            (root / "Cargo.lock").touch()
-            commit_fixture(root)
-            refuses(self.cli_plan(checkout=root, harness="HEAD^"))
+        # Spec (2 Dec 2026): a harness whose first report says nothing of its pair (pair_due, version 2), or
+        # whose words still say "cleared" (version 3), is refused before the timing starts.
+        for old in (1, 2):
+            with self.subTest(harness=f"paired report version {old}"), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                git_fixture(root, "init", "-q")
+                runner = root / "benches" / "fast" / "release_gate.py"
+                runner.parent.mkdir(parents=True)
+                runner.write_text(f'summary["landing"] = True\nPAIRED_REPORT_VERSION = {old}\n', encoding="utf-8")
+                commit_fixture(root)
+                (root / "Cargo.lock").touch()
+                commit_fixture(root)
+                refuses(self.cli_plan(checkout=root, harness="HEAD^"))
 
         git = ["git", "-C", str(gate_module.ROOT)]
         history = subprocess.run([*git, "log", "--first-parent", "-1", "--format=%H^", "-S", "PAIRED_REPORT_VERSION = ",
@@ -338,8 +339,8 @@ class LandingRoundJob(PlanningFixtures):
     # A screen runs exactly the named cases and uses the
     # first report's harness. A bad second round leaves the first word standing, and cleanup comes last.
     # Missing declared evidence refuses publication. A completed confirmation exits 0 and has no evidence errors.
-    def test_last_step_with_cleared_and_screened_reports(self):
-        runs = [(CALM, None, "cleared"), (LOSS, None, "confirmed loss"),
+    def test_last_step_with_unscreened_and_screened_reports(self):
+        runs = [(CALM, None, "nothing screened"), (LOSS, None, "confirmed loss"),
                 (LOSS, "schedule", "needs a second round"), (LOSS, "provenance", "needs a second round"),
                 (LOSS, "missing evidence", "needs a second round")]
         for contrasts, fault, word in runs:
@@ -390,7 +391,7 @@ class LandingRoundJob(PlanningFixtures):
         with tempfile.TemporaryDirectory() as tmp:
             code, first, final, _, _, _ = self.continue_fixture(Path(tmp), second_contrasts=CALM, failed_other=True)
         self.assertEqual(final["candidate_failures"].get(OTHER), first["candidate_failures"][OTHER])
-        self.assertEqual((code, final["word"], final["passed"]), (0, "cleared", False))
+        self.assertEqual((code, final["word"], final["passed"]), (0, "screened, not confirmed", False))
         self.assertTrue(any(line.startswith(f"{OTHER}:") for line in final["blocking"]))
         self.assertTrue(any(line.startswith(f"{OTHER}:") for line in final["other_blocking"]))
 

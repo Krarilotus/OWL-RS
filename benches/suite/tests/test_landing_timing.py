@@ -86,12 +86,14 @@ class LandingWords(unittest.TestCase):
             paired_words[gatestats.landing_words(FAMILY, first, second)["word"]] += 1
 
         with self.subTest(round="first"):
-            self.assertEqual(first_words["cleared"] + first_words["needs a second round"], TRIALS, first_words)
+            self.assertEqual(first_words["nothing screened"] + first_words["needs a second round"], TRIALS, first_words)
             rate = first_words["needs a second round"] / TRIALS
             print(f"Normal null screen {rate:.2%}, cap 10 %, with 3 SE {0.10 + three_se(0.10):.2%}", flush=True)
             self.assertLessEqual(rate, 0.10 + three_se(0.10))
         with self.subTest(round="paired"):
-            self.assertEqual(paired_words["cleared"] + paired_words["confirmed loss"], TRIALS, paired_words)
+            # The words say what the rounds showed, never "cleared" (nothing bounds a loss here).
+            self.assertEqual(paired_words["nothing screened"] + paired_words["screened, not confirmed"]
+                             + paired_words["confirmed loss"], TRIALS, paired_words)
             rate = paired_words["confirmed loss"] / TRIALS
             print(f"Normal null confirmation {rate:.2%}, cap 5 %, with 3 SE {0.05 + three_se(0.05):.2%}", flush=True)
             self.assertLessEqual(rate, 0.05 + three_se(0.05))
@@ -104,6 +106,19 @@ class LandingWords(unittest.TestCase):
         first[family[-1]] = 0.023
         second = dict.fromkeys(family, 0.001)
         self.assertEqual(gatestats.landing_words(family, first, second)["confirmed"], family[:-1])
+
+    # Spec (the master, 2 Dec 2026): no word says "no loss" without a bound, and nothing here bounds one:
+    # the words say what the rounds showed. No row screened -> "nothing screened"; a row screened that
+    # the pair didn't confirm -> "screened, not confirmed".
+    def test_the_words_say_what_the_rounds_showed_never_cleared(self):
+        family = FAMILY[:2]
+        calm = dict.fromkeys(family, 0.5)
+        self.assertEqual(gatestats.landing_words(family, calm)["word"], "nothing screened")
+        self.assertEqual(gatestats.landing_words(family, calm, dict.fromkeys(family, 0.001))["word"],
+                         "nothing screened", "a pair whose first round screened nothing")
+        screened = {**calm, family[0]: 0.001}
+        self.assertEqual(gatestats.landing_words(family, screened, dict.fromkeys(family, 0.9))["word"],
+                         "screened, not confirmed")
 
     # Spec: fix pass 1 F1 and design D1–D2 say the catalogue's planned dimensions
     # include unread memory and set the screen cutoff before measurements arrive.
@@ -118,7 +133,7 @@ class LandingWords(unittest.TestCase):
             self.assertEqual(reading.get("p"), 1)
             self.assertEqual(set(report["lines"]), {ANON, *(f"base|{CASE}|time/{s}" for s in series)})
         with self.subTest(answer="screen cutoff"):
-            self.assertEqual(report.get("word"), "cleared")
+            self.assertEqual(report.get("word"), "nothing screened")
             self.assertEqual(summary(contrasts)["word"], "needs a second round")
 
     # Spec: fix pass 1 F1 says an unavailable plan family leaves the report's opening
@@ -162,7 +177,7 @@ class LandingWords(unittest.TestCase):
         contrasts = [math.log1p(x / 100) for x in (5, 6, 7, 5, 6, 7, 5, 6)]
         report = summary(contrasts, baseline=100)
         self.assertEqual(lines_for(report).get("clearance"), "not resolved to 3 % (discrete counter)")
-        self.assertEqual(report["word"], "cleared")
+        self.assertEqual(report["word"], "nothing screened")
         self.assertEqual(report["screened"], [])
 
     # Spec: landing timing design §3 D4 says all-equal units without a floor

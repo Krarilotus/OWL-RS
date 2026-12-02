@@ -54,8 +54,10 @@ from suitekit.checkout import STORED_OBJECTS, checkout_differs  # noqa: E402,F40
 CAMPAIGN_BLOCKS = 2  # blocks a round at least (each: every case on every side, twice, as a palindrome)
 LANDING_BLOCKS = 8
 # A complete pair exits zero even when it records a release verdict failure (1); the first report says
-# whether its pair is due, `pair_due`, which schedules it (2). Mode C plans only with a harness of this one.
-PAIRED_REPORT_VERSION = 2
+# whether its pair is due, `pair_due`, which schedules it (2); its words say what the rounds showed,
+# "nothing screened" or "screened, not confirmed", never "cleared" (3). Mode C plans only with a harness of
+# this one.
+PAIRED_REPORT_VERSION = 3
 LANDING_CASES = ("load-entities", "load-threads", "q-snowflake", "q-star", "op-group", "commits-plain",
                  "commits-rdfs", "custom-tc", "rl-single-thread", "rl-clique", "ql-lubm10", "dl-pipeline",
                  "shacl-lubm", "deletes-tail", "writes-under-readers")
