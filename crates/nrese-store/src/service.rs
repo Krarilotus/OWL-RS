@@ -1324,21 +1324,20 @@ impl StoreService {
     }
 
     /// The QL rewriting over `closure` for a publication that starts it anew: with the
-    /// compiled schema and the notes of commits of the last one made over `closure` (kept
-    /// while the store is open, a cache over the schema's content, right by its key), but
-    /// none of its answers of what the data has (design §3): those live with the
-    /// publications that had them, as long as they do. A read reaches a rewriting through its
-    /// publication's basis alone, never as a fallback.
+    /// compiled schema and the notes of commits the store's rewritings over `closure` share
+    /// (kept while the store is open, a cache over the schema's content, right by its key),
+    /// but no answers of what the data has (design §3): those live with the publications
+    /// that had them, as long as they do. The slot holds a rewriting no publication carries,
+    /// which never answers. A read reaches a rewriting through its publication's basis alone,
+    /// never as a fallback.
     fn rewriting(&self, closure: nrese_sparql::ql::Closure) -> Rewriting {
         let mut slot = self.ql_rewritings[usize::from(closure.lists)]
             .lock()
             .unwrap_or_else(|p| p.into_inner());
-        let rewriting = std::sync::Arc::new(match slot.as_deref() {
-            Some(last) => last.without_probes(),
-            None => nrese_sparql::ql::QlRewriting::new(closure),
+        let shared = slot.get_or_insert_with(|| {
+            std::sync::Arc::new(nrese_sparql::ql::QlRewriting::new(closure))
         });
-        *slot = Some(std::sync::Arc::clone(&rewriting));
-        rewriting
+        std::sync::Arc::new(shared.without_probes())
     }
 
     /// When queries are rewritten for OWL 2 QL.

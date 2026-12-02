@@ -151,8 +151,8 @@ It takes no other lock and does no engine work while held.
 The store's QL rewriting (`QlRewriting`, `crates/nrese-sparql/src/ql/mod.rs`; per closure, the rewritings a store makes share one `cached` and
 one `notes` for the store's life): a read takes its `cached` mutex, then `notes` inside it, then reads the snapshot and its dictionary under
 `cached`; a commit takes `notes` alone, under the writer slot and the access state's read lock, after it has read its changes. `notes` is a leaf,
-released before any engine call. The store's slot of the last rewriting per closure (`ql_rewritings`, `crates/nrese-store/src/service.rs`) is
-a leaf taken under the writer slot.
+released before any engine call. The store's slot per closure (`ql_rewritings`, `crates/nrese-store/src/service.rs`), a rewriting no publication
+carries and so with no answers, is a leaf taken under the writer slot.
 
 The `owl2-dl` bounds (U1) are `Bounds` in `crates/nrese-store/src/dl/bounds.rs:145`. Its `state` and `view` mutexes guard
 serial work only: taking what a read or a commit needs, a revision check, publishing, applying a computed change. The engine's writer slot and
