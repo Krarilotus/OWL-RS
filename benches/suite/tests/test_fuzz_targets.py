@@ -6,7 +6,9 @@ cannot drift. Every test that draws from NRESE_FUZZ_SEED, directly or through a 
 has a line, or a `# not run: crate:target:path - reason` line saying why it isn't run. Every line names
 a test of its target by its libtest path, so a line whose test moved, was renamed or is ignored fails
 here instead of running nothing; and no line's filter (a substring, to libtest and nextest) selects a test the
-list doesn't name. Which tests draw from the seed: seeded_tests.py.
+list doesn't name. A file reading the variable is one the contract places in a target, so a read it can't
+see (an include!d file, a binary, an example) fails here too. Which tests draw from the seed, and what the
+walk doesn't see: seeded_tests.py.
 
 Run: python benches/suite/tests/isolation.py discover -s benches/suite/tests -p test_fuzz_targets.py
 An assertion tagged `SPEC <tag>` states the behaviour its test is for.
@@ -41,13 +43,18 @@ def problems(root: Path, text: str) -> dict[str, list[str]]:
     """What the contract refuses in a tree and a list, each as crate:target:path: `missing`, a test drawing
     from the seed with neither a line nor a reason; `dead`, a line naming no test of its target (a run line, no
     test that runs: the runners skip an ignored test unless asked); `also`, a
-    test a line's filter selects that the list doesn't name."""
+    test a line's filter selects that the list doesn't name; `unplaced`, a file (its path) reading the seed
+    that no target's walk places, whose tests the contract can't see."""
     run, not_run = listed(text)
     seeded_tests.code_of.cache_clear()  # the sources as they are now
-    tests = {(crate, target): seeded_tests.tests_of(d, target)
+    placed: set = set()
+    tests = {(crate, target): seeded_tests.tests_of(d, target, placed)
              for crate, d in seeded_tests.crate_dirs(root).items() for target in seeded_tests.targets(d)}
     named = set(run) | set(not_run)
-    out = {"missing": [], "dead": [], "also": []}
+    out = {"missing": [], "dead": [], "also": [], "unplaced": sorted(
+        f.resolve().relative_to(root.resolve()).as_posix() for f in root.glob("crates/**/*.rs")
+        if seeded_tests.SEED[1:-1] in f.read_text(encoding="utf-8")
+        and seeded_tests.MARK in seeded_tests.code_of(f)[1] and f.resolve() not in placed)}
     for (crate, target), found in sorted(tests.items()):
         out["missing"] += [f"{crate}:{target}:{t.path}" for t in found
                            if t.seeded and (crate, target, t.path) not in named]
@@ -77,6 +84,9 @@ class FuzzTargets(unittest.TestCase):
 
     def test_a_line_selects_only_tests_the_list_names(self):
         self.assertEqual(self.found["also"], [], "SPEC a line's filter selects only tests the list names")
+
+    def test_every_file_reading_the_seed_is_placed_in_a_target(self):
+        self.assertEqual(self.found["unplaced"], [], "SPEC a file reading the seed is one the contract places in a target")
 
 
 PLANTED = '''
@@ -118,7 +128,7 @@ class Planted(unittest.TestCase):
 
     def test_a_new_seeded_test_in_a_listed_target_is_refused_until_it_has_a_line(self):
         """The list's gap of 2 Dec: a target with lines took any new seeded test as covered."""
-        self.assertEqual(problems(self.root, self.list), {"missing": [], "dead": [], "also": []})
+        self.assertEqual(problems(self.root, self.list), {"missing": [], "dead": [], "also": [], "unplaced": []})
         with open(self.crate / "src" / "tests" / "mod.rs", "a", encoding="utf-8") as f:
             f.write(PLANTED)
         found = problems(self.root, self.list)
@@ -153,6 +163,15 @@ class Planted(unittest.TestCase):
         self.assertEqual(problems(self.root, self.list)["dead"],
                          ["nrese-reasoner:lib:graph_sets::tests::updates_equal_recomputation"],
                          "SPEC a line naming an ignored test is refused: it would run nothing")
+
+    def test_a_file_reading_the_seed_that_no_target_places_is_refused(self):
+        """The walk doesn't follow include!, macros, binaries or examples: a seed read there would go unseen."""
+        tests = self.crate / "src" / "tests"
+        (tests / "planted_include.rs").write_text(PLANTED, encoding="utf-8")
+        with open(tests / "mod.rs", "a", encoding="utf-8") as f:
+            f.write('\ninclude!("planted_include.rs");\n')
+        self.assertEqual(problems(self.root, self.list)["unplaced"], ["crates/nrese-reasoner/src/tests/planted_include.rs"],
+                         "SPEC a file reading the seed is one the contract places in a target")
 
 
 if __name__ == "__main__":

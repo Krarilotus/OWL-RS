@@ -7,6 +7,10 @@ test draws from the seed when its body reads the variable ("NRESE_FUZZ_SEED" in 
 or calls a function of its target that does, at any depth (a shared helper such as a test's rng). A call
 is a function's name followed by `(`, unless a `.` comes before it: names are matched, not types, so a
 same-named function elsewhere in the target counts too, which errs toward a test being seeded.
+
+Not seen: tests in an include!d file, tests a macro writes, a binary's or an example's tests, and a draw
+reached only through a method call, a function pointer or a renaming `use`. The contract refuses a file that
+reads the variable and that no target's walk places, so a direct read in any of these fails it.
 """
 from __future__ import annotations
 
@@ -142,14 +146,17 @@ def targets(crate_dir: Path) -> list[str]:
     return out
 
 
-def tests_of(crate_dir: Path, target: str) -> list[Test]:
-    """A target's tests, each with whether it draws from the seed."""
+def tests_of(crate_dir: Path, target: str, placed: set | None = None) -> list[Test]:
+    """A target's tests, each with whether it draws from the seed; the files it walked go into `placed`."""
     root = target_root(crate_dir, target)
     if root is None or not root.is_file():
         return []
     functions: dict[str, list[str]] = {}
     found: list = []
-    items(root, [], root.parent, functions, found, set())
+    seen: set = set()
+    items(root, [], root.parent, functions, found, seen)
+    if placed is not None:
+        placed |= {p.resolve() for p in seen}
     seeded = {name for name, bodies in functions.items() if any(MARK in b for b in bodies)}
     calls = None
     while seeded:  # every function that calls one that draws, at any depth
