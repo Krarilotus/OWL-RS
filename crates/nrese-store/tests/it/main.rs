@@ -61,6 +61,7 @@ mod support_cap_tests;
 mod support_round_tests;
 mod transfer_memory_tests;
 mod triple_depth_ceiling_tests;
+mod triple_depth_tests;
 mod unkept_facts_tests;
 mod unread_import_status_tests;
 mod update_memory_tests;

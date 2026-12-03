@@ -18,6 +18,7 @@ mod private_search_tests;
 mod replication_tests;
 mod support;
 mod text_scope_tests;
+mod triple_depth_tests;
 mod vector_tests;
 mod vocabulary_tests;
 
