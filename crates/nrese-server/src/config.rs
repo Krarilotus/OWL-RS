@@ -176,6 +176,10 @@ impl ServerConfig {
             ("reasoner.ql_hub_degree", store.ql_hub_degree.to_string()),
             ("reasoner.support_sets", store.support_sets.to_string()),
             (
+                "rdf.max_triple_term_depth",
+                store.max_triple_term_depth.to_string(),
+            ),
+            (
                 "reasoner.semantics",
                 store
                     .reasoning_semantics(&self.reasoner)

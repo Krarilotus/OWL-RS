@@ -661,10 +661,14 @@ impl StoreService {
         process_memory.supported(nrese_exec::memory::READS_MEMORY)?;
         // The process's settings, set once (D16-489): a later store's differ and are left.
         crate::process_settings::apply_process_settings(&config);
+        // Read once; both constructors take the same limit.
+        let defaults = EngineConfig {
+            max_triple_term_depth: config.max_triple_term_depth,
+            ..EngineConfig::default()
+        };
         let engine = match config.mode {
-            StoreMode::InMemory => Engine::new(EngineConfig::default())?,
+            StoreMode::InMemory => Engine::new(defaults)?,
             StoreMode::OnDisk => {
-                let defaults = EngineConfig::default();
                 let engine_config = EngineConfig {
                     durability: nrese_engine::DurabilityConfig {
                         verify_on_open: config.verify_on_open,

@@ -35,6 +35,19 @@ fn started() -> StoreService {
     store
 }
 
+/// A store whose writes may nest triple terms `limit` deep, holding what [`started`] holds.
+fn limited(limit: usize) -> StoreService {
+    let store = StoreService::new(StoreConfig {
+        max_triple_term_depth: limit,
+        ..StoreConfig::in_memory()
+    })
+    .expect("store");
+    store
+        .execute_update_str(&format!("{PREFIXES}INSERT DATA {{ :r :p :o . :x :p :y }}"))
+        .expect("the start");
+    store
+}
+
 /// Wraps `:r :p`'s object in one more level, as an update.
 fn wrap(store: &StoreService) -> Result<(), String> {
     store
@@ -213,7 +226,8 @@ fn a_bulk_load_stores_the_bound_and_refuses_past_it() {
     outcome.expect("a term B deep loads");
     assert_eq!(statements(&at), 3);
     let (past, outcome) = load("past.nq", B + 1);
-    assert!(outcome.is_err(), "a term B + 1 deep was loaded");
+    let outcome = outcome.map(|_| ()).map_err(|error| error.to_string());
+    refused_too_deep(outcome, "a bulk load of a term B + 1 deep");
     assert_eq!(statements(&past), 2);
 }
 
@@ -283,4 +297,127 @@ fn a_construct_template_past_the_bound_is_refused() {
     };
     construct(&nested(B - 1)).expect("a template making a term B deep");
     refused_too_deep(construct(&nested(B)), "a template making a term B + 1 deep");
+}
+
+/// `INSERT DATA` stores a term at a lowered limit and refuses one past it, nothing applied.
+#[test]
+fn insert_data_stores_a_lowered_limit_and_refuses_past_it() {
+    let store = limited(4);
+    let insert = |depth: usize| {
+        store
+            .execute_update_str(&format!(
+                "{PREFIXES}INSERT DATA {{ :r :q {} }}",
+                deep_text(depth)
+            ))
+            .map(|_| ())
+            .map_err(|error| error.to_string())
+    };
+    insert(4).expect("a term 4 deep is stored");
+    let held = statements(&store);
+    refused_too_deep(insert(5), "INSERT DATA of a term 5 deep");
+    assert_eq!(statements(&store), held);
+}
+
+/// The store's limit may only lower the ceiling: a store set above it doesn't open.
+#[test]
+fn the_limit_may_only_lower_the_ceiling() {
+    let config = |limit: usize| StoreConfig {
+        max_triple_term_depth: limit,
+        ..StoreConfig::in_memory()
+    };
+    assert!(StoreService::new(config(B)).is_ok());
+    let Err(error) = StoreService::new(config(B + 1)) else {
+        panic!("a store set above the ceiling opened");
+    };
+    assert!(
+        error.to_string().contains("may only lower the ceiling"),
+        "{error}"
+    );
+}
+
+/// A bulk load that quarantines what it can't read still refuses a term nested past the
+/// limit, whether its reader or the store's lowered limit refuses it: the load stops, and
+/// nothing of the file is loaded.
+#[test]
+fn a_quarantining_bulk_load_refuses_past_the_limit() {
+    let dir = tempfile::tempdir().expect("dir");
+    for (name, limit, depth) in [("reader.nq", B, B + 1), ("lowered.nq", 4, 5)] {
+        let path = dir.path().join(name);
+        std::fs::write(
+            &path,
+            format!(
+                "<http://example.com/r> <http://example.com/q> <http://example.com/v> .\n\
+                 <http://example.com/r> <http://example.com/q> {} .\n",
+                deep_text(depth)
+            ),
+        )
+        .expect("file");
+        let store = limited(limit);
+        let outcome = store
+            .bulk_load(&BulkLoadRequest {
+                files: vec![path],
+                replace: false,
+                graph: GraphTarget::DefaultGraph,
+                invalid: Some(nrese_store::InvalidStatements::Quarantine),
+            })
+            .map(|_| ())
+            .map_err(|error| error.to_string());
+        refused_too_deep(outcome, name);
+        assert_eq!(statements(&store), 2, "{name}");
+    }
+}
+
+/// `SERVICE SILENT` silences its endpoint's failure only: the query's own refusal of a term
+/// built past the bound still refuses the query.
+#[test]
+fn service_silent_passes_a_depth_refusal_up() {
+    let outcome = store()
+        .execute_query_str(&format!(
+            "{PREFIXES}SELECT * WHERE {{ BIND(:o AS ?b0){} \
+             SERVICE SILENT <http://example.invalid/sparql> {{ ?x ?y ?z }} }}",
+            chain(B + 1)
+        ))
+        .map(|_| ())
+        .map_err(|error| error.to_string());
+    refused_too_deep(outcome, "binds past the bound beside SERVICE SILENT");
+}
+
+/// TEMPORARY, until a triple term can be built only through a constructor that checks its
+/// depth: the listed places where a query or update builds a triple term around a bound
+/// one, each refusing past the bound with nothing applied. `TRIPLE()` (on the stored term's
+/// id first, then in the general evaluator), a `CONSTRUCT` template, an `INSERT` template
+/// and a `DELETE` template.
+#[test]
+fn temporary_each_listed_query_gate_refuses_past_the_bound() {
+    let store = nested(B);
+    let query = |text: &str| {
+        store
+            .execute_query_str(&format!("{PREFIXES}{text}"))
+            .map(|_| ())
+            .map_err(|error| error.to_string())
+    };
+    let update = |text: &str| {
+        store
+            .execute_update_str(&format!("{PREFIXES}{text}"))
+            .map(|_| ())
+            .map_err(|error| error.to_string())
+    };
+    refused_too_deep(
+        query("SELECT ?n WHERE { :r :p ?t BIND(TRIPLE(:s, :p, ?t) AS ?n) }"),
+        "TRIPLE()",
+    );
+    refused_too_deep(
+        query("CONSTRUCT { :r :q <<( :s :p ?t )>> } WHERE { :r :p ?t }"),
+        "a CONSTRUCT template",
+    );
+    refused_too_deep(
+        update("INSERT { :r :q <<( :s :p ?t )>> } WHERE { :r :p ?t }"),
+        "an INSERT template",
+    );
+    refused_too_deep(
+        update("DELETE { :r :p <<( :s :p ?t )>> } WHERE { :r :p ?t }"),
+        "a DELETE template",
+    );
+    assert_eq!(depth_of_r(&store), B);
+    assert_eq!(statements(&store), 2);
 }

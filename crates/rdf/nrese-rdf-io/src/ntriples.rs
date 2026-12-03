@@ -43,6 +43,10 @@ type Failure = (Range<usize>, &'static str);
 /// ceiling a store may hold ([`nrese_rdf::MAX_TRIPLE_TERM_DEPTH`]), so every export loads back.
 const MAX_NESTING: usize = nrese_rdf::MAX_TRIPLE_TERM_DEPTH;
 
+/// The failure of a triple term nested past [`MAX_NESTING`]: [`syntax`] makes it the bound's
+/// refusal ([`RdfSyntaxError::term_too_deep`]), with the refusal's text.
+const TOO_DEEP: &str = "a triple term nested past the limit";
+
 enum Node {
     Iri(Text),
     Blank(Text),
@@ -355,7 +359,7 @@ impl LineParser {
     fn triple_term(&mut self, line: &str, i: &mut usize, depth: usize) -> Result<Triple, Failure> {
         let bytes = line.as_bytes();
         if depth > MAX_NESTING {
-            return Err((*i..*i + 3, "triple terms nested too deeply"));
+            return Err((*i..*i + 3, TOO_DEEP));
         }
         *i = skip_space(bytes, *i + 3);
         let subject: NamedOrBlankNode = match bytes.get(*i) {
@@ -684,7 +688,15 @@ fn syntax(
             offset: offset + at as u64,
         }
     };
-    RdfSyntaxError::new(message, position(range.start)..position(range.end))
+    let location = position(range.start)..position(range.end);
+    if message == TOO_DEEP {
+        let refused = nrese_rdf::TermTooDeep {
+            depth: MAX_NESTING + 1,
+            limit: MAX_NESTING,
+        };
+        return RdfSyntaxError::too_deep(refused, location);
+    }
+    RdfSyntaxError::new(message, location)
 }
 
 // ---------------------------------------------------------------------------------------

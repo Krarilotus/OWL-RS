@@ -29,6 +29,8 @@ struct Detail {
     ends: bool,
     cut: bool,
     lines: bool,
+    /// A triple term nested past the reader's limit: not a recoverable syntax error.
+    too_deep: Option<nrese_rdf::TermTooDeep>,
 }
 
 /// The longest text of a skipped statement a consumer keeps whole (a quarantine), and so the
@@ -61,7 +63,21 @@ impl RdfSyntaxError {
             ends: false,
             cut: false,
             lines: true,
+            too_deep: None,
         }))
+    }
+
+    /// A triple term nested past the reader's limit, at `location`: its text is the refusal's.
+    pub(crate) fn too_deep(refused: nrese_rdf::TermTooDeep, location: Range<TextPosition>) -> Self {
+        let mut error = Self::new(refused.to_string(), location);
+        error.0.too_deep = Some(refused);
+        error
+    }
+
+    /// The refusal, where the input nests a triple term past the reader's limit: the same
+    /// refusal a store gives for a term past its bound, never a statement to skip.
+    pub fn term_too_deep(&self) -> Option<nrese_rdf::TermTooDeep> {
+        self.0.too_deep
     }
 
     /// The error with its location's offset only: no line or column it doesn't know.

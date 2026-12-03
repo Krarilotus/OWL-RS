@@ -408,6 +408,14 @@ pub const SETTINGS: &[Setting] = &[
         "Run the OWL 2 QL consistency assessment on a primary. Fixed at open.",
     ),
     setting(
+        "rdf.max_triple_term_depth",
+        names::MAX_TRIPLE_TERM_DEPTH,
+        Integer,
+        Unset::Number(nrese_rdf::MAX_TRIPLE_TERM_DEPTH as u64),
+        "How deep triple terms may nest in what the store is asked to write; deeper is refused. \
+         It may only lower the ceiling, 128.",
+    ),
+    setting(
         "reasoner.ql_hub_degree",
         names::QL_HUB_DEGREE,
         Integer,

@@ -196,6 +196,14 @@ Set by `budgets.result_cache` (`NRESE_QUERY_CACHE_BYTES`; older key `store.query
 - EXPLAIN marks each operator answered from the cache (`"cache": "hit"`) or taken from another query computing it (`"cache": "shared"`); `GET /api/v1/repositories/{id}/cache` shows the counts, `DELETE` on it drops every result not pinned
 - pins (`budgets.result_cache_pins`, paths separated by `;` in the environment): SPARQL query files run at startup and pinned in the result cache, each under its file name without the extension (`top-classes.rq` is the pin `top-classes`); a missing file, a query that can't be cached, or results larger than the budget leaves are a startup error. A pinned result is never evicted while the store doesn't change; after a commit it is pinned again the next time its query runs. Pins are also set and removed while the server runs, through `PUT`/`DELETE /api/v1/repositories/{id}/cache/pins/{name}` ([http-api.md](http-api.md))
 
+## RDF terms
+
+| Key | Env | Type | Default | Scope | Meaning |
+|---|---|---|---|---|---|
+| <a id="rdf.max_triple_term_depth"></a>`rdf.max_triple_term_depth` | `NRESE_MAX_TRIPLE_TERM_DEPTH` | integer, at most 128 | `128` | start | How deep triple terms may nest in what the store is asked to write (below) |
+
+- **`rdf.max_triple_term_depth`**: a ceiling with a name. A triple term's depth is one more than its object's. An update, load, restore, bulk load or replicated log that would store a term deeper than this is refused whole, with the term's depth and the limit, and nothing of it is applied; a query that would build one is refused the same way. The default, 128, is the ceiling every part of the server handles safely, and the setting may only lower it; lowering it refuses new deeper terms and makes no stored one unsafe.
+
 ## Consistency gate
 
 | Key | Env | Type | Default | Scope | Meaning |

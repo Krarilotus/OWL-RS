@@ -118,6 +118,11 @@ pub struct StoreConfig {
     /// memory and work, not on what readers see: a reader none of a statement's kept sets
     /// fits, where the cap left some out, is decided by the closure of its graphs.
     pub support_sets: usize,
+    /// How deep triple terms may nest in what the store is asked to write
+    /// (`rdf.max_triple_term_depth`): a write past it is refused, nothing of it applied. It
+    /// may only lower the ceiling [`nrese_rdf::MAX_TRIPLE_TERM_DEPTH`], the default, which
+    /// every part of the store handles safely; lowering it makes no stored term unsafe.
+    pub max_triple_term_depth: usize,
     /// On disk: check the whole checkpoint when opening (see
     /// `nrese_engine::DurabilityConfig::verify_on_open`). Off: the checkpoint is used in
     /// place and opening reads only its structure.
@@ -444,6 +449,7 @@ impl StoreConfig {
             equality_canonical_answers: false,
             equality_early_expansion: false,
             support_sets: DEFAULT_SUPPORT_SETS,
+            max_triple_term_depth: nrese_rdf::MAX_TRIPLE_TERM_DEPTH,
             verify_on_open: false,
             map_checkpoints: true,
             checkpoint_after_wal_bytes: DEFAULT_CHECKPOINT_AFTER_WAL_BYTES,
@@ -488,6 +494,7 @@ impl StoreConfig {
             equality_canonical_answers: false,
             equality_early_expansion: false,
             support_sets: DEFAULT_SUPPORT_SETS,
+            max_triple_term_depth: nrese_rdf::MAX_TRIPLE_TERM_DEPTH,
             verify_on_open: false,
             map_checkpoints: true,
             checkpoint_after_wal_bytes: DEFAULT_CHECKPOINT_AFTER_WAL_BYTES,
@@ -567,6 +574,13 @@ impl StoreConfig {
             return Err(StoreError::Configuration(
                 "ql_hub_degree must be at least 2".to_owned(),
             ));
+        }
+        if self.max_triple_term_depth > nrese_rdf::MAX_TRIPLE_TERM_DEPTH {
+            return Err(StoreError::Configuration(format!(
+                "max_triple_term_depth may only lower the ceiling of {}, not raise it to {}",
+                nrese_rdf::MAX_TRIPLE_TERM_DEPTH,
+                self.max_triple_term_depth
+            )));
         }
         if matches!(self.mode, StoreMode::OnDisk) && self.data_dir.as_os_str().is_empty() {
             return Err(StoreError::Configuration(

@@ -975,6 +975,9 @@ pub async fn import(
                 ImportIssue::Load(error @ nrese_store::StoreError::LoadPublished { .. }) => {
                     ApiError::internal(error.to_string())
                 }
+                ImportIssue::Load(error) if error.is_term_too_deep() => {
+                    ApiError::bad_request(format!("{error} (rdf.max_triple_term_depth)"))
+                }
                 ImportIssue::Load(error) if error.is_request_error() => {
                     ApiError::bad_request(error.to_string())
                 }
