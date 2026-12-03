@@ -137,8 +137,9 @@ fn read_ontology(
 
 /// The data's consistency at `snapshot`'s revision: recorded by its commit, proved by U1,
 /// or checked now (once per revision) within the request's envelope `memory`. A recorded
-/// or proved verdict survives the request's expiry, not its cancellation; a verdict its
-/// envelope limited isn't recorded either.
+/// or proved verdict survives the request's expiry, not its cancellation; one the check
+/// found stands, whatever stops the request after it. A verdict its envelope limited
+/// isn't recorded.
 fn consistency_at(
     store: &StoreService,
     snapshot: &Snapshot,
@@ -180,21 +181,20 @@ fn consistency_at(
     if let Some(stopped) = stopped() {
         return stopped;
     }
-    let mut checked = consistency::check(ontology.value(), &budget);
+    let mut checked = consistency::check_before(ontology.value(), &budget, deadline);
     // Request-local cancellation, expiry or memory must not replace shared revision
-    // status.
-    if let Some(stopped) = stopped() {
+    // status: an `Unknown` the request stopped isn't recorded. A verdict found is the
+    // revision's, whatever the clock.
+    if let (Verdict::Unknown(_), Some(stopped)) = (&checked.verdict, stopped()) {
         return stopped;
     }
     if checked.verdict == Verdict::Consistent {
-        checked.verdict = match super::bounds::holds_ill_typed(store, snapshot) {
+        checked.verdict = match super::bounds::holds_ill_typed(store, snapshot, &stop) {
             Some(false) => Verdict::Consistent,
             Some(true) => Verdict::Unknown(gate::ILL_TYPED.to_owned()),
-            None => return Verdict::Unknown(UNCHECKED.to_owned()),
+            // Never recorded: the request's own stop says why, else the search's.
+            None => return stopped().unwrap_or_else(|| Verdict::Unknown(UNCHECKED.to_owned())),
         };
-        if let Some(stopped) = stopped() {
-            return stopped;
-        }
     }
     if memory.refused() {
         return checked.verdict;
@@ -221,11 +221,13 @@ fn consistency_known(store: &StoreService, snapshot: &Snapshot, view: &View) -> 
         _ if !(view.proves_consistency || view.rules && super::bounds::rules_prove(snapshot)) => {
             None
         }
-        _ => Some(match super::bounds::holds_ill_typed(store, snapshot) {
-            Some(false) => Verdict::Consistent,
-            Some(true) => Verdict::Unknown(gate::ILL_TYPED.to_owned()),
-            None => Verdict::Unknown(UNCHECKED.to_owned()),
-        }),
+        _ => Some(
+            match super::bounds::holds_ill_typed(store, snapshot, &|| false) {
+                Some(false) => Verdict::Consistent,
+                Some(true) => Verdict::Unknown(gate::ILL_TYPED.to_owned()),
+                None => Verdict::Unknown(UNCHECKED.to_owned()),
+            },
+        ),
     }
 }
 
