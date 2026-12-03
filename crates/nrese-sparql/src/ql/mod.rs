@@ -1037,7 +1037,8 @@ fn touched_expressions(tx: &nrese_engine::Transaction<'_>) -> Option<Vec<Members
             }
         }
     }
-    // Removals first: a commit that replaces the kept member reads it again once.
+    // Removals first; the order changes no presence, since a removal in a graph the reader
+    // reads has the expression read again whatever follows ([`replay`]).
     out.sort_by_key(|c| c.added);
     Some(out)
 }
