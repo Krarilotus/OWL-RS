@@ -113,6 +113,16 @@ come with. What is in is on
 - Blank nodes are scoped to one write, so every request gets fresh ones
   ([storage](spec/02-storage-and-transactions.md#data-model)). Give a node an IRI where a
   later write must name it.
+- <a id="triple-term-nesting"></a>A triple term nests at most 128 levels deep, and this limit
+  has no unlimited value: the server walks a term by recursion, so
+  [`rdf.max_triple_term_depth`](ops/config-reference.md#rdf.max_triple_term_depth) can only
+  lower it. A write that would store a deeper term is refused whole. A query that would build
+  one gets its rows without that value, and no error names the limit; in an update the `INSERT`
+  part then stores nothing for that solution while the `DELETE` part still applies. RDF 1.2
+  sets no such limit.
+- The N3 writer writes a triple term as `<<( s p o )>>`, and the N3 reader refuses that form.
+  So a graph that holds a triple term, written as N3, doesn't load back as N3. N-Triples,
+  N-Quads, Turtle and TriG write and read the same terms.
 
 ## Reasoning
 
@@ -313,6 +323,30 @@ leave something out.
   other spelling: a count is off by such duplicates, and a `FILTER` on the spelling (`STR`) can
   differ, while a `FILTER` on the value (`?v = 1`) finds it either way. A rebuild of the
   inferences (`POST …/reasoning/rematerialise`) restores it.
+- <a id="a-deleted-values-other-spelling"></a>A functional data property that holds one value
+  in two lexical forms makes the two forms equal, so a statement with one form, on any subject,
+  is also listed with the other. After that statement is deleted, the copy with the other form
+  can stay: under `owl2-dl`, a pattern over its property still lists it, told `sound-only`.
+  Version 1.5.0 told the same answer `complete`. A rebuild of the inferences removes it.
+- <a id="zero-length-paths-on-the-ql-route"></a>On the QL rewriting route (`owl2-ql`, or
+  `owl2-rl` with `reasoner.ql_rewriting = "on"`), a property path that can match zero steps
+  (`p*`, `p?`) can be told `complete` while it misses answers, wherever the closure lacks a fact
+  the schema entails about a named term. Examples: under `owl2-ql`, a transitive property or a
+  property chain; under `owl2-rl`, a reflexive property; an inclusion only the rewriting
+  applies; a stored `owl:sameAs`, or an equality an OWL 2 RL schema concludes (a functional
+  property, a key). Where an equality outside the profile, or an axiom left out for the user,
+  reaches every term, such a path is given a reason. Version 1.5.0 has the same gap. A fix is
+  planned for 1.5.2.
+- Under `owl2-ql`, a data `someValuesFrom` whose range is one value
+  (`:A rdfs:subClassOf [ owl:onProperty :d ; owl:someValuesFrom [ owl:oneOf ("1"^^xsd:integer) ] ]`,
+  `:x a :A`) gives no row for `?x :d ?v`, where `(:x, "1")` follows. With
+  `reasoner.ql_consistency = "on"` the read is told `complete`; by default it is `sound-only`,
+  for the consistency check being off. A fix is planned for 1.5.2.
+- Some texts follow the order the data was loaded in. `print-query`'s refusal names whichever
+  functional property got the lower internal id. With `reasoner.ql_consistency = "on"`, the
+  reason for an unresolved `owl:imports` names one import, and with two, load order decides
+  which; a blank-node import is named, there and in the undecided report (`/readyz`, `/info`,
+  the operator API), by a label that differs from load to load.
 - <a id="unnamed-data-values"></a>Under `owl2-dl`, where the ontology says an individual has
   some value of a data property without naming it, and the value isn't one of a listed set,
   every query is answered `sound-only`, not `complete`, and a query with negation, such as
@@ -653,6 +687,11 @@ leave something out.
   than in 1.5.0: on a test corpus of about 1.3 million statements (the LUBM benchmark at 10 universities, with its
   schema), the read holds about 30 MB. In 1.5.0 it held about 610 MB, of which about 100 MB was counted. Counting it
   fully is planned for 1.5.2.
+- A query's computed triple terms can take more memory than is counted for them. In one measurement, taken before
+  triple-term nesting was bounded, a process held about 1.4 times what its query was charged. The cause isn't
+  confirmed.
+- The result cache weighs a finished part before it copies it. A part it then can't place, because it can't displace
+  what the cache holds, is still copied once: at most a quarter of the cache's size, counted against no query.
 - Near the memory limit, a cached decoding can cause a refusal while memory the cache could give back is still
   held. The output is never wrong.
 - Under a per-query memory limit, parallel scheduling never causes a refusal: a query is refused only where it would
@@ -702,6 +741,13 @@ leave something out.
 - A commit keeps every term it added, even one no statement uses (an `INSERT` and a `DELETE` of it in one
   transaction), and such terms behave like those of deleted statements. Reclaiming them is
   planned for v1.6.
+- <a id="a-store-with-a-deeper-triple-term"></a>A store written by version 1.5.0 can hold a
+  triple term nested deeper than 128 levels. Later versions open it as 1.5.0 did: every other
+  subject reads, and export, checkpoint and compaction succeed, but a read of the affected
+  statement stops the server process, and so does a `DELETE` of it. Its export holds the
+  statement, and a restore or bulk load of that export is refused whole, naming the depth and
+  the limit; without that one statement the export loads. A read that refuses instead, an
+  export that skips and names the statement, and its removal follow in the 1.5 series.
 - A point-in-time restore doesn't cross a bulk load or a rematerialisation: they write a
   checkpoint, not a log record, so it needs an image taken after them. A restore by time can't
   tell a complete log from one missing its end, and replays log records without a commit time
