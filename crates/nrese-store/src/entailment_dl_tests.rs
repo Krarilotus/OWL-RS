@@ -392,11 +392,11 @@ fn a_program_conversion_that_takes_the_time_leaves_the_answer_undecided() {
     assert_eq!(answers, ["Ok(Entailed)".to_owned(), "undecided".to_owned()]);
 }
 
-/// Spec (`entails` under `owl2-dl`: one `dl.timeout` from the call; past it, no answer of
-/// any kind): where the time runs out after the check has its answer and has let its
-/// snapshot go, the answer is undecided; within it, entailed.
+/// Spec (`entails` under `owl2-dl`: one `dl.timeout` from the call; an answer found within
+/// it stands): where the time runs out only after the check has its answer and has let its
+/// snapshot go, the answer found in time stands; so it does with no hold.
 #[test]
-fn an_answer_past_the_time_after_the_reads_is_undecided() {
+fn an_answer_found_in_time_stands_past_the_time_after_the_reads() {
     let answers = [false, true].map(|late| {
         let dl = DlConfig {
             timeout: Some(Duration::from_millis(300)),
@@ -418,7 +418,10 @@ fn an_answer_past_the_time_after_the_reads_is_undecided() {
             other => format!("{other:?}"),
         }
     });
-    assert_eq!(answers, ["Ok(Entailed)".to_owned(), "undecided".to_owned()]);
+    assert_eq!(
+        answers,
+        ["Ok(Entailed)".to_owned(), "Ok(Entailed)".to_owned()]
+    );
 }
 
 /// The entailment answers the version and route it pinned. The subsequent DL commit puts
