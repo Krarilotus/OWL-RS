@@ -2198,18 +2198,19 @@ fn an_axiom_the_reader_leaves_out_is_never_told_complete_under_owl2_ql() {
     assert_eq!(status.as_str(), "complete", "the control: {status:?}");
 }
 
-/// A membership the reader leaves out lowers the rewriting's claim under owl2-ql, as a
-/// left-out axiom does (I24c-2). `rdf:List a [ owl:intersectionOf ( :C :D ) ]` makes
-/// `rdf:List` a `C` (OWL 2 Direct Semantics §2.3; the RL tables' cls-int2), but `rdf:List`
-/// is a reserved name, which the reader leaves out with its membership. Where it is the
-/// expression's only member, the members of `C` include the asserted `c` and are never
-/// told `complete`: on a fresh read `sound-only`, with the reader's reason; on a read
-/// after the membership is added to a store whose schema was read with the expression
-/// memberless (`complete` then, nothing being in it), not `complete` and not without a
-/// status (the store tells such a commit `not-certified`; nrese-sparql's QL tests drive
-/// the kept schema's own path, a fresh read's equal at each commit).
+/// A reserved name's membership of an expression outside OWL 2 QL lowers the rewriting's
+/// claim under owl2-ql. `rdf:List a [ owl:intersectionOf ( :C :D ) ]` makes
+/// `rdf:List` a `C` (OWL 2 Direct Semantics §2.3; the RL tables' cls-int2), which the
+/// owl2-ql closure doesn't apply. The TBox reads that the intersection has a member, not
+/// which: where `rdf:List` is its only member, the members of `C` include the asserted `c`
+/// and are never told `complete`: on a fresh read `sound-only`, with the reason of a
+/// member of an expression outside the profile; on a read after the membership is added
+/// to a store whose schema was read with the expression memberless (`complete` then,
+/// nothing being in it), not `complete` and not without a status (the store tells such a
+/// commit `not-certified`; nrese-sparql's QL tests drive the kept schema's own path, a
+/// fresh read's equal at each commit).
 #[test]
-fn a_membership_the_reader_leaves_out_is_never_told_complete_under_owl2_ql() {
+fn a_reserved_names_membership_is_never_told_complete_under_owl2_ql() {
     use nrese_store::SparqlUpdateRequest;
 
     let head = format!(
@@ -2241,7 +2242,7 @@ fn a_membership_the_reader_leaves_out_is_never_told_complete_under_owl2_ql() {
         let (rows, status, reasons) = told;
         let reason = reasons
             .iter()
-            .any(|r| r.contains("reserved vocabulary used as an entity") && r.contains(list));
+            .any(|r| r.contains("outside the profile whose rules the closure applies"));
         let held = match fresh {
             true => status == "sound-only" && reason,
             false => !matches!(status.as_str(), "complete" | "none"),

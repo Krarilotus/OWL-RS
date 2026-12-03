@@ -848,6 +848,9 @@ impl Rewriter<'_> {
 
     /// A term as a reason names it.
     fn name(&self, t: u64) -> String {
+        if crate::ql::is_stand_in(t) {
+            return crate::ql::name(self.snapshot, t);
+        }
         match self.decode(t) {
             Some(term) => term.to_string(),
             None => format!("term {t}"),
