@@ -601,6 +601,8 @@ impl StoreService {
         let watch = self.memory_stop();
         let (decided, late, ended) = crate::dl::gate::cancellable(&|| watch.exceeded(), |cancel| {
             let decided = self.entails_dl_read(snapshot, conclusion, deadline, cancel);
+            #[cfg(test)]
+            crate::service::hooks::run(&crate::service::hooks::BEFORE_DL_DEADLINE_READ);
             (decided, deadline.passed(), std::time::Instant::now())
         });
         let shutdown = ended.elapsed();
