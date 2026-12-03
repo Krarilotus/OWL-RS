@@ -275,6 +275,11 @@ impl Context<'_> {
                     .collect()
             })
             .collect();
+        #[cfg(test)]
+        LARGEST_PART_COPY.with(|largest| {
+            let copied = terms.iter().map(crate::cache::term_heap).sum::<usize>();
+            largest.set(largest.get().max(copied));
+        });
         Some(Part {
             vars: numbers,
             table: IdTable::from_columns(columns),
@@ -666,6 +671,8 @@ thread_local! {
     /// The bytes of the prefix keys made ([`PrefixKeys`]): the guard that they are linear in
     /// a pattern's length.
     static KEY_BYTES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// The most heap bytes of computed terms one part has copied ([`Context::to_part`]).
+    static LARGEST_PART_COPY: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 #[cfg(test)]
@@ -878,5 +885,53 @@ mod tests {
         let (short, long) = (bytes(100), bytes(400));
         assert!(short > 0, "the prefixes were keyed");
         assert!(long < 5 * short, "100 steps: {short} bytes, 400: {long}");
+    }
+
+    /// The cache keeps no part larger than a quarter of its budget (`crate::cache`): it weighs
+    /// a part whole, its computed terms too, before it copies them, so it copies no part it
+    /// won't keep.
+    ///
+    /// - Input: a 64 KiB cache admitting all; `SELECT ?b100` over 100 chained binds, each a
+    ///   string 100 characters longer than the one before, so the last parts hold about
+    ///   0.5 MB of computed terms in a one-row table.
+    /// - Expected: one row, the 10,001-character string; a part rejected; no part's copied
+    ///   terms more than a quarter of the cache.
+    #[test]
+    fn the_cache_copies_no_part_larger_than_it_keeps() {
+        let engine = nrese_engine::Engine::new(Default::default()).unwrap();
+        let cache = std::sync::Arc::new(ResultCache::new(64 << 10).admitting_all());
+        let options = QueryOptions {
+            result_cache: Some(std::sync::Arc::clone(&cache)),
+            ..QueryOptions::default()
+        };
+        let piece = "x".repeat(100);
+        let mut binds = String::from("BIND(\"x\" AS ?b0)");
+        for i in 1..=100 {
+            binds += &format!(" BIND(CONCAT(?b{}, \"{piece}\") AS ?b{i})", i - 1);
+        }
+        let text = format!("SELECT ?b100 WHERE {{ {binds} }}");
+        let query = SparqlParser::new().parse_query(&text).unwrap();
+        super::LARGEST_PART_COPY.with(|largest| largest.set(0));
+        let snapshot = engine.snapshot();
+        let QueryResults::Solutions(solutions) =
+            evaluate_query(&snapshot, &query, &options).unwrap()
+        else {
+            unreachable!("a SELECT")
+        };
+        let rows: Vec<String> = solutions
+            .map(|row| match row.unwrap().get("b100") {
+                Some(nrese_rdf::Term::Literal(l)) => l.value().to_owned(),
+                other => format!("{other:?}"),
+            })
+            .collect();
+        let largest = super::LARGEST_PART_COPY.with(|largest| largest.get());
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].len(), 10_001, "the chain's last string");
+        assert!(cache.stats().rejected > 0, "a part too large was not kept");
+        assert!(
+            largest <= cache.capacity() / 4,
+            "a part copied {largest} bytes of terms; the cache keeps at most {}",
+            cache.capacity() / 4
+        );
     }
 }
