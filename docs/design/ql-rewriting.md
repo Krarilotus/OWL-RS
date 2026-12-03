@@ -42,7 +42,8 @@ known through a source read; *ours* = measured or tested here).
   without it. A read that would have to list such a property's pairs, or that reads the top
   property itself, is told it isn't `complete`.
 - **The schema at the snapshot.** The TBox is read from the snapshot the query reads
-  (asserted schema statements, every graph), mapped by
+  (asserted schema statements of every graph, or, for a reader of some graphs by support,
+  of the graphs it may read alone: §1, "Graph access"), mapped by
   `nrese-owl`'s reverse RDF mapping, and compiled (`nrese-owl::ql`). It is cached per store
   and rebuilt when a compiler input changes. Its fast key is the engine's
   `SnapshotIdentity`, including pending changes and visibility masks, alongside the
@@ -75,7 +76,10 @@ known through a source read; *ours* = measured or tested here).
 - **Graph access, as the RL path has it.** A rewritten query reads data through the
   reader's access like any other. The schema it is rewritten with matches the closure the
   reader sees: with `inferred = "supported"` (inferences only where the reader's graphs
-  support them) the existentials of readable graphs only, compiled per reader; with
+  support them) the schema of readable graphs only, compiled per reader: every statement
+  the schema read takes in, a list's cells and a class expression's members included, comes
+  from a graph the reader may read, so a graph it can't read changes neither the axioms nor
+  their hazards, whichever statements were loaded first; with
   `"visible"` (every inference, whatever graphs it came from) the whole schema, so schema
   graphs are exempt exactly as they are for the RL inferences that reader already sees;
   with `"hidden"` no rewriting and no QL report, while the answer still carries its
@@ -312,7 +316,9 @@ conservatively:
   individuals asserted to be in an existential restriction (the schema read includes the
   `rdf:type` statements whose object is a class expression's blank node), whose anonymous
   successors count also where the schema has nothing to rewrite, and are in the
-  expression's classes;
+  expression's classes. Only whether an expression has a member reaches the compiler, never
+  which one: one stand-in individual per expression with members, so no answer or reason
+  depends on which member a scan met first;
 - an individual asserted to be in a class expression, which OWL 2 QL doesn't allow there
   (only a named class, OWL 2 Profiles §3.2.5), unless the closure's rules apply it (under
   `owl2-rl`: a `superClassExpression` of OWL 2 RL, §4.2.3, such as an intersection of such,
@@ -346,7 +352,11 @@ statements were loaded in, for a store whose dictionary decodes every id. A blan
 never named by its label: a hazard on one is told "… on an anonymous individual" (a
 construct the rules don't read on one, "… a blank node …"), and a blank node inside a
 statement the reader left out is written "a blank node". An axiom outside the profile that
-can equate individuals is always told as one that equates individuals. Under `owl2-ql`,
+can equate individuals is always told as one that equates individuals. A hazard that
+affects every term reaches a query's predicate only where the predicate occurs in an
+asserted statement (as predicate, subject or object) of a graph the schema was read from,
+or is of the reserved vocabulary: no axiom and no rule concludes a statement of a property
+no statement holds, and equality equates only terms statements hold. Under `owl2-ql`,
 with the default `reasoner.ql_consistency = "off"`, an otherwise complete inference result
 is capped at `sound-only` with `consistency-not-assessed` (or `unsound` if a missing row can
 make a returned row wrong). With `reasoner.ql_consistency = "on"`, a successful assessment

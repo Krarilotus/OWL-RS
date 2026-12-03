@@ -7,7 +7,9 @@
 
 use crate::ql_rewriting_tests::store;
 use nrese_reasoner::rulesets::Ruleset;
-use nrese_store::{QlRewritingMode, SolutionsResultFormat, SparqlQueryRequest, StoreService};
+use nrese_store::{
+    GraphResultFormat, QlRewritingMode, SolutionsResultFormat, SparqlQueryRequest, StoreService,
+};
 
 const HEAD: &str = "@prefix : <http://e/> . @prefix owl: <http://www.w3.org/2002/07/owl#> .
     @prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .\n";
@@ -135,4 +137,44 @@ fn a_query_after_other_rules_registered_and_restored_answers_as_a_store_opened_o
         store.use_reasoning_rules(Some(Ruleset::Rdfs.into()));
         store.use_reasoning_rules(None);
     });
+}
+
+/// The data's `owl2-rl` closure as N-Triples: every statement a store under `owl2-rl` holds
+/// or derives from it.
+fn rl_closure() -> String {
+    let dir = tempfile::tempdir().unwrap();
+    let rl = store(&data(), dir.path(), Ruleset::Owl2Rl, true);
+    let mut request = SparqlQueryRequest::all("CONSTRUCT { ?s ?p ?o } WHERE { ?s ?p ?o }");
+    request.graph_format = GraphResultFormat::NTriples;
+    String::from_utf8(rl.execute_query(&request).unwrap().payload).unwrap()
+}
+
+/// Spec (docs/design/ql-rewriting.md §3 and §4): a rewriting over the `owl2-ql` closure and
+/// one over the `owl2-rl` closure never share what they asked of the data. The data is its
+/// own `owl2-rl` closure, stated, so neither closure derives anything and the snapshot's
+/// identity stays the same across the change: answers kept for it under `owl2-ql` would
+/// still be read under `owl2-rl`. The long query after the change answers as on a store
+/// opened under `owl2-rl` on the same data.
+#[test]
+fn a_query_after_the_closure_changed_at_the_same_snapshot_answers_as_a_store_opened_on_its_data() {
+    let closed = rl_closure();
+    let (kept_dir, opened_dir) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let kept = store(&closed, kept_dir.path(), Ruleset::Owl2Ql, true);
+    let alone = answer(&kept, &format!("SELECT ?x WHERE {{ {} }}", nine()));
+    let before = kept.read_snapshot(None).unwrap().identity();
+    kept.rematerialise(Ruleset::Owl2Rl).unwrap();
+    let after = kept.read_snapshot(None).unwrap().identity();
+    assert_eq!(
+        before, after,
+        "setup: the change of closure must keep the snapshot's identity"
+    );
+    let opened = store(&closed, opened_dir.path(), Ruleset::Owl2Rl, true);
+    let got = answer(&kept, &long());
+    let expected = answer(&opened, &long());
+    assert_eq!(
+        got, expected,
+        "the long query after the closure changed to owl2-rl at the same snapshot (the nine \
+         witnesses' pattern answered {alone:?} under owl2-ql before), against a store opened \
+         under owl2-rl on the same data"
+    );
 }

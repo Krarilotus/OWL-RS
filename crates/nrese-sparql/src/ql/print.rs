@@ -92,10 +92,7 @@ pub fn print<V: ReadView>(
     let ontology = read_schema(snapshot, &statements, closure);
     let thing = iri(snapshot, OWL, "Thing").map(TermId::raw);
     let tbox = Tbox::compile(&ontology, closure, thing);
-    let name = |t: u64| match snapshot.decode(TermId::from_raw(t)) {
-        Some(term) => term.to_string(),
-        None => format!("term {t}"),
-    };
+    let name = |t: u64| super::name(snapshot, t);
     let rules = Rules::of(&ontology, &name);
     let mut reasons: Vec<String> = Vec::new();
     if let Some(same_as) = iri(snapshot, OWL, "sameAs") {
@@ -136,6 +133,8 @@ pub fn print<V: ReadView>(
             &Limits::default(),
             needed,
             set,
+            None,
+            None,
             None,
         );
     // NRESE's own status goes with the printed query: the same answers, so the same
@@ -497,10 +496,7 @@ impl Printer<'_> {
     }
 
     fn name(&self, t: u64) -> String {
-        match self.snapshot.decode(TermId::from_raw(t)) {
-            Some(term) => term.to_string(),
-            None => format!("term {t}"),
-        }
+        super::name(self.snapshot, t)
     }
 
     fn node(&self, t: u64) -> Option<NamedNode> {

@@ -250,26 +250,25 @@ fn unpublished_schema_reads_leave_the_kept_tbox() {
 
 /// Published-only admission, the memberships family (G2): snapshots no commit published leave
 /// the kept TBox's key and memberships as they were. They reuse the kept TBox where every
-/// expression's membership statement is the one it holds (a member gained after the held
-/// one in scan order, or no change), and compile their own where one isn't (a member gained
-/// before it, or the held one swapped for another). The next published read scans no
-/// membership.
+/// expression is present as it holds it (a member gained, whichever its id, no change, or
+/// the only member swapped for another), and compile their own where one isn't (the only
+/// member removed). The next published read scans no membership.
 #[test]
 fn unpublished_membership_reads_leave_the_kept_memberships() {
-    // `:ann`, the schema's, is scanned before `:m0`; `:zed`, interned after it, after it.
+    // `:ann`, the schema's, has a lower id than `:m0`; `:zed`, interned after it, a higher.
     let engine = engine(":m0 a _:restriction . :zed :knows :m0 .");
     let ql = QlRewriting::new(Closure { lists: true });
     let published = engine.snapshot();
     let original = ql.tbox(&published, None);
     let before = kept_entries(&ql);
     let class = restriction(&published);
-    let [before_held, after_held, held] =
-        ["ann", "zed", "m0"].map(|s| membership(&published, s, class));
+    let [lower, higher, only] = ["ann", "zed", "m0"].map(|s| membership(&published, s, class));
     for (changes, reuses) in [
-        (&[(after_held, true)][..], true),
+        (&[(higher, true)][..], true),
         (&[][..], true),
-        (&[(before_held, true)][..], false),
-        (&[(after_held, true), (held, false)][..], false),
+        (&[(lower, true)][..], true),
+        (&[(higher, true), (only, false)][..], true),
+        (&[(only, false)][..], false),
     ] {
         for (name, snapshot) in unpublished(&engine, changes) {
             let tbox = ql.tbox(&snapshot, None);
@@ -351,10 +350,9 @@ fn a_retained_pending_snapshot_reads_its_schema_once() {
     for (data, gains, reuses) in [
         // The memberless restriction gains a member: its own TBox.
         ("", "ann", false),
-        // The restriction has one, and gains one scanned before it (`:ann`, the schema's):
-        // the membership statement changes, its own TBox.
-        (":m0 a _:restriction .", "ann", false),
-        // It gains one scanned after it (`:zed`, interned after `:m0`): the published TBox.
+        // The restriction has one and gains one with a lower id (`:ann`, the schema's), or a
+        // higher (`:zed`, interned after `:m0`): present as before, the published TBox.
+        (":m0 a _:restriction .", "ann", true),
         (":m0 a _:restriction . :zed :knows :m0 .", "zed", true),
     ] {
         let engine = engine(data);
@@ -729,10 +727,9 @@ fn unchanged_schema_reuses_the_compiled_tbox_across_views_and_commits() {
     assert!(Arc::ptr_eq(&original, &ql.tbox(&engine.snapshot(), None)));
 }
 
-/// What the schema reads of individuals in a class expression is one membership statement,
-/// the first in scan order: more members of a restriction, each scanned after the one it
-/// holds, keep the compiled TBox (P2-C1 timing, 7 Nov: every membership read made each
-/// commit's first query 10 ms at 10,000 members).
+/// What the schema reads of individuals in a class expression is whether it has one: more
+/// members of a restriction keep the compiled TBox (P2-C1 timing, 7 Nov: every membership
+/// read made each commit's first query 10 ms at 10,000 members).
 #[test]
 fn more_members_of_a_class_expression_keep_the_compiled_tbox() {
     let engine = engine(":m0 a _:restriction .");
@@ -776,21 +773,18 @@ fn more_members_of_a_class_expression_keep_the_compiled_tbox() {
 /// A commit's note keeps the other expressions' memberships for the next schema read
 /// (P2-C1, the read loss of 8 Nov: each new snapshot scanned every expression's members).
 /// With 20 restrictions, 3 members each:
-/// - a noted commit adding a member to one walks that change and scans nothing, the member
-///   coming after the held one in a fresh read's order; an ordinary edge, nothing;
-/// - deleting the member the schema holds while others remain rescans it and compiles
-///   again, holding the next member's statement, as a fresh read does; deleting the last
-///   ones too: none left;
+/// - a noted commit adding a member to one walks that change and scans nothing; an
+///   ordinary edge, nothing;
+/// - deleting a member while others remain rescans its expression, which stays present,
+///   so nothing is compiled; deleting the last ones too: none left, compiled again;
 /// - a commit without a note, and a transaction's pending state, rescan every one.
 ///
 /// Each read counts three things: memberships scanned, membership changes walked,
 /// membership statements written into a schema. A noted commit walks only its changes,
-/// scans an expression they touch only where its held member is removed, and writes a
-/// schema, every expression's
-/// statement, only where the membership statement it holds changes (P2-C1 probes, 8 Nov:
-/// 188 us a snapshot for the rebuild, 1 us for each touched rescan). Each read's kept
-/// schema is compared with a fresh one, statement by statement: the TBox reads the
-/// membership statements themselves.
+/// scans an expression they touch only where a member is removed, and writes a schema,
+/// every present expression's statement, only where an expression's presence changes
+/// (P2-C1 probes, 8 Nov: 188 us a snapshot for the rebuild, 1 us for each touched
+/// rescan). Each read's kept schema is compared with a fresh one, statement by statement.
 #[test]
 fn a_noted_commit_rescans_only_the_memberships_it_touched() {
     let restrictions = 20;
@@ -906,14 +900,13 @@ fn a_noted_commit_rescans_only_the_memberships_it_touched() {
         true,
     );
     check("an edge", [0, 0, 0]);
-    // The member the schema holds: the first of the restriction's in store order.
     commit(
         &|tx| {
             tx.remove_encoded(members[0]);
         },
         true,
     );
-    check("the held member deleted", [1, 1, restrictions]);
+    check("a member deleted", [1, 1, 0]);
     commit(
         &|tx| {
             for m in &members[1..] {
@@ -963,8 +956,8 @@ fn restrictions(n: usize) -> Engine {
     engine
 }
 
-/// The `rdf:type` statement making `:{name}` a member of `_:e0` ([`restrictions`]): never
-/// the member a schema holds, which is one of the loaded ones.
+/// The `rdf:type` statement making `:{name}` a member of `_:e0` ([`restrictions`]), which
+/// has members already.
 fn member_of_e0(engine: &Engine, name: &str) -> EncodedQuad {
     let snapshot = engine.snapshot();
     let rdf_type = iri(&snapshot, RDF, "type").unwrap();
@@ -993,7 +986,7 @@ fn member_of_e0(engine: &Engine, name: &str) -> EncodedQuad {
 /// A commit that never published leaves the next commit from the same state noted (DUR's
 /// condition 5 for `asserted_identity_after`, 8 Nov): a note to a state no snapshot has
 /// (a transaction's pending one), then a commit through [`QlRewriting::commit`] adding a
-/// member to `_:e0`, after the one the schema holds. Expected: the read after it walks that
+/// member to `_:e0`, present already. Expected: the read after it walks that
 /// change and scans nothing, `[0, 1, 0]` (scanned, walked, written), as after any noted
 /// commit; without the note it would scan every expression.
 #[test]
@@ -1024,14 +1017,17 @@ fn a_note_of_a_commit_that_never_published_leaves_the_next_noted() {
     assert_eq!(counted, [0, 1, 0], "(scanned, walked, written)");
 }
 
-/// A reserved name's membership the reader leaves out reaches it where it is the
-/// expression's only one, through noted commits as on a fresh read (I24c-2). With the
-/// intersection `_:e` of `:C` and `:D` and no member, the schema is read; then, each a
-/// commit through [`QlRewriting::commit`]: `rdf:List a _:e` added; `:m a _:e` added;
-/// `:m a _:e` removed. Expected after each: the kept schema's global hazard is a fresh
-/// read's, and names the reserved name exactly where `rdf:List` is the only member.
+/// A reserved name's membership makes its expression present as any member's does, through
+/// noted commits as on a fresh read: the TBox reads that the expression has a member, not
+/// which, so what the member's name would draw from the OWL reader isn't the TBox's (that
+/// is the data read's). With the intersection `_:e` of `:C` and `:D` (outside OWL 2 QL as
+/// a member's class) and no member, the schema is read; then, each a commit through
+/// [`QlRewriting::commit`]: `rdf:List a _:e` added; `:m a _:e` added; `:m a _:e` removed;
+/// `owl:Thing a _:e` added; `rdf:List a _:e` and `owl:Thing a _:e` removed. Expected after
+/// each: the kept schema's global hazard is a fresh read's, there exactly where `_:e` has a
+/// member, and never names a member.
 #[test]
-fn a_reserved_names_only_membership_lowers_the_kept_schema_as_a_fresh_read() {
+fn a_reserved_names_membership_makes_its_expression_present_as_any_member_does() {
     let engine = Engine::new(EngineConfig::default()).unwrap();
     let text = "@prefix : <http://example.org/> . @prefix owl: <http://www.w3.org/2002/07/owl#> .
         :c a :C . [ owl:intersectionOf ( :C :D ) ] .";
@@ -1079,12 +1075,13 @@ fn a_reserved_names_only_membership_lowers_the_kept_schema_as_a_fresh_read() {
     let m = member(&format!("{EX}m"));
     let thing = member(&format!("{OWL}Thing"));
     let mut wrong = Vec::new();
-    for (step, quad, added, reserved) in [
+    for (step, quad, added, present) in [
         ("rdf:List added", list, true, true),
-        (":m added", m, true, false),
+        (":m added", m, true, true),
         (":m removed", m, false, true),
-        // `owl:Thing` is no individual either (§5.6.1): left out, `rdf:List` still the only one.
         ("owl:Thing added", thing, true, true),
+        ("rdf:List removed", list, false, true),
+        ("owl:Thing removed", thing, false, false),
     ] {
         let mut tx = engine.transaction();
         match added {
@@ -1097,9 +1094,15 @@ fn a_reserved_names_only_membership_lowers_the_kept_schema_as_a_fresh_read() {
             global(&QlRewriting::new(Closure { lists: false })),
         );
         let names = kept.as_ref().is_some_and(|h| {
-            h.contains("reserved vocabulary used as an entity") && h.contains(&format!("{RDF}List"))
+            [
+                format!("{RDF}List"),
+                format!("{EX}m"),
+                format!("{OWL}Thing"),
+            ]
+            .iter()
+            .any(|n| h.contains(n.as_str()))
         });
-        if kept != fresh || names != reserved {
+        if kept != fresh || kept.is_some() != present || names {
             wrong.push(format!("{step}: kept {kept:?}, fresh {fresh:?}"));
         }
     }
@@ -1107,15 +1110,15 @@ fn a_reserved_names_only_membership_lowers_the_kept_schema_as_a_fresh_read() {
 }
 
 /// Two reserved names as the only members of an expression, added by commits through
-/// [`QlRewriting::commit`] in either order: the kept schema's global hazard names the
-/// reserved name a fresh read names, which takes the first in scan order where none is
-/// read. With the intersection `_:e` of `:C` and `:D`, the schema read memberless, then
-/// `rdf:List a _:e` and `rdf:Property a _:e`, one commit each, both orders, each on a
-/// store of its own; the kept schema is compared with a fresh one after each commit.
+/// [`QlRewriting::commit`] in either order, make it present: the kept schema's global
+/// hazard is a fresh read's after each commit, and the same in both orders. With the
+/// intersection `_:e` of `:C` and `:D`, the schema read memberless, then `rdf:List a _:e`
+/// and `rdf:Property a _:e`, one commit each, both orders, each on a store of its own.
 #[test]
-fn two_reserved_names_replay_to_the_one_a_fresh_read_names_in_either_order() {
+fn two_reserved_names_make_their_expression_present_in_either_order() {
     let names = [format!("{RDF}List"), format!("{RDF}Property")];
     let mut wrong = Vec::new();
+    let mut last = Vec::new();
     for order in [[0, 1], [1, 0]] {
         let engine = Engine::new(EngineConfig::default()).unwrap();
         let text = "@prefix owl: <http://www.w3.org/2002/07/owl#> .
@@ -1180,7 +1183,13 @@ fn two_reserved_names_replay_to_the_one_a_fresh_read_names_in_either_order() {
                     order.map(|i| &names[i])
                 ));
             }
+            if step == 1 {
+                last.push(kept);
+            }
         }
+    }
+    if last[0] != last[1] {
+        wrong.push(format!("the two orders: {last:?}"));
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
@@ -1190,7 +1199,7 @@ fn two_reserved_names_replay_to_the_one_a_fresh_read_names_in_either_order() {
 /// same snapshot answers as a fresh read. With the intersection `_:e` of `:C` and `:D` read
 /// memberless, a commit through [`QlRewriting::commit`] adds `rdf:List a _:e`; the first
 /// read after it panics in its compile. Expected: the next read's global hazard is a fresh
-/// read's, which names `rdf:List`.
+/// read's, which finds `_:e` present.
 #[test]
 fn a_read_failing_in_its_compile_leaves_the_next_read_of_its_snapshot_fresh() {
     let engine = Engine::new(EngineConfig::default()).unwrap();
@@ -1241,7 +1250,7 @@ fn a_read_failing_in_its_compile_leaves_the_next_read_of_its_snapshot_fresh() {
     COMPILING.with(|hook| *hook.borrow_mut() = None);
     assert!(failed.is_err(), "the read whose compile fails");
     let fresh = global(&QlRewriting::new(Closure { lists: false }));
-    assert!(fresh.is_some(), "a fresh read names rdf:List");
+    assert!(fresh.is_some(), "a fresh read finds _:e present");
     assert_eq!(
         global(&ql),
         fresh,
@@ -1293,14 +1302,14 @@ fn reader_of(graph: &str) -> GraphAccess {
     }
 }
 
-/// The membership of `e` that `ql`'s kept schema for `access` holds, and the one a fresh
-/// read of `snapshot` takes.
+/// Whether `ql`'s kept schema for `access` holds `e` present, and whether a fresh read of
+/// `snapshot` finds it so.
 fn kept_and_fresh(
     ql: &QlRewriting,
     snapshot: &Snapshot,
     access: Option<&GraphAccess>,
     e: TermId,
-) -> (Member, Member) {
+) -> (bool, bool) {
     let cached = ql.cached.lock().unwrap();
     let kept = cached
         .iter()
@@ -1314,20 +1323,18 @@ fn kept_and_fresh(
 }
 
 /// A noted commit adding a member costs the next read no membership row, however many
-/// members the expression has: one the reader's graphs leave out, or one after the held
-/// member in a fresh read's order, can't change the statement the schema holds, and one
-/// that comes first is taken without a scan. The intersection `_:e` of `:C` and `:D`, with
-/// N = 1, 16 and 64:
+/// members the expression has: one the reader's graphs leave out changes nothing, and one
+/// it reads makes the expression present without a scan. The intersection `_:e` of `:C`
+/// and `:D`, with N = 1, 16 and 64:
 /// - members `:m0` to `:m{N-1}` in `:secret`, read by a reader of `:open` and the default
 ///   graph, who sees none of them; then `:hidden a _:e` in `:secret`, then `:seen a _:e` in
 ///   `:open`, the first member it sees;
-/// - `rdf:List a _:e` in N graphs, a reserved name the OWL reader leaves out, read by a
-///   reader of every graph; then `rdf:Property a _:e`, reserved too, then `:seen a _:e`,
-///   the first member it reads; both in the default graph.
+/// - `rdf:List a _:e` in N graphs, read by a reader of every graph; then
+///   `rdf:Property a _:e`, then `:seen a _:e`, both in the default graph.
 ///
 /// Each step is one commit through [`QlRewriting::commit`]. Expected after each: the read
-/// visits no membership row and opens no scan, and the membership its kept schema holds is
-/// a fresh read's.
+/// visits no membership row and opens no scan, and whether its kept schema holds `_:e`
+/// present is a fresh read's.
 #[test]
 fn an_added_member_costs_the_next_read_no_rows_however_many_the_expression_has() {
     let mut wrong = Vec::new();
@@ -1431,18 +1438,16 @@ fn orders(n: usize) -> Vec<Vec<usize>> {
     }
 }
 
-/// The membership a kept schema holds is the one a fresh read takes, in every order its
-/// members come and go: the order a fresh read meets them in decides, an individual's
-/// statements in two graphs (a tie broken by the graph) and the reserved names' fallback
+/// Whether a kept schema holds an expression present is a fresh read's, in every order its
+/// members come and go, an individual's statements in two graphs and reserved names
 /// included. The intersection `_:e` of `:C` and `:D`, with six memberships: `:m` in `:g0`
 /// and in `:g1`, `:n` in the default graph, `rdf:List` in `:g0` and in `:g1`, and
-/// `rdf:Property` in the default graph (reserved names, which a fresh read takes only
-/// where it reads no other member). In each of the 720 orders: each added, then each
+/// `rdf:Property` in the default graph. In each of the 720 orders: each added, then each
 /// removed in the same order, one commit each through [`QlRewriting::commit`]. After each
 /// commit a reader of every graph and a reader of `:g0` and the default graph read the
-/// schema. Expected: the membership each one's kept schema holds is a fresh read's.
+/// schema. Expected: whether each one's kept schema holds `_:e` present is a fresh read's.
 #[test]
-fn a_kept_membership_is_a_fresh_reads_in_every_order_of_its_members() {
+fn a_kept_presence_is_a_fresh_reads_in_every_order_of_its_members() {
     let names = ["m", "n", "g0", "g1"]
         .map(|s| format!("{EX}{s}"))
         .into_iter()
