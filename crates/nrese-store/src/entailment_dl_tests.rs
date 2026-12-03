@@ -100,9 +100,9 @@ fn the_conclusion_is_tested_in_what_the_premise_check_left() {
     );
 }
 
-/// Spec (`entails_dl`: past the deadline no verdict, judged when the work ends): a check
-/// that ends 34 ms into a 40 ms timeout answers, though the memory watch's watcher, asleep
-/// in 10 ms steps, only sees it end at 40 ms.
+/// Spec (`entails_dl`: the deadline stops only unfinished work; a verdict found stands): a
+/// check that ends 34 ms into a 40 ms timeout answers, though the memory watch's watcher,
+/// asleep in 10 ms steps, only sees it end at 40 ms.
 #[test]
 fn an_answer_found_in_time_stays_an_answer() {
     let dl = DlConfig {
@@ -121,8 +121,96 @@ fn an_answer_found_in_time_stays_an_answer() {
     assert_eq!(answer, Entailed::Yes);
 }
 
-/// Spec (`entails_dl` and `entails` under `owl2-dl`: past the deadline no verdict, judged
-/// when the work ends): a check that ends well within a 300 ms timeout answers through both
+/// Spec (`entails_dl`: the deadline stops only unfinished work; a verdict found stands): a
+/// check whose work ends well within a 300 ms timeout answers, though the thread is then held
+/// 600 ms after it, as a slow teardown or a descheduled thread would hold it.
+#[test]
+fn an_answer_found_in_time_stays_an_answer_however_long_its_teardown() {
+    let timeout = Duration::from_millis(300);
+    let dl = DlConfig {
+        timeout: Some(timeout),
+        ..DlConfig::default()
+    };
+    let (store, _pipeline) = dl_store(dl, EMPTY_C);
+    let conclusion = not_in("a", "C");
+    let started = std::time::Instant::now();
+    let ended = Arc::new(std::sync::Mutex::new(None));
+    let seen = Arc::clone(&ended);
+    hooks::AFTER_DL_WORK.set(Some(Box::new(move || {
+        *seen.lock().unwrap() = Some(started.elapsed());
+        std::thread::sleep(timeout * 2);
+    })));
+    let answer = store.entails_dl(&conclusion).unwrap().answer;
+    hooks::AFTER_DL_WORK.set(None);
+    let ended = ended
+        .lock()
+        .unwrap()
+        .expect("the work ended and reached the seam");
+    assert!(ended < timeout / 2, "the work itself took {ended:?}");
+    assert_eq!(answer, Entailed::Yes, "the work ended after {ended:?}");
+}
+
+/// Spec (as above): a check whose tests are decided well within a 300 ms timeout answers,
+/// though the thread is then held 600 ms before the tests' batch and the premise's copy are
+/// let go.
+#[test]
+fn an_answer_found_in_time_stands_however_long_its_tests_take_to_let_go() {
+    let timeout = Duration::from_millis(300);
+    let dl = DlConfig {
+        timeout: Some(timeout),
+        ..DlConfig::default()
+    };
+    let (store, _pipeline) = dl_store(dl, EMPTY_C);
+    let conclusion = not_in("a", "C");
+    let started = std::time::Instant::now();
+    let decided = Arc::new(std::sync::Mutex::new(None));
+    let seen = Arc::clone(&decided);
+    crate::dl::entailment::test_hooks::AFTER_TESTS_DECIDED.set(Some(Box::new(move || {
+        *seen.lock().unwrap() = Some(started.elapsed());
+        std::thread::sleep(timeout * 2);
+    })));
+    let answer = store.entails_dl(&conclusion).unwrap().answer;
+    crate::dl::entailment::test_hooks::AFTER_TESTS_DECIDED.set(None);
+    let decided = decided
+        .lock()
+        .unwrap()
+        .expect("the tests were decided and reached the seam");
+    assert!(decided < timeout / 2, "the tests took {decided:?}");
+    assert_eq!(answer, Entailed::Yes, "decided after {decided:?}");
+}
+
+/// Spec (as above): over an inconsistent premise, a conclusion admitted well within a 300 ms
+/// timeout is entailed, though rebuilding the premise's copy and letting go of the
+/// admission's lists and scratch then takes 600 ms.
+#[test]
+fn an_inconsistent_premise_s_answer_stands_however_long_its_admission_takes_to_let_go() {
+    let timeout = Duration::from_millis(300);
+    let dl = DlConfig {
+        timeout: Some(timeout),
+        ..DlConfig::default()
+    };
+    let (store, _pipeline) = clash_store(dl, 64 << 20);
+    let conclusion = many_restrictions(1);
+    let started = std::time::Instant::now();
+    let admitted = Arc::new(std::sync::Mutex::new(None));
+    let seen = Arc::clone(&admitted);
+    crate::dl::entailment::test_hooks::AFTER_ADMISSION.set(Some(Box::new(move || {
+        *seen.lock().unwrap() = Some(started.elapsed());
+        std::thread::sleep(timeout * 2);
+    })));
+    let found = store.entails_dl(&conclusion).unwrap();
+    crate::dl::entailment::test_hooks::AFTER_ADMISSION.set(None);
+    let admitted = admitted
+        .lock()
+        .unwrap()
+        .expect("the conclusion was admitted and reached the seam");
+    assert_eq!(found.premise, crate::dl::Verdict::Inconsistent);
+    assert!(admitted < timeout / 2, "the admission took {admitted:?}");
+    assert_eq!(found.answer, Entailed::Yes, "admitted after {admitted:?}");
+}
+
+/// Spec (`entails_dl` and `entails` under `owl2-dl`: the deadline stops only unfinished work;
+/// a verdict found stands): a check that ends well within a 300 ms timeout answers through both
 /// entry points, though its watcher's shutdown then takes 400 ms.
 #[test]
 fn an_answer_in_time_stays_one_however_long_its_watcher_takes_to_stop() {
@@ -363,11 +451,11 @@ fn a_program_conversion_that_takes_the_time_leaves_the_answer_undecided() {
     assert_eq!(answers, ["Ok(Entailed)".to_owned(), "undecided".to_owned()]);
 }
 
-/// Spec (`entails` under `owl2-dl`: one `dl.timeout` from the call; past it, no answer of
-/// any kind): where the time runs out after the check has its answer and has let its
-/// snapshot go, the answer is undecided; within it, entailed.
+/// Spec (`entails` under `owl2-dl`: one `dl.timeout` from the call; an answer found within
+/// it stands): where the time runs out only after the check has its answer and has let its
+/// snapshot go, the answer found in time stands; so it does with no hold.
 #[test]
-fn an_answer_past_the_time_after_the_reads_is_undecided() {
+fn an_answer_found_in_time_stands_past_the_time_after_the_reads() {
     let answers = [false, true].map(|late| {
         let dl = DlConfig {
             timeout: Some(Duration::from_millis(300)),
@@ -389,7 +477,10 @@ fn an_answer_past_the_time_after_the_reads_is_undecided() {
             other => format!("{other:?}"),
         }
     });
-    assert_eq!(answers, ["Ok(Entailed)".to_owned(), "undecided".to_owned()]);
+    assert_eq!(
+        answers,
+        ["Ok(Entailed)".to_owned(), "Ok(Entailed)".to_owned()]
+    );
 }
 
 /// The entailment answers the version and route it pinned. The subsequent DL commit puts

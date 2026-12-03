@@ -28,7 +28,6 @@
 
 use std::collections::HashSet;
 use std::sync::Arc;
-use std::time::Duration;
 
 use nrese_dl::limits::Deadline;
 use nrese_engine::Snapshot;
@@ -115,27 +114,15 @@ impl StoreService {
         let dl = record.is_some_and(|c| c.dl).then_some(from_the_call);
         #[cfg(test)]
         crate::service::hooks::run(&crate::service::hooks::AFTER_MODE_READ);
-        let (answer, shutdown) = self.entails_at(&at, &program, conclusion, dl, premise)?;
+        let answer = self.entails_at(&at, &program, conclusion, dl, premise)?;
         drop(at);
         #[cfg(test)]
         crate::service::hooks::run(&crate::service::hooks::AFTER_ENTAILMENT_READS);
-        // Let go before the check below, so freeing the caller's program (its user rules,
-        // perhaps large) takes none of the time an answer is judged by.
-        drop(program);
-        // Under owl2-dl, an answer stands only within its time; the DL check's watcher's
-        // stopping after the check is none of it.
-        let judged = dl
-            .and_then(Deadline::instant)
-            .map(|at| Deadline::at(at + shutdown));
-        if judged.is_some_and(Deadline::passed) {
-            return Err(out_of_time());
-        }
         Ok(answer)
     }
 
     /// [`Self::entails`] of the version `at`, whose record certifies `program`'s closure.
-    /// Under owl2-dl, `dl` is the deadline before which the DL engines decide it. With it,
-    /// the time the DL check's watcher took to stop after the check.
+    /// Under owl2-dl, `dl` is the deadline that stops the DL engines' unfinished work.
     fn entails_at(
         &self,
         at: &Snapshot,
@@ -143,7 +130,7 @@ impl StoreService {
         conclusion: &[Triple],
         dl: Option<Deadline>,
         premise: Premise,
-    ) -> StoreResult<(Entailment, Duration)> {
+    ) -> StoreResult<Entailment> {
         let consistency = Certificate::assessment(at, self.config().replica).rules;
         // Under owl2-dl the closure is no proof, its inconsistency included: the DL engines
         // decide, the premise's consistency too.
@@ -173,8 +160,7 @@ impl StoreService {
                 };
                 return self
                     .assess(decided, Evidence::RulesEntailment(rules))
-                    .entailment()
-                    .map(|answer| (answer, Duration::ZERO));
+                    .entailment();
             }
             let ql = crate::service::PublicationBasis::ql_at(at).map(AsRef::as_ref);
             match ql {
@@ -186,7 +172,7 @@ impl StoreService {
         } else if let crate::ConsistencyStatus::Undecided { violations, why } = consistency {
             RulesEntailment::Undecided(why.text(violations))
         } else if let Some(deadline) = dl {
-            let (evidence, shutdown) = self.entails_dl_at(at, conclusion, deadline)?;
+            let evidence = self.entails_dl_at(at, conclusion, deadline)?;
             return self
                 .assess(
                     decided,
@@ -195,8 +181,7 @@ impl StoreService {
                         answer: &evidence.answer,
                     },
                 )
-                .entailment()
-                .map(|answer| (answer, shutdown));
+                .entailment();
         } else if premise == Premise::HeldInconsistent
             || matches!(consistency, crate::ConsistencyStatus::Inconsistent { .. })
         {
@@ -206,7 +191,6 @@ impl StoreService {
         };
         self.assess(decided, Evidence::RulesEntailment(rules))
             .entailment()
-            .map(|answer| (answer, Duration::ZERO))
     }
 
     /// Whether the closure at `at` holds every positive statement and the rules refute every
@@ -362,11 +346,6 @@ impl StoreService {
 
 /// Why an entailment check that saw a commit after its start gives no answer.
 const CHANGED: &str = "the data changed during the entailment check: ask again";
-
-/// An entailment check whose deadline passed gives no answer.
-fn out_of_time() -> StoreError {
-    StoreError::Undecided(nrese_dl::limits::Limit::Time.reached("the deadline passed"))
-}
 
 /// `triple` as a SPARQL triple pattern: see [`term_pattern`].
 fn triple_pattern(triple: &Triple) -> String {
@@ -568,8 +547,7 @@ impl StoreService {
     pub fn entails_dl(&self, conclusion: &[Triple]) -> StoreResult<DlEntailment> {
         let deadline = Deadline::after(self.config().dl.timeout);
         let snapshot = self.engine().snapshot();
-        let (DlEvidence { answer, premise }, _) =
-            self.entails_dl_at(&snapshot, conclusion, deadline)?;
+        let DlEvidence { answer, premise } = self.entails_dl_at(&snapshot, conclusion, deadline)?;
         let claim = self.assess(
             crate::dl::query::Revision::Committed(&snapshot),
             Evidence::DlEntailment {
@@ -584,50 +562,32 @@ impl StoreService {
         })
     }
 
-    /// [`Self::entails_dl`] over the asserted statements at `snapshot`, before `deadline`: past
-    /// it, no verdict of any kind, the premise's included. With it, the time its watcher took
-    /// to stop after the check.
+    /// [`Self::entails_dl`] over the asserted statements at `snapshot`: `deadline` stops the
+    /// check's unfinished work, and a verdict found stands.
     fn entails_dl_at(
         &self,
         snapshot: &Snapshot,
         conclusion: &[Triple],
         deadline: Deadline,
-    ) -> StoreResult<(DlEvidence, Duration)> {
-        use crate::dl::{Verdict, entailment::Entailed};
+    ) -> StoreResult<DlEvidence> {
         // The process's memory watch stops the check as a cancellation would, and ends it
         // as the store's memory refusal, not as an answer.
-        // Whether it was late is read where the work ends: the watcher's join after it can
-        // wait out the watcher's sleep.
         let watch = self.memory_stop();
-        let (decided, late, ended) = crate::dl::gate::cancellable(&|| watch.exceeded(), |cancel| {
+        let decided = crate::dl::gate::cancellable(&|| watch.exceeded(), |cancel| {
             let decided = self.entails_dl_read(snapshot, conclusion, deadline, cancel);
-            (decided, deadline.passed(), std::time::Instant::now())
+            #[cfg(test)]
+            crate::service::hooks::run(&crate::service::hooks::AFTER_DL_WORK);
+            decided
         });
-        let shutdown = ended.elapsed();
         if watch.exceeded()
             && let Some(error) = watch.error(nrese_reasoner::delta::Interrupted::default())
         {
             return Err(error);
         }
-        let decided = decided?;
-        if !late {
-            return Ok((decided, shutdown));
-        }
-        let late = || nrese_dl::limits::Limit::Time.reached("the deadline passed");
-        let evidence = DlEvidence {
-            answer: match decided.answer {
-                Entailed::Unknown(why) => Entailed::Unknown(why),
-                _ => Entailed::Unknown(late()),
-            },
-            premise: match decided.premise {
-                Verdict::Unknown(why) => Verdict::Unknown(why),
-                _ => Verdict::Unknown(late()),
-            },
-        };
-        Ok((evidence, shutdown))
+        decided
     }
 
-    /// [`Self::entails_dl_at`] before its check of the deadline.
+    /// [`Self::entails_dl_at`] under its memory watch's `cancel`.
     fn entails_dl_read(
         &self,
         snapshot: &Snapshot,
@@ -658,7 +618,7 @@ impl StoreService {
             });
         };
         let budget = gate::budget(self, Some(cancel), &memory);
-        let checked = consistency::check(&premise, &budget.remaining(deadline));
+        let checked = consistency::check_before(&premise, &budget, deadline);
         if let Verdict::Unknown(why) = &checked.verdict {
             let answer = Entailed::Unknown(format!("the premise: {why}"));
             return Ok(DlEvidence {
