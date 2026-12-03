@@ -119,6 +119,11 @@ pub(super) fn decide_until(
             hook();
         }
     }
+    // Past the deadline no test runs, so none is set up; the rows decided keep their verdicts.
+    if deadline.passed() {
+        let late = Limit::Time.reached("the deadline passed");
+        return decided(untested(&jobs, &late), paths);
+    }
     // The tests' own names, in a private vocabulary charged to the request (dictionary
     // lifecycle V1): ids past the snapshot's, which no premise term has.
     let tx = source::private_over(store.engine(), snapshot, Arc::new(memory.part()));
@@ -131,13 +136,15 @@ pub(super) fn decide_until(
         })
         .collect::<Result<Vec<_>, _>>()
         .map(|ids| ids.into_iter().collect());
+    // A failed setup leaves the rows still needing tests unresolved, the others decided.
     let fresh = match fresh {
         Ok(Some(fresh)) => fresh,
         Ok(None) => {
-            return unresolved("the entailment tests' terms haven't reached this replica yet");
+            let why = "the entailment tests' terms haven't reached this replica yet";
+            return decided(untested(&jobs, why), paths);
         }
         // The request's memory refused the names: as any other refusal here.
-        Err(_) => return unresolved(nrese_dl::memory::EXHAUSTED),
+        Err(_) => return decided(untested(&jobs, nrese_dl::memory::EXHAUSTED), paths),
     };
     if cancellation.is_cancelled() {
         return unresolved("cancelled");
@@ -152,7 +159,7 @@ pub(super) fn decide_until(
             .memory
             .error(nrese_reasoner::delta::Interrupted::default())
     {
-        return unresolved(&error.to_string());
+        return decided(untested(&jobs, &error.to_string()), paths);
     }
     let ontology = &ontology;
     let width = workers.for_items(
@@ -199,6 +206,11 @@ pub(super) fn decide_until(
         }
         answer
     });
+    decided(verdicts, paths)
+}
+
+/// The batch's `verdicts`, the first unresolved one's reason as its own.
+fn decided(verdicts: Vec<Entailed>, paths: Vec<&'static str>) -> Decided {
     let why = verdicts.iter().find_map(|v| match v {
         Entailed::Unknown(why) => Some(why.clone()),
         _ => None,
@@ -208,6 +220,17 @@ pub(super) fn decide_until(
         paths,
         why,
     }
+}
+
+/// The verdicts of `jobs` where no test can run: those decided without one kept, the rows
+/// still needing tests unresolved for `why`.
+fn untested(jobs: &[Result<std::ops::Range<usize>, Entailed>], why: &str) -> Vec<Entailed> {
+    let verdict = |job: &Result<std::ops::Range<usize>, Entailed>| match job {
+        Ok(tests) if tests.is_empty() => Entailed::Yes,
+        Ok(_) => Entailed::Unknown(why.to_owned()),
+        Err(verdict) => verdict.clone(),
+    };
+    jobs.iter().map(verdict).collect()
 }
 
 #[cfg(test)]
@@ -341,8 +364,12 @@ pub(super) fn refuted_by_labels(
     if memory.refused() || refuted.resize(n, false).is_err() {
         return none();
     }
-    // The model is found: its labels are read whatever the clock.
+    // A stop keeps the refutations read so far; the rows not read stay unrefuted, and are
+    // left unresolved by the tests, which don't run past it.
     for (r, atom) in atoms.iter().enumerate() {
+        if r % 1024 == 0 && stop() {
+            break;
+        }
         let Some((c, a)) = atom else { continue };
         let (Ok(ci), Ok(ai)) = (classes.binary_search(c), individuals.binary_search(a)) else {
             continue;

@@ -1707,11 +1707,16 @@ pub(crate) fn rules_prove(snapshot: &Snapshot) -> bool {
 }
 
 /// Whether `snapshot`'s version holds an ill-typed literal, which OWL 2 doesn't admit; `None`
-/// without a certificate, or where the search stopped (`Certificate::ill_typed`): undecided.
-pub(crate) fn holds_ill_typed(store: &StoreService, snapshot: &Snapshot) -> Option<bool> {
+/// without a certificate, or where the search stopped (`Certificate::ill_typed`), by the
+/// process's memory watch or by `stopped`: undecided.
+pub(crate) fn holds_ill_typed(
+    store: &StoreService,
+    snapshot: &Snapshot,
+    stopped: &dyn Fn() -> bool,
+) -> Option<bool> {
     let memory = store.memory_stop();
     let certificate = crate::service::Certificate::of(snapshot)?;
-    let found = certificate.ill_typed(snapshot, &|| memory.exceeded())?;
+    let found = certificate.ill_typed(snapshot, &|| stopped() || memory.exceeded())?;
     Some(found.is_some())
 }
 

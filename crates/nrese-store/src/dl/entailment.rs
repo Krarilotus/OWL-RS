@@ -605,7 +605,7 @@ pub(crate) fn entails_within(
     let mut answer = Entailed::Yes;
     for test in tests {
         copied.grow_with(|o, _| put_test(o, base, test));
-        let found = match consistency::check(&copied, &budget.remaining(deadline)).verdict {
+        let found = match consistency::check_before(&copied, budget, deadline).verdict {
             Verdict::Inconsistent => Entailed::Yes,
             Verdict::Consistent => Entailed::No,
             Verdict::Unknown(why) => Entailed::Unknown(why),
@@ -642,14 +642,11 @@ pub(crate) fn nonempty_within(
         let nothing = intern(o, ClassExpr::Nothing);
         put_test(o, base, vec![Axiom::SubClassOf(class, nothing)]);
     });
-    let answer = match consistency::check(&copied, &budget.remaining(deadline)).verdict {
+    match consistency::check_before(&copied, budget, deadline).verdict {
         Verdict::Inconsistent => Entailed::Yes,
         Verdict::Consistent => Entailed::No,
         Verdict::Unknown(why) => Entailed::Unknown(why),
-    };
-    #[cfg(test)]
-    test_hooks::pause(&test_hooks::AFTER_SCALAR_DECISION);
-    answer
+    }
 }
 
 /// Whether `premise` (consistent) entails every logical axiom of `conclusion` (an
@@ -961,8 +958,8 @@ pub(crate) mod test_hooks {
     type PauseHook = Box<dyn FnOnce()>;
 
     thread_local! {
-        /// Run once a scalar check ([`super::entails_within`], [`super::nonempty_within`]) has
-        /// its verdict, before its premise copy is let go.
+        /// Run once a scalar check ([`super::entails_within`]) has its verdict, before its
+        /// premise copy is let go.
         pub(crate) static AFTER_SCALAR_DECISION: Cell<Option<PauseHook>> = const { Cell::new(None) };
         /// Run once [`super::entails_prepared_within`] has its verdict, before its batch, its
         /// tests and its premise copy are let go.

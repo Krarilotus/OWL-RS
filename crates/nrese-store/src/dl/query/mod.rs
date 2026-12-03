@@ -181,7 +181,7 @@ fn consistency_at(
     if let Some(stopped) = stopped() {
         return stopped;
     }
-    let mut checked = consistency::check(ontology.value(), &budget);
+    let mut checked = consistency::check_before(ontology.value(), &budget, deadline);
     // Request-local cancellation, expiry or memory must not replace shared revision
     // status: an `Unknown` the request stopped isn't recorded. A verdict found is the
     // revision's, whatever the clock.
@@ -189,7 +189,7 @@ fn consistency_at(
         return stopped;
     }
     if checked.verdict == Verdict::Consistent {
-        checked.verdict = match super::bounds::holds_ill_typed(store, snapshot) {
+        checked.verdict = match super::bounds::holds_ill_typed(store, snapshot, &stop) {
             Some(false) => Verdict::Consistent,
             Some(true) => Verdict::Unknown(gate::ILL_TYPED.to_owned()),
             None => return Verdict::Unknown(UNCHECKED.to_owned()),
@@ -220,11 +220,13 @@ fn consistency_known(store: &StoreService, snapshot: &Snapshot, view: &View) -> 
         _ if !(view.proves_consistency || view.rules && super::bounds::rules_prove(snapshot)) => {
             None
         }
-        _ => Some(match super::bounds::holds_ill_typed(store, snapshot) {
-            Some(false) => Verdict::Consistent,
-            Some(true) => Verdict::Unknown(gate::ILL_TYPED.to_owned()),
-            None => Verdict::Unknown(UNCHECKED.to_owned()),
-        }),
+        _ => Some(
+            match super::bounds::holds_ill_typed(store, snapshot, &|| false) {
+                Some(false) => Verdict::Consistent,
+                Some(true) => Verdict::Unknown(gate::ILL_TYPED.to_owned()),
+                None => Verdict::Unknown(UNCHECKED.to_owned()),
+            },
+        ),
     }
 }
 

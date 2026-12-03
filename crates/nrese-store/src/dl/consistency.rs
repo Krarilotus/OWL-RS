@@ -157,14 +157,30 @@ pub fn check(ontology: &Ontology, budget: &Budget) -> Checked {
     check_naming(ontology, budget, &nameless)
 }
 
+/// [`check`] stopped at a caller's `deadline`, begun before it: no engine starts past it,
+/// and each stops at it, not at a time of its own counted from its start.
+pub(crate) fn check_before(ontology: &Ontology, budget: &Budget, deadline: Deadline) -> Checked {
+    naming_before(ontology, budget, deadline, &nameless)
+}
+
 /// [`check`], its reason naming what was left out as `name` writes it.
 pub(crate) fn check_naming(
     ontology: &Ontology,
     budget: &Budget,
     name: &dyn Fn(u64) -> String,
 ) -> Checked {
+    naming_before(ontology, budget, Deadline::after(budget.timeout), name)
+}
+
+/// [`check_naming`] stopped at `deadline` ([`check_before`]).
+fn naming_before(
+    ontology: &Ontology,
+    budget: &Budget,
+    deadline: Deadline,
+    name: &dyn Fn(u64) -> String,
+) -> Checked {
     let started = Instant::now();
-    let mut checked = check_read(ontology, budget);
+    let mut checked = check_using(ontology, budget, deadline, normalisation());
     checked.elapsed = started.elapsed();
     // A name an axiom reads as two kinds is one name to the engines, so no verdict of theirs
     // speaks of the source; a part left out can't make the rest inconsistent, so an
@@ -249,10 +265,6 @@ fn verdict(answer: tableau::Answer) -> Verdict {
     }
 }
 
-fn check_read(ontology: &Ontology, budget: &Budget) -> Checked {
-    check_using(ontology, budget, normalisation())
-}
-
 fn normalisation() -> nrese_owl::Options {
     // This check consumes only the verdict, never clause proofs or justifications.
     nrese_owl::Options {
@@ -261,10 +273,14 @@ fn normalisation() -> nrese_owl::Options {
     }
 }
 
-fn check_using(ontology: &Ontology, budget: &Budget, normalise: nrese_owl::Options) -> Checked {
+fn check_using(
+    ontology: &Ontology,
+    budget: &Budget,
+    deadline: Deadline,
+    normalise: nrese_owl::Options,
+) -> Checked {
     let started = Instant::now();
-    let deadline = Deadline::after(budget.timeout);
-    if budget.spent() {
+    if budget.spent() || deadline.passed() {
         return Checked {
             verdict: Verdict::Unknown(Limit::Time.reached("no time left")),
             engine: "none",
@@ -310,6 +326,14 @@ fn check_using(ontology: &Ontology, budget: &Budget, normalise: nrese_owl::Optio
     {
         return Checked {
             verdict: Verdict::Unknown("cancelled".to_owned()),
+            engine: "context-core",
+            elapsed: started.elapsed(),
+        };
+    }
+    // The hypertableau starts only before the deadline, with what is left of it.
+    if deadline.passed() {
+        return Checked {
+            verdict: Verdict::Unknown(Limit::Time.reached("no time left")),
             engine: "context-core",
             elapsed: started.elapsed(),
         };
@@ -446,7 +470,12 @@ mod tests {
         ];
         let mut wrong = Vec::new();
         for (name, ontology, budget, expected) in rows {
-            let exact = check_using(&ontology, &budget, nrese_owl::Options::default());
+            let exact = check_using(
+                &ontology,
+                &budget,
+                Deadline::after(budget.timeout),
+                Default::default(),
+            );
             let actual = check(&ontology, &budget);
             eprintln!(
                 "guard {name}: exact={:?}, consistency={:?} ({})",

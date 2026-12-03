@@ -618,7 +618,7 @@ impl StoreService {
             });
         };
         let budget = gate::budget(self, Some(cancel), &memory);
-        let checked = consistency::check(&premise, &budget.remaining(deadline));
+        let checked = consistency::check_before(&premise, &budget, deadline);
         if let Verdict::Unknown(why) = &checked.verdict {
             let answer = Entailed::Unknown(format!("the premise: {why}"));
             return Ok(DlEvidence {
