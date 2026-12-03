@@ -1150,9 +1150,10 @@ fn read_core(snapshot: &Snapshot, access: Option<&GraphAccess>) -> Vec<nrese_owl
         }
     }
     // The lists: from each head, `rdf:first` and every `rdf:rest` along the cells, so the
-    // mapping reads one set of statements whatever the cells' ids.
+    // mapping reads one set of statements whatever the cells' ids. Whichever of the two has
+    // an id: a graph the reader can't read may be all that gives the other one.
     let (first, rest) = (lookup(vocab::rdf::FIRST), lookup(vocab::rdf::REST));
-    if let (Some(first), Some(rest)) = (first, rest) {
+    if first.is_some() || rest.is_some() {
         let mut cells: Vec<u64> = LIST_IRIS
             .iter()
             .filter_map(|p| named(snapshot, p))
@@ -1169,7 +1170,7 @@ fn read_core(snapshot: &Snapshot, access: Option<&GraphAccess>) -> Vec<nrese_owl
             {
                 continue;
             }
-            for predicate in [first, rest] {
+            for predicate in [first, rest].into_iter().flatten() {
                 let before = out.len();
                 scan(
                     QuadPattern {
@@ -1178,7 +1179,7 @@ fn read_core(snapshot: &Snapshot, access: Option<&GraphAccess>) -> Vec<nrese_owl
                     },
                     &mut out,
                 );
-                if predicate == rest {
+                if Some(predicate) == rest {
                     cells.extend(out[before..].iter().map(|s| s.triple[2]));
                 }
             }
