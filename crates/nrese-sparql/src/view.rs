@@ -84,10 +84,12 @@ pub(crate) fn changed(tx: &impl PendingView) -> bool {
 }
 
 /// A transaction's refusal as the evaluation's: its memory as any other memory refusal (past
-/// the request's envelope), anything else unexpected (as the update's refused writes are).
+/// the request's envelope), a term nested past the limit as that refusal, anything else
+/// unexpected (as the update's refused writes are).
 pub(crate) fn engine_refusal(error: EngineError) -> QueryEvaluationError {
     match error {
         EngineError::MemoryLimit(exceeded) => QueryEvaluationError::MemoryLimit(exceeded),
+        EngineError::TermTooDeep(refused) => QueryEvaluationError::TermTooDeep(refused),
         error => QueryEvaluationError::Unexpected(error.to_string()),
     }
 }

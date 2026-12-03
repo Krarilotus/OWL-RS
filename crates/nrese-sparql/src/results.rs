@@ -52,6 +52,11 @@ pub enum QueryEvaluationError {
     TooLarge(#[from] nrese_exec::RepresentationLimit),
     #[error("{0}")]
     Unexpected(String),
+    /// The query would build or store a triple term nested deeper than the store's limit:
+    /// refused whole, before it was built. Its own error, never an expression's (no `BIND`
+    /// or `FILTER` absorbs it) and never a `SERVICE` failure (`SERVICE SILENT` passes it up).
+    #[error(transparent)]
+    TermTooDeep(#[from] nrese_rdf::TermTooDeep),
 }
 
 impl From<nrese_engine::SearchRefused> for QueryEvaluationError {

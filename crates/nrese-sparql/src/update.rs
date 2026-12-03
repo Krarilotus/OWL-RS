@@ -70,6 +70,9 @@ pub trait UpdateTarget: PendingWrite {
         source: &dyn ReadSource,
         budget: &Arc<Budget>,
     ) -> Result<Snapshot, QueryEvaluationError>;
+
+    /// How deep a triple term the transaction takes.
+    fn triple_depth_limit(&self) -> usize;
 }
 
 impl UpdateTarget for Transaction<'_> {
@@ -80,6 +83,10 @@ impl UpdateTarget for Transaction<'_> {
     ) -> Result<Snapshot, QueryEvaluationError> {
         source.state(self, budget)
     }
+
+    fn triple_depth_limit(&self) -> usize {
+        Transaction::triple_depth_limit(self)
+    }
 }
 
 impl UpdateTarget for PrivateTransaction<'_> {
@@ -89,6 +96,10 @@ impl UpdateTarget for PrivateTransaction<'_> {
         budget: &Arc<Budget>,
     ) -> Result<Snapshot, QueryEvaluationError> {
         source.private_state(self, budget)
+    }
+
+    fn triple_depth_limit(&self) -> usize {
+        PrivateTransaction::triple_depth_limit(self)
     }
 }
 
@@ -203,6 +214,9 @@ fn apply_operation<T: UpdateTarget>(
             // Blank nodes in INSERT DATA are fresh per request (SPARQL 1.1 Update §3.1.1).
             let mut fresh = HashMap::new();
             for quad in data {
+                // Before the renaming walks the term level by level.
+                nrese_rdf::check_term_depth(quad.object.as_ref(), tx.triple_depth_limit())
+                    .map_err(QueryEvaluationError::TermTooDeep)?;
                 let quad = fresh_quad(quad, &mut fresh);
                 options.check_writable(&quad.graph_name)?;
                 tx.try_insert(quad.as_ref()).map_err(engine_refusal)?;

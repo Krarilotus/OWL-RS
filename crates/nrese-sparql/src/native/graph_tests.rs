@@ -113,6 +113,7 @@ fn construct_checks_rows_and_wide_templates_even_when_no_triple_is_emitted() {
             computed,
             solutions,
             &template,
+            &ctx.evaluator,
             || {
                 checks.set(checks.get() + 1);
                 if checks.get() == 3 {
