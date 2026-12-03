@@ -1287,9 +1287,13 @@ fn with_members(
     let before = out.len();
     if let Some(rdf_type) = iri(snapshot, RDF, "type") {
         let had = expressions.iter().enumerate().filter(|&(_, &e)| present(e));
-        out.extend(had.map(|(i, &e)| nrese_owl::Statement {
-            triple: [STAND_IN + 1 + i as u64, rdf_type.raw(), e],
-            graph: TermId::DEFAULT_GRAPH.raw(),
+        out.extend(had.map(|(i, &e)| {
+            // Past 2^32 expressions an id would leave the blank nodes' range.
+            let i = u32::try_from(i).expect("at most 2^32 class expressions");
+            nrese_owl::Statement {
+                triple: [STAND_IN + 1 + u64::from(i), rdf_type.raw(), e],
+                graph: TermId::DEFAULT_GRAPH.raw(),
+            }
         }));
     }
     #[cfg(any(test, all(feature = "witness", debug_assertions)))]
