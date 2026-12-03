@@ -1,6 +1,6 @@
 //! The ceiling of triple-term nesting ([`nrese_rdf::MAX_TRIPLE_TERM_DEPTH`]): a term that deep
-//! goes through every walker that takes a term level by level, and every reader of a format
-//! that writes one, on threads of 2 MiB of stack (a spawned thread's default, and the server's
+//! goes through every walker that takes a term level by level, and every reader that takes
+//! one, on threads of 2 MiB of stack (a spawned thread's default, and the server's
 //! request threads') and of 1 MiB (a Windows process's main thread, which the server's
 //! commands run on). A walker that overflows there aborts the process, so the test fails; the
 //! ceiling is then lower than claimed.
@@ -66,7 +66,7 @@ fn deep_text(depth: usize) -> String {
 }
 
 #[test]
-fn a_term_at_the_ceiling_is_read_from_every_format_that_writes_one() {
+fn a_term_at_the_ceiling_is_read_from_every_format_that_reads_one() {
     on_a_small_stack(|| {
         let object = deep_text(MAX_TRIPLE_TERM_DEPTH);
         let statement = format!("<http://example.com/r> <http://example.com/q> {object} .\n");
@@ -78,7 +78,7 @@ fn a_term_at_the_ceiling_is_read_from_every_format_that_writes_one() {
                 RdfFormat::TriG,
                 format!("<http://example.com/g> {{ {statement} }}\n"),
             ),
-            (RdfFormat::N3, statement.clone()),
+            // N3 is not here: its reader takes no triple terms.
         ] {
             let quads: Vec<Quad> = RdfParser::from_format(format)
                 .for_slice(document.as_bytes())

@@ -160,21 +160,30 @@ fn an_export_at_the_bound_loads_back() {
     assert_eq!(statements(&target), 2);
 }
 
-/// A restore whose payload holds a term past `B` is refused, and the store keeps what it held.
+/// A restore stores a term `B` deep; one whose payload holds a term past `B` is refused as too
+/// deep, and the store keeps what it held.
 #[test]
-fn a_restore_past_the_bound_is_refused_and_applies_nothing() {
+fn a_restore_stores_the_bound_and_refuses_past_it() {
     let store = started();
-    let payload = format!(
-        "<http://example.com/r> <http://example.com/q> {} .\n",
-        deep_text(B + 1)
-    );
-    let outcome = store.restore_dataset(&DatasetRestoreRequest {
-        format: DatasetBackupFormat::NQuads,
-        payload: payload.into_bytes().into(),
-    });
-    assert!(outcome.is_err(), "a term B + 1 deep was restored");
-    assert!(holds(&store, ":r :p :o"));
-    assert_eq!(statements(&store), 2);
+    let restore = |depth: usize| {
+        let payload = format!(
+            "<http://example.com/r> <http://example.com/p> {} .\n",
+            deep_text(depth)
+        );
+        store
+            .restore_dataset(&DatasetRestoreRequest {
+                format: DatasetBackupFormat::NQuads,
+                payload: payload.into_bytes().into(),
+            })
+            .map(|_| ())
+            .map_err(|error| error.to_string())
+    };
+    restore(B).expect("a term B deep is restored");
+    assert_eq!(depth_of_r(&store), B);
+    let held = statements(&store);
+    refused_too_deep(restore(B + 1), "a restore of a term B + 1 deep");
+    assert_eq!(depth_of_r(&store), B);
+    assert_eq!(statements(&store), held);
 }
 
 /// A bulk load of N-Quads stores a term `B` deep, and refuses one past it with nothing loaded.
