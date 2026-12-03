@@ -232,13 +232,14 @@ impl Context<'_> {
                 let solutions = self.eval_operator(pattern)?;
                 let cost = start.elapsed();
                 // Weighed whole, its computed terms too, before any of them is copied; by its
-                // id table first, which no terms make lighter.
-                let wants = |bytes| pin.is_some() || computing.wants(bytes, cost);
+                // id table first, which no terms make lighter. A pin the cache can't hold is
+                // refused by `finish`.
+                let wants = |bytes| computing.wants(bytes, cost);
                 let held = wants(solutions.table.memory_bytes()).then(|| self.held(&solutions));
-                let part = held
-                    .filter(|held| wants(self.part_bytes(&solutions, held)))
-                    .and_then(|held| self.to_part(&solutions, &vars, &held));
-                if pin.is_some() && part.is_none() {
+                let held = held.filter(|held| wants(self.part_bytes(&solutions, held)));
+                let wanted = held.is_some();
+                let part = held.and_then(|held| self.to_part(&solutions, &vars, &held));
+                if pin.is_some() && wanted && part.is_none() {
                     return Err(QueryEvaluationError::Unexpected(
                         "the result has a column its key doesn't name; not pinned".to_owned(),
                     )
@@ -685,12 +686,16 @@ impl Context<'_> {
         let Some((key, vars)) = keys.key(length) else {
             return;
         };
-        // Weighed whole, its computed terms too, before any of them is copied.
-        let held = self.held(solutions);
-        let bytes = self.part_bytes(solutions, &held);
-        scope.cache.offer(token, &key.part, bytes, cost, || {
-            let part = self.to_part(solutions, vars, &held)?;
-            Some(crate::cache::Payload::Part(Arc::new(part)))
+        // Weighed by its id table first, then whole, its computed terms too, before any of
+        // them is copied.
+        let table = solutions.table.memory_bytes();
+        scope.cache.offer(token, &key.part, table, cost, || {
+            let held = self.held(solutions);
+            let bytes = self.part_bytes(solutions, &held);
+            (bytes, move || {
+                let part = self.to_part(solutions, vars, &held)?;
+                Some(crate::cache::Payload::Part(Arc::new(part)))
+            })
         });
     }
 }

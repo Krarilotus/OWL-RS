@@ -28,7 +28,8 @@
 //!
 //! **Computed once.** A part requested while another query computes it waits for that
 //! result instead of computing it again (QLever's `computeOnce`); a waiter gets the result
-//! even if it isn't admitted, and computes it itself if the other query fails. A request
+//! even if it isn't admitted, as long as it fits the cache's share of one part, and computes
+//! it itself if it is larger or the other query fails. A request
 //! on a Rayon worker never waits: it computes the part itself (research-designs.md §8).
 //!
 //! **Serialised answers.** A query's whole answer is also kept as the bytes of each
@@ -120,6 +121,12 @@ impl Key {
     /// key the cache stores, claims or pins under is made here.
     fn admitted(admission: Admission<'_>, part: Arc<[u8]>) -> Self {
         Self::new(of(admission).identity(), part)
+    }
+
+    /// What an entry under this key takes for a payload of `bytes`: the payload, the key and
+    /// the entry's bookkeeping. Every size the cache judges is this.
+    fn entry(&self, bytes: usize) -> usize {
+        bytes + self.part.len() + ENTRY_OVERHEAD
     }
 }
 
@@ -536,20 +543,28 @@ pub(crate) struct Computing<'c> {
     key: Key,
     flight: Arc<Flight>,
     finished: bool,
+    /// The entry [`Computing::wants`] last weighed: what a pin it refused would take.
+    weighed: std::cell::Cell<usize>,
 }
 
 impl Computing<'_> {
-    /// Whether a part of `bytes` that took `cost` to compute is wanted: the cache would
-    /// admit it, or a query waits for it.
+    /// Whether a part of `bytes` that took `cost` to compute is wanted, weighed as its entry:
+    /// pinned, if it fits the whole cache; else if the cache would admit it, or a query waits
+    /// for it and it fits the cache's share of one part (past it, each computes its own).
     pub(crate) fn wants(&self, bytes: usize, cost: Duration) -> bool {
-        self.flight.waiters.load(Ordering::Acquire) > 0
-            || self.cache.state().pinned(&self.key.part)
-            || self.cache.worth(bytes, cost, MIN_COST)
+        let bytes = self.key.entry(bytes);
+        self.weighed.set(bytes);
+        if self.cache.state().pinned(&self.key.part) {
+            return bytes <= self.cache.capacity;
+        }
+        let waited = self.flight.waiters.load(Ordering::Acquire) > 0;
+        (waited && bytes <= self.cache.capacity / 4) || self.cache.worth(bytes, cost, MIN_COST)
     }
 
     /// Hands `part` (if it was computed and wanted) to the waiters and offers it to the
     /// cache; a part not handed over counts as refused. An error if the part is pinned but
-    /// doesn't fit in the budget beside the other pinned ones.
+    /// doesn't fit in the budget beside the other pinned ones, or wasn't made because it
+    /// can't fit in the whole cache ([`Computing::wants`]).
     pub(crate) fn finish(mut self, part: Option<Part>, cost: Duration) -> Result<(), String> {
         self.finished = true;
         let key = &self.key;
@@ -557,8 +572,14 @@ impl Computing<'_> {
         let stored = match &part {
             Some(part) => self.cache.store(key, Payload::Part(Arc::clone(part)), cost),
             None => {
-                self.cache.rejected.fetch_add(1, Ordering::Relaxed);
-                Ok(())
+                let mut state = self.cache.state();
+                let weighed = self.weighed.get();
+                if weighed > self.cache.capacity && state.pinned(&key.part) {
+                    Err(self.cache.refuse_pin(&mut state, key, weighed))
+                } else {
+                    self.cache.rejected.fetch_add(1, Ordering::Relaxed);
+                    Ok(())
+                }
             }
         };
         self.cache.land(key, &self.flight, part);
@@ -575,8 +596,8 @@ impl Drop for Computing<'_> {
 }
 
 impl ResultCache {
-    /// A cache of `capacity` bytes; 0 keeps nothing (but still computes concurrent
-    /// requests for the same part once).
+    /// A cache of `capacity` bytes; 0 keeps nothing, and hands a waiter nothing either (no
+    /// part fits its share of one part, [`Computing::wants`]).
     pub fn new(capacity: usize) -> Self {
         Self {
             capacity,
@@ -711,6 +732,7 @@ impl ResultCache {
                 key: key.clone(),
                 flight,
                 finished: false,
+                weighed: std::cell::Cell::new(0),
             })
         };
         if let Some(flight) = state.flights.get(key) {
@@ -777,22 +799,36 @@ impl ResultCache {
     }
 
     /// Offers a part computed on the admission's snapshot without a claim (a prefix of a
-    /// basic graph pattern's joins, which no other query waits for): `payload` is made only
-    /// if one of `bytes` that took `cost` is worth keeping.
-    pub(crate) fn offer(
+    /// basic graph pattern's joins, which no other query waits for), at least `least` bytes
+    /// and taking `cost`: `weigh` gives its whole size and what makes it, and is asked only
+    /// if `least` is worth keeping; the part is made only if its whole size is.
+    pub(crate) fn offer<P: FnOnce() -> Option<Payload>>(
         &self,
         token: Admission<'_>,
         part: &Arc<[u8]>,
-        bytes: usize,
+        least: usize,
         cost: Duration,
-        payload: impl FnOnce() -> Option<Payload>,
+        weigh: impl FnOnce() -> (usize, P),
     ) {
         if !self.admits(token) {
             return;
         }
         self.misses.fetch_add(1, Ordering::Relaxed);
         let key = Key::admitted(token, Arc::clone(part));
+        if !self.wanted(&key, least, cost, MIN_COST) {
+            self.rejected.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+        let (bytes, payload) = weigh();
         self.admit(&key, bytes, cost, MIN_COST, payload);
+    }
+
+    /// Whether an entry under `key` of a payload of `bytes` that took `cost` (at least
+    /// `floor`) is worth keeping and fits; nothing is made for a version's own cache whose
+    /// budget can't take it.
+    fn wanted(&self, key: &Key, bytes: usize, cost: Duration, floor: Duration) -> bool {
+        let bytes = key.entry(bytes);
+        self.worth(bytes, cost, floor) && self.room(bytes)
     }
 
     /// Stores what `payload` makes if one of `bytes` that took `cost` (at least `floor`)
@@ -805,8 +841,7 @@ impl ResultCache {
         floor: Duration,
         payload: impl FnOnce() -> Option<Payload>,
     ) {
-        // Nothing is made for a version's own cache whose budget can't take it.
-        if !self.worth(bytes, cost, floor) || !self.room(bytes) {
+        if !self.wanted(key, bytes, cost, floor) {
             self.rejected.fetch_add(1, Ordering::Relaxed);
             return;
         }
@@ -834,9 +869,21 @@ impl ResultCache {
         flight.finish(part);
     }
 
+    /// Refuses the pinned part under `key`, whose entry takes `bytes`: counted as refused,
+    /// its pin dropped, and the error says why.
+    fn refuse_pin(&self, state: &mut State, key: &Key, bytes: usize) -> String {
+        self.rejected.fetch_add(1, Ordering::Relaxed);
+        state.pins.retain(|_, pin| *pin.part != *key.part);
+        format!(
+            "the result takes {bytes} bytes, more than the result cache's budget of {} bytes \
+             leaves beside the other pinned results",
+            self.capacity
+        )
+    }
+
     /// Admits `part` if it is worth its bytes (module docs), or pins it.
     fn store(&self, key: &Key, payload: Payload, cost: Duration) -> Result<(), String> {
-        let bytes = payload.bytes() + key.part.len() + ENTRY_OVERHEAD;
+        let bytes = key.entry(payload.bytes());
         let cost = cost.as_micros() as u64;
         let mut state = self.state();
         let pinned = state.pinned(&key.part);
@@ -845,15 +892,9 @@ impl ResultCache {
             Payload::Output(..) => Duration::ZERO,
         };
         state.advance(key.snapshot.revision);
-        let reject = |state: &mut State, reason: Option<String>| {
+        let reject = || {
             self.rejected.fetch_add(1, Ordering::Relaxed);
-            match reason {
-                Some(reason) => {
-                    state.pins.retain(|_, pin| *pin.part != *key.part);
-                    Err(reason)
-                }
-                None => Ok(()),
-            }
+            Ok(())
         };
         if key.snapshot.revision < state.revision || state.entries.contains_key(key) {
             return Ok(());
@@ -868,14 +909,10 @@ impl ResultCache {
             }
         };
         let Some(victims) = victims else {
-            let reason = pinned.then(|| {
-                format!(
-                    "the result takes {bytes} bytes, more than the result cache's budget of \
-                     {} bytes leaves beside the other pinned results",
-                    self.capacity
-                )
-            });
-            return reject(&mut state, reason);
+            return match pinned {
+                true => Err(self.refuse_pin(&mut state, key, bytes)),
+                false => reject(),
+            };
         };
         for victim in victims {
             if let Some(entry) = state.remove(&victim)
@@ -889,12 +926,12 @@ impl ResultCache {
         // envelope it draws from, another request's, isn't marked refused by a charge that
         // can't fit (`Budget::refused`, which the DL status path reads).
         if !self.room(bytes) {
-            return reject(&mut state, None);
+            return reject();
         }
         if let Some(held) = &mut state.held
             && held.charge(bytes).is_err()
         {
-            return reject(&mut state, None);
+            return reject();
         }
         state.bytes += bytes;
         state.entries.insert(
