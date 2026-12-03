@@ -492,10 +492,12 @@ impl Rewriter<'_> {
     /// A basic graph pattern, rewritten if the QL part of the schema adds to it.
     fn bgp(&mut self, patterns: &[TriplePattern], needed: &Needed, set: bool) -> GraphPattern {
         let (mut cq, mut terms) = self.query(patterns, needed);
+        // A term the query uses as a predicate and never as a class, which the axioms can
+        // make hold of an individual no statement names.
         let predicate = |t: u64| {
-            cq.atoms
-                .iter()
-                .any(|a| matches!(a, Atom::Role(_, p, _) if *p == t))
+            let role = |a: &Atom| matches!(a, Atom::Role(_, p, _) if *p == t);
+            let class = |a: &Atom| matches!(a, Atom::Class(_, c) if *c == t);
+            cq.atoms.iter().any(role) && !cq.atoms.iter().any(class)
         };
         for (term, hazard) in self.tbox.concerns(&cq) {
             // A hazard on every term reaches a predicate only where it occurs.
