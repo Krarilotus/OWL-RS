@@ -23,7 +23,7 @@ use std::fs::File;
 use std::io::BufReader;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant, SystemTime};
 
 use nrese_engine::{BulkLoad, BulkMode, Engine, memory};
@@ -40,6 +40,8 @@ use crate::{Publication, RecordPublication, WriteEffect};
 /// Quads per interning batch: large enough to amortise the dictionary lock, small enough
 /// to keep all cores busy.
 const BATCH: usize = 32 * 1024;
+/// Bytes a batch, and the batches waiting, may hold: each statement owns a copy of a shared value.
+const BATCH_BYTES: usize = 64 << 20;
 /// Batches a parsing thread adds between releases of the memory it freed ([`memory`]):
 /// about 256 thousand quads. Each release takes well under a millisecond; at one per two
 /// million quads per thread, freed memory reached 3 GB at the end of DBpedia's parse.
@@ -390,10 +392,10 @@ impl<'a> Source<'a> {
                 // Parse here, intern on the pool; one chunk, its batches in order.
                 let chunk = *next_chunk;
                 *next_chunk += 1;
+                let in_flight = &AtomicUsize::new(0);
                 rayon::scope(|scope| {
                     let mut batch = Vec::with_capacity(BATCH);
-                    let mut parsed = 0;
-                    let mut number = 0;
+                    let (mut parsed, mut number, mut bytes) = (0, 0, 0);
                     for quad in quads {
                         let quad = match (quad, skipping) {
                             (Ok(quad), _) => quad,
@@ -403,13 +405,24 @@ impl<'a> Source<'a> {
                             }
                             (Err(error), None) => return Err(error.into()),
                         };
-                        batch.push(within_bound(load, blank_nodes, quad)?);
-                        if batch.len() == BATCH {
+                        let quad = within_bound(load, blank_nodes, quad)?;
+                        bytes += held(&quad);
+                        batch.push(quad);
+                        if batch.len() == BATCH || bytes >= BATCH_BYTES {
                             parsed += batch.len() as u64;
                             let full = std::mem::replace(&mut batch, Vec::with_capacity(BATCH));
-                            let at = number;
+                            let (at, size) = (number, std::mem::take(&mut bytes));
                             number += 1;
-                            scope.spawn(move |_| load.add_at(chunk, at, &full));
+                            // Past the bytes the waiting batches may hold, interned here.
+                            if in_flight.load(Ordering::Acquire) + size >= BATCH_BYTES {
+                                load.add_at(chunk, at, &full);
+                                continue;
+                            }
+                            in_flight.fetch_add(size, Ordering::AcqRel);
+                            scope.spawn(move |_| {
+                                load.add_at(chunk, at, &full);
+                                in_flight.fetch_sub(size, Ordering::AcqRel);
+                            });
                         }
                     }
                     parsed += batch.len() as u64;
@@ -443,6 +456,13 @@ fn within_bound(
     Ok(quad)
 }
 
+/// The bytes `quad`'s terms hold, read from their lengths; a triple term's follow its objects
+/// no deeper than the ceiling [`within_bound`] checked.
+fn held(quad: &Quad) -> usize {
+    let names = quad.subject.heap_bytes() + quad.predicate.heap_bytes();
+    names + quad.object.heap_bytes() + quad.graph_name.heap_bytes()
+}
+
 /// Parses `quads` (a file's chunk `chunk`) in batches into `load` on the current thread,
 /// the batches numbered in order; returns the count.
 fn feed(
@@ -453,8 +473,7 @@ fn feed(
     skipping: Option<Skipping<'_, '_>>,
 ) -> StoreResult<u64> {
     let mut batch = Vec::with_capacity(BATCH);
-    let mut parsed = 0;
-    let mut number = 0;
+    let (mut parsed, mut number, mut bytes) = (0, 0, 0);
     for quad in quads {
         let quad = match (quad, skipping) {
             (Ok(quad), _) => quad,
@@ -464,12 +483,15 @@ fn feed(
             }
             (Err(error), None) => return Err(error.into()),
         };
-        batch.push(within_bound(load, blank_nodes, quad)?);
-        if batch.len() == BATCH {
+        let quad = within_bound(load, blank_nodes, quad)?;
+        bytes += held(&quad);
+        batch.push(quad);
+        if batch.len() == BATCH || bytes >= BATCH_BYTES {
             load.add_at(chunk, number, &batch);
             number += 1;
             parsed += batch.len() as u64;
             batch.clear();
+            bytes = 0;
             if (parsed / BATCH as u64).is_multiple_of(BATCHES_PER_RELEASE) {
                 memory::release_thread();
             }
