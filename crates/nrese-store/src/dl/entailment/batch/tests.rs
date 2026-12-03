@@ -233,6 +233,42 @@ fn a_verdict_found_past_the_deadline_is_unknown() {
     assert!(matches!(found, Entailed::Unknown(_)), "{found:?}");
 }
 
+/// Spec (as above: a verdict found within the deadline stands): a test the probe can't
+/// express, decided by the scalar reduction well within a 300 ms deadline, keeps its verdict
+/// though the scalar check's teardown then takes 600 ms.
+#[test]
+fn a_scalar_verdict_found_in_time_stands_however_long_its_teardown() {
+    let mut o = Ontology::default();
+    let a = intern(&mut o, ClassExpr::Class(1));
+    let b = intern(&mut o, ClassExpr::Class(2));
+    o.axioms.push(Axiom::SubClassOf(a, b));
+    o.sources.push(Vec::new());
+    let tests = [Test::Axiom(Axiom::SubClassOf(a, b))];
+    let compiled = Batch::new(&mut o, &tests, None, &|| false);
+    assert!(
+        compiled.probes[0].is_none(),
+        "the scalar reduction decides the test"
+    );
+    let timeout = Duration::from_millis(300);
+    let deadline = Deadline::after(Some(timeout));
+    let started = std::time::Instant::now();
+    let decided = std::rc::Rc::new(std::cell::Cell::new(None));
+    let seen = std::rc::Rc::clone(&decided);
+    crate::dl::entailment::test_hooks::AFTER_SCALAR_DECISION.set(Some(Box::new(move || {
+        seen.set(Some(started.elapsed()));
+        std::thread::sleep(timeout * 2);
+    })));
+    let found: Entailed = compiled
+        .check(0, &tests[0], &o, &[100, 101, 102], &budget(), deadline)
+        .into();
+    crate::dl::entailment::test_hooks::AFTER_SCALAR_DECISION.set(None);
+    let decided = decided
+        .get()
+        .expect("the scalar check decided and reached the seam");
+    assert!(decided < timeout / 2, "the check itself took {decided:?}");
+    assert_eq!(found, Entailed::Yes, "decided after {decided:?}");
+}
+
 #[test]
 fn transitive_role_values_use_the_existing_non_simple_role_normalisation() {
     let mut o = Ontology {
