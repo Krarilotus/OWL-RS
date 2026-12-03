@@ -591,6 +591,36 @@ fn left_sides_any_individual_is_in_are_answered_or_reported() {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
+/// Spec (the order of the reasons): with `⊤ ⊑ A` and `⊤ ⊑ B`, an answer variable in each
+/// class is every individual, and the reader is told so for both classes; loaded in either
+/// order, the two reasons are told in the same order.
+#[test]
+fn every_individual_reasons_are_told_in_the_same_order_in_every_load_order() {
+    let (a, b) = (
+        "owl:Thing rdfs:subClassOf :A .",
+        "owl:Thing rdfs:subClassOf :B .",
+    );
+    let query = "SELECT ?x ?y WHERE { ?x a :A . ?y a :B }";
+    let told = [format!("{a} {b} :x a :A ."), format!("{b} {a} :x a :A .")].map(|turtle| {
+        let (_, _, reasons) = answered(&engine(&turtle), query);
+        (reasons.split(" | "))
+            .filter(|reason| reason.contains("are every individual"))
+            .map(str::to_owned)
+            .collect::<Vec<_>>()
+    });
+    for (load, reasons) in ["A first", "B first"].iter().zip(&told) {
+        let named = |class| reasons.iter().any(|r| r.contains(class));
+        assert!(
+            reasons.len() == 2 && named("example.org/A>") && named("example.org/B>"),
+            "setup, {load}: both classes must be told as every individual: {reasons:#?}"
+        );
+    }
+    assert_eq!(
+        told[0], told[1],
+        "A first, then B first: told in different orders"
+    );
+}
+
 /// `EXISTS`, `NOT EXISTS`, `MINUS`'s right side and `GRAPH` naming the default graph read
 /// the entailments as the query's other patterns do (design §2): a pattern there is a set,
 /// its variables bound outside answer variables. Named graphs hold their asserted

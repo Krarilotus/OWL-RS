@@ -30,10 +30,12 @@ pub struct ConstructGroup {
     pub decided_by: &'static str,
 }
 pub use print::{PrintForm, Printed, print};
+pub use text::{DEEPER, TEXT_DEPTH, reader_text};
 
 mod print;
 #[cfg(test)]
 mod tests;
+mod text;
 
 const RDF: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#";
 const RDFS: &str = "http://www.w3.org/2000/01/rdf-schema#";
@@ -1412,6 +1414,13 @@ impl nrese_owl::Terms for SnapshotTerms<'_> {
             Term::NamedNode(n) => Some(n.into_string()),
             _ => None,
         }
+    }
+}
+
+impl nrese_owl::QlTerms for SnapshotTerms<'_> {
+    fn text(&self, term: nrese_owl::Term) -> Option<String> {
+        let term = self.0.decode(TermId::from_raw(term))?;
+        Some(text::reader_text(term.as_ref()))
     }
 }
 

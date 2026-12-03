@@ -125,6 +125,8 @@ impl<'a> FunctionalReader<'a> {
             // Functional syntax has no list cells.
             list_cell_outside: None,
             qualified_data_max: model.qualified_data_max,
+            // Read for the QL TBox only, from triples.
+            values: None,
         };
         crate::mapping::complete(&mut ontology, terms, false, &mut crate::Poll::unstopped())
             .expect("never stops");
