@@ -426,10 +426,13 @@ impl Dictionary {
         );
     }
 
-    /// `term` nests within [`Self::triple_depth_limit`], or the refusal: counted along its
-    /// objects, without recursion, before anything of it is interned.
+    /// Whether `term` may be interned, or the refusal, before anything of it is: as
+    /// [`check_held`] decides, against [`Self::triple_depth_limit`] and this dictionary's
+    /// entries.
     pub fn check_term(&self, term: TermRef<'_>) -> Result<(), nrese_rdf::TermTooDeep> {
-        nrese_rdf::check_term_depth(term, self.triple_depth_limit())
+        check_held(term, self.triple_depth_limit(), || {
+            self.lookup(term).is_some()
+        })
     }
 
     /// [`Self::check_term`] for the infallible interning functions: a term past the limit is
@@ -1893,6 +1896,24 @@ impl Dictionary {
             }
         }
         Ok(())
+    }
+}
+
+/// Whether `term` may be interned, or the refusal, its depth counted along its objects
+/// without recursion. Past the ceiling ([`nrese_rdf::MAX_TRIPLE_TERM_DEPTH`]) never, refused
+/// before `held` is asked, so nothing past it is looked up. Past `limit` (the configured one,
+/// at most the ceiling) only where `held` finds it already interned: lowering the limit
+/// refuses only new deeper terms.
+pub(crate) fn check_held(
+    term: TermRef<'_>,
+    limit: usize,
+    held: impl FnOnce() -> bool,
+) -> Result<(), nrese_rdf::TermTooDeep> {
+    let depth = nrese_rdf::triple_depth(term);
+    nrese_rdf::check_triple_depth(depth, nrese_rdf::MAX_TRIPLE_TERM_DEPTH)?;
+    match nrese_rdf::check_triple_depth(depth, limit) {
+        Err(refused) if !held() => Err(refused),
+        _ => Ok(()),
     }
 }
 

@@ -579,9 +579,11 @@ impl<'e> Transaction<'e> {
         Ok(self.intern(term))
     }
 
-    /// How deep a triple term this transaction takes ([`Self::try_insert`]).
-    pub fn triple_depth_limit(&self) -> usize {
-        self.engine.shared.dictionary.triple_depth_limit()
+    /// Whether this transaction takes `term` ([`Self::try_insert`]), or the refusal of a
+    /// term nested too deep ([`crate::Dictionary::check_term`]), before anything of it is
+    /// interned.
+    pub fn check_term(&self, term: TermRef<'_>) -> Result<(), nrese_rdf::TermTooDeep> {
+        self.engine.shared.dictionary.check_term(term)
     }
 
     /// Id of `term` if it is known. Includes terms interned by this transaction.

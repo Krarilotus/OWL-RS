@@ -135,9 +135,11 @@ impl<'e> PrivateTransaction<'e> {
         Ok(self.overlay.intern(term)?)
     }
 
-    /// How deep a triple term this transaction takes ([`Self::try_insert`]).
-    pub fn triple_depth_limit(&self) -> usize {
-        self.overlay.triple_depth_limit()
+    /// Whether this transaction takes `term` ([`Self::try_insert`]), or the refusal of a
+    /// term nested too deep ([`crate::Dictionary::check_term`]), before anything of it is
+    /// interned.
+    pub fn check_term(&self, term: TermRef<'_>) -> Result<(), nrese_rdf::TermTooDeep> {
+        self.overlay.check_term(term)
     }
 
     /// Asserts `quad`, its terms interned as [`Self::try_intern`] does; `false` if it was

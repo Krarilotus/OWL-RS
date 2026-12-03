@@ -71,8 +71,9 @@ pub trait UpdateTarget: PendingWrite {
         budget: &Arc<Budget>,
     ) -> Result<Snapshot, QueryEvaluationError>;
 
-    /// How deep a triple term the transaction takes.
-    fn triple_depth_limit(&self) -> usize;
+    /// Whether the transaction takes `term`, or the refusal of a term nested too deep, before
+    /// anything of it is interned.
+    fn check_term(&self, term: nrese_rdf::TermRef<'_>) -> Result<(), nrese_rdf::TermTooDeep>;
 }
 
 impl UpdateTarget for Transaction<'_> {
@@ -84,8 +85,8 @@ impl UpdateTarget for Transaction<'_> {
         source.state(self, budget)
     }
 
-    fn triple_depth_limit(&self) -> usize {
-        Transaction::triple_depth_limit(self)
+    fn check_term(&self, term: nrese_rdf::TermRef<'_>) -> Result<(), nrese_rdf::TermTooDeep> {
+        Transaction::check_term(self, term)
     }
 }
 
@@ -98,8 +99,8 @@ impl UpdateTarget for PrivateTransaction<'_> {
         source.private_state(self, budget)
     }
 
-    fn triple_depth_limit(&self) -> usize {
-        PrivateTransaction::triple_depth_limit(self)
+    fn check_term(&self, term: nrese_rdf::TermRef<'_>) -> Result<(), nrese_rdf::TermTooDeep> {
+        PrivateTransaction::check_term(self, term)
     }
 }
 
@@ -215,7 +216,7 @@ fn apply_operation<T: UpdateTarget>(
             let mut fresh = HashMap::new();
             for quad in data {
                 // Before the renaming walks the term level by level.
-                nrese_rdf::check_term_depth(quad.object.as_ref(), tx.triple_depth_limit())
+                tx.check_term(quad.object.as_ref())
                     .map_err(QueryEvaluationError::TermTooDeep)?;
                 let quad = fresh_quad(quad, &mut fresh);
                 options.check_writable(&quad.graph_name)?;

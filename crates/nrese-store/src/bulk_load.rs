@@ -433,7 +433,7 @@ impl<'a> Source<'a> {
 /// recursive blank-node scoping and before the load takes it (the load's invariant). The
 /// load stops with it, never quarantined: nothing is skipped.
 fn within_bound(load: &BulkLoad<'_>, quad: &Quad) -> StoreResult<()> {
-    nrese_rdf::check_term_depth(quad.object.as_ref(), load.triple_depth_limit())?;
+    load.check_term(quad.object.as_ref())?;
     Ok(())
 }
 

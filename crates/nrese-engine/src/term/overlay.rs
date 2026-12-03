@@ -119,15 +119,14 @@ impl Overlay {
         self.start + self.suffix.lock().len()
     }
 
-    /// `term` within the dictionary's triple-term limit, or the refusal; its callers check
-    /// before they intern ([`crate::PrivateTransaction::try_intern`]).
+    /// Whether `term` may be interned, or the refusal, as [`super::dictionary::check_held`]
+    /// decides against the dictionary's limit, a term this overlay or the dictionary holds
+    /// counting as held; its callers check before they intern
+    /// ([`crate::PrivateTransaction::try_intern`]).
     pub(crate) fn check_term(&self, term: TermRef<'_>) -> Result<(), nrese_rdf::TermTooDeep> {
-        self.dictionary.check_term(term)
-    }
-
-    /// The dictionary's triple-term limit.
-    pub(crate) fn triple_depth_limit(&self) -> usize {
-        self.dictionary.triple_depth_limit()
+        super::dictionary::check_held(term, self.dictionary.triple_depth_limit(), || {
+            self.lookup(term).is_some()
+        })
     }
 
     /// The id of `term`: inline, the dictionary's below `start`, or this overlay's own, added

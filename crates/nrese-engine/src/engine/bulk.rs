@@ -134,9 +134,10 @@ impl<'e> BulkLoad<'e> {
         self.engine.shared.dictionary.intern(term)
     }
 
-    /// The triple-term limit every quad's object nests within ([`Self::add_at`]'s invariant).
-    pub fn triple_depth_limit(&self) -> usize {
-        self.engine.shared.dictionary.triple_depth_limit()
+    /// Whether this load takes a quad whose object is `term` ([`Self::add_at`]'s invariant),
+    /// or the refusal of a term nested too deep ([`crate::Dictionary::check_term`]).
+    pub fn check_term(&self, term: nrese_rdf::TermRef<'_>) -> Result<(), nrese_rdf::TermTooDeep> {
+        self.engine.shared.dictionary.check_term(term)
     }
 
     /// Adds a batch of quads as the next of this load's own numbering (chunk 0): in the
@@ -158,8 +159,8 @@ impl<'e> BulkLoad<'e> {
     /// from several threads at once. Past the memory budget, it waits while the last
     /// chunk is spilled.
     ///
-    /// Invariant: every quad's object nests within the engine's triple-term limit; past it is
-    /// the caller's error, a panic before anything of the batch is interned (the store's bulk
+    /// Invariant: every quad's object is one [`Self::check_term`] takes; another is the
+    /// caller's error, a panic before anything of the batch is interned (the store's bulk
     /// readers check each quad first).
     pub fn add_at(&self, chunk: u32, batch: u32, quads: &[Quad]) {
         let dictionary = &self.engine.shared.dictionary;

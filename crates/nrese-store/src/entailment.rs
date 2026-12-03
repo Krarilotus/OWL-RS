@@ -333,7 +333,8 @@ impl StoreService {
             triple.object.clone(),
             GraphName::DefaultGraph,
         );
-        tx.insert(quad.as_ref());
+        // The opposite comes from the caller's conclusion: refused if it nests too deep.
+        tx.try_insert(quad.as_ref())?;
         let compiled = crate::reasoning::Program::compile(program, &|term| tx.intern(term))
             .hiding_unnamed_classes(config.hide_unnamed_classes)
             .map_err(|interrupted| self.interruption_refusal(interrupted))?
