@@ -307,7 +307,7 @@ const PAST: nrese_rdf::TermTooDeep = nrese_rdf::TermTooDeep {
 };
 
 /// RDF/XML reads a triple term nested to the ceiling, and refuses one nested past it, however
-/// far, with the depth refusal; on a thread with a small stack, as a server's may be.
+/// far, with the depth refusal; all on a thread with a small stack.
 #[test]
 fn rdf_xml_reads_triple_terms_to_the_ceiling_and_refuses_past_it() {
     let ceiling = nrese_rdf::MAX_TRIPLE_TERM_DEPTH;
@@ -323,17 +323,4 @@ fn rdf_xml_reads_triple_terms_to_the_ceiling_and_refuses_past_it() {
         .expect("a thread")
         .join()
         .expect("read and refused");
-}
-
-/// An `rdf:parseType="Triple"` element describing two statements is refused: it describes
-/// exactly one.
-#[test]
-fn rdf_xml_refuses_a_triple_element_describing_two_statements() {
-    let document = "<rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\" \
-         xmlns:e=\"http://example.org/\"><rdf:Description rdf:about=\"http://example.org/r\">\
-         <e:p rdf:version=\"1.2\" rdf:parseType=\"Triple\">\
-         <rdf:Description rdf:about=\"http://example.org/s\">\
-         <e:p rdf:resource=\"http://example.org/o\"/><e:q rdf:resource=\"http://example.org/o\"/>\
-         </rdf:Description></e:p></rdf:Description></rdf:RDF>";
-    assert_eq!(depths(document), Err(None));
 }

@@ -152,7 +152,7 @@ const PAST: TermTooDeep = TermTooDeep {
     limit: MAX_TRIPLE_TERM_DEPTH,
 };
 
-/// `check` run on a thread with a small stack, as a server's may be.
+/// `check` run on a thread with a small stack.
 fn on_a_small_stack(check: impl FnOnce() + Send + 'static) {
     std::thread::Builder::new()
         .stack_size(1 << 20)
