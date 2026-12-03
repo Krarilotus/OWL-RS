@@ -28,7 +28,7 @@ use nrese_store::access::{
     AccessPolicy, AccessState, Change, DefaultGraphRight, Fallback, Inferred, Principal, RoleRule,
 };
 use nrese_store::{
-    BulkLoadRequest, CancellationToken, GraphTarget, QlRewritingMode, ReadScope,
+    BulkLoadRequest, CancellationToken, GraphTarget, QlConsistency, QlRewritingMode, ReadScope,
     SerializedQueryResult, SolutionsResultFormat, SparqlQueryRequest, StoreConfig, StoreService,
 };
 
@@ -1034,41 +1034,102 @@ fn missed(store: &StoreService, queries: &[&str], reason: bool) -> Vec<String> {
     out
 }
 
-/// Spec (what `complete` refers to: no certain answer missing): equality between individuals
-/// makes a node equal to one the graph read doesn't hold, which a zero-length path pairs with
-/// itself. Under `owl2-ql`, `:a owl:sameAs :b` in a named graph and `:a :r :c` in the
-/// default graph: a zero-length path over `<urn:ex:never>` is given a reason by the rewriting.
+/// `:a owl:sameAs :b` in a named graph and `:a :r :c` in the default graph: under `owl2-ql`,
+/// whose closure applies no equality, `:b` is a node of the default graph that the graph read
+/// doesn't hold, so `(:b, :b)` is a certain answer of any zero-length path over it.
+const EQUAL: &str = ":a :r :c .\n:ont { :a owl:sameAs :b . }";
+
+/// A store under `owl2-ql` with the consistency assessment on, where a read may be told
+/// `complete`, loaded from the one TriG document `data`.
+fn assessed(data: &str) -> StoreService {
+    let config = StoreConfig {
+        ql_consistency: QlConsistency::On,
+        ..StoreConfig::in_memory()
+    };
+    loaded(data, Ruleset::Owl2Ql, config)
+}
+
+/// Spec (what `complete` refers to: no certain answer missing): with [`EQUAL`] under
+/// `owl2-ql`, a zero-length path over `<urn:ex:never>` misses `(:b, :b)`, and is given a reason
+/// by the rewriting.
 #[test]
 fn a_zero_length_path_under_equality_is_given_a_reason_by_the_rewriting() {
-    let store = store(":a :r :c .\n:ont { :a owl:sameAs :b . }");
-    let missed = missed(&store, ZERO_STEPS, true);
+    let missed = missed(&store(EQUAL), ZERO_STEPS, true);
     assert!(missed.is_empty(), "{missed:#?}");
 }
 
-/// The default graph holds `:a :r :b`; a named graph makes every individual `:target`
-/// (`⊤ ⊑ {:target}`, outside OWL 2 RL), so `(:target, :target)` is a certain answer of any
-/// zero-length path over the default graph, whose nodes `:target` isn't among.
-fn nominal() -> StoreService {
-    store_rl(
-        ":a :r :b .\n\
-         :ont { owl:Thing rdfs:subClassOf [ a owl:Class ; owl:oneOf ( :target ) ] . }",
-    )
-}
-
-/// Spec (as above): under `owl2-rl` with the rewriting on, a zero-length path over
-/// `<urn:ex:never>` misses `(:target, :target)`, so it isn't told `complete`.
+/// Spec (as above): with the consistency assessment on, where nothing else lowers the word,
+/// the same paths aren't told `complete`.
 #[test]
-fn a_zero_length_path_under_a_nominal_is_not_told_complete() {
-    let missed = missed(&nominal(), ZERO_STEPS, false);
+fn a_zero_length_path_under_equality_is_not_told_complete() {
+    let missed = missed(&assessed(EQUAL), ZERO_STEPS, false);
     assert!(missed.is_empty(), "{missed:#?}");
 }
 
 /// Spec (as above; under `NOT EXISTS` a missing answer makes the answer wrong): the certain
-/// answer is `false`, since `:target <urn:ex:never>* :target` holds; the evaluator, which
-/// doesn't see `:target`, answers `true`, and that answer isn't told `complete`.
+/// answer is `false`, since `:b <urn:ex:never>* :b` holds; the evaluator, which doesn't see
+/// `:b` in the default graph, answers `true`, and that answer isn't told `complete`.
 #[test]
-fn a_negated_zero_length_path_under_a_nominal_is_not_told_complete() {
-    let ask = "ASK { FILTER NOT EXISTS { ?x <urn:ex:never>* ?y . FILTER(?x = :target) } }";
-    let missed = missed(&nominal(), &[ask], false);
+fn a_negated_zero_length_path_under_equality_is_not_told_complete() {
+    let ask = "ASK { FILTER NOT EXISTS { ?x <urn:ex:never>* ?y . FILTER(?x = :b) } }";
+    let missed = missed(&assessed(EQUAL), &[ask], false);
     assert!(missed.is_empty(), "{missed:#?}");
+}
+
+/// Spec (as above): `⊤ ⊑ {:target}`, outside OWL 2 QL, in a named graph, and `:a :r :b` in the
+/// default graph make `(:target, :target)` a certain answer of a zero-length path over the
+/// default graph. Under `owl2-ql` with the assessment on, neither the paths nor the negated
+/// form over `:target` is told `complete`.
+#[test]
+fn a_zero_length_path_under_a_nominal_is_not_told_complete() {
+    let store = assessed(
+        ":a :r :b .\n\
+         :ont { owl:Thing rdfs:subClassOf [ a owl:Class ; owl:oneOf ( :target ) ] . }",
+    );
+    let ask = "ASK { FILTER NOT EXISTS { ?x <urn:ex:never>* ?y . FILTER(?x = :target) } }";
+    let missed = missed(&store, &[ZERO_STEPS[0], ZERO_STEPS[1], ask], false);
+    assert!(missed.is_empty(), "{missed:#?}");
+}
+
+/// `:a :t :b . :b :t :c` with `:t` transitive in a named graph, and `:d :u :v` in the default
+/// graph: `:a :t :c` is entailed in the default graph, where the inferences go, so `:a` and
+/// `:c` are nodes of it.
+const TRANSITIVE: &str = ":d :u :v .\n:g { :t a owl:TransitiveProperty . :a :t :b . :b :t :c . }";
+
+/// Spec (as above): under `owl2-rl` with the rewriting on, the closure writes the transitive
+/// edges, so the zero-length paths over `<urn:ex:never>` and the negated form over `:a`
+/// miss nothing, and are told `complete`.
+#[test]
+fn a_zero_length_path_under_a_transitive_property_alone_is_told_complete() {
+    let store = store_rl(TRANSITIVE);
+    let mut lowered = Vec::new();
+    let ask = "ASK { FILTER NOT EXISTS { ?x <urn:ex:never>* ?y . FILTER(?x = :a) } }";
+    for query in [ZERO_STEPS[0], ZERO_STEPS[1], ask] {
+        let (told, _) = told_about(&store, query, ReadScope::All, NEVER);
+        eprintln!("=== {query}\n{told}");
+        if !told.contains("status: complete") {
+            lowered.push(query.to_owned());
+        }
+    }
+    assert!(lowered.is_empty(), "{lowered:#?}");
+}
+
+/// The reader's graph as [`LEFT_OUT`], an axiom whose hazard reaches every term and which
+/// equates nothing; the hidden graph holds a statement of `<urn:ex:never>`. The queries are
+/// the zero-length paths over it.
+fn hidden_never_zero_steps() -> Case {
+    Case {
+        queries: ZERO_STEPS,
+        ..hidden_never()
+    }
+}
+
+/// Spec (graph scope): under a hazard on every term, a zero-length path over a predicate only a
+/// graph the reader can't read holds tells the limited reader the same on A and on B, and the
+/// rewriting tells it on B what it tells a reader of every graph on A.
+#[test]
+fn a_zero_length_path_over_a_hidden_predicate_tells_what_the_readers_graphs_alone_tell() {
+    let case = hidden_never_zero_steps();
+    let differ = [case.same_reader(), case.against_every_graph()].concat();
+    assert!(differ.is_empty(), "{differ:#?}");
 }
