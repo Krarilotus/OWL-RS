@@ -11,9 +11,10 @@ use std::time::{Duration, Instant};
 use nrese_rdf::MAX_TRIPLE_TERM_DEPTH as B;
 use nrese_sparql::GraphAccess;
 use nrese_store::{
-    BulkLoadRequest, DatasetBackupFormat, DatasetRestoreRequest, GraphTarget, MutationCommand,
-    MutationError, ReadScope, Requester, SparqlQueryRequest, SparqlUpdateRequest, StoreConfig,
-    StoreError, StoreService, WriteScope,
+    BulkLoadRequest, DatasetBackupFormat, DatasetRestoreRequest, GraphReadRequest,
+    GraphResultFormat, GraphTarget, MutationCommand, MutationError, ReadContext, ReadScope,
+    Requester, SparqlQueryRequest, SparqlUpdateRequest, StoreConfig, StoreError, StoreService,
+    WriteScope,
 };
 
 use crate::support::Writes;
@@ -499,6 +500,123 @@ fn a_quarantining_bulk_load_refuses_past_the_limit() {
         refused_too_deep(outcome, name);
         assert_eq!(statements(&store), 2, "{name}");
     }
+}
+
+/// A store's own Binary RDF of a graph holding a term `B` deep loads back by bulk load, with
+/// the term as deep.
+#[test]
+fn a_binary_rdf_export_at_the_bound_loads_back() {
+    let export = nested(B)
+        .execute_graph_read(
+            &ReadContext::all(),
+            &GraphReadRequest {
+                target: GraphTarget::DefaultGraph,
+                format: GraphResultFormat::BinaryRdf,
+            },
+        )
+        .expect("export")
+        .payload;
+    let dir = tempfile::tempdir().expect("dir");
+    let path = dir.path().join("export.brf");
+    std::fs::write(&path, export).expect("file");
+    let target = store();
+    target
+        .bulk_load(&BulkLoadRequest {
+            files: vec![path],
+            replace: false,
+            graph: GraphTarget::DefaultGraph,
+            invalid: Some(nrese_store::InvalidStatements::Strict),
+        })
+        .expect("the export loads back");
+    assert_eq!(depth_of_r(&target), B);
+    assert_eq!(statements(&target), 2);
+}
+
+/// A Binary RDF document (version 2, UTF-8) of `records`.
+fn binary(records: &[u8]) -> Vec<u8> {
+    let mut bytes = b"BRDF".to_vec();
+    bytes.extend_from_slice(&2i32.to_be_bytes());
+    bytes.push(5);
+    bytes.extend_from_slice(b"UTF-8");
+    bytes.extend_from_slice(records);
+    bytes
+}
+
+fn varint(mut value: u32, out: &mut Vec<u8>) {
+    while value > 0x7f {
+        out.push((value as u8 & 0x7f) | 0x80);
+        value >>= 7;
+    }
+    out.push(value as u8);
+}
+
+/// A Binary RDF IRI value, `http://example.com/{local}`.
+fn binary_iri(local: &str, out: &mut Vec<u8>) {
+    let text = format!("http://example.com/{local}");
+    out.push(1);
+    varint(text.len() as u32, out);
+    out.extend_from_slice(text.as_bytes());
+}
+
+/// A bulk load that quarantines what it can't read refuses Binary RDF whose declarations nest a
+/// triple term past the bound: the load stops, and nothing of the file is loaded.
+#[test]
+fn a_quarantining_bulk_load_refuses_declarations_nested_past_the_bound() {
+    // `:r :q :v`, then `B + 1` declarations, each a triple term whose object is the one before,
+    // then `:r :q` with the last of them as its object.
+    let mut records = vec![1];
+    for local in ["r", "q", "v"] {
+        binary_iri(local, &mut records);
+    }
+    records.push(0);
+    let count = B as u32 + 1;
+    for id in 0..count {
+        records.push(3);
+        varint(id, &mut records);
+        records.push(7);
+        binary_iri("s", &mut records);
+        binary_iri("p", &mut records);
+        match id {
+            0 => binary_iri("leaf", &mut records),
+            _ => {
+                records.push(6);
+                varint(id - 1, &mut records);
+            }
+        }
+    }
+    records.push(1);
+    binary_iri("r", &mut records);
+    binary_iri("q", &mut records);
+    records.push(6);
+    varint(count - 1, &mut records);
+    records.extend_from_slice(&[0, 127]);
+    let dir = tempfile::tempdir().expect("dir");
+    let path = dir.path().join("declared.brf");
+    std::fs::write(&path, binary(&records)).expect("file");
+    let store = started();
+    let outcome = store
+        .bulk_load(&BulkLoadRequest {
+            files: vec![path],
+            replace: false,
+            graph: GraphTarget::DefaultGraph,
+            invalid: Some(nrese_store::InvalidStatements::Quarantine),
+        })
+        .map(|_| ());
+    // Refused by the reader, with its depth refusal, before the load holds the term.
+    match outcome {
+        Err(StoreError::FileParse {
+            source: nrese_rdf_io::RdfParseError::Syntax(error),
+            ..
+        }) => assert_eq!(
+            error.term_too_deep(),
+            Some(nrese_rdf::TermTooDeep {
+                depth: B + 1,
+                limit: B
+            })
+        ),
+        other => panic!("not refused by the reader: {other:?}"),
+    }
+    assert_eq!(statements(&store), 2);
 }
 
 /// TEMPORARY, until a triple term can be built only through a constructor that checks its
