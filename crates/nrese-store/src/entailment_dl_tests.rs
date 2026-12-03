@@ -150,6 +150,35 @@ fn an_answer_found_in_time_stays_an_answer_however_long_its_teardown() {
     assert_eq!(answer, Entailed::Yes, "the work ended after {ended:?}");
 }
 
+/// Spec (as above): a check whose tests are decided well within a 300 ms timeout answers,
+/// though the thread is then held 600 ms before the tests' batch and the premise's copy are
+/// let go.
+#[test]
+fn an_answer_found_in_time_stands_however_long_its_tests_take_to_let_go() {
+    let timeout = Duration::from_millis(300);
+    let dl = DlConfig {
+        timeout: Some(timeout),
+        ..DlConfig::default()
+    };
+    let (store, _pipeline) = dl_store(dl, EMPTY_C);
+    let conclusion = not_in("a", "C");
+    let started = std::time::Instant::now();
+    let decided = Arc::new(std::sync::Mutex::new(None));
+    let seen = Arc::clone(&decided);
+    crate::dl::entailment::test_hooks::AFTER_TESTS_DECIDED.set(Some(Box::new(move || {
+        *seen.lock().unwrap() = Some(started.elapsed());
+        std::thread::sleep(timeout * 2);
+    })));
+    let answer = store.entails_dl(&conclusion).unwrap().answer;
+    crate::dl::entailment::test_hooks::AFTER_TESTS_DECIDED.set(None);
+    let decided = decided
+        .lock()
+        .unwrap()
+        .expect("the tests were decided and reached the seam");
+    assert!(decided < timeout / 2, "the tests took {decided:?}");
+    assert_eq!(answer, Entailed::Yes, "decided after {decided:?}");
+}
+
 /// Spec (`entails_dl` and `entails` under `owl2-dl`: past the deadline no verdict, judged
 /// when the work ends): a check that ends well within a 300 ms timeout answers through both
 /// entry points, though its watcher's shutdown then takes 400 ms.
