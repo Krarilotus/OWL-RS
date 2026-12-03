@@ -1543,24 +1543,9 @@ impl Dictionary {
     ///
     /// Invariant: its object nests within [`Self::triple_depth_limit`] (the only place a
     /// quad holds a triple term); past it is the caller's error, a panic before the lock.
-    /// [`Self::try_intern_quad`] refuses it instead.
+    /// [`Self::check_term`] refuses it instead.
     pub(crate) fn intern_quad(&self, quad: QuadRef<'_>) -> EncodedQuad {
         self.assert_within_bound(quad.object);
-        self.intern_quad_within(quad)
-    }
-
-    /// [`Self::intern_quad`], or the refusal of an object past the limit, before anything of
-    /// the quad is interned.
-    pub(crate) fn try_intern_quad(
-        &self,
-        quad: QuadRef<'_>,
-    ) -> Result<EncodedQuad, nrese_rdf::TermTooDeep> {
-        self.check_term(quad.object)?;
-        Ok(self.intern_quad_within(quad))
-    }
-
-    /// [`Self::intern_quad`] of a quad already checked.
-    fn intern_quad_within(&self, quad: QuadRef<'_>) -> EncodedQuad {
         let mut inner = self.inner.write();
         let mut key = Vec::with_capacity(64);
         let mut intern = |term| self.intern_locked(&mut inner, &mut key, term);
