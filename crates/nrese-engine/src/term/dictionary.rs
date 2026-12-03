@@ -1892,11 +1892,9 @@ impl Dictionary {
         // Every new triple term of the batch within the limit, before the first key is pushed:
         // resolved against the entries held and the batch's own earlier keys.
         let limit = self.triple_depth_limit();
-        let key_at = |index: u64| -> Option<Key<'_>> {
-            match index.checked_sub(start) {
-                Some(offset) if index >= len => keys.get(offset as usize).map(|k| Key::from(*k)),
-                _ => (index < len).then(|| inner.key(index)),
-            }
+        let key_at = |index: u64| match index.checked_sub(start) {
+            Some(offset) if index >= len => keys.get(offset as usize).map(|k| Key::from(*k)),
+            _ => (index < len).then(|| inner.key(index)),
         };
         for (offset, key) in keys.iter().enumerate() {
             let index = start + offset as u64;

@@ -151,12 +151,14 @@ impl IdTerm {
                 }
                 // A triple term that would nest past the limit is no stored term's absence: the
                 // general evaluator, handed it as unknown, refuses the query (`TRIPLE()`).
-                let limit = snapshot.triple_depth_limit();
-                if o.kind() == TermKind::Triple
-                    && snapshot
-                        .triple_depth_within(o, limit.saturating_sub(1))
-                        .is_err()
-                {
+                let within = match snapshot.triple_depth_limit().checked_sub(1) {
+                    None => false,
+                    Some(rest) => {
+                        o.kind() != TermKind::Triple
+                            || snapshot.triple_depth_within(o, rest).is_ok()
+                    }
+                };
+                if !within {
                     return Id::Unknown;
                 }
                 snapshot.triple_term(s, p, o).map_or(Id::Absent, Id::Stored)

@@ -134,7 +134,6 @@ impl Overlay {
     /// if it is new. What it allocates is charged first. Refused, `term` is not added; a triple
     /// term's components interned before the refusal stay, each its own entry, charged (a later
     /// intern finds them; one id per term holds).
-
     pub(crate) fn intern(&self, term: TermRef<'_>) -> Result<TermId, BudgetExceeded> {
         if let Some(id) = self.dictionary.inline_id(term) {
             return Ok(id);

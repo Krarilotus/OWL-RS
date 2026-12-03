@@ -10,6 +10,7 @@ use super::equality::{
 };
 use super::statistics::Statistics;
 use super::{ReadModel, Stack, Version, VersionData, Watch, WatchedRef};
+use crate::error::{EngineError, EngineResult};
 use crate::index::{IndexVersion, QuadScan};
 use crate::quad::{AccessPlan, EncodedQuad, GraphSelector, Permutation, QuadPattern};
 use crate::term::resolve::Vocabulary;
