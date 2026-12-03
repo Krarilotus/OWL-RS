@@ -5,12 +5,15 @@
 //! instance past it no triple, the same on every run. A write's refusal applies nothing; a
 //! term `B` deep is stored, read and exported, and its export loads back.
 
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use nrese_rdf::MAX_TRIPLE_TERM_DEPTH as B;
+use nrese_sparql::GraphAccess;
 use nrese_store::{
-    BulkLoadRequest, DatasetBackupFormat, DatasetRestoreRequest, GraphTarget, ReadScope,
-    SparqlQueryRequest, StoreConfig, StoreService,
+    BulkLoadRequest, DatasetBackupFormat, DatasetRestoreRequest, GraphTarget, MutationCommand,
+    MutationError, ReadScope, Requester, SparqlQueryRequest, SparqlUpdateRequest, StoreConfig,
+    StoreError, StoreService, WriteScope,
 };
 
 use crate::support::Writes;
@@ -325,16 +328,13 @@ fn a_construct_template_past_the_bound_gives_no_triple() {
     assert!(!past.contains("http://example.com/q"), "{past}");
 }
 
-/// A pattern over a held term matches it: a term between a lowered limit and the ceiling,
-/// stored before the limit was lowered, and a term `B` deep, which a pattern one level deeper
-/// matches nothing of, without an error.
-#[test]
-fn a_pattern_over_a_held_term_matches_it() {
-    let dir = tempfile::tempdir().expect("dir");
+/// A store in `dir` holding `:a :has` a term 4 deep and `:r :q` one 5 deep, reopened with
+/// its limit lowered to 4.
+fn lowered_holding(dir: &std::path::Path) -> StoreService {
     let open = |limit: usize| {
         StoreService::new(StoreConfig {
             max_triple_term_depth: limit,
-            ..StoreConfig::on_disk(dir.path().join("store"))
+            ..StoreConfig::on_disk(dir.join("store"))
         })
         .expect("store")
     };
@@ -345,7 +345,76 @@ fn a_pattern_over_a_held_term_matches_it() {
             deep_text(5)
         ))
         .expect("terms 4 and 5 deep under the ceiling");
-    let lowered = open(4);
+    open(4)
+}
+
+/// An update's template over a held term between a lowered limit and the ceiling fills it:
+/// a `DELETE` removes the held term, an `INSERT` stores it again. A new term as deep is the
+/// store's to refuse, the update whole, nothing of it applied.
+#[test]
+fn an_update_template_takes_a_held_term_and_refuses_a_new_one_as_deep() {
+    let insert =
+        |p: &str| format!("INSERT {{ :z :q <<( :s {p} ?t )>> . :z :m :m }} WHERE {{ :a :has ?t }}");
+    let delete = "DELETE WHERE { :r :q <<( :s :p ?t )>> }".to_owned();
+    let cases = [
+        (delete, false, 1),
+        (insert(":p"), false, 4),
+        (insert(":new"), true, 2),
+    ];
+    for (update, refused, held) in cases {
+        let dir = tempfile::tempdir().expect("dir");
+        let store = lowered_holding(dir.path());
+        let outcome = store
+            .execute_update_str(&format!("{PREFIXES}{update}"))
+            .map(|_| ())
+            .map_err(|error| error.to_string());
+        match refused {
+            true => refused_too_deep(outcome, &update),
+            false => outcome.expect(&update),
+        }
+        assert_eq!(statements(&store), held, "{update}");
+    }
+}
+
+/// `INSERT DATA` into a graph the requester may not write is refused as forbidden whether or
+/// not its term, past a lowered limit, is held: the refusal tells nothing of what is held.
+#[test]
+fn insert_data_into_a_forbidden_graph_is_forbidden_whether_or_not_its_term_is_held() {
+    let dir = tempfile::tempdir().expect("dir");
+    let store = lowered_holding(dir.path());
+    let writer = Requester::new(
+        ReadScope::All,
+        WriteScope::Graphs(Arc::new(GraphAccess {
+            prefixes: vec!["http://example.com/open".to_owned()],
+            ..GraphAccess::default()
+        })),
+    );
+    for leaf in ["leaf", "new"] {
+        let update = format!(
+            "{PREFIXES}INSERT DATA {{ GRAPH :closed {{ :x :q {} }} }}",
+            deep_text_around(5, leaf)
+        );
+        let update = MutationCommand::Update(SparqlUpdateRequest::new(update));
+        let outcome = store.apply(&update, &writer);
+        let forbidden = matches!(
+            outcome,
+            Err(MutationError::Store {
+                source: StoreError::Forbidden(_),
+                ..
+            })
+        );
+        let error = outcome.err().map(|error| error.to_string());
+        assert!(forbidden, "{leaf}: {error:?}");
+    }
+}
+
+/// A pattern over a held term matches it: a term between a lowered limit and the ceiling,
+/// stored before the limit was lowered, and a term `B` deep, which a pattern one level deeper
+/// matches nothing of, without an error.
+#[test]
+fn a_pattern_over_a_held_term_matches_it() {
+    let dir = tempfile::tempdir().expect("dir");
+    let lowered = lowered_holding(dir.path());
     assert!(holds(&lowered, ":a :has ?t . ?r :q <<( :s :p ?t )>>"));
     assert!(holds(&lowered, &format!("?r :q {}", deep_text(5))));
     let at = nested(B);
@@ -457,6 +526,13 @@ fn temporary_each_listed_query_gate_builds_nothing_past_the_bound() {
     let filtered =
         query("SELECT ?t WHERE { :r :p ?t FILTER(!isTRIPLE(TRIPLE(:s, :p, ?t)) || BOUND(?t)) }");
     assert!(filtered.contains("\"t\":"), "{filtered}");
+    for filter in [
+        "!sameTerm(?t, TRIPLE(:s, :p, ?t))",
+        "!isTRIPLE(TRIPLE(:s, :p, ?t))",
+    ] {
+        let rows = query(&format!("SELECT ?t WHERE {{ :r :p ?t FILTER({filter}) }}"));
+        assert!(!rows.contains("\"t\":"), "{filter}: {rows}");
+    }
     let construct = query("CONSTRUCT { :r :q <<( :s :p ?t )>> } WHERE { :r :p ?t }");
     assert!(!construct.contains("http://example.com/q"), "{construct}");
     refused_too_deep(
