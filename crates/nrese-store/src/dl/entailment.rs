@@ -615,6 +615,8 @@ pub(crate) fn entails_within(
             break;
         }
     }
+    #[cfg(test)]
+    test_hooks::pause(&test_hooks::AFTER_SCALAR_DECISION);
     answer
 }
 
@@ -640,11 +642,14 @@ pub(crate) fn nonempty_within(
         let nothing = intern(o, ClassExpr::Nothing);
         put_test(o, base, vec![Axiom::SubClassOf(class, nothing)]);
     });
-    match consistency::check(&copied, &budget.remaining(deadline)).verdict {
+    let answer = match consistency::check(&copied, &budget.remaining(deadline)).verdict {
         Verdict::Inconsistent => Entailed::Yes,
         Verdict::Consistent => Entailed::No,
         Verdict::Unknown(why) => Entailed::Unknown(why),
-    }
+    };
+    #[cfg(test)]
+    test_hooks::pause(&test_hooks::AFTER_SCALAR_DECISION);
+    answer
 }
 
 /// Whether `premise` (consistent) entails every logical axiom of `conclusion` (an
@@ -938,6 +943,8 @@ pub(crate) fn entails_prepared_within(
             "not entailed for one value of the conclusion's anonymous individual".into(),
         );
     }
+    #[cfg(test)]
+    test_hooks::pause(&test_hooks::AFTER_TESTS_DECIDED);
     answer
 }
 
@@ -949,14 +956,28 @@ pub(crate) mod test_hooks {
 
     type VisitHook = Box<dyn Fn()>;
     type EntryHook = Box<dyn Fn(Option<&Envelope>) -> Option<Reservation<Envelope>>>;
+    type PauseHook = Box<dyn FnOnce()>;
 
     thread_local! {
+        /// Run once a scalar check ([`super::entails_within`], [`super::nonempty_within`]) has
+        /// its verdict, before its premise copy is let go.
+        pub(crate) static AFTER_SCALAR_DECISION: Cell<Option<PauseHook>> = const { Cell::new(None) };
+        /// Run once [`super::entails_prepared_within`] has its verdict, before its batch, its
+        /// tests and its premise copy are let go.
+        pub(crate) static AFTER_TESTS_DECIDED: Cell<Option<PauseHook>> = const { Cell::new(None) };
         pub(crate) static IMPORT_VISIT: RefCell<Option<VisitHook>> = const { RefCell::new(None) };
         pub(crate) static IMPORT_ENTRY: RefCell<Option<EntryHook>> = const { RefCell::new(None) };
         pub(crate) static MEMBERSHIP_ENTRY: RefCell<Option<EntryHook>> = const { RefCell::new(None) };
         pub(crate) static IMPORT_CLONED_OPERANDS: Cell<usize> = const { Cell::new(0) };
         static LIVE_MERGE_BYTES: Cell<usize> = const { Cell::new(0) };
         static RESTORE_PEAK: Cell<Option<(usize, usize)>> = const { Cell::new(None) };
+    }
+
+    /// Runs the hook `hook` holds, once.
+    pub(crate) fn pause(hook: &'static std::thread::LocalKey<Cell<Option<PauseHook>>>) {
+        if let Some(hook) = hook.take() {
+            hook();
+        }
     }
 
     pub(crate) struct TrackedAxioms {
