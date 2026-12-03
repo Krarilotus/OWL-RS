@@ -39,8 +39,9 @@ const TERM: usize = 6;
 /// A syntax error within a line: where, and what.
 type Failure = (Range<usize>, &'static str);
 
-/// How deep triple terms may nest: deeper input is an error, not a stack overflow.
-const MAX_NESTING: usize = 64;
+/// How deep triple terms may nest: deeper input is an error, not a stack overflow. The
+/// ceiling a store may hold ([`nrese_rdf::MAX_TRIPLE_TERM_DEPTH`]), so every export loads back.
+const MAX_NESTING: usize = nrese_rdf::MAX_TRIPLE_TERM_DEPTH;
 
 enum Node {
     Iri(Text),

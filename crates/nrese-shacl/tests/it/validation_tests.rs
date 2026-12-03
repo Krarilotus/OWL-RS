@@ -2265,12 +2265,18 @@ fn a_shapes_change_that_swaps_two_filled_messages_introduces_nothing() {
 
 /// A query's result as deep as triple-term nesting may go ([`nrese_rdf::MAX_TRIPLE_TERM_DEPTH`]),
 /// holding a fresh blank node at its innermost level, is keyed for comparison level by level:
-/// a change of the shapes that leaves the constraint as it was introduces nothing, on a thread
-/// of 2 MiB of stack.
+/// a change of the shapes that leaves the constraint as it was introduces nothing, on threads
+/// of 2 MiB and of 1 MiB of stack.
 #[test]
 fn a_result_at_the_nesting_ceiling_is_keyed_on_a_small_stack() {
+    for stack in [2 << 20, 1 << 20] {
+        keyed_on_a_stack_of(stack);
+    }
+}
+
+fn keyed_on_a_stack_of(stack: usize) {
     std::thread::Builder::new()
-        .stack_size(2 << 20)
+        .stack_size(stack)
         .spawn(|| {
             let mut binds = String::from(
                 "BIND(TRIPLE(BNODE(), <http://example.com/p>, <http://example.com/o>) AS ?v1)",
@@ -2316,5 +2322,5 @@ fn a_result_at_the_nesting_ceiling_is_keyed_on_a_small_stack() {
         })
         .expect("a thread")
         .join()
-        .expect("the validation ends");
+        .unwrap_or_else(|_| panic!("the validation on {stack} bytes of stack ends"));
 }

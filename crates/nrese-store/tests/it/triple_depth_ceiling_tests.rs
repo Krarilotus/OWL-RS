@@ -1,7 +1,9 @@
 //! The ceiling of triple-term nesting ([`nrese_rdf::MAX_TRIPLE_TERM_DEPTH`]): a term that deep
-//! goes through every walker that takes a term level by level on a thread of 2 MiB of stack,
-//! the default of a thread and of the server's request threads. A walker that overflows
-//! there aborts the process, so the test fails; the ceiling is then lower than claimed.
+//! goes through every walker that takes a term level by level, and every reader of a format
+//! that writes one, on threads of 2 MiB of stack (a spawned thread's default, and the server's
+//! request threads') and of 1 MiB (a Windows process's main thread, which the server's
+//! commands run on). A walker that overflows there aborts the process, so the test fails; the
+//! ceiling is then lower than claimed.
 
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
@@ -12,10 +14,11 @@ use nrese_rdf::{
     BlankNode, Dataset, GraphName, MAX_TRIPLE_TERM_DEPTH, NamedNode, NamedOrBlankNode, Quad, Term,
     Triple,
 };
-use nrese_rdf_io::{RdfFormat, RdfSerializer};
+use nrese_rdf_io::{RdfFormat, RdfParser, RdfSerializer};
 use nrese_sparql_results::{QueryResultsFormat, write_term};
 
-const STACK: usize = 2 << 20;
+/// The stacks each walk runs on: 2 MiB and 1 MiB.
+const STACKS: [usize; 2] = [2 << 20, 1 << 20];
 
 /// A term `depth` levels deep, built without recursion: each level wraps the one below as its
 /// object; the innermost subject is a blank node, so canonical forms reach every level.
@@ -42,14 +45,53 @@ fn quad(object: Term) -> Quad {
     )
 }
 
-/// Runs `walk` on a thread of [`STACK`] bytes.
-fn on_a_small_stack(walk: impl FnOnce() + Send + 'static) {
-    std::thread::Builder::new()
-        .stack_size(STACK)
-        .spawn(walk)
-        .expect("a thread")
-        .join()
-        .expect("the walk ends");
+/// Runs `walk` on a thread of each of [`STACKS`].
+fn on_a_small_stack(walk: impl FnOnce() + Send + Clone + 'static) {
+    for stack in STACKS {
+        std::thread::Builder::new()
+            .stack_size(stack)
+            .spawn(walk.clone())
+            .expect("a thread")
+            .join()
+            .unwrap_or_else(|_| panic!("the walk on {stack} bytes of stack ends"));
+    }
+}
+
+/// A term `depth` levels deep written as N-Triples 1.2 text.
+fn deep_text(depth: usize) -> String {
+    let mut text = "<<( <http://example.com/s> <http://example.com/p> ".repeat(depth);
+    text += "<http://example.com/o>";
+    text += &" )>>".repeat(depth);
+    text
+}
+
+#[test]
+fn a_term_at_the_ceiling_is_read_from_every_format_that_writes_one() {
+    on_a_small_stack(|| {
+        let object = deep_text(MAX_TRIPLE_TERM_DEPTH);
+        let statement = format!("<http://example.com/r> <http://example.com/q> {object} .\n");
+        for (format, document) in [
+            (RdfFormat::NTriples, statement.clone()),
+            (RdfFormat::NQuads, statement.clone()),
+            (RdfFormat::Turtle, statement.clone()),
+            (
+                RdfFormat::TriG,
+                format!("<http://example.com/g> {{ {statement} }}\n"),
+            ),
+            (RdfFormat::N3, statement.clone()),
+        ] {
+            let quads: Vec<Quad> = RdfParser::from_format(format)
+                .for_slice(document.as_bytes())
+                .collect::<Result<_, _>>()
+                .unwrap_or_else(|error| panic!("{format:?}: {error}"));
+            assert_eq!(quads.len(), 1, "{format:?}");
+            assert_eq!(
+                quads[0].object.to_string().matches("<<(").count(),
+                MAX_TRIPLE_TERM_DEPTH,
+                "{format:?}"
+            );
+        }
+    });
 }
 
 #[test]
