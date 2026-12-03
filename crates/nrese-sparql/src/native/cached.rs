@@ -304,7 +304,10 @@ impl Context<'_> {
             .map(|column| {
                 column
                     .iter()
-                    .map(|&id| held.local.get(&id).copied().unwrap_or(id))
+                    .map(|&id| match computed_index(id) {
+                        Some(_) => held.local[&id],
+                        None => id,
+                    })
                     .collect()
             })
             .collect();
