@@ -191,7 +191,7 @@ fn a_restore_stores_the_bound_and_refuses_past_it() {
         store
             .restore_dataset(&DatasetRestoreRequest {
                 format: DatasetBackupFormat::NQuads,
-                payload: payload.into_bytes().into(),
+                payload: payload.into_bytes(),
             })
             .map(|_| ())
             .map_err(|error| error.to_string())
@@ -262,7 +262,7 @@ fn an_insert_template_stores_the_bound_and_refuses_past_it() {
 fn a_query_building_past_the_bound_is_refused_promptly() {
     let store = store();
     for (binds, limit) in [(B + 1, None), (10_000, Some(1usize << 30))] {
-        let mut request = SparqlQueryRequest::all(&format!(
+        let mut request = SparqlQueryRequest::all(format!(
             "{PREFIXES}SELECT ?b{binds} WHERE {{ BIND(:o AS ?b0){} }}",
             chain(binds)
         ));
