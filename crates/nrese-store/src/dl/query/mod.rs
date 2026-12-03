@@ -1311,15 +1311,19 @@ fn conditions(
         None => holds_literals(snapshot, None, access),
     };
     let read = reads.predicates.get_or_init(|| predicates(query));
+    // The cheap test first: a reader by support's own view is read for an equality of two
+    // literals only for a read of a property that holds literals.
     let told = certificate.and_then(|c| match access {
-        _ if c.literal == Literal::Unknown => Some(LITERAL_EQUALITY_UNKNOWN),
-        None => (c.literal == Literal::Set).then_some(LITERAL_EQUALITY),
+        _ if c.literal == Literal::Unknown => Some((LITERAL_EQUALITY_UNKNOWN, None)),
+        None => (c.literal == Literal::Set).then_some((LITERAL_EQUALITY, None)),
         Some(access) if access.inferred_by_support => {
-            (may_equate_literals(snapshot, access, &c.state)).then_some(LITERAL_EQUALITY_UNTOLD)
+            Some((LITERAL_EQUALITY_UNTOLD, Some((access, &c.state))))
         }
         Some(_) => None,
     });
-    if let Some(reason) = told.filter(|_| read.iter().any(literals)) {
+    if let Some((reason, _)) = (told.filter(|_| read.iter().any(literals)))
+        .filter(|(_, view)| view.is_none_or(|(a, state)| may_equate_literals(snapshot, a, state)))
+    {
         completeness.incomplete(source, reason.to_owned());
     }
     if (completeness.regime != Some(Owl2Ql) || access.is_some() || !store.assesses_ql("owl2-ql"))

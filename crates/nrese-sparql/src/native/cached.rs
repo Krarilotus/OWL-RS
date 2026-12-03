@@ -27,6 +27,16 @@ use super::{Context, GraphScope, NativeResult, RangedScan, ScanPattern, Solution
 use crate::cache::{Claim, Key, Part, PinRequest, ResultCache};
 use crate::results::{CancellationToken, QueryEvaluationError};
 
+/// The computed terms a result's table holds, as a part numbers them: computed ids are the
+/// query's own, renumbered from 0 in the order the table first holds them.
+#[derive(Default)]
+struct Held {
+    /// Each one's position in the query's computed terms, in the part's order.
+    order: Vec<usize>,
+    /// Each held id's id in the part.
+    local: HashMap<u64, u64>,
+}
+
 /// The cache and what every key of a context starts with.
 pub(super) struct CacheScope {
     /// The cache the context's snapshot admits into: the store's for a published snapshot,
@@ -221,10 +231,15 @@ impl Context<'_> {
                 // On an error the claim is dropped: whoever waits computes it.
                 let solutions = self.eval_operator(pattern)?;
                 let cost = start.elapsed();
-                let part = (pin.is_some() || computing.wants(solutions.table.memory_bytes(), cost))
-                    .then(|| self.to_part(&solutions, &vars))
-                    .flatten();
-                if pin.is_some() && part.is_none() {
+                // Weighed whole, its computed terms too, before any of them is copied; by its
+                // id table first, which no terms make lighter. A pin the cache can't hold is
+                // refused by `finish`.
+                let wants = |bytes| computing.wants(bytes, cost);
+                let held = wants(solutions.table.memory_bytes()).then(|| self.held(&solutions));
+                let held = held.filter(|held| wants(self.part_bytes(&solutions, held)));
+                let wanted = held.is_some();
+                let part = held.and_then(|held| self.to_part(&solutions, &vars, &held));
+                if pin.is_some() && wanted && part.is_none() {
                     return Err(QueryEvaluationError::Unexpected(
                         "the result has a column its key doesn't name; not pinned".to_owned(),
                     )
@@ -238,16 +253,41 @@ impl Context<'_> {
         }
     }
 
-    /// `solutions` as a part with variables by number (`vars`) and its computed terms by
-    /// position; `None` if it has a column the key doesn't number.
-    fn to_part(&self, solutions: &Solutions, vars: &[Variable]) -> Option<Part> {
+    /// The computed terms `solutions` holds ([`Held`]), found without copying any.
+    fn held(&self, solutions: &Solutions) -> Held {
+        let mut held = Held::default();
+        if self.computed.borrow().is_empty() {
+            return held;
+        }
+        for column in solutions.table.columns() {
+            for &id in column {
+                if let Some(index) = computed_index(id) {
+                    held.local.entry(id).or_insert_with(|| {
+                        held.order.push(index as usize);
+                        nrese_exec::computed_id(held.order.len() as u64 - 1)
+                    });
+                }
+            }
+        }
+        held
+    }
+
+    /// What `solutions` takes as a part, the computed terms it holds (`held`) included.
+    fn part_bytes(&self, solutions: &Solutions, held: &Held) -> usize {
+        let computed = self.computed.borrow();
+        let terms = held.order.iter().map(|&index| &computed[index]);
+        Part::bytes_of(&solutions.table, solutions.vars.len(), terms)
+    }
+
+    /// `solutions` as a part with variables by number (`vars`) and the computed terms it
+    /// holds (`held`) by position; `None` if it has a column the key doesn't number.
+    fn to_part(&self, solutions: &Solutions, vars: &[Variable], held: &Held) -> Option<Part> {
         let numbers = solutions
             .vars
             .iter()
             .map(|v| vars.iter().position(|w| w == v).map(|n| n as u32))
             .collect::<Option<Vec<u32>>>()?;
-        let computed = self.computed.borrow();
-        if computed.is_empty() {
+        if held.order.is_empty() {
             return Some(Part {
                 vars: numbers,
                 table: solutions.table.clone(),
@@ -255,9 +295,8 @@ impl Context<'_> {
                 computed: Vec::new(),
             });
         }
-        // Computed ids are the query's own: renumber those the table holds from 0.
-        let mut local: std::collections::HashMap<u64, u64> = std::collections::HashMap::new();
-        let mut terms = Vec::new();
+        let computed = self.computed.borrow();
+        let terms: Vec<_> = held.order.iter().map(|&i| computed[i].clone()).collect();
         let columns = solutions
             .table
             .columns()
@@ -266,15 +305,17 @@ impl Context<'_> {
                 column
                     .iter()
                     .map(|&id| match computed_index(id) {
-                        Some(index) => *local.entry(id).or_insert_with(|| {
-                            terms.push(computed[index as usize].clone());
-                            nrese_exec::computed_id(terms.len() as u64 - 1)
-                        }),
+                        Some(_) => held.local[&id],
                         None => id,
                     })
                     .collect()
             })
             .collect();
+        #[cfg(test)]
+        LARGEST_PART_COPY.with(|largest| {
+            let copied = terms.iter().map(crate::cache::term_heap).sum::<usize>();
+            largest.set(largest.get().max(copied));
+        });
         Some(Part {
             vars: numbers,
             table: IdTable::from_columns(columns),
@@ -648,16 +689,17 @@ impl Context<'_> {
         let Some((key, vars)) = keys.key(length) else {
             return;
         };
-        scope.cache.offer(
-            token,
-            &key.part,
-            solutions.table.memory_bytes(),
-            cost,
-            || {
-                let part = self.to_part(solutions, vars)?;
+        // Weighed by its id table first, then whole, its computed terms too, before any of
+        // them is copied.
+        let table = solutions.table.memory_bytes();
+        scope.cache.offer(token, &key.part, table, cost, || {
+            let held = self.held(solutions);
+            let bytes = self.part_bytes(solutions, &held);
+            (bytes, move || {
+                let part = self.to_part(solutions, vars, &held)?;
                 Some(crate::cache::Payload::Part(Arc::new(part)))
-            },
-        );
+            })
+        });
     }
 }
 
@@ -666,6 +708,8 @@ thread_local! {
     /// The bytes of the prefix keys made ([`PrefixKeys`]): the guard that they are linear in
     /// a pattern's length.
     static KEY_BYTES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// The most heap bytes of computed terms one part has copied ([`Context::to_part`]).
+    static LARGEST_PART_COPY: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 #[cfg(test)]
@@ -878,5 +922,53 @@ mod tests {
         let (short, long) = (bytes(100), bytes(400));
         assert!(short > 0, "the prefixes were keyed");
         assert!(long < 5 * short, "100 steps: {short} bytes, 400: {long}");
+    }
+
+    /// The cache keeps no part larger than a quarter of its budget (`crate::cache`): it weighs
+    /// a part whole, its computed terms too, before it copies them, so it copies no part it
+    /// won't keep.
+    ///
+    /// - Input: a 64 KiB cache admitting all; `SELECT ?b100` over 100 chained binds, each a
+    ///   string 100 characters longer than the one before, so the last parts hold about
+    ///   0.5 MB of computed terms in a one-row table.
+    /// - Expected: one row, the 10,001-character string; a part rejected; no part's copied
+    ///   terms more than a quarter of the cache.
+    #[test]
+    fn the_cache_copies_no_part_larger_than_it_keeps() {
+        let engine = nrese_engine::Engine::new(Default::default()).unwrap();
+        let cache = std::sync::Arc::new(ResultCache::new(64 << 10).admitting_all());
+        let options = QueryOptions {
+            result_cache: Some(std::sync::Arc::clone(&cache)),
+            ..QueryOptions::default()
+        };
+        let piece = "x".repeat(100);
+        let mut binds = String::from("BIND(\"x\" AS ?b0)");
+        for i in 1..=100 {
+            binds += &format!(" BIND(CONCAT(?b{}, \"{piece}\") AS ?b{i})", i - 1);
+        }
+        let text = format!("SELECT ?b100 WHERE {{ {binds} }}");
+        let query = SparqlParser::new().parse_query(&text).unwrap();
+        super::LARGEST_PART_COPY.with(|largest| largest.set(0));
+        let snapshot = engine.snapshot();
+        let QueryResults::Solutions(solutions) =
+            evaluate_query(&snapshot, &query, &options).unwrap()
+        else {
+            unreachable!("a SELECT")
+        };
+        let rows: Vec<String> = solutions
+            .map(|row| match row.unwrap().get("b100") {
+                Some(nrese_rdf::Term::Literal(l)) => l.value().to_owned(),
+                other => format!("{other:?}"),
+            })
+            .collect();
+        let largest = super::LARGEST_PART_COPY.with(|largest| largest.get());
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].len(), 10_001, "the chain's last string");
+        assert!(cache.stats().rejected > 0, "a part too large was not kept");
+        assert!(
+            largest <= cache.capacity() / 4,
+            "a part copied {largest} bytes of terms; the cache keeps at most {}",
+            cache.capacity() / 4
+        );
     }
 }
