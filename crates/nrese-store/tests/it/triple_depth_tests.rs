@@ -1,8 +1,9 @@
 //! Triple-term nesting is bounded ([`nrese_rdf::MAX_TRIPLE_TERM_DEPTH`], `B` here): no write
 //! stores a triple term deeper than `B`, whichever way it is built (one update's chained
-//! binds, updates wrapping a stored term, a template, a restore, a bulk load), and a query
-//! that would build one is refused before it builds it. A refusal applies nothing; a term
-//! `B` deep is stored, read and exported, and its export loads back.
+//! binds, updates wrapping a stored term, a template, a restore, a bulk load), and no query
+//! builds one: `TRIPLE()` past `B` is an expression error and a `CONSTRUCT` template's
+//! instance past it no triple, the same on every run. A write's refusal applies nothing; a
+//! term `B` deep is stored, read and exported, and its export loads back.
 
 use std::time::{Duration, Instant};
 
@@ -130,33 +131,32 @@ fn refused_too_deep(outcome: Result<(), String>, what: &str) {
     }
 }
 
-/// One update whose binds feed `TRIPLE()` its own output thousands of times is refused whole:
-/// nothing of it applies, the store reads as before.
+/// One update whose binds feed `TRIPLE()` its own output thousands of times builds nothing
+/// past `B`: its `INSERT` has no value for the solution, as for any expression error, so it
+/// stores nothing, while its `DELETE`, bound, applies.
 #[test]
-fn one_update_nesting_past_the_bound_is_refused_whole() {
+fn one_update_nesting_past_the_bound_stores_nothing_past_it() {
     let store = started();
-    let outcome = store
+    store
         .execute_update_str(&format!(
             "{PREFIXES}DELETE {{ :r :p ?b0 }} INSERT {{ :r :p ?b5000 }} \
              WHERE {{ :r :p ?b0 {} }}",
             chain(5_000)
         ))
-        .map(|_| ())
-        .map_err(|error| error.to_string());
-    refused_too_deep(outcome, "5,000 binds");
-    assert!(holds(&store, ":r :p :o"));
-    assert_eq!(statements(&store), 2);
+        .expect("the update applies");
+    assert!(!holds(&store, ":r :p ?t"));
+    assert_eq!(statements(&store), 1);
 }
 
-/// Updates that each wrap the stored term one level deeper store it up to `B` levels, and
-/// the next is refused: the store keeps the term `B` deep.
+/// Updates that each wrap the stored term one level deeper store it up to `B` levels; the
+/// next builds no term past `B`, so its `INSERT` has no value and nothing deeper is stored.
 #[test]
 fn updates_nest_a_term_to_the_bound_and_no_further() {
     let store = nested(B);
     assert_eq!(depth_of_r(&store), B);
-    refused_too_deep(wrap(&store), "level B + 1");
-    assert_eq!(depth_of_r(&store), B);
-    assert_eq!(statements(&store), 2);
+    wrap(&store).expect("the update applies");
+    assert_eq!(depth_of_r(&store), 0);
+    assert_eq!(statements(&store), 1);
 }
 
 /// A store holding a term `B` deep exports it, and the export loads back into a fresh store
@@ -256,52 +256,106 @@ fn an_insert_template_stores_the_bound_and_refuses_past_it() {
     assert_eq!(statements(&at), 2);
 }
 
-/// A query alone, no write, that would build a term past `B` by chained binds is refused
-/// before it builds it: promptly, with or without a request memory limit.
+/// `SELECT ?b{binds}` over `binds` chained binds from `:o`, its JSON text.
+fn chained_select(store: &StoreService, binds: usize, limit: Option<usize>) -> String {
+    let mut request = SparqlQueryRequest::all(format!(
+        "{PREFIXES}SELECT ?b{binds} WHERE {{ BIND(:o AS ?b0){} }}",
+        chain(binds)
+    ));
+    request.memory_limit = limit;
+    let result = store.execute_query(&request).expect("the query answers");
+    String::from_utf8(result.payload).expect("text")
+}
+
+/// A query alone, no write, whose chained binds would build a term past `B` builds none: it
+/// answers promptly, with or without a request memory limit, the value unbound; a term `B`
+/// deep is built.
 #[test]
-fn a_query_building_past_the_bound_is_refused_promptly() {
+fn a_query_building_past_the_bound_answers_promptly_without_the_value() {
     let store = store();
-    for (binds, limit) in [(B + 1, None), (10_000, Some(1usize << 30))] {
-        let mut request = SparqlQueryRequest::all(format!(
-            "{PREFIXES}SELECT ?b{binds} WHERE {{ BIND(:o AS ?b0){} }}",
-            chain(binds)
-        ));
-        request.memory_limit = limit;
+    for (binds, limit) in [(B + 1, None), (10_000, None), (10_000, Some(1usize << 30))] {
         let started = Instant::now();
-        let outcome = store
-            .execute_query(&request)
-            .map(|_| ())
-            .map_err(|error| error.to_string());
-        refused_too_deep(outcome, &format!("{binds} binds, limit {limit:?}"));
+        let text = chained_select(&store, binds, limit);
+        eprintln!("{binds} binds, limit {limit:?}: {:?}", started.elapsed());
         assert!(
             started.elapsed() < PROMPTLY,
-            "{binds} binds: refused after {:?}",
+            "{binds} binds, limit {limit:?}: answered after {:?}",
             started.elapsed()
         );
+        assert!(
+            !text.contains(&format!("\"b{binds}\":")),
+            "{binds} binds: {text}"
+        );
     }
-    let at = store
-        .execute_query_str(&format!(
-            "{PREFIXES}SELECT ?b{B} WHERE {{ BIND(:o AS ?b0){} }}",
-            chain(B)
-        ))
-        .expect("a term B deep is built");
-    let text = String::from_utf8(at.payload).expect("text");
+    let text = chained_select(&store, B, None);
     assert_eq!(text.matches("\"type\":\"triple\"").count(), B);
 }
 
-/// A `CONSTRUCT` template that would wrap a bound term past `B` is refused.
+/// A query that would build a term past `B` gives the same answer on its first run and on
+/// its second, which the result cache may answer.
 #[test]
-fn a_construct_template_past_the_bound_is_refused() {
+fn a_query_past_the_bound_answers_the_same_when_run_again() {
+    let store = nested(B);
+    let construct =
+        format!("{PREFIXES}CONSTRUCT {{ :r :q <<( :s :p ?t )>> }} WHERE {{ :r :p ?t }}");
+    let run = |text: &str| {
+        let result = store.execute_query_str(text).expect("the query answers");
+        String::from_utf8(result.payload).expect("text")
+    };
+    let first = chained_select(&store, 10_000, None);
+    assert_eq!(chained_select(&store, 10_000, None), first);
+    let first = run(&construct);
+    assert_eq!(run(&construct), first);
+}
+
+/// A `CONSTRUCT` template instance that would wrap a bound term past `B` gives no triple, an
+/// illegal RDF construct; at `B` it gives one.
+#[test]
+fn a_construct_template_past_the_bound_gives_no_triple() {
     let construct = |store: &StoreService| {
-        store
+        let result = store
             .execute_query_str(&format!(
                 "{PREFIXES}CONSTRUCT {{ :r :q <<( :s :p ?t )>> }} WHERE {{ :r :p ?t }}"
             ))
-            .map(|_| ())
-            .map_err(|error| error.to_string())
+            .expect("the query answers");
+        String::from_utf8(result.payload).expect("text")
     };
-    construct(&nested(B - 1)).expect("a template making a term B deep");
-    refused_too_deep(construct(&nested(B)), "a template making a term B + 1 deep");
+    assert!(construct(&nested(B - 1)).contains("http://example.com/q"));
+    let past = construct(&nested(B));
+    assert!(!past.contains("http://example.com/q"), "{past}");
+}
+
+/// A pattern over a held term matches it: a term between a lowered limit and the ceiling,
+/// stored before the limit was lowered, and a term `B` deep, which a pattern one level deeper
+/// matches nothing of, without an error.
+#[test]
+fn a_pattern_over_a_held_term_matches_it() {
+    let dir = tempfile::tempdir().expect("dir");
+    let open = |limit: usize| {
+        StoreService::new(StoreConfig {
+            max_triple_term_depth: limit,
+            ..StoreConfig::on_disk(dir.path().join("store"))
+        })
+        .expect("store")
+    };
+    open(B)
+        .execute_update_str(&format!(
+            "{PREFIXES}INSERT DATA {{ :a :has {} . :r :q {} }}",
+            deep_text(4),
+            deep_text(5)
+        ))
+        .expect("terms 4 and 5 deep under the ceiling");
+    let lowered = open(4);
+    assert!(holds(&lowered, ":a :has ?t . ?r :q <<( :s :p ?t )>>"));
+    assert!(holds(&lowered, &format!("?r :q {}", deep_text(5))));
+    let at = nested(B);
+    let result = at
+        .execute_query_str(&format!(
+            "{PREFIXES}SELECT ?x WHERE {{ :r :p ?t . ?x :q <<( :s :p ?t )>> }}"
+        ))
+        .expect("the read answers");
+    let text = String::from_utf8(result.payload).expect("text");
+    assert!(!text.contains("\"x\":"), "{text}");
 }
 
 /// `INSERT DATA` stores a term at a lowered limit and refuses one past it, nothing applied.
@@ -341,12 +395,18 @@ fn the_limit_may_only_lower_the_ceiling() {
 }
 
 /// A bulk load that quarantines what it can't read still refuses a term nested past the
-/// limit, whether its reader or the store's lowered limit refuses it: the load stops, and
-/// nothing of the file is loaded.
+/// limit, whether its reader (N-Quads, Turtle or TriG) or the store's lowered limit refuses it:
+/// the load stops, and nothing of the file is loaded.
 #[test]
 fn a_quarantining_bulk_load_refuses_past_the_limit() {
     let dir = tempfile::tempdir().expect("dir");
-    for (name, limit, depth) in [("reader.nq", B, B + 1), ("lowered.nq", 4, 5)] {
+    let cases = [
+        ("reader.nq", B, B + 1),
+        ("reader.ttl", B, B + 1),
+        ("reader.trig", B, B + 1),
+        ("lowered.nq", 4, 5),
+    ];
+    for (name, limit, depth) in cases {
         let path = dir.path().join(name);
         std::fs::write(
             &path,
@@ -372,34 +432,19 @@ fn a_quarantining_bulk_load_refuses_past_the_limit() {
     }
 }
 
-/// `SERVICE SILENT` silences its endpoint's failure only: the query's own refusal of a term
-/// built past the bound still refuses the query.
-#[test]
-fn service_silent_passes_a_depth_refusal_up() {
-    let outcome = store()
-        .execute_query_str(&format!(
-            "{PREFIXES}SELECT * WHERE {{ BIND(:o AS ?b0){} \
-             SERVICE SILENT <http://example.invalid/sparql> {{ ?x ?y ?z }} }}",
-            chain(B + 1)
-        ))
-        .map(|_| ())
-        .map_err(|error| error.to_string());
-    refused_too_deep(outcome, "binds past the bound beside SERVICE SILENT");
-}
-
 /// TEMPORARY, until a triple term can be built only through a constructor that checks its
 /// depth: the listed places where a query or update builds a triple term around a bound
-/// one, each refusing past the bound with nothing applied. `TRIPLE()` (on the stored term's
-/// id first, then in the general evaluator), a `CONSTRUCT` template, an `INSERT` template
-/// and a `DELETE` template.
+/// one. Past the bound, `TRIPLE()` (on the stored term's id first, then in the general
+/// evaluator, in a filter too) is an expression error and a `CONSTRUCT` template's instance
+/// no triple; an `INSERT` and a `DELETE` template refuse the update with nothing applied.
 #[test]
-fn temporary_each_listed_query_gate_refuses_past_the_bound() {
+fn temporary_each_listed_query_gate_builds_nothing_past_the_bound() {
     let store = nested(B);
     let query = |text: &str| {
-        store
+        let result = store
             .execute_query_str(&format!("{PREFIXES}{text}"))
-            .map(|_| ())
-            .map_err(|error| error.to_string())
+            .expect("the query answers");
+        String::from_utf8(result.payload).expect("text")
     };
     let update = |text: &str| {
         store
@@ -407,14 +452,13 @@ fn temporary_each_listed_query_gate_refuses_past_the_bound() {
             .map(|_| ())
             .map_err(|error| error.to_string())
     };
-    refused_too_deep(
-        query("SELECT ?n WHERE { :r :p ?t BIND(TRIPLE(:s, :p, ?t) AS ?n) }"),
-        "TRIPLE()",
-    );
-    refused_too_deep(
-        query("CONSTRUCT { :r :q <<( :s :p ?t )>> } WHERE { :r :p ?t }"),
-        "a CONSTRUCT template",
-    );
+    let triple = query("SELECT ?n WHERE { :r :p ?t BIND(TRIPLE(:s, :p, ?t) AS ?n) }");
+    assert!(!triple.contains("\"n\":"), "TRIPLE(): {triple}");
+    let filtered =
+        query("SELECT ?t WHERE { :r :p ?t FILTER(!isTRIPLE(TRIPLE(:s, :p, ?t)) || BOUND(?t)) }");
+    assert!(filtered.contains("\"t\":"), "{filtered}");
+    let construct = query("CONSTRUCT { :r :q <<( :s :p ?t )>> } WHERE { :r :p ?t }");
+    assert!(!construct.contains("http://example.com/q"), "{construct}");
     refused_too_deep(
         update("INSERT { :r :q <<( :s :p ?t )>> } WHERE { :r :p ?t }"),
         "an INSERT template",
