@@ -1299,6 +1299,56 @@ mod tests {
         );
     }
 
+    /// A part another query waits for is handed to it only within the cache's share of one
+    /// part (a quarter of its capacity); past that share nothing is copied, and the waiter
+    /// computes its own, as after a failed computation.
+    ///
+    /// - Input: a 64 KiB cache; a part claimed while another query waits for it; a part of
+    ///   1 KiB too cheap to keep, and one of 32 KiB, weighed by the computing query.
+    /// - Expected: the small one is wanted for the waiter, the large one isn't; the waiter
+    ///   is given nothing.
+    #[test]
+    fn a_waiter_wants_no_part_past_the_caches_share() {
+        let one = published(1);
+        let cache = ResultCache::new(64 << 10);
+        let at = key(&one, "waited");
+        let Claim::Compute(computing) = claim(&cache, &at, None) else {
+            panic!("a miss")
+        };
+        let flight = std::thread::scope(|scope| {
+            scope
+                .spawn(|| match claim(&cache, &at, None) {
+                    Claim::Wait(flight) => flight,
+                    _ => panic!("computed elsewhere"),
+                })
+                .join()
+                .unwrap()
+        });
+        let cheap = Duration::from_micros(1);
+        assert!(computing.wants(1 << 10, cheap), "within the share");
+        assert!(!computing.wants(32 << 10, SLOW), "past the share");
+        drop(computing);
+        assert!(flight.wait(|| false).unwrap().is_none());
+    }
+
+    /// A part is weighed before it is copied as the entry the cache would keep: its key
+    /// and the entry's bookkeeping too, which keeping it adds.
+    ///
+    /// - Input: a 64 KiB cache that admits every part within its quarter; parts of exactly
+    ///   the quarter (16 KiB) and of 1 KiB less, weighed by the computing query.
+    /// - Expected: the first isn't wanted (its entry is over the quarter), the second is.
+    #[test]
+    fn a_part_is_weighed_with_its_key_and_bookkeeping() {
+        let one = published(1);
+        let cache = ResultCache::new(64 << 10).admitting_all();
+        let at = key(&one, "whole");
+        let Claim::Compute(computing) = claim(&cache, &at, None) else {
+            panic!("a miss")
+        };
+        assert!(!computing.wants(16 << 10, SLOW), "the quarter alone");
+        assert!(computing.wants((16 << 10) - 1024, SLOW));
+    }
+
     #[test]
     fn concurrent_requests_for_a_part_compute_it_once() {
         let one = published(1);
