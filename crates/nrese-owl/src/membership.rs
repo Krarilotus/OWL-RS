@@ -7,11 +7,18 @@ use crate::{Axiom, DataRange, Diagnostic, RangeId, ReadView, Term, Terms};
 /// Runs OWL 2 DL membership and typing checks over `ontology`, returning
 /// findings without mutating it.
 pub fn membership(ontology: &ReadView, terms: &dyn Terms) -> Vec<Diagnostic> {
+    membership_within(ontology, terms, &mut crate::Poll::unstopped()).expect("never stops")
+}
+
+/// [`membership`], its typing walk polled by `poll`: `Err` where `poll` stopped it.
+pub fn membership_within(
+    ontology: &ReadView,
+    terms: &dyn Terms,
+    poll: &mut crate::Poll<'_>,
+) -> Result<Vec<Diagnostic>, nrese_exec::Stop> {
     let mut found = Vec::new();
     crate::diagnostics::check_global_restrictions(ontology, true, &mut found);
-    let (two_kinds, more) =
-        crate::typing::check(ontology, Some(terms), &mut crate::Poll::unstopped())
-            .expect("never stops");
+    let (two_kinds, more) = crate::typing::check(ontology, Some(terms), poll)?;
     found.extend(more);
     let treatments = crate::Treatments::default();
     found.extend(two_kinds.into_iter().map(|t| Diagnostic::TwoKinds {
@@ -24,7 +31,7 @@ pub fn membership(ontology: &ReadView, terms: &dyn Terms) -> Vec<Diagnostic> {
             treatments.two_kinds_bare
         },
     }));
-    found
+    Ok(found)
 }
 
 pub(crate) struct Membership<'a> {

@@ -2510,6 +2510,52 @@ fn a_read_past_its_requests_deadline_is_told_incomplete_with_its_rows() {
     assert_eq!(rows, free_rows, "the rows in hand");
 }
 
+/// Spec (reasoning semantics, the DL budget: the deadline stops only work that hasn't
+/// finished): past the deadline the exact services keep the candidates they decided and
+/// leave the others unresolved, so the read isn't complete.
+///
+/// - Input: over the unions store, `?x a :U0` with three candidates: `owl:Class`, a reserved
+///   IRI where an individual goes, refuted without a test; then `:i2` and `:i3`. A 2 s
+///   deadline, and the read paused 4 s once it has read the first candidate.
+/// - Expected: the first refuted, the other two unresolved, and a reason given.
+#[test]
+fn candidates_decided_before_the_deadline_keep_their_answers() {
+    use nrese_rdf::NamedNode;
+    let store = unions_store_with(crate::DlConfig::default(), 8, 0);
+    let request = crate::SparqlQueryRequest::all("SELECT ?x { ?x a <urn:test:U0> }");
+    let analysis = analyse(PreparedQuery::parse(&request).unwrap().query());
+    let variables = analysis.shape.as_ref().unwrap().projected.clone();
+    let iri = |s: &str| -> Option<Term> { Some(NamedNode::new_unchecked(s).into()) };
+    let rows = vec![
+        vec![iri("http://www.w3.org/2002/07/owl#Class")],
+        vec![iri("urn:test:i2")],
+        vec![iri("urn:test:i3")],
+    ];
+    let timeout = std::time::Duration::from_secs(2);
+    let deadline = Deadline::after(Some(timeout));
+    super::exact::AFTER_ROW_READ.set(Some(Box::new(move || std::thread::sleep(timeout * 2))));
+    let decided = super::exact::decide_until(
+        &store,
+        &store.engine().snapshot(),
+        &analysis,
+        &variables,
+        &rows,
+        &CancellationToken::new(),
+        deadline,
+        &nrese_exec::Envelope::unlimited(),
+    );
+    super::exact::AFTER_ROW_READ.set(None);
+    let verdicts = &decided.verdicts;
+    assert_eq!(verdicts[0], Entailed::No, "{verdicts:?}");
+    assert!(
+        verdicts[1..]
+            .iter()
+            .all(|v| matches!(v, Entailed::Unknown(_))),
+        "{verdicts:?}"
+    );
+    assert!(decided.why.is_some(), "not complete");
+}
+
 /// Spec: the cancellation stays the operator's stop and an error, whether the request's
 /// deadline has passed or not: a read cancelled once its answers are decided ends
 /// `Cancelled`, never as an incomplete answer.

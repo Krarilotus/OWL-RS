@@ -605,7 +605,7 @@ pub(crate) fn entails_within(
     let mut answer = Entailed::Yes;
     for test in tests {
         copied.grow_with(|o, _| put_test(o, base, test));
-        let found = match consistency::check(&copied, &budget.remaining(deadline)).verdict {
+        let found = match consistency::check_before(&copied, budget, deadline).verdict {
             Verdict::Inconsistent => Entailed::Yes,
             Verdict::Consistent => Entailed::No,
             Verdict::Unknown(why) => Entailed::Unknown(why),
@@ -615,6 +615,8 @@ pub(crate) fn entails_within(
             break;
         }
     }
+    #[cfg(test)]
+    test_hooks::pause(&test_hooks::AFTER_SCALAR_DECISION);
     answer
 }
 
@@ -640,7 +642,7 @@ pub(crate) fn nonempty_within(
         let nothing = intern(o, ClassExpr::Nothing);
         put_test(o, base, vec![Axiom::SubClassOf(class, nothing)]);
     });
-    match consistency::check(&copied, &budget.remaining(deadline)).verdict {
+    match consistency::check_before(&copied, budget, deadline).verdict {
         Verdict::Inconsistent => Entailed::Yes,
         Verdict::Consistent => Entailed::No,
         Verdict::Unknown(why) => Entailed::Unknown(why),
@@ -835,7 +837,11 @@ pub(crate) fn admit_and_prepare(
             let _membership_guard = test_hooks::on_membership(budget.memory.as_ref());
             let memo_bytes = nrese_owl::diagnostics::non_simple_memo_bytes(o.classes.len());
             charge(&mut js, memo_bytes)?;
-            let findings = nrese_owl::membership(o, terms);
+            // Polled: an admission past the deadline is no admission.
+            let passed = || deadline.passed();
+            let findings = Poll::new(&passed)
+                .and_then(|mut poll| nrese_owl::membership_within(o, terms, &mut poll))
+                .map_err(|_| Entailed::from(Stopped::Time))?;
             js.release(memo_bytes);
             let blocks_j = |d: &Diagnostic| match *d {
                 Diagnostic::AnonymousIndividual { node, axioms, .. } => {
@@ -859,6 +865,8 @@ pub(crate) fn admit_and_prepare(
                     d.describe(name)
                 )));
             }
+            #[cfg(test)]
+            test_hooks::pause(&test_hooks::AFTER_ADMISSION);
 
             let (mut restored, mut axioms) = (Vec::with_capacity(premise.axioms.len()), already);
             #[cfg(test)]
@@ -938,6 +946,8 @@ pub(crate) fn entails_prepared_within(
             "not entailed for one value of the conclusion's anonymous individual".into(),
         );
     }
+    #[cfg(test)]
+    test_hooks::pause(&test_hooks::AFTER_TESTS_DECIDED);
     answer
 }
 
@@ -949,14 +959,31 @@ pub(crate) mod test_hooks {
 
     type VisitHook = Box<dyn Fn()>;
     type EntryHook = Box<dyn Fn(Option<&Envelope>) -> Option<Reservation<Envelope>>>;
+    type PauseHook = Box<dyn FnOnce()>;
 
     thread_local! {
+        /// Run once a scalar check ([`super::entails_within`]) has its verdict, before its
+        /// premise copy is let go.
+        pub(crate) static AFTER_SCALAR_DECISION: Cell<Option<PauseHook>> = const { Cell::new(None) };
+        /// Run once [`super::entails_prepared_within`] has its verdict, before its batch, its
+        /// tests and its premise copy are let go.
+        pub(crate) static AFTER_TESTS_DECIDED: Cell<Option<PauseHook>> = const { Cell::new(None) };
+        /// Run once [`super::admit_and_prepare`] has admitted the joint ontology, before it
+        /// rebuilds the premise's copy and lets its joint lists and scratch go.
+        pub(crate) static AFTER_ADMISSION: Cell<Option<PauseHook>> = const { Cell::new(None) };
         pub(crate) static IMPORT_VISIT: RefCell<Option<VisitHook>> = const { RefCell::new(None) };
         pub(crate) static IMPORT_ENTRY: RefCell<Option<EntryHook>> = const { RefCell::new(None) };
         pub(crate) static MEMBERSHIP_ENTRY: RefCell<Option<EntryHook>> = const { RefCell::new(None) };
         pub(crate) static IMPORT_CLONED_OPERANDS: Cell<usize> = const { Cell::new(0) };
         static LIVE_MERGE_BYTES: Cell<usize> = const { Cell::new(0) };
         static RESTORE_PEAK: Cell<Option<(usize, usize)>> = const { Cell::new(None) };
+    }
+
+    /// Runs the hook `hook` holds, once.
+    pub(crate) fn pause(hook: &'static std::thread::LocalKey<Cell<Option<PauseHook>>>) {
+        if let Some(hook) = hook.take() {
+            hook();
+        }
     }
 
     pub(crate) struct TrackedAxioms {

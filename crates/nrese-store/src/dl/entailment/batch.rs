@@ -170,26 +170,8 @@ impl Batch {
     /// Decides `tests[index]` of [`Self::new`] over its premise `ontology` before `deadline`:
     /// by the compiled probe, which stops at it, or by the scalar reduction where the test
     /// has no probe form or the probe can't express it, in what is left of it when it
-    /// starts. A verdict found past it is none.
+    /// starts. The deadline stops the work; a verdict found stands.
     pub(crate) fn check(
-        &self,
-        index: usize,
-        test: &Test,
-        ontology: &Ontology,
-        fresh: &[u64],
-        budget: &Budget,
-        deadline: Deadline,
-    ) -> Entailed {
-        match self.decide(index, test, ontology, fresh, budget, deadline) {
-            Entailed::Yes | Entailed::No if deadline.passed() => {
-                Entailed::Unknown(Limit::Time.reached("the deadline passed"))
-            }
-            answer => answer,
-        }
-    }
-
-    /// [`Self::check`] before its check of the deadline.
-    fn decide(
         &self,
         index: usize,
         test: &Test,
