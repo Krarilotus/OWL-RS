@@ -179,6 +179,36 @@ fn an_answer_found_in_time_stands_however_long_its_tests_take_to_let_go() {
     assert_eq!(answer, Entailed::Yes, "decided after {decided:?}");
 }
 
+/// Spec (as above): over an inconsistent premise, a conclusion admitted well within a 300 ms
+/// timeout is entailed, though rebuilding the premise's copy and letting go of the
+/// admission's lists and scratch then takes 600 ms.
+#[test]
+fn an_inconsistent_premise_s_answer_stands_however_long_its_admission_takes_to_let_go() {
+    let timeout = Duration::from_millis(300);
+    let dl = DlConfig {
+        timeout: Some(timeout),
+        ..DlConfig::default()
+    };
+    let (store, _pipeline) = clash_store(dl, 64 << 20);
+    let conclusion = many_restrictions(1);
+    let started = std::time::Instant::now();
+    let admitted = Arc::new(std::sync::Mutex::new(None));
+    let seen = Arc::clone(&admitted);
+    crate::dl::entailment::test_hooks::AFTER_ADMISSION.set(Some(Box::new(move || {
+        *seen.lock().unwrap() = Some(started.elapsed());
+        std::thread::sleep(timeout * 2);
+    })));
+    let found = store.entails_dl(&conclusion).unwrap();
+    crate::dl::entailment::test_hooks::AFTER_ADMISSION.set(None);
+    let admitted = admitted
+        .lock()
+        .unwrap()
+        .expect("the conclusion was admitted and reached the seam");
+    assert_eq!(found.premise, crate::dl::Verdict::Inconsistent);
+    assert!(admitted < timeout / 2, "the admission took {admitted:?}");
+    assert_eq!(found.answer, Entailed::Yes, "admitted after {admitted:?}");
+}
+
 /// Spec (`entails_dl` and `entails` under `owl2-dl`: past the deadline no verdict, judged
 /// when the work ends): a check that ends well within a 300 ms timeout answers through both
 /// entry points, though its watcher's shutdown then takes 400 ms.
