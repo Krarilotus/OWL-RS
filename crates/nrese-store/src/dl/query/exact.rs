@@ -110,6 +110,10 @@ pub(super) fn decide_until(
             tests.extend(built);
             start..tests.len()
         }));
+        #[cfg(test)]
+        if let Some(hook) = AFTER_ROW_READ.take() {
+            hook();
+        }
     }
     // The tests' own names, in a private vocabulary charged to the request (dictionary
     // lifecycle V1): ids past the snapshot's, which no premise term has.
@@ -202,6 +206,13 @@ pub(super) fn decide_until(
         paths,
         why,
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Run once, after [`decide_until`] has read a candidate row and before the next.
+    pub(super) static AFTER_ROW_READ: std::cell::Cell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::Cell::new(None) };
 }
 
 /// A row's tests over `o`: `Err(No)` where an atom puts a reserved IRI where an individual
