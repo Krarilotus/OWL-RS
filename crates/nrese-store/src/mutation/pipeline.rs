@@ -667,6 +667,11 @@ impl MutationPipeline {
             if quarantined {
                 self.store.forget_marker(writer).map_err(store_error)?;
             }
+            // The commit's membership changes are noted in the rewriting its publication gets,
+            // the store's, before it publishes; a publication without one notes nothing.
+            let rewriting = certificate
+                .as_ref()
+                .and_then(crate::service::Certificate::rewriting_in);
             if let Some(certificate) = certificate {
                 tx.vouch(certificate);
             }
@@ -674,7 +679,10 @@ impl MutationPipeline {
                 tx.keep_watched(Arc::new(shapes));
             }
             let tagging = preparation.tagging.lock();
-            let committed = publishing(ticket, report, tx, receipt, |tx| tx.commit());
+            let committed = match rewriting {
+                Some(ql) => publishing(ticket, report, tx, receipt, |tx| ql.commit(tx)),
+                None => publishing(ticket, report, tx, receipt, |tx| tx.commit()),
+            };
             if let Some(held_since) = held_since {
                 tracing::debug!(
                     writer_us = held_since.elapsed().as_micros() as u64,

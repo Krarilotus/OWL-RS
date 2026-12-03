@@ -8,6 +8,7 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
+use nrese_engine::quad::Permutation;
 use nrese_engine::{
     Admission, AssertedIdentity, GraphSelector, OwnState, QuadPattern, ReadModel, SharedState,
     Snapshot, SnapshotIdentity, TermId,
@@ -225,13 +226,14 @@ pub struct QlReport<C = crate::Completeness> {
 pub struct QlRewriting {
     closure: Closure,
     limits: Limits,
-    cached: Mutex<Vec<Cached>>,
+    /// Shared with the rewritings made from this one ([`Self::without_probes`]).
+    cached: Arc<Mutex<Vec<Cached>>>,
     /// Whether the data has a witness's tree wherever it folds, per probe, for one
-    /// snapshot view (design §3).
+    /// snapshot view (design §3): this rewriting's own.
     realised: Mutex<(Option<SnapshotIdentity>, Probes)>,
     /// The latest commits' changes to memberships of class expressions
-    /// ([`Self::note_commit`]), oldest first, at most [`NOTES`].
-    notes: Mutex<std::collections::VecDeque<Note>>,
+    /// ([`Self::note_commit`]), oldest first, at most [`NOTES`]; shared as `cached` is.
+    notes: Arc<Mutex<std::collections::VecDeque<Note>>>,
 }
 
 /// Schemas compiled for different readers kept at once.
@@ -323,9 +325,23 @@ impl QlRewriting {
         Self {
             closure,
             limits: Limits::default(),
-            cached: Mutex::new(Vec::new()),
+            cached: Arc::default(),
             realised: Mutex::new((None, Probes::default())),
-            notes: Mutex::new(std::collections::VecDeque::new()),
+            notes: Arc::default(),
+        }
+    }
+
+    /// This rewriting with no answers of what the data has (design §3): its compiled schemas
+    /// and its notes of commits are shared with `self`, its answers are its own and none yet.
+    /// What a store's publication takes where the rewriting starts anew, while publications
+    /// made before keep `self` and its answers.
+    pub fn without_probes(&self) -> Self {
+        Self {
+            closure: self.closure,
+            limits: self.limits,
+            cached: Arc::clone(&self.cached),
+            realised: Mutex::new((None, Probes::default())),
+            notes: Arc::clone(&self.notes),
         }
     }
 
@@ -573,10 +589,9 @@ impl QlRewriting {
         // from its memberships' asserted state to this one: its memberships are brought
         // forward by the noted changes, in place (P2-C1 probes, 8 Nov: rebuilding every
         // expression's took 188 us a snapshot, rescanning each touched one 1 us). What the
-        // schema keeps of an expression is that it has a member, one the reader may see
-        // and the OWL reader keeps, else a reserved name's, which it reports ([`Kept`]): an
-        // added statement stands in where there was none or only a reserved name's, and
-        // only the removal of the kept one is read again.
+        // schema keeps of an expression is one membership statement, the one a fresh read
+        // takes ([`member_of`]): each expression a change touches is read again, so the
+        // schema holds what a fresh read would.
         if let Some(i) = at {
             let c = &mut cached[i];
             let changes = (c.thing == thing
@@ -711,8 +726,11 @@ impl QlRewriting {
     }
 
     /// Brings entry `c`'s memberships forward to the published snapshot `state` gives, by
-    /// the noted `changes`, and recompiles its TBox where an expression gained or lost its
-    /// last member (design §7). Its `thing`, equality flag and `core` are the snapshot's.
+    /// the noted `changes`, in commit order: each change to an expression is replayed on
+    /// the membership the entry holds ([`replay`]), and an expression whose held member is
+    /// removed is read again, once, as a fresh read reads it ([`member_of`]). The TBox is
+    /// compiled again where the membership statement it holds changed, the compiler reading
+    /// that statement (design §7). Its `thing`, equality flag and `core` are the snapshot's.
     fn bring_forward(
         &self,
         state: &SharedState<'_>,
@@ -725,52 +743,63 @@ impl QlRewriting {
         let keep = |graph: u64| {
             access.is_none_or(|access| access.allows_id(snapshot, TermId::from_raw(graph)))
         };
-        let mut changed = false;
-        for change in changes {
+        // Each expression of the core the changes touch, with what a fresh read takes after
+        // them, `None` where only a scan says; a change to any other node is nothing the
+        // schema reads.
+        let mut replayed: HashMap<u64, Option<Member>> = HashMap::new();
+        for change in &changes {
             let node = change.statement.triple[2];
-            // Not an expression of the core: nothing the schema reads.
-            let Some(member) = c.members.of.get(&node).copied() else {
+            let Some(&held) = c.members.of.get(&node) else {
                 continue;
             };
-            #[cfg(test)]
+            #[cfg(any(test, all(feature = "witness", debug_assertions)))]
             count(&EXPRESSIONS_WALKED, 1);
-            let next = match (member, change.added) {
-                (None, true) if keep(change.statement.graph) => {
-                    Some(Kept::of(snapshot, change.statement))
-                }
-                // A reserved name's, kept for want of another: one the reader reads replaces it.
-                (Some(kept), true)
-                    if !kept.read
-                        && keep(change.statement.graph)
-                        && !reserved_individual(snapshot, &change.statement) =>
-                {
-                    Some(Kept::of(snapshot, change.statement))
-                }
-                (Some(kept), false) if kept.statement == change.statement => {
-                    member_of(snapshot, node, &keep)
-                }
-                _ => continue,
+            let next = match replayed.get(&node) {
+                Some(None) => continue,
+                Some(&Some(now)) => replay(snapshot, now, change, &keep),
+                None => replay(snapshot, held, change, &keep),
             };
-            changed |= next.map(|k| k.read_as()) != member.map(|k| k.read_as());
-            c.members.of.insert(node, next);
+            replayed.insert(node, next);
         }
+        // Read and compiled first, then written: a read that fails on the way (a panic the
+        // server isolates) leaves the entry as it found it, never keyed to a TBox of other
+        // memberships.
+        let read: HashMap<u64, Member> = replayed
+            .into_iter()
+            .map(|(node, next)| {
+                (
+                    node,
+                    next.unwrap_or_else(|| member_of(snapshot, node, &keep)),
+                )
+            })
+            .collect();
+        // The membership statements are what the TBox reads of the memberships (design §7).
+        let changed = read.iter().any(|(node, next)| {
+            c.members.of[node].map(|k| k.statement) != next.map(|k| k.statement)
+        });
+        let tbox = changed.then(|| {
+            let statements = with_members(
+                &reader_core(snapshot, core, access),
+                c.expressions
+                    .iter()
+                    .map(|e| read.get(e).unwrap_or(&c.members.of[e])),
+            );
+            Arc::new(compile(
+                snapshot,
+                &statements,
+                self.closure,
+                c.thing,
+                c.equality,
+            ))
+        });
+        c.members.of.extend(read);
         c.key = snapshot.identity();
         c.members.at = snapshot.asserted_identity();
-        // Which expressions have a member is what the TBox reads (design §7).
-        if !changed {
-            return Arc::clone(&c.tbox);
+        if let Some(tbox) = tbox {
+            c.tbox = tbox;
+            c.bound = snapshot.shared_bound();
         }
-        let statements = filtered_schema(c, snapshot, core, access);
-        let tbox = Arc::new(compile(
-            snapshot,
-            &statements,
-            self.closure,
-            c.thing,
-            c.equality,
-        ));
-        c.tbox = Arc::clone(&tbox);
-        c.bound = snapshot.shared_bound();
-        tbox
+        Arc::clone(&c.tbox)
     }
 }
 
@@ -902,8 +931,8 @@ impl Schema {
     }
 
     /// Whether entry `c`'s TBox is this schema's with `members`: what the TBox reads of
-    /// them is which expressions have one, and the name of one the reader leaves out
-    /// (design §7, [`Kept`]).
+    /// them is each expression's membership statement (design §7, [`Kept`]), whose
+    /// individual decides the order of the axioms and so what a warning names.
     fn reuses(&self, c: &Cached, members: &Members) -> bool {
         c.thing == self.thing
             && c.equality == self.equality
@@ -947,7 +976,7 @@ fn fresh_members(
         access.is_none_or(|access| access.allows_id(snapshot, TermId::from_raw(graph)))
     };
     let expressions = expressions_of(snapshot, core);
-    #[cfg(test)]
+    #[cfg(any(test, all(feature = "witness", debug_assertions)))]
     count(&EXPRESSIONS_WALKED, expressions.len());
     let of = expressions
         .iter()
@@ -985,20 +1014,6 @@ fn admit(state: &SharedState<'_>, cached: &mut Vec<Cached>, at: Option<usize>, e
     });
 }
 
-/// The schema of entry `c` as its reader compiles it: `core` in the reader's graphs, with
-/// `c`'s memberships.
-fn filtered_schema(
-    c: &Cached,
-    snapshot: &Snapshot,
-    core: &[nrese_owl::Statement],
-    access: Option<&GraphAccess>,
-) -> Vec<nrese_owl::Statement> {
-    with_members(
-        &reader_core(snapshot, core, access),
-        c.expressions.iter().map(|e| &c.members.of[e]),
-    )
-}
-
 /// `core` in the graphs `access` admits.
 fn reader_core(
     snapshot: &Snapshot,
@@ -1028,12 +1043,12 @@ fn has_equality(snapshot: &Snapshot, access: Option<&GraphAccess>) -> bool {
     })
 }
 
-/// The expressions with a member in `of`, sorted, each with [`Kept::read_as`]: what the
-/// TBox reads of the memberships.
-fn present(of: &HashMap<u64, Member>) -> Vec<(u64, Option<u64>)> {
-    let mut out: Vec<(u64, Option<u64>)> = of
+/// The expressions with a member in `of`, sorted, each with its membership statement: what
+/// the TBox reads of the memberships.
+fn present(of: &HashMap<u64, Member>) -> Vec<(u64, nrese_owl::Statement)> {
+    let mut out: Vec<(u64, nrese_owl::Statement)> = of
         .iter()
-        .filter_map(|(&e, m)| m.map(|k| (e, k.read_as())))
+        .filter_map(|(&e, m)| m.map(|k| (e, k.statement)))
         .collect();
     out.sort_unstable();
     out
@@ -1091,18 +1106,28 @@ fn schema_statements(snapshot: &Snapshot, keep: &dyn Fn(u64) -> bool) -> Vec<nre
     with_members(&core, members.iter())
 }
 
-#[cfg(test)]
+#[cfg(any(test, all(feature = "witness", debug_assertions)))]
 thread_local! {
     /// What schema reads did on this thread (the reuse tests count it): memberships
-    /// scanned, expressions walked, membership statements written into a schema.
+    /// scanned and the rows those scans visited, expressions walked, membership statements
+    /// written into a schema, TBoxes compiled.
     static MEMBER_SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static MEMBER_ROWS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static EXPRESSIONS_WALKED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static MEMBERS_WRITTEN: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static COMPILES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-#[cfg(test)]
+#[cfg(any(test, all(feature = "witness", debug_assertions)))]
 fn count(cell: &'static std::thread::LocalKey<std::cell::Cell<usize>>, n: usize) {
     cell.set(cell.get() + n);
+}
+
+/// What schema reads did on this thread since this was last asked, then nothing: expressions
+/// walked and TBoxes compiled (other crates' tests, debug builds only).
+#[cfg(any(test, all(feature = "witness", debug_assertions)))]
+pub fn take_schema_work() -> (usize, usize) {
+    (EXPRESSIONS_WALKED.take(), COMPILES.take())
 }
 
 #[cfg(test)]
@@ -1110,6 +1135,12 @@ thread_local! {
     /// Called on this thread as a schema read starts its membership build or its compile
     /// (the lock tests look at which locks are held then).
     static BUILDING: std::cell::RefCell<Option<Box<dyn Fn()>>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Called on this thread as a TBox compile starts (a test makes the compile fail).
+    static COMPILING: std::cell::RefCell<Option<Box<dyn Fn()>>> = const { std::cell::RefCell::new(None) };
 }
 
 #[cfg(test)]
@@ -1140,10 +1171,41 @@ impl Kept {
         Self { statement, read }
     }
 
-    /// What the TBox reads of it (design §7): that the expression has a member, and of one
-    /// the reader leaves out, the name it reports.
-    fn read_as(&self) -> Option<u64> {
-        (!self.read).then_some(self.statement.triple[0])
+    /// Of two memberships, a fresh read takes the lower ([`member_of`]): one the OWL reader
+    /// reads before a reserved name's, then the first in [`MEMBER_ORDER`].
+    fn precedence(&self) -> (bool, [u64; 4]) {
+        let [s, p, o] = self.statement.triple;
+        let components = [s, p, o, self.statement.graph];
+        (!self.read, MEMBER_ORDER.order().map(|i| components[i]))
+    }
+}
+
+/// The order [`member_of`] meets an expression's members in: its scan of `(?, rdf:type,
+/// expression, any graph)` is sorted by this permutation's key, so by individual, then by
+/// graph.
+const MEMBER_ORDER: Permutation = Permutation::Posg;
+
+/// What a fresh read takes of an expression's members ([`member_of`]) after `change`, from
+/// `now`, what it took before; `None` where only a scan says: the member taken removed, or
+/// a member removed where none was taken. A member in a graph `keep` leaves out changes
+/// nothing; an added one is taken where it comes first ([`Kept::precedence`]); another
+/// one removed leaves the one taken.
+fn replay(
+    snapshot: &Snapshot,
+    now: Member,
+    change: &MembershipChange,
+    keep: &dyn Fn(u64) -> bool,
+) -> Option<Member> {
+    if !keep(change.statement.graph) {
+        return Some(now);
+    }
+    match (change.added, now) {
+        (true, _) => {
+            let added = Kept::of(snapshot, change.statement);
+            Some(now.into_iter().chain([added]).min_by_key(Kept::precedence))
+        }
+        (false, Some(now)) if now.statement != change.statement => Some(Some(now)),
+        (false, _) => None,
     }
 }
 
@@ -1251,16 +1313,17 @@ fn expressions_of(snapshot: &Snapshot, core: &[nrese_owl::Statement]) -> Vec<u64
 
 /// The membership the schema reads of class expression `node` (design §7: individuals
 /// asserted to be in it have anonymous individuals of their own): one `rdf:type`
-/// statement in a graph `keep` admits, the first whose individual the OWL reader keeps;
-/// failing that, the first, a reserved name's (`rdf:type a _:e`), which the reader leaves
-/// out and reports ([`Kept`]); `None` without one. What the hazards read of it is the
-/// expression, not who is in it.
+/// statement in a graph `keep` admits, the first in [`MEMBER_ORDER`] whose individual the
+/// OWL reader keeps; failing that, the first, a reserved name's (`rdf:type a _:e`), which
+/// the reader leaves out and reports ([`Kept`]); `None` without one. The statement itself
+/// reaches the compiled TBox (a warning names the first class assertion in axiom order), so
+/// a kept schema holds the one this picks ([`replay`]).
 fn member_of(snapshot: &Snapshot, node: u64, keep: &dyn Fn(u64) -> bool) -> Member {
-    #[cfg(test)]
+    #[cfg(any(test, all(feature = "witness", debug_assertions)))]
     count(&MEMBER_SCANS, 1);
     let rdf_type = iri(snapshot, RDF, "type")?;
     let mut kept = snapshot
-        .quads_for_pattern_in(
+        .scan_sorted_in(
             ReadModel::Asserted,
             &QuadPattern {
                 subject: None,
@@ -1268,7 +1331,13 @@ fn member_of(snapshot: &Snapshot, node: u64, keep: &dyn Fn(u64) -> bool) -> Memb
                 object: Some(TermId::from_raw(node)),
                 graph: GraphSelector::Any,
             },
+            MEMBER_ORDER,
         )
+        .expect("the asserted stack keeps POSG")
+        .inspect(|_| {
+            #[cfg(any(test, all(feature = "witness", debug_assertions)))]
+            count(&MEMBER_ROWS, 1);
+        })
         .map(|q| nrese_owl::Statement {
             triple: [q.subject.raw(), q.predicate.raw(), q.object.raw()],
             graph: q.graph.raw(),
@@ -1297,9 +1366,9 @@ fn with_members<'a>(
     let mut out = core.to_vec();
     let before = out.len();
     out.extend(members.flatten().map(|k| k.statement));
-    #[cfg(test)]
+    #[cfg(any(test, all(feature = "witness", debug_assertions)))]
     count(&MEMBERS_WRITTEN, out.len() - before);
-    #[cfg(not(test))]
+    #[cfg(not(any(test, all(feature = "witness", debug_assertions))))]
     let _ = before;
     out.sort();
     out.dedup();
@@ -1362,6 +1431,14 @@ fn compile(
     thing: Option<nrese_owl::Term>,
     equality: bool,
 ) -> Tbox {
+    #[cfg(any(test, all(feature = "witness", debug_assertions)))]
+    count(&COMPILES, 1);
+    #[cfg(test)]
+    COMPILING.with(|hook| {
+        if let Some(hook) = hook.borrow().as_ref() {
+            hook();
+        }
+    });
     let ontology = read_schema(snapshot, statements, closure);
     let tbox = Tbox::compile(&ontology, closure, thing);
     match equality {

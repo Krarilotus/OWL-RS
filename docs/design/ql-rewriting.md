@@ -170,12 +170,17 @@ concept). If so, every branch that folds it gives only what the same branch with
 gives, so the witness goes, as a witness the rest of the query implies does (§2,
 Ontop's CQ subsumption, decided here by the data instead of the TBox). Where no witness is
 left the pattern runs as written. The answer is cached per snapshot revision and question
-in the store's rewriting (the first query after a commit asks again), asked only for a
+in the rewriting the publication carries (the first query after a commit asks again; a
+publication that starts the rewriting anew, a rebuild, the rewriting switched on, the
+`owl2-dl` mode switched off or the registered rules vouching for the stack again, keeps the
+compiled schema and asks again), asked only for a
 reader of every graph (a restricted reader keeps the whole rewriting), and EXPLAIN counts
 the witnesses left out (`ql.realised`) and the questions asked (`ql.checks`). Bounded like
 the rewriting (§5), counted, not timed: at most 16 questions per query and 1,000,000
 statements per question (the concept's and the tree's predicates', counted before it
-runs); past them a witness is folded unasked. A question runs under the query's own
+runs); past them a witness is folded unasked. Within one snapshot a later query can finish
+`complete` where a first one says `sound-only`, because answers kept from earlier queries
+are neither counted nor asked again; both are sound. A question runs under the query's own
 options (cancellation, memory budget). The printer doesn't ask: its queries hold for any
 data. On NPD's data 9 of the 12 rewritten queries have their witness in the data and run
 as written (`benches/reasoning/queries/npd-stress/README.md`); the random cases of the
