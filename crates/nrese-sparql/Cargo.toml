@@ -36,6 +36,10 @@ nrese-sparql-syntax = { path = "../rdf/nrese-sparql-syntax" }
 nrese-sparql-results = { path = "../rdf/nrese-sparql-results" }
 thiserror.workspace = true
 
+[features]
+# The QL schema reads' work counters (src/ql), for other crates' tests (debug builds only).
+witness = []
+
 [dev-dependencies]
 # The unit tests' counting allocator (src/lib.rs): measured operations hold no more than
 # they charge; and parallel parts in a given order (native/parallel_refusal_tests.rs).
