@@ -174,28 +174,25 @@ async fn told_by_the_rewriting(app: &Router, roles: &[&str], select: &str) -> Te
 /// - an axiom the reader leaves out (`rdf:List` used as a class), whose hazard reaches every
 ///   term;
 /// - `ex:C owl:intersectionOf (ex:A ex:B)`, with `ex:x` in both and `ex:y` in `ex:A` alone;
-/// - a class expression `_:e` whose members are `_:y` and `_:c1`, the first cell of
-///   `ex:D owl:intersectionOf (ex:A2 ex:B2)`.
+/// - `ex:P ⊑ ∃ex:knows`, with `ex:p` in `ex:P`: a row only the rewriting gives.
 ///
 /// Store 2 also holds, in `:g2`, which a reader by support of `:g1` can't read and whose
-/// statements come first: a second `rdf:rest` (`rdf:nil`) on `ex:C`'s first cell, a mention of
-/// `_:c1`, and a statement of `<urn:ex:never>`. Over HTTP, the reader by support on store 2 is
-/// told by the rewriting what a reader of every graph is told on store 1: the same rows, QL
-/// counts and bounds, and reasons from the rewriting, for `?x a ex:C`, `?x a ex:A2` and
-/// `?x <urn:ex:never> ?y`.
+/// statements come first: a second `rdf:rest` (`rdf:nil`) on `ex:C`'s first cell, and a
+/// statement of `<urn:ex:never>`. Over HTTP, the reader by support on store 2 is told by the
+/// rewriting what a reader of every graph is told on store 1: the same rows, QL counts and
+/// bounds, and reasons from the rewriting, for `?x a ex:C`, `?x ex:knows []` (which the
+/// rewriting rewrites) and `?x <urn:ex:never> ?y`.
 #[tokio::test]
 async fn a_reader_by_support_is_told_by_the_rewriting_what_its_graphs_alone_tell() -> TestResult {
     let readable = "GRAPH :g1 { ex:K rdfs:subClassOf [ owl:intersectionOf ( rdf:List ex:L ) ] . \
         ex:C owl:intersectionOf _:l . _:l rdf:first ex:A ; rdf:rest _:l2 . \
         _:l2 rdf:first ex:B ; rdf:rest rdf:nil . ex:x a ex:A , ex:B . ex:y a ex:A . \
-        _:y a _:e . _:c1 a _:e . ex:D owl:intersectionOf _:c1 . \
-        _:c1 rdf:first ex:A2 ; rdf:rest _:c2 . _:c2 rdf:first ex:B2 ; rdf:rest rdf:nil . \
-        _:e a owl:Restriction ; owl:onProperty ex:p ; owl:allValuesFrom ex:X }";
-    let hidden =
-        "GRAPH :g2 { _:c1 ex:seen ex:g . _:l rdf:rest rdf:nil . ex:z <urn:ex:never> ex:w }";
+        ex:P rdfs:subClassOf [ a owl:Restriction ; owl:onProperty ex:knows ; \
+        owl:someValuesFrom owl:Thing ] . ex:p a ex:P }";
+    let hidden = "GRAPH :g2 { _:l rdf:rest rdf:nil . ex:z <urn:ex:never> ex:w }";
     let selects = [
         "SELECT ?x WHERE { ?x a ex:C }",
-        "SELECT ?x WHERE { ?x a ex:A2 }",
+        "SELECT ?x WHERE { ?x ex:knows [] }",
         "SELECT * WHERE { ?x <urn:ex:never> ?y }",
     ];
     let mut told = Vec::new();
@@ -219,6 +216,8 @@ async fn a_reader_by_support_is_told_by_the_rewriting_what_its_graphs_alone_tell
         }
         told.push(store);
     }
+    // The rewriting rewrote `?x ex:knows []`, so its counts compared aren't zero.
+    assert!(!told[0][1].contains("patterns 0 "), "{}", told[0][1]);
     let mut differ = Vec::new();
     for (k, select) in selects.iter().enumerate() {
         println!(
