@@ -980,13 +980,18 @@ impl Rewriter<'_> {
                     }
                 }
                 Node::Pattern(GraphPattern::Path { path, .. }) => {
+                    // A path that can take no step pairs every node of the graph read with
+                    // itself, whatever its names hold: under a hazard on every term it gets the
+                    // reason by the reader's schema alone, not by whether a statement holds its
+                    // names, which a graph the reader can't read may decide.
+                    let every = path.can_match_zero() && tbox.global_hazard().is_some();
                     let mut names = Vec::new();
                     match path_names(path, &mut names) {
                         None => {
                             hit.get_or_insert_with(|| "a negated property set".to_owned());
                         }
                         Some(()) => {
-                            if let Some(n) = names.into_iter().find(|n| rewritten(n)) {
+                            if let Some(n) = names.into_iter().find(|n| every || rewritten(n)) {
                                 hit.get_or_insert_with(|| n.to_string());
                             }
                         }
