@@ -604,7 +604,6 @@ pub(crate) fn delete_insert(
     let solutions = ctx.eval(&pattern)?;
     let mut changes = QuadChanges::new(&ctx.budget);
     let memory = QueryEvaluationError::MemoryLimit;
-    let limit = snapshot.triple_depth_limit();
     let computed = std::mem::take(&mut *ctx.computed.borrow_mut());
     let table = &solutions.table;
     for row in 0..table.len() {
@@ -637,20 +636,19 @@ pub(crate) fn delete_insert(
                 Term::Literal(_) | Term::Triple(_) => None,
             },
         };
-        // A template triple term past the store's limit refuses the update whole.
+        // A template triple term past the ceiling refuses the update whole; one past the
+        // store's own limit is the store's to refuse when it is applied, if it is new.
+        // The quad's predicate and graph first: a quad skipped for them refuses nothing.
         let too_deep = QueryEvaluationError::TermTooDeep;
-        let ground = |t: &GroundTermPattern| fill_ground(t, &value, limit).map_err(too_deep);
+        let ground = |t: &GroundTermPattern| fill_ground(t, &value).map_err(too_deep);
         for quad in delete {
+            let (Some(p), Some(g)) = (predicate(&quad.predicate), graph(&quad.graph_name)) else {
+                continue;
+            };
             let Some(s) = ground(&quad.subject)?.and_then(subject) else {
                 continue;
             };
-            let Some(p) = predicate(&quad.predicate) else {
-                continue;
-            };
             let Some(o) = ground(&quad.object)? else {
-                continue;
-            };
-            let Some(g) = graph(&quad.graph_name) else {
                 continue;
             };
             changes
@@ -658,16 +656,15 @@ pub(crate) fn delete_insert(
                 .map_err(memory)?;
         }
         let mut fresh: HashMap<String, nrese_rdf::BlankNode> = HashMap::new();
-        let mut term =
-            |t: &TermPattern| fill_template(t, &value, &mut fresh, limit).map_err(too_deep);
+        let mut term = |t: &TermPattern| fill_template(t, &value, &mut fresh).map_err(too_deep);
         for quad in insert {
+            let (Some(p), Some(g)) = (predicate(&quad.predicate), graph(&quad.graph_name)) else {
+                continue;
+            };
             let Some(s) = term(&quad.subject)?.and_then(subject) else {
                 continue;
             };
             let Some(o) = term(&quad.object)? else {
-                continue;
-            };
-            let (Some(p), Some(g)) = (predicate(&quad.predicate), graph(&quad.graph_name)) else {
                 continue;
             };
             changes
@@ -1123,8 +1120,7 @@ fn construct<'a>(
                         };
                         let object = template_value(&parts[2], column, fresh)?;
                         // Past the ceiling, no triple: an illegal RDF construct, never built.
-                        let limit = nrese_rdf::MAX_TRIPLE_TERM_DEPTH;
-                        expr::triple_within(subject, predicate, object, limit).ok()
+                        expr::triple_within(subject, predicate, object).ok()
                     }
                 }
             }
@@ -8124,12 +8120,11 @@ impl ScanPattern {
 /// An `INSERT` template's term with the row's values: template blank nodes fresh per row
 /// (`fresh` maps their labels), triple terms filled part by part. `None` if a variable is
 /// unbound or a triple term would get a subject that is no IRI or blank node; the refusal
-/// where a triple term would nest past `limit`, the store's (the update fails whole).
+/// where a triple term would nest past the ceiling (the update fails whole).
 fn fill_template(
     t: &TermPattern,
     value: &dyn Fn(&Variable) -> Option<Term>,
     fresh: &mut HashMap<String, nrese_rdf::BlankNode>,
-    limit: usize,
 ) -> Result<Option<Term>, nrese_rdf::TermTooDeep> {
     Ok(Some(match t {
         TermPattern::NamedNode(n) => n.clone().into(),
@@ -8144,7 +8139,7 @@ fn fill_template(
             None => return Ok(None),
         },
         TermPattern::Triple(t) => {
-            let subject = match fill_template(&t.subject, value, fresh, limit)? {
+            let subject = match fill_template(&t.subject, value, fresh)? {
                 Some(Term::NamedNode(n)) => nrese_rdf::NamedOrBlankNode::from(n),
                 Some(Term::BlankNode(b)) => b.into(),
                 _ => return Ok(None),
@@ -8156,21 +8151,20 @@ fn fill_template(
                     _ => return Ok(None),
                 },
             };
-            let Some(object) = fill_template(&t.object, value, fresh, limit)? else {
+            let Some(object) = fill_template(&t.object, value, fresh)? else {
                 return Ok(None);
             };
-            expr::triple_within(subject, predicate, object, limit)?
+            expr::triple_within(subject, predicate, object)?
         }
     }))
 }
 
 /// A `DELETE` template's term with the row's values; `None` if a variable is unbound or a
-/// triple term would get a subject that is no IRI or blank node; the refusal past `limit`,
+/// triple term would get a subject that is no IRI or blank node; the refusal past the ceiling,
 /// as [`fill_template`]'s.
 fn fill_ground(
     t: &nrese_sparql_syntax::term::GroundTermPattern,
     value: &dyn Fn(&Variable) -> Option<Term>,
-    limit: usize,
 ) -> Result<Option<Term>, nrese_rdf::TermTooDeep> {
     Ok(Some(match t {
         nrese_sparql_syntax::term::GroundTermPattern::NamedNode(n) => Term::from(n.clone()),
@@ -8180,7 +8174,7 @@ fn fill_ground(
             None => return Ok(None),
         },
         nrese_sparql_syntax::term::GroundTermPattern::Triple(t) => {
-            let subject = match fill_ground(&t.subject, value, limit)? {
+            let subject = match fill_ground(&t.subject, value)? {
                 Some(Term::NamedNode(n)) => nrese_rdf::NamedOrBlankNode::from(n),
                 Some(Term::BlankNode(b)) => b.into(),
                 _ => return Ok(None),
@@ -8194,10 +8188,10 @@ fn fill_ground(
                     }
                 }
             };
-            let Some(object) = fill_ground(&t.object, value, limit)? else {
+            let Some(object) = fill_ground(&t.object, value)? else {
                 return Ok(None);
             };
-            expr::triple_within(subject, predicate, object, limit)?
+            expr::triple_within(subject, predicate, object)?
         }
     }))
 }

@@ -1528,12 +1528,6 @@ impl Snapshot {
         self.vocabulary.dictionary()
     }
 
-    /// The deepest a triple term this snapshot's engine stores may nest
-    /// ([`Dictionary::triple_depth_limit`]): what an update's template over it may fill.
-    pub fn triple_depth_limit(&self) -> usize {
-        self.underlying().triple_depth_limit()
-    }
-
     /// How deep the triple term `id` nests, counted by reading at most `limit + 1` keys
     /// ([`Dictionary::triple_depth_within`]); 0 for a term that isn't a triple term. A private
     /// snapshot walks its own entries' keys the same way.
