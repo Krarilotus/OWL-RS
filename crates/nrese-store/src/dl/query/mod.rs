@@ -192,7 +192,8 @@ fn consistency_at(
         checked.verdict = match super::bounds::holds_ill_typed(store, snapshot, &stop) {
             Some(false) => Verdict::Consistent,
             Some(true) => Verdict::Unknown(gate::ILL_TYPED.to_owned()),
-            None => return Verdict::Unknown(UNCHECKED.to_owned()),
+            // Never recorded: the request's own stop says why, else the search's.
+            None => return stopped().unwrap_or_else(|| Verdict::Unknown(UNCHECKED.to_owned())),
         };
     }
     if memory.refused() {
