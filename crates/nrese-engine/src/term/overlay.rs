@@ -119,10 +119,22 @@ impl Overlay {
         self.start + self.suffix.lock().len()
     }
 
+    /// `term` within the dictionary's triple-term limit, or the refusal; its callers check
+    /// before they intern ([`crate::PrivateTransaction::try_intern`]).
+    pub(crate) fn check_term(&self, term: TermRef<'_>) -> Result<(), nrese_rdf::TermTooDeep> {
+        self.dictionary.check_term(term)
+    }
+
+    /// The dictionary's triple-term limit.
+    pub(crate) fn triple_depth_limit(&self) -> usize {
+        self.dictionary.triple_depth_limit()
+    }
+
     /// The id of `term`: inline, the dictionary's below `start`, or this overlay's own, added
     /// if it is new. What it allocates is charged first. Refused, `term` is not added; a triple
     /// term's components interned before the refusal stay, each its own entry, charged (a later
     /// intern finds them; one id per term holds).
+
     pub(crate) fn intern(&self, term: TermRef<'_>) -> Result<TermId, BudgetExceeded> {
         if let Some(id) = self.dictionary.inline_id(term) {
             return Ok(id);

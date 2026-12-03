@@ -565,9 +565,23 @@ impl<'e> Transaction<'e> {
         self.pending.named_graphs()
     }
 
-    /// Returns the id of `term`, adding it to the dictionary if needed.
+    /// Returns the id of `term`, adding it to the dictionary if needed. Invariant: `term` nests
+    /// within the engine's triple-term limit; past it is the caller's error
+    /// ([`crate::Dictionary::intern`]).
     pub fn intern(&self, term: TermRef<'_>) -> TermId {
         self.engine.shared.dictionary.intern(term)
+    }
+
+    /// [`Self::intern`] for a term from a request: one nesting a triple term past the
+    /// engine's limit is refused ([`crate::EngineError::TermTooDeep`]), nothing interned.
+    pub fn try_intern(&self, term: TermRef<'_>) -> EngineResult<TermId> {
+        self.engine.shared.dictionary.check_term(term)?;
+        Ok(self.intern(term))
+    }
+
+    /// How deep a triple term this transaction takes ([`Self::try_insert`]).
+    pub fn triple_depth_limit(&self) -> usize {
+        self.engine.shared.dictionary.triple_depth_limit()
     }
 
     /// Id of `term` if it is known. Includes terms interned by this transaction.
@@ -585,6 +599,10 @@ impl<'e> Transaction<'e> {
 
     /// Asserts `quad`; returns `false` if it was already asserted. Its growth is uncharged
     /// ([`Self::try_insert`] charges it).
+    ///
+    /// Invariant: its object nests within the engine's triple-term limit
+    /// ([`crate::EngineConfig::max_triple_term_depth`]); past it is the caller's error, a panic
+    /// before anything is interned. A request's quads go through [`Self::try_insert`].
     pub fn insert(&mut self, quad: QuadRef<'_>) -> bool {
         let encoded = self.engine.shared.dictionary.intern_quad(quad);
         self.insert_encoded(encoded)
@@ -593,8 +611,11 @@ impl<'e> Transaction<'e> {
     /// [`Self::insert`], the pending changes' growth charged to the attached budget
     /// ([`Self::charge_pending_to`]) before it happens, and before `quad`'s terms are interned:
     /// refused ([`crate::EngineError::MemoryLimit`]), nothing changes and nothing is interned.
-    /// Without a budget attached it is [`Self::insert`].
+    /// Without a budget attached it is [`Self::insert`]. A quad whose object nests past the
+    /// engine's triple-term limit is refused ([`crate::EngineError::TermTooDeep`]) first:
+    /// nothing changes and nothing of it is interned.
     pub fn try_insert(&mut self, quad: QuadRef<'_>) -> EngineResult<bool> {
+        self.engine.shared.dictionary.check_term(quad.object)?;
         if self.pending.insert_may_grow() {
             let dictionary = &self.engine.shared.dictionary;
             match dictionary.lookup_quad_bounded(quad, u64::MAX) {

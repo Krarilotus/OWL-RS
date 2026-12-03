@@ -15,6 +15,42 @@ use crate::term::{
 /// store's own setting may only lower it.
 pub const MAX_TRIPLE_TERM_DEPTH: usize = 128;
 
+/// A triple term nested deeper than a store's limit: refused before it is stored or built.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("a triple term nested {depth} levels deep is deeper than the limit of {limit}")]
+pub struct TermTooDeep {
+    /// How deep the term nests; where it is counted by reading stored keys, the count stops
+    /// one past the limit.
+    pub depth: usize,
+    pub limit: usize,
+}
+
+/// `depth` within `limit`, or the refusal.
+pub fn check_triple_depth(depth: usize, limit: usize) -> Result<(), TermTooDeep> {
+    match depth <= limit {
+        true => Ok(()),
+        false => Err(TermTooDeep { depth, limit }),
+    }
+}
+
+/// How deep `term` nests: 0 for a term that isn't a triple term, else one more than its
+/// object's (a subject or predicate holds no triple term). Counted along the objects, without
+/// recursion, so a term of any depth is measured on any stack.
+pub fn triple_depth(term: TermRef<'_>) -> usize {
+    let mut depth = 0;
+    let mut term = term;
+    while let TermRef::Triple(triple) = term {
+        depth += 1;
+        term = triple.object.as_ref();
+    }
+    depth
+}
+
+/// [`triple_depth`] of `term` within `limit`, or the refusal.
+pub fn check_term_depth(term: TermRef<'_>, limit: usize) -> Result<(), TermTooDeep> {
+    check_triple_depth(triple_depth(term), limit)
+}
+
 /// An RDF triple (RDF 1.1 Concepts §3.1).
 #[derive(Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Debug)]
 pub struct Triple {

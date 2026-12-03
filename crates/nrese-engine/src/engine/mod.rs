@@ -1128,6 +1128,7 @@ impl Engine {
         clock: u64,
     ) -> EngineResult<Self> {
         version.dictionary_len = dictionary.len();
+        dictionary.set_triple_depth_limit(config.max_triple_term_depth);
         let shared = Arc::new(Shared {
             dictionary,
             statistics: Arc::new(statistics::Statistics::for_engine()),

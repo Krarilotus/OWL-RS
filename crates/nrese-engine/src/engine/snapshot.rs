@@ -1527,6 +1527,30 @@ impl Snapshot {
         self.vocabulary.dictionary()
     }
 
+    /// The deepest a triple term this snapshot's engine stores may nest
+    /// ([`Dictionary::triple_depth_limit`]): what a query over it may build.
+    pub fn triple_depth_limit(&self) -> usize {
+        self.underlying().triple_depth_limit()
+    }
+
+    /// How deep the triple term `id` nests, counted by reading at most `limit + 1` keys
+    /// ([`Dictionary::triple_depth_within`]); 0 for a term that isn't a triple term. A private
+    /// snapshot's own triple terms are counted through their terms.
+    pub fn triple_depth_within(&self, id: TermId, limit: usize) -> EngineResult<usize> {
+        match self.shared_dictionary() {
+            Some(dictionary) if id.payload() < self.version.dictionary_len => {
+                dictionary.triple_depth_within(id, limit)
+            }
+            _ if id.kind() != crate::TermKind::Triple => Ok(0),
+            _ => {
+                let term = self.decode(id).ok_or(EngineError::UnknownTerm(id.raw()))?;
+                let depth = nrese_rdf::triple_depth(term.as_ref());
+                nrese_rdf::check_triple_depth(depth, limit)?;
+                Ok(depth)
+            }
+        }
+    }
+
     /// The dictionary under this snapshot's vocabulary, private or not, for what reads its
     /// shared state only (planning, sizes, search's indexes). Never a decoder of this
     /// snapshot's ids: a private snapshot's own ids aren't in it.
