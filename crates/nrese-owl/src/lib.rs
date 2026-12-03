@@ -46,7 +46,7 @@ pub use mapping::{
     Statement, TermKind, Terms, UNREADABLE, is_shacl_property, may_name_annotation, read,
     read_beside, read_folded, read_with_disjoint_reading, read_within, shacl_properties,
 };
-pub use membership::membership;
+pub use membership::{membership, membership_within};
 pub use model::{
     Axiom, Characteristic, ClassExpr, DataRange, DataTerms, DisjointReading, EntityKind, ExprId,
     Interner, Literal, ObjProp, RangeId, Term,

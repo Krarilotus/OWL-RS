@@ -837,7 +837,11 @@ pub(crate) fn admit_and_prepare(
             let _membership_guard = test_hooks::on_membership(budget.memory.as_ref());
             let memo_bytes = nrese_owl::diagnostics::non_simple_memo_bytes(o.classes.len());
             charge(&mut js, memo_bytes)?;
-            let findings = nrese_owl::membership(o, terms);
+            // Polled: an admission past the deadline is no admission.
+            let passed = || deadline.passed();
+            let findings = Poll::new(&passed)
+                .and_then(|mut poll| nrese_owl::membership_within(o, terms, &mut poll))
+                .map_err(|_| Entailed::from(Stopped::Time))?;
             js.release(memo_bytes);
             let blocks_j = |d: &Diagnostic| match *d {
                 Diagnostic::AnonymousIndividual { node, axioms, .. } => {
