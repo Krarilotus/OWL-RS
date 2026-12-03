@@ -864,6 +864,8 @@ pub(crate) fn admit_and_prepare(
                     d.describe(name)
                 )));
             }
+            #[cfg(test)]
+            test_hooks::pause(&test_hooks::AFTER_ADMISSION);
 
             let (mut restored, mut axioms) = (Vec::with_capacity(premise.axioms.len()), already);
             #[cfg(test)]
@@ -965,6 +967,9 @@ pub(crate) mod test_hooks {
         /// Run once [`super::entails_prepared_within`] has its verdict, before its batch, its
         /// tests and its premise copy are let go.
         pub(crate) static AFTER_TESTS_DECIDED: Cell<Option<PauseHook>> = const { Cell::new(None) };
+        /// Run once [`super::admit_and_prepare`] has admitted the joint ontology, before it
+        /// rebuilds the premise's copy and lets its joint lists and scratch go.
+        pub(crate) static AFTER_ADMISSION: Cell<Option<PauseHook>> = const { Cell::new(None) };
         pub(crate) static IMPORT_VISIT: RefCell<Option<VisitHook>> = const { RefCell::new(None) };
         pub(crate) static IMPORT_ENTRY: RefCell<Option<EntryHook>> = const { RefCell::new(None) };
         pub(crate) static MEMBERSHIP_ENTRY: RefCell<Option<EntryHook>> = const { RefCell::new(None) };
