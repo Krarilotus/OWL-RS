@@ -173,6 +173,8 @@ fn ql_stage(
         needed,
         set,
         data.as_ref(),
+        // The graphs its schema was read from (`QlRewriting::tbox`).
+        options.access.as_deref().filter(|a| a.inferred_by_support),
     );
     report.completeness.regime = Some(regime);
     let changed = report.patterns > 0;

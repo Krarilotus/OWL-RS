@@ -15,18 +15,18 @@
 
 use std::collections::HashSet;
 
-use nrese_engine::{GraphSelector, QuadPattern, Snapshot, TermId};
+use nrese_engine::{GraphSelector, QuadPattern, ReadModel, Snapshot, TermId};
 use nrese_owl::ObjProp;
 use nrese_owl::diagnostics::reserved_vocabulary;
 use nrese_owl::ql::{
-    Atom, Basic, Branch, Budget, Cq, Hazard, Limits, Outcome, Part, Probe, QTerm, Tbox,
-    rewrite_with,
+    Atom, Basic, Branch, Budget, Cq, Limits, Outcome, Part, Probe, QTerm, Tbox, rewrite_with,
 };
 use nrese_rdf::{Literal, NamedNode, Term, Variable};
 use nrese_sparql_syntax::algebra::{Expression, Function, GraphPattern};
 use nrese_sparql_syntax::term::{NamedNodePattern, TermPattern, TriplePattern};
 use nrese_sparql_syntax::visit::Node;
 
+use crate::GraphAccess;
 use crate::ql::QlReport;
 
 const RDF_TYPE: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#type";
@@ -122,7 +122,9 @@ pub(crate) struct DataCheck<'a> {
 
 /// The query pattern rewritten. `all_needed`: the query returns every variable it binds
 /// (SELECT's projection is in the pattern; CONSTRUCT and DESCRIBE read what they read);
-/// `set`: its answer is a set (ASK, CONSTRUCT, DESCRIBE).
+/// `set`: its answer is a set (ASK, CONSTRUCT, DESCRIBE); `access`: the graphs `tbox` was
+/// read from (`None`: every graph).
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn rewrite_query(
     pattern: &GraphPattern,
     tbox: &Tbox,
@@ -131,6 +133,7 @@ pub(crate) fn rewrite_query(
     needed: Option<Vec<Variable>>,
     set: bool,
     data: Option<&DataCheck<'_>>,
+    access: Option<&GraphAccess>,
 ) -> (GraphPattern, QlReport) {
     let mut rewriter = Rewriter {
         tbox,
@@ -138,6 +141,7 @@ pub(crate) fn rewrite_query(
         limits,
         budget: Budget::new(limits.query_work),
         data,
+        access,
         unseen: std::cell::RefCell::new(Vec::new()),
         report: QlReport::default(),
     };
@@ -156,6 +160,9 @@ struct Rewriter<'a> {
     /// The steps the query's patterns have left together.
     budget: Budget,
     data: Option<&'a DataCheck<'a>>,
+    /// The graphs the reader's schema was read from (`None`: every graph): where a query
+    /// predicate occurs for it ([`Self::occurs`]).
+    access: Option<&'a GraphAccess>,
     /// Constants the query names that the store has no id for (an IRI no statement has):
     /// still individuals and classes the axioms speak of (`⊤ ⊑ A` makes `:zzz` an `A`).
     /// The `k`-th has the id `UNSEEN - k`, which no [`TermId`] has (tag 15 is no kind:
@@ -485,7 +492,16 @@ impl Rewriter<'_> {
     /// A basic graph pattern, rewritten if the QL part of the schema adds to it.
     fn bgp(&mut self, patterns: &[TriplePattern], needed: &Needed, set: bool) -> GraphPattern {
         let (mut cq, mut terms) = self.query(patterns, needed);
+        let predicate = |t: u64| {
+            cq.atoms
+                .iter()
+                .any(|a| matches!(a, Atom::Role(_, p, _) if *p == t))
+        };
         for (term, hazard) in self.tbox.concerns(&cq) {
+            // A hazard on every term reaches a predicate only where it occurs.
+            if self.tbox.global_hazard().is_some() && predicate(term) && !self.occurs(term) {
+                continue;
+            }
             let name = |t: u64| self.name(t);
             self.report.completeness.incomplete(
                 "ql",
@@ -857,16 +873,73 @@ impl Rewriter<'_> {
         }
     }
 
+    /// Whether a hazard that reaches every term reaches term `t` for the reader: where `t`
+    /// is in an asserted statement of a graph it may read ([`Self::access`]), as its
+    /// predicate, its subject or its object (its schema naming `t` included; equality, the
+    /// one hazard that makes new statements of a term, equates only terms that are in
+    /// one), or `t` is of the reserved vocabulary, whose reads the store lowers anyway. A
+    /// constant the store has no id for is in none.
+    fn occurs(&self, t: u64) -> bool {
+        match self.decode(t) {
+            Some(Term::NamedNode(n)) if reserved_vocabulary(n.as_str()) => return true,
+            _ if usize::try_from(UNSEEN - t).is_ok_and(|k| k < self.unseen.borrow().len()) => {
+                return false;
+            }
+            _ => {}
+        }
+        let id = Some(TermId::from_raw(t));
+        let places = [(None, id, None), (id, None, None), (None, None, id)];
+        let pattern = |(subject, predicate, object), graph: GraphSelector| QuadPattern {
+            subject,
+            predicate,
+            object,
+            graph,
+        };
+        let model = ReadModel::Asserted;
+        let in_graph = |graph: GraphSelector| {
+            places
+                .iter()
+                .any(|&p| self.snapshot.exists_in(model, &pattern(p, graph)))
+        };
+        match self.access {
+            None => in_graph(GraphSelector::Any),
+            // A seek per graph listed.
+            Some(a) if a.prefixes.is_empty() => {
+                (a.default_graph && in_graph(GraphSelector::Exact(TermId::DEFAULT_GRAPH)))
+                    || a.graphs.iter().filter(|g| a.allows(g)).any(|g| {
+                        let g = self
+                            .snapshot
+                            .lookup(nrese_rdf::NamedNodeRef::new_unchecked(g).into());
+                        g.is_some_and(|g| in_graph(GraphSelector::Exact(g)))
+                    })
+            }
+            // Graphs by prefix: each place scanned up to its first statement in one.
+            Some(a) => places.iter().any(|&p| {
+                (self
+                    .snapshot
+                    .quads_for_pattern_in(model, &pattern(p, GraphSelector::Any)))
+                .any(|q| a.allows_id(self.snapshot, q.graph))
+            }),
+        }
+    }
+
     /// Notes that patterns under `node` (`place` says where) run without the rewriting,
     /// if they read a term it would change or whose answers through anonymous individuals
     /// may be missing (a concern, as a read atom's), or a variable predicate or class.
     fn unread(&mut self, node: Node<'_>, place: &str) {
         let tbox = self.tbox;
         let snapshot = self.snapshot;
+        // As a read atom's concern ([`Self::bgp`]): a hazard on every term only where the
+        // term occurs.
         let rewritten = |n: &NamedNode| {
             let id = snapshot.lookup(n.as_ref().into()).map(TermId::raw);
-            matches!(tbox.global_hazard(), Some(Hazard::Equating))
-                || id.is_some_and(|t| tbox.rewrites_term(t) || tbox.concern(t).is_some())
+            let global = tbox.global_hazard().is_some();
+            (global && reserved_vocabulary(n.as_str()))
+                || id.is_some_and(|t| {
+                    tbox.rewrites_term(t)
+                        || (global && self.occurs(t))
+                        || (!global && tbox.concern(t).is_some())
+                })
         };
         let mut hit: Option<String> = None;
         let mut look = |n: Node<'_>| {
@@ -961,15 +1034,9 @@ impl Rewriter<'_> {
             // predicate (`search::names_search`).
             let predicate = match &triple.predicate {
                 NamedNodePattern::NamedNode(p) if super::search::names_search(p.as_str()) => None,
-                NamedNodePattern::NamedNode(p) => {
-                    // Equality can affect answers on any property, including one
-                    // with no dictionary id in this version.
-                    if matches!(self.tbox.global_hazard(), Some(Hazard::Equating)) {
-                        Some(self.constant(Term::NamedNode(p.clone())))
-                    } else {
-                        self.snapshot.lookup(p.as_ref().into()).map(TermId::raw)
-                    }
-                }
+                // A property with no dictionary id in this version: whether a hazard reaches
+                // it is the concern's, as for any other ([`Self::bgp`]).
+                NamedNodePattern::NamedNode(p) => Some(self.constant(Term::NamedNode(p.clone()))),
                 NamedNodePattern::Variable(_) => None,
             };
             let atom = match (s, predicate, o) {
