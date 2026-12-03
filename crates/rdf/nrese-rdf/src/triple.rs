@@ -8,6 +8,13 @@ use crate::term::{
     TermRef,
 };
 
+/// The deepest a triple term may nest: a triple term's depth is one more than its object's,
+/// any other term's is 0 (a subject or predicate holds no triple term). Every walker that
+/// takes a term level by level (clone, comparison, hash, drop, the writers, canonical
+/// forms) is shown to pass this depth on a thread of 2 MiB of stack in the test profile; a
+/// store's own setting may only lower it.
+pub const MAX_TRIPLE_TERM_DEPTH: usize = 128;
+
 /// An RDF triple (RDF 1.1 Concepts §3.1).
 #[derive(Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Debug)]
 pub struct Triple {
