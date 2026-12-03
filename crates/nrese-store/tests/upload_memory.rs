@@ -251,10 +251,14 @@ fn a_bulk_load_of_statements_referring_to_one_declared_value_holds_few_copies() 
         return;
     }
     let dir = tempfile::tempdir().expect("dir");
-    let one_thread = rayon::ThreadPoolBuilder::new()
-        .num_threads(1)
-        .build()
-        .expect("a pool");
+    // One worker and several, whatever the process's own pool has.
+    let pool = |threads| {
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(threads)
+            .build()
+            .expect("a pool")
+    };
+    let (one_thread, several) = (pool(1), pool(4));
     let bulk = |literal: usize, statements: u32, alone: bool| {
         let path = dir.path().join(format!("{literal}-{statements}.brf"));
         std::fs::write(&path, one_value_many_statements(literal, statements)).expect("file");
@@ -269,7 +273,7 @@ fn a_bulk_load_of_statements_referring_to_one_declared_value_holds_few_copies() 
         };
         let (outcome, peak) = measure::measure(|| match alone {
             true => one_thread.install(load),
-            false => load(),
+            false => several.install(load),
         });
         assert_eq!(outcome.expect("loaded").inserted, u64::from(statements));
         peak
