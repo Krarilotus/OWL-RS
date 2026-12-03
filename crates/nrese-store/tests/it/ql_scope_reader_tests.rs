@@ -838,3 +838,115 @@ fn the_order_of_two_rests_of_a_list_cell_changes_nothing_a_reader_of_every_graph
         .collect();
     assert!(differ.is_empty(), "{differ:#?}");
 }
+
+/// Spec (OWL 2 Direct Semantics §2.3; the RL tables' cls-int2, cls-svf1 and scm-sco): with
+/// `:C owl:intersectionOf (:A :B)`, `:D ⊑ ∃:q.:C` and `:d a :D`, `:d` has a `:q` to an
+/// anonymous individual in `:C`, so in `:A`. Under `owl2-rl` with the rewriting on, a reader of
+/// every graph gets `:d` for `?x :q ?y . ?y a :A` whichever of an expression's two members,
+/// a plain node and the list's first cell, has the lower id.
+#[test]
+fn a_list_cell_as_a_member_keeps_the_rows_through_its_list_in_every_load_order() {
+    let more = "\n:D rdfs:subClassOf [ a owl:Restriction ; owl:onProperty :q ; \
+                owl:someValuesFrom :C ] .\n:d a :D .";
+    let mut wrong = Vec::new();
+    for cell_first in [false, true] {
+        let store = store_rl(&format!("{}{more}", cell_member(cell_first)));
+        let request = request("SELECT ?x WHERE { ?x :q ?y . ?y a :A }", ReadScope::All);
+        let result = store.execute_query(&request).unwrap();
+        let rows = rows(&result);
+        eprintln!("=== _:c1 first: {cell_first}\n{rows}");
+        if !rows.contains("<http://e/d>") {
+            wrong.push(format!("_:c1 first: {cell_first}: {rows}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// What the reader of `scope` is told by any source about `iri`, with the status and rows:
+/// each reason naming it, and the status.
+fn told_about(store: &StoreService, query: &str, scope: ReadScope, iri: &str) -> (String, bool) {
+    let result = store.execute_query(&request(query, scope)).unwrap();
+    let mut out = rows(&result);
+    let mut named = false;
+    match &result.completeness {
+        Some(status) => {
+            out += &format!("status: {}\n", status.header());
+            for reason in &status.reasons {
+                out += &format!("  reason [{}]: {}\n", reason.source, reason.text);
+                named |= reason.text.contains(iri);
+            }
+        }
+        None => out += "status: none\n",
+    }
+    (out, named)
+}
+
+const NEVER: &str = "urn:ex:never";
+const ON_NEVER: &[&str] = &["SELECT * WHERE { ?x <urn:ex:never> ?y }"];
+
+/// An axiom the reader leaves out (`rdf:List` used as a class), whose hazard reaches every
+/// term, and a statement of `:p`.
+const LEFT_OUT: &str = ":A rdfs:subClassOf [ owl:intersectionOf ( rdf:List :C ) ] .\n:a :p :b .";
+
+/// Spec (a hazard on every term reaches a query's predicate only where the predicate occurs:
+/// no axiom and no rule can conclude a statement of a term no statement holds): under
+/// `owl2-rl` with the rewriting on and an axiom the reader leaves out, a reader of every
+/// graph on a store that never held `<urn:ex:never>` is given no reason naming it, and is
+/// told `complete` where nothing else lowers the word.
+#[test]
+fn a_predicate_no_graph_holds_is_given_no_reason_by_a_hazard_on_every_term() {
+    let store = store_rl(LEFT_OUT);
+    let (told, named) = told_about(&store, ON_NEVER[0], ReadScope::All, NEVER);
+    eprintln!("=== {}\n{told}", ON_NEVER[0]);
+    assert!(!named && told.contains("status: complete"), "{told}");
+}
+
+/// The reader's graph as [`LEFT_OUT`]; the hidden graph holds a statement of
+/// `<urn:ex:never>`, which gives it a dictionary id.
+fn hidden_never() -> Case {
+    Case {
+        load: store_rl,
+        ..Case::new(
+            LEFT_OUT,
+            format!("{LEFT_OUT}\n:closed {{ :z <urn:ex:never> :w . }}"),
+            ON_NEVER,
+        )
+    }
+}
+
+/// Spec (graph scope): a predicate only a graph the reader can't read holds is, for the
+/// rewriting, as one no graph holds: the limited reader on B is told by the rewriting what a
+/// reader of every graph is told on A.
+#[test]
+fn a_predicate_only_a_hidden_graph_holds_tells_what_its_graphs_alone_tell() {
+    let differ = hidden_never().against_every_graph();
+    assert!(differ.is_empty(), "{differ:#?}");
+}
+
+/// Spec (as above, for equality: `eq-rep-p` and the other equality rules equate only terms
+/// statements hold): under `owl2-ql`, whose closure applies no equality, `owl:sameAs` between
+/// individuals makes a hazard on every term; a reader of every graph on a store that never
+/// held `<urn:ex:never>` is given no reason naming it.
+#[test]
+fn a_predicate_no_graph_holds_is_given_no_reason_by_equality() {
+    let store = store(":x owl:sameAs :y .\n:a :p :b .");
+    let (told, named) = told_about(&store, ON_NEVER[0], ReadScope::All, NEVER);
+    eprintln!("=== {}\n{told}", ON_NEVER[0]);
+    assert!(!named, "{told}");
+}
+
+/// Spec (the RL tables' eq-rep-p): with `:p owl:sameAs <urn:ex:never>` and `:a :p :b`,
+/// `:a <urn:ex:never> :b` follows. Under `owl2-rl` with the rewriting on and an axiom the
+/// reader leaves out, `<urn:ex:never>` occurs (as an object), so the hazard on every term
+/// reaches it: a reader of every graph gets the row and is not told `complete`.
+#[test]
+fn a_predicate_equal_to_one_a_graph_holds_is_reached_by_a_hazard_on_every_term() {
+    let store = store_rl(&format!("{LEFT_OUT}\n:p owl:sameAs <urn:ex:never> ."));
+    let (told, _) = told_about(&store, ON_NEVER[0], ReadScope::All, NEVER);
+    eprintln!("=== {}\n{told}", ON_NEVER[0]);
+    assert!(
+        // The rows are printed escaped: `\t` between the values.
+        told.contains(r"<http://e/a>\t<http://e/b>") && !told.contains("status: complete"),
+        "{told}"
+    );
+}
