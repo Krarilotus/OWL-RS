@@ -403,8 +403,7 @@ impl<'a> Source<'a> {
                             }
                             (Err(error), None) => return Err(error.into()),
                         };
-                        within_bound(load, &quad)?;
-                        batch.push(blank_nodes.scope(quad));
+                        batch.push(within_bound(load, blank_nodes, quad)?);
                         if batch.len() == BATCH {
                             parsed += batch.len() as u64;
                             let full = std::mem::replace(&mut batch, Vec::with_capacity(BATCH));
@@ -429,12 +428,19 @@ impl<'a> Source<'a> {
     }
 }
 
-/// Refuses `quad` if its object nests a triple term past the load's limit: before the
-/// recursive blank-node scoping and before the load takes it (the load's invariant). The
-/// load stops with it, never quarantined: nothing is skipped.
-fn within_bound(load: &BulkLoad<'_>, quad: &Quad) -> StoreResult<()> {
+/// `quad` in the load's blank-node scope, or the refusal of an object nesting a triple term
+/// too deep: past the ceiling before the recursive scoping, and past the load's limit on the
+/// scoped term the load takes (its invariant: a term held already is found by its scoped
+/// blank nodes). The load stops with it, never quarantined: nothing is skipped.
+fn within_bound(
+    load: &BulkLoad<'_>,
+    blank_nodes: &BlankNodeScope,
+    quad: Quad,
+) -> StoreResult<Quad> {
+    nrese_rdf::check_term_depth(quad.object.as_ref(), nrese_rdf::MAX_TRIPLE_TERM_DEPTH)?;
+    let quad = blank_nodes.scope(quad);
     load.check_term(quad.object.as_ref())?;
-    Ok(())
+    Ok(quad)
 }
 
 /// Parses `quads` (a file's chunk `chunk`) in batches into `load` on the current thread,
@@ -458,8 +464,7 @@ fn feed(
             }
             (Err(error), None) => return Err(error.into()),
         };
-        within_bound(load, &quad)?;
-        batch.push(blank_nodes.scope(quad));
+        batch.push(within_bound(load, blank_nodes, quad)?);
         if batch.len() == BATCH {
             load.add_at(chunk, number, &batch);
             number += 1;
