@@ -1073,16 +1073,18 @@ fn construct<'a>(
     // `index`-th triple of row `row`, with the row's fresh blank nodes.
     let (mut row, mut index) = (0, 0);
     let mut fresh: Vec<nrese_rdf::BlankNode> = Vec::new();
-    // The last check, once, after the last row: a template triple term refused past the
-    // depth limit there ([`Evaluator::triple_within`]) fails the query, never a skipped row.
+    // After the last row, once, its depth refusal only (each row's check reads the rows'
+    // before it): a template triple term refused past the depth limit there
+    // ([`Evaluator::triple_within`]) fails the query, never a skipped row. Not `check`, whose
+    // count per row and per wide template stays as it was.
     let mut checked_last = false;
     std::iter::from_fn(move || {
         loop {
             if row >= table.len() {
                 if !checked_last {
                     checked_last = true;
-                    if let Err(error) = check() {
-                        return Some(Err(error));
+                    if let Some(refused) = gate.refusal() {
+                        return Some(Err(QueryEvaluationError::TermTooDeep(refused).into()));
                     }
                 }
                 return None;
