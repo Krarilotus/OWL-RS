@@ -462,6 +462,46 @@ fn a_hidden_rest_loaded_first_tells_what_its_graphs_alone_tell() {
     assert!(differ.is_empty(), "{differ:#?}");
 }
 
+/// The reader's graph gives the cell of `:C owl:intersectionOf _:l` two `present` statements
+/// and none of the other list property; the hidden graph holds a statement of `hidden`, the
+/// other one, which only it gives a dictionary id (the `owl2-ql` rules intern neither).
+fn hidden_other_list_property(present: &str, hidden: &str) -> Case {
+    let readable = format!(":C owl:intersectionOf _:l .\n_:l {present} :A , :B .\n:x a :C .");
+    let b = format!("{readable}\n:closed {{ :h {hidden} :z . }}");
+    Case::new(&readable, b, ON_C)
+}
+
+/// Spec (graph scope): a statement of `rdf:rest` in a graph the reader can't read leaves the
+/// reader's list of `rdf:first` statements read as its graphs alone have it.
+#[test]
+fn a_hidden_rest_beside_a_list_of_firsts_changes_nothing_the_reader_is_told() {
+    let differ = hidden_other_list_property("rdf:first", "rdf:rest").same_reader();
+    assert!(differ.is_empty(), "{differ:#?}");
+}
+
+/// Spec (graph scope): as above, the rewriting's part compared with a reader of every graph
+/// of the reader's graphs alone.
+#[test]
+fn a_hidden_rest_beside_a_list_of_firsts_tells_what_its_graphs_alone_tell() {
+    let differ = hidden_other_list_property("rdf:first", "rdf:rest").against_every_graph();
+    assert!(differ.is_empty(), "{differ:#?}");
+}
+
+/// Spec (graph scope): likewise a hidden `rdf:first` beside a list of `rdf:rest` statements.
+#[test]
+fn a_hidden_first_beside_a_list_of_rests_changes_nothing_the_reader_is_told() {
+    let differ = hidden_other_list_property("rdf:rest", "rdf:first").same_reader();
+    assert!(differ.is_empty(), "{differ:#?}");
+}
+
+/// Spec (graph scope): as above, the rewriting's part compared with a reader of every graph
+/// of the reader's graphs alone.
+#[test]
+fn a_hidden_first_beside_a_list_of_rests_tells_what_its_graphs_alone_tell() {
+    let differ = hidden_other_list_property("rdf:rest", "rdf:first").against_every_graph();
+    assert!(differ.is_empty(), "{differ:#?}");
+}
+
 /// The reader's graph has a hazard of its own (a universal restriction) and no `:q`; the
 /// hidden graph uses `:q`, which gives it a dictionary id.
 fn hidden_query_predicate(query: &'static [&'static str]) -> Case {
