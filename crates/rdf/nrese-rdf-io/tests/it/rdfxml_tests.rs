@@ -267,3 +267,60 @@ fn xml_lang_must_be_a_language_tag() {
         );
     }
 }
+
+/// An RDF/XML document whose one statement's object is a triple term `levels` deep: each level
+/// an `rdf:parseType="Triple"` property element inside the description the one before holds.
+fn nested_triple_terms(levels: usize) -> String {
+    let open = "<rdf:Description rdf:about=\"http://example.org/s\"><e:p rdf:parseType=\"Triple\">";
+    let mut document = String::from(
+        "<rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\" \
+         xmlns:e=\"http://example.org/\"><rdf:Description rdf:about=\"http://example.org/r\">\
+         <e:p rdf:version=\"1.2\" rdf:parseType=\"Triple\">",
+    );
+    document.push_str(&open.repeat(levels - 1));
+    document.push_str(
+        "<rdf:Description rdf:about=\"http://example.org/s\">\
+         <e:p rdf:resource=\"http://example.org/o\"/></rdf:Description>",
+    );
+    document.push_str(&"</e:p></rdf:Description>".repeat(levels));
+    document.push_str("</rdf:RDF>");
+    document
+}
+
+/// What `document` reads as: its statements' objects' depths, or the depth refusal it fails
+/// with (`None` for any other failure).
+fn depths(document: &str) -> Result<Vec<usize>, Option<nrese_rdf::TermTooDeep>> {
+    RdfParser::from_format(RdfFormat::RdfXml)
+        .for_slice(document.as_bytes())
+        .map(|quad| quad.map(|quad| nrese_rdf::triple_depth(quad.object.as_ref())))
+        .collect::<Result<_, _>>()
+        .map_err(|error| match error {
+            nrese_rdf_io::RdfParseError::Syntax(error) => error.term_too_deep(),
+            nrese_rdf_io::RdfParseError::Io(_) => None,
+        })
+}
+
+/// The refusal of a triple term nested one level past the ceiling.
+const PAST: nrese_rdf::TermTooDeep = nrese_rdf::TermTooDeep {
+    depth: nrese_rdf::MAX_TRIPLE_TERM_DEPTH + 1,
+    limit: nrese_rdf::MAX_TRIPLE_TERM_DEPTH,
+};
+
+/// RDF/XML reads a triple term nested to the ceiling, and refuses one nested past it, however
+/// far, with the depth refusal; all on a thread with a small stack.
+#[test]
+fn rdf_xml_reads_triple_terms_to_the_ceiling_and_refuses_past_it() {
+    let ceiling = nrese_rdf::MAX_TRIPLE_TERM_DEPTH;
+    std::thread::Builder::new()
+        .stack_size(1 << 20)
+        .spawn(move || {
+            assert_eq!(depths(&nested_triple_terms(ceiling)), Ok(vec![ceiling]));
+            for levels in [ceiling + 1, 100_000] {
+                let refused = depths(&nested_triple_terms(levels));
+                assert_eq!(refused, Err(Some(PAST)), "{levels} levels");
+            }
+        })
+        .expect("a thread")
+        .join()
+        .expect("read and refused");
+}
