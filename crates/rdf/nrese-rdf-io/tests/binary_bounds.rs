@@ -1,6 +1,6 @@
 //! Binary RDF allocates what a document holds, never what its records declare: a long
-//! declared string and a large declared value id cost no more than their bytes, and a value
-//! declared once and referred to many times is held once. Triple terms nest no deeper than
+//! declared string and a large declared value id cost no more than their bytes, and declared
+//! values are held in proportion to the document. Triple terms nest no deeper than
 //! [`MAX_TRIPLE_TERM_DEPTH`], inline and through declarations alike; and RDF/XML holds no more
 //! than the one statement an `rdf:parseType="Triple"` element describes. Measured
 //! (`nrese_exec::measure`, every thread counts), so this file is a test binary of its own.
@@ -189,10 +189,9 @@ fn declarations_nest_triple_terms_no_deeper_than_the_ceiling() {
     });
 }
 
-/// Values declared once and referred to by many declarations are held once: what the reader
-/// holds stays in proportion to the document.
+/// What the reader holds of a document's declared values stays in proportion to the document.
 #[test]
-fn declarations_referring_to_one_value_hold_it_once() {
+fn declared_values_are_held_within_a_bound() {
     if !measure::alone() {
         return;
     }
@@ -214,7 +213,7 @@ fn declarations_referring_to_one_value_hold_it_once() {
         let (outcome, peak) = measure::measure(|| read(&bytes, reader).map(|quads| quads.len()));
         assert_eq!(outcome.expect("read"), 0, "reader {reader}");
         // A long value is read into a buffer that grows, so it may be held a few times while
-        // it is read; a copy for each reference would be as many as the references.
+        // it is read.
         assert!(
             peak < 4 * bytes.len(),
             "reader {reader}: {peak} bytes held for a document of {}",

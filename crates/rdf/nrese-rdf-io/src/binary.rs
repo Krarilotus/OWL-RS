@@ -60,7 +60,7 @@ const MAX_STRING: usize = 1 << 30;
 const EAGER: usize = 1 << 16;
 
 /// A value as read: a term, a triple term as its values (built when a statement gives it), or
-/// a declared one shared as it was when referred to, so that it is held once.
+/// a declared one, shared as it was when the reference was read.
 enum Value {
     Term(Term),
     Triple(Box<[Value; 3]>),

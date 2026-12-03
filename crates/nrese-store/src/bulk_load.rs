@@ -40,7 +40,8 @@ use crate::{Publication, RecordPublication, WriteEffect};
 /// Quads per interning batch: large enough to amortise the dictionary lock, small enough
 /// to keep all cores busy.
 const BATCH: usize = 32 * 1024;
-/// Bytes a batch, and the batches waiting, may hold: each statement owns a copy of a shared value.
+/// Bytes at which a batch is interned, as well as at [`BATCH`] statements; the batches waiting
+/// to be interned hold no more.
 const BATCH_BYTES: usize = 64 << 20;
 /// Batches a parsing thread adds between releases of the memory it freed ([`memory`]):
 /// about 256 thousand quads. Each release takes well under a millisecond; at one per two

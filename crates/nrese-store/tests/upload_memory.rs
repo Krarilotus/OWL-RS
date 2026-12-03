@@ -211,11 +211,10 @@ fn one_value_many_statements(literal: usize, statements: u32) -> Vec<u8> {
     bytes
 }
 
-/// Statements of a Binary RDF document that refer to one declared value hold it a few times
-/// at once on an upload, never once per statement: the upload takes them as they are read.
-/// Measured against the same statements referring to a short value.
+/// An upload of a Binary RDF document's declared values holds them within a bound: the upload
+/// takes statements as they are read. Measured against the same statements with a short value.
 #[test]
-fn an_upload_of_statements_referring_to_one_declared_value_holds_it_a_few_times() {
+fn an_upload_of_declared_values_is_held_within_a_bound() {
     if !measure::alone() {
         return;
     }
@@ -240,13 +239,12 @@ fn an_upload_of_statements_referring_to_one_declared_value_holds_it_a_few_times(
     );
 }
 
-/// A bulk load of statements referring to one declared value holds a bounded number of the
-/// copies they make of it, however many statements: in the batch it is reading and in the
-/// batches waiting to be interned, on one thread (where every batch waits) and on several.
-/// A long value and many references to a shorter one, each measured against the same
-/// statements referring to a short value.
+/// A bulk load of a Binary RDF document's declared values holds them within a bound, in the
+/// batch it is reading and in the batches waiting to be interned, on one thread (where every
+/// batch waits) and on several. A long value, and a shorter one in many statements, each
+/// measured against the same statements with a short value.
 #[test]
-fn a_bulk_load_of_statements_referring_to_one_declared_value_holds_few_copies() {
+fn a_bulk_load_of_declared_values_is_held_within_a_bound() {
     if !measure::alone() {
         return;
     }
