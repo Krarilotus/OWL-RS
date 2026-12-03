@@ -59,7 +59,7 @@ class PartAttempt(acceptance.Scratch):
             acceptance.write_attempts(self.tmp, kind, [acceptance.attempt_record(kind, acceptance.ATTEMPT, tree)])
         first, confirmation = acceptance.rounds(a)
         for name, records, expected in (
-                ("this run's report", [A], 0),
+                ("this run's report", [A], acceptance.UNDECIDED),  # taken; its rows undecided
                 ("a report an earlier run left, this run stopped before its report", [A, B], 1),
                 ("a report beside no attempt record", [], 1)):
             with self.subTest(name):
@@ -67,7 +67,7 @@ class PartAttempt(acceptance.Scratch):
                          self.part(f"confirmation-{len(records)}", confirmation, A, records)]
                 done = acceptance.verdict_on(self.repo.path, a, self.tmp, parts, w3c, guards)
                 self.assertEqual(done.returncode, expected, f"SPEC {name}\n{done.stdout}{done.stderr}")
-                if expected:
+                if expected == 1:  # refused
                     self.assertIn("stale report from an earlier attempt" if records else "no attempt record",
                                   done.stdout)
 

@@ -48,7 +48,7 @@ fleet results set:abba-<name>-<b8>     # its member's results hold abba-verdict.
   runs from any file; one with cases of its own must be committed, since the harness reads them there.
 
 The verdict's exit codes:
-- 0: no loss shown.
+- 0: undecided: no loss confirmed, and no row bounded, so none is shown to be no loss.
 - 1: a loss shown. Run a confirmation round (`--round 2`), then `abba.py report FAMILY R1 R2`. A
   round-2 job's own report alone says 3: it isn't rounds 1..2.
 - 2: the family is invalid.
@@ -58,7 +58,7 @@ The verdict's exit codes:
 - 4: a confirmed loss (Holm over the family, the rounds combined).
 - 5: not compared: the round is complete and judged, but some declared hypotheses have no test,
   each for the reason the report gives (A's answer differs from the pinned one, a metric A doesn't
-  report), and no loss shows on the rest. Never a pass, and not 3: running it again gives the
+  report), and the rest are undecided. Never a pass, and not 3: running it again gives the
   same; the reason needs a decision (a fixed A, or a family without that hypothesis).
 
 Precedence, highest first: 2, 3, then 4, 1, 5, 0: a family that is invalid or a round without

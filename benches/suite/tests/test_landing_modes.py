@@ -161,6 +161,20 @@ class LandingPlans(PlanningFixtures):
             commit_fixture(root)
             refuses(self.cli_plan(checkout=root, harness="HEAD^"))
 
+        # Spec (2 Dec 2026): a harness whose first report says nothing of its pair (pair_due, version 2), or
+        # whose words still say "cleared" (version 3), is refused before the timing starts.
+        for old in (1, 2):
+            with self.subTest(harness=f"paired report version {old}"), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                git_fixture(root, "init", "-q")
+                runner = root / "benches" / "fast" / "release_gate.py"
+                runner.parent.mkdir(parents=True)
+                runner.write_text(f'summary["landing"] = True\nPAIRED_REPORT_VERSION = {old}\n', encoding="utf-8")
+                commit_fixture(root)
+                (root / "Cargo.lock").touch()
+                commit_fixture(root)
+                refuses(self.cli_plan(checkout=root, harness="HEAD^"))
+
         git = ["git", "-C", str(gate_module.ROOT)]
         history = subprocess.run([*git, "log", "--first-parent", "-1", "--format=%H^", "-S", "PAIRED_REPORT_VERSION = ",
                                   "--", "benches/fast/release_gate.py"], capture_output=True, text=True, timeout=60)
@@ -273,7 +287,9 @@ class LandingRoundJob(PlanningFixtures):
             args.extend(("--round-one", first))
         return command(*args)
 
-    def continue_fixture(self, root, first_contrasts=LOSS, second_contrasts=LOSS, fault=None, failed_other=False):
+    def continue_fixture(self, root, first_contrasts=LOSS, second_contrasts=LOSS, fault=None, failed_other=False,
+                         first_edit=None):
+        """Mode C's steps after its first report (FIRST_EDIT: a change to that report's JSON first)."""
         job, plan = self.plan(mode="C")
         self.assertIsNotNone(job, plan)
         self.write_passes(root / "passes", first_contrasts, other=True, failed_other=failed_other,
@@ -307,6 +323,9 @@ class LandingRoundJob(PlanningFixtures):
             _, _, error = self.report(root, HARNESS, [f"cand={REVS['cand']}", f"base={REVS['base']}", f"main={REVS['base']}"])
             self.assertFalse(error)
             first = json.loads(first_path.read_bytes())
+            if first_edit:
+                first_edit(first)
+                first_path.write_text(json.dumps(first), encoding="utf-8")
             report_index = job["steps"].index(timed_step := next(s for s in job["steps"] if s[:3] == [*GATE, "report"]))
             with patch.object(gate_module.subprocess, "run", side_effect=runner):
                 for step in job["steps"][report_index + 1:]:
@@ -320,8 +339,8 @@ class LandingRoundJob(PlanningFixtures):
     # A screen runs exactly the named cases and uses the
     # first report's harness. A bad second round leaves the first word standing, and cleanup comes last.
     # Missing declared evidence refuses publication. A completed confirmation exits 0 and has no evidence errors.
-    def test_last_step_with_cleared_and_screened_reports(self):
-        runs = [(CALM, None, "cleared"), (LOSS, None, "confirmed loss"),
+    def test_last_step_with_unscreened_and_screened_reports(self):
+        runs = [(CALM, None, "nothing screened"), (LOSS, None, "confirmed loss"),
                 (LOSS, "schedule", "needs a second round"), (LOSS, "provenance", "needs a second round"),
                 (LOSS, "missing evidence", "needs a second round")]
         for contrasts, fault, word in runs:
@@ -350,12 +369,29 @@ class LandingRoundJob(PlanningFixtures):
                         self.assertEqual(final["confirmed"], [MEASURED])
                         self.assertEqual(final["errors"], [])
 
+    # Spec (the round's timing word, 2 Dec 2026): a first report's field, pair_due, schedules its pair, never
+    # its word's spelling; a first report without the field schedules nothing and the step fails.
+    def test_the_pair_is_scheduled_by_its_field_never_by_the_word(self):
+        def reworded(first):
+            first["word"] = "a pair is due"
+
+        def unsaid(first):
+            first.pop("pair_due", None)
+        with tempfile.TemporaryDirectory() as tmp:
+            code, _, final, seen, _, _ = self.continue_fixture(Path(tmp), first_edit=reworded)
+        self.assertEqual([s[2] for s in seen if s[2] == "plan-cases"], ["plan-cases"], "SPEC the pair ran")
+        self.assertEqual((code, final["word"]), (0, "confirmed loss"))
+        with tempfile.TemporaryDirectory() as tmp:
+            code, _, _, seen, _, _ = self.continue_fixture(Path(tmp), first_edit=unsaid)
+        self.assertNotIn("plan-cases", [s[2] for s in seen], "SPEC no pair without the field")
+        self.assertNotEqual(code, 0)
+
     # Spec: fix pass 1 R6. A failed case omitted from round 2 remains a correctness failure and blocker.
     def test_pair_preserves_failures_for_cases_round_two_did_not_time(self):
         with tempfile.TemporaryDirectory() as tmp:
             code, first, final, _, _, _ = self.continue_fixture(Path(tmp), second_contrasts=CALM, failed_other=True)
         self.assertEqual(final["candidate_failures"].get(OTHER), first["candidate_failures"][OTHER])
-        self.assertEqual((code, final["word"], final["passed"]), (0, "cleared", False))
+        self.assertEqual((code, final["word"], final["passed"]), (0, "screened, not confirmed", False))
         self.assertTrue(any(line.startswith(f"{OTHER}:") for line in final["blocking"]))
         self.assertTrue(any(line.startswith(f"{OTHER}:") for line in final["other_blocking"]))
 

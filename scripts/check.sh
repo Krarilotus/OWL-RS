@@ -107,6 +107,9 @@ export CARGO_BUILD_WARNINGS=deny
 [ "$mode" = --changed ] && mode=commit
 guarded=scripts/cargo-guarded.sh
 declare -a results=()
+# The temporary files and directories this run made, removed however it ends (an `exit` deep in a step too).
+declare -a temps=()
+trap 'rm -rf -- "${temps[@]}"' EXIT
 step() {
   local name=$1
   shift
@@ -391,26 +394,58 @@ run_seeds() {
   run_targets "random tests" scripts/lib/fuzz-targets.txt "$seeds" "$@"
 }
 
-# The tests a target list names (LIST: crate:target:filter, target `lib` for the unit tests) of the
-# given crates: once for each seed of SEEDS, or once as they are for none. WHAT names them in a failure.
+# The tests a target list names (LIST, read by its one parser, scripts/lib/target_list.py: crate:target:filter,
+# target `lib` for the unit tests) of the given crates: once for each seed of SEEDS, or once as they are for
+# none. WHAT names them in a failure. A list the parser refuses or can't read fails (2): it never selects
+# nothing. Before any seed, each line must select a test its binary runs, by the compiled inventory (nextest's
+# list; without nextest, the line's own run must run one): an ignored test, one a `cfg` leaves out, a target
+# Cargo no longer builds fail here, the line named. The list is read once, into a copy both the check and the
+# runs read: the lines checked are the lines run, whatever changes the file meanwhile.
 run_targets() {
   local what=$1 list=$2 seeds=$3
   shift 3
-  local -A wanted=()
+  [ $# -gt 0 ] || return 0
+  snapshot_of "$list" || { echo "$what: the list $list is refused (can't read it)" >&2; return 2; }
+  listed_targets "$what" "$list" "$snapshot" "$seeds" "$@"
+}
+
+# A private copy of LIST, read once, at $snapshot (its own directory, the same file name). A reader runs on
+# a checkout nothing else edits; the copy keeps what a step checks and what it runs one read of the list even
+# so. It goes with the run (temps).
+snapshot_of() {
+  local dir
+  dir=$(mktemp -d) || return 2
+  temps+=("$dir")
+  snapshot=$dir/${1##*/}
+  cat -- "$1" > "$snapshot"
+}
+
+# run_targets on its copy (COPY) of the list LIST.
+listed_targets() {
+  local what=$1 list=$2 copy=$3 seeds=$4
+  shift 4
   local -a crates=() targets=() filters=() exprs=()
-  local name crate target filter seed binary code=0 expr out i how content
-  # A list that can't be read fails: it never selects nothing.
-  content=$(cat -- "$list") || { echo "$what: can't read the list $list" >&2; return 2; }
-  for name in "$@"; do wanted[$name]=1; done
-  while IFS=: read -r crate target filter; do
-    [ -n "${wanted[$crate]:-}" ] || continue
+  local crate target filter memory seed binary code=0 expr out i how lines inventory ran
+  lines=$(python scripts/lib/target_list.py lines "$copy" "$@") || { echo "$what: the list $list is refused" >&2; return 2; }
+  while IFS=$'\t' read -r crate target filter memory; do
     crates+=("$crate") targets+=("$target") filters+=("$filter")
     binary=$crate
     [ "$target" = lib ] || binary="$crate::$target"
-    exprs+=("(binary_id($binary)${filter:+ & test($filter)})")
-  done < <(printf '%s\n' "$content" | grep -v '^#' | tr -d '\r' | grep .)
+    exprs+=("(binary_id($binary) & test($filter))")
+  done < <(printf '%s\n' "$lines" | tr -d '\r' | grep .)
   [ ${#exprs[@]} -gt 0 ] || return 0
   expr=$(IFS='|'; echo "${exprs[*]}")
+  if nextest; then
+    inventory=$(mktemp) || return 2
+    # shellcheck disable=SC2046
+    if ! "$guarded" nextest list --locked --message-format json $(package_args "${crates[@]}") > "$inventory" \
+        || ! python scripts/lib/target_list.py runnable "$copy" --nextest "$inventory" "$@"; then
+      echo "$what: a line of $list selects no test that runs (above), or the inventory failed"
+      rm -f -- "$inventory"
+      return 1
+    fi
+    rm -f -- "$inventory"
+  fi
   for seed in ${seeds:-none}; do
     local -a with=()
     how=""
@@ -430,8 +465,16 @@ run_targets() {
       local kind=(--test "${targets[i]}")
       [ "${targets[i]}" = lib ] && kind=(--lib)
       # shellcheck disable=SC2086
-      if ! env "${with[@]}" "$guarded" test --locked -q -p "${crates[i]}" "${kind[@]}" -- ${filters[i]} > /dev/null 2>&1; then
+      if ! out=$(env "${with[@]}" "$guarded" test --locked -q -p "${crates[i]}" "${kind[@]}" -- ${filters[i]} 2>&1); then
         echo "$what fail: ${how}cargo test -p ${crates[i]} ${kind[*]} -- ${filters[i]}"
+        code=1
+        continue
+      fi
+      # libtest's count of the tests it ran (passed and failed; an ignored one didn't run).
+      ran=$(printf '%s\n' "$out" | sed -n 's/^test result: [a-zA-Z]*\. \([0-9]*\) passed; \([0-9]*\) failed.*/\1 \2/p' \
+        | awk '{ n += $1 + $2 } END { print n + 0 }')
+      if [ "$ran" -eq 0 ]; then
+        echo "$what fail: ${list}: ${crates[i]}:${targets[i]}:${filters[i]} ran no test (${how}none listed, or each ignored or left out of the build)"
         code=1
       fi
     done
@@ -439,14 +482,16 @@ run_targets() {
   return $code
 }
 
-# The crates whose state-explorer targets (scripts/lib/explorer-targets.txt) a change of the given
-# crates runs: each listed crate that is one of them or depends on one (dependents_of). Fails (2)
-# where the list can't be read or the dependents can't be told.
+# The crates whose state-explorer targets (LIST: quick's copy of scripts/lib/explorer-targets.txt, which
+# its run then reads too) a change of the given crates runs: each listed crate that is one of them or
+# depends on one (dependents_of). Fails (2) where the list is refused (its one parser,
+# scripts/lib/target_list.py) or the dependents can't be told.
 explorer_crates() {
-  local list=scripts/lib/explorer-targets.txt dependents content
+  local list=$1 dependents lines
+  shift
   local -a listed=()
-  content=$(cat -- "$list") || { echo "can't read the list $list" >&2; return 2; }
-  mapfile -t listed < <(printf '%s\n' "$content" | grep -v '^#' | tr -d '\r' | grep . | cut -d: -f1 | sort -u)
+  lines=$(python scripts/lib/target_list.py lines "$list") || { echo "the list $list is refused" >&2; return 2; }
+  mapfile -t listed < <(printf '%s\n' "$lines" | cut -f1 | grep . | sort -u)
   [ ${#listed[@]} -gt 0 ] || return 0
   dependents=$(dependents_of "$@") || return 2
   printf '%s\n' "$@" "$dependents" | sort -u | grep -Fx -f <(printf '%s\n' "${listed[@]}")
@@ -722,7 +767,7 @@ if [[ $mode =~ ^(windows|push|quick|nightly)$ ]] && [ -z "${NRESE_ON_BUILD_HOST:
   . scripts/lib/gate-key.sh
   list=$(mktemp)
   where=$(mktemp)
-  trap 'rm -f "$list" "$where"' EXIT
+  temps+=("$list" "$where")
   if [ "$mode" = push ] || [ "$mode" = quick ]; then
     changed_files push > "$list" || { echo "the range $push_base..$push_commit isn't all here: fetch first" >&2; exit 2; }
   elif [ "$mode" = windows ]; then
@@ -896,11 +941,12 @@ case "$mode" in
     step "generated views" run_tests --empty fail --in it generated_views nrese-server
     if [ ${#changed[@]} -gt 0 ]; then
       step seeds run_seeds 1 "${changed[@]}"
-      if ! found=$(explorer_crates "${changed[@]}"); then
+      # One read of the explorer list: the crates found and the lines run come from the same copy.
+      if ! snapshot_of scripts/lib/explorer-targets.txt || ! found=$(explorer_crates "$snapshot" "${changed[@]}"); then
         step explorer false  # its targets couldn't be told (above): never a pass that ran none
       elif [ -n "$found" ]; then
         mapfile -t explored <<< "$found"
-        step explorer run_targets "explorer tests" scripts/lib/explorer-targets.txt "" "${explored[@]}"
+        step explorer listed_targets "explorer tests" scripts/lib/explorer-targets.txt "$snapshot" "" "${explored[@]}"
       fi
       # Push's checks that build no test, on every crate change as push has them: the lock files, the
       # test-only features, and each changed crate compiled on its own (push's dependents are built by

@@ -788,7 +788,10 @@ report)
     rm -f "$OUT/release-gate.json" "$OUT/release-gate.md"
     exit "$code"
   else
-    log "timed part: $( [ $code -eq 0 ] && echo passed || echo 'not passed') ($OUT/release-gate.md)"
+    # Its report's own timing word (release_gate.py round_timing): a round that blocks nothing is undecided.
+    round_word=$(py -c 'import json, sys; print(json.load(open(sys.argv[1], encoding="utf-8")).get("timing") or "no timing word")' \
+                   "$OUT/release-gate.json" 2>> "$OUT/report.log") || round_word="no report"
+    log "timed part: $round_word ($OUT/release-gate.md)"
   fi
   # For an ordinary round, exit 1 with a completed report is a judged result.
   [ -f "$OUT/release-gate.json" ] || exit 1

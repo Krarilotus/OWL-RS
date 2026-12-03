@@ -50,6 +50,9 @@ CONTRACT = ("benches/fast/w3c-expected.toml", "docs/design/performance.md")
 IDENTITY = "rustc-1.98.1-0123456789ab flags=-C_target-cpu=native tools=abcdef012345"
 ATTEMPT = "a" * 32  # a check's attempt (release_gate.py attempt), in its result, receipt and attempt record
 QUOTE = 'quote = "accept it for v1.5"\nsource = "OWL-RS master thread, 9 Nov 2026 10:11"\n'
+# A verdict where nothing blocks but timed rows no round bounded: undecided, never PASSED, exit 6
+# (benches/PROTOCOL.md section 5; release_gate.py verdict); rounds() and its kin time such rows.
+UNDECIDED = 6
 
 
 def git(repo: Path, *args: str) -> str:
@@ -235,8 +238,8 @@ class CandidateJoin(Scratch):
         a = self.repo.commit(message="candidate A")
         merged = self.repo.same_tree(a)
         done = verdict(self.repo.path, a, rounds(a), *checks(merged, self.repo.tree(a)))
-        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
-        self.assertIn("PASSED", done.stdout)
+        self.assertEqual(done.returncode, UNDECIDED, done.stdout + done.stderr)
+        self.assertIn("**UNDECIDED**", done.stdout)
         b = self.repo.commit(policy="# another tree\n", message="candidate B")
         done = verdict(self.repo.path, a, rounds(a), *checks(b, self.repo.tree(a)))
         self.assertEqual(done.returncode, 1, done.stdout + done.stderr)
@@ -260,7 +263,7 @@ class KnownOpenFaults(Scratch):
         self.repo.commit(policy="# a third tree\n", message="head", files={
             "scripts/lib/known-faults.tsv": "# header\ncrate::it c::d\tC, said plainly.\n"})
         done = verdict(self.repo.path, a, rounds(a), *checks(a, self.repo.tree(a)))
-        self.assertEqual(done.returncode, 0, f"SPEC known-intermediate\n{done.stdout}{done.stderr}")
+        self.assertEqual(done.returncode, UNDECIDED, f"SPEC known-intermediate\n{done.stdout}{done.stderr}")
         self.assertIn("- known open fault: crate::it a::b: A, said plainly.\n- known open faults: 1\n", done.stdout,
                       "SPEC known-notes: the candidate's list")
         self.assertNotIn("c::d", done.stdout, "SPEC known-notes: never HEAD's list")
@@ -269,7 +272,7 @@ class KnownOpenFaults(Scratch):
         self.assertIn("a cut that claims full correctness needs a list, and an empty one", done.stdout)
         done = verdict(self.repo.path, empty, rounds(empty), *checks(empty, self.repo.tree(empty)),
                        flags=("--full-correctness",))
-        self.assertEqual(done.returncode, 0, f"SPEC known-full-correctness: an empty list\n{done.stdout}{done.stderr}")
+        self.assertEqual(done.returncode, UNDECIDED, f"SPEC known-full-correctness: an empty list\n{done.stdout}{done.stderr}")
         done = verdict(self.repo.path, none, rounds(none), *checks(none, self.repo.tree(none)),
                        flags=("--full-correctness",))
         self.assertEqual(done.returncode, 1, f"SPEC known-full-correctness: no list\n{done.stdout}{done.stderr}")
@@ -718,7 +721,7 @@ class AttemptRecords(Scratch):
         with_attempt(w3c, attempts["w3c"])
         (out / "w3c.json").write_text(json.dumps(w3c), encoding="utf-8")
         done = verdict_on(self.repo.path, a, self.tmp, rounds(a), out / "w3c.json", out / "guards.json")
-        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        self.assertEqual(done.returncode, UNDECIDED, done.stdout + done.stderr)
 
     def test_overlapping_attempts_never_hide_the_newest_behind_a_reused_sequence(self):
         # Spec: attempt A scans the records, is descheduled before
@@ -1131,7 +1134,7 @@ class DeclaredAbsence(Scratch):
         catalog = [absent_case(main="supported inference")]
         a = self.repo.commit()
         done = verdict(self.repo.path, a, self.rounds(a, refused("main"), catalog), *checks(a, self.repo.tree(a)))
-        self.assertEqual(done.returncode, 0, f"SPEC a product gap is no loss and no gap\n{done.stdout}")
+        self.assertEqual(done.returncode, UNDECIDED, f"SPEC a product gap is no loss and no gap\n{done.stdout}")
         self.assertIn("- not compared: lab-olympics against main: main has no supported inference", done.stdout)
         self.assertIn("base: 1 compared, 0 absent by product, 0 absent by the owner's decision", done.stdout)
         self.assertIn("main: 0 compared, 1 absent by product, 0 absent by the owner's decision", done.stdout)
@@ -1149,7 +1152,7 @@ class DeclaredAbsence(Scratch):
         for scope in ('cases = ["lab-olympics"]', 'pattern = "lab-*"'):
             b = self.repo.commit(policy=absence(scope=scope))
             done = verdict(self.repo.path, b, self.rounds(b, refused("main"), catalog), *checks(b, self.repo.tree(b)))
-            self.assertEqual(done.returncode, 0, f"SPEC {scope}: the owner's decision\n{done.stdout}{done.stderr}")
+            self.assertEqual(done.returncode, UNDECIDED, f"SPEC {scope}: the owner's decision\n{done.stdout}{done.stderr}")
             self.assertIn("- not compared by the owner's decision: lab-olympics against main: its perf lab has no "
                           "commits mode (port: the commits port, after v1.5; approved 2026-11-11 by the maintainer",
                           done.stdout)
@@ -1169,7 +1172,7 @@ class DeclaredAbsence(Scratch):
         catalog = [absent_case()]
         a = self.repo.commit()
         done = verdict(self.repo.path, a, self.rounds(a, refused(), catalog), *checks(a, self.repo.tree(a)))
-        self.assertEqual(done.returncode, 0, f"the rounds pass without a policy\n{done.stdout}{done.stderr}")
+        self.assertEqual(done.returncode, UNDECIDED, f"nothing blocks without a policy\n{done.stdout}{done.stderr}")
         for policy in (APPROVER + absence(by="the owner"), absence(extra=""), absence().replace('port = "the commits port, '
                                                                                      'after v1.5"\n', ""),
                        absence(scope='cases = ["lab-olympics"]\npattern = "lab-*"'),
@@ -1257,7 +1260,7 @@ class Tradeoffs(Scratch):
         # rounds that showed the loss. An early broad round that didn't show it no longer sinks an
         # approval the later rounds confirm within its bound.
         done = self.verdict(self.entry(), losses=(self.BROAD, 1.08, 1.08))
-        self.assertEqual(done.returncode, 0, f"SPEC a broad round that showed no loss sank the approval\n{done.stdout}")
+        self.assertEqual(done.returncode, UNDECIDED, f"SPEC a broad round that showed no loss sank the approval\n{done.stdout}")
         self.assertIn("accepted trade-off", done.stdout)
 
     def test_every_round_that_showed_the_loss_must_lie_within_the_bound_and_show_the_win(self):
@@ -1322,7 +1325,7 @@ class Tradeoffs(Scratch):
     def test_a_confirmed_loss_blocks_unless_an_approved_trade_off_with_its_win_covers_it(self):
         self.assertEqual(self.verdict().returncode, 1)
         done = self.verdict(self.entry())
-        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        self.assertEqual(done.returncode, UNDECIDED, done.stdout + done.stderr)
         self.assertIn("accepted trade-off", done.stdout)
         for entry in (self.entry(max_ratio=1.05), self.entry(pays_with={"case": "lab-olympics", "dimension": "time/q01"}),
                       self.entry(dimension="time/q01"), APPROVER + self.entry(by="the owner")):

@@ -338,14 +338,20 @@ conservatively:
 **Per query:** `sound-only` when an atom reads an affected term, when a pattern reached a
 bound (§5), when a predicate or class is a variable, or when a pattern the rewriting doesn't
 enter (`SERVICE`, a property path, an aggregate's `EXISTS`) reads a term the rewriting
-would change or an affected term; otherwise `complete`. Under a negation each of these is `unsound` instead
-(§1). Each reason names the term and the hazard.
+would change or an affected term. Under a negation each of these is `unsound` instead
+(§1). Each reason names the term and the hazard. Under `owl2-ql`, with the default
+`reasoner.ql_consistency = "off"`, an otherwise complete inference result is capped at
+`sound-only` with `consistency-not-assessed` (or `unsound` if a missing row can make a
+returned row wrong). With `reasoner.ql_consistency = "on"`, a successful assessment
+allows `complete` where the query has no independent reason for incompleteness.
 
 **Reported** in EXPLAIN (`ql.completeness`, `ql.sound`, `ql.complete`, `ql.reasons`, both
 forms), in the store's results, and with every answer over HTTP: the header
-`NRESE-Completeness: complete; regime=owl2-ql` or `sound-only; regime=owl2-ql; reasons="ql: …"`
-(`owl2-rl` over the RL closure), computed on the snapshot
-the query reads before its first byte.
+is computed on the snapshot the query reads before its first byte. Examples under `owl2-ql`
+include `NRESE-Completeness: complete; regime=owl2-ql`,
+`NRESE-Completeness: sound-only; regime=owl2-ql; reasons="ql: …"`, and, with assessment off,
+`NRESE-Completeness: sound-only; regime=owl2-ql; reasons="consistency: consistency-not-assessed"`.
+The regime is `owl2-rl` over the RL closure.
 
 **One status for every engine.** The status is `nrese_sparql::Completeness`, the shape the
 DL design gives every answer (owl2-dl.md, "Every answer carries its status"): `sound`,
