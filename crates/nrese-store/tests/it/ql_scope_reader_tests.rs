@@ -16,8 +16,10 @@
 //!   shown the inferences its graphs support is told that it can't read every graph, so its
 //!   answers may be incomplete (`rules`); a reader of every graph is told the store's
 //!   consistency (`consistency`); both reach the status, the QL report's status line and
-//!   EXPLAIN's status string, which are left out; and EXPLAIN clears a limited reader's steps
-//!   and rewrites.
+//!   EXPLAIN's status string, which are left out; a limited reader's rewriting never checks
+//!   the data, so the QL report's `realised` and `checks` counts and the `ql` reason ending
+//!   "literal evidence could not be checked over the data read" are left out; and EXPLAIN
+//!   clears a limited reader's steps and rewrites.
 
 use nrese_engine::{QuadPattern, ReadModel, Snapshot};
 use nrese_rdf::NamedNodeRef;
@@ -138,26 +140,36 @@ fn rows(result: &SerializedQueryResult) -> String {
     format!("rows: {rows:?}\n")
 }
 
+/// The end of the reason a query's rewriting gives where it couldn't check the data, which a
+/// limited reader's never does.
+const UNCHECKED: &str = "literal evidence could not be checked over the data read";
+
+/// Whether `reason` is the rewriting's own and doesn't follow from access alone.
+fn by_the_rewriting(source: &str, text: &str) -> bool {
+    source == "ql" && !text.ends_with(UNCHECKED)
+}
+
 /// The QL report of `result`: its counts, the bounds it reached, and its status and reasons;
-/// with `rewriting_only`, its counts, the bounds and its reasons from the rewriting alone.
+/// with `rewriting_only`, its counts but the data checks, the bounds and its reasons from the
+/// rewriting alone.
 fn report(result: &SerializedQueryResult, rewriting_only: bool) -> String {
     let Some(report) = &result.ql else {
         return "ql report: none\n".to_owned();
     };
+    let checks = if rewriting_only {
+        String::new()
+    } else {
+        format!(", realised {}, checks {}", report.realised, report.checks)
+    };
     let mut out = format!(
-        "ql report: patterns {}, checks {}, witnesses {}, branches {}, atoms {}, limits {:?}\n",
-        report.patterns,
-        report.checks,
-        report.witnesses,
-        report.branches,
-        report.atoms,
-        report.limits
+        "ql report: patterns {}{checks}, witnesses {}, branches {}, atoms {}, limits {:?}\n",
+        report.patterns, report.witnesses, report.branches, report.atoms, report.limits
     );
     if !rewriting_only {
         out += &format!("ql status: {}\n", report.completeness.header());
     }
     for reason in &report.completeness.reasons {
-        if !rewriting_only || reason.source == "ql" {
+        if !rewriting_only || by_the_rewriting(reason.source, &reason.text) {
             out += &format!("  ql reason [{}]: {}\n", reason.source, reason.text);
         }
     }
@@ -187,7 +199,7 @@ fn explained_ql(
                 );
                 if rewriting_only {
                     let reasons: Vec<&str> = (r.completeness.reasons.iter())
-                        .filter(|reason| reason.source == "ql")
+                        .filter(|reason| by_the_rewriting(reason.source, &reason.text))
                         .map(|reason| reason.text.as_str())
                         .collect();
                     format!("explain ql: {counts:?}, ql reasons {reasons:?}\n")
@@ -252,7 +264,7 @@ fn told_by_the_rewriting(store: &StoreService, query: &str, scope: ReadScope) ->
                 .completeness
                 .iter()
                 .flat_map(|status| &status.reasons)
-                .filter(|reason| reason.source == "ql")
+                .filter(|reason| by_the_rewriting(reason.source, &reason.text))
             {
                 out += &format!("  reason [ql]: {}\n", reason.text);
             }
@@ -795,9 +807,11 @@ fn two_rests(third_first: bool) -> String {
     )
 }
 
-/// Spec (no order of dictionary ids changes what a reader is told): under `owl2-rl` with the
-/// rewriting on, a reader of every graph is told the same of two loads of a list cell with
-/// two `rdf:rest` values, whichever of the two has the lower id.
+/// Spec (no order of dictionary ids changes what a reader is told): two `rdf:rest` values on a
+/// cell are read alike in every load order. Under `owl2-rl` with the rewriting on, a reader
+/// of every graph is told the same of two loads that swap the two values' ids. A guard: it
+/// passes on a schema read that takes the cell's first `rdf:rest`, and must still pass on one
+/// that walks every `rdf:rest` it keeps.
 #[test]
 fn the_order_of_two_rests_of_a_list_cell_changes_nothing_a_reader_of_every_graph_is_told() {
     let (second_first, third_first) = (store_rl(&two_rests(false)), store_rl(&two_rests(true)));
