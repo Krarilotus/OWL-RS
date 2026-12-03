@@ -137,8 +137,9 @@ fn read_ontology(
 
 /// The data's consistency at `snapshot`'s revision: recorded by its commit, proved by U1,
 /// or checked now (once per revision) within the request's envelope `memory`. A recorded
-/// or proved verdict survives the request's expiry, not its cancellation; a verdict its
-/// envelope limited isn't recorded either.
+/// or proved verdict survives the request's expiry, not its cancellation; one the check
+/// found stands, whatever stops the request after it. A verdict its envelope limited
+/// isn't recorded.
 fn consistency_at(
     store: &StoreService,
     snapshot: &Snapshot,
@@ -182,8 +183,9 @@ fn consistency_at(
     }
     let mut checked = consistency::check(ontology.value(), &budget);
     // Request-local cancellation, expiry or memory must not replace shared revision
-    // status.
-    if let Some(stopped) = stopped() {
+    // status: an `Unknown` the request stopped isn't recorded. A verdict found is the
+    // revision's, whatever the clock.
+    if let (Verdict::Unknown(_), Some(stopped)) = (&checked.verdict, stopped()) {
         return stopped;
     }
     if checked.verdict == Verdict::Consistent {
@@ -192,9 +194,6 @@ fn consistency_at(
             Some(true) => Verdict::Unknown(gate::ILL_TYPED.to_owned()),
             None => return Verdict::Unknown(UNCHECKED.to_owned()),
         };
-        if let Some(stopped) = stopped() {
-            return stopped;
-        }
     }
     if memory.refused() {
         return checked.verdict;

@@ -4407,9 +4407,9 @@ pub(crate) mod hooks {
         /// An `owl2-dl` entailment check has checked the premise and is about to test the
         /// conclusion.
         pub(crate) static AFTER_DL_PREMISE: Hook = const { RefCell::new(None) };
-        /// An `owl2-dl` entailment check's work has returned, its locals dropped, and it is
-        /// about to read whether its deadline passed.
-        pub(crate) static BEFORE_DL_DEADLINE_READ: Hook = const { RefCell::new(None) };
+        /// An `owl2-dl` entailment check's work has returned, its locals dropped, and its
+        /// watcher is still to be stopped.
+        pub(crate) static AFTER_DL_WORK: Hook = const { RefCell::new(None) };
         /// A cancellable check has ended, its watcher told to stop, and is about to join it.
         pub(crate) static BEFORE_WATCHER_JOIN: Hook = const { RefCell::new(None) };
         /// Invalidation is about to remove the marker. The old record is still published.

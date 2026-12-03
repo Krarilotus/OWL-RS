@@ -100,9 +100,9 @@ fn the_conclusion_is_tested_in_what_the_premise_check_left() {
     );
 }
 
-/// Spec (`entails_dl`: past the deadline no verdict, judged when the work ends): a check
-/// that ends 34 ms into a 40 ms timeout answers, though the memory watch's watcher, asleep
-/// in 10 ms steps, only sees it end at 40 ms.
+/// Spec (`entails_dl`: the deadline stops only unfinished work; a verdict found stands): a
+/// check that ends 34 ms into a 40 ms timeout answers, though the memory watch's watcher,
+/// asleep in 10 ms steps, only sees it end at 40 ms.
 #[test]
 fn an_answer_found_in_time_stays_an_answer() {
     let dl = DlConfig {
@@ -121,9 +121,9 @@ fn an_answer_found_in_time_stays_an_answer() {
     assert_eq!(answer, Entailed::Yes);
 }
 
-/// Spec (`entails_dl`: past the deadline no verdict, judged when the work ends): a check whose
-/// work ends well within a 300 ms timeout answers, though the thread is then held 600 ms
-/// before the deadline is read, as a slow teardown or a descheduled thread would hold it.
+/// Spec (`entails_dl`: the deadline stops only unfinished work; a verdict found stands): a
+/// check whose work ends well within a 300 ms timeout answers, though the thread is then held
+/// 600 ms after it, as a slow teardown or a descheduled thread would hold it.
 #[test]
 fn an_answer_found_in_time_stays_an_answer_however_long_its_teardown() {
     let timeout = Duration::from_millis(300);
@@ -136,12 +136,12 @@ fn an_answer_found_in_time_stays_an_answer_however_long_its_teardown() {
     let started = std::time::Instant::now();
     let ended = Arc::new(std::sync::Mutex::new(None));
     let seen = Arc::clone(&ended);
-    hooks::BEFORE_DL_DEADLINE_READ.set(Some(Box::new(move || {
+    hooks::AFTER_DL_WORK.set(Some(Box::new(move || {
         *seen.lock().unwrap() = Some(started.elapsed());
         std::thread::sleep(timeout * 2);
     })));
     let answer = store.entails_dl(&conclusion).unwrap().answer;
-    hooks::BEFORE_DL_DEADLINE_READ.set(None);
+    hooks::AFTER_DL_WORK.set(None);
     let ended = ended
         .lock()
         .unwrap()
@@ -209,8 +209,8 @@ fn an_inconsistent_premise_s_answer_stands_however_long_its_admission_takes_to_l
     assert_eq!(found.answer, Entailed::Yes, "admitted after {admitted:?}");
 }
 
-/// Spec (`entails_dl` and `entails` under `owl2-dl`: past the deadline no verdict, judged
-/// when the work ends): a check that ends well within a 300 ms timeout answers through both
+/// Spec (`entails_dl` and `entails` under `owl2-dl`: the deadline stops only unfinished work;
+/// a verdict found stands): a check that ends well within a 300 ms timeout answers through both
 /// entry points, though its watcher's shutdown then takes 400 ms.
 #[test]
 fn an_answer_in_time_stays_one_however_long_its_watcher_takes_to_stop() {

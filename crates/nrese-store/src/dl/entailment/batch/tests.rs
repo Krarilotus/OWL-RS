@@ -220,9 +220,10 @@ fn a_probe_that_starts_past_the_deadline_gives_up() {
     );
 }
 
-/// Spec (as above): a verdict the probe finds after the deadline is no verdict.
+/// Spec (`Batch::check`: the deadline stops the work; a verdict found stands): a verdict the
+/// probe has found stands, though the deadline passes before the check returns it.
 #[test]
-fn a_verdict_found_past_the_deadline_is_unknown() {
+fn a_verdict_the_probe_found_stands_past_the_deadline() {
     let (compiled, o, tests) = probed();
     let deadline = Deadline::after(Some(Duration::from_millis(50)));
     AFTER_PROBE.set(Some(Box::new(|| {
@@ -230,7 +231,7 @@ fn a_verdict_found_past_the_deadline_is_unknown() {
     })));
     let found = compiled.check(0, &tests[0], &o, &[], &budget(), deadline);
     AFTER_PROBE.set(None);
-    assert!(matches!(found, Entailed::Unknown(_)), "{found:?}");
+    assert_eq!(found, Entailed::Yes);
 }
 
 /// Spec (as above: a verdict found within the deadline stands): a test the probe can't
@@ -258,9 +259,7 @@ fn a_scalar_verdict_found_in_time_stands_however_long_its_teardown() {
         seen.set(Some(started.elapsed()));
         std::thread::sleep(timeout * 2);
     })));
-    let found: Entailed = compiled
-        .check(0, &tests[0], &o, &[100, 101, 102], &budget(), deadline)
-        .into();
+    let found = compiled.check(0, &tests[0], &o, &[100, 101, 102], &budget(), deadline);
     crate::dl::entailment::test_hooks::AFTER_SCALAR_DECISION.set(None);
     let decided = decided
         .get()
@@ -294,9 +293,7 @@ fn a_scalar_verdict_found_in_time_stands_however_long_its_engine_takes_to_let_go
         seen.set(Some(started.elapsed()));
         std::thread::sleep(timeout * 2);
     })));
-    let found: Entailed = compiled
-        .check(0, &tests[0], &o, &[100, 101, 102], &budget(), deadline)
-        .into();
+    let found = compiled.check(0, &tests[0], &o, &[100, 101, 102], &budget(), deadline);
     crate::dl::consistency::AFTER_ENGINE_VERDICT.set(None);
     let decided = decided
         .get()

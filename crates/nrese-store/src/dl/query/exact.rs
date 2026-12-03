@@ -87,8 +87,12 @@ pub(super) fn decide_until(
         if cancellation.is_cancelled() {
             return unresolved("cancelled");
         }
+        // Past the deadline the rows not yet read are unresolved; those decided stand.
         if deadline.passed() {
-            return unresolved(&Limit::Time.reached("the deadline passed"));
+            jobs.push(Err(Entailed::Unknown(
+                Limit::Time.reached("the deadline passed"),
+            )));
+            continue;
         }
         if let Some(most) = config.max_candidates
             && i >= most
@@ -138,10 +142,8 @@ pub(super) fn decide_until(
     if cancellation.is_cancelled() {
         return unresolved("cancelled");
     }
-    if deadline.passed() {
-        return unresolved(&Limit::Time.reached("the deadline passed"));
-    }
-    // The process's memory watch too: the compile stops for it, and says so.
+    // The process's memory watch too, and the deadline: the compile stops for them, and
+    // a stopped compile leaves the rows still to be tested unresolved.
     let task = store.dl_stop(Some(deadline));
     let stop = || cancellation.is_cancelled() || task.reached();
     let compiled = entailment::Batch::new(&mut ontology, &tests, Some(memory), &stop);
@@ -339,10 +341,8 @@ pub(super) fn refuted_by_labels(
     if memory.refused() || refuted.resize(n, false).is_err() {
         return none();
     }
+    // The model is found: its labels are read whatever the clock.
     for (r, atom) in atoms.iter().enumerate() {
-        if r % 1024 == 0 && stop() {
-            return none();
-        }
         let Some((c, a)) = atom else { continue };
         let (Ok(ci), Ok(ai)) = (classes.binary_search(c), individuals.binary_search(a)) else {
             continue;
@@ -350,9 +350,6 @@ pub(super) fn refuted_by_labels(
         if let Some(label) = &labels.individuals[ai] {
             refuted[r] = label.classes.binary_search(&(ci as u32)).is_err();
         }
-    }
-    if stop() {
-        return none();
     }
     refuted
 }
