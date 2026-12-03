@@ -203,3 +203,72 @@ fn a_replica_refuses_a_log_nesting_past_its_bound() {
         None
     );
 }
+
+/// The limit an engine is reopened with, below a term it holds.
+const LOWERED: usize = 4;
+
+/// An engine that stored `held` under the ceiling, reopened with the limit [`LOWERED`], and
+/// `held`'s id.
+fn reopened_below(dir: &std::path::Path, held: &Term) -> (Engine, nrese_engine::TermId) {
+    {
+        let engine = Engine::open(dir, durable()).unwrap();
+        let mut tx = engine.transaction();
+        assert!(tx.try_insert(quad(held.clone()).as_ref()).unwrap());
+        tx.commit().unwrap();
+    }
+    let engine = Engine::open(
+        dir,
+        EngineConfig {
+            max_triple_term_depth: LOWERED,
+            ..durable()
+        },
+    )
+    .unwrap();
+    let id = engine.snapshot().lookup(held.as_ref()).expect("held");
+    (engine, id)
+}
+
+/// Lowering the limit refuses only new deeper terms: reopened with a limit below a term it
+/// holds, the engine takes that term to its id on every route, and refuses a new term as
+/// deep, interning nothing of it.
+#[test]
+fn a_lowered_limit_takes_a_held_term_and_refuses_a_new_one_as_deep() {
+    let dir = tempfile::tempdir().unwrap();
+    let held = deep(LOWERED + 1, "held");
+    let (engine, id) = reopened_below(dir.path(), &held);
+    let new = deep(LOWERED + 1, "new");
+    let mut tx = engine.transaction();
+    assert_eq!(tx.try_intern(held.as_ref()).expect("the held term"), id);
+    assert_eq!(tx.intern(held.as_ref()), id);
+    assert!(
+        !tx.try_insert(quad(held.clone()).as_ref())
+            .expect("the held term's statement, asserted again")
+    );
+    match tx.try_insert(quad(new.clone()).as_ref()) {
+        Ok(_) => panic!("a new term past the lowered limit was inserted"),
+        Err(error) => assert!(error.to_string().contains(TOO_DEEP), "{error}"),
+    }
+    assert_eq!(tx.lookup(iri("new").as_ref().into()), None);
+    drop(tx);
+    let tx = engine.speculative(std::sync::Arc::new(nrese_exec::Budget::unlimited()));
+    assert_eq!(
+        tx.try_intern(held.as_ref())
+            .expect("the held term, privately"),
+        id
+    );
+    match tx.try_intern(new.as_ref()) {
+        Ok(_) => panic!("a new term past the lowered limit was interned privately"),
+        Err(error) => assert!(error.to_string().contains(TOO_DEEP), "{error}"),
+    }
+}
+
+/// On the infallible routes, a new term past a lowered limit is the caller's error.
+#[test]
+#[should_panic(expected = "deeper than the limit")]
+fn a_new_term_past_a_lowered_limit_is_a_callers_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let (engine, _) = reopened_below(dir.path(), &deep(LOWERED + 1, "held"));
+    engine
+        .transaction()
+        .intern(deep(LOWERED + 1, "new").as_ref());
+}

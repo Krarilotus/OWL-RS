@@ -112,8 +112,13 @@ fn chain(n: usize) -> String {
 
 /// A triple term `depth` levels deep as N-Triples text, around `<http://example.com/leaf>`.
 fn deep_text(depth: usize) -> String {
+    deep_text_around(depth, "leaf")
+}
+
+/// [`deep_text`] around `<http://example.com/{leaf}>`.
+fn deep_text_around(depth: usize, leaf: &str) -> String {
     let mut text = "<<( <http://example.com/s> <http://example.com/p> ".repeat(depth);
-    text += "<http://example.com/leaf>";
+    text += &format!("<http://example.com/{leaf}>");
     text += &" )>>".repeat(depth);
     text
 }
@@ -420,4 +425,64 @@ fn temporary_each_listed_query_gate_refuses_past_the_bound() {
     );
     assert_eq!(depth_of_r(&store), B);
     assert_eq!(statements(&store), 2);
+}
+
+/// Lowering the limit refuses only new deeper terms: a store reopened with a limit below a
+/// term it holds takes that term in a new statement, and refuses a new term as deep, nothing
+/// applied.
+#[test]
+fn a_lowered_limit_takes_a_held_term_and_refuses_a_new_one_as_deep() {
+    let dir = tempfile::tempdir().expect("dir");
+    let open = |limit: usize| {
+        StoreService::new(StoreConfig {
+            max_triple_term_depth: limit,
+            ..StoreConfig::on_disk(dir.path().join("store"))
+        })
+        .expect("store")
+    };
+    let insert = |store: &StoreService, subject: &str, leaf: &str| {
+        store
+            .execute_update_str(&format!(
+                "{PREFIXES}INSERT DATA {{ {subject} :q {} }}",
+                deep_text_around(5, leaf)
+            ))
+            .map(|_| ())
+            .map_err(|error| error.to_string())
+    };
+    insert(&open(B), ":r", "held").expect("a term 5 deep under the ceiling");
+    let store = open(4);
+    assert_eq!(statements(&store), 1);
+    insert(&store, ":x", "held").expect("the held term in a new statement");
+    assert_eq!(statements(&store), 2);
+    refused_too_deep(insert(&store, ":y", "new"), "a new term 5 deep");
+    assert_eq!(statements(&store), 2);
+}
+
+/// The store's ontology file is read at its opening under the store's limit: a term nested
+/// past a lowered limit fails the opening with the refusal; within the limit it is stored.
+#[test]
+fn an_ontology_file_past_a_lowered_limit_fails_the_opening() {
+    let dir = tempfile::tempdir().expect("dir");
+    let file = dir.path().join("ontology.nt");
+    std::fs::write(
+        &file,
+        format!(
+            "<http://example.com/r> <http://example.com/q> {} .\n",
+            deep_text(5)
+        ),
+    )
+    .expect("ontology file");
+    let open = |limit: usize| {
+        StoreService::new(StoreConfig {
+            max_triple_term_depth: limit,
+            ontology_path: Some(file.clone()),
+            ..StoreConfig::in_memory()
+        })
+    };
+    let Err(error) = open(4) else {
+        panic!("a store opened with an ontology term past its limit");
+    };
+    assert!(error.is_term_too_deep(), "{error}");
+    assert!(error.to_string().contains(TOO_DEEP), "{error}");
+    assert_eq!(statements(&open(5).expect("the file within the limit")), 1);
 }

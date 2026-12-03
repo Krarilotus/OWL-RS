@@ -969,3 +969,7 @@ mod memory_tests;
 #[cfg(test)]
 #[path = "entailment_dl_tests.rs"]
 mod dl_tests;
+
+#[cfg(test)]
+#[path = "entailment_depth_tests.rs"]
+mod depth_tests;
