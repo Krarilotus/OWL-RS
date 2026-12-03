@@ -1159,16 +1159,12 @@ fn what_binds_an_atom_on_every_individual_is_read_once_and_paid() {
 
 /// Outside the profile, under owl2-ql (I24c-1 rework, found by I24c-2's green2): an
 /// equality of individuals, which the QL closure has no rule for, reaches every term. Its
-/// hazard is global, named by an individual (no property or class names it). Under
-/// owl2-rl the closure's equality rules apply it, so it is no hazard.
+/// hazard is global, [`Hazard::Equating`], which names no individual. Under owl2-rl the
+/// closure's equality rules apply it, so it is no hazard.
 #[test]
 fn outside_ql_an_equality_of_individuals_is_global() {
     let (same, _) = tbox("SameIndividual(:c :e)", false);
-    assert!(
-        matches!(same.global_hazard(), Some(Hazard::OutsideProfile(_))),
-        "{:?}",
-        same.global_hazard()
-    );
+    assert_eq!(same.global_hazard(), Some(Hazard::Equating));
     let (same, _) = tbox("SameIndividual(:c :e)", true);
     assert_eq!(same.global_hazard(), None);
 }

@@ -339,10 +339,17 @@ conservatively:
 bound (§5), when a predicate or class is a variable, or when a pattern the rewriting doesn't
 enter (`SERVICE`, a property path, an aggregate's `EXISTS`) reads a term the rewriting
 would change or an affected term. Under a negation each of these is `unsound` instead
-(§1). Each reason names the term and the hazard. Under `owl2-ql`, with the default
-`reasoner.ql_consistency = "off"`, an otherwise complete inference result is capped at
-`sound-only` with `consistency-not-assessed` (or `unsound` if a missing row can make a
-returned row wrong). With `reasoner.ql_consistency = "on"`, a successful assessment
+(§1). Each reason names the term and the hazard. Where several hazards or terms could be
+named, the reason takes the least by the text a reader is told of the term, then by the
+hazard's kind, never the first by the store's ids, so it is the same whatever order the
+statements were loaded in, for a store whose dictionary decodes every id. A blank node is
+never named by its label: a hazard on one is told "… on an anonymous individual" (a
+construct the rules don't read on one, "… a blank node …"), and a blank node inside a
+statement the reader left out is written "a blank node". An axiom outside the profile that
+can equate individuals is always told as one that equates individuals. Under `owl2-ql`,
+with the default `reasoner.ql_consistency = "off"`, an otherwise complete inference result
+is capped at `sound-only` with `consistency-not-assessed` (or `unsound` if a missing row can
+make a returned row wrong). With `reasoner.ql_consistency = "on"`, a successful assessment
 allows `complete` where the query has no independent reason for incompleteness.
 
 **Reported** in EXPLAIN (`ql.completeness`, `ql.sound`, `ql.complete`, `ql.reasons`, both
