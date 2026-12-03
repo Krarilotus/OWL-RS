@@ -110,6 +110,128 @@ async fn told(
     Ok((answer, header, member("ql"), explained))
 }
 
+/// The end of the reason a rewriting gives where it couldn't check the data, which a limited
+/// reader's never does: access alone decides it.
+const UNCHECKED: &str = "literal evidence could not be checked over the data read";
+
+/// `text` with every blank-node label written `_:b`: each store names them anew.
+fn stable(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        out.push(c);
+        if c == '_' && chars.peek() == Some(&':') {
+            out.push(chars.next().unwrap_or(':'));
+            out.push('b');
+            while chars.peek().is_some_and(|c| c.is_ascii_alphanumeric()) {
+                chars.next();
+            }
+        }
+    }
+    out
+}
+
+/// What the rewriting tells `roles` of `select`, without what access alone decides: the rows
+/// (sorted), EXPLAIN's QL counts and bounds (not its data checks), and the reasons from the
+/// rewriting (source `ql`) in EXPLAIN's `completeness` and its `ql`.
+async fn told_by_the_rewriting(app: &Router, roles: &[&str], select: &str) -> TestResult<String> {
+    let uri = "/dataset/query";
+    let (code, _, body) = send(app, roles, Method::POST, uri, select.to_owned()).await?;
+    assert_eq!(code, StatusCode::OK, "{body}");
+    let result: serde_json::Value = serde_json::from_str(&body)?;
+    let mut rows: Vec<String> = (result["results"]["bindings"].as_array())
+        .ok_or("no bindings")?
+        .iter()
+        .map(ToString::to_string)
+        .collect();
+    rows.sort();
+    let uri = "/dataset/query?explain=true";
+    let (code, _, body) = send(app, roles, Method::POST, uri, select.to_owned()).await?;
+    assert_eq!(code, StatusCode::OK, "{body}");
+    let explanation: serde_json::Value = serde_json::from_str(&body)?;
+    let ql = &explanation["ql"];
+    let mut out = format!("rows: {rows:?}\nql: ");
+    for count in ["patterns", "witnesses", "branches", "atoms", "limits"] {
+        out += &format!("{count} {} ", ql[count]);
+    }
+    for (place, reasons) in [
+        ("completeness", &explanation["completeness"]["reasons"]),
+        ("ql", &ql["reasons"]),
+    ] {
+        for reason in reasons.as_array().into_iter().flatten() {
+            let text = reason["text"].as_str().unwrap_or_default();
+            if reason["source"] == "ql" && !text.ends_with(UNCHECKED) {
+                out += &format!("\n  {place} reason: {text}");
+            }
+        }
+    }
+    Ok(stable(&out))
+}
+
+/// Spec: docs/spec/reasoning-semantics.md (graph scope): what a reader of some graphs is told
+/// depends only on the graphs it may read. Under `owl2-rl` with the QL rewriting on and the
+/// default graph the union of every graph, `:g1` holds:
+/// - an axiom the reader leaves out (`rdf:List` used as a class), whose hazard reaches every
+///   term;
+/// - `ex:C owl:intersectionOf (ex:A ex:B)`, with `ex:x` in both and `ex:y` in `ex:A` alone;
+/// - `ex:P ⊑ ∃ex:knows`, with `ex:p` in `ex:P`: a row only the rewriting gives.
+///
+/// Store 2 also holds, in `:g2`, which a reader by support of `:g1` can't read and whose
+/// statements come first: a second `rdf:rest` (`rdf:nil`) on `ex:C`'s first cell, and a
+/// statement of `<urn:ex:never>`. Over HTTP, the reader by support on store 2 is told by the
+/// rewriting what a reader of every graph is told on store 1: the same rows, QL counts and
+/// bounds, and reasons from the rewriting, for `?x a ex:C`, `?x ex:knows []` (which the
+/// rewriting rewrites) and `?x <urn:ex:never> ?y`.
+#[tokio::test]
+async fn a_reader_by_support_is_told_by_the_rewriting_what_its_graphs_alone_tell() -> TestResult {
+    let readable = "GRAPH :g1 { ex:K rdfs:subClassOf [ owl:intersectionOf ( rdf:List ex:L ) ] . \
+        ex:C owl:intersectionOf _:l . _:l rdf:first ex:A ; rdf:rest _:l2 . \
+        _:l2 rdf:first ex:B ; rdf:rest rdf:nil . ex:x a ex:A , ex:B . ex:y a ex:A . \
+        ex:P rdfs:subClassOf [ a owl:Restriction ; owl:onProperty ex:knows ; \
+        owl:someValuesFrom owl:Thing ] . ex:p a ex:P }";
+    let hidden = "GRAPH :g2 { _:l rdf:rest rdf:nil . ex:z <urn:ex:never> ex:w }";
+    let selects = [
+        "SELECT ?x WHERE { ?x a ex:C }",
+        "SELECT ?x WHERE { ?x ex:knows [] }",
+        "SELECT * WHERE { ?x <urn:ex:never> ?y }",
+    ];
+    let mut told = Vec::new();
+    for (roles, data) in [
+        (ADMIN, readable.to_owned()),
+        (READER, format!("{hidden} {readable}")),
+    ] {
+        let app = test_app_with_store_config(
+            StoreConfig {
+                ql_rewriting: QlRewritingMode::On,
+                union_default_graph: true,
+                ..StoreConfig::default()
+            },
+            policy_of(POLICY)?,
+            ReasonerConfig::for_mode(ReasoningMode::Owl2Rl),
+        )?;
+        insert(&app, &data).await?;
+        let mut store = Vec::new();
+        for select in selects {
+            store.push(told_by_the_rewriting(&app, roles, select).await?);
+        }
+        told.push(store);
+    }
+    // The rewriting rewrote `?x ex:knows []`, so its counts compared aren't zero.
+    assert!(!told[0][1].contains("patterns 0 "), "{}", told[0][1]);
+    let mut differ = Vec::new();
+    for (k, select) in selects.iter().enumerate() {
+        println!(
+            "SEEN {select}\n--- every graph, store 1:\n{}\n--- reader by support, store 2:\n{}",
+            told[0][k], told[1][k]
+        );
+        if told[0][k] != told[1][k] {
+            differ.push(*select);
+        }
+    }
+    assert!(differ.is_empty(), "{differ:#?}");
+    Ok(())
+}
+
 /// `ex:q owl:propertyChainAxiom (ex:p1 … ex:p7)` on blank cells (as the OWL mapping reads a
 /// list), and the chain `ex:x0 ex:p1 ex:x1 … ex:x6 ex:p7 ex:x7`, in `:g1`.
 fn chain() -> String {

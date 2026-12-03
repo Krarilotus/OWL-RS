@@ -8,7 +8,6 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
-use nrese_engine::quad::Permutation;
 use nrese_engine::{
     Admission, AssertedIdentity, GraphSelector, OwnState, QuadPattern, ReadModel, SharedState,
     Snapshot, SnapshotIdentity, TermId,
@@ -272,7 +271,8 @@ struct Members {
     at: AssertedIdentity,
     equality: Option<TermId>,
     canonical: bool,
-    of: HashMap<u64, Member>,
+    /// Whether each expression has a member ([`member_of`]).
+    of: HashMap<u64, bool>,
 }
 
 #[derive(Debug)]
@@ -286,8 +286,8 @@ struct Cached {
     /// store's entry, every dictionary id the TBox holds is below it (a private version's
     /// own entry may also hold its overlay's own ids, at or past it).
     bound: u64,
-    /// The schema without its memberships, in every graph ([`read_core`]): what a new
-    /// snapshot's must equal for the entry to stand. Equality is linear in its size, as
+    /// The schema without its memberships, in the reader's graphs ([`read_core`]): what a
+    /// new snapshot's must equal for the entry to stand. Equality is linear in its size, as
     /// hashing was; a hash collision must never select another TBox.
     core: Box<[nrese_owl::Statement]>,
     /// The class expressions `core` makes, sorted.
@@ -304,20 +304,12 @@ struct Cached {
 }
 
 impl Cached {
-    /// The schema it was compiled from: `core` in the reader's graphs, with the members.
+    /// The schema it was compiled from: `core`, with the members.
     #[cfg(test)]
     fn schema(&self, snapshot: &Snapshot) -> Vec<nrese_owl::Statement> {
-        let core: Vec<nrese_owl::Statement> = self
-            .core
-            .iter()
-            .filter(|s| {
-                self.access
-                    .as_ref()
-                    .is_none_or(|a| a.allows_id(snapshot, TermId::from_raw(s.graph)))
-            })
-            .copied()
-            .collect();
-        with_members(&core, self.expressions.iter().map(|e| &self.members.of[e]))
+        with_members(snapshot, &self.core, &self.expressions, |e| {
+            self.members.of[&e]
+        })
     }
 }
 
@@ -552,6 +544,7 @@ impl QlRewriting {
             }
             if let Some(term) = hazard
                 .term()
+                .filter(|&id| !is_stand_in(id))
                 .and_then(|id| snapshot.decode(TermId::from_raw(id)))
             {
                 group.terms.push(match term {
@@ -591,8 +584,7 @@ impl QlRewriting {
         // from its memberships' asserted state to this one: its memberships are brought
         // forward by the noted changes, in place (P2-C1 probes, 8 Nov: rebuilding every
         // expression's took 188 us a snapshot, rescanning each touched one 1 us). What the
-        // schema keeps of an expression is one membership statement, the one a fresh read
-        // takes ([`member_of`]): each expression a change touches is read again, so the
+        // schema keeps of an expression is whether it has a member ([`member_of`]), so the
         // schema holds what a fresh read would.
         if let Some(i) = at {
             let c = &mut cached[i];
@@ -621,7 +613,7 @@ impl QlRewriting {
             rekey(state, c, members);
             return Arc::clone(&c.tbox);
         }
-        let tbox = self.compile_read(snapshot, &schema, access, &expressions, &members);
+        let tbox = self.compile_read(snapshot, &schema, &expressions, &members);
         admit(
             state,
             &mut cached,
@@ -686,9 +678,8 @@ impl QlRewriting {
                 .find(|c| schema.reuses(c, &members))
                 .map(|c| Arc::clone(&c.tbox))
         });
-        let tbox = reused.unwrap_or_else(|| {
-            self.compile_read(snapshot, &schema, access, &expressions, &members)
-        });
+        let tbox =
+            reused.unwrap_or_else(|| self.compile_read(snapshot, &schema, &expressions, &members));
         let mut entries = mine.entries.lock().unwrap_or_else(|p| p.into_inner());
         if let Some(installed) = exact(&entries) {
             return installed;
@@ -702,22 +693,17 @@ impl QlRewriting {
         tbox
     }
 
-    /// The TBox of a schema read afresh: `schema`'s core in the reader's graphs, with
-    /// `members`.
+    /// The TBox of a schema read afresh: `schema`'s core with `members`.
     fn compile_read(
         &self,
         snapshot: &Snapshot,
         schema: &Schema,
-        access: Option<&GraphAccess>,
         expressions: &[u64],
         members: &Members,
     ) -> Arc<Tbox> {
         #[cfg(test)]
         building();
-        let statements = with_members(
-            &reader_core(snapshot, &schema.core, access),
-            expressions.iter().map(|e| &members.of[e]),
-        );
+        let statements = with_members(snapshot, &schema.core, expressions, |e| members.of[&e]);
         Arc::new(compile(
             snapshot,
             &statements,
@@ -729,10 +715,10 @@ impl QlRewriting {
 
     /// Brings entry `c`'s memberships forward to the published snapshot `state` gives, by
     /// the noted `changes`, in commit order: each change to an expression is replayed on
-    /// the membership the entry holds ([`replay`]), and an expression whose held member is
-    /// removed is read again, once, as a fresh read reads it ([`member_of`]). The TBox is
-    /// compiled again where the membership statement it holds changed, the compiler reading
-    /// that statement (design §7). Its `thing`, equality flag and `core` are the snapshot's.
+    /// whether the entry holds it present ([`replay`]), and an expression a member is
+    /// removed from is read again, once, as a fresh read reads it ([`member_of`]). The TBox
+    /// is compiled again where an expression's presence changed (design §7). Its `thing`,
+    /// equality flag and `core` are the snapshot's.
     fn bring_forward(
         &self,
         state: &SharedState<'_>,
@@ -745,10 +731,10 @@ impl QlRewriting {
         let keep = |graph: u64| {
             access.is_none_or(|access| access.allows_id(snapshot, TermId::from_raw(graph)))
         };
-        // Each expression of the core the changes touch, with what a fresh read takes after
-        // them, `None` where only a scan says; a change to any other node is nothing the
-        // schema reads.
-        let mut replayed: HashMap<u64, Option<Member>> = HashMap::new();
+        // Each expression of the core the changes touch, with whether a fresh read finds it
+        // present after them, `None` where only a scan says; a change to any other node is
+        // nothing the schema reads.
+        let mut replayed: HashMap<u64, Option<bool>> = HashMap::new();
         for change in &changes {
             let node = change.statement.triple[2];
             let Some(&held) = c.members.of.get(&node) else {
@@ -758,15 +744,15 @@ impl QlRewriting {
             count(&EXPRESSIONS_WALKED, 1);
             let next = match replayed.get(&node) {
                 Some(None) => continue,
-                Some(&Some(now)) => replay(snapshot, now, change, &keep),
-                None => replay(snapshot, held, change, &keep),
+                Some(&Some(now)) => replay(now, change, &keep),
+                None => replay(held, change, &keep),
             };
             replayed.insert(node, next);
         }
         // Read and compiled first, then written: a read that fails on the way (a panic the
         // server isolates) leaves the entry as it found it, never keyed to a TBox of other
         // memberships.
-        let read: HashMap<u64, Member> = replayed
+        let read: HashMap<u64, bool> = replayed
             .into_iter()
             .map(|(node, next)| {
                 (
@@ -775,17 +761,11 @@ impl QlRewriting {
                 )
             })
             .collect();
-        // The membership statements are what the TBox reads of the memberships (design §7).
-        let changed = read.iter().any(|(node, next)| {
-            c.members.of[node].map(|k| k.statement) != next.map(|k| k.statement)
-        });
+        let changed = read.iter().any(|(node, next)| c.members.of[node] != *next);
         let tbox = changed.then(|| {
-            let statements = with_members(
-                &reader_core(snapshot, core, access),
-                c.expressions
-                    .iter()
-                    .map(|e| read.get(e).unwrap_or(&c.members.of[e])),
-            );
+            let statements = with_members(snapshot, core, &c.expressions, |e| {
+                *read.get(&e).unwrap_or(&c.members.of[&e])
+            });
             Arc::new(compile(
                 snapshot,
                 &statements,
@@ -927,19 +907,18 @@ impl Schema {
             thing: snapshot
                 .lookup(nrese_rdf::vocab::owl::THING.into())
                 .map(TermId::raw),
-            core: read_core(snapshot),
+            core: read_core(snapshot, access),
             equality: has_equality(snapshot, access),
         }
     }
 
     /// Whether entry `c`'s TBox is this schema's with `members`: what the TBox reads of
-    /// them is each expression's membership statement (design §7, [`Kept`]), whose
-    /// individual decides the order of the axioms and so what a warning names.
+    /// them is which expressions have one (design §7, [`with_members`]).
     fn reuses(&self, c: &Cached, members: &Members) -> bool {
         c.thing == self.thing
             && c.equality == self.equality
             && *c.core == *self.core
-            && present(&c.members.of) == present(&members.of)
+            && c.members.of == members.of
     }
 
     fn entry(
@@ -1016,18 +995,6 @@ fn admit(state: &SharedState<'_>, cached: &mut Vec<Cached>, at: Option<usize>, e
     });
 }
 
-/// `core` in the graphs `access` admits.
-fn reader_core(
-    snapshot: &Snapshot,
-    core: &[nrese_owl::Statement],
-    access: Option<&GraphAccess>,
-) -> Vec<nrese_owl::Statement> {
-    core.iter()
-        .filter(|s| access.is_none_or(|a| a.allows_id(snapshot, TermId::from_raw(s.graph))))
-        .copied()
-        .collect()
-}
-
 /// Whether the schema's readable graphs assert an equality of individuals (`owl:sameAs`).
 fn has_equality(snapshot: &Snapshot, access: Option<&GraphAccess>) -> bool {
     iri(snapshot, OWL, "sameAs").is_some_and(|same_as| {
@@ -1043,17 +1010,6 @@ fn has_equality(snapshot: &Snapshot, access: Option<&GraphAccess>) -> bool {
             )
             .any(|quad| access.is_none_or(|a| a.allows_id(snapshot, quad.graph)))
     })
-}
-
-/// The expressions with a member in `of`, sorted, each with its membership statement: what
-/// the TBox reads of the memberships.
-fn present(of: &HashMap<u64, Member>) -> Vec<(u64, nrese_owl::Statement)> {
-    let mut out: Vec<(u64, nrese_owl::Statement)> = of
-        .iter()
-        .filter_map(|(&e, m)| m.map(|k| (e, k.statement)))
-        .collect();
-    out.sort_unstable();
-    out
 }
 
 /// The membership changes `tx` makes: the `rdf:type` statements with a blank object it
@@ -1083,7 +1039,8 @@ fn touched_expressions(tx: &nrese_engine::Transaction<'_>) -> Option<Vec<Members
             }
         }
     }
-    // Removals first: a commit that replaces the kept member reads it again once.
+    // Removals first; the order changes no presence, since a removal in a graph the reader
+    // reads has the expression read again whatever follows ([`replay`]).
     out.sort_by_key(|c| c.added);
     Some(out)
 }
@@ -1097,15 +1054,14 @@ fn named(snapshot: &Snapshot, iri: &str) -> Option<TermId> {
 }
 
 /// The asserted statements of the schema, in every graph, sorted: the schema properties',
-/// the declarations', the cells of the lists they name, and per class expression one
-/// statement of an individual in it, from a graph `keep` admits.
+/// the declarations', the cells of the lists they name, and per class expression with a
+/// member in a graph `keep` admits, a stand-in's membership ([`with_members`]).
 fn schema_statements(snapshot: &Snapshot, keep: &dyn Fn(u64) -> bool) -> Vec<nrese_owl::Statement> {
-    let core = read_core(snapshot);
-    let members: Vec<Member> = expressions_of(snapshot, &core)
-        .iter()
-        .map(|&node| member_of(snapshot, node, keep))
-        .collect();
-    with_members(&core, members.iter())
+    let core = read_core(snapshot, None);
+    let expressions = expressions_of(snapshot, &core);
+    with_members(snapshot, &core, &expressions, |e| {
+        member_of(snapshot, e, keep)
+    })
 }
 
 #[cfg(any(test, all(feature = "witness", debug_assertions)))]
@@ -1154,72 +1110,27 @@ fn building() {
     });
 }
 
-/// What an expression's membership is ([`schema_statements`]): one statement, or none.
-type Member = Option<Kept>;
-
-/// An expression's kept membership: its statement, and whether the OWL reader reads it. One
-/// it leaves out, a reserved name's, is kept only where the expression has no other, so
-/// that the reader reports it (`Reserved`) and what rests on the expression is not claimed
-/// complete.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct Kept {
-    statement: nrese_owl::Statement,
-    read: bool,
-}
-
-impl Kept {
-    fn of(snapshot: &Snapshot, statement: nrese_owl::Statement) -> Self {
-        let read = !reserved_individual(snapshot, &statement);
-        Self { statement, read }
-    }
-
-    /// Of two memberships, a fresh read takes the lower ([`member_of`]): one the OWL reader
-    /// reads before a reserved name's, then the first in [`MEMBER_ORDER`].
-    fn precedence(&self) -> (bool, [u64; 4]) {
-        let [s, p, o] = self.statement.triple;
-        let components = [s, p, o, self.statement.graph];
-        (!self.read, MEMBER_ORDER.order().map(|i| components[i]))
+/// Whether a fresh read finds an expression present ([`member_of`]) after `change`, from
+/// `now`, whether it was before; `None` where only a scan says: a member removed. A member
+/// in a graph `keep` leaves out changes nothing; an added one makes it present.
+fn replay(now: bool, change: &MembershipChange, keep: &dyn Fn(u64) -> bool) -> Option<bool> {
+    match (keep(change.statement.graph), change.added) {
+        (false, _) => Some(now),
+        (true, true) => Some(true),
+        (true, false) => None,
     }
 }
 
-/// The order [`member_of`] meets an expression's members in: its scan of `(?, rdf:type,
-/// expression, any graph)` is sorted by this permutation's key, so by individual, then by
-/// graph.
-const MEMBER_ORDER: Permutation = Permutation::Posg;
-
-/// What a fresh read takes of an expression's members ([`member_of`]) after `change`, from
-/// `now`, what it took before; `None` where only a scan says: the member taken removed, or
-/// a member removed where none was taken. A member in a graph `keep` leaves out changes
-/// nothing; an added one is taken where it comes first ([`Kept::precedence`]); another
-/// one removed leaves the one taken.
-fn replay(
-    snapshot: &Snapshot,
-    now: Member,
-    change: &MembershipChange,
-    keep: &dyn Fn(u64) -> bool,
-) -> Option<Member> {
-    if !keep(change.statement.graph) {
-        return Some(now);
-    }
-    match (change.added, now) {
-        (true, _) => {
-            let added = Kept::of(snapshot, change.statement);
-            Some(now.into_iter().chain([added]).min_by_key(Kept::precedence))
-        }
-        (false, Some(now)) if now.statement != change.statement => Some(Some(now)),
-        (false, _) => None,
-    }
-}
-
-/// The schema without its memberships, sorted, in every graph; and the class expressions
-/// its statements make (blank subjects of a restriction's or a set operator's property),
-/// sorted.
-fn read_core(snapshot: &Snapshot) -> Vec<nrese_owl::Statement> {
+/// The schema without its memberships, sorted, in the graphs `access` admits (`None`:
+/// every graph): the schema properties', the declarations', and the cells of the lists
+/// they name, along every `rdf:rest` of each cell.
+fn read_core(snapshot: &Snapshot, access: Option<&GraphAccess>) -> Vec<nrese_owl::Statement> {
     let mut out = Vec::new();
     let scan = |pattern: QuadPattern, out: &mut Vec<nrese_owl::Statement>| {
         out.extend(
             snapshot
                 .quads_for_pattern_in(ReadModel::Asserted, &pattern)
+                .filter(|q| access.is_none_or(|a| a.allows_id(snapshot, q.graph)))
                 .map(|q| nrese_owl::Statement {
                     triple: [q.subject.raw(), q.predicate.raw(), q.object.raw()],
                     graph: q.graph.raw(),
@@ -1241,10 +1152,12 @@ fn read_core(snapshot: &Snapshot) -> Vec<nrese_owl::Statement> {
             scan(pattern(rdf_type, Some(class)), &mut out);
         }
     }
-    // The lists: from each head, `rdf:first` and `rdf:rest` along the cells.
+    // The lists: from each head, `rdf:first` and every `rdf:rest` along the cells, so the
+    // mapping reads one set of statements whatever the cells' ids. Whichever of the two has
+    // an id: a graph the reader can't read may be all that gives the other one.
     let (first, rest) = (lookup(vocab::rdf::FIRST), lookup(vocab::rdf::REST));
-    if let (Some(first), Some(rest)) = (first, rest) {
-        let heads: Vec<u64> = LIST_IRIS
+    if first.is_some() || rest.is_some() {
+        let mut cells: Vec<u64> = LIST_IRIS
             .iter()
             .filter_map(|p| named(snapshot, p))
             .flat_map(|p| {
@@ -1254,28 +1167,23 @@ fn read_core(snapshot: &Snapshot) -> Vec<nrese_owl::Statement> {
             })
             .collect();
         let mut seen = std::collections::HashSet::new();
-        for head in heads {
-            let mut cell = head;
-            while TermId::from_raw(cell).kind() == nrese_engine::TermKind::BlankNode
-                && seen.insert(cell)
+        while let Some(cell) = cells.pop() {
+            if TermId::from_raw(cell).kind() != nrese_engine::TermKind::BlankNode
+                || !seen.insert(cell)
             {
-                let mut next = None;
-                for predicate in [first, rest] {
-                    let before = out.len();
-                    scan(
-                        QuadPattern {
-                            subject: Some(TermId::from_raw(cell)),
-                            ..pattern(predicate, None)
-                        },
-                        &mut out,
-                    );
-                    if predicate == rest {
-                        next = out[before..].first().map(|s| s.triple[2]);
-                    }
-                }
-                match next {
-                    Some(n) => cell = n,
-                    None => break,
+                continue;
+            }
+            for predicate in [first, rest].into_iter().flatten() {
+                let before = out.len();
+                scan(
+                    QuadPattern {
+                        subject: Some(TermId::from_raw(cell)),
+                        ..pattern(predicate, None)
+                    },
+                    &mut out,
+                );
+                if Some(predicate) == rest {
+                    cells.extend(out[before..].iter().map(|s| s.triple[2]));
                 }
             }
         }
@@ -1313,61 +1221,82 @@ fn expressions_of(snapshot: &Snapshot, core: &[nrese_owl::Statement]) -> Vec<u64
         .collect()
 }
 
-/// The membership the schema reads of class expression `node` (design §7: individuals
-/// asserted to be in it have anonymous individuals of their own): one `rdf:type`
-/// statement in a graph `keep` admits, the first in [`MEMBER_ORDER`] whose individual the
-/// OWL reader keeps; failing that, the first, a reserved name's (`rdf:type a _:e`), which
-/// the reader leaves out and reports ([`Kept`]); `None` without one. The statement itself
-/// reaches the compiled TBox (a warning names the first class assertion in axiom order), so
-/// a kept schema holds the one this picks ([`replay`]).
-fn member_of(snapshot: &Snapshot, node: u64, keep: &dyn Fn(u64) -> bool) -> Member {
+/// Whether class expression `node` has a member the schema reads (design §7: individuals
+/// asserted to be in it have anonymous individuals of their own): an `rdf:type` statement
+/// in a graph `keep` admits, the scan stopping at the first.
+fn member_of(snapshot: &Snapshot, node: u64, keep: &dyn Fn(u64) -> bool) -> bool {
     #[cfg(any(test, all(feature = "witness", debug_assertions)))]
     count(&MEMBER_SCANS, 1);
-    let rdf_type = iri(snapshot, RDF, "type")?;
-    let mut kept = snapshot
-        .scan_sorted_in(
-            ReadModel::Asserted,
-            &QuadPattern {
-                subject: None,
-                predicate: Some(rdf_type),
-                object: Some(TermId::from_raw(node)),
-                graph: GraphSelector::Any,
-            },
-            MEMBER_ORDER,
-        )
-        .expect("the asserted stack keeps POSG")
+    let Some(rdf_type) = iri(snapshot, RDF, "type") else {
+        return false;
+    };
+    let pattern = QuadPattern {
+        subject: None,
+        predicate: Some(rdf_type),
+        object: Some(TermId::from_raw(node)),
+        graph: GraphSelector::Any,
+    };
+    snapshot
+        .quads_for_pattern_in(ReadModel::Asserted, &pattern)
         .inspect(|_| {
             #[cfg(any(test, all(feature = "witness", debug_assertions)))]
             count(&MEMBER_ROWS, 1);
         })
-        .map(|q| nrese_owl::Statement {
-            triple: [q.subject.raw(), q.predicate.raw(), q.object.raw()],
-            graph: q.graph.raw(),
-        })
-        .filter(|s| keep(s.graph))
-        .map(|s| Kept::of(snapshot, s));
-    let first = kept.next()?;
-    match first.read {
-        true => Some(first),
-        false => Some(kept.find(|k| k.read).unwrap_or(first)),
+        .any(|q| keep(q.graph.raw()))
+}
+
+/// The last blank node id.
+const BLANK_TOP: u64 = TermId::kind_range(nrese_engine::TermKind::BlankNode)
+    .1
+    .raw();
+
+/// Below the stand-in individuals' ids, the `i`-th expression's `STAND_IN + 1 + i`, the
+/// top 2^32 of the blank node ids. None is a stored term's: a blank node's id holds its
+/// index in the dictionary, or in a private snapshot's own terms, which count up from the
+/// dictionary's length, so reaching them takes 2^60 - 2^32 terms.
+const STAND_IN: u64 = BLANK_TOP - (1 << 32);
+
+/// Whether `id` is a stand-in individual's ([`with_members`]), which no store holds: its
+/// text is a blank node's, [`nrese_owl::BLANK_NODE`], never decoded.
+pub(crate) fn is_stand_in(id: u64) -> bool {
+    id > STAND_IN && id <= BLANK_TOP
+}
+
+/// How a reason names term `t` of `snapshot` ([`reader_text`]), a stand-in individual
+/// ([`is_stand_in`]) included.
+pub(crate) fn name(snapshot: &Snapshot, t: u64) -> String {
+    match is_stand_in(t) {
+        true => nrese_owl::BLANK_NODE.to_owned(),
+        false => (snapshot.decode(TermId::from_raw(t))).map_or_else(
+            || nrese_owl::UNREADABLE.to_owned(),
+            |t| reader_text(t.as_ref()),
+        ),
     }
 }
 
-/// Whether membership `statement`'s individual is a reserved name there, which the OWL reader
-/// leaves out with the membership (`Reserved`), `owl:Thing` and the other five included.
-fn reserved_individual(snapshot: &Snapshot, statement: &nrese_owl::Statement) -> bool {
-    matches!(snapshot.decode(TermId::from_raw(statement.triple[0])),
-        Some(Term::NamedNode(n)) if nrese_owl::diagnostics::reserved_as_individual(n.as_str()))
-}
-
-/// `core` with the memberships `members`, sorted: the schema the TBox is compiled from.
-fn with_members<'a>(
+/// `core` with a membership of each of `expressions` that is `present`, sorted: the schema
+/// the TBox is compiled from. The membership is a stand-in's, one individual per expression
+/// ([`is_stand_in`]), not a member's: the TBox reads only that the expression has one, the
+/// same whichever members it has and in whatever order their ids are.
+fn with_members(
+    snapshot: &Snapshot,
     core: &[nrese_owl::Statement],
-    members: impl Iterator<Item = &'a Member>,
+    expressions: &[u64],
+    present: impl Fn(u64) -> bool,
 ) -> Vec<nrese_owl::Statement> {
     let mut out = core.to_vec();
     let before = out.len();
-    out.extend(members.flatten().map(|k| k.statement));
+    if let Some(rdf_type) = iri(snapshot, RDF, "type") {
+        let had = expressions.iter().enumerate().filter(|&(_, &e)| present(e));
+        out.extend(had.map(|(i, &e)| {
+            // Past 2^32 expressions an id would leave the blank nodes' range.
+            let i = u32::try_from(i).expect("at most 2^32 class expressions");
+            nrese_owl::Statement {
+                triple: [STAND_IN + 1 + u64::from(i), rdf_type.raw(), e],
+                graph: TermId::DEFAULT_GRAPH.raw(),
+            }
+        }));
+    }
     #[cfg(any(test, all(feature = "witness", debug_assertions)))]
     count(&MEMBERS_WRITTEN, out.len() - before);
     #[cfg(not(any(test, all(feature = "witness", debug_assertions))))]
@@ -1380,6 +1309,13 @@ fn with_members<'a>(
 /// The snapshot's terms, as the mapping reads them.
 struct SnapshotTerms<'a>(&'a Snapshot);
 
+impl SnapshotTerms<'_> {
+    /// The term `term` is; nothing for a stand-in individual, a blank node no store holds.
+    fn decode(&self, term: nrese_owl::Term) -> Option<Term> {
+        (!is_stand_in(term)).then(|| self.0.decode(TermId::from_raw(term)))?
+    }
+}
+
 impl nrese_owl::Terms for SnapshotTerms<'_> {
     fn kind(&self, term: nrese_owl::Term) -> nrese_owl::TermKind {
         match TermId::from_raw(term).kind() {
@@ -1390,7 +1326,7 @@ impl nrese_owl::Terms for SnapshotTerms<'_> {
     }
 
     fn lexical(&self, term: nrese_owl::Term) -> Option<String> {
-        match self.0.decode(TermId::from_raw(term))? {
+        match self.decode(term)? {
             Term::Literal(l) => Some(l.value().to_owned()),
             _ => None,
         }
@@ -1403,14 +1339,14 @@ impl nrese_owl::Terms for SnapshotTerms<'_> {
     }
 
     fn datatype(&self, term: nrese_owl::Term) -> Option<String> {
-        match self.0.decode(TermId::from_raw(term))? {
+        match self.decode(term)? {
             Term::Literal(l) => Some(l.datatype().as_str().to_owned()),
             _ => None,
         }
     }
 
     fn iri_text(&self, term: nrese_owl::Term) -> Option<String> {
-        match self.0.decode(TermId::from_raw(term))? {
+        match self.decode(term)? {
             Term::NamedNode(n) => Some(n.into_string()),
             _ => None,
         }
@@ -1419,8 +1355,10 @@ impl nrese_owl::Terms for SnapshotTerms<'_> {
 
 impl nrese_owl::QlTerms for SnapshotTerms<'_> {
     fn text(&self, term: nrese_owl::Term) -> Option<String> {
-        let term = self.0.decode(TermId::from_raw(term))?;
-        Some(text::reader_text(term.as_ref()))
+        if is_stand_in(term) {
+            return Some(nrese_owl::BLANK_NODE.to_owned());
+        }
+        Some(text::reader_text(self.decode(term)?.as_ref()))
     }
 }
 

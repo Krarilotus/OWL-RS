@@ -903,8 +903,8 @@ fn hazards_with_rules(
                 // the load order changes; the least such axiom's is the global one.
                 if !(rl && crate::profile::rl_super(o, *c)) {
                     // Chosen once per expression: its members share it. An expression with
-                    // no class or property names no individual either: which member the
-                    // schema read keeps follows the load order.
+                    // no class or property names no individual either: the schema read hands
+                    // over no member, only that one exists.
                     let hazard = *asserted_by_expr.entry(*c).or_insert_with(|| {
                         o.least(expr_terms(*c))
                             .map_or(Hazard::OutsideProfileAnonymous, |t| outside_profile(o, t))

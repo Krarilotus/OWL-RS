@@ -70,8 +70,8 @@ fn update(pipeline: &MutationPipeline, text: &str) {
 /// One compile per schema, not per write: with 20 generating restrictions `:Bi ⊑ ∃:Si.:A`
 /// of three members each, written through a pipeline with the owl2-ql reasoner (its commits
 /// maintain the closure), the first read walks every expression and compiles once. After a commit
-/// adding a member to one restriction that has members already (a new individual, after
-/// them in the store's order, so the membership the schema holds is unchanged), the next
+/// adding a member to one restriction that has members already (so the restriction is
+/// present as before, and the schema the TBox reads is unchanged), the next
 /// read walks that one change and compiles nothing; after a commit of an ordinary edge, it
 /// walks and compiles nothing. The answers stay `:b0` (`:B0 ⊑ ∃:S0.:A`): an individual
 /// asserted into the blank restriction is no answer the rewriting gives, only a warning.
@@ -131,8 +131,8 @@ fn a_maintained_commit_leaves_the_next_read_its_changes_alone_to_walk() {
 /// Each publication with no record of its changes is read afresh: after it, the next read's
 /// answers, claim and QL warning are those of a store opened on the same data. Over
 /// `:B0 ⊑ ∃:S0.:A` with `:b0 a :B0`, and `rdf:List` the only member of the intersection of
-/// `:C` and `:D` (a reserved name the reader leaves out: the warning), each read warm first,
-/// under owl2-ql:
+/// `:C` and `:D` (a member of an expression outside the profile: the warning), each read
+/// warm first, under owl2-ql:
 /// - a bulk load appending `:B1 ⊑ :B0`, `:b1 a :B1`, then the closure rebuilt;
 /// - a write the rules don't maintain (none registered) deleting `rdf:List`'s membership,
 ///   then the closure rebuilt;

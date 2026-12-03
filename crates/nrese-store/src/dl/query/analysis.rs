@@ -488,7 +488,7 @@ pub(super) fn compared_values(query: &Query) -> SpellingComparisons {
                 let mut reads = Vec::new();
                 path_reads(path, &mut reads);
                 let mut through: Vec<_> = reads.into_iter().map(|(p, _)| p).collect();
-                let can_stop_at_start = zero(path);
+                let can_stop_at_start = path.can_match_zero();
                 let can_step_back = reversed(path);
                 if can_stop_at_start {
                     through = vec![None];
@@ -589,20 +589,6 @@ pub(super) fn compared_values(query: &Query) -> SpellingComparisons {
     compared.extend(marks);
     compared.sort();
     compared
-}
-
-/// Whether `path` can match zero steps (`*`, `?`, a sequence of such, an alternative with
-/// one): it then pairs every term of the graph with itself, data values included, whatever
-/// its predicates hold.
-fn zero(path: &PropertyPathExpression) -> bool {
-    use PropertyPathExpression as P;
-    match path {
-        P::ZeroOrMore(_) | P::ZeroOrOne(_) => true,
-        P::NamedNode(_) | P::NegatedPropertySet(_) => false,
-        P::Reverse(p) | P::OneOrMore(p) => zero(p),
-        P::Sequence(paths) => paths.iter().all(zero),
-        P::Alternative(paths) => paths.iter().any(zero),
-    }
 }
 
 /// Whether `path` has a reversed step (`^p`, `!(^p)`) anywhere, under `*`, `+`, `?`, `|` or
