@@ -140,6 +140,20 @@ pub struct Evaluator {
     canonical: Option<super::canonical::Names>,
 }
 
+/// A triple term of `subject`, `predicate` and `object`, or the refusal where it would nest
+/// past the ceiling ([`nrese_rdf::MAX_TRIPLE_TERM_DEPTH`]): counted along its object,
+/// without recursion, before it is built. A query takes the refusal as an expression error;
+/// an update's template refuses the update whole. The store's own limit is the store's.
+pub(super) fn triple_within(
+    subject: nrese_rdf::NamedOrBlankNode,
+    predicate: nrese_rdf::NamedNode,
+    object: Term,
+) -> Result<Term, nrese_rdf::TermTooDeep> {
+    let depth = 1 + nrese_rdf::triple_depth(object.as_ref());
+    nrese_rdf::check_triple_depth(depth, nrese_rdf::MAX_TRIPLE_TERM_DEPTH)?;
+    Ok(nrese_rdf::Triple::new(subject, predicate, object).into())
+}
+
 thread_local! {
     /// The solution an expression is evaluated for ([`Evaluator::in_solution`]).
     static SOLUTION: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
@@ -707,7 +721,8 @@ impl Evaluator {
                 let Term::NamedNode(predicate) = arg(1)? else {
                     return None;
                 };
-                Some(nrese_rdf::Triple::new(subject, predicate, arg(2)?).into())
+                // Past the ceiling, an error as any ill-formed `TRIPLE()`: never built.
+                triple_within(subject, predicate, arg(2)?).ok()
             }
             Function::Subject => match arg(0)? {
                 Term::Triple(t) => Some(Term::from(t.subject)),

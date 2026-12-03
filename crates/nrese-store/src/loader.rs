@@ -37,7 +37,8 @@ pub(crate) fn preload_ontology(
         GraphName::DefaultGraph,
         BlankNodes::AsWritten,
         |quad| {
-            tx.insert(quad);
+            // A term nested past the store's limit fails the opening.
+            tx.try_insert(quad)?;
             Ok(())
         },
     )?;

@@ -55,4 +55,9 @@ pub enum EngineError {
         "the log holds no records after revision {oldest} that were asked for; start from an image"
     )]
     LogTruncated { oldest: u64 },
+    /// A triple term nested deeper than the engine's limit
+    /// ([`crate::EngineConfig::max_triple_term_depth`]): refused before anything of it was
+    /// interned or written.
+    #[error(transparent)]
+    TermTooDeep(#[from] nrese_rdf::TermTooDeep),
 }

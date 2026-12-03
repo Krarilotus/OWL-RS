@@ -2262,3 +2262,65 @@ fn a_shapes_change_that_swaps_two_filled_messages_introduces_nothing() {
         introduced.results
     );
 }
+
+/// A query's result as deep as triple-term nesting may go ([`nrese_rdf::MAX_TRIPLE_TERM_DEPTH`]),
+/// holding a fresh blank node at its innermost level, is keyed for comparison level by level:
+/// a change of the shapes that leaves the constraint as it was introduces nothing, on threads
+/// of 2 MiB and of 1 MiB of stack.
+#[test]
+fn a_result_at_the_nesting_ceiling_is_keyed_on_a_small_stack() {
+    for stack in [2 << 20, 1 << 20] {
+        keyed_on_a_stack_of(stack);
+    }
+}
+
+fn keyed_on_a_stack_of(stack: usize) {
+    std::thread::Builder::new()
+        .stack_size(stack)
+        .spawn(|| {
+            let mut binds = String::from(
+                "BIND(TRIPLE(BNODE(), <http://example.com/p>, <http://example.com/o>) AS ?v1)",
+            );
+            for level in 2..=nrese_rdf::MAX_TRIPLE_TERM_DEPTH {
+                binds += &format!(
+                    " BIND(TRIPLE(<http://example.com/s>, <http://example.com/p>, ?v{}) AS ?v{level})",
+                    level - 1
+                );
+            }
+            let select = format!(
+                "SELECT $this (?v{} AS ?value) WHERE {{ {binds} }}",
+                nrese_rdf::MAX_TRIPLE_TERM_DEPTH
+            );
+            let shapes = format!(
+                "ex:S a sh:NodeShape ; sh:targetNode ex:a ; sh:sparql ex:Q .
+                 ex:Q sh:select '''{select}''' ."
+            );
+            let store = engine("ex:b ex:q ex:c .", &shapes);
+            let before = store.snapshot();
+            let shapes_before = compiled(&before);
+            let mut tx = store.transaction();
+            // A change of the shapes that leaves the constraint as it was.
+            tx.insert(QuadRef::new(
+                NamedNodeRef::new_unchecked("http://example.com/S"),
+                NamedNodeRef::new_unchecked("http://www.w3.org/2000/01/rdf-schema#comment"),
+                nrese_rdf::LiteralRef::new_simple_literal("annotated"),
+                GraphNameRef::from(NamedNodeRef::new_unchecked(SHAPES_GRAPH)),
+            ));
+            let after = tx.pending_snapshot();
+            let shapes_after = compile(&after, shapes_selection(&before)).expect("shapes");
+            let report = nrese_shacl::validate_shapes_change(
+                &before,
+                Some(&shapes_before),
+                &after,
+                &shapes_after,
+                DEFAULT,
+                &Resources::default(),
+            )
+            .expect("nothing stops it");
+            assert!(report.failures.is_empty(), "{:?}", report.failures);
+            assert!(report.results.is_empty(), "{:?}", report.results);
+        })
+        .expect("a thread")
+        .join()
+        .unwrap_or_else(|_| panic!("the validation on {stack} bytes of stack ends"));
+}

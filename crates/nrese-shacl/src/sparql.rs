@@ -347,7 +347,8 @@ pub(crate) enum Outcome<'a> {
 /// Why a check has no outcome.
 pub(crate) enum Problem {
     /// The validation's resources stopped the query: the cancellation fired, or the envelope
-    /// refused a charge. No verdict on the data: the whole validation stops with it.
+    /// refused a charge; or the query would build a triple term nested past the limit, a
+    /// refusal as a memory limit is. No verdict on the data: the whole validation stops with it.
     Stopped(QueryEvaluationError),
     /// The check couldn't be evaluated: a failure of this constraint.
     Failed(String),
@@ -362,9 +363,9 @@ impl From<String> for Problem {
 impl From<QueryEvaluationError> for Problem {
     fn from(error: QueryEvaluationError) -> Self {
         match error {
-            QueryEvaluationError::Cancelled | QueryEvaluationError::MemoryLimit(_) => {
-                Self::Stopped(error)
-            }
+            QueryEvaluationError::Cancelled
+            | QueryEvaluationError::MemoryLimit(_)
+            | QueryEvaluationError::TermTooDeep(_) => Self::Stopped(error),
             other => Self::Failed(other.to_string()),
         }
     }

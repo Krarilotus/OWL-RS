@@ -10,6 +10,7 @@ use super::equality::{
 };
 use super::statistics::Statistics;
 use super::{ReadModel, Stack, Version, VersionData, Watch, WatchedRef};
+use crate::error::{EngineError, EngineResult};
 use crate::index::{IndexVersion, QuadScan};
 use crate::quad::{AccessPlan, EncodedQuad, GraphSelector, Permutation, QuadPattern};
 use crate::term::resolve::Vocabulary;
@@ -1525,6 +1526,20 @@ impl Snapshot {
     /// terms the dictionary doesn't have. Those readers refuse or skip it.
     pub(crate) fn shared_dictionary(&self) -> Option<&Arc<Dictionary>> {
         self.vocabulary.dictionary()
+    }
+
+    /// How deep the triple term `id` nests, counted by reading at most `limit + 1` keys
+    /// ([`Dictionary::triple_depth_within`]); 0 for a term that isn't a triple term. A private
+    /// snapshot walks its own entries' keys the same way.
+    pub fn triple_depth_within(&self, id: TermId, limit: usize) -> EngineResult<usize> {
+        match &self.vocabulary {
+            Vocabulary::Private(view) => view.triple_depth_within(id, limit),
+            Vocabulary::Shared(dictionary) if id.payload() < self.version.dictionary_len => {
+                dictionary.triple_depth_within(id, limit)
+            }
+            _ if id.kind() != crate::TermKind::Triple => Ok(0),
+            _ => Err(EngineError::UnknownTerm(id.raw())),
+        }
     }
 
     /// The dictionary under this snapshot's vocabulary, private or not, for what reads its

@@ -70,6 +70,10 @@ pub trait UpdateTarget: PendingWrite {
         source: &dyn ReadSource,
         budget: &Arc<Budget>,
     ) -> Result<Snapshot, QueryEvaluationError>;
+
+    /// Whether the transaction takes `term`, or the refusal of a term nested too deep, before
+    /// anything of it is interned.
+    fn check_term(&self, term: nrese_rdf::TermRef<'_>) -> Result<(), nrese_rdf::TermTooDeep>;
 }
 
 impl UpdateTarget for Transaction<'_> {
@@ -80,6 +84,10 @@ impl UpdateTarget for Transaction<'_> {
     ) -> Result<Snapshot, QueryEvaluationError> {
         source.state(self, budget)
     }
+
+    fn check_term(&self, term: nrese_rdf::TermRef<'_>) -> Result<(), nrese_rdf::TermTooDeep> {
+        Transaction::check_term(self, term)
+    }
 }
 
 impl UpdateTarget for PrivateTransaction<'_> {
@@ -89,6 +97,10 @@ impl UpdateTarget for PrivateTransaction<'_> {
         budget: &Arc<Budget>,
     ) -> Result<Snapshot, QueryEvaluationError> {
         source.private_state(self, budget)
+    }
+
+    fn check_term(&self, term: nrese_rdf::TermRef<'_>) -> Result<(), nrese_rdf::TermTooDeep> {
+        PrivateTransaction::check_term(self, term)
     }
 }
 
@@ -203,8 +215,12 @@ fn apply_operation<T: UpdateTarget>(
             // Blank nodes in INSERT DATA are fresh per request (SPARQL 1.1 Update §3.1.1).
             let mut fresh = HashMap::new();
             for quad in data {
+                // The graph first, so a refused one says nothing of what is held; the depth
+                // before the renaming walks the term level by level.
+                options.check_writable(&graph_name(&quad.graph_name))?;
+                tx.check_term(quad.object.as_ref())
+                    .map_err(QueryEvaluationError::TermTooDeep)?;
                 let quad = fresh_quad(quad, &mut fresh);
-                options.check_writable(&quad.graph_name)?;
                 tx.try_insert(quad.as_ref()).map_err(engine_refusal)?;
             }
         }

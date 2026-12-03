@@ -89,10 +89,14 @@ struct Skipping<'c, 'q> {
 
 impl Skipping<'_, '_> {
     /// `Ok` (quarantined) for a syntax error the parser reads on after, the error otherwise:
-    /// skipping one that ends its document would load its first part as the whole.
+    /// skipping one that ends its document would load its first part as the whole. A triple
+    /// term nested past the reader's limit is the bound's refusal, not a statement to skip.
     fn skip(&self, error: RdfParseError) -> StoreResult<()> {
         match error {
             error if error.ends_document() => Err(error.into()),
+            RdfParseError::Syntax(syntax) if syntax.term_too_deep().is_some() => {
+                Err(RdfParseError::Syntax(syntax).into())
+            }
             RdfParseError::Syntax(syntax) => self.collector.add(self.file, &syntax),
             error => Err(error.into()),
         }
@@ -399,7 +403,7 @@ impl<'a> Source<'a> {
                             }
                             (Err(error), None) => return Err(error.into()),
                         };
-                        batch.push(blank_nodes.scope(quad));
+                        batch.push(within_bound(load, blank_nodes, quad)?);
                         if batch.len() == BATCH {
                             parsed += batch.len() as u64;
                             let full = std::mem::replace(&mut batch, Vec::with_capacity(BATCH));
@@ -424,6 +428,21 @@ impl<'a> Source<'a> {
     }
 }
 
+/// `quad` in the load's blank-node scope, or the refusal of an object nesting a triple term
+/// too deep: past the ceiling before the recursive scoping, and past the load's limit on the
+/// scoped term the load takes (its invariant: a term held already is found by its scoped
+/// blank nodes). The load stops with it, never quarantined: nothing is skipped.
+fn within_bound(
+    load: &BulkLoad<'_>,
+    blank_nodes: &BlankNodeScope,
+    quad: Quad,
+) -> StoreResult<Quad> {
+    nrese_rdf::check_term_depth(quad.object.as_ref(), nrese_rdf::MAX_TRIPLE_TERM_DEPTH)?;
+    let quad = blank_nodes.scope(quad);
+    load.check_term(quad.object.as_ref())?;
+    Ok(quad)
+}
+
 /// Parses `quads` (a file's chunk `chunk`) in batches into `load` on the current thread,
 /// the batches numbered in order; returns the count.
 fn feed(
@@ -445,7 +464,7 @@ fn feed(
             }
             (Err(error), None) => return Err(error.into()),
         };
-        batch.push(blank_nodes.scope(quad));
+        batch.push(within_bound(load, blank_nodes, quad)?);
         if batch.len() == BATCH {
             load.add_at(chunk, number, &batch);
             number += 1;

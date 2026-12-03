@@ -149,6 +149,12 @@ impl IdTerm {
                 {
                     return Id::Error;
                 }
+                // A triple term that would nest past the ceiling is never built in a query: an
+                // error, as the general evaluator's `TRIPLE()` gives, never a stored absence.
+                let rest = nrese_rdf::MAX_TRIPLE_TERM_DEPTH - 1;
+                if o.kind() == TermKind::Triple && snapshot.triple_depth_within(o, rest).is_err() {
+                    return Id::Error;
+                }
                 snapshot.triple_term(s, p, o).map_or(Id::Absent, Id::Stored)
             }
         }

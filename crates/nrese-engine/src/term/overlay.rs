@@ -119,6 +119,16 @@ impl Overlay {
         self.start + self.suffix.lock().len()
     }
 
+    /// Whether `term` may be interned, or the refusal, as [`super::dictionary::check_held`]
+    /// decides against the dictionary's limit, a term this overlay or the dictionary holds
+    /// counting as held; its callers check before they intern
+    /// ([`crate::PrivateTransaction::try_intern`]).
+    pub(crate) fn check_term(&self, term: TermRef<'_>) -> Result<(), nrese_rdf::TermTooDeep> {
+        super::dictionary::check_held(term, self.dictionary.triple_depth_limit(), || {
+            self.lookup(term).is_some()
+        })
+    }
+
     /// The id of `term`: inline, the dictionary's below `start`, or this overlay's own, added
     /// if it is new. What it allocates is charged first. Refused, `term` is not added; a triple
     /// term's components interned before the refusal stay, each its own entry, charged (a later
@@ -417,6 +427,50 @@ impl OverlayView {
     /// Whether `other` is a view of the same overlay.
     pub(crate) fn same_overlay(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.overlay, &other.overlay)
+    }
+
+    /// How deep the triple term `id` nests, as [`Dictionary::triple_depth_within`] counts it:
+    /// this view's own entries walked by their keys, without recursion, each step's object an
+    /// earlier entry; at the first shared one the dictionary walks the rest.
+    pub(crate) fn triple_depth_within(
+        &self,
+        mut id: TermId,
+        limit: usize,
+    ) -> crate::error::EngineResult<usize> {
+        use crate::error::EngineError;
+        let mut depth = 0usize;
+        while id.kind() == crate::TermKind::Triple && self.is_own(id) {
+            let key = self.own_key(id).ok_or(EngineError::UnknownTerm(id.raw()))?;
+            let Some([_, _, object]) = super::dictionary::triple_ids(key) else {
+                return Err(EngineError::Corruption(format!(
+                    "private triple term {} has a key that isn't a triple term's",
+                    id.payload()
+                )));
+            };
+            depth += 1;
+            nrese_rdf::check_triple_depth(depth, limit)?;
+            if self.is_own(object) && object.payload() >= id.payload() {
+                return Err(EngineError::Corruption(format!(
+                    "private triple term {} names object {}, not an earlier entry",
+                    id.payload(),
+                    object.payload()
+                )));
+            }
+            id = object;
+        }
+        if id.kind() != crate::TermKind::Triple {
+            return Ok(depth);
+        }
+        match self.dictionary().triple_depth_within(id, limit - depth) {
+            Ok(below) => Ok(depth + below),
+            Err(EngineError::TermTooDeep(refused)) => {
+                Err(EngineError::TermTooDeep(nrese_rdf::TermTooDeep {
+                    depth: depth + refused.depth,
+                    limit,
+                }))
+            }
+            Err(error) => Err(error),
+        }
     }
 
     /// Own entry `id`'s key (a dictionary-kind id at or past `start`).

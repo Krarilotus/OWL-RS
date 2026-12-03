@@ -125,6 +125,11 @@ pub(super) fn parse_store_config(
             names::REASONING_SUPPORT_SETS,
             defaults.support_sets,
         )?,
+        max_triple_term_depth: super::env_values::parse_usize(
+            source,
+            names::MAX_TRIPLE_TERM_DEPTH,
+            defaults.max_triple_term_depth,
+        )?,
         verify_on_open: parse_bool(source, names::VERIFY_ON_OPEN, defaults.verify_on_open)?,
         map_checkpoints: parse_bool(source, names::MAP_CHECKPOINTS, defaults.map_checkpoints)?,
         checkpoint_after_wal_bytes: match source.get(names::CHECKPOINT_AFTER_WAL_BYTES) {

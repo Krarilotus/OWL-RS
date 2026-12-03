@@ -40,6 +40,10 @@ pub enum StoreError {
     /// (`From<EngineError>`).
     #[error("storage engine error: {0}")]
     Engine(#[source] EngineError),
+    /// A write would store a triple term nested deeper than the store's limit
+    /// (`rdf.max_triple_term_depth`): the request's error, nothing of it applied.
+    #[error(transparent)]
+    TermTooDeep(#[from] nrese_rdf::TermTooDeep),
     #[error("SPARQL syntax error: {0}")]
     SparqlSyntax(#[from] SparqlSyntaxError),
     #[error("SPARQL evaluation error: {0}")]
@@ -173,11 +177,13 @@ impl From<nrese_exec::BudgetExceeded> for StoreError {
 /// The engine refusing for memory is the request's memory error, as a query's or an update's
 /// is, so every transport answers it alike ([`StoreError::is_memory_limit`]): the pending
 /// changes' growth past the request's envelope (D16-039), and a private transaction's own
-/// terms past its budget (dictionary lifecycle V1). Any other engine error is the store's.
+/// terms past its budget (dictionary lifecycle V1). A term nested past the limit is the
+/// request's refusal too. Any other engine error is the store's.
 impl From<EngineError> for StoreError {
     fn from(error: EngineError) -> Self {
         match error {
             EngineError::MemoryLimit(exceeded) => exceeded.into(),
+            EngineError::TermTooDeep(refused) => Self::TermTooDeep(refused),
             error => Self::Engine(error),
         }
     }
@@ -246,6 +252,23 @@ impl StoreError {
         }
     }
 
+    /// The request would store or build a triple term nested deeper than the limit: refused
+    /// by the store, by a query or update, or by the reader of its input. A request error.
+    pub fn is_term_too_deep(&self) -> bool {
+        match self {
+            Self::TermTooDeep(_) => true,
+            Self::RdfParse(RdfParseError::Syntax(syntax))
+            | Self::FileParse {
+                source: RdfParseError::Syntax(syntax),
+                ..
+            } => syntax.term_too_deep().is_some(),
+            _ => matches!(
+                self.evaluation(),
+                Some(QueryEvaluationError::TermTooDeep(_))
+            ),
+        }
+    }
+
     /// The query needed more memory than its limit
     /// ([`SparqlQueryRequest::memory_limit`](crate::SparqlQueryRequest::memory_limit)). Not
     /// a refusal because the process's limit couldn't be read
@@ -299,6 +322,7 @@ impl StoreError {
             Self::SparqlSyntax(_)
             | Self::SparqlUpdate(_)
             | Self::InvalidGraphIri(_)
+            | Self::TermTooDeep(_)
             | Self::RdfParse(RdfParseError::Syntax(_))
             | Self::ShaclShapes(_)
             | Self::ShaclImportRefused

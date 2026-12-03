@@ -52,6 +52,11 @@ pub enum QueryEvaluationError {
     TooLarge(#[from] nrese_exec::RepresentationLimit),
     #[error("{0}")]
     Unexpected(String),
+    /// A write would store a triple term nested deeper than the store's limit: an update's
+    /// template filled past the ceiling, `INSERT DATA`, or the store's own check of a new
+    /// term. The update is refused whole, nothing applied. A query never gives it.
+    #[error(transparent)]
+    TermTooDeep(#[from] nrese_rdf::TermTooDeep),
 }
 
 impl From<nrese_engine::SearchRefused> for QueryEvaluationError {

@@ -128,14 +128,25 @@ impl<'e> BulkLoad<'e> {
     }
 
     /// Interns a program constant under the writer slot, before the load's prefix is
-    /// written. Use this when compiling rules for a rebuild over the prepared load.
+    /// written. Use this when compiling rules for a rebuild over the prepared load. Invariant:
+    /// `term` nests within the engine's triple-term limit ([`crate::Dictionary::intern`]).
     pub fn intern(&self, term: nrese_rdf::TermRef<'_>) -> crate::TermId {
         self.engine.shared.dictionary.intern(term)
     }
 
+    /// Whether this load takes a quad whose object is `term` ([`Self::add_at`]'s invariant),
+    /// or the refusal of a term nested too deep ([`crate::Dictionary::check_term`]).
+    pub fn check_term(&self, term: nrese_rdf::TermRef<'_>) -> Result<(), nrese_rdf::TermTooDeep> {
+        self.engine.shared.dictionary.check_term(term)
+    }
+
     /// Adds a batch of quads as the next of this load's own numbering (chunk 0): in the
-    /// order the calls come, which is the input's where one thread adds.
+    /// order the calls come, which is the input's where one thread adds. Invariant: as
+    /// [`Self::add_at`]'s, checked before the batch takes its number.
     pub fn add(&self, quads: &[Quad]) {
+        for quad in quads {
+            (self.engine.shared.dictionary).assert_within_bound(quad.object.as_ref());
+        }
         let batch = self
             .added
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -147,7 +158,15 @@ impl<'e> BulkLoad<'e> {
     /// `finish` in the order they first occur so, whatever the threads' order. Callable
     /// from several threads at once. Past the memory budget, it waits while the last
     /// chunk is spilled.
+    ///
+    /// Invariant: every quad's object is one [`Self::check_term`] takes; another is the
+    /// caller's error, a panic before anything of the batch is interned (the store's bulk
+    /// readers check each quad first).
     pub fn add_at(&self, chunk: u32, batch: u32, quads: &[Quad]) {
+        let dictionary = &self.engine.shared.dictionary;
+        for quad in quads {
+            dictionary.assert_within_bound(quad.object.as_ref());
+        }
         let mut scratch = self.scratch.lock().pop().unwrap_or_default();
         let encoded = self.engine.shared.dictionary.intern_quads_pending(
             quads,

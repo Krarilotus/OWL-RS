@@ -128,9 +128,18 @@ impl<'e> PrivateTransaction<'e> {
 
     /// The id of `term` in this transaction's vocabulary, added as its own if the base didn't
     /// have it. Refused ([`EngineError::MemoryLimit`]) where the budget has no room; a triple
-    /// term's components added before the refusal stay.
+    /// term's components added before the refusal stay. A term nesting past the engine's
+    /// triple-term limit is refused ([`EngineError::TermTooDeep`]) first, nothing of it added.
     pub fn try_intern(&self, term: TermRef<'_>) -> EngineResult<TermId> {
+        self.overlay.check_term(term)?;
         Ok(self.overlay.intern(term)?)
+    }
+
+    /// Whether this transaction takes `term` ([`Self::try_insert`]), or the refusal of a
+    /// term nested too deep ([`crate::Dictionary::check_term`]), before anything of it is
+    /// interned.
+    pub fn check_term(&self, term: TermRef<'_>) -> Result<(), nrese_rdf::TermTooDeep> {
+        self.overlay.check_term(term)
     }
 
     /// Asserts `quad`, its terms interned as [`Self::try_intern`] does; `false` if it was
@@ -138,6 +147,7 @@ impl<'e> PrivateTransaction<'e> {
     /// [`Self::try_insert_encoded`]'s; refused there, the terms interned for it stay, its own and
     /// charged, as a refused triple term's components do.
     pub fn try_insert(&mut self, quad: QuadRef<'_>) -> EngineResult<bool> {
+        self.overlay.check_term(quad.object)?;
         let encoded = self.overlay.intern_quad(quad)?;
         self.try_insert_encoded(encoded)
     }

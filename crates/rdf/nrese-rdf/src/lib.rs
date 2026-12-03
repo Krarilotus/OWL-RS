@@ -29,4 +29,7 @@ pub use term::{
     NamedNode, NamedNodeRef, NamedOrBlankNode, NamedOrBlankNodeRef, NotANodeError, Subject,
     SubjectRef, Term, TermParseError, TermRef, Variable,
 };
-pub use triple::{Quad, QuadRef, Triple, TripleRef};
+pub use triple::{
+    MAX_TRIPLE_TERM_DEPTH, Quad, QuadRef, TermTooDeep, Triple, TripleRef, check_term_depth,
+    check_triple_depth, triple_depth,
+};

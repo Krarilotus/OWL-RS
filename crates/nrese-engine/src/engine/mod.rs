@@ -122,6 +122,9 @@ pub struct EngineConfig {
     /// (its own, images, bulk loads') is charged within before it is allocated: one more
     /// can't spend what queries or another store's checkpoint hold. `None`: no limit.
     pub admission: Option<Arc<nrese_exec::SharedBudget>>,
+    /// The deepest a triple term this engine stores may nest: at most
+    /// [`nrese_rdf::MAX_TRIPLE_TERM_DEPTH`], the default; a store's setting may only lower it.
+    pub max_triple_term_depth: usize,
 }
 
 impl Default for EngineConfig {
@@ -131,6 +134,7 @@ impl Default for EngineConfig {
             background_maintenance: true,
             durability: DurabilityConfig::default(),
             admission: None,
+            max_triple_term_depth: nrese_rdf::MAX_TRIPLE_TERM_DEPTH,
         }
     }
 }
@@ -1124,6 +1128,7 @@ impl Engine {
         clock: u64,
     ) -> EngineResult<Self> {
         version.dictionary_len = dictionary.len();
+        dictionary.set_triple_depth_limit(config.max_triple_term_depth);
         let shared = Arc::new(Shared {
             dictionary,
             statistics: Arc::new(statistics::Statistics::for_engine()),
