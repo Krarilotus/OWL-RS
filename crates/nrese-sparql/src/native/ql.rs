@@ -123,7 +123,7 @@ pub(crate) struct DataCheck<'a> {
 /// The query pattern rewritten. `all_needed`: the query returns every variable it binds
 /// (SELECT's projection is in the pattern; CONSTRUCT and DESCRIBE read what they read);
 /// `set`: its answer is a set (ASK, CONSTRUCT, DESCRIBE); `access`: the graphs `tbox` was
-/// read from (`None`: every graph).
+/// read from (`None`: every graph); `stop`: the request's, which long reads poll.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn rewrite_query(
     pattern: &GraphPattern,
@@ -134,6 +134,7 @@ pub(crate) fn rewrite_query(
     set: bool,
     data: Option<&DataCheck<'_>>,
     access: Option<&GraphAccess>,
+    stop: Option<&crate::Resources>,
 ) -> (GraphPattern, QlReport) {
     let mut rewriter = Rewriter {
         tbox,
@@ -142,6 +143,7 @@ pub(crate) fn rewrite_query(
         budget: Budget::new(limits.query_work),
         data,
         access,
+        stop,
         unseen: std::cell::RefCell::new(Vec::new()),
         report: QlReport::default(),
     };
@@ -163,6 +165,7 @@ struct Rewriter<'a> {
     /// The graphs the reader's schema was read from (`None`: every graph): where a query
     /// predicate occurs for it ([`Self::occurs`]).
     access: Option<&'a GraphAccess>,
+    stop: Option<&'a crate::Resources>,
     /// Constants the query names that the store has no id for (an IRI no statement has):
     /// still individuals and classes the axioms speak of (`⊤ ⊑ A` makes `:zzz` an `A`).
     /// The `k`-th has the id `UNSEEN - k`, which no [`TermId`] has (tag 15 is no kind:
@@ -903,24 +906,32 @@ impl Rewriter<'_> {
                 .iter()
                 .any(|&p| self.snapshot.exists_in(model, &pattern(p, graph)))
         };
+        // A seek per graph the reader lists, the default graph first. A listed graph is
+        // checked against the exclusions alone: `allows` would scan the list again.
+        let listed = |a: &GraphAccess| {
+            (a.default_graph && in_graph(GraphSelector::Exact(TermId::DEFAULT_GRAPH)))
+                || a.graphs.iter().any(|g| {
+                    let out = a.excluded.contains(g)
+                        || a.excluded_prefixes.iter().any(|p| g.starts_with(p));
+                    !out && (self.snapshot)
+                        .lookup(nrese_rdf::NamedNodeRef::new_unchecked(g).into())
+                        .is_some_and(|g| in_graph(GraphSelector::Exact(g)))
+                })
+        };
         match self.access {
             None => in_graph(GraphSelector::Any),
-            // A seek per graph listed.
-            Some(a) if a.prefixes.is_empty() => {
-                (a.default_graph && in_graph(GraphSelector::Exact(TermId::DEFAULT_GRAPH)))
-                    || a.graphs.iter().filter(|g| a.allows(g)).any(|g| {
-                        let g = self
-                            .snapshot
-                            .lookup(nrese_rdf::NamedNodeRef::new_unchecked(g).into());
-                        g.is_some_and(|g| in_graph(GraphSelector::Exact(g)))
-                    })
-            }
-            // Graphs by prefix: each place scanned up to its first statement in one.
+            Some(a) if listed(a) => true,
+            Some(a) if a.prefixes.is_empty() => false,
+            // Graphs by prefix: each place scanned up to its first statement in one. A stopped
+            // request stops the scan as "occurs", and the query then ends with its error.
             Some(a) => places.iter().any(|&p| {
                 (self
                     .snapshot
                     .quads_for_pattern_in(model, &pattern(p, GraphSelector::Any)))
-                .any(|q| a.allows_id(self.snapshot, q.graph))
+                .any(|q| {
+                    self.stop.is_some_and(|s| s.check().is_err())
+                        || a.allows_id(self.snapshot, q.graph)
+                })
             }),
         }
     }

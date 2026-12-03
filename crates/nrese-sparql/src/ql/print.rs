@@ -135,6 +135,7 @@ pub fn print<V: ReadView>(
             set,
             None,
             None,
+            None,
         );
     // NRESE's own status goes with the printed query: the same answers, so the same
     // completeness. What only the printer can't write is below.
