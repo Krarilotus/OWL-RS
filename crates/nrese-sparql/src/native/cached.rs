@@ -27,6 +27,16 @@ use super::{Context, GraphScope, NativeResult, RangedScan, ScanPattern, Solution
 use crate::cache::{Claim, Key, Part, PinRequest, ResultCache};
 use crate::results::{CancellationToken, QueryEvaluationError};
 
+/// The computed terms a result's table holds, as a part numbers them: computed ids are the
+/// query's own, renumbered from 0 in the order the table first holds them.
+#[derive(Default)]
+struct Held {
+    /// Each one's position in the query's computed terms, in the part's order.
+    order: Vec<usize>,
+    /// Each held id's id in the part.
+    local: HashMap<u64, u64>,
+}
+
 /// The cache and what every key of a context starts with.
 pub(super) struct CacheScope {
     /// The cache the context's snapshot admits into: the store's for a published snapshot,
@@ -221,9 +231,13 @@ impl Context<'_> {
                 // On an error the claim is dropped: whoever waits computes it.
                 let solutions = self.eval_operator(pattern)?;
                 let cost = start.elapsed();
-                let part = (pin.is_some() || computing.wants(solutions.table.memory_bytes(), cost))
-                    .then(|| self.to_part(&solutions, &vars))
-                    .flatten();
+                // Weighed whole, its computed terms too, before any of them is copied; by its
+                // id table first, which no terms make lighter.
+                let wants = |bytes| pin.is_some() || computing.wants(bytes, cost);
+                let held = wants(solutions.table.memory_bytes()).then(|| self.held(&solutions));
+                let part = held
+                    .filter(|held| wants(self.part_bytes(&solutions, held)))
+                    .and_then(|held| self.to_part(&solutions, &vars, &held));
                 if pin.is_some() && part.is_none() {
                     return Err(QueryEvaluationError::Unexpected(
                         "the result has a column its key doesn't name; not pinned".to_owned(),
@@ -238,16 +252,41 @@ impl Context<'_> {
         }
     }
 
-    /// `solutions` as a part with variables by number (`vars`) and its computed terms by
-    /// position; `None` if it has a column the key doesn't number.
-    fn to_part(&self, solutions: &Solutions, vars: &[Variable]) -> Option<Part> {
+    /// The computed terms `solutions` holds ([`Held`]), found without copying any.
+    fn held(&self, solutions: &Solutions) -> Held {
+        let mut held = Held::default();
+        if self.computed.borrow().is_empty() {
+            return held;
+        }
+        for column in solutions.table.columns() {
+            for &id in column {
+                if let Some(index) = computed_index(id) {
+                    held.local.entry(id).or_insert_with(|| {
+                        held.order.push(index as usize);
+                        nrese_exec::computed_id(held.order.len() as u64 - 1)
+                    });
+                }
+            }
+        }
+        held
+    }
+
+    /// What `solutions` takes as a part, the computed terms it holds (`held`) included.
+    fn part_bytes(&self, solutions: &Solutions, held: &Held) -> usize {
+        let computed = self.computed.borrow();
+        let terms = held.order.iter().map(|&index| &computed[index]);
+        Part::bytes_of(&solutions.table, solutions.vars.len(), terms)
+    }
+
+    /// `solutions` as a part with variables by number (`vars`) and the computed terms it
+    /// holds (`held`) by position; `None` if it has a column the key doesn't number.
+    fn to_part(&self, solutions: &Solutions, vars: &[Variable], held: &Held) -> Option<Part> {
         let numbers = solutions
             .vars
             .iter()
             .map(|v| vars.iter().position(|w| w == v).map(|n| n as u32))
             .collect::<Option<Vec<u32>>>()?;
-        let computed = self.computed.borrow();
-        if computed.is_empty() {
+        if held.order.is_empty() {
             return Some(Part {
                 vars: numbers,
                 table: solutions.table.clone(),
@@ -255,9 +294,8 @@ impl Context<'_> {
                 computed: Vec::new(),
             });
         }
-        // Computed ids are the query's own: renumber those the table holds from 0.
-        let mut local: std::collections::HashMap<u64, u64> = std::collections::HashMap::new();
-        let mut terms = Vec::new();
+        let computed = self.computed.borrow();
+        let terms: Vec<_> = held.order.iter().map(|&i| computed[i].clone()).collect();
         let columns = solutions
             .table
             .columns()
@@ -265,13 +303,7 @@ impl Context<'_> {
             .map(|column| {
                 column
                     .iter()
-                    .map(|&id| match computed_index(id) {
-                        Some(index) => *local.entry(id).or_insert_with(|| {
-                            terms.push(computed[index as usize].clone());
-                            nrese_exec::computed_id(terms.len() as u64 - 1)
-                        }),
-                        None => id,
-                    })
+                    .map(|&id| held.local.get(&id).copied().unwrap_or(id))
                     .collect()
             })
             .collect();
@@ -653,16 +685,13 @@ impl Context<'_> {
         let Some((key, vars)) = keys.key(length) else {
             return;
         };
-        scope.cache.offer(
-            token,
-            &key.part,
-            solutions.table.memory_bytes(),
-            cost,
-            || {
-                let part = self.to_part(solutions, vars)?;
-                Some(crate::cache::Payload::Part(Arc::new(part)))
-            },
-        );
+        // Weighed whole, its computed terms too, before any of them is copied.
+        let held = self.held(solutions);
+        let bytes = self.part_bytes(solutions, &held);
+        scope.cache.offer(token, &key.part, bytes, cost, || {
+            let part = self.to_part(solutions, vars, &held)?;
+            Some(crate::cache::Payload::Part(Arc::new(part)))
+        });
     }
 }
 

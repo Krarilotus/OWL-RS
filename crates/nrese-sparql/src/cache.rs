@@ -145,13 +145,21 @@ pub(crate) struct Part {
 
 impl Part {
     fn bytes(&self) -> usize {
-        let computed: usize = self
-            .computed
-            .iter()
+        Self::bytes_of(&self.table, self.vars.len(), &self.computed)
+    }
+
+    /// What a part of `table`, `vars` variables and `computed` terms takes: the cache weighs
+    /// a part by it before the part is made (`native::cached`) and once it is.
+    pub(crate) fn bytes_of<'t>(
+        table: &IdTable,
+        vars: usize,
+        computed: impl IntoIterator<Item = &'t Term>,
+    ) -> usize {
+        let computed: usize = (computed.into_iter())
             .map(|term| std::mem::size_of::<Term>() + term_heap(term))
             .sum();
-        let columns = self.table.width() * std::mem::size_of::<Vec<u64>>();
-        self.table.memory_bytes() + columns + self.vars.len() * 4 + computed
+        let columns = table.width() * std::mem::size_of::<Vec<u64>>();
+        table.memory_bytes() + columns + vars * 4 + computed
     }
 }
 
