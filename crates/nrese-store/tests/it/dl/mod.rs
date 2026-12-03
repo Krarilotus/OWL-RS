@@ -11,6 +11,7 @@ mod data_equality;
 mod dataset_reasons;
 mod datatypes;
 mod deep_expressions;
+mod deleted_spelling;
 mod double_complement;
 mod entailment;
 mod existential_refutation;
