@@ -294,11 +294,14 @@ fn check_using(ontology: &Ontology, budget: &Budget, normalise: nrese_owl::Optio
             true => Verdict::Consistent,
             false => Verdict::Inconsistent,
         };
-        return Checked {
+        let checked = Checked {
             verdict,
             engine: "context-core",
             elapsed: started.elapsed(),
         };
+        #[cfg(test)]
+        after_engine_verdict();
+        return checked;
     }
     if budget
         .cancel
@@ -314,10 +317,28 @@ fn check_using(ontology: &Ontology, budget: &Budget, normalise: nrese_owl::Optio
     let config = tableau_config(&budget.remaining(deadline));
     // Island by island where the ABox splits (`nrese_dl::islands`).
     let outcome = nrese_dl::islands::consistency(ontology, &config);
-    Checked {
+    let checked = Checked {
         verdict: verdict(outcome.answer),
         engine: "hypertableau",
         elapsed: started.elapsed(),
+    };
+    #[cfg(test)]
+    after_engine_verdict();
+    checked
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Run once a check has its engine's verdict, before the engine's state is let go.
+    pub(crate) static AFTER_ENGINE_VERDICT: std::cell::Cell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Runs [`AFTER_ENGINE_VERDICT`]'s hook, once.
+#[cfg(test)]
+fn after_engine_verdict() {
+    if let Some(hook) = AFTER_ENGINE_VERDICT.take() {
+        hook();
     }
 }
 
