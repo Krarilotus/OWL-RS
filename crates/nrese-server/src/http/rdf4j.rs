@@ -170,10 +170,15 @@ fn store_error(error: nrese_store::StoreError) -> ApiError {
 }
 
 /// A store error of a read: 403 for a forbidden one, 503 for one refused until the store is
-/// rematerialised.
+/// rematerialised, 400 for the client's own (a transaction's staged write it replays, one
+/// nesting a triple term too deep among them).
 fn read_error(error: nrese_store::StoreError) -> ApiError {
     match error {
         error @ nrese_store::StoreError::Forbidden(_) => ApiError::forbidden(error.to_string()),
+        error if error.is_term_too_deep() => {
+            ApiError::bad_request(format!("{error} (rdf.max_triple_term_depth)"))
+        }
+        error if error.is_request_error() => ApiError::bad_request(error.to_string()),
         error => crate::http::sparql::refused_or(error, ApiError::internal),
     }
 }

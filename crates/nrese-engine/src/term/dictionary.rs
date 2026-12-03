@@ -1938,9 +1938,22 @@ fn key_depth_within<'k>(
             nrese_rdf::check_triple_depth(depth, limit)?;
             return Ok(depth);
         }
-        let Some([_, _, object]) = triple_ids(&key) else {
+        let Some([subject, predicate, object]) = triple_ids(&key) else {
             return Ok(depth);
         };
+        // Its subject an IRI or a blank node and its predicate an IRI, each an earlier entry
+        // where it is one: a triple term there would make its decode recurse without bound.
+        let earlier = |id: TermId| !id.kind().is_dictionary() || id.payload() < index;
+        let subject_ok = matches!(subject.kind(), TermKind::Iri | TermKind::BlankNode);
+        if !(subject_ok && predicate.kind() == TermKind::Iri)
+            || !earlier(subject)
+            || !earlier(predicate)
+        {
+            return Err(EngineError::Corruption(format!(
+                "triple term {index} names a subject or predicate that isn't an earlier IRI \
+                 or blank node"
+            )));
+        }
         depth += 1;
         nrese_rdf::check_triple_depth(depth, limit)?;
         if object.kind() != TermKind::Triple {

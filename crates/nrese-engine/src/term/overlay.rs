@@ -429,6 +429,50 @@ impl OverlayView {
         Arc::ptr_eq(&self.overlay, &other.overlay)
     }
 
+    /// How deep the triple term `id` nests, as [`Dictionary::triple_depth_within`] counts it:
+    /// this view's own entries walked by their keys, without recursion, each step's object an
+    /// earlier entry; at the first shared one the dictionary walks the rest.
+    pub(crate) fn triple_depth_within(
+        &self,
+        mut id: TermId,
+        limit: usize,
+    ) -> crate::error::EngineResult<usize> {
+        use crate::error::EngineError;
+        let mut depth = 0usize;
+        while id.kind() == crate::TermKind::Triple && self.is_own(id) {
+            let key = self.own_key(id).ok_or(EngineError::UnknownTerm(id.raw()))?;
+            let Some([_, _, object]) = super::dictionary::triple_ids(key) else {
+                return Err(EngineError::Corruption(format!(
+                    "private triple term {} has a key that isn't a triple term's",
+                    id.payload()
+                )));
+            };
+            depth += 1;
+            nrese_rdf::check_triple_depth(depth, limit)?;
+            if self.is_own(object) && object.payload() >= id.payload() {
+                return Err(EngineError::Corruption(format!(
+                    "private triple term {} names object {}, not an earlier entry",
+                    id.payload(),
+                    object.payload()
+                )));
+            }
+            id = object;
+        }
+        if id.kind() != crate::TermKind::Triple {
+            return Ok(depth);
+        }
+        match self.dictionary().triple_depth_within(id, limit - depth) {
+            Ok(below) => Ok(depth + below),
+            Err(EngineError::TermTooDeep(refused)) => {
+                Err(EngineError::TermTooDeep(nrese_rdf::TermTooDeep {
+                    depth: depth + refused.depth,
+                    limit,
+                }))
+            }
+            Err(error) => Err(error),
+        }
+    }
+
     /// Own entry `id`'s key (a dictionary-kind id at or past `start`).
     fn own_key(&self, id: TermId) -> Option<&[u8]> {
         (id.kind().is_dictionary() && id.payload() >= self.start())

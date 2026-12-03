@@ -298,7 +298,6 @@ fn run(
                 computed,
                 solutions,
                 &template,
-                &ctx.evaluator,
                 || ctx.check(),
             );
             // One at a time through a grant (no budget call within its spare); the triples
@@ -386,7 +385,6 @@ pub(crate) fn explain(
                 computed,
                 solutions,
                 &template,
-                &ctx.evaluator,
                 || ctx.check(),
             )
             .try_fold(0usize, |count, triple| triple.map(|_| count + 1))?
@@ -606,6 +604,7 @@ pub(crate) fn delete_insert(
     let solutions = ctx.eval(&pattern)?;
     let mut changes = QuadChanges::new(&ctx.budget);
     let memory = QueryEvaluationError::MemoryLimit;
+    let limit = snapshot.triple_depth_limit();
     let computed = std::mem::take(&mut *ctx.computed.borrow_mut());
     let table = &solutions.table;
     for row in 0..table.len() {
@@ -638,27 +637,34 @@ pub(crate) fn delete_insert(
                 Term::Literal(_) | Term::Triple(_) => None,
             },
         };
-        let ground = |t: &GroundTermPattern| fill_ground(t, &value, &ctx.evaluator);
+        // A template triple term past the store's limit refuses the update whole.
+        let too_deep = QueryEvaluationError::TermTooDeep;
+        let ground = |t: &GroundTermPattern| fill_ground(t, &value, limit).map_err(too_deep);
         for quad in delete {
-            let filled = (|| {
-                Some(nrese_rdf::Quad::new(
-                    subject(ground(&quad.subject)?)?,
-                    predicate(&quad.predicate)?,
-                    ground(&quad.object)?,
-                    graph(&quad.graph_name)?,
-                ))
-            })();
-            if let Some(quad) = filled {
-                changes.keep(quad, true).map_err(memory)?;
-            }
-        }
-        let mut fresh: HashMap<String, nrese_rdf::BlankNode> = HashMap::new();
-        let mut term = |t: &TermPattern| fill_template(t, &value, &mut fresh, &ctx.evaluator);
-        for quad in insert {
-            let Some(s) = term(&quad.subject).and_then(subject) else {
+            let Some(s) = ground(&quad.subject)?.and_then(subject) else {
                 continue;
             };
-            let Some(o) = term(&quad.object) else {
+            let Some(p) = predicate(&quad.predicate) else {
+                continue;
+            };
+            let Some(o) = ground(&quad.object)? else {
+                continue;
+            };
+            let Some(g) = graph(&quad.graph_name) else {
+                continue;
+            };
+            changes
+                .keep(nrese_rdf::Quad::new(s, p, o, g), true)
+                .map_err(memory)?;
+        }
+        let mut fresh: HashMap<String, nrese_rdf::BlankNode> = HashMap::new();
+        let mut term =
+            |t: &TermPattern| fill_template(t, &value, &mut fresh, limit).map_err(too_deep);
+        for quad in insert {
+            let Some(s) = term(&quad.subject)?.and_then(subject) else {
+                continue;
+            };
+            let Some(o) = term(&quad.object)? else {
                 continue;
             };
             let (Some(p), Some(g)) = (predicate(&quad.predicate), graph(&quad.graph_name)) else {
@@ -1044,7 +1050,6 @@ fn construct<'a>(
     computed: Vec<Term>,
     solutions: Solutions,
     template: &[TriplePattern],
-    gate: &'a Evaluator,
     check: impl Fn() -> NativeResult<()> + 'a,
 ) -> impl Iterator<Item = NativeResult<nrese_rdf::Triple>> + 'a {
     #[cfg(test)]
@@ -1073,20 +1078,9 @@ fn construct<'a>(
     // `index`-th triple of row `row`, with the row's fresh blank nodes.
     let (mut row, mut index) = (0, 0);
     let mut fresh: Vec<nrese_rdf::BlankNode> = Vec::new();
-    // After the last row, once, its depth refusal only (each row's check reads the rows'
-    // before it): a template triple term refused past the depth limit there
-    // ([`Evaluator::triple_within`]) fails the query, never a skipped row. Not `check`, whose
-    // count per row and per wide template stays as it was.
-    let mut checked_last = false;
     std::iter::from_fn(move || {
         loop {
             if row >= table.len() {
-                if !checked_last {
-                    checked_last = true;
-                    if let Some(refused) = gate.refusal() {
-                        return Some(Err(QueryEvaluationError::TermTooDeep(refused).into()));
-                    }
-                }
                 return None;
             }
             // One check per row, and one per 256 entries of a wide template; an error
@@ -1111,7 +1105,6 @@ fn construct<'a>(
                 term: &TemplateTerm,
                 column: &dyn Fn(usize) -> Option<Term>,
                 fresh: &[nrese_rdf::BlankNode],
-                gate: &Evaluator,
             ) -> Option<Term> {
                 match term {
                     TemplateTerm::Constant(term) => Some(term.clone()),
@@ -1119,24 +1112,25 @@ fn construct<'a>(
                     TemplateTerm::Unbound => None,
                     TemplateTerm::Fresh(i) => Some(fresh[*i].clone().into()),
                     TemplateTerm::Triple(parts) => {
-                        let subject = match template_value(&parts[0], column, fresh, gate)? {
+                        let subject = match template_value(&parts[0], column, fresh)? {
                             Term::NamedNode(n) => nrese_rdf::NamedOrBlankNode::from(n),
                             Term::BlankNode(b) => b.into(),
                             Term::Literal(_) | Term::Triple(_) => return None,
                         };
-                        let Term::NamedNode(predicate) =
-                            template_value(&parts[1], column, fresh, gate)?
+                        let Term::NamedNode(predicate) = template_value(&parts[1], column, fresh)?
                         else {
                             return None;
                         };
-                        let object = template_value(&parts[2], column, fresh, gate)?;
-                        gate.triple_within(subject, predicate, object)
+                        let object = template_value(&parts[2], column, fresh)?;
+                        // Past the ceiling, no triple: an illegal RDF construct, never built.
+                        let limit = nrese_rdf::MAX_TRIPLE_TERM_DEPTH;
+                        expr::triple_within(subject, predicate, object, limit).ok()
                     }
                 }
             }
             let current = row;
             let column = |c: usize| decode(snapshot, &computed, table.get(current, c));
-            let value = |term: &TemplateTerm| template_value(term, &column, &fresh, gate);
+            let value = |term: &TemplateTerm| template_value(term, &column, &fresh);
             let subject = match value(s) {
                 Some(Term::NamedNode(n)) => nrese_rdf::NamedOrBlankNode::from(n),
                 Some(Term::BlankNode(b)) => nrese_rdf::NamedOrBlankNode::from(b),
@@ -1848,11 +1842,7 @@ impl<'a> Context<'a> {
             canonical_refused,
             reads_refused,
             model: options.read_model,
-            evaluator: {
-                let mut evaluator = Evaluator::with_base(base.cloned());
-                evaluator.set_triple_depth_limit(snapshot.triple_depth_limit());
-                evaluator
-            },
+            evaluator: Evaluator::with_base(base.cloned()),
             aliases: RefCell::default(),
             alias_mark: Cell::default(),
             aliases_refused: Cell::new(None),
@@ -1988,9 +1978,6 @@ impl<'a> Context<'a> {
     /// Fails a cancelled query, and one a read refused memory to: what it read since may
     /// be incomplete ([`Snapshot::reading_within`]).
     fn check(&self) -> NativeResult<()> {
-        if let Some(refused) = self.evaluator.refusal() {
-            return Err(QueryEvaluationError::TermTooDeep(refused).into());
-        }
         if self.tables_unbalanced.get() {
             return Err(QueryEvaluationError::Unexpected(
                 "a table's charge was released by a save point it was not made in".to_owned(),
@@ -8136,16 +8123,15 @@ impl ScanPattern {
 
 /// An `INSERT` template's term with the row's values: template blank nodes fresh per row
 /// (`fresh` maps their labels), triple terms filled part by part. `None` if a variable is
-/// unbound or a triple term would get a subject that is no IRI or blank node, and with the
-/// refusal kept in `gate` where it would nest past the depth limit
-/// ([`Evaluator::triple_within`]: the update then fails whole).
+/// unbound or a triple term would get a subject that is no IRI or blank node; the refusal
+/// where a triple term would nest past `limit`, the store's (the update fails whole).
 fn fill_template(
     t: &TermPattern,
     value: &dyn Fn(&Variable) -> Option<Term>,
     fresh: &mut HashMap<String, nrese_rdf::BlankNode>,
-    gate: &Evaluator,
-) -> Option<Term> {
-    Some(match t {
+    limit: usize,
+) -> Result<Option<Term>, nrese_rdf::TermTooDeep> {
+    Ok(Some(match t {
         TermPattern::NamedNode(n) => n.clone().into(),
         TermPattern::Literal(l) => l.clone().into(),
         TermPattern::BlankNode(b) => fresh
@@ -8153,55 +8139,65 @@ fn fill_template(
             .or_default()
             .clone()
             .into(),
-        TermPattern::Variable(v) => value(v)?,
+        TermPattern::Variable(v) => match value(v) {
+            Some(term) => term,
+            None => return Ok(None),
+        },
         TermPattern::Triple(t) => {
-            let subject = match fill_template(&t.subject, value, fresh, gate)? {
-                Term::NamedNode(n) => nrese_rdf::NamedOrBlankNode::from(n),
-                Term::BlankNode(b) => b.into(),
-                Term::Literal(_) | Term::Triple(_) => return None,
+            let subject = match fill_template(&t.subject, value, fresh, limit)? {
+                Some(Term::NamedNode(n)) => nrese_rdf::NamedOrBlankNode::from(n),
+                Some(Term::BlankNode(b)) => b.into(),
+                _ => return Ok(None),
             };
             let predicate = match &t.predicate {
                 NamedNodePattern::NamedNode(n) => n.clone(),
-                NamedNodePattern::Variable(v) => match value(v)? {
-                    Term::NamedNode(n) => n,
-                    _ => return None,
+                NamedNodePattern::Variable(v) => match value(v) {
+                    Some(Term::NamedNode(n)) => n,
+                    _ => return Ok(None),
                 },
             };
-            let object = fill_template(&t.object, value, fresh, gate)?;
-            gate.triple_within(subject, predicate, object)?
+            let Some(object) = fill_template(&t.object, value, fresh, limit)? else {
+                return Ok(None);
+            };
+            expr::triple_within(subject, predicate, object, limit)?
         }
-    })
+    }))
 }
 
 /// A `DELETE` template's term with the row's values; `None` if a variable is unbound or a
-/// triple term would get a subject that is no IRI or blank node, or would nest past the
-/// depth limit (its refusal kept in `gate`, as [`fill_template`]'s).
+/// triple term would get a subject that is no IRI or blank node; the refusal past `limit`,
+/// as [`fill_template`]'s.
 fn fill_ground(
     t: &nrese_sparql_syntax::term::GroundTermPattern,
     value: &dyn Fn(&Variable) -> Option<Term>,
-    gate: &Evaluator,
-) -> Option<Term> {
-    Some(match t {
+    limit: usize,
+) -> Result<Option<Term>, nrese_rdf::TermTooDeep> {
+    Ok(Some(match t {
         nrese_sparql_syntax::term::GroundTermPattern::NamedNode(n) => Term::from(n.clone()),
         nrese_sparql_syntax::term::GroundTermPattern::Literal(l) => Term::from(l.clone()),
-        nrese_sparql_syntax::term::GroundTermPattern::Variable(v) => value(v)?,
+        nrese_sparql_syntax::term::GroundTermPattern::Variable(v) => match value(v) {
+            Some(term) => term,
+            None => return Ok(None),
+        },
         nrese_sparql_syntax::term::GroundTermPattern::Triple(t) => {
-            let subject = match fill_ground(&t.subject, value, gate)? {
-                Term::NamedNode(n) => nrese_rdf::NamedOrBlankNode::from(n),
-                Term::BlankNode(b) => b.into(),
-                Term::Literal(_) | Term::Triple(_) => return None,
+            let subject = match fill_ground(&t.subject, value, limit)? {
+                Some(Term::NamedNode(n)) => nrese_rdf::NamedOrBlankNode::from(n),
+                Some(Term::BlankNode(b)) => b.into(),
+                _ => return Ok(None),
             };
             let predicate = match &t.predicate {
                 nrese_sparql_syntax::term::NamedNodePattern::NamedNode(n) => n.clone(),
                 nrese_sparql_syntax::term::NamedNodePattern::Variable(v) => {
-                    match value(&v.clone())? {
-                        Term::NamedNode(n) => n,
-                        _ => return None,
+                    match value(&v.clone()) {
+                        Some(Term::NamedNode(n)) => n,
+                        _ => return Ok(None),
                     }
                 }
             };
-            let object = fill_ground(&t.object, value, gate)?;
-            gate.triple_within(subject, predicate, object)?
+            let Some(object) = fill_ground(&t.object, value, limit)? else {
+                return Ok(None);
+            };
+            expr::triple_within(subject, predicate, object, limit)?
         }
-    })
+    }))
 }

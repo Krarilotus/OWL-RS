@@ -138,13 +138,20 @@ pub struct Evaluator {
     /// Under canonical answers, the classes the canonical-name function names terms by
     /// ([`super::canonical`]).
     canonical: Option<super::canonical::Names>,
-    /// The deepest a triple term `TRIPLE()` may make: the store's limit, where set
-    /// ([`Self::set_triple_depth_limit`]); the ceiling otherwise.
-    depth_limit: Option<usize>,
-    /// The first `TRIPLE()` refused for nesting past [`Self::triple_depth_limit`]: the query
-    /// fails whole with it, whatever the expression around it would have made of an error
-    /// (the context's check reads it, [`Self::refusal`]).
-    refused: OnceLock<nrese_rdf::TermTooDeep>,
+}
+
+/// A triple term of `subject`, `predicate` and `object`, or the refusal where it would nest
+/// past `limit` levels: counted along its object, without recursion, before it is built.
+/// Inside a query the limit is the ceiling ([`nrese_rdf::MAX_TRIPLE_TERM_DEPTH`]) and the
+/// refusal an expression error; an update's template refuses past the store's own limit.
+pub(super) fn triple_within(
+    subject: nrese_rdf::NamedOrBlankNode,
+    predicate: nrese_rdf::NamedNode,
+    object: Term,
+    limit: usize,
+) -> Result<Term, nrese_rdf::TermTooDeep> {
+    nrese_rdf::check_triple_depth(1 + nrese_rdf::triple_depth(object.as_ref()), limit)?;
+    Ok(nrese_rdf::Triple::new(subject, predicate, object).into())
 }
 
 thread_local! {
@@ -156,39 +163,6 @@ impl Evaluator {
     /// The query's `BASE`.
     pub(super) fn base(&self) -> Option<&Iri<String>> {
         self.base.as_ref()
-    }
-
-    /// Lowers the deepest triple term `TRIPLE()` may make to `limit` (a store's setting; never
-    /// above the ceiling, [`nrese_rdf::MAX_TRIPLE_TERM_DEPTH`]).
-    pub(crate) fn set_triple_depth_limit(&mut self, limit: usize) {
-        self.depth_limit = Some(limit.min(nrese_rdf::MAX_TRIPLE_TERM_DEPTH));
-    }
-
-    /// The deepest triple term `TRIPLE()` may make.
-    pub(crate) fn triple_depth_limit(&self) -> usize {
-        self.depth_limit.unwrap_or(nrese_rdf::MAX_TRIPLE_TERM_DEPTH)
-    }
-
-    /// The refusal of a triple term nested past the limit, if `TRIPLE()` met one: the query
-    /// fails whole with it.
-    pub(crate) fn refusal(&self) -> Option<nrese_rdf::TermTooDeep> {
-        self.refused.get().copied()
-    }
-
-    /// A triple term of `subject`, `predicate` and `object`, or `None` with the refusal kept
-    /// ([`Self::refusal`]) where it would nest past the limit: checked before it is built.
-    pub(super) fn triple_within(
-        &self,
-        subject: nrese_rdf::NamedOrBlankNode,
-        predicate: nrese_rdf::NamedNode,
-        object: Term,
-    ) -> Option<Term> {
-        let depth = 1 + nrese_rdf::triple_depth(object.as_ref());
-        if let Err(refused) = nrese_rdf::check_triple_depth(depth, self.triple_depth_limit()) {
-            let _ = self.refused.set(refused);
-            return None;
-        }
-        Some(nrese_rdf::Triple::new(subject, predicate, object).into())
     }
 
     /// An evaluator for one query; `base` resolves relative IRIs of `IRI()`.
@@ -747,7 +721,9 @@ impl Evaluator {
                 let Term::NamedNode(predicate) = arg(1)? else {
                     return None;
                 };
-                self.triple_within(subject, predicate, arg(2)?)
+                // Past the ceiling, an error as any ill-formed `TRIPLE()`: never built.
+                let limit = nrese_rdf::MAX_TRIPLE_TERM_DEPTH;
+                triple_within(subject, predicate, arg(2)?, limit).ok()
             }
             Function::Subject => match arg(0)? {
                 Term::Triple(t) => Some(Term::from(t.subject)),

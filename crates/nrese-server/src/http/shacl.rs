@@ -126,6 +126,9 @@ pub async fn validate(
         nrese_store::StoreError::SparqlEvaluation(_) if !error.is_request_error() => {
             super::sparql::map_query_error(&state.policy(), error)
         }
+        error if error.is_term_too_deep() => {
+            ApiError::bad_request(format!("{error} (rdf.max_triple_term_depth)"))
+        }
         error if error.is_request_error() => ApiError::bad_request(error.to_string()),
         error => ApiError::internal(error.to_string()),
     })?;

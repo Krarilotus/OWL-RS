@@ -1529,26 +1529,22 @@ impl Snapshot {
     }
 
     /// The deepest a triple term this snapshot's engine stores may nest
-    /// ([`Dictionary::triple_depth_limit`]): what a query over it may build.
+    /// ([`Dictionary::triple_depth_limit`]): what an update's template over it may fill.
     pub fn triple_depth_limit(&self) -> usize {
         self.underlying().triple_depth_limit()
     }
 
     /// How deep the triple term `id` nests, counted by reading at most `limit + 1` keys
     /// ([`Dictionary::triple_depth_within`]); 0 for a term that isn't a triple term. A private
-    /// snapshot's own triple terms are counted through their terms.
+    /// snapshot walks its own entries' keys the same way.
     pub fn triple_depth_within(&self, id: TermId, limit: usize) -> EngineResult<usize> {
-        match self.shared_dictionary() {
-            Some(dictionary) if id.payload() < self.version.dictionary_len => {
+        match &self.vocabulary {
+            Vocabulary::Private(view) => view.triple_depth_within(id, limit),
+            Vocabulary::Shared(dictionary) if id.payload() < self.version.dictionary_len => {
                 dictionary.triple_depth_within(id, limit)
             }
             _ if id.kind() != crate::TermKind::Triple => Ok(0),
-            _ => {
-                let term = self.decode(id).ok_or(EngineError::UnknownTerm(id.raw()))?;
-                let depth = nrese_rdf::triple_depth(term.as_ref());
-                nrese_rdf::check_triple_depth(depth, limit)?;
-                Ok(depth)
-            }
+            _ => Err(EngineError::UnknownTerm(id.raw())),
         }
     }
 
