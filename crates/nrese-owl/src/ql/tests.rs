@@ -1102,6 +1102,31 @@ fn class_alternatives_are_paid_for_alike_cold_and_warm() {
     );
 }
 
+/// A TBox kept across writes is asked for the classes later data names, most of them not
+/// its own. What it memoises stays within its own classes: asked for 100 classes it doesn't
+/// know and then `:A`, which has an alternative (`:B ⊑ :A ⊓ :X`, an inclusion the owl2-ql
+/// closure doesn't apply), it keeps an answer for `:A` alone; only `:A`'s query is
+/// rewritten.
+#[test]
+fn the_class_memo_keeps_no_class_the_tbox_doesnt_know() {
+    let (tbox, mut table) = tbox("SubClassOf(:B ObjectIntersectionOf(:A :X))", false);
+    let limits = Limits::default();
+    let none = &mut |_: &Probe<'_>| false;
+    let mut rewritten = Vec::new();
+    for class in (0..100).map(|i| format!("N{i}")).chain(["A".to_owned()]) {
+        let (query, _) = cq(&mut table, &format!("{class}(?x)"), &[]);
+        let budget = Budget::new(limits.query_work);
+        if !matches!(
+            rewrite_with(&tbox, &query, &limits, &budget, none),
+            Outcome::Unchanged
+        ) {
+            rewritten.push(class);
+        }
+    }
+    assert_eq!(tbox.memoised(), 1, "classes memoised");
+    assert_eq!(rewritten, ["A"], "the queries rewritten");
+}
+
 /// What binds an atom every individual is in (`⊤ ⊑ A`: `A(?x)` needs `?x` bound
 /// elsewhere) is read once, paid: each atom `p(?y ?z)` beside `A(?x)` costs its two terms'
 /// reading on top of what the rewriting takes for it otherwise. Measured (7 Nov, proofs

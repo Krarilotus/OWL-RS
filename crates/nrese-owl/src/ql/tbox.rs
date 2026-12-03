@@ -409,12 +409,17 @@ impl Tbox {
     ///
     /// The walks it takes are paid from `work`, the same steps whether the class's
     /// alternatives were memoised or not (so a query's outcome doesn't depend on the ones
-    /// before it); `Err(())` once there are none left, and then nothing is memoised.
+    /// before it); `Err(())` once there are none left, and then nothing is memoised. A class
+    /// it doesn't know has none, at no step, and isn't memoised: a TBox kept across writes
+    /// keeps answers for its own classes only, whatever later data names.
     pub(crate) fn class_alternatives(
         &self,
         class: Term,
         work: &Work,
     ) -> Result<Option<Vec<Basic>>, ()> {
+        if self.id(Basic::Class(class)).is_none() {
+            return Ok(None);
+        }
         let known = self.alternatives.read().unwrap_or_else(|p| p.into_inner());
         if let Some((alternatives, steps)) = known.get(&class) {
             return if work.take(*steps) {
@@ -431,6 +436,15 @@ impl Tbox {
             .unwrap_or_else(|p| p.into_inner())
             .insert(class, (alternatives.clone(), before - work.left()));
         Ok(alternatives)
+    }
+
+    /// The classes [`Self::class_alternatives`] keeps an answer for.
+    #[cfg(test)]
+    pub(crate) fn memoised(&self) -> usize {
+        self.alternatives
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .len()
     }
 
     fn compute_class_alternatives(

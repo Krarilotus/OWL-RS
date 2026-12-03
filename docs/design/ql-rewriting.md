@@ -170,12 +170,17 @@ concept). If so, every branch that folds it gives only what the same branch with
 gives, so the witness goes, as a witness the rest of the query implies does (§2,
 Ontop's CQ subsumption, decided here by the data instead of the TBox). Where no witness is
 left the pattern runs as written. The answer is cached per snapshot revision and question
-in the store's rewriting (the first query after a commit asks again), asked only for a
+in the rewriting the publication carries (the first query after a commit asks again; a
+publication that starts the rewriting anew, a rebuild, the rewriting switched on, the
+`owl2-dl` mode switched off or the registered rules vouching for the stack again, keeps the
+compiled schema and asks again), asked only for a
 reader of every graph (a restricted reader keeps the whole rewriting), and EXPLAIN counts
 the witnesses left out (`ql.realised`) and the questions asked (`ql.checks`). Bounded like
 the rewriting (§5), counted, not timed: at most 16 questions per query and 1,000,000
 statements per question (the concept's and the tree's predicates', counted before it
-runs); past them a witness is folded unasked. A question runs under the query's own
+runs); past them a witness is folded unasked. Within one snapshot a later query can finish
+`complete` where a first one says `sound-only`, because answers kept from earlier queries
+are neither counted nor asked again; both are sound. A question runs under the query's own
 options (cancellation, memory budget). The printer doesn't ask: its queries hold for any
 data. On NPD's data 9 of the 12 rewritten queries have their witness in the data and run
 as written (`benches/reasoning/queries/npd-stress/README.md`); the random cases of the
@@ -333,18 +338,27 @@ conservatively:
 **Per query:** `sound-only` when an atom reads an affected term, when a pattern reached a
 bound (§5), when a predicate or class is a variable, or when a pattern the rewriting doesn't
 enter (`SERVICE`, a property path, an aggregate's `EXISTS`) reads a term the rewriting
-would change or an affected term; otherwise `complete`. Under a negation each of these is `unsound` instead
+would change or an affected term. Under a negation each of these is `unsound` instead
 (§1). Each reason names the term and the hazard. Where several hazards or terms could be
-named, the reason takes the least by value (the term's IRI, then the hazard's kind), never the
-first by the store's ids, so it is the same whatever order the statements were loaded in. A
-blank node is never named ("… on an anonymous individual"), and an axiom outside the profile
-that can equate individuals is always told as one that equates individuals.
+named, the reason takes the least by the text a reader is told of the term, then by the
+hazard's kind, never the first by the store's ids, so it is the same whatever order the
+statements were loaded in, for a store whose dictionary decodes every id. A blank node is
+never named by its label: a hazard on one is told "… on an anonymous individual" (a
+construct the rules don't read on one, "… a blank node …"), and a blank node inside a
+statement the reader left out is written "a blank node". An axiom outside the profile that
+can equate individuals is always told as one that equates individuals. Under `owl2-ql`,
+with the default `reasoner.ql_consistency = "off"`, an otherwise complete inference result
+is capped at `sound-only` with `consistency-not-assessed` (or `unsound` if a missing row can
+make a returned row wrong). With `reasoner.ql_consistency = "on"`, a successful assessment
+allows `complete` where the query has no independent reason for incompleteness.
 
 **Reported** in EXPLAIN (`ql.completeness`, `ql.sound`, `ql.complete`, `ql.reasons`, both
 forms), in the store's results, and with every answer over HTTP: the header
-`NRESE-Completeness: complete; regime=owl2-ql` or `sound-only; regime=owl2-ql; reasons="ql: …"`
-(`owl2-rl` over the RL closure), computed on the snapshot
-the query reads before its first byte.
+is computed on the snapshot the query reads before its first byte. Examples under `owl2-ql`
+include `NRESE-Completeness: complete; regime=owl2-ql`,
+`NRESE-Completeness: sound-only; regime=owl2-ql; reasons="ql: …"`, and, with assessment off,
+`NRESE-Completeness: sound-only; regime=owl2-ql; reasons="consistency: consistency-not-assessed"`.
+The regime is `owl2-rl` over the RL closure.
 
 **One status for every engine.** The status is `nrese_sparql::Completeness`, the shape the
 DL design gives every answer (owl2-dl.md, "Every answer carries its status"): `sound`,
