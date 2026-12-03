@@ -941,6 +941,20 @@ fn a_predicate_no_graph_holds_is_given_no_reason_by_a_hazard_on_every_term() {
     assert!(!named && told.contains("status: complete"), "{told}");
 }
 
+/// Spec (as above: the exemption is a predicate's alone): the axioms speak of a class no
+/// statement holds (`⊤ ⊑ A` makes every individual an `A`), so a hazard on every term reaches
+/// it. Under `owl2-rl` with the rewriting on and an axiom the reader leaves out, a query using
+/// `<urn:ex:never>` as a class and as a predicate is given a reason naming it, and is not
+/// told `complete`, as the same query without the predicate pattern.
+#[test]
+fn a_term_used_as_a_class_and_a_predicate_keeps_the_hazard_on_its_class() {
+    let store = store_rl(LEFT_OUT);
+    let query = "SELECT * WHERE { ?x a <urn:ex:never> . ?y <urn:ex:never> ?z }";
+    let (told, named) = told_about(&store, query, ReadScope::All, NEVER);
+    eprintln!("=== {query}\n{told}");
+    assert!(named && !told.contains("status: complete"), "{told}");
+}
+
 /// The reader's graph as [`LEFT_OUT`]; the hidden graph holds a statement of
 /// `<urn:ex:never>`, which gives it a dictionary id.
 fn hidden_never() -> Case {
