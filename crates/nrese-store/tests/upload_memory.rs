@@ -287,12 +287,13 @@ fn a_bulk_load_of_statements_referring_to_one_declared_value_holds_few_copies() 
         }
     }
     // Short values in many statements: on one thread the batches waiting hold their
-    // statements' slots as well as their terms.
+    // statements' slots as well as their terms, and the bound counts both, so one thread
+    // holds about what several do.
     let statements = 2 << 20;
     let (alone, several) = (bulk(16, statements, true), bulk(16, statements, false));
     eprintln!("measured: {statements} short statements: {alone} bytes alone, {several} on several");
     assert!(
-        alone < several + (128 << 20),
+        alone < several + (32 << 20),
         "{statements} short statements: {alone} bytes held on one thread, {several} on several"
     );
 }
