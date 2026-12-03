@@ -119,7 +119,9 @@ come with. What is in is on
   lower it. A write that would store a deeper term is refused whole. A query that would build
   one gets its rows without that value, and no error names the limit; in an update the `INSERT`
   part then stores nothing for that solution while the `DELETE` part still applies. RDF 1.2
-  sets no such limit.
+  sets no such limit. The SPARQL results readers (XML, TSV, JSON) read a triple term to about
+  64 levels only: a deeper binding returned by another server over `SERVICE` fails the call,
+  and under `SERVICE SILENT` its bindings are dropped.
 - The N3 writer writes a triple term as `<<( s p o )>>`, and the N3 reader refuses that form.
   So a graph that holds a triple term, written as N3, doesn't load back as N3. N-Triples,
   N-Quads, Turtle and TriG write and read the same terms.
@@ -746,8 +748,10 @@ leave something out.
   subject reads, and export, checkpoint and compaction succeed, but a read of the affected
   statement stops the server process, and so does a `DELETE` of it. Its export holds the
   statement, and a restore or bulk load of that export is refused whole, naming the depth and
-  the limit; without that one statement the export loads. A read that refuses instead, an
-  export that skips and names the statement, and its removal follow in the 1.5 series.
+  the limit; without that one statement the export loads. `DELETE DATA` can't name such a term,
+  because the SPARQL parser bounds nesting; where the term still reads, a pattern
+  (`DELETE WHERE`) removes it, and `CLEAR` or `DROP` removes it with its graph.
+  Making such a store safe to read, and the statement removable, follows in the 1.5 series.
 - A point-in-time restore doesn't cross a bulk load or a rematerialisation: they write a
   checkpoint, not a log record, so it needs an image taken after them. A restore by time can't
   tell a complete log from one missing its end, and replays log records without a commit time
