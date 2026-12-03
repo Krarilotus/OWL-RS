@@ -215,11 +215,12 @@ fn apply_operation<T: UpdateTarget>(
             // Blank nodes in INSERT DATA are fresh per request (SPARQL 1.1 Update §3.1.1).
             let mut fresh = HashMap::new();
             for quad in data {
-                // Before the renaming walks the term level by level.
+                // The graph first, so a refused one says nothing of what is held; the depth
+                // before the renaming walks the term level by level.
+                options.check_writable(&graph_name(&quad.graph_name))?;
                 tx.check_term(quad.object.as_ref())
                     .map_err(QueryEvaluationError::TermTooDeep)?;
                 let quad = fresh_quad(quad, &mut fresh);
-                options.check_writable(&quad.graph_name)?;
                 tx.try_insert(quad.as_ref()).map_err(engine_refusal)?;
             }
         }
