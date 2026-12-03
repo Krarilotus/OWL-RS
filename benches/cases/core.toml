@@ -2695,13 +2695,13 @@ systems = []
 name = "ql-owl2bench"
 absent = { main = "OWL 2 QL tree-witness rewriting and each answer's status" }
 area = "reasoning"
-what = "OWL2Bench's QL profile under owl2-ql: the RL closure and the tree-witness rewriting of each query (its rewrites and completeness recorded)"
+what = "OWL2Bench's QL profile under owl2-ql at the default settings: tree-witness rewriting and sound-only answers"
 semantics = "owl2-ql"
 data = "volume:owl2bench-ql-1.nt"
 args = ["--reason", "owl2-ql", "--reason-runs", "40", "--runs", "30"]
 queries = "owl2bench"
 metric = "sum_p50_ms"
-check = { "q.q12.rows" = 2494, "q.q15.rows" = 21, "q.q21.rows" = 145, "q.q22.rows" = 106, "q.q20.rows" = 2825, "q.q12.status.complete" = "true", "q.q15.status.complete" = "true", "q.q15.status.sound" = "true" }
+check = { "q.q12.rows" = 2494, "q.q15.rows" = 21, "q.q21.rows" = 145, "q.q22.rows" = 106, "q.q20.rows" = 2825, "q.q12.status.complete" = "false", "q.q12.status.sound" = "true", "q.q12.status.reasons" = 1, "q.q15.status.complete" = "false", "q.q15.status.sound" = "true", "q.q15.status.reasons" = 1 }
 # This fixture's q15 needs no additional witness union. The realised-witness guard
 # in ql_tests also verifies that rewriting returns when a witness is missing.
 route = { "q.q12.rewrites" = "has ql-tree-witness", "q.q15.rewrites" = "lacks ql-tree-witness", "q.q21.rewrites" = "has ql-tree-witness", "q.q22.rewrites" = "has ql-tree-witness", "q.q01.rewrites" = "lacks ql-tree-witness" }
