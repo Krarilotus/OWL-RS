@@ -170,13 +170,20 @@ impl Part {
     }
 }
 
-/// Heap bytes of a term's strings, roughly (for the budget).
+/// Heap bytes of a term's strings (for the budget), by their length: what a clone of the
+/// term holds, the same for the term charged and the copy kept. A plain literal stores no
+/// datatype, so none is counted for it.
 pub fn term_heap(term: &Term) -> usize {
     match term {
         Term::NamedNode(n) => n.as_str().len(),
         Term::BlankNode(b) => b.as_str().len(),
         Term::Literal(l) => {
-            l.value().len() + l.datatype().as_str().len() + l.language().map_or(0, str::len)
+            let datatype = if l.is_plain() {
+                0
+            } else {
+                l.datatype().as_str().len()
+            };
+            l.value().len() + datatype + l.language().map_or(0, str::len)
         }
         // Its box and what that holds, counted without writing the term out (D16-039: a
         // nested term's text written out only to be sized was itself an uncharged copy).
