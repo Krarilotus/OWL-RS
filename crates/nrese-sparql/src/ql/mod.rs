@@ -284,8 +284,8 @@ struct Cached {
     /// store's entry, every dictionary id the TBox holds is below it (a private version's
     /// own entry may also hold its overlay's own ids, at or past it).
     bound: u64,
-    /// The schema without its memberships, in every graph ([`read_core`]): what a new
-    /// snapshot's must equal for the entry to stand. Equality is linear in its size, as
+    /// The schema without its memberships, in the reader's graphs ([`read_core`]): what a
+    /// new snapshot's must equal for the entry to stand. Equality is linear in its size, as
     /// hashing was; a hash collision must never select another TBox.
     core: Box<[nrese_owl::Statement]>,
     /// The class expressions `core` makes, sorted.
@@ -619,7 +619,7 @@ impl QlRewriting {
             rekey(state, c, members);
             return Arc::clone(&c.tbox);
         }
-        let tbox = self.compile_read(snapshot, &schema, access, &expressions, &members);
+        let tbox = self.compile_read(snapshot, &schema, &expressions, &members);
         admit(
             state,
             &mut cached,
@@ -684,9 +684,8 @@ impl QlRewriting {
                 .find(|c| schema.reuses(c, &members))
                 .map(|c| Arc::clone(&c.tbox))
         });
-        let tbox = reused.unwrap_or_else(|| {
-            self.compile_read(snapshot, &schema, access, &expressions, &members)
-        });
+        let tbox =
+            reused.unwrap_or_else(|| self.compile_read(snapshot, &schema, &expressions, &members));
         let mut entries = mine.entries.lock().unwrap_or_else(|p| p.into_inner());
         if let Some(installed) = exact(&entries) {
             return installed;
@@ -700,22 +699,17 @@ impl QlRewriting {
         tbox
     }
 
-    /// The TBox of a schema read afresh: `schema`'s core in the reader's graphs, with
-    /// `members`.
+    /// The TBox of a schema read afresh: `schema`'s core with `members`.
     fn compile_read(
         &self,
         snapshot: &Snapshot,
         schema: &Schema,
-        access: Option<&GraphAccess>,
         expressions: &[u64],
         members: &Members,
     ) -> Arc<Tbox> {
         #[cfg(test)]
         building();
-        let statements = with_members(
-            &reader_core(snapshot, &schema.core, access),
-            expressions.iter().map(|e| &members.of[e]),
-        );
+        let statements = with_members(&schema.core, expressions.iter().map(|e| &members.of[e]));
         Arc::new(compile(
             snapshot,
             &statements,
@@ -779,7 +773,7 @@ impl QlRewriting {
         });
         let tbox = changed.then(|| {
             let statements = with_members(
-                &reader_core(snapshot, core, access),
+                core,
                 c.expressions
                     .iter()
                     .map(|e| read.get(e).unwrap_or(&c.members.of[e])),
@@ -925,7 +919,7 @@ impl Schema {
             thing: snapshot
                 .lookup(nrese_rdf::vocab::owl::THING.into())
                 .map(TermId::raw),
-            core: read_core(snapshot),
+            core: read_core(snapshot, access),
             equality: has_equality(snapshot, access),
         }
     }
@@ -1014,18 +1008,6 @@ fn admit(state: &SharedState<'_>, cached: &mut Vec<Cached>, at: Option<usize>, e
     });
 }
 
-/// `core` in the graphs `access` admits.
-fn reader_core(
-    snapshot: &Snapshot,
-    core: &[nrese_owl::Statement],
-    access: Option<&GraphAccess>,
-) -> Vec<nrese_owl::Statement> {
-    core.iter()
-        .filter(|s| access.is_none_or(|a| a.allows_id(snapshot, TermId::from_raw(s.graph))))
-        .copied()
-        .collect()
-}
-
 /// Whether the schema's readable graphs assert an equality of individuals (`owl:sameAs`).
 fn has_equality(snapshot: &Snapshot, access: Option<&GraphAccess>) -> bool {
     iri(snapshot, OWL, "sameAs").is_some_and(|same_as| {
@@ -1098,7 +1080,7 @@ fn named(snapshot: &Snapshot, iri: &str) -> Option<TermId> {
 /// the declarations', the cells of the lists they name, and per class expression one
 /// statement of an individual in it, from a graph `keep` admits.
 fn schema_statements(snapshot: &Snapshot, keep: &dyn Fn(u64) -> bool) -> Vec<nrese_owl::Statement> {
-    let core = read_core(snapshot);
+    let core = read_core(snapshot, None);
     let members: Vec<Member> = expressions_of(snapshot, &core)
         .iter()
         .map(|&node| member_of(snapshot, node, keep))
@@ -1209,15 +1191,16 @@ fn replay(
     }
 }
 
-/// The schema without its memberships, sorted, in every graph; and the class expressions
-/// its statements make (blank subjects of a restriction's or a set operator's property),
-/// sorted.
-fn read_core(snapshot: &Snapshot) -> Vec<nrese_owl::Statement> {
+/// The schema without its memberships, sorted, in the graphs `access` admits (`None`:
+/// every graph): the schema properties', the declarations', and the cells of the lists
+/// they name, along every `rdf:rest` of each cell.
+fn read_core(snapshot: &Snapshot, access: Option<&GraphAccess>) -> Vec<nrese_owl::Statement> {
     let mut out = Vec::new();
     let scan = |pattern: QuadPattern, out: &mut Vec<nrese_owl::Statement>| {
         out.extend(
             snapshot
                 .quads_for_pattern_in(ReadModel::Asserted, &pattern)
+                .filter(|q| access.is_none_or(|a| a.allows_id(snapshot, q.graph)))
                 .map(|q| nrese_owl::Statement {
                     triple: [q.subject.raw(), q.predicate.raw(), q.object.raw()],
                     graph: q.graph.raw(),
@@ -1239,10 +1222,11 @@ fn read_core(snapshot: &Snapshot) -> Vec<nrese_owl::Statement> {
             scan(pattern(rdf_type, Some(class)), &mut out);
         }
     }
-    // The lists: from each head, `rdf:first` and `rdf:rest` along the cells.
+    // The lists: from each head, `rdf:first` and every `rdf:rest` along the cells, so the
+    // mapping reads one set of statements whatever the cells' ids.
     let (first, rest) = (lookup(vocab::rdf::FIRST), lookup(vocab::rdf::REST));
     if let (Some(first), Some(rest)) = (first, rest) {
-        let heads: Vec<u64> = LIST_IRIS
+        let mut cells: Vec<u64> = LIST_IRIS
             .iter()
             .filter_map(|p| named(snapshot, p))
             .flat_map(|p| {
@@ -1252,28 +1236,23 @@ fn read_core(snapshot: &Snapshot) -> Vec<nrese_owl::Statement> {
             })
             .collect();
         let mut seen = std::collections::HashSet::new();
-        for head in heads {
-            let mut cell = head;
-            while TermId::from_raw(cell).kind() == nrese_engine::TermKind::BlankNode
-                && seen.insert(cell)
+        while let Some(cell) = cells.pop() {
+            if TermId::from_raw(cell).kind() != nrese_engine::TermKind::BlankNode
+                || !seen.insert(cell)
             {
-                let mut next = None;
-                for predicate in [first, rest] {
-                    let before = out.len();
-                    scan(
-                        QuadPattern {
-                            subject: Some(TermId::from_raw(cell)),
-                            ..pattern(predicate, None)
-                        },
-                        &mut out,
-                    );
-                    if predicate == rest {
-                        next = out[before..].first().map(|s| s.triple[2]);
-                    }
-                }
-                match next {
-                    Some(n) => cell = n,
-                    None => break,
+                continue;
+            }
+            for predicate in [first, rest] {
+                let before = out.len();
+                scan(
+                    QuadPattern {
+                        subject: Some(TermId::from_raw(cell)),
+                        ..pattern(predicate, None)
+                    },
+                    &mut out,
+                );
+                if predicate == rest {
+                    cells.extend(out[before..].iter().map(|s| s.triple[2]));
                 }
             }
         }
