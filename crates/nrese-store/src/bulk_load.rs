@@ -421,6 +421,7 @@ impl<'a> Source<'a> {
                             in_flight.fetch_add(size, Ordering::AcqRel);
                             scope.spawn(move |_| {
                                 load.add_at(chunk, at, &full);
+                                drop(full);
                                 in_flight.fetch_sub(size, Ordering::AcqRel);
                             });
                         }
@@ -456,11 +457,11 @@ fn within_bound(
     Ok(quad)
 }
 
-/// The bytes `quad`'s terms hold, read from their lengths; a triple term's follow its objects
-/// no deeper than the ceiling [`within_bound`] checked.
+/// The bytes `quad` holds in a batch, its slot and its terms' lengths; a triple term's follow
+/// its objects no deeper than the ceiling [`within_bound`] checked.
 fn held(quad: &Quad) -> usize {
     let names = quad.subject.heap_bytes() + quad.predicate.heap_bytes();
-    names + quad.object.heap_bytes() + quad.graph_name.heap_bytes()
+    size_of::<Quad>() + names + quad.object.heap_bytes() + quad.graph_name.heap_bytes()
 }
 
 /// Parses `quads` (a file's chunk `chunk`) in batches into `load` on the current thread,
