@@ -10,21 +10,24 @@
 //! - **The same reader:** the limited reader on A and on B, on everything it is told: the
 //!   rows, the status with every reason, the QL report, and EXPLAIN's status and QL block.
 //! - **Against a reader of every graph:** the limited reader on B against a reader of every
-//!   graph on A, on the rows, the reasons from the rewriting (source `ql`), the QL report and
-//!   EXPLAIN's QL block. The rest differs by access alone, whatever the data, and isn't
-//!   compared: under `owl2-ql` a reader shown the inferences its graphs support is told that
-//!   it can't read every graph, so its answers may be incomplete; a reader of every graph is
-//!   told the store's consistency; and EXPLAIN clears a limited reader's steps and rewrites.
+//!   graph on A, on the rows, the QL report's counts and bounds, and the reasons from the
+//!   rewriting (source `ql`) in the result, the QL report and EXPLAIN's QL block. The rest
+//!   differs by access alone, whatever the data, and isn't compared: under `owl2-ql` a reader
+//!   shown the inferences its graphs support is told that it can't read every graph, so its
+//!   answers may be incomplete (`rules`); a reader of every graph is told the store's
+//!   consistency (`consistency`); both reach the status, the QL report's status line and
+//!   EXPLAIN's status string, which are left out; and EXPLAIN clears a limited reader's steps
+//!   and rewrites.
 
-use nrese_engine::Snapshot;
+use nrese_engine::{QuadPattern, ReadModel, Snapshot};
 use nrese_rdf::NamedNodeRef;
 use nrese_reasoner::rulesets::Ruleset;
 use nrese_store::access::{
     AccessPolicy, AccessState, Change, DefaultGraphRight, Fallback, Inferred, Principal, RoleRule,
 };
 use nrese_store::{
-    BulkLoadRequest, CancellationToken, GraphTarget, ReadScope, SerializedQueryResult,
-    SolutionsResultFormat, SparqlQueryRequest, StoreConfig, StoreService,
+    BulkLoadRequest, CancellationToken, GraphTarget, QlRewritingMode, ReadScope,
+    SerializedQueryResult, SolutionsResultFormat, SparqlQueryRequest, StoreConfig, StoreService,
 };
 
 const PREFIXES: &str = "@prefix : <http://e/> .\n\
@@ -37,7 +40,22 @@ const QUERY_PREFIXES: &str = "PREFIX : <http://e/> PREFIX owl: <http://www.w3.or
 /// A store under `owl2-ql`, the QL settings at their defaults, loaded from the one TriG
 /// document `data`, so a blank node is shared across its graphs.
 fn store(data: &str) -> StoreService {
-    let store = StoreService::new(StoreConfig::in_memory()).unwrap();
+    loaded(data, Ruleset::Owl2Ql, StoreConfig::in_memory())
+}
+
+/// A store under `owl2-rl` with the QL rewriting on, loaded from the one TriG document `data`.
+fn store_rl(data: &str) -> StoreService {
+    let config = StoreConfig {
+        ql_rewriting: QlRewritingMode::On,
+        ..StoreConfig::in_memory()
+    };
+    loaded(data, Ruleset::Owl2Rl, config)
+}
+
+/// A store under `ruleset` and `config`, its rules registered, loaded from the one TriG
+/// document `data`.
+fn loaded(data: &str, ruleset: Ruleset, config: StoreConfig) -> StoreService {
+    let store = StoreService::new(config).unwrap();
     let dir = tempfile::tempdir().unwrap();
     let file = dir.path().join("data.trig");
     std::fs::write(&file, format!("{PREFIXES}{data}")).unwrap();
@@ -49,8 +67,8 @@ fn store(data: &str) -> StoreService {
             invalid: None,
         })
         .unwrap();
-    store.rematerialise(Ruleset::Owl2Ql).unwrap();
-    store.use_reasoning_rules(Some(Ruleset::Owl2Ql.into()));
+    store.rematerialise(ruleset).unwrap();
+    store.use_reasoning_rules(Some(ruleset.into()));
     store
 }
 
@@ -120,8 +138,9 @@ fn rows(result: &SerializedQueryResult) -> String {
     format!("rows: {rows:?}\n")
 }
 
-/// The QL report of `result`: its counts, the bounds it reached, its status and reasons.
-fn report(result: &SerializedQueryResult) -> String {
+/// The QL report of `result`: its counts, the bounds it reached, and its status and reasons;
+/// with `rewriting_only`, its counts, the bounds and its reasons from the rewriting alone.
+fn report(result: &SerializedQueryResult, rewriting_only: bool) -> String {
     let Some(report) = &result.ql else {
         return "ql report: none\n".to_owned();
     };
@@ -134,30 +153,50 @@ fn report(result: &SerializedQueryResult) -> String {
         report.atoms,
         report.limits
     );
-    out += &format!("ql status: {}\n", report.completeness.header());
+    if !rewriting_only {
+        out += &format!("ql status: {}\n", report.completeness.header());
+    }
     for reason in &report.completeness.reasons {
-        out += &format!("  ql reason [{}]: {}\n", reason.source, reason.text);
+        if !rewriting_only || reason.source == "ql" {
+            out += &format!("  ql reason [{}]: {}\n", reason.source, reason.text);
+        }
     }
     out
 }
 
-/// EXPLAIN's QL block of `query` for the reader of `request`.
-fn explained_ql(store: &StoreService, request: &SparqlQueryRequest) -> String {
+/// EXPLAIN's QL block of `query` for the reader of `request`: its counts, the bounds and its
+/// status; with `rewriting_only`, its counts, the bounds and its reasons from the rewriting
+/// alone.
+fn explained_ql(
+    store: &StoreService,
+    request: &SparqlQueryRequest,
+    rewriting_only: bool,
+) -> String {
     match store
         .prepare_query(request)
         .and_then(|prepared| store.explain_query(&prepared, &CancellationToken::new()))
     {
-        Ok(explained) => format!(
-            "explain ql: {:?}\n",
-            explained.ql.as_ref().map(|r| (
-                r.patterns,
-                r.witnesses,
-                r.branches,
-                r.atoms,
-                r.limits.clone(),
-                r.completeness.header()
-            ))
-        ),
+        Ok(explained) => match explained.ql.as_ref() {
+            Some(r) => {
+                let counts = (
+                    r.patterns,
+                    r.witnesses,
+                    r.branches,
+                    r.atoms,
+                    r.limits.clone(),
+                );
+                if rewriting_only {
+                    let reasons: Vec<&str> = (r.completeness.reasons.iter())
+                        .filter(|reason| reason.source == "ql")
+                        .map(|reason| reason.text.as_str())
+                        .collect();
+                    format!("explain ql: {counts:?}, ql reasons {reasons:?}\n")
+                } else {
+                    format!("explain ql: {counts:?}, {}\n", r.completeness.header())
+                }
+            }
+            None => "explain ql: none\n".to_owned(),
+        },
         Err(error) => format!("explain refused: {error:?}\n"),
     }
 }
@@ -185,7 +224,7 @@ fn told(store: &StoreService, query: &str, scope: ReadScope) -> String {
                 }
                 None => out += "status: none\n",
             }
-            out + &report(&result)
+            out + &report(&result, false)
         }
         Err(error) => format!("refused: {error:?}\n"),
     };
@@ -198,12 +237,12 @@ fn told(store: &StoreService, query: &str, scope: ReadScope) -> String {
             explained.completeness.as_ref().map(|c| c.header())
         );
     }
-    stable(&(out + &explained_ql(store, &request)))
+    stable(&(out + &explained_ql(store, &request, false)))
 }
 
 /// What the rewriting tells the reader of `scope` of `query`, without what access alone
-/// decides: the rows, the reasons from the rewriting (source `ql`), the QL report and
-/// EXPLAIN's QL block.
+/// decides: the rows, the QL report's counts and bounds, and the reasons from the rewriting
+/// (source `ql`) in the result, the QL report and EXPLAIN's QL block.
 fn told_by_the_rewriting(store: &StoreService, query: &str, scope: ReadScope) -> String {
     let request = request(query, scope);
     let out = match store.execute_query(&request) {
@@ -217,11 +256,11 @@ fn told_by_the_rewriting(store: &StoreService, query: &str, scope: ReadScope) ->
             {
                 out += &format!("  reason [ql]: {}\n", reason.text);
             }
-            out + &report(&result)
+            out + &report(&result, true)
         }
         Err(error) => format!("refused: {error:?}\n"),
     };
-    stable(&(out + &explained_ql(store, &request)))
+    stable(&(out + &explained_ql(store, &request, true)))
 }
 
 /// A case: the reader's graphs alone (A), the same with a graph it can't read (B), each one
@@ -230,6 +269,7 @@ struct Case {
     a: String,
     b: String,
     queries: &'static [&'static str],
+    load: fn(&str) -> StoreService,
 }
 
 impl Case {
@@ -238,13 +278,14 @@ impl Case {
             a: readable.to_owned(),
             b,
             queries,
+            load: store,
         }
     }
 
     /// The queries where the limited reader is told differently on A and on B, everything
     /// compared; each told text printed.
     fn same_reader(&self) -> Vec<String> {
-        let (a, b) = (store(&self.a), store(&self.b));
+        let (a, b) = ((self.load)(&self.a), (self.load)(&self.b));
         let mut differ = Vec::new();
         for query in self.queries {
             let (on_a, on_b) = (told(&a, query, reader()), told(&b, query, reader()));
@@ -263,7 +304,7 @@ impl Case {
     /// The queries where the limited reader on B is told by the rewriting otherwise than a
     /// reader of every graph on A; each told text printed.
     fn against_every_graph(&self) -> Vec<String> {
-        let (a, b) = (store(&self.a), store(&self.b));
+        let (a, b) = ((self.load)(&self.a), (self.load)(&self.b));
         let mut differ = Vec::new();
         for query in self.queries {
             let on_a = told_by_the_rewriting(&a, query, ReadScope::All);
@@ -609,5 +650,177 @@ fn a_hidden_mention_of_a_reserved_member_changes_nothing_the_reader_is_told() {
 #[test]
 fn a_hidden_mention_of_a_reserved_member_tells_what_its_graphs_alone_tell() {
     let differ = hidden_reserved_mention().against_every_graph();
+    assert!(differ.is_empty(), "{differ:#?}");
+}
+
+const ON_A: &[&str] = &["SELECT ?x WHERE { ?x a :A }"];
+const TYPE: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#type";
+const FIRST: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#first";
+
+/// The dictionary id of the subjects of the asserted statements `?s predicate object` in
+/// `store`, `object` given by its id.
+fn subjects(store: &StoreService, predicate: &str, object: u64) -> Vec<u64> {
+    let snapshot: Snapshot = store.read_snapshot(None).unwrap();
+    let mut pattern = QuadPattern::all();
+    pattern.predicate = snapshot.lookup(NamedNodeRef::new_unchecked(predicate).into());
+    pattern.object = Some(nrese_engine::TermId::from_raw(object));
+    snapshot
+        .quads_for_pattern_in(ReadModel::Asserted, &pattern)
+        .map(|quad| quad.subject.raw())
+        .collect()
+}
+
+/// The dictionary id of the IRI `iri` in `store`.
+fn iri(store: &StoreService, iri: &str) -> u64 {
+    let snapshot: Snapshot = store.read_snapshot(None).unwrap();
+    snapshot
+        .lookup(NamedNodeRef::new_unchecked(iri).into())
+        .expect("an id")
+        .raw()
+}
+
+/// The one subject of the asserted `?s predicate <object>` in `store`.
+fn subject_of(store: &StoreService, predicate: &str, object: &str) -> u64 {
+    let found = subjects(store, predicate, iri(store, object));
+    assert_eq!(found.len(), 1, "setup: one subject of {predicate} {object}");
+    found[0]
+}
+
+/// The class expression `_:e` (`∀:p.:X`, an `owl2-rl` superclass) with two members: `_:y`,
+/// and `_:c1`, the first cell of the list of `:C owl:intersectionOf (:A :B)`. The member
+/// statement given first names its blank node first.
+fn cell_member(cell_first: bool) -> String {
+    let members = if cell_first {
+        "_:c1 a _:e .\n_:y a _:e ."
+    } else {
+        "_:y a _:e .\n_:c1 a _:e ."
+    };
+    format!(
+        "{members}\n:C owl:intersectionOf _:c1 .\n_:c1 rdf:first :A ; rdf:rest _:c2 .\n\
+         _:c2 rdf:first :B ; rdf:rest rdf:nil .\n\
+         _:e a owl:Restriction ; owl:onProperty :p ; owl:allValuesFrom :X ."
+    )
+}
+
+/// The dictionary ids of `_:y` and `_:c1` in a store loaded from [`cell_member`].
+fn member_ids(store: &StoreService) -> (u64, u64) {
+    let cell = subject_of(store, FIRST, "http://e/A");
+    let expression = subject_of(
+        store,
+        "http://www.w3.org/2002/07/owl#onProperty",
+        "http://e/p",
+    );
+    let members = subjects(store, TYPE, expression);
+    let other: Vec<u64> = members.into_iter().filter(|m| *m != cell).collect();
+    assert_eq!(other.len(), 1, "setup: one member besides the cell");
+    (other[0], cell)
+}
+
+/// Spec (no order of dictionary ids changes what a reader is told): under `owl2-rl` with the
+/// rewriting on, a reader of every graph is told the same of two loads of one class
+/// expression's members, a plain node and a list cell, whichever has the lower id.
+#[test]
+fn the_order_of_a_plain_and_a_list_cell_member_changes_nothing_a_reader_of_every_graph_is_told() {
+    let (plain_first, cell_first) = (store_rl(&cell_member(false)), store_rl(&cell_member(true)));
+    let (a, b) = (member_ids(&plain_first), member_ids(&cell_first));
+    assert!(
+        a.0 < a.1 && b.1 < b.0,
+        "setup: the two loads must swap the ids of _:y and _:c1: {a:?}, {b:?}"
+    );
+    let differ: Vec<&str> = ON_A
+        .iter()
+        .filter(|query| {
+            let on_a = told(&plain_first, query, ReadScope::All);
+            let on_b = told(&cell_first, query, ReadScope::All);
+            eprintln!("=== {query}\n--- _:y first:\n{on_a}--- _:c1 first:\n{on_b}");
+            on_a != on_b
+        })
+        .copied()
+        .collect();
+    assert!(differ.is_empty(), "{differ:#?}");
+}
+
+/// The reader's graph as [`cell_member`] with `_:y` first; the hidden graph, loaded first,
+/// mentions `_:c1`, which gives it the lower id.
+fn hidden_cell_mention() -> Case {
+    let readable = cell_member(false);
+    let b = format!(":closed {{ _:c1 :seen :g . }}\n{readable}");
+    let (plain, hidden) = (store_rl(&readable), store_rl(&b));
+    let (a, h) = (member_ids(&plain), member_ids(&hidden));
+    assert!(
+        a.0 < a.1 && h.1 < h.0,
+        "setup: the hidden graph must swap the ids of _:y and _:c1: {a:?}, {h:?}"
+    );
+    Case {
+        load: store_rl,
+        ..Case::new(&readable, b, ON_A)
+    }
+}
+
+/// Spec (graph scope): a graph the reader can't read that mentions a list cell of its own
+/// first, and so gives it the lower id of an expression's two members, tells it nothing.
+#[test]
+fn a_hidden_mention_of_a_list_cell_member_changes_nothing_the_reader_is_told() {
+    let differ = hidden_cell_mention().same_reader();
+    assert!(differ.is_empty(), "{differ:#?}");
+}
+
+/// Spec (graph scope): as above, the rewriting's part compared with a reader of every graph
+/// of the reader's graphs alone.
+#[test]
+fn a_hidden_mention_of_a_list_cell_member_tells_what_its_graphs_alone_tell() {
+    let differ = hidden_cell_mention().against_every_graph();
+    assert!(differ.is_empty(), "{differ:#?}");
+}
+
+/// `:C owl:intersectionOf _:l1`, whose first cell has two `rdf:rest` values, `_:l2` (ending
+/// the list) and `_:l3` (going on to `_:c`, a cell of `:E`'s list too). The cell given first
+/// names its blank node first.
+fn two_rests(third_first: bool) -> String {
+    let (cells, rests) = if third_first {
+        (
+            "_:l3 rdf:first :D ; rdf:rest _:c .\n_:l2 rdf:first :B ; rdf:rest rdf:nil .",
+            "_:l3 , _:l2",
+        )
+    } else {
+        (
+            "_:l2 rdf:first :B ; rdf:rest rdf:nil .\n_:l3 rdf:first :D ; rdf:rest _:c .",
+            "_:l2 , _:l3",
+        )
+    };
+    format!(
+        "{cells}\n:C owl:intersectionOf _:l1 .\n_:l1 rdf:first :A ; rdf:rest {rests} .\n\
+         :E owl:intersectionOf _:m .\n_:m rdf:first :F ; rdf:rest _:c .\n\
+         _:c rdf:first :G ; rdf:rest rdf:nil ."
+    )
+}
+
+/// Spec (no order of dictionary ids changes what a reader is told): under `owl2-rl` with the
+/// rewriting on, a reader of every graph is told the same of two loads of a list cell with
+/// two `rdf:rest` values, whichever of the two has the lower id.
+#[test]
+fn the_order_of_two_rests_of_a_list_cell_changes_nothing_a_reader_of_every_graph_is_told() {
+    let (second_first, third_first) = (store_rl(&two_rests(false)), store_rl(&two_rests(true)));
+    let ids = |store: &StoreService| {
+        (
+            subject_of(store, FIRST, "http://e/B"),
+            subject_of(store, FIRST, "http://e/D"),
+        )
+    };
+    let (a, b) = (ids(&second_first), ids(&third_first));
+    assert!(
+        a.0 < a.1 && b.1 < b.0,
+        "setup: the two loads must swap the ids of _:l2 and _:l3: {a:?}, {b:?}"
+    );
+    let differ: Vec<&str> = ON_A
+        .iter()
+        .filter(|query| {
+            let on_a = told(&second_first, query, ReadScope::All);
+            let on_b = told(&third_first, query, ReadScope::All);
+            eprintln!("=== {query}\n--- _:l2 first:\n{on_a}--- _:l3 first:\n{on_b}");
+            on_a != on_b
+        })
+        .copied()
+        .collect();
     assert!(differ.is_empty(), "{differ:#?}");
 }
