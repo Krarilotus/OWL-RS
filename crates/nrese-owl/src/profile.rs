@@ -961,32 +961,28 @@ pub(crate) fn positive_terms(o: &ReadView, e: ExprId, positive: bool, out: &mut 
     }
 }
 
-/// A term to name an axiom's hazard by: a property, else a class or an individual of its
-/// expressions (`C ⊑ {a}` names no property).
+/// A term to name an axiom's hazard by: the least ([`ReadView::least`]) of its properties,
+/// else of the classes and individuals of its expressions (`C ⊑ {a}` names no property).
 pub(crate) fn label(o: &ReadView, axiom: &Axiom) -> Option<Term> {
-    /// The first class or individual from the left of `roots`, with a stack of its own
-    /// (the nesting depth is no call depth). An expression seen is passed over with all it
-    /// holds: it named none, or the walk had ended.
+    /// The least class or individual under `roots`, with a stack of its own (the nesting
+    /// depth is no call depth), each expression once.
     fn any(o: &ReadView, roots: &[ExprId]) -> Option<Term> {
         let mut seen = ExprSet::default();
-        let mut stack: Vec<ExprId> = roots.iter().rev().copied().collect();
+        let mut stack: Vec<ExprId> = roots.to_vec();
+        let mut found = Vec::new();
         while let Some(e) = stack.pop() {
             if !seen.insert(e) {
                 continue;
             }
             match o.class(e) {
-                ClassExpr::Class(c) => return Some(*c),
-                ClassExpr::OneOf(xs) => {
-                    if let Some(&x) = xs.first() {
-                        return Some(x);
-                    }
-                }
-                ClassExpr::And(es) | ClassExpr::Or(es) => stack.extend(es.iter().rev()),
+                ClassExpr::Class(c) => found.push(*c),
+                ClassExpr::OneOf(xs) => found.extend(xs),
+                ClassExpr::And(es) | ClassExpr::Or(es) => stack.extend(es),
                 ClassExpr::Not(e) => stack.push(*e),
                 _ => {}
             }
         }
-        None
+        o.least(found)
     }
     let exprs: Vec<ExprId> = match axiom {
         Axiom::SubClassOf(a, b) => vec![*a, *b],
@@ -997,17 +993,14 @@ pub(crate) fn label(o: &ReadView, axiom: &Axiom) -> Option<Term> {
             _ => v.clone(),
         },
         // Equality of individuals names no property or class.
-        Axiom::SameIndividual(v) => return v.first().copied(),
+        Axiom::SameIndividual(v) => return o.least(v.iter().copied()),
         Axiom::ObjectPropertyDomain(_, c)
         | Axiom::ObjectPropertyRange(_, c)
         | Axiom::DataPropertyDomain(_, c)
         | Axiom::ClassAssertion(c, _) => vec![*c],
         _ => Vec::new(),
     };
-    properties(o, axiom)
-        .first()
-        .copied()
-        .or_else(|| any(o, &exprs))
+    o.least(properties(o, axiom)).or_else(|| any(o, &exprs))
 }
 
 /// The properties whose edges can make individuals equal: functional, inverse functional,
@@ -1323,6 +1316,8 @@ pub fn premise_within(o: &ReadView, poll: &mut Poll<'_>) -> Result<Premise, Stop
         qualified_data_max: _,
         rules_unread: _,
         list_cell_outside: _,
+        // Values that name a hazard's term, not axioms.
+        values: _,
     } = o;
     Ok(Premise {
         fatal: diagnostics.iter().any(crate::Diagnostic::is_fatal),

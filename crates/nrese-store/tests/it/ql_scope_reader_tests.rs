@@ -978,15 +978,19 @@ fn a_predicate_only_a_hidden_graph_holds_tells_what_its_graphs_alone_tell() {
 }
 
 /// Spec (as above, for equality: `eq-rep-p` and the other equality rules equate only terms
-/// statements hold): under `owl2-ql`, whose closure applies no equality, `owl:sameAs` between
-/// individuals makes a hazard on every term; a reader of every graph on a store that never
-/// held `<urn:ex:never>` is given no reason naming it.
+/// statements hold): under `owl2-rl` with the rewriting on, `:K ⊑ {:o}`, outside the profile,
+/// can equate individuals, a hazard on every term that `:p`'s read is told of. A reader of
+/// every graph on a store that never held `<urn:ex:never>` is given no reason naming it, and
+/// is told `complete`.
 #[test]
 fn a_predicate_no_graph_holds_is_given_no_reason_by_equality() {
-    let store = store(":x owl:sameAs :y .\n:a :p :b .");
+    let store = store_rl(":K rdfs:subClassOf [ owl:oneOf ( :o ) ] .\n:a :p :b .");
+    let (on_p, _) = told_about(&store, "SELECT * WHERE { ?x :p ?y }", ReadScope::All, NEVER);
+    eprintln!("=== ?x :p ?y\n{on_p}");
+    assert!(on_p.contains("equates individuals"), "{on_p}");
     let (told, named) = told_about(&store, ON_NEVER[0], ReadScope::All, NEVER);
     eprintln!("=== {}\n{told}", ON_NEVER[0]);
-    assert!(!named, "{told}");
+    assert!(!named && told.contains("status: complete"), "{told}");
 }
 
 /// Spec (the RL tables' eq-rep-p): with `:p owl:sameAs <urn:ex:never>` and `:a :p :b`,

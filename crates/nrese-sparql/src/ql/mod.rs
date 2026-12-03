@@ -29,10 +29,12 @@ pub struct ConstructGroup {
     pub decided_by: &'static str,
 }
 pub use print::{PrintForm, Printed, print};
+pub use text::{DEEPER, TEXT_DEPTH, reader_text};
 
 mod print;
 #[cfg(test)]
 mod tests;
+mod text;
 
 const RDF: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#";
 const RDFS: &str = "http://www.w3.org/2000/01/rdf-schema#";
@@ -1255,22 +1257,20 @@ const BLANK_TOP: u64 = TermId::kind_range(nrese_engine::TermKind::BlankNode)
 const STAND_IN: u64 = BLANK_TOP - (1 << 32);
 
 /// Whether `id` is a stand-in individual's ([`with_members`]), which no store holds: its
-/// text is a blank node's, [`STAND_IN_TEXT`], never decoded.
+/// text is a blank node's, [`nrese_owl::BLANK_NODE`], never decoded.
 pub(crate) fn is_stand_in(id: u64) -> bool {
     id > STAND_IN && id <= BLANK_TOP
 }
 
-/// How a reason names a stand-in individual.
-const STAND_IN_TEXT: &str = "a blank node";
-
-/// How a reason names term `t` of `snapshot`, a stand-in individual ([`is_stand_in`])
-/// included.
+/// How a reason names term `t` of `snapshot` ([`reader_text`]), a stand-in individual
+/// ([`is_stand_in`]) included.
 pub(crate) fn name(snapshot: &Snapshot, t: u64) -> String {
     match is_stand_in(t) {
-        true => STAND_IN_TEXT.to_owned(),
-        false => {
-            (snapshot.decode(TermId::from_raw(t))).map_or(format!("term {t}"), |t| t.to_string())
-        }
+        true => nrese_owl::BLANK_NODE.to_owned(),
+        false => (snapshot.decode(TermId::from_raw(t))).map_or_else(
+            || nrese_owl::UNREADABLE.to_owned(),
+            |t| reader_text(t.as_ref()),
+        ),
     }
 }
 
@@ -1350,6 +1350,15 @@ impl nrese_owl::Terms for SnapshotTerms<'_> {
             Term::NamedNode(n) => Some(n.into_string()),
             _ => None,
         }
+    }
+}
+
+impl nrese_owl::QlTerms for SnapshotTerms<'_> {
+    fn text(&self, term: nrese_owl::Term) -> Option<String> {
+        if is_stand_in(term) {
+            return Some(nrese_owl::BLANK_NODE.to_owned());
+        }
+        Some(text::reader_text(self.decode(term)?.as_ref()))
     }
 }
 

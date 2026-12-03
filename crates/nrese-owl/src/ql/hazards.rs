@@ -7,7 +7,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 
 use super::tbox::{Basic, Type};
 use crate::diagnostics::Diagnostic;
-use crate::mapping::{Ontology, ReadView};
+use crate::mapping::{Ontology, ReadView, TermKey};
 use crate::model::{Axiom, Characteristic, ClassExpr, ExprId, Term};
 use crate::poll::Poll;
 use nrese_exec::Stop;
@@ -52,13 +52,19 @@ pub enum Hazard {
     /// none of that side's classes or properties (`⊤ ⊓ ≥ 0 R.⊤`, `B ⊔ ¬B`), where the
     /// rewriting doesn't read the axiom.
     OpenLeft(Term),
+    /// [`Self::OpenLeft`] where the term is an anonymous individual (a blank node) its
+    /// conclusion enumerates, which a reason never names.
+    OpenLeftAnonymous,
     /// An axiom on the term outside the profile of the closure the rewriting runs over,
     /// and not covered by another hazard ([`crate::profile::covered`]). The closure's rules
     /// are complete only for that profile, so named individuals may miss its conclusions
     /// (I24c).
     OutsideProfile(Term),
-    /// An axiom outside the profile, as [`Self::OutsideProfile`], that equates individuals
-    /// and names no term: global, which needs none.
+    /// [`Self::OutsideProfile`] where the only term to name it by is an anonymous individual
+    /// (a blank node), which a reason never names: its label is the store's.
+    OutsideProfileAnonymous,
+    /// An axiom outside the profile, as [`Self::OutsideProfile`], that equates individuals:
+    /// global, named by no term whether or not one could name it.
     Equating,
     /// An axiom the reader leaves out or alters ([`Diagnostic::alters_axioms`]), with its
     /// diagnostic: any term may miss the axiom's conclusions (I24c-2): global.
@@ -72,6 +78,9 @@ pub enum Hazard {
     /// ([`Ontology::noncanonical_cardinality`]); under either, an empty intersection or union
     /// ([`Ontology::empty_list`]): global.
     Unread(Term),
+    /// [`Self::Unread`] where the term is a blank node (a restriction or a list), which a
+    /// reason never names.
+    UnreadAnonymous,
 }
 
 /// A data property whose values OWL 2 RL's rules would compare or type, where the rule
@@ -80,27 +89,44 @@ pub enum Hazard {
 /// assertion of it (prp-npa2), disjoint data properties (prp-pdw, prp-adp), a hasValue
 /// (cls-hv2), a someValuesFrom (cls-svf1) or a qualified maximum (`owl:onDataRange`, which
 /// cls-maxqc1-4 don't read: [`Ontology::qualified_data_max`]) on it. `None`: the closure's
-/// answers don't rest on these.
+/// answers don't rest on these. The property a QL reason names: of several, the least by
+/// value ([`ReadView::least`]).
 pub fn reads_data_values(ontology: &Ontology) -> Option<Term> {
-    reads_data_values_within(ontology, &mut Poll::unstopped()).expect("never stops")
+    data_values(ontology, &mut Poll::unstopped(), true).expect("never stops")
 }
 
-/// [`reads_data_values`], each axiom and class expression a unit of `poll`'s.
+/// [`reads_data_values`] for the OWL 2 RL premise, which asks whether there is one: the first
+/// found, the scan stopped there, each axiom and class expression a unit of `poll`'s.
 pub(crate) fn reads_data_values_within(
     ontology: &ReadView,
     poll: &mut Poll<'_>,
 ) -> Result<Option<Term>, Stop> {
+    data_values(ontology, poll, false)
+}
+
+/// The axioms' properties if any, else the qualified maximum's, else the expressions': the
+/// least of them by value where `least`, else the first found.
+fn data_values(
+    ontology: &ReadView,
+    poll: &mut Poll<'_>,
+    least: bool,
+) -> Result<Option<Term>, Stop> {
+    let mut found = Vec::new();
     for axiom in &ontology.axioms {
         poll.tick(1)?;
-        let found = match axiom {
-            Axiom::HasKey(_, _, data) => data.first().copied(),
-            Axiom::NegativeDataPropertyAssertion(p, ..) => Some(*p),
-            Axiom::DisjointDataProperties(ps) => ps.first().copied(),
-            _ => None,
+        let properties = match axiom {
+            Axiom::HasKey(_, _, data) => data.as_slice(),
+            Axiom::NegativeDataPropertyAssertion(p, ..) => std::slice::from_ref(p),
+            Axiom::DisjointDataProperties(ps) => ps.as_slice(),
+            _ => &[],
         };
-        if found.is_some() {
-            return Ok(found);
+        match properties.first() {
+            Some(&p) if !least => return Ok(Some(p)),
+            _ => found.extend_from_slice(properties),
         }
+    }
+    if !found.is_empty() {
+        return Ok(ontology.least(found));
     }
     if ontology.qualified_data_max.is_some() {
         return Ok(ontology.qualified_data_max);
@@ -109,10 +135,13 @@ pub(crate) fn reads_data_values_within(
     for e in 0..classes.len() as u32 {
         poll.tick(1)?;
         if let ClassExpr::DataHasValue(p, _) | ClassExpr::DataSome(p, _) = *classes.get(e) {
-            return Ok(Some(p));
+            if !least {
+                return Ok(Some(p));
+            }
+            found.push(p);
         }
     }
-    Ok(None)
+    Ok(ontology.least(found))
 }
 
 impl Hazard {
@@ -137,7 +166,9 @@ impl Hazard {
     /// The profile that can decide conclusions about this construct.
     pub fn decided_by(self) -> &'static str {
         match self {
-            Self::LeftOut(_) | Self::Unread(_) => "owl2-dl where the input is OWL 2 DL",
+            Self::LeftOut(_) | Self::Unread(_) | Self::UnreadAnonymous => {
+                "owl2-dl where the input is OWL 2 DL"
+            }
             _ => "owl2-dl",
         }
     }
@@ -165,7 +196,11 @@ impl Hazard {
             | Self::OutsideProfile(t)
             | Self::DataValues(t)
             | Self::Unread(t) => t,
-            Self::Equating | Self::LeftOut(_) => return None,
+            Self::OutsideProfileAnonymous
+            | Self::OpenLeftAnonymous
+            | Self::UnreadAnonymous
+            | Self::Equating
+            | Self::LeftOut(_) => return None,
         })
     }
 
@@ -209,8 +244,16 @@ impl Hazard {
             Self::OpenLeft(_) => {
                 format!("an axiom on {t} whose left side any individual may be in")
             }
+            Self::OpenLeftAnonymous => "an axiom whose left side any individual may be in, on \
+                                        an anonymous individual"
+                .to_owned(),
             Self::OutsideProfile(_) => {
                 format!("an axiom on {t} outside the profile whose rules the closure applies")
+            }
+            Self::OutsideProfileAnonymous => {
+                "an axiom outside the profile whose rules the closure applies, on an anonymous \
+                 individual"
+                    .to_owned()
             }
             Self::Equating => "an axiom outside the profile equates individuals".to_owned(),
             Self::LeftOut(d) => format!(
@@ -227,6 +270,43 @@ impl Hazard {
                  in the mapping's spelling (\"0\" or \"1\"^^xsd:nonNegativeInteger), or an \
                  empty intersection or union"
             ),
+            Self::UnreadAnonymous => "the rules don't read a blank node as the RDF mapping does: \
+                                      a cardinality they read only in the mapping's spelling \
+                                      (\"0\" or \"1\"^^xsd:nonNegativeInteger), or an empty \
+                                      intersection or union"
+                .to_owned(),
+        }
+    }
+
+    /// Its kind's place in a choice among hazards on one term ([`hazard_key`]): the order of
+    /// the variants.
+    fn rank(self) -> u8 {
+        match self {
+            Self::Transitive(_) => 0,
+            Self::Chain(_) => 1,
+            Self::Functional(_) => 2,
+            Self::Key(_) => 3,
+            Self::Cardinality(_) => 4,
+            Self::Universal(_) => 5,
+            Self::Value(_) => 6,
+            Self::SelfRestriction(_) => 7,
+            Self::LeftExistential(_) => 8,
+            Self::LeftMinimum(_) => 9,
+            Self::LeftClass(_) => 10,
+            Self::Union(_) => 11,
+            Self::Enumeration(_) => 12,
+            Self::Filler(_) => 13,
+            Self::Asserted(_) => 14,
+            Self::Untyped(_) => 15,
+            Self::OpenLeft(_) => 16,
+            Self::OpenLeftAnonymous => 17,
+            Self::OutsideProfile(_) => 18,
+            Self::OutsideProfileAnonymous => 19,
+            Self::Equating => 20,
+            Self::LeftOut(_) => 21,
+            Self::DataValues(_) => 22,
+            Self::Unread(_) => 23,
+            Self::UnreadAnonymous => 24,
         }
     }
 }
@@ -383,6 +463,90 @@ impl Collect<'_> {
     }
 }
 
+/// `on(t)`, or `anonymous` where `t` is an anonymous individual or another blank node
+/// ([`TermKey::Anonymous`]), which a reason never names: its label is the store's.
+fn naming(o: &Ontology, t: Term, on: fn(Term) -> Hazard, anonymous: Hazard) -> Hazard {
+    match o.term_key(t) {
+        TermKey::Anonymous(_) => anonymous,
+        _ => on(t),
+    }
+}
+
+/// [`Hazard::OutsideProfile`] on `t`, by [`naming`].
+fn outside_profile(o: &Ontology, t: Term) -> Hazard {
+    naming(
+        o,
+        t,
+        Hazard::OutsideProfile,
+        Hazard::OutsideProfileAnonymous,
+    )
+}
+
+/// [`Hazard::Unread`] on `t`, by [`naming`].
+pub(crate) fn unread_hazard(o: &Ontology, t: Term) -> Hazard {
+    naming(o, t, Hazard::Unread, Hazard::UnreadAnonymous)
+}
+
+/// [`hazard_key`]'s value.
+type HazardKey<'a> = (bool, Option<TermKey<'a>>, u8, Option<(bool, String)>);
+
+/// A hazard's place in a choice among hazards, the same in every load order: the term it
+/// names by value ([`Ontology::term_key`]), one that names none after every one that names
+/// one; then its kind ([`Hazard::rank`]); then, for a diagnostic, the reader's catch-all
+/// ([`Diagnostic::Malformed`]) after every specific kind, and among those of equal rank its
+/// text with each term written by value.
+fn hazard_key(o: &Ontology, h: Hazard) -> HazardKey<'_> {
+    let t = h.term();
+    let text = match h {
+        Hazard::LeftOut(d) => Some((
+            matches!(d, Diagnostic::Malformed { .. }),
+            d.describe(&|t| o.term_text(t)),
+        )),
+        _ => None,
+    };
+    (t.is_none(), t.map(|t| o.term_key(t)), h.rank(), text)
+}
+
+/// The lesser of `current` and `h` by [`hazard_key`]; `current` on a tie, and where they are
+/// one hazard (no key is read then).
+fn least_hazard(o: &Ontology, current: Option<Hazard>, h: Hazard) -> Hazard {
+    match current {
+        Some(c) if c == h || hazard_key(o, c) <= hazard_key(o, h) => c,
+        _ => h,
+    }
+}
+
+/// The lesser of `current` and `h` ([`least_hazard`]), either of which may be none.
+pub(crate) fn least_of(o: &Ontology, current: Option<Hazard>, h: Option<Hazard>) -> Option<Hazard> {
+    match h {
+        Some(h) => Some(least_hazard(o, current, h)),
+        None => current,
+    }
+}
+
+/// `seeds` grouped by hazard, the groups in the order of [`hazard_key`]: the order the walks
+/// take them in, the same in every load order. Only the distinct hazards are sorted: within
+/// a group the walk gives every term it reaches the group's hazard, so which seed goes
+/// first doesn't change what it reaches.
+fn by_hazard<S>(
+    o: &Ontology,
+    seeds: impl IntoIterator<Item = (S, Hazard)>,
+) -> Vec<(Hazard, Vec<S>)> {
+    let mut groups: HashMap<Hazard, Vec<S>> = HashMap::new();
+    for (s, h) in seeds {
+        groups.entry(h).or_default().push(s);
+    }
+    let mut groups: Vec<(Hazard, Vec<S>)> = groups.into_iter().collect();
+    groups.sort_by_cached_key(|&(h, _)| hazard_key(o, h));
+    groups
+}
+
+/// `h` kept for `t` in `map` where it is less ([`least_hazard`]) than the one there.
+fn keep_least(o: &Ontology, map: &mut HashMap<Term, Hazard>, t: Term, h: Hazard) {
+    let least = least_hazard(o, map.get(&t).copied(), h);
+    map.insert(t, least);
+}
+
 /// The named classes and properties of an expression, in the order of a walk from the
 /// left, with a stack of its own (the nesting depth is no call depth).
 fn terms(o: &Ontology, e: ExprId, out: &mut Vec<Term>) {
@@ -422,6 +586,97 @@ fn terms_where(
             | ClassExpr::DataExact(_, p, _) => out.push(*p),
         }
     }
+}
+
+/// The terms a reason of these hazards may name, or choose among by value
+/// ([`Ontology::term_key`]), each once: every term of a class expression; every term of an
+/// axiom other than an assertion; an assertion's property; every term a diagnostic's text
+/// writes; and the terms the reader kept for the hazards ([`Ontology::empty_list`] and the
+/// others). Never an assertion's individuals, a list's cells or the vocabulary of the
+/// statements: no reason names those, so the read takes the values of these terms only
+/// ([`crate::read_with_disjoint_reading`]).
+pub(crate) fn nameable(o: &Ontology) -> Vec<Term> {
+    let mut out: Vec<Term> = Vec::new();
+    for e in 0..o.classes.len() as u32 {
+        match o.classes.get(e) {
+            ClassExpr::Class(c) => out.push(*c),
+            ClassExpr::OneOf(individuals) => out.extend(individuals),
+            ClassExpr::HasValue(p, x) => out.extend([p.named(), *x]),
+            ClassExpr::Some(p, _)
+            | ClassExpr::All(p, _)
+            | ClassExpr::Min(_, p, _)
+            | ClassExpr::Max(_, p, _)
+            | ClassExpr::Exact(_, p, _)
+            | ClassExpr::HasSelf(p) => out.push(p.named()),
+            ClassExpr::DataSome(p, _)
+            | ClassExpr::DataAll(p, _)
+            | ClassExpr::DataHasValue(p, _)
+            | ClassExpr::DataMin(_, p, _)
+            | ClassExpr::DataMax(_, p, _)
+            | ClassExpr::DataExact(_, p, _) => out.push(*p),
+            ClassExpr::Thing
+            | ClassExpr::Nothing
+            | ClassExpr::And(_)
+            | ClassExpr::Or(_)
+            | ClassExpr::Not(_) => {}
+        }
+    }
+    // Every variant spelled out: an axiom added is a choice here, or it doesn't compile. An
+    // axiom's expressions are among the class expressions above.
+    for axiom in &o.axioms {
+        match axiom {
+            Axiom::ObjectPropertyAssertion(p, ..)
+            | Axiom::NegativeObjectPropertyAssertion(p, ..)
+            | Axiom::DataPropertyAssertion(p, ..)
+            | Axiom::NegativeDataPropertyAssertion(p, ..) => out.push(*p),
+            Axiom::SameIndividual(v) | Axiom::DifferentIndividuals(v) => out.extend(v),
+            Axiom::Declaration(_, t)
+            | Axiom::FunctionalDataProperty(t)
+            | Axiom::DataPropertyDomain(t, _)
+            | Axiom::DataPropertyRange(t, _)
+            | Axiom::DatatypeDefinition(t, _) => out.push(*t),
+            Axiom::SubDataPropertyOf(a, b) => out.extend([*a, *b]),
+            Axiom::EquivalentDataProperties(v) | Axiom::DisjointDataProperties(v) => out.extend(v),
+            Axiom::SubObjectPropertyOf(chain, q) => {
+                out.extend(chain.iter().chain([q]).map(|p| p.named()))
+            }
+            Axiom::EquivalentObjectProperties(v) | Axiom::DisjointObjectProperties(v) => {
+                out.extend(v.iter().map(|p| p.named()))
+            }
+            Axiom::InverseObjectProperties(p, q) => out.extend([p.named(), q.named()]),
+            Axiom::ObjectPropertyDomain(p, _)
+            | Axiom::ObjectPropertyRange(p, _)
+            | Axiom::ObjectCharacteristic(_, p) => out.push(p.named()),
+            Axiom::HasKey(_, ps, ds) => {
+                out.extend(ps.iter().map(|p| p.named()).chain(ds.iter().copied()))
+            }
+            Axiom::SubClassOf(..)
+            | Axiom::EquivalentClasses(_)
+            | Axiom::DisjointClasses(_)
+            | Axiom::DisjointUnion(..)
+            | Axiom::ClassAssertion(..) => {}
+        }
+    }
+    // The terms a diagnostic's text writes, as it writes them.
+    let written = std::cell::RefCell::new(Vec::new());
+    for d in &o.diagnostics {
+        d.describe(&|t| {
+            written.borrow_mut().push(t);
+            String::new()
+        });
+    }
+    out.extend(written.into_inner());
+    out.extend(
+        [
+            o.empty_list,
+            o.noncanonical_cardinality,
+            o.qualified_data_max,
+        ]
+        .into_iter()
+        .flatten(),
+    );
+    nrese_exec::sort::sort_dedup_ids(&mut out);
+    out
 }
 
 /// What the TBox read of an ontology, for its hazards.
@@ -487,6 +742,7 @@ fn hazards_with_rules(
     let mut open_individual: Option<Term> = None;
     // An individual asserted into an anonymous expression the closure doesn't apply.
     let mut asserted_outside: Option<Hazard> = None;
+    let mut asserted_by_expr: HashMap<ExprId, Hazard> = HashMap::new();
     let mut constructs = HashSet::new();
     let mut described = vec![false; o.axioms.len()];
     // Whether such an axiom concludes an existential: anonymous individuals of its own.
@@ -638,22 +894,29 @@ fn hazards_with_rules(
                 found.extend(ops.iter().map(|p| Hazard::Key(p.named())));
                 found.extend(dps.iter().map(|&p| Hazard::Key(p)));
             }
-            Axiom::ClassAssertion(c, a) if !matches!(o.class(*c), ClassExpr::Class(_)) => {
+            Axiom::ClassAssertion(c, _) if !matches!(o.class(*c), ClassExpr::Class(_)) => {
                 // OWL 2 QL asserts named classes only (OWL 2 Profiles §3.2.5), and the
                 // rewriting answers a class through its named subclasses: where the
                 // closure's rules don't apply the expression, any read may miss what it
-                // entails, a contradiction included. Named by the expression's first term,
-                // which no change of its members alone changes.
+                // entails, a contradiction included. Named by the expression's least term by
+                // value ([`Ontology::least`]), which neither a change of its members alone nor
+                // the load order changes; the least such axiom's is the global one.
                 if !(rl && crate::profile::rl_super(o, *c)) {
-                    let named = expr_terms(*c).first().copied().unwrap_or(*a);
-                    let hazard = Hazard::OutsideProfile(named);
-                    asserted_outside.get_or_insert(hazard);
+                    // Chosen once per expression: its members share it. An expression with
+                    // no class or property names no individual either: the schema read hands
+                    // over no member, only that one exists.
+                    let hazard = *asserted_by_expr.entry(*c).or_insert_with(|| {
+                        o.least(expr_terms(*c))
+                            .map_or(Hazard::OutsideProfileAnonymous, |t| outside_profile(o, t))
+                    });
+                    asserted_outside = Some(least_hazard(o, asserted_outside, hazard));
                     constructs.insert(hazard);
                 }
                 let mut roles = Vec::new();
                 existential_roles(o, *c, &mut roles);
-                // The anonymous individuals it makes are in its fillers' classes too.
-                if let Some(&role) = roles.first() {
+                // The anonymous individuals it makes are in its fillers' classes too, named by
+                // its least role by value.
+                if let Some(role) = o.least(roles.iter().copied()) {
                     let h = Hazard::Asserted(role);
                     asserted.extend(expr_terms(*c).into_iter().map(|t| (t, h)));
                 }
@@ -678,28 +941,29 @@ fn hazards_with_rules(
     for &(e, positive) in unread {
         let (mut roles, mut fillers) = (Vec::new(), Vec::new());
         generated(o, e, positive, &mut roles, Some(&mut fillers));
-        if let Some(&role) = roles.first() {
+        if let Some(role) = o.least(roles.iter().copied()) {
             let h = Hazard::Untyped(role);
             untyped.extend(fillers.into_iter().map(|t| (t, h)));
         }
         found.extend(roles.into_iter().map(Hazard::Untyped));
     }
 
+    // Each term's least hazard by value ([`hazard_key`]): the same in every load order.
     let mut by_term: HashMap<Term, Hazard> = HashMap::new();
     // The hazards that can equate individuals, apart: a term may have several hazards,
     // and one of those must not hide behind another.
     let mut equating: HashMap<Term, Hazard> = HashMap::new();
     // (The walk finds hazards on terms; [`Hazard::Equating`] is only ever global.)
     for (t, h) in found.iter().filter_map(|&h| Some((h.term()?, h))) {
-        by_term.entry(t).or_insert(h);
+        keep_least(o, &mut by_term, t, h);
         if h.equates() {
-            equating.entry(t).or_insert(h);
+            keep_least(o, &mut equating, t, h);
         }
     }
     // A counted filler's terms equate as its property does (kept apart,
     // they reached the walk below anyway through the filler's own hazards).
     for (t, h) in collect.counted {
-        equating.entry(t).or_insert(h);
+        keep_least(o, &mut equating, t, h);
     }
     // Connected properties (union-find over the links).
     let mut parent: HashMap<Term, Term> = HashMap::new();
@@ -723,19 +987,19 @@ fn hazards_with_rules(
     let mut components: HashMap<Term, Component> = HashMap::new();
     let mut properties: Vec<Term> = links.iter().flat_map(|&(a, b)| [a, b]).collect();
     properties.extend(types.iter().map(|t| t.role.named()));
-    // Like the profile seeds, component members follow numeric term order.
-    // The lowest member with each kind of reason supplies that reason for the component.
     nrese_exec::sort::sort_dedup_ids(&mut properties);
+    // Each kind of reason a component has is its members' least by value.
     for &p in &properties {
         let root = find(&mut parent, p);
         let component = components.entry(root).or_default();
         component.terms.push(p);
-        component.hazard = component.hazard.or_else(|| by_term.get(&p).copied());
-        component.equating = component.equating.or_else(|| equating.get(&p).copied());
+        component.hazard = least_of(o, component.hazard, by_term.get(&p).copied());
+        component.equating = least_of(o, component.equating, equating.get(&p).copied());
     }
 
     // Where the hazards meet anonymous individuals: their terms.
     let mut start: Vec<(Term, Hazard)> = Vec::new();
+    // The least equating hazard a type meets: global.
     let mut global: Option<Hazard> = None;
     for ty in types {
         let component = components
@@ -749,16 +1013,17 @@ fn hazards_with_rules(
                 _ => None,
             })
             .collect();
-        if global.is_none() {
-            global = component
-                .equating
-                .or_else(|| classes.iter().find_map(|t| equating.get(t).copied()));
-        }
-        let hazard = component
-            .hazard
-            .or_else(|| classes.iter().find_map(|t| by_term.get(t).copied()));
+        let least_on = |map: &HashMap<Term, Hazard>| {
+            (classes.iter()).fold(None, |least, t| least_of(o, least, map.get(t).copied()))
+        };
+        global = least_of(
+            o,
+            global,
+            component.equating.or_else(|| least_on(&equating)),
+        );
+        let hazard = component.hazard.or_else(|| least_on(&by_term));
         if let Some(h) = hazard {
-            component.seed(&mut start, h, mode);
+            component.offer(o, &mut start, h, mode);
             start.extend(classes.iter().map(|&c| (c, h)));
         }
     }
@@ -767,10 +1032,16 @@ fn hazards_with_rules(
     for &h in &found {
         if let Hazard::Asserted(p) | Hazard::Untyped(p) = h {
             if let Some(component) = components.get_mut(&find(&mut parent, p)) {
-                component.seed(&mut start, h, mode);
+                component.offer(o, &mut start, h, mode);
             } else {
                 start.push((p, h));
             }
+        }
+    }
+    // Each component's members, once, with the least hazard offered it.
+    for component in components.values() {
+        if let Some(h) = component.offered {
+            start.extend(component.terms.iter().map(|&t| (t, h)));
         }
     }
     start.extend(asserted);
@@ -796,17 +1067,20 @@ fn hazards_with_rules(
         let equating =
             equating_properties.get_or_insert_with(|| crate::profile::equating_properties(o));
         let equality = crate::profile::concludes_equality(o, axiom, equating);
-        // A conclusion that equates may name no term of its own (`∀R.{a}`, `C ⊑ {a}`): its
-        // hazard is global, named by any term of the axiom.
-        let name = match concluded.first() {
-            Some(&t) => Some(t),
+        // Named by its least concluded term by value ([`Ontology::least`]). A conclusion that
+        // equates may name no term of its own (`∀R.{a}`, `C ⊑ {a}`): its hazard is global,
+        // named by the least term of the axiom ([`crate::profile::label`]).
+        let name = match o.least(concluded.iter().copied()) {
+            Some(t) => Some(t),
             None if equality => crate::profile::label(o, axiom),
             None => None,
         };
         // An equating axiom is global whether or not a term names it: a global hazard
-        // reaches every term.
-        if equality && outside_global.is_none() {
-            outside_global = Some(name.map_or(Hazard::Equating, Hazard::OutsideProfile));
+        // reaches every term. It is [`Hazard::Equating`] whichever term would name it, so no
+        // first by id picks among several; and `Equating` is the cautious reading: the reader
+        // takes every predicate, one with no id too, as one whose answers may be missing.
+        if equality {
+            outside_global = Some(Hazard::Equating);
         }
         let Some(first) = name else {
             if equality {
@@ -814,7 +1088,7 @@ fn hazards_with_rules(
             }
             continue;
         };
-        let h = Hazard::OutsideProfile(first);
+        let h = outside_profile(o, first);
         if !described[i] {
             constructs.insert(h);
         }
@@ -833,34 +1107,41 @@ fn hazards_with_rules(
         false => Vec::new(),
     };
 
-    // Upward along the axioms.
+    // Upward along the axioms. The seeds go by value ([`by_hazard`]), each hazard's walk
+    // finished before the next starts, so a term is told by the least hazard that reaches
+    // it, whatever the load order; each term is still reached once.
     let mut next = upward_graph(edges, mode);
     let mut affected: HashMap<Term, Hazard> = HashMap::new();
-    let mut queue: VecDeque<(Term, Hazard)> = VecDeque::new();
     for seeds in [start, open] {
-        for (t, h) in seeds {
-            if let std::collections::hash_map::Entry::Vacant(e) = affected.entry(t) {
-                e.insert(h);
-                queue.push_back((t, h));
-            }
-        }
-        while let Some((t, h)) = queue.pop_front() {
-            // An anonymous individual may be in `t` unread, and `t`'s own hazard can equate
-            // it with another: any fact may follow, as for the types' terms above.
-            if global.is_none() {
-                global = equating.get(&t).copied();
-            }
-            next.visit(t, None, |u| {
-                if let std::collections::hash_map::Entry::Vacant(e) = affected.entry(u) {
+        for (h, terms) in by_hazard(o, seeds) {
+            let mut queue: VecDeque<Term> = VecDeque::new();
+            for t in terms {
+                if let std::collections::hash_map::Entry::Vacant(e) = affected.entry(t) {
                     e.insert(h);
-                    queue.push_back((u, h));
+                    queue.push_back(t);
                 }
-            });
+            }
+            while let Some(t) = queue.pop_front() {
+                next.visit(t, None, |u| {
+                    if let std::collections::hash_map::Entry::Vacant(e) = affected.entry(u) {
+                        e.insert(h);
+                        queue.push_back(u);
+                    }
+                });
+            }
         }
+    }
+    // An anonymous individual may be in a term reached unread, and the term's own hazard
+    // can equate it with another: any fact may follow, as for the types' terms above. The
+    // least such hazard by value.
+    if global.is_none() {
+        global = (affected.keys()).fold(None, |least, t| {
+            least_of(o, least, equating.get(t).copied())
+        });
     }
     // An enumeration such an axiom concludes can make every individual one.
     if anonymous && global.is_none() {
-        global = open_individual.map(Hazard::OpenLeft);
+        global = open_individual.map(|t| naming(o, t, Hazard::OpenLeft, Hazard::OpenLeftAnonymous));
     }
     if global.is_none() {
         global = outside_global.or(asserted_outside);
@@ -877,28 +1158,38 @@ fn hazards_with_rules(
     };
     // Per term: the axiom whose edges it skips (`Some`), or none (`None`: every edge).
     let mut reached: HashMap<Term, Option<usize>> = HashMap::new();
-    let mut queue: VecDeque<(Term, Hazard, Option<usize>)> = VecDeque::new();
-    for (t, h, i) in outside {
-        // Seeded by a second axiom: missed with another premise, so every edge.
-        let skip = match reached.get(&t) {
-            None => Some(i),
-            Some(&Some(j)) if j == i => continue,
-            Some(_) => None,
-        };
-        reached.insert(t, skip);
-        queue.push_back((t, h, skip));
-    }
-    while let Some((t, h, skip)) = queue.pop_front() {
-        affected.entry(t).or_insert(h);
-        if global.is_none() {
-            global = equating.get(&t).copied();
+    // By value as above: each hazard's seeds and walk before the next hazard's. Within a
+    // group the seeds' order doesn't change what is reached: a term seeded by two axioms
+    // follows every edge whichever came first, and every term reached gets the group's
+    // hazard.
+    let groups = by_hazard(o, outside.into_iter().map(|(t, h, i)| ((t, i), h)));
+    for (h, group) in groups {
+        let mut queue: VecDeque<(Term, Hazard, Option<usize>)> = VecDeque::new();
+        for (t, i) in group {
+            // Seeded by a second axiom: missed with another premise, so every edge.
+            let skip = match reached.get(&t) {
+                None => Some(i),
+                Some(&Some(j)) if j == i => continue,
+                Some(_) => None,
+            };
+            reached.insert(t, skip);
+            queue.push_back((t, h, skip));
         }
-        forward.visit(t, skip, |u| {
-            // Reached through another axiom: every edge from it, once.
-            if reached.get(&u) != Some(&None) {
-                reached.insert(u, None);
-                queue.push_back((u, h, None));
-            }
+        while let Some((t, h, skip)) = queue.pop_front() {
+            affected.entry(t).or_insert(h);
+            forward.visit(t, skip, |u| {
+                // Reached through another axiom: every edge from it, once.
+                if reached.get(&u) != Some(&None) {
+                    reached.insert(u, None);
+                    queue.push_back((u, h, None));
+                }
+            });
+        }
+    }
+    // As for the walk upward: the least equating hazard of a term reached.
+    if global.is_none() {
+        global = (reached.keys()).fold(None, |least, t| {
+            least_of(o, least, equating.get(t).copied())
         });
     }
     Hazards {
@@ -913,12 +1204,23 @@ struct Component {
     terms: Vec<Term>,
     hazard: Option<Hazard>,
     equating: Option<Hazard>,
-    seeded: bool,
+    /// The least hazard offered to seed its members, which seeds them once (grouped).
+    offered: Option<Hazard>,
 }
 
 impl Component {
-    fn seed(&mut self, start: &mut Vec<(Term, Hazard)>, hazard: Hazard, mode: WalkMode) {
-        if !std::mem::replace(&mut self.seeded, true) || !mode.grouped() {
+    /// `hazard` offered to seed every member: grouped, the least offered seeds them once
+    /// (after every offer); otherwise each seeds them now.
+    fn offer(
+        &mut self,
+        o: &Ontology,
+        start: &mut Vec<(Term, Hazard)>,
+        hazard: Hazard,
+        mode: WalkMode,
+    ) {
+        if mode.grouped() {
+            self.offered = Some(least_hazard(o, self.offered, hazard));
+        } else {
             start.extend(self.terms.iter().map(|&t| (t, hazard)));
         }
     }
@@ -1039,9 +1341,13 @@ impl HazardGraph {
                     // then skip this group because reaching the same terms has no effect.
                     match conclusions.take() {
                         Some(Conclusions::Shared(terms)) => terms.into_iter().for_each(&mut reach),
-                        Some(Conclusions::DistinctPairs(operands)) => {
-                            reach_distinct_pairs(&operands, term, &mut reach);
-                        }
+                        // Every operand's conclusions: whichever operand holds the term, a
+                        // pair with it first concludes each other operand, and one with it
+                        // second, its own. The order is none: every term reached in a walk
+                        // gets one hazard.
+                        Some(Conclusions::DistinctPairs(operands)) => (operands.into_iter())
+                            .flat_map(|(_, conclusion)| conclusion)
+                            .for_each(&mut reach),
                         None => {}
                     }
                 }
@@ -1051,27 +1357,6 @@ impl HazardGraph {
                 Target::Direct(..) => {}
             }
         }
-    }
-}
-
-/// Reach each conclusion in the order specified by ordered pairs of distinct operands.
-/// A pair reads the terms of both operands and concludes the terms of its second operand.
-fn reach_distinct_pairs(operands: &[DirectedLink], term: Term, mut reach: impl FnMut(Term)) {
-    let Some(((first, _), rest)) = operands.split_first() else {
-        return;
-    };
-    // Give priority to conclusions from pairs whose first operand is first in the axiom.
-    let in_first = first.contains(&term);
-    for (premise, conclusion) in rest {
-        if in_first || premise.contains(&term) {
-            conclusion.iter().copied().for_each(&mut reach);
-        }
-    }
-    // If the term is in the first operand, only its conclusions are new. Otherwise
-    // the first operand containing the term can reach all operands in order: its own
-    // conclusions were already reached above.
-    for (_, conclusion) in operands {
-        conclusion.iter().copied().for_each(&mut reach);
     }
 }
 
@@ -1150,9 +1435,9 @@ fn directed_edges(o: &Ontology, axiom: &Axiom) -> DirectedEdges {
     })
 }
 
-/// Visit each right side in the order of its first eligible open inclusion. A left side
-/// read as top can only open an unread right side. Among left sides of either kind,
-/// the first two suffice because a right side excludes only itself.
+/// Visit each right side that has an eligible open inclusion, once. A left side read as top
+/// can only open an unread right side. Among left sides of either kind, the first two
+/// suffice because a right side excludes only itself.
 fn open_equivalence(
     classes: &[ExprId],
     mut left_kind: impl FnMut(ExprId) -> Option<bool>,
@@ -1172,16 +1457,14 @@ fn open_equivalence(
             }
         }
     }
-    let mut by_left: [Vec<ExprId>; 4] = Default::default();
     for (i, &right) in classes.iter().enumerate() {
         let mut read = None;
-        if let Some(first) = candidates[..len].iter().position(|&(left, top)| {
+        if candidates[..len].iter().any(|&(left, top)| {
             left != i && (!top || !*read.get_or_insert_with(|| read_on_right(right)))
         }) {
-            by_left[first].push(right);
+            open(right);
         }
     }
-    by_left.into_iter().flatten().for_each(&mut open);
 }
 
 fn open_left(o: &Ontology, e: ExprId) -> Option<bool> {
@@ -1214,8 +1497,9 @@ fn open_conclusion(
     generates: &mut bool,
 ) {
     terms(o, r, terms_out);
-    if individual.is_none() {
-        *individual = enumerated(o, r);
+    // The least over every such axiom by value, whichever is read first.
+    if let Some(x) = enumerated(o, r) {
+        *individual = o.least(individual.iter().copied().chain([x]));
     }
     let mut roles = Vec::new();
     existential_roles(o, r, &mut roles);
@@ -1283,21 +1567,19 @@ fn read_on_right(o: &Ontology, e: ExprId) -> bool {
 }
 
 /// An individual of an enumeration in `e` outside an existential, if there is one: the
-/// first from the left, found with a stack of its own (the nesting depth is no call depth).
+/// least by value ([`Ontology::least`]), found with a stack of its own (the nesting depth is
+/// no call depth).
 fn enumerated(o: &Ontology, e: ExprId) -> Option<Term> {
     let mut stack = vec![e];
+    let mut found = Vec::new();
     while let Some(e) = stack.pop() {
         match o.class(e) {
-            ClassExpr::OneOf(individuals) => {
-                if let Some(&individual) = individuals.first() {
-                    return Some(individual);
-                }
-            }
-            ClassExpr::And(parts) | ClassExpr::Or(parts) => stack.extend(parts.iter().rev()),
+            ClassExpr::OneOf(individuals) => found.extend(individuals),
+            ClassExpr::And(parts) | ClassExpr::Or(parts) => stack.extend(parts),
             _ => {}
         }
     }
-    None
+    o.least(found)
 }
 
 /// The roles of the existentials (`∃`, `≥ n`) in an expression ([`generated`]).
@@ -1668,8 +1950,10 @@ mod tests {
         let asserted_u = class(ClassExpr::Some(u, a));
         let asserted_v = class(ClassExpr::Some(v, b));
 
-        // With only the first seed, the pair from the first operand to the
-        // shared operand reaches q before p, selecting q as the global reason.
+        // With only the first seed, the walk reaches both p and q (the pair from the
+        // first operand to the shared operand reaches q first); the global reason is the
+        // least of their equating hazards by value, not the first reached: p (by id here,
+        // as no IRIs are read).
         ontology.axioms = vec![
             EquivalentClasses(vec![first, shared, a]),
             SubClassOf(d, seed),
@@ -1685,7 +1969,7 @@ mod tests {
         let basic = |_| unreachable!("the test has no anonymous types");
         assert_eq!(
             hazards(&ontology, &[], &read, &basic).global,
-            Some(Hazard::Functional(q.named()))
+            Some(Hazard::Functional(p.named()))
         );
 
         // Mix overlapping equivalences with all the other forward edge forms.
