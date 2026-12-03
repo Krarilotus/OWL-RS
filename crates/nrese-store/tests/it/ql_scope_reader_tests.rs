@@ -1004,3 +1004,67 @@ fn a_predicate_equal_to_one_a_graph_holds_is_reached_by_a_hazard_on_every_term()
         "{told}"
     );
 }
+
+/// Property paths that can match zero steps, over a property no statement holds: each pairs
+/// every node of the graph read with itself, whatever the property holds.
+const ZERO_STEPS: &[&str] = &[
+    "SELECT ?x ?y WHERE { ?x <urn:ex:never>* ?y }",
+    "SELECT ?x ?y WHERE { ?x <urn:ex:never>? ?y }",
+];
+
+/// The queries of `queries` that a reader of every graph on `store` is told `complete`, or
+/// (with `reason`) is given no reason from the rewriting; each told text printed.
+fn missed(store: &StoreService, queries: &[&str], reason: bool) -> Vec<String> {
+    let mut out = Vec::new();
+    for query in queries {
+        let (told, _) = told_about(store, query, ReadScope::All, NEVER);
+        eprintln!("=== {query}\n{told}");
+        let by_the_rewriting = (told.lines()).any(|l| {
+            l.strip_prefix("  reason [ql]: ")
+                .is_some_and(|text| !text.ends_with(UNCHECKED))
+        });
+        if told.contains("status: complete") || (reason && !by_the_rewriting) {
+            out.push((*query).to_owned());
+        }
+    }
+    out
+}
+
+/// Spec (what `complete` refers to: no certain answer missing): equality between individuals
+/// makes a node equal to one the graph read doesn't hold, which a zero-length path pairs with
+/// itself. Under `owl2-ql`, `:a owl:sameAs :b` in a named graph and `:a :r :c` in the
+/// default graph: a zero-length path over `<urn:ex:never>` is given a reason by the rewriting.
+#[test]
+fn a_zero_length_path_under_equality_is_given_a_reason_by_the_rewriting() {
+    let store = store(":a :r :c .\n:ont { :a owl:sameAs :b . }");
+    let missed = missed(&store, ZERO_STEPS, true);
+    assert!(missed.is_empty(), "{missed:#?}");
+}
+
+/// The default graph holds `:a :r :b`; a named graph makes every individual `:target`
+/// (`⊤ ⊑ {:target}`, outside OWL 2 RL), so `(:target, :target)` is a certain answer of any
+/// zero-length path over the default graph, whose nodes `:target` isn't among.
+fn nominal() -> StoreService {
+    store_rl(
+        ":a :r :b .\n\
+         :ont { owl:Thing rdfs:subClassOf [ a owl:Class ; owl:oneOf ( :target ) ] . }",
+    )
+}
+
+/// Spec (as above): under `owl2-rl` with the rewriting on, a zero-length path over
+/// `<urn:ex:never>` misses `(:target, :target)`, so it isn't told `complete`.
+#[test]
+fn a_zero_length_path_under_a_nominal_is_not_told_complete() {
+    let missed = missed(&nominal(), ZERO_STEPS, false);
+    assert!(missed.is_empty(), "{missed:#?}");
+}
+
+/// Spec (as above; under `NOT EXISTS` a missing answer makes the answer wrong): the certain
+/// answer is `false`, since `:target <urn:ex:never>* :target` holds; the evaluator, which
+/// doesn't see `:target`, answers `true`, and that answer isn't told `complete`.
+#[test]
+fn a_negated_zero_length_path_under_a_nominal_is_not_told_complete() {
+    let ask = "ASK { FILTER NOT EXISTS { ?x <urn:ex:never>* ?y . FILTER(?x = :target) } }";
+    let missed = missed(&nominal(), &[ask], false);
+    assert!(missed.is_empty(), "{missed:#?}");
+}
