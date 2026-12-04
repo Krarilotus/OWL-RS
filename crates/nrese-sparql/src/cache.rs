@@ -40,9 +40,8 @@
 //! kept where writing the answer costs much more than copying it.
 //!
 //! **Pinned.** A named query's result can be pinned ([`ResultCache::pins`]): it is never
-//! evicted while its revision is current, and counts against the budget, its name, key and
-//! query too whether its result is held or not: a pin they don't fit beside the others is
-//! refused before it is made. After a commit it is pinned again the next time it is computed.
+//! evicted while its revision is current, and counts against the budget. After a commit it
+//! is pinned again the next time it is computed.
 //!
 //! **Published state only.** Everything that changes what
 //! other queries find (a claim, a pin, a revision's advance, an offer, an output slot, the
@@ -289,13 +288,6 @@ struct Pin {
     query: String,
 }
 
-impl Pin {
-    /// What it holds, whether its result is held or not: its key and its query.
-    fn bytes(&self) -> usize {
-        self.part.len() + self.query.len()
-    }
-}
-
 #[derive(Default)]
 struct State {
     entries: HashMap<Key, Entry>,
@@ -310,8 +302,6 @@ struct State {
     revision: u64,
     flights: HashMap<Key, Arc<Flight>>,
     pins: BTreeMap<String, Pin>,
-    /// What the pins hold: their names, keys and queries ([`State::repin`]).
-    pin_bytes: usize,
     /// An unpublished version's own cache: the bytes of its entries, charged to its budget
     /// ([`ResultCache::owned`]); `None` for the store's.
     held: Option<Reservation>,
@@ -320,11 +310,6 @@ struct State {
 impl State {
     fn pinned(&self, part: &[u8]) -> bool {
         self.pins.values().any(|pin| *pin.part == *part)
-    }
-
-    /// Counts what the pins hold again, after they changed.
-    fn repin(&mut self) {
-        self.pin_bytes = self.pins.iter().map(|(n, pin)| n.len() + pin.bytes()).sum();
     }
 
     /// GreedyDual-Size-Frequency's rank, as bits that order like the (positive) value.
@@ -395,7 +380,7 @@ impl State {
     /// `capacity`; `None` if they can't be freed, or (`above`) only by evicting an entry
     /// ranked above it.
     fn victims(&self, bytes: usize, capacity: usize, above: Option<u64>) -> Option<Vec<Key>> {
-        let mut needed = (self.bytes + self.pin_bytes + bytes).saturating_sub(capacity);
+        let mut needed = (self.bytes + bytes).saturating_sub(capacity);
         let mut victims = Vec::new();
         for ((rank, _), key) in &self.ranking {
             if needed == 0 {
@@ -556,8 +541,6 @@ pub(crate) enum Claim<'c> {
     /// Compute it without the cache: this thread computes it already (an evaluation
     /// inside its own), or the snapshot is outdated.
     Bypass,
-    /// The pin asked for doesn't fit beside the others; nothing was pinned.
-    Refused(String),
 }
 
 /// A part this query computes ([`Claim::Compute`]), for the snapshot whose admission
@@ -735,17 +718,6 @@ impl ResultCache {
         // A query on a newer revision: what older ones computed is unreachable now.
         state.advance(key.snapshot.revision);
         if let Some(pin) = pin.filter(|_| self.budget.is_none()) {
-            // Admitted with what the other pins hold, before anything is pinned.
-            let name = &pin.name;
-            let old = state.pins.get(name).map(Pin::bytes);
-            let bytes = name.len() + key.part.len() + pin.query.len();
-            if state.pin_bytes - old.map_or(0, |old| name.len() + old) + bytes > self.capacity {
-                return Claim::Refused(format!(
-                    "the pin takes {bytes} bytes, more than the result cache's budget of {} \
-                     bytes leaves beside the other pins",
-                    self.capacity
-                ));
-            }
             state.pins.insert(
                 pin.name.clone(),
                 Pin {
@@ -753,7 +725,6 @@ impl ResultCache {
                     query: pin.query.clone(),
                 },
             );
-            state.repin();
             // Unpins what the name pinned before.
             let keys: Vec<Key> = state.entries.keys().cloned().collect();
             for key in keys {
@@ -914,7 +885,6 @@ impl ResultCache {
     fn refuse_pin(&self, state: &mut State, key: &Key, bytes: usize) -> String {
         self.rejected.fetch_add(1, Ordering::Relaxed);
         state.pins.retain(|_, pin| *pin.part != *key.part);
-        state.repin();
         format!(
             "the result takes {bytes} bytes, more than the result cache's budget of {} bytes \
              leaves beside the other pinned results",
@@ -1051,7 +1021,6 @@ impl ResultCache {
         let Some(pin) = state.pins.remove(name) else {
             return false;
         };
-        state.repin();
         let keys: Vec<Key> = state
             .entries
             .keys()
@@ -1500,7 +1469,6 @@ mod tests {
                 .wait(|| cancel.load(Ordering::SeqCst))
                 .map(|part| part.map_or(0, |part| part.table.len())),
             Claim::Bypass => panic!("another query computes the part"),
-            Claim::Refused(why) => panic!("{why}"),
         }
     }
 

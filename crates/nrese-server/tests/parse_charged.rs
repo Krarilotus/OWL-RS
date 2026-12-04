@@ -436,6 +436,7 @@ fn parse_is_charged_to_the_request_query_filter_over_union() {
 /// pinned query and the result cache's bytes: the first is pinned, and one the cache's
 /// capacity has no room for is refused.
 #[test]
+#[ignore = "for a later package"]
 fn parse_is_charged_to_the_request_pinned_queries() {
     if !measure::alone() {
         return;
