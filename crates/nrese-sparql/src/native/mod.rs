@@ -893,11 +893,12 @@ fn optimised<'q>(
     use nrese_sparql_syntax::visit::Node;
     let pays = |side: &crate::plan::Plan, keys: &[Variable]| ctx.pre_aggregation_pays(side, keys);
     let eager = |pattern: &GraphPattern| crate::plan::eager_aggregation_where(pattern, &pays);
+    // The first refusal is the query's.
     let refused = Cell::new(None);
     let charge = |bytes: usize| {
         ctx.budget
             .charge(bytes)
-            .map_err(|e| refused.set(Some(e)))
+            .map_err(|e| refused.set(Some(refused.take().unwrap_or(e))))
             .is_ok()
     };
     type Pass<'p> = &'p dyn Fn(&GraphPattern) -> GraphPattern;

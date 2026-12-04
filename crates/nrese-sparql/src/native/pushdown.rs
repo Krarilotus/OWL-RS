@@ -565,14 +565,27 @@ mod tests {
     }
 
     /// A filter of two parts over a UNION of ten branches goes into each of them, its
-    /// copies charged.
+    /// copies charged: refused, it stays above (and the query is refused,
+    /// `optimise_tests`).
     #[test]
     fn a_filter_goes_into_every_branch_of_a_many_branch_union() {
         let filter = "FILTER(?a > 3 && REGEX(?b, \"^x\"))";
         let branches = ["{ ?a :p ?b }"; 10].join(" UNION ");
         let one = format!("{{ ?a :p ?b {filter} }}");
         let each = [one.as_str(); 10].join(" UNION ");
-        assert_eq!(pushed(&format!("{branches} {filter}")), written(&each));
+        let group = format!("{branches} {filter}");
+        assert_eq!(pushed(&group), written(&each));
+        let query = format!("PREFIX : <http://example.com/> SELECT * WHERE {{ {group} }}");
+        let Query::Select { pattern, .. } = SparqlParser::new().parse_query(&query).unwrap() else {
+            panic!("not a SELECT");
+        };
+        let asked = std::cell::Cell::new(0);
+        let refuse = |bytes: usize| {
+            asked.set(asked.get() + bytes);
+            false
+        };
+        assert_eq!(super::push_filters(pattern.clone(), &refuse), pattern);
+        assert!(asked.get() > 0);
     }
 
     #[test]
