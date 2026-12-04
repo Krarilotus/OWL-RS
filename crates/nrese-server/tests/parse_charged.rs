@@ -34,6 +34,12 @@ fn namespace() -> String {
     format!("http://example.org/{}/", "n".repeat(4_096))
 }
 
+/// How many times its usual size a case that reads `PARSE_CHARGED_SCALE` reads (1 unset).
+fn scale() -> usize {
+    let set = std::env::var("PARSE_CHARGED_SCALE").ok();
+    set.and_then(|scale| scale.parse().ok()).unwrap_or(1)
+}
+
 fn each(n: usize, item: impl Fn(usize) -> String, between: &str) -> String {
     (1..=n).map(item).collect::<Vec<_>>().join(between)
 }
@@ -168,7 +174,9 @@ fn route(case: &str, setup: &[Call], warm: &Call, request: &Call) {
     let roomy = server(None);
     roomy.ready(setup);
     roomy.ready(std::slice::from_ref(warm));
+    let begun = std::time::Instant::now();
     let ((status, body), held) = measure::measure(|| roomy.send(request));
+    let took = begun.elapsed();
     assert!(status.is_success(), "{case}, with room: {status} {body}");
     let charged = roomy.store.query_memory().map_or(0, |(_, peak, _)| peak);
     let beyond = held.saturating_sub(charged);
@@ -182,7 +190,7 @@ fn route(case: &str, setup: &[Call], warm: &Call, request: &Call) {
     let (after, _) = limited.send(&ask());
     eprintln!(
         "measured: {case}: text {bytes}, held {held}, charged {charged}, beyond its charge \
-         {beyond}; within {LIMIT}: {refused}, then {after}"
+         {beyond}, in {took:?}; within {LIMIT}: {refused}, then {after}"
     );
     let within = beyond <= PER_BYTE * bytes + MACHINERY;
     // A request that holds no more than the limit with room is answered within it.
@@ -387,7 +395,7 @@ fn parse_is_charged_to_the_request_query_variable_names() {
         "SELECT * WHERE {{ ?{} <http://example.org/p> 1 . <http://example.org/s> \
          <http://example.org/p> 1 {} }}",
         "_".repeat(500),
-        "~".repeat(20_000)
+        "~".repeat(20_000 * scale())
     );
     query("query variable names", text);
 }
@@ -409,8 +417,8 @@ fn parse_is_charged_to_the_request_query_having_aliases() {
 fn parse_is_charged_to_the_request_query_filter_over_union() {
     let text = format!(
         "SELECT * WHERE {{ {} FILTER(?x = \"{}\") }}",
-        each(2_000, |_| "{ ?x a 1 }".to_owned(), " UNION "),
-        "a".repeat(16 << 10)
+        each(2_000 * scale(), |_| "{ ?x a 1 }".to_owned(), " UNION "),
+        "a".repeat((16 << 10) * scale())
     );
     query("query filter over union", text);
 }
