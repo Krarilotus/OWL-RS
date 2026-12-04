@@ -2880,6 +2880,7 @@ impl StoreService {
         form: nrese_sparql::ql::PrintForm,
     ) -> StoreResult<nrese_sparql::ql::Printed<Claim>> {
         use nrese_sparql::ql::Printed;
+        #[allow(clippy::disallowed_methods)] // a benchmark's own text
         let query = nrese_sparql::compat::parse_query(query, None)?;
         let snapshot = self.engine.snapshot();
         Ok(match nrese_sparql::ql::print(&snapshot, &query, form)? {

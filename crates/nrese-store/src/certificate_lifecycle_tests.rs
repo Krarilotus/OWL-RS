@@ -722,6 +722,7 @@ fn unchecked_spelling_evidence_lowers_a_value_comparison() {
 fn a_printed_negation_on_a_quarantined_store_is_unsound() {
     let (store, _) = certificate_record_tests::quarantined(StoreConfig::in_memory());
     let snapshot = store.engine.snapshot();
+    #[allow(clippy::disallowed_methods)] // the test's own text
     let query = nrese_sparql::compat::parse_query(
         "SELECT ?s { ?s a <http://example.org/A> FILTER NOT EXISTS { ?s a <http://example.org/C> } }",
         None,

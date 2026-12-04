@@ -1,3 +1,5 @@
+#![allow(clippy::disallowed_methods)] // the tests' own text
+
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
