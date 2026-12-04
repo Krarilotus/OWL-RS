@@ -220,6 +220,22 @@ fn a_charged_parse_names_and_reads_as_an_uncharged_one() {
         let why = format!("{text}: {taken} taken, {plain} without");
         assert!(plain > 0 && taken < plain * 3 / 2, "{why}");
     }
+    // A refusal is the parse's answer at once, though the text's names collide.
+    #[derive(Debug, Default)]
+    struct Refuses(AtomicUsize);
+    impl Charge for Refuses {
+        fn take(&self, _: usize) -> Result<(), Refused> {
+            self.0.fetch_add(1, Relaxed);
+            Err(Refused(Arc::new(std::fmt::Error)))
+        }
+        fn release(&self, _: usize) {}
+    }
+    let refuses = Arc::new(Refuses::default());
+    let parser = SparqlParser::charged(Arc::clone(&refuses) as _).with_prefix("e", "http://e/");
+    let text = "SELECT ?__x (COUNT(*) AS ?n) { ?s e:p ?__x } GROUP BY ?__x";
+    let refused = parser.unwrap().parse_query(text).unwrap_err();
+    assert!(refused.memory_refusal().is_some(), "{refused}");
+    assert_eq!(refuses.0.load(Relaxed), 1, "read once");
 }
 
 #[test]

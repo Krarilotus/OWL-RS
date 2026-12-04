@@ -89,14 +89,6 @@ impl MutationCommand {
         }
     }
 
-    /// An update request's memory limit, which its parse alone is held to.
-    pub(crate) fn parse_limit(&self) -> Option<usize> {
-        match self {
-            Self::Update(request) => request.memory_limit,
-            _ => None,
-        }
-    }
-
     /// Applies the command to `tx` for `requester` without committing it; reports carry
     /// revision 0 until [`MutationCommitReport::committed`]. The evaluation token lets the
     /// caller stop a long-running `WHERE` clause.
@@ -172,9 +164,9 @@ pub struct UpdateContext<'a> {
     /// The request's memory envelope within the catalog's budget: the `WHERE` clauses (and
     /// a front-end's patterns) draw from it, as the request's DL gate does.
     pub(crate) memory: nrese_exec::Envelope,
-    /// What an update's parse is charged to: `memory`, or the request's memory limit within
-    /// the catalog's budget ([`MutationCommand::parse_limit`]).
-    pub(crate) parse_memory: nrese_exec::Envelope,
+    /// The budget the requests share, within which an update's parse with a memory limit of
+    /// its own is charged ([`apply_sparql_update`]).
+    pub(crate) shared: Option<Arc<nrese_exec::SharedBudget>>,
     /// Stops a long-running `WHERE` clause.
     pub(crate) cancellation: &'a CancellationToken,
     pub(crate) union_default_graph: bool,
@@ -253,9 +245,14 @@ pub(crate) fn apply_sparql_update<T: nrese_sparql::UpdateTarget>(
     context: &UpdateContext<'_>,
 ) -> Result<(), StoreError> {
     use crate::query_executor::{ParseCharge, parse_error};
-    // Each attempt charged on its own to what the parse is held to; the parser that made
-    // the update keeps its charge while the update runs.
-    let charged = || SparqlParser::charged(ParseCharge::on(&context.parse_memory) as _);
+    // Charged to an envelope of the request's memory limit within the shared budget, exactly,
+    // dropped with the parse (without a limit, to the request's envelope); each attempt on its
+    // own, the parser that made the update keeping its charge while the update runs.
+    let memory = match request.memory_limit {
+        Some(limit) => nrese_exec::Envelope::exact(Some(limit), context.shared.clone()),
+        None => context.memory.clone(),
+    };
+    let charged = || SparqlParser::charged(ParseCharge::on(&memory) as _);
     let mut parser = charged();
     let update = match parser.parse_update(&request.update) {
         Ok(update) => update,

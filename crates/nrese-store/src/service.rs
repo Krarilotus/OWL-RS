@@ -1916,8 +1916,8 @@ impl StoreService {
         cancellation: &'a CancellationToken,
     ) -> crate::mutation::command::UpdateContext<'a> {
         crate::mutation::command::UpdateContext {
-            parse_memory: memory.clone(),
             memory,
+            shared: self.settings.runtime.query_memory(),
             cancellation,
             union_default_graph: self.config.union_default_graph,
             geosparql_stated_only: self.config.geosparql_stated_only,

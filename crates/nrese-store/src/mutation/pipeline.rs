@@ -291,12 +291,9 @@ impl MutationPipeline {
         let envelope = self.store.envelope(None);
         tx.charge_pending_to(Arc::new(envelope.part()))
             .map_err(|error| store_error(error.into()))?;
-        let mut context = self
+        let context = self
             .store
             .update_context(envelope.clone(), ticket.evaluation_token());
-        if let Some(limit) = command.parse_limit() {
-            context.parse_memory = self.store.envelope(Some(limit));
-        }
         let report = command
             .apply(&mut tx, requester, &context)
             .map_err(store_error)?;

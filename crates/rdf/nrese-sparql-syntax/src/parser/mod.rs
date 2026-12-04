@@ -200,13 +200,17 @@ impl SparqlParser {
         loop {
             let mut parser = Parser::new(text, self, &prefix);
             let result = rule(&mut parser);
-            if !parser.names_collide {
+            // A memory refusal ends the parse, whatever the names.
+            let refused = matches!(&result, Err(error) if error.refused.is_some());
+            if refused || !parser.names_collide {
                 return result;
             }
-            // Each attempt is charged on its own: one parsed again gives back what it took.
-            drop(result);
+            // Each attempt is charged on its own: one parsed again gives back what it took,
+            // once what it made is dropped.
+            let charged = parser.charged.get();
+            drop((result, parser));
             if let Some(charge) = &self.charge {
-                charge.release(parser.charged.get());
+                charge.release(charged);
             }
             prefix.push('_');
         }

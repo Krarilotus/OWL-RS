@@ -320,6 +320,23 @@ fn parse_is_charged_to_the_request_update_template_values() {
     );
 }
 
+/// An update sent to RDF4J's statements route, where it is one of the request's operations.
+#[test]
+fn parse_is_charged_to_the_request_update_rdf4j_statements() {
+    let text = format!(
+        "PREFIX a: <{}>\nINSERT DATA {{ {S} {P} {} }}",
+        namespace(),
+        each(NAMES, |_| "a:x".to_owned(), ", ")
+    );
+    let statements = |body| call_to(Method::POST, "/repositories/nrese/statements", UPDATE, body);
+    route(
+        "update rdf4j statements",
+        &[],
+        &statements(small_update().body),
+        &statements(text.into_bytes()),
+    );
+}
+
 // More constructs, each through its route.
 
 fn long() -> String {
