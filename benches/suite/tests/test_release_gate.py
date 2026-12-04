@@ -279,6 +279,12 @@ def passes(records_of=None, blocks=2, layouts=None, sides=SIDES, order_of=None):
     return sorted(out, key=lambda p: p["n"])
 
 
+def round_layouts(k, blocks=2):
+    """The layouts round K's blocks ran, as passes() takes them: round 1 (k 0) the plain build, a
+    confirmation every side's layout-2 build (benches/PROTOCOL.md §5, confirmation rounds)."""
+    return [2] * blocks if k else None
+
+
 def run_gate(ps, sides=("cand", "base", "main"), require=("base", "main"), **kw):
     kw.setdefault("context", CONTEXT)
     summary = gate_module.gate(ps, {s: REVS[s] for s in sides}, "cand", list(require), HARNESS, **kw)
@@ -612,7 +618,7 @@ class Rounds(unittest.TestCase):
                                anon=1_000_000 if side == "cand" else base_anon)]
             return of
         family = [f"{s}|lab-olympics|memory/anon_kernel" for s in ("base", "main")]
-        rounds = [run_gate(passes(records_of(1_000_000 if k < 3 else None), blocks=4), family=family,
+        rounds = [run_gate(passes(records_of(1_000_000 if k < 3 else None), blocks=4, layouts=round_layouts(k, 4)), family=family,
                            context={**CONTEXT, "round": k}) for k in range(4)]
         passed, text = gate_module.verdict(rounds, self.W3C, self.GUARDS)
         self.assertIs(passed, False, "a row not compared blocks: NOT PASSED, never undecided")

@@ -149,7 +149,8 @@ def rounds(candidate: str, records_of=None) -> list[dict]:
     confirmation (a verdict decides over both)."""
     out = []
     for k in (0, 1):
-        summary = fixtures.run_gate(fixtures.passes(records_of), context={**fixtures.CONTEXT, "round": k})
+        summary = fixtures.run_gate(fixtures.passes(records_of, layouts=fixtures.round_layouts(k)),
+                                    context={**fixtures.CONTEXT, "round": k})
         summary["candidate"]["revision"] = candidate
         out.append(summary)
     return out
@@ -1121,7 +1122,7 @@ class DeclaredAbsence(Scratch):
         family = gate_module.family_of(catalog, ["lab-olympics"])
         out = []
         for k in (0, 1):
-            summary = fixtures.run_gate(fixtures.passes(records_of), catalog=catalog, family=family,
+            summary = fixtures.run_gate(fixtures.passes(records_of, layouts=fixtures.round_layouts(k)), catalog=catalog, family=family,
                                         context={**fixtures.CONTEXT, "round": k})
             summary["candidate"]["revision"] = candidate
             out.append(summary)
@@ -1227,7 +1228,7 @@ class Tradeoffs(Scratch):
         # 0.0083), and which runs a side got in the block's order decided it.
         out = []
         for k, (loss, win) in enumerate(zip(losses, wins)):
-            summary = fixtures.run_gate(fixtures.passes(records_of(loss, win), blocks=3),
+            summary = fixtures.run_gate(fixtures.passes(records_of(loss, win), blocks=3, layouts=fixtures.round_layouts(k, 3)),
                                         context={**fixtures.CONTEXT, "round": k})
             summary["candidate"]["revision"] = candidate
             out.append(summary)
