@@ -281,6 +281,7 @@ impl StoreService {
             .map(|t| format!("{} .", triple_pattern(t)))
             .collect();
         let text = format!("ASK {{ {} }}", patterns.join(" "));
+        #[allow(clippy::disallowed_methods)] // its own text, of the triples it asks about
         let query = SparqlParser::new()
             .parse_query(&text)
             .map_err(|error| StoreError::Configuration(format!("{error}: {text}")))?;

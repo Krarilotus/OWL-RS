@@ -353,6 +353,7 @@ pub(crate) fn refused_or(error: StoreError, otherwise: fn(String) -> ApiError) -
         error @ StoreError::MemoryLimitWithoutAmounts { limit: None, .. } => {
             server_memory_in_use(error)
         }
+        error if error.is_server_memory_limit() => server_memory_in_use(error),
         // A read's own memory limit, which only a statement read's replay of a transaction
         // has, where its answer is held whole (HTTP/1.0, a reader of every graph:
         // `result_stream`): the client's to change, as a query's is.
@@ -376,6 +377,8 @@ pub async fn execute_update(
     let mut request = SparqlUpdateRequest::new(operation.update);
     request.using_graphs = operation.using_graphs;
     request.using_named_graphs = operation.using_named_graphs;
+    let memory = state.policy().limits.max_query_memory_bytes;
+    request.memory_limit = (memory > 0).then_some(memory);
     let (_, headers) = mutation::run(
         &state,
         MutationCommand::Update(request),

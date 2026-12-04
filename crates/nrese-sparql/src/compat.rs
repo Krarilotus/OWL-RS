@@ -27,9 +27,11 @@
 
 use std::collections::HashMap;
 
+use nrese_rdf::charge::{Charge, Refused};
 use nrese_rdf::{GraphNameRef, NamedNode, Variable};
 use nrese_sparql_syntax::algebra::{Expression, GraphPattern, OrderExpression};
 use nrese_sparql_syntax::term::{NamedNodePattern, TermPattern, TriplePattern};
+use nrese_sparql_syntax::visit::Node;
 use nrese_sparql_syntax::{Query, SparqlParser, SparqlSyntaxError};
 
 /// Jena's and Fuseki's name for the default graph (module docs).
@@ -57,7 +59,31 @@ pub fn parse_query(
     text: &str,
     prefixes: Option<&std::collections::BTreeMap<String, String>>,
 ) -> Result<Query, SparqlSyntaxError> {
-    let mut parser = SparqlParser::new();
+    #[allow(clippy::disallowed_methods)] // for its callers' own text
+    let parser = SparqlParser::new();
+    parse_query_by(parser, text, prefixes, None)
+}
+
+/// [`parse_query`] of a request's text, what the parse holds charged to `charge`
+/// ([`SparqlParser::charged`]).
+pub fn parse_query_charged(
+    text: &str,
+    prefixes: Option<&std::collections::BTreeMap<String, String>>,
+    charge: std::sync::Arc<dyn Charge>,
+) -> Result<Query, SparqlSyntaxError> {
+    let parser = SparqlParser::charged(std::sync::Arc::clone(&charge));
+    parse_query_by(parser, text, prefixes, Some(&*charge))
+}
+
+/// What the rewrites are charged to, if anything.
+type Charged<'c> = Option<&'c dyn Charge>;
+
+fn parse_query_by(
+    mut parser: SparqlParser,
+    text: &str,
+    prefixes: Option<&std::collections::BTreeMap<String, String>>,
+    charge: Charged<'_>,
+) -> Result<Query, SparqlSyntaxError> {
     for (prefix, namespace) in prefixes.into_iter().flatten() {
         // A namespace that isn't an IRI can't be a prefix; the query fails as without it.
         parser = match parser
@@ -73,7 +99,7 @@ pub fn parse_query(
     | Query::Construct { pattern, .. }
     | Query::Describe { pattern, .. }
     | Query::Ask { pattern, .. }) = &mut query;
-    having_aliases(pattern);
+    having_aliases(pattern, charge).map_err(SparqlSyntaxError::refused)?;
     Ok(query)
 }
 
@@ -112,13 +138,23 @@ fn having_under<'a>(
 }
 
 /// Rewrites every `HAVING` in `pattern` (subqueries included) that names `SELECT` aliases,
-/// and drops query hints from its basic graph patterns.
-fn having_aliases(pattern: &mut GraphPattern) {
+/// and drops query hints from its basic graph patterns. What a rewrite writes out is charged
+/// to `charge` before it is written.
+fn having_aliases(pattern: &mut GraphPattern, charge: Charged<'_>) -> Result<(), Refused> {
     if matches!(pattern, GraphPattern::Extend { .. }) {
         let mut aliases = Vec::new();
         if let Some(having) = having_under(pattern, &mut aliases) {
             // Innermost first: an alias may use the ones defined before it. (The parser
-            // in use rejects that next to aggregates; the standard allows it.)
+            // in use rejects that next to aggregates; the standard allows it.) Each alias
+            // written out weighs what it reads written out: weighed in that order, unbuilt.
+            if let Some(charge) = charge {
+                let mut sizes: HashMap<&Variable, usize> = HashMap::new();
+                for (variable, expression) in aliases.iter().rev() {
+                    sizes.insert(variable, written_out(expression, &sizes));
+                }
+                let written = written_out(having, &sizes);
+                charge.take(sizes.into_values().fold(written, usize::saturating_add))?;
+            }
             let mut resolved: HashMap<Variable, Expression> = HashMap::new();
             for (variable, expression) in aliases.into_iter().rev() {
                 let expression = substitute(&expression, &resolved);
@@ -131,39 +167,41 @@ fn having_aliases(pattern: &mut GraphPattern) {
         GraphPattern::Bgp { patterns } => patterns.retain(|triple| !is_hint(triple)),
         GraphPattern::Path { .. } | GraphPattern::Values { .. } => {}
         GraphPattern::Join { inputs } | GraphPattern::Union { inputs } => {
-            inputs.iter_mut().for_each(having_aliases);
+            for input in inputs {
+                having_aliases(input, charge)?;
+            }
         }
-        GraphPattern::Minus { left, right } => {
-            having_aliases(left);
-            having_aliases(right);
+        GraphPattern::Minus { left, right } | GraphPattern::Lateral { left, right } => {
+            having_aliases(left, charge)?;
+            having_aliases(right, charge)?;
         }
         GraphPattern::LeftJoin {
             left,
             right,
             expression,
         } => {
-            having_aliases(left);
-            having_aliases(right);
+            having_aliases(left, charge)?;
+            having_aliases(right, charge)?;
             if let Some(expression) = expression {
-                in_expression(expression);
+                in_expression(expression, charge)?;
             }
         }
         GraphPattern::Filter { expr, inner } => {
-            in_expression(expr);
-            having_aliases(inner);
+            in_expression(expr, charge)?;
+            having_aliases(inner, charge)?;
         }
         GraphPattern::Extend { inner, bindings } => {
             for (_, expression) in bindings {
-                in_expression(expression);
+                in_expression(expression, charge)?;
             }
-            having_aliases(inner);
+            having_aliases(inner, charge)?;
         }
         GraphPattern::OrderBy { inner, expression } => {
             for order in expression {
                 let (OrderExpression::Asc(e) | OrderExpression::Desc(e)) = order;
-                in_expression(e);
+                in_expression(e, charge)?;
             }
-            having_aliases(inner);
+            having_aliases(inner, charge)?;
         }
         GraphPattern::Graph { inner, .. }
         | GraphPattern::Project { inner, .. }
@@ -171,18 +209,15 @@ fn having_aliases(pattern: &mut GraphPattern) {
         | GraphPattern::Reduced { inner }
         | GraphPattern::Slice { inner, .. }
         | GraphPattern::Group { inner, .. }
-        | GraphPattern::Service { inner, .. } => having_aliases(inner),
-        GraphPattern::Lateral { left, right } => {
-            having_aliases(left);
-            having_aliases(right);
-        }
+        | GraphPattern::Service { inner, .. } => having_aliases(inner, charge)?,
     }
+    Ok(())
 }
 
 /// Rewrites the patterns inside `EXISTS`.
-fn in_expression(expression: &mut Expression) {
+fn in_expression(expression: &mut Expression, charge: Charged<'_>) -> Result<(), Refused> {
     match expression {
-        Expression::Exists(pattern) => having_aliases(pattern),
+        Expression::Exists(pattern) => having_aliases(pattern, charge)?,
         Expression::NamedNode(_)
         | Expression::Literal(_)
         | Expression::Variable(_)
@@ -199,25 +234,45 @@ fn in_expression(expression: &mut Expression) {
         | Expression::Subtract(a, b)
         | Expression::Multiply(a, b)
         | Expression::Divide(a, b) => {
-            in_expression(a);
-            in_expression(b);
+            in_expression(a, charge)?;
+            in_expression(b, charge)?;
         }
         Expression::In(a, rest) => {
-            in_expression(a);
-            rest.iter_mut().for_each(in_expression);
+            in_expression(a, charge)?;
+            for e in rest {
+                in_expression(e, charge)?;
+            }
         }
         Expression::UnaryPlus(a) | Expression::UnaryMinus(a) | Expression::Not(a) => {
-            in_expression(a);
+            in_expression(a, charge)?;
         }
         Expression::If(a, b, c) => {
-            in_expression(a);
-            in_expression(b);
-            in_expression(c);
+            in_expression(a, charge)?;
+            in_expression(b, charge)?;
+            in_expression(c, charge)?;
         }
         Expression::Coalesce(all) | Expression::FunctionCall(_, all) => {
-            all.iter_mut().for_each(in_expression);
+            for e in all {
+                in_expression(e, charge)?;
+            }
         }
     }
+    Ok(())
+}
+
+/// What `expression` takes with each variable of `sizes` written out as what `sizes` gives
+/// it ([`substitute`]): weighed, not built.
+fn written_out(expression: &Expression, sizes: &HashMap<&Variable, usize>) -> usize {
+    let mut bytes = 0usize;
+    expression.find(&mut |node| {
+        let alias = match node {
+            Node::Expression(Expression::Variable(v)) => sizes.get(v).copied(),
+            _ => None,
+        };
+        bytes = bytes.saturating_add(alias.unwrap_or_else(|| node.own_bytes()));
+        false
+    });
+    bytes
 }
 
 /// `expression` with each variable of `definitions` replaced by its definition.
@@ -365,6 +420,44 @@ mod tests {
                 "{with_alias}"
             );
         }
+    }
+
+    /// An alias written out in `HAVING` is charged before it is written: a `HAVING` that
+    /// fits its charge reads as without one, and one past it is refused before it is written.
+    #[test]
+    fn a_having_is_charged_before_its_aliases_are_written_out() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+
+        use nrese_rdf::charge::{Charge, Refused};
+
+        #[derive(Debug)]
+        struct Room(AtomicUsize);
+        impl Charge for Room {
+            fn take(&self, bytes: usize) -> Result<(), Refused> {
+                let left = |room: usize| room.checked_sub(bytes);
+                match self.0.fetch_update(Relaxed, Relaxed, left) {
+                    Ok(_) => Ok(()),
+                    Err(_) => Err(Refused(Arc::new(std::fmt::Error))),
+                }
+            }
+            fn release(&self, bytes: usize) {
+                self.0.fetch_add(bytes, Relaxed);
+            }
+        }
+        let parse = |text: &str| {
+            let room = Arc::new(Room(AtomicUsize::new(1 << 20)));
+            super::parse_query_charged(text, None, room)
+        };
+        let fits = format!("SELECT ?g (COUNT(?x) AS ?n) {WHERE} GROUP BY ?g HAVING (?n > 1)");
+        assert_eq!(shape(&parse(&fits).unwrap()), rewritten(&fits));
+        let aliases: String = (1..=64)
+            .map(|i| format!(" (CONCAT(?a{0}, ?a{0}) AS ?a{1})", i - 1, i))
+            .collect();
+        let past =
+            format!("SELECT (\"a\" AS ?a0){aliases} {WHERE} GROUP BY ?g HAVING (?a64 = \"\")");
+        let refused = parse(&past).unwrap_err();
+        assert!(refused.memory_refusal().is_some(), "{refused}");
     }
 
     /// Standard queries come out as the parser built them.

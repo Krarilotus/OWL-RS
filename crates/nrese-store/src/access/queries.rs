@@ -21,7 +21,10 @@ use nrese_rdf::{GraphName, Literal, NamedNode, Quad, Term};
 use serde::{Deserialize, Serialize};
 
 use super::rdf::{self, iri, term};
+use nrese_exec::Envelope;
+
 use super::{AccessError, AccessState, Level, Principal};
+use crate::query_executor::ParseCharge;
 use crate::{NamespaceMap, SparqlUpdateRequest, StoreService};
 
 /// The graph of the saved queries in the system store.
@@ -115,12 +118,27 @@ fn level(state: &AccessState, principal: &Principal, space: &str) -> Option<Leve
 }
 
 /// Fails unless `text` parses as a SPARQL query or update; a prefix it doesn't declare
-/// means what `namespaces` bind it to.
-fn check(text: &str, namespaces: &NamespaceMap) -> Result<(), AccessError> {
-    if nrese_sparql::compat::parse_query(text, Some(namespaces)).is_ok() {
-        return Ok(());
+/// means what `namespaces` bind it to. Parsed charged to `memory`: its refusal is the
+/// request's, whichever parse it ends.
+fn check(text: &str, namespaces: &NamespaceMap, memory: &Envelope) -> Result<(), AccessError> {
+    // Each attempt is charged on its own, held while what it parsed is.
+    let charge = || ParseCharge::on(memory);
+    let first = charge();
+    let refused = |error: &nrese_sparql_syntax::SparqlSyntaxError| {
+        let refused = error.memory_refusal()?;
+        let exceeded = refused.0.downcast_ref::<nrese_exec::BudgetExceeded>()?;
+        Some(AccessError::MemoryLimit(*exceeded))
+    };
+    let query = nrese_sparql::compat::parse_query_charged(text, Some(namespaces), first.clone());
+    let error = match query {
+        Ok(_) => return Ok(()),
+        Err(error) => error,
+    };
+    drop(first);
+    if let Some(refused) = refused(&error) {
+        return Err(refused);
     }
-    let mut parser = nrese_sparql_syntax::SparqlParser::new();
+    let mut parser = nrese_sparql_syntax::SparqlParser::charged(charge());
     for (prefix, namespace) in namespaces {
         parser = match parser
             .clone()
@@ -130,15 +148,12 @@ fn check(text: &str, namespaces: &NamespaceMap) -> Result<(), AccessError> {
             Err(_) => parser,
         };
     }
-    if parser.parse_update(text).is_ok() {
-        return Ok(());
-    }
-    // The query's error: what a saved query mostly is.
-    match nrese_sparql::compat::parse_query(text, Some(namespaces)) {
-        Err(error) => Err(AccessError::Invalid(format!(
-            "neither a SPARQL query nor an update: {error}"
-        ))),
+    match parser.parse_update(text) {
         Ok(_) => Ok(()),
+        Err(again) => Err(refused(&again).unwrap_or_else(|| {
+            // The query's error: what a saved query mostly is.
+            AccessError::Invalid(format!("neither a SPARQL query nor an update: {error}"))
+        })),
     }
 }
 
@@ -304,6 +319,21 @@ impl super::AccessControl {
         draft: QueryDraft,
         namespaces: &NamespaceMap,
     ) -> Result<SavedQuery, AccessError> {
+        let room = Envelope::new(None, None);
+        self.save_query_within(principal, space, name, draft, namespaces, &room)
+    }
+
+    /// [`Self::save_query`] of a request whose memory is `memory`: its check is charged to
+    /// it.
+    pub fn save_query_within(
+        &self,
+        principal: &Principal,
+        space: &str,
+        name: &str,
+        draft: QueryDraft,
+        namespaces: &NamespaceMap,
+        memory: &Envelope,
+    ) -> Result<SavedQuery, AccessError> {
         let state = self.state();
         let exists = match space.strip_prefix('~') {
             Some(user) => super::valid_user_name(user),
@@ -330,7 +360,7 @@ impl super::AccessControl {
                 "'{name}' can't name a query (letters, digits, '.', '_', '-')"
             )));
         }
-        check(&draft.query, namespaces)?;
+        check(&draft.query, namespaces, memory)?;
         let blank = |value: Option<String>| value.filter(|value| !value.trim().is_empty());
         let saved = SavedQuery {
             space: space.to_owned(),

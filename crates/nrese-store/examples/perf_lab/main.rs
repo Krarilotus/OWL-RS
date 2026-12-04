@@ -96,6 +96,7 @@
 //! This is the loop every Phase 2–5 work package is measured with before the Docker
 //! scorecard confirms it against other systems. It runs anywhere the data is; the fast
 //! suite (`benches/fast/fast.py`) runs it per case, in Docker or as a capped host process.
+#![allow(clippy::disallowed_methods)] // a measuring tool's own query texts
 
 use std::collections::BTreeMap;
 use std::io::Write;

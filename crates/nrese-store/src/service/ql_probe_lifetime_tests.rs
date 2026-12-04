@@ -85,6 +85,7 @@ fn a_reader_holding_a_publication_keeps_its_answers_across_the_rewriting_started
         ..QueryOptions::default()
     };
     let read = |text: &str| {
+        #[allow(clippy::disallowed_methods)] // the test's own text
         let query = SparqlParser::new().parse_query(text).unwrap();
         let report = ql_report(&held, &query, &options).unwrap().unwrap();
         let QueryResults::Solutions(rows) = evaluate_query(&held, &query, &options).unwrap() else {

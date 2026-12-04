@@ -1,3 +1,5 @@
+#![allow(clippy::disallowed_methods)] // the tests' own texts
+
 use super::*;
 use nrese_engine::{Engine, EngineConfig};
 use nrese_rdf_io::{RdfFormat, RdfParser};
@@ -148,7 +150,7 @@ fn reporting_keeps_its_snapshot_and_options_and_precedes_cached_bytes() {
         matches!(
             nrese_sparql::cached_output(
                 &snapshot,
-                &prepared.query,
+                &prepared.parsed.query,
                 &options,
                 prepared.media_type(),
                 b"same-context"
@@ -183,21 +185,42 @@ fn reporting_keeps_its_snapshot_and_options_and_precedes_cached_bytes() {
         bytes.is_empty(),
         "reporting cancellation precedes cached bytes"
     );
-    // Memory limits do not change cache identity. Evaluation with zero bytes fails,
-    // but copying a cached answer needs no query operators or planning.
+    // Memory limits do not change cache identity, and copying a cached answer needs no query
+    // operators or planning: only its key, which is charged.
+    let pattern = nrese_sparql_syntax::visit::Node::Pattern(prepared.parsed.query.pattern());
+    let key = pattern.held_bytes() * 2;
+    let run = |prepared: &PreparedQuery, context: &[u8]| {
+        let mut out = Vec::new();
+        let memory = settings.query_envelope(prepared);
+        let token = CancellationToken::new();
+        run_query(
+            &snapshot,
+            prepared,
+            &settings,
+            &token,
+            &memory,
+            &mut out,
+            |_| (context.to_vec(), |_| None),
+        )
+        .map(|_| out)
+    };
+    let refused = |result: StoreResult<Vec<u8>>| {
+        matches!(
+            result,
+            Err(StoreError::SparqlEvaluation(
+                QueryEvaluationError::MemoryLimit(_)
+            ))
+        )
+    };
+    // Holds the hit's key, and not the key with an evaluation's first allocation (96 bytes).
+    prepared.memory_limit = Some(key + 48);
+    assert_eq!(run(&prepared, b"same-context").unwrap(), first);
+    // The control: a miss at the same limit holds its key and is refused at its evaluation, so
+    // this limit can't hold one, and the hit above ran none.
+    assert!(refused(run(&prepared, b"other-context")));
+    // Without room for its key, a hit is answered as without the cache: here, refused.
     prepared.memory_limit = Some(0);
-    let mut second = Vec::new();
-    run_query(
-        &snapshot,
-        &prepared,
-        &settings,
-        &CancellationToken::new(),
-        &settings.query_envelope(&prepared),
-        &mut second,
-        |_| (b"same-context".to_vec(), |_| None),
-    )
-    .unwrap();
-    assert_eq!(first, second);
+    assert!(refused(run(&prepared, b"same-context")));
     let token = CancellationToken::new();
     let mut writer = CancellingWriter {
         token: &token,
@@ -238,7 +261,8 @@ fn generic_serialization_checks_empty_and_boolean_delivery_cancellation() {
             prepared.solutions_format = format;
             for before_output in [true, false] {
                 let answers =
-                    evaluate_query(&snapshot, &prepared.query, &QueryOptions::default()).unwrap();
+                    evaluate_query(&snapshot, &prepared.parsed.query, &QueryOptions::default())
+                        .unwrap();
                 let token = CancellationToken::new();
                 if before_output {
                     token.cancel();
@@ -372,7 +396,7 @@ fn prepared_serializers_agree_with_standalone_execution_for_every_form_and_forma
             serialize(
                 &snapshot,
                 &prepared,
-                &prepared.query,
+                &prepared.parsed.query,
                 &query_options(
                     &snapshot,
                     &prepared,

@@ -39,7 +39,7 @@ fn optimised(
     adapt(&mut pattern);
     let mut fired = Vec::new();
     PASSES_RUN.set(0);
-    optimise(pattern, &mut fired, &ctx);
+    optimise(pattern, &mut fired, &ctx).unwrap();
     (fired, PASSES_RUN.get())
 }
 
@@ -128,4 +128,38 @@ fn union_of_one_around_group_input(pattern: &mut GraphPattern) {
             union_of_one_around_group_input(child);
         }
     }
+}
+
+/// Spec: a filter's copies pushed into the branches of a UNION are charged to the query's
+/// memory before they are made: where its envelope has no room for them, the query is
+/// refused with the first memory refusal; with room, the filter goes into each branch.
+#[test]
+fn a_filter_whose_copies_have_no_room_refuses_the_query() {
+    let engine = engine();
+    let snapshot = engine.snapshot();
+    let branches = ["{ ?a <http://e/p> ?b }"; 10].join(" UNION ");
+    // The second part's copies ask for far more than the first's: the refusal tells them apart.
+    let long = "x".repeat(10_000);
+    let text = format!("SELECT * WHERE {{ {branches} FILTER(?a > 3 && REGEX(?b, \"^{long}\")) }}");
+    let query = Query::parse(&text, None).unwrap();
+    let planned = |limit| {
+        let options = QueryOptions {
+            resources: crate::Resources {
+                memory: nrese_exec::Envelope::new(limit, None),
+                ..crate::Resources::default()
+            },
+            ..QueryOptions::default()
+        };
+        let ctx = Context::new(
+            &snapshot,
+            &options,
+            query_dataset(&query),
+            query_base(&query),
+        );
+        let mut fired = Vec::new();
+        optimise(pattern_and_form(&query).0.clone(), &mut fired, &ctx).map(|_| fired)
+    };
+    assert!(planned(None).unwrap().contains(&"filter-pushdown"));
+    // Both parts are refused; the first refusal is the query's.
+    assert!(planned(Some(0)).unwrap_err().requested < long.len());
 }

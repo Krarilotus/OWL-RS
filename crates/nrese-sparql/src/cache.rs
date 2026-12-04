@@ -506,6 +506,8 @@ pub struct OutputSlot<'s> {
     _state: Admission<'s>,
     /// The key it was looked up by, made once.
     key: Key,
+    /// The key's charge to the request's memory, while the slot holds it.
+    _held: Reservation,
 }
 
 impl OutputSlot<'_> {
@@ -790,6 +792,7 @@ impl ResultCache {
         self: &Arc<Self>,
         token: Admission<'s>,
         part: Arc<[u8]>,
+        held: Reservation,
     ) -> CachedOutput<'s> {
         if !self.admits(token) {
             return CachedOutput::Off;
@@ -801,6 +804,7 @@ impl ResultCache {
                 cache: Arc::clone(self),
                 _state: token,
                 key,
+                _held: held,
             }),
         }
     }
@@ -1159,7 +1163,8 @@ mod tests {
     }
 
     fn output<'s>(cache: &Arc<ResultCache>, at: &'s Probe) -> CachedOutput<'s> {
-        cache.output(at.token(), Arc::clone(&at.part))
+        let held = Reservation::new(Arc::new(Budget::unlimited()));
+        cache.output(at.token(), Arc::clone(&at.part), held)
     }
 
     fn part(rows: usize) -> Part {

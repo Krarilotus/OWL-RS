@@ -1,5 +1,6 @@
 //! The integration tests of `nrese-store`, as one binary: one link instead of one per
 //! file. Each file is a module; `support` holds what they share.
+#![allow(clippy::disallowed_methods)] // the tests' own texts
 
 mod support;
 #[path = "../../examples/perf_lab/support_family.rs"]

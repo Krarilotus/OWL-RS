@@ -21,6 +21,7 @@ use nrese_exec::{IdTable, computed_index};
 use nrese_rdf::Variable;
 use nrese_sparql_syntax::algebra::{Expression, GraphPattern};
 use nrese_sparql_syntax::term::TriplePattern;
+use nrese_sparql_syntax::visit::{Node, triple_bytes};
 
 use super::cache_key::Encoder;
 use super::{Context, GraphScope, NativeResult, RangedScan, ScanPattern, Solutions};
@@ -191,6 +192,22 @@ impl Context<'_> {
         );
         if trivial && pin.is_none() {
             return self.eval_operator(pattern);
+        }
+        // The key writes the pattern out, and is held while the part is evaluated: weighed
+        // and charged before it is written, twice over for its growth. Without room for it,
+        // the part is evaluated without the cache, as a whole answer is; a pin is refused.
+        // Optional work, unless pinned: its refusal is recorded on its own part alone.
+        let budget = match pin {
+            Some(_) => Arc::clone(&self.budget),
+            None => Arc::new(self.memory.optional_part()),
+        };
+        let mut key_held = nrese_exec::Reservation::new(budget);
+        let weight = nrese_sparql_syntax::visit::Node::Pattern(pattern).held_bytes();
+        if let Err(refused) = key_held.charge(weight.saturating_mul(2)) {
+            return match pin {
+                Some(_) => Err(QueryEvaluationError::from(refused).into()),
+                None => self.eval_operator(pattern),
+            };
         }
         let Some((key, vars)) = self.cache_key(scope, pattern) else {
             if pin.is_some() {
@@ -537,6 +554,8 @@ pub(super) struct PrefixKeys {
     numbered: Vec<usize>,
     /// The prefix length from which each variable is bound.
     bound_at: HashMap<Variable, usize>,
+    /// The keys' charge, optional work on the request's memory.
+    held: nrese_exec::Reservation,
 }
 
 impl PrefixKeys {
@@ -562,6 +581,10 @@ impl Context<'_> {
             .keys
             .get_or_init(|| {
                 let scope = self.cache.as_ref()?;
+                // Only prefixes of two patterns or more are cached ([`Self::cached_prefix`]).
+                if joins.order.len() < 2 {
+                    return None;
+                }
                 let mut bound_at = HashMap::new();
                 for (step, &i) in joins.order.iter().enumerate() {
                     for v in joins.scans[i].vars() {
@@ -573,6 +596,7 @@ impl Context<'_> {
                     vars: Vec::new(),
                     numbered: Vec::with_capacity(joins.order.len()),
                     bound_at,
+                    held: nrese_exec::Reservation::new(Arc::new(self.memory.optional_part())),
                 };
                 let applies: Vec<Option<usize>> = joins
                     .filters
@@ -586,6 +610,15 @@ impl Context<'_> {
                 let mut keyed = true;
                 for (step, &i) in joins.order.iter().enumerate() {
                     let length = step + 1;
+                    // Weighed and charged before it is written, as optional work, twice over
+                    // (the encoder's bytes and the key's): without room, no longer prefix is.
+                    let applied = joins.filters.iter().zip(&applies);
+                    let conjuncts = applied.filter(|(_, from)| **from == Some(length));
+                    let conjuncts = conjuncts.map(|((c, _), _)| Node::Expression(c).held_bytes());
+                    let ranges = joins.ranged[i].as_ref().map_or(0, |(_, r)| 16 * r.len());
+                    let triple = triple_bytes(&joins.triples[i]) + start + 64 + ranges;
+                    let weight = triple + conjuncts.sum::<usize>();
+                    keyed = keyed && keys.held.charge(weight.saturating_mul(2)).is_ok();
                     encoder.bytes.truncate(start);
                     encoder.number(length as u64);
                     encoder.bytes.extend_from_slice(&link);

@@ -517,11 +517,8 @@ fn both_over(quads: &[Quad], query: &str) -> (Normalized, Normalized) {
     (normalize(ours, ordered), normalize(theirs, ordered))
 }
 
-/// `HAVING` may name a `SELECT` alias, as Jena and QLever allow: the alias means its
-/// expression (`compat`). Read by the standard, the alias is unbound there and no group
-/// passes.
-#[test]
-fn having_may_name_a_select_alias() {
+/// Groups `:a`, `:b` and `:c` with members (`:member`) of ages (`:age`).
+fn members_and_ages() -> Vec<Quad> {
     let int = |v: u32| Term::from(Literal::new_typed_literal(v.to_string(), xsd::INTEGER));
     let mut quads = Vec::new();
     for (group, members) in [("a", &[1, 2, 3][..]), ("b", &[4]), ("c", &[5, 6])] {
@@ -543,6 +540,15 @@ fn having_may_name_a_select_alias() {
             GraphName::DefaultGraph,
         ));
     }
+    quads
+}
+
+/// `HAVING` may name a `SELECT` alias, as Jena and QLever allow: the alias means its
+/// expression (`compat`). Read by the standard, the alias is unbound there and no group
+/// passes.
+#[test]
+fn having_may_name_a_select_alias() {
+    let quads = members_and_ages();
     let groups = |having: &str| {
         let query = format!(
             "PREFIX : <{EX}> SELECT ?g (COUNT(?m) AS ?members) (SUM(?age) / COUNT(?m) AS ?mean)
@@ -570,6 +576,35 @@ fn having_may_name_a_select_alias() {
     assert_eq!(groups("?mean > 5 || ?g = :c"), ["a", "b", "c"]);
     // The same, written as the standard has it.
     assert_eq!(groups("COUNT(?m) >= 2 && SUM(?age) / COUNT(?m) > 5"), ["a"]);
+    // `BOUND` of an alias asks about the alias, which is unbound there.
+    assert_eq!(groups("?members >= 2 && !BOUND(?members)"), ["a", "c"]);
+}
+
+/// Wherever a `SELECT` with `HAVING` stands (a subquery, `EXISTS`, under `ORDER BY`,
+/// before a `VALUES`, inside a `CONSTRUCT`), an alias in its `HAVING` means its expression.
+#[test]
+fn having_names_an_alias_wherever_a_select_can_stand() {
+    let quads = members_and_ages();
+    let inner = |having: &str| {
+        format!(
+            "SELECT ?g (COUNT(?m) AS ?n) WHERE {{ ?g :member ?m }} GROUP BY ?g \
+             HAVING ({having} > 1)"
+        )
+    };
+    let around: [&dyn Fn(&str) -> String; 5] = [
+        &|q| format!("SELECT ?g WHERE {{ {{ {q} }} ?g :member ?o }}"),
+        &|q| format!("ASK {{ ?g :member ?o FILTER NOT EXISTS {{ {q} }} }}"),
+        &|q| format!("{q} ORDER BY DESC(?n) LIMIT 3"),
+        &|q| format!("{q} VALUES ?g {{ :a :c }}"),
+        &|q| format!("CONSTRUCT {{ ?g :p ?n }} WHERE {{ ?g :member ?o OPTIONAL {{ {q} }} }}"),
+    ];
+    for wrap in around {
+        let query = |having| format!("PREFIX : <{EX}> {}", wrap(&inner(having)));
+        let (with_alias, written_out) = (query("?n"), query("COUNT(?m)"));
+        let (ours, theirs) = both_over(&quads, &with_alias);
+        assert_eq!(ours, theirs, "{with_alias}");
+        assert_eq!(ours, both_over(&quads, &written_out).0, "{with_alias}");
+    }
 }
 
 /// A BGP of more than 64 patterns plans and runs (the planner's greedy path had a 64-bit

@@ -342,11 +342,13 @@ impl<'a> Parser<'a> {
                 let s = if last_object && i + 1 == verbs {
                     subject.take()
                 } else {
+                    self.charge(subject.as_ref().map_or(0, term_bytes))?;
                     subject.clone()
                 };
                 let v = if last_object {
                     verb.take()
                 } else {
+                    self.charge(verb.as_ref().map_or(0, verb_bytes))?;
                     verb.clone()
                 };
                 if let (Some(s), Some(v)) = (s, v) {
@@ -711,10 +713,7 @@ impl<'a> Parser<'a> {
                     let path = path.clone();
                     self.add_path(subject, path, object, out)
                 }
-                _ => {
-                    add_triple(subject, p.into(), object, out);
-                    Ok(())
-                }
+                _ => self.add_triple(subject, p.into(), object, out),
             },
             Verb::Path(path) => self.add_path(subject, path, object, out),
         }
@@ -731,10 +730,7 @@ impl<'a> Parser<'a> {
         out: &mut Vec<TripleOrPath>,
     ) -> ParseResult<()> {
         match path {
-            PropertyPathExpression::NamedNode(p) => {
-                add_triple(subject, p.into(), object, out);
-                Ok(())
-            }
+            PropertyPathExpression::NamedNode(p) => self.add_triple(subject, p.into(), object, out),
             PropertyPathExpression::Reverse(p) => self.add_path(
                 object.term,
                 *p,
@@ -977,27 +973,74 @@ impl<'a> Parser<'a> {
             object,
         })
     }
+
+    /// The triple, and for each of its reifiers `reifier rdf:reifies <<( triple )>>`.
+    fn add_triple(
+        &self,
+        subject: TermPattern,
+        predicate: NamedNodePattern,
+        object: ReifiedTerm,
+        out: &mut Vec<TripleOrPath>,
+    ) -> ParseResult<()> {
+        let triple = TriplePattern {
+            subject,
+            predicate,
+            object: object.term,
+        };
+        for reifier in object.reifiers {
+            self.charge(size_of::<TriplePattern>() + triple_bytes(&triple))?;
+            out.push(TripleOrPath::Triple(TriplePattern::new(
+                reifier,
+                rdf::REIFIES.into_owned(),
+                triple.clone(),
+            )));
+        }
+        out.push(TripleOrPath::Triple(triple));
+        Ok(())
+    }
 }
 
-fn add_triple(
-    subject: TermPattern,
-    predicate: NamedNodePattern,
-    object: ReifiedTerm,
-    out: &mut Vec<TripleOrPath>,
-) {
-    let triple = TriplePattern {
-        subject,
-        predicate,
-        object: object.term,
-    };
-    for reifier in object.reifiers {
-        out.push(TripleOrPath::Triple(TriplePattern::new(
-            reifier,
-            rdf::REIFIES.into_owned(),
-            triple.clone(),
-        )));
+/// What a copy of `term` holds beyond its slot.
+pub(super) fn term_bytes(term: &TermPattern) -> usize {
+    match term {
+        TermPattern::NamedNode(n) => n.heap_bytes(),
+        TermPattern::BlankNode(b) => b.heap_bytes(),
+        TermPattern::Literal(l) => l.heap_bytes(),
+        TermPattern::Variable(v) => v.as_str().len(),
+        TermPattern::Triple(t) => size_of::<TriplePattern>() + triple_bytes(t),
     }
-    out.push(TripleOrPath::Triple(triple));
+}
+
+fn triple_bytes(triple: &TriplePattern) -> usize {
+    let predicate = match &triple.predicate {
+        NamedNodePattern::NamedNode(n) => n.heap_bytes(),
+        NamedNodePattern::Variable(v) => v.as_str().len(),
+    };
+    term_bytes(&triple.subject) + predicate + term_bytes(&triple.object)
+}
+
+/// What a copy of `verb` holds beyond its slot.
+fn verb_bytes(verb: &Verb) -> usize {
+    fn path(p: &PropertyPathExpression) -> usize {
+        use PropertyPathExpression as P;
+        match p {
+            P::NamedNode(n) => n.heap_bytes(),
+            P::Reverse(p) | P::ZeroOrMore(p) | P::OneOrMore(p) | P::ZeroOrOne(p) => {
+                size_of::<P>() + path(p)
+            }
+            P::Sequence(ps) | P::Alternative(ps) => {
+                ps.iter().map(|p| size_of::<P>() + path(p)).sum()
+            }
+            P::NegatedPropertySet(ns) => ns
+                .iter()
+                .map(|n| size_of::<NamedNode>() + n.heap_bytes())
+                .sum(),
+        }
+    }
+    match verb {
+        Verb::Variable(v) => v.as_str().len(),
+        Verb::Path(p) => path(p),
+    }
 }
 
 /// A triples block's basic graph patterns and paths, in order.

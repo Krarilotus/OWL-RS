@@ -129,8 +129,10 @@ pub async fn pin_put(
         .map_err(|_| ApiError::bad_request("the query is not UTF-8"))?;
     let policy = state.policy().clone();
     policy.enforce_query_bytes(query.len())?;
-    let request =
+    let mut request =
         nrese_store::SparqlQueryRequest::new(query, nrese_store::ReadScope::of(access.read));
+    let memory = policy.limits.max_query_memory_bytes;
+    request.memory_limit = (memory > 0).then_some(memory);
     let store = state.store();
     let cancellation = nrese_store::CancellationToken::new();
     let token = cancellation.clone();

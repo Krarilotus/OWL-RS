@@ -164,6 +164,9 @@ pub struct UpdateContext<'a> {
     /// The request's memory envelope within the catalog's budget: the `WHERE` clauses (and
     /// a front-end's patterns) draw from it, as the request's DL gate does.
     pub(crate) memory: nrese_exec::Envelope,
+    /// The budget the requests share, within which an update's parse with a memory limit of
+    /// its own is charged ([`apply_sparql_update`]).
+    pub(crate) shared: Option<Arc<nrese_exec::SharedBudget>>,
     /// Stops a long-running `WHERE` clause.
     pub(crate) cancellation: &'a CancellationToken,
     pub(crate) union_default_graph: bool,
@@ -241,10 +244,21 @@ pub(crate) fn apply_sparql_update<T: nrese_sparql::UpdateTarget>(
     requester: &crate::Requester,
     context: &UpdateContext<'_>,
 ) -> Result<(), StoreError> {
-    let update = match SparqlParser::new().parse_update(&request.update) {
+    use crate::query_executor::{ParseCharge, parse_error};
+    // Charged to an envelope of the request's memory limit within the shared budget, exactly,
+    // dropped with the parse (without a limit, to the request's envelope); each attempt on its
+    // own, the parser that made the update keeping its charge while the update runs.
+    let memory = match request.memory_limit {
+        Some(limit) => nrese_exec::Envelope::exact(Some(limit), context.shared.clone()),
+        None => context.memory.clone(),
+    };
+    let charged = || SparqlParser::charged(ParseCharge::on(&memory) as _);
+    let mut parser = charged();
+    let update = match parser.parse_update(&request.update) {
         Ok(update) => update,
+        Err(error) if error.memory_refusal().is_some() => return Err(parse_error(error)),
         Err(error) => {
-            let mut parser = SparqlParser::new();
+            parser = charged();
             let captured = request.staged.as_deref();
             let live = captured.is_none().then_some(context.namespaces());
             let staged = captured.into_iter().flat_map(|set| &*set.namespaces);
@@ -259,7 +273,11 @@ pub(crate) fn apply_sparql_update<T: nrese_sparql::UpdateTarget>(
                 };
             }
             // A mistake of its own: the error without the namespaces.
-            parser.parse_update(&request.update).map_err(|_| error)?
+            let update = parser.parse_update(&request.update);
+            update.map_err(|again| match again.memory_refusal() {
+                Some(_) => parse_error(again),
+                None => parse_error(error),
+            })?
         }
     };
     let using = crate::query_executor::protocol_dataset(

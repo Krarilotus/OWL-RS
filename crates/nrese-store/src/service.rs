@@ -19,7 +19,9 @@ use crate::mutation::disposition::{Disposition, Route};
 use crate::mutation::{MutationCommand, MutationCommitReport};
 use crate::ql_consistency::AssessmentStop;
 use crate::query::{SerializedQueryResult, SparqlQueryRequest};
-use crate::query_executor::{PreparedQuery, explain_prepared, plan_prepared, run_query};
+use crate::query_executor::{
+    PreparedQuery, explain_prepared, parse_error, plan_prepared, run_query,
+};
 use crate::stats::{StoreStats, collect_stats};
 use crate::update::{SparqlUpdateRequest, UpdateExecutionReport};
 
@@ -41,7 +43,8 @@ pub use receipt::{Publication, Receipt, ReceiptKind, RecordPublication, ShaclCau
 /// and DL tasks, and what its transport holds of its output (an answer held whole,
 /// [`Self::memory`]). Each run has an envelope of its own and executes once: two runs of one
 /// prepared query, at once or one after another, share neither a limit nor a refusal, and
-/// nothing else hands a query an envelope.
+/// nothing else hands a query an envelope. The first, on the preparing runtime, shares its
+/// parse's.
 pub struct QueryRun {
     store: StoreService,
     prepared: PreparedQuery,
@@ -1914,6 +1917,7 @@ impl StoreService {
     ) -> crate::mutation::command::UpdateContext<'a> {
         crate::mutation::command::UpdateContext {
             memory,
+            shared: self.settings.runtime.query_memory(),
             cancellation,
             union_default_graph: self.config.union_default_graph,
             geosparql_stated_only: self.config.geosparql_stated_only,
@@ -1926,13 +1930,18 @@ impl StoreService {
     }
 
     /// `request` parsed for this store: a prefix it uses without declaring it means what the
-    /// store's namespaces bind it to ([`PreparedQuery::parse_with`]).
+    /// store's namespaces bind it to ([`PreparedQuery::parse_with`]). The parse is charged
+    /// to an envelope of the request's memory limit within the queries' budget, held until
+    /// the prepared query and its runs drop.
     /// Results that may hold RDF 1.2 terms announce it: the query makes or matches them
     /// ([`PreparedQuery::announce_rdf12`]), or a graph the reader reads holds a triple term.
     /// For a reader of every graph that is decided here, on the latest snapshot; for a reader
     /// of some graphs, by its first run on what it reads.
     pub fn prepare_query(&self, request: &SparqlQueryRequest) -> StoreResult<PreparedQuery> {
-        let mut prepared = PreparedQuery::parse_with(request, Some(&self.namespaces.all()))?;
+        let memory = self.settings.envelope(request.memory_limit);
+        let namespaces = self.namespaces.all();
+        let mut prepared = PreparedQuery::parse_in(request, Some(&namespaces), Some(&memory))?;
+        prepared.hand_over(&self.settings.runtime, memory);
         if PreparedQuery::uses_rdf12(prepared.query()) {
             prepared.announce_rdf12();
         }
@@ -2874,6 +2883,7 @@ impl StoreService {
         form: nrese_sparql::ql::PrintForm,
     ) -> StoreResult<nrese_sparql::ql::Printed<Claim>> {
         use nrese_sparql::ql::Printed;
+        #[allow(clippy::disallowed_methods)] // a benchmark's own text
         let query = nrese_sparql::compat::parse_query(query, None)?;
         let snapshot = self.engine.snapshot();
         Ok(match nrese_sparql::ql::print(&snapshot, &query, form)? {
@@ -3160,7 +3170,9 @@ impl StoreService {
             .running
             .register(prepared.text(), prepared.origin(), cancellation);
         let scope = crate::ReadScope::of(prepared.access().cloned());
-        let deletes = !pending.ops.iter().all(adds_only);
+        let shared = || self.settings.runtime.query_memory();
+        let adds = |all: bool, op| StoreResult::Ok(all && adds_only(op, shared())?);
+        let deletes = !pending.ops.iter().try_fold(true, adds)?;
         let memory = memory.clone();
         // Announced on the committed view, as outside a transaction: what the transaction
         // asserts itself isn't (a refused view is told as the run's refusal is).
@@ -4290,16 +4302,25 @@ fn withholds_certification(prepared: &PreparedQuery) -> bool {
 
 /// Whether `op` only adds statements: an Add, or an update of `INSERT DATA` alone as it
 /// parses without the store's prefixes (one that needs them counts as one that may delete).
-fn adds_only(op: &crate::StatementOp) -> bool {
+/// Parsed charged within `shared`, the budget the requests share, to an envelope of its own
+/// dropped when it returns: never the reading query's.
+fn adds_only(
+    op: &crate::StatementOp,
+    shared: Option<std::sync::Arc<nrese_exec::SharedBudget>>,
+) -> StoreResult<bool> {
     use nrese_sparql_syntax::GraphUpdateOperation as Op;
     let update = match op {
-        crate::StatementOp::Add { .. } => return true,
+        crate::StatementOp::Add { .. } => return Ok(true),
         crate::StatementOp::Update(update) => &update.update,
-        _ => return false,
+        _ => return Ok(false),
     };
     let insert = |op: &Op| matches!(op, Op::InsertData { .. });
-    let parsed = nrese_sparql_syntax::SparqlParser::new().parse_update(update);
-    parsed.is_ok_and(|u| u.operations.iter().all(insert))
+    let charge = crate::query_executor::ParseCharge::on(&nrese_exec::Envelope::exact(None, shared));
+    match nrese_sparql_syntax::SparqlParser::charged(charge).parse_update(update) {
+        Ok(parsed) => Ok(parsed.operations.iter().all(insert)),
+        Err(error) if error.memory_refusal().is_some() => Err(parse_error(error)),
+        Err(_) => Ok(false),
+    }
 }
 
 /// The result cache's context of an answer under `owl2-dl` in `mode`: a tag no other

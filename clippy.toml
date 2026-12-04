@@ -1,4 +1,6 @@
 # Methods only named callers may use: each allowed call site carries `#[allow(clippy::disallowed_methods)]`.
+# nrese-store and nrese-server have a clippy.toml of their own, which repeats these entries: a change here
+# is made there too.
 disallowed-methods = [
     # REAS-3: a counted snapshot's data is read only counted, so a reader's stop sees the
     # engine's work; the way back to the uncounted snapshot is for readers that run to their end or hand the

@@ -72,6 +72,49 @@ fn random_commit(engine: &Engine, rng: &mut Rng) {
     tx.commit().unwrap();
 }
 
+/// A part whose cache key the query's memory has no room for is evaluated without the
+/// cache: near the least memory that answers the query without a cache, it is answered the
+/// same with one, and the request's memory isn't marked as having limited the answer.
+#[test]
+fn a_part_whose_key_has_no_room_is_answered_as_without_the_cache() {
+    let engine = Engine::new(EngineConfig::default()).unwrap();
+    let mut tx = engine.transaction();
+    tx.insert(Quad::new(ex("s"), ex("p"), ex("o"), GraphName::DefaultGraph).as_ref());
+    tx.commit().unwrap();
+    let long = "x".repeat(100_000);
+    let text = format!(
+        "SELECT ?s WHERE {{ ?s <{EX}p> ?o OPTIONAL {{ ?s <{EX}q> ?x }} \
+         FILTER(STR(?o) != \"{long}\") }}"
+    );
+    let (query, snapshot) = (parse(&text), engine.snapshot());
+    // The rows, and whether the request's memory was marked as limiting them.
+    let answer = |cache: Option<Arc<ResultCache>>, limit| {
+        let memory = nrese_exec::Envelope::new(Some(limit), None);
+        let options = QueryOptions {
+            result_cache: cache,
+            resources: nrese_sparql::Resources {
+                memory: memory.clone(),
+                ..nrese_sparql::Resources::default()
+            },
+            ..QueryOptions::default()
+        };
+        let rows = match evaluate_query(&snapshot, &query, &options) {
+            Ok(QueryResults::Solutions(rows)) => rows.collect::<Result<Vec<_>, _>>().ok(),
+            _ => None,
+        };
+        (rows, memory.refused())
+    };
+    let mut limits = (1..=100).map(|i| i * 20_000);
+    let least = limits.find(|&limit| answer(None, limit).0.is_some());
+    // Room for the inner parts' small keys, not for the whole pattern's (its literal twice).
+    let limit = least.expect("answered within 2 MB without a cache") + 50_000;
+    let cache = Arc::new(ResultCache::new(64 << 20).admitting_all());
+    let without = answer(None, limit);
+    assert_eq!(answer(Some(cache), limit), without, "within {limit} bytes");
+    let (rows, refused) = without;
+    assert_eq!((rows.map(|rows| rows.len()), refused), (Some(1), false));
+}
+
 #[test]
 fn answers_with_the_cache_equal_answers_without_it_over_random_commits() {
     let mut rng = Rng::seeded(20_261_006);

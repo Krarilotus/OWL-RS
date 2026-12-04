@@ -91,6 +91,12 @@ impl PolicyConfig {
         enforce_size_limit("update", size, self.limits.max_update_bytes)
     }
 
+    /// A saved query is a query or an update: the larger of their limits.
+    pub fn enforce_saved_query_bytes(&self, size: usize) -> Result<(), ApiError> {
+        let (query, update) = (self.limits.max_query_bytes, self.limits.max_update_bytes);
+        enforce_size_limit("saved query", size, query.max(update))
+    }
+
     pub fn enforce_rdf_upload_bytes(&self, size: usize) -> Result<(), ApiError> {
         enforce_size_limit("RDF upload", size, self.limits.max_rdf_upload_bytes)
     }

@@ -359,6 +359,8 @@ pub enum AccessError {
     /// Too many password checks at once: try again shortly.
     Busy(String),
     Store(String),
+    /// The request's memory has no room for it: the request's refusal, as a query's is.
+    MemoryLimit(nrese_exec::BudgetExceeded),
 }
 
 impl fmt::Display for AccessError {
@@ -371,6 +373,7 @@ impl fmt::Display for AccessError {
             | Self::Throttled(m)
             | Self::Busy(m)
             | Self::Store(m) => f.write_str(m),
+            Self::MemoryLimit(exceeded) => exceeded.fmt(f),
         }
     }
 }
