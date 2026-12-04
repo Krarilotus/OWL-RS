@@ -43,7 +43,8 @@ pub use receipt::{Publication, Receipt, ReceiptKind, RecordPublication, ShaclCau
 /// and DL tasks, and what its transport holds of its output (an answer held whole,
 /// [`Self::memory`]). Each run has an envelope of its own and executes once: two runs of one
 /// prepared query, at once or one after another, share neither a limit nor a refusal, and
-/// nothing else hands a query an envelope.
+/// nothing else hands a query an envelope. The first, on the preparing runtime, shares its
+/// parse's.
 pub struct QueryRun {
     store: StoreService,
     prepared: PreparedQuery,
@@ -1939,6 +1940,7 @@ impl StoreService {
         let memory = self.settings.envelope(request.memory_limit);
         let namespaces = self.namespaces.all();
         let mut prepared = PreparedQuery::parse_in(request, Some(&namespaces), Some(&memory))?;
+        prepared.hand_over(&self.settings.runtime, memory);
         if PreparedQuery::uses_rdf12(prepared.query()) {
             prepared.announce_rdf12();
         }

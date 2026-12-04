@@ -188,9 +188,14 @@ pub(crate) async fn apply(
     ops: impl Into<nrese_store::StatementOps>,
     access: &AccessView,
 ) -> Result<HeaderMap, ApiError> {
+    let memory = state.policy().limits.max_query_memory_bytes;
+    let request = StatementsRequest {
+        memory_limit: (memory > 0).then_some(memory),
+        ..StatementsRequest::new(ops)
+    };
     mutation::run(
         state,
-        MutationCommand::Statements(StatementsRequest::new(ops)),
+        MutationCommand::Statements(request),
         access,
         state.policy().timeouts.update,
         "statement operation exceeded policy timeout",

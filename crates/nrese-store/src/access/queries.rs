@@ -121,21 +121,24 @@ fn level(state: &AccessState, principal: &Principal, space: &str) -> Option<Leve
 /// means what `namespaces` bind it to. Parsed charged to `memory`: its refusal is the
 /// request's, whichever parse it ends.
 fn check(text: &str, namespaces: &NamespaceMap, memory: &Envelope) -> Result<(), AccessError> {
-    let charge = ParseCharge::on(memory);
+    // Each attempt is charged on its own, held while what it parsed is.
+    let charge = || ParseCharge::on(memory);
+    let first = charge();
     let refused = |error: &nrese_sparql_syntax::SparqlSyntaxError| {
         let refused = error.memory_refusal()?;
         let exceeded = refused.0.downcast_ref::<nrese_exec::BudgetExceeded>()?;
         Some(AccessError::MemoryLimit(*exceeded))
     };
-    let query = nrese_sparql::compat::parse_query_charged(text, Some(namespaces), charge.clone());
+    let query = nrese_sparql::compat::parse_query_charged(text, Some(namespaces), first.clone());
     let error = match query {
         Ok(_) => return Ok(()),
         Err(error) => error,
     };
+    drop(first);
     if let Some(refused) = refused(&error) {
         return Err(refused);
     }
-    let mut parser = nrese_sparql_syntax::SparqlParser::charged(charge.clone());
+    let mut parser = nrese_sparql_syntax::SparqlParser::charged(charge());
     for (prefix, namespace) in namespaces {
         parser = match parser
             .clone()

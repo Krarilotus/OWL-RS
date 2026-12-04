@@ -9,9 +9,10 @@
 //! in its chunked join and grouping loops, and here on every result row.
 
 use std::io::Write;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 use nrese_engine::ReadModel;
+use nrese_exec::Envelope;
 
 use nrese_rdf::{GraphName, NamedNode, NamedOrBlankNode};
 use nrese_rdf_io::RdfSerializer;
@@ -78,9 +79,11 @@ impl StoreSettings {
 
     /// The envelope of one run of a query, opened for it: its memory limit within this
     /// catalog's budget. Runs of one prepared query, at once or one after another, share
-    /// neither a limit nor a refusal ([`crate::service::QueryRun`]).
+    /// neither a limit nor a refusal ([`crate::service::QueryRun`]); the first takes the
+    /// envelope its parse is charged to, so that parse and run are within one limit.
     pub(crate) fn query_envelope(&self, prepared: &PreparedQuery) -> nrese_exec::Envelope {
-        self.envelope(prepared.memory_limit)
+        let parsed_in = prepared.take_envelope(&self.runtime);
+        parsed_in.unwrap_or_else(|| self.envelope(prepared.memory_limit))
     }
 
     pub(crate) fn search_scope(&self) -> nrese_sparql::SearchScope {
@@ -134,6 +137,9 @@ pub struct PreparedQuery {
 struct Parsed {
     query: Query,
     _charge: Option<nrese_exec::Reservation>,
+    /// The envelope it is charged to and its runtime, until a run there takes it
+    /// ([`PreparedQuery::take_envelope`]).
+    memory: std::sync::Mutex<Option<(Arc<crate::Runtime>, Envelope)>>,
 }
 
 /// A request's parse, charged to its envelope: `nrese-rdf`'s charge over `nrese-exec`'s
@@ -179,6 +185,7 @@ impl std::fmt::Debug for OnEvaluation {
 
 impl PreparedQuery {
     pub fn parse(request: &SparqlQueryRequest) -> StoreResult<Self> {
+        #[allow(clippy::disallowed_methods)] // the caller's own text, as `parse`'s
         Self::parse_with(request, None)
     }
 
@@ -200,18 +207,22 @@ impl PreparedQuery {
         namespaces: Option<&crate::NamespaceMap>,
         memory: Option<&nrese_exec::Envelope>,
     ) -> StoreResult<Self> {
-        let charge = memory.map(ParseCharge::on);
-        let parse = |namespaces| match &charge {
-            Some(charge) => {
-                let charge = std::sync::Arc::clone(charge);
-                nrese_sparql::compat::parse_query_charged(&request.query, namespaces, charge)
-            }
-            #[allow(clippy::disallowed_methods)] // a caller's own text: `Self::parse_with`
-            None => nrese_sparql::compat::parse_query(&request.query, namespaces),
+        // Each attempt is charged on its own: a failed one's charge drops with what it held.
+        let parse = |namespaces| {
+            let charge = memory.map(ParseCharge::on);
+            let query = match &charge {
+                Some(charge) => {
+                    let charge = std::sync::Arc::clone(charge);
+                    nrese_sparql::compat::parse_query_charged(&request.query, namespaces, charge)
+                }
+                #[allow(clippy::disallowed_methods)] // a caller's own text: `Self::parse_with`
+                None => nrese_sparql::compat::parse_query(&request.query, namespaces),
+            };
+            query.map(|query| (query, charge))
         };
         let refused =
             |error: &nrese_sparql_syntax::SparqlSyntaxError| error.memory_refusal().is_some();
-        let mut query = match parse(None) {
+        let (mut query, charge) = match parse(None) {
             Ok(query) => query,
             Err(error) if refused(&error) => return Err(parse_error(error)),
             Err(error) => match namespaces.filter(|namespaces| !namespaces.is_empty()) {
@@ -255,6 +266,7 @@ impl PreparedQuery {
             parsed: std::sync::Arc::new(Parsed {
                 query,
                 _charge: charge,
+                memory: std::sync::Mutex::default(),
             }),
             text: request.query.clone(),
             dataset,
@@ -373,6 +385,19 @@ impl PreparedQuery {
     /// The parsed query.
     pub(crate) fn query(&self) -> &Query {
         &self.parsed.query
+    }
+
+    /// Leaves `memory`, which the parse is charged to, for the first run on `runtime`.
+    pub(crate) fn hand_over(&self, runtime: &Arc<crate::Runtime>, memory: Envelope) {
+        let mut held = self.parsed.memory.lock().unwrap_or_else(|p| p.into_inner());
+        *held = Some((Arc::clone(runtime), memory));
+    }
+
+    /// The envelope the parse is charged to, for the first run alone, on its runtime alone.
+    pub(crate) fn take_envelope(&self, runtime: &Arc<crate::Runtime>) -> Option<Envelope> {
+        let mut held = self.parsed.memory.lock().unwrap_or_else(|p| p.into_inner());
+        let (of, memory) = held.take()?;
+        Arc::ptr_eq(&of, runtime).then_some(memory)
     }
 
     /// The query with what the status's composition reads of it, which depends on the

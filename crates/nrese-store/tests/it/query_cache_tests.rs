@@ -277,6 +277,7 @@ fn a_sessions_reads_over_its_pending_operations_keep_nothing() {
     let pending = nrese_store::StatementsRequest {
         ops: ops.into(),
         session: Some(session),
+        memory_limit: None,
     };
     let prepared = store
         .prepare_query(&SparqlQueryRequest::all(per_city()))

@@ -288,7 +288,7 @@ impl MutationPipeline {
         }
         // The request's one envelope: its WHERE clauses and its DL gate draw from it, and so
         // does what a transfer reserves of the pending changes, for as long as they live.
-        let envelope = self.store.envelope(None);
+        let envelope = self.store.envelope(command.memory_limit());
         tx.charge_pending_to(Arc::new(envelope.part()))
             .map_err(|error| store_error(error.into()))?;
         let context = self

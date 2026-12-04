@@ -89,6 +89,15 @@ impl MutationCommand {
         }
     }
 
+    /// The request's memory limit (`None`: the catalog's budget alone).
+    pub(crate) fn memory_limit(&self) -> Option<usize> {
+        match self {
+            Self::Update(request) => request.memory_limit,
+            Self::Statements(request) => request.memory_limit,
+            _ => None,
+        }
+    }
+
     /// Applies the command to `tx` for `requester` without committing it; reports carry
     /// revision 0 until [`MutationCommitReport::committed`]. The evaluation token lets the
     /// caller stop a long-running `WHERE` clause.
@@ -242,14 +251,15 @@ pub(crate) fn apply_sparql_update<T: nrese_sparql::UpdateTarget>(
     context: &UpdateContext<'_>,
 ) -> Result<(), StoreError> {
     use crate::query_executor::{ParseCharge, parse_error};
-    // Charged to the request's envelope while the update runs.
-    let charge = ParseCharge::on(&context.memory);
-    let charged = || SparqlParser::charged(Arc::clone(&charge) as _);
-    let update = match charged().parse_update(&request.update) {
+    // Each attempt charged to the request's envelope on its own; the parser that made the
+    // update keeps its charge while the update runs.
+    let charged = || SparqlParser::charged(ParseCharge::on(&context.memory) as _);
+    let mut parser = charged();
+    let update = match parser.parse_update(&request.update) {
         Ok(update) => update,
         Err(error) if error.memory_refusal().is_some() => return Err(parse_error(error)),
         Err(error) => {
-            let mut parser = charged();
+            parser = charged();
             let captured = request.staged.as_deref();
             let live = captured.is_none().then_some(context.namespaces());
             let staged = captured.into_iter().flat_map(|set| &*set.namespaces);
