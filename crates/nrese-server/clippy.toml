@@ -1,5 +1,5 @@
-# The workspace's clippy.toml, and the uncharged SPARQL parses: Clippy reads the nearest
-# clippy.toml alone, so the workspace's entries are repeated here (and in nrese-store's).
+# Repeats the four entries of the root clippy.toml (../../clippy.toml), their source: a change
+# there is made here too (Clippy reads the nearest clippy.toml alone). Then the uncharged parses.
 disallowed-methods = [
     { path = "nrese_engine::CountedSnapshot::uncounted", reason = "a counted snapshot's reads are counted (REAS-3); only named callers read it uncounted" },
     { path = "nrese_engine::Snapshot::with_inferred_derived_within", reason = "only the store's DL bounds derive views that keep publication (dictionary 3.0b)" },
