@@ -1,3 +1,5 @@
+#![allow(clippy::disallowed_methods)] // the tests' own texts
+
 use nrese_engine::{EncodedQuad, EncodedTriple, Engine, EngineConfig};
 use nrese_rdf::{Literal, vocab::xsd};
 use nrese_sparql::GraphAccess;

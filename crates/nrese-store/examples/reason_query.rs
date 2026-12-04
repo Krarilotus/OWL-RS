@@ -25,6 +25,7 @@
 //! place of the count `timeout`, `memory`, `error`, or `empty` for a file without a
 //! query). Counting wraps each query as `SELECT (COUNT(*) AS ?n) WHERE { … }`, so result
 //! serialisation isn't timed.
+#![allow(clippy::disallowed_methods)] // a measuring tool's own query texts
 
 use std::path::PathBuf;
 use std::sync::mpsc::{self, RecvTimeoutError};

@@ -1,3 +1,5 @@
+#![allow(clippy::disallowed_methods)] // the tests' own texts
+
 use super::*;
 use nrese_engine::{Engine, EngineConfig};
 use nrese_rdf_io::{RdfFormat, RdfParser};

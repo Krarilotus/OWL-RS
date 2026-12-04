@@ -9,4 +9,7 @@ disallowed-methods = [
     # `compat::parse_query_charged`); these are for text their caller bounds.
     { path = "nrese_sparql_syntax::SparqlParser::new", reason = "a request's text is parsed charged to its memory: SparqlParser::charged" },
     { path = "nrese_sparql::compat::parse_query", reason = "a request's text is parsed charged to its memory: compat::parse_query_charged" },
+    { path = "nrese_sparql_syntax::SparqlParser::default", reason = "a request's text is parsed charged to its memory: SparqlParser::charged" },
+    { path = "nrese_store::PreparedQuery::parse", reason = "a request's query is prepared charged to its memory: StoreService::prepare_query" },
+    { path = "nrese_store::PreparedQuery::parse_with", reason = "a request's query is prepared charged to its memory: StoreService::prepare_query" },
 ]

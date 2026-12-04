@@ -1,3 +1,5 @@
+#![allow(clippy::disallowed_methods)] // the tests' own texts
+
 use super::*;
 use nrese_dl::limits::Deadline;
 use nrese_reasoner::rulesets::Ruleset;

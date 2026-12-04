@@ -150,6 +150,7 @@ mod tests {
     /// cancellation is a timeout, an internal gate failure is 500, and unusable stored
     /// shapes are a conflict.
     #[test]
+    #[allow(clippy::disallowed_methods)] // a syntax error of a text of its own
     fn failures_keep_their_meaning_for_every_mutation_kind() {
         let kinds = [
             MutationKind::Update,
