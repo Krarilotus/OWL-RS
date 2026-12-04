@@ -1134,23 +1134,43 @@ def measure(case: dict, label: str, rep: int, expect: dict, alt_expect: dict, da
         named = native(data) if runtime() == "native" else data
         main = [r for r in rows if r["file"] == named]
         alt = [r for r in rows if r["file"] != named]
-        result = dict(main[0]) if main else {}
-        result["samples_ms"] = [r.get("whole_ms", 0.0) for r in rows]
+
+        stops = ("gave-up", "timeout", "unsupported")
+
+        def right(row: dict, path: str) -> bool:
+            """A row's answer, checked as the case checks its file's (`answer`, `alt.answer`)."""
+            got = {"answer": row["answer"], "alt": {"answer": row["answer"]}}
+            return all(check(p, w, got, expect, alt_expect)["ok"] is not False
+                       for p, w in case.get("check", {}).items() if p == path)
+
+        # Every row's answer is checked, each file's as the case checks it, not each file's first
+        # alone. A completed wrong answer in either file makes the case wrong (no stop hides one);
+        # else a stop at a limit in either makes it gave-up (below); only checked rows are samples,
+        # and the result's figures are an accepted row's.
+        files = ((main, "answer"), (alt, "alt.answer"))
+        wrong = [(r, p) for rs, p in files for r in rs if r["answer"] not in stops and not right(r, p)]
+        stopped = [r for rs, _ in files for r in rs if r["answer"] in stops]
+        timed = [r for rs, p in files for r in rs if r["answer"] not in stops and right(r, p)]
+        result = dict(next((r for r in main if r in timed), main[0])) if main else {}
+        result["samples_ms"] = [r.get("whole_ms", 0.0) for r in timed]
         # The pipeline's phases, one series each (reading, normalising, then the tableau's), and
         # each file's whole run, `wall`: the tool's clock from reading the file to its answer, every
         # phase inside it, the cover of a phase too short for the counter (release_gate.COVER).
-        result["phase_samples"] = {phase: [r[f"{phase}_ms"] for r in rows if isinstance(r.get(f"{phase}_ms"), float)]
+        result["phase_samples"] = {phase: [r[f"{phase}_ms"] for r in timed if isinstance(r.get(f"{phase}_ms"), float)]
                                    for phase in DL_PHASES}
-        result["phase_samples"][cases_registry.WHOLE_RUN] = [r["whole_ms"] for r in rows
+        result["phase_samples"][cases_registry.WHOLE_RUN] = [r["whole_ms"] for r in timed
                                                               if isinstance(r.get("whole_ms"), float)]
-        result["whole_ms"] = statistics.median(result["samples_ms"]) if rows else None
+        result["whole_ms"] = statistics.median(result["samples_ms"]) if timed else None
         if alt:
             result["alt"] = {"answer": alt[0]["answer"]}
+        # Each file's first wrong answer, for the case's checks to judge it wrong (record["checks"], below).
+        for row, path in reversed(wrong):
+            (result["alt"] if path == "alt.answer" else result)["answer"] = row["answer"]
         record["wall_s"] = round(wall, 2)
         if code != 0 or not rows:
             record["status"] = classify_failure(code, err, result)
             record["notes"].append(err.strip()[-300:])
-        elif result.get("answer") in ("gave-up", "timeout", "unsupported"):
+        elif stopped and not wrong:
             record["status"] = "gave-up"
     elif tool in ("classify-el", "classify-horn"):
         binary = "classify" if tool == "classify-el" else "context_classify"
