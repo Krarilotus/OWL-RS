@@ -710,11 +710,11 @@ def family_of(catalog: list[dict], cases: list[str], baselines: tuple[str, ...] 
         if case.get("outcome", "ok") != "ok":
             continue
         tool = case.get("tool", "perf_lab")
-        # A classifier's phases and its process's whole run, their cover (COVER).
-        series = manifest_["series"].get(name) or (list(fast.DL_PHASES) if tool == "tableau" else
-                                                   list(case.get("phases") or (
-                                                       [*DL_TOOL_PHASES[tool], cases_registry.WHOLE_RUN]
-                                                       if tool in DL_TOOL_PHASES else ["_"])))
+        # A DL tool's phases and its whole run, their cover (COVER): the tableau's each file's, a
+        # classifier's its process's.
+        phases = fast.DL_PHASES if tool == "tableau" else DL_TOOL_PHASES.get(tool)
+        series = manifest_["series"].get(name) or (
+            list(case.get("phases") or ([*phases, cases_registry.WHOLE_RUN] if phases else ["_"])))
         dims = [f"time/{s}" for s in series]
         dims += [f"qps/{n}" for n in manifest_["clients"].get(name, [])]
         dims.append("memory/anon_kernel")

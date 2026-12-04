@@ -1136,9 +1136,13 @@ def measure(case: dict, label: str, rep: int, expect: dict, alt_expect: dict, da
         alt = [r for r in rows if r["file"] != named]
         result = dict(main[0]) if main else {}
         result["samples_ms"] = [r.get("whole_ms", 0.0) for r in rows]
-        # The pipeline's phases, one series each (reading, normalising, then the tableau's).
+        # The pipeline's phases, one series each (reading, normalising, then the tableau's), and
+        # each file's whole run, `wall`: the tool's clock from reading the file to its answer, every
+        # phase inside it, the cover of a phase too short for the counter (release_gate.COVER).
         result["phase_samples"] = {phase: [r[f"{phase}_ms"] for r in rows if isinstance(r.get(f"{phase}_ms"), float)]
                                    for phase in DL_PHASES}
+        result["phase_samples"][cases_registry.WHOLE_RUN] = [r["whole_ms"] for r in rows
+                                                              if isinstance(r.get("whole_ms"), float)]
         result["whole_ms"] = statistics.median(result["samples_ms"]) if rows else None
         if alt:
             result["alt"] = {"answer": alt[0]["answer"]}

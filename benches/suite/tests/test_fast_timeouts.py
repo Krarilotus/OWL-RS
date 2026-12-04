@@ -113,6 +113,27 @@ class FreshProcesses(unittest.TestCase):
         self.assertEqual(record["result"]["whole_ms"], 22.0)
         self.assertEqual(record["observations"][0]["samples"]["read"], [1.0, 1.0])
 
+    def test_a_tableau_run_keeps_each_file_s_whole_run_as_its_wall_series(self):
+        # Spec (release_gate.COVER, the below-resolution design): the tableau prints each
+        # file's whole_ms, its clock from reading the file to the answer; that is the case's `wall`
+        # series, one sample per file, beside its phases, the cover of a phase below the counter's
+        # step. A file printing no whole_ms adds no sample.
+        lines = iter(["none\tconsistent\tread_ms=0.101 blocking_ms=0.000 whole_ms=0.150\n",
+                      "none\tconsistent\tread_ms=0.100 blocking_ms=0.000 whole_ms=0.152\n",
+                      "none\tconsistent\tread_ms=0.102 blocking_ms=0.000\n"])
+
+        def tableau(*args, **kwargs):
+            return 0, next(lines), "", 1
+
+        case = dict(name="p", data="none", args=[], queries="", metric="whole_ms", cap_gb=2, tool="tableau",
+                    processes=3)
+        with patch.object(fast, "native", side_effect=lambda text: text), \
+                patch.object(fast, "container", side_effect=tableau):
+            record = fast.measure(case, "contract", 1, {}, {}, "none")
+        samples = record["observations"][0]["samples"]
+        self.assertEqual(samples.get("wall"), [0.150, 0.152])
+        self.assertEqual(samples["blocking"], [0.0, 0.0, 0.0])
+
 
 class RuntimeTimeouts(unittest.TestCase):
     def test_scope_cleanup_failure_cannot_pass_or_hide_a_primary_failure(self):
