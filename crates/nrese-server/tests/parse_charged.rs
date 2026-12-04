@@ -87,15 +87,19 @@ struct Server {
     runtime: tokio::runtime::Runtime,
 }
 
-/// A server whose requests share a budget (`limit`, else 1 GiB), each within `limit` too.
-fn server(limit: Option<usize>) -> Server {
+/// The budget a roomy server's requests share.
+const ROOM: usize = 1 << 30;
+
+/// A server whose requests share `shared` bytes, each within `own` (`None`: the default
+/// policy's limit).
+fn server(own: Option<usize>, shared: usize) -> Server {
     let config = StoreConfig {
-        total_query_memory_bytes: limit.unwrap_or(1 << 30),
+        total_query_memory_bytes: shared,
         ..StoreConfig::in_memory()
     };
     let mut policy = PolicyConfig::default();
-    if let Some(limit) = limit {
-        policy.limits.max_query_memory_bytes = limit;
+    if let Some(own) = own {
+        policy.limits.max_query_memory_bytes = own;
     }
     server_with(config, policy)
 }
@@ -164,14 +168,15 @@ fn ask() -> Call {
     )
 }
 
-/// `request` sent to a server after `setup` and a small request of its kind (`warm`), with
-/// room and within [`LIMIT`]: refused there if it held more than the limit with room.
+/// `request` sent to a server after `setup` and a small request of its kind (`warm`): with
+/// room; then within [`LIMIT`] of its own, refused there with 413 if it held more than the
+/// limit with room; and on a server whose requests share [`LIMIT`], refused there with 503.
 fn route(case: &str, setup: &[Call], warm: &Call, request: &Call) {
     if !measure::alone() {
         return;
     }
     let bytes = request.body.len();
-    let roomy = server(None);
+    let roomy = server(None, ROOM);
     roomy.ready(setup);
     roomy.ready(std::slice::from_ref(warm));
     let begun = std::time::Instant::now();
@@ -180,32 +185,36 @@ fn route(case: &str, setup: &[Call], warm: &Call, request: &Call) {
     assert!(status.is_success(), "{case}, with room: {status} {body}");
     let charged = roomy.store.query_memory().map_or(0, |(_, peak, _)| peak);
     let beyond = held.saturating_sub(charged);
-    let limited = server(Some(LIMIT));
-    limited.ready(setup);
-    let (refused, detail) = limited.send(request);
-    let memory = matches!(
-        refused,
-        StatusCode::PAYLOAD_TOO_LARGE | StatusCode::SERVICE_UNAVAILABLE
-    );
-    let (after, _) = limited.send(&ask());
+    let within = beyond <= PER_BYTE * bytes + MACHINERY;
     eprintln!(
         "measured: {case}: text {bytes}, held {held}, charged {charged}, beyond its charge \
-         {beyond}, in {took:?}; within {LIMIT}: {refused}, then {after}"
+         {beyond}, in {took:?}"
     );
-    let within = beyond <= PER_BYTE * bytes + MACHINERY;
-    // A request that holds no more than the limit with room is answered within it.
-    let answered = if held > LIMIT {
-        memory
-    } else {
-        refused.is_success()
-    };
-    let stopped = answered && after == StatusCode::OK;
     assert!(
-        within && stopped,
-        "{case}: {beyond} bytes beyond its charge for {bytes} bytes of text; within the \
-         limit: {refused} {}, then {after}",
-        detail.chars().take(200).collect::<String>()
+        within,
+        "{case}: {beyond} bytes beyond its charge for {bytes} bytes of text"
     );
+    let limits = [
+        (Some(LIMIT), ROOM, StatusCode::PAYLOAD_TOO_LARGE),
+        (None, LIMIT, StatusCode::SERVICE_UNAVAILABLE),
+    ];
+    for (own, shared, refusal) in limits {
+        let limited = server(own, shared);
+        limited.ready(setup);
+        let (refused, detail) = limited.send(request);
+        let (after, _) = limited.send(&ask());
+        eprintln!("measured: {case}: within {LIMIT} ({refusal}): {refused}, then {after}");
+        // A request that holds no more than the limit with room is answered within it.
+        let answered = match held > LIMIT {
+            true => refused == refusal,
+            false => refused.is_success(),
+        };
+        assert!(
+            answered && after == StatusCode::OK,
+            "{case}: within the limit: {refused} {}, then {after}",
+            detail.chars().take(200).collect::<String>()
+        );
+    }
 }
 
 // Through the server's routes.
@@ -424,7 +433,8 @@ fn parse_is_charged_to_the_request_query_filter_over_union() {
 }
 
 /// Distinct queries pinned one after another hold, after their requests, no more than one
-/// pinned query and the result cache's bytes.
+/// pinned query and the result cache's bytes: the first is pinned, and one the cache's
+/// capacity has no room for is refused.
 #[test]
 fn parse_is_charged_to_the_request_pinned_queries() {
     if !measure::alone() {
@@ -460,37 +470,43 @@ fn parse_is_charged_to_the_request_pinned_queries() {
         "measured: pinned queries: {PINS} texts of {bytes}, pinned {pinned}; one held {single} \
          ({first}), all held {all}; then {after}"
     );
+    let full = statuses.contains(&StatusCode::BAD_REQUEST);
     assert!(
-        all <= single + CACHE + MACHINERY && after == StatusCode::OK,
-        "pinned queries: {all} bytes for {PINS}, {single} for one, {pinned} pinned"
+        all <= single + CACHE + MACHINERY
+            && first.is_success()
+            && statuses[0].is_success()
+            && full
+            && after == StatusCode::OK,
+        "pinned queries: {all} bytes for {PINS}, {single} for one, {pinned} pinned: {statuses:?}"
     );
 }
 
-/// A saved query's text is held to the query route's limit.
+/// A saved query's text is held to the larger of the query and update routes' text limits:
+/// one between the two is saved, one above the larger is refused.
 #[test]
 fn parse_is_charged_to_the_request_saved_query_text() {
     if !measure::alone() {
         return;
     }
-    let text = format!(
-        "SELECT * WHERE {{ BIND(\"{}\" AS ?x) }}",
-        "a".repeat(PolicyConfig::default().limits.max_query_bytes)
-    );
-    let bytes = text.len();
-    let body = serde_json::json!({ "query": text }).to_string();
-    let roomy = server(None);
-    let save = call_to(
-        Method::PUT,
-        "/api/v1/saved-queries/~someone/large",
-        Some("application/json"),
-        body,
-    );
-    let ((status, detail), held) = measure::measure(|| roomy.send(&save));
+    let limits = PolicyConfig::default().limits;
+    let (query, update) = (limits.max_query_bytes, limits.max_update_bytes);
+    let roomy = server(None, ROOM);
+    let save = |name: &str, bytes: usize| {
+        let text = format!("SELECT * WHERE {{ BIND(\"{}\" AS ?x) }}", "a".repeat(bytes));
+        let body = serde_json::json!({ "query": text }).to_string();
+        let path = format!("/api/v1/saved-queries/~someone/{name}");
+        roomy.send(&call_to(Method::PUT, &path, Some("application/json"), body))
+    };
+    let ((between, detail), held) = measure::measure(|| save("between", query.min(update)));
+    let (above, _) = save("above", query.max(update));
     let (after, _) = roomy.send(&ask());
-    eprintln!("measured: saved query text: text {bytes}, held {held}; {status}, then {after}");
+    eprintln!(
+        "measured: saved query text: limits {query} and {update}, held {held} between them; \
+         {between}, above them {above}, then {after}"
+    );
     assert!(
-        status == StatusCode::PAYLOAD_TOO_LARGE && after == StatusCode::OK,
-        "saved query text: {bytes} bytes: {status} {}, then {after}",
+        between.is_success() && above == StatusCode::PAYLOAD_TOO_LARGE && after == StatusCode::OK,
+        "saved query text: between {between} {}, above {above}, then {after}",
         detail.chars().take(200).collect::<String>()
     );
 }
