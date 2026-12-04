@@ -960,9 +960,9 @@ fn a_cancelled_statement_read_fails_and_keeps_no_view() {
 }
 
 /// A planned read (EXPLAIN without running) charges the view it makes to its query's memory,
-/// as a run does. With the query's limit at 1 byte and no budget for all queries, a supported
-/// reader whose view is past it is refused, by that limit alone. A view's refusal is told the
-/// server's class (its budget may depend on graphs the reader can't read).
+/// as a run does. With the query's limit past its parse and no budget for all queries, a
+/// supported reader whose view is past it is refused, by that limit alone. A view's refusal is
+/// told the server's class (its budget may depend on graphs the reader can't read).
 #[test]
 fn a_planned_read_charges_its_view_to_the_query() {
     use nrese_store::{CancellationToken, StoreConfig};
@@ -988,7 +988,9 @@ fn a_planned_read_charges_its_view_to_the_query() {
         format!("PREFIX ex: <{EX}> ASK {{ ex:i0 a ex:D }}"),
         reader(true),
     );
-    request.memory_limit = Some(1);
+    // Holds the query's parse (82 bytes), which the plan's envelope keeps, and not the view of
+    // five thousand inferred facts (over 2 MB).
+    request.memory_limit = Some(4_096);
     let prepared = store.prepare_query(&request).unwrap();
     let planned = store.plan_query(&prepared, &CancellationToken::new());
     assert!(
