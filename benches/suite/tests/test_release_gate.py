@@ -1891,6 +1891,48 @@ class ToolPhases(unittest.TestCase):
         self.assertEqual(times("horn-classify", "base"), ["time/owl", "time/read", "time/wall", "time/write"])
         self.assertEqual(times("horn-classify", "main"), [])
 
+    def test_a_tableau_case_declares_its_nine_phases_and_each_file_s_whole_run(self):
+        # Spec (release_gate.COVER, the below-resolution design, 14 Nov 2026): a tableau case is
+        # declared as a classifier's is, every phase the tool prints and its whole run, `wall`
+        # (tableau_consistency's whole_ms: each file from reading to its answer), against base; main
+        # lacks the tableau (absent). The catalogued tableau cases whose outcome is ok.
+        catalog = fast.load_cases()
+        cases = ["dl-abox-lubm1", "dl-datatypes", "dl-keys-100", "dl-keys-400", "dl-keys-1200", "dl-keys-2400",
+                 "dl-keys-8x3", "dl-keys-128x3", "dl-nominals", "dl-number", "dl-number-fragment", "dl-pipeline",
+                 "dl-roles", "dl-transitive"]
+        family = gate_module.family_of(catalog, cases)
+        phases = ["time/blocking", "time/compile", "time/datatypes", "time/expand", "time/normalise", "time/parse",
+                  "time/read", "time/saturate", "time/search", "time/wall"]
+        for case in cases:
+            with self.subTest(case=case):
+                self.assertEqual(sorted(h.split("|")[2] for h in family if h.startswith(f"base|{case}|time/")), phases)
+                self.assertEqual([h for h in family if h.startswith(f"main|{case}|")], [])
+
+    def test_a_tableau_phase_below_the_step_is_covered_only_by_its_measured_whole_run(self):
+        # Spec (release_gate.uncovered, COVER): a series below the counter's step on both sides in
+        # every block is covered only by its case's declared and measured whole run. A tableau case,
+        # its family as the gate declares it: its `blocking` phase reads 0.000 ms on both sides in
+        # every block; with each file's whole run measured it blocks nothing and stays out of the
+        # Holm family; with no whole run measured it blocks.
+        family = gate_module.family_of(fast.load_cases(), ["dl-number-fragment"])
+
+        def blocking(wall):
+            def records_of(side, n):
+                samples = {"read": [0.101, 0.100, 0.102], "normalise": [0.042, 0.041, 0.043], "blocking": [0.0] * 3}
+                if wall:
+                    samples["wall"] = [0.150, 0.151, 0.149]
+                return [record(case="dl-number-fragment", samples=samples)]
+            summary = run_gate(passes(records_of, blocks=3, sides=("base", "cand")), sides=("cand", "base"),
+                               require=("base",), family=family)
+            return summary, [b for b in summary["blocking"] if "against base: time/blocking" in b]
+        summary, blocks = blocking(wall=True)
+        self.assertEqual(blocks, [], summary["blocking"])
+        self.assertEqual(summary["resolution"].get("base|dl-number-fragment|time/blocking"), "below resolution")
+        self.assertNotIn("base|dl-number-fragment|time/blocking", summary["pvalues"])
+        summary, blocks = blocking(wall=False)
+        self.assertEqual(len(blocks), 1, summary["blocking"])
+        self.assertIn("no measured time/wall covers it", blocks[0])
+
 
 class Evidence(unittest.TestCase):
     def test_a_declared_hypothesis_without_candidate_evidence_fails_closed(self):
