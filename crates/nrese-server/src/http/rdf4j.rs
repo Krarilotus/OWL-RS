@@ -161,6 +161,8 @@ pub(crate) fn update(
     let mut request = SparqlUpdateRequest::new(operation.update);
     request.using_graphs = operation.using_graphs;
     request.using_named_graphs = operation.using_named_graphs;
+    let memory = policy.limits.max_query_memory_bytes;
+    request.memory_limit = (memory > 0).then_some(memory);
     Ok(request)
 }
 
@@ -188,14 +190,9 @@ pub(crate) async fn apply(
     ops: impl Into<nrese_store::StatementOps>,
     access: &AccessView,
 ) -> Result<HeaderMap, ApiError> {
-    let memory = state.policy().limits.max_query_memory_bytes;
-    let request = StatementsRequest {
-        memory_limit: (memory > 0).then_some(memory),
-        ..StatementsRequest::new(ops)
-    };
     mutation::run(
         state,
-        MutationCommand::Statements(request),
+        MutationCommand::Statements(StatementsRequest::new(ops)),
         access,
         state.policy().timeouts.update,
         "statement operation exceeded policy timeout",

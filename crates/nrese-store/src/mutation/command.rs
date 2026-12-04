@@ -89,11 +89,10 @@ impl MutationCommand {
         }
     }
 
-    /// The request's memory limit (`None`: the catalog's budget alone).
-    pub(crate) fn memory_limit(&self) -> Option<usize> {
+    /// An update request's memory limit, which its parse alone is held to.
+    pub(crate) fn parse_limit(&self) -> Option<usize> {
         match self {
             Self::Update(request) => request.memory_limit,
-            Self::Statements(request) => request.memory_limit,
             _ => None,
         }
     }
@@ -173,6 +172,9 @@ pub struct UpdateContext<'a> {
     /// The request's memory envelope within the catalog's budget: the `WHERE` clauses (and
     /// a front-end's patterns) draw from it, as the request's DL gate does.
     pub(crate) memory: nrese_exec::Envelope,
+    /// What an update's parse is charged to: `memory`, or the request's memory limit within
+    /// the catalog's budget ([`MutationCommand::parse_limit`]).
+    pub(crate) parse_memory: nrese_exec::Envelope,
     /// Stops a long-running `WHERE` clause.
     pub(crate) cancellation: &'a CancellationToken,
     pub(crate) union_default_graph: bool,
@@ -251,9 +253,9 @@ pub(crate) fn apply_sparql_update<T: nrese_sparql::UpdateTarget>(
     context: &UpdateContext<'_>,
 ) -> Result<(), StoreError> {
     use crate::query_executor::{ParseCharge, parse_error};
-    // Each attempt charged to the request's envelope on its own; the parser that made the
-    // update keeps its charge while the update runs.
-    let charged = || SparqlParser::charged(ParseCharge::on(&context.memory) as _);
+    // Each attempt charged on its own to what the parse is held to; the parser that made
+    // the update keeps its charge while the update runs.
+    let charged = || SparqlParser::charged(ParseCharge::on(&context.parse_memory) as _);
     let mut parser = charged();
     let update = match parser.parse_update(&request.update) {
         Ok(update) => update,

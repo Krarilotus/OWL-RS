@@ -146,7 +146,6 @@ fn reads_in_a_session_keep_its_data_until_the_session_or_the_store_changes() {
     let pending = |session: Option<&str>| StatementsRequest {
         ops: sessions.pending(&id, None).unwrap(),
         session: session.map(str::to_owned),
-        memory_limit: None,
     };
     let in_session = pending(Some(&id));
     let read = ReadContext::all().on(Some(&in_session));

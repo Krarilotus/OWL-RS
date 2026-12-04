@@ -1291,7 +1291,6 @@ fn a_session_read_follows_a_change_of_the_rules() {
     let in_session = StatementsRequest {
         ops: sessions.pending(&id, None).unwrap(),
         session: Some(id.clone()),
-        memory_limit: None,
     };
     // The ASK's answer, or the refusal's text.
     let ask = |pending: &StatementsRequest| {

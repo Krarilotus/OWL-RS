@@ -42,7 +42,6 @@ fn a_read_stopped_in_its_record_check_keeps_nothing_for_its_session() {
         let request = StatementsRequest {
             ops: store.sessions().pending(id, None).unwrap(),
             session: Some(id.to_owned()),
-            memory_limit: None,
         };
         let latest = store.engine().snapshot();
         store.with_pending_record(latest, &request, &scope, &memory, cancel, |_, keeps| {

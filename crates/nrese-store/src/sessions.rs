@@ -348,7 +348,6 @@ mod tests {
         let request = StatementsRequest {
             ops: sessions.pending(&id, None).unwrap(),
             session: Some(id),
-            memory_limit: None,
         };
         let keep = |epoch, current| {
             let view = snapshot.clone();

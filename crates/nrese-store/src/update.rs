@@ -15,7 +15,8 @@ pub struct SparqlUpdateRequest {
     pub using_graphs: Vec<String>,
     /// Protocol `using-named-graph-uri` values.
     pub using_named_graphs: Vec<String>,
-    /// The request's memory limit, which its parse and evaluation draw on (`None`: none).
+    /// The request's memory limit, which its parse is held to (`None`: none); what it
+    /// evaluates and writes draws on the budget the requests share.
     pub memory_limit: Option<usize>,
     pub(crate) staged: Option<Arc<StagedUpdate>>,
 }

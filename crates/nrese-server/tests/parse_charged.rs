@@ -510,3 +510,23 @@ fn parse_is_charged_to_the_request_saved_query_text() {
         detail.chars().take(200).collect::<String>()
     );
 }
+
+/// Spec: an update's parse alone is held to the request's memory limit; its writes draw on
+/// the budget the requests share. A statements write and a `CLEAR DEFAULT` whose pending
+/// changes hold more than the limit (a hundred thousand statements) are done within it.
+#[test]
+fn writes_are_not_held_to_the_request_s_memory_limit() {
+    let object = format!("\"{}\"", "o".repeat(64));
+    let triples = each(100_000, |i| format!("<http://e/s{i}> {P} {object} ."), "\n");
+    let statements = "/repositories/nrese/statements";
+    let nt = Some("application/n-triples");
+    let limited = server(Some(LIMIT), ROOM);
+    limited.ready(&[
+        call_to(Method::POST, statements, nt, triples),
+        call(Method::POST, "/update", UPDATE, "CLEAR DEFAULT"),
+    ]);
+    let (_, left) = limited.send(&call(Method::POST, "/query", QUERY, "ASK { ?s ?p ?o }"));
+    let peak = limited.store.query_memory().map_or(0, |(_, peak, _)| peak);
+    let held = format!("{left}; peak {peak}");
+    assert!(left.contains("false") && peak > LIMIT, "{held}");
+}

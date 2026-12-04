@@ -414,8 +414,6 @@ pub struct StatementsRequest {
     /// The session ([`crate::sessions`]) the operations were collected in, if any: reads on
     /// them keep the data they see there until the session or the store changes.
     pub session: Option<String>,
-    /// The request's memory limit, which its writes draw on (`None`: none).
-    pub memory_limit: Option<usize>,
 }
 
 impl StatementsRequest {
@@ -423,7 +421,6 @@ impl StatementsRequest {
         Self {
             ops: ops.into(),
             session: None,
-            memory_limit: None,
         }
     }
 }

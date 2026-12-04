@@ -1916,6 +1916,7 @@ impl StoreService {
         cancellation: &'a CancellationToken,
     ) -> crate::mutation::command::UpdateContext<'a> {
         crate::mutation::command::UpdateContext {
+            parse_memory: memory.clone(),
             memory,
             cancellation,
             union_default_graph: self.config.union_default_graph,
