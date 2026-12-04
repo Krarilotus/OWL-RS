@@ -668,6 +668,36 @@ class Rounds(unittest.TestCase):
             with self.assertRaises(SystemExit):
                 gate_module.confirm_job([hostless], "C:/repo")
 
+    def test_a_one_layout_gate_confirms_on_each_side_s_layout_2_build(self):
+        """Spec (benches/PROTOCOL.md §5, confirmation rounds): a gate of one layout times round 1 on
+        the plain build and its confirmation on every side's layout-2 build, which the confirmation
+        builds first, after its run's attempt is recorded (plan-cases) and before any block."""
+        first = self.round_(1.08)
+        with patch.object(gate_module, "checkout_rev", lambda checkout, cand, harness: harness):
+            steps = gate_module.confirm_job([first], "C:/repo")["steps"]
+        builds = [s for s in steps if s[:2] == ["bash", "-c"] and "GATE_LAYOUTS=2 " in s[2]
+                  and "release-gate.sh build" in s[2]]
+        self.assertEqual(sorted(s[-1] for s in builds), sorted({REVS["cand"], REVS["base"], REVS["main"]}))
+        blocks = [s for s in steps if s[2] == "block"]
+        self.assertEqual({s[5] for s in blocks}, {"2"})
+        self.assertEqual(steps[0][2], "plan-cases")
+        self.assertLess(max(steps.index(s) for s in builds), min(steps.index(s) for s in blocks))
+
+    def test_a_confirmation_round_that_timed_the_plain_build_is_refused(self):
+        """Spec (benches/PROTOCOL.md §5, confirmation rounds): a release gate's confirmation round
+        (round 1 or later of a one-layout gate) counts only when every side's passes verified its
+        layout-2 build: decided by the builds' recorded layout and hashes, not by the time. Round 1
+        (round 0) runs the plain build."""
+        plain = run_gate(passes(slower(1.0)), context={**CONTEXT, "round": 1}, confirm_layout=True)
+        self.assertEqual([e for e in plain["errors"] if e.startswith("confirmation round")],
+                         [f"confirmation round 1: {side} ran its builds of layout 1, not its layout-2 build"
+                          for side in ("base", "cand", "main")])
+        self.assertFalse(plain["passed"])
+        shuffled = run_gate(passes(slower(1.0), layouts=[2, 2]), context={**CONTEXT, "round": 1}, confirm_layout=True)
+        first = run_gate(passes(slower(1.0)), context={**CONTEXT, "round": 0}, confirm_layout=True)
+        for summary in (shuffled, first):
+            self.assertEqual([e for e in summary["errors"] if e.startswith("confirmation round")], [])
+
     def test_a_part_s_passes_must_come_from_the_host_its_report_names(self):
         """A timed part judged its passes by its report's host (its floor) without
         checking that they ran there; the fleet may move a timed job between steps."""

@@ -373,6 +373,15 @@ arises, the same for every side:
   and gate. Each process also gets an environment pad of random size (its initial stack moves,
   on top of address randomisation). `probes/gate-power.py layout` splits each series' variance,
   per revision, into the layouts' and the rest's.
+- *A confirmation runs another layout.* A gate of one layout times round 1 on the plain build and
+  its confirmation rounds on every side's layout 2, which the confirmation builds first: a row is
+  flagged in two consecutive rounds only when its loss shows on the plain builds and again on
+  builds whose code sits elsewhere, never on one build's placement alone (a candidate's change
+  moves its placement too). The report refuses a confirmation round whose passes didn't verify
+  every side's layout-2 build (`release_gate.py confirmation_layout_errors`); `release-gate.sh
+  build` refuses a layout 2 byte-identical to layout 1. With a confirmation of a few blocks, Holm
+  over the whole family confirms little on its own: the rows flagged in both rounds, each
+  round's interval wholly on the loss side, are what the gate's list shows.
 - *Builds are what they say* (`scripts/lib/gate-publish.sh`). The linker is the toolchain's own
   rust-lld (x86_64-unknown-linux-gnu's default since Rust 1.90; every side names 1.98.1),
   through `cc`, never a host's configured one (RUSTFLAGS replaces a config's, the linker
