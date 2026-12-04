@@ -43,15 +43,35 @@ struct Call {
     method: Method,
     uri: String,
     content_type: Option<&'static str>,
-    body: String,
+    body: Vec<u8>,
 }
 
-fn call(method: Method, path: &str, content_type: Option<&'static str>, body: String) -> Call {
-    Call {
+/// A request to the default repository's `path`.
+fn call(
+    method: Method,
+    path: &str,
+    content_type: Option<&'static str>,
+    body: impl Into<Vec<u8>>,
+) -> Call {
+    call_to(
         method,
-        uri: format!("/api/v1/repositories/nrese{path}"),
+        &format!("/api/v1/repositories/nrese{path}"),
         content_type,
         body,
+    )
+}
+
+fn call_to(
+    method: Method,
+    uri: &str,
+    content_type: Option<&'static str>,
+    body: impl Into<Vec<u8>>,
+) -> Call {
+    Call {
+        method,
+        uri: uri.to_owned(),
+        content_type,
+        body: body.into(),
     }
 }
 
@@ -63,19 +83,23 @@ struct Server {
 
 /// A server whose requests share a budget (`limit`, else 1 GiB), each within `limit` too.
 fn server(limit: Option<usize>) -> Server {
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap();
-    let store = StoreService::new(StoreConfig {
+    let config = StoreConfig {
         total_query_memory_bytes: limit.unwrap_or(1 << 30),
         ..StoreConfig::in_memory()
-    })
-    .unwrap();
+    };
     let mut policy = PolicyConfig::default();
     if let Some(limit) = limit {
         policy.limits.max_query_memory_bytes = limit;
     }
+    server_with(config, policy)
+}
+
+fn server_with(config: StoreConfig, policy: PolicyConfig) -> Server {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let store = StoreService::new(config).unwrap();
     let state = AppState::new(
         store.clone(),
         ReasonerService::new(Default::default()),
@@ -130,7 +154,7 @@ fn ask() -> Call {
         Method::POST,
         "/query",
         Some("application/sparql-query"),
-        "ASK {}".into(),
+        "ASK {}",
     )
 }
 
@@ -245,8 +269,7 @@ fn small_update() -> Call {
         Method::POST,
         "/update",
         UPDATE,
-        "INSERT DATA { <http://example.org/w> <http://example.org/w> <http://example.org/w> }"
-            .into(),
+        "INSERT DATA { <http://example.org/w> <http://example.org/w> <http://example.org/w> }",
     )
 }
 
@@ -277,5 +300,189 @@ fn parse_is_charged_to_the_request_update_template_values() {
         &[],
         &small_update(),
         &call(Method::POST, "/update", UPDATE, text),
+    );
+}
+
+// More constructs, each through its route.
+
+fn long() -> String {
+    "a".repeat(4_096)
+}
+
+fn ones() -> String {
+    each(NAMES, |_| "1".to_owned(), ", ")
+}
+
+fn query(case: &str, text: String) {
+    route(
+        case,
+        &[],
+        &ask(),
+        &call(Method::POST, "/query", QUERY, text),
+    );
+}
+
+fn update(case: &str, text: String) {
+    route(
+        case,
+        &[],
+        &small_update(),
+        &call(Method::POST, "/update", UPDATE, text),
+    );
+}
+
+#[test]
+fn parse_is_charged_to_the_request_query_reifiers() {
+    let text = format!(
+        "SELECT * WHERE {{ <http://s.example/{0}> <http://p.example/{0}> \"{0}\" {1} }}",
+        long(),
+        "~".repeat(NAMES)
+    );
+    query("query reifiers", text);
+}
+
+#[test]
+fn parse_is_charged_to_the_request_update_reifiers() {
+    let text = format!(
+        "INSERT DATA {{ <http://s.example/{0}> <http://p.example/{0}> \"{0}\" {1} }}",
+        long(),
+        "~".repeat(NAMES)
+    );
+    update("update reifiers", text);
+}
+
+#[test]
+fn parse_is_charged_to_the_request_query_object_list() {
+    let text = format!(
+        "SELECT * WHERE {{ <http://s.example/{0}> <http://p.example/{0}> {1} }}",
+        long(),
+        ones()
+    );
+    query("query object list", text);
+}
+
+#[test]
+fn parse_is_charged_to_the_request_update_graph() {
+    let text = format!(
+        "INSERT DATA {{ GRAPH <http://g.example/{}> {{ {S} {P} {} }} }}",
+        long(),
+        ones()
+    );
+    update("update graph", text);
+}
+
+#[test]
+fn parse_is_charged_to_the_request_update_with() {
+    let text = format!(
+        "WITH <http://g.example/{}> INSERT {{ {S} {P} {} }} WHERE {{}}",
+        long(),
+        ones()
+    );
+    update("update with", text);
+}
+
+#[test]
+fn parse_is_charged_to_the_request_query_variable_names() {
+    let text = format!(
+        "SELECT * WHERE {{ ?{} <http://example.org/p> 1 . <http://example.org/s> \
+         <http://example.org/p> 1 {} }}",
+        "_".repeat(500),
+        "~".repeat(20_000)
+    );
+    query("query variable names", text);
+}
+
+#[test]
+fn parse_is_charged_to_the_request_query_having_aliases() {
+    let aliases: String = (1..=16)
+        .map(|i| format!(" (CONCAT(?a{0}, ?a{0}) AS ?a{1})", i - 1, i))
+        .collect();
+    let text = format!(
+        "SELECT (\"{}\" AS ?a0){aliases} WHERE {{ ?x <http://example.org/p> ?y }} \
+         GROUP BY ?x HAVING (?a16 = \"\")",
+        "a".repeat(1_024)
+    );
+    query("query having aliases", text);
+}
+
+#[test]
+fn parse_is_charged_to_the_request_query_filter_over_union() {
+    let text = format!(
+        "SELECT * WHERE {{ {} FILTER(?x = \"{}\") }}",
+        each(2_000, |_| "{ ?x a 1 }".to_owned(), " UNION "),
+        "a".repeat(16 << 10)
+    );
+    query("query filter over union", text);
+}
+
+/// Distinct queries pinned one after another hold, after their requests, no more than one
+/// pinned query and the result cache's bytes.
+#[test]
+fn parse_is_charged_to_the_request_pinned_queries() {
+    if !measure::alone() {
+        return;
+    }
+    const PINS: usize = 32;
+    const CACHE: usize = 4 << 20;
+    let text = |i: usize| {
+        format!(
+            "SELECT ?y WHERE {{ BIND(1 AS ?y) FILTER(STRLEN(\"{}{i}\") > 0) }}",
+            "a".repeat(256 << 10)
+        )
+    };
+    let pin = |i: usize| call(Method::PUT, &format!("/cache/pins/p{i}"), QUERY, text(i));
+    let cached = || {
+        server_with(
+            StoreConfig {
+                query_cache_bytes: CACHE,
+                ..StoreConfig::in_memory()
+            },
+            PolicyConfig::default(),
+        )
+    };
+    let bytes = text(0).len();
+    let one = cached();
+    let ((first, _), single) = measure::measure(|| one.send(&pin(0)));
+    let many = cached();
+    let (statuses, all) =
+        measure::measure(|| (0..PINS).map(|i| many.send(&pin(i)).0).collect::<Vec<_>>());
+    let pinned = statuses.iter().filter(|status| status.is_success()).count();
+    let (after, _) = many.send(&ask());
+    eprintln!(
+        "measured: pinned queries: {PINS} texts of {bytes}, pinned {pinned}; one held {single} \
+         ({first}), all held {all}; then {after}"
+    );
+    assert!(
+        all <= single + CACHE + MACHINERY && after == StatusCode::OK,
+        "pinned queries: {all} bytes for {PINS}, {single} for one, {pinned} pinned"
+    );
+}
+
+/// A saved query's text is held to the query route's limit.
+#[test]
+fn parse_is_charged_to_the_request_saved_query_text() {
+    if !measure::alone() {
+        return;
+    }
+    let text = format!(
+        "SELECT * WHERE {{ BIND(\"{}\" AS ?x) }}",
+        "a".repeat(PolicyConfig::default().limits.max_query_bytes)
+    );
+    let bytes = text.len();
+    let body = serde_json::json!({ "query": text }).to_string();
+    let roomy = server(None);
+    let save = call_to(
+        Method::PUT,
+        "/api/v1/saved-queries/~someone/large",
+        Some("application/json"),
+        body,
+    );
+    let ((status, detail), held) = measure::measure(|| roomy.send(&save));
+    let (after, _) = roomy.send(&ask());
+    eprintln!("measured: saved query text: text {bytes}, held {held}; {status}, then {after}");
+    assert!(
+        status == StatusCode::PAYLOAD_TOO_LARGE && after == StatusCode::OK,
+        "saved query text: {bytes} bytes: {status} {}, then {after}",
+        detail.chars().take(200).collect::<String>()
     );
 }
