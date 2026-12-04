@@ -279,6 +279,12 @@ def passes(records_of=None, blocks=2, layouts=None, sides=SIDES, order_of=None):
     return sorted(out, key=lambda p: p["n"])
 
 
+def round_layouts(k, blocks=2):
+    """The layouts round K's blocks ran, as passes() takes them: round 1 (k 0) the plain build, a
+    confirmation every side's layout-2 build (benches/PROTOCOL.md §5, confirmation rounds)."""
+    return [2] * blocks if k else None
+
+
 def run_gate(ps, sides=("cand", "base", "main"), require=("base", "main"), **kw):
     kw.setdefault("context", CONTEXT)
     summary = gate_module.gate(ps, {s: REVS[s] for s in sides}, "cand", list(require), HARNESS, **kw)
@@ -497,6 +503,8 @@ class Rounds(unittest.TestCase):
     GUARDS = {"passed": True, "errors": [], "guards": 81}
 
     def round_(self, factor, k=0, **kw):
+        if k:  # a confirmation round times every side's layout-2 build (PROTOCOL.md §5)
+            kw.setdefault("layouts", [2, 2])
         return run_gate(passes(slower(factor), **kw), context={**CONTEXT, "round": k})
 
     def test_a_loss_needs_two_rounds_and_the_family_s_holm(self):
@@ -510,7 +518,7 @@ class Rounds(unittest.TestCase):
             job = gate_module.confirm_job([first], "C:/repo")
         self.assertEqual((job["id"], job["requires"]["hosts"]), ("rg-cccccccc-confirm", ["timed-host"]))
         self.assertEqual(job["steps"][0][2:], ["plan-cases", "lab-olympics"])
-        self.assertEqual({s[2] for s in job["steps"][1:-2]}, {"block"})
+        self.assertEqual({s[2] for s in job["steps"][1:-2] if s[:2] != ["bash", "-c"]}, {"block"})
         confirmed, text = gate_module.verdict([first, self.round_(1.08, 1)], self.W3C, self.GUARDS)
         self.assertIs(confirmed, False)
         self.assertIn("**confirmed loss**: lab-olympics against base: time/q06", text)
@@ -610,7 +618,7 @@ class Rounds(unittest.TestCase):
                                anon=1_000_000 if side == "cand" else base_anon)]
             return of
         family = [f"{s}|lab-olympics|memory/anon_kernel" for s in ("base", "main")]
-        rounds = [run_gate(passes(records_of(1_000_000 if k < 3 else None), blocks=4), family=family,
+        rounds = [run_gate(passes(records_of(1_000_000 if k < 3 else None), blocks=4, layouts=round_layouts(k, 4)), family=family,
                            context={**CONTEXT, "round": k}) for k in range(4)]
         passed, text = gate_module.verdict(rounds, self.W3C, self.GUARDS)
         self.assertIs(passed, False, "a row not compared blocks: NOT PASSED, never undecided")
@@ -667,6 +675,80 @@ class Rounds(unittest.TestCase):
             hostless = run_gate(passes(slower(1.08)), context={**CONTEXT, "host": ""})
             with self.assertRaises(SystemExit):
                 gate_module.confirm_job([hostless], "C:/repo")
+
+    def test_a_one_layout_gate_confirms_on_each_side_s_layout_2_build(self):
+        """Spec (benches/PROTOCOL.md §5, confirmation rounds): a gate of one layout times round 1 on
+        the plain build and its confirmation on every side's layout-2 build, which the confirmation
+        builds first, after its run's attempt is recorded (plan-cases) and before any block."""
+        first = self.round_(1.08)
+        with patch.object(gate_module, "checkout_rev", lambda checkout, cand, harness: harness):
+            steps = gate_module.confirm_job([first], "C:/repo")["steps"]
+        builds = [s for s in steps if s[:2] == ["bash", "-c"] and "GATE_LAYOUTS=2 " in s[2]
+                  and "release-gate.sh build" in s[2]]
+        self.assertEqual(sorted(s[-1] for s in builds), sorted({REVS["cand"], REVS["base"], REVS["main"]}))
+        blocks = [s for s in steps if s[2] == "block"]
+        self.assertEqual({s[5] for s in blocks}, {"2"})
+        self.assertEqual(steps[0][2], "plan-cases")
+        self.assertLess(max(steps.index(s) for s in builds), min(steps.index(s) for s in blocks))
+
+    def test_the_verdict_takes_no_confirmation_from_a_plain_build_round(self):
+        """Spec (benches/PROTOCOL.md §5, confirmation rounds): the verdict refuses a confirmation round
+        whose passes didn't verify every side's layout-2 build before any round is combined, whatever
+        its own report said: a round 2 timed on the plain builds (its report's check off), one whose
+        report records no builds (a harness from before the check), one whose layout 2 kept one of round
+        1's timed binaries (a build script that copied it), one missing a timed side, and one declaring a
+        side round 1 timed apart as another's build confirm no loss; a round 2 that moved every timed
+        binary of every side does."""
+        tools = [f"release/examples/{t}" for t in ("perf_lab", "tableau_consistency", "context_classify", "classify")]
+        tools.append("release/nrese-server")
+
+        def built(layout, kept=(), sides=tuple(REVS)):
+            # A report's recorded builds (verified_binary_hashes), given here so the rounds read the same to
+            # a reporter from before the check, which records none. A tool in `kept` is layout 1's file.
+            return {s: {str(layout): {t: f"{s}-{t}-l{1 if t in kept else layout}" for t in tools}} for s in sides}
+
+        def recorded(summary, hashes):
+            return {**summary, "verified_binary_hashes": hashes}
+
+        first = recorded(self.round_(1.08), built(1))
+        moved = recorded(self.round_(1.08, 1), built(2))
+        self.assertIn("**confirmed loss**", gate_module.verdict([first, moved], self.W3C, self.GUARDS)[1])
+        plain = recorded(self.round_(1.08, 1, layouts=[1, 1]), built(1))
+        older = {k: v for k, v in self.round_(1.08, 1).items() if k != "verified_binary_hashes"}
+        copied = recorded(self.round_(1.08, 1), built(2, kept=("release/nrese-server",)))
+        kept = recorded(self.round_(1.08, 1), built(2, kept=("release/examples/classify",)))
+        missing = recorded(self.round_(1.08, 1), built(2, sides=("cand", "base")))
+        folded = {**missing, "baselines": {**missing["baselines"], "main": REVS["base"]}}
+        # The correct round 2, only declaring a gate of two layouts, which rotates and so would ask nothing here.
+        rotating = {**moved, "context": {**moved["context"], "layouts": 2}}
+        for name, second in (("plain", plain), ("older", older), ("server copied", copied), ("classifier copied", kept),
+                             ("side missing", missing), ("side folded", folded), ("layouts changed", rotating)):
+            with self.subTest(name):
+                word, text = gate_module.verdict([first, second], self.W3C, self.GUARDS)
+                self.assertNotIn("confirmed loss", text)
+                self.assertIs(word, False)
+                self.assertIn("confirmation round 1", text)
+        with self.subTest("no valid layout count"):  # both rounds declaring one, a copied server behind it
+            def invalid(r):
+                return {**r, "context": {**r["context"], "layouts": -1}}
+            word, text = gate_module.verdict([invalid(first), invalid(copied)], self.W3C, self.GUARDS)
+            self.assertNotIn("confirmed loss", text)
+            self.assertIs(word, False)
+
+    def test_a_confirmation_round_that_timed_the_plain_build_is_refused(self):
+        """Spec (benches/PROTOCOL.md §5, confirmation rounds): a release gate's confirmation round
+        (round 1 or later of a one-layout gate) counts only when every side's passes verified its
+        layout-2 build: decided by the builds' recorded layout and hashes, not by the time. Round 1
+        (round 0) runs the plain build."""
+        plain = run_gate(passes(slower(1.0)), context={**CONTEXT, "round": 1}, confirm_layout=True)
+        self.assertEqual([e for e in plain["errors"] if e.startswith("confirmation round")],
+                         [f"confirmation round 1: {side} ran its builds of layout 1, not its layout-2 build"
+                          for side in ("base", "cand", "main")])
+        self.assertFalse(plain["passed"])
+        shuffled = run_gate(passes(slower(1.0), layouts=[2, 2]), context={**CONTEXT, "round": 1}, confirm_layout=True)
+        first = run_gate(passes(slower(1.0)), context={**CONTEXT, "round": 0}, confirm_layout=True)
+        for summary in (shuffled, first):
+            self.assertEqual([e for e in summary["errors"] if e.startswith("confirmation round")], [])
 
     def test_a_part_s_passes_must_come_from_the_host_its_report_names(self):
         """A timed part judged its passes by its report's host (its floor) without

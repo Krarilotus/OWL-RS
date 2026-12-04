@@ -1182,17 +1182,104 @@ def fmt(x) -> str:
 
 # --- the timed part ----------------------------------------------------------------------------
 
+def confirmation_layout_errors(context: dict, verified_binaries: dict) -> list[str]:
+    """Why a confirmation round of a one-layout gate (context round 1 or later, layouts 1) is not
+    shown to have run every side's layout-2 build (CONFIRM_LAYOUT), decided by the builds the passes
+    verified (their recorded layout and hashes), not by when they ran. release-gate.sh refuses a
+    layout-2 build byte-identical to layout 1, so such a build is other code placement than round
+    1's. Round 1 (round 0) and a gate of several layouts, which rotates them, need nothing here."""
+    try:
+        round_, layouts = int(context.get("round", 0) or 0), int(context.get("layouts", 1) or 1)
+    except (TypeError, ValueError):
+        return [f"the round's context names no round and layout count ({context.get('round')!r}, "
+                f"{context.get('layouts')!r})"]
+    if round_ < 1 or layouts > 1:
+        return []
+    want = str(CONFIRM_LAYOUT)
+    if not verified_binaries:
+        return [f"confirmation round {round_}: no verified builds, so none shown to be layout {want}"]
+    return [f"confirmation round {round_}: {side} ran its builds of layout {', '.join(sorted(by_layout))}, "
+            f"not its layout-{want} build"
+            for side, by_layout in sorted(verified_binaries.items()) if set(by_layout) != {want}]
+
+
+# The timed binaries a layout shuffles (release-gate.sh build, layouts 2..K), as release paths.
+PLACED_TOOLS = tuple(f"release/examples/{t}" for t in ("perf_lab", "tableau_consistency", "context_classify",
+                                                       "classify")) + ("release/nrese-server",)
+
+
+def confirmation_round_errors(parts: list[list[dict]]) -> list[str]:
+    """For every confirmation report of a release gate, before any round is combined, decided from the
+    builds the reports recorded, whatever harness or build script wrote them: confirmation_layout_errors();
+    the same candidate and baselines as round 1, whose timed sides (the candidate, and each baseline that
+    isn't an earlier one's build) must all be present; and each side's timed binaries (PLACED_TOOLS) other
+    files than its round-1 build's. A report its own check refused, one from a harness that records no
+    builds, one that folded a side round 1 timed, or a layout 2 holding one of round 1's binaries (a build
+    script that copied it) confirms nothing. Landing rounds keep the plain build."""
+    def sides_of(report: dict) -> tuple:
+        return (report.get("candidate") or {}).get("revision"), report.get("baselines") or {}
+
+    def layouts_of(report: dict):
+        try:
+            return int((report.get("context") or {}).get("layouts", 1) or 1)
+        except (TypeError, ValueError):
+            return None
+
+    errors = []
+    for rounds in parts:
+        first = rounds[0].get("verified_binary_hashes") or {}
+        for report in rounds:
+            if report.get("landing"):
+                continue
+            ctx = report.get("context") or {}
+            built = report.get("verified_binary_hashes") or {}
+            found = confirmation_layout_errors(ctx, built)
+            errors += found
+            if found or int(ctx.get("round", 0) or 0) < 1:
+                continue
+            # The gate's mode is round 1's: a confirmation that declares another layout count is no confirmation.
+            mode = layouts_of(rounds[0])
+            if mode is None or mode < 1:
+                errors.append(f"confirmation round {ctx['round']}: round 1 names no layout count of 1 or more")
+                continue
+            if layouts_of(report) != mode:
+                errors.append(f"confirmation round {ctx['round']}: its layout count is not round 1's")
+                continue
+            if mode > 1:  # several layouts rotate; nothing is asked of a confirmation here
+                continue
+            if sides_of(report) != sides_of(rounds[0]):
+                errors.append(f"confirmation round {ctx['round']}: its candidate and baselines are not round 1's")
+                continue
+            timed, seen = ["cand"], set()
+            for side, rev in (rounds[0].get("baselines") or {}).items():
+                if rev not in seen:
+                    timed.append(side)
+                    seen.add(rev)
+            for side in timed:
+                now, before = (built.get(side) or {}).get(str(CONFIRM_LAYOUT)), (first.get(side) or {}).get("1")
+                if not now or not before:
+                    errors.append(f"confirmation round {ctx['round']}: {side} has no recorded "
+                                  f"{'layout-2' if not now else 'round-1'} build to compare")
+                    continue
+                errors += [f"confirmation round {ctx['round']}: {side}'s {tool} is round 1's build, not one placed elsewhere"
+                           for tool in PLACED_TOOLS if tool in before and now.get(tool) in (None, before[tool])]
+    return errors
+
+
 def gate(passes: list[dict], sides: dict[str, str], candidate: str, required: list[str], harness: str,
          min_blocks: int = CAMPAIGN_BLOCKS, diagnostic: bool = False, not_run: dict | None = None,
          catalog: list[dict] | None = None, elsewhere: dict | None = None,
          context: dict | None = None, family: list[str] | None = None, floor: dict | None = None,
          baseline_candidate: bool = False, timing_errors: list[str] | None = None,
-         *, require_valid_passes: bool = False) -> dict:
+         *, require_valid_passes: bool = False, confirm_layout: bool = False) -> dict:
     """One round of one timed part: the schedule and provenance checked, every comparison's
     blocks tested; each declared hypothesis's p-value (untested: 1). The decision over the family
     and the rounds is verdict()'s, which alone applies the owner's policy (load_policy()), read
     at the candidate's commit. `floor`: the host's A-A' noise floor (read_floor()).
-    `baseline_candidate`: an A-A' control's candidate is a baseline, with its own optimizer route."""
+    `baseline_candidate`: an A-A' control's candidate is a baseline, with its own optimizer route.
+    `confirm_layout`: a release gate's round (release-gate.sh report), whose confirmation rounds must
+    have run the layout-2 builds (confirmation_layout_errors()); a landing timing's (mode C) and an
+    A-B-B-A's rounds run the plain build in every round, and don't ask it."""
     not_run, elsewhere = dict(not_run or {}), dict(elsewhere or {})
     if candidate not in sides:
         raise ValueError(f"the candidate {candidate} is no declared side")
@@ -1237,6 +1324,10 @@ def gate(passes: list[dict], sides: dict[str, str], candidate: str, required: li
     verified_binaries: dict = {}
     summary["errors"] += provenance_errors(passes, sides, harness, planned, host_errors=host_provenance,
                                            verified_binaries=verified_binaries)
+    # Kept in every report: verdict() and the next confirmation decide a confirmation's layout from it again.
+    summary["verified_binary_hashes"] = verified_binaries
+    if confirm_layout:
+        summary["errors"] += confirmation_layout_errors(context or {}, verified_binaries)
     # Sides that ran one build compare nothing (D16-593): a round of a build against itself reads "no
     # loss". Sides of one revision are declared identical (an A-A' control; a confirmation's main that
     # is its base); any other two must differ, layout by layout. Per build, not per case: a case one
@@ -3356,6 +3447,11 @@ def latest(parts: list, side: str, case: str, dimension: str) -> dict | None:
 
 
 CONFIRM_BLOCKS = (2, 30)  # blocks of a confirmation round: its cases' calibrated blocks, within these
+# A gate of one layout (GATE_LAYOUTS = 1) times round 1 on the plain build and its confirmation rounds on
+# every side's layout-2 build (release-gate.sh layout_flags: the timed tools linked in another order), so a
+# row is flagged twice only when its loss shows on both, never on one build's code placement alone
+# (benches/PROTOCOL.md §5).
+CONFIRM_LAYOUT = 2
 
 
 def landing_screen_cases(report: dict) -> list[str]:
@@ -3405,7 +3501,7 @@ def landing_round_two(out: Path) -> None:
 def confirm_job(rounds: list[dict], checkout: str, measure: dict | None = None) -> dict | None:
     """The next round's fleet job for one timed part: the cases of its pending hypotheses, each
     for its calibrated blocks (measure.toml), layouts rotating; None when nothing is pending."""
-    if errors := round_input_errors([rounds]):
+    if errors := round_input_errors([rounds]) + confirmation_round_errors([rounds]):
         raise SystemExit("confirmation refused: " + ", ".join(errors))
     pending = decide([rounds])["pending"]
     if not pending:
@@ -3433,22 +3529,30 @@ def confirm_job(rounds: list[dict], checkout: str, measure: dict | None = None) 
     seconds = sum(first.get("case_seconds", {}).get(c, {}).get(side, 60) for c in cases for side in revs) * 2
     gate_ = ["bash", "scripts/release-gate.sh"]
     layouts = int(ctx.get("layouts", 1) or 1)
+    # One layout in round 1: this round builds each timed revision's layout 2 there (layout 1 is there from
+    # round 1, so only layout 2 is built) and times every block on it. Several layouts: they keep rotating.
+    timed_revs = list(dict.fromkeys(revs.values()))
+    rev = checkout_rev(checkout, revs["cand"], harness)
+    builds =([["bash", "-c", f'GATE_LAYOUTS={CONFIRM_LAYOUT} bash scripts/release-gate.sh build "$1"',
+                f"build-layout-{CONFIRM_LAYOUT}", rev] for rev in timed_revs] if layouts == 1 else [])
+    layout_of = (lambda b: CONFIRM_LAYOUT) if layouts == 1 else (lambda b: block_layout(b, layouts))
     env = {"GATE_NAME": ctx.get("gate_name") or f"gate-v2-{revs['cand'][:8]}", "GATE_HOST": ctx.get("host", ""),
            "GATE_ROUND": str(k), "GATE_PREFIX": prefix, "GATE_MIN_BLOCKS": str(n), "NRESE_QUIET_SLOT": "0",
            "GATE_PLAN": f"plan-confirm{k}.json", "GATE_MAX_GB": str(ctx.get("max_gb", 24)),
            **({"GATE_LAYOUTS": str(layouts)} if layouts > 1 else {})}
     return overlay_job({"id": name, "group": "release", "kind": "owlrs.timed", "class": "exclusive",
             "priority_class": "merge-gate", "env": env,
-            "est_min": round(n * (seconds / 60 + 2) + 5), "stall_after_min": 60,
-            "steps": [[*gate_, "plan-cases", ",".join(cases)]]
-            + [block_step(gate_, b, harness, block_layout(b, layouts), None, revs) for b in range(1, n + 1)]
+            "est_min": round(n * (seconds / 60 + 2) + 5 + BUILD_MIN * len(builds)), "stall_after_min": 60,
+            "steps": [[*gate_, "plan-cases", ",".join(cases)]] + builds
+            + [block_step(gate_, b, harness, layout_of(b), None, revs) for b in range(1, n + 1)]
             + [[*gate_, "report", harness, f"cand={revs['cand']}", *(f"{s}={r}" for s, r in first["baselines"].items())],
                [*gate_, "clean"]],
             "requires": {"hosts": [ctx["host"]], "roles": TIMING_ROLES, "os": "linux", "cores": 16,
                          "ram_gb": ctx.get("ram_gb", 24)},
             "pin_reason": "a confirmation round runs on its first round's host: its builds there, its floor, its rounds combined",
-            "inputs": [{"name": "checkout", "source": {"git": checkout,
-                                                       "rev": checkout_rev(checkout, revs["cand"], harness)}}]}, overlay)
+            # Its builds need every timed revision and measurement commit, as round 1's did (side_inputs()).
+            "inputs": [{"name": "checkout", "source": {"git": checkout, "rev": rev}}]
+            + (side_inputs(checkout, rev, timed_revs) if builds else [])}, overlay)
 
 
 def known_lines(timed: list[dict], policy: Policy) -> tuple[list[str], list[str]]:
@@ -3500,8 +3604,10 @@ def verdict(timed: list[dict], w3c: dict, guards: dict, policy: Policy = NO_POLI
     None UNDECIDED, nothing else blocks and a timed row is neither confirmed nor bounded (decide()'s
     `undecided`; this gate bounds none); False NOT PASSED."""
     parts = rounds_of(timed)
-    if errors := round_input_errors(parts):
-        return False, "# Release verdict\n\n" + "\n".join(f"- {e}" for e in errors) + "\n\n**NOT PASSED**\n"
+    if errors := round_input_errors(parts) + confirmation_round_errors(parts):
+        # What binding found is named too: a round that differs from round 1 may be another candidate's.
+        lines = [f"- {e}" for e in errors] + [f"- **not the candidate's**: {e}" for e in evidence or []]
+        return False, "# Release verdict\n\n" + "\n".join(lines) + "\n\n**NOT PASSED**\n"
     d = decide(parts)
     lines = ["# Release verdict", "",
              f"Family: {d['m']} hypotheses declared (case x series or metric x baseline, every timed part); "
@@ -3981,15 +4087,15 @@ def main() -> int:
         if args.floor and (not args.floor.is_file() or read_floor(args.floor) != floor):
             errors.append("the requested floor differs from the floor recorded by the passes")
         landing_pairing = first is not None and bool(first.get("landing"))
+        landing = bool(os.environ.get("GATE_LANDING")) or landing_pairing
         try:
             summary = gate(passes, sides, args.candidate, [s for s in args.require.split(",") if s], args.harness_revision,
                            args.min_blocks, args.diagnostic, pairs(args.not_run, "--not-run"),
                            cases_registry.load(), pairs(args.elsewhere, "--elsewhere"), context, family, floor,
-                           timing_errors=errors, require_valid_passes=landing_pairing)
+                           timing_errors=errors, require_valid_passes=landing_pairing, confirm_layout=not landing)
         except ValueError as error:
             p.error(str(error))
         summary["timing_inputs"] = timing
-        landing = bool(os.environ.get("GATE_LANDING")) or landing_pairing
         if landing:
             summary["landing"] = True
         for key in ("round", "max_gb", "ram_gb", "layouts"):
@@ -4219,7 +4325,7 @@ def main() -> int:
             if job:
                 out = args.out or hosts_registry.jobs_dir()
                 path = hosts_registry.write_job(out / f"{job['id']}.toml", toml_job(job), args.checkout, [job])
-                print(f"  {path}: {len(job['steps']) - 3} blocks, est {job['est_min']} min")
+                print(f"  {path}: {sum(s[2] == 'block' for s in job['steps'])} blocks, est {job['est_min']} min")
         return 0
     if args.command == "jobs":
         rev = lambda r: subprocess.run(["git", "-C", args.checkout, "rev-parse", r], capture_output=True,  # noqa: E731

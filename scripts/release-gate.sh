@@ -333,8 +333,9 @@ build)
   point "$rev" "$bin" 1
   fi
   cp "$bin/BUILD.txt" "$OUT/build-$(short "$rev").txt"
-  # Layouts 2..K: the timed tools linked with their functions in another order (seed L); the
-  # rest copied from layout 1. A linker that isn't LLD refuses the option: the build fails.
+  # Layouts 2..K: the timed tools and the server (a case times it: el-classify-endpoint) linked with
+  # their functions in another order (seed L); the rest copied from layout 1. A linker that isn't
+  # LLD refuses the option: the build fails.
   for L in "${todo[@]}"; do
     [ "$L" -gt 1 ] || continue
     lbin=$(identity_dir "$at" "$L")
@@ -346,15 +347,26 @@ build)
       (cd "$src" && RUSTFLAGS=$(layout_flags "$L") \
          bash scripts/cargo-guarded.sh build --release --locked --quiet -p "$crate" --example "$example") \
         || { log "build of $example, layout $L, failed at $rev"; exit 1; }
-      cp "$CARGO_TARGET_DIR/release/examples/$example" "$lpart/release/examples/"
+      cp "$CARGO_TARGET_DIR/release/examples/$example" "$lpart/release/examples/" \
+        || { log "build $rev, layout $L: $example not copied"; exit 1; }
     done
+    (cd "$src" && RUSTFLAGS=$(layout_flags "$L") bash scripts/cargo-guarded.sh build --release --locked --quiet -p nrese-server) \
+      || { log "build of nrese-server, layout $L, failed at $rev"; exit 1; }
+    cp "$CARGO_TARGET_DIR/release/nrese-server" "$lpart/release/" \
+      || { log "build $rev, layout $L: nrese-server not copied"; exit 1; }
     echo "$L" > "$lpart/LAYOUT"
     lld=$(lld_of "$lpart") || { log "build $rev, layout $L: not linked by the toolchain's LLD"; exit 1; }
     echo "layout $L: the timed tools linked with --shuffle-sections=.text*=$L" >> "$lpart/BUILD.txt"
     (cd "$lpart" && find release -type f | sort | xargs sha256sum > SHA256SUMS)
     { build_identity "$at" "$L"; echo "linker $lld"; } > "$lpart/IDENTITY"
-    cmp -s "$bin/release/examples/perf_lab" "$lpart/release/examples/perf_lab" \
-      && { log "layout $L of $rev is byte-identical to layout 1: the shuffle didn't take"; exit 1; }
+    # Every relinked tool: the perf lab and the server always, the DL examples where the revision has
+    # them (its layout 1 lacks them only then); only cmp's 1 says the files differ: 0 is the same
+    # file, 2 an unreadable or missing one.
+    for tool in examples/perf_lab examples/tableau_consistency examples/context_classify examples/classify nrese-server; do
+      case $tool in examples/perf_lab | nrese-server) ;; *) [ -e "$bin/release/$tool" ] || continue ;; esac
+      cmp -s "$bin/release/$tool" "$lpart/release/$tool"
+      [ $? -eq 1 ] || { log "layout $L of $rev: $tool is not shown to differ from layout 1's"; exit 1; }
+    done
     publish "$lpart" "$lbin" || { log "build $rev, layout $L: $lbin is there but doesn't verify"; exit 1; }
     point "$rev" "$lbin" "$L"
     log "built layout $L of $rev into $lbin"
