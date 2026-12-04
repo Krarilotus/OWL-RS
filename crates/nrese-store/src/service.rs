@@ -19,7 +19,9 @@ use crate::mutation::disposition::{Disposition, Route};
 use crate::mutation::{MutationCommand, MutationCommitReport};
 use crate::ql_consistency::AssessmentStop;
 use crate::query::{SerializedQueryResult, SparqlQueryRequest};
-use crate::query_executor::{PreparedQuery, explain_prepared, plan_prepared, run_query};
+use crate::query_executor::{
+    PreparedQuery, explain_prepared, parse_error, plan_prepared, run_query,
+};
 use crate::stats::{StoreStats, collect_stats};
 use crate::update::{SparqlUpdateRequest, UpdateExecutionReport};
 
@@ -3164,7 +3166,8 @@ impl StoreService {
             .running
             .register(prepared.text(), prepared.origin(), cancellation);
         let scope = crate::ReadScope::of(prepared.access().cloned());
-        let deletes = !pending.ops.iter().all(adds_only);
+        let adds = |all: bool, op| StoreResult::Ok(all && adds_only(op, memory)?);
+        let deletes = !pending.ops.iter().try_fold(true, adds)?;
         let memory = memory.clone();
         // Announced on the committed view, as outside a transaction: what the transaction
         // asserts itself isn't (a refused view is told as the run's refusal is).
@@ -4294,16 +4297,21 @@ fn withholds_certification(prepared: &PreparedQuery) -> bool {
 
 /// Whether `op` only adds statements: an Add, or an update of `INSERT DATA` alone as it
 /// parses without the store's prefixes (one that needs them counts as one that may delete).
-fn adds_only(op: &crate::StatementOp) -> bool {
+/// Parsed charged to `memory`, whose refusal is the request's.
+fn adds_only(op: &crate::StatementOp, memory: &nrese_exec::Envelope) -> StoreResult<bool> {
     use nrese_sparql_syntax::GraphUpdateOperation as Op;
     let update = match op {
-        crate::StatementOp::Add { .. } => return true,
+        crate::StatementOp::Add { .. } => return Ok(true),
         crate::StatementOp::Update(update) => &update.update,
-        _ => return false,
+        _ => return Ok(false),
     };
     let insert = |op: &Op| matches!(op, Op::InsertData { .. });
-    let parsed = nrese_sparql_syntax::SparqlParser::new().parse_update(update);
-    parsed.is_ok_and(|u| u.operations.iter().all(insert))
+    let charge = crate::query_executor::ParseCharge::on(memory);
+    match nrese_sparql_syntax::SparqlParser::charged(charge).parse_update(update) {
+        Ok(parsed) => Ok(parsed.operations.iter().all(insert)),
+        Err(error) if error.memory_refusal().is_some() => Err(parse_error(error)),
+        Err(_) => Ok(false),
+    }
 }
 
 /// The result cache's context of an answer under `owl2-dl` in `mode`: a tag no other

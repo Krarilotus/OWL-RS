@@ -702,6 +702,9 @@ pub async fn saved_query_put(
 ) -> Result<Response, ApiError> {
     let by = requester(&state, &authenticated).await?;
     let draft: nrese_store::access::QueryDraft = body(&bytes)?;
+    let policy = state.policy();
+    policy.enforce_saved_query_bytes(draft.query.len())?;
+    let memory = policy.limits.max_query_memory_bytes;
     let repository = match draft
         .repository
         .as_deref()
@@ -711,9 +714,10 @@ pub async fn saved_query_put(
         None => state.clone(),
     };
     let namespaces = repository.store().namespaces().all();
-    let saved = state
-        .access()
-        .save_query(&by, &space, &name, draft, &namespaces)?;
+    // Checked as a query is read: charged to a query's memory.
+    let memory = repository.store().envelope((memory > 0).then_some(memory));
+    let access = state.access();
+    let saved = access.save_query_within(&by, &space, &name, draft, &namespaces, &memory)?;
     Ok(Json(saved).into_response())
 }
 

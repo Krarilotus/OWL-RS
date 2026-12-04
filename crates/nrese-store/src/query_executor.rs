@@ -139,7 +139,15 @@ struct Parsed {
 /// A request's parse, charged to its envelope: `nrese-rdf`'s charge over `nrese-exec`'s
 /// budget, which `nrese-rdf` doesn't know.
 #[derive(Debug)]
-struct ParseCharge(std::sync::Mutex<nrese_exec::Reservation>);
+pub(crate) struct ParseCharge(std::sync::Mutex<nrese_exec::Reservation>);
+
+impl ParseCharge {
+    /// A charge on a part of `memory` of its own, released when it is dropped.
+    pub(crate) fn on(memory: &nrese_exec::Envelope) -> std::sync::Arc<Self> {
+        let held = nrese_exec::Reservation::new(std::sync::Arc::new(memory.part()));
+        std::sync::Arc::new(Self(std::sync::Mutex::new(held)))
+    }
+}
 
 impl nrese_rdf::charge::Charge for ParseCharge {
     fn take(&self, bytes: usize) -> Result<(), nrese_rdf::charge::Refused> {
@@ -192,10 +200,7 @@ impl PreparedQuery {
         namespaces: Option<&crate::NamespaceMap>,
         memory: Option<&nrese_exec::Envelope>,
     ) -> StoreResult<Self> {
-        let charge = memory.map(|memory| {
-            let held = nrese_exec::Reservation::new(std::sync::Arc::new(memory.part()));
-            std::sync::Arc::new(ParseCharge(std::sync::Mutex::new(held)))
-        });
+        let charge = memory.map(ParseCharge::on);
         let parse = |namespaces| match &charge {
             Some(charge) => {
                 let charge = std::sync::Arc::clone(charge);
