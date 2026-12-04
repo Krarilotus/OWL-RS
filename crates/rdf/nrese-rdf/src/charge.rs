@@ -10,6 +10,9 @@ use std::sync::Arc;
 pub trait Charge: fmt::Debug + Send + Sync {
     /// Takes `bytes` more, or [`Refused`] when the budget has no room for them.
     fn take(&self, bytes: usize) -> Result<(), Refused>;
+
+    /// Gives back `bytes` it took, for what the reading made and dropped.
+    fn release(&self, bytes: usize);
 }
 
 /// The budget had no room: the reading stops, and is never read as a syntax error. It

@@ -441,6 +441,9 @@ mod tests {
                     Err(_) => Err(Refused(Arc::new(std::fmt::Error))),
                 }
             }
+            fn release(&self, bytes: usize) {
+                self.0.fetch_add(bytes, Relaxed);
+            }
         }
         let parse = |text: &str| {
             let room = Arc::new(Room(AtomicUsize::new(1 << 20)));

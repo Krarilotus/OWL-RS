@@ -161,6 +161,11 @@ impl nrese_rdf::charge::Charge for ParseCharge {
         let refused = |exceeded| nrese_rdf::charge::Refused(std::sync::Arc::new(exceeded));
         held.charge(bytes).map_err(refused)
     }
+
+    fn release(&self, bytes: usize) {
+        let mut held = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        held.release(bytes);
+    }
 }
 
 /// A parse's error: its charge's refusal is the request's memory refusal, never a syntax

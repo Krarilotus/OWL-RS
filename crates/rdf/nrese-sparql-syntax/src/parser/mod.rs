@@ -203,6 +203,11 @@ impl SparqlParser {
             if !parser.names_collide {
                 return result;
             }
+            // Each attempt is charged on its own: one parsed again gives back what it took.
+            drop(result);
+            if let Some(charge) = &self.charge {
+                charge.release(parser.charged.get());
+            }
             prefix.push('_');
         }
     }
@@ -323,6 +328,8 @@ pub(crate) struct Parser<'a> {
     /// The text uses a name that starts like a generated one.
     names_collide: bool,
     depth: usize,
+    /// What this attempt took of the parse's charge ([`Self::charge`]).
+    charged: std::cell::Cell<usize>,
 }
 
 impl<'a> Parser<'a> {
@@ -342,6 +349,7 @@ impl<'a> Parser<'a> {
             next_name: 0,
             names_collide: false,
             depth: 0,
+            charged: std::cell::Cell::new(0),
         }
     }
 
@@ -369,12 +377,13 @@ impl<'a> Parser<'a> {
         let Some(charge) = &self.options.charge else {
             return Ok(());
         };
-        charge
-            .take(bytes.saturating_mul(2))
-            .map_err(|refused| SparqlSyntaxError {
-                location: Some(self.position(self.pos)),
-                ..SparqlSyntaxError::refused(refused)
-            })
+        let bytes = bytes.saturating_mul(2);
+        charge.take(bytes).map_err(|refused| SparqlSyntaxError {
+            location: Some(self.position(self.pos)),
+            ..SparqlSyntaxError::refused(refused)
+        })?;
+        self.charged.set(self.charged.get() + bytes);
+        Ok(())
     }
 
     /// An error at the next token.

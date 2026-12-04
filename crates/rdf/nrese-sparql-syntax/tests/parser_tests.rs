@@ -178,6 +178,50 @@ fn generated_names_keep_clear_of_the_query_s_own() {
     assert!(debug.contains("\"___agg"), "{debug}");
 }
 
+/// Spec: a parse charged to a budget gives the algebra and the generated names of one
+/// without (the query's own `__` names in an alias or a blank node label make them longer,
+/// one in a comment doesn't), and a text read again for its names keeps the charge of its
+/// last reading alone: about what a text of the same length without such names takes.
+#[test]
+fn a_charged_parse_names_and_reads_as_an_uncharged_one() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+
+    use nrese_rdf::charge::{Charge, Refused};
+
+    #[derive(Debug, Default)]
+    struct Taken(AtomicUsize);
+    impl Charge for Taken {
+        fn take(&self, bytes: usize) -> Result<(), Refused> {
+            self.0.fetch_add(bytes, Relaxed);
+            Ok(())
+        }
+        fn release(&self, bytes: usize) {
+            self.0.fetch_sub(bytes, Relaxed);
+        }
+    }
+    let charged = |text: &str| {
+        let taken = Arc::new(Taken::default());
+        let query = SparqlParser::charged(Arc::clone(&taken) as _).parse_query(text);
+        (format!("{:?}", query.unwrap()), taken.0.load(Relaxed))
+    };
+    for (query, generated) in [
+        ("SELECT (COUNT(*) AS ?n) { ?s e:p ?o }", "\"__agg0"),
+        ("SELECT (COUNT(*) AS ?__agg0) { ?s e:p ?o }", "\"___agg0"),
+        ("SELECT * { ?s e:p [ e:q ?o ] . _:__b0 e:r ?o }", "\"___b0"),
+        ("# ?__x\nSELECT (COUNT(*) AS ?n) { ?s e:p ?o }", "\"__agg0"),
+    ] {
+        let text = format!("PREFIX e: <http://e/> {query}");
+        let (debug, taken) = charged(&text);
+        assert_eq!(debug, format!("{:?}", parse(&text)), "{text}");
+        assert!(debug.contains(generated), "{text}: {debug}");
+        // Read once: the earlier reading's charge kept would double it.
+        let plain = charged(&text.replace("?__", "?xx").replace("_:__", "_:xx")).1;
+        let why = format!("{text}: {taken} taken, {plain} without");
+        assert!(plain > 0 && taken < plain * 3 / 2, "{why}");
+    }
+}
+
 #[test]
 fn nesting_is_bounded_and_deep_input_is_an_error() {
     // At the default limit a release build needs about 330 KiB of stack, so a 1 MiB stack
