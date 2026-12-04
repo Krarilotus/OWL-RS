@@ -774,11 +774,13 @@ impl<'a> Parser<'a> {
             // USING, the graph the pattern reads.
             for q in &mut delete {
                 if q.graph_name == GraphNamePattern::DefaultGraph {
+                    self.charge(with.heap_bytes())?;
                     q.graph_name = with.clone().into();
                 }
             }
             for q in &mut insert {
                 if q.graph_name == GraphNamePattern::DefaultGraph {
+                    self.charge(with.heap_bytes())?;
                     q.graph_name = with.clone().into();
                 }
             }
@@ -814,9 +816,15 @@ impl<'a> Parser<'a> {
             }
             if self.keyword("GRAPH") {
                 let graph: GraphNamePattern = self.var_or_iri()?.into();
+                let graph_bytes = match &graph {
+                    GraphNamePattern::NamedNode(n) => n.heap_bytes(),
+                    GraphNamePattern::Variable(v) => v.as_str().len(),
+                    GraphNamePattern::DefaultGraph => 0,
+                };
                 self.expect("{")?;
                 if self.at_triples_start() {
                     for t in self.triples_template()? {
+                        self.charge(graph_bytes)?;
                         quads.push(QuadPattern {
                             subject: t.subject,
                             predicate: t.predicate,

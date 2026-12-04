@@ -148,7 +148,7 @@ fn reporting_keeps_its_snapshot_and_options_and_precedes_cached_bytes() {
         matches!(
             nrese_sparql::cached_output(
                 &snapshot,
-                &prepared.query,
+                &prepared.parsed.query,
                 &options,
                 prepared.media_type(),
                 b"same-context"
@@ -238,7 +238,8 @@ fn generic_serialization_checks_empty_and_boolean_delivery_cancellation() {
             prepared.solutions_format = format;
             for before_output in [true, false] {
                 let answers =
-                    evaluate_query(&snapshot, &prepared.query, &QueryOptions::default()).unwrap();
+                    evaluate_query(&snapshot, &prepared.parsed.query, &QueryOptions::default())
+                        .unwrap();
                 let token = CancellationToken::new();
                 if before_output {
                     token.cancel();
@@ -372,7 +373,7 @@ fn prepared_serializers_agree_with_standalone_execution_for_every_form_and_forma
             serialize(
                 &snapshot,
                 &prepared,
-                &prepared.query,
+                &prepared.parsed.query,
                 &query_options(
                     &snapshot,
                     &prepared,

@@ -18,7 +18,9 @@ mod query;
 
 use std::collections::{HashMap, HashSet};
 use std::fmt;
+use std::sync::Arc;
 
+use nrese_rdf::charge::{Charge, Refused};
 use nrese_rdf::{BlankNode, Iri, IriParseError, NamedNode, Variable};
 
 use crate::algebra::{AggregateExpression, GraphPattern, PropertyPathExpression};
@@ -46,6 +48,8 @@ pub struct SparqlParser {
     /// A variable that stands for a property path in the predicate position
     /// ([`Self::with_path_variable`]).
     path_variable: Option<(Variable, PropertyPathExpression)>,
+    /// What a parse is charged to ([`Self::charged`]).
+    charge: Option<Arc<dyn Charge>>,
 }
 
 impl Default for SparqlParser {
@@ -66,6 +70,18 @@ impl SparqlParser {
             adjust: true,
             max_nesting: DEFAULT_MAX_NESTING,
             path_variable: None,
+            charge: None,
+        }
+    }
+
+    /// [`Self::new`], with what a parse holds beyond its text charged to `charge` before it
+    /// is held: its expanded and resolved IRIs, its copies of terms and patterns, and its
+    /// generated names. A refusal ends the parse ([`SparqlSyntaxError::memory_refusal`]). A
+    /// request's text is parsed charged; [`Self::new`] is for text its caller bounds.
+    pub fn charged(charge: Arc<dyn Charge>) -> Self {
+        Self {
+            charge: Some(charge),
+            ..Self::new()
         }
     }
 
@@ -226,6 +242,7 @@ pub struct TextPosition {
 pub struct SparqlSyntaxError {
     message: String,
     location: Option<TextPosition>,
+    refused: Option<Refused>,
 }
 
 impl SparqlSyntaxError {
@@ -233,7 +250,23 @@ impl SparqlSyntaxError {
         Self {
             message: message.into(),
             location,
+            refused: None,
         }
+    }
+
+    /// The error of a parse whose charge refused (`refused`): what it was charged to has no
+    /// room for it.
+    pub fn refused(refused: Refused) -> Self {
+        Self {
+            message: format!("the request's memory has no room to parse it: {refused}"),
+            location: None,
+            refused: Some(refused),
+        }
+    }
+
+    /// The parse's charge refused ([`SparqlParser::charged`]): not a syntax error.
+    pub fn memory_refusal(&self) -> Option<&Refused> {
+        self.refused.as_ref()
     }
 
     pub fn message(&self) -> &str {
@@ -328,6 +361,20 @@ impl<'a> Parser<'a> {
     /// An error at `offset`.
     fn error_at(&self, offset: usize, message: impl Into<String>) -> SparqlSyntaxError {
         SparqlSyntaxError::new(message, Some(self.position(offset)))
+    }
+
+    /// Charges a copy of `bytes` the parse is about to hold, twice over for its growth
+    /// ([`SparqlParser::charged`]); a refusal ends the parse.
+    pub(crate) fn charge(&self, bytes: usize) -> ParseResult<()> {
+        let Some(charge) = &self.options.charge else {
+            return Ok(());
+        };
+        charge
+            .take(bytes.saturating_mul(2))
+            .map_err(|refused| SparqlSyntaxError {
+                location: Some(self.position(self.pos)),
+                ..SparqlSyntaxError::refused(refused)
+            })
     }
 
     /// An error at the next token.

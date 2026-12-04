@@ -93,7 +93,8 @@ impl StoreSettings {
 /// the response status.
 #[derive(Debug, Clone)]
 pub struct PreparedQuery {
-    query: Query,
+    /// Shared by its clones and runs, with its parse's charge.
+    parsed: std::sync::Arc<Parsed>,
     /// The request's query text, as sent (the cache key: parsing names aggregate variables
     /// randomly, so the parsed form differs between parses of the same text).
     text: String,
@@ -127,6 +128,37 @@ pub struct PreparedQuery {
     reads: crate::dl::query::Reads,
 }
 
+/// A parsed query, and what its parse holds charged to the request's envelope: released
+/// when the last prepared query and run that share it drops.
+#[derive(Debug)]
+struct Parsed {
+    query: Query,
+    _charge: Option<nrese_exec::Reservation>,
+}
+
+/// A request's parse, charged to its envelope: `nrese-rdf`'s charge over `nrese-exec`'s
+/// budget, which `nrese-rdf` doesn't know.
+#[derive(Debug)]
+struct ParseCharge(std::sync::Mutex<nrese_exec::Reservation>);
+
+impl nrese_rdf::charge::Charge for ParseCharge {
+    fn take(&self, bytes: usize) -> Result<(), nrese_rdf::charge::Refused> {
+        let mut held = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        let refused = |exceeded| nrese_rdf::charge::Refused(std::sync::Arc::new(exceeded));
+        held.charge(bytes).map_err(refused)
+    }
+}
+
+/// A parse's error: its charge's refusal is the request's memory refusal, never a syntax
+/// error.
+pub(crate) fn parse_error(error: nrese_sparql_syntax::SparqlSyntaxError) -> StoreError {
+    let refused = error.memory_refusal();
+    match refused.and_then(|r| r.0.downcast_ref::<nrese_exec::BudgetExceeded>()) {
+        Some(exceeded) => (*exceeded).into(),
+        None => error.into(),
+    }
+}
+
 /// What [`PreparedQuery::on_evaluation`] calls.
 #[derive(Clone)]
 struct OnEvaluation(std::sync::Arc<dyn Fn() + Send + Sync>);
@@ -149,19 +181,46 @@ impl PreparedQuery {
         request: &SparqlQueryRequest,
         namespaces: Option<&crate::NamespaceMap>,
     ) -> StoreResult<Self> {
-        let mut query = match nrese_sparql::compat::parse_query(&request.query, None) {
+        Self::parse_in(request, namespaces, None)
+    }
+
+    /// [`Self::parse_with`], what the parse holds charged to `memory`, the request's
+    /// envelope, until the prepared query and its runs drop. A refusal is the request's
+    /// memory refusal, at either parse, never a syntax error.
+    pub(crate) fn parse_in(
+        request: &SparqlQueryRequest,
+        namespaces: Option<&crate::NamespaceMap>,
+        memory: Option<&nrese_exec::Envelope>,
+    ) -> StoreResult<Self> {
+        let charge = memory.map(|memory| {
+            let held = nrese_exec::Reservation::new(std::sync::Arc::new(memory.part()));
+            std::sync::Arc::new(ParseCharge(std::sync::Mutex::new(held)))
+        });
+        let parse = |namespaces| match &charge {
+            Some(charge) => {
+                let charge = std::sync::Arc::clone(charge);
+                nrese_sparql::compat::parse_query_charged(&request.query, namespaces, charge)
+            }
+            #[allow(clippy::disallowed_methods)] // a caller's own text: `Self::parse_with`
+            None => nrese_sparql::compat::parse_query(&request.query, namespaces),
+        };
+        let refused =
+            |error: &nrese_sparql_syntax::SparqlSyntaxError| error.memory_refusal().is_some();
+        let mut query = match parse(None) {
             Ok(query) => query,
+            Err(error) if refused(&error) => return Err(parse_error(error)),
             Err(error) => match namespaces.filter(|namespaces| !namespaces.is_empty()) {
-                None => return Err(error.into()),
-                Some(namespaces) => {
-                    match nrese_sparql::compat::parse_query(&request.query, Some(namespaces)) {
-                        Ok(query) => query,
-                        // A mistake of its own: the error without the namespaces.
-                        Err(_) => return Err(error.into()),
-                    }
-                }
+                None => return Err(parse_error(error)),
+                Some(namespaces) => match parse(Some(namespaces)) {
+                    Ok(query) => query,
+                    Err(again) if refused(&again) => return Err(parse_error(again)),
+                    // A mistake of its own: the error without the namespaces.
+                    Err(_) => return Err(parse_error(error)),
+                },
             },
         };
+        let charge = charge.and_then(|charge| std::sync::Arc::into_inner(charge));
+        let charge = charge.map(|charge| charge.0.into_inner().unwrap_or_else(|p| p.into_inner()));
         let (dataset, model, inference_scope) = if request.inference_scope_dataset {
             let (dataset, scope) = scoped_dataset(request, &mut query)?;
             (Some(dataset), None, Some(std::sync::Arc::new(scope)))
@@ -188,7 +247,10 @@ impl PreparedQuery {
             _ => request.read_model.or(model).unwrap_or_default(),
         };
         Ok(Self {
-            query,
+            parsed: std::sync::Arc::new(Parsed {
+                query,
+                _charge: charge,
+            }),
             text: request.query.clone(),
             dataset,
             inference_scope,
@@ -305,18 +367,18 @@ impl PreparedQuery {
 
     /// The parsed query.
     pub(crate) fn query(&self) -> &Query {
-        &self.query
+        &self.parsed.query
     }
 
     /// The query with what the status's composition reads of it, which depends on the
     /// query alone: found on its first run and kept for every later one.
     pub(crate) fn reads(&self) -> (&Query, &crate::dl::query::Reads) {
-        (&self.query, &self.reads)
+        (&self.parsed.query, &self.reads)
     }
 
     /// Whether the query names its dataset (`FROM`, or the protocol's graphs).
     pub(crate) fn has_dataset(&self) -> bool {
-        self.dataset.is_some() || self.query.dataset().is_some()
+        self.dataset.is_some() || self.parsed.query.dataset().is_some()
     }
 
     /// Whether the dataset this query reads by leaves out the store's default graph, where
@@ -326,7 +388,7 @@ impl PreparedQuery {
     pub(crate) fn omits_default_graph(&self) -> bool {
         nrese_sparql::dataset::omits_store_default_graph(
             self.dataset.as_ref(),
-            self.query.dataset(),
+            self.parsed.query.dataset(),
         )
     }
 
@@ -339,7 +401,7 @@ impl PreparedQuery {
             snapshot,
             union_default_graph,
             self.dataset.as_ref(),
-            self.query.dataset(),
+            self.parsed.query.dataset(),
         )
     }
 
@@ -406,7 +468,7 @@ impl PreparedQuery {
     }
 
     pub fn kind(&self) -> QueryResultKind {
-        match self.query {
+        match self.parsed.query {
             Query::Select { .. } => QueryResultKind::Solutions,
             Query::Ask { .. } => QueryResultKind::Boolean,
             Query::Construct { .. } | Query::Describe { .. } => QueryResultKind::Graph,
@@ -582,7 +644,7 @@ pub(crate) fn run_query<T: FnOnce(crate::service::StatusHeader) -> Option<String
     report: impl FnOnce(Option<&mut nrese_sparql::ql::QlReport>) -> (Vec<u8>, T),
 ) -> StoreResult<Option<nrese_sparql::ql::QlReport>> {
     let mut options = query_options(view, prepared, store, cancellation, memory);
-    let (query, mut ql) = nrese_sparql::prepare_ql_query(view, &prepared.query, &options)?;
+    let (query, mut ql) = nrese_sparql::prepare_ql_query(view, &prepared.parsed.query, &options)?;
     let (context, tell) = report(ql.as_mut());
     cancellation.check()?;
     // A repeated query's answer as written before, in this format; else written, and its
@@ -590,7 +652,7 @@ pub(crate) fn run_query<T: FnOnce(crate::service::StatusHeader) -> Option<String
     let mut out = out;
     let slot = match nrese_sparql::cached_output(
         view,
-        &prepared.query,
+        &prepared.parsed.query,
         &options,
         prepared.media_type(),
         &context,
@@ -755,7 +817,7 @@ pub(crate) fn evaluate_bound(
     let options = query_options(view, prepared, store, cancellation, memory);
     Ok(nrese_sparql::evaluate_query_typed(
         view,
-        &prepared.query,
+        &prepared.parsed.query,
         &options,
     )?)
 }
@@ -794,7 +856,7 @@ pub(crate) fn explain_prepared(
     memory: &nrese_exec::Envelope,
 ) -> StoreResult<Explanation> {
     let options = query_options(view, prepared, store, cancellation, memory);
-    explain_query(view, &prepared.query, &options).map_err(StoreError::from)
+    explain_query(view, &prepared.parsed.query, &options).map_err(StoreError::from)
 }
 
 /// The plan `prepared` would run as on `view`, with estimated rows, without running it
@@ -808,7 +870,7 @@ pub(crate) fn plan_prepared(
     memory: &nrese_exec::Envelope,
 ) -> StoreResult<PlannedQuery> {
     let options = query_options(view, prepared, store, cancellation, memory);
-    plan_query(view, &prepared.query, &options).map_err(StoreError::from)
+    plan_query(view, &prepared.parsed.query, &options).map_err(StoreError::from)
 }
 
 /// The options `prepared` runs with, for execution and explanation alike, drawing from

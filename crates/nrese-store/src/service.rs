@@ -1926,13 +1926,17 @@ impl StoreService {
     }
 
     /// `request` parsed for this store: a prefix it uses without declaring it means what the
-    /// store's namespaces bind it to ([`PreparedQuery::parse_with`]).
+    /// store's namespaces bind it to ([`PreparedQuery::parse_with`]). The parse is charged
+    /// to an envelope of the request's memory limit within the queries' budget, held until
+    /// the prepared query and its runs drop.
     /// Results that may hold RDF 1.2 terms announce it: the query makes or matches them
     /// ([`PreparedQuery::announce_rdf12`]), or a graph the reader reads holds a triple term.
     /// For a reader of every graph that is decided here, on the latest snapshot; for a reader
     /// of some graphs, by its first run on what it reads.
     pub fn prepare_query(&self, request: &SparqlQueryRequest) -> StoreResult<PreparedQuery> {
-        let mut prepared = PreparedQuery::parse_with(request, Some(&self.namespaces.all()))?;
+        let memory = self.settings.envelope(request.memory_limit);
+        let namespaces = self.namespaces.all();
+        let mut prepared = PreparedQuery::parse_in(request, Some(&namespaces), Some(&memory))?;
         if PreparedQuery::uses_rdf12(prepared.query()) {
             prepared.announce_rdf12();
         }

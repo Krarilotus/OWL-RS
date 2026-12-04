@@ -100,7 +100,10 @@ impl<'a> Parser<'a> {
 
     pub(super) fn resolve(&self, iri: &str, at: usize) -> ParseResult<NamedNode> {
         let resolved = match &self.base {
-            Some(base) => base.resolve(iri),
+            Some(base) => {
+                self.charge(base.as_str().len() + iri.len())?;
+                base.resolve(iri)
+            }
             None => Iri::parse(iri.to_owned()),
         };
         match resolved {
@@ -204,11 +207,15 @@ impl<'a> Parser<'a> {
         };
         let extendable = namespace.extendable;
         let namespace_len = namespace.iri.len();
-        let mut iri = namespace.iri.clone();
-        self.pn_local(&mut iri)?;
-        let plain = iri.as_bytes()[namespace_len..]
-            .iter()
-            .all(|&b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'));
+        let mut local = String::new();
+        self.pn_local(&mut local)?;
+        self.charge(namespace_len + local.len())?;
+        let mut iri = String::with_capacity(namespace_len + local.len());
+        iri.push_str(&self.prefixes[prefix].iri);
+        iri.push_str(&local);
+        let plain = local
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'));
         if extendable && plain {
             return Ok(NamedNode::new_unchecked(iri));
         }
