@@ -232,6 +232,7 @@ impl Context<'_> {
             )
             .into()),
             Claim::Bypass => self.eval_operator(pattern),
+            Claim::Refused(why) => Err(QueryEvaluationError::Argument(why).into()),
             Claim::Compute(computing) => {
                 let start = Instant::now();
                 // On an error the claim is dropped: whoever waits computes it.
