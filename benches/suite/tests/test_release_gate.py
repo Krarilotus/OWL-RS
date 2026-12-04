@@ -689,31 +689,33 @@ class Rounds(unittest.TestCase):
         """Spec (benches/PROTOCOL.md §5, confirmation rounds): the verdict refuses a confirmation round
         whose passes didn't verify every side's layout-2 build before any round is combined, whatever
         its own report said: a round 2 timed on the plain builds (its report's check off), one whose
-        report records no builds (a harness from before the check), one whose layout 2 kept round 1's
-        server (a build script that copied it), and one missing a timed side's builds confirm no loss."""
-        server = "release/nrese-server"
-        first = self.round_(1.08)
-        for side in REVS:
-            first["verified_binary_hashes"][side]["1"][server] = f"{side}-server-l1"
+        report records no builds (a harness from before the check), one whose layout 2 kept one of round
+        1's timed binaries (a build script that copied it), one missing a timed side, and one declaring a
+        side round 1 timed apart as another's build confirm no loss; a round 2 that moved every timed
+        binary of every side does."""
+        server, classify = "release/nrese-server", "release/examples/classify"
+
+        def built(layout, server_of, classify_of, sides=tuple(REVS)):
+            # A report's recorded builds (verified_binary_hashes), given here so the rounds read the same
+            # to a reporter from before the check, which records none.
+            return {s: {str(layout): {"release/examples/perf_lab": s * 8 if layout == 1 else f"{s}{layout}",
+                                      server: f"{s}-server-{server_of}", classify: f"{s}-classify-{classify_of}"}}
+                    for s in sides}
+
+        def recorded(summary, hashes):
+            return {**summary, "verified_binary_hashes": hashes}
+
+        first = recorded(self.round_(1.08), built(1, "l1", "l1"))
+        moved = recorded(self.round_(1.08, 1), built(2, "l2", "l2"))
+        self.assertIn("**confirmed loss**", gate_module.verdict([first, moved], self.W3C, self.GUARDS)[1])
         plain = self.round_(1.08, 1, layouts=[1, 1])
         older = {k: v for k, v in self.round_(1.08, 1).items() if k != "verified_binary_hashes"}
-        copied = self.round_(1.08, 1)
-        for side in REVS:
-            copied["verified_binary_hashes"][side]["2"][server] = f"{side}-server-l1"
-        missing = self.round_(1.08, 1)
-        for side in REVS:
-            missing["verified_binary_hashes"][side]["2"][server] = f"{side}-server-l2"
-        del missing["verified_binary_hashes"]["main"]
-        folded = copy.deepcopy(missing)  # main declared as base's build, though round 1 timed it apart
-        folded["baselines"] = {**folded["baselines"], "main": REVS["base"]}
-        classify = "release/examples/classify"
-        for side in REVS:
-            first["verified_binary_hashes"][side]["1"][classify] = f"{side}-classify-l1"
-        kept = self.round_(1.08, 1)
-        for side in REVS:
-            kept["verified_binary_hashes"][side]["2"].update({server: f"{side}-server-l2", classify: f"{side}-classify-l1"})
-        for name, second in (("plain", plain), ("older", older), ("server copied", copied), ("side missing", missing),
-                             ("side folded", folded), ("classifier copied", kept)):
+        copied = recorded(self.round_(1.08, 1), built(2, "l1", "l2"))
+        kept = recorded(self.round_(1.08, 1), built(2, "l2", "l1"))
+        missing = recorded(self.round_(1.08, 1), built(2, "l2", "l2", sides=("cand", "base")))
+        folded = {**missing, "baselines": {**missing["baselines"], "main": REVS["base"]}}
+        for name, second in (("plain", plain), ("older", older), ("server copied", copied), ("classifier copied", kept),
+                             ("side missing", missing), ("side folded", folded)):
             with self.subTest(name):
                 word, text = gate_module.verdict([first, second], self.W3C, self.GUARDS)
                 self.assertNotIn("confirmed loss", text)
