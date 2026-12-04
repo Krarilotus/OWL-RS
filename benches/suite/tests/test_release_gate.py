@@ -688,12 +688,23 @@ class Rounds(unittest.TestCase):
     def test_the_verdict_takes_no_confirmation_from_a_plain_build_round(self):
         """Spec (benches/PROTOCOL.md §5, confirmation rounds): the verdict refuses a confirmation round
         whose passes didn't verify every side's layout-2 build before any round is combined, whatever
-        its own report said: a round 2 timed on the plain builds (its report's check off), or one whose
-        report records no builds (a harness from before the check), confirms no loss."""
+        its own report said: a round 2 timed on the plain builds (its report's check off), one whose
+        report records no builds (a harness from before the check), one whose layout 2 kept round 1's
+        server (a build script that copied it), and one missing a timed side's builds confirm no loss."""
+        server = "release/nrese-server"
         first = self.round_(1.08)
+        for side in REVS:
+            first["verified_binary_hashes"][side]["1"][server] = f"{side}-server-l1"
         plain = self.round_(1.08, 1, layouts=[1, 1])
         older = {k: v for k, v in self.round_(1.08, 1).items() if k != "verified_binary_hashes"}
-        for name, second in (("plain", plain), ("older", older)):
+        copied = self.round_(1.08, 1)
+        for side in REVS:
+            copied["verified_binary_hashes"][side]["2"][server] = f"{side}-server-l1"
+        missing = self.round_(1.08, 1)
+        for side in REVS:
+            missing["verified_binary_hashes"][side]["2"][server] = f"{side}-server-l2"
+        del missing["verified_binary_hashes"]["main"]
+        for name, second in (("plain", plain), ("older", older), ("server copied", copied), ("side missing", missing)):
             with self.subTest(name):
                 word, text = gate_module.verdict([first, second], self.W3C, self.GUARDS)
                 self.assertNotIn("confirmed loss", text)

@@ -1203,12 +1203,42 @@ def confirmation_layout_errors(context: dict, verified_binaries: dict) -> list[s
             for side, by_layout in sorted(verified_binaries.items()) if set(by_layout) != {want}]
 
 
+PLACED_TOOLS = ("release/examples/perf_lab", "release/nrese-server")  # the timed binaries a layout shuffles
+
+
 def confirmation_round_errors(parts: list[list[dict]]) -> list[str]:
-    """confirmation_layout_errors() for every confirmation report of a release gate, from the builds it
-    recorded, before any round is combined: a report its own check refused, or one written by a harness
-    that predates the check (no builds recorded), confirms nothing. Landing rounds keep the plain build."""
-    return [e for rounds in parts for report in rounds if not report.get("landing")
-            for e in confirmation_layout_errors(report.get("context") or {}, report.get("verified_binary_hashes") or {})]
+    """For every confirmation report of a release gate, before any round is combined, decided from the
+    builds the reports recorded, whatever harness or build script wrote them: confirmation_layout_errors(),
+    every timed side present (the candidate, and each baseline that isn't an earlier one's build), and each
+    side's timed binaries (PLACED_TOOLS) other files than its round-1 build's. A report its own check
+    refused, one from a harness that records no builds, or a layout 2 whose server is round 1's (a build
+    script that copied it) confirms nothing. Landing rounds keep the plain build."""
+    errors = []
+    for rounds in parts:
+        first = rounds[0].get("verified_binary_hashes") or {}
+        for report in rounds:
+            if report.get("landing"):
+                continue
+            ctx = report.get("context") or {}
+            built = report.get("verified_binary_hashes") or {}
+            found = confirmation_layout_errors(ctx, built)
+            errors += found
+            if found or int(ctx.get("round", 0) or 0) < 1 or int(ctx.get("layouts", 1) or 1) > 1:
+                continue
+            timed, seen = ["cand"], set()
+            for side, rev in (report.get("baselines") or {}).items():
+                if rev not in seen:
+                    timed.append(side)
+                    seen.add(rev)
+            for side in timed:
+                now, before = (built.get(side) or {}).get(str(CONFIRM_LAYOUT)), (first.get(side) or {}).get("1")
+                if not now or not before:
+                    errors.append(f"confirmation round {ctx['round']}: {side} has no recorded "
+                                  f"{'layout-2' if not now else 'round-1'} build to compare")
+                    continue
+                errors += [f"confirmation round {ctx['round']}: {side}'s {tool} is round 1's build, not one placed elsewhere"
+                           for tool in PLACED_TOOLS if tool in before and now.get(tool) in (None, before[tool])]
+    return errors
 
 
 def gate(passes: list[dict], sides: dict[str, str], candidate: str, required: list[str], harness: str,

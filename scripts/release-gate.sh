@@ -351,15 +351,17 @@ build)
     done
     (cd "$src" && RUSTFLAGS=$(layout_flags "$L") bash scripts/cargo-guarded.sh build --release --locked --quiet -p nrese-server) \
       || { log "build of nrese-server, layout $L, failed at $rev"; exit 1; }
-    cp "$CARGO_TARGET_DIR/release/nrese-server" "$lpart/release/"
+    cp "$CARGO_TARGET_DIR/release/nrese-server" "$lpart/release/" \
+      || { log "build $rev, layout $L: nrese-server not copied"; exit 1; }
     echo "$L" > "$lpart/LAYOUT"
     lld=$(lld_of "$lpart") || { log "build $rev, layout $L: not linked by the toolchain's LLD"; exit 1; }
     echo "layout $L: the timed tools linked with --shuffle-sections=.text*=$L" >> "$lpart/BUILD.txt"
     (cd "$lpart" && find release -type f | sort | xargs sha256sum > SHA256SUMS)
     { build_identity "$at" "$L"; echo "linker $lld"; } > "$lpart/IDENTITY"
+    # Only cmp's 1 says the files differ: 0 is the same file, 2 an unreadable or missing one.
     for tool in examples/perf_lab nrese-server; do
-      cmp -s "$bin/release/$tool" "$lpart/release/$tool" \
-        && { log "layout $L of $rev: $tool is byte-identical to layout 1: the shuffle didn't take"; exit 1; }
+      cmp -s "$bin/release/$tool" "$lpart/release/$tool"
+      [ $? -eq 1 ] || { log "layout $L of $rev: $tool is not shown to differ from layout 1's"; exit 1; }
     done
     publish "$lpart" "$lbin" || { log "build $rev, layout $L: $lbin is there but doesn't verify"; exit 1; }
     point "$rev" "$lbin" "$L"
