@@ -713,8 +713,8 @@ class Rounds(unittest.TestCase):
         kept = recorded(self.round_(1.08, 1), built(2, kept=("release/examples/classify",)))
         missing = recorded(self.round_(1.08, 1), built(2, sides=("cand", "base")))
         folded = {**missing, "baselines": {**missing["baselines"], "main": REVS["base"]}}
-        # Plain builds, the round declaring a gate of two layouts, which rotates and so would ask nothing here.
-        rotating = {**plain, "context": {**plain["context"], "layouts": 2}}
+        # The correct round 2, only declaring a gate of two layouts, which rotates and so would ask nothing here.
+        rotating = {**moved, "context": {**moved["context"], "layouts": 2}}
         for name, second in (("plain", plain), ("older", older), ("server copied", copied), ("classifier copied", kept),
                              ("side missing", missing), ("side folded", folded), ("layouts changed", rotating)):
             with self.subTest(name):
@@ -722,6 +722,12 @@ class Rounds(unittest.TestCase):
                 self.assertNotIn("confirmed loss", text)
                 self.assertIs(word, False)
                 self.assertIn("confirmation round 1", text)
+        with self.subTest("no valid layout count"):  # both rounds declaring one, a copied server behind it
+            def invalid(r):
+                return {**r, "context": {**r["context"], "layouts": -1}}
+            word, text = gate_module.verdict([invalid(first), invalid(copied)], self.W3C, self.GUARDS)
+            self.assertNotIn("confirmed loss", text)
+            self.assertIs(word, False)
 
     def test_a_confirmation_round_that_timed_the_plain_build_is_refused(self):
         """Spec (benches/PROTOCOL.md §5, confirmation rounds): a release gate's confirmation round

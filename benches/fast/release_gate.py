@@ -1238,10 +1238,14 @@ def confirmation_round_errors(parts: list[list[dict]]) -> list[str]:
             if found or int(ctx.get("round", 0) or 0) < 1:
                 continue
             # The gate's mode is round 1's: a confirmation that declares another layout count is no confirmation.
-            if layouts_of(report) != layouts_of(rounds[0]):
+            mode = layouts_of(rounds[0])
+            if mode is None or mode < 1:
+                errors.append(f"confirmation round {ctx['round']}: round 1 names no layout count of 1 or more")
+                continue
+            if layouts_of(report) != mode:
                 errors.append(f"confirmation round {ctx['round']}: its layout count is not round 1's")
                 continue
-            if layouts_of(rounds[0]) != 1:
+            if mode > 1:  # several layouts rotate; nothing is asked of a confirmation here
                 continue
             if sides_of(report) != sides_of(rounds[0]):
                 errors.append(f"confirmation round {ctx['round']}: its candidate and baselines are not round 1's")
