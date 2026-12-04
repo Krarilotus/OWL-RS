@@ -13,7 +13,7 @@
 //! [`children_mut`]: GraphPattern::children_mut
 
 use crate::algebra::{AggregateExpression, Expression, GraphPattern, PropertyPathExpression};
-use crate::term::{NamedNodePattern, TermPattern, TriplePattern};
+use crate::term::{GroundTerm, GroundTriple, NamedNodePattern, TermPattern, TriplePattern};
 
 /// A node of the algebra.
 #[derive(Debug, Clone, Copy)]
@@ -308,12 +308,26 @@ impl Node<'_> {
             };
             size_of::<TriplePattern>() + term(&t.subject) + predicate + term(&t.object)
         }
+        fn ground(term: &GroundTerm) -> usize {
+            match term {
+                GroundTerm::NamedNode(n) => n.heap_bytes(),
+                GroundTerm::Literal(l) => l.heap_bytes(),
+                GroundTerm::Triple(t) => {
+                    let parts = t.subject.heap_bytes() + t.predicate.heap_bytes();
+                    size_of::<GroundTriple>() + parts + ground(&t.object)
+                }
+            }
+        }
         match self {
             Node::Pattern(GraphPattern::Bgp { patterns }) => {
                 size_of::<GraphPattern>() + patterns.iter().map(triple).sum::<usize>()
             }
             Node::Pattern(GraphPattern::Values { bindings, .. }) => {
-                let rows = bindings.iter().map(|row| size_of_val(row.as_slice()));
+                let terms =
+                    |row: &[Option<GroundTerm>]| row.iter().flatten().map(ground).sum::<usize>();
+                let rows = bindings
+                    .iter()
+                    .map(|row| size_of_val(row.as_slice()) + terms(row));
                 size_of::<GraphPattern>() + rows.sum::<usize>()
             }
             Node::Pattern(_) => size_of::<GraphPattern>(),

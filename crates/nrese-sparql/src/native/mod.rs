@@ -811,6 +811,11 @@ fn native_pattern<'q>(
     let pattern = match form {
         Form::Ask if !ctx.as_written => {
             rewrites.push("ask-limit");
+            // The query's own pattern, copied under the limit: charged before it is copied.
+            if let Cow::Borrowed(pattern) = &pattern {
+                use nrese_sparql_syntax::visit::Node;
+                ctx.budget.charge(Node::Pattern(pattern).held_bytes())?;
+            }
             Cow::Owned(GraphPattern::Slice {
                 inner: Box::new(pattern.into_owned()),
                 start: 0,

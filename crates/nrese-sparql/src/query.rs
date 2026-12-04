@@ -211,8 +211,16 @@ pub fn cached_output<'v, V: ReadView>(
     };
     let admission = snapshot.admission();
     let cache = ResultCache::for_admission(shared, admission, &options.resources.memory);
+    // The key writes the query's pattern out and is held while the answer is written:
+    // weighed and charged first, twice over for its growth. Without room, nothing is cached.
+    let memory = std::sync::Arc::new(options.resources.memory.part());
+    let mut held = nrese_exec::Reservation::new(memory);
+    let weight = nrese_sparql_syntax::visit::Node::Pattern(query.pattern()).held_bytes();
+    if held.charge(weight.saturating_mul(2)).is_err() {
+        return CachedOutput::Off;
+    }
     match crate::native::output_key(snapshot, query, options, format, context) {
-        Some(part) => cache.output(admission, part),
+        Some(part) => cache.output(admission, part, held),
         None => CachedOutput::Off,
     }
 }

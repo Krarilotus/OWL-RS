@@ -40,8 +40,9 @@
 //! kept where writing the answer costs much more than copying it.
 //!
 //! **Pinned.** A named query's result can be pinned ([`ResultCache::pins`]): it is never
-//! evicted while its revision is current, and counts against the budget. After a commit it
-//! is pinned again the next time it is computed.
+//! evicted while its revision is current, and counts against the budget, its key and query
+//! too whether its result is held or not. After a commit it is pinned again the next time it
+//! is computed.
 //!
 //! **Published state only.** Everything that changes what
 //! other queries find (a claim, a pin, a revision's advance, an offer, an output slot, the
@@ -288,6 +289,13 @@ struct Pin {
     query: String,
 }
 
+impl Pin {
+    /// What it holds, whether its result is held or not: its key and its query.
+    fn bytes(&self) -> usize {
+        self.part.len() + self.query.len()
+    }
+}
+
 #[derive(Default)]
 struct State {
     entries: HashMap<Key, Entry>,
@@ -380,7 +388,8 @@ impl State {
     /// `capacity`; `None` if they can't be freed, or (`above`) only by evicting an entry
     /// ranked above it.
     fn victims(&self, bytes: usize, capacity: usize, above: Option<u64>) -> Option<Vec<Key>> {
-        let mut needed = (self.bytes + bytes).saturating_sub(capacity);
+        let pins: usize = self.pins.values().map(Pin::bytes).sum();
+        let mut needed = (self.bytes + pins + bytes).saturating_sub(capacity);
         let mut victims = Vec::new();
         for ((rank, _), key) in &self.ranking {
             if needed == 0 {
@@ -506,6 +515,8 @@ pub struct OutputSlot<'s> {
     _state: Admission<'s>,
     /// The key it was looked up by, made once.
     key: Key,
+    /// The key's charge to the request's memory, while the slot holds it.
+    _held: Reservation,
 }
 
 impl OutputSlot<'_> {
@@ -790,6 +801,7 @@ impl ResultCache {
         self: &Arc<Self>,
         token: Admission<'s>,
         part: Arc<[u8]>,
+        held: Reservation,
     ) -> CachedOutput<'s> {
         if !self.admits(token) {
             return CachedOutput::Off;
@@ -801,6 +813,7 @@ impl ResultCache {
                 cache: Arc::clone(self),
                 _state: token,
                 key,
+                _held: held,
             }),
         }
     }
@@ -1159,7 +1172,8 @@ mod tests {
     }
 
     fn output<'s>(cache: &Arc<ResultCache>, at: &'s Probe) -> CachedOutput<'s> {
-        cache.output(at.token(), Arc::clone(&at.part))
+        let held = Reservation::new(Arc::new(Budget::unlimited()));
+        cache.output(at.token(), Arc::clone(&at.part), held)
     }
 
     fn part(rows: usize) -> Part {
