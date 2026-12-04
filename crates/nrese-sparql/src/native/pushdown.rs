@@ -50,12 +50,17 @@ pub(super) fn changes_at(node: &GraphPattern) -> bool {
     )
 }
 
-/// `pattern` with its filters pushed down, in every sub-pattern.
-pub(super) fn push_filters(pattern: GraphPattern) -> GraphPattern {
-    let boxed = |pattern: Box<GraphPattern>| Box::new(push_filters(*pattern));
+/// What a filter's copies take, charged before they are made: `false` if refused. A
+/// conjunct whose copies are refused stays above, and the caller refuses the pattern.
+pub(super) type Charge<'c> = &'c dyn Fn(usize) -> bool;
+
+/// `pattern` with its filters pushed down, in every sub-pattern; their copies charged to
+/// `charge`.
+pub(super) fn push_filters(pattern: GraphPattern, charge: Charge<'_>) -> GraphPattern {
+    let boxed = |pattern: Box<GraphPattern>| Box::new(push_filters(*pattern, charge));
     match pattern {
         GraphPattern::Filter { expr, inner } => {
-            let mut pattern = push_filters(*inner);
+            let mut pattern = push_filters(*inner, charge);
             let mut kept = Vec::new();
             for conjunct in conjuncts(expr) {
                 if !movable(&conjunct) {
@@ -63,7 +68,7 @@ pub(super) fn push_filters(pattern: GraphPattern) -> GraphPattern {
                     continue;
                 }
                 let variables = expression_variables(&conjunct);
-                match sink(conjunct, &variables, pattern) {
+                match sink(conjunct, &variables, pattern, charge) {
                     Ok(pushed) => pattern = pushed,
                     Err(back) => {
                         let (conjunct, unchanged) = *back;
@@ -86,12 +91,12 @@ pub(super) fn push_filters(pattern: GraphPattern) -> GraphPattern {
             expression,
         } => {
             let left = boxed(left);
-            let mut right = push_filters(*right);
+            let mut right = push_filters(*right, charge);
             let mut kept = Vec::new();
             for conjunct in expression.map(conjuncts).unwrap_or_default() {
                 let variables = expression_variables(&conjunct);
                 if movable(&conjunct) && covers(&right, &variables) {
-                    right = place(conjunct, &variables, right);
+                    right = place(conjunct, &variables, right, charge);
                 } else {
                     kept.push(conjunct);
                 }
@@ -103,10 +108,16 @@ pub(super) fn push_filters(pattern: GraphPattern) -> GraphPattern {
             }
         }
         GraphPattern::Join { inputs } => GraphPattern::Join {
-            inputs: inputs.into_iter().map(push_filters).collect(),
+            inputs: inputs
+                .into_iter()
+                .map(|p| push_filters(p, charge))
+                .collect(),
         },
         GraphPattern::Union { inputs } => GraphPattern::Union {
-            inputs: inputs.into_iter().map(push_filters).collect(),
+            inputs: inputs
+                .into_iter()
+                .map(|p| push_filters(p, charge))
+                .collect(),
         },
         GraphPattern::Minus { left, right } => GraphPattern::Minus {
             left: boxed(left),
@@ -157,8 +168,13 @@ pub(super) fn push_filters(pattern: GraphPattern) -> GraphPattern {
 }
 
 /// `conjunct` placed in `pattern`: as deep as it may go, else on top.
-fn place(conjunct: Expression, variables: &[Variable], pattern: GraphPattern) -> GraphPattern {
-    sink(conjunct, variables, pattern).unwrap_or_else(|back| {
+fn place(
+    conjunct: Expression,
+    variables: &[Variable],
+    pattern: GraphPattern,
+    charge: Charge<'_>,
+) -> GraphPattern {
+    sink(conjunct, variables, pattern, charge).unwrap_or_else(|back| {
         let (expr, inner) = *back;
         GraphPattern::Filter {
             expr,
@@ -176,19 +192,28 @@ fn sink(
     conjunct: Expression,
     variables: &[Variable],
     pattern: GraphPattern,
+    charge: Charge<'_>,
 ) -> Result<GraphPattern, Unmoved> {
-    let placed = |inner: Box<GraphPattern>, conjunct| Box::new(place(conjunct, variables, *inner));
+    let placed =
+        |inner: Box<GraphPattern>, conjunct| Box::new(place(conjunct, variables, *inner, charge));
+    // A copy per input it goes into.
+    let copies =
+        |inputs: usize| charge(inputs.saturating_mul(Node::Expression(&conjunct).held_bytes()));
     match pattern {
         // Into every input that binds all its variables; above the join if none does.
         GraphPattern::Join { inputs } => {
-            if !inputs.iter().any(|input| covers(input, variables)) {
+            let into = inputs
+                .iter()
+                .filter(|input| covers(input, variables))
+                .count();
+            if into == 0 || !copies(into) {
                 return Err(Box::new((conjunct, GraphPattern::Join { inputs })));
             }
             Ok(GraphPattern::Join {
                 inputs: inputs
                     .into_iter()
                     .map(|input| match covers(&input, variables) {
-                        true => place(conjunct.clone(), variables, input),
+                        true => place(conjunct.clone(), variables, input, charge),
                         false => input,
                     })
                     .collect(),
@@ -207,31 +232,36 @@ fn sink(
             left: placed(left, conjunct),
             right,
         }),
+        GraphPattern::Union { inputs } if !copies(inputs.len()) => {
+            Err(Box::new((conjunct, GraphPattern::Union { inputs })))
+        }
         GraphPattern::Union { inputs } => Ok(GraphPattern::Union {
             inputs: inputs
                 .into_iter()
-                .map(|input| place(conjunct.clone(), variables, input))
+                .map(|input| place(conjunct.clone(), variables, input, charge))
                 .collect(),
         }),
         // Conjuncts that end at the same place make one filter: the executor reads the
         // value ranges of a filter directly above a basic graph pattern.
-        GraphPattern::Filter { expr, inner } => Ok(match sink(conjunct, variables, *inner) {
-            Ok(inner) => GraphPattern::Filter {
-                expr,
-                inner: Box::new(inner),
-            },
-            // Balanced (ADR-0012): thousands of conjuncts ending here, each added as
-            // `And(filter, conjunct)`, made a chain as deep as they were many.
-            Err(back) => {
-                let (conjunct, inner) = *back;
-                let mut all = conjuncts(expr);
-                all.push(conjunct);
-                GraphPattern::Filter {
-                    expr: Expression::balanced(all, Expression::And).expect("two conjuncts"),
+        GraphPattern::Filter { expr, inner } => {
+            Ok(match sink(conjunct, variables, *inner, charge) {
+                Ok(inner) => GraphPattern::Filter {
+                    expr,
                     inner: Box::new(inner),
+                },
+                // Balanced (ADR-0012): thousands of conjuncts ending here, each added as
+                // `And(filter, conjunct)`, made a chain as deep as they were many.
+                Err(back) => {
+                    let (conjunct, inner) = *back;
+                    let mut all = conjuncts(expr);
+                    all.push(conjunct);
+                    GraphPattern::Filter {
+                        expr: Expression::balanced(all, Expression::And).expect("two conjuncts"),
+                        inner: Box::new(inner),
+                    }
                 }
-            }
-        }),
+            })
+        }
         GraphPattern::Extend { inner, bindings }
             if bindings
                 .iter()
@@ -439,9 +469,13 @@ pub(crate) fn certain(pattern: &GraphPattern) -> Vec<Variable> {
 
 #[cfg(test)]
 mod tests {
+    use nrese_sparql_syntax::algebra::GraphPattern;
     use nrese_sparql_syntax::{Query, SparqlParser};
 
-    use super::push_filters;
+    /// Pushed down with room for every copy.
+    fn push_filters(pattern: GraphPattern) -> GraphPattern {
+        super::push_filters(pattern, &|_| true)
+    }
 
     /// The WHERE clause of `SELECT * WHERE { … }` after pushdown, as SPARQL.
     fn pushed(group: &str) -> String {
@@ -528,6 +562,16 @@ mod tests {
             pushed("{ ?a :p ?c } UNION { ?a :q ?b } FILTER(?c = :x)"),
             written("{ ?a :p ?c FILTER(?c = :x) } UNION { ?a :q ?b FILTER(?c = :x) }")
         );
+    }
+
+    /// A filter of two parts over a UNION of ten branches goes into each of them, its
+    /// copies charged.
+    #[test]
+    fn a_filter_goes_into_every_branch_of_a_many_branch_union() {
+        let filter = "FILTER(?a > 3 && REGEX(?b, \"^x\"))";
+        let branches = vec!["{ ?a :p ?b }"; 10].join(" UNION ");
+        let each = vec![format!("{{ ?a :p ?b {filter} }}"); 10].join(" UNION ");
+        assert_eq!(pushed(&format!("{branches} {filter}")), written(&each));
     }
 
     #[test]

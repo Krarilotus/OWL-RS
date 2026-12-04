@@ -598,7 +598,7 @@ pub(crate) fn delete_insert(
     ctx.draws = pattern.find(&mut pushdown::draw);
     let pattern = match as_written {
         true => pattern.clone(),
-        false => optimise(pattern.clone(), &mut Vec::new(), &ctx),
+        false => optimise(pattern.clone(), &mut Vec::new(), &ctx)?,
     };
     ctx.check_scoped_operators(&pattern)?;
     let solutions = ctx.eval(&pattern)?;
@@ -805,7 +805,7 @@ fn native_pattern<'q>(
     let pattern = if ctx.as_written {
         pattern
     } else {
-        optimised(pattern, &mut rewrites, ctx)
+        optimised(pattern, &mut rewrites, ctx)?
     };
     // ASK needs one solution: LIMIT 1 lets the evaluation stop at it.
     let pattern = match form {
@@ -874,25 +874,33 @@ fn optimise(
     pattern: GraphPattern,
     fired: &mut Vec<&'static str>,
     ctx: &Context<'_>,
-) -> GraphPattern {
-    optimised(Cow::Owned(pattern), fired, ctx).into_owned()
+) -> Result<GraphPattern, BudgetExceeded> {
+    optimised(Cow::Owned(pattern), fired, ctx).map(Cow::into_owned)
 }
 
-/// [`optimise`], copying a borrowed pattern only where a pass changes it.
+/// [`optimise`], copying a borrowed pattern only where a pass changes it. The copies of a
+/// filter pushed down are the query's to hold, charged to its budget before they are made.
 fn optimised<'q>(
     mut pattern: Cow<'q, GraphPattern>,
     fired: &mut Vec<&'static str>,
     ctx: &Context<'_>,
-) -> Cow<'q, GraphPattern> {
+) -> Result<Cow<'q, GraphPattern>, BudgetExceeded> {
     use nrese_sparql_syntax::visit::Node;
     let pays = |side: &crate::plan::Plan, keys: &[Variable]| ctx.pre_aggregation_pays(side, keys);
     let eager = |pattern: &GraphPattern| crate::plan::eager_aggregation_where(pattern, &pays);
+    let refused = Cell::new(None);
+    let charge = |bytes: usize| {
+        ctx.budget
+            .charge(bytes)
+            .map_err(|e| refused.set(Some(e)))
+            .is_ok()
+    };
     type Pass<'p> = &'p dyn Fn(&GraphPattern) -> GraphPattern;
     let passes: [(&'static str, Pass<'_>); 3] = [
         ("join-groups", &crate::plan::rewrite),
         ("eager-aggregation", &eager),
         ("filter-pushdown", &|pattern| {
-            pushdown::push_filters(pattern.clone())
+            pushdown::push_filters(pattern.clone(), &charge)
         }),
     ];
     // Whether a pattern with this node in it is one the pass can change, in the passes' order.
@@ -928,7 +936,7 @@ fn optimised<'q>(
             found = shapes(&pattern);
         }
     }
-    pattern
+    refused.take().map_or(Ok(pattern), Err)
 }
 
 #[cfg(test)]

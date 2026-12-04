@@ -39,7 +39,7 @@ fn optimised(
     adapt(&mut pattern);
     let mut fired = Vec::new();
     PASSES_RUN.set(0);
-    optimise(pattern, &mut fired, &ctx);
+    optimise(pattern, &mut fired, &ctx).unwrap();
     (fired, PASSES_RUN.get())
 }
 
