@@ -3170,7 +3170,8 @@ impl StoreService {
             .running
             .register(prepared.text(), prepared.origin(), cancellation);
         let scope = crate::ReadScope::of(prepared.access().cloned());
-        let adds = |all: bool, op| StoreResult::Ok(all && adds_only(op, memory)?);
+        let shared = || self.settings.runtime.query_memory();
+        let adds = |all: bool, op| StoreResult::Ok(all && adds_only(op, shared())?);
         let deletes = !pending.ops.iter().try_fold(true, adds)?;
         let memory = memory.clone();
         // Announced on the committed view, as outside a transaction: what the transaction
@@ -4301,8 +4302,12 @@ fn withholds_certification(prepared: &PreparedQuery) -> bool {
 
 /// Whether `op` only adds statements: an Add, or an update of `INSERT DATA` alone as it
 /// parses without the store's prefixes (one that needs them counts as one that may delete).
-/// Parsed charged to `memory`, whose refusal is the request's.
-fn adds_only(op: &crate::StatementOp, memory: &nrese_exec::Envelope) -> StoreResult<bool> {
+/// Parsed charged within `shared`, the budget the requests share, to an envelope of its own
+/// dropped when it returns: never the reading query's.
+fn adds_only(
+    op: &crate::StatementOp,
+    shared: Option<std::sync::Arc<nrese_exec::SharedBudget>>,
+) -> StoreResult<bool> {
     use nrese_sparql_syntax::GraphUpdateOperation as Op;
     let update = match op {
         crate::StatementOp::Add { .. } => return Ok(true),
@@ -4310,7 +4315,7 @@ fn adds_only(op: &crate::StatementOp, memory: &nrese_exec::Envelope) -> StoreRes
         _ => return Ok(false),
     };
     let insert = |op: &Op| matches!(op, Op::InsertData { .. });
-    let charge = crate::query_executor::ParseCharge::on(memory);
+    let charge = crate::query_executor::ParseCharge::on(&nrese_exec::Envelope::exact(None, shared));
     match nrese_sparql_syntax::SparqlParser::charged(charge).parse_update(update) {
         Ok(parsed) => Ok(parsed.operations.iter().all(insert)),
         Err(error) if error.memory_refusal().is_some() => Err(parse_error(error)),

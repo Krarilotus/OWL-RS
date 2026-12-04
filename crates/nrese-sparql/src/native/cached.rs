@@ -193,11 +193,16 @@ impl Context<'_> {
             return self.eval_operator(pattern);
         }
         // The key writes the pattern out, and is held while the part is evaluated: weighed
-        // and charged before it is written, twice over for its growth.
+        // and charged before it is written, twice over for its growth. Without room for it,
+        // the part is evaluated without the cache, as a whole answer is; a pin is refused.
         let mut key_held = nrese_exec::Reservation::new(Arc::clone(&self.budget));
         let weight = nrese_sparql_syntax::visit::Node::Pattern(pattern).held_bytes();
-        let charged = key_held.charge(weight.saturating_mul(2));
-        charged.map_err(QueryEvaluationError::from)?;
+        if let Err(refused) = key_held.charge(weight.saturating_mul(2)) {
+            return match pin {
+                Some(_) => Err(QueryEvaluationError::from(refused).into()),
+                None => self.eval_operator(pattern),
+            };
+        }
         let Some((key, vars)) = self.cache_key(scope, pattern) else {
             if pin.is_some() {
                 return Err(QueryEvaluationError::Argument(
