@@ -359,10 +359,11 @@ build)
     echo "layout $L: the timed tools linked with --shuffle-sections=.text*=$L" >> "$lpart/BUILD.txt"
     (cd "$lpart" && find release -type f | sort | xargs sha256sum > SHA256SUMS)
     { build_identity "$at" "$L"; echo "linker $lld"; } > "$lpart/IDENTITY"
-    # Every relinked tool layout 1 has; only cmp's 1 says the files differ: 0 is the same file, 2 an
-    # unreadable or missing one.
+    # Every relinked tool: the perf lab and the server always, the DL examples where the revision has
+    # them (its layout 1 lacks them only then); only cmp's 1 says the files differ: 0 is the same
+    # file, 2 an unreadable or missing one.
     for tool in examples/perf_lab examples/tableau_consistency examples/context_classify examples/classify nrese-server; do
-      [ -e "$bin/release/$tool" ] || continue
+      case $tool in examples/perf_lab | nrese-server) ;; *) [ -e "$bin/release/$tool" ] || continue ;; esac
       cmp -s "$bin/release/$tool" "$lpart/release/$tool"
       [ $? -eq 1 ] || { log "layout $L of $rev: $tool is not shown to differ from layout 1's"; exit 1; }
     done

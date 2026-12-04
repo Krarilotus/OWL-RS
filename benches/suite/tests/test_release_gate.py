@@ -693,29 +693,30 @@ class Rounds(unittest.TestCase):
         1's timed binaries (a build script that copied it), one missing a timed side, and one declaring a
         side round 1 timed apart as another's build confirm no loss; a round 2 that moved every timed
         binary of every side does."""
-        server, classify = "release/nrese-server", "release/examples/classify"
+        tools = [f"release/examples/{t}" for t in ("perf_lab", "tableau_consistency", "context_classify", "classify")]
+        tools.append("release/nrese-server")
 
-        def built(layout, server_of, classify_of, sides=tuple(REVS)):
-            # A report's recorded builds (verified_binary_hashes), given here so the rounds read the same
-            # to a reporter from before the check, which records none.
-            return {s: {str(layout): {"release/examples/perf_lab": s * 8 if layout == 1 else f"{s}{layout}",
-                                      server: f"{s}-server-{server_of}", classify: f"{s}-classify-{classify_of}"}}
-                    for s in sides}
+        def built(layout, kept=(), sides=tuple(REVS)):
+            # A report's recorded builds (verified_binary_hashes), given here so the rounds read the same to
+            # a reporter from before the check, which records none. A tool in `kept` is layout 1's file.
+            return {s: {str(layout): {t: f"{s}-{t}-l{1 if t in kept else layout}" for t in tools}} for s in sides}
 
         def recorded(summary, hashes):
             return {**summary, "verified_binary_hashes": hashes}
 
-        first = recorded(self.round_(1.08), built(1, "l1", "l1"))
-        moved = recorded(self.round_(1.08, 1), built(2, "l2", "l2"))
+        first = recorded(self.round_(1.08), built(1))
+        moved = recorded(self.round_(1.08, 1), built(2))
         self.assertIn("**confirmed loss**", gate_module.verdict([first, moved], self.W3C, self.GUARDS)[1])
-        plain = self.round_(1.08, 1, layouts=[1, 1])
+        plain = recorded(self.round_(1.08, 1, layouts=[1, 1]), built(1))
         older = {k: v for k, v in self.round_(1.08, 1).items() if k != "verified_binary_hashes"}
-        copied = recorded(self.round_(1.08, 1), built(2, "l1", "l2"))
-        kept = recorded(self.round_(1.08, 1), built(2, "l2", "l1"))
-        missing = recorded(self.round_(1.08, 1), built(2, "l2", "l2", sides=("cand", "base")))
+        copied = recorded(self.round_(1.08, 1), built(2, kept=("release/nrese-server",)))
+        kept = recorded(self.round_(1.08, 1), built(2, kept=("release/examples/classify",)))
+        missing = recorded(self.round_(1.08, 1), built(2, sides=("cand", "base")))
         folded = {**missing, "baselines": {**missing["baselines"], "main": REVS["base"]}}
+        # Plain builds, the round declaring a gate of two layouts, which rotates and so would ask nothing here.
+        rotating = {**plain, "context": {**plain["context"], "layouts": 2}}
         for name, second in (("plain", plain), ("older", older), ("server copied", copied), ("classifier copied", kept),
-                             ("side missing", missing), ("side folded", folded)):
+                             ("side missing", missing), ("side folded", folded), ("layouts changed", rotating)):
             with self.subTest(name):
                 word, text = gate_module.verdict([first, second], self.W3C, self.GUARDS)
                 self.assertNotIn("confirmed loss", text)

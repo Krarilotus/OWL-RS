@@ -1219,6 +1219,12 @@ def confirmation_round_errors(parts: list[list[dict]]) -> list[str]:
     def sides_of(report: dict) -> tuple:
         return (report.get("candidate") or {}).get("revision"), report.get("baselines") or {}
 
+    def layouts_of(report: dict):
+        try:
+            return int((report.get("context") or {}).get("layouts", 1) or 1)
+        except (TypeError, ValueError):
+            return None
+
     errors = []
     for rounds in parts:
         first = rounds[0].get("verified_binary_hashes") or {}
@@ -1229,7 +1235,13 @@ def confirmation_round_errors(parts: list[list[dict]]) -> list[str]:
             built = report.get("verified_binary_hashes") or {}
             found = confirmation_layout_errors(ctx, built)
             errors += found
-            if found or int(ctx.get("round", 0) or 0) < 1 or int(ctx.get("layouts", 1) or 1) > 1:
+            if found or int(ctx.get("round", 0) or 0) < 1:
+                continue
+            # The gate's mode is round 1's: a confirmation that declares another layout count is no confirmation.
+            if layouts_of(report) != layouts_of(rounds[0]):
+                errors.append(f"confirmation round {ctx['round']}: its layout count is not round 1's")
+                continue
+            if layouts_of(rounds[0]) != 1:
                 continue
             if sides_of(report) != sides_of(rounds[0]):
                 errors.append(f"confirmation round {ctx['round']}: its candidate and baselines are not round 1's")
