@@ -224,7 +224,7 @@ impl PreparedQuery {
                 },
             },
         };
-        let charge = charge.and_then(|charge| std::sync::Arc::into_inner(charge));
+        let charge = charge.and_then(std::sync::Arc::into_inner);
         let charge = charge.map(|charge| charge.0.into_inner().unwrap_or_else(|p| p.into_inner()));
         let (dataset, model, inference_scope) = if request.inference_scope_dataset {
             let (dataset, scope) = scoped_dataset(request, &mut query)?;

@@ -569,8 +569,9 @@ mod tests {
     #[test]
     fn a_filter_goes_into_every_branch_of_a_many_branch_union() {
         let filter = "FILTER(?a > 3 && REGEX(?b, \"^x\"))";
-        let branches = vec!["{ ?a :p ?b }"; 10].join(" UNION ");
-        let each = vec![format!("{{ ?a :p ?b {filter} }}"); 10].join(" UNION ");
+        let branches = ["{ ?a :p ?b }"; 10].join(" UNION ");
+        let one = format!("{{ ?a :p ?b {filter} }}");
+        let each = [one.as_str(); 10].join(" UNION ");
         assert_eq!(pushed(&format!("{branches} {filter}")), written(&each));
     }
 
