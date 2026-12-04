@@ -3605,7 +3605,9 @@ def verdict(timed: list[dict], w3c: dict, guards: dict, policy: Policy = NO_POLI
     `undecided`; this gate bounds none); False NOT PASSED."""
     parts = rounds_of(timed)
     if errors := round_input_errors(parts) + confirmation_round_errors(parts):
-        return False, "# Release verdict\n\n" + "\n".join(f"- {e}" for e in errors) + "\n\n**NOT PASSED**\n"
+        # What binding found is named too: a round that differs from round 1 may be another candidate's.
+        lines = [f"- {e}" for e in errors] + [f"- **not the candidate's**: {e}" for e in evidence or []]
+        return False, "# Release verdict\n\n" + "\n".join(lines) + "\n\n**NOT PASSED**\n"
     d = decide(parts)
     lines = ["# Release verdict", "",
              f"Family: {d['m']} hypotheses declared (case x series or metric x baseline, every timed part); "
