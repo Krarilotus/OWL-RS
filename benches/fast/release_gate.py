@@ -1203,6 +1203,14 @@ def confirmation_layout_errors(context: dict, verified_binaries: dict) -> list[s
             for side, by_layout in sorted(verified_binaries.items()) if set(by_layout) != {want}]
 
 
+def confirmation_round_errors(parts: list[list[dict]]) -> list[str]:
+    """confirmation_layout_errors() for every confirmation report of a release gate, from the builds it
+    recorded, before any round is combined: a report its own check refused, or one written by a harness
+    that predates the check (no builds recorded), confirms nothing. Landing rounds keep the plain build."""
+    return [e for rounds in parts for report in rounds if not report.get("landing")
+            for e in confirmation_layout_errors(report.get("context") or {}, report.get("verified_binary_hashes") or {})]
+
+
 def gate(passes: list[dict], sides: dict[str, str], candidate: str, required: list[str], harness: str,
          min_blocks: int = CAMPAIGN_BLOCKS, diagnostic: bool = False, not_run: dict | None = None,
          catalog: list[dict] | None = None, elsewhere: dict | None = None,
@@ -1261,6 +1269,8 @@ def gate(passes: list[dict], sides: dict[str, str], candidate: str, required: li
     verified_binaries: dict = {}
     summary["errors"] += provenance_errors(passes, sides, harness, planned, host_errors=host_provenance,
                                            verified_binaries=verified_binaries)
+    # Kept in every report: verdict() and the next confirmation decide a confirmation's layout from it again.
+    summary["verified_binary_hashes"] = verified_binaries
     if confirm_layout:
         summary["errors"] += confirmation_layout_errors(context or {}, verified_binaries)
     # Sides that ran one build compare nothing (D16-593): a round of a build against itself reads "no
@@ -3387,7 +3397,6 @@ CONFIRM_BLOCKS = (2, 30)  # blocks of a confirmation round: its cases' calibrate
 # row is flagged twice only when its loss shows on both, never on one build's code placement alone
 # (benches/PROTOCOL.md §5).
 CONFIRM_LAYOUT = 2
-CONFIRM_BUILD_MIN = 12  # minutes of one revision's layout-2 build on a timed host (planning only)
 
 
 def landing_screen_cases(report: dict) -> list[str]:
@@ -3437,7 +3446,7 @@ def landing_round_two(out: Path) -> None:
 def confirm_job(rounds: list[dict], checkout: str, measure: dict | None = None) -> dict | None:
     """The next round's fleet job for one timed part: the cases of its pending hypotheses, each
     for its calibrated blocks (measure.toml), layouts rotating; None when nothing is pending."""
-    if errors := round_input_errors([rounds]):
+    if errors := round_input_errors([rounds]) + confirmation_round_errors([rounds]):
         raise SystemExit("confirmation refused: " + ", ".join(errors))
     pending = decide([rounds])["pending"]
     if not pending:
@@ -3468,7 +3477,8 @@ def confirm_job(rounds: list[dict], checkout: str, measure: dict | None = None) 
     # One layout in round 1: this round builds each timed revision's layout 2 there (layout 1 is there from
     # round 1, so only layout 2 is built) and times every block on it. Several layouts: they keep rotating.
     timed_revs = list(dict.fromkeys(revs.values()))
-    builds = ([["bash", "-c", f'GATE_LAYOUTS={CONFIRM_LAYOUT} bash scripts/release-gate.sh build "$1"',
+    rev = checkout_rev(checkout, revs["cand"], harness)
+    builds =([["bash", "-c", f'GATE_LAYOUTS={CONFIRM_LAYOUT} bash scripts/release-gate.sh build "$1"',
                 f"build-layout-{CONFIRM_LAYOUT}", rev] for rev in timed_revs] if layouts == 1 else [])
     layout_of = (lambda b: CONFIRM_LAYOUT) if layouts == 1 else (lambda b: block_layout(b, layouts))
     env = {"GATE_NAME": ctx.get("gate_name") or f"gate-v2-{revs['cand'][:8]}", "GATE_HOST": ctx.get("host", ""),
@@ -3477,7 +3487,7 @@ def confirm_job(rounds: list[dict], checkout: str, measure: dict | None = None) 
            **({"GATE_LAYOUTS": str(layouts)} if layouts > 1 else {})}
     return overlay_job({"id": name, "group": "release", "kind": "owlrs.timed", "class": "exclusive",
             "priority_class": "merge-gate", "env": env,
-            "est_min": round(n * (seconds / 60 + 2) + 5 + CONFIRM_BUILD_MIN * len(builds)), "stall_after_min": 60,
+            "est_min": round(n * (seconds / 60 + 2) + 5 + BUILD_MIN * len(builds)), "stall_after_min": 60,
             "steps": [[*gate_, "plan-cases", ",".join(cases)]] + builds
             + [block_step(gate_, b, harness, layout_of(b), None, revs) for b in range(1, n + 1)]
             + [[*gate_, "report", harness, f"cand={revs['cand']}", *(f"{s}={r}" for s, r in first["baselines"].items())],
@@ -3485,8 +3495,9 @@ def confirm_job(rounds: list[dict], checkout: str, measure: dict | None = None) 
             "requires": {"hosts": [ctx["host"]], "roles": TIMING_ROLES, "os": "linux", "cores": 16,
                          "ram_gb": ctx.get("ram_gb", 24)},
             "pin_reason": "a confirmation round runs on its first round's host: its builds there, its floor, its rounds combined",
-            "inputs": [{"name": "checkout", "source": {"git": checkout,
-                                                       "rev": checkout_rev(checkout, revs["cand"], harness)}}]}, overlay)
+            # Its builds need every timed revision and measurement commit, as round 1's did (side_inputs()).
+            "inputs": [{"name": "checkout", "source": {"git": checkout, "rev": rev}}]
+            + (side_inputs(checkout, rev, timed_revs) if builds else [])}, overlay)
 
 
 def known_lines(timed: list[dict], policy: Policy) -> tuple[list[str], list[str]]:
@@ -3538,7 +3549,7 @@ def verdict(timed: list[dict], w3c: dict, guards: dict, policy: Policy = NO_POLI
     None UNDECIDED, nothing else blocks and a timed row is neither confirmed nor bounded (decide()'s
     `undecided`; this gate bounds none); False NOT PASSED."""
     parts = rounds_of(timed)
-    if errors := round_input_errors(parts):
+    if errors := round_input_errors(parts) + confirmation_round_errors(parts):
         return False, "# Release verdict\n\n" + "\n".join(f"- {e}" for e in errors) + "\n\n**NOT PASSED**\n"
     d = decide(parts)
     lines = ["# Release verdict", "",
@@ -4257,7 +4268,7 @@ def main() -> int:
             if job:
                 out = args.out or hosts_registry.jobs_dir()
                 path = hosts_registry.write_job(out / f"{job['id']}.toml", toml_job(job), args.checkout, [job])
-                print(f"  {path}: {len(job['steps']) - 3} blocks, est {job['est_min']} min")
+                print(f"  {path}: {sum(s[2] == 'block' for s in job['steps'])} blocks, est {job['est_min']} min")
         return 0
     if args.command == "jobs":
         rev = lambda r: subprocess.run(["git", "-C", args.checkout, "rev-parse", r], capture_output=True,  # noqa: E731

@@ -497,6 +497,8 @@ class Rounds(unittest.TestCase):
     GUARDS = {"passed": True, "errors": [], "guards": 81}
 
     def round_(self, factor, k=0, **kw):
+        if k:  # a confirmation round times every side's layout-2 build (PROTOCOL.md §5)
+            kw.setdefault("layouts", [2, 2])
         return run_gate(passes(slower(factor), **kw), context={**CONTEXT, "round": k})
 
     def test_a_loss_needs_two_rounds_and_the_family_s_holm(self):
@@ -510,9 +512,7 @@ class Rounds(unittest.TestCase):
             job = gate_module.confirm_job([first], "C:/repo")
         self.assertEqual((job["id"], job["requires"]["hosts"]), ("rg-cccccccc-confirm", ["timed-host"]))
         self.assertEqual(job["steps"][0][2:], ["plan-cases", "lab-olympics"])
-        middle = job["steps"][1:-2]  # each timed revision's layout-2 build, then the blocks
-        self.assertEqual([s[3] for s in middle[:3]], ["build-layout-2"] * 3)
-        self.assertEqual({s[2] for s in middle[3:]}, {"block"})
+        self.assertEqual({s[2] for s in job["steps"][1:-2] if s[:2] != ["bash", "-c"]}, {"block"})
         confirmed, text = gate_module.verdict([first, self.round_(1.08, 1)], self.W3C, self.GUARDS)
         self.assertIs(confirmed, False)
         self.assertIn("**confirmed loss**: lab-olympics against base: time/q06", text)
@@ -684,6 +684,21 @@ class Rounds(unittest.TestCase):
         self.assertEqual({s[5] for s in blocks}, {"2"})
         self.assertEqual(steps[0][2], "plan-cases")
         self.assertLess(max(steps.index(s) for s in builds), min(steps.index(s) for s in blocks))
+
+    def test_the_verdict_takes_no_confirmation_from_a_plain_build_round(self):
+        """Spec (benches/PROTOCOL.md §5, confirmation rounds): the verdict refuses a confirmation round
+        whose passes didn't verify every side's layout-2 build before any round is combined, whatever
+        its own report said: a round 2 timed on the plain builds (its report's check off), or one whose
+        report records no builds (a harness from before the check), confirms no loss."""
+        first = self.round_(1.08)
+        plain = self.round_(1.08, 1, layouts=[1, 1])
+        older = {k: v for k, v in self.round_(1.08, 1).items() if k != "verified_binary_hashes"}
+        for name, second in (("plain", plain), ("older", older)):
+            with self.subTest(name):
+                word, text = gate_module.verdict([first, second], self.W3C, self.GUARDS)
+                self.assertNotIn("confirmed loss", text)
+                self.assertIs(word, False)
+                self.assertIn("confirmation round 1", text)
 
     def test_a_confirmation_round_that_timed_the_plain_build_is_refused(self):
         """Spec (benches/PROTOCOL.md §5, confirmation rounds): a release gate's confirmation round

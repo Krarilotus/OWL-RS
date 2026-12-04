@@ -374,12 +374,14 @@ arises, the same for every side:
   on top of address randomisation). `probes/gate-power.py layout` splits each series' variance,
   per revision, into the layouts' and the rest's.
 - *A confirmation runs another layout.* A gate of one layout times round 1 on the plain build and
-  its confirmation rounds on every side's layout 2, which the confirmation builds first: a row is
-  flagged in two consecutive rounds only when its loss shows on the plain builds and again on
-  builds whose code sits elsewhere, never on one build's placement alone (a candidate's change
-  moves its placement too). The report refuses a confirmation round whose passes didn't verify
-  every side's layout-2 build (`release_gate.py confirmation_layout_errors`); `release-gate.sh
-  build` refuses a layout 2 byte-identical to layout 1. With a confirmation of a few blocks, Holm
+  its confirmation rounds on every side's layout 2 (the timed tools and the server), which the
+  confirmation builds first: a row flagged in rounds 1 and 2 shows its loss on the plain builds
+  and again on builds whose code sits elsewhere, never on one build's placement alone (a
+  candidate's change moves its placement too). A third round reuses layout 2. A confirmation
+  round whose passes didn't verify every side's layout-2 build is refused by its report and
+  again by the verdict, before any round is combined (`release_gate.py
+  confirmation_layout_errors`); `release-gate.sh build` refuses a layout 2 whose perf lab or
+  server is byte-identical to layout 1's. With a confirmation of a few blocks, Holm
   over the whole family confirms little on its own: the rows flagged in both rounds, each
   round's interval wholly on the loss side, are what the gate's list shows.
 - *Builds are what they say* (`scripts/lib/gate-publish.sh`). The linker is the toolchain's own
