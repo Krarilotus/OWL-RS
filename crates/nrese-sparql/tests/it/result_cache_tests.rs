@@ -74,7 +74,7 @@ fn random_commit(engine: &Engine, rng: &mut Rng) {
 
 /// A part whose cache key the query's memory has no room for is evaluated without the
 /// cache: near the least memory that answers the query without a cache, it is answered the
-/// same with one.
+/// same with one, and the request's memory isn't marked as having limited the answer.
 #[test]
 fn a_part_whose_key_has_no_room_is_answered_as_without_the_cache() {
     let engine = Engine::new(EngineConfig::default()).unwrap();
@@ -87,28 +87,32 @@ fn a_part_whose_key_has_no_room_is_answered_as_without_the_cache() {
          FILTER(STR(?o) != \"{long}\") }}"
     );
     let (query, snapshot) = (parse(&text), engine.snapshot());
+    // The rows, and whether the request's memory was marked as limiting them.
     let answer = |cache: Option<Arc<ResultCache>>, limit| {
+        let memory = nrese_exec::Envelope::new(Some(limit), None);
         let options = QueryOptions {
             result_cache: cache,
             resources: nrese_sparql::Resources {
-                memory: nrese_exec::Envelope::new(Some(limit), None),
+                memory: memory.clone(),
                 ..nrese_sparql::Resources::default()
             },
             ..QueryOptions::default()
         };
-        match evaluate_query(&snapshot, &query, &options).ok()? {
-            QueryResults::Solutions(solutions) => solutions.collect::<Result<Vec<_>, _>>().ok(),
+        let rows = match evaluate_query(&snapshot, &query, &options) {
+            Ok(QueryResults::Solutions(rows)) => rows.collect::<Result<Vec<_>, _>>().ok(),
             _ => None,
-        }
+        };
+        (rows, memory.refused())
     };
     let mut limits = (1..=100).map(|i| i * 20_000);
-    let least = limits.find(|&limit| answer(None, limit).is_some());
+    let least = limits.find(|&limit| answer(None, limit).0.is_some());
     // Room for the inner parts' small keys, not for the whole pattern's (its literal twice).
     let limit = least.expect("answered within 2 MB without a cache") + 50_000;
     let cache = Arc::new(ResultCache::new(64 << 20).admitting_all());
     let without = answer(None, limit);
     assert_eq!(answer(Some(cache), limit), without, "within {limit} bytes");
-    assert_eq!(without.map(|rows| rows.len()), Some(1));
+    let (rows, refused) = without;
+    assert_eq!((rows.map(|rows| rows.len()), refused), (Some(1), false));
 }
 
 #[test]

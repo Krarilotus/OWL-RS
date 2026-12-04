@@ -277,6 +277,24 @@ fn find<'a, T>(
     None
 }
 
+/// What a copy of `t` takes: its slot and the text of its terms.
+pub fn triple_bytes(t: &TriplePattern) -> usize {
+    fn term(term: &TermPattern) -> usize {
+        match term {
+            TermPattern::NamedNode(n) => n.heap_bytes(),
+            TermPattern::BlankNode(b) => b.heap_bytes(),
+            TermPattern::Literal(l) => l.heap_bytes(),
+            TermPattern::Variable(v) => v.as_str().len(),
+            TermPattern::Triple(t) => triple_bytes(t),
+        }
+    }
+    let predicate = match &t.predicate {
+        NamedNodePattern::NamedNode(n) => n.heap_bytes(),
+        NamedNodePattern::Variable(v) => v.as_str().len(),
+    };
+    size_of::<TriplePattern>() + term(&t.subject) + predicate + term(&t.object)
+}
+
 impl Node<'_> {
     /// What a copy of this node takes, its sub-nodes included ([`Self::own_bytes`]).
     pub fn held_bytes(self) -> usize {
@@ -292,22 +310,6 @@ impl Node<'_> {
     /// What a copy of this node takes without its sub-nodes: its slot, the triple patterns
     /// and rows it holds, and the text of its terms and names.
     pub fn own_bytes(self) -> usize {
-        fn term(term: &TermPattern) -> usize {
-            match term {
-                TermPattern::NamedNode(n) => n.heap_bytes(),
-                TermPattern::BlankNode(b) => b.heap_bytes(),
-                TermPattern::Literal(l) => l.heap_bytes(),
-                TermPattern::Variable(v) => v.as_str().len(),
-                TermPattern::Triple(t) => triple(t),
-            }
-        }
-        fn triple(t: &TriplePattern) -> usize {
-            let predicate = match &t.predicate {
-                NamedNodePattern::NamedNode(n) => n.heap_bytes(),
-                NamedNodePattern::Variable(v) => v.as_str().len(),
-            };
-            size_of::<TriplePattern>() + term(&t.subject) + predicate + term(&t.object)
-        }
         fn ground(term: &GroundTerm) -> usize {
             match term {
                 GroundTerm::NamedNode(n) => n.heap_bytes(),
@@ -320,7 +322,7 @@ impl Node<'_> {
         }
         match self {
             Node::Pattern(GraphPattern::Bgp { patterns }) => {
-                size_of::<GraphPattern>() + patterns.iter().map(triple).sum::<usize>()
+                size_of::<GraphPattern>() + patterns.iter().map(triple_bytes).sum::<usize>()
             }
             Node::Pattern(GraphPattern::Values { bindings, .. }) => {
                 let terms =
