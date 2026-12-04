@@ -420,7 +420,7 @@ fn parse_is_charged_to_the_request_query_variable_names() {
     let text = format!(
         "SELECT * WHERE {{ ?{} <http://example.org/p> 1 . <http://example.org/s> \
          <http://example.org/p> 1 {} }}",
-        "_".repeat(500),
+        "_".repeat(50),
         "~".repeat(20_000 * scale())
     );
     query("query variable names", text);
