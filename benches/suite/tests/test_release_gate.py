@@ -704,7 +704,16 @@ class Rounds(unittest.TestCase):
         for side in REVS:
             missing["verified_binary_hashes"][side]["2"][server] = f"{side}-server-l2"
         del missing["verified_binary_hashes"]["main"]
-        for name, second in (("plain", plain), ("older", older), ("server copied", copied), ("side missing", missing)):
+        folded = copy.deepcopy(missing)  # main declared as base's build, though round 1 timed it apart
+        folded["baselines"] = {**folded["baselines"], "main": REVS["base"]}
+        classify = "release/examples/classify"
+        for side in REVS:
+            first["verified_binary_hashes"][side]["1"][classify] = f"{side}-classify-l1"
+        kept = self.round_(1.08, 1)
+        for side in REVS:
+            kept["verified_binary_hashes"][side]["2"].update({server: f"{side}-server-l2", classify: f"{side}-classify-l1"})
+        for name, second in (("plain", plain), ("older", older), ("server copied", copied), ("side missing", missing),
+                             ("side folded", folded), ("classifier copied", kept)):
             with self.subTest(name):
                 word, text = gate_module.verdict([first, second], self.W3C, self.GUARDS)
                 self.assertNotIn("confirmed loss", text)

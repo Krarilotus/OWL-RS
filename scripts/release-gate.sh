@@ -347,7 +347,8 @@ build)
       (cd "$src" && RUSTFLAGS=$(layout_flags "$L") \
          bash scripts/cargo-guarded.sh build --release --locked --quiet -p "$crate" --example "$example") \
         || { log "build of $example, layout $L, failed at $rev"; exit 1; }
-      cp "$CARGO_TARGET_DIR/release/examples/$example" "$lpart/release/examples/"
+      cp "$CARGO_TARGET_DIR/release/examples/$example" "$lpart/release/examples/" \
+        || { log "build $rev, layout $L: $example not copied"; exit 1; }
     done
     (cd "$src" && RUSTFLAGS=$(layout_flags "$L") bash scripts/cargo-guarded.sh build --release --locked --quiet -p nrese-server) \
       || { log "build of nrese-server, layout $L, failed at $rev"; exit 1; }
@@ -358,8 +359,10 @@ build)
     echo "layout $L: the timed tools linked with --shuffle-sections=.text*=$L" >> "$lpart/BUILD.txt"
     (cd "$lpart" && find release -type f | sort | xargs sha256sum > SHA256SUMS)
     { build_identity "$at" "$L"; echo "linker $lld"; } > "$lpart/IDENTITY"
-    # Only cmp's 1 says the files differ: 0 is the same file, 2 an unreadable or missing one.
-    for tool in examples/perf_lab nrese-server; do
+    # Every relinked tool layout 1 has; only cmp's 1 says the files differ: 0 is the same file, 2 an
+    # unreadable or missing one.
+    for tool in examples/perf_lab examples/tableau_consistency examples/context_classify examples/classify nrese-server; do
+      [ -e "$bin/release/$tool" ] || continue
       cmp -s "$bin/release/$tool" "$lpart/release/$tool"
       [ $? -eq 1 ] || { log "layout $L of $rev: $tool is not shown to differ from layout 1's"; exit 1; }
     done

@@ -1203,16 +1203,22 @@ def confirmation_layout_errors(context: dict, verified_binaries: dict) -> list[s
             for side, by_layout in sorted(verified_binaries.items()) if set(by_layout) != {want}]
 
 
-PLACED_TOOLS = ("release/examples/perf_lab", "release/nrese-server")  # the timed binaries a layout shuffles
+# The timed binaries a layout shuffles (release-gate.sh build, layouts 2..K), as release paths.
+PLACED_TOOLS = tuple(f"release/examples/{t}" for t in ("perf_lab", "tableau_consistency", "context_classify",
+                                                       "classify")) + ("release/nrese-server",)
 
 
 def confirmation_round_errors(parts: list[list[dict]]) -> list[str]:
     """For every confirmation report of a release gate, before any round is combined, decided from the
-    builds the reports recorded, whatever harness or build script wrote them: confirmation_layout_errors(),
-    every timed side present (the candidate, and each baseline that isn't an earlier one's build), and each
-    side's timed binaries (PLACED_TOOLS) other files than its round-1 build's. A report its own check
-    refused, one from a harness that records no builds, or a layout 2 whose server is round 1's (a build
+    builds the reports recorded, whatever harness or build script wrote them: confirmation_layout_errors();
+    the same candidate and baselines as round 1, whose timed sides (the candidate, and each baseline that
+    isn't an earlier one's build) must all be present; and each side's timed binaries (PLACED_TOOLS) other
+    files than its round-1 build's. A report its own check refused, one from a harness that records no
+    builds, one that folded a side round 1 timed, or a layout 2 holding one of round 1's binaries (a build
     script that copied it) confirms nothing. Landing rounds keep the plain build."""
+    def sides_of(report: dict) -> tuple:
+        return (report.get("candidate") or {}).get("revision"), report.get("baselines") or {}
+
     errors = []
     for rounds in parts:
         first = rounds[0].get("verified_binary_hashes") or {}
@@ -1225,8 +1231,11 @@ def confirmation_round_errors(parts: list[list[dict]]) -> list[str]:
             errors += found
             if found or int(ctx.get("round", 0) or 0) < 1 or int(ctx.get("layouts", 1) or 1) > 1:
                 continue
+            if sides_of(report) != sides_of(rounds[0]):
+                errors.append(f"confirmation round {ctx['round']}: its candidate and baselines are not round 1's")
+                continue
             timed, seen = ["cand"], set()
-            for side, rev in (report.get("baselines") or {}).items():
+            for side, rev in (rounds[0].get("baselines") or {}).items():
                 if rev not in seen:
                     timed.append(side)
                     seen.add(rev)
