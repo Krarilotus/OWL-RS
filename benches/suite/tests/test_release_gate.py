@@ -510,7 +510,9 @@ class Rounds(unittest.TestCase):
             job = gate_module.confirm_job([first], "C:/repo")
         self.assertEqual((job["id"], job["requires"]["hosts"]), ("rg-cccccccc-confirm", ["timed-host"]))
         self.assertEqual(job["steps"][0][2:], ["plan-cases", "lab-olympics"])
-        self.assertEqual({s[2] for s in job["steps"][1:-2]}, {"block"})
+        middle = job["steps"][1:-2]  # each timed revision's layout-2 build, then the blocks
+        self.assertEqual([s[3] for s in middle[:3]], ["build-layout-2"] * 3)
+        self.assertEqual({s[2] for s in middle[3:]}, {"block"})
         confirmed, text = gate_module.verdict([first, self.round_(1.08, 1)], self.W3C, self.GUARDS)
         self.assertIs(confirmed, False)
         self.assertIn("**confirmed loss**: lab-olympics against base: time/q06", text)
