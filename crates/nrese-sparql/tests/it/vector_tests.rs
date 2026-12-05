@@ -217,6 +217,49 @@ fn the_rest_of_the_query_chooses_the_candidates() {
     assert_eq!(similar[1][0], "item/18");
 }
 
+/// Spec: a search whose joined pattern is large goes first and probes that pattern per hit,
+/// whatever stands before it in the group, another search included: the nearest vectors
+/// are not monotone under a join, so a later search is not narrowed to the rows bound
+/// before it. Items on a circle, the odd ones allowed; near the query vector the nearest of
+/// all is not allowed. One search among the allowed items finds the nearest allowed one; a
+/// second search beside it probes the first search's own answer, which the allowed items
+/// don't hold, and finds none, as when it stood first.
+#[test]
+fn a_later_search_probes_the_group_as_a_first_one_does() {
+    let engine = Engine::new(EngineConfig::default()).unwrap();
+    let mut tx = engine.transaction();
+    for i in 0..100 {
+        let angle = (i as f32 * 3.6).to_radians();
+        let item = ex(&format!("item/{i}"));
+        tx.insert(
+            Quad::new(
+                item.clone(),
+                ex("embedding"),
+                vector(&[angle.cos(), angle.sin()]),
+                GraphName::DefaultGraph,
+            )
+            .as_ref(),
+        );
+        let kind = if i % 2 == 1 { "allowed" } else { "other" };
+        tx.insert(Quad::new(item, ex("kind"), ex(kind), GraphName::DefaultGraph).as_ref());
+    }
+    tx.commit().unwrap();
+    let near = near(72.5);
+    let allowed = |searches: usize| {
+        let search = format!("SERVICE nrv:search {{ ?v nrv:near {near} ; nrv:k 1 }} ");
+        rows(
+            &engine,
+            &format!(
+                "SELECT ?item WHERE {{ ?item ex:kind ex:allowed ; ex:embedding ?v . {} }}",
+                search.repeat(searches)
+            ),
+            &QueryOptions::default(),
+        )
+    };
+    assert_eq!(allowed(1), [vec!["item/21".to_owned()]]);
+    assert_eq!(allowed(2), Vec::<Vec<String>>::new());
+}
+
 #[test]
 fn a_user_finds_only_vectors_of_graphs_it_may_read() {
     let engine = engine();
