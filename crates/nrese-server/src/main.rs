@@ -43,6 +43,9 @@ fn main() -> Result<()> {
     // What threads freed goes back to the system after bulk loads and reasoning.
     // SAFETY: mimalloc's `mi_collect` may be called at any time, from any thread.
     nrese_store::set_memory_release(|force| unsafe { libmimalloc_sys::mi_collect(force) });
+    // Before the pools are built: they read their settings from the environment as they start
+    // (RAYON_NUM_THREADS, TOKIO_WORKER_THREADS).
+    let _ = dotenvy::dotenv();
     // Every thread that parses or runs a query or an update has the product's stack
     // (`threads`): the parallel pool's, the async runtime's, and the one the commands run on
     // in place of this one, whose stack is the operating system's.
@@ -204,7 +207,6 @@ fn stop_signals() -> std::io::Result<impl std::future::Future<Output = &'static 
 }
 
 async fn run() -> Result<()> {
-    let _ = dotenvy::dotenv();
     let cli = CliConfig::from_args(std::env::args_os())?;
     init_tracing(&cli.command);
 
