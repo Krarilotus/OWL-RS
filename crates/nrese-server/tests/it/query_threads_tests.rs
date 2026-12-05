@@ -249,6 +249,18 @@ fn command(
     Process::spawn(command.env("RUST_LOG", "warn"))?.finish(COMMAND)
 }
 
+/// `nrese-server print-query --config CONFIG --file FILE` to its end, logging errors only:
+/// its status, standard output and standard error.
+fn print(
+    config: &Path,
+    file: &Path,
+) -> Result<(std::process::ExitStatus, String, String), Box<dyn std::error::Error>> {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_nrese-server"));
+    command.arg("print-query").arg("--config").arg(config);
+    command.arg("--file").arg(file);
+    Process::spawn(command.env("RUST_LOG", "error"))?.finish_apart(COMMAND)
+}
+
 /// The command line answers the deepest query of each shape, and prints it (exit 0) or says
 /// why it can't be printed without reasoning (exit 2).
 #[test]
@@ -256,6 +268,9 @@ fn command(
 fn the_command_line_answers_the_deepest_queries_the_parser_accepts() -> Outcome {
     let dir = tempfile::tempdir()?;
     let config = store(dir.path())?;
+    // The tests' own reading of what `print-query` prints, at a request's limit.
+    #[allow(clippy::disallowed_methods)]
+    let parser = SparqlParser::new();
     let mut failed = Vec::new();
     for shape in NESTED {
         let (text, _, _) = deepest_of(shape);
@@ -267,17 +282,23 @@ fn the_command_line_answers_the_deepest_queries_the_parser_accepts() -> Outcome 
         }
         // Over a constant predicate, which `print-query` prints.
         std::fs::write(&file, text.replace("?q", "<http://e/p0>"))?;
-        let (status, output) = command(&config, "print-query", &file)?;
+        let (status, stdout, stderr) = print(&config, &file)?;
         let printed = match status.code() {
-            // The header, then the query.
-            Some(0) => output
-                .split_once("# NRESE completeness:")
-                .is_some_and(|(_, rest)| rest.lines().skip(1).any(|line| line.contains("SELECT"))),
-            Some(2) => output.contains("not expressible in SPARQL 1.1 without reasoning:"),
+            // The header, then a query the parser reads back, and no error.
+            Some(0) => {
+                stderr.is_empty()
+                    && stdout.split_once('\n').is_some_and(|(header, query)| {
+                        header.starts_with("# NRESE completeness: ")
+                            && parser.parse_query(query).is_ok()
+                    })
+            }
+            Some(2) => stderr.starts_with("not expressible in SPARQL 1.1 without reasoning:\n"),
             _ => false,
         };
         if !printed {
-            failed.push(format!("print-query, {shape}: {status}\n{output}"));
+            failed.push(format!(
+                "print-query, {shape}: {status}\nstdout:\n{stdout}\nstderr:\n{stderr}"
+            ));
         }
     }
     assert!(failed.is_empty(), "{}", failed.join("\n"));
