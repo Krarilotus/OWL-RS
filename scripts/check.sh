@@ -311,8 +311,9 @@ inventory() {
 fresh_report() {
   local junit
   # nextest's store is the workspace's target/nextest, wherever CARGO_TARGET_DIR puts the builds.
-  junit=$(cargo metadata --format-version 1 --no-deps --offline \
+  junit=$(set -o pipefail; cargo metadata --format-version 1 --no-deps --offline \
     | python -c "import json,sys; print(json.load(sys.stdin)['workspace_root'])" | tr -d '\r') || return 2
+  [ -n "$junit" ] || { echo "$1: no workspace root for the report" >&2; return 2; }
   junit=$junit/target/nextest/nightly/junit.xml
   rm -f -- "$junit" && [ ! -e "$junit" ] || { echo "$1: the earlier report $junit can't be removed" >&2; return 2; }
   printf '%s\n' "$junit"
@@ -1087,8 +1088,10 @@ case "$mode" in
     # its selection in the receipt.
     mapfile -t everything < <(workspace_packages)
     [ ${#everything[@]} -gt 0 ] || { echo "no workspace packages found" >&2; exit 2; }
-    receipts=${FLEET_OUT:-$(mktemp -d)}/receipt
-    mkdir -p "$receipts" || exit 2
+    out=${FLEET_OUT:-$(mktemp -d)} && [ -n "$out" ] || exit 2
+    receipts=$out/receipt
+    # Emptied at each attempt's start: an earlier attempt's reports never stand for this one's steps.
+    rm -rf -- "${receipts:?}" && mkdir -p "$receipts" || exit 2
     w3c_data
     step inventory inventory "${everything[@]}"
     step "test (full forms)" reported full-forms run_tests "${everything[@]}"

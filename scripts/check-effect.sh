@@ -10,7 +10,7 @@ sites() {
 server=crates/nrese-server/src
 effect=':(exclude)crates/nrese-server/src/http/effect.rs'
 separator='[[:space:]]*::[[:space:]]*'
-sites "\b(spawn_blocking|block_in_place)\b|\bblocking${separator}(within\b|\{)|\b(std${separator}thread|rayon|tokio(${separator}task)?)${separator}spawn\b|\bstd${separator}thread${separator}Builder\b" \
+sites "\b(spawn_blocking|block_in_place)\b|\bblocking${separator}(within\b|\{)|\b(std${separator}thread|rayon|tokio(${separator}task)?)${separator}spawn\b|\bstd${separator}thread${separator}Builder\b|\bon_thread[[:space:]]*\(" \
     -- "$server" "$effect" |
 awk '
 BEGIN {
@@ -47,8 +47,10 @@ BEGIN {
     allow["replication.rs|std::thread::spawn(move || {"] = "replication image stream"
     allow["main.rs|std::thread::Builder::new()"] = "shutdown deadline"
     # The thread the commands run on: main calls it once, before the async runtime is built,
-    # and the runtime runs inside it.
+    # and the runtime runs inside it. Each caller of threads::on_thread is listed, so one from
+    # async code is not.
     allow["threads.rs|let thread = std::thread::Builder::new()"] = "the commands thread, at process start"
+    allow["main.rs|nrese_server::threads::on_thread(stack, || {"] = "the commands thread, at process start"
     allow["main.rs|let _ = std::thread::Builder::new().spawn(move || {"] = "shutdown deadline log"
     allow["replication.rs|let task = tokio::spawn(async move {"] = "replication client"
     allow["replication.rs|tokio::spawn(async move {"] = "replication tests"

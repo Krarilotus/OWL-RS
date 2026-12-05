@@ -214,7 +214,8 @@ class NightlyOnTheFleet(fixture.Repo):
 # $FAKE/inventory.json; a run in a profile writes its JUnit report where nextest does, in the workspace's
 # target/nextest/<profile>, whatever the target directory: $FAKE/count.xml for the ignored test,
 # $FAKE/known.xml for a known open fault's run (its filter names a `known::` test), the one stack guard
-# test a guard run selects, else $FAKE/full.xml.
+# test a guard run selects (failed, with $OVER printed as nextest indents a test's output, where
+# FAILED_TESTS names it), else $FAKE/full.xml.
 # A call holding FAIL fails; one holding FAILED_TESTS exits as nextest does when tests failed (100); one
 # holding EMPTY selects no test (4 with --no-tests=fail).
 CARGO = """#!/bin/sh
@@ -232,8 +233,9 @@ case "$*" in
   "nextest list"*) cat "$FAKE/inventory.json" ;;
   "nextest run"*) report=full; case "$*" in *--run-ignored*) report=count ;; esac
     case "$*" in *known::*) report=known ;; esac
-    case "$*" in *query_threads_tests::*) all="$*"; name=${all##*test(=}; report=stack
-      printf '<?xml version="1.0"?><testsuites name="nextest-run"><testsuite name="nrese-server::it"><testcase name="%s" classname="nrese-server::it"></testcase></testsuite></testsuites>' "${name%)}" > "$FAKE/stack.xml" ;;
+    case "$*" in *query_threads_tests::*) all="$*"; name=${all##*test(=}; name=${name%)}; report=stack; mark=
+      case "$name" in *"${FAILED_TESTS:-no failure planted}"*) mark="<failure/>"; echo "        ${OVER:-}" ;; esac
+      printf '<?xml version="1.0"?><testsuites name="nextest-run"><testsuite name="nrese-server::it"><testcase name="%s" classname="nrese-server::it">%s</testcase></testsuite></testsuites>' "$name" "$mark" > "$FAKE/stack.xml" ;;
     esac
     if [ -n "${NEXTEST_PROFILE:-}" ]; then
       mkdir -p "target/nextest/$NEXTEST_PROFILE" && cp "$FAKE/$report.xml" "target/nextest/$NEXTEST_PROFILE/junit.xml"
@@ -439,6 +441,32 @@ class NightlyTier(unittest.TestCase):
         outcomes = {c["id"]: c["outcome"] for c in self.receipt()["cases"]}
         self.assertEqual((code, steps.get("test (full forms)"), steps.get("receipt"), outcomes["beta::it x::t2"]),
                          (1, 1, 0, "failed"), f"SPEC nightly-fails\n{out}")
+
+    def test_a_failed_guard_build_runs_none_of_its_tests_and_leaves_no_outcome_of_theirs(self):
+        # Spec (scripts/check.sh stack_guard, the nightly's receipt directory): the stack guard's release
+        # build failing fails its step and the tier, and none of its tests is run. On an attempt after a
+        # green one, the receipt holds no outcome of theirs: the earlier attempt's reports went with its
+        # receipt directory.
+        code, steps, _, out = self.tier()
+        self.assertEqual((code, steps.get("stack guard: build")), (0, 0), f"SPEC guard-build: the control\n{out}")
+        code, steps, calls, out = self.tier(FAIL="--no-run")
+        self.assertEqual((code, steps.get("stack guard: build", 0) != 0), (1, True), f"SPEC guard-build-fails\n{out}")
+        self.assertFalse(any("query_threads_tests::" in c for c in calls), f"SPEC guard-build-fails: a test ran\n{out}")
+        outcomes = {c["id"]: c["outcome"] for c in self.receipt()["cases"]}
+        self.assertFalse([t for t in STACK if outcomes.get(f"nrese-server::it {t}") in ("passed", "failed")],
+                         f"SPEC receipt-fresh: an outcome left from the earlier attempt\n{out}")
+        self.assertFalse(self.receipt()["complete"], f"SPEC guard-build-fails: the receipt\n{out}")
+
+    def test_a_guard_over_its_allowance_names_the_shape_in_the_summary(self):
+        # Spec (scripts/check.sh stack_guard): a guard test that fails with a shape over its allowance
+        # fails its step and the tier, is that test's outcome in the receipt, and its line is in the
+        # night's summary, so its reader sees it without opening a log.
+        over = "lateral-nested: 1300 KiB, over 1247 KiB"
+        code, steps, _, out = self.tier(FAILED_TESTS="the_stack_figures_hold", OVER=over)
+        outcomes = {c["id"]: c["outcome"] for c in self.receipt()["cases"]}
+        self.assertEqual((code, steps.get("stack guard: the_stack_figures_hold"),
+                          outcomes[f"nrese-server::it {STACK[3]}"]), (1, 100, "failed"), f"SPEC guard-red\n{out}")
+        self.assertRegex(out, rf"(?m)^ +1  stack guard: {over}$", f"SPEC guard-red: the summary\n{out}")
 
     def known(self, *, ignored=True, failed=True):
         """A stand-in workspace with one known open fault, beta::it known::k1, listed and inventoried
