@@ -6,6 +6,7 @@
 //! stack's step in processes of their own. Release builds only: the frames are the release
 //! build's.
 
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
@@ -248,8 +249,8 @@ fn command(
     Process::spawn(command.env("RUST_LOG", "warn"))?.finish(COMMAND)
 }
 
-/// The command line answers the deepest query of each shape, and prints it or refuses it
-/// with its error; neither ends otherwise.
+/// The command line answers the deepest query of each shape, and prints it (exit 0) or says
+/// why it can't be printed without reasoning (exit 2).
 #[test]
 #[cfg_attr(debug_assertions, ignore = "the release build's frames")]
 fn the_command_line_answers_the_deepest_queries_the_parser_accepts() -> Outcome {
@@ -267,7 +268,12 @@ fn the_command_line_answers_the_deepest_queries_the_parser_accepts() -> Outcome 
         // Over a constant predicate, which `print-query` prints.
         std::fs::write(&file, text.replace("?q", "<http://e/p0>"))?;
         let (status, output) = command(&config, "print-query", &file)?;
-        if !matches!(status.code(), Some(0..=2)) {
+        let printed = match status.code() {
+            Some(0) => output.contains("# NRESE completeness:"),
+            Some(2) => output.contains("not expressible in SPARQL 1.1 without reasoning:"),
+            _ => false,
+        };
+        if !printed {
             failed.push(format!("print-query, {shape}: {status}\n{output}"));
         }
     }
@@ -294,9 +300,13 @@ async fn the_server_answers_them_whatever_stack_its_environment_sets() -> Outcom
     Ok(())
 }
 
-/// A shape on every `<http://e/T>` whose SPARQL constraint is the deepest query of `shape`
-/// the parser accepts, about `$this`: an update into the shapes graph.
-fn shape_of(shape: &str) -> String {
+/// The SHACL fixture's constraint: the deepest query of this shape.
+const CONSTRAINED: &str = "optional";
+
+/// A shape `<http://e/S>` on every `<http://e/T>` whose SPARQL constraint is the deepest
+/// query of `shape` the parser accepts, about `$this`: an update into the shapes graph, and
+/// the constraint's nesting.
+fn shape_of(shape: &str) -> (String, usize) {
     const SH: &str = "http://www.w3.org/ns/shacl#";
     let constraint = |n| {
         query(shape, n)
@@ -307,12 +317,31 @@ fn shape_of(shape: &str) -> String {
     #[allow(clippy::disallowed_methods)]
     let parser = SparqlParser::new();
     let n = deepest(|n| parser.parse_query(&constraint(n)).is_ok());
-    format!(
+    let update = format!(
         "INSERT DATA {{ GRAPH <http://rdf4j.org/schema/rdf4j#SHACLShapeGraph> {{ \
          <http://e/S> a <{SH}NodeShape> ; <{SH}targetClass> <http://e/T> ; \
          <{SH}sparql> [ a <{SH}SPARQLConstraint> ; <{SH}select> \"{}\" ] }} }}",
         constraint(n)
-    )
+    );
+    (update, n)
+}
+
+/// How many focus nodes the SHACL fixture's commit holds.
+const FOCUS_NODES: usize = 100;
+
+/// The SHACL fixture's commit: [`FOCUS_NODES`] of `<http://e/T>`, each with an edge, every one
+/// a focus node [`shape_of`] reports.
+fn focus_nodes() -> String {
+    let nodes: String = (0..FOCUS_NODES)
+        .map(|i| {
+            format!(
+                "<http://e/n{i}> a <http://e/T> ; {} <http://e/n{}> . ",
+                p(i),
+                (i + 1) % FOCUS_NODES
+            )
+        })
+        .collect();
+    format!("INSERT DATA {{ {nodes} }}")
 }
 
 /// The server validates a commit of a hundred focus nodes, in parallel, against a shape whose
@@ -332,19 +361,8 @@ async fn the_server_validates_a_commit_whatever_stack_its_environment_sets() -> 
         ],
     )
     .await?;
-    server.update("nrese", &shape_of("optional")).await?;
-    let nodes: String = (0..100)
-        .map(|i| {
-            format!(
-                "<http://e/n{i}> a <http://e/T> ; {} <http://e/n{}> . ",
-                p(i),
-                (i + 1) % 100
-            )
-        })
-        .collect();
-    let status = server
-        .update_status("nrese", &format!("INSERT DATA {{ {nodes} }}"))
-        .await?;
+    server.update("nrese", &shape_of(CONSTRAINED).0).await?;
+    let status = server.update_status("nrese", &focus_nodes()).await?;
     if !status.is_client_error() {
         return Err(format!("the commit: {status}\n{}", server.output()).into());
     }
@@ -355,8 +373,15 @@ async fn the_server_validates_a_commit_whatever_stack_its_environment_sets() -> 
 }
 
 /// The variable that makes [`stack_probe`] a probe: `SHAPE,N,BYTES`, `N` a length or
-/// `deepest`.
+/// `deepest`, `SHAPE` a shape or [`SHACL`].
 const PROBE: &str = "NRESE_THREADS_PROBE";
+
+/// The probe's case for the SHACL fixture: the commit of [`focus_nodes`] validated in
+/// parallel against [`shape_of`] [`CONSTRAINED`].
+const SHACL: &str = "shacl";
+
+/// The line [`stack_probe`] prints once it has run its whole workload.
+const DONE: &str = "stack probe: done";
 
 /// The longest one probe may take.
 const PROBE_LIMIT: Duration = Duration::from_secs(120);
@@ -364,19 +389,22 @@ const PROBE_LIMIT: Duration = Duration::from_secs(120);
 /// The step a thread's stack comes in: Windows reserves 64 KiB at a time.
 const STEP: usize = if cfg!(windows) { 64 << 10 } else { 4 << 10 };
 
-/// The probe's child: with [`PROBE`] set, the query of its shape (and its update, at the
-/// deepest) through the server's routes on the product's runtime and parallel pool with
-/// `BYTES` of stack a thread, then as the command line runs and prints it, on a thread of
-/// `BYTES`. It ends, or the overflow aborts it.
+/// The probe's child: with [`PROBE`] set, its workload on the product's runtime and parallel
+/// pool with `BYTES` of stack a thread. For a shape, its query (and its update, at the
+/// deepest) through the server's routes, then as the command line runs and prints it, on a
+/// thread of `BYTES`. For [`SHACL`], the fixture's shape stored, then its commit refused with
+/// the shape's report. It runs the workload to its end and prints [`DONE`].
 #[test]
 #[ignore = "run by the_stack_figures_hold"]
 fn stack_probe() -> Outcome {
     use axum::body::Body;
-    use axum::http::{Method, Request};
+    use axum::http::{Method, Request, StatusCode};
     use nrese_reasoner::ReasonerConfig;
     use nrese_server::policy::PolicyConfig;
     use nrese_server::threads;
-    use nrese_store::{CancellationToken, SparqlQueryRequest, StoreConfig};
+    use nrese_store::{
+        CancellationToken, GateSeverity, ShaclGate, SparqlQueryRequest, StoreConfig,
+    };
     use tower::util::ServiceExt;
 
     let Ok(spec) = std::env::var(PROBE) else {
@@ -386,23 +414,22 @@ fn stack_probe() -> Outcome {
         return Err(format!("{PROBE}: {spec}").into());
     };
     let bytes: usize = bytes.parse()?;
-    let (text, update) = match n {
-        "deepest" => {
-            let (text, update, _) = deepest_of(shape);
-            (text, Some(update))
-        }
-        n => (query(shape, n.parse()?), None),
-    };
     threads::start_parallel_pool(bytes)?;
     let runtime = threads::runtime(bytes)?;
+    let mut config = StoreConfig::in_memory();
+    if shape == SHACL {
+        config.shacl_gate = ShaclGate::Enforce(GateSeverity::Violation);
+        config.shacl_reject_results = None;
+    }
     let state = super::support::test_state_with_store_config(
-        StoreConfig::in_memory(),
+        config,
         PolicyConfig::default(),
         ReasonerConfig::default(),
     )?;
     let app = nrese_server::build_app(state.clone());
-    // On a worker of the runtime, as the server takes a request: its answer read whole.
-    let send = |uri: &str, kind: &str, body: String| -> Result<(), String> {
+    // On a worker of the runtime, as the server takes a request: its status and its answer,
+    // read whole.
+    let answer = |uri: &str, kind: &str, body: String| -> Result<(StatusCode, String), String> {
         let request = Request::builder()
             .uri(uri)
             .method(Method::POST)
@@ -417,18 +444,35 @@ fn stack_probe() -> Outcome {
                 let body = axum::body::to_bytes(response.into_body(), usize::MAX)
                     .await
                     .map_err(|e| e.to_string())?;
-                if status.is_success() {
-                    Ok(())
-                } else {
-                    Err(format!("{status}: {}", String::from_utf8_lossy(&body)))
-                }
+                Ok((status, String::from_utf8_lossy(&body).into_owned()))
             }))
             .map_err(|error| error.to_string())?
+    };
+    let send = |uri: &str, kind: &str, body: String| -> Result<(), String> {
+        match answer(uri, kind, body)? {
+            (status, _) if status.is_success() => Ok(()),
+            (status, body) => Err(format!("{status}: {body}")),
+        }
+    };
+    let update = "application/sparql-update";
+    if shape == SHACL {
+        send("/dataset/update", update, shape_of(CONSTRAINED).0)?;
+        let (status, body) = answer("/dataset/update", update, focus_nodes())?;
+        refused_by_the_shape(status, &body)?;
+        println!("{DONE}");
+        return Ok(());
+    }
+    let (text, deepest) = match n {
+        "deepest" => {
+            let (text, update, _) = deepest_of(shape);
+            (text, Some(update))
+        }
+        n => (query(shape, n.parse()?), None),
     };
     let form = |how: &str| serde_urlencoded::to_string([("query", &*text), ("explain", how)]);
     send(
         "/dataset/update",
-        "application/sparql-update",
+        update,
         format!("INSERT DATA {{ {} }}", data()),
     )?;
     send("/dataset/query", "application/sparql-query", text.clone())?;
@@ -439,8 +483,8 @@ fn stack_probe() -> Outcome {
             form(how)?,
         )?;
     }
-    if let Some(update) = update {
-        send("/dataset/update", "application/sparql-update", update)?;
+    if let Some(deepest) = deepest {
+        send("/dataset/update", update, deepest)?;
     }
     let store = state.store();
     threads::on_thread(bytes, move || -> Result<(), String> {
@@ -457,27 +501,70 @@ fn stack_probe() -> Outcome {
         );
         Ok(())
     })??;
+    println!("{DONE}");
     Ok(())
 }
 
+/// A commit's answer is its refusal by the SHACL fixture's shape `<http://e/S>`, every one of
+/// [`focus_nodes`] in the report and no other.
+fn refused_by_the_shape(status: axum::http::StatusCode, body: &str) -> Result<(), String> {
+    let problem: serde_json::Value =
+        serde_json::from_str(body).map_err(|error| format!("{status}: {error}: {body}"))?;
+    let results = problem["shacl"]["results"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    let focus: BTreeSet<String> = results
+        .iter()
+        .filter_map(|result| result["focusNode"].as_str().map(str::to_owned))
+        .collect();
+    let expected: BTreeSet<String> = (0..FOCUS_NODES).map(|i| format!("http://e/n{i}")).collect();
+    if status == axum::http::StatusCode::BAD_REQUEST
+        && problem["type"] == "https://nrese.dev/problems/shacl-reject"
+        && results
+            .iter()
+            .all(|result| result["sourceShape"] == "http://e/S")
+        && focus == expected
+    {
+        Ok(())
+    } else {
+        Err(format!("not the shape's refusal: {status}: {body}"))
+    }
+}
+
 /// The smallest stack, in [`STEP`]s, on which [`stack_probe`] runs `shape` `n` long or deep
-/// (`deepest`) to its end, each try in a process of its own.
+/// (`deepest`) to its end, its [`DONE`] line printed, each try in a process of its own.
 fn smallest(shape: &str, n: &str) -> Result<usize, Box<dyn std::error::Error>> {
     let fits = |bytes: usize| -> Result<(bool, String), Box<dyn std::error::Error>> {
         let (status, output) = Process::spawn(
             Command::new(std::env::current_exe()?)
-                .args(["--exact", "query_threads_tests::stack_probe", "--ignored"])
+                .args([
+                    "--exact",
+                    "query_threads_tests::stack_probe",
+                    "--ignored",
+                    "--nocapture",
+                ])
                 .env(PROBE, format!("{shape},{n},{bytes}")),
         )?
         .finish(PROBE_LIMIT)?;
-        Ok((status.success(), output))
+        let done = output.lines().any(|line| line.contains(DONE));
+        if status.success() && !done {
+            return Err(format!("{shape} {n}: the probe ran no workload:\n{output}").into());
+        }
+        Ok((done && status.success(), output))
     };
     let roomy = 256 << 20;
-    if let (false, output) = fits(roomy)? {
-        return Err(format!("{shape} {n} doesn't run on {} MiB:\n{output}", roomy >> 20).into());
-    }
     let (mut low, mut high) = (STEP, 32 * STEP);
-    while !fits(high)?.0 {
+    loop {
+        let (fit, output) = fits(high)?;
+        if fit {
+            break;
+        }
+        if high == roomy {
+            return Err(
+                format!("{shape} {n} doesn't run on {} MiB:\n{output}", roomy >> 20).into(),
+            );
+        }
         (low, high) = (high, (2 * high).min(roomy));
     }
     while high - low > STEP {
@@ -504,10 +591,10 @@ const ALLOWANCE: (usize, usize) = (
 const ALLOWANCE: (usize, usize) = (96 << 10, 18_720);
 
 /// The stack each shape takes through the product's routes is within its [`ALLOWANCE`]: a
-/// nested shape at the deepest the parser accepts within the base and a level's figure for
-/// each level, a long one at 2,000 within the base, and no more at 2,000 than at 500 but for
-/// a step. One figure a level serves every shape: the guard fails when any shape's need
-/// passes its allowance, where a thread would be outgrown.
+/// nested shape at the deepest the parser accepts, and the SHACL fixture's commit, within the
+/// base and a level's figure for each level; a long one at 2,000 within the base, and no more
+/// at 2,000 than at 500 but for a step. One figure a level serves every shape: the guard fails
+/// when any shape's need passes its allowance.
 #[test]
 #[cfg_attr(debug_assertions, ignore = "the release build's frames")]
 fn the_stack_figures_hold() -> Outcome {
@@ -520,8 +607,12 @@ fn the_stack_figures_hold() -> Outcome {
         kib(base),
         per_level
     );
-    for shape in NESTED {
-        let (_, _, levels) = deepest_of(shape);
+    let mut nested: Vec<(&str, usize)> = NESTED
+        .iter()
+        .map(|shape| (*shape, deepest_of(shape).2))
+        .collect();
+    nested.push((SHACL, shape_of(CONSTRAINED).1));
+    for (shape, levels) in nested {
         let (taken, figure) = (smallest(shape, "deepest")?, base + levels * per_level);
         eprintln!(
             "{shape}: {levels} levels, {} KiB of {} KiB",
