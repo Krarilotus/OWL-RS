@@ -166,6 +166,11 @@ fn query(shape: &str, n: usize) -> String {
             "SELECT * WHERE {{ ?s ?q ?o BIND(1{} AS ?sum) }}",
             " + 1".repeat(n)
         ),
+        // Sibling SERVICE clauses beside a pattern, in one group.
+        "services" => format!(
+            "SELECT * WHERE {{ ?s ?q ?o {} }}",
+            "SERVICE SILENT <http://e/remote> { ?s ?q ?o } ".repeat(n)
+        ),
         other => panic!("no shape {other}"),
     }
 }
@@ -296,6 +301,23 @@ fn an_update_of_a_long_union_applies() {
         ),
         Ok(5)
     );
+}
+
+/// A small thread's stack: a quarter of the server's, below what a deep pass would need.
+const SMALL: usize = 512 << 10;
+
+/// Spec: a SERVICE that isn't called (federation is off here) is, under SILENT, one
+/// solution without bindings (SPARQL 1.1 Federated Query §4), so beside a pattern it leaves
+/// the pattern's rows. Sibling SERVICE clauses in one group are a sequence, not nesting: two
+/// and 2,000 of them answer the pattern's 35 rows on a small stack.
+#[test]
+fn sibling_service_clauses_join_in_constant_stack() {
+    let engine = engine();
+    let parser = SparqlParser::new();
+    for n in [2, 2_000] {
+        let answered = on_stack(SMALL, || run(&engine, &parser, &query("services", n)));
+        assert_eq!(answered, Ok(35), "{n} sibling SERVICE clauses");
+    }
 }
 
 /// How long the large patterns below may take together before the test calls them hung: a
