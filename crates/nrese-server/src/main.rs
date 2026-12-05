@@ -43,18 +43,19 @@ fn main() -> Result<()> {
     // What threads freed goes back to the system after bulk loads and reasoning.
     // SAFETY: mimalloc's `mi_collect` may be called at any time, from any thread.
     nrese_store::set_memory_release(|force| unsafe { libmimalloc_sys::mi_collect(force) });
-    // Before the pools are built: they read their settings from the environment as they start
-    // (RAYON_NUM_THREADS, TOKIO_WORKER_THREADS).
-    let _ = dotenvy::dotenv();
     // Every thread that parses or runs a query or an update has the product's stack
     // (`threads`): the parallel pool's, the async runtime's, and the one the commands run on
     // in place of this one, whose stack is the operating system's.
     let stack = nrese_server::threads::QUERY_STACK;
-    nrese_server::threads::start_parallel_pool(stack)
-        .context("starting the parallel pool failed")?;
     nrese_server::threads::on_thread(stack, || {
         let runtime =
             nrese_server::threads::runtime(stack).context("starting the async runtime failed")?;
+        // `.env` after the async runtime and before the parallel pool, each as it was: the
+        // runtime takes no setting from it (TOKIO_WORKER_THREADS), the pool does
+        // (RAYON_NUM_THREADS).
+        let _ = dotenvy::dotenv();
+        nrese_server::threads::start_parallel_pool(stack)
+            .context("starting the parallel pool failed")?;
         let result = runtime.block_on(run());
         // After a stop, work a drain cut short (a long query on a blocking thread) isn't
         // waited for: the process ends as on a kill, and every acknowledged commit is
