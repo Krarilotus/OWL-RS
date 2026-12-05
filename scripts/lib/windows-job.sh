@@ -28,9 +28,14 @@
 #
 # Results ($FLEET_OUT), as scripts/lib/gate-job.sh's: gate.log, the run's output; check.log,
 # check.sh's; attempt, this attempt's name; gate.json, what it was (scripts/lib/gate-record.py).
+# NRESE_WINDOWS_TIER: the tier it runs and records, `windows` (the default) or `stack` (scripts/check.sh
+# stack, the stack guard, submitted by scripts/lib/fleet-gate.sh stack).
+#
 # Exit: check.sh's (0 passed, 1 failed, 75 no verdict); 3 when the run couldn't be made.
 set -u
 tree=$1
+tier=${NRESE_WINDOWS_TIER:-windows}
+[ "$tier" = windows ] || [ "$tier" = stack ] || { echo "windows-job: no tier $tier" >&2; exit 3; }
 : "${FLEET_OUT:?a fleet job}"
 out=$(cygpath -m "$FLEET_OUT" 2> /dev/null || printf '%s' "$FLEET_OUT")
 
@@ -97,7 +102,7 @@ run() {
   runtime=$(gate_runtime HEAD) \
     || infra "the tree declares no Python runtime for the suite (scripts/lib/gate-tools.txt python-windows)"
   identity="$identity $(gate_python "$runtime")"
-  echo "=== windows part of tree $tree on $(hostname) ($identity)"
+  echo "=== $tier tier of tree $tree on $(hostname) ($identity)"
 
   # The suite's own Python environment, from the Python the tree declares, the job's own under the
   # host's cache, and running with the declared runtime: first on PATH, so check.sh's suite
@@ -148,14 +153,14 @@ run() {
   local began=$SECONDS code
   # check.sh's own output, whole: its summary is the evidence, step by step.
   # The tier runs its tests under that version or ends with 3 (check.sh's nextest).
-  NRESE_ON_BUILD_HOST=1 NRESE_NEXTEST_REQUIRED=$want bash scripts/check.sh windows 2>&1 | tee "$out/check.log"
+  NRESE_ON_BUILD_HOST=1 NRESE_NEXTEST_REQUIRED=$want bash scripts/check.sh "$tier" 2>&1 | tee "$out/check.log"
   code=${PIPESTATUS[0]}
   [ "$code" -ne 3 ] || infra "cargo nextest wasn't the pinned $want inside the run: no verdict"
   [ $stdin = valid ] || echo "stdin: the fleet gave this step none it could use (fleet backlog I14); it ran with /dev/null"
 
   # The runtime as the run left it: a run that changed its environment ran with no declared one.
   GATE_RUNTIME=$(suite_python_runtime "$pybin/python") \
-    GATE_TIER=windows GATE_TREE=$tree GATE_LIST=$(gate_contracts_list | git hash-object --stdin) GATE_IDENTITY=$identity \
+    GATE_TIER=$tier GATE_TREE=$tree GATE_LIST=$(gate_contracts_list | git hash-object --stdin) GATE_IDENTITY=$identity \
     GATE_CODE=$code GATE_CPU=$(gate_cpu) GATE_HOST=$(hostname) \
     GATE_NEXTEST=${runner%%$'\n'*} \
     GATE_CHANGED=$(git status --porcelain --untracked-files=no) GATE_SECONDS=$((SECONDS - began)) \
