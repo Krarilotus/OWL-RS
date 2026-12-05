@@ -35,6 +35,54 @@ struct Uncalled {
 }
 
 impl Context<'_> {
+    /// The join of `inputs`, some of them SERVICE clauses, in one pass however many there
+    /// are: the other inputs first, then each SERVICE in order, given what is bound so far
+    /// ([`Self::service_attached`]). The first SERVICE is given the other inputs as a
+    /// pattern, so a vector search there may go first and probe them per hit
+    /// ([`Self::vector_join`]); a later one is given the rows, as any SERVICE is. Inputs
+    /// that are all SERVICE clauses start with the first on its own.
+    pub(super) fn service_join(&self, inputs: &[GraphPattern]) -> NativeResult<Solutions> {
+        let (services, mut others): (Vec<&GraphPattern>, Vec<&GraphPattern>) = inputs
+            .iter()
+            .partition(|input| matches!(input, GraphPattern::Service { .. }));
+        fn service(pattern: &GraphPattern) -> (&NamedNodePattern, &GraphPattern, bool) {
+            match pattern {
+                GraphPattern::Service {
+                    name,
+                    inner,
+                    silent,
+                } => (name, inner, *silent),
+                _ => unreachable!("a SERVICE, partitioned above"),
+            }
+        }
+        let (first, rest) = services.split_first().expect("a SERVICE among the inputs");
+        let mut bound = if others.is_empty() && !rest.is_empty() {
+            self.eval(first)?
+        } else {
+            // As written, the groups stay apart (`join_all` flattens and merges them).
+            let local = match (self.as_written, others.len()) {
+                (true, 1) => others.remove(0).clone(),
+                (true, 2..) => GraphPattern::Join {
+                    inputs: others.into_iter().cloned().collect(),
+                },
+                _ => GraphPattern::join_all(others.into_iter().cloned().collect()),
+            };
+            let (name, inner, silent) = service(first);
+            if super::vectors::is_search(name) {
+                self.vector_join(&local, inner)?
+            } else {
+                let bound = self.eval(&local)?;
+                self.service_attached(name, inner, silent, bound, Attach::Join)?
+            }
+        };
+        for &pattern in rest {
+            self.check()?;
+            let (name, inner, silent) = service(pattern);
+            bound = self.service_attached(name, inner, silent, bound, Attach::Join)?;
+        }
+        Ok(bound)
+    }
+
     /// `SERVICE name { inner }` on its own; with `silent`, a failing endpoint gives one
     /// solution without bindings.
     pub(super) fn service(
