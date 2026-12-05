@@ -46,6 +46,9 @@ BEGIN {
     allow["replication.rs|let batch = tokio::task::spawn_blocking(move || store.replication_log(query.after, max))"] = "replication log read"
     allow["replication.rs|std::thread::spawn(move || {"] = "replication image stream"
     allow["main.rs|std::thread::Builder::new()"] = "shutdown deadline"
+    # The thread the commands run on: main calls it once, before the async runtime is built,
+    # and the runtime runs inside it.
+    allow["threads.rs|let thread = std::thread::Builder::new()"] = "the commands thread, at process start"
     allow["main.rs|let _ = std::thread::Builder::new().spawn(move || {"] = "shutdown deadline log"
     allow["replication.rs|let task = tokio::spawn(async move {"] = "replication client"
     allow["replication.rs|tokio::spawn(async move {"] = "replication tests"

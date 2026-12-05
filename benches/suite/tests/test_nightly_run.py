@@ -213,7 +213,8 @@ class NightlyOnTheFleet(fixture.Repo):
 # running nextest: each call recorded with the tier and profile it sees; `nextest list` prints
 # $FAKE/inventory.json; a run in a profile writes its JUnit report where nextest does, in the workspace's
 # target/nextest/<profile>, whatever the target directory: $FAKE/count.xml for the ignored test,
-# $FAKE/known.xml for a known open fault's run (its filter names a `known::` test), else $FAKE/full.xml.
+# $FAKE/known.xml for a known open fault's run (its filter names a `known::` test), the one stack guard
+# test a guard run selects, else $FAKE/full.xml.
 # A call holding FAIL fails; one holding FAILED_TESTS exits as nextest does when tests failed (100); one
 # holding EMPTY selects no test (4 with --no-tests=fail).
 CARGO = """#!/bin/sh
@@ -231,6 +232,9 @@ case "$*" in
   "nextest list"*) cat "$FAKE/inventory.json" ;;
   "nextest run"*) report=full; case "$*" in *--run-ignored*) report=count ;; esac
     case "$*" in *known::*) report=known ;; esac
+    case "$*" in *query_threads_tests::*) all="$*"; name=${all##*test(=}; report=stack
+      printf '<?xml version="1.0"?><testsuites name="nextest-run"><testsuite name="nrese-server::it"><testcase name="%s" classname="nrese-server::it"></testcase></testsuite></testsuites>' "${name%)}" > "$FAKE/stack.xml" ;;
+    esac
     if [ -n "${NEXTEST_PROFILE:-}" ]; then
       mkdir -p "target/nextest/$NEXTEST_PROFILE" && cp "$FAKE/$report.xml" "target/nextest/$NEXTEST_PROFILE/junit.xml"
     fi ;;
@@ -240,10 +244,16 @@ case "$*" in *"${FAILED_TESTS:-no failure planted}"*) exit 100 ;; esac
 exit 0
 """
 COUNT = "equality_answer_tests::a_count_past_64_bits_fails_as_a_range_limit"
+# The stack guard's tests (scripts/check.sh stack_tests), #[ignore]d in the test profile.
+STACK = [f"query_threads_tests::{name}" for name in (
+    "the_command_line_answers_the_deepest_queries_the_parser_accepts",
+    "the_server_answers_them_whatever_stack_its_environment_sets",
+    "the_server_validates_a_commit_whatever_stack_its_environment_sets", "the_stack_figures_hold")]
 # The stand-in workspace's inventory, worked by hand: two tests not #[ignore]d, an #[ignore]d one no step
-# runs, and the count test; and each step's report, every test it selects passing once (nextest's report
-# leaves out the tests a run doesn't select).
-INVENTORY = {"alpha": {"t1": False, "slow": True}, "beta::it": {"x::t2": False}, "nrese-sparql::it": {COUNT: True}}
+# runs, the count test and the stack guard's; and each step's report, every test it selects passing once
+# (nextest's report leaves out the tests a run doesn't select).
+INVENTORY = {"alpha": {"t1": False, "slow": True}, "beta::it": {"x::t2": False}, "nrese-sparql::it": {COUNT: True},
+             "nrese-server::it": dict.fromkeys(STACK, True)}
 FULL = {"alpha": ["t1"], "beta::it": ["x::t2"]}
 COUNTED = {"nrese-sparql::it": [COUNT]}
 KNOWN = "known::k1"  # a known open fault's test, where a test lists one
@@ -333,23 +343,31 @@ class NightlyTier(unittest.TestCase):
         # Spec, worked by hand
         # for the stand-in workspace: the W3C data fetched and required; the inventory listed first, whole
         # (no default filter, ignored tests included); every crate's tests not ignored in one run, and then
-        # the count test alone among the ignored, each in the nightly profile and tier; the receipt holds one
-        # outcome per inventoried test, the ignored one no step runs skipped with its reason, and the gate's
-        # receipt fields. Nothing else built, linted or tested.
+        # the count test alone among the ignored, each in the nightly profile and tier; the stack guard's one
+        # release build, then each of its tests alone in the release profile, nightly profile and tier; the
+        # receipt holds one outcome per inventoried test, the ignored one no step runs skipped with its
+        # reason, and the gate's receipt fields. Nothing else built, linted or tested.
         code, steps, calls, out = self.tier()
         crates = "-p alpha -p beta -p gamma -p nrese-server"
+        guard = "nextest run --locked --cargo-profile release"
         self.assertEqual((code, calls), (0, [
             f"guarded w3c-required nextest list --locked --ignore-default-filter --run-ignored all --message-format json {crates}",
             f"guarded tier=nightly profile=nightly w3c-required nextest run --locked --no-fail-fast {crates}",
             "guarded tier=nightly profile=nightly w3c-required nextest run --locked --no-fail-fast --no-tests=fail"
-            f" --run-ignored only -p nrese-sparql -E binary_id(nrese-sparql::it) & test(={COUNT})"]),
+            f" --run-ignored only -p nrese-sparql -E binary_id(nrese-sparql::it) & test(={COUNT})",
+            f"guarded w3c-required {guard} --no-run -p nrese-server --test it",
+            *(f"guarded tier=nightly profile=nightly w3c-required {guard} --no-fail-fast --no-tests=fail -p nrese-server"
+              f" --test it -E binary_id(nrese-server::it) & test(={test})" for test in STACK)]),
             f"SPEC nightly-full-forms\n{out}")
         self.assertEqual(steps, dict.fromkeys(["W3C data", "inventory", "test (full forms)", "count past 64 bits",
-                                               "receipt"], 0), f"SPEC nightly-steps\n{out}")
+                                               "stack guard: build",
+                                               *(f"stack guard: {t.split('::')[1]}" for t in STACK), "receipt"], 0),
+                         f"SPEC nightly-steps\n{out}")
         receipt = self.receipt()
         self.assertEqual([(c["id"], c["outcome"], c.get("reason")) for c in receipt["cases"]], [
             ("alpha slow", "skipped", "#[ignore]d: no step of the tier runs it"), ("alpha t1", "passed", None),
-            ("beta::it x::t2", "passed", None), (f"nrese-sparql::it {COUNT}", "passed", None)], "SPEC receipt-outcomes")
+            ("beta::it x::t2", "passed", None), *((f"nrese-server::it {t}", "passed", None) for t in STACK),
+            (f"nrese-sparql::it {COUNT}", "passed", None)], "SPEC receipt-outcomes")
         head = subprocess.run(["git", "-C", str(self.repo), "rev-parse", "HEAD", "HEAD^{tree}"], capture_output=True,
                               text=True, check=True).stdout.split()
         self.assertEqual({k: receipt[k] for k in ("kind", "commit", "tree", "dirty", "host", "job", "attempt", "complete")},
