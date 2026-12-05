@@ -269,7 +269,10 @@ fn the_command_line_answers_the_deepest_queries_the_parser_accepts() -> Outcome 
         std::fs::write(&file, text.replace("?q", "<http://e/p0>"))?;
         let (status, output) = command(&config, "print-query", &file)?;
         let printed = match status.code() {
-            Some(0) => output.contains("# NRESE completeness:"),
+            // The header, then the query.
+            Some(0) => output
+                .split_once("# NRESE completeness:")
+                .is_some_and(|(_, rest)| rest.lines().skip(1).any(|line| line.contains("SELECT"))),
             Some(2) => output.contains("not expressible in SPARQL 1.1 without reasoning:"),
             _ => false,
         };
