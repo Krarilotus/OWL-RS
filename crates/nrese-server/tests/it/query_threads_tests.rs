@@ -1,7 +1,9 @@
 //! The product's own routes answer the deepest queries and updates the parser accepts, on
 //! threads whose stack the product sets: the command line's `query` and `print-query`, and
 //! the server's query, EXPLAIN and update, and its SHACL validation of a commit, with
-//! `RUST_MIN_STACK` set below the default. Release builds only: the frames are the release
+//! `RUST_MIN_STACK` set below the default. What each shape takes through those routes stays
+//! within the figures the threads are sized by (`nrese_server::threads`), measured to the
+//! stack's step in processes of their own. Release builds only: the frames are the release
 //! build's.
 
 use std::path::{Path, PathBuf};
@@ -43,10 +45,54 @@ fn p(i: usize) -> String {
     format!("<http://e/p{}>", i % 7)
 }
 
-/// A query of `shape`, `n` deep: a `SELECT *` of a pattern.
+/// Shapes whose length is not their nesting.
+const LONG: [&str; 9] = [
+    "union",
+    "groups",
+    "and",
+    "or",
+    "sequence",
+    "alternative",
+    "values",
+    "bind",
+    "select",
+];
+
+/// A query of `shape`, `n` deep or long; a nested one is a `SELECT *` of a pattern.
 fn query(shape: &str, n: usize) -> String {
     let repeat = |f: &dyn Fn(usize) -> String| (0..n).map(f).collect::<String>();
+    let joined = |f: &dyn Fn(usize) -> String, by: &str| (0..n).map(f).collect::<Vec<_>>().join(by);
     match shape {
+        "union" => format!(
+            "SELECT * WHERE {{ {} }}",
+            joined(&|i| format!("{{ ?s {} ?o }}", p(i)), " UNION ")
+        ),
+        "groups" => format!(
+            "SELECT ?s WHERE {{ {} }} LIMIT 1",
+            repeat(&|i| format!("{{ ?s {} ?o{i} FILTER(?s != <http://e/x{i}>) }} ", p(i)))
+        ),
+        "and" => format!(
+            "SELECT * WHERE {{ ?s ?q ?o FILTER({}) }}",
+            joined(&|i| format!("?o != {i}"), " && ")
+        ),
+        "or" => format!(
+            "SELECT * WHERE {{ ?s ?q ?o FILTER({}) }}",
+            joined(&|i| format!("?o = {i}"), " || ")
+        ),
+        "sequence" => format!("SELECT * WHERE {{ ?s ({})? ?o }}", joined(&p, "/")),
+        "alternative" => format!("SELECT * WHERE {{ ?s {} ?o }}", joined(&p, "|")),
+        "values" => format!(
+            "SELECT * WHERE {{ ?s ?q ?o VALUES ?q {{ {} }} }}",
+            joined(&p, " ")
+        ),
+        "bind" => format!(
+            "SELECT * WHERE {{ ?s ?q ?o {} }}",
+            repeat(&|i| format!("BIND({i} AS ?b{i}) "))
+        ),
+        "select" => format!(
+            "SELECT ?s {} WHERE {{ ?s ?q ?o }}",
+            repeat(&|i| format!("(?o AS ?o{i}) "))
+        ),
         "bind-triples" => format!(
             "SELECT * WHERE {{ ?s ?q ?o {} }}",
             repeat(&|i| format!("BIND({i} AS ?b{i}) ?s {} ?o{i} . ", p(i)))
@@ -151,14 +197,15 @@ fn deepest(accepts: impl Fn(usize) -> bool) -> usize {
     accepted
 }
 
-/// The deepest query and update of `shape` the parser accepts.
-fn deepest_of(shape: &str) -> (String, String) {
+/// The deepest query and update of `shape` the parser accepts, and the larger of their
+/// lengths.
+fn deepest_of(shape: &str) -> (String, String, usize) {
     // The tests' own texts, at the limit a request's parser has.
     #[allow(clippy::disallowed_methods)]
     let parser = SparqlParser::new();
     let n = deepest(|n| parser.parse_query(&query(shape, n)).is_ok());
     let m = deepest(|n| parser.parse_update(&update(shape, n)).is_ok());
-    (query(shape, n), update(shape, m))
+    (query(shape, n), update(shape, m), n.max(m))
 }
 
 /// Five subjects, each with an edge of each of seven predicates, as N-Triples.
@@ -210,7 +257,7 @@ fn the_command_line_answers_the_deepest_queries_the_parser_accepts() -> Outcome 
     let config = store(dir.path())?;
     let mut failed = Vec::new();
     for shape in NESTED {
-        let (text, _) = deepest_of(shape);
+        let (text, _, _) = deepest_of(shape);
         let file = dir.path().join(format!("{shape}.rq"));
         std::fs::write(&file, &text)?;
         let (status, output) = command(&config, "query", &file)?;
@@ -237,7 +284,7 @@ async fn the_server_answers_them_whatever_stack_its_environment_sets() -> Outcom
     let config = store(dir.path())?;
     let server = Server::start_with(&config, &[("RUST_MIN_STACK", SMALL_STACK)]).await?;
     for shape in NESTED {
-        let (text, update) = deepest_of(shape);
+        let (text, update, _) = deepest_of(shape);
         let at = |error: Box<dyn std::error::Error>| format!("{shape}: {error}");
         server.query("nrese", &text).await.map_err(at)?;
         server.explain("nrese", &text, "true").await.map_err(at)?;
@@ -304,5 +351,207 @@ async fn the_server_validates_a_commit_whatever_stack_its_environment_sets() -> 
     server
         .query("nrese", "SELECT * WHERE { ?s ?q ?o } LIMIT 1")
         .await?;
+    Ok(())
+}
+
+/// The variable that makes [`stack_probe`] a probe: `SHAPE,N,BYTES`, `N` a length or
+/// `deepest`.
+const PROBE: &str = "NRESE_THREADS_PROBE";
+
+/// The longest one probe may take.
+const PROBE_LIMIT: Duration = Duration::from_secs(120);
+
+/// The step a thread's stack comes in: Windows reserves 64 KiB at a time.
+const STEP: usize = if cfg!(windows) { 64 << 10 } else { 4 << 10 };
+
+/// The probe's child: with [`PROBE`] set, the query of its shape (and its update, at the
+/// deepest) through the server's routes on the product's runtime and parallel pool with
+/// `BYTES` of stack a thread, then as the command line runs and prints it, on a thread of
+/// `BYTES`. It ends, or the overflow aborts it.
+#[test]
+#[ignore = "run by the_stack_figures_hold"]
+fn stack_probe() -> Outcome {
+    use axum::body::Body;
+    use axum::http::{Method, Request};
+    use nrese_reasoner::ReasonerConfig;
+    use nrese_server::policy::PolicyConfig;
+    use nrese_server::threads;
+    use nrese_store::{CancellationToken, SparqlQueryRequest, StoreConfig};
+    use tower::util::ServiceExt;
+
+    let Ok(spec) = std::env::var(PROBE) else {
+        return Ok(());
+    };
+    let [shape, n, bytes] = spec.split(',').collect::<Vec<_>>()[..] else {
+        return Err(format!("{PROBE}: {spec}").into());
+    };
+    let bytes: usize = bytes.parse()?;
+    let (text, update) = match n {
+        "deepest" => {
+            let (text, update, _) = deepest_of(shape);
+            (text, Some(update))
+        }
+        n => (query(shape, n.parse()?), None),
+    };
+    threads::start_parallel_pool(bytes)?;
+    let runtime = threads::runtime(bytes)?;
+    let state = super::support::test_state_with_store_config(
+        StoreConfig::in_memory(),
+        PolicyConfig::default(),
+        ReasonerConfig::default(),
+    )?;
+    let app = nrese_server::build_app(state.clone());
+    // On a worker of the runtime, as the server takes a request: its answer read whole.
+    let send = |uri: &str, kind: &str, body: String| -> Result<(), String> {
+        let request = Request::builder()
+            .uri(uri)
+            .method(Method::POST)
+            .header("content-type", kind)
+            .body(Body::from(body))
+            .map_err(|error| error.to_string())?;
+        let app = app.clone();
+        runtime
+            .block_on(runtime.spawn(async move {
+                let response = app.oneshot(request).await.map_err(|e| e.to_string())?;
+                let status = response.status();
+                let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                if status.is_success() {
+                    Ok(())
+                } else {
+                    Err(format!("{status}: {}", String::from_utf8_lossy(&body)))
+                }
+            }))
+            .map_err(|error| error.to_string())?
+    };
+    let form = |how: &str| serde_urlencoded::to_string([("query", &*text), ("explain", how)]);
+    send(
+        "/dataset/update",
+        "application/sparql-update",
+        format!("INSERT DATA {{ {} }}", data()),
+    )?;
+    send("/dataset/query", "application/sparql-query", text.clone())?;
+    for how in ["true", "plan"] {
+        send(
+            "/dataset/query",
+            "application/x-www-form-urlencoded",
+            form(how)?,
+        )?;
+    }
+    if let Some(update) = update {
+        send("/dataset/update", "application/sparql-update", update)?;
+    }
+    let store = state.store();
+    threads::on_thread(bytes, move || -> Result<(), String> {
+        let prepared = store
+            .prepare_query(&SparqlQueryRequest::all(text.clone()))
+            .map_err(|error| error.to_string())?;
+        store
+            .run_query(&prepared, &CancellationToken::new(), std::io::sink())
+            .map_err(|error| error.to_string())?;
+        // Printed or refused: either ends here.
+        let _ = store.print_query(
+            &text.replace("?q", "<http://e/p0>"),
+            nrese_sparql::ql::PrintForm::Paths,
+        );
+        Ok(())
+    })??;
+    Ok(())
+}
+
+/// The smallest stack, in [`STEP`]s, on which [`stack_probe`] runs `shape` `n` long or deep
+/// (`deepest`) to its end, each try in a process of its own.
+fn smallest(shape: &str, n: &str) -> Result<usize, Box<dyn std::error::Error>> {
+    let fits = |bytes: usize| -> Result<(bool, String), Box<dyn std::error::Error>> {
+        let (status, output) = Process::spawn(
+            Command::new(std::env::current_exe()?)
+                .args(["--exact", "query_threads_tests::stack_probe", "--ignored"])
+                .env(PROBE, format!("{shape},{n},{bytes}")),
+        )?
+        .finish(PROBE_LIMIT)?;
+        Ok((status.success(), output))
+    };
+    let roomy = 256 << 20;
+    if let (false, output) = fits(roomy)? {
+        return Err(format!("{shape} {n} doesn't run on {} MiB:\n{output}", roomy >> 20).into());
+    }
+    let (mut low, mut high) = (STEP, 32 * STEP);
+    while !fits(high)?.0 {
+        (low, high) = (high, (2 * high).min(roomy));
+    }
+    while high - low > STEP {
+        let middle = (low + high) / 2 / STEP * STEP;
+        if fits(middle)?.0 {
+            high = middle;
+        } else {
+            low = middle;
+        }
+    }
+    Ok(high)
+}
+
+/// What the guard holds each shape to: a base and a figure a level. On Windows, the figures
+/// the threads are sized by. On Linux, its own: from the same measurement there, with the
+/// same margin on its tightest shape as Windows has, so a growth of the frames that fails
+/// on Windows fails on Linux too.
+#[cfg(windows)]
+const ALLOWANCE: (usize, usize) = (
+    nrese_server::threads::STACK_BASE,
+    nrese_server::threads::STACK_PER_LEVEL,
+);
+#[cfg(not(windows))]
+const ALLOWANCE: (usize, usize) = (96 << 10, 18_720);
+
+/// The stack each shape takes through the product's routes is within its [`ALLOWANCE`]: a
+/// nested shape at the deepest the parser accepts within the base and a level's figure for
+/// each level, a long one at 2,000 within the base, and no more at 2,000 than at 500 but for
+/// a step. One figure a level serves every shape: the guard fails when any shape's need
+/// passes its allowance, where a thread would be outgrown.
+#[test]
+#[cfg_attr(debug_assertions, ignore = "the release build's frames")]
+fn the_stack_figures_hold() -> Outcome {
+    let (base, per_level) = ALLOWANCE;
+    let kib = |bytes: usize| bytes >> 10;
+    let mut over = Vec::new();
+    eprintln!(
+        "threads: {} KiB; allowance: base {} KiB, {} B a level",
+        kib(nrese_server::threads::QUERY_STACK),
+        kib(base),
+        per_level
+    );
+    for shape in NESTED {
+        let (_, _, levels) = deepest_of(shape);
+        let (taken, figure) = (smallest(shape, "deepest")?, base + levels * per_level);
+        eprintln!(
+            "{shape}: {levels} levels, {} KiB of {} KiB",
+            kib(taken),
+            kib(figure)
+        );
+        if taken > figure {
+            over.push(format!(
+                "{shape}: {} KiB, over {} KiB",
+                kib(taken),
+                kib(figure)
+            ));
+        }
+    }
+    for shape in LONG {
+        let (short, long) = (smallest(shape, "500")?, smallest(shape, "2000")?);
+        eprintln!(
+            "{shape}: {} KiB at 500, {} KiB at 2,000",
+            kib(short),
+            kib(long)
+        );
+        if long > base || long > short + STEP {
+            over.push(format!(
+                "{shape}: {} KiB at 500, {} KiB at 2,000, over {} KiB or growing",
+                kib(short),
+                kib(long),
+                kib(base)
+            ));
+        }
+    }
+    assert!(over.is_empty(), "{}", over.join("\n"));
     Ok(())
 }

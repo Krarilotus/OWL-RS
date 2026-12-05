@@ -33,10 +33,14 @@ nrese-rdf = { path = "../rdf/nrese-rdf" }
 nrese-rdf-io = { path = "../rdf/nrese-rdf-io" }
 nrese-reasoner = { path = "../nrese-reasoner" }
 nrese-sparql = { path = "../nrese-sparql" }
+# The deepest nesting the parsers accept, which the threads' stack is sized for (src/threads.rs).
+nrese-sparql-syntax = { path = "../rdf/nrese-sparql-syntax" }
 nrese-store = { path = "../nrese-store", features = ["openapi"] }
 # The calendar of `restore --until-time` (src/config/cli.rs).
 nrese-xsd = { path = "../rdf/nrese-xsd" }
 parking_lot = { workspace = true }
+# The parallel pool, sized at start (src/threads.rs).
+rayon = { workspace = true }
 # rustls only (no OpenSSL: the binary needs no system TLS library), trusting the bundled
 # roots and the machine's CA store (an identity provider with an internal certificate).
 reqwest = { version = "0.12.24", default-features = false, features = ["charset", "http2", "json", "rustls-tls", "rustls-tls-native-roots"] }
@@ -77,8 +81,6 @@ h2 = "0.4"
 tower = { version = "0.5.2", features = ["util"] }
 # A paused clock that tests advance themselves: deadlines decided without real time.
 tokio = { version = "1.48.0", features = ["test-util"] }
-# The deepest queries the parser accepts (tests/it/query_threads_tests.rs).
-nrese-sparql-syntax = { path = "../rdf/nrese-sparql-syntax" }
 
 [lints]
 workspace = true

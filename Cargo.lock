@@ -1276,6 +1276,7 @@ dependencies = [
  "nrese-store",
  "nrese-xsd",
  "parking_lot",
+ "rayon",
  "reqwest",
  "serde",
  "serde_json",
