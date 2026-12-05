@@ -77,6 +77,8 @@ h2 = "0.4"
 tower = { version = "0.5.2", features = ["util"] }
 # A paused clock that tests advance themselves: deadlines decided without real time.
 tokio = { version = "1.48.0", features = ["test-util"] }
+# The deepest queries the parser accepts (tests/it/query_threads_tests.rs).
+nrese-sparql-syntax = { path = "../rdf/nrese-sparql-syntax" }
 
 [lints]
 workspace = true

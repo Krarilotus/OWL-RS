@@ -200,7 +200,7 @@ pub(super) fn configure(dir: &Path, data: &Path) -> std::io::Result<PathBuf> {
 
 /// A process of this build's binary, killed and reaped when dropped. What it writes is
 /// kept for the failure messages, and its lines are passed on as they come.
-struct Process {
+pub(super) struct Process {
     child: Child,
     output: Arc<Mutex<String>>,
     /// Closed once both its standard output and its standard error are.
@@ -208,7 +208,7 @@ struct Process {
 }
 
 impl Process {
-    fn spawn(command: &mut Command) -> std::io::Result<Self> {
+    pub(super) fn spawn(command: &mut Command) -> std::io::Result<Self> {
         let child = command
             // Plain log lines, without terminal colours.
             .env("NO_COLOR", "1")
@@ -283,7 +283,7 @@ impl Process {
     }
 
     /// Waits, within `limit`, for the process to end: its status and output.
-    fn finish(
+    pub(super) fn finish(
         mut self,
         limit: Duration,
     ) -> Result<(std::process::ExitStatus, String), Box<dyn std::error::Error>> {
@@ -479,6 +479,33 @@ impl Server {
             return Err(self.failed(&format!("{repo}: {query}: {status} {text}")));
         }
         Ok((sorted(&text), header))
+    }
+
+    /// The EXPLAIN of `query` (`how`: `true` runs it, `plan` plans it): fails unless it
+    /// succeeds.
+    pub(super) async fn explain(
+        &self,
+        repo: &str,
+        query: &str,
+        how: &str,
+    ) -> Result<String, Box<dyn std::error::Error>> {
+        let response = self
+            .http
+            .post(format!("{}/api/v1/repositories/{repo}/query", self.url))
+            .bearer_auth(TOKEN)
+            .form(&[("query", query), ("explain", how)])
+            .send()
+            .await
+            .map_err(|error| self.failed(&format!("{repo}: explain={how} {query}: {error}")))?;
+        let status = response.status();
+        let text = response
+            .text()
+            .await
+            .map_err(|error| self.failed(&format!("{repo}: explain={how} {query}: {error}")))?;
+        if !status.is_success() {
+            return Err(self.failed(&format!("{repo}: explain={how} {query}: {status} {text}")));
+        }
+        Ok(text)
     }
 
     /// `PUT`s or `PATCH`es (`method`) the JSON `body` to `path`: fails unless it succeeds.
