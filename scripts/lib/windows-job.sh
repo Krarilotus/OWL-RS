@@ -117,13 +117,16 @@ run() {
   echo "$EPOCHSECONDS" | tee "${pybin%/*}/.last-used" > "${base%/tools/python.exe}/.last-used"
   export PATH="$pybin:$PATH"
   # The console's Node (scripts/lib/gate-node.sh), the job's own under the host's cache, first on
-  # PATH: the tier's console step runs with the pinned build, never the host's.
+  # PATH: the tier's console step runs with the pinned build, never the host's. The stack tier
+  # has no console step.
   local nodebin
-  # shellcheck source=gate-node.sh
-  . scripts/lib/gate-node.sh
-  nodebin=$(NRESE_PYTHON=python gate_node "$cache" scripts/lib/gate-tools.txt) || infra "no Node for the console"
-  echo "$EPOCHSECONDS" > "$nodebin/.last-used"
-  export PATH="$nodebin:$PATH"
+  if [ "$tier" = windows ]; then
+    # shellcheck source=gate-node.sh
+    . scripts/lib/gate-node.sh
+    nodebin=$(NRESE_PYTHON=python gate_node "$cache" scripts/lib/gate-tools.txt) || infra "no Node for the console"
+    echo "$EPOCHSECONDS" > "$nodebin/.last-used"
+    export PATH="$nodebin:$PATH"
+  fi
   # The pinned cargo-nextest (scripts/lib/gate-nextest.sh), first on PATH. Then the one the tier gets:
   # cargo looks in $CARGO_HOME/bin before PATH, where a host's own would stand in. Its version counts
   # only from a version command that succeeded.
