@@ -21,7 +21,7 @@
 # any Windows host with what the tier uses there (below, `has`, in the fleet config's names), which
 # runs the commit's own scripts/lib/windows-job.ps1 and through it its scripts/check.sh windows.
 # MODE stack (LIST empty): the same job on the same hosts, running scripts/check.sh stack (the stack
-# guard in the release profile) in place of windows (NRESE_WINDOWS_TIER). Never a merge gate.
+# guard in the release profile) in place of windows (windows-job.ps1's TIER argument). Never a merge gate.
 # NRESE_GATE_HOSTS: only these hosts. It follows the job and reads its result: valid only when it
 # is for TREE, LIST_HASH, this tier and IDENTITY (the toolchain and the flags,
 # scripts/lib/gate-key.sh) and left no tracked file changed; for windows also only when the suite
@@ -120,7 +120,10 @@ case $mode in
     has='["rust"]'
     reason="the merge check's Windows part (scripts/check.sh windows); no merge without it"
     # The stack guard on Windows (scripts/check.sh stack), through the same job: its release build and
-    # four tests took 16 min on the Windows host, x 1.5.
+    # four tests estimated at 16 min, x 1.5. 9 GB: the same release build of nrese-server and its `it`
+    # tests at 4 build jobs, with these tests run, is expected at 6.3 GB on the Windows host (the
+    # fleet's record of five runs). Its tier is a step argument (windows-job.ps1), so the fleet
+    # measures it apart from the Windows part's test-profile build.
     [ "$mode" = windows ] || { est=${NRESE_GATE_EST_MIN:-24}; reason="the stack guard on Windows (scripts/check.sh stack)"; } ;;
   *) cores=${NRESE_GATE_CORES:-2} ram=${NRESE_GATE_RAM_GB:-4} est=${NRESE_GATE_EST_MIN:-10} ;;
 esac
@@ -165,8 +168,11 @@ gate() {
     [ -z "$class" ] || echo "priority_class = $(q "$class")"
     echo "est_min = $est"
     [ -z "$deadline" ] || echo "step_deadline_min = $deadline"
-    if [ "$mode" = windows ] || [ "$mode" = stack ]; then
+    if [ "$mode" = windows ]; then
       printf 'steps = [["powershell", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", %s, %s]]\n' \
+        '"scripts/lib/windows-job.ps1"' "$(q "$tree")"
+    elif [ "$mode" = stack ]; then
+      printf 'steps = [["powershell", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", %s, %s, "stack"]]\n' \
         '"scripts/lib/windows-job.ps1"' "$(q "$tree")"
     elif [ -n "$long" ]; then
       printf 'steps = [["bash", "-c", %s, "gate-list", %s, %s, %s, %s, %s]]\n' "$(q "$from_git")" \
@@ -184,8 +190,6 @@ gate() {
     echo "RUST_TEST_THREADS = $(q "$cores")"
     # Windows has no slice: the build's own job object holds it to the ask.
     [ "$mode" != windows ] && [ "$mode" != stack ] || echo "NRESE_MEMORY_CAP_GB = $(q "$ram")"
-    # The Windows part's job runs the tier it is given (scripts/lib/windows-job.sh).
-    [ "$mode" != stack ] || echo "NRESE_WINDOWS_TIER = \"stack\""
     # The suite contracts the Windows part runs: LIST's (scripts/check.sh windows_contracts); none, all.
     [ "$mode" != windows ] || [ ! -s "$list" ] || echo "NRESE_CONTRACTS = $(q "$(paste -sd ' ' "$list")")"
     for var in NRESE_TARGET_CPU RUSTFLAGS NRESE_W3C_OPTIONAL NRESE_GATE_BUDGET_GB; do

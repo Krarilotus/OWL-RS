@@ -336,10 +336,17 @@ stack_tests=(
   the_server_validates_a_commit_whatever_stack_its_environment_sets
   the_stack_figures_hold
 )
+# The stack guard's one release build: its test binary and the product's executable, which the
+# tests run, at the job's build jobs (CARGO_BUILD_JOBS). Each test then runs what it built.
+stack_build() {
+  "$guarded" nextest run --locked --cargo-profile release --no-run -p nrese-server --test it 2>&1 \
+    | tee "$stack_logs/build.txt"
+  return "${PIPESTATUS[0]}"
+}
 # NAME: the stack guard's test NAME in the release profile, alone; its output also in $stack_logs.
 stack_test() {
   "$guarded" nextest run --locked --cargo-profile release --no-fail-fast --no-tests=fail -p nrese-server \
-    -E "binary_id(nrese-server::it) & test(=query_threads_tests::$1)" 2>&1 | tee "$stack_logs/$1.log"
+    --test it -E "binary_id(nrese-server::it) & test(=query_threads_tests::$1)" 2>&1 | tee "$stack_logs/$1.log"
   return "${PIPESTATUS[0]}"
 }
 # [reported]: each of the stack guard's tests as a step (reported: with its JUnit report, for the
@@ -351,6 +358,9 @@ stack_guard() {
   stack_logs=${FLEET_OUT:+$FLEET_OUT/stack-guard}
   stack_logs=${stack_logs:-$(mktemp -d)}
   mkdir -p "$stack_logs" || { results+=("2  stack guard: no $stack_logs"); return; }
+  step "stack guard: build" stack_build
+  # A failed build fails the guard once: its tests would only build again.
+  [ "${results[-1]%% *}" = 0 ] || return
   for name in "${stack_tests[@]}"; do
     if [ "${1:-}" = reported ]; then
       step "stack guard: $name" reported "stack-$name" stack_test "$name"

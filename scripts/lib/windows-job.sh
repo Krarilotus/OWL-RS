@@ -29,7 +29,8 @@
 # Results ($FLEET_OUT), as scripts/lib/gate-job.sh's: gate.log, the run's output; check.log,
 # check.sh's; attempt, this attempt's name; gate.json, what it was (scripts/lib/gate-record.py).
 # NRESE_WINDOWS_TIER: the tier it runs and records, `windows` (the default) or `stack` (scripts/check.sh
-# stack, the stack guard, submitted by scripts/lib/fleet-gate.sh stack).
+# stack, the stack guard, submitted by scripts/lib/fleet-gate.sh stack); windows-job.ps1 sets it from
+# its TIER argument.
 #
 # Exit: check.sh's (0 passed, 1 failed, 75 no verdict); 3 when the run couldn't be made.
 set -u
