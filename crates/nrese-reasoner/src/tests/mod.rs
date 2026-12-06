@@ -2802,8 +2802,8 @@ pub(super) fn support_sets_against_closures() {
     let env = |name: &str| std::env::var(name).ok().and_then(|v| v.parse::<u64>().ok());
     // In every form, a fixed case catches a property chain `p ∘ p ⊑ p` from a list axiom
     // that doesn't make `p` transitive, which no drawn witness catches. It counts toward no
-    // coverage. The full draw checks every one of the 30 cases the witnesses come from, for
-    // breadth.
+    // coverage. The nightly checks every one of the 30 cases the witnesses come from; a
+    // seeded run checks 150, for breadth.
     {
         let mut vocabulary = LocalVocabulary::default();
         let placed = placed_in(&mut vocabulary, CHAIN_SUPPORTS);
@@ -2824,7 +2824,7 @@ pub(super) fn support_sets_against_closures() {
             "the fixed chain case",
         );
     }
-    let cases = fuzz_cases(30, 30);
+    let cases = fuzz_cases(30, if nightly() { 30 } else { 150 });
     let pinned = pinned_cases();
     let mut families = OntologyFamilies::default();
     let witnesses = [0, 2, 5, 6, 8, 10, 15, 21, 24, 28];
@@ -2921,8 +2921,9 @@ pub(super) fn support_set_updates_against_recomputation() {
     let env = |name: &str| std::env::var(name).ok().and_then(|v| v.parse::<u64>().ok());
     // In every form, a fixed case ([`CHAIN_UPDATE`]) comes first: it catches a property
     // chain `p ∘ p ⊑ p` from a list axiom that doesn't make `p` transitive, which no drawn
-    // witness catches, and counts toward no coverage. The full draw's 80 cases add breadth.
-    let cases = fuzz_cases(30, 80);
+    // witness catches, and counts toward no coverage. The full draw adds breadth: 80 cases in
+    // the nightly, 150 in a seeded run.
+    let cases = fuzz_cases(30, if nightly() { 80 } else { 150 });
     let pinned = pinned_cases();
     let witnesses = [
         0, 1, 2, 4, 5, 6, 7, 8, 9, 10, 11, 12, 14, 15, 16, 17, 19, 20, 21, 22, 24, 26, 28, 29,
