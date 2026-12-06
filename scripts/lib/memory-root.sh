@@ -10,33 +10,40 @@
 #       writable, or the directory can't be made, it exports nothing (and unsets a root the
 #       script was given), and the tests use what they use without a root.
 #
-# It sets the script's EXIT, INT and TERM traps, first, before anything is made: a signal at any
-# point finds either nothing of this run's or the run's own directory to remove. The name is
-# chosen without making anything (mktemp -u) and recorded before mkdir makes it. Only that
-# record is removed (memory_root_leave), never a root the script was given. A script that sets
-# its own traps calls memory_root_leave in them.
+# It sets the script's EXIT, INT and TERM traps (none where /dev/shm can't be used). While the
+# directory is made (mktemp -d, in a
+# child that ignores INT and TERM, so it ends having made the directory and named it, or
+# without either), the shell holds an INT or TERM back; once the name is recorded, the traps
+# are set and a held-back signal ends the script, whose exit removes the directory. The removal
+# (memory_root_leave) ignores INT and TERM, so a signal can't stop it part way; it removes only
+# the directory this run made, never a root the script was given, and keeps the script's exit
+# status. A script that sets its own traps calls memory_root_leave in them.
 
-memory_root_made=""
+_memory_root=""
 
 memory_root_leave() {
-  [ -z "$memory_root_made" ] || rm -rf -- "$memory_root_made"
+  local status=$?
+  trap '' INT TERM
+  [ -z "$_memory_root" ] || rm -rf -- "$_memory_root"
+  return "$status"
 }
 
 memory_root_enter() {
   unset NRESE_TEST_MEMORY_ROOT
+  [ -d /dev/shm ] && [ -w /dev/shm ] || return 0
+  local pending="" root
+  trap 'pending=130' INT
+  trap 'pending=143' TERM
+  root=$(
+    trap '' INT TERM
+    exec mktemp -d /dev/shm/nrese-gate-XXXXXX
+  ) || root=""
+  if [ -n "$root" ]; then
+    _memory_root=$root
+    export NRESE_TEST_MEMORY_ROOT=$root
+  fi
   trap memory_root_leave EXIT
   trap 'exit 130' INT
   trap 'exit 143' TERM
-  [ -d /dev/shm ] && [ -w /dev/shm ] || return 0
-  local root
-  for _ in 1 2 3 4 5; do
-    root=$(mktemp -u /dev/shm/nrese-gate-XXXXXX) || return 0
-    [ -e "$root" ] && continue
-    memory_root_made=$root
-    if mkdir -m 700 -- "$root" 2> /dev/null; then
-      export NRESE_TEST_MEMORY_ROOT=$root
-      return 0
-    fi
-    memory_root_made=""
-  done
+  [ -z "$pending" ] || exit "$pending"
 }
