@@ -334,15 +334,20 @@ const SCANNED: usize = 8;
 
 /// The aggregates of a `SELECT`, each with its variable: an equal aggregate shares the
 /// variable. Each is held once, in the list. Up to [`SCANNED`], an aggregate is found by a
-/// scan of the list; past them, by its hash ([`Parser::hash`]), then compared with those of
-/// that hash.
+/// scan of the list; past them, it is first compared with the one last found, then found by
+/// its hash ([`Parser::hash`]) and compared with those of that hash.
 #[derive(Default)]
 struct Aggregates {
     list: Vec<(Variable, AggregateExpression)>,
     /// The places in `list` of each hash's aggregates, in the list's order: empty while the
     /// list holds [`SCANNED`] or fewer, built as it outgrows them.
     by_hash: HashMap<u64, smallvec::SmallVec<[usize; 1]>, std::hash::BuildHasherDefault<Hashed>>,
+    /// The place in `list` of the aggregate an indexed list last found by its hash.
+    last: std::cell::Cell<Option<usize>>,
 }
+
+/// The bytes of an entry of [`Aggregates::by_hash`].
+const INDEX_ENTRY: usize = size_of::<(u64, smallvec::SmallVec<[usize; 1]>)>();
 
 impl Aggregates {
     /// Whether an aggregate is found by its hash: the list has outgrown [`SCANNED`].
@@ -350,16 +355,27 @@ impl Aggregates {
         self.list.len() > SCANNED
     }
 
+    /// The aggregate last found by its hash, if `aggregate` is equal to it: a repeat costs one
+    /// comparison, as the line's scan of a list whose first aggregate it repeats.
+    fn again(&self, aggregate: &AggregateExpression) -> Option<&Variable> {
+        let (variable, last) = &self.list[self.last.get()?];
+        (last == aggregate).then_some(variable)
+    }
+
     /// The first aggregate in the list equal to `aggregate`: by its hash, `hash`, in an indexed
-    /// list, by a scan in another.
+    /// list, where it is then the one last found; by a scan in another.
     fn find(&self, hash: Option<u64>, aggregate: &AggregateExpression) -> Option<&Variable> {
         let i = match hash {
-            Some(hash) => self
-                .by_hash
-                .get(&hash)?
-                .iter()
-                .copied()
-                .find(|&i| self.list[i].1 == *aggregate)?,
+            Some(hash) => {
+                let i = self
+                    .by_hash
+                    .get(&hash)?
+                    .iter()
+                    .copied()
+                    .find(|&i| self.list[i].1 == *aggregate)?;
+                self.last.set(Some(i));
+                i
+            }
             None => self.list.iter().position(|(_, a)| a == aggregate)?,
         };
         Some(&self.list[i].0)
@@ -367,17 +383,14 @@ impl Aggregates {
 
     /// The room the index is to reserve before it takes one more hash ([`Parser::room`]).
     fn room(&self, parser: &Parser<'_>) -> ParseResult<usize> {
-        let entry = size_of::<(u64, smallvec::SmallVec<[usize; 1]>)>();
-        parser.room(self.by_hash.len(), self.by_hash.capacity(), entry)
+        parser.room(self.by_hash.len(), self.by_hash.capacity(), INDEX_ENTRY)
     }
 
-    /// The room the index reserves as it is built, for the list's [`SCANNED`] and the one past
-    /// them: charged as [`Parser::room`] charges a table of [`SCANNED`] that grows.
+    /// The room the index reserves as it is built: the entries it is built with, the list's
+    /// [`SCANNED`] and the one past them, charged first ([`Parser::table`]).
     fn first_room(parser: &Parser<'_>) -> ParseResult<usize> {
-        let entry = size_of::<(u64, smallvec::SmallVec<[usize; 1]>)>();
-        parser
-            .room(SCANNED, SCANNED, entry)
-            .map(|more| SCANNED + more)
+        parser.table(SCANNED + 1, INDEX_ENTRY)?;
+        Ok(SCANNED + 1)
     }
 
     /// `aggregate`, whose hash is `hash`, added with its variable to an indexed list, the index
@@ -584,8 +597,14 @@ impl<'a> Parser<'a> {
             return Ok(0);
         }
         let grown = (2 * capacity).max(4);
-        self.charge(grown * 3 * (entry + 1))?;
+        self.table(grown, entry)?;
         Ok(grown - len)
+    }
+
+    /// Charges a hash table's room for `entries` of `entry` bytes before it is reserved, as
+    /// [`Self::room`] charges a table it grows to that many.
+    fn table(&self, entries: usize, entry: usize) -> ParseResult<()> {
+        self.charge(entries * 3 * (entry + 1))
     }
 
     /// An error at the next token.

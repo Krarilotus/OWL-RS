@@ -575,12 +575,20 @@ impl<'a> Parser<'a> {
             Some((of, aggregates)) if *of == query => Some(&**aggregates),
             _ => None,
         };
-        // An indexed list is searched by hash, a short one by a scan.
-        let hash = aggregates
-            .filter(|aggregates| aggregates.indexed())
-            .map(|_| self.hash(&aggregate));
-        if let Some(variable) = aggregates.and_then(|aggregates| aggregates.find(hash, &aggregate))
-        {
+        // A short list is searched by a scan. An indexed one is compared with the aggregate it
+        // last found, then searched by hash.
+        let mut hash = None;
+        let found = match aggregates {
+            Some(aggregates) if aggregates.indexed() => {
+                aggregates.again(&aggregate).or_else(|| {
+                    let hashed = *hash.insert(self.hash(&aggregate));
+                    aggregates.find(Some(hashed), &aggregate)
+                })
+            }
+            Some(aggregates) => aggregates.find(None, &aggregate),
+            None => None,
+        };
+        if let Some(variable) = found {
             self.charge(variable.as_str().len())?;
             return Ok(variable.clone().into());
         }
