@@ -2578,9 +2578,11 @@ ex:i0 rdf:type ex:C4 @1"#;
 
 /// A case of the support set updates' oracle with a property chain `p2 ∘ p2 ⊑ p2` from a
 /// list axiom, as placed before its change; the change moves two statements to the next
-/// graph and places one of the chain's list facts in a second graph
-/// ([`support_set_updates_against_recomputation`]). Drawn once as case 70; fixed here,
-/// whatever the generator draws.
+/// graph, one of them a list fact of the chain, and places another of them in a second
+/// graph ([`support_set_updates_against_recomputation`]). Where the chain makes `p2`
+/// transitive the update refuses the change (a recomputation answers it); where it doesn't,
+/// the update serves it and every graph's reader is shown too little. Drawn once as case
+/// 70; fixed here, whatever the generator draws.
 const CHAIN_UPDATE: &str = r#"ex:i0 ex:p3 ex:i4 @1
 _:l1a rdf:first ex:p2 @0
 _:l1a rdf:rest _:l1b @0
@@ -3234,8 +3236,7 @@ pub(super) fn support_set_updates_against_recomputation() {
             }
         }
         match (fixed, served) {
-            (true, served) => {
-                assert!(served, "the fixed case's update is served");
+            (true, _) => {
                 // It counts toward no coverage.
                 (remarked, decided) = (0, 0);
             }
