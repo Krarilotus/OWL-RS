@@ -381,6 +381,23 @@ fn a_fully_bound_graph_seek_reads_every_stack_of_its_model() {
     }
 }
 
+/// Spec: [`nrese_engine::ProbeCursor::seek`]'s component is subject 0, predicate 1 or
+/// object 2; a step on the graph (3) is [`nrese_engine::ProbeCursor::seek_graph`]'s, and
+/// `seek` refuses it in debug builds.
+#[cfg(debug_assertions)]
+#[test]
+#[should_panic(expected = "the graph's step is seek_graph")]
+fn a_seek_on_the_graph_is_refused_in_debug_builds() {
+    let (engine, _, _) = graph_store(&[]);
+    let snapshot = engine.snapshot();
+    let mut cursor = snapshot.probe_cursor(ReadModel::Asserted);
+    let probe = QuadPattern {
+        graph: GraphSelector::Exact(TermId::DEFAULT_GRAPH),
+        ..QuadPattern::all()
+    };
+    let _ = cursor.seek(&probe, 3);
+}
+
 /// Spec: a read of the named graphs only expands no equality class and charges nothing, so
 /// [`nrese_engine::ProbeCursor::for_each_until`] visits every match of it, as
 /// [`Snapshot::quads_for_pattern_in`] yields them, even with a stop that holds from the first

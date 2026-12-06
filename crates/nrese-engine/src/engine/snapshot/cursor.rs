@@ -256,6 +256,10 @@ impl<'a> ProbeCursor<'a> {
     /// index order whose bound prefix ends with `component`, where the layout has one.
     /// The graph's step is [`Self::seek_graph`].
     pub fn seek(&mut self, pattern: &QuadPattern, component: usize) -> Seek {
+        debug_assert!(
+            component < 3,
+            "seek steps on subject, predicate or object; the graph's step is seek_graph"
+        );
         let normalised;
         let pattern = match self.canonical {
             true => {
