@@ -178,6 +178,29 @@ fn generated_names_keep_clear_of_the_query_s_own() {
     assert!(debug.contains("\"___agg"), "{debug}");
 }
 
+/// An aggregate equal to an earlier one of its query shares that one's variable, however
+/// many distinct ones the query has before it: `n` distinct aggregates, then each of them
+/// again, the first last, give `n` variables. The counts cross where the parser stops
+/// comparing an aggregate with each of the query's and finds it by its hash (past eight).
+#[test]
+fn an_aggregate_again_shares_its_variable_however_many_come_before() {
+    for n in 1..=20 {
+        let count = |i: usize| format!("COUNT(?f{i}) > 0");
+        let distinct: Vec<String> = (0..n).map(count).collect();
+        let again: Vec<String> = (0..n).rev().map(count).collect();
+        let text = format!(
+            "SELECT ?u WHERE {{ ?u <urn:p> ?f }} GROUP BY ?u HAVING ({} && {})",
+            distinct.join(" && "),
+            again.join(" && ")
+        );
+        let debug = format!("{:?}", parse(&text));
+        let names = (0..=2 * n)
+            .filter(|k| debug.contains(&format!("\"__agg{k}\"")))
+            .count();
+        assert_eq!(names, n, "{n} distinct aggregates, each again: {debug}");
+    }
+}
+
 /// Spec: a parse charged to a budget gives the algebra and the generated names of one
 /// without (the query's own `__` names in an alias or a blank node label make them longer,
 /// one in a comment doesn't), and a text read again for its names keeps the charge of its
