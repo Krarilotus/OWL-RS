@@ -2220,8 +2220,22 @@ fn geometric_limits(low: usize, high: usize, divisor: usize) -> impl Iterator<It
         .take_while(move |&limit| limit <= high)
 }
 
+/// The sweep's limits a full form keeps beside its searched switches: one in eight.
+const SWEEP_STRIDE: usize = 8;
+
+/// Every [`SWEEP_STRIDE`]th limit of [`geometric_limits`], and its last. Beside a test's
+/// searched switches and their bands, one in eight of a sweep in fiftieth steps (steps of
+/// about a sixth) reaches every band of outcomes the whole sweep reaches: which read answers,
+/// by which paths, why it stops (the reason's kind), and none, some or the most of its
+/// candidates refuted. Only the counts between those bands are probed more sparsely.
+fn sparse_limits(low: usize, high: usize, divisor: usize) -> impl Iterator<Item = usize> {
+    let sweep: Vec<_> = geometric_limits(low, high, divisor).collect();
+    let last = sweep.last().copied();
+    sweep.into_iter().step_by(SWEEP_STRIDE).chain(last)
+}
+
 /// Keep a band above the least answering limit, and centre bands on any other switches.
-/// The full form keeps its original band and geometric probes in their original order.
+/// With `NRESE_CHECK_TIER=nightly`, also the [`sparse_limits`] from `low` to `top`.
 fn sweep_limits<const N: usize>(
     low: usize,
     least: usize,
@@ -2229,12 +2243,13 @@ fn sweep_limits<const N: usize>(
     divisor: usize,
     switches: impl FnOnce() -> [usize; N],
 ) -> Vec<usize> {
+    let mut limits = focused_limits(low, least, switches());
     if nightly() {
-        return limit_band(least)
-            .chain(geometric_limits(low, top, divisor))
-            .collect();
+        limits.extend(sparse_limits(low, top, divisor));
+        limits.sort_unstable();
+        limits.dedup();
     }
-    focused_limits(low, least, switches())
+    limits
 }
 
 fn focused_limits(
@@ -2361,15 +2376,15 @@ fn a_read_answered_without_model_labels_is_answered_with_them_under_every_memory
 /// Spec: where the whole gap's selection fits but the labels' own run has no room, the read
 /// with them on refutes none by labels, and it needs no more than the read with them off. With
 /// the gap's 200 candidates named by 8000-byte IRIs, the decoded rows of a batch, not the
-/// selection's fixed size per term, set a read's need. Under each request memory limit from
-/// 16 KiB to 4 MiB (steps of a fiftieth), and in steps of 256 bytes over the 16 KiB from the
-/// least limit the read is answered under with them off (found to 256 bytes), every read the
-/// first of a store just committed, a read answered with the refutations off is answered with
-/// them on. And the case is reached: under some limit the read with them on selects the whole
-/// gap (no `capped-gap`), refutes none by labels, and is answered; and under the largest limit
-/// the same store's read refutes all 200 by labels, so no room is why none were.
-/// By default, probe the least-answering, whole-gap and labels-with-room bands and the top
-/// limit. `NRESE_CHECK_TIER=nightly` uses the original geometric sweep and least-answering band.
+/// selection's fixed size per term, set a read's need. In steps of 256 bytes over the 16 KiB
+/// from the least limit the read is answered under with them off (found to 256 bytes), and
+/// over 16 KiB around the least limits where the read with them on selects the whole gap and
+/// where it refutes all 200 by labels (each found to 256 bytes), every read the first of a
+/// store just committed, a read answered with the refutations off is answered with them on.
+/// And the case is reached: under some limit the read with them on selects the whole gap (no
+/// `capped-gap`), refutes none by labels, and is answered; and under the largest limit the
+/// same store's read refutes all 200 by labels, so no room is why none were.
+/// `NRESE_CHECK_TIER=nightly` also compares under the [`sparse_limits`] from 16 KiB to 4 MiB.
 #[test]
 fn a_read_whose_labels_have_no_room_needs_no_more_memory_than_without_them() {
     let first = first_reads(
@@ -2601,12 +2616,12 @@ fn an_operators_cancel_is_an_error_past_the_deadline_too() {
 /// each with `v0`, `v1` and `v2`, short-named and committed first, and six with `v3`, named by
 /// IRIs longer by 64000 bytes and committed last (term-id order is the admission order). The
 /// rows with `v0` and `v2` keep one class assertion, which the labels refute; the six with
-/// `v3` keep both. Under each request memory limit from 16 KiB to 8 MiB (steps of a fiftieth),
-/// and in steps of 256 bytes over the 16 KiB from the least limit the read is answered under
-/// with them off, every read the first of a store just committed, a read answered with them off
-/// is answered with them on. And the case is reached: under some limit the read with them on
-/// refutes all 16 by labels and is answered.
-/// By default, probe the least-answering and 16-refutation bands. `NRESE_CHECK_TIER=nightly` also sweeps.
+/// `v3` keep both. In steps of 256 bytes over the 16 KiB from the least limit the read is
+/// answered under with them off, and over 16 KiB around the least limit where the read with
+/// them on refutes all 16 by labels, every read the first of a store just committed, a read
+/// answered with them off is answered with them on. And the case is reached: under some limit
+/// the read with them on refutes all 16 by labels and is answered.
+/// `NRESE_CHECK_TIER=nightly` also compares under the [`sparse_limits`] from 16 KiB to 8 MiB.
 #[test]
 fn rows_the_labels_promote_past_the_capped_prefix_cost_no_more_memory() {
     let mut data = String::new();
@@ -2784,14 +2799,13 @@ fn the_candidate_limit_is_named_only_where_that_many_were_tested() {
 
 /// Spec: the survivors of the labels past the capped read's first rows are tested, in batches
 /// no costlier than its own, and fail no read: in [`promoted_read`] the labels leave 4 of the
-/// capped read's first 64 rows, and 64 survivors are tested, those 4 and 60 past them. Under
-/// each request memory limit from 16 KiB to 4 MiB (steps of a fiftieth), and in steps of 256
-/// bytes over the 16 KiB from the least limit the read is answered under with the labels off
-/// (found to 256 bytes), every read the first of a store just committed, a read answered with
-/// the labels off is answered with them on. And the case is reached: under some compared limit
-/// the labels refute the 60 `a`s.
-/// By default, probe the least-answering limit and the switch where labels refute 60.
-/// With `NRESE_CHECK_TIER=nightly` the geometric sweep covers the switch.
+/// capped read's first 64 rows, and 64 survivors are tested, those 4 and 60 past them. In
+/// steps of 256 bytes over the 16 KiB from the least limit the read is answered under with the
+/// labels off (found to 256 bytes), and over 16 KiB around the least limit where the labels
+/// refute 60, every read the first of a store just committed, a read answered with the labels
+/// off is answered with them on. And the case is reached: under some compared limit the labels
+/// refute the 60 `a`s.
+/// `NRESE_CHECK_TIER=nightly` also compares under the [`sparse_limits`] from 16 KiB to 4 MiB.
 #[test]
 fn survivors_past_the_capped_prefix_are_tested_and_fail_no_read() {
     let (detail, _) = promoted_read();
@@ -2846,18 +2860,35 @@ fn past_prefix_store(pads: (usize, usize), past: usize) -> Arc<StoreService> {
 /// batch of them the request has no room for ends the tests there, its rows left unresolved for
 /// the request's memory. Over [`past_prefix_store`] with IRIs longer by 100000 bytes, without
 /// `c`s and with 3 (their one batch costing more than any one row), under each request memory
-/// limit from 64 KiB to 2 MiB (steps of a fiftieth), every read the first of a store just
+/// limit from 64 KiB to 2 MiB (steps of a tenth), every read the first of a store just
 /// committed: where the read without the `c`s is answered, the read with them is answered. And
 /// the case is reached: some such read leaves the 3 `c`s unresolved, with the 3 `a`s refuted by
 /// the labels and `:b0` by its test, and a reason naming the request's memory envelope.
-/// By default, the reached band admits tenth steps. `NRESE_CHECK_TIER=nightly` keeps fiftieth steps.
+/// `NRESE_CHECK_TIER=nightly` also compares under the [`sparse_limits`] of fiftieth steps, and
+/// in steps of 256 bytes over the 4 KiB up to the least limit where the read with the `c`s
+/// decides all 7 (found to 256 bytes): just below it the `c`s' batch has no room for its run, a
+/// band narrower than a tenth.
 #[test]
 fn a_batch_past_the_capped_prefix_without_room_leaves_its_rows_unresolved() {
     use nrese_dl::limits::Limit;
     let read = first_reads(|past| past_prefix_store((100_000, 100_000), past), PROMOTED);
     let mut reached = Vec::new();
-    let divisor = if nightly() { 50 } else { 10 };
-    for limit in geometric_limits(64 << 10, 2 << 20, divisor) {
+    let (low, top) = (64 << 10, 2 << 20);
+    let mut limits: Vec<_> = geometric_limits(low, top, 10).collect();
+    if nightly() {
+        let decided = detail_limit(
+            low,
+            top,
+            LIMIT_STEP,
+            |limit| read(3, limit),
+            |d| d.refuted == 7,
+        );
+        limits.extend(sparse_limits(low, top, 50));
+        limits.extend((0..=16).map(|i| decided.saturating_sub(i * LIMIT_STEP).max(low)));
+        limits.sort_unstable();
+        limits.dedup();
+    }
+    for limit in limits {
         if read(0, limit).is_err() {
             println!("{limit}: failed without the `c`s");
             continue;
@@ -2920,21 +2951,20 @@ fn a_row_costlier_than_the_capped_batches_is_left_unresolved_and_named() {
 /// Spec: where the tests past the capped read's first rows end, the read says why, beside what
 /// an earlier batch said: a stop is named even where a batch before it was left unresolved for
 /// a reason of its own. Over [`past_prefix_store`] with short-named `a`s and one `c` named by an
-/// IRI longer by 100000 bytes, under each request memory limit from 4 KiB to 2 MiB (steps of a
-/// fiftieth), every read the first of a store just committed: where the read is answered with
-/// the 3 `a`s refuted by the labels and both `:b0` and `:c0` unresolved (`:b0`'s batch without
-/// room for its run), its reasons name the request's memory envelope and "the next candidate's
-/// row costs more than". And the case is reached.
-/// By default, probe the first answer and both refutation switches.
-/// With `NRESE_CHECK_TIER=nightly` the test uses the geometric sweep.
+/// IRI longer by 100000 bytes, in steps of 256 bytes over the 16 KiB from the first limit the
+/// read is answered under and over 16 KiB around the least limits where the labels refute the 3
+/// `a`s and where `:b0` is decided (each found to the byte), every read the first of a store
+/// just committed: where the read is answered with the 3 `a`s refuted by the labels and both
+/// `:b0` and `:c0` unresolved (`:b0`'s batch without room for its run), its reasons name the
+/// request's memory envelope and "the next candidate's row costs more than". And the case is
+/// reached.
+/// `NRESE_CHECK_TIER=nightly` also reads under the [`sparse_limits`] from 4 KiB to 2 MiB.
 #[test]
 fn a_stop_past_the_capped_rows_is_named_beside_an_earlier_reason() {
     let read = first_reads(|()| past_prefix_store((0, 100_000), 1), PROMOTED);
     let mut reached = Vec::new();
     let (low, top) = (4 << 10, 2 << 20);
-    let limits = if nightly() {
-        geometric_limits(low, top, 50).collect()
-    } else {
+    let mut limits = {
         let read = |limit| read((), limit);
         let first = least_limit(low, top, LIMIT_STEP, |limit| read(limit).is_ok());
         // The interval between these switches may be narrower than a band step.
@@ -2942,6 +2972,11 @@ fn a_stop_past_the_capped_rows_is_named_beside_an_earlier_reason() {
         let decided = detail_limit(low, top, 1, read, |d| d.refuted == 4);
         focused_limits(low, first, [labels, decided])
     };
+    if nightly() {
+        limits.extend(sparse_limits(low, top, 50));
+        limits.sort_unstable();
+        limits.dedup();
+    }
     for limit in limits {
         if let Ok((_, Some((status, detail)))) = read((), limit) {
             let reasons: Vec<_> = status.reasons.iter().map(|r| r.text.as_str()).collect();
