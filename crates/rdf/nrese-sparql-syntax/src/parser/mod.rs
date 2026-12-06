@@ -342,7 +342,7 @@ struct Aggregates {
     /// The places in `list` of each hash's aggregates, in the list's order: empty while the
     /// list holds [`SCANNED`] or fewer, built as it outgrows them.
     by_hash: HashMap<u64, smallvec::SmallVec<[usize; 1]>, std::hash::BuildHasherDefault<Hashed>>,
-    /// The place in `list` of the aggregate an indexed list last found by its hash.
+    /// The place in `list` of the aggregate an indexed list last found by its hash or took.
     last: std::cell::Cell<Option<usize>>,
 }
 
@@ -355,8 +355,8 @@ impl Aggregates {
         self.list.len() > SCANNED
     }
 
-    /// The aggregate last found by its hash, if `aggregate` is equal to it: a repeat costs one
-    /// comparison, as the line's scan of a list whose first aggregate it repeats.
+    /// The aggregate last found by its hash or added, if `aggregate` is equal to it: a repeat
+    /// costs one comparison, as the line's scan of a list whose first aggregate it repeats.
     fn again(&self, aggregate: &AggregateExpression) -> Option<&Variable> {
         let (variable, last) = &self.list[self.last.get()?];
         (last == aggregate).then_some(variable)
@@ -394,16 +394,17 @@ impl Aggregates {
     }
 
     /// `aggregate`, whose hash is `hash`, added with its variable to an indexed list, the index
-    /// first given room for `more` hashes.
+    /// first given room for `more` hashes; it is then the one compared first.
     fn add(&mut self, hash: u64, variable: Variable, aggregate: AggregateExpression, more: usize) {
         self.by_hash.reserve(more);
         self.by_hash.entry(hash).or_default().push(self.list.len());
+        self.last.set(Some(self.list.len()));
         self.list.push((variable, aggregate));
     }
 
     /// `aggregate` added with its variable to a list of [`SCANNED`], which it outgrows: the
     /// index is built, given room for `more` hashes, of `hashes`, the hash of each aggregate
-    /// in the list and then `aggregate`'s.
+    /// in the list and then `aggregate`'s; `aggregate` is then the one compared first.
     fn add_indexing(
         &mut self,
         hashes: &[u64],
@@ -411,6 +412,7 @@ impl Aggregates {
         aggregate: AggregateExpression,
         more: usize,
     ) {
+        self.last.set(Some(self.list.len()));
         self.list.push((variable, aggregate));
         self.by_hash.reserve(more);
         for (i, &hash) in hashes.iter().enumerate() {
