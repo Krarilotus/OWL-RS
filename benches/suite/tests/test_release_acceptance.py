@@ -298,15 +298,22 @@ class StackPass(Scratch):
     def stack_line(stdout: str) -> str | None:
         return next((line for line in stdout.splitlines() if line.startswith("Stack guard")), None)
 
+    NOT_REQUIRED = "Stack guard (Windows): not required (the candidate's scripts/check.sh has no stack tier)"
+
     def test_without_a_fleet_pass_for_the_candidate_s_tree_the_verdict_is_not_passed(self):
         # Spec (the suite lead's settled form): a candidate whose scripts/check.sh has the stack tier is NOT
-        # PASSED unless the pass record holds a `stack` line for its tree that ends its key with `fleet`; the
-        # verdict names the command that makes the pass. Everything else as a passing verdict's (UNDECIDED).
+        # PASSED unless the pass record holds a `stack` line for its tree that ends its key with `fleet` and
+        # names, as check.sh writes it, the commit checked, the fleet job, its host and CPU; the verdict names
+        # the command that makes the pass. Everything else as a passing verdict's (UNDECIDED).
         a = self.repo.commit(message="candidate A", files=self.TIER)
         b = self.repo.commit(policy="# another tree\n", message="candidate B", files=self.TIER)
+        key = self.key(self.repo.tree(a))
         for name, line in (("no record", None),
                            ("another tree's", f"{self.key(self.repo.tree(b))} | {b} fleet:gate-stack-b@shared-a cpu=x"),
-                           ("not a fleet pass", f"{self.key(self.repo.tree(a), '')} | {a} by hand")):
+                           ("not a fleet pass", f"{self.key(self.repo.tree(a), '')} | {a} by hand"),
+                           ("a commit only", f"{key} | {a}"),
+                           ("a host but no job", f"{key} | {a} shared-a cpu=znver3"),
+                           ("no CPU", f"{key} | {a} fleet:gate-stack-a@shared-a")):
             with self.subTest(name):
                 (self.repo.path / ".git" / "nrese-gate-passed").unlink(missing_ok=True)
                 if line:
@@ -318,24 +325,73 @@ class StackPass(Scratch):
     def test_a_fleet_pass_of_the_tree_at_another_commit_counts_and_is_named(self):
         # Spec: the binding is the tree and `fleet`: a pass checked at another commit of the candidate's tree
         # (a merge that changed nothing) stands, and the verdict names that commit, its job and host, and
-        # says the commit is the one checked, of the candidate's tree.
+        # says the commit is the one checked, of the candidate's tree; so does a pass after a re-check, as
+        # scripts/lib/fleet-gate.sh records one (the run it re-checked after the CPU).
         a = self.repo.commit(message="candidate A", files=self.TIER)
         merged = self.repo.same_tree(a)
-        self.record(f"{self.key(self.repo.tree(a))} | {merged} fleet:gate-stack-m@shared-a cpu=znver3")
-        done = verdict(self.repo.path, a, rounds(a), *checks(a, self.repo.tree(a)))
-        self.assertEqual((done.returncode, self.stack_line(done.stdout)),
-                         (UNDECIDED, f"Stack guard (Windows): passed on the fleet, fleet:gate-stack-m@shared-a "
-                                     f"cpu=znver3, checked at {merged[:12]} (a commit of the candidate's tree, "
-                                     f"not necessarily the candidate)"), done.stdout + done.stderr)
+        for run in ("fleet:gate-stack-m@shared-a cpu=znver3",
+                    "fleet:gate-stack-m@shared-a cpu=znver3 re-checking fleet:gate-stack-n@shared-b (failed there)"):
+            with self.subTest(run):
+                (self.repo.path / ".git" / "nrese-gate-passed").unlink(missing_ok=True)
+                self.record(f"{self.key(self.repo.tree(a))} | {merged} {run}")
+                done = verdict(self.repo.path, a, rounds(a), *checks(a, self.repo.tree(a)))
+                self.assertEqual((done.returncode, self.stack_line(done.stdout)),
+                                 (UNDECIDED, f"Stack guard (Windows): passed on the fleet, {run}, checked at "
+                                             f"{merged[:12]} (a commit of the candidate's tree, not necessarily "
+                                             f"the candidate)"), done.stdout + done.stderr)
 
     def test_a_candidate_without_the_stack_tier_needs_no_stack_pass(self):
         # Spec: a candidate whose own scripts/check.sh has no `  stack)` line (check.sh stack refuses to check
         # it) needs no stack pass, and the verdict says so in one line.
         a = self.repo.commit(message="candidate A", files={"scripts/check.sh": "case $mode in\n  push)\n    ;;\nesac\n"})
         done = verdict(self.repo.path, a, rounds(a), *checks(a, self.repo.tree(a)))
-        self.assertEqual((done.returncode, self.stack_line(done.stdout)),
-                         (UNDECIDED, "Stack guard (Windows): not required (the candidate's scripts/check.sh has no "
-                                     "stack tier)"), done.stdout + done.stderr)
+        self.assertEqual((done.returncode, self.stack_line(done.stdout)), (UNDECIDED, self.NOT_REQUIRED),
+                         done.stdout + done.stderr)
+
+    def test_a_check_sh_that_can_t_be_read_never_waives_or_grants_the_stack_pass(self):
+        # Spec (a reading that fails never waives or grants the pass): the candidate's scripts/check.sh is in its
+        # tree but its blob can't be read (the object is gone), so whether it has the tier is unknown: NOT
+        # PASSED, the unread file named, with no record and beside a fleet pass for the tree alike.
+        a = self.repo.commit(message="candidate A", files=self.TIER)
+        blob = git(self.repo.path, "rev-parse", f"{a}:scripts/check.sh")
+        gone = self.repo.path / ".git" / "objects" / blob[:2] / blob[2:]
+        gone.chmod(0o600)  # git writes its objects read-only
+        gone.unlink()
+        for name, line in (("no record", None),
+                           ("a fleet pass for the tree",
+                            f"{self.key(self.repo.tree(a))} | {a} fleet:gate-stack-a@shared-a cpu=znver3")):
+            with self.subTest(name):
+                (self.repo.path / ".git" / "nrese-gate-passed").unlink(missing_ok=True)
+                if line:
+                    self.record(line)
+                done = verdict(self.repo.path, a, rounds(a), *checks(a, self.repo.tree(a)))
+                self.assertEqual(done.returncode, 1, f"SPEC {name}: NOT PASSED\n{done.stdout}{done.stderr}")
+                self.assertIn(f"scripts/check.sh at {a[:12]} can't be read", done.stdout)
+
+    def test_a_pass_record_that_can_t_be_read_is_not_passed_and_unread_without_the_tier(self):
+        # Spec (a reading that fails never waives or grants the pass): with the tier, a pass record holding a
+        # fleet pass for the tree that can't be read (bytes that aren't UTF-8; on Windows, a file held without
+        # read sharing) gives a NOT PASSED verdict naming the record, never an abort; a candidate without the
+        # tier never reads the record and needs no pass.
+        a = self.repo.commit(message="candidate A", files=self.TIER)
+        none = self.repo.commit(policy="# another tree\n", message="no tier",
+                                files={"scripts/check.sh": "case $mode in\n  push)\n    ;;\nesac\n"})
+        path = self.repo.path / ".git" / "nrese-gate-passed"
+        line = f"{self.key(self.repo.tree(a))} | {a} fleet:gate-stack-a@shared-a cpu=znver3\n".encode()
+        cases = [("not UTF-8", line + b"\xff\n", contextlib.nullcontext)]
+        if os.name == "nt":
+            cases.append(("held without read sharing", line, lambda: undeletable(path, share=0)))
+        for name, content, hold in cases:
+            with self.subTest(name):
+                path.write_bytes(content)
+                with hold():
+                    done = verdict(self.repo.path, a, rounds(a), *checks(a, self.repo.tree(a)))
+                    other = verdict(self.repo.path, none, rounds(none), *checks(none, self.repo.tree(none)))
+                self.assertEqual((done.returncode, "**NOT PASSED**" in done.stdout), (1, True),
+                                 f"SPEC {name}: a verdict, NOT PASSED\n{done.stdout}{done.stderr}")
+                self.assertIn("the gate's pass record can't be read", done.stdout)
+                self.assertEqual((other.returncode, self.stack_line(other.stdout)), (UNDECIDED, self.NOT_REQUIRED),
+                                 f"SPEC {name}: without the tier, never read\n{other.stdout}{other.stderr}")
 
 
 class EvidenceContract(Scratch):
@@ -920,16 +976,17 @@ class AttemptRecords(Scratch):
 
 
 @contextlib.contextmanager
-def undeletable(path: Path):
+def undeletable(path: Path, share: int = 0x00000003):
     """PATH held open as a Windows reader may hold it: read and write sharing, no delete sharing
-    (CreateFileW), so neither rm nor os.remove can take it away while held."""
+    (CreateFileW), so neither rm nor os.remove can take it away while held. SHARE 0: no sharing at all,
+    so no one else can even read it."""
     kernel = ctypes.WinDLL("kernel32", use_last_error=True)
     kernel.CreateFileW.argtypes = [ctypes.c_wchar_p, ctypes.c_uint32, ctypes.c_uint32, ctypes.c_void_p,
                                    ctypes.c_uint32, ctypes.c_uint32, ctypes.c_void_p]
     kernel.CreateFileW.restype = ctypes.c_void_p
     kernel.CloseHandle.argtypes = [ctypes.c_void_p]
-    generic_read, share_read_write, open_existing = 0x80000000, 0x00000003, 3
-    handle = kernel.CreateFileW(str(path), generic_read, share_read_write, None, open_existing, 0, None)
+    generic_read, open_existing = 0x80000000, 3
+    handle = kernel.CreateFileW(str(path), generic_read, share, None, open_existing, 0, None)
     if handle == ctypes.c_void_p(-1).value:
         raise ctypes.WinError(ctypes.get_last_error())
     try:
