@@ -159,17 +159,27 @@ fn wide_negative_enumeration() -> String {
 }
 
 /// `data` with `:a a :C` stored under `owl2-dl`: accepted (each is satisfiable), within
-/// twice the `dl.timeout`.
+/// twice the `dl.timeout`, grounding the whole store at most once on its way: the
+/// expression's members are read with that grounding, never by grounding again. The
+/// write program's metrics count those groundings whatever the machine's speed: only the
+/// commit's, not the preparation's in the background, and none where the commit needs no
+/// whole-store grounding.
 fn assert_stored_in_time(what: &str, data: String) {
     let committed = within_watchdog(move || {
         let dl = pipeline_with(one_second());
         let data = format!(":a a :C . {data}");
-        timed(|| insert(&dl, &data).map_err(|e| format!("{e:?}")))
+        let (committed, took) = timed(|| insert(&dl, &data).map_err(|e| format!("{e:?}")));
+        let (_, _, groundings) = dl.write_program_metrics();
+        (committed, took, groundings)
     });
-    let Some((committed, took)) = committed else {
+    let Some((committed, took, groundings)) = committed else {
         panic!("{what}: no commit within {WATCHDOG:?} under a one-second dl.timeout");
     };
     assert!(committed.is_ok(), "{what}: {committed:?}");
+    assert!(
+        groundings <= 1,
+        "{what}: {groundings} whole-store groundings on the commit path"
+    );
     assert!(took <= 2 * TIMEOUT, "{what}: committed in {took:?}");
 }
 

@@ -294,7 +294,9 @@ fn an_inference_of_many_aliased_walks_goes_when_a_write_breaks_the_list() {
 
 /// The malformed and dead cyclic lists have no accepting walk. Table 6 cls-int1
 /// gives membership once the last operand is asserted for the 300-class intersection.
-/// Each write stays incremental and yields the same state as a rebuild.
+/// Each write stays incremental and yields the same state as a rebuild: a second store
+/// given the same writes and rematerialised from what they assert after each one. The
+/// rebuild reads every asserted fact from scratch, however its store took the writes.
 #[test]
 fn writes_over_untouched_list_axioms_remain_incremental() {
     let background = "ex:p rdfs:subPropertyOf ex:s . ex:K1 rdfs:subClassOf ex:K2 . ";
@@ -366,8 +368,15 @@ fn writes_over_untouched_list_axioms_remain_incremental() {
             };
             let mut store = open();
             let mut commits = pipeline(&store, ReasoningMode::Owl2Rl);
-            let mut asserted = vec![format!("INSERT DATA {{ {setup} }}")];
-            apply(&commits, &asserted[0]).unwrap_or_else(|e| panic!("{name}: setup: {e}"));
+            let setup = format!("INSERT DATA {{ {setup} }}");
+            apply(&commits, &setup).unwrap_or_else(|e| panic!("{name}: setup: {e}"));
+            // The rebuild's store: given the same writes, and rematerialised from what they
+            // assert before each comparison.
+            let rebuilt = Arc::new(
+                StoreService::new(config(mode, QlRewritingMode::On, None)).expect("store"),
+            );
+            let replay = pipeline(&rebuilt, ReasoningMode::Owl2Rl);
+            apply(&replay, &setup).unwrap_or_else(|e| panic!("{name}: the replay: {e}"));
             for (step, (restart, body)) in writes.iter().enumerate() {
                 let case = format!("{name} {mode} write {}", step + 1);
                 if *restart {
@@ -378,7 +387,6 @@ fn writes_over_untouched_list_axioms_remain_incremental() {
                     commits = pipeline(&store, ReasoningMode::Owl2Rl);
                 }
                 apply(&commits, body).unwrap_or_else(|e| panic!("{case}: {e}"));
-                asserted.push((*body).to_owned());
                 if *name == "long intersection" {
                     let answer = read(&store, "ASK { ex:x rdf:type ex:I }").0;
                     if answer.contains("true") != (step >= 1) {
@@ -393,15 +401,9 @@ fn writes_over_untouched_list_axioms_remain_incremental() {
                         "{case}: rebuilt, where the list's reading didn't change"
                     ));
                 }
-                let fresh = Arc::new(
-                    StoreService::new(config(mode, QlRewritingMode::On, None)).expect("store"),
-                );
-                let replay = pipeline(&fresh, ReasoningMode::Owl2Rl);
-                for b in &asserted {
-                    apply(&replay, b).unwrap_or_else(|e| panic!("{case}: the replay: {e}"));
-                }
-                fresh.rematerialise(&program).expect("the rebuild");
-                if state(&store) != state(&fresh) {
+                apply(&replay, body).unwrap_or_else(|e| panic!("{case}: the replay: {e}"));
+                rebuilt.rematerialise(&program).expect("the rebuild");
+                if state(&store) != state(&rebuilt) {
                     wrong.push(format!("{case}: the incremental state isn't the rebuild's"));
                 }
             }
