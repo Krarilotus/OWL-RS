@@ -174,7 +174,7 @@ impl<'a> Parser<'a> {
 
     /// A chain of `+` and `-` (left-associative, so a tree as deep as it is long): each
     /// operand after the first counts as a nesting level, so that evaluating, printing and
-    /// dropping it can't run out of stack (fuzzing found 1,500 `1 +` overflowing 2 MiB).
+    /// dropping it can't run out of stack.
     fn additive_expression(&mut self) -> ParseResult<Expression> {
         let mut levels = 0;
         let result = self.additive_chain(&mut levels);
