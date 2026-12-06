@@ -1870,10 +1870,12 @@ impl Dictionary {
         Ok(())
     }
 
-    /// Restores `keys` at `start..` under one write lock, all or none: each checked as
-    /// [`Self::restore_key`] takes one (under this lock: another interner may have added
-    /// entries before it), then the ones past the dictionary's end appended in order.
+    /// Restores `keys` at `start..` under one write lock, all or none: checked alone first
+    /// ([`check_logged_keys`]), then each checked as [`Self::restore_key`] takes one (under
+    /// this lock: another interner may have added entries before it), then the ones past the
+    /// dictionary's end appended in order.
     pub(crate) fn restore_keys_checked(&self, start: u64, keys: &[&[u8]]) -> EngineResult<()> {
+        check_logged_keys(start, keys)?;
         let mut inner = self.inner.write();
         let hashes = check_restore(&inner, start, keys)?;
         let len = inner.len();
@@ -1992,14 +1994,19 @@ fn triple_references(
     Ok(Some(next))
 }
 
-/// A replicated batch's `keys` at `start..`, checked alone, as a log writes them: each a
-/// valid key with the separators its kind has, none twice, each triple term's references an
-/// entry's own ([`triple_references`]) and earlier than it, and each that the batch holds of
-/// the kind its id says. Anything else is corruption: the batch isn't what a log holds.
-/// Whether the keys continue a dictionary is [`Dictionary::restore_keys_checked`]'s to
-/// check. `start + keys.len()` is within u64.
+/// A replicated batch's `keys` at `start..`, checked alone, as a log writes them: every
+/// check of a key that doesn't depend on the dictionary it goes into. Each a valid key with
+/// the separators its kind has, none twice, each triple term's references an entry's own
+/// ([`triple_references`]) and earlier than it, each that the batch holds of the kind its id
+/// says, and no triple term nesting past the ceiling ([`nrese_rdf::MAX_TRIPLE_TERM_DEPTH`])
+/// along the objects the batch holds. Anything else is corruption: the batch isn't what a
+/// log holds. Whether the keys continue a dictionary, and the depth along the entries it
+/// holds, is [`Dictionary::restore_keys_checked`]'s to check. `start + keys.len()` is
+/// within u64.
 pub(crate) fn check_logged_keys(start: u64, keys: &[&[u8]]) -> EngineResult<()> {
     let mut seen: HashTable<usize> = HashTable::with_capacity(keys.len());
+    // Each key's depth along the objects the batch holds (an entry held counts as none).
+    let mut depths: Vec<usize> = Vec::with_capacity(keys.len());
     for (offset, key) in keys.iter().enumerate() {
         validate_key(key)?;
         let index = start + offset as u64;
@@ -2022,27 +2029,48 @@ pub(crate) fn check_logged_keys(start: u64, keys: &[&[u8]]) -> EngineResult<()> 
             )));
         }
         seen.insert_unique(hash, offset, |&other| key_hash(keys[other]));
-        let Some(ids) = triple_ids(key) else {
-            continue;
+        let depth = if key[0] == TAG_TRIPLE {
+            // A text-keyed triple term: its depth read from its text, as its decode reads it.
+            super::text_triple::depth(std::str::from_utf8(&key[1..]).unwrap_or_default())
+        } else if let Some(ids) = triple_ids(key) {
+            triple_references(index, ids)?;
+            for id in ids.into_iter().filter(|id| id.kind().is_dictionary()) {
+                let entry = id.payload();
+                if entry >= index {
+                    return Err(EngineError::Corruption(format!(
+                        "triple term {index} names entry {entry}, not an earlier one"
+                    )));
+                }
+                if let Some(at) = entry.checked_sub(start)
+                    && logged_kind(keys[at as usize]) != id.kind()
+                {
+                    return Err(EngineError::Corruption(format!(
+                        "triple term {index} names entry {entry} as {:?}, whose key is \
+                         another kind's",
+                        id.kind()
+                    )));
+                }
+            }
+            // One deeper than its object, where that is a triple term the batch holds.
+            let object = ids[2];
+            let below = match object.kind() {
+                TermKind::Triple => object
+                    .payload()
+                    .checked_sub(start)
+                    .map_or(0, |at| depths[at as usize]),
+                _ => 0,
+            };
+            below.saturating_add(1)
+        } else {
+            0
         };
-        triple_references(index, ids)?;
-        for id in ids.into_iter().filter(|id| id.kind().is_dictionary()) {
-            let entry = id.payload();
-            if entry >= index {
-                return Err(EngineError::Corruption(format!(
-                    "triple term {index} names entry {entry}, not an earlier one"
-                )));
-            }
-            if let Some(at) = entry.checked_sub(start)
-                && logged_kind(keys[at as usize]) != id.kind()
-            {
-                return Err(EngineError::Corruption(format!(
-                    "triple term {index} names entry {entry} as {:?}, whose key is another \
-                     kind's",
-                    id.kind()
-                )));
-            }
+        if depth > nrese_rdf::MAX_TRIPLE_TERM_DEPTH {
+            return Err(EngineError::Corruption(format!(
+                "triple term {index} nests deeper than {} levels",
+                nrese_rdf::MAX_TRIPLE_TERM_DEPTH
+            )));
         }
+        depths.push(depth);
     }
     Ok(())
 }
@@ -2113,9 +2141,9 @@ fn restored(inner: &Inner, len: u64, index: u64, key: &[u8], hash: u64) -> Engin
     Ok(Restore::Append)
 }
 
-/// [`restored`] for `keys` at `start..` (consecutive indexes): the ones past `inner`'s end
-/// count as appended in order, so a key appended twice in the batch is a duplicate too.
-/// Returns each key's hash ([`key_hash`]), computed once.
+/// [`restored`] for `keys` at `start..` (consecutive indexes), keys that passed
+/// [`check_logged_keys`] (valid, none twice): the ones past `inner`'s end count as appended
+/// in order. Returns each key's hash ([`key_hash`]), computed once.
 fn check_restore(inner: &Inner, start: u64, keys: &[&[u8]]) -> EngineResult<Vec<u64>> {
     let mut len = inner.len();
     // The range's start, whether or not it holds keys: past the end is a gap.
@@ -2125,20 +2153,10 @@ fn check_restore(inner: &Inner, start: u64, keys: &[&[u8]]) -> EngineResult<Vec<
         )));
     }
     let mut hashes = Vec::with_capacity(keys.len());
-    // The batch's appended keys, by offset into `keys`, under their hashes.
-    let mut appended: HashTable<usize> = HashTable::new();
     for (offset, key) in keys.iter().enumerate() {
-        validate_key(key)?;
         let index = start + offset as u64;
         let hash = key_hash(key);
-        if let Some(&already) = appended.find(hash, |&other| keys[other] == *key) {
-            return Err(EngineError::Corruption(format!(
-                "duplicate dictionary key logged at {index} (already {})",
-                start + already as u64
-            )));
-        }
         if let Restore::Append = restored(inner, len, index, key, hash)? {
-            appended.insert_unique(hash, offset, |&other| key_hash(keys[other]));
             len += 1;
         }
         hashes.push(hash);

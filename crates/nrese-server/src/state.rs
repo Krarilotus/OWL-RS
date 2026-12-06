@@ -245,8 +245,9 @@ impl AppState {
         self.shared.default_unavailable.get().map(String::as_str)
     }
 
-    /// Detailed health diagnostics for unavailable repositories and stopped maintenance workers.
-    pub fn degraded(&self) -> Vec<String> {
+    /// Detailed health diagnostics for unavailable repositories and stopped maintenance
+    /// workers, and the replication's divergence `diverged` (the caller's reading of it).
+    pub fn degraded(&self, diverged: Option<&str>) -> Vec<String> {
         self.default_unavailable()
             .map(|_| DEFAULT_REPOSITORY.to_owned())
             .into_iter()
@@ -271,11 +272,7 @@ impl AppState {
                     .maintenance_error()
                     .map(|error| format!("system (access): {error}")),
             )
-            .chain(
-                self.replication()
-                    .diverged()
-                    .map(|why| format!("replication: {why}")),
-            )
+            .chain(diverged.map(|why| format!("replication: {why}")))
             .collect()
     }
 

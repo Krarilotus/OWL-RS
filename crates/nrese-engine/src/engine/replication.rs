@@ -227,8 +227,9 @@ impl Engine {
     /// nothing else; their revisions are exactly `after + 1 ..= last`, `records` of them;
     /// their dictionary entries follow on from each other; their commit times are ones a
     /// store keeps (`crate::durability::check_commit_time`); where it says what the version
-    /// it reaches covers, its last record ends the dictionary there; its dictionary keys are
-    /// valid, none twice, and each triple term's references are an entry's own. An answer
+    /// it reaches covers, its last record ends the dictionary there; its dictionary keys pass
+    /// every check that doesn't depend on this engine (valid, none twice, each triple term's
+    /// references an entry's own, nesting no deeper than any term a store holds). An answer
     /// that isn't what it says is refused ([`EngineError::Corruption`]) with the engine as it
     /// was. Then the first record this engine doesn't have must start the dictionary where
     /// its published version ends: an answer that doesn't is refused
@@ -278,6 +279,8 @@ impl Engine {
         let Some(first) = records.first() else {
             return Ok(applied);
         };
+        // Every check of the keys that doesn't depend on this engine, before the boundary: an
+        // answer that isn't what it says is never a mismatch.
         crate::term::dictionary::check_logged_keys(first.dictionary_start, &keys)?;
         // What the published version covers: entries past it (a stopped batch's tail) are in
         // memory but not published, and stay so until a record that holds them is.
