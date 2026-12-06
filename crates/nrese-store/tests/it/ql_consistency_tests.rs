@@ -771,6 +771,7 @@ fn a_replica_follows_its_primary_across_a_declaration() {
             after,
             records: batch.records as u64,
             last: batch.last,
+            terms: None,
         };
         let stop = nrese_exec::stop::StopSource::new(None, None);
         replica

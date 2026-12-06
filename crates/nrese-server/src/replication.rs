@@ -564,6 +564,7 @@ async fn round(
         after,
         records: progress.records,
         last: progress.last,
+        terms: None,
     };
     let store = state.store();
     let stop = nrese_exec::stop::StopSource::new(Some(applying.stop.clone()), None);
@@ -766,5 +767,53 @@ mod tests {
             "{:?}",
             seen.lock().unwrap()
         );
+    }
+
+    /// Spec: when the primary's log no longer holds what a replica asks for (410), the
+    /// replica's error names the setting that keeps the log as the configuration spells it:
+    /// every `….wal_archive` it names is a setting the configuration knows.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_replica_behind_the_log_names_a_setting_that_exists() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let primary = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            let app = axum::Router::new().fallback(|| async { StatusCode::GONE });
+            axum::serve(listener, app).await.unwrap();
+        });
+        let data = tempfile::tempdir().unwrap();
+        let store = nrese_store::StoreService::new(nrese_store::StoreConfig {
+            replica: true,
+            ..nrese_store::StoreConfig::on_disk(data.path())
+        })
+        .unwrap();
+        let state = AppState::new(
+            store,
+            nrese_reasoner::ReasonerService::new(nrese_reasoner::ReasonerConfig::for_mode(
+                nrese_reasoner::ReasoningMode::Rdfs,
+            )),
+            crate::policy::PolicyConfig::default(),
+            crate::ai::AiSuggestionService::disabled(),
+            crate::DeploymentPosture::OpenWorkbench,
+        )
+        .with_replication(ReplicationConfig {
+            mode: ReplicationMode::Replica,
+            primary: Some(primary.clone()),
+            ..ReplicationConfig::default()
+        });
+        let error = pull_once(&reqwest::Client::new(), &primary, &state)
+            .await
+            .unwrap_err()
+            .to_string();
+        let named: Vec<&str> = error
+            .split(|c: char| c.is_whitespace() || c == '(' || c == ')')
+            .filter(|word| word.ends_with(".wal_archive"))
+            .collect();
+        assert!(!named.is_empty(), "no setting named: {error}");
+        for key in named {
+            assert!(
+                crate::config::settings::by_key(key).is_some(),
+                "{key} is no setting: {error}"
+            );
+        }
     }
 }

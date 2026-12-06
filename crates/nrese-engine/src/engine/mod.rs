@@ -125,6 +125,10 @@ pub struct EngineConfig {
     /// The deepest a triple term this engine stores may nest: at most
     /// [`nrese_rdf::MAX_TRIPLE_TERM_DEPTH`], the default; a store's setting may only lower it.
     pub max_triple_term_depth: usize,
+    /// A read replica's engine: its content comes only from its primary's log
+    /// ([`Engine::apply_log`]). Local content is refused ([`EngineError::ReplicaWrite`]): a
+    /// transaction's commit, a bulk load, a rematerialisation and new system vocabulary.
+    pub replica: bool,
 }
 
 impl Default for EngineConfig {
@@ -135,6 +139,7 @@ impl Default for EngineConfig {
             durability: DurabilityConfig::default(),
             admission: None,
             max_triple_term_depth: nrese_rdf::MAX_TRIPLE_TERM_DEPTH,
+            replica: false,
         }
     }
 }

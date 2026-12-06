@@ -2391,7 +2391,7 @@ pub(super) fn decode_key(key: &[u8]) -> Term {
 }
 
 /// The key of a triple term with these component ids.
-pub(super) fn triple_key(ids: [TermId; 3], out: &mut Vec<u8>) {
+pub(crate) fn triple_key(ids: [TermId; 3], out: &mut Vec<u8>) {
     out.push(TAG_TRIPLE_IDS);
     for id in ids {
         out.extend_from_slice(&id.raw().to_be_bytes());

@@ -177,6 +177,7 @@ fn records_out_of_order_are_refused() {
         after: 1,
         records: 1,
         last: 2,
+        terms: None,
     };
     assert!(
         replica

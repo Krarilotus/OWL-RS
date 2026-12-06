@@ -75,6 +75,7 @@ fn the_fallible_writer_forms_on_a_pool_thread_are_refused_only_while_it_is_held(
                         after: 0,
                         records: 0,
                         last: 0,
+                        terms: None,
                     },
                     &nrese_exec::stop::StopSource::none(),
                 )
