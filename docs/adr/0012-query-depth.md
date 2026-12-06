@@ -1,13 +1,12 @@
-# ADR-0012: Query depth: sequences n-ary in the algebra, one nesting limit, the caller's stack
+# ADR-0012: Query depth: sequences n-ary in the algebra, one nesting limit, one stack sized from it
 
-Status: proposed (12 October 2026).
+Status: proposed (12 October 2026); decision 4 and the guard rewritten to what landed with the
+product's threads (December 2026).
 
 ## Context
 
-A long left-nested `UNION` chain overflowed the stack after parsing (bench agent,
-7 October): union-1000 needed more than 2 MiB, union-5000 overflowed at 8 MiB. The server
-runs its queries on tokio's threads, 2 MiB each, so one request of about 150 KB could abort
-the process.
+A query whose algebra was deep enough overflowed the stack after parsing, so one request
+could abort the process.
 
 Three causes:
 
@@ -37,8 +36,9 @@ Three causes:
    eager aggregation and filter pushdown add a level or two, not a level per element.
 2. **What nests stays nested.** `OPTIONAL`, `MINUS` and `LATERAL` each take everything
    before them in their group as their left side, and they aren't associative. They stay
-   binary, as do `FILTER` over a group, `GRAPH`, `SERVICE`, subqueries and their
-   modifiers, `EXISTS`, and expressions. Their depth is the query's real nesting.
+   binary. `FILTER` over a group, `GRAPH`, `SERVICE`, subqueries and their modifiers, and
+   `EXISTS` each wrap one pattern, and expressions nest as written. Their depth is the
+   query's real nesting.
 3. **One limit counts the algebra.** `DEFAULT_MAX_NESTING` bounds how deep the algebra a
    query builds may nest. The parser counts as it reads: braces, brackets, expression
    chains, and each `OPTIONAL`, `MINUS`, `LATERAL` and `BIND` (unless the `BIND`
@@ -47,47 +47,63 @@ Three causes:
    Past the limit, the query is a syntax error ("nested deeper than N levels"), HTTP 400.
    The shared walker (`nrese_sparql_syntax::visit`) and `depth` use a stack of their own,
    so searching or measuring a tree never recurses.
-4. **The caller's stack, with no stack of its own for queries.** Queries run on their
-   caller: in the server on tokio's threads (2 MiB), and elsewhere on the mutation
-   pipeline's, Rayon's, tests' and embedding applications' threads. The limit is the
-   guarantee; the stack size is not raised.
+4. **One stack for the product's query and update threads, sized from the limit.** Every
+   thread on which the product parses or runs a query or an update has the same stack,
+   `QUERY_STACK` (`nrese_server::threads`):
+   - the async runtime's threads: its workers parse the server's queries; its blocking
+     threads parse updates and the queries a cache pin holds, plan, explain and run
+     queries, and apply updates;
+   - the process's parallel pool (Rayon's global one), on which filters over many rows and
+     SHACL's constraints evaluate;
+   - the thread the server's commands run on, in place of the process's first thread.
+
+   Neither `RUST_MIN_STACK` nor the stack an operating system gives a process's first
+   thread decides it.
+   - The size follows from the limit: `stack_for(levels)` is `STACK_BASE` and `levels`
+     times `STACK_PER_LEVEL`, in whole 64 KiB steps (Windows reserves stacks in that step),
+     and never less than std's default of 2 MiB. `QUERY_STACK` is
+     `stack_for(DEFAULT_MAX_NESTING)`: 192 KiB and 128 × 20 KiB, 2,752 KiB.
+   - `STACK_BASE` (192 KiB) is the sizing allowance for what a query or an update takes
+     outside its nesting, and `STACK_PER_LEVEL` (20 KiB) for each level of it. Both are
+     set from the release build's fixtures on the larger of the two systems, Windows; they
+     are allowances, not proven maxima, and give the same stack on every system.
    - Any stack overflows at some depth, so a larger stack can't replace the limit. It
-     would only allow a larger one.
-   - There is no single query thread to give a larger stack. A stack size set in the
-     server's runtime would leave every other caller of the store on its own 2 MiB.
-   - With sequences flat, the depth that remains is what a query nests. The limit of 128
-     covers that with room: at the limit, the deepest shape takes 35 % of 2 MiB in
-     release (measured below).
-   - If a real query ever needs deeper nesting, first lower the bytes the deepest pass
-     takes per level. A larger stack then belongs to whoever owns the thread: the hardware
-     profile's per-workload pools (H1, [hardware-and-scaling](../design/hardware-and-scaling.md)).
+     would only allow a larger one. A higher limit grows the stack only when the sizing
+     crosses a 64 KiB step above the 2 MiB floor; before raising it, first lower the bytes
+     the deepest pass takes per level.
+   - Callers outside the product, such as tests and embedding applications, run queries on
+     threads of their own, and the parser's nesting limit applies to them as it does to the
+     product. A stack size set in the server's runtime would leave every other caller of
+     the store on its own stack.
 
-## Evidence
+## The guard
 
-`depth_tests::stack_per_level` (`nrese-sparql`, ignored, a measurement) finds the smallest
-stack, to 1 KiB, that each shape answers on through parse, plan, EXPLAIN and evaluation
-with the result cache, one process per run. It measures each nested shape at the deepest
-the parser accepts (n) and at 4 n with the limit lifted. Measured on host A on
-12 October; release, with the test profile in brackets:
+`query_threads_tests` (`nrese-server`, release builds only, since the frames are the release
+build's) holds both the routes and the figures:
 
-| Shape | n at the limit | KiB at n | Bytes per step |
-|---|---|---|---|
-| `OPTIONAL` after `OPTIONAL` in a group (`MINUS`, `LATERAL` alike) | 126 | 722 (594) | 5,632 (4,591) |
-| `FILTER EXISTS` nested | 63 | 543 (492) | 8,403 (7,547) |
-| subqueries nested | 63 | 373 (393) | 5,629 (6,111) |
-| `OPTIONAL` nested, `GRAPH` nested, groups nested | 126–128 | 262–311 (306–309) | 2,000–2,272 (2,352) |
-| `{ } UNION { … }` nested | 63 | 258 (245) | 3,938 (3,711) |
-| `BIND` after a triple, repeated | 63 | 233 (241) | 3,537 (3,651) |
-| brackets; `1 + 1 + …` | 125–126 | 254–278 (227–380) | 1,886–2,129 (1,679–2,944) |
-
-The worst shape at the limit takes 35 % of 2 MiB. Sequences take the same stack however
-long: union, joined groups, `&&`, `||`, path sequences and alternatives, `VALUES`, `BIND`
-runs and SELECT lists need 29–44 KiB at 500 and at 2,000 (49 KiB in the test profile).
-Before, union-1000 needed more than 2 MiB.
-
-The test profile compiles the SPARQL crates at `opt-level` 1 (`Cargo.toml`): its bytes per
-level are 0.8 to 1.4 times release's, well inside the margin, so the guard's 2 MiB thread
-stands for the server's.
+- **The routes answer.** The command line's `query` answers the deepest query of each
+  shape the parser accepts, and its `print-query` prints it or, as expected, refuses one it
+  can't print without reasoning. The server answers the deepest query of each shape, its
+  EXPLAIN and the deepest update. It refuses a commit by a SHACL shape whose constraint is
+  nested as deep as the parser accepts, validated in parallel over many focus nodes, and
+  answers after the refusal. The server runs with `RUST_MIN_STACK` set below the default.
+- **The figures hold** (`the_stack_figures_hold`). For each shape it measures the smallest
+  stack on which a probe runs its whole workload through those routes, to the stack's step,
+  each try in a process of its own. A nested shape at the deepest the parser accepts, and
+  the SHACL commit, must take at most the base and the per-level figure for each
+  repetition of the fixture's nesting. A long shape must take at most the base, and no
+  more when longer but for a step. One figure a level serves every shape: the guard fails
+  when any shape grows beyond its allowance, and names each one that does.
+- **Its allowance on each system.** On Windows, the threads' own figures: 192 KiB and
+  20 KiB a level. On Linux, an independently calibrated check of its own: 96 KiB and
+  18,720 B a level, from the same measurement there.
+- **Where it runs.** No landing tier builds the release profile, so the guard runs:
+  - in the Linux nightly, each of its tests alone by its exact name, its outcome in the
+    nightly's receipt; a red guard fails the nightly;
+  - in the release gate's guards step on Linux (`docs/design/performance.md` names its
+    tests);
+  - on Windows, through `scripts/check.sh stack` in the Windows part's job, its pass
+    recorded for the commit's tree as the other tiers' are.
 
 ## Consequences
 
@@ -95,7 +111,10 @@ stands for the server's.
   `Alternative` arms: the syntax crate, `nrese-sparql`, the reference evaluator, SHACL, the
   store and the Oxigraph comparison. A pass written for a binary node now loops.
 - The cache key, EXPLAIN's steps and the plan show one node where a chain showed several.
-- The guard (`nrese-sparql`, `depth_tests`): chains of 5,000 of every sequence answer on a
-  2 MiB thread, through parse, plan, EXPLAIN and evaluation with the result cache, and so
-  does an update. Each nested shape answers at the deepest the parser accepts and is
-  refused at 5,000.
+- The guard of the algebra (`nrese-sparql`, `depth_tests`): long chains of every sequence
+  answer on a 2 MiB thread, through parse, plan, EXPLAIN and evaluation with the result
+  cache, and so does an update. Each nested shape answers at the deepest the parser accepts
+  and is refused past it.
+- A change that grows a shape's stack beyond its allowance fails `the_stack_figures_hold`
+  before it reaches a release; raising `DEFAULT_MAX_NESTING` raises `QUERY_STACK` once the
+  sizing crosses a step.
