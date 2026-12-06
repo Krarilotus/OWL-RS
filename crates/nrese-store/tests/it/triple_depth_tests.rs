@@ -240,6 +240,72 @@ fn a_bulk_load_stores_the_bound_and_refuses_past_it() {
     assert_eq!(statements(&past), 2);
 }
 
+/// A bulk load of `text`, a file named `name`, into `store`, strict.
+fn bulk(store: &StoreService, dir: &std::path::Path, name: &str, text: &str) -> Result<(), String> {
+    let path = dir.join(name);
+    std::fs::write(&path, text).expect("file");
+    store
+        .bulk_load(&BulkLoadRequest {
+            files: vec![path],
+            replace: false,
+            graph: GraphTarget::DefaultGraph,
+            invalid: Some(nrese_store::InvalidStatements::Strict),
+        })
+        .map(|_| ())
+        .map_err(|error| error.to_string())
+}
+
+/// A bulk load checks every triple term among plain statements: a file whose statements
+/// around one term past the limit are flat is refused, nothing of it loaded.
+#[test]
+fn a_bulk_load_refuses_a_term_past_the_limit_among_flat_statements() {
+    let dir = tempfile::tempdir().expect("dir");
+    let store = limited(4);
+    let flat = |from: usize| -> String {
+        (from..from + 20)
+            .map(|i| {
+                format!(
+                    "<http://example.com/s{i}> <http://example.com/q> <http://example.com/o{i}> .\n"
+                )
+            })
+            .collect()
+    };
+    let text = format!(
+        "{}<http://example.com/x> <http://example.com/q> {} .\n{}",
+        flat(0),
+        deep_text_around(5, "new"),
+        flat(20)
+    );
+    refused_too_deep(
+        bulk(&store, dir.path(), "mixed.nt", &text),
+        "a term 5 deep among flat statements",
+    );
+    assert_eq!(statements(&store), 2);
+}
+
+/// A bulk load checks a triple term where its statement lands, whichever batch that is: a
+/// Turtle statement with more objects than a batch holds (32,768), its last a term past the
+/// limit, is refused, nothing of it loaded. Turtle builds the term before it hands out the
+/// statement's first quad, so the term is read while the batch before it fills.
+#[test]
+fn a_bulk_load_refuses_a_term_past_the_limit_in_a_later_batch_of_its_statement() {
+    let dir = tempfile::tempdir().expect("dir");
+    let store = limited(4);
+    let objects: Vec<String> = (0..40_000)
+        .map(|i| format!("<http://example.com/o{i}>"))
+        .collect();
+    let text = format!(
+        "<http://example.com/s> <http://example.com/q> {}, {} .\n",
+        objects.join(", "),
+        deep_text_around(5, "new")
+    );
+    refused_too_deep(
+        bulk(&store, dir.path(), "long.ttl", &text),
+        "a term 5 deep after 40,000 objects of its statement",
+    );
+    assert_eq!(statements(&store), 2);
+}
+
 /// An `INSERT … WHERE` whose template wraps a bound term stores it at `B` and refuses it past.
 #[test]
 fn an_insert_template_stores_the_bound_and_refuses_past_it() {
