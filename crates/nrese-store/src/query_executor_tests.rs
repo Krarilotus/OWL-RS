@@ -425,3 +425,38 @@ fn prepared_serializers_agree_with_standalone_execution_for_every_form_and_forma
         }
     }
 }
+
+/// A prepared query's parse holds at the server only what its copies hold: what it held
+/// ahead of them (its grant's spare, its envelope's credit) went back when the parse ended.
+#[test]
+fn a_parsed_query_holds_at_the_server_only_what_its_parse_holds() {
+    let shared = nrese_exec::SharedBudget::new(1 << 30);
+    let memory = nrese_exec::Envelope::new(Some(64 << 20), Some(Arc::clone(&shared)));
+    // Prefixed names: the parse charges each IRI it builds from one (the text's own bytes
+    // it doesn't copy, so absolute IRIs alone would charge nothing).
+    let values: String = (0..5_000).map(|i| format!(" e:u{i}")).collect();
+    let text =
+        format!("PREFIX e: <http://e/> SELECT * WHERE {{ VALUES ?u {{{values} }} ?u ?p ?o }}");
+    let request = SparqlQueryRequest::all(text);
+    let prepared = PreparedQuery::parse_in(&request, None, Some(&memory)).expect("parsed");
+    let held = (prepared.parsed._charge.as_ref()).map_or(0, nrese_exec::Reservation::bytes);
+    assert!(held > 0, "the parse is charged");
+    assert_eq!(shared.used(), held);
+}
+
+/// A copy the request's memory can't hold is refused with its own size, whatever spare the
+/// parse held ahead of it.
+#[test]
+fn a_refused_copy_reports_its_own_size() {
+    use nrese_rdf::charge::Charge;
+    let shared = nrese_exec::SharedBudget::new(1 << 30);
+    let memory = nrese_exec::Envelope::new(Some(256 << 10), Some(shared));
+    let charge = ParseCharge::on(&memory);
+    charge.take(1_000).expect("a small copy");
+    let refused = charge
+        .take(300 << 10)
+        .expect_err("a copy past the request's limit");
+    let exceeded =
+        (refused.0.downcast_ref::<nrese_exec::BudgetExceeded>()).expect("a memory refusal");
+    assert_eq!(exceeded.requested, 300 << 10);
+}
