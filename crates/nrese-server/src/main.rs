@@ -43,15 +43,27 @@ fn main() -> Result<()> {
     // What threads freed goes back to the system after bulk loads and reasoning.
     // SAFETY: mimalloc's `mi_collect` may be called at any time, from any thread.
     nrese_store::set_memory_release(|force| unsafe { libmimalloc_sys::mi_collect(force) });
-    let runtime = tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()
-        .context("starting the async runtime failed")?;
-    let result = runtime.block_on(run());
-    // After a stop, work a drain cut short (a long query on a blocking thread) isn't waited
-    // for: the process ends as on a kill, and every acknowledged commit is already synced.
-    runtime.shutdown_timeout(std::time::Duration::from_secs(1));
-    result
+    // Every thread that parses or runs a query or an update has the product's stack
+    // (`threads`): the parallel pool's, the async runtime's, and the one the commands run on
+    // in place of this one, whose stack is the operating system's.
+    let stack = nrese_server::threads::QUERY_STACK;
+    nrese_server::threads::on_thread(stack, || {
+        let runtime =
+            nrese_server::threads::runtime(stack).context("starting the async runtime failed")?;
+        // `.env` after the async runtime and before the parallel pool, each as it was: the
+        // runtime takes no setting from it (TOKIO_WORKER_THREADS), the pool does
+        // (RAYON_NUM_THREADS).
+        let _ = dotenvy::dotenv();
+        nrese_server::threads::start_parallel_pool(stack)
+            .context("starting the parallel pool failed")?;
+        let result = runtime.block_on(run());
+        // After a stop, work a drain cut short (a long query on a blocking thread) isn't
+        // waited for: the process ends as on a kill, and every acknowledged commit is
+        // already synced.
+        runtime.shutdown_timeout(std::time::Duration::from_secs(1));
+        result
+    })
+    .context("starting the commands' thread failed")?
 }
 
 /// How long the requests in flight may finish after a stop signal, leaving the rest of
@@ -196,7 +208,6 @@ fn stop_signals() -> std::io::Result<impl std::future::Future<Output = &'static 
 }
 
 async fn run() -> Result<()> {
-    let _ = dotenvy::dotenv();
     let cli = CliConfig::from_args(std::env::args_os())?;
     init_tracing(&cli.command);
 

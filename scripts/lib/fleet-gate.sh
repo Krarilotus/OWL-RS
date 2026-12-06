@@ -20,6 +20,8 @@
 # MODE windows (LIST: the suite contracts it runs, none listed for all): a job of kind owlrs.any on
 # any Windows host with what the tier uses there (below, `has`, in the fleet config's names), which
 # runs the commit's own scripts/lib/windows-job.ps1 and through it its scripts/check.sh windows.
+# MODE stack (LIST empty): the same job on the same hosts, running scripts/check.sh stack (the stack
+# guard in the release profile) in place of windows (windows-job.ps1's TIER argument). Never a merge gate.
 # NRESE_GATE_HOSTS: only these hosts. It follows the job and reads its result: valid only when it
 # is for TREE, LIST_HASH, this tier and IDENTITY (the toolchain and the flags,
 # scripts/lib/gate-key.sh) and left no tracked file changed; for windows also only when the suite
@@ -77,7 +79,7 @@ fleet_ready || no_verdict "no fleet to ask"
 # shellcheck source=gate-key.sh
 . scripts/lib/gate-key.sh
 runtime=""
-if [ "$mode" = windows ]; then
+if [ "$mode" = windows ] || [ "$mode" = stack ]; then
   runtime=$(gate_runtime "$commit") || no_verdict "commit $commit declares no Python runtime for the suite"
 fi
 
@@ -101,7 +103,7 @@ case $mode in
     cores=${NRESE_GATE_CORES:-8} ram=${NRESE_GATE_RAM_GB:-16} est=${NRESE_GATE_EST_MIN:-25} deadline=75
     start_s=${NRESE_GATE_START_S:-14400} max_s=${NRESE_GATE_MAX_S:-$((start_s + deadline * 60))}
     reason="the nightly run: every test in its full form (scripts/check.sh nightly); it lands nothing" ;;
-  windows)
+  windows | stack)
     # 9 GB: the suite's measured peak is 7.5 GB (five runs on the Windows host). The fleet admits a job
     # there only with 16 GB available and its ask within available less the 6.3 GB headroom, so a
     # 9 GB job admitted at 16 GB that peaks at 7.5 GB still leaves 8.5 GB, clear of the 4 GB
@@ -116,7 +118,13 @@ case $mode in
     # lock), long paths, PowerShell 5.1 with Add-Type, outbound HTTPS.
     # The suite's Python and packages the job brings itself (scripts/lib/suite-python.sh).
     has='["rust"]'
-    reason="the merge check's Windows part (scripts/check.sh windows); no merge without it" ;;
+    reason="the merge check's Windows part (scripts/check.sh windows); no merge without it"
+    # The stack guard on Windows (scripts/check.sh stack), through the same job: its release build and
+    # four tests estimated at 16 min, x 1.5. 9 GB: the same release build of nrese-server and its `it`
+    # tests at 4 build jobs, with these tests run, is expected at 6.3 GB on the Windows host (the
+    # fleet's record of five runs). Its tier is a step argument (windows-job.ps1), so the fleet
+    # measures it apart from the Windows part's test-profile build.
+    [ "$mode" = windows ] || { est=${NRESE_GATE_EST_MIN:-24}; reason="the stack guard on Windows (scripts/check.sh stack)"; } ;;
   *) cores=${NRESE_GATE_CORES:-2} ram=${NRESE_GATE_RAM_GB:-4} est=${NRESE_GATE_EST_MIN:-10} ;;
 esac
 priority=${NRESE_GATE_PRIORITY:-600}
@@ -163,6 +171,9 @@ gate() {
     if [ "$mode" = windows ]; then
       printf 'steps = [["powershell", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", %s, %s]]\n' \
         '"scripts/lib/windows-job.ps1"' "$(q "$tree")"
+    elif [ "$mode" = stack ]; then
+      printf 'steps = [["powershell", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", %s, %s, "stack"]]\n' \
+        '"scripts/lib/windows-job.ps1"' "$(q "$tree")"
     elif [ -n "$long" ]; then
       printf 'steps = [["bash", "-c", %s, "gate-list", %s, %s, %s, %s, %s]]\n' "$(q "$from_git")" \
         "$(q "$mode")" "$(q "$tree")" "$(q "$list_hash")" "$(q "$base")" "$(q "$commit")"
@@ -178,7 +189,7 @@ gate() {
     echo "NEXTEST_TEST_THREADS = $(q "${NEXTEST_TEST_THREADS:-$cores}")"
     echo "RUST_TEST_THREADS = $(q "$cores")"
     # Windows has no slice: the build's own job object holds it to the ask.
-    [ "$mode" != windows ] || echo "NRESE_MEMORY_CAP_GB = $(q "$ram")"
+    [ "$mode" != windows ] && [ "$mode" != stack ] || echo "NRESE_MEMORY_CAP_GB = $(q "$ram")"
     # The suite contracts the Windows part runs: LIST's (scripts/check.sh windows_contracts); none, all.
     [ "$mode" != windows ] || [ ! -s "$list" ] || echo "NRESE_CONTRACTS = $(q "$(paste -sd ' ' "$list")")"
     for var in NRESE_TARGET_CPU RUSTFLAGS NRESE_W3C_OPTIONAL NRESE_GATE_BUDGET_GB; do
@@ -188,7 +199,7 @@ gate() {
     echo "os = $(q "$os")"
     echo "cores = $cores"
     echo "ram_gb = $ram"
-    [ "$mode" != windows ] || echo "has = $has"
+    [ "$mode" != windows ] && [ "$mode" != stack ] || echo "has = $has"
     if [ -n "$1" ]; then
       printf 'hosts = ['
       local h sep=""

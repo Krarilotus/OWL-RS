@@ -30,6 +30,7 @@ mod openapi_tests;
 mod packaging_tests;
 mod policy_api_tests;
 mod query_protocol_tests;
+mod query_threads_tests;
 mod rdf4j_admission_tests;
 mod rdf4j_client_shapes_tests;
 mod rdf4j_protocol_tests;

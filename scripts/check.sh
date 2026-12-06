@@ -57,6 +57,13 @@
 #                                  NRESE_PUSH_REF as for push: the merge check's Windows part
 #                                  for refactor/engine-v2 or a release branch is a merge gate,
 #                                  a package's isn't.
+#        scripts/check.sh stack [COMMIT]
+#                                  the stack guard on Windows, on the fleet only (scripts/lib/fleet-gate.sh
+#                                  stack, through the Windows part's job): COMMIT's (default HEAD) stack
+#                                  guard steps (stack_guard, below) in the release profile. Its pass is
+#                                  its own tier's, for COMMIT's tree (scripts/lib/gate-key.sh), and a red
+#                                  guard's summary names each shape over its allowance. The Linux nightly
+#                                  runs the same steps.
 #        scripts/check.sh nightly [COMMIT]
 #                                  on the line's head after changes land, on the fleet only (scripts/lib/fleet-gate.sh
 #                                  nightly): COMMIT (default HEAD) with every test in its full
@@ -299,16 +306,23 @@ inventory() {
   "$guarded" nextest list --locked --ignore-default-filter --run-ignored all --message-format json \
     $(package_args "$@") > "$receipts/inventory.json"
 }
+# STEP: the nightly profile's JUnit report removed before STEP runs, its path printed; where it can't
+# be removed, STEP fails before running, as an earlier step's report left there would stand for its.
+fresh_report() {
+  local junit
+  # nextest's store is the workspace's target/nextest, wherever CARGO_TARGET_DIR puts the builds.
+  junit=$(set -o pipefail; cargo metadata --format-version 1 --no-deps --offline \
+    | python -c "import json,sys; print(json.load(sys.stdin)['workspace_root'])" | tr -d '\r') || return 2
+  [ -n "$junit" ] || { echo "$1: no workspace root for the report" >&2; return 2; }
+  junit=$junit/target/nextest/nightly/junit.xml
+  rm -f -- "$junit" && [ ! -e "$junit" ] || { echo "$1: the earlier report $junit can't be removed" >&2; return 2; }
+  printf '%s\n' "$junit"
+}
 # STEP CMD...: CMD in the nightly profile and tier, its JUnit report kept as $receipts/STEP.junit.xml.
 reported() {
   local name=$1 junit code
   shift
-  # nextest's store is the workspace's target/nextest, wherever CARGO_TARGET_DIR puts the builds.
-  junit=$(cargo metadata --format-version 1 --no-deps --offline \
-    | python -c "import json,sys; print(json.load(sys.stdin)['workspace_root'])" | tr -d '\r') || return 2
-  junit=$junit/target/nextest/nightly/junit.xml
-  # An earlier step's report left there would stand for this step's.
-  rm -f -- "$junit" && [ ! -e "$junit" ] || { echo "$name: the earlier report $junit can't be removed" >&2; return 2; }
+  junit=$(fresh_report "$name") || return 2
   (export NEXTEST_PROFILE=nightly NRESE_CHECK_TIER=nightly; "$@")
   code=$?
   cp -- "$junit" "$receipts/$name.junit.xml" || { [ $code -ne 0 ] || code=2; }
@@ -319,6 +333,62 @@ reported() {
 ignored_test() {
   "$guarded" nextest run --locked --no-fail-fast --no-tests=fail --run-ignored only -p "$1" \
     -E "binary_id($1::$2) & test(=$3)"
+}
+# The stack guard (nrese-server's query_threads_tests, nrese_server::threads): the product's routes
+# answer at the deepest nesting the parser accepts, and each shape's stack stays within its allowance.
+# Release only: the test profile ignores them, its frames not the release's.
+stack_tests=(
+  the_command_line_answers_the_deepest_queries_the_parser_accepts
+  the_server_answers_them_whatever_stack_its_environment_sets
+  the_server_validates_a_commit_whatever_stack_its_environment_sets
+  the_stack_figures_hold
+)
+# The stack guard's one release build: its test binary and the product's executable, which the
+# tests run, at the job's build jobs (CARGO_BUILD_JOBS). Each test then runs what it built.
+stack_build() {
+  "$guarded" nextest run --locked --cargo-profile release --no-run -p nrese-server --test it 2>&1 \
+    | tee "$stack_logs/build.txt"
+  return "${PIPESTATUS[0]}"
+}
+# The build in the nightly: it stops before building, as its tests would, where the earlier report
+# can't be removed.
+stack_build_reported() {
+  fresh_report stack-build > /dev/null && stack_build
+}
+# NAME: the stack guard's test NAME in the release profile, alone; its output also in $stack_logs.
+stack_test() {
+  "$guarded" nextest run --locked --cargo-profile release --no-fail-fast --no-tests=fail -p nrese-server \
+    --test it -E "binary_id(nrese-server::it) & test(=query_threads_tests::$1)" 2>&1 | tee "$stack_logs/$1.log"
+  return "${PIPESTATUS[0]}"
+}
+# [reported]: each of the stack guard's tests as a step (reported: with its JUnit report, for the
+# nightly's receipt). A red guard's lines, each shape over its allowance with its need, go into the
+# summary, so its reader sees them without opening a log.
+stack_guard() {
+  local name line
+  nextest || { echo "the stack guard runs under cargo-nextest" >&2; results+=("2  stack guard"); return; }
+  stack_logs=${FLEET_OUT:+$FLEET_OUT/stack-guard}
+  stack_logs=${stack_logs:-$(mktemp -d)}
+  mkdir -p "$stack_logs" || { results+=("2  stack guard: no $stack_logs"); return; }
+  if [ "${1:-}" = reported ]; then
+    step "stack guard: build" stack_build_reported
+  else
+    step "stack guard: build" stack_build
+  fi
+  # A failed build fails the guard once: its tests would only build again.
+  [ "${results[-1]%% *}" = 0 ] || return
+  for name in "${stack_tests[@]}"; do
+    if [ "${1:-}" = reported ]; then
+      step "stack guard: $name" reported "stack-$name" stack_test "$name"
+    else
+      step "stack guard: $name" stack_test "$name"
+    fi
+  done
+  # nextest indents a test's output.
+  while IFS= read -r line; do
+    results+=("1  stack guard: $line")
+  done < <(cat "$stack_logs"/*.log 2> /dev/null | tr -d '\r' \
+    | sed -nE 's/^ *([a-z-]+: [0-9]+ KiB.*, over [0-9]+ KiB.*)$/\1/p' | sort -u)
 }
 # The known open faults (scripts/lib/known-faults.tsv), alone: each listed #[ignore]d test by its exact
 # name. Its exit is 0 or nextest's 100 (tests ran, some failed): the receipt judges each outcome. Anything
@@ -755,6 +825,12 @@ if [ "$mode" = nightly ] && [ -z "${NRESE_ON_BUILD_HOST:-}" ]; then
   git show "$push_commit:scripts/check.sh" 2> /dev/null | grep -qx '  nightly)' \
     || { echo "$(git rev-parse --short "$push_commit") has no nightly tier (scripts/check.sh): it can't be checked" >&2; exit 2; }
 fi
+# The stack guard on Windows likewise, by the commit's own tier.
+if [ "$mode" = stack ] && [ -z "${NRESE_ON_BUILD_HOST:-}" ]; then
+  push_commit=$(git rev-parse -q --verify "${2:-HEAD}^{commit}") || { echo "no commit ${2:-HEAD} to check" >&2; exit 2; }
+  git show "$push_commit:scripts/check.sh" 2> /dev/null | grep -qx '  stack)' \
+    || { echo "$(git rev-parse --short "$push_commit") has no stack tier (scripts/check.sh): it can't be checked" >&2; exit 2; }
+fi
 
 # The push tier, the quick check, the Windows part and the nightly run run on the fleet only
 # (scripts/lib/fleet-gate.sh), for the commit's own tree and the range's files (Windows: the suite
@@ -762,7 +838,7 @@ fi
 # its full form). A pass is a verified fleet result, remembered by content
 # (scripts/lib/gate-key.sh: the tier, the tree, the files, the toolchain), and only check.sh writes
 # it. No verdict, no pass (no push): nothing runs here instead.
-if [[ $mode =~ ^(windows|push|quick|nightly)$ ]] && [ -z "${NRESE_ON_BUILD_HOST:-}" ]; then
+if [[ $mode =~ ^(windows|stack|push|quick|nightly)$ ]] && [ -z "${NRESE_ON_BUILD_HOST:-}" ]; then
   # shellcheck source=lib/gate-key.sh
   . scripts/lib/gate-key.sh
   list=$(mktemp)
@@ -784,8 +860,11 @@ if [[ $mode =~ ^(windows|push|quick|nightly)$ ]] && [ -z "${NRESE_ON_BUILD_HOST:
   keyed=$tree on="$push_commit "
   if [ "$mode" = windows ]; then
     keyed=inputs-$(windows_inputs "$push_commit") || { echo "no inputs of $push_commit to key its pass" >&2; exit 2; }
-    # And the Python runtime the commit declares for the suite: a pass under another, or one from
-    # before the tier declared one, is never carried (scripts/lib/gate-key.sh gate_runtime).
+  fi
+  # A Windows job's: the Python runtime the commit declares for the suite (the stack guard runs in the
+  # Windows part's job, which brings it): a pass under another, or one from before the tier declared
+  # one, is never carried (scripts/lib/gate-key.sh gate_runtime).
+  if [ "$mode" = windows ] || [ "$mode" = stack ]; then
     runtime=$(gate_runtime "$push_commit") \
       || { echo "$(git rev-parse --short "$push_commit") declares no Python runtime for the suite" \
              "(scripts/lib/gate-tools.txt python-windows): it can't be checked" >&2; exit 2; }
@@ -980,6 +1059,11 @@ case "$mode" in
     # The console's typecheck and tests, with the gate's own Node (scripts/lib/windows-job.sh).
     console
     ;;
+  stack)
+    # Inside its fleet job only, the Windows part's (scripts/lib/windows-job.sh): the stack guard.
+    [ -n "${FLEET_OUT:-}" ] || { echo "check.sh stack runs inside its fleet job only (scripts/lib/windows-job.sh): not run" >&2; exit 2; }
+    stack_guard
+    ;;
   nightly)
     # Inside its fleet job (scripts/lib/fleet-gate.sh nightly): the runs too long for a landing, one
     # job for all of them, under nextest (the helpers above). Each step guards:
@@ -992,8 +1076,11 @@ case "$mode" in
     # - count past 64 bits: a COUNT past 2^64 (the n³ statements of 2.7 M equal identities) fails as
     #   the engine's range limit and never answers a wrapped number (nrese-sparql's
     #   a_count_past_64_bits_fails_as_a_range_limit, #[ignore]d for its size: alone, by its exact name).
+    # - stack guard: the product's routes at the deepest nesting the parser accepts, and each shape's
+    #   stack within its allowance (stack_guard), in the release profile, one build and then each test
+    #   alone by its exact name; a red guard names each shape over its allowance in the summary.
     # - known open faults: the tests of scripts/lib/known-faults.tsv, each #[ignore]d and failing while
-    #   its fault is there: alone, by exact name; none listed, no step.
+    #   its fault is there: alone, by exact name, after the other steps; none listed, no step.
     # - receipt: one outcome per test of the inventory, each step's selection whole: no test it
     #   selected without an outcome, none with two, none outside the inventory; a known open fault
     #   that fails counted and named apart, one that passes red.
@@ -1001,19 +1088,24 @@ case "$mode" in
     # its selection in the receipt.
     mapfile -t everything < <(workspace_packages)
     [ ${#everything[@]} -gt 0 ] || { echo "no workspace packages found" >&2; exit 2; }
-    receipts=${FLEET_OUT:-$(mktemp -d)}/receipt
-    mkdir -p "$receipts" || exit 2
+    out=${FLEET_OUT:-$(mktemp -d)} && [ -n "$out" ] || exit 2
+    receipts=$out/receipt
+    # Emptied at each attempt's start: an earlier attempt's reports never stand for this one's steps.
+    rm -rf -- "${receipts:?}" && mkdir -p "$receipts" || exit 2
     w3c_data
     step inventory inventory "${everything[@]}"
     step "test (full forms)" reported full-forms run_tests "${everything[@]}"
     count=equality_answer_tests::a_count_past_64_bits_fails_as_a_range_limit
     step "count past 64 bits" reported count ignored_test nrese-sparql it "$count"
+    stack_guard reported
+    stack=()
+    for name in "${stack_tests[@]}"; do stack+=("stack-$name=exact:nrese-server::it/query_threads_tests::$name"); done
     known=()
     if grep -q '^[^#]' scripts/lib/known-faults.tsv; then
       step "known open faults" reported known known_faults
       known=(known=known)
     fi
-    step receipt receipt full-forms=not-ignored "count=exact:nrese-sparql::it/$count" "${known[@]}"
+    step receipt receipt full-forms=not-ignored "count=exact:nrese-sparql::it/$count" "${known[@]}" "${stack[@]}"
     ;;
   nightly-outside)
     # The nightly run's outside check, a fleet job of its own beside it (scripts/lib/fleet-gate.sh
@@ -1061,7 +1153,7 @@ case "$mode" in
     console
     ;;
   *)
-    echo "usage: scripts/check.sh commit|push|quick|windows [COMMIT]|nightly [COMMIT]|nightly-outside|all" >&2
+    echo "usage: scripts/check.sh commit|push|quick|windows [COMMIT]|stack [COMMIT]|nightly [COMMIT]|nightly-outside|all" >&2
     exit 2
     ;;
 esac

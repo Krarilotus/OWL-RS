@@ -14,6 +14,7 @@ pub mod repositories;
 pub mod repository_config;
 mod runtime_posture;
 pub mod state;
+pub mod threads;
 
 pub use app::build_app;
 pub use config::{

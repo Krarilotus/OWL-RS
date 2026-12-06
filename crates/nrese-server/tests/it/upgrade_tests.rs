@@ -200,15 +200,17 @@ pub(super) fn configure(dir: &Path, data: &Path) -> std::io::Result<PathBuf> {
 
 /// A process of this build's binary, killed and reaped when dropped. What it writes is
 /// kept for the failure messages, and its lines are passed on as they come.
-struct Process {
+pub(super) struct Process {
     child: Child,
     output: Arc<Mutex<String>>,
+    /// Its standard output and its standard error, each on its own.
+    streams: [Arc<Mutex<String>>; 2],
     /// Closed once both its standard output and its standard error are.
     lines: mpsc::Receiver<String>,
 }
 
 impl Process {
-    fn spawn(command: &mut Command) -> std::io::Result<Self> {
+    pub(super) fn spawn(command: &mut Command) -> std::io::Result<Self> {
         let child = command
             // Plain log lines, without terminal colours.
             .env("NO_COLOR", "1")
@@ -221,23 +223,29 @@ impl Process {
         let mut process = Self {
             child,
             output: Arc::default(),
+            streams: Default::default(),
             lines,
         };
         let stdout = process.child.stdout.take().expect("piped");
         let stderr = process.child.stderr.take().expect("piped");
-        for stream in [
+        for (stream, apart) in [
             Box::new(stdout) as Box<dyn std::io::Read + Send>,
             Box::new(stderr),
-        ] {
+        ]
+        .into_iter()
+        .zip(&process.streams)
+        {
             let output = Arc::clone(&process.output);
+            let apart = Arc::clone(apart);
             let sender = sender.clone();
             std::thread::Builder::new().spawn(move || {
                 for line in BufReader::new(stream).lines() {
                     let Ok(line) = line else { break };
-                    let mut kept = output.lock().unwrap_or_else(|p| p.into_inner());
-                    kept.push_str(&line);
-                    kept.push('\n');
-                    drop(kept);
+                    for kept in [&output, &apart] {
+                        let mut kept = kept.lock().unwrap_or_else(|p| p.into_inner());
+                        kept.push_str(&line);
+                        kept.push('\n');
+                    }
                     let _ = sender.send(line);
                 }
             })?;
@@ -283,7 +291,7 @@ impl Process {
     }
 
     /// Waits, within `limit`, for the process to end: its status and output.
-    fn finish(
+    pub(super) fn finish(
         mut self,
         limit: Duration,
     ) -> Result<(std::process::ExitStatus, String), Box<dyn std::error::Error>> {
@@ -303,6 +311,19 @@ impl Process {
                 }
             }
         }
+    }
+
+    /// [`Self::finish`], with its standard output and its standard error apart.
+    pub(super) fn finish_apart(
+        self,
+        limit: Duration,
+    ) -> Result<(std::process::ExitStatus, String, String), Box<dyn std::error::Error>> {
+        let streams = self.streams.clone();
+        // Both streams are closed once it returns: nothing more is kept.
+        let (status, _) = self.finish(limit)?;
+        let [stdout, stderr] =
+            streams.map(|kept| kept.lock().unwrap_or_else(|p| p.into_inner()).clone());
+        Ok((status, stdout, stderr))
     }
 }
 
@@ -479,6 +500,33 @@ impl Server {
             return Err(self.failed(&format!("{repo}: {query}: {status} {text}")));
         }
         Ok((sorted(&text), header))
+    }
+
+    /// The EXPLAIN of `query` (`how`: `true` runs it, `plan` plans it): fails unless it
+    /// succeeds.
+    pub(super) async fn explain(
+        &self,
+        repo: &str,
+        query: &str,
+        how: &str,
+    ) -> Result<String, Box<dyn std::error::Error>> {
+        let response = self
+            .http
+            .post(format!("{}/api/v1/repositories/{repo}/query", self.url))
+            .bearer_auth(TOKEN)
+            .form(&[("query", query), ("explain", how)])
+            .send()
+            .await
+            .map_err(|error| self.failed(&format!("{repo}: explain={how} {query}: {error}")))?;
+        let status = response.status();
+        let text = response
+            .text()
+            .await
+            .map_err(|error| self.failed(&format!("{repo}: explain={how} {query}: {error}")))?;
+        if !status.is_success() {
+            return Err(self.failed(&format!("{repo}: explain={how} {query}: {status} {text}")));
+        }
+        Ok(text)
     }
 
     /// `PUT`s or `PATCH`es (`method`) the JSON `body` to `path`: fails unless it succeeds.
