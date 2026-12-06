@@ -2234,6 +2234,21 @@ fn sparse_limits(low: usize, high: usize, divisor: usize) -> impl Iterator<Item 
     sweep.into_iter().step_by(SWEEP_STRIDE).chain(last)
 }
 
+/// A sweep in tenth steps from `low` to `top` that keeps them up to a fifth past `settled`, the
+/// least limit past which both reads stay in one band, and above it the [`SWEEP_STRIDE`]th
+/// limit and the last: probes there only repeat that band.
+fn settled_limits(low: usize, top: usize, settled: usize) -> Vec<usize> {
+    let edge = settled + settled / 5;
+    let (below, above): (Vec<_>, Vec<_>) =
+        geometric_limits(low, top, 10).partition(|&limit| limit <= edge);
+    let last = above.last().copied();
+    below
+        .into_iter()
+        .chain(above.into_iter().step_by(SWEEP_STRIDE))
+        .chain(last)
+        .collect()
+}
+
 /// Keep a band above the least answering limit, and centre bands on any other switches.
 /// With `NRESE_CHECK_TIER=nightly`, also the [`sparse_limits`] from `low` to `top`.
 fn sweep_limits<const N: usize>(
@@ -2342,8 +2357,11 @@ fn without_model_labels_a_read_is_decided_by_its_tests_alone() {
 }
 
 /// Spec: the model's refutations need the whole gap selected, but never fail a read: under
-/// each request memory limit from 16 KiB to 64 MiB (steps of a tenth), over 400 individuals,
-/// a read answered with the refutations off is answered with them on. And the fallback is
+/// each request memory limit from 16 KiB to 64 MiB (steps of a tenth up to a fifth past the
+/// least limit where the read with them off stops at the candidate limit, found to 256 bytes,
+/// and one in eight past that), over 400 individuals, a read answered with the refutations off
+/// is answered with them on. Past that limit the read with them on is complete and the read
+/// with them off stops at the candidate limit, whatever the limit. And the fallback is
 /// reached: at the least limit the read is answered under with them off (found to 256 bytes),
 /// or within 16 KiB above it, the whole gap (400 rows) has no room beside what the capped
 /// selection needs, and the read with them on says so (`capped-gap`) and is answered. Every
@@ -2354,7 +2372,16 @@ fn without_model_labels_a_read_is_decided_by_its_tests_alone() {
 fn a_read_answered_without_model_labels_is_answered_with_them_under_every_memory_limit() {
     let first = first_reads(|labels| unions_store(labels, 400), "?x a <urn:test:U0>");
     let (low, top) = (16 << 10, 64 << 20);
-    let (answered, failed) = compare_first_reads(&first, geometric_limits(low, top, 10), |_, _| {});
+    let capped_off = |limit| match first(false, limit) {
+        Ok((_, Some((status, _)))) => status
+            .reasons
+            .iter()
+            .any(|r| r.text.contains("dl.max_candidates reached")),
+        _ => false,
+    };
+    let settled = least_limit(low, top, LIMIT_STEP, capped_off);
+    let limits = settled_limits(low, top, settled);
+    let (answered, failed) = compare_first_reads(&first, limits, |_, _| {});
     println!("off answered under {answered} limits and failed under {failed}");
     assert!(
         answered > 0 && failed > 0,
@@ -2667,10 +2694,12 @@ fn rows_the_labels_promote_past_the_capped_prefix_cost_no_more_memory() {
 /// short-named individuals with `v0`, which the labels refute, each followed by 32 with `v3`,
 /// named by IRIs longer by 8000 bytes, committed in that order (term-id order is the admission
 /// order). With them off each batch of 64 holds 32 of each; with them on the 64 long rows are
-/// left. Under each request memory limit from 16 KiB to 4 MiB (steps of a tenth), and in
-/// steps of 256 bytes over the 16 KiB from the least limit the read is answered under with them
-/// off, every read the first of a store just committed, a read answered with them off is
-/// answered with them on. And the case is reached: under some limit below the least one a read
+/// left. Under each request memory limit from 16 KiB to 4 MiB (steps of a tenth) from the least
+/// limit the read is answered under with them off, up to a fifth past the least limit where it
+/// is complete (each found to 256 bytes), and one in eight past that, where both reads are
+/// complete whatever the limit; and in steps of 256 bytes over the 16 KiB from the least
+/// answering limit: every read the first of a store just committed, a read answered with them
+/// off is answered with them on. Below the least answering limit nothing is compared. And the case is reached: under some limit below the least one a read
 /// of the 64 long rows alone (with them off: one batch) is answered under, the read with them on
 /// refutes the 64 short rows by labels and is answered.
 #[test]
@@ -2710,12 +2739,16 @@ fn rows_the_labels_leave_are_batched_no_costlier_than_the_capped_read() {
         high
     };
     let (high, one_batch) = (least(&data), least(&long));
+    // Past the least limit where the read with them off is complete, both reads are complete.
+    let complete =
+        |limit| matches!(first(false, &data, limit), Ok((_, Some((status, _)))) if status.complete);
+    let settled = least_limit(high, 4 << 20, LIMIT_STEP, complete);
     let mut limits: Vec<usize> = (0..64).map(|k| high + k * 256).collect();
-    let mut limit = 16usize << 10;
-    while limit <= 4 << 20 {
-        limits.push(limit);
-        limit += limit / 10;
-    }
+    limits.extend(
+        settled_limits(16 << 10, 4 << 20, settled)
+            .into_iter()
+            .filter(|&limit| limit >= high),
+    );
     let mut reached = Vec::new();
     for limit in limits {
         if first(false, &data, limit).is_ok() {
