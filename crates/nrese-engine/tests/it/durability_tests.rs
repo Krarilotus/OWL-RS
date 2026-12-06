@@ -8,8 +8,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use nrese_engine::{
-    BulkMode, DurabilityConfig, Engine, EngineConfig, EngineError, QuadPattern, SyncPolicy,
-    TermKind, WalDamage,
+    BulkMode, DurabilityConfig, Engine, EngineConfig, EngineError, QuadPattern, ReadModel,
+    SyncPolicy, TermKind, WalDamage,
 };
 use nrese_rdf::vocab::xsd;
 use nrese_rdf::{GraphName, Literal, NamedNode, Quad};
@@ -1082,8 +1082,8 @@ fn verify_on_open_refuses_a_damaged_checkpoint() {
 }
 
 /// A running engine serves what it has checkpointed from the file, as after a restart: no
-/// index data stays on the heap, snapshots taken before keep their data, and the store
-/// grows on top and recovers.
+/// index data stays on the heap, snapshots taken before keep their data (a probe cursor
+/// already reading one too), and the store grows on top and recovers.
 #[test]
 fn checkpoints_are_served_mapped_while_running() {
     let dir = tempfile::tempdir().unwrap();
@@ -1102,6 +1102,61 @@ fn checkpoints_are_served_mapped_while_running() {
         .collect();
     assert_eq!(old, states[19]);
     drop(before);
+    // A probe cursor of a snapshot keeps reading that snapshot when a later checkpoint is
+    // served mapped; a new snapshot's cursor reads what the checkpoint holds.
+    let (subject, predicate) = (
+        NamedNode::new_unchecked("http://example.com/probed"),
+        NamedNode::new_unchecked("http://example.com/value"),
+    );
+    let value = |n: u64| {
+        Quad::new(
+            subject.clone(),
+            predicate.clone(),
+            Literal::new_typed_literal(format!("{n}"), xsd::INTEGER),
+            GraphName::DefaultGraph,
+        )
+    };
+    let probed = |snapshot: &nrese_engine::Snapshot, cursor: &mut nrese_engine::ProbeCursor<'_>| {
+        let pattern = QuadPattern {
+            subject: snapshot.lookup(subject.as_ref().into()),
+            predicate: snapshot.lookup(predicate.as_ref().into()),
+            ..QuadPattern::all()
+        };
+        let mut quads = HashSet::new();
+        cursor.for_each(&pattern, |q| {
+            quads.insert(snapshot.decode_quad(q).expect("decodable"));
+        });
+        quads
+    };
+    let mut tx = engine.transaction();
+    tx.insert(value(1).as_ref());
+    tx.commit().unwrap();
+    let old = engine.snapshot();
+    let mut warmed = old.probe_cursor(ReadModel::Asserted);
+    assert_eq!(probed(&old, &mut warmed), HashSet::from([value(1)]));
+    let mut tx = engine.transaction();
+    tx.insert(value(2).as_ref());
+    tx.commit().unwrap();
+    engine.checkpoint().unwrap();
+    assert_eq!(
+        engine.stats().index_bytes,
+        0,
+        "the checkpoint is served mapped"
+    );
+    assert_eq!(
+        probed(&old, &mut warmed),
+        HashSet::from([value(1)]),
+        "the warmed cursor reads its snapshot"
+    );
+    let new = engine.snapshot();
+    let mut fresh = new.probe_cursor(ReadModel::Asserted);
+    assert_eq!(
+        probed(&new, &mut fresh),
+        HashSet::from([value(1), value(2)]),
+        "a new snapshot's cursor reads the checkpoint"
+    );
+    drop((warmed, fresh));
+    drop((old, new));
     // A checkpoint of an unchanged store writes nothing (its file is in use).
     engine.checkpoint().unwrap();
     let states = commit_all(&engine, &batches(20..40));

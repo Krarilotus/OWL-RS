@@ -237,6 +237,167 @@ fn leapfrog_seeks_name_the_next_value() {
     assert!(skips > 100, "{skips} skips");
 }
 
+/// A store of hand-placed statements for graph seeks: `(a, p, b)` in the default graph
+/// and `(c, p, d)` in each of the graphs `named` picks from five graphs, which come back
+/// sorted by id. With no named graph the store keeps the default-graph layout.
+fn graph_store(named: &[usize]) -> (Engine, [TermId; 5], [TermId; 5]) {
+    let engine = Engine::new(EngineConfig {
+        background_maintenance: false,
+        ..EngineConfig::default()
+    })
+    .expect("engine");
+    let mut tx = engine.transaction();
+    let mut intern = |name: &str| {
+        let iri = NamedNode::new_unchecked(format!("http://example.com/{name}"));
+        tx.intern(iri.as_ref().into())
+    };
+    let terms = ["a", "p", "b", "c", "d"].map(&mut intern);
+    let mut graphs = ["g0", "g1", "g2", "g3", "g4"].map(&mut intern);
+    graphs.sort_by_key(|g| g.raw());
+    let [a, p, b, c, d] = terms;
+    assert!(tx.insert_encoded(EncodedTriple::new(a, p, b).in_default_graph()));
+    for &k in named {
+        assert!(tx.insert_encoded(EncodedQuad::new(c, p, d, graphs[k])));
+    }
+    tx.commit().expect("commit");
+    (engine, terms, graphs)
+}
+
+/// Leapfrog steps on the graph of `pattern` ([`nrese_engine::ProbeCursor::seek_graph`]),
+/// through one cursor, at the default graph and then at each of `graphs` in ascending order.
+fn graph_trace(
+    snapshot: &Snapshot,
+    model: ReadModel,
+    pattern: QuadPattern,
+    graphs: &[TermId],
+) -> Vec<Seek> {
+    let mut cursor = snapshot.probe_cursor(model);
+    std::iter::once(TermId::DEFAULT_GRAPH)
+        .chain(graphs.iter().copied())
+        .map(|g| {
+            let probe = QuadPattern {
+                graph: GraphSelector::Exact(g),
+                ..pattern
+            };
+            cursor.seek_graph(&probe)
+        })
+        .collect()
+}
+
+/// Spec: [`Seek`]: `Found` where the pattern matches, else `Next` with the smallest larger
+/// value the graph takes among the matches of the pattern without it, else `Exhausted`. A
+/// leapfrog step on the graph of a pattern that binds the graph alone, stepped from the
+/// default graph through five graphs sorted by id, of which graphs 1 and 3 hold a statement
+/// besides the default graph's.
+#[test]
+fn a_graph_seek_names_the_next_graph_that_holds_a_match() {
+    use Seek::{Exhausted, Found, Next};
+    let (engine, _, g) = graph_store(&[]);
+    let snapshot = engine.snapshot();
+    for model in [ReadModel::Asserted, ReadModel::Materialised] {
+        let got = graph_trace(&snapshot, model, QuadPattern::all(), &g);
+        let want = [Found, Exhausted, Exhausted, Exhausted, Exhausted, Exhausted];
+        assert_eq!(got, want, "default graph only, {model:?}");
+    }
+    let (engine, _, g) = graph_store(&[1, 3]);
+    let snapshot = engine.snapshot();
+    for model in [ReadModel::Asserted, ReadModel::Materialised] {
+        let got = graph_trace(&snapshot, model, QuadPattern::all(), &g);
+        let (g1, g3) = (g[1].raw(), g[3].raw());
+        let want = [Found, Next(g1), Found, Next(g3), Found, Exhausted];
+        assert_eq!(got, want, "graphs 1 and 3, {model:?}");
+    }
+}
+
+/// Spec: [`Seek`] as above, for a leapfrog step on the graph of a fully bound pattern:
+/// graph is the last of its bound positions in an order both layouts keep (subject,
+/// predicate, object, graph), so the step names the next graph holding the statement.
+/// The statement `(c, p, d)` is in graphs 1 and 3 only, `(a, p, b)` in the default graph
+/// only.
+#[test]
+fn a_fully_bound_graph_seek_names_the_next_graph_that_holds_the_statement() {
+    use Seek::{Exhausted, Found, Next};
+    let bound = |s, p, o| QuadPattern {
+        subject: Some(s),
+        predicate: Some(p),
+        object: Some(o),
+        ..QuadPattern::all()
+    };
+    let (engine, [a, p, b, ..], g) = graph_store(&[]);
+    let snapshot = engine.snapshot();
+    for model in [ReadModel::Asserted, ReadModel::Materialised] {
+        let got = graph_trace(&snapshot, model, bound(a, p, b), &g);
+        let want = [Found, Exhausted, Exhausted, Exhausted, Exhausted, Exhausted];
+        assert_eq!(got, want, "default graph only, {model:?}");
+    }
+    let (engine, [a, p, b, c, d], g) = graph_store(&[1, 3]);
+    let snapshot = engine.snapshot();
+    for model in [ReadModel::Asserted, ReadModel::Materialised] {
+        let (g1, g3) = (g[1].raw(), g[3].raw());
+        let got = graph_trace(&snapshot, model, bound(c, p, d), &g);
+        let want = [Next(g1), Next(g1), Found, Next(g3), Found, Exhausted];
+        assert_eq!(got, want, "(c, p, d) in graphs 1 and 3, {model:?}");
+        let got = graph_trace(&snapshot, model, bound(a, p, b), &g);
+        let want = [Found, Exhausted, Exhausted, Exhausted, Exhausted, Exhausted];
+        assert_eq!(got, want, "(a, p, b) in the default graph, {model:?}");
+    }
+}
+
+/// Spec: [`Seek`] for a fully bound graph step over both stacks: the statement `(s, p, o)`
+/// is inferred in the default graph and asserted in `g`. In the materialised model the
+/// step at the default graph finds the inferred statement, though the asserted stack alone
+/// would name `g`; in the asserted model it names `g`. At `g` both find it.
+#[test]
+fn a_fully_bound_graph_seek_reads_every_stack_of_its_model() {
+    use Seek::{Found, Next};
+    let engine = Engine::new(EngineConfig {
+        background_maintenance: false,
+        ..EngineConfig::default()
+    })
+    .expect("engine");
+    let mut tx = engine.transaction();
+    let [s, p, o, g] = ["s", "p", "o", "g"].map(|name| {
+        let iri = NamedNode::new_unchecked(format!("http://example.com/{name}"));
+        tx.intern(iri.as_ref().into())
+    });
+    assert!(tx.insert_inferred(EncodedTriple::new(s, p, o)));
+    assert!(tx.insert_encoded(EncodedQuad::new(s, p, o, g)));
+    tx.commit().expect("commit");
+    let snapshot = engine.snapshot();
+    let at = |graph| QuadPattern {
+        subject: Some(s),
+        predicate: Some(p),
+        object: Some(o),
+        graph: GraphSelector::Exact(graph),
+    };
+    let d = TermId::DEFAULT_GRAPH;
+    for (model, want) in [
+        (ReadModel::Materialised, [Found, Found]),
+        (ReadModel::Asserted, [Next(g.raw()), Found]),
+    ] {
+        let mut cursor = snapshot.probe_cursor(model);
+        let got = [d, g].map(|graph| cursor.seek_graph(&at(graph)));
+        assert_eq!(got, want, "{model:?}");
+    }
+}
+
+/// Spec: [`nrese_engine::ProbeCursor::seek`]'s component is subject 0, predicate 1 or
+/// object 2; a step on the graph (3) is [`nrese_engine::ProbeCursor::seek_graph`]'s, and
+/// `seek` refuses it in debug builds.
+#[cfg(debug_assertions)]
+#[test]
+#[should_panic(expected = "the graph's step is seek_graph")]
+fn a_seek_on_the_graph_is_refused_in_debug_builds() {
+    let (engine, _, _) = graph_store(&[]);
+    let snapshot = engine.snapshot();
+    let mut cursor = snapshot.probe_cursor(ReadModel::Asserted);
+    let probe = QuadPattern {
+        graph: GraphSelector::Exact(TermId::DEFAULT_GRAPH),
+        ..QuadPattern::all()
+    };
+    let _ = cursor.seek(&probe, 3);
+}
+
 /// Spec: a read of the named graphs only expands no equality class and charges nothing, so
 /// [`nrese_engine::ProbeCursor::for_each_until`] visits every match of it, as
 /// [`Snapshot::quads_for_pattern_in`] yields them, even with a stop that holds from the first
@@ -286,4 +447,40 @@ fn ascending_probes_search_each_run_from_the_root_once() {
     // Six commits of both stacks: at most one run per commit per stack.
     assert!(stats.root_searches <= 12, "{stats:?}");
     assert!(stats.seeks >= TERMS, "{stats:?}");
+}
+
+/// Spec: probes of different shapes on one cursor, over a default-graph store of one run
+/// holding `(a, p, b)`: the statement exists in the default graph and not in a named graph,
+/// and a fully bound graph seek at the default graph finds it. A probe that can match
+/// nothing in the store reads no run, and a probe in another order that the store keeps in
+/// the same physical order seeks on from where the last one landed: after each call the
+/// cursor has made `(seeks, root searches)` of `(1, 1)`, `(1, 1)`, `(2, 1)`.
+#[test]
+fn probes_of_mixed_shapes_read_a_run_only_where_they_can_match_and_keep_its_finger() {
+    let (engine, [a, p, b, ..], g) = graph_store(&[]);
+    let snapshot = engine.snapshot();
+    let mut cursor = snapshot.probe_cursor(ReadModel::Asserted);
+    let statement = |graph| QuadPattern {
+        subject: Some(a),
+        predicate: Some(p),
+        object: Some(b),
+        graph: GraphSelector::Exact(graph),
+    };
+    let counts = |cursor: &nrese_engine::ProbeCursor<'_>| {
+        let stats = cursor.stats();
+        (stats.seeks, stats.root_searches)
+    };
+    assert!(cursor.exists(&statement(TermId::DEFAULT_GRAPH)));
+    assert_eq!(
+        counts(&cursor),
+        (1, 1),
+        "after the default graph's statement"
+    );
+    assert!(!cursor.exists(&statement(g[0])));
+    assert_eq!(counts(&cursor), (1, 1), "after the named graph's statement");
+    assert_eq!(
+        cursor.seek_graph(&statement(TermId::DEFAULT_GRAPH)),
+        Seek::Found
+    );
+    assert_eq!(counts(&cursor), (2, 1), "after the graph seek");
 }

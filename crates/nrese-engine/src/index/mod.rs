@@ -111,8 +111,15 @@ impl Layout {
     }
 
     /// The plan that answers `plan` over this layout, or `None` if no quad the layout can
-    /// hold matches it. The plan's permutation must be [`supported`](Self::supports).
+    /// hold matches it. The plan's permutation must be [`supported`](Self::supports), and
+    /// the plan must keep [`AccessPlan`]'s precondition (whole-graph ends where a
+    /// graph-first plan's graph range ascends over several graphs), checked here in debug
+    /// builds.
     pub(crate) fn adapt(self, plan: &AccessPlan) -> Option<AccessPlan> {
+        debug_assert!(
+            plan.whole_graph_ends(),
+            "a graph-first plan over several graphs has whole-graph ends: {plan:?}"
+        );
         if self == Self::Quads {
             return Some(*plan);
         }
@@ -120,7 +127,10 @@ impl Layout {
             return None;
         }
         let Some(permutation) = plan.permutation.graph_last() else {
-            return Some(*plan); // graph-last plans never bind the graph
+            // A graph-last plan binds the graph, if at all, in its last position, after a
+            // fully bound prefix: this layout's keys, all in the default graph, read it as
+            // it is.
+            return Some(*plan);
         };
         let default = TermId::DEFAULT_GRAPH.raw();
         // Only the default graph can match, so the graph range must include it. Rotate the
@@ -136,8 +146,8 @@ impl Layout {
                 exclude_default_graph: false,
             });
         }
-        // An unbound graph (executors' sorted scans): the prefix stops at the graph, so
-        // nothing after it is bound, and every quad of this layout matches.
+        // Ends in different graphs: whole graphs (the precondition), the default graph
+        // among them, so every quad of this layout matches.
         Some(AccessPlan {
             permutation,
             low: [0, 0, 0, default],
@@ -1637,3 +1647,5 @@ mod bound_tests;
 mod count_tests;
 #[cfg(test)]
 mod model_tests;
+#[cfg(test)]
+mod range_tests;
