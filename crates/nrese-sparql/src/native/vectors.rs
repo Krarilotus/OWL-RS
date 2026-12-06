@@ -60,7 +60,7 @@ const PROBE_ABOVE: usize = 50;
 
 /// A search, as its block states it.
 #[derive(Debug, Clone)]
-struct Search {
+pub(super) struct Search {
     matched: Variable,
     near: Near,
     k: usize,
@@ -90,6 +90,23 @@ fn within(value: usize, max: usize, option: &str) -> Result<usize, QueryEvaluati
             "{option} is from 1 to {max}, not {value}"
         )))
     }
+}
+
+/// The search `inner` states if it goes first beside a pattern estimated to bind `estimate`
+/// rows ([`Context::vector_probe`]): given its vector, beside a pattern estimated large for
+/// its `k` that doesn't draw (probed per hit, a pattern that draws would draw once per
+/// hit); `None` where the pattern goes first ([`Context::vector_given`]).
+pub(super) fn probing(
+    inner: &GraphPattern,
+    estimate: f64,
+    draws: bool,
+) -> Result<Option<Search>, QueryEvaluationError> {
+    let search = parse(inner)?;
+    let first = match &search.near {
+        Near::Vector(_) => estimate >= (PROBE_ABOVE * search.k) as f64 && !draws,
+        Near::Variable(_) => false,
+    };
+    Ok(first.then_some(search))
 }
 
 /// The search `inner` (the block of `SERVICE nrv:search`) states.
@@ -270,32 +287,31 @@ impl Context<'_> {
         self.produced(rows.into_solutions())
     }
 
-    /// `Join(local, SERVICE nrv:search { inner })`. Where `local` is estimated to bind
-    /// many rows and the query vector is given, the search goes first: its hits, nearest
-    /// first, are kept while `local` evaluated from the hit has rows (a probe per hit
-    /// through the indexes), until `k` are kept; `local` is then the rows of those
-    /// probes. The index is given `local`'s estimated rows as the vectors it accepts, so
-    /// its beam is as wide as for a filter it applied. Otherwise `local` goes first and its values of the matched variable are
-    /// the candidates ([`Self::vector_service`]).
-    pub(super) fn vector_join(
+    /// `Join(bound, SERVICE nrv:search { inner })` with `bound`'s values of the matched
+    /// variable the candidates ([`Self::vector_service`]): where the pattern beside the
+    /// search goes first ([`probing`] says which).
+    pub(super) fn vector_given(
         &self,
-        local: &GraphPattern,
+        bound: Solutions,
         inner: &GraphPattern,
     ) -> NativeResult<Solutions> {
-        let search = parse(inner)?;
-        let estimate = self.estimate(local);
-        // A `local` that draws goes first: probed per hit, it would draw once per hit.
-        let probe_first = match &search.near {
-            Near::Vector(_) => estimate >= (PROBE_ABOVE * search.k) as f64 && !self.draws_in(local),
-            Near::Variable(_) => false,
-        };
-        if !probe_first {
-            let bound = self.eval(local)?;
-            let found = self.vector_service(inner, Some(&bound))?;
-            return self.join(bound, found);
-        }
+        let found = self.vector_service(inner, Some(&bound))?;
+        self.join(bound, found)
+    }
+
+    /// `Join(local, SERVICE nrv:search { search })` where the search goes first
+    /// ([`probing`]): its hits, nearest first, are kept while `local` evaluated from the hit
+    /// has rows (a probe per hit through the indexes), until `k` are kept; `local` is then
+    /// the rows of those probes. The index is given `estimate`, `local`'s estimated rows, as
+    /// the vectors it accepts, so its beam is as wide as for a filter it applied.
+    pub(super) fn vector_probe(
+        &self,
+        local: &GraphPattern,
+        search: &Search,
+        estimate: f64,
+    ) -> NativeResult<Solutions> {
         let Near::Vector(vector) = &search.near else {
-            unreachable!("checked above")
+            unreachable!("a search that goes first has its vector")
         };
         self.check()?;
         let start = std::time::Instant::now();
@@ -306,7 +322,7 @@ impl Context<'_> {
         // them (recall 0.50 against 0.98, one kind in ten of 200,000 vectors).
         let within = self.search_in()?;
         let found = self.nearest(
-            &search,
+            search,
             vector.clone(),
             Some(estimate.ceil() as usize),
             |query| self.vector_fetch(&within, query, &|_| true),
@@ -329,10 +345,10 @@ impl Context<'_> {
                 Ok(Some(Probed::new(self, rows)))
             },
         )?;
-        let mut rows = Rows::new(&search);
+        let mut rows = Rows::new(search);
         rows.push(
             self,
-            &search,
+            search,
             found.kept.iter().map(|(id, d, _)| (*id, *d)),
             None,
         )?;
@@ -714,6 +730,19 @@ mod tests {
         }
     }
 
+    /// `Join(local, SERVICE nrv:search { inner })` with the search first.
+    fn probed(
+        ctx: &Context<'_>,
+        local: &GraphPattern,
+        inner: &GraphPattern,
+    ) -> NativeResult<Solutions> {
+        let estimate = ctx.estimate(local);
+        let search = probing(inner, estimate, ctx.draws_in(local))
+            .unwrap()
+            .expect("the search goes first");
+        ctx.vector_probe(local, &search, estimate)
+    }
+
     fn payload(ctx: &Context<'_>, id: u64) -> Solutions {
         ctx.produced(Solutions {
             vars: vec![Variable::new_unchecked("v")],
@@ -1029,10 +1058,7 @@ mod tests {
         let ctx = Context::new(&snapshot, &options, None, None);
         ctx.budget.charge(UNRELATED).unwrap();
         assert_eq!(ctx.estimate(&local), 384.0, "probe-first at k=6");
-        let error = match ctx
-            .vector_join(&local, &inner)
-            .map_err(QueryEvaluationError::from)
-        {
+        let error = match probed(&ctx, &local, &inner).map_err(QueryEvaluationError::from) {
             Err(QueryEvaluationError::MemoryLimit(error)) => error,
             _ => panic!("fourth winner's union must exceed the remaining budget"),
         };
@@ -1073,8 +1099,7 @@ mod tests {
         );
         ctx.consumed(empty);
         assert_eq!(ctx.budget.used(), unrelated);
-        let empty = ctx
-            .vector_join(&rejected, &inner)
+        let empty = probed(&ctx, &rejected, &inner)
             .map_err(QueryEvaluationError::from)
             .unwrap();
         assert!(empty.table.is_empty());

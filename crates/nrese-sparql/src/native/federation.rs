@@ -36,13 +36,17 @@ struct Uncalled {
 
 impl Context<'_> {
     /// The join of `inputs`, some of them SERVICE clauses, in one pass however many there
-    /// are: the other inputs first, then each SERVICE in order, given what is bound so far
-    /// ([`Self::service_attached`]). A vector search is never given rows: the nearest
-    /// vectors are not monotone under a join, so the last one starts the pass, given the
-    /// other inputs and the SERVICE clauses before it as a pattern, which it may probe per
-    /// hit ([`Self::vector_join`]); those before it are joined in that pattern's own pass.
-    /// Without one, the first SERVICE is given the other inputs as a pattern. Inputs that
-    /// are all SERVICE clauses start with the first on its own.
+    /// are. It is the join of the last SERVICE with the rest beside it, that rest the join
+    /// of its own last SERVICE with the rest beside that, and so on, evaluated from the
+    /// inside out: the other inputs first, then each SERVICE in order, given what is bound
+    /// so far ([`Self::service_attached`]; a vector search, [`Self::vector_given`]).
+    ///
+    /// A vector search that goes first beside the rest ([`super::vectors::probing`]) is
+    /// not given rows: it starts the pass, the rest beside
+    /// it (the other inputs and the SERVICE clauses before it) a pattern it probes per hit
+    /// ([`Self::vector_probe`]), in which each SERVICE is evaluated on its own. Of several,
+    /// the last starts it, and the SERVICE clauses after it follow. Inputs that are all
+    /// SERVICE clauses start with the first on its own.
     pub(super) fn service_join(&self, inputs: &[GraphPattern]) -> NativeResult<Solutions> {
         fn service(pattern: &GraphPattern) -> (&NamedNodePattern, &GraphPattern, bool) {
             match pattern {
@@ -57,39 +61,78 @@ impl Context<'_> {
         let services: Vec<usize> = (0..inputs.len())
             .filter(|&at| matches!(inputs[at], GraphPattern::Service { .. }))
             .collect();
-        let start = services
-            .iter()
-            .rposition(|&at| super::vectors::is_search(service(&inputs[at]).0))
-            .unwrap_or(0);
-        let (first, rest) = (&inputs[services[start]], &services[start + 1..]);
-        // The other inputs, in the order written.
-        let mut others: Vec<&GraphPattern> = (0..inputs.len())
-            .filter(|at| services[start..].binary_search(at).is_err())
+        let others: Vec<&GraphPattern> = (0..inputs.len())
+            .filter(|at| services.binary_search(at).is_err())
             .map(|at| &inputs[at])
             .collect();
-        let mut bound = if others.is_empty() && !rest.is_empty() {
-            self.eval(first)?
-        } else {
-            // As written, the groups stay apart (`join_all` flattens and merges them).
-            let local = match (self.as_written, others.len()) {
-                (true, 1) => others.remove(0).clone(),
-                (true, 2..) => GraphPattern::Join {
-                    inputs: others.into_iter().cloned().collect(),
-                },
-                _ => GraphPattern::join_all(others.into_iter().cloned().collect()),
-            };
-            let (name, inner, silent) = service(first);
-            if super::vectors::is_search(name) {
-                self.vector_join(&local, inner)?
-            } else {
-                let bound = self.eval(&local)?;
-                self.service_attached(name, inner, silent, bound, Attach::Join)?
+        // The rest beside `services[s]`: the inputs but it and those after it, in the order
+        // written. As written, the groups stay apart (`join_all` flattens and merges them).
+        let rest = |s: usize| {
+            let rest: Vec<GraphPattern> = (0..inputs.len())
+                .filter(|at| services[s..].binary_search(at).is_err())
+                .map(|at| inputs[at].clone())
+                .collect();
+            match (self.as_written, rest.len()) {
+                (true, 1) => rest.into_iter().next().expect("one"),
+                (true, 2..) => GraphPattern::Join { inputs: rest },
+                _ => GraphPattern::join_all(rest),
             }
         };
-        for &at in rest {
+        let first_rest = rest(0);
+        // The rest's estimate and whether it draws, beside each SERVICE, unbuilt: a join's
+        // estimate is the least of its inputs' ([`Self::estimate`]), the other inputs' and
+        // the SERVICE clauses' before it; `join_all` leaves out those that bind nothing.
+        let (others_estimate, no_others) = if self.as_written {
+            let least = others.iter().map(|p| self.estimate(p));
+            (least.fold(f64::INFINITY, f64::min), others.is_empty())
+        } else {
+            let none = matches!(&first_rest, GraphPattern::Bgp { patterns } if patterns.is_empty());
+            (self.estimate(&first_rest), none)
+        };
+        let others_draw = self.draws && others.iter().any(|p| p.find(&mut super::pushdown::draw));
+        let mut before = Vec::with_capacity(services.len());
+        let (mut least, mut draws) = (f64::INFINITY, others_draw);
+        for &at in &services {
+            before.push((least, draws));
+            least = least.min(self.estimate(&inputs[at]));
+            draws = draws || (self.draws && inputs[at].find(&mut super::pushdown::draw));
+        }
+        let beside = |s: usize| {
+            let (services_least, draws) = before[s];
+            let estimate = match (s, no_others) {
+                (0, _) => self.estimate(&first_rest),
+                (_, true) => services_least,
+                (_, false) => others_estimate.min(services_least),
+            };
+            (estimate, draws)
+        };
+        // The first of SERVICE clauses alone is evaluated on its own, not beside a rest.
+        let alone = others.is_empty() && services.len() > 1;
+        let mut start = None;
+        for s in (usize::from(alone)..services.len()).rev() {
+            let (name, inner, _) = service(&inputs[services[s]]);
+            if !super::vectors::is_search(name) {
+                continue;
+            }
+            let (estimate, draws) = beside(s);
+            if let Some(search) = super::vectors::probing(inner, estimate, draws)? {
+                start = Some((s, search, estimate));
+                break;
+            }
+        }
+        let (mut bound, next) = match start {
+            Some((s, search, estimate)) => (self.vector_probe(&rest(s), &search, estimate)?, s + 1),
+            None if alone => (self.eval(&inputs[services[0]])?, 1),
+            None => (self.eval(&first_rest)?, 0),
+        };
+        for &at in &services[next..] {
             self.check()?;
             let (name, inner, silent) = service(&inputs[at]);
-            bound = self.service_attached(name, inner, silent, bound, Attach::Join)?;
+            bound = if super::vectors::is_search(name) {
+                self.vector_given(bound, inner)?
+            } else {
+                self.service_attached(name, inner, silent, bound, Attach::Join)?
+            };
         }
         Ok(bound)
     }
