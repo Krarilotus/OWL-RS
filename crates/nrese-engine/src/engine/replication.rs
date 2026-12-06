@@ -79,6 +79,31 @@ pub struct LogBatch {
     /// That version's reading ([`Engine::equality`]): `Some` where its rows are stored over
     /// representatives. For the server to read; no frame or header carries it.
     pub equality: Option<crate::TermId>,
+    /// What the version at `latest` holds: a replica that has applied up to `latest` checks
+    /// its own against it ([`Engine::log_counts`]).
+    pub counts: LogCounts,
+}
+
+/// What a version holds, counted: its asserted and inferred statements and the dictionary
+/// entries it covers. A replica checks its own against its primary's at the same revision.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct LogCounts {
+    /// Asserted statements.
+    pub quads: u64,
+    /// Inferred statements.
+    pub inferred: u64,
+    /// Dictionary entries the version covers.
+    pub terms: u64,
+}
+
+impl LogCounts {
+    fn of(version: &super::Version) -> Self {
+        Self {
+            quads: version.asserted.len(),
+            inferred: version.inferred.len(),
+            terms: version.dictionary_len,
+        }
+    }
 }
 
 impl LogBatch {
@@ -88,13 +113,16 @@ impl LogBatch {
             after,
             records: self.records as u64,
             last: self.last,
-            terms: None,
+            terms: (self.last == self.latest).then_some(self.counts.terms),
         }
     }
 }
 
 /// What a log answer says it carries ([`Engine::apply_log`]): the records after revision
-/// `after`, `records` of them, the last at revision `last` (`after` without records).
+/// `after`, `records` of them, the last at revision `last` (`after` without records); and,
+/// where the answer reaches its primary's latest revision and says so, `terms`: the
+/// dictionary entries that version covers ([`LogCounts::terms`]), where its last record's
+/// end. `None` where it says nothing of them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LogExpectation {
     pub after: u64,
@@ -112,6 +140,13 @@ pub struct Applied {
 }
 
 impl Engine {
+    /// The latest revision and what that version holds, from one version: a replica's side
+    /// of [`LogBatch::counts`].
+    pub fn log_counts(&self) -> (u64, LogCounts) {
+        let version = self.inner.shared.versions.load();
+        (version.revision, LogCounts::of(&version))
+    }
+
     /// The committed records after revision `after`, from the write-ahead log and its
     /// archive, as encoded frames: at least one record if there is any, then more while
     /// they fit in `max_bytes`. Empty when `after` is the latest revision.
@@ -132,6 +167,7 @@ impl Engine {
             last: after,
             latest,
             equality: version.reading,
+            counts: LogCounts::of(&version),
             ..LogBatch::default()
         };
         if after >= latest {
@@ -190,12 +226,17 @@ impl Engine {
     /// revision are skipped, as an answer applied twice); the frames are complete records,
     /// nothing else; their revisions are exactly `after + 1 ..= last`, `records` of them;
     /// their dictionary entries follow on from each other; their commit times are ones a
-    /// store keeps (`crate::durability::check_commit_time`). Then the batch's dictionary
-    /// entries are restored at once, all or none, each checked under that lock as
-    /// `Dictionary::restore_key` takes one (continuing this dictionary; a speculative
-    /// transaction may have interned meanwhile). Anything else is refused
-    /// ([`EngineError::Corruption`]) with the engine as it was: the replica starts again
-    /// from an image. Then the records are published one by one. `stop` is checked before each:
+    /// store keeps (`crate::durability::check_commit_time`); where it says what the version
+    /// it reaches covers, its last record ends the dictionary there; its dictionary keys are
+    /// valid, none twice, and each triple term's references are an entry's own. An answer
+    /// that isn't what it says is refused ([`EngineError::Corruption`]) with the engine as it
+    /// was. Then the first record this engine doesn't have must start the dictionary where
+    /// its published version ends: an answer that doesn't is refused
+    /// ([`EngineError::LogMismatch`]) with the engine as it was, and the replica starts again
+    /// from an image. Then the batch's dictionary entries are restored at once, all or none,
+    /// each checked as `Dictionary::restore_key` takes one (an entry this dictionary holds
+    /// must be the same key; refused as corruption, the engine as it was). Then the records
+    /// are published one by one. `stop` is checked before each:
     /// once it stops, no further record is published ([`Applied::stopped`]). A local
     /// failure on a record (the log's write) leaves the records before it published. On a
     /// poisoned log every answer is refused ([`EngineError::WalPoisoned`]), an empty one too.
@@ -237,15 +278,26 @@ impl Engine {
         let Some(first) = records.first() else {
             return Ok(applied);
         };
-        // What the published version covers: entries past it (a stopped batch's tail, a
-        // speculative transaction's terms) are in memory but not published, and stay so
-        // until a record that holds them is.
+        crate::term::dictionary::check_logged_keys(first.dictionary_start, &keys)?;
+        // What the published version covers: entries past it (a stopped batch's tail) are in
+        // memory but not published, and stay so until a record that holds them is.
         let mut published = shared.versions.load().dictionary_len;
+        // Records this engine already has (an answer applied again) are skipped; the first
+        // it hasn't starts the dictionary where its published version ends, or the answer
+        // doesn't continue this engine: its mismatch with its primary.
+        let reached = applied.revision;
+        if let Some(next) = records.iter().find(|record| record.revision > reached)
+            && next.dictionary_start != published
+        {
+            return Err(EngineError::LogMismatch(format!(
+                "record {} starts the dictionary at {}, this engine's published dictionary \
+                 ends at {published}",
+                next.revision, next.dictionary_start
+            )));
+        }
         shared
             .dictionary
             .restore_keys_checked(first.dictionary_start, &keys)?;
-        // Records this engine already has (an answer applied again) are skipped.
-        let reached = applied.revision;
         for record in records.iter().filter(|record| record.revision > reached) {
             #[cfg(test)]
             tests::before_record(record.revision);
@@ -348,6 +400,17 @@ impl Engine {
                 return refuse(format!(
                     "record {} starts the dictionary at {}, the record before ends at {ends}",
                     pair[1].revision, pair[1].dictionary_start
+                ));
+            }
+        }
+        // Where the answer says what its primary's latest version covers, its last record
+        // ends the dictionary there.
+        if let (Some(terms), Some(record)) = (expected.terms, records.last()) {
+            let ends = record.dictionary_start + record.keys.len() as u64;
+            if ends != terms {
+                return refuse(format!(
+                    "ends the dictionary at {ends}, its answer says the version it reaches \
+                     covers {terms} entries"
                 ));
             }
         }

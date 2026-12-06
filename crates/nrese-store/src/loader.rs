@@ -13,7 +13,8 @@ use crate::rdf_io::{BlankNodes, each_graph_quad_once, file_base_iri};
 
 /// Loads the configured ontology file into the default graph, if one is configured. A
 /// configured but missing file is an error. Idempotent: the file's own blank-node labels
-/// are kept, so loading it again after a restart adds nothing.
+/// are kept, so loading it again after a restart adds nothing. Skipped on a read replica,
+/// whose content comes from its primary.
 pub(crate) fn preload_ontology(
     engine: &Engine,
     config: &StoreConfig,
@@ -21,6 +22,13 @@ pub(crate) fn preload_ontology(
     let Some(ontology_path) = config.ontology_path.clone() else {
         return Ok(None);
     };
+    if config.replica {
+        info!(
+            ontology_path = %ontology_path.display(),
+            "ontology preload skipped on a read replica: its content comes from its primary"
+        );
+        return Ok(None);
+    }
     if !ontology_path.is_file() {
         return Err(StoreError::OntologyFileNotFound {
             path: ontology_path,

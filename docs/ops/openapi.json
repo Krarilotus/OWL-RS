@@ -1153,6 +1153,20 @@
       "ReplicationStatus": {
         "description": "`GET /api/v1/replication/status`.",
         "properties": {
+          "checked": {
+            "description": "A replica's: whether a round has come to its verdict since this server started,\napplied or stopped following. Until one has, the checks that stop it following\nhaven't run since the start: a replica that had stopped following is ready again\nafter a restart, and its first round, run at once, checks it again.",
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "diverged": {
+            "description": "Set when this replica stopped following: at its primary's latest revision its counts\ndiffer from the primary's, the primary's latest revision is before its own, or the\nprimary's records don't continue its dictionary. It isn't ready, and starts again from\nan empty data directory.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "lag_revisions": {
             "description": "Revisions this replica is behind the primary, as last seen.",
             "format": "int64",
@@ -3353,7 +3367,7 @@
         ],
         "responses": {
           "200": {
-            "description": "The committed records after `after`, back to back (`application/vnd.nrese.log`); headers `x-nrese-records`, `x-nrese-last-revision`, `x-nrese-latest-revision`"
+            "description": "The committed records after `after`, back to back (`application/vnd.nrese.log`); headers `x-nrese-records`, `x-nrese-last-revision`, `x-nrese-latest-revision`, and what the latest revision holds: `x-nrese-latest-quads`, `x-nrese-latest-inferred`, `x-nrese-latest-terms`"
           },
           "404": {
             "content": {

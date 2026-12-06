@@ -96,6 +96,8 @@ fn map_error(policy: &PolicyConfig, error: MutationError, timeout_message: &str)
                 ))
             } else if matches!(source, StoreError::Forbidden(_)) {
                 ApiError::forbidden(source.to_string())
+            } else if source.is_replica_write() {
+                ApiError::conflict(source.to_string())
             } else if source.is_term_too_deep() {
                 ApiError::bad_request(format!("{source} (rdf.max_triple_term_depth)"))
             } else if !source.is_request_error() {

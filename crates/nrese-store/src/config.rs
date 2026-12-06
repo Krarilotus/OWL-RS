@@ -172,6 +172,10 @@ pub struct StoreConfig {
     /// Opened as a read replica (`replication.mode = "replica"`), set before the open: its
     /// reasoned reads carry no certificate, from the open on, whatever marker the data
     /// directory holds; its primary's records carry no certificate either (until v1.6).
+    /// Its content comes only from its primary's log: a local write, bulk load,
+    /// rematerialisation or clearing of the inferences is refused (`EngineError::ReplicaWrite`),
+    /// a repository created, changed or removed too (`CatalogError::Conflict`), and its
+    /// ontology file isn't loaded.
     pub replica: bool,
 }
 

@@ -66,7 +66,8 @@ primary, only bulk loads and rematerialisations send replicas back to an image.
   primary's revision when last asked, the lag in revisions, the records applied, the last
   contact and the last error.
 - `/metrics` on a replica: `nrese_replication_lag_revisions`,
-  `nrese_replication_records_applied_total`, `nrese_replication_healthy`.
+  `nrese_replication_records_applied_total`, `nrese_replication_healthy` (0 after a failed
+  attempt, and once the replica stopped following: its status's `diverged` says why).
 
 ## Limits of this first step
 

@@ -271,6 +271,11 @@ impl AppState {
                     .maintenance_error()
                     .map(|error| format!("system (access): {error}")),
             )
+            .chain(
+                self.replication()
+                    .diverged()
+                    .map(|why| format!("replication: {why}")),
+            )
             .collect()
     }
 
@@ -404,9 +409,10 @@ impl AppState {
     }
 
     /// Started and serving strictly: not in reasoning quarantine (see
-    /// `nrese_store::reasoning_state`).
+    /// `nrese_store::reasoning_state`), and, on a replica, following its primary
+    /// ([`crate::replication::ReplicationStatus::diverged`]).
     pub fn is_ready(&self) -> bool {
-        self.is_started() && !self.is_quarantined()
+        self.is_started() && !self.is_quarantined() && !self.replication().is_diverged()
     }
 
     /// Startup has finished (the server accepts requests).

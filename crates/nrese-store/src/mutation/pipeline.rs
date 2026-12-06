@@ -207,6 +207,10 @@ impl MutationPipeline {
         if self.is_retired() {
             return Err(known_error(MutationError::Retired));
         }
+        // A read replica's content is its primary's: refused before anything is interned.
+        if let Err(refused) = self.store.refuse_on_replica() {
+            return Err(store_error(refused));
+        }
 
         // Reasoner v2 maintains the inferred stack from a correct one: materialise it first
         // if nothing records that it is current (a fresh or preloaded store). A retired

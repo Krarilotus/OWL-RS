@@ -31,8 +31,9 @@ pub fn extended_health(
     state: AppState,
     identity: &crate::auth::Identity,
 ) -> Result<Response, ApiError> {
+    // One reading of readiness for the body's status, its `ready` and the HTTP status.
     let ready = build_ready_response(&state, identity)?;
-    let status = if state.is_ready() {
+    let status = if ready.status == "ready" {
         StatusCode::OK
     } else {
         StatusCode::SERVICE_UNAVAILABLE
@@ -41,7 +42,7 @@ pub fn extended_health(
     Ok((
         status,
         axum::Extension(crate::error::Verbatim),
-        Json(build_extended_health_response(&state, ready)),
+        Json(build_extended_health_response(ready)),
     )
         .into_response())
 }

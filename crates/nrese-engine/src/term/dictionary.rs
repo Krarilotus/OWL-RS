@@ -1938,33 +1938,15 @@ fn key_depth_within<'k>(
             nrese_rdf::check_triple_depth(depth, limit)?;
             return Ok(depth);
         }
-        let Some([subject, predicate, object]) = triple_ids(&key) else {
+        let Some(ids) = triple_ids(&key) else {
             return Ok(depth);
         };
-        // Its subject an IRI or a blank node and its predicate an IRI, each an earlier entry
-        // where it is one: a triple term there would make its decode recurse without bound.
-        let earlier = |id: TermId| !id.kind().is_dictionary() || id.payload() < index;
-        let subject_ok = matches!(subject.kind(), TermKind::Iri | TermKind::BlankNode);
-        if !(subject_ok && predicate.kind() == TermKind::Iri)
-            || !earlier(subject)
-            || !earlier(predicate)
-        {
-            return Err(EngineError::Corruption(format!(
-                "triple term {index} names a subject or predicate that isn't an earlier IRI \
-                 or blank node"
-            )));
-        }
+        let next = triple_references(index, ids)?;
         depth += 1;
         nrese_rdf::check_triple_depth(depth, limit)?;
-        if object.kind() != TermKind::Triple {
+        let Some(next) = next else {
             return Ok(depth);
-        }
-        let next = object.payload();
-        if next >= index {
-            return Err(EngineError::Corruption(format!(
-                "triple term {index} names object {next}, not an earlier entry"
-            )));
-        }
+        };
         let Some(found) = key_at(next) else {
             return Err(EngineError::Corruption(format!(
                 "triple term {index} names object {next}, which isn't held"
@@ -1976,6 +1958,104 @@ fn key_depth_within<'k>(
             )));
         }
         (index, key) = (next, found);
+    }
+}
+
+/// The references of the triple term with component `ids` at entry `index`, as an entry's
+/// own: its subject an IRI or a blank node and its predicate an IRI, each an earlier entry
+/// where it is one (a triple term there would make its decode recurse without bound), and its
+/// object, where it is a triple term, an earlier entry: returned. A bad one is corruption.
+fn triple_references(
+    index: u64,
+    [subject, predicate, object]: [TermId; 3],
+) -> EngineResult<Option<u64>> {
+    let earlier = |id: TermId| !id.kind().is_dictionary() || id.payload() < index;
+    let subject_ok = matches!(subject.kind(), TermKind::Iri | TermKind::BlankNode);
+    if !(subject_ok && predicate.kind() == TermKind::Iri)
+        || !earlier(subject)
+        || !earlier(predicate)
+    {
+        return Err(EngineError::Corruption(format!(
+            "triple term {index} names a subject or predicate that isn't an earlier IRI or \
+             blank node"
+        )));
+    }
+    if object.kind() != TermKind::Triple {
+        return Ok(None);
+    }
+    let next = object.payload();
+    if next >= index {
+        return Err(EngineError::Corruption(format!(
+            "triple term {index} names object {next}, not an earlier entry"
+        )));
+    }
+    Ok(Some(next))
+}
+
+/// A replicated batch's `keys` at `start..`, checked alone, as a log writes them: each a
+/// valid key with the separators its kind has, none twice, each triple term's references an
+/// entry's own ([`triple_references`]) and earlier than it, and each that the batch holds of
+/// the kind its id says. Anything else is corruption: the batch isn't what a log holds.
+/// Whether the keys continue a dictionary is [`Dictionary::restore_keys_checked`]'s to
+/// check. `start + keys.len()` is within u64.
+pub(crate) fn check_logged_keys(start: u64, keys: &[&[u8]]) -> EngineResult<()> {
+    let mut seen: HashTable<usize> = HashTable::with_capacity(keys.len());
+    for (offset, key) in keys.iter().enumerate() {
+        validate_key(key)?;
+        let index = start + offset as u64;
+        // A language tag, a direction or a datatype ends at a separator.
+        let separators = match key[0] {
+            TAG_LANG | TAG_TYPED => 1,
+            TAG_DIR_LANG => 2,
+            _ => 0,
+        };
+        if key[1..].iter().filter(|&&byte| byte == SEP).count() < separators {
+            return Err(EngineError::Corruption(format!(
+                "dictionary key {index} lacks a separator its kind has"
+            )));
+        }
+        let hash = key_hash(key);
+        if let Some(&already) = seen.find(hash, |&other| keys[other] == *key) {
+            return Err(EngineError::Corruption(format!(
+                "duplicate dictionary key logged at {index} (already {})",
+                start + already as u64
+            )));
+        }
+        seen.insert_unique(hash, offset, |&other| key_hash(keys[other]));
+        let Some(ids) = triple_ids(key) else {
+            continue;
+        };
+        triple_references(index, ids)?;
+        for id in ids.into_iter().filter(|id| id.kind().is_dictionary()) {
+            let entry = id.payload();
+            if entry >= index {
+                return Err(EngineError::Corruption(format!(
+                    "triple term {index} names entry {entry}, not an earlier one"
+                )));
+            }
+            if let Some(at) = entry.checked_sub(start)
+                && logged_kind(keys[at as usize]) != id.kind()
+            {
+                return Err(EngineError::Corruption(format!(
+                    "triple term {index} names entry {entry} as {:?}, whose key is another \
+                     kind's",
+                    id.kind()
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The kind of the term a valid dictionary key holds.
+fn logged_kind(key: &[u8]) -> TermKind {
+    match key[0] {
+        TAG_IRI => TermKind::Iri,
+        TAG_BNODE => TermKind::BlankNode,
+        TAG_STRING => TermKind::String,
+        TAG_LANG | TAG_DIR_LANG => TermKind::LangString,
+        TAG_TRIPLE | TAG_TRIPLE_IDS => TermKind::Triple,
+        _ => TermKind::TypedLiteral,
     }
 }
 

@@ -78,13 +78,17 @@ nrese_replication_lag_revisions {}
 # HELP nrese_replication_records_applied_total Records of the primary's log applied since start.
 # TYPE nrese_replication_records_applied_total counter
 nrese_replication_records_applied_total {}
-# HELP nrese_replication_healthy Whether the last attempt to follow the primary succeeded.
+# HELP nrese_replication_healthy Whether the last attempt to follow the primary succeeded and the replica still follows it.
 # TYPE nrese_replication_healthy gauge
 nrese_replication_healthy {}
 ",
             status.lag_revisions.unwrap_or(0),
             status.records_applied,
-            u8::from(status.last_error.is_none() && status.last_contact_unix.is_some()),
+            u8::from(
+                status.last_error.is_none()
+                    && status.last_contact_unix.is_some()
+                    && status.diverged.is_none()
+            ),
         ));
     }
     body.push_str(&format!(

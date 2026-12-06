@@ -784,13 +784,17 @@ impl Catalog {
     /// retryable, until the new one is published): compiled, the inferences recomputed,
     /// the settings written, then a write path over the store with it published. A failure
     /// publishes the old reasoning again, its inferences recomputed if they had changed.
+    ///
+    /// On a read replica every change is refused ([`CatalogError::Conflict`]), one of the
+    /// title alone too: its repositories are its primary's.
     pub fn change(&self, id: &str, settings: RepositorySettings) -> Result<(), CatalogError> {
         self.patch(id, |_| Ok(settings))
     }
 
     /// [`Self::change`] to the settings `edit` makes of the current ones, read under the
     /// repository's lifecycle lock: a change made meanwhile is kept (C-1001), never undone
-    /// by a copy read before it. `edit` must not call the catalog (that lock is held).
+    /// by a copy read before it. `edit` must not call the catalog (that lock is held). On a
+    /// read replica refused as [`Self::change`] is, `edit` not called.
     pub fn patch(
         &self,
         id: &str,
@@ -799,6 +803,7 @@ impl Catalog {
         self.apply_patch(id, edit, None).map(drop)
     }
 
+    /// Like [`Self::patch`]; on a read replica refused as [`Self::change`] is.
     pub fn patch_recording(
         &self,
         id: &str,
@@ -808,12 +813,24 @@ impl Catalog {
         self.apply_patch(id, edit, Some(publication))
     }
 
+    /// A read replica's repositories are its primary's: a change of the catalogue is refused
+    /// ([`CatalogError::Conflict`]) before anything of it is written.
+    fn refuse_on_replica(&self) -> Result<(), CatalogError> {
+        match self.template.replica {
+            true => Err(CatalogError::Conflict(
+                nrese_engine::EngineError::ReplicaWrite.to_string(),
+            )),
+            false => Ok(()),
+        }
+    }
+
     fn apply_patch(
         &self,
         id: &str,
         edit: impl FnOnce(&RepositorySettings) -> Result<RepositorySettings, CatalogError>,
         publication: Option<RecordPublication>,
     ) -> Result<(RepositorySettings, &'static str), CatalogError> {
+        self.refuse_on_replica()?;
         let missing = || CatalogError::NotFound(format!("no repository '{id}'"));
         let repository = self.get(id).ok_or_else(missing)?;
         let _lifecycle = repository.lifecycle.lock();
@@ -1044,8 +1061,11 @@ impl Catalog {
 
     /// Creates repository `id`, empty, with `settings`: its id reserved, `repositories/` synced
     /// (so that no earlier removal's tombstone can come back over it), its settings written,
-    /// then its store opened. A failed start removes what was made.
+    /// then its store opened. A failed start removes what was made. On a read replica refused
+    /// ([`CatalogError::Conflict`]) before anything is made: its repositories are its
+    /// primary's.
     pub fn create(&self, id: &str, settings: RepositorySettings) -> Result<(), CatalogError> {
+        self.refuse_on_replica()?;
         if !valid(id) {
             return Err(CatalogError::Invalid(format!(
                 "'{id}' can't name a repository (letters, digits, '-', '_', '.', not starting or ending with '.', no device name such as 'CON')"
@@ -1111,8 +1131,10 @@ impl Catalog {
     /// Removes repository `id` and its data (one that didn't open too); the default
     /// repository stays. Its tombstone is written first; then it leaves the catalogue, its
     /// write path is retired, and its files are deleted, at once or, while requests in
-    /// flight hold them, at the next start ([`Removal::Pending`]).
+    /// flight hold them, at the next start ([`Removal::Pending`]). On a read replica refused
+    /// ([`CatalogError::Conflict`]) before anything is written or removed.
     pub fn delete(&self, id: &str) -> Result<Removal, CatalogError> {
+        self.refuse_on_replica()?;
         if id == DEFAULT_REPOSITORY {
             return Err(CatalogError::Invalid(
                 "the default repository can't be removed".to_owned(),
