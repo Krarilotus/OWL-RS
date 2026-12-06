@@ -6,9 +6,8 @@
 //! on a pool of one worker, and checks that a pool of eight answers under it, trial after
 //! trial ([`many_never_above_one`]). A pool of one runs a parallel operator's parts one
 //! after another, in order. One test per operator whose parallel parts charge the query's
-//! budget. The full form (the nightly tier, `NRESE_CHECK_TIER=nightly`) judges the limit one
-//! worker needs on three runs and eight workers' on three runs in each of 10 trials; the
-//! default form on one run, in one trial.
+//! budget. The full form (the nightly tier, `NRESE_CHECK_TIER=nightly`) judges each limit on
+//! three runs, over 10 trials; the default form on one run, in one trial.
 
 use super::pass_fallback_tests::{grouped, options, repeated, snapshot};
 use super::*;
@@ -133,18 +132,26 @@ fn pool(threads: usize) -> rayon::ThreadPool {
 /// of the form's runs, found in `bracket` (refused at its lower end, answered at its upper);
 /// then on eight workers, in each trial, an answer under it. Where eight workers are refused
 /// there, the least limit they need is found for the failure's message.
-///
+fn many_never_above_one(answers: &Answers<'_>, bracket: (usize, usize)) {
+    many_never_above_one_probed(answers, bracket, form().0);
+}
+
+/// [`many_never_above_one`], its one-worker search judging each limit on `probe_runs` runs.
 /// One worker runs the parts one after another, in index order, reading nothing of its pool
-/// (`nrese_exec::parts`), so the search judges each limit on one run and only the limit it
-/// finds on all the form's runs: where one of those is refused, the search goes on above it,
-/// on every run. The limit is the one a search on every run finds, for one run's probes.
-fn many_never_above_one(answers: &Answers<'_>, (low, high): (usize, usize)) {
+/// (`nrese_exec::parts`), so the limit that search finds is then judged on all the form's
+/// runs: where one of those is refused, the search goes on above it, on every run. The limit
+/// is the one a search on every run finds, for fewer runs a probe.
+fn many_never_above_one_probed(
+    answers: &Answers<'_>,
+    (low, high): (usize, usize),
+    probe_runs: usize,
+) {
     let (runs, trials) = form();
     let one_worker = pool(1);
     assert!(!answers(low, &one_worker), "refused at {low}");
     assert!(answers(high, &one_worker), "answers at {high}");
-    let mut one = least_answering(answers, &one_worker, (low, high), 1);
-    if !(1..runs).all(|_| answers(one, &one_worker)) {
+    let mut one = least_answering(answers, &one_worker, (low, high), probe_runs.min(runs));
+    if !(probe_runs..runs).all(|_| answers(one, &one_worker)) {
         eprintln!("one worker refused at {one} bytes in a later run");
         one = least_answering(answers, &one_worker, (one, high), runs);
     }
@@ -537,7 +544,9 @@ fn an_index_join_keeps_the_first_shared_refusal_in_a_key() {
 /// so that no chunk keeps any. A chunk's output is reserved for all its candidates (64 KiB),
 /// and its workspace is held until it ends: the triangle's bound with the index's largest
 /// shape (a multipoint outside the box) where the budget has room, else a point's with the
-/// triangle. In order, one chunk's workspace is held at a time; in parallel, both.
+/// triangle. In order, one chunk's workspace is held at a time; in parallel, both. The limit
+/// one worker needs is searched on one run a probe and judged on all the form's runs
+/// ([`many_never_above_one_probed`]); eight workers on all of them in every trial.
 #[test]
 fn spatial_chunks_on_many_workers_are_refused_only_where_one_worker_is() {
     const GEO: &str = "http://www.opengis.net/ont/geosparql#";
@@ -577,7 +586,7 @@ fn spatial_chunks_on_many_workers_are_refused_only_where_one_worker_is() {
             .inspect(|rows| assert!(rows.is_empty(), "no point within"))
             .is_some()
     };
-    many_never_above_one(&answers, (10_000, 256 << 20));
+    many_never_above_one_probed(&answers, (10_000, 256 << 20), 1);
 }
 
 /// 131,072 subjects each with one `<urn:q>` statement to an object of its own: two group walk
