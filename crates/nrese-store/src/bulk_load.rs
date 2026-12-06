@@ -406,7 +406,10 @@ impl<'a> Source<'a> {
                             }
                             (Err(error), None) => return Err(error.into()),
                         };
-                        let quad = within_bound(load, blank_nodes, quad)?;
+                        let quad = match quad.object {
+                            Term::Triple(_) => within_bound(load, blank_nodes, quad)?,
+                            _ => blank_nodes.scope(quad),
+                        };
                         bytes += held(&quad);
                         batch.push(quad);
                         if batch.len() == BATCH || bytes >= BATCH_BYTES {
@@ -416,19 +419,19 @@ impl<'a> Source<'a> {
                             number += 1;
                             // Past the bytes the waiting batches may hold, interned here.
                             if in_flight.load(Ordering::Acquire) + size >= BATCH_BYTES {
-                                load.add_at(chunk, at, &full);
+                                load.add_checked_at(chunk, at, &full);
                                 continue;
                             }
                             in_flight.fetch_add(size, Ordering::AcqRel);
                             scope.spawn(move |_| {
-                                load.add_at(chunk, at, &full);
+                                load.add_checked_at(chunk, at, &full);
                                 drop(full);
                                 in_flight.fetch_sub(size, Ordering::AcqRel);
                             });
                         }
                     }
                     parsed += batch.len() as u64;
-                    load.add_at(chunk, number, &batch);
+                    load.add_checked_at(chunk, number, &batch);
                     Ok(parsed)
                 })
             }
@@ -443,10 +446,12 @@ impl<'a> Source<'a> {
     }
 }
 
-/// `quad` in the load's blank-node scope, or the refusal of an object nesting a triple term
-/// too deep: past the ceiling before the recursive scoping, and past the load's limit on the
-/// scoped term the load takes (its invariant: a term held already is found by its scoped
-/// blank nodes). The load stops with it, never quarantined: nothing is skipped.
+/// `quad`, whose object is a triple term, in the load's blank-node scope, or the refusal of
+/// an object nesting too deep: past the ceiling before the recursive scoping, and past the
+/// load's limit on the scoped term the load takes (its invariant: a term held already is
+/// found by its scoped blank nodes). The load stops with it, never quarantined: nothing is
+/// skipped. Only a triple term can nest, so the lanes check no other quad and hand their
+/// batches to [`BulkLoad::add_checked_at`], which reads none of them again.
 fn within_bound(
     load: &BulkLoad<'_>,
     blank_nodes: &BlankNodeScope,
@@ -485,11 +490,14 @@ fn feed(
             }
             (Err(error), None) => return Err(error.into()),
         };
-        let quad = within_bound(load, blank_nodes, quad)?;
+        let quad = match quad.object {
+            Term::Triple(_) => within_bound(load, blank_nodes, quad)?,
+            _ => blank_nodes.scope(quad),
+        };
         bytes += held(&quad);
         batch.push(quad);
         if batch.len() == BATCH || bytes >= BATCH_BYTES {
-            load.add_at(chunk, number, &batch);
+            load.add_checked_at(chunk, number, &batch);
             number += 1;
             parsed += batch.len() as u64;
             batch.clear();
@@ -499,7 +507,7 @@ fn feed(
             }
         }
     }
-    load.add_at(chunk, number, &batch);
+    load.add_checked_at(chunk, number, &batch);
     Ok(parsed + batch.len() as u64)
 }
 

@@ -144,13 +144,11 @@ impl<'e> BulkLoad<'e> {
     /// order the calls come, which is the input's where one thread adds. Invariant: as
     /// [`Self::add_at`]'s, checked before the batch takes its number.
     pub fn add(&self, quads: &[Quad]) {
-        for quad in quads {
-            (self.engine.shared.dictionary).assert_within_bound(quad.object.as_ref());
-        }
+        self.assert_within_bound(quads);
         let batch = self
             .added
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        self.add_at(0, batch, quads);
+        self.add_checked_at(0, batch, quads);
     }
 
     /// Adds batch `batch` of chunk `chunk` of the input, chunks and their batches numbered
@@ -160,13 +158,18 @@ impl<'e> BulkLoad<'e> {
     /// chunk is spilled.
     ///
     /// Invariant: every quad's object is one [`Self::check_term`] takes; another is the
-    /// caller's error, a panic before anything of the batch is interned (the store's bulk
-    /// readers check each quad first).
+    /// caller's error, a panic before anything of the batch is interned.
     pub fn add_at(&self, chunk: u32, batch: u32, quads: &[Quad]) {
-        let dictionary = &self.engine.shared.dictionary;
-        for quad in quads {
-            dictionary.assert_within_bound(quad.object.as_ref());
-        }
+        self.assert_within_bound(quads);
+        self.add_checked_at(chunk, batch, quads);
+    }
+
+    /// [`Self::add_at`] for a batch whose objects that are triple terms the caller has had
+    /// [`Self::check_term`] take: nothing of the batch is read again, so a batch without
+    /// one costs nothing for the bound (the store's bulk readers check each such quad as
+    /// they read it). Only a triple term can nest too deep, and one the check didn't take is
+    /// the caller's error, a panic as that term is interned ([`crate::Dictionary::intern`]).
+    pub fn add_checked_at(&self, chunk: u32, batch: u32, quads: &[Quad]) {
         let mut scratch = self.scratch.lock().pop().unwrap_or_default();
         let encoded = self.engine.shared.dictionary.intern_quads_pending(
             quads,
@@ -183,6 +186,15 @@ impl<'e> BulkLoad<'e> {
         };
         if full {
             self.spill(false);
+        }
+    }
+
+    /// Every quad's object within the bound, or a panic before anything of them is interned:
+    /// the checked functions' callers hand in terms within it.
+    fn assert_within_bound(&self, quads: &[Quad]) {
+        let dictionary = &self.engine.shared.dictionary;
+        for quad in quads {
+            dictionary.assert_within_bound(quad.object.as_ref());
         }
     }
 

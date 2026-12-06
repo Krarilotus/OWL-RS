@@ -139,6 +139,16 @@ fn a_bulk_loads_batch_past_the_bound_is_a_callers_error() {
     load.add(&[quad(deep(B + 1, "leaf"))]);
 }
 
+/// A batch handed in as checked reads none of its quads for the bound: a triple term past
+/// it that the caller didn't check is still refused as a caller's error, as it is interned.
+#[test]
+#[should_panic(expected = "deeper than the limit")]
+fn a_checked_batch_holding_a_term_past_the_bound_is_a_callers_error() {
+    let engine = engine();
+    let load = engine.bulk_load(BulkMode::Append);
+    load.add_checked_at(1, 0, &[quad(iri("flat").into()), quad(deep(B + 1, "leaf"))]);
+}
+
 fn durable() -> EngineConfig {
     EngineConfig {
         background_maintenance: false,

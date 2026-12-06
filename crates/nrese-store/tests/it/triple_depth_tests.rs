@@ -696,6 +696,49 @@ fn a_lowered_limit_takes_a_held_term_and_refuses_a_new_one_as_deep() {
     assert_eq!(statements(&store), 2);
 }
 
+/// A bulk load decides a lowered limit as an insert does: in a store reopened with a limit
+/// below a term it holds, a file stating that term in a new statement loads, and a file with
+/// a new term as deep is refused, nothing of it loaded.
+#[test]
+fn a_bulk_load_takes_a_held_term_past_a_lowered_limit_and_refuses_a_new_one() {
+    let dir = tempfile::tempdir().expect("dir");
+    let open = |limit: usize| {
+        StoreService::new(StoreConfig {
+            max_triple_term_depth: limit,
+            ..StoreConfig::on_disk(dir.path().join("store"))
+        })
+        .expect("store")
+    };
+    open(B)
+        .execute_update_str(&format!(
+            "{PREFIXES}INSERT DATA {{ :r :q {} }}",
+            deep_text_around(5, "held")
+        ))
+        .expect("a term 5 deep under the ceiling");
+    let store = open(4);
+    let load = |name: &str, leaf: &str| {
+        let path = dir.path().join(name);
+        let text = format!(
+            "<http://example.com/x> <http://example.com/q> {} .\n",
+            deep_text_around(5, leaf)
+        );
+        std::fs::write(&path, text).expect("file");
+        store
+            .bulk_load(&BulkLoadRequest {
+                files: vec![path],
+                replace: false,
+                graph: GraphTarget::DefaultGraph,
+                invalid: Some(nrese_store::InvalidStatements::Strict),
+            })
+            .map(|_| ())
+            .map_err(|error| error.to_string())
+    };
+    load("held.nt", "held").expect("the held term in a new statement");
+    assert_eq!(statements(&store), 2);
+    refused_too_deep(load("new.nt", "new"), "a file with a new term 5 deep");
+    assert_eq!(statements(&store), 2);
+}
+
 /// The store's ontology file is read at its opening under the store's limit: a term nested
 /// past a lowered limit fails the opening with the refusal; within the limit it is stored.
 #[test]
