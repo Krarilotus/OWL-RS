@@ -144,7 +144,7 @@ fn a_restricted_read_of_a_complete_relation_fits_its_memory_limit() {
     // Deduplication brought that down to a refusal at 128 MiB and an answer at
     // 192 MiB. The full form takes the larger relation of 100 nodes, 10,000 facts
     // and about 1 M rule instances, at a limit between the two rounds' needs: a round
-    // with one entry per instance is refused there, as at 150 nodes, in a third of
+    // with one entry per instance is refused there, as at 150 nodes, in about half
     // the time.
     let (nodes, limit, too_small) = if nightly() {
         (100, 160 << 20, 16 << 20)
