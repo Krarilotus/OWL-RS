@@ -418,7 +418,6 @@ impl<'a> Source<'a> {
                         batch.push(quad);
                         if batch.len() == BATCH || bytes >= BATCH_BYTES {
                             terms.check(load, &batch)?;
-                            terms.handed();
                             parsed += batch.len() as u64;
                             let full = std::mem::replace(&mut batch, Vec::with_capacity(BATCH));
                             let (at, size) = (number, std::mem::take(&mut bytes));
@@ -491,7 +490,6 @@ fn feed(
         batch.push(quad);
         if batch.len() == BATCH || bytes >= BATCH_BYTES {
             terms.check(load, &batch)?;
-            terms.handed();
             load.add_checked_at(chunk, number, &batch);
             number += 1;
             parsed += batch.len() as u64;
@@ -609,7 +607,7 @@ impl BlankNodeScope {
     /// recursively, and its batch's check refuses it before anything of the batch is interned.
     #[inline(never)]
     fn triple_object(&self, object: Term, terms: &mut TripleTerms, at: usize) -> Term {
-        terms.any = true;
+        terms.places.push(at);
         match nrese_rdf::check_term_depth(object.as_ref(), nrese_rdf::MAX_TRIPLE_TERM_DEPTH) {
             Ok(()) => self.term(object),
             Err(error) => {
@@ -621,51 +619,43 @@ impl BlankNodeScope {
 }
 
 /// What a lane's open batch holds of triple terms, noted as [`BlankNodeScope::scope`] scopes
-/// its quads, where each quad lands: whether any object is one, and the first past the
-/// ceiling. Read once when the batch closes ([`Self::check`]). Noted at the lane, not the
-/// reader: a reader that reads ahead (Turtle builds a statement's every triple term before its
-/// first quad) would tie a term to the batch before the one its quad lands in.
+/// its quads, where each quad lands: the places of the quads whose object is one, and the
+/// first past the ceiling. Read when the batch closes, or the input errs while it is open
+/// ([`Self::check`]). Noted at the lane, not the reader: a reader that reads ahead (Turtle
+/// builds a statement's every triple term before its first quad) would tie a term to the
+/// batch before the one its quad lands in.
 #[derive(Default)]
 struct TripleTerms {
-    any: bool,
+    /// The batch's quads whose object is a triple term, by place, in order, not yet checked.
+    places: Vec<usize>,
     /// The first object past the ceiling: its place in the batch and its refusal.
     past: Option<(usize, StoreError)>,
-    /// The batch's quads [`Self::check`] has checked.
-    checked: usize,
 }
 
 impl TripleTerms {
-    /// `batch`'s quads from the first unchecked on, in their order, before anything of the
-    /// batch is interned: an object past the ceiling is refused, and each other triple-term
-    /// object is the load's to take, its held exception included ([`BulkLoad::check_term`],
-    /// on the scoped term). The load stops at the first refusal, never quarantined: nothing is
-    /// skipped. A batch without a triple term reads none of its quads.
+    /// `batch`'s noted quads, in their order, before anything of the batch is interned: an
+    /// object past the ceiling is refused, and each other triple-term object is the load's to
+    /// take, its held exception included ([`BulkLoad::check_term`], on the scoped term). The
+    /// load stops at the first refusal, never quarantined: nothing is skipped. Checked places
+    /// are dropped, so the batch's next check, or the next batch's, reads only what was noted
+    /// since; a batch without a triple term reads none of its quads.
     fn check(&mut self, load: &BulkLoad<'_>, batch: &[Quad]) -> StoreResult<()> {
-        match self.any {
-            true => self.check_each(load, batch),
-            false => Ok(()),
+        match self.places.is_empty() {
+            true => Ok(()),
+            false => self.check_noted(load, batch),
         }
     }
 
     #[cold]
     #[inline(never)]
-    fn check_each(&mut self, load: &BulkLoad<'_>, batch: &[Quad]) -> StoreResult<()> {
-        for (at, quad) in batch.iter().enumerate().skip(self.checked) {
+    fn check_noted(&mut self, load: &BulkLoad<'_>, batch: &[Quad]) -> StoreResult<()> {
+        for at in self.places.drain(..) {
             if let Some((_, error)) = self.past.take_if(|(past, _)| *past == at) {
                 return Err(error);
             }
-            if let Term::Triple(_) = quad.object {
-                load.check_term(quad.object.as_ref())?;
-            }
+            load.check_term(batch[at].object.as_ref())?;
         }
-        self.checked = batch.len();
         Ok(())
-    }
-
-    /// [`Self::check`]ed, `batch` is handed over: the next batch starts unnoted.
-    fn handed(&mut self) {
-        self.any = false;
-        self.checked = 0;
     }
 }
 
