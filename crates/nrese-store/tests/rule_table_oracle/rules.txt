@@ -102,8 +102,16 @@
 3 list-accept | @step ?c ?m ?t, @accept ?t | @accept ?c
 3 list-member | @end ?c ?m | @member ?c ?m
 3 list-member | @step ?c ?m ?t, @member ?t ?n | @member ?c ?m; @member ?c ?n
-3 list-pair | @step ?c ?m ?t, @member ?t ?n | @pair ?c ?m ?n
-3 list-pair | @step ?c ?m ?t, @pair ?t ?a ?b | @pair ?c ?a ?b
+3 list-pair | @pair-cell ?c, @step ?c ?m ?t, @member ?t ?n | @pair ?c ?m ?n
+3 list-pair | @pair-cell ?c, @step ?c ?m ?t, @pair ?t ?a ?b | @pair ?c ?a ?b
+
+# Only eq-diff2, eq-diff3, prp-adp and cax-adc read pairs, each at the list of an owl:members
+# or owl:distinctMembers statement. Pairs are built only from those heads down their rests:
+# every pair those rules read is still built, and a long list no such rule reads costs no
+# cubic table.
+3 list-pair | ?x owl:members ?h | @pair-cell ?h
+3 list-pair | ?x owl:distinctMembers ?h | @pair-cell ?h
+3 list-pair | @pair-cell ?c, @step ?c ?m ?t | @pair-cell ?t
 
 # Reachability limits the three dependent helpers to cells of the relevant kind.
 5 prp-spo2 | ?p owl:propertyChainAxiom ?h, @accept ?h | @chain-cell ?h
