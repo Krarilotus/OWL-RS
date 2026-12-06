@@ -294,7 +294,8 @@ fn an_inference_of_many_aliased_walks_goes_when_a_write_breaks_the_list() {
 
 /// The malformed and dead cyclic lists have no accepting walk. Table 6 cls-int1
 /// gives membership once the last operand is asserted for the 300-class intersection.
-/// Each write stays incremental and yields the same state as a rebuild.
+/// Each write stays incremental and yields the same state as a rebuild: a fresh store
+/// given every write so far in one update, then rematerialised.
 #[test]
 fn writes_over_untouched_list_axioms_remain_incremental() {
     let background = "ex:p rdfs:subPropertyOf ex:s . ex:K1 rdfs:subClassOf ex:K2 . ";
@@ -396,10 +397,11 @@ fn writes_over_untouched_list_axioms_remain_incremental() {
                 let fresh = Arc::new(
                     StoreService::new(config(mode, QlRewritingMode::On, None)).expect("store"),
                 );
+                // Every write so far, in order, as one update: the same asserted facts as
+                // one commit each, which the rebuild then reads from scratch.
                 let replay = pipeline(&fresh, ReasoningMode::Owl2Rl);
-                for b in &asserted {
-                    apply(&replay, b).unwrap_or_else(|e| panic!("{case}: the replay: {e}"));
-                }
+                apply(&replay, &asserted.join(" ;\n"))
+                    .unwrap_or_else(|e| panic!("{case}: the replay: {e}"));
                 fresh.rematerialise(&program).expect("the rebuild");
                 if state(&store) != state(&fresh) {
                     wrong.push(format!("{case}: the incremental state isn't the rebuild's"));
