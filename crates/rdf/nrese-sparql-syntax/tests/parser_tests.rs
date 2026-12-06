@@ -514,6 +514,83 @@ fn group_by_binds_a_variable_once() {
     assert_eq!(parser.parse_query(&printed).unwrap().to_string(), printed);
 }
 
+/// SPARQL 1.1 §18.2.1: a BIND's variable must not be in scope in the group before it, and
+/// SPARQL 1.2's LATERAL may not assign a variable its left side binds. In scope are the
+/// variables of triples, OPTIONAL, VALUES, subqueries' projections, GRAPH, UNION, SERVICE,
+/// LATERAL and earlier BINDs, wherever they stand before the check, before or after an
+/// earlier check, however many checks the group made before; MINUS and FILTER bind none.
+#[test]
+fn bind_and_lateral_refuse_a_variable_the_group_binds() {
+    const BIND: Option<&str> = Some("BIND assigns");
+    const LATERAL: Option<&str> = Some("LATERAL assigns");
+    let parser = SparqlParser::new().with_prefix("e", "http://e/").unwrap();
+    for (group, refused) in [
+        // The first check.
+        ("?s e:p ?b BIND(1 AS ?b)", BIND),
+        ("?s e:p ?b BIND(1 AS ?c)", None),
+        ("?s e:p ?b LATERAL { SELECT (1 AS ?b) {} }", LATERAL),
+        ("?s e:p ?b LATERAL { SELECT (1 AS ?c) {} }", None),
+        ("?s e:p ?a OPTIONAL { ?a e:q ?b } BIND(1 AS ?b)", BIND),
+        // After an earlier check.
+        ("BIND(1 AS ?a) BIND(2 AS ?a)", BIND),
+        ("BIND(1 AS ?a) ?s e:p ?b BIND(2 AS ?b)", BIND),
+        ("BIND(1 AS ?a) ?s e:p ?b BIND(2 AS ?c)", None),
+        ("BIND(1 AS ?a) OPTIONAL { ?s e:p ?b } BIND(2 AS ?b)", BIND),
+        ("BIND(1 AS ?a) VALUES ?b { 1 } BIND(2 AS ?b)", BIND),
+        (
+            "BIND(1 AS ?a) { SELECT ?b { ?s e:p ?b } } BIND(2 AS ?b)",
+            BIND,
+        ),
+        (
+            "BIND(1 AS ?a) { SELECT ?c { ?s e:p ?b } } BIND(2 AS ?b)",
+            None,
+        ),
+        ("BIND(1 AS ?a) GRAPH ?g { ?s e:p ?b } BIND(2 AS ?g)", BIND),
+        (
+            "BIND(1 AS ?a) { ?s e:p ?u } UNION { ?s e:q ?v } BIND(2 AS ?v)",
+            BIND,
+        ),
+        (
+            "BIND(1 AS ?a) SERVICE <urn:s> { ?s e:p ?b } BIND(2 AS ?b)",
+            BIND,
+        ),
+        ("BIND(1 AS ?a) MINUS { ?s e:p ?b } BIND(2 AS ?b)", None),
+        ("BIND(1 AS ?a) FILTER(?a = 1) ?s e:p ?b BIND(2 AS ?b)", BIND),
+        (
+            "BIND(1 AS ?a) ?s e:p ?b LATERAL { SELECT (1 AS ?b) {} }",
+            LATERAL,
+        ),
+        (
+            "BIND(1 AS ?a) LATERAL { SELECT (1 AS ?b) {} } BIND(2 AS ?b)",
+            BIND,
+        ),
+        (
+            "?s e:p ?b LATERAL { SELECT (1 AS ?c) {} } ?t e:q ?d BIND(1 AS ?d)",
+            BIND,
+        ),
+        (
+            "?s e:p ?b LATERAL { SELECT (1 AS ?c) {} } LATERAL { SELECT (1 AS ?c) {} }",
+            LATERAL,
+        ),
+    ] {
+        // As the group's first checks, and after three and four checks of other variables.
+        for before in [
+            "",
+            "BIND(0 AS ?x1) BIND(0 AS ?x2) BIND(0 AS ?x3)",
+            "BIND(0 AS ?x1) BIND(0 AS ?x2) BIND(0 AS ?x3) BIND(0 AS ?x4)",
+        ] {
+            let text = format!("SELECT * {{ {before} {group} }}");
+            match (parser.parse_query(&text), refused) {
+                (Ok(_), None) => {}
+                (Err(error), Some(why)) => {
+                    assert!(error.message().contains(why), "{text}: {error}")
+                }
+                (outcome, _) => panic!("{text}: {outcome:?}, expected {refused:?}"),
+            }
+        }
+    }
+}
+
 /// A blank node label may span a FILTER inside one group (W3C `syn-blabel-cross-filter`),
 /// also when the triples after it hold a path: the printed query reads back (found by
 /// fuzzing, `nrese-fuzz`).
