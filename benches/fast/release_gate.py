@@ -3835,18 +3835,73 @@ def timed_attempt_errors(report: dict, newest: tuple[dict | None, str | None]) -
     return []
 
 
+GATE_PASSED = "nrese-gate-passed"  # in the git common dir: the fleet gates' passes (scripts/lib/gate-key.sh)
+# Where a pass ran, whole, as scripts/check.sh records it after scripts/lib/fleet-gate.sh: the commit
+# checked, the fleet job, its host and CPU (empty where the job found none: it binds nothing), and after
+# a re-check the run it re-checked.
+STACK_WHERE = re.compile(r"[0-9a-f]{40}(?:[0-9a-f]{24})? fleet:[^\s@]+@\S+ cpu=\S*"
+                         r"(?: re-checking fleet:[^\s@]+@\S+ \(failed there\))?")
+
+
+def stack_pass(passed: str | None, tree: str) -> str | None:
+    """The stack guard's latest fleet pass of TREE in the gate's pass record (GATE_PASSED's text; None:
+    there is none), as scripts/check.sh stack records it: `stack <tree> ... fleet | <where>`, WHERE whole
+    (STACK_WHERE). Its WHERE, None when there is none. The tree and `fleet` bind it; the key's toolchain is
+    not compared."""
+    found = None
+    for line in (passed or "").splitlines():
+        key, _, where = line.partition(" | ")
+        words = key.split()
+        if STACK_WHERE.fullmatch(where) and words[:2] == ["stack", tree] and words[-1] == "fleet":
+            found = where
+    return found
+
+
+def stack_evidence(checkout: str, commit: str, tree: str) -> tuple[bool, str | None, str | None]:
+    """The stack guard's evidence for the candidate COMMIT of TREE, named in CHECKOUT: whether its own
+    scripts/check.sh has the tier (an exact `  stack)` line, as check.sh stack tests it); if it has, its
+    fleet pass (stack_pass()) from the pass record of CHECKOUT's repository; and what couldn't be read. A
+    reading that fails never waives or grants the pass: a check.sh in the tree that can't be read, or a record
+    that exists but can't be read, is required and unread."""
+    # The path from the tree's root, whatever directory of the repository CHECKOUT names.
+    entry = git_line(checkout, "ls-tree", "--full-tree", commit, "--", "scripts/check.sh")
+    if entry == "":
+        return False, None, None
+    text = git_line(checkout, "cat-file", "blob", entry.split()[2]) if entry else None
+    if text is None:
+        return True, None, f"scripts/check.sh at {commit[:12]} can't be read, so whether it needs a pass is unknown"
+    if "  stack)" not in text.splitlines():
+        return False, None, None
+    # Git names the common dir absolute or relative to the directory it ran in, CHECKOUT.
+    record = Path(checkout, git_line(checkout, "rev-parse", "--git-common-dir") or ".git", GATE_PASSED)
+    try:
+        passed = record.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        passed = None
+    except (OSError, UnicodeError) as error:
+        return True, None, f"the gate's pass record can't be read ({error})"
+    return True, stack_pass(passed, tree), None
+
+
 def evidence_errors(timed: list[dict], checks: dict[str, dict | None], candidate: Candidate,
                     contract: Contract, attempts: dict[str, tuple[dict | None, str | None]],
-                    timed_attempts: list[tuple[dict | None, str | None]]) -> list[str]:
+                    timed_attempts: list[tuple[dict | None, str | None]],
+                    stack: tuple[bool, str | None, str | None]) -> list[str]:
     """What isn't evidence of the candidate's tree: a timed part that timed another tree, a check
     without a receipt (one from before receipts, or not the gate's), with a receipt of another tree,
     of a checkout with changes, or whose commit isn't of the tree it names; a check that isn't its
     step's latest attempt (ATTEMPTS: each kind's record, attempt_errors()); a timed part's report that
-    isn't its part's latest attempt (TIMED_ATTEMPTS, one a part, timed_attempt_errors()); and a check that isn't
-    the run the candidate's CONTRACT requires (its own `passed` decides nothing). A tree, not a
-    commit: the same tree under a merge commit is
+    isn't its part's latest attempt (TIMED_ATTEMPTS, one a part, timed_attempt_errors()); a check that isn't
+    the run the candidate's CONTRACT requires (its own `passed` decides nothing); and no fleet pass of the
+    stack guard for the tree where the candidate's check.sh has the tier, or what of it couldn't be read
+    (STACK, stack_evidence()). A tree, not a commit: the same tree under a merge commit is
     the same candidate."""
     errors = [f"the candidate's contract: {e}" for e in contract.errors]
+    if stack[2]:
+        errors.append(f"stack guard (Windows): {stack[2]}: no pass is taken")
+    elif stack[0] and stack[1] is None:
+        errors.append(f"stack guard (Windows): no fleet pass for tree {candidate.tree} in the gate's pass record "
+                      f"({GATE_PASSED}); its fleet job makes one: bash scripts/check.sh stack {candidate.commit}")
     for kind, result in checks.items():
         errors += attempt_errors(kind, result, attempts.get(kind, (None, None)), candidate)
     checks = {kind: result for kind, result in checks.items() if result is not None}
@@ -3885,16 +3940,24 @@ def release_verdict(timed: list[dict], w3c: dict | None, guards: dict | None, ca
                     policy: Policy, contract: Contract,
                     attempts: dict[str, tuple[dict | None, str | None]],
                     timed_attempts: list[tuple[dict | None, str | None]],
+                    stack: tuple[bool, str | None, str | None],
                     open_faults: list[tuple[str, str]] | None = (),
                     full_correctness: bool = False) -> tuple[bool | None, str]:
     """`verdict`: the parts bound to the candidate, each check to its step's latest attempt (ATTEMPTS)
     and each timed part's report to its part's (TIMED_ATTEMPTS)
-    and to its tree's contract (evidence_errors()), under its tree's policy. A check without a result
-    (None) is no pass. OPEN_FAULTS, FULL_CORRECTNESS: as verdict()'s."""
-    evidence = evidence_errors(timed, {"w3c": w3c, "guards": guards}, candidate, contract, attempts, timed_attempts)
+    and to its tree's contract, and the stack guard's fleet pass (STACK) (evidence_errors()), under its
+    tree's policy. A check without a result (None) is no pass. OPEN_FAULTS, FULL_CORRECTNESS: as verdict()'s."""
+    evidence = evidence_errors(timed, {"w3c": w3c, "guards": guards}, candidate, contract, attempts, timed_attempts,
+                               stack)
     passed, text = verdict(timed, w3c or {}, guards or {}, policy, evidence, open_faults, full_correctness)
     head, rest = text.split("\n", 1)
-    return passed, f"{head}\n\nCandidate: {candidate.commit} (tree {candidate.tree})\n{rest}"
+    required, where, _ = stack
+    commit, _, run = (where or "").partition(" ")
+    stack_line = ("Stack guard (Windows): not required (the candidate's scripts/check.sh has no stack tier)\n"
+                  if not required else
+                  f"Stack guard (Windows): passed on the fleet, {run}, checked at {commit[:12]} (a commit of the "
+                  f"candidate's tree, not necessarily the candidate)\n" if where else "")
+    return passed, f"{head}\n\nCandidate: {candidate.commit} (tree {candidate.tree})\n{stack_line}{rest}"
 
 
 def git_line(checkout: str, *args: str) -> str | None:
@@ -4402,8 +4465,10 @@ def main() -> int:
         p.error("verdict: every part is a JSON object (release-gate.json, w3c.json, guards.json)")
     # The known open faults as the candidate's tree lists them (None: it has no list).
     open_faults = known_faults(git_line(args.checkout, "show", f"{commit}:{KNOWN_FAULTS}"))
+    # The stack guard's fleet pass, required where the candidate's own check.sh has the tier.
+    stack = stack_evidence(args.checkout, commit, candidate.tree)
     passed, text = release_verdict(timed, checks["w3c"], checks["guards"], candidate, policy, contract, attempts,
-                                   [newest_attempt(path.parent, "timed") for path in args.timed],
+                                   [newest_attempt(path.parent, "timed") for path in args.timed], stack,
                                    open_faults, args.full_correctness)
     print(text)
     if args.out:

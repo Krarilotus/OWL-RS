@@ -489,6 +489,7 @@ bash scripts/release-gate.sh jobs HEAD --out jobs/   # the build, timed, big and
 fleet submit jobs/*.toml                             # with FLEET_OWNER set; then fleet results ... --to R
 bash scripts/release-gate.sh confirm R/rg-H8-timed R/rg-H8-big --out jobs/   # rg-H8-confirm, rg-H8-big-confirm
 fleet submit jobs/rg-H8-*confirm*.toml               # then confirm again on every round's results, if pending
+bash scripts/check.sh stack HEAD                     # the Windows stack guard's fleet job: the verdict needs its pass for the tree
 bash scripts/release-gate.sh verdict HEAD R/rg-H8-timed R/rg-H8-confirm R/rg-H8-big R/rg-H8-big-confirm R/rg-H8-checks
 ```
 
