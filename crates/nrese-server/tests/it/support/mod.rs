@@ -112,22 +112,54 @@ fn test_state_with_store(
     state
 }
 
+/// What every directory [`store_dir`] makes is named from, wherever it is: a directory a
+/// killed test left behind (its drop skipped) is found by this name.
+const STORE_DIR_PREFIX: &str = "nrese-test-store-";
+
+/// The free space `/dev/shm` must have for [`store_dir`] to use it. The stores of the tests
+/// that use it reach a few hundred KB together at their largest (the stopped follower's two,
+/// about 300 KB, the most); this leaves a wide margin above them and keeps them off a
+/// memory file system that others have nearly filled.
+#[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+const MEMORY_ROOM: u64 = 64 << 20;
+
 /// A temporary directory for a store whose test checks what the store reads and answers, not
-/// what its device keeps: in memory (`/dev/shm`) where the machine has one, else the system's
-/// temporary directory. The store runs the same code either way, its syncs included; in
-/// memory they don't wait for a disk, which was most of such a test's time where it opens and
-/// commits to many stores, and more of it while other tests load the same disk.
+/// what its device keeps across a crash: in memory (`/dev/shm`) where the machine has one with
+/// [`MEMORY_ROOM`] free, else the system's temporary directory; named [`STORE_DIR_PREFIX`]
+/// either way. The store runs the same code on either device, its syncs and its directory's
+/// lock included; in memory the syncs don't wait for a disk, which was most of such a test's
+/// time where it opens and commits to many stores, and more of it while other tests load the
+/// same disk. What a store keeps across a crash of its machine is not what these tests
+/// promise, and no test that promises it uses this. A directory in memory holds memory until
+/// it is removed: its drop removes it.
 pub fn store_dir() -> std::io::Result<tempfile::TempDir> {
-    let memory = std::path::Path::new("/dev/shm");
-    if cfg!(target_os = "linux")
-        && memory.is_dir()
-        && let Ok(dir) = tempfile::Builder::new()
-            .prefix("nrese-test-")
-            .tempdir_in(memory)
+    let mut dir = tempfile::Builder::new();
+    dir.prefix(STORE_DIR_PREFIX);
+    if let Some(memory) = memory_with_room()
+        && let Ok(made) = dir.tempdir_in(memory)
     {
-        return Ok(dir);
+        return Ok(made);
     }
-    tempfile::tempdir()
+    dir.tempdir()
+}
+
+/// `/dev/shm`, where it has [`MEMORY_ROOM`] free.
+#[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+fn memory_with_room() -> Option<&'static std::path::Path> {
+    let path = c"/dev/shm";
+    let mut stat = std::mem::MaybeUninit::<libc::statvfs>::uninit();
+    // SAFETY: `path` is NUL-terminated and `stat` points to memory of the size `statvfs`
+    // fills; it is read only where `statvfs` reports success, having filled it.
+    let stat = unsafe {
+        (libc::statvfs(path.as_ptr(), stat.as_mut_ptr()) == 0).then(|| stat.assume_init())
+    }?;
+    let free = stat.f_bavail.saturating_mul(stat.f_frsize);
+    (free >= MEMORY_ROOM).then_some(std::path::Path::new("/dev/shm"))
+}
+
+#[cfg(not(all(target_os = "linux", target_pointer_width = "64")))]
+fn memory_with_room() -> Option<&'static std::path::Path> {
+    None
 }
 
 pub fn minimal_fixture_path() -> std::path::PathBuf {
