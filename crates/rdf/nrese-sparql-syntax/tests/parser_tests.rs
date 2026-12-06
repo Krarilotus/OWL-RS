@@ -4,7 +4,7 @@
 
 use nrese_rdf::vocab::xsd;
 use nrese_rdf::{Literal, NamedNode, Variable};
-use nrese_sparql_syntax::algebra::{Expression, GraphPattern};
+use nrese_sparql_syntax::algebra::{AggregateExpression, Expression, GraphPattern};
 use nrese_sparql_syntax::term::{TermPattern, TriplePattern};
 use nrese_sparql_syntax::{Query, SparqlParser};
 
@@ -178,26 +178,77 @@ fn generated_names_keep_clear_of_the_query_s_own() {
     assert!(debug.contains("\"___agg"), "{debug}");
 }
 
+/// The `HAVING` condition of a grouped query, and its group's aggregates.
+fn having(pattern: &GraphPattern) -> (&Expression, &[(Variable, AggregateExpression)]) {
+    fn aggregates(pattern: &GraphPattern) -> &[(Variable, AggregateExpression)] {
+        match pattern {
+            GraphPattern::Group { aggregates, .. } => aggregates,
+            GraphPattern::Extend { inner, .. } => aggregates(inner),
+            other => panic!("no group: {other:?}"),
+        }
+    }
+    match pattern {
+        GraphPattern::Project { inner, .. } | GraphPattern::Extend { inner, .. } => having(inner),
+        GraphPattern::Filter { expr, inner } => (expr, aggregates(inner)),
+        other => panic!("no HAVING: {other:?}"),
+    }
+}
+
+/// The variables `condition`'s comparisons `?v > …` read, in the text's order.
+fn compared(condition: &Expression, found: &mut Vec<Variable>) {
+    match condition {
+        Expression::And(left, right) => {
+            compared(left, found);
+            compared(right, found);
+        }
+        Expression::Greater(left, _) => match left.as_ref() {
+            Expression::Variable(v) => found.push(v.clone()),
+            other => panic!("not an aggregate's variable: {other:?}"),
+        },
+        other => panic!("not a comparison: {other:?}"),
+    }
+}
+
 /// An aggregate equal to an earlier one of its query shares that one's variable, however
 /// many distinct ones the query has before it: `n` distinct aggregates, then each of them
-/// again, the first last, give `n` variables. The counts cross where the parser stops
-/// comparing an aggregate with each of the query's and finds it by its hash (past eight).
+/// again, the first last, give `n` aggregates, and each occurrence reads the variable of the
+/// aggregate of its own argument. The counts cross where the parser stops comparing an
+/// aggregate with each of the query's and finds it by its hash (past eight).
 #[test]
 fn an_aggregate_again_shares_its_variable_however_many_come_before() {
     for n in 1..=20 {
-        let count = |i: usize| format!("COUNT(?f{i}) > 0");
-        let distinct: Vec<String> = (0..n).map(count).collect();
-        let again: Vec<String> = (0..n).rev().map(count).collect();
+        let order: Vec<usize> = (0..n).chain((0..n).rev()).collect();
+        let condition: Vec<String> = order.iter().map(|i| format!("COUNT(?f{i}) > 0")).collect();
         let text = format!(
-            "SELECT ?u WHERE {{ ?u <urn:p> ?f }} GROUP BY ?u HAVING ({} && {})",
-            distinct.join(" && "),
-            again.join(" && ")
+            "SELECT ?u WHERE {{ ?u <urn:p> ?f }} GROUP BY ?u HAVING ({})",
+            condition.join(" && ")
         );
-        let debug = format!("{:?}", parse(&text));
-        let names = (0..=2 * n)
-            .filter(|k| debug.contains(&format!("\"__agg{k}\"")))
-            .count();
-        assert_eq!(names, n, "{n} distinct aggregates, each again: {debug}");
+        let query = parse(&text);
+        let (condition, aggregates) = having(query.pattern());
+        assert_eq!(aggregates.len(), n, "{n} distinct aggregates, each again");
+        let by_argument: std::collections::HashMap<&str, &Variable> = aggregates
+            .iter()
+            .map(|(variable, aggregate)| match aggregate {
+                AggregateExpression::FunctionCall {
+                    expr: Expression::Variable(argument),
+                    ..
+                } => (argument.as_str(), variable),
+                other => panic!("not COUNT(?f): {other:?}"),
+            })
+            .collect();
+        let mut read = Vec::new();
+        compared(condition, &mut read);
+        let expected: Vec<Variable> = order
+            .iter()
+            .map(|i| {
+                let argument = format!("f{i}");
+                by_argument
+                    .get(argument.as_str())
+                    .map(|v| (*v).clone())
+                    .unwrap_or_else(|| panic!("{n}: no aggregate of ?{argument}"))
+            })
+            .collect();
+        assert_eq!(read, expected, "{n} distinct aggregates, each again");
     }
 }
 
