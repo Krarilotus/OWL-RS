@@ -47,7 +47,38 @@ impl Context<'_> {
     /// ([`Self::vector_probe`]), in which each SERVICE is evaluated on its own. Of several,
     /// the last starts it, and the SERVICE clauses after it follow. Inputs that are all
     /// SERVICE clauses start with the first on its own.
+    ///
+    /// The rest beside the last SERVICE is a group of its own: unless the groups stay as
+    /// written, its nested joins are flattened (`join_all`), and a SERVICE in one of them is
+    /// then one of the group's, joined after those written before it.
     pub(super) fn service_join(&self, inputs: &[GraphPattern]) -> NativeResult<Solutions> {
+        if self.as_written
+            || !inputs
+                .iter()
+                .any(|input| matches!(input, GraphPattern::Join { .. }))
+        {
+            return self.service_pass(inputs);
+        }
+        let last = inputs
+            .iter()
+            .rposition(|input| matches!(input, GraphPattern::Service { .. }))
+            .expect("a SERVICE among the inputs");
+        let rest = (0..inputs.len())
+            .filter(|&at| at != last)
+            .map(|at| inputs[at].clone())
+            .collect();
+        let mut flat = match GraphPattern::join_all(rest) {
+            GraphPattern::Join { inputs } => inputs,
+            GraphPattern::Bgp { patterns } if patterns.is_empty() => Vec::new(),
+            rest => vec![rest],
+        };
+        flat.push(inputs[last].clone());
+        self.service_pass(&flat)
+    }
+
+    /// [`Self::service_join`] of `inputs` whose nested joins are flattened, or kept as
+    /// written.
+    fn service_pass(&self, inputs: &[GraphPattern]) -> NativeResult<Solutions> {
         fn service(pattern: &GraphPattern) -> (&NamedNodePattern, &GraphPattern, bool) {
             match pattern {
                 GraphPattern::Service {
