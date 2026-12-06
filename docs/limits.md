@@ -102,6 +102,12 @@ come with. What is in is on
   about 1.5 s at one thread for 10 M statements, kept beside the checkpoint, and rebuilt in the background once
   the data has changed by a quarter. Data with more than 131,072 distinct predicate sets (DBpedia among them) gets
   none. A build at first use runs inside the planning query and can't be cancelled.
+- Parsing a request reads its text a bounded number of times and takes time in proportion to
+  its length, up to the text limits for a query and an update
+  ([`budgets.query_text`](ops/config-reference.md#budgets.query_text),
+  [`budgets.update_size`](ops/config-reference.md#budgets.update_size)). This is measured for
+  each construct the SPARQL 1.2 grammar repeats, and for `LATERAL` and `ADJUST`, one construct
+  at a time; nesting is bounded by the [nesting limit](adr/0012-query-depth.md).
 
 ## RDF syntaxes
 
