@@ -216,6 +216,8 @@ mod reference {
 #[cfg(test)]
 mod pending_bound_tests;
 #[cfg(test)]
+mod plan_tests;
+#[cfg(test)]
 mod point_stop_tests;
 #[cfg(test)]
 mod point_tests;

@@ -1637,3 +1637,5 @@ mod bound_tests;
 mod count_tests;
 #[cfg(test)]
 mod model_tests;
+#[cfg(test)]
+mod range_tests;

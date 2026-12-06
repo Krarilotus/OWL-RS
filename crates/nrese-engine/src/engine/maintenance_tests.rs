@@ -98,6 +98,91 @@ fn maintenance_compaction_panic_is_reported_and_the_worker_stops() {
     stops_after_panic("compaction", u64::MAX, 2);
 }
 
+/// A mapped checkpoint of a store holding one statement `(s, s, s)` in the default graph,
+/// asserted where `asserted`, else inferred (no asserted run), during whose writing a
+/// statement is committed into a named graph. Then the store holds both statements: the
+/// named one in its graph, and `asserted` ones in all.
+fn named_commit_while_a_checkpoint_is_written(asserted: bool) {
+    use crate::durability::fault::{CHECKPOINT_CUT, CheckpointCut};
+    use crate::quad::{EncodedTriple, GraphSelector, QuadPattern};
+
+    let dir = tempfile::tempdir().unwrap();
+    let engine = Engine::open(
+        dir.path(),
+        EngineConfig {
+            background_maintenance: false,
+            ..config(u64::MAX)
+        },
+    )
+    .unwrap();
+    let mut tx = engine.transaction();
+    let s = tx.intern(
+        NamedNode::new_unchecked("http://example.org/s")
+            .as_ref()
+            .into(),
+    );
+    let statement = EncodedTriple::new(s, s, s);
+    match asserted {
+        true => assert!(tx.insert_encoded(statement.in_default_graph())),
+        false => assert!(tx.insert_inferred(statement)),
+    }
+    tx.commit().expect("commit");
+    let graph = NamedNode::new_unchecked("http://example.org/g");
+    let writer = engine.clone();
+    let named = graph.clone();
+    let mut written = false;
+    CHECKPOINT_CUT.set(Some(Box::new(move |at| {
+        if at == CheckpointCut::BeforeRename && !written {
+            written = true;
+            let mut tx = writer.transaction();
+            let quad = Quad::new(
+                NamedNode::new_unchecked("http://example.org/s"),
+                NamedNode::new_unchecked("http://example.org/p"),
+                Literal::new_simple_literal("value"),
+                GraphName::NamedNode(named.clone()),
+            );
+            assert!(tx.insert(quad.as_ref()));
+            tx.commit().expect("the named commit");
+        }
+        Ok(())
+    })));
+    let checkpointed = engine.checkpoint();
+    CHECKPOINT_CUT.set(None);
+    assert_eq!(checkpointed.expect("checkpoint"), 1);
+
+    let snapshot = engine.snapshot();
+    let g = snapshot
+        .lookup(graph.as_ref().into())
+        .expect("the graph's id");
+    let in_graph = QuadPattern {
+        graph: GraphSelector::Exact(g),
+        ..QuadPattern::all()
+    };
+    assert_eq!(snapshot.quads_for_pattern(&in_graph).count(), 1);
+    assert_eq!(
+        snapshot.len_in(super::ReadModel::Asserted),
+        1 + u64::from(asserted),
+        "the named statement, and the default one if asserted"
+    );
+}
+
+/// Spec: a checkpoint served from its mapped file replaces only the runs it covers, and
+/// a checkpoint of an asserted index without runs covers none (`serve_mapped`). So a
+/// statement committed into a named graph while that checkpoint is written stays the
+/// store's only asserted statement once the checkpoint is served.
+#[test]
+fn a_checkpoint_of_no_asserted_runs_keeps_a_named_statement_committed_meanwhile() {
+    named_commit_while_a_checkpoint_is_written(false);
+}
+
+/// Spec: as above, where the checkpoint holds asserted runs of the default graph: a
+/// checkpoint replaces only a captured prefix still present in its recorded layout, and
+/// here both statements stay visible.
+#[test]
+fn a_checkpoint_of_default_runs_keeps_a_named_statement_committed_meanwhile() {
+    named_commit_while_a_checkpoint_is_written(true);
+}
+
 /// Spec: settle waits for requested maintenance, so a successful background checkpoint
 /// is written before settle returns.
 #[test]

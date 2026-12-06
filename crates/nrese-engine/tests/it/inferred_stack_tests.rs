@@ -889,6 +889,65 @@ fn a_canonical_view_counts_a_statement_renamed_onto_an_asserted_one_once() {
     assert_eq!(stored.quads_for_pattern_in(model, &in_g).count(), 2);
 }
 
+/// Spec: a graph step (`ProbeCursor::seek_graph`) on a canonical view reads its pattern's
+/// constants by their representatives, as every canonical read does. With the class
+/// `alias → rep` and `(rep, p, o)` asserted in `g`, the step for `(alias, p, o)` finds the
+/// statement in `g`.
+#[test]
+fn a_graph_seek_on_a_canonical_view_reads_constants_by_their_representatives() {
+    use nrese_engine::Seek::Found;
+    let engine = engine();
+    let (rep, alias, same_as, p, o, g) = (id(1), id(2), id(3), id(4), id(5), id(10));
+    let mut tx = engine.transaction();
+    assert!(tx.insert_inferred(EncodedTriple::new(alias, same_as, rep)));
+    assert!(tx.insert_inferred(EncodedTriple::new(rep, same_as, rep)));
+    assert!(tx.insert_encoded(EncodedQuad::new(rep, p, o, g)));
+    tx.commit().expect("commit");
+    engine.transaction().install(Some(same_as), None);
+    let canonical = engine.snapshot().with_canonical_equality();
+    let in_g = QuadPattern {
+        subject: Some(alias),
+        predicate: Some(p),
+        object: Some(o),
+        graph: GraphSelector::Exact(g),
+    };
+    let mut cursor = canonical.probe_cursor(ReadModel::Materialised);
+    assert_eq!(cursor.seek_graph(&in_g), Found, "in g");
+}
+
+/// Spec: a graph step on reads that expand equality classes is answered as found or
+/// missing (`ProbeCursor::seek_graph`, as `exists` answers). With the class `alias → rep`
+/// and `(rep, p, o)` inferred in the default graph: `(alias, p, o)` at the default graph is
+/// found, `(alias, q, o)` missing, and the default graph alone found.
+#[test]
+fn a_graph_seek_on_expanding_reads_is_found_or_missing() {
+    use nrese_engine::Seek::{Found, Missing};
+    let engine = engine();
+    let (rep, alias, same_as, p, o, q) = (id(1), id(2), id(3), id(4), id(5), id(6));
+    let mut tx = engine.transaction();
+    assert!(tx.insert_inferred(EncodedTriple::new(alias, same_as, rep)));
+    assert!(tx.insert_inferred(EncodedTriple::new(rep, same_as, rep)));
+    assert!(tx.insert_inferred(EncodedTriple::new(rep, p, o)));
+    tx.commit().expect("commit");
+    engine.transaction().install(Some(same_as), None);
+    let stored = engine.snapshot();
+    let d = GraphSelector::Exact(TermId::DEFAULT_GRAPH);
+    let statement = |predicate| QuadPattern {
+        subject: Some(alias),
+        predicate: Some(predicate),
+        object: Some(o),
+        graph: d,
+    };
+    let mut cursor = stored.probe_cursor(ReadModel::Materialised);
+    assert_eq!(cursor.seek_graph(&statement(p)), Found, "(alias, p, o)");
+    assert_eq!(cursor.seek_graph(&statement(q)), Missing, "(alias, q, o)");
+    let graph_alone = QuadPattern {
+        graph: d,
+        ..QuadPattern::all()
+    };
+    assert_eq!(cursor.seek_graph(&graph_alone), Found, "the default graph");
+}
+
 /// A snapshot is empty when reads see nothing, even where its stacks hold quads equality
 /// hides: a subset holding only an alias's marker reads as empty, expanded or canonical
 /// (PR #70: `is_empty` answered from the held length).

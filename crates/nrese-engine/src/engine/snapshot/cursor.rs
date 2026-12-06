@@ -303,6 +303,12 @@ impl<'a> ProbeCursor<'a> {
         }
     }
 
+    /// The leapfrog step on the graph: whether `pattern` matches, its graph bound; if not,
+    /// the next graph among the matches with every other bound position as in `pattern`.
+    pub fn seek_graph(&mut self, pattern: &QuadPattern) -> Seek {
+        self.seek(pattern, 3)
+    }
+
     /// Calls `f` with each stack's first visible key in `[low, until(adapted)]` of
     /// `plan` adapted to the stack's layout (the stacks are disjoint, and their layouts
     /// may read in different orders, so keys of two stacks aren't compared).
