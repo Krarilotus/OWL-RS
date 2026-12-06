@@ -139,7 +139,9 @@ async fn maintained(input: &str, expected: Expected) -> TestResult {
 }
 
 async fn imported_and_reopened(input: &str, expected: Expected) -> TestResult {
-    let directory = tempfile::tempdir()?;
+    // The route's store opens, loads, rebuilds and reopens as on any disk
+    // ([`crate::support::store_dir`]).
+    let directory = crate::support::store_dir()?;
     let open = || {
         app(
             StoreConfig::on_disk(directory.path()),
@@ -170,6 +172,8 @@ async fn imported_and_reopened(input: &str, expected: Expected) -> TestResult {
 }
 
 /// A write and a published snapshot give the same OWL verdict on the same asserted input.
+/// The bulk-load route's store is kept in memory where the machine has one
+/// ([`crate::support::store_dir`]); it is opened, rebuilt and reopened all the same.
 #[tokio::test]
 async fn assessments_follow_asserted_input_across_routes() {
     let mut failures = Vec::new();

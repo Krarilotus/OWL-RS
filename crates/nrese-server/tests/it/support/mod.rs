@@ -112,6 +112,24 @@ fn test_state_with_store(
     state
 }
 
+/// A temporary directory for a store whose test checks what the store reads and answers, not
+/// what its device keeps: in memory (`/dev/shm`) where the machine has one, else the system's
+/// temporary directory. The store runs the same code either way, its syncs included; in
+/// memory they don't wait for a disk, which was most of such a test's time where it opens and
+/// commits to many stores, and more of it while other tests load the same disk.
+pub fn store_dir() -> std::io::Result<tempfile::TempDir> {
+    let memory = std::path::Path::new("/dev/shm");
+    if cfg!(target_os = "linux")
+        && memory.is_dir()
+        && let Ok(dir) = tempfile::Builder::new()
+            .prefix("nrese-test-")
+            .tempdir_in(memory)
+    {
+        return Ok(dir);
+    }
+    tempfile::tempdir()
+}
+
 pub fn minimal_fixture_path() -> std::path::PathBuf {
     std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("../../fixtures/ontologies/minimal_services.ttl")

@@ -9,7 +9,9 @@
 //!
 //! One test walks the whole table, one the replicas, and each lists every wrong cell, one
 //! line each (`WRONG way | column | aspect`), so a run shows which cells are wrong and no
-//! other.
+//! other. Every cell's stores are kept in memory where the machine has one
+//! ([`crate::support::store_dir`]): what a store reads doesn't depend on its device, and the
+//! cells reach it through the same calls, syncs included.
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -280,8 +282,11 @@ struct Keep {
 }
 
 impl Keep {
+    /// A directory of the cell's own, in memory where the machine has one
+    /// ([`crate::support::store_dir`]): every way and column reaches its store through the
+    /// same calls, syncs included, without waiting for a disk.
     fn dir(&mut self) -> TestResult<PathBuf> {
-        let dir = tempfile::tempdir()?;
+        let dir = crate::support::store_dir()?;
         let path = dir.path().to_path_buf();
         self.dirs.push(dir);
         Ok(path)
