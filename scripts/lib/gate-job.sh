@@ -231,6 +231,11 @@ EOF
 }
 
 echo "=== gate $mode of tree $tree on $(hostname) ($identity)"
+# The tests' stores in memory under a directory of this run's own, removed when the job ends, a
+# killed test's included (scripts/lib/memory-root.sh).
+# shellcheck source=memory-root.sh
+. "$tool/scripts/lib/memory-root.sh"
+memory_root_enter
 began=$SECONDS
 # check.sh's own output, whole: its summary is the gate's evidence, step by step. The tier runs its tests
 # under the pinned version or ends with 3 (check.sh's nextest): no verdict, and nothing recorded.
