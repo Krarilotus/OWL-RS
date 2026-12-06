@@ -326,11 +326,15 @@ class StackPass(Scratch):
         # Spec: the binding is the tree and `fleet`: a pass checked at another commit of the candidate's tree
         # (a merge that changed nothing) stands, and the verdict names that commit, its job and host, and
         # says the commit is the one checked, of the candidate's tree; so does a pass after a re-check, as
-        # scripts/lib/fleet-gate.sh records one (the run it re-checked after the CPU).
+        # scripts/lib/fleet-gate.sh records one (the run it re-checked after the CPU), and so does a pass whose
+        # job found no CPU (scripts/lib/windows-job.sh probes it after the checks; the fleet writer records
+        # `cpu=` empty, and the CPU binds nothing).
         a = self.repo.commit(message="candidate A", files=self.TIER)
         merged = self.repo.same_tree(a)
         for run in ("fleet:gate-stack-m@shared-a cpu=znver3",
-                    "fleet:gate-stack-m@shared-a cpu=znver3 re-checking fleet:gate-stack-n@shared-b (failed there)"):
+                    "fleet:gate-stack-m@shared-a cpu=znver3 re-checking fleet:gate-stack-n@shared-b (failed there)",
+                    "fleet:gate-stack-m@shared-a cpu=",
+                    "fleet:gate-stack-m@shared-a cpu= re-checking fleet:gate-stack-n@shared-b (failed there)"):
             with self.subTest(run):
                 (self.repo.path / ".git" / "nrese-gate-passed").unlink(missing_ok=True)
                 self.record(f"{self.key(self.repo.tree(a))} | {merged} {run}")
@@ -339,6 +343,25 @@ class StackPass(Scratch):
                                  (UNDECIDED, f"Stack guard (Windows): passed on the fleet, {run}, checked at "
                                              f"{merged[:12]} (a commit of the candidate's tree, not necessarily "
                                              f"the candidate)"), done.stdout + done.stderr)
+
+    def test_a_checkout_named_below_the_repository_root_reads_the_same_tier_and_record(self):
+        # Spec: `--checkout` names the repository the candidate is in, at any directory of it: from a
+        # subdirectory the verdict still finds the tier in the candidate's scripts/check.sh and the pass record
+        # in the repository's git common dir, so it names a recorded pass and is NOT PASSED without one.
+        a = self.repo.commit(message="candidate A", files=self.TIER)
+        below = self.repo.path / "scripts"
+        for name, line, want in (("a fleet pass for the tree",
+                                  f"{self.key(self.repo.tree(a))} | {a} fleet:gate-stack-a@shared-a cpu=znver3",
+                                  (UNDECIDED, f"Stack guard (Windows): passed on the fleet, fleet:gate-stack-a@shared-a "
+                                              f"cpu=znver3, checked at {a[:12]} (a commit of the candidate's tree, "
+                                              f"not necessarily the candidate)")),
+                                 ("no record", None, (1, None))):
+            with self.subTest(name):
+                (self.repo.path / ".git" / "nrese-gate-passed").unlink(missing_ok=True)
+                if line:
+                    self.record(line)
+                done = verdict(below, a, rounds(a), *checks(a, self.repo.tree(a)))
+                self.assertEqual((done.returncode, self.stack_line(done.stdout)), want, done.stdout + done.stderr)
 
     def test_a_candidate_without_the_stack_tier_needs_no_stack_pass(self):
         # Spec: a candidate whose own scripts/check.sh has no `  stack)` line (check.sh stack refuses to check
