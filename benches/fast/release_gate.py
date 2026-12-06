@@ -3837,8 +3837,9 @@ def timed_attempt_errors(report: dict, newest: tuple[dict | None, str | None]) -
 
 GATE_PASSED = "nrese-gate-passed"  # in the git common dir: the fleet gates' passes (scripts/lib/gate-key.sh)
 # Where a pass ran, whole, as scripts/check.sh records it after scripts/lib/fleet-gate.sh: the commit
-# checked, the fleet job, its host and CPU, and after a re-check the run it re-checked.
-STACK_WHERE = re.compile(r"[0-9a-f]{40}(?:[0-9a-f]{24})? fleet:[^\s@]+@\S+ cpu=\S+"
+# checked, the fleet job, its host and CPU (empty where the job found none: it binds nothing), and after
+# a re-check the run it re-checked.
+STACK_WHERE = re.compile(r"[0-9a-f]{40}(?:[0-9a-f]{24})? fleet:[^\s@]+@\S+ cpu=\S*"
                          r"(?: re-checking fleet:[^\s@]+@\S+ \(failed there\))?")
 
 
@@ -3862,7 +3863,8 @@ def stack_evidence(checkout: str, commit: str, tree: str) -> tuple[bool, str | N
     fleet pass (stack_pass()) from the pass record of CHECKOUT's repository; and what couldn't be read. A
     reading that fails never waives or grants the pass: a check.sh in the tree that can't be read, or a record
     that exists but can't be read, is required and unread."""
-    entry = git_line(checkout, "ls-tree", commit, "--", "scripts/check.sh")
+    # The path from the tree's root, whatever directory of the repository CHECKOUT names.
+    entry = git_line(checkout, "ls-tree", "--full-tree", commit, "--", "scripts/check.sh")
     if entry == "":
         return False, None, None
     text = git_line(checkout, "cat-file", "blob", entry.split()[2]) if entry else None
@@ -3870,6 +3872,7 @@ def stack_evidence(checkout: str, commit: str, tree: str) -> tuple[bool, str | N
         return True, None, f"scripts/check.sh at {commit[:12]} can't be read, so whether it needs a pass is unknown"
     if "  stack)" not in text.splitlines():
         return False, None, None
+    # Git names the common dir absolute or relative to the directory it ran in, CHECKOUT.
     record = Path(checkout, git_line(checkout, "rev-parse", "--git-common-dir") or ".git", GATE_PASSED)
     try:
         passed = record.read_text(encoding="utf-8")
