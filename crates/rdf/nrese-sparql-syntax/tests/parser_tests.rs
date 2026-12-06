@@ -211,8 +211,8 @@ fn compared(condition: &Expression, found: &mut Vec<Variable>) {
 
 /// An aggregate equal to an earlier one of its query shares that one's variable, however
 /// many distinct ones the query has before it: `n` distinct aggregates, then each of them
-/// again, the first last, give `n` aggregates, and each occurrence reads the variable of the
-/// aggregate of its own argument. The counts cross where the parser stops comparing an
+/// again, the first last, give `n` aggregates with `n` distinct variables, and each occurrence
+/// reads the variable of the aggregate of its own argument. The counts cross where the parser stops comparing an
 /// aggregate with each of the query's and finds it by its hash (past eight).
 #[test]
 fn an_aggregate_again_shares_its_variable_however_many_come_before() {
@@ -226,6 +226,9 @@ fn an_aggregate_again_shares_its_variable_however_many_come_before() {
         let query = parse(&text);
         let (condition, aggregates) = having(query.pattern());
         assert_eq!(aggregates.len(), n, "{n} distinct aggregates, each again");
+        let variables: std::collections::HashSet<&Variable> =
+            aggregates.iter().map(|(variable, _)| variable).collect();
+        assert_eq!(variables.len(), n, "{n} distinct aggregates' variables");
         let by_argument: std::collections::HashMap<&str, &Variable> = aggregates
             .iter()
             .map(|(variable, aggregate)| match aggregate {
