@@ -150,6 +150,7 @@ pub fn print<V: ReadView>(
         fresh: 0,
         reasons: Vec::new(),
         expanded: 0,
+        marked: false,
     };
     let printed = printer.pattern(&rewritten);
     reasons.extend(printer.reasons);
@@ -158,44 +159,19 @@ pub fn print<V: ReadView>(
     if !reasons.is_empty() {
         return Ok(Printed::NotExpressible(reasons));
     }
+    // A mark is refused where the writer writes it, before its made names are renamed
+    // (which renames the mark too); what the writer leaves out isn't refused for it.
+    if printer.marked
+        && with_pattern(query, printed.clone())
+            .to_string()
+            .contains(&past_the_limit().to_string())
+    {
+        return Ok(Printed::NotExpressible(vec![nested_past_the_limit()]));
+    }
     // The rewriting's own variables are made names no text holds: written as names the
     // whole query doesn't use, including variables present only in its template.
     let (printed, _) = nrese_sparql_syntax::internal::printable_avoiding(printed, reserved);
-    let query = match query.clone() {
-        Query::Select {
-            dataset, base_iri, ..
-        } => Query::Select {
-            dataset,
-            pattern: printed,
-            base_iri,
-        },
-        Query::Ask {
-            dataset, base_iri, ..
-        } => Query::Ask {
-            dataset,
-            pattern: printed,
-            base_iri,
-        },
-        Query::Construct {
-            template,
-            dataset,
-            base_iri,
-            ..
-        } => Query::Construct {
-            template,
-            dataset,
-            pattern: printed,
-            base_iri,
-        },
-        Query::Describe {
-            dataset, base_iri, ..
-        } => Query::Describe {
-            dataset,
-            pattern: printed,
-            base_iri,
-        },
-    };
-    let text = query.to_string();
+    let text = with_pattern(query, printed).to_string();
     // Read back as the parser reads it: whether the text is within the parser's nesting
     // limit is the parser's to say, on the text it reads. The expansion only stops what is
     // past it on its own ([`LIMIT`]).
@@ -210,6 +186,44 @@ pub fn print<V: ReadView>(
         text,
         completeness: report.completeness,
     })
+}
+
+/// `query` with `pattern` in place of its own.
+fn with_pattern(query: &Query, pattern: GraphPattern) -> Query {
+    match query.clone() {
+        Query::Select {
+            dataset, base_iri, ..
+        } => Query::Select {
+            dataset,
+            pattern,
+            base_iri,
+        },
+        Query::Ask {
+            dataset, base_iri, ..
+        } => Query::Ask {
+            dataset,
+            pattern,
+            base_iri,
+        },
+        Query::Construct {
+            template,
+            dataset,
+            base_iri,
+            ..
+        } => Query::Construct {
+            template,
+            dataset,
+            pattern,
+            base_iri,
+        },
+        Query::Describe {
+            dataset, base_iri, ..
+        } => Query::Describe {
+            dataset,
+            pattern,
+            base_iri,
+        },
+    }
 }
 
 /// What the RL closure derives beyond the QL part, as the printer reads it.
@@ -504,6 +518,8 @@ struct Printer<'a> {
     /// Class memberships expanded so far: what bounds the printed query's size, which RL
     /// rules unfolded into each other can make exponential.
     expanded: usize,
+    /// Whether a mark ([`past_the_limit`]) stands in the printed pattern.
+    marked: bool,
 }
 
 /// Class memberships one printed query may expand ([`Printer::expanded`]); past them it
@@ -514,9 +530,27 @@ const EXPANSIONS: usize = 100_000;
 /// that the parser reads deeper than that on its own ([`Read`]) is past it in any query it
 /// is part of: it isn't built, a mark stands in its place ([`Built::Over`]), and the query
 /// isn't printed (said why) if a mark is left in it once the expansion has dropped what
-/// can't hold, as the closure does. Whether the whole printed query is within it, the
-/// parser says when it reads the text back ([`print`]).
+/// can't hold, as the closure does, and the writer writes it ([`past_the_limit`]). Whether
+/// the whole printed query is within it, the parser says when it reads the text back
+/// ([`print`]).
 const LIMIT: usize = nrese_sparql_syntax::DEFAULT_MAX_NESTING;
+
+/// The mark left in the printed pattern where an atom's expansion is past the limit, as the
+/// predicate and object of a triple on the atom's subject. A made constant
+/// ([`nrese_sparql_syntax::internal`]): its text begins with a space, so it is written as
+/// an IRI the grammar can't spell (`IRIREF` holds no space) and no query's text holds it. The
+/// writer leaves out what nothing reads (an aggregate, say): the printed query is refused
+/// for its nesting where the text it writes holds the mark ([`print`]), and only there.
+fn past_the_limit() -> NamedNode {
+    NamedNode::new_unchecked(" ql-print past-the-limit")
+}
+
+/// Why a query whose printed text holds [`past_the_limit`] isn't printed.
+fn nested_past_the_limit() -> String {
+    format!(
+        "the printed query would nest deeper than SPARQL parsers read by default ({LIMIT} levels)"
+    )
+}
 
 /// The class memberships being expanded, each class at its term (a branch through one of
 /// them); a class is expanded at one term at a time, or it is defined through itself.
@@ -1115,9 +1149,15 @@ impl Printer<'_> {
                 None => nothing(),
                 Some(Built::Made { pattern, .. }) => pattern,
                 Some(Built::Over) => {
-                    return Err(format!(
-                        "the printed query would nest deeper than SPARQL parsers read by default ({LIMIT} levels)"
-                    ));
+                    self.marked = true;
+                    let mark = past_the_limit();
+                    return Ok(Some(GraphPattern::Bgp {
+                        patterns: vec![TriplePattern {
+                            subject: t.subject.clone(),
+                            predicate: mark.clone().into(),
+                            object: mark.into(),
+                        }],
+                    }));
                 }
             };
             return Ok(Some(distinct(union, &[&t.subject])));

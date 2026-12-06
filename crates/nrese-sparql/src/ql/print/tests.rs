@@ -764,6 +764,22 @@ fn an_aggregate_left_out_isnt_refused_for_what_is_in_it() {
     }
 }
 
+/// Spec: the mark the printer leaves where a pattern is past the limit is a name no query's
+/// text holds, so no query is refused for naming it: it isn't an IRI, and the parser reads
+/// no query that writes it where a query names a term.
+#[test]
+fn no_query_text_holds_the_mark() {
+    let mark = super::past_the_limit();
+    assert!(nrese_rdf::NamedNode::new(mark.as_str()).is_err());
+    for text in [
+        format!("SELECT * WHERE {{ ?s {mark} {mark} }}"),
+        format!("SELECT * WHERE {{ ?s ?p ?o FILTER(?o = {mark}) }}"),
+        format!("SELECT * WHERE {{ VALUES ?v {{ {mark} }} }}"),
+    ] {
+        assert!(SparqlParser::new().parse_query(&text).is_err(), "{text}");
+    }
+}
+
 /// Spec: an existential's filler is written as a group after its edge, kept apart from the
 /// edge: a class implied by an edge to the next class prints in the values form as exactly
 /// this text, and answers the edge's subject.
