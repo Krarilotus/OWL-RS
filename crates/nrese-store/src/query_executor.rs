@@ -143,28 +143,98 @@ struct Parsed {
 }
 
 /// A request's parse, charged to its envelope: `nrese-rdf`'s charge over `nrese-exec`'s
-/// budget, which `nrese-rdf` doesn't know.
+/// budget, which `nrese-rdf` doesn't know. While it parses, its copies draw on a grant
+/// ([`nrese_exec::Grant`], one worker): a copy within the grant's spare is one subtraction,
+/// and the envelope's levels are charged only at a refill, at most once per grant cap of
+/// bytes. The spare is the budget's declared resolution (`docs/architecture/contracts.md`,
+/// Memory). Once the parse is done, [`Self::settle`] makes what the parse holds an exact
+/// reservation and gives the spare and the envelope's credit back. Dropped, it releases
+/// everything.
 #[derive(Debug)]
-pub(crate) struct ParseCharge(std::sync::Mutex<nrese_exec::Reservation>);
+pub(crate) struct ParseCharge {
+    held: std::sync::Mutex<Held>,
+    envelope: nrese_exec::Envelope,
+}
+
+/// What a [`ParseCharge`] holds: its parse's grant until it is settled, and then an exact
+/// reservation of the same budget.
+#[derive(Debug)]
+struct Held {
+    parsing: Option<nrese_exec::Grant>,
+    settled: nrese_exec::Reservation,
+}
 
 impl ParseCharge {
     /// A charge on a part of `memory` of its own, released when it is dropped.
     pub(crate) fn on(memory: &nrese_exec::Envelope) -> std::sync::Arc<Self> {
-        let held = nrese_exec::Reservation::new(std::sync::Arc::new(memory.part()));
-        std::sync::Arc::new(Self(std::sync::Mutex::new(held)))
+        let part = std::sync::Arc::new(memory.part());
+        let held = Held {
+            parsing: Some(nrese_exec::Grant::with_workers(
+                std::sync::Arc::clone(&part),
+                1,
+            )),
+            settled: nrese_exec::Reservation::new(part),
+        };
+        std::sync::Arc::new(Self {
+            held: std::sync::Mutex::new(held),
+            envelope: memory.clone(),
+        })
+    }
+
+    fn held(&self) -> std::sync::MutexGuard<'_, Held> {
+        self.held.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    /// The parse is done: what it holds becomes an exact reservation, and its spare and its
+    /// envelope's credit go back to the server, which then holds no more for it than the
+    /// parse's copies. A later charge is exact.
+    pub(crate) fn settle(&self) {
+        {
+            let mut guard = self.held();
+            let held = &mut *guard;
+            if let Some(grant) = held.parsing.take() {
+                held.settled.absorb(grant.into_reservation());
+            }
+        }
+        self.envelope.return_credit();
+    }
+
+    /// [`Self::settle`]d, what it holds.
+    pub(crate) fn into_reservation(self) -> nrese_exec::Reservation {
+        self.settle();
+        self.held
+            .into_inner()
+            .unwrap_or_else(|p| p.into_inner())
+            .settled
     }
 }
 
 impl nrese_rdf::charge::Charge for ParseCharge {
     fn take(&self, bytes: usize) -> Result<(), nrese_rdf::charge::Refused> {
-        let mut held = self.0.lock().unwrap_or_else(|p| p.into_inner());
-        let refused = |exceeded| nrese_rdf::charge::Refused(std::sync::Arc::new(exceeded));
-        held.charge(bytes).map_err(refused)
+        let mut guard = self.held();
+        let held = &mut *guard;
+        let taken = match &mut held.parsing {
+            Some(grant) => grant.take(bytes),
+            None => held.settled.charge(bytes),
+        };
+        // The copy's own size, as an exact charge reports it: the grant's names what its
+        // spare lacked.
+        taken.map_err(|exceeded| {
+            let exceeded = nrese_exec::BudgetExceeded {
+                requested: bytes,
+                ..exceeded
+            };
+            nrese_rdf::charge::Refused(std::sync::Arc::new(exceeded))
+        })
     }
 
     fn release(&self, bytes: usize) {
-        let mut held = self.0.lock().unwrap_or_else(|p| p.into_inner());
-        held.release(bytes);
+        let mut guard = self.held();
+        let held = &mut *guard;
+        match &mut held.parsing {
+            Some(grant) => grant.give_back(bytes),
+            None => held.settled.release(bytes),
+        }
     }
 }
 
@@ -227,7 +297,7 @@ impl PreparedQuery {
         };
         let refused =
             |error: &nrese_sparql_syntax::SparqlSyntaxError| error.memory_refusal().is_some();
-        let (mut query, charge) = match parse(None) {
+        let parsed = match parse(None) {
             Ok(query) => query,
             Err(error) if refused(&error) => return Err(parse_error(error)),
             Err(error) => match namespaces.filter(|namespaces| !namespaces.is_empty()) {
@@ -240,8 +310,11 @@ impl PreparedQuery {
                 },
             },
         };
-        let charge = charge.and_then(std::sync::Arc::into_inner);
-        let charge = charge.map(|charge| charge.0.into_inner().unwrap_or_else(|p| p.into_inner()));
+        // Settled, and bound before the query it covers: on every return it drops after it.
+        let charge = (parsed.1)
+            .and_then(std::sync::Arc::into_inner)
+            .map(ParseCharge::into_reservation);
+        let mut query = parsed.0;
         let (dataset, model, inference_scope) = if request.inference_scope_dataset {
             let (dataset, scope) = scoped_dataset(request, &mut query)?;
             (Some(dataset), None, Some(std::sync::Arc::new(scope)))
