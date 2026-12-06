@@ -166,9 +166,10 @@ impl<'e> BulkLoad<'e> {
 
     /// [`Self::add_at`] for a batch whose objects that are triple terms the caller has had
     /// [`Self::check_term`] take: nothing of the batch is read again, so a batch without
-    /// one costs nothing for the bound (the store's bulk readers check each such quad as
-    /// they read it). Only a triple term can nest too deep, and one the check didn't take is
-    /// the caller's error, a panic as that term is interned ([`crate::Dictionary::intern`]).
+    /// one costs nothing for the bound (the store's bulk readers check each such quad before
+    /// they hand its batch over). Only a triple term can nest too deep, and one the check
+    /// didn't take is the caller's error, a panic as that term is interned
+    /// ([`crate::Dictionary::intern`]).
     pub fn add_checked_at(&self, chunk: u32, batch: u32, quads: &[Quad]) {
         let mut scratch = self.scratch.lock().pop().unwrap_or_default();
         let encoded = self.engine.shared.dictionary.intern_quads_pending(
