@@ -6,12 +6,16 @@ use std::collections::HashSet;
 use nrese_rdf::{BlankNode, Iri, NamedNode, NamedOrBlankNode, Term, Triple, Variable};
 
 use super::pattern::new_join;
-use super::{ParseResult, Parser};
+use super::{ParseResult, Parser, VariableHashes};
 use crate::algebra::{Expression, GraphPattern, GraphTarget, OrderExpression, QueryDataset};
 use crate::query::{GraphUpdateOperation, Query, TransferOp, Update};
 use crate::term::{
     GraphName, GraphNamePattern, GroundQuad, GroundQuadPattern, Quad, QuadPattern, TriplePattern,
 };
+
+/// The projected variables a new member is compared with where they are; past them, it is
+/// looked for by its hash first.
+const COMPARED: usize = 8;
 
 /// What `SELECT` (or `DESCRIBE`) asks for.
 enum Selection {
@@ -104,7 +108,7 @@ impl<'a> Parser<'a> {
             "DESCRIBE" => self.describe_query()?,
             "ASK" => {
                 self.keyword("ASK");
-                self.aggregates.push(Vec::new());
+                self.open_queries += 1;
                 let dataset = self.dataset_clauses("FROM")?;
                 let pattern = self.where_clause()?;
                 let modifiers = self.solution_modifiers()?;
@@ -131,7 +135,7 @@ impl<'a> Parser<'a> {
     /// `SELECT … WHERE … modifiers` (with a dataset at the top level).
     fn select_query(&mut self, top: bool) -> ParseResult<(Option<QueryDataset>, GraphPattern)> {
         self.expect_keyword("SELECT")?;
-        self.aggregates.push(Vec::new());
+        self.open_queries += 1;
         let modifier = if self.keyword("DISTINCT") {
             Modifier::Distinct
         } else if self.keyword("REDUCED") {
@@ -184,7 +188,7 @@ impl<'a> Parser<'a> {
 
     fn construct_query(&mut self) -> ParseResult<Query> {
         self.expect_keyword("CONSTRUCT")?;
-        self.aggregates.push(Vec::new());
+        self.open_queries += 1;
         if self.peek() == Some(b'{') {
             self.pos += 1;
             let template = if self.at_triples_start() {
@@ -240,7 +244,7 @@ impl<'a> Parser<'a> {
 
     fn describe_query(&mut self) -> ParseResult<Query> {
         self.expect_keyword("DESCRIBE")?;
-        self.aggregates.push(Vec::new());
+        self.open_queries += 1;
         let selection = if self.eat("*") {
             Selection::Star
         } else {
@@ -249,7 +253,7 @@ impl<'a> Parser<'a> {
                 if let Some(v) = self.try_variable()? {
                     members.push(Member::Variable(v));
                 } else if let Some(iri) = self.try_iri()? {
-                    let v = self.fresh_variable("describe");
+                    let v = self.fresh_variable("describe")?;
                     members.push(Member::Expression(iri.into(), v));
                 } else {
                     break;
@@ -326,7 +330,7 @@ impl<'a> Parser<'a> {
                     (e, alias) => {
                         let v = match alias {
                             Some(v) => v,
-                            None => self.fresh_variable("group"),
+                            None => self.fresh_variable("group")?,
                         };
                         bindings.push((e, v.clone()));
                         variables.push(v);
@@ -441,24 +445,41 @@ impl<'a> Parser<'a> {
     ) -> ParseResult<GraphPattern> {
         let at = self.pos;
         let mut p = pattern;
-        let aggregates = self.aggregates.pop().unwrap_or_default();
+        // The query's aggregates: the innermost entry, if it is this query's.
+        let query = self.open_queries;
+        self.open_queries -= 1;
+        let aggregates = if matches!(self.aggregates.last(), Some((of, _)) if *of == query) {
+            self.aggregates
+                .pop()
+                .map(|(_, aggregates)| aggregates.list)
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
         let mut group = modifiers.group;
         if group.is_none() && !aggregates.is_empty() {
             group = Some((Vec::new(), Vec::new()));
         }
         let grouped = group.is_some();
         if let Some((variables, bindings)) = group {
+            let mut bound = VariableHashes::default();
+            if !bindings.is_empty() {
+                bound.gather(self, &p)?;
+            }
             for (expression, variable) in bindings {
                 // As for BIND (§18.2.1): the variable must not be in scope already, from the
                 // pattern or an earlier condition; the query would print as a BIND that
-                // reads back as an error (found by fuzzing, `nrese-fuzz`).
-                let mut bound = false;
-                p.on_in_scope_variable(|v| bound |= *v == variable);
-                if bound {
-                    return Err(self.error_at(
-                        at,
-                        format!("GROUP BY binds {variable}, which is bound already"),
-                    ));
+                // reads back as an error (found by fuzzing, `nrese-fuzz`). A hash already
+                // there is looked for in the pattern.
+                if !bound.add(self, &variable)? {
+                    let mut found = false;
+                    p.on_in_scope_variable(|v| found |= *v == variable);
+                    if found {
+                        return Err(self.error_at(
+                            at,
+                            format!("GROUP BY binds {variable}, which is bound already"),
+                        ));
+                    }
                 }
                 p = p.extend(variable, expression);
             }
@@ -485,6 +506,8 @@ impl<'a> Parser<'a> {
                 p.on_in_scope_variable(|v| {
                     visible.insert(v.clone());
                 });
+                // Past the first `COMPARED` members, the hashes of those before.
+                let mut projected: Option<Box<VariableHashes>> = None;
                 for member in members {
                     let v = match member {
                         Member::Variable(v) => {
@@ -515,7 +538,12 @@ impl<'a> Parser<'a> {
                             v
                         }
                     };
-                    if projection.contains(&v) {
+                    let twice = if projection.len() < COMPARED {
+                        projection.contains(&v)
+                    } else {
+                        self.projected_before(&mut projected, &projection, &v)?
+                    };
+                    if twice {
                         return Err(self.error_at(at, format!("{v} is projected twice")));
                     }
                     // SPARQL 1.2: a later select expression may use this one's variable.
@@ -562,6 +590,30 @@ impl<'a> Parser<'a> {
             };
         }
         Ok(p)
+    }
+
+    /// Whether `v` is among `projection`, a projection past its first [`COMPARED`] members:
+    /// looked for there only if its hash is among those of the members before, which
+    /// `projected` holds once gathered. Out of line: a projection of up to [`COMPARED`]
+    /// members never reaches it.
+    #[inline(never)]
+    fn projected_before(
+        &self,
+        projected: &mut Option<Box<VariableHashes>>,
+        projection: &[Variable],
+        v: &Variable,
+    ) -> ParseResult<bool> {
+        let hashes = match projected {
+            Some(hashes) => hashes,
+            None => {
+                let mut hashes = Box::<VariableHashes>::default();
+                for earlier in projection {
+                    hashes.add(self, earlier)?;
+                }
+                projected.insert(hashes)
+            }
+        };
+        Ok(!hashes.add(self, v)? && projection.contains(v))
     }
 
     // --- Updates ----------------------------------------------------------------------

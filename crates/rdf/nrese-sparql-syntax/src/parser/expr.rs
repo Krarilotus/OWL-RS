@@ -7,7 +7,7 @@
 
 use nrese_rdf::{NamedNode, Variable};
 
-use super::{ParseResult, Parser};
+use super::{Aggregates, ParseResult, Parser};
 use crate::algebra::{AggregateExpression, AggregateFunction, Expression, Function};
 
 /// How many arguments a built-in function takes.
@@ -557,29 +557,42 @@ impl<'a> Parser<'a> {
         e
     }
 
-    /// The variable for `aggregate` in the `SELECT` being read: an equal aggregate
-    /// shares one.
+    /// The variable for `aggregate` in the query being read: an equal aggregate
+    /// shares one, its copy charged before it is made.
     fn register_aggregate(
         &mut self,
         aggregate: AggregateExpression,
         at: usize,
     ) -> ParseResult<Expression> {
-        if !self.aggregates_allowed || self.aggregates.is_empty() {
+        if !self.aggregates_allowed || self.open_queries == 0 {
             return Err(self.error_at(
                 at,
                 "an aggregate may only stand in SELECT, HAVING and ORDER BY",
             ));
         }
-        if let Some((v, _)) = self
-            .aggregates
-            .last()
-            .and_then(|list| list.iter().find(|(_, a)| *a == aggregate))
-        {
-            return Ok(v.clone().into());
+        let query = self.open_queries;
+        let hash = self.hash(&aggregate);
+        let aggregates = match self.aggregates.last() {
+            Some((of, aggregates)) if *of == query => Some(aggregates),
+            _ => None,
+        };
+        let more = match aggregates {
+            Some(aggregates) => {
+                if let Some(variable) = aggregates.find(hash, &aggregate) {
+                    self.charge(variable.as_str().len())?;
+                    return Ok(variable.clone().into());
+                }
+                aggregates.room(self)?
+            }
+            None => Aggregates::default().room(self)?,
+        };
+        let variable: Variable = self.fresh_variable("agg")?;
+        // A query's entry is made at its first aggregate.
+        if !matches!(self.aggregates.last(), Some((of, _)) if *of == query) {
+            self.aggregates.push((query, Box::default()));
         }
-        let variable: Variable = self.fresh_variable("agg");
-        if let Some(list) = self.aggregates.last_mut() {
-            list.push((variable.clone(), aggregate));
+        if let Some((_, aggregates)) = self.aggregates.last_mut() {
+            aggregates.add(hash, variable.clone(), aggregate, more);
         }
         Ok(variable.into())
     }

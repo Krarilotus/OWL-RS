@@ -8,7 +8,7 @@ use std::mem::take;
 use nrese_rdf::vocab::rdf;
 use nrese_rdf::{NamedNode, Variable};
 
-use super::{ParseResult, Parser};
+use super::{ParseResult, Parser, VariableHashes};
 use crate::algebra::{Expression, GraphPattern, PropertyPathExpression};
 use crate::term::{GroundTerm, GroundTriple, NamedNodePattern, TermPattern, TriplePattern};
 
@@ -56,6 +56,78 @@ enum Element {
     Other(GraphPattern),
 }
 
+/// The checks a group's BINDs and LATERALs make that the group so far binds none of their
+/// variables. The first [`WALKED`] read the group's variables in scope where they are. The
+/// next gathers their hashes, and from then on each part is added as it enters scope, so
+/// that a check reads the group only for a variable whose hash is there: a part is gathered
+/// at most once, however many checks follow.
+#[derive(Default)]
+struct InScope {
+    checks: usize,
+    /// Out of the group's frame, which nested groups repeat.
+    hashes: Option<Box<VariableHashes>>,
+}
+
+/// The checks of a group that read its variables where they are.
+const WALKED: usize = 3;
+
+impl InScope {
+    /// Whether a variable in scope in `g`, the group so far, is one of `candidates`
+    /// (`is_candidate` says whether a variable is).
+    fn binds<'v>(
+        &mut self,
+        parser: &Parser<'_>,
+        g: &GraphPattern,
+        is_candidate: impl Fn(&Variable) -> bool,
+        candidates: impl IntoIterator<Item = &'v Variable>,
+    ) -> ParseResult<bool> {
+        self.checks += 1;
+        if self.checks > WALKED && !self.hashed(parser, g, candidates)? {
+            return Ok(false);
+        }
+        let mut bound = false;
+        g.on_in_scope_variable(|v| bound |= is_candidate(v));
+        Ok(bound)
+    }
+
+    /// Whether the hash of one of `candidates` is among those in scope in `g`, gathered at
+    /// the first such check. Out of line: a group checked at most [`WALKED`] times never
+    /// reaches it.
+    #[inline(never)]
+    fn hashed<'v>(
+        &mut self,
+        parser: &Parser<'_>,
+        g: &GraphPattern,
+        candidates: impl IntoIterator<Item = &'v Variable>,
+    ) -> ParseResult<bool> {
+        let hashes = match &mut self.hashes {
+            Some(hashes) => hashes,
+            None => {
+                let mut hashes = Box::<VariableHashes>::default();
+                hashes.gather(parser, g)?;
+                self.hashes.insert(hashes)
+            }
+        };
+        Ok(candidates.into_iter().any(|v| hashes.has(parser, v)))
+    }
+
+    /// `parts` in scope from now on: their variables added once they are gathered.
+    fn enters(&mut self, parser: &Parser<'_>, parts: &[GraphPattern]) -> ParseResult<()> {
+        match &mut self.hashes {
+            Some(hashes) => parts.iter().try_for_each(|p| hashes.gather(parser, p)),
+            None => Ok(()),
+        }
+    }
+
+    /// `variable` in scope from now on.
+    fn add(&mut self, parser: &Parser<'_>, variable: &Variable) -> ParseResult<()> {
+        if let Some(hashes) = &mut self.hashes {
+            hashes.add(parser, variable)?;
+        }
+        Ok(())
+    }
+}
+
 impl<'a> Parser<'a> {
     // --- Groups -----------------------------------------------------------------------
 
@@ -82,27 +154,115 @@ impl<'a> Parser<'a> {
     /// them is refused before the variables before each are checked.
     fn group_graph_pattern_sub(&mut self) -> ParseResult<GraphPattern> {
         let mut levels = 0;
-        let result = self.group_parts(&mut levels);
+        let mut group = Group::default();
+        let result = match self.group_parts(&mut levels, &mut group) {
+            Ok(None) => Ok(group.end()),
+            // The rest of the group is read after the first loop has returned, not inside
+            // it, so a group nested in it is one call deeper, not two.
+            Ok(Some(first)) => self.group_parts_scoped(&mut levels, group, first),
+            Err(error) => Err(error),
+        };
         for _ in 0..levels {
             self.leave();
         }
         result
     }
 
-    fn group_parts(&mut self, levels: &mut usize) -> ParseResult<GraphPattern> {
-        // The parts joined since the last wrapping element.
-        let mut parts: Vec<GraphPattern> = Vec::new();
+    /// A group's elements, up to its end or up to its first BIND or LATERAL, which it returns:
+    /// the rest of the group is then read by [`Self::group_parts_scoped`], so a group without
+    /// either carries none of their scope checks.
+    fn group_parts(
+        &mut self,
+        levels: &mut usize,
+        group: &mut Group,
+    ) -> ParseResult<Option<Element>> {
+        let Group { parts, g, filters } = group;
         if self.at_triples_start() {
             parts.extend(bgp_elements(self.triples_block()?));
         }
-        let mut g = GraphPattern::default();
-        // A group's filters, joined by `&&` as a balanced tree (as a chain of `&&` is).
-        let mut filters: Vec<Expression> = Vec::new();
         while !matches!(self.peek(), Some(b'}') | None) {
-            let element = self.graph_pattern_not_triples()?;
+            match self.graph_pattern_not_triples()? {
+                Element::Optional(p, expression) => {
+                    self.wrap(levels, parts, g)?;
+                    *g = GraphPattern::LeftJoin {
+                        left: Box::new(take(g)),
+                        right: Box::new(p),
+                        expression,
+                    };
+                }
+                Element::Minus(p) => {
+                    self.wrap(levels, parts, g)?;
+                    *g = GraphPattern::Minus {
+                        left: Box::new(take(g)),
+                        right: Box::new(p),
+                    };
+                }
+                Element::Filter(expr) => filters.push(expr),
+                Element::Other(p) => parts.push(p),
+                first @ (Element::Bind(..) | Element::Lateral(_)) => return Ok(Some(first)),
+            }
+            self.eat(".");
+            if self.at_triples_start() {
+                // Element by element: a block's triples continue the basic graph pattern
+                // before it (a FILTER between them doesn't end it, and a blank node label
+                // may span it), also when the block holds paths (found by fuzzing,
+                // `nrese-fuzz`: printed, `Join(g, Join(bgp, path))` became a group of its own,
+                // across which the label was refused).
+                parts.extend(bgp_elements(self.triples_block()?));
+            }
+        }
+        Ok(None)
+    }
+
+    /// An OPTIONAL's or MINUS's wrapping of everything before it in the group: the parts
+    /// joined into the group so far, a nesting level counted.
+    #[inline(always)]
+    fn wrap(
+        &mut self,
+        levels: &mut usize,
+        parts: &mut Vec<GraphPattern>,
+        g: &mut GraphPattern,
+    ) -> ParseResult<()> {
+        parts.insert(0, take(g));
+        *g = GraphPattern::join_all(take(parts));
+        self.enter()?;
+        *levels += 1;
+        Ok(())
+    }
+
+    /// The rest of a group from its first BIND or LATERAL (`first`) on, with the state of the
+    /// checks of their scope ([`InScope`]). Before the first check that state holds nothing, so
+    /// it starts here. Kept out of line, so that a group without BIND or LATERAL doesn't carry
+    /// it.
+    #[inline(never)]
+    fn group_parts_scoped(
+        &mut self,
+        levels: &mut usize,
+        group: Group,
+        first: Element,
+    ) -> ParseResult<GraphPattern> {
+        let Group {
+            mut parts,
+            mut g,
+            mut filters,
+        } = group;
+        let mut in_scope = InScope::default();
+        let mut next = Some(first);
+        loop {
+            let element = match next.take() {
+                Some(element) => element,
+                None => {
+                    if matches!(self.peek(), Some(b'}') | None) {
+                        break;
+                    }
+                    self.graph_pattern_not_triples()?
+                }
+            };
             if !matches!(element, Element::Filter(_) | Element::Other(_)) {
+                in_scope.enters(self, &parts)?;
                 parts.insert(0, take(&mut g));
                 g = GraphPattern::join_all(take(&mut parts));
+                // A BIND right after another is one more binding of its `Extend`.
                 let continued = matches!(element, Element::Bind(..))
                     && matches!(g, GraphPattern::Extend { .. });
                 if !continued {
@@ -112,6 +272,7 @@ impl<'a> Parser<'a> {
             }
             match element {
                 Element::Optional(p, expression) => {
+                    in_scope.enters(self, std::slice::from_ref(&p))?;
                     g = GraphPattern::LeftJoin {
                         left: Box::new(g),
                         right: Box::new(p),
@@ -121,13 +282,12 @@ impl<'a> Parser<'a> {
                 Element::Lateral(p) => {
                     let mut defined = HashSet::new();
                     defined_variables(&p, &mut defined);
-                    let mut overridden = false;
-                    g.on_in_scope_variable(|v| overridden |= defined.contains(v));
-                    if overridden {
+                    if in_scope.binds(self, &g, |v| defined.contains(v), defined.iter().copied())? {
                         return Err(self.error(
                             "the right side of LATERAL assigns a variable already bound on its left",
                         ));
                     }
+                    in_scope.enters(self, std::slice::from_ref(&p))?;
                     g = GraphPattern::Lateral {
                         left: Box::new(g),
                         right: Box::new(p),
@@ -140,13 +300,12 @@ impl<'a> Parser<'a> {
                     };
                 }
                 Element::Bind(expression, variable) => {
-                    let mut bound = false;
-                    g.on_in_scope_variable(|v| bound |= *v == variable);
-                    if bound {
+                    if in_scope.binds(self, &g, |v| *v == variable, [&variable])? {
                         return Err(self.error(format!(
                             "BIND assigns {variable}, which the group already binds"
                         )));
                     }
+                    in_scope.add(self, &variable)?;
                     g = take(&mut g).extend(variable, expression);
                 }
                 Element::Filter(expr) => filters.push(expr),
@@ -154,24 +313,10 @@ impl<'a> Parser<'a> {
             }
             self.eat(".");
             if self.at_triples_start() {
-                // Element by element: a block's triples continue the basic graph pattern
-                // before it (a FILTER between them doesn't end it, and a blank node label
-                // may span it), also when the block holds paths (found by fuzzing,
-                // `nrese-fuzz`: printed, `Join(g, Join(bgp, path))` became a group of its own,
-                // across which the label was refused).
                 parts.extend(bgp_elements(self.triples_block()?));
             }
         }
-        parts.insert(0, g);
-        let g = GraphPattern::join_all(parts);
-        let filter = Expression::balanced(filters, Expression::And);
-        Ok(match filter {
-            Some(expr) => GraphPattern::Filter {
-                expr,
-                inner: Box::new(g),
-            },
-            None => g,
-        })
+        Ok(Group { parts, g, filters }.end())
     }
 
     fn graph_pattern_not_triples(&mut self) -> ParseResult<Element> {
@@ -479,7 +624,7 @@ impl<'a> Parser<'a> {
         let node = if self.eat("[") {
             let properties = self.property_list(paths, true)?;
             self.expect("]")?;
-            let node = TermPattern::from(self.fresh_blank_node());
+            let node = TermPattern::from(self.fresh_blank_node()?);
             let mut patterns = properties.patterns;
             self.add_properties(node.clone(), properties.focus, &mut patterns)?;
             Focused {
@@ -499,7 +644,7 @@ impl<'a> Parser<'a> {
             let mut patterns = Vec::new();
             let mut list = TermPattern::from(rdf::NIL.into_owned());
             for member in members.into_iter().rev() {
-                let node = TermPattern::from(self.fresh_blank_node());
+                let node = TermPattern::from(self.fresh_blank_node()?);
                 patterns.push(TripleOrPath::Triple(TriplePattern::new(
                     node.clone(),
                     rdf::FIRST.into_owned(),
@@ -618,7 +763,7 @@ impl<'a> Parser<'a> {
         let reifier = if self.looking_at("~") {
             self.reifier()?
         } else {
-            self.fresh_blank_node().into()
+            self.fresh_blank_node()?.into()
         };
         self.expect(">>")?;
         self.leave();
@@ -666,7 +811,7 @@ impl<'a> Parser<'a> {
         if let Some(node) = self.try_blank_node()? {
             return Ok(node.into());
         }
-        Ok(self.fresh_blank_node().into())
+        Ok(self.fresh_blank_node()?.into())
     }
 
     /// `Annotation(Path)`: reifiers and `{| … |}` blocks after an object.
@@ -680,7 +825,7 @@ impl<'a> Parser<'a> {
                 self.reifier()?
             } else if self.looking_at("{|") {
                 self.require_sparql_12("annotations")?;
-                self.fresh_blank_node().into()
+                self.fresh_blank_node()?.into()
             } else {
                 return Ok(out);
             };
@@ -751,7 +896,7 @@ impl<'a> Parser<'a> {
                 for (i, step) in steps.into_iter().enumerate() {
                     let to = match i == last {
                         true => end.take().expect("the last step ends at the object"),
-                        false => TermPattern::from(self.fresh_blank_node()),
+                        false => TermPattern::from(self.fresh_blank_node()?),
                     };
                     self.add_path(
                         from,
@@ -892,9 +1037,10 @@ impl<'a> Parser<'a> {
         }
         self.expect("(")?;
         let mut variables = Vec::new();
+        let mut seen = VariableHashes::default();
         while !self.eat(")") {
             let variable = self.variable()?;
-            if variables.contains(&variable) {
+            if !seen.add(self, &variable)? && variables.contains(&variable) {
                 return Err(self.error_at(start, format!("{variable} twice in VALUES")));
             }
             variables.push(variable);
@@ -1074,6 +1220,38 @@ fn bgp_elements(patterns: Vec<TripleOrPath>) -> Vec<GraphPattern> {
     elements
 }
 
+/// A group as it is read ([`Parser::group_parts`]).
+#[derive(Default)]
+struct Group {
+    /// The parts joined since the last wrapping element.
+    parts: Vec<GraphPattern>,
+    /// The group up to the last wrapping element.
+    g: GraphPattern,
+    /// The group's filters, joined by `&&` as a balanced tree (as a chain of `&&` is).
+    filters: Vec<Expression>,
+}
+
+impl Group {
+    /// The group at its end: `g` and the parts after it joined, under the group's filters.
+    #[inline(always)]
+    fn end(self) -> GraphPattern {
+        let Self {
+            mut parts,
+            g,
+            filters,
+        } = self;
+        parts.insert(0, g);
+        let g = GraphPattern::join_all(parts);
+        match Expression::balanced(filters, Expression::And) {
+            Some(expr) => GraphPattern::Filter {
+                expr,
+                inner: Box::new(g),
+            },
+            None => g,
+        }
+    }
+}
+
 /// `Join`, dropping empty basic graph patterns and merging adjacent ones
 /// ([`GraphPattern::join_all`]).
 pub(super) fn new_join(left: GraphPattern, right: GraphPattern) -> GraphPattern {
@@ -1110,13 +1288,13 @@ fn defined_variables<'p>(pattern: &'p GraphPattern, set: &mut HashSet<&'p Variab
             }
             let mut inner_set = HashSet::new();
             defined_variables(inner, &mut inner_set);
-            set.extend(inner_set.into_iter().filter(|v| variables.contains(v)));
+            set.extend(variables.iter().filter(|v| inner_set.contains(v)));
         }
         GraphPattern::Values { variables, .. } => set.extend(variables),
         GraphPattern::Project { variables, inner } => {
             let mut inner_set = HashSet::new();
             defined_variables(inner, &mut inner_set);
-            set.extend(inner_set.into_iter().filter(|v| variables.contains(v)));
+            set.extend(variables.iter().filter(|v| inner_set.contains(v)));
         }
         GraphPattern::Graph { inner, .. }
         | GraphPattern::Service { inner, .. }

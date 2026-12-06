@@ -330,7 +330,7 @@ impl<'a> Parser<'a> {
                 let save = self.pos;
                 self.pos += 1;
                 if self.eat("]") {
-                    return Ok(Some(self.fresh_blank_node()));
+                    return Ok(Some(self.fresh_blank_node()?));
                 }
                 self.pos = save;
                 return Ok(None);
