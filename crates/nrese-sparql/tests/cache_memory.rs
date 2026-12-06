@@ -3,19 +3,72 @@
 //! parts the queries offer it; and its own count is honest (not far above what it holds,
 //! which would waste the budget). Measured with a counting allocator, so this file is a
 //! test binary of its own.
+//!
+//! What the cache holds is what dropping it frees, counted on the thread that drops it:
+//! other threads (the engine's background maintenance, the query pool) allocate and free
+//! meanwhile, and a count over the whole process would hold their work too. The counts are
+//! the bytes the layouts request, so they are the same on every platform and allocator.
 
+use std::alloc::{GlobalAlloc, Layout, System};
+use std::cell::Cell;
 use std::sync::Arc;
 
 use nrese_engine::{Engine, EngineConfig};
-use nrese_exec::heap;
 use nrese_rdf::{GraphName, Literal, NamedNode, Quad};
 use nrese_sparql::{
     CachedOutput, QueryOptions, ResultCache, cached_output, evaluate_query, write_results,
 };
 use nrese_sparql_syntax::SparqlParser;
 
+/// The system allocator, counting per thread the bytes it allocated beyond those it freed.
+struct PerThread;
+
+thread_local! {
+    // Constant and without a destructor: the allocator may read it at any time.
+    static NET: Cell<isize> = const { Cell::new(0) };
+}
+
+fn count(bytes: isize) {
+    let _ = NET.try_with(|net| net.set(net.get() + bytes));
+}
+
+// SAFETY: every call is forwarded unchanged to `System`; the counter only observes.
+unsafe impl GlobalAlloc for PerThread {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        count(layout.size() as isize);
+        // SAFETY: forwarded unchanged; the caller upholds `alloc`'s contract.
+        unsafe { System.alloc(layout) }
+    }
+
+    unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+        count(layout.size() as isize);
+        // SAFETY: forwarded unchanged; the caller upholds `alloc_zeroed`'s contract.
+        unsafe { System.alloc_zeroed(layout) }
+    }
+
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        count(-(layout.size() as isize));
+        // SAFETY: `ptr` came from this allocator with `layout`, as the caller guarantees.
+        unsafe { System.dealloc(ptr, layout) }
+    }
+
+    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+        count(new_size as isize - layout.size() as isize);
+        // SAFETY: forwarded unchanged; the caller upholds `realloc`'s contract.
+        unsafe { System.realloc(ptr, layout, new_size) }
+    }
+}
+
 #[global_allocator]
-static ALLOCATOR: heap::Counting<std::alloc::System> = heap::Counting(std::alloc::System);
+static ALLOCATOR: PerThread = PerThread;
+
+/// The heap `cache` held: what dropping it frees on this thread, beyond what that allocates.
+fn held_by(cache: Arc<ResultCache>) -> usize {
+    assert_eq!(Arc::strong_count(&cache), 1, "caller cache aliases dropped");
+    let before = NET.with(Cell::get);
+    drop(cache);
+    usize::try_from(before - NET.with(Cell::get)).expect("a drop frees what it allocates")
+}
 
 const EX: &str = "http://example.org/";
 
@@ -65,12 +118,8 @@ fn queries() -> Vec<String> {
     queries
 }
 
-/// The tests of this binary one at a time: the allocator counts the whole process.
-static HEAP: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
 #[test]
 fn the_result_cache_holds_no_more_heap_than_its_budget() {
-    let _serial = HEAP.lock().unwrap_or_else(|p| p.into_inner());
     let engine = engine();
     let snapshot = engine.snapshot();
     let queries: Vec<_> = queries()
@@ -109,9 +158,7 @@ fn the_result_cache_holds_no_more_heap_than_its_budget() {
         assert!(stats.stored > 0 && stats.hits > 0, "{stats:?}");
         assert!(stats.answers > 0, "{stats:?}");
         assert!(stats.bytes <= budget, "{stats:?}");
-        let with = heap::live();
-        drop(cache);
-        let held = with - heap::live();
+        let held = held_by(cache);
         assert!(
             held <= budget,
             "the cache held {held} bytes of heap over a budget of {budget}: {stats:?}"
@@ -134,7 +181,6 @@ fn the_result_cache_holds_no_more_heap_than_its_budget() {
 /// anew, hold no more heap after they are hit than before.
 #[test]
 fn equal_context_output_hits_stay_within_the_cache_budget() {
-    let _serial = HEAP.lock().unwrap_or_else(|p| p.into_inner());
     let engine = Engine::new(EngineConfig::default()).unwrap();
     let snapshot = engine.snapshot();
     let query = SparqlParser::new()
@@ -192,10 +238,7 @@ fn equal_context_output_hits_stay_within_the_cache_budget() {
         assert_eq!((stats.entries, stats.answers, stats.stored), (4, 4, 4));
         assert_eq!(stats.hits, if rehit { 4 } else { 0 });
         assert!(stats.bytes <= budget, "{stats:?}");
-        assert_eq!(Arc::strong_count(&cache), 1, "caller cache aliases dropped");
-        let with = heap::live();
-        drop(cache);
-        let held = with - heap::live();
+        let held = held_by(cache);
         assert!(
             held <= budget,
             "hit {rehit}: the cache held {held} bytes of heap over a budget of {budget}: {stats:?}"
