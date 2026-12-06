@@ -68,11 +68,15 @@ fn engine() -> Engine {
     engine
 }
 
-fn rows(engine: &Engine, query: &str, options: &QueryOptions) -> Vec<Vec<String>> {
+fn parsed(query: &str) -> nrese_sparql_syntax::Query {
     let text = format!("{PREFIXES}{query}");
-    let query = SparqlParser::new()
+    SparqlParser::new()
         .parse_query(&text)
-        .unwrap_or_else(|e| panic!("{e}: {text}"));
+        .unwrap_or_else(|e| panic!("{e}: {text}"))
+}
+
+fn rows(engine: &Engine, query: &str, options: &QueryOptions) -> Vec<Vec<String>> {
+    let query = parsed(query);
     let snapshot = engine.snapshot();
     let QueryResults::Solutions(solutions) = evaluate_query(&snapshot, &query, options).unwrap()
     else {
@@ -215,6 +219,172 @@ fn the_rest_of_the_query_chooses_the_candidates() {
     assert_eq!(similar.len(), 2, "{similar:?}");
     assert_eq!(similar[0], ["item/0", "item/1"].map(str::to_owned).to_vec());
     assert_eq!(similar[1][0], "item/18");
+}
+
+/// Spec: a search whose joined pattern is large goes first and probes that pattern per hit,
+/// whatever stands before it in the group, another search included: the nearest vectors
+/// are not monotone under a join, so a later search is not narrowed to the rows bound
+/// before it. Items on a circle, the odd ones allowed; near the query vector the nearest of
+/// all is not allowed. One search among the allowed items finds the nearest allowed one; a
+/// second search beside it probes the first search's own answer, which the allowed items
+/// don't hold, and finds none, as when it stood first.
+#[test]
+fn a_later_search_probes_the_group_as_a_first_one_does() {
+    let engine = circle();
+    let near = near(72.5);
+    let allowed = |searches: usize| {
+        let search = format!("SERVICE nrv:search {{ ?v nrv:near {near} ; nrv:k 1 }} ");
+        rows(
+            &engine,
+            &format!(
+                "SELECT ?item WHERE {{ ?item ex:kind ex:allowed ; ex:embedding ?v . {} }}",
+                search.repeat(searches)
+            ),
+            &QueryOptions::default(),
+        )
+    };
+    assert_eq!(allowed(1), [vec!["item/21".to_owned()]]);
+    assert_eq!(allowed(2), Vec::<Vec<String>>::new());
+}
+
+/// Items on a circle, evenly apart; the odd ones are of kind `allowed`.
+fn circle() -> Engine {
+    let engine = Engine::new(EngineConfig::default()).unwrap();
+    let mut tx = engine.transaction();
+    for i in 0..100 {
+        let angle = (i as f32 * 3.6).to_radians();
+        let item = ex(&format!("item/{i}"));
+        tx.insert(
+            Quad::new(
+                item.clone(),
+                ex("embedding"),
+                vector(&[angle.cos(), angle.sin()]),
+                GraphName::DefaultGraph,
+            )
+            .as_ref(),
+        );
+        let kind = if i % 2 == 1 { "allowed" } else { "other" };
+        tx.insert(Quad::new(item, ex("kind"), ex(kind), GraphName::DefaultGraph).as_ref());
+    }
+    tx.commit().unwrap();
+    engine
+}
+
+/// The allowed items `searches` (one per line, each a search's own pattern) find, one after
+/// another beside the pattern, the query vector `?q` that of `item/1`.
+fn found_beside(engine: &Engine, searches: &[String]) -> Vec<Vec<String>> {
+    let searches: String = searches
+        .iter()
+        .map(|search| format!("SERVICE nrv:search {{ {search} }} "))
+        .collect();
+    rows(
+        engine,
+        &format!(
+            "SELECT ?item WHERE {{ <http://example.com/item/1> ex:embedding ?q . \
+             ?item ex:kind ex:allowed ; ex:embedding ?v . {searches}}}"
+        ),
+        &QueryOptions::default(),
+    )
+}
+
+/// Spec: a search beside a pattern that binds few rows is given those rows: its nearest
+/// are those among the rows' vectors, and a search after it is given the rows it kept. The
+/// nearest allowed item to `item/1` is `item/1` itself, to 72.5 degrees `item/21`; each
+/// search after the first keeps the one item the first kept.
+#[test]
+fn sibling_searches_given_the_rows_find_among_them() {
+    let engine = circle();
+    let by_q = "?v nrv:near ?q ; nrv:k 1".to_owned();
+    let by_vector = format!("?v nrv:near {} ; nrv:k 1", near(72.5));
+    let item = |name: &str| vec![vec![name.to_owned()]];
+    for n in 1..=3 {
+        assert_eq!(
+            found_beside(&engine, &vec![by_q.clone(); n]),
+            item("item/1")
+        );
+    }
+    assert_eq!(
+        found_beside(&engine, &[by_q.clone(), by_vector.clone()]),
+        item("item/1")
+    );
+    assert_eq!(found_beside(&engine, &[by_vector, by_q]), item("item/21"));
+}
+
+/// Spec: a group's last SERVICE is joined to the rest beside it, and that rest is a group
+/// of its own, its nested joins flattened: a search in a nested join is then one of the
+/// group's, after those written before it. Two items beside two searches, the first
+/// nearest to `item/1`, the second, in a join of its own, nearest to `item/21`: the first
+/// keeps `item/1`, and the second, given that row, keeps it. The group is the body of a
+/// FILTER EXISTS, which is evaluated as it stands, under a filter that keeps `item/1`: it
+/// exists. Had the second search gone first, it would have kept `item/21`, and the filter
+/// nothing. No text writes a join in a join (the parser flattens a group's groups into
+/// it); the algebra does.
+#[test]
+fn a_search_in_a_nested_join_follows_those_before_it() {
+    use nrese_sparql_syntax::algebra::{Expression, GraphPattern};
+    let engine = circle();
+    let mut query = parsed(&format!(
+        "ASK {{ FILTER EXISTS {{ VALUES ?item {{ <http://example.com/item/1> <http://example.com/item/21> }} \
+         ?item ex:embedding ?v . \
+         SERVICE nrv:search {{ ?v nrv:near {} ; nrv:k 1 ; nrv:exact true }} \
+         SERVICE nrv:search {{ ?v nrv:near {} ; nrv:k 1 ; nrv:exact true }} \
+         SERVICE SILENT ?endpoint {{ }} \
+         FILTER(?item = <http://example.com/item/1>) }} }}",
+        near(3.6),
+        near(75.6)
+    ));
+    let nrese_sparql_syntax::Query::Ask { pattern, .. } = &mut query else {
+        panic!("an ASK")
+    };
+    let GraphPattern::Project { inner, .. } = pattern else {
+        panic!("a projection: {pattern:?}")
+    };
+    let GraphPattern::Filter {
+        expr: Expression::Exists(body),
+        ..
+    } = &mut **inner
+    else {
+        panic!("a FILTER EXISTS: {inner:?}")
+    };
+    let GraphPattern::Filter { inner, .. } = &mut **body else {
+        panic!("a filter in the EXISTS: {body:?}")
+    };
+    let GraphPattern::Join { inputs } = &mut **inner else {
+        panic!("a join: {inner:?}")
+    };
+    let [values, bgp, first, second, silent] = std::mem::take(inputs)
+        .try_into()
+        .unwrap_or_else(|inputs| panic!("five inputs: {inputs:?}"));
+    assert!(matches!(values, GraphPattern::Values { .. }), "{values:?}");
+    assert!(matches!(bgp, GraphPattern::Bgp { .. }), "{bgp:?}");
+    *inputs = vec![
+        values,
+        first,
+        GraphPattern::Join {
+            inputs: vec![bgp, second],
+        },
+        silent,
+    ];
+    let snapshot = engine.snapshot();
+    let answer = evaluate_query(&snapshot, &query, &QueryOptions::default()).unwrap();
+    assert!(matches!(answer, QueryResults::Boolean(true)), "{answer:?}");
+}
+
+/// Spec: sibling searches in one group are a sequence, not nesting: each is given what is
+/// bound before it, and many of them answer on a small stack as one does.
+#[test]
+fn sibling_searches_answer_in_constant_stack() {
+    let engine = circle();
+    let searches = vec!["?v nrv:near ?q ; nrv:k 1".to_owned(); 1_000];
+    let found = std::thread::scope(|scope| {
+        std::thread::Builder::new()
+            .stack_size(512 << 10)
+            .spawn_scoped(scope, || found_beside(&engine, &searches))
+            .expect("a thread")
+            .join()
+            .expect("no panic")
+    });
+    assert_eq!(found, [vec!["item/1".to_owned()]]);
 }
 
 #[test]

@@ -2566,36 +2566,7 @@ impl<'a> Context<'a> {
                     .iter()
                     .any(|input| matches!(input, GraphPattern::Service { .. })) =>
             {
-                // The last SERVICE gets what the other inputs bind, joined.
-                let at = inputs
-                    .iter()
-                    .rposition(|input| matches!(input, GraphPattern::Service { .. }))
-                    .expect("matched above");
-                let GraphPattern::Service {
-                    name,
-                    inner,
-                    silent,
-                } = &inputs[at]
-                else {
-                    unreachable!("matched above")
-                };
-                let mut others: Vec<GraphPattern> = inputs
-                    .iter()
-                    .enumerate()
-                    .filter(|&(i, _)| i != at)
-                    .map(|(_, input)| input.clone())
-                    .collect();
-                // As written, the groups stay apart (`join_all` flattens and merges them).
-                let local = match (self.as_written, others.len()) {
-                    (true, 1) => others.remove(0),
-                    (true, 2..) => GraphPattern::Join { inputs: others },
-                    _ => GraphPattern::join_all(others),
-                };
-                if vectors::is_search(name) {
-                    return self.vector_join(&local, inner);
-                }
-                let bound = self.eval(&local)?;
-                self.service_attached(name, inner, *silent, bound, federation::Attach::Join)
+                self.service_join(inputs)
             }
             GraphPattern::LeftJoin {
                 left,

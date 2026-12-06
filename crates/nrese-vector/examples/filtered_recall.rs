@@ -23,7 +23,7 @@ impl Rng {
 const K: usize = 10;
 const KINDS: u64 = 10;
 
-/// The SPARQL probe-first loop (`vector_join` → `nearest`): unfiltered rounds of k, 4k,
+/// The SPARQL probe-first loop (`vector_probe` → `nearest`): unfiltered rounds of k, 4k,
 /// 16k … with a beam of max(ef, k) widened by `1 / share`, the filter applied to the hits,
 /// stopping once K are accepted.
 fn probe_first(
