@@ -749,19 +749,26 @@ impl Shared {
                 return;
             }
         };
-        let covered = |stack: Stack, current: &Version| {
+        // The runs the checkpoint was written from, where the current stack still starts with
+        // them in the layout the file holds. An empty capture covers no runs, so it cannot
+        // replace data committed while the checkpoint is written.
+        let covered = |stack: Stack, current: &Version, mapped: &IndexVersion| {
             let runs = written.version().stack(stack).runs();
-            let now = current.stack(stack).runs();
-            (now.len() >= runs.len() && runs.iter().zip(now).all(|(a, b)| Arc::ptr_eq(a, b)))
-                .then_some(runs.len())
+            let now = current.stack(stack);
+            (!runs.is_empty()
+                && mapped.layout() == now.layout()
+                && now.runs().len() >= runs.len()
+                && runs.iter().zip(now.runs()).all(|(a, b)| Arc::ptr_eq(a, b)))
+            .then_some(runs.len())
         };
         {
             let _compaction = self.versions.compaction_slot.lock();
             self.versions.publish(|current| {
-                let index = |stack: Stack, mapped: &IndexVersion| match covered(stack, current) {
-                    Some(runs) => current.stack(stack).with_base(runs, mapped),
-                    None => current.stack(stack).clone(),
-                };
+                let index =
+                    |stack: Stack, mapped: &IndexVersion| match covered(stack, current, mapped) {
+                        Some(runs) => current.stack(stack).with_base(runs, mapped),
+                        None => current.stack(stack).clone(),
+                    };
                 let data = current.data_with_stacks(
                     index(Stack::Asserted, &asserted),
                     index(Stack::Inferred, &inferred),
