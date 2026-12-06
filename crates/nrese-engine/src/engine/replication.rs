@@ -927,6 +927,136 @@ mod tests {
         assert!(wrong.is_empty(), "{wrong:#?}");
     }
 
+    /// Spec: a batch whose keys aren't what a log holds is refused as such
+    /// (`EngineError::Corruption`, an error retried) also where its first record starts the
+    /// dictionary somewhere other than the replica's published end: every check of a key that
+    /// doesn't depend on the replica comes before that comparison. A malformed key, a key
+    /// twice, a triple term naming a later entry or one of another kind, a key without its
+    /// separator, a chain of triple terms within the batch nesting past the ceiling
+    /// (`nrese_rdf::MAX_TRIPLE_TERM_DEPTH`). The replica's revision and dictionary stay as
+    /// they were. Guard (passes before the change too): the same batch with its keys as the
+    /// log has them is a mismatch. Every row is checked.
+    #[test]
+    fn a_batch_with_a_malformed_key_is_corruption_where_its_boundary_differs_too() {
+        use crate::{TermId, TermKind};
+        let (primary, image) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let batch = primary_and_image(primary.path(), image.path());
+        // Every record one entry further on: the first starts past the replica's end.
+        let shifted = |edit: &dyn Fn(&mut Vec<super::CommitRecord>)| {
+            let mut records = decoded(&batch.frames);
+            for record in &mut records {
+                record.dictionary_start += 1;
+            }
+            edit(&mut records);
+            encoded(&records)
+        };
+        let start = decoded(&batch.frames)[0].dictionary_start + 1;
+        let triple_of = |ids: [TermId; 3]| {
+            let mut key = Vec::new();
+            crate::term::dictionary::triple_key(ids, &mut key);
+            key
+        };
+        let iri = TermId::new(TermKind::Iri, 0);
+        let triple = |object: u64| triple_of([iri, iri, TermId::new(TermKind::Triple, object)]);
+        // One record holding a chain of triple terms, each the next one's object: the last
+        // one deeper than the ceiling by one.
+        let deep = shifted(&|records| {
+            records.truncate(1);
+            records[0].keys = (0..=nrese_rdf::MAX_TRIPLE_TERM_DEPTH as u64)
+                .map(|at| match at {
+                    0 => triple_of([iri, iri, iri]),
+                    _ => triple(start + at - 1),
+                })
+                .collect();
+        });
+        let three = super::LogExpectation {
+            after: 1,
+            records: 3,
+            last: 4,
+            terms: None,
+        };
+        let one = super::LogExpectation {
+            records: 1,
+            last: 2,
+            ..three
+        };
+        let rows: [(&str, Vec<u8>, &super::LogExpectation); 8] = [
+            (
+                "a malformed key",
+                shifted(&|records| records[1].keys[0] = vec![0xff]),
+                &three,
+            ),
+            (
+                "a key twice in the answer",
+                shifted(&|records| records[1].keys[0] = records[0].keys[0].clone()),
+                &three,
+            ),
+            (
+                "a triple term naming a later entry",
+                shifted(&|records| records[0].keys[0] = triple(start + 2)),
+                &three,
+            ),
+            (
+                "a triple term whose object in the answer isn't one",
+                shifted(&|records| records[1].keys[0] = triple(start)),
+                &three,
+            ),
+            (
+                "a triple term whose subject in the answer is another kind's",
+                shifted(&|records| {
+                    records[1].keys[0] =
+                        triple_of([TermId::new(TermKind::BlankNode, start), iri, iri]);
+                }),
+                &three,
+            ),
+            (
+                "a triple term whose object, not a triple term, names a later entry",
+                shifted(&|records| {
+                    records[0].keys[0] =
+                        triple_of([iri, iri, TermId::new(TermKind::Iri, start + 2)]);
+                }),
+                &three,
+            ),
+            (
+                "a language-tagged key without its separator",
+                shifted(&|records| records[1].keys[0] = b"Len".to_vec()),
+                &three,
+            ),
+            (
+                "a chain of triple terms nesting past the ceiling",
+                deep,
+                &one,
+            ),
+        ];
+        let stop = nrese_exec::stop::StopSource::none();
+        // The answer applied to a copy of the image in `dir`: its result, and how the
+        // replica's revision and dictionary changed if they did.
+        let apply = |dir: &str, frames: &[u8], expected: &super::LogExpectation| {
+            let dir = primary.path().join(dir);
+            copy_dir(image.path(), &dir);
+            let replica = Engine::open(&dir, durable()).unwrap();
+            let before = (replica.stats().revision, replica.stats().dictionary.terms);
+            let result = replica.apply_log(frames, expected, &stop);
+            let after = (replica.stats().revision, replica.stats().dictionary.terms);
+            let changed = (after != before).then(|| format!("{before:?} became {after:?}"));
+            (result, changed)
+        };
+        let mut wrong = Vec::new();
+        for (index, (row, frames, expected)) in rows.iter().enumerate() {
+            let (result, changed) = apply(&format!("replica-{index}"), frames, expected);
+            if !matches!(result, Err(EngineError::Corruption(_))) {
+                wrong.push(format!("{row}: {result:?}"));
+            }
+            wrong.extend(changed.map(|changed| format!("{row}: {changed}")));
+        }
+        let (guard, changed) = apply("replica-guard", &shifted(&|_| {}), &three);
+        if !matches!(guard, Err(EngineError::LogMismatch(_))) {
+            wrong.push(format!("the boundary alone: {guard:?}"));
+        }
+        wrong.extend(changed.map(|changed| format!("the boundary alone: {changed}")));
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
     /// A stopped batch's unpublished tail stays unpublished: records 2 to 4
     /// stopped before 3, then record 3 alone applied, checkpointed and reopened, hold the
     /// dictionary of a replica that applied 2 and 3 without a stop: none of record 4's
