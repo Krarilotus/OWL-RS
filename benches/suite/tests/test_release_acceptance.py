@@ -279,6 +279,65 @@ class KnownOpenFaults(Scratch):
         self.assertEqual(done.returncode, 1, f"SPEC known-full-correctness: no list\n{done.stdout}{done.stderr}")
 
 
+class StackPass(Scratch):
+    """The Windows stack guard (scripts/check.sh stack, a fleet job of its own) binds by its pass record:
+    a line `stack <tree> ... fleet | <commit> <job>@<host> ...` in <git-common-dir>/nrese-gate-passed,
+    which only check.sh writes (scripts/lib/gate-key.sh)."""
+
+    TIER = {"scripts/check.sh": 'case $mode in\n  stack)\n    stack_guard\n    ;;\nesac\n'}
+
+    def record(self, line: str) -> None:
+        with (self.repo.path / ".git" / "nrese-gate-passed").open("a", encoding="utf-8", newline="\n") as f:
+            f.write(line + "\n")
+
+    @staticmethod
+    def key(tree: str, fleet: str = " fleet") -> str:
+        return f"stack {tree} {'e' * 40} {IDENTITY} python=0123456789ab{fleet}"
+
+    @staticmethod
+    def stack_line(stdout: str) -> str | None:
+        return next((line for line in stdout.splitlines() if line.startswith("Stack guard")), None)
+
+    def test_without_a_fleet_pass_for_the_candidate_s_tree_the_verdict_is_not_passed(self):
+        # Spec (the suite lead's settled form): a candidate whose scripts/check.sh has the stack tier is NOT
+        # PASSED unless the pass record holds a `stack` line for its tree that ends its key with `fleet`; the
+        # verdict names the command that makes the pass. Everything else as a passing verdict's (UNDECIDED).
+        a = self.repo.commit(message="candidate A", files=self.TIER)
+        b = self.repo.commit(policy="# another tree\n", message="candidate B", files=self.TIER)
+        for name, line in (("no record", None),
+                           ("another tree's", f"{self.key(self.repo.tree(b))} | {b} fleet:gate-stack-b@shared-a cpu=x"),
+                           ("not a fleet pass", f"{self.key(self.repo.tree(a), '')} | {a} by hand")):
+            with self.subTest(name):
+                (self.repo.path / ".git" / "nrese-gate-passed").unlink(missing_ok=True)
+                if line:
+                    self.record(line)
+                done = verdict(self.repo.path, a, rounds(a), *checks(a, self.repo.tree(a)))
+                self.assertEqual(done.returncode, 1, f"SPEC {name}: NOT PASSED\n{done.stdout}{done.stderr}")
+                self.assertIn(f"bash scripts/check.sh stack {a}", done.stdout)
+
+    def test_a_fleet_pass_of_the_tree_at_another_commit_counts_and_is_named(self):
+        # Spec: the binding is the tree and `fleet`: a pass checked at another commit of the candidate's tree
+        # (a merge that changed nothing) stands, and the verdict names that commit, its job and host, and
+        # says the commit is the one checked, of the candidate's tree.
+        a = self.repo.commit(message="candidate A", files=self.TIER)
+        merged = self.repo.same_tree(a)
+        self.record(f"{self.key(self.repo.tree(a))} | {merged} fleet:gate-stack-m@shared-a cpu=znver3")
+        done = verdict(self.repo.path, a, rounds(a), *checks(a, self.repo.tree(a)))
+        self.assertEqual((done.returncode, self.stack_line(done.stdout)),
+                         (UNDECIDED, f"Stack guard (Windows): passed on the fleet, fleet:gate-stack-m@shared-a "
+                                     f"cpu=znver3, checked at {merged[:12]} (a commit of the candidate's tree, "
+                                     f"not necessarily the candidate)"), done.stdout + done.stderr)
+
+    def test_a_candidate_without_the_stack_tier_needs_no_stack_pass(self):
+        # Spec: a candidate whose own scripts/check.sh has no `  stack)` line (check.sh stack refuses to check
+        # it) needs no stack pass, and the verdict says so in one line.
+        a = self.repo.commit(message="candidate A", files={"scripts/check.sh": "case $mode in\n  push)\n    ;;\nesac\n"})
+        done = verdict(self.repo.path, a, rounds(a), *checks(a, self.repo.tree(a)))
+        self.assertEqual((done.returncode, self.stack_line(done.stdout)),
+                         (UNDECIDED, "Stack guard (Windows): not required (the candidate's scripts/check.sh has no "
+                                     "stack tier)"), done.stdout + done.stderr)
+
+
 class EvidenceContract(Scratch):
     """A check binds as the run the candidate's tree requires (its kits, suites
     and guards), never by its own `passed`; the receipt proves that run."""
