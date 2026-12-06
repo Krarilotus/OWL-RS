@@ -7,7 +7,7 @@
 
 use nrese_rdf::{NamedNode, Variable};
 
-use super::{Aggregates, ParseResult, Parser};
+use super::{Aggregates, ParseResult, Parser, SCANNED};
 use crate::algebra::{AggregateExpression, AggregateFunction, Expression, Function};
 
 /// How many arguments a built-in function takes.
@@ -571,20 +571,29 @@ impl<'a> Parser<'a> {
             ));
         }
         let query = self.open_queries;
-        let hash = self.hash(&aggregate);
         let aggregates = match self.aggregates.last() {
-            Some((of, aggregates)) if *of == query => Some(aggregates),
+            Some((of, aggregates)) if *of == query => Some(&**aggregates),
             _ => None,
         };
-        let more = match aggregates {
-            Some(aggregates) => {
-                if let Some(variable) = aggregates.find(hash, &aggregate) {
-                    self.charge(variable.as_str().len())?;
-                    return Ok(variable.clone().into());
-                }
-                aggregates.room(self)?
+        // An indexed list is searched by hash, a short one by a scan.
+        let hash = aggregates
+            .filter(|aggregates| aggregates.indexed())
+            .map(|_| self.hash(&aggregate));
+        if let Some(variable) = aggregates.and_then(|aggregates| aggregates.find(hash, &aggregate))
+        {
+            self.charge(variable.as_str().len())?;
+            return Ok(variable.clone().into());
+        }
+        // A list this aggregate makes outgrow the scan is indexed: each aggregate's hash.
+        let mut hashes = smallvec::SmallVec::<[u64; SCANNED + 1]>::new();
+        let more = match (aggregates, hash) {
+            (Some(aggregates), Some(_)) => aggregates.room(self)?,
+            (Some(aggregates), None) if aggregates.list.len() == SCANNED => {
+                hashes.extend(aggregates.list.iter().map(|(_, a)| self.hash(a)));
+                hashes.push(self.hash(&aggregate));
+                Aggregates::first_room(self)?
             }
-            None => Aggregates::default().room(self)?,
+            _ => 0,
         };
         let variable: Variable = self.fresh_variable("agg")?;
         // A query's entry is made at its first aggregate.
@@ -592,7 +601,13 @@ impl<'a> Parser<'a> {
             self.aggregates.push((query, Box::default()));
         }
         if let Some((_, aggregates)) = self.aggregates.last_mut() {
-            aggregates.add(hash, variable.clone(), aggregate, more);
+            match hash {
+                Some(hash) => aggregates.add(hash, variable.clone(), aggregate, more),
+                None if !hashes.is_empty() => {
+                    aggregates.add_indexing(&hashes, variable.clone(), aggregate, more);
+                }
+                None => aggregates.list.push((variable.clone(), aggregate)),
+            }
         }
         Ok(variable.into())
     }

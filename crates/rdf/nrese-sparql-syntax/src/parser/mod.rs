@@ -325,24 +325,41 @@ impl From<IriParseError> for SparqlSyntaxError {
 
 pub(crate) type ParseResult<T> = Result<T, SparqlSyntaxError>;
 
+/// The aggregates a query's list holds that are found by a scan: an aggregate equal to one of
+/// a list this short is found by comparing it with each, as cheap as hashing it. A list that
+/// outgrows them is indexed by hash once, so the work stays linear in the aggregates.
+const SCANNED: usize = 8;
+
 /// The aggregates of a `SELECT`, each with its variable: an equal aggregate shares the
-/// variable. Each is held once, in the list; an aggregate is found by its hash
-/// ([`Parser::hash`]), then compared with those of that hash.
+/// variable. Each is held once, in the list. Up to [`SCANNED`], an aggregate is found by a
+/// scan of the list; past them, by its hash ([`Parser::hash`]), then compared with those of
+/// that hash.
 #[derive(Default)]
 struct Aggregates {
     list: Vec<(Variable, AggregateExpression)>,
-    /// The places in `list` of each hash's aggregates, in the list's order.
+    /// The places in `list` of each hash's aggregates, in the list's order: empty while the
+    /// list holds [`SCANNED`] or fewer, built as it outgrows them.
     by_hash: HashMap<u64, smallvec::SmallVec<[usize; 1]>, std::hash::BuildHasherDefault<Hashed>>,
 }
 
 impl Aggregates {
-    /// The first aggregate in the list equal to `aggregate`, whose hash is `hash`.
-    fn find(&self, hash: u64, aggregate: &AggregateExpression) -> Option<&Variable> {
-        let places = self.by_hash.get(&hash)?;
-        let i = places
-            .iter()
-            .copied()
-            .find(|&i| self.list[i].1 == *aggregate)?;
+    /// Whether an aggregate is found by its hash: the list has outgrown [`SCANNED`].
+    fn indexed(&self) -> bool {
+        self.list.len() > SCANNED
+    }
+
+    /// The first aggregate in the list equal to `aggregate`: by its hash, `hash`, in an indexed
+    /// list, by a scan in another.
+    fn find(&self, hash: Option<u64>, aggregate: &AggregateExpression) -> Option<&Variable> {
+        let i = match hash {
+            Some(hash) => self
+                .by_hash
+                .get(&hash)?
+                .iter()
+                .copied()
+                .find(|&i| self.list[i].1 == *aggregate)?,
+            None => self.list.iter().position(|(_, a)| a == aggregate)?,
+        };
         Some(&self.list[i].0)
     }
 
@@ -352,12 +369,38 @@ impl Aggregates {
         parser.room(self.by_hash.len(), self.by_hash.capacity(), entry)
     }
 
-    /// `aggregate`, whose hash is `hash`, added with its variable, the index first given room
-    /// for `more` hashes.
+    /// The room the index reserves as it is built, for the list's [`SCANNED`] and the one past
+    /// them: charged as [`Parser::room`] charges a table of [`SCANNED`] that grows.
+    fn first_room(parser: &Parser<'_>) -> ParseResult<usize> {
+        let entry = size_of::<(u64, smallvec::SmallVec<[usize; 1]>)>();
+        parser
+            .room(SCANNED, SCANNED, entry)
+            .map(|more| SCANNED + more)
+    }
+
+    /// `aggregate`, whose hash is `hash`, added with its variable to an indexed list, the index
+    /// first given room for `more` hashes.
     fn add(&mut self, hash: u64, variable: Variable, aggregate: AggregateExpression, more: usize) {
         self.by_hash.reserve(more);
         self.by_hash.entry(hash).or_default().push(self.list.len());
         self.list.push((variable, aggregate));
+    }
+
+    /// `aggregate` added with its variable to a list of [`SCANNED`], which it outgrows: the
+    /// index is built, given room for `more` hashes, of `hashes`, the hash of each aggregate
+    /// in the list and then `aggregate`'s.
+    fn add_indexing(
+        &mut self,
+        hashes: &[u64],
+        variable: Variable,
+        aggregate: AggregateExpression,
+        more: usize,
+    ) {
+        self.list.push((variable, aggregate));
+        self.by_hash.reserve(more);
+        for (i, &hash) in hashes.iter().enumerate() {
+            self.by_hash.entry(hash).or_default().push(i);
+        }
     }
 }
 
