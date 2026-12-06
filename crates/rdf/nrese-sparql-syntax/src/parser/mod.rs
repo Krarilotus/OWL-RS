@@ -13,6 +13,8 @@
 
 mod expr;
 mod lexical;
+#[cfg(test)]
+mod name_tests;
 mod pattern;
 mod query;
 
