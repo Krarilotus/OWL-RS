@@ -17,11 +17,10 @@ use nrese_rdf::{Literal, NamedNode, QuadRef};
 #[global_allocator]
 static ALLOCATOR: measure::Measured<std::alloc::System> = measure::Measured(std::alloc::System);
 
-#[path = "it/support.rs"]
-mod check_tier;
-
 /// A large space is searched through its graph and finds what the exact scan finds.
-/// By default, this test rounds the threaded build threshold up to a whole radius. With `NRESE_CHECK_TIER=nightly`, it uses 200 radii.
+/// In every tier, the threaded build threshold rounded up to a whole radius: the smallest
+/// space whose graph is built on a thread and searched, where a selective filter still takes
+/// the exact route.
 #[test]
 fn large_spaces_are_searched_through_a_graph() {
     if !measure::alone() {
@@ -38,11 +37,7 @@ fn large_spaces_are_searched_through_a_graph() {
     })
     .expect("engine");
     const POINTS_PER_RADIUS: usize = 360;
-    let points = if crate::check_tier::nightly() {
-        200
-    } else {
-        SYNC_BUILD.div_ceil(POINTS_PER_RADIUS)
-    } * POINTS_PER_RADIUS;
+    let points = SYNC_BUILD.div_ceil(POINTS_PER_RADIUS) * POINTS_PER_RADIUS;
     let mut tx = engine.transaction();
     for i in 0..points {
         let ring = i / POINTS_PER_RADIUS;
