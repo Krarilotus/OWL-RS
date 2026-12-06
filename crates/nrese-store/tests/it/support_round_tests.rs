@@ -134,7 +134,7 @@ fn read_within(
 /// edge only `g2` holds not at all. Before SYN-21 the first support round held one
 /// derivation per rule instance before its size was checked, and the read was refused past
 /// the limit.
-/// The relation has 75 nodes by default and 150 with `NRESE_CHECK_TIER=nightly`.
+/// The relation has 75 nodes by default and 100 with `NRESE_CHECK_TIER=nightly`.
 #[test]
 fn a_restricted_read_of_a_complete_relation_fits_its_memory_limit() {
     // At 75 nodes the deduplicated round was refused at 24 MiB and answered at 28 MiB.
@@ -142,9 +142,12 @@ fn a_restricted_read_of_a_complete_relation_fits_its_memory_limit() {
     // At 150 nodes, 22,500 facts have about 3.4 M rule instances. With one entry
     // per instance the read was refused at 768 MiB and answered at 1 GiB.
     // Deduplication brought that down to a refusal at 128 MiB and an answer at
-    // 192 MiB. The full form uses a limit between the two.
+    // 192 MiB. The full form takes the larger relation of 100 nodes, 10,000 facts
+    // and about 1 M rule instances, at a limit between the two rounds' needs: a round
+    // with one entry per instance is refused there, as at 150 nodes, in a third of
+    // the time.
     let (nodes, limit, too_small) = if nightly() {
-        (150, 384 << 20, 16 << 20)
+        (100, 160 << 20, 16 << 20)
     } else {
         (75, 64 << 20, 8 << 20)
     };
