@@ -327,6 +327,34 @@ fn a_bulk_load_refuses_a_term_past_the_limit_in_a_later_batch_of_its_statement()
     assert_eq!(statements(&store), 2);
 }
 
+/// A bulk load checks a batch's triple terms as the batch is handed over, not only at the
+/// input's end: a Turtle statement whose term past the limit lands in a full batch (32,768
+/// quads) that isn't its last is refused, nothing of it loaded.
+#[test]
+fn a_bulk_load_refuses_a_term_past_the_limit_in_a_full_batch_before_the_last() {
+    let dir = tempfile::tempdir().expect("dir");
+    let store = limited(4);
+    let objects = |from: usize, to: usize| -> String {
+        (from..to)
+            .map(|i| format!("<http://example.com/o{i}>"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let text = format!(
+        "<http://example.com/s> <http://example.com/q> {}, {}, {} .\n",
+        objects(0, 1_000),
+        deep_text_around(5, "new"),
+        objects(1_000, 40_000)
+    );
+    refused_at(
+        bulk(&store, dir.path(), "full.ttl", &text),
+        5,
+        4,
+        "a term 5 deep in the first of two batches",
+    );
+    assert_eq!(statements(&store), 2);
+}
+
 /// `<s> <p> T ~ <r> .`, the annotation's triple term a level deeper than `T`, written
 /// `depth` deep.
 fn annotated(depth: usize) -> String {

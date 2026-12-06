@@ -140,13 +140,36 @@ fn a_bulk_loads_batch_past_the_bound_is_a_callers_error() {
 }
 
 /// A batch handed in as checked reads none of its quads for the bound: a triple term past
-/// it that the caller didn't check is still refused as a caller's error, as it is interned.
+/// it that the caller didn't check is still refused as a caller's error, as it is interned,
+/// and nothing of that term reaches the shared dictionary: neither it, nor any of its levels,
+/// nor its components.
 #[test]
-#[should_panic(expected = "deeper than the limit")]
 fn a_checked_batch_holding_a_term_past_the_bound_is_a_callers_error() {
     let engine = engine();
     let load = engine.bulk_load(BulkMode::Append);
-    load.add_checked_at(1, 0, &[quad(iri("flat").into()), quad(deep(B + 1, "leaf"))]);
+    let past = deep(B + 1, "leaf-unchecked");
+    let batch = [quad(iri("flat").into()), quad(past.clone())];
+    let added = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        load.add_checked_at(1, 0, &batch);
+    }));
+    let panic = added.expect_err("an unchecked term past the bound was interned");
+    let message = panic
+        .downcast_ref::<String>()
+        .map(String::as_str)
+        .or_else(|| panic.downcast_ref::<&str>().copied())
+        .unwrap_or_default();
+    assert!(message.contains(TOO_DEEP), "{message}");
+    drop(load);
+    let tx = engine.transaction();
+    for component in ["leaf-unchecked", "s", "p"] {
+        assert_eq!(
+            tx.lookup(iri(component).as_ref().into()),
+            None,
+            "{component}"
+        );
+    }
+    assert_eq!(tx.lookup(deep(1, "leaf-unchecked").as_ref()), None);
+    assert_eq!(tx.lookup(past.as_ref()), None);
 }
 
 fn durable() -> EngineConfig {
