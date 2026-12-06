@@ -11,6 +11,8 @@
 //! a name with that prefix, the prefix is one `_` longer than the longest run of `_` its
 //! names start with, so the same text always gives the same algebra.
 
+#[cfg(test)]
+mod aggregate_tests;
 mod expr;
 mod lexical;
 #[cfg(test)]

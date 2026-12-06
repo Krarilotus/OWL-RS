@@ -1,0 +1,68 @@
+//! What a query's aggregates are charged: the index of their hashes is built as the list
+//! outgrows the scan, charged for the entries it is built with.
+
+use std::sync::Mutex;
+
+use super::*;
+
+/// A charge that grants every take and keeps their sizes.
+#[derive(Debug, Default)]
+struct Takes(Mutex<Vec<usize>>);
+
+impl Charge for Takes {
+    fn take(&self, bytes: usize) -> Result<(), Refused> {
+        self.0.lock().expect("takes").push(bytes);
+        Ok(())
+    }
+
+    fn release(&self, _: usize) {}
+}
+
+/// The sizes taken by a charged parse of a query with `n` distinct aggregates, sorted.
+fn takes(n: usize) -> Vec<usize> {
+    let condition: Vec<String> = (0..n).map(|i| format!("COUNT(?f{i}) > 0")).collect();
+    let text = format!(
+        "SELECT ?u WHERE {{ ?u <urn:p> ?f }} GROUP BY ?u HAVING ({})",
+        condition.join(" && ")
+    );
+    let charge = Arc::new(Takes::default());
+    SparqlParser::charged(Arc::clone(&charge) as _)
+        .parse_query(&text)
+        .expect("parses");
+    let mut taken = charge.0.lock().expect("takes").clone();
+    taken.sort_unstable();
+    taken
+}
+
+/// What `parser.room` charges for a table of `entries` index entries, as a parse takes it.
+fn room(entries: usize) -> usize {
+    let entry = size_of::<(u64, smallvec::SmallVec<[usize; 1]>)>();
+    // `Parser::charge` takes twice the bytes it is given.
+    2 * entries * 3 * (entry + 1)
+}
+
+/// Up to [`SCANNED`] distinct aggregates, no index is charged; the aggregate past them builds
+/// the index, charged for the entries it is built with, [`SCANNED`] and that one, and not for
+/// a table of [`SCANNED`] grown to twice its size.
+#[test]
+fn the_index_is_charged_for_the_aggregates_it_is_built_with() {
+    let (scanned, built) = (takes(SCANNED), takes(SCANNED + 1));
+    for size in [room(SCANNED + 1), room(2 * SCANNED)] {
+        assert!(
+            !scanned.contains(&size),
+            "{SCANNED} aggregates charged {size}: {scanned:?}"
+        );
+    }
+    assert!(
+        built.contains(&room(SCANNED + 1)),
+        "the index of {} not charged {}: {built:?}",
+        SCANNED + 1,
+        room(SCANNED + 1)
+    );
+    assert!(
+        !built.contains(&room(2 * SCANNED)),
+        "the index of {} charged as {}: {built:?}",
+        SCANNED + 1,
+        2 * SCANNED
+    );
+}
