@@ -112,6 +112,77 @@ fn test_state_with_store(
     state
 }
 
+/// What every directory [`store_dir`] makes is named from, wherever it is: a directory a
+/// killed test left behind (its drop skipped) is found by this name.
+const STORE_DIR_PREFIX: &str = "nrese-test-store-";
+
+/// The free space the memory root's file system must have for [`store_dir`] to use it. The
+/// stores of the tests that use it reach a few hundred KB together at their largest (the
+/// stopped follower's two, about 300 KB, the most); this leaves a wide margin above them and
+/// keeps them off a memory file system that others have nearly filled.
+#[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+const MEMORY_ROOM: u64 = 64 << 20;
+
+/// The free files (inodes) the memory root's file system must have for [`store_dir`] to use
+/// it: a file system with bytes free but no inode left refuses a store's next file. One such
+/// test's stores hold at most about 50 files and directories at once, the tests together
+/// under 200; this leaves a wide margin above them.
+#[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+const MEMORY_FILES: u64 = 4096;
+
+/// The directory in memory a run names for its tests' stores (scripts/lib/memory-root.sh,
+/// which the gate's job makes and removes when it ends): a store a killed test leaves there
+/// goes with the run's directory. Without it, `/dev/shm` itself.
+#[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+const MEMORY_ROOT_VAR: &str = "NRESE_TEST_MEMORY_ROOT";
+
+/// A temporary directory for a store whose test checks what the store reads and answers, not
+/// what its device keeps across a crash: in memory where the machine has it with
+/// [`MEMORY_ROOM`] and [`MEMORY_FILES`] free, under the run's root ([`MEMORY_ROOT_VAR`]) or
+/// else `/dev/shm`, otherwise the system's temporary directory; named [`STORE_DIR_PREFIX`]
+/// either way. The store runs the same code on either device, its syncs and its directory's
+/// lock included; in memory the syncs don't wait for a disk, which was most of such a test's
+/// time where it opens and commits to many stores, and more of it while other tests load the
+/// same disk. What a store keeps across a crash of its machine is not what these tests
+/// promise, and no test that promises it uses this. A directory in memory holds memory until
+/// it is removed: its drop removes it, and a run's root goes when the run ends.
+pub fn store_dir() -> std::io::Result<tempfile::TempDir> {
+    let mut dir = tempfile::Builder::new();
+    dir.prefix(STORE_DIR_PREFIX);
+    if let Some(memory) = memory_with_room()
+        && let Ok(made) = dir.tempdir_in(memory)
+    {
+        return Ok(made);
+    }
+    dir.tempdir()
+}
+
+/// The run's memory root ([`MEMORY_ROOT_VAR`]), else `/dev/shm`, where its file system has
+/// [`MEMORY_ROOM`] and [`MEMORY_FILES`] free (to an unprivileged process: `f_bavail`,
+/// `f_favail`).
+#[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+fn memory_with_room() -> Option<std::path::PathBuf> {
+    use std::os::unix::ffi::OsStrExt;
+    let root = std::env::var_os(MEMORY_ROOT_VAR).map_or_else(
+        || std::path::PathBuf::from("/dev/shm"),
+        std::path::PathBuf::from,
+    );
+    let path = std::ffi::CString::new(root.as_os_str().as_bytes()).ok()?;
+    let mut stat = std::mem::MaybeUninit::<libc::statvfs>::uninit();
+    // SAFETY: `path` is NUL-terminated and `stat` points to memory of the size `statvfs`
+    // fills; it is read only where `statvfs` reports success, having filled it.
+    let stat = unsafe {
+        (libc::statvfs(path.as_ptr(), stat.as_mut_ptr()) == 0).then(|| stat.assume_init())
+    }?;
+    let free = stat.f_bavail.saturating_mul(stat.f_frsize);
+    (free >= MEMORY_ROOM && stat.f_favail >= MEMORY_FILES).then_some(root)
+}
+
+#[cfg(not(all(target_os = "linux", target_pointer_width = "64")))]
+fn memory_with_room() -> Option<std::path::PathBuf> {
+    None
+}
+
 pub fn minimal_fixture_path() -> std::path::PathBuf {
     std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("../../fixtures/ontologies/minimal_services.ttl")

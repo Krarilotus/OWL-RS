@@ -135,11 +135,16 @@ const MANY: u64 = 3000;
 /// A follower stopped while it applies a batch: once `stop` returns, nothing more is
 /// published, the store's directory opens again (nothing holds its lock), at the revision
 /// reached, a whole-record prefix of the batch.
+///
+/// Both stores are in memory where the machine has one ([`crate::support::store_dir`]): the
+/// primary's [`MANY`] commits, each synced, were most of this test's time on a disk. The
+/// replica applies faster there too, and the batch still outlasts the stop by far: it stops a
+/// few records in.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_stopped_follower_publishes_nothing_more_and_lets_go_of_the_store()
 -> Result<(), Box<dyn std::error::Error>> {
-    let primary_dir = tempfile::tempdir()?;
-    let replica_root = tempfile::tempdir()?;
+    let primary_dir = crate::support::store_dir()?;
+    let replica_root = crate::support::store_dir()?;
     let data = replica_root.path().join("data");
     let frames = {
         let store = StoreService::new(StoreConfig::on_disk(primary_dir.path()))?;

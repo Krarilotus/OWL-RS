@@ -9,7 +9,10 @@
 //!
 //! One test walks the whole table, one the replicas, and each lists every wrong cell, one
 //! line each (`WRONG way | column | aspect`), so a run shows which cells are wrong and no
-//! other.
+//! other. The two tables' stores are kept in memory where the machine has one
+//! ([`crate::support::store_dir`]): what a store reads doesn't depend on its device, and the
+//! cells reach it through the same calls, syncs included. The certificate cells' stores stay
+//! in the system's temporary directory.
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -277,11 +280,20 @@ struct Keep {
     served: Vec<Served>,
     /// Across a change of rules, the primary's revision before and after its restart.
     restarted: Option<(u64, u64)>,
+    /// Directories in the system's temporary directory, not in memory: the certificate
+    /// cells' ([`certificate_cell`]).
+    on_disk: bool,
 }
 
 impl Keep {
+    /// A directory of the cell's own, in memory where the machine has one
+    /// ([`crate::support::store_dir`]) unless [`Self::on_disk`]: every way and column
+    /// reaches its store through the same calls, syncs included, without waiting for a disk.
     fn dir(&mut self) -> TestResult<PathBuf> {
-        let dir = tempfile::tempdir()?;
+        let dir = match self.on_disk {
+            true => tempfile::tempdir()?,
+            false => crate::support::store_dir()?,
+        };
         let path = dir.path().to_path_buf();
         self.dirs.push(dir);
         Ok(path)
@@ -1106,7 +1118,10 @@ async fn certificate_cell(
     wrong: &mut Vec<String>,
     unmet: &mut Vec<String>,
 ) -> TestResult<()> {
-    let mut keep = Keep::default();
+    let mut keep = Keep {
+        on_disk: true,
+        ..Keep::default()
+    };
     let dir = keep.dir()?;
     let base = format!("{kind} | {route} | {}", column.name);
     let (replica_dir, served, revision) = {
