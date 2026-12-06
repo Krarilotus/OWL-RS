@@ -123,10 +123,17 @@ const STORE_DIR_PREFIX: &str = "nrese-test-store-";
 #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
 const MEMORY_ROOM: u64 = 64 << 20;
 
+/// The free files (inodes) `/dev/shm` must have for [`store_dir`] to use it: a file system
+/// with bytes free but no inode left refuses a store's next file. One such test's stores hold
+/// at most about 50 files and directories at once, the tests together under 200; this leaves
+/// a wide margin above them.
+#[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+const MEMORY_FILES: u64 = 4096;
+
 /// A temporary directory for a store whose test checks what the store reads and answers, not
 /// what its device keeps across a crash: in memory (`/dev/shm`) where the machine has one with
-/// [`MEMORY_ROOM`] free, else the system's temporary directory; named [`STORE_DIR_PREFIX`]
-/// either way. The store runs the same code on either device, its syncs and its directory's
+/// [`MEMORY_ROOM`] and [`MEMORY_FILES`] free, else the system's temporary directory; named
+/// [`STORE_DIR_PREFIX`] either way. The store runs the same code on either device, its syncs and its directory's
 /// lock included; in memory the syncs don't wait for a disk, which was most of such a test's
 /// time where it opens and commits to many stores, and more of it while other tests load the
 /// same disk. What a store keeps across a crash of its machine is not what these tests
@@ -143,7 +150,8 @@ pub fn store_dir() -> std::io::Result<tempfile::TempDir> {
     dir.tempdir()
 }
 
-/// `/dev/shm`, where it has [`MEMORY_ROOM`] free.
+/// `/dev/shm`, where it has [`MEMORY_ROOM`] and [`MEMORY_FILES`] free (to an unprivileged
+/// process: `f_bavail`, `f_favail`).
 #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
 fn memory_with_room() -> Option<&'static std::path::Path> {
     let path = c"/dev/shm";
@@ -154,7 +162,8 @@ fn memory_with_room() -> Option<&'static std::path::Path> {
         (libc::statvfs(path.as_ptr(), stat.as_mut_ptr()) == 0).then(|| stat.assume_init())
     }?;
     let free = stat.f_bavail.saturating_mul(stat.f_frsize);
-    (free >= MEMORY_ROOM).then_some(std::path::Path::new("/dev/shm"))
+    (free >= MEMORY_ROOM && stat.f_favail >= MEMORY_FILES)
+        .then_some(std::path::Path::new("/dev/shm"))
 }
 
 #[cfg(not(all(target_os = "linux", target_pointer_width = "64")))]
