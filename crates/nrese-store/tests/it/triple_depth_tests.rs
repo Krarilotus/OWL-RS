@@ -241,7 +241,12 @@ fn a_bulk_load_stores_the_bound_and_refuses_past_it() {
 }
 
 /// A bulk load of `text`, a file named `name`, into `store`, strict.
-fn bulk(store: &StoreService, dir: &std::path::Path, name: &str, text: &str) -> Result<(), String> {
+fn bulk(
+    store: &StoreService,
+    dir: &std::path::Path,
+    name: &str,
+    text: &str,
+) -> Result<(), StoreError> {
     let path = dir.join(name);
     std::fs::write(&path, text).expect("file");
     store
@@ -252,7 +257,16 @@ fn bulk(store: &StoreService, dir: &std::path::Path, name: &str, text: &str) -> 
             invalid: Some(nrese_store::InvalidStatements::Strict),
         })
         .map(|_| ())
-        .map_err(|error| error.to_string())
+}
+
+/// `outcome` is the store's refusal of a term `depth` deep against `limit`.
+fn refused_at(outcome: Result<(), StoreError>, depth: usize, limit: usize, what: &str) {
+    match outcome {
+        Err(StoreError::TermTooDeep(refused)) => {
+            assert_eq!(refused, nrese_rdf::TermTooDeep { depth, limit }, "{what}");
+        }
+        other => panic!("{what}: not the store's refusal: {other:?}"),
+    }
 }
 
 /// A bulk load checks every triple term among plain statements: a file whose statements
@@ -276,8 +290,10 @@ fn a_bulk_load_refuses_a_term_past_the_limit_among_flat_statements() {
         deep_text_around(5, "new"),
         flat(20)
     );
-    refused_too_deep(
+    refused_at(
         bulk(&store, dir.path(), "mixed.nt", &text),
+        5,
+        4,
         "a term 5 deep among flat statements",
     );
     assert_eq!(statements(&store), 2);
@@ -286,7 +302,9 @@ fn a_bulk_load_refuses_a_term_past_the_limit_among_flat_statements() {
 /// A bulk load checks a triple term where its statement lands, whichever batch that is: a
 /// Turtle statement with more objects than a batch holds (32,768), its last a term past the
 /// limit, is refused, nothing of it loaded. Turtle builds the term before it hands out the
-/// statement's first quad, so the term is read while the batch before it fills.
+/// statement's first quad, so the term is read while the batch before it fills. Its first
+/// object is a term within the limit, so the batch before also has a term to check, and the
+/// next batch's check starts over.
 #[test]
 fn a_bulk_load_refuses_a_term_past_the_limit_in_a_later_batch_of_its_statement() {
     let dir = tempfile::tempdir().expect("dir");
@@ -295,15 +313,57 @@ fn a_bulk_load_refuses_a_term_past_the_limit_in_a_later_batch_of_its_statement()
         .map(|i| format!("<http://example.com/o{i}>"))
         .collect();
     let text = format!(
-        "<http://example.com/s> <http://example.com/q> {}, {} .\n",
+        "<http://example.com/s> <http://example.com/q> {}, {}, {} .\n",
+        deep_text_around(4, "early"),
         objects.join(", "),
         deep_text_around(5, "new")
     );
-    refused_too_deep(
+    refused_at(
         bulk(&store, dir.path(), "long.ttl", &text),
+        5,
+        4,
         "a term 5 deep after 40,000 objects of its statement",
     );
     assert_eq!(statements(&store), 2);
+}
+
+/// `<s> <p> T ~ <r> .`, the annotation's triple term a level deeper than `T`, written
+/// `depth` deep.
+fn annotated(depth: usize) -> String {
+    format!(
+        "<http://example.com/s> <http://example.com/p> {} ~ <http://example.com/r> .\n",
+        deep_text(depth)
+    )
+}
+
+/// A term an annotation builds past the ceiling is the store's refusal, at the quad that
+/// holds it: around a term `B` deep, with the store's limit at the ceiling, the reification's
+/// term `B + 1` deep against `B`; with a limit of 4, the statement's own quad before it, `B`
+/// deep against 4. Nothing is loaded or written: by bulk load, and by a graph write.
+#[test]
+fn a_term_an_annotation_builds_past_the_ceiling_is_the_stores_refusal_at_its_quad() {
+    let dir = tempfile::tempdir().expect("dir");
+    for (store, depth, limit) in [(started(), B + 1, B), (limited(4), B, 4)] {
+        let what = format!("the store's limit {limit}");
+        let outcome = bulk(&store, dir.path(), "annotated.ttl", &annotated(B));
+        refused_at(outcome, depth, limit, &format!("bulk load, {what}"));
+        assert_eq!(statements(&store), 2, "{what}");
+        let outcome = store
+            .execute_graph_write(&nrese_store::GraphWriteRequest {
+                target: GraphTarget::DefaultGraph,
+                format: GraphResultFormat::Turtle,
+                base_iri: None,
+                payload: annotated(B).into_bytes().into(),
+                replace: false,
+            })
+            .map(|_| ())
+            .map_err(|error| match error {
+                MutationError::Store { source, .. } => source,
+                other => panic!("graph write, {what}: {other}"),
+            });
+        refused_at(outcome, depth, limit, &format!("graph write, {what}"));
+        assert_eq!(statements(&store), 2, "{what}");
+    }
 }
 
 /// An `INSERT … WHERE` whose template wraps a bound term stores it at `B` and refuses it past.
@@ -783,25 +843,15 @@ fn a_bulk_load_takes_a_held_term_past_a_lowered_limit_and_refuses_a_new_one() {
         .expect("a term 5 deep under the ceiling");
     let store = open(4);
     let load = |name: &str, leaf: &str| {
-        let path = dir.path().join(name);
         let text = format!(
             "<http://example.com/x> <http://example.com/q> {} .\n",
             deep_text_around(5, leaf)
         );
-        std::fs::write(&path, text).expect("file");
-        store
-            .bulk_load(&BulkLoadRequest {
-                files: vec![path],
-                replace: false,
-                graph: GraphTarget::DefaultGraph,
-                invalid: Some(nrese_store::InvalidStatements::Strict),
-            })
-            .map(|_| ())
-            .map_err(|error| error.to_string())
+        bulk(&store, dir.path(), name, &text)
     };
     load("held.nt", "held").expect("the held term in a new statement");
     assert_eq!(statements(&store), 2);
-    refused_too_deep(load("new.nt", "new"), "a file with a new term 5 deep");
+    refused_at(load("new.nt", "new"), 5, 4, "a file with a new term 5 deep");
     assert_eq!(statements(&store), 2);
 }
 
