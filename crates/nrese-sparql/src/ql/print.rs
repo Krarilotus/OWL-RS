@@ -195,8 +195,19 @@ pub fn print<V: ReadView>(
             base_iri,
         },
     };
+    let text = query.to_string();
+    // Read back as the parser reads it: whether the text is within the parser's nesting
+    // limit is the parser's to say, on the text it reads. The expansion only stops what is
+    // past it on its own ([`LIMIT`]).
+    #[allow(clippy::disallowed_methods)] // the printer's own text, at the default settings
+    let parser = nrese_sparql_syntax::SparqlParser::new();
+    if let Err(error) = parser.parse_query(&text) {
+        return Ok(Printed::NotExpressible(vec![format!(
+            "the printed query isn't read back by SPARQL parsers at their default settings: {error}"
+        )]));
+    }
     Ok(Printed::Query {
-        text: query.to_string(),
+        text,
         completeness: report.completeness,
     })
 }
@@ -370,32 +381,47 @@ impl Rules {
 }
 
 /// Whether the QL part reads a left side as it is (a class, `∃P`, `∃P.⊤`, a union of them).
+/// Unions of unions are followed in a loop, however deep they nest.
 fn ql_left(o: &Ontology, e: ExprId) -> bool {
-    match o.class(e) {
-        ClassExpr::Class(_) | ClassExpr::Thing => true,
-        ClassExpr::Some(_, f) | ClassExpr::Min(1, _, f) => matches!(o.class(*f), ClassExpr::Thing),
-        ClassExpr::DataSome(_, range) => matches!(o.range(*range), DataRange::Literal),
-        ClassExpr::Or(parts) => parts.iter().all(|&p| ql_left(o, p)),
-        _ => false,
+    let mut pending = vec![e];
+    while let Some(e) = pending.pop() {
+        let read = match o.class(e) {
+            ClassExpr::Class(_) | ClassExpr::Thing => true,
+            ClassExpr::Some(_, f) | ClassExpr::Min(1, _, f) => {
+                matches!(o.class(*f), ClassExpr::Thing)
+            }
+            ClassExpr::DataSome(_, range) => matches!(o.range(*range), DataRange::Literal),
+            ClassExpr::Or(parts) => {
+                pending.extend(parts.iter().copied());
+                true
+            }
+            _ => false,
+        };
+        if !read {
+            return false;
+        }
     }
+    true
 }
 
-/// The named classes of an expression.
+/// The named classes of an expression, in the order they are written, found in a loop
+/// however deep the expression nests.
 fn named_classes(o: &Ontology, e: ExprId, out: &mut Vec<u64>) {
-    match o.class(e) {
-        ClassExpr::Class(c) => out.push(*c),
-        ClassExpr::And(parts) | ClassExpr::Or(parts) => {
-            for &p in parts {
-                named_classes(o, p, out);
+    let mut pending = vec![e];
+    while let Some(e) = pending.pop() {
+        match o.class(e) {
+            ClassExpr::Class(c) => out.push(*c),
+            ClassExpr::And(parts) | ClassExpr::Or(parts) => {
+                pending.extend(parts.iter().rev().copied());
             }
+            ClassExpr::Not(inner) => pending.push(*inner),
+            ClassExpr::Some(_, f)
+            | ClassExpr::All(_, f)
+            | ClassExpr::Min(_, _, f)
+            | ClassExpr::Max(_, _, f)
+            | ClassExpr::Exact(_, _, f) => pending.push(*f),
+            _ => {}
         }
-        ClassExpr::Not(inner) => named_classes(o, *inner, out),
-        ClassExpr::Some(_, f)
-        | ClassExpr::All(_, f)
-        | ClassExpr::Min(_, _, f)
-        | ClassExpr::Max(_, _, f)
-        | ClassExpr::Exact(_, _, f) => named_classes(o, *f, out),
-        _ => {}
     }
 }
 
@@ -484,8 +510,368 @@ struct Printer<'a> {
 /// isn't printed (said why).
 const EXPANSIONS: usize = 100_000;
 
-/// A class's membership at a term, being expanded (recursion through them).
-type Active = Vec<(u64, TermPattern)>;
+/// How deep SPARQL parsers nest a query by default. A pattern the expansion would build
+/// that the parser reads deeper than that on its own ([`Read`]) is past it in any query it
+/// is part of: it isn't built, a mark stands in its place ([`Built::Over`]), and the query
+/// isn't printed (said why) if a mark is left in it once the expansion has dropped what
+/// can't hold, as the closure does. Whether the whole printed query is within it, the
+/// parser says when it reads the text back ([`print`]).
+const LIMIT: usize = nrese_sparql_syntax::DEFAULT_MAX_NESTING;
+
+/// The class memberships being expanded, each class at its term (a branch through one of
+/// them); a class is expanded at one term at a time, or it is defined through itself.
+type Active = HashMap<u64, TermPattern>;
+
+/// A class's branches other than its RL rules' left sides, and the named classes whose
+/// left sides make its instances ([`Printer::direct_branches`]).
+type Direct = (Vec<GraphPattern>, Vec<u64>);
+
+/// How a pattern's text ends as the writer writes it ([`GraphPattern`]'s `Display`): a
+/// basic graph pattern after triples goes in braces, so that the two don't merge.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Tail {
+    Nothing,
+    Triples,
+    Path,
+    Other,
+}
+
+/// What the parser builds of a pattern's text, as far as a group or a union around it takes
+/// it apart: nothing (an empty group), triples, a join (whose inputs a group around it
+/// joins with its own), a union (whose branches a union around it takes as its own), or
+/// anything else.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    Empty,
+    Triples,
+    Join,
+    Union,
+    Other,
+}
+
+/// How the parser reads a pattern the expansion built, written as the content of a group:
+/// how deep the text nests as the parser counts it while reading (braces, a path's
+/// brackets), what it builds of the text and how deep that nests ([`GraphPattern::depth`]),
+/// and how the text ends. Both depths are counted as the writer writes the pattern and the
+/// parser reads it back, not by reshaping the pattern, and the parser nests any query the
+/// pattern is part of at least as deep.
+#[derive(Debug, Clone, Copy)]
+struct Read {
+    text: usize,
+    kind: Kind,
+    high: usize,
+    tail: Tail,
+}
+
+/// What the parser joins as one group: triples (one basic graph pattern however many
+/// blocks, as [`GraphPattern::join_all`] merges them) and the rest, a join among them
+/// taken in.
+#[derive(Default)]
+struct Parts {
+    triples: bool,
+    rest: usize,
+    high: usize,
+    last: Option<(Kind, usize)>,
+}
+
+impl Parts {
+    fn add(&mut self, kind: Kind, high: usize) {
+        match kind {
+            Kind::Empty => {}
+            Kind::Triples => self.triples = true,
+            // Two inputs at least, not all triples: they stay two inputs in any group.
+            Kind::Join => {
+                self.rest += 2;
+                self.high = self.high.max(high - 1);
+            }
+            Kind::Union | Kind::Other => {
+                self.rest += 1;
+                self.high = self.high.max(high);
+                self.last = Some((kind, high));
+            }
+        }
+    }
+
+    /// What the group is: nothing, triples, its one part, or a join a level above its parts.
+    fn group(&self) -> (Kind, usize) {
+        match (self.triples, self.rest) {
+            (false, 0) => (Kind::Empty, 1),
+            (true, 0) => (Kind::Triples, 1),
+            (false, 1) => self.last.expect("the one part"),
+            _ => (Kind::Join, 1 + self.high.max(1)),
+        }
+    }
+}
+
+impl Read {
+    /// A pattern with no pattern below it. A path is taken apart as the parser takes it
+    /// apart (SPARQL 1.1 §18.2.2.4): a property, its inverse and a sequence of them are
+    /// triples (a named edge is read as a triple, a level, not as a path); the rest stays a
+    /// path. Anything else the expansion doesn't build is counted at the least the parser
+    /// reads of it.
+    fn leaf(pattern: &GraphPattern) -> Self {
+        match pattern {
+            GraphPattern::Bgp { patterns } => match patterns.is_empty() {
+                true => Self::of_kind(Kind::Empty, Tail::Nothing),
+                false => Self::of_kind(Kind::Triples, Tail::Triples),
+            },
+            GraphPattern::Path { path, .. } => {
+                let mut parts = Parts::default();
+                let mut pending = vec![path];
+                while let Some(path) = pending.pop() {
+                    match path {
+                        PathExpr::NamedNode(_) => parts.add(Kind::Triples, 1),
+                        PathExpr::Reverse(inner) => pending.push(inner.as_ref()),
+                        PathExpr::Sequence(steps) => pending.extend(steps.iter()),
+                        other => parts.add(Kind::Other, 1 + path_depth(other)),
+                    }
+                }
+                let (kind, high) = parts.group();
+                Self {
+                    text: path_text(path),
+                    kind,
+                    high,
+                    tail: Tail::Path,
+                }
+            }
+            _ => Self::of_kind(Kind::Other, Tail::Other),
+        }
+    }
+
+    fn of_kind(kind: Kind, tail: Tail) -> Self {
+        Self {
+            text: 0,
+            kind,
+            high: 1,
+            tail,
+        }
+    }
+
+    /// `Join { inputs }`, as the writer writes it: the first input as it is, then each one
+    /// after the text before it: triples after anything but triples, a path, a union and
+    /// `VALUES` as they are, anything else in braces.
+    fn join<'p>(inputs: impl IntoIterator<Item = (&'p GraphPattern, Read)>) -> Self {
+        let mut parts = Parts::default();
+        let (mut text, mut tail) = (0, Tail::Nothing);
+        for (i, (input, read)) in inputs.into_iter().enumerate() {
+            parts.add(read.kind, read.high);
+            let (nests, ends) = match input {
+                _ if i == 0 => (read.text, read.tail),
+                GraphPattern::Bgp { patterns } if !patterns.is_empty() && tail != Tail::Triples => {
+                    (0, Tail::Triples)
+                }
+                GraphPattern::Path { .. } => (read.text, Tail::Path),
+                GraphPattern::Union { .. } => (read.text, Tail::Other),
+                GraphPattern::Values { .. } => (0, Tail::Other),
+                _ => (read.text + 1, Tail::Other),
+            };
+            text = text.max(nests);
+            tail = ends;
+        }
+        let (kind, high) = parts.group();
+        Self {
+            text,
+            kind,
+            high,
+            tail,
+        }
+    }
+
+    /// `Union { inputs }` of `branches` as [`GraphPattern::union_all`] makes it, a union
+    /// among them taken in: each branch in braces, a union's own branches as they are.
+    fn union<'p>(branches: impl IntoIterator<Item = (&'p GraphPattern, Read)>) -> Self {
+        let (mut text, mut high) = (0, 0);
+        for (branch, read) in branches {
+            text = text.max(match branch {
+                GraphPattern::Union { .. } => read.text,
+                _ => read.text + 1,
+            });
+            high = high.max(match read.kind {
+                Kind::Union => read.high - 1,
+                _ => read.high,
+            });
+        }
+        Self {
+            text,
+            kind: Kind::Union,
+            high: high + 1,
+            tail: Tail::Other,
+        }
+    }
+
+    /// A pattern built whole (a path, a triple, an edge), read from its leaves up with a
+    /// stack of its own.
+    fn of(pattern: &GraphPattern) -> Self {
+        let mut reads: Vec<Read> = Vec::new();
+        let mut pending = vec![(pattern, false)];
+        while let Some((p, below)) = pending.pop() {
+            match p {
+                GraphPattern::Join { inputs } | GraphPattern::Union { inputs } if !below => {
+                    pending.push((p, true));
+                    pending.extend(inputs.iter().rev().map(|input| (input, false)));
+                }
+                GraphPattern::Join { inputs } | GraphPattern::Union { inputs } => {
+                    let at = reads.len() - inputs.len();
+                    let parts = inputs.iter().zip(reads[at..].iter().copied());
+                    let read = match p {
+                        GraphPattern::Join { .. } => Self::join(parts),
+                        _ => Self::union(parts),
+                    };
+                    reads.truncate(at);
+                    reads.push(read);
+                }
+                leaf => reads.push(Self::leaf(leaf)),
+            }
+        }
+        reads.pop().expect("the pattern's own")
+    }
+
+    fn past(self) -> bool {
+        self.text > LIMIT || self.high > LIMIT
+    }
+}
+
+/// How deep a property path nests ([`GraphPattern::depth`]'s count).
+fn path_depth(path: &PathExpr) -> usize {
+    let mut deepest = 0;
+    let mut pending = vec![(path, 1)];
+    while let Some((path, level)) = pending.pop() {
+        deepest = deepest.max(level);
+        match path {
+            PathExpr::NamedNode(_) | PathExpr::NegatedPropertySet(_) => {}
+            PathExpr::Reverse(p)
+            | PathExpr::ZeroOrMore(p)
+            | PathExpr::OneOrMore(p)
+            | PathExpr::ZeroOrOne(p) => pending.push((p.as_ref(), level + 1)),
+            PathExpr::Sequence(paths) | PathExpr::Alternative(paths) => {
+                pending.extend(paths.iter().map(|p| (p, level + 1)));
+            }
+        }
+    }
+    deepest
+}
+
+/// How deep a written path's brackets nest, each a level the parser counts: an inverse,
+/// a sequence, alternatives and a repetition are written in brackets (a negated set's are
+/// not counted here: at the least).
+fn path_text(path: &PathExpr) -> usize {
+    let mut deepest = 0;
+    let mut pending = vec![(path, 0)];
+    while let Some((path, level)) = pending.pop() {
+        deepest = deepest.max(level);
+        match path {
+            PathExpr::NamedNode(_) | PathExpr::NegatedPropertySet(_) => {}
+            PathExpr::Reverse(p)
+            | PathExpr::ZeroOrMore(p)
+            | PathExpr::OneOrMore(p)
+            | PathExpr::ZeroOrOne(p) => pending.push((p.as_ref(), level + 1)),
+            PathExpr::Sequence(paths) | PathExpr::Alternative(paths) => {
+                deepest = deepest.max(level + 1);
+                pending.extend(paths.iter().map(|p| (p, level + 1)));
+            }
+        }
+    }
+    deepest
+}
+
+/// What the expansion made of a pattern: the pattern and how the parser reads it, or a mark
+/// where the parser would read it deeper than [`LIMIT`], not built.
+enum Built {
+    Made { pattern: GraphPattern, read: Read },
+    Over,
+}
+
+impl Built {
+    /// A pattern built whole: read, and kept unless it is past [`LIMIT`].
+    fn whole(pattern: GraphPattern) -> Self {
+        let read = Read::of(&pattern);
+        Self::kept(pattern, read)
+    }
+
+    fn kept(pattern: GraphPattern, read: Read) -> Self {
+        match read.past() {
+            true => Self::Over,
+            false => Self::Made { pattern, read },
+        }
+    }
+
+    /// The parts, or `None` if a mark is among them (what they make is past the limit).
+    fn all(parts: Vec<Self>) -> Option<Vec<(GraphPattern, Read)>> {
+        parts
+            .into_iter()
+            .map(|part| match part {
+                Self::Made { pattern, read } => Some((pattern, read)),
+                Self::Over => None,
+            })
+            .collect()
+    }
+
+    /// The union of `branches` as [`union`] makes it.
+    fn union(branches: Vec<Self>) -> Self {
+        let Some(mut branches) = Self::all(branches) else {
+            return Self::Over;
+        };
+        match branches.len() {
+            0 => Self::whole(nothing()),
+            1 => {
+                let (pattern, read) = branches.pop().expect("one");
+                Self::Made { pattern, read }
+            }
+            _ => {
+                let read = Read::union(branches.iter().map(|(p, r)| (p, *r)));
+                let patterns = branches.into_iter().map(|(p, _)| p).collect();
+                Self::kept(GraphPattern::union_all(patterns), read)
+            }
+        }
+    }
+
+    /// `inputs` as [`joined`] joins them.
+    fn joined(inputs: Vec<Self>) -> Self {
+        let Some(mut inputs) = Self::all(inputs) else {
+            return Self::Over;
+        };
+        match inputs.len() {
+            0 => Self::whole(GraphPattern::default()),
+            1 => {
+                let (pattern, read) = inputs.pop().expect("one");
+                Self::Made { pattern, read }
+            }
+            _ => {
+                let read = Read::join(inputs.iter().map(|(p, r)| (p, *r)));
+                let inputs = inputs.into_iter().map(|(p, _)| p).collect();
+                Self::kept(GraphPattern::Join { inputs }, read)
+            }
+        }
+    }
+}
+
+/// One call of the expansion ([`Printer::expand`]) waiting for the patterns it is made of,
+/// as the recursion over classes and left sides would wait for them.
+enum Step {
+    /// A class's membership at `subject`: its branches so far, and the RL rules' left
+    /// sides still to unfold there, the next last.
+    Class {
+        class: u64,
+        subject: TermPattern,
+        branches: Vec<Built>,
+        bodies: Vec<ExprId>,
+    },
+    /// An intersection at `at`: its inputs so far, the first the empty pattern, and its
+    /// parts still to unfold, the next last.
+    And {
+        at: TermPattern,
+        inputs: Vec<Built>,
+        parts: Vec<ExprId>,
+    },
+    /// A union at `at`: its branches so far, and its parts still to unfold, the next last.
+    Or {
+        at: TermPattern,
+        branches: Vec<Built>,
+        parts: Vec<ExprId>,
+    },
+    /// An existential: the edge to its filler, waiting for the filler.
+    Existential { edge: Built },
+}
 
 const RDF_TYPE: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#type";
 
@@ -725,9 +1111,15 @@ impl Printer<'_> {
             let Some(id) = self.id(class) else {
                 return Ok(None);
             };
-            let mut active = Vec::new();
-            let alternatives = self.class(id, &t.subject, &mut active)?;
-            let union = alternatives.unwrap_or_else(nothing);
+            let union = match self.expand(id, &t.subject)? {
+                None => nothing(),
+                Some(Built::Made { pattern, .. }) => pattern,
+                Some(Built::Over) => {
+                    return Err(format!(
+                        "the printed query would nest deeper than SPARQL parsers read by default ({LIMIT} levels)"
+                    ));
+                }
+            };
             return Ok(Some(distinct(union, &[&t.subject])));
         }
         if vocabulary(p.as_str()) {
@@ -870,41 +1262,196 @@ impl Printer<'_> {
 
     // Classes ---------------------------------------------------------------------------
 
-    /// What makes `subject` an instance of `class` in the closure; `None` where only
-    /// being one already could (a branch through itself at the same term).
-    fn class(
+    /// What makes `subject` an instance of `class` in the closure; `None` where only being
+    /// one already could (a branch through itself at the same term).
+    ///
+    /// A class is the union of its direct branches and the left sides of the RL rules that
+    /// conclude it: an intersection a join of its parts after the empty pattern, a union of
+    /// its parts, an existential its edge joined with its filler, each class it reads
+    /// expanded in turn; a part that can't hold (`owl:Nothing`) drops its intersection or
+    /// existential, and a union's branch. The expansion is a loop over calls waiting for
+    /// their parts ([`Step`]), not a recursion, so however many classes and expressions it
+    /// goes through it takes the same stack; it makes the patterns, and draws fresh
+    /// variables, as a recursion through them in order would. Each pattern is read as it is
+    /// made ([`Read`]); one the parser would read past [`LIMIT`] isn't made, and its mark
+    /// goes up in its place ([`Built::Over`]) until what it is part of is dropped or made.
+    fn expand(&mut self, class: u64, subject: &TermPattern) -> Result<Option<Built>, String> {
+        let mut steps: Vec<Step> = Vec::new();
+        let mut active = Active::new();
+        // What the call that just ended made, for the one waiting below it; `None` while a
+        // call is still to make.
+        let mut done = self.membership(class, subject, &mut steps, &mut active)?;
+        loop {
+            if let Some(made) = done.take() {
+                let Some(step) = steps.last_mut() else {
+                    return Ok(made);
+                };
+                match step {
+                    Step::Class { branches, .. } | Step::Or { branches, .. } => {
+                        branches.extend(made);
+                    }
+                    Step::And { inputs, .. } => match made {
+                        Some(input) => inputs.push(input),
+                        // A part that can't hold: neither can the intersection, and its
+                        // other parts aren't unfolded.
+                        None => {
+                            steps.pop();
+                            done = Some(None);
+                            continue;
+                        }
+                    },
+                    Step::Existential { .. } => {
+                        let Some(Step::Existential { edge }) = steps.pop() else {
+                            unreachable!("the existential on top")
+                        };
+                        done = Some(made.map(|filler| Built::joined(vec![edge, filler])));
+                        continue;
+                    }
+                }
+            }
+            let Some(step) = steps.last_mut() else {
+                unreachable!("a call is waiting or the expansion has returned")
+            };
+            let (part, at) = match step {
+                Step::Class {
+                    subject, bodies, ..
+                } => match bodies.pop() {
+                    Some(body) => (body, subject.clone()),
+                    None => {
+                        let Some(Step::Class {
+                            class, branches, ..
+                        }) = steps.pop()
+                        else {
+                            unreachable!("the class on top")
+                        };
+                        active.remove(&class);
+                        done = Some(Some(Built::union(branches)));
+                        continue;
+                    }
+                },
+                Step::And { at, parts, .. } => match parts.pop() {
+                    Some(part) => (part, at.clone()),
+                    None => {
+                        let Some(Step::And { inputs, .. }) = steps.pop() else {
+                            unreachable!("the intersection on top")
+                        };
+                        done = Some(Some(Built::joined(inputs)));
+                        continue;
+                    }
+                },
+                Step::Or { at, parts, .. } => match parts.pop() {
+                    Some(part) => (part, at.clone()),
+                    None => {
+                        let Some(Step::Or { branches, .. }) = steps.pop() else {
+                            unreachable!("the union on top")
+                        };
+                        done = Some((!branches.is_empty()).then(|| Built::union(branches)));
+                        continue;
+                    }
+                },
+                Step::Existential { .. } => unreachable!("an existential waits for its filler"),
+            };
+            done = self.unfold(part, &at, &mut steps, &mut active)?;
+        }
+    }
+
+    /// Unfolds a left side beyond QL at `subject`: what it is at once (`Some`: a pattern,
+    /// or `None` if it can't hold except through a membership being expanded), or `None`
+    /// with a call on `steps` that waits for its parts. An existential's filler is unfolded
+    /// in the same loop, its edge waiting below it.
+    fn unfold(
+        &mut self,
+        e: ExprId,
+        subject: &TermPattern,
+        steps: &mut Vec<Step>,
+        active: &mut Active,
+    ) -> Result<Option<Option<Built>>, String> {
+        let o = self.ontology;
+        let (mut e, mut subject) = (e, subject.clone());
+        loop {
+            match o.class(e) {
+                ClassExpr::Class(c) => return self.membership(*c, &subject, steps, active),
+                ClassExpr::And(parts) => {
+                    steps.push(Step::And {
+                        at: subject,
+                        inputs: vec![Built::whole(GraphPattern::default())],
+                        parts: parts.iter().rev().copied().collect(),
+                    });
+                    return Ok(None);
+                }
+                ClassExpr::Or(parts) => {
+                    steps.push(Step::Or {
+                        at: subject,
+                        branches: Vec::new(),
+                        parts: parts.iter().rev().copied().collect(),
+                    });
+                    return Ok(None);
+                }
+                ClassExpr::Some(role, filler) | ClassExpr::Min(1, role, filler) => {
+                    let y = TermPattern::Variable(self.fresh());
+                    let edge = self.edge(*role, &subject, &y)?;
+                    steps.push(Step::Existential {
+                        edge: Built::whole(edge),
+                    });
+                    (e, subject) = (*filler, y);
+                }
+                _ => return Ok(Some(self.leaf(e, &subject)?.map(Built::whole))),
+            }
+        }
+    }
+
+    /// Opens `class`'s membership at `subject`: a call on `steps` that waits for its RL
+    /// rules' left sides, and `None`; or what it is at once, if it is a membership being
+    /// expanded at the same term (`Some(None)`) or has no name to write it by.
+    fn membership(
         &mut self,
         class: u64,
         subject: &TermPattern,
+        steps: &mut Vec<Step>,
         active: &mut Active,
-    ) -> Result<Option<GraphPattern>, String> {
+    ) -> Result<Option<Option<Built>>, String> {
         self.expanded += 1;
         if self.expanded > EXPANSIONS {
             return Err(format!(
                 "the printed query would take more than {EXPANSIONS} class expansions (RL rules unfolded into each other)"
             ));
         }
-        if active.iter().any(|(c, s)| *c == class && s == subject) {
-            return Ok(None);
+        match active.get(&class) {
+            Some(at) if at == subject => return Ok(Some(None)),
+            Some(_) => {
+                return Err(format!(
+                    "{} is defined through itself (recursive class definitions)",
+                    self.name(class)
+                ));
+            }
+            None => {}
         }
-        if active.iter().any(|(c, _)| *c == class) {
-            return Err(format!(
-                "{} is defined through itself (recursive class definitions)",
-                self.name(class)
-            ));
-        }
-        active.push((class, subject.clone()));
-        let result = self.class_branches(class, subject, active);
-        active.pop();
-        result
+        let Some((branches, named)) = self.direct_branches(class, subject)? else {
+            return Ok(Some(None));
+        };
+        let mut bodies: Vec<ExprId> = named
+            .iter()
+            .flat_map(|c| self.rules.bodies.get(c).into_iter().flatten().copied())
+            .collect();
+        bodies.reverse();
+        active.insert(class, subject.clone());
+        steps.push(Step::Class {
+            class,
+            subject: subject.clone(),
+            branches: branches.into_iter().map(Built::whole).collect(),
+            bodies,
+        });
+        Ok(None)
     }
 
-    fn class_branches(
+    /// The branches of `class` at `subject` other than the RL rules' left sides (kept apart
+    /// from [`Self::expand`], which expands those), and the named classes whose left sides
+    /// make its instances; `None` where the paths form has no name to write the class by.
+    fn direct_branches(
         &mut self,
         class: u64,
         subject: &TermPattern,
-        active: &mut Active,
-    ) -> Result<Option<GraphPattern>, String> {
+    ) -> Result<Option<Direct>, String> {
         let reaching = self.paths.reaching(class);
         let mut named: Vec<u64> = Vec::new();
         let mut roles: Vec<Role> = Vec::new();
@@ -998,83 +1545,48 @@ impl Printer<'_> {
             let o = TermPattern::Variable(self.fresh());
             branches.push(self.role_pattern(subject, alternatives, &o));
         }
-        for &c in &named {
-            for &body in self.rules.bodies.get(&c).into_iter().flatten() {
-                if let Some(p) = self.unfold(body, subject, active)? {
-                    branches.push(p);
-                }
-            }
-        }
-        Ok(Some(union(branches)))
+        Ok(Some((branches, named)))
     }
 
-    /// A left side beyond QL as a pattern at `subject`; `None` if it can't hold except
-    /// through a membership being expanded.
-    fn unfold(
+    /// `subject` related to `object` by `role` in the closure.
+    fn edge(
         &mut self,
-        e: ExprId,
+        role: Role,
         subject: &TermPattern,
-        active: &mut Active,
-    ) -> Result<Option<GraphPattern>, String> {
+        object: &TermPattern,
+    ) -> Result<GraphPattern, String> {
+        let alternatives = self.role_alternatives(role)?;
+        Ok(self.role_pattern(subject, alternatives, object))
+    }
+
+    /// A left side with no class expression below it, as a pattern at `subject`; `None` if
+    /// it can't hold.
+    fn leaf(&mut self, e: ExprId, subject: &TermPattern) -> Result<Option<GraphPattern>, String> {
         let o = self.ontology;
-        match o.class(e).clone() {
-            ClassExpr::Class(c) => self.class(c, subject, active),
+        match o.class(e) {
             ClassExpr::Thing => Ok(Some(GraphPattern::default())),
             ClassExpr::Nothing => Ok(None),
-            ClassExpr::And(parts) => {
-                let mut inputs = vec![GraphPattern::default()];
-                for p in parts {
-                    match self.unfold(p, subject, active)? {
-                        Some(x) => inputs.push(x),
-                        None => return Ok(None),
-                    }
-                }
-                Ok(Some(joined(inputs)))
-            }
-            ClassExpr::Or(parts) => {
-                let mut branches = Vec::new();
-                for p in parts {
-                    if let Some(x) = self.unfold(p, subject, active)? {
-                        branches.push(x);
-                    }
-                }
-                Ok((!branches.is_empty()).then(|| union(branches)))
-            }
-            ClassExpr::Some(role, filler) | ClassExpr::Min(1, role, filler) => {
-                let y = TermPattern::Variable(self.fresh());
-                let alternatives = self.role_alternatives(role)?;
-                let edge = self.role_pattern(subject, alternatives, &y);
-                match self.unfold(filler, &y, active)? {
-                    Some(f) => Ok(Some(GraphPattern::Join {
-                        inputs: vec![edge, f],
-                    })),
-                    None => Ok(None),
-                }
-            }
             ClassExpr::HasValue(role, value) => {
-                let Some(v) = self.term(value) else {
+                let Some(v) = self.term(*value) else {
                     return Err("a hasValue on a blank node".to_owned());
                 };
-                let alternatives = self.role_alternatives(role)?;
-                Ok(Some(self.role_pattern(subject, alternatives, &v)))
+                Ok(Some(self.edge(*role, subject, &v)?))
             }
             ClassExpr::DataSome(p, range) | ClassExpr::DataMin(1, p, range) => {
-                if !matches!(o.range(range), DataRange::Literal) {
+                if !matches!(o.range(*range), DataRange::Literal) {
                     return Err(format!(
                         "a data existential on {} over a datatype",
-                        self.name(p)
+                        self.name(*p)
                     ));
                 }
                 let y = TermPattern::Variable(self.fresh());
-                let alternatives = self.role_alternatives(ObjProp::Named(p))?;
-                Ok(Some(self.role_pattern(subject, alternatives, &y)))
+                Ok(Some(self.edge(ObjProp::Named(*p), subject, &y)?))
             }
             ClassExpr::DataHasValue(p, value) => {
-                let Some(v) = self.term(value) else {
+                let Some(v) = self.term(*value) else {
                     return Err("a hasValue on a blank node".to_owned());
                 };
-                let alternatives = self.role_alternatives(ObjProp::Named(p))?;
-                Ok(Some(self.role_pattern(subject, alternatives, &v)))
+                Ok(Some(self.edge(ObjProp::Named(*p), subject, &v)?))
             }
             ClassExpr::OneOf(individuals) => {
                 let nodes: Vec<NamedNode> =
@@ -1093,7 +1605,7 @@ impl Printer<'_> {
             }
             other => Err(format!(
                 "a left side the printer doesn't write ({})",
-                expression_kind(&other)
+                expression_kind(other)
             )),
         }
     }
