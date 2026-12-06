@@ -121,10 +121,13 @@ fn commit(
 
 /// An insert-only commit reads no `owl:sameAs` partners, whatever the schema's size: the
 /// recursion analysis is not built where no candidate asks for a proof.
-/// By default 10 and 100 classes; with `NRESE_CHECK_TIER=nightly`, 10 and 1,000.
+/// Chains of 10 and 100 classes in every tier. The analysis reads a partner for each class
+/// and property it links, so built for any commit it reads some at 10 classes already (as
+/// `a_delete_with_a_candidate_keeps_what_remains_derived` shows on the same chain): the
+/// zero count, not the chain's length, is what a commit that pays for the schema fails.
 #[test]
 fn an_insert_reads_nothing_that_grows_with_the_schema() {
-    for classes in [10, if super::nightly() { 1_000 } else { 100 }] {
+    for classes in [10, 100] {
         let mut vocabulary = LocalVocabulary::default();
         let asserted = chain(&mut vocabulary, classes, Equal::Nothing);
         let inserted = load(&mut vocabulary, "ex:w ex:value ex:v");
@@ -137,10 +140,12 @@ fn an_insert_reads_nothing_that_grows_with_the_schema() {
 
 /// A delete that leaves no overdelete candidate (a fact no rule derives anything from)
 /// reads no `owl:sameAs` partners either, whatever the schema's size.
-/// By default 10 and 100 classes; with `NRESE_CHECK_TIER=nightly`, 10 and 1,000.
+/// Chains of 10 and 100 classes in every tier: the delete takes the overdeletion pass where
+/// a candidate would build the analysis, and the zero count fails wherever it is built
+/// without one (it reads partners at 10 classes already).
 #[test]
 fn a_delete_without_candidates_reads_nothing_that_grows_with_the_schema() {
-    for classes in [10, if super::nightly() { 1_000 } else { 100 }] {
+    for classes in [10, 100] {
         let mut vocabulary = LocalVocabulary::default();
         let mut asserted = chain(&mut vocabulary, classes, Equal::Nothing);
         let deleted = load(&mut vocabulary, "ex:w ex:value ex:v");

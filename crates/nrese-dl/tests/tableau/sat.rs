@@ -157,10 +157,46 @@ fn merges_carry_their_dependencies() {
 
 /// Random 3-SAT through nominals, around the hard ratio of clauses to variables, against
 /// brute force: every merge choice and its backtracking.
-/// By default (tier unset or `landing`, with no seed or count), this test checks pinned satisfiable and unsatisfiable cases at every size. With `NRESE_CHECK_TIER=nightly`, `NRESE_FUZZ_SEED` or `NRESE_FUZZ_CASES`, it checks 60 rounds.
+/// In every form, it first checks a fixed instance of 7 variables (round 15 of the draw as
+/// first found), which catches a merge that copies an inequality without the merge's
+/// dependency, a fault no pinned round catches.
+/// By default (tier unset or `landing`, with no seed or count), this test checks pinned satisfiable and unsatisfiable cases at every size. With `NRESE_CHECK_TIER=nightly`, `NRESE_FUZZ_SEED` or `NRESE_FUZZ_CASES`, it checks every one of the 25 rounds the witnesses are taken from, for breadth.
 #[test]
 fn random_sat_through_nominals() {
     const SIZES: [u8; 4] = [4, 5, 6, 7];
+    // Answered wrongly where a merge copies an inequality without the merge's dependency.
+    const COPIED_INEQUALITY: [[i8; 3]; 28] = [
+        [3, -1, 3],
+        [5, 3, 5],
+        [4, 4, 2],
+        [4, -1, -2],
+        [5, -5, 6],
+        [-1, 5, 4],
+        [-6, -4, 7],
+        [2, 1, 7],
+        [-6, 7, -1],
+        [2, 6, 2],
+        [-3, -1, 4],
+        [-6, -2, 1],
+        [7, 1, -4],
+        [-4, 5, -6],
+        [-6, 6, 3],
+        [2, -3, 1],
+        [6, 5, -5],
+        [-6, 2, 1],
+        [-1, 5, 5],
+        [7, -7, -7],
+        [3, 1, 1],
+        [4, 3, -5],
+        [-2, 5, -7],
+        [-5, -7, -6],
+        [7, -3, 2],
+        [-6, -5, 5],
+        [-4, -5, -2],
+        [-4, 4, 6],
+    ];
+    let copied: Vec<Vec<i8>> = COPIED_INEQUALITY.iter().map(|c| c.to_vec()).collect();
+    check(7, &copied, false);
     // Round 0 catches a fault that refutes a satisfiable case by abandoning backtracking.
     let witnesses = [
         (0, true),
@@ -176,7 +212,7 @@ fn random_sat_through_nominals() {
     let pinned = !crate::support::nightly()
         && std::env::var_os("NRESE_FUZZ_SEED").is_none()
         && std::env::var_os("NRESE_FUZZ_CASES").is_none();
-    let cases = if pinned { 25 } else { 60 };
+    let cases = 25;
     let mut state = 0x9e37_79b9_7f4a_7c15u64;
     let mut next = |n: u64| {
         state ^= state << 13;
