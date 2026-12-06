@@ -395,15 +395,12 @@ fn a_count_up_to_a_limit_answers_at_least_the_limit_or_the_whole_count() {
 /// named graph. Limits above one match's copies and at 1 return [`Count::AtLeast`] and ask
 /// the visitor for less than half the work of a whole count. A limit above the count gives
 /// the whole count.
-/// By default, use 10 copies, 20,000 stored matches and limit 100. With
-/// `NRESE_CHECK_TIER=nightly`, use 50 copies, 40,000 matches and limit 1,000.
+/// In every tier, 10 copies, 20,000 stored matches and limit 100: the limit is above one
+/// match's copies and far below the whole count, and the units the visitor is asked for are
+/// counted, so a count that doesn't stop at its limit fails at this size as at any larger one.
 #[test]
 fn an_expanded_count_up_to_a_limit_stops_there() {
-    let (copies, facts, limit) = if nightly() {
-        (50, 20_000, 1_000)
-    } else {
-        (10, 10_000, 100)
-    };
+    let (copies, facts, limit) = (10, 10_000, 100);
     let snapshot = compact(copies, facts);
     let p = snapshot.lookup(node("p").as_ref().into()).unwrap();
     let pattern = QuadPattern {

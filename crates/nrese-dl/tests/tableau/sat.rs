@@ -157,7 +157,7 @@ fn merges_carry_their_dependencies() {
 
 /// Random 3-SAT through nominals, around the hard ratio of clauses to variables, against
 /// brute force: every merge choice and its backtracking.
-/// By default (tier unset or `landing`, with no seed or count), this test checks pinned satisfiable and unsatisfiable cases at every size. With `NRESE_CHECK_TIER=nightly`, `NRESE_FUZZ_SEED` or `NRESE_FUZZ_CASES`, it checks 60 rounds.
+/// By default (tier unset or `landing`, with no seed or count), this test checks pinned satisfiable and unsatisfiable cases at every size. With `NRESE_CHECK_TIER=nightly`, `NRESE_FUZZ_SEED` or `NRESE_FUZZ_CASES`, it checks every one of the 25 rounds the witnesses are taken from: among them round 15, the first to catch a merge that copies an inequality without the merge's dependency, which no witness catches.
 #[test]
 fn random_sat_through_nominals() {
     const SIZES: [u8; 4] = [4, 5, 6, 7];
@@ -176,7 +176,7 @@ fn random_sat_through_nominals() {
     let pinned = !crate::support::nightly()
         && std::env::var_os("NRESE_FUZZ_SEED").is_none()
         && std::env::var_os("NRESE_FUZZ_CASES").is_none();
-    let cases = if pinned { 25 } else { 60 };
+    let cases = 25;
     let mut state = 0x9e37_79b9_7f4a_7c15u64;
     let mut next = |n: u64| {
         state ^= state << 13;

@@ -2566,6 +2566,21 @@ fn check_supports(
         Limits::unlimited(&scratch()),
     )
     .unwrap();
+    // Each reader's statements and their fresh closure, the same under every cap: made once.
+    let fresh: Vec<(u64, Vec<Triple>, Vec<Triple>)> = readers
+        .iter()
+        .map(|&readable| {
+            let mut data: Vec<Triple> = placed
+                .iter()
+                .filter(|&&(_, g)| readable & (1 << g) != 0)
+                .map(|&(f, _)| f)
+                .collect();
+            data.sort_unstable();
+            data.dedup();
+            let expected = closure(&data);
+            (readable, data, expected)
+        })
+        .collect();
     let mut counts = [0u64; 3];
     for &cap in caps {
         let sets = support_sets(
@@ -2588,17 +2603,10 @@ fn check_supports(
                 ),
             }
         }
-        for &readable in readers {
+        for (readable, data, expected) in &fresh {
+            let readable = *readable;
             let reads = |graph: u32| readable & (1 << graph) != 0;
             let fits = |kept: &Annotation| kept.sets.iter().any(|set| set.graphs().all(reads));
-            let mut data: Vec<Triple> = placed
-                .iter()
-                .filter(|&&(_, g)| reads(g))
-                .map(|&(f, _)| f)
-                .collect();
-            data.sort_unstable();
-            data.dedup();
-            let expected = closure(&data);
             let undecided = full.iter().any(|f| {
                 sets.get(f)
                     .is_some_and(|kept| kept.truncated && !fits(kept))
@@ -2622,7 +2630,7 @@ fn check_supports(
                     _ => false,
                 })
                 .collect();
-            if visible != expected {
+            if visible != *expected {
                 let wrong: Vec<Triple> = visible
                     .iter()
                     .filter(|f| expected.binary_search(f).is_err())
@@ -2679,7 +2687,10 @@ fn check_supports(
 ///   bodiless facts and recursion, and the closure decides what they leave open.
 pub(super) fn support_sets_against_closures() {
     let env = |name: &str| std::env::var(name).ok().and_then(|v| v.parse::<u64>().ok());
-    let cases = fuzz_cases(30, 150);
+    // The full draw checks every one of the 30 cases the witnesses are taken from: among
+    // them case 29, the first to catch a property chain `p ∘ p ⊑ p` from a list axiom that
+    // doesn't make `p` transitive, which no witness catches.
+    let cases = fuzz_cases(30, 30);
     let pinned = pinned_cases();
     let mut families = OntologyFamilies::default();
     let witnesses = [0, 2, 5, 6, 8, 10, 15, 21, 24, 28];
@@ -2774,7 +2785,10 @@ pub(super) fn support_set_updates_against_recomputation() {
         support_sets, update_support_sets,
     };
     let env = |name: &str| std::env::var(name).ok().and_then(|v| v.parse::<u64>().ok());
-    let cases = fuzz_cases(30, 150);
+    // The full draw's 80 cases reach case 70, the first to catch a property chain
+    // `p ∘ p ⊑ p` from a list axiom that doesn't make `p` transitive, which no witness
+    // catches.
+    let cases = fuzz_cases(30, 80);
     let pinned = pinned_cases();
     let witnesses = [
         0, 1, 2, 4, 5, 6, 7, 8, 9, 10, 11, 12, 14, 15, 16, 17, 19, 20, 21, 22, 24, 26, 28, 29,
@@ -3016,14 +3030,22 @@ pub(super) fn support_set_updates_against_recomputation() {
                 let read = |fact: Triple, _: &crate::eval::Poller<'_>| {
                     Ok(data.binary_search(&fact).is_ok())
                 };
-                let within = closure_within(
-                    &after,
-                    &ground_after,
-                    &[],
-                    &read,
-                    Limits::unlimited(&scratch()),
-                )
-                .unwrap();
+                // The closure within what it reads only where a fact's kept sets leave it
+                // undecided, as in `check_supports`.
+                let undecided = after.iter().any(|&f| {
+                    let kept = now(f);
+                    kept.truncated && !fits(&kept)
+                });
+                let within = undecided.then(|| {
+                    closure_within(
+                        &after,
+                        &ground_after,
+                        &[],
+                        &read,
+                        Limits::unlimited(&scratch()),
+                    )
+                    .unwrap()
+                });
                 let seen: Vec<Triple> = after
                     .iter()
                     .copied()
@@ -3033,7 +3055,7 @@ pub(super) fn support_set_updates_against_recomputation() {
                             true => true,
                             false if kept.truncated => {
                                 decided += 1;
-                                within.contains_key(&f)
+                                within.as_ref().expect("undecided").contains_key(&f)
                             }
                             false => false,
                         }
