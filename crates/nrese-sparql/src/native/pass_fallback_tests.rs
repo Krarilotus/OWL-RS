@@ -205,21 +205,12 @@ fn aggregated(
     limit: Option<usize>,
     route: Route,
 ) -> (Result<Vec<String>, String>, RouteCharges) {
-    aggregated_under(snapshot, query, &options(limit), route)
-}
-
-/// [`aggregated`] under `options`, whose memory envelope the caller can read afterwards.
-fn aggregated_under(
-    snapshot: &Snapshot,
-    query: &Query,
-    options: &QueryOptions,
-    route: Route,
-) -> (Result<Vec<String>, String>, RouteCharges) {
     let Query::Select { pattern, .. } = query else {
         panic!("a SELECT")
     };
     let (inner, variables, aggregates) = group_in(pattern);
-    let ctx = Context::new(snapshot, options, None, None);
+    let options = options(limit);
+    let ctx = Context::new(snapshot, &options, None, None);
     let refused = |error: NativeError| match QueryEvaluationError::from(error) {
         QueryEvaluationError::MemoryLimit(refused) => format!("{refused:?}"),
         other => panic!("{other:?}"),
@@ -355,14 +346,8 @@ fn shapes() -> Vec<String> {
 /// Spec: under every limit of a sweep from 200 kB to 6 MB, the general route answers as the
 /// per-column route does under the same limit; where the per-column route is refused, the
 /// general one is refused too or answers as the per-column route does without a limit.
-///
-/// The sweep steps by 100 kB up to the first limit at or above the most either route holds
-/// at once under 6 MB (its envelope's peak there), and then takes 6 MB: under a limit at or
-/// above what a route holds at its peak, no charge of it is refused, so the limits between
-/// answer as 6 MB does. A route that comes to hold more is swept further, up to 6 MB.
 #[test]
 fn a_pass_is_refused_only_where_the_per_column_route_is() {
-    const TOP: usize = 6_000_000;
     let snapshot = snapshot();
     let mut wrong = Vec::new();
     for text in shapes() {
@@ -370,27 +355,9 @@ fn a_pass_is_refused_only_where_the_per_column_route_is() {
         let shape = &text[text.find("?g (").unwrap()..text.find(" WHERE").unwrap()];
         let (unlimited, _) = aggregated(&snapshot, &query, None, Route::PerColumn);
         let unlimited = unlimited.expect("no limit");
-        let at_top = |route| {
-            let options = options(Some(TOP));
-            let (answer, _) = aggregated_under(&snapshot, &query, &options, route);
-            (answer, options.resources.memory.peak())
-        };
-        let (general_top, general_peak) = at_top(Route::General);
-        let (per_column_top, per_column_peak) = at_top(Route::PerColumn);
-        // Every limit below the peak, the first at or above it, and the top.
-        let swept = general_peak
-            .max(per_column_peak)
-            .div_ceil(100_000)
-            .clamp(2, 59);
-        let limits = (2..=swept).map(|k| k * 100_000).chain([TOP]);
-        for limit in limits {
-            let (general, per_column) = match limit {
-                TOP => (general_top.clone(), per_column_top.clone()),
-                _ => (
-                    aggregated(&snapshot, &query, Some(limit), Route::General).0,
-                    aggregated(&snapshot, &query, Some(limit), Route::PerColumn).0,
-                ),
-            };
+        for limit in (2..=60).map(|k| k * 100_000) {
+            let (general, _) = aggregated(&snapshot, &query, Some(limit), Route::General);
+            let (per_column, _) = aggregated(&snapshot, &query, Some(limit), Route::PerColumn);
             match (general, per_column) {
                 (Ok(general), Ok(per_column)) if general != per_column => {
                     wrong.push(format!("{shape} at {limit}: the routes answer differently"));
