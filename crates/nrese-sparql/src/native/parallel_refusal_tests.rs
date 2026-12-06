@@ -6,8 +6,9 @@
 //! on a pool of one worker, and checks that a pool of eight answers under it, trial after
 //! trial ([`many_never_above_one`]). A pool of one runs a parallel operator's parts one
 //! after another, in order. One test per operator whose parallel parts charge the query's
-//! budget. The full form (the nightly tier, `NRESE_CHECK_TIER=nightly`) judges each limit on
-//! three runs, over 10 trials; the default form on one run, in one trial.
+//! budget. The full form (the nightly tier, `NRESE_CHECK_TIER=nightly`) judges the limit one
+//! worker needs on three runs and eight workers' on three runs in each of 10 trials; the
+//! default form on one run, in one trial.
 
 use super::pass_fallback_tests::{grouped, options, repeated, snapshot};
 use super::*;
@@ -128,16 +129,25 @@ fn pool(threads: usize) -> rayon::ThreadPool {
         .expect("a pool")
 }
 
-/// Spec: see the module. The least limit under which `answers` answers on one worker, found
-/// in `bracket` (refused at its lower end, answered at its upper); then on eight workers, in
-/// each trial, an answer under it. Where eight workers are refused there, the least limit
-/// they need is found for the failure's message.
+/// Spec: see the module. The least limit under which `answers` answers on one worker in each
+/// of the form's runs, found in `bracket` (refused at its lower end, answered at its upper);
+/// then on eight workers, in each trial, an answer under it. Where eight workers are refused
+/// there, the least limit they need is found for the failure's message.
+///
+/// One worker runs the parts one after another, in index order, reading nothing of its pool
+/// (`nrese_exec::parts`), so the search judges each limit on one run and only the limit it
+/// finds on all the form's runs: where one of those is refused, the search goes on above it,
+/// on every run. The limit is the one a search on every run finds, for one run's probes.
 fn many_never_above_one(answers: &Answers<'_>, (low, high): (usize, usize)) {
     let (runs, trials) = form();
     let one_worker = pool(1);
     assert!(!answers(low, &one_worker), "refused at {low}");
     assert!(answers(high, &one_worker), "answers at {high}");
-    let one = least_answering(answers, &one_worker, (low, high), runs);
+    let mut one = least_answering(answers, &one_worker, (low, high), 1);
+    if !(1..runs).all(|_| answers(one, &one_worker)) {
+        eprintln!("one worker refused at {one} bytes in a later run");
+        one = least_answering(answers, &one_worker, (one, high), runs);
+    }
     eprintln!("one worker answers from {one} bytes");
     let many = pool(8);
     let above: Vec<usize> = (0..trials)
