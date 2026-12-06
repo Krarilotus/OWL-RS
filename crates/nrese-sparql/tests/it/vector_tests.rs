@@ -68,11 +68,15 @@ fn engine() -> Engine {
     engine
 }
 
-fn rows(engine: &Engine, query: &str, options: &QueryOptions) -> Vec<Vec<String>> {
+fn parsed(query: &str) -> nrese_sparql_syntax::Query {
     let text = format!("{PREFIXES}{query}");
-    let query = SparqlParser::new()
+    SparqlParser::new()
         .parse_query(&text)
-        .unwrap_or_else(|e| panic!("{e}: {text}"));
+        .unwrap_or_else(|e| panic!("{e}: {text}"))
+}
+
+fn rows(engine: &Engine, query: &str, options: &QueryOptions) -> Vec<Vec<String>> {
+    let query = parsed(query);
     let snapshot = engine.snapshot();
     let QueryResults::Solutions(solutions) = evaluate_query(&snapshot, &query, options).unwrap()
     else {
@@ -304,6 +308,66 @@ fn sibling_searches_given_the_rows_find_among_them() {
         item("item/1")
     );
     assert_eq!(found_beside(&engine, &[by_vector, by_q]), item("item/21"));
+}
+
+/// Spec: a group's last SERVICE is joined to the rest beside it, and that rest is a group
+/// of its own, its nested joins flattened: a search in a nested join is then one of the
+/// group's, after those written before it. Two items beside two searches, the first
+/// nearest to `item/1`, the second, in a join of its own, nearest to `item/21`: the first
+/// keeps `item/1`, and the second, given that row, keeps it. The group is the body of a
+/// FILTER EXISTS, which is evaluated as it stands, under a filter that keeps `item/1`: it
+/// exists. Had the second search gone first, it would have kept `item/21`, and the filter
+/// nothing. No text writes a join in a join (the parser flattens a group's groups into
+/// it); the algebra does.
+#[test]
+fn a_search_in_a_nested_join_follows_those_before_it() {
+    use nrese_sparql_syntax::algebra::{Expression, GraphPattern};
+    let engine = circle();
+    let mut query = parsed(&format!(
+        "ASK {{ FILTER EXISTS {{ VALUES ?item {{ <http://example.com/item/1> <http://example.com/item/21> }} \
+         ?item ex:embedding ?v . \
+         SERVICE nrv:search {{ ?v nrv:near {} ; nrv:k 1 ; nrv:exact true }} \
+         SERVICE nrv:search {{ ?v nrv:near {} ; nrv:k 1 ; nrv:exact true }} \
+         SERVICE SILENT ?endpoint {{ }} \
+         FILTER(?item = <http://example.com/item/1>) }} }}",
+        near(3.6),
+        near(75.6)
+    ));
+    let nrese_sparql_syntax::Query::Ask { pattern, .. } = &mut query else {
+        panic!("an ASK")
+    };
+    let GraphPattern::Project { inner, .. } = pattern else {
+        panic!("a projection: {pattern:?}")
+    };
+    let GraphPattern::Filter {
+        expr: Expression::Exists(body),
+        ..
+    } = &mut **inner
+    else {
+        panic!("a FILTER EXISTS: {inner:?}")
+    };
+    let GraphPattern::Filter { inner, .. } = &mut **body else {
+        panic!("a filter in the EXISTS: {body:?}")
+    };
+    let GraphPattern::Join { inputs } = &mut **inner else {
+        panic!("a join: {inner:?}")
+    };
+    let [values, bgp, first, second, silent] = std::mem::take(inputs)
+        .try_into()
+        .unwrap_or_else(|inputs| panic!("five inputs: {inputs:?}"));
+    assert!(matches!(values, GraphPattern::Values { .. }), "{values:?}");
+    assert!(matches!(bgp, GraphPattern::Bgp { .. }), "{bgp:?}");
+    *inputs = vec![
+        values,
+        first,
+        GraphPattern::Join {
+            inputs: vec![bgp, second],
+        },
+        silent,
+    ];
+    let snapshot = engine.snapshot();
+    let answer = evaluate_query(&snapshot, &query, &QueryOptions::default()).unwrap();
+    assert!(matches!(answer, QueryResults::Boolean(true)), "{answer:?}");
 }
 
 /// Spec: sibling searches in one group are a sequence, not nesting: each is given what is
