@@ -2503,6 +2503,117 @@ fn list_rules_follow_list_edits_under_the_delta_executor() {
 /// The default cap on sets per fact (`reasoner.support_sets`, nrese-store `config.rs`).
 const DEFAULT_SUPPORT_SETS: usize = 16;
 
+/// Statements placed in graphs, a `statement @graph` a line, as the oracles print a case;
+/// their terms are interned in the order given.
+fn placed_in(vocabulary: &mut LocalVocabulary, text: &str) -> Vec<(Triple, u32)> {
+    text.lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .map(|line| {
+            let (statement, graph) = line.rsplit_once(" @").expect("a statement @graph");
+            let graph = graph.parse().expect("a graph number");
+            (load(vocabulary, statement)[0], graph)
+        })
+        .collect()
+}
+
+/// A case of the support sets' oracle with a property chain `p2 ∘ p2 ⊑ p2` from a list
+/// axiom over `p2` facts (`ex:i1 ex:p2 ex:i5`, `ex:i5 ex:p2 ex:i3`): where the chain doesn't
+/// make `p2` transitive, the reader of every graph is shown the wrong `ex:p2` facts. Drawn
+/// once as case 29 of [`support_sets_against_closures`]; fixed here, whatever the
+/// generator draws.
+const CHAIN_SUPPORTS: &str = r#"ex:C1 owl:complementOf ex:C1 @0
+_:l1a rdf:first ex:p2 @1
+_:l1a rdf:rest _:l1b @2
+_:l1b rdf:first ex:p1 @2
+_:l1b rdf:rest rdf:nil @0
+ex:C4 owl:hasKey _:l1a @2
+ex:i0 rdf:type ex:C4 @0
+ex:C4 owl:complementOf ex:C3 @0
+ex:p1 rdfs:domain ex:C2 @0
+ex:C4 rdfs:subClassOf ex:C2 @2
+ex:C4 rdfs:subClassOf ex:C2 @2
+ex:i2 ex:p2 ex:i3 @1
+ex:i5 ex:p0 ex:i0 @0
+ex:i5 ex:p0 ex:i0 @1
+ex:i1 rdf:type ex:C4 @2
+ex:i4 ex:p1 ex:i1 @2
+ex:C4 rdfs:subClassOf ex:C4 @2
+ex:C4 rdfs:subClassOf ex:C4 @2
+_:l11a rdf:first ex:C3 @2
+_:l11a rdf:rest _:l11b @2
+_:l11b rdf:first ex:C2 @1
+_:l11b rdf:rest rdf:nil @2
+ex:C3 owl:intersectionOf _:l11a @0
+ex:p0 owl:equivalentProperty ex:p1 @2
+ex:C4 owl:onProperty ex:p3 @1
+ex:C4 owl:maxCardinality "0"^^<http://www.w3.org/2001/XMLSchema#nonNegativeInteger> @1
+ex:C2 owl:onProperty ex:p3 @0
+ex:C2 owl:hasValue ex:i0 @2
+ex:i0 ex:p1 ex:i2 @0
+ex:i0 ex:p1 ex:i2 @2
+ex:C3 owl:complementOf ex:C4 @1
+ex:i3 rdf:type ex:C4 @0
+ex:C1 rdfs:subClassOf ex:C2 @2
+ex:p1 rdfs:domain ex:C0 @0
+ex:C2 owl:equivalentClass ex:C2 @0
+ex:i5 owl:sameAs ex:i0 @0
+ex:i5 owl:sameAs ex:i0 @1
+ex:p2 rdfs:range ex:C4 @2
+ex:i3 rdf:type ex:C0 @2
+ex:i4 ex:p0 ex:i1 @1
+ex:i4 ex:p0 ex:i1 @0
+ex:i1 ex:p2 ex:i5 @1
+ex:i5 ex:p2 ex:i3 @1
+ex:i2 ex:p0 ex:i1 @1
+ex:p1 rdf:type owl:InverseFunctionalProperty @2
+ex:C2 owl:onProperty ex:p2 @0
+ex:C2 owl:hasValue ex:i1 @2
+_:l30a rdf:first ex:p2 @1
+_:l30a rdf:rest _:l30b @2
+_:l30b rdf:first ex:p2 @2
+_:l30b rdf:rest rdf:nil @0
+ex:p2 owl:propertyChainAxiom _:l30a @2
+ex:i0 rdf:type ex:C4 @1"#;
+
+/// A case of the support set updates' oracle with a property chain `p2 ∘ p2 ⊑ p2` from a
+/// list axiom, as placed before its change; the change moves two statements to the next
+/// graph and places one of the chain's list facts in a second graph
+/// ([`support_set_updates_against_recomputation`]). Drawn once as case 70; fixed here,
+/// whatever the generator draws.
+const CHAIN_UPDATE: &str = r#"ex:i0 ex:p3 ex:i4 @1
+_:l1a rdf:first ex:p2 @0
+_:l1a rdf:rest _:l1b @0
+_:l1b rdf:first ex:p2 @0
+_:l1b rdf:rest rdf:nil @2
+ex:p2 owl:propertyChainAxiom _:l1a @0
+ex:C4 owl:onProperty ex:p1 @1
+ex:C4 owl:maxCardinality "0"^^<http://www.w3.org/2001/XMLSchema#nonNegativeInteger> @2
+ex:i5 ex:p0 ex:i2 @2
+ex:C4 rdfs:subClassOf ex:C2 @0
+ex:p3 rdfs:domain ex:C1 @2
+ex:C4 owl:complementOf ex:C1 @2
+ex:p3 rdfs:subPropertyOf ex:p2 @1
+ex:C4 owl:complementOf ex:C4 @1
+ex:C0 rdfs:subClassOf ex:C1 @1
+ex:i3 rdf:type ex:C1 @1
+ex:i4 ex:p2 ex:i3 @0
+ex:p1 rdf:type owl:IrreflexiveProperty @0
+ex:C2 owl:onProperty ex:p0 @0
+ex:C2 owl:hasValue ex:i0 @2
+_:l14a rdf:first ex:C0 @1
+_:l14a rdf:rest _:l14b @2
+_:l14b rdf:first ex:C1 @2
+_:l14b rdf:rest rdf:nil @1
+ex:C0 owl:intersectionOf _:l14a @2
+ex:i3 owl:differentFrom ex:i5 @1
+ex:p3 rdf:type owl:ObjectProperty @0
+ex:p3 rdfs:subPropertyOf ex:p0 @0
+ex:p1 rdfs:domain ex:C1 @1
+ex:C4 owl:onProperty ex:p2 @0
+ex:C4 owl:maxCardinality "1"^^<http://www.w3.org/2001/XMLSchema#nonNegativeInteger> @2
+ex:p2 rdfs:range ex:C0 @2"#;
+
 /// One case of the support graph sets' oracle, under OWL 2 RL: statements `placed` in
 /// graphs (numbered below 64). For each cap of `caps` and each reader of `readers` (a mask
 /// of graphs), what the reader is decided to see (by its kept sets where they decide, by
@@ -2687,9 +2798,30 @@ fn check_supports(
 ///   bodiless facts and recursion, and the closure decides what they leave open.
 pub(super) fn support_sets_against_closures() {
     let env = |name: &str| std::env::var(name).ok().and_then(|v| v.parse::<u64>().ok());
-    // The full draw checks every one of the 30 cases the witnesses are taken from: among
-    // them case 29, the first to catch a property chain `p ∘ p ⊑ p` from a list axiom that
-    // doesn't make `p` transitive, which no witness catches.
+    // In every form, a fixed case catches a property chain `p ∘ p ⊑ p` from a list axiom
+    // that doesn't make `p` transitive, which no drawn witness catches. It counts toward no
+    // coverage. The full draw checks every one of the 30 cases the witnesses come from, for
+    // breadth.
+    {
+        let mut vocabulary = LocalVocabulary::default();
+        let placed = placed_in(&mut vocabulary, CHAIN_SUPPORTS);
+        let (rules, lists, schema) = (
+            Ruleset::Owl2Rl.rules(&mut vocabulary).unwrap(),
+            ListVocabulary::new(&mut vocabulary),
+            Schema::owl(&mut vocabulary),
+        );
+        let readers: Vec<u64> = (0..8).collect();
+        check_supports(
+            &vocabulary,
+            &rules,
+            &lists,
+            &schema,
+            &placed,
+            &readers,
+            &[usize::MAX, 1],
+            "the fixed chain case",
+        );
+    }
     let cases = fuzz_cases(30, 30);
     let pinned = pinned_cases();
     let mut families = OntologyFamilies::default();
@@ -2785,9 +2917,9 @@ pub(super) fn support_set_updates_against_recomputation() {
         support_sets, update_support_sets,
     };
     let env = |name: &str| std::env::var(name).ok().and_then(|v| v.parse::<u64>().ok());
-    // The full draw's 80 cases reach case 70, the first to catch a property chain
-    // `p ∘ p ⊑ p` from a list axiom that doesn't make `p` transitive, which no witness
-    // catches.
+    // In every form, a fixed case ([`CHAIN_UPDATE`]) comes first: it catches a property
+    // chain `p ∘ p ⊑ p` from a list axiom that doesn't make `p` transitive, which no drawn
+    // witness catches, and counts toward no coverage. The full draw's 80 cases add breadth.
     let cases = fuzz_cases(30, 80);
     let pinned = pinned_cases();
     let witnesses = [
@@ -2805,16 +2937,27 @@ pub(super) fn support_set_updates_against_recomputation() {
         };
         updated > planned / 4 && remarked > 0 && decided > 0
     };
-    for case in 0.. {
-        if (pinned && case == cases)
-            || (!pinned && !draws_on(case, cases, covered(updated, remarked, decided)))
+    // The fixed case (`None`), then the drawn ones.
+    for draw in std::iter::once(None).chain((0..).map(Some)) {
+        if let Some(case) = draw
+            && ((pinned && case == cases)
+                || (!pinned && !draws_on(case, cases, covered(updated, remarked, decided))))
         {
             break;
         }
+        let fixed = draw.is_none();
+        let witnessed = draw.is_some_and(|case| witnesses.contains(&case));
+        let case = draw.map_or_else(|| "fixed".to_owned(), |case| case.to_string());
         let mut case_families = OntologyFamilies::default();
-        let lines = case_families.input(&mut next, pinned && witnesses.contains(&case));
         let mut vocabulary = LocalVocabulary::default();
-        let pool = load(&mut vocabulary, &lines.join("\n"));
+        let fixed_before = fixed.then(|| placed_in(&mut vocabulary, CHAIN_UPDATE));
+        let pool: Vec<Triple> = match &fixed_before {
+            Some(placed) => placed.iter().map(|&(f, _)| f).collect(),
+            None => {
+                let lines = case_families.input(&mut next, pinned && witnessed);
+                load(&mut vocabulary, &lines.join("\n"))
+            }
+        };
         let rules = Ruleset::Owl2Rl.rules(&mut vocabulary).unwrap();
         let lists = ListVocabulary::new(&mut vocabulary);
         let schema = Schema::owl(&mut vocabulary);
@@ -2855,38 +2998,58 @@ pub(super) fn support_set_updates_against_recomputation() {
             graphs.dedup();
             graphs
         };
-        let mut placed: Vec<(Triple, u32)> = pool.iter().map(|&f| (f, next(3) as u32)).collect();
+        let mut placed: Vec<(Triple, u32)> = match fixed_before {
+            Some(placed) => placed,
+            None => pool.iter().map(|&f| (f, next(3) as u32)).collect(),
+        };
         let (before, ground_before) = state(&placed);
         // Change placements of statements no grounding rests on.
         let premises = ground_before.schema_premises();
-        let movable: Vec<usize> = (0..placed.len())
-            .filter(|&i| !premises.contains(&placed[i].0))
-            .collect();
-        if movable.is_empty() {
-            continue;
-        }
         let old_placed = placed.clone();
         let mut edits = HashSet::new();
-        for _ in 0..=next(3) {
-            let i = movable[next(movable.len())];
-            if placed[i].1 == u32::MAX {
+        if fixed {
+            // Two statements to the next graph, and a list fact into a second one.
+            let &[first, rest, complement] = &load(
+                &mut vocabulary,
+                "_:l1a rdf:first ex:p2\n_:l1a rdf:rest _:l1b\nex:C4 owl:complementOf ex:C4",
+            )[..] else {
+                unreachable!("three statements")
+            };
+            for (fact, graph) in &mut placed {
+                if *fact == first || *fact == complement {
+                    *graph = (*graph + 1) % 3;
+                }
+            }
+            placed.push((rest, 1));
+        } else {
+            let movable: Vec<usize> = (0..placed.len())
+                .filter(|&i| !premises.contains(&placed[i].0))
+                .collect();
+            if movable.is_empty() {
                 continue;
             }
-            const EDITS: usize = 3;
-            let kind = next(EDITS);
-            edits.insert(kind);
-            match kind {
-                0 => placed[i].1 = (placed[i].1 + 1) % 3,
-                1 => placed.push((placed[i].0, next(3) as u32)),
-                _ => placed[i].1 = u32::MAX,
+            for _ in 0..=next(3) {
+                let i = movable[next(movable.len())];
+                if placed[i].1 == u32::MAX {
+                    continue;
+                }
+                const EDITS: usize = 3;
+                let kind = next(EDITS);
+                edits.insert(kind);
+                match kind {
+                    0 => placed[i].1 = (placed[i].1 + 1) % 3,
+                    1 => placed.push((placed[i].0, next(3) as u32)),
+                    _ => placed[i].1 = u32::MAX,
+                }
             }
-        }
-        placed.retain(|&(_, g)| g != u32::MAX);
-        if pinned && !witnesses.contains(&case) {
-            continue;
+            placed.retain(|&(_, g)| g != u32::MAX);
+            if pinned && !witnessed {
+                continue;
+            }
         }
         let (after, ground_after) = state(&placed);
         if ground_after.schema_premises() != premises {
+            assert!(!fixed, "the fixed case's change keeps the schema premises");
             continue;
         }
         // Touched: a fact whose graphs changed, or that entered or left the closure.
@@ -3070,13 +3233,18 @@ pub(super) fn support_set_updates_against_recomputation() {
                 );
             }
         }
-        match served {
-            true => {
+        match (fixed, served) {
+            (true, served) => {
+                assert!(served, "the fixed case's update is served");
+                // It counts toward no coverage.
+                (remarked, decided) = (0, 0);
+            }
+            (false, true) => {
                 updated += 1;
                 kinds.extend(edits);
                 families.extend(case_families);
             }
-            false => refused += 1,
+            (false, false) => refused += 1,
         }
     }
     assert!(

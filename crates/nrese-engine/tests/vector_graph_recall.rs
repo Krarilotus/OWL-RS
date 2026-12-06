@@ -18,9 +18,9 @@ use nrese_rdf::{Literal, NamedNode, QuadRef};
 static ALLOCATOR: measure::Measured<std::alloc::System> = measure::Measured(std::alloc::System);
 
 /// A large space is searched through its graph and finds what the exact scan finds.
-/// In every tier, the threaded build threshold rounded up to a whole radius: the smallest
-/// space whose graph is built on a thread and searched, where a selective filter still takes
-/// the exact route.
+/// In every tier, `SYNC_BUILD` rounded up to a whole radius: a space of that many vectors,
+/// its graph warmed (`prepare_vector_graph`) before the search, which the graph answers;
+/// a selective filter still takes the exact route.
 #[test]
 fn large_spaces_are_searched_through_a_graph() {
     if !measure::alone() {
