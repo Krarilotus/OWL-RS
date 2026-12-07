@@ -167,8 +167,8 @@ pub struct UpdateContext<'a> {
     /// The request's memory envelope within the catalog's budget: the `WHERE` clauses (and
     /// a front-end's patterns) draw from it, as the request's DL gate does.
     pub(crate) memory: nrese_exec::Envelope,
-    /// The budget the requests share, within which an update's parse with a memory limit of
-    /// its own is charged ([`apply_sparql_update`]).
+    /// The budget the requests share, within which an update with a memory limit of its own
+    /// is charged its parse and `WHERE` ([`apply_sparql_update`]).
     pub(crate) shared: Option<Arc<nrese_exec::SharedBudget>>,
     /// Stops a long-running `WHERE` clause.
     pub(crate) cancellation: &'a CancellationToken,
@@ -217,16 +217,30 @@ impl UpdateContext<'_> {
         requester: &crate::Requester,
         using: Option<nrese_sparql::QueryDatasetSpecification>,
     ) -> UpdateOptions {
+        self.update_options_within(requester, using, &self.memory)
+    }
+
+    /// As [`Self::update_options`], charged to `memory` in place of the request's envelope:
+    /// a SPARQL update's own limit ([`apply_sparql_update`]).
+    pub(crate) fn update_options_within(
+        &self,
+        requester: &crate::Requester,
+        using: Option<nrese_sparql::QueryDatasetSpecification>,
+        memory: &nrese_exec::Envelope,
+    ) -> UpdateOptions {
         let (read_model, read) = crate::support::Reading::of(
             &self.supports,
             self.compilation,
             &requester.read,
-            &self.memory,
+            memory,
             Some(self.cancellation),
         );
         UpdateOptions {
             using,
-            resources: self.resources(),
+            resources: nrese_sparql::Resources {
+                memory: memory.clone(),
+                ..self.resources()
+            },
             union_default_graph: self.union_default_graph,
             services: self.services.clone(),
             access: requester.read.access().cloned(),
@@ -249,12 +263,13 @@ pub(crate) fn apply_sparql_update<T: nrese_sparql::UpdateTarget>(
 ) -> Result<(), StoreError> {
     use crate::query_executor::{ParseCharge, parse_error};
     use nrese_sparql::compat::parse_update_charged as parse;
-    // Charged to an envelope of the request's memory limit within the shared budget, exactly,
-    // dropped with the parse (without a limit, to the request's envelope); each attempt on its
+    // Parse and evaluation are charged to one envelope, as a query's parse and run are: the
+    // request's memory limit within the shared budget (without a limit, the request's
+    // envelope); its writes draw on the transaction's. Each parse attempt is charged on its
     // own, the charge of the one that made the update held while the update runs. Read as a
     // query's pattern is (`nrese_sparql::compat`), its WHERE clauses rewritten.
     let memory = match request.memory_limit {
-        Some(limit) => nrese_exec::Envelope::exact(Some(limit), context.shared.clone()),
+        Some(limit) => nrese_exec::Envelope::new(Some(limit), context.shared.clone()),
         None => context.memory.clone(),
     };
     let charged = || ParseCharge::on(&memory);
@@ -290,7 +305,7 @@ pub(crate) fn apply_sparql_update<T: nrese_sparql::UpdateTarget>(
         &request.using_graphs,
         &request.using_named_graphs,
     )?;
-    let mut options = context.update_options(requester, using);
+    let mut options = context.update_options_within(requester, using, &memory);
     if let Some(staged) = &request.staged {
         options.search_scope = staged.search_scope;
     }

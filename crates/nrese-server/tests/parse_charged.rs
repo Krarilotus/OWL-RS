@@ -529,8 +529,8 @@ fn parse_is_charged_to_the_request_saved_query_text() {
     );
 }
 
-/// Spec: an update's parse alone is held to the request's memory limit; its writes draw on
-/// the budget the requests share. A statements write and a `CLEAR DEFAULT` whose pending
+/// Spec: an update's parse and `WHERE` are held to the request's memory limit; its writes
+/// draw on the budget the requests share. A statements write and a `CLEAR DEFAULT` whose pending
 /// changes hold more than the limit (a hundred thousand statements) are done within it.
 #[test]
 fn writes_are_not_held_to_the_request_s_memory_limit() {
