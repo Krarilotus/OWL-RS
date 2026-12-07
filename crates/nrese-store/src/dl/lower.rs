@@ -42,7 +42,16 @@ pub(crate) fn tbox_taxonomy(store: &StoreService, ontology: &Ontology) -> Taxono
             tbox.sources.push(sources.clone());
         }
     }
-    classify::classify(&tbox, &super::classification::options(store))
+    #[cfg_attr(not(test), allow(unused_mut))]
+    let mut options = super::classification::options(store);
+    #[cfg(test)]
+    if super::bounds::seam::at(
+        &store.dl().bounds,
+        super::bounds::seam::Point::TaxonomyDeadline,
+    ) {
+        options.timeout = Some(std::time::Duration::ZERO);
+    }
+    classify::classify(&tbox, &options)
 }
 
 /// The memberships `taxonomy` adds to `snapshot`'s: `(a rdf:type D)` for each member `a`

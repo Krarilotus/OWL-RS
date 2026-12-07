@@ -79,8 +79,14 @@ pub(crate) mod seam {
         Build,
         /// Make the next read's U1 build start past its deadline.
         BuildDeadline,
+        /// Make the next read's taxonomy of the TBox start past its deadline.
+        TaxonomyDeadline,
         /// The TBox's taxonomy for a read, not begun.
         Taxonomy,
+        /// The TBox's taxonomy for a read built, its charge not begun.
+        TaxonomyCharge,
+        /// The TBox's taxonomy for a read charged, or its charge refused ([`charged`]).
+        TaxonomyCharged,
         /// A read has pinned the publication's upper bound.
         Eligible,
         /// A commit built the next eligible set and is about to build the stack.
@@ -98,6 +104,43 @@ pub(crate) mod seam {
     type Hook = Box<dyn FnOnce() + Send>;
     /// One hook a store and point: tests running at once, each on its own store, keep theirs.
     static HOOKS: Mutex<Vec<(usize, Point, Hook)>> = Mutex::new(Vec::new());
+
+    /// A taxonomy's charge as a watching test sees it: held weakly, with its bytes.
+    pub(crate) type Charge = (
+        std::sync::Weak<nrese_exec::cell::Kept<super::Taxonomy>>,
+        usize,
+    );
+    /// The taxonomy charges of the stores tests watch ([`watch_charges`]), by store.
+    static CHARGES: Mutex<Vec<(usize, Vec<Charge>)>> = Mutex::new(Vec::new());
+
+    /// Records the taxonomy charges of `bounds`' reads from now on, until [`charges`].
+    pub(crate) fn watch_charges(bounds: &super::Bounds) {
+        let mut watched = CHARGES.lock().unwrap_or_else(|p| p.into_inner());
+        watched.retain(|(k, _)| *k != key(bounds));
+        watched.push((key(bounds), Vec::new()));
+    }
+
+    /// The taxonomy charges recorded for `bounds` since [`watch_charges`], whose watch ends.
+    pub(crate) fn charges(bounds: &super::Bounds) -> Vec<Charge> {
+        let mut watched = CHARGES.lock().unwrap_or_else(|p| p.into_inner());
+        let at = watched.iter().position(|(k, _)| *k == key(bounds));
+        at.map(|at| watched.swap_remove(at).1).unwrap_or_default()
+    }
+
+    /// A read's taxonomy charged (`Some`) or its charge refused (`None`): recorded where
+    /// `bounds` is watched, then [`Point::TaxonomyCharged`]'s hook run.
+    pub(crate) fn charged(
+        bounds: &super::Bounds,
+        charge: Option<&Arc<nrese_exec::cell::Kept<super::Taxonomy>>>,
+    ) {
+        if let Some(charge) = charge {
+            let mut watched = CHARGES.lock().unwrap_or_else(|p| p.into_inner());
+            if let Some((_, charges)) = watched.iter_mut().find(|(k, _)| *k == key(bounds)) {
+                charges.push((Arc::downgrade(charge), charge.bytes()));
+            }
+        }
+        at(bounds, Point::TaxonomyCharged);
+    }
 
     struct Probes {
         store: Arc<super::StoreService>,
@@ -1866,10 +1909,14 @@ fn taxonomy(store: &StoreService, snapshot: &Snapshot, published: &Published) ->
         let taxonomy = super::lower::tbox_taxonomy(store, ontology.value());
         let bytes = nrese_dl::memory::taxonomy_bytes(&taxonomy);
         let taxonomy = Arc::new(taxonomy);
+        #[cfg(test)]
+        seam::at(bounds, seam::Point::TaxonomyCharge);
         let budget = Arc::clone(bounds.kept());
-        nrese_exec::cell::Kept::charge(Arc::clone(&taxonomy), bytes, budget)
-            .map(Arc::new)
-            .map_err(|_| taxonomy)
+        let charge = nrese_exec::cell::Kept::charge(Arc::clone(&taxonomy), bytes, budget);
+        let charge = charge.map(Arc::new);
+        #[cfg(test)]
+        seam::charged(bounds, charge.as_ref().ok());
+        charge.map_err(|_| taxonomy)
     };
     loop {
         match bounds
