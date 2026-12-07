@@ -957,3 +957,7 @@ pub(super) fn check_closed_for_answers(
     }
     Ok(lower)
 }
+
+#[cfg(test)]
+#[path = "analysis_reach_tests.rs"]
+mod reach_tests;
