@@ -91,7 +91,8 @@ fn the_n3_serializer_writes_what_n3_holds_and_refuses_a_triple_term() {
             serializer.serialize_quad(quad);
         }
         let mut written = Vec::new();
-        let outcome = match serializer.finish(&mut written) {
+        let finished = serializer.finish(&mut written).map(|_| ());
+        let outcome = match finished {
             Ok(_) => Err(format!("finished: {}", String::from_utf8_lossy(&written))),
             Err(e) if e.kind() != io::ErrorKind::InvalidInput => {
                 Err(format!("refused as {:?}", e.kind()))
