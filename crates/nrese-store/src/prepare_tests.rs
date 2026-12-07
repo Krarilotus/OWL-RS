@@ -464,6 +464,38 @@ fn a_failed_key_waits_for_an_explicit_retry() {
     assert_eq!(pipeline.write_program_metrics(), (2, 2, 0));
 }
 
+/// Spec: a write that waited on a preparation which stopped because the process's memory
+/// couldn't be read is refused as that, the server's fault, not as a stop at the limit,
+/// which would tell its client the same write may succeed later.
+#[test]
+fn a_write_whose_preparation_found_memory_unreadable_is_told_so() {
+    static UNREAD: AtomicBool = AtomicBool::new(false);
+    fn capacity() -> nrese_exec::memory::Reading {
+        if UNREAD.load(Ordering::Acquire) {
+            Err(nrese_exec::memory::Unread::Failed)
+        } else {
+            Ok(1 << 40)
+        }
+    }
+    let store = StoreService::new(StoreConfig::in_memory())
+        .unwrap()
+        .with_capacity(capacity);
+    let store = loaded(store, SCHEMA);
+    UNREAD.store(true, Ordering::Release);
+    let pipeline = MutationPipeline::new(store, rl());
+    let error = apply(&pipeline, &MutationTicket::new()).unwrap_err();
+    assert!(
+        matches!(
+            &error,
+            MutationError::Store {
+                source: StoreError::MemoryUnreadable { .. },
+                ..
+            }
+        ),
+        "{error:?}"
+    );
+}
+
 /// Spec: the blocked preparation of one repository leaves another repository's write
 /// free to finish. A write may start its own repository's preparation ahead of startup.
 #[test]
