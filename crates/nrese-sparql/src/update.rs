@@ -194,9 +194,9 @@ pub fn apply_update<T: UpdateTarget>(
 }
 
 /// [`apply_update`], what the update copies and what its templates make charged to `writes`
-/// in place of what each `WHERE` evaluation may use: an `ADD`, `COPY` or `MOVE`'s source
-/// and the changes a `DELETE`/`INSERT` stages. For a caller whose `WHERE` clauses are held to
-/// a limit its writes are not.
+/// in place of what each `WHERE` evaluation may use: an `ADD`, `COPY` or `MOVE`'s source,
+/// the changes a `DELETE`/`INSERT` stages, and the snapshot of the pending state a `WHERE`
+/// reads. For a caller whose `WHERE` clauses are held to a limit its writes are not.
 pub fn apply_update_with_writes<T: UpdateTarget>(
     tx: &mut T,
     update: &Update,
@@ -204,9 +204,10 @@ pub fn apply_update_with_writes<T: UpdateTarget>(
     writes: &nrese_exec::Envelope,
 ) -> Result<(), UpdateError> {
     // What a `WHERE` clause's snapshot of the pending state is charged to: one budget for the
-    // request, drawn from its envelope, so an unchanged state's snapshot is the one kept, not
-    // made again (the pending-snapshot memo is per budget).
-    let budget = Arc::new(options.resources.memory.part());
+    // request, drawn from `writes`, the envelope it is kept on with the changes it shows, so an
+    // unchanged state's snapshot is the one kept, not made again (the pending-snapshot memo is
+    // per budget); the `WHERE` itself is evaluated within `options`.
+    let budget = Arc::new(writes.part());
     for operation in &update.operations {
         if options.resources.check().is_err() {
             return Err(UpdateError::Cancelled);
