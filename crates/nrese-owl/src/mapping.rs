@@ -541,13 +541,14 @@ pub const BLANK_NODE: &str = "a blank node";
 /// How a reader is told a term the source can't give back ([`QlTerms::text`]).
 pub const UNREADABLE: &str = "an unreadable term";
 
-/// `t` as a reader is told it ([`QlTerms::text`], [`UNREADABLE`]); `None` for a blank node,
-/// which is never named.
+/// `t` as a reader is told it ([`QlTerms::text`]): [`UNREADABLE`] where the source can't give
+/// it back, whatever kind its id is tagged with, as a reason prints it; `None` for a blank
+/// node the source gives back, which is never named.
 fn told(terms: &dyn QlTerms, t: Term) -> Option<String> {
-    if terms.kind(t) == TermKind::Blank {
-        return None;
-    }
-    Some(terms.text(t).unwrap_or_else(|| UNREADABLE.to_owned()))
+    let Some(text) = terms.text(t) else {
+        return Some(UNREADABLE.to_owned());
+    };
+    (terms.kind(t) != TermKind::Blank).then_some(text)
 }
 
 /// `t` kept in `slot` where it is less than the term there: on the QL read (`text`) by the
