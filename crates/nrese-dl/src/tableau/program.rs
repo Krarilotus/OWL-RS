@@ -270,6 +270,12 @@ impl Omissions {
         self.fatal == 0 && self.causes == [cause]
     }
 
+    /// The normalisation's causes that leave answers a lower bound, each once, in the order
+    /// first met.
+    pub fn causes(&self) -> &[Unsupported] {
+        &self.causes
+    }
+
     /// The EL fallback can cover role automata and literal role regularity omissions.
     pub fn only_role_automata_and_regularity(&self) -> bool {
         use Unsupported::{IrregularRoleHierarchy, RoleAutomatonOutsideRegularClass};

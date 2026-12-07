@@ -476,14 +476,17 @@ async fn an_answer_outside_the_engines_regular_class_names_that_cause()
 
 /// The EL classifier's answer on an input outside OWL 2 DL says so in every form: the
 /// header names what is outside and the procedure, the JSON carries the record with its
-/// two texts, and the N-Triples form starts with a comment line saying both. Without a
-/// range, the answer is complete. Every form is checked; the failures are reported together.
+/// two texts, the second saying the input breaks OWL 2 DL's global restrictions (the reader
+/// found the hierarchy irregular, §11.2), and the N-Triples form starts with a comment line
+/// saying both. Without a range, the answer is complete. Every form is checked; the
+/// failures are reported together.
 #[tokio::test]
 async fn an_answer_outside_owl2_dl_is_marked_in_every_form()
 -> Result<(), Box<dyn std::error::Error>> {
     const HEADER: &str = "complete; regime=owl2-dl; outside=\"an irregular role hierarchy\"; by=el";
     const GUARANTEED: &str = "Every subsumption listed holds under the OWL 2 Direct Semantics.";
-    const NOT_GUARANTEED: &str = "That other OWL 2 DL reasoners give this answer:";
+    const NOT_GUARANTEED: &str = "That other OWL 2 DL reasoners give this answer: the input \
+        breaks OWL 2 DL's global restrictions; reasoners that check them refuse it.";
     let dir = tempfile::tempdir()?;
     let path = dir.path().join("irregular.ttl");
     std::fs::write(&path, IRREGULAR)?;
@@ -533,7 +536,7 @@ async fn an_answer_outside_owl2_dl_is_marked_in_every_form()
         let triples = body_text(response).await?;
         let first = triples.lines().next().unwrap_or_default();
         let marked = first
-            .starts_with("# Outside OWL 2 DL (an irregular role hierarchy); answered by el.")
+            .starts_with("# The DL engines leave out an irregular role hierarchy; answered by el.")
             && first.contains(&format!("Guaranteed: {GUARANTEED}"))
             && first.contains(&format!("Not guaranteed: {NOT_GUARANTEED}"));
         let answered = triples.contains(

@@ -9,7 +9,7 @@
 //! The context core receives the store's explicit process-memory policy, including zero
 //! to disable its watch; opening another store cannot change that policy.
 //!
-//! Where an irregular role hierarchy is all the DL engines leave out, the EL classifier
+//! Where role automata are all the DL engines leave out, the EL classifier
 //! may answer instead ([`el_answer`]); its complete answers are kept per revision too.
 
 use std::collections::{HashMap, HashSet};
@@ -17,6 +17,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use nrese_dl::classify::{self, Realisation, Taxonomy};
+use nrese_dl::tableau::Omissions;
 use nrese_dl::verdict::Verdict;
 use nrese_engine::{ReadModel, Snapshot, TermId, TermKind};
 use nrese_exec::cell::{BuildCell, Claim, End, Ended, Joined, Kind};
@@ -351,24 +352,55 @@ pub(crate) struct El {
     /// Why subsumptions may be missing: an object-property range, whose completeness the
     /// cited proof doesn't cover ([`el_outside`]).
     pub unproven: Option<String>,
+    /// What the answer says about itself ([`el_outside`]).
+    pub outside: nrese_sparql::Outside,
 }
 
-/// What the EL classifier's answers say about themselves, outside OWL 2 DL: the input's
-/// irregular role hierarchy, and the texts of what they guarantee and what not. The proof
-/// cited is the EL++ calculus's (Baader, Brandt and Lutz, "Pushing the EL Envelope", IJCAI
-/// 2005, Lemma 3 and Theorem 4): arbitrary role inclusions, no ranges.
-pub(crate) fn el_outside() -> nrese_sparql::Outside {
+/// What the EL classifier's answers say about themselves where the DL engines left out role
+/// automata ([`el_answer`]): what was left out, and the texts of what they guarantee and what
+/// not. `irregular`: the reader found the role hierarchy outside OWL 2 DL's global
+/// restrictions (*Structural Specification* §11.2, its own diagnostic). Only then is the input
+/// named an irregular role hierarchy and said to break them. Without it the input is within
+/// OWL 2 DL, and only the engines' role automata leave it out: the order their construction
+/// needs, which also orders the plain role inclusions, or an automaton they could not build.
+/// The proof cited is the EL++ calculus's (Baader, Brandt and Lutz, "Pushing the EL
+/// Envelope", IJCAI 2005, Lemma 3 and Theorem 4): arbitrary role inclusions, no ranges.
+pub(crate) fn el_outside(left_out: &Omissions, irregular: bool) -> nrese_sparql::Outside {
+    let mut what = Vec::new();
+    if irregular {
+        what.push(Unsupported::IrregularRoleHierarchy.as_str());
+    }
+    for &cause in left_out.causes() {
+        let item = match cause {
+            // The reader's breach is why the engine could build no automaton.
+            Unsupported::IrregularRoleHierarchy if irregular => continue,
+            Unsupported::IrregularRoleHierarchy => "a role automaton the engine could not build",
+            other => other.as_str(),
+        };
+        if !what.contains(&item) {
+            what.push(item);
+        }
+    }
     nrese_sparql::Outside {
-        what: vec![Unsupported::IrregularRoleHierarchy.as_str()],
+        what,
         by: "el",
         guaranteed: "Every subsumption listed holds under the OWL 2 Direct Semantics. Where \
              the input states no object-property range, none is missing (the EL++ completion \
              rules, Baader, Brandt and Lutz 2005, Lemma 3). These rules need no regular role \
              hierarchy.",
-        not_guaranteed: "That other OWL 2 DL reasoners give this answer: the input breaks \
-             OWL 2 DL's global restrictions; reasoners that check them refuse it. Completeness \
-             where the input states an object-property range. The OWL 2 RDF-Based Semantics. \
-             Realisation, which still answers only the DL engines' lower bound.",
+        not_guaranteed: match irregular {
+            true => {
+                "That other OWL 2 DL reasoners give this answer: the input breaks OWL 2 DL's \
+                 global restrictions; reasoners that check them refuse it. Completeness where \
+                 the input states an object-property range. The OWL 2 RDF-Based Semantics. \
+                 Realisation, which still answers only the DL engines' lower bound."
+            }
+            false => {
+                "Completeness where the input states an object-property range. The OWL 2 \
+                 RDF-Based Semantics. Realisation, which still answers only the DL engines' \
+                 lower bound."
+            }
+        },
     }
 }
 
@@ -393,7 +425,8 @@ pub(crate) fn kept_el(store: &StoreService, snapshot: &Snapshot) -> Option<Arc<E
 }
 
 /// The EL classifier's classification of `snapshot`'s asserted statements, where `taxonomy`
-/// (the DL engines') left out an irregular role hierarchy and nothing else, and the EL
+/// (the DL engines') left out role automata and nothing else (an irregular role hierarchy,
+/// or one their construction can't take: [`el_outside`] says which), and the EL
 /// classifier is complete for the ontology: no assertion, no range with a chain
 /// ([`el_complete_for`]), nothing it skipped. Its completion rules (CR6) need no regular
 /// hierarchy. Taken only where the store answers outside OWL 2 DL by a proven procedure
@@ -420,7 +453,7 @@ pub(crate) fn el_answer(
     if store.outside_profile() != crate::dl::OutsideProfile::Proven {
         return None;
     }
-    // The driver's lower bound, where an irregular role hierarchy is all it left out.
+    // The driver's lower bound, where role automata are all it left out.
     if !taxonomy.left_out.only_role_automata_and_regularity() {
         return None;
     }
@@ -455,6 +488,11 @@ pub(crate) fn el_answer(
         }
         _ => None,
     });
+    // The reader's own finding: the role hierarchy outside §11.2.
+    let irregular = ontology
+        .diagnostics
+        .iter()
+        .any(|d| matches!(d, nrese_owl::Diagnostic::IrregularPropertyHierarchy { .. }));
     drop(ontology);
     let room = || memory_stop.room();
     if stop() {
@@ -539,6 +577,7 @@ pub(crate) fn el_answer(
         classification,
         consistency,
         unproven,
+        outside: el_outside(&taxonomy.left_out, irregular),
     });
     keep(&store.dl().classification.el, snapshot.revision(), &el);
     Some(ElRoute::Answered(el))

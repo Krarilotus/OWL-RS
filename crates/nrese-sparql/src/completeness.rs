@@ -34,7 +34,9 @@ pub struct Completeness {
 /// guarantee (docs/design/owl2-dl.md §16).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Outside {
-    /// What in the input is outside the profile: `an irregular role hierarchy`.
+    /// What the profile's engines left out that the procedure answers past: `an irregular
+    /// role hierarchy` (outside the profile), or `a role automaton outside the engine's
+    /// regular class` (within it, outside the engines' construction).
     pub what: Vec<&'static str>,
     /// The procedure that answered: `el`.
     pub by: &'static str,
