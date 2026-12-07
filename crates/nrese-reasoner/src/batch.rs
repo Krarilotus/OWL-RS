@@ -291,6 +291,9 @@ pub struct Materialisation {
     /// Consistency violations on the closure, sorted, charged to the run's budget.
     pub violations: Violations,
     pub diagnostics: Vec<super::lists::ListDiagnostic>,
+    /// The member lists of the `owl:AllDisjointProperties` axioms its consistency check read,
+    /// one per axiom.
+    pub(crate) disjoint_lists: Vec<Vec<u64>>,
     pub rounds: usize,
     /// Rules after grounding, at the end.
     pub ground_rules: usize,
@@ -2840,7 +2843,7 @@ pub(crate) fn fact_rules<S: Source + ?Sized>(
         .collect();
     let templates = out.len();
     if let Some(vocabulary) = lists {
-        let (list_rules, _, found) = super::lists::compile(
+        let (list_rules, _, found, _) = super::lists::compile(
             vocabulary,
             &AllFacts(source, poll),
             predicates,
@@ -2857,7 +2860,9 @@ pub(crate) fn fact_rules<S: Source + ?Sized>(
     (out, templates)
 }
 
-/// The consistency rules and the pairwise list checks over `source`.
+/// The consistency rules and the pairwise list checks over `source`; the member lists of
+/// the `owl:AllDisjointProperties` axioms they read go to `disjoint_lists`.
+#[allow(clippy::too_many_arguments)]
 fn consistency_rules(
     source: &Current<'_>,
     rules: &[Rule],
@@ -2865,6 +2870,7 @@ fn consistency_rules(
     projection: Option<&ListVocabulary>,
     classes: Option<&EqualityClasses>,
     diagnostics: &mut Vec<super::lists::ListDiagnostic>,
+    disjoint_lists: &mut Vec<Vec<u64>>,
     poll: &Poller<'_>,
 ) -> Vec<Rule> {
     let mut out: Vec<Rule> = rules
@@ -2888,7 +2894,7 @@ fn consistency_rules(
             },
             poll,
         );
-        let (list_rules, _, found) = super::lists::compile(
+        let (list_rules, _, found, members) = super::lists::compile(
             projection.unwrap_or(vocabulary),
             &AllFacts(source, poll),
             &mut Predicates::default(),
@@ -2900,6 +2906,7 @@ fn consistency_rules(
             }),
         );
         diagnostics.extend(found);
+        *disjoint_lists = members;
         out.extend(
             list_rules
                 .into_iter()
@@ -3608,6 +3615,7 @@ fn run_body(
             schema.list_projection(),
             representatives.as_ref().map(|reps| &reps.classes),
             &mut result.diagnostics,
+            &mut result.disjoint_lists,
             &poll,
         );
         poll.ended().map_err(|Stopped| Interrupted::default())?;

@@ -23,6 +23,13 @@ fn describe(rule: &str) -> &'static str {
         "prp-asyp" => "an asymmetric property holds in both directions",
         "prp-pdw" => "two disjoint properties relate the same pair",
         "prp-adp" => "two properties of an owl:AllDisjointProperties axiom relate the same pair",
+        "prp-pdw-value" => {
+            "two disjoint data properties give one subject the same data value, written two ways"
+        }
+        "prp-adp-value" => {
+            "two data properties of an owl:AllDisjointProperties axiom give one subject the same \
+             data value, written two ways"
+        }
         "prp-npa1" | "prp-npa2" => "a negative property assertion is contradicted",
         "eq-diff1" | "eq-diff2" | "eq-diff3" => "resources declared different are the same",
         "dt-not-type" => "a literal is typed with a datatype whose value space doesn't contain it",
@@ -69,15 +76,20 @@ pub fn explain_violation_until(
     let mut list_evidence = Vec::new();
     let mut via = Vec::new();
     let proof = OnceCell::new();
-    if let Some(rule) = program
+    let rule = program
         .rules
         .iter()
-        .find(|r| r.name == violation.rule && r.head == Head::Inconsistent)
-    {
-        for atom in &rule.body {
-            let (Some(s), Some(p), Some(o)) =
-                (value(atom.0[0]), value(atom.0[1]), value(atom.0[2]))
-            else {
+        .find(|r| r.name == violation.rule && r.head == Head::Inconsistent);
+    // Two disjoint properties' facts that give one subject one value have no rule of their
+    // own: their bindings are the two facts ([`super::datatypes::disjoint_values`]).
+    let value_clash = match (violation.rule.as_str(), violation.bindings.as_slice()) {
+        ("prp-pdw-value" | "prp-adp-value", &[x, p, y, q, z]) => vec![[x, p, y], [x, q, z]],
+        _ => Vec::new(),
+    };
+    if rule.is_some() || !value_clash.is_empty() {
+        let body = (rule.into_iter().flat_map(|rule| &rule.body)).map(|atom| atom.0.map(value));
+        for fact in body.chain(value_clash.into_iter().map(|fact| fact.map(Some))) {
+            let [Some(s), Some(p), Some(o)] = fact else {
                 continue;
             };
             let asserted = tx

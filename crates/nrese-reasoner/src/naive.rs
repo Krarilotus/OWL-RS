@@ -177,7 +177,7 @@ pub fn materialise(input: &[Triple], rules: &[Rule], lists: Option<&ListVocabula
                 facts,
                 projection: None,
             });
-            let (list_rules, _, diagnostics) =
+            let (list_rules, _, diagnostics, _) =
                 compile(vocabulary, &index, &mut predicates, RuleKind::All, written);
             program.extend(list_rules);
             closure.diagnostics = diagnostics;

@@ -73,6 +73,9 @@ pub struct Program {
     /// For the datatype checks ([`super::datatypes`]).
     rdf_type: u64,
     same_as: Option<u64>,
+    /// `owl:propertyDisjointWith`, where the rules hold prp-pdw: its facts are read again by
+    /// data value ([`datatypes::disjoint_values`]).
+    property_disjoint_with: Option<u64>,
     /// Full materialisations compute the closure over representatives of the `owl:sameAs`
     /// classes and expand it (W4 stage A): the same closure, without rules copying every
     /// fact to every identity while it is computed (`reasoner.equality`).
@@ -273,6 +276,8 @@ impl Program {
         let unnamed = UnnamedVocabulary::new(&mut constants);
         let rdf_type = constants.iri("http://www.w3.org/1999/02/22-rdf-syntax-ns#type");
         let same_as = crate::representatives::same_as(&rules, schema.same_as());
+        let property_disjoint_with = (rules.iter().any(|rule| rule.name == "prp-pdw"))
+            .then(|| constants.iri("http://www.w3.org/2002/07/owl#propertyDisjointWith"));
         let mut axioms = program
             .axiom_triples(&mut constants)
             .expect("the built-in axioms parse (tested), user facts are checked at startup");
@@ -296,6 +301,7 @@ impl Program {
             things: false,
             rdf_type,
             same_as,
+            property_disjoint_with,
             by_representatives: true,
             store_representatives: false,
             axioms,

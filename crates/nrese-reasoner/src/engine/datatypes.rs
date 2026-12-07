@@ -9,6 +9,9 @@
 //!   where it is `xsd:byte`.
 //! - **dt-diff** (with eq-diff1): `lt1 owl:sameAs lt2` for literals with different data
 //!   values: a functional data property with two values.
+//! - **prp-pdw and prp-adp by value** (`prp-pdw-value`, `prp-adp-value`): two disjoint data
+//!   properties giving one subject one data value under two lexical forms, which the rules'
+//!   join on the stored term doesn't see ([`disjoint_values`]).
 //!
 //! Values, value spaces and their identity are the owner's, `nrese_xsd::owl` (OWL 2's
 //! datatype map, as the DL route reads it): `+0.0` and `-0.0` are two values, NaN is one,
@@ -26,6 +29,7 @@ use nrese_engine::TermId;
 use nrese_exec::Budget;
 use nrese_rdf::{Literal, Term};
 use nrese_xsd::owl::{Datatype, LiteralError, Value, ValueSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
 /// What a literal is under OWL 2's datatype map.
@@ -142,6 +146,160 @@ pub(crate) fn violations(
             && let Some(group) = *diff.get_or_insert_with(|| out.group("dt-diff", 2))
         {
             out.record(group, [m.min(f), m.max(f)]);
+        }
+    }
+    out.finish();
+    out
+}
+
+/// The properties declared disjoint, as prp-pdw and prp-adp read them: `p
+/// owl:propertyDisjointWith q`, and the member lists of `owl:AllDisjointProperties` axioms
+/// as the list machinery reads them, one list per axiom.
+#[derive(Default)]
+pub(crate) struct DisjointProperties {
+    /// Each property's `owl:propertyDisjointWith` partners, either direction.
+    pairs: HashMap<u64, Vec<u64>>,
+    /// The member lists.
+    lists: Vec<Vec<u64>>,
+    /// Each property's places in `lists`: the list and its position there.
+    places: HashMap<u64, Vec<(usize, usize)>>,
+}
+
+impl DisjointProperties {
+    pub(crate) fn new(pairs: impl IntoIterator<Item = (u64, u64)>, lists: Vec<Vec<u64>>) -> Self {
+        let mut out = Self::default();
+        for (p, q) in pairs {
+            out.pairs.entry(p).or_default().push(q);
+            out.pairs.entry(q).or_default().push(p);
+        }
+        for (list, members) in lists.iter().enumerate() {
+            for (position, &member) in members.iter().enumerate() {
+                out.places.entry(member).or_default().push((list, position));
+            }
+        }
+        out.lists = lists;
+        out
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.pairs.is_empty() && self.places.is_empty()
+    }
+
+    /// The properties disjoint with some property.
+    pub(crate) fn properties(&self) -> BTreeSet<u64> {
+        self.pairs
+            .keys()
+            .chain(self.places.keys())
+            .copied()
+            .collect()
+    }
+
+    /// Whether `p` is disjoint with some property.
+    pub(crate) fn has(&self, p: u64) -> bool {
+        self.pairs.contains_key(&p) || self.places.contains_key(&p)
+    }
+
+    /// The properties `p` is disjoint with (a property more than once where two axioms say
+    /// so).
+    pub(crate) fn partners(&self, p: u64) -> impl Iterator<Item = u64> + '_ {
+        let pairs = self.pairs.get(&p).into_iter().flatten().copied();
+        let lists = (self.places.get(&p).into_iter().flatten()).flat_map(move |&(list, at)| {
+            (self.lists[list].iter().enumerate())
+                .filter(move |&(position, _)| position != at)
+                .map(|(_, &member)| member)
+        });
+        pairs.chain(lists)
+    }
+
+    /// The constraint two facts of `p` and `q` about one subject break where they give it one
+    /// data value: `prp-pdw-value` for a disjoint pair, `prp-adp-value` for two places of one
+    /// member list; `None` where `p` and `q` aren't declared disjoint.
+    pub(crate) fn clash(&self, p: u64, q: u64) -> Option<&'static str> {
+        if self
+            .pairs
+            .get(&p)
+            .is_some_and(|partners| partners.contains(&q))
+        {
+            return Some("prp-pdw-value");
+        }
+        let (of_p, of_q) = (self.places.get(&p)?, self.places.get(&q)?);
+        of_p.iter()
+            .any(|&(list, at)| {
+                of_q.iter()
+                    .any(|&(other, there)| other == list && there != at)
+            })
+            .then_some("prp-adp-value")
+    }
+}
+
+/// One fact of a disjoint property whose object is a literal with a data value.
+struct Valued {
+    property: u64,
+    term: u64,
+    /// Whether the change being judged added it; a full closure counts every fact as added.
+    added: bool,
+}
+
+/// prp-pdw and prp-adp by data value: two facts of disjoint properties about one subject
+/// whose objects are two terms of one data value (an integer and its spelling with a leading
+/// zero). The same term is the rules' own join, left to them. A literal without a value (an
+/// ill-typed one, a datatype outside the map, a value the owner doesn't represent) has
+/// nothing to compare, so only its term joins.
+///
+/// `facts`: each fact with whether the change being judged added it; a clash is reported
+/// only where one of its two facts was added, or the change declared its two properties
+/// disjoint (`declared`), as the delta executor's check reports what a change introduces. A
+/// fact listed twice counts once. `subject` maps a subject to the one its facts are kept
+/// under (a class's representative over a compact closure).
+///
+/// Charged to `memory` as [`Violations`] are; the value map is reasoning's working memory,
+/// watched rather than charged, as the closure it reads is.
+pub(crate) fn disjoint_values(
+    facts: impl IntoIterator<Item = (Triple, bool)>,
+    disjoint: &DisjointProperties,
+    declared: &dyn Fn(u64, u64) -> bool,
+    subject: &dyn Fn(u64) -> u64,
+    decode: &dyn Fn(u64) -> Option<Term>,
+    memory: &Arc<Budget>,
+) -> Violations {
+    let mut out = Violations::new(Arc::clone(memory));
+    let mut by_value: BTreeMap<(u64, Value), Vec<Valued>> = BTreeMap::new();
+    for ([s, p, o], added) in facts {
+        if !disjoint.has(p) || !TermId::from_raw(o).kind().is_literal() {
+            continue;
+        }
+        let Some(Term::Literal(literal)) = decode(o) else {
+            continue;
+        };
+        let Judged::Value(value) = judge(&literal) else {
+            continue;
+        };
+        let seen = by_value.entry((subject(s), value)).or_default();
+        match seen.iter_mut().find(|v| v.property == p && v.term == o) {
+            Some(known) => known.added |= added,
+            None => seen.push(Valued {
+                property: p,
+                term: o,
+                added,
+            }),
+        }
+    }
+    for ((s, _), seen) in &by_value {
+        for (i, a) in seen.iter().enumerate() {
+            for b in &seen[i + 1..] {
+                if a.term == b.term || !(a.added || b.added || declared(a.property, b.property)) {
+                    continue;
+                }
+                if let Some(name) = disjoint.clash(a.property, b.property)
+                    && let Some(group) = out.group(name, 5)
+                    && !out.record(group, [*s, a.property, a.term, b.property, b.term])
+                {
+                    break;
+                }
+            }
+        }
+        if !out.complete() {
+            break;
         }
     }
     out.finish();
