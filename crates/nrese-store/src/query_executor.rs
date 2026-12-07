@@ -276,7 +276,9 @@ impl PreparedQuery {
 
     /// [`Self::parse_with`], what the parse holds charged to `memory`, the request's
     /// envelope, until the prepared query and its runs drop. A refusal is the request's
-    /// memory refusal, at either parse, never a syntax error.
+    /// memory refusal, at either parse, never a syntax error; a refusal of a `HAVING`'s
+    /// aliases ([`nrese_sparql_syntax::SparqlSyntaxError::is_aliases_nested`]) is its own,
+    /// at either parse, never the other parse's error.
     pub(crate) fn parse_in(
         request: &SparqlQueryRequest,
         namespaces: Option<&crate::NamespaceMap>,
@@ -295,8 +297,11 @@ impl PreparedQuery {
             };
             query.map(|query| (query, charge))
         };
-        let refused =
-            |error: &nrese_sparql_syntax::SparqlSyntaxError| error.memory_refusal().is_some();
+        // Either attempt's refusal for its memory or for its HAVING's aliases is returned at
+        // once.
+        let refused = |error: &nrese_sparql_syntax::SparqlSyntaxError| {
+            error.memory_refusal().is_some() || error.is_aliases_nested()
+        };
         let parsed = match parse(None) {
             Ok(query) => query,
             Err(error) if refused(&error) => return Err(parse_error(error)),

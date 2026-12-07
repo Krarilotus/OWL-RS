@@ -246,6 +246,7 @@ pub struct SparqlSyntaxError {
     message: String,
     location: Option<TextPosition>,
     refused: Option<Refused>,
+    aliases: bool,
 }
 
 impl SparqlSyntaxError {
@@ -254,6 +255,7 @@ impl SparqlSyntaxError {
             message: message.into(),
             location,
             refused: None,
+            aliases: false,
         }
     }
 
@@ -262,8 +264,8 @@ impl SparqlSyntaxError {
     pub fn refused(refused: Refused) -> Self {
         Self {
             message: format!("the request's memory has no room to parse it: {refused}"),
-            location: None,
             refused: Some(refused),
+            ..Self::new("", None)
         }
     }
 
@@ -281,19 +283,28 @@ impl SparqlSyntaxError {
     /// name, would nest deeper than `limit` levels ([`DEFAULT_MAX_NESTING`]). Its text is
     /// flat, so the error says what makes it deep, and what the writer can change.
     pub fn aliases_nested(limit: usize) -> Self {
-        Self::new(
-            format!(
-                "the SELECT aliases this HAVING names, each read as the expression it names, \
-                 make a condition nested deeper than {limit} levels: build fewer of them on one \
-                 another, or write the condition without them"
-            ),
-            None,
-        )
+        Self {
+            aliases: true,
+            ..Self::new(
+                format!(
+                    "the SELECT aliases this HAVING names, each read as the expression it \
+                     names, make a condition nested deeper than {limit} levels: build fewer \
+                     of them on one another, or write the condition without them"
+                ),
+                None,
+            )
+        }
     }
 
     /// The parse's charge refused ([`SparqlParser::charged`]): not a syntax error.
     pub fn memory_refusal(&self) -> Option<&Refused> {
         self.refused.as_ref()
+    }
+
+    /// The text was read, and its `HAVING` refused for its aliases ([`Self::aliases_nested`]):
+    /// not a mistake in how the text is written, so no other reading of it changes that.
+    pub fn is_aliases_nested(&self) -> bool {
+        self.aliases
     }
 
     pub fn message(&self) -> &str {
