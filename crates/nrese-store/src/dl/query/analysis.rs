@@ -397,10 +397,13 @@ pub(crate) struct Dataset<'a> {
 /// (`GraphSelector::AnyNamed`), except where the evaluator puts an outer solution's value in
 /// its place (`native::substitute`): on
 /// `LATERAL`'s right and in `EXISTS` and `NOT EXISTS`, a value naming the store's default
-/// graph makes it active, so there the graph is maybe the store's. `SERVICE` reads another
-/// endpoint, the store's graphs never. Subqueries, `OPTIONAL`, `MINUS` and `UNION` read in
-/// the graph active where they stand. One walk, by recursion as deep as the parser built the
-/// query, ended once a read surely reaches it.
+/// graph makes it active, so there the graph is maybe the store's. `SERVICE` maybe reads the
+/// active graph: the store's own vector search (`nrv:search`) does, another endpoint reads
+/// none of the store's graphs. Subqueries, `OPTIONAL`, `MINUS` and `UNION` read in
+/// the graph active where they stand. A run enters a `GRAPH` other than the alias only where
+/// the store holds a graph it names, which the query doesn't tell: the alias under one reads
+/// the store's default graph maybe, never surely. One walk, by recursion as deep as the parser
+/// built the query, ended once a read surely reaches it.
 pub(crate) fn reach(query: &Query, dataset: &Dataset<'_>) -> Reach {
     let top = if dataset.from_store {
         Active::Default
@@ -414,17 +417,19 @@ pub(crate) fn reach(query: &Query, dataset: &Dataset<'_>) -> Reach {
     let at = At {
         active: top,
         substituted: false,
+        entered: false,
     };
     reach_at(Node::Pattern(pattern_of(query)), at, dataset, &mut reach);
     reach
 }
 
-/// Where a node stands in [`reach`]'s walk: the graph active there, and whether an outer
-/// solution's values are put in there.
+/// Where a node stands in [`reach`]'s walk: the graph active there, whether an outer
+/// solution's values are put in there, and whether it is under a `GRAPH` other than the alias.
 #[derive(Clone, Copy)]
 struct At {
     active: Active,
     substituted: bool,
+    entered: bool,
 }
 
 /// A data read where `active` is active.
@@ -498,17 +503,22 @@ fn reach_at(node: Node<'_>, at: At, dataset: &Dataset<'_>, reach: &mut Reach) {
         GraphPattern::Path { .. } => read(at.active, reach),
         // Constants only.
         GraphPattern::Values { .. } => {}
-        // Another endpoint's graphs, the store's never.
-        GraphPattern::Service { .. } => {}
+        // The store's own endpoint (`nrv:search`) reads the active graph, another endpoint none
+        // of the store's graphs: maybe a read there, never surely.
+        GraphPattern::Service { .. } => {
+            if !matches!(at.active, Active::Other) {
+                reach.maybe = true;
+            }
+        }
         GraphPattern::Graph { name, inner, .. } => {
+            let alias = matches!(name, NamedNodePattern::NamedNode(n)
+                if nrese_sparql::compat::names_default_graph(n.as_str()));
             let active = match name {
                 // The alias too: its class's representative may be another graph.
                 NamedNodePattern::NamedNode(_) if dataset.canonical => Active::Maybe,
-                NamedNodePattern::NamedNode(n)
-                    if nrese_sparql::compat::names_default_graph(n.as_str()) =>
-                {
-                    Active::Default
-                }
+                // Under a graph the run may never enter.
+                NamedNodePattern::NamedNode(_) if alias && at.entered => Active::Maybe,
+                NamedNodePattern::NamedNode(_) if alias => Active::Default,
                 NamedNodePattern::NamedNode(n) if !lists(dataset, n.as_str()) => return,
                 NamedNodePattern::Variable(_) if at.substituted => Active::Maybe,
                 // Over no named graph it enters nothing.
@@ -517,7 +527,13 @@ fn reach_at(node: Node<'_>, at: At, dataset: &Dataset<'_>, reach: &mut Reach) {
                 }
                 _ => Active::Other,
             };
-            reach_at(Node::Pattern(inner), At { active, ..at }, dataset, reach);
+            let entered = at.entered || !alias;
+            let at = At {
+                active,
+                entered,
+                ..at
+            };
+            reach_at(Node::Pattern(inner), at, dataset, reach);
         }
         GraphPattern::Lateral { left, right } => {
             reach_at(Node::Pattern(left), at, dataset, reach);

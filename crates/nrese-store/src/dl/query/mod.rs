@@ -549,11 +549,7 @@ pub(crate) fn mark(
     at: Revision<'_>,
     completeness: &mut Completeness,
 ) {
-    // The rules' conclusions are in the store's default graph alone: a read that can't read
-    // data there (not even maybe, by an outer value put in) reads none of them.
-    if closure_reach(store, prepared).maybe
-        && let Some(reason) = reads_differently(store, at)
-    {
+    if let Some(reason) = reads_differently(store, at) {
         completeness.unsound("dl", reason);
     }
     let snapshot = at.snapshot();
