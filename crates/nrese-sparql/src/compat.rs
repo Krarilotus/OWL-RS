@@ -1182,6 +1182,95 @@ mod tests {
         assert!(super::parse_query_charged(&text, None, room(usize::MAX)).is_ok());
     }
 
+    /// A charge on `nrese-exec`'s budget, as a request's parse is charged (`nrese-store`'s
+    /// `ParseCharge`), so that a measurement holds what is allocated against it.
+    #[derive(Debug)]
+    struct Reserved<'b>(std::sync::Mutex<nrese_exec::Reservation<&'b nrese_exec::Budget>>);
+
+    impl Charge for Reserved<'_> {
+        fn take(&self, bytes: usize) -> Result<(), Refused> {
+            let mut held = self.0.lock().unwrap_or_else(|p| p.into_inner());
+            held.charge(bytes).map_err(|e| Refused(Arc::new(e)))
+        }
+        fn release(&self, bytes: usize) {
+            self.0
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .release(bytes);
+        }
+    }
+
+    /// The most that rewriting `text`'s HAVINGs held beyond what it charged, measured by the
+    /// test binary's counting allocator ([`nrese_exec::measure`]). The rewrite runs as a
+    /// charged parse runs it once the parser has read the text: the depth weighed, then each
+    /// HAVING written out. The parser's own work is done before the measurement.
+    fn held_beyond_charge(text: &str) -> usize {
+        let mut query = SparqlParser::new().parse_query(text).expect("parsed");
+        let nrese_sparql_syntax::Query::Select { pattern, .. } = &mut query else {
+            panic!("a SELECT")
+        };
+        let budget = nrese_exec::Budget::unlimited();
+        let (rewritten, excess) = nrese_exec::measure::measure_within(&budget, || {
+            let reserved = Reserved(std::sync::Mutex::new(nrese_exec::Reservation::new(&budget)));
+            let charge: &dyn Charge = &reserved;
+            let within = matches!(
+                super::written_high(pattern, Some(charge)),
+                Ok(depth) if depth <= nrese_sparql_syntax::DEFAULT_MAX_NESTING
+            );
+            let rewritten = within && super::having_aliases(pattern, false, Some(charge)).is_ok();
+            // What was written out, freed before its charge is released.
+            *pattern = nrese_sparql_syntax::algebra::GraphPattern::Bgp {
+                patterns: Vec::new(),
+            };
+            drop(reserved);
+            rewritten
+        });
+        assert!(rewritten, "{text}: rewritten");
+        excess
+    }
+
+    /// Spec: a charged parse never holds more than it took: what the HAVING rewrite allocates
+    /// while it reads the aliases (their list, their index by name, what each weighs) is
+    /// charged before it is allocated, for a HAVING on one alias as on many, and so is what
+    /// it writes out.
+    #[test]
+    fn the_having_rewrite_holds_no_more_than_it_charges() {
+        if !nrese_exec::measure::alone() {
+            return;
+        }
+        for n in [1, 2, 3, 4, 5, 9, 17, 33] {
+            let aliases: String = (1..n)
+                .map(|i| format!(" (CONCAT(?a{}, \"x\") AS ?a{i})", i - 1))
+                .collect();
+            let last = n - 1;
+            let text = format!(
+                "SELECT (STR(?g) AS ?a0){aliases} {WHERE} GROUP BY ?g HAVING (STRLEN(?a{last}) > 0)"
+            );
+            assert_eq!(held_beyond_charge(&text), 0, "{n} aliases");
+        }
+    }
+
+    /// Spec: an outer HAVING's charge counts each copy of an `EXISTS` it writes out as the
+    /// copy is, with the HAVING inside it written out: rewriting a HAVING that reads twice an
+    /// alias holding a subquery, whose own HAVING reads a chain of aliases, holds no
+    /// more than it charged.
+    #[test]
+    fn an_exists_copied_by_a_having_is_charged_with_its_inner_having_written_out() {
+        if !nrese_exec::measure::alone() {
+            return;
+        }
+        let chain: String = (1..=10)
+            .map(|i| format!(" (CONCAT(?b{0}, ?b{0}) AS ?b{i})", i - 1))
+            .collect();
+        let inner = format!(
+            "SELECT ?y (STR(?y) AS ?b0){chain} WHERE {{ ?y <http://example.com/q> ?z }} \
+             GROUP BY ?y HAVING (STRLEN(?b10) > 0)"
+        );
+        let text =
+            format!("SELECT ?g (EXISTS {{ {inner} }} AS ?d) {WHERE} GROUP BY ?g HAVING (?d && ?d)");
+        assert_eq!(held_beyond_charge(&text), 0);
+    }
+
     /// Whether `refused` is the refusal of a HAVING whose aliases written out nest past the
     /// parser's limit: it says what makes the flat text deep, and isn't a memory refusal.
     fn refused_for_aliases_written_out(refused: &nrese_sparql_syntax::SparqlSyntaxError) -> bool {
