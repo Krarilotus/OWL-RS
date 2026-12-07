@@ -2758,15 +2758,19 @@ impl StoreService {
         };
         #[cfg(test)]
         hooks::run(&hooks::AFTER_DECIDED);
+        // EXPLAIN runs the query, so it asks for the answers the query asks for and is
+        // refused where the query is: past the bounds before it runs, as
+        // [`Self::run_reporting_whole`] refuses it, and through the bounds by `answer`.
+        let dl_mode = self.dl_mode(prepared, &base);
+        if dl_mode.is_none() && prepared.inference_scope.is_none() {
+            self.refuse_exact(prepared, &base, || {
+                self.status_outside_dl(prepared, None, at, None)
+            })?;
+        }
         let mut explanation =
             explain_prepared(&snapshot, prepared, &self.settings, cancellation, &memory)?;
         self.certify_ql(explanation.ql.as_mut(), prepared, &snapshot);
-        let claim = if let Some(mode) = self.dl_mode(prepared, &base) {
-            // The status as the query would answer, never failing for it.
-            let mode = match mode {
-                crate::DlAnswers::Exact => crate::DlAnswers::CertainWhereComplete,
-                other => other,
-            };
+        let claim = if let Some(mode) = dl_mode {
             let answered = answer(self, at, prepared, cancellation, &memory, mode, None)?;
             let (status, detail) = match answered {
                 crate::dl::query::Outcome::Answers(_, status, detail)
