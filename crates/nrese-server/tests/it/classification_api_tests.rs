@@ -300,6 +300,77 @@ async fn every_form_states_the_verdict_or_its_absence() -> Result<(), Box<dyn st
     Ok(())
 }
 
+/// An ontology with an axiom that the DL engines leave out for two causes, one in each operand
+/// of an intersection; `operands` is that intersection's list.
+fn two_causes(operands: &str) -> String {
+    format!(
+        r#"
+@prefix ex: <http://example.com/> .
+@prefix owl: <http://www.w3.org/2002/07/owl#> .
+@prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .
+@prefix xsd: <http://www.w3.org/2001/XMLSchema#> .
+ex:r1 a owl:ObjectProperty . ex:r2 a owl:ObjectProperty . ex:r3 a owl:ObjectProperty .
+ex:p a owl:ObjectProperty . ex:t a owl:ObjectProperty . ex:u a owl:ObjectProperty .
+ex:r3 owl:propertyChainAxiom ( ex:r1 ex:r2 ) ; rdfs:subPropertyOf ex:r1 .
+ex:A a owl:Class . ex:C a owl:Class .
+_:x a owl:Restriction ; owl:onProperty ex:r1 ; owl:allValuesFrom ex:C .
+_:y a owl:Restriction ; owl:onProperty ex:t ;
+    owl:maxQualifiedCardinality "1"^^xsd:nonNegativeInteger ;
+    owl:onClass [ a owl:Restriction ; owl:onProperty ex:u ;
+        owl:maxCardinality "4294967295"^^xsd:nonNegativeInteger ] .
+ex:A rdfs:subClassOf [ a owl:Restriction ; owl:onProperty ex:p ;
+    owl:someValuesFrom [ a owl:Class ; owl:intersectionOf {operands} ] ] .
+"#
+    )
+}
+
+/// Spec: `crates/nrese-owl/src/clauses.rs` (`Normalised::unsupported`: the axioms the clauses
+/// don't cover, and why) with OWL 2 Structural Specification §3 and §8.1.1 (an ontology's axioms
+/// and an intersection's operands are sets, so their order carries no meaning): an axiom left
+/// out for more than one cause has all its causes named in the classification's reasons, the
+/// same reasons whatever order the input lists them in.
+#[tokio::test]
+async fn the_classification_names_every_cause_an_axiom_is_left_out_for()
+-> Result<(), Box<dyn std::error::Error>> {
+    // Each cause once, ordered by its text, then the reader's diagnostic (the fixture's
+    // property hierarchy is outside OWL 2 DL).
+    const LEFT_OUT: &str = "axioms left out: a cardinality whose negation is past 4294967295; \
+        axioms left out: an irregular role hierarchy; \
+        1 reader diagnostics (not OWL 2 DL, left out)";
+    let consistency = format!("consistency not decided (unsupported): {LEFT_OUT}");
+    let mut wrong = Vec::new();
+    let mut told = Vec::new();
+    for operands in ["( _:x _:y )", "( _:y _:x )"] {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("two-causes.ttl");
+        std::fs::write(&path, two_causes(operands))?;
+        let app = test_app_with_store_config(
+            StoreConfig::in_memory().with_ontology(path),
+            PolicyConfig::default(),
+            ReasonerConfig::default(),
+        )?;
+        let response = app.oneshot(get("application/json")?).await?;
+        assert_eq!(response.status(), StatusCode::OK);
+        let json: serde_json::Value = serde_json::from_str(&body_text(response).await?)?;
+        let reasons: Vec<String> = (json["incomplete"].as_array().into_iter().flatten())
+            .filter_map(|r| r.as_str().map(str::to_owned))
+            .collect();
+        // The consistency reason names every cause, and no reason names a part of them only.
+        if !reasons.contains(&consistency) || !reasons.iter().all(|r| r.contains(LEFT_OUT)) {
+            wrong.push(format!(
+                "{operands}: engine {}, {reasons:?}",
+                json["engine"]
+            ));
+        }
+        told.push(reasons);
+    }
+    if told[0] != told[1] {
+        wrong.push(format!("the two orders differ: {told:?}"));
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    Ok(())
+}
+
 /// An EL ontology with an irregular role hierarchy (`r1 ∘ r2 ⊑ r3`, `r3 ⊑ r1`): outside
 /// OWL 2 DL, so the DL engines leave the chain out; the EL classifier answers by default.
 const IRREGULAR: &str = r#"

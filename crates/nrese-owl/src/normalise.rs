@@ -363,8 +363,8 @@ struct Normaliser<'a, 's, A> {
     taker: Taker,
     /// Per shared name, what took it.
     takers: HashMap<u32, Vec<Taker>>,
-    /// The shared names whose definitions can't be read in full, with why.
-    failed: HashMap<u32, Unsupported>,
+    /// The shared names whose definitions can't be read in full, with each cause.
+    failed: HashMap<u32, Vec<Unsupported>>,
     /// With exact provenance: each clause of a shared name's definition, with the name and
     /// what else the clause needs besides the definition's axiom (a transition's role
     /// inclusions). `finish` gives it a source set per axiom that takes the name.
@@ -817,17 +817,21 @@ impl<'a, 's, A: AssertionEvidence + Default> Normaliser<'a, 's, A> {
     }
 
     /// The current taker takes the shared name `name` from the caches; if `name`'s
-    /// definition can't be read in full, neither can the taker.
+    /// definition can't be read in full, neither can the taker, for each of its causes.
     fn take(&mut self, name: u32) {
         self.takers.entry(name).or_default().push(self.taker);
-        if let Some(&why) = self.failed.get(&name) {
-            self.fail(self.taker, why);
+        if let Some(causes) = self.failed.get(&name) {
+            for why in causes.clone() {
+                self.fail(self.taker, why);
+            }
         }
     }
 
     /// `taker` can't be read in full (`why`): what it gave until then holds, the rest is
     /// left out. An axiom is unsupported; a shared name's definition fails, and so does
     /// everything that took the name, then or later (`take`): each is weaker without it.
+    /// Each cause of a name's goes to its takers once, so every taker has every cause,
+    /// whatever order the names were taken and failed in.
     fn fail(&mut self, taker: Taker, why: Unsupported) {
         let mut todo = vec![taker];
         while let Some(taker) = todo.pop() {
@@ -838,7 +842,9 @@ impl<'a, 's, A: AssertionEvidence + Default> Normaliser<'a, 's, A> {
                     }
                 }
                 Taker::Name(name) => {
-                    if self.failed.insert(name, why).is_none() {
+                    let causes = self.failed.entry(name).or_default();
+                    if !causes.contains(&why) {
+                        causes.push(why);
                         todo.extend(self.takers.get(&name).into_iter().flatten());
                     }
                 }
