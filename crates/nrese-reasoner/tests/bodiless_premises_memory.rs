@@ -11,6 +11,7 @@
 use nrese_exec::measure;
 use nrese_reasoner::batch::Schema;
 use nrese_reasoner::delta::{MemoryBase, Rules, program};
+use nrese_reasoner::eval::Grounding;
 use nrese_reasoner::ir::{OWL, RDF, Vocabulary};
 use nrese_reasoner::lists::ListVocabulary;
 use nrese_reasoner::vocabulary::LocalVocabulary;
@@ -20,10 +21,10 @@ static ALLOCATOR: measure::Measured<std::alloc::System> = measure::Measured(std:
 
 /// The build of the ground program for `lists` `owl:oneOf` lists of the same `members`
 /// individuals for one class, each list with cells of its own: the most bytes it holds at
-/// once, the program included; the premises one member's type fact keeps, read after the
-/// measurement; and the premises each list grounds that fact on (its axiom and every cell's
-/// two facts), sorted.
-fn build(members: usize, lists: usize) -> (usize, Vec<[u64; 3]>, Vec<Vec<[u64; 3]>>) {
+/// once, the program included; every set of premises the program keeps for one member's
+/// type fact, read after the measurement; and the premises each list grounds that fact on
+/// (its axiom and every cell's two facts). Both lists of sets are sorted, each set too.
+fn build(members: usize, lists: usize) -> (usize, Vec<Vec<[u64; 3]>>, Vec<Vec<[u64; 3]>>) {
     let mut v = LocalVocabulary::default();
     let schema = Schema::owl(&mut v);
     let list_vocabulary = ListVocabulary::new(&mut v);
@@ -59,17 +60,26 @@ fn build(members: usize, lists: usize) -> (usize, Vec<[u64; 3]>, Vec<Vec<[u64; 3
         equality: None,
     };
     let (ground, peak) = measure::measure(|| program(&base, rules));
-    let mut kept = ground
-        .bodiless_premises([individuals[0], schema.rdf_type(), class])
-        .to_vec();
+    let fact = [individuals[0], schema.rdf_type(), class];
+    let mut kept: Vec<Vec<[u64; 3]>> = ground
+        .unpolled()
+        .premise_alternatives(Grounding::Bodiless(fact))
+        .into_iter()
+        .map(|premises| {
+            let mut premises = premises.to_vec();
+            premises.sort_unstable();
+            premises
+        })
+        .collect();
     kept.sort_unstable();
+    grounded_on.sort_unstable();
     (peak, kept, grounded_on)
 }
 
 /// Doubling the members at most about doubles the build's peak, with one list or two of the
 /// same members: the premises one rule's heads share are kept once, not once per head, and so
-/// are a second list's. The provenance stays whole: a member's type fact names one list's
-/// axiom and every cell of that list.
+/// are a second list's. The provenance stays whole: a member's type fact keeps one proof per
+/// list, each naming that list's axiom and every cell of it.
 #[test]
 fn a_listed_class_builds_in_memory_linear_in_its_members() {
     if !measure::alone() {
@@ -85,13 +95,16 @@ fn a_listed_class_builds_in_memory_linear_in_its_members() {
              times that for {n}, {single} bytes",
             2 * n
         );
-        assert!(
-            grounded_on.contains(&kept),
-            "{lists} list(s), {n} members: the axiom and both facts of every cell of one list"
+        assert_eq!(
+            kept, grounded_on,
+            "{lists} list(s), {n} members: one proof per list, each its axiom and both facts \
+             of every cell"
         );
-        assert!(
-            grounded_on_double.contains(&kept_double),
-            "{lists} list(s), {} members: the axiom and both facts of every cell of one list",
+        assert_eq!(
+            kept_double,
+            grounded_on_double,
+            "{lists} list(s), {} members: one proof per list, each its axiom and both facts \
+             of every cell",
             2 * n
         );
     }
