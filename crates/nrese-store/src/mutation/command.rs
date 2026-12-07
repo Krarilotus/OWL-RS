@@ -252,13 +252,16 @@ pub(crate) fn apply_sparql_update<T: nrese_sparql::UpdateTarget>(
         Some(limit) => nrese_exec::Envelope::exact(Some(limit), context.shared.clone()),
         None => context.memory.clone(),
     };
-    let charged = || SparqlParser::charged(ParseCharge::on(&memory) as _);
-    let mut parser = charged();
+    let charged = || {
+        let charge = ParseCharge::on(&memory);
+        (SparqlParser::charged(Arc::clone(&charge) as _), charge)
+    };
+    let (mut parser, mut charge) = charged();
     let update = match parser.parse_update(&request.update) {
         Ok(update) => update,
         Err(error) if error.memory_refusal().is_some() => return Err(parse_error(error)),
         Err(error) => {
-            parser = charged();
+            (parser, charge) = charged();
             let captured = request.staged.as_deref();
             let live = captured.is_none().then_some(context.namespaces());
             let staged = captured.into_iter().flat_map(|set| &*set.namespaces);
@@ -280,6 +283,8 @@ pub(crate) fn apply_sparql_update<T: nrese_sparql::UpdateTarget>(
             })?
         }
     };
+    // Parsed: what the parser holds while the update runs is charged exactly.
+    charge.settle();
     let using = crate::query_executor::protocol_dataset(
         &request.using_graphs,
         &request.using_named_graphs,

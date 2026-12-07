@@ -198,38 +198,45 @@ impl<'a> Parser<'a> {
         Ok(&self.text[start..i])
     }
 
-    /// `PNAME_LN` or `PNAME_NS` as an IRI.
+    /// `PNAME_LN` or `PNAME_NS` as an IRI: its namespace looked up once, and its bytes charged
+    /// before anything of the name is copied, then one buffer of their exact length.
     fn prefixed_name(&mut self) -> ParseResult<NamedNode> {
         let start = self.peek_offset();
         let prefix = self.pname_ns()?;
         let Some(namespace) = self.prefixes.get(prefix) else {
             return Err(self.error_at(start, format!("the prefix '{prefix}:' is not declared")));
         };
-        let extendable = namespace.extendable;
-        let namespace_len = namespace.iri.len();
-        let mut local = String::new();
-        self.pn_local(&mut local)?;
-        self.charge(namespace_len + local.len())?;
-        let mut iri = String::with_capacity(namespace_len + local.len());
-        iri.push_str(&self.prefixes[prefix].iri);
-        iri.push_str(&local);
-        let plain = local
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'));
-        if extendable && plain {
+        let local = self.pn_local()?;
+        self.pos = local.end;
+        self.charge(namespace.iri.len() + local.len)?;
+        let mut iri = String::with_capacity(namespace.iri.len() + local.len);
+        iri.push_str(&namespace.iri);
+        let text = &self.text[local.start..local.end];
+        match local.escaped {
+            false => iri.push_str(text),
+            true => unescape_local(text, &mut iri),
+        }
+        let plain = iri.as_bytes()[namespace.iri.len()..]
+            .iter()
+            .all(|&b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'));
+        if namespace.extendable && plain {
             return Ok(NamedNode::new_unchecked(iri));
         }
         NamedNode::new(iri)
             .map_err(|e| self.error_at(start, format!("the prefixed name is no IRI: {e}")))
     }
 
-    /// `PN_LOCAL`, appended to `out` with its `\` escapes removed (percent escapes stay).
-    fn pn_local(&mut self, out: &mut String) -> ParseResult<()> {
-        let mut i = self.pos;
+    /// `PN_LOCAL` at the position: where its text is, and its length with its `\` escapes
+    /// removed (percent escapes stay). Nothing is copied ([`unescape_local`] does, after the
+    /// charge).
+    fn pn_local(&self) -> ParseResult<Local> {
+        let start = self.pos;
+        let mut i = start;
         let mut first = true;
-        // Where the name ends if what follows the last accepted character are dots.
-        let mut end = i;
-        let mut accepted_len = out.len();
+        let mut escaped = false;
+        // Where the name ends if what follows the last accepted character are dots, and its
+        // length there.
+        let (mut end, mut len, mut accepted_len) = (i, 0, 0);
         while let Some(c) = self.char_at(i) {
             match c {
                 '%' => {
@@ -237,36 +244,40 @@ impl<'a> Parser<'a> {
                     if !hex.is_some_and(|h| h.iter().all(u8::is_ascii_hexdigit)) {
                         return Err(self.error_at(i, "'%' must be followed by two hex digits"));
                     }
-                    out.push_str(&self.text[i..i + 3]);
+                    len += 3;
                     i += 3;
                 }
                 '\\' => {
                     let Some(e) = self.char_at(i + 1).filter(|&e| is_local_escape(e)) else {
                         return Err(self.error_at(i, "an invalid escape in a local name"));
                     };
-                    out.push(e);
+                    escaped = true;
+                    len += e.len_utf8();
                     i += 2;
                 }
                 '.' if !first => {
-                    out.push('.');
+                    len += 1;
                     i += 1;
                     continue; // a dot only counts if a name character follows
                 }
                 c if (first && (is_pn_chars_u(c) || c == ':' || c.is_ascii_digit()))
                     || (!first && (is_pn_chars(c) || c == ':')) =>
                 {
-                    out.push(c);
+                    len += c.len_utf8();
                     i += c.len_utf8();
                 }
                 _ => break,
             }
             first = false;
             end = i;
-            accepted_len = out.len();
+            accepted_len = len;
         }
-        out.truncate(accepted_len);
-        self.pos = end;
-        Ok(())
+        Ok(Local {
+            start,
+            end,
+            len: accepted_len,
+            escaped,
+        })
     }
 
     fn char_at(&self, offset: usize) -> Option<char> {
@@ -650,4 +661,25 @@ fn is_local_escape(c: char) -> bool {
             | '@'
             | '%'
     )
+}
+
+/// A `PN_LOCAL` in the text ([`Parser::pn_local`]): its bytes, its length once its `\` escapes
+/// are removed, and whether it has any.
+struct Local {
+    start: usize,
+    end: usize,
+    len: usize,
+    escaped: bool,
+}
+
+/// `text`, a `PN_LOCAL` [`Parser::pn_local`] read, appended to `out` with its `\` escapes
+/// removed (percent escapes stay).
+fn unescape_local(text: &str, out: &mut String) {
+    let mut chars = text.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' => out.extend(chars.next()),
+            c => out.push(c),
+        }
+    }
 }
