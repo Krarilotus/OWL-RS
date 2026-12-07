@@ -683,9 +683,9 @@ leave something out.
     1,024 rows, and joins running at once can read the same room.
   - A design that bounds the rest follows this release.
 - What a request has charged is reserved a little ahead of its use: near its limit, a request can be refused up to the
-  stated resolution early, once the releases in progress have settled. A recorded peak is a high-water mark of what
-  was reserved: it can exceed what was in use by as much, and by a charge a level above then refused. The resolution
-  is stated on [contracts](architecture/contracts.md#memory) ("The budget's resolution").
+  stated resolution early, once the charges and releases in progress have settled. A recorded peak is a high-water
+  mark of what was reserved: it can exceed what was in use by as much, and by a charge a level above then refused. The
+  resolution is stated on [contracts](architecture/contracts.md#memory) ("The budget's resolution").
 - Under `owl2-dl`, the working memory of reading the ontology for the upper bound isn't yet counted against a
   request's memory budget. Only the process-wide memory limit and the reasoning timeout stop it. It is much smaller
   than in 1.5.0: on a test corpus of about 1.3 million statements (the LUBM benchmark at 10 universities, with its
