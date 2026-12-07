@@ -761,20 +761,23 @@ deny_steps() {
 # every diagnostic is a finding or the note of a configured ignore, by the codes of the pinned cargo-deny
 # (0.20.2, src/advisories/diags.rs, enum Code). Any other diagnostic (a crate's index entry unread, no index
 # cache, an ignore that names no advisory or matched none), one without a code, or a code the pin doesn't
-# know is red whatever the day and whatever the exit status. A failed scan with no finding is red.
+# know is red whatever the day and whatever the exit status. So is a warning or error in its log (stderr,
+# "YYYY-MM-DD HH:MM:SS [WARN]"): it logs, and goes on, when it can't read an entry of the advisory database.
+# A failed scan with no finding is red.
 deny_findings='vulnerability|notice|unmaintained|unsound|yanked'
 deny_notes='advisory-ignored|yanked-ignored'
 deny_codes() { sed -nE 's/^(error|warning|note|help)(\[([^]]*)\])?:.*/[\3]/p' "$1"; }
 advisories_reported() {
-  local from out code verdicts found other
+  local from out code verdicts found other logged
   out=$(mktemp) || return 1
   deny_both advisories 2>&1 | tee "$out"
   code=${PIPESTATUS[0]}
   verdicts=$(grep -cE '^advisories (ok|FAILED)' "$out")
   found=$(deny_codes "$out" | grep -cxE "\[($deny_findings)\]")
   other=$(deny_codes "$out" | grep -cvxE "\[($deny_findings|$deny_notes)\]")
+  logged=$(grep -cE '^[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2} \[(WARN|ERROR)\]' "$out")
   rm -f -- "${out:?}"
-  [ "$verdicts" -eq 2 ] && [ "$other" -eq 0 ] || return 1
+  [ "$verdicts" -eq 2 ] && [ "$other" -eq 0 ] && [ "$logged" -eq 0 ] || return 1
   [ "$code" -ne 0 ] || return 0
   [ "$found" -gt 0 ] || return 1
   from=$(tr -d '\r\n ' < scripts/lib/advisories-block-from 2> /dev/null)

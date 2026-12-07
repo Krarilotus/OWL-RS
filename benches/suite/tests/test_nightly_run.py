@@ -229,7 +229,9 @@ class NightlyOnTheFleet(fixture.Repo):
 # summary line as cargo-deny's does. Its run prints DIAG as a diagnostic header ("severity[code]", or a
 # severity alone) naming RUSTSEC-0000-0001 in crate-a, then "advisories ok" or, with DENY_EXIT not 0,
 # "advisories FAILED", and exits DENY_EXIT (0 by default). VERDICTS=1 leaves the harness workspace's verdict
-# line out, VERDICTS=0 both, as a scan that stopped before its verdict (no advisory database) does.
+# line out, VERDICTS=0 both, as a scan that stopped before its verdict (no advisory database) does. LOG is a
+# level its log writes a line at first, as cargo-deny's does: "YYYY-MM-DD HH:MM:SS [LEVEL] message", on stderr,
+# where its diagnostics go too (its verdicts go to stdout).
 CARGO = """#!/bin/sh
 case "$1" in
   metadata) echo '{"packages":[{"name":"alpha"},{"name":"beta"},{"name":"gamma"},{"name":"nrese-server"}],'\
@@ -237,7 +239,8 @@ case "$1" in
   nextest) exit 0 ;;
   deny) echo "cargo $*" >> "$CALLS"; [ "$2" != --version ] || echo "cargo-deny 0.20.2 (stand-in)"
     case "$*" in *advisories*)
-      [ -z "${DIAG:-}" ] || echo "$DIAG: RUSTSEC-0000-0001 in crate-a"
+      [ -z "${LOG:-}" ] || echo "2026-12-08 00:00:00 [$LOG] failed to read directory entry: crates/a" >&2
+      [ -z "${DIAG:-}" ] || echo "$DIAG: RUSTSEC-0000-0001 in crate-a" >&2
       case "${VERDICTS:-2}$*" in 0*|1*nrese-bench-harness*) exit "${DENY_EXIT:-0}" ;; esac
       if [ "${DENY_EXIT:-0}" = 0 ]; then echo "advisories ok"; else echo "advisories FAILED"; fi
       exit "${DENY_EXIT:-0}" ;; esac ;;
@@ -441,7 +444,8 @@ class NightlyTier(unittest.TestCase):
         # severity each is built with). Its findings get the day's rule; its notes leave a whole scan whole;
         # each other code, a diagnostic with no code and a code the pin doesn't have are red whatever the day
         # and whatever the exit status; exit 0 with one verdict line missing is red, as is a scan that stopped
-        # before its verdicts. (Each case is one whole nightly run, about 2 s on Windows: every finding gets
+        # before its verdicts; a warning or error in its log (an advisory database entry it could not read) is
+        # red with an otherwise whole scan. (Each case is one whole nightly run, about 2 s on Windows: every finding gets
         # the grace and one the day; exit 0 never reads the day, so each other code runs at exit 0 and 1.)
         findings = ("vulnerability", "notice", "unmaintained", "unsound", "yanked")
         notes = ("advisory-ignored", "yanked-ignored")
@@ -460,6 +464,8 @@ class NightlyTier(unittest.TestCase):
                 cases[diag, f"exit {exit}"], want[diag, f"exit {exit}"] = (before, {"DIAG": diag, "DENY_EXIT": exit}), 1
         cases["nothing found", "from"], want["nothing found", "from"] = (since, {}), 0
         cases["one verdict", "exit 0"], want["one verdict", "exit 0"] = (before, {"VERDICTS": "1"}), 1
+        for level in ("WARN", "ERROR"):
+            cases[level, "logged"], want[level, "logged"] = (before, {"LOG": level}), 1
         cases["no verdict", "exit 1"] = (before, {"DIAG": "error", "DENY_EXIT": "1", "VERDICTS": "0"})
         want["no verdict", "exit 1"] = 1
         cases["no day"], want["no day"] = (None, {"DIAG": "error[vulnerability]", "DENY_EXIT": "1"}), 1
@@ -473,6 +479,7 @@ class NightlyTier(unittest.TestCase):
             got[key] = steps.get("deny (advisories)")
             if key == ("vulnerability", "before"):
                 said = "RUSTSEC-0000-0001 in crate-a" in out
+        self.maxDiff = None
         self.assertEqual(got, want, "SPEC nightly-advisories-whole")
         self.assertTrue(said, "SPEC nightly-advisories-day: a finding reported before the day is printed by name")
 
