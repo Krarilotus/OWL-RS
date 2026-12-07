@@ -212,6 +212,51 @@ fn a_staged_update_is_prepared_within_its_own_limit() {
     assert!(own, "{refused}");
 }
 
+/// The pending state a `WHERE` reads after an earlier operation of its update is built and
+/// kept on the request's envelope, as before the update's own limit held its `WHERE`: an
+/// `ADD` of many statements, then an `INSERT … WHERE {}`, within a small limit of its own is
+/// done; and once it is, the budget the requests share holds beyond the request's envelope
+/// no more than after the same update without a limit (the budget too small for credits, so
+/// each charge is exact), while its transaction lives.
+#[test]
+fn a_where_after_a_transfer_reads_the_pending_state_on_the_request_s_envelope() {
+    // What the shared budget holds beyond the request's envelope after the update, within
+    // `limit`.
+    let outside = |limit: Option<usize>| {
+        let writer = writer(64 << 20);
+        let data: String = (0..20_000)
+            .map(|i| format!("<http://e/n{i}> <http://e/p> <http://e/o> . "))
+            .collect();
+        writer
+            .execute_update_str(&format!("INSERT DATA {{ {data}}}"))
+            .expect("setup: the data");
+        let store = writer.store();
+        let shared = || store.query_memory().map_or(0, |(used, _, _)| used);
+        let memory = store.envelope(None);
+        let cancel = nrese_sparql::CancellationToken::new();
+        let context = store.update_context(memory.clone(), &cancel);
+        let mut tx = store.engine().transaction();
+        let mut request = crate::SparqlUpdateRequest::new(
+            "ADD DEFAULT TO <http://e/g> ; INSERT { <http://e/m> <http://e/r> <http://e/x> } WHERE {}",
+        );
+        request.memory_limit = limit;
+        let before = shared();
+        let all = crate::Requester::all();
+        let applied =
+            crate::mutation::command::apply_sparql_update(&mut tx, &request, &all, &context);
+        applied.unwrap_or_else(|error| panic!("within {limit:?}: {error}"));
+        let outside = shared().saturating_sub(before + memory.used());
+        drop(tx);
+        outside
+    };
+    let unlimited = outside(None);
+    let limited = outside(Some(64 << 10));
+    assert!(
+        limited <= unlimited,
+        "{limited} bytes held beyond the request's envelope within the limit, {unlimited} without"
+    );
+}
+
 /// What the refusal of a `HAVING` whose aliases, written out, nest deeper than a parse allows
 /// says (`nrese_sparql_syntax::SparqlSyntaxError::aliases_nested`).
 const ALIASES_NESTED: &str = "SELECT aliases this HAVING names";
