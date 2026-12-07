@@ -212,6 +212,72 @@ fn a_staged_update_is_prepared_within_its_own_limit() {
     assert!(own, "{refused}");
 }
 
+/// A staged update's `WHERE`, read through its requester's own view, reads the pending state
+/// as its requester's view shows it, and what that adds to the pending snapshot (the facts
+/// the transaction asserts where the requester reads that its view showed as inferred) is
+/// kept on the request's envelope with the snapshot, not on the update's own limit, which
+/// holds its `WHERE` alone. A reader of the open graph sees many facts asserted only
+/// in a secret graph, and derived there, as inferred; an earlier operation asserts them in
+/// the open graph; then an update within a small limit of its own, whose `WHERE` matches
+/// one statement, is done, its requester's view of the committed base made before.
+#[test]
+fn a_staged_update_s_view_of_the_pending_state_is_kept_on_the_request_s_envelope() {
+    use nrese_reasoner::rulesets::Ruleset;
+    const EX: &str = "http://example.com/";
+    let store = StoreService::new(StoreConfig {
+        process_memory_bytes: crate::ProcessMemory::Bytes(0),
+        ..StoreConfig::in_memory()
+    })
+    .unwrap();
+    let reasoner = ReasonerService::new(ReasonerConfig::for_mode(ReasoningMode::Disabled));
+    let writer = MutationPipeline::new(Arc::new(store), Arc::new(reasoner));
+    let facts: String = (0..5_000)
+        .map(|i| format!("ex:b{i} a ex:C0 , ex:C . "))
+        .collect();
+    writer
+        .execute_update_str(&format!(
+            "PREFIX ex: <{EX}> PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
+             INSERT DATA {{ ex:C0 rdfs:subClassOf ex:C . GRAPH ex:secret {{ {facts} }} }}"
+        ))
+        .expect("setup: the data");
+    let store = writer.store();
+    store.rematerialise(Ruleset::Owl2Rl).unwrap();
+    store.use_reasoning_rules(Some(Ruleset::Owl2Rl.into()));
+    let scope = crate::ReadScope::Graphs(Arc::new(nrese_sparql::GraphAccess {
+        graphs: vec![format!("{EX}open")],
+        default_graph: true,
+        inferred: true,
+        ..nrese_sparql::GraphAccess::default()
+    }));
+    let ask =
+        crate::SparqlQueryRequest::new(format!("PREFIX ex: <{EX}> ASK {{ ex:b0 a ex:C }}"), scope);
+    let prepared = store.prepare_query(&ask).unwrap();
+    let cancel = nrese_sparql::CancellationToken::new();
+    let mut seen = Vec::new();
+    store
+        .run_query(&prepared, &cancel, &mut seen)
+        .expect("setup: the reader's view of the base");
+    let seen = String::from_utf8(seen).unwrap();
+    assert!(
+        seen.contains("true"),
+        "setup: b0 a C, inferred to the reader: {seen}"
+    );
+    let asserted: String = (0..5_000).map(|i| format!("ex:b{i} a ex:C . ")).collect();
+    let transfer = crate::SparqlUpdateRequest::new(format!(
+        "PREFIX ex: <{EX}> INSERT DATA {{ GRAPH ex:open {{ {asserted} }} }}"
+    ));
+    let mut limited = crate::SparqlUpdateRequest::new(format!(
+        "PREFIX ex: <{EX}> INSERT {{ GRAPH ex:open {{ ex:m ex:r ?c }} }} WHERE {{ ex:b0 a ?c }}"
+    ));
+    limited.memory_limit = Some(64 << 10);
+    let pending = crate::StatementsRequest::new(vec![
+        crate::StatementOp::Update(transfer),
+        crate::StatementOp::Update(limited),
+    ]);
+    let read = store.run_query_pending(&pending, &prepared, &cancel, Vec::new());
+    read.unwrap_or_else(|error| panic!("the read: {error}"));
+}
+
 /// The pending state a `WHERE` reads after an earlier operation of its update is built and
 /// kept on the request's envelope, as before the update's own limit held its `WHERE`: an
 /// `ADD` of many statements, then an `INSERT … WHERE {}`, within a small limit of its own is
