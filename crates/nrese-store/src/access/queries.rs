@@ -147,8 +147,11 @@ fn readings(text: &str, namespaces: &NamespaceMap, memory: &Envelope) -> Result<
     if let Some(refused) = refused(&error) {
         return Err(refused);
     }
-    // Read as its run reads it (`nrese_sparql::compat`).
-    match nrese_sparql::compat::parse_update_charged(text, namespaces, charge()) {
+    // Read as its run reads it (`nrese_sparql::compat`), its charge declared before the
+    // update, so released after it is freed.
+    let held = charge();
+    let update = nrese_sparql::compat::parse_update_charged(text, namespaces, held.clone());
+    match update {
         Ok(_) => Ok(()),
         // A refusal of its HAVING's aliases is the update's own, as its run's is.
         Err(again) if again.is_aliases_nested() => Err(AccessError::Invalid(again.to_string())),

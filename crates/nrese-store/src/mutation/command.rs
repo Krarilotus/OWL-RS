@@ -278,25 +278,25 @@ pub(crate) fn apply_sparql_update<T: nrese_sparql::UpdateTarget>(
     let refused = |error: &nrese_sparql_syntax::SparqlSyntaxError| {
         error.memory_refusal().is_some() || error.is_aliases_nested()
     };
-    let first = charged();
-    let (update, held) = match parse(&request.update, std::iter::empty(), Arc::clone(&first) as _) {
-        Ok(update) => (update, first),
+    // Declared before the update, so released after it is freed.
+    let mut held = charged();
+    let first = parse(&request.update, std::iter::empty(), Arc::clone(&held) as _);
+    let update = match first {
+        Ok(update) => update,
         Err(error) if refused(&error) => return Err(parse_error(error)),
         Err(error) => {
-            drop(first);
+            held = charged();
             let captured = request.staged.as_deref();
             let live = captured.is_none().then_some(context.namespaces());
             let staged = captured.into_iter().flat_map(|set| &*set.namespaces);
             let entries = staged.map(|(prefix, iri)| (prefix, iri));
             let namespaces = live.into_iter().flatten().chain(entries);
-            let again = charged();
             // A mistake of its own: the error without the namespaces.
-            let update = parse(&request.update, namespaces, Arc::clone(&again) as _);
-            let update = update.map_err(|refusal| match refused(&refusal) {
+            let update = parse(&request.update, namespaces, Arc::clone(&held) as _);
+            update.map_err(|refusal| match refused(&refusal) {
                 true => parse_error(refusal),
                 false => parse_error(error),
-            })?;
-            (update, again)
+            })?
         }
     };
     // Parsed: what the parser holds while the update runs is charged exactly.
