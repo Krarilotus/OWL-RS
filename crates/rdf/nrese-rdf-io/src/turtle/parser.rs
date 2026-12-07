@@ -14,6 +14,9 @@
 //! - **RDF 1.2** triple terms (`<<( s p o )>>`), reified triples (`<< s p o ~ r >>`) and
 //!   annotations (`s p o ~ r {| … |}`) are terms of the statement's table of triple terms;
 //!   the statement's triples borrow owned copies of them, built once per statement.
+//!   `max_depth` bounds what is written; the term an annotation builds wraps its
+//!   statement's object, a level deeper than that object, and is passed on unchecked (see
+//!   [`crate::RdfParser`]).
 
 use std::collections::HashMap;
 use std::fmt::Write as _;
