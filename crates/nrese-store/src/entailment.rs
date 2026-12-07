@@ -335,8 +335,20 @@ impl StoreService {
             .by_representatives(config.equality_by_representatives)
             .storing_representatives(config.equality_compact);
         let report = self.operation_memory();
-        let done = nrese_reasoner::engine::maintain_with(
-            &compiled, None, &mut tx, &operation, &report, false,
+        // Judged as a commit is: by the rebuild's own report where maintenance rebuilt over a
+        // state assessed consistent.
+        let base_consistent = matches!(
+            Certificate::assessment(at, config.replica).rules,
+            crate::ConsistencyStatus::Consistent
+        );
+        let (violations, ..) = crate::reasoning::apply_delta(
+            &compiled,
+            None,
+            &mut tx,
+            &operation,
+            &report,
+            &|| self.operation_memory(),
+            base_consistent,
         )
         .map_err(|interrupted| {
             memory
@@ -345,7 +357,7 @@ impl StoreService {
                     limit: nrese_exec::memory::process_limit().unwrap_or(0),
                 })
         })?;
-        if done.violations.consistent() {
+        if violations.consistent() {
             Ok(RulesEntailment::Undecided(
                 "the rules did not refute the opposite of the conclusion".to_owned(),
             ))
