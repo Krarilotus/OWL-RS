@@ -527,4 +527,30 @@ mod tests {
             Some((SolutionsResultFormat::Json, GraphResultFormat::NTriples))
         );
     }
+
+    /// Spec: a budget's refusal because the process's memory couldn't be read is the server's
+    /// fault (500) on every read route, the Graph Store's too, whose fallback is the
+    /// client's (400). With its amounts, and without them (as a reader of some graphs is
+    /// told it: the store keeps `unread` and zeroes the amounts), shared or not.
+    #[test]
+    fn a_refusal_for_an_unread_memory_is_the_servers_fault_on_every_read_route() {
+        let refusal = |limit, requested, shared| {
+            StoreError::from(nrese_exec::BudgetExceeded {
+                limit,
+                requested,
+                used: 0,
+                shared,
+                unread: true,
+                for_held: false,
+                rows: None,
+            })
+        };
+        for shared in [false, true] {
+            for error in [refusal(1 << 30, 4096, shared), refusal(0, 0, shared)] {
+                let told = error.to_string();
+                let answer = refused_or(error, ApiError::bad_request).into_response();
+                assert_eq!(answer.status(), StatusCode::INTERNAL_SERVER_ERROR, "{told}");
+            }
+        }
+    }
 }

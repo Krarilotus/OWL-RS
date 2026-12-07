@@ -56,7 +56,33 @@ fn token(roles: &[&str]) -> String {
     .expect("jwt")
 }
 
-fn app(dir: &std::path::Path) -> TestResult<axum::Router> {
+/// One test at a time: the limit is the process's, and one test's limit would stop
+/// another's setup.
+static LIMIT: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// The process's limit as it was, set again when dropped.
+struct Restore(Option<u64>);
+
+impl Drop for Restore {
+    fn drop(&mut self) {
+        set_process_limit(self.0.unwrap_or(0));
+    }
+}
+
+/// `test` alone in this process, on a runtime of its own.
+fn alone(test: impl std::future::Future<Output = TestResult>) -> TestResult {
+    let _alone = LIMIT
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?
+        .block_on(test)
+}
+
+/// The app over an in-memory store under owl2-rl, the policy written to `dir`, and its
+/// store.
+fn app(dir: &std::path::Path) -> TestResult<(axum::Router, StoreService)> {
     let path = dir.join("access.toml");
     std::fs::write(&path, POLICY)?;
     let policy = PolicyConfig {
@@ -77,14 +103,14 @@ fn app(dir: &std::path::Path) -> TestResult<axum::Router> {
         store.rematerialise(&program)?;
     }
     let state = AppState::new(
-        store,
+        store.clone(),
         ReasonerService::new(reasoner),
         policy,
         AiSuggestionService::disabled(),
         DeploymentPosture::OpenWorkbench,
     );
     state.mark_ready();
-    Ok(build_app(state))
+    Ok((build_app(state), store))
 }
 
 /// `roles`' request: its status, whether it says when to try again, and its body.
@@ -117,20 +143,18 @@ async fn send(
 /// is the server being busy: 503 with `Retry-After`, the same read may succeed later. Not
 /// 400 (the client's fault) nor 500 (the server's). The routes: a Graph Store `GET` and
 /// `HEAD`, and a query, each by a reader whose view of the data is built at the read.
-#[tokio::test(flavor = "multi_thread")]
-async fn a_read_stopped_at_the_process_limit_is_busy_on_every_route() -> TestResult {
-    struct Restore(Option<u64>);
-    impl Drop for Restore {
-        fn drop(&mut self) {
-            set_process_limit(self.0.unwrap_or(0));
-        }
-    }
+#[test]
+fn a_read_stopped_at_the_process_limit_is_busy_on_every_route() -> TestResult {
+    alone(reads())
+}
+
+async fn reads() -> TestResult {
     if !READS_MEMORY {
         // No process limit can be enforced on this target: nothing to stop.
         return Ok(());
     }
     let dir = tempfile::tempdir()?;
-    let app = app(dir.path())?;
+    let (app, _) = app(dir.path())?;
     let (status, _, body) = send(
         &app,
         ADMIN,
@@ -181,6 +205,108 @@ async fn a_read_stopped_at_the_process_limit_is_busy_on_every_route() -> TestRes
     assert!(
         wrong.is_empty(),
         "a read stopped at the limit answered otherwise than busy: {wrong:?}"
+    );
+    Ok(())
+}
+
+/// Spec (`docs/ops/http-api.md`, the 503 row): a rematerialisation the process's memory
+/// limit stops publishes nothing, and is the server being busy: 503 with `Retry-After`.
+#[test]
+fn a_rematerialisation_stopped_at_the_process_limit_is_busy() -> TestResult {
+    alone(rematerialisation())
+}
+
+async fn rematerialisation() -> TestResult {
+    if !READS_MEMORY {
+        return Ok(());
+    }
+    let dir = tempfile::tempdir()?;
+    let (app, store) = app(dir.path())?;
+    let (status, _, body) = send(
+        &app,
+        ADMIN,
+        Method::POST,
+        "/dataset/update",
+        Some(("application/sparql-update", DATA)),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    let before = store.current_revision();
+    let _restore = Restore(process_limit());
+    set_process_limit(1);
+    let (status, retry, body) = send(
+        &app,
+        ADMIN,
+        Method::POST,
+        "/api/v1/repositories/nrese/reasoning/rematerialise",
+        None,
+    )
+    .await?;
+    // The premise: it was stopped at the limit, and published nothing.
+    assert!(
+        body.contains(AT_THE_LIMIT),
+        "the rematerialisation wasn't stopped at the limit: {status} {body}"
+    );
+    assert_eq!(store.current_revision(), before, "a stopped run published");
+    assert_eq!(
+        (status, retry),
+        (StatusCode::SERVICE_UNAVAILABLE, true),
+        "a rematerialisation stopped at the limit: {body}"
+    );
+    Ok(())
+}
+
+/// Spec (`docs/ops/http-api.md`, the 503 row): an import that published nothing (an
+/// identical strict append) and whose reasoning was then stopped at the process's memory
+/// limit is the server being busy, 503 with `Retry-After`; not 500 with "Don't send it
+/// again", which is for a load that was published.
+#[test]
+fn an_import_that_published_nothing_and_was_stopped_reasoning_is_busy() -> TestResult {
+    alone(import())
+}
+
+async fn import() -> TestResult {
+    if !READS_MEMORY {
+        return Ok(());
+    }
+    let dir = tempfile::tempdir()?;
+    let (app, store) = app(dir.path())?;
+    let uri = "/api/v1/repositories/nrese/import?invalid=strict";
+    let data = "<urn:ex:a> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <urn:ex:C> .\n";
+    let (status, _, body) = send(
+        &app,
+        ADMIN,
+        Method::POST,
+        uri,
+        Some(("application/n-triples", data)),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let before = store.current_revision();
+    let _restore = Restore(process_limit());
+    set_process_limit(1);
+    let (status, retry, body) = send(
+        &app,
+        ADMIN,
+        Method::POST,
+        uri,
+        Some(("application/n-triples", data)),
+    )
+    .await?;
+    // The premise: the load published nothing, and its reasoning was stopped at the limit.
+    assert_eq!(
+        store.current_revision(),
+        before,
+        "the identical append published"
+    );
+    assert!(
+        body.contains(AT_THE_LIMIT),
+        "the import's reasoning wasn't stopped at the limit: {status} {body}"
+    );
+    assert_eq!(
+        (status, retry),
+        (StatusCode::SERVICE_UNAVAILABLE, true),
+        "an import that published nothing, stopped at the limit: {body}"
     );
     Ok(())
 }
