@@ -740,12 +740,16 @@ crates_alone() {
 }
 
 # Whether the push changes nrese-exec (Miri's step): whether FILES, the gate's list of the pushed
-# range (push_base..push_commit), name a file under it. Never from where the job's checkout left
-# its origin's refactor/engine-v2, which may be behind the base the push is from. An empty list is
-# taken to differ.
+# range (push_base..push_commit), name a file under it, as git lists it or quoted (git quotes a path
+# with a tab, a quote or a backslash even with core.quotePath=false). Never from where the job's
+# checkout left its origin's refactor/engine-v2, which may be behind the base the push is from. The
+# list is the gate's (a push tier without one is refused): an empty list changed no file.
 exec_changed() {
-  [ $# -gt 0 ] || return 0
-  printf '%s\n' "$@" | grep -q '^crates/nrese-exec/'
+  local file
+  for file in "$@"; do
+    case $file in crates/nrese-exec/* | \"crates/nrese-exec/*) return 0 ;; esac
+  done
+  return 1
 }
 
 # The files a commit or push changes. A merge commit: a file the same as on one side was
