@@ -226,10 +226,10 @@ class NightlyOnTheFleet(fixture.Repo):
 # A call holding FAIL fails; one holding FAILED_TESTS exits as nextest does when tests failed (100); one
 # holding EMPTY selects no test (4 with --no-tests=fail).
 # cargo-deny's calls are recorded too; its version is the pinned one; its advisories check ends in its
-# summary line as cargo-deny's does: "advisories FAILED" naming ADVISORY where set, else "advisories ok";
-# under DB_DOWN it fails before any verdict, as with no database to read; under INDEX_DOWN it skips the yank
-# check, says so, and ends "advisories FAILED", as cargo-deny 0.20.2 does when it can't load the index cache;
-# under INDEX_GAP it can't read one crate's index entry, warns, and ends "advisories ok" with exit 0, as it does.
+# summary line as cargo-deny's does. Its run prints DIAG as a diagnostic header ("severity[code]", or a
+# severity alone) naming RUSTSEC-0000-0001 in crate-a, then "advisories ok" or, with DENY_EXIT not 0,
+# "advisories FAILED", and exits DENY_EXIT (0 by default). VERDICTS=1 leaves the harness workspace's verdict
+# line out, VERDICTS=0 both, as a scan that stopped before its verdict (no advisory database) does.
 CARGO = """#!/bin/sh
 case "$1" in
   metadata) echo '{"packages":[{"name":"alpha"},{"name":"beta"},{"name":"gamma"},{"name":"nrese-server"}],'\
@@ -237,11 +237,10 @@ case "$1" in
   nextest) exit 0 ;;
   deny) echo "cargo $*" >> "$CALLS"; [ "$2" != --version ] || echo "cargo-deny 0.20.2 (stand-in)"
     case "$*" in *advisories*)
-      [ -z "${DB_DOWN:-}" ] || { echo "error: the advisory database could not be fetched"; exit 1; }
-      [ -z "${INDEX_DOWN:-}" ] || { echo "error[index-cache-load-failure]: no index cache"; echo "advisories FAILED"; exit 1; }
-      [ -z "${INDEX_GAP:-}" ] || { echo "warning[index-failure]: unable to check for yanked crates"; echo "advisories ok"; exit 0; }
-      [ -z "${ADVISORY:-}" ] || { echo "error[vulnerability]: $ADVISORY"; echo "advisories FAILED"; exit 1; }
-      echo "advisories ok" ;; esac ;;
+      [ -z "${DIAG:-}" ] || echo "$DIAG: RUSTSEC-0000-0001 in crate-a"
+      case "${VERDICTS:-2}$*" in 0*|1*nrese-bench-harness*) exit "${DENY_EXIT:-0}" ;; esac
+      if [ "${DENY_EXIT:-0}" = 0 ]; then echo "advisories ok"; else echo "advisories FAILED"; fi
+      exit "${DENY_EXIT:-0}" ;; esac ;;
 esac
 """
 GUARDED = """#!/bin/sh
@@ -432,30 +431,50 @@ class NightlyTier(unittest.TestCase):
                          {"kind": "nightly", "commit": head[0], "tree": head[1], "dirty": False, "host": "test-host-1",
                           "job": "gate-1", "attempt": "gate-1:0:1:1", "complete": True}, "SPEC receipt-fields")
 
-    def test_an_advisory_is_reported_before_the_day_its_file_names_and_red_from_that_day(self):
+    def test_a_pass_or_the_grace_rests_on_a_whole_scan_by_the_checkers_own_codes(self):
         # Spec (the orchestrator, 7 Dec 2026: the advisories reported on the first night, blocking from the
-        # second, the blocking day the orchestrator's to move): an advisory is printed, naming it, every
-        # night; before the day in scripts/lib/advisories-block-from its step passes, from that day (UTC) it
-        # is red, and with no day there it is red. No advisory: green whatever the day. A scan that ends in
-        # no verdict (no advisory database), or one that skipped the yank check (no index cache, or one
-        # crate's index entry unread, which cargo-deny only warns about), is red whatever the day: only a
-        # whole scan's findings get the grace.
+        # second, the blocking day the orchestrator's to move; 8 Dec 00:10: a pass or the grace rests on what
+        # shows the scan whole): before the day in scripts/lib/advisories-block-from the step passes, printing
+        # each finding by name; from that day (UTC) it is red; with no day there, red. Whole means both
+        # workspaces ended in their verdict line and every diagnostic is a finding or the note of a configured
+        # ignore, by the codes of the pinned cargo-deny 0.20.2 (src/advisories/diags.rs, enum Code, with the
+        # severity each is built with). Its findings get the day's rule; its notes leave a whole scan whole;
+        # each other code, a diagnostic with no code and a code the pin doesn't have are red whatever the day
+        # and whatever the exit status; exit 0 with one verdict line missing is red, as is a scan that stopped
+        # before its verdicts. (Each case is one whole nightly run, about 2 s on Windows: every finding gets
+        # the grace and one the day; exit 0 never reads the day, so each other code runs at exit 0 and 1.)
+        findings = ("vulnerability", "notice", "unmaintained", "unsound", "yanked")
+        notes = ("advisory-ignored", "yanked-ignored")
+        others = ("warning[index-failure]", "error[index-cache-load-failure]", "warning[advisory-not-detected]",
+                  "warning[yanked-not-detected]", "warning[unknown-advisory]", "error", "warning[not-a-0-20-2-code]")
+        before, since = "2999-01-01\n", "2000-01-01\n"
+        cases, want = {}, {}
+        for code in findings:
+            cases[code, "before"], want[code, "before"] = (before, {"DIAG": f"error[{code}]", "DENY_EXIT": "1"}), 0
+        cases["yanked", "from"], want["yanked", "from"] = (since, {"DIAG": "error[yanked]", "DENY_EXIT": "1"}), 1
+        for code in notes:
+            cases[code, "from"] = (since, {"DIAG": f"note[{code}]"})
+            want[code, "from"] = 0
+        for diag in others:
+            for exit in ("0", "1"):
+                cases[diag, f"exit {exit}"], want[diag, f"exit {exit}"] = (before, {"DIAG": diag, "DENY_EXIT": exit}), 1
+        cases["nothing found", "from"], want["nothing found", "from"] = (since, {}), 0
+        cases["one verdict", "exit 0"], want["one verdict", "exit 0"] = (before, {"VERDICTS": "1"}), 1
+        cases["no verdict", "exit 1"] = (before, {"DIAG": "error", "DENY_EXIT": "1", "VERDICTS": "0"})
+        want["no verdict", "exit 1"] = 1
+        cases["no day"], want["no day"] = (None, {"DIAG": "error[vulnerability]", "DENY_EXIT": "1"}), 1
         day = self.repo / "scripts/lib/advisories-block-from"
-        got = {}
-        for name, text, env in (("before", "2999-01-01\n", {"ADVISORY": "RUSTSEC-0000-0001 in crate-a"}),
-                                ("from", "2000-01-01\n", {"ADVISORY": "RUSTSEC-0000-0001 in crate-a"}),
-                                ("no day", None, {"ADVISORY": "RUSTSEC-0000-0001 in crate-a"}),
-                                ("none", "2000-01-01\n", {}), ("no database", "2999-01-01\n", {"DB_DOWN": "1"}),
-                                ("no index", "2999-01-01\n", {"INDEX_DOWN": "1"}),
-                                ("index gap", "2999-01-01\n", {"INDEX_GAP": "1"})):
+        got, said = {}, None
+        for key, (text, env) in cases.items():
             day.unlink(missing_ok=True)
             if text:
                 day.write_text(text, newline="\n")
             _, steps, _, out = self.tier(**env)
-            got[name] = (steps.get("deny (advisories)"), "RUSTSEC-0000-0001 in crate-a" in out)
-        self.assertEqual(got, {"before": (0, True), "from": (1, True), "no day": (1, True), "none": (0, False),
-                               "no database": (1, False), "no index": (1, False),
-                               "index gap": (1, False)}, "SPEC nightly-advisories-day")
+            got[key] = steps.get("deny (advisories)")
+            if key == ("vulnerability", "before"):
+                said = "RUSTSEC-0000-0001 in crate-a" in out
+        self.assertEqual(got, want, "SPEC nightly-advisories-whole")
+        self.assertTrue(said, "SPEC nightly-advisories-day: a finding reported before the day is printed by name")
 
     def test_a_receipt_short_of_its_inventory_is_not_green(self):
         # Spec: not green when a test a step selected has no outcome (one

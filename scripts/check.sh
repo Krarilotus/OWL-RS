@@ -756,20 +756,27 @@ deny_steps() {
 # step here is a report to the orchestrator, not "the line is broken": no landing gate runs it, so it stops
 # no lead's landing (a red nightly still holds a release, as any does). Until the day in
 # scripts/lib/advisories-block-from (YYYY-MM-DD, UTC; the orchestrator moves it), what it finds is printed
-# and the step passes; from that day it is red. No day there: red. A scan that never ended in its verdict
-# (no database, no network: no "advisories ok" or "advisories FAILED" line), or one that skipped the yank
-# check for every crate (index-cache-load-failure) or for one (index-failure, a warning: its scan can still
-# exit 0), is red whatever the day: only a whole scan's findings get the grace.
+# and the step passes; from that day it is red. No day there: red.
+# A pass or the grace rests on what shows the scan whole: both workspaces ended in their verdict line, and
+# every diagnostic is a finding or the note of a configured ignore, by the codes of the pinned cargo-deny
+# (0.20.2, src/advisories/diags.rs, enum Code). Any other diagnostic (a crate's index entry unread, no index
+# cache, an ignore that names no advisory or matched none), one without a code, or a code the pin doesn't
+# know is red whatever the day and whatever the exit status. A failed scan with no finding is red.
+deny_findings='vulnerability|notice|unmaintained|unsound|yanked'
+deny_notes='advisory-ignored|yanked-ignored'
+deny_codes() { sed -nE 's/^(error|warning|note|help)(\[([^]]*)\])?:.*/[\3]/p' "$1"; }
 advisories_reported() {
-  local from out ended code
+  local from out code verdicts found other
   out=$(mktemp) || return 1
   deny_both advisories 2>&1 | tee "$out"
   code=${PIPESTATUS[0]}
-  ended=$(grep -cE '^advisories (ok|FAILED)' "$out")
-  grep -qE '\[index-(cache-load-)?failure\]' "$out" && code=1 ended=0
+  verdicts=$(grep -cE '^advisories (ok|FAILED)' "$out")
+  found=$(deny_codes "$out" | grep -cxE "\[($deny_findings)\]")
+  other=$(deny_codes "$out" | grep -cvxE "\[($deny_findings|$deny_notes)\]")
   rm -f -- "${out:?}"
+  [ "$verdicts" -eq 2 ] && [ "$other" -eq 0 ] || return 1
   [ "$code" -ne 0 ] || return 0
-  [ "$ended" -eq 2 ] || return 1
+  [ "$found" -gt 0 ] || return 1
   from=$(tr -d '\r\n ' < scripts/lib/advisories-block-from 2> /dev/null)
   if [ -n "$from" ] && [[ "$(date -u +%F)" < "$from" ]]; then
     echo "advisories above reported; red from $from (scripts/lib/advisories-block-from)" >&2
