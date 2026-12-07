@@ -20,12 +20,19 @@
 
 use std::ops::Deref;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use crate::memory::{Reading, Unread};
 
 /// The memory a group of operations may hold together: all running queries, or the
 /// process's for everything it charges.
+///
+/// A level within another admits a charge in two steps, here and then above, and holds
+/// its lock ([`Held::serial`]) across both, so that no other charge here sees one under
+/// way: a charge the level above refuses refuses none here. The lock order: a level's
+/// lock, then the atomics of the levels above, which take no lock (the root has none);
+/// nothing else is taken under it but the one read of a lazy limit's capacity
+/// ([`Self::lazy`]), at its first need. Releases take no lock: a release only frees.
 #[derive(Debug)]
 pub struct SharedBudget {
     /// The limit in bytes; [`UNRESOLVED`] until a lazy budget's first need finds it.
@@ -68,6 +75,10 @@ impl<T> Deref for Line<T> {
 #[derive(Debug)]
 struct Held {
     bytes: AtomicUsize,
+    /// Held by a charge or a refill across its two steps where the level lies within
+    /// another ([`SharedBudget`]'s lock order). Written by the same charges as `bytes`,
+    /// so on its line. Not re-entrant: nothing under it charges this level again.
+    serial: Mutex<()>,
     /// Charges waiting to be admitted here while another's is under way: counted for
     /// tests, which run a charge in that window and must know that it waits.
     #[cfg(test)]
@@ -78,9 +89,21 @@ impl Held {
     fn new(bytes: usize) -> Self {
         Self {
             bytes: AtomicUsize::new(bytes),
+            serial: Mutex::new(()),
             #[cfg(test)]
             waiting: AtomicUsize::new(0),
         }
+    }
+
+    /// This level's lock, for a charge's two steps; a panic under it leaves nothing to
+    /// repair.
+    fn serial(&self) -> MutexGuard<'_, ()> {
+        #[cfg(test)]
+        self.waiting.fetch_add(1, Ordering::SeqCst);
+        let serial = self.serial.lock().unwrap_or_else(PoisonError::into_inner);
+        #[cfg(test)]
+        self.waiting.fetch_sub(1, Ordering::SeqCst);
+        serial
     }
 }
 
@@ -196,9 +219,12 @@ impl SharedBudget {
     /// Charges `bytes` here, then above; refused anywhere, nothing stays charged. Here
     /// first: a charge this level refuses never reaches a level above, where it would
     /// hold room another charger's admission reads, and would stay in that level's peak.
+    /// Within another level, under this level's lock: no other charge here sees this one
+    /// between its steps, so one the level above refuses refuses none here.
     fn charge(&self, bytes: usize) -> Result<(), Refused> {
         #[cfg(test)]
         writes::count();
+        let _serial = self.parent.as_ref().map(|_| self.used.serial());
         let refused = |limit, used, unread| {
             Err(Refused {
                 limit,
@@ -252,10 +278,12 @@ impl SharedBudget {
     }
 
     /// Up to `wanted` bytes charged here and above, never more than half of the room left
-    /// at a level, never refused: what was taken (0 where there is no room).
+    /// at a level, never refused: what was taken (0 where there is no room). Within another
+    /// level, under this level's lock, as a charge ([`Self::charge`]).
     fn take_up_to(&self, wanted: usize) -> usize {
         #[cfg(test)]
         writes::count();
+        let _serial = self.parent.as_ref().map(|_| self.used.serial());
         let Ok(limit) = self.known_limit() else {
             return 0;
         };
