@@ -601,7 +601,7 @@ pub async fn explain(
     .ok_or_else(|| ApiError::not_found("the statement doesn't hold"))?;
     let (steps, owl2_dl) = match found {
         nrese_store::dl::explain::HeldBecause::Rules(steps) => (steps, None),
-        nrese_store::dl::explain::HeldBecause::Dl(explanation) => (Vec::new(), Some(explanation)),
+        nrese_store::dl::explain::HeldBecause::Dl(explanation) => (Vec::new(), Some(*explanation)),
     };
     let claim = owl2_dl
         .as_ref()

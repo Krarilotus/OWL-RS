@@ -235,7 +235,7 @@ pub enum HeldBecause {
     /// Under `owl2-dl`, for a statement without a derivation from the rules: a set of the
     /// ontology's axioms OWL 2 DL entails it from, minimal unless its `minimal` says the
     /// minimisation stopped first.
-    Dl(DlExplanation),
+    Dl(Box<DlExplanation>),
 }
 
 /// The justification's axioms with their sources, decoded: each triple of an axiom's RDF
@@ -290,7 +290,7 @@ impl crate::StoreService {
             other => return other.map(|_| None),
         };
         match (self.explain_dl(scope, statement), held) {
-            (Ok(Some(dl)), _) => Ok(Some(HeldBecause::Dl(dl))),
+            (Ok(Some(dl)), _) => Ok(Some(HeldBecause::Dl(Box::new(dl)))),
             (Ok(None) | Err(Incomplete(_)), Some(held)) => Err(Incomplete(held)),
             (dl, _) => dl.map(|_| None),
         }
