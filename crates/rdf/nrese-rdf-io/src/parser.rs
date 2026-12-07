@@ -22,6 +22,16 @@ use crate::turtle::split::{Cut, Skim, Skimmer, directives_before};
 use crate::turtle::{TurtleParser, TurtleSettings};
 
 /// How to read a document: its format, and the settings that apply to every format.
+///
+/// **Triple-term depth is unchecked in Turtle and TriG.** Their reader bounds the nesting a
+/// document writes ([`Self::with_max_nesting`]); it doesn't hold what it reads to
+/// [`nrese_rdf::MAX_TRIPLE_TERM_DEPTH`]. An annotation reifies its statement with a triple
+/// term around the statement's object, a level deeper than that object: around an object
+/// written at the ceiling, a term one level past it, which the reader passes on as it is, as
+/// the standard allows; so does a written term under a nesting limit raised past the ceiling.
+/// A consumer that holds terms to the ceiling checks each quad it takes
+/// ([`nrese_rdf::check_term_depth`]); a store refuses such a quad at the quad, on every route
+/// that writes to it.
 #[derive(Debug, Clone)]
 pub struct RdfParser {
     format: RdfFormat,
