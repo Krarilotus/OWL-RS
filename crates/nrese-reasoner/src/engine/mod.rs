@@ -73,9 +73,13 @@ pub struct Program {
     /// For the datatype checks ([`super::datatypes`]).
     rdf_type: u64,
     same_as: Option<u64>,
-    /// `owl:propertyDisjointWith`, where the rules hold prp-pdw: its facts are read again by
-    /// data value ([`datatypes::disjoint_values`]).
+    /// `owl:propertyDisjointWith`, where the built-in ruleset holds prp-pdw: its facts are
+    /// read again by data value ([`datatypes::disjoint_values_within`]).
     property_disjoint_with: Option<u64>,
+    /// The built-in prp-pdw's place among the rules, known by where it comes from (the
+    /// built-in ruleset's part, [`RuleProgram::rules`]): the value check stands beside it
+    /// alone, with its guards. A user's denial, whatever its shape, keeps its own semantics.
+    disjoint_denial: Option<usize>,
     /// Full materialisations compute the closure over representatives of the `owl:sameAs`
     /// classes and expand it (W4 stage A): the same closure, without rules copying every
     /// fact to every identity while it is computed (`reasoner.equality`).
@@ -230,6 +234,12 @@ impl Program {
         rules
     }
 
+    /// The built-in prp-pdw among `rules`, this program's rules as a run binds them
+    /// ([`Self::rules_for`]): `None` where the built-in ruleset has none.
+    pub(crate) fn disjoint_denial<'r>(&self, rules: &'r [Rule]) -> Option<&'r Rule> {
+        rules.get(self.disjoint_denial?)
+    }
+
     /// The rules as the delta executor takes them; a rule that reads the annotation
     /// properties with none: a run over a state takes them from [`Self::rules_for`].
     pub fn rules(&self) -> delta::Rules<'_> {
@@ -263,8 +273,8 @@ impl Program {
             intern,
             refused: None,
         };
-        let rules = program
-            .rules(&mut constants)
+        let (rules, built_in) = program
+            .rules_by_origin(&mut constants)
             .expect("the built-in rulesets parse (tested), user rules are checked at startup");
         let blank_nodes = constants.blank_node_ids().filter(|_| program.named_keys);
         let lists = program.has_list_rules().then(|| {
@@ -276,8 +286,11 @@ impl Program {
         let unnamed = UnnamedVocabulary::new(&mut constants);
         let rdf_type = constants.iri("http://www.w3.org/1999/02/22-rdf-syntax-ns#type");
         let same_as = crate::representatives::same_as(&rules, schema.same_as());
-        let property_disjoint_with = (rules.iter().any(|rule| rule.name == "prp-pdw"))
-            .then(|| constants.iri("http://www.w3.org/2002/07/owl#propertyDisjointWith"));
+        let disjoint_denial = rules[..built_in]
+            .iter()
+            .position(|rule| rule.name == "prp-pdw");
+        let property_disjoint_with = disjoint_denial
+            .map(|_| constants.iri("http://www.w3.org/2002/07/owl#propertyDisjointWith"));
         let mut axioms = program
             .axiom_triples(&mut constants)
             .expect("the built-in axioms parse (tested), user facts are checked at startup");
@@ -302,6 +315,7 @@ impl Program {
             rdf_type,
             same_as,
             property_disjoint_with,
+            disjoint_denial,
             by_representatives: true,
             store_representatives: false,
             axioms,

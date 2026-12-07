@@ -103,7 +103,11 @@ pub const ALL: [Ruleset; 6] = [
 /// 9 (21 Nov 2026): every accepting list walk contributes its rule conclusions,
 /// including walks through cycles and walks beyond the rule encoder's bounds.
 /// An older store rematerialises once.
-pub const SEMANTICS_VERSION: u32 = 9;
+///
+/// 10 (7 Dec 2026): disjoint data properties (prp-pdw, prp-adp) clash by data value, not
+/// only by term: two equal values under disjoint properties are now an inconsistency, so a
+/// version 9 verdict is rechecked once.
+pub const SEMANTICS_VERSION: u32 = 10;
 
 /// A part of the evaluation semantics only some rulesets use ([`SEMANTICS_VERSION`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

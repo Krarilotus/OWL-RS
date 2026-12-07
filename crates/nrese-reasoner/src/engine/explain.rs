@@ -81,11 +81,32 @@ pub fn explain_violation_until(
         .iter()
         .find(|r| r.name == violation.rule && r.head == Head::Inconsistent);
     // Two disjoint properties' facts that give one subject one value have no rule of their
-    // own: their bindings are the two facts ([`super::datatypes::disjoint_values`]).
-    let value_clash = match (violation.rule.as_str(), violation.bindings.as_slice()) {
-        ("prp-pdw-value" | "prp-adp-value", &[x, p, y, q, z]) => vec![[x, p, y], [x, q, z]],
-        _ => Vec::new(),
-    };
+    // own: their bindings are the two facts ([`super::datatypes::disjoint_values_within`]).
+    let mut value_clash = Vec::new();
+    // prp-pdw's declaration too, in the direction the state holds it: before the two facts,
+    // as a rule lists its schema premise first, so the instance stays the focus.
+    if let ("prp-pdw-value", &[_, p, _, q, _], Some(pdw)) = (
+        violation.rule.as_str(),
+        violation.bindings.as_slice(),
+        program.property_disjoint_with,
+    ) {
+        let holds = |[s, d, o]: Triple| {
+            let bound = pattern([Some(s), Some(d), Some(o)], GraphSelector::Any);
+            tx.quads_for_pattern_in(ReadModel::Materialised, &bound)
+                .next()
+                .is_some()
+        };
+        value_clash.extend(
+            [[p, pdw, q], [q, pdw, p]]
+                .into_iter()
+                .find(|&fact| holds(fact)),
+        );
+    }
+    if let ("prp-pdw-value" | "prp-adp-value", &[x, p, y, q, z]) =
+        (violation.rule.as_str(), violation.bindings.as_slice())
+    {
+        value_clash.extend([[x, p, y], [x, q, z]]);
+    }
     if rule.is_some() || !value_clash.is_empty() {
         let body = (rule.into_iter().flat_map(|rule| &rule.body)).map(|atom| atom.0.map(value));
         for fact in body.chain(value_clash.into_iter().map(|fact| fact.map(Some))) {

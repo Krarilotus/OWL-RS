@@ -663,27 +663,27 @@ pub fn maintain_with_report_budget(
                 None if inserted.iter().any(list_fact) => lists.clone(),
                 None => Vec::new(),
             };
-            let declared = super::datatypes::DisjointProperties::new(declared_pairs, new_lists);
-            let pending = tx.pending_snapshot();
-            let disjoint = super::materialise::disjoint_properties(
-                program,
-                &pending,
-                ReadModel::Materialised,
-                &update.insert,
-                lists,
-            );
+            // The properties the commit's term denial judges: its bound guard skips the rest.
+            let skipped = super::datatypes::skipped_by_denial(program.disjoint_denial(&annotated));
+            use super::datatypes::DisjointProperties;
+            let declared = DisjointProperties::guarded(declared_pairs, new_lists, &skipped);
+            let pairs = disjoint_pairs(&base, program.property_disjoint_with, &update, &prep)
+                .map_err(interrupted)?;
+            let disjoint = DisjointProperties::guarded(pairs, lists, &skipped);
             if !disjoint.is_empty() {
                 let found =
                     added_disjoint_values(&base, &inserted, &update, &disjoint, &declared, &prep)
                         .map_err(interrupted)?;
-                update.violations.append(super::datatypes::disjoint_values(
+                let clashes = super::datatypes::disjoint_values_within(
                     found,
                     &disjoint,
                     &|p, q| declared.clash(p, q).is_some(),
                     &|s| s,
                     &|id| tx.decode(TermId::from_raw(id)),
                     memory,
-                ));
+                    &prep,
+                );
+                update.violations.append(clashes.map_err(interrupted)?);
             }
         }
         update
@@ -857,9 +857,36 @@ pub fn maintain_with_report_budget(
     })
 }
 
+/// The `owl:propertyDisjointWith` pairs of the state after a commit, read as its facts are
+/// ([`added_disjoint_values`]): by predicate from `base` (the state before with the change's
+/// assertions), less what the change takes from the inferred stack, and what it infers. One
+/// index read, counted on `prep`, where the store holds none; none where the rules hold no
+/// prp-pdw (`pdw`).
+fn disjoint_pairs(
+    base: &EngineBase<'_>,
+    pdw: Option<u64>,
+    update: &delta::Update,
+    prep: &Poller<'_>,
+) -> Result<Vec<(u64, u64)>, Stopped> {
+    let Some(pdw) = pdw else {
+        return Ok(Vec::new());
+    };
+    let of_pdw = |&&[_, p, _]: &&Triple| p == pdw;
+    let removed: HashSet<Triple> = update.remove.iter().filter(of_pdw).copied().collect();
+    let mut facts: Vec<Triple> = update.insert.iter().filter(of_pdw).copied().collect();
+    let mut found = |fact: Triple| {
+        if !removed.contains(&fact) {
+            facts.push(fact);
+        }
+    };
+    base.visit([None, Some(pdw), None], &mut Visit::new(prep, &mut found));
+    prep.ended()?;
+    Ok(facts.into_iter().map(|[p, _, q]| (p, q)).collect())
+}
+
 /// The facts prp-pdw and prp-adp by data value read on a commit
-/// ([`super::datatypes::disjoint_values`]), each with whether the change added it: the literal
-/// facts of disjoint properties it added, asserted (`inserted`) and inferred (`update.insert`),
+/// ([`super::datatypes::disjoint_values_within`]), each with whether the change added it: the
+/// literal facts of disjoint properties it added, asserted (`inserted`) and inferred (`update.insert`),
 /// and for each, the facts of the properties disjoint with its own about the same subject
 /// after the change: one read by subject and property of `base` (the state before with the
 /// change's assertions), less what the change takes from the inferred stack. A property the
