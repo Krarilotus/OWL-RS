@@ -166,9 +166,11 @@ pub(crate) fn update(
     Ok(request)
 }
 
-/// A store error of a namespace change: the store's fault.
+/// A store error of a namespace change: the store's fault, or a memory stop as it is
+/// answered on every route ([`crate::http::sparql::memory_stopped`]).
 fn store_error(error: nrese_store::StoreError) -> ApiError {
-    ApiError::internal(error.to_string())
+    crate::http::sparql::memory_stopped(&error)
+        .unwrap_or_else(|| ApiError::internal(error.to_string()))
 }
 
 /// A store error of a read: 403 for a forbidden one, 503 for one refused until the store is
