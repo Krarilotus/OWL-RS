@@ -2,7 +2,6 @@ use std::sync::Arc;
 
 use nrese_engine::Transaction;
 use nrese_sparql::{CancellationToken, UpdateOptions, apply_update};
-use nrese_sparql_syntax::SparqlParser;
 
 use crate::backup::{DatasetRestoreReport, DatasetRestoreRequest, apply_restore};
 use crate::error::StoreError;
@@ -249,46 +248,44 @@ pub(crate) fn apply_sparql_update<T: nrese_sparql::UpdateTarget>(
     context: &UpdateContext<'_>,
 ) -> Result<(), StoreError> {
     use crate::query_executor::{ParseCharge, parse_error};
+    use nrese_sparql::compat::parse_update_charged as parse;
     // Charged to an envelope of the request's memory limit within the shared budget, exactly,
     // dropped with the parse (without a limit, to the request's envelope); each attempt on its
-    // own, the parser that made the update keeping its charge while the update runs.
+    // own, the charge of the one that made the update held while the update runs. Read as a
+    // query's pattern is (`nrese_sparql::compat`), its WHERE clauses rewritten.
     let memory = match request.memory_limit {
         Some(limit) => nrese_exec::Envelope::exact(Some(limit), context.shared.clone()),
         None => context.memory.clone(),
     };
-    let charged = || {
-        let charge = ParseCharge::on(&memory);
-        (SparqlParser::charged(Arc::clone(&charge) as _), charge)
+    let charged = || ParseCharge::on(&memory);
+    // Either attempt's refusal for its memory or for its HAVING's aliases is returned at
+    // once.
+    let refused = |error: &nrese_sparql_syntax::SparqlSyntaxError| {
+        error.memory_refusal().is_some() || error.is_aliases_nested()
     };
-    let (mut parser, mut charge) = charged();
-    let update = match parser.parse_update(&request.update) {
-        Ok(update) => update,
-        Err(error) if error.memory_refusal().is_some() => return Err(parse_error(error)),
+    let first = charged();
+    let (update, held) = match parse(&request.update, std::iter::empty(), Arc::clone(&first) as _) {
+        Ok(update) => (update, first),
+        Err(error) if refused(&error) => return Err(parse_error(error)),
         Err(error) => {
-            (parser, charge) = charged();
+            drop(first);
             let captured = request.staged.as_deref();
             let live = captured.is_none().then_some(context.namespaces());
             let staged = captured.into_iter().flat_map(|set| &*set.namespaces);
             let entries = staged.map(|(prefix, iri)| (prefix, iri));
-            for (prefix, namespace) in live.into_iter().flatten().chain(entries) {
-                parser = match parser
-                    .clone()
-                    .with_prefix(prefix.clone(), namespace.clone())
-                {
-                    Ok(with) => with,
-                    Err(_) => parser,
-                };
-            }
+            let namespaces = live.into_iter().flatten().chain(entries);
+            let again = charged();
             // A mistake of its own: the error without the namespaces.
-            let update = parser.parse_update(&request.update);
-            update.map_err(|again| match again.memory_refusal() {
-                Some(_) => parse_error(again),
-                None => parse_error(error),
-            })?
+            let update = parse(&request.update, namespaces, Arc::clone(&again) as _);
+            let update = update.map_err(|refusal| match refused(&refusal) {
+                true => parse_error(refusal),
+                false => parse_error(error),
+            })?;
+            (update, again)
         }
     };
     // Parsed: what the parser holds while the update runs is charged exactly.
-    charge.settle();
+    held.settle();
     let using = crate::query_executor::protocol_dataset(
         &request.using_graphs,
         &request.using_named_graphs,

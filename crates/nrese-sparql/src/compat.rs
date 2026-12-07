@@ -1,6 +1,8 @@
 //! Parsing with the rewrites that make queries written for other stores mean here what
 //! they mean there. Each rewrite turns a query into standard SPARQL algebra, so both
-//! executors evaluate it without knowing about the extension.
+//! executors evaluate it without knowing about the extension. An update's `WHERE` clauses
+//! are read as a query's pattern is ([`parse_update_charged`]): the same text means the same
+//! as a query and as an update's `WHERE`.
 //!
 //! **`HAVING` on a `SELECT` alias.** `SELECT (SUM(?x) AS ?total) … HAVING (?total > 0)`:
 //! in the standard, `HAVING` is evaluated before the `SELECT` expressions, so `?total` is
@@ -37,7 +39,9 @@ use nrese_sparql_syntax::algebra::{
 };
 use nrese_sparql_syntax::term::{NamedNodePattern, TermPattern, TriplePattern};
 use nrese_sparql_syntax::visit::Node;
-use nrese_sparql_syntax::{DEFAULT_MAX_NESTING, Query, SparqlParser, SparqlSyntaxError};
+use nrese_sparql_syntax::{
+    DEFAULT_MAX_NESTING, GraphUpdateOperation, Query, SparqlParser, SparqlSyntaxError, Update,
+};
 
 /// Jena's and Fuseki's name for the default graph (module docs).
 pub const JENA_DEFAULT_GRAPH: &str = "urn:x-arq:DefaultGraph";
@@ -80,17 +84,36 @@ pub fn parse_query_charged(
     parse_query_by(parser, text, prefixes, Some(&*charge))
 }
 
+/// Parses an update, its `WHERE` clauses read as [`parse_query_charged`] reads a query's
+/// pattern, each with the compatibility rewrites; what the parse holds is charged to
+/// `charge`, the rewrites' bindings included. A prefix the update uses without declaring
+/// it means what `prefixes` bind it to.
+pub fn parse_update_charged<'p>(
+    text: &str,
+    prefixes: impl IntoIterator<Item = (&'p String, &'p String)>,
+    charge: std::sync::Arc<dyn Charge>,
+) -> Result<Update, SparqlSyntaxError> {
+    let parser = SparqlParser::charged(std::sync::Arc::clone(&charge));
+    let mut update = with_prefixes(parser, prefixes).parse_update(text)?;
+    // The update parse doesn't note a HAVING, so every WHERE is weighed as one with it.
+    for operation in &mut update.operations {
+        if let GraphUpdateOperation::DeleteInsert { pattern, .. } = operation {
+            rewritten(pattern, true, Some(&*charge))?;
+        }
+    }
+    Ok(update)
+}
+
 /// What the rewrites are charged to, if anything.
 type Charged<'c> = Option<&'c dyn Charge>;
 
-fn parse_query_by(
+/// `parser` with `prefixes`.
+fn with_prefixes<'p>(
     mut parser: SparqlParser,
-    text: &str,
-    prefixes: Option<&std::collections::BTreeMap<String, String>>,
-    charge: Charged<'_>,
-) -> Result<Query, SparqlSyntaxError> {
-    for (prefix, namespace) in prefixes.into_iter().flatten() {
-        // A namespace that isn't an IRI can't be a prefix; the query fails as without it.
+    prefixes: impl IntoIterator<Item = (&'p String, &'p String)>,
+) -> SparqlParser {
+    for (prefix, namespace) in prefixes {
+        // A namespace that isn't an IRI can't be a prefix; the text fails as without it.
         parser = match parser
             .clone()
             .with_prefix(prefix.clone(), namespace.clone())
@@ -99,21 +122,42 @@ fn parse_query_by(
             Err(_) => parser,
         };
     }
+    parser
+}
+
+fn parse_query_by(
+    parser: SparqlParser,
+    text: &str,
+    prefixes: Option<&std::collections::BTreeMap<String, String>>,
+    charge: Charged<'_>,
+) -> Result<Query, SparqlSyntaxError> {
+    let parser = with_prefixes(parser, prefixes.into_iter().flatten());
     let (mut query, having) = parser.parse_query_noting_having(text)?;
     let (Query::Select { pattern, .. }
     | Query::Construct { pattern, .. }
     | Query::Describe { pattern, .. }
     | Query::Ask { pattern, .. }) = &mut query;
-    // Only a HAVING reads aliases, and only one written out nests deeper than the parser
-    // read it; the hints are dropped from every query.
+    rewritten(pattern, having, charge)?;
+    Ok(query)
+}
+
+/// Applies the rewrites to `pattern`, a query's or an update's `WHERE`, as the parser read
+/// it. Only a `HAVING` reads aliases, and only one written out nests deeper than the parser
+/// read it: where the text has one (`having`), what they write out is refused if it would
+/// nest deeper than a parse allows ([`written_high`]), before anything is written. The
+/// hints are dropped from every pattern.
+fn rewritten(
+    pattern: &mut GraphPattern,
+    having: bool,
+    charge: Charged<'_>,
+) -> Result<(), SparqlSyntaxError> {
     if having {
         let depth = written_high(pattern, charge).map_err(Unwritten::into_error)?;
         if depth > DEFAULT_MAX_NESTING {
             return Err(Unwritten::Nested.into_error());
         }
     }
-    having_aliases(pattern, false, charge).map_err(Unwritten::into_error)?;
-    Ok(query)
+    having_aliases(pattern, false, charge).map_err(Unwritten::into_error)
 }
 
 /// Why a rewrite is not made: its charge refused it, or the aliases it would write out nest

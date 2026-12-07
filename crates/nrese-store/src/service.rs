@@ -4316,7 +4316,8 @@ fn adds_only(
     };
     let insert = |op: &Op| matches!(op, Op::InsertData { .. });
     let charge = crate::query_executor::ParseCharge::on(&nrese_exec::Envelope::exact(None, shared));
-    match nrese_sparql_syntax::SparqlParser::charged(charge).parse_update(update) {
+    // Read as its run reads it (`nrese_sparql::compat`).
+    match nrese_sparql::compat::parse_update_charged(update, std::iter::empty(), charge) {
         Ok(parsed) => Ok(parsed.operations.iter().all(insert)),
         Err(error) if error.memory_refusal().is_some() => Err(parse_error(error)),
         Err(_) => Ok(false),
