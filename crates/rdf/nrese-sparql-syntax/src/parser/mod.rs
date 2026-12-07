@@ -328,22 +328,21 @@ impl From<IriParseError> for SparqlSyntaxError {
 pub(crate) type ParseResult<T> = Result<T, SparqlSyntaxError>;
 
 /// The aggregates a query's list holds that are found by a scan: an aggregate equal to one of
-/// a list this short is found by comparing it with each, as cheap as hashing it. A list that
-/// outgrows them is indexed by hash once, so the work stays linear in the aggregates.
-const SCANNED: usize = 8;
+/// a list this short is found by comparing it with each, measured no dearer than hashing it.
+/// A list that outgrows them is indexed by hash once, so the work stays linear in the
+/// aggregates.
+const SCANNED: usize = 16;
 
 /// The aggregates of a `SELECT`, each with its variable: an equal aggregate shares the
 /// variable. Each is held once, in the list. Up to [`SCANNED`], an aggregate is found by a
-/// scan of the list; past them, it is first compared with the one last found, then found by
-/// its hash ([`Parser::hash`]) and compared with those of that hash.
+/// scan of the list; past them, by its hash ([`Parser::hash`]) and a comparison with those of
+/// that hash.
 #[derive(Default)]
 struct Aggregates {
     list: Vec<(Variable, AggregateExpression)>,
     /// The places in `list` of each hash's aggregates, in the list's order: empty while the
     /// list holds [`SCANNED`] or fewer, built as it outgrows them.
     by_hash: HashMap<u64, smallvec::SmallVec<[usize; 1]>, std::hash::BuildHasherDefault<Hashed>>,
-    /// The place in `list` of the aggregate an indexed list last found by its hash or took.
-    last: std::cell::Cell<Option<usize>>,
 }
 
 /// The bytes of an entry of [`Aggregates::by_hash`].
@@ -355,29 +354,14 @@ impl Aggregates {
         self.list.len() > SCANNED
     }
 
-    /// The aggregate last found by its hash or added, if `aggregate` is equal to it: a repeat
-    /// costs one comparison, as the line's scan of a list whose first aggregate it repeats.
-    fn again(&self, aggregate: &AggregateExpression) -> Option<&Variable> {
-        let (variable, last) = &self.list[self.last.get()?];
-        (last == aggregate).then_some(variable)
-    }
-
-    /// The first aggregate in the list equal to `aggregate`: by its hash, `hash`, in an indexed
-    /// list, where it is then the one last found; by a scan in another.
-    fn find(&self, hash: Option<u64>, aggregate: &AggregateExpression) -> Option<&Variable> {
-        let i = match hash {
-            Some(hash) => {
-                let i = self
-                    .by_hash
-                    .get(&hash)?
-                    .iter()
-                    .copied()
-                    .find(|&i| self.list[i].1 == *aggregate)?;
-                self.last.set(Some(i));
-                i
-            }
-            None => self.list.iter().position(|(_, a)| a == aggregate)?,
-        };
+    /// The first aggregate in an indexed list equal to `aggregate`, whose hash is `hash`.
+    fn find(&self, hash: u64, aggregate: &AggregateExpression) -> Option<&Variable> {
+        let i = self
+            .by_hash
+            .get(&hash)?
+            .iter()
+            .copied()
+            .find(|&i| self.list[i].1 == *aggregate)?;
         Some(&self.list[i].0)
     }
 
@@ -394,17 +378,16 @@ impl Aggregates {
     }
 
     /// `aggregate`, whose hash is `hash`, added with its variable to an indexed list, the index
-    /// first given room for `more` hashes; it is then the one compared first.
+    /// first given room for `more` hashes.
     fn add(&mut self, hash: u64, variable: Variable, aggregate: AggregateExpression, more: usize) {
         self.by_hash.reserve(more);
         self.by_hash.entry(hash).or_default().push(self.list.len());
-        self.last.set(Some(self.list.len()));
         self.list.push((variable, aggregate));
     }
 
     /// `aggregate` added with its variable to a list of [`SCANNED`], which it outgrows: the
     /// index is built, given room for `more` hashes, of `hashes`, the hash of each aggregate
-    /// in the list and then `aggregate`'s; `aggregate` is then the one compared first.
+    /// in the list and then `aggregate`'s.
     fn add_indexing(
         &mut self,
         hashes: &[u64],
@@ -412,7 +395,6 @@ impl Aggregates {
         aggregate: AggregateExpression,
         more: usize,
     ) {
-        self.last.set(Some(self.list.len()));
         self.list.push((variable, aggregate));
         self.by_hash.reserve(more);
         for (i, &hash) in hashes.iter().enumerate() {

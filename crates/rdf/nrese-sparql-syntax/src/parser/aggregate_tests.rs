@@ -70,32 +70,3 @@ fn the_index_is_charged_for_the_aggregates_it_is_built_with() {
         2 * SCANNED
     );
 }
-
-/// `COUNT(?f{i})`.
-fn count(i: usize) -> AggregateExpression {
-    AggregateExpression::FunctionCall {
-        name: crate::algebra::AggregateFunction::Count,
-        expr: crate::algebra::Expression::Variable(Variable::new_unchecked(format!("f{i}"))),
-        distinct: false,
-    }
-}
-
-/// An aggregate added to an indexed list is the one an aggregate is compared with first,
-/// before any hash, so a repeat of it costs one comparison: the aggregate that makes the list
-/// outgrow the scan, and each one added after it.
-#[test]
-fn an_aggregate_added_to_an_indexed_list_is_compared_first() {
-    let mut aggregates = Aggregates::default();
-    for i in 0..SCANNED {
-        let variable = Variable::new_unchecked(format!("a{i}"));
-        aggregates.list.push((variable, count(i)));
-    }
-    let hashes: Vec<u64> = (0..=SCANNED as u64).collect();
-    let built = Variable::new_unchecked("built");
-    aggregates.add_indexing(&hashes, built.clone(), count(SCANNED), SCANNED + 1);
-    assert_eq!(aggregates.again(&count(SCANNED)), Some(&built));
-    let next = Variable::new_unchecked("next");
-    aggregates.add(u64::MAX, next.clone(), count(SCANNED + 1), 0);
-    assert_eq!(aggregates.again(&count(SCANNED + 1)), Some(&next));
-    assert_eq!(aggregates.again(&count(0)), None);
-}
