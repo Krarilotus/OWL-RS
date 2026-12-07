@@ -114,6 +114,10 @@ pub struct UpdateOptions {
     pub union_default_graph: bool,
     /// Its cancellation, and what each `WHERE` evaluation may use.
     pub resources: crate::Resources,
+    /// What the update copies and what its templates make are charged to: an `ADD`, `COPY`
+    /// or `MOVE`'s source and the changes a `DELETE`/`INSERT` stages. `None`: what each
+    /// `WHERE` evaluation may use ([`Self::resources`]).
+    pub writes: Option<nrese_exec::Envelope>,
     /// Who answers `SERVICE` calls in `WHERE` clauses ([`crate::service`]).
     pub services: Option<crate::Services>,
     /// The graphs `WHERE` clauses may read ([`crate::QueryOptions::access`]).
@@ -137,6 +141,11 @@ pub struct UpdateOptions {
 }
 
 impl UpdateOptions {
+    /// What the update's copies and staged changes are charged to ([`Self::writes`]).
+    fn writes(&self) -> &nrese_exec::Envelope {
+        self.writes.as_ref().unwrap_or(&self.resources.memory)
+    }
+
     /// Fails unless the update may change `graph`.
     fn check_writable(&self, graph: &OxGraphName) -> Result<(), UpdateError> {
         match &self.writable {
@@ -268,6 +277,7 @@ fn apply_operation<T: UpdateTarget>(
                 using.as_ref(),
                 update.base_iri.as_ref(),
                 &query_options,
+                options.writes(),
             )?;
             for quad in changes.deletes.iter().chain(changes.inserts.iter()) {
                 options.check_writable(&quad.graph_name)?;
@@ -335,8 +345,8 @@ fn apply_operation<T: UpdateTarget>(
 /// statement or protocol dataset. A graph the user may not read is absent, so nothing is
 /// copied from it; inserting into a graph the user may not write fails the request.
 ///
-/// Memory: the source's statements are read into a buffer charged to
-/// the request's envelope, and their room in the pending changes is reserved from the
+/// Memory: the source's statements are read into a buffer charged to the request's envelope
+/// ([`UpdateOptions::writes`]), and their room in the pending changes is reserved from the
 /// transaction's budget before it grows ([`PendingWrite::try_reserve_inserts`], where the
 /// transaction has one, [`PendingWrite::charges_pending`]: the mutation pipeline's, a pending
 /// read's and every private one do).
@@ -362,7 +372,7 @@ fn add<T: UpdateTarget>(
     };
     let ticker = nrese_exec::Ticker::new(options.resources.stop()).map_err(cancelled)?;
     // The state before this operation, the request's earlier operations included.
-    let mut quads = nrese_exec::ChargedVec::new(Arc::new(options.resources.memory.part()));
+    let mut quads = nrese_exec::ChargedVec::new(Arc::new(options.writes().part()));
     for quad in tx.quads_for_pattern_in(ReadModel::Asserted, &QuadPattern::in_graph(source)) {
         ticker.tick(1).map_err(cancelled)?;
         quads.push(quad).map_err(memory)?;

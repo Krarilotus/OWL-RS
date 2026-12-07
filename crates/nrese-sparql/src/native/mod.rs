@@ -574,7 +574,8 @@ impl QuadChanges {
 /// replaces it. Templates
 /// are filled as SPARQL 1.1 Update §3.1.3 says: a quad with an unbound or ill-placed term (a literal
 /// subject or graph, a non-IRI predicate) is skipped, and inserted blank nodes are fresh per
-/// solution.
+/// solution. The changes are charged to `writes`, the `WHERE` to `options`' memory.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn delete_insert(
     snapshot: &Snapshot,
     pattern: &GraphPattern,
@@ -583,6 +584,7 @@ pub(crate) fn delete_insert(
     using: Option<&nrese_sparql_syntax::algebra::QueryDataset>,
     base: Option<&nrese_rdf::Iri<String>>,
     options: &QueryOptions,
+    writes: &nrese_exec::Envelope,
 ) -> Result<QuadChanges, QueryEvaluationError> {
     use nrese_sparql_syntax::term::{GraphNamePattern, GroundTermPattern};
     // The WHERE is read where it stands, as a query's pattern is: copied only where a pass
@@ -604,7 +606,7 @@ pub(crate) fn delete_insert(
     };
     ctx.check_scoped_operators(&pattern)?;
     let solutions = ctx.eval(&pattern)?;
-    let mut changes = QuadChanges::new(&ctx.budget);
+    let mut changes = QuadChanges::new(&Arc::new(writes.part()));
     let memory = QueryEvaluationError::MemoryLimit;
     let computed = std::mem::take(&mut *ctx.computed.borrow_mut());
     let table = &solutions.table;

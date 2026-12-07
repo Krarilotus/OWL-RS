@@ -220,8 +220,9 @@ impl UpdateContext<'_> {
         self.update_options_within(requester, using, &self.memory)
     }
 
-    /// As [`Self::update_options`], charged to `memory` in place of the request's envelope:
-    /// a SPARQL update's own limit ([`apply_sparql_update`]).
+    /// As [`Self::update_options`], its `WHERE` clauses charged to `memory` in place of the
+    /// request's envelope: a SPARQL update's own limit ([`apply_sparql_update`]). What it
+    /// copies and stages stays on the request's envelope.
     pub(crate) fn update_options_within(
         &self,
         requester: &crate::Requester,
@@ -241,6 +242,7 @@ impl UpdateContext<'_> {
                 memory: memory.clone(),
                 ..self.resources()
             },
+            writes: Some(self.memory.clone()),
             union_default_graph: self.union_default_graph,
             services: self.services.clone(),
             access: requester.read.access().cloned(),
@@ -263,11 +265,12 @@ pub(crate) fn apply_sparql_update<T: nrese_sparql::UpdateTarget>(
 ) -> Result<(), StoreError> {
     use crate::query_executor::{ParseCharge, parse_error};
     use nrese_sparql::compat::parse_update_charged as parse;
-    // Parse and evaluation are charged to one envelope, as a query's parse and run are: the
-    // request's memory limit within the shared budget (without a limit, the request's
-    // envelope); its writes draw on the transaction's. Each parse attempt is charged on its
-    // own, the charge of the one that made the update held while the update runs. Read as a
-    // query's pattern is (`nrese_sparql::compat`), its WHERE clauses rewritten.
+    // Parse and the WHERE's evaluation are charged to one envelope, as a query's parse and
+    // run are: the request's memory limit within the shared budget (without a limit, the
+    // request's envelope); what it copies and stages draws on the request's envelope, its
+    // writes on the transaction's. Each parse attempt is charged on its own, the charge of
+    // the one that made the update held while the update runs. Read as a query's pattern is
+    // (`nrese_sparql::compat`), its WHERE clauses rewritten.
     let memory = match request.memory_limit {
         Some(limit) => nrese_exec::Envelope::new(Some(limit), context.shared.clone()),
         None => context.memory.clone(),
