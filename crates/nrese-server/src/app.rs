@@ -30,7 +30,21 @@ pub fn build_app(state: AppState) -> Router {
         // its response carries.
         .layer(axum::middleware::map_response(problems))
         .layer(SetRequestIdLayer::x_request_id(MakeRequestUuid))
+        .layer(axum::middleware::map_request(text_request_id))
         .layer(TraceLayer::new_for_http())
+}
+
+/// A client's request id is taken only as visible text, which a problem document can carry;
+/// any other is dropped, and the request gets the server's own id.
+async fn text_request_id(mut request: axum::extract::Request) -> axum::extract::Request {
+    let headers = request.headers_mut();
+    if headers
+        .get("x-request-id")
+        .is_some_and(|id| id.to_str().is_err())
+    {
+        headers.remove("x-request-id");
+    }
+    request
 }
 
 /// Whether a request for `path` is the default repository's: not another repository's

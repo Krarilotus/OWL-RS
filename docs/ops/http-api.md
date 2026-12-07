@@ -431,7 +431,8 @@ Nothing of a request refused with a `4xx` status is applied, except that a refus
 Errors use `application/problem+json` ([RFC 9457](https://www.rfc-editor.org/rfc/rfc9457)),
 including framework errors such as a missing route or an unsupported method. The body has
 `type`, `title`, `status`, `detail` and `request_id`. The response's `x-request-id`
-header and the server's log carry the same id. A document the server writes comes with all
+header and the server's log carry the same id: the client's own `x-request-id` when it is
+visible text, otherwise one the server makes. A document the server writes comes with all
 its members, however long its `detail`. A body the framework answers with that is over
 64 KiB becomes the problem of its status alone: its `type`, `title` and `status`, the title
 as `detail`, and `request_id`.
