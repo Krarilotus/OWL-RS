@@ -585,24 +585,22 @@ pub(crate) fn delete_insert(
     options: &QueryOptions,
 ) -> Result<QuadChanges, QueryEvaluationError> {
     use nrese_sparql_syntax::term::{GraphNamePattern, GroundTermPattern};
-    let rewritten;
-    let pattern = if triple_terms::has_open(pattern) {
-        rewritten = triple_terms::rewrite(pattern);
-        &rewritten
-    } else {
-        pattern
+    // The WHERE is read where it stands, as a query's pattern is: copied only where a pass
+    // changes it ([`optimised`]), a rewrite handed on as its own, so the tree it supersedes
+    // is dropped.
+    let pattern = match triple_terms::has_open(pattern) {
+        true => Cow::Owned(triple_terms::rewrite(pattern)),
+        false => Cow::Borrowed(pattern),
     };
-    if let Some(what) = unsupported_part(pattern) {
+    if let Some(what) = unsupported_part(&pattern) {
         return Err(QueryEvaluationError::Unsupported(what));
     }
-    let as_written = search::as_written(pattern, options);
+    let as_written = search::as_written(&pattern, options);
     let mut ctx = Context::in_mode(snapshot, options, using, base, as_written);
     ctx.draws = pattern.find(&mut pushdown::draw);
-    // The WHERE is read where it stands, as a query's pattern is: copied only where a pass
-    // changes it ([`optimised`]).
     let pattern = match as_written {
-        true => Cow::Borrowed(pattern),
-        false => optimised(Cow::Borrowed(pattern), &mut Vec::new(), &ctx)?,
+        true => pattern,
+        false => optimised(pattern, &mut Vec::new(), &ctx)?,
     };
     ctx.check_scoped_operators(&pattern)?;
     let solutions = ctx.eval(&pattern)?;
