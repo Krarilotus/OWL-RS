@@ -27,7 +27,9 @@ use nrese_reasoner::{ReasonerConfig, ReasonerService, ReasoningMode, UserRules};
 use parking_lot::{Mutex, RwLock};
 use serde::{Deserialize, Serialize};
 
-use crate::{MutationPipeline, RecordPublication, StoreConfig, StoreMode, StoreService};
+use crate::{
+    MutationPipeline, RecordPublication, StoreConfig, StoreError, StoreMode, StoreService,
+};
 
 /// Why the catalogue refused or failed a change.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -43,6 +45,50 @@ pub enum CatalogError {
     /// The store or its files failed.
     #[error("{0}")]
     Store(String),
+    /// Stopped for the process's memory before anything was published: past its limit, or
+    /// its memory unread ([`StoreError::ProcessMemoryLimit`],
+    /// [`StoreError::MemoryUnreadable`], whose words it keeps).
+    #[error("{}", stop_of(.cause, .limit))]
+    MemoryStopped {
+        cause: nrese_exec::memory::MemoryStopCause,
+        limit: u64,
+    },
+}
+
+/// The store's error for a stop for the process's memory, of `cause` under `limit`.
+fn stop_of(cause: &nrese_exec::memory::MemoryStopCause, limit: &u64) -> StoreError {
+    let limit = *limit;
+    match cause {
+        nrese_exec::memory::MemoryStopCause::OverLimit => StoreError::ProcessMemoryLimit { limit },
+        nrese_exec::memory::MemoryStopCause::Unread => StoreError::MemoryUnreadable { limit },
+    }
+}
+
+impl CatalogError {
+    /// The store's `error` as the catalogue's: a stop for the process's memory kept as one,
+    /// any other error as its text.
+    fn of_store(error: &StoreError) -> Self {
+        use nrese_exec::memory::MemoryStopCause::{OverLimit, Unread};
+        match error.process_memory_stop() {
+            Some(&StoreError::ProcessMemoryLimit { limit }) => Self::MemoryStopped {
+                cause: OverLimit,
+                limit,
+            },
+            Some(&StoreError::MemoryUnreadable { limit }) => Self::MemoryStopped {
+                cause: Unread,
+                limit,
+            },
+            _ => Self::Store(error.to_string()),
+        }
+    }
+
+    /// The store's stop this is ([`Self::MemoryStopped`]); `None` for any other error.
+    pub fn stop(&self) -> Option<StoreError> {
+        match self {
+            Self::MemoryStopped { cause, limit } => Some(stop_of(cause, limit)),
+            _ => None,
+        }
+    }
 }
 
 /// A repository's user rules: their text, kept with the settings so that a restart needs
@@ -361,14 +407,13 @@ fn settle(
     store: &StoreService,
     reasoner: &ReasonerService,
     publication: Option<&RecordPublication>,
-) -> Result<(), CatalogError> {
+) -> Result<(), StoreError> {
     match reasoner.config().materialised_program() {
         Some(program) => store
             .rematerialise_noted(&program, nrese_reasoner::eval::NEVER, publication)
             .map(drop),
         None => store.clear_inferred_recording(publication).map(drop),
     }
-    .map_err(|error| CatalogError::Store(error.to_string()))
 }
 
 /// How a removal ended ([`Catalog::delete`]): the repository is gone either way.
@@ -542,7 +587,7 @@ impl Catalog {
                 let started = |settings| {
                     repositories
                         .start(&id, settings)
-                        .map_err(|error| repair_files(&entry.path(), &error))
+                        .map_err(|error| repair_files(&entry.path(), &error.to_string()))
                 };
                 match settings.and_then(started) {
                     Ok(repository) => {
@@ -571,9 +616,9 @@ impl Catalog {
 
     /// Opens (or creates) repository `id`'s store and brings its inferences in line with
     /// its reasoning, as the server does for the default store at start.
-    fn start(&self, id: &str, settings: RepositorySettings) -> Result<Repository, String> {
-        let effective =
-            Effective::of(&settings, &self.template).map_err(|error| error.to_string())?;
+    fn start(&self, id: &str, settings: RepositorySettings) -> Result<Repository, CatalogError> {
+        let effective = Effective::of(&settings, &self.template)
+            .map_err(|error| CatalogError::Store(error.to_string()))?;
         let reasoner = effective.reasoner(&self.reasoner);
         let config = StoreConfig {
             data_dir: self
@@ -591,7 +636,7 @@ impl Catalog {
             ..self.template.clone()
         };
         let store = StoreService::with_runtime(config, Arc::clone(&self.runtime))
-            .map_err(|error| error.to_string())?;
+            .map_err(|error| CatalogError::Store(error.to_string()))?;
         // Its SERVICE calls go where the default repository's may: the server's client.
         let services = self.default.pipeline.read().store().services();
         if let Some(services) = services {
@@ -602,11 +647,13 @@ impl Catalog {
                 Some(program) if !store.reasoning_is_current(&program) => {
                     store
                         .rematerialise(&program)
-                        .map_err(|error| error.to_string())?;
+                        .map_err(|error| CatalogError::of_store(&error))?;
                 }
                 Some(_) => {}
                 None => {
-                    store.clear_inferred().map_err(|error| error.to_string())?;
+                    store
+                        .clear_inferred()
+                        .map_err(|error| CatalogError::of_store(&error))?;
                 }
             }
         }
@@ -914,12 +961,14 @@ impl Catalog {
             };
             match settle(&store, &reasoner, Some(recording)) {
                 Ok(()) => {}
-                // One commit that didn't happen: the inferences are the old ones.
+                // One commit that didn't happen: the inferences are the old ones. A stop for
+                // the process's memory is told as one: nothing was published.
                 Err(error) if !recording.installed() => {
                     restore();
-                    return Err(error);
+                    return Err(CatalogError::of_store(&error));
                 }
-                Err(error) => return Err(roll_back(error)),
+                // After publication: told as it is, with what was published.
+                Err(error) => return Err(roll_back(CatalogError::Store(error.to_string()))),
             };
             match persist() {
                 Ok(()) => {}
@@ -1121,7 +1170,7 @@ impl Catalog {
                 if let Some(root) = &self.root {
                     self.remove_files(root, id);
                 }
-                return Err(CatalogError::Store(error));
+                return Err(error);
             }
         };
         self.others.write().insert(id.to_owned(), repository);

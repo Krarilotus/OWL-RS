@@ -308,7 +308,8 @@ fn a_change_from_owl2_dl_to_owl2_rl_keeps_the_ql_rewriting() {
 }
 
 /// A change of reasoning whose inferences can't be recomputed (here: the process's memory
-/// limit) leaves the old reasoning in effect, its write path open, and the old settings.
+/// limit) leaves the old reasoning in effect, its write path open, and the old settings; the
+/// stop is told as one.
 #[test]
 fn a_failed_reconfiguration_keeps_the_old_reasoning() {
     let store = StoreService::new(StoreConfig {
@@ -334,7 +335,7 @@ fn a_failed_reconfiguration_keeps_the_old_reasoning() {
     };
     assert!(matches!(
         catalog.change(DEFAULT_REPOSITORY, rdfs),
-        Err(CatalogError::Store(_))
+        Err(CatalogError::MemoryStopped { .. })
     ));
     assert_eq!(pipeline().reasoner().mode_name(), before);
     assert!(!pipeline().is_retired(), "writes go on");
