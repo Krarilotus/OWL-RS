@@ -333,6 +333,53 @@ fn a_where_after_a_transfer_reads_the_pending_state_on_the_request_s_envelope() 
     );
 }
 
+/// An update's own memory limit is charged to the budget the requests share exactly, with no
+/// credit taken there ahead of its charges: where the requests share a budget large enough
+/// for credits, an envelope with a credit takes `AHEAD` at its first charge there
+/// (`Envelope::new`). An update within a limit of its own whose parse and staging charge far
+/// less, its request's envelope exact too, raises the most the shared budget held at once
+/// above what it held before, and by less than that.
+#[test]
+fn an_update_s_own_limit_is_charged_to_the_shared_budget_exactly() {
+    const AHEAD: usize = 32 << 10;
+    let store = StoreService::new(StoreConfig {
+        total_query_memory_bytes: 4 << 30,
+        query_cache_bytes: 0,
+        ..StoreConfig::in_memory()
+    })
+    .unwrap();
+    let cancel = nrese_sparql::CancellationToken::new();
+    let shared = (store
+        .update_context(nrese_exec::Envelope::unlimited(), &cancel)
+        .shared)
+        .expect("the requests' budget");
+    let memory = nrese_exec::Envelope::exact(None, Some(Arc::clone(&shared)));
+    let context = store.update_context(memory, &cancel);
+    let objects = (0..100)
+        .map(|i| format!("e:o{i}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let mut request = crate::SparqlUpdateRequest::new(format!(
+        "PREFIX e: <http://e/> INSERT DATA {{ e:s e:p {objects} }}"
+    ));
+    request.memory_limit = Some(1 << 20);
+    let mut tx = store.engine().transaction();
+    let (used, peak) = (shared.used(), shared.peak());
+    let all = crate::Requester::all();
+    crate::mutation::command::apply_sparql_update(&mut tx, &request, &all, &context)
+        .expect("the update");
+    let reached = shared.peak();
+    assert!(
+        reached > peak,
+        "the update raised nothing: the most held was {peak} before, {reached} after"
+    );
+    assert!(
+        reached - used < AHEAD,
+        "{} bytes held at once above the {used} before",
+        reached - used
+    );
+}
+
 /// What the refusal of a `HAVING` whose aliases, written out, nest deeper than a parse allows
 /// says (`nrese_sparql_syntax::SparqlSyntaxError::aliases_nested`).
 const ALIASES_NESTED: &str = "SELECT aliases this HAVING names";
