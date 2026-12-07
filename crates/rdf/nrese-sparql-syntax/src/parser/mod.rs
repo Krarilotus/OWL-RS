@@ -144,13 +144,22 @@ impl SparqlParser {
     }
 
     pub fn parse_query(&self, text: &str) -> Result<Query, SparqlSyntaxError> {
-        let query = self.parse_with_names(text, |p| p.query())?;
+        self.parse_query_noting_having(text).map(|(query, _)| query)
+    }
+
+    /// [`Self::parse_query`], and whether the text has a `HAVING` (in a subquery or an
+    /// `EXISTS` too): what reads one need not look for one otherwise.
+    pub fn parse_query_noting_having(
+        &self,
+        text: &str,
+    ) -> Result<(Query, bool), SparqlSyntaxError> {
+        let (query, having) = self.parse_with_names(text, |p| Ok((p.query()?, p.having)))?;
         let (Query::Select { pattern, .. }
         | Query::Construct { pattern, .. }
         | Query::Describe { pattern, .. }
         | Query::Ask { pattern, .. }) = &query;
         self.within_nesting([pattern])?;
-        Ok(query)
+        Ok((query, having))
     }
 
     pub fn parse_update(&self, text: &str) -> Result<Update, SparqlSyntaxError> {
@@ -356,6 +365,8 @@ pub(crate) struct Parser<'a> {
     aggregates: Vec<Vec<(Variable, AggregateExpression)>>,
     /// Whether an aggregate may stand here (select expressions, `HAVING`, `ORDER BY`).
     aggregates_allowed: bool,
+    /// A `HAVING` was read ([`SparqlParser::parse_query_noting_having`]).
+    having: bool,
     name_prefix: &'a str,
     next_name: usize,
     /// The text uses a name that starts like a generated one.
@@ -378,6 +389,7 @@ impl<'a> Parser<'a> {
             current_blank_nodes: HashSet::new(),
             aggregates: Vec::new(),
             aggregates_allowed: false,
+            having: false,
             name_prefix,
             next_name: 0,
             names_collide: false,

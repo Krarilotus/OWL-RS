@@ -99,16 +99,20 @@ fn parse_query_by(
             Err(_) => parser,
         };
     }
-    let mut query = parser.parse_query(text)?;
+    let (mut query, having) = parser.parse_query_noting_having(text)?;
     let (Query::Select { pattern, .. }
     | Query::Construct { pattern, .. }
     | Query::Describe { pattern, .. }
     | Query::Ask { pattern, .. }) = &mut query;
-    let read = match written_high(pattern, charge).map_err(Unwritten::into_error)? {
-        depth if depth > DEFAULT_MAX_NESTING => Err(Unwritten::Nested),
-        _ => having_aliases(pattern, false, charge),
-    };
-    read.map_err(Unwritten::into_error)?;
+    // Only a HAVING reads aliases, and only one written out nests deeper than the parser
+    // read it; the hints are dropped from every query.
+    if having {
+        let depth = written_high(pattern, charge).map_err(Unwritten::into_error)?;
+        if depth > DEFAULT_MAX_NESTING {
+            return Err(Unwritten::Nested.into_error());
+        }
+    }
+    having_aliases(pattern, false, charge).map_err(Unwritten::into_error)?;
     Ok(query)
 }
 

@@ -357,6 +357,7 @@ impl<'a> Parser<'a> {
                 return Err(self.expected("a HAVING condition"));
             }
             modifiers.having = having;
+            self.having = true;
         }
         if self.keyword("ORDER") {
             self.expect_keyword("BY")?;
