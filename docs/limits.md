@@ -682,8 +682,6 @@ leave something out.
   - A join may take half the room left when it starts. That is a reading, not a reservation: it is checked every
     1,024 rows, and joins running at once can read the same room.
   - A design that bounds the rest follows this release.
-- A query can be refused while part of what it reserved is still unused, since reservations are taken ahead. That
-  part has no stated bound in this release.
 - Under `owl2-dl`, the working memory of reading the ontology for the upper bound isn't yet counted against a
   request's memory budget. Only the process-wide memory limit and the reasoning timeout stop it. It is much smaller
   than in 1.5.0: on a test corpus of about 1.3 million statements (the LUBM benchmark at 10 universities, with its

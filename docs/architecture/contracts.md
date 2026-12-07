@@ -51,6 +51,19 @@ observes process memory (`crates/nrese-exec/src/memory.rs:297`). Reserve before 
 and account old-plus-new transient buffers and nested owned payloads. Request parts share one envelope under the shared root. `Gauge` estimates and
 sampled `MemoryWatch` are not exact pre-allocation admission. See [resource lifetimes](../design/execution-core.md#execution-and-resource-lifetime).
 
+**The budget's resolution.** Memory is charged ahead of its use in two places, so that a copy or a row doesn't charge
+every level one at a time: a grant's spare (`Grant`), and an envelope's credit at the server. Both are charged at every
+level above them while unused. At any moment, the server holds charged at most this much more than is in use:
+- the spare of every live grant, which is at most a grant cap per envelope part (64 KiB, and no more than a 64th of the
+  envelope's limit), shared among the part's workers;
+- plus every live envelope's credit, at most 64 KiB, and no more than a 65,536th of the server's limit.
+
+That sum is how early a request can be refused near a limit, and how far a recorded peak can exceed what was in use.
+A grant lives while its operator runs, or while its request's text is parsed: one grant a parse, given back when the
+parse ends. The number of parses at once is bounded only by the threads that parse: a query's and an update's run on
+the async runtime's blocking pool (tokio's default of at most 512 threads, which the server doesn't change), and a
+saved query's check on its workers (one a core). No limit on requests in flight bounds it further.
+
 A parallel operator whose parts charge a query's budget runs them through `nrese_exec::parts::Parts`
 (`crates/nrese-exec/src/parts.rs`): grouped aggregation, the index join's chunks, a spatial filter's chunks, the
 index's group walks and the node count's two walks. Where the operator's budget is an unlimited part of an
@@ -112,8 +125,7 @@ What stays outside a request's envelope in v1.5, by design (users read the short
   the data builds sets of its own that no budget limits, and closing the store doesn't stop a rebuild.
 - A join's cap, half the room left at its start, is checked every 1,024 rows, and the capacity of its vectors and
   the joining of its parts can exceed it.
-- Reservations are taken ahead, in grants and credit; the unused part has no stated bound yet. A cached decoding
-  near the limit can refuse while the cache holds memory it could give back.
+- A cached decoding near the limit can refuse while the cache holds memory it could give back.
 
 DL documents sampled accounting in `crates/nrese-dl/src/memory.rs:1`; it is not exact pre-allocation admission.
 
