@@ -370,6 +370,9 @@ class QuickTier(unittest.TestCase):
         git("add", "crates/nrese-exec")
         git("commit", "-q", "-m", "nrese-exec changed on the base, after the job's origin")
         rows((["docs/a.md"], False), ([], False))
+        # A list the tier can't read is not an empty one: it refuses to run (2), passing nothing.
+        code, steps, _, out = self.tier("push", [], NRESE_FILES_FROM=(self.root / "no-such-list").as_posix())
+        self.assertEqual((code, steps), (2, {}), f"SPEC miri-by-range: an unreadable list ran the tier\n{out}")
 
     def test_probes_run_where_a_crate_has_them_at_any_depth_and_nowhere_else(self):
         # Spec (design §5; review r1, 4): probes run where the changed crate has a probes module, a crate

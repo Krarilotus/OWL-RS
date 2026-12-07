@@ -969,7 +969,9 @@ case "$mode" in
       echo "check.sh push on a build host needs the gate's file list (NRESE_FILES_FROM): not run" >&2
       exit 2
     fi
-    mapfile -t files < "$NRESE_FILES_FROM"
+    # A list it can't read is no list: an empty one would skip every step a file asks for.
+    mapfile -t files < "$NRESE_FILES_FROM" ||
+      { echo "check.sh push: the gate's file list ($NRESE_FILES_FROM) can't be read: not run" >&2; exit 2; }
     mapfile -t changed < <(changed_crates "${files[@]}")
     mapfile -t dependents < <([ ${#changed[@]} -gt 0 ] && dependents_of "${changed[@]}")
     echo "=== changed: ${changed[*]:-none}; depending on them: ${dependents[*]:-none}"
