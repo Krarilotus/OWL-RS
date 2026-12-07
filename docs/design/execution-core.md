@@ -65,8 +65,9 @@ This section owns the execution policy; there is no setting for it besides `dl.t
 - **One envelope per request.** Each request (a query, an update, a DL entailment check or
   explanation) gets one `nrese_exec::Envelope` within the catalog's budget, its limit the
   request's own (a query's memory limit, `budgets.query_memory`, which a SPARQL update's
-  parse and `WHERE` are held to as well; its writes have none of their own). What the request reserves draws from it: each evaluation as a part counted on
-  its own (`Envelope::part`, whose rest its live result keeps), the DL bounds' retained
+  parse and `WHERE` are held to as well; its writes have none of their own). What the
+  request reserves draws from it: each evaluation as a part counted on its own
+  (`Envelope::part`, whose rest its live result keeps), the DL bounds' retained
   results and the gap, the DL engines' capacity (context saturation through its observer,
   the hypertableau at its memory checks) and DL compilation scratch (the premise's copy,
   the normalised clauses, the compiled program, the island batches;
