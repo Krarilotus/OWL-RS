@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use nrese_engine::Transaction;
-use nrese_sparql::{CancellationToken, UpdateOptions, apply_update};
+use nrese_sparql::{CancellationToken, UpdateOptions, apply_update_with_writes};
 
 use crate::backup::{DatasetRestoreReport, DatasetRestoreRequest, apply_restore};
 use crate::error::StoreError;
@@ -221,8 +221,8 @@ impl UpdateContext<'_> {
     }
 
     /// As [`Self::update_options`], its `WHERE` clauses charged to `memory` in place of the
-    /// request's envelope: a SPARQL update's own limit ([`apply_sparql_update`]). What it
-    /// copies and stages stays on the request's envelope.
+    /// request's envelope: a SPARQL update's own limit ([`apply_sparql_update`]), which applies
+    /// it with what it copies and stages on the request's envelope.
     pub(crate) fn update_options_within(
         &self,
         requester: &crate::Requester,
@@ -242,7 +242,6 @@ impl UpdateContext<'_> {
                 memory: memory.clone(),
                 ..self.resources()
             },
-            writes: Some(self.memory.clone()),
             union_default_graph: self.union_default_graph,
             services: self.services.clone(),
             access: requester.read.access().cloned(),
@@ -315,10 +314,12 @@ pub(crate) fn apply_sparql_update<T: nrese_sparql::UpdateTarget>(
     // Its WHERE's memory refusal as its reader may be told it (`ReadScope::told`).
     requester.read.told(
         crate::EntryPoint::UpdateWhere,
-        apply_update(tx, &update, &options).map_err(|error| match error {
-            nrese_sparql::UpdateError::Forbidden(graph) => crate::Refusal::Write(graph).into(),
-            error => StoreError::from(error),
-        }),
+        apply_update_with_writes(tx, &update, &options, &context.memory).map_err(
+            |error| match error {
+                nrese_sparql::UpdateError::Forbidden(graph) => crate::Refusal::Write(graph).into(),
+                error => StoreError::from(error),
+            },
+        ),
     )
 }
 
