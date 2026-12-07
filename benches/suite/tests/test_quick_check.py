@@ -328,7 +328,7 @@ class QuickTier(unittest.TestCase):
         # run the pinned cargo-deny's licences, bans and sources, of the workspace and of the bench harness under
         # the root's deny.toml, blocking, where the files hold a lockfile, a manifest or deny.toml; never the
         # advisories (a new one appears with no change of ours: the nightly's); for other files, no cargo-deny.
-        checks = "--all-features check bans licenses sources"
+        checks = "--locked --all-features check bans licenses sources"
         want = ["cargo deny --version", f"cargo deny {checks}",
                 f"cargo deny --manifest-path benches/nrese-bench-harness/Cargo.toml --config deny.toml {checks}"]
         for files, ran in ((["Cargo.lock"], want), (["crates/beta/Cargo.toml"], want), (["deny.toml"], want),
@@ -758,8 +758,10 @@ class QuickGateJob(fixture.Repo):
         self.run_job("quick")
         self.run_job("push")
         entry = self.cache / "tools" / "cargo-deny-0.20.2"
-        installs = Path(f"{self.seen}.install").read_text().splitlines()
-        self.assertEqual((len(installs), "--version 0.20.2" in installs[0]), (1, True), f"SPEC deny-once: {installs}")
+        record = Path(f"{self.seen}.install")
+        installs = record.read_text().splitlines() if record.exists() else []
+        self.assertEqual([("--locked" in i.split(), "--version 0.20.2" in i) for i in installs], [(True, True)],
+                         f"SPEC deny-once: {installs}")
         self.assertEqual(Path(self.said("push")["deny"]).resolve(), (entry / "bin" / "cargo-deny").resolve(),
                          "SPEC deny-first")
         shutil.rmtree(entry)

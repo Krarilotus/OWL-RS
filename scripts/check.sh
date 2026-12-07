@@ -730,11 +730,12 @@ deny_version() {
 
 # cargo-deny's checks CHECKS... (deny.toml) of the workspace, then of the bench harness, a workspace of its own
 # under the root's deny.toml: red where either is.
+# --locked: the graph the lockfile holds, never one cargo-deny would refresh (the lock check judges the file).
 deny_both() {
   local code=0
-  cargo deny --all-features check "$@" || code=1
-  cargo deny --manifest-path benches/nrese-bench-harness/Cargo.toml --config deny.toml --all-features check "$@" \
-    || code=1
+  cargo deny --locked --all-features check "$@" || code=1
+  cargo deny --manifest-path benches/nrese-bench-harness/Cargo.toml --config deny.toml --locked --all-features \
+    check "$@" || code=1
   return $code
 }
 
@@ -754,10 +755,16 @@ deny_steps() {
 # step here is a report to the orchestrator, not "the line is broken": no landing gate runs it, so it stops
 # no lead's landing (a red nightly still holds a release, as any does). Until the day in
 # scripts/lib/advisories-block-from (YYYY-MM-DD, UTC; the orchestrator moves it), what it finds is printed
-# and the step passes; from that day it is red. No day there: red.
+# and the step passes; from that day it is red. No day there: red. A scan that never ended in its verdict
+# (no database, no network: no "advisories ok" or "advisories FAILED" line) is red whatever the day.
 advisories_reported() {
-  local from
-  deny_both advisories && return 0
+  local from out ended
+  out=$(mktemp) || return 1
+  deny_both advisories 2>&1 | tee "$out"
+  if [ "${PIPESTATUS[0]}" -eq 0 ]; then rm -f -- "${out:?}"; return 0; fi
+  ended=$(grep -cE '^advisories (ok|FAILED)' "$out")
+  rm -f -- "${out:?}"
+  [ "$ended" -eq 2 ] || return 1
   from=$(tr -d '\r\n ' < scripts/lib/advisories-block-from 2> /dev/null)
   if [ -n "$from" ] && [[ "$(date -u +%F)" < "$from" ]]; then
     echo "advisories above reported; red from $from (scripts/lib/advisories-block-from)" >&2
@@ -914,7 +921,11 @@ if [[ $mode =~ ^(windows|stack|push|quick|nightly)$ ]] && [ -z "${NRESE_ON_BUILD
              "(scripts/lib/gate-tools.txt python-windows): it can't be checked" >&2; exit 2; }
     identity="$identity $(gate_python "$runtime")"
   fi
-  key=$(gate_key "$mode" "$keyed" "$list_hash" "$identity")
+  # A nightly pass is its day's (UTC): the advisories it reads change with no change of ours, so a later
+  # day's nightly of the same tree runs again and reads them (advisories_reported); the same day's carries.
+  day=""
+  [ "$mode" != nightly ] || day=" day=$(date -u +%F)"
+  key=$(gate_key "$mode" "$keyed" "$list_hash" "$identity$day")
   # A Windows pass that ran every suite contract (its list empty) stands for any selection of them.
   if record=$(gate_pass "$key") || { [ "$mode" = windows ] && [ -s "$list" ] \
       && record=$(gate_pass "$(gate_key "$mode" "$keyed" "$(git hash-object --stdin < /dev/null)" "$identity")"); }; then
