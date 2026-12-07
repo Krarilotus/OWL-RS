@@ -151,13 +151,15 @@ async fn a_variable_naming_an_empty_data_graph_refuses_the_whole_request()
             &format!("ASK {{ {triple} }}"),
         )
         .await?;
-        let applied = serde_json::from_str::<serde_json::Value>(&answer)?["boolean"] == true;
+        // Nothing applied: the ASK's `boolean` is JSON `false` (SPARQL 1.1 Query Results JSON
+        // Format §3.2.1).
+        let unapplied = serde_json::from_str::<serde_json::Value>(&answer)?["boolean"] == false;
         let shown = serde_json::from_str::<serde_json::Value>(&body)
             .map(|problem| problem["detail"] == detail.as_str())
             .unwrap_or(false);
-        if status != StatusCode::BAD_REQUEST || !shown || ask != StatusCode::OK || applied {
+        if status != StatusCode::BAD_REQUEST || !shown || ask != StatusCode::OK || !unapplied {
             failures.push(format!(
-                "`{update}`: {status} {body}; the other operation applied: {applied} (ASK {ask})"
+                "`{update}`: {status} {body}; ASK {ask} answered {answer}, not false"
             ));
         }
     }
