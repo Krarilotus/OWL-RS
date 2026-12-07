@@ -3855,4 +3855,64 @@ mod tests {
         );
         assert_eq!((process.used(), pool.used()), (20, 20), "left charged");
     }
+
+    /// Spec (as above), the other way round: a charge the process refuses never refuses
+    /// another at the queries' pool. With the process at 90 of 100 and the pool at 20 of 50,
+    /// a query's 25 is refused at the process, and another's 10 fits both in either order
+    /// (30 and 100 after the refusal; before it, the 25 refused all the same), so it is
+    /// admitted while the 25 is under way. It is charged where the process reads its limit,
+    /// found lazily here, so the order is exact, with no timing.
+    #[test]
+    fn a_charge_the_process_refuses_never_refuses_another_at_the_pool() {
+        use std::cell::{Cell, RefCell};
+        thread_local! {
+            static POOL: RefCell<Option<Arc<SharedBudget>>> = const { RefCell::new(None) };
+            static SECOND: Cell<Option<bool>> = const { Cell::new(None) };
+        }
+        /// The process's limit, read during the query's charge: the other query's charge
+        /// at the pool, there, once.
+        fn capacity() -> Reading {
+            if let Some(pool) = POOL.with(|slot| slot.borrow_mut().take()) {
+                let admitted = pool.charge(10).is_ok();
+                if admitted {
+                    pool.release(10);
+                }
+                SECOND.with(|second| second.set(Some(admitted)));
+            }
+            Ok(u64::MAX)
+        }
+        let process = Arc::new(SharedBudget {
+            limit: AtomicUsize::new(UNRESOLVED),
+            resolve: Some(Resolve {
+                explicit: Some(100),
+                capacity,
+            }),
+            used: Line(AtomicUsize::new(90)),
+            peak: AtomicUsize::new(90),
+            parent: None,
+        });
+        // The pool's 20 are among the process's 90.
+        let pool = Arc::new(SharedBudget {
+            limit: AtomicUsize::new(50),
+            resolve: None,
+            used: Line(AtomicUsize::new(20)),
+            peak: AtomicUsize::new(20),
+            parent: Some(Arc::clone(&process)),
+        });
+        POOL.with(|slot| *slot.borrow_mut() = Some(Arc::clone(&pool)));
+        let query = pool.charge(25);
+        POOL.with(|slot| *slot.borrow_mut() = None);
+        // The premises: the other charge was made during the query's, and the process
+        // refused the query's 25.
+        let second = SECOND
+            .with(Cell::get)
+            .expect("the process's limit wasn't read");
+        let refused = query.expect_err("the process admitted 25 past its limit");
+        assert_eq!((refused.limit, refused.used), (100, 90), "{refused:?}");
+        assert!(
+            second,
+            "a charge of 10 at the pool, room for it in either order, was refused"
+        );
+        assert_eq!((process.used(), pool.used()), (90, 20), "left charged");
+    }
 }
