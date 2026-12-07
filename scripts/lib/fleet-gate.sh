@@ -280,10 +280,11 @@ if [ -n "$outside_hosts" ]; then
     echo 'kind = "owlrs.any"'
     echo "priority = $priority"
     echo 'priority_reason = "the nightly run'"'"'s outside check (scripts/check.sh nightly-outside); it lands nothing"'
-    # Measured (22 Nov 2026, 6 cores): 3,000 cases in 7 min, a cold release build in 6; the step's own
-    # deadline is 30 minutes for both blocks (scripts/check.sh).
+    # Measured over the fourteen runs of 3 to 7 Dec 2026 on its host: both blocks 995 to 1,542 s, a cold
+    # release build included, about 1,765 s under a presence cap. The step's own ends are
+    # 30 minutes for the fixed block and 45 for both (scripts/check.sh); its deadline leaves 10 more.
     echo 'est_min = 20'
-    echo 'step_deadline_min = 40'
+    echo 'step_deadline_min = 55'
     # Pinned, as the fleet allows nothing else: its containers start inside outside.sh, out of the
     # fleet's sight, which a host with a memory envelope never admits (a container there must show its
     # cap in the step itself). A host joins gate_outside once it has Docker, can build images and has no
