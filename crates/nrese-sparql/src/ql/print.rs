@@ -33,6 +33,7 @@ use nrese_sparql_syntax::algebra::{
     PropertyPathExpression as PathExpr,
 };
 use nrese_sparql_syntax::term::{GroundTerm, NamedNodePattern, TermPattern, TriplePattern};
+use nrese_sparql_syntax::visit::NodeMut;
 
 use super::{OWL, RDF, RDFS, iri, read_schema, schema_statements};
 use crate::results::QueryEvaluationError;
@@ -164,11 +165,7 @@ pub fn print<V: ReadView>(
     }
     // A mark is refused where the writer writes it, before its made names are renamed
     // (which renames the mark too); what the writer leaves out isn't refused for it.
-    if printer.marked
-        && with_pattern(query, printed.clone())
-            .to_string()
-            .contains(&past_the_limit().to_string())
-    {
+    if printer.marked && writes_a_mark(query, &printed) {
         return Ok(Printed::NotExpressible(vec![nested_past_the_limit()]));
     }
     // The rewriting's own variables are made names no text holds: written as names the
@@ -189,6 +186,37 @@ pub fn print<V: ReadView>(
         text,
         completeness: report.completeness,
     })
+}
+
+/// Whether the writer writes a mark ([`past_the_limit`]) of `pattern` in `query`'s text. It
+/// leaves out what nothing reads (an aggregate, say), so the mark is looked for as a term, not
+/// as text: the query is written again with each mark the printer put in a triple renamed,
+/// and the two texts differ only where a mark is written. A string that spells the mark is
+/// a value, the same in both.
+fn writes_a_mark(query: &Query, pattern: &GraphPattern) -> bool {
+    let mark = past_the_limit();
+    let renamed = NamedNode::new_unchecked(" ql-print past-the-limit, renamed");
+    let mut other = pattern.clone();
+    let mut pending = vec![NodeMut::Pattern(&mut other)];
+    while let Some(node) = pending.pop() {
+        match node {
+            NodeMut::Pattern(p) => {
+                if let GraphPattern::Bgp { patterns } = &mut *p {
+                    for t in patterns {
+                        if matches!(&t.predicate, NamedNodePattern::NamedNode(n) if *n == mark) {
+                            t.predicate = renamed.clone().into();
+                        }
+                        if matches!(&t.object, TermPattern::NamedNode(n) if *n == mark) {
+                            t.object = renamed.clone().into();
+                        }
+                    }
+                }
+                pending.extend(p.children_mut());
+            }
+            NodeMut::Expression(e) => pending.extend(e.children_mut()),
+        }
+    }
+    with_pattern(query, pattern.clone()).to_string() != with_pattern(query, other).to_string()
 }
 
 /// `query` with `pattern` in place of its own.
@@ -569,9 +597,10 @@ const LIMIT: usize = nrese_sparql_syntax::DEFAULT_MAX_NESTING;
 /// The mark left in the printed pattern where an atom's expansion is past the limit, as the
 /// predicate and object of a triple on the atom's subject. A made constant
 /// ([`nrese_sparql_syntax::internal`]): its text begins with a space, so it is written as
-/// an IRI the grammar can't spell (`IRIREF` holds no space) and no query's text holds it. The
-/// writer leaves out what nothing reads (an aggregate, say): the printed query is refused
-/// for its nesting where the text it writes holds the mark ([`print`]), and only there.
+/// an IRI the grammar can't spell (`IRIREF` holds no space) and no query names it as a term
+/// (a string may still spell its text). The writer leaves out what nothing reads (an
+/// aggregate, say): the printed query is refused for its nesting where the writer writes the
+/// mark as a term ([`writes_a_mark`]), and only there.
 fn past_the_limit() -> NamedNode {
     NamedNode::new_unchecked(" ql-print past-the-limit")
 }

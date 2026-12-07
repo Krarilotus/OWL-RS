@@ -787,9 +787,9 @@ fn a_string_is_never_read_as_the_mark() {
     }
 }
 
-/// Spec: the mark the printer leaves where a pattern is past the limit is a name no query's
-/// text holds, so no query is refused for naming it: it isn't an IRI, and the parser reads
-/// no query that writes it where a query names a term.
+/// Spec: the mark the printer leaves where a pattern is past the limit is a term the grammar
+/// can't name, so no query is refused for naming it: it isn't an IRI, and the parser reads no
+/// query that writes it where a query names a term (a string may still spell its text).
 #[test]
 fn no_query_text_holds_the_mark() {
     let mark = super::past_the_limit();
