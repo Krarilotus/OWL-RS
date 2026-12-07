@@ -16,7 +16,7 @@ use rayon::prelude::*;
 
 use super::Layout;
 use super::derive::Ordered;
-use super::keys::{BLOCK, PackedKeys};
+use super::keys::{BLOCK, IndexEncoding, PackedKeys, Packer};
 use crate::quad::{EncodedQuad, Key, Permutation};
 
 /// Deltas at least this large are sorted with all of the layout's permutations in parallel.
@@ -120,6 +120,40 @@ impl PermutationRun {
     pub(crate) fn from_sorted(entries: Vec<(Key, bool)>) -> Self {
         Self::from_sorted_within(entries, &mut super::Uncharged, true)
             .unwrap_or_else(|_| unreachable!("nothing is charged"))
+    }
+
+    /// Builds a run from at most `entries` entries that arrive sorted by key (a merge's),
+    /// each flagged as tombstone or not: the run [`Self::from_sorted`] makes of them all,
+    /// without a list of them. The keys are packed as they come ([`Packer`]) in `encoding`.
+    /// The tombstone marks stay empty until the first tombstone, then grow a word at a
+    /// time, and end one bit a position.
+    pub(crate) fn from_signed(
+        entries: impl Iterator<Item = (Key, bool)>,
+        capacity: usize,
+        encoding: IndexEncoding,
+    ) -> Self {
+        let mut packer = Packer::new(capacity, encoding);
+        let mut tombstones: Vec<u64> = Vec::new();
+        let mut at = 0;
+        for (key, tombstone) in entries {
+            if tombstone {
+                if tombstones.len() <= at / 64 {
+                    tombstones.resize(at / 64 + 1, 0);
+                }
+                tombstones[at / 64] |= 1 << (at % 64);
+            } else if !tombstones.is_empty() && at % 64 == 0 {
+                tombstones.push(0);
+            }
+            packer.push(key);
+            at += 1;
+        }
+        if !tombstones.is_empty() {
+            tombstones.resize(at.div_ceil(64), 0);
+        }
+        Self {
+            keys: packer.finish(),
+            tombstones: tombstones.into_boxed_slice(),
+        }
     }
 
     /// [`Self::from_sorted`], each array reserved on `charge` before it is made, the keys

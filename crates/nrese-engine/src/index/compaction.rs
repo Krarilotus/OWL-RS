@@ -16,6 +16,7 @@ use std::sync::Arc;
 use nrese_exec::{Budget, BudgetExceeded, ChargedVec, Reservation};
 
 use super::Layout;
+use super::keys::current_encoding;
 use super::merge::{SignedMerge, scan_bytes};
 use super::run::{PermutationRun, Run, build_all};
 use crate::quad::{Key, Permutation};
@@ -68,6 +69,11 @@ impl CompactionPolicy {
 
 /// Merges a contiguous window of runs into one. Entries whose signs cancel are dropped, so
 /// a window that includes the oldest run leaves no tombstones. O(e log k) for e entries.
+///
+/// Each order's merged keys stream into packed blocks through a chunk of at most 65,536
+/// keys ([`PermutationRun::from_signed`]): no list of entries grows with the window.
+/// Beyond the run it builds, its working memory grows with that run's size: the run's
+/// arrays grow geometrically. The encoding is read once, for every order.
 pub(crate) fn merge_runs(runs: &[Arc<Run>]) -> Run {
     let layout = runs
         .first()
@@ -76,9 +82,14 @@ pub(crate) fn merge_runs(runs: &[Arc<Run>]) -> Run {
         runs.iter().all(|run| run.layout() == layout),
         "merging runs of different stacks"
     );
-    let total: u64 = runs.iter().map(|run| run.entries()).sum();
-    let perms = build_all(layout, total as usize, |p| {
-        PermutationRun::from_sorted(signed_entries(runs, p).collect())
+    let total = runs
+        .iter()
+        .try_fold(0u64, |total, run| total.checked_add(run.entries()))
+        .and_then(|total| usize::try_from(total).ok())
+        .unwrap_or(usize::MAX);
+    let encoding = current_encoding();
+    let perms = build_all(layout, total, |p| {
+        PermutationRun::from_signed(signed_entries(runs, p), total, encoding)
     });
     Run::from_permutations(layout, perms)
 }
