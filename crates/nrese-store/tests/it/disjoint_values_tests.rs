@@ -15,7 +15,7 @@
 
 use std::sync::Arc;
 
-use nrese_reasoner::{ReasonerConfig, ReasonerService, ReasoningMode};
+use nrese_reasoner::{ReasonerConfig, ReasonerService, ReasoningMode, UserRules};
 use nrese_store::{
     MutationCommand, MutationError, MutationPipeline, MutationTicket, RejectKind,
     SparqlUpdateRequest, StoreConfig, StoreService,
@@ -108,8 +108,18 @@ fn pipeline(store: &Arc<StoreService>, mode: ReasoningMode) -> MutationPipeline 
 /// committed `earlier` (where there is any): whether it was refused as inconsistent. Any
 /// other error, or `earlier` refused, is the test's failure.
 fn refused_under_ql(earlier: &str, data: &str) -> Result<bool, String> {
+    refused_under(
+        ReasonerConfig::for_mode(ReasoningMode::Owl2Ql),
+        earlier,
+        data,
+    )
+}
+
+/// [`refused_under_ql`] under `config`.
+fn refused_under(config: ReasonerConfig, earlier: &str, data: &str) -> Result<bool, String> {
     let store = Arc::new(StoreService::new(StoreConfig::in_memory()).expect("store"));
-    let reasoning = pipeline(&store, ReasoningMode::Owl2Ql);
+    let reasoning =
+        MutationPipeline::new(Arc::clone(&store), Arc::new(ReasonerService::new(config)));
     let commit = |data: &str| {
         reasoning.apply(
             MutationCommand::Update(SparqlUpdateRequest::new(format!(
@@ -162,4 +172,164 @@ fn disjoint_data_properties_clash_by_value_and_keep_the_term_where_no_value_is_r
         }
     }
     assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// A disjointness the rules infer: a sub-property of `owl:propertyDisjointWith` relates `:p`
+/// and `:q`.
+const INFERRED: &str = "PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#> \
+     INSERT DATA { :p a owl:DatatypeProperty . :q a owl:DatatypeProperty . \
+     :disjoint rdfs:subPropertyOf owl:propertyDisjointWith . :p :disjoint :q . }";
+
+/// Spec (prp-pdw judges the state a commit leaves: a clash where that state holds
+/// `p owl:propertyDisjointWith q`): a disjointness the rules inferred, which the same commit
+/// takes away, holds no longer, so the facts that commit adds under the two properties with
+/// one value don't clash. On a store of its own, the facts added without taking it away
+/// clash: the inferred disjointness is judged.
+#[test]
+fn a_disjointness_the_commit_takes_away_judges_none_of_its_facts() {
+    let facts = ":a :p \"1\"^^xsd:integer . :a :q \"01\"^^xsd:integer .";
+    let commit = |reasoning: &MutationPipeline, update: &str| {
+        reasoning.apply(
+            MutationCommand::Update(SparqlUpdateRequest::new(format!("{PREFIXES}{update}"))),
+            &nrese_store::Requester::all(),
+            &MutationTicket::new(),
+        )
+    };
+    let refused = |result: &Result<_, MutationError>| matches!(result, Err(MutationError::Rejected(r)) if r.kind == RejectKind::Inconsistent);
+    let twin = Arc::new(StoreService::new(StoreConfig::in_memory()).expect("store"));
+    let twin = pipeline(&twin, ReasoningMode::Owl2Ql);
+    commit(&twin, INFERRED).expect("the inferred disjointness");
+    let kept = commit(&twin, &format!("INSERT DATA {{ {facts} }}"));
+    assert!(
+        refused(&kept),
+        "premise: the inferred disjointness judges the facts: {kept:?}"
+    );
+    let store = Arc::new(StoreService::new(StoreConfig::in_memory()).expect("store"));
+    let reasoning = pipeline(&store, ReasoningMode::Owl2Ql);
+    commit(&reasoning, INFERRED).expect("the inferred disjointness");
+    let taken = commit(
+        &reasoning,
+        &format!("DELETE DATA {{ :p :disjoint :q }} ; INSERT DATA {{ {facts} }}"),
+    );
+    assert!(taken.is_ok(), "{taken:?}");
+}
+
+/// Spec (`owl2-ql`'s built-in rules skip annotation assertions, as the Direct Semantics does:
+/// prp-pdw there judges no fact of an annotation property): two annotation properties declared
+/// disjoint that give one subject one integer in two spellings don't clash under `owl2-ql`,
+/// by data value as by term; a commit of them is kept.
+#[test]
+fn annotation_properties_declared_disjoint_dont_clash_by_value_under_ql() {
+    let data = ":p a owl:AnnotationProperty . :q a owl:AnnotationProperty ; \
+                owl:propertyDisjointWith :p . \
+                :a :p \"1\"^^xsd:integer . :a :q \"01\"^^xsd:integer .";
+    assert_eq!(refused_under_ql("", data), Ok(false));
+}
+
+/// Spec (a refusal names the premises of the rule it breaks: prp-pdw's are the declaration
+/// and the two facts): a commit refused because two disjoint data properties give one
+/// subject one integer in two spellings names the two facts and the declaration that makes
+/// them clash.
+#[test]
+fn a_refusal_by_value_names_the_disjointness_declared() {
+    let store = Arc::new(StoreService::new(StoreConfig::in_memory()).expect("store"));
+    let reasoning = pipeline(&store, ReasoningMode::Owl2Ql);
+    let data = format!("{PAIR} :a :p \"1\"^^xsd:integer . :a :q \"01\"^^xsd:integer .");
+    let result = reasoning.apply(
+        MutationCommand::Update(SparqlUpdateRequest::new(format!(
+            "{PREFIXES}INSERT DATA {{ {data} }}"
+        ))),
+        &nrese_store::Requester::all(),
+        &MutationTicket::new(),
+    );
+    let Err(MutationError::Rejected(reject)) = result else {
+        panic!("premise: the commit is refused: {result:?}")
+    };
+    let evidence = &reject
+        .explanation
+        .as_ref()
+        .expect("premise: the refusal is explained")
+        .evidence;
+    assert!(
+        evidence
+            .iter()
+            .filter(|row| row.subject == "http://example.com/a")
+            .count()
+            == 2,
+        "premise: the two facts: {evidence:?}"
+    );
+    assert!(
+        evidence
+            .iter()
+            .any(|row| row.predicate.ends_with("#propertyDisjointWith")),
+        "{evidence:?}"
+    );
+}
+
+/// Spec (a refusal's focus is the instance the violation is about, as the rules list their
+/// schema premise first): a commit refused because two disjoint data properties give one
+/// subject one integer in two spellings is about that subject.
+#[test]
+fn a_refusal_by_value_is_about_the_subject_of_its_facts() {
+    let store = Arc::new(StoreService::new(StoreConfig::in_memory()).expect("store"));
+    let reasoning = pipeline(&store, ReasoningMode::Owl2Ql);
+    let data = format!("{PAIR} :a :p \"1\"^^xsd:integer . :a :q \"01\"^^xsd:integer .");
+    let result = reasoning.apply(
+        MutationCommand::Update(SparqlUpdateRequest::new(format!(
+            "{PREFIXES}INSERT DATA {{ {data} }}"
+        ))),
+        &nrese_store::Requester::all(),
+        &MutationTicket::new(),
+    );
+    let Err(MutationError::Rejected(reject)) = result else {
+        panic!("premise: the commit is refused: {result:?}")
+    };
+    let explanation = reject
+        .explanation
+        .expect("premise: the refusal is explained");
+    assert_eq!(explanation.focus_resource, "http://example.com/a");
+}
+
+/// A user's disjointness denial, as prp-pdw but for every declaration whose first property
+/// isn't `:p`.
+const USER_DENIAL: &str = "@prefix owl: <http://www.w3.org/2002/07/owl#> .
+     @prefix log: <http://www.w3.org/2000/10/swap/log#> .
+     { ?p owl:propertyDisjointWith ?q . ?x ?p ?y . ?x ?q ?y .
+       ?p log:notEqualTo <http://example.com/p> } => false .";
+
+/// `mode` with [`USER_DENIAL`] as the user's rules.
+fn with_user_denial(mode: ReasoningMode) -> ReasonerConfig {
+    let rules = UserRules::n3("disjoint.n3", USER_DENIAL).expect("the rules compile");
+    ReasonerConfig::for_mode(mode)
+        .with_rules(Some(Arc::new(rules)))
+        .expect("a mode for the rules")
+}
+
+/// `:p` declared disjoint with `:q`, and one subject given one integer in two spellings by
+/// each.
+const EXEMPT: &str = ":p owl:propertyDisjointWith :q . \
+     :a :p \"1\"^^xsd:integer . :a :q \"01\"^^xsd:integer .";
+
+/// Spec (the user's rules are the user's: their denials judge as they are written, by term,
+/// within their own guards; the comparison by data value stands beside the built-in rulesets'
+/// prp-pdw and prp-adp alone): under the user's rules alone, a disjointness denial that exempts
+/// `:p`'s declarations accepts `:p`'s and `:q`'s facts that give one subject one integer in
+/// two spellings.
+#[test]
+fn a_user_denial_of_the_disjoint_shape_keeps_its_guard_and_its_terms() {
+    assert_eq!(
+        refused_under(with_user_denial(ReasoningMode::Custom), "", EXEMPT),
+        Ok(false)
+    );
+}
+
+/// Spec (the built-in rulesets' prp-pdw compares data values, whatever user rules stand beside
+/// it): the same commit under `owl2-rl` with the same user rules is refused. A control, to the
+/// user's rules alone.
+#[test]
+fn the_built_in_disjointness_beside_a_user_denial_still_clashes_by_value() {
+    assert_eq!(
+        refused_under(with_user_denial(ReasoningMode::Owl2Rl), "", EXEMPT),
+        Ok(true)
+    );
 }

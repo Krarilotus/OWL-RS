@@ -675,4 +675,44 @@ mod tests {
         // A literal subject, every identity's facts listed (a generalised fact).
         assert_eq!(run(&[typed(text)], None), (1, clash));
     }
+
+    /// A work guard of the value check's cost (an exact count of work, not a time). Spec
+    /// (prp-pdw and prp-adp by value: two facts clash only where their properties are declared
+    /// disjoint): a fact whose property's partners give its subject no fact is paired with
+    /// nothing, so the check never asks whether such a pair was declared before the change.
+    /// Many properties each give one subject one integer, each in a spelling of its own, and
+    /// each is disjoint only with a property that has no fact: no pair can clash, and none is
+    /// weighed.
+    #[test]
+    fn a_fact_whose_disjoint_partners_have_none_is_paired_with_nothing() {
+        use nrese_engine::TermKind;
+        use std::cell::Cell;
+        let id = |kind, n: u64| TermId::kind_range(kind).0.raw() + n;
+        let subject = id(TermKind::Iri, 1);
+        let spellings = 64;
+        let property = |n: u64| id(TermKind::Iri, 100 + n);
+        let unused = |n: u64| id(TermKind::Iri, 200 + n);
+        let one = |n: u64| id(TermKind::TypedLiteral, n);
+        let facts: Vec<(Triple, bool)> = (1..=spellings)
+            .map(|n| ([subject, property(n), one(n)], false))
+            .collect();
+        let disjoint = DisjointProperties::new(
+            (1..=spellings).map(|n| (property(n), unused(n))),
+            Vec::new(),
+        );
+        // "01", "001", …: one integer, a spelling for each property.
+        let decode = |term: u64| {
+            let n = term - id(TermKind::TypedLiteral, 0);
+            Some(typed(&format!("{}1", "0".repeat(n as usize)), "integer").into())
+        };
+        let asked = Cell::new(0);
+        let declared = |_: u64, _: u64| {
+            asked.set(asked.get() + 1);
+            true
+        };
+        let memory = Arc::new(Budget::unlimited());
+        let found = disjoint_values(facts, &disjoint, &declared, &|s| s, &decode, &memory);
+        assert!(found.first().is_none(), "a clash of no declared pair");
+        assert_eq!(asked.get(), 0, "pairs weighed that no declaration joins");
+    }
 }
