@@ -35,7 +35,7 @@ curl -sS http://localhost:8080/dataset/query --data-urlencode 'query=ASK {}'
 - Method: `POST` with a form (an `update` field), or with the update as the body (`application/sparql-update`; `text/plain` or no `Content-Type` are read the same) and the other parameters in the URL. The update is in the body or the URL, not both, and only once.
 - Parameters: `update` (required), `using-graph-uri`, `using-named-graph-uri` (repeatable; [below](#update-parameters)).
 - Response: `204 No Content`, no body; the change is committed and synced.
-- Failures: `400` (syntax error; a commit a consistency check or the SHACL gate rejects: problem type `reasoner-reject`, `undecided-reject`, `shacl-reject` or `commit-reject`, [below](#status-codes)), `401`/`403`, `404` (the deployment posture disables updates), `408` (`budgets.update_timeout`; nothing committed), `413` (`budgets.update_size`), `415` (another `Content-Type`), `429`, `503`.
+- Failures: `400` (syntax error; a commit a consistency check or the SHACL gate rejects: problem type `reasoner-reject`, `undecided-reject`, `shacl-reject` or `commit-reject`, [below](#status-codes)), `401`/`403`, `404` (the deployment posture disables updates), `408` (`budgets.update_timeout`; nothing committed), `413` (`budgets.update_size`), `415` (another `Content-Type`), `429`, `503` (also, with `Retry-After`, a write stopped at the process's memory limit, `budgets.process_memory`; nothing committed).
 
 ```bash
 curl -sS -o /dev/null -w '%{http_code}\n' http://localhost:8080/dataset/update \

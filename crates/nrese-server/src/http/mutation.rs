@@ -100,6 +100,12 @@ fn map_error(policy: &PolicyConfig, error: MutationError, timeout_message: &str)
                 ApiError::conflict(source.to_string())
             } else if source.is_term_too_deep() {
                 ApiError::bad_request(format!("{source} (rdf.max_triple_term_depth)"))
+            } else if matches!(source, StoreError::ProcessMemoryLimit { .. }) {
+                // The process's limit, which every write's memory stop is: the server is busy,
+                // and the same write may succeed later. An unreadable memory stays its fault.
+                ApiError::busy(format!(
+                    "{source} (budgets.process_memory, NRESE_PROCESS_MEMORY_BYTES)"
+                ))
             } else if !source.is_request_error() {
                 ApiError::internal(format!("{} failed: {source}", kind_name(kind)))
             } else if matches!(source, StoreError::SparqlSyntax(_)) {
