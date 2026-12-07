@@ -247,9 +247,9 @@ mod tests {
 
     /// Spec: a commit stopped at the process's memory limit is refused for now, not failed:
     /// 503 with `Retry-After`, as a shared budget with no room is (`docs/ops/http-api.md`), the
-    /// same write may succeed later. DC-07: one stopped because the process's memory couldn't
-    /// be read is the server's fault (500), and its message says what happened, not that the
-    /// limit was reached.
+    /// same write may succeed later. One stopped because the process's memory couldn't be read
+    /// is the server's fault (500), and its message says what happened, not that the limit was
+    /// reached.
     #[test]
     fn a_memory_stop_is_unavailable_for_now_and_an_unreadable_memory_the_servers_fault() {
         let kind = MutationKind::Update;
