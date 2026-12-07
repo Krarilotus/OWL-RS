@@ -603,16 +603,25 @@ fn an_update_s_where_is_held_to_the_request_s_memory_limit() {
         );
         call(Method::POST, "/update", UPDATE, text)
     };
-    // As many names as make the parse need about what the evaluation does.
+    // `update`'s text parsed alone, as a saved query's is checked: charged to a query's memory.
+    let parsed = |update: &Call| {
+        let text = String::from_utf8(update.body.clone()).unwrap();
+        let body = serde_json::json!({ "query": text }).to_string();
+        let path = "/api/v1/saved-queries/~someone/both";
+        call_to(Method::PUT, path, Some("application/json"), body)
+    };
+    // As many names as make the parse need about what the evaluation does: the text parsed
+    // alone, and its WHERE evaluated with only the parse of its values held.
     let evaluating = least(&update(0, 300));
     let per_name = least(&update(100, 1)) / 100;
     let names = evaluating / per_name.max(1) + 1;
-    let parsing = least(&update(names, 1));
+    let combined = update(names, 300);
+    let parsing = least(&parsed(&combined));
     let limit = parsing.max(evaluating);
     let limited = server(Some(limit), ROOM);
-    let (parse_alone, _) = limited.send(&update(names, 1));
+    let (parse_alone, _) = limited.send(&parsed(&combined));
     let (evaluation_alone, _) = limited.send(&update(0, 300));
-    let (both, detail) = limited.send(&update(names, 300));
+    let (both, detail) = limited.send(&combined);
     let (after, _) = limited.send(&ask());
     let seen = format!(
         "parse {parsing} ({names} names), evaluation {evaluating}, within {limit}: alone \
