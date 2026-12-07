@@ -342,6 +342,29 @@ class QuickTier(unittest.TestCase):
                     lines.append(said.group(1) if said else "no changed: line")
                 self.assertEqual(lines, [want, want], "SPEC quick-same-crates")
 
+    def test_miri_runs_when_the_pushed_range_changes_nrese_exec_whatever_the_jobs_origin(self):
+        # Spec (check.sh exec_changed; the push tier's header): Miri's step and nrese-exec's doc tests run
+        # when the pushed range, the gate's list, names a file under crates/nrese-exec, and only then; an
+        # empty list is taken to differ. The job's checkout here is a commit whose nrese-exec changed after
+        # its origin's refactor/engine-v2 (stale: behind the base the push is from). Where the checkout left
+        # that origin was taken for the push's change, and Miri ran for pushes of documents alone.
+        def git(*args):
+            subprocess.run(["git", "-C", str(self.repo), *args], check=True, capture_output=True, env=self.env)
+        head = subprocess.run(["git", "-C", str(self.repo), "rev-parse", "HEAD"], check=True, capture_output=True,
+                              text=True, env=self.env).stdout.strip()
+        self.addCleanup(git, "reset", "-q", "--hard", head)
+        for rel, text in (("crates/nrese-exec/Cargo.toml", '[package]\nname = "nrese-exec"\n'),
+                          ("crates/nrese-exec/src/lib.rs", "\n")):
+            (self.repo / rel).parent.mkdir(parents=True, exist_ok=True)
+            (self.repo / rel).write_text(text, newline="\n")
+        git("add", "crates/nrese-exec")
+        git("commit", "-q", "-m", "nrese-exec changed on the base, after the job's origin")
+        for files, want in ((["docs/a.md"], False), (["crates/nrese-exec/src/lib.rs"], True), ([], True)):
+            with self.subTest(files=files):
+                code, steps, _, out = self.tier("push", files)
+                self.assertEqual(("miri" in steps, "doc tests (nrese-exec)" in steps, code), (want, want, 0),
+                                 f"SPEC miri-by-range\n{out}")
+
     def test_probes_run_where_a_crate_has_them_at_any_depth_and_nowhere_else(self):
         # Spec (design §5; review r1, 4): probes run where the changed crate has a probes module, a crate
         # nested under crates/ (crates/rdf/) included; elsewhere no step at all.

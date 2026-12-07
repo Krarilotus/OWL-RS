@@ -739,14 +739,13 @@ crates_alone() {
   return $code
 }
 
-# Whether nrese-exec differs from where this branch left refactor/engine-v2, committed or
-# not (Miri's step): the upstream or the last commit alone would miss earlier commits of a
-# branch that has none. Without that history, it is taken to differ.
+# Whether the push changes nrese-exec (Miri's step): whether FILES, the gate's list of the pushed
+# range (push_base..push_commit), name a file under it. Never from where the job's checkout left
+# its origin's refactor/engine-v2, which may be behind the base the push is from. An empty list is
+# taken to differ.
 exec_changed() {
-  local base
-  base=$(git merge-base HEAD origin/refactor/engine-v2 2>/dev/null) || return 0
-  ! git diff --quiet "$base" -- crates/nrese-exec ||
-    [ -n "$(git ls-files --others --exclude-standard -- crates/nrese-exec)" ]
+  [ $# -gt 0 ] || return 0
+  printf '%s\n' "$@" | grep -q '^crates/nrese-exec/'
 }
 
 # The files a commit or push changes. A merge commit: a file the same as on one side was
@@ -985,7 +984,7 @@ case "$mode" in
     fi
     # nrese-exec's unsafe primitives under Miri (scripts/miri.sh), and its doc tests: the
     # compile-fail rows that keep their misuse unwritable (a settled region grows).
-    if exec_changed; then
+    if exec_changed "${files[@]}"; then
       step miri bash scripts/miri.sh
       step "doc tests (nrese-exec)" "$guarded" test --locked --doc -p nrese-exec
     fi
