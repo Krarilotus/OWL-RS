@@ -548,3 +548,42 @@ fn writes_are_not_held_to_the_request_s_memory_limit() {
     let held = format!("{left}; peak {peak}");
     assert!(left.contains("false") && peak > LIMIT, "{held}");
 }
+
+/// Spec: an update's `WHERE` is held to the request's memory limit, as a query's pattern is.
+/// One whose text fits but whose solutions hold more than the limit is refused as too large
+/// and writes nothing; with room it is done; the server goes on answering.
+#[test]
+fn an_update_s_where_is_held_to_the_request_s_memory_limit() {
+    let values = |name: &str| format!("VALUES ?{name} {{ {} }}", each(300, |i| i.to_string(), " "));
+    let text = format!(
+        "INSERT {{ {S} {P} ?a }} WHERE {{ {} {} }}",
+        values("a"),
+        values("b")
+    );
+    let update = call(Method::POST, "/update", UPDATE, text);
+    let written = call(
+        Method::POST,
+        "/query",
+        QUERY,
+        format!("ASK {{ {S} {P} 300 }}"),
+    );
+    let roomy = server(None, ROOM);
+    let (done, _) = roomy.send(&update);
+    let (_, there) = roomy.send(&written);
+    let limited = server(Some(LIMIT), ROOM);
+    let (refused, detail) = limited.send(&update);
+    let (after, absent) = limited.send(&written);
+    let seen = format!(
+        "with room {done}, {there}; within {LIMIT}: {refused} {}, then {after} {absent}",
+        detail.chars().take(200).collect::<String>()
+    );
+    assert!(
+        done.is_success() && there.contains("true"),
+        "with room: {seen}"
+    );
+    assert!(
+        refused == StatusCode::PAYLOAD_TOO_LARGE && after == StatusCode::OK,
+        "{seen}"
+    );
+    assert!(absent.contains("false"), "{seen}");
+}
