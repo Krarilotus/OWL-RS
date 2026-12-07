@@ -5,6 +5,8 @@ use nrese_rdf::vocab::xsd;
 use nrese_rdf::{BaseDirection, BlankNode, Iri, Literal, NamedNode, Variable};
 
 use super::{ParseResult, Parser};
+use crate::term::REFUSED_TERM_BYTES;
+use crate::writer::excerpt;
 
 impl<'a> Parser<'a> {
     /// `PathMod`, with longest-token precedence over its single-byte terminals.
@@ -362,9 +364,10 @@ impl<'a> Parser<'a> {
         self.pos = end;
         self.note_name(label);
         if self.used_blank_nodes.contains(label) {
+            let label = excerpt(REFUSED_TERM_BYTES, |f| write!(f, "_:{label}"));
             return Err(self.error_at(
                 at,
-                format!("the blank node _:{label} is already used in another group"),
+                format!("the blank node {label} is already used in another group"),
             ));
         }
         self.current_blank_nodes.insert(label.to_owned());
