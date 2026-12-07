@@ -1,7 +1,7 @@
 /// Whether a read of `body` (a `SELECT ?x WHERE` body, over the closure) reads the store's
-/// default graph, where the closure is, surely ([`super::reach`]): its dataset the store's
-/// where `from_store`, else `FROM` a named graph alone; without canonical equality.
-fn reads_default(body: &str, from_store: bool) -> bool {
+/// default graph, where the closure is, surely or maybe ([`super::reach`]): its dataset the
+/// store's where `from_store`, else `FROM` a named graph alone; without canonical equality.
+fn reach_of(body: &str, from_store: bool) -> super::Reach {
     let dataset = if from_store {
         ""
     } else {
@@ -19,7 +19,7 @@ fn reads_default(body: &str, from_store: bool) -> bool {
         named: named.as_deref(),
         canonical: false,
     };
-    super::reach(prepared.query(), &dataset).surely
+    super::reach(prepared.query(), &dataset)
 }
 
 /// Spec (the SPARQL evaluation of a graph pattern: each pattern reads the graph active where
@@ -31,7 +31,7 @@ fn reads_default(body: &str, from_store: bool) -> bool {
 #[test]
 fn a_read_of_the_default_graph_is_found_where_that_graph_is_active() {
     const ALIAS: &str = "<urn:x-arq:DefaultGraph>";
-    let rows: [(&str, String, bool, bool); 13] = [
+    let rows: [(&str, String, bool, bool); 15] = [
         (
             "a named graph alone",
             "GRAPH :g { ?x a :C }".into(),
@@ -54,6 +54,19 @@ fn a_read_of_the_default_graph_is_found_where_that_graph_is_active() {
         (
             "a graph in the alias",
             format!("GRAPH {ALIAS} {{ GRAPH :g {{ ?x a :C }} }}"),
+            true,
+            false,
+        ),
+        // A run enters a named graph only where the store holds it.
+        (
+            "the alias in a named graph",
+            format!("GRAPH :g {{ GRAPH {ALIAS} {{ ?x a :C }} }}"),
+            true,
+            false,
+        ),
+        (
+            "the alias in a variable graph",
+            format!("GRAPH ?g {{ GRAPH {ALIAS} {{ ?x a :C }} }}"),
             true,
             false,
         ),
@@ -108,12 +121,19 @@ fn a_read_of_the_default_graph_is_found_where_that_graph_is_active() {
             false,
         ),
     ];
-    let wrong: Vec<_> = rows
-        .iter()
-        .filter(|(_, body, from_store, reads)| reads_default(body, *from_store) != *reads)
-        .map(|(what, body, from_store, reads)| {
-            format!("{what} ({body}, from the store {from_store}): expected {reads}")
-        })
-        .collect();
+    let mut wrong = Vec::new();
+    for (what, body, from_store, reads) in &rows {
+        let reach = reach_of(body, *from_store);
+        // Each row's both answers, for a run that compares them across a change.
+        println!(
+            "REACH | {what} | from the store {from_store} | surely {} | maybe {}",
+            reach.surely, reach.maybe
+        );
+        if reach.surely != *reads {
+            wrong.push(format!(
+                "{what} ({body}, from the store {from_store}): expected {reads}"
+            ));
+        }
+    }
     assert!(wrong.is_empty(), "{wrong:#?}");
 }

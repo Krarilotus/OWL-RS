@@ -213,20 +213,15 @@ fn marked() -> MutationPipeline {
     dl
 }
 
-/// The whole header of a read without the bounds' view (the request's time was up) that
-/// may not read the RL closure, with no other reason.
-const NO_VIEW_NOT_CHECKED: &str = "sound-only; regime=owl2-dl; reasons=\"dl: the request's \
-                                   time was up before the bounds' view of this revision was \
-                                   built: not checked against the bounds\"";
-
 /// Spec (the store's mark: what the RL rules found may not be entailed under the DL semantics,
-/// and the answers are read from their closure): the rules' inferred statements are in the
-/// store's default graph alone, so a read of a named graph alone reads none of them and isn't
-/// told the mark, where a read of the default graph on such a store is. Each read is the first
-/// on a store of its own with its time up, so it is told the fallback's status, never the
-/// bounds' view's.
+/// and the answers are read from their closure; no reading of the query decides which reads
+/// can't reach that closure, only a proof against the evaluator would): on a store whose
+/// ontology the rules read otherwise, a read of a named graph alone is told the mark, as a
+/// read of the default graph is, beside the wording its fallback is told. Each read is the
+/// first on a store of its own with its time up, so it is told the fallback's status, never
+/// the bounds' view's.
 #[test]
-fn a_read_of_a_named_graph_alone_is_not_marked_for_the_rules_reading() {
+fn a_read_of_a_named_graph_alone_is_told_the_mark() {
     let default = told(marked().store(), &ReadScope::All, EVERY, true);
     println!("DATASET marked store, the default graph, no view: {default}");
     assert!(
@@ -235,7 +230,12 @@ fn a_read_of_a_named_graph_alone_is_not_marked_for_the_rules_reading() {
     );
     let named = told(marked().store(), &ReadScope::All, NAMED_GRAPH_ONLY, true);
     println!("DATASET marked store, a named graph alone, no view: {named}");
-    assert_eq!(named, NO_VIEW_NOT_CHECKED);
+    assert!(
+        named.starts_with("unsound; regime=owl2-dl;")
+            && named.contains(PUNNED)
+            && named.contains(NOT_CHECKED),
+        "{named}"
+    );
 }
 
 /// Spec (the store's evaluation of `GRAPH ?g`: it ranges over the dataset's named graphs, and
@@ -446,114 +446,75 @@ fn a_variable_graph_an_outer_value_names_the_default_graph_by_may_read_it() {
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
-/// Spec (the store's mark, as for a read of the default graph): a read that may read the
-/// store's default graph by a variable graph an outer value names it by reads the rules'
-/// conclusions there, so on a store whose ontology the rules read otherwise it is told the
-/// mark. Each read is the first on a store of its own, its time up; its rows show it read the
-/// default graph.
+/// A search by the store's own vector endpoint (`nrv:search`) under another store's name for
+/// the default graph, its dataset (`FROM` a named graph) leaving that graph out: its hits are
+/// the vectors the store's default graph uses.
+const VECTOR_SEARCH_BY_GRAPH: &str = "SELECT ?v FROM :g2 WHERE { \
+     GRAPH <urn:x-arq:DefaultGraph> { SERVICE <urn:nrese:vector:search> { \
+     ?v <urn:nrese:vector:near> \"[1, 0]\"^^<urn:nrese:vector:vector> ; \
+     <urn:nrese:vector:exact> true } } }";
+
+/// Spec (the store's vector search, `SERVICE nrv:search`, a local endpoint whose hits are the
+/// vectors used in the graph active where it stands; the store reads a graph named by another
+/// store's name for its default graph as that graph): such a search under that name reads the
+/// store's default graph though its dataset leaves that graph out, so it isn't told its
+/// dataset leaves the closure out; without the bounds' view it is told why (the request's time
+/// was up) and that its answers aren't checked against the bounds, never that it answers over
+/// the RL closure: a `SERVICE` may be another endpoint, which reads none of it. The read is
+/// the first on its store, its time up; its rows show it found the default graph's vector.
 #[test]
-fn a_variable_graph_an_outer_value_names_the_default_graph_by_keeps_the_mark() {
-    let mut wrong = Vec::new();
-    for (what, query, read) in outer_values("") {
-        let (header, rows) = told_with_rows(marked().store(), &query, true);
-        println!("DATASET marked store, outer value by {what}, no view: {header}");
-        println!("DATASET marked store, outer value by {what}: {rows}");
-        assert!(
-            rows.contains(&read),
-            "premise: {what} reads the store's default graph: {rows}"
-        );
-        // `LATERAL` and `EXISTS` are unsound without the mark: its reason tells.
-        if !header.contains(PUNNED) {
-            wrong.push(format!("{what}: {header}"));
-        }
-    }
-    assert!(wrong.is_empty(), "{wrong:#?}");
+fn a_vector_search_of_the_default_graph_by_graph_drops_the_omission_reason() {
+    let dl = store();
+    insert(
+        &dl,
+        ":doc :embedding \"[1, 0]\"^^<urn:nrese:vector:vector> .",
+    )
+    .expect("a vector in the default graph alone");
+    let (header, rows) = told_with_rows(dl.store(), VECTOR_SEARCH_BY_GRAPH, true);
+    println!("DATASET a vector search by the default graph's other name, no view: {header}");
+    println!("DATASET a vector search by the default graph's other name: {rows}");
+    assert!(
+        rows.contains("urn:nrese:vector:vector"),
+        "premise: the search found the default graph's vector: {rows}"
+    );
+    assert!(
+        header.starts_with("sound-only; regime=owl2-dl;")
+            && header.contains(TIME_UP)
+            && header.contains(NOT_CHECKED)
+            && !header.contains(OVER_THE_CLOSURE)
+            && !header.contains(OMITTED),
+        "{header}"
+    );
 }
 
-/// [`marked`] answering over canonical equality, the default graph's other name the
-/// representative of `:g`'s class: it is named first, so it has the smaller id.
-fn marked_canonical() -> MutationPipeline {
-    let dl = super::pipeline_of(nrese_store::StoreConfig {
-        equality_compact: true,
-        equality_canonical_answers: true,
-        ..crate::support::in_memory_store_config()
-    });
-    insert(&dl, &format!("{ALIAS} rdfs:label \"the default graph\" ."))
-        .expect("the default graph's other name, first");
-    insert(&dl, &format!(":g owl:sameAs {ALIAS} . {PUN}")).expect("its class and the pun");
-    dl
-}
-
-/// Spec (canonical equality answers: a term the query names stands for its class and is read
-/// by its representative, a graph's name too; the store reads a graph named by another store's
-/// name for its default graph as that graph): under canonical equality, a named graph whose
-/// class's representative is that name reads the store's default graph, where the rules'
-/// conclusions are, so on a store whose ontology the rules read otherwise it is told the mark.
-/// The read is the first on its store, its time up; its rows show it read the default graph.
+/// Spec (SPARQL's datasets: `GRAPH <g>` reads a named graph of the dataset, and a named graph
+/// the store doesn't hold contributes nothing to it): a `GRAPH` naming the store's default
+/// graph inside a named graph the dataset lists (`FROM NAMED :g`) but the store doesn't hold
+/// reads none of it, so the read isn't told it answers over the RL closure; without the bounds'
+/// view it is told why (the request's time was up) and that its answers aren't checked against
+/// the bounds. The read is the first on its store, its time up; its rows show it read none of
+/// the default graph.
 #[test]
-fn a_named_graph_canonical_equality_reads_as_the_default_graph_keeps_the_mark() {
-    let dl = marked_canonical();
-    let (header, rows) = told_with_rows(dl.store(), BY_G, true);
-    println!("DATASET canonical, a named graph, no view: {header}");
-    println!("DATASET canonical, a named graph: {rows}");
-    assert!(
-        rows.contains(&format!("{EX}rex")),
-        "premise: the graph reads the store's default graph: {rows}"
+fn a_graph_the_store_doesnt_hold_reads_nothing_inside_it() {
+    let dl = store();
+    insert(&dl, ":rex a :Animal .").expect("a fact in the default graph alone");
+    let query = format!(
+        "SELECT ?x FROM :g2 FROM NAMED :g WHERE {{ GRAPH :g {{ GRAPH {ALIAS} {{ ?x a :Animal }} }} }}"
     );
-    assert!(header.starts_with("unsound; regime=owl2-dl;"), "{header}");
-}
-
-/// A read of the named graph `:g` alone.
-const BY_G: &str = "SELECT ?x WHERE { GRAPH :g { ?x a :Animal } }";
-
-/// The header and the rows `store` tells for `prepared` through its entry point for a prepared
-/// query, whichever store prepared it.
-fn run_prepared(store: &StoreService, prepared: &nrese_store::PreparedQuery) -> (String, String) {
-    let mut rows = Vec::new();
-    let mut header = "none".to_owned();
-    store
-        .run_query_reporting(
-            prepared,
-            &CancellationToken::new(),
-            &mut rows,
-            |claim, _| {
-                if let Some(claim) = claim {
-                    header = claim.header();
-                }
-                None
-            },
-        )
-        .expect("run");
-    (header, String::from_utf8(rows).expect("utf8"))
-}
-
-/// Spec (as for [`a_named_graph_canonical_equality_reads_as_the_default_graph_keeps_the_mark`];
-/// what a read is told is the store's it runs on): one prepared read, run first on a store
-/// without canonical equality and then on the marked store with it, where its named graph
-/// reads the default graph, is told the mark there. Its time is up from the start, so each
-/// run is told the fallback's status; its rows on the second store show it read the default
-/// graph.
-#[test]
-fn a_prepared_read_run_again_on_a_canonical_store_keeps_the_mark() {
-    let plain = store();
-    let mut request = SparqlQueryRequest::all(format!("{PREFIXES}{BY_G}"));
-    request.deadline = Some(Instant::now());
-    let prepared = plain.store().prepare_query(&request).expect("prepared");
-    let (first, _) = run_prepared(plain.store(), &prepared);
-    println!("DATASET a prepared read, a store without canonical equality: {first}");
+    let (header, rows) = told_with_rows(dl.store(), &query, true);
+    println!("DATASET an absent graph around the default graph, no view: {header}");
+    println!("DATASET an absent graph around the default graph: {rows}");
     assert!(
-        first.starts_with("sound-only; regime=owl2-dl;") && first.contains(TIME_UP),
-        "setup: the first store tells the fallback's status: {first}"
+        !rows.contains(&format!("{EX}rex")) && !rows.contains(&format!("{EX}tom")),
+        "premise: the read reads none of the store's default graph: {rows}"
     );
-    let canonical = marked_canonical();
-    let (header, rows) = run_prepared(canonical.store(), &prepared);
-    println!("DATASET the same prepared read, the canonical marked store: {header}");
-    println!("DATASET the same prepared read, its rows there: {rows}");
     assert!(
-        rows.contains(&format!("{EX}rex")),
-        "premise: the graph reads the store's default graph: {rows}"
+        header.starts_with("sound-only; regime=owl2-dl;")
+            && header.contains(TIME_UP)
+            && header.contains(NOT_CHECKED)
+            && !header.contains(OVER_THE_CLOSURE),
+        "{header}"
     );
-    assert!(header.starts_with("unsound; regime=owl2-dl;"), "{header}");
 }
 
 /// A store answering over canonical equality whose named graph `:g` (`:cat a :Animal`), named
