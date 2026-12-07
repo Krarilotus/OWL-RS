@@ -1430,9 +1430,11 @@ systems = []
 
 # The two loads above into a new store on disk, where the budget applies: past it the load's quads
 # go to disk in sorted chunks (nrese-engine engine/spill.rs), so the load holds the budget, one
-# packed permutation and the dictionary. `peak_mib` is the spill's route: a bound below the peak of
-# the same load into memory, which holds every quad (mem-load-2g: 1,020 MiB; mem-load-20m-2g:
-# 2.5 GB). Each process loads into a new store (fresh_scratch).
+# packed permutation and the dictionary. `peak_mib` is the spill's route: a bound between the peaks
+# of the spilling load and of the same load without spilling (into memory, or into a store on disk
+# with no budget), measured on one Linux host: 10 M, spilling 810-877 MiB, not spilling 976-1,014;
+# 20 M, spilling 1,570-1,584, not spilling 1,789-1,824. The margin is about 5 % each side, so a peak
+# is a coarse witness of the spill. Each process loads into a new store (fresh_scratch).
 [[case]]
 name = "mem-load-2g-spill"
 area = "memory"
@@ -1445,7 +1447,7 @@ env = { NRESE_BULK_LOAD_MEMORY = "268435456" }
 queries = ""
 metric = "load_s"
 check = { "loaded" = 10000000 }
-route = { "peak_mib" = "<= 850" }
+route = { "peak_mib" = "<= 925" }
 cap_gb = 2
 systems = []
 repeat = 4
