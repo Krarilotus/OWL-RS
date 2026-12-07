@@ -86,6 +86,8 @@ mod substitute;
 mod triple_joins;
 mod triple_terms;
 pub(crate) mod typed_results;
+#[cfg(test)]
+mod update_parity_tests;
 pub(crate) mod value;
 #[cfg(test)]
 mod vector_budget_tests;
