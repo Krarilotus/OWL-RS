@@ -253,9 +253,18 @@ pub struct TextPosition {
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub struct SparqlSyntaxError {
     message: String,
-    location: Option<TextPosition>,
+    place: Place,
     refused: Option<Refused>,
-    aliases: bool,
+}
+
+/// Where an error stands in the text. A `HAVING` refused for its aliases
+/// ([`SparqlSyntaxError::aliases_nested`]) stands nowhere in it, as its text is flat; that it
+/// is one is kept in the tag, so the error is no larger for it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Place {
+    Nowhere,
+    At(TextPosition),
+    AliasesNested,
 }
 
 // Every `Result` the parser returns is at least this large: an error that keeps the size it
@@ -270,9 +279,8 @@ impl SparqlSyntaxError {
     pub(crate) fn new(message: impl Into<String>, location: Option<TextPosition>) -> Self {
         Self {
             message: message.into(),
-            location,
+            place: location.map_or(Place::Nowhere, Place::At),
             refused: None,
-            aliases: false,
         }
     }
 
@@ -301,7 +309,7 @@ impl SparqlSyntaxError {
     /// flat, so the error says what makes it deep, and what the writer can change.
     pub fn aliases_nested(limit: usize) -> Self {
         Self {
-            aliases: true,
+            place: Place::AliasesNested,
             ..Self::new(
                 format!(
                     "the SELECT aliases this HAVING names, each read as the expression it \
@@ -321,7 +329,7 @@ impl SparqlSyntaxError {
     /// The text was read, and its `HAVING` refused for its aliases ([`Self::aliases_nested`]):
     /// not a mistake in how the text is written, so no other reading of it changes that.
     pub fn is_aliases_nested(&self) -> bool {
-        self.aliases
+        self.place == Place::AliasesNested
     }
 
     pub fn message(&self) -> &str {
@@ -330,13 +338,16 @@ impl SparqlSyntaxError {
 
     /// Where the text stops being SPARQL; `None` for an error of the options.
     pub fn location(&self) -> Option<TextPosition> {
-        self.location
+        match self.place {
+            Place::At(at) => Some(at),
+            Place::Nowhere | Place::AliasesNested => None,
+        }
     }
 }
 
 impl fmt::Display for SparqlSyntaxError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self.location {
+        match self.location() {
             Some(at) => write!(
                 f,
                 "line {}, column {}: {}",
@@ -432,7 +443,7 @@ impl<'a> Parser<'a> {
         };
         let bytes = bytes.saturating_mul(2);
         charge.take(bytes).map_err(|refused| SparqlSyntaxError {
-            location: Some(self.position(self.pos)),
+            place: Place::At(self.position(self.pos)),
             ..SparqlSyntaxError::refused(refused)
         })?;
         self.charged.set(self.charged.get() + bytes);

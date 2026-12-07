@@ -602,7 +602,7 @@ impl Tally {
 
     /// Adds `node` and what is in it; how deep it nests.
     fn add(&mut self, node: Node<'_>) -> usize {
-        self.held = self.held.saturating_add(node.own_bytes());
+        self.held = self.held.saturating_add(node.own_bytes_in_full());
         let mut high = match node {
             Node::Pattern(GraphPattern::Path { path, .. }) => path_high(path),
             _ => 0,
@@ -657,7 +657,7 @@ impl Weight {
             _ => {}
         }
         let mut weight = Self {
-            held: Node::Expression(expression).own_bytes(),
+            held: Node::Expression(expression).own_bytes_in_full(),
             high: 0,
             plain: 0,
         };

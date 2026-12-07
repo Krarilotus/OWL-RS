@@ -346,9 +346,9 @@ impl Node<'_> {
         bytes
     }
 
-    /// What a copy of this node takes without its sub-nodes: its slot, and all it owns but
-    /// them: the triple patterns, rows, lists and path steps it holds, and the text of its
-    /// terms, names and IRIs (a custom function's and a custom aggregate's included).
+    /// What a copy of this node takes without its sub-nodes: its slot, the triple patterns
+    /// and rows it holds, and the text of its terms and names. The names, lists and path
+    /// steps the node holds besides are not counted ([`Self::own_bytes_in_full`]).
     pub fn own_bytes(self) -> usize {
         fn ground(term: &GroundTerm) -> usize {
             match term {
@@ -364,87 +364,93 @@ impl Node<'_> {
             Node::Pattern(GraphPattern::Bgp { patterns }) => {
                 size_of::<GraphPattern>() + patterns.iter().map(triple_bytes).sum::<usize>()
             }
-            Node::Pattern(GraphPattern::Values {
-                variables,
-                bindings,
-            }) => {
+            Node::Pattern(GraphPattern::Values { bindings, .. }) => {
                 let terms =
                     |row: &[Option<GroundTerm>]| row.iter().flatten().map(ground).sum::<usize>();
                 let rows = bindings
                     .iter()
                     .map(|row| size_of_val(row.as_slice()) + terms(row));
-                size_of::<GraphPattern>()
-                    + variables_bytes(variables)
-                    + size_of_val(bindings.as_slice())
-                    + rows.sum::<usize>()
+                size_of::<GraphPattern>() + rows.sum::<usize>()
             }
-            Node::Pattern(pattern) => {
-                size_of::<GraphPattern>()
-                    + match pattern {
-                        GraphPattern::Path {
-                            subject,
-                            path,
-                            object,
-                        } => term_bytes(subject) + path_bytes(path) + term_bytes(object),
-                        GraphPattern::Graph { name, .. } | GraphPattern::Service { name, .. } => {
-                            name_bytes(name)
-                        }
-                        // A list's expressions and patterns are its sub-nodes, each its slot;
-                        // the rest of a list's slots, and their names, are the node's.
-                        GraphPattern::Extend { bindings, .. } => {
-                            let names = bindings.iter().map(|(v, _)| v.as_str().len());
-                            bindings.len() * size_of::<Variable>() + names.sum::<usize>()
-                        }
-                        GraphPattern::Project { variables, .. } => variables_bytes(variables),
-                        GraphPattern::OrderBy { expression, .. } => {
-                            size_of_val(expression.as_slice())
-                        }
-                        GraphPattern::Group {
-                            variables,
-                            aggregates,
-                            ..
-                        } => {
-                            let aggregate = |(v, a): &(Variable, AggregateExpression)| {
-                                let held = match a {
-                                    AggregateExpression::FunctionCall { name, .. } => match name {
-                                        AggregateFunction::Custom(iri) => iri.heap_bytes(),
-                                        AggregateFunction::GroupConcat {
-                                            separator: Some(separator),
-                                        } => separator.len(),
-                                        _ => 0,
-                                    },
-                                    AggregateExpression::CountSolutions { .. } => 0,
-                                };
-                                v.as_str().len() + held
-                            };
-                            variables_bytes(variables)
-                                + size_of_val(aggregates.as_slice())
-                                + aggregates.iter().map(aggregate).sum::<usize>()
-                        }
-                        GraphPattern::Bgp { .. }
-                        | GraphPattern::Join { .. }
-                        | GraphPattern::Union { .. }
-                        | GraphPattern::Values { .. }
-                        | GraphPattern::LeftJoin { .. }
-                        | GraphPattern::Lateral { .. }
-                        | GraphPattern::Filter { .. }
-                        | GraphPattern::Minus { .. }
-                        | GraphPattern::Distinct { .. }
-                        | GraphPattern::Reduced { .. }
-                        | GraphPattern::Slice { .. } => 0,
-                    }
-            }
+            Node::Pattern(_) => size_of::<GraphPattern>(),
             Node::Expression(expression) => {
                 size_of::<Expression>()
                     + match expression {
                         Expression::NamedNode(n) => n.heap_bytes(),
                         Expression::Literal(l) => l.heap_bytes(),
                         Expression::Variable(v) | Expression::Bound(v) => v.as_str().len(),
-                        Expression::FunctionCall(Function::Custom(iri), _) => iri.heap_bytes(),
                         _ => 0,
                     }
             }
         }
+    }
+
+    /// [`Self::own_bytes`], and all else the node owns but its sub-nodes: the lists and
+    /// path steps it holds, and the text of their names and IRIs (a custom function's and a
+    /// custom aggregate's included). What a `HAVING`'s aliases are weighed by before they
+    /// are read or written out, so their charge is what they take.
+    pub fn own_bytes_in_full(self) -> usize {
+        let besides = match self {
+            Node::Pattern(pattern) => match pattern {
+                GraphPattern::Values {
+                    variables,
+                    bindings,
+                } => variables_bytes(variables) + size_of_val(bindings.as_slice()),
+                GraphPattern::Path {
+                    subject,
+                    path,
+                    object,
+                } => term_bytes(subject) + path_bytes(path) + term_bytes(object),
+                GraphPattern::Graph { name, .. } | GraphPattern::Service { name, .. } => {
+                    name_bytes(name)
+                }
+                // A list's expressions and patterns are its sub-nodes, each its slot; the
+                // rest of a list's slots, and their names, are the node's.
+                GraphPattern::Extend { bindings, .. } => {
+                    let names = bindings.iter().map(|(v, _)| v.as_str().len());
+                    bindings.len() * size_of::<Variable>() + names.sum::<usize>()
+                }
+                GraphPattern::Project { variables, .. } => variables_bytes(variables),
+                GraphPattern::OrderBy { expression, .. } => size_of_val(expression.as_slice()),
+                GraphPattern::Group {
+                    variables,
+                    aggregates,
+                    ..
+                } => {
+                    let aggregate = |(v, a): &(Variable, AggregateExpression)| {
+                        let held = match a {
+                            AggregateExpression::FunctionCall { name, .. } => match name {
+                                AggregateFunction::Custom(iri) => iri.heap_bytes(),
+                                AggregateFunction::GroupConcat {
+                                    separator: Some(separator),
+                                } => separator.len(),
+                                _ => 0,
+                            },
+                            AggregateExpression::CountSolutions { .. } => 0,
+                        };
+                        v.as_str().len() + held
+                    };
+                    variables_bytes(variables)
+                        + size_of_val(aggregates.as_slice())
+                        + aggregates.iter().map(aggregate).sum::<usize>()
+                }
+                GraphPattern::Bgp { .. }
+                | GraphPattern::Join { .. }
+                | GraphPattern::Union { .. }
+                | GraphPattern::LeftJoin { .. }
+                | GraphPattern::Lateral { .. }
+                | GraphPattern::Filter { .. }
+                | GraphPattern::Minus { .. }
+                | GraphPattern::Distinct { .. }
+                | GraphPattern::Reduced { .. }
+                | GraphPattern::Slice { .. } => 0,
+            },
+            Node::Expression(Expression::FunctionCall(Function::Custom(iri), _)) => {
+                iri.heap_bytes()
+            }
+            Node::Expression(_) => 0,
+        };
+        self.own_bytes() + besides
     }
 }
 
