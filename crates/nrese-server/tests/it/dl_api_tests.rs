@@ -544,6 +544,74 @@ async fn exact_refuses_an_inferred_only_read() -> Result<(), Box<dyn std::error:
     .await
 }
 
+/// Spec (`docs/ops/http-api.md`, `explain=true` and `dl-answers`;
+/// `docs/spec/reasoning-semantics.md`, `owl2-dl`, item 5): `explain=true` runs the
+/// query, and exact answers that can't be proven complete are refused with 422. So EXPLAIN
+/// with `dl-answers=exact` refuses where the query does, with the same problem document:
+/// through the bounds (a union query) and on a read of the inferred statements alone. Where
+/// the answers are proven complete, it explains them.
+#[tokio::test]
+async fn explain_refuses_exact_as_the_query_does() -> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("union.ttl");
+    std::fs::write(&path, ONTOLOGY)?;
+    let app = test_app_with_store_config(
+        StoreConfig::in_memory().with_ontology(path),
+        PolicyConfig::default(),
+        ReasonerConfig::for_mode(ReasoningMode::Owl2Dl),
+    )?;
+    let union =
+        "SELECT ?x { { ?x a <http://example.com/D> } UNION { ?x a <http://example.com/C> } }";
+    let inferred_only =
+        "SELECT ?x FROM <http://www.ontotext.com/implicit> { ?x a <http://example.com/D> }";
+    for (label, query) in [
+        ("through the bounds", union),
+        ("inferred only", inferred_only),
+    ] {
+        let response = app
+            .clone()
+            .oneshot(get(query, "&explain=true&dl-answers=exact")?)
+            .await?;
+        let code = response.status();
+        let body = body_text(response).await?;
+        assert_eq!(
+            code,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "{label}, EXPLAIN: {body}"
+        );
+        let response = app
+            .clone()
+            .oneshot(get(query, "&dl-answers=exact")?)
+            .await?;
+        assert_eq!(
+            response.status(),
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "{label}"
+        );
+        // The same document but for each response's own request id.
+        let without_id = |mut problem: serde_json::Value| {
+            let id = problem.as_object_mut().and_then(|p| p.remove("request_id"));
+            assert!(
+                id.is_some_and(|id| id.is_string()),
+                "{label}: a request_id in {problem}"
+            );
+            problem
+        };
+        let query_problem = without_id(serde_json::from_str(&body_text(response).await?)?);
+        let explain_problem = without_id(serde_json::from_str(&body)?);
+        assert_eq!(explain_problem, query_problem, "{label}");
+    }
+    let complete = "SELECT ?x { ?x a <http://example.com/D> }";
+    let response = app
+        .clone()
+        .oneshot(get(complete, "&explain=true&dl-answers=exact")?)
+        .await?;
+    assert_eq!(response.status(), StatusCode::OK);
+    let json: serde_json::Value = serde_json::from_str(&body_text(response).await?)?;
+    assert_eq!(json["completeness"]["status"], "complete", "{json}");
+    Ok(())
+}
+
 /// Spec: EXPLAIN's `candidates.refuted` counts every candidate refuted, and
 /// `refuted_by_labels` those of them one model of the premise refuted without a test of its
 /// own (*Direct Semantics* §2.5: a model with the candidate outside the class). Over the
