@@ -56,5 +56,6 @@ mod tell_api_tests;
 mod triple_depth_api_tests;
 mod u1_limit_tests;
 mod undecided_gate_tests;
+mod update_data_tests;
 mod upgrade_tests;
 mod whole_answer_tests;
