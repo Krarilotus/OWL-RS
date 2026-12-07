@@ -279,6 +279,31 @@ fn asserted(n: usize, class: &str, graph: Option<&str>) -> String {
     }
 }
 
+/// The query route: `query` read as `scope` within `limit`, after `pending`'s operations
+/// where given (`run_query_pending`'s read).
+fn by_query(
+    store: &StoreService,
+    scope: &crate::ReadScope,
+    query: &str,
+    pending: Option<&str>,
+    limit: usize,
+) -> Result<(), StoreError> {
+    let mut request = crate::SparqlQueryRequest::new(query, scope.clone());
+    request.memory_limit = Some(limit);
+    let prepared = store.prepare_query(&request)?;
+    let cancel = nrese_sparql::CancellationToken::new();
+    match pending {
+        Some(pending) => {
+            let ops = vec![crate::StatementOp::Update(crate::SparqlUpdateRequest::new(
+                pending,
+            ))];
+            let pending = crate::StatementsRequest::new(ops);
+            store.run_query_pending(&pending, &prepared, &cancel, std::io::sink())
+        }
+        None => store.run_query(&prepared, &cancel, std::io::sink()),
+    }
+}
+
 /// The update route: `update` within its own limit `limit` as `scope`, staged after
 /// `pending`'s operation where given, in a read whose request's envelope is `request`
 /// (`None`: the budget the requests share alone); what the read answers is written to `out`.
@@ -530,6 +555,169 @@ fn a_staged_update_s_view_of_the_pending_state_is_kept_on_the_request_s_envelope
         "the pending read is made within {through}, the snapshot built directly within {direct}: \
          the {entries} bytes of what the view adds aren't on its budget"
     );
+}
+
+/// Whether `error` is, as its requester is told, the refusal of aliases that, written out,
+/// nest deeper than a parse allows (`nrese_sparql_syntax::SparqlSyntaxError`).
+fn aliases_nested(error: &StoreError) -> bool {
+    matches!(error, StoreError::SparqlSyntax(error) if error.is_aliases_nested())
+}
+
+/// Spec: an update's `WHERE` is refused for memory where the same pattern as a query is, with
+/// the same status, and nothing an update's read of its transaction's state builds is
+/// charged to its own limit. The rows, each read as a reader of every graph and as a reader
+/// through a view of its own ([`open_reader`]), and each pattern a subquery grouping the same
+/// `VALUES` data, which reads no index (what staging adds to an index a graph read merges,
+/// on the read's own limit as a query's is): no `HAVING`; a `HAVING` on a chain of aliases;
+/// and one on a chain that, written out, nests past the parser's limit. Held equal: the
+/// pattern's text, its prefixes and the requester;
+/// the update's template is one constant statement of IRIs written out, which its parse
+/// charges nothing for, and what it stages draws on the request's envelope, here without a
+/// limit. Per row but the last, the least limit within which each is done, a finite one with
+/// each refused just below for its own limit:
+/// - the query alone (`SELECT *` of the pattern) and the update alone: the same;
+/// - the update staged after an operation that asserts facts its view shows as inferred
+///   (in the default graph, where the pattern doesn't read): the same as the update alone,
+///   as the pending state it reads is the request's;
+/// - the query staged after the same operation: refused alike.
+///
+/// The last row is refused on every route, within a roomy limit, as aliases nested too deep.
+#[test]
+fn an_update_s_where_is_refused_where_the_same_query_is() {
+    const N: usize = 2_000;
+    const MOST: usize = 32 << 20;
+    // What each route of a valid row is searched within.
+    let searched = MOST;
+    let store = view_store(N);
+    let readers = [
+        ("every graph", crate::ReadScope::All),
+        ("its own view", open_reader()),
+    ];
+    // Aliases each built on the one before, of a value the group has (the parser in use
+    // rejects one built on another beside an aggregate).
+    // The open graph's edges, as data the pattern groups.
+    let rows: String = (0..20)
+        .flat_map(|s| (0..5).map(move |p| format!(" (ex:s{s} ex:s{})", (s + p) % 20)))
+        .collect();
+    let edges = format!("WHERE {{ VALUES (?s ?o) {{{rows} }} }} GROUP BY ?s");
+    let chain = |n: usize| -> String {
+        let aliases: String = (1..=n)
+            .map(|i| format!(" (CONCAT(?a{}, \"x\") AS ?a{i})", i - 1))
+            .collect();
+        format!("{{ SELECT ?s (STR(?s) AS ?a0){aliases} {edges} HAVING (STRLEN(?a{n}) > 0) }}")
+    };
+    let patterns = [
+        (
+            "no HAVING",
+            format!("{{ SELECT ?s (COUNT(?o) AS ?n) {edges} }}"),
+        ),
+        ("a HAVING on aliases", chain(40)),
+    ];
+    let too_deep = chain(2 * nrese_sparql_syntax::DEFAULT_MAX_NESTING);
+    let staged = asserted(N, "C", None);
+    let mut wrong = Vec::new();
+    for (reader, scope) in &readers {
+        // The reader's view of the base, made before, as every route below reads it.
+        let warm = format!("PREFIX ex: <{EX}> ASK {{ ex:b0 a ex:C }}");
+        by_query(&store, scope, &warm, None, MOST).expect("setup: the reader's view");
+        for (row, pattern) in &patterns {
+            let query = format!("PREFIX ex: <{EX}> SELECT * WHERE {pattern}");
+            let update =
+                format!("PREFIX ex: <{EX}> INSERT {{ <urn:m> <urn:r> <urn:x> }} WHERE {pattern}");
+            let update_route = |pending: Option<&str>| {
+                least(
+                    |limit| {
+                        let read = (limit, None);
+                        by_update(
+                            &store,
+                            scope,
+                            &update,
+                            pending,
+                            read,
+                            "ASK {}",
+                            &mut Vec::new(),
+                        )
+                    },
+                    searched,
+                )
+            };
+            let query_alone = least(|l| by_query(&store, scope, &query, None, l), searched);
+            let update_alone = update_route(None);
+            let update_staged = update_route(Some(&staged));
+            let routes = [
+                ("the query alone", &query_alone),
+                ("the update alone", &update_alone),
+                ("the update staged", &update_staged),
+            ];
+            for (route, (edge, below)) in routes {
+                if !matches!(edge, Some(edge) if *edge > 0) || below != "its own limit" {
+                    wrong.push(format!(
+                        "{row}, {reader}, {route}: no edge with its own limit below: \
+                         {edge:?}, {below}"
+                    ));
+                }
+            }
+            let (_, query_staged) = least(
+                |l| by_query(&store, scope, &query, Some(&staged), l),
+                searched,
+            );
+            eprintln!(
+                "measured: {row}, {reader}: query {query_alone:?}, update {update_alone:?}, \
+                 update staged {update_staged:?}, query staged refused by {query_staged}"
+            );
+            if update_alone != query_alone {
+                wrong.push(format!(
+                    "{row}, {reader}: the update {update_alone:?}, the query {query_alone:?}"
+                ));
+            }
+            if update_staged != update_alone {
+                wrong.push(format!(
+                    "{row}, {reader}: the update staged {update_staged:?}, alone {update_alone:?}"
+                ));
+            }
+            if query_staged != query_alone.1 {
+                wrong.push(format!(
+                    "{row}, {reader}: the query staged refused by {query_staged}, alone by {}",
+                    query_alone.1
+                ));
+            }
+        }
+        // Refused at a roomy limit on every route, its aliases nesting too deep.
+        let query = format!("PREFIX ex: <{EX}> SELECT * WHERE {too_deep}");
+        let update =
+            format!("PREFIX ex: <{EX}> INSERT {{ <urn:m> <urn:r> <urn:x> }} WHERE {too_deep}");
+        let update_at_most = |pending: Option<&str>| {
+            let read = (MOST, None);
+            by_update(
+                &store,
+                scope,
+                &update,
+                pending,
+                read,
+                "ASK {}",
+                &mut Vec::new(),
+            )
+        };
+        let refusals = [
+            (
+                "the query alone",
+                by_query(&store, scope, &query, None, MOST),
+            ),
+            ("the update alone", update_at_most(None)),
+            ("the update staged", update_at_most(Some(&staged))),
+            (
+                "the query staged",
+                by_query(&store, scope, &query, Some(&staged), MOST),
+            ),
+        ];
+        for (route, refused) in refusals {
+            match refused {
+                Err(error) if aliases_nested(&error) => {}
+                other => wrong.push(format!("too deep, {reader}, {route}: {other:?}")),
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
 /// The pending state a `WHERE` reads after an earlier operation of its update is built and
