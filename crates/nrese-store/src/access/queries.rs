@@ -119,8 +119,17 @@ fn level(state: &AccessState, principal: &Principal, space: &str) -> Option<Leve
 
 /// Fails unless `text` parses as a SPARQL query or update; a prefix it doesn't declare
 /// means what `namespaces` bind it to. Parsed charged to `memory`: its refusal is the
-/// request's, whichever parse it ends.
+/// request's, whichever parse it ends. Once done, `memory`'s credit goes back to the server,
+/// which then holds nothing for the check through the write that follows.
 fn check(text: &str, namespaces: &NamespaceMap, memory: &Envelope) -> Result<(), AccessError> {
+    // Every reading's charge has dropped when `readings` returns.
+    let checked = readings(text, namespaces, memory);
+    memory.return_credit();
+    checked
+}
+
+/// [`check`]'s readings, the query's and then the update's, each charged on its own.
+fn readings(text: &str, namespaces: &NamespaceMap, memory: &Envelope) -> Result<(), AccessError> {
     // Each attempt is charged on its own, held while what it parsed is.
     let charge = || ParseCharge::on(memory);
     let first = charge();

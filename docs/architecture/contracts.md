@@ -53,17 +53,19 @@ sampled `MemoryWatch` are not exact pre-allocation admission. See [resource life
 
 **The budget's resolution.** Memory is charged ahead of its use in two places, so that a copy or a row doesn't charge
 every level one at a time: a grant's spare (`Grant`), and an envelope's credit at the server. Both are charged at every
-level above them while unused. At any moment, the server holds charged at most this much more than is in use:
+level above them while unused. Once the releases in progress have settled (a release reaches the credit whole and is
+trimmed to its cap after), the server holds charged at most this much more than is in use:
 - the spare of every live grant, which is at most a grant cap per envelope part (64 KiB, and no more than a 64th of the
   envelope's limit), shared among the part's workers;
 - plus every live envelope's credit, at most 64 KiB, and no more than a 65,536th of the server's limit.
 
-That sum is how early a request can be refused near a limit, and how far a recorded peak can exceed what was in use.
+That sum is how early a request can be refused near a limit. A recorded peak is a high-water mark of reservations:
+beyond that sum, it may hold a charge the envelope took and a level above then refused.
 A grant lives while its operator runs, or while its request's text is parsed: one grant a parse, given back when the
-parse ends. The number of parses at once is bounded only by the threads that parse: a query's and an update's run on
-the async runtime's blocking pool, and a saved query's check on its workers (one a core). The blocking pool holds at
-most 512 threads, tokio's default, not a setting of ours. So the parses at once hold at most 512 grant caps of spare,
-32 MiB, plus one cap a core, whatever the limits. No limit on requests in flight bounds it further.
+parse ends. The number of parses at once is bounded only by the threads that parse. A query and a saved query's check
+parse on the async runtime's workers, one a core; an update parses on its blocking pool, at most 512 threads. Both
+sizes are tokio's defaults, not settings of ours. So the parses at once hold at most one grant cap of spare a core
+plus 512, whatever the limits. No limit on requests in flight bounds it further.
 
 A parallel operator whose parts charge a query's budget runs them through `nrese_exec::parts::Parts`
 (`crates/nrese-exec/src/parts.rs`): grouped aggregation, the index join's chunks, a spatial filter's chunks, the
