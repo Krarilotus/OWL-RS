@@ -443,6 +443,7 @@ fn read(active: Active, reach: &mut Reach) {
 
 /// [`reach`] of `node`, standing `at`.
 fn reach_at(node: Node<'_>, at: At, dataset: &Dataset<'_>, reach: &mut Reach) {
+    use nrese_sparql_syntax::algebra::Expression;
     if reach.surely {
         return;
     }
@@ -450,13 +451,56 @@ fn reach_at(node: Node<'_>, at: At, dataset: &Dataset<'_>, reach: &mut Reach) {
         substituted: true,
         ..at
     };
-    match node {
-        Node::Pattern(GraphPattern::Bgp { patterns }) if !patterns.is_empty() => {
-            read(at.active, reach)
+    // Every pattern and expression is named, none by a wildcard: one added to the algebra
+    // fails to compile here until its reading is decided, never counts as reading nothing.
+    let pattern = match node {
+        Node::Pattern(pattern) => pattern,
+        Node::Expression(Expression::Exists(pattern)) => {
+            reach_at(Node::Pattern(pattern), substituted, dataset, reach);
+            return;
         }
-        Node::Pattern(GraphPattern::Path { .. }) => read(at.active, reach),
-        Node::Pattern(GraphPattern::Service { .. }) => {}
-        Node::Pattern(GraphPattern::Graph { name, inner, .. }) => {
+        // Terms and operators read no data; their operands are walked.
+        Node::Expression(
+            expression @ (Expression::NamedNode(_)
+            | Expression::Literal(_)
+            | Expression::Variable(_)
+            | Expression::Bound(_)
+            | Expression::Or(..)
+            | Expression::And(..)
+            | Expression::Equal(..)
+            | Expression::SameTerm(..)
+            | Expression::Greater(..)
+            | Expression::GreaterOrEqual(..)
+            | Expression::Less(..)
+            | Expression::LessOrEqual(..)
+            | Expression::In(..)
+            | Expression::Add(..)
+            | Expression::Subtract(..)
+            | Expression::Multiply(..)
+            | Expression::Divide(..)
+            | Expression::UnaryPlus(..)
+            | Expression::UnaryMinus(..)
+            | Expression::Not(..)
+            | Expression::If(..)
+            | Expression::Coalesce(..)
+            | Expression::FunctionCall(..)),
+        ) => {
+            expression.each_child(&mut |child| reach_at(child, at, dataset, reach));
+            return;
+        }
+    };
+    match pattern {
+        GraphPattern::Bgp { patterns } => {
+            if !patterns.is_empty() {
+                read(at.active, reach);
+            }
+        }
+        GraphPattern::Path { .. } => read(at.active, reach),
+        // Constants only.
+        GraphPattern::Values { .. } => {}
+        // Another endpoint's graphs, the store's never.
+        GraphPattern::Service { .. } => {}
+        GraphPattern::Graph { name, inner, .. } => {
             let active = match name {
                 // The alias too: its class's representative may be another graph.
                 NamedNodePattern::NamedNode(_) if dataset.canonical => Active::Maybe,
@@ -475,18 +519,24 @@ fn reach_at(node: Node<'_>, at: At, dataset: &Dataset<'_>, reach: &mut Reach) {
             };
             reach_at(Node::Pattern(inner), At { active, ..at }, dataset, reach);
         }
-        Node::Pattern(GraphPattern::Lateral { left, right }) => {
+        GraphPattern::Lateral { left, right } => {
             reach_at(Node::Pattern(left), at, dataset, reach);
             reach_at(Node::Pattern(right), substituted, dataset, reach);
         }
-        Node::Expression(nrese_sparql_syntax::algebra::Expression::Exists(pattern)) => {
-            reach_at(Node::Pattern(pattern), substituted, dataset, reach);
-        }
-        Node::Pattern(pattern) => {
+        // They read in the graph active where they stand, through their children.
+        GraphPattern::Join { .. }
+        | GraphPattern::LeftJoin { .. }
+        | GraphPattern::Filter { .. }
+        | GraphPattern::Union { .. }
+        | GraphPattern::Extend { .. }
+        | GraphPattern::Minus { .. }
+        | GraphPattern::OrderBy { .. }
+        | GraphPattern::Project { .. }
+        | GraphPattern::Distinct { .. }
+        | GraphPattern::Reduced { .. }
+        | GraphPattern::Slice { .. }
+        | GraphPattern::Group { .. } => {
             pattern.each_child(&mut |child| reach_at(child, at, dataset, reach));
-        }
-        Node::Expression(expression) => {
-            expression.each_child(&mut |child| reach_at(child, at, dataset, reach));
         }
     }
 }
