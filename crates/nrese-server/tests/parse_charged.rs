@@ -549,6 +549,27 @@ fn writes_are_not_held_to_the_request_s_memory_limit() {
     assert!(left.contains("false") && peak > LIMIT, "{held}");
 }
 
+/// Spec: what an update copies is not held to the request's memory limit, as its writes
+/// aren't. An `ADD` whose source holds more than the limit is done within it.
+#[test]
+fn transfers_are_not_held_to_the_request_s_memory_limit() {
+    let object = format!("\"{}\"", "o".repeat(64));
+    let triples = each(100_000, |i| format!("<http://e/s{i}> {P} {object} ."), "\n");
+    let statements = "/repositories/nrese/statements";
+    let nt = Some("application/n-triples");
+    let limited = server(Some(LIMIT), ROOM);
+    limited.ready(&[call_to(Method::POST, statements, nt, triples)]);
+    let add = "ADD DEFAULT TO <http://e/g>";
+    let (added, detail) = limited.send(&call(Method::POST, "/update", UPDATE, add));
+    let copied = "ASK { GRAPH <http://e/g> { <http://e/s99999> ?p ?o } }";
+    let (_, there) = limited.send(&call(Method::POST, "/query", QUERY, copied));
+    let seen = format!(
+        "{added} {}; {there}",
+        detail.chars().take(200).collect::<String>()
+    );
+    assert!(added.is_success() && there.contains("true"), "{seen}");
+}
+
 /// Spec: an update's `WHERE` is held to the request's memory limit, as a query's pattern is.
 /// One whose text fits but whose solutions hold more than the limit is refused as too large
 /// and writes nothing; with room it is done; the server goes on answering.
