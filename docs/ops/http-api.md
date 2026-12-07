@@ -297,7 +297,7 @@ Shapes are stored like any graph, with `PUT /dataset/data?graph=<the shapes grap
 
 The answer is the validation report, with status 200 whether the data conforms or not. A validation changes nothing, and a report that doesn't conform rejects no write. The report comes in two forms.
 - `text/turtle` by default, or any other graph format: the `sh:ValidationReport` graph;
-- `application/json`: `conforms`, `revision`, `shapes` (how many were used; 0 means no shapes were found) and `results`, each with `focusNode`, `resultPath`, `value`, `sourceShape`, `sourceConstraintComponent`, `resultSeverity` and `resultMessage`.
+- `application/json`: `conforms`, `revision`, `shapes` (how many were used; 0 means no shapes were found) and `results`, each with `focusNode`, `resultPath`, `value`, `sourceShape`, `sourceConstraintComponent`, `resultSeverity`, `resultMessage` (each message's text) and `resultMessageLanguage` (each message's language tag at the same position, `null` for a message without one).
 
 Ill-formed shapes are 400, naming the shape and the parameter.
 
@@ -587,7 +587,8 @@ has status 400 and content type `application/problem+json`.
         "sourceShape": "http://example.org/PersonName",
         "sourceConstraintComponent": "http://www.w3.org/ns/shacl#MinCountConstraintComponent",
         "resultSeverity": "http://www.w3.org/ns/shacl#Violation",
-        "resultMessage": ["a person needs a name"]
+        "resultMessage": ["a person needs a name"],
+        "resultMessageLanguage": [null]
       }
     ],
     "results_omitted": 0,

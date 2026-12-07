@@ -172,7 +172,7 @@ struct ResultJson<'a>(&'a ShaclResultText);
 impl Serialize for ResultJson<'_> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         let result = self.0;
-        let mut out = serializer.serialize_struct("ShaclResult", 7)?;
+        let mut out = serializer.serialize_struct("ShaclResult", 8)?;
         out.serialize_field("focusNode", &result.focus_node)?;
         out.serialize_field("resultPath", &result.path)?;
         out.serialize_field("value", &result.value)?;
@@ -180,6 +180,7 @@ impl Serialize for ResultJson<'_> {
         out.serialize_field("sourceConstraintComponent", &result.component)?;
         out.serialize_field("resultSeverity", &result.severity)?;
         out.serialize_field("resultMessage", &result.messages)?;
+        out.serialize_field("resultMessageLanguage", &result.message_languages)?;
         out.end()
     }
 }
