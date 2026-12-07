@@ -385,6 +385,95 @@ ex:B rdfs:subClassOf [ a owl:Restriction ; owl:onProperty ex:r2 ; owl:someValues
 [ a owl:Restriction ; owl:onProperty ex:r3 ; owl:someValuesFrom ex:C ] rdfs:subClassOf ex:D .
 "#;
 
+/// An EL ontology whose role hierarchy meets OWL 2 DL's global restrictions
+/// (*Structural Specification* §11.2): `m ∘ k ⊑ u`, `n ⊑ m`, `v ∘ j ⊑ n`, `w ⊑ v`,
+/// `u ∘ i ⊑ w`. The chains need `m, k < u`, `v, j < n` and `u, i < w`, a strict order, and
+/// no property is below one it must precede. The engines' automata also order each plain
+/// inclusion (`n < m`, `w < v`, after Horrocks, Kutz and Sattler), which closes the cycle
+/// `u, m, n, v, w`: they leave out what needs `u`'s automaton.
+const OUTSIDE_REGULAR_CLASS: &str = r#"
+@prefix ex: <http://example.com/> .
+@prefix owl: <http://www.w3.org/2002/07/owl#> .
+@prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .
+ex:u a owl:ObjectProperty . ex:m a owl:ObjectProperty . ex:n a owl:ObjectProperty .
+ex:v a owl:ObjectProperty . ex:w a owl:ObjectProperty .
+ex:i a owl:ObjectProperty . ex:j a owl:ObjectProperty . ex:k a owl:ObjectProperty .
+ex:u owl:propertyChainAxiom ( ex:m ex:k ) .
+ex:n rdfs:subPropertyOf ex:m ; owl:propertyChainAxiom ( ex:v ex:j ) .
+ex:w rdfs:subPropertyOf ex:v ; owl:propertyChainAxiom ( ex:u ex:i ) .
+ex:A a owl:Class . ex:B a owl:Class . ex:D a owl:Class .
+ex:A rdfs:subClassOf [ a owl:Restriction ; owl:onProperty ex:u ; owl:someValuesFrom ex:B ] .
+[ a owl:Restriction ; owl:onProperty ex:u ; owl:someValuesFrom ex:B ] rdfs:subClassOf ex:D .
+"#;
+
+/// Spec: an input within OWL 2 DL's global restrictions (§11.2) that only the engines'
+/// own role order excludes is answered by the EL classifier, and its record names that
+/// cause as the engine's: it neither calls the input an irregular role hierarchy nor says
+/// it breaks the global restrictions or lies outside OWL 2 DL, in the header, the JSON or
+/// the N-Triples form's comment line. Under `dl-part` the DL
+/// engines name what they left out: their role automaton, and no reader diagnostic (the
+/// reader finds the hierarchy within §11.2).
+#[tokio::test]
+async fn an_answer_outside_the_engines_regular_class_names_that_cause()
+-> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("regular-class.ttl");
+    std::fs::write(&path, OUTSIDE_REGULAR_CLASS)?;
+    let mut dl_part = StoreConfig::in_memory().with_ontology(&path);
+    dl_part.dl.outside_profile = nrese_store::OutsideProfile::DlPart;
+    let engines =
+        test_app_with_store_config(dl_part, PolicyConfig::default(), ReasonerConfig::default())?;
+    let response = engines.oneshot(get("application/json")?).await?;
+    let json: serde_json::Value = serde_json::from_str(&body_text(response).await?)?;
+    let left_out = json["incomplete"].to_string();
+    assert!(
+        left_out.contains("axioms left out: ") && !left_out.contains("reader diagnostics"),
+        "setup: {json}"
+    );
+    let app = test_app_with_store_config(
+        StoreConfig::in_memory().with_ontology(path),
+        PolicyConfig::default(),
+        ReasonerConfig::default(),
+    )?;
+    let response = app.clone().oneshot(get("application/json")?).await?;
+    let header = response
+        .headers()
+        .get("nrese-completeness")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or_default()
+        .to_owned();
+    let json: serde_json::Value = serde_json::from_str(&body_text(response).await?)?;
+    let triples = body_text(app.oneshot(get("application/n-triples")?).await?).await?;
+    let comment = triples.lines().next().unwrap_or_default().to_owned();
+    let pairs: Vec<(String, String)> = serde_json::from_value(json["subsumptions"].clone())?;
+    let a_under_d = (
+        "http://example.com/A".to_owned(),
+        "http://example.com/D".to_owned(),
+    );
+    assert!(
+        json["engine"] == "el" && pairs.contains(&a_under_d),
+        "{json}"
+    );
+    let record = json["outside_profile"].to_string();
+    let wrong: Vec<&str> = [
+        "irregular role hierarchy",
+        "breaks OWL 2 DL's global restrictions",
+        "Outside OWL 2 DL",
+    ]
+    .into_iter()
+    .filter(|claim| header.contains(claim) || record.contains(claim) || comment.contains(claim))
+    .collect();
+    assert!(
+        wrong.is_empty()
+            && json["outside_profile"]["what"]
+                .to_string()
+                .contains("engine")
+            && comment.starts_with('#'),
+        "claims {wrong:?}; header {header:?}; record {record}; comment {comment:?}"
+    );
+    Ok(())
+}
+
 /// The EL classifier's answer on an input outside OWL 2 DL says so in every form: the
 /// header names what is outside and the procedure, the JSON carries the record with its
 /// two texts, and the N-Triples form starts with a comment line saying both. Without a
