@@ -606,12 +606,12 @@ mod tests {
         assert!(nodes > 40, "the whole tree was walked: {nodes} nodes");
     }
 
-    /// Spec: what a copy of a node takes counts the names and IRIs the node holds itself:
-    /// a custom function's and a custom aggregate's IRI, the variables a projection, an
-    /// extension, a grouping, an aggregate and a `VALUES` name, the graph and the endpoint a
-    /// pattern names, and the steps of a path.
+    /// Spec: what a copy of a node takes in full counts the names and IRIs the node holds
+    /// itself: a custom function's and a custom aggregate's IRI, the variables a projection,
+    /// an extension, a grouping, an aggregate and a `VALUES` name, the graph and the endpoint
+    /// a pattern names, and the steps of a path.
     #[test]
-    fn a_node_s_own_bytes_count_the_names_it_holds() {
+    fn a_node_s_own_bytes_in_full_count_the_names_it_holds() {
         let long = "n".repeat(1 << 12);
         let iri = format!("<urn:{long}>");
         let var = format!("?{long}");
@@ -676,7 +676,7 @@ mod tests {
             };
             let mut found = None;
             pattern.find(&mut |node| {
-                found = holds(&node).then(|| node.own_bytes());
+                found = holds(&node).then(|| node.own_bytes_in_full());
                 found.is_some()
             });
             let own = found.unwrap_or_else(|| panic!("{holder} in {pattern:?}"));

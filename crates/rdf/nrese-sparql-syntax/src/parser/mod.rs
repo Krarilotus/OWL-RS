@@ -258,6 +258,14 @@ pub struct SparqlSyntaxError {
     aliases: bool,
 }
 
+// Every `Result` the parser returns is at least this large: an error that keeps the size it
+// had before a `HAVING`'s aliases could be refused.
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(
+    size_of::<SparqlSyntaxError>() <= 72,
+    "SparqlSyntaxError grew, and every parse result with it"
+);
+
 impl SparqlSyntaxError {
     pub(crate) fn new(message: impl Into<String>, location: Option<TextPosition>) -> Self {
         Self {
