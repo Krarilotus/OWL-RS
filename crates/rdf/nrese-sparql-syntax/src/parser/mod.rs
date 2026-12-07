@@ -530,7 +530,9 @@ impl<'a> Parser<'a> {
     }
 
     /// `value`'s hash, keyed for this attempt: the hash of a variable or an aggregate in a
-    /// table of hashes ([`VariableHashes`], [`Aggregates`]).
+    /// table of hashes ([`VariableHashes`], [`Aggregates`]). Inlined at each call: taken out
+    /// of line, its call per aggregate measured dearer than the hashing around it.
+    #[inline(always)]
     fn hash(&self, value: &impl std::hash::Hash) -> u64 {
         use std::hash::BuildHasher as _;
         self.hasher
@@ -558,17 +560,28 @@ impl<'a> Parser<'a> {
 
     /// Charges a copy of `bytes` the parse is about to hold, twice over for its growth
     /// ([`SparqlParser::charged`]); a refusal ends the parse.
+    #[inline]
     pub(crate) fn charge(&self, bytes: usize) -> ParseResult<()> {
         let Some(charge) = &self.options.charge else {
             return Ok(());
         };
         let bytes = bytes.saturating_mul(2);
-        charge.take(bytes).map_err(|refused| SparqlSyntaxError {
-            location: Some(self.position(self.pos)),
-            ..SparqlSyntaxError::refused(refused)
-        })?;
+        if let Err(refused) = charge.take(bytes) {
+            return Err(self.refusal(refused));
+        }
         self.charged.set(self.charged.get() + bytes);
         Ok(())
+    }
+
+    /// The error a refused charge ends the parse with, at the parse's position, built out of
+    /// the charging path.
+    #[cold]
+    #[inline(never)]
+    fn refusal(&self, refused: Refused) -> SparqlSyntaxError {
+        SparqlSyntaxError {
+            location: Some(self.position(self.pos)),
+            ..SparqlSyntaxError::refused(refused)
+        }
     }
 
     /// The room a hash table of `len` entries of `entry` bytes, sized for `capacity`, is to

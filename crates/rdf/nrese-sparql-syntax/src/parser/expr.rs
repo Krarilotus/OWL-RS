@@ -7,7 +7,7 @@
 
 use nrese_rdf::{NamedNode, Variable};
 
-use super::{Aggregates, ParseResult, Parser, SCANNED};
+use super::{Aggregates, ParseResult, Parser, SCANNED, SparqlSyntaxError};
 use crate::algebra::{AggregateExpression, AggregateFunction, Expression, Function};
 
 /// How many arguments a built-in function takes.
@@ -558,17 +558,15 @@ impl<'a> Parser<'a> {
     }
 
     /// The variable for `aggregate` in the query being read: an equal aggregate
-    /// shares one, its copy charged before it is made.
+    /// shares one, its copy charged before it is made. Here an equal one is found; a new
+    /// one is added out of line ([`Self::add_aggregate`]), so finding one stays short.
     fn register_aggregate(
         &mut self,
         aggregate: AggregateExpression,
         at: usize,
     ) -> ParseResult<Expression> {
         if !self.aggregates_allowed || self.open_queries == 0 {
-            return Err(self.error_at(
-                at,
-                "an aggregate may only stand in SELECT, HAVING and ORDER BY",
-            ));
+            return Err(self.misplaced_aggregate(at));
         }
         let query = self.open_queries;
         let aggregates = match self.aggregates.last() {
@@ -592,6 +590,32 @@ impl<'a> Parser<'a> {
             self.charge(variable.as_str().len())?;
             return Ok(variable.clone().into());
         }
+        self.add_aggregate(aggregate, query, hash)
+    }
+
+    /// The error of an aggregate outside `SELECT`, `HAVING` and `ORDER BY`, built out of
+    /// the path that registers one.
+    #[cold]
+    #[inline(never)]
+    fn misplaced_aggregate(&self, at: usize) -> SparqlSyntaxError {
+        self.error_at(
+            at,
+            "an aggregate may only stand in SELECT, HAVING and ORDER BY",
+        )
+    }
+
+    /// `aggregate`, equal to none of query `query`'s, added with a fresh variable; `hash` is
+    /// its hash if its query's list was searched by hash.
+    fn add_aggregate(
+        &mut self,
+        aggregate: AggregateExpression,
+        query: usize,
+        hash: Option<u64>,
+    ) -> ParseResult<Expression> {
+        let aggregates = match self.aggregates.last() {
+            Some((of, aggregates)) if *of == query => Some(&**aggregates),
+            _ => None,
+        };
         // A list this aggregate makes outgrow the scan is indexed: each aggregate's hash.
         let mut hashes = smallvec::SmallVec::<[u64; SCANNED + 1]>::new();
         let more = match (aggregates, hash) {
