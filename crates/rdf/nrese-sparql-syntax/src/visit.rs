@@ -503,4 +503,82 @@ mod tests {
         }
         assert!(nodes > 40, "the whole tree was walked: {nodes} nodes");
     }
+
+    /// Spec: what a copy of a node takes counts the names and IRIs the node holds itself:
+    /// a custom function's and a custom aggregate's IRI, the variables a projection, an
+    /// extension, a grouping, an aggregate and a `VALUES` name, the graph and the endpoint a
+    /// pattern names, and the steps of a path.
+    #[test]
+    fn a_node_s_own_bytes_count_the_names_it_holds() {
+        let long = "n".repeat(1 << 12);
+        let iri = format!("<urn:{long}>");
+        let var = format!("?{long}");
+        type Holds = fn(&Node<'_>) -> bool;
+        let custom: Holds = |n| matches!(n, Node::Expression(Expression::FunctionCall(..)));
+        let project: Holds = |n| matches!(n, Node::Pattern(GraphPattern::Project { .. }));
+        let extend: Holds = |n| matches!(n, Node::Pattern(GraphPattern::Extend { .. }));
+        let group: Holds = |n| matches!(n, Node::Pattern(GraphPattern::Group { .. }));
+        let values: Holds = |n| matches!(n, Node::Pattern(GraphPattern::Values { .. }));
+        let graph: Holds = |n| matches!(n, Node::Pattern(GraphPattern::Graph { .. }));
+        let service: Holds = |n| matches!(n, Node::Pattern(GraphPattern::Service { .. }));
+        let path: Holds = |n| matches!(n, Node::Pattern(GraphPattern::Path { .. }));
+        let cases = [
+            (
+                "a custom function",
+                custom,
+                format!("SELECT * {{ BIND({iri}(1) AS ?y) }}"),
+            ),
+            (
+                "a projection",
+                project,
+                format!("SELECT {var} {{ {var} <urn:p> 1 }}"),
+            ),
+            (
+                "an extension",
+                extend,
+                format!("SELECT * {{ BIND(1 AS {var}) }}"),
+            ),
+            (
+                "a grouping",
+                group,
+                format!("SELECT {var} {{ {var} <urn:p> 1 }} GROUP BY {var}"),
+            ),
+            (
+                "an aggregate",
+                group,
+                format!("SELECT (<urn:a{long}>(?o) AS ?c) {{ ?s <urn:p> ?o }}"),
+            ),
+            (
+                "a VALUES",
+                values,
+                format!("SELECT * {{ VALUES {var} {{ 1 }} }}"),
+            ),
+            (
+                "a graph",
+                graph,
+                format!("SELECT * {{ GRAPH {iri} {{ ?s ?p ?o }} }}"),
+            ),
+            (
+                "an endpoint",
+                service,
+                format!("SELECT * {{ SERVICE {iri} {{ ?s ?p ?o }} }}"),
+            ),
+            ("a path", path, format!("SELECT * {{ ?s {iri}+ ?o }}")),
+        ];
+        let parser = SparqlParser::new().with_custom_aggregate_function(
+            crate::term::NamedNode::new_unchecked(format!("urn:a{long}")),
+        );
+        for (holder, holds, text) in cases {
+            let Query::Select { pattern, .. } = parser.parse_query(&text).unwrap() else {
+                unreachable!()
+            };
+            let mut found = None;
+            pattern.find(&mut |node| {
+                found = holds(&node).then(|| node.own_bytes());
+                found.is_some()
+            });
+            let own = found.unwrap_or_else(|| panic!("{holder} in {pattern:?}"));
+            assert!(own >= long.len(), "SPEC {holder}: {own}");
+        }
+    }
 }
