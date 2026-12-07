@@ -47,6 +47,50 @@ pub(crate) fn fmt_variable(v: &Variable, f: &mut Formatter<'_>) -> fmt::Result {
     f.write_str(v.as_str())
 }
 
+/// What `write` writes, at most `limit` bytes of it, cut on a character boundary and marked
+/// with `…` where it was cut. Writing stops at the cut and nothing is held on the way, so an
+/// excerpt of a term as long as the request costs no more than `limit` bytes.
+pub(crate) fn fmt_excerpt(
+    f: &mut Formatter<'_>,
+    limit: usize,
+    write: impl Fn(&mut Formatter<'_>) -> fmt::Result,
+) -> fmt::Result {
+    struct Shown<W>(W);
+    impl<W: Fn(&mut Formatter<'_>) -> fmt::Result> Display for Shown<W> {
+        fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+            (self.0)(f)
+        }
+    }
+    /// Passes text on to `out` until `room` bytes are written; past that, the cut.
+    struct Bounded<'f, 'a> {
+        out: &'f mut Formatter<'a>,
+        room: usize,
+        cut: bool,
+    }
+    impl fmt::Write for Bounded<'_, '_> {
+        fn write_str(&mut self, s: &str) -> fmt::Result {
+            if s.len() <= self.room {
+                self.room -= s.len();
+                return self.out.write_str(s);
+            }
+            self.out.write_str(&s[..s.floor_char_boundary(self.room)])?;
+            self.cut = true;
+            Err(fmt::Error)
+        }
+    }
+    let mut bounded = Bounded {
+        out: f,
+        room: limit,
+        cut: false,
+    };
+    let written = fmt::write(&mut bounded, format_args!("{}", Shown(write)));
+    let cut = bounded.cut;
+    match written {
+        Err(fmt::Error) if cut => f.write_str("…"),
+        written => written,
+    }
+}
+
 pub(crate) fn fmt_term(term: &Term, f: &mut Formatter<'_>) -> fmt::Result {
     match term {
         Term::Literal(l) => fmt_literal(l, f),
