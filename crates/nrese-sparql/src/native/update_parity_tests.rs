@@ -1,8 +1,9 @@
 //! Spec: an update's `WHERE` is charged as the same pattern is in a query, no more and no less
 //! (`crate::compat`, module docs). Measured around evaluation alone, on a budget of its own,
 //! the update holds no more beyond its charge than the query does for the same text with the
-//! result cache off; and the nested shape of `EXISTS` aliases is refused by the
-//! parse's charge through an update as through a query, holding no more than it charged.
+//! result cache off, its pattern as written and beside an open triple term; and the nested
+//! shape of `EXISTS` aliases is refused by the parse's charge through an update as
+//! through a query, holding no more than it charged.
 //! Under this test binary's counting allocator ([`nrese_exec::measure`]).
 
 use std::sync::{Arc, Mutex};
@@ -44,17 +45,26 @@ impl Charge for Charged {
     }
 }
 
-/// A query whose `HAVING` reads a chain of `SELECT` aliases.
-fn having_on_aliases() -> String {
+/// A query whose `HAVING` reads a chain of `SELECT` aliases, its pattern `edges`.
+fn having_on_aliases(edges: &str) -> String {
     let aliases: String = (1..=16)
         .map(|i| format!(" (CONCAT(?a{0}, ?a{0}) AS ?a{1})", i - 1, i))
         .collect();
     format!(
-        "SELECT ?x (\"{}\" AS ?a0){aliases} WHERE {{ ?x <http://example.org/p> ?y }} \
-         GROUP BY ?x HAVING (?a16 = \"\")",
+        "SELECT ?x (\"{}\" AS ?a0){aliases} WHERE {{ {edges} }} GROUP BY ?x HAVING (?a16 = \"\")",
         "a".repeat(1_024)
     )
 }
+
+/// The cases: the pattern as written, and beside an open triple term, which both routes
+/// rewrite before the optimiser reads it.
+const EDGES: [(&str, &str); 2] = [
+    ("", "?x <http://example.org/p> ?y"),
+    (
+        ", beside a triple term",
+        "?x <http://example.org/p> ?y . ?x <http://example.org/q> <<( ?x <http://example.org/p> ?y )>>",
+    ),
+];
 
 /// `query` as an update's `WHERE`.
 fn as_update(query: &str) -> String {
@@ -141,37 +151,39 @@ fn an_update_s_where_holds_no_more_beyond_its_charge_than_the_query() {
         ..EngineConfig::default()
     })
     .unwrap();
-    let text = having_on_aliases();
-    let free = Envelope::unlimited();
-    let query = crate::compat::parse_query_charged(&text, None, Charged::on(&free)).unwrap();
-    let held = Charged::on(&free);
-    let update = crate::compat::parse_update_charged(
-        &as_update(&text),
-        std::iter::empty(),
-        Arc::clone(&held) as _,
-    )
-    .unwrap();
-    let cache = Arc::new(ResultCache::new(1 << 30));
-    let off = query_route(&engine, &query, None);
-    let on = query_route(&engine, &query, Some(&cache));
-    let updated = update_route(&engine, &update);
-    // The figures, for the report (run with --nocapture).
-    for (route, f) in [
-        ("query, cache off", off),
-        ("query, cache on", on),
-        ("update", updated),
-    ] {
-        eprintln!(
-            "measured: {route}: held {}, charged {}, beyond its charge {}",
-            f.held, f.charged, f.beyond
+    for (case, edges) in EDGES {
+        let text = having_on_aliases(edges);
+        let free = Envelope::unlimited();
+        let query = crate::compat::parse_query_charged(&text, None, Charged::on(&free)).unwrap();
+        let held = Charged::on(&free);
+        let update = crate::compat::parse_update_charged(
+            &as_update(&text),
+            std::iter::empty(),
+            Arc::clone(&held) as _,
+        )
+        .unwrap();
+        let cache = Arc::new(ResultCache::new(1 << 30));
+        let off = query_route(&engine, &query, None);
+        let on = query_route(&engine, &query, Some(&cache));
+        let updated = update_route(&engine, &update);
+        // The figures, for the report (run with --nocapture).
+        for (route, f) in [
+            ("query, cache off", off),
+            ("query, cache on", on),
+            ("update", updated),
+        ] {
+            eprintln!(
+                "measured: {route}{case}: held {}, charged {}, beyond its charge {}",
+                f.held, f.charged, f.beyond
+            );
+        }
+        assert!(
+            updated.beyond <= off.beyond + MACHINERY,
+            "the update{case} holds {} beyond its charge, the query {}",
+            updated.beyond,
+            off.beyond
         );
     }
-    assert!(
-        updated.beyond <= off.beyond + MACHINERY,
-        "the update holds {} beyond its charge, the query {}",
-        updated.beyond,
-        off.beyond
-    );
 }
 
 /// Grouped queries `n` deep, each the next one's alias inside `EXISTS`, with a `HAVING` on
