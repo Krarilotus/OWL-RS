@@ -344,8 +344,7 @@ leave something out.
   `:x a :A`) gives no row for `?x :d ?v`, where `(:x, "1")` follows. With
   `reasoner.ql_consistency = "on"` the read is told `complete`; by default it is `sound-only`,
   for the consistency check being off. A fix is planned for 1.5.2.
-- Some texts follow the order the data was loaded in. `print-query`'s refusal names whichever
-  functional property got the lower internal id. With `reasoner.ql_consistency = "on"`, the
+- Some texts follow the order the data was loaded in. With `reasoner.ql_consistency = "on"`, the
   reason for an unresolved `owl:imports` names one import, and with two, load order decides
   which; a blank-node import is named, there and in the undecided report (`/readyz`, `/info`,
   the operator API), by a label that differs from load to load.

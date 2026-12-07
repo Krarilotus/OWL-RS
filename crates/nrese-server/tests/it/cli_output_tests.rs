@@ -245,10 +245,10 @@ fn ql_print_query_over_rdfs_reports_owl2_rl() -> Result<(), Box<dyn std::error::
     Ok(())
 }
 
-/// Spec: where several axioms each give `print-query` a reason for one choice, the reason it
-/// gives is the same in every load order: two functional properties, each making equality
-/// inexpressible, loaded in either order into a store of their own, give the same reasons on
-/// standard error.
+/// Spec (`nrese_sparql::ql::print`'s module doc: "Where several axioms each give a reason for
+/// one choice …, the reason given is … the same in every load order"): two functional
+/// properties, each making equality inexpressible, loaded in either order into a store of
+/// their own, give `print-query` the same reasons on standard error.
 #[test]
 fn print_query_reasons_are_the_same_in_every_load_order() -> Result<(), Box<dyn std::error::Error>>
 {
