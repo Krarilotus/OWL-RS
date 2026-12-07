@@ -368,6 +368,11 @@ pub(crate) fn refused_or(error: StoreError, otherwise: fn(String) -> ApiError) -
                 "{error} (budgets.query_memory, NRESE_MAX_QUERY_MEMORY_BYTES)"
             ))
         }
+        // A budget's refusal because the process's memory couldn't be read: the server's
+        // fault, never the client's (with or without its amounts).
+        error if error.memory_refusal().is_some_and(|refused| refused.unread) => {
+            ApiError::internal(error.to_string())
+        }
         error => otherwise(error.to_string()),
     }
 }

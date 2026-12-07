@@ -758,7 +758,10 @@ pub async fn rematerialise(
             .store()
             .rematerialise_recording(program, nrese_reasoner::eval::NEVER, publication)
             .map(|report| Json(ReasoningRun::from(&report)))
-            .map_err(|error| ApiError::internal(error.to_string()))
+            .map_err(|error| {
+                super::sparql::memory_stopped(&error)
+                    .unwrap_or_else(|| ApiError::internal(error.to_string()))
+            })
     })
     .await)
 }
@@ -976,9 +979,16 @@ pub async fn import(
                 }
                 ImportIssue::Load(_) => after_load(load, "send", None)
                     .map_or_else(super::effect::unknown, ApiError::internal),
-                ImportIssue::Settle { revision, error } => ApiError::internal(format!(
-                    "the load completed at published revision {revision}. Reasoning failed: {error}. Don't send it again."
-                )),
+                ImportIssue::Settle { revision, error } => {
+                    match (load.revision(), super::sparql::memory_stopped(error)) {
+                        // A load that published nothing, whose reasoning the process's
+                        // memory stopped: answered as the stop; the import may be sent again.
+                        (None, Some(stopped)) => stopped,
+                        _ => ApiError::internal(format!(
+                            "the load completed at published revision {revision}. Reasoning failed: {error}. Don't send it again."
+                        )),
+                    }
+                }
             };
             error.render(Some(PublicationEffect::Import(load)))
         }
