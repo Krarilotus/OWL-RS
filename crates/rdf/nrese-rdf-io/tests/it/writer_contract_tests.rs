@@ -5,13 +5,16 @@
 //! - a serializer that failed never finishes a document as if complete (the serializer's
 //!   documented contract);
 //! - a `VERSION` label is one string (RDF 1.2 Turtle and N-Triples `versionDirective`:
-//!   `'VERSION' STRING_LITERAL_QUOTE`, escapes as `ECHAR`), never statements.
+//!   `'VERSION' STRING_LITERAL_QUOTE`, escapes as `ECHAR`), never statements;
+//! - a document an N3 writer finishes reads back as N3 with the same statements. N3 has no
+//!   form for a triple term (the N3 group's grammar has none), so a statement holding one is
+//!   one the format can't hold.
 //!
 //! Each table checks every row and reports all that fail (`crate::table`).
 
 use std::io::{self, Write};
 
-use nrese_rdf::{BaseDirection, GraphName, Literal, NamedNode, Quad, Term};
+use nrese_rdf::{BaseDirection, GraphName, Literal, NamedNode, Quad, Term, Triple};
 use nrese_rdf_io::n3::{N3Parser, N3Serializer};
 use nrese_rdf_io::{RdfFormat, RdfParser, RdfSerializer};
 
@@ -23,6 +26,51 @@ fn iri(text: &str) -> NamedNode {
 
 fn triple(s: &str, p: &str, o: impl Into<Term>) -> Quad {
     Quad::new(iri(s), iri(p), o, GraphName::DefaultGraph)
+}
+
+/// The triple term `<<( urn:a urn:b o )>>`.
+fn triple_term(o: impl Into<Term>) -> Term {
+    Triple::new(iri("urn:a"), iri("urn:b"), o).into()
+}
+
+#[test]
+fn a_document_the_n3_serializer_finishes_reads_back_as_the_same_statements() {
+    let mut table = Table::default();
+    // (guard, label, statement): a statement without a triple term was written right already.
+    for (guard, name, quad) in [
+        (
+            true,
+            "no triple term",
+            triple("urn:s", "urn:p", iri("urn:o")),
+        ),
+        (
+            false,
+            "a triple term",
+            triple("urn:s", "urn:p", triple_term(iri("urn:c"))),
+        ),
+        (
+            false,
+            "a nested triple term",
+            triple("urn:s", "urn:p", triple_term(triple_term(iri("urn:c")))),
+        ),
+    ] {
+        let mut serializer = N3Serializer::new();
+        serializer.serialize_quad(quad.clone());
+        // Refusing the statement keeps the contract; a document finished must read back.
+        let outcome = match serializer.finish(Vec::new()) {
+            Err(_) => Ok(()),
+            Ok(document) => N3Parser::new()
+                .for_slice(&document)
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|e| format!("{e} reading {}", String::from_utf8_lossy(&document)))
+                .and_then(|read| {
+                    let read: Vec<_> = read.into_iter().map(|q| q.into_quad().ok()).collect();
+                    same(read, vec![Some(quad)])
+                }),
+        };
+        table.row(guard, name, outcome);
+    }
+    table.done();
 }
 
 #[test]
@@ -108,6 +156,10 @@ fn a_statement_the_format_cant_hold_ends_the_document() {
         (
             RdfFormat::Turtle,
             Quad::new(iri("urn:s"), iri("urn:p"), iri("urn:o"), iri("urn:g")),
+        ),
+        (
+            RdfFormat::N3,
+            triple("urn:s", "urn:p", triple_term(iri("urn:c"))),
         ),
     ] {
         let mut serializer = RdfSerializer::from_format(format).for_writer(Vec::new());
