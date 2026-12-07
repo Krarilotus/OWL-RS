@@ -1398,7 +1398,7 @@ guards = ["canonicalisation without factorial branching"]
 [[case]]
 name = "mem-load-2g"
 area = "memory"
-what = "a 10 M-statement bulk load in a 2 GiB container, spilling past a 256 MiB budget"
+what = "a 10 M-statement bulk load into memory in a 2 GiB container: its 256 MiB budget has no effect without a store on disk, so nothing spills (mem-load-2g-spill spills)"
 semantics = "none"
 data = "entities entities=2500000"
 args = []
@@ -1414,7 +1414,7 @@ repeat = 4
 [[case]]
 name = "mem-load-20m-2g"
 area = "memory"
-what = "a 20 M-statement load in 2 GiB with a 512 MiB budget: the dictionary isn't under the budget (the frontier)"
+what = "a 20 M-statement load into memory in 2 GiB (the frontier): its 512 MiB budget has no effect without a store on disk, so nothing spills (mem-load-20m-2g-spill spills)"
 semantics = "none"
 data = "entities entities=5000000"
 env = { NRESE_BULK_LOAD_MEMORY = "536870912" }
@@ -1425,7 +1425,47 @@ route = {}
 cap_gb = 2
 outcome = "memory-limit"
 frontier = { cap_gb = 8 }
-known = "peaks at 2.5 GB resident (4.7 GB with the page cache) on 6 Oct 2026: the budget bounds the quads, not the terms"
+known = "peaks at 2.5 GB resident (4.7 GB with the page cache) on 6 Oct 2026: an in-memory load holds every quad and term; the budget applies only with a store on disk"
+systems = []
+
+# The two loads above into a new store on disk, where the budget applies: past it the load's quads
+# go to disk in sorted chunks (nrese-engine engine/spill.rs), so the load holds the budget, one
+# packed permutation and the dictionary. `peak_mib` is the spill's route: a bound between the peaks
+# of the spilling load and of the same load without spilling (into memory, or into a store on disk
+# with no budget), measured on one Linux host: 10 M, spilling 810-877 MiB, not spilling 976-1,014;
+# 20 M, spilling 1,570-1,584, not spilling 1,789-1,824. The margin is about 5 % each side, so a peak
+# is a coarse witness of the spill. Each process loads into a new store (fresh_scratch).
+[[case]]
+name = "mem-load-2g-spill"
+area = "memory"
+what = "a 10 M-statement bulk load into a new store on disk in a 2 GiB container, spilling past a 256 MiB budget"
+semantics = "none"
+data = "entities entities=2500000"
+args = ["--store", "{scratch}/store"]
+fresh_scratch = true
+env = { NRESE_BULK_LOAD_MEMORY = "268435456" }
+queries = ""
+metric = "load_s"
+check = { "loaded" = 10000000 }
+route = { "peak_mib" = "<= 925" }
+cap_gb = 2
+systems = []
+repeat = 4
+
+[[case]]
+name = "mem-load-20m-2g-spill"
+area = "memory"
+what = "a 20 M-statement bulk load into a new store on disk in 2 GiB, spilling past a 512 MiB budget"
+semantics = "none"
+data = "entities entities=5000000"
+args = ["--store", "{scratch}/store"]
+fresh_scratch = true
+env = { NRESE_BULK_LOAD_MEMORY = "536870912" }
+queries = ""
+metric = "load_s"
+check = { "loaded" = 20000000 }
+route = { "peak_mib" = "<= 1700" }
+cap_gb = 2
 systems = []
 [[case]]
 name = "mem-reason-2g"

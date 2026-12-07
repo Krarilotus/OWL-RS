@@ -1033,6 +1033,9 @@ def measure(case: dict, label: str, rep: int, expect: dict, alt_expect: dict, da
         owner = uuid.uuid4().hex[:12]
         made: list[Path] = []
         script = ""
+        # `fresh_scratch`: every process starts with an empty scratch (a load into a new store
+        # each repetition, never into the one an earlier process filled).
+        fresh = f"rm -rf {scratch} && mkdir -p {scratch} && " if case.get("fresh_scratch") else ""
         if "setup" in case:
             setup = ["/target/release/examples/perf_lab", *substitute(case["setup"], data, scratch)]
             script = f"rm -rf {scratch} && mkdir -p {scratch} && {' '.join(setup)} >/dev/null 2>&1 && "
@@ -1063,7 +1066,7 @@ def measure(case: dict, label: str, rep: int, expect: dict, alt_expect: dict, da
                 if shapes:
                     made.append(report_nt)
                 # The setup (a store on disk) runs once; each repeat is a fresh process opening it.
-                shell = (script if index == 0 else "") + " ".join(f"'{c}'" for c in [*command, *reporting, *entry])
+                shell = fresh + (script if index == 0 else "") + " ".join(f"'{c}'" for c in [*command, *reporting, *entry])
                 code, _, err, w = container(name, case["cap_gb"], ["bash", "-c", shell], case.get("env"), timeout=timeout_s)
                 wall += w
                 path = SCRATCH / f"{case['name']}.json"
@@ -1100,7 +1103,7 @@ def measure(case: dict, label: str, rep: int, expect: dict, alt_expect: dict, da
         finally:
             for report_nt in made:  # only the paths this measurement named, each its own invocation's
                 report_nt.unlink(missing_ok=True)
-        if "setup" in case:
+        if "setup" in case or fresh:
             container(name, 1, ["rm", "-rf", scratch], measured=False)
         if samples_runs:
             result = samples_runs[-1]
