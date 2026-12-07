@@ -352,7 +352,7 @@ impl<I: Iterator> Iterator for Holding<I> {
 }
 
 /// Runs `query`, recording each operator ([`PlanStep`]); returns the rewrites that changed
-/// the query ([`optimise`]), the steps and the number of solutions (triples for CONSTRUCT
+/// the query ([`optimised`]), the steps and the number of solutions (triples for CONSTRUCT
 /// and DESCRIBE).
 pub(crate) fn explain(
     snapshot: &Snapshot,
@@ -598,9 +598,11 @@ pub(crate) fn delete_insert(
     let as_written = search::as_written(pattern, options);
     let mut ctx = Context::in_mode(snapshot, options, using, base, as_written);
     ctx.draws = pattern.find(&mut pushdown::draw);
+    // The WHERE is read where it stands, as a query's pattern is: copied only where a pass
+    // changes it ([`optimised`]).
     let pattern = match as_written {
-        true => pattern.clone(),
-        false => optimise(pattern.clone(), &mut Vec::new(), &ctx)?,
+        true => Cow::Borrowed(pattern),
+        false => optimised(Cow::Borrowed(pattern), &mut Vec::new(), &ctx)?,
     };
     ctx.check_scoped_operators(&pattern)?;
     let solutions = ctx.eval(&pattern)?;
@@ -773,7 +775,7 @@ fn index_answer(
     answer().transpose()
 }
 
-/// The pattern of a query the native executor runs, as it runs it ([`optimise`]), the
+/// The pattern of a query the native executor runs, as it runs it ([`optimised`]), the
 /// query form, and the rewrites that changed it: the one preparation every delivery of the
 /// answer reads (results, typed results, the direct writer, EXPLAIN and its plan), so a
 /// request option holds in all of them. Pre-bound variables are put in last
@@ -862,6 +864,16 @@ fn native_pattern<'q>(
     Ok((pattern, form, rewrites, ql_report))
 }
 
+/// [`optimised`] of an owned pattern: the passes' tests.
+#[cfg(test)]
+fn optimise(
+    pattern: GraphPattern,
+    fired: &mut Vec<&'static str>,
+    ctx: &Context<'_>,
+) -> Result<GraphPattern, BudgetExceeded> {
+    optimised(Cow::Owned(pattern), fired, ctx).map(Cow::into_owned)
+}
+
 /// The rewrites the executor applies to a query's (or an update's) pattern, in order;
 /// `fired` gets the name of each that changed it, for EXPLAIN.
 ///
@@ -877,16 +889,9 @@ fn native_pattern<'q>(
 /// and building, lowering and comparing its plan was most of a microsecond query's
 /// preparation (entities COUNT: 1 µs on main, 3–4 µs with the passes, 10 Nov 2026). One
 /// search answers all three, again only after a pass changed the pattern.
-fn optimise(
-    pattern: GraphPattern,
-    fired: &mut Vec<&'static str>,
-    ctx: &Context<'_>,
-) -> Result<GraphPattern, BudgetExceeded> {
-    optimised(Cow::Owned(pattern), fired, ctx).map(Cow::into_owned)
-}
-
-/// [`optimise`], copying a borrowed pattern only where a pass changes it. The copies of a
-/// filter pushed down are the query's to hold, charged to its budget before they are made.
+///
+/// A borrowed pattern is copied only where a pass changes it. The copies of a filter pushed
+/// down are the query's to hold, charged to its budget before they are made.
 fn optimised<'q>(
     mut pattern: Cow<'q, GraphPattern>,
     fired: &mut Vec<&'static str>,
