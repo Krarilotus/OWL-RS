@@ -227,7 +227,8 @@ class NightlyOnTheFleet(fixture.Repo):
 # holding EMPTY selects no test (4 with --no-tests=fail).
 # cargo-deny's calls are recorded too; its version is the pinned one; its advisories check ends in its
 # summary line as cargo-deny's does: "advisories FAILED" naming ADVISORY where set, else "advisories ok";
-# under DB_DOWN it fails before any verdict, as with no database to read.
+# under DB_DOWN it fails before any verdict, as with no database to read; under INDEX_DOWN it skips the yank
+# check, says so, and ends "advisories FAILED", as cargo-deny 0.20.2 does when it can't load the index cache.
 CARGO = """#!/bin/sh
 case "$1" in
   metadata) echo '{"packages":[{"name":"alpha"},{"name":"beta"},{"name":"gamma"},{"name":"nrese-server"}],'\
@@ -236,6 +237,7 @@ case "$1" in
   deny) echo "cargo $*" >> "$CALLS"; [ "$2" != --version ] || echo "cargo-deny 0.20.2 (stand-in)"
     case "$*" in *advisories*)
       [ -z "${DB_DOWN:-}" ] || { echo "error: the advisory database could not be fetched"; exit 1; }
+      [ -z "${INDEX_DOWN:-}" ] || { echo "error[index-cache-load-failure]: no index cache"; echo "advisories FAILED"; exit 1; }
       [ -z "${ADVISORY:-}" ] || { echo "error[vulnerability]: $ADVISORY"; echo "advisories FAILED"; exit 1; }
       echo "advisories ok" ;; esac ;;
 esac
@@ -408,10 +410,10 @@ class NightlyTier(unittest.TestCase):
         # advisories too: the one tier that reads them.
         harness = "--manifest-path benches/nrese-bench-harness/Cargo.toml --config deny.toml"
         self.assertEqual(self.deny, ["cargo deny --version",
-                                     "cargo deny --locked --all-features check bans licenses sources",
-                                     f"cargo deny {harness} --locked --all-features check bans licenses sources",
-                                     "cargo deny --locked --all-features check advisories",
-                                     f"cargo deny {harness} --locked --all-features check advisories"],
+                                     "cargo deny --locked --color never --all-features check bans licenses sources",
+                                     f"cargo deny {harness} --locked --color never --all-features check bans licenses sources",
+                                     "cargo deny --locked --color never --all-features check advisories",
+                                     f"cargo deny {harness} --locked --color never --all-features check advisories"],
                          f"SPEC nightly-deny-whole\n{out}")
         # Every suite contract, unselected: the one place a tree gets them whole (push, quick and the Windows
         # gate run those a change reaches).
@@ -433,20 +435,22 @@ class NightlyTier(unittest.TestCase):
         # second, the blocking day the orchestrator's to move): an advisory is printed, naming it, every
         # night; before the day in scripts/lib/advisories-block-from its step passes, from that day (UTC) it
         # is red, and with no day there it is red. No advisory: green whatever the day. A scan that ends in
-        # no verdict (no advisory database) is red whatever the day: only findings get the grace.
+        # no verdict (no advisory database), or one that skipped the yank check (no index cache), is red
+        # whatever the day: only a whole scan's findings get the grace.
         day = self.repo / "scripts/lib/advisories-block-from"
         got = {}
         for name, text, env in (("before", "2999-01-01\n", {"ADVISORY": "RUSTSEC-0000-0001 in crate-a"}),
                                 ("from", "2000-01-01\n", {"ADVISORY": "RUSTSEC-0000-0001 in crate-a"}),
                                 ("no day", None, {"ADVISORY": "RUSTSEC-0000-0001 in crate-a"}),
-                                ("none", "2000-01-01\n", {}), ("no database", "2999-01-01\n", {"DB_DOWN": "1"})):
+                                ("none", "2000-01-01\n", {}), ("no database", "2999-01-01\n", {"DB_DOWN": "1"}),
+                                ("no index", "2999-01-01\n", {"INDEX_DOWN": "1"})):
             day.unlink(missing_ok=True)
             if text:
                 day.write_text(text, newline="\n")
             _, steps, _, out = self.tier(**env)
             got[name] = (steps.get("deny (advisories)"), "RUSTSEC-0000-0001 in crate-a" in out)
         self.assertEqual(got, {"before": (0, True), "from": (1, True), "no day": (1, True), "none": (0, False),
-                               "no database": (1, False)}, "SPEC nightly-advisories-day")
+                               "no database": (1, False), "no index": (1, False)}, "SPEC nightly-advisories-day")
 
     def test_a_receipt_short_of_its_inventory_is_not_green(self):
         # Spec: not green when a test a step selected has no outcome (one

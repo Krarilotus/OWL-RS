@@ -731,11 +731,12 @@ deny_version() {
 # cargo-deny's checks CHECKS... (deny.toml) of the workspace, then of the bench harness, a workspace of its own
 # under the root's deny.toml: red where either is.
 # --locked: the graph the lockfile holds, never one cargo-deny would refresh (the lock check judges the file).
+# --color never: its verdict lines plain, whatever CARGO_TERM_COLOR says (advisories_reported reads them).
 deny_both() {
   local code=0
-  cargo deny --locked --all-features check "$@" || code=1
-  cargo deny --manifest-path benches/nrese-bench-harness/Cargo.toml --config deny.toml --locked --all-features \
-    check "$@" || code=1
+  cargo deny --locked --color never --all-features check "$@" || code=1
+  cargo deny --manifest-path benches/nrese-bench-harness/Cargo.toml --config deny.toml --locked --color never \
+    --all-features check "$@" || code=1
   return $code
 }
 
@@ -756,13 +757,15 @@ deny_steps() {
 # no lead's landing (a red nightly still holds a release, as any does). Until the day in
 # scripts/lib/advisories-block-from (YYYY-MM-DD, UTC; the orchestrator moves it), what it finds is printed
 # and the step passes; from that day it is red. No day there: red. A scan that never ended in its verdict
-# (no database, no network: no "advisories ok" or "advisories FAILED" line) is red whatever the day.
+# (no database, no network: no "advisories ok" or "advisories FAILED" line), or one that skipped the yank
+# check (index-cache-load-failure), is red whatever the day: only a whole scan's findings get the grace.
 advisories_reported() {
   local from out ended
   out=$(mktemp) || return 1
   deny_both advisories 2>&1 | tee "$out"
   if [ "${PIPESTATUS[0]}" -eq 0 ]; then rm -f -- "${out:?}"; return 0; fi
   ended=$(grep -cE '^advisories (ok|FAILED)' "$out")
+  grep -q 'index-cache-load-failure' "$out" && ended=0
   rm -f -- "${out:?}"
   [ "$ended" -eq 2 ] || return 1
   from=$(tr -d '\r\n ' < scripts/lib/advisories-block-from 2> /dev/null)
