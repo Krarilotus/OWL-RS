@@ -141,6 +141,8 @@ impl Preparation {
     ) -> Result<(), StoreError> {
         let stop = || ticket.stop_requested() || self.is_retired();
         let (handoff, reply) = terminal(|| Handoff::Failed);
+        #[cfg(any(test, feature = "fault-points"))]
+        let told = super::write_program_hooks::take_own(super::write_program_hooks::Stage::Told);
         self.launch(Some(reply))?;
         let outcome = handoff.wait_stopped(&stop);
         let build = match outcome {
@@ -151,7 +153,12 @@ impl Preparation {
             }
             Some(Handoff::Covered | Handoff::Retired) | None => return Ok(()),
         };
-        match build.join(None, &stop) {
+        let joined = build.join(None, &stop);
+        #[cfg(any(test, feature = "fault-points"))]
+        if let Some(told) = told {
+            told();
+        }
+        match joined {
             Joined::Told(Ended::End(End::Empty)) => {
                 Err(store.interruption_refusal(*self.stopped.lock()))
             }
