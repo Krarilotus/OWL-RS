@@ -105,10 +105,8 @@ fn map_error(policy: &PolicyConfig, error: MutationError, timeout_message: &str)
             {
                 // The process's limit, which every write's memory stop is (also one its
                 // pattern met): the server is busy, and the same write may succeed later. An
-                // unreadable memory stays its fault.
-                ApiError::busy(format!(
-                    "{stop} (budgets.process_memory, NRESE_PROCESS_MEMORY_BYTES)"
-                ))
+                // unreadable memory stays its fault, told as the write's failure below.
+                crate::http::sparql::at_the_limit(stop)
             } else if !source.is_request_error() {
                 ApiError::internal(format!("{} failed: {source}", kind_name(kind)))
             } else if matches!(source, StoreError::SparqlSyntax(_)) {
