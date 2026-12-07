@@ -48,3 +48,46 @@ async fn data_that_rdf_cant_hold_is_refused_at_its_term() -> Result<(), Box<dyn 
     }
     Ok(())
 }
+
+/// A refused term is shown as an excerpt, so the error stays small however long the term
+/// is: at most 200 bytes of it (the bound `nrese_sparql_syntax::term::REFUSED_TERM_BYTES`
+/// states), cut on a character boundary and marked with `…`.
+#[tokio::test]
+async fn a_refused_term_is_shown_as_a_bounded_excerpt() -> Result<(), Box<dyn std::error::Error>> {
+    const TERM_BYTES: usize = 200;
+    let app = test_app()?;
+    let literal = format!("\"{}\"", "a".repeat(1 << 20));
+    let update =
+        format!("INSERT DATA {{ {literal} <http://example.com/p> <http://example.com/o> }}");
+    let response = app
+        .oneshot(
+            Request::builder()
+                .uri("/dataset/update")
+                .method(Method::POST)
+                .header("content-type", "application/sparql-update")
+                .body(Body::from(update))?,
+        )
+        .await?;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let problem: serde_json::Value = serde_json::from_str(&body_text(response).await?)?;
+    let detail = problem["detail"]
+        .as_str()
+        .ok_or("the problem has a detail")?;
+    let before = "SPARQL syntax error: line 1, column 15: INSERT DATA can't hold the literal ";
+    let after = " as a subject";
+    assert!(
+        detail.len() <= before.len() + TERM_BYTES + '…'.len_utf8() + after.len(),
+        "the detail has {} bytes",
+        detail.len()
+    );
+    assert!(
+        detail.starts_with(before) && detail.ends_with(after),
+        "{detail}"
+    );
+    let shown = &detail[before.len()..detail.len() - after.len()];
+    assert!(
+        shown.starts_with("\"aaaa") && shown.ends_with('…'),
+        "{shown}"
+    );
+    Ok(())
+}
