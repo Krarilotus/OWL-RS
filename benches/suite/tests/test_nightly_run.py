@@ -387,7 +387,7 @@ class NightlyTier(unittest.TestCase):
                                                *(f"stack guard: {t.split('::')[1]}" for t in STACK),
                                                "crate scan", "suite contracts", "receipt"], 0),
                          f"SPEC nightly-steps\n{out}")
-        # Every suite contract, unselected: the one place they run whole each day (push, quick and the Windows
+        # Every suite contract, unselected: the one place a tree gets them whole (push, quick and the Windows
         # gate run those a change reaches).
         self.assertEqual(self.contracts, ["contracts crate_scan", "contracts discover -s benches/suite/tests"],
                          f"SPEC nightly-contracts-whole\n{out}")

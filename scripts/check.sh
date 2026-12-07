@@ -1092,8 +1092,9 @@ case "$mode" in
     #   selected without an outcome, none with two, none outside the inventory; a known open fault
     #   that fails counted and named apart, one that passes red.
     # - crate scan and suite contracts: every contract of the suite, unselected (suite_contracts with no
-    #   names). Push, quick and the Windows gate run only those a change reaches, so this is where each
-    #   runs whole once a day; a contract no change reaches would otherwise never run again.
+    #   names). Push, quick and the Windows gate run only those a change reaches, so this is where every
+    #   tree the nightly runs gets them whole (a tree it passed before is carried, as for its other
+    #   steps); a contract no change reaches would otherwise never run again.
     # A later full run (the status sweep's) is a step here, not a job, with its selection in the receipt.
     mapfile -t everything < <(workspace_packages)
     [ ${#everything[@]} -gt 0 ] || { echo "no workspace packages found" >&2; exit 2; }
