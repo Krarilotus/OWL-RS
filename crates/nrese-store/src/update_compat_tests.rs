@@ -188,6 +188,30 @@ fn an_update_s_parse_is_charged_while_the_update_lives() {
     );
 }
 
+/// A transaction's staged update is prepared for a read on it as its replay applies it,
+/// within its own memory limit: one whose parse is past that limit, and past the budget the
+/// requests share, is refused for its own limit, never as the server's memory being taken.
+#[test]
+fn a_staged_update_is_prepared_within_its_own_limit() {
+    let store = StoreService::new(StoreConfig {
+        total_query_memory_bytes: 1 << 20,
+        ..StoreConfig::in_memory()
+    })
+    .unwrap();
+    let objects = vec!["1"; 100_000].join(", ");
+    let text = format!("INSERT DATA {{ <http://e/s> <http://e/p> {objects} }}");
+    let mut staged = crate::SparqlUpdateRequest::new(text);
+    staged.memory_limit = Some(256 << 10);
+    let pending = crate::StatementsRequest::new(vec![crate::StatementOp::Update(staged)]);
+    let ask = crate::SparqlQueryRequest::all("ASK {}");
+    let prepared = store.prepare_query(&ask).unwrap();
+    let cancel = nrese_sparql::CancellationToken::new();
+    let read = store.run_query_pending(&pending, &prepared, &cancel, Vec::new());
+    let refused = read.expect_err("the read: answered");
+    let own = refused.is_memory_limit() && !refused.is_server_memory_limit();
+    assert!(own, "{refused}");
+}
+
 /// What the refusal of a `HAVING` whose aliases, written out, nest deeper than a parse allows
 /// says (`nrese_sparql_syntax::SparqlSyntaxError::aliases_nested`).
 const ALIASES_NESTED: &str = "SELECT aliases this HAVING names";
