@@ -130,6 +130,30 @@ fn complements_and_negative_assertions_are_decided_by_refutation() {
     );
 }
 
+/// Spec: OWL 2 Profiles §4.3, Table 5, `prp-inv2` and `prp-pdw`: with `_:inv owl:inverseOf :p`
+/// and `:a :p :b`, `:b` relates to `:a` by the inverse, which is disjoint with `:s`; so `:b :s
+/// :a` is inconsistent with the data, and its negative assertion is entailed. `:a :s :b` brings
+/// no clash: its negative assertion stays unrefuted (read-boundary contract §4.5).
+#[test]
+fn a_negative_assertion_is_refuted_through_an_inverse_property_expression() {
+    let store = store("_:inv owl:inverseOf :p ; owl:propertyDisjointWith :s . :a :p :b .");
+    let negative = |source: &str, target: &str| {
+        turtle(&format!(
+            "[] a owl:NegativePropertyAssertion ; owl:sourceIndividual {source} ;
+                owl:assertionProperty :s ; owl:targetIndividual {target} ."
+        ))
+    };
+    let answer = store.entails(Ruleset::Owl2Rl, &negative(":b", ":a"));
+    assert!(
+        matches!(answer, Ok(Entailment::Entailed)),
+        "NegativePropertyAssertion(:s :b :a): {answer:?}"
+    );
+    assert!(matches!(
+        store.entails(Ruleset::Owl2Rl, &negative(":a", ":b")),
+        Err(nrese_store::StoreError::Undecided(why)) if why.contains("did not refute")
+    ));
+}
+
 #[test]
 fn an_inconsistent_premise_entails_everything_and_a_stale_closure_is_refused() {
     let store = store(":Boy owl:disjointWith :Girl . :pat a :Boy , :Girl .");
