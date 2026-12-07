@@ -28,7 +28,6 @@
 //! dataset (`FROM`, `default-graph-uri`), and as the Graph Store Protocol's `?graph=`; with the
 //! default graph's access rules. [`graph_named`] is that one resolution.
 
-use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 
 use nrese_rdf::charge::{Charge, Refused};
@@ -319,9 +318,10 @@ fn chain_above_group<'p>(
 }
 
 /// The `SELECT` aliases along the chain at `pattern` down to its `HAVING`, in the order they
-/// are defined, as [`having_under`] collects them.
+/// are defined, as [`having_under`] collects them, in a list made as long as they are
+/// ([`reading_weight`]).
 fn chain_aliases(pattern: &GraphPattern) -> Vec<(&Variable, &Expression)> {
-    let mut aliases = Vec::new();
+    let mut aliases = Vec::with_capacity(chain_bindings(pattern).count());
     let mut at = pattern;
     loop {
         match at {
@@ -434,7 +434,8 @@ fn with_aliases(
     if let Some(charge) = charge {
         charge.take(reading)?;
     }
-    let mut aliases = Vec::new();
+    // Made as long as the aliases are, as charged.
+    let mut aliases = Vec::with_capacity(chain_bindings(pattern).count());
     let done = match having_under(pattern, &mut aliases) {
         Some(filter) => {
             aliases.reverse();
@@ -690,15 +691,17 @@ impl Weight {
 
 /// What reading the aliases along the chain at `pattern` takes until they are written out
 /// or weighed, weighed unbuilt: a copy of each ([`having_under`]) if `copied`, else a
-/// reference to each ([`chain_aliases`]), in a list as it grows; and their index, as
-/// hashed, and what each weighs written out ([`Reading`]).
+/// reference to each ([`chain_aliases`]), in a list made as long as they are; their index
+/// by name ([`Names`]); and what each weighs written out ([`Reading`]). Each list is made
+/// at its length, so this is at least what is allocated: a copied alias's expression is
+/// counted in its slot of the list and again as the copy's own node ([`Tally::of`]).
 fn reading_weight(pattern: &GraphPattern, copied: bool) -> usize {
     use std::mem::size_of;
     let listed = match copied {
         true => size_of::<(Variable, Expression)>(),
         false => size_of::<(&Variable, &Expression)>(),
     };
-    let per_alias = 2 * listed + 3 * (size_of::<(&Variable, usize)>() + 1) + size_of::<Weight>();
+    let per_alias = listed + size_of::<(&Variable, usize)>() + size_of::<Weight>();
     chain_bindings(pattern).fold(0usize, |weight, (variable, expression)| {
         let copy = match copied {
             true => Tally::of(expression)
@@ -785,7 +788,7 @@ impl Alias for (&Variable, &Expression) {
 /// each alias holds and how deep it nests, as it stands and written out, each alias it
 /// reads written out in it ([`Weight::written`]).
 struct Reading<'a> {
-    at: HashMap<&'a Variable, usize>,
+    at: Names<'a>,
     out: Vec<Weight>,
 }
 
@@ -797,18 +800,14 @@ impl<'a> Reading<'a> {
         aliases: &'a [A],
         exists: &mut dyn FnMut(&Expression) -> Result<Weight, Unwritten>,
     ) -> Result<Option<Self>, Unwritten> {
-        let at: HashMap<&Variable, usize> = aliases
-            .iter()
-            .enumerate()
-            .map(|(i, alias)| (alias.name(), i))
-            .collect();
-        if !each_read(having, &mut |v| at.contains_key(v)) {
+        let at = Names::of(aliases.iter().map(|alias| alias.name()));
+        if !each_read(having, &mut |v| at.get(v).is_some()) {
             return Ok(None);
         }
         let mut out = vec![Weight::default(); aliases.len()];
         for (i, alias) in aliases.iter().enumerate() {
             let mention = |v: &Variable| match at.get(v) {
-                Some(&j) if j < i => Some(out[j]),
+                Some(j) if j < i => Some(out[j]),
                 _ => None,
             };
             let weight = Weight::written(alias.expression(), &mention, exists)?;
@@ -819,7 +818,29 @@ impl<'a> Reading<'a> {
 
     /// A mention of `variable` in the `HAVING`, if it names an alias: the alias written out.
     fn mention(&self, variable: &Variable) -> Option<Weight> {
-        self.at.get(variable).map(|&j| self.out[j])
+        self.at.get(variable).map(|j| self.out[j])
+    }
+}
+
+/// The aliases' index by name: each name with its place in the order they are defined,
+/// sorted by name in place, in a list made as long as they are ([`reading_weight`]); a
+/// hashed table would hold more slots than are charged before it is made. A name given
+/// twice is the later.
+struct Names<'a>(Vec<(&'a Variable, usize)>);
+
+impl<'a> Names<'a> {
+    fn of(names: impl ExactSizeIterator<Item = &'a Variable>) -> Self {
+        let mut list = Vec::with_capacity(names.len());
+        list.extend(names.enumerate().map(|(i, name)| (name, i)));
+        list.sort_unstable_by(|(a, i), (b, j)| a.as_str().cmp(b.as_str()).then(i.cmp(j)));
+        Self(list)
+    }
+
+    /// Where `name` is defined, the later place if twice.
+    fn get(&self, name: &Variable) -> Option<usize> {
+        let end = self.0.partition_point(|(n, _)| n.as_str() <= name.as_str());
+        let &(found, i) = self.0.get(end.checked_sub(1)?)?;
+        (found == name).then_some(i)
     }
 }
 
@@ -847,7 +868,7 @@ fn write_aliases(
         charge.take(Weight::written(expr, &mention, &mut Weight::copied)?.held)?;
     }
     let at = &reading.at;
-    *expr = substitute(expr, &|v| at.get(v).map(|&j| written_out(j, aliases, at)));
+    *expr = substitute(expr, &|v| at.get(v).map(|j| written_out(j, aliases, at)));
     Ok(())
 }
 
@@ -855,19 +876,15 @@ fn write_aliases(
 /// out in it ([`substitute`]). An alias that only names one before it is that one: a chain
 /// of them is followed in a loop to its first other expression, so that only expressions
 /// nest the recursion, as deep as the expression written out nests.
-fn written_out(
-    mut i: usize,
-    aliases: &[(Variable, Expression)],
-    at: &HashMap<&Variable, usize>,
-) -> Expression {
+fn written_out(mut i: usize, aliases: &[(Variable, Expression)], at: &Names<'_>) -> Expression {
     while let Expression::Variable(v) = &aliases[i].1
-        && let Some(&j) = at.get(v)
+        && let Some(j) = at.get(v)
         && j < i
     {
         i = j;
     }
     substitute(&aliases[i].1, &|v| match at.get(v) {
-        Some(&j) if j < i => Some(written_out(j, aliases, at)),
+        Some(j) if j < i => Some(written_out(j, aliases, at)),
         _ => None,
     })
 }
