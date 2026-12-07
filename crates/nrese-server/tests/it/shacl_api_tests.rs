@@ -472,8 +472,14 @@ async fn restricted_refusal_at_bound(reject_results: Option<usize>) -> TestResul
     let (status, body) = &replies[0];
     let problem: serde_json::Value = serde_json::from_str(body)?;
     let expected = [
-        name_result("ada", &["A name is required", "Name fehlt"]),
-        name_result("bob", &["A name is required", "Name fehlt"]),
+        name_result(
+            "ada",
+            &[("A name is required", None), ("Name fehlt", Some("de"))],
+        ),
+        name_result(
+            "bob",
+            &[("A name is required", None), ("Name fehlt", Some("de"))],
+        ),
     ];
     let listed = reject_results.unwrap_or(expected.len());
     assert_eq!(
@@ -658,7 +664,9 @@ async fn a_reporting_gate_answers_unusable_shapes_as_a_conflict_too() -> TestRes
     Ok(())
 }
 
-fn name_result(person: &str, messages: &[&str]) -> serde_json::Value {
+/// A result of the name shapes as JSON, its `messages` as (text, language tag) pairs.
+fn name_result(person: &str, messages: &[(&str, Option<&str>)]) -> serde_json::Value {
+    let (texts, languages): (Vec<&str>, Vec<Option<&str>>) = messages.iter().copied().unzip();
     serde_json::json!({
         "focusNode": format!("http://example.com/{person}"),
         "resultPath": "http://example.com/name",
@@ -666,7 +674,8 @@ fn name_result(person: &str, messages: &[&str]) -> serde_json::Value {
         "sourceShape": "http://example.com/NameShape",
         "sourceConstraintComponent": "http://www.w3.org/ns/shacl#MinCountConstraintComponent",
         "resultSeverity": "http://www.w3.org/ns/shacl#Violation",
-        "resultMessage": messages,
+        "resultMessage": texts,
+        "resultMessageLanguage": languages,
     })
 }
 
@@ -807,7 +816,7 @@ async fn every_commit_protocol_carries_the_shacl_refusal() -> TestResult {
          <http://example.com/NameShape> <http://www.w3.org/ns/shacl#message> \"Name fehlt\"@de <{SHAPES_GRAPH}> .\n"
     );
     let expected = serde_json::json!({
-        "results": [name_result("bob", &["Name fehlt"])],
+        "results": [name_result("bob", &[("Name fehlt", Some("de"))])],
         "results_omitted": 0,
         "failures": [],
         "failures_omitted": 0
