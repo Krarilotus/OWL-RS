@@ -108,7 +108,7 @@ pub use nrese_engine::memory::set_release as set_memory_release;
 /// Durable placement of what recovery reads (a replica's data directory, for the server).
 pub use nrese_engine::place;
 pub use nrese_engine::{
-    Applied, CorpusTuning, EngineError, IndexEncoding, LogExpectation, ReadModel,
+    Applied, CorpusTuning, EngineError, IndexEncoding, LogCounts, LogExpectation, ReadModel,
     VocabularyEncoding, WalDamage,
 };
 pub use nrese_engine::{RestoreReport, RestoreStop};

@@ -350,6 +350,8 @@ pub(crate) fn refused_or(error: StoreError, otherwise: fn(String) -> ApiError) -
             "{error} (an administrator: POST /api/v1/repositories/{{id}}/reasoning/rematerialise)"
         )),
         error @ StoreError::NotRematerialised { .. } => ApiError::unavailable(error.to_string()),
+        // A read replica's refusal of a local write: the server's role, not its fault.
+        error if error.is_replica_write() => ApiError::conflict(error.to_string()),
         error @ StoreError::MemoryLimitWithoutAmounts { limit: None, .. } => {
             server_memory_in_use(error)
         }

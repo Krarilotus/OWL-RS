@@ -85,7 +85,10 @@ impl Opposite {
 impl StoreService {
     /// Whether the data entails `conclusion` under `program`: see the module docs. The
     /// inferred statements must be `program`'s closure ([`Self::reasoning_is_current`]);
-    /// otherwise the answer would be the closure's of other rules, and the call fails.
+    /// otherwise the answer would be the closure's of other rules, and the call fails. On a
+    /// read replica a conclusion that needs refutation is refused
+    /// ([`StoreError::Configuration`]: refutation is available on the primary); one the
+    /// closure answers is answered.
     pub fn entails(
         &self,
         program: impl Into<RuleProgram>,
@@ -292,12 +295,18 @@ impl StoreService {
     }
 
     /// Evidence from adding the opposite to a private or speculative transaction at `at`.
+    /// Refused on a read replica ([`Self::entails`]).
     fn refutes(
         &self,
         at: &Snapshot,
         program: &RuleProgram,
         opposite: &Opposite,
     ) -> StoreResult<RulesEntailment> {
+        if self.config().replica {
+            return Err(StoreError::Configuration(
+                "refuting the opposite of a conclusion is available on the primary".to_owned(),
+            ));
+        }
         let memory = self.memory_stop();
         let (stop, room) = (|| memory.exceeded(), || memory.room());
         let operation = nrese_reasoner::eval::OperationStop::new(&stop).within(&room);

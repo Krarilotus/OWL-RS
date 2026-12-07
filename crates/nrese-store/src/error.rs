@@ -252,6 +252,13 @@ impl StoreError {
         }
     }
 
+    /// A read replica's refusal of a local change of its content
+    /// ([`EngineError::ReplicaWrite`]): neither the request's fault nor the store's, but the
+    /// server's role; transports answer it as a conflict.
+    pub fn is_replica_write(&self) -> bool {
+        matches!(self, Self::Engine(EngineError::ReplicaWrite))
+    }
+
     /// The request would store or build a triple term nested deeper than the limit: refused
     /// by the store, by a query or update, or by the reader of its input. A request error.
     pub fn is_term_too_deep(&self) -> bool {

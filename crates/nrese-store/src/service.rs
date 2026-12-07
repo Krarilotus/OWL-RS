@@ -667,6 +667,8 @@ impl StoreService {
         // Read once; both constructors take the same limit.
         let defaults = EngineConfig {
             max_triple_term_depth: config.max_triple_term_depth,
+            // A replica's content comes only from its primary's log, from the open on.
+            replica: config.replica,
             ..EngineConfig::default()
         };
         let engine = match config.mode {
@@ -1804,6 +1806,7 @@ impl StoreService {
         &self,
         publication: Option<&RecordPublication>,
     ) -> StoreResult<u64> {
+        self.refuse_on_replica()?;
         let mut rematerialisation = self.engine.rematerialisation();
         self.forget_marker(rematerialisation.writer())?;
         #[cfg(test)]
@@ -3399,6 +3402,12 @@ impl StoreService {
             })
     }
 
+    /// The latest revision and what that version holds: a replica checks it against its
+    /// primary's at the same revision ([`nrese_engine::LogBatch::counts`]).
+    pub fn replication_counts(&self) -> (u64, nrese_engine::LogCounts) {
+        self.engine.log_counts()
+    }
+
     /// Applies a primary's records on this store, a read replica: each becomes a commit
     /// with the primary's revision ([`nrese_engine::Engine::apply_log`]). Returns the
     /// revision reached. Support graph sets start afresh (the records don't say what they
@@ -3493,6 +3502,7 @@ impl StoreService {
         command: &MutationCommand,
         requester: &crate::Requester,
     ) -> StoreResult<MutationCommitReport> {
+        self.refuse_on_replica()?;
         let mut tx = self.engine.transaction();
         let receipt = self.ungated_receipt();
         let withheld = self.invalidate_held(
@@ -3561,12 +3571,22 @@ impl StoreService {
         self.config.check_bulk_load()
     }
 
+    /// Refuses a local change of a read replica's content ([`StoreConfig::replica`]), asked
+    /// first ([`EngineError::ReplicaWrite`]).
+    pub(crate) fn refuse_on_replica(&self) -> StoreResult<()> {
+        match self.config.replica {
+            true => Err(crate::StoreError::Engine(EngineError::ReplicaWrite)),
+            false => Ok(()),
+        }
+    }
+
     /// [`Self::bulk_load`], reporting to `progress` and stopping when it is cancelled.
     pub fn bulk_load_with(
         &self,
         request: &BulkLoadRequest,
         progress: &crate::LoadProgress,
     ) -> StoreResult<BulkLoadReport> {
+        self.refuse_on_replica()?;
         let run = progress.begin();
         self.check_bulk_load()?;
         #[cfg(feature = "fault-points")]
@@ -3923,8 +3943,12 @@ impl StoreService {
     }
 
     /// The closure's size with equality replicated and over representatives, for
-    /// `program` on the asserted data, or an explicit diagnostic if stopped.
+    /// `program` on the asserted data, or an explicit diagnostic if stopped. A read replica
+    /// doesn't compute it: the report is available on its primary.
     pub fn equality_report(&self, program: impl Into<nrese_reasoner::RuleProgram>) -> String {
+        if self.config.replica {
+            return "equality: not computed on a read replica; the report is available on its primary".to_owned();
+        }
         let memory = self.memory_stop();
         let (stop, room) = (|| memory.exceeded(), || memory.room());
         let operation = nrese_reasoner::eval::OperationStop::new(&stop).within(&room);
@@ -3989,6 +4013,7 @@ impl StoreService {
         stop: nrese_reasoner::eval::Stop<'_>,
         publication: Option<&RecordPublication>,
     ) -> StoreResult<crate::reasoning::MaterialisationReport> {
+        self.refuse_on_replica()?;
         let rules = &self.program(program.into());
         let started = std::time::Instant::now();
         let mut rematerialisation = self.engine.rematerialisation();

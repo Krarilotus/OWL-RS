@@ -40,6 +40,7 @@ mod reader_view_withholds_tests;
 mod reasoning_certificate_tests;
 mod replica_fail_closed_tests;
 mod replication_apply_tests;
+mod replication_checks_tests;
 mod replication_rounds_tests;
 mod replication_tests;
 mod restart_tests;

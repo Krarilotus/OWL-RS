@@ -53,6 +53,7 @@ mod rdf12_tests;
 mod rdf12_version_tests;
 mod reasoner_ttl_fixture_tests;
 mod replica_fail_closed_tests;
+mod replica_local_write_tests;
 mod repository_catalog_tests;
 mod restore_interrupt_tests;
 mod restore_time_cutoff_tests;

@@ -15,7 +15,7 @@
 //! A replica behind what the primary's log holds (a checkpoint covered it, or a bulk load
 //! or rematerialisation wrote no records) can't catch up from the log: its status says so,
 //! and it starts again from an empty data directory. The primary keeps its log for
-//! replicas that fall behind with `storage.wal_archive = true`.
+//! replicas that fall behind with `store.wal_archive = true`.
 
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -36,6 +36,13 @@ use crate::state::AppState;
 const LAST: &str = "x-nrese-last-revision";
 const LATEST: &str = "x-nrese-latest-revision";
 const RECORDS: &str = "x-nrese-records";
+/// What the primary's latest version holds ([`nrese_store::LogCounts`]): asserted and
+/// inferred statements, dictionary entries.
+const COUNTS: [&str; 3] = [
+    "x-nrese-latest-quads",
+    "x-nrese-latest-inferred",
+    "x-nrese-latest-terms",
+];
 const MANIFEST: &str = "x-nrese-image-manifest";
 const LOG_TYPE: &str = "application/vnd.nrese.log";
 
@@ -101,6 +108,17 @@ pub struct ReplicationState {
     records: AtomicU64,
     last_contact_unix: AtomicU64,
     last_error: Mutex<Option<String>>,
+    /// The rounds' verdict: one value, set and read whole.
+    verdict: Mutex<Verdict>,
+}
+
+/// Whether a round came to its verdict since the start ([`ReplicationStatus::checked`]), and
+/// why this replica stopped following, if it did ([`ReplicationStatus::diverged`]): a replica
+/// that stopped following has been checked.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct Verdict {
+    checked: bool,
+    diverged: Option<String>,
 }
 
 /// `GET /api/v1/replication/status`.
@@ -127,6 +145,18 @@ pub struct ReplicationStatus {
     /// What went wrong at the last attempt, if it did.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_error: Option<String>,
+    /// Set when this replica stopped following: at its primary's latest revision its counts
+    /// differ from the primary's, the primary's latest revision is before its own, or the
+    /// primary's records don't continue its dictionary. It isn't ready, and starts again from
+    /// an empty data directory.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diverged: Option<String>,
+    /// A replica's: whether a round has come to its verdict since this server started,
+    /// applied or stopped following. Until one has, the checks that stop it following
+    /// haven't run since the start: a replica that had stopped following is ready again
+    /// after a restart, and its first round, run at once, checks it again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checked: Option<bool>,
 }
 
 fn now_unix() -> u64 {
@@ -153,6 +183,7 @@ impl ReplicationState {
         let contact = self.last_contact_unix.load(Ordering::Acquire);
         let primary_revision =
             (replica && contact > 0).then(|| self.primary_revision.load(Ordering::Acquire));
+        let verdict = self.verdict.lock().clone();
         ReplicationStatus {
             mode: self.config.mode.as_str().to_owned(),
             primary: self.config.primary.clone().filter(|_| replica),
@@ -162,7 +193,34 @@ impl ReplicationState {
             records_applied: self.records.load(Ordering::Acquire),
             last_contact_unix: (contact > 0).then_some(contact),
             last_error: self.last_error.lock().clone(),
+            diverged: verdict.diverged,
+            checked: replica.then_some(verdict.checked),
         }
+    }
+
+    /// Why this replica stopped following, if it did: then it isn't ready.
+    pub fn diverged(&self) -> Option<String> {
+        self.verdict.lock().diverged.clone()
+    }
+
+    pub fn is_diverged(&self) -> bool {
+        self.verdict.lock().diverged.is_some()
+    }
+
+    /// Stops this replica following, for `why` (logged, and in its status, checked with
+    /// it); the round's error.
+    fn diverge(&self, why: String) -> anyhow::Error {
+        tracing::error!("replication: {why}");
+        *self.verdict.lock() = Verdict {
+            checked: true,
+            diverged: Some(why.clone()),
+        };
+        anyhow::anyhow!(why)
+    }
+
+    /// A round came to its verdict, and this replica follows on.
+    fn settled(&self) {
+        self.verdict.lock().checked = true;
     }
 
     fn contact(&self, primary_revision: u64, records: usize, error: Option<String>) {
@@ -175,6 +233,44 @@ impl ReplicationState {
 
     fn failed(&self, error: String) {
         *self.last_error.lock() = Some(error);
+    }
+}
+
+#[cfg(test)]
+mod verdict_tests {
+    use super::{ReplicationConfig, ReplicationMode, ReplicationState};
+
+    /// Spec: a replica's status gives its verdict whole: none before a round; while another
+    /// thread sets the first verdict, never a reason without `checked`; a round that follows
+    /// on, checked without a reason.
+    #[test]
+    fn a_replicas_status_never_gives_a_reason_unchecked() {
+        let replica = || {
+            ReplicationState::new(ReplicationConfig {
+                mode: ReplicationMode::Replica,
+                ..ReplicationConfig::default()
+            })
+        };
+        let state = std::sync::Arc::new(replica());
+        let before = state.status(0);
+        assert_eq!((before.diverged, before.checked), (None, Some(false)));
+        let setter = std::sync::Arc::clone(&state);
+        let set = std::thread::spawn(move || drop(setter.diverge("a reason".to_owned())));
+        loop {
+            let seen = state.status(0);
+            assert!(
+                seen.diverged.is_none() || seen.checked == Some(true),
+                "a reason unchecked: {seen:?}"
+            );
+            if seen.diverged.is_some() {
+                break;
+            }
+        }
+        set.join().expect("the verdict set");
+        let settled = replica();
+        settled.settled();
+        let status = settled.status(0);
+        assert_eq!((status.diverged, status.checked), (None, Some(true)));
     }
 }
 
@@ -207,7 +303,7 @@ fn answered(error: nrese_store::StoreError) -> ApiError {
 }
 
 #[utoipa::path(get, path = "/api/v1/replication/log", tag = "replication", params(LogQuery),
-    responses((status = 200, description = "The committed records after `after`, back to back (`application/vnd.nrese.log`); headers `x-nrese-records`, `x-nrese-last-revision`, `x-nrese-latest-revision`"),
+    responses((status = 200, description = "The committed records after `after`, back to back (`application/vnd.nrese.log`); headers `x-nrese-records`, `x-nrese-last-revision`, `x-nrese-latest-revision`, and what the latest revision holds: `x-nrese-latest-quads`, `x-nrese-latest-inferred`, `x-nrese-latest-terms`"),
         (status = 404, description = "This server isn't a primary", body = crate::http::openapi::Problem),
         (status = 409, description = "A compact primary serves no replica", body = crate::http::openapi::Problem),
         (status = 410, description = "The log no longer holds the records after `after`: start from an image", body = crate::http::openapi::Problem)))]
@@ -239,10 +335,14 @@ pub async fn log(
     let mut response = (StatusCode::OK, batch.frames).into_response();
     let headers = response.headers_mut();
     headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(LOG_TYPE));
+    let counts = batch.counts;
     for (name, value) in [
         (RECORDS, batch.records as u64),
         (LAST, batch.last),
         (LATEST, batch.latest),
+        (COUNTS[0], counts.quads),
+        (COUNTS[1], counts.inferred),
+        (COUNTS[2], counts.terms),
     ] {
         headers.insert(name, HeaderValue::from(value));
     }
@@ -520,6 +620,9 @@ async fn round(
     applying: &Applying,
 ) -> anyhow::Result<usize> {
     let replication = state.replication();
+    if let Some(why) = replication.diverged() {
+        anyhow::bail!(why);
+    }
     let config = &replication.config;
     let after = state.store().current_revision();
     let url = format!(
@@ -533,7 +636,7 @@ async fn round(
             anyhow::bail!(
                 "the primary's log no longer holds revision {}: start this replica again from \
                  an empty data directory (the primary keeps its log for replicas with \
-                 storage.wal_archive = true)",
+                 store.wal_archive = true)",
                 after.saturating_add(1)
             );
         }
@@ -559,11 +662,32 @@ async fn round(
             )
         })??,
     };
-    // The store checks the whole answer against what it says before it applies any of it.
+    if progress.latest < after {
+        // Well formed only with no records and no body (`Progress::read` checked the
+        // headers): anything else contradicts itself, an error of the round.
+        if !frames.is_empty() {
+            anyhow::bail!(
+                "the primary's answer after revision {after} says no records and has a body"
+            );
+        }
+        replication.contact(progress.latest, 0, None);
+        return Err(replication.diverge(format!(
+            "this replica is at revision {after}, after its primary's latest revision {}: it \
+             stops following; start it again from an empty data directory",
+            progress.latest
+        )));
+    }
+    // The store checks the whole answer against what it says before it applies any of it:
+    // reaching its primary's latest revision, also the dictionary entries it says that
+    // version covers.
     let expected = nrese_store::LogExpectation {
         after,
         records: progress.records,
         last: progress.last,
+        terms: progress
+            .counts
+            .filter(|_| progress.last == progress.latest)
+            .map(|counts| counts.terms),
     };
     let store = state.store();
     let stop = nrese_exec::stop::StopSource::new(Some(applying.stop.clone()), None);
@@ -576,7 +700,24 @@ async fn round(
         drop(running);
         applied
     })
-    .await??;
+    .await?;
+    let applied = match applied {
+        Ok(applied) => applied,
+        // The answer is what it says, and its records don't continue this replica's
+        // dictionary: now or on a later round. (One that isn't what it says stays an error
+        // of the round.)
+        Err(
+            refused @ nrese_store::StoreError::Engine(nrese_store::EngineError::LogMismatch(_)),
+        ) => {
+            replication.contact(progress.latest, 0, None);
+            return Err(replication.diverge(format!(
+                "its primary's records after revision {after} don't continue this replica's \
+                 dictionary ({refused}): it stops following; start it again from an empty \
+                 data directory"
+            )));
+        }
+        Err(error) => return Err(error.into()),
+    };
     let published = applied.revision.saturating_sub(after) as usize;
     if applied.stopped {
         anyhow::bail!(
@@ -586,36 +727,75 @@ async fn round(
         );
     }
     replication.contact(progress.latest, published, None);
+    // At the primary's latest revision, what this version holds is checked against what
+    // the primary's holds.
+    if let Some(theirs) = progress.counts
+        && applied.revision == progress.latest
+    {
+        let (revision, own) = state.store().replication_counts();
+        if revision == progress.latest && own != theirs {
+            return Err(replication.diverge(format!(
+                "at revision {revision} this replica holds {} asserted and {} inferred \
+                 statements and {} dictionary entries, its primary {}, {} and {}: it stops \
+                 following; start it again from an empty data directory",
+                own.quads, own.inferred, own.terms, theirs.quads, theirs.inferred, theirs.terms
+            )));
+        }
+    }
+    replication.settled();
     Ok(published)
 }
 
 /// What a log answer says it carries: its record count, the revision of its last record
-/// (the asked-for one without records) and the primary's latest revision.
+/// (the asked-for one without records), the primary's latest revision, and what that
+/// version holds (`None` from a primary that sends none of the three).
 struct Progress {
     records: u64,
     last: u64,
     latest: u64,
+    counts: Option<nrese_store::LogCounts>,
 }
 
 impl Progress {
     /// The progress `headers` report for the records after `after`; an error if one is
-    /// missing or not a number, or if the primary's latest revision contradicts them.
+    /// missing or not a number, or if the primary's latest revision contradicts them. An
+    /// answer with no records whose latest revision is before `after` is well formed (the
+    /// replica's round stops on it). The counts: none of their three headers is a primary
+    /// that sends none; some of them, or one that isn't a number, an error. A header given
+    /// more than once with different values is an error too.
     /// Whether the records are what the answer says is the store's to check, before it
     /// applies any ([`nrese_store::StoreService::apply_replication_log`]).
     fn read(headers: &HeaderMap, after: u64) -> anyhow::Result<Self> {
         let header = |name: &str| {
-            headers
-                .get(name)
-                .and_then(|v| v.to_str().ok())
-                .and_then(|v| v.parse::<u64>().ok())
-                .ok_or_else(|| anyhow::anyhow!("the primary's answer has no number in {name}"))
+            let mut values = headers
+                .get_all(name)
+                .iter()
+                .map(|v| v.to_str().ok().and_then(|v| v.parse::<u64>().ok()));
+            let first = values.next().flatten();
+            match values.all(|value| value == first) {
+                true => first
+                    .ok_or_else(|| anyhow::anyhow!("the primary's answer has no number in {name}")),
+                false => Err(anyhow::anyhow!(
+                    "the primary's answer gives {name} more than once, with different values"
+                )),
+            }
+        };
+        let counts = match COUNTS.iter().any(|name| headers.contains_key(*name)) {
+            false => None,
+            true => Some(nrese_store::LogCounts {
+                quads: header(COUNTS[0])?,
+                inferred: header(COUNTS[1])?,
+                terms: header(COUNTS[2])?,
+            }),
         };
         let progress = Self {
             records: header(RECORDS)?,
             last: header(LAST)?,
             latest: header(LATEST)?,
+            counts,
         };
-        if progress.last > progress.latest || progress.latest < after {
+        let behind = progress.records == 0 && progress.last == after && progress.latest < after;
+        if !behind && (progress.last > progress.latest || progress.latest < after) {
             anyhow::bail!(
                 "the primary's answer after revision {after} says {} records, the last at \
                  revision {}, its latest {}",
@@ -630,7 +810,8 @@ impl Progress {
 
 /// Follows the primary's log until the returned [`Follower`] is stopped or dropped: asks
 /// again at once while records come, after `replication.poll` once caught up, and after a
-/// growing pause on errors (reported in the status).
+/// growing pause on errors (reported in the status). Ends once the replica stopped
+/// following ([`ReplicationStatus::diverged`]).
 pub fn follow(state: AppState) -> anyhow::Result<Follower> {
     let (client, primary) = client(&state.replication().config)?;
     let applying = Applying::default();
@@ -639,7 +820,11 @@ pub fn follow(state: AppState) -> anyhow::Result<Follower> {
         let poll = state.replication().config.poll;
         let mut pause = poll;
         loop {
-            match round(&client, &primary, &state, &owned).await {
+            let result = round(&client, &primary, &state, &owned).await;
+            if state.replication().is_diverged() {
+                break;
+            }
+            match result {
                 Ok(0) => {
                     pause = poll;
                     tokio::time::sleep(poll).await;
@@ -766,5 +951,53 @@ mod tests {
             "{:?}",
             seen.lock().unwrap()
         );
+    }
+
+    /// Spec: when the primary's log no longer holds what a replica asks for (410), the
+    /// replica's error names the setting that keeps the log as the configuration spells it:
+    /// every `….wal_archive` it names is a setting the configuration knows.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_replica_behind_the_log_names_a_setting_that_exists() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let primary = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            let app = axum::Router::new().fallback(|| async { StatusCode::GONE });
+            axum::serve(listener, app).await.unwrap();
+        });
+        let data = tempfile::tempdir().unwrap();
+        let store = nrese_store::StoreService::new(nrese_store::StoreConfig {
+            replica: true,
+            ..nrese_store::StoreConfig::on_disk(data.path())
+        })
+        .unwrap();
+        let state = AppState::new(
+            store,
+            nrese_reasoner::ReasonerService::new(nrese_reasoner::ReasonerConfig::for_mode(
+                nrese_reasoner::ReasoningMode::Rdfs,
+            )),
+            crate::policy::PolicyConfig::default(),
+            crate::ai::AiSuggestionService::disabled(),
+            crate::DeploymentPosture::OpenWorkbench,
+        )
+        .with_replication(ReplicationConfig {
+            mode: ReplicationMode::Replica,
+            primary: Some(primary.clone()),
+            ..ReplicationConfig::default()
+        });
+        let error = pull_once(&reqwest::Client::new(), &primary, &state)
+            .await
+            .unwrap_err()
+            .to_string();
+        let named: Vec<&str> = error
+            .split(|c: char| c.is_whitespace() || c == '(' || c == ')')
+            .filter(|word| word.ends_with(".wal_archive"))
+            .collect();
+        assert!(!named.is_empty(), "no setting named: {error}");
+        for key in named {
+            assert!(
+                crate::config::settings::by_key(key).is_some(),
+                "{key} is no setting: {error}"
+            );
+        }
     }
 }

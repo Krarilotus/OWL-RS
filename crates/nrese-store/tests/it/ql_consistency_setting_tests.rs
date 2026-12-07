@@ -535,6 +535,7 @@ fn ql_assessment_off_skips_work_and_retained_charge() {
                 after,
                 records: log.records as u64,
                 last: log.last,
+                terms: None,
             },
             &nrese_exec::stop::StopSource::new(None, None),
         )
@@ -610,6 +611,7 @@ fn ql_catalogue_replica_keeps_its_secondarys_copied_inferences() {
                     after,
                     records: log.records as u64,
                     last: log.last,
+                    terms: None,
                 },
                 &nrese_exec::stop::StopSource::new(None, None),
             )

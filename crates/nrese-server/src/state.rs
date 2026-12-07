@@ -245,8 +245,9 @@ impl AppState {
         self.shared.default_unavailable.get().map(String::as_str)
     }
 
-    /// Detailed health diagnostics for unavailable repositories and stopped maintenance workers.
-    pub fn degraded(&self) -> Vec<String> {
+    /// Detailed health diagnostics for unavailable repositories and stopped maintenance
+    /// workers, and the replication's divergence `diverged` (the caller's reading of it).
+    pub fn degraded(&self, diverged: Option<&str>) -> Vec<String> {
         self.default_unavailable()
             .map(|_| DEFAULT_REPOSITORY.to_owned())
             .into_iter()
@@ -271,6 +272,7 @@ impl AppState {
                     .maintenance_error()
                     .map(|error| format!("system (access): {error}")),
             )
+            .chain(diverged.map(|why| format!("replication: {why}")))
             .collect()
     }
 
@@ -404,9 +406,10 @@ impl AppState {
     }
 
     /// Started and serving strictly: not in reasoning quarantine (see
-    /// `nrese_store::reasoning_state`).
+    /// `nrese_store::reasoning_state`), and, on a replica, following its primary
+    /// ([`crate::replication::ReplicationStatus::diverged`]).
     pub fn is_ready(&self) -> bool {
-        self.is_started() && !self.is_quarantined()
+        self.is_started() && !self.is_quarantined() && !self.replication().is_diverged()
     }
 
     /// Startup has finished (the server accepts requests).

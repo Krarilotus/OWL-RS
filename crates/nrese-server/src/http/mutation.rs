@@ -96,6 +96,8 @@ fn map_error(policy: &PolicyConfig, error: MutationError, timeout_message: &str)
                 ))
             } else if matches!(source, StoreError::Forbidden(_)) {
                 ApiError::forbidden(source.to_string())
+            } else if source.is_replica_write() {
+                ApiError::conflict(source.to_string())
             } else if source.is_term_too_deep() {
                 ApiError::bad_request(format!("{source} (rdf.max_triple_term_depth)"))
             } else if !source.is_request_error() {
@@ -205,6 +207,36 @@ mod tests {
         ] {
             assert_eq!(status(error), expected);
         }
+    }
+
+    /// Spec: a read replica's refusal of a local write (`EngineError::ReplicaWrite`) is a
+    /// conflict with the server's role, 409, for every mutation kind and for a read's
+    /// mapping alike; never a server error.
+    #[test]
+    fn a_replicas_refusal_of_a_local_write_is_a_conflict() {
+        let refusal = || StoreError::Engine(EngineError::ReplicaWrite);
+        for kind in [
+            MutationKind::Update,
+            MutationKind::Tell,
+            MutationKind::GraphWrite,
+            MutationKind::GraphDelete,
+            MutationKind::Restore,
+            MutationKind::Statements,
+            MutationKind::Delta,
+        ] {
+            let source = refusal();
+            assert_eq!(
+                status(MutationError::Store { kind, source }),
+                StatusCode::CONFLICT,
+                "{kind:?}"
+            );
+        }
+        let read = crate::http::sparql::refused_or(refusal(), crate::error::ApiError::internal);
+        assert_eq!(
+            read.into_response().status(),
+            StatusCode::CONFLICT,
+            "a read's"
+        );
     }
 
     /// DC-07: a commit stopped because the process's memory couldn't be read is the server's

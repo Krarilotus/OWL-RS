@@ -60,4 +60,13 @@ pub enum EngineError {
     /// interned or written.
     #[error(transparent)]
     TermTooDeep(#[from] nrese_rdf::TermTooDeep),
+    /// A local change of a read replica's content ([`crate::EngineConfig::replica`]),
+    /// refused: a commit, a bulk load, a rematerialisation or new system vocabulary.
+    #[error("a read replica takes no local write: its content comes only from its primary's log")]
+    ReplicaWrite,
+    /// A replicated batch, well formed and what its answer says, whose dictionary entries
+    /// don't continue this engine's ([`crate::Engine::apply_log`]): refused with the engine as
+    /// it was. Applying it again can't succeed; the replica starts again from an image.
+    #[error("a replicated batch doesn't continue this engine's dictionary: {0}")]
+    LogMismatch(String),
 }
