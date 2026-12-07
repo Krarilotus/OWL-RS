@@ -61,8 +61,9 @@ level above them while unused. At any moment, the server holds charged at most t
 That sum is how early a request can be refused near a limit, and how far a recorded peak can exceed what was in use.
 A grant lives while its operator runs, or while its request's text is parsed: one grant a parse, given back when the
 parse ends. The number of parses at once is bounded only by the threads that parse: a query's and an update's run on
-the async runtime's blocking pool (tokio's default of at most 512 threads, which the server doesn't change), and a
-saved query's check on its workers (one a core). No limit on requests in flight bounds it further.
+the async runtime's blocking pool, and a saved query's check on its workers (one a core). The blocking pool holds at
+most 512 threads, tokio's default, not a setting of ours. So the parses at once hold at most 512 grant caps of spare,
+32 MiB, plus one cap a core, whatever the limits. No limit on requests in flight bounds it further.
 
 A parallel operator whose parts charge a query's budget runs them through `nrese_exec::parts::Parts`
 (`crates/nrese-exec/src/parts.rs`): grouped aggregation, the index join's chunks, a spatial filter's chunks, the
