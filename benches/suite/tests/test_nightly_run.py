@@ -320,6 +320,11 @@ class NightlyTier(unittest.TestCase):
         for rel in ("scripts/check.sh", "scripts/lib/nightly-receipt.py", "scripts/lib/gate-key.sh",
                     "scripts/lib/outside-counts.py"):
             shutil.copy(ROOT / rel, self.repo / rel)
+        # The suite's runner, standing in: it records what it is asked to run.
+        (self.repo / "benches/suite/tests").mkdir(parents=True, exist_ok=True)
+        (self.repo / "benches/suite/tests/isolation.py").write_text(
+            'import os, sys\nwith open(os.environ["CALLS"], "a") as f:\n'
+            '    f.write("contracts " + " ".join(sys.argv[1:]) + "\\n")\n', newline="\n")
         self.listed()  # no known open fault, as the stand-in workspace has none
         self.env = isolation.inherit(*fixture.LEAKS, PATH=(root / "bin").as_posix() + os.pathsep + os.environ["PATH"],
                                      NRESE_ON_BUILD_HOST="1", CALLS=self.calls.as_posix(), FAKE=self.fake.as_posix(),
@@ -348,8 +353,9 @@ class NightlyTier(unittest.TestCase):
         done = subprocess.run([BASH, "scripts/check.sh", "nightly"], cwd=self.repo, capture_output=True, text=True,
                               timeout=120, stdin=subprocess.DEVNULL, env={**self.env, **env})
         steps = {name: int(code) for code, name in re.findall(r"(?m)^ +(\d+)  (.+) \(\d+ s\)$", done.stdout)}
-        calls = [c for c in self.calls.read_text().splitlines() if c.startswith("guarded ")] \
-            if self.calls.exists() else []
+        lines = self.calls.read_text().splitlines() if self.calls.exists() else []
+        calls = [c for c in lines if c.startswith("guarded ")]
+        self.contracts = [c for c in lines if c.startswith("contracts ")]
         self.calls.unlink(missing_ok=True)
         return done.returncode, steps, calls, done.stdout + done.stderr
 
@@ -378,8 +384,13 @@ class NightlyTier(unittest.TestCase):
             f"SPEC nightly-full-forms\n{out}")
         self.assertEqual(steps, dict.fromkeys(["W3C data", "inventory", "test (full forms)", "count past 64 bits",
                                                "stack guard: build",
-                                               *(f"stack guard: {t.split('::')[1]}" for t in STACK), "receipt"], 0),
+                                               *(f"stack guard: {t.split('::')[1]}" for t in STACK),
+                                               "crate scan", "suite contracts", "receipt"], 0),
                          f"SPEC nightly-steps\n{out}")
+        # Every suite contract, unselected: the one place they run whole each day (push, quick and the Windows
+        # gate run those a change reaches).
+        self.assertEqual(self.contracts, ["contracts crate_scan", "contracts discover -s benches/suite/tests"],
+                         f"SPEC nightly-contracts-whole\n{out}")
         receipt = self.receipt()
         self.assertEqual([(c["id"], c["outcome"], c.get("reason")) for c in receipt["cases"]], [
             ("alpha slow", "skipped", "#[ignore]d: no step of the tier runs it"), ("alpha t1", "passed", None),
