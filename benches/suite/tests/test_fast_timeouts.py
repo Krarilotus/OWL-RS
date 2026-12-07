@@ -18,8 +18,8 @@ spec.loader.exec_module(fast)
 
 class CaseTimeouts(unittest.TestCase):
     def measure(self, tool, timeout, runtime="docker", **extra):
-        case = dict(name="timeout-contract", data="none", args=[], queries="", metric="load_s",
-                    cap_gb=2, tool=tool, **extra)
+        case = {**dict(name="timeout-contract", data="none", args=[], queries="", metric="load_s",
+                       cap_gb=2, tool=tool), **extra}
         if timeout is not None:
             case["timeout_s"] = timeout
         with tempfile.TemporaryDirectory() as tmp:
@@ -61,6 +61,21 @@ class CaseTimeouts(unittest.TestCase):
         self.assertIn("--setup", calls[0].args[2][-1])
         self.assertNotIn("--setup", calls[1].args[2][-1])
         self.assertNotIn("timeout", calls[-1].kwargs)
+
+    def test_fresh_scratch_empties_the_scratch_before_every_process_and_removes_it_after(self):
+        # Spec (benches/cases/README.md, `fresh_scratch`): a case that loads into a new store in its
+        # scratch (`--store {scratch}/store`) starts each fresh process with an empty scratch, so a
+        # repetition never loads into the store an earlier one filled; the scratch goes once the case
+        # is measured.
+        _, calls = self.measure("perf_lab", 1800, args=["--store", "{scratch}/store"], fresh_scratch=True,
+                                repeat=3)
+        scratch = f"{fast.VOLUME_SCRATCH}/timeout-contract"
+        for call in calls[:3]:
+            shell = call.args[2][-1]
+            self.assertTrue(shell.startswith(f"rm -rf {scratch} && mkdir -p {scratch} && "), shell)
+            self.assertIn(f"'{scratch}/store'", shell)
+        self.assertEqual(len(calls), 4)  # three processes, then the scratch removed
+        self.assertEqual(calls[-1].args[2], ["rm", "-rf", scratch])
 
 
 class Repetitions(unittest.TestCase):

@@ -571,3 +571,60 @@ fn a_malformed_string_is_skipped_within_the_window_only() {
         }
     }
 }
+
+/// A triple term written `depth` levels deep, around `<http://e/o>`.
+fn written(depth: usize) -> String {
+    let mut text = "<<( <http://e/a> <http://e/b> ".repeat(depth);
+    text.push_str("<http://e/o>");
+    text.push_str(&" )>>".repeat(depth));
+    text
+}
+
+/// The depths of the terms that `text`'s `rdf:reifies` statements reify.
+fn reified_depths(format: RdfFormat, text: &str) -> Result<Vec<usize>, RdfParseError> {
+    let reifies = nrese_rdf::vocab::rdf::REIFIES;
+    Ok(parse(format, text)?
+        .iter()
+        .filter(|quad| quad.predicate.as_ref() == reifies)
+        .map(|quad| nrese_rdf::triple_depth(quad.object.as_ref()))
+        .collect())
+}
+
+/// Spec (the Turtle grammar's annotations; `RdfParser`'s docs): an annotation reifies its statement
+/// with a triple term around the statement's object, a level deeper than that object. Around
+/// an object written at the ceiling the reader passes that term on as it is, a level past the
+/// ceiling, by either form of annotation, in Turtle and in TriG; a store refuses it at its
+/// quad. A reified triple's own brackets count in the nesting written, so around the deepest
+/// object they take its term is at the ceiling, and a level deeper is refused as too deep.
+#[test]
+fn a_term_an_annotation_builds_past_the_ceiling_is_passed_on_unchecked() {
+    let ceiling = nrese_rdf::MAX_TRIPLE_TERM_DEPTH;
+    let reified = |depth: usize| {
+        format!(
+            "<http://e/x> <http://e/q> << <http://e/s> <http://e/p> {} >> .",
+            written(depth)
+        )
+    };
+    for format in [RdfFormat::Turtle, RdfFormat::TriG] {
+        for annotation in ["~ <http://e/r>", "{| <http://e/q> <http://e/v> |}"] {
+            let text = format!(
+                "<http://e/s> <http://e/p> {} {annotation} .",
+                written(ceiling)
+            );
+            let depths = reified_depths(format, &text)
+                .unwrap_or_else(|error| panic!("{format:?} {annotation}: {error}"));
+            assert_eq!(depths, [ceiling + 1], "{format:?} {annotation}");
+        }
+        let depths = reified_depths(format, &reified(ceiling - 1))
+            .unwrap_or_else(|error| panic!("{format:?} a reified triple: {error}"));
+        assert_eq!(depths, [ceiling], "{format:?} a reified triple");
+        let Err(RdfParseError::Syntax(error)) = parse(format, &reified(ceiling)) else {
+            panic!("{format:?}: a reified triple past the nesting written was read")
+        };
+        let past = nrese_rdf::TermTooDeep {
+            depth: ceiling + 1,
+            limit: ceiling,
+        };
+        assert_eq!(error.term_too_deep(), Some(past), "{format:?}: {error}");
+    }
+}

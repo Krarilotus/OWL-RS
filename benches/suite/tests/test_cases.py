@@ -67,6 +67,7 @@ class Mistakes(unittest.TestCase):
         self.assertEqual(self.problems(absent={"main": "supported inference"}), [])
         self.assertEqual(self.problems(tool="classify-el", phases=["read", "normalise", "wall"]), [])
         self.assertEqual(self.problems(tool="classify-horn", phases=["read", "owl", "write"]), [])
+        self.assertEqual(self.problems(fresh_scratch=True), [])
 
     def test_each_mistake_is_named(self):
         for changes, words in [
@@ -93,6 +94,10 @@ class Mistakes(unittest.TestCase):
             # unobserved after the drop).
             ({"tool": "classify-el", "phases": ["read", "normalise", "saturate", "assemble", "write"]},
              "phases: leaving out prepare, it declares wall"),
+            # README.md `fresh_scratch`: true or left out; a setup's store would be gone for every
+            # process after the first.
+            ({"fresh_scratch": "yes"}, "fresh_scratch is true or left out"),
+            ({"fresh_scratch": True, "setup": ["--store", "{scratch}/store"]}, "never beside a setup"),
         ]:
             with self.subTest(changes=changes):
                 found = self.problems(**changes)

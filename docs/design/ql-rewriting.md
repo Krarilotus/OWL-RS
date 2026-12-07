@@ -356,7 +356,9 @@ can equate individuals is always told as one that equates individuals. A hazard 
 affects every term reaches a query's predicate only where the predicate occurs in an
 asserted statement (as predicate, subject or object) of a graph the schema was read from,
 or is of the reserved vocabulary: no axiom and no rule concludes a statement of a property
-no statement holds, and equality equates only terms statements hold. Under `owl2-ql`,
+no statement holds, and equality equates only terms statements hold. A property path
+that can match zero steps (`p*`, `p?`) reaches it whatever its properties hold, since a
+match of zero steps needs no statement of them. Under `owl2-ql`,
 with the default `reasoner.ql_consistency = "off"`, an otherwise complete inference result
 is capped at `sound-only` with `consistency-not-assessed` (or `unsound` if a missing row can
 make a returned row wrong). With `reasoner.ql_consistency = "on"`, a successful assessment

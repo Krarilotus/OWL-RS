@@ -600,8 +600,10 @@ the tableau). Pairs that hang are recorded in their case (`hangs`) and not run a
 | `el-classify-irregular` | dl | el | elk: el, konclude: dl | ELK | the same EL ontology with an irregular role chain (r1 ∘ r2 ⊑ r3, r3 ⊑ r1): outside OWL 2 DL and OWL 2 EL, which keeps the regularity of Structural Specification §11.2 (Profiles §2.2.6) |
 | `horn-classify` | dl | dl | hermit: dl, konclude: dl, openllet: dl | Konclude | classification of 1,500 Horn classes beyond EL (inverse roles, universals) by the context core |
 | `canon-twins` | dl | canonical | none: NRESE's own column |  | blank-node canonicalisation: 3,000 equal children and 200 rings of 12, under two labellings (time grows with the square of the twins: 2,000 0.6 s, 8,000 12.7 s on 6 Oct 2026) |
-| `mem-load-2g` | memory | none | none: NRESE's own column |  | a 10 M-statement bulk load in a 2 GiB container, spilling past a 256 MiB budget |
-| `mem-load-20m-2g` | memory | none | none: NRESE's own column |  | a 20 M-statement load in 2 GiB with a 512 MiB budget: the dictionary isn't under the budget (the frontier) |
+| `mem-load-2g` | memory | none | none: NRESE's own column |  | a 10 M-statement bulk load into memory in a 2 GiB container: its 256 MiB budget has no effect without a store on disk, so nothing spills (mem-load-2g-spill spills) |
+| `mem-load-20m-2g` | memory | none | none: NRESE's own column |  | a 20 M-statement load into memory in 2 GiB (the frontier): its 512 MiB budget has no effect without a store on disk, so nothing spills (mem-load-20m-2g-spill spills) |
+| `mem-load-2g-spill` | memory | none | none: NRESE's own column |  | a 10 M-statement bulk load into a new store on disk in a 2 GiB container, spilling past a 256 MiB budget |
+| `mem-load-20m-2g-spill` | memory | none | none: NRESE's own column |  | a 20 M-statement bulk load into a new store on disk in 2 GiB, spilling past a 512 MiB budget |
 | `mem-reason-2g` | memory | owl2-rl | none: NRESE's own column |  | LUBM 10 materialised (OWL 2 RL) and queried in a 2 GiB container |
 | `mem-reason-lubm100-2g` | memory | owl2-rl | none: NRESE's own column |  | LUBM 100 materialised in a 2 GiB container: the frontier until reasoning spills |
 | `load-entities` | load | none | jena: plain, qlever: plain, oxigraph: plain, virtuoso: plain | Jena | bulk load of 20 M statements (the harness's entity shape) into memory |
