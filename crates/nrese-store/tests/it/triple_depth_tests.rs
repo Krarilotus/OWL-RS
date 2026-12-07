@@ -447,6 +447,28 @@ fn a_term_an_annotation_builds_past_the_ceiling_is_the_stores_refusal_at_its_qua
     }
 }
 
+/// The file conversion holds no store: it writes what the Turtle reader reads, and the reader
+/// passes on the term an annotation builds a level past the ceiling, around an object at the
+/// ceiling, as the standard allows (`RdfParser`'s docs). So the conversion writes that term as
+/// it is; the store's routes refuse it at its quad (above).
+#[test]
+fn the_file_conversion_passes_on_a_term_an_annotation_builds_past_the_ceiling() {
+    let dir = tempfile::tempdir().expect("dir");
+    let (input, output) = (
+        dir.path().join("annotated.ttl"),
+        dir.path().join("annotated.nq"),
+    );
+    std::fs::write(&input, annotated(B)).expect("the input");
+    let statements = nrese_store::convert_file(&input, &output).expect("converted");
+    assert_eq!(statements, 2, "the statement and its reification");
+    let written = std::fs::read_to_string(&output).expect("the output");
+    let deepest = written
+        .lines()
+        .map(|line| line.matches("<<(").count())
+        .max();
+    assert_eq!(deepest, Some(B + 1), "{written}");
+}
+
 /// An `INSERT … WHERE` whose template wraps a bound term stores it at `B` and refuses it past.
 #[test]
 fn an_insert_template_stores_the_bound_and_refuses_past_it() {
