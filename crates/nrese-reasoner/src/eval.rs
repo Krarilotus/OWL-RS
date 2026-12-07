@@ -2525,7 +2525,10 @@ pub struct GroundProgram {
     /// bodiless fact's, and each transitive predicate's: a backward proof that uses an
     /// instance must prove them too.
     premises: Vec<Vec<Triple>>,
-    bodiless_premises: hashbrown::HashMap<Triple, Vec<Triple>>,
+    /// Shared by the facts of one bodiless rule, whose heads were all grounded on the same
+    /// schema facts: a list's `cls-oo` has a head per member and its premises name every
+    /// cell, so a copy per head grew with the square of the list (D16-1308).
+    bodiless_premises: hashbrown::HashMap<Triple, std::sync::Arc<[Triple]>>,
     transitive_premises: hashbrown::HashMap<u64, Vec<Triple>>,
     /// Further sets of schema facts the same ground rule, bodiless fact or transitive
     /// predicate was grounded on (a proof needs one; support graph sets need all).
@@ -2585,12 +2588,14 @@ impl GroundProgram {
             None
         } else if rule.body.is_empty() {
             if let Head::Facts(heads) = &rule.head {
+                let shared: std::sync::Arc<[Triple]> = premises.as_slice().into();
                 for head in heads {
                     let fact = instantiate_head(head, &[]);
                     if self.bodiless.insert(fact) {
                         self.facts.push(fact);
-                        self.bodiless_premises.insert(fact, premises.clone());
-                    } else if self.bodiless_premises.get(&fact) != Some(&premises) {
+                        self.bodiless_premises
+                            .insert(fact, std::sync::Arc::clone(&shared));
+                    } else if self.bodiless_premises(fact) != premises.as_slice() {
                         self.other(Grounding::Bodiless(fact), premises.clone());
                     }
                 }
@@ -2746,7 +2751,9 @@ impl GroundProgram {
 
     /// The schema facts a bodiless fact was grounded on (empty if none, or not bodiless).
     pub fn bodiless_premises(&self, fact: Triple) -> &[Triple] {
-        self.bodiless_premises.get(&fact).map_or(&[], Vec::as_slice)
+        self.bodiless_premises
+            .get(&fact)
+            .map_or(&[], |premises| &premises[..])
     }
 
     /// Files one ground consistency rule (from `source`); returns its index if new.
@@ -3183,9 +3190,14 @@ impl GroundProgram {
     pub fn schema_premises(&self) -> HashSet<Triple> {
         self.premises
             .iter()
-            .chain(self.bodiless_premises.values())
-            .chain(self.transitive_premises.values())
-            .chain(self.other_premises.values().flatten())
+            .map(Vec::as_slice)
+            .chain(
+                self.bodiless_premises
+                    .values()
+                    .map(|premises| &premises[..]),
+            )
+            .chain(self.transitive_premises.values().map(Vec::as_slice))
+            .chain(self.other_premises.values().flatten().map(Vec::as_slice))
             .flatten()
             .copied()
             .collect()
