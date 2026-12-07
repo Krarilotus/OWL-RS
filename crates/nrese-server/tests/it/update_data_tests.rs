@@ -91,3 +91,112 @@ async fn a_refused_term_is_shown_as_a_bounded_excerpt() -> Result<(), Box<dyn st
     );
     Ok(())
 }
+
+/// `request` posted to `path` as `content_type`: its status and body.
+async fn post(
+    app: &axum::Router,
+    path: &str,
+    content_type: &str,
+    request: &str,
+) -> Result<(StatusCode, String), Box<dyn std::error::Error>> {
+    let response = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(path)
+                .method(Method::POST)
+                .header("content-type", content_type)
+                .header("accept", "application/sparql-results+json")
+                .body(Body::from(request.to_owned()))?,
+        )
+        .await?;
+    let status = response.status();
+    Ok((status, body_text(response).await?))
+}
+
+/// A data block's graph name is checked where the block opens, whether or not the block holds
+/// a statement: a variable names no graph of data, so the whole request is refused and none of
+/// its operations applied.
+#[tokio::test]
+async fn a_variable_naming_an_empty_data_graph_refuses_the_whole_request()
+-> Result<(), Box<dyn std::error::Error>> {
+    let triple = "<http://example.com/s> <http://example.com/p> <http://example.com/o>";
+    let mut failures = Vec::new();
+    for (operation, update) in [
+        (
+            "INSERT DATA",
+            format!("INSERT DATA {{ GRAPH ?g {{ }} }} ; INSERT DATA {{ {triple} }}"),
+        ),
+        (
+            "DELETE DATA",
+            format!("INSERT DATA {{ {triple} }} ; DELETE DATA {{ GRAPH ?g {{ }} }}"),
+        ),
+    ] {
+        let app = test_app()?;
+        let (status, body) = post(
+            &app,
+            "/dataset/update",
+            "application/sparql-update",
+            &update,
+        )
+        .await?;
+        let column = update.find("?g").ok_or("the update names ?g")? + 1;
+        let detail = format!(
+            "SPARQL syntax error: line 1, column {column}: {operation} can't hold the variable ?g as a graph name"
+        );
+        let (ask, answer) = post(
+            &app,
+            "/dataset/query",
+            "application/sparql-query",
+            &format!("ASK {{ {triple} }}"),
+        )
+        .await?;
+        let applied = serde_json::from_str::<serde_json::Value>(&answer)?["boolean"] == true;
+        let shown = serde_json::from_str::<serde_json::Value>(&body)
+            .map(|problem| problem["detail"] == detail.as_str())
+            .unwrap_or(false);
+        if status != StatusCode::BAD_REQUEST || !shown || ask != StatusCode::OK || applied {
+            failures.push(format!(
+                "`{update}`: {status} {body}; the other operation applied: {applied} (ASK {ask})"
+            ));
+        }
+    }
+    assert!(failures.is_empty(), "{failures:#?}");
+    Ok(())
+}
+
+/// A blank node label used by two `INSERT DATA` operations is named as an excerpt of at most
+/// 200 bytes (`nrese_sparql_syntax::term::REFUSED_TERM_BYTES`), however long the label is.
+#[tokio::test]
+async fn a_blank_node_shared_by_two_inserts_is_named_by_a_bounded_excerpt()
+-> Result<(), Box<dyn std::error::Error>> {
+    const TERM_BYTES: usize = 200;
+    let app = test_app()?;
+    let label = "b".repeat(4096);
+    let data = format!("_:{label} <http://example.com/p> <http://example.com/o>");
+    let update = format!("INSERT DATA {{ {data} }} ; INSERT DATA {{ {data} }}");
+    let (status, body) = post(
+        &app,
+        "/dataset/update",
+        "application/sparql-update",
+        &update,
+    )
+    .await?;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{} bytes", body.len());
+    let problem: serde_json::Value = serde_json::from_str(&body)?;
+    let detail = problem["detail"]
+        .as_str()
+        .ok_or("the problem has a detail")?;
+    let before = "SPARQL syntax error: line 1, column 1: the blank node ";
+    let after = " is used by two INSERT DATA operations";
+    assert!(
+        detail.len() <= before.len() + TERM_BYTES + '…'.len_utf8() + after.len(),
+        "the detail has {} bytes",
+        detail.len()
+    );
+    assert!(
+        detail.starts_with(&format!("{before}_:bbbb")) && detail.ends_with(&format!("…{after}")),
+        "{detail}"
+    );
+    Ok(())
+}
