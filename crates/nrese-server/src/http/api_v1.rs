@@ -516,7 +516,8 @@ struct ExplanationStep {
     responses((status = 200, description = "`{\"steps\": [...]}`: the statement first, each step with its premises; with `justifications`, `{\"mode\", \"justifications\" | \"statements\", \"complete\", \"verified\"}`", body = Explanation),
         (status = 400, description = "An unknown `justifications` mode", body = crate::http::openapi::Problem),
         (status = 403, description = "Statement explanations require a grant to read every graph (problem type `https://nrese.dev/problems/explanation-needs-every-graph`)", body = crate::http::openapi::Problem),
-        (status = 404, description = "The statement doesn't hold, or reasoning is off; under `owl2-dl`, a statement the rules don't derive is explained by `owl2_dl` (a minimal set of axioms) if OWL 2 DL entails it", body = crate::http::openapi::Problem)))]
+        (status = 404, description = "The statement doesn't hold, or reasoning is off; under `owl2-dl`, a statement the rules don't derive is explained by `owl2_dl` (a minimal set of axioms) if OWL 2 DL entails it", body = crate::http::openapi::Problem),
+        (status = 422, description = "The statement holds and the search found no derivation within its limits (4,096 inferred statements examined, up to 16 ordinary derivations kept of each, plus any axiom candidate) nor, under `owl2-dl`, an OWL 2 DL justification; or under `owl2-dl` OWL 2 DL doesn't decide it (problem type `https://nrese.dev/problems/incomplete-answer`)", body = crate::http::openapi::Problem)))]
 /// Why the statement `subj pred obj` (N-Triples terms, as RDF4J's parameters) holds: a
 /// derivation from asserted statements, the statement first. 404 if it doesn't hold or
 /// reasoning is off; 403 for users whose grant covers only some graphs.
@@ -590,26 +591,18 @@ pub async fn explain(
             .insert(super::sparql::COMPLETENESS, claim);
         return Ok(response);
     }
-    let dl = state.store().dl().active();
     let found = tokio::task::spawn_blocking(move || {
         let statement = [subject.as_ref(), predicate.as_ref(), object.as_ref()];
-        let steps =
-            store.explain_statement(program, &scope, statement[0], statement[1], statement[2])?;
-        match steps {
-            Some(steps) => Ok(Some((steps, None))),
-            // Not derived by the rules: under owl2-dl, why OWL 2 DL entails it, or an
-            // incomplete answer where that isn't decided.
-            None if dl => store
-                .explain_dl(&scope, statement)
-                .map(|found| found.map(|e| (Vec::new(), Some(e)))),
-            None => Ok(None),
-        }
+        store.explain_held(program, &scope, statement)
     })
     .await
     .map_err(|error| ApiError::internal(error.to_string()))?
     .map_err(|error| super::sparql::map_query_error(&state.policy(), error))?
     .ok_or_else(|| ApiError::not_found("the statement doesn't hold"))?;
-    let (steps, owl2_dl) = found;
+    let (steps, owl2_dl) = match found {
+        nrese_store::dl::explain::HeldBecause::Rules(steps) => (steps, None),
+        nrese_store::dl::explain::HeldBecause::Dl(explanation) => (Vec::new(), Some(explanation)),
+    };
     let claim = owl2_dl
         .as_ref()
         .map(|explanation| super::sparql::claim_header(&explanation.claim));

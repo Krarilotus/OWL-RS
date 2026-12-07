@@ -227,6 +227,17 @@ pub struct DlExplanation {
     pub claim: crate::Claim,
 }
 
+/// Why a statement holds ([`crate::StoreService::explain_held`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HeldBecause {
+    /// The rules' derivation from asserted statements, the statement first.
+    Rules(Vec<crate::reasoning::InferenceStep>),
+    /// Under `owl2-dl`, for a statement without a derivation from the rules: a set of the
+    /// ontology's axioms OWL 2 DL entails it from, minimal unless its `minimal` says the
+    /// minimisation stopped first.
+    Dl(DlExplanation),
+}
+
 /// The justification's axioms with their sources, decoded: each triple of an axiom's RDF
 /// form under every graph of `snapshot` (its ontology's) that asserts it.
 pub(crate) fn explained(
@@ -256,6 +267,35 @@ pub(crate) fn explained(
 }
 
 impl crate::StoreService {
+    /// Why the statement holds under `program`: the rules' derivation
+    /// ([`Self::explain_statement`]); under `owl2-dl`, for a statement the rules don't derive
+    /// or whose derivation their search didn't reach, OWL 2 DL's justification
+    /// ([`Self::explain_dl`]). `None` if it doesn't hold. A statement the rules hold stays
+    /// [`crate::StoreError::Incomplete`] when their search didn't reach its derivation and
+    /// OWL 2 DL gives none: the rules hold more than OWL 2 DL reads (user rules), so OWL 2
+    /// DL's "doesn't hold" or "undecided" doesn't decide it.
+    pub fn explain_held(
+        &self,
+        program: impl Into<nrese_reasoner::RuleProgram>,
+        scope: &crate::ReadScope,
+        statement: [nrese_rdf::TermRef<'_>; 3],
+    ) -> crate::StoreResult<Option<HeldBecause>> {
+        use crate::StoreError::Incomplete;
+        let [s, p, o] = statement;
+        let under_dl = self.dl().active();
+        let held = match self.explain_statement(program, scope, s, p, o) {
+            Ok(Some(steps)) => return Ok(Some(HeldBecause::Rules(steps))),
+            Ok(None) if under_dl => None,
+            Err(Incomplete(held)) if under_dl => Some(held),
+            other => return other.map(|_| None),
+        };
+        match (self.explain_dl(scope, statement), held) {
+            (Ok(Some(dl)), _) => Ok(Some(HeldBecause::Dl(dl))),
+            (Ok(None) | Err(Incomplete(_)), Some(held)) => Err(Incomplete(held)),
+            (dl, _) => dl.map(|_| None),
+        }
+    }
+
     /// Why the statement `subject predicate object` holds under OWL 2 DL: a minimal set
     /// of the asserted ontology's axioms entailing it, with where each was read from
     /// (the module docs); `None` if it doesn't hold. [`crate::StoreError::Incomplete`]

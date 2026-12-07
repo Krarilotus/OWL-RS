@@ -3685,7 +3685,8 @@ impl StoreService {
 
     /// Why the statement `subject predicate object` holds under `program`: a derivation of
     /// it from asserted statements, the statement first ([`crate::reasoning::explain_fact`]).
-    /// `None` if it doesn't hold (or no derivation was found within the budget).
+    /// `None` if it doesn't hold; [`StoreError::Incomplete`] if it holds and the search found
+    /// no derivation within its limits.
     ///
     /// Requires a grant to read every graph.
     pub fn explain_statement(
@@ -3708,13 +3709,30 @@ impl StoreService {
         let snapshot = self.explanation_snapshot();
         let envelope = self.explanation_envelope();
         self.view_of(&snapshot, None, &envelope, None)?;
+        let regime = nrese_sparql::Regime::of_ruleset(&program.name());
         let program = self.bound_program(&snapshot, self.program(program))?;
         let Some(fact) = Self::fact_of(&snapshot, statement) else {
             return Ok(None);
         };
-        self.proof_within(|stop| {
+        let found = self.proof_within(|stop| {
             nrese_reasoner::engine::explain_fact_until(&program, &snapshot, fact, None, stop)
-        })
+        })?;
+        let Some(Err(exhausted)) = found else {
+            return Ok(found.and_then(Result::ok));
+        };
+        let mut status = nrese_sparql::Completeness::under(regime);
+        status.incomplete("rules", exhausted.to_string());
+        let claim = self.assess(
+            Revision::Committed(&snapshot),
+            Evidence::Service {
+                status,
+                verdict: None,
+            },
+        );
+        Err(StoreError::Incomplete(Box::new(crate::IncompleteAnswer {
+            status: claim,
+            unresolved: Vec::new(),
+        })))
     }
 
     /// The justifications of the statement `subject predicate object` under `program`:

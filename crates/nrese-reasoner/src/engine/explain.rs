@@ -8,6 +8,7 @@ use nrese_engine::{GraphSelector, ReadModel, Snapshot, TermId, Transaction};
 use super::{Program, decoded, pattern, triple};
 use crate::delta::{Base, VisitsBase};
 use crate::eval::{GroundProgram, NEVER, Poller, Probe, Stop, Stopped, Visit};
+use crate::explain::Exhausted;
 use crate::ir::{Triple, Violation};
 
 /// What an OWL 2 RL consistency rule's violation means, for reject reports.
@@ -119,7 +120,7 @@ pub fn explain_violation_until(
                     Some((snapshot, ground))
                 })
                 && let Some(poll) = Poller::new(stop)
-                && let Some(explanation) = crate::explain::explain_with_until(
+                && let Some(Ok(explanation)) = crate::explain::explain_with_until(
                     &SnapshotBase {
                         snapshot,
                         axioms: &program.axioms,
@@ -223,8 +224,8 @@ pub struct InferenceStep {
 const EXPLANATION_BUDGET: usize = 4096;
 
 /// Why the fact `[s, p, o]` holds in `snapshot` under `program`: a derivation of it from
-/// asserted facts ([`crate::explain`]), the fact first. `None` if it doesn't
-/// hold, or no derivation is found within the budget.
+/// asserted facts ([`crate::explain`]), the fact first. `None` if it doesn't hold;
+/// [`Exhausted`] if it holds and no derivation is found within the budget.
 ///
 /// `readable`, where the requester may not read every graph, tells whether an asserted
 /// statement is in a graph it may read: steps on others are `hidden`.
@@ -233,7 +234,7 @@ pub fn explain_fact(
     snapshot: &Snapshot,
     fact: Triple,
     readable: Option<&dyn Fn(Triple) -> bool>,
-) -> Option<Vec<InferenceStep>> {
+) -> Option<Result<Vec<InferenceStep>, Exhausted>> {
     explain_fact_until(program, snapshot, fact, readable, NEVER)
 }
 
@@ -244,7 +245,7 @@ pub fn explain_fact_until(
     fact: Triple,
     readable: Option<&dyn Fn(Triple) -> bool>,
     stop: Stop<'_>,
-) -> Option<Vec<InferenceStep>> {
+) -> Option<Result<Vec<InferenceStep>, Exhausted>> {
     let base = SnapshotBase {
         snapshot,
         axioms: &program.axioms,
@@ -254,39 +255,41 @@ pub fn explain_fact_until(
         rules: &rules,
         ..program.rules()
     };
-    let explanation = crate::explain::explain_until(&base, rules, fact, EXPLANATION_BUDGET, stop)?;
+    let explanation =
+        match crate::explain::explain_until(&base, rules, fact, EXPLANATION_BUDGET, stop)? {
+            Ok(explanation) => explanation,
+            Err(exhausted) => return Some(Err(exhausted)),
+        };
     let decode = |id: u64| decoded(snapshot.decode(TermId::from_raw(id)), id);
-    Some(
-        explanation
-            .steps
-            .into_iter()
-            .map(|step| {
-                let [s, p, o] = step.fact;
-                if step.rule.is_none() && readable.is_some_and(|readable| !readable(step.fact)) {
-                    return InferenceStep {
-                        subject: String::new(),
-                        predicate: String::new(),
-                        object: String::new(),
-                        origin: "hidden",
-                        rule: None,
-                        premises: step.premises,
-                    };
-                }
-                InferenceStep {
-                    subject: decode(s),
-                    predicate: decode(p),
-                    object: decode(o),
-                    origin: if step.rule.is_some() {
-                        "inferred"
-                    } else {
-                        "asserted"
-                    },
-                    rule: step.rule,
+    Some(Ok(explanation
+        .steps
+        .into_iter()
+        .map(|step| {
+            let [s, p, o] = step.fact;
+            if step.rule.is_none() && readable.is_some_and(|readable| !readable(step.fact)) {
+                return InferenceStep {
+                    subject: String::new(),
+                    predicate: String::new(),
+                    object: String::new(),
+                    origin: "hidden",
+                    rule: None,
                     premises: step.premises,
-                }
-            })
-            .collect(),
-    )
+                };
+            }
+            InferenceStep {
+                subject: decode(s),
+                predicate: decode(p),
+                object: decode(o),
+                origin: if step.rule.is_some() {
+                    "inferred"
+                } else {
+                    "asserted"
+                },
+                rule: step.rule,
+                premises: step.premises,
+            }
+        })
+        .collect()))
 }
 
 /// Which justifications of an inferred statement to compute ([`justify_fact`]), in order

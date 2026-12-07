@@ -529,9 +529,11 @@ leave something out.
   }
   ```
 - For a reader of every graph, an explanation of what the rules derived (`/explain`) examines
-  at most 4,096 statements.
-  Outside `owl2-dl`, a derivation it doesn't find within them is answered 404, the same as for a
-  statement that doesn't hold, so you can't tell the two apart. Justifications
+  at most 4,096 inferred statements and keeps up to 16 ordinary derivations of each, plus any
+  axiom candidate.
+  A statement that holds but whose derivation it doesn't find within those limits is answered
+  422, an incomplete answer with its reason from `rules`, unless under `owl2-dl` OWL 2 DL
+  explains it. Justifications
   (`justifications=…`) say `complete: false` when a budget cut them short, and under `owl2-dl`
   a set of axioms past `dl.explanation_tests` or `dl.timeout` comes back unminimised, with
   `minimal: false`. Where OWL 2 DL doesn't decide it, the answer is a 422 that says why, not a
