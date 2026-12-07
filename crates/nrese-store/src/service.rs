@@ -4302,10 +4302,10 @@ fn withholds_certification(prepared: &PreparedQuery) -> bool {
 
 /// Whether `op` only adds statements: an Add, or an update of `INSERT DATA` alone as it
 /// parses without the store's prefixes (one that needs them counts as one that may delete).
-/// Parsed charged as its replay parses it (`apply_sparql_update`), within its own memory
-/// limit or, without one, `memory`'s (the reading query's), so that it is refused as the
-/// replay would refuse it; to an envelope of its own within `shared`, the budget the
-/// requests share, dropped when it returns: never the reading query's.
+/// Parsed charged in the room its replay parses it in (`apply_sparql_update`), so that it is
+/// refused as the replay would refuse it: an envelope of its own limit within `shared`, the
+/// budget the requests share, or without one a part of `memory`, the reading query's
+/// envelope; released when it returns.
 fn adds_only(
     op: &crate::StatementOp,
     shared: Option<std::sync::Arc<nrese_exec::SharedBudget>>,
@@ -4318,10 +4318,9 @@ fn adds_only(
         _ => return Ok(false),
     };
     let insert = |op: &Op| matches!(op, Op::InsertData { .. });
-    let reading = Some(memory.limit()).filter(|&limit| limit != usize::MAX);
-    let limit = request.memory_limit.or(reading);
-    let charge =
-        crate::query_executor::ParseCharge::on(&nrese_exec::Envelope::exact(limit, shared));
+    let own = request.memory_limit;
+    let own = own.map(|limit| nrese_exec::Envelope::exact(Some(limit), shared));
+    let charge = crate::query_executor::ParseCharge::on(own.as_ref().unwrap_or(memory));
     // Read as its run reads it (`nrese_sparql::compat`), the charge held until the update
     // is freed.
     let parsed = nrese_sparql::compat::parse_update_charged(
