@@ -19,12 +19,15 @@ use nrese_reasoner::vocabulary::LocalVocabulary;
 #[global_allocator]
 static ALLOCATOR: measure::Measured<std::alloc::System> = measure::Measured(std::alloc::System);
 
+/// Sets of premises, each sorted.
+type Proofs = Vec<Vec<[u64; 3]>>;
+
 /// The build of the ground program for `lists` `owl:oneOf` lists of the same `members`
 /// individuals for one class, each list with cells of its own: the most bytes it holds at
 /// once, the program included; every set of premises the program keeps for one member's
 /// type fact, read after the measurement; and the premises each list grounds that fact on
 /// (its axiom and every cell's two facts). Both lists of sets are sorted, each set too.
-fn build(members: usize, lists: usize) -> (usize, Vec<Vec<[u64; 3]>>, Vec<Vec<[u64; 3]>>) {
+fn build(members: usize, lists: usize) -> (usize, Proofs, Proofs) {
     let mut v = LocalVocabulary::default();
     let schema = Schema::owl(&mut v);
     let list_vocabulary = ListVocabulary::new(&mut v);
@@ -61,7 +64,7 @@ fn build(members: usize, lists: usize) -> (usize, Vec<Vec<[u64; 3]>>, Vec<Vec<[u
     };
     let (ground, peak) = measure::measure(|| program(&base, rules));
     let fact = [individuals[0], schema.rdf_type(), class];
-    let mut kept: Vec<Vec<[u64; 3]>> = ground
+    let mut kept: Proofs = ground
         .unpolled()
         .premise_alternatives(Grounding::Bodiless(fact))
         .into_iter()
