@@ -155,6 +155,30 @@ fn a_read_by_a_variable_graph_names_no_rl_closure() {
     );
 }
 
+/// A read of one named graph alone, its dataset the store's own: every pattern is under
+/// `GRAPH :g2`, so it never reads the store's default graph, where the inferred statements
+/// are.
+const NAMED_GRAPH_ONLY: &str = "SELECT ?x WHERE { GRAPH :g2 { ?x a :Animal } }";
+
+/// Spec: a read whose patterns all read a named graph other than the store's default graph
+/// doesn't read the RL closure, so it isn't told it answers over it: without the bounds' view
+/// it is told why (the request's time was up) and that its answers aren't checked against
+/// the bounds.
+#[test]
+fn a_read_of_a_named_graph_alone_names_no_rl_closure() {
+    let dl = store();
+    let header = told(dl.store(), &ReadScope::All, NAMED_GRAPH_ONLY, true);
+    println!("DATASET named graph alone, no view: {header}");
+    assert!(
+        header.starts_with("sound-only; regime=owl2-dl;") && header.contains(TIME_UP),
+        "setup: the read had no bounds' view: {header}"
+    );
+    assert!(
+        header.contains(NOT_CHECKED) && !header.contains(OVER_THE_CLOSURE),
+        "{header}"
+    );
+}
+
 /// The `NRESE-Completeness` header of `query` (over [`PREFIXES`]) read inside a transaction
 /// with one operation pending, an unrelated addition.
 fn pending(store: &StoreService, query: &str) -> String {
