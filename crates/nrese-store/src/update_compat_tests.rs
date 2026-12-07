@@ -212,70 +212,324 @@ fn a_staged_update_is_prepared_within_its_own_limit() {
     assert!(own, "{refused}");
 }
 
-/// A staged update's `WHERE`, read through its requester's own view, reads the pending state
-/// as its requester's view shows it, and what that adds to the pending snapshot (the facts
-/// the transaction asserts where the requester reads that its view showed as inferred) is
-/// kept on the request's envelope with the snapshot, not on the update's own limit, which
-/// holds its `WHERE` alone. A reader of the open graph sees many facts asserted only
-/// in a secret graph, and derived there, as inferred; an earlier operation asserts them in
-/// the open graph; then an update within a small limit of its own, whose `WHERE` matches
-/// one statement, is done, its requester's view of the committed base made before.
-#[test]
-fn a_staged_update_s_view_of_the_pending_state_is_kept_on_the_request_s_envelope() {
+const EX: &str = "http://example.com/";
+
+/// What the requests of [`view_store`] share: too little for credits, so every charge is
+/// exact.
+const SHARED: usize = 64 << 20;
+
+/// A store reasoned under the OWL RL rules that holds, for a reader of the open graph
+/// ([`open_reader`]): subjects of a few edges each in the open graph; and `n` facts
+/// `ex:bI a ex:C` asserted only in a secret graph and derived there (from `ex:bI a ex:Sub`
+/// and the schema's `ex:Sub rdfs:subClassOf ex:C`), which that reader's view shows as
+/// inferred. No process limit; the requests share [`SHARED`].
+fn view_store(n: usize) -> Arc<StoreService> {
     use nrese_reasoner::rulesets::Ruleset;
-    const EX: &str = "http://example.com/";
     let store = StoreService::new(StoreConfig {
         process_memory_bytes: crate::ProcessMemory::Bytes(0),
+        total_query_memory_bytes: SHARED,
+        query_cache_bytes: 0,
         ..StoreConfig::in_memory()
     })
     .unwrap();
     let reasoner = ReasonerService::new(ReasonerConfig::for_mode(ReasoningMode::Disabled));
     let writer = MutationPipeline::new(Arc::new(store), Arc::new(reasoner));
-    let facts: String = (0..5_000)
-        .map(|i| format!("ex:b{i} a ex:C0 , ex:C . "))
+    let secret: String = (0..n)
+        .map(|i| format!("ex:b{i} a ex:Sub , ex:C . "))
+        .collect();
+    let open: String = (0..20)
+        .flat_map(|s| (0..5).map(move |p| format!("ex:s{s} ex:p{p} ex:s{} . ", (s + p) % 20)))
         .collect();
     writer
         .execute_update_str(&format!(
             "PREFIX ex: <{EX}> PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
-             INSERT DATA {{ ex:C0 rdfs:subClassOf ex:C . GRAPH ex:secret {{ {facts} }} }}"
+             INSERT DATA {{ ex:Sub rdfs:subClassOf ex:C .
+                            GRAPH ex:secret {{ {secret} }} GRAPH ex:open {{ {open} }} }}"
         ))
         .expect("setup: the data");
-    let store = writer.store();
+    let store = Arc::clone(writer.store());
     store.rematerialise(Ruleset::Owl2Rl).unwrap();
     store.use_reasoning_rules(Some(Ruleset::Owl2Rl.into()));
-    let scope = crate::ReadScope::Graphs(Arc::new(nrese_sparql::GraphAccess {
+    store
+}
+
+/// A reader of the open graph and the default graph who sees every inference: the secret
+/// graph out of its reach, it reads through a view of its own.
+fn open_reader() -> crate::ReadScope {
+    crate::ReadScope::Graphs(Arc::new(nrese_sparql::GraphAccess {
         graphs: vec![format!("{EX}open")],
         default_graph: true,
         inferred: true,
         ..nrese_sparql::GraphAccess::default()
-    }));
-    let ask =
-        crate::SparqlQueryRequest::new(format!("PREFIX ex: <{EX}> ASK {{ ex:b0 a ex:C }}"), scope);
-    let prepared = store.prepare_query(&ask).unwrap();
+    }))
+}
+
+/// `INSERT DATA` of `ex:bI a ex:{class}` for each of the first `n` subjects of
+/// [`view_store`], in `graph` (`None`: the default graph), every IRI written out (so its
+/// parse charges nothing for them).
+fn asserted(n: usize, class: &str, graph: Option<&str>) -> String {
+    let facts: String = (0..n)
+        .map(|i| {
+            format!("<{EX}b{i}> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <{EX}{class}> . ")
+        })
+        .collect();
+    match graph {
+        Some(graph) => format!("INSERT DATA {{ GRAPH <{graph}> {{ {facts} }} }}"),
+        None => format!("INSERT DATA {{ {facts} }}"),
+    }
+}
+
+/// The update route: `update` within its own limit `limit` as `scope`, staged after
+/// `pending`'s operation where given, in a read whose request's envelope is `request`
+/// (`None`: the budget the requests share alone); what the read answers is written to `out`.
+fn by_update(
+    store: &StoreService,
+    scope: &crate::ReadScope,
+    update: &str,
+    pending: Option<&str>,
+    (limit, request): (usize, Option<usize>),
+    read: &str,
+    out: &mut Vec<u8>,
+) -> Result<(), StoreError> {
+    let mut limited = crate::SparqlUpdateRequest::new(update);
+    limited.memory_limit = Some(limit);
+    let before = pending.map(|p| crate::StatementOp::Update(crate::SparqlUpdateRequest::new(p)));
+    let ops = before
+        .into_iter()
+        .chain([crate::StatementOp::Update(limited)]);
+    let pending = crate::StatementsRequest::new(ops.collect::<Vec<_>>());
+    let mut ask = crate::SparqlQueryRequest::new(read, scope.clone());
+    ask.memory_limit = request;
+    let prepared = store.prepare_query(&ask)?;
+    let cancel = nrese_sparql::CancellationToken::new();
+    store.run_query_pending(&pending, &prepared, &cancel, out)
+}
+
+/// What a refusal is, as its requester is told: the request's own memory limit, the memory
+/// the requests share, a request error, or another.
+fn status(error: &StoreError) -> String {
+    match (
+        error.is_memory_limit(),
+        error.is_server_memory_limit(),
+        error.is_request_error(),
+    ) {
+        (true, true, _) => "the server's memory".into(),
+        (true, false, _) => "its own limit".into(),
+        (false, _, true) => "a request error".into(),
+        _ => format!("another: {error}"),
+    }
+}
+
+/// The least limit within which `route` is done, searched below `most` (refused below it,
+/// done from it: each charge is exact), and how it is refused just below; `None` where it
+/// isn't done within `most`, with that refusal. Only a refusal for memory is a refusal: any
+/// other failure fails the test. Read twice at the edge: a search that sees the edge move is
+/// a fault of its own.
+fn least(route: impl Fn(usize) -> Result<(), StoreError>, most: usize) -> (Option<usize>, String) {
+    // A probe's refusal for memory, or `None` where it is done; any other failure fails the
+    // test there.
+    let refused = |limit| match route(limit) {
+        Ok(()) => None,
+        Err(error) if error.is_memory_limit() => Some(error),
+        Err(error) => panic!("within {limit}, failed for another reason than memory: {error}"),
+    };
+    if let Some(refusal) = refused(most) {
+        return (None, status(&refusal));
+    }
+    if refused(0).is_none() {
+        return (Some(0), "done within nothing".into());
+    }
+    let (mut below, mut done) = (0, most);
+    while done - below > 1 {
+        let mid = below + (done - below) / 2;
+        match refused(mid) {
+            None => done = mid,
+            Some(_) => below = mid,
+        }
+    }
+    let refusal = refused(below).expect("refused just below the least limit, read again");
+    assert!(
+        refused(done).is_none(),
+        "done at the least limit, read again"
+    );
+    (Some(done), status(&refusal))
+}
+
+/// A staged update's `WHERE`, read through its requester's own view, reads the pending state
+/// as its requester's view shows it, and what that adds to the pending snapshot (the facts
+/// the transaction asserts where the requester reads that its view showed as inferred) is
+/// kept on the request's envelope with the snapshot, not on the update's own limit, which
+/// holds its `WHERE` alone. A reader of the open graph sees `N` facts asserted only in a
+/// secret graph, and derived there, as inferred.
+/// - Within `OWN` of its own, after an earlier operation asserts them in the open graph, an
+///   update whose `WHERE` matches one of them there is done, and the read after it sees what
+///   it inserted (its requester's view of the committed base made before); without that
+///   operation its `WHERE` matches nothing, and the read sees nothing inserted.
+/// - Over the same staged state on a private transaction, as a staged update's `WHERE` reads
+///   it (`ReadSource::private_state`): the pending state has each of them asserted in the
+///   open graph and none read as inferred; a reading on an envelope of its own holds less
+///   than their entries there while it reads; and the budget the read is made against funds
+///   them, the read needing at least their entries beyond the pending snapshot built
+///   directly from the same facts, gathered beforehand.
+#[test]
+fn a_staged_update_s_view_of_the_pending_state_is_kept_on_the_request_s_envelope() {
+    const N: usize = 5_000;
+    const OWN: usize = 64 << 10;
+    const MOST: usize = 32 << 20;
+    let store = view_store(N);
+    let scope = open_reader();
+    let ask = format!("PREFIX ex: <{EX}> ASK {{ ex:b0 a ex:C }}");
+    let prepared = store.prepare_query(&crate::SparqlQueryRequest::new(ask, scope.clone()));
     let cancel = nrese_sparql::CancellationToken::new();
     let mut seen = Vec::new();
-    store
-        .run_query(&prepared, &cancel, &mut seen)
-        .expect("setup: the reader's view of the base");
+    let read = store.run_query(&prepared.unwrap(), &cancel, &mut seen);
+    read.expect("setup: the reader's view of the base");
     let seen = String::from_utf8(seen).unwrap();
     assert!(
         seen.contains("true"),
         "setup: b0 a C, inferred to the reader: {seen}"
     );
-    let asserted: String = (0..5_000).map(|i| format!("ex:b{i} a ex:C . ")).collect();
-    let transfer = crate::SparqlUpdateRequest::new(format!(
-        "PREFIX ex: <{EX}> INSERT DATA {{ GRAPH ex:open {{ {asserted} }} }}"
-    ));
-    let mut limited = crate::SparqlUpdateRequest::new(format!(
-        "PREFIX ex: <{EX}> INSERT {{ GRAPH ex:open {{ ex:m ex:r ?c }} }} WHERE {{ ex:b0 a ?c }}"
-    ));
-    limited.memory_limit = Some(64 << 10);
-    let pending = crate::StatementsRequest::new(vec![
-        crate::StatementOp::Update(transfer),
-        crate::StatementOp::Update(limited),
-    ]);
-    let read = store.run_query_pending(&pending, &prepared, &cancel, Vec::new());
-    read.unwrap_or_else(|error| panic!("the read: {error}"));
+    let open = format!("{EX}open");
+    let update = format!(
+        "PREFIX ex: <{EX}> INSERT {{ GRAPH ex:open {{ ex:m ex:r ?c }} }} WHERE {{ GRAPH ex:open {{ ex:b0 a ?c }} }}"
+    );
+    let marker = format!("PREFIX ex: <{EX}> ASK {{ GRAPH ex:open {{ ex:m ex:r ex:C }} }}");
+    let inferred = asserted(N, "C", Some(&open));
+    let marked = |pending: Option<&str>| {
+        let mut out = Vec::new();
+        let read = by_update(
+            &store,
+            &scope,
+            &update,
+            pending,
+            (OWN, None),
+            &marker,
+            &mut out,
+        );
+        read.unwrap_or_else(|error| panic!("the read: {error}"));
+        String::from_utf8(out).unwrap()
+    };
+    let seen = marked(None);
+    assert!(
+        seen.contains("false"),
+        "the marker inserted without the staged facts: {seen}"
+    );
+    let seen = marked(Some(&inferred));
+    assert!(
+        seen.contains("true"),
+        "the read doesn't see the inserted marker: {seen}"
+    );
+    // The same staged state on a private transaction, as a staged update's `WHERE` reads it,
+    // and what the view adds to it, gathered beforehand as the pending read gathers it.
+    let reading = |memory: &nrese_exec::Envelope| {
+        let scoped = crate::support::Reading::of(
+            store.supports(),
+            store.support_compilation(),
+            &scope,
+            memory,
+            None,
+        );
+        scoped.1.expect("a reader through a view")
+    };
+    let made = reading(&store.envelope(None));
+    let unlimited = || Arc::new(nrese_exec::Budget::unlimited());
+    let base = store.engine().snapshot();
+    let mut tx = store
+        .engine()
+        .speculative_over(&base, unlimited())
+        .expect("a private transaction");
+    let (subjects, kind, class, graph) = {
+        let id = |iri: String| {
+            tx.lookup(nrese_rdf::NamedNode::new_unchecked(iri).as_ref().into())
+                .expect("a term of the store")
+        };
+        let subjects: Vec<_> = (0..N).map(|i| id(format!("{EX}b{i}"))).collect();
+        let kind = id("http://www.w3.org/1999/02/22-rdf-syntax-ns#type".to_owned());
+        (subjects, kind, id(format!("{EX}C")), id(open.clone()))
+    };
+    for &subject in &subjects {
+        let fact = nrese_engine::EncodedQuad::new(subject, kind, class, graph);
+        tx.try_insert_encoded(fact).expect("the staged facts");
+    }
+    let view = made
+        .committed(tx.base())
+        .expect("the reader's view of the base");
+    let mut hidden: Vec<nrese_engine::EncodedQuad> = subjects
+        .iter()
+        .map(|&subject| {
+            let default = nrese_engine::TermId::DEFAULT_GRAPH;
+            nrese_engine::EncodedQuad::new(subject, kind, class, default)
+        })
+        .filter(|fact| {
+            view.contains_in(nrese_engine::ReadModel::Inferred, fact)
+                && !tx
+                    .base()
+                    .contains_in(nrese_engine::ReadModel::Inferred, fact)
+        })
+        .collect();
+    hidden.sort_unstable();
+    assert_eq!(
+        hidden.len(),
+        N,
+        "setup: the facts the view shows as inferred"
+    );
+    let read = |reading: &crate::support::Reading, budget: &Arc<nrese_exec::Budget>| {
+        nrese_sparql::ReadSource::private_state(reading, &tx, budget).map_err(StoreError::from)
+    };
+    // The pending state as the reader reads it: each of them asserted in the open graph, and
+    // none read as inferred.
+    let pending = read(&made, &unlimited()).expect("the pending read");
+    let shown = |model, in_graph| {
+        let shown = |subject| {
+            let fact = nrese_engine::EncodedQuad::new(subject, kind, class, in_graph);
+            pending.contains_in(model, &fact)
+        };
+        subjects.iter().filter(|&&subject| shown(subject)).count()
+    };
+    let asserted_there = shown(nrese_engine::ReadModel::Asserted, graph);
+    let default = nrese_engine::TermId::DEFAULT_GRAPH;
+    let still_inferred = shown(nrese_engine::ReadModel::Inferred, default);
+    assert_eq!(
+        (asserted_there, still_inferred),
+        (N, 0),
+        "of the staged facts: asserted in the open graph, and still read as inferred"
+    );
+    // What the view adds isn't the reading's: a reading on an envelope of its own reuses the
+    // view made before, and holds less than their entries there while it reads.
+    let entries = N * std::mem::size_of::<nrese_engine::EncodedQuad>();
+    let envelope = nrese_exec::Envelope::unlimited();
+    let fresh = reading(&envelope);
+    let _made_before = fresh
+        .committed(tx.base())
+        .expect("the reader's view, made before");
+    let before = envelope.peak();
+    read(&fresh, &unlimited()).expect("the pending read on an envelope of its own");
+    let held = envelope.peak() - before;
+    assert!(
+        held < entries,
+        "the reading's envelope held {held} more while it read: the {entries} bytes of what \
+         the view adds are on it"
+    );
+    // The budget the read is made against funds them.
+    let budget = |limit| Arc::new(nrese_exec::Budget::new(limit));
+    let direct = |limit| {
+        let built = tx.pending_over_within(&view, &hidden, &budget(limit));
+        built.map(drop).map_err(StoreError::from)
+    };
+    let through = |limit| read(&made, &budget(limit)).map(drop);
+    let (direct, refused) = least(direct, MOST);
+    let direct = direct.expect(&refused);
+    let (through, refused) = least(through, MOST);
+    let through = through.expect(&refused);
+    eprintln!(
+        "measured: the least budget: {through} for the pending read, {direct} built directly; \
+         the reading's envelope {held} more while it read"
+    );
+    assert!(
+        through >= direct + entries,
+        "the pending read is made within {through}, the snapshot built directly within {direct}: \
+         the {entries} bytes of what the view adds aren't on its budget"
+    );
 }
 
 /// The pending state a `WHERE` reads after an earlier operation of its update is built and
