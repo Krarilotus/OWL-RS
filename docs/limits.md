@@ -124,8 +124,7 @@ come with. What is in is on
   and under `SERVICE SILENT` its bindings are dropped.
 - N3 has no form for a triple term, so the library's two N3 writers (`n3::N3Serializer`,
   and `RdfSerializer` for `RdfFormat::N3`) refuse a graph that holds one, and the error names
-  the term. N-Triples, N-Quads, Turtle and TriG write and read triple terms, within the
-  nesting limit above.
+  the term. N-Triples, N-Quads, Turtle and TriG write and read triple terms.
 
 ## Reasoning
 
