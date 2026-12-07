@@ -11,8 +11,9 @@ use crate::algebra::{Expression, GraphPattern, GraphTarget, OrderExpression, Que
 use crate::query::{GraphUpdateOperation, Query, TransferOp, Update};
 use crate::term::{
     GraphName, GraphNamePattern, GroundQuad, GroundQuadPattern, NotData, Quad, QuadPattern,
-    QuadPlace, TriplePattern,
+    REFUSED_TERM_BYTES, TriplePattern,
 };
+use crate::writer::excerpt;
 
 /// What `SELECT` (or `DESCRIBE`) asks for.
 enum Selection {
@@ -585,10 +586,11 @@ impl<'a> Parser<'a> {
         if !self.at_end() {
             return Err(self.expected("';' or the end of the update"));
         }
-        check_insert_data_blank_nodes(&operations).map_err(|label| {
+        check_insert_data_blank_nodes(&operations).map_err(|shared| {
+            let label = excerpt(REFUSED_TERM_BYTES, |f| write!(f, "_:{}", shared.as_str()));
             self.error_at(
                 0,
-                format!("the blank node _:{label} is used by two INSERT DATA operations"),
+                format!("the blank node {label} is used by two INSERT DATA operations"),
             )
         })?;
         Ok(Update {
@@ -655,14 +657,15 @@ impl<'a> Parser<'a> {
             "INSERT" if self.data_follows("INSERT") => {
                 self.keyword("INSERT");
                 self.keyword("DATA");
-                let data = self.quads("INSERT DATA", Quad::try_from)?;
+                let data = self.quads(Some("INSERT DATA"), Quad::try_from)?;
                 vec![GraphUpdateOperation::InsertData { data }]
             }
             "DELETE" if self.data_follows("DELETE") => {
                 self.keyword("DELETE");
                 self.keyword("DATA");
-                let data =
-                    self.quads("DELETE DATA", |q| GroundQuad::try_from(Quad::try_from(q)?))?;
+                let data = self.quads(Some("DELETE DATA"), |q| {
+                    GroundQuad::try_from(Quad::try_from(q)?)
+                })?;
                 vec![GraphUpdateOperation::DeleteData { data }]
             }
             "DELETE" if self.where_follows() => {
@@ -789,25 +792,32 @@ impl<'a> Parser<'a> {
 
     /// `{ Quads }`: triples of the default graph and `GRAPH g { … }` blocks.
     fn quad_pattern(&mut self) -> ParseResult<Vec<QuadPattern>> {
-        self.quads("", Ok)
+        self.quads(None, Ok)
     }
 
-    /// `{ Quads }`, each quad made a `Q` by `convert` as its statement is read. A quad it
-    /// refuses is an error of `operation` at that statement, or at the graph's name when
-    /// that is what it refuses.
+    /// `{ Quads }`, each quad made a `Q` by `convert` as its statement is read; a quad it
+    /// refuses is an error at that statement. In a block of data (`data` names its operation,
+    /// `INSERT DATA` or `DELETE DATA`) a graph's name is checked where it is written, whether
+    /// or not its block holds a statement.
     fn quads<Q>(
         &mut self,
-        operation: &str,
+        data: Option<&str>,
         convert: impl Fn(QuadPattern) -> Result<Q, NotData>,
     ) -> ParseResult<Vec<Q>> {
+        let operation = data.unwrap_or_default();
         self.expect("{")?;
         let mut quads = Vec::new();
         loop {
-            let default = (GraphNamePattern::DefaultGraph, 0);
+            let default = GraphNamePattern::DefaultGraph;
             self.graph_quads(&default, operation, &convert, &mut quads)?;
             if self.keyword("GRAPH") {
                 let at = self.peek_offset();
-                let graph: (GraphNamePattern, _) = (self.var_or_iri()?.into(), at);
+                let mut graph: GraphNamePattern = self.var_or_iri()?.into();
+                if data.is_some() {
+                    graph = GraphName::try_from(graph)
+                        .map_err(|why| self.error_at(at, format!("{operation} can't hold {why}")))?
+                        .into();
+                }
                 self.expect("{")?;
                 self.graph_quads(&graph, operation, &convert, &mut quads)?;
                 self.expect("}")?;
@@ -820,11 +830,10 @@ impl<'a> Parser<'a> {
         Ok(quads)
     }
 
-    /// The triples (if any) of one graph of [`Self::quads`], `graph` its name and the
-    /// offset where that is written.
+    /// The triples (if any) of one graph of [`Self::quads`], named `graph`.
     fn graph_quads<Q>(
         &mut self,
-        (graph, graph_at): &(GraphNamePattern, usize),
+        graph: &GraphNamePattern,
         operation: &str,
         convert: &impl Fn(QuadPattern) -> Result<Q, NotData>,
         quads: &mut Vec<Q>,
@@ -847,14 +856,10 @@ impl<'a> Parser<'a> {
                 object: t.object,
                 graph_name: graph.clone(),
             };
-            quads.push(convert(quad).map_err(|why| {
-                let at = if why.place() == QuadPlace::Graph {
-                    *graph_at
-                } else {
-                    at
-                };
-                p.error_at(at, format!("{operation} can't hold {why}"))
-            })?);
+            quads.push(
+                convert(quad)
+                    .map_err(|why| p.error_at(at, format!("{operation} can't hold {why}")))?,
+            );
             Ok(())
         })
     }
@@ -926,7 +931,7 @@ fn bound_in(expression: &Expression, visible: &HashSet<Variable>) -> bool {
 
 /// Two `INSERT DATA` operations of one request may not share a blank node label; the
 /// first shared label, if any.
-fn check_insert_data_blank_nodes(operations: &[GraphUpdateOperation]) -> Result<(), String> {
+fn check_insert_data_blank_nodes(operations: &[GraphUpdateOperation]) -> Result<(), &BlankNode> {
     fn triple_nodes<'t>(triple: &'t Triple, out: &mut HashSet<&'t BlankNode>) {
         if let NamedOrBlankNode::BlankNode(b) = &triple.subject {
             out.insert(b);
@@ -953,7 +958,7 @@ fn check_insert_data_blank_nodes(operations: &[GraphUpdateOperation]) -> Result<
                 term_nodes(&quad.object, &mut here);
             }
             if let Some(shared) = seen.intersection(&here).next() {
-                return Err(shared.as_str().to_owned());
+                return Err(*shared);
             }
             seen.extend(here);
         }

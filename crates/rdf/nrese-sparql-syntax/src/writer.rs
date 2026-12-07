@@ -91,6 +91,20 @@ pub(crate) fn fmt_excerpt(
     }
 }
 
+/// [`fmt_excerpt`] as a value to put in a message.
+pub(crate) fn excerpt(
+    limit: usize,
+    write: impl Fn(&mut Formatter<'_>) -> fmt::Result,
+) -> impl Display {
+    struct Excerpt<W>(usize, W);
+    impl<W: Fn(&mut Formatter<'_>) -> fmt::Result> Display for Excerpt<W> {
+        fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+            fmt_excerpt(f, self.0, &self.1)
+        }
+    }
+    Excerpt(limit, write)
+}
+
 pub(crate) fn fmt_term(term: &Term, f: &mut Formatter<'_>) -> fmt::Result {
     match term {
         Term::Literal(l) => fmt_literal(l, f),

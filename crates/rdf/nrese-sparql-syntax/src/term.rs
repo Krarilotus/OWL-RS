@@ -126,6 +126,19 @@ impl From<NamedNode> for GraphName {
     }
 }
 
+impl TryFrom<GraphNamePattern> for GraphName {
+    type Error = NotData;
+
+    /// The graph of a quad of data: an IRI or the default graph, never a variable.
+    fn try_from(name: GraphNamePattern) -> Result<Self, NotData> {
+        match name {
+            GraphNamePattern::NamedNode(n) => Ok(n.into()),
+            GraphNamePattern::DefaultGraph => Ok(Self::DefaultGraph),
+            GraphNamePattern::Variable(v) => Err(NotData::Variable(QuadPlace::Graph, Some(v))),
+        }
+    }
+}
+
 /// A quad of `INSERT DATA`: blank nodes allowed, variables not.
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
 pub struct Quad {
@@ -180,13 +193,7 @@ impl TryFrom<QuadPattern> for Quad {
                 object => Term::try_from(object)
                     .map_err(|()| NotData::Variable(QuadPlace::Object, None))?,
             },
-            graph_name: match quad.graph_name {
-                GraphNamePattern::NamedNode(n) => n.into(),
-                GraphNamePattern::DefaultGraph => GraphName::DefaultGraph,
-                GraphNamePattern::Variable(v) => {
-                    return Err(NotData::Variable(QuadPlace::Graph, Some(v)));
-                }
-            },
+            graph_name: GraphName::try_from(quad.graph_name)?,
         })
     }
 }
@@ -227,15 +234,6 @@ pub enum NotData {
     TripleTermSubject,
     /// A blank node (inside a triple term too), which `DELETE DATA` can't hold.
     BlankNode(QuadPlace),
-}
-
-impl NotData {
-    pub fn place(&self) -> QuadPlace {
-        match self {
-            Self::Variable(place, _) | Self::BlankNode(place) => *place,
-            Self::LiteralSubject(_) | Self::TripleTermSubject => QuadPlace::Subject,
-        }
-    }
 }
 
 impl fmt::Display for NotData {
