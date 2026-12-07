@@ -2758,10 +2758,26 @@ impl StoreService {
         };
         #[cfg(test)]
         hooks::run(&hooks::AFTER_DECIDED);
-        // EXPLAIN runs the query, so it asks for the answers the query asks for and is
-        // refused where the query is: past the bounds before it runs, as
-        // [`Self::run_reporting_whole`] refuses it, and through the bounds by `answer`.
+        // EXPLAIN runs the query, so it asks for the answers the query asks for, and exact
+        // answers are refused where the query refuses them, before anything runs
+        // ([`Self::run_reporting_whole`]): through the bounds by `answer`, whose decision the
+        // explanation then reports, and past them by `refuse_exact`. Other answers are
+        // decided after the run.
         let dl_mode = self.dl_mode(prepared, &base);
+        let decide = |mode| -> StoreResult<(Claim, crate::dl::DlDetail)> {
+            use crate::dl::query::Outcome;
+            Ok(
+                match answer(self, at, prepared, cancellation, &memory, mode, None)? {
+                    Outcome::Answers(_, status, detail) | Outcome::Stream(status, _, detail) => {
+                        (status, detail)
+                    }
+                },
+            )
+        };
+        let exact = match dl_mode {
+            Some(mode @ crate::DlAnswers::Exact) => Some(decide(mode)?),
+            _ => None,
+        };
         if dl_mode.is_none() && prepared.inference_scope.is_none() {
             self.refuse_exact(prepared, &base, || {
                 self.status_outside_dl(prepared, None, at, None)
@@ -2771,10 +2787,9 @@ impl StoreService {
             explain_prepared(&snapshot, prepared, &self.settings, cancellation, &memory)?;
         self.certify_ql(explanation.ql.as_mut(), prepared, &snapshot);
         let claim = if let Some(mode) = dl_mode {
-            let answered = answer(self, at, prepared, cancellation, &memory, mode, None)?;
-            let (status, detail) = match answered {
-                crate::dl::query::Outcome::Answers(_, status, detail)
-                | crate::dl::query::Outcome::Stream(status, _, detail) => (status, detail),
+            let (status, detail) = match exact {
+                Some(decided) => decided,
+                None => decide(mode)?,
             };
             explanation.decided_by = detail.paths;
             explanation.candidates = Some(nrese_sparql::Candidates {
