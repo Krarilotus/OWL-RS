@@ -280,14 +280,15 @@ fn a_staged_update_s_view_of_the_pending_state_is_kept_on_the_request_s_envelope
 
 /// The pending state a `WHERE` reads after an earlier operation of its update is built and
 /// kept on the request's envelope, as before the update's own limit held its `WHERE`: an
-/// `ADD` of many statements, then an `INSERT … WHERE {}`, within a small limit of its own is
-/// done; and once it is, the budget the requests share holds beyond the request's envelope
-/// no more than after the same update without a limit (the budget too small for credits, so
-/// each charge is exact), while its transaction lives.
+/// `ADD` of many statements, then an `INSERT … WHERE` that matches and stages nothing,
+/// within a small limit of its own is done; and once it is, while its transaction lives,
+/// the request's envelope holds the snapshot (it holds something, with nothing staged), and
+/// the budget the requests share holds beyond that envelope no more than after the same
+/// update without a limit (the budget too small for credits, so each charge is exact).
 #[test]
 fn a_where_after_a_transfer_reads_the_pending_state_on_the_request_s_envelope() {
     // What the shared budget holds beyond the request's envelope after the update, within
-    // `limit`.
+    // `limit`, and what the request's envelope holds.
     let outside = |limit: Option<usize>| {
         let writer = writer(64 << 20);
         let data: String = (0..20_000)
@@ -303,7 +304,7 @@ fn a_where_after_a_transfer_reads_the_pending_state_on_the_request_s_envelope() 
         let context = store.update_context(memory.clone(), &cancel);
         let mut tx = store.engine().transaction();
         let mut request = crate::SparqlUpdateRequest::new(
-            "ADD DEFAULT TO <http://e/g> ; INSERT { <http://e/m> <http://e/r> <http://e/x> } WHERE {}",
+            "ADD DEFAULT TO <http://e/g> ; INSERT { <http://e/m> <http://e/r> ?o } WHERE { <http://e/none> <http://e/p> ?o }",
         );
         request.memory_limit = limit;
         let before = shared();
@@ -311,12 +312,21 @@ fn a_where_after_a_transfer_reads_the_pending_state_on_the_request_s_envelope() 
         let applied =
             crate::mutation::command::apply_sparql_update(&mut tx, &request, &all, &context);
         applied.unwrap_or_else(|error| panic!("within {limit:?}: {error}"));
-        let outside = shared().saturating_sub(before + memory.used());
+        let kept = memory.used();
+        let outside = shared().saturating_sub(before + kept);
         drop(tx);
-        outside
+        (outside, kept)
     };
-    let unlimited = outside(None);
-    let limited = outside(Some(64 << 10));
+    let (unlimited, kept) = outside(None);
+    assert!(
+        kept > 0,
+        "without a limit, the request's envelope holds nothing"
+    );
+    let (limited, kept) = outside(Some(64 << 10));
+    assert!(
+        kept > 0,
+        "within the limit, the request's envelope holds nothing"
+    );
     assert!(
         limited <= unlimited,
         "{limited} bytes held beyond the request's envelope within the limit, {unlimited} without"
