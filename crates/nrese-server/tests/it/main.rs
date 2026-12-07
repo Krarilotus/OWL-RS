@@ -16,6 +16,7 @@ mod cut_body_wire_tests;
 mod dl_api_tests;
 mod draft_check_tests;
 mod engine_api_tests;
+mod explanation_limit_tests;
 mod explanation_refusal_tests;
 mod federation_tests;
 mod generated_views_tests;

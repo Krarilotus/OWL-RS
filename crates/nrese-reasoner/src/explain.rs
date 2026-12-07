@@ -37,17 +37,39 @@ pub struct Explanation {
     pub steps: Vec<Step>,
 }
 
-/// Derivations collected per fact.
+/// The fact holds, and the search for its derivation reached one of its limits (`budget`
+/// inferred facts examined, or [`BRANCHES`] ordinary derivations kept of one fact, beside
+/// any axiom candidate) without finding one: the fact may still have one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Exhausted {
+    /// The inferred facts the search examined at most.
+    pub budget: usize,
+}
+
+impl std::fmt::Display for Exhausted {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "the search found no derivation within its limits: {} inferred statements \
+             examined, up to {BRANCHES} ordinary derivations kept of each, plus any axiom \
+             candidate",
+            self.budget
+        )
+    }
+}
+
+/// Ordinary derivations collected per fact (an axiom candidate comes beside them).
 const BRANCHES: usize = 16;
 
-/// The derivation of `fact` over the materialised state `base` under `rules`, if `fact`
-/// holds there; facts examined at most `budget`.
+/// The derivation of `fact` over the materialised state `base` under `rules`: `None` if
+/// `fact` doesn't hold there; inferred facts examined at most `budget`, past which
+/// [`Exhausted`] if none was found.
 pub fn explain<B: Base + ?Sized>(
     base: &B,
     rules: Rules<'_>,
     fact: Triple,
     budget: usize,
-) -> Option<Explanation> {
+) -> Option<Result<Explanation, Exhausted>> {
     explain_until(base, rules, fact, budget, NEVER)
 }
 
@@ -57,8 +79,9 @@ pub(crate) fn explain_until<B: Base + ?Sized>(
     fact: Triple,
     budget: usize,
     stop: Stop<'_>,
-) -> Option<Explanation> {
+) -> Option<Result<Explanation, Exhausted>> {
     let poll = Poller::new(stop)?;
+    // Before grounding: an absent fact costs no program.
     if !base.contains(fact, &poll).ok()? {
         return None;
     }
@@ -66,13 +89,13 @@ pub(crate) fn explain_until<B: Base + ?Sized>(
     explain_with_until(base, &program, fact, budget, &poll)
 }
 
-/// [`explain`] with the ground program of `base` given.
+/// [`explain`] with the ground program of `base` given: `None` if `fact` doesn't hold.
 pub fn explain_with<B: Base + ?Sized>(
     base: &B,
     program: &GroundProgram,
     fact: Triple,
     budget: usize,
-) -> Option<Explanation> {
+) -> Option<Result<Explanation, Exhausted>> {
     explain_with_until(base, program, fact, budget, &Poller::never())
 }
 
@@ -82,7 +105,11 @@ pub(crate) fn explain_with_until<B: Base + ?Sized>(
     fact: Triple,
     budget: usize,
     poll: &Poller<'_>,
-) -> Option<Explanation> {
+) -> Option<Result<Explanation, Exhausted>> {
+    // Exhausted is for a fact that holds.
+    if !base.contains(fact, poll).ok()? {
+        return None;
+    }
     let source = TableSource {
         source: &Whole(base),
         table: program.table.as_deref(),
@@ -90,16 +117,19 @@ pub(crate) fn explain_with_until<B: Base + ?Sized>(
     // Backwards: the derivations of every inferred fact reachable from `fact`.
     let mut derivations: HashMap<Triple, Vec<(String, Vec<Triple>)>> = HashMap::new();
     let mut queue = vec![fact];
+    let mut cut = false;
     while let Some(next) = queue.pop() {
         if derivations.contains_key(&next) || base.is_asserted(next, poll).ok()? {
             continue;
         }
         if derivations.len() >= budget {
+            cut = true;
             break;
         }
         let mut found = program
             .named_derivations(&source, next, BRANCHES, poll)
             .ok()?;
+        cut |= found.len() >= BRANCHES;
         if program.bodiless.contains(&next) {
             found.insert(
                 0,
@@ -161,8 +191,11 @@ pub(crate) fn explain_with_until<B: Base + ?Sized>(
         pending.retain(|next| !round.iter().any(|(fact, _)| fact == next));
         proved.extend(round);
     }
-    if poll.stopped() || (!proved.contains_key(&fact) && !base.is_asserted(fact, poll).ok()?) {
+    if poll.stopped() {
         return None;
+    }
+    if !proved.contains_key(&fact) && !base.is_asserted(fact, poll).ok()? {
+        return cut.then_some(Err(Exhausted { budget }));
     }
     // The proof of `fact`, each fact once.
     let mut steps: Vec<Step> = Vec::new();
@@ -209,7 +242,7 @@ pub(crate) fn explain_with_until<B: Base + ?Sized>(
         at
     }
     add(fact, &proved, &mut steps, &mut index);
-    Some(Explanation { steps })
+    Some(Ok(Explanation { steps }))
 }
 
 /// One-step derivations collected per fact for a proof graph: enough for every
@@ -388,11 +421,24 @@ mod tests {
                 head: Head::Facts(vec![atom(facts[i])]),
             });
         }
-        let explanation = explain_with(&base, &program, facts[100], 200).expect("derivable");
+        let explanation = explain_with(&base, &program, facts[100], 200)
+            .expect("derivable")
+            .expect("within the budget");
         assert_eq!(
             explanation.steps.len(),
             101,
             "one step per fact, the asserted leaves too"
         );
+    }
+
+    /// [`Exhausted`] is for a fact that holds: an absent one is `None` through the
+    /// pre-grounded entry too, whatever the budget.
+    #[test]
+    fn an_absent_fact_is_not_explained_at_any_budget() {
+        let base = MemoryBase::new(&[], &[]);
+        for budget in [0, 1] {
+            let found = explain_with(&base, &GroundProgram::default(), [1, 2, 3], budget);
+            assert_eq!(found, None, "budget {budget}");
+        }
     }
 }

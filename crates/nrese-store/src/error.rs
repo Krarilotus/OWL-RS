@@ -125,9 +125,10 @@ pub enum StoreError {
     #[error("a primary under `reasoner.equality = \"compact\"` serves no replica in this release")]
     CompactPrimary,
     /// Under `owl2-dl` with exact answers asked for (`dl.answers = exact`), or for an OWL 2
-    /// DL explanation that wasn't decided: the store can't prove the answers complete, for
-    /// the reasons given.
-    #[error("the answers can't be proven complete under OWL 2 DL: {0}")]
+    /// DL explanation that wasn't decided, or for a statement the rules' search found no
+    /// derivation of within its limit: the store can't prove the answers complete, for the
+    /// reasons given.
+    #[error("the answers can't be proven complete: {0}")]
     Incomplete(Box<IncompleteAnswer>),
     /// Graph-level access control refused the request; nothing of it is applied.
     #[error(transparent)]
