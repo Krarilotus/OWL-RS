@@ -354,18 +354,35 @@ pub(super) fn negation(query: &Query) -> Option<&'static str> {
     found
 }
 
-/// Whether `query` reads the store's default graph by `GRAPH`, whatever its dataset: a `GRAPH`
-/// naming it by another store's name for it ([`nrese_sparql::compat`]); where `or_variable`,
-/// also a variable, which `VALUES` or `BIND` may bind to such a name (it may read it). One walk.
-pub(super) fn reads_store_default_by_graph(query: &Query, or_variable: bool) -> bool {
+/// Whether `query` reads data while the store's default graph, where the inferred statements
+/// are, is its active graph: a triple pattern or a path where the default graph is active.
+/// It is at the top where the dataset's default graph holds the store's (`from_store`), and
+/// under a `GRAPH` naming it by another store's name for it ([`nrese_sparql::compat`]). Any
+/// other `GRAPH` makes another graph active: a variable ranges over named graphs only, which
+/// never hold the store's default graph (`GraphSelector::AnyNamed`), whatever binds it.
+/// `SERVICE` reads another endpoint, the store's graphs never. Subqueries, `EXISTS` and
+/// `NOT EXISTS`, `OPTIONAL`, `MINUS` and `UNION` read in the graph active where they stand.
+/// One walk, by recursion as deep as the parser built the query.
+pub(super) fn reads_store_default(query: &Query, from_store: bool) -> bool {
+    reads_default_at(Node::Pattern(pattern_of(query)), from_store)
+}
+
+/// [`reads_store_default`] of `node`, the store's default graph active there where `active`.
+fn reads_default_at(node: Node<'_>, active: bool) -> bool {
     let mut found = false;
-    pattern_of(query).find(&mut |node| {
-        found = matches!(node, Node::Pattern(GraphPattern::Graph { name, .. }) if match name {
-            NamedNodePattern::NamedNode(n) => nrese_sparql::compat::names_default_graph(n.as_str()),
-            NamedNodePattern::Variable(_) => or_variable,
-        });
-        found
-    });
+    let mut within = |child: Node<'_>| found = found || reads_default_at(child, active);
+    match node {
+        Node::Pattern(GraphPattern::Bgp { patterns }) => return active && !patterns.is_empty(),
+        Node::Pattern(GraphPattern::Path { .. }) => return active,
+        Node::Pattern(GraphPattern::Service { .. }) => return false,
+        Node::Pattern(GraphPattern::Graph { name, inner, .. }) => {
+            let alias = matches!(name, NamedNodePattern::NamedNode(n)
+                if nrese_sparql::compat::names_default_graph(n.as_str()));
+            return reads_default_at(Node::Pattern(inner), alias);
+        }
+        Node::Pattern(pattern) => pattern.each_child(&mut within),
+        Node::Expression(expression) => expression.each_child(&mut within),
+    }
     found
 }
 
