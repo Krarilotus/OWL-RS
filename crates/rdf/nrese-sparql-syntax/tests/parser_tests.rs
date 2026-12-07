@@ -5,7 +5,7 @@
 use nrese_rdf::vocab::xsd;
 use nrese_rdf::{Literal, NamedNode, Variable};
 use nrese_sparql_syntax::algebra::{Expression, GraphPattern};
-use nrese_sparql_syntax::term::{TermPattern, TriplePattern};
+use nrese_sparql_syntax::term::{REFUSED_TERM_BYTES, TermPattern, TriplePattern};
 use nrese_sparql_syntax::{Query, SparqlParser};
 
 fn parse(text: &str) -> Query {
@@ -385,6 +385,27 @@ fn errors_say_where() {
         .parse_query("SELECT * { ?s ex:p ?o }")
         .unwrap_err();
     assert!(error.message().contains("'ex:'"), "{error}");
+}
+
+/// A blank node label can't stand in two basic graph patterns of a query (SPARQL 1.1 Query
+/// §19.6); the error names it by an excerpt of at most `REFUSED_TERM_BYTES`, cut and marked
+/// with `…`, however long the label is.
+#[test]
+fn a_label_used_in_two_groups_is_named_by_a_bounded_excerpt() {
+    let label = "b".repeat(4096);
+    let text = format!("SELECT * {{ _:{label} ?p ?o {{ _:{label} ?q ?r }} }}");
+    let error = SparqlParser::new().parse_query(&text).unwrap_err();
+    let message = error.message();
+    let (before, after) = ("the blank node ", " is already used in another group");
+    assert!(
+        message.len() <= before.len() + REFUSED_TERM_BYTES + '…'.len_utf8() + after.len(),
+        "the message has {} bytes",
+        message.len()
+    );
+    assert!(
+        message.starts_with(&format!("{before}_:bbbb")) && message.ends_with(&format!("…{after}")),
+        "{message}"
+    );
 }
 
 /// Written and parsed again, `query` keeps its algebra.
