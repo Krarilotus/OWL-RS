@@ -2527,7 +2527,7 @@ pub struct GroundProgram {
     premises: Vec<Vec<Triple>>,
     /// Shared by the facts of one bodiless rule, whose heads were all grounded on the same
     /// schema facts: a list's `cls-oo` has a head per member and its premises name every
-    /// cell, so a copy per head grew with the square of the list (D16-1308).
+    /// cell, so a copy per head grew with the square of the list.
     bodiless_premises: hashbrown::HashMap<Triple, std::sync::Arc<[Triple]>>,
     transitive_premises: hashbrown::HashMap<u64, Vec<Triple>>,
     /// Further sets of schema facts the same ground rule, bodiless fact or transitive

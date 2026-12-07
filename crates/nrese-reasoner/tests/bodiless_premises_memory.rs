@@ -1,4 +1,4 @@
-//! The ground program of an `owl:oneOf` list grows linearly with the list (D16-1308).
+//! The ground program of an `owl:oneOf` list grows linearly with the list.
 //!
 //! The list makes one bodiless rule (`cls-oo`) with a head for each member, and every head
 //! was grounded on the same list facts: two per member and the axiom. Each head keeps that
