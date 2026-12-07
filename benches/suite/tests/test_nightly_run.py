@@ -228,7 +228,8 @@ class NightlyOnTheFleet(fixture.Repo):
 # cargo-deny's calls are recorded too; its version is the pinned one; its advisories check ends in its
 # summary line as cargo-deny's does: "advisories FAILED" naming ADVISORY where set, else "advisories ok";
 # under DB_DOWN it fails before any verdict, as with no database to read; under INDEX_DOWN it skips the yank
-# check, says so, and ends "advisories FAILED", as cargo-deny 0.20.2 does when it can't load the index cache.
+# check, says so, and ends "advisories FAILED", as cargo-deny 0.20.2 does when it can't load the index cache;
+# under INDEX_GAP it can't read one crate's index entry, warns, and ends "advisories ok" with exit 0, as it does.
 CARGO = """#!/bin/sh
 case "$1" in
   metadata) echo '{"packages":[{"name":"alpha"},{"name":"beta"},{"name":"gamma"},{"name":"nrese-server"}],'\
@@ -238,6 +239,7 @@ case "$1" in
     case "$*" in *advisories*)
       [ -z "${DB_DOWN:-}" ] || { echo "error: the advisory database could not be fetched"; exit 1; }
       [ -z "${INDEX_DOWN:-}" ] || { echo "error[index-cache-load-failure]: no index cache"; echo "advisories FAILED"; exit 1; }
+      [ -z "${INDEX_GAP:-}" ] || { echo "warning[index-failure]: unable to check for yanked crates"; echo "advisories ok"; exit 0; }
       [ -z "${ADVISORY:-}" ] || { echo "error[vulnerability]: $ADVISORY"; echo "advisories FAILED"; exit 1; }
       echo "advisories ok" ;; esac ;;
 esac
@@ -435,22 +437,25 @@ class NightlyTier(unittest.TestCase):
         # second, the blocking day the orchestrator's to move): an advisory is printed, naming it, every
         # night; before the day in scripts/lib/advisories-block-from its step passes, from that day (UTC) it
         # is red, and with no day there it is red. No advisory: green whatever the day. A scan that ends in
-        # no verdict (no advisory database), or one that skipped the yank check (no index cache), is red
-        # whatever the day: only a whole scan's findings get the grace.
+        # no verdict (no advisory database), or one that skipped the yank check (no index cache, or one
+        # crate's index entry unread, which cargo-deny only warns about), is red whatever the day: only a
+        # whole scan's findings get the grace.
         day = self.repo / "scripts/lib/advisories-block-from"
         got = {}
         for name, text, env in (("before", "2999-01-01\n", {"ADVISORY": "RUSTSEC-0000-0001 in crate-a"}),
                                 ("from", "2000-01-01\n", {"ADVISORY": "RUSTSEC-0000-0001 in crate-a"}),
                                 ("no day", None, {"ADVISORY": "RUSTSEC-0000-0001 in crate-a"}),
                                 ("none", "2000-01-01\n", {}), ("no database", "2999-01-01\n", {"DB_DOWN": "1"}),
-                                ("no index", "2999-01-01\n", {"INDEX_DOWN": "1"})):
+                                ("no index", "2999-01-01\n", {"INDEX_DOWN": "1"}),
+                                ("index gap", "2999-01-01\n", {"INDEX_GAP": "1"})):
             day.unlink(missing_ok=True)
             if text:
                 day.write_text(text, newline="\n")
             _, steps, _, out = self.tier(**env)
             got[name] = (steps.get("deny (advisories)"), "RUSTSEC-0000-0001 in crate-a" in out)
         self.assertEqual(got, {"before": (0, True), "from": (1, True), "no day": (1, True), "none": (0, False),
-                               "no database": (1, False), "no index": (1, False)}, "SPEC nightly-advisories-day")
+                               "no database": (1, False), "no index": (1, False),
+                               "index gap": (1, False)}, "SPEC nightly-advisories-day")
 
     def test_a_receipt_short_of_its_inventory_is_not_green(self):
         # Spec: not green when a test a step selected has no outcome (one

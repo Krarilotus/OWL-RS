@@ -758,15 +758,17 @@ deny_steps() {
 # scripts/lib/advisories-block-from (YYYY-MM-DD, UTC; the orchestrator moves it), what it finds is printed
 # and the step passes; from that day it is red. No day there: red. A scan that never ended in its verdict
 # (no database, no network: no "advisories ok" or "advisories FAILED" line), or one that skipped the yank
-# check (index-cache-load-failure), is red whatever the day: only a whole scan's findings get the grace.
+# check for every crate (index-cache-load-failure) or for one (index-failure, a warning: its scan can still
+# exit 0), is red whatever the day: only a whole scan's findings get the grace.
 advisories_reported() {
-  local from out ended
+  local from out ended code
   out=$(mktemp) || return 1
   deny_both advisories 2>&1 | tee "$out"
-  if [ "${PIPESTATUS[0]}" -eq 0 ]; then rm -f -- "${out:?}"; return 0; fi
+  code=${PIPESTATUS[0]}
   ended=$(grep -cE '^advisories (ok|FAILED)' "$out")
-  grep -q 'index-cache-load-failure' "$out" && ended=0
+  grep -qE '\[index-(cache-load-)?failure\]' "$out" && code=1 ended=0
   rm -f -- "${out:?}"
+  [ "$code" -ne 0 ] || return 0
   [ "$ended" -eq 2 ] || return 1
   from=$(tr -d '\r\n ' < scripts/lib/advisories-block-from 2> /dev/null)
   if [ -n "$from" ] && [[ "$(date -u +%F)" < "$from" ]]; then
