@@ -37,7 +37,7 @@ pub struct SharedBudget {
     /// `peak` above all.
     used: Line<AtomicUsize>,
     peak: AtomicUsize,
-    /// The budget this one lies within, charged first.
+    /// The budget this one lies within, charged after this one.
     parent: Option<Arc<SharedBudget>>,
 }
 
@@ -117,7 +117,7 @@ impl SharedBudget {
         })
     }
 
-    /// `limit_bytes` within `parent`: a charge here is charged there too, first, and
+    /// `limit_bytes` within `parent`: a charge here is charged there too, after here, and
     /// refused where either refuses.
     pub fn within(limit_bytes: usize, parent: Arc<SharedBudget>) -> Arc<Self> {
         Arc::new(Self {
@@ -173,17 +173,13 @@ impl SharedBudget {
         self.peak.load(Ordering::Relaxed)
     }
 
-    /// Charges `bytes` above, then here; refused anywhere, nothing stays charged.
+    /// Charges `bytes` here, then above; refused anywhere, nothing stays charged. Here
+    /// first: a charge this level refuses never reaches a level above, where it would
+    /// hold room another charger's admission reads, and would stay in that level's peak.
     fn charge(&self, bytes: usize) -> Result<(), Refused> {
         #[cfg(test)]
         writes::count();
-        if let Some(parent) = &self.parent {
-            parent.charge(bytes)?;
-        }
         let refused = |limit, used, unread| {
-            if let Some(parent) = &self.parent {
-                parent.release(bytes);
-            }
             Err(Refused {
                 limit,
                 used,
@@ -194,7 +190,7 @@ impl SharedBudget {
             return refused(0, self.used(), true);
         };
         let mut used = self.used.load(Ordering::Relaxed);
-        loop {
+        let next = loop {
             let Some(next) = used.checked_add(bytes).filter(|&next| next <= limit) else {
                 return refused(limit, used, false);
             };
@@ -202,13 +198,19 @@ impl SharedBudget {
                 .used
                 .compare_exchange_weak(used, next, Ordering::Relaxed, Ordering::Relaxed)
             {
-                Ok(_) => {
-                    self.peak.fetch_max(next, Ordering::Relaxed);
-                    return Ok(());
-                }
+                Ok(_) => break next,
                 Err(actual) => used = actual,
             }
+        };
+        if let Some(parent) = &self.parent {
+            if let Err(above) = parent.charge(bytes) {
+                self.used.fetch_sub(bytes, Ordering::Relaxed);
+                return Err(above);
+            }
         }
+        // Recorded once every level admitted it: a peak never holds a refused charge.
+        self.peak.fetch_max(next, Ordering::Relaxed);
+        Ok(())
     }
 
     /// Releases `bytes` here, at most what is charged, and as much above.
