@@ -522,7 +522,8 @@ fn a_waiting_write_is_told_its_own_builds_stop() {
         thread::spawn(move || {
             set(Stage::Told, move || {
                 entered.send(()).unwrap();
-                let _ = wait.recv_timeout(WAIT);
+                wait.recv_timeout(WAIT)
+                    .expect("released once the second build stopped");
             });
             apply(&pipeline, &MutationTicket::new())
         })

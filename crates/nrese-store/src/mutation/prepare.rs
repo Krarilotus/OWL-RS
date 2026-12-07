@@ -270,7 +270,8 @@ impl Preparation {
             }
             if *self.failed.lock() == Some(*pinned) {
                 if !requested {
-                    return Err(Some(End::Empty));
+                    // Not retried unasked; a write that joined prepares for itself.
+                    return Err(Some(End::Later));
                 }
                 *self.failed.lock() = None;
             }
