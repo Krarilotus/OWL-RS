@@ -140,6 +140,54 @@ fn an_update_s_where_is_refused_for_memory_where_a_query_is() {
     assert_eq!(subjects(&writer, marker).unwrap(), Vec::<String>::new());
 }
 
+/// An update whose template names many objects of one subject and verb, each a long IRI,
+/// and whose `WHERE` matches nothing: its parse copies, and is charged, the subject and verb
+/// for each object, many times its text.
+fn a_long_template() -> String {
+    let long = format!("<http://e/{}>", "a".repeat(4_096));
+    let objects = vec!["1"; 2_000].join(", ");
+    format!("INSERT {{ {long} {long} {objects} }} WHERE {{ FILTER(false) }}")
+}
+
+/// What an update's parse builds is charged for as long as the update lives: applying it
+/// holds no more beyond its charge than its parse alone does (measured, so each run alone).
+#[test]
+fn an_update_s_parse_is_charged_while_the_update_lives() {
+    use crate::query_executor::ParseCharge;
+    use nrese_exec::measure::{alone, measure_within};
+    if !alone() {
+        return;
+    }
+    const SLACK: usize = 256 << 10;
+    let store = StoreService::new(StoreConfig::in_memory()).unwrap();
+    let text = a_long_template();
+    let alone_memory = store.envelope(None);
+    let ((), parse) = measure_within(&alone_memory, || {
+        let charge: Arc<dyn nrese_rdf::charge::Charge> = ParseCharge::on(&alone_memory);
+        let update = nrese_sparql::compat::parse_update_charged(
+            &text,
+            std::iter::empty(),
+            Arc::clone(&charge),
+        );
+        drop(update.expect("the parse"));
+    });
+    let memory = store.envelope(None);
+    let cancel = nrese_sparql::CancellationToken::new();
+    let context = store.update_context(memory.clone(), &cancel);
+    let mut tx = store.engine().transaction();
+    let request = crate::SparqlUpdateRequest::new(text);
+    let (applied, applying) = measure_within(&memory, || {
+        let all = crate::Requester::all();
+        crate::mutation::command::apply_sparql_update(&mut tx, &request, &all, &context)
+    });
+    applied.expect("the update");
+    eprintln!("measured: beyond the charge: parse {parse}, applying {applying}");
+    assert!(
+        applying <= parse + SLACK,
+        "{applying} bytes beyond the charge applying it, {parse} parsing it"
+    );
+}
+
 /// What the refusal of a `HAVING` whose aliases, written out, nest deeper than a parse allows
 /// says (`nrese_sparql_syntax::SparqlSyntaxError::aliases_nested`).
 const ALIASES_NESTED: &str = "SELECT aliases this HAVING names";
