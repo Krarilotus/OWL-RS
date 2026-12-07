@@ -697,8 +697,8 @@ impl Weight {
 /// or weighed, weighed unbuilt: a copy of each ([`having_under`]) if `copied`, else a
 /// reference to each ([`chain_aliases`]), in a list made as long as they are; their index
 /// by name ([`Names`]); and what each weighs written out ([`Reading`]). Each list is made
-/// at its length, so this is at least what is allocated: a copied alias's expression is
-/// counted in its slot of the list and again as the copy's own node ([`Tally::of`]).
+/// at its length, and each slot is counted once: a copied alias's expression stands in its
+/// slot of the list, so its copy is counted beyond that slot ([`Tally::of`]).
 fn reading_weight(pattern: &GraphPattern, copied: bool) -> usize {
     use std::mem::size_of;
     let listed = match copied {
@@ -708,8 +708,7 @@ fn reading_weight(pattern: &GraphPattern, copied: bool) -> usize {
     let per_alias = listed + size_of::<(&Variable, usize)>() + size_of::<Weight>();
     chain_bindings(pattern).fold(0usize, |weight, (variable, expression)| {
         let copy = match copied {
-            true => Tally::of(expression)
-                .held
+            true => (Tally::of(expression).held - size_of::<Expression>())
                 .saturating_add(variable.as_str().len()),
             false => 0,
         };
