@@ -1418,6 +1418,38 @@ mod tests {
         }
     }
 
+    /// Spec: an update's `WHERE` is read as a query's pattern is: a subquery there whose
+    /// HAVING reads a chain of aliases that, written out, nests deeper than the parser lets a
+    /// query nest is refused as the query alone is, with the refusal that says the aliases
+    /// make it so, in whichever of the update's operations it stands.
+    #[test]
+    fn an_update_s_subquery_whose_aliases_nest_too_deep_is_refused() {
+        let limit = nrese_sparql_syntax::DEFAULT_MAX_NESTING;
+        let aliases: String = (1..=2 * limit)
+            .map(|i| format!(" (CONCAT(?a{}, \"x\") AS ?a{i})", i - 1))
+            .collect();
+        let last = 2 * limit;
+        let query = format!(
+            "SELECT ?g (STR(?g) AS ?a0){aliases} {WHERE} GROUP BY ?g HAVING (STRLEN(?a{last}) > 0)"
+        );
+        let insert = format!(
+            "INSERT {{ <http://example.com/m> <http://example.com/r> ?g }} WHERE {{ {{ {query} }} }}"
+        );
+        let after =
+            format!("INSERT DATA {{ <http://example.com/a> <http://example.com/b> 1 }} ; {insert}");
+        for (case, text) in [("alone", &insert), ("after another operation", &after)] {
+            SparqlParser::new()
+                .parse_update(text)
+                .expect("the parser reads it");
+            let refused = super::parse_update_charged(text, std::iter::empty(), room(usize::MAX))
+                .expect_err("refused");
+            assert!(
+                refused_for_aliases_written_out(&refused),
+                "{case}: {refused}"
+            );
+        }
+    }
+
     /// Spec: the rewrite leaves a group's aggregates as the parser read them, a HAVING in an
     /// EXISTS in one too, so such a HAVING is read as it stands: a subquery there whose
     /// HAVING reads the end of a long chain of drawing aliases is read as the parser reads
