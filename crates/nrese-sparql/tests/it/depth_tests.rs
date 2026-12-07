@@ -350,11 +350,12 @@ fn chained_aliases(n: usize, having: &str) -> String {
 /// out (`compat`, as Jena and QLever read it), each alias in it written out in turn. Each
 /// alias is the one before plus one, so written out each nests one level deeper than the one
 /// before, and the last nests deepest. The longest chain whose end a HAVING reads, written
-/// out, within the parser's limit (`DEFAULT_MAX_NESTING`), keeps on the server's stack every
-/// group where a HAVING asks its end for just less than its value, and none where it asks
-/// for more; one alias more is refused, with a refusal that says the aliases make it so,
-/// though the parser reads the text. A HAVING on the first alias beside many of them keeps
-/// every group. (Read as standard, an alias is unbound in HAVING and no group passes.)
+/// out, within the parser's limit (`DEFAULT_MAX_NESTING`, the written-out text's own depth),
+/// is read: on the server's stack a HAVING asking its end for just less than its value keeps
+/// every group, and one asking for more keeps none; one alias more is refused, with a
+/// refusal that says the aliases make it so, though the parser reads the text. A HAVING on
+/// the first alias beside many of them keeps every group. (Read as standard, an alias is
+/// unbound in HAVING and no group passes.)
 #[test]
 fn having_on_chained_aliases_answers_up_to_the_limit() {
     let engine = engine();
@@ -364,8 +365,27 @@ fn having_on_chained_aliases_answers_up_to_the_limit() {
     };
     let far = 4 * DEFAULT_MAX_NESTING;
     assert!(read(far, 0).is_err(), "{far} aliases read");
-    let n = largest(|n| read(n, 0).is_ok());
-    assert!(n > 100, "only {n} aliases read");
+    // The boundary from the query written out, not from the rewrite: the HAVING on the end
+    // of `n` aliases with each alias written out as the expression it names, read by a
+    // parser without the limit, nests as deep as the algebra the rewrite builds.
+    let written_depth = |n: usize| {
+        let mut end = "STRLEN(STR(?s))".to_owned();
+        for _ in 1..n {
+            end = format!("({end} + 1)");
+        }
+        let text = format!("{} HAVING ({end} > 0)", chained_select(n));
+        let parser = SparqlParser::new().with_max_nesting(usize::MAX);
+        let Query::Select { pattern, .. } = parser.parse_query(&text).expect("written out") else {
+            unreachable!("a SELECT")
+        };
+        pattern.depth()
+    };
+    let n = largest(|n| written_depth(n) <= DEFAULT_MAX_NESTING);
+    assert!(n > 100, "only {n} aliases within the limit written out");
+    assert!(
+        read(n, 0).is_ok(),
+        "{n} aliases, at the limit written out, refused"
+    );
     let answer = |above: usize| on_stack(STACK, || rows(&engine, &read(n, above).expect("read")));
     assert_eq!(answer(9 + n), 5);
     assert_eq!(answer(10 + n), 0);

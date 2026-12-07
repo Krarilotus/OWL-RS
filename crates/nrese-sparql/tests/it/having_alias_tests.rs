@@ -27,6 +27,12 @@ fn a_correlated_exists_reaches_the_rows_a_having_on_an_alias_aggregates() {
         "ASK { VALUES ?z { 1 } FILTER EXISTS { SELECT ?z (COUNT(*) AS ?a) \
          WHERE { VALUES ?z { 1 2 } } HAVING (?a > 1) LIMIT 1 VALUES ?z { 1 2 } } }"
     ));
+    // An outer row with no value for `?z` leaves both rows to count, and the HAVING keeps
+    // them. (Read as standard, `?a` is unbound in the HAVING and nothing passes.)
+    assert!(ask(
+        "ASK { VALUES ?y { 1 } FILTER EXISTS { SELECT ?z (COUNT(*) AS ?a) \
+         WHERE { VALUES ?z { 1 2 } } HAVING (?a > 1) LIMIT 1 VALUES ?z { 1 2 } } }"
+    ));
     // Grouped by `?z`: the outer value selects its group, of one row or of two.
     let grouped = |z: u32| {
         ask(&format!(

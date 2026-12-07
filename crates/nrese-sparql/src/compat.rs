@@ -1271,6 +1271,48 @@ mod tests {
         }
     }
 
+    /// Spec: reading a HAVING's aliases reserves what the reading allocates, each slot once:
+    /// per alias, its slot in the list of copies, in the index by name and in the weights,
+    /// and what its copy holds beyond its slot (the name's text, the expression's sub-nodes
+    /// and its text). With room for exactly that, the aliases are read; with a byte less,
+    /// they are refused.
+    #[test]
+    fn reading_a_having_s_aliases_reserves_each_slot_once() {
+        use nrese_sparql_syntax::Query;
+        use nrese_sparql_syntax::algebra::{Expression, GraphPattern};
+        use nrese_sparql_syntax::term::Variable;
+        use nrese_sparql_syntax::visit::Node;
+        use std::mem::size_of;
+        let text = format!(
+            "SELECT ?g (STR(?g) AS ?a0) (CONCAT(?a0, \"x\") AS ?a1) {WHERE} GROUP BY ?g \
+             HAVING (STRLEN(?a1) > 0)"
+        );
+        let mut query = SparqlParser::new().parse_query(&text).expect("parsed");
+        let Query::Select { pattern, .. } = &mut query else {
+            panic!("a SELECT")
+        };
+        // The chain of SELECT expressions under the projection, where the rewrite reads it.
+        let GraphPattern::Project { inner: pattern, .. } = pattern else {
+            panic!("a projection")
+        };
+        let slots = size_of::<(Variable, Expression)>()
+            + size_of::<(&Variable, usize)>()
+            + size_of::<super::Weight>();
+        let copy = |(name, expression): &(Variable, Expression)| {
+            let beyond = Node::Expression(expression).held_bytes() - size_of::<Expression>();
+            slots + name.as_str().len() + beyond
+        };
+        let exact: usize = super::chain_bindings(pattern).map(copy).sum();
+        assert_eq!(super::chain_bindings(pattern).count(), 2);
+        let mut read = |limit: usize| {
+            let room = room(limit);
+            let charge: &dyn Charge = &*room;
+            super::with_aliases(pattern, Some(charge), |_, _| Ok(())).is_ok()
+        };
+        assert!(read(exact), "refused with room for {exact} bytes");
+        assert!(!read(exact - 1), "read with room for {} bytes", exact - 1);
+    }
+
     /// Spec: an outer HAVING's charge counts each copy of an `EXISTS` it writes out as the
     /// copy is, with the HAVING inside it written out: rewriting a HAVING that reads twice an
     /// alias holding a subquery, whose own HAVING reads a chain of aliases, holds no
