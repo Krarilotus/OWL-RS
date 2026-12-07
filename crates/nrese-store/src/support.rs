@@ -2255,8 +2255,9 @@ impl Reading {
             return Ok(tx.pending_snapshot_within(budget)?);
         }
         // A view made before isn't made again: the read's cancellation still stops it here.
+        // What the view adds to the pending snapshot is kept with it, on `budget`.
         let working = Work {
-            budget: Arc::new(self.memory.part()),
+            budget: Arc::clone(budget),
             cancellation: self.cancellation.clone(),
         };
         working.go_on()?;
