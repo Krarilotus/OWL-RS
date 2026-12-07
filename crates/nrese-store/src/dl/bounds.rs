@@ -616,8 +616,9 @@ pub(crate) struct Bounds {
     /// Read views being built, by publication (U1 built afresh among them).
     views: BuildCell<ReadKey, View>,
     /// Taxonomies being built, by U1's compilation ([`State::compiled`]).
-    /// What a build hands its waiters is the taxonomy with its charge (SYN-61).
-    taxonomies: BuildCell<u64, nrese_exec::cell::Kept<Taxonomy>>,
+    /// What a build hands its waiters is the taxonomy with its charge (SYN-61), or that it
+    /// stopped with none ([`Built`]).
+    taxonomies: BuildCell<u64, Built>,
     compilations: AtomicU64,
     compaction: Compaction,
     /// What the bounds keep is charged here while they keep it (SYN-61): the store's, within
@@ -1708,8 +1709,9 @@ fn read(store: &StoreService, snapshot: &Snapshot, key: ReadKey) -> (Arc<View>, 
         Ok(upper) => {
             let taxonomy = taxonomy(store, snapshot, &published);
             keep &= taxonomy.is_ok();
-            super::lower::memberships(snapshot, of(&taxonomy), upper.program.names.rdf_type, kept)
-                .ok()
+            let rdf_type = upper.program.names.rdf_type;
+            of(&taxonomy)
+                .and_then(|read| super::lower::memberships(snapshot, read, rdf_type, kept).ok())
         }
         _ => Some(ChargedVec::new(Arc::clone(kept))),
     };
@@ -1873,16 +1875,67 @@ fn afresh(store: &StoreService, snapshot: &Snapshot) -> Rebuilt {
     (upper, None, anonymous, Some(Arc::new(off)))
 }
 
-/// A taxonomy for a read: kept, with its charge, or (`Err`) one only this read uses, never
-/// kept.
-type ForRead = Result<KeptTaxonomy, Arc<Taxonomy>>;
+/// A taxonomy for a read: kept, with its charge, or (`Err`) one never kept.
+type ForRead = Result<KeptTaxonomy, Unkept>;
 
-/// The taxonomy a read reads, kept or not.
-fn of(taxonomy: &ForRead) -> &Taxonomy {
+/// A taxonomy only the reads at hand use, never kept.
+enum Unkept {
+    /// One its run stopped short ([`Taxonomy::stopped`]): charged once, for its builder and
+    /// every read that waited on its build.
+    Shared(KeptTaxonomy),
+    /// One its run stopped short whose charge the budget couldn't take, or one whose builder
+    /// ended without naming an end: nothing to read, and the read's view is refused (SYN-61).
+    Stopped,
+    /// This read's own, uncharged, its run not stopped: its ontology couldn't be read, or the
+    /// budget couldn't take its charge.
+    Own(Arc<Taxonomy>),
+}
+
+/// The taxonomy a read reads, kept or not (`None`: none to read).
+fn of(taxonomy: &ForRead) -> Option<&Taxonomy> {
     match taxonomy {
-        Ok(kept) => kept.value(),
-        Err(unkept) => unkept,
+        Ok(kept) | Err(Unkept::Shared(kept)) => Some(kept.value()),
+        Err(Unkept::Own(unkept)) => Some(unkept),
+        Err(Unkept::Stopped) => None,
     }
+}
+
+/// What a build of the TBox's taxonomy hands the reads waiting on it (`Bounds::taxonomies`).
+/// Every build that stopped hands them one, so they never claim a build again.
+enum Built {
+    /// The taxonomy with its charge: complete ([`End::Kept`]), or stopped short
+    /// ([`End::Unkept`]).
+    Charged(KeptTaxonomy),
+    /// Stopped short, its charge refused: nothing to read.
+    Stopped,
+}
+
+/// The end a builder names for `built`. Only a build that didn't stop ends with nothing for
+/// its waiters (`End::Unkept(None)`): they claim it again.
+fn ended(built: &ForRead) -> End<Built> {
+    let charged = |charge: &KeptTaxonomy| Arc::new(Built::Charged(Arc::clone(charge)));
+    match built {
+        Ok(charge) => End::Kept(charged(charge)),
+        Err(Unkept::Shared(charge)) => End::Unkept(Some(charged(charge))),
+        Err(Unkept::Stopped) => End::Unkept(Some(Arc::new(Built::Stopped))),
+        Err(Unkept::Own(_)) => End::Unkept(None),
+    }
+}
+
+/// What a read that waited on a build reads of its end; `None`, only where the build didn't
+/// stop and gave nothing, to claim it again. A builder that ended without naming an end is
+/// taken as stopped: nothing to read.
+fn waited(end: Ended<Built>) -> Option<ForRead> {
+    let built = match end {
+        Ended::End(End::Kept(built) | End::Unkept(Some(built))) => built,
+        Ended::End(End::Empty | End::Later | End::Unkept(None)) => return None,
+        Ended::Abandoned => return Some(Err(Unkept::Stopped)),
+    };
+    Some(match &*built {
+        Built::Charged(charge) if charge.value().stopped => Err(Unkept::Shared(Arc::clone(charge))),
+        Built::Charged(charge) => Ok(Arc::clone(charge)),
+        Built::Stopped => Err(Unkept::Stopped),
+    })
 }
 
 /// A taxonomy kept for its compilation, charged to the bounds' budget (SYN-61).
@@ -1890,9 +1943,12 @@ type KeptTaxonomy = Arc<nrese_exec::cell::Kept<Taxonomy>>;
 
 /// The TBox's taxonomy for U1's compilation `compiled` (`kept`: the bounds' own), built
 /// once per compilation: a read off the pool waits for the build under way, one on a
-/// Rayon worker builds its own (U1-B). Kept only charged to the bounds' budget: one whose
-/// ontology couldn't be read, or whose charge that budget can't take, serves this read and is
-/// never kept (SYN-61).
+/// Rayon worker builds its own (U1-B). Kept only charged to the bounds' budget (SYN-61): one
+/// whose ontology couldn't be read, or whose charge that budget can't take, serves this read
+/// alone; one whose run stopped short ([`Taxonomy::stopped`]) serves, with its one charge,
+/// this read and every read waiting on it, or, where that budget can't take it, none of
+/// them (their views refused). Neither is kept, and no read that waited on a build that
+/// stopped builds it again.
 fn taxonomy(store: &StoreService, snapshot: &Snapshot, published: &Published) -> ForRead {
     if let Some(kept) = lock(&published.taxonomy).clone() {
         return Ok(kept);
@@ -1903,12 +1959,19 @@ fn taxonomy(store: &StoreService, snapshot: &Snapshot, published: &Published) ->
         seam::at(bounds, seam::Point::Taxonomy);
         let task = store.dl_stop(None);
         let stop = || task.reached();
-        let Ok(ontology) = super::query::ontology_at(store, snapshot, &stop) else {
-            return Err(refused_taxonomy(store));
+        // The ontology let go before the taxonomy is charged: where a later revision's read
+        // replaced it in the cache, this handle is its last, and its charge goes first.
+        let (taxonomy, read) = match super::query::ontology_at(store, snapshot, &stop) {
+            Ok(ontology) => (super::lower::tbox_taxonomy(store, ontology.value()), true),
+            Err(_) => (refused_taxonomy(store), false),
         };
-        let taxonomy = super::lower::tbox_taxonomy(store, ontology.value());
-        let bytes = nrese_dl::memory::taxonomy_bytes(&taxonomy);
+        let stopped = taxonomy.stopped;
         let taxonomy = Arc::new(taxonomy);
+        // One whose TBox couldn't be read, its run not stopped, is this read's alone.
+        if !read && !stopped {
+            return Err(Unkept::Own(taxonomy));
+        }
+        let bytes = nrese_dl::memory::taxonomy_bytes(&taxonomy);
         #[cfg(test)]
         seam::at(bounds, seam::Point::TaxonomyCharge);
         let budget = Arc::clone(bounds.kept());
@@ -1916,35 +1979,36 @@ fn taxonomy(store: &StoreService, snapshot: &Snapshot, published: &Published) ->
         let charge = charge.map(Arc::new);
         #[cfg(test)]
         seam::charged(bounds, charge.as_ref().ok());
-        charge.map_err(|_| taxonomy)
+        match (charge, stopped) {
+            // One its run stopped short is never kept: a read after its waiters builds again.
+            (Ok(charge), true) => Err(Unkept::Shared(charge)),
+            (Ok(charge), false) => Ok(charge),
+            (Err(_), true) => Err(Unkept::Stopped),
+            (Err(_), false) => Err(Unkept::Own(taxonomy)),
+        }
     };
     loop {
         match bounds
             .taxonomies
             .claim(published.compiled, Kind::Opaque, || {
-                lock(&published.taxonomy).clone().map(Some)
+                let kept = lock(&published.taxonomy).clone();
+                kept.map(|charge| Some(Arc::new(Built::Charged(charge))))
             }) {
             Claim::Build(builder) => {
                 let built = build();
-                let Ok(charge) = built else {
-                    // Given to nobody waiting: they read again.
-                    builder.end(End::Unkept(None));
-                    return built;
-                };
-                lock(&published.taxonomy).get_or_insert_with(|| Arc::clone(&charge));
-                builder.end(End::Kept(Arc::clone(&charge)));
-                return Ok(charge);
+                if let Ok(charge) = &built {
+                    lock(&published.taxonomy).get_or_insert_with(|| Arc::clone(charge));
+                }
+                builder.end(ended(&built));
+                return built;
             }
             // The view build it runs in goes to its end: no deadline, no stop.
             Claim::Wait(flight) => match flight.join(None, &|| false) {
-                // The taxonomy with its charge: kept while this read holds it.
-                Joined::Told(Ended::End(End::Kept(charge) | End::Unkept(Some(charge)))) => {
-                    return Ok(charge);
+                Joined::Told(end) => {
+                    if let Some(read) = waited(end) {
+                        return read;
+                    }
                 }
-                // The build failed, or kept nothing: again.
-                Joined::Told(
-                    Ended::End(End::Empty | End::Later | End::Unkept(None)) | Ended::Abandoned,
-                ) => {}
                 Joined::Busy | Joined::Left => return build(),
             },
         }
@@ -1953,12 +2017,12 @@ fn taxonomy(store: &StoreService, snapshot: &Snapshot, published: &Published) ->
 
 /// The taxonomy of a read whose TBox couldn't be read: no subsumption (L adds nothing, which
 /// is sound), its consistency unknown, incomplete.
-fn refused_taxonomy(store: &StoreService) -> Arc<Taxonomy> {
+fn refused_taxonomy(store: &StoreService) -> Taxonomy {
     let mut empty = super::lower::tbox_taxonomy(store, &nrese_owl::Ontology::default());
     let why = source::refused("the TBox");
     empty.classification.consistency = nrese_dl::verdict::Verdict::Unknown(why.clone());
     empty.incomplete.push(why);
-    Arc::new(empty)
+    empty
 }
 
 /// What a view takes of U1 ([`parts`]), before its runs are built ([`assemble`]). Its lists
