@@ -570,41 +570,62 @@ fn transfers_are_not_held_to_the_request_s_memory_limit() {
     assert!(added.is_success() && there.contains("true"), "{seen}");
 }
 
-/// Spec: an update's `WHERE` is held to the request's memory limit, as a query's pattern is.
-/// One whose text fits but whose solutions hold more than the limit is refused as too large
-/// and writes nothing; with room it is done; the server goes on answering.
+/// Spec: an update's parse and `WHERE` are held together to the request's memory limit, as a
+/// query's parse and run are. Under a limit that each fits alone, an update that needs both
+/// is refused as too large; the server goes on answering.
 #[test]
 fn an_update_s_where_is_held_to_the_request_s_memory_limit() {
-    let values = |name: &str| format!("VALUES ?{name} {{ {} }}", each(300, |i| i.to_string(), " "));
-    let text = format!(
-        "INSERT {{ {S} {P} ?a }} WHERE {{ {} {} }}",
-        values("a"),
-        values("b")
-    );
-    let update = call(Method::POST, "/update", UPDATE, text);
-    let written = call(
-        Method::POST,
-        "/query",
-        QUERY,
-        format!("ASK {{ {S} {P} 300 }}"),
-    );
-    let roomy = server(None, ROOM);
-    let (done, _) = roomy.send(&update);
-    let (_, there) = roomy.send(&written);
-    let limited = server(Some(LIMIT), ROOM);
-    let (refused, detail) = limited.send(&update);
-    let (after, absent) = limited.send(&written);
+    // The least limit of its own, within a small step, under which a request is done: its
+    // first refusal where it asks for more than is left, whatever it holds by then.
+    let least = |update: &Call| {
+        let done = |limit| server(Some(limit), ROOM).send(update).0.is_success();
+        let (mut refused, mut fits) = (0, 64 << 20);
+        assert!(done(fits), "refused within {fits}");
+        while fits - refused > fits / 64 {
+            let limit = refused + (fits - refused) / 2;
+            match done(limit) {
+                true => fits = limit,
+                false => refused = limit,
+            }
+        }
+        fits
+    };
+    // Its parse: a long namespace written out `names` times, charged as it is read, in a
+    // group of its own; its evaluation: `n` times `n` solutions. Its template binds nothing.
+    let update = |names: usize, n: usize| {
+        let names = each(names, |_| "a:x".to_owned(), ", ");
+        let values = |v: &str| format!("VALUES ?{v} {{ {} }}", each(n, |i| i.to_string(), " "));
+        let text = format!(
+            "PREFIX a: <{}>\nINSERT {{ ?none {P} ?a }} WHERE {{ {} {} {{ FILTER(1 NOT IN ({names})) }} }}",
+            namespace(),
+            values("a"),
+            values("b")
+        );
+        call(Method::POST, "/update", UPDATE, text)
+    };
+    // As many names as make the parse need about what the evaluation does.
+    let evaluating = least(&update(0, 300));
+    let per_name = least(&update(100, 1)) / 100;
+    let names = evaluating / per_name.max(1) + 1;
+    let parsing = least(&update(names, 1));
+    let limit = parsing.max(evaluating);
+    let limited = server(Some(limit), ROOM);
+    let (parse_alone, _) = limited.send(&update(names, 1));
+    let (evaluation_alone, _) = limited.send(&update(0, 300));
+    let (both, detail) = limited.send(&update(names, 300));
+    let (after, _) = limited.send(&ask());
     let seen = format!(
-        "with room {done}, {there}; within {LIMIT}: {refused} {}, then {after} {absent}",
+        "parse {parsing} ({names} names), evaluation {evaluating}, within {limit}: alone \
+         {parse_alone} and {evaluation_alone}, both {both} {}, then {after}",
         detail.chars().take(200).collect::<String>()
     );
+    eprintln!("measured: {seen}");
     assert!(
-        done.is_success() && there.contains("true"),
-        "with room: {seen}"
-    );
-    assert!(
-        refused == StatusCode::PAYLOAD_TOO_LARGE && after == StatusCode::OK,
+        parse_alone.is_success() && evaluation_alone.is_success(),
         "{seen}"
     );
-    assert!(absent.contains("false"), "{seen}");
+    assert!(
+        both == StatusCode::PAYLOAD_TOO_LARGE && after == StatusCode::OK,
+        "{seen}"
+    );
 }
