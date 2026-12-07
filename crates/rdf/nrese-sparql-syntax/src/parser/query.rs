@@ -10,7 +10,8 @@ use super::{ParseResult, Parser};
 use crate::algebra::{Expression, GraphPattern, GraphTarget, OrderExpression, QueryDataset};
 use crate::query::{GraphUpdateOperation, Query, TransferOp, Update};
 use crate::term::{
-    GraphName, GraphNamePattern, GroundQuad, GroundQuadPattern, Quad, QuadPattern, TriplePattern,
+    GraphName, GraphNamePattern, GroundQuad, GroundQuadPattern, NotData, Quad, QuadPattern,
+    QuadPlace, TriplePattern,
 };
 
 /// What `SELECT` (or `DESCRIBE`) asks for.
@@ -654,27 +655,14 @@ impl<'a> Parser<'a> {
             "INSERT" if self.data_follows("INSERT") => {
                 self.keyword("INSERT");
                 self.keyword("DATA");
-                let at = self.peek_offset();
-                let quads = self.quad_pattern()?;
-                let data = quads
-                    .into_iter()
-                    .map(Quad::try_from)
-                    .collect::<Result<_, _>>()
-                    .map_err(|()| self.error_at(at, "INSERT DATA can't hold variables"))?;
+                let data = self.quads("INSERT DATA", Quad::try_from)?;
                 vec![GraphUpdateOperation::InsertData { data }]
             }
             "DELETE" if self.data_follows("DELETE") => {
                 self.keyword("DELETE");
                 self.keyword("DATA");
-                let at = self.peek_offset();
-                let quads = self.quad_pattern()?;
-                let data = quads
-                    .into_iter()
-                    .map(|q| GroundQuad::try_from(Quad::try_from(q)?))
-                    .collect::<Result<_, _>>()
-                    .map_err(|()| {
-                        self.error_at(at, "DELETE DATA can't hold variables or blank nodes")
-                    })?;
+                let data =
+                    self.quads("DELETE DATA", |q| GroundQuad::try_from(Quad::try_from(q)?))?;
                 vec![GraphUpdateOperation::DeleteData { data }]
             }
             "DELETE" if self.where_follows() => {
@@ -801,38 +789,27 @@ impl<'a> Parser<'a> {
 
     /// `{ Quads }`: triples of the default graph and `GRAPH g { … }` blocks.
     fn quad_pattern(&mut self) -> ParseResult<Vec<QuadPattern>> {
+        self.quads("", Ok)
+    }
+
+    /// `{ Quads }`, each quad made a `Q` by `convert` as its statement is read. A quad it
+    /// refuses is an error of `operation` at that statement, or at the graph's name when
+    /// that is what it refuses.
+    fn quads<Q>(
+        &mut self,
+        operation: &str,
+        convert: impl Fn(QuadPattern) -> Result<Q, NotData>,
+    ) -> ParseResult<Vec<Q>> {
         self.expect("{")?;
         let mut quads = Vec::new();
         loop {
-            if self.at_triples_start() {
-                for t in self.triples_template()? {
-                    quads.push(QuadPattern {
-                        subject: t.subject,
-                        predicate: t.predicate,
-                        object: t.object,
-                        graph_name: GraphNamePattern::DefaultGraph,
-                    });
-                }
-            }
+            let default = (GraphNamePattern::DefaultGraph, 0);
+            self.graph_quads(&default, operation, &convert, &mut quads)?;
             if self.keyword("GRAPH") {
-                let graph: GraphNamePattern = self.var_or_iri()?.into();
-                let graph_bytes = match &graph {
-                    GraphNamePattern::NamedNode(n) => n.heap_bytes(),
-                    GraphNamePattern::Variable(v) => v.as_str().len(),
-                    GraphNamePattern::DefaultGraph => 0,
-                };
+                let at = self.peek_offset();
+                let graph: (GraphNamePattern, _) = (self.var_or_iri()?.into(), at);
                 self.expect("{")?;
-                if self.at_triples_start() {
-                    for t in self.triples_template()? {
-                        self.charge(graph_bytes)?;
-                        quads.push(QuadPattern {
-                            subject: t.subject,
-                            predicate: t.predicate,
-                            object: t.object,
-                            graph_name: graph.clone(),
-                        });
-                    }
-                }
+                self.graph_quads(&graph, operation, &convert, &mut quads)?;
                 self.expect("}")?;
                 self.eat(".");
             } else {
@@ -841,6 +818,45 @@ impl<'a> Parser<'a> {
         }
         self.expect("}")?;
         Ok(quads)
+    }
+
+    /// The triples (if any) of one graph of [`Self::quads`], `graph` its name and the
+    /// offset where that is written.
+    fn graph_quads<Q>(
+        &mut self,
+        (graph, graph_at): &(GraphNamePattern, usize),
+        operation: &str,
+        convert: &impl Fn(QuadPattern) -> Result<Q, NotData>,
+        quads: &mut Vec<Q>,
+    ) -> ParseResult<()> {
+        if !self.at_triples_start() {
+            return Ok(());
+        }
+        let graph_bytes = match graph {
+            GraphNamePattern::NamedNode(n) => Some(n.heap_bytes()),
+            GraphNamePattern::Variable(v) => Some(v.as_str().len()),
+            GraphNamePattern::DefaultGraph => None,
+        };
+        self.template_statements(|p, at, t| {
+            if let Some(bytes) = graph_bytes {
+                p.charge(bytes)?;
+            }
+            let quad = QuadPattern {
+                subject: t.subject,
+                predicate: t.predicate,
+                object: t.object,
+                graph_name: graph.clone(),
+            };
+            quads.push(convert(quad).map_err(|why| {
+                let at = if why.place() == QuadPlace::Graph {
+                    *graph_at
+                } else {
+                    at
+                };
+                p.error_at(at, format!("{operation} can't hold {why}"))
+            })?);
+            Ok(())
+        })
     }
 
     fn graph_ref(&mut self) -> ParseResult<NamedNode> {

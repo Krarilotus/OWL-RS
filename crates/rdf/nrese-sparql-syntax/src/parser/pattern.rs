@@ -283,19 +283,33 @@ impl<'a> Parser<'a> {
     /// `TriplesTemplate` (no paths): the triples of a template, separated by `.`.
     pub(super) fn triples_template(&mut self) -> ParseResult<Vec<TriplePattern>> {
         let mut out = Vec::new();
+        self.template_statements(|_, _, t| {
+            out.push(t);
+            Ok(())
+        })?;
+        Ok(out)
+    }
+
+    /// `TriplesTemplate`, each triple handed to `each` with the offset of the statement
+    /// that holds it (where its subject starts).
+    pub(super) fn template_statements(
+        &mut self,
+        mut each: impl FnMut(&mut Self, usize, TriplePattern) -> ParseResult<()>,
+    ) -> ParseResult<()> {
+        let mut statement = Vec::new();
         loop {
-            self.triples_same_subject(false, &mut out)?;
+            let at = self.peek_offset();
+            self.triples_same_subject(false, &mut statement)?;
+            for t in statement.drain(..) {
+                // No paths without `paths`.
+                if let TripleOrPath::Triple(t) = t {
+                    each(self, at, t)?;
+                }
+            }
             if !self.eat(".") || !self.at_triples_start() {
-                break;
+                return Ok(());
             }
         }
-        Ok(out
-            .into_iter()
-            .filter_map(|t| match t {
-                TripleOrPath::Triple(t) => Some(t),
-                TripleOrPath::Path { .. } => None, // no paths without `paths`
-            })
-            .collect())
     }
 
     /// `TriplesSameSubject(Path)`: a subject and its properties.

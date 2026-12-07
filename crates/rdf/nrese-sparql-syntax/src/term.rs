@@ -153,27 +153,102 @@ impl fmt::Display for Quad {
 }
 
 impl TryFrom<QuadPattern> for Quad {
-    type Error = ();
+    type Error = NotData;
 
-    /// Fails on variables.
-    fn try_from(quad: QuadPattern) -> Result<Self, ()> {
+    /// Fails on variables, and on a subject that is neither an IRI nor a blank node.
+    fn try_from(quad: QuadPattern) -> Result<Self, NotData> {
         Ok(Self {
             subject: match quad.subject {
                 TermPattern::NamedNode(n) => n.into(),
                 TermPattern::BlankNode(b) => b.into(),
-                _ => return Err(()),
+                TermPattern::Literal(l) => return Err(NotData::LiteralSubject(l)),
+                TermPattern::Triple(_) => return Err(NotData::TripleTermSubject),
+                TermPattern::Variable(v) => {
+                    return Err(NotData::Variable(QuadPlace::Subject, Some(v)));
+                }
             },
             predicate: match quad.predicate {
                 NamedNodePattern::NamedNode(n) => n,
-                NamedNodePattern::Variable(_) => return Err(()),
+                NamedNodePattern::Variable(v) => {
+                    return Err(NotData::Variable(QuadPlace::Predicate, Some(v)));
+                }
             },
-            object: quad.object.try_into()?,
+            object: match quad.object {
+                TermPattern::Variable(v) => {
+                    return Err(NotData::Variable(QuadPlace::Object, Some(v)));
+                }
+                object => Term::try_from(object)
+                    .map_err(|()| NotData::Variable(QuadPlace::Object, None))?,
+            },
             graph_name: match quad.graph_name {
                 GraphNamePattern::NamedNode(n) => n.into(),
                 GraphNamePattern::DefaultGraph => GraphName::DefaultGraph,
-                GraphNamePattern::Variable(_) => return Err(()),
+                GraphNamePattern::Variable(v) => {
+                    return Err(NotData::Variable(QuadPlace::Graph, Some(v)));
+                }
             },
         })
+    }
+}
+
+/// A place in a quad.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum QuadPlace {
+    Subject,
+    Predicate,
+    Object,
+    Graph,
+}
+
+impl fmt::Display for QuadPlace {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Subject => "a subject",
+            Self::Predicate => "a predicate",
+            Self::Object => "an object",
+            Self::Graph => "a graph name",
+        })
+    }
+}
+
+/// What keeps a quad pattern from being a quad of data, and its place. It prints as what
+/// the data can't hold: "the literal \"x\" as a subject".
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum NotData {
+    /// A variable; `None` for one inside a triple term.
+    Variable(QuadPlace, Option<Variable>),
+    LiteralSubject(Literal),
+    TripleTermSubject,
+    /// A blank node (inside a triple term too), which `DELETE DATA` can't hold.
+    BlankNode(QuadPlace),
+}
+
+impl NotData {
+    pub fn place(&self) -> QuadPlace {
+        match self {
+            Self::Variable(place, _) | Self::BlankNode(place) => *place,
+            Self::LiteralSubject(_) | Self::TripleTermSubject => QuadPlace::Subject,
+        }
+    }
+}
+
+impl fmt::Display for NotData {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Variable(place, Some(v)) => {
+                f.write_str("the variable ")?;
+                fmt_variable(v, f)?;
+                write!(f, " as {place}")
+            }
+            Self::Variable(place, None) => write!(f, "a variable in a triple term as {place}"),
+            Self::LiteralSubject(l) => {
+                f.write_str("the literal ")?;
+                fmt_literal(l, f)?;
+                f.write_str(" as a subject")
+            }
+            Self::TripleTermSubject => f.write_str("a triple term as a subject"),
+            Self::BlankNode(place) => write!(f, "a blank node as {place}"),
+        }
     }
 }
 
@@ -202,17 +277,20 @@ impl fmt::Display for GroundQuad {
 }
 
 impl TryFrom<Quad> for GroundQuad {
-    type Error = ();
+    type Error = NotData;
 
     /// Fails on blank nodes.
-    fn try_from(quad: Quad) -> Result<Self, ()> {
+    fn try_from(quad: Quad) -> Result<Self, NotData> {
         Ok(Self {
             subject: match quad.subject {
                 NamedOrBlankNode::NamedNode(n) => n,
-                NamedOrBlankNode::BlankNode(_) => return Err(()),
+                NamedOrBlankNode::BlankNode(_) => {
+                    return Err(NotData::BlankNode(QuadPlace::Subject));
+                }
             },
             predicate: quad.predicate,
-            object: quad.object.try_into()?,
+            object: GroundTerm::try_from(quad.object)
+                .map_err(|()| NotData::BlankNode(QuadPlace::Object))?,
             graph_name: quad.graph_name,
         })
     }
