@@ -333,9 +333,10 @@ ex:A rdfs:subClassOf [ a owl:Restriction ; owl:onProperty ex:p ;
 async fn the_classification_names_every_cause_an_axiom_is_left_out_for()
 -> Result<(), Box<dyn std::error::Error>> {
     // Each cause once, ordered by its text, then the reader's diagnostic (the fixture's
-    // property hierarchy is outside OWL 2 DL).
+    // property hierarchy is outside OWL 2 DL). The engines name the hierarchy's automaton
+    // they could not build; the reader's finding is the diagnostic counted apart.
     const LEFT_OUT: &str = "axioms left out: a cardinality whose negation is past 4294967295; \
-        axioms left out: an irregular role hierarchy; \
+        axioms left out: a role automaton the engine could not build; \
         1 reader diagnostics (not OWL 2 DL, left out)";
     let consistency = format!("consistency not decided (unsupported): {LEFT_OUT}");
     let mut wrong = Vec::new();

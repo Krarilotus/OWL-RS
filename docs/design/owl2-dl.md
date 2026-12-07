@@ -1131,7 +1131,7 @@ the DL engines' answer on the part they read. No value lets an unproven procedur
 
 | Case | What it answers | Soundness and completeness rest on | Complete |
 |---|---|---|---|
-| `el`, classification | role automata that are all the DL engines leave out (an irregular role hierarchy, or one within §11.2 their construction can't take; the record names which, and says the input breaks the global restrictions only for the first); no assertion, no range on a property of a chain, nothing the EL classifier skips | the EL++ completion rules, which allow arbitrary role inclusions (Baader, Brandt and Lutz, *Pushing the EL Envelope*, IJCAI 2005, Lemma 3, Theorem 4) | where the input states no object-property range (the paper has none); with one, marked incomplete |
+| `el`, classification | role automata that are all the DL engines leave out (an irregular role hierarchy, or one within §11.2 their construction can't take; the record names each cause apart, both where both apply, and says the input breaks the global restrictions only where the reader found the first); no assertion, no range on a property of a chain, nothing the EL classifier skips | the EL++ completion rules, which allow arbitrary role inclusions (Baader, Brandt and Lutz, *Pushing the EL Envelope*, IJCAI 2005, Lemma 3, Theorem 4) | where the input states no object-property range (the paper has none); with one, marked incomplete |
 
 **A further case** is keyed on the reason the DL engines left out (`Unsupported`), and
 brings: its guard, the input checks its proof needs (where one fails it refuses, and the

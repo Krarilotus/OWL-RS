@@ -21,7 +21,7 @@ use nrese_dl::tableau::Omissions;
 use nrese_dl::verdict::Verdict;
 use nrese_engine::{ReadModel, Snapshot, TermId, TermKind};
 use nrese_exec::cell::{BuildCell, Claim, End, Ended, Joined, Kind};
-use nrese_owl::{Axiom, Characteristic, Ontology, Term, Unsupported};
+use nrese_owl::{Axiom, Characteristic, Ontology, Term};
 use nrese_rdf::{LiteralRef, NamedNodeRef, TermRef};
 use nrese_reasoner::classify::Classification;
 use nrese_reasoner::eval::Stop;
@@ -358,27 +358,25 @@ pub(crate) struct El {
 
 /// What the EL classifier's answers say about themselves where the DL engines left out role
 /// automata ([`el_answer`]): what was left out, and the texts of what they guarantee and what
-/// not. `irregular`: the reader found the role hierarchy outside OWL 2 DL's global
-/// restrictions (*Structural Specification* §11.2, its own diagnostic). Only then is the input
-/// named an irregular role hierarchy and said to break them. Without it the input is within
-/// OWL 2 DL, and only the engines' role automata leave it out: the order their construction
-/// needs, which also orders the plain role inclusions, or an automaton they could not build.
-/// The proof cited is the EL++ calculus's (Baader, Brandt and Lutz, "Pushing the EL
-/// Envelope", IJCAI 2005, Lemma 3 and Theorem 4): arbitrary role inclusions, no ranges.
-pub(crate) fn el_outside(left_out: &Omissions, irregular: bool) -> nrese_sparql::Outside {
+/// not. Each cause is named on its own: the reader's finding that the role hierarchy is
+/// outside OWL 2 DL's global restrictions (*Structural Specification* §11.2,
+/// [`Omissions::irregular_hierarchy`]), and each of the engines' omissions
+/// ([`nrese_dl::tableau::left_out_label`]): the order their automata's construction needs,
+/// which also orders the plain role inclusions, or an automaton they could not build. Nothing
+/// here can tell that two causes are the same omission, so none hides another. Only with
+/// the reader's finding is the input said to break the global restrictions. The proof cited
+/// is the EL++ calculus's (Baader, Brandt and Lutz, "Pushing the EL Envelope", IJCAI 2005,
+/// Lemma 3 and Theorem 4): arbitrary role inclusions, no ranges.
+pub(crate) fn el_outside(left_out: &Omissions) -> nrese_sparql::Outside {
+    let irregular = left_out.irregular_hierarchy();
     let mut what = Vec::new();
     if irregular {
-        what.push(Unsupported::IrregularRoleHierarchy.as_str());
+        what.push("an irregular role hierarchy");
     }
     for &cause in left_out.causes() {
-        let item = match cause {
-            // The reader's breach is why the engine could build no automaton.
-            Unsupported::IrregularRoleHierarchy if irregular => continue,
-            Unsupported::IrregularRoleHierarchy => "a role automaton the engine could not build",
-            other => other.as_str(),
-        };
-        if !what.contains(&item) {
-            what.push(item);
+        let label = nrese_dl::tableau::left_out_label(cause);
+        if !what.contains(&label) {
+            what.push(label);
         }
     }
     nrese_sparql::Outside {
@@ -488,11 +486,6 @@ pub(crate) fn el_answer(
         }
         _ => None,
     });
-    // The reader's own finding: the role hierarchy outside §11.2.
-    let irregular = ontology
-        .diagnostics
-        .iter()
-        .any(|d| matches!(d, nrese_owl::Diagnostic::IrregularPropertyHierarchy { .. }));
     drop(ontology);
     let room = || memory_stop.room();
     if stop() {
@@ -577,7 +570,7 @@ pub(crate) fn el_answer(
         classification,
         consistency,
         unproven,
-        outside: el_outside(&taxonomy.left_out, irregular),
+        outside: el_outside(&taxonomy.left_out),
     });
     keep(&store.dl().classification.el, snapshot.revision(), &el);
     Some(ElRoute::Answered(el))

@@ -248,6 +248,16 @@ pub(crate) fn leaves_out(cause: Unsupported) -> bool {
     }
 }
 
+/// A cause the DL engines left out, as their reports name it: the normalisation's own text,
+/// except for an automaton it could not build, named as the engine's (whether the hierarchy
+/// is outside OWL 2 DL is the reader's finding, [`Omissions::irregular_hierarchy`]).
+pub fn left_out_label(cause: Unsupported) -> &'static str {
+    match cause {
+        Unsupported::IrregularRoleHierarchy => "a role automaton the engine could not build",
+        other => other.as_str(),
+    }
+}
+
 /// What every program of an ontology leaves out ([`left_out`]): the normalisation's causes
 /// that leave answers a lower bound (`leaves_out`), and how many reader diagnostics
 /// weren't OWL 2 DL.
@@ -276,6 +286,12 @@ impl Omissions {
         &self.causes
     }
 
+    /// Whether the reader found the role hierarchy outside OWL 2 DL's global restrictions
+    /// (*Structural Specification* §11.2): its `IrregularPropertyHierarchy` diagnostics.
+    pub fn irregular_hierarchy(&self) -> bool {
+        self.role_regularity > 0
+    }
+
     /// The EL fallback can cover role automata and literal role regularity omissions.
     pub fn only_role_automata_and_regularity(&self) -> bool {
         use Unsupported::{IrregularRoleHierarchy, RoleAutomatonOutsideRegularClass};
@@ -291,7 +307,7 @@ impl Omissions {
     /// What is left out, in words: a line per cause, ordered by its text, then the reader's
     /// diagnostics.
     pub fn messages(&self) -> Vec<String> {
-        let reasons: BTreeSet<&str> = self.causes.iter().map(|c| c.as_str()).collect();
+        let reasons: BTreeSet<&str> = self.causes.iter().map(|&c| left_out_label(c)).collect();
         let mut why: Vec<String> = reasons
             .into_iter()
             .map(|reason| format!("axioms left out: {reason}"))

@@ -94,10 +94,13 @@ specification rules out, for a resource limit or for a reader diagnostic
   definitions (§11.2, §7.5); an irregular property hierarchy (§11.2), except a classification
   the EL classifier answers in a store set to answer outside OWL 2 DL by a proven procedure
   (`dl.outside_profile`, default `proven`; a repository's `outside_profile` overrides it,
-  and `dl-part` turns it off): where the irregular hierarchy is all the engines leave out and
+  and `dl-part` turns it off): where role automata are all the engines leave out (the
+  irregular hierarchy, or one within §11.2 that their construction can't take) and
   the ontology has no assertion, no range on a property of a chain and nothing the EL
   classifier skips, its completion rules (which need no regular hierarchy) answer
-  `/dataset/classification`, `engine` `el`, marked as outside OWL 2 DL in every form, and
+  `/dataset/classification`, `engine` `el`, its record naming in every form each cause the
+  engines left out (and, where the reader found the hierarchy irregular, that the input breaks
+  the global restrictions), and
   complete where the ontology states no object-property range (else marked incomplete);
   it is then no independent oracle for that answer; literals beyond what
   §4 asks an implementation to support (numbers past 128 bits, more than 18 fractional
