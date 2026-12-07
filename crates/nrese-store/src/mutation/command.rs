@@ -265,13 +265,14 @@ pub(crate) fn apply_sparql_update<T: nrese_sparql::UpdateTarget>(
     use crate::query_executor::{ParseCharge, parse_error};
     use nrese_sparql::compat::parse_update_charged as parse;
     // Parse and the WHERE's evaluation are charged to one envelope, as a query's parse and
-    // run are: the request's memory limit within the shared budget (without a limit, the
-    // request's envelope); what it copies and stages draws on the request's envelope, its
-    // writes on the transaction's. Each parse attempt is charged on its own, the charge of
-    // the one that made the update held while the update runs. Read as a query's pattern is
+    // run are: the request's memory limit within the shared budget, exactly, as a staged
+    // update's preparation for a read is charged (`adds_only`; without a limit, the request's
+    // envelope); what it copies and stages draws on the request's envelope, its writes on the
+    // transaction's. Each parse attempt is charged on its own, the charge of the one that made
+    // the update held while the update runs. Read as a query's pattern is
     // (`nrese_sparql::compat`), its WHERE clauses rewritten.
     let memory = match request.memory_limit {
-        Some(limit) => nrese_exec::Envelope::new(Some(limit), context.shared.clone()),
+        Some(limit) => nrese_exec::Envelope::exact(Some(limit), context.shared.clone()),
         None => context.memory.clone(),
     };
     let charged = || ParseCharge::on(&memory);
