@@ -79,6 +79,12 @@ pub(crate) fn scan_bytes(runs: usize) -> usize {
     3 * capacity * (std::mem::size_of::<Cursor<'_>>() + std::mem::size_of::<Head>()) + runs * buffer
 }
 
+/// Stub for the tests: nothing behind it yet.
+#[cfg(test)]
+pub(crate) fn scan_bytes_checked(_runs: usize) -> Option<u64> {
+    None
+}
+
 /// A range at least this long left in the current block is decoded block-wise.
 const BUFFER_FROM: usize = 16;
 

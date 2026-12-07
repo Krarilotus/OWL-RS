@@ -49,6 +49,16 @@ pub struct ReadyResponse {
     /// for stores that can serve.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub degraded: Vec<String>,
+    /// Where a merge of index runs since the start found `budgets.compaction_memory` below
+    /// its floor: that floor and the setting.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub compaction: Option<String>,
+}
+
+/// Stub for the tests of `compaction`: nothing behind it yet.
+#[cfg(test)]
+fn compaction_status(_stats: &nrese_engine::EngineStats) -> Option<String> {
+    None
 }
 
 /// The SHACL commit gate's state (`shacl.gate`, `shacl.gate_severity`) and the shapes it
@@ -301,6 +311,7 @@ pub fn build_ready_response(
             }),
         shacl: publication.shacl.into(),
         degraded: state.degraded(diverged.as_deref()),
+        compaction: None,
     })
 }
 
@@ -439,4 +450,98 @@ pub fn build_admin_restore_response(
 /// capabilities API for existing clients.
 pub const fn durable_storage_available() -> bool {
     true
+}
+
+#[cfg(test)]
+mod compaction_status_tests {
+    use super::compaction_status;
+
+    /// Spec: http-api.md, `/dataset/info`: `compaction` is there only where a merge since
+    /// the start found `budgets.compaction_memory` below its floor, and it names that floor
+    /// (or that it can't be stated) and the setting.
+    #[test]
+    fn the_status_names_a_merge_below_the_floor_and_nothing_else() {
+        let engine = nrese_engine::Engine::new(nrese_engine::EngineConfig::default()).unwrap();
+        let mut stats = engine.stats();
+        assert_eq!(compaction_status(&stats), None, "unset");
+        stats.compaction_memory = Some(1 << 20);
+        assert_eq!(compaction_status(&stats), None, "no merge below the floor");
+        stats.compactions_below_floor = 2;
+        stats.compaction_floor_bytes = 18_000_000;
+        assert_eq!(
+            compaction_status(&stats).as_deref(),
+            Some(
+                "below the floor (one order needs 18000000 bytes by a conservative planning \
+                 bound; budgets.compaction_memory is 1048576 bytes)"
+            )
+        );
+        stats.compaction_floor_bytes = u64::MAX;
+        assert_eq!(
+            compaction_status(&stats).as_deref(),
+            Some(
+                "below the floor (one order needs more than can be stated by a conservative \
+                 planning bound; budgets.compaction_memory is 1048576 bytes)"
+            )
+        );
+    }
+
+    /// Spec: http-api.md, `/dataset/info`: after a store's merges found
+    /// `budgets.compaction_memory` (1 byte) below their floor, the document the server builds
+    /// has `compaction`, and the floor it names is more than a byte: a merge's, never the 0 of
+    /// before the first.
+    #[test]
+    fn the_dataset_info_names_the_floor_of_a_merge_below_it() {
+        use crate::ai::AiSuggestionService;
+        use crate::policy::PolicyConfig;
+        use crate::runtime_posture::DeploymentPosture;
+        use crate::state::AppState;
+        use nrese_reasoner::{ReasonerConfig, ReasonerService};
+        use nrese_store::{
+            MutationCommand, MutationTicket, Requester, SparqlUpdateRequest, StoreConfig,
+            StoreService,
+        };
+
+        let store = StoreService::new(StoreConfig {
+            compaction_memory_bytes: 1,
+            ..StoreConfig::in_memory()
+        })
+        .unwrap();
+        let state = AppState::new(
+            store,
+            ReasonerService::new(ReasonerConfig::default()),
+            PolicyConfig::default(),
+            AiSuggestionService::disabled(),
+            DeploymentPosture::OpenWorkbench,
+        );
+        state.mark_ready();
+        // One statement a commit, through the server's pipeline: each adds a run, and small
+        // runs merge inline.
+        for n in 0..64 {
+            let update =
+                format!("INSERT DATA {{ <http://example.com/s{n}> <http://example.com/p> {n} }}");
+            state
+                .pipeline()
+                .apply(
+                    MutationCommand::Update(SparqlUpdateRequest::new(update)),
+                    &Requester::all(),
+                    &MutationTicket::new(),
+                )
+                .unwrap();
+        }
+        let admin = crate::auth::Identity {
+            admin: true,
+            ..Default::default()
+        };
+        let ready = super::build_ready_response(&state, &admin).unwrap();
+        let compaction = ready
+            .compaction
+            .expect("no `compaction` after merges below the floor");
+        let floor: u64 = compaction
+            .split("one order needs ")
+            .nth(1)
+            .and_then(|rest| rest.split(' ').next())
+            .and_then(|bytes| bytes.parse().ok())
+            .unwrap_or_else(|| panic!("no floor in bytes in {compaction:?}"));
+        assert!(floor > 1, "{compaction}");
+    }
 }

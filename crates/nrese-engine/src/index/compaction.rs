@@ -94,6 +94,58 @@ pub(crate) fn merge_runs(runs: &[Arc<Run>]) -> Run {
     Run::from_permutations(layout, perms)
 }
 
+/// Stub for the tests of `budgets.compaction_memory`: its types, and nothing behind them yet.
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct MergeBounds {
+    pub(crate) one_pass: Option<u64>,
+    pub(crate) two_passes: Option<u64>,
+    pub(crate) scratch: Option<u64>,
+}
+
+#[cfg(test)]
+impl MergeBounds {
+    pub(crate) fn of(_entries: u64, _runs: usize, _threads: usize) -> Self {
+        Self {
+            one_pass: None,
+            two_passes: None,
+            scratch: None,
+        }
+    }
+}
+
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Build {
+    Unset,
+    OnePass,
+    TwoPasses { at_once: usize },
+    BelowFloor { floor: Option<u64> },
+}
+
+#[cfg(test)]
+impl Build {
+    pub(crate) fn plan(_bounds: MergeBounds, _orders: usize, _memory: u64) -> Self {
+        Self::Unset
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn merge_runs_within(runs: &[Arc<Run>], _memory: Option<u64>) -> (Run, Build) {
+    (merge_runs(runs), Build::Unset)
+}
+
+#[cfg(test)]
+pub(crate) mod active {
+    pub(crate) fn reset() {}
+
+    pub(crate) fn most() -> usize {
+        0
+    }
+
+    pub(crate) fn hold(_builds: usize) {}
+}
+
 fn signed_entries(
     runs: &[impl Deref<Target = Run>],
     permutation: Permutation,

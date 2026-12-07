@@ -27,6 +27,8 @@
 
 mod bulk;
 pub mod characteristic;
+#[cfg(test)]
+mod compaction_memory_tests;
 mod corpora;
 mod equality;
 #[cfg(test)]
@@ -139,6 +141,12 @@ pub struct EngineConfig {
     /// ([`Engine::apply_log`]). Local content is refused ([`EngineError::ReplicaWrite`]): a
     /// transaction's commit, a bulk load, a rematerialisation and new system vocabulary.
     pub replica: bool,
+    /// `budgets.compaction_memory`: what a merge of runs may hold beside the run it builds,
+    /// by a conservative planning bound computed before the merge, the open's replay included.
+    /// `None`: unbounded, as before it existed. It never refuses or delays a merge: below its
+    /// floor a merge builds one order at a time, counted in
+    /// [`EngineStats::compactions_below_floor`].
+    pub compaction_memory: Option<u64>,
 }
 
 impl Default for EngineConfig {
@@ -150,6 +158,7 @@ impl Default for EngineConfig {
             admission: None,
             max_triple_term_depth: nrese_rdf::MAX_TRIPLE_TERM_DEPTH,
             replica: false,
+            compaction_memory: None,
         }
     }
 }
@@ -190,6 +199,16 @@ pub struct EngineStats {
     pub compactions: u64,
     /// Checkpoints written since the engine started (bulk loads write one each).
     pub checkpoints: u64,
+    /// `budgets.compaction_memory` ([`EngineConfig::compaction_memory`]).
+    pub compaction_memory: Option<u64>,
+    /// Merges since the engine started (in a commit, in the background or by
+    /// [`Engine::compact`]) that found [`Self::compaction_memory`] below their floor: what
+    /// one order needs by a conservative planning bound. Each built one order at a time.
+    /// The open's replay doesn't count here: it writes a warning line instead.
+    pub compactions_below_floor: u64,
+    /// The floor of the latest of those merges, in bytes; `u64::MAX` where it was too large
+    /// to state, 0 while there is none.
+    pub compaction_floor_bytes: u64,
 }
 
 /// Which statements a read sees. GraphDB calls them explicit and implicit statements.
@@ -1512,6 +1531,9 @@ impl Engine {
                 .compactions
                 .load(Ordering::Relaxed),
             checkpoints: self.inner.shared.checkpoints.load(Ordering::Relaxed),
+            compaction_memory: None,
+            compactions_below_floor: 0,
+            compaction_floor_bytes: 0,
         }
     }
 }

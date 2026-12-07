@@ -232,15 +232,31 @@ pub fn restore_until(
             place::copy(path, &target).map_err(|e| io(e, path))?;
         }
     }
-    let (_lock, revision, report) = lock.recover_restore(nrese_engine::DurabilityConfig {
-        recover_until: until,
-        recover_until_micros: until_micros,
-        ..nrese_engine::DurabilityConfig::default()
-    })?;
+    let (_lock, revision, report) = lock.recover_restore(
+        nrese_engine::DurabilityConfig {
+            recover_until: until,
+            recover_until_micros: until_micros,
+            ..nrese_engine::DurabilityConfig::default()
+        },
+        None,
+    )?;
     let marker = data_dir.join(RESTORE_PENDING);
     fs::remove_file(&marker).map_err(|e| io(e, &marker))?;
     place::sync_dir(data_dir).map_err(|e| io(e, data_dir))?;
     Ok((manifest, revision, report))
+}
+
+/// Stub for the tests of `budgets.compaction_memory`: [`restore_until`], the setting not
+/// carried yet.
+pub fn restore_until_within(
+    backup: &Path,
+    data_dir: &Path,
+    logs: &[PathBuf],
+    until: Option<u64>,
+    until_micros: Option<u64>,
+    _compaction_memory: Option<u64>,
+) -> StoreResult<(ImageManifest, u64, RestoreReport)> {
+    restore_until(backup, data_dir, logs, until, until_micros)
 }
 
 /// Of two copies of one log segment (regular files), the one to replay: one segment name is

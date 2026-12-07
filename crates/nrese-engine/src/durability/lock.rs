@@ -74,9 +74,11 @@ impl StoreLock {
     }
 
     /// Replays and cuts a restore target under this lock, then returns the lock still held.
+    /// Stub for the tests of `budgets.compaction_memory`: the setting not carried yet.
     pub fn recover_restore(
         self,
         config: DurabilityConfig,
+        _compaction_memory: Option<u64>,
     ) -> EngineResult<(Self, u64, RestoreReport)> {
         let root = self.dir.clone();
         let recovered = Durable::open(
