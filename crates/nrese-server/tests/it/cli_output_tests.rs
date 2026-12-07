@@ -245,6 +245,47 @@ fn ql_print_query_over_rdfs_reports_owl2_rl() -> Result<(), Box<dyn std::error::
     Ok(())
 }
 
+/// Spec: where several axioms each give `print-query` a reason for one choice, the reason it
+/// gives is the same in every load order: two functional properties, each making equality
+/// inexpressible, loaded in either order into a store of their own, give the same reasons on
+/// standard error.
+#[test]
+fn print_query_reasons_are_the_same_in_every_load_order() -> Result<(), Box<dyn std::error::Error>>
+{
+    let dir = tempfile::tempdir()?;
+    let functional = |p: &str| {
+        format!(
+            "<{p}> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <http://www.w3.org/2002/07/owl#ObjectProperty> .\n\
+             <{p}> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <http://www.w3.org/2002/07/owl#FunctionalProperty> .\n"
+        )
+    };
+    let (f, g) = (functional("urn:ex:f"), functional("urn:ex:g"));
+    let mut reasons = Vec::new();
+    for (name, text) in [("fg", format!("{f}{g}")), ("gf", format!("{g}{f}"))] {
+        let source = dir.path().join(format!("{name}.nt"));
+        std::fs::write(&source, text)?;
+        let data = dir.path().join(name);
+        let cli = || {
+            let mut command = nrese(dir.path(), &data);
+            command.env("NRESE_REASONING_MODE", "rdfs");
+            command
+        };
+        let loaded = run(cli().arg("load").arg(&source))?;
+        assert!(loaded.status.success(), "{}", loaded.stderr);
+        let printed = run(cli().args(["print-query", "ASK { <urn:ex:a> <urn:ex:f> ?o }"]))?;
+        assert_eq!(printed.status.code(), Some(2), "{name}: {}", printed.stdout);
+        // The reasons follow their heading; the log lines before it name the store's path.
+        let told: Vec<String> = (printed.stderr.lines())
+            .skip_while(|line| !line.starts_with("not expressible"))
+            .map(str::to_owned)
+            .collect();
+        assert!(!told.is_empty(), "{name}: {}", printed.stderr);
+        reasons.push(told);
+    }
+    assert_eq!(reasons[0], reasons[1]);
+    Ok(())
+}
+
 /// Spec: the Owl 2 QL startup setting takes its value from the file,
 /// then the environment, then the command line, and rejects invalid input.
 #[test]
