@@ -35,7 +35,7 @@ pub struct SharedBudget {
     /// Written by every request's first charge and its return: on 128 bytes of its own
     /// ([`Line`]), apart from every other field here, `limit` (read by every charge) and
     /// `peak` above all.
-    used: Line<AtomicUsize>,
+    used: Line<Held>,
     peak: AtomicUsize,
     /// The budget this one lies within, charged after this one.
     parent: Option<Arc<SharedBudget>>,
@@ -61,6 +61,26 @@ impl<T> Deref for Line<T> {
 
     fn deref(&self) -> &T {
         &self.0
+    }
+}
+
+/// What a [`SharedBudget`] level holds, and what its charges write beside it.
+#[derive(Debug)]
+struct Held {
+    bytes: AtomicUsize,
+    /// Charges waiting to be admitted here while another's is under way: counted for
+    /// tests, which run a charge in that window and must know that it waits.
+    #[cfg(test)]
+    waiting: AtomicUsize,
+}
+
+impl Held {
+    fn new(bytes: usize) -> Self {
+        Self {
+            bytes: AtomicUsize::new(bytes),
+            #[cfg(test)]
+            waiting: AtomicUsize::new(0),
+        }
     }
 }
 
@@ -93,7 +113,7 @@ impl SharedBudget {
         Arc::new(Self {
             limit: AtomicUsize::new(limit_bytes),
             resolve: None,
-            used: Line(AtomicUsize::new(0)),
+            used: Line(Held::new(0)),
             peak: AtomicUsize::new(0),
             parent: None,
         })
@@ -111,7 +131,7 @@ impl SharedBudget {
         Arc::new(Self {
             limit: AtomicUsize::new(UNRESOLVED),
             resolve: Some(Resolve { explicit, capacity }),
-            used: Line(AtomicUsize::new(0)),
+            used: Line(Held::new(0)),
             peak: AtomicUsize::new(0),
             parent: None,
         })
@@ -123,7 +143,7 @@ impl SharedBudget {
         Arc::new(Self {
             limit: AtomicUsize::new(limit_bytes),
             resolve: None,
-            used: Line(AtomicUsize::new(0)),
+            used: Line(Held::new(0)),
             peak: AtomicUsize::new(0),
             parent: Some(parent),
         })
@@ -165,7 +185,7 @@ impl SharedBudget {
     }
 
     pub fn used(&self) -> usize {
-        self.used.load(Ordering::Relaxed)
+        self.used.bytes.load(Ordering::Relaxed)
     }
 
     /// The highest amount in use at any time.
@@ -189,22 +209,24 @@ impl SharedBudget {
         let Ok(limit) = self.known_limit() else {
             return refused(0, self.used(), true);
         };
-        let mut used = self.used.load(Ordering::Relaxed);
+        let mut used = self.used.bytes.load(Ordering::Relaxed);
         let next = loop {
             let Some(next) = used.checked_add(bytes).filter(|&next| next <= limit) else {
                 return refused(limit, used, false);
             };
-            match self
-                .used
-                .compare_exchange_weak(used, next, Ordering::Relaxed, Ordering::Relaxed)
-            {
+            match self.used.bytes.compare_exchange_weak(
+                used,
+                next,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
                 Ok(_) => break next,
                 Err(actual) => used = actual,
             }
         };
         if let Some(parent) = &self.parent {
             if let Err(above) = parent.charge(bytes) {
-                self.used.fetch_sub(bytes, Ordering::Relaxed);
+                self.used.bytes.fetch_sub(bytes, Ordering::Relaxed);
                 return Err(above);
             }
         }
@@ -219,6 +241,7 @@ impl SharedBudget {
         writes::count();
         let before = self
             .used
+            .bytes
             .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |used| {
                 Some(used.saturating_sub(bytes))
             })
@@ -236,7 +259,7 @@ impl SharedBudget {
         let Ok(limit) = self.known_limit() else {
             return 0;
         };
-        let take = take_half_of_room(&self.used, &self.peak, limit, wanted);
+        let take = take_half_of_room(&self.used.bytes, &self.peak, limit, wanted);
         if take == 0 {
             return 0;
         }
@@ -245,7 +268,7 @@ impl SharedBudget {
             .as_ref()
             .map_or(take, |parent| parent.take_up_to(take));
         if got < take {
-            self.used.fetch_sub(take - got, Ordering::Relaxed);
+            self.used.bytes.fetch_sub(take - got, Ordering::Relaxed);
         }
         got
     }
@@ -3815,7 +3838,7 @@ mod tests {
                 explicit: Some(50),
                 capacity,
             }),
-            used: Line(AtomicUsize::new(20)),
+            used: Line(Held::new(20)),
             peak: AtomicUsize::new(20),
             parent: Some(Arc::clone(&process)),
         };
@@ -3862,24 +3885,41 @@ mod tests {
     /// another at the queries' pool. With the process at 90 of 100 and the pool at 20 of 50,
     /// a query's 25 is refused at the process, and another's 10 fits both in either order
     /// (30 and 100 after the refusal; before it, the 25 refused all the same), so it is
-    /// admitted while the 25 is under way. It is charged where the process reads its limit,
-    /// found lazily here, so the order is exact, with no timing.
+    /// admitted, or made to wait until the 25 is decided. The other charge starts, on a
+    /// thread of its own, where the process reads its limit (found lazily here), and the 25
+    /// goes on only once the other has been decided or waits on it: so the order is exact,
+    /// with no timing.
     #[test]
     fn a_charge_the_process_refuses_never_refuses_another_at_the_pool() {
-        use std::cell::{Cell, RefCell};
+        use std::cell::RefCell;
+        use std::thread::JoinHandle;
+        use std::time::{Duration, Instant};
         thread_local! {
             static POOL: RefCell<Option<Arc<SharedBudget>>> = const { RefCell::new(None) };
-            static SECOND: Cell<Option<bool>> = const { Cell::new(None) };
+            static OTHER: RefCell<Option<JoinHandle<bool>>> = const { RefCell::new(None) };
         }
         /// The process's limit, read during the query's charge: the other query's charge
-        /// at the pool, there, once.
+        /// at the pool starts there, once, and is waited for until it waits or is decided.
         fn capacity() -> Reading {
             if let Some(pool) = POOL.with(|slot| slot.borrow_mut().take()) {
-                let admitted = pool.charge(10).is_ok();
-                if admitted {
-                    pool.release(10);
+                let other = Arc::clone(&pool);
+                let handle = std::thread::spawn(move || {
+                    let admitted = other.charge(10).is_ok();
+                    if admitted {
+                        other.release(10);
+                    }
+                    admitted
+                });
+                // A deadline that fails the test, never one that passes it.
+                let deadline = Instant::now() + Duration::from_secs(30);
+                while pool.used.waiting.load(Ordering::SeqCst) == 0 && !handle.is_finished() {
+                    assert!(
+                        Instant::now() < deadline,
+                        "the other charge neither waited nor was decided"
+                    );
+                    std::thread::yield_now();
                 }
-                SECOND.with(|second| second.set(Some(admitted)));
+                OTHER.with(|slot| *slot.borrow_mut() = Some(handle));
             }
             Ok(u64::MAX)
         }
@@ -3889,7 +3929,7 @@ mod tests {
                 explicit: Some(100),
                 capacity,
             }),
-            used: Line(AtomicUsize::new(90)),
+            used: Line(Held::new(90)),
             peak: AtomicUsize::new(90),
             parent: None,
         });
@@ -3897,7 +3937,7 @@ mod tests {
         let pool = Arc::new(SharedBudget {
             limit: AtomicUsize::new(50),
             resolve: None,
-            used: Line(AtomicUsize::new(20)),
+            used: Line(Held::new(20)),
             peak: AtomicUsize::new(20),
             parent: Some(Arc::clone(&process)),
         });
@@ -3906,9 +3946,11 @@ mod tests {
         POOL.with(|slot| *slot.borrow_mut() = None);
         // The premises: the other charge was made during the query's, and the process
         // refused the query's 25.
-        let second = SECOND
-            .with(Cell::get)
-            .expect("the process's limit wasn't read");
+        let second = OTHER
+            .with(|slot| slot.borrow_mut().take())
+            .expect("the process's limit wasn't read")
+            .join()
+            .expect("the other charge panicked");
         let refused = query.expect_err("the process admitted 25 past its limit");
         assert_eq!((refused.limit, refused.used), (100, 90), "{refused:?}");
         assert!(
