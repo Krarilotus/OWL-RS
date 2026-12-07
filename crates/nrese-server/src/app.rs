@@ -306,6 +306,11 @@ mod tests {
                 .headers()
                 .get("x-request-id")
                 .map(|id| id.to_str().map(str::to_owned));
+            // The response's request id, as an in-process caller reads it.
+            let extension = response
+                .extensions()
+                .get::<tower_http::request_id::RequestId>()
+                .map(|id| id.header_value().as_bytes().to_vec());
             let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
                 .await
                 .unwrap();
@@ -315,6 +320,7 @@ mod tests {
                 panic!("{case}: the response's id isn't text: {header:?}");
             };
             assert_eq!(document["request_id"], header.as_str(), "{case}");
+            assert_eq!(extension.as_deref(), Some(header.as_bytes()), "{case}");
             // A client's id of text is the one carried, as sent.
             if let Ok(sent) = std::str::from_utf8(sent).map(str::to_owned) {
                 assert_eq!(header, sent, "{case}");

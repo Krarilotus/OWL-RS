@@ -29,7 +29,7 @@ pub(crate) async fn problems(method: Method, response: Response) -> Response {
         return response;
     }
     let (mut parts, body) = response.into_parts();
-    let id = request_id(&mut parts.headers);
+    let id = request_id(&mut parts);
     let documented = parts
         .headers
         .get(header::CONTENT_TYPE)
@@ -75,17 +75,18 @@ pub(crate) async fn problems(method: Method, response: Response) -> Response {
 /// The id an error answer carries, in its `x-request-id` and its document alike. A client's id
 /// that isn't ASCII text can't be written in the document, so the answer carries the server's
 /// own id instead, in both; the request and what read it (authentication, the handler) are
-/// untouched.
-fn request_id(headers: &mut axum::http::HeaderMap) -> Option<String> {
-    let value = headers.get("x-request-id")?;
+/// untouched. The response's `RequestId` extension is replaced with the header.
+fn request_id(parts: &mut axum::http::response::Parts) -> Option<String> {
+    let value = parts.headers.get("x-request-id")?;
     if let Ok(id) = value.to_str() {
         return Some(id.to_owned());
     }
-    let own = MakeRequestUuid
-        .make_request_id(&axum::http::Request::new(()))?
-        .into_header_value();
-    let id = own.to_str().ok()?.to_owned();
-    headers.insert("x-request-id", own);
+    let own = MakeRequestUuid.make_request_id(&axum::http::Request::new(()))?;
+    let id = own.header_value().to_str().ok()?.to_owned();
+    parts
+        .headers
+        .insert("x-request-id", own.header_value().clone());
+    parts.extensions.insert(own);
     Some(id)
 }
 
