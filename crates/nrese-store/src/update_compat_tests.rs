@@ -1,0 +1,185 @@
+//! Spec: an update's `WHERE` is read as a query's (`nrese_sparql::compat`, module docs): a
+//! `HAVING` on a `SELECT` alias reads the alias as the expression it names, Blazegraph's
+//! query hints are dropped, and what the rewrite builds is charged as a query's is. The same
+//! text inserts, through an update, the rows it answers as a query.
+
+use std::sync::Arc;
+
+use nrese_reasoner::{ReasonerConfig, ReasonerService, ReasoningMode};
+
+use crate::{MutationError, MutationPipeline, StoreConfig, StoreError, StoreService};
+
+/// A writer to a store of `total_query_memory_bytes` (zero: unlimited) whose subjects each
+/// have edges of several verbs to subjects of the store.
+fn writer(total_query_memory_bytes: usize) -> MutationPipeline {
+    let store = StoreService::new(StoreConfig {
+        total_query_memory_bytes,
+        query_cache_bytes: 0,
+        ..StoreConfig::in_memory()
+    })
+    .unwrap();
+    let reasoner = ReasonerService::new(ReasonerConfig::for_mode(ReasoningMode::Disabled));
+    let writer = MutationPipeline::new(Arc::new(store), Arc::new(reasoner));
+    let edges: String = (0..5)
+        .flat_map(|s| {
+            (0..7).map(move |p| {
+                format!(
+                    "<http://e/s{s}> <http://e/p{p}> <http://e/s{}> . ",
+                    (s + p) % 5
+                )
+            })
+        })
+        .collect();
+    writer
+        .execute_update_str(&format!("INSERT DATA {{ {edges}}}"))
+        .expect("setup: the data");
+    writer
+}
+
+/// The subjects `query`'s answer names, sorted.
+fn subjects(writer: &MutationPipeline, query: &str) -> Result<Vec<String>, StoreError> {
+    let answer = writer.store().execute_query_str(query)?;
+    let text = String::from_utf8(answer.payload).unwrap();
+    let mut subjects: Vec<String> = text
+        .match_indices("http://e/s")
+        .map(|(at, _)| {
+            let iri = |c: &char| c.is_ascii_alphanumeric() || ":/.".contains(*c);
+            text[at..].chars().take_while(iri).collect()
+        })
+        .collect();
+    subjects.sort();
+    subjects.dedup();
+    Ok(subjects)
+}
+
+/// What `INSERT { <marker> <http://e/r> ?s } WHERE { { pattern } }` inserted: the subjects
+/// the marker names after it.
+fn inserted(
+    writer: &MutationPipeline,
+    marker: &str,
+    pattern: &str,
+) -> Result<Vec<String>, MutationError> {
+    let update = format!("INSERT {{ <{marker}> <http://e/r> ?s }} WHERE {{ {{ {pattern} }} }}");
+    writer.execute_update_str(&update)?;
+    Ok(subjects(
+        writer,
+        &format!("SELECT ?s WHERE {{ <{marker}> <http://e/r> ?s }}"),
+    )
+    .unwrap())
+}
+
+/// Each subject has edges of more than one object, so every group passes each `HAVING` below,
+/// read as the module reads it; a hint is dropped. Each pattern answers every subject as a
+/// query, and inserts them all through an update.
+#[test]
+fn an_update_s_where_reads_what_a_query_reads() {
+    let writer = writer(0);
+    let hint = "<http://www.bigdata.com/queryHints#Query> <http://www.bigdata.com/queryHints#optimizer> \"None\"";
+    let cases = [
+        (
+            "no HAVING",
+            "SELECT ?s WHERE { ?s <http://e/p0> ?o }".to_owned(),
+        ),
+        (
+            "a HAVING on its aggregate",
+            "SELECT ?s WHERE { ?s ?p ?o } GROUP BY ?s HAVING (COUNT(?o) > 1)".to_owned(),
+        ),
+        (
+            "a HAVING on a plain alias",
+            "SELECT ?s (COUNT(?o) AS ?n) WHERE { ?s ?p ?o } GROUP BY ?s HAVING (?n > 1)".to_owned(),
+        ),
+        (
+            "a HAVING on a drawing alias",
+            "SELECT ?s (BNODE() AS ?b) WHERE { ?s ?p ?o } GROUP BY ?s HAVING (isBlank(?b))"
+                .to_owned(),
+        ),
+        (
+            "a Blazegraph hint",
+            format!("SELECT ?s WHERE {{ ?s <http://e/p0> ?o . {hint} }}"),
+        ),
+    ];
+    let all: Vec<String> = (0..5).map(|s| format!("http://e/s{s}")).collect();
+    for (i, (name, pattern)) in cases.iter().enumerate() {
+        let query = subjects(&writer, &format!("SELECT ?s WHERE {{ {{ {pattern} }} }}"));
+        assert_eq!(query.unwrap(), all, "{name}: the query");
+        let update = inserted(&writer, &format!("http://e/m{i}"), pattern);
+        assert_eq!(update.unwrap(), all, "{name}: the update");
+    }
+}
+
+/// Grouped queries `n` deep, each the next one's alias inside `EXISTS`, with a `HAVING` on
+/// that alias and a trailing `VALUES` of the subject: each alias written out copies what is
+/// in it.
+fn nested_exists(n: usize) -> String {
+    let one = "BIND(<http://e/s0> AS ?s)";
+    let mut query = format!("SELECT ?s WHERE {{ {one} BIND(1 AS ?sum) }}");
+    for i in 0..n {
+        query = format!(
+            "SELECT ?s (EXISTS {{ {query} }} AS ?e{i}) WHERE {{ {one} }} GROUP BY ?s HAVING (?e{i}) VALUES ?s {{ <http://e/s0> }}"
+        );
+    }
+    query
+}
+
+/// Where the queries share a budget, the nested shape that a query is refused for memory is
+/// refused for memory through an update's `WHERE` too, and inserts nothing: it is read the
+/// same, and charged the same, never answered at once by reading it otherwise.
+#[test]
+fn an_update_s_where_is_refused_for_memory_where_a_query_is() {
+    let writer = writer(64 << 20);
+    let pattern = nested_exists(16);
+    let query = subjects(&writer, &format!("SELECT ?s WHERE {{ {{ {pattern} }} }}"));
+    let refused = query.expect_err("the query: answered");
+    assert!(refused.is_memory_limit(), "the query: {refused}");
+    let update = inserted(&writer, "http://e/m", &pattern);
+    let Err(MutationError::Store { source, .. }) = update else {
+        panic!("the update: {update:?}")
+    };
+    assert!(source.is_memory_limit(), "the update: {source}");
+    let marker = "SELECT ?s WHERE { <http://e/m> <http://e/r> ?s }";
+    assert_eq!(subjects(&writer, marker).unwrap(), Vec::<String>::new());
+}
+
+/// What the refusal of a `HAVING` whose aliases, written out, nest deeper than a parse allows
+/// says (`nrese_sparql_syntax::SparqlSyntaxError::aliases_nested`).
+const ALIASES_NESTED: &str = "SELECT aliases this HAVING names";
+
+/// An update whose `HAVING` reads a chain of aliases past the parser's nesting, each the one
+/// before plus one.
+fn aliases_past_the_limit() -> String {
+    let aliases: String = (1..200)
+        .map(|i| format!(" (?a{} + 1 AS ?a{i})", i - 1))
+        .collect();
+    format!(
+        "INSERT {{ <http://e/m> <http://e/r> ?g }} WHERE {{ {{ SELECT ?g (?g + 0 AS ?a0){aliases} WHERE {{ ?x <http://e/p0> ?g }} GROUP BY ?g HAVING (?a199 > 0) }} }}"
+    )
+}
+
+/// A saved update is checked as its run reads it: one its run refuses for its `HAVING`'s
+/// aliases is not saved, and the refusal says why.
+#[test]
+fn a_saved_update_is_refused_as_its_run_is() {
+    let writer = writer(0);
+    let update = aliases_past_the_limit();
+    let run = writer
+        .execute_update_str(&update)
+        .expect_err("the run: applied");
+    assert!(run.to_string().contains(ALIASES_NESTED), "the run: {run}");
+    let control = crate::access::AccessControl::open((**writer.store()).clone(), "urn:nrese:");
+    let alice = crate::access::Principal {
+        user: Some("alice".to_owned()),
+        ..Default::default()
+    };
+    let draft = crate::access::QueryDraft {
+        query: update,
+        ..Default::default()
+    };
+    let namespaces = crate::NamespaceMap::new();
+    let saved = control
+        .unwrap()
+        .save_query(&alice, "~alice", "deep", draft, &namespaces);
+    let Err(crate::access::AccessError::Invalid(refused)) = saved else {
+        panic!("saved: {saved:?}")
+    };
+    assert!(refused.contains(ALIASES_NESTED), "saved: {refused}");
+}

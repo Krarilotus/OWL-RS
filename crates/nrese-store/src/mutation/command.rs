@@ -12,6 +12,10 @@ use crate::statements::{StatementsRequest, apply_statements};
 use crate::tell::TellRequest;
 use crate::update::SparqlUpdateRequest;
 
+#[cfg(test)]
+#[path = "../update_compat_tests.rs"]
+mod update_compat_tests;
+
 /// Every write entry point of the product. All of them go through the same pipeline, so
 /// validation gates and commit semantics cannot drift between entry points.
 #[derive(Debug, Clone)]

@@ -622,3 +622,88 @@ async fn blazegraph_query_hints_are_ignored() -> TestResult {
     assert!(body.contains("\"A\""), "{body}");
     Ok(())
 }
+
+/// The subjects `query` answers, sorted.
+async fn subjects(
+    app: &axum::Router,
+    query: &str,
+) -> Result<Vec<String>, Box<dyn std::error::Error>> {
+    let response = send(
+        app,
+        Method::POST,
+        "/dataset/query",
+        &[
+            ("content-type", "application/sparql-query"),
+            ("accept", "application/sparql-results+json"),
+        ],
+        query.to_owned(),
+    )
+    .await?;
+    assert_eq!(response.status(), StatusCode::OK, "{query}");
+    let body = body_text(response).await?;
+    let mut subjects: Vec<String> = body
+        .match_indices("http://e/s")
+        .map(|(at, _)| body[at..].chars().take_while(|c| *c != '"').collect())
+        .collect();
+    subjects.sort();
+    subjects.dedup();
+    Ok(subjects)
+}
+
+/// An update's `WHERE` is read as a query's, as clients written for other stores send it: a
+/// `HAVING` on a `SELECT` alias reads the alias as its expression, and Blazegraph's hints are
+/// dropped. Each pattern answers every subject as a query, and an update with it as its
+/// `WHERE` inserts them all.
+#[tokio::test]
+async fn an_update_s_where_reads_what_a_query_reads() -> TestResult {
+    let app = test_app()?;
+    let edges: String = (0..5)
+        .flat_map(|s| {
+            (0..7).map(move |p| {
+                format!(
+                    "<http://e/s{s}> <http://e/p{p}> <http://e/s{}> . ",
+                    (s + p) % 5
+                )
+            })
+        })
+        .collect();
+    update(&app, &format!("INSERT DATA {{ {edges}}}")).await?;
+    let hint = "<http://www.bigdata.com/queryHints#Query> <http://www.bigdata.com/queryHints#optimizer> \"None\"";
+    let cases = [
+        (
+            "no HAVING",
+            "SELECT ?s WHERE { ?s <http://e/p0> ?o }".to_owned(),
+        ),
+        (
+            "a HAVING on its aggregate",
+            "SELECT ?s WHERE { ?s ?p ?o } GROUP BY ?s HAVING (COUNT(?o) > 1)".to_owned(),
+        ),
+        (
+            "a HAVING on a plain alias",
+            "SELECT ?s (COUNT(?o) AS ?n) WHERE { ?s ?p ?o } GROUP BY ?s HAVING (?n > 1)".to_owned(),
+        ),
+        (
+            "a HAVING on a drawing alias",
+            "SELECT ?s (BNODE() AS ?b) WHERE { ?s ?p ?o } GROUP BY ?s HAVING (isBlank(?b))"
+                .to_owned(),
+        ),
+        (
+            "a Blazegraph hint",
+            format!("SELECT ?s WHERE {{ ?s <http://e/p0> ?o . {hint} }}"),
+        ),
+    ];
+    let all: Vec<String> = (0..5).map(|s| format!("http://e/s{s}")).collect();
+    for (i, (name, pattern)) in cases.iter().enumerate() {
+        let query = subjects(&app, &format!("SELECT ?s WHERE {{ {{ {pattern} }} }}")).await?;
+        assert_eq!(query, all, "{name}: the query");
+        let marker = format!("http://e/m{i}");
+        update(
+            &app,
+            &format!("INSERT {{ <{marker}> <http://e/r> ?s }} WHERE {{ {{ {pattern} }} }}"),
+        )
+        .await?;
+        let read_back = format!("SELECT ?s WHERE {{ <{marker}> <http://e/r> ?s }}");
+        assert_eq!(subjects(&app, &read_back).await?, all, "{name}: the update");
+    }
+    Ok(())
+}
