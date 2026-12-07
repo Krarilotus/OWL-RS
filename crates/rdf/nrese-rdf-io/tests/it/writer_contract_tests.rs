@@ -6,16 +6,16 @@
 //!   documented contract);
 //! - a `VERSION` label is one string (RDF 1.2 Turtle and N-Triples `versionDirective`:
 //!   `'VERSION' STRING_LITERAL_QUOTE`, escapes as `ECHAR`), never statements;
-//! - a document an N3 writer finishes reads back as N3 with the same statements. N3 has no
-//!   form for a triple term (the N3 group's grammar has none), so a statement holding one is
-//!   one the format can't hold.
+//! - the N3 writer writes what N3 holds so that it reads back as the same statements, and
+//!   refuses a triple term, which N3 has no form for (the N3 group's grammar has none), in any
+//!   position and before writing anything.
 //!
 //! Each table checks every row and reports all that fail (`crate::table`).
 
 use std::io::{self, Write};
 
-use nrese_rdf::{BaseDirection, GraphName, Literal, NamedNode, Quad, Term, Triple};
-use nrese_rdf_io::n3::{N3Parser, N3Serializer};
+use nrese_rdf::{BaseDirection, BlankNode, GraphName, Literal, NamedNode, Quad, Term, Triple};
+use nrese_rdf_io::n3::{N3Parser, N3Quad, N3Serializer, N3Term};
 use nrese_rdf_io::{RdfFormat, RdfParser, RdfSerializer};
 
 use crate::table::{Table, same};
@@ -33,42 +33,73 @@ fn triple_term(o: impl Into<Term>) -> Term {
     Triple::new(iri("urn:a"), iri("urn:b"), o).into()
 }
 
+/// A statement in the formula named `_:f`, which the default graph's `<urn:s> <urn:p> _:f` makes a formula.
+fn in_formula(subject: N3Term, predicate: N3Term) -> Vec<N3Quad> {
+    let formula = BlankNode::new_unchecked("f");
+    vec![
+        triple("urn:s", "urn:p", formula.clone()).into(),
+        N3Quad {
+            subject,
+            predicate,
+            object: N3Term::NamedNode(iri("urn:o")),
+            graph_name: GraphName::BlankNode(formula),
+        },
+    ]
+}
+
 #[test]
-fn a_document_the_n3_serializer_finishes_reads_back_as_the_same_statements() {
+fn the_n3_serializer_writes_what_n3_holds_and_refuses_a_triple_term() {
     let mut table = Table::default();
-    // (guard, label, statement): a statement without a triple term was written right already.
-    for (guard, name, quad) in [
+    let tt = |o| N3Term::from(triple_term(o));
+    // A statement without a triple term is written and reads back as itself (it was so already).
+    let plain = triple("urn:s", "urn:p", iri("urn:o"));
+    let mut serializer = N3Serializer::new();
+    serializer.serialize_quad(plain.clone());
+    let outcome = serializer
+        .finish(Vec::new())
+        .map_err(|e| e.to_string())
+        .and_then(|document| {
+            let read: Vec<_> = N3Parser::new()
+                .for_slice(&document)
+                .collect::<Result<_, _>>()
+                .map_err(|e| e.to_string())?;
+            let read: Vec<_> = read.into_iter().map(|q| q.into_quad().ok()).collect();
+            same(read, vec![Some(plain)])
+        });
+    table.row(true, "no triple term", outcome);
+    // A triple term, in any position and at any depth, is refused before anything is written.
+    for (name, quads) in [
         (
-            true,
-            "no triple term",
-            triple("urn:s", "urn:p", iri("urn:o")),
+            "an object",
+            vec![triple("urn:s", "urn:p", triple_term(iri("urn:c"))).into()],
         ),
         (
-            false,
-            "a triple term",
-            triple("urn:s", "urn:p", triple_term(iri("urn:c"))),
+            "a nested object",
+            vec![triple("urn:s", "urn:p", triple_term(triple_term(iri("urn:c")))).into()],
         ),
         (
-            false,
-            "a nested triple term",
-            triple("urn:s", "urn:p", triple_term(triple_term(iri("urn:c")))),
+            "a subject in a formula",
+            in_formula(tt(iri("urn:c")), N3Term::NamedNode(iri("urn:p"))),
+        ),
+        (
+            "a predicate in a formula",
+            in_formula(N3Term::NamedNode(iri("urn:a")), tt(iri("urn:c"))),
         ),
     ] {
         let mut serializer = N3Serializer::new();
-        serializer.serialize_quad(quad.clone());
-        // Refusing the statement keeps the contract; a document finished must read back.
-        let outcome = match serializer.finish(Vec::new()) {
+        for quad in quads {
+            serializer.serialize_quad(quad);
+        }
+        let mut written = Vec::new();
+        let outcome = match serializer.finish(&mut written) {
+            Ok(_) => Err(format!("finished: {}", String::from_utf8_lossy(&written))),
+            Err(e) if e.kind() != io::ErrorKind::InvalidInput => {
+                Err(format!("refused as {:?}", e.kind()))
+            }
+            Err(_) if !written.is_empty() => Err(format!("wrote {} bytes", written.len())),
             Err(_) => Ok(()),
-            Ok(document) => N3Parser::new()
-                .for_slice(&document)
-                .collect::<Result<Vec<_>, _>>()
-                .map_err(|e| format!("{e} reading {}", String::from_utf8_lossy(&document)))
-                .and_then(|read| {
-                    let read: Vec<_> = read.into_iter().map(|q| q.into_quad().ok()).collect();
-                    same(read, vec![Some(quad)])
-                }),
         };
-        table.row(guard, name, outcome);
+        table.row(false, name, outcome);
     }
     table.done();
 }
