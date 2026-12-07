@@ -83,6 +83,11 @@ nrese-server restore DIR --wal DATA/wal-archive --wal DATA/wal --until-time 2026
 - With both, it stops at `N`, and fails if a commit after `T` comes before `N`.
 - Without either, it replays as far as the log goes.
 
+The `--wal` directories hold one history of the store: one segment name, one history. A segment
+found in two of them is replayed once, from the longer copy, when the shorter is its beginning
+(a live segment that grew after it was copied). Copies that differ are refused, and so is a
+segment that isn't a regular file; a refusal leaves the target directory as it was.
+
 A restore by time refuses an image holding a commit made after `T` (take an older image). It
 also refuses an image with no commit time, or a log record with none that comes before the
 first record past `T` (restore by revision).

@@ -28,6 +28,7 @@ mod list_limit_tests;
 mod maintenance_tests;
 mod openapi_tests;
 mod packaging_tests;
+mod point_in_time_restore_tests;
 mod policy_api_tests;
 mod query_protocol_tests;
 mod query_threads_tests;

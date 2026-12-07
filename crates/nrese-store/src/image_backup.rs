@@ -165,6 +165,33 @@ pub fn restore_until(
     let name = manifest.image_name()?;
     let image = backup.join(name);
     check_image(&image, &manifest)?;
+    // Segments are named by their first revision; one ends where the next begins. Chosen
+    // before the target is created or locked: a refusal leaves it as it was.
+    let mut segments: Vec<(u64, PathBuf)> = Vec::new();
+    for dir in logs {
+        for entry in fs::read_dir(dir).map_err(|e| io(e, dir))? {
+            let path = entry.map_err(|e| io(e, dir))?.path();
+            let first = path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .and_then(|name| name.strip_suffix(".wal"))
+                .and_then(|stem| stem.parse::<u64>().ok());
+            let Some(first) = first else { continue };
+            // A segment is a regular file (or a link to one): anything else, a named pipe
+            // above all, is refused before it is opened, which could wait forever.
+            if !fs::metadata(&path).map_err(|e| io(e, &path))?.is_file() {
+                return Err(StoreError::Configuration(format!(
+                    "{}: a log segment must be a regular file",
+                    path.display()
+                )));
+            }
+            match segments.iter_mut().find(|(f, _)| *f == first) {
+                Some(existing) => existing.1 = one_segment(&existing.1, &path)?,
+                None => segments.push((first, path)),
+            }
+        }
+    }
+    segments.sort_unstable_by_key(|(first, _)| *first);
     place::create_dir_all(data_dir).map_err(|e| io(e, data_dir))?;
     let lock = StoreLock::acquire(data_dir)?;
     check_unfinished_restore(data_dir)?;
@@ -194,29 +221,7 @@ pub fn restore_until(
     place_bytes(data_dir, RESTORE_PENDING, pending.as_bytes())?;
     place::copy(&image, &data_dir.join(name)).map_err(|e| io(e, &image))?;
     place::create_dir_all(&wal).map_err(|e| io(e, &wal))?;
-    // Segments are named by their first revision; one ends where the next begins. Those
-    // that can hold a revision after the image go along.
-    let mut segments: Vec<(u64, PathBuf)> = Vec::new();
-    for dir in logs {
-        for entry in fs::read_dir(dir).map_err(|e| io(e, dir))? {
-            let path = entry.map_err(|e| io(e, dir))?.path();
-            let first = path
-                .file_name()
-                .and_then(|name| name.to_str())
-                .and_then(|name| name.strip_suffix(".wal"))
-                .and_then(|stem| stem.parse::<u64>().ok());
-            if let Some(first) = first {
-                // The same segment in two places: the larger copy (a live one grew).
-                let size = |path: &Path| fs::metadata(path).map_or(0, |m| m.len());
-                match segments.iter_mut().find(|(f, _)| *f == first) {
-                    Some(existing) if size(&path) > size(&existing.1) => existing.1 = path,
-                    Some(_) => {}
-                    None => segments.push((first, path)),
-                }
-            }
-        }
-    }
-    segments.sort_unstable_by_key(|(first, _)| *first);
+    // Those that can hold a revision after the image go along.
     for (i, (_, path)) in segments.iter().enumerate() {
         let after_image = segments
             .get(i + 1)
@@ -236,6 +241,43 @@ pub fn restore_until(
     fs::remove_file(&marker).map_err(|e| io(e, &marker))?;
     place::sync_dir(data_dir).map_err(|e| io(e, data_dir))?;
     Ok((manifest, revision, report))
+}
+
+/// Of two copies of one log segment (regular files), the one to replay: one segment name is
+/// one history. The longer, where the shorter is its beginning (a live segment that grew after
+/// it was copied; `kept` where they are the same); copies that differ within the shorter's
+/// length are refused. Read in pieces.
+fn one_segment(kept: &Path, other: &Path) -> StoreResult<PathBuf> {
+    fn fill(file: &mut fs::File, buffer: &mut [u8]) -> std::io::Result<usize> {
+        let mut filled = 0;
+        while filled < buffer.len() {
+            match file.read(&mut buffer[filled..])? {
+                0 => break,
+                n => filled += n,
+            }
+        }
+        Ok(filled)
+    }
+    let open = |path: &Path| fs::File::open(path).map_err(|e| io(e, path));
+    let (mut kept_file, mut other_file) = (open(kept)?, open(other)?);
+    let (mut kept_bytes, mut other_bytes) = (vec![0u8; 1 << 20], vec![0u8; 1 << 20]);
+    loop {
+        let k = fill(&mut kept_file, &mut kept_bytes).map_err(|e| io(e, kept))?;
+        let o = fill(&mut other_file, &mut other_bytes).map_err(|e| io(e, other))?;
+        let common = k.min(o);
+        if kept_bytes[..common] != other_bytes[..common] {
+            return Err(StoreError::Configuration(format!(
+                "{} and {} are two histories under one segment name: neither is the beginning \
+                 of the other. Supply the log of one history",
+                kept.display(),
+                other.display()
+            )));
+        }
+        // Either copy ended: the other holds it as its beginning.
+        if k < kept_bytes.len() || o < other_bytes.len() {
+            return Ok(if o > k { other } else { kept }.to_path_buf());
+        }
+    }
 }
 
 /// Restores the backup in `backup` into `data_dir`, which must hold no store (no
