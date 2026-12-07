@@ -278,4 +278,36 @@ mod tests {
             "{message}"
         );
     }
+
+    /// Spec: an update whose `WHERE` met the process's memory stop, which its evaluation
+    /// carries as its dataset's failure, is answered as the stop itself: 503 with
+    /// `Retry-After` at the limit, 500 where the memory couldn't be read.
+    #[test]
+    fn a_memory_stop_met_by_an_updates_pattern_is_answered_as_the_stop() {
+        use nrese_sparql::{QueryEvaluationError, UpdateError};
+        let response = |stop| {
+            let source = StoreError::SparqlUpdate(UpdateError::Evaluation(
+                QueryEvaluationError::Dataset(Box::new(stop)),
+            ));
+            map_error(
+                &PolicyConfig::default(),
+                MutationError::Store {
+                    kind: MutationKind::Update,
+                    source,
+                },
+                "timeout",
+            )
+            .into_response()
+        };
+        let limit = response(StoreError::ProcessMemoryLimit { limit: 1 << 30 });
+        assert_eq!(limit.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert!(
+            limit
+                .headers()
+                .contains_key(axum::http::header::RETRY_AFTER),
+            "a stop at the limit says when to try again"
+        );
+        let unread = response(StoreError::MemoryUnreadable { limit: 1 << 30 });
+        assert_eq!(unread.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    }
 }
