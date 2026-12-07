@@ -84,6 +84,11 @@ exit 0
 CURL_ARCHIVE = ('#!/bin/sh\n[ -n "$STUB_ARCHIVE" ] || exit 22\n'
                 'while [ $# -gt 1 ]; do [ "$1" != -o ] || out=$2; shift; done\n'
                 'cp "$STUB_ARCHIVE" "$out"\n')
+# A stand-in cargo's `cargo install ... --root R` (the pinned cargo-deny, scripts/lib/gate-job.sh): each call
+# recorded in $SEEN.install, R/bin/cargo-deny left where it says, or nothing under DENY_INSTALL=fail.
+INSTALL_DENY = ('if [ "$1" = install ]; then echo "$*" >> "$SEEN.install"; [ "${DENY_INSTALL:-}" != fail ] || exit 101\n'
+                '  for a; do r=$a; done; mkdir -p "$r/bin" && printf "#!/bin/sh\\necho cargo-deny stand-in\\n" > "$r/bin/cargo-deny"\n'
+                '  chmod +x "$r/bin/cargo-deny"; exit 0; fi\n')
 
 
 def nextest_archives(root, runner):
@@ -1107,9 +1112,9 @@ class GateJob(Repo):
             "rustc": '[ "${1#+}" != "$1" ] && shift; case "$1" in -vV) echo "release: 1.98.1"; echo "commit-hash: abcdef1234567890" ;;'
                      ' --print) echo "    native - Select the CPU of the current host (currently znver3)." ;; esac',
             # `cargo nextest` runs a cargo-nextest as cargo finds it: in $CARGO_HOME/bin first, then on PATH.
-            # Miri there: nothing to install.
+            # Miri there: nothing to install. `cargo install ... --root R` (the pinned cargo-deny) leaves R/bin/cargo-deny.
             "cargo": 'if [ "$1" = nextest ]; then [ ! -x "$CARGO_HOME/bin/cargo-nextest" ] || exec "$CARGO_HOME/bin/cargo-nextest" "$@"\n'
-                     '  exec cargo-nextest "$@"; fi\necho "miri 0.1.0"',
+                     '  exec cargo-nextest "$@"; fi\n' + INSTALL_DENY + 'echo "miri 0.1.0"',
             "cc-links": 'while [ $# -gt 0 ]; do [ "$1" = -o ] && { shift; : > "$1"; }; shift; done',
             "cc-broken": "exit 1",
         }.items():

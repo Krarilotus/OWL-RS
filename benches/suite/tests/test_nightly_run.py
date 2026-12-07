@@ -218,11 +218,15 @@ class NightlyOnTheFleet(fixture.Repo):
 # FAILED_TESTS names it), else $FAKE/full.xml.
 # A call holding FAIL fails; one holding FAILED_TESTS exits as nextest does when tests failed (100); one
 # holding EMPTY selects no test (4 with --no-tests=fail).
+# cargo-deny's calls are recorded too; its version is the pinned one; under ADVISORY its advisories check
+# names that advisory and fails.
 CARGO = """#!/bin/sh
 case "$1" in
   metadata) echo '{"packages":[{"name":"alpha"},{"name":"beta"},{"name":"gamma"},{"name":"nrese-server"}],'\
 '"target_directory":"'"$TARGET"'","workspace_root":"'"$PWD"'"}' ;;
   nextest) exit 0 ;;
+  deny) echo "cargo $*" >> "$CALLS"; [ "$2" != --version ] || echo "cargo-deny 0.20.2 (stand-in)"
+    case "$*" in *advisories*) [ -z "${ADVISORY:-}" ] || { echo "error[vulnerability]: $ADVISORY"; exit 1; } ;; esac ;;
 esac
 """
 GUARDED = """#!/bin/sh
@@ -356,6 +360,7 @@ class NightlyTier(unittest.TestCase):
         lines = self.calls.read_text().splitlines() if self.calls.exists() else []
         calls = [c for c in lines if c.startswith("guarded ")]
         self.contracts = [c for c in lines if c.startswith("contracts ")]
+        self.deny = [c for c in lines if c.startswith("cargo deny")]
         self.calls.unlink(missing_ok=True)
         return done.returncode, steps, calls, done.stdout + done.stderr
 
@@ -385,8 +390,18 @@ class NightlyTier(unittest.TestCase):
         self.assertEqual(steps, dict.fromkeys(["W3C data", "inventory", "test (full forms)", "count past 64 bits",
                                                "stack guard: build",
                                                *(f"stack guard: {t.split('::')[1]}" for t in STACK),
-                                               "crate scan", "suite contracts", "receipt"], 0),
+                                               "crate scan", "suite contracts", "cargo-deny version",
+                                               "deny (licences, bans, sources)", "deny (advisories)", "receipt"], 0),
                          f"SPEC nightly-steps\n{out}")
+        # Every dependency check of both workspaces (the bench harness's under the root's deny.toml), the
+        # advisories too: the one tier that reads them.
+        harness = "--manifest-path benches/nrese-bench-harness/Cargo.toml --config deny.toml"
+        self.assertEqual(self.deny, ["cargo deny --version",
+                                     "cargo deny --all-features check bans licenses sources",
+                                     f"cargo deny {harness} --all-features check bans licenses sources",
+                                     "cargo deny --all-features check advisories",
+                                     f"cargo deny {harness} --all-features check advisories"],
+                         f"SPEC nightly-deny-whole\n{out}")
         # Every suite contract, unselected: the one place a tree gets them whole (push, quick and the Windows
         # gate run those a change reaches).
         self.assertEqual(self.contracts, ["contracts crate_scan", "contracts discover -s benches/suite/tests"],
@@ -401,6 +416,24 @@ class NightlyTier(unittest.TestCase):
         self.assertEqual({k: receipt[k] for k in ("kind", "commit", "tree", "dirty", "host", "job", "attempt", "complete")},
                          {"kind": "nightly", "commit": head[0], "tree": head[1], "dirty": False, "host": "test-host-1",
                           "job": "gate-1", "attempt": "gate-1:0:1:1", "complete": True}, "SPEC receipt-fields")
+
+    def test_an_advisory_is_reported_before_the_day_its_file_names_and_red_from_that_day(self):
+        # Spec (the orchestrator, 7 Dec 2026: the advisories reported on the first night, blocking from the
+        # second, the blocking day the orchestrator's to move): an advisory is printed, naming it, every
+        # night; before the day in scripts/lib/advisories-block-from its step passes, from that day (UTC) it
+        # is red, and with no day there it is red. No advisory: green whatever the day.
+        day = self.repo / "scripts/lib/advisories-block-from"
+        got = {}
+        for name, text, advisory in (("before", "2999-01-01\n", "RUSTSEC-0000-0001 in crate-a"),
+                                     ("from", "2000-01-01\n", "RUSTSEC-0000-0001 in crate-a"),
+                                     ("no day", None, "RUSTSEC-0000-0001 in crate-a"), ("none", "2000-01-01\n", "")):
+            day.unlink(missing_ok=True)
+            if text:
+                day.write_text(text, newline="\n")
+            _, steps, _, out = self.tier(ADVISORY=advisory)
+            got[name] = (steps.get("deny (advisories)"), "RUSTSEC-0000-0001 in crate-a" in out)
+        self.assertEqual(got, {"before": (0, True), "from": (1, True), "no day": (1, True), "none": (0, False)},
+                         "SPEC nightly-advisories-day")
 
     def test_a_receipt_short_of_its_inventory_is_not_green(self):
         # Spec: not green when a test a step selected has no outcome (one

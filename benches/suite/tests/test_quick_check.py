@@ -158,6 +158,8 @@ case "$1" in
       if ls "$TMPDIR"/tmp.*/fuzz-targets.txt > /dev/null 2>&1; then echo "cargo-nextest 0.0.1"
       else echo "cargo-nextest $NRESE_NEXTEST_REQUIRED"; fi
     fi ;;
+  deny) [ "$2" != --version ] || echo "cargo-deny 0.20.2 (stand-in)"
+    case "$*" in *"${DENY_FAIL:-no failure planted}"*) exit 1 ;; esac ;;
   tree) [ -z "${EDIT_EXPLORER:-}" ] || printf '%s\\n' "$EDIT_EXPLORER" > scripts/lib/explorer-targets.txt
     case "${TREE_FAILS:-}" in 1|"$3") exit 101 ;; esac
     case "$3" in alpha) printf 'alpha v0.1.0\\nbeta v0.1.0\\n' ;; *) printf '%s v0.1.0\\n' "$3" ;; esac ;;
@@ -194,6 +196,7 @@ STUBS = {
                                      '.write("python-names " + " ".join(sys.argv[1:]) + "\\n")\n',
     "scripts/lib/test-targets.py": 'import sys\nprint("-p " + sys.argv[2] + " --lib")\n',
     "scripts/lib/fuzz-targets.txt": "alpha:lib:random\nbeta:lib:random\n",
+    "scripts/lib/gate-tools.txt": "cargo-deny 0.20.2\n",
     "scripts/lib/explorer-targets.txt": "# a listed explorer\nbeta:lib:explore::\n",
     "benches/suite/tests/isolation.py": 'import os\nopen(os.environ["CALLS"], "a").write("suite\\n")\n',
     # Contracts the tier selects by what they read (benches/suite/tests/contracts.py, copied in as it
@@ -319,6 +322,29 @@ class QuickTier(unittest.TestCase):
                     code, steps, _, out = self.tier(mode, files)
                     self.assertEqual((code, steps.get("suite contracts")), (0, 0),
                                      f"SPEC quick-suite-contracts\n{out}")
+
+    def test_a_lockfile_a_manifest_or_deny_toml_gets_licences_bans_and_sources_never_the_advisories(self):
+        # Spec (the orchestrator, 7 Dec 2026: the dependency checks where a change reaches them): push and quick
+        # run the pinned cargo-deny's licences, bans and sources, of the workspace and of the bench harness under
+        # the root's deny.toml, blocking, where the files hold a lockfile, a manifest or deny.toml; never the
+        # advisories (a new one appears with no change of ours: the nightly's); for other files, no cargo-deny.
+        checks = "--all-features check bans licenses sources"
+        want = ["cargo deny --version", f"cargo deny {checks}",
+                f"cargo deny --manifest-path benches/nrese-bench-harness/Cargo.toml --config deny.toml {checks}"]
+        for files, ran in ((["Cargo.lock"], want), (["crates/beta/Cargo.toml"], want), (["deny.toml"], want),
+                           (ALPHA, []), (["docs/a.md"], [])):
+            for mode in ("push", "quick"):
+                with self.subTest(files=files, mode=mode):
+                    code, steps, _, out = self.tier(mode, files)
+                    calls = (self.root / f"run-{self.runs}" / "calls").read_text().splitlines()
+                    self.assertEqual([c for c in calls if c.startswith("cargo deny")], ran, f"SPEC deny-reached\n{out}")
+                    self.assertEqual(steps.get("deny (licences, bans, sources)"), 0 if ran else None,
+                                     f"SPEC deny-reached\n{out}")
+        for mode in ("push", "quick"):
+            with self.subTest(red=mode):
+                code, steps, _, out = self.tier(mode, ["Cargo.lock"], DENY_FAIL="--config deny.toml")
+                self.assertEqual((code, steps.get("deny (licences, bans, sources)")), (1, 1),
+                                 f"SPEC deny-blocks: the harness's check red\n{out}")
 
     def test_its_one_seed_is_the_push_tiers_first_whatever_the_environment_says(self):
         # Spec (design §1; review r1, 6): one seed, the first of push's three, so a failure replays in
@@ -565,7 +591,7 @@ class QuickGateJob(fixture.Repo):
             "rustup": "exit 0",
             "rustc": '[ "${1#+}" != "$1" ] && shift; case "$1" in -vV) echo "release: 1.98.1"; echo "commit-hash: abcdef1234567890" ;;'
                      ' --print) echo "    native - Select the CPU of the current host (currently znver3)." ;; esac',
-            "cargo": '[ "$1" = nextest ] && exec cargo-nextest "$@"; exit 0',
+            "cargo": '[ "$1" = nextest ] && exec cargo-nextest "$@"\n' + fixture.INSTALL_DENY + 'exit 0',
             # get.nexte.st/<version>/linux: the stand-in archive of that version (pin() below).
             "curl": 'for a; do url=$a; done; v=${url#https://get.nexte.st/}; v=${v%%/*}\n'
                     'STUB_ARCHIVE="$STUB_ARCHIVES/$v.tar.gz"; [ -e "$STUB_ARCHIVE" ] || STUB_ARCHIVE=\n'
@@ -586,6 +612,7 @@ class QuickGateJob(fixture.Repo):
                  'if [ -n "${HOLD:-}" ]; then : > "$HOLD.ready"; n=0\n'
                  '  while [ ! -e "$HOLD.go" ] && [ $n -lt 600 ]; do sleep 0.05; n=$((n + 1)); done; fi\n'
                  'echo "nextest=$(cargo nextest --version | cut -d" " -f2)" >> "$s"\n'
+                 'echo "deny=$(command -v cargo-deny)" >> "$s"\n'
                  'printf "=== summary\\n  0  fmt (1 s)\\n"\n')
         for rel, body in {"scripts/check.sh": check, "scripts/cargo-guarded.sh": 'echo "-C target-cpu=native"\n',
                           "rust-toolchain.toml": '[toolchain]\nchannel = "1.98.1"\n',
@@ -612,7 +639,7 @@ class QuickGateJob(fixture.Repo):
             made, f'#!/bin/sh\necho "cargo-nextest {version}"\n')
         shutil.copy(archive, self.archives / f"{version}.tar.gz")
         (self.repo / "scripts/lib/gate-tools.txt").write_text(
-            f"cargo-nextest {version}\ncargo-nextest-linux {version} {archive_sum} {exe_sum}\n")
+            f"cargo-nextest {version}\ncargo-nextest-linux {version} {archive_sum} {exe_sum}\ncargo-deny 0.20.2\n")
 
     def start(self, mode, **env):
         """gate-job.sh MODE, started in a process group of its own."""
@@ -689,7 +716,7 @@ class QuickGateJob(fixture.Repo):
         # which no older runner's or /verify's sweep matches, nor push's now: an over-budget push sweep
         # leaves it; quick's sweep removes its own stale entries only, never push's.
         self.run_job("quick")
-        used = {k: Path(v).resolve() for k, v in self.said("quick").items() if k != "nextest"}
+        used = {k: Path(v).resolve() for k, v in self.said("quick").items() if k not in ("nextest", "deny")}
         cache = self.cache.resolve()
         matched = [k for k, p in used.items() if p.relative_to(cache).parts[0] != "quick"
                    or any(fnmatch(p.relative_to(cache).parts[0], g) for g in OLDER_SWEEPS)
@@ -723,6 +750,23 @@ class QuickGateJob(fixture.Repo):
                          (0, "0.9.1", 0, "0.9.2"), "SPEC tools-per-version\n"
                          f"{(self.root / 'job-1.log').read_text()}{(self.root / 'job-2.log').read_text()}")
 
+    def test_the_pinned_cargo_deny_is_built_once_per_host_and_runs_first(self):
+        # Spec (the orchestrator, 7 Dec 2026: the pinned cargo-deny installed once per host under the gate's
+        # tools, as nextest is): the first job builds the version gate-tools.txt pins into the tools' entry for
+        # that version, first on check.sh's PATH; a later job, either mode, builds nothing. A build that fails
+        # is no verdict (3) and leaves no entry a later job would take for built.
+        self.run_job("quick")
+        self.run_job("push")
+        entry = self.cache / "tools" / "cargo-deny-0.20.2"
+        installs = Path(f"{self.seen}.install").read_text().splitlines()
+        self.assertEqual((len(installs), "--version 0.20.2" in installs[0]), (1, True), f"SPEC deny-once: {installs}")
+        self.assertEqual(Path(self.said("push")["deny"]).resolve(), (entry / "bin" / "cargo-deny").resolve(),
+                         "SPEC deny-first")
+        shutil.rmtree(entry)
+        job = self.start("quick", DENY_INSTALL="fail")
+        self.assertEqual((self.ended(job), entry.exists(), Path(f"{entry}.part").exists()), (3, False, False),
+                         f"SPEC deny-no-verdict\n{(self.root / f'job-{self.jobs}.log').read_text()}")
+
     def test_a_job_whose_cargo_runs_another_nextest_than_the_pinned_one_has_no_verdict(self):
         # Spec (review r2, 1; r3, 1; the pinned runner by its sha256): real Cargo runs `cargo nextest` from
         # $CARGO_HOME/bin before PATH. Any runner there (another version, the pinned one's text from a
@@ -731,7 +775,8 @@ class QuickGateJob(fixture.Repo):
         cargo = real_cargo()
         if cargo is None:
             self.skipTest("no Cargo here")
-        (self.stubs / "cargo").write_text(f'#!/bin/sh\n[ "$1" = nextest ] && exec "{cargo}" "$@"\nexit 0\n')
+        (self.stubs / "cargo").write_text(f'#!/bin/sh\n[ "$1" = nextest ] && exec "{cargo}" "$@"\n'
+                                          + fixture.INSTALL_DENY + 'exit 0\n')
         self.pin("0.9.2")
         got = {}
         for case, version, status in (("other", "0.9.1", 0), ("failing", "0.9.2", 1), ("same-version", "0.9.2", 0),
