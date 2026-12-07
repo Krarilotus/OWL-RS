@@ -9,6 +9,7 @@ use nrese_engine::{Snapshot, TermId, Transaction};
 use nrese_exec::cell::{Build, BuildCell, Claim, End, Ended, Joined, Kind};
 use nrese_exec::terminal::{Guard, STOP_POLL, terminal};
 use nrese_reasoner::RuleProgram;
+use nrese_reasoner::delta::Interrupted;
 use nrese_reasoner::eval::{GroundProgram, OperationStop};
 use parking_lot::{Mutex, ReentrantMutex};
 
@@ -28,6 +29,18 @@ pub(super) fn cached(entry: &Entry, key: GroundKey) -> Option<&Arc<GroundProgram
     entry.as_ref().filter(|(at, _)| *at == key).map(|(_, p)| p)
 }
 
+/// The interruption a build's memory stop `error` names, which a waiting write's refusal
+/// ([`StoreService::interruption_refusal`]) names again; none for any other stop.
+fn interruption(error: Option<&StoreError>) -> Interrupted {
+    use nrese_exec::memory::MemoryStopCause;
+    let memory = match error {
+        Some(StoreError::MemoryUnreadable { .. }) => Some(MemoryStopCause::Unread),
+        Some(StoreError::ProcessMemoryLimit { .. }) => Some(MemoryStopCause::OverLimit),
+        _ => None,
+    };
+    Interrupted { memory }
+}
+
 #[derive(Clone)]
 enum Handoff {
     Covered,
@@ -43,6 +56,8 @@ pub(super) struct Preparation {
     program: OnceLock<Program>,
     pub(super) entry: Mutex<Entry>,
     pub(super) failed: Mutex<Option<GroundKey>>,
+    // Why the last build stopped for memory, for the writes that waited on it.
+    stopped: Mutex<Interrupted>,
     pub(super) commit_groundings: AtomicU64,
     pub(super) builds: BuildCell<(), GroundProgram>,
     retired: AtomicBool,
@@ -66,6 +81,7 @@ impl Preparation {
             program: OnceLock::new(),
             entry: Mutex::default(),
             failed: Mutex::default(),
+            stopped: Mutex::default(),
             commit_groundings: AtomicU64::default(),
             builds: BuildCell::default(),
             retired: AtomicBool::default(),
@@ -137,7 +153,7 @@ impl Preparation {
         };
         match build.join(None, &stop) {
             Joined::Told(Ended::End(End::Empty)) => {
-                Err(store.interruption_refusal(Default::default()))
+                Err(store.interruption_refusal(*self.stopped.lock()))
             }
             Joined::Told(Ended::Abandoned) => Err(abandoned()),
             _ => Ok(()),
@@ -242,8 +258,12 @@ impl Preparation {
                 }
                 *self.failed.lock() = None;
             }
-            let Ok(program) = self.compiled(store, rules, &tx) else {
-                return Err(Some(End::Empty));
+            let program = match self.compiled(store, rules, &tx) {
+                Ok(program) => program,
+                Err(error) => {
+                    *self.stopped.lock() = interruption(Some(&error));
+                    return Err(Some(End::Empty));
+                }
             };
             Ok((base.clone(), program, store.memory_stop()))
         };
@@ -279,7 +299,10 @@ impl Preparation {
         if self.is_retired() || moved() {
             return End::Later;
         }
-        let Ok(built) = built else { return End::Empty };
+        let Ok(built) = built else {
+            *self.stopped.lock() = interruption(memory.error(operation.interrupted()).as_ref());
+            return End::Empty;
+        };
         let built = Arc::new(built);
         *entry = Some((key, Arc::clone(&built)));
         End::Kept(built)
