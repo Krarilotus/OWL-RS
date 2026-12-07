@@ -280,6 +280,43 @@ mod tests {
         assert_eq!((status, id.as_deref()), (StatusCode::OK, Some("req-1")));
     }
 
+    /// An error's problem document carries the id its response carries in `x-request-id`,
+    /// whatever id the client sent: one of visible text, or one holding a byte outside it.
+    #[tokio::test]
+    async fn an_error_document_carries_the_id_its_response_carries() {
+        // (guard, sent id): an id of visible text was carried already.
+        for (guard, sent) in [(true, &b"req-1"[..]), (false, &b"caf\xe9-1"[..])] {
+            let mut request = Request::builder()
+                .uri("/no-such-route")
+                .body(Body::empty())
+                .unwrap();
+            request.headers_mut().insert(
+                "x-request-id",
+                axum::http::HeaderValue::from_bytes(sent).unwrap(),
+            );
+            request
+                .extensions_mut()
+                .insert(ConnectInfo(std::net::SocketAddr::from((TRUSTED, 4000))));
+            let response = server(false, AuthConfig::None)
+                .oneshot(request)
+                .await
+                .unwrap();
+            let header = response
+                .headers()
+                .get("x-request-id")
+                .map(|id| id.to_str().map(str::to_owned));
+            let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            let document: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            let case = format!("guard {guard}, sent {}", sent.escape_ascii());
+            let Some(Ok(header)) = header else {
+                panic!("{case}: the response's id isn't text: {header:?}");
+            };
+            assert_eq!(document["request_id"], header.as_str(), "{case}");
+        }
+    }
+
     /// Which requests are the default repository's while it can't serve.
     #[test]
     fn requests_resolve_to_their_repository() {
