@@ -239,11 +239,13 @@ mod tests {
         );
     }
 
-    /// DC-07: a commit stopped because the process's memory couldn't be read is the server's
-    /// fault, as one stopped at the memory limit is, and its message says what happened, not
-    /// that the limit was reached.
+    /// Spec: a commit stopped at the process's memory limit is refused for now, not failed:
+    /// 503 with `Retry-After`, as a shared budget with no room is (`docs/ops/http-api.md`), the
+    /// same write may succeed later. DC-07: one stopped because the process's memory couldn't
+    /// be read is the server's fault (500), and its message says what happened, not that the
+    /// limit was reached.
     #[test]
-    fn an_unreadable_memory_stop_is_the_servers_fault_and_says_so() {
+    fn a_memory_stop_is_unavailable_for_now_and_an_unreadable_memory_the_servers_fault() {
         let kind = MutationKind::Update;
         let response = |source| {
             map_error(
@@ -255,7 +257,13 @@ mod tests {
         };
         let limit = response(StoreError::ProcessMemoryLimit { limit: 1 << 30 });
         let unread = response(StoreError::MemoryUnreadable { limit: 1 << 30 });
-        assert_eq!(limit.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(limit.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert!(
+            limit
+                .headers()
+                .contains_key(axum::http::header::RETRY_AFTER),
+            "a stop at the limit says when to try again"
+        );
         assert_eq!(unread.status(), StatusCode::INTERNAL_SERVER_ERROR);
         let message = StoreError::MemoryUnreadable { limit: 1 << 30 }.to_string();
         assert!(message.contains("couldn't be read"), "{message}");
