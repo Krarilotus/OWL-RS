@@ -315,6 +315,10 @@ fn substitute(expression: &Expression, definitions: &HashMap<Variable, Expressio
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+
+    use nrese_rdf::charge::{Charge, Refused};
     use nrese_sparql_syntax::SparqlParser;
 
     use super::parse_query;
@@ -377,6 +381,49 @@ mod tests {
         assert_eq!(rewritten(with_hints), standard(without));
     }
 
+    /// The answers to `query`, rows sorted, on a store where the group `ex:a` has members
+    /// of value 1 and 3, `ex:b` two of value 1, `ex:c` one of value 5, and only `ex:a` has
+    /// a label.
+    fn answers(query: &nrese_sparql_syntax::Query) -> Vec<String> {
+        outcome(query).unwrap_or_else(|error| panic!("{error}"))
+    }
+
+    /// [`answers`], or the error that stopped the query.
+    fn outcome(query: &nrese_sparql_syntax::Query) -> Result<Vec<String>, String> {
+        let engine = nrese_engine::Engine::new(nrese_engine::EngineConfig::default()).unwrap();
+        let data = "PREFIX ex: <http://example.com/> INSERT DATA {
+            ex:x1 ex:in ex:a ; ex:v 1 . ex:x2 ex:in ex:a ; ex:v 3 .
+            ex:x3 ex:in ex:b ; ex:v 1 . ex:x4 ex:in ex:b ; ex:v 1 .
+            ex:x5 ex:in ex:c ; ex:v 5 . ex:a ex:label \"a\" }";
+        let update = SparqlParser::new().parse_update(data).unwrap();
+        let mut tx = engine.transaction();
+        crate::apply_update(&mut tx, &update, &crate::UpdateOptions::default()).unwrap();
+        tx.commit().unwrap();
+        let snapshot = engine.snapshot();
+        let options = crate::QueryOptions::default();
+        let mut rows: Vec<String> = match crate::evaluate_query(&snapshot, query, &options) {
+            Ok(crate::QueryResults::Solutions(rows)) => {
+                rows.map(|row| format!("{:?}", row.unwrap())).collect()
+            }
+            Ok(crate::QueryResults::Boolean(answer)) => vec![answer.to_string()],
+            Ok(crate::QueryResults::Graph(triples)) => triples
+                .map(|triple| format!("{:?}", triple.unwrap()))
+                .collect(),
+            Err(error) => return Err(error.to_string()),
+        };
+        rows.sort();
+        Ok(rows)
+    }
+
+    /// The answers to `text` read by [`parse_query`], and by the standard parser.
+    fn answers_both(text: &str) -> (Vec<String>, Vec<String>) {
+        let standard = SparqlParser::new().parse_query(text).unwrap();
+        (
+            answers(&parse_query(text, None).unwrap()),
+            answers(&standard),
+        )
+    }
+
     /// An alias in `HAVING` means its expression. `BOUND(?g)` and the group variable keep
     /// their meaning.
     #[test]
@@ -389,8 +436,56 @@ mod tests {
             "{select} {WHERE} GROUP BY ?g
              HAVING (COUNT(?x) > 1 && SUM(?v) / COUNT(?x) >= 2 && BOUND(?g) && ?g != 3)"
         );
-        assert_eq!(rewritten(&with_alias), standard(&written_out));
-        assert_ne!(standard(&with_alias), standard(&written_out));
+        let (expected, _) = answers_both(&written_out);
+        // Only `ex:a` has more than one member and a mean of 2 or more.
+        assert_eq!(expected.len(), 1, "{expected:?}");
+        let (extended, standard) = answers_both(&with_alias);
+        assert_eq!(extended, expected);
+        assert_ne!(standard, expected);
+    }
+
+    /// Spec: a HAVING on aliases is the HAVING with each alias written out in its place, a
+    /// refusal included: what can stop a query (here an `EXISTS` over a `SERVICE` whose
+    /// endpoint has no value) is evaluated where, and on what, the HAVING written out
+    /// evaluates it. Not after a condition that is false, as an alias or as a condition
+    /// beside one: the query answers no row. Before a false one, it stops the query.
+    #[test]
+    fn what_can_stop_a_query_is_evaluated_where_the_having_written_out_evaluates_it() {
+        const STOPS: &str = "EXISTS { SERVICE ?endpoint { ?s <urn:p> ?o } }";
+        let group = "WHERE { VALUES ?g { 1 } } GROUP BY ?g";
+        let query = |select: &str, having: &str| {
+            format!("SELECT ?g (0 AS ?a){select} {group} HAVING ({having})")
+        };
+        let cases = [
+            (
+                query("", &format!("?a = 1 && IF({STOPS}, true, false)")),
+                query("", &format!("0 = 1 && IF({STOPS}, true, false)")),
+                false,
+            ),
+            (
+                query(
+                    &format!(" ({STOPS} AS ?ok)"),
+                    "?a = 1 && IF(?ok, true, false)",
+                ),
+                query(
+                    &format!(" ({STOPS} AS ?ok)"),
+                    &format!("0 = 1 && IF({STOPS}, true, false)"),
+                ),
+                false,
+            ),
+            (
+                query("", &format!("IF({STOPS}, ?a = 0, false) && ?g = 2")),
+                query("", &format!("IF({STOPS}, 0 = 0, false) && ?g = 2")),
+                true,
+            ),
+        ];
+        for (with_alias, written_out, stops) in cases {
+            let standard = SparqlParser::new().parse_query(&written_out).unwrap();
+            let expected = outcome(&standard);
+            assert_eq!(expected.is_err(), stops, "{written_out}: {expected:?}");
+            let read = outcome(&parse_query(&with_alias, None).unwrap());
+            assert_eq!(read, expected, "{with_alias}");
+        }
     }
 
     /// In subqueries, inside `EXISTS`, under `ORDER BY`, and with a trailing `VALUES`.
@@ -401,63 +496,19 @@ mod tests {
         };
         let around: [&dyn Fn(&str) -> String; 5] = [
             &|q| format!("SELECT ?g WHERE {{ {{ {q} }} ?g ?p ?o }}"),
-            &|q| format!("ASK {{ ?g ?p ?o FILTER NOT EXISTS {{ {q} }} }}"),
+            // On the labelled group only: elsewhere no group passes either way.
+            &|q| format!("ASK {{ ?g <http://example.com/label> ?o FILTER NOT EXISTS {{ {q} }} }}"),
             &|q| format!("{q} ORDER BY DESC(?n) LIMIT 3"),
             &|q| format!("{q} VALUES ?g {{ <http://example.com/a> }}"),
             &|q| format!("CONSTRUCT {{ ?g ?p ?n }} WHERE {{ ?g ?p ?o OPTIONAL {{ {q} }} }}"),
         ];
         for wrap in around {
             let with_alias = wrap(&inner("?n"));
-            let written_out = wrap(&inner("COUNT(?x)"));
-            assert_eq!(
-                rewritten(&with_alias),
-                standard(&written_out),
-                "{with_alias}"
-            );
-            assert_ne!(
-                standard(&with_alias),
-                standard(&written_out),
-                "{with_alias}"
-            );
+            let (expected, _) = answers_both(&wrap(&inner("COUNT(?x)")));
+            let (extended, standard) = answers_both(&with_alias);
+            assert_eq!(extended, expected, "{with_alias}");
+            assert_ne!(standard, expected, "{with_alias}");
         }
-    }
-
-    /// An alias written out in `HAVING` is charged before it is written: a `HAVING` that
-    /// fits its charge reads as without one, and one past it is refused before it is written.
-    #[test]
-    fn a_having_is_charged_before_its_aliases_are_written_out() {
-        use std::sync::Arc;
-        use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
-
-        use nrese_rdf::charge::{Charge, Refused};
-
-        #[derive(Debug)]
-        struct Room(AtomicUsize);
-        impl Charge for Room {
-            fn take(&self, bytes: usize) -> Result<(), Refused> {
-                let left = |room: usize| room.checked_sub(bytes);
-                match self.0.fetch_update(Relaxed, Relaxed, left) {
-                    Ok(_) => Ok(()),
-                    Err(_) => Err(Refused(Arc::new(std::fmt::Error))),
-                }
-            }
-            fn release(&self, bytes: usize) {
-                self.0.fetch_add(bytes, Relaxed);
-            }
-        }
-        let parse = |text: &str| {
-            let room = Arc::new(Room(AtomicUsize::new(1 << 20)));
-            super::parse_query_charged(text, None, room)
-        };
-        let fits = format!("SELECT ?g (COUNT(?x) AS ?n) {WHERE} GROUP BY ?g HAVING (?n > 1)");
-        assert_eq!(shape(&parse(&fits).unwrap()), rewritten(&fits));
-        let aliases: String = (1..=64)
-            .map(|i| format!(" (CONCAT(?a{0}, ?a{0}) AS ?a{1})", i - 1, i))
-            .collect();
-        let past =
-            format!("SELECT (\"a\" AS ?a0){aliases} {WHERE} GROUP BY ?g HAVING (?a64 = \"\")");
-        let refused = parse(&past).unwrap_err();
-        assert!(refused.memory_refusal().is_some(), "{refused}");
     }
 
     /// Standard queries come out as the parser built them.
@@ -474,5 +525,283 @@ mod tests {
         ] {
             assert_eq!(rewritten(&text), standard(&text), "{text}");
         }
+    }
+
+    /// Spec: a request's parse is charged for what it holds, the aliases the HAVING rewrite
+    /// writes out included, before they are written. With room for exactly what the parser
+    /// itself takes, a query whose HAVING reads a chain of SELECT aliases is refused; the same
+    /// room holds the parser's own charge for it.
+    #[test]
+    fn a_charged_parse_charges_what_the_having_rewrite_builds() {
+        let aliases: String = (1..64)
+            .map(|i| format!(" (?a{} + 1 AS ?a{i})", i - 1))
+            .collect();
+        let text = format!("SELECT (1 AS ?a0){aliases} {WHERE} GROUP BY ?g HAVING (?a63 > 0)");
+        let parser_alone = room(usize::MAX);
+        SparqlParser::charged(parser_alone.clone())
+            .parse_query(&text)
+            .expect("parsed");
+        let own = parser_alone.peak.load(Relaxed);
+        assert!(super::parse_query_charged(&text, None, room(own)).is_err());
+        assert!(super::parse_query_charged(&text, None, room(usize::MAX)).is_ok());
+    }
+
+    /// Spec: a request's parse is charged for what it holds, and the HAVING rewrite builds
+    /// nothing where the HAVING reads no SELECT alias: with room for exactly what the parser
+    /// itself takes, such a query beside SELECT expressions is read.
+    #[test]
+    fn a_charged_parse_of_a_having_on_no_alias_takes_the_parser_s_own_room() {
+        let text = format!(
+            "SELECT ?g (COUNT(?x) AS ?n) (STR(?g) AS ?s) {WHERE} GROUP BY ?g \
+             HAVING (COUNT(?x) > 1 && BOUND(?n))"
+        );
+        let parser_alone = room(usize::MAX);
+        SparqlParser::charged(parser_alone.clone())
+            .parse_query(&text)
+            .expect("parsed");
+        let own = parser_alone.peak.load(Relaxed);
+        assert!(super::parse_query_charged(&text, None, room(own)).is_ok());
+    }
+
+    /// Spec: an alias is read at each mention, so a HAVING on a chain of aliases, each
+    /// reading the one before twice, writes out as much as the chain written out holds, and
+    /// it is charged before it is written: room for what the parser itself takes, many times
+    /// over, refuses it.
+    #[test]
+    fn a_charged_parse_charges_an_alias_at_each_mention() {
+        let aliases: String = (1..=16)
+            .map(|i| format!(" (CONCAT(?a{0}, ?a{0}) AS ?a{i})", i - 1))
+            .collect();
+        let text = format!(
+            "SELECT (STR(?g) AS ?a0){aliases} {WHERE} GROUP BY ?g HAVING (STRLEN(?a16) > 0)"
+        );
+        let parser_alone = room(usize::MAX);
+        SparqlParser::charged(parser_alone.clone())
+            .parse_query(&text)
+            .expect("parsed");
+        let own = parser_alone.peak.load(Relaxed);
+        assert!(super::parse_query_charged(&text, None, room(8 * own)).is_err());
+        assert!(super::parse_query_charged(&text, None, room(usize::MAX)).is_ok());
+    }
+
+    /// Whether `refused` is the refusal of a HAVING whose aliases written out nest past the
+    /// parser's limit: it says what makes the flat text deep, and isn't a memory refusal.
+    fn refused_for_aliases_written_out(refused: &nrese_sparql_syntax::SparqlSyntaxError) -> bool {
+        let limit = nrese_sparql_syntax::DEFAULT_MAX_NESTING;
+        refused.memory_refusal().is_none()
+            && refused
+                .message()
+                .contains("SELECT aliases this HAVING names")
+            && refused
+                .message()
+                .contains(&format!("nested deeper than {limit} levels"))
+    }
+
+    /// Spec: a HAVING reads each alias written out at each mention, and what is written out
+    /// nests no deeper than the parser lets a query nest: a chain of aliases deeper than that
+    /// is refused, with a refusal that says the aliases make it so, whether its first alias
+    /// calls a function with a new value at each call or not.
+    #[test]
+    fn an_alias_written_out_past_the_nesting_limit_is_refused() {
+        let chain = |first: &str| {
+            let aliases: String = (1..=2 * nrese_sparql_syntax::DEFAULT_MAX_NESTING)
+                .map(|i| format!(" (CONCAT(?a{}, \"x\") AS ?a{i})", i - 1))
+                .collect();
+            let last = 2 * nrese_sparql_syntax::DEFAULT_MAX_NESTING;
+            format!(
+                "SELECT ({first} AS ?a0){aliases} {WHERE} GROUP BY ?g HAVING (STRLEN(?a{last}) > 0)"
+            )
+        };
+        for first in ["STR(?g)", "STRUUID()"] {
+            let text = chain(first);
+            SparqlParser::new()
+                .parse_query(&text)
+                .expect("the parser reads it");
+            let refused = parse_query(&text, None).expect_err("refused");
+            assert!(
+                refused_for_aliases_written_out(&refused),
+                "{first}: {refused}"
+            );
+        }
+    }
+
+    /// Spec: the rewrite leaves a group's aggregates as the parser read them, a HAVING in an
+    /// EXISTS in one too, so such a HAVING is read as it stands: a subquery there whose
+    /// HAVING reads the end of a long chain of drawing aliases is read as the parser reads
+    /// it, at any length, and a charged parse holds no more for it than for the same chain
+    /// over a call that doesn't draw.
+    #[test]
+    fn a_having_in_an_aggregate_is_read_as_it_stands() {
+        let query = |first: &str, link: &str, chain: usize| {
+            let aliases: String = (1..=chain)
+                .map(|i| {
+                    format!(
+                        " ({} AS ?b{i})",
+                        link.replace("{0}", &format!("?b{}", i - 1))
+                    )
+                })
+                .collect();
+            format!(
+                "SELECT (COUNT(EXISTS {{ SELECT ?y ({first} AS ?b0){aliases} \
+                 WHERE {{ ?y <http://example.com/q> ?z }} GROUP BY ?y \
+                 HAVING (STRLEN(?b{chain}) > 0) }}) AS ?n) {WHERE}"
+            )
+        };
+        let parser = SparqlParser::new();
+        for chain in [1, 121, 1_000] {
+            let text = query("BNODE()", "CONCAT({0}, \"x\")", chain);
+            parser
+                .parse_query(&text)
+                .expect("the parser reads the query");
+            if let Err(refused) = parse_query(&text, None) {
+                panic!("chain {chain}: {refused}");
+            }
+        }
+        let plain = room(usize::MAX);
+        let chained = |first: &str| query(first, "CONCAT({0}, {0})", 16);
+        super::parse_query_charged(&chained("STR(?y)"), None, plain.clone()).expect("parsed");
+        let plain = plain.peak.load(Relaxed);
+        if let Err(refused) =
+            super::parse_query_charged(&chained("STRUUID()"), None, room(2 * plain))
+        {
+            panic!("room for twice the chain over STR: {refused}");
+        }
+    }
+
+    /// A query, and its standard form: the same with each alias its HAVINGs read written
+    /// out at each mention, each alias in that written out in turn.
+    type Written = (String, String);
+
+    /// A shape of query, by its size.
+    type Shape = fn(usize) -> Written;
+
+    /// `?d`, an alias that holds `EXISTS` around a subquery whose own HAVING reads a drawing
+    /// alias at the end of a chain of `chain` more, read in a HAVING with `pad` terms.
+    fn exists_alias(chain: usize, pad: usize) -> Written {
+        let first = "BNODE()".to_owned();
+        let aliases: String = (1..=chain)
+            .map(|i| format!(" (CONCAT(?b{}, \"x\") AS ?b{i})", i - 1))
+            .collect();
+        let end = (0..chain).fold(first.clone(), |e, _| format!("CONCAT({e}, \"x\")"));
+        let inner = |mention: &str| {
+            format!(
+                "SELECT ?y ({first} AS ?b0){aliases} WHERE {{ ?y <http://example.com/q> ?z }} \
+                 GROUP BY ?y HAVING (STRLEN({mention}) > 0)"
+            )
+        };
+        let outer = |inner: &str, mention: &str| {
+            format!(
+                "SELECT ?g (EXISTS {{ {inner} }} AS ?d) WHERE {{ ?x <http://example.com/p> ?g }} \
+                 GROUP BY ?g HAVING (IF({mention}, 1, 0){} = 1)",
+                " + 0".repeat(pad)
+            )
+        };
+        let written = inner(&end);
+        (
+            outer(&inner(&format!("?b{chain}")), "?d"),
+            outer(&written, &format!("EXISTS {{ {written} }}")),
+        )
+    }
+
+    /// `levels` grouped queries, each the next one's alias `?d` inside `EXISTS`, each with a
+    /// HAVING of `pad` terms on its own `?d`; the innermost's draws.
+    fn exists_aliases(levels: usize, pad: usize) -> Written {
+        let pad = " + 0".repeat(pad);
+        let level = |j: usize, alias: &str, mention: &str| {
+            format!(
+                "SELECT ?y{j} ({alias} AS ?d{j}) WHERE {{ ?y{j} <http://example.com/q> ?z{j} }} \
+                 GROUP BY ?y{j} HAVING (IF({mention}, 1, 0){pad} = 1)"
+            )
+        };
+        let (mut text, mut standard) = (
+            level(0, "BNODE()", "isBlank(?d0)"),
+            level(0, "BNODE()", "isBlank(BNODE())"),
+        );
+        for j in 1..levels {
+            let (alias, written) = (
+                format!("EXISTS {{ {text} }}"),
+                format!("EXISTS {{ {standard} }}"),
+            );
+            text = level(j, &alias, &format!("?d{j}"));
+            standard = level(j, &written, &written);
+        }
+        (text, standard)
+    }
+
+    /// Spec: an alias is read written out at each mention, with what is in it: where it
+    /// holds `EXISTS` around a subquery whose own HAVING reads an alias, that HAVING written
+    /// out too, where the outer HAVING places it. A query is read if its standard form nests
+    /// within the parser's limit, and refused for its aliases if not: such an alias in a
+    /// HAVING of many terms, the subquery's HAVING on a long chain of aliases, and such
+    /// aliases inside one another; each up to the limit, one past it, and as far past it as
+    /// the parser still reads the query.
+    #[test]
+    fn an_alias_written_out_is_weighed_with_the_having_inside_it() {
+        let parser = SparqlParser::new();
+        let unlimited = SparqlParser::new().with_max_nesting(usize::MAX);
+        let shapes: [(&str, Shape, usize); 3] = [
+            ("pad", |pad| exists_alias(1, pad), 116),
+            ("chain", |chain| exists_alias(chain, 116), 119),
+            ("levels", |levels| exists_aliases(levels, 42), 8),
+        ];
+        for (name, shape, far) in shapes {
+            let fits = |n: usize| parser.parse_query(&shape(n).1).is_ok();
+            let edge = (0..=far)
+                .find(|&n| !fits(n))
+                .expect("past the limit before");
+            for n in [edge.saturating_sub(1), edge, far] {
+                let (text, standard) = shape(n);
+                parser
+                    .parse_query(&text)
+                    .expect("the parser reads the query");
+                unlimited.parse_query(&standard).expect("a standard form");
+                let read = parse_query(&text, None);
+                match (fits(n), read) {
+                    (true, Ok(_)) => {}
+                    (false, Err(refused)) => {
+                        assert!(
+                            refused_for_aliases_written_out(&refused),
+                            "{name} {n}: {refused}"
+                        );
+                    }
+                    (fits, read) => panic!(
+                        "{name} {n}: standard form within the limit {fits}, read {:?}",
+                        read.map(|_| ()).map_err(|e| e.to_string())
+                    ),
+                }
+            }
+        }
+    }
+
+    /// Room for `limit` bytes; what it held at most.
+    #[derive(Debug)]
+    struct Room {
+        limit: usize,
+        used: AtomicUsize,
+        peak: AtomicUsize,
+    }
+
+    impl Charge for Room {
+        fn take(&self, bytes: usize) -> Result<(), Refused> {
+            let more = |used: usize| used.checked_add(bytes).filter(|u| *u <= self.limit);
+            match self.used.fetch_update(Relaxed, Relaxed, more) {
+                Ok(before) => {
+                    self.peak.fetch_max(before + bytes, Relaxed);
+                    Ok(())
+                }
+                Err(_) => Err(Refused(Arc::new(std::fmt::Error))),
+            }
+        }
+        fn release(&self, bytes: usize) {
+            self.used.fetch_sub(bytes, Relaxed);
+        }
+    }
+
+    fn room(limit: usize) -> Arc<Room> {
+        Arc::new(Room {
+            limit,
+            used: AtomicUsize::new(0),
+            peak: AtomicUsize::new(0),
+        })
     }
 }

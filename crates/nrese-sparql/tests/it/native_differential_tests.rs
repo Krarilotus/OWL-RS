@@ -27,6 +27,8 @@ use nrese_sparql::{
 };
 use nrese_sparql_syntax::SparqlParser;
 
+use crate::depth_tests::largest;
+
 pub(crate) const EX: &str = "http://example.com/";
 
 /// The reference evaluator's answer on what `snapshot` holds in `options.read_model`.
@@ -1925,6 +1927,657 @@ fn computed_values_equal_the_reference() {
     assert!(
         covered(checked, with_solutions, fallbacks),
         "{checked} checked, {with_solutions} with solutions, {fallbacks} not native"
+    );
+}
+
+/// A grouped query whose `HAVING` reads its `SELECT` aliases ([`nrese_sparql::compat`]),
+/// as written (`text`) and as the standard reads it (`written`: each alias the `HAVING`
+/// reads written out as the expression it names, each alias that one reads written out in
+/// it); whether the reference evaluates that (`compared`: not with a `SERVICE` beside the
+/// group, nor where the native evaluator refuses it); with the projected aliases whose
+/// values are drawn (`drawn`, without their `?`).
+pub(crate) struct AliasQuery {
+    pub(crate) text: String,
+    pub(crate) written: String,
+    pub(crate) compared: bool,
+    pub(crate) drawn: Vec<String>,
+}
+
+/// An alias of an [`alias_query`]: its name, its expression in the `SELECT`, the expression
+/// written out, and whether its value is drawn.
+struct Alias {
+    name: String,
+    text: String,
+    written: String,
+    draws: bool,
+}
+
+/// An [`AliasQuery`]: aggregates, plain expressions and drawing calls (`RAND`, `UUID`,
+/// `STRUUID`, `BNODE` with no argument and with a label), aliases built on aliases, an
+/// aggregate named as a variable of the pattern, and conditions that mention an alias once
+/// or more, beside the same calls written in the `HAVING`. The conditions on drawn values
+/// are those the standard decides: their kind, and which mentions are equal within a row.
+/// Beside the group: a `VALUES` on the key, an `EXISTS` inside the pattern, a `SERVICE
+/// SILENT` without an endpoint, a vector search; around it: an `EXISTS` that passes the key
+/// in, as a filter or counted in an aggregate; each alone or mixed.
+pub(crate) fn alias_query(rng: &mut Rng) -> AliasQuery {
+    alias_query_padded(rng, None)
+}
+
+/// Where [`alias_query_padded`] pads a query, by a sum of `terms` zeros, as `at` modulo four
+/// gives it: a condition of its own on an alias, after the `HAVING`'s, a condition on the
+/// key and the `HAVING`'s twice more; an alias of its own that a condition reads; a
+/// condition on no alias; or a `BIND` in the pattern.
+#[derive(Clone, Copy)]
+struct Pad {
+    at: usize,
+    terms: usize,
+}
+
+/// [`alias_query`], padded by `pad` if given. It draws the same from `rng` either way, so a
+/// padded query is the unpadded one with the pad.
+fn alias_query_padded(rng: &mut Rng, pad: Option<Pad>) -> AliasQuery {
+    use nrese_engine::vector::{DATATYPE, lexical};
+    let p = |rng: &mut Rng| format!("<{EX}p{}>", rng.below(4));
+    let mut pattern = format!("?a {} ?b", p(rng));
+    if rng.below(3) == 0 {
+        pattern.push_str(&format!(" . ?a {} ?c", p(rng)));
+    }
+    if rng.below(4) == 0 {
+        pattern.push_str(&format!(" FILTER EXISTS {{ ?a {} ?d }}", p(rng)));
+    }
+    let mut referenced = true;
+    match rng.below(6) {
+        0 => {
+            pattern.push_str(&format!(" SERVICE SILENT ?endpoint {{ ?a {} ?e }}", p(rng)));
+            referenced = false;
+        }
+        1 => {
+            let near = [rng.below(5) as f32, rng.below(5) as f32];
+            pattern.push_str(&format!(
+                " . ?a <{EX}embedding> ?v . SERVICE <urn:nrese:vector:search> {{ ?v <urn:nrese:vector:near> \"{}\"^^<{}> ; <urn:nrese:vector:k> {} }}",
+                lexical(&near),
+                DATATYPE,
+                1 + rng.below(4)
+            ));
+            referenced = false;
+        }
+        _ => {}
+    }
+    let mut aliases: Vec<Alias> = Vec::new();
+    for i in 0..1 + rng.below(4) {
+        let earlier = match aliases.len() {
+            0 => None,
+            n => Some(rng.below(n as u64) as usize),
+        };
+        let kind = rng.below(if earlier.is_some() { 15 } else { 10 });
+        let (form, draws) = match kind {
+            0 => ("COUNT(?b)", false),
+            1 => ("COUNT(*)", false),
+            2 => ("MAX(?b)", false),
+            3 => ("COUNT(DISTINCT ?b)", false),
+            4 => ("STR(?a)", false),
+            5 => ("UUID()", true),
+            6 => ("STRUUID()", true),
+            7 => ("BNODE()", true),
+            8 => (*rng.pick(&["BNODE(\"x\")", "BNODE(STR(?a))"]), true),
+            9 => ("RAND()", true),
+            // On an earlier alias, `{0}`.
+            10 => ("isIRI({0})", false),
+            11 => ("COALESCE({0}, 0)", false),
+            12 => ("sameTerm({0}, {0})", false),
+            13 => ("STRLEN(STR({0})) > 0", false),
+            _ => ("IF(isBlank({0}), {0}, 1)", false),
+        };
+        // An aggregate may take the name of a variable of the pattern.
+        let name = match kind {
+            0..=3 if i == 0 && rng.below(4) == 0 => "?b".to_owned(),
+            _ => format!("?x{i}"),
+        };
+        let alias = match earlier {
+            Some(j) if kind >= 10 => Alias {
+                name,
+                text: form.replace("{0}", &aliases[j].name),
+                written: form.replace("{0}", &format!("({})", aliases[j].written)),
+                draws: aliases[j].draws,
+            },
+            _ => Alias {
+                name,
+                text: form.to_owned(),
+                written: form.to_owned(),
+                draws,
+            },
+        };
+        aliases.push(alias);
+    }
+    // A condition on one alias or two, mentioned once or more, as written and written out.
+    let condition = |rng: &mut Rng| {
+        let n = aliases.len() as u64;
+        let a = &aliases[rng.below(n) as usize];
+        let b = &aliases[rng.below(n) as usize];
+        let form = *rng.pick(&[
+            "sameTerm({0}, {0})",
+            "{0} = {0}",
+            "{0} != {0}",
+            "sameTerm({0}, {1})",
+            "isIRI({0})",
+            "isBlank({0})",
+            "isLiteral({0}) && STRLEN(STR({0})) > 0",
+            "COALESCE({0}, 1) != 2",
+            "{0} > 1",
+            "{0} < 1",
+            "BOUND({0})",
+            "sameTerm({0}, BNODE(\"x\"))",
+            "COUNT(*) > 1 || isIRI({1})",
+        ]);
+        let text = form.replace("{0}", &a.name).replace("{1}", &b.name);
+        // `BOUND` asks about the alias itself, which the HAVING doesn't bind.
+        let written = match form {
+            "BOUND({0})" => text.clone(),
+            _ => form
+                .replace("{0}", &format!("({})", a.written))
+                .replace("{1}", &format!("({})", b.written)),
+        };
+        (text, written)
+    };
+    let conditions: Vec<(String, String)> = (0..1 + rng.below(3)).map(|_| condition(rng)).collect();
+    let join = *rng.pick(&[" && ", " || "]);
+    let having = |side: fn(&(String, String)) -> &String| {
+        conditions
+            .iter()
+            .map(side)
+            .cloned()
+            .collect::<Vec<_>>()
+            .join(join)
+    };
+    let mut select: String = aliases
+        .iter()
+        .map(|a| format!(" ({} AS {})", a.text, a.name))
+        .collect();
+    let values = match rng.below(4) {
+        0 => format!(" VALUES ?a {{ <{EX}e0> <{EX}e1> <{EX}e3> }}"),
+        _ => String::new(),
+    };
+    // The pad's conditions after the HAVING's, as written and written out.
+    let (mut after, mut after_standard) = (String::new(), String::new());
+    if let Some(Pad { at, terms }) = pad {
+        let sum = vec!["0"; terms].join(" + ");
+        match at % 4 {
+            0 => {
+                let first = &aliases[0];
+                let more = |having: String| format!(" (BOUND(?a)) ({having}) ({having})");
+                after = more(having(|c| &c.0)) + &format!(" (COALESCE({sum}, {}) = 0)", first.name);
+                after_standard = more(having(|c| &c.1))
+                    + &format!(" (COALESCE({sum}, ({})) = 0)", first.written);
+            }
+            1 => {
+                select.push_str(&format!(" ({sum} AS ?xp)"));
+                after = " (?xp = 0)".to_owned();
+                after_standard = format!(" ({sum} = 0)");
+            }
+            2 => {
+                after = format!(" ({sum} = 0)");
+                after_standard = after.clone();
+            }
+            _ => pattern.push_str(&format!(" BIND({sum} AS ?xp)")),
+        }
+    }
+    let grouped = |having: String, after: &str| {
+        format!(
+            "SELECT ?a{select} WHERE {{ {pattern} }} GROUP BY ?a HAVING ({having}){after}{values}"
+        )
+    };
+    let (text, written) = (
+        grouped(having(|c| &c.0), &after),
+        grouped(having(|c| &c.1), &after_standard),
+    );
+    // Around the group: an EXISTS that passes the key in, as a filter or counted in an
+    // aggregate, or the group alone. In an aggregate the rewrite leaves it as the parser read
+    // it and the native evaluator refuses it (an aggregate's EXISTS): it is read, not
+    // compared.
+    let (text, written, compared, projected) = match rng.below(4) {
+        0 if rng.below(2) == 0 => {
+            let text = format!(
+                "SELECT ?a (SUM(IF(EXISTS {{ {text} }}, 1, 0)) AS ?z) WHERE {{ ?a <{EX}p0> ?w }} GROUP BY ?a"
+            );
+            (text.clone(), text, false, false)
+        }
+        0 => {
+            let outer = |inner: &str| {
+                format!("SELECT ?a ?z WHERE {{ ?a <{EX}p0> ?z FILTER EXISTS {{ {inner} }} }}")
+            };
+            (outer(&text), outer(&written), referenced, false)
+        }
+        _ => (text, written, referenced, true),
+    };
+    AliasQuery {
+        text,
+        written,
+        compared,
+        drawn: aliases
+            .iter()
+            .filter(|a| projected && a.draws)
+            .map(|a| a.name.trim_start_matches('?').to_owned())
+            .collect(),
+    }
+}
+
+/// The rows of `results` as [`rows_up_to_equal_values`] gives them (an error as one row),
+/// with drawn values by what the standard makes them agree on within a row: each blank
+/// node, each UUID, and each number of a `drawn` column named by where it first appears in
+/// its row, so that mentions equal within the row stay equal and the others apart.
+fn rows_with_drawn_values(
+    results: Result<QueryResults<'_>, nrese_sparql::QueryEvaluationError>,
+    drawn: &[String],
+    open: bool,
+) -> Vec<String> {
+    let solutions = match results {
+        Ok(QueryResults::Solutions(solutions)) => solutions,
+        Ok(results) => return rows(results, false),
+        Err(_) => return vec!["error".to_owned()],
+    };
+    let uuid = regex::Regex::new(
+        "[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}",
+    )
+    .unwrap();
+    let variables: Vec<_> = solutions.variables().to_vec();
+    let mut out = Vec::new();
+    for solution in solutions {
+        let Ok(solution) = solution else {
+            out.push("error".to_owned());
+            continue;
+        };
+        let mut seen: Vec<String> = Vec::new();
+        let mut name = |value: &str, kind: &str| {
+            let at = seen.iter().position(|s| s == value).unwrap_or_else(|| {
+                seen.push(value.to_owned());
+                seen.len() - 1
+            });
+            format!("{kind}{at}")
+        };
+        let cells: Vec<String> = variables
+            .iter()
+            .map(|v| {
+                let Some(term) = solution.get(v) else {
+                    return "UNDEF".to_owned();
+                };
+                let cell = if open { by_value(term) } else { term.clone() }.to_string();
+                let number = matches!(term, Term::Literal(l) if l.datatype().as_str() == xsd::DOUBLE.as_str());
+                if matches!(term, Term::BlankNode(_)) {
+                    name(&cell, "_:b")
+                } else if number && drawn.iter().any(|d| d == v.as_str()) {
+                    name(&cell, "n")
+                } else {
+                    uuid.replace_all(&cell, |found: &regex::Captures<'_>| name(&found[0], "u"))
+                        .into_owned()
+                }
+            })
+            .collect();
+        out.push(cells.join("\t"));
+    }
+    out.sort();
+    out
+}
+
+/// The [`AliasQuery`]s at the edges [`alias_query`] doesn't reach: a group keyed by a sum
+/// nested up to the parser's limit and past it, beside a drawing alias and a plain one that
+/// the `HAVING` reads; the same with a condition on the key beside them, and with a
+/// subquery whose own `HAVING` reads a drawing alias around the sum; a `HAVING` whose
+/// conditions on the key, a drawing alias and a plain one stand beside a last one at the
+/// parser's limit, and one past it; chains of aliases, each naming the one before, from
+/// a drawing call, read at their end; and chains of aliases, each the one before plus one,
+/// read at their end, of lengths around the longest that written out nests within the
+/// limit.
+fn alias_queries_at_the_edges() -> Vec<AliasQuery> {
+    let limit = nrese_sparql_syntax::DEFAULT_MAX_NESTING;
+    let parser = SparqlParser::new();
+    let at_limit =
+        |query: &dyn Fn(usize) -> String| largest(|n| parser.parse_query(&query(n)).is_ok());
+    let ones = |n: usize| vec!["1"; n].join(" + ");
+    let select = "SELECT ?g (BNODE() AS ?b) (1 AS ?n) WHERE";
+    let mut cases = Vec::new();
+    let mut edge = |query: &dyn Fn(&[&str]) -> String| {
+        cases.push(AliasQuery {
+            text: query(&["?b", "?n", "?ib"]),
+            written: query(&["BNODE()", "1", "BNODE()"]),
+            compared: true,
+            drawn: vec!["b".to_owned()],
+        });
+    };
+    let keyed = |n: usize, a: &[&str]| {
+        format!(
+            "{select} {{ BIND({} AS ?g) }} GROUP BY ?g HAVING (?g > 0) (isBlank({})) ({} = 1)",
+            ones(n),
+            a[0],
+            a[1]
+        )
+    };
+    let n = at_limit(&|n: usize| keyed(n, &["?b", "?n"]));
+    for n in [n, n + 1] {
+        edge(&|a: &[&str]| keyed(n, a));
+    }
+    let nested = |n: usize, a: &[&str]| {
+        format!(
+            "{select} {{ {{ SELECT ?g (BNODE() AS ?ib) WHERE {{ BIND({} AS ?g) }} GROUP BY ?g HAVING (isBlank({})) }} }} GROUP BY ?g HAVING (?g > 0) (isBlank({})) ({} = 1)",
+            ones(n),
+            a[2],
+            a[0],
+            a[1]
+        )
+    };
+    let n = at_limit(&|n: usize| nested(n, &["?b", "?n", "?ib"]));
+    for n in [n - 1, n, n + 1] {
+        edge(&|a: &[&str]| nested(n, a));
+    }
+    let last = |n: usize, a: &[&str]| {
+        format!(
+            "{select} {{ BIND(1 AS ?g) }} GROUP BY ?g HAVING (?g = 1) (isBlank({})) ({plain} = 1) ({plain} = 1) ({plain}{} = 1)",
+            a[0],
+            " + 0".repeat(n),
+            plain = a[1]
+        )
+    };
+    let n = at_limit(&|n: usize| last(n, &["?b", "?n"]));
+    for n in [n, n + 1] {
+        edge(&|a: &[&str]| last(n, a));
+    }
+    for terms in limit - 28..=limit + 1 {
+        let sum = vec!["1"; terms].join(" + ");
+        let query = |having: &str| {
+            format!(
+                "SELECT ?g (BNODE() AS ?b) (1 AS ?n) WHERE {{ BIND({sum} AS ?g) }} GROUP BY ?g HAVING ({having})"
+            )
+        };
+        cases.push(AliasQuery {
+            text: query("isBlank(?b) && ?n = 1"),
+            written: query("isBlank(BNODE()) && 1 = 1"),
+            compared: true,
+            drawn: vec!["b".to_owned()],
+        });
+    }
+    for length in [1, 2, 8, 64] {
+        let chain: String = (1..=length)
+            .map(|i| format!(" (?y{} AS ?y{i})", i - 1))
+            .collect();
+        let query = |having: &str| {
+            format!(
+                "SELECT ?a (STRUUID() AS ?y0){chain} WHERE {{ ?a <{EX}p0> ?b }} GROUP BY ?a HAVING ({having})"
+            )
+        };
+        cases.push(AliasQuery {
+            text: query(&format!("STRLEN(?y{length}) > 0")),
+            written: query("STRLEN(STRUUID()) > 0"),
+            compared: true,
+            drawn: (0..=length).map(|i| format!("y{i}")).collect(),
+        });
+    }
+    let plus = |length: usize| {
+        let chain: String = (1..=length)
+            .map(|i| format!(" (?y{} + 1 AS ?y{i})", i - 1))
+            .collect();
+        let query = |having: &str| {
+            format!(
+                "SELECT ?a (STRLEN(STR(?a)) AS ?y0){chain} WHERE {{ ?a <{EX}p0> ?b }} GROUP BY ?a HAVING ({having})"
+            )
+        };
+        AliasQuery {
+            text: query(&format!("?y{length} > 0")),
+            written: query(&format!("STRLEN(STR(?a)){} > 0", " + 1".repeat(length))),
+            compared: true,
+            drawn: Vec::new(),
+        }
+    };
+    let longest = largest(|length| written_within_the_limit(&plus(length).written));
+    for length in longest - 2..=longest + 2 {
+        cases.push(plus(length));
+    }
+    cases
+}
+
+/// Whether `written` (an [`AliasQuery`]'s) nests within the parser's limit as its algebra
+/// stands: what the rewrite builds of the aliases it writes out.
+fn written_within_the_limit(written: &str) -> bool {
+    use nrese_sparql_syntax::Query;
+    let unlimited = SparqlParser::new().with_max_nesting(usize::MAX);
+    unlimited.parse_query(written).is_ok_and(|query| {
+        let (Query::Select { pattern, .. }
+        | Query::Construct { pattern, .. }
+        | Query::Describe { pattern, .. }
+        | Query::Ask { pattern, .. }) = &query;
+        pattern.depth() <= nrese_sparql_syntax::DEFAULT_MAX_NESTING
+    })
+}
+
+/// A case's answers ([`rows_with_drawn_values`]): the native one, the reference's for its
+/// written form if it is compared, whether it runs natively, and whether its written form
+/// nests within the parser's limit ([`written_within_the_limit`]). A query is read if that
+/// one is, and refused, answering as one row, "error", if not; the reference answers so
+/// too. If `strict`, a query read or refused otherwise is the generator's fault.
+fn alias_answers(
+    snapshot: &nrese_engine::Snapshot,
+    case: &AliasQuery,
+    strict: bool,
+) -> (Vec<String>, Option<Vec<String>>, bool, bool) {
+    let fits = written_within_the_limit(&case.written);
+    let open = has_extremes(&case.text);
+    let (native, natively) = match nrese_sparql::compat::parse_query(&case.text, None) {
+        Ok(query) => {
+            assert!(!strict || fits, "read past the limit: {}", case.text);
+            let answer = evaluate_query(snapshot, &query, &QueryOptions::default());
+            let rows = rows_with_drawn_values(answer, &case.drawn, open);
+            (rows, runs_natively(&query))
+        }
+        Err(error) => {
+            assert!(!strict || !fits, "{error}: {}", case.text);
+            (vec!["error".to_owned()], true)
+        }
+    };
+    let unlimited = SparqlParser::new().with_max_nesting(usize::MAX);
+    let expected = case.compared.then(|| match fits {
+        true => {
+            let query = unlimited.parse_query(&case.written).expect("parsed");
+            let answer = reference(snapshot, &query, &QueryOptions::default());
+            rows_with_drawn_values(answer, &case.drawn, open)
+        }
+        false => vec!["error".to_owned()],
+    });
+    (native, expected, natively, fits)
+}
+
+/// Writes a case to an alias dump: its line and whether its written form nests within the
+/// limit, then its native rows and its reference rows.
+fn dump_alias_case(
+    written: &mut String,
+    id: &str,
+    case: &AliasQuery,
+    fits: bool,
+    native: &[String],
+    expected: Option<&[String]>,
+) {
+    written.push_str(&format!("case {id}\t{}\n", case.text));
+    let within = if fits { "within" } else { "past" };
+    written.push_str(&format!("written\t{within}\n"));
+    for row in native {
+        written.push_str(&format!("native\t{row}\n"));
+    }
+    for row in expected.into_iter().flatten() {
+        written.push_str(&format!("reference\t{row}\n"));
+    }
+}
+
+/// Spec: a `HAVING` that reads `SELECT` aliases answers as the standard answers the query
+/// with each alias written out as the expression it names ([`alias_query`]); drawn values
+/// agree in what the standard decides for them. Queries the reference can't evaluate (a
+/// `SERVICE` beside the group) are answered all the same, and those the native evaluator
+/// refuses (the group counted in an aggregate's `EXISTS`) are read. A query is read exactly
+/// where its aliases written out nest within the parser's limit, and refused where they nest
+/// past it ([`alias_answers`]). Each query is also padded ([`Pad`]) to exactly the parser's
+/// limit, where it is answered as the reference answers it if written out it nests within
+/// the limit, and refused if not, and one past it, where it is refused. Then the edges
+/// ([`alias_queries_at_the_edges`]), the same way.
+/// With `NRESE_ALIAS_DUMP=<file>`, each query's answers, and the reference's, are written
+/// there instead of compared, for a comparison with another build's. The queries run on a
+/// thread as large as the long chains' test gives them: what the server's stack holds is
+/// the depth tests' to show.
+#[test]
+fn grouped_queries_with_aliases_answer_as_the_reference() {
+    let stack = if cfg!(debug_assertions) {
+        16 << 20
+    } else {
+        2 << 20
+    };
+    let run = std::thread::Builder::new()
+        .stack_size(stack)
+        .spawn(grouped_queries_with_aliases)
+        .expect("a thread")
+        .join();
+    if let Err(panic) = run {
+        std::panic::resume_unwind(panic);
+    }
+}
+
+/// [`grouped_queries_with_aliases_answer_as_the_reference`], on its thread.
+fn grouped_queries_with_aliases() {
+    use nrese_engine::vector::{DATATYPE, lexical};
+    let parser = SparqlParser::new();
+    let mut rng = Rng::seeded(20_261_206);
+    let dump = std::env::var_os("NRESE_ALIAS_DUMP").map(PathBuf::from);
+    let mut written = String::new();
+    let (mut answered, mut compared, mut drawing, mut with_solutions, mut fallbacks) =
+        (0, 0, 0, 0, 0);
+    let covered = |compared: usize, drawing: usize, with_solutions: usize, fallbacks: usize| {
+        with_solutions * 4 > compared && drawing * 4 > compared && fallbacks * 5 < compared
+    };
+    let datasets = cases(40, 400);
+    for dataset_case in 0.. {
+        if !draws_on(
+            dataset_case,
+            datasets,
+            covered(compared, drawing, with_solutions, fallbacks),
+        ) {
+            break;
+        }
+        let engine = Engine::new(EngineConfig::default()).unwrap();
+        let mut tx = engine.transaction();
+        for quad in random_dataset(&mut rng) {
+            tx.insert(quad.as_ref());
+        }
+        for item in 0..6 {
+            let vector = [rng.below(5) as f32, rng.below(5) as f32];
+            tx.insert(
+                Quad::new(
+                    ex(&format!("e{item}")),
+                    ex("embedding"),
+                    Literal::new_typed_literal(
+                        lexical(&vector),
+                        NamedNode::new_unchecked(DATATYPE),
+                    ),
+                    GraphName::DefaultGraph,
+                )
+                .as_ref(),
+            );
+        }
+        tx.commit().unwrap();
+        let snapshot = engine.snapshot();
+        for query_case in 0..25 {
+            let drawn_from = rng.0;
+            let case = alias_query(&mut rng);
+            let (native, expected, natively, fits) = alias_answers(&snapshot, &case, true);
+            answered += 1;
+            let id = format!("{dataset_case}.{query_case}");
+            if dump.is_some() {
+                dump_alias_case(&mut written, &id, &case, fits, &native, expected.as_deref());
+            } else if let Some(expected) = &expected {
+                let context = format!("dataset {dataset_case}, query {query_case}: {}", case.text);
+                assert_same_rows(&native, expected, &context);
+            }
+            // The same query padded to the parser's limit, and one past it.
+            let padded = |terms: usize| {
+                let pad = Pad {
+                    at: query_case,
+                    terms,
+                };
+                alias_query_padded(&mut Rng(drawn_from), Some(pad))
+            };
+            let terms = largest(|terms| parser.parse_query(&padded(terms).text).is_ok());
+            assert!(terms > 0, "no pad fits: {}", padded(1).text);
+            let at_limit = padded(terms);
+            let past = AliasQuery {
+                compared: false,
+                ..padded(terms + 1)
+            };
+            // Read or refused otherwise at the limit: the test fails, or the dump shows it.
+            let strict = dump.is_none();
+            let (native, expected, _, fits) = alias_answers(&snapshot, &at_limit, strict);
+            let (refused, _, _, past_fits) = alias_answers(&snapshot, &past, false);
+            answered += 2;
+            if dump.is_some() {
+                let limit = format!("{id}.limit");
+                dump_alias_case(
+                    &mut written,
+                    &limit,
+                    &at_limit,
+                    fits,
+                    &native,
+                    expected.as_deref(),
+                );
+                let past_id = format!("{id}.past");
+                dump_alias_case(&mut written, &past_id, &past, past_fits, &refused, None);
+            } else {
+                if let Some(expected) = &expected {
+                    let context = format!("query {id} at the limit: {}", at_limit.text);
+                    assert_same_rows(&native, expected, &context);
+                }
+                assert_eq!(
+                    refused,
+                    ["error"],
+                    "query {id} past the limit: {}",
+                    past.text
+                );
+            }
+            if let Some(expected) = expected {
+                compared += 1;
+                fallbacks += usize::from(!natively);
+                let draws = ["UUID()", "BNODE(", "RAND()"];
+                drawing += usize::from(draws.iter().any(|call| case.text.contains(call)));
+                with_solutions += usize::from(!expected.is_empty() && expected[0] != "error");
+            }
+        }
+    }
+    // The edges the generator doesn't reach, on a dataset of their own.
+    let engine = Engine::new(EngineConfig::default()).unwrap();
+    let mut tx = engine.transaction();
+    for (s, o) in [("e0", "e1"), ("e1", "e2"), ("e0", "e2")] {
+        tx.insert(Quad::new(ex(s), ex("p0"), ex(o), GraphName::DefaultGraph).as_ref());
+    }
+    tx.commit().unwrap();
+    let snapshot = engine.snapshot();
+    for (edge, case) in alias_queries_at_the_edges().iter().enumerate() {
+        let (native, expected, _, fits) = alias_answers(&snapshot, case, false);
+        let expected = expected.expect("compared");
+        answered += 1;
+        if dump.is_some() {
+            dump_alias_case(
+                &mut written,
+                &format!("edge.{edge}"),
+                case,
+                fits,
+                &native,
+                Some(&expected),
+            );
+        } else {
+            assert_same_rows(&native, &expected, &format!("edge {edge}: {}", case.text));
+        }
+    }
+    if let Some(dump) = dump {
+        std::fs::write(&dump, written).unwrap();
+    }
+    println!(
+        "{answered} answered, {compared} compared with the reference, {drawing} of them drawing"
+    );
+    assert!(
+        covered(compared, drawing, with_solutions, fallbacks),
+        "{answered} answered, {compared} compared, {drawing} drawing, {with_solutions} with solutions, {fallbacks} not native"
     );
 }
 
