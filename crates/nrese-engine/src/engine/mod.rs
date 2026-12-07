@@ -65,7 +65,7 @@ use parking_lot::{Condvar, Mutex, MutexGuard, RwLock};
 use crate::durability::codec::CommitRecord;
 use crate::durability::{DurabilityConfig, Durable, checkpoint};
 use crate::error::{EngineError, EngineResult};
-use crate::index::compaction::merge_runs;
+use crate::index::compaction::{Build, merge_runs_within};
 use crate::index::run::Run;
 use crate::index::{CompactionPolicy, IndexVersion, Layout};
 use crate::quad::{EncodedQuad, EncodedTriple};
@@ -463,8 +463,13 @@ struct Versions {
     merging: Mutex<bool>,
     merged: Condvar,
     policy: CompactionPolicy,
+    /// `budgets.compaction_memory`.
+    compaction_memory: Option<u64>,
     /// Merges published.
     compactions: AtomicU64,
+    /// Merges below the floor and the latest one's floor ([`EngineStats`]), under one lock:
+    /// a reading never pairs a count with an earlier merge's floor.
+    below_floor: Mutex<(u64, u64)>,
 }
 
 impl Versions {
@@ -537,7 +542,12 @@ impl Versions {
                 return CompactionOutcome::Deferred;
             };
             let runs = version.stack(stack).runs();
-            let merged = merge_runs(&runs[plan.window.clone()]);
+            let (merged, build) =
+                merge_runs_within(&runs[plan.window.clone()], self.compaction_memory);
+            if let Build::BelowFloor { floor } = build {
+                let mut below_floor = self.below_floor.lock();
+                *below_floor = (below_floor.0 + 1, floor.unwrap_or(u64::MAX));
+            }
             let slot = self.compaction_slot.lock();
             self.publish(|current| {
                 let index = current.stack(stack);
@@ -1149,6 +1159,7 @@ impl Engine {
             dir.as_ref(),
             &dictionary,
             &config.compaction,
+            config.compaction_memory,
             config.durability,
             None,
         )?;
@@ -1195,7 +1206,9 @@ impl Engine {
                 merging: Mutex::new(false),
                 merged: Condvar::new(),
                 policy: config.compaction,
+                compaction_memory: config.compaction_memory,
                 compactions: AtomicU64::new(0),
+                below_floor: Mutex::new((0, 0)),
             },
             durable,
             wants_compaction: AtomicBool::new(false),
@@ -1503,6 +1516,8 @@ impl Engine {
 
     pub fn stats(&self) -> EngineStats {
         let version = self.inner.shared.versions.load();
+        let (compactions_below_floor, compaction_floor_bytes) =
+            *self.inner.shared.versions.below_floor.lock();
         EngineStats {
             revision: version.revision,
             quads: version.asserted.len(),
@@ -1531,9 +1546,9 @@ impl Engine {
                 .compactions
                 .load(Ordering::Relaxed),
             checkpoints: self.inner.shared.checkpoints.load(Ordering::Relaxed),
-            compaction_memory: None,
-            compactions_below_floor: 0,
-            compaction_floor_bytes: 0,
+            compaction_memory: self.inner.shared.versions.compaction_memory,
+            compactions_below_floor,
+            compaction_floor_bytes,
         }
     }
 }

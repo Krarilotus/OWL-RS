@@ -55,10 +55,21 @@ pub struct ReadyResponse {
     pub compaction: Option<String>,
 }
 
-/// Stub for the tests of `compaction`: nothing behind it yet.
-#[cfg(test)]
-fn compaction_status(_stats: &nrese_engine::EngineStats) -> Option<String> {
-    None
+/// `compaction` of the status document: where a merge of index runs since the start (in a
+/// commit, in the background or asked for) found `budgets.compaction_memory` below its
+/// floor, the latest one's floor and the setting.
+fn compaction_status(stats: &nrese_store::EngineStats) -> Option<String> {
+    let memory = stats.compaction_memory?;
+    let floor = match stats.compaction_floor_bytes {
+        u64::MAX => "more than can be stated".to_owned(),
+        floor => format!("{floor} bytes"),
+    };
+    (stats.compactions_below_floor > 0).then(|| {
+        format!(
+            "below the floor (one order needs {floor} by a conservative planning bound; \
+             budgets.compaction_memory is {memory} bytes)"
+        )
+    })
 }
 
 /// The SHACL commit gate's state (`shacl.gate`, `shacl.gate_severity`) and the shapes it
@@ -311,7 +322,7 @@ pub fn build_ready_response(
             }),
         shacl: publication.shacl.into(),
         degraded: state.degraded(diverged.as_deref()),
-        compaction: None,
+        compaction: compaction_status(&state.store().engine_stats()),
     })
 }
 

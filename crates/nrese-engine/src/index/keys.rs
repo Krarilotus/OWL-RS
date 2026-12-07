@@ -333,8 +333,10 @@ unsafe impl Plain for Key {}
 /// Serialised size of a [`Header`] in format 5.
 const HEADER_BYTES_V5: usize = 8 + 32 + 4 + 8 + 16;
 /// Serialised size of a [`Header`] since format 6: its in-memory image, padding included.
-const HEADER_BYTES: usize = size_of::<Header>();
+pub(crate) const HEADER_BYTES: usize = size_of::<Header>();
 const _: () = assert!(HEADER_BYTES == HEADER_BYTES_V5 + 4);
+/// What packed keys keep per block beside its data: its header and its first key.
+pub(crate) const BLOCK_META_BYTES: usize = HEADER_BYTES + size_of::<Key>();
 
 /// Arrays at least this long are packed in parallel.
 const PARALLEL_PACK: usize = 1 << 16;
@@ -473,6 +475,150 @@ impl Packer {
         // One spare word, so reads never cross the end; reserved exactly, as it is the last.
         self.data.reserve_exact(1);
         self.data.push(0);
+        PackedKeys {
+            len: self.len,
+            headers: Storage::Owned(self.headers.into_boxed_slice()),
+            firsts: Storage::Owned(self.firsts.into_boxed_slice()),
+            data: Storage::Owned(self.data.into_boxed_slice()),
+        }
+    }
+}
+
+/// The first of two passes over keys that arrive in sorted order: it sizes their blocks,
+/// and [`Filler`], the second, packs them. Together they make the [`PackedKeys`] a
+/// [`Packer`] makes, byte for byte, with the data allocated once at its exact size. The
+/// headers and first keys are reserved for all the keys the passes may see and never grow;
+/// they are shrunk to the blocks at the end. A chunk is planned and packed as a [`Packer`]
+/// packs it, in parallel where it does.
+pub(crate) struct Sizer {
+    encoding: IndexEncoding,
+    len: usize,
+    chunk: Vec<Key>,
+    headers: Vec<Header>,
+    firsts: Vec<Key>,
+    words: usize,
+}
+
+impl Sizer {
+    /// For at most `keys` keys, in `encoding`.
+    pub(crate) fn new(keys: usize, encoding: IndexEncoding) -> Self {
+        Self {
+            encoding,
+            len: 0,
+            chunk: Vec::with_capacity(keys.min(CHUNK)),
+            headers: Vec::with_capacity(keys.div_ceil(BLOCK)),
+            firsts: Vec::with_capacity(keys.div_ceil(BLOCK)),
+            words: 0,
+        }
+    }
+
+    /// Adds `key`, greater than the keys before it.
+    pub(crate) fn push(&mut self, key: Key) {
+        debug_assert!(
+            self.chunk.last().is_none_or(|last| *last < key),
+            "keys must be sorted"
+        );
+        self.chunk.push(key);
+        self.len += 1;
+        if self.chunk.len() == CHUNK {
+            self.size_chunk(true);
+        }
+    }
+
+    fn size_chunk(&mut self, parallel: bool) {
+        self.words = plan_blocks(
+            &self.chunk,
+            self.encoding,
+            parallel,
+            &mut self.headers,
+            &mut self.firsts,
+            self.words,
+        );
+        self.chunk.clear();
+    }
+
+    /// The second pass over the same keys, their data allocated: zeroed, exactly as long
+    /// as their blocks' and the spare word.
+    pub(crate) fn finish(mut self) -> Filler {
+        if !self.chunk.is_empty() {
+            let parallel = self.len > self.chunk.len();
+            self.size_chunk(parallel);
+        }
+        Filler {
+            data: vec![0; self.words + 1],
+            len: self.len,
+            chunk: self.chunk,
+            headers: self.headers,
+            firsts: self.firsts,
+            at: 0,
+            block: 0,
+        }
+    }
+}
+
+/// The second pass of a two-pass packing ([`Sizer`]).
+pub(crate) struct Filler {
+    len: usize,
+    chunk: Vec<Key>,
+    headers: Vec<Header>,
+    firsts: Vec<Key>,
+    data: Vec<u64>,
+    /// Keys pushed so far.
+    at: usize,
+    /// The first block of the chunk.
+    block: usize,
+}
+
+impl Filler {
+    /// The keys the first pass saw, which this one must see again.
+    pub(crate) fn keys(&self) -> usize {
+        self.len
+    }
+
+    /// Adds `key`, the next of the keys the first pass saw.
+    pub(crate) fn push(&mut self, key: Key) {
+        self.chunk.push(key);
+        self.at += 1;
+        if self.chunk.len() == CHUNK {
+            self.fill_chunk(true);
+        }
+    }
+
+    fn fill_chunk(&mut self, parallel: bool) {
+        let blocks = self.chunk.len().div_ceil(BLOCK);
+        let end_block = self.block + blocks;
+        assert!(
+            end_block <= self.headers.len() && self.chunk[0] == self.firsts[self.block],
+            "the second pass sees other keys than the first"
+        );
+        let start = self.headers[self.block].offset as usize;
+        let end = self
+            .headers
+            .get(end_block)
+            .map_or(self.data.len() - 1, |next| next.offset as usize);
+        pack_blocks(
+            &self.chunk,
+            &self.headers[self.block..end_block],
+            &mut self.data[start..end],
+            parallel,
+        );
+        self.block = end_block;
+        self.chunk.clear();
+    }
+
+    /// The packed keys: the last chunk packed, the chunk freed, the headers and first keys
+    /// shrunk to the blocks.
+    pub(crate) fn finish(mut self) -> PackedKeys {
+        if !self.chunk.is_empty() {
+            let parallel = self.at > self.chunk.len();
+            self.fill_chunk(parallel);
+        }
+        assert_eq!(
+            (self.at, self.block),
+            (self.len, self.headers.len()),
+            "the second pass sees other keys than the first"
+        );
+        drop(self.chunk);
         PackedKeys {
             len: self.len,
             headers: Storage::Owned(self.headers.into_boxed_slice()),

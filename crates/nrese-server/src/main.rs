@@ -283,12 +283,13 @@ async fn run() -> Result<()> {
         return Ok(());
     }
     if let CliCommand::Restore(restore) = &cli.command {
-        let (manifest, revision, report) = nrese_store::restore_until(
+        let (manifest, revision, report) = nrese_store::restore_until_within(
             &restore.backup,
             &config.store.data_dir,
             &restore.wal,
             restore.until_revision,
             restore.until_time,
+            config.store.compaction_memory(),
         )
         .with_context(|| format!("restoring {}", restore.backup.display()))?;
         tracing::info!(
