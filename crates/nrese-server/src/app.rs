@@ -30,21 +30,7 @@ pub fn build_app(state: AppState) -> Router {
         // its response carries.
         .layer(axum::middleware::map_response(problems))
         .layer(SetRequestIdLayer::x_request_id(MakeRequestUuid))
-        .layer(axum::middleware::map_request(text_request_id))
         .layer(TraceLayer::new_for_http())
-}
-
-/// A client's request id is taken only as visible text, which a problem document can carry;
-/// any other is dropped, and the request gets the server's own id.
-async fn text_request_id(mut request: axum::extract::Request) -> axum::extract::Request {
-    let headers = request.headers_mut();
-    if headers
-        .get("x-request-id")
-        .is_some_and(|id| id.to_str().is_err())
-    {
-        headers.remove("x-request-id");
-    }
-    request
 }
 
 /// Whether a request for `path` is the default repository's: not another repository's
@@ -295,7 +281,8 @@ mod tests {
     }
 
     /// An error's problem document carries the id its response carries in `x-request-id`,
-    /// whatever id the client sent: one of visible text, or one holding a byte outside it.
+    /// whatever id the client sent: one of ASCII text, which is kept as sent, or one holding a
+    /// byte from 0x80 up, which the answer replaces with the server's own.
     #[tokio::test]
     async fn an_error_document_carries_the_id_its_response_carries() {
         // (guard, sent id): an id of visible text was carried already.
@@ -328,6 +315,10 @@ mod tests {
                 panic!("{case}: the response's id isn't text: {header:?}");
             };
             assert_eq!(document["request_id"], header.as_str(), "{case}");
+            // A client's id of text is the one carried, as sent.
+            if let Ok(sent) = std::str::from_utf8(sent).map(str::to_owned) {
+                assert_eq!(header, sent, "{case}");
+            }
         }
     }
 
