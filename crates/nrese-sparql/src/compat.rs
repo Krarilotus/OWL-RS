@@ -5,8 +5,11 @@
 //! **`HAVING` on a `SELECT` alias.** `SELECT (SUM(?x) AS ?total) … HAVING (?total > 0)`:
 //! in the standard, `HAVING` is evaluated before the `SELECT` expressions, so `?total` is
 //! unbound there and no group passes. Jena and QLever read the alias as its expression,
-//! and queries in the wild rely on it. [`parse_query`] replaces such a
-//! variable in `HAVING` by the expression it names.
+//! and queries in the wild rely on it. [`parse_query`] writes each alias the `HAVING`
+//! reads out as the expression it names, at each mention, each alias in that written out
+//! in turn: the `HAVING` evaluates what it would evaluate written so, where it would. A
+//! `HAVING` whose aliases written out would nest deeper than a parse allows is refused, and
+//! so is one a charged parse has no room for, before anything is written out.
 //!
 //! **Blazegraph's query hints.** `hint:Query hint:optimizer "None" .` and the like
 //! (namespace `http://www.bigdata.com/queryHints#`) are triple patterns that tell
@@ -26,13 +29,16 @@
 //! default graph's access rules. [`graph_named`] is that one resolution.
 
 use std::collections::HashMap;
+use std::hash::{Hash, Hasher};
 
 use nrese_rdf::charge::{Charge, Refused};
 use nrese_rdf::{GraphNameRef, NamedNode, Variable};
-use nrese_sparql_syntax::algebra::{Expression, GraphPattern, OrderExpression};
+use nrese_sparql_syntax::algebra::{
+    Expression, GraphPattern, OrderExpression, PropertyPathExpression,
+};
 use nrese_sparql_syntax::term::{NamedNodePattern, TermPattern, TriplePattern};
 use nrese_sparql_syntax::visit::Node;
-use nrese_sparql_syntax::{Query, SparqlParser, SparqlSyntaxError};
+use nrese_sparql_syntax::{DEFAULT_MAX_NESTING, Query, SparqlParser, SparqlSyntaxError};
 
 /// Jena's and Fuseki's name for the default graph (module docs).
 pub const JENA_DEFAULT_GRAPH: &str = "urn:x-arq:DefaultGraph";
@@ -65,7 +71,7 @@ pub fn parse_query(
 }
 
 /// [`parse_query`] of a request's text, what the parse holds charged to `charge`
-/// ([`SparqlParser::charged`]).
+/// ([`SparqlParser::charged`]), the rewrites' bindings included.
 pub fn parse_query_charged(
     text: &str,
     prefixes: Option<&std::collections::BTreeMap<String, String>>,
@@ -99,8 +105,34 @@ fn parse_query_by(
     | Query::Construct { pattern, .. }
     | Query::Describe { pattern, .. }
     | Query::Ask { pattern, .. }) = &mut query;
-    having_aliases(pattern, charge).map_err(SparqlSyntaxError::refused)?;
+    let read = match written_high(pattern, charge).map_err(Unwritten::into_error)? {
+        depth if depth > DEFAULT_MAX_NESTING => Err(Unwritten::Nested),
+        _ => having_aliases(pattern, false, charge),
+    };
+    read.map_err(Unwritten::into_error)?;
     Ok(query)
+}
+
+/// Why a rewrite is not made: its charge refused it, or the aliases it would write out nest
+/// deeper than a parse allows (the parser read the query, so nothing else does).
+enum Unwritten {
+    Refused(Refused),
+    Nested,
+}
+
+impl From<Refused> for Unwritten {
+    fn from(refused: Refused) -> Self {
+        Self::Refused(refused)
+    }
+}
+
+impl Unwritten {
+    fn into_error(self) -> SparqlSyntaxError {
+        match self {
+            Self::Refused(refused) => SparqlSyntaxError::refused(refused),
+            Self::Nested => SparqlSyntaxError::aliases_nested(DEFAULT_MAX_NESTING),
+        }
+    }
 }
 
 /// Blazegraph's query hints' namespace.
@@ -114,12 +146,17 @@ fn is_hint(triple: &TriplePattern) -> bool {
         || matches!(&triple.subject, TermPattern::NamedNode(s) if in_hints(s.as_str()))
 }
 
-/// The `HAVING` expression under a chain of `SELECT` expressions, which are collected
-/// into `aliases` on the way down. A trailing `VALUES` sits between the two.
+/// The `HAVING` under a chain of `SELECT` expressions, as the filter on its group, with the
+/// aliases collected into `aliases` on the way down. A trailing `VALUES` sits between the
+/// two.
 fn having_under<'a>(
     pattern: &'a mut GraphPattern,
     aliases: &mut Vec<(Variable, Expression)>,
-) -> Option<&'a mut Expression> {
+) -> Option<&'a mut GraphPattern> {
+    if matches!(pattern, GraphPattern::Filter { inner, .. } if matches!(**inner, GraphPattern::Group { .. }))
+    {
+        return Some(pattern);
+    }
     match pattern {
         // The outermost first, as a chain of them would be walked.
         GraphPattern::Extend { inner, bindings } => {
@@ -130,78 +167,238 @@ fn having_under<'a>(
             [left, GraphPattern::Values { .. }] => having_under(left, aliases),
             _ => None,
         },
-        GraphPattern::Filter { expr, inner } if matches!(**inner, GraphPattern::Group { .. }) => {
-            Some(expr)
-        }
         _ => None,
     }
 }
 
-/// Rewrites every `HAVING` in `pattern` (subqueries included) that names `SELECT` aliases,
-/// and drops query hints from its basic graph patterns. What a rewrite writes out is charged
-/// to `charge` before it is written.
-fn having_aliases(pattern: &mut GraphPattern, charge: Charged<'_>) -> Result<(), Refused> {
-    if matches!(pattern, GraphPattern::Extend { .. }) {
-        let mut aliases = Vec::new();
-        if let Some(having) = having_under(pattern, &mut aliases) {
-            // Innermost first: an alias may use the ones defined before it. (The parser
-            // in use rejects that next to aggregates; the standard allows it.) Each alias
-            // written out weighs what it reads written out: weighed in that order, unbuilt.
-            if let Some(charge) = charge {
-                let mut sizes: HashMap<&Variable, usize> = HashMap::new();
-                for (variable, expression) in aliases.iter().rev() {
-                    sizes.insert(variable, written_out(expression, &sizes));
+/// How deep `pattern` nests as [`GraphPattern::depth`] counts it, with each `HAVING` in it
+/// (subqueries and `EXISTS` included) read as [`write_aliases`] writes it: each alias it
+/// reads written out at each mention, each alias in that written out in turn. A group's
+/// aggregates, which the rewrite leaves as they are, are read as they stand, a `HAVING` in
+/// them too. That is what the parser read, with what is written out, and all the rewrite
+/// builds; a query that would nest deeper than a parse allows is refused before anything
+/// is rewritten. Read, not changed, and walked by recursion as deep as the parser built it
+/// ([`each_read`]): an alias written out is weighed once, and each mention of it counted as
+/// that.
+fn written_high(pattern: &GraphPattern, charge: Charged<'_>) -> Result<usize, Unwritten> {
+    if let Some(having) = having_of(pattern) {
+        return chain_high(pattern, having, charge);
+    }
+    let mut high = match pattern {
+        GraphPattern::Path { path, .. } => path_high(path),
+        _ => 0,
+    };
+    let mut failed = None;
+    pattern.each_child(|child| {
+        if failed.is_some() {
+            return;
+        }
+        let under = match child {
+            Node::Pattern(pattern) => written_high(pattern, charge),
+            // A group's aggregates are left as the parser read them (`having_aliases`).
+            Node::Expression(expression) if matches!(pattern, GraphPattern::Group { .. }) => {
+                Ok(Tally::of(expression).high)
+            }
+            Node::Expression(expression) => {
+                Weight::written(expression, &|_| None, &mut |e| exists_written(e, charge))
+                    .map(|weight| weight.high)
+            }
+        };
+        match under {
+            Ok(under) => high = high.max(under),
+            Err(unwritten) => failed = Some(unwritten),
+        }
+    });
+    match failed {
+        Some(unwritten) => Err(unwritten),
+        None => Ok(high.saturating_add(1)),
+    }
+}
+
+/// An `EXISTS` as [`written_high`] weighs it: how deep it nests, each `HAVING` in it read as
+/// [`write_aliases`] writes it. What it holds is not weighed there.
+fn exists_written(expression: &Expression, charge: Charged<'_>) -> Result<Weight, Unwritten> {
+    let Expression::Exists(pattern) = expression else {
+        unreachable!("an EXISTS")
+    };
+    let high = written_high(pattern, charge)?.saturating_add(1);
+    Ok(Weight {
+        held: 0,
+        high,
+        plain: high,
+    })
+}
+
+/// [`written_high`] of a chain of `SELECT` expressions at `pattern` down to its `having`,
+/// and of what is under it. Where the `HAVING` reads an alias, what it reads is weighed
+/// once ([`Reading`]): the aliases' heights as they stand serve their own places in the
+/// chain, and their heights written out the `HAVING`'s mentions. That is charged to
+/// `charge` while it is held ([`reading_weight`]).
+fn chain_high(
+    pattern: &GraphPattern,
+    having: &Expression,
+    charge: Charged<'_>,
+) -> Result<usize, Unwritten> {
+    let mut exists = |e: &Expression| exists_written(e, charge);
+    let read = reads_an_alias(pattern, having);
+    let weighing = match (charge, read) {
+        (Some(charge), true) => {
+            let weight = reading_weight(pattern, false);
+            charge.take(weight)?;
+            weight
+        }
+        _ => 0,
+    };
+    let aliases = match read {
+        true => chain_aliases(pattern),
+        false => Vec::new(),
+    };
+    let walked = chain_above_group(pattern, having, read, &aliases, &mut exists);
+    drop(aliases);
+    if let Some(charge) = charge {
+        charge.release(weighing);
+    }
+    let (high, under, group) = walked?;
+    let group = written_high(group, charge)?;
+    Ok(high.max(under.saturating_add(group)))
+}
+
+/// [`chain_high`] of the chain at `pattern` without its group: how deep the chain and its
+/// `HAVING` nest, and the group and how many levels under `pattern` it is. `aliases`: the
+/// chain's ([`chain_aliases`]) if the `HAVING` reads one (`read`); `exists` weighs an
+/// `EXISTS` ([`exists_written`]).
+fn chain_above_group<'p>(
+    pattern: &'p GraphPattern,
+    having: &Expression,
+    read: bool,
+    aliases: &[(&Variable, &Expression)],
+    exists: &mut dyn FnMut(&Expression) -> Result<Weight, Unwritten>,
+) -> Result<(usize, usize, &'p GraphPattern), Unwritten> {
+    let reading = match read {
+        true => Reading::of(having, aliases, exists)?,
+        false => None,
+    };
+    let having_high = match &reading {
+        Some(reading) => Weight::written(having, &|v| reading.mention(v), exists)?.high,
+        None => Weight::written(having, &|_| None, exists)?.high,
+    };
+    // Each node of the chain `d` levels under `pattern`, its aliases and the HAVING under it;
+    // the aliases are numbered in the order they are defined, the innermost first.
+    let mut high = 0usize;
+    let mut at = pattern;
+    let mut next = reading.as_ref().map_or(0, |reading| reading.out.len());
+    let mut d = 0;
+    loop {
+        high = high.max(d + 1);
+        match at {
+            GraphPattern::Extend { inner, bindings } => {
+                next = next.saturating_sub(bindings.len());
+                for (m, (_, expression)) in bindings.iter().enumerate() {
+                    let plain = match &reading {
+                        Some(reading) => reading.out[next + m].plain,
+                        None => Weight::written(expression, &|_| None, exists)?.plain,
+                    };
+                    high = high.max(d + 1 + plain);
                 }
-                let written = written_out(having, &sizes);
-                charge.take(sizes.into_values().fold(written, usize::saturating_add))?;
+                at = inner;
             }
-            let mut resolved: HashMap<Variable, Expression> = HashMap::new();
-            for (variable, expression) in aliases.into_iter().rev() {
-                let expression = substitute(&expression, &resolved);
-                resolved.insert(variable, expression);
+            GraphPattern::Join { inputs } => match inputs.as_slice() {
+                [left, GraphPattern::Values { .. }] => {
+                    high = high.max(d + 2);
+                    at = left;
+                }
+                _ => unreachable!("a chain down to its HAVING (having_of)"),
+            },
+            GraphPattern::Filter { inner, .. } => {
+                return Ok((high.max(d + 1 + having_high), d + 1, &**inner));
             }
-            *having = substitute(having, &resolved);
+            _ => unreachable!("a chain down to its HAVING (having_of)"),
+        }
+        d += 1;
+    }
+}
+
+/// The `SELECT` aliases along the chain at `pattern` down to its `HAVING`, in the order they
+/// are defined, as [`having_under`] collects them.
+fn chain_aliases(pattern: &GraphPattern) -> Vec<(&Variable, &Expression)> {
+    let mut aliases = Vec::new();
+    let mut at = pattern;
+    loop {
+        match at {
+            GraphPattern::Extend { inner, bindings } => {
+                aliases.extend(bindings.iter().rev().map(|(v, e)| (v, e)));
+                at = inner;
+            }
+            GraphPattern::Join { inputs } => match inputs.as_slice() {
+                [left, GraphPattern::Values { .. }] => at = left,
+                _ => break,
+            },
+            _ => break,
         }
     }
+    aliases.reverse();
+    aliases
+}
+
+/// Rewrites every `HAVING` in `pattern` (subqueries included) that reads `SELECT` aliases
+/// ([`write_aliases`]), and drops query hints from its basic graph patterns. A `HAVING` that
+/// reads none is left as it is, and nothing is charged for it ([`reads_an_alias`]). Each
+/// `HAVING` is rewritten after what is in it; how deep the query nests read so was weighed
+/// before any of it ([`written_high`]). `chained`: `pattern` continues a chain of `SELECT`
+/// expressions above it, whose `HAVING` the chain's first is to rewrite.
+fn having_aliases(
+    pattern: &mut GraphPattern,
+    chained: bool,
+    charge: Charged<'_>,
+) -> Result<(), Unwritten> {
+    let (rewrite, chained) = match having_of(pattern) {
+        Some(having) => (!chained && reads_an_alias(pattern, having), true),
+        None => (false, chained),
+    };
     match pattern {
         GraphPattern::Bgp { patterns } => patterns.retain(|triple| !is_hint(triple)),
         GraphPattern::Path { .. } | GraphPattern::Values { .. } => {}
-        GraphPattern::Join { inputs } | GraphPattern::Union { inputs } => {
+        GraphPattern::Join { inputs } => {
             for input in inputs {
-                having_aliases(input, charge)?;
+                having_aliases(input, chained, charge)?;
+            }
+        }
+        GraphPattern::Union { inputs } => {
+            for input in inputs {
+                having_aliases(input, false, charge)?;
             }
         }
         GraphPattern::Minus { left, right } | GraphPattern::Lateral { left, right } => {
-            having_aliases(left, charge)?;
-            having_aliases(right, charge)?;
+            having_aliases(left, false, charge)?;
+            having_aliases(right, false, charge)?;
         }
         GraphPattern::LeftJoin {
             left,
             right,
             expression,
         } => {
-            having_aliases(left, charge)?;
-            having_aliases(right, charge)?;
+            having_aliases(left, false, charge)?;
+            having_aliases(right, false, charge)?;
             if let Some(expression) = expression {
                 in_expression(expression, charge)?;
             }
         }
         GraphPattern::Filter { expr, inner } => {
             in_expression(expr, charge)?;
-            having_aliases(inner, charge)?;
+            having_aliases(inner, false, charge)?;
         }
         GraphPattern::Extend { inner, bindings } => {
             for (_, expression) in bindings {
                 in_expression(expression, charge)?;
             }
-            having_aliases(inner, charge)?;
+            having_aliases(inner, chained, charge)?;
         }
         GraphPattern::OrderBy { inner, expression } => {
             for order in expression {
                 let (OrderExpression::Asc(e) | OrderExpression::Desc(e)) = order;
                 in_expression(e, charge)?;
             }
-            having_aliases(inner, charge)?;
+            having_aliases(inner, false, charge)?;
         }
         GraphPattern::Graph { inner, .. }
         | GraphPattern::Project { inner, .. }
@@ -209,15 +406,314 @@ fn having_aliases(pattern: &mut GraphPattern, charge: Charged<'_>) -> Result<(),
         | GraphPattern::Reduced { inner }
         | GraphPattern::Slice { inner, .. }
         | GraphPattern::Group { inner, .. }
-        | GraphPattern::Service { inner, .. } => having_aliases(inner, charge)?,
+        | GraphPattern::Service { inner, .. } => having_aliases(inner, false, charge)?,
+    }
+    if rewrite {
+        with_aliases(pattern, charge, |filter, aliases| {
+            write_aliases(filter, aliases, charge)
+        })?;
     }
     Ok(())
 }
 
-/// Rewrites the patterns inside `EXISTS`.
-fn in_expression(expression: &mut Expression, charge: Charged<'_>) -> Result<(), Refused> {
+/// Calls `f` on the filter of the `HAVING` under the chain of `SELECT` expressions at
+/// `pattern` ([`having_under`]) and on the chain's aliases, in the order they are defined:
+/// an alias may use the ones defined before it. (The parser in use rejects that next to
+/// aggregates; the standard allows it.) Reading the aliases is charged to `charge` before
+/// any of it is allocated ([`reading_weight`]) and released once `f` returns, so what stays
+/// charged is what `f` built, charged before it was built.
+fn with_aliases(
+    pattern: &mut GraphPattern,
+    charge: Charged<'_>,
+    f: impl FnOnce(&mut GraphPattern, &[(Variable, Expression)]) -> Result<(), Unwritten>,
+) -> Result<(), Unwritten> {
+    let reading = match (charge, having_of(pattern)) {
+        (Some(_), Some(_)) => reading_weight(pattern, true),
+        _ => 0,
+    };
+    if let Some(charge) = charge {
+        charge.take(reading)?;
+    }
+    let mut aliases = Vec::new();
+    let done = match having_under(pattern, &mut aliases) {
+        Some(filter) => {
+            aliases.reverse();
+            f(filter, &aliases)
+        }
+        None => Ok(()),
+    };
+    drop(aliases);
+    if let Some(charge) = charge {
+        charge.release(reading);
+    }
+    done
+}
+
+/// The `HAVING` under the chain of `SELECT` expressions at `pattern`, found without
+/// allocating ([`having_under`]); `None` if `pattern` isn't such a chain.
+fn having_of(pattern: &GraphPattern) -> Option<&Expression> {
+    let GraphPattern::Extend { .. } = pattern else {
+        return None;
+    };
+    let mut at = pattern;
+    loop {
+        match at {
+            GraphPattern::Extend { inner, .. } => at = &**inner,
+            GraphPattern::Join { inputs } => match inputs.as_slice() {
+                [left, GraphPattern::Values { .. }] => at = left,
+                _ => return None,
+            },
+            GraphPattern::Filter { expr, inner }
+                if matches!(**inner, GraphPattern::Group { .. }) =>
+            {
+                return Some(expr);
+            }
+            _ => return None,
+        }
+    }
+}
+
+/// The `SELECT` aliases along the chain at `pattern` down to its `HAVING`, outermost first,
+/// without allocating.
+fn chain_bindings(pattern: &GraphPattern) -> impl Iterator<Item = &(Variable, Expression)> {
+    let mut at = Some(pattern);
+    let mut bindings: std::slice::Iter<'_, (Variable, Expression)> = [].iter();
+    std::iter::from_fn(move || {
+        loop {
+            if let Some(binding) = bindings.next() {
+                return Some(binding);
+            }
+            match at? {
+                GraphPattern::Extend {
+                    inner,
+                    bindings: here,
+                } => {
+                    bindings = here.iter();
+                    at = Some(&**inner);
+                }
+                GraphPattern::Join { inputs } => {
+                    at = match inputs.as_slice() {
+                        [left, GraphPattern::Values { .. }] => Some(left),
+                        _ => None,
+                    }
+                }
+                _ => at = None,
+            }
+        }
+    })
+}
+
+/// Whether `having` reads one of the `SELECT` aliases along the chain at `pattern`
+/// ([`chain_bindings`]), found without allocating: the aliases' names are hashed into a
+/// table on the stack, a share of them at a time, and each name `having` reads
+/// ([`each_read`]) is looked up there, a hash found checked against that share's names.
+#[inline(never)]
+fn reads_an_alias(pattern: &GraphPattern, having: &Expression) -> bool {
+    const SLOTS: usize = 1 << 10;
+    let hash = |variable: &Variable| {
+        let mut hasher = std::hash::DefaultHasher::new();
+        variable.as_str().hash(&mut hasher);
+        hasher.finish().max(1)
+    };
+    let mut table = [0u64; SLOTS];
+    let mut done = 0;
+    loop {
+        table.fill(0);
+        let share = || {
+            chain_bindings(pattern)
+                .skip(done)
+                .take(SLOTS / 2)
+                .map(|(variable, _)| variable)
+        };
+        let mut taken = 0;
+        for variable in share() {
+            let hashed = hash(variable);
+            let mut slot = hashed as usize % SLOTS;
+            while table[slot] != 0 {
+                slot = (slot + 1) % SLOTS;
+            }
+            table[slot] = hashed;
+            taken += 1;
+        }
+        if taken == 0 {
+            return false;
+        }
+        let found = each_read(having, &mut |variable| {
+            let wanted = hash(variable);
+            let mut slot = wanted as usize % SLOTS;
+            while table[slot] != 0 {
+                if table[slot] == wanted {
+                    return share().any(|alias| alias == variable);
+                }
+                slot = (slot + 1) % SLOTS;
+            }
+            false
+        });
+        if found {
+            return true;
+        }
+        done += taken;
+    }
+}
+
+/// Whether `f` holds for a variable `expression` reads the value of: not that of `BOUND`,
+/// which asks about the variable itself, nor those inside `EXISTS`, which has its own
+/// scope. Walked by recursion, which allocates nothing: the parser bounds how deep the
+/// algebra nests, and the passes over it recurse that deep (ADR-0012).
+fn each_read(expression: &Expression, f: &mut impl FnMut(&Variable) -> bool) -> bool {
     match expression {
-        Expression::Exists(pattern) => having_aliases(pattern, charge)?,
+        Expression::Variable(variable) => f(variable),
+        Expression::Bound(_) | Expression::Exists(_) => false,
+        _ => {
+            let mut found = false;
+            expression.each_child(|child| {
+                if let (false, Node::Expression(child)) = (found, child) {
+                    found = each_read(child, &mut *f);
+                }
+            });
+            found
+        }
+    }
+}
+
+/// What a copy of an expression or a pattern holds, and how deep it nests
+/// ([`GraphPattern::depth`]), walked by recursion, which allocates nothing ([`each_read`]).
+#[derive(Default, Clone, Copy)]
+struct Tally {
+    held: usize,
+    high: usize,
+}
+
+impl Tally {
+    fn of(expression: &Expression) -> Self {
+        Self::of_node(Node::Expression(expression))
+    }
+
+    fn of_node(node: Node<'_>) -> Self {
+        let mut tally = Self::default();
+        tally.high = tally.add(node);
+        tally
+    }
+
+    /// Adds `node` and what is in it; how deep it nests.
+    fn add(&mut self, node: Node<'_>) -> usize {
+        self.held = self.held.saturating_add(node.own_bytes());
+        let mut high = match node {
+            Node::Pattern(GraphPattern::Path { path, .. }) => path_high(path),
+            _ => 0,
+        };
+        match node {
+            Node::Pattern(pattern) => pattern.each_child(|child| high = high.max(self.add(child))),
+            Node::Expression(expression) => {
+                expression.each_child(|child| high = high.max(self.add(child)));
+            }
+        }
+        high.saturating_add(1)
+    }
+}
+
+/// How deep a property path nests, as [`GraphPattern::depth`] counts it.
+fn path_high(path: &PropertyPathExpression) -> usize {
+    1 + match path {
+        PropertyPathExpression::NamedNode(_) | PropertyPathExpression::NegatedPropertySet(_) => 0,
+        PropertyPathExpression::Reverse(p)
+        | PropertyPathExpression::ZeroOrMore(p)
+        | PropertyPathExpression::OneOrMore(p)
+        | PropertyPathExpression::ZeroOrOne(p) => path_high(p),
+        PropertyPathExpression::Sequence(paths) | PropertyPathExpression::Alternative(paths) => {
+            paths.iter().map(path_high).max().unwrap_or(0)
+        }
+    }
+}
+
+/// What an expression written out holds and how deep it nests (`high`), each variable that
+/// `mention` weighs counted as that and each `EXISTS` as `exists` weighs it; and how deep
+/// it nests as it stands (`plain`), each `EXISTS` as `exists` weighs it.
+#[derive(Default, Clone, Copy)]
+struct Weight {
+    held: usize,
+    high: usize,
+    plain: usize,
+}
+
+impl Weight {
+    fn written(
+        expression: &Expression,
+        mention: &dyn Fn(&Variable) -> Option<Self>,
+        exists: &mut dyn FnMut(&Expression) -> Result<Self, Unwritten>,
+    ) -> Result<Self, Unwritten> {
+        match expression {
+            Expression::Variable(variable) => {
+                if let Some(weight) = mention(variable) {
+                    return Ok(Self { plain: 1, ..weight });
+                }
+            }
+            Expression::Exists(_) => return exists(expression),
+            _ => {}
+        }
+        let mut weight = Self {
+            held: Node::Expression(expression).own_bytes(),
+            high: 0,
+            plain: 0,
+        };
+        let mut failed = None;
+        expression.each_child(|child| {
+            if let (true, Node::Expression(child)) = (failed.is_none(), child) {
+                match Self::written(child, mention, &mut *exists) {
+                    Ok(under) => {
+                        weight.held = weight.held.saturating_add(under.held);
+                        weight.high = weight.high.max(under.high);
+                        weight.plain = weight.plain.max(under.plain);
+                    }
+                    Err(unwritten) => failed = Some(unwritten),
+                }
+            }
+        });
+        if let Some(unwritten) = failed {
+            return Err(unwritten);
+        }
+        weight.high = weight.high.saturating_add(1);
+        weight.plain = weight.plain.saturating_add(1);
+        Ok(weight)
+    }
+
+    /// An `EXISTS` copied as it is (`substitute`): what it holds, and how deep it nests.
+    fn copied(expression: &Expression) -> Result<Self, Unwritten> {
+        let tally = Tally::of(expression);
+        Ok(Self {
+            held: tally.held,
+            high: tally.high,
+            plain: tally.high,
+        })
+    }
+}
+
+/// What reading the aliases along the chain at `pattern` takes until they are written out
+/// or weighed, weighed unbuilt: a copy of each ([`having_under`]) if `copied`, else a
+/// reference to each ([`chain_aliases`]), in a list as it grows; and their index, as
+/// hashed, and what each weighs written out ([`Reading`]).
+fn reading_weight(pattern: &GraphPattern, copied: bool) -> usize {
+    use std::mem::size_of;
+    let listed = match copied {
+        true => size_of::<(Variable, Expression)>(),
+        false => size_of::<(&Variable, &Expression)>(),
+    };
+    let per_alias = 2 * listed + 3 * (size_of::<(&Variable, usize)>() + 1) + size_of::<Weight>();
+    chain_bindings(pattern).fold(0usize, |weight, (variable, expression)| {
+        let copy = match copied {
+            true => Tally::of(expression)
+                .held
+                .saturating_add(variable.as_str().len()),
+            false => 0,
+        };
+        weight.saturating_add(copy).saturating_add(per_alias)
+    })
+}
+
+/// Rewrites the patterns inside `EXISTS`.
+fn in_expression(expression: &mut Expression, charge: Charged<'_>) -> Result<(), Unwritten> {
+    match expression {
+        Expression::Exists(pattern) => having_aliases(pattern, false, charge)?,
         Expression::NamedNode(_)
         | Expression::Literal(_)
         | Expression::Variable(_)
@@ -260,31 +756,133 @@ fn in_expression(expression: &mut Expression, charge: Charged<'_>) -> Result<(),
     Ok(())
 }
 
-/// What `expression` takes with each variable of `sizes` written out as what `sizes` gives
-/// it ([`substitute`]): weighed, not built.
-fn written_out(expression: &Expression, sizes: &HashMap<&Variable, usize>) -> usize {
-    let mut bytes = 0usize;
-    expression.find(&mut |node| {
-        let alias = match node {
-            Node::Expression(Expression::Variable(v)) => sizes.get(v).copied(),
-            _ => None,
-        };
-        bytes = bytes.saturating_add(alias.unwrap_or_else(|| node.own_bytes()));
-        false
-    });
-    bytes
+/// A `SELECT` alias as the rewrites read it, a copy or the parser's own: its name and the
+/// expression it names.
+trait Alias {
+    fn name(&self) -> &Variable;
+    fn expression(&self) -> &Expression;
 }
 
-/// `expression` with each variable of `definitions` replaced by its definition.
-fn substitute(expression: &Expression, definitions: &HashMap<Variable, Expression>) -> Expression {
-    let sub = |e: &Expression| Box::new(substitute(e, definitions));
-    let all = |es: &[Expression]| es.iter().map(|e| substitute(e, definitions)).collect();
+impl Alias for (Variable, Expression) {
+    fn name(&self) -> &Variable {
+        &self.0
+    }
+    fn expression(&self) -> &Expression {
+        &self.1
+    }
+}
+
+impl Alias for (&Variable, &Expression) {
+    fn name(&self) -> &Variable {
+        self.0
+    }
+    fn expression(&self) -> &Expression {
+        self.1
+    }
+}
+
+/// What a `HAVING` reads of the `SELECT` aliases before it: their index by name, and what
+/// each alias holds and how deep it nests, as it stands and written out, each alias it
+/// reads written out in it ([`Weight::written`]).
+struct Reading<'a> {
+    at: HashMap<&'a Variable, usize>,
+    out: Vec<Weight>,
+}
+
+impl<'a> Reading<'a> {
+    /// What `having` reads of `aliases` (in the order they are defined, each reading those
+    /// before it), each `EXISTS` in them weighed by `exists`; `None` if it reads none.
+    fn of<A: Alias>(
+        having: &Expression,
+        aliases: &'a [A],
+        exists: &mut dyn FnMut(&Expression) -> Result<Weight, Unwritten>,
+    ) -> Result<Option<Self>, Unwritten> {
+        let at: HashMap<&Variable, usize> = aliases
+            .iter()
+            .enumerate()
+            .map(|(i, alias)| (alias.name(), i))
+            .collect();
+        if !each_read(having, &mut |v| at.contains_key(v)) {
+            return Ok(None);
+        }
+        let mut out = vec![Weight::default(); aliases.len()];
+        for (i, alias) in aliases.iter().enumerate() {
+            let mention = |v: &Variable| match at.get(v) {
+                Some(&j) if j < i => Some(out[j]),
+                _ => None,
+            };
+            let weight = Weight::written(alias.expression(), &mention, exists)?;
+            out[i] = weight;
+        }
+        Ok(Some(Self { at, out }))
+    }
+
+    /// A mention of `variable` in the `HAVING`, if it names an alias: the alias written out.
+    fn mention(&self, variable: &Variable) -> Option<Weight> {
+        self.at.get(variable).map(|&j| self.out[j])
+    }
+}
+
+/// Writes out each alias the `HAVING` of `filter` (a filter on its group) reads as the
+/// expression it names, at each mention, each alias it reads written out in it (module
+/// docs): the `HAVING` evaluates each where it stands, on what it stands on. `aliases` are
+/// in the order they are defined, each reading those before it. `BOUND(?alias)` and
+/// `EXISTS` are left as they are: the one asks about the alias itself, the other has its
+/// own scope. How deep what is written out nests was weighed before ([`written_high`]);
+/// what it holds is charged to `charge` before it is written. A `HAVING` that reads no
+/// alias is left as it is.
+fn write_aliases(
+    filter: &mut GraphPattern,
+    aliases: &[(Variable, Expression)],
+    charge: Charged<'_>,
+) -> Result<(), Unwritten> {
+    let GraphPattern::Filter { expr, .. } = filter else {
+        return Ok(());
+    };
+    let Some(reading) = Reading::of(expr, aliases, &mut Weight::copied)? else {
+        return Ok(());
+    };
+    if let Some(charge) = charge {
+        let mention = |v: &Variable| reading.mention(v);
+        charge.take(Weight::written(expr, &mention, &mut Weight::copied)?.held)?;
+    }
+    let at = &reading.at;
+    *expr = substitute(expr, &|v| at.get(v).map(|&j| written_out(j, aliases, at)));
+    Ok(())
+}
+
+/// Alias `i` of `aliases` (indexed by name in `at`) written out, each alias it reads written
+/// out in it ([`substitute`]). An alias that only names one before it is that one: a chain
+/// of them is followed in a loop to its first other expression, so that only expressions
+/// nest the recursion, as deep as the expression written out nests.
+fn written_out(
+    mut i: usize,
+    aliases: &[(Variable, Expression)],
+    at: &HashMap<&Variable, usize>,
+) -> Expression {
+    while let Expression::Variable(v) = &aliases[i].1
+        && let Some(&j) = at.get(v)
+        && j < i
+    {
+        i = j;
+    }
+    substitute(&aliases[i].1, &|v| match at.get(v) {
+        Some(&j) if j < i => Some(written_out(j, aliases, at)),
+        _ => None,
+    })
+}
+
+/// `expression` with each variable it reads ([`each_read`]) replaced by what `name` gives
+/// for it, if anything; `BOUND` and `EXISTS` copied as they are. Built by recursion, as deep
+/// as the expression it builds nests ([`written_high`] weighs that first).
+fn substitute(
+    expression: &Expression,
+    name: &dyn Fn(&Variable) -> Option<Expression>,
+) -> Expression {
+    let sub = |e: &Expression| Box::new(substitute(e, name));
+    let all = |es: &[Expression]| es.iter().map(|e| substitute(e, name)).collect();
     match expression {
-        Expression::Variable(variable) => definitions
-            .get(variable)
-            .cloned()
-            .unwrap_or_else(|| expression.clone()),
-        // `BOUND(?alias)` asks about the alias, and `EXISTS` has its own scope.
+        Expression::Variable(variable) => name(variable).unwrap_or_else(|| expression.clone()),
         Expression::NamedNode(_)
         | Expression::Literal(_)
         | Expression::Bound(_)

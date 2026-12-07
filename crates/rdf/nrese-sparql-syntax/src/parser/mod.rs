@@ -178,13 +178,7 @@ impl SparqlParser {
         for pattern in patterns {
             let depth = pattern.depth();
             if depth > self.max_nesting {
-                return Err(SparqlSyntaxError::new(
-                    format!(
-                        "nested deeper than {} levels: its operators nest {depth} deep",
-                        self.max_nesting
-                    ),
-                    None,
-                ));
+                return Err(SparqlSyntaxError::nested(self.max_nesting, depth));
             }
         }
         Ok(())
@@ -271,6 +265,30 @@ impl SparqlSyntaxError {
             location: None,
             refused: Some(refused),
         }
+    }
+
+    /// The error of algebra that nests `depth` deep, deeper than `limit` levels
+    /// ([`DEFAULT_MAX_NESTING`]): the parser's of a text, and a rewrite's of what it would
+    /// build from one.
+    pub fn nested(limit: usize, depth: usize) -> Self {
+        Self::new(
+            format!("nested deeper than {limit} levels: its operators nest {depth} deep"),
+            None,
+        )
+    }
+
+    /// The error of a `HAVING` whose `SELECT` aliases, written out as the expressions they
+    /// name, would nest deeper than `limit` levels ([`DEFAULT_MAX_NESTING`]). Its text is
+    /// flat, so the error says what makes it deep, and what the writer can change.
+    pub fn aliases_nested(limit: usize) -> Self {
+        Self::new(
+            format!(
+                "the SELECT aliases this HAVING names, each read as the expression it names, \
+                 make a condition nested deeper than {limit} levels: build fewer of them on one \
+                 another, or write the condition without them"
+            ),
+            None,
+        )
     }
 
     /// The parse's charge refused ([`SparqlParser::charged`]): not a syntax error.
