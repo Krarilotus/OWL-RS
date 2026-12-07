@@ -1,6 +1,6 @@
 /// Whether a read of `body` (a `SELECT ?x WHERE` body, over the closure) reads the store's
-/// default graph, where the closure is ([`crate::dl::query::reads_store_closure`]): its
-/// dataset the store's where `from_store`, else `FROM` a named graph alone.
+/// default graph, where the closure is, surely ([`super::reach`]): its dataset the store's
+/// where `from_store`, else `FROM` a named graph alone; without canonical equality.
 fn reads_default(body: &str, from_store: bool) -> bool {
     let dataset = if from_store {
         ""
@@ -13,7 +13,13 @@ fn reads_default(body: &str, from_store: bool) -> bool {
     request.read_model = Some(nrese_engine::ReadModel::Materialised);
     #[allow(clippy::disallowed_methods)] // the test's own text
     let prepared = crate::PreparedQuery::parse(&request).unwrap();
-    crate::dl::query::reads_store_closure(&prepared)
+    let named = prepared.named_graphs();
+    let dataset = super::Dataset {
+        from_store: prepared.dataset_omission_reason().is_none(),
+        named: named.as_deref(),
+        canonical: false,
+    };
+    super::reach(prepared.query(), &dataset).surely
 }
 
 /// Spec (the SPARQL evaluation of a graph pattern: each pattern reads the graph active where

@@ -354,36 +354,150 @@ pub(super) fn negation(query: &Query) -> Option<&'static str> {
     found
 }
 
-/// Whether `query` reads data while the store's default graph, where the inferred statements
-/// are, is its active graph: a triple pattern or a path where the default graph is active.
-/// It is at the top where the dataset's default graph holds the store's (`from_store`), and
-/// under a `GRAPH` naming it by another store's name for it ([`nrese_sparql::compat`]). Any
-/// other `GRAPH` makes another graph active: a variable ranges over named graphs only, which
-/// never hold the store's default graph (`GraphSelector::AnyNamed`), whatever binds it.
-/// `SERVICE` reads another endpoint, the store's graphs never. Subqueries, `EXISTS` and
-/// `NOT EXISTS`, `OPTIONAL`, `MINUS` and `UNION` read in the graph active where they stand.
-/// One walk, by recursion as deep as the parser built the query.
-pub(super) fn reads_store_default(query: &Query, from_store: bool) -> bool {
-    reads_default_at(Node::Pattern(pattern_of(query)), from_store)
+/// Whether a read reads data while the store's default graph, where the inferred statements
+/// are, is its active graph: surely, or maybe (surely is also maybe).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct Reach {
+    pub(crate) surely: bool,
+    pub(crate) maybe: bool,
 }
 
-/// [`reads_store_default`] of `node`, the store's default graph active there where `active`.
-fn reads_default_at(node: Node<'_>, active: bool) -> bool {
-    let mut found = false;
-    let mut within = |child: Node<'_>| found = found || reads_default_at(child, active);
-    match node {
-        Node::Pattern(GraphPattern::Bgp { patterns }) => return active && !patterns.is_empty(),
-        Node::Pattern(GraphPattern::Path { .. }) => return active,
-        Node::Pattern(GraphPattern::Service { .. }) => return false,
-        Node::Pattern(GraphPattern::Graph { name, inner, .. }) => {
-            let alias = matches!(name, NamedNodePattern::NamedNode(n)
-                if nrese_sparql::compat::names_default_graph(n.as_str()));
-            return reads_default_at(Node::Pattern(inner), alias);
-        }
-        Node::Pattern(pattern) => pattern.each_child(&mut within),
-        Node::Expression(expression) => expression.each_child(&mut within),
+/// Which graph is active where a pattern stands, as far as the store's default graph goes.
+#[derive(Clone, Copy)]
+enum Active {
+    /// Another graph.
+    Other,
+    /// A graph the evaluator may make the store's default graph.
+    Maybe,
+    /// The store's default graph.
+    Default,
+}
+
+/// What [`reach`] reads of a request beside its query.
+pub(crate) struct Dataset<'a> {
+    /// Whether the dataset's default graph holds the store's.
+    pub(crate) from_store: bool,
+    /// The named graphs `GRAPH` may read, where the dataset lists them; `None`: every one.
+    pub(crate) named: Option<&'a [nrese_rdf::NamedOrBlankNode]>,
+    /// Whether the store answers over canonical equality, which reads a graph by its class's
+    /// representative (`native::canonical`): another store's name for its default graph may
+    /// be one.
+    pub(crate) canonical: bool,
+}
+
+/// Where `query` reads data while the store's default graph is its active graph ([`Reach`]):
+/// a triple pattern or a path there, or `DESCRIBE`'s own read of the resources it describes
+/// in the dataset's default graph. It is active at the top where the dataset's default graph
+/// holds the store's, and under a `GRAPH` naming it by another store's name for it
+/// ([`nrese_sparql::compat`]), but under canonical equality, where every named `GRAPH` maybe
+/// names it, by its class's representative, and the alias maybe names another graph.
+/// Otherwise a named graph the dataset doesn't list reads nothing, and any other `GRAPH`
+/// makes another graph active. A variable ranges over the dataset's named graphs only (none
+/// where it lists none), which never hold the store's default graph
+/// (`GraphSelector::AnyNamed`), except where the evaluator puts an outer solution's value in
+/// its place (`native::substitute`): on
+/// `LATERAL`'s right and in `EXISTS` and `NOT EXISTS`, a value naming the store's default
+/// graph makes it active, so there the graph is maybe the store's. `SERVICE` reads another
+/// endpoint, the store's graphs never. Subqueries, `OPTIONAL`, `MINUS` and `UNION` read in
+/// the graph active where they stand. One walk, by recursion as deep as the parser built the
+/// query, ended once a read surely reaches it.
+pub(crate) fn reach(query: &Query, dataset: &Dataset<'_>) -> Reach {
+    let top = if dataset.from_store {
+        Active::Default
+    } else {
+        Active::Other
+    };
+    let mut reach = Reach::default();
+    if matches!(query, Query::Describe { .. }) {
+        read(top, &mut reach);
     }
-    found
+    let at = At {
+        active: top,
+        substituted: false,
+    };
+    reach_at(Node::Pattern(pattern_of(query)), at, dataset, &mut reach);
+    reach
+}
+
+/// Where a node stands in [`reach`]'s walk: the graph active there, and whether an outer
+/// solution's values are put in there.
+#[derive(Clone, Copy)]
+struct At {
+    active: Active,
+    substituted: bool,
+}
+
+/// A data read where `active` is active.
+fn read(active: Active, reach: &mut Reach) {
+    match active {
+        Active::Other => {}
+        Active::Maybe => reach.maybe = true,
+        Active::Default => {
+            *reach = Reach {
+                surely: true,
+                maybe: true,
+            }
+        }
+    }
+}
+
+/// [`reach`] of `node`, standing `at`.
+fn reach_at(node: Node<'_>, at: At, dataset: &Dataset<'_>, reach: &mut Reach) {
+    if reach.surely {
+        return;
+    }
+    let substituted = At {
+        substituted: true,
+        ..at
+    };
+    match node {
+        Node::Pattern(GraphPattern::Bgp { patterns }) if !patterns.is_empty() => {
+            read(at.active, reach)
+        }
+        Node::Pattern(GraphPattern::Path { .. }) => read(at.active, reach),
+        Node::Pattern(GraphPattern::Service { .. }) => {}
+        Node::Pattern(GraphPattern::Graph { name, inner, .. }) => {
+            let active = match name {
+                // The alias too: its class's representative may be another graph.
+                NamedNodePattern::NamedNode(_) if dataset.canonical => Active::Maybe,
+                NamedNodePattern::NamedNode(n)
+                    if nrese_sparql::compat::names_default_graph(n.as_str()) =>
+                {
+                    Active::Default
+                }
+                NamedNodePattern::NamedNode(n) if !lists(dataset, n.as_str()) => return,
+                NamedNodePattern::Variable(_) if at.substituted => Active::Maybe,
+                // Over no named graph it enters nothing.
+                NamedNodePattern::Variable(_) if dataset.named.is_some_and(<[_]>::is_empty) => {
+                    return;
+                }
+                _ => Active::Other,
+            };
+            reach_at(Node::Pattern(inner), At { active, ..at }, dataset, reach);
+        }
+        Node::Pattern(GraphPattern::Lateral { left, right }) => {
+            reach_at(Node::Pattern(left), at, dataset, reach);
+            reach_at(Node::Pattern(right), substituted, dataset, reach);
+        }
+        Node::Expression(nrese_sparql_syntax::algebra::Expression::Exists(pattern)) => {
+            reach_at(Node::Pattern(pattern), substituted, dataset, reach);
+        }
+        Node::Pattern(pattern) => {
+            pattern.each_child(&mut |child| reach_at(child, at, dataset, reach));
+        }
+        Node::Expression(expression) => {
+            expression.each_child(&mut |child| reach_at(child, at, dataset, reach));
+        }
+    }
+}
+
+/// Whether `GRAPH <iri>` may read a graph of `dataset`: every named graph where it lists none.
+fn lists(dataset: &Dataset<'_>, iri: &str) -> bool {
+    dataset.named.is_none_or(|named| {
+        named
+            .iter()
+            .any(|g| matches!(g, nrese_rdf::NamedOrBlankNode::NamedNode(g) if g.as_str() == iri))
+    })
 }
 
 /// The first value `query` matches against the data by its spelling, where it may be a

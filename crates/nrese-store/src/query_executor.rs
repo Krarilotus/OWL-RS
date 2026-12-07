@@ -427,6 +427,15 @@ impl PreparedQuery {
         )
     }
 
+    /// The named graphs `GRAPH` may read where the dataset this query reads by lists them,
+    /// as the evaluator resolves it ([`nrese_sparql::dataset::effective`]); `None`: every
+    /// named graph of the store.
+    pub(crate) fn named_graphs(&self) -> Option<Vec<nrese_rdf::NamedOrBlankNode>> {
+        nrese_sparql::dataset::effective(self.dataset.as_ref(), self.parsed.query.dataset())?
+            .available_named_graphs()
+            .map(<[_]>::to_vec)
+    }
+
     pub(crate) fn canonical_equality_in_scope(
         &self,
         snapshot: &nrese_engine::Snapshot,

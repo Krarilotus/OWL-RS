@@ -2536,13 +2536,12 @@ impl StoreService {
         if let Revision::Pending { deletes, .. } = at {
             // Under `owl2-dl` a pending read has no DL bounds whatever its dataset; it reads the
             // committed closure where it surely reads the default graph.
-            let closure = match (
-                certificate.dl,
-                crate::dl::query::reads_store_closure(prepared),
-            ) {
-                (false, _) => "",
-                (true, true) => CLOSURE,
-                (true, false) => NO_BOUNDS,
+            let closure = if !certificate.dl {
+                ""
+            } else if crate::dl::query::closure_reach(self, prepared).surely {
+                CLOSURE
+            } else {
+                NO_BOUNDS
             };
             status.incomplete(source, format!("{PENDING}{closure}"));
             if deletes {
@@ -2617,12 +2616,14 @@ impl StoreService {
             if let Some(reason) = omission_reason {
                 status.incomplete("dl", reason.to_owned());
             } else if prepared.read_model() != ReadModel::Materialised || !pending {
-                status.incomplete(
-                    "dl",
+                // The closure named only where the read surely reads it.
+                let reason = if crate::dl::query::closure_reach(self, prepared).surely {
                     "a read of the rules' closure alone, without the DL \
                      bounds; certain answers under OWL 2 DL may be missing"
-                        .to_owned(),
-                );
+                } else {
+                    "a read without the DL bounds; certain answers under OWL 2 DL may be missing"
+                };
+                status.incomplete("dl", reason.to_owned());
             }
             certify_closure(
                 &mut status,
