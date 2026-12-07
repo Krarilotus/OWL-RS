@@ -163,7 +163,18 @@ impl SparqlParser {
     }
 
     pub fn parse_update(&self, text: &str) -> Result<Update, SparqlSyntaxError> {
-        let update = self.parse_with_names(text, |p| p.update())?;
+        self.parse_update_noting_having(text)
+            .map(|(update, _)| update)
+    }
+
+    /// [`Self::parse_update`], and whether the text has a `HAVING` (in a subquery or an
+    /// `EXISTS` of any of its `WHERE` clauses): what reads one need not look for one
+    /// otherwise.
+    pub fn parse_update_noting_having(
+        &self,
+        text: &str,
+    ) -> Result<(Update, bool), SparqlSyntaxError> {
+        let (update, having) = self.parse_with_names(text, |p| Ok((p.update()?, p.having)))?;
         self.within_nesting(
             update
                 .operations
@@ -173,7 +184,7 @@ impl SparqlParser {
                     _ => None,
                 }),
         )?;
-        Ok(update)
+        Ok((update, having))
     }
 
     /// The algebra the text built nests no deeper than the limit (ADR-0012): the passes
@@ -384,7 +395,8 @@ pub(crate) struct Parser<'a> {
     aggregates: Vec<Vec<(Variable, AggregateExpression)>>,
     /// Whether an aggregate may stand here (select expressions, `HAVING`, `ORDER BY`).
     aggregates_allowed: bool,
-    /// A `HAVING` was read ([`SparqlParser::parse_query_noting_having`]).
+    /// A `HAVING` was read ([`SparqlParser::parse_query_noting_having`],
+    /// [`SparqlParser::parse_update_noting_having`]).
     having: bool,
     name_prefix: &'a str,
     next_name: usize,

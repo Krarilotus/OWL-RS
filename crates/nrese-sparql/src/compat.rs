@@ -94,11 +94,12 @@ pub fn parse_update_charged<'p>(
     charge: std::sync::Arc<dyn Charge>,
 ) -> Result<Update, SparqlSyntaxError> {
     let parser = SparqlParser::charged(std::sync::Arc::clone(&charge));
-    let mut update = with_prefixes(parser, prefixes).parse_update(text)?;
-    // The update parse doesn't note a HAVING, so every WHERE is weighed as one with it.
+    let parser = with_prefixes(parser, prefixes);
+    let (mut update, having) = parser.parse_update_noting_having(text)?;
+    // One note for the whole text: a HAVING in any WHERE has every WHERE weighed.
     for operation in &mut update.operations {
         if let GraphUpdateOperation::DeleteInsert { pattern, .. } = operation {
-            rewritten(pattern, true, Some(&*charge))?;
+            rewritten(pattern, having, Some(&*charge))?;
         }
     }
     Ok(update)
