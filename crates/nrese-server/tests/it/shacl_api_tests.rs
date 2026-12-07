@@ -1090,6 +1090,58 @@ async fn the_report_round_trips_as_rdf() -> TestResult {
     Ok(())
 }
 
+/// SHACL 1.0 §2.1.5: the values of `sh:message` are "xsd:string literals or literals with a
+/// language tag", and §3.6.2.7: `sh:resultMessage` "may have multiple values", no two with the
+/// same language tag, so a client picks one by its language. The JSON report keeps each
+/// message's text in `resultMessage` and gives its language tag at the same position in
+/// `resultMessageLanguage`, null for a message without one.
+#[tokio::test]
+async fn the_json_report_gives_each_message_its_language() -> TestResult {
+    let app = test_app()?;
+    put(
+        &app,
+        SHAPES_GRAPH,
+        "ex:PersonShape a sh:NodeShape ; sh:targetClass ex:Person ;
+           sh:property [ sh:path ex:name ; sh:minCount 1 ;
+             sh:message \"a person needs a name\" , \"every person needs a name\"@en ,
+               \"eine Person braucht einen Namen\"@de ] .",
+    )
+    .await?;
+    put(&app, "http://example.com/g", "ex:bob a ex:Person .").await?;
+    let report = report(&app, "/dataset/shacl").await?;
+    let results = report["results"].as_array().expect("results");
+    assert_eq!(results.len(), 1, "{report}");
+    let result = &results[0];
+    let mut messages: Vec<(&str, Option<&str>)> = result["resultMessage"]
+        .as_array()
+        .expect("messages")
+        .iter()
+        .enumerate()
+        .map(|(i, text)| {
+            (
+                text.as_str().expect("a message's text"),
+                result["resultMessageLanguage"][i].as_str(),
+            )
+        })
+        .collect();
+    messages.sort_unstable();
+    assert_eq!(
+        messages,
+        [
+            ("a person needs a name", None),
+            ("eine Person braucht einen Namen", Some("de")),
+            ("every person needs a name", Some("en")),
+        ],
+        "{report}"
+    );
+    assert_eq!(
+        result["resultMessageLanguage"].as_array().map(Vec::len),
+        Some(3),
+        "one entry per message: {report}"
+    );
+    Ok(())
+}
+
 /// Shapes sent with the request are validated against and leave nothing behind.
 #[tokio::test]
 async fn posted_shapes_validate_without_being_stored() -> TestResult {
