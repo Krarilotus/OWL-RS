@@ -5,7 +5,7 @@ use std::fmt;
 
 pub use nrese_rdf::{BlankNode, Literal, NamedNode, NamedOrBlankNode, Term, Triple, Variable};
 
-use crate::writer::{fmt_iri, fmt_literal, fmt_term, fmt_variable};
+use crate::writer::{fmt_excerpt, fmt_iri, fmt_literal, fmt_term, fmt_variable};
 
 /// A term without blank nodes or variables: a `VALUES` value, or part of `DELETE DATA`.
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
@@ -211,8 +211,14 @@ impl fmt::Display for QuadPlace {
     }
 }
 
+/// The most bytes of a refused term [`NotData`] prints: a term can be as long as the request,
+/// and an error names it by an excerpt of this size (cut on a character boundary and marked
+/// with `…`), enough to find it in the request.
+pub const REFUSED_TERM_BYTES: usize = 200;
+
 /// What keeps a quad pattern from being a quad of data, and its place. It prints as what
-/// the data can't hold: "the literal \"x\" as a subject".
+/// the data can't hold, the term as an excerpt of at most [`REFUSED_TERM_BYTES`]: "the
+/// literal \"x\" as a subject".
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum NotData {
     /// A variable; `None` for one inside a triple term.
@@ -237,13 +243,13 @@ impl fmt::Display for NotData {
         match self {
             Self::Variable(place, Some(v)) => {
                 f.write_str("the variable ")?;
-                fmt_variable(v, f)?;
+                fmt_excerpt(f, REFUSED_TERM_BYTES, |f| fmt_variable(v, f))?;
                 write!(f, " as {place}")
             }
             Self::Variable(place, None) => write!(f, "a variable in a triple term as {place}"),
             Self::LiteralSubject(l) => {
                 f.write_str("the literal ")?;
-                fmt_literal(l, f)?;
+                fmt_excerpt(f, REFUSED_TERM_BYTES, |f| fmt_literal(l, f))?;
                 f.write_str(" as a subject")
             }
             Self::TripleTermSubject => f.write_str("a triple term as a subject"),
