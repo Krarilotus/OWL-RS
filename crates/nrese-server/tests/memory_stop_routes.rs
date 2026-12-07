@@ -319,6 +319,67 @@ async fn import() -> TestResult {
     Ok(())
 }
 
+/// Spec (`docs/ops/http-api.md`, the load's answers: a load whose quarantine was kept isn't
+/// sent again; the 503 row is for nothing done): a lenient import of only invalid
+/// statements publishes no revision but records its quarantine durably; its reasoning then
+/// stopped at the process's memory limit is 500 with "Don't send it again", not 503: sent
+/// again, it would quarantine the same statements twice.
+#[test]
+fn an_import_that_only_quarantined_and_was_stopped_reasoning_is_not_sent_again() -> TestResult {
+    alone(quarantined_import())
+}
+
+async fn quarantined_import() -> TestResult {
+    if !READS_MEMORY {
+        return Ok(());
+    }
+    let dir = tempfile::tempdir()?;
+    let (app, store) = app(dir.path())?;
+    let (status, _, body) = send(
+        &app,
+        ADMIN,
+        Method::POST,
+        "/dataset/update",
+        Some(("application/sparql-update", DATA)),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    let before = store.current_revision();
+    let listed = |store: &StoreService| -> TestResult<Vec<String>> {
+        Ok(store
+            .quarantine()
+            .list(&nrese_store::QuarantineFilter::default())?
+            .into_iter()
+            .map(|item| item.statement.load)
+            .collect())
+    };
+    let loads = listed(&store)?;
+    let _restore = Restore(process_limit());
+    set_process_limit(1);
+    let (status, _, body) = send(
+        &app,
+        ADMIN,
+        Method::POST,
+        "/api/v1/repositories/nrese/import?invalid=quarantine",
+        Some(("application/n-triples", "this is not a statement\n")),
+    )
+    .await?;
+    // The premise: no revision published, a quarantine load recorded, and the reasoning
+    // stopped at the limit.
+    assert_eq!(store.current_revision(), before, "the import published");
+    assert!(
+        listed(&store)?.iter().any(|load| !loads.contains(load)),
+        "the import quarantined nothing: {status} {body}"
+    );
+    assert!(
+        body.contains(AT_THE_LIMIT),
+        "the import's reasoning wasn't stopped at the limit: {status} {body}"
+    );
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
+    assert!(body.contains("Don't send it again"), "{body}");
+    Ok(())
+}
+
 /// The default repository, through the engine API.
 const REPOSITORY: &str = "/api/v1/repositories/nrese";
 /// A user rule, uploaded as a file.
