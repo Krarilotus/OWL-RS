@@ -360,7 +360,8 @@ struct Normaliser<'a, 's, A> {
     /// The shared names whose definitions can't be read in full, with each cause.
     failed: HashMap<u32, Vec<Unsupported>>,
     /// The pairs on the output's unsupported list, so `leave_out` asks whether a pair is
-    /// listed in constant time, however long the list.
+    /// listed in expected constant time (amortised over the set's growth), however long the
+    /// list.
     listed: HashSet<(usize, Unsupported), foldhash::fast::RandomState>,
     /// With exact provenance: each clause of a shared name's definition, with the name and
     /// what else the clause needs besides the definition's axiom (a transition's role
