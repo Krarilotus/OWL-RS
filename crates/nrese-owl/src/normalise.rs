@@ -140,10 +140,7 @@ pub fn normalise_within<A: AssertionEvidence + Default>(
     }
     if let Some(r) = &rewritten {
         for &index in &r.unsupported {
-            n.put(
-                |o| &mut o.unsupported,
-                (index, Unsupported::UniversalObjectProperty),
-            );
+            n.leave_out(index, Unsupported::UniversalObjectProperty);
         }
     }
     for (index, axiom) in ontology.axioms.iter().enumerate() {
@@ -154,10 +151,7 @@ pub fn normalise_within<A: AssertionEvidence + Default>(
             continue;
         }
         if n.uses_top(axiom) {
-            n.put(
-                |o| &mut o.unsupported,
-                (index, Unsupported::UniversalDataProperty),
-            );
+            n.leave_out(index, Unsupported::UniversalDataProperty);
             continue;
         }
         n.axiom(index, axiom);
@@ -365,6 +359,9 @@ struct Normaliser<'a, 's, A> {
     takers: HashMap<u32, Vec<Taker>>,
     /// The shared names whose definitions can't be read in full, with each cause.
     failed: HashMap<u32, Vec<Unsupported>>,
+    /// The pairs on the output's unsupported list, so `leave_out` asks whether a pair is
+    /// listed in constant time, however long the list.
+    listed: HashSet<(usize, Unsupported), foldhash::fast::RandomState>,
     /// With exact provenance: each clause of a shared name's definition, with the name and
     /// what else the clause needs besides the definition's axiom (a transition's role
     /// inclusions). `finish` gives it a source set per axiom that takes the name.
@@ -415,6 +412,7 @@ impl<'a, 's, A: AssertionEvidence + Default> Normaliser<'a, 's, A> {
             taker: Taker::Axiom(0),
             takers: HashMap::new(),
             failed: HashMap::new(),
+            listed: HashSet::default(),
             defined: Vec::new(),
         };
         n.role_inclusions(extra);
@@ -456,6 +454,14 @@ impl<'a, 's, A: AssertionEvidence + Default> Normaliser<'a, 's, A> {
     /// `item` onto one of the output's lists.
     fn put<T>(&mut self, list: fn(&mut NormalisedData<A>) -> &mut Vec<T>, item: T) {
         list(&mut self.out).push(item);
+    }
+
+    /// Axiom `index` onto the output's unsupported list for `why`, once per pair, in the
+    /// order first left out.
+    fn leave_out(&mut self, index: usize, why: Unsupported) {
+        if self.listed.insert((index, why)) {
+            self.out.unsupported.push((index, why));
+        }
     }
 
     // Expressions ----------------------------------------------------------------------
@@ -836,11 +842,7 @@ impl<'a, 's, A: AssertionEvidence + Default> Normaliser<'a, 's, A> {
         let mut todo = vec![taker];
         while let Some(taker) = todo.pop() {
             match taker {
-                Taker::Axiom(index) => {
-                    if !self.out.unsupported.contains(&(index, why)) {
-                        self.put(|o| &mut o.unsupported, (index, why));
-                    }
-                }
+                Taker::Axiom(index) => self.leave_out(index, why),
                 Taker::Name(name) => {
                     let causes = self.failed.entry(name).or_default();
                     if !causes.contains(&why) {
@@ -1122,14 +1124,11 @@ impl<'a, 's, A: AssertionEvidence + Default> Normaliser<'a, 's, A> {
                 );
             }
             Axiom::DatatypeDefinition(t, r) => {
-                self.put(
-                    |o| &mut o.unsupported,
-                    (index, Unsupported::DatatypeDefinitions),
-                );
+                self.leave_out(index, Unsupported::DatatypeDefinitions);
                 self.put(|o| &mut o.definitions, (*t, *r));
             }
             Axiom::HasKey(c, objects, data) => {
-                self.put(|o| &mut o.unsupported, (index, Unsupported::Keys));
+                self.leave_out(index, Unsupported::Keys);
                 self.key(index, *c, objects, data);
             }
             Axiom::ClassAssertion(c, a) => {
@@ -1188,7 +1187,7 @@ impl<'a, 's, A: AssertionEvidence + Default> Normaliser<'a, 's, A> {
             variables(&mut 0, data.len()),
             variables(&mut 1, objects.len()),
         ) else {
-            self.put(|o| &mut o.unsupported, (index, Unsupported::TooWide));
+            self.leave_out(index, Unsupported::TooWide);
             return;
         };
         // A non-simple property with no named individual to reach: no pair the key merges,
