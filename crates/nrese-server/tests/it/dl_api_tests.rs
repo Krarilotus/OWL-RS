@@ -548,8 +548,9 @@ async fn exact_refuses_an_inferred_only_read() -> Result<(), Box<dyn std::error:
 /// `docs/spec/reasoning-semantics.md`, `owl2-dl`, item 5): `explain=true` runs the
 /// query, and exact answers that can't be proven complete are refused with 422. So EXPLAIN
 /// with `dl-answers=exact` refuses where the query does, with the same problem document:
-/// through the bounds (a union query) and on a read of the inferred statements alone. Where
-/// the answers are proven complete, it explains them.
+/// through the bounds (a union query), on a read of the inferred statements alone, and on a
+/// named dataset, which is refused before the query runs. Where the answers are proven
+/// complete, it explains them.
 #[tokio::test]
 async fn explain_refuses_exact_as_the_query_does() -> Result<(), Box<dyn std::error::Error>> {
     let dir = tempfile::tempdir()?;
@@ -564,9 +565,14 @@ async fn explain_refuses_exact_as_the_query_does() -> Result<(), Box<dyn std::er
         "SELECT ?x { { ?x a <http://example.com/D> } UNION { ?x a <http://example.com/C> } }";
     let inferred_only =
         "SELECT ?x FROM <http://www.ontotext.com/implicit> { ?x a <http://example.com/D> }";
+    // A named dataset's answers are never proven complete, so exact refuses them before the
+    // query runs: its SERVICE (federation is off here) is never called.
+    let dataset_with_service = "SELECT ?s FROM <urn:example:graph> \
+        WHERE { SERVICE <urn:example:service> { ?s <urn:example:p> <urn:example:o> } }";
     for (label, query) in [
         ("through the bounds", union),
         ("inferred only", inferred_only),
+        ("a named dataset with a SERVICE", dataset_with_service),
     ] {
         let response = app
             .clone()
