@@ -212,11 +212,17 @@ async fn a_scope_comes_back_as_written() -> TestResult {
 async fn a_scope_a_strict_reader_refuses_is_a_bad_request() -> TestResult {
     let app = test_app()?;
     let nested = |depth: usize| format!("{}{}", "[".repeat(depth), "]".repeat(depth));
-    let deepest = nested(126);
-    assert_eq!(echoed_scope(&app, &deepest).await?, deepest);
+    for taken in [nested(126), r#"{"😀":0}"#.to_owned()] {
+        assert_eq!(echoed_scope(&app, &taken).await?, taken);
+    }
     for (scope, why) in [
         (r#"["\uD800"]"#.to_owned(), "unexpected end of hex escape"),
+        (
+            r#"{"\uDC00":0}"#.to_owned(),
+            "lone leading surrogate in hex escape",
+        ),
         ("[1e400]".to_owned(), "number out of range"),
+        (r#"{"x":-1e400}"#.to_owned(), "number out of range"),
         (nested(127), "recursion limit exceeded"),
     ] {
         let (status, text) = check_with_scope(&app, &scope).await?;
@@ -224,6 +230,34 @@ async fn a_scope_a_strict_reader_refuses_is_a_bad_request() -> TestResult {
         assert!(text.contains("not a draft-check request"), "{text}");
         assert!(text.contains(why), "{text}");
     }
+    Ok(())
+}
+
+/// A request may give its fields as an array, in the order the protocol lists them: it
+/// gets the answer the same request as an object gets.
+#[tokio::test]
+async fn a_request_as_an_array_gets_the_same_answer() -> TestResult {
+    let app = test_app()?;
+    let asked = request(&capabilities(&app).await?);
+    let fields = [
+        "protocol",
+        "operation",
+        "request_sha256",
+        "scope",
+        "build_id",
+        "semantics_id",
+        "profile",
+        "input_hashes",
+        "limits",
+        "inputs",
+    ];
+    let positional = Value::Array(fields.iter().map(|field| asked[field].clone()).collect());
+    let uri = "/api/v1/draft-check";
+    let (status, as_object) = call(&app, Method::POST, uri, Some(asked)).await?;
+    assert_eq!(status, StatusCode::OK, "{as_object}");
+    let (status, as_array) = call(&app, Method::POST, uri, Some(positional)).await?;
+    assert_eq!(status, StatusCode::OK, "{as_array}");
+    assert_eq!(as_array, as_object);
     Ok(())
 }
 
