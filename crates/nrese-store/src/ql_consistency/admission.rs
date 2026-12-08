@@ -1148,6 +1148,9 @@ impl Abstraction<'_, '_> {
 
     fn sup(&mut self, left: Concept, expression: ExprId) -> Result<(), WitnessError> {
         for expression in conjuncts(self.reader.ontology, expression) {
+            if (self.reader.stop)() {
+                return Err(WitnessError::Stopped);
+            }
             if !self.sup_root(&left, expression)? {
                 let name = self.named(expression)?;
                 self.out.push(Clause::IncludeClass(left.clone(), name));

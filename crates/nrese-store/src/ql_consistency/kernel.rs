@@ -158,18 +158,38 @@ fn note_object_role(b: &Concept, out: &mut BTreeSet<Role>) {
     }
 }
 
-fn reach<X: Ord + Clone>(start: &X, edges: &BTreeMap<X, BTreeSet<X>>) -> BTreeSet<X> {
+/// What `start` reaches over `edges`, reading the stop before each element it copies.
+fn reach<X: Ord + Clone>(
+    start: &X,
+    edges: &BTreeMap<X, BTreeSet<X>>,
+    stop: &dyn Fn() -> bool,
+) -> crate::StoreResult<BTreeSet<X>> {
     let mut seen = BTreeSet::new();
     let mut work = vec![start.clone()];
     while let Some(x) = work.pop() {
         if !seen.insert(x.clone()) {
             continue;
         }
-        if let Some(next) = edges.get(&x) {
-            work.extend(next.iter().cloned());
+        for next in edges.get(&x).into_iter().flatten() {
+            super::check_stop(stop)?;
+            work.push(next.clone());
         }
     }
-    seen
+    Ok(seen)
+}
+
+/// Copy each item onto a closure's work list, reading the stop before each copy.
+fn push_each<'a, T: Clone + 'a>(
+    work: &mut Vec<Concept>,
+    items: impl IntoIterator<Item = &'a T>,
+    concept: impl Fn(T) -> Concept,
+    stop: &dyn Fn() -> bool,
+) -> crate::StoreResult<()> {
+    for item in items {
+        super::check_stop(stop)?;
+        work.push(concept(item.clone()));
+    }
+    Ok(())
 }
 
 fn ordered<T: Ord>(left: T, right: T) -> (T, T) {
@@ -295,26 +315,33 @@ impl Compiled {
         }
         roles.insert(Role::new(TOP_OBJECT, false));
         roles.insert(Role::new(BOTTOM_OBJECT, false));
-        let all: Vec<Role> = roles.iter().cloned().collect();
-        for r in all {
-            roles.insert(r.inverse());
+        let mut inverses = Vec::new();
+        for r in &roles {
+            super::check_stop(stop)?;
+            inverses.push(r.inverse());
         }
+        roles.extend(inverses);
         dprops.insert(BOTTOM_DATA.to_owned());
         // ⊑*: the role inclusions closed under inverses, top greatest, bot least.
         let topr = Role::new(TOP_OBJECT, false);
         let botr = Role::new(BOTTOM_OBJECT, false);
         let mut edges: BTreeMap<Role, BTreeSet<Role>> = BTreeMap::new();
         for (a, b) in &ri {
+            super::check_stop(stop)?;
             edges.entry(a.clone()).or_default().insert(b.clone());
         }
         for r in &roles {
+            super::check_stop(stop)?;
             edges.entry(r.clone()).or_default().insert(topr.clone());
             edges.entry(botr.clone()).or_default().insert(r.clone());
         }
         let up: BTreeMap<Role, BTreeSet<Role>> = roles
             .iter()
-            .map(|r| (r.clone(), reach(r, &edges)))
-            .collect();
+            .map(|r| {
+                super::check_stop(stop)?;
+                Ok((r.clone(), reach(r, &edges, stop)?))
+            })
+            .collect::<crate::StoreResult<_>>()?;
         let u = up[&topr].clone();
         let mut diag = u.clone();
         for r in &refl {
@@ -333,8 +360,8 @@ impl Compiled {
         }
         let upd: BTreeMap<String, BTreeSet<String>> = dprops
             .iter()
-            .map(|d| (d.clone(), reach(d, &dedges)))
-            .collect();
+            .map(|d| Ok((d.clone(), reach(d, &dedges, stop)?)))
+            .collect::<crate::StoreResult<_>>()?;
         let mut bc_data = BTreeSet::new();
         for d in &dprops {
             for g in &ranges {
@@ -363,21 +390,22 @@ impl Compiled {
         let mut succ = BTreeMap::new();
         for r in &c.roles {
             super::check_stop(stop)?;
-            succ.insert(r.clone(), c.cl([Concept::Exists(r.inverse())]));
+            succ.insert(r.clone(), c.cl_read([Concept::Exists(r.inverse())], stop)?);
         }
         let mut causes: BTreeMap<Role, BTreeSet<String>> = c
             .roles
             .iter()
             .map(|r| {
+                super::check_stop(stop)?;
                 let mut denials = c.pair_clash(&c.up[r], false);
                 denials.extend(c.local_clashes(&succ[r]).into_keys());
-                (r.clone(), denials)
+                Ok((r.clone(), denials))
             })
-            .collect();
+            .collect::<crate::StoreResult<_>>()?;
         loop {
-            super::check_stop(stop)?;
             let mut changed = false;
             for (r, successor) in &succ {
+                super::check_stop(stop)?;
                 let inherited: Vec<_> = successor
                     .iter()
                     .filter_map(|b| match b {
@@ -397,7 +425,7 @@ impl Compiled {
             }
         }
         c.bad = causes;
-        c.t0 = c.cl([]);
+        c.t0 = c.cl_read([], stop)?;
         Ok(c)
     }
 
@@ -426,20 +454,33 @@ impl Compiled {
 
     /// Close the seed under positive inclusions and existential obligations.
     pub fn cl<I: IntoIterator<Item = Concept>>(&self, seed: I) -> BTreeSet<Concept> {
+        self.cl_read(seed, &|| false)
+            .expect("a stop that never reads true never stops the closure")
+    }
+
+    /// `cl`, reading the stop before each element it copies onto its work list.
+    fn cl_read<I: IntoIterator<Item = Concept>>(
+        &self,
+        seed: I,
+        stop: &dyn Fn() -> bool,
+    ) -> crate::StoreResult<BTreeSet<Concept>> {
         let mut t = BTreeSet::new();
         let mut work: Vec<Concept> = vec![Concept::Top];
-        work.extend(self.diag.iter().map(|r| Concept::Exists(r.clone())));
+        push_each(&mut work, &self.diag, Concept::Exists, stop)?;
         work.extend(seed);
         while let Some(b) = work.pop() {
             if t.contains(&b) {
                 continue;
             }
-            t.insert(b.clone());
             if let Some(heads) = self.pi.get(&b) {
-                work.extend(heads.iter().cloned());
+                push_each(&mut work, heads, std::convert::identity, stop)?;
             }
             match &b {
-                Concept::Exists(r) => work.extend(self.up_of(r).into_iter().map(Concept::Exists)),
+                // `up_of` without its copy: a role's up-set can hold every role.
+                Concept::Exists(r) => match self.up.get(r) {
+                    Some(ups) => push_each(&mut work, ups, Concept::Exists, stop)?,
+                    None => push_each(&mut work, self.u.iter().chain([r]), Concept::Exists, stop)?,
+                },
                 Concept::DataExists(d, f) => {
                     // An empty requirement is a conflict in local_clashes. The
                     // obligation still entails the generalisations of its filler.
@@ -456,14 +497,17 @@ impl Compiled {
                                     || support.is_some_and(|known| datatype::within(known, range))
                             })
                         {
+                            super::check_stop(stop)?;
                             work.push(Concept::DataExists(e.clone(), g.clone()));
                         }
                     }
                 }
                 _ => {}
             }
+            // Moved, not copied: taking an element copies nothing.
+            t.insert(b);
         }
-        t
+        Ok(t)
     }
 
     /// The seeds of an asserted `d(a, v)`: `∃d'.G` for every `d ⊑* d'` and `G ∋ val(v)`.
