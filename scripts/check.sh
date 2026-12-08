@@ -1091,8 +1091,11 @@ case "$mode" in
     # - receipt: one outcome per test of the inventory, each step's selection whole: no test it
     #   selected without an outcome, none with two, none outside the inventory; a known open fault
     #   that fails counted and named apart, one that passes red.
-    # A later full run (the status sweep's, the whole suite contracts') is a step here, not a job, with
-    # its selection in the receipt.
+    # - crate scan and suite contracts: every contract of the suite, unselected (suite_contracts with no
+    #   names). Push, quick and the Windows gate run only those a change reaches, so this is where every
+    #   tree the nightly runs gets them whole (a tree it passed before is carried, as for its other
+    #   steps); a contract no change reaches would otherwise never run again.
+    # A later full run (the status sweep's) is a step here, not a job, with its selection in the receipt.
     mapfile -t everything < <(workspace_packages)
     [ ${#everything[@]} -gt 0 ] || { echo "no workspace packages found" >&2; exit 2; }
     out=${FLEET_OUT:-$(mktemp -d)} && [ -n "$out" ] || exit 2
@@ -1112,6 +1115,7 @@ case "$mode" in
       step "known open faults" reported known known_faults
       known=(known=known)
     fi
+    suite_contracts
     step receipt receipt full-forms=not-ignored "count=exact:nrese-sparql::it/$count" "${known[@]}" "${stack[@]}"
     ;;
   nightly-outside)
