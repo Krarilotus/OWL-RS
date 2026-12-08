@@ -6,7 +6,7 @@ use std::fmt::Write as _;
 
 use nrese_exec::memory::{MemoryWatch, Reading, Unread};
 
-use super::kernel::Clause;
+use super::kernel::{CLASH_BUILT, ClashKey, Clause, Support};
 use super::tests::{dataset, raw_quads};
 use super::*;
 use crate::{StoreConfig, StoreService};
@@ -387,4 +387,74 @@ fn a_list_below_the_edge_keeps_its_clash() {
         denials.contains(&"disjoint classes <http://example.com/a> and <http://example.com/b>"),
         "{denials:?}"
     );
+}
+
+/// Contract C, proof 2: one individual typed in every member of a disjoint class list holds
+/// one clash denial per pair, each bound into a key. Building them spends every denial and
+/// every key on the assessment's countdown, which reads the stop each `POLL_UNITS` units, so
+/// a stop that turns true inside that build ends the assessment there: no verdict, no
+/// certificate, and no more than one interval built after it. A stop that never turns true
+/// gives every pair's key, in order.
+#[test]
+fn a_stopped_clash_build_gives_no_verdict() {
+    // Enough pairs that the build spans several intervals: each denial and key is one unit.
+    const MEMBERS: usize = 128;
+    let pairs = MEMBERS * (MEMBERS - 1) / 2;
+    let interval = nrese_exec::POLL_UNITS as usize;
+    assert!(
+        pairs / 4 + interval < pairs,
+        "a read falls inside each stopped row"
+    );
+    let classes = (0..MEMBERS)
+        .map(|i| format!("<{}>", long_iri('c', i)))
+        .collect::<Vec<_>>();
+    let at = dataset([format!(
+        "{} :x a {} .",
+        disjoint_list(Members::Classes, MEMBERS, ""),
+        classes.join(" , ")
+    )]);
+    let assess = |stop: &dyn Fn() -> bool| {
+        CLASH_BUILT.set(0);
+        let binding = Binding {
+            budget: &Budget::unlimited(),
+            unresolved: &BTreeSet::new(),
+            custom_rules: false,
+        };
+        decide(&at, binding, stop)
+    };
+
+    // The members' names are padded to one length, so pair order is name order.
+    let mut expected = KeySupports::new();
+    for (i, left) in classes.iter().enumerate() {
+        for right in &classes[i + 1..] {
+            let key = ClashKey {
+                denial: format!("disjoint classes {left} and {right}"),
+                individuals: vec!["{<http://example.com/x>}".to_owned()],
+            };
+            expected.insert(key, [Support::Local].into());
+        }
+    }
+    let decided = assess(&|| false).unwrap();
+    assert_eq!(decided.verdict(), Verdict::Inconsistent);
+    let proof = decided.clash().expect("a clash certificate");
+    assert!(
+        proof.keys.iter().eq(expected.keys()),
+        "{} keys",
+        proof.keys.len()
+    );
+    assert!(proof.supports == expected, "the supports differ");
+    let built = 2 * pairs;
+    assert_eq!(CLASH_BUILT.get(), built, "each pair's denial, then its key");
+
+    // True only while the build runs, after `n` of its denials and keys: read nowhere else.
+    for (row, n) in [("the denials", pairs / 4), ("the keys", pairs + pairs / 4)] {
+        let result = assess(&move || (n..built).contains(&CLASH_BUILT.get()));
+        assert!(
+            matches!(result, Err(StoreError::MaterialisationCancelled)),
+            "{row}: {:?}",
+            result.map(|assessment| assessment.verdict())
+        );
+        let after = CLASH_BUILT.get() - n;
+        assert!(after <= interval, "{row}: {after} built after the stop");
+    }
 }

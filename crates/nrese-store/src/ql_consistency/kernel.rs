@@ -801,11 +801,15 @@ type Denials = BTreeMap<String, BTreeSet<Support>>;
 pub(crate) type KeySupports = BTreeMap<ClashKey, BTreeSet<Support>>;
 
 fn record(out: &mut Denials, denial: String, support: Support) {
+    #[cfg(test)]
+    CLASH_BUILT.with(|count| count.set(count.get() + 1));
     out.entry(denial).or_default().insert(support);
 }
 
 fn bind(keys: &mut KeySupports, denials: Denials, individuals: &[String]) {
     for (denial, supports) in denials {
+        #[cfg(test)]
+        CLASH_BUILT.with(|count| count.set(count.get() + 1));
         keys.entry(ClashKey::new(denial, individuals.to_vec()))
             .or_default()
             .extend(supports);
@@ -1101,6 +1105,8 @@ impl ABox {
 #[cfg(test)]
 thread_local! {
     pub(super) static DATA_KEY_ATOMS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// The clash denials recorded and the keys bound from them.
+    pub(super) static CLASH_BUILT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 pub(super) fn merge_keys(into: &mut KeySupports, from: &KeySupports) {
