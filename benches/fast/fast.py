@@ -281,18 +281,22 @@ WATCH_FILES = ("frozen", "verdict.json", "watch.log", "watcher.pid")
 
 
 def claim(left: Path) -> Path | None:
-    """A dead run's watch directory (QUIET_HOME/<runner pid>[.<claimer pid>]) renamed to this run's claim,
-    once its runner, its watcher (watcher.pid) and any earlier claimer are gone (alive: /proc/<pid>);
+    """A dead run's watch directory (QUIET_HOME/<runner pid>[.<claimer pid>...]) renamed to this run's claim
+    (its name and this pid: unique), once its runner and any earlier claimer are gone and then its watcher
+    (watcher.pid, read only after them: a runner alive then may still record it) (alive: /proc/<pid>);
     None for a link or no such directory, while one lives, or when another run's rename came first."""
     pids = left.name.split(".")
     if left.is_symlink() or not left.is_dir() or not all(p.isdigit() for p in pids):
         return None
-    with contextlib.suppress(OSError):
-        pids += (left / "watcher.pid").read_text(encoding="utf-8").split()
     if any(Path(f"/proc/{p}").exists() for p in pids):
         return None
+    watcher: list[str] = []
     with contextlib.suppress(OSError):
-        return left.rename(left.with_name(f"{pids[0]}.{os.getpid()}"))
+        watcher = (left / "watcher.pid").read_text(encoding="utf-8").split()
+    if any(Path(f"/proc/{p}").exists() for p in watcher):
+        return None
+    with contextlib.suppress(OSError):
+        return left.rename(left.with_name(f"{left.name}.{os.getpid()}"))
     return None
 
 
@@ -315,7 +319,12 @@ def watched(scope: str):
     script = str(ROOT / "scripts" / "lib" / "quiet-watch.py")
     dead = [] if named else [c for d in QUIET_HOME.iterdir() if d != state and (c := claim(d))]
     for left in [state, *dead]:
-        if (left / "frozen").exists() and subprocess.run([sys.executable, script, str(left), "--resume"],
+        if (left / "frozen").is_symlink():
+            if left == state:
+                raise RuntimeError(f"{left / 'frozen'} is a link, not a watch's journal")
+            print(f"watch: {left / 'frozen'} is a link, not a watch's journal: left there")
+            continue
+        if (left / "frozen").is_file() and subprocess.run([sys.executable, script, str(left), "--resume"],
                                                          check=False).returncode:
             raise RuntimeError(f"an earlier watcher's suspensions couldn't be resumed ({left / 'frozen'})")
         if left != state:

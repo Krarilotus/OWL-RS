@@ -4228,6 +4228,22 @@ sys.exit(int(os.environ.get("STUB_EXIT", "0")))
             self.assertEqual([p.name for p in home.glob("*/*") if not p.parent.is_symlink()], ["notes.txt"])
             self.assertTrue((elsewhere / "frozen").exists())
 
+    def test_a_dead_runs_journal_that_is_a_link_is_neither_resumed_nor_removed(self):
+        """Spec (timing-guard review r3, S9): settling resumed a `frozen` that is a link, acting on its
+        target as a journal. Only a journal that is a file is resumed; a link is left there."""
+        with tempfile.TemporaryDirectory() as tmp:
+            home, target = Path(tmp) / "home", Path(tmp) / "elsewhere"
+            target.write_text("pid 53 779 boot-1\n", encoding="utf-8")
+            dead = self.dead_run(home)
+            (dead / "frozen").unlink()
+            try:
+                (dead / "frozen").symlink_to(target)
+            except OSError:
+                self.skipTest("a link needs a privilege on Windows: checked on Linux")
+            self.block_watched_by_a_stub(Path(tmp), lambda c, label, rep: record(case=c["name"]), {})
+            self.assertEqual(target.read_text(encoding="utf-8"), "pid 53 779 boot-1\n")
+            self.assertEqual([(p / "frozen").is_symlink() for p in home.iterdir()], [True])
+
 
 if __name__ == "__main__":
     unittest.main()
