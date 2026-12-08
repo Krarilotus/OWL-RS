@@ -1,4 +1,4 @@
-//! D16-1532: with the QL assessment on, the reader allocates a k-ary list's pair expansion
+//! With the QL assessment on, the reader allocates a k-ary list's pair expansion
 //! only after admitting it against the scratch budget and, from a grain up, against the
 //! process room read then. What it can't admit is refused before it is allocated.
 

@@ -96,8 +96,8 @@ mod tests;
 #[cfg(test)]
 pub(super) use tests::{Selected, read};
 
-/// What the assessment admits an allocation by before making it (D16-1532): its scratch
-/// budget, and the process watch, if there is one.
+/// What the assessment admits a k-ary list's expansion and its reference collects by before
+/// allocating them: its scratch budget, and the process watch, if there is one.
 #[derive(Clone, Copy)]
 pub(super) struct Admit<'a> {
     pub(super) scratch: &'a Budget,
@@ -839,8 +839,8 @@ impl Reader<'_> {
         Ok(binding)
     }
 
-    /// A k-ary list's pairs into `out`, `per_pair` clauses each, then `after` (D16-1532):
-    /// `out` grows once by all of them, admitted first, and the pairs are polled.
+    /// A k-ary list's pairs into `out`, `per_pair` clauses each, then `after`: `out` grows
+    /// once by all of them, admitted first, and the pairs are polled.
     fn expand<D: Heap>(
         &self,
         operands: &[D],
