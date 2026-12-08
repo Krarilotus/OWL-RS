@@ -46,7 +46,8 @@ use nrese_rdf::Variable;
 use nrese_sparql_syntax::algebra::{
     AggregateExpression, AggregateFunction, Expression, GraphPattern,
 };
-use nrese_sparql_syntax::term::TriplePattern;
+use nrese_sparql_syntax::internal;
+use nrese_sparql_syntax::term::{TermPattern, TriplePattern};
 
 use super::{
     Context, NativeResult, Solutions, as_path, bound_variables, expression_variables, pushdown,
@@ -90,10 +91,74 @@ pub(super) fn joins(pattern: &GraphPattern) -> bool {
     }
 }
 
+/// The variables whose columns `pattern`'s solutions carry: those in scope (SPARQL 1.1
+/// §18.2.1), and the blank nodes of its triple patterns and path ends, which the executor
+/// evaluates as variables ([`triple_variables`]). Inputs of a join share a blank node where
+/// the parser split one group's triples (around a path, `[ ]` or a `FILTER`); it is then a
+/// join key like a shared variable. Walks the shapes the in-scope walk walks, and stops
+/// where it stops: the blank nodes under a subquery, a `GROUP BY` or `VALUES` stay theirs.
+/// It also stops at `SERVICE`: the endpoint answers the variables in scope, and a blank
+/// node of the remote pattern comes back as no column.
+pub(super) fn scope_with_blank_nodes(pattern: &GraphPattern) -> Vec<Variable> {
+    let mut variables = in_scope(pattern);
+    add_blank_nodes(pattern, &mut variables);
+    variables
+}
+
+/// The variables in scope (SPARQL 1.1 §18.2.1), blank nodes left out. Every choice of a
+/// route takes this set; only the columns a join keeps take [`scope_with_blank_nodes`].
 pub(super) fn in_scope(pattern: &GraphPattern) -> Vec<Variable> {
     let mut variables = Vec::new();
     bound_variables(pattern, &mut variables);
     variables
+}
+
+fn add_blank_nodes(pattern: &GraphPattern, to: &mut Vec<Variable>) {
+    fn term(t: &TermPattern, to: &mut Vec<Variable>) {
+        match t {
+            TermPattern::BlankNode(b) => add(to, [internal::blank_variable(b)]),
+            TermPattern::Triple(triple) => {
+                term(&triple.subject, to);
+                term(&triple.object, to);
+            }
+            TermPattern::NamedNode(_) | TermPattern::Literal(_) | TermPattern::Variable(_) => {}
+        }
+    }
+    match pattern {
+        GraphPattern::Bgp { patterns } => {
+            for triple in patterns {
+                term(&triple.subject, to);
+                term(&triple.object, to);
+            }
+        }
+        GraphPattern::Path {
+            subject, object, ..
+        } => {
+            term(subject, to);
+            term(object, to);
+        }
+        GraphPattern::Join { inputs } | GraphPattern::Union { inputs } => {
+            for input in inputs {
+                add_blank_nodes(input, to);
+            }
+        }
+        GraphPattern::LeftJoin { left, right, .. } | GraphPattern::Lateral { left, right } => {
+            add_blank_nodes(left, to);
+            add_blank_nodes(right, to);
+        }
+        GraphPattern::Minus { left, .. } => add_blank_nodes(left, to),
+        GraphPattern::Graph { inner, .. }
+        | GraphPattern::Extend { inner, .. }
+        | GraphPattern::Filter { inner, .. }
+        | GraphPattern::OrderBy { inner, .. }
+        | GraphPattern::Distinct { inner }
+        | GraphPattern::Reduced { inner }
+        | GraphPattern::Slice { inner, .. } => add_blank_nodes(inner, to),
+        GraphPattern::Group { .. }
+        | GraphPattern::Values { .. }
+        | GraphPattern::Project { .. }
+        | GraphPattern::Service { .. } => {}
+    }
 }
 
 fn add(to: &mut Vec<Variable>, variables: impl IntoIterator<Item = Variable>) {
@@ -160,7 +225,8 @@ impl Context<'_> {
                 // Each input keeps what the consumer reads and what it shares with another
                 // input (a fold of binary joins keeps the same: at each step, what the
                 // two sides share).
-                let scopes: Vec<Vec<Variable>> = inputs.iter().map(in_scope).collect();
+                let scopes: Vec<Vec<Variable>> =
+                    inputs.iter().map(scope_with_blank_nodes).collect();
                 let mut keep = needed.to_vec();
                 for (i, scope) in scopes.iter().enumerate() {
                     add(
@@ -213,7 +279,8 @@ impl Context<'_> {
                 right,
                 expression,
             } if !expression.as_ref().is_some_and(pushdown::per_solution) => {
-                let (left_scope, right_scope) = (in_scope(left), in_scope(right));
+                let (left_scope, right_scope) =
+                    (scope_with_blank_nodes(left), scope_with_blank_nodes(right));
                 let mut keep = needed.to_vec();
                 add(
                     &mut keep,
