@@ -1028,7 +1028,11 @@ impl RoleWalk {
     /// The depth of a walk of one of its parts: inside its alternatives' brackets, where it
     /// has a name of its own, and inside a closure's `(…)+`, or a chain's sequence. That is in
     /// brackets of its own where it is one of the alternatives; without them, it may be the
-    /// walk's only path, spliced into the sequence around it.
+    /// walk's only path, spliced into the sequence around it. Every built walk but the first
+    /// has a name of its own: each property the ontology's reader gives is an IRI or the
+    /// inverse of one, and a walk's sub-roles include its own role, so the count grows with
+    /// each link up to the limit. A walk past the limit builds no paths and so has no name;
+    /// its parts are no less deep, and past the limit too.
     fn below(&self, closure: bool) -> usize {
         let named = usize::from(self.named);
         self.depth + named + if closure { 1 } else { named }
