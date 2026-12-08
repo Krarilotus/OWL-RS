@@ -945,3 +945,116 @@ fn a_reader_whose_builder_was_cancelled_builds_again_and_answers() {
         "g15's reader derives w a D"
     );
 }
+
+/// What a build answered under a reading query cancelled before it began, and the support
+/// groundings it ran to their end on this thread, then those it ran under no cancellation.
+type StoppedThenWhole = (Result<(), Unavailable>, u64, u64);
+
+/// `build` run under a reading query cancelled before it began, then under none (which must
+/// answer): [`StoppedThenWhole`].
+fn stopped_then_whole<T>(build: impl Fn(&Work) -> Result<T, Unavailable>) -> StoppedThenWhole {
+    use crate::witness::{self, Site};
+    let token = CancellationToken::new();
+    token.cancel();
+    let cancelled = Work {
+        budget: Arc::new(Budget::unlimited()),
+        cancellation: Some(token),
+    };
+    let uncancelled = Work {
+        budget: Arc::new(Budget::unlimited()),
+        cancellation: None,
+    };
+    let start = witness::get(Site::SupportGrounding);
+    let stopped = build(&cancelled).map(drop);
+    let between = witness::get(Site::SupportGrounding);
+    let whole = build(&uncancelled).map(drop);
+    let end = witness::get(Site::SupportGrounding);
+    assert!(whole.is_ok(), "an uncancelled build answers: {whole:?}");
+    (stopped, between - start, end - between)
+}
+
+/// What is wrong with `case`'s [`StoppedThenWhole`]: the cancelled build answered other than
+/// `Cancelled` or grounded, or the uncancelled one didn't ground exactly once.
+fn judged(case: &str, (stopped, cancelled, whole): StoppedThenWhole) -> Vec<String> {
+    let mut wrong = Vec::new();
+    if !matches!(stopped, Err(Unavailable::Cancelled)) {
+        wrong.push(format!("{case}: answered {stopped:?} once cancelled"));
+    }
+    if cancelled > 0 {
+        wrong.push(format!("{case}: grounded {cancelled} times once cancelled"));
+    }
+    if whole != 1 {
+        wrong.push(format!(
+            "{case}: grounded {whole} times uncancelled, not once"
+        ));
+    }
+    wrong
+}
+
+/// Spec (`Supports::view`: `Err` when the reading query is cancelled; `Work`: what polls it
+/// stops there, before it charges or keeps more): a support build whose reading query was
+/// cancelled before it grounds the rule program answers `Cancelled` and grounds nothing.
+/// Four builds, each with a grounding of its own: the sets computed afresh, the sets updated
+/// from the revision before's, the re-derived facts, and a reader's closure. Each runs again
+/// uncancelled, which grounds once (the count is on its path); the sets' second runs are
+/// counted as computed, then as updated (the path taken). Every case runs, then the test
+/// answers.
+#[test]
+fn a_support_build_whose_stop_fired_grounds_nothing() {
+    let store = past_the_cap();
+    let reasoner = nrese_reasoner::ReasonerService::new(nrese_reasoner::ReasonerConfig::for_mode(
+        nrese_reasoner::ReasoningMode::for_ruleset(nrese_reasoner::rulesets::Ruleset::Owl2Rl),
+    ));
+    let pipeline = crate::MutationPipeline::new(Arc::new(store.clone()), Arc::new(reasoner));
+    let supports = store.supports();
+    let compilation = Compilation {
+        hide_unnamed_classes: false,
+        by_representatives: false,
+        compact: false,
+        cap: 16,
+        replica: false,
+    };
+    let mut wrong = Vec::new();
+    // The sets computed afresh: none computed before.
+    let before = store.read_snapshot(None).unwrap();
+    let (_, generation) = supports.cell_for(&before).unwrap();
+    let computed = supports.statistics().computed;
+    wrong.extend(judged(
+        "the sets computed",
+        stopped_then_whole(|work| supports.compute(&before, &generation, compilation, work)),
+    ));
+    if supports.statistics().computed != computed + 1 {
+        wrong.push("the sets computed: not counted as computed".to_owned());
+    }
+    // The sets updated: those of the revision before, a commit since.
+    pipeline
+        .execute_update(&crate::SparqlUpdateRequest::new(format!(
+            "INSERT DATA {{ <{EX}x> a <{EX}C> }}"
+        )))
+        .unwrap();
+    let after = store.read_snapshot(None).unwrap();
+    let (_, generation) = supports.cell_for(&after).unwrap();
+    let updated = supports.statistics().updated;
+    wrong.extend(judged(
+        "the sets updated",
+        stopped_then_whole(|work| supports.compute(&after, &generation, compilation, work)),
+    ));
+    if supports.statistics().updated != updated + 1 {
+        wrong.push("the sets updated: not counted as updated".to_owned());
+    }
+    // The re-derived facts.
+    wrong.extend(judged(
+        "the re-derived facts",
+        stopped_then_whole(|work| {
+            supports.compute_rederived(&after, &generation, compilation, work)
+        }),
+    ));
+    // A reader's closure.
+    let rules = generation.rules.as_ref().expect("the rules in place");
+    let access = reader_of("g00", true);
+    wrong.extend(judged(
+        "a reader's closure",
+        stopped_then_whole(|work| supports.within(&after, &access, rules, compilation, work)),
+    ));
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
