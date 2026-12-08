@@ -37,9 +37,9 @@ use crate::memory::{Reading, Unread};
 /// The lock order: a level's lock, then its parent's if the parent has one, child to
 /// parent (acyclic, a tree), then the root's atomics (the root has no lock). No callback
 /// runs under a lock: every lazy limit up to the root ([`Self::lazy`]) is found before the
-/// first lock is taken. Releases take no lock, and what may go without (a refill, an
-/// optional charge) takes a lock only if it is free, else nothing ([`Wait`]): only a
-/// required charge waits.
+/// first lock is taken. Releases take no lock, and a refill takes a lock only if it is
+/// free, else nothing ([`Self::take_up_to`]). A charge, required or optional, waits for a
+/// lock, held across two atomic steps, never for room.
 #[derive(Debug)]
 pub struct SharedBudget {
     /// The limit in bytes; [`UNRESOLVED`] until a lazy budget's first need finds it.
@@ -123,8 +123,8 @@ impl Held {
         self.serial.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// This level's lock if it is free now, else nothing: for what may go without, which
-    /// never waits ([`Wait::No`]).
+    /// This level's lock if it is free now, else nothing: for a refill, which may go
+    /// without and never waits ([`SharedBudget::take_up_to`]).
     fn serial_now(&self) -> Option<MutexGuard<'_, ()>> {
         match self.serial.try_lock() {
             Ok(serial) => Some(serial),
@@ -132,15 +132,6 @@ impl Held {
             Err(std::sync::TryLockError::WouldBlock) => None,
         }
     }
-}
-
-/// Whether a charge at a [`SharedBudget`] within another may wait for that level's lock: a
-/// required charge does; an optional one, which may go without, doesn't, and finding the
-/// lock taken is refused as if the level had no room (its refusal is never recorded).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Wait {
-    Yes,
-    No,
 }
 
 /// A lazy [`SharedBudget`]'s limit: `explicit` bytes or the default share, of the capacity
@@ -273,9 +264,8 @@ impl SharedBudget {
 
     /// Charges `bytes` here and above; refused anywhere, nothing is charged, and nothing
     /// was shown ([`SharedBudget`]). This level's refusal comes first: a charge it refuses
-    /// never reaches the levels above. A level's lock is waited for only if `wait` says so
-    /// ([`Wait`]).
-    fn charge_as(&self, bytes: usize, wait: Wait) -> Result<(), Refused> {
+    /// never reaches the levels above.
+    fn charge(&self, bytes: usize) -> Result<(), Refused> {
         #[cfg(test)]
         writes::count();
         let refused = |limit, used, unread| {
@@ -310,13 +300,7 @@ impl SharedBudget {
             }
         };
         let above = parent.unread_up_to_the_root();
-        let _serial = match wait {
-            Wait::Yes => self.used.serial(),
-            Wait::No => match self.used.serial_now() {
-                Some(serial) => serial,
-                None => return refused(limit, self.used(), false),
-            },
-        };
+        let _serial = self.used.serial();
         let used = self.used.bytes.load(Ordering::Relaxed);
         if used.checked_add(bytes).is_none_or(|next| next > limit) {
             return refused(limit, used, false);
@@ -326,7 +310,7 @@ impl SharedBudget {
         }
         #[cfg(test)]
         seam::between_levels();
-        parent.charge_as(bytes, wait)?;
+        parent.charge(bytes)?;
         let before = self.used.bytes.fetch_add(bytes, Ordering::Relaxed);
         self.peak.fetch_max(before + bytes, Ordering::Relaxed);
         Ok(())
@@ -870,7 +854,7 @@ impl Budget {
     fn take_above(&self, bytes: usize, record: bool) -> Result<(), BudgetExceeded> {
         let above = match &self.parent {
             Some(Parent::Server(shared)) => {
-                self.charge_server(shared, bytes, Wait::Yes)
+                self.charge_server(shared, bytes)
                     .map_err(|refused| BudgetExceeded {
                         limit: refused.limit,
                         requested: bytes,
@@ -907,8 +891,10 @@ impl Budget {
     }
 
     /// `bytes` charged here and at every level above where every level has room for them, else
-    /// nothing; never recorded as refused, never waiting: an optional charge (a vector's
-    /// doubling beyond what it asks, [`hold::Charge::renew_up_to`]). Whether it was taken.
+    /// nothing; never recorded as refused, never waiting for room, though it may wait for a
+    /// shared level's lock, held across two atomic steps ([`SharedBudget`]): an optional
+    /// charge (a vector's doubling beyond what it asks, [`hold::Charge::renew_up_to`]).
+    /// Whether it was taken.
     pub(crate) fn try_take(&self, bytes: usize) -> bool {
         #[cfg(test)]
         calls::count();
@@ -929,7 +915,7 @@ impl Budget {
             }
         }
         let above = match &self.parent {
-            Some(Parent::Server(shared)) => self.charge_server(shared, bytes, Wait::No).is_ok(),
+            Some(Parent::Server(shared)) => self.charge_server(shared, bytes).is_ok(),
             Some(Parent::Envelope(envelope)) => envelope.try_take(bytes),
             None => true,
         };
@@ -1041,14 +1027,9 @@ impl Budget {
     /// of half the cap in the same charge where both fit, else alone. Refused as an exact
     /// charge of the rest is, the credit it drew on kept. (Half: what the request releases
     /// then fits the credit up to its cap, so a lookup's charge and release write nothing.)
-    fn charge_server(
-        &self,
-        shared: &SharedBudget,
-        bytes: usize,
-        wait: Wait,
-    ) -> Result<(), Refused> {
+    fn charge_server(&self, shared: &SharedBudget, bytes: usize) -> Result<(), Refused> {
         if !self.credits {
-            return shared.charge_as(bytes, wait);
+            return shared.charge(bytes);
         }
         let from_credit = self.take_credit(bytes);
         let rest = bytes - from_credit;
@@ -1066,13 +1047,13 @@ impl Budget {
         let new_credit = if self.refused() { 0 } else { cap / 2 };
         if new_credit > 0
             && let Some(with_credit) = rest.checked_add(new_credit)
-            && shared.charge_as(with_credit, wait).is_ok()
+            && shared.charge(with_credit).is_ok()
         {
             self.add_credit(shared, new_credit);
             return Ok(());
         }
         shared
-            .charge_as(rest, wait)
+            .charge(rest)
             .inspect_err(|_| self.add_credit(shared, from_credit))
     }
 
@@ -3949,7 +3930,7 @@ mod tests {
         fn capacity() -> Reading {
             PROCESS.with(|process| {
                 if let Some(process) = process.borrow().as_ref() {
-                    let admitted = process.charge_as(50, Wait::Yes).is_ok();
+                    let admitted = process.charge(50).is_ok();
                     if admitted {
                         process.release(50);
                     }
@@ -3959,7 +3940,7 @@ mod tests {
             Ok(u64::MAX)
         }
         let process = SharedBudget::new(100);
-        process.charge_as(20, Wait::Yes).unwrap();
+        process.charge(20).unwrap();
         let pool = SharedBudget {
             limit: AtomicUsize::new(UNRESOLVED),
             resolve: Some(Resolve {
@@ -3971,7 +3952,7 @@ mod tests {
             parent: Some(Arc::clone(&process)),
         };
         PROCESS.with(|slot| *slot.borrow_mut() = Some(Arc::clone(&process)));
-        let query = pool.charge_as(40, Wait::Yes);
+        let query = pool.charge(40);
         PROCESS.with(|slot| *slot.borrow_mut() = None);
         // The premises: the second charge was made during the query's, and the pool
         // refused the query's 40.
@@ -3995,7 +3976,7 @@ mod tests {
     fn a_charge_the_pool_refuses_never_reaches_the_process() {
         let process = SharedBudget::new(100);
         let pool = SharedBudget::within(50, Arc::clone(&process));
-        pool.charge_as(20, Wait::Yes).unwrap();
+        pool.charge(20).unwrap();
         // The premise: the pool refused the 40.
         let refused = pool
             .charge(40)
@@ -4013,8 +3994,8 @@ mod tests {
     fn pool_within_a_full_process() -> (Arc<SharedBudget>, Arc<SharedBudget>) {
         let process = SharedBudget::new(100);
         let pool = SharedBudget::within(50, Arc::clone(&process));
-        pool.charge_as(20, Wait::Yes).unwrap();
-        process.charge_as(70, Wait::Yes).unwrap();
+        pool.charge(20).unwrap();
+        process.charge(70).unwrap();
         (process, pool)
     }
 
@@ -4031,7 +4012,7 @@ mod tests {
         let (pool, slot) = (Arc::clone(pool), std::rc::Rc::clone(&handle));
         seam::between_levels_once(move || {
             let other = Arc::clone(&pool);
-            let thread = std::thread::spawn(move || other.charge_as(bytes, Wait::Yes).is_ok());
+            let thread = std::thread::spawn(move || other.charge(bytes).is_ok());
             let deadline = Instant::now() + Duration::from_secs(30);
             while pool.used.waiting.load(Ordering::SeqCst) == 0 && !thread.is_finished() {
                 assert!(
@@ -4055,7 +4036,7 @@ mod tests {
     fn a_charge_the_process_refuses_never_refuses_another_at_the_pool() {
         let (process, pool) = pool_within_a_full_process();
         let other = other_charge_between_levels(&pool, 10);
-        let query = pool.charge_as(25, Wait::Yes);
+        let query = pool.charge(25);
         // The premises: the other charge was made during the query's, and the process
         // refused the query's 25.
         let second = other
@@ -4088,7 +4069,7 @@ mod tests {
         let seen = std::rc::Rc::new(std::cell::Cell::new(None));
         let (reader, at) = (Arc::clone(&pool), std::rc::Rc::clone(&seen));
         seam::between_levels_once(move || at.set(Some(reader.remaining())));
-        let query = pool.charge_as(25, Wait::Yes);
+        let query = pool.charge(25);
         // The premises: the room was read during the query's charge, which the process
         // refused.
         let room = seen
@@ -4132,10 +4113,10 @@ mod tests {
     fn a_charges_peak_is_a_level_the_pool_held() {
         let process = SharedBudget::new(100);
         let pool = SharedBudget::within(50, Arc::clone(&process));
-        pool.charge_as(20, Wait::Yes).unwrap();
+        pool.charge(20).unwrap();
         let releaser = Arc::clone(&pool);
         seam::between_levels_once(move || releaser.release(20));
-        pool.charge_as(25, Wait::Yes).unwrap();
+        pool.charge(25).unwrap();
         // The premise: the 20 were released and the 25 admitted.
         assert_eq!((pool.used(), process.used()), (25, 25), "the charges");
         assert_eq!(pool.peak(), 25, "the pool's peak is a level it never held");
@@ -4149,9 +4130,9 @@ mod tests {
     fn charges_at_once_never_take_the_pool_past_its_limit() {
         let process = SharedBudget::new(100);
         let pool = SharedBudget::within(50, Arc::clone(&process));
-        pool.charge_as(20, Wait::Yes).unwrap();
+        pool.charge(20).unwrap();
         let other = other_charge_between_levels(&pool, 10);
-        let query = pool.charge_as(25, Wait::Yes).is_ok();
+        let query = pool.charge(25).is_ok();
         let second = other
             .borrow_mut()
             .take()
@@ -4189,7 +4170,7 @@ mod tests {
                     holding.send(()).unwrap();
                     let _ = wait.recv();
                 });
-                pool.charge_as(bytes, Wait::Yes).is_ok()
+                pool.charge(bytes).is_ok()
             })
         };
         held.recv()
