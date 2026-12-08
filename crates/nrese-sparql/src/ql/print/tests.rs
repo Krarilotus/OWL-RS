@@ -1255,6 +1255,54 @@ fn an_existential_over_a_property_chain_past_the_limit_is_refused_for_its_nestin
     }
 }
 
+/// `:a0` to `:a{n}`, the inverse of each `:ai` implied by the chain of `:a{i+1}` and `:z`: the
+/// paths of `:a0` go through the inverse of `:a1`, then `:a2` itself, then the inverse of
+/// `:a3`, the orientations alternating, two levels deeper with each link, with no
+/// sub-property in the hierarchy. Closed, the inverse of `:a{n}` is implied by the
+/// chain of `:a0` and `:z` too, so that `:a0` is implied through itself.
+fn inverse_chain(n: usize, closed: bool) -> String {
+    let mut turtle = String::from(":z a owl:ObjectProperty .\n");
+    let links = if closed { n + 1 } else { n };
+    for i in 0..links {
+        let next = if i < n { i + 1 } else { 0 };
+        turtle.push_str(&format!(
+            ":a{i} a owl:ObjectProperty .
+             _:inverse{i} owl:inverseOf :a{i} ; owl:propertyChainAxiom ( :a{next} :z ) .\n"
+        ));
+    }
+    turtle.push_str(&format!(":a{n} a owl:ObjectProperty .\n"));
+    turtle
+}
+
+/// Spec: a property's paths are walked in the same stack however deep its chains nest: in a
+/// thread the test starts with a stack of 1 MiB, a property over a chain of 10,000 links and
+/// one over 100,000 are refused as one of 64 links is, with the parser's own reason at the
+/// place it stops reading; closed, both are refused as defined through themselves.
+#[test]
+fn a_property_chain_is_walked_in_the_same_stack_at_any_depth() {
+    let query = "SELECT ?x ?y WHERE { ?x :a0 ?y }";
+    let refused = |turtle: String| {
+        let e = engine(&turtle);
+        match on_stack(1 << 20, || printed(&e, query, PrintForm::Paths)) {
+            Printed::NotExpressible(reasons) => reasons,
+            Printed::Query { text, .. } => panic!("printed, {} deep", depth(&text)),
+        }
+    };
+    let short = refused(inverse_chain(64, false));
+    assert!(
+        short.iter().any(|r| r.contains("isn't read back")),
+        "{short:?}"
+    );
+    for n in [10_000, 100_000] {
+        assert_eq!(refused(inverse_chain(n, false)), short, "{n} links");
+        assert_eq!(
+            refused(inverse_chain(n, true)),
+            ["<http://e/a0> is defined through itself (a recursive property chain)"],
+            "closed, {n} links"
+        );
+    }
+}
+
 /// Spec: the parts of an intersection on the right of an axiom are each implied, however
 /// deep intersections nest there: `:C` implied the intersection of `:A0` and the next
 /// intersection, 10,000 deep (labelled blank nodes: the text doesn't nest), prints in both
