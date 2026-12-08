@@ -533,6 +533,8 @@ fn impossible_role_order(ontology: &ReadView) -> Option<(ObjProp, ObjProp)> {
             (false, false) => chain,
         };
         pairs.extend(required.iter().map(|&lower| (lower, *upper)));
+        #[cfg(test)]
+        role_order_tests::count(required.len());
     }
     if pairs.is_empty() {
         return None;
@@ -543,6 +545,8 @@ fn impossible_role_order(ontology: &ReadView) -> Option<(ObjProp, ObjProp)> {
     let mut before: BTreeMap<ObjProp, Vec<ObjProp>> = BTreeMap::new();
     let mut after: HashMap<ObjProp, Vec<ObjProp>> = HashMap::new();
     while let Some((lower, upper)) = pairs.pop_front() {
+        #[cfg(test)]
+        role_order_tests::count(1);
         if lower == upper {
             return Some((lower, upper));
         }
@@ -553,12 +557,10 @@ fn impossible_role_order(ontology: &ReadView) -> Option<(ObjProp, ObjProp)> {
             .map(|&p| (p, upper));
         let successors = after.get(&upper).into_iter().flatten().map(|&s| (lower, s));
         let inverted = matches!(upper, ObjProp::Named(_)).then(|| (lower.inverse(), upper));
-        pairs.extend(
-            predecessors
-                .chain(successors)
-                .chain(inverted)
-                .filter(|&p| seen.insert(p)),
-        );
+        let candidates = predecessors.chain(successors).chain(inverted);
+        #[cfg(test)]
+        let candidates = candidates.inspect(|_| role_order_tests::count(1));
+        pairs.extend(candidates.filter(|&p| seen.insert(p)));
         before.entry(upper).or_default().push(lower);
         after.entry(lower).or_default().push(upper);
     }
@@ -567,6 +569,8 @@ fn impossible_role_order(ontology: &ReadView) -> Option<(ObjProp, ObjProp)> {
     let mut hierarchy: HashMap<ObjProp, Vec<ObjProp>> = HashMap::new();
     let mut include = |lower: ObjProp, upper: ObjProp| {
         for (a, b) in [(lower, upper), (lower.inverse(), upper.inverse())] {
+            #[cfg(test)]
+            role_order_tests::count(1);
             hierarchy.entry(a).or_default().push(b);
         }
     };
@@ -595,6 +599,8 @@ fn impossible_role_order(ontology: &ReadView) -> Option<(ObjProp, ObjProp)> {
         reached.clear();
         todo.push(upper);
         while let Some(lower) = todo.pop() {
+            #[cfg(test)]
+            role_order_tests::count(1);
             if !reached.insert(lower) {
                 continue;
             }
@@ -982,6 +988,9 @@ fn entities_of<'w>(
     }
     (out, ind)
 }
+
+#[cfg(test)]
+mod role_order_tests;
 
 #[cfg(test)]
 mod tests {
