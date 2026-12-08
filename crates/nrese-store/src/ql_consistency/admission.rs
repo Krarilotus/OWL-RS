@@ -66,6 +66,7 @@ impl DeferredAssertions {
             .filter(|key| !schema_denials.contains(key.denial.as_str()))
             .map(|key| key.individuals.as_slice())
             .collect::<BTreeSet<_>>();
+        let mut countdown = Countdown::new(stop)?;
         for (binding, assertions) in &self.assertions {
             super::check_stop(stop)?;
             // A blank's class assertions share one existential witness. An
@@ -76,7 +77,10 @@ impl DeferredAssertions {
                     .get(binding)
                     .into_iter()
                     .flatten()
-                    .any(|role| compiled.constrained_edge(role))
+                    .map(|role| compiled.constrained_edge(role, &mut countdown))
+                    .find(|edge| !matches!(edge, Ok(false)))
+                    .transpose()?
+                    .is_some()
                 || clashing_bindings.contains(binding.as_slice())
                 || binding
                     .iter()
