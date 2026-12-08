@@ -47,8 +47,9 @@ fn main() -> Result<()> {
     // (`threads`): the parallel pool's, the async runtime's, and, for every command but
     // `serve`, the one the command runs on in place of this one, whose stack is the operating
     // system's. `serve` blocks on its runtime from this thread: it parses no query here (its
-    // requests are parsed and run on the runtime's threads), and what its start allocates
-    // stays with this thread's heap, where the requests' frees can be reused.
+    // requests are parsed and run on the runtime's threads, the store's open parses its kept
+    // shapes and pinned queries on a thread of its own), and what its start allocates stays
+    // with this thread's heap, where the requests' frees can be reused.
     let stack = nrese_server::threads::QUERY_STACK;
     let start = move || {
         let runtime =

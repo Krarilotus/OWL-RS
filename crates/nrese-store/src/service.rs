@@ -839,8 +839,12 @@ impl StoreService {
             ),
         }
         drop(tx);
-        service.refresh_kept_shapes(&service.engine.snapshot(), &StopSource::none());
-        service.pin_configured_queries()?;
+        // The kept shapes' constraints and the pinned queries parse as deep as the parser
+        // accepts: on a thread of the query stack, not the caller's (ADR-0012).
+        on_stack(|| {
+            service.refresh_kept_shapes(&service.engine.snapshot(), &StopSource::none());
+            service.pin_configured_queries()
+        })??;
         Ok(service)
     }
 
@@ -4283,6 +4287,20 @@ impl StoreService {
             .unwrap_or_else(|p| p.into_inner())
             .clone()
     }
+}
+
+/// `work` on a thread of [`nrese_sparql_syntax::QUERY_STACK`], which ends before this
+/// returns; its panic is resumed here.
+fn on_stack<T: Send>(work: impl FnOnce() -> T + Send) -> std::io::Result<T> {
+    std::thread::scope(|scope| {
+        let thread = std::thread::Builder::new()
+            .name("nrese-open".to_owned())
+            .stack_size(nrese_sparql_syntax::QUERY_STACK)
+            .spawn_scoped(scope, work)?;
+        Ok(thread
+            .join()
+            .unwrap_or_else(|panic| std::panic::resume_unwind(panic)))
+    })
 }
 
 /// Gives `engine`'s corpora of reader-scoped searches ([`crate::SearchScope::Reader`]) a
