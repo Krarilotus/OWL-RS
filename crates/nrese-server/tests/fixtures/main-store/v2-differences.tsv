@@ -1,5 +1,8 @@
 # Answers v2 gives on purpose that main didn't (upgrade_tests.rs applies them to main's).
 # repository<TAB>query<TAB>+row or -row<TAB>why
+# Settings v2 reports on purpose otherwise than main did (applied to main's expected/*.json):
+# settings<TAB>route<TAB>JSON pointer into main's recorded answer<TAB>main's value (JSON)<TAB>v2's value (JSON)<TAB>why
+# (both values JSON scalars that differ, main's found at the pointer; one line per route and pointer)
 nrese	all-asserted	+<http://www.w3.org/2000/01/rdf-schema#comment>	<http://www.w3.org/1999/02/22-rdf-syntax-ns#type>	<http://www.w3.org/2002/07/owl#AnnotationProperty>	prp-ap
 nrese	all-asserted	+<http://www.w3.org/2000/01/rdf-schema#isDefinedBy>	<http://www.w3.org/1999/02/22-rdf-syntax-ns#type>	<http://www.w3.org/2002/07/owl#AnnotationProperty>	prp-ap
 nrese	all-asserted	+<http://www.w3.org/2000/01/rdf-schema#label>	<http://www.w3.org/1999/02/22-rdf-syntax-ns#type>	<http://www.w3.org/2002/07/owl#AnnotationProperty>	prp-ap
@@ -67,3 +70,4 @@ dotted.1	all	+<http://www.w3.org/2002/07/owl#versionInfo>	<http://www.w3.org/199
 .trash-kept	all	+<http://www.w3.org/2002/07/owl#priorVersion>	<http://www.w3.org/1999/02/22-rdf-syntax-ns#type>	<http://www.w3.org/2002/07/owl#AnnotationProperty>	prp-ap
 .trash-kept	all	+<http://www.w3.org/2002/07/owl#versionInfo>	<http://www.w3.org/1999/02/22-rdf-syntax-ns#type>	<http://www.w3.org/2002/07/owl#AnnotationProperty>	prp-ap
 ql	works-somewhere	+<http://e/jo>	the QL rewriting: under owl2-ql it is on by default (reasoner.ql_rewriting = auto); jo is an Employee, and Employee ⊑ ∃worksFor.Organisation
+settings	/api/v1/repositories	/0/title	"NRESE: nrese"	"Main store"	the list gives the default repository the title its settings hold, as its own read does
