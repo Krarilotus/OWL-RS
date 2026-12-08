@@ -437,7 +437,7 @@ fn deep_term(subject: &str) -> String {
 /// The server for `config`, its first thread's stack [`FIRST_THREAD_KIB`] and `env` set.
 async fn start_on_a_small_first_thread(
     config: &Path,
-    env: &[(&str, &Path)],
+    env: &[(&str, String)],
 ) -> Result<Server, Box<dyn std::error::Error>> {
     let server = env!("CARGO_BIN_EXE_nrese-server");
     let mut command = if cfg!(windows) {
@@ -453,8 +453,8 @@ async fn start_on_a_small_first_thread(
         shell
     };
     command.arg("--config").arg(config);
-    for (name, path) in env {
-        command.env(name, path);
+    for (name, value) in env {
+        command.env(name, value);
     }
     Server::start_command(&mut command).await
 }
@@ -462,8 +462,9 @@ async fn start_on_a_small_first_thread(
 /// The server starts on a first thread of 1 MiB from the deepest of what its start reads:
 /// the rules the N3 reader accepts both named by its configuration and stored for the
 /// default repository, a log to replay and an ontology to preload each holding a triple term
-/// at the store's deepest, and the inferences to bring up to date over the preload. Then it
-/// answers what each put there.
+/// at the store's deepest, the inferences to bring up to date over the preload, a stored
+/// shape whose SPARQL constraint is the deepest of its shape the parser accepts, and pinned
+/// queries, the deepest of each nested shape. Then it answers what each put there.
 #[tokio::test(flavor = "multi_thread")]
 #[cfg_attr(debug_assertions, ignore = "the release build's frames")]
 async fn the_server_starts_on_a_small_first_thread_from_its_deepest_inputs() -> Outcome {
@@ -474,8 +475,15 @@ async fn the_server_starts_on_a_small_first_thread_from_its_deepest_inputs() -> 
     std::fs::write(&rules, rule(n))?;
     let ontology = dir.path().join("deep.ttl");
     std::fs::write(&ontology, chain("y", n) + &deep_term("y"))?;
+    let mut pins = Vec::new();
+    for shape in NESTED {
+        let file = dir.path().join(format!("{shape}.rq"));
+        std::fs::write(&file, deepest_of(shape).0)?;
+        pins.push(file.display().to_string());
+    }
     {
         let server = Server::start(&config).await?;
+        server.update("nrese", &shape_of(CONSTRAINED).0).await?;
         let stored = "/api/v1/repositories/nrese/rules?name=deep.n3";
         server
             .send_as(reqwest::Method::PUT, stored, "text/n3", &rule(n))
@@ -490,11 +498,22 @@ async fn the_server_starts_on_a_small_first_thread_from_its_deepest_inputs() -> 
     let server = start_on_a_small_first_thread(
         &config,
         &[
-            ("NRESE_REASONING_RULES", rules.as_path()),
-            ("NRESE_ONTOLOGY_PATH", ontology.as_path()),
+            ("NRESE_REASONING_RULES", rules.display().to_string()),
+            ("NRESE_ONTOLOGY_PATH", ontology.display().to_string()),
+            ("NRESE_PINNED_QUERIES", pins.join(";")),
         ],
     )
     .await?;
+    let cache: serde_json::Value =
+        serde_json::from_str(&server.get("/api/v1/repositories/nrese/cache").await?)?;
+    let pinned: BTreeSet<&str> = cache["pins"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|pin| pin["name"].as_str())
+        .collect();
+    assert_eq!(pinned, BTreeSet::from(NESTED), "the pins");
     let deep = server
         .query("nrese", "SELECT ?s WHERE { ?s a <http://e/Deep> }")
         .await?;
