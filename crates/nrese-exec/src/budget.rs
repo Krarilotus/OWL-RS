@@ -27,12 +27,17 @@ use crate::memory::{Reading, Unread};
 /// The memory a group of operations may hold together: all running queries, or the
 /// process's for everything it charges.
 ///
-/// A level within another admits a charge in two steps, here and then above, and holds
-/// its lock ([`Held::serial`]) across both, so that no other charge here sees one under
-/// way: a charge the level above refuses refuses none here. The lock order: a level's
-/// lock, then the atomics of the levels above, which take no lock (the root has none);
-/// nothing else is taken under it but the one read of a lazy limit's capacity
-/// ([`Self::lazy`]), at its first need. Releases take no lock: a release only frees.
+/// A charge is shown at no level until every level admitted it. A level within another
+/// holds its lock ([`Held::serial`]) while it checks that the charge fits here, has the
+/// level above charge it, and only then adds it here; a refill likewise. So a charge
+/// refused anywhere is seen nowhere: it refuses no other charge, shows in no reading of
+/// the room, and stays in no peak; and the fit checked here can't be lost, since under
+/// the lock only releases change what is held here, and they only lower it.
+///
+/// The lock order: a level's lock, then its parent's if the parent has one, child to
+/// parent (acyclic, a tree), then the root's atomics (the root has no lock). No callback
+/// runs under a lock: every lazy limit up to the root ([`Self::lazy`]) is found before the
+/// first lock is taken. Releases take no lock.
 #[derive(Debug)]
 pub struct SharedBudget {
     /// The limit in bytes; [`UNRESOLVED`] until a lazy budget's first need finds it.
@@ -75,9 +80,10 @@ impl<T> Deref for Line<T> {
 #[derive(Debug)]
 struct Held {
     bytes: AtomicUsize,
-    /// Held by a charge or a refill across its two steps where the level lies within
-    /// another ([`SharedBudget`]'s lock order). Written by the same charges as `bytes`,
-    /// so on its line. Not re-entrant: nothing under it charges this level again.
+    /// Held by a charge or a refill from its check here to its addition here, where the
+    /// level lies within another ([`SharedBudget`]'s lock order). Written by the same
+    /// charges as `bytes`, so on its line. Not re-entrant: nothing under it charges this
+    /// level again.
     serial: Mutex<()>,
     /// Charges waiting to be admitted here while another's is under way: counted for
     /// tests, which run a charge in that window and must know that it waits.
@@ -95,15 +101,24 @@ impl Held {
         }
     }
 
-    /// This level's lock, for a charge's two steps; a panic under it leaves nothing to
-    /// repair.
+    /// This level's lock, for a charge's check and addition; a panic under it leaves
+    /// nothing to repair (nothing is added here before the level above admitted it). In
+    /// tests, a charge that finds it taken is counted while it waits.
     fn serial(&self) -> MutexGuard<'_, ()> {
         #[cfg(test)]
-        self.waiting.fetch_add(1, Ordering::SeqCst);
-        let serial = self.serial.lock().unwrap_or_else(PoisonError::into_inner);
-        #[cfg(test)]
-        self.waiting.fetch_sub(1, Ordering::SeqCst);
-        serial
+        {
+            match self.serial.try_lock() {
+                Ok(serial) => return serial,
+                Err(std::sync::TryLockError::Poisoned(poisoned)) => return poisoned.into_inner(),
+                Err(std::sync::TryLockError::WouldBlock) => {}
+            }
+            self.waiting.fetch_add(1, Ordering::SeqCst);
+            let serial = self.serial.lock().unwrap_or_else(PoisonError::into_inner);
+            self.waiting.fetch_sub(1, Ordering::SeqCst);
+            serial
+        }
+        #[cfg(not(test))]
+        self.serial.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
 
@@ -216,15 +231,29 @@ impl SharedBudget {
         self.peak.load(Ordering::Relaxed)
     }
 
-    /// Charges `bytes` here, then above; refused anywhere, nothing stays charged. Here
-    /// first: a charge this level refuses never reaches a level above, where it would
-    /// hold room another charger's admission reads, and would stay in that level's peak.
-    /// Within another level, under this level's lock: no other charge here sees this one
-    /// between its steps, so one the level above refuses refuses none here.
+    /// Every lazy limit from this level up to the root found now, before any lock is taken
+    /// ([`SharedBudget`]'s lock order): the first that can't be read, as its refusal.
+    fn unread_up_to_the_root(&self) -> Option<Refused> {
+        let mut level = Some(self);
+        while let Some(at) = level {
+            if at.known_limit().is_err() {
+                return Some(Refused {
+                    limit: 0,
+                    used: at.used(),
+                    unread: true,
+                });
+            }
+            level = at.parent.as_deref();
+        }
+        None
+    }
+
+    /// Charges `bytes` here and above; refused anywhere, nothing is charged, and nothing
+    /// was shown ([`SharedBudget`]). This level's refusal comes first: a charge it refuses
+    /// never reaches the levels above.
     fn charge(&self, bytes: usize) -> Result<(), Refused> {
         #[cfg(test)]
         writes::count();
-        let _serial = self.parent.as_ref().map(|_| self.used.serial());
         let refused = |limit, used, unread| {
             Err(Refused {
                 limit,
@@ -235,33 +264,41 @@ impl SharedBudget {
         let Ok(limit) = self.known_limit() else {
             return refused(0, self.used(), true);
         };
-        let mut used = self.used.bytes.load(Ordering::Relaxed);
-        let next = loop {
-            let Some(next) = used.checked_add(bytes).filter(|&next| next <= limit) else {
-                return refused(limit, used, false);
-            };
-            match self.used.bytes.compare_exchange_weak(
-                used,
-                next,
-                Ordering::Relaxed,
-                Ordering::Relaxed,
-            ) {
-                Ok(_) => break next,
-                Err(actual) => used = actual,
+        let Some(parent) = &self.parent else {
+            // The root: one step.
+            let mut used = self.used.bytes.load(Ordering::Relaxed);
+            loop {
+                let Some(next) = used.checked_add(bytes).filter(|&next| next <= limit) else {
+                    return refused(limit, used, false);
+                };
+                match self.used.bytes.compare_exchange_weak(
+                    used,
+                    next,
+                    Ordering::Relaxed,
+                    Ordering::Relaxed,
+                ) {
+                    Ok(_) => {
+                        self.peak.fetch_max(next, Ordering::Relaxed);
+                        return Ok(());
+                    }
+                    Err(actual) => used = actual,
+                }
             }
         };
+        let above = parent.unread_up_to_the_root();
+        let _serial = self.used.serial();
+        let used = self.used.bytes.load(Ordering::Relaxed);
+        if used.checked_add(bytes).is_none_or(|next| next > limit) {
+            return refused(limit, used, false);
+        }
+        if let Some(unread) = above {
+            return Err(unread);
+        }
         #[cfg(test)]
-        if self.parent.is_some() {
-            seam::between_levels();
-        }
-        if let Some(parent) = &self.parent
-            && let Err(above) = parent.charge(bytes)
-        {
-            self.used.bytes.fetch_sub(bytes, Ordering::Relaxed);
-            return Err(above);
-        }
-        // Recorded once every level admitted it: a peak never holds a refused charge.
-        self.peak.fetch_max(next, Ordering::Relaxed);
+        seam::between_levels();
+        parent.charge(bytes)?;
+        let before = self.used.bytes.fetch_add(bytes, Ordering::Relaxed);
+        self.peak.fetch_max(before + bytes, Ordering::Relaxed);
         Ok(())
     }
 
@@ -282,29 +319,33 @@ impl SharedBudget {
     }
 
     /// Up to `wanted` bytes charged here and above, never more than half of the room left
-    /// at a level, never refused: what was taken (0 where there is no room). Within another
-    /// level, under this level's lock, as a charge ([`Self::charge`]).
+    /// at a level, never refused: what was taken (0 where there is no room or a limit can't
+    /// be read). Within another level, as a charge ([`SharedBudget`]): what the levels above
+    /// granted is added here last, and only that.
     fn take_up_to(&self, wanted: usize) -> usize {
         #[cfg(test)]
         writes::count();
-        let _serial = self.parent.as_ref().map(|_| self.used.serial());
         let Ok(limit) = self.known_limit() else {
             return 0;
         };
-        let take = take_half_of_room(&self.used.bytes, &self.peak, limit, wanted);
+        let Some(parent) = &self.parent else {
+            return take_half_of_room(&self.used.bytes, &self.peak, limit, wanted);
+        };
+        if parent.unread_up_to_the_root().is_some() {
+            return 0;
+        }
+        let _serial = self.used.serial();
+        let room = limit.saturating_sub(self.used.bytes.load(Ordering::Relaxed));
+        let take = wanted.min(room / 2);
         if take == 0 {
             return 0;
         }
         #[cfg(test)]
-        if self.parent.is_some() {
-            seam::between_levels();
-        }
-        let got = self
-            .parent
-            .as_ref()
-            .map_or(take, |parent| parent.take_up_to(take));
-        if got < take {
-            self.used.bytes.fetch_sub(take - got, Ordering::Relaxed);
+        seam::between_levels();
+        let got = parent.take_up_to(take);
+        if got > 0 {
+            let before = self.used.bytes.fetch_add(got, Ordering::Relaxed);
+            self.peak.fetch_max(before + got, Ordering::Relaxed);
         }
         got
     }
