@@ -250,11 +250,11 @@ impl SharedBudget {
                 Err(actual) => used = actual,
             }
         };
-        if let Some(parent) = &self.parent {
-            if let Err(above) = parent.charge(bytes) {
-                self.used.bytes.fetch_sub(bytes, Ordering::Relaxed);
-                return Err(above);
-            }
+        if let Some(parent) = &self.parent
+            && let Err(above) = parent.charge(bytes)
+        {
+            self.used.bytes.fetch_sub(bytes, Ordering::Relaxed);
+            return Err(above);
         }
         // Recorded once every level admitted it: a peak never holds a refused charge.
         self.peak.fetch_max(next, Ordering::Relaxed);
