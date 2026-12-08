@@ -24,6 +24,7 @@ use nrese_store::{
     input_hash_mismatch, run_draft_check,
 };
 use serde::{Deserialize, Serialize};
+use serde_json::value::RawValue;
 
 use crate::error::ApiError;
 use crate::http::guard;
@@ -70,7 +71,8 @@ pub(crate) struct DraftCheckRequest {
     operation: DraftOperation,
     request_sha256: String,
     /// The caller's scope, echoed unchanged.
-    scope: serde_json::Value,
+    #[schema(value_type = serde_json::Value)]
+    scope: Box<RawValue>,
     build_id: String,
     semantics_id: String,
     profile: String,
@@ -89,7 +91,8 @@ pub(crate) struct DraftCheckReply {
     #[schema(value_type = String)]
     operation: DraftOperation,
     request_sha256: String,
-    scope: serde_json::Value,
+    #[schema(value_type = serde_json::Value)]
+    scope: Box<RawValue>,
     build_id: String,
     semantics_id: String,
     profile: String,
