@@ -1140,3 +1140,444 @@ fn a_joined_query_gives_up_while_the_view_is_built() {
 fn a_joined_explain_gives_up_while_the_view_is_built() {
     a_joined_read_gives_up(true);
 }
+
+/// `:a` is a `:D` only through the TBox (`:A` is under `∃p.:B`, which is under `:D`): the RL
+/// rules can't follow the existential, so L gets that membership from the taxonomy alone.
+const LOWERED: &str = "PREFIX : <urn:test:> PREFIX owl: <http://www.w3.org/2002/07/owl#>
+     PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
+     INSERT DATA { :A rdfs:subClassOf [ a owl:Restriction ; owl:onProperty :p ;
+         owl:someValuesFrom :B ] .
+       [ a owl:Restriction ; owl:onProperty :p ; owl:someValuesFrom :B ] rdfs:subClassOf :D .
+       :a a :A . }";
+
+fn lowered() -> Arc<StoreService> {
+    let store = StoreService::new(StoreConfig {
+        total_query_memory_bytes: 1 << 30,
+        ..StoreConfig::in_memory()
+    })
+    .unwrap();
+    store.update_str_ungated(LOWERED).unwrap();
+    Arc::new(store)
+}
+
+/// Spec (the TBox's taxonomy: one its run stopped short is never kept; the reads that waited
+/// on its build are served what it built, and a read after that builds anew): a read asleep
+/// on a view build whose taxonomy stopped short gets that view, and the next read's L holds
+/// the membership. Counted, not timed: the build is held at `Point::View` until the read
+/// sleeps on it.
+#[test]
+fn a_read_after_the_reads_of_a_stopped_taxonomy_builds_it_anew() {
+    use std::sync::mpsc;
+    let full = report(&lowered()).lower_facts;
+    let store = lowered();
+    let revision = store.engine().snapshot().revision();
+    seam::set(&store.dl().bounds, Point::TaxonomyDeadline, || {});
+    let (held, holding) = mpsc::channel();
+    let (go, release) = mpsc::channel::<()>();
+    seam::set(&store.dl().bounds, Point::View, move || {
+        held.send(()).unwrap();
+        let _ = release.recv_timeout(Duration::from_secs(20));
+    });
+    let builder = {
+        let store = Arc::clone(&store);
+        std::thread::spawn(move || view(&store).1.lower_facts)
+    };
+    holding
+        .recv_timeout(Duration::from_secs(10))
+        .expect("the first read builds the view");
+    let waiter = {
+        let store = Arc::clone(&store);
+        std::thread::spawn(move || view(&store).1.lower_facts)
+    };
+    until(|| asleep(&store, revision));
+    go.send(()).unwrap();
+    let stopped = builder.join().unwrap();
+    assert!(
+        stopped < full,
+        "premise: the builder's taxonomy stopped short: {stopped} of {full}"
+    );
+    assert_eq!(waiter.join().unwrap(), stopped, "the waiting read's L");
+    assert_eq!(view(&store).1.lower_facts, full, "the next read's L");
+}
+
+/// Whether a read is asleep on the build of the TBox's taxonomy for the store's compilation.
+fn asleep_on_taxonomy(store: &StoreService) -> bool {
+    PublicationBasis::upper(&store.engine().snapshot()).is_some_and(|published| {
+        let bounds = &store.dl().bounds;
+        matches!(bounds.taxonomies.claim(published.compiled, Kind::Opaque, || None),
+            Claim::Wait(build) if build.waiting() >= 1)
+    })
+}
+
+/// [`LOWERED`] committed through the `owl2-dl` pipeline, whose commits carry U1's compilation
+/// to the next revision (`prepare`, `install`); the pipeline with it.
+fn lowered_committed() -> (Arc<StoreService>, MutationPipeline) {
+    let store = Arc::new(
+        StoreService::new(StoreConfig {
+            total_query_memory_bytes: 1 << 30,
+            ..StoreConfig::in_memory()
+        })
+        .unwrap(),
+    );
+    let pipeline = MutationPipeline::new(
+        Arc::clone(&store),
+        Arc::new(ReasonerService::new(ReasonerConfig::for_mode(
+            ReasoningMode::Owl2Dl,
+        ))),
+    );
+    update(&pipeline, LOWERED);
+    (store, pipeline)
+}
+
+/// Spec (the TBox's taxonomy: one its run stopped short is never kept; every read that waited
+/// on its build reads it, and a read after them builds anew): a read of a later revision, an
+/// assertion apart, committed through the pipeline and so of the same compilation, asleep on
+/// that build reads the stopped taxonomy and classifies nothing again; the read after it
+/// holds the membership. Counted, not timed: the build is held at `Point::Taxonomy` until the
+/// later read sleeps on it.
+#[test]
+fn a_read_waiting_across_an_assertion_on_a_stopped_taxonomy_reads_it() {
+    use std::sync::mpsc;
+    const LATER: &str = "PREFIX : <urn:test:> INSERT DATA { :b a :A . }";
+    let compiled = |store: &StoreService| {
+        PublicationBasis::upper(&store.engine().snapshot()).map(|published| published.compiled)
+    };
+    let full = {
+        let (fresh, pipeline) = lowered_committed();
+        update(&pipeline, LATER);
+        report(&fresh).lower_facts
+    };
+    let (store, pipeline) = lowered_committed();
+    seam::set(&store.dl().bounds, Point::TaxonomyDeadline, || {});
+    let (held, holding) = mpsc::channel();
+    let (go, release) = mpsc::channel::<()>();
+    seam::set(&store.dl().bounds, Point::Taxonomy, move || {
+        held.send(()).unwrap();
+        let _ = release.recv_timeout(Duration::from_secs(20));
+    });
+    let builder = {
+        let store = Arc::clone(&store);
+        std::thread::spawn(move || view(&store).1.lower_facts)
+    };
+    holding
+        .recv_timeout(Duration::from_secs(10))
+        .expect("the first read builds the taxonomy");
+    let before = compiled(&store);
+    update(&pipeline, LATER);
+    assert!(
+        before.is_some() && compiled(&store) == before,
+        "premise: the commit keeps the compilation: {before:?}, then {:?}",
+        compiled(&store)
+    );
+    let waiter = {
+        let store = Arc::clone(&store);
+        std::thread::spawn(move || view(&store).1.lower_facts)
+    };
+    until(|| asleep_on_taxonomy(&store));
+    go.send(()).unwrap();
+    let stopped = builder.join().unwrap();
+    assert!(
+        stopped < full,
+        "premise: the builder's taxonomy stopped short: {stopped} of {full}"
+    );
+    assert_eq!(waiter.join().unwrap(), stopped, "the waiting read's L");
+    assert_eq!(view(&store).1.lower_facts, full, "the next read's L");
+}
+
+/// How a build of the TBox's taxonomy that its deadline stops ends, in
+/// [`waiting_on_a_stopped_taxonomy`].
+#[derive(Clone, Copy)]
+enum StoppedBuild {
+    /// Its taxonomy charged.
+    Charged,
+    /// Its charge refused: the bounds' budget held full for that charge alone.
+    ChargeRefused,
+    /// Its TBox unread, the bounds' budget held full while it is read: the taxonomy of no
+    /// subsumption in its place, charged.
+    Fallback,
+    /// Its builder unwinding before it names an end.
+    Abandoned,
+}
+
+/// What [`waiting_on_a_stopped_taxonomy`] saw.
+struct Waited {
+    /// The builds of the taxonomy claimed while the two reads ran, each counted by the cell
+    /// once it ended.
+    claimed: u64,
+    /// The builder's view (`None`: it unwound).
+    builder: Option<Arc<View>>,
+    /// The waiting read's view.
+    waiter: Arc<View>,
+    /// The taxonomy's charges made while the two reads ran: each its bytes, and whether it is
+    /// still held once both have ended.
+    charges: Vec<(usize, bool)>,
+}
+
+/// A read asleep on a build of the TBox's taxonomy for [`LOWERED`] that its deadline stops and
+/// that ends as `how`: the read of a later revision of the same compilation, an assertion
+/// apart, committed through the pipeline. Counted, not timed: the build is held at
+/// `Point::Taxonomy` until the read sleeps on it.
+fn waiting_on_a_stopped_taxonomy(how: StoppedBuild) -> Waited {
+    use nrese_exec::budget::Reservation;
+    use std::sync::{Mutex, mpsc};
+    const LATER: &str = "PREFIX : <urn:test:> INSERT DATA { :b a :A . }";
+    let (store, pipeline) = lowered_committed();
+    let bounds = &store.dl().bounds;
+    let claimed = || {
+        let ends = bounds.taxonomies.ends();
+        ends.kept + ends.empty + ends.later + ends.unkept + ends.abandoned
+    };
+    let before = claimed();
+    seam::watch_charges(bounds);
+    // The bounds' budget, held full while this holds its rest.
+    let full = Arc::new(Mutex::new(None::<Reservation>));
+    let fill = {
+        let (full, kept) = (Arc::clone(&full), Arc::clone(bounds.kept()));
+        move || {
+            let mut rest = Reservation::new(Arc::clone(&kept));
+            rest.charge(kept.remaining())
+                .expect("premise: the budget's rest is charged");
+            assert_eq!(kept.remaining(), 0, "premise: the budget is full");
+            *full.lock().unwrap() = Some(rest);
+        }
+    };
+    let empty = {
+        let full = Arc::clone(&full);
+        move || drop(full.lock().unwrap().take())
+    };
+    seam::set(bounds, Point::TaxonomyDeadline, || {});
+    let (held, holding) = mpsc::channel();
+    let (go, release) = mpsc::channel::<()>();
+    let hold = move || {
+        held.send(()).unwrap();
+        let _ = release.recv_timeout(Duration::from_secs(20));
+    };
+    match how {
+        StoppedBuild::Charged => seam::set(bounds, Point::Taxonomy, hold),
+        StoppedBuild::ChargeRefused => {
+            seam::set(bounds, Point::Taxonomy, hold);
+            seam::set(bounds, Point::TaxonomyCharge, fill);
+            // Let go once the charge is refused, before any read is told: what else a read
+            // takes, it takes with room.
+            seam::set(bounds, Point::TaxonomyCharged, empty);
+        }
+        StoppedBuild::Fallback => {
+            let cached = Arc::clone(&store);
+            seam::set(bounds, Point::Taxonomy, move || {
+                hold();
+                // The TBox read afresh, its charge refused.
+                cached.dl().query_ontology.evict_below(u64::MAX);
+                fill();
+            });
+            seam::set(bounds, Point::TaxonomyCharge, empty);
+        }
+        StoppedBuild::Abandoned => seam::set(bounds, Point::Taxonomy, move || {
+            hold();
+            panic!("the builder unwinds");
+        }),
+    }
+    let builder = {
+        let store = Arc::clone(&store);
+        std::thread::spawn(move || view(&store).1)
+    };
+    holding
+        .recv_timeout(Duration::from_secs(10))
+        .expect("the first read builds the taxonomy");
+    let compiled = |store: &StoreService| {
+        PublicationBasis::upper(&store.engine().snapshot()).map(|published| published.compiled)
+    };
+    let before_commit = compiled(&store);
+    update(&pipeline, LATER);
+    assert!(
+        before_commit.is_some() && compiled(&store) == before_commit,
+        "premise: the commit keeps the compilation: {before_commit:?}, then {:?}",
+        compiled(&store)
+    );
+    let waiter = {
+        let store = Arc::clone(&store);
+        std::thread::spawn(move || view(&store).1)
+    };
+    until(|| asleep_on_taxonomy(&store));
+    go.send(()).unwrap();
+    let builder = builder.join().ok();
+    let waiter = waiter.join().unwrap();
+    let charges = seam::charges(bounds);
+    let waited = Waited {
+        claimed: claimed() - before,
+        builder,
+        waiter,
+        charges: charges
+            .iter()
+            .map(|(charge, bytes)| (*bytes, charge.strong_count() > 0))
+            .collect(),
+    };
+    drop(full.lock().unwrap().take());
+    // The hooks a build didn't reach go.
+    seam::at(bounds, Point::TaxonomyDeadline);
+    seam::at(bounds, Point::TaxonomyCharge);
+    seam::at(bounds, Point::TaxonomyCharged);
+    assert_eq!(
+        waited.builder.is_none(),
+        matches!(how, StoppedBuild::Abandoned),
+        "premise: the builder unwinds only where it is made to"
+    );
+    waited
+}
+
+/// Spec (the TBox's taxonomy: a read that waited on a build its run stopped never claims the
+/// build again; it reads the stopped taxonomy with the build's one charge, let go after its
+/// last reader): a read asleep on a build that stopped and was charged reads what its builder
+/// read, U1 with it; no other build is claimed, one charge of the taxonomy is made, of some
+/// bytes, and none is held once both reads have ended. A control: this case held before the
+/// shared stop too; the rows after it are measured against it.
+#[test]
+fn a_control_read_waiting_on_a_stopped_taxonomy_its_build_charged_shares_its_one_charge() {
+    let full = {
+        let (fresh, _pipeline) = lowered_committed();
+        report(&fresh).lower_facts
+    };
+    let waited = waiting_on_a_stopped_taxonomy(StoppedBuild::Charged);
+    let builder = waited.builder.as_ref().expect("premise: the builder ends");
+    assert!(
+        builder.lower_facts < full && builder.unavailable.is_none(),
+        "premise: the builder's taxonomy stopped short, its U1 available: {} of {full}, {:?}",
+        builder.lower_facts,
+        builder.unavailable
+    );
+    assert_eq!(waited.claimed, 1, "the builds claimed");
+    assert_eq!(
+        (waited.waiter.lower_facts, &waited.waiter.unavailable),
+        (builder.lower_facts, &None),
+        "the waiting read's L, and why its U1 isn't available"
+    );
+    assert_eq!(
+        charges_taken(&waited),
+        [(true, false)],
+        "the taxonomy's charges: whether each took bytes, whether it is held still"
+    );
+}
+
+/// [`Waited::charges`]: whether each took bytes, and whether it is still held.
+fn charges_taken(waited: &Waited) -> Vec<(bool, bool)> {
+    let taken = |&(bytes, held): &(usize, bool)| (bytes > 0, held);
+    waited.charges.iter().map(taken).collect()
+}
+
+/// Spec (the TBox's taxonomy: a read that waited on a build its run stopped never claims the
+/// build again; where the bounds' budget couldn't take the stopped taxonomy's charge, there is
+/// nothing to read, and the read's view is refused: marked, U1 unavailable, never wrong): a
+/// read asleep on a build that stopped and whose charge alone was refused is refused, and no
+/// other build is claimed.
+#[test]
+fn a_read_waiting_on_a_stopped_taxonomy_its_charge_refused_is_refused_and_claims_none() {
+    let waited = waiting_on_a_stopped_taxonomy(StoppedBuild::ChargeRefused);
+    assert_eq!(waited.claimed, 1, "the builds claimed");
+    assert!(
+        waited.charges.is_empty(),
+        "premise: the taxonomy's charge is refused: {:?}",
+        waited.charges
+    );
+    assert!(
+        waited.waiter.unavailable.is_some() && waited.waiter.lower_facts == 0,
+        "the waiting read's view is refused: {:?}, L {}",
+        waited.waiter.unavailable,
+        waited.waiter.lower_facts
+    );
+}
+
+/// Spec (the TBox's taxonomy: one whose TBox couldn't be read adds no subsumption, and one of
+/// those its run stopped is a stopped taxonomy like any other: charged once for its builder
+/// and its waiters, and never claimed again by them): a read asleep on a build whose TBox
+/// couldn't be read and whose fallback stopped reads that fallback, U1 with it; no other build
+/// is claimed, one charge of the fallback is made, of some bytes, and none is held once both
+/// reads have ended.
+#[test]
+fn a_read_waiting_on_a_stopped_fallback_for_an_unread_tbox_reads_it_and_claims_none() {
+    let waited = waiting_on_a_stopped_taxonomy(StoppedBuild::Fallback);
+    assert_eq!(waited.claimed, 1, "the builds claimed");
+    assert_eq!(
+        (waited.waiter.lower_facts, &waited.waiter.unavailable),
+        (0, &None),
+        "the waiting read's L, and why its U1 isn't available"
+    );
+    assert_eq!(
+        charges_taken(&waited),
+        [(true, false)],
+        "the taxonomy's charges: whether each took bytes, whether it is held still"
+    );
+}
+
+/// Spec (the TBox's taxonomy: a read that waited on a build whose builder ended without naming
+/// an end takes it as stopped: it never claims the build again, and with nothing to read its
+/// view is refused): a read asleep on a build whose builder unwinds is refused, and no other
+/// build is claimed.
+#[test]
+fn a_read_waiting_on_a_taxonomy_build_that_unwinds_is_refused_and_claims_none() {
+    let waited = waiting_on_a_stopped_taxonomy(StoppedBuild::Abandoned);
+    assert_eq!(waited.claimed, 1, "the builds claimed");
+    assert!(
+        waited.waiter.unavailable.is_some() && waited.waiter.lower_facts == 0,
+        "the waiting read's view is refused: {:?}, L {}",
+        waited.waiter.unavailable,
+        waited.waiter.lower_facts
+    );
+}
+
+/// Spec (a read waits on its revision's view build under way only until its own deadline: the
+/// build goes on for the reads it serves, and this read answers without it): a read asleep on
+/// a view build held past that read's deadline returns without a view while the build is still
+/// held, and builds none of its own. Ordered, not timed: the build is held at `Point::View`
+/// until the read has returned, or until its guard runs out, and the read notes whether the
+/// build had ended when it returned.
+#[test]
+fn a_read_waiting_on_a_view_build_leaves_at_its_own_deadline() {
+    use std::sync::mpsc;
+    let (store, _pipeline) = pipeline();
+    let revision = store.engine().snapshot().revision();
+    let (held, holding) = mpsc::channel();
+    let (release, released) = mpsc::channel::<()>();
+    let ended = Arc::new(AtomicBool::new(false));
+    let ends = Arc::clone(&ended);
+    seam::set(&store.dl().bounds, Point::View, move || {
+        held.send(()).unwrap();
+        let _ = released.recv_timeout(Duration::from_secs(20));
+        ends.store(true, Ordering::SeqCst);
+    });
+    let builder = {
+        let store = Arc::clone(&store);
+        std::thread::spawn(move || drop(view(&store)))
+    };
+    holding
+        .recv_timeout(Duration::from_secs(10))
+        .expect("the first read builds the view");
+    // Any other build of a view from here on is counted.
+    let builds = Arc::new(AtomicUsize::new(0));
+    let counted = Arc::clone(&builds);
+    seam::set(&store.dl().bounds, Point::View, move || {
+        counted.fetch_add(1, Ordering::SeqCst);
+    });
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let waiter = {
+        let (store, ended) = (Arc::clone(&store), Arc::clone(&ended));
+        std::thread::spawn(move || {
+            let snapshot = store.engine().snapshot();
+            let got = view_until(&store, &snapshot, Some(deadline), None).map(|v| v.is_ok());
+            (got, ended.load(Ordering::SeqCst))
+        })
+    };
+    until(|| asleep(&store, revision));
+    let (got, after_build) = waiter.join().unwrap();
+    let _ = release.send(());
+    builder.join().unwrap();
+    assert!(
+        !after_build,
+        "the waiting read returned only after the build ended"
+    );
+    assert_eq!(got, None, "the waiting read's view");
+    assert_eq!(
+        builds.load(Ordering::SeqCst),
+        0,
+        "views built beside the held one"
+    );
+    seam::at(&store.dl().bounds, Point::View); // the counting hook, unused, goes
+}

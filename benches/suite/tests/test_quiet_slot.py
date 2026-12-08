@@ -3,6 +3,7 @@
 Run: python3 -m unittest discover -s benches/suite/tests -p test_quiet_slot.py
 """
 
+import json
 import os
 from pathlib import Path
 import shutil
@@ -103,6 +104,29 @@ esac
         self.assertEqual(result.returncode, 2, result.stderr)
         self.assertIn("cannot inspect", result.stderr)
         self.assertFalse(self.marker.exists())
+
+    def test_the_slots_verdict_is_kept_where_nrese_quiet_verdict_names(self):
+        """Spec (timing-guard proposal §2, `fast run`): the slot's watcher wrote its verdict into the
+        lock, and the lock's removal deleted it: a measurement under the slot kept no record of its
+        watch. With NRESE_QUIET_VERDICT set, the verdict is copied there before the lock goes. The
+        watcher is a stub: it writes its verdict when stopped, as the real one does."""
+        (self.bin / "cp").symlink_to(shutil.which("cp"))
+        self.script("python3", f"""state=$2
+stop() {{ kill $! 2>/dev/null; echo '{{"verdict": "disturbed", "watcher": 2, "samples": 7}}' > "$state/verdict.json"; exit 0; }}
+trap stop TERM
+{shutil.which("sleep")} 30 & wait $!""")
+        kept = self.root / "kept" / "verdict.json"
+        kept.parent.mkdir()
+        self.state.write_text("quiet")
+        result = subprocess.run(
+            [self.bash, str(GUARD), "/bin/sh", "-c", "exit 0"],
+            env={**os.environ, "PATH": str(self.bin), "PROBE_STATE": str(self.state), "SLEPT": str(self.root / "slept"),
+                 "NRESE_QUIET_DIR": str(self.lock), "NRESE_QUIET_DRAIN_S": "0", "NRESE_QUIET_VERDICT": str(kept)},
+            capture_output=True, text=True, timeout=30)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertFalse(self.lock.exists(), "quiet slot must be released")
+        self.assertEqual(json.loads(kept.read_text()) if kept.exists() else None,
+                         {"verdict": "disturbed", "watcher": 2, "samples": 7})
 
     def test_measurement_exit_status_is_preserved(self):
         result = self.run_guard("quiet", command_exit=37)

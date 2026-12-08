@@ -1,0 +1,558 @@
+== first-load/members (1 rows)
+project | ?n | estimate Some(1) | rows 1
+  bind | ?__agg0 AS ?n | estimate Some(1) | rows 1
+    group |  | estimate Some(1) | rows 1
+      bgp | 1 patterns | estimate Some(10) | rows 10
+        scan | ?i <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <http://example.org/fast/C0> | estimate Some(10) | rows 10
+== op-aggregates/likes-per-city (5 rows)
+slice | offset 0 limit 10 | estimate Some(10) | rows 5
+  bind | ?__agg0 AS ?n | estimate Some(40) | rows 5
+    group | ?c | estimate Some(40) | rows 5
+      bgp | 2 patterns | estimate Some(40) | rows 40
+        scan | ?u <http://example.org/fast/city> ?c | estimate Some(30) | rows 30
+        join | ?p <http://example.org/fast/likes> ?u | estimate Some(40) | rows 40
+== op-aggregates/score-by-tag (0 rows)
+project | ?t ?avg ?max ?sum | estimate Some(12) | rows 0
+  bind | ?__agg0 AS ?avg, ?__agg1 AS ?max, ?__agg2 AS ?sum | estimate Some(12) | rows 0
+    filter | (?__agg3 > 100) | estimate Some(12) | rows 0
+      bgp | 2 patterns | estimate Some(40) | rows 40
+        scan | ?p <http://example.org/fast/tag> ?t | estimate Some(40) | rows 40
+        join | ?p <http://example.org/fast/score> ?s | estimate Some(40) | rows 40
+== op-group/distinct-authors (1 rows)
+project | ?n | estimate Some(1) | rows 1
+  bind | ?__agg0 AS ?n | estimate Some(1) | rows 1
+    group |  | estimate Some(1) | rows 1
+      bgp | 1 patterns | estimate Some(40) | rows 40
+        scan | ?p <http://example.org/fast/author> ?u | estimate Some(40) | rows 40
+== op-group/tag-counts (6 rows)
+project | ?t ?n | estimate Some(40) | rows 6
+  bind | ?__agg0 AS ?n | estimate Some(40) | rows 6
+    group | ?t | estimate Some(40) | rows 6
+      group count | ?t of ?p <http://example.org/fast/tag> ?t | estimate Some(6) | rows 6
+== op-group/untitled (1 rows)
+project | ?n | estimate Some(1) | rows 1
+  bind | ?__agg0 AS ?n | estimate Some(1) | rows 1
+    group |  | estimate Some(1) | rows 1
+      filter | NOT EXISTS { ?p <http://example.org/fast/title> ?t . } | estimate Some(36) | rows 20
+        scan | ?p <http://example.org/fast/author> ?u | estimate Some(40) | rows 40
+        group walk | distinct ?p of ?p <http://example.org/fast/title> ?t | estimate Some(20) | rows 20
+        anti join | EXISTS once, as a set of 20 row(s) over ?p | estimate Some(36) | rows 20
+== op-negation/not-exists (1 rows)
+project | ?n | estimate Some(1) | rows 1
+  bind | ?__agg0 AS ?n | estimate Some(1) | rows 1
+    group |  | estimate Some(1) | rows 1
+      filter | NOT EXISTS { ?p <http://example.org/fast/likes> ?u . } | estimate Some(27) | rows 0
+        scan | ?u <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <http://example.org/fast/Person> | estimate Some(30) | rows 30
+        group walk | distinct ?u of ?p <http://example.org/fast/likes> ?u | estimate Some(30) | rows 30
+        anti join | EXISTS once, as a set of 30 row(s) over ?u | estimate Some(27) | rows 0
+== plan-mix/likes-per-city (5 rows)
+slice | offset 0 limit 10 | estimate Some(10) | rows 5
+  bind | ?__agg0 AS ?n | estimate Some(40) | rows 5
+    group | ?c | estimate Some(40) | rows 5
+      bgp | 2 patterns | estimate Some(40) | rows 40
+        scan | ?u <http://example.org/fast/city> ?c | estimate Some(30) | rows 30
+        join | ?p <http://example.org/fast/likes> ?u | estimate Some(40) | rows 40
+== plan-mix/score-by-tag (0 rows)
+project | ?t ?avg ?max ?sum | estimate Some(12) | rows 0
+  bind | ?__agg0 AS ?avg, ?__agg1 AS ?max, ?__agg2 AS ?sum | estimate Some(12) | rows 0
+    filter | (?__agg3 > 100) | estimate Some(12) | rows 0
+      bgp | 2 patterns | estimate Some(40) | rows 40
+        scan | ?p <http://example.org/fast/tag> ?t | estimate Some(40) | rows 40
+        join | ?p <http://example.org/fast/score> ?s | estimate Some(40) | rows 40
+== q-paths/follows-reach (1 rows)
+project | ?n | estimate Some(1) | rows 1
+  bind | ?__agg0 AS ?n | estimate Some(1) | rows 1
+    group |  | estimate Some(1) | rows 1
+      path | <http://example.org/fast/u0> (<http://example.org/fast/follows>)+ ?x | estimate Some(12) | rows 12
+== q-sideways/exists (1 rows)
+project | ?n | estimate Some(1) | rows 1
+  bind | ?__agg0 AS ?n | estimate Some(1) | rows 1
+    group |  | estimate Some(1) | rows 1
+      filter | EXISTS { ?p <http://example.org/fast/author> ?u . ?p <http://example.org/fast/score> 100 . } | estimate Some(30) | rows 0
+        scan | ?u <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <http://example.org/fast/Person> | estimate Some(30) | rows 30
+        bgp | 2 patterns | estimate Some(0) | rows 0
+          scan | ?p <http://example.org/fast/score> 100 | estimate Some(0) | rows 0
+          index join | ?p <http://example.org/fast/author> ?u | 0 seeks, 0 from the root | estimate Some(0) | rows 0
+        semi join | EXISTS once, as a set of 0 row(s) over ?u | estimate Some(30) | rows 0
+== support-stress/count (1 rows)
+project | ?n | estimate Some(1) | rows 1
+  bind | ?__agg0 AS ?n | estimate Some(1) | rows 1
+    group |  | estimate Some(1) | rows 1
+      bgp | 1 patterns | estimate Some(5) | rows 5
+        scan | ?s <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <http://example.org/support/D> | estimate Some(5) | rows 5
+      graph | ?g | estimate Some(5) | rows 5
+        bgp | 1 patterns | estimate Some(5) | rows 5
+          scan | ?s <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <http://example.org/support/D> | estimate Some(5) | rows 5
+== support-stress/probe (1 rows)
+project | ?seen | estimate Some(1) | rows 1
+  bind | EXISTS { { <http://example.org/support/x0> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <http://example.org/support/D> . } UNION { GRAPH ?g { <http://example.org/support/x0> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <http://example.org/support/D> . } } } AS ?seen | estimate Some(1) | rows 1
+    bgp | 0 patterns | estimate Some(1) | rows 1
+    union |  | estimate Some(1) | rows 1
+      bgp | 1 patterns | estimate Some(1) | rows 1
+        scan | <http://example.org/support/x0> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <http://example.org/support/D> | estimate Some(1) | rows 1
+      graph | ?g | estimate Some(0) | rows 0
+        bgp | 1 patterns | estimate Some(0) | rows 0
+          scan | <http://example.org/support/x0> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <http://example.org/support/D> | estimate Some(0) | rows 0
+== dbpedia-core/q03-top-birthplaces (4 rows)
+slice | offset 0 limit 20 | estimate Some(20) | rows 4
+  bind | ?__agg0 AS ?n | estimate Some(20) | rows 4
+    group | ?place | estimate Some(20) | rows 4
+      group count | ?place of ?p <http://dbpedia.org/ontology/birthPlace> ?place | estimate Some(4) | rows 4
+== dbpedia-core/q10-types-count (13 rows)
+slice | offset 0 limit 25 | estimate Some(25) | rows 13
+  bind | ?__agg0 AS ?n | estimate Some(105) | rows 13
+    group | ?type | estimate Some(105) | rows 13
+      group count | ?type of ?s <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> ?type | estimate Some(13) | rows 13
+== dbpedia-core/q12-goals-per-team (3 rows)
+slice | offset 0 limit 20 | estimate Some(10) | rows 3
+  bind | ?__agg0 AS ?goals | estimate Some(10) | rows 3
+    group | ?team | estimate Some(10) | rows 3
+      bgp | 3 patterns | estimate Some(10) | rows 10
+        scan | ?station <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <http://dbpedia.org/ontology/CareerStation> | estimate Some(10) | rows 10
+        join | ?station <http://dbpedia.org/ontology/team> ?team | estimate Some(10) | rows 10
+        join | ?station <http://dbpedia.org/ontology/numberOfGoals> ?g | estimate Some(10) | rows 10
+== dbpedia-core/q13-no-death (1 rows)
+project | ?n | estimate Some(1) | rows 1
+  bind | ?__agg0 AS ?n | estimate Some(1) | rows 1
+    group |  | estimate Some(1) | rows 1
+      filter | NOT EXISTS { ?p <http://dbpedia.org/ontology/deathDate> ?d . } | estimate Some(18) | rows 13
+        scan | ?p <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <http://dbpedia.org/ontology/Person> | estimate Some(20) | rows 20
+        group walk | distinct ?p of ?p <http://dbpedia.org/ontology/deathDate> ?d | estimate Some(7) | rows 7
+        anti join | EXISTS once, as a set of 7 row(s) over ?p | estimate Some(18) | rows 13
+== olympics/q03-gold-by-team (3 rows)
+slice | offset 0 limit 20 | estimate Some(10) | rows 3
+  bind | ?__agg0 AS ?golds | estimate Some(10) | rows 3
+    group | ?team | estimate Some(10) | rows 3
+      bgp | 3 patterns | estimate Some(10) | rows 10
+        scan | ?x <http://wallscope.co.uk/ontology/olympics/medal> <http://wallscope.co.uk/resource/olympics/medal/Gold> | estimate Some(10) | rows 10
+        join | ?x <http://wallscope.co.uk/ontology/olympics/athlete> ?a | estimate Some(10) | rows 10
+        join | ?a <http://dbpedia.org/ontology/team> ?team | estimate Some(10) | rows 10
+== olympics/q04-top-medallists (10 rows)
+slice | offset 0 limit 10 | estimate Some(10) | rows 10
+  bind | ?__agg0 AS ?medals | estimate Some(20) | rows 10
+    group | ?a ?name | estimate Some(20) | rows 10
+      bgp | 3 patterns | estimate Some(20) | rows 20
+        scan | ?x <http://wallscope.co.uk/ontology/olympics/medal> ?m | estimate Some(20) | rows 20
+        join | ?x <http://wallscope.co.uk/ontology/olympics/athlete> ?a | estimate Some(20) | rows 20
+        join | ?a <http://www.w3.org/2000/01/rdf-schema#label> ?name | estimate Some(20) | rows 20
+== olympics/q07-games-by-year (4 rows)
+distinct |  | estimate Some(30) | rows 4
+  group walk | distinct ?games of ?x <http://wallscope.co.uk/ontology/olympics/games> ?games | estimate Some(4) | rows 4
+  join | ?games <http://dbpedia.org/property/year> ?year | estimate Some(4) | rows 4
+  sideways | 1 pattern(s) from 4 rows | estimate Some(4) | rows 4
+== olympics/q09-no-medal (1 rows)
+project | ?n | estimate Some(1) | rows 1
+  bind | ?__agg0 AS ?n | estimate Some(1) | rows 1
+    group |  | estimate Some(1) | rows 1
+      filter | NOT EXISTS { ?y <http://wallscope.co.uk/ontology/olympics/athlete> ?a . ?y <http://wallscope.co.uk/ontology/olympics/medal> ?m . } | estimate Some(27) | rows 0
+        scan | ?x <http://wallscope.co.uk/ontology/olympics/athlete> ?a | estimate Some(30) | rows 30
+        group walk | distinct ?y of ?y <http://wallscope.co.uk/ontology/olympics/medal> ?m | estimate Some(20) | rows 20
+        join | ?y <http://wallscope.co.uk/ontology/olympics/athlete> ?a | estimate Some(20) | rows 20
+        sideways | 1 pattern(s) from 20 rows | estimate Some(20) | rows 20
+        anti join | EXISTS once, as a set of 10 row(s) over ?a | estimate Some(27) | rows 0
+== olympics/q13-avg-age-by-games (4 rows)
+project | ?games ?avg ?n | estimate Some(30) | rows 4
+  order by | ASC(?games) | estimate Some(30) | rows 4
+    bind | ?__agg0 AS ?avg, ?__agg1 AS ?n | estimate Some(30) | rows 4
+      group | ?games | estimate Some(30) | rows 4
+        bgp | 3 patterns | estimate Some(30) | rows 30
+          scan | ?a <http://xmlns.com/foaf/0.1/age> ?age | estimate Some(10) | rows 10
+          join | ?x <http://wallscope.co.uk/ontology/olympics/athlete> ?a | estimate Some(30) | rows 30
+          join | ?x <http://wallscope.co.uk/ontology/olympics/games> ?games | estimate Some(30) | rows 30
+== entities/q05-group-born (7 rows)
+slice | offset 0 limit 10 | estimate Some(10) | rows 7
+  bind | ?__agg0 AS ?n | estimate Some(20) | rows 7
+    group | ?d | estimate Some(20) | rows 7
+      group count | ?d of ?s <http://example.org/born> ?d | estimate Some(7) | rows 7
+== bsbm/bi-q01 (0 rows)
+slice | offset 0 limit 10 | estimate Some(8) | rows 0
+  project | ?productType ?reviewCount | estimate Some(8) | rows 0
+    bind | ?__agg0 AS ?reviewCount | estimate Some(8) | rows 0
+      group | ?productType | estimate Some(8) | rows 0
+        bgp | 7 patterns | estimate Some(8) | rows 0
+          scan | ?product <http://www4.wiwiss.fu-berlin.de/bizer/bsbm/v01/vocabulary/producer> ?producer | estimate Some(12) | rows 12
+          join | ?product <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> ?productType | estimate Some(14) | rows 24
+          join | ?productType <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <http://www4.wiwiss.fu-berlin.de/bizer/bsbm/v01/vocabulary/ProductType> | estimate Some(6) | rows 12
+          join | ?producer <http://www4.wiwiss.fu-berlin.de/bizer/bsbm/v01/vocabulary/country> <http://downlode.org/rdf/iso-3166/countries#US> | estimate Some(6) | rows 0
+          index join | ?review <http://www4.wiwiss.fu-berlin.de/bizer/bsbm/v01/vocabulary/reviewFor> ?product | 0 seeks, 0 from the root | estimate Some(13) | rows 0
+          index join | ?review <http://purl.org/stuff/rev#reviewer> ?reviewer | 0 seeks, 0 from the root | estimate Some(13) | rows 0
+          index join | ?reviewer <http://www4.wiwiss.fu-berlin.de/bizer/bsbm/v01/vocabulary/country> <http://downlode.org/rdf/iso-3166/countries#DE> | 0 seeks, 0 from the root | estimate Some(8) | rows 0
+== bsbm/bi-q02 (6 rows)
+slice | offset 0 limit 10 | estimate Some(10) | rows 6
+  join |  | estimate Some(11) | rows 6
+    filter | (?otherProduct != <http://www4.wiwiss.fu-berlin.de/bizer/bsbm/v01/instances/dataFromProducer1/Product1>) | estimate Some(11) | rows 11
+      scan | ?otherProduct <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <http://www4.wiwiss.fu-berlin.de/bizer/bsbm/v01/vocabulary/Product> | estimate Some(11) | rows 12
+      filter | (?otherProduct != <http://www4.wiwiss.fu-berlin.de/bizer/bsbm/v01/instances/dataFromProducer1/Product1>) | estimate Some(11) | rows 11
+    project | ?otherProduct ?sameFeatures | estimate Some(4) | rows 6
+      bind | ?__agg0 AS ?sameFeatures | estimate Some(4) | rows 6
+        filter | (?otherProduct != <http://www4.wiwiss.fu-berlin.de/bizer/bsbm/v01/instances/dataFromProducer1/Product1>) | estimate Some(4) | rows 6
+          filter | (?feature = ?otherFeature) | estimate Some(5) | rows 10
+            scan | <http://www4.wiwiss.fu-berlin.de/bizer/bsbm/v01/instances/dataFromProducer1/Product1> <http://www4.wiwiss.fu-berlin.de/bizer/bsbm/v01/vocabulary/productFeature> ?feature | estimate Some(2) | rows 2
+            equality join | ?otherProduct <http://www4.wiwiss.fu-berlin.de/bizer/bsbm/v01/vocabulary/productFeature> ?otherFeature | estimate Some(48) | rows 10
+            filter | (?feature = ?otherFeature) | estimate Some(1) | rows 10
+== bsbm/bi-q03 (0 rows)
+slice | offset 0 limit 10 | estimate Some(2) | rows 0
+  bind | (<http://www.w3.org/2001/XMLSchema#float>(?monthCount) / ?monthBeforeCount) AS ?ratio | estimate Some(2) | rows 0
+    join |  | estimate Some(2) | rows 0
+      project | ?product ?monthCount | estimate Some(2) | rows 0
+        bind | ?__agg0 AS ?monthCount | estimate Some(2) | rows 0
+          group | ?product | estimate Some(2) | rows 0
+            filter | ((?date >= "2008-02-01"^^<http://www.w3.org/2001/XMLSchema#date>) && (?date < "2008-03-01"^^<http://www.w3.org/2001/XMLSchema#date>)) | estimate Some(2) | rows 0
+              range scan | ?review <http://purl.org/dc/elements/1.1/date> ?date | estimate Some(0) | rows 0
+              filter | (?date >= "2008-02-01"^^<http://www.w3.org/2001/XMLSchema#date>) | estimate Some(0) | rows 0
+              filter | (?date < "2008-03-01"^^<http://www.w3.org/2001/XMLSchema#date>) | estimate Some(0) | rows 0
+              index join | ?review <http://www4.wiwiss.fu-berlin.de/bizer/bsbm/v01/vocabulary/reviewFor> ?product | 0 seeks, 0 from the root | estimate Some(0) | rows 0
+== bsbm/bi-q04 (4 rows)
+slice | offset 0 limit 100 | estimate Some(7) | rows 4
+  bind | (?sumF * (?countTotal - ?countF) / (?countF * (?sumTotal - ?sumF))) AS ?priceRatio | estimate Some(7) | rows 4
+    join |  | estimate Some(7) | rows 4
+      project | ?countTotal ?sumTotal | estimate Some(1) | rows 1
+        bind | ?__agg0 AS ?countTotal, ?__agg1 AS ?sumTotal | estimate Some(1) | rows 1
+          group |  | estimate Some(1) | rows 1
+            bgp | 3 patterns | estimate Some(3) | rows 3
+              scan | ?product <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <http://www4.wiwiss.fu-berlin.de/bizer/bsbm/v01/instances/ProductType6> | estimate Some(2) | rows 2
+              join | ?offer <http://www4.wiwiss.fu-berlin.de/bizer/bsbm/v01/vocabulary/product> ?product | estimate Some(3) | rows 3
+              join | ?offer <http://www4.wiwiss.fu-berlin.de/bizer/bsbm/v01/vocabulary/price> ?price | estimate Some(3) | rows 3
+      project | ?feature ?countF ?sumF | estimate Some(7) | rows 4
+        bind | ?__agg2 AS ?countF, ?__agg3 AS ?sumF | estimate Some(7) | rows 4
+          group | ?feature | estimate Some(7) | rows 4
+            bgp | 4 patterns | estimate Some(7) | rows 6
+              scan | ?product2 <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <http://www4.wiwiss.fu-berlin.de/bizer/bsbm/v01/instances/ProductType6> | estimate Some(2) | rows 2
+              join | ?offer2 <http://www4.wiwiss.fu-berlin.de/bizer/bsbm/v01/vocabulary/product> ?product2 | estimate Some(3) | rows 3
+              join | ?offer2 <http://www4.wiwiss.fu-berlin.de/bizer/bsbm/v01/vocabulary/price> ?price2 | estimate Some(3) | rows 3
+              join | ?product2 <http://www4.wiwiss.fu-berlin.de/bizer/bsbm/v01/vocabulary/productFeature> ?feature | estimate Some(7) | rows 6
+== bsbm/bi-q05 (2 rows)
+project | ?country ?product ?nrOfReviews ?avgPrice | estimate Some(1) | rows 2
+  order by | DESC(?nrOfReviews) ASC(?country) ASC(?product) | estimate Some(1) | rows 2
+    filter | (?nrOfReviews = ?maxReviews) | estimate Some(1) | rows 2
+      join |  | estimate Some(13) | rows 2
+        project | ?country ?maxReviews | estimate Some(4) | rows 1
+          bind | ?__agg0 AS ?maxReviews | estimate Some(4) | rows 1
+            group | ?country | estimate Some(4) | rows 1
+              project | ?country ?product ?nrOfReviews | estimate Some(4) | rows 2
+                bind | ?__agg1 AS ?nrOfReviews | estimate Some(4) | rows 2
+                  group | ?country ?product | estimate Some(4) | rows 2
+                    bgp | 4 patterns | estimate Some(4) | rows 4
+                      scan | ?product <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <http://www4.wiwiss.fu-berlin.de/bizer/bsbm/v01/instances/ProductType6> | estimate Some(2) | rows 2
+                      join | ?review <http://www4.wiwiss.fu-berlin.de/bizer/bsbm/v01/vocabulary/reviewFor> ?product | estimate Some(4) | rows 4
+                      join | ?review <http://purl.org/stuff/rev#reviewer> ?reviewer | estimate Some(4) | rows 4
+                      join | ?reviewer <http://www4.wiwiss.fu-berlin.de/bizer/bsbm/v01/vocabulary/country> ?country | estimate Some(4) | rows 4
+        project | ?product ?avgPrice | estimate Some(3) | rows 2
+          bind | ?__agg2 AS ?avgPrice | estimate Some(3) | rows 2
+            group | ?product | estimate Some(3) | rows 2
+              bgp | 3 patterns | estimate Some(3) | rows 3
+                scan | ?product <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <http://www4.wiwiss.fu-berlin.de/bizer/bsbm/v01/instances/ProductType6> | estimate Some(2) | rows 2
+                join | ?offer <http://www4.wiwiss.fu-berlin.de/bizer/bsbm/v01/vocabulary/product> ?product | estimate Some(3) | rows 3
+                join | ?offer <http://www4.wiwiss.fu-berlin.de/bizer/bsbm/v01/vocabulary/price> ?price | estimate Some(3) | rows 3
+        project | ?country ?product ?nrOfReviews | estimate Some(4) | rows 2
+          bind | ?__agg3 AS ?nrOfReviews | estimate Some(4) | rows 2
+            group | ?country ?product | estimate Some(4) | rows 2
+              bgp | 4 patterns | estimate Some(4) | rows 4
+                scan | ?product <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <http://www4.wiwiss.fu-berlin.de/bizer/bsbm/v01/instances/ProductType6> | estimate Some(2) | rows 2
+                join | ?review <http://www4.wiwiss.fu-berlin.de/bizer/bsbm/v01/vocabulary/reviewFor> ?product | estimate Some(4) | rows 4
+                join | ?review <http://purl.org/stuff/rev#reviewer> ?reviewer | estimate Some(4) | rows 4
+                join | ?reviewer <http://www4.wiwiss.fu-berlin.de/bizer/bsbm/v01/vocabulary/country> ?country | estimate Some(4) | rows 4
+== bsbm/bi-q06 (0 rows)
+project | ?reviewer ?reviewerAvgScore | estimate Some(19) | rows 0
+  bind | ?__agg0 AS ?reviewerAvgScore | estimate Some(19) | rows 0
+    filter | (?__agg0 > (?__agg2 * 1.5)) | estimate Some(19) | rows 0
+      join |  | estimate Some(64) | rows 32
+        bgp | 3 patterns | estimate Some(12) | rows 12
+          scan | ?product <http://www4.wiwiss.fu-berlin.de/bizer/bsbm/v01/vocabulary/producer> <http://www4.wiwiss.fu-berlin.de/bizer/bsbm/v01/instances/dataFromProducer1/Producer1> | estimate Some(6) | rows 6
+          join | ?review <http://www4.wiwiss.fu-berlin.de/bizer/bsbm/v01/vocabulary/reviewFor> ?product | estimate Some(12) | rows 12
+          join | ?review <http://purl.org/stuff/rev#reviewer> ?reviewer | estimate Some(12) | rows 12
+        project | ?avgScore | estimate Some(1) | rows 1
+          bind | ?__agg1 AS ?avgScore | estimate Some(1) | rows 1
+            group |  | estimate Some(1) | rows 1
+              join |  | estimate Some(64) | rows 32
+                bgp | 2 patterns | estimate Some(12) | rows 12
+                  scan | ?product <http://www4.wiwiss.fu-berlin.de/bizer/bsbm/v01/vocabulary/producer> <http://www4.wiwiss.fu-berlin.de/bizer/bsbm/v01/instances/dataFromProducer1/Producer1> | estimate Some(6) | rows 6
+                  join | ?review <http://www4.wiwiss.fu-berlin.de/bizer/bsbm/v01/vocabulary/reviewFor> ?product | estimate Some(12) | rows 12
+                bgp | 1 patterns | estimate Some(16) | rows 16
+                  scan | ?review <http://www4.wiwiss.fu-berlin.de/bizer/bsbm/v01/vocabulary/rating1> ?score | estimate Some(16) | rows 16
+                bgp | 1 patterns | estimate Some(16) | rows 16
+                  scan | ?review <http://www4.wiwiss.fu-berlin.de/bizer/bsbm/v01/vocabulary/rating2> ?score | estimate Some(16) | rows 16
+                bgp | 1 patterns | estimate Some(16) | rows 16
+                  scan | ?review <http://www4.wiwiss.fu-berlin.de/bizer/bsbm/v01/vocabulary/rating3> ?score | estimate Some(16) | rows 16
+                bgp | 1 patterns | estimate Some(16) | rows 16
+                  scan | ?review <http://www4.wiwiss.fu-berlin.de/bizer/bsbm/v01/vocabulary/rating4> ?score | estimate Some(16) | rows 16
+        bgp | 1 patterns | estimate Some(16) | rows 16
+          scan | ?review <http://www4.wiwiss.fu-berlin.de/bizer/bsbm/v01/vocabulary/rating1> ?score | estimate Some(16) | rows 16
+        bgp | 1 patterns | estimate Some(16) | rows 16
+          scan | ?review <http://www4.wiwiss.fu-berlin.de/bizer/bsbm/v01/vocabulary/rating2> ?score | estimate Some(16) | rows 16
+        bgp | 1 patterns | estimate Some(16) | rows 16
+          scan | ?review <http://www4.wiwiss.fu-berlin.de/bizer/bsbm/v01/vocabulary/rating3> ?score | estimate Some(16) | rows 16
+        bgp | 1 patterns | estimate Some(16) | rows 16
+          scan | ?review <http://www4.wiwiss.fu-berlin.de/bizer/bsbm/v01/vocabulary/rating4> ?score | estimate Some(16) | rows 16
+== bsbm/bi-q07 (0 rows)
+project | ?product | estimate Some(3) | rows 0
+  filter | NOT EXISTS { ?offer <http://www4.wiwiss.fu-berlin.de/bizer/bsbm/v01/vocabulary/product> ?product . ?offer <http://www4.wiwiss.fu-berlin.de/bizer/bsbm/v01/vocabulary/vendor> ?vendor . ?vendor <http://www4.wiwiss.fu-berlin.de/bizer/bsbm/v01/vocabulary/country> ?country . FILTER (?country = <http://downlode.org/rdf/iso-3166/countries#AT>) } | estimate Some(3) | rows 0
+    slice | offset 0 limit 1000 | estimate Some(3) | rows 2
+      project | ?product ?offerCount | estimate Some(3) | rows 2
+        bind | ?__agg0 AS ?offerCount | estimate Some(3) | rows 2
+          group | ?product | estimate Some(3) | rows 2
+            bgp | 2 patterns | estimate Some(3) | rows 3
+              scan | ?product <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <http://www4.wiwiss.fu-berlin.de/bizer/bsbm/v01/instances/ProductType6> | estimate Some(2) | rows 2
+              join | ?offer <http://www4.wiwiss.fu-berlin.de/bizer/bsbm/v01/vocabulary/product> ?product | estimate Some(3) | rows 3
+    filter | (?country = <http://downlode.org/rdf/iso-3166/countries#AT>) | estimate Some(0) | rows 7
+      scan | ?vendor <http://www4.wiwiss.fu-berlin.de/bizer/bsbm/v01/vocabulary/country> ?country | estimate Some(1) | rows 11
+      filter | (?country = <http://downlode.org/rdf/iso-3166/countries#AT>) | estimate Some(0) | rows 4
+      join | ?offer <http://www4.wiwiss.fu-berlin.de/bizer/bsbm/v01/vocabulary/vendor> ?vendor | estimate Some(7) | rows 7
+      join | ?offer <http://www4.wiwiss.fu-berlin.de/bizer/bsbm/v01/vocabulary/product> ?product | estimate Some(7) | rows 7
+    anti join | EXISTS once, as a set of 4 row(s) over ?product | estimate Some(2) | rows 0
+== bsbm/bi-q08 (1 rows)
+slice | offset 0 limit 10 | estimate Some(3) | rows 1
+  bind | (<http://www.w3.org/2001/XMLSchema#float>(?belowAvg) / ?offerCount) AS ?cheapExpensiveRatio | estimate Some(3) | rows 1
+    join |  | estimate Some(3) | rows 1
+      project | ?vendor ?belowAvg | estimate Some(1) | rows 1
+        bind | ?__agg0 AS ?belowAvg | estimate Some(1) | rows 1
+          group | ?vendor | estimate Some(1) | rows 1
+            filter | (?price < ?avgPrice) | estimate Some(1) | rows 1
+              join |  | estimate Some(3) | rows 3
+                bgp | 4 patterns | estimate Some(3) | rows 3
+                  scan | ?product <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <http://www4.wiwiss.fu-berlin.de/bizer/bsbm/v01/instances/ProductType6> | estimate Some(2) | rows 2
+                  join | ?offer <http://www4.wiwiss.fu-berlin.de/bizer/bsbm/v01/vocabulary/product> ?product | estimate Some(3) | rows 3
+                  join | ?offer <http://www4.wiwiss.fu-berlin.de/bizer/bsbm/v01/vocabulary/vendor> ?vendor | estimate Some(3) | rows 3
+                  join | ?offer <http://www4.wiwiss.fu-berlin.de/bizer/bsbm/v01/vocabulary/price> ?price | estimate Some(3) | rows 3
+                project | ?product ?avgPrice | estimate Some(3) | rows 2
+                  bind | ?__agg1 AS ?avgPrice | estimate Some(3) | rows 2
+                    group | ?product | estimate Some(3) | rows 2
+                      bgp | 3 patterns | estimate Some(3) | rows 3
+                        scan | ?product <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <http://www4.wiwiss.fu-berlin.de/bizer/bsbm/v01/instances/ProductType6> | estimate Some(2) | rows 2
+                        join | ?offer <http://www4.wiwiss.fu-berlin.de/bizer/bsbm/v01/vocabulary/product> ?product | estimate Some(3) | rows 3
+                        join | ?offer <http://www4.wiwiss.fu-berlin.de/bizer/bsbm/v01/vocabulary/price> ?price | estimate Some(3) | rows 3
+      project | ?vendor ?offerCount | estimate Some(3) | rows 1
+        bind | ?__agg2 AS ?offerCount | estimate Some(3) | rows 1
+          group | ?vendor | estimate Some(3) | rows 1
+            bgp | 3 patterns | estimate Some(3) | rows 3
+              scan | ?product <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <http://www4.wiwiss.fu-berlin.de/bizer/bsbm/v01/instances/ProductType6> | estimate Some(2) | rows 2
+              join | ?offer <http://www4.wiwiss.fu-berlin.de/bizer/bsbm/v01/vocabulary/product> ?product | estimate Some(3) | rows 3
+              join | ?offer <http://www4.wiwiss.fu-berlin.de/bizer/bsbm/v01/vocabulary/vendor> ?vendor | estimate Some(3) | rows 3
+== bsbm/explore-q01 (0 rows)
+slice | offset 0 limit 10 | estimate Some(1) | rows 0
+  distinct |  | estimate Some(1) | rows 0
+    filter | (?value1 > 100) | estimate Some(1) | rows 0
+      scan | ?product <http://www4.wiwiss.fu-berlin.de/bizer/bsbm/v01/vocabulary/productFeature> <http://www4.wiwiss.fu-berlin.de/bizer/bsbm/v01/instances/ProductFeature8> (read at planning) | estimate Some(4) | rows 4
+      join | ?product <http://www4.wiwiss.fu-berlin.de/bizer/bsbm/v01/vocabulary/productFeature> <http://www4.wiwiss.fu-berlin.de/bizer/bsbm/v01/instances/ProductFeature9> (read at planning) | estimate Some(0) | rows 0
+      index join | ?product <http://www.w3.org/2000/01/rdf-schema#label> ?label | 0 seeks, 0 from the root | estimate Some(0) | rows 0
+      index join | ?product <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <http://www4.wiwiss.fu-berlin.de/bizer/bsbm/v01/instances/ProductType6> (read at planning) | estimate Some(0) | rows 0
+      index join | ?product <http://www4.wiwiss.fu-berlin.de/bizer/bsbm/v01/vocabulary/productPropertyNumeric1> ?value1 | 0 seeks, 0 from the root | estimate Some(0) | rows 0
+      filter | (?value1 > 100) | estimate Some(0) | rows 0
+== bsbm/explore-q02 (2 rows)
+project | ?label ?comment ?producer ?productFeature ?propertyTextual1 ?propertyTextual2 ?propertyTextual3 ?propertyNumeric1 ?propertyNumeric2 ?propertyTextual4 ?propertyTextual5 ?propertyNumeric4 | estimate Some(2) | rows 2
+  optional |  | estimate Some(2) | rows 2
+    optional |  | estimate Some(2) | rows 2
+      optional |  | estimate Some(2) | rows 2
+        bgp | 12 patterns | estimate Some(2) | rows 2
+          scan | <http://www4.wiwiss.fu-berlin.de/bizer/bsbm/v01/instances/dataFromProducer1/Product1> <http://www.w3.org/2000/01/rdf-schema#label> ?label | estimate Some(1) | rows 1
+          cross product | <http://www4.wiwiss.fu-berlin.de/bizer/bsbm/v01/instances/dataFromProducer1/Product1> <http://www.w3.org/2000/01/rdf-schema#comment> ?comment | estimate Some(1) | rows 1
+          cross product | <http://www4.wiwiss.fu-berlin.de/bizer/bsbm/v01/instances/dataFromProducer1/Product1> <http://www4.wiwiss.fu-berlin.de/bizer/bsbm/v01/vocabulary/producer> ?p (read at planning) | estimate Some(1) | rows 1
+          index join | ?p <http://www.w3.org/2000/01/rdf-schema#label> ?producer | 1 seeks, 1 from the root | estimate Some(1) | rows 1
+          join | <http://www4.wiwiss.fu-berlin.de/bizer/bsbm/v01/instances/dataFromProducer1/Product1> <http://purl.org/dc/elements/1.1/publisher> ?p (read at planning) | estimate Some(1) | rows 1
+          cross product | <http://www4.wiwiss.fu-berlin.de/bizer/bsbm/v01/instances/dataFromProducer1/Product1> <http://www4.wiwiss.fu-berlin.de/bizer/bsbm/v01/vocabulary/productPropertyTextual1> ?propertyTextual1 | estimate Some(1) | rows 1
+          cross product | <http://www4.wiwiss.fu-berlin.de/bizer/bsbm/v01/instances/dataFromProducer1/Product1> <http://www4.wiwiss.fu-berlin.de/bizer/bsbm/v01/vocabulary/productPropertyTextual2> ?propertyTextual2 | estimate Some(1) | rows 1
+          cross product | <http://www4.wiwiss.fu-berlin.de/bizer/bsbm/v01/instances/dataFromProducer1/Product1> <http://www4.wiwiss.fu-berlin.de/bizer/bsbm/v01/vocabulary/productPropertyTextual3> ?propertyTextual3 | estimate Some(1) | rows 1
+          cross product | <http://www4.wiwiss.fu-berlin.de/bizer/bsbm/v01/instances/dataFromProducer1/Product1> <http://www4.wiwiss.fu-berlin.de/bizer/bsbm/v01/vocabulary/productPropertyNumeric1> ?propertyNumeric1 | estimate Some(1) | rows 1
+          cross product | <http://www4.wiwiss.fu-berlin.de/bizer/bsbm/v01/instances/dataFromProducer1/Product1> <http://www4.wiwiss.fu-berlin.de/bizer/bsbm/v01/vocabulary/productPropertyNumeric2> ?propertyNumeric2 | estimate Some(1) | rows 1
+          cross product | <http://www4.wiwiss.fu-berlin.de/bizer/bsbm/v01/instances/dataFromProducer1/Product1> <http://www4.wiwiss.fu-berlin.de/bizer/bsbm/v01/vocabulary/productFeature> ?f | estimate Some(2) | rows 2
+          join | ?f <http://www.w3.org/2000/01/rdf-schema#label> ?productFeature | estimate Some(2) | rows 2
+        bgp | 1 patterns | estimate Some(1) | rows 1
+          scan | <http://www4.wiwiss.fu-berlin.de/bizer/bsbm/v01/instances/dataFromProducer1/Product1> <http://www4.wiwiss.fu-berlin.de/bizer/bsbm/v01/vocabulary/productPropertyTextual4> ?propertyTextual4 | estimate Some(1) | rows 1
+      bgp | 1 patterns | estimate Some(1) | rows 1
+        scan | <http://www4.wiwiss.fu-berlin.de/bizer/bsbm/v01/instances/dataFromProducer1/Product1> <http://www4.wiwiss.fu-berlin.de/bizer/bsbm/v01/vocabulary/productPropertyTextual5> ?propertyTextual5 | estimate Some(1) | rows 1
+    bgp | 1 patterns | estimate Some(1) | rows 1
+      scan | <http://www4.wiwiss.fu-berlin.de/bizer/bsbm/v01/instances/dataFromProducer1/Product1> <http://www4.wiwiss.fu-berlin.de/bizer/bsbm/v01/vocabulary/productPropertyNumeric4> ?propertyNumeric4 | estimate Some(1) | rows 1
+== bsbm/explore-q03 (1 rows)
+slice | offset 0 limit 10 | estimate Some(5) | rows 1
+  filter | !BOUND(?testVar) | estimate Some(5) | rows 1
+    optional |  | estimate Some(5) | rows 1
+      filter | ((?p1 > 100) && (?p3 < 500)) | estimate Some(0) | rows 1
+        scan | ?product <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <http://www4.wiwiss.fu-berlin.de/bizer/bsbm/v01/instances/ProductType6> (read at planning) | estimate Some(2) | rows 2
+        join | ?product <http://www4.wiwiss.fu-berlin.de/bizer/bsbm/v01/vocabulary/productFeature> <http://www4.wiwiss.fu-berlin.de/bizer/bsbm/v01/instances/ProductFeature8> (read at planning) | estimate Some(1) | rows 1
+        index join | ?product <http://www.w3.org/2000/01/rdf-schema#label> ?label | 1 seeks, 1 from the root | estimate Some(1) | rows 1
+        join | ?product <http://www4.wiwiss.fu-berlin.de/bizer/bsbm/v01/vocabulary/productPropertyNumeric1> ?p1 | estimate Some(1) | rows 1
+        filter | (?p1 > 100) | estimate Some(0) | rows 1
+        join | ?product <http://www4.wiwiss.fu-berlin.de/bizer/bsbm/v01/vocabulary/productPropertyNumeric3> ?p3 | estimate Some(1) | rows 1
+        filter | (?p3 < 500) | estimate Some(0) | rows 1
+      join | ?product <http://www4.wiwiss.fu-berlin.de/bizer/bsbm/v01/vocabulary/productFeature> <http://www4.wiwiss.fu-berlin.de/bizer/bsbm/v01/instances/ProductFeature9> | estimate Some(1) | rows 0
+      index join | ?product <http://www.w3.org/2000/01/rdf-schema#label> ?testVar | 0 seeks, 0 from the root | estimate Some(1) | rows 0
+      sideways | 2 pattern(s) from 1 rows | estimate Some(1) | rows 0
+== bsbm/explore-q04 (0 rows)
+slice | offset 5 limit 10 | estimate Some(0) | rows 0
+  distinct |  | estimate Some(1) | rows 0
+    union |  | estimate Some(1) | rows 0
+      filter | (?p1 > 100) | estimate Some(1) | rows 0
+        scan | ?product <http://www4.wiwiss.fu-berlin.de/bizer/bsbm/v01/vocabulary/productFeature> <http://www4.wiwiss.fu-berlin.de/bizer/bsbm/v01/instances/ProductFeature8> (read at planning) | estimate Some(4) | rows 4
+        join | ?product <http://www4.wiwiss.fu-berlin.de/bizer/bsbm/v01/vocabulary/productFeature> <http://www4.wiwiss.fu-berlin.de/bizer/bsbm/v01/instances/ProductFeature9> (read at planning) | estimate Some(0) | rows 0
+        index join | ?product <http://www.w3.org/2000/01/rdf-schema#label> ?label | 0 seeks, 0 from the root | estimate Some(0) | rows 0
+        index join | ?product <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <http://www4.wiwiss.fu-berlin.de/bizer/bsbm/v01/instances/ProductType6> (read at planning) | estimate Some(0) | rows 0
+        index join | ?product <http://www4.wiwiss.fu-berlin.de/bizer/bsbm/v01/vocabulary/productPropertyTextual1> ?propertyTextual | 0 seeks, 0 from the root | estimate Some(0) | rows 0
+        index join | ?product <http://www4.wiwiss.fu-berlin.de/bizer/bsbm/v01/vocabulary/productPropertyNumeric1> ?p1 | 0 seeks, 0 from the root | estimate Some(0) | rows 0
+        filter | (?p1 > 100) | estimate Some(0) | rows 0
+      filter | (?p2 > 500) | estimate Some(1) | rows 0
+        scan | ?product <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <http://www4.wiwiss.fu-berlin.de/bizer/bsbm/v01/instances/ProductType6> (read at planning) | estimate Some(2) | rows 2
+        join | ?product <http://www4.wiwiss.fu-berlin.de/bizer/bsbm/v01/vocabulary/productFeature> <http://www4.wiwiss.fu-berlin.de/bizer/bsbm/v01/instances/ProductFeature8> (read at planning) | estimate Some(1) | rows 1
+        index join | ?product <http://www.w3.org/2000/01/rdf-schema#label> ?label | 1 seeks, 1 from the root | estimate Some(1) | rows 1
+        join | ?product <http://www4.wiwiss.fu-berlin.de/bizer/bsbm/v01/vocabulary/productFeature> <http://www4.wiwiss.fu-berlin.de/bizer/bsbm/v01/instances/ProductFeature10> (read at planning) | estimate Some(1) | rows 1
+        join | ?product <http://www4.wiwiss.fu-berlin.de/bizer/bsbm/v01/vocabulary/productPropertyTextual1> ?propertyTextual | estimate Some(1) | rows 1
+        join | ?product <http://www4.wiwiss.fu-berlin.de/bizer/bsbm/v01/vocabulary/productPropertyNumeric2> ?p2 | estimate Some(1) | rows 0
+        filter | (?p2 > 500) | estimate Some(0) | rows 0
+== bsbm/explore-q05 (1 rows)
+slice | offset 0 limit 5 | estimate Some(0) | rows 1
+  distinct |  | estimate Some(0) | rows 1
+    filter | ((<http://www4.wiwiss.fu-berlin.de/bizer/bsbm/v01/instances/dataFromProducer1/Product1> != ?product) && (?simProperty1 < (?origProperty1 + 120)) && (?simProperty1 > (?origProperty1 - 120)) && (?simProperty2 < (?origProperty2 + 170)) && (?simProperty2 > (?origProperty2 - 170))) | estimate Some(0) | rows 2
+      scan | <http://www4.wiwiss.fu-berlin.de/bizer/bsbm/v01/instances/dataFromProducer1/Product1> <http://www4.wiwiss.fu-berlin.de/bizer/bsbm/v01/vocabulary/productPropertyNumeric1> ?origProperty1 | estimate Some(1) | rows 1
+      cross product | <http://www4.wiwiss.fu-berlin.de/bizer/bsbm/v01/instances/dataFromProducer1/Product1> <http://www4.wiwiss.fu-berlin.de/bizer/bsbm/v01/vocabulary/productPropertyNumeric2> ?origProperty2 | estimate Some(1) | rows 1
+      cross product | <http://www4.wiwiss.fu-berlin.de/bizer/bsbm/v01/instances/dataFromProducer1/Product1> <http://www4.wiwiss.fu-berlin.de/bizer/bsbm/v01/vocabulary/productFeature> ?prodFeature | estimate Some(2) | rows 2
+      join | ?product <http://www4.wiwiss.fu-berlin.de/bizer/bsbm/v01/vocabulary/productFeature> ?prodFeature | estimate Some(9) | rows 10
+      filter | (<http://www4.wiwiss.fu-berlin.de/bizer/bsbm/v01/instances/dataFromProducer1/Product1> != ?product) | estimate Some(9) | rows 8
+      join | ?product <http://www4.wiwiss.fu-berlin.de/bizer/bsbm/v01/vocabulary/productPropertyNumeric1> ?simProperty1 | estimate Some(8) | rows 8
+      filter | (?simProperty1 < (?origProperty1 + 120)) | estimate Some(2) | rows 2
+      filter | (?simProperty1 > (?origProperty1 - 120)) | estimate Some(1) | rows 2
+      join | ?product <http://www.w3.org/2000/01/rdf-schema#label> ?productLabel | estimate Some(8) | rows 2
+      join | ?product <http://www4.wiwiss.fu-berlin.de/bizer/bsbm/v01/vocabulary/productPropertyNumeric2> ?simProperty2 | estimate Some(8) | rows 2
+      filter | (?simProperty2 < (?origProperty2 + 170)) | estimate Some(1) | rows 2
+      filter | (?simProperty2 > (?origProperty2 - 170)) | estimate Some(1) | rows 2
+== bsbm/explore-q07 (2 rows)
+project | ?productLabel ?offer ?price ?vendor ?vendorTitle ?review ?revTitle ?reviewer ?revName ?rating1 ?rating2 | estimate Some(16) | rows 2
+  optional |  | estimate Some(16) | rows 2
+    optional |  | estimate Some(1) | rows 1
+      bgp | 1 patterns | estimate Some(1) | rows 1
+        scan | <http://www4.wiwiss.fu-berlin.de/bizer/bsbm/v01/instances/dataFromProducer1/Product1> <http://www.w3.org/2000/01/rdf-schema#label> ?productLabel | estimate Some(1) | rows 1
+      filter | (?date > "2008-06-20T00:00:00"^^<http://www.w3.org/2001/XMLSchema#dateTime>) | estimate Some(0) | rows 0
+        range scan | ?offer <http://www4.wiwiss.fu-berlin.de/bizer/bsbm/v01/vocabulary/validTo> ?date | estimate Some(0) | rows 0
+        filter | (?date > "2008-06-20T00:00:00"^^<http://www.w3.org/2001/XMLSchema#dateTime>) | estimate Some(0) | rows 0
+        index join | ?offer <http://www4.wiwiss.fu-berlin.de/bizer/bsbm/v01/vocabulary/product> <http://www4.wiwiss.fu-berlin.de/bizer/bsbm/v01/instances/dataFromProducer1/Product1> | 0 seeks, 0 from the root | estimate Some(0) | rows 0
+        index join | ?offer <http://www4.wiwiss.fu-berlin.de/bizer/bsbm/v01/vocabulary/price> ?price | 0 seeks, 0 from the root | estimate Some(0) | rows 0
+        index join | ?offer <http://www4.wiwiss.fu-berlin.de/bizer/bsbm/v01/vocabulary/vendor> ?vendor | 0 seeks, 0 from the root | estimate Some(0) | rows 0
+        index join | ?vendor <http://www.w3.org/2000/01/rdf-schema#label> ?vendorTitle | 0 seeks, 0 from the root | estimate Some(0) | rows 0
+        index join | ?vendor <http://www4.wiwiss.fu-berlin.de/bizer/bsbm/v01/vocabulary/country> <http://downlode.org/rdf/iso-3166/countries#DE> | 0 seeks, 0 from the root | estimate Some(0) | rows 0
+        index join | ?offer <http://purl.org/dc/elements/1.1/publisher> ?vendor | 0 seeks, 0 from the root | estimate Some(0) | rows 0
+    optional |  | estimate Some(16) | rows 2
+      optional |  | estimate Some(16) | rows 2
+        bgp | 4 patterns | estimate Some(2) | rows 2
+          scan | ?review <http://www4.wiwiss.fu-berlin.de/bizer/bsbm/v01/vocabulary/reviewFor> <http://www4.wiwiss.fu-berlin.de/bizer/bsbm/v01/instances/dataFromProducer1/Product1> | estimate Some(2) | rows 2
+          join | ?review <http://purl.org/stuff/rev#reviewer> ?reviewer | estimate Some(2) | rows 2
+          join | ?reviewer <http://xmlns.com/foaf/0.1/name> ?revName | estimate Some(2) | rows 2
+          join | ?review <http://purl.org/dc/elements/1.1/title> ?revTitle | estimate Some(2) | rows 2
+        bgp | 1 patterns | estimate Some(16) | rows 16
+          scan | ?review <http://www4.wiwiss.fu-berlin.de/bizer/bsbm/v01/vocabulary/rating1> ?rating1 | estimate Some(16) | rows 16
+      bgp | 1 patterns | estimate Some(16) | rows 16
+        scan | ?review <http://www4.wiwiss.fu-berlin.de/bizer/bsbm/v01/vocabulary/rating2> ?rating2 | estimate Some(16) | rows 16
+== bsbm/explore-q08 (0 rows)
+slice | offset 0 limit 20 | estimate Some(16) | rows 0
+  optional |  | estimate Some(16) | rows 0
+    optional |  | estimate Some(16) | rows 0
+      optional |  | estimate Some(16) | rows 0
+        optional |  | estimate Some(16) | rows 0
+          filter | LANGMATCHES(LANG(?text), "EN") | estimate Some(1) | rows 0
+            scan | ?review <http://www4.wiwiss.fu-berlin.de/bizer/bsbm/v01/vocabulary/reviewFor> <http://www4.wiwiss.fu-berlin.de/bizer/bsbm/v01/instances/dataFromProducer1/Product1> | estimate Some(2) | rows 2
+            join | ?review <http://purl.org/dc/elements/1.1/title> ?title | estimate Some(2) | rows 2
+            join | ?review <http://purl.org/stuff/rev#text> ?text | estimate Some(2) | rows 2
+            filter | LANGMATCHES(LANG(?text), "EN") | estimate Some(1) | rows 0
+            index join | ?review <http://www4.wiwiss.fu-berlin.de/bizer/bsbm/v01/vocabulary/reviewDate> ?reviewDate | 0 seeks, 0 from the root | estimate Some(2) | rows 0
+            index join | ?review <http://purl.org/stuff/rev#reviewer> ?reviewer | 0 seeks, 0 from the root | estimate Some(2) | rows 0
+            index join | ?reviewer <http://xmlns.com/foaf/0.1/name> ?reviewerName | 0 seeks, 0 from the root | estimate Some(2) | rows 0
+== bsbm/explore-q09 (2 rows)
+project | ?x | estimate Some(1) | rows 1
+  bgp | 1 patterns | estimate Some(1) | rows 1
+    scan | <http://www4.wiwiss.fu-berlin.de/bizer/bsbm/v01/instances/dataFromRatingSite1/Review1> <http://purl.org/stuff/rev#reviewer> ?x | estimate Some(1) | rows 1
+== bsbm/explore-q10 (0 rows)
+slice | offset 0 limit 10 | estimate Some(0) | rows 0
+  distinct |  | estimate Some(0) | rows 0
+    filter | ((?deliveryDays <= 3) && (?date > "2008-06-20T00:00:00"^^<http://www.w3.org/2001/XMLSchema#dateTime>)) | estimate Some(0) | rows 0
+      range scan | ?offer <http://www4.wiwiss.fu-berlin.de/bizer/bsbm/v01/vocabulary/validTo> ?date | estimate Some(0) | rows 0
+      filter | (?date > "2008-06-20T00:00:00"^^<http://www.w3.org/2001/XMLSchema#dateTime>) | estimate Some(0) | rows 0
+      index join | ?offer <http://www4.wiwiss.fu-berlin.de/bizer/bsbm/v01/vocabulary/product> <http://www4.wiwiss.fu-berlin.de/bizer/bsbm/v01/instances/dataFromProducer1/Product1> | 0 seeks, 0 from the root | estimate Some(0) | rows 0
+      index join | ?offer <http://www4.wiwiss.fu-berlin.de/bizer/bsbm/v01/vocabulary/vendor> ?vendor | 0 seeks, 0 from the root | estimate Some(0) | rows 0
+      index join | ?offer <http://purl.org/dc/elements/1.1/publisher> ?vendor | 0 seeks, 0 from the root | estimate Some(0) | rows 0
+      index join | ?vendor <http://www4.wiwiss.fu-berlin.de/bizer/bsbm/v01/vocabulary/country> <http://downlode.org/rdf/iso-3166/countries#US> | 0 seeks, 0 from the root | estimate Some(0) | rows 0
+      index join | ?offer <http://www4.wiwiss.fu-berlin.de/bizer/bsbm/v01/vocabulary/deliveryDays> ?deliveryDays | 0 seeks, 0 from the root | estimate Some(0) | rows 0
+      filter | (?deliveryDays <= 3) | estimate Some(0) | rows 0
+      index join | ?offer <http://www4.wiwiss.fu-berlin.de/bizer/bsbm/v01/vocabulary/price> ?price | 0 seeks, 0 from the root | estimate Some(0) | rows 0
+== bsbm/explore-q11 (7 rows)
+project | ?property ?hasValue ?isValueOf | estimate Some(7) | rows 7
+  union |  | estimate Some(7) | rows 7
+    bgp | 1 patterns | estimate Some(7) | rows 7
+      scan | <http://www4.wiwiss.fu-berlin.de/bizer/bsbm/v01/instances/dataFromVendor1/Offer1> ?property ?hasValue | estimate Some(7) | rows 7
+    bgp | 1 patterns | estimate Some(0) | rows 0
+      scan | ?isValueOf ?property <http://www4.wiwiss.fu-berlin.de/bizer/bsbm/v01/instances/dataFromVendor1/Offer1> | estimate Some(0) | rows 0
+== bsbm/explore-q12 (8 rows)
+project | ?deliveryDays ?offerURL ?price ?productURI ?productlabel ?validTo ?vendorURI ?vendorhomepage ?vendorname | estimate Some(1) | rows 1
+  bgp | 9 patterns | estimate Some(1) | rows 1
+    scan | <http://www4.wiwiss.fu-berlin.de/bizer/bsbm/v01/instances/dataFromVendor1/Offer1> <http://www4.wiwiss.fu-berlin.de/bizer/bsbm/v01/vocabulary/product> ?productURI | estimate Some(1) | rows 1
+    index join | ?productURI <http://www.w3.org/2000/01/rdf-schema#label> ?productlabel | 1 seeks, 1 from the root | estimate Some(1) | rows 1
+    cross product | <http://www4.wiwiss.fu-berlin.de/bizer/bsbm/v01/instances/dataFromVendor1/Offer1> <http://www4.wiwiss.fu-berlin.de/bizer/bsbm/v01/vocabulary/vendor> ?vendorURI | estimate Some(1) | rows 1
+    index join | ?vendorURI <http://www.w3.org/2000/01/rdf-schema#label> ?vendorname | 1 seeks, 1 from the root | estimate Some(1) | rows 1
+    join | ?vendorURI <http://xmlns.com/foaf/0.1/homepage> ?vendorhomepage | estimate Some(1) | rows 1
+    cross product | <http://www4.wiwiss.fu-berlin.de/bizer/bsbm/v01/instances/dataFromVendor1/Offer1> <http://www4.wiwiss.fu-berlin.de/bizer/bsbm/v01/vocabulary/offerWebpage> ?offerURL | estimate Some(1) | rows 1
+    cross product | <http://www4.wiwiss.fu-berlin.de/bizer/bsbm/v01/instances/dataFromVendor1/Offer1> <http://www4.wiwiss.fu-berlin.de/bizer/bsbm/v01/vocabulary/price> ?price | estimate Some(1) | rows 1
+    cross product | <http://www4.wiwiss.fu-berlin.de/bizer/bsbm/v01/instances/dataFromVendor1/Offer1> <http://www4.wiwiss.fu-berlin.de/bizer/bsbm/v01/vocabulary/deliveryDays> ?deliveryDays | estimate Some(1) | rows 1
+    cross product | <http://www4.wiwiss.fu-berlin.de/bizer/bsbm/v01/instances/dataFromVendor1/Offer1> <http://www4.wiwiss.fu-berlin.de/bizer/bsbm/v01/vocabulary/validTo> ?validTo | estimate Some(1) | rows 1
+== union-join (5 rows)
+distinct |  | estimate Some(80) | rows 5
+  bgp | 1 patterns | estimate Some(30) | rows 30
+    scan | ?u <http://example.org/fast/city> ?c | estimate Some(30) | rows 30
+  group walk | distinct ?u of ?p <http://example.org/fast/author> ?u | estimate Some(30) | rows 30
+  group walk | distinct ?u of ?p <http://example.org/fast/likes> ?u | estimate Some(30) | rows 30
+== union-path (30 rows)
+distinct |  | estimate Some(240) | rows 30
+  group walk | distinct ?u of ?p <http://example.org/fast/author> ?u | estimate Some(30) | rows 30
+  group walk | distinct ?u of ?p <http://example.org/fast/likes> ?u | estimate Some(30) | rows 30
+  path | ?u (<http://example.org/fast/follows>)+ ?v from 30 bound values | estimate Some(240) | rows 324
+== union-unshared-blank (30 rows)
+distinct |  | estimate Some(80) | rows 30
+  group walk | distinct ?u of ?u <http://example.org/fast/follows> _:__b0 | estimate Some(30) | rows 30
+  group walk | distinct ?u of ?p <http://example.org/fast/author> ?u | estimate Some(30) | rows 30
+  group walk | distinct ?u of ?p <http://example.org/fast/likes> ?u | estimate Some(30) | rows 30
+== optional-under-distinct (30 rows)
+distinct |  | estimate Some(40) | rows 30
+  group walk | distinct ?u of ?p <http://example.org/fast/author> ?u | estimate Some(30) | rows 30
+  bgp | 1 patterns | estimate Some(30) | rows 30
+    scan | ?u <http://example.org/fast/city> ?c | estimate Some(30) | rows 30
+== detached-optionals (30 rows)
+project | ?p ?docs ?places | estimate Some(30) | rows 30
+  bind | ?__agg0 AS ?docs, ?__agg1 AS ?places | estimate Some(30) | rows 30
+    group | ?p | estimate Some(30) | rows 30
+      bgp | 1 patterns | estimate Some(30) | rows 30
+        scan | ?p <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <http://example.org/fast/Person> | estimate Some(30) | rows 30
+      group core | the pattern without 2 detached OPTIONAL(s), as a set | estimate Some(30) | rows 30
+      aggregate | 0 aggregate(s) of the core | estimate Some(30) | rows 30
+      bgp | 1 patterns | estimate Some(30) | rows 30
+        scan | ?p <http://example.org/fast/in> ?doc | estimate Some(30) | rows 30
+      optional | a detached OPTIONAL joined to 30 kept group(s) | estimate Some(30) | rows 30
+      aggregate | 1 aggregate(s) of the detached OPTIONAL | estimate Some(30) | rows 30
+      bgp | 1 patterns | estimate Some(20) | rows 20
+        scan | ?p <http://example.org/fast/at> ?place | estimate Some(20) | rows 20
+      optional | a detached OPTIONAL joined to 30 kept group(s) | estimate Some(30) | rows 30
+      aggregate | 1 aggregate(s) of the detached OPTIONAL | estimate Some(30) | rows 30
+== crossed-group (5 rows)
+project | ?c ?n | estimate Some(1200) | rows 5
+  bind | ?__agg0 AS ?n | estimate Some(1200) | rows 5
+    group | ?c | estimate Some(1200) | rows 5
+      bgp | 1 patterns | estimate Some(30) | rows 30
+        scan | ?u <http://example.org/fast/city> ?c | estimate Some(30) | rows 30
+      optional |  | estimate Some(40) | rows 40
+        bgp | 1 patterns | estimate Some(40) | rows 40
+          scan | ?p <http://example.org/fast/tag> ?t | estimate Some(40) | rows 40
+        bgp | 1 patterns | estimate Some(20) | rows 20
+          scan | ?p <http://example.org/fast/title> ?title | estimate Some(20) | rows 20
+== crossed-group-blank-key (40 rows)
+project | ?p ?n | estimate Some(1200) | rows 40
+  bind | ?__agg0 AS ?n | estimate Some(1200) | rows 40
+    group | ?p | estimate Some(1200) | rows 40
+      bind | 1 AS ?one | estimate Some(40) | rows 40
+        bgp | 1 patterns | estimate Some(40) | rows 40
+          scan | ?p <http://example.org/fast/author> _:u | estimate Some(40) | rows 40
+      bgp | 1 patterns | estimate Some(30) | rows 30
+        scan | _:u <http://example.org/fast/city> ?c | estimate Some(30) | rows 30
+== exists-over-a-join (30 rows)
+project | ?u | estimate Some(30) | rows 30
+  filter | EXISTS { { ?p <http://example.org/fast/author> ?u . } UNION { ?p <http://example.org/fast/likes> ?u . } ?p <http://example.org/fast/tag> ?t . } | estimate Some(30) | rows 30
+    scan | ?u <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <http://example.org/fast/Person> | estimate Some(30) | rows 30
+    bgp | 1 patterns | estimate Some(40) | rows 40
+      scan | ?p <http://example.org/fast/author> ?u | estimate Some(40) | rows 40
+    bgp | 1 patterns | estimate Some(40) | rows 40
+      scan | ?p <http://example.org/fast/likes> ?u | estimate Some(40) | rows 40
+    group walk | distinct ?p of ?p <http://example.org/fast/tag> ?t | estimate Some(40) | rows 40
+    semi join | EXISTS once, as a set of 30 row(s) over ?u | estimate Some(30) | rows 30

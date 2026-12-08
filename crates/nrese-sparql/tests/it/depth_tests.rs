@@ -124,6 +124,12 @@ fn query(shape: &str, n: usize) -> String {
             "SELECT * WHERE {{ ?s ?q ?o {} }}",
             "OPTIONAL { ?s ?q ?o ".repeat(n) + &"} ".repeat(n)
         ),
+        // Each nested group begins with a BIND, so the OPTIONAL in it follows a BIND.
+        "optional-bind-nested" => format!(
+            "SELECT * WHERE {{ ?s ?q ?o {}{} }}",
+            repeat(&|i| format!("OPTIONAL {{ BIND({i} AS ?b{i}) ?s ?q ?o ")),
+            "} ".repeat(n)
+        ),
         "union-nested" => format!(
             "SELECT * WHERE {{ ?s ?q ?o {} }}",
             "{ ?s ?q ?o } UNION { ?s ?q ?o ".repeat(n) + &"} ".repeat(n)
@@ -275,6 +281,26 @@ fn long_queries_answer_and_deep_ones_up_to_the_limit() {
             "{shape} of 5,000: {past:?}"
         );
     }
+}
+
+/// Spec (ADR-0012): what nests answers up to the nesting limit on the server's stack and is
+/// refused past it, and the process doesn't abort. Here the nesting is OPTIONALs whose
+/// groups each begin with a BIND, so that each level's OPTIONAL is read after a BIND.
+#[test]
+fn optionals_in_groups_beginning_with_a_bind_nest_to_the_limit() {
+    let engine = engine();
+    let parser = SparqlParser::new();
+    let shape = "optional-bind-nested";
+    let n = deepest(shape);
+    assert!(n >= 8, "only {n} deep accepted");
+    let at_limit = on_stack(STACK, || run(&engine, &parser, &query(shape, n)));
+    assert!(at_limit.is_ok(), "{n} deep: {at_limit:?}");
+    let past = on_stack(STACK, || run(&engine, &parser, &query(shape, 5_000)));
+    assert!(
+        past.as_ref()
+            .is_err_and(|e| e.contains("nested deeper than")),
+        "5,000 deep: {past:?}"
+    );
 }
 
 #[test]

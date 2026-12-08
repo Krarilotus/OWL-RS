@@ -47,3 +47,40 @@ fn guard_unknown_capacity_refuses_shares_but_accepts_sizes() {
         assert_eq!(parse("0").unwrap(), 0);
     }
 }
+
+/// Spec: config-reference.md, `budgets.compaction_memory`: a size or a share of the memory
+/// the server may use, `0` or `unlimited` for none (0 in the store's configuration).
+macro_rules! compaction_memory_row {
+    ($name:ident, $text:literal, $expected:expr) => {
+        #[test]
+        fn $name() {
+            let capacity = units::machine_memory_bytes().expect("supported proof platform");
+            let config = ServerConfig::load_from(
+                None,
+                KeyValueSource::default(),
+                &[("budgets.compaction_memory".into(), $text.into())],
+            );
+            let actual = config.map(|c| c.store.compaction_memory_bytes);
+            let expected: Option<u64> = ($expected)(capacity);
+            match expected {
+                Some(bytes) => assert_eq!(actual.unwrap(), bytes, "{}", $text),
+                None => assert!(actual.is_err(), "{} was accepted", $text),
+            }
+        }
+    };
+}
+
+compaction_memory_row!(compaction_memory_size, "64MiB", |_| Some(64 << 20));
+compaction_memory_row!(compaction_memory_share, "50%", |capacity| Some(
+    capacity / 2
+));
+compaction_memory_row!(compaction_memory_zero_is_unlimited, "0", |_| Some(0));
+compaction_memory_row!(compaction_memory_unlimited, "unlimited", |_| Some(0));
+compaction_memory_row!(guard_compaction_memory_malformed, "lots", |_| None);
+
+/// Unset, `budgets.compaction_memory` is unlimited.
+#[test]
+fn compaction_memory_unset_is_unlimited() {
+    let config = ServerConfig::load_from(None, KeyValueSource::default(), &[]).unwrap();
+    assert_eq!(config.store.compaction_memory_bytes, 0);
+}

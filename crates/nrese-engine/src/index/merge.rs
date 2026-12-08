@@ -79,6 +79,17 @@ pub(crate) fn scan_bytes(runs: usize) -> usize {
     3 * capacity * (std::mem::size_of::<Cursor<'_>>() + std::mem::size_of::<Head>()) + runs * buffer
 }
 
+/// [`scan_bytes`] where it is representable: a compaction's planning bound, which a run
+/// count past any store's still must not wrap.
+pub(crate) fn scan_bytes_checked(runs: usize) -> Option<u64> {
+    let capacity = runs.checked_next_power_of_two()?.max(4) as u64;
+    let buffer = (3 * BLOCK * std::mem::size_of::<Key>()) as u64;
+    let each = (std::mem::size_of::<Cursor<'_>>() + std::mem::size_of::<Head>()) as u64;
+    capacity
+        .checked_mul(3 * each)?
+        .checked_add((runs as u64).checked_mul(buffer)?)
+}
+
 /// A range at least this long left in the current block is decoded block-wise.
 const BUFFER_FROM: usize = 16;
 

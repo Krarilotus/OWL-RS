@@ -170,6 +170,13 @@ pub(super) fn parse_store_config(
             source.get(names::BULK_LOAD_MEMORY).as_deref(),
             machine,
         )?,
+        compaction_memory_bytes: super::env_values::parse_limit(
+            source,
+            names::COMPACTION_MEMORY,
+            None,
+            |text| super::units::parse_memory_limit(text, machine, names::COMPACTION_MEMORY),
+        )?
+        .unwrap_or(0),
         invalid_statements: match choice(
             source,
             names::INVALID_STATEMENTS,

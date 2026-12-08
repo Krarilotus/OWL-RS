@@ -8,11 +8,15 @@
 //!
 //! Names the translation needs (aggregate results, `GROUP BY` expressions, `DESCRIBE`
 //! IRIs, anonymous blank nodes) are numbered: `__agg0`, `__b1`, … If the query itself uses
-//! a name with that prefix, the text is parsed again with a longer prefix, so the same
-//! text always gives the same algebra.
+//! a name with that prefix, the prefix is one `_` longer than the longest run of `_` its
+//! names start with, so the same text always gives the same algebra.
 
+#[cfg(test)]
+mod aggregate_tests;
 mod expr;
 mod lexical;
+#[cfg(test)]
+mod name_tests;
 mod pattern;
 mod query;
 
@@ -190,30 +194,42 @@ impl SparqlParser {
         Ok(())
     }
 
-    /// Parses with the shortest prefix for generated names that the text doesn't use.
+    /// Parses with the shortest run of `_`, at least two, that starts none of the text's
+    /// variables and blank node labels, as the prefix for generated names. The text is read
+    /// with `__`; if a name starts with it, again with a prefix no name can start with, to
+    /// find the longest run of `_` the names start with; and last with one `_` more than
+    /// that run. At most three readings.
     fn parse_with_names<T>(
         &self,
         text: &str,
         rule: impl Fn(&mut Parser<'_>) -> Result<T, SparqlSyntaxError>,
     ) -> Result<T, SparqlSyntaxError> {
-        let mut prefix = String::from("__");
-        loop {
-            let mut parser = Parser::new(text, self, &prefix);
+        // A reading with `prefix`: its result, or if it is to be read again (`again`, given
+        // whether a name starts with `prefix`), the longest run of `_` its names start with.
+        let read = |prefix: &str, again: fn(bool) -> bool| {
+            let mut parser = Parser::new(text, self, prefix);
             let result = rule(&mut parser);
             // A memory refusal ends the parse, whatever the names.
             let refused = matches!(&result, Err(error) if error.refused.is_some());
-            if refused || !parser.names_collide {
-                return result;
+            if refused || !again(parser.names_collide) {
+                return Ok(result);
             }
-            // Each attempt is charged on its own: one parsed again gives back what it took,
+            // Each reading is charged on its own: one read again gives back what it took,
             // once what it made is dropped.
-            let charged = parser.charged.get();
+            let (charged, run) = (parser.charged.get(), parser.longest_run);
             drop((result, parser));
             if let Some(charge) = &self.charge {
                 charge.release(charged);
             }
-            prefix.push('_');
-        }
+            Err(run)
+        };
+        // No variable or blank node label can hold U+0000 (SPARQL 1.1 §19.8), so the
+        // second reading's generated names equal none of the text's: it stops at no error
+        // such an equality would cause, and so notes every name the last reading notes.
+        read("__", |collide| collide)
+            .or_else(|_| read("\0", |_| true))
+            .or_else(|run| read(&"_".repeat(run.max(1) + 1), |_| false))
+            .expect("the last reading is kept")
     }
 }
 
@@ -311,6 +327,151 @@ impl From<IriParseError> for SparqlSyntaxError {
 
 pub(crate) type ParseResult<T> = Result<T, SparqlSyntaxError>;
 
+/// The aggregates a query's list holds that are found by a scan: an aggregate equal to one of
+/// a list this short is found by comparing it with each, measured no dearer than hashing it.
+/// A list that outgrows them is indexed by hash once, so the work stays linear in the
+/// aggregates.
+const SCANNED: usize = 16;
+
+/// The aggregates of a `SELECT`, each with its variable: an equal aggregate shares the
+/// variable. Each is held once, in the list. Up to [`SCANNED`], an aggregate is found by a
+/// scan of the list; past them, by its hash ([`Parser::hash`]) and a comparison with those of
+/// that hash.
+#[derive(Default)]
+struct Aggregates {
+    list: Vec<(Variable, AggregateExpression)>,
+    /// The places in `list` of each hash's aggregates, in the list's order: empty while the
+    /// list holds [`SCANNED`] or fewer, built as it outgrows them.
+    by_hash: HashMap<u64, smallvec::SmallVec<[usize; 1]>, std::hash::BuildHasherDefault<Hashed>>,
+}
+
+/// The bytes of an entry of [`Aggregates::by_hash`].
+const INDEX_ENTRY: usize = size_of::<(u64, smallvec::SmallVec<[usize; 1]>)>();
+
+impl Aggregates {
+    /// Whether an aggregate is found by its hash: the list has outgrown [`SCANNED`].
+    fn indexed(&self) -> bool {
+        self.list.len() > SCANNED
+    }
+
+    /// The first aggregate in an indexed list equal to `aggregate`, whose hash is `hash`.
+    fn find(&self, hash: u64, aggregate: &AggregateExpression) -> Option<&Variable> {
+        let i = self
+            .by_hash
+            .get(&hash)?
+            .iter()
+            .copied()
+            .find(|&i| self.list[i].1 == *aggregate)?;
+        Some(&self.list[i].0)
+    }
+
+    /// The room the index is to reserve before it takes one more hash ([`Parser::room`]).
+    fn room(&self, parser: &Parser<'_>) -> ParseResult<usize> {
+        parser.room(self.by_hash.len(), self.by_hash.capacity(), INDEX_ENTRY)
+    }
+
+    /// The room the index reserves as it is built: the entries it is built with, the list's
+    /// [`SCANNED`] and the one past them, charged first ([`Parser::table`]).
+    fn first_room(parser: &Parser<'_>) -> ParseResult<usize> {
+        parser.table(SCANNED + 1, INDEX_ENTRY)?;
+        Ok(SCANNED + 1)
+    }
+
+    /// `aggregate`, whose hash is `hash`, added with its variable to an indexed list, the index
+    /// first given room for `more` hashes.
+    fn add(&mut self, hash: u64, variable: Variable, aggregate: AggregateExpression, more: usize) {
+        self.by_hash.reserve(more);
+        self.by_hash.entry(hash).or_default().push(self.list.len());
+        self.list.push((variable, aggregate));
+    }
+
+    /// `aggregate` added with its variable to a list of [`SCANNED`], which it outgrows: the
+    /// index is built, given room for `more` hashes, of `hashes`, the hash of each aggregate
+    /// in the list and then `aggregate`'s.
+    fn add_indexing(
+        &mut self,
+        hashes: &[u64],
+        variable: Variable,
+        aggregate: AggregateExpression,
+        more: usize,
+    ) {
+        self.list.push((variable, aggregate));
+        self.by_hash.reserve(more);
+        for (i, &hash) in hashes.iter().enumerate() {
+            self.by_hash.entry(hash).or_default().push(i);
+        }
+    }
+}
+
+/// The hashes of a set of variables ([`Parser::hash`]), for a check of whether a variable is
+/// among them: one whose hash is absent is not; one whose hash is present is looked for where
+/// the variables are. The first few are held in place, without an allocation or a charge; the
+/// table that takes the rest is charged before it grows.
+#[derive(Default)]
+pub(super) struct VariableHashes {
+    few: smallvec::SmallVec<[u64; 8]>,
+    hashes: HashSet<u64, std::hash::BuildHasherDefault<Hashed>>,
+}
+
+/// The hasher of a table of hashes made with the parse's key: a key is its own hash.
+#[derive(Default)]
+struct Hashed(u64);
+
+impl std::hash::Hasher for Hashed {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.0 = self.0.rotate_left(8) ^ u64::from(b);
+        }
+    }
+
+    fn write_u64(&mut self, hash: u64) {
+        self.0 = hash;
+    }
+}
+
+impl VariableHashes {
+    fn holds(&self, hash: u64) -> bool {
+        self.few.contains(&hash) || self.hashes.contains(&hash)
+    }
+
+    pub(super) fn has(&self, parser: &Parser<'_>, variable: &Variable) -> bool {
+        self.holds(parser.hash(variable))
+    }
+
+    /// `variable`'s hash added; false if it was there already. Growing the table is charged
+    /// before it grows.
+    pub(super) fn add(&mut self, parser: &Parser<'_>, variable: &Variable) -> ParseResult<bool> {
+        let hash = parser.hash(variable);
+        // Before `insert`, which makes room for one more even for a hash it holds.
+        if self.holds(hash) {
+            return Ok(false);
+        }
+        if self.few.len() < self.few.inline_size() {
+            self.few.push(hash);
+            return Ok(true);
+        }
+        let more = parser.room(self.hashes.len(), self.hashes.capacity(), size_of::<u64>())?;
+        self.hashes.reserve(more);
+        self.hashes.insert(hash);
+        Ok(true)
+    }
+
+    /// The variables in scope in `p` added; a refused charge ends it.
+    pub(super) fn gather(&mut self, parser: &Parser<'_>, p: &GraphPattern) -> ParseResult<()> {
+        let mut added = Ok(());
+        p.on_in_scope_variable(|v| {
+            if added.is_ok() {
+                added = self.add(parser, v).map(drop);
+            }
+        });
+        added
+    }
+}
+
 /// The state of one parse.
 pub(crate) struct Parser<'a> {
     text: &'a str,
@@ -323,17 +484,25 @@ pub(crate) struct Parser<'a> {
     used_blank_nodes: HashSet<String>,
     /// Blank node labels of the group being read.
     current_blank_nodes: HashSet<String>,
-    /// The aggregates of each `SELECT` being read, innermost last.
-    aggregates: Vec<Vec<(Variable, AggregateExpression)>>,
+    /// The aggregates of the queries being read that have one, innermost last, each with its
+    /// query's place in [`Self::open_queries`]: a query's entry is made at its first aggregate,
+    /// so a query without one adds nothing here.
+    aggregates: Vec<(usize, Box<Aggregates>)>,
+    /// How many queries (the query, and the subqueries around the text being read) are open.
+    open_queries: usize,
     /// Whether an aggregate may stand here (select expressions, `HAVING`, `ORDER BY`).
     aggregates_allowed: bool,
     name_prefix: &'a str,
     next_name: usize,
     /// The text uses a name that starts like a generated one.
     names_collide: bool,
+    /// The longest run of `_` a name the text uses starts with.
+    longest_run: usize,
     depth: usize,
     /// What this attempt took of the parse's charge ([`Self::charge`]).
     charged: std::cell::Cell<usize>,
+    /// The key of the attempt's hashes ([`Self::hash`]), made at the first.
+    hasher: std::cell::OnceCell<std::hash::RandomState>,
 }
 
 impl<'a> Parser<'a> {
@@ -348,13 +517,27 @@ impl<'a> Parser<'a> {
             used_blank_nodes: HashSet::new(),
             current_blank_nodes: HashSet::new(),
             aggregates: Vec::new(),
+            open_queries: 0,
             aggregates_allowed: false,
             name_prefix,
             next_name: 0,
             names_collide: false,
+            longest_run: 0,
             depth: 0,
             charged: std::cell::Cell::new(0),
+            hasher: std::cell::OnceCell::new(),
         }
+    }
+
+    /// `value`'s hash, keyed for this attempt: the hash of a variable or an aggregate in a
+    /// table of hashes ([`VariableHashes`], [`Aggregates`]). Inlined at each call: taken out
+    /// of line, its call per aggregate measured dearer than the hashing around it.
+    #[inline(always)]
+    fn hash(&self, value: &impl std::hash::Hash) -> u64 {
+        use std::hash::BuildHasher as _;
+        self.hasher
+            .get_or_init(std::hash::RandomState::new)
+            .hash_one(value)
     }
 
     // --- Errors ---------------------------------------------------------------------
@@ -377,17 +560,48 @@ impl<'a> Parser<'a> {
 
     /// Charges a copy of `bytes` the parse is about to hold, twice over for its growth
     /// ([`SparqlParser::charged`]); a refusal ends the parse.
+    #[inline]
     pub(crate) fn charge(&self, bytes: usize) -> ParseResult<()> {
         let Some(charge) = &self.options.charge else {
             return Ok(());
         };
         let bytes = bytes.saturating_mul(2);
-        charge.take(bytes).map_err(|refused| SparqlSyntaxError {
-            location: Some(self.position(self.pos)),
-            ..SparqlSyntaxError::refused(refused)
-        })?;
+        if let Err(refused) = charge.take(bytes) {
+            return Err(self.refusal(refused));
+        }
         self.charged.set(self.charged.get() + bytes);
         Ok(())
+    }
+
+    /// The error a refused charge ends the parse with, at the parse's position, built out of
+    /// the charging path.
+    #[cold]
+    #[inline(never)]
+    fn refusal(&self, refused: Refused) -> SparqlSyntaxError {
+        SparqlSyntaxError {
+            location: Some(self.position(self.pos)),
+            ..SparqlSyntaxError::refused(refused)
+        }
+    }
+
+    /// The room a hash table of `len` entries of `entry` bytes, sized for `capacity`, is to
+    /// reserve before it takes one more: none while it has room; when full, twice its capacity,
+    /// charged first for the new buckets and the old ones it holds while it moves, together at
+    /// most 24/7 per entry it grows to (a power of two of them), each an entry and a control
+    /// byte.
+    fn room(&self, len: usize, capacity: usize, entry: usize) -> ParseResult<usize> {
+        if len < capacity {
+            return Ok(0);
+        }
+        let grown = (2 * capacity).max(4);
+        self.table(grown, entry)?;
+        Ok(grown - len)
+    }
+
+    /// Charges a hash table's room for `entries` of `entry` bytes before it is reserved, as
+    /// [`Self::room`] charges a table it grows to that many.
+    fn table(&self, entries: usize, entry: usize) -> ParseResult<()> {
+        self.charge(entries * 3 * (entry + 1))
     }
 
     /// An error at the next token.
@@ -558,25 +772,51 @@ impl<'a> Parser<'a> {
 
     // --- Generated names ------------------------------------------------------------
 
-    fn generated_name(&mut self, kind: &str) -> String {
-        let name = format!("{}{kind}{}", self.name_prefix, self.next_name);
+    /// A generated name, charged before it is made: its prefix is as long as the text's
+    /// names make it, not as the text. The charge is for four copies (`charge` doubles), one
+    /// more than the parser holds of one at a time (a `DESCRIBE` variable: projected, its
+    /// expression, and the set of visible variables that checks the projection); an
+    /// aggregate's variable charges each further copy as it is made.
+    fn generated_name(&mut self, kind: &str) -> ParseResult<String> {
+        use std::fmt::Write as _;
+        let digits = self
+            .next_name
+            .checked_ilog10()
+            .map_or(1, |d| d as usize + 1);
+        let len = self.name_prefix.len() + kind.len() + digits;
+        self.charge(2 * len)?;
+        let mut name = String::with_capacity(len);
+        name.push_str(self.name_prefix);
+        name.push_str(kind);
+        write!(name, "{}", self.next_name).expect("a String takes any text");
         self.next_name += 1;
-        name
+        Ok(name)
     }
 
-    pub(crate) fn fresh_variable(&mut self, kind: &str) -> Variable {
-        Variable::new_unchecked(self.generated_name(kind))
+    pub(crate) fn fresh_variable(&mut self, kind: &str) -> ParseResult<Variable> {
+        Ok(Variable::new_unchecked(self.generated_name(kind)?))
     }
 
-    pub(crate) fn fresh_blank_node(&mut self) -> BlankNode {
-        BlankNode::new_unchecked(self.generated_name("b"))
+    pub(crate) fn fresh_blank_node(&mut self) -> ParseResult<BlankNode> {
+        Ok(BlankNode::new_unchecked(self.generated_name("b")?))
     }
 
-    /// Notes a name the text uses, so generated ones keep clear of it.
+    /// Notes a name the text uses, so generated ones keep clear of it. Every prefix starts
+    /// with `_` or is one no name can start with (`\0`), so a name that doesn't start with
+    /// `_` is passed by its first byte.
     fn note_name(&mut self, name: &str) {
+        if name.starts_with('_') {
+            self.note_underscored(name);
+        }
+    }
+
+    #[inline(never)]
+    fn note_underscored(&mut self, name: &str) {
         if name.starts_with(self.name_prefix) {
             self.names_collide = true;
         }
+        let run = name.bytes().take_while(|&b| b == b'_').count();
+        self.longest_run = self.longest_run.max(run);
     }
 }
 

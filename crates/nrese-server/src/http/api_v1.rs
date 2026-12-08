@@ -764,7 +764,10 @@ pub async fn rematerialise(
             .store()
             .rematerialise_recording(program, nrese_reasoner::eval::NEVER, publication)
             .map(|report| Json(ReasoningRun::from(&report)))
-            .map_err(|error| ApiError::internal(error.to_string()))
+            .map_err(|error| {
+                super::sparql::memory_stopped(&error)
+                    .unwrap_or_else(|| ApiError::internal(error.to_string()))
+            })
     })
     .await)
 }
@@ -982,9 +985,25 @@ pub async fn import(
                 }
                 ImportIssue::Load(_) => after_load(load, "send", None)
                     .map_or_else(super::effect::unknown, ApiError::internal),
-                ImportIssue::Settle { revision, error } => ApiError::internal(format!(
-                    "the load completed at published revision {revision}. Reasoning failed: {error}. Don't send it again."
-                )),
+                ImportIssue::Settle {
+                    revision,
+                    quarantined,
+                    error,
+                } => {
+                    match (
+                        load.revision(),
+                        quarantined,
+                        super::sparql::memory_stopped(error),
+                    ) {
+                        // A load that published and quarantined nothing, whose reasoning the
+                        // process's memory stopped: answered as the stop; the import may be
+                        // sent again.
+                        (None, None, Some(stopped)) => stopped,
+                        _ => ApiError::internal(format!(
+                            "the load completed at published revision {revision}. Reasoning failed: {error}. Don't send it again."
+                        )),
+                    }
+                }
             };
             error.render(Some(PublicationEffect::Import(load)))
         }
@@ -1011,6 +1030,8 @@ enum ImportIssue {
     Load(nrese_store::StoreError),
     Settle {
         revision: u64,
+        /// The load's quarantine, if it kept one.
+        quarantined: Option<String>,
         error: nrese_store::StoreError,
     },
 }
@@ -1045,6 +1066,7 @@ fn import_worker(
         .transpose()
         .map_err(|error| ImportIssue::Settle {
             revision: loaded.revision,
+            quarantined: loaded.load.clone(),
             error,
         })?;
     Ok((loaded, reasoning))

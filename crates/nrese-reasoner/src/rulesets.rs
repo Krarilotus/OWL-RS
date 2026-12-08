@@ -103,7 +103,11 @@ pub const ALL: [Ruleset; 6] = [
 /// 9 (21 Nov 2026): every accepting list walk contributes its rule conclusions,
 /// including walks through cycles and walks beyond the rule encoder's bounds.
 /// An older store rematerialises once.
-pub const SEMANTICS_VERSION: u32 = 9;
+///
+/// 10 (7 Dec 2026): disjoint data properties (prp-pdw, prp-adp) clash by data value, not
+/// only by term: two equal values under disjoint properties are now an inconsistency, so a
+/// version 9 verdict is rechecked once.
+pub const SEMANTICS_VERSION: u32 = 10;
 
 /// A part of the evaluation semantics only some rulesets use ([`SEMANTICS_VERSION`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -821,14 +825,14 @@ mod tests {
         }
     }
 
-    /// Spec (reasoning-semantics.md, "Freshness"): both fingerprints include list
-    /// semantics version 9. Only `owl2-ql` includes the annotation-reading version.
+    /// Spec (reasoning-semantics.md, "Freshness"): both fingerprints include the
+    /// semantics version. Only `owl2-ql` includes the annotation-reading version.
     /// Pin both fingerprints so a change to the rule text or either version is visible.
     #[test]
     fn fingerprints_include_the_list_version_and_the_ql_annotation_part() {
         let [ql, rl] =
             [Ruleset::Owl2Ql, Ruleset::Owl2Rl].map(|r| format!("{:016x}", r.fingerprint()));
-        assert_eq!(ql, "a1b3dca08a199c02");
-        assert_eq!(rl, "e9f63653de270f96");
+        assert_eq!(ql, "9df9bb4fb7867e15");
+        assert_eq!(rl, "b15897ac165ac0c1");
     }
 }

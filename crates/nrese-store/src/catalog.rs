@@ -29,7 +29,9 @@ use nrese_reasoner::{ReasonerConfig, ReasonerService, ReasoningMode, UserRules};
 use parking_lot::{Mutex, RwLock};
 use serde::{Deserialize, Serialize};
 
-use crate::{MutationPipeline, RecordPublication, StoreConfig, StoreMode, StoreService};
+use crate::{
+    MutationPipeline, RecordPublication, StoreConfig, StoreError, StoreMode, StoreService,
+};
 
 /// Why the catalogue refused or failed a change.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -45,6 +47,50 @@ pub enum CatalogError {
     /// The store or its files failed.
     #[error("{0}")]
     Store(String),
+    /// Stopped for the process's memory before anything was published: past its limit, or
+    /// its memory unread ([`StoreError::ProcessMemoryLimit`],
+    /// [`StoreError::MemoryUnreadable`], whose words it keeps).
+    #[error("{}", stop_of(.cause, .limit))]
+    MemoryStopped {
+        cause: nrese_exec::memory::MemoryStopCause,
+        limit: u64,
+    },
+}
+
+/// The store's error for a stop for the process's memory, of `cause` under `limit`.
+fn stop_of(cause: &nrese_exec::memory::MemoryStopCause, limit: &u64) -> StoreError {
+    let limit = *limit;
+    match cause {
+        nrese_exec::memory::MemoryStopCause::OverLimit => StoreError::ProcessMemoryLimit { limit },
+        nrese_exec::memory::MemoryStopCause::Unread => StoreError::MemoryUnreadable { limit },
+    }
+}
+
+impl CatalogError {
+    /// The store's `error` as the catalogue's: a stop for the process's memory kept as one,
+    /// any other error as its text.
+    fn of_store(error: &StoreError) -> Self {
+        use nrese_exec::memory::MemoryStopCause::{OverLimit, Unread};
+        match error.process_memory_stop() {
+            Some(&StoreError::ProcessMemoryLimit { limit }) => Self::MemoryStopped {
+                cause: OverLimit,
+                limit,
+            },
+            Some(&StoreError::MemoryUnreadable { limit }) => Self::MemoryStopped {
+                cause: Unread,
+                limit,
+            },
+            _ => Self::Store(error.to_string()),
+        }
+    }
+
+    /// The store's stop this is ([`Self::MemoryStopped`]); `None` for any other error.
+    pub fn stop(&self) -> Option<StoreError> {
+        match self {
+            Self::MemoryStopped { cause, limit } => Some(stop_of(cause, limit)),
+            _ => None,
+        }
+    }
 }
 
 /// A repository's user rules: their text, kept with the settings so that a restart needs
@@ -363,14 +409,25 @@ fn settle(
     store: &StoreService,
     reasoner: &ReasonerService,
     publication: Option<&RecordPublication>,
-) -> Result<(), CatalogError> {
+) -> Result<(), StoreError> {
     match reasoner.config().materialised_program() {
         Some(program) => store
             .rematerialise_noted(&program, nrese_reasoner::eval::NEVER, publication)
             .map(drop),
         None => store.clear_inferred_recording(publication).map(drop),
     }
-    .map_err(|error| CatalogError::Store(error.to_string()))
+}
+
+/// A failed creation's `error`, `removed` saying whether what it made is durably gone: as it
+/// is when it is; else the server's fault naming the cleanup too, never a stop to send again
+/// while the id may stay taken.
+fn after_cleanup(error: CatalogError, removed: Result<(), String>) -> CatalogError {
+    match removed {
+        Ok(()) => error,
+        Err(why) => CatalogError::Store(format!(
+            "{error}; what it made couldn't be removed durably ({why})"
+        )),
+    }
 }
 
 /// How a removal ended ([`Catalog::delete`]): the repository is gone either way.
@@ -548,7 +605,7 @@ impl Catalog {
                 let started = |settings| {
                     repositories
                         .start(&id, settings)
-                        .map_err(|error| repair_files(&entry.path(), &error))
+                        .map_err(|error| repair_files(&entry.path(), &error.to_string()))
                 };
                 match settings.and_then(started) {
                     Ok(repository) => {
@@ -577,9 +634,9 @@ impl Catalog {
 
     /// Opens (or creates) repository `id`'s store and brings its inferences in line with
     /// its reasoning, as the server does for the default store at start.
-    fn start(&self, id: &str, settings: RepositorySettings) -> Result<Repository, String> {
-        let effective =
-            Effective::of(&settings, &self.template).map_err(|error| error.to_string())?;
+    fn start(&self, id: &str, settings: RepositorySettings) -> Result<Repository, CatalogError> {
+        let effective = Effective::of(&settings, &self.template)
+            .map_err(|error| CatalogError::Store(error.to_string()))?;
         let reasoner = effective.reasoner(&self.reasoner);
         let config = StoreConfig {
             data_dir: self
@@ -597,7 +654,7 @@ impl Catalog {
             ..self.template.clone()
         };
         let store = StoreService::with_runtime(config, Arc::clone(&self.runtime))
-            .map_err(|error| error.to_string())?;
+            .map_err(|error| CatalogError::Store(error.to_string()))?;
         // Its SERVICE calls go where the default repository's may: the server's client.
         let services = self.default.pipeline.read().store().services();
         if let Some(services) = services {
@@ -608,11 +665,13 @@ impl Catalog {
                 Some(program) if !store.reasoning_is_current(&program) => {
                     store
                         .rematerialise(&program)
-                        .map_err(|error| error.to_string())?;
+                        .map_err(|error| CatalogError::of_store(&error))?;
                 }
                 Some(_) => {}
                 None => {
-                    store.clear_inferred().map_err(|error| error.to_string())?;
+                    store
+                        .clear_inferred()
+                        .map_err(|error| CatalogError::of_store(&error))?;
                 }
             }
         }
@@ -940,12 +999,14 @@ impl Catalog {
             };
             match settle(&store, &reasoner, Some(recording)) {
                 Ok(()) => {}
-                // One commit that didn't happen: the inferences are the old ones.
+                // One commit that didn't happen: the inferences are the old ones. A stop for
+                // the process's memory is told as one: nothing was published.
                 Err(error) if !recording.installed() => {
                     restore();
-                    return Err(error);
+                    return Err(CatalogError::of_store(&error));
                 }
-                Err(error) => return Err(roll_back(error)),
+                // After publication: told as it is, with what was published.
+                Err(error) => return Err(roll_back(CatalogError::Store(error.to_string()))),
             };
             match persist() {
                 Ok(()) => {}
@@ -1144,10 +1205,11 @@ impl Catalog {
         let repository = match self.start(id, settings) {
             Ok(repository) => repository,
             Err(error) => {
-                if let Some(root) = &self.root {
-                    self.remove_files(root, id);
-                }
-                return Err(CatalogError::Store(error));
+                let removed = match &self.root {
+                    Some(root) => self.remove_files(root, id),
+                    None => Ok(()),
+                };
+                return Err(after_cleanup(error, removed));
             }
         };
         self.others.write().insert(id.to_owned(), repository);
@@ -1201,13 +1263,22 @@ impl Catalog {
     }
 
     /// Removes the files of repository `id`, which isn't in the catalogue: tombstoned,
-    /// then reclaimed.
-    fn remove_files(&self, root: &std::path::Path, id: &str) {
+    /// then reclaimed. `Ok` only once its absence is durable: its files reclaimed, whose
+    /// removal is synced, tombstone or not; else why not.
+    fn remove_files(&self, root: &std::path::Path, id: &str) -> Result<(), String> {
         let tombstone = tombstone(root, id);
-        if let Err(error) = crate::metadata::write(&tombstone, b"") {
+        let written = crate::metadata::write(&tombstone, b"").map_err(|error| {
             tracing::warn!(file = %tombstone.display(), %error, "tombstone not written");
+            format!("{}: {error}", tombstone.display())
+        });
+        let dir = root.join(id);
+        match (self.reclaim(root, id), written) {
+            (Removal::Reclaimed, _) => Ok(()),
+            (Removal::Pending, Ok(())) => {
+                Err(format!("{} is removed at the next start", dir.display()))
+            }
+            (Removal::Pending, Err(why)) => Err(format!("{why}; its files weren't all removed")),
         }
-        self.reclaim(root, id);
     }
 }
 
@@ -1336,6 +1407,86 @@ mod tests {
             .execute_query_str("ASK { <urn:a> <urn:p> <urn:b> }")
             .unwrap();
         assert!(String::from_utf8(answer.payload).unwrap().contains("true"));
+    }
+
+    /// A creation the process's memory limit stops is told as that stop, to send again, only
+    /// once what it made is durably gone. Here its tombstone can't be removed (held or
+    /// protected): the id stays taken until a start, so the creation sent again would be
+    /// refused, and the answer is the server's fault, naming the stop and the cleanup.
+    #[test]
+    fn a_stopped_creation_whose_files_stay_is_not_told_to_send_again() {
+        use super::CatalogError;
+        if !nrese_exec::memory::READS_MEMORY {
+            // No process limit can be enforced on this target: nothing to stop.
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let (catalog, settings) = stopping(dir.path());
+        crate::metadata::tests::FAIL_REMOVE.set(true);
+        let created = catalog.create("made", settings);
+        crate::metadata::tests::FAIL_REMOVE.set(false);
+        // The premise: stopped at the limit, and its tombstone kept.
+        let told = created.as_ref().map_err(ToString::to_string).unwrap_err();
+        assert!(told.contains("memory limit"), "{told}");
+        let root = dir.path().join("repositories");
+        assert!(root.join("~removed-made").exists(), "the tombstone went");
+        assert!(
+            matches!(&created, Err(CatalogError::Store(why)) if why.contains("removed")),
+            "a stopped creation whose files stay told as a stop to send again: {created:?}"
+        );
+    }
+
+    /// A stopped creation whose tombstone couldn't be written, but whose files were reclaimed,
+    /// left nothing a start could open (the directory's removal is synced): its id is free,
+    /// and the stop is told as it is, to send again. Here a directory holds the tombstone's
+    /// staging name, so its write fails alone.
+    #[test]
+    fn a_stopped_creation_reclaimed_without_its_tombstone_is_told_as_the_stop() {
+        use super::CatalogError;
+        if !nrese_exec::memory::READS_MEMORY {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let (catalog, settings) = stopping(dir.path());
+        let root = dir.path().join("repositories");
+        let tombstone = root.join("~removed-made");
+        let staged = format!("~removed-made{}", crate::metadata::STAGING);
+        std::fs::create_dir_all(root.join(staged)).unwrap();
+        // The premise: the tombstone can't be written.
+        assert!(
+            crate::metadata::write(&tombstone, b"").is_err(),
+            "the tombstone can be written"
+        );
+        let created = catalog.create("made", settings);
+        // The premise: stopped at the limit, its directory gone, and no tombstone.
+        let told = created.as_ref().map_err(ToString::to_string).unwrap_err();
+        assert!(told.contains("memory limit"), "{told}");
+        assert!(!root.join("made").exists(), "its directory stayed");
+        assert!(!tombstone.exists(), "a tombstone was written");
+        assert!(
+            matches!(&created, Err(CatalogError::MemoryStopped { .. })),
+            "a stopped creation whose files were reclaimed told as a fault: {created:?}"
+        );
+    }
+
+    /// A catalogue on disk in `dir` whose creations the process's memory limit stops (a limit
+    /// of one byte on its stores), and settings whose start recomputes the inferences.
+    fn stopping(dir: &std::path::Path) -> (super::Catalog, super::RepositorySettings) {
+        let store = crate::StoreService::new(crate::StoreConfig {
+            process_memory_bytes: crate::ProcessMemory::Bytes(1),
+            ..crate::StoreConfig::on_disk(dir)
+        })
+        .unwrap();
+        let catalog = super::Catalog::open(
+            store,
+            nrese_reasoner::ReasonerService::new(nrese_reasoner::ReasonerConfig::default()),
+        )
+        .unwrap();
+        let settings = super::RepositorySettings {
+            reasoning: Some("owl2-rl".to_owned()),
+            ..super::RepositorySettings::default()
+        };
+        (catalog, settings)
     }
 
     /// A tombstone unlinked without the directory sync:

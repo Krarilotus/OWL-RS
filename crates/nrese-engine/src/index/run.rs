@@ -16,7 +16,7 @@ use rayon::prelude::*;
 
 use super::Layout;
 use super::derive::Ordered;
-use super::keys::{BLOCK, PackedKeys};
+use super::keys::{BLOCK, IndexEncoding, PackedKeys, Packer, Sizer};
 use crate::quad::{EncodedQuad, Key, Permutation};
 
 /// Deltas at least this large are sorted with all of the layout's permutations in parallel.
@@ -120,6 +120,73 @@ impl PermutationRun {
     pub(crate) fn from_sorted(entries: Vec<(Key, bool)>) -> Self {
         Self::from_sorted_within(entries, &mut super::Uncharged, true)
             .unwrap_or_else(|_| unreachable!("nothing is charged"))
+    }
+
+    /// Builds a run from at most `entries` entries that arrive sorted by key (a merge's),
+    /// each flagged as tombstone or not: the run [`Self::from_sorted`] makes of them all,
+    /// without a list of them. The keys are packed as they come ([`Packer`]) in `encoding`.
+    /// The tombstone marks stay empty until the first tombstone, then grow a word at a
+    /// time, and end one bit a position.
+    pub(crate) fn from_signed(
+        entries: impl Iterator<Item = (Key, bool)>,
+        capacity: usize,
+        encoding: IndexEncoding,
+    ) -> Self {
+        let mut packer = Packer::new(capacity, encoding);
+        let mut tombstones: Vec<u64> = Vec::new();
+        let mut at = 0;
+        for (key, tombstone) in entries {
+            if tombstone {
+                if tombstones.len() <= at / 64 {
+                    tombstones.resize(at / 64 + 1, 0);
+                }
+                tombstones[at / 64] |= 1 << (at % 64);
+            } else if !tombstones.is_empty() && at % 64 == 0 {
+                tombstones.push(0);
+            }
+            packer.push(key);
+            at += 1;
+        }
+        if !tombstones.is_empty() {
+            tombstones.resize(at.div_ceil(64), 0);
+        }
+        Self {
+            keys: packer.finish(),
+            tombstones: tombstones.into_boxed_slice(),
+        }
+    }
+
+    /// [`Self::from_signed`] in two passes over the entries `entries` makes, each made when
+    /// its pass begins, the first dropped before the second is made: the first sizes the
+    /// keys' blocks and counts the tombstones ([`Sizer`]), the second packs the keys into
+    /// data of its exact size and marks the tombstones in marks of theirs
+    /// ([`super::keys::Filler`]). The same run, byte for byte.
+    pub(crate) fn from_signed_twice<I: Iterator<Item = (Key, bool)>>(
+        entries: impl Fn() -> I,
+        capacity: usize,
+        encoding: IndexEncoding,
+    ) -> Self {
+        let mut sizer = Sizer::new(capacity, encoding);
+        let mut tombstones = 0usize;
+        for (key, tombstone) in entries() {
+            sizer.push(key);
+            tombstones += usize::from(tombstone);
+        }
+        let mut filler = sizer.finish();
+        let mut marks = match tombstones {
+            0 => Vec::new(),
+            _ => vec![0u64; filler.keys().div_ceil(64)],
+        };
+        for (at, (key, tombstone)) in entries().enumerate() {
+            if tombstone {
+                marks[at / 64] |= 1 << (at % 64);
+            }
+            filler.push(key);
+        }
+        Self {
+            keys: filler.finish(),
+            tombstones: marks.into_boxed_slice(),
+        }
     }
 
     /// [`Self::from_sorted`], each array reserved on `charge` before it is made, the keys
@@ -779,6 +846,30 @@ pub(crate) fn build_all(
     } else {
         for &permutation in wanted {
             perms[permutation as usize] = build(permutation);
+        }
+    }
+    perms
+}
+
+/// [`build_all`], at most `at_once` permutations built at once: in batches of that many,
+/// each batch's permutations in the result before the next batch begins.
+pub(crate) fn build_bounded(
+    layout: Layout,
+    size: usize,
+    at_once: usize,
+    build: impl Fn(Permutation) -> PermutationRun + Sync,
+) -> [PermutationRun; Permutation::COUNT] {
+    let mut perms: [PermutationRun; Permutation::COUNT] = Default::default();
+    for batch in layout.permutations().chunks(at_once.max(1)) {
+        if size >= PARALLEL_BUILD_THRESHOLD && batch.len() > 1 {
+            let built: Vec<PermutationRun> = batch.par_iter().map(|&p| build(p)).collect();
+            for (&permutation, run) in batch.iter().zip(built) {
+                perms[permutation as usize] = run;
+            }
+        } else {
+            for &permutation in batch {
+                perms[permutation as usize] = build(permutation);
+            }
         }
     }
     perms

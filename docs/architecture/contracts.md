@@ -62,6 +62,10 @@ the server holds charged at most this much more than is in use:
 
 That sum is how early a request can be refused near a limit. A recorded peak is a high-water mark of reservations:
 beyond that sum, it may hold a charge the envelope took and a level above then refused.
+A shared level (the queries' budget within the process's) shows a charge only once every level admitted it: under a
+lock of its own it checks that the charge fits, has the level above charge it, and only then adds it, and its peak with
+it; a refill likewise. A charge refused at any level is seen at none: it refuses no other request, shows in no reading
+of the room, and stays in no peak. Releases take no lock.
 A grant lives while its operator runs, or while its request's text is parsed: one grant a parse, given back when the
 parse ends. The number of parses at once is bounded only by the threads that parse. A query and a saved query's check
 parse on the async runtime's workers, one a core unless `TOKIO_WORKER_THREADS` sets their number; an update and a

@@ -685,6 +685,15 @@ pub const SETTINGS: &[Setting] = &[
         "The quads of a bulk load before they are sorted in chunks and spilled; 0 is \
          unlimited.",
     ),
+    setting(
+        "budgets.compaction_memory",
+        names::COMPACTION_MEMORY,
+        Limit(Some(BytesOrShare)),
+        Unset::Text("unlimited"),
+        "What a merge of index runs may hold beside the run it builds, by a conservative \
+         planning bound; below its floor a merge builds one order at a time (0 or \
+         unlimited: none).",
+    ),
     older(
         setting(
             "budgets.query_timeout",

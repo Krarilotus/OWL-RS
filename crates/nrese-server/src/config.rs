@@ -195,6 +195,10 @@ impl ServerConfig {
                 "budgets.bulk_load_memory",
                 size(store.bulk_load_memory_bytes as usize),
             ),
+            (
+                "budgets.compaction_memory",
+                size(store.compaction_memory_bytes as usize),
+            ),
             ("budgets.query_timeout", format!("{:?}", timeouts.query)),
             ("budgets.update_timeout", format!("{:?}", timeouts.update)),
             (

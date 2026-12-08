@@ -46,7 +46,7 @@ pub use lock::StoreLock;
 
 use crate::engine::{Stack, Version, VersionData, Watch};
 use crate::error::{EngineError, EngineResult};
-use crate::index::compaction::merge_runs;
+use crate::index::compaction::{Build, merge_runs_within};
 use crate::index::{CompactionPolicy, IndexVersion, Layout};
 use crate::term::Dictionary;
 use codec::CommitRecord;
@@ -265,11 +265,12 @@ pub(crate) struct Recovered {
 
 impl Durable {
     /// Locks `root`, recovers checkpoint + WAL into `dictionary`, and opens the WAL for
-    /// appending.
+    /// appending. The replay merges runs per `policy` within `compaction_memory`.
     pub(crate) fn open(
         root: &Path,
         dictionary: &Dictionary,
         policy: &CompactionPolicy,
+        compaction_memory: Option<u64>,
         config: DurabilityConfig,
         restore_lock: Option<StoreLock>,
     ) -> EngineResult<Recovered> {
@@ -538,7 +539,12 @@ impl Durable {
                 // is removed with the rest of the log after it.
                 check_commit_time(record)?;
                 store_clock = store_clock.max(record.committed_micros.unwrap_or(0));
-                replay(&mut version, dictionary, policy, record)?;
+                replay(
+                    &mut version,
+                    dictionary,
+                    (policy, compaction_memory),
+                    record,
+                )?;
                 if replayed.last() != Some(&path) {
                     replayed.push(path);
                 }
@@ -709,12 +715,12 @@ impl Durable {
     }
 }
 
-/// Applies one logged commit to both stacks. Compacts per policy as it goes, so replaying a
-/// long log keeps the run count logarithmic.
+/// Applies one logged commit to both stacks. Compacts per policy as it goes, within
+/// `compaction_memory`, so replaying a long log keeps the run count logarithmic.
 fn replay(
     version: &mut Version,
     dictionary: &Dictionary,
-    policy: &CompactionPolicy,
+    (policy, compaction_memory): (&CompactionPolicy, Option<u64>),
     record: &CommitRecord,
 ) -> EngineResult<()> {
     for (offset, key) in record.keys.iter().enumerate() {
@@ -729,7 +735,11 @@ fn replay(
     for (stack, run) in Stack::ALL.into_iter().zip(runs) {
         let mut index = version.stack(stack).with_run(run);
         while let Some(plan) = policy.plan(index.runs()) {
-            let merged = merge_runs(&index.runs()[plan.window.clone()]);
+            let (merged, build) =
+                merge_runs_within(&index.runs()[plan.window.clone()], compaction_memory);
+            if let (Build::BelowFloor { floor }, Some(memory)) = (build, compaction_memory) {
+                warn_below_floor(floor, memory);
+            }
             index = index.with_compacted(plan.window, merged);
         }
         *version.stack_mut(stack) = index;
@@ -739,6 +749,20 @@ fn replay(
     // logged without a time (a version 4 or 5 segment) makes it unknown.
     version.committed_micros = later(version.committed_micros, record.committed_micros);
     Ok(())
+}
+
+/// The one warning line of a merge during reopen or restore that found `memory`
+/// (`budgets.compaction_memory`) below its floor (`None`: too large to state): such merges
+/// run before the engine's counters exist.
+fn warn_below_floor(floor: Option<u64>, memory: u64) {
+    let floor = floor.map_or_else(|| "more than can be stated".to_owned(), |f| f.to_string());
+    tracing::warn!(
+        floor = %floor,
+        memory,
+        "a compaction while the store was reopened or restored was below the floor: one order \
+         needs {floor} bytes by a conservative planning bound; budgets.compaction_memory is \
+         {memory} bytes. It built one order at a time."
+    );
 }
 
 /// The latest commit time a store keeps, microseconds since 1970: a checkpoint holds it in 63

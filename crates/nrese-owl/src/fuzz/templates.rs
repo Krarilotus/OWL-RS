@@ -471,7 +471,13 @@ mod tests {
         for seed in 0..200 {
             let mut case = case(&mut Rng::new(seed), &sig, Profile::sroiq());
             let mut found = Vec::new();
-            crate::diagnostics::check_global_restrictions(&case.ontology, false, &mut found);
+            crate::diagnostics::check_global_restrictions(
+                &case.ontology,
+                false,
+                &mut found,
+                &mut crate::Poll::unstopped(),
+            )
+            .expect("never stops");
             case.ontology.diagnostics.extend(found);
             let broken: Vec<&Diagnostic> = case
                 .ontology

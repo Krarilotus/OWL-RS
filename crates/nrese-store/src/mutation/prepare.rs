@@ -7,8 +7,10 @@ use std::sync::{
 use nrese_engine::engine::PublicationListener;
 use nrese_engine::{Snapshot, TermId, Transaction};
 use nrese_exec::cell::{Build, BuildCell, Claim, End, Ended, Joined, Kind};
+use nrese_exec::memory::MemoryStopCause;
 use nrese_exec::terminal::{Guard, STOP_POLL, terminal};
 use nrese_reasoner::RuleProgram;
+use nrese_reasoner::delta::Interrupted;
 use nrese_reasoner::eval::{GroundProgram, OperationStop};
 use parking_lot::{Mutex, ReentrantMutex};
 
@@ -28,10 +30,29 @@ pub(super) fn cached(entry: &Entry, key: GroundKey) -> Option<&Arc<GroundProgram
     entry.as_ref().filter(|(at, _)| *at == key).map(|(_, p)| p)
 }
 
+/// How a build ended, as the writes that waited on it are told: each reads its own build's.
+pub(super) enum Built {
+    /// The program, kept in the entry.
+    Program,
+    /// Stopped for memory: past the limit, or the memory unread.
+    Stopped(MemoryStopCause),
+}
+
+/// The end of a build the memory stop `error` ended, with its cause, which a waiting
+/// write's refusal ([`StoreService::interruption_refusal`]) names; empty for any other.
+fn stopped(error: Option<&StoreError>) -> End<Built> {
+    let cause = match error {
+        Some(StoreError::MemoryUnreadable { .. }) => MemoryStopCause::Unread,
+        Some(StoreError::ProcessMemoryLimit { .. }) => MemoryStopCause::OverLimit,
+        _ => return End::Empty,
+    };
+    End::Unkept(Some(Arc::new(Built::Stopped(cause))))
+}
+
 #[derive(Clone)]
 enum Handoff {
     Covered,
-    Joined(Arc<Build<GroundProgram>>),
+    Joined(Arc<Build<Built>>),
     Failed,
     Retired,
 }
@@ -44,7 +65,7 @@ pub(super) struct Preparation {
     pub(super) entry: Mutex<Entry>,
     pub(super) failed: Mutex<Option<GroundKey>>,
     pub(super) commit_groundings: AtomicU64,
-    pub(super) builds: BuildCell<(), GroundProgram>,
+    pub(super) builds: BuildCell<(), Built>,
     retired: AtomicBool,
     // Keep retiring and installing prepared work mutually exclusive.
     installation: Mutex<()>,
@@ -125,6 +146,8 @@ impl Preparation {
     ) -> Result<(), StoreError> {
         let stop = || ticket.stop_requested() || self.is_retired();
         let (handoff, reply) = terminal(|| Handoff::Failed);
+        #[cfg(any(test, feature = "fault-points"))]
+        let told = super::write_program_hooks::take_own(super::write_program_hooks::Stage::Told);
         self.launch(Some(reply))?;
         let outcome = handoff.wait_stopped(&stop);
         let build = match outcome {
@@ -135,11 +158,20 @@ impl Preparation {
             }
             Some(Handoff::Covered | Handoff::Retired) | None => return Ok(()),
         };
-        match build.join(None, &stop) {
-            Joined::Told(Ended::End(End::Empty)) => {
-                Err(store.interruption_refusal(Default::default()))
-            }
-            Joined::Told(Ended::Abandoned) => Err(abandoned()),
+        let joined = build.join(None, &stop);
+        #[cfg(any(test, feature = "fault-points"))]
+        if let Some(told) = told {
+            told();
+        }
+        match joined {
+            Joined::Told(Ended::End(End::Unkept(Some(built)))) => match *built {
+                Built::Stopped(cause) => Err(store.interruption_refusal(Interrupted {
+                    memory: Some(cause),
+                })),
+                Built::Program => Ok(()),
+            },
+            // No cause known: the server's fault, never the limit's promise of a retry.
+            Joined::Told(Ended::End(End::Empty) | Ended::Abandoned) => Err(abandoned()),
             _ => Ok(()),
         }
     }
@@ -193,7 +225,7 @@ impl Preparation {
             }
             let (build, owner) = match self.builds.claim((), Kind::Opaque, || {
                 let entry = self.entry.try_lock()?;
-                cached(&entry, key).cloned().map(Some)
+                cached(&entry, key).map(|_| Some(Arc::new(Built::Program)))
             }) {
                 Claim::Wait(build) => (build, None),
                 Claim::Build(builder) => (builder.handle(), Some(builder)),
@@ -205,7 +237,7 @@ impl Preparation {
                 let mut pinned = key;
                 // The cell reports abandonment. Retain its key before releasing the claim.
                 let end = catch_unwind(AssertUnwindSafe(|| self.build(&mut pinned, requested)));
-                if matches!(end, Ok(End::Empty) | Err(_)) {
+                if matches!(end, Ok(End::Empty | End::Unkept(_)) | Err(_)) {
                     *self.failed.lock() = Some(pinned);
                 }
                 if let Ok(end) = end {
@@ -221,7 +253,7 @@ impl Preparation {
         }
     }
 
-    fn build(&self, pinned: &mut GroundKey, requested: bool) -> End<GroundProgram> {
+    fn build(&self, pinned: &mut GroundKey, requested: bool) -> End<Built> {
         let rules = self.rules.as_ref().expect("preparation requires rules");
         let mut pin = |store: &StoreService| {
             let tx = store.engine().transaction_if_idle().ok_or(None)?;
@@ -233,17 +265,19 @@ impl Preparation {
             }
             let base = tx.base();
             *pinned = ground_key(base);
-            if let Some(program) = cached(&self.entry.lock(), *pinned).cloned() {
-                return Err(Some(End::Kept(program)));
+            if cached(&self.entry.lock(), *pinned).is_some() {
+                return Err(Some(End::Kept(Arc::new(Built::Program))));
             }
             if *self.failed.lock() == Some(*pinned) {
                 if !requested {
-                    return Err(Some(End::Empty));
+                    // Not retried unasked; a write that joined prepares for itself.
+                    return Err(Some(End::Later));
                 }
                 *self.failed.lock() = None;
             }
-            let Ok(program) = self.compiled(store, rules, &tx) else {
-                return Err(Some(End::Empty));
+            let program = match self.compiled(store, rules, &tx) {
+                Ok(program) => program,
+                Err(error) => return Err(Some(stopped(Some(&error)))),
             };
             Ok((base.clone(), program, store.memory_stop()))
         };
@@ -279,10 +313,11 @@ impl Preparation {
         if self.is_retired() || moved() {
             return End::Later;
         }
-        let Ok(built) = built else { return End::Empty };
-        let built = Arc::new(built);
-        *entry = Some((key, Arc::clone(&built)));
-        End::Kept(built)
+        let Ok(built) = built else {
+            return stopped(memory.error(operation.interrupted()).as_ref());
+        };
+        *entry = Some((key, Arc::new(built)));
+        End::Kept(Arc::new(Built::Program))
     }
 
     fn wake(self: &Arc<Self>) {

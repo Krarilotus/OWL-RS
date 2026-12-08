@@ -322,6 +322,21 @@
           "x-env": "NRESE_BULK_LOAD_MEMORY",
           "x-unit": "bytes-or-share"
         },
+        "compaction_memory": {
+          "default": "unlimited",
+          "description": "What a merge of index runs may hold beside the run it builds, by a conservative planning bound; below its floor a merge builds one order at a time (0 or unlimited: none).",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "string"
+          ],
+          "x-env": "NRESE_COMPACTION_MEMORY",
+          "x-unit": "bytes-or-share",
+          "x-unlimited": [
+            "0",
+            "unlimited"
+          ]
+        },
         "graph_read_timeout": {
           "default": "30s",
           "description": "A Graph Store or statements read.",

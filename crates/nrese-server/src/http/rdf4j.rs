@@ -166,9 +166,11 @@ pub(crate) fn update(
     Ok(request)
 }
 
-/// A store error of a namespace change: the store's fault.
+/// A store error of a namespace change: the store's fault, or a memory stop as it is
+/// answered on every route ([`crate::http::sparql::memory_stopped`]).
 fn store_error(error: nrese_store::StoreError) -> ApiError {
-    ApiError::internal(error.to_string())
+    crate::http::sparql::memory_stopped(&error)
+        .unwrap_or_else(|| ApiError::internal(error.to_string()))
 }
 
 /// A store error of a read: 403 for a forbidden one, 503 for one refused until the store is
@@ -1110,5 +1112,23 @@ mod tests {
         let graphs = contexts(&pairs).unwrap();
         assert_eq!(graphs.len(), 2);
         assert_eq!(graphs[0], GraphName::DefaultGraph);
+    }
+
+    /// Spec: a namespace change stopped at the process's memory limit is the server being
+    /// busy (503 with `Retry-After`), an unreadable memory its fault (500). The mapper alone:
+    /// by reading, a namespace change runs no long operation that meets the limit.
+    #[test]
+    fn a_namespace_change_stopped_by_memory_is_busy_or_the_servers_fault() {
+        use axum::http::{StatusCode, header};
+        use axum::response::IntoResponse;
+        let limit =
+            super::store_error(nrese_store::StoreError::ProcessMemoryLimit { limit: 1 << 30 })
+                .into_response();
+        assert_eq!(limit.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert!(limit.headers().contains_key(header::RETRY_AFTER));
+        let unread =
+            super::store_error(nrese_store::StoreError::MemoryUnreadable { limit: 1 << 30 })
+                .into_response();
+        assert_eq!(unread.status(), StatusCode::INTERNAL_SERVER_ERROR);
     }
 }

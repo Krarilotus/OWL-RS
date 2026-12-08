@@ -8,7 +8,7 @@ use axum::http::{Method, Request, StatusCode};
 use nrese_reasoner::ReasonerConfig;
 use nrese_server::build_app;
 use nrese_server::policy::{PolicyConfig, RequestTimeouts};
-use nrese_store::{StoreConfig, StoreService};
+use nrese_store::{ProcessMemory, StoreConfig, StoreService};
 use tower::util::ServiceExt;
 
 use crate::support::held_service::{HeldEndpoint, past_deadline};
@@ -190,6 +190,57 @@ async fn dataset_parameters_select_the_graphs() -> Result<(), Box<dyn std::error
     Ok(())
 }
 
+/// Spec: SPARQL 1.1 §18.2.5.3 and §18.5: `SELECT DISTINCT` is `Distinct(Project(P))`, so it
+/// answers only rows of P. Here P, a union joined with `?_m0 rdf:type/:p? :Course`, has no
+/// solution: the one `rdf:type` triple leads to `:Person`, and no `:p` triple exists. The
+/// union alone, on the same store, answers `n6`.
+#[tokio::test]
+async fn select_distinct_over_a_union_joined_with_a_sequence_path_that_matches_nothing_answers_no_rows()
+-> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("data.nt");
+    std::fs::write(
+        &path,
+        "<urn:ex:n6> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <http://e/Person> .\n",
+    )?;
+    let app = test_app_with_store_config(
+        StoreConfig::in_memory().with_ontology(path),
+        PolicyConfig::default(),
+        ReasonerConfig::default(),
+    )?;
+    let prefixes =
+        "PREFIX : <http://e/> PREFIX rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#>\n";
+    let union = "{ ?x a :Person . } UNION { ?x a :Q . }";
+    let bindings = |app: axum::Router, query: String| async move {
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .uri("/dataset/query")
+                    .method(Method::POST)
+                    .header("content-type", "application/sparql-query")
+                    .body(Body::from(query))?,
+            )
+            .await?;
+        assert_eq!(response.status(), StatusCode::OK);
+        let answer: serde_json::Value = serde_json::from_str(&body_text(response).await?)?;
+        Ok::<_, Box<dyn std::error::Error>>(answer["results"]["bindings"].clone())
+    };
+    let distinct = format!(
+        "{prefixes}SELECT DISTINCT ?x WHERE {{\n  {union}\n  {{ ?_m0 rdf:type/:p? :Course . }}\n}}"
+    );
+    assert_eq!(
+        bindings(app.clone(), distinct).await?,
+        serde_json::json!([])
+    );
+    let union_alone = format!("{prefixes}SELECT DISTINCT ?x WHERE {{ {union} }}");
+    assert_eq!(
+        bindings(app, union_alone).await?,
+        serde_json::json!([{ "x": { "type": "uri", "value": "urn:ex:n6" } }]),
+        "setup: the store doesn't answer the union"
+    );
+    Ok(())
+}
+
 #[tokio::test]
 async fn explain_reports_how_the_query_ran() -> Result<(), Box<dyn std::error::Error>> {
     let (app, _dir) = app_with_triples(1_000, Duration::from_secs(30))?;
@@ -246,9 +297,23 @@ async fn explain_plan_shows_the_plan_without_running_it() -> Result<(), Box<dyn 
 
 #[tokio::test]
 async fn a_query_beyond_its_memory_limit_is_rejected() -> Result<(), Box<dyn std::error::Error>> {
-    let (app, _dir) = app_with_triples(2_000, Duration::from_secs(30))?;
-    // 8·10⁹ rows: refused before any memory is taken, which the executor's join measures
-    // (nrese-exec's tests/join_limits.rs); here, the refusal's status and message.
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("data.nt");
+    let triples: String = (0..2_000)
+        .map(|i| format!("<http://example.com/s{i}> <http://example.com/p> \"value {i}\" .\n"))
+        .collect();
+    std::fs::write(&path, triples)?;
+    let store = StoreConfig {
+        // The server's query budget is fixed at 8 GiB, with no process limit read from the
+        // host, so the query's own 4 GiB limit refuses under any memory cap.
+        total_query_memory_bytes: 8 << 30,
+        process_memory_bytes: ProcessMemory::Bytes(0),
+        ..StoreConfig::in_memory().with_ontology(path)
+    };
+    let app =
+        test_app_with_store_config(store, PolicyConfig::default(), ReasonerConfig::default())?;
+    // 8·10⁹ rows: the join is refused before its output is allocated, which the executor's
+    // join measures (nrese-exec's tests/join_limits.rs); here, the refusal's status and message.
     let query = "SELECT (COUNT(*) AS ?n) WHERE { ?a ?b ?c . ?d ?e ?f . ?g ?h ?i }";
     let response = app
         .oneshot(get(&format!("/dataset/query?query={}", encode(query)))?)
