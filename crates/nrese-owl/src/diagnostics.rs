@@ -2,10 +2,15 @@
 //! involved, never dropped silently. A task an affected axiom takes part in is answered
 //! `unsupported` (docs/design/owl2-dl.md §2).
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeSet, HashMap, HashSet};
+
+use nrese_exec::Stop;
 
 use crate::mapping::{OntologyData, ReadView, Terms};
 use crate::model::{Axiom, Characteristic, ClassExpr, EntityKind, Interner, ObjProp, Term};
+use crate::poll::Poll;
+
+mod role_order;
 
 /// What the store does with a part of the data that breaks the premise of the OWL 2 RL rules'
 /// closure (theorem PR1, OWL 2 Profiles §4.3: the graph is exactly the mapping of the ontology
@@ -386,13 +391,15 @@ impl Diagnostic {
 /// subproperty of it; so is its inverse. Composite (*OWL 2 Structural Specification*
 /// §11.1): a chain's or a transitive property's superproperty, and
 /// `owl:topObjectProperty` and `owl:bottomObjectProperty`. The bottom seed belongs to
-/// the stored ontology's membership check.
+/// the stored ontology's membership check. The role order's work is counted on `poll`:
+/// `Err` where `poll` stopped it.
 pub(crate) fn check_global_restrictions(
     ontology: &ReadView,
     membership: bool,
     out: &mut Vec<Diagnostic>,
-) {
-    if let Some((lower, upper)) = impossible_role_order(ontology) {
+    poll: &mut Poll<'_>,
+) -> Result<(), Stop> {
+    if let Some((lower, upper)) = role_order::impossible_role_order(ontology, poll)? {
         out.push(Diagnostic::IrregularPropertyHierarchy { lower, upper });
     }
     // Nominals and `hasValue` take named individuals only (§11.2).
@@ -447,7 +454,7 @@ pub(crate) fn check_global_restrictions(
         }
     }
     if non_simple.is_empty() {
-        return;
+        return Ok(());
     }
     let simple = |p: &ObjProp| !non_simple.contains(&p.named());
     // Class expressions that need a simple property.
@@ -511,106 +518,7 @@ pub(crate) fn check_global_restrictions(
         }
     }
     out.extend(found);
-}
-
-/// The first impossible pair in the least strict order required by §11.2.
-fn impossible_role_order(ontology: &ReadView) -> Option<(ObjProp, ObjProp)> {
-    let top = ontology.builtin.top_object.map(ObjProp::Named);
-    let mut pairs = VecDeque::new();
-    for axiom in &ontology.axioms {
-        let Axiom::SubObjectPropertyOf(chain, upper) = axiom else {
-            continue;
-        };
-        if chain.len() < 2 || Some(*upper) == top {
-            continue;
-        }
-        let last = chain.len() - 1;
-        let required = match (chain[0] == *upper, chain[last] == *upper) {
-            (true, true) if last == 1 => continue,
-            (true, true) => return Some((*upper, *upper)),
-            (true, false) => &chain[1..],
-            (false, true) => &chain[..last],
-            (false, false) => chain,
-        };
-        pairs.extend(required.iter().map(|&lower| (lower, *upper)));
-        #[cfg(test)]
-        role_order_tests::count(required.len());
-    }
-    if pairs.is_empty() {
-        return None;
-    }
-
-    let mut seen = HashSet::new();
-    pairs.retain(|&pair| seen.insert(pair));
-    let mut before: BTreeMap<ObjProp, Vec<ObjProp>> = BTreeMap::new();
-    let mut after: HashMap<ObjProp, Vec<ObjProp>> = HashMap::new();
-    while let Some((lower, upper)) = pairs.pop_front() {
-        #[cfg(test)]
-        role_order_tests::count(1);
-        if lower == upper {
-            return Some((lower, upper));
-        }
-        let predecessors = before
-            .get(&lower)
-            .into_iter()
-            .flatten()
-            .map(|&p| (p, upper));
-        let successors = after.get(&upper).into_iter().flatten().map(|&s| (lower, s));
-        let inverted = matches!(upper, ObjProp::Named(_)).then(|| (lower.inverse(), upper));
-        let candidates = predecessors.chain(successors).chain(inverted);
-        #[cfg(test)]
-        let candidates = candidates.inspect(|_| role_order_tests::count(1));
-        pairs.extend(candidates.filter(|&p| seen.insert(p)));
-        before.entry(upper).or_default().push(lower);
-        after.entry(lower).or_default().push(upper);
-    }
-
-    // Test against the oriented property hierarchy, separately from the strict order.
-    let mut hierarchy: HashMap<ObjProp, Vec<ObjProp>> = HashMap::new();
-    let mut include = |lower: ObjProp, upper: ObjProp| {
-        for (a, b) in [(lower, upper), (lower.inverse(), upper.inverse())] {
-            #[cfg(test)]
-            role_order_tests::count(1);
-            hierarchy.entry(a).or_default().push(b);
-        }
-    };
-    for axiom in &ontology.axioms {
-        match axiom {
-            Axiom::SubObjectPropertyOf(chain, upper) if chain.len() == 1 => {
-                include(chain[0], *upper)
-            }
-            Axiom::EquivalentObjectProperties(ps) => {
-                for pair in ps.windows(2) {
-                    include(pair[0], pair[1]);
-                    include(pair[1], pair[0]);
-                }
-            }
-            Axiom::InverseObjectProperties(a, b) => {
-                include(*a, b.inverse());
-                include(b.inverse(), *a);
-            }
-            Axiom::ObjectCharacteristic(Characteristic::Symmetric, p) => include(*p, p.inverse()),
-            _ => {}
-        }
-    }
-    let mut reached = HashSet::new();
-    let mut todo = Vec::new();
-    for upper in before.into_keys() {
-        reached.clear();
-        todo.push(upper);
-        while let Some(lower) = todo.pop() {
-            #[cfg(test)]
-            role_order_tests::count(1);
-            if !reached.insert(lower) {
-                continue;
-            }
-            if seen.contains(&(lower, upper)) {
-                return Some((lower, upper));
-            }
-            todo.extend(hierarchy.get(&lower).into_iter().flatten().copied());
-        }
-    }
-    None
+    Ok(())
 }
 
 /// The class expressions an axiom holds directly.
@@ -1029,7 +937,7 @@ mod tests {
         assert_eq!(expected_indices.len(), 2);
 
         let mut out = Vec::new();
-        check_global_restrictions(&o, true, &mut out);
+        check_global_restrictions(&o, true, &mut out, &mut Poll::unstopped()).expect("never stops");
         let hits: Vec<_> = out
             .iter()
             .filter_map(|d| match *d {
@@ -1065,7 +973,8 @@ mod tests {
             .position(|a| matches!(a, Axiom::SubClassOf(..)))
             .unwrap();
         let mut single_out = Vec::new();
-        check_global_restrictions(&single, true, &mut single_out);
+        check_global_restrictions(&single, true, &mut single_out, &mut Poll::unstopped())
+            .expect("never stops");
         let single_hits: Vec<_> = single_out
             .iter()
             .filter_map(|d| match *d {
@@ -1103,7 +1012,7 @@ mod tests {
 
         let _ = take_non_simple_scratch_peak();
         let mut out = Vec::new();
-        check_global_restrictions(&o, true, &mut out);
+        check_global_restrictions(&o, true, &mut out, &mut Poll::unstopped()).expect("never stops");
         let held = take_non_simple_scratch_peak();
         let reserved = non_simple_memo_bytes(o.classes.len());
         assert!(
