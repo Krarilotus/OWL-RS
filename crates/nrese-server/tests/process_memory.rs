@@ -256,6 +256,71 @@ fn assert_output_growth(name: &str, peaks: [usize; 2]) {
     );
 }
 
+/// A draft check holds the scope it echoes as the bytes it was sent: a large scope costs a
+/// few copies of the body (the body, the scope, the reply), not a tree of its values.
+#[test]
+fn a_draft_check_holds_its_scope_as_sent() {
+    if !measure::alone() {
+        return;
+    }
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    let app = app_with(1, &runtime, RequestTimeouts::default());
+    let capabilities = (
+        Method::GET,
+        "/api/v1/draft-check/capabilities",
+        "application/json",
+    );
+    let declared: serde_json::Value = runtime.block_on(async {
+        let response = response(app.clone(), capabilities).await;
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        serde_json::from_slice(&bytes).unwrap()
+    });
+    let elements = 4_000_000;
+    let scope = format!("[{}1]", "1,".repeat(elements - 1));
+    let asked = serde_json::json!({
+        "protocol": "store-check/1",
+        "operation": "shacl",
+        "request_sha256": "a".repeat(64),
+        "scope": "SCOPE",
+        "build_id": declared["build_id"],
+        "semantics_id": declared["semantics"][0],
+        "profile": "owl2-rl",
+        "input_hashes": {},
+        "limits": {"max_seconds": 5.0, "max_results": 10, "max_triples": 100},
+        "inputs": {"data": "", "schema": "", "shapes": ""}
+    });
+    let body = asked.to_string().replacen("\"SCOPE\"", &scope, 1);
+    let size = body.len();
+    let request = Request::builder()
+        .method(Method::POST)
+        .uri("/api/v1/draft-check")
+        .header("authorization", "Bearer admin")
+        .header("content-type", "application/json")
+        .body(Body::from(body))
+        .unwrap();
+    let ((status, bytes), peak) = measure::measure(|| {
+        runtime.block_on(async {
+            let response = app.oneshot(request).await.unwrap();
+            let status = response.status();
+            let (mut bytes, mut body) = (0, response.into_body());
+            while let Some(frame) = body.frame().await {
+                if let Ok(data) = frame.unwrap().into_data() {
+                    bytes += data.len();
+                }
+            }
+            (status, bytes)
+        })
+    });
+    assert_eq!(status, StatusCode::OK);
+    assert!(bytes > scope.len(), "{bytes} bytes answered");
+    eprintln!("draft-check: body={size}, peak={peak}");
+    assert!(peak < 8 * size, "{peak} bytes held for a body of {size}");
+}
+
 #[test]
 fn export_growth_accepts_the_bounded_channel_occupancy() {
     // Spec: IB0622-25e2 / SS-15: scheduling may fill the bounded export channel.

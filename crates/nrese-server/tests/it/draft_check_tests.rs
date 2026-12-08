@@ -152,6 +152,115 @@ async fn an_answered_check_echoes_the_request_identity() -> TestResult {
     Ok(())
 }
 
+/// The status and text of the answer to a request whose scope is `scope`, written as given.
+async fn check_with_scope(
+    app: &axum::Router,
+    scope: &str,
+) -> Result<(StatusCode, String), Box<dyn std::error::Error>> {
+    let mut asked = request(&capabilities(app).await?);
+    asked["scope"] = json!("SCOPE");
+    let body = asked.to_string().replacen("\"SCOPE\"", scope, 1);
+    let request = Request::builder()
+        .uri("/api/v1/draft-check")
+        .method(Method::POST)
+        .header("content-type", "application/json")
+        .body(Body::from(body))?;
+    let response = app.clone().oneshot(request).await?;
+    let status = response.status();
+    Ok((status, body_text(response).await?))
+}
+
+/// The scope an answered request's reply gives, in the bytes the reply writes it in.
+async fn echoed_scope(
+    app: &axum::Router,
+    scope: &str,
+) -> Result<String, Box<dyn std::error::Error>> {
+    #[derive(serde::Deserialize)]
+    struct Reply<'a> {
+        #[serde(borrow)]
+        scope: &'a serde_json::value::RawValue,
+    }
+    let (status, text) = check_with_scope(app, scope).await?;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    let reply: Reply = serde_json::from_str(&text)?;
+    Ok(reply.scope.get().to_owned())
+}
+
+/// A scope written compactly with sorted keys comes back in the same bytes.
+#[tokio::test]
+async fn a_compact_sorted_scope_comes_back_in_the_same_bytes() -> TestResult {
+    let app = test_app()?;
+    let scope = r#"{"n":[1,2.5,"x",null,true],"owner_id":"owner","project_id":"project"}"#;
+    assert_eq!(echoed_scope(&app, scope).await?, scope);
+    Ok(())
+}
+
+/// The scope is echoed unchanged: its whitespace, key order and number spelling come back
+/// as the caller wrote them.
+#[tokio::test]
+async fn a_scope_comes_back_as_written() -> TestResult {
+    let app = test_app()?;
+    let scope = "{ \"project_id\" : \"project\",\n  \"owner_id\":\"owner\", \"weight\": 1e2 }";
+    assert_eq!(echoed_scope(&app, scope).await?, scope);
+    Ok(())
+}
+
+/// A scope is JSON a strict reader takes: a lone surrogate escape, a number beyond a
+/// double's range, and nesting past serde_json's limit are refused as not a draft-check
+/// request. The limit counts the request's own object: a scope may nest 126 deep.
+#[tokio::test]
+async fn a_scope_a_strict_reader_refuses_is_a_bad_request() -> TestResult {
+    let app = test_app()?;
+    let nested = |depth: usize| format!("{}{}", "[".repeat(depth), "]".repeat(depth));
+    for taken in [nested(126), r#"{"😀":0}"#.to_owned()] {
+        assert_eq!(echoed_scope(&app, &taken).await?, taken);
+    }
+    for (scope, why) in [
+        (r#"["\uD800"]"#.to_owned(), "unexpected end of hex escape"),
+        (
+            r#"{"\uDC00":0}"#.to_owned(),
+            "lone leading surrogate in hex escape",
+        ),
+        ("[1e400]".to_owned(), "number out of range"),
+        (r#"{"x":-1e400}"#.to_owned(), "number out of range"),
+        (nested(127), "recursion limit exceeded"),
+    ] {
+        let (status, text) = check_with_scope(&app, &scope).await?;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{why}: {text}");
+        assert!(text.contains("not a draft-check request"), "{text}");
+        assert!(text.contains(why), "{text}");
+    }
+    Ok(())
+}
+
+/// A request may give its fields as an array, in the order the protocol lists them: it
+/// gets the answer the same request as an object gets.
+#[tokio::test]
+async fn a_request_as_an_array_gets_the_same_answer() -> TestResult {
+    let app = test_app()?;
+    let asked = request(&capabilities(&app).await?);
+    let fields = [
+        "protocol",
+        "operation",
+        "request_sha256",
+        "scope",
+        "build_id",
+        "semantics_id",
+        "profile",
+        "input_hashes",
+        "limits",
+        "inputs",
+    ];
+    let positional = Value::Array(fields.iter().map(|field| asked[field].clone()).collect());
+    let uri = "/api/v1/draft-check";
+    let (status, as_object) = call(&app, Method::POST, uri, Some(asked)).await?;
+    assert_eq!(status, StatusCode::OK, "{as_object}");
+    let (status, as_array) = call(&app, Method::POST, uri, Some(positional)).await?;
+    assert_eq!(status, StatusCode::OK, "{as_array}");
+    assert_eq!(as_array, as_object);
+    Ok(())
+}
+
 #[tokio::test]
 async fn requests_the_server_cannot_answer_as_asked_are_refused_in_the_reply() -> TestResult {
     let app = test_app()?;
