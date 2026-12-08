@@ -11,11 +11,12 @@
 target-dir = "target"
 
 [env]
-# The same commit builds to the same bytes. mimalloc's C source embeds `__DATE__` and
-# `__TIME__`; GCC takes both from SOURCE_DATE_EPOCH when it is set. Without it, each build
-# carries its own time, and that one string moves the strings around it and every reference
-# into them. The date is fixed, not the commit's, so two revisions built for a comparison
-# differ by their code alone. A pipeline that exports its own value wins (force = false).
+# A fixed build time for mimalloc's C build. Its source embeds `__DATE__` and `__TIME__`;
+# GCC takes both from SOURCE_DATE_EPOCH when it is set (MSVC ignores it). Without it, each
+# build carries its own time, and that one string moves the strings around it and every
+# reference into them; with it, the tested Linux release recipe builds a commit to the same
+# bytes. The date is fixed, not the commit's, so two revisions built for a comparison differ
+# by their code alone. A pipeline that exports its own value wins (force = false).
 # 1767225600 is 2026-01-01T00:00:00Z.
 SOURCE_DATE_EPOCH = { value = "1767225600", force = false }
 

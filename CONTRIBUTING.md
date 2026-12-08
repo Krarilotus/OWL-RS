@@ -51,8 +51,8 @@ machines: `push` for every pull request before it merges ([below](#what-runs-onl
   hosts, never on this machine).
 - Every number names the commit its binary was built from and whether the tree was clean; a binary
   kept for comparison is rebuilt after its source changes or is reverted.
-- `.cargo/config.toml` fixes `SOURCE_DATE_EPOCH`, so a commit builds to the same bytes wherever and
-  whenever it is built; a value exported in the environment overrides it.
+- `.cargo/config.toml` sets `SOURCE_DATE_EPOCH` for the time GCC embeds in mimalloc's C build: the
+  tested Linux release recipe builds a commit to the same bytes. MSVC ignores it; an exported value wins.
 - Keep a separate Cargo target directory for each worktree; share downloaded registry dependencies
   through `CARGO_HOME`, never build artifacts of different revisions.
 
