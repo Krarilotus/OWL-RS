@@ -44,10 +44,13 @@ fn main() -> Result<()> {
     // SAFETY: mimalloc's `mi_collect` may be called at any time, from any thread.
     nrese_store::set_memory_release(|force| unsafe { libmimalloc_sys::mi_collect(force) });
     // Every thread that parses or runs a query or an update has the product's stack
-    // (`threads`): the parallel pool's, the async runtime's, and the one the commands run on
-    // in place of this one, whose stack is the operating system's.
+    // (`threads`): the parallel pool's, the async runtime's, and, for every command but
+    // `serve`, the one the command runs on in place of this one, whose stack is the operating
+    // system's. `serve` blocks on its runtime from this thread: it parses no query here (its
+    // requests are parsed and run on the runtime's threads), and what its start allocates
+    // stays with this thread's heap, where the requests' frees can be reused.
     let stack = nrese_server::threads::QUERY_STACK;
-    nrese_server::threads::on_thread(stack, || {
+    let start = move || {
         let runtime =
             nrese_server::threads::runtime(stack).context("starting the async runtime failed")?;
         // `.env` after the async runtime and before the parallel pool, each as it was: the
@@ -62,8 +65,17 @@ fn main() -> Result<()> {
         // already synced.
         runtime.shutdown_timeout(std::time::Duration::from_secs(1));
         result
-    })
-    .context("starting the commands' thread failed")?
+    };
+    // Which command, only to choose the thread: run() reads the command line again and
+    // reports what doesn't parse.
+    let serves =
+        CliConfig::from_args(std::env::args_os()).is_ok_and(|cli| cli.command == CliCommand::Serve);
+    if serves {
+        start()
+    } else {
+        nrese_server::threads::on_thread(stack, start)
+            .context("starting the commands' thread failed")?
+    }
 }
 
 /// How long the requests in flight may finish after a stop signal, leaving the rest of
