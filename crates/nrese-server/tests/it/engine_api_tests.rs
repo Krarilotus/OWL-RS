@@ -1876,8 +1876,8 @@ async fn a_default_repository_left_in_no_known_state_is_unavailable_alone() {
 
 /// A repository left unavailable by a change of its reasoning that failed (as in
 /// [`a_default_repository_left_in_no_known_state_is_unavailable_alone`]) keeps, in the
-/// repository list, the title of its last accepted settings: the default one and another alike,
-/// while each answers 503 to its own read.
+/// repository list, the title of its last accepted settings, not the one the failed change
+/// sent: the default one and another alike, while each answers 503 to its own read.
 #[tokio::test]
 async fn an_unavailable_repository_keeps_its_title_in_the_repository_list() {
     let dir = tempfile::tempdir().unwrap();
@@ -1910,7 +1910,7 @@ async fn an_unavailable_repository_keeps_its_title_in_the_repository_list() {
             Method::PATCH,
             &format!("/api/v1/repositories/{id}"),
             json,
-            r#"{"reasoning": "owl2-rl"}"#,
+            r#"{"reasoning": "owl2-rl", "title": "Attempted"}"#,
         )
         .await;
         assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{id}: {text}");

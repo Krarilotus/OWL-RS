@@ -1460,6 +1460,38 @@ mod tests {
         );
     }
 
+    /// A title change whose settings file is in place but not made durable lists the
+    /// repository as unavailable with the title it had (the change wasn't accepted); the
+    /// next start applies the written file, so the listing then gives the written title.
+    #[test]
+    fn an_undurable_title_change_lists_the_accepted_title_until_a_start_applies_the_written_one() {
+        use super::RepositorySettings;
+        let dir = tempfile::tempdir().unwrap();
+        let titled = |title: &str| RepositorySettings {
+            title: Some(title.to_owned()),
+            ..RepositorySettings::default()
+        };
+        let catalog = on_disk(dir.path());
+        catalog.create("probe", titled("Accepted")).unwrap();
+        crate::metadata::tests::FAIL_DIR_SYNC.set(true);
+        let result = catalog.change("probe", titled("Written"));
+        crate::metadata::tests::FAIL_DIR_SYNC.set(false);
+        assert!(result.is_err());
+        let listed: Vec<(String, Option<String>)> = catalog
+            .unavailable_list()
+            .into_iter()
+            .map(|(id, _, title)| (id, title))
+            .collect();
+        assert_eq!(listed, [("probe".to_owned(), Some("Accepted".to_owned()))]);
+        drop(catalog);
+        let catalog = on_disk(dir.path());
+        assert_eq!(
+            catalog.list(),
+            [("probe".to_owned(), Some("Written".to_owned()))]
+        );
+        assert!(catalog.unavailable_list().is_empty());
+    }
+
     /// `a sameAs b . a a Dog . Dog subClassOf Animal`.
     const SAME_DOG: &str = "INSERT DATA { <http://example.com/a> <http://www.w3.org/2002/07/owl#sameAs> \
                             <http://example.com/b> . <http://example.com/a> a <http://example.com/Dog> . \
