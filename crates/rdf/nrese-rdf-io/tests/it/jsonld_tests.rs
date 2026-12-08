@@ -92,6 +92,76 @@ fn deep_nesting_is_bounded() {
     );
 }
 
+/// Term definitions are resolved without recursion: Create Term Definition (§4.2.2) defines
+/// a term's dependencies first, and a long chain of them is read on a small thread. The
+/// chain's `entry(i)` gives the entries of link `i`, which depend on link `i + 1`; the last
+/// term, `t{LINKS}`, is `http://e/p/`, a prefix since it is a simple term ending in a
+/// gen-delim, `/` (§4.2.2). The one statement's predicate is `property`'s IRI, which the
+/// test states.
+fn read_chain_on_a_small_stack(
+    route: &str,
+    entry: impl Fn(usize) -> String,
+    property: &str,
+    predicate: &str,
+) {
+    const LINKS: usize = 100_000;
+    let mut context = String::from("{");
+    for i in 0..LINKS {
+        context.push_str(&entry(i));
+        context.push_str(", ");
+    }
+    context.push_str(&format!(r#""t{LINKS}": "http://e/p/"}}"#));
+    let text = format!(r#"{{"@context": {context}, "@id": "http://e/s", "{property}": "o"}}"#);
+    let quads = std::thread::Builder::new()
+        .name(format!("term chain {route}"))
+        .stack_size(256 << 10)
+        .spawn(move || parse(&text))
+        .expect("a thread")
+        .join()
+        .expect("read");
+    let quads = quads.unwrap_or_else(|e| panic!("{route}: {e}"));
+    assert_eq!(quads.len(), 1, "{route}");
+    assert_eq!(quads[0].predicate.as_str(), predicate, "{route}");
+}
+
+/// Each term is the next term (IRI Expansion, §5.2, defines a term its value names first), so
+/// each means `http://e/p/`.
+#[test]
+fn a_chain_of_terms_by_value_is_read_on_a_small_stack() {
+    read_chain_on_a_small_stack(
+        "by value",
+        |i| format!(r#""t{i}": "t{}""#, i + 1),
+        "t0",
+        "http://e/p/",
+    );
+}
+
+/// Each term is the next term's compact IRI with an empty suffix (§5.2: its prefix
+/// is defined first, and a prefix's IRI is joined with the suffix), so each means
+/// `http://e/p/`, and ends in `/`, a prefix for the link before it.
+#[test]
+fn a_chain_of_terms_by_prefix_is_read_on_a_small_stack() {
+    read_chain_on_a_small_stack(
+        "by prefix",
+        |i| format!(r#""t{i}": "t{}:""#, i + 1),
+        "t0",
+        "http://e/p/",
+    );
+}
+
+/// Each link is a compact-IRI key `t{i}:` with no IRI of its own, which takes its prefix
+/// `t{i}`'s IRI joined with the empty suffix (§4.2.2, the prefix defined first); and
+/// `t{i}` is the next key `t{i+1}:` by value. So each key means `http://e/p/`.
+#[test]
+fn a_chain_of_compact_iri_keys_is_read_on_a_small_stack() {
+    read_chain_on_a_small_stack(
+        "by compact-IRI key",
+        |i| format!(r#""t{i}:": {{}}, "t{i}": "t{}:""#, i + 1),
+        "t0:",
+        "http://e/p/",
+    );
+}
+
 fn round_trip(quads: &[Quad], serializer: RdfSerializer) -> (String, BTreeSet<Quad>) {
     let mut writer = serializer.for_writer(Vec::new());
     for quad in quads {
