@@ -10,7 +10,9 @@
 //! change or removal holds the repository's lifecycle lock throughout. A change prepares
 //! (checks, compiles, recomputes the inferences) with the old write path retired, writes
 //! the settings whole (`crate::metadata`), then publishes; on failure the old reasoning
-//! is published again, so the settings on disk are always the acknowledged ones. A removal
+//! is published again, so the settings on disk are the acknowledged ones, except after a
+//! write renamed in place but not made durable: the repository is then unavailable until a
+//! restart. A removal
 //! writes a tombstone beside the repositories (outside the directory it reclaims) before
 //! reclaiming the files, and removes it only once the directory is gone: a repository
 //! whose files can't be removed yet is never opened again. A repository whose stored settings or files can't be read is
@@ -393,8 +395,10 @@ pub struct Catalog {
     /// Where on-disk repositories live; `None` for an in-memory server.
     root: Option<PathBuf>,
     others: RwLock<BTreeMap<String, Repository>>,
-    /// Repositories on disk that didn't open, with why and how to repair them.
-    unavailable: RwLock<BTreeMap<String, String>>,
+    /// Repositories on disk that didn't open or can't serve since, with why and how to repair
+    /// them, and the title of their last accepted settings (`None` where their stored
+    /// settings couldn't be read). In memory only.
+    unavailable: RwLock<BTreeMap<String, (String, Option<String>)>>,
     /// Ids (ASCII lowercase) being created or removed.
     reserved: Mutex<BTreeSet<String>>,
 }
@@ -455,8 +459,8 @@ impl Catalog {
     /// `reasoner` (the server's, as configured) where a repository's settings name none: the
     /// default with its stored settings (those changed through the engine API) in effect
     /// ([`Effective`]: its own reasoning, and its store's modes), and on disk the others found
-    /// under `repositories/` of its data directory (one that fails to open is logged and left
-    /// out). The default's own reasoning is the default's alone: the others keep the
+    /// under `repositories/` of its data directory (one that fails to open is logged and listed
+    /// unavailable, with why: [`Self::unavailable`]). The default's own reasoning is the default's alone: the others keep the
     /// server's.
     pub fn open(store: StoreService, reasoner: ReasonerService) -> Result<Self, CatalogError> {
         let template = store.config().clone();
@@ -539,6 +543,8 @@ impl Catalog {
                     }
                     Err(error) => Err(repair(&file, &error.to_string())),
                 };
+                // Known where its settings were read, though its store may not open.
+                let title = settings.as_ref().ok().and_then(|s| s.title.clone());
                 let started = |settings| {
                     repositories
                         .start(&id, settings)
@@ -550,7 +556,7 @@ impl Catalog {
                     }
                     Err(error) => {
                         tracing::error!(repository = %id, %error, "repository unavailable");
-                        repositories.unavailable.write().insert(id, error);
+                        repositories.unavailable.write().insert(id, (error, title));
                     }
                 }
             }
@@ -640,16 +646,26 @@ impl Catalog {
         );
         store.make_unavailable(why.clone());
         if id != DEFAULT_REPOSITORY {
-            self.others.write().remove(id);
-            self.unavailable.write().insert(id.to_owned(), why);
+            self.move_unavailable(id, why);
         }
+    }
+
+    /// Moves repository `id` (not the default) from those that serve to those that can't,
+    /// with why and the title of its last published settings.
+    fn move_unavailable(&self, id: &str, why: String) {
+        let title = self
+            .others
+            .write()
+            .remove(id)
+            .and_then(|repository| repository.settings.read().title.clone());
+        self.unavailable.write().insert(id.to_owned(), (why, title));
     }
 
     /// Why repository `id` (not the default) can't serve, if it can't: it didn't open at
     /// start, or its store became unavailable since ([`StoreService::unavailable`]); with
     /// how to repair it.
     pub fn unavailable(&self, id: &str) -> Option<String> {
-        if let Some(why) = self.unavailable.read().get(id) {
+        if let Some((why, _)) = self.unavailable.read().get(id) {
             return Some(why.clone());
         }
         let others = self.others.read();
@@ -657,15 +673,20 @@ impl Catalog {
         store.unavailable().map(str::to_owned)
     }
 
-    /// The repositories besides the default that can't serve, sorted, each with why.
-    pub fn unavailable_list(&self) -> Vec<(String, String)> {
-        let mut list: BTreeMap<String, String> = self.unavailable.read().clone();
+    /// The repositories besides the default that can't serve, sorted, each with why and the
+    /// title of its last accepted settings (`None` where none is set, or where its stored
+    /// settings couldn't be read).
+    pub fn unavailable_list(&self) -> Vec<(String, String, Option<String>)> {
+        let mut list = self.unavailable.read().clone();
         for (id, repository) in self.others.read().iter() {
             if let Some(why) = repository.pipeline.read().store().unavailable() {
-                list.insert(id.clone(), why.to_owned());
+                let title = repository.settings.read().title.clone();
+                list.insert(id.clone(), (why.to_owned(), title));
             }
         }
-        list.into_iter().collect()
+        list.into_iter()
+            .map(|(id, (why, title))| (id, why, title))
+            .collect()
     }
 
     /// Maintenance workers that ended, including the default repository's worker.
@@ -775,6 +796,12 @@ impl Catalog {
         self.get(id).map(|r| r.settings.read().clone())
     }
 
+    /// Repository `id`'s title as its settings hold it (`None`: none set, or no such
+    /// repository), read alone.
+    pub fn title(&self, id: &str) -> Option<String> {
+        self.get(id).and_then(|r| r.settings.read().title.clone())
+    }
+
     /// Changes repository `id`'s settings: its title, and its reasoning, which takes effect
     /// at once. Kept in its directory on disk, and in effect again after a restart
     /// ([`Effective`]); the default repository's are its own: the configured reasoning stays
@@ -864,8 +891,7 @@ impl Catalog {
                     ));
                     if id != DEFAULT_REPOSITORY {
                         let why = store.unavailable().unwrap_or_default().to_owned();
-                        self.others.write().remove(id);
-                        self.unavailable.write().insert(id.to_owned(), why);
+                        self.move_unavailable(id, why);
                     }
                 }
                 (failed, error.renamed)
