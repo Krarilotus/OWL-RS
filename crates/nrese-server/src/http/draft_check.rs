@@ -146,7 +146,7 @@ pub async fn check(
     };
     let request: DraftCheckRequest = serde_json::from_slice(&body).map_err(not_a_request)?;
     serde_json::Deserializer::from_slice(&body)
-        .deserialize_map(ScopeIn)
+        .deserialize_any(ScopeIn)
         .map_err(not_a_request)?;
     if !DRAFT_CHECK_PROTOCOLS.contains(&request.protocol.as_str()) {
         return Err(ApiError::bad_request(format!(
@@ -182,7 +182,7 @@ pub async fn check(
 /// serde_json's own checks refuse what they refused when the scope was read into a
 /// `serde_json::Value`: a lone surrogate escape, a number beyond a double's range, and
 /// nesting past its limit, counted from the request. The scope itself is kept raw, read
-/// without these checks.
+/// without these checks. A request given as an array has its scope fourth.
 struct ScopeIn;
 
 impl<'de> Visitor<'de> for ScopeIn {
@@ -200,6 +200,15 @@ impl<'de> Visitor<'de> for ScopeIn {
                 fields.next_value::<IgnoredAny>()?;
             }
         }
+        Ok(())
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut fields: A) -> Result<(), A::Error> {
+        for _ in 0..3 {
+            fields.next_element::<IgnoredAny>()?;
+        }
+        fields.next_element_seed(Walk)?;
+        while fields.next_element::<IgnoredAny>()?.is_some() {}
         Ok(())
     }
 }
