@@ -396,39 +396,48 @@ impl<'a> Source<'a> {
                 let in_flight = &AtomicUsize::new(0);
                 rayon::scope(|scope| {
                     let mut batch = Vec::with_capacity(BATCH);
+                    let mut terms = TripleTerms::default();
                     let (mut parsed, mut number, mut bytes) = (0, 0, 0);
                     for quad in quads {
                         let quad = match (quad, skipping) {
                             (Ok(quad), _) => quad,
+                            // An earlier statement's refusal stops the load before this one
+                            // counts.
                             (Err(error), Some(skipping)) => {
+                                terms.check(load, &batch)?;
                                 skipping.skip(error)?;
                                 continue;
                             }
-                            (Err(error), None) => return Err(error.into()),
+                            (Err(error), None) => {
+                                terms.check(load, &batch)?;
+                                return Err(error.into());
+                            }
                         };
-                        let quad = within_bound(load, blank_nodes, quad)?;
+                        let quad = blank_nodes.scope(quad, &mut terms, batch.len());
                         bytes += held(&quad);
                         batch.push(quad);
                         if batch.len() == BATCH || bytes >= BATCH_BYTES {
+                            terms.check(load, &batch)?;
                             parsed += batch.len() as u64;
                             let full = std::mem::replace(&mut batch, Vec::with_capacity(BATCH));
                             let (at, size) = (number, std::mem::take(&mut bytes));
                             number += 1;
                             // Past the bytes the waiting batches may hold, interned here.
                             if in_flight.load(Ordering::Acquire) + size >= BATCH_BYTES {
-                                load.add_at(chunk, at, &full);
+                                load.add_checked_at(chunk, at, &full);
                                 continue;
                             }
                             in_flight.fetch_add(size, Ordering::AcqRel);
                             scope.spawn(move |_| {
-                                load.add_at(chunk, at, &full);
+                                load.add_checked_at(chunk, at, &full);
                                 drop(full);
                                 in_flight.fetch_sub(size, Ordering::AcqRel);
                             });
                         }
                     }
                     parsed += batch.len() as u64;
-                    load.add_at(chunk, number, &batch);
+                    terms.check(load, &batch)?;
+                    load.add_checked_at(chunk, number, &batch);
                     Ok(parsed)
                 })
             }
@@ -443,23 +452,8 @@ impl<'a> Source<'a> {
     }
 }
 
-/// `quad` in the load's blank-node scope, or the refusal of an object nesting a triple term
-/// too deep: past the ceiling before the recursive scoping, and past the load's limit on the
-/// scoped term the load takes (its invariant: a term held already is found by its scoped
-/// blank nodes). The load stops with it, never quarantined: nothing is skipped.
-fn within_bound(
-    load: &BulkLoad<'_>,
-    blank_nodes: &BlankNodeScope,
-    quad: Quad,
-) -> StoreResult<Quad> {
-    nrese_rdf::check_term_depth(quad.object.as_ref(), nrese_rdf::MAX_TRIPLE_TERM_DEPTH)?;
-    let quad = blank_nodes.scope(quad);
-    load.check_term(quad.object.as_ref())?;
-    Ok(quad)
-}
-
 /// The bytes `quad` holds in a batch, its slot and its terms' lengths; a triple term's follow
-/// its objects no deeper than the ceiling [`within_bound`] checked.
+/// its objects, as dropping it would.
 fn held(quad: &Quad) -> usize {
     let names = quad.subject.heap_bytes() + quad.predicate.heap_bytes();
     size_of::<Quad>() + names + quad.object.heap_bytes() + quad.graph_name.heap_bytes()
@@ -475,21 +469,28 @@ fn feed(
     skipping: Option<Skipping<'_, '_>>,
 ) -> StoreResult<u64> {
     let mut batch = Vec::with_capacity(BATCH);
+    let mut terms = TripleTerms::default();
     let (mut parsed, mut number, mut bytes) = (0, 0, 0);
     for quad in quads {
         let quad = match (quad, skipping) {
             (Ok(quad), _) => quad,
+            // An earlier statement's refusal stops the load before this one counts.
             (Err(error), Some(skipping)) => {
+                terms.check(load, &batch)?;
                 skipping.skip(error)?;
                 continue;
             }
-            (Err(error), None) => return Err(error.into()),
+            (Err(error), None) => {
+                terms.check(load, &batch)?;
+                return Err(error.into());
+            }
         };
-        let quad = within_bound(load, blank_nodes, quad)?;
+        let quad = blank_nodes.scope(quad, &mut terms, batch.len());
         bytes += held(&quad);
         batch.push(quad);
         if batch.len() == BATCH || bytes >= BATCH_BYTES {
-            load.add_at(chunk, number, &batch);
+            terms.check(load, &batch)?;
+            load.add_checked_at(chunk, number, &batch);
             number += 1;
             parsed += batch.len() as u64;
             batch.clear();
@@ -499,7 +500,8 @@ fn feed(
             }
         }
     }
-    load.add_at(chunk, number, &batch);
+    terms.check(load, &batch)?;
+    load.add_checked_at(chunk, number, &batch);
     Ok(parsed + batch.len() as u64)
 }
 
@@ -571,9 +573,11 @@ impl BlankNodeScope {
         }
     }
 
-    /// `quad` in this load's blank-node scope, in the graph the store keeps it in
-    /// ([`crate::rdf_io::stored`]).
-    fn scope(&self, quad: Quad) -> Quad {
+    /// `quad`, the `at`th of its batch, in this load's blank-node scope, in the graph the store
+    /// keeps it in ([`crate::rdf_io::stored`]). An object that is a triple term is noted in
+    /// `terms` for the batch's check, on the branch scoping takes for it anyway, so a flat
+    /// statement pays nothing for the bound.
+    fn scope(&self, quad: Quad, terms: &mut TripleTerms, at: usize) -> Quad {
         let Quad {
             subject,
             predicate,
@@ -586,12 +590,72 @@ impl BlankNodeScope {
                 named => named,
             },
             predicate,
-            object: self.term(object),
+            object: match object {
+                Term::BlankNode(node) => self.node(&node).into(),
+                Term::Triple(_) => self.triple_object(object, terms, at),
+                other => other,
+            },
             graph_name: match graph_name {
                 GraphName::BlankNode(node) => self.node(&node).into(),
                 other => other,
             },
         }
+    }
+
+    /// `object`, a triple term and the `at`th quad's, in this load's scope, noted in `terms`.
+    /// One past the ceiling is noted with its refusal and left as it is: scoping would walk it
+    /// recursively, and its batch's check refuses it before anything of the batch is interned.
+    #[inline(never)]
+    fn triple_object(&self, object: Term, terms: &mut TripleTerms, at: usize) -> Term {
+        terms.places.push(at);
+        match nrese_rdf::check_term_depth(object.as_ref(), nrese_rdf::MAX_TRIPLE_TERM_DEPTH) {
+            Ok(()) => self.term(object),
+            Err(error) => {
+                terms.past.get_or_insert((at, StoreError::from(error)));
+                object
+            }
+        }
+    }
+}
+
+/// What a lane's open batch holds of triple terms, noted as [`BlankNodeScope::scope`] scopes
+/// its quads, where each quad lands: the places of the quads whose object is one, and the
+/// first past the ceiling. Read when the batch closes, or the input errs while it is open
+/// ([`Self::check`]). Noted at the lane, not the reader: a reader that reads ahead (Turtle
+/// builds a statement's every triple term before its first quad) would tie a term to the
+/// batch before the one its quad lands in.
+#[derive(Default)]
+struct TripleTerms {
+    /// The batch's quads whose object is a triple term, by place, in order, not yet checked.
+    places: Vec<usize>,
+    /// The first object past the ceiling: its place in the batch and its refusal.
+    past: Option<(usize, StoreError)>,
+}
+
+impl TripleTerms {
+    /// `batch`'s noted quads, in their order, before anything of the batch is interned: an
+    /// object past the ceiling is refused, and each other triple-term object is the load's to
+    /// take, its held exception included ([`BulkLoad::check_term`], on the scoped term). The
+    /// load stops at the first refusal, never quarantined: nothing is skipped. Checked places
+    /// are dropped, so the batch's next check, or the next batch's, reads only what was noted
+    /// since; a batch without a triple term reads none of its quads.
+    fn check(&mut self, load: &BulkLoad<'_>, batch: &[Quad]) -> StoreResult<()> {
+        match self.places.is_empty() {
+            true => Ok(()),
+            false => self.check_noted(load, batch),
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn check_noted(&mut self, load: &BulkLoad<'_>, batch: &[Quad]) -> StoreResult<()> {
+        for at in self.places.drain(..) {
+            if let Some((_, error)) = self.past.take_if(|(past, _)| *past == at) {
+                return Err(error);
+            }
+            load.check_term(batch[at].object.as_ref())?;
+        }
+        Ok(())
     }
 }
 

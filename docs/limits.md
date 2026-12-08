@@ -103,6 +103,12 @@ come with. What is in is on
   about 1.5 s at one thread for 10 M statements, kept beside the checkpoint, and rebuilt in the background once
   the data has changed by a quarter. Data with more than 131,072 distinct predicate sets (DBpedia among them) gets
   none. A build at first use runs inside the planning query and can't be cancelled.
+- Parsing a request reads its text a bounded number of times and takes time in proportion to
+  its length, up to the text limits for a query and an update
+  ([`budgets.query_text`](ops/config-reference.md#budgets.query_text),
+  [`budgets.update_size`](ops/config-reference.md#budgets.update_size)). This is measured for
+  each construct the SPARQL 1.2 grammar repeats, and for `LATERAL` and `ADJUST`, one construct
+  at a time; nesting is bounded by the [nesting limit](adr/0012-query-depth.md).
 
 ## RDF syntaxes
 
@@ -345,8 +351,7 @@ leave something out.
   `:x a :A`) gives no row for `?x :d ?v`, where `(:x, "1")` follows. With
   `reasoner.ql_consistency = "on"` the read is told `complete`; by default it is `sound-only`,
   for the consistency check being off. A fix is planned for 1.5.2.
-- Some texts follow the order the data was loaded in. `print-query`'s refusal names whichever
-  functional property got the lower internal id. With `reasoner.ql_consistency = "on"`, the
+- Some texts follow the order the data was loaded in. With `reasoner.ql_consistency = "on"`, the
   reason for an unresolved `owl:imports` names one import, and with two, load order decides
   which; a blank-node import is named, there and in the undecided report (`/readyz`, `/info`,
   the operator API), by a label that differs from load to load.
@@ -530,9 +535,11 @@ leave something out.
   }
   ```
 - For a reader of every graph, an explanation of what the rules derived (`/explain`) examines
-  at most 4,096 statements.
-  Outside `owl2-dl`, a derivation it doesn't find within them is answered 404, the same as for a
-  statement that doesn't hold, so you can't tell the two apart. Justifications
+  at most 4,096 inferred statements and keeps up to 16 ordinary derivations of each, plus any
+  axiom candidate.
+  A statement that holds but whose derivation it doesn't find within those limits is answered
+  422, an incomplete answer with its reason from `rules`, unless under `owl2-dl` OWL 2 DL
+  explains it. Justifications
   (`justifications=…`) say `complete: false` when a budget cut them short, and under `owl2-dl`
   a set of axioms past `dl.explanation_tests` or `dl.timeout` comes back unminimised, with
   `minimal: false`. Where OWL 2 DL doesn't decide it, the answer is a 422 that says why, not a

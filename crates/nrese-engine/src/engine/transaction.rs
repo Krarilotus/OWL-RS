@@ -764,11 +764,14 @@ impl<'e> Transaction<'e> {
     /// O(d log d) for a delta of d quads plus bounded inline compaction; independent of the
     /// dataset size.
     ///
-    /// On error nothing is published and the transaction is discarded.
+    /// On error nothing is published and the transaction is discarded. On a read replica's
+    /// engine every commit is refused ([`crate::EngineError::ReplicaWrite`]), one with no
+    /// change too.
     pub fn commit(mut self) -> EngineResult<CommitSummary> {
         if self._slot.is_none() {
             return Err(crate::EngineError::Speculative);
         }
+        self.engine.refuse_local_content()?;
         self.take_over_inferred();
         let changes_equality = self.changes_equality();
         let reading = self.reading();

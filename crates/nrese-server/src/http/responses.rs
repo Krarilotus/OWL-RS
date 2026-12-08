@@ -219,16 +219,25 @@ pub struct AdminRestoreResponse {
 
 /// Public readiness has no dataset diagnostics, even when authentication is off.
 pub fn build_readiness_response(state: &AppState) -> StatusResponse {
+    let diverged = state.replication().is_diverged();
     StatusResponse {
-        status: readiness_status(state.is_started(), || state.is_quarantined()),
+        status: readiness_status(state, || state.is_quarantined(), diverged),
     }
 }
 
-fn readiness_status(started: bool, quarantined: impl FnOnce() -> bool) -> &'static str {
-    if !started {
+/// `starting`, `quarantined`, `diverged` (a replica that stopped following its primary) or
+/// `ready`: ready exactly where [`AppState::is_ready`] is.
+fn readiness_status(
+    state: &AppState,
+    quarantined: impl FnOnce() -> bool,
+    diverged: bool,
+) -> &'static str {
+    if !state.is_started() {
         "starting"
     } else if quarantined() {
         "quarantined"
+    } else if diverged {
+        "diverged"
     } else {
         "ready"
     }
@@ -243,8 +252,10 @@ pub fn build_ready_response(
     let publication = state.store().publication_report();
     let consistency = publication.claim.consistency();
     let posture = state.runtime_posture();
+    // One reading of the replication verdict for the status and what's degraded.
+    let diverged = state.replication().diverged();
     Ok(ReadyResponse {
-        status: readiness_status(state.is_started(), || publication.quarantined),
+        status: readiness_status(state, || publication.quarantined, diverged.is_some()),
         consistency: consistency.as_str(),
         violations: publication.violations,
         consistency_reason: if publication.rule_policy_held {
@@ -289,7 +300,7 @@ pub fn build_ready_response(
                 },
             }),
         shacl: publication.shacl.into(),
-        degraded: state.degraded(),
+        degraded: state.degraded(diverged.as_deref()),
     })
 }
 
@@ -390,15 +401,13 @@ pub fn build_operator_capabilities_response(state: &AppState) -> OperatorCapabil
     }
 }
 
-pub fn build_extended_health_response(
-    state: &AppState,
-    ready: ReadyResponse,
-) -> ExtendedHealthResponse {
+pub fn build_extended_health_response(ready: ReadyResponse) -> ExtendedHealthResponse {
     ExtendedHealthResponse {
         service: "nrese-server",
         version: env!("CARGO_PKG_VERSION"),
         status: ready.status,
-        ready: state.is_ready(),
+        // The body's own reading of readiness, not a second one.
+        ready: ready.status == "ready",
         revision: ready.revision,
         quad_count: ready.quad_count,
         named_graph_count: ready.named_graph_count,

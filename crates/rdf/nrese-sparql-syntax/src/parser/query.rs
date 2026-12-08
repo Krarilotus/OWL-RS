@@ -6,12 +6,18 @@ use std::collections::HashSet;
 use nrese_rdf::{BlankNode, Iri, NamedNode, NamedOrBlankNode, Term, Triple, Variable};
 
 use super::pattern::new_join;
-use super::{ParseResult, Parser};
+use super::{ParseResult, Parser, VariableHashes};
 use crate::algebra::{Expression, GraphPattern, GraphTarget, OrderExpression, QueryDataset};
 use crate::query::{GraphUpdateOperation, Query, TransferOp, Update};
 use crate::term::{
-    GraphName, GraphNamePattern, GroundQuad, GroundQuadPattern, Quad, QuadPattern, TriplePattern,
+    GraphName, GraphNamePattern, GroundQuad, GroundQuadPattern, NotData, Quad, QuadPattern,
+    REFUSED_TERM_BYTES, TriplePattern,
 };
+use crate::writer::excerpt;
+
+/// The projected variables a new member is compared with where they are; past them, it is
+/// looked for by its hash first.
+const COMPARED: usize = 8;
 
 /// What `SELECT` (or `DESCRIBE`) asks for.
 enum Selection {
@@ -104,7 +110,7 @@ impl<'a> Parser<'a> {
             "DESCRIBE" => self.describe_query()?,
             "ASK" => {
                 self.keyword("ASK");
-                self.aggregates.push(Vec::new());
+                self.open_queries += 1;
                 let dataset = self.dataset_clauses("FROM")?;
                 let pattern = self.where_clause()?;
                 let modifiers = self.solution_modifiers()?;
@@ -131,7 +137,7 @@ impl<'a> Parser<'a> {
     /// `SELECT … WHERE … modifiers` (with a dataset at the top level).
     fn select_query(&mut self, top: bool) -> ParseResult<(Option<QueryDataset>, GraphPattern)> {
         self.expect_keyword("SELECT")?;
-        self.aggregates.push(Vec::new());
+        self.open_queries += 1;
         let modifier = if self.keyword("DISTINCT") {
             Modifier::Distinct
         } else if self.keyword("REDUCED") {
@@ -184,7 +190,7 @@ impl<'a> Parser<'a> {
 
     fn construct_query(&mut self) -> ParseResult<Query> {
         self.expect_keyword("CONSTRUCT")?;
-        self.aggregates.push(Vec::new());
+        self.open_queries += 1;
         if self.peek() == Some(b'{') {
             self.pos += 1;
             let template = if self.at_triples_start() {
@@ -240,7 +246,7 @@ impl<'a> Parser<'a> {
 
     fn describe_query(&mut self) -> ParseResult<Query> {
         self.expect_keyword("DESCRIBE")?;
-        self.aggregates.push(Vec::new());
+        self.open_queries += 1;
         let selection = if self.eat("*") {
             Selection::Star
         } else {
@@ -249,7 +255,7 @@ impl<'a> Parser<'a> {
                 if let Some(v) = self.try_variable()? {
                     members.push(Member::Variable(v));
                 } else if let Some(iri) = self.try_iri()? {
-                    let v = self.fresh_variable("describe");
+                    let v = self.fresh_variable("describe")?;
                     members.push(Member::Expression(iri.into(), v));
                 } else {
                     break;
@@ -326,7 +332,7 @@ impl<'a> Parser<'a> {
                     (e, alias) => {
                         let v = match alias {
                             Some(v) => v,
-                            None => self.fresh_variable("group"),
+                            None => self.fresh_variable("group")?,
                         };
                         bindings.push((e, v.clone()));
                         variables.push(v);
@@ -442,24 +448,41 @@ impl<'a> Parser<'a> {
     ) -> ParseResult<GraphPattern> {
         let at = self.pos;
         let mut p = pattern;
-        let aggregates = self.aggregates.pop().unwrap_or_default();
+        // The query's aggregates: the innermost entry, if it is this query's.
+        let query = self.open_queries;
+        self.open_queries -= 1;
+        let aggregates = if matches!(self.aggregates.last(), Some((of, _)) if *of == query) {
+            self.aggregates
+                .pop()
+                .map(|(_, aggregates)| aggregates.list)
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
         let mut group = modifiers.group;
         if group.is_none() && !aggregates.is_empty() {
             group = Some((Vec::new(), Vec::new()));
         }
         let grouped = group.is_some();
         if let Some((variables, bindings)) = group {
+            let mut bound = VariableHashes::default();
+            if !bindings.is_empty() {
+                bound.gather(self, &p)?;
+            }
             for (expression, variable) in bindings {
                 // As for BIND (§18.2.1): the variable must not be in scope already, from the
                 // pattern or an earlier condition; the query would print as a BIND that
-                // reads back as an error (found by fuzzing, `nrese-fuzz`).
-                let mut bound = false;
-                p.on_in_scope_variable(|v| bound |= *v == variable);
-                if bound {
-                    return Err(self.error_at(
-                        at,
-                        format!("GROUP BY binds {variable}, which is bound already"),
-                    ));
+                // reads back as an error (found by fuzzing, `nrese-fuzz`). A hash already
+                // there is looked for in the pattern.
+                if !bound.add(self, &variable)? {
+                    let mut found = false;
+                    p.on_in_scope_variable(|v| found |= *v == variable);
+                    if found {
+                        return Err(self.error_at(
+                            at,
+                            format!("GROUP BY binds {variable}, which is bound already"),
+                        ));
+                    }
                 }
                 p = p.extend(variable, expression);
             }
@@ -486,6 +509,8 @@ impl<'a> Parser<'a> {
                 p.on_in_scope_variable(|v| {
                     visible.insert(v.clone());
                 });
+                // Past the first `COMPARED` members, the hashes of those before.
+                let mut projected: Option<Box<VariableHashes>> = None;
                 for member in members {
                     let v = match member {
                         Member::Variable(v) => {
@@ -516,7 +541,12 @@ impl<'a> Parser<'a> {
                             v
                         }
                     };
-                    if projection.contains(&v) {
+                    let twice = if projection.len() < COMPARED {
+                        projection.contains(&v)
+                    } else {
+                        self.projected_before(&mut projected, &projection, &v)?
+                    };
+                    if twice {
                         return Err(self.error_at(at, format!("{v} is projected twice")));
                     }
                     // SPARQL 1.2: a later select expression may use this one's variable.
@@ -565,6 +595,30 @@ impl<'a> Parser<'a> {
         Ok(p)
     }
 
+    /// Whether `v` is among `projection`, a projection past its first [`COMPARED`] members:
+    /// looked for there only if its hash is among those of the members before, which
+    /// `projected` holds once gathered. Out of line: a projection of up to [`COMPARED`]
+    /// members never reaches it.
+    #[inline(never)]
+    fn projected_before(
+        &self,
+        projected: &mut Option<Box<VariableHashes>>,
+        projection: &[Variable],
+        v: &Variable,
+    ) -> ParseResult<bool> {
+        let hashes = match projected {
+            Some(hashes) => hashes,
+            None => {
+                let mut hashes = Box::<VariableHashes>::default();
+                for earlier in projection {
+                    hashes.add(self, earlier)?;
+                }
+                projected.insert(hashes)
+            }
+        };
+        Ok(!hashes.add(self, v)? && projection.contains(v))
+    }
+
     // --- Updates ----------------------------------------------------------------------
 
     pub(super) fn update(&mut self) -> ParseResult<Update> {
@@ -585,10 +639,11 @@ impl<'a> Parser<'a> {
         if !self.at_end() {
             return Err(self.expected("';' or the end of the update"));
         }
-        check_insert_data_blank_nodes(&operations).map_err(|label| {
+        check_insert_data_blank_nodes(&operations).map_err(|shared| {
+            let label = excerpt(REFUSED_TERM_BYTES, |f| write!(f, "_:{}", shared.as_str()));
             self.error_at(
                 0,
-                format!("the blank node _:{label} is used by two INSERT DATA operations"),
+                format!("the blank node {label} is used by two INSERT DATA operations"),
             )
         })?;
         Ok(Update {
@@ -655,27 +710,15 @@ impl<'a> Parser<'a> {
             "INSERT" if self.data_follows("INSERT") => {
                 self.keyword("INSERT");
                 self.keyword("DATA");
-                let at = self.peek_offset();
-                let quads = self.quad_pattern()?;
-                let data = quads
-                    .into_iter()
-                    .map(Quad::try_from)
-                    .collect::<Result<_, _>>()
-                    .map_err(|()| self.error_at(at, "INSERT DATA can't hold variables"))?;
+                let data = self.quads(Some("INSERT DATA"), Quad::try_from)?;
                 vec![GraphUpdateOperation::InsertData { data }]
             }
             "DELETE" if self.data_follows("DELETE") => {
                 self.keyword("DELETE");
                 self.keyword("DATA");
-                let at = self.peek_offset();
-                let quads = self.quad_pattern()?;
-                let data = quads
-                    .into_iter()
-                    .map(|q| GroundQuad::try_from(Quad::try_from(q)?))
-                    .collect::<Result<_, _>>()
-                    .map_err(|()| {
-                        self.error_at(at, "DELETE DATA can't hold variables or blank nodes")
-                    })?;
+                let data = self.quads(Some("DELETE DATA"), |q| {
+                    GroundQuad::try_from(Quad::try_from(q)?)
+                })?;
                 vec![GraphUpdateOperation::DeleteData { data }]
             }
             "DELETE" if self.where_follows() => {
@@ -802,38 +845,34 @@ impl<'a> Parser<'a> {
 
     /// `{ Quads }`: triples of the default graph and `GRAPH g { … }` blocks.
     fn quad_pattern(&mut self) -> ParseResult<Vec<QuadPattern>> {
+        self.quads(None, Ok)
+    }
+
+    /// `{ Quads }`, each quad made a `Q` by `convert` as its statement is read; a quad it
+    /// refuses is an error at that statement. In a block of data (`data` names its operation,
+    /// `INSERT DATA` or `DELETE DATA`) a graph's name is checked where it is written, whether
+    /// or not its block holds a statement.
+    fn quads<Q>(
+        &mut self,
+        data: Option<&str>,
+        convert: impl Fn(QuadPattern) -> Result<Q, NotData>,
+    ) -> ParseResult<Vec<Q>> {
+        let operation = data.unwrap_or_default();
         self.expect("{")?;
         let mut quads = Vec::new();
         loop {
-            if self.at_triples_start() {
-                for t in self.triples_template()? {
-                    quads.push(QuadPattern {
-                        subject: t.subject,
-                        predicate: t.predicate,
-                        object: t.object,
-                        graph_name: GraphNamePattern::DefaultGraph,
-                    });
-                }
-            }
+            let default = GraphNamePattern::DefaultGraph;
+            self.graph_quads(&default, operation, &convert, &mut quads)?;
             if self.keyword("GRAPH") {
-                let graph: GraphNamePattern = self.var_or_iri()?.into();
-                let graph_bytes = match &graph {
-                    GraphNamePattern::NamedNode(n) => n.heap_bytes(),
-                    GraphNamePattern::Variable(v) => v.as_str().len(),
-                    GraphNamePattern::DefaultGraph => 0,
-                };
-                self.expect("{")?;
-                if self.at_triples_start() {
-                    for t in self.triples_template()? {
-                        self.charge(graph_bytes)?;
-                        quads.push(QuadPattern {
-                            subject: t.subject,
-                            predicate: t.predicate,
-                            object: t.object,
-                            graph_name: graph.clone(),
-                        });
-                    }
+                let at = self.peek_offset();
+                let mut graph: GraphNamePattern = self.var_or_iri()?.into();
+                if data.is_some() {
+                    graph = GraphName::try_from(graph)
+                        .map_err(|why| self.error_at(at, format!("{operation} can't hold {why}")))?
+                        .into();
                 }
+                self.expect("{")?;
+                self.graph_quads(&graph, operation, &convert, &mut quads)?;
                 self.expect("}")?;
                 self.eat(".");
             } else {
@@ -842,6 +881,40 @@ impl<'a> Parser<'a> {
         }
         self.expect("}")?;
         Ok(quads)
+    }
+
+    /// The triples (if any) of one graph of [`Self::quads`], named `graph`.
+    fn graph_quads<Q>(
+        &mut self,
+        graph: &GraphNamePattern,
+        operation: &str,
+        convert: &impl Fn(QuadPattern) -> Result<Q, NotData>,
+        quads: &mut Vec<Q>,
+    ) -> ParseResult<()> {
+        if !self.at_triples_start() {
+            return Ok(());
+        }
+        let graph_bytes = match graph {
+            GraphNamePattern::NamedNode(n) => Some(n.heap_bytes()),
+            GraphNamePattern::Variable(v) => Some(v.as_str().len()),
+            GraphNamePattern::DefaultGraph => None,
+        };
+        self.template_statements(|p, at, t| {
+            if let Some(bytes) = graph_bytes {
+                p.charge(bytes)?;
+            }
+            let quad = QuadPattern {
+                subject: t.subject,
+                predicate: t.predicate,
+                object: t.object,
+                graph_name: graph.clone(),
+            };
+            quads.push(
+                convert(quad)
+                    .map_err(|why| p.error_at(at, format!("{operation} can't hold {why}")))?,
+            );
+            Ok(())
+        })
     }
 
     fn graph_ref(&mut self) -> ParseResult<NamedNode> {
@@ -911,7 +984,7 @@ fn bound_in(expression: &Expression, visible: &HashSet<Variable>) -> bool {
 
 /// Two `INSERT DATA` operations of one request may not share a blank node label; the
 /// first shared label, if any.
-fn check_insert_data_blank_nodes(operations: &[GraphUpdateOperation]) -> Result<(), String> {
+fn check_insert_data_blank_nodes(operations: &[GraphUpdateOperation]) -> Result<(), &BlankNode> {
     fn triple_nodes<'t>(triple: &'t Triple, out: &mut HashSet<&'t BlankNode>) {
         if let NamedOrBlankNode::BlankNode(b) = &triple.subject {
             out.insert(b);
@@ -938,7 +1011,7 @@ fn check_insert_data_blank_nodes(operations: &[GraphUpdateOperation]) -> Result<
                 term_nodes(&quad.object, &mut here);
             }
             if let Some(shared) = seen.intersection(&here).next() {
-                return Err(shared.as_str().to_owned());
+                return Err(*shared);
             }
             seen.extend(here);
         }

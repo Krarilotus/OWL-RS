@@ -125,9 +125,10 @@ pub enum StoreError {
     #[error("a primary under `reasoner.equality = \"compact\"` serves no replica in this release")]
     CompactPrimary,
     /// Under `owl2-dl` with exact answers asked for (`dl.answers = exact`), or for an OWL 2
-    /// DL explanation that wasn't decided: the store can't prove the answers complete, for
-    /// the reasons given.
-    #[error("the answers can't be proven complete under OWL 2 DL: {0}")]
+    /// DL explanation that wasn't decided, or for a statement the rules' search found no
+    /// derivation of within its limit: the store can't prove the answers complete, for the
+    /// reasons given.
+    #[error("the answers can't be proven complete: {0}")]
     Incomplete(Box<IncompleteAnswer>),
     /// Graph-level access control refused the request; nothing of it is applied.
     #[error(transparent)]
@@ -250,6 +251,13 @@ impl StoreError {
             | Self::SparqlUpdate(nrese_sparql::UpdateError::Evaluation(error)) => Some(error),
             _ => None,
         }
+    }
+
+    /// A read replica's refusal of a local change of its content
+    /// ([`EngineError::ReplicaWrite`]): neither the request's fault nor the store's, but the
+    /// server's role; transports answer it as a conflict.
+    pub fn is_replica_write(&self) -> bool {
+        matches!(self, Self::Engine(EngineError::ReplicaWrite))
     }
 
     /// The request would store or build a triple term nested deeper than the limit: refused

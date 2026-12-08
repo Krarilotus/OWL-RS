@@ -764,9 +764,32 @@ fn an_aggregate_left_out_isnt_refused_for_what_is_in_it() {
     }
 }
 
-/// Spec: the mark the printer leaves where a pattern is past the limit is a name no query's
-/// text holds, so no query is refused for naming it: it isn't an IRI, and the parser reads
-/// no query that writes it where a query names a term.
+/// Spec: a printed query is refused for its nesting only where the pattern it writes holds
+/// the mark ([`print`]); a string in the query is a value, whatever its text. An aggregate
+/// nothing reads over a class nested past the parser's limit is left out, and the query's
+/// filter compares with a string spelling the mark's text: it prints in both forms and
+/// answers each subject of `:r`.
+#[test]
+fn a_string_is_never_read_as_the_mark() {
+    let e = engine(&class_chain(70));
+    let mark = super::past_the_limit();
+    let query = format!(
+        "SELECT ?x (COUNT(EXISTS {{ ?x a :C0 }}) AS ?c) \
+         WHERE {{ ?x :r ?y FILTER(?y != \"{mark}\") }} GROUP BY ?x"
+    );
+    for form in [PrintForm::Paths, PrintForm::Values] {
+        let printed = on_small_stack(|| print(&e.snapshot(), &unused_aggregates(&query), form));
+        let text = match printed {
+            Ok(Printed::Query { text, .. }) => text,
+            other => panic!("{}: not printed: {other:?}", form.name()),
+        };
+        assert_eq!(answers(&e, &text).len(), 70, "{}: {text}", form.name());
+    }
+}
+
+/// Spec: the mark the printer leaves where a pattern is past the limit is a term the grammar
+/// can't name, so no query is refused for naming it: it isn't an IRI, and the parser reads no
+/// query that writes it where a query names a term (a string may still spell its text).
 #[test]
 fn no_query_text_holds_the_mark() {
     let mark = super::past_the_limit();

@@ -240,6 +240,235 @@ fn a_bulk_load_stores_the_bound_and_refuses_past_it() {
     assert_eq!(statements(&past), 2);
 }
 
+/// A bulk load of `contents`, a file named `name`, into `store`, strict.
+fn bulk(
+    store: &StoreService,
+    dir: &std::path::Path,
+    name: &str,
+    contents: impl AsRef<[u8]>,
+) -> Result<(), StoreError> {
+    let path = dir.join(name);
+    std::fs::write(&path, contents).expect("file");
+    store
+        .bulk_load(&BulkLoadRequest {
+            files: vec![path],
+            replace: false,
+            graph: GraphTarget::DefaultGraph,
+            invalid: Some(nrese_store::InvalidStatements::Strict),
+        })
+        .map(|_| ())
+}
+
+/// `outcome` is the store's refusal of a term `depth` deep against `limit`.
+fn refused_at(outcome: Result<(), StoreError>, depth: usize, limit: usize, what: &str) {
+    match outcome {
+        Err(StoreError::TermTooDeep(refused)) => {
+            assert_eq!(refused, nrese_rdf::TermTooDeep { depth, limit }, "{what}");
+        }
+        other => panic!("{what}: not the store's refusal: {other:?}"),
+    }
+}
+
+/// A bulk load checks every triple term among plain statements: a file whose statements
+/// around one term past the limit are flat is refused, nothing of it loaded.
+#[test]
+fn a_bulk_load_refuses_a_term_past_the_limit_among_flat_statements() {
+    let dir = tempfile::tempdir().expect("dir");
+    let store = limited(4);
+    let flat = |from: usize| -> String {
+        (from..from + 20)
+            .map(|i| {
+                format!(
+                    "<http://example.com/s{i}> <http://example.com/q> <http://example.com/o{i}> .\n"
+                )
+            })
+            .collect()
+    };
+    let text = format!(
+        "{}<http://example.com/x> <http://example.com/q> {} .\n{}",
+        flat(0),
+        deep_text_around(5, "new"),
+        flat(20)
+    );
+    refused_at(
+        bulk(&store, dir.path(), "mixed.nt", &text),
+        5,
+        4,
+        "a term 5 deep among flat statements",
+    );
+    assert_eq!(statements(&store), 2);
+}
+
+/// A bulk load checks a triple term where its statement lands, whichever batch that is: a
+/// Turtle statement with more objects than a batch holds (32,768), its last a term past the
+/// limit, is refused, nothing of it loaded. Turtle builds the term before it hands out the
+/// statement's first quad, so the term is read while the batch before it fills. Its first
+/// object is a term within the limit, so the batch before also has a term to check, and the
+/// next batch's check starts over.
+#[test]
+fn a_bulk_load_refuses_a_term_past_the_limit_in_a_later_batch_of_its_statement() {
+    let dir = tempfile::tempdir().expect("dir");
+    let store = limited(4);
+    let objects: Vec<String> = (0..40_000)
+        .map(|i| format!("<http://example.com/o{i}>"))
+        .collect();
+    let text = format!(
+        "<http://example.com/s> <http://example.com/q> {}, {}, {} .\n",
+        deep_text_around(4, "early"),
+        objects.join(", "),
+        deep_text_around(5, "new")
+    );
+    refused_at(
+        bulk(&store, dir.path(), "long.ttl", &text),
+        5,
+        4,
+        "a term 5 deep after 40,000 objects of its statement",
+    );
+    assert_eq!(statements(&store), 2);
+}
+
+/// A bulk load checks a batch's triple terms as the batch is handed over, not only at the
+/// input's end: a Turtle statement whose term past the limit lands in a full batch (32,768
+/// quads) that isn't its last is refused, nothing of it loaded. A fresh term within the limit
+/// before it in the same batch isn't interned either: the dictionary holds as many terms as
+/// before the load.
+#[test]
+fn a_bulk_load_refuses_a_term_past_the_limit_in_a_full_batch_before_the_last() {
+    let dir = tempfile::tempdir().expect("dir");
+    let store = limited(4);
+    let objects = |from: usize, to: usize| -> String {
+        (from..to)
+            .map(|i| format!("<http://example.com/o{i}>"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let text = format!(
+        "<http://example.com/s> <http://example.com/q> {}, {}, {}, {} .\n",
+        objects(0, 1_000),
+        deep_text_around(4, "fresh"),
+        deep_text_around(5, "new"),
+        objects(1_000, 40_000)
+    );
+    let terms = store.engine_stats().dictionary.terms;
+    refused_at(
+        bulk(&store, dir.path(), "full.ttl", &text),
+        5,
+        4,
+        "a term 5 deep in the first of two batches",
+    );
+    assert_eq!(
+        store.engine_stats().dictionary.terms,
+        terms,
+        "terms of the refused batch were interned"
+    );
+    assert_eq!(statements(&store), 2);
+}
+
+/// A bulk load of Binary RDF, read on one thread with its batches interned on the pool, checks
+/// a batch's triple terms as the batch is handed over too: a term past the limit in the first
+/// of two batches is refused, nothing of the file loaded.
+#[test]
+fn a_binary_rdf_bulk_load_refuses_a_term_past_the_limit_in_a_full_batch_before_the_last() {
+    let mut records = Vec::new();
+    for i in 0..40_000 {
+        binary_statement(&mut records, |out| match i {
+            1_000 => binary_deep(5, "new", out),
+            _ => binary_iri(&format!("o{i}"), out),
+        });
+    }
+    records.push(127);
+    let dir = tempfile::tempdir().expect("dir");
+    let store = limited(4);
+    refused_at(
+        bulk(&store, dir.path(), "full.brf", binary(&records)),
+        5,
+        4,
+        "a Binary RDF term 5 deep in the first of two batches",
+    );
+    assert_eq!(statements(&store), 2);
+}
+
+/// A bulk load refuses a term past the limit that comes before a record it can't read: the
+/// refusal is the store's, of that term, not the reader's error after it.
+#[test]
+fn a_bulk_load_refuses_a_term_past_the_limit_before_a_record_it_cannot_read() {
+    let mut records = Vec::new();
+    binary_statement(&mut records, |out| binary_iri("o", out));
+    binary_statement(&mut records, |out| binary_deep(5, "new", out));
+    // No record type.
+    records.push(99);
+    let dir = tempfile::tempdir().expect("dir");
+    let store = limited(4);
+    refused_at(
+        bulk(&store, dir.path(), "broken.brf", binary(&records)),
+        5,
+        4,
+        "a Binary RDF term 5 deep before an unknown record",
+    );
+    assert_eq!(statements(&store), 2);
+}
+
+/// `<s> <p> T ~ <r> .`, the annotation's triple term a level deeper than `T`, written
+/// `depth` deep.
+fn annotated(depth: usize) -> String {
+    format!(
+        "<http://example.com/s> <http://example.com/p> {} ~ <http://example.com/r> .\n",
+        deep_text(depth)
+    )
+}
+
+/// A term an annotation builds past the ceiling is the store's refusal, at the quad that
+/// holds it: around a term `B` deep, with the store's limit at the ceiling, the reification's
+/// term `B + 1` deep against `B`; with a limit of 4, the statement's own quad before it, `B`
+/// deep against 4. Nothing is loaded or written: by bulk load, and by a graph write.
+#[test]
+fn a_term_an_annotation_builds_past_the_ceiling_is_the_stores_refusal_at_its_quad() {
+    let dir = tempfile::tempdir().expect("dir");
+    for (store, depth, limit) in [(started(), B + 1, B), (limited(4), B, 4)] {
+        let what = format!("the store's limit {limit}");
+        let outcome = bulk(&store, dir.path(), "annotated.ttl", annotated(B));
+        refused_at(outcome, depth, limit, &format!("bulk load, {what}"));
+        assert_eq!(statements(&store), 2, "{what}");
+        let outcome = store
+            .execute_graph_write(&nrese_store::GraphWriteRequest {
+                target: GraphTarget::DefaultGraph,
+                format: GraphResultFormat::Turtle,
+                base_iri: None,
+                payload: annotated(B).into_bytes().into(),
+                replace: false,
+            })
+            .map(|_| ())
+            .map_err(|error| match error {
+                MutationError::Store { source, .. } => source,
+                other => panic!("graph write, {what}: {other}"),
+            });
+        refused_at(outcome, depth, limit, &format!("graph write, {what}"));
+        assert_eq!(statements(&store), 2, "{what}");
+    }
+}
+
+/// The file conversion holds no store: it writes what the Turtle reader reads, and the reader
+/// passes on the term an annotation builds a level past the ceiling, around an object at the
+/// ceiling, as the standard allows (`RdfParser`'s docs). So the conversion writes that term as
+/// it is; the store's routes refuse it at its quad (above).
+#[test]
+fn the_file_conversion_passes_on_a_term_an_annotation_builds_past_the_ceiling() {
+    let dir = tempfile::tempdir().expect("dir");
+    let (input, output) = (
+        dir.path().join("annotated.ttl"),
+        dir.path().join("annotated.nq"),
+    );
+    std::fs::write(&input, annotated(B)).expect("the input");
+    let statements = nrese_store::convert_file(&input, &output).expect("converted");
+    assert_eq!(statements, 2, "the statement and its reification");
+    let written = std::fs::read_to_string(&output).expect("the output");
+    let deepest = written
+        .lines()
+        .map(|line| line.matches("<<(").count())
+        .max();
+    assert_eq!(deepest, Some(B + 1), "{written}");
+}
+
 /// An `INSERT … WHERE` whose template wraps a bound term stores it at `B` and refuses it past.
 #[test]
 fn an_insert_template_stores_the_bound_and_refuses_past_it() {
@@ -558,6 +787,26 @@ fn binary_iri(local: &str, out: &mut Vec<u8>) {
     out.extend_from_slice(text.as_bytes());
 }
 
+/// A Binary RDF triple term `depth` levels deep, each level `:s :p` around the one below, the
+/// innermost around `http://example.com/{leaf}`.
+fn binary_deep(depth: usize, leaf: &str, out: &mut Vec<u8>) {
+    for _ in 0..depth {
+        out.push(7);
+        binary_iri("s", out);
+        binary_iri("p", out);
+    }
+    binary_iri(leaf, out);
+}
+
+/// A Binary RDF statement `:s :q` in the default graph, its object written by `object`.
+fn binary_statement(out: &mut Vec<u8>, object: impl FnOnce(&mut Vec<u8>)) {
+    out.push(1);
+    binary_iri("s", out);
+    binary_iri("q", out);
+    object(out);
+    out.push(0);
+}
+
 /// A bulk load that quarantines what it can't read refuses Binary RDF whose declarations nest a
 /// triple term past the bound: the load stops, and nothing of the file is loaded.
 #[test]
@@ -693,6 +942,39 @@ fn a_lowered_limit_takes_a_held_term_and_refuses_a_new_one_as_deep() {
     insert(&store, ":x", "held").expect("the held term in a new statement");
     assert_eq!(statements(&store), 2);
     refused_too_deep(insert(&store, ":y", "new"), "a new term 5 deep");
+    assert_eq!(statements(&store), 2);
+}
+
+/// A bulk load decides a lowered limit as an insert does: in a store reopened with a limit
+/// below a term it holds, a file stating that term in a new statement loads, and a file with
+/// a new term as deep is refused, nothing of it loaded.
+#[test]
+fn a_bulk_load_takes_a_held_term_past_a_lowered_limit_and_refuses_a_new_one() {
+    let dir = tempfile::tempdir().expect("dir");
+    let open = |limit: usize| {
+        StoreService::new(StoreConfig {
+            max_triple_term_depth: limit,
+            ..StoreConfig::on_disk(dir.path().join("store"))
+        })
+        .expect("store")
+    };
+    open(B)
+        .execute_update_str(&format!(
+            "{PREFIXES}INSERT DATA {{ :r :q {} }}",
+            deep_text_around(5, "held")
+        ))
+        .expect("a term 5 deep under the ceiling");
+    let store = open(4);
+    let load = |name: &str, leaf: &str| {
+        let text = format!(
+            "<http://example.com/x> <http://example.com/q> {} .\n",
+            deep_text_around(5, leaf)
+        );
+        bulk(&store, dir.path(), name, &text)
+    };
+    load("held.nt", "held").expect("the held term in a new statement");
+    assert_eq!(statements(&store), 2);
+    refused_at(load("new.nt", "new"), 5, 4, "a file with a new term 5 deep");
     assert_eq!(statements(&store), 2);
 }
 

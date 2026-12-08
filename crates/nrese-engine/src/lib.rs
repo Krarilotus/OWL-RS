@@ -49,8 +49,8 @@ pub use engine::{
     Admission, Applied, AssertedIdentity, BulkLoad, BulkMode, CommitNote, CommitPublication,
     CommitSummary, Content, CorpusTuning, Count, CountedSnapshot, DEFAULT_READER_CORPUS_BYTES,
     Engine, EngineConfig, EngineStats, EqualityClasses, Finished, GroupCounts, HeavyGroups,
-    ImageInfo, InferredMask, InferredSubset, LogBatch, LogExpectation, NoteError, OwnState,
-    PendingView, PendingWrite, Prepared, PrivateTransaction, ProbeCursor, ReadModel,
+    ImageInfo, InferredMask, InferredSubset, LogBatch, LogCounts, LogExpectation, NoteError,
+    OwnState, PendingView, PendingWrite, Prepared, PrivateTransaction, ProbeCursor, ReadModel,
     Rematerialisation, ScanColumns, SearchRefused, Seek, SharedState, Snapshot, SnapshotIdentity,
     TextCorpusStats, TextScope, Transaction, WatchedRef, WriterHeld,
 };

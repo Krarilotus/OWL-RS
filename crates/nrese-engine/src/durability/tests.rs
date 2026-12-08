@@ -997,6 +997,7 @@ fn apply_one(replica: &Engine, frames: &[u8]) -> EngineResult<crate::Applied> {
         after,
         records: 1,
         last: after + 1,
+        terms: None,
     };
     replica.apply_log(frames, &expected, &nrese_exec::stop::StopSource::none())
 }
@@ -1533,6 +1534,7 @@ fn a_poisoned_replica_acknowledges_no_replay() {
         after,
         records,
         last,
+        terms: None,
     };
     let rows: [(&str, &[u8], crate::LogExpectation); 2] = [
         ("an empty batch", &[], at(1, 0, 1)),
@@ -1635,6 +1637,7 @@ fn an_append_that_panics_as_its_names_settle_takes_no_more_writes() {
             after: 1,
             records: 1,
             last: 2,
+            terms: None,
         };
         let stop = nrese_exec::stop::StopSource::none();
         engine.apply_log(&frames, &expected, &stop).map(drop)

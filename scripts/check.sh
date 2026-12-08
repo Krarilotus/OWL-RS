@@ -400,14 +400,14 @@ known_faults() {
   "$guarded" nextest run --locked --no-fail-fast --no-tests=fail --run-ignored only --workspace -E "$filter" || code=$?
   [ $code -eq 0 ] || [ $code -eq 100 ]
 }
-# NAME FIRST CASES: benches/reasoning/dl/outside.sh over seeds FIRST.. (CASES of them) into $out/NAME,
-# its exit kept in $out/NAME/exit for the counts (scripts/lib/outside-counts.py), which judge it. Within
-# what is left of the outside check's 30 minutes ($outside_by): the run, its 20 s kill grace and the
+# NAME FIRST CASES BY: benches/reasoning/dl/outside.sh over seeds FIRST.. (CASES of them) into
+# $out/NAME, its exit kept in $out/NAME/exit for the counts (scripts/lib/outside-counts.py), which judge
+# it. Within what is left until the block's end, BY (in $SECONDS): the run, its 20 s kill grace and the
 # removal of the containers it leaves (labelled with the job, removed by that label alone, 25 s each,
 # and 5 s more to kill, for the listing and the removal) all end 10 s before it. No time left is exit
 # 124, as a timeout's.
 outside_block() {
-  local left=$((outside_by - SECONDS)) code=0 left_over
+  local left=$(($4 - SECONDS)) code=0 left_over
   mkdir -p "$out/$1"
   if [ $left -gt 120 ]; then
     NRESE_FUZZ_SEED=$2 NRESE_FUZZ_CASES=$3 NRESE_DL_WORKERS=3 DL_OUTSIDE_LABEL=fleet.job=${FLEET_JOB:-none} \
@@ -416,7 +416,7 @@ outside_block() {
     code=124
   fi
   echo "$code" > "$out/$1/exit"
-  [ $code -ne 124 ] && [ $code -ne 137 ] || echo "$1: over the outside check's 30 minutes" >&2
+  [ $code -ne 124 ] && [ $code -ne 137 ] || echo "$1: over its block's end" >&2
   [ ! -f "$out/$1/counts.txt" ] || sed 's/^/  /' "$out/$1/counts.txt"
   left_over=$(timeout -k 5 25 docker ps -aq --filter "label=fleet.job=${FLEET_JOB:-none}")
   # shellcheck disable=SC2086
@@ -739,14 +739,17 @@ crates_alone() {
   return $code
 }
 
-# Whether nrese-exec differs from where this branch left refactor/engine-v2, committed or
-# not (Miri's step): the upstream or the last commit alone would miss earlier commits of a
-# branch that has none. Without that history, it is taken to differ.
+# Whether the push changes nrese-exec (Miri's step): whether FILES, the gate's list of the pushed
+# range (push_base..push_commit), name a file under it, as git lists it or quoted (git quotes a path
+# with a tab, a quote or a backslash even with core.quotePath=false). Never from where the job's
+# checkout left its origin's refactor/engine-v2, which may be behind the base the push is from. The
+# list is the gate's (a push tier without one is refused): an empty list changed no file.
 exec_changed() {
-  local base
-  base=$(git merge-base HEAD origin/refactor/engine-v2 2>/dev/null) || return 0
-  ! git diff --quiet "$base" -- crates/nrese-exec ||
-    [ -n "$(git ls-files --others --exclude-standard -- crates/nrese-exec)" ]
+  local file
+  for file in "$@"; do
+    case $file in crates/nrese-exec/* | \"crates/nrese-exec/*) return 0 ;; esac
+  done
+  return 1
 }
 
 # The files a commit or push changes. A merge commit: a file the same as on one side was
@@ -966,7 +969,11 @@ case "$mode" in
       echo "check.sh push on a build host needs the gate's file list (NRESE_FILES_FROM): not run" >&2
       exit 2
     fi
-    mapfile -t files < "$NRESE_FILES_FROM"
+    # A list it can't read is no list: an empty one would skip every step a file asks for. Read whole
+    # first (a directory opens, then fails to read; mapfile would take that for no file).
+    list_text=$(cat -- "$NRESE_FILES_FROM") ||
+      { echo "check.sh push: the gate's file list ($NRESE_FILES_FROM) can't be read: not run" >&2; exit 2; }
+    mapfile -t files < <(printf '%s' "$list_text")
     mapfile -t changed < <(changed_crates "${files[@]}")
     mapfile -t dependents < <([ ${#changed[@]} -gt 0 ] && dependents_of "${changed[@]}")
     echo "=== changed: ${changed[*]:-none}; depending on them: ${dependents[*]:-none}"
@@ -985,7 +992,7 @@ case "$mode" in
     fi
     # nrese-exec's unsafe primitives under Miri (scripts/miri.sh), and its doc tests: the
     # compile-fail rows that keep their misuse unwritable (a settled region grows).
-    if exec_changed; then
+    if exec_changed "${files[@]}"; then
       step miri bash scripts/miri.sh
       step "doc tests (nrese-exec)" "$guarded" test --locked --doc -p nrese-exec
     fi
@@ -1122,15 +1129,17 @@ case "$mode" in
     #   counted: a key over a property that isn't simple (outside the references' OWL 2 DL), cases where
     #   the references split, on a row or a key control (neither is an oracle then), or give no answer,
     #   writes the store declines as undecided.
-    # Budget: 20 minutes, a cold build included (3,000 cases took 7 min, the release build 6); both blocks
-    # end within 30 minutes of the first, their cleanup included, or fail.
+    # Budget, each block its own end, their cleanup included, or it fails: the fixed block within 30
+    # minutes of the start, the fresh block within 45. Measured over the fourteen runs of 3 to 7 Dec 2026
+    # on its host: the fixed block, a cold release build included, 741 to 1,175 s, 1,345 s under a
+    # presence cap; the fresh block 215 to 528 s; both 995 to 1,542 s, about 1,765 s capped.
     out=${FLEET_OUT:-$(mktemp -d)}/outside
     mkdir -p "$out" || exit 2
-    outside_by=$((SECONDS + 1800))
+    began=$SECONDS
     first=$(printf '%s %s' "$(git rev-parse HEAD)" "$(date -u +%F)" | sha256sum | cut -c1-6)
     first=$((5000 + 1000 * (16#$first % 1000000)))
-    step "outside (fixed seeds)" outside_block fixed 0 2000
-    step "outside (fresh seeds)" outside_block fresh "$first" 1000
+    step "outside (fixed seeds)" outside_block fixed 0 2000 $((began + 1800))
+    step "outside (fresh seeds)" outside_block fresh "$first" 1000 $((began + 2700))
     step "outside counts" python scripts/lib/outside-counts.py "$out" 2000 "$first" 1000
     ;;
   all)

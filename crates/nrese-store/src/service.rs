@@ -667,6 +667,8 @@ impl StoreService {
         // Read once; both constructors take the same limit.
         let defaults = EngineConfig {
             max_triple_term_depth: config.max_triple_term_depth,
+            // A replica's content comes only from its primary's log, from the open on.
+            replica: config.replica,
             ..EngineConfig::default()
         };
         let engine = match config.mode {
@@ -1804,6 +1806,7 @@ impl StoreService {
         &self,
         publication: Option<&RecordPublication>,
     ) -> StoreResult<u64> {
+        self.refuse_on_replica()?;
         let mut rematerialisation = self.engine.rematerialisation();
         self.forget_marker(rematerialisation.writer())?;
         #[cfg(test)]
@@ -2755,19 +2758,38 @@ impl StoreService {
         };
         #[cfg(test)]
         hooks::run(&hooks::AFTER_DECIDED);
+        // EXPLAIN runs the query, so it asks for the answers the query asks for, and exact
+        // answers are refused where the query refuses them, before anything runs
+        // ([`Self::run_reporting_whole`]): through the bounds by `answer`, whose decision the
+        // explanation then reports, and past them by `refuse_exact`. Other answers are
+        // decided after the run.
+        let dl_mode = self.dl_mode(prepared, &base);
+        let decide = |mode| -> StoreResult<(Claim, crate::dl::DlDetail)> {
+            use crate::dl::query::Outcome;
+            Ok(
+                match answer(self, at, prepared, cancellation, &memory, mode, None)? {
+                    Outcome::Answers(_, status, detail) | Outcome::Stream(status, _, detail) => {
+                        (status, detail)
+                    }
+                },
+            )
+        };
+        let exact = match dl_mode {
+            Some(mode @ crate::DlAnswers::Exact) => Some(decide(mode)?),
+            _ => None,
+        };
+        if dl_mode.is_none() && prepared.inference_scope.is_none() {
+            self.refuse_exact(prepared, &base, || {
+                self.status_outside_dl(prepared, None, at, None)
+            })?;
+        }
         let mut explanation =
             explain_prepared(&snapshot, prepared, &self.settings, cancellation, &memory)?;
         self.certify_ql(explanation.ql.as_mut(), prepared, &snapshot);
-        let claim = if let Some(mode) = self.dl_mode(prepared, &base) {
-            // The status as the query would answer, never failing for it.
-            let mode = match mode {
-                crate::DlAnswers::Exact => crate::DlAnswers::CertainWhereComplete,
-                other => other,
-            };
-            let answered = answer(self, at, prepared, cancellation, &memory, mode, None)?;
-            let (status, detail) = match answered {
-                crate::dl::query::Outcome::Answers(_, status, detail)
-                | crate::dl::query::Outcome::Stream(status, _, detail) => (status, detail),
+        let claim = if let Some(mode) = dl_mode {
+            let (status, detail) = match exact {
+                Some(decided) => decided,
+                None => decide(mode)?,
             };
             explanation.decided_by = detail.paths;
             explanation.candidates = Some(nrese_sparql::Candidates {
@@ -3399,6 +3421,12 @@ impl StoreService {
             })
     }
 
+    /// The latest revision and what that version holds: a replica checks it against its
+    /// primary's at the same revision ([`nrese_engine::LogBatch::counts`]).
+    pub fn replication_counts(&self) -> (u64, nrese_engine::LogCounts) {
+        self.engine.log_counts()
+    }
+
     /// Applies a primary's records on this store, a read replica: each becomes a commit
     /// with the primary's revision ([`nrese_engine::Engine::apply_log`]). Returns the
     /// revision reached. Support graph sets start afresh (the records don't say what they
@@ -3493,6 +3521,7 @@ impl StoreService {
         command: &MutationCommand,
         requester: &crate::Requester,
     ) -> StoreResult<MutationCommitReport> {
+        self.refuse_on_replica()?;
         let mut tx = self.engine.transaction();
         let receipt = self.ungated_receipt();
         let withheld = self.invalidate_held(
@@ -3561,12 +3590,22 @@ impl StoreService {
         self.config.check_bulk_load()
     }
 
+    /// Refuses a local change of a read replica's content ([`StoreConfig::replica`]), asked
+    /// first ([`EngineError::ReplicaWrite`]).
+    pub(crate) fn refuse_on_replica(&self) -> StoreResult<()> {
+        match self.config.replica {
+            true => Err(crate::StoreError::Engine(EngineError::ReplicaWrite)),
+            false => Ok(()),
+        }
+    }
+
     /// [`Self::bulk_load`], reporting to `progress` and stopping when it is cancelled.
     pub fn bulk_load_with(
         &self,
         request: &BulkLoadRequest,
         progress: &crate::LoadProgress,
     ) -> StoreResult<BulkLoadReport> {
+        self.refuse_on_replica()?;
         let run = progress.begin();
         self.check_bulk_load()?;
         #[cfg(feature = "fault-points")]
@@ -3665,7 +3704,8 @@ impl StoreService {
 
     /// Why the statement `subject predicate object` holds under `program`: a derivation of
     /// it from asserted statements, the statement first ([`crate::reasoning::explain_fact`]).
-    /// `None` if it doesn't hold (or no derivation was found within the budget).
+    /// `None` if it doesn't hold; [`StoreError::Incomplete`] if it holds and the search found
+    /// no derivation within its limits.
     ///
     /// Requires a grant to read every graph.
     pub fn explain_statement(
@@ -3688,13 +3728,30 @@ impl StoreService {
         let snapshot = self.explanation_snapshot();
         let envelope = self.explanation_envelope();
         self.view_of(&snapshot, None, &envelope, None)?;
+        let regime = nrese_sparql::Regime::of_ruleset(&program.name());
         let program = self.bound_program(&snapshot, self.program(program))?;
         let Some(fact) = Self::fact_of(&snapshot, statement) else {
             return Ok(None);
         };
-        self.proof_within(|stop| {
+        let found = self.proof_within(|stop| {
             nrese_reasoner::engine::explain_fact_until(&program, &snapshot, fact, None, stop)
-        })
+        })?;
+        let Some(Err(exhausted)) = found else {
+            return Ok(found.and_then(Result::ok));
+        };
+        let mut status = nrese_sparql::Completeness::under(regime);
+        status.incomplete("rules", exhausted.to_string());
+        let claim = self.assess(
+            Revision::Committed(&snapshot),
+            Evidence::Service {
+                status,
+                verdict: None,
+            },
+        );
+        Err(StoreError::Incomplete(Box::new(crate::IncompleteAnswer {
+            status: claim,
+            unresolved: Vec::new(),
+        })))
     }
 
     /// The justifications of the statement `subject predicate object` under `program`:
@@ -3923,8 +3980,12 @@ impl StoreService {
     }
 
     /// The closure's size with equality replicated and over representatives, for
-    /// `program` on the asserted data, or an explicit diagnostic if stopped.
+    /// `program` on the asserted data, or an explicit diagnostic if stopped. A read replica
+    /// doesn't compute it: the report is available on its primary.
     pub fn equality_report(&self, program: impl Into<nrese_reasoner::RuleProgram>) -> String {
+        if self.config.replica {
+            return "equality: not computed on a read replica; the report is available on its primary".to_owned();
+        }
         let memory = self.memory_stop();
         let (stop, room) = (|| memory.exceeded(), || memory.room());
         let operation = nrese_reasoner::eval::OperationStop::new(&stop).within(&room);
@@ -3989,6 +4050,7 @@ impl StoreService {
         stop: nrese_reasoner::eval::Stop<'_>,
         publication: Option<&RecordPublication>,
     ) -> StoreResult<crate::reasoning::MaterialisationReport> {
+        self.refuse_on_replica()?;
         let rules = &self.program(program.into());
         let started = std::time::Instant::now();
         let mut rematerialisation = self.engine.rematerialisation();

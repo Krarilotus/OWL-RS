@@ -47,14 +47,17 @@ fn write(term: TermRef<'_>, depth: usize, out: &mut String) {
 mod tests {
     use std::sync::Arc;
 
-    use nrese_engine::{Engine, EngineConfig, QuadPattern};
-    use nrese_owl::QlTerms;
+    use nrese_engine::{Engine, EngineConfig, QuadPattern, TermId, TermKind};
+    use nrese_owl::{QlTerms, Statement};
     use nrese_rdf::{BlankNode, Literal, NamedNode, NamedNodeRef, Term, Triple};
     use nrese_rdf_io::{RdfFormat, RdfParser};
     use nrese_sparql_syntax::SparqlParser;
 
     use super::{DEEPER, TEXT_DEPTH, reader_text};
-    use crate::ql::{Closure, QlRewriting, SnapshotTerms, read_schema, schema_statements};
+    use crate::ql::{
+        Closure, Limits, OWL, QlRewriting, SnapshotTerms, compile, iri, is_stand_in, read_schema,
+        schema_statements,
+    };
     use crate::{QueryOptions, plan_query};
 
     /// Spec (the renderer's depth bound): a triple term is told whole to `TEXT_DEPTH` levels,
@@ -156,6 +159,94 @@ mod tests {
             SnapshotTerms(&snapshot).text(u64::MAX - 1),
             None,
             "an unknown id"
+        );
+    }
+
+    /// Spec (one text in two crates): a term the store can't give back is told as `UNREADABLE`
+    /// both where the read keys it and where a reason prints it, whatever kind its id is
+    /// tagged with; so which of two tied diagnostics a reason names, and its text, doesn't
+    /// follow the order of the terms' ids. Two lists without a rest, one headed by a blank
+    /// node of the store and one by an id tagged as a blank node that the store can't decode,
+    /// in both placements: a query's reasons are the same text.
+    #[test]
+    fn a_term_the_store_cant_give_back_is_told_alike_in_every_id_order() {
+        let data = "<http://example.org/U1> <http://www.w3.org/2002/07/owl#unionOf> _:h1 .\n\
+             _:h1 <http://www.w3.org/1999/02/22-rdf-syntax-ns#first> <http://example.org/A> .\n\
+             <http://example.org/U2> <http://www.w3.org/2002/07/owl#unionOf> _:h2 .\n\
+             _:h2 <http://www.w3.org/1999/02/22-rdf-syntax-ns#first> <http://example.org/B> .\n\
+             <http://example.org/x> a <http://example.org/C> .";
+        let engine = Engine::new(EngineConfig::default()).unwrap();
+        let mut tx = engine.transaction();
+        for quad in RdfParser::from_format(RdfFormat::Turtle).for_slice(data.as_bytes()) {
+            tx.insert(quad.unwrap().as_ref());
+        }
+        tx.commit().unwrap();
+        let snapshot = engine.snapshot();
+        let statements = schema_statements(&snapshot, &|_| true);
+        let union_of = iri(&snapshot, OWL, "unionOf").unwrap().raw();
+        let head = |class: &str| {
+            let class = snapshot
+                .lookup(NamedNodeRef::new_unchecked(class).into())
+                .unwrap()
+                .raw();
+            (statements.iter())
+                .find(|s| s.triple[0] == class && s.triple[1] == union_of)
+                .unwrap()
+                .triple[2]
+        };
+        let heads = [head("http://example.org/U1"), head("http://example.org/U2")];
+        // Tagged as a blank node, past every term the dictionary holds and below the
+        // stand-in individuals' ids: no term of the store.
+        let unreadable = TermId::kind_range(TermKind::BlankNode).1.raw() - (1 << 33);
+        assert!(snapshot.decode(TermId::from_raw(unreadable)).is_none());
+        assert!(!is_stand_in(unreadable));
+        let thing = iri(&snapshot, OWL, "Thing").map(TermId::raw);
+        let query = SparqlParser::new()
+            .parse_query("SELECT ?x WHERE { ?x a <http://example.org/C> }")
+            .unwrap();
+        let nrese_sparql_syntax::Query::Select { pattern, .. } = query else {
+            unreachable!("a SELECT")
+        };
+        let reasons = |replaced: u64| {
+            let statements: Vec<Statement> = (statements.iter())
+                .map(|&s| {
+                    let mut s = s;
+                    for t in &mut s.triple {
+                        if *t == replaced {
+                            *t = unreadable;
+                        }
+                    }
+                    s
+                })
+                .collect();
+            let tbox = compile(
+                &snapshot,
+                &statements,
+                Closure { lists: true },
+                thing,
+                false,
+            );
+            let (_, report) = crate::native::ql::rewrite_query(
+                &pattern,
+                &tbox,
+                &snapshot,
+                &Limits::default(),
+                None,
+                false,
+                None,
+                None,
+                None,
+            );
+            (report.completeness.reasons.iter())
+                .map(|r| r.text.clone())
+                .collect::<Vec<_>>()
+        };
+        let [first, second] = heads.map(reasons);
+        assert_eq!(first, second);
+        assert!(
+            (first.iter())
+                .any(|r| r.contains(nrese_owl::UNREADABLE) || r.contains(nrese_owl::BLANK_NODE)),
+            "no reason names a list's head: {first:?}"
         );
     }
 }

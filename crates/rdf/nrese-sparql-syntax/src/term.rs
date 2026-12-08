@@ -5,7 +5,7 @@ use std::fmt;
 
 pub use nrese_rdf::{BlankNode, Literal, NamedNode, NamedOrBlankNode, Term, Triple, Variable};
 
-use crate::writer::{fmt_iri, fmt_literal, fmt_term, fmt_variable};
+use crate::writer::{fmt_excerpt, fmt_iri, fmt_literal, fmt_term, fmt_variable};
 
 /// A term without blank nodes or variables: a `VALUES` value, or part of `DELETE DATA`.
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
@@ -126,6 +126,19 @@ impl From<NamedNode> for GraphName {
     }
 }
 
+impl TryFrom<GraphNamePattern> for GraphName {
+    type Error = NotData;
+
+    /// The graph of a quad of data: an IRI or the default graph, never a variable.
+    fn try_from(name: GraphNamePattern) -> Result<Self, NotData> {
+        match name {
+            GraphNamePattern::NamedNode(n) => Ok(n.into()),
+            GraphNamePattern::DefaultGraph => Ok(Self::DefaultGraph),
+            GraphNamePattern::Variable(v) => Err(NotData::Variable(QuadPlace::Graph, Some(v))),
+        }
+    }
+}
+
 /// A quad of `INSERT DATA`: blank nodes allowed, variables not.
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
 pub struct Quad {
@@ -153,27 +166,93 @@ impl fmt::Display for Quad {
 }
 
 impl TryFrom<QuadPattern> for Quad {
-    type Error = ();
+    type Error = NotData;
 
-    /// Fails on variables.
-    fn try_from(quad: QuadPattern) -> Result<Self, ()> {
+    /// Fails on variables, and on a subject that is neither an IRI nor a blank node.
+    fn try_from(quad: QuadPattern) -> Result<Self, NotData> {
         Ok(Self {
             subject: match quad.subject {
                 TermPattern::NamedNode(n) => n.into(),
                 TermPattern::BlankNode(b) => b.into(),
-                _ => return Err(()),
+                TermPattern::Literal(l) => return Err(NotData::LiteralSubject(l)),
+                TermPattern::Triple(_) => return Err(NotData::TripleTermSubject),
+                TermPattern::Variable(v) => {
+                    return Err(NotData::Variable(QuadPlace::Subject, Some(v)));
+                }
             },
             predicate: match quad.predicate {
                 NamedNodePattern::NamedNode(n) => n,
-                NamedNodePattern::Variable(_) => return Err(()),
+                NamedNodePattern::Variable(v) => {
+                    return Err(NotData::Variable(QuadPlace::Predicate, Some(v)));
+                }
             },
-            object: quad.object.try_into()?,
-            graph_name: match quad.graph_name {
-                GraphNamePattern::NamedNode(n) => n.into(),
-                GraphNamePattern::DefaultGraph => GraphName::DefaultGraph,
-                GraphNamePattern::Variable(_) => return Err(()),
+            object: match quad.object {
+                TermPattern::Variable(v) => {
+                    return Err(NotData::Variable(QuadPlace::Object, Some(v)));
+                }
+                object => Term::try_from(object)
+                    .map_err(|()| NotData::Variable(QuadPlace::Object, None))?,
             },
+            graph_name: GraphName::try_from(quad.graph_name)?,
         })
+    }
+}
+
+/// A place in a quad.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum QuadPlace {
+    Subject,
+    Predicate,
+    Object,
+    Graph,
+}
+
+impl fmt::Display for QuadPlace {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Subject => "a subject",
+            Self::Predicate => "a predicate",
+            Self::Object => "an object",
+            Self::Graph => "a graph name",
+        })
+    }
+}
+
+/// The most bytes of a refused term [`NotData`] prints: a term can be as long as the request,
+/// and an error names it by an excerpt of this size (cut on a character boundary and marked
+/// with `…`), enough to find it in the request.
+pub const REFUSED_TERM_BYTES: usize = 200;
+
+/// What keeps a quad pattern from being a quad of data, and its place. It prints as what
+/// the data can't hold, the term as an excerpt of at most [`REFUSED_TERM_BYTES`]: "the
+/// literal \"x\" as a subject".
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum NotData {
+    /// A variable; `None` for one inside a triple term.
+    Variable(QuadPlace, Option<Variable>),
+    LiteralSubject(Literal),
+    TripleTermSubject,
+    /// A blank node (inside a triple term too), which `DELETE DATA` can't hold.
+    BlankNode(QuadPlace),
+}
+
+impl fmt::Display for NotData {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Variable(place, Some(v)) => {
+                f.write_str("the variable ")?;
+                fmt_excerpt(f, REFUSED_TERM_BYTES, |f| fmt_variable(v, f))?;
+                write!(f, " as {place}")
+            }
+            Self::Variable(place, None) => write!(f, "a variable in a triple term as {place}"),
+            Self::LiteralSubject(l) => {
+                f.write_str("the literal ")?;
+                fmt_excerpt(f, REFUSED_TERM_BYTES, |f| fmt_literal(l, f))?;
+                f.write_str(" as a subject")
+            }
+            Self::TripleTermSubject => f.write_str("a triple term as a subject"),
+            Self::BlankNode(place) => write!(f, "a blank node as {place}"),
+        }
     }
 }
 
@@ -202,17 +281,20 @@ impl fmt::Display for GroundQuad {
 }
 
 impl TryFrom<Quad> for GroundQuad {
-    type Error = ();
+    type Error = NotData;
 
     /// Fails on blank nodes.
-    fn try_from(quad: Quad) -> Result<Self, ()> {
+    fn try_from(quad: Quad) -> Result<Self, NotData> {
         Ok(Self {
             subject: match quad.subject {
                 NamedOrBlankNode::NamedNode(n) => n,
-                NamedOrBlankNode::BlankNode(_) => return Err(()),
+                NamedOrBlankNode::BlankNode(_) => {
+                    return Err(NotData::BlankNode(QuadPlace::Subject));
+                }
             },
             predicate: quad.predicate,
-            object: quad.object.try_into()?,
+            object: GroundTerm::try_from(quad.object)
+                .map_err(|()| NotData::BlankNode(QuadPlace::Object))?,
             graph_name: quad.graph_name,
         })
     }

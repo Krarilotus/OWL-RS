@@ -54,7 +54,8 @@ BEGIN {
     allow["main.rs|let _ = std::thread::Builder::new().spawn(move || {"] = "shutdown deadline log"
     allow["replication.rs|let task = tokio::spawn(async move {"] = "replication client"
     allow["replication.rs|tokio::spawn(async move {"] = "replication tests"
-    count["replication.rs|tokio::spawn(async move {"] = 2
+    count["replication.rs|tokio::spawn(async move {"] = 3
+    allow["replication.rs|let set = std::thread::spawn(move || drop(setter.diverge(\"a reason\".to_owned())));"] = "replication tests (verdict read while it is set)"
     allow["ai/service.rs|tokio::spawn(async move {"] = "suggestion tasks"
     count["ai/service.rs|tokio::spawn(async move {"] = 2
     allow["auth/oidc_introspection.rs|tokio::spawn(async move {"] = "OIDC tests"

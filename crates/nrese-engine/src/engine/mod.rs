@@ -74,7 +74,7 @@ pub use corpora::{CorpusTuning, DEFAULT_READER_CORPUS_BYTES, TextCorpusStats};
 pub use equality::Classes as EqualityClasses;
 pub use pending_traits::{PendingView, PendingWrite};
 pub use private::PrivateTransaction;
-pub use replication::{Applied, LogBatch, LogExpectation};
+pub use replication::{Applied, LogBatch, LogCounts, LogExpectation};
 pub use snapshot::{
     Admission, Count, CountedSnapshot, GroupCounts, HeavyGroups, InferredMask, InferredSubset,
     OwnState, ProbeCursor, ScanColumns, SearchRefused, Seek, SharedState, Snapshot,
@@ -109,6 +109,16 @@ fn on_the_pool(instead: &str) -> ! {
     )
 }
 
+/// The infallible bulk forms' answer to a refusal: a read replica's
+/// ([`EngineError::ReplicaWrite`], the caller's error), or the pool's ([`on_the_pool`]).
+#[cold]
+fn refused(error: EngineError, instead: &str) -> ! {
+    match error {
+        EngineError::ReplicaWrite => panic!("{error}: use Engine::{instead}"),
+        _ => on_the_pool(instead),
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct EngineConfig {
     pub compaction: CompactionPolicy,
@@ -125,6 +135,10 @@ pub struct EngineConfig {
     /// The deepest a triple term this engine stores may nest: at most
     /// [`nrese_rdf::MAX_TRIPLE_TERM_DEPTH`], the default; a store's setting may only lower it.
     pub max_triple_term_depth: usize,
+    /// A read replica's engine: its content comes only from its primary's log
+    /// ([`Engine::apply_log`]). Local content is refused ([`EngineError::ReplicaWrite`]): a
+    /// transaction's commit, a bulk load, a rematerialisation and new system vocabulary.
+    pub replica: bool,
 }
 
 impl Default for EngineConfig {
@@ -135,6 +149,7 @@ impl Default for EngineConfig {
             durability: DurabilityConfig::default(),
             admission: None,
             max_triple_term_depth: nrese_rdf::MAX_TRIPLE_TERM_DEPTH,
+            replica: false,
         }
     }
 }
@@ -1046,9 +1061,23 @@ struct Inner {
     shared: Arc<Shared>,
     writer: Mutex<()>,
     worker: Option<Worker>,
+    /// [`EngineConfig::replica`], set at the build and never changed. Atomic only for its
+    /// layout: a type without a niche goes after the writer slot, so no field before it
+    /// moves.
+    replica: AtomicBool,
 }
 
 impl Inner {
+    /// Refuses local content on a read replica's engine ([`EngineConfig::replica`]): asked
+    /// where a commit, bulk load or rematerialisation starts and where system vocabulary is
+    /// asked for ([`EngineConfig::replica`] says what each leaves untouched).
+    fn refuse_local_content(&self) -> EngineResult<()> {
+        match self.replica.load(Ordering::Relaxed) {
+            true => Err(EngineError::ReplicaWrite),
+            false => Ok(()),
+        }
+    }
+
     /// Post-commit maintenance: bounded inline compaction, background requests for the rest.
     fn after_commit(&self, wal_bytes_since_checkpoint: u64) {
         let shared = &self.shared;
@@ -1168,6 +1197,7 @@ impl Engine {
                 shared,
                 writer: Mutex::new(()),
                 worker,
+                replica: AtomicBool::new(config.replica),
             }),
         })
     }
@@ -1269,7 +1299,8 @@ impl Engine {
     }
 
     /// Starts a transaction, waiting for the writer slot. Dropping it without
-    /// [`commit`](Transaction::commit) aborts it.
+    /// [`commit`](Transaction::commit) aborts it. On a read replica's engine its commit is
+    /// refused ([`EngineError::ReplicaWrite`]).
     ///
     /// Contract (here, for [`Self::bulk_load`] and for [`Self::rematerialisation`]): a Rayon
     /// pool thread never waits for the writer slot, whose holder runs parallel work on its
@@ -1322,11 +1353,13 @@ impl Engine {
     /// `clippy.toml` (dictionary lifecycle V1); a request's terms go through
     /// [`Self::speculative_over`]'s private vocabulary instead.
     ///
-    /// Never refused today: the result is the contract for an engine that may not append.
+    /// Refused on a read replica's engine ([`EngineError::ReplicaWrite`]), nothing interned:
+    /// its dictionary takes only its primary's entries.
     pub fn intern_system_vocabulary<'t>(
         &self,
         terms: impl IntoIterator<Item = nrese_rdf::TermRef<'t>>,
     ) -> EngineResult<Vec<TermId>> {
+        self.inner.refuse_local_content()?;
         let dictionary = &self.inner.shared.dictionary;
         Ok(terms
             .into_iter()
@@ -1347,29 +1380,36 @@ impl Engine {
     }
 
     /// Starts a bulk load, waiting for the writer slot. See [`BulkLoad`]; on a Rayon pool
-    /// thread, the contract of [`Self::transaction`].
+    /// thread, the contract of [`Self::transaction`]. Invariant: not on a read replica's
+    /// engine, where it panics ([`Self::try_bulk_load`] refuses).
     pub fn bulk_load(&self, mode: BulkMode) -> BulkLoad<'_> {
         self.try_bulk_load(mode)
-            .unwrap_or_else(|_| on_the_pool("try_bulk_load"))
+            .unwrap_or_else(|error| refused(error, "try_bulk_load"))
     }
 
     /// [`Self::bulk_load`], or [`EngineError::SlotBusy`] on a Rayon pool thread while the
-    /// writer slot is held.
+    /// writer slot is held. Refused on a read replica's engine
+    /// ([`EngineError::ReplicaWrite`]) before anything is read, interned or spilled.
     pub fn try_bulk_load(&self, mode: BulkMode) -> EngineResult<BulkLoad<'_>> {
+        self.inner.refuse_local_content()?;
         let slot = admit(&self.inner.writer, "writer")?;
         Ok(BulkLoad::new(&self.inner, slot, mode))
     }
 
     /// Starts replacing the inferred stack, waiting for the writer slot. See
     /// [`Rematerialisation`]; on a Rayon pool thread, the contract of [`Self::transaction`].
+    /// Invariant: not on a read replica's engine, where it panics
+    /// ([`Self::try_rematerialisation`] refuses).
     pub fn rematerialisation(&self) -> Rematerialisation<'_> {
         self.try_rematerialisation()
-            .unwrap_or_else(|_| on_the_pool("try_rematerialisation"))
+            .unwrap_or_else(|error| refused(error, "try_rematerialisation"))
     }
 
     /// [`Self::rematerialisation`], or [`EngineError::SlotBusy`] on a Rayon pool thread while
-    /// the writer slot is held.
+    /// the writer slot is held. Refused on a read replica's engine
+    /// ([`EngineError::ReplicaWrite`]) before anything is interned, computed or written.
     pub fn try_rematerialisation(&self) -> EngineResult<Rematerialisation<'_>> {
+        self.inner.refuse_local_content()?;
         let slot = admit(&self.inner.writer, "writer")?;
         Ok(Rematerialisation::new(&self.inner, slot))
     }

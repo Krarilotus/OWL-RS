@@ -79,7 +79,7 @@ KEYS = {
     "name", "area", "what", "group", "workload", "tier", "levels", "est_min", "needs", "scenario",
     # what NRESE computes and on what
     "semantics", "data", "data_alt", "extra", "setup", "queries", "tool", "args", "env", "repeat", "sweep",
-    "tool_loads", "page_cache", "timeout_s", "cap_gb", "metric", "counters",
+    "tool_loads", "fresh_scratch", "page_cache", "timeout_s", "cap_gb", "metric", "counters",
     # what a right answer and the right route are
     "check", "pinned", "route", "expect", "reference", "outcome", "known", "frontier",
     # the comparators
@@ -159,6 +159,9 @@ def problems(cases: list[dict], systems: dict, workloads: dict | None = None,
             if c["data"][len("volume:"):] not in datasets:
                 out.append(f"{where}: a full-level case reads a frozen dataset: {c['data']} isn't in "
                            "benches/datasets.toml")
+        if "fresh_scratch" in c and (c["fresh_scratch"] is not True or "setup" in c):
+            out.append(f"{where}: fresh_scratch is true or left out, and never beside a setup (which every "
+                       "process after the first would find removed)")
         if c.get("outcome", "ok") != "ok" and not c.get("known"):
             out.append(f"{where}: an expected outcome ({c['outcome']}) names its issue in `known`")
         compared = set()

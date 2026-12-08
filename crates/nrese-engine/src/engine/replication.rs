@@ -79,6 +79,31 @@ pub struct LogBatch {
     /// That version's reading ([`Engine::equality`]): `Some` where its rows are stored over
     /// representatives. For the server to read; no frame or header carries it.
     pub equality: Option<crate::TermId>,
+    /// What the version at `latest` holds: a replica that has applied up to `latest` checks
+    /// its own against it ([`Engine::log_counts`]).
+    pub counts: LogCounts,
+}
+
+/// What a version holds, counted: its asserted and inferred statements and the dictionary
+/// entries it covers. A replica checks its own against its primary's at the same revision.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct LogCounts {
+    /// Asserted statements.
+    pub quads: u64,
+    /// Inferred statements.
+    pub inferred: u64,
+    /// Dictionary entries the version covers.
+    pub terms: u64,
+}
+
+impl LogCounts {
+    fn of(version: &super::Version) -> Self {
+        Self {
+            quads: version.asserted.len(),
+            inferred: version.inferred.len(),
+            terms: version.dictionary_len,
+        }
+    }
 }
 
 impl LogBatch {
@@ -88,17 +113,22 @@ impl LogBatch {
             after,
             records: self.records as u64,
             last: self.last,
+            terms: (self.last == self.latest).then_some(self.counts.terms),
         }
     }
 }
 
 /// What a log answer says it carries ([`Engine::apply_log`]): the records after revision
-/// `after`, `records` of them, the last at revision `last` (`after` without records).
+/// `after`, `records` of them, the last at revision `last` (`after` without records); and,
+/// where the answer reaches its primary's latest revision and says so, `terms`: the
+/// dictionary entries that version covers ([`LogCounts::terms`]), where its last record's
+/// end. `None` where it says nothing of them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LogExpectation {
     pub after: u64,
     pub records: u64,
     pub last: u64,
+    pub terms: Option<u64>,
 }
 
 /// What [`Engine::apply_log`] did: the revision it reached, and whether it stopped before
@@ -110,6 +140,13 @@ pub struct Applied {
 }
 
 impl Engine {
+    /// The latest revision and what that version holds, from one version: a replica's side
+    /// of [`LogBatch::counts`].
+    pub fn log_counts(&self) -> (u64, LogCounts) {
+        let version = self.inner.shared.versions.load();
+        (version.revision, LogCounts::of(&version))
+    }
+
     /// The committed records after revision `after`, from the write-ahead log and its
     /// archive, as encoded frames: at least one record if there is any, then more while
     /// they fit in `max_bytes`. Empty when `after` is the latest revision.
@@ -130,6 +167,7 @@ impl Engine {
             last: after,
             latest,
             equality: version.reading,
+            counts: LogCounts::of(&version),
             ..LogBatch::default()
         };
         if after >= latest {
@@ -188,12 +226,18 @@ impl Engine {
     /// revision are skipped, as an answer applied twice); the frames are complete records,
     /// nothing else; their revisions are exactly `after + 1 ..= last`, `records` of them;
     /// their dictionary entries follow on from each other; their commit times are ones a
-    /// store keeps (`crate::durability::check_commit_time`). Then the batch's dictionary
-    /// entries are restored at once, all or none, each checked under that lock as
-    /// `Dictionary::restore_key` takes one (continuing this dictionary; a speculative
-    /// transaction may have interned meanwhile). Anything else is refused
-    /// ([`EngineError::Corruption`]) with the engine as it was: the replica starts again
-    /// from an image. Then the records are published one by one. `stop` is checked before each:
+    /// store keeps (`crate::durability::check_commit_time`); where it says what the version
+    /// it reaches covers, its last record ends the dictionary there; its dictionary keys pass
+    /// every check that doesn't depend on this engine (valid, none twice, each triple term's
+    /// references an entry's own, nesting no deeper than any term a store holds). An answer
+    /// that isn't what it says is refused ([`EngineError::Corruption`]) with the engine as it
+    /// was. Then the first record this engine doesn't have must start the dictionary where
+    /// its published version ends: an answer that doesn't is refused
+    /// ([`EngineError::LogMismatch`]) with the engine as it was, and the replica starts again
+    /// from an image. Then the batch's dictionary entries are restored at once, all or none,
+    /// each checked as `Dictionary::restore_key` takes one (an entry this dictionary holds
+    /// must be the same key; refused as corruption, the engine as it was). Then the records
+    /// are published one by one. `stop` is checked before each:
     /// once it stops, no further record is published ([`Applied::stopped`]). A local
     /// failure on a record (the log's write) leaves the records before it published. On a
     /// poisoned log every answer is refused ([`EngineError::WalPoisoned`]), an empty one too.
@@ -235,15 +279,28 @@ impl Engine {
         let Some(first) = records.first() else {
             return Ok(applied);
         };
-        // What the published version covers: entries past it (a stopped batch's tail, a
-        // speculative transaction's terms) are in memory but not published, and stay so
-        // until a record that holds them is.
+        // Every check of the keys that doesn't depend on this engine, before the boundary: an
+        // answer that isn't what it says is never a mismatch.
+        crate::term::dictionary::check_logged_keys(first.dictionary_start, &keys)?;
+        // What the published version covers: entries past it (a stopped batch's tail) are in
+        // memory but not published, and stay so until a record that holds them is.
         let mut published = shared.versions.load().dictionary_len;
+        // Records this engine already has (an answer applied again) are skipped; the first
+        // it hasn't starts the dictionary where its published version ends, or the answer
+        // doesn't continue this engine: its mismatch with its primary.
+        let reached = applied.revision;
+        if let Some(next) = records.iter().find(|record| record.revision > reached)
+            && next.dictionary_start != published
+        {
+            return Err(EngineError::LogMismatch(format!(
+                "record {} starts the dictionary at {}, this engine's published dictionary \
+                 ends at {published}",
+                next.revision, next.dictionary_start
+            )));
+        }
         shared
             .dictionary
             .restore_keys_checked(first.dictionary_start, &keys)?;
-        // Records this engine already has (an answer applied again) are skipped.
-        let reached = applied.revision;
         for record in records.iter().filter(|record| record.revision > reached) {
             #[cfg(test)]
             tests::before_record(record.revision);
@@ -346,6 +403,17 @@ impl Engine {
                 return refuse(format!(
                     "record {} starts the dictionary at {}, the record before ends at {ends}",
                     pair[1].revision, pair[1].dictionary_start
+                ));
+            }
+        }
+        // Where the answer says what its primary's latest version covers, its last record
+        // ends the dictionary there.
+        if let (Some(terms), Some(record)) = (expected.terms, records.last()) {
+            let ends = record.dictionary_start + record.keys.len() as u64;
+            if ends != terms {
+                return refuse(format!(
+                    "ends the dictionary at {ends}, its answer says the version it reaches \
+                     covers {terms} entries"
                 ));
             }
         }
@@ -614,8 +682,12 @@ mod tests {
         assert_eq!(reopened.stats().revision, 2);
     }
 
-    /// An answer that isn't what it says is refused before anything is published: the
-    /// replica keeps its revision and dictionary, also after a reopen.
+    /// An answer that isn't what it says is refused as such (`EngineError::Corruption`, not
+    /// a mismatch with the replica) before anything is published: the replica keeps its
+    /// revision and dictionary, also after a reopen. Its keys too: a malformed key, a key
+    /// twice, a triple term naming a later entry (its object, a triple term or not), one
+    /// naming an entry the answer holds as another kind than that entry's key (its object
+    /// or its subject), or a language-tagged key without its separator.
     /// Guard (passes before the check too): an answer that is what it says applies.
     /// Every row is checked.
     #[test]
@@ -628,14 +700,10 @@ mod tests {
             after: 1,
             records,
             last,
+            terms: None,
         };
         let mut discontinuous = decoded(&batch.frames);
         discontinuous[1].dictionary_start += 1;
-        // A record with no keys of its own, its range past the dictionary.
-        let mut keyless = decoded(&batch.frames);
-        keyless.truncate(1);
-        keyless[0].keys.clear();
-        keyless[0].dictionary_start += 1;
         // A range whose end is past u64 (start u64::MAX, one key), then a
         // keyless record starting at 0.
         let mut past_u64 = decoded(&batch.frames);
@@ -655,8 +723,74 @@ mod tests {
             after: 2,
             records: 2,
             last: 4,
+            terms: None,
         };
-        let rows: [(&str, Vec<u8>, super::LogExpectation); 8] = [
+        // The answer's keys as no log writes them: each record holds one new key.
+        let keyed = |edit: &dyn Fn(&mut [super::CommitRecord])| {
+            let mut records = decoded(&batch.frames);
+            edit(&mut records);
+            encoded(&records)
+        };
+        use crate::{TermId, TermKind};
+        let triple_of = |ids: [TermId; 3]| {
+            let mut key = Vec::new();
+            crate::term::dictionary::triple_key(ids, &mut key);
+            key
+        };
+        let iri = TermId::new(TermKind::Iri, 0);
+        let triple = |object: u64| triple_of([iri, iri, TermId::new(TermKind::Triple, object)]);
+        // Each record's key is an IRI's.
+        let start = all[0].dictionary_start;
+        let rows: [(&str, Vec<u8>, super::LogExpectation); 15] = [
+            (
+                "a term count its last record contradicts",
+                batch.frames.clone(),
+                super::LogExpectation {
+                    terms: Some(all[2].dictionary_start + all[2].keys.len() as u64 + 1),
+                    ..expect(3, 4)
+                },
+            ),
+            (
+                "a malformed key",
+                keyed(&|records| records[1].keys[0] = vec![0xff]),
+                expect(3, 4),
+            ),
+            (
+                "a key twice in the answer",
+                keyed(&|records| records[1].keys[0] = records[0].keys[0].clone()),
+                expect(3, 4),
+            ),
+            (
+                "a triple term naming a later entry",
+                keyed(&|records| records[0].keys[0] = triple(start + 2)),
+                expect(3, 4),
+            ),
+            (
+                "a triple term whose object in the answer isn't one",
+                keyed(&|records| records[1].keys[0] = triple(start)),
+                expect(3, 4),
+            ),
+            (
+                "a triple term whose subject in the answer is another kind's",
+                keyed(&|records| {
+                    records[1].keys[0] =
+                        triple_of([TermId::new(TermKind::BlankNode, start), iri, iri]);
+                }),
+                expect(3, 4),
+            ),
+            (
+                "a triple term whose object, not a triple term, names a later entry",
+                keyed(&|records| {
+                    records[0].keys[0] =
+                        triple_of([iri, iri, TermId::new(TermKind::Iri, start + 2)]);
+                }),
+                expect(3, 4),
+            ),
+            (
+                "a language-tagged key without its separator",
+                keyed(&|records| records[1].keys[0] = b"Len".to_vec()),
+                expect(3, 4),
+            ),
             (
                 "a commit time past its range after a valid record",
                 encoded(&past_time),
@@ -666,11 +800,6 @@ mod tests {
                 "a dictionary range ending past u64",
                 encoded(&past_u64),
                 expect(2, 3),
-            ),
-            (
-                "a keyless record past the dictionary's end",
-                encoded(&keyless),
-                expect(1, 2),
             ),
             (
                 "more records than it says",
@@ -742,10 +871,200 @@ mod tests {
         assert!(wrong.is_empty(), "{wrong:#?}");
     }
 
+    /// Spec: a batch that is what its answer says, but whose dictionary entries don't
+    /// continue the replica's (a range starting past its dictionary's end or before its
+    /// published end, keyless or not), is refused as a mismatch (`EngineError::LogMismatch`),
+    /// the replica's revision and dictionary as they were.
+    #[test]
+    fn a_batch_not_continuing_the_replicas_dictionary_is_a_mismatch() {
+        let (primary, image) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let batch = primary_and_image(primary.path(), image.path());
+        let first = |edit: fn(&mut super::CommitRecord)| {
+            let mut records = decoded(&batch.frames);
+            records.truncate(1);
+            edit(&mut records[0]);
+            encoded(&records)
+        };
+        let rows: [(&str, Vec<u8>); 3] = [
+            (
+                "a keyless record past the dictionary's end",
+                first(|record| {
+                    record.keys.clear();
+                    record.dictionary_start += 1;
+                }),
+            ),
+            (
+                "a keyless record before the published end",
+                first(|record| {
+                    record.keys.clear();
+                    record.dictionary_start -= 1;
+                }),
+            ),
+            (
+                "a record over an entry held",
+                first(|record| record.dictionary_start -= 1),
+            ),
+        ];
+        let expected = super::LogExpectation {
+            after: 1,
+            records: 1,
+            last: 2,
+            terms: None,
+        };
+        let stop = nrese_exec::stop::StopSource::none();
+        let mut wrong = Vec::new();
+        for (index, (row, frames)) in rows.into_iter().enumerate() {
+            let dir = primary.path().join(format!("replica-{index}"));
+            copy_dir(image.path(), &dir);
+            let replica = Engine::open(&dir, durable()).unwrap();
+            let before = (replica.stats().revision, replica.stats().dictionary.terms);
+            let result = replica.apply_log(&frames, &expected, &stop);
+            if !matches!(result, Err(EngineError::LogMismatch(_))) {
+                wrong.push(format!("{row}: {result:?}"));
+            }
+            let after = (replica.stats().revision, replica.stats().dictionary.terms);
+            if after != before {
+                wrong.push(format!("{row}: {before:?} became {after:?}"));
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
+    /// Spec: a batch whose keys aren't what a log holds is refused as such
+    /// (`EngineError::Corruption`, an error retried) also where its first record starts the
+    /// dictionary somewhere other than the replica's published end: every check of a key that
+    /// doesn't depend on the replica comes before that comparison. A malformed key, a key
+    /// twice, a triple term naming a later entry or one of another kind, a key without its
+    /// separator, a chain of triple terms within the batch nesting past the ceiling
+    /// (`nrese_rdf::MAX_TRIPLE_TERM_DEPTH`). The replica's revision and dictionary stay as
+    /// they were. Guard (passes before the change too): the same batch with its keys as the
+    /// log has them is a mismatch. Every row is checked.
+    #[test]
+    fn a_batch_with_a_malformed_key_is_corruption_where_its_boundary_differs_too() {
+        use crate::{TermId, TermKind};
+        let (primary, image) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let batch = primary_and_image(primary.path(), image.path());
+        // Every record one entry further on: the first starts past the replica's end.
+        let shifted = |edit: &dyn Fn(&mut Vec<super::CommitRecord>)| {
+            let mut records = decoded(&batch.frames);
+            for record in &mut records {
+                record.dictionary_start += 1;
+            }
+            edit(&mut records);
+            encoded(&records)
+        };
+        let start = decoded(&batch.frames)[0].dictionary_start + 1;
+        let triple_of = |ids: [TermId; 3]| {
+            let mut key = Vec::new();
+            crate::term::dictionary::triple_key(ids, &mut key);
+            key
+        };
+        let iri = TermId::new(TermKind::Iri, 0);
+        let triple = |object: u64| triple_of([iri, iri, TermId::new(TermKind::Triple, object)]);
+        // One record holding a chain of triple terms, each the next one's object: the last
+        // one deeper than the ceiling by one.
+        let deep = shifted(&|records| {
+            records.truncate(1);
+            records[0].keys = (0..=nrese_rdf::MAX_TRIPLE_TERM_DEPTH as u64)
+                .map(|at| match at {
+                    0 => triple_of([iri, iri, iri]),
+                    _ => triple(start + at - 1),
+                })
+                .collect();
+        });
+        let three = super::LogExpectation {
+            after: 1,
+            records: 3,
+            last: 4,
+            terms: None,
+        };
+        let one = super::LogExpectation {
+            records: 1,
+            last: 2,
+            ..three
+        };
+        let rows: [(&str, Vec<u8>, &super::LogExpectation); 8] = [
+            (
+                "a malformed key",
+                shifted(&|records| records[1].keys[0] = vec![0xff]),
+                &three,
+            ),
+            (
+                "a key twice in the answer",
+                shifted(&|records| records[1].keys[0] = records[0].keys[0].clone()),
+                &three,
+            ),
+            (
+                "a triple term naming a later entry",
+                shifted(&|records| records[0].keys[0] = triple(start + 2)),
+                &three,
+            ),
+            (
+                "a triple term whose object in the answer isn't one",
+                shifted(&|records| records[1].keys[0] = triple(start)),
+                &three,
+            ),
+            (
+                "a triple term whose subject in the answer is another kind's",
+                shifted(&|records| {
+                    records[1].keys[0] =
+                        triple_of([TermId::new(TermKind::BlankNode, start), iri, iri]);
+                }),
+                &three,
+            ),
+            (
+                "a triple term whose object, not a triple term, names a later entry",
+                shifted(&|records| {
+                    records[0].keys[0] =
+                        triple_of([iri, iri, TermId::new(TermKind::Iri, start + 2)]);
+                }),
+                &three,
+            ),
+            (
+                "a language-tagged key without its separator",
+                shifted(&|records| records[1].keys[0] = b"Len".to_vec()),
+                &three,
+            ),
+            (
+                "a chain of triple terms nesting past the ceiling",
+                deep,
+                &one,
+            ),
+        ];
+        let stop = nrese_exec::stop::StopSource::none();
+        // The answer applied to a copy of the image in `dir`: its result, and how the
+        // replica's revision and dictionary changed if they did.
+        let apply = |dir: &str, frames: &[u8], expected: &super::LogExpectation| {
+            let dir = primary.path().join(dir);
+            copy_dir(image.path(), &dir);
+            let replica = Engine::open(&dir, durable()).unwrap();
+            let before = (replica.stats().revision, replica.stats().dictionary.terms);
+            let result = replica.apply_log(frames, expected, &stop);
+            let after = (replica.stats().revision, replica.stats().dictionary.terms);
+            let changed = (after != before).then(|| format!("{before:?} became {after:?}"));
+            (result, changed)
+        };
+        let mut wrong = Vec::new();
+        for (index, (row, frames, expected)) in rows.iter().enumerate() {
+            let (result, changed) = apply(&format!("replica-{index}"), frames, expected);
+            if !matches!(result, Err(EngineError::Corruption(_))) {
+                wrong.push(format!("{row}: {result:?}"));
+            }
+            wrong.extend(changed.map(|changed| format!("{row}: {changed}")));
+        }
+        let (guard, changed) = apply("replica-guard", &shifted(&|_| {}), &three);
+        if !matches!(guard, Err(EngineError::LogMismatch(_))) {
+            wrong.push(format!("the boundary alone: {guard:?}"));
+        }
+        wrong.extend(changed.map(|changed| format!("the boundary alone: {changed}")));
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
     /// A stopped batch's unpublished tail stays unpublished: records 2 to 4
     /// stopped before 3, then record 3 alone applied, checkpointed and reopened, hold the
     /// dictionary of a replica that applied 2 and 3 without a stop: none of record 4's
-    /// entries.
+    /// entries. Record 3 retried with another key than the one held for it is refused as
+    /// corruption (not a mismatch), nothing changed; as it is, it applies.
     #[test]
     fn a_stopped_batch_s_tail_is_not_published_by_a_later_record() {
         use std::sync::Arc;
@@ -801,7 +1120,22 @@ mod tests {
             after: 2,
             records: 1,
             last: 3,
+            terms: None,
         };
+        // Record 3 with a key other than the one held for it: corruption, a retried error,
+        // nothing changed; then record 3 as it is applies.
+        let mut other = all[1].clone();
+        other.keys[0] = b"Ihttp://example.com/other".to_vec();
+        let held_before = (stopped.stats().revision, stopped.stats().dictionary.terms);
+        let differing = stopped.apply_log(&encoded(&[other]), &three, &none);
+        assert!(
+            matches!(differing, Err(EngineError::Corruption(_))),
+            "{differing:?}"
+        );
+        assert_eq!(
+            (stopped.stats().revision, stopped.stats().dictionary.terms),
+            held_before
+        );
         let second = stopped.apply_log(&encoded(&all[1..2]), &three, &none);
         assert!(
             matches!(
@@ -822,6 +1156,7 @@ mod tests {
             after: 1,
             records: 2,
             last: 3,
+            terms: None,
         };
         clean
             .apply_log(&encoded(&all[..2]), &two_three, &none)
@@ -858,6 +1193,7 @@ mod tests {
             after: high,
             records: 2,
             last: 0,
+            terms: None,
         };
         let stop = nrese_exec::stop::StopSource::none();
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -876,5 +1212,80 @@ mod tests {
             (reopened.stats().revision, reopened.stats().dictionary.terms),
             logged
         );
+    }
+
+    /// Spec: a read replica's engine (`EngineConfig::replica`) refuses local content
+    /// (`EngineError::ReplicaWrite`): a commit with no change and one with a change, a bulk
+    /// load adding or replacing, a rematerialisation, and new system vocabulary. After each
+    /// refusal the same engine holds its revision, statements and dictionary entries as
+    /// before, and then applies its primary's next records.
+    #[test]
+    fn a_replica_refuses_local_content_and_applies_its_primarys_next_records() {
+        use crate::{BulkMode, QuadPattern, ReadModel};
+        let (primary, image) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let batch = primary_and_image(primary.path(), image.path());
+        let config = EngineConfig {
+            replica: true,
+            ..durable()
+        };
+        let replica = Engine::open(image.path(), config).unwrap();
+        let held = |engine: &Engine| {
+            let stats = engine.stats();
+            (
+                stats.revision,
+                stats.quads,
+                stats.inferred,
+                stats.dictionary.terms,
+            )
+        };
+        let before = held(&replica);
+        assert_eq!(
+            (before.0, before.1),
+            (1, 1),
+            "the image's revision and statement"
+        );
+        let refused = |what: &str, result: Result<(), EngineError>| {
+            assert!(
+                matches!(result, Err(EngineError::ReplicaWrite)),
+                "{what}: {result:?}"
+            );
+            assert_eq!(held(&replica), before, "{what}: the replica as it was");
+        };
+        refused(
+            "a commit with no change",
+            replica.transaction().commit().map(drop),
+        );
+        // A change: the replica's own statement removed.
+        let statement = replica
+            .snapshot()
+            .quads_for_pattern_in(ReadModel::Asserted, &QuadPattern::all())
+            .next()
+            .expect("the image's statement");
+        let mut tx = replica.transaction();
+        assert!(tx.remove_encoded(statement));
+        refused("a commit", tx.commit().map(drop));
+        for mode in [BulkMode::Append, BulkMode::Replace] {
+            refused(
+                &format!("a bulk load, {mode:?}"),
+                replica.try_bulk_load(mode).map(drop),
+            );
+        }
+        refused(
+            "a rematerialisation",
+            replica.try_rematerialisation().map(drop),
+        );
+        let name = nrese_rdf::NamedNode::new_unchecked("http://example.com/vocabulary");
+        #[allow(clippy::disallowed_methods)] // asked for its refusal
+        refused(
+            "system vocabulary",
+            replica
+                .intern_system_vocabulary([name.as_ref().into()])
+                .map(drop),
+        );
+        let stop = nrese_exec::stop::StopSource::none();
+        let applied = replica.apply_log(&batch.frames, &batch.expectation(1), &stop);
+        assert_eq!(applied.unwrap().revision, 4, "the primary's records");
+        let after = held(&replica);
+        assert_eq!((after.0, after.1), (4, 4), "revision and statements");
     }
 }
