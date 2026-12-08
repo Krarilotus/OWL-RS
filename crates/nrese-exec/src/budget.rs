@@ -4173,9 +4173,27 @@ mod tests {
                 pool.charge(bytes).is_ok()
             })
         };
-        held.recv()
-            .expect("the holder didn't pass between the levels");
+        if held.recv_timeout(HANDSHAKE).is_err() {
+            let _ = go.send(());
+            panic!("the holder didn't pass between the levels");
+        }
         (holder, go)
+    }
+
+    /// How long a contention test waits for any one step of another thread.
+    const HANDSHAKE: std::time::Duration = std::time::Duration::from_secs(10);
+
+    /// Waits until `done`, at most [`HANDSHAKE`]; else lets the holder go on (`go`), so no
+    /// thread is left waiting on it, and fails the test with `what`.
+    fn until_or_fail(done: impl Fn() -> bool, go: &std::sync::mpsc::Sender<()>, what: &str) {
+        let deadline = std::time::Instant::now() + HANDSHAKE;
+        while !done() {
+            if std::time::Instant::now() >= deadline {
+                let _ = go.send(());
+                panic!("{what}");
+            }
+            std::thread::yield_now();
+        }
     }
 
     /// Spec (this file: a refill "never refused" and "never waiting"): a refill may go
@@ -4183,7 +4201,6 @@ mod tests {
     /// steps, a refill at the pool returns at once with nothing taken.
     #[test]
     fn a_refill_never_waits_for_the_pool() {
-        use std::time::{Duration, Instant};
         let process = SharedBudget::new(100);
         let pool = SharedBudget::within(50, Arc::clone(&process));
         let (holder, go) = charge_held_between_levels(&pool, 5);
@@ -4191,16 +4208,10 @@ mod tests {
             let pool = Arc::clone(&pool);
             std::thread::spawn(move || pool.take_up_to(10))
         };
-        let deadline = Instant::now() + Duration::from_secs(10);
-        while !refill.is_finished() {
-            if Instant::now() >= deadline {
-                go.send(()).unwrap();
-                panic!("a refill waited for the pool");
-            }
-            std::thread::yield_now();
-        }
+        until_or_fail(|| refill.is_finished(), &go, "a refill waited for the pool");
         let taken = refill.join().expect("the refill panicked");
         go.send(()).unwrap();
+        until_or_fail(|| holder.is_finished(), &go, "the holder wasn't decided");
         // The premise: the holder's charge, held meanwhile, is then admitted.
         assert!(holder.join().expect("the holder panicked"), "the holder");
         assert_eq!(taken, 0, "taken while the pool was held");
@@ -4213,7 +4224,6 @@ mod tests {
     /// once it frees takes its growth where there is room, rather than going without.
     #[test]
     fn an_optional_charge_waits_for_the_pools_lock_then_takes_its_growth() {
-        use std::time::{Duration, Instant};
         let process = SharedBudget::new(100);
         let pool = SharedBudget::within(50, Arc::clone(&process));
         let (holder, go) = charge_held_between_levels(&pool, 5);
@@ -4225,15 +4235,22 @@ mod tests {
                 (budget.try_take(4), pool.used(), process.used())
             })
         };
-        let deadline = Instant::now() + Duration::from_secs(10);
-        while pool.used.waiting.load(Ordering::SeqCst) == 0 {
-            if optional.is_finished() || Instant::now() >= deadline {
-                go.send(()).unwrap();
-                panic!("the optional charge didn't wait for the pool's lock");
-            }
-            std::thread::yield_now();
+        let didnt_wait = "the optional charge didn't wait for the pool's lock";
+        until_or_fail(
+            || pool.used.waiting.load(Ordering::SeqCst) > 0 || optional.is_finished(),
+            &go,
+            didnt_wait,
+        );
+        if pool.used.waiting.load(Ordering::SeqCst) == 0 {
+            let _ = go.send(());
+            panic!("{didnt_wait}");
         }
         go.send(()).unwrap();
+        until_or_fail(
+            || optional.is_finished() && holder.is_finished(),
+            &go,
+            "the optional charge or the holder wasn't decided once the lock freed",
+        );
         let taken = optional.join().expect("the optional charge panicked");
         // The premise: the holder's charge, held meanwhile, is then admitted.
         assert!(holder.join().expect("the holder panicked"), "the holder");
