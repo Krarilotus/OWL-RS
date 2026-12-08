@@ -1016,6 +1016,53 @@ async fn repository_settings_change_at_runtime() {
     assert!(stored.contains("rdfs"), "{stored}");
 }
 
+/// The repository list gives the default repository the title its settings hold, as its own
+/// read does: after a change of its title, and after a restart on the same data directory.
+#[tokio::test]
+async fn the_repository_list_gives_the_default_repository_its_changed_title() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = || {
+        test_app_with_store_config(
+            StoreConfig::on_disk(dir.path()),
+            PolicyConfig::default(),
+            ReasonerConfig::default(),
+        )
+        .unwrap()
+    };
+    // The default repository's title in the list and in its own read.
+    async fn titles(app: &Router) -> (serde_json::Value, serde_json::Value) {
+        let (status, text) = send(app, Method::GET, "/api/v1/repositories", None, "").await;
+        assert_eq!(status, StatusCode::OK, "{text}");
+        let list: serde_json::Value = serde_json::from_str(&text).unwrap();
+        let listed = list
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|entry| entry["id"] == "nrese")
+            .unwrap_or_else(|| panic!("no default repository in {text}"))["title"]
+            .clone();
+        let (status, text) = send(app, Method::GET, "/api/v1/repositories/nrese", None, "").await;
+        assert_eq!(status, StatusCode::OK, "{text}");
+        let own: serde_json::Value = serde_json::from_str(&text).unwrap();
+        (listed, own["title"].clone())
+    }
+    {
+        let app = app();
+        let (status, text) = send(
+            &app,
+            Method::PATCH,
+            "/api/v1/repositories/nrese",
+            Some("application/json"),
+            r#"{"title": "Renamed"}"#,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{text}");
+        assert_eq!(titles(&app).await, ("Renamed".into(), "Renamed".into()));
+    }
+    let app = app();
+    assert_eq!(titles(&app).await, ("Renamed".into(), "Renamed".into()));
+}
+
 /// Waits for job `path` to end; its last state.
 async fn finished(app: &Router, path: &str) -> serde_json::Value {
     for _ in 0..500 {
