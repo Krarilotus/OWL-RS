@@ -1237,22 +1237,22 @@ impl Catalog {
     }
 
     /// Removes the files of repository `id`, which isn't in the catalogue: tombstoned,
-    /// then reclaimed. `Ok` only once its absence is durable (its tombstone written and its
-    /// files reclaimed); else why not.
+    /// then reclaimed. `Ok` only once its absence is durable: its files reclaimed, whose
+    /// removal is synced, tombstone or not; else why not.
     fn remove_files(&self, root: &std::path::Path, id: &str) -> Result<(), String> {
         let tombstone = tombstone(root, id);
         let written = crate::metadata::write(&tombstone, b"").map_err(|error| {
             tracing::warn!(file = %tombstone.display(), %error, "tombstone not written");
             format!("{}: {error}", tombstone.display())
         });
-        let reclaimed = match self.reclaim(root, id) {
-            Removal::Reclaimed => Ok(()),
-            Removal::Pending => Err(format!(
-                "{} is removed at the next start",
-                root.join(id).display()
-            )),
-        };
-        written.and(reclaimed)
+        let dir = root.join(id);
+        match (self.reclaim(root, id), written) {
+            (Removal::Reclaimed, _) => Ok(()),
+            (Removal::Pending, Ok(())) => {
+                Err(format!("{} is removed at the next start", dir.display()))
+            }
+            (Removal::Pending, Err(why)) => Err(format!("{why}; {} stays", dir.display())),
+        }
     }
 }
 
