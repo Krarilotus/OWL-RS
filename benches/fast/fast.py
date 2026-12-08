@@ -290,6 +290,9 @@ def claim(left: Path) -> Path | None:
         return None
     if any(Path(f"/proc/{p}").exists() for p in pids):
         return None
+    if (left / "frozen").is_symlink():  # no watch's journal: left where it is, never claimed again and again
+        print(f"watch: {left / 'frozen'} is a link, not a watch's journal: left there")
+        return None
     watcher: list[str] = []
     with contextlib.suppress(OSError):
         watcher = (left / "watcher.pid").read_text(encoding="utf-8").split()

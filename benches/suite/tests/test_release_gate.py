@@ -4242,7 +4242,7 @@ sys.exit(int(os.environ.get("STUB_EXIT", "0")))
                 self.skipTest("a link needs a privilege on Windows: checked on Linux")
             self.block_watched_by_a_stub(Path(tmp), lambda c, label, rep: record(case=c["name"]), {})
             self.assertEqual(target.read_text(encoding="utf-8"), "pid 53 779 boot-1\n")
-            self.assertEqual([(p / "frozen").is_symlink() for p in home.iterdir()], [True])
+            self.assertEqual([(p.name, (p / "frozen").is_symlink()) for p in home.iterdir()], [(dead.name, True)])
 
 
 if __name__ == "__main__":
