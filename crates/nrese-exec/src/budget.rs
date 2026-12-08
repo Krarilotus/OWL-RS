@@ -196,8 +196,10 @@ impl SharedBudget {
         })
     }
 
-    /// `limit_bytes` within `parent`: a charge here is charged there too, after here, and
-    /// refused where either refuses.
+    /// `limit_bytes` within `parent`: a charge is checked to fit here first, then charged
+    /// there, and added here only once there admitted it ([`SharedBudget`]); refused where
+    /// either refuses, this level's refusal first. That order of refusals is shown for two
+    /// shared levels, the queries' within the process's, the only chain built.
     pub fn within(limit_bytes: usize, parent: Arc<SharedBudget>) -> Arc<Self> {
         Arc::new(Self {
             limit: AtomicUsize::new(limit_bytes),
@@ -4145,8 +4147,8 @@ mod tests {
 
     /// Spec (`docs/limits.md`, budgets): the pool never holds more than its limit, however
     /// many charges arrive at once. With the pool at 20 of 50, a query's 25 fits; another's
-    /// 10, made between the 25's steps, fits only before it: one of the two is admitted, and
-    /// the pool holds at most 50.
+    /// 10, made between the 25's steps, fits only if the 25 isn't: exactly one of the two is
+    /// admitted, and the pool holds what it admitted, at most 50.
     #[test]
     fn charges_at_once_never_take_the_pool_past_its_limit() {
         let process = SharedBudget::new(100);
@@ -4165,10 +4167,12 @@ mod tests {
             "the pool holds {} of its 50",
             pool.used()
         );
+        assert!(query != second, "admitted: the 25 {query}, the 10 {second}");
+        let admitted = if query { 25 } else { 10 };
         assert_eq!(
-            (query, second),
-            (true, false),
-            "the first under way is admitted, the one that fits only before it refused"
+            (pool.used(), process.used()),
+            (20 + admitted, 20 + admitted),
+            "held beside what was admitted"
         );
     }
 
