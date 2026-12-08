@@ -463,8 +463,10 @@ async fn start_on_a_small_first_thread(
 /// the rules the N3 reader accepts both named by its configuration and stored for the
 /// default repository, a log to replay and an ontology to preload each holding a triple term
 /// at the store's deepest, the inferences to bring up to date over the preload, a stored
-/// shape whose SPARQL constraint is the deepest of its shape the parser accepts, and pinned
-/// queries, the deepest of each nested shape. Then it answers what each put there.
+/// shape whose SPARQL constraint is the deepest of its shape the parser accepts, pinned
+/// queries, the deepest of each nested shape, and a second repository whose inferences it
+/// settles again under OWL 2 DL over a chain and a deep term of its own. Then it answers what
+/// each put there.
 #[tokio::test(flavor = "multi_thread")]
 #[cfg_attr(debug_assertions, ignore = "the release build's frames")]
 async fn the_server_starts_on_a_small_first_thread_from_its_deepest_inputs() -> Outcome {
@@ -493,17 +495,52 @@ async fn the_server_starts_on_a_small_first_thread_from_its_deepest_inputs() -> 
         server
             .send_as(reqwest::Method::POST, statements, "text/turtle", &data)
             .await?;
+        // A repository without reasoning of its own: the restart's OWL 2 DL reasoning is
+        // a program it wasn't settled under, so its open settles it again.
+        server
+            .send(
+                reqwest::Method::PUT,
+                "/api/v1/repositories/deepdl",
+                r#"{"title": "deepdl"}"#,
+            )
+            .await?;
+        let data = chain("w", n) + &deep_term("w");
+        server
+            .send_as(
+                reqwest::Method::POST,
+                "/repositories/deepdl/statements",
+                "text/turtle",
+                &data,
+            )
+            .await?;
         // Dropped: killed, so its commits are in the log the next start replays.
     }
     let server = start_on_a_small_first_thread(
         &config,
         &[
+            ("NRESE_REASONING_MODE", "owl2-dl".to_owned()),
             ("NRESE_REASONING_RULES", rules.display().to_string()),
             ("NRESE_ONTOLOGY_PATH", ontology.display().to_string()),
             ("NRESE_PINNED_QUERIES", pins.join(";")),
         ],
     )
     .await?;
+    let view: serde_json::Value =
+        serde_json::from_str(&server.get("/api/v1/repositories/deepdl").await?)?;
+    assert_eq!(
+        view["reasoning"], "owl2-dl",
+        "the DL repository's reasoning"
+    );
+    for (query, answer) in [
+        (
+            "SELECT ?s WHERE { ?s a <http://e/Deep> }",
+            "the DL rule's answer",
+        ),
+        ("SELECT ?s WHERE { ?s <http://e/t> ?o }", "the DL deep term"),
+    ] {
+        let rows = server.query("deepdl", query).await?;
+        assert_eq!(rows, ["?s", "<http://e/w>"], "{answer}");
+    }
     let cache: serde_json::Value =
         serde_json::from_str(&server.get("/api/v1/repositories/nrese/cache").await?)?;
     let pinned: BTreeSet<&str> = cache["pins"]
