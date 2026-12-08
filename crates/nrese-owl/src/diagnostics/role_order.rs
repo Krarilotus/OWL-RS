@@ -31,7 +31,8 @@
 //!
 //! The work is linear in the axioms, but for the test against the hierarchy: each upper in a
 //! component holding both a required pair's edge and an inclusion's walks that component, so
-//! that part is O(Σ uₛ·eₛ) over such components (uₛ uppers, eₛ edges), polled.
+//! that part is O(Σ uₛ·eₛ) over such components (uₛ uppers, eₛ edges), polled. Sorting the k
+//! uppers walked takes Θ(k log k) besides.
 
 use std::collections::HashMap;
 
