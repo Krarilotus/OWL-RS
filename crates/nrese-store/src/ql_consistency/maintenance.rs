@@ -536,6 +536,7 @@ impl State {
         scratch: Option<&Budget>,
         stop: &dyn Fn() -> bool,
         hub_degree: usize,
+        admit: super::admission::Admit<'_>,
     ) -> StoreResult<(Self, KeySupports, Option<ClashCertificate>)> {
         let Reading {
             premises,
@@ -546,11 +547,7 @@ impl State {
             ..
         } = reading;
         let compile = |eligible: &dyn Fn(&Premise) -> bool| {
-            let clauses = premises
-                .iter()
-                .filter(|p| eligible(p))
-                .flat_map(|p| &p.clauses)
-                .collect::<Vec<_>>();
+            let clauses = admit.clauses(premises.iter().filter(|p| eligible(p)))?;
             let properties = guard.properties.values().cloned().chain(
                 guard
                     .read_only_roles

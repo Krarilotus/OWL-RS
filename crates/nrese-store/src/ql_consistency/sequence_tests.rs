@@ -174,7 +174,11 @@ pub(super) fn assert_oracle(assessment: &QlAssessment, at: &Snapshot, binding: B
         RdfTerm::NamedNode(iri) => iri.into_string(),
         term => term.to_string(),
     };
-    let (reading, _) = admission::read(&ontology, &name, &|| false, &OwlValues).unwrap();
+    let admit = admission::Admit {
+        scratch: binding.budget,
+        room: None,
+    };
+    let (reading, _) = admission::read(&ontology, &name, &|| false, &OwlValues, admit).unwrap();
     let guard =
         maintenance::Guard::new(&ontology, &statements, reading.unstable, &decode, |name| {
             at.lookup(name.into())

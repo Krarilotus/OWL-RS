@@ -362,7 +362,11 @@ impl MutationPipeline {
             let ql_assessment = self
                 .store
                 .ql_candidate(rules.base(), &tx, &report_memory, || {
-                    crate::ql_consistency::AssessmentStop::new(&caller, &memory_exceeded)
+                    crate::ql_consistency::AssessmentStop::new(
+                        &caller,
+                        &memory_exceeded,
+                        memory.watch(),
+                    )
                 })
                 .map_err(|error| match error {
                     StoreError::MaterialisationCancelled if self.is_retired() => {

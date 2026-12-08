@@ -26,6 +26,7 @@ enum Phase {
 
 struct Readings {
     phase: Phase,
+    assessing: Reading,
     after_release: Reading,
 }
 
@@ -38,10 +39,14 @@ fn read_process() -> Reading {
         let readings = readings.as_mut().expect("an installed process watch");
         match readings.phase {
             Phase::BeforeAssessment => Ok(0),
-            Phase::Assessing | Phase::Stopped => {
-                readings.phase = Phase::Stopped;
-                Ok(ABOVE)
-            }
+            Phase::Assessing | Phase::Stopped => match readings.assessing {
+                // Within the limit, the polls stay clear while the room can still be short.
+                Ok(held) if held <= LIMIT => Ok(held),
+                reading => {
+                    readings.phase = Phase::Stopped;
+                    reading
+                }
+            },
             Phase::Released | Phase::Reread => {
                 readings.phase = Phase::Reread;
                 readings.after_release
@@ -61,9 +66,15 @@ pub(crate) fn begin_assessment() {
         let Some(readings) = readings else {
             return false;
         };
-        assert_eq!(readings.phase, Phase::BeforeAssessment);
-        readings.phase = Phase::Assessing;
-        true
+        match readings.phase {
+            Phase::BeforeAssessment => {
+                readings.phase = Phase::Assessing;
+                true
+            }
+            // The debug reference build of a write whose assessment completed.
+            Phase::Assessing => false,
+            phase => panic!("an assessment build in {phase:?}"),
+        }
     });
     if active {
         // The original watch may have sampled before QL. Make the next poll eligible
@@ -79,6 +90,7 @@ fn with_process_exit<T: std::fmt::Debug>(
 ) -> T {
     READINGS.set(Some(Readings {
         phase: Phase::BeforeAssessment,
+        assessing: Ok(ABOVE),
         after_release: reading,
     }));
     let store = Arc::clone(store);
@@ -119,6 +131,7 @@ fn caller_cancellation_wins_when_the_process_watch_fires() {
     let cancelled = Cell::new(false);
     READINGS.set(Some(Readings {
         phase: Phase::BeforeAssessment,
+        assessing: Ok(ABOVE),
         after_release: Ok(0),
     }));
     let memory = || {
@@ -129,7 +142,7 @@ fn caller_cancellation_wins_when_the_process_watch_fires() {
             false
         }
     };
-    let result = AssessmentStop::new(&|| cancelled.get(), &memory).run(|stop| {
+    let result = AssessmentStop::new(&|| cancelled.get(), &memory, None).run(|stop| {
         begin_assessment();
         assert!(stop(), "the process watch interrupted the work");
         Err::<(), _>(StoreError::MaterialisationCancelled)
@@ -230,4 +243,80 @@ fn a_rebuild_uses_the_process_reading_after_ql_memory_release() {
             assert!(store.reasoning_state().is_none());
         }
     }
+}
+
+/// Contract D, proof 4: a schema write whose k-ary list the process room can't admit, every
+/// poll clear (the process just under its limit), answers as a memory stop does: after
+/// release the write reads the process again, then Mark publishes assessment-memory and
+/// Refuse rejects it as undecided, statements and revision unchanged. The server answers that
+/// rejection 400 with the type `undecided-reject` (`nrese-server`'s
+/// `an_undecided_refusal_and_an_inconsistency_differ_in_their_problem_type`).
+fn a_write_whose_list_the_room_refuses(policy: UndecidedPolicy) {
+    use crate::ql_consistency::expansion_tests::{Members, disjoint_list};
+    let write = format!(
+        "PREFIX owl: <http://www.w3.org/2002/07/owl#> INSERT DATA {{ {} }}",
+        disjoint_list(Members::Classes, 128, "")
+    );
+    let store = store(policy);
+    let writer = MutationPipeline::new(
+        Arc::clone(&store),
+        Arc::new(ReasonerService::new(ReasonerConfig::for_mode(
+            ReasoningMode::Owl2Ql,
+        ))),
+    );
+    store.rematerialise(Ruleset::Owl2Ql).unwrap();
+    let before = store.current_revision();
+    let statements = store
+        .engine()
+        .snapshot()
+        .len_in(nrese_engine::ReadModel::Asserted);
+    READINGS.set(Some(Readings {
+        phase: Phase::BeforeAssessment,
+        assessing: Ok(LIMIT - (2 << 20)),
+        after_release: Ok(0),
+    }));
+    hooks::AFTER_QL_MEMORY_RELEASE.set(Some(Box::new(|| {
+        READINGS.with_borrow_mut(|readings| {
+            let readings = readings.as_mut().unwrap();
+            assert_eq!(readings.phase, Phase::Assessing, "every poll stayed clear");
+            readings.phase = Phase::Released;
+        });
+    })));
+    let outcome = writer.execute_update_str(&write);
+    let phase = READINGS.take().unwrap().phase;
+    match (policy, outcome) {
+        (UndecidedPolicy::Mark, Ok(_)) => {
+            let report = store.publication_report();
+            let ql = report.claim.ql_report().unwrap();
+            assert_eq!(ql.verdict, "undecided");
+            assert_eq!(store.current_revision(), before + 1);
+            assert_eq!(ql.causes, ["assessment-memory"]);
+        }
+        (UndecidedPolicy::Refuse, Err(MutationError::Rejected(reject))) => {
+            assert!(matches!(reject.kind, RejectKind::Undecided(_)));
+            assert_eq!(store.current_revision(), before);
+            let after = store
+                .engine()
+                .snapshot()
+                .len_in(nrese_engine::ReadModel::Asserted);
+            assert_eq!(after, statements);
+            assert!(reject.detail.contains("memory"), "{}", reject.detail);
+        }
+        (policy, outcome) => panic!("{policy:?}: {outcome:?}"),
+    }
+    assert_eq!(
+        phase,
+        Phase::Reread,
+        "the write read the process after release"
+    );
+}
+
+#[test]
+fn a_mark_write_whose_list_the_room_refuses_publishes_assessment_memory() {
+    a_write_whose_list_the_room_refuses(UndecidedPolicy::Mark);
+}
+
+#[test]
+fn a_refuse_write_whose_list_the_room_refuses_is_rejected_undecided() {
+    a_write_whose_list_the_room_refuses(UndecidedPolicy::Refuse);
 }
