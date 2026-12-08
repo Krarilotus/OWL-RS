@@ -406,3 +406,51 @@ fn an_update_s_merges_end_at_their_stop() {
     );
     assert!(stopped, "a stopped update returns no sets");
 }
+
+/// Spec: the reasoner's grounding asks the operation's stop as it works, and a grounding the
+/// stop cut short keeps nothing of the rule it was grounding. One rule over `n` subclass edges
+/// (an instance per edge), a stop that fires after its poller was made: full and delta
+/// grounding answer `Stopped`, and the program holds no instance. Run to its end, the same
+/// grounding holds `n`, so the stopped one was cut short.
+#[test]
+fn grounding_ends_at_its_stop() {
+    use crate::eval::GroundProgram;
+    use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+    let n = n();
+    let mut vocabulary = LocalVocabulary::default();
+    let rules = parse_rules(
+        "sco: (?c rdfs:subClassOf ?d), (?x rdf:type ?c) -> (?x rdf:type ?d)",
+        &mut vocabulary,
+    )
+    .unwrap();
+    let schema = Schema::owl(&mut vocabulary);
+    let (axioms, _) = subclasses(n);
+    // All of it the delta, so the delta grounding sees every edge too.
+    let source = batch::Store::new(load(&mut vocabulary, &axioms.join("\n")));
+    let ground = |program: &mut GroundProgram, delta: bool, poll: &Poller<'_>| match delta {
+        true => program
+            .ground_delta_until(&source, &schema, &rules, poll)
+            .map(drop),
+        false => program.ground_until(&source, &schema, &rules, poll),
+    };
+    for delta in [false, true] {
+        let mut whole = GroundProgram::default();
+        assert!(ground(&mut whole, delta, &Poller::never()).is_ok());
+        assert_eq!(whole.rules.len(), n, "delta {delta}: an instance per edge");
+        let fired = AtomicBool::new(false);
+        let stop = || fired.load(Relaxed);
+        let poll = Poller::new(&stop).expect("not stopped yet");
+        fired.store(true, Relaxed);
+        let mut program = GroundProgram::default();
+        let answer = ground(&mut program, delta, &poll);
+        assert!(
+            matches!(answer, Err(ReadStopped)),
+            "delta {delta}: a stopped grounding answers Stopped"
+        );
+        assert!(
+            program.rules.is_empty(),
+            "delta {delta}: {} of {n} instances kept after the stop",
+            program.rules.len()
+        );
+    }
+}
