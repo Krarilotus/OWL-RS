@@ -384,7 +384,7 @@ class NightlyTier(unittest.TestCase):
         receipt = self.receipt()
         self.assertEqual([(c["id"], c["outcome"], c.get("reason")) for c in receipt["cases"]], [
             ("alpha slow", "skipped", "#[ignore]d: no step of the tier runs it"), ("alpha t1", "passed", None),
-            ("beta::it x::t2", "passed", None), *((f"nrese-server::it {t}", "passed", None) for t in STACK),
+            ("beta::it x::t2", "passed", None), *((f"nrese-server::it {t}", "passed", None) for t in sorted(STACK)),
             (f"nrese-sparql::it {COUNT}", "passed", None)], "SPEC receipt-outcomes")
         head = subprocess.run(["git", "-C", str(self.repo), "rev-parse", "HEAD", "HEAD^{tree}"], capture_output=True,
                               text=True, check=True).stdout.split()
@@ -481,7 +481,8 @@ class NightlyTier(unittest.TestCase):
         code, steps, _, out = self.tier(FAILED_TESTS="the_stack_figures_hold", OVER=over)
         outcomes = {c["id"]: c["outcome"] for c in self.receipt()["cases"]}
         self.assertEqual((code, steps.get("stack guard: the_stack_figures_hold"),
-                          outcomes[f"nrese-server::it {STACK[3]}"]), (1, 100, "failed"), f"SPEC guard-red\n{out}")
+                          outcomes["nrese-server::it query_threads_tests::the_stack_figures_hold"]), (1, 100, "failed"),
+                         f"SPEC guard-red\n{out}")
         self.assertRegex(out, rf"(?m)^ +1  stack guard: {over}$", f"SPEC guard-red: the summary\n{out}")
 
     def known(self, *, ignored=True, failed=True):
