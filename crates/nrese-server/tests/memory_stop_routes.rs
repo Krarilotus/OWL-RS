@@ -83,6 +83,14 @@ fn alone(test: impl std::future::Future<Output = TestResult>) -> TestResult {
 /// The app over an in-memory store under owl2-rl, the policy written to `dir`, and its
 /// store.
 fn app(dir: &std::path::Path) -> TestResult<(axum::Router, StoreService)> {
+    app_over(dir, StoreConfig::in_memory())
+}
+
+/// [`app`] over a store of `config`.
+fn app_over(
+    dir: &std::path::Path,
+    config: StoreConfig,
+) -> TestResult<(axum::Router, StoreService)> {
     let path = dir.join("access.toml");
     std::fs::write(&path, POLICY)?;
     let policy = PolicyConfig {
@@ -98,7 +106,7 @@ fn app(dir: &std::path::Path) -> TestResult<(axum::Router, StoreService)> {
         ..PolicyConfig::default()
     };
     let reasoner = ReasonerConfig::for_mode(ReasoningMode::Owl2Rl);
-    let store = StoreService::new(StoreConfig::in_memory())?;
+    let store = StoreService::new(config)?;
     if let Some(program) = reasoner.materialised_program() {
         store.rematerialise(&program)?;
     }
@@ -369,5 +377,265 @@ async fn quarantined_import() -> TestResult {
     );
     assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{body}");
     assert!(body.contains("Don't send it again"), "{body}");
+    Ok(())
+}
+
+/// The default repository, through the engine API.
+const REPOSITORY: &str = "/api/v1/repositories/nrese";
+/// A user rule, uploaded as a file.
+const RULES: &str = "@prefix : <urn:ex:> .\n{ ?x :parent ?y } => { ?y :child ?x } .\n";
+
+/// `DATA`, written by an administrator.
+async fn loaded(app: &axum::Router) -> TestResult {
+    let update = Some(("application/sparql-update", DATA));
+    let (status, _, body) = send(app, ADMIN, Method::POST, "/dataset/update", update).await?;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    Ok(())
+}
+
+/// An administrator's request sent with the process's limit at its lowest, set back as it
+/// was once answered.
+async fn at_the_lowest_limit(
+    app: &axum::Router,
+    method: Method,
+    uri: &str,
+    body: Option<(&str, &str)>,
+) -> TestResult<(StatusCode, bool, String)> {
+    let _restore = Restore(process_limit());
+    set_process_limit(1);
+    send(app, ADMIN, method, uri, body).await
+}
+
+/// The default repository goes on as it was: its reasoning still `reasoning`, and a write
+/// published through its write path.
+async fn goes_on_as_it_was(
+    app: &axum::Router,
+    store: &StoreService,
+    reasoning: &str,
+) -> TestResult {
+    let (status, _, body) = send(app, ADMIN, Method::GET, REPOSITORY, None).await?;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let view: serde_json::Value = serde_json::from_str(&body)?;
+    assert_eq!(
+        view["reasoning"], reasoning,
+        "the reasoning changed: {body}"
+    );
+    let before = store.current_revision();
+    let insert = "INSERT DATA { <urn:ex:c> a <urn:ex:C> }";
+    let update = Some(("application/sparql-update", insert));
+    let (status, _, body) = send(app, ADMIN, Method::POST, "/dataset/update", update).await?;
+    assert_eq!(status, StatusCode::NO_CONTENT, "no write path: {body}");
+    assert_ne!(
+        store.current_revision(),
+        before,
+        "the write published nothing"
+    );
+    Ok(())
+}
+
+/// Spec (`docs/ops/http-api.md`, the repository's `PATCH` and the busy row): a change of a
+/// repository's reasoning that the process's memory limit stops before its inferences are
+/// published publishes nothing, leaves the earlier reasoning and write path in effect, and is
+/// the server being busy, with `Retry-After`; not a server fault.
+#[test]
+fn a_reasoning_change_stopped_at_the_process_limit_is_busy() -> TestResult {
+    alone(reasoning_change())
+}
+
+async fn reasoning_change() -> TestResult {
+    if !READS_MEMORY {
+        return Ok(());
+    }
+    let dir = tempfile::tempdir()?;
+    let (app, store) = app(dir.path())?;
+    loaded(&app).await?;
+    let before = store.current_revision();
+    let change = Some(("application/json", r#"{"reasoning": "rdfs"}"#));
+    let (status, retry, body) =
+        at_the_lowest_limit(&app, Method::PATCH, REPOSITORY, change).await?;
+    // The premise: it was stopped at the limit, and published nothing.
+    assert!(
+        body.contains(AT_THE_LIMIT),
+        "the reasoning change wasn't stopped at the limit: {status} {body}"
+    );
+    assert_eq!(
+        store.current_revision(),
+        before,
+        "a stopped change published"
+    );
+    goes_on_as_it_was(&app, &store, "owl2-rl").await?;
+    assert_eq!(
+        (status, retry),
+        (StatusCode::SERVICE_UNAVAILABLE, true),
+        "a reasoning change stopped at the limit: {body}"
+    );
+    Ok(())
+}
+
+/// Spec (`docs/ops/http-api.md`, a repository's rules and the busy row): an upload of user
+/// rules that the process's memory limit stops publishes nothing, stores no rules, leaves the
+/// earlier reasoning and write path in effect, and is the server being busy, with
+/// `Retry-After`.
+#[test]
+fn a_rules_upload_stopped_at_the_process_limit_is_busy() -> TestResult {
+    alone(rules_upload())
+}
+
+async fn rules_upload() -> TestResult {
+    if !READS_MEMORY {
+        return Ok(());
+    }
+    let dir = tempfile::tempdir()?;
+    let (app, store) = app(dir.path())?;
+    loaded(&app).await?;
+    let before = store.current_revision();
+    let uri = format!("{REPOSITORY}/rules?name=family.n3");
+    let rules = Some(("text/n3", RULES));
+    let (status, retry, body) = at_the_lowest_limit(&app, Method::PUT, &uri, rules).await?;
+    // The premise: it was stopped at the limit, and published nothing.
+    assert!(
+        body.contains(AT_THE_LIMIT),
+        "the rules upload wasn't stopped at the limit: {status} {body}"
+    );
+    assert_eq!(
+        store.current_revision(),
+        before,
+        "a stopped upload published"
+    );
+    let rules_uri = format!("{REPOSITORY}/rules");
+    let (stored, _, text) = send(&app, ADMIN, Method::GET, &rules_uri, None).await?;
+    assert_eq!(
+        stored,
+        StatusCode::NOT_FOUND,
+        "stopped rules were stored: {text}"
+    );
+    goes_on_as_it_was(&app, &store, "owl2-rl").await?;
+    assert_eq!(
+        (status, retry),
+        (StatusCode::SERVICE_UNAVAILABLE, true),
+        "a rules upload stopped at the limit: {body}"
+    );
+    Ok(())
+}
+
+/// Spec (`docs/ops/http-api.md`, a repository's rules and the busy row): a removal of user
+/// rules that the process's memory limit stops publishes nothing, keeps the rules, leaves the
+/// earlier reasoning and write path in effect, and is the server being busy, with
+/// `Retry-After`.
+#[test]
+fn a_rules_removal_stopped_at_the_process_limit_is_busy() -> TestResult {
+    alone(rules_removal())
+}
+
+async fn rules_removal() -> TestResult {
+    if !READS_MEMORY {
+        return Ok(());
+    }
+    let dir = tempfile::tempdir()?;
+    let (app, store) = app(dir.path())?;
+    loaded(&app).await?;
+    let upload = format!("{REPOSITORY}/rules?name=family.n3");
+    let rules = Some(("text/n3", RULES));
+    let (status, _, body) = send(&app, ADMIN, Method::PUT, &upload, rules).await?;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let before = store.current_revision();
+    let rules_uri = format!("{REPOSITORY}/rules");
+    let (status, retry, body) = at_the_lowest_limit(&app, Method::DELETE, &rules_uri, None).await?;
+    // The premise: it was stopped at the limit, and published nothing.
+    assert!(
+        body.contains(AT_THE_LIMIT),
+        "the rules removal wasn't stopped at the limit: {status} {body}"
+    );
+    assert_eq!(
+        store.current_revision(),
+        before,
+        "a stopped removal published"
+    );
+    let (kept, _, text) = send(&app, ADMIN, Method::GET, &rules_uri, None).await?;
+    assert_eq!(kept, StatusCode::OK, "the rules are gone: {text}");
+    let kept: serde_json::Value = serde_json::from_str(&text)?;
+    assert_eq!(kept["name"], "family.n3", "{text}");
+    goes_on_as_it_was(&app, &store, "owl2-rl").await?;
+    assert_eq!(
+        (status, retry),
+        (StatusCode::SERVICE_UNAVAILABLE, true),
+        "a rules removal stopped at the limit: {body}"
+    );
+    Ok(())
+}
+
+/// A repository's creation that the process's memory limit stops, by `method` at `uri`: the
+/// premise (stopped at the limit) and what it leaves (no repository, the id free: the same
+/// request then creates it, answering `created`); its answer as stopped.
+async fn stopped_creation(
+    method: Method,
+    uri: &str,
+    created: StatusCode,
+) -> TestResult<(StatusCode, bool, String)> {
+    let dir = tempfile::tempdir()?;
+    let (app, _) = app_over(dir.path(), StoreConfig::on_disk(dir.path().join("data")))?;
+    let (status, retry, body) = at_the_lowest_limit(&app, method.clone(), uri, None).await?;
+    // The premise: its new store's inferences were stopped at the limit.
+    assert!(
+        body.contains(AT_THE_LIMIT),
+        "the creation wasn't stopped at the limit: {status} {body}"
+    );
+    let made = "/api/v1/repositories/made";
+    let (found, _, text) = send(&app, ADMIN, Method::GET, made, None).await?;
+    assert_eq!(
+        found,
+        StatusCode::NOT_FOUND,
+        "a stopped creation made it: {text}"
+    );
+    // Its files are durably gone: no directory, and no tombstone keeping the id taken.
+    let root = dir.path().join("data").join("repositories");
+    assert!(!root.join("made").exists(), "its directory stayed");
+    assert!(!root.join("~removed-made").exists(), "its tombstone stayed");
+    let (again, _, text) = send(&app, ADMIN, method, uri, None).await?;
+    assert_eq!(again, created, "the id isn't free again: {text}");
+    Ok((status, retry, body))
+}
+
+/// Spec (`docs/ops/http-api.md`, the repository's `PUT` and the busy row): a creation that
+/// the process's memory limit stops makes nothing, leaves the id free, and is the server being
+/// busy, with `Retry-After`; not a server fault.
+#[test]
+fn a_creation_stopped_at_the_process_limit_is_busy() -> TestResult {
+    alone(creation())
+}
+
+async fn creation() -> TestResult {
+    if !READS_MEMORY {
+        return Ok(());
+    }
+    let uri = "/api/v1/repositories/made";
+    let (status, retry, body) = stopped_creation(Method::PUT, uri, StatusCode::CREATED).await?;
+    assert_eq!(
+        (status, retry),
+        (StatusCode::SERVICE_UNAVAILABLE, true),
+        "a creation stopped at the limit: {body}"
+    );
+    Ok(())
+}
+
+/// Spec (`docs/ops/http-api.md`, the busy row; RDF4J's repository creation): a creation by
+/// the RDF4J protocol that the process's memory limit stops makes nothing, leaves the id free,
+/// and is the server being busy, with `Retry-After`.
+#[test]
+fn an_rdf4j_creation_stopped_at_the_process_limit_is_busy() -> TestResult {
+    alone(rdf4j_creation())
+}
+
+async fn rdf4j_creation() -> TestResult {
+    if !READS_MEMORY {
+        return Ok(());
+    }
+    let uri = "/repositories/made";
+    let (status, retry, body) = stopped_creation(Method::PUT, uri, StatusCode::NO_CONTENT).await?;
+    assert_eq!(
+        (status, retry),
+        (StatusCode::SERVICE_UNAVAILABLE, true),
+        "an RDF4J creation stopped at the limit: {body}"
+    );
     Ok(())
 }
