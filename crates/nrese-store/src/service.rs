@@ -4289,15 +4289,15 @@ impl StoreService {
     }
 }
 
-/// `work` on the one thread of a Rayon pool of its own, of
-/// [`nrese_sparql_syntax::QUERY_STACK`], which ends before this returns; its panic is
+/// `work` in a Rayon pool of its own, as wide as the caller's, whose threads have
+/// [`nrese_sparql_syntax::QUERY_STACK`]; it ends before this returns, and its panic is
 /// resumed here. `work`'s parallel work (a parallel sort) runs in that pool, never in the
 /// caller's. The pool is entered from a plain thread: entered from a worker of another
 /// pool, Rayon would wait by running that pool's queued jobs, which may need what the
 /// caller holds.
 fn on_stack<T: Send>(work: impl FnOnce() -> T + Send) -> std::io::Result<T> {
     let pool = rayon::ThreadPoolBuilder::new()
-        .num_threads(1)
+        .num_threads(rayon::current_num_threads())
         .stack_size(nrese_sparql_syntax::QUERY_STACK)
         .thread_name(|_| "nrese-open".to_owned())
         .build()
