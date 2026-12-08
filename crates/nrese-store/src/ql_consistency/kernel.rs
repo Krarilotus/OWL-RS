@@ -158,18 +158,126 @@ fn note_object_role(b: &Concept, out: &mut BTreeSet<Role>) {
     }
 }
 
-fn reach<X: Ord + Clone>(start: &X, edges: &BTreeMap<X, BTreeSet<X>>) -> BTreeSet<X> {
+/// A walk's stop, read at a unit boundary rather than per element: each element a walk
+/// copies spends `1 + its name's KiB` units, and the stop is read once the spent units
+/// reach [`nrese_exec::POLL_UNITS`] ([`nrese_owl::Poll`]). The bytes copied between two
+/// reads are so bounded whatever the names' lengths, at a length read and an add per element.
+pub(super) struct Countdown<'s>(nrese_owl::Poll<'s>);
+
+impl<'s> Countdown<'s> {
+    /// A countdown on `stop`, read at once.
+    pub(super) fn new(stop: &'s dyn Fn() -> bool) -> crate::StoreResult<Self> {
+        nrese_owl::Poll::new(stop)
+            .map(Self)
+            .map_err(|_| crate::StoreError::MaterialisationCancelled)
+    }
+
+    /// One element whose names hold `bytes`: `1 + bytes / 1024` units.
+    #[inline]
+    pub(super) fn spend(&mut self, bytes: usize) -> crate::StoreResult<()> {
+        self.0
+            .tick(1 + bytes / 1024)
+            .map_err(|_| crate::StoreError::MaterialisationCancelled)
+    }
+}
+
+/// The bytes of the names an element holds, which a copy of it duplicates.
+pub(super) trait NameBytes {
+    fn name_bytes(&self) -> usize;
+}
+
+impl NameBytes for String {
+    fn name_bytes(&self) -> usize {
+        self.len()
+    }
+}
+
+impl NameBytes for Role {
+    fn name_bytes(&self) -> usize {
+        self.name.len()
+    }
+}
+
+impl NameBytes for Concept {
+    fn name_bytes(&self) -> usize {
+        match self {
+            Concept::Top | Concept::Bottom => 0,
+            Concept::Named(name) | Concept::DataExists(name, _) => name.len(),
+            Concept::Exists(role) => role.name.len(),
+        }
+    }
+}
+
+impl NameBytes for Clause {
+    fn name_bytes(&self) -> usize {
+        match self {
+            Clause::IncludeClass(a, b) | Clause::DisjointClass(a, b) => {
+                a.name_bytes() + b.name_bytes()
+            }
+            Clause::IncludeObjectProperty(a, b) | Clause::DisjointObjectProperty(a, b) => {
+                a.name_bytes() + b.name_bytes()
+            }
+            Clause::Asymmetric(r) | Clause::Irreflexive(r) | Clause::Reflexive(r) => r.name_bytes(),
+            Clause::IncludeDataProperty(a, b)
+            | Clause::DisjointDataProperty(a, b)
+            | Clause::Different(a, b)
+            | Clause::DataAssertion(a, b, _) => a.len() + b.len(),
+            Clause::DataRange(d, _) => d.len(),
+            Clause::ClassAssertion(c, a) => c.name_bytes() + a.len(),
+            Clause::ObjectAssertion(p, a, b) => p.len() + a.len() + b.len(),
+        }
+    }
+}
+
+/// What `start` reaches over `edges`, spending each element it copies on `countdown`.
+fn reach<X: Ord + Clone + NameBytes>(
+    start: &X,
+    edges: &BTreeMap<X, BTreeSet<X>>,
+    countdown: &mut Countdown<'_>,
+) -> crate::StoreResult<BTreeSet<X>> {
     let mut seen = BTreeSet::new();
     let mut work = vec![start.clone()];
     while let Some(x) = work.pop() {
-        if !seen.insert(x.clone()) {
+        if seen.contains(&x) {
             continue;
         }
-        if let Some(next) = edges.get(&x) {
-            work.extend(next.iter().cloned());
+        for next in edges.get(&x).into_iter().flatten() {
+            countdown.spend(next.name_bytes())?;
+            work.push(next.clone());
+        }
+        // Moved, not copied: taking an element copies nothing.
+        seen.insert(x);
+    }
+    Ok(seen)
+}
+
+/// Add a copy of each element of `from` that `into` lacks, spending each on `countdown`.
+fn copy_each<X: Ord + Clone + NameBytes>(
+    into: &mut BTreeSet<X>,
+    from: &BTreeSet<X>,
+    countdown: &mut Countdown<'_>,
+) -> crate::StoreResult<()> {
+    for x in from {
+        if !into.contains(x) {
+            countdown.spend(x.name_bytes())?;
+            into.insert(x.clone());
         }
     }
-    seen
+    Ok(())
+}
+
+/// Copy each item onto a closure's work list, spending each on `countdown`.
+fn push_each<'a, T: Clone + NameBytes + 'a>(
+    work: &mut Vec<Concept>,
+    items: impl IntoIterator<Item = &'a T>,
+    concept: impl Fn(T) -> Concept,
+    countdown: &mut Countdown<'_>,
+) -> crate::StoreResult<()> {
+    for item in items {
+        countdown.spend(item.name_bytes())?;
+        work.push(concept(item.clone()));
+    }
+    Ok(())
 }
 
 fn ordered<T: Ord>(left: T, right: T) -> (T, T) {
@@ -295,31 +403,42 @@ impl Compiled {
         }
         roles.insert(Role::new(TOP_OBJECT, false));
         roles.insert(Role::new(BOTTOM_OBJECT, false));
-        let all: Vec<Role> = roles.iter().cloned().collect();
-        for r in all {
-            roles.insert(r.inverse());
+        let mut countdown = Countdown::new(stop)?;
+        let mut inverses = Vec::new();
+        for r in &roles {
+            countdown.spend(r.name_bytes())?;
+            inverses.push(r.inverse());
         }
+        roles.extend(inverses);
         dprops.insert(BOTTOM_DATA.to_owned());
         // ⊑*: the role inclusions closed under inverses, top greatest, bot least.
         let topr = Role::new(TOP_OBJECT, false);
         let botr = Role::new(BOTTOM_OBJECT, false);
         let mut edges: BTreeMap<Role, BTreeSet<Role>> = BTreeMap::new();
         for (a, b) in &ri {
+            countdown.spend(a.name_bytes() + b.name_bytes())?;
             edges.entry(a.clone()).or_default().insert(b.clone());
         }
         for r in &roles {
+            // Two copies of `r`: its own entry, and bottom's edge to it.
+            countdown.spend(2 * r.name_bytes())?;
             edges.entry(r.clone()).or_default().insert(topr.clone());
             edges.entry(botr.clone()).or_default().insert(r.clone());
         }
         let up: BTreeMap<Role, BTreeSet<Role>> = roles
             .iter()
-            .map(|r| (r.clone(), reach(r, &edges)))
-            .collect();
-        let u = up[&topr].clone();
-        let mut diag = u.clone();
+            .map(|r| {
+                countdown.spend(r.name_bytes())?;
+                Ok((r.clone(), reach(r, &edges, &mut countdown)?))
+            })
+            .collect::<crate::StoreResult<_>>()?;
+        let mut u = BTreeSet::new();
+        copy_each(&mut u, &up[&topr], &mut countdown)?;
+        let mut diag = BTreeSet::new();
+        copy_each(&mut diag, &u, &mut countdown)?;
         for r in &refl {
-            diag.extend(up[r].iter().cloned());
-            diag.extend(up[&r.inverse()].iter().cloned());
+            copy_each(&mut diag, &up[r], &mut countdown)?;
+            copy_each(&mut diag, &up[&r.inverse()], &mut countdown)?;
         }
         let mut dedges: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
         for (a, b) in &di {
@@ -333,8 +452,8 @@ impl Compiled {
         }
         let upd: BTreeMap<String, BTreeSet<String>> = dprops
             .iter()
-            .map(|d| (d.clone(), reach(d, &dedges)))
-            .collect();
+            .map(|d| Ok((d.clone(), reach(d, &dedges, &mut countdown)?)))
+            .collect::<crate::StoreResult<_>>()?;
         let mut bc_data = BTreeSet::new();
         for d in &dprops {
             for g in &ranges {
@@ -363,30 +482,36 @@ impl Compiled {
         let mut succ = BTreeMap::new();
         for r in &c.roles {
             super::check_stop(stop)?;
-            succ.insert(r.clone(), c.cl([Concept::Exists(r.inverse())]));
+            succ.insert(
+                r.clone(),
+                c.cl_read([Concept::Exists(r.inverse())], &mut countdown)?,
+            );
         }
         let mut causes: BTreeMap<Role, BTreeSet<String>> = c
             .roles
             .iter()
             .map(|r| {
+                countdown.spend(r.name_bytes())?;
                 let mut denials = c.pair_clash(&c.up[r], false);
                 denials.extend(c.local_clashes(&succ[r]).into_keys());
-                (r.clone(), denials)
+                Ok((r.clone(), denials))
             })
-            .collect();
+            .collect::<crate::StoreResult<_>>()?;
         loop {
-            super::check_stop(stop)?;
             let mut changed = false;
             for (r, successor) in &succ {
-                let inherited: Vec<_> = successor
+                let inherited = successor
                     .iter()
                     .filter_map(|b| match b {
                         Concept::Exists(role) => causes.get(role),
                         _ => None,
                     })
                     .flatten()
-                    .cloned()
-                    .collect();
+                    .map(|denial| {
+                        countdown.spend(denial.len())?;
+                        Ok(denial.clone())
+                    })
+                    .collect::<crate::StoreResult<Vec<_>>>()?;
                 let into = causes.get_mut(r).expect("every role has a successor type");
                 let before = into.len();
                 into.extend(inherited);
@@ -397,7 +522,7 @@ impl Compiled {
             }
         }
         c.bad = causes;
-        c.t0 = c.cl([]);
+        c.t0 = c.cl_read([], &mut countdown)?;
         Ok(c)
     }
 
@@ -426,20 +551,39 @@ impl Compiled {
 
     /// Close the seed under positive inclusions and existential obligations.
     pub fn cl<I: IntoIterator<Item = Concept>>(&self, seed: I) -> BTreeSet<Concept> {
+        let mut unstopped = Countdown(nrese_owl::Poll::unstopped());
+        self.cl_read(seed, &mut unstopped)
+            .expect("a stop that never reads true never stops the closure")
+    }
+
+    /// `cl`, spending each element it copies onto its work list on `countdown`.
+    fn cl_read<I: IntoIterator<Item = Concept>>(
+        &self,
+        seed: I,
+        countdown: &mut Countdown<'_>,
+    ) -> crate::StoreResult<BTreeSet<Concept>> {
         let mut t = BTreeSet::new();
         let mut work: Vec<Concept> = vec![Concept::Top];
-        work.extend(self.diag.iter().map(|r| Concept::Exists(r.clone())));
+        push_each(&mut work, &self.diag, Concept::Exists, countdown)?;
         work.extend(seed);
         while let Some(b) = work.pop() {
             if t.contains(&b) {
                 continue;
             }
-            t.insert(b.clone());
             if let Some(heads) = self.pi.get(&b) {
-                work.extend(heads.iter().cloned());
+                push_each(&mut work, heads, std::convert::identity, countdown)?;
             }
             match &b {
-                Concept::Exists(r) => work.extend(self.up_of(r).into_iter().map(Concept::Exists)),
+                // `up_of` without its copy: a role's up-set can hold every role.
+                Concept::Exists(r) => match self.up.get(r) {
+                    Some(ups) => push_each(&mut work, ups, Concept::Exists, countdown)?,
+                    None => push_each(
+                        &mut work,
+                        self.u.iter().chain([r]),
+                        Concept::Exists,
+                        countdown,
+                    )?,
+                },
                 Concept::DataExists(d, f) => {
                     // An empty requirement is a conflict in local_clashes. The
                     // obligation still entails the generalisations of its filler.
@@ -456,14 +600,17 @@ impl Compiled {
                                     || support.is_some_and(|known| datatype::within(known, range))
                             })
                         {
+                            countdown.spend(e.len())?;
                             work.push(Concept::DataExists(e.clone(), g.clone()));
                         }
                     }
                 }
                 _ => {}
             }
+            // Moved, not copied: taking an element copies nothing.
+            t.insert(b);
         }
-        t
+        Ok(t)
     }
 
     /// The seeds of an asserted `d(a, v)`: `∃d'.G` for every `d ⊑* d'` and `G ∋ val(v)`.
