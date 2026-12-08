@@ -27,7 +27,11 @@
 //! the required pairs, in the order of the axioms that require them, whose node in layer
 //! zero lies in such a component: a closed walk from it over a required pair's edge puts
 //! `(x, x)` in C. A chain of more than two whose first and last elements are its upper
-//! reports that upper below itself, at the first such axiom, before any of this.
+//! requires that upper below itself, one required pair among the others.
+//!
+//! The work is linear in the axioms, but for the test against the hierarchy: each upper in a
+//! component holding both a required pair's edge and an inclusion's walks that component, so
+//! that part is O(Σ uₛ·eₛ) over such components (uₛ uppers, eₛ edges), polled.
 
 use std::collections::HashMap;
 
@@ -43,13 +47,10 @@ pub(super) fn impossible_role_order(
     ontology: &ReadView,
     poll: &mut Poll<'_>,
 ) -> Result<Option<(ObjProp, ObjProp)>, Stop> {
-    let Some(required) = required_pairs(ontology, poll)? else {
+    let required = required_pairs(ontology, poll)?;
+    if required.is_empty() {
         return Ok(None);
-    };
-    let required = match required {
-        Required::Pairs(pairs) => pairs,
-        Required::Reflexive(upper) => return Ok(Some((upper, upper))),
-    };
+    }
     let mut nodes = Nodes::default();
     let mut edges = Vec::new();
     let mut required_edges = Vec::new();
@@ -135,26 +136,41 @@ pub(super) fn impossible_role_order(
     }
     poll.canonical(&mut uppers)?;
 
-    // Required pairs' and inverses' edges, reversed, each marked whether it is a required
-    // pair's: the walks into an upper within its component.
-    let mut into: Vec<Vec<(u32, bool)>> = vec![Vec::new(); n];
+    // The walks below never leave a component: each node's inclusions and reversed required
+    // pairs within its own component, in their order, kept once.
+    let same = |a: u32, b: u32| joint.component[a as usize] == joint.component[b as usize];
+    let mut inclusions: HashMap<ObjProp, Vec<ObjProp>> = HashMap::new();
+    for (&lower, above) in &hierarchy {
+        poll.tick(above.len())?;
+        let from = layer(nodes.get(lower), 0);
+        let kept: Vec<_> = (above.iter().copied())
+            .filter(|&upper| same(from, layer(nodes.get(upper), 0)))
+            .collect();
+        if !kept.is_empty() {
+            inclusions.insert(lower, kept);
+        }
+    }
+    let mut into: Vec<Vec<u32>> = vec![Vec::new(); n];
     for &(a, b) in &required_edges {
         poll.tick(1)?;
-        into[b as usize].push((a, true));
+        if same(a, b) {
+            into[b as usize].push(a);
+        }
     }
     for v in 0..nodes.len() {
         poll.tick(1)?;
         let inverse = layer(v ^ 1, 1);
-        into[inverse as usize].push((layer(v, 0), false));
-        into[inverse as usize].push((layer(v, 1), false));
+        for from in [layer(v, 0), layer(v, 1)] {
+            if same(from, inverse) {
+                into[inverse as usize].push(from);
+            }
+        }
     }
-    let mut below = Stamps::new(2 * n);
+    let mut below = Stamps::new(n);
     let mut reached = Stamps::new(nodes.len() as usize);
     let mut todo = Vec::new();
     for upper in uppers {
         let u = nodes.get(upper);
-        let home = joint.component[layer(u, 0) as usize];
-        let within = |x: u32| joint.component[x as usize] == home;
         below.next();
         reached.next();
         let mut lowers_found = false;
@@ -167,37 +183,32 @@ pub(super) fn impossible_role_order(
             }
             if x != u {
                 if !lowers_found {
-                    lowers(&into, layer(u, 0), &within, &mut below, poll)?;
+                    lowers(&into, layer(u, 0), &mut below, poll)?;
                     lowers_found = true;
                 }
-                if below.has(2 * layer(x, 0) as usize + 1) {
+                if below.has(layer(x, 0) as usize) {
                     return Ok(Some((lower, upper)));
                 }
             }
-            for &next in hierarchy.get(&lower).into_iter().flatten() {
+            let next = inclusions.get(&lower).into_iter().flatten();
+            for &next in next {
                 poll.tick(1)?;
-                if within(layer(nodes.get(next), 0)) {
-                    todo.push(next);
-                }
+                todo.push(next);
             }
         }
     }
     Ok(None)
 }
 
-/// What the chain axioms require.
-enum Required {
-    /// The pairs `lower < upper`, each once, in the order of the axioms.
-    Pairs(Vec<(ObjProp, ObjProp)>),
-    /// A chain of more than two whose first and last elements are its upper: that upper
-    /// below itself.
-    Reflexive(ObjProp),
-}
-
-/// The pairs each chain axiom requires (§11.2): none for a chain into the top property or
-/// `(r r) ⊑ r`; for a chain whose first or last element is the upper, the others below it;
-/// else every element below it. `None` where no axiom requires one.
-fn required_pairs(ontology: &ReadView, poll: &mut Poll<'_>) -> Result<Option<Required>, Stop> {
+/// The pairs each chain axiom requires (§11.2), each once, in the order of the axioms: none
+/// for a chain into the top property or `(r r) ⊑ r`; for a longer chain whose first and last
+/// elements are its upper, the upper below itself; for a chain whose first or last element is
+/// the upper, the others below it; else every element below it.
+fn required_pairs(
+    ontology: &ReadView,
+    poll: &mut Poll<'_>,
+) -> Result<Vec<(ObjProp, ObjProp)>, Stop> {
+    poll.tick(ontology.axioms.len())?;
     let top = ontology.builtin.top_object.map(ObjProp::Named);
     let mut pairs = Vec::new();
     let mut seen = std::collections::HashSet::new();
@@ -212,7 +223,7 @@ fn required_pairs(ontology: &ReadView, poll: &mut Poll<'_>) -> Result<Option<Req
         let last = chain.len() - 1;
         let lowers = match (chain[0] == *upper, chain[last] == *upper) {
             (true, true) if last == 1 => continue,
-            (true, true) => return Ok(Some(Required::Reflexive(*upper))),
+            (true, true) => std::slice::from_ref(upper),
             (true, false) => &chain[1..],
             (false, true) => &chain[..last],
             (false, false) => chain,
@@ -224,7 +235,7 @@ fn required_pairs(ontology: &ReadView, poll: &mut Poll<'_>) -> Result<Option<Req
                 .filter(|&pair| seen.insert(pair)),
         );
     }
-    Ok((!pairs.is_empty()).then_some(Required::Pairs(pairs)))
+    Ok(pairs)
 }
 
 /// The hierarchy §11.1's `→` gives, each inclusion with its inverses': single inclusions,
@@ -233,6 +244,7 @@ fn hierarchy(
     ontology: &ReadView,
     poll: &mut Poll<'_>,
 ) -> Result<HashMap<ObjProp, Vec<ObjProp>>, Stop> {
+    poll.tick(ontology.axioms.len())?;
     let mut hierarchy: HashMap<ObjProp, Vec<ObjProp>> = HashMap::new();
     let mut include = |lower: ObjProp, upper: ObjProp| {
         for (a, b) in [(lower, upper), (lower.inverse(), upper.inverse())] {
@@ -267,24 +279,16 @@ fn hierarchy(
     Ok(hierarchy)
 }
 
-/// Marks in `below` every node of layer zero that reaches `to` within its component over at
-/// least one required pair's edge: the state `2 x + 1` for node `x` (the state `2 x` for a
-/// walk without one yet).
-fn lowers(
-    into: &[Vec<(u32, bool)>],
-    to: u32,
-    within: &dyn Fn(u32) -> bool,
-    below: &mut Stamps,
-    poll: &mut Poll<'_>,
-) -> Result<(), Stop> {
-    let mut todo = vec![(to, false)];
-    below.set(2 * to as usize);
-    while let Some((y, over)) = todo.pop() {
-        for &(x, required) in &into[y as usize] {
+/// Marks in `below` every node that reaches `to`, a node of layer zero, by a walk of at least
+/// one edge over `into`. Such a walk ends on a required pair's edge, as every inverse's edge
+/// ends in layer one, so a node `x` of layer zero is marked exactly where `(x, to)` is in C.
+fn lowers(into: &[Vec<u32>], to: u32, below: &mut Stamps, poll: &mut Poll<'_>) -> Result<(), Stop> {
+    let mut todo = vec![to];
+    while let Some(y) = todo.pop() {
+        for &x in &into[y as usize] {
             poll.tick(1)?;
-            let state = (x, over || required);
-            if within(x) && below.set(2 * x as usize + usize::from(state.1)) {
-                todo.push(state);
+            if below.set(x as usize) {
+                todo.push(x);
             }
         }
     }

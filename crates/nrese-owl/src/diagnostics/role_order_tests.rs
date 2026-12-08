@@ -92,6 +92,21 @@ fn ring(size: usize) -> Vec<Axiom> {
     axioms
 }
 
+/// `size` chains whose uppers share one inclusion path `size` long into the lower of another
+/// chain, whose upper is included in each first chain's lower: regular, and one component
+/// holding chains and inclusions in which each of `size` uppers walks the whole path.
+fn shared_path(size: usize) -> Vec<Axiom> {
+    let mut axioms = vec![chain(&[named(C), named(Z)], named(U))];
+    for i in 0..size {
+        axioms.push(chain(&[at(A, i), named(Z)], at(B, i)));
+        axioms.push(sub(at(B, i), named(T)));
+        axioms.push(sub(at(T, i), at(T, i + 1)));
+        axioms.push(sub(named(U), at(A, i)));
+    }
+    axioms.push(sub(at(T, size), named(C)));
+    axioms
+}
+
 /// A generated hierarchy: its name and its axioms at a size.
 type Shape = (&'static str, fn(usize) -> Vec<Axiom>);
 
@@ -310,9 +325,13 @@ fn every_generated_hierarchy_costs_work_near_linear_in_its_size() {
 /// - a long chain whose upper is included in its last member: that member and the upper.
 ///
 /// Where the order is reflexive, the first upper of the required pairs, in the order of
-/// their axioms, on a cycle, below itself:
+/// their axioms, on a cycle, below itself; a chain of more than two whose first and last
+/// elements are its upper requires that upper below itself:
 /// - two chains over each other at the deepest level: the deepest level's property;
-/// - the deep chain closed into a cycle: the closing chain's upper, the deepest level's.
+/// - the deep chain closed into a cycle: the closing chain's upper, the deepest level's;
+/// - a chain whose middle element is its upper, then a chain whose first and last elements
+///   are its upper: the first chain's upper;
+/// - a chain of three whose middle element is the inverse of top, its upper: that inverse.
 #[test]
 fn an_irregular_hierarchy_reports_its_pair() {
     let size = 100;
@@ -361,6 +380,19 @@ fn an_irregular_hierarchy_reports_its_pair() {
             closed(size),
             (at(A, 100), at(A, 100)),
         ),
+        (
+            "a middle element, then both ends",
+            vec![
+                chain(&[at(A, 0), at(A, 1), named(Z)], at(A, 1)),
+                chain(&[at(A, 2), named(Z), at(A, 2)], at(A, 2)),
+            ],
+            (at(A, 1), at(A, 1)),
+        ),
+        (
+            "the inverse of top in the middle",
+            vec![chain(&[named(P), inverse(TOP), named(P)], inverse(TOP))],
+            (inverse(TOP), inverse(TOP)),
+        ),
     ];
     for (name, axioms, pair) in cases {
         assert_eq!(checked(axioms).0, Some(pair), "{name}");
@@ -370,7 +402,10 @@ fn an_irregular_hierarchy_reports_its_pair() {
 /// The check as it was before its work was near-linear: every pair of the least order by a
 /// breadth-first search from the required pairs, and the first `(x, x)` it takes; where
 /// there is none, each upper's walk of the hierarchy for a lower it reaches. With the pairs.
-fn reference(ontology: &ReadView) -> (Option<Pair>, HashSet<Pair>) {
+/// At a chain of more than two whose first and last elements are its upper, it returns that
+/// upper below itself at its scan, before any pair, as it did; with `scan_returns` false it
+/// holds that upper below itself as a required pair instead.
+fn reference(ontology: &ReadView, scan_returns: bool) -> (Option<Pair>, HashSet<Pair>) {
     let top = ontology.builtin.top_object.map(ObjProp::Named);
     let mut pairs = VecDeque::new();
     for axiom in &ontology.axioms {
@@ -383,7 +418,8 @@ fn reference(ontology: &ReadView) -> (Option<Pair>, HashSet<Pair>) {
         let last = chain.len() - 1;
         let required = match (chain[0] == *upper, chain[last] == *upper) {
             (true, true) if last == 1 => continue,
-            (true, true) => return (Some((*upper, *upper)), HashSet::new()),
+            (true, true) if scan_returns => return (Some((*upper, *upper)), HashSet::new()),
+            (true, true) => std::slice::from_ref(upper),
             (true, false) => &chain[1..],
             (false, true) => &chain[..last],
             (false, false) => chain,
@@ -458,16 +494,21 @@ fn reference(ontology: &ReadView) -> (Option<Pair>, HashSet<Pair>) {
 }
 
 /// Whether the check agrees with [`reference`] on `axioms`: the same decision; against the
-/// hierarchy, and at a chain whose first and last elements are its upper, the same pair;
-/// where the order is reflexive, a property the reference's order holds below itself.
+/// hierarchy, the same pair; where the order is reflexive, a property the reference's order
+/// holds below itself. Where the reference returns at its scan, before any pair, that order
+/// is its order with the scanned chain's upper held below itself.
 fn agrees(axioms: Vec<Axiom>) -> Result<(), String> {
     let ontology = ontology(axioms);
-    let (old, pairs) = reference(&ontology);
+    let (old, pairs) = reference(&ontology, true);
     let new = impossible_role_order(&ontology, &mut Poll::unstopped()).expect("never stops");
     match (old, new) {
         (None, None) => Ok(()),
-        (Some((l, u)), Some(found)) if l == u && pairs.is_empty() && found == (l, u) => Ok(()),
-        (Some((l, u)), Some((x, y))) if l == u && !pairs.is_empty() => {
+        (Some((l, u)), Some((x, y))) if l == u => {
+            let pairs = if pairs.is_empty() {
+                reference(&ontology, false).1
+            } else {
+                pairs
+            };
             if x == y && pairs.contains(&(x, x)) {
                 Ok(())
             } else {
@@ -483,11 +524,13 @@ fn agrees(axioms: Vec<Axiom>) -> Result<(), String> {
 /// every generated hierarchy at small sizes and on random small role hierarchies (chains
 /// with inverses, into top or with their upper at an end, inclusions, equivalences, inverse
 /// and symmetric properties): the same decision, the same pair against the hierarchy, and
-/// for a reflexive order a property that order holds below itself.
+/// for a reflexive order a property that order holds below itself. Also on uppers sharing
+/// one inclusion path, whose work grows with their number times the path's length.
 #[test]
 fn the_check_decides_as_the_search_over_every_pair() {
     let mut wrong = Vec::new();
-    for (name, axioms) in shapes() {
+    let shared = shape("uppers sharing an inclusion path", shared_path);
+    for (name, axioms) in shapes().into_iter().chain([shared]) {
         for size in [2, 5, 13] {
             if let Err(why) = agrees(axioms(size)) {
                 wrong.push(format!("{name} at {size}: {why}"));
