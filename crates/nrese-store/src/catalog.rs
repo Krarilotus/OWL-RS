@@ -1251,7 +1251,7 @@ impl Catalog {
             (Removal::Pending, Ok(())) => {
                 Err(format!("{} is removed at the next start", dir.display()))
             }
-            (Removal::Pending, Err(why)) => Err(format!("{why}; {} stays", dir.display())),
+            (Removal::Pending, Err(why)) => Err(format!("{why}; its files weren't all removed")),
         }
     }
 }
