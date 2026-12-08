@@ -759,6 +759,7 @@ impl Processor {
     /// on an explicit stack rather than by recursion: a term that waits for another runs
     /// again from its start once that one is defined. `defined` marks a term in progress
     /// (`false`) or defined (`true`); a term that waits for one in progress is a cycle.
+    /// The stack is built only once the first run waits.
     fn define_terms(
         &mut self,
         active: &mut Context,
@@ -770,13 +771,16 @@ impl Processor {
         if defined.get(term) == Some(&true) {
             return Ok(());
         }
+        let mut previous = None;
+        let mut step = self.create_term(active, local, term, &mut previous, defined, args)?;
+        if step.is_ok() {
+            return Ok(());
+        }
         let mut stack = vec![Pending {
             term: term.to_owned(),
-            previous: None,
+            previous,
         }];
-        while let Some(top) = stack.last_mut() {
-            let step =
-                self.create_term(active, local, &top.term, &mut top.previous, defined, args)?;
+        loop {
             match step {
                 Ok(()) => {
                     stack.pop();
@@ -793,8 +797,11 @@ impl Processor {
                     previous: None,
                 }),
             }
+            let Some(top) = stack.last_mut() else {
+                return Ok(());
+            };
+            step = self.create_term(active, local, &top.term, &mut top.previous, defined, args)?;
         }
-        Ok(())
     }
 
     /// IRI Expansion during context processing, once the terms of the local context it
