@@ -783,7 +783,33 @@ def parse_query_definitions() -> dict:
         "filter-or-2000": "SELECT ?u WHERE { ?u e:age ?a FILTER(" + " || ".join(f"?a = {i}" for i in range(2000)) + ") }",
         "path-alternatives-300": "SELECT ?y WHERE { e:u1 (" + "|".join(f"e:p{i}" for i in range(300)) + ")+ ?y }",
         "expression-depth-120": "SELECT ?v WHERE { ?u e:age ?a BIND(" + "(" * 120 + "?a" + " + 1)" * 120 + " AS ?v) }",
+        # The parser's checks one path at a time: groups nested with a BIND and a LATERAL each (the scope
+        # check), VALUES with many names, a projection and GROUP BY over many names, one aggregate used
+        # again, and variables whose leading underscores collide with the prefix of generated names.
+        "lateral-binds-40": "SELECT * WHERE { ?s0 e:follows ?o0 "
+                            + "".join(f"{{ ?s{i} e:follows ?o{i} BIND(?o{i - 1} AS ?b{i}) LATERAL {{ ?o{i} e:name ?n{i} }} "
+                                      for i in range(1, 41))
+                            + "}" * 40 + " }",
+        "values-names-500": "SELECT * WHERE { VALUES (" + " ".join(f"?v{i}" for i in range(500)) + ") { ("
+                            + " ".join(str(i) for i in range(500)) + ") } }",
+        "group-by-names-300": "SELECT " + " ".join(f"?x{i}" for i in range(300)) + " WHERE { "
+                              + " ".join(f"?u e:p{i} ?x{i} ." for i in range(300)) + " } GROUP BY "
+                              + " ".join(f"?x{i}" for i in range(300)),
+        "aggregate-again-300": "SELECT ?u (COUNT(?f) AS ?c) WHERE { ?u e:follows ?f } GROUP BY ?u HAVING ("
+                               + " && ".join(f"COUNT(?f) > {i}" for i in range(300)) + ")",
+        "underscore-names-300": "SELECT * WHERE { "
+                                + " ".join(f"?{'_' * 20}v{i} e:follows [ e:name ?n{i} ] ." for i in range(300)) + " }",
+        # Groups that each begin a scope check: OPTIONALs nested 60 deep, three BINDs after each.
+        "optional-three-binds-60": "ASK { " + optional_binds(60, 3) + " }",
     }
+
+
+def optional_binds(depth: int, binds: int) -> str:
+    """`{ ?s ?p ?o OPTIONAL { ... } BIND(1 AS ?bK) ... }`, `depth` levels, `binds` BINDs after each OPTIONAL."""
+    unit = "{ ?s ?p ?x }"
+    for k in range(depth, 0, -1):
+        unit = "{ ?s ?p ?o OPTIONAL " + unit + "".join(f" BIND({n + 1} AS ?{'bcd'[n]}{k})" for n in range(binds)) + " }"
+    return unit
 
 
 def cache_log(entries: int = 1000, seed: int = 7) -> Path:
