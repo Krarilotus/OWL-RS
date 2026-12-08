@@ -30,6 +30,7 @@ mod responses;
 mod result_stream;
 mod routes;
 mod service_description;
+mod settings_patch;
 mod shacl;
 mod sparql;
 pub(crate) use sparql::{COMPLETENESS, claim_header, refused_or};
