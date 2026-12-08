@@ -22,7 +22,8 @@
 #                                  and its doc tests when it changed (scripts/miri.sh); the
 #                                  suite contracts the files reach, by what each declares it
 #                                  reads (benches/suite/tests/contracts.py), the crate scan its
-#                                  own step. By
+#                                  own step; cargo-deny's licences, bans and sources where a
+#                                  lockfile, a manifest or deny.toml changed (deny_steps). By
 #                                  hand: HEAD, from its upstream (else from where it left
 #                                  origin's refactor/engine-v2), so a push then finds the pass;
 #                                  NRESE_PUSH_REF names the ref it will go to, as the hook's
@@ -39,7 +40,9 @@
 #                                  probes:: module); the generated-views drift tests, always; one
 #                                  seed of their random tests (push's first); the state explorer's
 #                                  targets (scripts/lib/explorer-targets.txt); the guards that need
-#                                  no build; the suite contracts by push's rule. Its pass is its own tier's (scripts/lib/gate-key.sh):
+#                                  no build; the suite contracts by push's rule; cargo-deny's
+#                                  licences, bans and sources where a lockfile, a manifest or
+#                                  deny.toml changed, as push has them. Its pass is its own tier's (scripts/lib/gate-key.sh):
 #                                  it never stands for a push pass, lands nothing, and says nothing
 #                                  of the crates depending on them.
 #        scripts/check.sh windows [COMMIT]
@@ -725,6 +728,66 @@ deny_version() {
   fi
 }
 
+# cargo-deny's checks CHECKS... (deny.toml) of the workspace, then of the bench harness, a workspace of its own
+# under the root's deny.toml: red where either is.
+# --locked: the graph the lockfile holds, never one cargo-deny would refresh (the lock check judges the file).
+# --color never: its verdict lines plain, whatever CARGO_TERM_COLOR says (advisories_reported reads them).
+deny_both() {
+  local code=0
+  cargo deny --locked --color never --all-features check "$@" || code=1
+  cargo deny --manifest-path benches/nrese-bench-harness/Cargo.toml --config deny.toml --locked --color never \
+    --all-features check "$@" || code=1
+  return $code
+}
+
+# Whether the files change what cargo-deny's licences, bans and sources read: a lockfile, a manifest or
+# deny.toml. Only our own changes move these, so a red step is always the change's to fix.
+deny_reached() { printf '%s\n' "$@" | grep -qE '(^|/)Cargo\.(toml|lock)$|^deny\.toml$'; }
+
+# The dependency checks the landing tiers run where a change reaches them (deny_reached): the pinned
+# cargo-deny, then the licences, bans and sources, blocking. Never the advisories: a new one appears with no
+# change of ours, so they are the nightly's (advisories_reported).
+deny_steps() {
+  step "cargo-deny version" deny_version
+  step "deny (licences, bans, sources)" deny_both bans licenses sources
+}
+
+# The advisories (RustSec) of both workspaces, the nightly's alone. Red names each crate and advisory. A red
+# step here is a report to the orchestrator, not "the line is broken": no landing gate runs it, so it stops
+# no lead's landing (a red nightly still holds a release, as any does). Until the day in
+# scripts/lib/advisories-block-from (YYYY-MM-DD, UTC; the orchestrator moves it), what it finds is printed
+# and the step passes; from that day it is red. No day there: red.
+# A pass or the grace rests on what shows the scan whole: both workspaces ended in their verdict line, and
+# every diagnostic is a finding or the note of a configured ignore, by the codes of the pinned cargo-deny
+# (0.20.2, src/advisories/diags.rs, enum Code). Any other diagnostic (a crate's index entry unread, no index
+# cache, an ignore that names no advisory or matched none), one without a code, or a code the pin doesn't
+# know is red whatever the day and whatever the exit status. So is a warning or error in its log (stderr,
+# "YYYY-MM-DD HH:MM:SS [WARN]"): it logs, and goes on, when it can't read an entry of the advisory database.
+# A failed scan with no finding is red.
+deny_findings='vulnerability|notice|unmaintained|unsound|yanked'
+deny_notes='advisory-ignored|yanked-ignored'
+deny_codes() { sed -nE 's/^(error|warning|note|help)(\[([^]]*)\])?:.*/[\3]/p' "$1"; }
+advisories_reported() {
+  local from out code verdicts found other logged
+  out=$(mktemp) || return 1
+  deny_both advisories 2>&1 | tee "$out"
+  code=${PIPESTATUS[0]}
+  verdicts=$(grep -cE '^advisories (ok|FAILED)' "$out")
+  found=$(deny_codes "$out" | grep -cxE "\[($deny_findings)\]")
+  other=$(deny_codes "$out" | grep -cvxE "\[($deny_findings|$deny_notes)\]")
+  logged=$(grep -cE '^[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2} \[(WARN|ERROR)\]' "$out")
+  rm -f -- "${out:?}"
+  [ "$verdicts" -eq 2 ] && [ "$other" -eq 0 ] && [ "$logged" -eq 0 ] || return 1
+  [ "$code" -ne 0 ] || return 0
+  [ "$found" -gt 0 ] || return 1
+  from=$(tr -d '\r\n ' < scripts/lib/advisories-block-from 2> /dev/null)
+  if [ -n "$from" ] && [[ "$(date -u +%F)" < "$from" ]]; then
+    echo "advisories above reported; red from $from (scripts/lib/advisories-block-from)" >&2
+    return 0
+  fi
+  return 1
+}
+
 # Each crate compiled alone, with only the features it and its dev-dependencies turn on: a crate's
 # tests run in one run with other crates' (nextest), which unifies features, so a crate that compiles
 # only because another turns a feature on would pass there and fail `cargo test -p` for its developer.
@@ -873,7 +936,11 @@ if [[ $mode =~ ^(windows|stack|push|quick|nightly)$ ]] && [ -z "${NRESE_ON_BUILD
              "(scripts/lib/gate-tools.txt python-windows): it can't be checked" >&2; exit 2; }
     identity="$identity $(gate_python "$runtime")"
   fi
-  key=$(gate_key "$mode" "$keyed" "$list_hash" "$identity")
+  # A nightly pass is its day's (UTC): the advisories it reads change with no change of ours, so a later
+  # day's nightly of the same tree runs again and reads them (advisories_reported); the same day's carries.
+  day=""
+  [ "$mode" != nightly ] || day=" day=$(date -u +%F)"
+  key=$(gate_key "$mode" "$keyed" "$list_hash" "$identity$day")
   # A Windows pass that ran every suite contract (its list empty) stands for any selection of them.
   if record=$(gate_pass "$key") || { [ "$mode" = windows ] && [ -s "$list" ] \
       && record=$(gate_pass "$(gate_key "$mode" "$keyed" "$(git hash-object --stdin < /dev/null)" "$identity")"); }; then
@@ -996,6 +1063,7 @@ case "$mode" in
       step miri bash scripts/miri.sh
       step "doc tests (nrese-exec)" "$guarded" test --locked --doc -p nrese-exec
     fi
+    if deny_reached "${files[@]}"; then deny_steps; fi
     side_steps "${files[@]}"
     ;;
   quick)
@@ -1041,6 +1109,7 @@ case "$mode" in
       step features bash scripts/check-features.sh
       step "crates alone" crates_alone "${changed[@]}"
     fi
+    if deny_reached "${files[@]}"; then deny_steps; fi
     guards "${files[@]}"
     mapfile -t reached < <(printf '%s\n' "${files[@]}" | reached_contracts)
     suite_contracts "${reached[@]}"
@@ -1095,6 +1164,8 @@ case "$mode" in
     #   names). Push, quick and the Windows gate run only those a change reaches, so this is where every
     #   tree the nightly runs gets them whole (a tree it passed before is carried, as for its other
     #   steps); a contract no change reaches would otherwise never run again.
+    # - dependency checks: cargo-deny's licences, bans and sources, and the advisories, which only this
+    #   tier reads (advisories_reported: red from the day scripts/lib/advisories-block-from names).
     # A later full run (the status sweep's) is a step here, not a job, with its selection in the receipt.
     mapfile -t everything < <(workspace_packages)
     [ ${#everything[@]} -gt 0 ] || { echo "no workspace packages found" >&2; exit 2; }
@@ -1116,6 +1187,9 @@ case "$mode" in
       known=(known=known)
     fi
     suite_contracts
+    # Every dependency check, the advisories too: the one tier that reads them regularly.
+    deny_steps
+    step "deny (advisories)" advisories_reported
     step receipt receipt full-forms=not-ignored "count=exact:nrese-sparql::it/$count" "${known[@]}" "${stack[@]}"
     ;;
   nightly-outside)

@@ -41,6 +41,7 @@ echo "cargo $*" >> "$CALLS"
 case "$1" in
   metadata) echo '{"packages":[{"name":"alpha"},{"name":"beta"}]}' ;;
   nextest) exit 1 ;;
+  deny) [ "$2" != --version ] || echo "cargo-deny 0.20.2 (stand-in)" ;;
   tree) case "$3" in alpha) printf 'alpha v0.1.0\\nbeta v0.1.0\\n' ;; beta) printf 'beta v0.1.0\\n' ;; esac ;;
 esac
 exit 0
@@ -64,6 +65,7 @@ STUBS = {
                                      '.write("python-names " + " ".join(sys.argv[1:]) + "\\n")\n',
     "scripts/lib/test-targets.py": 'import sys\nprint("-p " + sys.argv[2] + " --lib")\n',
     "scripts/lib/fuzz-targets.txt": "alpha:lib:random\nbeta:lib:random\n",
+    "scripts/lib/gate-tools.txt": "cargo-deny 0.20.2\n",  # the dependency checks' pin (check.sh deny_version)
     "benches/suite/tests/isolation.py": 'import os\nopen(os.environ["CALLS"], "a").write("suite\\n")\n',
     # Contracts the tier selects by what they read (benches/suite/tests/contracts.py, copied in as it
     # is): one of the gate's scripts, and the crate scan, which a crate's sources reach.
@@ -99,10 +101,11 @@ TABLE = [part | frozenset(side) for part in CRATE_PARTS for n in range(len(SIDE)
 
 def workspace_runs(calls):
     """The tier's workspace cargo runs, in order, as called: cargo itself (but a separate project's,
-    named by --manifest-path) and the build admission (scripts/cargo-guarded.sh), which runs every
-    build, lint and test."""
+    named by --manifest-path, and cargo-deny, which builds nothing: a side check, its step in the
+    summary) and the build admission (scripts/cargo-guarded.sh), which runs every build, lint and test."""
     return [line for line in calls
-            if line.split()[0] in ("cargo", "guarded") and "--manifest-path" not in line.split()]
+            if line.split()[0] in ("cargo", "guarded") and "--manifest-path" not in line.split()
+            and line.split()[:2] != ["cargo", "deny"]]
 
 
 def side_checks(stdout, calls):

@@ -162,13 +162,20 @@ class NightlyOnTheFleet(fixture.Repo):
         self.fleet("done", self.tree(tip), [], tier="nightly")
         done = self.nightly()
         self.assertEqual(done.returncode, 0, f"SPEC nightly-verified: {done.stderr}")
-        self.assertRegex(self.passes()[0], rf"^nightly {self.tree(tip)} [0-9a-f]{{40}} \S+ flags=\S* tools=\S+ fleet"
-                                           rf" \| {tip} fleet:gate-1@", "SPEC nightly-record")
+        self.assertRegex(self.passes()[0], rf"^nightly {self.tree(tip)} [0-9a-f]{{40}} \S+ flags=\S* tools=\S+"
+                                           rf" day=\d{{4}}-\d\d-\d\d fleet \| {tip} fleet:gate-1@", "SPEC nightly-record")
         again = self.nightly()
         self.assertEqual((again.returncode, len(self.submitted())), (0, 1), f"SPEC nightly-verified: {again.stderr}")
+        # A pass is its day's (the advisories it read change with no change of ours): the same tree on a later
+        # day runs again. Here the pass is made an earlier day's.
+        passed = Path(self.git(self.repo, "rev-parse", "--absolute-git-dir")) / "nrese-gate-passed"
+        passed.write_text(re.sub(r"day=\S+", "day=2000-01-01", passed.read_text()))
+        self.fleet("done", self.tree(tip), [], tier="nightly")
+        later = self.nightly()
+        self.assertEqual((later.returncode, len(self.submitted())), (0, 2), f"SPEC nightly-day: {later.stderr}")
         self.fleet("pending")
         pushed = self.push(("refs/heads/pkg/x", tip, "refs/heads/pkg/x", ZERO))
-        self.assertEqual((pushed.returncode != 0, [m for m, _, _ in self.submitted()]), (True, ["nightly", "push"]),
+        self.assertEqual((pushed.returncode != 0, [m for m, _, _ in self.submitted()]), (True, ["nightly", "nightly", "push"]),
                          f"SPEC nightly-not-push: a nightly pass let a push through\n{pushed.stderr}")
         other = self.commit("b.txt", "b changed\n")
         self.nightly()
@@ -218,11 +225,25 @@ class NightlyOnTheFleet(fixture.Repo):
 # FAILED_TESTS names it), else $FAKE/full.xml.
 # A call holding FAIL fails; one holding FAILED_TESTS exits as nextest does when tests failed (100); one
 # holding EMPTY selects no test (4 with --no-tests=fail).
+# cargo-deny's calls are recorded too; its version is the pinned one; its advisories check ends in its
+# summary line as cargo-deny's does. Its run prints DIAG as a diagnostic header ("severity[code]", or a
+# severity alone) naming RUSTSEC-0000-0001 in crate-a, then "advisories ok" or, with DENY_EXIT not 0,
+# "advisories FAILED", and exits DENY_EXIT (0 by default). VERDICTS=1 leaves the harness workspace's verdict
+# line out, VERDICTS=0 both, as a scan that stopped before its verdict (no advisory database) does. LOG is a
+# level its log writes a line at first, as cargo-deny's does: "YYYY-MM-DD HH:MM:SS [LEVEL] message", on stderr,
+# where its diagnostics go too (its verdicts go to stdout).
 CARGO = """#!/bin/sh
 case "$1" in
   metadata) echo '{"packages":[{"name":"alpha"},{"name":"beta"},{"name":"gamma"},{"name":"nrese-server"}],'\
 '"target_directory":"'"$TARGET"'","workspace_root":"'"$PWD"'"}' ;;
   nextest) exit 0 ;;
+  deny) echo "cargo $*" >> "$CALLS"; [ "$2" != --version ] || echo "cargo-deny 0.20.2 (stand-in)"
+    case "$*" in *advisories*)
+      [ -z "${LOG:-}" ] || echo "2026-12-08 00:00:00 [$LOG] failed to read directory entry: crates/a" >&2
+      [ -z "${DIAG:-}" ] || echo "$DIAG: RUSTSEC-0000-0001 in crate-a" >&2
+      case "${VERDICTS:-2}$*" in 0*|1*nrese-bench-harness*) exit "${DENY_EXIT:-0}" ;; esac
+      if [ "${DENY_EXIT:-0}" = 0 ]; then echo "advisories ok"; else echo "advisories FAILED"; fi
+      exit "${DENY_EXIT:-0}" ;; esac ;;
 esac
 """
 GUARDED = """#!/bin/sh
@@ -356,6 +377,7 @@ class NightlyTier(unittest.TestCase):
         lines = self.calls.read_text().splitlines() if self.calls.exists() else []
         calls = [c for c in lines if c.startswith("guarded ")]
         self.contracts = [c for c in lines if c.startswith("contracts ")]
+        self.deny = [c for c in lines if c.startswith("cargo deny")]
         self.calls.unlink(missing_ok=True)
         return done.returncode, steps, calls, done.stdout + done.stderr
 
@@ -385,8 +407,18 @@ class NightlyTier(unittest.TestCase):
         self.assertEqual(steps, dict.fromkeys(["W3C data", "inventory", "test (full forms)", "count past 64 bits",
                                                "stack guard: build",
                                                *(f"stack guard: {t.split('::')[1]}" for t in STACK),
-                                               "crate scan", "suite contracts", "receipt"], 0),
+                                               "crate scan", "suite contracts", "cargo-deny version",
+                                               "deny (licences, bans, sources)", "deny (advisories)", "receipt"], 0),
                          f"SPEC nightly-steps\n{out}")
+        # Every dependency check of both workspaces (the bench harness's under the root's deny.toml), the
+        # advisories too: the one tier that reads them.
+        harness = "--manifest-path benches/nrese-bench-harness/Cargo.toml --config deny.toml"
+        self.assertEqual(self.deny, ["cargo deny --version",
+                                     "cargo deny --locked --color never --all-features check bans licenses sources",
+                                     f"cargo deny {harness} --locked --color never --all-features check bans licenses sources",
+                                     "cargo deny --locked --color never --all-features check advisories",
+                                     f"cargo deny {harness} --locked --color never --all-features check advisories"],
+                         f"SPEC nightly-deny-whole\n{out}")
         # Every suite contract, unselected: the one place a tree gets them whole (push, quick and the Windows
         # gate run those a change reaches).
         self.assertEqual(self.contracts, ["contracts crate_scan", "contracts discover -s benches/suite/tests"],
@@ -401,6 +433,55 @@ class NightlyTier(unittest.TestCase):
         self.assertEqual({k: receipt[k] for k in ("kind", "commit", "tree", "dirty", "host", "job", "attempt", "complete")},
                          {"kind": "nightly", "commit": head[0], "tree": head[1], "dirty": False, "host": "test-host-1",
                           "job": "gate-1", "attempt": "gate-1:0:1:1", "complete": True}, "SPEC receipt-fields")
+
+    def test_a_pass_or_the_grace_rests_on_a_whole_scan_by_the_checkers_own_codes(self):
+        # Spec (the orchestrator, 7 Dec 2026: the advisories reported on the first night, blocking from the
+        # second, the blocking day the orchestrator's to move; 8 Dec 00:10: a pass or the grace rests on what
+        # shows the scan whole): before the day in scripts/lib/advisories-block-from the step passes, printing
+        # each finding by name; from that day (UTC) it is red; with no day there, red. Whole means both
+        # workspaces ended in their verdict line and every diagnostic is a finding or the note of a configured
+        # ignore, by the codes of the pinned cargo-deny 0.20.2 (src/advisories/diags.rs, enum Code, with the
+        # severity each is built with). Its findings get the day's rule; its notes leave a whole scan whole;
+        # each other code, a diagnostic with no code and a code the pin doesn't have are red whatever the day
+        # and whatever the exit status; exit 0 with one verdict line missing is red, as is a scan that stopped
+        # before its verdicts; a warning or error in its log (an advisory database entry it could not read) is
+        # red with an otherwise whole scan. (Each case is one whole nightly run, about 2 s on Windows: every finding gets
+        # the grace and one the day; exit 0 never reads the day, so each other code runs at exit 0 and 1.)
+        findings = ("vulnerability", "notice", "unmaintained", "unsound", "yanked")
+        notes = ("advisory-ignored", "yanked-ignored")
+        others = ("warning[index-failure]", "error[index-cache-load-failure]", "warning[advisory-not-detected]",
+                  "warning[yanked-not-detected]", "warning[unknown-advisory]", "error", "warning[not-a-0-20-2-code]")
+        before, since = "2999-01-01\n", "2000-01-01\n"
+        cases, want = {}, {}
+        for code in findings:
+            cases[code, "before"], want[code, "before"] = (before, {"DIAG": f"error[{code}]", "DENY_EXIT": "1"}), 0
+        cases["yanked", "from"], want["yanked", "from"] = (since, {"DIAG": "error[yanked]", "DENY_EXIT": "1"}), 1
+        for code in notes:
+            cases[code, "from"] = (since, {"DIAG": f"note[{code}]"})
+            want[code, "from"] = 0
+        for diag in others:
+            for exit in ("0", "1"):
+                cases[diag, f"exit {exit}"], want[diag, f"exit {exit}"] = (before, {"DIAG": diag, "DENY_EXIT": exit}), 1
+        cases["nothing found", "from"], want["nothing found", "from"] = (since, {}), 0
+        cases["one verdict", "exit 0"], want["one verdict", "exit 0"] = (before, {"VERDICTS": "1"}), 1
+        for level in ("WARN", "ERROR"):
+            cases[level, "logged"], want[level, "logged"] = (before, {"LOG": level}), 1
+        cases["no verdict", "exit 1"] = (before, {"DIAG": "error", "DENY_EXIT": "1", "VERDICTS": "0"})
+        want["no verdict", "exit 1"] = 1
+        cases["no day"], want["no day"] = (None, {"DIAG": "error[vulnerability]", "DENY_EXIT": "1"}), 1
+        day = self.repo / "scripts/lib/advisories-block-from"
+        got, said = {}, None
+        for key, (text, env) in cases.items():
+            day.unlink(missing_ok=True)
+            if text:
+                day.write_text(text, newline="\n")
+            _, steps, _, out = self.tier(**env)
+            got[key] = steps.get("deny (advisories)")
+            if key == ("vulnerability", "before"):
+                said = "RUSTSEC-0000-0001 in crate-a" in out
+        self.maxDiff = None
+        self.assertEqual(got, want, "SPEC nightly-advisories-whole")
+        self.assertTrue(said, "SPEC nightly-advisories-day: a finding reported before the day is printed by name")
 
     def test_a_receipt_short_of_its_inventory_is_not_green(self):
         # Spec: not green when a test a step selected has no outcome (one
