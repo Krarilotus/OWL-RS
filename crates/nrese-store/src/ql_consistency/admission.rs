@@ -15,7 +15,9 @@ use sha2::{Digest, Sha256};
 
 use super::datatype::{self, QlDatatype};
 use super::kept::Heap;
-use super::kernel::{Clause, Compiled, Concept, KeySupports, Role, singleton};
+use super::kernel::{
+    Clause, Compiled, Concept, Countdown, KeySupports, NameBytes, Role, singleton,
+};
 use super::witness::{DataAssertion, DataChecks, Premise};
 use super::{Cause, Omissions, StoreReading};
 
@@ -237,6 +239,8 @@ struct Reader<'a> {
     ontology: &'a Ontology,
     name: &'a dyn Fn(Term) -> String,
     stop: &'a dyn Fn() -> bool,
+    /// The bridge builder's units, read at the countdown's boundary.
+    countdown: RefCell<Countdown<'a>>,
     admit: Admit<'a>,
     class_keys: RefCell<FunctionalKeys>,
     definitions: BTreeMap<Term, (usize, RangeId)>,
@@ -311,6 +315,7 @@ fn read_axioms<'a>(
         ontology,
         name,
         stop,
+        countdown: RefCell::new(Countdown::new(stop)?),
         admit,
         class_keys: RefCell::default(),
         definitions: BTreeMap::new(),
@@ -1148,13 +1153,18 @@ impl Abstraction<'_, '_> {
 
     fn sup(&mut self, left: Concept, expression: ExprId) -> Result<(), WitnessError> {
         for expression in conjuncts(self.reader.ontology, expression) {
-            if (self.reader.stop)() {
-                return Err(WitnessError::Stopped);
-            }
+            let before = self.out.len();
             if !self.sup_root(&left, expression)? {
                 let name = self.named(expression)?;
                 self.out.push(Clause::IncludeClass(left.clone(), name));
             }
+            // A conjunct spends the names of the clauses it made.
+            let bytes = self.out[before..].iter().map(NameBytes::name_bytes).sum();
+            self.reader
+                .countdown
+                .borrow_mut()
+                .spend(bytes)
+                .map_err(|_| WitnessError::Stopped)?;
         }
         Ok(())
     }
