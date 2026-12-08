@@ -4290,13 +4290,21 @@ impl StoreService {
 }
 
 /// `work` on a thread of [`nrese_sparql_syntax::QUERY_STACK`], which ends before this
-/// returns; its panic is resumed here.
+/// returns; its panic is resumed here. On a worker of a Rayon pool the wait runs the pool's
+/// work meanwhile, so `work` that queues work there (a parallel sort) never waits on it.
 fn on_stack<T: Send>(work: impl FnOnce() -> T + Send) -> std::io::Result<T> {
     std::thread::scope(|scope| {
         let thread = std::thread::Builder::new()
             .name("nrese-open".to_owned())
             .stack_size(nrese_sparql_syntax::QUERY_STACK)
             .spawn_scoped(scope, work)?;
+        if rayon::current_thread_index().is_some() {
+            while !thread.is_finished() {
+                if rayon::yield_now() != Some(rayon::Yield::Executed) {
+                    std::thread::park_timeout(std::time::Duration::from_millis(1));
+                }
+            }
+        }
         Ok(thread
             .join()
             .unwrap_or_else(|panic| std::panic::resume_unwind(panic)))
