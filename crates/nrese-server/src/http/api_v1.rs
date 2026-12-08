@@ -55,9 +55,12 @@ pub async fn repositories(
         true => why.to_owned(),
         false => crate::state::UNAVAILABLE_UNTIL_RESTART.to_owned(),
     });
+    // Its title from its settings, as its own read gives it.
     let mut entries: Vec<RepositoryEntry> = vec![entry(
         DEFAULT_REPOSITORY.to_owned(),
-        None,
+        catalog
+            .settings(DEFAULT_REPOSITORY)
+            .and_then(|settings| settings.title),
         default_unavailable,
     )];
     entries.extend(
