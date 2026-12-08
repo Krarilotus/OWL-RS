@@ -669,6 +669,7 @@ impl StoreService {
             max_triple_term_depth: config.max_triple_term_depth,
             // A replica's content comes only from its primary's log, from the open on.
             replica: config.replica,
+            compaction_memory: config.compaction_memory(),
             ..EngineConfig::default()
         };
         let engine = match config.mode {

@@ -139,6 +139,10 @@ pub struct StoreConfig {
     /// sorted in chunks spilled to the data directory (see
     /// `nrese_engine::DurabilityConfig::bulk_load_memory`).
     pub bulk_load_memory_bytes: u64,
+    /// What a merge of index runs may hold beside the run it builds, in bytes (`0`: no
+    /// limit; `budgets.compaction_memory`, see
+    /// `nrese_engine::EngineConfig::compaction_memory`).
+    pub compaction_memory_bytes: u64,
     /// What a bulk load does with a statement it can't read (`store.invalid_statements`):
     /// quarantine it and load the rest, or stop ([`crate::quarantine`]). A load may ask
     /// for either ([`crate::BulkLoadRequest::invalid`]).
@@ -458,6 +462,7 @@ impl StoreConfig {
             map_checkpoints: true,
             checkpoint_after_wal_bytes: DEFAULT_CHECKPOINT_AFTER_WAL_BYTES,
             bulk_load_memory_bytes: 0,
+            compaction_memory_bytes: 0,
             invalid_statements: crate::quarantine::InvalidStatements::Quarantine,
             wal_archive: false,
             wal_damage: nrese_engine::WalDamage::Refuse,
@@ -503,6 +508,7 @@ impl StoreConfig {
             map_checkpoints: true,
             checkpoint_after_wal_bytes: DEFAULT_CHECKPOINT_AFTER_WAL_BYTES,
             bulk_load_memory_bytes: 0,
+            compaction_memory_bytes: 0,
             invalid_statements: crate::quarantine::InvalidStatements::Quarantine,
             wal_archive: false,
             wal_damage: nrese_engine::WalDamage::Refuse,
@@ -514,6 +520,11 @@ impl StoreConfig {
             dl: crate::dl::DlConfig::default(),
             replica: false,
         }
+    }
+
+    /// [`Self::compaction_memory_bytes`] as the engine takes it: `None` for no limit.
+    pub fn compaction_memory(&self) -> Option<u64> {
+        (self.compaction_memory_bytes > 0).then_some(self.compaction_memory_bytes)
     }
 
     #[must_use]
