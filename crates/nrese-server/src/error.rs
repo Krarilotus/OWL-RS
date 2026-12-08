@@ -354,9 +354,7 @@ fn incomplete_answer(answer: &nrese_store::IncompleteAnswer) -> Response {
             "type": "https://nrese.dev/problems/incomplete-answer",
             "title": "Incomplete Answer",
             "status": status.as_u16(),
-            "detail": format!(
-                "the answers can't be proven complete under OWL 2 DL: {answer}"
-            ),
+            "detail": format!("the answers can't be proven complete: {answer}"),
             "regime": completeness.regime.map(|r| r.as_str()),
             "reasons": completeness
                 .reasons

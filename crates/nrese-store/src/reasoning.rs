@@ -178,13 +178,16 @@ impl MaterialisationReport {
     }
 }
 
-/// [`nrese_reasoner::engine::maintain_with`] on a commit, with its report: the violations the
-/// change introduced (charged to `memory`, the request's part), what it did, the ground
-/// program to reuse, and whether it equated a literal with another term
+/// [`nrese_reasoner::engine::maintain_with`] on a commit, or on the speculative change of a
+/// refutation ([`StoreService::entails`](crate::StoreService::entails)), with its report: the
+/// violations the change introduced (charged to `memory`, the request's part), what it did,
+/// the ground program to reuse, and whether it equated a literal with another term
 /// ([`nrese_reasoner::engine::Maintenance::literal_equality`]). Where maintenance
 /// installed a rebuilt closure over a state assessed consistent (`base_consistent`), the
 /// rebuild's own violations judge the change alone: the delta reads less than the rebuilt
-/// state holds. Otherwise the delta's report stands, as before.
+/// state holds. Otherwise maintenance's report of the violations the change introduced stands,
+/// as before: the delta's, or, for a redeclaration or a change to the hidden classes, a
+/// comparison of the rebuilds before and after the change.
 pub(crate) fn apply_delta(
     program: &Program,
     ground: Option<&GroundProgram>,

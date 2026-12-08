@@ -4351,6 +4351,16 @@
               }
             },
             "description": "The statement doesn't hold, or reasoning is off; under `owl2-dl`, a statement the rules don't derive is explained by `owl2_dl` (a minimal set of axioms) if OWL 2 DL entails it"
+          },
+          "422": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "The statement holds and the search found no derivation within its limits (4,096 inferred statements examined, up to 16 ordinary derivations kept of each, plus any axiom candidate) nor, under `owl2-dl`, an OWL 2 DL justification; or under `owl2-dl` OWL 2 DL doesn't decide it (problem type `https://nrese.dev/problems/incomplete-answer`)"
           }
         },
         "summary": "Why the statement `subj pred obj` (N-Triples terms, as RDF4J's parameters) holds: a\nderivation from asserted statements, the statement first. 404 if it doesn't hold or\nreasoning is off; 403 for users whose grant covers only some graphs.",

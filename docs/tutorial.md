@@ -69,7 +69,8 @@ content-type: application/problem+json
       "sourceShape": "_:b3",
       "sourceConstraintComponent": "http://www.w3.org/ns/shacl#MinCountConstraintComponent",
       "resultSeverity": "http://www.w3.org/ns/shacl#Violation",
-      "resultMessage": []
+      "resultMessage": [],
+      "resultMessageLanguage": []
     }],
     "results_omitted": 0,
     "failures": [],

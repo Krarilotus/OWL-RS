@@ -472,8 +472,14 @@ async fn restricted_refusal_at_bound(reject_results: Option<usize>) -> TestResul
     let (status, body) = &replies[0];
     let problem: serde_json::Value = serde_json::from_str(body)?;
     let expected = [
-        name_result("ada", &["A name is required", "Name fehlt"]),
-        name_result("bob", &["A name is required", "Name fehlt"]),
+        name_result(
+            "ada",
+            &[("A name is required", None), ("Name fehlt", Some("de"))],
+        ),
+        name_result(
+            "bob",
+            &[("A name is required", None), ("Name fehlt", Some("de"))],
+        ),
     ];
     let listed = reject_results.unwrap_or(expected.len());
     assert_eq!(
@@ -658,7 +664,9 @@ async fn a_reporting_gate_answers_unusable_shapes_as_a_conflict_too() -> TestRes
     Ok(())
 }
 
-fn name_result(person: &str, messages: &[&str]) -> serde_json::Value {
+/// A result of the name shapes as JSON, its `messages` as (text, language tag) pairs.
+fn name_result(person: &str, messages: &[(&str, Option<&str>)]) -> serde_json::Value {
+    let (texts, languages): (Vec<&str>, Vec<Option<&str>>) = messages.iter().copied().unzip();
     serde_json::json!({
         "focusNode": format!("http://example.com/{person}"),
         "resultPath": "http://example.com/name",
@@ -666,7 +674,8 @@ fn name_result(person: &str, messages: &[&str]) -> serde_json::Value {
         "sourceShape": "http://example.com/NameShape",
         "sourceConstraintComponent": "http://www.w3.org/ns/shacl#MinCountConstraintComponent",
         "resultSeverity": "http://www.w3.org/ns/shacl#Violation",
-        "resultMessage": messages,
+        "resultMessage": texts,
+        "resultMessageLanguage": languages,
     })
 }
 
@@ -807,7 +816,7 @@ async fn every_commit_protocol_carries_the_shacl_refusal() -> TestResult {
          <http://example.com/NameShape> <http://www.w3.org/ns/shacl#message> \"Name fehlt\"@de <{SHAPES_GRAPH}> .\n"
     );
     let expected = serde_json::json!({
-        "results": [name_result("bob", &["Name fehlt"])],
+        "results": [name_result("bob", &[("Name fehlt", Some("de"))])],
         "results_omitted": 0,
         "failures": [],
         "failures_omitted": 0
@@ -1087,6 +1096,58 @@ async fn the_report_round_trips_as_rdf() -> TestResult {
     )
     .await?;
     assert_eq!(response.status(), StatusCode::NOT_ACCEPTABLE);
+    Ok(())
+}
+
+/// SHACL 1.0 §2.1.5: the values of `sh:message` are "xsd:string literals or literals with a
+/// language tag", and §3.6.2.7: `sh:resultMessage` "may have multiple values", no two with the
+/// same language tag, so a client picks one by its language. The JSON report keeps each
+/// message's text in `resultMessage` and gives its language tag at the same position in
+/// `resultMessageLanguage`, null for a message without one.
+#[tokio::test]
+async fn the_json_report_gives_each_message_its_language() -> TestResult {
+    let app = test_app()?;
+    put(
+        &app,
+        SHAPES_GRAPH,
+        "ex:PersonShape a sh:NodeShape ; sh:targetClass ex:Person ;
+           sh:property [ sh:path ex:name ; sh:minCount 1 ;
+             sh:message \"a person needs a name\" , \"every person needs a name\"@en ,
+               \"eine Person braucht einen Namen\"@de ] .",
+    )
+    .await?;
+    put(&app, "http://example.com/g", "ex:bob a ex:Person .").await?;
+    let report = report(&app, "/dataset/shacl").await?;
+    let results = report["results"].as_array().expect("results");
+    assert_eq!(results.len(), 1, "{report}");
+    let result = &results[0];
+    let mut messages: Vec<(&str, Option<&str>)> = result["resultMessage"]
+        .as_array()
+        .expect("messages")
+        .iter()
+        .enumerate()
+        .map(|(i, text)| {
+            (
+                text.as_str().expect("a message's text"),
+                result["resultMessageLanguage"][i].as_str(),
+            )
+        })
+        .collect();
+    messages.sort_unstable();
+    assert_eq!(
+        messages,
+        [
+            ("a person needs a name", None),
+            ("eine Person braucht einen Namen", Some("de")),
+            ("every person needs a name", Some("en")),
+        ],
+        "{report}"
+    );
+    assert_eq!(
+        result["resultMessageLanguage"].as_array().map(Vec::len),
+        Some(3),
+        "one entry per message: {report}"
+    );
     Ok(())
 }
 

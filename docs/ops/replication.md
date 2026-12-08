@@ -16,7 +16,7 @@ data must still fit one machine; partitioning across machines is a later step.
   that holds a store (a copy of another server's, say) it takes no image and logs no warning,
   and serves what that directory holds. It then follows the log: it asks for the records after its
   revision, applies them, and asks again at once while records come, and after
-  `replication.poll` once it has caught up.
+  `replication.poll` once it has caught up, until it stops following (below).
   - Each record becomes a commit with the primary's revision and term ids, in the replica's
     own log too, so a replica restarts where it stopped.
   - A replica takes no writes (its write surfaces are off, as in the read-only posture) and
@@ -25,6 +25,12 @@ data must still fit one machine; partitioning across machines is a later step.
     [deadlines](config-reference.md#replication). A log answer must say how many records it carries
     and up to which revision; one that doesn't, or whose records don't reach that revision,
     is an error. Errors are retried with a growing pause and shown in the status.
+  - A replica stops following where a well-formed answer says the primary's latest revision
+    is before its own, where the first record it hasn't applied doesn't start the dictionary
+    where its own ends, or where, at the primary's latest revision, the counts the primary
+    reports differ from its own. It logs why, asks no more and isn't ready (`diverged` in its
+    status). A restart clears this: it follows again at once, and its
+    rounds check it again.
 - **Both** need an on-disk store.
 
 ## Configuration
@@ -64,7 +70,8 @@ primary, only bulk loads and rematerialisations send replicas back to an image.
 
 - `GET /api/v1/replication/status`: the mode, this server's revision, and on a replica the
   primary's revision when last asked, the lag in revisions, the records applied, the last
-  contact and the last error.
+  contact, the last error, whether a round has come to its verdict since the start
+  (`checked`) and why it stopped following, if it did (`diverged`).
 - `/metrics` on a replica: `nrese_replication_lag_revisions`,
   `nrese_replication_records_applied_total`, `nrese_replication_healthy` (0 after a failed
   attempt, and once the replica stopped following: its status's `diverged` says why).
@@ -73,8 +80,8 @@ primary, only bulk loads and rematerialisations send replicas back to an image.
 
 - A replica serves its primary's statements without its primary's reasoning certificate:
   its reasoned reads say `not-certified`, under `dl.answers = "exact"` they are refused,
-  and its consistency reads `unknown`. This holds from its start on, also after a rebuild of
-  its inferences or a change of its settings.
+  and its consistency reads `unknown`. This holds from its start on: a replica refuses a
+  rebuild of its inferences and a change of its repositories' settings.
 - A primary under `reasoner.equality = "compact"`, with a ruleset that reasons with
   `owl:sameAs`, serves no replica in this release. It answers the log and the image with
   `409` and a sentence that says so, also where the log no longer holds the records. A
@@ -89,8 +96,8 @@ primary, only bulk loads and rematerialisations send replicas back to an image.
   that says the replica doesn't serve it, also a read of the stored statements alone, though
   that one could be answered. Such a reader reads from the primary.
 - Only the default repository is replicated. Other repositories on a replica are served
-  read-only as its data directory holds them, reasoned at its start, and their reasoned
-  reads say `not-certified`.
+  read-only as its data directory holds them, with the inferences it holds (none are
+  computed at its start), and their reasoned reads say `not-certified`.
 - A replica isn't promoted automatically. To promote one, stop it, set
   `replication.mode = "primary"` (or `"off"`), and point the writers and the other replicas
   at it.

@@ -101,29 +101,9 @@ fn the_conclusion_is_tested_in_what_the_premise_check_left() {
 }
 
 /// Spec (`entails_dl`: the deadline stops only unfinished work; a verdict found stands): a
-/// check that ends 34 ms into a 40 ms timeout answers, though the memory watch's watcher,
-/// asleep in 10 ms steps, only sees it end at 40 ms.
-#[test]
-fn an_answer_found_in_time_stays_an_answer() {
-    let dl = DlConfig {
-        timeout: Some(Duration::from_millis(40)),
-        ..DlConfig::default()
-    };
-    let (store, _pipeline) = dl_store(dl, EMPTY_C);
-    let conclusion = not_in("a", "C");
-    let started = std::time::Instant::now();
-    hooks::AFTER_DL_PREMISE.set(Some(Box::new(move || {
-        let at = started + Duration::from_millis(34);
-        std::thread::sleep(at.saturating_duration_since(std::time::Instant::now()));
-    })));
-    let answer = store.entails_dl(&conclusion).unwrap().answer;
-    hooks::AFTER_DL_PREMISE.set(None);
-    assert_eq!(answer, Entailed::Yes);
-}
-
-/// Spec (`entails_dl`: the deadline stops only unfinished work; a verdict found stands): a
 /// check whose work ends well within a 300 ms timeout answers, though the thread is then held
-/// 600 ms after it, as a slow teardown or a descheduled thread would hold it.
+/// 600 ms after it, as a slow teardown or a descheduled thread would hold it. So the memory
+/// watch's watcher, polling in steps, sees the work end only past the deadline.
 #[test]
 fn an_answer_found_in_time_stays_an_answer_however_long_its_teardown() {
     let timeout = Duration::from_millis(300);

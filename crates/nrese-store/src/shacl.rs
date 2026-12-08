@@ -130,7 +130,11 @@ pub struct ShaclResultText {
     pub component: String,
     /// The severity's IRI.
     pub severity: String,
+    /// Each message's text (its lexical form).
     pub messages: Vec<String>,
+    /// Each message's language tag, at the same position as its text in `messages`; `None`
+    /// for a message without one.
+    pub message_languages: Vec<Option<String>>,
 }
 
 /// The results and validation failures shown to the committer of a refused write.
@@ -198,6 +202,11 @@ impl ShaclResultText {
                 .iter()
                 .map(|message| message.value().to_owned())
                 .collect(),
+            message_languages: result
+                .messages
+                .iter()
+                .map(|message| message.language().map(str::to_owned))
+                .collect(),
         }
     }
 
@@ -210,6 +219,12 @@ impl ShaclResultText {
             + self.severity.capacity()
             + self.messages.capacity() * size_of::<String>()
             + self.messages.iter().map(String::capacity).sum::<usize>()
+            + self.message_languages.capacity() * size_of::<Option<String>>()
+            + self
+                .message_languages
+                .iter()
+                .map(|language| language.as_ref().map_or(0, String::capacity))
+                .sum::<usize>()
     }
 }
 
@@ -537,6 +552,8 @@ fn result_text_bytes(result: &ValidationResult) -> usize {
             bytes
                 .saturating_add(size_of::<String>())
                 .saturating_add(message.value().len())
+                .saturating_add(size_of::<Option<String>>())
+                .saturating_add(message.language().map_or(0, str::len))
         }))
 }
 

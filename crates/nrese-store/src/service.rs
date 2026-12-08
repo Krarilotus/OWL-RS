@@ -2758,19 +2758,38 @@ impl StoreService {
         };
         #[cfg(test)]
         hooks::run(&hooks::AFTER_DECIDED);
+        // EXPLAIN runs the query, so it asks for the answers the query asks for, and exact
+        // answers are refused where the query refuses them, before anything runs
+        // ([`Self::run_reporting_whole`]): through the bounds by `answer`, whose decision the
+        // explanation then reports, and past them by `refuse_exact`. Other answers are
+        // decided after the run.
+        let dl_mode = self.dl_mode(prepared, &base);
+        let decide = |mode| -> StoreResult<(Claim, crate::dl::DlDetail)> {
+            use crate::dl::query::Outcome;
+            Ok(
+                match answer(self, at, prepared, cancellation, &memory, mode, None)? {
+                    Outcome::Answers(_, status, detail) | Outcome::Stream(status, _, detail) => {
+                        (status, detail)
+                    }
+                },
+            )
+        };
+        let exact = match dl_mode {
+            Some(mode @ crate::DlAnswers::Exact) => Some(decide(mode)?),
+            _ => None,
+        };
+        if dl_mode.is_none() && prepared.inference_scope.is_none() {
+            self.refuse_exact(prepared, &base, || {
+                self.status_outside_dl(prepared, None, at, None)
+            })?;
+        }
         let mut explanation =
             explain_prepared(&snapshot, prepared, &self.settings, cancellation, &memory)?;
         self.certify_ql(explanation.ql.as_mut(), prepared, &snapshot);
-        let claim = if let Some(mode) = self.dl_mode(prepared, &base) {
-            // The status as the query would answer, never failing for it.
-            let mode = match mode {
-                crate::DlAnswers::Exact => crate::DlAnswers::CertainWhereComplete,
-                other => other,
-            };
-            let answered = answer(self, at, prepared, cancellation, &memory, mode, None)?;
-            let (status, detail) = match answered {
-                crate::dl::query::Outcome::Answers(_, status, detail)
-                | crate::dl::query::Outcome::Stream(status, _, detail) => (status, detail),
+        let claim = if let Some(mode) = dl_mode {
+            let (status, detail) = match exact {
+                Some(decided) => decided,
+                None => decide(mode)?,
             };
             explanation.decided_by = detail.paths;
             explanation.candidates = Some(nrese_sparql::Candidates {
@@ -3685,7 +3704,8 @@ impl StoreService {
 
     /// Why the statement `subject predicate object` holds under `program`: a derivation of
     /// it from asserted statements, the statement first ([`crate::reasoning::explain_fact`]).
-    /// `None` if it doesn't hold (or no derivation was found within the budget).
+    /// `None` if it doesn't hold; [`StoreError::Incomplete`] if it holds and the search found
+    /// no derivation within its limits.
     ///
     /// Requires a grant to read every graph.
     pub fn explain_statement(
@@ -3708,13 +3728,30 @@ impl StoreService {
         let snapshot = self.explanation_snapshot();
         let envelope = self.explanation_envelope();
         self.view_of(&snapshot, None, &envelope, None)?;
+        let regime = nrese_sparql::Regime::of_ruleset(&program.name());
         let program = self.bound_program(&snapshot, self.program(program))?;
         let Some(fact) = Self::fact_of(&snapshot, statement) else {
             return Ok(None);
         };
-        self.proof_within(|stop| {
+        let found = self.proof_within(|stop| {
             nrese_reasoner::engine::explain_fact_until(&program, &snapshot, fact, None, stop)
-        })
+        })?;
+        let Some(Err(exhausted)) = found else {
+            return Ok(found.and_then(Result::ok));
+        };
+        let mut status = nrese_sparql::Completeness::under(regime);
+        status.incomplete("rules", exhausted.to_string());
+        let claim = self.assess(
+            Revision::Committed(&snapshot),
+            Evidence::Service {
+                status,
+                verdict: None,
+            },
+        );
+        Err(StoreError::Incomplete(Box::new(crate::IncompleteAnswer {
+            status: claim,
+            unresolved: Vec::new(),
+        })))
     }
 
     /// The justifications of the statement `subject predicate object` under `program`:

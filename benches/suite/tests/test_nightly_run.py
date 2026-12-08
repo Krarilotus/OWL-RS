@@ -272,6 +272,21 @@ seq "$NRESE_FUZZ_SEED" $((NRESE_FUZZ_SEED + NRESE_FUZZ_CASES - 1)) \\
 printf '%s\\tshape\\ttags\\tq\\tclass\\tFAIL\\tdetail\\n' "$NRESE_FUZZ_SEED" >> "$1/summary.tsv"
 exit 101
 """
+# A stand-in `timeout` for the outside check's blocks: it runs its command; where that is the stand-in
+# outside.sh over a block BLOCK (its last argument's name) and OUTSIDE_TAKES_<BLOCK> says the run takes
+# longer, in seconds, than the limit it was given, the run ends with a timeout's exit.
+TIMEOUT_STUB = """#!/bin/sh
+case $1 in --kill-after=*) shift ;; -k) shift 2 ;; esac
+case "$*" in *outside.sh*) ;; *) shift; exec "$@" ;; esac
+limit=$1
+shift
+for last in "$@"; do :; done
+"$@"
+code=$?
+eval "takes=\\${OUTSIDE_TAKES_$(basename "$last")-0}"
+[ "$takes" -le "$limit" ] || exit 124
+exit $code
+"""
 
 
 def junit(suites, failed=(), skipped=()):
@@ -577,6 +592,21 @@ class NightlyTier(unittest.TestCase):
         code, steps, _, out = self.outside(OUTSIDE="starve")
         self.assertEqual((code, steps["outside counts"]), (1, 1), f"SPEC outside-empty-run\n{out}")
         self.assertIn("EMPTY RUN", out, "SPEC outside-empty-run")
+
+    def test_the_fresh_block_runs_past_the_fixed_blocks_end_within_the_checks_own(self):
+        # Spec (scripts/check.sh nightly-outside, its budget): each block ends by its own end, the fixed one's
+        # before the fresh one's, which is the whole check's from its start. A fresh block that runs past the
+        # fixed block's end but within the check's own is run to its end and counted; one past the check's
+        # end is cut, a timeout's end, which fails the counts.
+        stub = self.calls.parent / "bin/timeout"
+        stub.write_text(TIMEOUT_STUB, newline="\n")
+        stub.chmod(0o755)
+        code, steps, _, out = self.outside(OUTSIDE_TAKES_fresh=str(40 * 60))
+        self.assertEqual((code, steps["outside (fresh seeds)"], steps["outside counts"]), (0, 0, 0),
+                         f"SPEC outside-budget: within the check's end\n{out}")
+        code, steps, _, out = self.outside(OUTSIDE_TAKES_fresh=str(46 * 60))
+        self.assertEqual((code, steps["outside counts"]), (1, 1), f"SPEC outside-budget: past the check's end\n{out}")
+        self.assertIn("ERROR: outside.sh exit 124", out, "SPEC outside-budget: a timeout's end")
 
     def test_a_known_run_that_ends_otherwise_fails_its_step(self):
         # Spec: the known step passes only when its tests ran (0, or 100: some failed); any other end,
