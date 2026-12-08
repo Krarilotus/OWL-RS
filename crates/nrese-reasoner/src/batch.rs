@@ -3355,9 +3355,13 @@ fn run_body(
                 give_classes(&mut source, reps, &mut guard_classes, &mut guarded);
             }
             // The first round grounds everything; later ones through new schema facts
-            // only (list rules in full, deduplicated).
+            // only (list rules in full, deduplicated). They count on the round's poller: a
+            // stopped grounding ends the run, and the program goes with it.
+            let stopped = |Stopped| Interrupted::default();
             if result.rounds == 1 || reground_all {
-                program.ground(&current, &schema, &source);
+                program
+                    .ground_until(&current, &schema, &source, &stage)
+                    .map_err(stopped)?;
             } else {
                 // A projected list operand can be a schema predicate with older facts.
                 // The projection is present only when a representative rewrote its vocabulary.
@@ -3367,13 +3371,19 @@ fn run_body(
                     source.len()
                 };
                 let (templates, list_rules) = source.split_at(prefix);
-                program.ground_delta(&current, &schema, templates);
-                program.ground(&current, &schema, list_rules);
+                program
+                    .ground_delta_until(&current, &schema, templates, &stage)
+                    .map_err(stopped)?;
+                program
+                    .ground_until(&current, &schema, list_rules, &stage)
+                    .map_err(stopped)?;
                 if reevaluate {
                     // After a merge, a guard that sees the classes can hold for an instance
                     // grounding left out: those rules ground again in full.
                     source.retain(sees_classes);
-                    program.ground(&current, &schema, &source);
+                    program
+                        .ground_until(&current, &schema, &source, &stage)
+                        .map_err(stopped)?;
                 }
             }
             reground_all = false;
@@ -3622,7 +3632,9 @@ fn run_body(
         if let Some(reps) = &representatives {
             give_classes(&mut checks, reps, &mut guard_classes, &mut guarded);
         }
-        program.ground(&current, &schema, &checks);
+        program
+            .ground_until(&current, &schema, &checks, &poll)
+            .map_err(|Stopped| Interrupted::default())?;
     }
     let reads = Reads::of(
         program.rules.iter().chain(

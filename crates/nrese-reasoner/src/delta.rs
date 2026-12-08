@@ -211,27 +211,28 @@ pub struct Rules<'a> {
 }
 
 impl Rules<'_> {
-    /// The ground program over `source`; its bodiless facts count as handed out. List
-    /// rules carry the list facts they come from as premises.
+    /// The ground program over `source`, grounded under `poll`; its bodiless facts count as
+    /// handed out. List rules carry the list facts they come from as premises. [`Stopped`]
+    /// once the stop has fired: the part-grounded program is dropped here.
     fn program<B: Base + ?Sized>(
         &self,
         source: &Overlay<'_, B>,
         predicates: Predicates,
         poll: &Poller<'_>,
         restored: &[Triple],
-    ) -> GroundProgram {
+    ) -> Result<GroundProgram, Stopped> {
         let mut program = GroundProgram::default();
         program.list_predicates = predicates;
-        program.ground(source, self.schema, self.rules);
+        program.ground_until(source, self.schema, self.rules, poll)?;
         if let Some((rules, premises, diagnostics, disjoint_lists)) =
             self.read_lists(source, &mut program.list_predicates, poll, restored)
         {
-            program.ground_lists(source, self.schema, rules, premises);
+            program.ground_lists(source, self.schema, rules, premises, poll)?;
             program.list_diagnostics = diagnostics;
             program.disjoint_lists = disjoint_lists;
         }
         program.take_facts();
-        program
+        Ok(program)
     }
 
     /// The inference list rules instantiated over `source` for overdeletion.
@@ -319,7 +320,7 @@ impl Rules<'_> {
                 .read_lists(state, &mut program.list_predicates, poll, &[])
                 .expect("list vocabulary");
             poll.ended()?;
-            program.ground_lists(state, self.schema, rules, premises);
+            program.ground_lists(state, self.schema, rules, premises, poll)?;
             program.list_diagnostics = diagnostics;
             program.disjoint_lists = disjoint_lists;
         } else if schema_changed && let Some(operands) = program.list_operands.clone() {
@@ -503,7 +504,7 @@ pub(crate) fn program_until<B: Base + ?Sized>(
         table: None,
     };
     let stage = Poller::new(stop).ok_or(Stopped)?;
-    let mut program = rules.program(&source, Predicates::default(), &stage, &[]);
+    let mut program = rules.program(&source, Predicates::default(), &stage, &[])?;
     stage.ended()?;
     program.table = rebuild_table(&program, &source, stop)?;
     if stop() {
@@ -810,7 +811,7 @@ fn update_body<B: Base + ?Sized>(
                 extra: &extra,
                 table: None,
             };
-            let mut program = rules.program(&before, Predicates::default(), &stage, deleted);
+            let mut program = rules.program(&before, Predicates::default(), &stage, deleted)?;
             stage.ended()?;
             program.table = rebuild_table(&program, &before, stop)?;
             Ok(program)
@@ -896,7 +897,9 @@ fn update_body<B: Base + ?Sized>(
             };
             // Instances through a deleted schema fact, known or not, in full.
             let mut scratch = GroundProgram::default();
-            scratch.ground_delta(&old, schema, &fact_schema_rules);
+            scratch
+                .ground_delta_until(&old, schema, &fact_schema_rules, &stage)
+                .map_err(stopped)?;
             if !backward && let Some(operands) = old_program.list_operands.as_deref() {
                 operands
                     .ground_delta(
@@ -1263,24 +1266,28 @@ fn update_body<B: Base + ?Sized>(
         .iter()
         .chain(&overdeleted)
         .any(|&f| rules.is_list_fact(f));
-    let settle = |unsettled: &HashSet<Triple>| -> Cow<'_, GroundProgram> {
-        if program_changed {
-            Cow::Owned(rules.program(
-                &Overlay {
-                    base,
-                    hidden: unsettled,
-                    extra: &empty,
-                    table,
-                },
-                predicates(),
-                &stage,
-                &[],
-            ))
+    let settle = |unsettled: &HashSet<Triple>| -> Result<Cow<'_, GroundProgram>, Interrupted> {
+        Ok(if program_changed {
+            Cow::Owned(
+                rules
+                    .program(
+                        &Overlay {
+                            base,
+                            hidden: unsettled,
+                            extra: &empty,
+                            table,
+                        },
+                        predicates(),
+                        &stage,
+                        &[],
+                    )
+                    .map_err(stopped)?,
+            )
         } else {
             Cow::Borrowed(old_program)
-        }
+        })
     };
-    let mut program: Cow<'_, GroundProgram> = settle(&unsettled);
+    let mut program: Cow<'_, GroundProgram> = settle(&unsettled)?;
     // A recomputed region first, in bulk ([`policy::Plan::Recompute`]): its facts that
     // the other rules derive in one step from what remains, and every copy of a remaining
     // fact within the classes the remaining equalities make (what the equality rules
@@ -1368,7 +1375,7 @@ fn update_body<B: Base + ?Sized>(
                 hidden.remove(f);
             }
             if program_changed && back.iter().any(|&f| rules.is_program_fact(f)) {
-                program = settle(&unsettled);
+                program = settle(&unsettled)?;
             }
             rederived.extend(by_rules);
             put_back.extend(back.iter().copied());
@@ -1446,7 +1453,10 @@ fn update_body<B: Base + ?Sized>(
         check_stop()?;
         let schema_changed = delta_facts.iter().any(|&f| schema.is_schema_fact(f));
         if schema_changed {
-            program.to_mut().ground_delta(&state, schema, &schema_rules);
+            program
+                .to_mut()
+                .ground_delta_until(&state, schema, &schema_rules, &stage)
+                .map_err(stopped)?;
         }
         lists_changed |= rules
             .extend_lists(&state, &mut program, &delta_facts, schema_changed, &stage)
@@ -1669,7 +1679,9 @@ fn update_body<B: Base + ?Sized>(
             extra: &extra,
             table: None,
         };
-        let mut current = rules.program(&state, program.list_predicates.clone(), &stage, &[]);
+        let mut current = rules
+            .program(&state, program.list_predicates.clone(), &stage, &[])
+            .map_err(stopped)?;
         stage.ended().map_err(stopped)?;
         current.table = rebuild_table(&current, &state, stop).map_err(stopped)?;
         program = Cow::Owned(current);
@@ -1755,7 +1767,9 @@ fn introduced_violations_body<B: Base + ?Sized>(
         table: None,
     };
     let computed = if cache.is_none() {
-        let mut program = rules.program(&before, Predicates::default(), &stage, &[]);
+        let mut program = rules
+            .program(&before, Predicates::default(), &stage, &[])
+            .map_err(|Stopped| Interrupted::default())?;
         stage.ended().map_err(|Stopped| Interrupted::default())?;
         program.table =
             rebuild_table(&program, &before, stop).map_err(|Stopped| Interrupted::default())?;
@@ -1791,7 +1805,8 @@ fn introduced_violations_body<B: Base + ?Sized>(
     if schema_changed {
         program
             .to_mut()
-            .ground_delta(&state, rules.schema, &rules.schema_rules());
+            .ground_delta_until(&state, rules.schema, &rules.schema_rules(), &stage)
+            .map_err(|Stopped| Interrupted::default())?;
     }
     rules
         .extend_lists(&state, &mut program, &delta_facts, schema_changed, &stage)
