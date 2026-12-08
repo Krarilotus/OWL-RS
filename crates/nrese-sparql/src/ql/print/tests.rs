@@ -269,6 +269,24 @@ fn what_the_printer_cant_write_exactly_it_reports() {
         "SELECT ?x WHERE { ?x :p ?y }",
         "recursive",
     );
+    // A chain through itself with a reflexive link: of the two faults, the one met first in
+    // the chain's order is the one reported.
+    for (links, why) in [
+        (
+            "( :p :x )",
+            "<http://e/p> is defined through itself (a recursive property chain)",
+        ),
+        ("( :x :p )", "<http://e/x> is reflexive"),
+    ] {
+        let e = engine(&format!(
+            ":p a owl:ObjectProperty ; owl:propertyChainAxiom {links} .
+             :x a owl:ObjectProperty , owl:ReflexiveProperty ."
+        ));
+        match printed(&e, "SELECT ?s ?o WHERE { ?s :p ?o }", PrintForm::Paths) {
+            Printed::NotExpressible(reasons) => assert_eq!(reasons, [why], "{links}"),
+            Printed::Query { text, .. } => panic!("printed, but shouldn't be:\n{text}"),
+        }
+    }
     not(
         ":p rdfs:subPropertyOf :q .",
         "SELECT ?x ?p WHERE { ?x ?p ?y }",
@@ -1153,4 +1171,111 @@ fn printed_texts_for_the_comparison() {
         }
     }
     writeln!(out, "done\t{}", 2 * cases.len()).expect("written");
+}
+
+// --- Property chains nested deep ----------------------------------------------------------
+
+/// `:a0` to `:a{n}`, each `:ai` implied by the chain of `:bi` and `:z`, and `:a{i+1}` a
+/// sub-property of `:bi`: the paths of `:a0` nest two levels deeper with each link. Closed,
+/// `:a{n}` is implied by the chain of `:b{n}` and `:z` too, and `:a0` is a sub-property of
+/// `:b{n}`, so that `:a0` is implied through itself.
+fn property_chain(n: usize, closed: bool) -> String {
+    let mut turtle = String::from(":z a owl:ObjectProperty .\n");
+    let links = if closed { n + 1 } else { n };
+    for i in 0..links {
+        let sub = if i < n { i + 1 } else { 0 };
+        turtle.push_str(&format!(
+            ":a{i} a owl:ObjectProperty ; owl:propertyChainAxiom ( :b{i} :z ) .
+             :b{i} a owl:ObjectProperty .
+             :a{sub} rdfs:subPropertyOf :b{i} .\n"
+        ));
+    }
+    turtle.push_str(&format!(":a{n} a owl:ObjectProperty .\n"));
+    turtle
+}
+
+/// What `printed` refuses for, in a small stack.
+fn refused_on_small_stack(turtle: &str, query: &str, form: PrintForm) -> Vec<String> {
+    let e = engine(turtle);
+    match on_small_stack(|| printed(&e, query, form)) {
+        Printed::NotExpressible(reasons) => reasons,
+        Printed::Query { text, .. } => panic!("{}: printed, {} deep", form.name(), depth(&text)),
+    }
+}
+
+/// Spec: a property's paths nested past what the parser reads are refused with the parser's
+/// own reason, at the place where it stops reading, however much deeper they nest: a
+/// property over a chain of 64 links (each nesting its paths two levels deeper, so the text
+/// nests past the limit) and over one of 2,000 are refused alike in both forms, in the
+/// same small stack. Closed, both are refused as defined through themselves.
+#[test]
+fn a_property_chain_past_the_limit_is_refused_where_the_parser_stops() {
+    let query = "SELECT ?x ?y WHERE { ?x :a0 ?y }";
+    for form in [PrintForm::Paths, PrintForm::Values] {
+        let short = refused_on_small_stack(&property_chain(64, false), query, form);
+        assert!(
+            short.iter().any(|r| r.contains("isn't read back")),
+            "{}: {short:?}",
+            form.name()
+        );
+        let long = refused_on_small_stack(&property_chain(2_000, false), query, form);
+        assert_eq!(long, short, "{}", form.name());
+        for n in [64, 2_000] {
+            assert_eq!(
+                refused_on_small_stack(&property_chain(n, true), query, form),
+                ["<http://e/a0> is defined through itself (a recursive property chain)"],
+                "{}, closed, {n} links",
+                form.name()
+            );
+        }
+    }
+}
+
+/// Spec: a class's branch over a property whose paths nest past what the parser reads is
+/// refused for its nesting, however much deeper they nest: a class implied by an existential
+/// over a property of a chain of 64 links and of 2,000 are refused alike in both forms, in
+/// the same small stack.
+#[test]
+fn an_existential_over_a_property_chain_past_the_limit_is_refused_for_its_nesting() {
+    let query = "SELECT ?x WHERE { ?x a :D }";
+    let existential = "[ a owl:Restriction ; owl:onProperty :a0 ; owl:someValuesFrom owl:Thing ]
+        rdfs:subClassOf :D .\n";
+    for form in [PrintForm::Paths, PrintForm::Values] {
+        let reasons = |n: usize| {
+            let turtle = format!("{existential}{}", property_chain(n, false));
+            refused_on_small_stack(&turtle, query, form)
+        };
+        let short = reasons(64);
+        assert!(
+            short.iter().any(|r| r.contains("would nest deeper")),
+            "{}: {short:?}",
+            form.name()
+        );
+        assert_eq!(reasons(2_000), short, "{}", form.name());
+    }
+}
+
+/// Spec: the parts of an intersection on the right of an axiom are each implied, however
+/// deep intersections nest there: `:C` implied the intersection of `:A0` and the next
+/// intersection, 10,000 deep (labelled blank nodes: the text doesn't nest), prints in both
+/// forms, in the same small stack, and the innermost part's members are `:C`'s.
+#[test]
+fn intersections_nested_on_the_right_print_at_any_depth() {
+    let n = 10_000;
+    let mut turtle = String::from(":C rdfs:subClassOf _:i0 .\n:x a :C .\n");
+    for i in 0..n {
+        let rest = match i + 1 < n {
+            true => format!("_:i{}", i + 1),
+            false => format!(":A{}", i + 1),
+        };
+        turtle.push_str(&format!("_:i{i} owl:intersectionOf ( :A{i} {rest} ) .\n"));
+    }
+    let e = engine(&turtle);
+    let query = format!("SELECT ?x WHERE {{ ?x a :A{n} }}");
+    for form in [PrintForm::Paths, PrintForm::Values] {
+        let Printed::Query { text, .. } = on_small_stack(|| printed(&e, &query, form)) else {
+            panic!("{}: not printed", form.name());
+        };
+        assert_eq!(answers(&e, &text), ["<x>"], "{}", form.name());
+    }
 }
