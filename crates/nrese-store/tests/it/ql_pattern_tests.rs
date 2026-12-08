@@ -1,8 +1,9 @@
 //! Under the QL rewriting a query answers by its own syntactic basic graph patterns
-//! (docs/design/ql-rewriting.md §2, §3): a blank node confined to one pattern is existential;
-//! a path's inner node and a blank node used outside its pattern match what a named variable
-//! in its place matches; a variable nothing outside its pattern uses (not returned, not read by
-//! `COUNT(*)`) is existential.
+//! (docs/design/ql-rewriting.md §2, §3): a blank node confined to one basic graph pattern
+//! keeps its existential reading among its triples; one that a path in the pattern also uses
+//! answers as its named form. A path's inner node and a blank node used outside its pattern
+//! match what a named variable in its place matches; a variable nothing outside its pattern
+//! uses (not returned, not read by `COUNT(*)`) is existential.
 //!
 //! Each case's header and rows come from an oracle, never from the evaluators agreeing: the
 //! data under the chase of `ql_rewriting_tests` (an anonymous successor only where the data

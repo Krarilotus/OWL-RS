@@ -461,7 +461,7 @@ enum Tail {
     Nothing,
     /// Triples of a basic graph pattern.
     Triples,
-    /// A path (or other triples the block won't merge with following ones).
+    /// A path: its block is still open.
     Path,
     Other,
 }
@@ -605,8 +605,11 @@ fn space(tail: Tail, f: &mut Formatter<'_>) -> fmt::Result {
 fn fmt_element(p: &GraphPattern, tail: Tail, f: &mut Formatter<'_>) -> Result<Tail, fmt::Error> {
     match p {
         // Triples join the block before them unless that would merge two basic graph
-        // patterns into one.
-        GraphPattern::Bgp { patterns } if !patterns.is_empty() && tail != Tail::Triples => {
+        // patterns into one: after triples or a path the block is still open, and a pattern's
+        // triples come before its paths, so a basic graph pattern there is another one.
+        GraphPattern::Bgp { patterns }
+            if !patterns.is_empty() && !matches!(tail, Tail::Triples | Tail::Path) =>
+        {
             space(tail, f)?;
             fmt_sequence(p, f)
         }
