@@ -178,6 +178,21 @@ fn reach<X: Ord + Clone>(
     Ok(seen)
 }
 
+/// Add a copy of each element of `from` that `into` lacks, reading the stop before each.
+fn copy_each<X: Ord + Clone>(
+    into: &mut BTreeSet<X>,
+    from: &BTreeSet<X>,
+    stop: &dyn Fn() -> bool,
+) -> crate::StoreResult<()> {
+    for x in from {
+        super::check_stop(stop)?;
+        if !into.contains(x) {
+            into.insert(x.clone());
+        }
+    }
+    Ok(())
+}
+
 /// Copy each item onto a closure's work list, reading the stop before each copy.
 fn push_each<'a, T: Clone + 'a>(
     work: &mut Vec<Concept>,
@@ -342,11 +357,13 @@ impl Compiled {
                 Ok((r.clone(), reach(r, &edges, stop)?))
             })
             .collect::<crate::StoreResult<_>>()?;
-        let u = up[&topr].clone();
-        let mut diag = u.clone();
+        let mut u = BTreeSet::new();
+        copy_each(&mut u, &up[&topr], stop)?;
+        let mut diag = BTreeSet::new();
+        copy_each(&mut diag, &u, stop)?;
         for r in &refl {
-            diag.extend(up[r].iter().cloned());
-            diag.extend(up[&r.inverse()].iter().cloned());
+            copy_each(&mut diag, &up[r], stop)?;
+            copy_each(&mut diag, &up[&r.inverse()], stop)?;
         }
         let mut dedges: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
         for (a, b) in &di {
