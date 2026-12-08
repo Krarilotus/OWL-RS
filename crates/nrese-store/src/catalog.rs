@@ -1389,26 +1389,13 @@ mod tests {
     /// refused, and the answer is the server's fault, naming the stop and the cleanup.
     #[test]
     fn a_stopped_creation_whose_files_stay_is_not_told_to_send_again() {
-        use super::{CatalogError, RepositorySettings};
+        use super::CatalogError;
         if !nrese_exec::memory::READS_MEMORY {
             // No process limit can be enforced on this target: nothing to stop.
             return;
         }
         let dir = tempfile::tempdir().unwrap();
-        let store = crate::StoreService::new(crate::StoreConfig {
-            process_memory_bytes: crate::ProcessMemory::Bytes(1),
-            ..crate::StoreConfig::on_disk(dir.path())
-        })
-        .unwrap();
-        let catalog = super::Catalog::open(
-            store,
-            nrese_reasoner::ReasonerService::new(nrese_reasoner::ReasonerConfig::default()),
-        )
-        .unwrap();
-        let settings = RepositorySettings {
-            reasoning: Some("owl2-rl".to_owned()),
-            ..RepositorySettings::default()
-        };
+        let (catalog, settings) = stopping(dir.path());
         crate::metadata::tests::FAIL_REMOVE.set(true);
         let created = catalog.create("made", settings);
         crate::metadata::tests::FAIL_REMOVE.set(false);
@@ -1421,6 +1408,59 @@ mod tests {
             matches!(&created, Err(CatalogError::Store(why)) if why.contains("removed")),
             "a stopped creation whose files stay told as a stop to send again: {created:?}"
         );
+    }
+
+    /// A stopped creation whose tombstone couldn't be written, but whose files were reclaimed,
+    /// left nothing a start could open (the directory's removal is synced): its id is free,
+    /// and the stop is told as it is, to send again. Here a directory holds the tombstone's
+    /// staging name, so its write fails alone.
+    #[test]
+    fn a_stopped_creation_reclaimed_without_its_tombstone_is_told_as_the_stop() {
+        use super::CatalogError;
+        if !nrese_exec::memory::READS_MEMORY {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let (catalog, settings) = stopping(dir.path());
+        let root = dir.path().join("repositories");
+        let tombstone = root.join("~removed-made");
+        let staged = format!("~removed-made{}", crate::metadata::STAGING);
+        std::fs::create_dir_all(root.join(staged)).unwrap();
+        // The premise: the tombstone can't be written.
+        assert!(
+            crate::metadata::write(&tombstone, b"").is_err(),
+            "the tombstone can be written"
+        );
+        let created = catalog.create("made", settings);
+        // The premise: stopped at the limit, its directory gone, and no tombstone.
+        let told = created.as_ref().map_err(ToString::to_string).unwrap_err();
+        assert!(told.contains("memory limit"), "{told}");
+        assert!(!root.join("made").exists(), "its directory stayed");
+        assert!(!tombstone.exists(), "a tombstone was written");
+        assert!(
+            matches!(&created, Err(CatalogError::MemoryStopped { .. })),
+            "a stopped creation whose files were reclaimed told as a fault: {created:?}"
+        );
+    }
+
+    /// A catalogue on disk in `dir` whose creations the process's memory limit stops (a limit
+    /// of one byte on its stores), and settings whose start recomputes the inferences.
+    fn stopping(dir: &std::path::Path) -> (super::Catalog, super::RepositorySettings) {
+        let store = crate::StoreService::new(crate::StoreConfig {
+            process_memory_bytes: crate::ProcessMemory::Bytes(1),
+            ..crate::StoreConfig::on_disk(dir)
+        })
+        .unwrap();
+        let catalog = super::Catalog::open(
+            store,
+            nrese_reasoner::ReasonerService::new(nrese_reasoner::ReasonerConfig::default()),
+        )
+        .unwrap();
+        let settings = super::RepositorySettings {
+            reasoning: Some("owl2-rl".to_owned()),
+            ..super::RepositorySettings::default()
+        };
+        (catalog, settings)
     }
 
     /// A tombstone unlinked without the directory sync:
