@@ -8,7 +8,7 @@ use axum::http::{Method, Request, StatusCode};
 use nrese_reasoner::ReasonerConfig;
 use nrese_server::build_app;
 use nrese_server::policy::{PolicyConfig, RequestTimeouts};
-use nrese_store::{StoreConfig, StoreService};
+use nrese_store::{ProcessMemory, StoreConfig, StoreService};
 use tower::util::ServiceExt;
 
 use crate::support::held_service::{HeldEndpoint, past_deadline};
@@ -246,9 +246,23 @@ async fn explain_plan_shows_the_plan_without_running_it() -> Result<(), Box<dyn 
 
 #[tokio::test]
 async fn a_query_beyond_its_memory_limit_is_rejected() -> Result<(), Box<dyn std::error::Error>> {
-    let (app, _dir) = app_with_triples(2_000, Duration::from_secs(30))?;
-    // 8·10⁹ rows: refused before any memory is taken, which the executor's join measures
-    // (nrese-exec's tests/join_limits.rs); here, the refusal's status and message.
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("data.nt");
+    let triples: String = (0..2_000)
+        .map(|i| format!("<http://example.com/s{i}> <http://example.com/p> \"value {i}\" .\n"))
+        .collect();
+    std::fs::write(&path, triples)?;
+    let store = StoreConfig {
+        // The server's query budget is fixed at 8 GiB, with no process limit read from the
+        // host, so the query's own 4 GiB limit refuses under any memory cap.
+        total_query_memory_bytes: 8 << 30,
+        process_memory_bytes: ProcessMemory::Bytes(0),
+        ..StoreConfig::in_memory().with_ontology(path)
+    };
+    let app =
+        test_app_with_store_config(store, PolicyConfig::default(), ReasonerConfig::default())?;
+    // 8·10⁹ rows: the join is refused before its output is allocated, which the executor's
+    // join measures (nrese-exec's tests/join_limits.rs); here, the refusal's status and message.
     let query = "SELECT (COUNT(*) AS ?n) WHERE { ?a ?b ?c . ?d ?e ?f . ?g ?h ?i }";
     let response = app
         .oneshot(get(&format!("/dataset/query?query={}", encode(query)))?)
