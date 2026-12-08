@@ -321,6 +321,43 @@ fn a_draft_check_holds_its_scope_as_sent() {
     assert!(peak < 8 * size, "{peak} bytes held for a body of {size}");
 }
 
+/// A repository `PATCH` whose setting has the wrong type is refused holding a few copies
+/// of the body, not a tree of the setting's values.
+#[test]
+fn a_repository_patch_of_the_wrong_type_is_refused_holding_little() {
+    if !measure::alone() {
+        return;
+    }
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    let app = app_with(1, &runtime, RequestTimeouts::default());
+    let elements = 4_000_000;
+    let body = format!("{{\"title\":[{}1]}}", "1,".repeat(elements - 1));
+    let size = body.len();
+    let request = Request::builder()
+        .method(Method::PATCH)
+        .uri("/api/v1/repositories/nrese")
+        .header("authorization", "Bearer admin")
+        .header("content-type", "application/json")
+        .body(Body::from(body))
+        .unwrap();
+    let ((status, text), peak) = measure::measure(|| {
+        runtime.block_on(async {
+            let response = app.oneshot(request).await.unwrap();
+            let status = response.status();
+            let bytes = response.into_body().collect().await.unwrap().to_bytes();
+            (status, String::from_utf8_lossy(&bytes).into_owned())
+        })
+    });
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{text}");
+    assert!(text.contains("invalid type"), "{text}");
+    eprintln!("repository patch: body={size}, peak={peak}");
+    assert!(peak < 8 * size, "{peak} bytes held for a body of {size}");
+}
+
 #[test]
 fn export_growth_accepts_the_bounded_channel_occupancy() {
     // Spec: IB0622-25e2 / SS-15: scheduling may fill the bounded export channel.

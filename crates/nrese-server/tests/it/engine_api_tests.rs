@@ -1888,6 +1888,62 @@ async fn repository_patches_at_once_keep_each_other() {
     );
 }
 
+/// Repository `base`'s settings, as its view gives them.
+async fn settings_of(app: &Router, base: &str) -> serde_json::Value {
+    let (status, text) = send(app, Method::GET, base, None, "").await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    let view: serde_json::Value = serde_json::from_str(&text).unwrap();
+    view["settings"].clone()
+}
+
+/// A `PATCH` changes only the settings it names: `null` removes one, an absent one stays.
+/// An unknown setting, or a value of the wrong type, is refused with 400 and changes
+/// nothing; the unknown setting is named with the settings there are.
+#[tokio::test]
+async fn a_repository_patch_changes_only_the_settings_it_names() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = test_app_with_store_config(
+        StoreConfig::on_disk(dir.path()),
+        PolicyConfig::default(),
+        ReasonerConfig::default(),
+    )
+    .unwrap();
+    let base = "/api/v1/repositories/r2";
+    let json = Some("application/json");
+    let created = r#"{"reasoning": "disabled", "title": "Two", "query_timeout_ms": 5000}"#;
+    let (status, text) = send(&app, Method::PUT, base, json, created).await;
+    assert_eq!(status, StatusCode::CREATED, "{text}");
+    let before = settings_of(&app, base).await;
+    assert_eq!(before["title"], "Two", "{before}");
+    assert_eq!(before["query_timeout_ms"], 5000, "{before}");
+
+    let (status, text) = send(&app, Method::PATCH, base, json, r#"{"title": null}"#).await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    let mut expected = before.clone();
+    expected.as_object_mut().unwrap().remove("title");
+    assert_eq!(settings_of(&app, base).await, expected);
+
+    let (status, text) = send(&app, Method::PATCH, base, json, r#"{"colour": "blue"}"#).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{text}");
+    assert!(
+        text.contains("repository settings: unknown field `colour`, expected one of `title`"),
+        "{text}"
+    );
+    assert!(!text.contains(" at line "), "{text}");
+    assert_eq!(settings_of(&app, base).await, expected);
+
+    for wrong in [
+        r#"{"query_timeout_ms": "soon"}"#,
+        r#"{"title": ["Two"]}"#,
+        r#"{"title": "Three", "reasoning": 5}"#,
+    ] {
+        let (status, text) = send(&app, Method::PATCH, base, json, wrong).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{wrong}: {text}");
+        assert!(text.contains("repository settings: invalid type"), "{text}");
+        assert_eq!(settings_of(&app, base).await, expected, "{wrong}");
+    }
+}
+
 /// An import that stops changes no answer: under `owl2-ql`, an answer through the rewriting
 /// the reasoning certificate switches on stays after a cut document fails, imported at once
 /// (400) or as a job (`failed`), and the marker on disk stays. (A restart can't show the
