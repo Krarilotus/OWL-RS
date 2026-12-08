@@ -1361,6 +1361,46 @@ mod tests {
         assert!(String::from_utf8(answer.payload).unwrap().contains("true"));
     }
 
+    /// A creation the process's memory limit stops is told as that stop, to send again, only
+    /// once what it made is durably gone. Here its tombstone can't be removed (held or
+    /// protected): the id stays taken until a start, so the creation sent again would be
+    /// refused, and the answer is the server's fault, naming the stop and the cleanup.
+    #[test]
+    fn a_stopped_creation_whose_files_stay_is_not_told_to_send_again() {
+        use super::{CatalogError, RepositorySettings};
+        if !nrese_exec::memory::READS_MEMORY {
+            // No process limit can be enforced on this target: nothing to stop.
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let store = crate::StoreService::new(crate::StoreConfig {
+            process_memory_bytes: crate::ProcessMemory::Bytes(1),
+            ..crate::StoreConfig::on_disk(dir.path())
+        })
+        .unwrap();
+        let catalog = super::Catalog::open(
+            store,
+            nrese_reasoner::ReasonerService::new(nrese_reasoner::ReasonerConfig::default()),
+        )
+        .unwrap();
+        let settings = RepositorySettings {
+            reasoning: Some("owl2-rl".to_owned()),
+            ..RepositorySettings::default()
+        };
+        crate::metadata::tests::FAIL_REMOVE.set(true);
+        let created = catalog.create("made", settings);
+        crate::metadata::tests::FAIL_REMOVE.set(false);
+        // The premise: stopped at the limit, and its tombstone kept.
+        let told = created.as_ref().map_err(ToString::to_string).unwrap_err();
+        assert!(told.contains("memory limit"), "{told}");
+        let root = dir.path().join("repositories");
+        assert!(root.join("~removed-made").exists(), "the tombstone went");
+        assert!(
+            matches!(&created, Err(CatalogError::Store(why)) if why.contains("removed")),
+            "a stopped creation whose files stay told as a stop to send again: {created:?}"
+        );
+    }
+
     /// A tombstone unlinked without the directory sync:
     /// its absence isn't durable, and a restart doesn't make it so. A creation of the id after
     /// a restart, with the directory still unsyncable, is refused (a crash could bring the
