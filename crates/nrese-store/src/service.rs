@@ -845,8 +845,12 @@ impl StoreService {
             ),
         }
         drop(tx);
-        service.refresh_kept_shapes(&service.engine.snapshot(), &StopSource::none());
-        service.pin_configured_queries()?;
+        // The kept shapes' constraints and the pinned queries parse as deep as the parser
+        // accepts: on a thread of the query stack, not the caller's (ADR-0012).
+        on_stack(|| {
+            service.refresh_kept_shapes(&service.engine.snapshot(), &StopSource::none());
+            service.pin_configured_queries()
+        })??;
         Ok(service)
     }
 
@@ -4292,6 +4296,29 @@ impl StoreService {
             .unwrap_or_else(|p| p.into_inner())
             .clone()
     }
+}
+
+/// `work` in a Rayon pool of its own, as wide as the caller's, whose threads have
+/// [`nrese_sparql_syntax::QUERY_STACK`]; it ends before this returns, and its panic is
+/// resumed here. `work`'s parallel work (a parallel sort) runs in that pool, never in the
+/// caller's. The pool is entered from a plain thread: entered from a worker of another
+/// pool, Rayon would wait by running that pool's queued jobs, which may need what the
+/// caller holds.
+fn on_stack<T: Send>(work: impl FnOnce() -> T + Send) -> std::io::Result<T> {
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(rayon::current_num_threads())
+        .stack_size(nrese_sparql_syntax::QUERY_STACK)
+        .thread_name(|_| "nrese-open".to_owned())
+        .build()
+        .map_err(std::io::Error::other)?;
+    std::thread::scope(|scope| {
+        let thread = std::thread::Builder::new()
+            .name("nrese-open-wait".to_owned())
+            .spawn_scoped(scope, move || pool.install(work))?;
+        Ok(thread
+            .join()
+            .unwrap_or_else(|panic| std::panic::resume_unwind(panic)))
+    })
 }
 
 /// Gives `engine`'s corpora of reader-scoped searches ([`crate::SearchScope::Reader`]) a

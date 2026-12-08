@@ -344,6 +344,7 @@ stack_tests=(
   the_command_line_answers_the_deepest_queries_the_parser_accepts
   the_server_answers_them_whatever_stack_its_environment_sets
   the_server_validates_a_commit_whatever_stack_its_environment_sets
+  the_server_starts_on_a_small_first_thread_from_its_deepest_inputs
   the_stack_figures_hold
 )
 # The stack guard's one release build: its test binary and the product's executable, which the
