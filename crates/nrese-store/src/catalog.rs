@@ -416,6 +416,18 @@ fn settle(
     }
 }
 
+/// A failed creation's `error`, `removed` saying whether what it made is durably gone: as it
+/// is when it is; else the server's fault naming the cleanup too, never a stop to send again
+/// while the id may stay taken.
+fn after_cleanup(error: CatalogError, removed: Result<(), String>) -> CatalogError {
+    match removed {
+        Ok(()) => error,
+        Err(why) => CatalogError::Store(format!(
+            "{error}; what it made couldn't be removed durably ({why})"
+        )),
+    }
+}
+
 /// How a removal ended ([`Catalog::delete`]): the repository is gone either way.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Removal {
@@ -1167,10 +1179,11 @@ impl Catalog {
         let repository = match self.start(id, settings) {
             Ok(repository) => repository,
             Err(error) => {
-                if let Some(root) = &self.root {
-                    self.remove_files(root, id);
-                }
-                return Err(error);
+                let removed = match &self.root {
+                    Some(root) => self.remove_files(root, id),
+                    None => Ok(()),
+                };
+                return Err(after_cleanup(error, removed));
             }
         };
         self.others.write().insert(id.to_owned(), repository);
@@ -1224,13 +1237,22 @@ impl Catalog {
     }
 
     /// Removes the files of repository `id`, which isn't in the catalogue: tombstoned,
-    /// then reclaimed.
-    fn remove_files(&self, root: &std::path::Path, id: &str) {
+    /// then reclaimed. `Ok` only once its absence is durable (its tombstone written and its
+    /// files reclaimed); else why not.
+    fn remove_files(&self, root: &std::path::Path, id: &str) -> Result<(), String> {
         let tombstone = tombstone(root, id);
-        if let Err(error) = crate::metadata::write(&tombstone, b"") {
+        let written = crate::metadata::write(&tombstone, b"").map_err(|error| {
             tracing::warn!(file = %tombstone.display(), %error, "tombstone not written");
-        }
-        self.reclaim(root, id);
+            format!("{}: {error}", tombstone.display())
+        });
+        let reclaimed = match self.reclaim(root, id) {
+            Removal::Reclaimed => Ok(()),
+            Removal::Pending => Err(format!(
+                "{} is removed at the next start",
+                root.join(id).display()
+            )),
+        };
+        written.and(reclaimed)
     }
 }
 
