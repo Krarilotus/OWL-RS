@@ -1874,6 +1874,90 @@ async fn a_default_repository_left_in_no_known_state_is_unavailable_alone() {
     );
 }
 
+/// A repository left unavailable by a change of its reasoning that failed (as in
+/// [`a_default_repository_left_in_no_known_state_is_unavailable_alone`]) keeps, in the
+/// repository list, the title of its last accepted settings: the default one and another alike,
+/// while each answers 503 to its own read.
+#[tokio::test]
+async fn an_unavailable_repository_keeps_its_title_in_the_repository_list() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = test_app_with_store_config(
+        StoreConfig::on_disk(dir.path()),
+        PolicyConfig::default(),
+        ReasonerConfig::default(),
+    )
+    .unwrap();
+    let json = Some("application/json");
+    let renamed = r#"{"title": "Renamed", "reasoning": "rdfs"}"#;
+    let (status, text) = send(
+        &app,
+        Method::PATCH,
+        "/api/v1/repositories/nrese",
+        json,
+        renamed,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    let (status, text) = send(&app, Method::PUT, "/api/v1/repositories/r2", json, renamed).await;
+    assert_eq!(status, StatusCode::CREATED, "{text}");
+    for (id, store) in [
+        ("nrese", dir.path().to_owned()),
+        ("r2", dir.path().join("repositories").join("r2")),
+    ] {
+        std::fs::create_dir(store.join("reasoning.state.tmp")).unwrap();
+        let (status, text) = send(
+            &app,
+            Method::PATCH,
+            &format!("/api/v1/repositories/{id}"),
+            json,
+            r#"{"reasoning": "owl2-rl"}"#,
+        )
+        .await;
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{id}: {text}");
+        let (status, text) = send(
+            &app,
+            Method::GET,
+            &format!("/api/v1/repositories/{id}"),
+            None,
+            "",
+        )
+        .await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{id}: {text}");
+    }
+    let (status, text) = send(&app, Method::GET, "/api/v1/repositories", None, "").await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    let list: serde_json::Value = serde_json::from_str(&text).unwrap();
+    let rows: Vec<(&str, &str, bool)> = list
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|entry| {
+            (
+                entry["id"].as_str().unwrap(),
+                entry["title"].as_str().unwrap(),
+                entry["unavailable"].is_string(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        rows,
+        [("nrese", "Renamed", true), ("r2", "Renamed", true)],
+        "{text}"
+    );
+    // RDF4J's list gives the other repository the same title.
+    let (status, text) = send(&app, Method::GET, "/repositories", None, "").await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    let results: serde_json::Value = serde_json::from_str(&text).unwrap();
+    let r2 = results["results"]["bindings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["id"]["value"] == "r2")
+        .unwrap_or_else(|| panic!("no r2 in {text}"))
+        .clone();
+    assert_eq!(r2["title"]["value"], "Renamed", "{text}");
+}
+
 /// Rounds of [`repository_patches_at_once_keep_each_other`]: without its fix, whether a
 /// round loses a change depends on how its two requests interleave.
 const PATCH_ROUNDS: usize = 20;
