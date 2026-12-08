@@ -602,3 +602,38 @@ fn a_change_s_deleted_facts_are_looked_up_until_its_stop() {
     );
     assert!(change.is_err(), "a stopped change gives up");
 }
+
+/// Spec (the lower bound's docs: the TBox's taxonomy is computed within `dl.timeout`, and one
+/// left incomplete still gives only entailed subsumptions; a stop, like what memory refused,
+/// is its read's, not its compilation's): a taxonomy its deadline stopped serves that read and
+/// isn't kept, so the next read, with its own time, decides the subsumption, and L holds the
+/// membership it gives as on a store never stopped.
+#[test]
+fn a_taxonomy_its_deadline_stopped_is_not_kept_for_the_next_read() {
+    // `:a` is a `:D` only through the TBox (`:A` is under `∃p.:B`, which is under `:D`):
+    // the RL rules can't follow the existential, so L gets it from the taxonomy alone.
+    let data = "PREFIX : <urn:test:> PREFIX owl: <http://www.w3.org/2002/07/owl#>
+         PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
+         INSERT DATA { :A rdfs:subClassOf [ a owl:Restriction ; owl:onProperty :p ;
+             owl:someValuesFrom :B ] .
+           [ a owl:Restriction ; owl:onProperty :p ; owl:someValuesFrom :B ]
+             rdfs:subClassOf :D .
+           :a a :A . }";
+    let never_stopped = report(&pooled(data));
+    assert!(
+        never_stopped.lower_facts > 0,
+        "the guard: L holds the membership {never_stopped:?}"
+    );
+    let store = pooled(data);
+    seam::set(&store.dl().bounds, seam::Point::TaxonomyDeadline, || {});
+    let stopped = report(&store);
+    assert!(
+        stopped.lower_facts < never_stopped.lower_facts,
+        "the premise: the stopped taxonomy leaves L without it {stopped:?}"
+    );
+    let next = report(&store);
+    assert_eq!(
+        next.lower_facts, never_stopped.lower_facts,
+        "the next read decides as a store never stopped: {next:?}"
+    );
+}

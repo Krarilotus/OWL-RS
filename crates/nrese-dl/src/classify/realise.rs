@@ -81,8 +81,8 @@ pub fn realise(ontology: &Ontology, options: &Options) -> Realisation {
     let t = Instant::now();
     let (prepared, normalised, _) = match super::clauses(ontology, options, deadline) {
         Ok(prepared) => prepared,
-        Err(why) => {
-            r.incomplete.push(why);
+        Err(gave_up) => {
+            r.incomplete.push(gave_up.why);
             return r;
         }
     };
@@ -95,8 +95,8 @@ pub fn realise(ontology: &Ontology, options: &Options) -> Realisation {
         &deadline.config(&options.tableau),
     ) {
         Ok(program) => program,
-        Err(why) => {
-            r.incomplete.push(why);
+        Err(gave_up) => {
+            r.incomplete.push(gave_up.why);
             return r;
         }
     };
