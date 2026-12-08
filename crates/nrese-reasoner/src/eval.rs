@@ -2788,9 +2788,10 @@ impl GroundProgram {
             .expect("never stopped");
     }
 
-    /// [`Self::ground`] under `poll`, the operation's: its reads count there, the stop is asked
-    /// before each rule and through each rule's adds. [`Stopped`] once it has fired: the
-    /// program then holds part of a grounding, and its caller drops it.
+    /// [`Self::ground`] under `poll`, the operation's: its reads count there, each rule counts
+    /// one unit (so the stop is asked at least every `POLL_UNITS` rules, those that read
+    /// nothing included), and the stop is asked through each rule's adds. [`Stopped`] once it
+    /// has fired: the program then holds part of a grounding, and its caller drops it.
     pub fn ground_until<S: Source + ?Sized>(
         &mut self,
         source: &S,
@@ -2799,7 +2800,9 @@ impl GroundProgram {
         poll: &Poller<'_>,
     ) -> Result<(), Stopped> {
         for rule in rules {
-            poll.ended()?;
+            if poll.tick() {
+                return Err(Stopped);
+            }
             self.ground_one(source, schema, rule, false, &[], poll)?;
         }
         Ok(())
@@ -2816,7 +2819,9 @@ impl GroundProgram {
         poll: &Poller<'_>,
     ) -> Result<(), Stopped> {
         for (rule, extra) in rules.iter().zip(premises) {
-            poll.ended()?;
+            if poll.tick() {
+                return Err(Stopped);
+            }
             self.ground_one(source, schema, rule, false, extra, poll)?;
         }
         Ok(())
@@ -2834,7 +2839,11 @@ impl GroundProgram {
     ) -> Result<(), Stopped> {
         self.ground_with_premises(source, schema, &rules, &premises, poll)?;
         let mut operands = ListOperands::default();
+        // One unit per rule the operand index looks at, as each rule grounded above counts.
         for (rule, premises) in rules.into_iter().zip(premises) {
+            if poll.tick() {
+                return Err(Stopped);
+            }
             let mut reads = rule.body.iter().filter(|atom| schema.is_schema_atom(atom));
             if let Some(first) = reads.next() {
                 let index = operands.templates.len();
@@ -2850,7 +2859,8 @@ impl GroundProgram {
         }
         self.list_operands =
             (!operands.templates.is_empty()).then(|| std::sync::Arc::new(operands));
-        Ok(())
+        // A stop latched by the reads above, with no template left to count, ends it here.
+        poll.ended()
     }
 
     /// Grounds `rules` through the delta of `source` (rules without schema atoms in full)
@@ -2866,7 +2876,9 @@ impl GroundProgram {
     ) -> Result<(Vec<usize>, Vec<usize>), Stopped> {
         let (mut facts, mut checks) = (Vec::new(), Vec::new());
         for rule in rules {
-            poll.ended()?;
+            if poll.tick() {
+                return Err(Stopped);
+            }
             let (f, c) = self.ground_one(source, schema, rule, true, &[], poll)?;
             facts.extend(f);
             checks.extend(c);
