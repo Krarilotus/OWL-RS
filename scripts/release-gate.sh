@@ -613,43 +613,22 @@ if os.name != "nt":  # a directory is synced on POSIX; Windows can not open one 
   cases=$(planned "$plan") && [ -n "$cases" ] || { log "block $n: the plan $plan can't be read"; exit 2; }
   log "block $n: ${names[*]}, layout $layout, on the cases of $harness, plan $(basename "$plan")"
   attempt() {  # one run of the block, watched; its reports in $OUT/passes, its verdict beside them
-    local copies watcher=""
+    local copies
     # Every side timed from a copy of its build made for this attempt, removed after it (fast.py
     # block_copies(): a cached instance's offset is the block's, not the round's; lks-aa-20). The
     # directory is made here for it alone, and only it is removed, also if fast.py dies.
     mkdir -p "$GATE/instances" && copies=$(mktemp -d "$GATE/instances/block-$n-XXXXXX") || exit 2
     trap 'rm -rf "$copies"; finish' EXIT
-    # The host kept quiet while the block runs (scripts/lib/quiet-watch.py, as the measurement
-    # queue's timed chunks: the job's own other busy work suspended, anything else recorded as
-    # disturbing it); its verdict kept with the block. GATE_QUIET=0: unwatched.
-    if [ "${GATE_QUIET:-1}" != 0 ] && [ -d /proc ]; then
-      # What an earlier block's watcher left suspended (it died) is resumed before this block's
-      # state replaces its record; what can't be settled stops the block, never erased.
-      if [ -f "$GATE/quiet/frozen" ]; then
-        python3 "$tree/scripts/lib/quiet-watch.py" "$GATE/quiet" --resume \
-          || { log "block $n: an earlier watcher's suspensions couldn't be resumed ($GATE/quiet/frozen)"; exit 2; }
-      fi
-      rm -rf "$GATE/quiet" && mkdir -p "$GATE/quiet"
-      export NRESE_QUIET_TOKEN="gate-$n-$$"
-      python3 "$tree/scripts/lib/quiet-watch.py" "$GATE/quiet" $$ "$NRESE_QUIET_TOKEN" &
-      watcher=$!
-    fi
-    (cd "$tree" && py benches/fast/fast.py block --block "$n" --layout "$layout" --cases "$cases" \
-       --out "$OUT/passes" "${sides[@]}" "${opts[@]}" --fresh-copies "$copies") > "$OUT/passes/block-$n.log" 2>&1
+    # fast.py block watches the block (scripts/lib/quiet-watch.py, in $NRESE_QUIET_STATE: the job's
+    # own other busy work suspended, anything else recorded as disturbing it) and writes its verdict
+    # beside the passes, quiet-block-$n.json. GATE_QUIET=0 (passed on): unwatched.
+    (cd "$tree" && NRESE_QUIET_STATE=$GATE/quiet py benches/fast/fast.py block --block "$n" --layout "$layout" \
+       --cases "$cases" --out "$OUT/passes" "${sides[@]}" "${opts[@]}" --fresh-copies "$copies") > "$OUT/passes/block-$n.log" 2>&1
     code=$?
     rm -rf "$copies" && trap finish EXIT
-    if [ -n "$watcher" ]; then
-      kill -TERM "$watcher" 2>/dev/null
-      wait "$watcher"
-      watched=$?
-      cp "$GATE/quiet/watch.log" "$OUT/passes/quiet-block-$n.log" 2>/dev/null
-      cp "$GATE/quiet/verdict.json" "$OUT/passes/quiet-block-$n.json" 2>/dev/null
-      log "block $n: $(tail -1 "$GATE/quiet/watch.log" 2>/dev/null)"
-      # Something the watcher suspended stayed suspended: the block stops, its record kept.
-      [ "$watched" = 0 ] || { log "block $n: the watcher left suspensions ($GATE/quiet/frozen)"; exit 1; }
-    else
-      printf '{"verdict": "unwatched"}\n' > "$OUT/passes/quiet-block-$n.json"
-    fi
+    log "block $n: $(tail -1 "$GATE/quiet/watch.log" 2>/dev/null)"
+    # Something the watcher suspended stayed suspended: the block stops, its record kept.
+    [ ! -f "$GATE/quiet/frozen" ] || { log "block $n: the watcher left suspensions ($GATE/quiet/frozen)"; exit 1; }
     tail -1 "$OUT/passes/block-$n.log"
   }
   verdict() {  # the attempt's recorded verdict (quiet, disturbed, unwatched); empty when none is valid
@@ -679,8 +658,8 @@ print(v if v in ("quiet", "disturbed", "unwatched") else "")' "$OUT/passes/quiet
   }
   # A disturbed block (work not the job's own busy too often, quiet-watch.py) is left out of the
   # statistics, both sides (the disturbance is the host's, not a side's: dropping it is unbiased),
-  # its reports kept aside as disturbed-*; it runs once more. A repeat disturbed again is kept,
-  # and the report says so.
+  # its reports kept aside as disturbed-*; it runs once more. A repeat disturbed again is marked
+  # (repeat) and kept here; the report leaves it out too, and the round reads "disturbed: rerun".
   while :; do
     case $stage in
       start | running)
@@ -712,7 +691,7 @@ p = sys.argv[1]; v = json.load(open(p)); v["repeat"] = True; json.dump(v, open(p
           stage=archiving
           continue
         fi
-        [ "$found" = disturbed ] && log "block $n: its repeat disturbed too: kept, the report lists it"
+        [ "$found" = disturbed ] && log "block $n: its repeat disturbed too: the report leaves it out (disturbed: rerun)"
         set_state "$attempt" accepted
         log "block $n: done (attempt $attempt, $found, fast.py exit ${code:-before})"
         exit 0

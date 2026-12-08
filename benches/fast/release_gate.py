@@ -94,9 +94,60 @@ def load_passes(directory: Path) -> list[dict]:
     for path in sorted(directory.glob("pass-*.json")):
         match = PASS_FILE.search(path.name)
         if match:
+            report = json.loads(path.read_text(encoding="utf-8"))
             passes.append({"n": int(match.group(1)), "side": match.group(2), "path": path.name,
-                           "report": json.loads(path.read_text(encoding="utf-8"))})
+                           "report": report, "sidecar": sidecar(directory, report)})
     return passes
+
+
+def sidecar(directory: Path, report: dict) -> dict | None:
+    """The quiet-block-<n>.json beside a block's pass: its block's watch (release-gate.sh's watcher,
+    version 1, before 8 Dec 2026; fast.py block's since), or None."""
+    path = directory / f"quiet-block-{report.get('block')}.json"
+    try:
+        return json.loads(path.read_text(encoding="utf-8")) if path.is_file() else None
+    except (OSError, ValueError):
+        return None
+
+
+def unwatched_why(p: dict) -> str | None:
+    """Why a pass doesn't count as watched (None: it does). Its own `watch` (fast.py block, watcher
+    version 2 or later), else its block's sidecar (load_passes()), whose version 1 counts."""
+    w = p["report"].get("watch")
+    if w is None and (w := p.get("sidecar")) is None:
+        return "no watch record and no quiet-block sidecar"
+    if "watch" in p["report"] and w.get("watcher", 1) < 2:
+        return f"watcher version {w.get('watcher', 1)}"
+    if w.get("verdict") not in ("quiet", "disturbed"):
+        return w.get("why") or f"verdict {w.get('verdict')!r}"
+    return None if w.get("samples") else "no samples"
+
+
+def watched(passes: list[dict]) -> tuple[list[dict], dict]:
+    """The passes a verdict may use, and the round's watch reading (benches/PROTOCOL.md, the
+    disturbed block): a pass counts only when watched and found quiet. A block with a disturbed
+    pass is left out, all its sides together (they shared one watcher), a repeat disturbed again
+    too. The reading: "disturbed: rerun" when fewer blocks are left than ran, "unwatched" when a
+    pass has no valid watch, else "quiet"; either of the first two blocks the round."""
+    unwatched: dict = {}
+    disturbed: dict = {}
+    for p in passes:
+        block = p["report"].get("block")
+        w = p["report"].get("watch") or p.get("sidecar")
+        if why := unwatched_why(p):
+            unwatched.setdefault(block, why)
+        elif w["verdict"] == "disturbed":
+            disturbed.setdefault(block, (w, (p.get("sidecar") or {}).get("repeat")))
+    kept = [p for p in passes if p["report"].get("block") not in disturbed and not unwatched_why(p)]
+    ran, left = {p["report"].get("block") for p in passes}, {p["report"].get("block") for p in kept}
+    problems = [f"block {b}: {'its repeat ' if repeat else ''}disturbed (work not the job's above a core in "
+                f"{w.get('unowned_share', 0):.0%} of {w.get('samples', 0)} samples): left out, all its sides"
+                for b, (w, repeat) in sorted(disturbed.items(), key=lambda x: str(x[0]))]
+    problems += [f"block {b}: unwatched ({why})" for b, why in sorted(unwatched.items(), key=lambda x: str(x[0]))]
+    verdict = "disturbed: rerun" if disturbed else "unwatched" if unwatched else "quiet"
+    if verdict != "quiet":
+        problems.insert(0, f"{verdict}: {len(left)} of {len(ran)} blocks watched and quiet")
+    return kept, {"verdict": verdict, "problems": problems}
 
 
 
@@ -1152,7 +1203,7 @@ def quiet_verdicts(directory: Path) -> tuple[dict, list[str]]:
     suspends only the job's own: other work is left running and its load recorded), or whose
     suspensions weren't all resumed. A disturbed block was left out and run once more
     (quiet-block-<n>-disturbed-<t>.json, its reports disturbed-*); a repeat disturbed again
-    was kept ("repeat")."""
+    ("repeat") is left out too, since 8 Dec 2026 (watched())."""
     verdicts, notes = {}, []
     for n in sorted({int(m.group(1)) for p in directory.glob("quiet-block-*-disturbed-*.json")
                      if (m := re.search(r"quiet-block-(\d+)-disturbed-\d+\.json$", p.name))}):
@@ -1169,7 +1220,7 @@ def quiet_verdicts(directory: Path) -> tuple[dict, list[str]]:
         verdicts[n] = v
         if v.get("verdict") == "disturbed":
             notes.append(f"block {n}: {'its repeat ' if v.get('repeat') else ''}disturbed"
-                         f"{', kept' if v.get('repeat') else ''}: work that isn't this job's used more than a core in "
+                         f"{', left out' if v.get('repeat') else ''}: work that isn't this job's used more than a core in "
                          f"{v.get('unowned_share', 0):.0%} of {v.get('samples', 0)} samples (left running, never suspended)")
         if v.get("not_resumed"):
             notes.append(f"block {n}: suspensions not resumed: {v['not_resumed']}")
@@ -4129,7 +4180,9 @@ def main() -> int:
         return cleanup.returncode
     if args.command == "report":
         sides = pairs(args.side, "--side")
-        passes = load_passes(args.passes)
+        # Only the watched, quiet passes are judged; the reading's problems block the round.
+        loaded = load_passes(args.passes)
+        passes, watch = watched(loaded)
         family = json.loads(args.family.read_text(encoding="utf-8")).get("family") if args.family else None
         context = {k: v for k, v in pairs(args.context, "--context").items()}
         first = None
@@ -4141,11 +4194,12 @@ def main() -> int:
             if not isinstance(first, dict):
                 p.error("round 1 report must be a JSON object")
             context.setdefault("round", "1")
-        private = bool(context.get("host")) or any(private_report(p["report"]) for p in passes)
+        private = bool(context.get("host")) or any(private_report(p["report"]) for p in loaded)
         private = private or (first is not None and private_report(first))
         output = hosts_registry.evidence_path(args.out, private) if args.out else None
         json_output = hosts_registry.evidence_path(args.json, private) if args.json else None
         timing, errors = pass_inputs(passes)
+        errors += watch["problems"]
         floor = timing["floor"] if timing else None
         if args.floor and (not args.floor.is_file() or read_floor(args.floor) != floor):
             errors.append("the requested floor differs from the floor recorded by the passes")
@@ -4158,7 +4212,7 @@ def main() -> int:
                            timing_errors=errors, require_valid_passes=landing_pairing, confirm_layout=not landing)
         except ValueError as error:
             p.error(str(error))
-        summary["timing_inputs"] = timing
+        summary["timing_inputs"], summary["watch"] = timing, watch["verdict"]
         if landing:
             summary["landing"] = True
         for key in ("round", "max_gb", "ram_gb", "layouts"):
@@ -4338,11 +4392,19 @@ def main() -> int:
     if args.command == "calibrate":
         files = [f for p in args.passes for f in
                  ((sorted(p.glob("**/pass-*.json")) or sorted(p.glob("*.json"))) if p.is_dir() else [p])]
-        found = []
+        found, problems = [], []
         for i, f in enumerate(files):
             m = PASS_FILE.search(f.name)
+            report = json.loads(f.read_text(encoding="utf-8"))
             found.append({"n": int(m.group(1)) if m else i, "side": m.group(2) if m else "?", "path": f.name,
-                          "report": json.loads(f.read_text(encoding="utf-8"))})
+                          "report": report, "sidecar": sidecar(f.parent, report), "dir": f.parent})
+        # A disturbed pass would inflate the noise, and so the blocks: every pass watched and quiet,
+        # each directory's blocks read as one round (watched()), or no calibration.
+        for d in dict.fromkeys(p["dir"] for p in found):
+            problems += [f"{d}: {line}" for line in watched([p for p in found if p["dir"] == d])[1]["problems"]]
+        if problems:
+            print("calibrate refuses these passes:\n" + "\n".join(problems), file=sys.stderr)
+            return 1
         private = any(private_report(p["report"]) for p in found)
         home = hosts_registry.private_home() if private else ROOT / "benches" / "fast"
         out = hosts_registry.evidence_path(args.out or home / "measure.toml", private)

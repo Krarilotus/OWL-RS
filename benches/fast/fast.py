@@ -219,14 +219,20 @@ def quiet_slot(what: str):
     """Holds the machine's quiet slot (scripts/quiet-slot.sh: one timing at a time, no build of
     ours running, new builds waiting) while the block runs. A shell holds it until its stdin
     closes, so waiting for the slot doesn't count against a case's timeout and the slot is
-    freed if this process dies. NRESE_QUIET_SLOT=0 skips it (counts need no slot)."""
+    freed if this process dies. NRESE_QUIET_SLOT=0 skips it (counts need no slot, and it only
+    means no slot: run_case() then watches the case itself). The yielded dict gets the slot
+    watcher's reading (watch_record()) when the slot is released; with no slot it stays empty."""
+    reading: dict = {}
     if os.environ.get("NRESE_QUIET_SLOT") == "0":
-        yield
+        yield reading
         return
+    kept = Path(tempfile.gettempdir()) / f"nrese-quiet-verdict-{os.getpid()}.json"
+    kept.unlink(missing_ok=True)
     bash = os.environ.get("NRESE_BASH") or (r"C:\Program Files\Git\bin\bash.exe" if os.name == "nt" else "bash")
     holder = hosts.launch(subprocess.Popen, [bash, str(ROOT / "scripts" / "quiet-slot.sh"), "bash", "-c",
                                'echo "held $NRESE_QUIET_TOKEN"; read _', what],
-                              stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, environ=ENV)
+                              stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
+                          environ={**ENV, "NRESE_QUIET_VERDICT": str(kept)})
     said = holder.stdout.readline().split()
     if not said or said[0] != "held":
         holder.kill()
@@ -234,11 +240,80 @@ def quiet_slot(what: str):
     # The slot's token labels the measurement's containers: the slot's watcher pauses others.
     ENV["NRESE_QUIET_TOKEN"] = said[1] if len(said) > 1 else ""
     try:
-        yield
+        yield reading
     finally:
         ENV.pop("NRESE_QUIET_TOKEN", None)
         holder.stdin.close()
         holder.wait(timeout=60)
+        reading.update(watch_record(kept, "case", unwatchable(slot=True)))
+        kept.unlink(missing_ok=True)
+
+
+def unwatchable(slot: bool = False) -> str | None:
+    """Why what this process times can't be watched here, if it can't. The Docker runtime's own
+    containers aren't the measurement's process family, so the watcher would count them as load."""
+    return ("docker runtime" if runtime() != "native"
+            else "GATE_QUIET=0" if not slot and os.environ.get("GATE_QUIET") == "0"
+            else None if Path("/proc").is_dir() else "not Linux")
+
+
+def watch_record(verdict: Path, scope: str, why: str | None = None) -> dict:
+    """A watch as a pass or a record keeps it (benches/fast/README.md, `watch`): the watcher's
+    verdict.json, or "unwatched" and why (`why`, or no verdict written: the watcher failed)."""
+    try:
+        found = {} if why else json.loads(verdict.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        found = {}
+    watch = {"verdict": found.get("verdict", "unwatched"), "watcher": found.get("watcher", 1) if found else 2,
+             "scope": scope, "samples": found.get("samples", 0), "unowned_share": found.get("unowned_share", 0.0)}
+    if watch["verdict"] == "unwatched":
+        watch["why"] = why or found.get("why") or "the watcher wrote no verdict"
+    return watch
+
+
+# The watches running in this process, by scope: a case inside a watched block isn't watched again.
+WATCHING: set[str] = set()
+
+
+@contextlib.contextmanager
+def watched(scope: str):
+    """Watches what this process times (scripts/lib/quiet-watch.py, its root this process: all it
+    runs is the measurement; the job's own other busy work is suspended meanwhile). The yielded
+    dict gets the reading (watch_record()) when the watch ends. NRESE_QUIET_STATE is the watcher's
+    directory (release-gate.sh's, whose resume checks read it); without it, one of its own, removed
+    after. A dead watcher's suspensions there are resumed first; any the watch leaves raise."""
+    reading: dict = {}
+    if why := unwatchable():
+        yield reading
+        reading.update(watch_record(Path(), scope, why))
+        return
+    named = os.environ.get("NRESE_QUIET_STATE")
+    state = Path(named) if named else Path(tempfile.mkdtemp(prefix="nrese-quiet-watch-"))
+    state.mkdir(parents=True, exist_ok=True)
+    script = str(ROOT / "scripts" / "lib" / "quiet-watch.py")
+    if (state / "frozen").exists() and subprocess.run([sys.executable, script, str(state), "--resume"],
+                                                      check=False).returncode:
+        raise RuntimeError(f"an earlier watcher's suspensions couldn't be resumed ({state / 'frozen'})")
+    for old in ("verdict.json", "watch.log"):
+        (state / old).unlink(missing_ok=True)
+    token = os.environ.get("NRESE_QUIET_TOKEN") or f"{scope}-{os.getpid()}"
+    watcher = subprocess.Popen([sys.executable, script, str(state), str(os.getpid()), token])
+    WATCHING.add(scope)
+    try:
+        yield reading
+    finally:
+        WATCHING.discard(scope)
+        watcher.terminate()
+        watcher.wait()
+        reading.update(watch_record(state / "verdict.json", scope))
+        log = state / "watch.log"
+        print(f"watch: {(log.read_text(encoding='utf-8').splitlines() or [''])[-1] if log.is_file() else '-'}")
+        # Its journal, not its exit, says what it left: a watcher stopped before it set its handler
+        # (a block shorter than its start) exits by the signal, having suspended nothing.
+        if (state / "frozen").exists():
+            raise RuntimeError(f"the watcher left suspensions ({state / 'frozen'})")
+        if not named:
+            shutil.rmtree(state, ignore_errors=True)
 
 
 def container(kind: str, cap_gb: float, command: list[str], env: dict | None = None,
@@ -892,15 +967,21 @@ def run_case(case: dict, label: str, rep: int) -> dict:
         vector_queries(expect, exact=case["queries"] == "@vectors-exact")
     # Times count only from the machine's quiet slot, held for this case's repetitions alone,
     # so other agents' builds wait for one case, not for the whole run.
+    # Watched: by the slot's watcher, else (no slot) by its own, unless its block's watch covers it.
     waited = time.monotonic()
-    with quiet_slot(f"fast {case['name']}"):
+    with quiet_slot(f"fast {case['name']}") as slot:
         waited = time.monotonic() - waited
-        warmed = warm_inputs(case)
-        record = measure(case, label, rep, expect, alt_expect, data)
-        # Not in a gate's pass (--prepared): the rerun past the limit times nothing the gate
-        # judges, and took a quarter of a pass (dl-transitive-400: 226 of 1,018 s, 19 Oct 2026).
-        if rep == 1 and case.get("frontier") and record["status"] in LIMITS and not OPTIONS["prepared"]:
-            record["frontier"] = frontier(case, label, rep, expect, alt_expect, data)
+        own = (contextlib.nullcontext({}) if os.environ.get("NRESE_QUIET_SLOT") != "0" or "block" in WATCHING
+               else watched("case"))
+        with own as watch:
+            warmed = warm_inputs(case)
+            record = measure(case, label, rep, expect, alt_expect, data)
+            # Not in a gate's pass (--prepared): the rerun past the limit times nothing the gate
+            # judges, and took a quarter of a pass (dl-transitive-400: 226 of 1,018 s, 19 Oct 2026).
+            if rep == 1 and case.get("frontier") and record["status"] in LIMITS and not OPTIONS["prepared"]:
+                record["frontier"] = frontier(case, label, rep, expect, alt_expect, data)
+    if slot or watch:
+        record["watch"] = slot or watch
     record["slot_wait_s"] = round(waited, 1)
     # How the case was measured: the calibration's settings, if it has an entry, and the bytes
     # of input read into the page cache first.
@@ -2443,32 +2524,41 @@ def timed_block(args, sides: list[dict], catalog: list[dict], cases: list[dict],
                                 "options": dict(OPTIONS), "binaries": binaries(), "records": [],
                                 "instance": {k: by_name[name].get(k) for k in ("built", "inode")}}
     args.out.mkdir(parents=True, exist_ok=True)
-    for case in cases:
-        for name, run in order:
-            use_side(by_name[name])
-            t0 = time.monotonic()
-            start_ns = time.time_ns()
-            if why := absent.get((case["name"], name)):
-                record = {"case": case["name"], "rep": 1, "status": "absent", "notes": [why], "checks": [],
-                          "routes": [], "samples": {}, "metric": None, "expected_outcome": "absent",
-                          "verdict": {"verdict": "absent", "whose": "-"}}
-            else:
-                try:
-                    record = run_case(case, f"gate-{args.block}-{name}", 1)
-                except Exception as error:  # a case that breaks mustn't stop the block
-                    record = {"case": case["name"], "rep": 1, "status": "failed", "notes": [str(error)[:300]],
-                              "checks": [], "routes": [], "samples": {}, "metric": None,
-                              "expected_outcome": case.get("outcome", "ok")}
-                record["verdict"] = verdict(case, record)
-            record["series_units"] = SERIES_UNITS
-            record["case_s"] = round(time.monotonic() - t0 - record.get("slot_wait_s", 0.0), 1)
-            record["inputs"] = case_inputs(case)  # the frozen bytes it loaded (compare.input_check)
-            record.update(started_ns=start_ns, finished_ns=time.time_ns(), block=args.block, layout=args.layout,
-                          side=name, run=run)
-            reports[(name, run)]["records"].append(record)
-            print(f"block {args.block} {case['name']:<24} {name:<5} {run} {record['status']:<13} "
-                  f"{record['case_s']:>6.1f} s", flush=True)
-    finished = {"git_finished": manifest.git(ROOT), "host_state_finished": host_state()}
+    # One watch over the block, whoever runs it (the gate, abba, a set's job), stopped before the
+    # reports are written: its reading is every pass's `watch`.
+    with watched("block") as watch:
+        for case in cases:
+            for name, run in order:
+                use_side(by_name[name])
+                t0 = time.monotonic()
+                start_ns = time.time_ns()
+                if why := absent.get((case["name"], name)):
+                    record = {"case": case["name"], "rep": 1, "status": "absent", "notes": [why], "checks": [],
+                              "routes": [], "samples": {}, "metric": None, "expected_outcome": "absent",
+                              "verdict": {"verdict": "absent", "whose": "-"}}
+                else:
+                    try:
+                        record = run_case(case, f"gate-{args.block}-{name}", 1)
+                    except Exception as error:  # a case that breaks mustn't stop the block
+                        record = {"case": case["name"], "rep": 1, "status": "failed", "notes": [str(error)[:300]],
+                                  "checks": [], "routes": [], "samples": {}, "metric": None,
+                                  "expected_outcome": case.get("outcome", "ok")}
+                    record["verdict"] = verdict(case, record)
+                record["series_units"] = SERIES_UNITS
+                record["case_s"] = round(time.monotonic() - t0 - record.get("slot_wait_s", 0.0), 1)
+                record["inputs"] = case_inputs(case)  # the frozen bytes it loaded (compare.input_check)
+                record.update(started_ns=start_ns, finished_ns=time.time_ns(), block=args.block, layout=args.layout,
+                              side=name, run=run)
+                reports[(name, run)]["records"].append(record)
+                print(f"block {args.block} {case['name']:<24} {name:<5} {run} {record['status']:<13} "
+                      f"{record['case_s']:>6.1f} s", flush=True)
+    finished = {"git_finished": manifest.git(ROOT), "host_state_finished": host_state(), "watch": watch}
+    if os.environ.get("NRESE_QUIET_STATE"):
+        # The gate's retry reads the block's verdict beside its passes (release-gate.sh block).
+        state, sidecar = Path(os.environ["NRESE_QUIET_STATE"]), args.out / f"quiet-block-{args.block}"
+        hosts.evidence_path(sidecar.with_suffix(".json"), private, ROOT).write_text(json.dumps(watch), encoding="utf-8")
+        if (state / "watch.log").is_file():
+            shutil.copyfile(state / "watch.log", hosts.evidence_path(sidecar.with_suffix(".log"), private, ROOT))
     changed = changed_inputs(prepared["files"])
     bad = 0
     for (name, run), report in reports.items():
@@ -2480,7 +2570,8 @@ def timed_block(args, sides: list[dict], catalog: list[dict], cases: list[dict],
         report["prepared"] = {**report["prepared"], "changed": changed}
         hosts.evidence_path(paths[(name, run)], private, ROOT).write_text(json.dumps(report, indent=1), encoding="utf-8")
         bad += len(not_as_expected(records))
-    print(f"block {args.block}: {len(cases)} cases x {len(order)} runs, layout {args.layout}; {bad} runs not as expected")
+    print(f"block {args.block}: {len(cases)} cases x {len(order)} runs, layout {args.layout}; {bad} runs not as expected; "
+          f"watch {watch.get('verdict')}")
     return 1 if bad else 0
 
 

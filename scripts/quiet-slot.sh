@@ -93,6 +93,10 @@ stop_watch() {
     kill -TERM "$watcher" 2>/dev/null
     wait "$watcher" || watched=$?
     [ -f "$LOCK/watch.log" ] && echo "quiet slot: $(tail -1 "$LOCK/watch.log")" >&2
+    # The verdict outlives the lock where the holder asked for it (fast.py: the case's `watch`).
+    if [ -n "${NRESE_QUIET_VERDICT:-}" ] && [ -f "$LOCK/verdict.json" ]; then
+      cp "$LOCK/verdict.json" "$NRESE_QUIET_VERDICT" || echo "quiet slot: the verdict couldn't be kept" >&2
+    fi
   fi
   # Suspensions the watcher couldn't resume keep the lock and their record for the next holder,
   # and fail the slot (exit 3), whatever the measurement's own status.

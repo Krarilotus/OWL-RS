@@ -2466,7 +2466,8 @@ case " $* " in
     n=0; out=; sides=()
     while [ $# -gt 0 ]; do case $1 in --block) n=$2 ;; --out) out=$2 ;; --side) sides+=("${{2%%:*}}") ;; esac; shift; done
     per=$(( 2 * ${{#sides[@]}} ))
-    for k in $(seq 1 $per); do echo '{{"finished_ns": 1}}' > "$out/pass-$(( per * (n - 1) + k ))-x$k.json"; done ;;
+    for k in $(seq 1 $per); do echo '{{"finished_ns": 1}}' > "$out/pass-$(( per * (n - 1) + k ))-x$k.json"; done
+    echo '{{"verdict": "unwatched", "why": "GATE_QUIET=0"}}' > "$out/quiet-block-$n.json" ;;  # as fast.py's watch
   *) exec "{Path(python).as_posix()}" "$@" ;;
 esac
 """, encoding="utf-8", newline="\n")
@@ -2687,7 +2688,8 @@ printf "no linker" > "$d/release/other"; lld_of "$d" 2>/dev/null || echo not-lld
     @unittest.skipUnless(sys.platform.startswith("linux"), "the watcher watches /proc (Linux)")
     def test_a_blocks_attempts_from_every_crash_point_one_repeat_at_most_a_verdict_before_acceptance(self):
         """A disturbed block is left out of the statistics, both
-        sides, and repeated once; a disturbed repeat is kept and listed. A restart
+        sides, and repeated once; a disturbed repeat is accepted here, marked, and left out by the
+        report (since 8 Dec 2026). The verdicts are fast.py block's (faked). A restart
         accepted a disturbed block, or ran a third attempt. One table over the states a crash leaves
         a block in: what the restarted step runs and keeps. git, the watcher and fast.py are faked
         (the watcher's --resume is the real one); no repository is touched."""
@@ -2719,8 +2721,8 @@ printf "no linker" > "$d/release/other"; lld_of "$d" 2>/dev/null || echo not-lld
             ("fresh, quiet", None, {}, None, ["quiet"], (0, 1, 4, 0, "1:accepted", None)),
             ("fresh, disturbed then quiet", None, {}, None, ["disturbed", "quiet"],
              (0, 2, 4, 4, "2:accepted", "left out of the statistics")),
-            ("fresh, disturbed twice: kept", None, {}, None, ["disturbed", "disturbed"],
-             (0, 2, 4, 4, "2:accepted", "its repeat disturbed, kept")),
+            ("fresh, disturbed twice: accepted, marked", None, {}, None, ["disturbed", "disturbed"],
+             (0, 2, 4, 4, "2:accepted", "its repeat disturbed, left out")),
             ("a crash during attempt 1: resumed", "1:running", dict(list(complete.items())[:2]), None, ["quiet"],
              (0, 1, 4, 0, "1:accepted", None)),
             ("attempt 1 run, its verdict not recorded: run again", "1:ran", complete, None, ["quiet"],
@@ -2733,7 +2735,7 @@ printf "no linker" > "$d/release/other"; lld_of "$d" 2>/dev/null || echo not-lld
             ("archived, a crash before the repeat", "2:start", archived, None, ["quiet"], (0, 1, 4, 4, "2:accepted", None)),
             ("a crash during the repeat: resumed, never a third", "2:running",
              {**archived, **dict(list(complete.items())[:1])}, None, ["disturbed"],
-             (0, 1, 4, 4, "2:accepted", "its repeat disturbed, kept")),
+             (0, 1, 4, 4, "2:accepted", "its repeat disturbed, left out")),
             ("the repeat disturbed and recorded: kept, nothing run", "2:ran",
              {**archived, **complete, "quiet-block-1.json": disturbed}, None, [], (0, 0, 4, 4, "2:accepted", None)),
             ("accepted before: nothing run", "1:accepted", {**complete, "quiet-block-1.json": quiet}, None, [],
@@ -2749,8 +2751,8 @@ printf "no linker" > "$d/release/other"; lld_of "$d" 2>/dev/null || echo not-lld
                 shim = Path(tmp) / "shim"
                 shim.mkdir()
                 (Path(tmp) / "verdicts").write_text("".join(f"{v}\n" for v in verdicts), encoding="utf-8")
-                # fast.py block writes the block's reports (each run counted); quiet-watch.py writes
-                # the next verdict when it is stopped; its --resume is the real watcher's.
+                # fast.py block writes the block's reports (each run counted) and, watching the block
+                # itself, the next verdict beside them; quiet-watch.py's --resume is the real watcher's.
                 (shim / "python3").write_text(f"""#!/usr/bin/env bash
 case " $* " in
   *" benches/fast/fast.py block "*)
@@ -2759,17 +2761,10 @@ case " $* " in
     while [ $# -gt 0 ]; do case $1 in --block) n=$2 ;; --out) out=$2 ;; --side) sides+=("${{2%%:*}}") ;; esac; shift; done
     per=$(( 2 * ${{#sides[@]}} ))
     for k in $(seq 1 $per); do echo '{{"finished_ns": 1}}' > "$out/pass-$(( per * (n - 1) + k ))-x$k.json"; done
-    sleep 1 ;;  # a block takes time: the watcher is up before it ends
+    v=$(head -1 {t}/verdicts); sed -i 1d {t}/verdicts
+    printf '{{"verdict": "%s", "watcher": 2, "scope": "block", "samples": 9, "unowned_share": 0.5}}\\n' "$v" \\
+      > "$out/quiet-block-$n.json" ;;
   *"quiet-watch.py"*" --resume "*) exec "{Path(python).as_posix()}" "{(ROOT / 'scripts/lib/quiet-watch.py').as_posix()}" "$2" --resume ;;
-  *"quiet-watch.py"*)
-    state=$2
-    verdict() {{
-      v=$(head -1 {t}/verdicts); sed -i 1d {t}/verdicts
-      printf '{{"verdict": "%s", "samples": 9, "unowned_share": 0.5}}\\n' "$v" > "$state/verdict.json"
-      echo "$v" > "$state/watch.log"; exit 0
-    }}
-    trap verdict TERM
-    while :; do sleep 0.2; done ;;
   *) exec "{Path(python).as_posix()}" "$@" ;;
 esac
 """, encoding="utf-8", newline="\n")

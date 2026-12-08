@@ -25,7 +25,9 @@ overwrite it.
 
 ROOT_PID is the measurement: it, all it runs and its ancestors are never stopped. STATE_DIR/
 watch.log says what happened, its last line the verdict; STATE_DIR/verdict.json the same for
-the gate's report. Linux only (/proc); on another system it watches nothing and says so.
+the measurement's record (fast.py: `watch`), with "watcher": WATCH_VERSION. A watch that took no
+sample (a measurement shorter than PERIOD_S) saw nothing: "unwatched", never quiet. Linux only
+(/proc); on another system it watches nothing and says so.
 """
 from __future__ import annotations
 
@@ -38,6 +40,8 @@ import time
 from pathlib import Path
 
 PERIOD_S = 2.0
+# The verdict's format: 2 since 8 Dec 2026 (zero samples read unwatched; version 1 read them quiet).
+WATCH_VERSION = 2
 # A Docker call's bound: a wedged daemon fails the call (its record kept), never holds the slot.
 DOCKER_S = 60
 # A process using more than this many cores is busy (a build, an unpack, a load).
@@ -409,9 +413,10 @@ def watch(state: Path, root: int, token: str) -> int:
     finally:
         left = resume(state)
         share = disturbed / samples if samples else 0.0
-        verdict = "disturbed" if share > DISTURBED_SHARE else "quiet"
+        verdict = "unwatched" if not samples else "disturbed" if share > DISTURBED_SHARE else "quiet"
         (state / "verdict.json").write_text(json.dumps({
-            "verdict": verdict, "samples": samples, "unowned_share": round(share, 3),
+            "verdict": verdict, "watcher": WATCH_VERSION, "samples": samples, "unowned_share": round(share, 3),
+            **({"why": "no samples"} if not samples else {}),
             "stopped": len(stopped), "paused": len(paused), "unowned_busy": len(named),
             "unowned_containers": sorted(unowned_containers), "not_resumed": left}), encoding="utf-8")
         say(f"{verdict}: {len(stopped)} of our processes stopped and {len(paused)} of our containers paused; "
