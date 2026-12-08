@@ -1448,8 +1448,13 @@ pub async fn repository_patch(
 ) -> Result<Response, ApiError> {
     guard::enforce_admin_write(&state, &authenticated).await?;
     let repository = state.for_repository(&id)?;
-    let changes: serde_json::Map<String, serde_json::Value> = serde_json::from_slice(&body)
-        .map_err(|error| ApiError::bad_request(format!("repository settings: {error}")))?;
+    let refused =
+        |error: serde_json::Error| ApiError::bad_request(format!("repository settings: {error}"));
+    // Read through first, so that only a patch of settings of the right kind is read into
+    // a tree.
+    crate::http::settings_patch::check(&body).map_err(refused)?;
+    let changes: serde_json::Map<String, serde_json::Value> =
+        serde_json::from_slice(&body).map_err(refused)?;
     // Merged into the settings current when the change applies, not into a copy read
     // here: a change made meanwhile stays (C-1001).
     let merge = move |current: &crate::repository_config::RepositorySettings| {
