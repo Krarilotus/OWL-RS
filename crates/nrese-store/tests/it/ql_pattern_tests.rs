@@ -821,19 +821,22 @@ fn read_back(world: &World, case: &Case, reds: &mut Reds) {
         }
     }
     update_read_back(world, case, reds);
-    // The printed QL query, run without reasoning, answers as the oracle with it.
+    // The printed QL query, run without reasoning, answers as the oracle with it; a query not
+    // printed, or printed as not expressible, is refused.
     let expected = world.expected(&case.oracle, true, &case.header);
-    if let Ok(Printed::Query { text, .. }) = world
+    let printed = world
         .on
-        .print_query(&format!("{PREFIXES}{}", case.text), PrintForm::Paths)
-    {
-        let got = SparqlParser::new()
+        .print_query(&format!("{PREFIXES}{}", case.text), PrintForm::Paths);
+    let got = match printed {
+        Ok(Printed::Query { text, .. }) => SparqlParser::new()
             .parse_query(&text)
-            .map_err(|e| format!("{text}: {e}"));
-        let got = got.and_then(|q| evaluate(&world.data.snapshot(), &q, &QueryOptions::default()));
-        if got.as_ref() != Ok(&expected) {
-            red(reds, format!("{} print/on", case.id), case, got, &expected);
-        }
+            .map_err(|e| format!("{text}: {e}"))
+            .and_then(|q| evaluate(&world.data.snapshot(), &q, &QueryOptions::default())),
+        Ok(Printed::NotExpressible(why)) => Err(format!("not expressible: {}", why.join("; "))),
+        Err(e) => Err(format!("not printed: {e}")),
+    };
+    if got.as_ref() != Ok(&expected) {
+        red(reds, format!("{} print/on", case.id), case, got, &expected);
     }
 }
 
@@ -852,7 +855,7 @@ fn group(text: &str) -> &str {
 
 /// An update over the query's pattern, read back, inserts the bound rows of its `?x` and `?y`
 /// the oracle gives with the rewriting off, each once (a template with an unbound variable
-/// inserts nothing).
+/// inserts nothing); a pattern with neither inserts one constant triple if it has an answer.
 fn update_read_back(world: &World, case: &Case, reds: &mut Reds) {
     let pattern = group(&case.text);
     let inserted: Vec<&str> = ["?x", "?y"]
@@ -860,7 +863,10 @@ fn update_read_back(world: &World, case: &Case, reds: &mut Reds) {
         .filter(|v| variables(pattern).contains(v))
         .collect();
     let (template, head) = match inserted[..] {
-        [] => return,
+        [] => (
+            "<urn:x-hit> <urn:x-hit> <urn:x-hit>".to_owned(),
+            "*".to_owned(),
+        ),
         [v] => (format!("{v} <urn:x-hit> {v}"), v.to_owned()),
         _ => ("?x <urn:x-hit> ?y".to_owned(), "?x ?y".to_owned()),
     };

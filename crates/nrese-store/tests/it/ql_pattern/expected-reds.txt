@@ -77,6 +77,7 @@ brackets/minus written/on # beyond: named-form-through-path: a blank node that a
 brackets/not-exists native/on # beyond: named-form-through-path: a blank node that a path in its own pattern also uses answers as its named form
 brackets/not-exists store/on # beyond: named-form-through-path: a blank node that a path in its own pattern also uses answers as its named form
 brackets/not-exists written/on # beyond: named-form-through-path: a blank node that a path in its own pattern also uses answers as its named form
+collection/block print/on # refused: the printer states it can't express it: rdf:first and rdf:rest are of the schema vocabulary
 object/label-across-minus native/off # refused: carried: a label across BIND, VALUES, OPTIONAL or MINUS
 object/label-across-minus native/on # refused: carried: a label across BIND, VALUES, OPTIONAL or MINUS
 object/label-across-minus store/off # refused: carried: a label across BIND, VALUES, OPTIONAL or MINUS
@@ -151,6 +152,8 @@ triple-term/label-across-optional store/on # refused: carried: a label across BI
 triple-term/label-across-optional written/off # refused: carried: a label across BIND, VALUES, OPTIONAL or MINUS
 triple-term/label-across-optional written/on # refused: carried: a label across BIND, VALUES, OPTIONAL or MINUS
 prepared SELECT ?x WHERE { ?x :worksFor [] } # refused: carried: the prepared query's own text doesn't read back
+witness-08 print/on # refused: the printer states it can't express it: a negated property set in a path would read inferred properties
+witness-09 print/on # refused: the printer states it can't express it: a negated property set in a path would read inferred properties
 witness-15 display/off # other: carried: COUNT(DISTINCT *) counts a blank node's column: its own change
 witness-15 display/on # other: carried: COUNT(DISTINCT *) counts a blank node's column: its own change
 witness-15 native/off # other: carried: COUNT(DISTINCT *) counts a blank node's column: its own change
@@ -169,6 +172,7 @@ witness-35 display/off # refused: carried: refused today, accepted by the standa
 witness-35 display/on # refused: carried: refused today, accepted by the standard: the label scope's own change
 witness-35 native/off # refused: carried: refused today, accepted by the standard: the label scope's own change
 witness-35 native/on # refused: carried: refused today, accepted by the standard: the label scope's own change
+witness-35 print/on # refused: carried: refused today, accepted by the standard: the label scope's own change
 witness-35 store/off # refused: carried: refused today, accepted by the standard: the label scope's own change
 witness-35 store/on # refused: carried: refused today, accepted by the standard: the label scope's own change
 witness-35 update/off # refused: carried: refused today, accepted by the standard: the label scope's own change
@@ -178,6 +182,7 @@ witness-36 display/off # refused: carried: refused today, accepted by the standa
 witness-36 display/on # refused: carried: refused today, accepted by the standard: the label scope's own change
 witness-36 native/off # refused: carried: refused today, accepted by the standard: the label scope's own change
 witness-36 native/on # refused: carried: refused today, accepted by the standard: the label scope's own change
+witness-36 print/on # refused: carried: refused today, accepted by the standard: the label scope's own change
 witness-36 store/off # refused: carried: refused today, accepted by the standard: the label scope's own change
 witness-36 store/on # refused: carried: refused today, accepted by the standard: the label scope's own change
 witness-36 update/off # refused: carried: refused today, accepted by the standard: the label scope's own change
