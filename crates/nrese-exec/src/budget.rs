@@ -4131,4 +4131,53 @@ mod tests {
             "the first under way is admitted, the one that fits only before it refused"
         );
     }
+
+    /// Spec (this file: a refill "never refused", an optional charge "never waiting"): what
+    /// may go without never waits for it. While another charge holds the pool between its
+    /// steps, a refill at the pool and an optional charge within it return at once with
+    /// nothing taken.
+    #[test]
+    fn a_refill_or_an_optional_charge_never_waits_for_the_pool() {
+        use std::sync::mpsc;
+        use std::time::{Duration, Instant};
+        let process = SharedBudget::new(100);
+        let pool = SharedBudget::within(50, Arc::clone(&process));
+        // A charge held between its steps at the pool until told to go on.
+        let (holding, held) = mpsc::channel();
+        let (go, wait) = mpsc::channel::<()>();
+        let holder = {
+            let pool = Arc::clone(&pool);
+            std::thread::spawn(move || {
+                seam::between_levels_once(move || {
+                    holding.send(()).unwrap();
+                    wait.recv().unwrap();
+                });
+                pool.charge(5).is_ok()
+            })
+        };
+        held.recv()
+            .expect("the holder didn't pass between the levels");
+        let optional = {
+            let pool = Arc::clone(&pool);
+            std::thread::spawn(move || {
+                let refill = pool.take_up_to(10);
+                let budget = Budget::new(usize::MAX).within(Some(Arc::clone(&pool)));
+                (refill, budget.try_take(4))
+            })
+        };
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !optional.is_finished() {
+            if Instant::now() >= deadline {
+                go.send(()).unwrap();
+                panic!("a refill or an optional charge waited for the pool");
+            }
+            std::thread::yield_now();
+        }
+        let taken = optional.join().expect("the optional work panicked");
+        go.send(()).unwrap();
+        // The premise: the holder's charge, held meanwhile, is then admitted.
+        assert!(holder.join().expect("the holder panicked"), "the holder");
+        assert_eq!(taken, (0, false), "taken while the pool was held");
+        assert_eq!((pool.used(), process.used()), (5, 5), "left charged");
+    }
 }
