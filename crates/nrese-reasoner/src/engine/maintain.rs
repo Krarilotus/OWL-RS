@@ -578,7 +578,7 @@ pub fn maintain_with_report_budget(
                 .then(|| tx.base().len_in(ReadModel::Materialised)),
             split_rebuilds: program.stores_representatives(),
         };
-        if settled {
+        let mut update = if settled {
             // Rebuilt, then judged by the rebuild's report or by what it introduces (below).
             delta::Update {
                 policy: delta::policy::Counts {
@@ -638,7 +638,55 @@ pub fn maintain_with_report_budget(
             delta::update_in(
                 &base, &inserted, &deleted, rules, ground, operation, policy, memory,
             )?
+        };
+        // As the datatype checks below: not where the rebuild's report judges the change.
+        if !settled && update.violations.complete() && !(first_load && uses_rebuilt_report) {
+            // The member lists of the state after the change: a first load's closure read
+            // them, else the delta's program, else the one before, which the change left.
+            let lists = match (rebuilt.as_ref().filter(|_| first_load), &update.program) {
+                (Some(closure), _) => closure.disjoint_lists.clone(),
+                (None, Some(after)) => after.disjoint_lists.clone(),
+                (None, None) => ground.map(|g| g.disjoint_lists.clone()).unwrap_or_default(),
+            };
+            // The disjointness the change declares: its `owl:propertyDisjointWith` facts, and
+            // the member lists that weren't read before it (with no program before, all of
+            // them where the change writes a list fact, else none).
+            let declared_pairs = (inserted.iter().chain(&update.insert))
+                .filter(|&&[_, p, _]| Some(p) == program.property_disjoint_with)
+                .map(|&[p, _, q]| (p, q));
+            let list_fact = |&fact: &Triple| rules.lists.is_some_and(|l| l.is_list_fact(fact));
+            let new_lists: Vec<Vec<u64>> = match ground {
+                Some(before) => (lists.iter())
+                    .filter(|&list| !before.disjoint_lists.contains(list))
+                    .cloned()
+                    .collect(),
+                None if inserted.iter().any(list_fact) => lists.clone(),
+                None => Vec::new(),
+            };
+            // The properties the commit's term denial judges: its bound guard skips the rest.
+            let skipped = super::datatypes::skipped_by_denial(program.disjoint_denial(&annotated));
+            use super::datatypes::DisjointProperties;
+            let declared = DisjointProperties::guarded(declared_pairs, new_lists, &skipped);
+            let pairs = disjoint_pairs(&base, program.property_disjoint_with, &update, &prep)
+                .map_err(interrupted)?;
+            let disjoint = DisjointProperties::guarded(pairs, lists, &skipped);
+            if !disjoint.is_empty() {
+                let found =
+                    added_disjoint_values(&base, &inserted, &update, &disjoint, &declared, &prep)
+                        .map_err(interrupted)?;
+                let clashes = super::datatypes::disjoint_values_within(
+                    found,
+                    &disjoint,
+                    &|p, q| declared.clash(p, q).is_some(),
+                    &|s| s,
+                    &|id| tx.decode(TermId::from_raw(id)),
+                    memory,
+                    &prep,
+                );
+                update.violations.append(clashes.map_err(interrupted)?);
+            }
         }
+        update
     };
     let mut update = update;
     // A first load's facts no store holds are among them (above).
@@ -807,6 +855,82 @@ pub fn maintain_with_report_budget(
         rebuilt_violations,
         literal_equality,
     })
+}
+
+/// The `owl:propertyDisjointWith` pairs of the state after a commit, read as its facts are
+/// ([`added_disjoint_values`]): by predicate from `base` (the state before with the change's
+/// assertions), less what the change takes from the inferred stack, and what it infers. One
+/// index read, counted on `prep`, where the store holds none; none where the rules hold no
+/// prp-pdw (`pdw`).
+fn disjoint_pairs(
+    base: &EngineBase<'_>,
+    pdw: Option<u64>,
+    update: &delta::Update,
+    prep: &Poller<'_>,
+) -> Result<Vec<(u64, u64)>, Stopped> {
+    let Some(pdw) = pdw else {
+        return Ok(Vec::new());
+    };
+    let of_pdw = |&&[_, p, _]: &&Triple| p == pdw;
+    let removed: HashSet<Triple> = update.remove.iter().filter(of_pdw).copied().collect();
+    let mut facts: Vec<Triple> = update.insert.iter().filter(of_pdw).copied().collect();
+    let mut found = |fact: Triple| {
+        if !removed.contains(&fact) {
+            facts.push(fact);
+        }
+    };
+    base.visit([None, Some(pdw), None], &mut Visit::new(prep, &mut found));
+    prep.ended()?;
+    Ok(facts.into_iter().map(|[p, _, q]| (p, q)).collect())
+}
+
+/// The facts prp-pdw and prp-adp by data value read on a commit
+/// ([`super::datatypes::disjoint_values_within`]), each with whether the change added it: the
+/// literal facts of disjoint properties it added, asserted (`inserted`) and inferred (`update.insert`),
+/// and for each, the facts of the properties disjoint with its own about the same subject
+/// after the change: one read by subject and property of `base` (the state before with the
+/// change's assertions), less what the change takes from the inferred stack. A property the
+/// change declares disjoint (`declared`) has its literal facts read once, by predicate: its
+/// old facts may clash with a partner's through the new declaration. Each read counts on
+/// `prep`; [`Stopped`] where it stopped, never a list that missed what it didn't read.
+fn added_disjoint_values(
+    base: &EngineBase<'_>,
+    inserted: &[Triple],
+    update: &delta::Update,
+    disjoint: &super::datatypes::DisjointProperties,
+    declared: &super::datatypes::DisjointProperties,
+    prep: &Poller<'_>,
+) -> Result<Vec<(Triple, bool)>, Stopped> {
+    let valued = |&&[_, p, o]: &&Triple| disjoint.has(p) && TermId::from_raw(o).kind().is_literal();
+    let added: Vec<Triple> = (inserted.iter().chain(&update.insert))
+        .filter(valued)
+        .copied()
+        .collect();
+    let removed: HashSet<Triple> = update.remove.iter().filter(valued).copied().collect();
+    let mut facts: Vec<(Triple, bool)> = added.iter().map(|&fact| (fact, true)).collect();
+    let read = |bound: [Option<u64>; 3], facts: &mut Vec<(Triple, bool)>| {
+        let mut found = |fact: Triple| {
+            if valued(&&fact) && !removed.contains(&fact) {
+                facts.push((fact, false));
+            }
+        };
+        base.visit(bound, &mut Visit::new(prep, &mut found));
+        prep.ended()
+    };
+    let whole = declared.properties();
+    for &p in &whole {
+        read([None, Some(p), None], &mut facts)?;
+    }
+    let mut seen = HashSet::new();
+    for &[x, p, _] in &added {
+        for q in disjoint.partners(p) {
+            if whole.contains(&q) || !seen.insert((x, q)) {
+                continue;
+            }
+            read([Some(x), Some(q), None], &mut facts)?;
+        }
+    }
+    Ok(facts)
 }
 
 /// Makes the inferred stack of `pending` hold `closure` instead, applying only the

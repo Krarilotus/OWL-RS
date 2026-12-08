@@ -7,7 +7,7 @@
 
 use nrese_rdf::{NamedNode, Variable};
 
-use super::{ParseResult, Parser};
+use super::{Aggregates, ParseResult, Parser, SCANNED, SparqlSyntaxError};
 use crate::algebra::{AggregateExpression, AggregateFunction, Expression, Function};
 
 /// How many arguments a built-in function takes.
@@ -557,29 +557,89 @@ impl<'a> Parser<'a> {
         e
     }
 
-    /// The variable for `aggregate` in the `SELECT` being read: an equal aggregate
-    /// shares one.
+    /// The variable for `aggregate` in the query being read: an equal aggregate
+    /// shares one, its copy charged before it is made. Here an equal one is found; a new
+    /// one is added out of line ([`Self::add_aggregate`]), so finding one stays short.
     fn register_aggregate(
         &mut self,
         aggregate: AggregateExpression,
         at: usize,
     ) -> ParseResult<Expression> {
-        if !self.aggregates_allowed || self.aggregates.is_empty() {
-            return Err(self.error_at(
-                at,
-                "an aggregate may only stand in SELECT, HAVING and ORDER BY",
-            ));
+        if !self.aggregates_allowed || self.open_queries == 0 {
+            return Err(self.misplaced_aggregate(at));
         }
-        if let Some((v, _)) = self
-            .aggregates
-            .last()
-            .and_then(|list| list.iter().find(|(_, a)| *a == aggregate))
-        {
-            return Ok(v.clone().into());
+        let query = self.open_queries;
+        let aggregates = match self.aggregates.last() {
+            Some((of, aggregates)) if *of == query => Some(&**aggregates),
+            _ => None,
+        };
+        // A short list is searched by a scan, here; an indexed one by hash.
+        let mut hash = None;
+        let found = match aggregates {
+            Some(aggregates) if aggregates.indexed() => {
+                aggregates.find(*hash.insert(self.hash(&aggregate)), &aggregate)
+            }
+            Some(aggregates) => aggregates
+                .list
+                .iter()
+                .find(|(_, a)| *a == aggregate)
+                .map(|(variable, _)| variable),
+            None => None,
+        };
+        if let Some(variable) = found {
+            self.charge(variable.as_str().len())?;
+            return Ok(variable.clone().into());
         }
-        let variable: Variable = self.fresh_variable("agg");
-        if let Some(list) = self.aggregates.last_mut() {
-            list.push((variable.clone(), aggregate));
+        self.add_aggregate(aggregate, query, hash)
+    }
+
+    /// The error of an aggregate outside `SELECT`, `HAVING` and `ORDER BY`, built out of
+    /// the path that registers one.
+    #[cold]
+    #[inline(never)]
+    fn misplaced_aggregate(&self, at: usize) -> SparqlSyntaxError {
+        self.error_at(
+            at,
+            "an aggregate may only stand in SELECT, HAVING and ORDER BY",
+        )
+    }
+
+    /// `aggregate`, equal to none of query `query`'s, added with a fresh variable; `hash` is
+    /// its hash if its query's list was searched by hash.
+    fn add_aggregate(
+        &mut self,
+        aggregate: AggregateExpression,
+        query: usize,
+        hash: Option<u64>,
+    ) -> ParseResult<Expression> {
+        let aggregates = match self.aggregates.last() {
+            Some((of, aggregates)) if *of == query => Some(&**aggregates),
+            _ => None,
+        };
+        // A list this aggregate makes outgrow the scan is indexed: each aggregate's hash.
+        let mut hashes = smallvec::SmallVec::<[u64; SCANNED + 1]>::new();
+        let more = match (aggregates, hash) {
+            (Some(aggregates), Some(_)) => aggregates.room(self)?,
+            (Some(aggregates), None) if aggregates.list.len() == SCANNED => {
+                hashes.extend(aggregates.list.iter().map(|(_, a)| self.hash(a)));
+                hashes.push(self.hash(&aggregate));
+                Aggregates::first_room(self)?
+            }
+            _ => 0,
+        };
+        let variable: Variable = self.fresh_variable("agg")?;
+        // A query's entry is made at its first aggregate.
+        if !matches!(self.aggregates.last(), Some((of, _)) if *of == query) {
+            self.aggregates.push((query, Box::default()));
+        }
+        if let Some((_, aggregates)) = self.aggregates.last_mut() {
+            match hash {
+                Some(hash) => aggregates.add(hash, variable.clone(), aggregate, more),
+                None if !hashes.is_empty() => {
+                    aggregates.add_indexing(&hashes, variable.clone(), aggregate, more);
+                }
+                None => aggregates.list.push((variable.clone(), aggregate)),
+            }
         }
         Ok(variable.into())
     }

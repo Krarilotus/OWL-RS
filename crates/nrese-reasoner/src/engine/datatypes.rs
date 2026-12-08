@@ -9,6 +9,9 @@
 //!   where it is `xsd:byte`.
 //! - **dt-diff** (with eq-diff1): `lt1 owl:sameAs lt2` for literals with different data
 //!   values: a functional data property with two values.
+//! - **prp-pdw and prp-adp by value** (`prp-pdw-value`, `prp-adp-value`): two disjoint data
+//!   properties giving one subject one data value under two lexical forms, which the rules'
+//!   join on the stored term doesn't see ([`disjoint_values_within`]).
 //!
 //! Values, value spaces and their identity are the owner's, `nrese_xsd::owl` (OWL 2's
 //! datatype map, as the DL route reads it): `+0.0` and `-0.0` are two values, NaN is one,
@@ -20,12 +23,14 @@
 //! fold lexical forms into each other. Not judged: a datatype outside the map, and a value
 //! beyond what the owner represents (`LiteralError::Unsupported`).
 
-use crate::ir::{Triple, Violations};
+use crate::eval::{Poller, Stopped};
+use crate::ir::{Rule, Triple, Violations};
 use crate::representatives::EqualityClasses;
 use nrese_engine::TermId;
 use nrese_exec::Budget;
 use nrese_rdf::{Literal, Term};
 use nrese_xsd::owl::{Datatype, LiteralError, Value, ValueSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
 /// What a literal is under OWL 2's datatype map.
@@ -146,6 +151,224 @@ pub(crate) fn violations(
     }
     out.finish();
     out
+}
+
+/// Whether the built-in term denial prp-pdw (`denial`, as the run binds it) skips a property
+/// (its annotation guard: `owl2-ql`'s rules read no annotation property's facts), so the
+/// value check stands beside it on the same properties.
+pub(crate) fn skipped_by_denial(denial: Option<&Rule>) -> impl Fn(u64) -> bool + '_ {
+    let guards = denial.into_iter().flat_map(|rule| &rule.guards);
+    let sets: Vec<_> = guards
+        .filter_map(|guard| match guard {
+            crate::ir::Guard::NotAnnotation(_, set) => Some(set),
+            _ => None,
+        })
+        .collect();
+    move |p| sets.iter().any(|set| set.contains(p))
+}
+
+/// The properties declared disjoint, as prp-pdw and prp-adp read them: `p
+/// owl:propertyDisjointWith q`, and the member lists of `owl:AllDisjointProperties` axioms
+/// as the list machinery reads them, one list per axiom.
+#[derive(Default)]
+pub(crate) struct DisjointProperties {
+    /// Each property's `owl:propertyDisjointWith` partners, either direction.
+    pairs: HashMap<u64, Vec<u64>>,
+    /// The member lists.
+    lists: Vec<Vec<u64>>,
+    /// Each property's places in `lists`: the list and its position there.
+    places: HashMap<u64, Vec<(usize, usize)>>,
+}
+
+impl DisjointProperties {
+    /// As [`Self::new`], without a property the term denial skips (`skipped`).
+    pub(crate) fn guarded(
+        pairs: impl IntoIterator<Item = (u64, u64)>,
+        lists: Vec<Vec<u64>>,
+        skipped: &dyn Fn(u64) -> bool,
+    ) -> Self {
+        let pairs = (pairs.into_iter()).filter(|&(p, q)| !skipped(p) && !skipped(q));
+        let lists = (lists.into_iter())
+            .map(|list| list.into_iter().filter(|&p| !skipped(p)).collect())
+            .collect();
+        Self::new(pairs, lists)
+    }
+
+    pub(crate) fn new(pairs: impl IntoIterator<Item = (u64, u64)>, lists: Vec<Vec<u64>>) -> Self {
+        let mut out = Self::default();
+        for (p, q) in pairs {
+            out.pairs.entry(p).or_default().push(q);
+            out.pairs.entry(q).or_default().push(p);
+        }
+        for (list, members) in lists.iter().enumerate() {
+            for (position, &member) in members.iter().enumerate() {
+                out.places.entry(member).or_default().push((list, position));
+            }
+        }
+        out.lists = lists;
+        out
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.pairs.is_empty() && self.places.is_empty()
+    }
+
+    /// The properties disjoint with some property.
+    pub(crate) fn properties(&self) -> BTreeSet<u64> {
+        self.pairs
+            .keys()
+            .chain(self.places.keys())
+            .copied()
+            .collect()
+    }
+
+    /// Whether `p` is disjoint with some property.
+    pub(crate) fn has(&self, p: u64) -> bool {
+        self.pairs.contains_key(&p) || self.places.contains_key(&p)
+    }
+
+    /// The properties `p` is disjoint with (a property more than once where two axioms say
+    /// so).
+    pub(crate) fn partners(&self, p: u64) -> impl Iterator<Item = u64> + '_ {
+        let pairs = self.pairs.get(&p).into_iter().flatten().copied();
+        let lists = (self.places.get(&p).into_iter().flatten()).flat_map(move |&(list, at)| {
+            (self.lists[list].iter().enumerate())
+                .filter(move |&(position, _)| position != at)
+                .map(|(_, &member)| member)
+        });
+        pairs.chain(lists)
+    }
+
+    /// The constraint two facts of `p` and `q` about one subject break where they give it one
+    /// data value: `prp-pdw-value` for a disjoint pair, `prp-adp-value` for two places of one
+    /// member list; `None` where `p` and `q` aren't declared disjoint.
+    pub(crate) fn clash(&self, p: u64, q: u64) -> Option<&'static str> {
+        if self
+            .pairs
+            .get(&p)
+            .is_some_and(|partners| partners.contains(&q))
+        {
+            return Some("prp-pdw-value");
+        }
+        let (of_p, of_q) = (self.places.get(&p)?, self.places.get(&q)?);
+        of_p.iter()
+            .any(|&(list, at)| {
+                of_q.iter()
+                    .any(|&(other, there)| other == list && there != at)
+            })
+            .then_some("prp-adp-value")
+    }
+}
+
+/// The facts of one subject and data value: each property's literal terms, each with whether
+/// the change being judged added it (a full closure counts every fact as added).
+type ByProperty = BTreeMap<u64, BTreeMap<u64, bool>>;
+
+/// [`disjoint_values_within`], never stopped.
+#[cfg(test)]
+pub(crate) fn disjoint_values(
+    facts: impl IntoIterator<Item = (Triple, bool)>,
+    disjoint: &DisjointProperties,
+    declared: &dyn Fn(u64, u64) -> bool,
+    subject: &dyn Fn(u64) -> u64,
+    decode: &dyn Fn(u64) -> Option<Term>,
+    memory: &Arc<Budget>,
+) -> Violations {
+    let never = Poller::never();
+    disjoint_values_within(facts, disjoint, declared, subject, decode, memory, &never)
+        .expect("never stops")
+}
+
+/// prp-pdw and prp-adp by data value: two facts of disjoint properties about one subject
+/// whose objects are two terms of one data value (an integer and its spelling with a leading
+/// zero). The same term is the rules' own join, left to them. A literal without a value (an
+/// ill-typed one, a datatype outside the map, a value the owner doesn't represent) has
+/// nothing to compare, so only its term joins.
+///
+/// `facts`: each fact with whether the change being judged added it; a clash is reported
+/// only where one of its two facts was added, or the change declared its two properties
+/// disjoint (`declared`), as the delta executor's check reports what a change introduces. A
+/// fact listed twice counts once. `subject` maps a subject to the one its facts are kept
+/// under (a class's representative over a compact closure).
+///
+/// Charged to `memory` as [`Violations`] are; the value map is reasoning's working memory,
+/// watched rather than charged, as the closure it reads is. Each subject and value's facts are
+/// kept by property, and a property is paired only with its declared partners there, each
+/// pair once: O(facts × log + the pairs of declared partners). Each fact and each pair counts
+/// on `poll`: [`Stopped`] where it stopped, never a report that missed what it didn't weigh.
+pub(crate) fn disjoint_values_within(
+    facts: impl IntoIterator<Item = (Triple, bool)>,
+    disjoint: &DisjointProperties,
+    declared: &dyn Fn(u64, u64) -> bool,
+    subject: &dyn Fn(u64) -> u64,
+    decode: &dyn Fn(u64) -> Option<Term>,
+    memory: &Arc<Budget>,
+    poll: &Poller<'_>,
+) -> Result<Violations, Stopped> {
+    let mut out = Violations::new(Arc::clone(memory));
+    let mut by_value: BTreeMap<(u64, Value), ByProperty> = BTreeMap::new();
+    for ([s, p, o], added) in facts {
+        if poll.tick() {
+            return Err(Stopped);
+        }
+        if !disjoint.has(p) || !TermId::from_raw(o).kind().is_literal() {
+            continue;
+        }
+        let Some(Term::Literal(literal)) = decode(o) else {
+            continue;
+        };
+        let Judged::Value(value) = judge(&literal) else {
+            continue;
+        };
+        let of_p = by_value.entry((subject(s), value)).or_default();
+        *of_p.entry(p).or_default().entry(o).or_default() |= added;
+    }
+    let mut partners = Vec::new();
+    'values: for ((s, _), by_property) in &by_value {
+        for (&p, of_p) in by_property {
+            // The partners this subject and value have facts of, each visit counted, a miss
+            // too: a property disjoint with many costs its visits, never an unpolled stretch.
+            partners.clear();
+            for q in disjoint.partners(p) {
+                if poll.tick() {
+                    return Err(Stopped);
+                }
+                if q >= p && by_property.contains_key(&q) {
+                    partners.push(q);
+                }
+            }
+            partners.sort_unstable();
+            partners.dedup();
+            for &q in &partners {
+                let Some(of_q) = by_property.get(&q) else {
+                    continue;
+                };
+                for (i, (&a, &a_added)) in of_p.iter().enumerate() {
+                    // A property's own terms, each pair once.
+                    for (&b, &b_added) in of_q.iter().skip(if q == p { i + 1 } else { 0 }) {
+                        if poll.tick() {
+                            return Err(Stopped);
+                        }
+                        if a == b || !(a_added || b_added || declared(p, q)) {
+                            continue;
+                        }
+                        // A report that takes nothing more, its group or its record refused,
+                        // ends the search.
+                        if let Some(name) = disjoint.clash(p, q) {
+                            let Some(group) = out.group(name, 5) else {
+                                break 'values;
+                            };
+                            if !out.record(group, [*s, p, a, q, b]) {
+                                break 'values;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    out.finish();
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -516,5 +739,60 @@ mod tests {
         assert_eq!(run(&[typed(a)], Some(&classes)), (1, clash.clone()));
         // A literal subject, every identity's facts listed (a generalised fact).
         assert_eq!(run(&[typed(text)], None), (1, clash));
+    }
+
+    /// A work guard of the value check's cost (an exact count of work, not a time). Spec
+    /// (prp-pdw and prp-adp by value: two facts clash only where their properties are declared
+    /// disjoint): a fact whose property's partners give its subject no fact is paired with
+    /// nothing, so the check never asks whether such a pair was declared before the change.
+    /// Many properties each give one subject one integer, each in a spelling of its own, and
+    /// each is disjoint only with a property that has no fact: no pair can clash, and none is
+    /// weighed.
+    #[test]
+    fn a_fact_whose_disjoint_partners_have_none_is_paired_with_nothing() {
+        use nrese_engine::TermKind;
+        use std::cell::Cell;
+        let id = |kind, n: u64| TermId::kind_range(kind).0.raw() + n;
+        let subject = id(TermKind::Iri, 1);
+        let spellings = 64;
+        let property = |n: u64| id(TermKind::Iri, 100 + n);
+        let unused = |n: u64| id(TermKind::Iri, 200 + n);
+        let one = |n: u64| id(TermKind::TypedLiteral, n);
+        let facts: Vec<(Triple, bool)> = (1..=spellings)
+            .map(|n| ([subject, property(n), one(n)], false))
+            .collect();
+        let disjoint = DisjointProperties::new(
+            (1..=spellings).map(|n| (property(n), unused(n))),
+            Vec::new(),
+        );
+        // "01", "001", …: one integer, a spelling for each property.
+        let decode = |term: u64| {
+            let n = term - id(TermKind::TypedLiteral, 0);
+            Some(typed(&format!("{}1", "0".repeat(n as usize)), "integer").into())
+        };
+        let asked = Cell::new(0);
+        let declared = |_: u64, _: u64| {
+            asked.set(asked.get() + 1);
+            true
+        };
+        let memory = Arc::new(Budget::unlimited());
+        let found = disjoint_values(facts, &disjoint, &declared, &|s| s, &decode, &memory);
+        assert!(found.first().is_none(), "a clash of no declared pair");
+        assert_eq!(asked.get(), 0, "pairs weighed that no declaration joins");
+        // The partners a subject has no fact of are visited, and each visit counts: one fact
+        // of a property disjoint with many properties that have none, under a stop that
+        // fires once the check is under way, stops the check.
+        let wide = property(0);
+        let many = DisjointProperties::new((1..=1 << 17).map(|n| (wide, unused(n))), Vec::new());
+        let polls = std::sync::atomic::AtomicUsize::new(0);
+        let stop = || polls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) > 0;
+        let poll = Poller::new(&stop).expect("premise: the stop hasn't fired at the start");
+        let fact = [([subject, wide, one(1)], false)];
+        let visited =
+            disjoint_values_within(fact, &many, &declared, &|s| s, &decode, &memory, &poll);
+        assert!(
+            matches!(visited, Err(Stopped)),
+            "the visits of partners without facts, never polled"
+        );
     }
 }

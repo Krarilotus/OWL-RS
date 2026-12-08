@@ -351,7 +351,7 @@ pub(crate) fn plan_status(
     let decided = decided(store, read.snapshot(), prepared, cancellation)?;
     let status = match decided.as_ref() {
         Ok(at) => plan_status_built(store, prepared, &analysis, at),
-        Err(why) => fallback(prepared, why),
+        Err(why) => fallback(store, prepared, why),
     };
     Ok(composed(
         store,
@@ -365,40 +365,42 @@ pub(crate) fn plan_status(
 
 /// The status when the DL bounds view isn't used ([`PART`], [`DEADLINE`]): `why`,
 /// its cause without "answers over the RL closure" unless the read surely reads the closure
-/// ([`reads_store_closure`]); for a reader of every graph that can't read it
-/// ([`may_read_store_closure`]), also that its dataset leaves the closure out. A reader of
-/// some graphs keeps [`PART`] alone: it never reads the bounds, and under `owl2-dl` it is
-/// told `not-certified` whatever the reason (`status_for_its_reader` in `service.rs`), so no
-/// reason here reaches it.
-fn fallback(prepared: &PreparedQuery, why: &str) -> Status {
+/// ([`closure_reach`]); for a reader of every graph that can't read it, also that its dataset
+/// leaves the closure out. A reader of some graphs keeps [`PART`] alone: it never reads the
+/// bounds, and under `owl2-dl` it is told `not-certified` whatever the reason
+/// (`status_for_its_reader` in `service.rs`), so no reason here reaches it.
+fn fallback(store: &StoreService, prepared: &PreparedQuery, why: &str) -> Status {
+    let reach = closure_reach(store, prepared);
     let mut status = match why.strip_suffix(OVER_THE_CLOSURE) {
-        Some(cause) if !reads_store_closure(prepared) => {
-            Status::sound_only(format!("{cause}{NOT_CHECKED}"))
-        }
+        Some(cause) if !reach.surely => Status::sound_only(format!("{cause}{NOT_CHECKED}")),
         _ => Status::sound_only(why),
     };
     if let Some(reason) = prepared.dataset_omission_reason()
         && prepared.access().is_none()
-        && !may_read_store_closure(prepared)
+        && !reach.maybe
     {
         status.add(reason.to_owned());
     }
     status
 }
 
-/// Whether `prepared` surely reads the store's default graph, where the closure's inferred
-/// statements are: its dataset keeps it, or its query names it by `GRAPH`
-/// ([`reads_store_default_by_graph`]).
-pub(crate) fn reads_store_closure(prepared: &PreparedQuery) -> bool {
-    prepared.dataset_omission_reason().is_none()
-        || reads_store_default_by_graph(prepared.query(), false)
-}
-
-/// Whether `prepared` may read the store's default graph: as [`reads_store_closure`], or by
-/// a variable graph (`GRAPH ?g`), which may be bound to its name.
-fn may_read_store_closure(prepared: &PreparedQuery) -> bool {
-    prepared.dataset_omission_reason().is_none()
-        || reads_store_default_by_graph(prepared.query(), true)
+/// Whether `prepared` reads the store's default graph, where the closure's inferred
+/// statements are (they are in no named graph), surely or maybe ([`analysis::reach`]): at
+/// the top of a dataset that keeps it, or under `GRAPH`. Found once per prepared query and
+/// its copies for each canonical setting of the store it runs on, and only where a caller
+/// under `owl2-dl` asks.
+pub(crate) fn closure_reach(store: &StoreService, prepared: &PreparedQuery) -> analysis::Reach {
+    let (query, reads) = prepared.reads();
+    let canonical = store.query_settings().equality_canonical;
+    *reads.reach[usize::from(canonical)].get_or_init(|| {
+        let named = prepared.named_graphs();
+        let dataset = analysis::Dataset {
+            from_store: prepared.dataset_omission_reason().is_none(),
+            named: named.as_deref(),
+            canonical,
+        };
+        analysis::reach(query, &dataset)
+    })
 }
 
 /// The bounds' view of `snapshot` its answers and their status are decided on, or
@@ -951,6 +953,9 @@ pub(crate) struct Reads {
     compared: std::sync::OnceLock<analysis::SpellingComparisons>,
     /// [`predicates`]', for [`annotation_rule`].
     predicates: std::sync::OnceLock<Vec<Option<String>>>,
+    /// [`closure_reach`]'s, asked only under `owl2-dl`: one for the prepared query and its copies
+    /// (`StoreService::open_run`'s) per canonical setting of the store it runs on.
+    reach: std::sync::Arc<[std::sync::OnceLock<analysis::Reach>; 2]>,
     /// The reader's graphs, where their view is restricted.
     access: Option<std::sync::Arc<nrese_sparql::GraphAccess>>,
     model: ReadModel,
@@ -1822,7 +1827,7 @@ pub(crate) fn answer(
     let read = (cancellation, deadline_of(store, prepared));
     let mut outcome = match decided.as_ref() {
         Ok(at) => decide_answers(store, prepared, &analysis, at, read, memory, mode)?,
-        Err(why) => fallback(prepared, why).stream(Read::At(snapshot.clone())),
+        Err(why) => fallback(store, prepared, why).stream(Read::At(snapshot.clone())),
     };
     #[cfg(test)]
     crate::service::hooks::run(&crate::service::hooks::AFTER_DECIDED);

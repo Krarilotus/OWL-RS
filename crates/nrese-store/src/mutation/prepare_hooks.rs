@@ -11,12 +11,21 @@ pub enum Stage {
     BeforeLookup,
     /// A preparer's worker has returned from its loop.
     Returned,
+    /// A waiting write was told its build's end and is about to answer; run on its own
+    /// thread, not passed to the worker.
+    Told,
 }
 
-type Hooks = [Option<Box<dyn FnOnce() + Send>>; 6];
+type Hook = Box<dyn FnOnce() + Send>;
+type Hooks = [Option<Hook>; 7];
 
 thread_local! {
-    static HOOKS: RefCell<Hooks> = const { RefCell::new([None, None, None, None, None, None]) };
+    static HOOKS: RefCell<Hooks> = const { RefCell::new([None, None, None, None, None, None, None]) };
+}
+
+/// This thread's hook for `stage`, kept from the worker its next preparation starts.
+pub(super) fn take_own(stage: Stage) -> Option<Hook> {
+    HOOKS.with_borrow_mut(|hooks| hooks[stage as usize].take())
 }
 
 pub fn set(stage: Stage, hook: impl FnOnce() + Send + 'static) {

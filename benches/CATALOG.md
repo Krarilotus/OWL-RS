@@ -622,6 +622,7 @@ the tableau). Pairs that hang are recorded in their case (`hangs`) and not run a
 | `q-topk` | query | none | qlever: plain, oxigraph: plain, jena: plain, virtuoso: plain |  | ORDER BY with LIMIT over 600 k scores and 300 k dates |
 | `op-group` | operator | none | qlever: plain, oxigraph: plain, jena: plain, virtuoso: plain |  | COUNT … GROUP BY on one pattern, NOT EXISTS by a group walk, COUNT DISTINCT |
 | `op-aggregates` | operator | none | qlever: plain, oxigraph: plain, jena: plain, virtuoso: plain |  | AVG, MAX, SUM and HAVING over a join; a grouped count ordered and cut |
+| `op-group-concat` | operator | none | qlever: plain, oxigraph: plain, jena: plain, virtuoso: plain |  | GROUP_CONCAT of 300 k names into 1,000 groups, aggregated in parallel, each query within the server's default limits: the workers' grants refill at the request's envelope |
 | `op-optional` | operator | none | qlever: plain, oxigraph: plain, jena: plain, virtuoso: plain |  | OPTIONAL-heavy: two optionals over 600 k posts, nested optionals |
 | `op-negation` | operator | none | qlever: plain, oxigraph: plain, jena: plain, virtuoso: plain |  | MINUS and NOT EXISTS over all people |
 | `op-strings` | operator | none | qlever: plain, oxigraph: plain, jena: plain, virtuoso: plain |  | CONTAINS, STRSTARTS and LANG over 300 k names |

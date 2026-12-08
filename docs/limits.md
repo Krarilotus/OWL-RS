@@ -102,6 +102,12 @@ come with. What is in is on
   about 1.5 s at one thread for 10 M statements, kept beside the checkpoint, and rebuilt in the background once
   the data has changed by a quarter. Data with more than 131,072 distinct predicate sets (DBpedia among them) gets
   none. A build at first use runs inside the planning query and can't be cancelled.
+- Parsing a request reads its text a bounded number of times and takes time in proportion to
+  its length, up to the text limits for a query and an update
+  ([`budgets.query_text`](ops/config-reference.md#budgets.query_text),
+  [`budgets.update_size`](ops/config-reference.md#budgets.update_size)). This is measured for
+  each construct the SPARQL 1.2 grammar repeats, and for `LATERAL` and `ADJUST`, one construct
+  at a time; nesting is bounded by the [nesting limit](adr/0012-query-depth.md).
 
 ## RDF syntaxes
 
@@ -122,9 +128,9 @@ come with. What is in is on
   sets no such limit. The SPARQL results readers (XML, TSV, JSON) read a triple term to about
   64 levels only: a deeper binding returned by another server over `SERVICE` fails the call,
   and under `SERVICE SILENT` its bindings are dropped.
-- The N3 writer writes a triple term as `<<( s p o )>>`, and the N3 reader refuses that form.
-  So a graph that holds a triple term, written as N3, doesn't load back as N3. N-Triples,
-  N-Quads, Turtle and TriG write and read the same terms.
+- N3 has no form for a triple term, so the library's two N3 writers (`n3::N3Serializer`,
+  and `RdfSerializer` for `RdfFormat::N3`) refuse a graph that holds one, and the error names
+  the term. N-Triples, N-Quads, Turtle and TriG write and read triple terms.
 
 ## Reasoning
 
