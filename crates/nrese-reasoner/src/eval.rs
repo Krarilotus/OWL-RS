@@ -1440,9 +1440,8 @@ pub use nrese_engine::Stopped;
 /// With d such levels, up to `POLL_UNITS` plus one run plus `d·POLL_UNITS` units run
 /// between two asks, and up to `d·POLL_UNITS` after a refusal, before the read answers
 /// [`Stopped`], never a part of its answer. d is at most the longest rule body plus the engine's scan and
-/// equality-product levels. The guard searches of [`GroundProgram::one_step_images`], and of
-/// grounding outside a materialisation's rounds, take [`Poller::never`]: they ask no stop
-/// inside their search. A redesign follows.
+/// equality-product levels. The guard searches of [`GroundProgram::one_step_images`] take
+/// [`Poller::never`]: they ask no stop inside their search. A redesign follows.
 pub struct Poller<'a> {
     ticker: nrese_exec::Ticker<Stop<'a>>,
     stopped: std::cell::Cell<bool>,
@@ -1457,10 +1456,9 @@ impl<'a> Poller<'a> {
         })
     }
 
-    /// One that never fires, for work that runs to its end: grounding into a program that
-    /// outlives the call (one grounded part-way would be kept as if whole), explanations and
-    /// the support sets. A materialisation's rounds ground under their own poller
-    /// ([`GroundProgram::ground_until`]): their program is dropped with a stopped run.
+    /// One that never fires, for work that runs to its end: explanations and the support
+    /// sets. A grounding takes its operation's poller ([`GroundProgram::ground_until`]): a
+    /// stopped materialisation or update drops the program it was grounding.
     pub fn never() -> Poller<'static> {
         Poller::new(NEVER).expect("NEVER doesn't stop")
     }
@@ -2487,9 +2485,7 @@ impl ListOperands {
             }
             let (rule, premises) = &self.templates[index];
             if matches!(heads, ListRuleHeads::All) || rule.head != Head::Inconsistent {
-                target
-                    .ground_one(source, schema, rule, true, premises, &Poller::never())
-                    .expect("never stopped");
+                target.ground_one(source, schema, rule, true, premises, poll)?;
             }
         }
         poll.ended()
@@ -2809,31 +2805,34 @@ impl GroundProgram {
         Ok(())
     }
 
-    /// [`Self::ground`] for rules that come with premises of their own (list rules and the
-    /// list facts they were instantiated from).
+    /// [`Self::ground_until`] for rules that come with premises of their own (list rules and
+    /// the list facts they were instantiated from).
     pub fn ground_with_premises<S: Source + ?Sized>(
         &mut self,
         source: &S,
         schema: &Schema,
         rules: &[Rule],
         premises: &[Vec<Triple>],
-    ) {
-        let poll = Poller::never();
+        poll: &Poller<'_>,
+    ) -> Result<(), Stopped> {
         for (rule, extra) in rules.iter().zip(premises) {
-            self.ground_one(source, schema, rule, false, extra, &poll)
-                .expect("never stopped");
+            poll.ended()?;
+            self.ground_one(source, schema, rule, false, extra, poll)?;
         }
+        Ok(())
     }
 
-    /// Grounds the current list reading and replaces its schema-operand index.
+    /// Grounds the current list reading under `poll` and replaces its schema-operand index;
+    /// [`Stopped`] as [`Self::ground_until`] is.
     pub(crate) fn ground_lists<S: Source + ?Sized>(
         &mut self,
         source: &S,
         schema: &Schema,
         rules: Vec<Rule>,
         premises: Vec<Vec<Triple>>,
-    ) {
-        self.ground_with_premises(source, schema, &rules, &premises);
+        poll: &Poller<'_>,
+    ) -> Result<(), Stopped> {
+        self.ground_with_premises(source, schema, &rules, &premises, poll)?;
         let mut operands = ListOperands::default();
         for (rule, premises) in rules.into_iter().zip(premises) {
             let mut reads = rule.body.iter().filter(|atom| schema.is_schema_atom(atom));
@@ -2851,22 +2850,13 @@ impl GroundProgram {
         }
         self.list_operands =
             (!operands.templates.is_empty()).then(|| std::sync::Arc::new(operands));
+        Ok(())
     }
 
-    /// Grounds `rules` through the delta of `source` (rules without schema atoms in full).
-    /// Returns the indices of new fact and consistency rules. Incremental list operands
-    /// use `ListOperands::ground_delta` so their list premises stay attached.
-    pub fn ground_delta<S: Source + ?Sized>(
-        &mut self,
-        source: &S,
-        schema: &Schema,
-        rules: &[Rule],
-    ) -> (Vec<usize>, Vec<usize>) {
-        self.ground_delta_until(source, schema, rules, &Poller::never())
-            .expect("never stopped")
-    }
-
-    /// [`Self::ground_delta`] under `poll`, as [`Self::ground_until`] is.
+    /// Grounds `rules` through the delta of `source` (rules without schema atoms in full)
+    /// under `poll`, as [`Self::ground_until`] does. Returns the indices of new fact and
+    /// consistency rules. Incremental list operands use `ListOperands::ground_delta` so their
+    /// list premises stay attached.
     pub fn ground_delta_until<S: Source + ?Sized>(
         &mut self,
         source: &S,
