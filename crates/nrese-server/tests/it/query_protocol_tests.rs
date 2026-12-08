@@ -190,6 +190,57 @@ async fn dataset_parameters_select_the_graphs() -> Result<(), Box<dyn std::error
     Ok(())
 }
 
+/// Spec: SPARQL 1.1 §18.2.5.3 and §18.5: `SELECT DISTINCT` is `Distinct(Project(P))`, so it
+/// answers only rows of P. Here P, a union joined with `?_m0 rdf:type/:p? :Course`, has no
+/// solution: the one `rdf:type` triple leads to `:Person`, and no `:p` triple exists. The
+/// union alone, on the same store, answers `n6`.
+#[tokio::test]
+async fn select_distinct_over_a_union_joined_with_a_sequence_path_that_matches_nothing_answers_no_rows()
+-> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("data.nt");
+    std::fs::write(
+        &path,
+        "<urn:ex:n6> <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <http://e/Person> .\n",
+    )?;
+    let app = test_app_with_store_config(
+        StoreConfig::in_memory().with_ontology(path),
+        PolicyConfig::default(),
+        ReasonerConfig::default(),
+    )?;
+    let prefixes =
+        "PREFIX : <http://e/> PREFIX rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#>\n";
+    let union = "{ ?x a :Person . } UNION { ?x a :Q . }";
+    let bindings = |app: axum::Router, query: String| async move {
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .uri("/dataset/query")
+                    .method(Method::POST)
+                    .header("content-type", "application/sparql-query")
+                    .body(Body::from(query))?,
+            )
+            .await?;
+        assert_eq!(response.status(), StatusCode::OK);
+        let answer: serde_json::Value = serde_json::from_str(&body_text(response).await?)?;
+        Ok::<_, Box<dyn std::error::Error>>(answer["results"]["bindings"].clone())
+    };
+    let distinct = format!(
+        "{prefixes}SELECT DISTINCT ?x WHERE {{\n  {union}\n  {{ ?_m0 rdf:type/:p? :Course . }}\n}}"
+    );
+    assert_eq!(
+        bindings(app.clone(), distinct).await?,
+        serde_json::json!([])
+    );
+    let union_alone = format!("{prefixes}SELECT DISTINCT ?x WHERE {{ {union} }}");
+    assert_eq!(
+        bindings(app, union_alone).await?,
+        serde_json::json!([{ "x": { "type": "uri", "value": "urn:ex:n6" } }]),
+        "setup: the store doesn't answer the union"
+    );
+    Ok(())
+}
+
 #[tokio::test]
 async fn explain_reports_how_the_query_ran() -> Result<(), Box<dyn std::error::Error>> {
     let (app, _dir) = app_with_triples(1_000, Duration::from_secs(30))?;
