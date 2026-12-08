@@ -1,0 +1,257 @@
+# The scope's witnesses, each a block of `<field>: <value>` lines, blocks apart by a blank line:
+# name; data (TriG over `:`, under `:C ⊑ ∃:p.⊤` and `:Employee ⊑ ∃:worksFor.⊤`); query; oracle (the
+# query's oracle form, where it isn't the query); kept (the variables the answer holds to the data's
+# terms); hand (its rows by hand, ` | ` between rows, each row's values in the order of the header's
+# variables sorted; `none`: no row; `count N`: N rows); carried (why it isn't this change's case).
+
+name: a blank node shared with a star path
+data: :b :p :n1 . :n1 :q :n2 . :n2 :q :n3 . :n1 :r :n4 . :n1 :s :n5 . :c :p :m1 . :m1 :q :m2 . :a a :C .
+query: SELECT ?x ?y WHERE { ?x :p _:m . _:m :q* ?y }
+kept: ?x ?y
+hand: :b :n1 | :b :n2 | :b :n3 | :c :m1 | :c :m2
+
+name: a blank node shared with a star path, in brackets
+data: :b :p :n1 . :n1 :q :n2 . :n2 :q :n3 . :n1 :r :n4 . :n1 :s :n5 . :c :p :m1 . :m1 :q :m2 . :a a :C .
+query: SELECT ?x ?y WHERE { ?x :p [ :q* ?y ] }
+kept: ?x ?y
+hand: :b :n1 | :b :n2 | :b :n3 | :c :m1 | :c :m2
+
+name: a blank node shared with a plus path
+data: :b :p :n1 . :n1 :q :n2 . :n2 :q :n3 . :n1 :r :n4 . :n1 :s :n5 . :c :p :m1 . :m1 :q :m2 . :a a :C .
+query: SELECT ?x ?y WHERE { ?x :p _:m . _:m :q+ ?y }
+kept: ?x ?y
+hand: count 3
+
+name: a blank node shared with a plus path, in brackets
+data: :b :p :n1 . :n1 :q :n2 . :n2 :q :n3 . :n1 :r :n4 . :n1 :s :n5 . :c :p :m1 . :m1 :q :m2 . :a a :C .
+query: SELECT ?x ?y WHERE { ?x :p [ :q+ ?y ] }
+kept: ?x ?y
+hand: count 3
+
+name: a blank node shared with an optional path
+data: :b :p :n1 . :n1 :q :n2 . :n2 :q :n3 . :n1 :r :n4 . :n1 :s :n5 . :c :p :m1 . :m1 :q :m2 . :a a :C .
+query: SELECT ?x ?y WHERE { ?x :p _:m . _:m :q? ?y }
+kept: ?x ?y
+hand: count 4
+
+name: a blank node shared with an optional path, in brackets
+data: :b :p :n1 . :n1 :q :n2 . :n2 :q :n3 . :n1 :r :n4 . :n1 :s :n5 . :c :p :m1 . :m1 :q :m2 . :a a :C .
+query: SELECT ?x ?y WHERE { ?x :p [ :q? ?y ] }
+kept: ?x ?y
+hand: count 4
+
+name: a blank node shared with an alternative
+data: :b :p :n1 . :n1 :q :n2 . :n2 :q :n3 . :n1 :r :n4 . :n1 :s :n5 . :c :p :m1 . :m1 :q :m2 . :a a :C .
+query: SELECT ?x ?y WHERE { ?x :p _:m . _:m (:q|:r) ?y }
+kept: ?x ?y
+hand: count 3
+
+name: a blank node shared with an alternative, in brackets
+data: :b :p :n1 . :n1 :q :n2 . :n2 :q :n3 . :n1 :r :n4 . :n1 :s :n5 . :c :p :m1 . :m1 :q :m2 . :a a :C .
+query: SELECT ?x ?y WHERE { ?x :p [ (:q|:r) ?y ] }
+kept: ?x ?y
+hand: count 3
+
+name: a blank node shared with a negated property set
+data: :b :p :n1 . :n1 :q :n2 . :n2 :q :n3 . :n1 :r :n4 . :n1 :s :n5 . :c :p :m1 . :m1 :q :m2 . :a a :C .
+query: SELECT ?x ?y WHERE { ?x :p _:m . _:m !:s ?y }
+kept: ?x ?y
+hand: count 3
+
+name: a blank node shared with a negated property set, in brackets
+data: :b :p :n1 . :n1 :q :n2 . :n2 :q :n3 . :n1 :r :n4 . :n1 :s :n5 . :c :p :m1 . :m1 :q :m2 . :a a :C .
+query: SELECT ?x ?y WHERE { ?x :p [ !:s ?y ] }
+kept: ?x ?y
+hand: count 3
+
+name: COUNT(*) through an anonymous individual
+data: :a a :Employee .
+query: SELECT ?x (COUNT(*) AS ?n) WHERE { ?x :worksFor [] } GROUP BY ?x
+kept: ?x
+hand: 1 :a
+
+name: COUNT(*) of one pattern
+data: :a a :C .
+query: SELECT (COUNT(*) AS ?n) WHERE { :a :p [] }
+hand: 1
+
+name: a label on both sides of a path
+data: :a a :C . :u :q :v .
+query: SELECT ?x WHERE { ?x :p _:m . :u :q+ :v . :a :p _:m }
+kept: ?x
+hand: :a
+
+name: a label on both sides of a path, a second member
+data: :a a :C . :u :q :v . :c a :C .
+query: SELECT ?x WHERE { ?x :p _:m . :u :q+ :v . :a :p _:m }
+kept: ?x
+hand: :a
+
+name: a fixed-length inverse path
+data: :a a :C .
+query: SELECT ?x WHERE { ?x :p/^:p :a }
+kept: ?x
+hand: :a
+
+name: COUNT(DISTINCT *) over a blank node
+data: :a :p :b . :a :p :c .
+query: SELECT (COUNT(*) AS ?n) (COUNT(DISTINCT *) AS ?d) WHERE { ?x :p [] }
+oracle: SELECT (COUNT(*) AS ?n) (COUNT(DISTINCT ?x) AS ?d) WHERE { ?x :p [] }
+kept: ?x
+hand: 1 2
+carried: COUNT(DISTINCT *) counts a blank node's column: its own change
+
+name: a label inside a triple term
+data: :s :p :o1 . :t :p :o2 . :x :q <<( :s :r :z1 )>> .
+query: SELECT * WHERE { _:a :p ?o . ?x :q <<( _:a :r ?z )>> }
+kept: ?o ?x ?z
+hand: :o1 :x :z1
+
+name: a blank node under OPTIONAL
+data: :b :p :o . :a :q :c .
+query: SELECT (COUNT(DISTINCT ?x) AS ?n) WHERE { ?x :p :o OPTIONAL { :a :q [] } }
+kept: ?x
+hand: 1
+
+name: a filter in OPTIONAL reads the left side
+data: :a :p :o1 . :a :q :y1 . :b :p :o2 . :b :q :y2 .
+query: SELECT ?x ?y WHERE { ?x :p ?o OPTIONAL { ?x :q ?y FILTER(?o = :o1) } }
+kept: ?x ?y ?o
+hand: :a :y1 | :b UNDEF
+
+name: BIND before its pattern
+data: :a :p :b .
+query: SELECT ?x ?y ?z WHERE { BIND(?y AS ?z) ?x :p ?y }
+kept: ?x ?y ?z
+hand: :a :b UNDEF
+
+name: BIND, then a label across a filter
+data: :a :p :b . :b :q :z .
+query: SELECT ?x ?y ?z WHERE { BIND(?y AS ?z) ?x :p _:m FILTER(true) _:m :q ?y }
+kept: ?x ?y ?z
+hand: :a :z UNDEF
+
+name: a shared root under a fold, the fold's arm empty
+data: :start :r :a . :a :q :n1 . :b a :C .
+query: SELECT ?x ?y WHERE { :start :r _:m . ?x :p _:w . _:m :p _:w . _:m :q* ?y }
+kept: ?x ?y
+hand: none
+
+name: a shared root under a fold
+data: :start :r :b . :b :q :n1 . :b a :C .
+query: SELECT ?x ?y WHERE { :start :r _:m . ?x :p _:w . _:m :p _:w . _:m :q* ?y }
+kept: ?x ?y
+hand: :b :b | :b :n1
+
+name: COUNT(*) over a path's inner node
+data: :a a :C .
+query: SELECT ?x (COUNT(*) AS ?n) WHERE { ?x :p/^:p :a } GROUP BY ?x
+oracle: SELECT ?x (COUNT(*) AS ?n) WHERE { ?x :p ?m1 . :a :p ?m1 } GROUP BY ?x
+kept: ?x ?m1
+hand: none
+
+name: a correlated bag guard
+data: :a :r :b, :c . :b a :C . :c :p :d . :b :q :yb . :c :q :yc .
+query: SELECT ?x ?y WHERE { ?x :r _:m . _:m :p [] . _:m :q+ ?y }
+kept: ?x ?y
+hand: :a :yb | :a :yc
+
+name: two brace groups, nothing to fold
+data: :b a :C .
+query: SELECT ?x WHERE { { ?x :p ?w } { :a :p ?w } }
+kept: ?x ?w
+hand: none
+
+name: two brace groups
+data: :a a :C . :b a :C . :u :q :v .
+query: SELECT ?x WHERE { { ?x :p ?w } { :a :p ?w } }
+kept: ?x ?w
+hand: none
+
+name: two brace groups kept apart by a filter
+data: :a a :C . :b a :C . :u :q :v .
+query: SELECT ?x WHERE { { ?x :p ?w } { :a :p ?w FILTER(true) } }
+kept: ?x ?w
+hand: none
+
+name: two brace groups, a path in the first
+data: :a a :C . :b a :C . :u :q :v .
+query: SELECT ?x WHERE { { ?x :p ?w . :u :q+ :v } { :a :p ?w } }
+kept: ?x ?w
+hand: none
+
+name: OPTIONAL before a nested group
+data: :a a :Employee . :z :r :b .
+query: SELECT * WHERE { :z :r ?b OPTIONAL { :z :t ?c } ?x :worksFor ?w { ?y :worksFor ?w } }
+kept: ?b ?c ?x ?w ?y
+hand: none
+
+name: OPTIONAL, then a label across a filter beside a path
+data: :b :p :n1 . :n1 :q :n2 . :n2 :q :n3 . :n1 :r :n4 . :n1 :s :n5 . :c :p :m1 . :m1 :q :m2 . :a a :C .
+query: SELECT ?x ?y WHERE { ?a :r ?b OPTIONAL { ?b :s ?c } ?x :p _:m FILTER(true) _:m :q* ?y }
+kept: ?x ?y ?b
+hand: :b :n1 | :b :n2 | :b :n3 | :c :m1 | :c :m2
+
+name: one blank node starting two paths
+data: :b :p :n1 . :n1 :q :n2 . :n2 :q :n3 . :n1 :r :n4 . :n1 :s :n5 . :c :p :m1 . :m1 :q :m2 . :a a :C .
+query: SELECT ?x ?y ?z WHERE { ?x :p _:m . _:m :q+ ?y . _:m :r+ ?z }
+kept: ?x ?y ?z
+hand: :b :n2 :n4 | :b :n3 :n4
+
+name: paths sharing a blank node, no triple
+data: :b :p :n1 . :n1 :q :n2 . :n2 :q :n3 . :n1 :r :n4 . :n1 :s :n5 . :c :p :m1 . :m1 :q :m2 . :a a :C .
+query: SELECT ?x WHERE { ?x :p+ _:m . _:m :q* _:m }
+kept: ?x
+hand: :a | :b | :c
+
+name: SELECT DISTINCT * beside a blank node
+data: :a :p :b, :c . :b :q :z . :c :q :z .
+query: SELECT DISTINCT * WHERE { ?x :p _:m . _:m :q+ :z }
+kept: ?x
+hand: :a
+
+name: VALUES, then a label across a filter
+data: :a a :C .
+query: SELECT ?x WHERE { VALUES ?v { 1 } ?x :p _:m . FILTER(true) :a :p _:m . }
+kept: ?x
+hand: :a
+
+name: a label across EXISTS
+data: :a :p :b . :b :q :z . :a :ok :yes .
+query: SELECT ?x WHERE { ?x :p _:m FILTER EXISTS { :a :ok :yes } _:m :q :z }
+oracle: SELECT ?x WHERE { ?x :p ?m FILTER EXISTS { :a :ok :yes } ?m :q :z }
+kept: ?x
+hand: :a
+carried: refused today, accepted by the standard: the label scope's own change
+
+name: a label across EXISTS beside a path
+data: :b :p :n1 . :n1 :q :n2 . :n2 :q :n3 . :n1 :r :n4 . :n1 :s :n5 . :c :p :m1 . :m1 :q :m2 . :a a :C .
+query: SELECT ?x ?y WHERE { ?x :p _:m FILTER EXISTS { :a a :C } _:m :q* ?y }
+oracle: SELECT ?x ?y WHERE { ?x :p ?m FILTER EXISTS { :a a :C } ?m :q* ?y }
+kept: ?x ?y
+hand: :b :n1 | :b :n2 | :b :n3 | :c :m1 | :c :m2
+carried: refused today, accepted by the standard: the label scope's own change
+
+name: a root across BIND
+data: :start :r :a . :a a :C . :b a :C .
+query: SELECT ?x WHERE { :start :r _:m . BIND(1 AS ?v) ?x :p _:w . _:m :p _:w . }
+oracle: SELECT ?x WHERE { :start :r ?m . BIND(1 AS ?v) ?x :p _:w . ?m :p _:w . }
+kept: ?x ?m
+hand: :a
+carried: a label across BIND: the standard refuses it, its scope is the label scope's own change
+
+name: a guard key across BIND
+data: :a :r :u . :u a :C . :u :k :tag . :w :p :d . :w :k :tag .
+query: SELECT ?x ?y WHERE { ?x :r _:m . BIND(1 AS ?v) _:m :p [] . _:m :k ?y . }
+oracle: SELECT ?x ?y WHERE { ?x :r ?m . BIND(1 AS ?v) ?m :p [] . ?m :k ?y . }
+kept: ?x ?y ?m
+hand: :a :tag
+carried: a label across BIND: the standard refuses it, its scope is the label scope's own change
+
+name: a fold across BIND
+data: :a :r :u . :b :r :v . :u a :C . :w :p :d .
+query: SELECT ?x WHERE { ?x :r _:m . BIND(1 AS ?v) _:m :p [] . }
+oracle: SELECT ?x WHERE { ?x :r ?m . BIND(1 AS ?v) ?m :p [] . }
+kept: ?x ?m
+hand: :a
+carried: a label across BIND: the standard refuses it, its scope is the label scope's own change

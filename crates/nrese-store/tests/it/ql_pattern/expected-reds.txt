@@ -1,0 +1,783 @@
+# Known reds of ql_pattern_tests.rs: a case and the route whose answer isn't its oracle's.
+# Format: `<case> <route>/<rewriting>` (or `<case> display/…`, `update/off`, `print/on`, a prepared query's
+# `prepared <query>`) # reason. A run fails on a red not listed here and on a listed one that passes.
+# A `carried:` line belongs to another change and is listed so that this one's runs stay readable.
+both-ends/block display/on # a row more often than in the oracle's answer
+both-ends/block native/on # a row more often than in the oracle's answer
+both-ends/block print/on # a row more often than in the oracle's answer
+both-ends/block store/on # a row more often than in the oracle's answer
+both-ends/block written/on # a row more often than in the oracle's answer
+both-ends/count native/on # rows other than the oracle's
+both-ends/count store/on # rows other than the oracle's
+both-ends/count written/on # rows other than the oracle's
+both-ends/cut-alternative native/on # a row more often than in the oracle's answer
+both-ends/cut-alternative store/on # a row more often than in the oracle's answer
+both-ends/cut-alternative written/on # a row more often than in the oracle's answer
+both-ends/cut-negated native/on # a row more often than in the oracle's answer
+both-ends/cut-negated store/on # a row more often than in the oracle's answer
+both-ends/cut-negated written/on # a row more often than in the oracle's answer
+both-ends/cut-optional native/on # a row more often than in the oracle's answer
+both-ends/cut-optional store/on # a row more often than in the oracle's answer
+both-ends/cut-optional written/on # a row more often than in the oracle's answer
+both-ends/cut-plus native/on # a row more often than in the oracle's answer
+both-ends/cut-plus store/on # a row more often than in the oracle's answer
+both-ends/cut-plus written/on # a row more often than in the oracle's answer
+both-ends/cut-star native/on # a row more often than in the oracle's answer
+both-ends/cut-star store/on # a row more often than in the oracle's answer
+both-ends/cut-star written/on # a row more often than in the oracle's answer
+both-ends/filter-after-bind native/on # a row more often than in the oracle's answer
+both-ends/filter-after-bind store/on # a row more often than in the oracle's answer
+both-ends/filter-after-bind written/on # a row more often than in the oracle's answer
+both-ends/filter-after-minus native/on # a row more often than in the oracle's answer
+both-ends/filter-after-minus store/on # a row more often than in the oracle's answer
+both-ends/filter-after-minus written/on # a row more often than in the oracle's answer
+both-ends/filter-after-optional native/on # a row more often than in the oracle's answer
+both-ends/filter-after-optional store/on # a row more often than in the oracle's answer
+both-ends/filter-after-optional written/on # a row more often than in the oracle's answer
+both-ends/filter-after-values native/on # a row more often than in the oracle's answer
+both-ends/filter-after-values store/on # a row more often than in the oracle's answer
+both-ends/filter-after-values written/on # a row more often than in the oracle's answer
+both-ends/label-across-bind native/on # carried: a label across BIND, VALUES, OPTIONAL or MINUS
+both-ends/label-across-bind store/on # carried: a label across BIND, VALUES, OPTIONAL or MINUS
+both-ends/label-across-bind written/on # carried: a label across BIND, VALUES, OPTIONAL or MINUS
+both-ends/label-across-minus native/off # carried: a label across BIND, VALUES, OPTIONAL or MINUS
+both-ends/label-across-minus native/on # carried: a label across BIND, VALUES, OPTIONAL or MINUS
+both-ends/label-across-minus store/off # carried: a label across BIND, VALUES, OPTIONAL or MINUS
+both-ends/label-across-minus store/on # carried: a label across BIND, VALUES, OPTIONAL or MINUS
+both-ends/label-across-minus written/off # carried: a label across BIND, VALUES, OPTIONAL or MINUS
+both-ends/label-across-minus written/on # carried: a label across BIND, VALUES, OPTIONAL or MINUS
+both-ends/label-across-optional native/off # carried: a label across BIND, VALUES, OPTIONAL or MINUS
+both-ends/label-across-optional native/on # carried: a label across BIND, VALUES, OPTIONAL or MINUS
+both-ends/label-across-optional store/off # carried: a label across BIND, VALUES, OPTIONAL or MINUS
+both-ends/label-across-optional store/on # carried: a label across BIND, VALUES, OPTIONAL or MINUS
+both-ends/label-across-optional written/off # carried: a label across BIND, VALUES, OPTIONAL or MINUS
+both-ends/label-across-optional written/on # carried: a label across BIND, VALUES, OPTIONAL or MINUS
+both-ends/label-across-values native/on # carried: a label across BIND, VALUES, OPTIONAL or MINUS
+both-ends/label-across-values store/on # carried: a label across BIND, VALUES, OPTIONAL or MINUS
+both-ends/label-across-values written/on # carried: a label across BIND, VALUES, OPTIONAL or MINUS
+both-ends/optional native/on # a row more often than in the oracle's answer
+both-ends/optional store/on # a row more often than in the oracle's answer
+both-ends/optional written/on # a row more often than in the oracle's answer
+both-ends/sequence native/on # a row more often than in the oracle's answer
+both-ends/sequence store/on # a row more often than in the oracle's answer
+both-ends/sequence written/on # a row more often than in the oracle's answer
+both-ends/subquery native/on # a row more often than in the oracle's answer
+both-ends/subquery store/on # a row more often than in the oracle's answer
+both-ends/subquery written/on # a row more often than in the oracle's answer
+both-ends/union native/on # a row more often than in the oracle's answer
+both-ends/union store/on # a row more often than in the oracle's answer
+both-ends/union written/on # a row more often than in the oracle's answer
+brackets/block display/on # rows beyond the oracle's
+brackets/block native/on # rows beyond the oracle's
+brackets/block print/on # rows beyond the oracle's
+brackets/block store/on # rows beyond the oracle's
+brackets/block written/on # rows beyond the oracle's
+brackets/count native/on # rows beyond the oracle's
+brackets/count store/on # rows beyond the oracle's
+brackets/count written/on # rows beyond the oracle's
+brackets/cut-alternative native/on # rows beyond the oracle's
+brackets/cut-alternative store/on # rows beyond the oracle's
+brackets/cut-alternative written/on # rows beyond the oracle's
+brackets/cut-negated native/on # rows beyond the oracle's
+brackets/cut-negated store/on # rows beyond the oracle's
+brackets/cut-negated written/on # rows beyond the oracle's
+brackets/cut-optional native/on # rows beyond the oracle's
+brackets/cut-optional store/on # rows beyond the oracle's
+brackets/cut-optional written/on # rows beyond the oracle's
+brackets/cut-plus native/on # rows beyond the oracle's
+brackets/cut-plus store/on # rows beyond the oracle's
+brackets/cut-plus written/on # rows beyond the oracle's
+brackets/cut-star native/on # rows beyond the oracle's
+brackets/cut-star store/on # rows beyond the oracle's
+brackets/cut-star written/on # rows beyond the oracle's
+brackets/distinct-star native/on # rows beyond the oracle's
+brackets/distinct-star store/on # rows beyond the oracle's
+brackets/distinct-star written/on # rows beyond the oracle's
+brackets/filter-after-bind native/on # rows beyond the oracle's
+brackets/filter-after-bind store/on # rows beyond the oracle's
+brackets/filter-after-bind written/on # rows beyond the oracle's
+brackets/filter-after-minus native/on # rows beyond the oracle's
+brackets/filter-after-minus store/on # rows beyond the oracle's
+brackets/filter-after-minus written/on # rows beyond the oracle's
+brackets/filter-after-optional native/on # rows beyond the oracle's
+brackets/filter-after-optional store/on # rows beyond the oracle's
+brackets/filter-after-optional written/on # rows beyond the oracle's
+brackets/filter-after-values native/on # rows beyond the oracle's
+brackets/filter-after-values store/on # rows beyond the oracle's
+brackets/filter-after-values written/on # rows beyond the oracle's
+brackets/optional native/on # rows other than the oracle's
+brackets/optional store/on # rows other than the oracle's
+brackets/optional written/on # rows other than the oracle's
+brackets/sequence native/on # rows beyond the oracle's
+brackets/sequence store/on # rows beyond the oracle's
+brackets/sequence written/on # rows beyond the oracle's
+brackets/subquery native/on # rows beyond the oracle's
+brackets/subquery store/on # rows beyond the oracle's
+brackets/subquery written/on # rows beyond the oracle's
+brackets/two-groups native/on # rows beyond the oracle's
+brackets/two-groups store/on # rows beyond the oracle's
+brackets/two-groups written/on # rows beyond the oracle's
+brackets/union native/on # rows beyond the oracle's
+brackets/union store/on # rows beyond the oracle's
+brackets/union written/on # rows beyond the oracle's
+object/cut-alternative native/on # rows beyond the oracle's
+object/cut-alternative store/on # rows beyond the oracle's
+object/cut-alternative written/on # rows beyond the oracle's
+object/cut-negated native/on # rows beyond the oracle's
+object/cut-negated store/on # rows beyond the oracle's
+object/cut-negated written/on # rows beyond the oracle's
+object/cut-optional native/on # rows beyond the oracle's
+object/cut-optional store/on # rows beyond the oracle's
+object/cut-optional written/on # rows beyond the oracle's
+object/cut-plus native/on # rows beyond the oracle's
+object/cut-plus store/on # rows beyond the oracle's
+object/cut-plus written/on # rows beyond the oracle's
+object/cut-star native/on # rows beyond the oracle's
+object/cut-star store/on # rows beyond the oracle's
+object/cut-star written/on # rows beyond the oracle's
+object/filter-after-bind native/on # rows beyond the oracle's
+object/filter-after-bind store/on # rows beyond the oracle's
+object/filter-after-bind written/on # rows beyond the oracle's
+object/filter-after-minus native/on # rows beyond the oracle's
+object/filter-after-minus store/on # rows beyond the oracle's
+object/filter-after-minus written/on # rows beyond the oracle's
+object/filter-after-optional native/on # rows beyond the oracle's
+object/filter-after-optional store/on # rows beyond the oracle's
+object/filter-after-optional written/on # rows beyond the oracle's
+object/filter-after-values native/on # rows beyond the oracle's
+object/filter-after-values store/on # rows beyond the oracle's
+object/filter-after-values written/on # rows beyond the oracle's
+object/label-across-bind native/on # carried: a label across BIND, VALUES, OPTIONAL or MINUS
+object/label-across-bind store/on # carried: a label across BIND, VALUES, OPTIONAL or MINUS
+object/label-across-bind written/on # carried: a label across BIND, VALUES, OPTIONAL or MINUS
+object/label-across-minus native/off # carried: a label across BIND, VALUES, OPTIONAL or MINUS
+object/label-across-minus native/on # carried: a label across BIND, VALUES, OPTIONAL or MINUS
+object/label-across-minus store/off # carried: a label across BIND, VALUES, OPTIONAL or MINUS
+object/label-across-minus store/on # carried: a label across BIND, VALUES, OPTIONAL or MINUS
+object/label-across-minus written/off # carried: a label across BIND, VALUES, OPTIONAL or MINUS
+object/label-across-minus written/on # carried: a label across BIND, VALUES, OPTIONAL or MINUS
+object/label-across-optional native/off # carried: a label across BIND, VALUES, OPTIONAL or MINUS
+object/label-across-optional native/on # carried: a label across BIND, VALUES, OPTIONAL or MINUS
+object/label-across-optional store/off # carried: a label across BIND, VALUES, OPTIONAL or MINUS
+object/label-across-optional store/on # carried: a label across BIND, VALUES, OPTIONAL or MINUS
+object/label-across-optional written/off # carried: a label across BIND, VALUES, OPTIONAL or MINUS
+object/label-across-optional written/on # carried: a label across BIND, VALUES, OPTIONAL or MINUS
+object/label-across-values native/on # carried: a label across BIND, VALUES, OPTIONAL or MINUS
+object/label-across-values store/on # carried: a label across BIND, VALUES, OPTIONAL or MINUS
+object/label-across-values written/on # carried: a label across BIND, VALUES, OPTIONAL or MINUS
+object/two-groups native/on # rows beyond the oracle's
+object/two-groups store/on # rows beyond the oracle's
+object/two-groups written/on # rows beyond the oracle's
+path-end/block display/on # rows beyond the oracle's
+path-end/block native/on # rows beyond the oracle's
+path-end/block print/on # rows beyond the oracle's
+path-end/block store/on # rows beyond the oracle's
+path-end/block written/on # rows beyond the oracle's
+path-end/count native/on # rows beyond the oracle's
+path-end/count store/on # rows beyond the oracle's
+path-end/count written/on # rows beyond the oracle's
+path-end/cut-alternative native/on # rows beyond the oracle's
+path-end/cut-alternative store/on # rows beyond the oracle's
+path-end/cut-alternative written/on # rows beyond the oracle's
+path-end/cut-negated native/on # rows beyond the oracle's
+path-end/cut-negated store/on # rows beyond the oracle's
+path-end/cut-negated written/on # rows beyond the oracle's
+path-end/cut-optional native/on # rows beyond the oracle's
+path-end/cut-optional store/on # rows beyond the oracle's
+path-end/cut-optional written/on # rows beyond the oracle's
+path-end/cut-plus native/on # rows beyond the oracle's
+path-end/cut-plus store/on # rows beyond the oracle's
+path-end/cut-plus written/on # rows beyond the oracle's
+path-end/cut-star native/on # rows beyond the oracle's
+path-end/cut-star store/on # rows beyond the oracle's
+path-end/cut-star written/on # rows beyond the oracle's
+path-end/distinct-star native/on # rows beyond the oracle's
+path-end/distinct-star store/on # rows beyond the oracle's
+path-end/distinct-star written/on # rows beyond the oracle's
+path-end/filter-after-bind native/on # rows beyond the oracle's
+path-end/filter-after-bind store/on # rows beyond the oracle's
+path-end/filter-after-bind written/on # rows beyond the oracle's
+path-end/filter-after-minus native/on # rows beyond the oracle's
+path-end/filter-after-minus store/on # rows beyond the oracle's
+path-end/filter-after-minus written/on # rows beyond the oracle's
+path-end/filter-after-optional native/on # rows beyond the oracle's
+path-end/filter-after-optional store/on # rows beyond the oracle's
+path-end/filter-after-optional written/on # rows beyond the oracle's
+path-end/filter-after-values native/on # rows beyond the oracle's
+path-end/filter-after-values store/on # rows beyond the oracle's
+path-end/filter-after-values written/on # rows beyond the oracle's
+path-end/label-across-bind native/on # carried: a label across BIND, VALUES, OPTIONAL or MINUS
+path-end/label-across-bind store/on # carried: a label across BIND, VALUES, OPTIONAL or MINUS
+path-end/label-across-bind written/on # carried: a label across BIND, VALUES, OPTIONAL or MINUS
+path-end/label-across-minus native/off # carried: a label across BIND, VALUES, OPTIONAL or MINUS
+path-end/label-across-minus native/on # carried: a label across BIND, VALUES, OPTIONAL or MINUS
+path-end/label-across-minus store/off # carried: a label across BIND, VALUES, OPTIONAL or MINUS
+path-end/label-across-minus store/on # carried: a label across BIND, VALUES, OPTIONAL or MINUS
+path-end/label-across-minus written/off # carried: a label across BIND, VALUES, OPTIONAL or MINUS
+path-end/label-across-minus written/on # carried: a label across BIND, VALUES, OPTIONAL or MINUS
+path-end/label-across-optional native/off # carried: a label across BIND, VALUES, OPTIONAL or MINUS
+path-end/label-across-optional native/on # carried: a label across BIND, VALUES, OPTIONAL or MINUS
+path-end/label-across-optional store/off # carried: a label across BIND, VALUES, OPTIONAL or MINUS
+path-end/label-across-optional store/on # carried: a label across BIND, VALUES, OPTIONAL or MINUS
+path-end/label-across-optional written/off # carried: a label across BIND, VALUES, OPTIONAL or MINUS
+path-end/label-across-optional written/on # carried: a label across BIND, VALUES, OPTIONAL or MINUS
+path-end/label-across-values native/on # carried: a label across BIND, VALUES, OPTIONAL or MINUS
+path-end/label-across-values store/on # carried: a label across BIND, VALUES, OPTIONAL or MINUS
+path-end/label-across-values written/on # carried: a label across BIND, VALUES, OPTIONAL or MINUS
+path-end/optional native/on # rows other than the oracle's
+path-end/optional store/on # rows other than the oracle's
+path-end/optional written/on # rows other than the oracle's
+path-end/sequence native/on # rows beyond the oracle's
+path-end/sequence store/on # rows beyond the oracle's
+path-end/sequence written/on # rows beyond the oracle's
+path-end/subquery native/on # rows beyond the oracle's
+path-end/subquery store/on # rows beyond the oracle's
+path-end/subquery written/on # rows beyond the oracle's
+path-end/union native/on # rows beyond the oracle's
+path-end/union store/on # rows beyond the oracle's
+path-end/union written/on # rows beyond the oracle's
+path-start/block display/on # rows beyond the oracle's
+path-start/block native/on # rows beyond the oracle's
+path-start/block print/on # rows beyond the oracle's
+path-start/block store/on # rows beyond the oracle's
+path-start/block written/on # rows beyond the oracle's
+path-start/count native/on # rows beyond the oracle's
+path-start/count store/on # rows beyond the oracle's
+path-start/count written/on # rows beyond the oracle's
+path-start/cut-alternative native/on # rows beyond the oracle's
+path-start/cut-alternative store/on # rows beyond the oracle's
+path-start/cut-alternative written/on # rows beyond the oracle's
+path-start/cut-negated native/on # rows beyond the oracle's
+path-start/cut-negated store/on # rows beyond the oracle's
+path-start/cut-negated written/on # rows beyond the oracle's
+path-start/cut-optional native/on # rows beyond the oracle's
+path-start/cut-optional store/on # rows beyond the oracle's
+path-start/cut-optional written/on # rows beyond the oracle's
+path-start/cut-plus native/on # rows beyond the oracle's
+path-start/cut-plus store/on # rows beyond the oracle's
+path-start/cut-plus written/on # rows beyond the oracle's
+path-start/cut-star native/on # rows beyond the oracle's
+path-start/cut-star store/on # rows beyond the oracle's
+path-start/cut-star written/on # rows beyond the oracle's
+path-start/distinct-star native/on # rows beyond the oracle's
+path-start/distinct-star store/on # rows beyond the oracle's
+path-start/distinct-star written/on # rows beyond the oracle's
+path-start/filter-after-bind native/on # rows beyond the oracle's
+path-start/filter-after-bind store/on # rows beyond the oracle's
+path-start/filter-after-bind written/on # rows beyond the oracle's
+path-start/filter-after-minus native/on # rows beyond the oracle's
+path-start/filter-after-minus store/on # rows beyond the oracle's
+path-start/filter-after-minus written/on # rows beyond the oracle's
+path-start/filter-after-optional native/on # rows beyond the oracle's
+path-start/filter-after-optional store/on # rows beyond the oracle's
+path-start/filter-after-optional written/on # rows beyond the oracle's
+path-start/filter-after-values native/on # rows beyond the oracle's
+path-start/filter-after-values store/on # rows beyond the oracle's
+path-start/filter-after-values written/on # rows beyond the oracle's
+path-start/label-across-bind native/on # carried: a label across BIND, VALUES, OPTIONAL or MINUS
+path-start/label-across-bind store/on # carried: a label across BIND, VALUES, OPTIONAL or MINUS
+path-start/label-across-bind written/on # carried: a label across BIND, VALUES, OPTIONAL or MINUS
+path-start/label-across-minus native/off # carried: a label across BIND, VALUES, OPTIONAL or MINUS
+path-start/label-across-minus native/on # carried: a label across BIND, VALUES, OPTIONAL or MINUS
+path-start/label-across-minus store/off # carried: a label across BIND, VALUES, OPTIONAL or MINUS
+path-start/label-across-minus store/on # carried: a label across BIND, VALUES, OPTIONAL or MINUS
+path-start/label-across-minus written/off # carried: a label across BIND, VALUES, OPTIONAL or MINUS
+path-start/label-across-minus written/on # carried: a label across BIND, VALUES, OPTIONAL or MINUS
+path-start/label-across-optional native/off # carried: a label across BIND, VALUES, OPTIONAL or MINUS
+path-start/label-across-optional native/on # carried: a label across BIND, VALUES, OPTIONAL or MINUS
+path-start/label-across-optional store/off # carried: a label across BIND, VALUES, OPTIONAL or MINUS
+path-start/label-across-optional store/on # carried: a label across BIND, VALUES, OPTIONAL or MINUS
+path-start/label-across-optional written/off # carried: a label across BIND, VALUES, OPTIONAL or MINUS
+path-start/label-across-optional written/on # carried: a label across BIND, VALUES, OPTIONAL or MINUS
+path-start/label-across-values native/on # carried: a label across BIND, VALUES, OPTIONAL or MINUS
+path-start/label-across-values store/on # carried: a label across BIND, VALUES, OPTIONAL or MINUS
+path-start/label-across-values written/on # carried: a label across BIND, VALUES, OPTIONAL or MINUS
+path-start/optional native/on # rows other than the oracle's
+path-start/optional store/on # rows other than the oracle's
+path-start/optional written/on # rows other than the oracle's
+path-start/sequence native/on # rows beyond the oracle's
+path-start/sequence store/on # rows beyond the oracle's
+path-start/sequence written/on # rows beyond the oracle's
+path-start/subquery native/on # rows beyond the oracle's
+path-start/subquery store/on # rows beyond the oracle's
+path-start/subquery written/on # rows beyond the oracle's
+path-start/union native/on # rows beyond the oracle's
+path-start/union store/on # rows beyond the oracle's
+path-start/union written/on # rows beyond the oracle's
+subject/cut-alternative native/on # rows beyond the oracle's
+subject/cut-alternative store/on # rows beyond the oracle's
+subject/cut-alternative written/on # rows beyond the oracle's
+subject/cut-negated native/on # rows beyond the oracle's
+subject/cut-negated store/on # rows beyond the oracle's
+subject/cut-negated written/on # rows beyond the oracle's
+subject/cut-optional native/on # rows beyond the oracle's
+subject/cut-optional store/on # rows beyond the oracle's
+subject/cut-optional written/on # rows beyond the oracle's
+subject/cut-plus native/on # rows beyond the oracle's
+subject/cut-plus store/on # rows beyond the oracle's
+subject/cut-plus written/on # rows beyond the oracle's
+subject/cut-star native/on # rows beyond the oracle's
+subject/cut-star store/on # rows beyond the oracle's
+subject/cut-star written/on # rows beyond the oracle's
+subject/filter-after-bind native/on # rows beyond the oracle's
+subject/filter-after-bind store/on # rows beyond the oracle's
+subject/filter-after-bind written/on # rows beyond the oracle's
+subject/filter-after-minus native/on # rows beyond the oracle's
+subject/filter-after-minus store/on # rows beyond the oracle's
+subject/filter-after-minus written/on # rows beyond the oracle's
+subject/filter-after-optional native/on # rows beyond the oracle's
+subject/filter-after-optional store/on # rows beyond the oracle's
+subject/filter-after-optional written/on # rows beyond the oracle's
+subject/filter-after-values native/on # rows beyond the oracle's
+subject/filter-after-values store/on # rows beyond the oracle's
+subject/filter-after-values written/on # rows beyond the oracle's
+subject/label-across-bind native/on # carried: a label across BIND, VALUES, OPTIONAL or MINUS
+subject/label-across-bind store/on # carried: a label across BIND, VALUES, OPTIONAL or MINUS
+subject/label-across-bind written/on # carried: a label across BIND, VALUES, OPTIONAL or MINUS
+subject/label-across-minus native/off # carried: a label across BIND, VALUES, OPTIONAL or MINUS
+subject/label-across-minus native/on # carried: a label across BIND, VALUES, OPTIONAL or MINUS
+subject/label-across-minus store/off # carried: a label across BIND, VALUES, OPTIONAL or MINUS
+subject/label-across-minus store/on # carried: a label across BIND, VALUES, OPTIONAL or MINUS
+subject/label-across-minus written/off # carried: a label across BIND, VALUES, OPTIONAL or MINUS
+subject/label-across-minus written/on # carried: a label across BIND, VALUES, OPTIONAL or MINUS
+subject/label-across-optional native/off # carried: a label across BIND, VALUES, OPTIONAL or MINUS
+subject/label-across-optional native/on # carried: a label across BIND, VALUES, OPTIONAL or MINUS
+subject/label-across-optional store/off # carried: a label across BIND, VALUES, OPTIONAL or MINUS
+subject/label-across-optional store/on # carried: a label across BIND, VALUES, OPTIONAL or MINUS
+subject/label-across-optional written/off # carried: a label across BIND, VALUES, OPTIONAL or MINUS
+subject/label-across-optional written/on # carried: a label across BIND, VALUES, OPTIONAL or MINUS
+subject/label-across-values native/on # carried: a label across BIND, VALUES, OPTIONAL or MINUS
+subject/label-across-values store/on # carried: a label across BIND, VALUES, OPTIONAL or MINUS
+subject/label-across-values written/on # carried: a label across BIND, VALUES, OPTIONAL or MINUS
+triple-term/block print/on # rows beyond the oracle's
+triple-term/cut-alternative native/on # rows beyond the oracle's
+triple-term/cut-alternative store/on # rows beyond the oracle's
+triple-term/cut-alternative written/on # rows beyond the oracle's
+triple-term/cut-negated native/on # rows beyond the oracle's
+triple-term/cut-negated store/on # rows beyond the oracle's
+triple-term/cut-negated written/on # rows beyond the oracle's
+triple-term/cut-optional native/on # rows beyond the oracle's
+triple-term/cut-optional store/on # rows beyond the oracle's
+triple-term/cut-optional written/on # rows beyond the oracle's
+triple-term/cut-plus native/on # rows beyond the oracle's
+triple-term/cut-plus store/on # rows beyond the oracle's
+triple-term/cut-plus written/on # rows beyond the oracle's
+triple-term/cut-star native/on # rows beyond the oracle's
+triple-term/cut-star store/on # rows beyond the oracle's
+triple-term/cut-star written/on # rows beyond the oracle's
+triple-term/distinct-star native/on # rows short of the oracle's
+triple-term/distinct-star store/on # rows short of the oracle's
+triple-term/distinct-star written/on # rows short of the oracle's
+triple-term/filter-after-bind native/on # rows beyond the oracle's
+triple-term/filter-after-bind store/on # rows beyond the oracle's
+triple-term/filter-after-bind written/on # rows beyond the oracle's
+triple-term/filter-after-minus native/on # rows beyond the oracle's
+triple-term/filter-after-minus store/on # rows beyond the oracle's
+triple-term/filter-after-minus written/on # rows beyond the oracle's
+triple-term/filter-after-optional native/on # rows beyond the oracle's
+triple-term/filter-after-optional store/on # rows beyond the oracle's
+triple-term/filter-after-optional written/on # rows beyond the oracle's
+triple-term/filter-after-values native/on # rows beyond the oracle's
+triple-term/filter-after-values store/on # rows beyond the oracle's
+triple-term/filter-after-values written/on # rows beyond the oracle's
+triple-term/label-across-bind native/on # carried: a label across BIND, VALUES, OPTIONAL or MINUS
+triple-term/label-across-bind store/on # carried: a label across BIND, VALUES, OPTIONAL or MINUS
+triple-term/label-across-bind written/on # carried: a label across BIND, VALUES, OPTIONAL or MINUS
+triple-term/label-across-minus native/off # carried: a label across BIND, VALUES, OPTIONAL or MINUS
+triple-term/label-across-minus native/on # carried: a label across BIND, VALUES, OPTIONAL or MINUS
+triple-term/label-across-minus store/off # carried: a label across BIND, VALUES, OPTIONAL or MINUS
+triple-term/label-across-minus store/on # carried: a label across BIND, VALUES, OPTIONAL or MINUS
+triple-term/label-across-minus written/off # carried: a label across BIND, VALUES, OPTIONAL or MINUS
+triple-term/label-across-minus written/on # carried: a label across BIND, VALUES, OPTIONAL or MINUS
+triple-term/label-across-optional native/off # carried: a label across BIND, VALUES, OPTIONAL or MINUS
+triple-term/label-across-optional native/on # carried: a label across BIND, VALUES, OPTIONAL or MINUS
+triple-term/label-across-optional store/off # carried: a label across BIND, VALUES, OPTIONAL or MINUS
+triple-term/label-across-optional store/on # carried: a label across BIND, VALUES, OPTIONAL or MINUS
+triple-term/label-across-optional written/off # carried: a label across BIND, VALUES, OPTIONAL or MINUS
+triple-term/label-across-optional written/on # carried: a label across BIND, VALUES, OPTIONAL or MINUS
+triple-term/label-across-values native/on # carried: a label across BIND, VALUES, OPTIONAL or MINUS
+triple-term/label-across-values store/on # carried: a label across BIND, VALUES, OPTIONAL or MINUS
+triple-term/label-across-values written/on # carried: a label across BIND, VALUES, OPTIONAL or MINUS
+triple-term/minus native/on # rows beyond the oracle's
+triple-term/minus store/on # rows beyond the oracle's
+triple-term/minus written/on # rows beyond the oracle's
+triple-term/not-exists native/on # rows beyond the oracle's
+triple-term/not-exists store/on # rows beyond the oracle's
+triple-term/not-exists written/on # rows beyond the oracle's
+prepared SELECT ?x WHERE { ?x :worksFor [] } # carried: the prepared query's own text doesn't read back
+witness-00 native/on # rows beyond the oracle's
+witness-00 store/on # rows beyond the oracle's
+witness-00 written/on # rows beyond the oracle's
+witness-01 native/on # rows beyond the oracle's
+witness-01 store/on # rows beyond the oracle's
+witness-01 written/on # rows beyond the oracle's
+witness-02 native/on # rows beyond the oracle's
+witness-02 store/on # rows beyond the oracle's
+witness-02 written/on # rows beyond the oracle's
+witness-03 native/on # rows beyond the oracle's
+witness-03 store/on # rows beyond the oracle's
+witness-03 written/on # rows beyond the oracle's
+witness-04 native/on # rows beyond the oracle's
+witness-04 store/on # rows beyond the oracle's
+witness-04 written/on # rows beyond the oracle's
+witness-05 native/on # rows beyond the oracle's
+witness-05 store/on # rows beyond the oracle's
+witness-05 written/on # rows beyond the oracle's
+witness-06 native/on # rows beyond the oracle's
+witness-06 store/on # rows beyond the oracle's
+witness-06 written/on # rows beyond the oracle's
+witness-07 native/on # rows beyond the oracle's
+witness-07 store/on # rows beyond the oracle's
+witness-07 written/on # rows beyond the oracle's
+witness-08 native/on # rows beyond the oracle's
+witness-08 store/on # rows beyond the oracle's
+witness-08 written/on # rows beyond the oracle's
+witness-09 native/on # rows beyond the oracle's
+witness-09 store/on # rows beyond the oracle's
+witness-09 written/on # rows beyond the oracle's
+witness-13 native/on # rows beyond the oracle's
+witness-13 store/on # rows beyond the oracle's
+witness-13 written/on # rows beyond the oracle's
+witness-15 native/off # carried: COUNT(DISTINCT *) counts a blank node's column: its own change
+witness-15 native/on # carried: COUNT(DISTINCT *) counts a blank node's column: its own change
+witness-15 store/off # carried: COUNT(DISTINCT *) counts a blank node's column: its own change
+witness-15 store/on # carried: COUNT(DISTINCT *) counts a blank node's column: its own change
+witness-15 written/off # carried: COUNT(DISTINCT *) counts a blank node's column: its own change
+witness-15 written/on # carried: COUNT(DISTINCT *) counts a blank node's column: its own change
+witness-22 native/on # rows beyond the oracle's
+witness-22 store/on # rows beyond the oracle's
+witness-22 written/on # rows beyond the oracle's
+witness-23 native/on # rows beyond the oracle's
+witness-23 store/on # rows beyond the oracle's
+witness-23 written/on # rows beyond the oracle's
+witness-24 native/on # rows short of the oracle's
+witness-24 store/on # rows short of the oracle's
+witness-24 written/on # rows short of the oracle's
+witness-26 native/on # rows beyond the oracle's
+witness-26 store/on # rows beyond the oracle's
+witness-26 written/on # rows beyond the oracle's
+witness-30 native/on # rows beyond the oracle's
+witness-30 store/on # rows beyond the oracle's
+witness-30 written/on # rows beyond the oracle's
+witness-31 native/on # rows beyond the oracle's
+witness-31 store/on # rows beyond the oracle's
+witness-31 written/on # rows beyond the oracle's
+witness-32 native/on # rows short of the oracle's
+witness-32 store/on # rows short of the oracle's
+witness-32 written/on # rows short of the oracle's
+witness-35 native/off # carried: refused today, accepted by the standard: the label scope's own change
+witness-35 native/on # carried: refused today, accepted by the standard: the label scope's own change
+witness-35 store/off # carried: refused today, accepted by the standard: the label scope's own change
+witness-35 store/on # carried: refused today, accepted by the standard: the label scope's own change
+witness-35 written/off # carried: refused today, accepted by the standard: the label scope's own change
+witness-35 written/on # carried: refused today, accepted by the standard: the label scope's own change
+witness-36 native/off # carried: refused today, accepted by the standard: the label scope's own change
+witness-36 native/on # carried: refused today, accepted by the standard: the label scope's own change
+witness-36 store/off # carried: refused today, accepted by the standard: the label scope's own change
+witness-36 store/on # carried: refused today, accepted by the standard: the label scope's own change
+witness-36 written/off # carried: refused today, accepted by the standard: the label scope's own change
+witness-36 written/on # carried: refused today, accepted by the standard: the label scope's own change
+witness-37 native/on # carried: a label across BIND: the standard refuses it, its scope is the label scope's own change
+witness-37 store/on # carried: a label across BIND: the standard refuses it, its scope is the label scope's own change
+witness-37 written/on # carried: a label across BIND: the standard refuses it, its scope is the label scope's own change
+witness-38 native/on # carried: a label across BIND: the standard refuses it, its scope is the label scope's own change
+witness-38 store/on # carried: a label across BIND: the standard refuses it, its scope is the label scope's own change
+witness-38 written/on # carried: a label across BIND: the standard refuses it, its scope is the label scope's own change
+witness-39 native/on # carried: a label across BIND: the standard refuses it, its scope is the label scope's own change
+witness-39 store/on # carried: a label across BIND: the standard refuses it, its scope is the label scope's own change
+witness-39 written/on # carried: a label across BIND: the standard refuses it, its scope is the label scope's own change
+record-000 native/on # rows beyond the oracle's
+record-000 store/on # rows beyond the oracle's
+record-001 native/on # rows beyond the oracle's
+record-001 store/on # rows beyond the oracle's
+record-002 native/on # rows beyond the oracle's
+record-002 store/on # rows beyond the oracle's
+record-003 native/on # rows beyond the oracle's
+record-003 store/on # rows beyond the oracle's
+record-004 native/on # rows beyond the oracle's
+record-004 store/on # rows beyond the oracle's
+record-005 native/on # rows beyond the oracle's
+record-005 store/on # rows beyond the oracle's
+record-006 native/on # rows beyond the oracle's
+record-006 store/on # rows beyond the oracle's
+record-007 native/on # rows beyond the oracle's
+record-007 store/on # rows beyond the oracle's
+record-008 native/on # a row more often than in the oracle's answer
+record-008 store/on # a row more often than in the oracle's answer
+record-009 native/on # a row more often than in the oracle's answer
+record-009 store/on # a row more often than in the oracle's answer
+record-010 native/on # rows beyond the oracle's
+record-010 store/on # rows beyond the oracle's
+record-011 native/on # rows beyond the oracle's
+record-011 store/on # rows beyond the oracle's
+record-012 native/on # rows beyond the oracle's
+record-012 store/on # rows beyond the oracle's
+record-013 native/on # rows other than the oracle's
+record-013 store/on # rows other than the oracle's
+record-014 native/on # rows beyond the oracle's
+record-014 store/on # rows beyond the oracle's
+record-015 native/on # rows beyond the oracle's
+record-015 store/on # rows beyond the oracle's
+record-016 native/on # a row more often than in the oracle's answer
+record-016 store/on # a row more often than in the oracle's answer
+record-016 written/on # a row less often than in the oracle's answer (the bag rule counts the data's matches, the oracle each match)
+record-017 native/on # rows beyond the oracle's
+record-017 store/on # rows beyond the oracle's
+record-018 native/on # rows beyond the oracle's
+record-018 store/on # rows beyond the oracle's
+record-019 native/on # rows beyond the oracle's
+record-019 store/on # rows beyond the oracle's
+record-020 native/on # rows beyond the oracle's
+record-020 store/on # rows beyond the oracle's
+record-021 native/on # rows other than the oracle's
+record-021 store/on # rows other than the oracle's
+record-022 native/on # rows other than the oracle's
+record-022 store/on # rows other than the oracle's
+record-023 native/on # rows beyond the oracle's
+record-023 store/on # rows beyond the oracle's
+record-024 native/on # rows other than the oracle's
+record-024 store/on # rows other than the oracle's
+record-025 native/on # rows beyond the oracle's
+record-025 store/on # rows beyond the oracle's
+record-026 native/on # rows beyond the oracle's
+record-026 store/on # rows beyond the oracle's
+record-027 native/on # rows beyond the oracle's
+record-027 store/on # rows beyond the oracle's
+record-028 native/on # rows beyond the oracle's
+record-028 store/on # rows beyond the oracle's
+record-029 native/on # rows other than the oracle's
+record-029 store/on # rows other than the oracle's
+record-030 native/on # rows beyond the oracle's
+record-030 store/on # rows beyond the oracle's
+record-031 native/on # rows beyond the oracle's
+record-031 store/on # rows beyond the oracle's
+record-032 native/on # a row more often than in the oracle's answer
+record-032 store/on # a row more often than in the oracle's answer
+record-033 native/on # a row more often than in the oracle's answer
+record-033 store/on # a row more often than in the oracle's answer
+record-034 native/on # a row more often than in the oracle's answer
+record-034 store/on # a row more often than in the oracle's answer
+record-035 native/on # rows beyond the oracle's
+record-035 store/on # rows beyond the oracle's
+record-036 native/on # a row more often than in the oracle's answer
+record-036 store/on # a row more often than in the oracle's answer
+record-036 written/on # rows other than the oracle's
+record-037 native/on # rows beyond the oracle's
+record-037 store/on # rows beyond the oracle's
+record-038 native/on # a row more often than in the oracle's answer
+record-038 store/on # a row more often than in the oracle's answer
+record-039 native/on # rows other than the oracle's
+record-039 store/on # rows other than the oracle's
+record-040 native/on # rows beyond the oracle's
+record-040 store/on # rows beyond the oracle's
+record-041 native/on # rows beyond the oracle's
+record-041 store/on # rows beyond the oracle's
+record-042 native/on # rows other than the oracle's
+record-042 store/on # rows other than the oracle's
+record-043 native/on # rows beyond the oracle's
+record-043 store/on # rows beyond the oracle's
+record-044 native/on # rows other than the oracle's
+record-044 store/on # rows other than the oracle's
+record-045 native/on # rows beyond the oracle's
+record-045 store/on # rows beyond the oracle's
+record-046 native/on # rows beyond the oracle's
+record-046 store/on # rows beyond the oracle's
+record-047 native/on # a row more often than in the oracle's answer
+record-047 store/on # a row more often than in the oracle's answer
+record-048 native/on # rows other than the oracle's
+record-048 store/on # rows other than the oracle's
+record-049 native/on # a row more often than in the oracle's answer
+record-049 store/on # a row more often than in the oracle's answer
+record-050 native/on # rows beyond the oracle's
+record-050 store/on # rows beyond the oracle's
+record-051 native/on # rows beyond the oracle's
+record-051 store/on # rows beyond the oracle's
+record-052 native/on # rows beyond the oracle's
+record-052 store/on # rows beyond the oracle's
+record-053 written/on # rows other than the oracle's
+record-054 native/on # rows beyond the oracle's
+record-054 store/on # rows beyond the oracle's
+record-055 native/on # rows other than the oracle's
+record-055 store/on # rows other than the oracle's
+record-056 native/on # rows beyond the oracle's
+record-056 store/on # rows beyond the oracle's
+record-057 native/on # rows other than the oracle's
+record-057 store/on # rows other than the oracle's
+record-058 native/on # rows beyond the oracle's
+record-058 store/on # rows beyond the oracle's
+record-059 native/on # rows other than the oracle's
+record-059 store/on # rows other than the oracle's
+record-060 native/on # a row more often than in the oracle's answer
+record-060 store/on # a row more often than in the oracle's answer
+record-061 native/on # a row more often than in the oracle's answer
+record-061 store/on # a row more often than in the oracle's answer
+record-061 written/on # rows short of the oracle's
+record-062 native/on # a row more often than in the oracle's answer
+record-062 store/on # a row more often than in the oracle's answer
+record-062 written/on # a row less often than in the oracle's answer (the bag rule counts the data's matches, the oracle each match)
+record-063 native/on # rows beyond the oracle's
+record-063 store/on # rows beyond the oracle's
+record-064 native/on # rows other than the oracle's
+record-064 store/on # rows other than the oracle's
+record-065 native/on # rows beyond the oracle's
+record-065 store/on # rows beyond the oracle's
+record-066 native/on # a row more often than in the oracle's answer
+record-066 store/on # a row more often than in the oracle's answer
+record-067 native/on # rows other than the oracle's
+record-067 store/on # rows other than the oracle's
+record-068 native/on # rows other than the oracle's
+record-068 store/on # rows other than the oracle's
+record-069 native/on # a row more often than in the oracle's answer
+record-069 store/on # a row more often than in the oracle's answer
+record-070 native/on # rows beyond the oracle's
+record-070 store/on # rows beyond the oracle's
+record-071 native/on # a row more often than in the oracle's answer
+record-071 store/on # a row more often than in the oracle's answer
+record-072 native/on # rows beyond the oracle's
+record-072 store/on # rows beyond the oracle's
+record-073 native/on # rows beyond the oracle's
+record-073 store/on # rows beyond the oracle's
+record-074 native/on # rows beyond the oracle's
+record-074 store/on # rows beyond the oracle's
+record-075 native/on # a row more often than in the oracle's answer
+record-075 store/on # a row more often than in the oracle's answer
+record-076 native/on # rows beyond the oracle's
+record-076 store/on # rows beyond the oracle's
+record-077 native/on # rows other than the oracle's
+record-077 store/on # rows other than the oracle's
+record-078 native/on # rows beyond the oracle's
+record-078 store/on # rows beyond the oracle's
+record-079 native/on # a row more often than in the oracle's answer
+record-079 store/on # a row more often than in the oracle's answer
+record-080 native/on # rows beyond the oracle's
+record-080 store/on # rows beyond the oracle's
+record-081 native/on # rows beyond the oracle's
+record-081 store/on # rows beyond the oracle's
+record-082 native/on # rows beyond the oracle's
+record-082 store/on # rows beyond the oracle's
+record-083 native/on # rows beyond the oracle's
+record-083 store/on # rows beyond the oracle's
+record-084 native/on # rows beyond the oracle's
+record-084 store/on # rows beyond the oracle's
+record-085 native/on # rows beyond the oracle's
+record-085 store/on # rows beyond the oracle's
+record-086 native/on # rows beyond the oracle's
+record-086 store/on # rows beyond the oracle's
+record-087 native/on # rows beyond the oracle's
+record-087 store/on # rows beyond the oracle's
+record-088 native/on # rows beyond the oracle's
+record-088 store/on # rows beyond the oracle's
+record-089 native/on # a row more often than in the oracle's answer
+record-089 store/on # a row more often than in the oracle's answer
+record-089 written/on # rows short of the oracle's
+record-090 native/on # rows other than the oracle's
+record-090 store/on # rows other than the oracle's
+record-091 native/on # a row more often than in the oracle's answer
+record-091 store/on # a row more often than in the oracle's answer
+record-091 written/on # rows short of the oracle's
+record-092 native/on # rows beyond the oracle's
+record-092 store/on # rows beyond the oracle's
+record-093 native/on # rows other than the oracle's
+record-093 store/on # rows other than the oracle's
+record-094 native/on # rows other than the oracle's
+record-094 store/on # rows other than the oracle's
+record-095 native/on # rows beyond the oracle's
+record-095 store/on # rows beyond the oracle's
+record-096 native/on # rows beyond the oracle's
+record-096 store/on # rows beyond the oracle's
+record-097 native/on # a row more often than in the oracle's answer
+record-097 store/on # a row more often than in the oracle's answer
+record-098 native/on # rows other than the oracle's
+record-098 store/on # rows other than the oracle's
+record-099 native/on # a row more often than in the oracle's answer
+record-099 store/on # a row more often than in the oracle's answer
+record-099 written/on # rows other than the oracle's
+record-100 native/on # rows beyond the oracle's
+record-100 store/on # rows beyond the oracle's
+record-101 native/on # rows beyond the oracle's
+record-101 store/on # rows beyond the oracle's
+record-102 native/on # a row more often than in the oracle's answer
+record-102 store/on # a row more often than in the oracle's answer
+record-103 native/on # rows beyond the oracle's
+record-103 store/on # rows beyond the oracle's
+record-104 native/on # rows beyond the oracle's
+record-104 store/on # rows beyond the oracle's
+record-105 native/on # rows other than the oracle's
+record-105 store/on # rows other than the oracle's
+record-106 native/on # rows other than the oracle's
+record-106 store/on # rows other than the oracle's
+record-107 native/on # a row more often than in the oracle's answer
+record-107 store/on # a row more often than in the oracle's answer
+record-107 written/on # rows short of the oracle's
+record-108 native/on # rows beyond the oracle's
+record-108 store/on # rows beyond the oracle's
+record-109 native/on # a row more often than in the oracle's answer
+record-109 store/on # a row more often than in the oracle's answer
+record-110 native/on # rows beyond the oracle's
+record-110 store/on # rows beyond the oracle's
+record-111 native/on # rows beyond the oracle's
+record-111 store/on # rows beyond the oracle's
+record-112 native/on # rows other than the oracle's
+record-112 store/on # rows other than the oracle's
+record-113 native/on # a row more often than in the oracle's answer
+record-113 store/on # a row more often than in the oracle's answer
+record-113 written/on # rows other than the oracle's
+record-114 native/on # rows other than the oracle's
+record-114 store/on # rows other than the oracle's
+record-115 native/on # rows beyond the oracle's
+record-115 store/on # rows beyond the oracle's
+record-116 native/on # rows other than the oracle's
+record-116 store/on # rows other than the oracle's
+record-117 native/on # rows beyond the oracle's
+record-117 store/on # rows beyond the oracle's
+record-118 native/on # rows beyond the oracle's
+record-118 store/on # rows beyond the oracle's
+record-119 native/on # rows beyond the oracle's
+record-119 store/on # rows beyond the oracle's
+record-120 native/on # rows beyond the oracle's
+record-120 store/on # rows beyond the oracle's
+record-121 native/on # rows beyond the oracle's
+record-121 store/on # rows beyond the oracle's
+record-122 native/on # rows beyond the oracle's
+record-122 store/on # rows beyond the oracle's
+record-123 native/on # rows beyond the oracle's
+record-123 store/on # rows beyond the oracle's
+record-124 native/on # a row more often than in the oracle's answer
+record-124 store/on # a row more often than in the oracle's answer
+record-125 native/on # rows other than the oracle's
+record-125 store/on # rows other than the oracle's
+record-126 native/on # rows beyond the oracle's
+record-126 store/on # rows beyond the oracle's
+record-127 native/on # a row more often than in the oracle's answer
+record-127 store/on # a row more often than in the oracle's answer
+record-128 native/on # rows beyond the oracle's
+record-128 store/on # rows beyond the oracle's
+record-129 native/on # rows beyond the oracle's
+record-129 store/on # rows beyond the oracle's
+record-130 native/on # rows beyond the oracle's
+record-130 store/on # rows beyond the oracle's
+record-131 native/on # rows beyond the oracle's
+record-131 store/on # rows beyond the oracle's
+record-132 native/on # rows beyond the oracle's
+record-132 store/on # rows beyond the oracle's
+record-133 native/on # rows beyond the oracle's
+record-133 store/on # rows beyond the oracle's
+record-134 native/on # rows beyond the oracle's
+record-134 store/on # rows beyond the oracle's
+record-135 native/on # rows beyond the oracle's
+record-135 store/on # rows beyond the oracle's
+record-136 native/on # rows other than the oracle's
+record-136 store/on # rows other than the oracle's
+record-136 written/on # rows short of the oracle's
+record-137 native/on # a row more often than in the oracle's answer
+record-137 store/on # a row more often than in the oracle's answer
+record-138 native/on # rows other than the oracle's
+record-138 store/on # rows other than the oracle's
+record-139 native/on # rows beyond the oracle's
+record-139 store/on # rows beyond the oracle's
+record-140 native/on # a row more often than in the oracle's answer
+record-140 store/on # a row more often than in the oracle's answer
+record-141 native/on # a row more often than in the oracle's answer
+record-141 store/on # a row more often than in the oracle's answer
+record-142 native/on # rows other than the oracle's
+record-142 store/on # rows other than the oracle's
