@@ -152,11 +152,11 @@ async fn an_answered_check_echoes_the_request_identity() -> TestResult {
     Ok(())
 }
 
-/// The reply's text for a request whose scope is `scope`, written as given.
-async fn reply_to_scope(
+/// The status and text of the answer to a request whose scope is `scope`, written as given.
+async fn check_with_scope(
     app: &axum::Router,
     scope: &str,
-) -> Result<String, Box<dyn std::error::Error>> {
+) -> Result<(StatusCode, String), Box<dyn std::error::Error>> {
     let mut asked = request(&capabilities(app).await?);
     asked["scope"] = json!("SCOPE");
     let body = asked.to_string().replacen("\"SCOPE\"", scope, 1);
@@ -167,9 +167,23 @@ async fn reply_to_scope(
         .body(Body::from(body))?;
     let response = app.clone().oneshot(request).await?;
     let status = response.status();
-    let text = body_text(response).await?;
+    Ok((status, body_text(response).await?))
+}
+
+/// The scope an answered request's reply gives, in the bytes the reply writes it in.
+async fn echoed_scope(
+    app: &axum::Router,
+    scope: &str,
+) -> Result<String, Box<dyn std::error::Error>> {
+    #[derive(serde::Deserialize)]
+    struct Reply<'a> {
+        #[serde(borrow)]
+        scope: &'a serde_json::value::RawValue,
+    }
+    let (status, text) = check_with_scope(app, scope).await?;
     assert_eq!(status, StatusCode::OK, "{text}");
-    Ok(text)
+    let reply: Reply = serde_json::from_str(&text)?;
+    Ok(reply.scope.get().to_owned())
 }
 
 /// A scope written compactly with sorted keys comes back in the same bytes.
@@ -177,8 +191,7 @@ async fn reply_to_scope(
 async fn a_compact_sorted_scope_comes_back_in_the_same_bytes() -> TestResult {
     let app = test_app()?;
     let scope = r#"{"n":[1,2.5,"x",null,true],"owner_id":"owner","project_id":"project"}"#;
-    let text = reply_to_scope(&app, scope).await?;
-    assert!(text.contains(&format!("\"scope\":{scope},")), "{text}");
+    assert_eq!(echoed_scope(&app, scope).await?, scope);
     Ok(())
 }
 
@@ -188,8 +201,29 @@ async fn a_compact_sorted_scope_comes_back_in_the_same_bytes() -> TestResult {
 async fn a_scope_comes_back_as_written() -> TestResult {
     let app = test_app()?;
     let scope = "{ \"project_id\" : \"project\",\n  \"owner_id\":\"owner\", \"weight\": 1e2 }";
-    let text = reply_to_scope(&app, scope).await?;
-    assert!(text.contains(&format!("\"scope\":{scope},")), "{text}");
+    assert_eq!(echoed_scope(&app, scope).await?, scope);
+    Ok(())
+}
+
+/// A scope is JSON a strict reader takes: a lone surrogate escape, a number beyond a
+/// double's range, and nesting past serde_json's limit are refused as not a draft-check
+/// request. The limit counts the request's own object: a scope may nest 126 deep.
+#[tokio::test]
+async fn a_scope_a_strict_reader_refuses_is_a_bad_request() -> TestResult {
+    let app = test_app()?;
+    let nested = |depth: usize| format!("{}{}", "[".repeat(depth), "]".repeat(depth));
+    let deepest = nested(126);
+    assert_eq!(echoed_scope(&app, &deepest).await?, deepest);
+    for (scope, why) in [
+        (r#"["\uD800"]"#.to_owned(), "unexpected end of hex escape"),
+        ("[1e400]".to_owned(), "number out of range"),
+        (nested(127), "recursion limit exceeded"),
+    ] {
+        let (status, text) = check_with_scope(&app, &scope).await?;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{why}: {text}");
+        assert!(text.contains("not a draft-check request"), "{text}");
+        assert!(text.contains(why), "{text}");
+    }
     Ok(())
 }
 
