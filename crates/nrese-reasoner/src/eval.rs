@@ -1064,32 +1064,34 @@ fn split_schema(schema: &Schema, rule: &Rule) -> (Vec<usize>, Vec<usize>) {
 }
 
 /// Grounds `rule`'s schema atoms against all of `source`: calls `emit` with every
-/// instance rule. A rule without schema atoms is emitted as it is.
+/// instance rule. A rule without schema atoms is emitted as it is. Its reads count on
+/// `poll`, as a join's do; [`Stopped`] once its stop has fired, and what was emitted
+/// is then incomplete.
 pub fn ground<S: Source + ?Sized>(
     source: &S,
     schema: &Schema,
     rule: &Rule,
+    poll: &Poller<'_>,
     emit: &mut dyn FnMut(Grounded),
-) {
+) -> Result<(), Stopped> {
     let (schema_atoms, instance_atoms) = split_schema(schema, rule);
     if schema_atoms.is_empty() {
         emit(Grounded {
             rule: rule.clone(),
             substitution: vec![None; rule.variables()],
         });
-        return;
+        return Ok(());
     }
-    // Grounding runs to its end: a program grounded part-way would be kept as if whole.
-    let poll = Poller::never();
+    // A stopped estimate sorts last, as in `plan`: the walk then reads nothing.
     let first = *schema_atoms
         .iter()
         .min_by_key(|&&i| {
             source
-                .estimate(constants(&rule.body[i]), Seg::All, &poll)
-                .expect("never stopped")
+                .estimate(constants(&rule.body[i]), Seg::All, poll)
+                .unwrap_or(usize::MAX)
         })
         .expect("not empty");
-    let order = plan(source, rule, &schema_atoms, first, |_| Seg::All, &poll);
+    let order = plan(source, rule, &schema_atoms, first, |_| Seg::All, poll);
     let mut bindings = vec![None; rule.variables()];
     walk(
         source,
@@ -1098,30 +1100,30 @@ pub fn ground<S: Source + ?Sized>(
         &order,
         0,
         &mut bindings,
-        &poll,
+        poll,
         &mut |substitution| {
-            if let Some(grounded) = instance(rule, &instance_atoms, substitution, &poll) {
+            if let Some(grounded) = instance(rule, &instance_atoms, substitution, poll) {
                 emit(grounded);
             }
         },
     );
+    poll.ended()
 }
 
 /// Grounds `rule` only through the delta: the instances whose schema binding uses at least
 /// one fact of [`Seg::Delta`] (the semi-naive variants of the schema atoms). Each such
-/// instance is emitted at least once. Rules without schema atoms emit nothing.
+/// instance is emitted at least once. Rules without schema atoms emit nothing. It polls as
+/// [`ground`] does.
 pub fn ground_delta<S: Source + ?Sized>(
     source: &S,
     schema: &Schema,
     rule: &Rule,
+    poll: &Poller<'_>,
     emit: &mut dyn FnMut(Grounded),
-) {
+) -> Result<(), Stopped> {
     let (schema_atoms, instance_atoms) = split_schema(schema, rule);
-    // Runs to its end, as [`ground`] does.
-    let poll = Poller::never();
     for (k, &first) in schema_atoms.iter().enumerate() {
-        let size = source.estimate(constants(&rule.body[first]), Seg::Delta, &poll);
-        if size.expect("never stopped") == 0 {
+        if source.estimate(constants(&rule.body[first]), Seg::Delta, poll)? == 0 {
             continue;
         }
         let seg_of = |i: usize| {
@@ -1135,7 +1137,7 @@ pub fn ground_delta<S: Source + ?Sized>(
                 std::cmp::Ordering::Greater => Seg::All,
             }
         };
-        let order = plan(source, rule, &schema_atoms, first, seg_of, &poll);
+        let order = plan(source, rule, &schema_atoms, first, seg_of, poll);
         let mut bindings = vec![None; rule.variables()];
         walk(
             source,
@@ -1144,14 +1146,15 @@ pub fn ground_delta<S: Source + ?Sized>(
             &order,
             0,
             &mut bindings,
-            &poll,
+            poll,
             &mut |substitution| {
-                if let Some(grounded) = instance(rule, &instance_atoms, substitution, &poll) {
+                if let Some(grounded) = instance(rule, &instance_atoms, substitution, poll) {
                     emit(grounded);
                 }
             },
         );
     }
+    poll.ended()
 }
 
 /// The fact a head atom derives under `bindings`.
@@ -1433,9 +1436,9 @@ pub use nrese_engine::Stopped;
 /// With d such levels, up to `POLL_UNITS` plus one run plus `d·POLL_UNITS` units run
 /// between two asks, and up to `d·POLL_UNITS` after a refusal, before the read answers
 /// [`Stopped`], never a part of its answer. d is at most the longest rule body plus the engine's scan and
-/// equality-product levels. The guard searches of grounding and of
-/// [`GroundProgram::one_step_images`] take [`Poller::never`]: they ask no stop inside their
-/// search. A redesign follows.
+/// equality-product levels. The guard searches of [`GroundProgram::one_step_images`], and of
+/// grounding outside a materialisation's rounds, take [`Poller::never`]: they ask no stop
+/// inside their search. A redesign follows.
 pub struct Poller<'a> {
     ticker: nrese_exec::Ticker<Stop<'a>>,
     stopped: std::cell::Cell<bool>,
@@ -1450,8 +1453,10 @@ impl<'a> Poller<'a> {
         })
     }
 
-    /// One that never fires, for work that runs to its end: grounding (a program grounded
-    /// part-way would be kept as if whole), explanations and the support sets.
+    /// One that never fires, for work that runs to its end: grounding into a program that
+    /// outlives the call (one grounded part-way would be kept as if whole), explanations and
+    /// the support sets. A materialisation's rounds ground under their own poller
+    /// ([`GroundProgram::ground_until`]): their program is dropped with a stopped run.
     pub fn never() -> Poller<'static> {
         Poller::new(NEVER).expect("NEVER doesn't stop")
     }
@@ -2478,7 +2483,9 @@ impl ListOperands {
             }
             let (rule, premises) = &self.templates[index];
             if matches!(heads, ListRuleHeads::All) || rule.head != Head::Inconsistent {
-                target.ground_one(source, schema, rule, true, premises);
+                target
+                    .ground_one(source, schema, rule, true, premises, &Poller::never())
+                    .expect("never stopped");
             }
         }
         poll.ended()
@@ -2777,9 +2784,25 @@ impl GroundProgram {
 
     /// Grounds `rules` (fact and consistency rules) over all of `source`.
     pub fn ground<S: Source + ?Sized>(&mut self, source: &S, schema: &Schema, rules: &[Rule]) {
+        self.ground_until(source, schema, rules, &Poller::never())
+            .expect("never stopped");
+    }
+
+    /// [`Self::ground`] under `poll`, the operation's: its reads count there, the stop is asked
+    /// before each rule and through each rule's adds. [`Stopped`] once it has fired: the
+    /// program then holds part of a grounding, and its caller drops it.
+    pub fn ground_until<S: Source + ?Sized>(
+        &mut self,
+        source: &S,
+        schema: &Schema,
+        rules: &[Rule],
+        poll: &Poller<'_>,
+    ) -> Result<(), Stopped> {
         for rule in rules {
-            self.ground_one(source, schema, rule, false, &[]);
+            poll.ended()?;
+            self.ground_one(source, schema, rule, false, &[], poll)?;
         }
+        Ok(())
     }
 
     /// [`Self::ground`] for rules that come with premises of their own (list rules and the
@@ -2791,8 +2814,10 @@ impl GroundProgram {
         rules: &[Rule],
         premises: &[Vec<Triple>],
     ) {
+        let poll = Poller::never();
         for (rule, extra) in rules.iter().zip(premises) {
-            self.ground_one(source, schema, rule, false, extra);
+            self.ground_one(source, schema, rule, false, extra, &poll)
+                .expect("never stopped");
         }
     }
 
@@ -2833,13 +2858,26 @@ impl GroundProgram {
         schema: &Schema,
         rules: &[Rule],
     ) -> (Vec<usize>, Vec<usize>) {
+        self.ground_delta_until(source, schema, rules, &Poller::never())
+            .expect("never stopped")
+    }
+
+    /// [`Self::ground_delta`] under `poll`, as [`Self::ground_until`] is.
+    pub fn ground_delta_until<S: Source + ?Sized>(
+        &mut self,
+        source: &S,
+        schema: &Schema,
+        rules: &[Rule],
+        poll: &Poller<'_>,
+    ) -> Result<(Vec<usize>, Vec<usize>), Stopped> {
         let (mut facts, mut checks) = (Vec::new(), Vec::new());
         for rule in rules {
-            let (f, c) = self.ground_one(source, schema, rule, true, &[]);
+            poll.ended()?;
+            let (f, c) = self.ground_one(source, schema, rule, true, &[], poll)?;
             facts.extend(f);
             checks.extend(c);
         }
-        (facts, checks)
+        Ok((facts, checks))
     }
 
     fn ground_one<S: Source + ?Sized>(
@@ -2849,7 +2887,8 @@ impl GroundProgram {
         rule: &Rule,
         delta: bool,
         extra: &[Triple],
-    ) -> (Vec<usize>, Vec<usize>) {
+        poll: &Poller<'_>,
+    ) -> Result<(Vec<usize>, Vec<usize>), Stopped> {
         let (mut facts, mut checks) = (Vec::new(), Vec::new());
         // Source-level transitivity rules (`scm-sco`, `scm-spo`) don't depend on the
         // delta: full grounding registers them, delta grounding leaves them alone.
@@ -2863,7 +2902,7 @@ impl GroundProgram {
                 if !delta || !schema_rule || !extra.is_empty() {
                     facts.extend(self.add_with(rule.clone(), extra.to_vec(), None, None));
                 }
-                return (facts, checks);
+                return Ok((facts, checks));
             }
             // A property chain `p ∘ p ⊑ p` from a list axiom that holds only now (its
             // facts derived, or rewritten by equality, during a materialisation) is new
@@ -2875,7 +2914,7 @@ impl GroundProgram {
                 // axiom); vocabulary rules (`scm-sco`, `eq-trans`) come with none.
                 self.transitive_with(p, filter, extra.to_vec());
             }
-            return (facts, checks);
+            return Ok((facts, checks));
         }
         let mut grounded = Vec::new();
         let has_schema_atoms = rule.body.iter().any(|a| schema.is_schema_atom(a));
@@ -2901,11 +2940,13 @@ impl GroundProgram {
                 })
         });
         if delta && has_schema_atoms {
-            ground_delta(source, schema, rule, &mut |g| grounded.push(g));
+            ground_delta(source, schema, rule, poll, &mut |g| grounded.push(g))?;
         } else {
-            ground(source, schema, rule, &mut |g| grounded.push(g));
+            ground(source, schema, rule, poll, &mut |g| grounded.push(g))?;
         }
-        for g in grounded {
+        // The adds grow the program as the instances do: counted in runs, so the stop is
+        // asked through them, never per instance.
+        for g in poll.counted(grounded) {
             if rule.head == Head::Inconsistent {
                 checks.extend(self.add_consistency(rule, g));
             } else {
@@ -2921,7 +2962,8 @@ impl GroundProgram {
                 }
             }
         }
-        (facts, checks)
+        poll.ended()?;
+        Ok((facts, checks))
     }
 
     /// Whether bodiless instances filed facts since the last [`Self::take_facts`].
