@@ -337,17 +337,19 @@ mod tests {
             reader_corpus_bytes: Some(0),
             outside_profile: Some(String::new()),
         };
-        let written = serde_json::to_value(&settings).unwrap();
-        let fields = written.as_object().unwrap();
-        assert_eq!(fields.len(), SETTINGS.len());
+        let Value::Object(mut fields) = serde_json::to_value(&settings).unwrap() else {
+            panic!("settings are written as an object");
+        };
+        // Each row takes its own field: a row named twice finds its field gone.
         for (name, holds) in SETTINGS {
-            let held = match &fields[name] {
-                Value::String(_) => Holds::Text,
-                Value::Number(_) => Holds::Number,
-                Value::Object(_) => Holds::Rules,
-                other => panic!("{name}: {other}"),
+            let held = match fields.remove(name) {
+                Some(Value::String(_)) => Holds::Text,
+                Some(Value::Number(_)) => Holds::Number,
+                Some(Value::Object(_)) => Holds::Rules,
+                other => panic!("{name}: {other:?}"),
             };
             assert_eq!(held, holds, "{name}");
         }
+        assert!(fields.is_empty(), "fields without a row: {fields:?}");
     }
 }

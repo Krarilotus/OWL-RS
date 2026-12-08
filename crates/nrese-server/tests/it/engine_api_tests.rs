@@ -1960,6 +1960,19 @@ async fn a_repository_patch_changes_only_the_settings_it_names() {
             r#"{"rules": {"colour": "blue"}}"#,
             "unknown field `colour`, expected one of `name`",
         ),
+        (
+            r#"{"title": {"text": "Two"}}"#,
+            "invalid type: map, expected a string",
+        ),
+        (r#"{"title": []}x"#, "trailing characters"),
+        (
+            r#"{"rules": ["", "", "", ""], "rules": null}"#,
+            "invalid length 4, expected fewer elements in array",
+        ),
+        (
+            r#"{"rules": [null, "n3", "", 0]}"#,
+            "invalid length 4, expected fewer elements in array",
+        ),
     ] {
         let (status, text) = send(&app, Method::PATCH, base, json, refused).await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{refused}: {text}");
