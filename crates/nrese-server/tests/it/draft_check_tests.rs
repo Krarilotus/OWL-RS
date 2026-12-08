@@ -152,6 +152,47 @@ async fn an_answered_check_echoes_the_request_identity() -> TestResult {
     Ok(())
 }
 
+/// The reply's text for a request whose scope is `scope`, written as given.
+async fn reply_to_scope(
+    app: &axum::Router,
+    scope: &str,
+) -> Result<String, Box<dyn std::error::Error>> {
+    let mut asked = request(&capabilities(app).await?);
+    asked["scope"] = json!("SCOPE");
+    let body = asked.to_string().replacen("\"SCOPE\"", scope, 1);
+    let request = Request::builder()
+        .uri("/api/v1/draft-check")
+        .method(Method::POST)
+        .header("content-type", "application/json")
+        .body(Body::from(body))?;
+    let response = app.clone().oneshot(request).await?;
+    let status = response.status();
+    let text = body_text(response).await?;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    Ok(text)
+}
+
+/// A scope written compactly with sorted keys comes back in the same bytes.
+#[tokio::test]
+async fn a_compact_sorted_scope_comes_back_in_the_same_bytes() -> TestResult {
+    let app = test_app()?;
+    let scope = r#"{"n":[1,2.5,"x",null,true],"owner_id":"owner","project_id":"project"}"#;
+    let text = reply_to_scope(&app, scope).await?;
+    assert!(text.contains(&format!("\"scope\":{scope},")), "{text}");
+    Ok(())
+}
+
+/// The scope is echoed unchanged: its whitespace, key order and number spelling come back
+/// as the caller wrote them.
+#[tokio::test]
+async fn a_scope_comes_back_as_written() -> TestResult {
+    let app = test_app()?;
+    let scope = "{ \"project_id\" : \"project\",\n  \"owner_id\":\"owner\", \"weight\": 1e2 }";
+    let text = reply_to_scope(&app, scope).await?;
+    assert!(text.contains(&format!("\"scope\":{scope},")), "{text}");
+    Ok(())
+}
+
 #[tokio::test]
 async fn requests_the_server_cannot_answer_as_asked_are_refused_in_the_reply() -> TestResult {
     let app = test_app()?;
