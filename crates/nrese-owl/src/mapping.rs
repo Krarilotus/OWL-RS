@@ -865,7 +865,7 @@ pub(crate) fn complete(
         .filter(|&t| terms.kind(t) == TermKind::Blank)
         .collect();
     let mut found = Vec::new();
-    crate::diagnostics::check_global_restrictions(ontology, membership, &mut found);
+    crate::diagnostics::check_global_restrictions(ontology, membership, &mut found, poll)?;
     ontology.diagnostics.extend(found);
     // An unused structure that is also an individual: an equality the rules derive may give
     // it a second structure's statements (`Reader::reads_more`).

@@ -17,7 +17,7 @@ pub fn membership_within(
     poll: &mut crate::Poll<'_>,
 ) -> Result<Vec<Diagnostic>, nrese_exec::Stop> {
     let mut found = Vec::new();
-    crate::diagnostics::check_global_restrictions(ontology, true, &mut found);
+    crate::diagnostics::check_global_restrictions(ontology, true, &mut found, poll)?;
     let (two_kinds, more) = crate::typing::check(ontology, Some(terms), poll)?;
     found.extend(more);
     let treatments = crate::Treatments::default();
