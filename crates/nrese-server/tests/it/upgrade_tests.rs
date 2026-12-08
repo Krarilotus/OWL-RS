@@ -354,13 +354,21 @@ impl Server {
         config: &Path,
         env: &[(&str, &str)],
     ) -> Result<Self, Box<dyn std::error::Error>> {
-        let mut process = Process::spawn(
+        Self::start_command(
             Command::new(env!("CARGO_BIN_EXE_nrese-server"))
                 .arg("--config")
                 .arg(config)
-                .env("RUST_LOG", "warn,nrese_server=info")
                 .envs(env.iter().copied()),
-        )?;
+        )
+        .await
+    }
+
+    /// [`Self::start`], the server started by `command`: this build's binary, run directly or
+    /// by a program that ends in it.
+    pub(super) async fn start_command(
+        command: &mut Command,
+    ) -> Result<Self, Box<dyn std::error::Error>> {
+        let mut process = Process::spawn(command.env("RUST_LOG", "warn,nrese_server=info"))?;
         let address = process
             .first_line(START, |line| {
                 line.contains("nrese-server bootstrap complete")
@@ -536,11 +544,22 @@ impl Server {
         path: &str,
         body: &str,
     ) -> Result<String, Box<dyn std::error::Error>> {
+        self.send_as(method, path, "application/json", body).await
+    }
+
+    /// [`Self::send`], the `body` of `content_type`.
+    pub(super) async fn send_as(
+        &self,
+        method: reqwest::Method,
+        path: &str,
+        content_type: &str,
+        body: &str,
+    ) -> Result<String, Box<dyn std::error::Error>> {
         let response = self
             .http
             .request(method.clone(), format!("{}{path}", self.url))
             .bearer_auth(TOKEN)
-            .header("Content-Type", "application/json")
+            .header("Content-Type", content_type)
             .body(body.to_owned())
             .send()
             .await

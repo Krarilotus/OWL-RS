@@ -250,7 +250,8 @@ COUNT = "equality_answer_tests::a_count_past_64_bits_fails_as_a_range_limit"
 STACK = [f"query_threads_tests::{name}" for name in (
     "the_command_line_answers_the_deepest_queries_the_parser_accepts",
     "the_server_answers_them_whatever_stack_its_environment_sets",
-    "the_server_validates_a_commit_whatever_stack_its_environment_sets", "the_stack_figures_hold")]
+    "the_server_validates_a_commit_whatever_stack_its_environment_sets",
+    "the_server_starts_on_a_small_first_thread_from_its_deepest_inputs", "the_stack_figures_hold")]
 # The stand-in workspace's inventory, worked by hand: two tests not #[ignore]d, an #[ignore]d one no step
 # runs, the count test and the stack guard's; and each step's report, every test it selects passing once
 # (nextest's report leaves out the tests a run doesn't select).
