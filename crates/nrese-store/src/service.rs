@@ -4289,22 +4289,23 @@ impl StoreService {
     }
 }
 
-/// `work` on a thread of [`nrese_sparql_syntax::QUERY_STACK`], which ends before this
-/// returns; its panic is resumed here. On a worker of a Rayon pool the wait runs the pool's
-/// work meanwhile, so `work` that queues work there (a parallel sort) never waits on it.
+/// `work` on the one thread of a Rayon pool of its own, of
+/// [`nrese_sparql_syntax::QUERY_STACK`], which ends before this returns; its panic is
+/// resumed here. `work`'s parallel work (a parallel sort) runs in that pool, never in the
+/// caller's. The pool is entered from a plain thread: entered from a worker of another
+/// pool, Rayon would wait by running that pool's queued jobs, which may need what the
+/// caller holds.
 fn on_stack<T: Send>(work: impl FnOnce() -> T + Send) -> std::io::Result<T> {
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(1)
+        .stack_size(nrese_sparql_syntax::QUERY_STACK)
+        .thread_name(|_| "nrese-open".to_owned())
+        .build()
+        .map_err(std::io::Error::other)?;
     std::thread::scope(|scope| {
         let thread = std::thread::Builder::new()
-            .name("nrese-open".to_owned())
-            .stack_size(nrese_sparql_syntax::QUERY_STACK)
-            .spawn_scoped(scope, work)?;
-        if rayon::current_thread_index().is_some() {
-            while !thread.is_finished() {
-                if rayon::yield_now() != Some(rayon::Yield::Executed) {
-                    std::thread::park_timeout(std::time::Duration::from_millis(1));
-                }
-            }
-        }
+            .name("nrese-open-wait".to_owned())
+            .spawn_scoped(scope, move || pool.install(work))?;
         Ok(thread
             .join()
             .unwrap_or_else(|panic| std::panic::resume_unwind(panic)))
