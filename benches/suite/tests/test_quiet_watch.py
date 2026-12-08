@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import contextlib
 import importlib.util
+import json
 import os
 import tempfile
 import unittest
@@ -298,6 +299,40 @@ class Watch(unittest.TestCase):
             self.assertEqual(unpaused, ["abc", "def"])
             self.assertEqual(left, ["pid 51", "container def"])
             self.assertEqual(frozen.read_text(), "pid 51\ncontainer def\n")
+
+
+@unittest.skipUnless(Path("/proc").is_dir(), "the watcher watches /proc (Linux)")
+class Verdict(unittest.TestCase):
+    """The watch's verdict over samples taken every PERIOD_S: a fake process table, one table per
+    sample, in which a colleague's process (50, unowned) burns 2 cores in the samples `loaded`."""
+
+    def verdict(self, samples: int, loaded: set[int]) -> dict:
+        tables, ticks = [TABLE], 0
+        for k in range(1, samples + 1):
+            ticks += 4 * watch.TICKS if k in loaded else 0  # 2 cores over a 2 s period
+            tables.append({**TABLE, 50: (1, OTHER, ticks, "firefox")})
+        clock = iter(range(0, 1000, 2))
+        with tempfile.TemporaryDirectory() as tmp, \
+                patch.object(watch, "processes", side_effect=[*tables, {}]), \
+                patch.object(watch.time, "sleep"), patch.object(watch.time, "monotonic", lambda: float(next(clock))), \
+                patch.object(watch.signal, "signal"), patch.object(watch, "containers", return_value=[]), \
+                patch.object(watch, "Owner", return_value=watch.Owner({})):
+            self.assertEqual(watch.watch(Path(tmp), 20, "token"), 0)
+            return json.loads((Path(tmp) / "verdict.json").read_text(encoding="utf-8"))
+
+    def test_unowned_work_above_a_core_in_more_than_a_tenth_of_the_samples_reads_disturbed(self):
+        """Spec (benches/PROTOCOL.md, the disturbed block; timing-guard acceptance 1): work that isn't
+        the job's, above a core in more than a tenth of the samples, makes the watch read disturbed;
+        the same load in 1 of 10 samples (a tenth, not more) reads quiet."""
+        self.assertEqual(self.verdict(10, {2, 5, 8})["verdict"], "disturbed")
+        self.assertEqual(self.verdict(10, {5})["verdict"], "quiet")
+
+    def test_a_watch_that_took_no_sample_is_unwatched_never_quiet(self):
+        """Spec (timing-guard proposal §2, the watcher's holes): a measurement that ended before the
+        first sample was seen by nobody; it read quiet unseen. Its record says watcher version 2."""
+        found = self.verdict(0, set())
+        self.assertEqual(found["verdict"], "unwatched")
+        self.assertEqual((found["watcher"], found["samples"]), (2, 0))
 
 
 if __name__ == "__main__":

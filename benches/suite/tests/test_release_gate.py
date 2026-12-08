@@ -242,7 +242,12 @@ def report(side, n, records, options=None):
             "binaries": binaries, "binaries_finished": copy.deepcopy(binaries), "machine": MACHINE,
             "instance": {"built": f"/gate/bin-{side}", "inode": n},
             "runtime": "native", "prepared": {"manifest_sha256": "p" * 64, "files": 3, "changed": []},
-            "options": options or {"prepared": True, "routes": True, "empty_queries": False}}
+            "options": options or {"prepared": True, "routes": True, "empty_queries": False},
+            "watch": dict(QUIET)}
+
+
+# A block's watch as fast.py block records it in every pass (benches/fast/README.md, `watch`).
+QUIET = {"verdict": "quiet", "watcher": 2, "scope": "block", "samples": 30, "unowned_share": 0.0}
 
 
 def passes(records_of=None, blocks=2, layouts=None, sides=SIDES, order_of=None):
@@ -434,6 +439,72 @@ class NothingTimed(unittest.TestCase):
         passed, text = gate_module.verdict([earlier], Rounds.W3C, Rounds.GUARDS)
         self.assertFalse(passed)
         self.assertIn("nothing timed", text)
+
+
+class Watched(unittest.TestCase):
+    """Spec (timing-guard proposal §1, the master's word of 8 Dec 2026, 1 a and 2 a): a timed pass
+    counts only if its own record says it was watched and found quiet. A disturbed block is never
+    part of a verdict, all its sides together, a repeat disturbed again included; a pass without a
+    watch reads unwatched; either blocks the round. A gate pass from before the record has its
+    block's quiet-block-<n>.json beside it (watcher version 1), which counts as its watch."""
+
+    def report(self, ps: list[dict], sidecars: dict[int, dict] | None = None) -> tuple[int, dict, str]:
+        """`release_gate.py report` over the passes `ps` (and the blocks' sidecars), as the gate runs it."""
+        family = run_gate(passes())["family"]
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp) / "passes"
+            directory.mkdir()
+            for p in ps:
+                (directory / p["path"]).write_text(json.dumps(p["report"]), encoding="utf-8")
+            for n, v in (sidecars or {}).items():
+                (directory / f"quiet-block-{n}.json").write_text(json.dumps(v), encoding="utf-8")
+            return NothingTimed.report(self, Path(tmp), family)
+
+    @staticmethod
+    def watching(ps: list[dict], watch_of) -> list[dict]:
+        """The passes with each block's watch `watch_of(block)` (None: no watch record)."""
+        for p in ps:
+            p["report"].pop("watch", None)
+            if (w := watch_of(p["report"]["block"])) is not None:
+                p["report"]["watch"] = w
+        return ps
+
+    def test_a_pass_with_no_watch_and_no_sidecar_reads_unwatched_and_the_gate_does_not_pass(self):
+        code, summary, text = self.report(self.watching(passes(), lambda b: None))
+        self.assertFalse(summary["passed"], text)
+        self.assertNotEqual(code, 0)
+        self.assertTrue(any("unwatched" in e for e in summary["errors"]), summary["errors"])
+
+    def test_a_disturbed_block_is_left_out_on_all_sides_and_too_few_blocks_read_disturbed_rerun(self):
+        disturbed = {**QUIET, "verdict": "disturbed", "unowned_share": 0.4}
+        ps = self.watching(passes(blocks=3), lambda b: disturbed if b == 2 else dict(QUIET))
+        code, summary, text = self.report(copy.deepcopy(ps))
+        self.assertFalse(summary["passed"], text)
+        self.assertNotEqual(code, 0)
+        kept, reading = gate_module.watched(ps)
+        self.assertEqual(sorted({(p["report"]["block"], p["side"]) for p in kept}),
+                         [(b, s) for b in (1, 3) for s in sorted(SIDES)])
+        self.assertEqual(reading["verdict"], "disturbed: rerun")
+        self.assertTrue(any("disturbed: rerun" in e for e in summary["errors"]), summary["errors"])
+
+    def test_a_repeat_disturbed_again_is_left_out_too(self):
+        """benches/PROTOCOL.md kept it (since 20 Oct 2026) and only listed it; since 8 Dec 2026 a
+        disturbed block is never part of a verdict."""
+        disturbed = {**QUIET, "verdict": "disturbed", "unowned_share": 0.4}
+        ps = self.watching(passes(), lambda b: disturbed if b == 2 else dict(QUIET))
+        code, summary, text = self.report(ps, {1: dict(QUIET), 2: {**disturbed, "repeat": True}})
+        self.assertFalse(summary["passed"], text)
+        self.assertNotEqual(code, 0)
+
+    def test_a_version_1_sidecar_keeps_an_old_watched_pass_watched(self):
+        """An old gate pass has no `watch`; its block's sidecar (release-gate.sh's watcher, version 1)
+        is its watch: quiet with samples, the round stands; one that took no sample is unwatched."""
+        v1 = {"verdict": "quiet", "samples": 30, "unowned_share": 0.0, "stopped": 0, "paused": 0}
+        for case, second, stands in (("both blocks watched", v1, True),
+                                     ("block 2 took no sample", {**v1, "samples": 0}, False)):
+            with self.subTest(case):
+                code, summary, text = self.report(self.watching(passes(), lambda b: None), {1: v1, 2: second})
+                self.assertEqual((summary["passed"], code == 0), (stands, stands), text)
 
 
 class Layouts(unittest.TestCase):
@@ -3993,6 +4064,46 @@ class AbsentSides(unittest.TestCase):
                 self.assertIn(why, found[(side, run)]["notes"][0])
         passes_ = [{"n": i, "side": r["side"], "path": f"pass-{i}", "report": r} for i, r in enumerate(written, 1)]
         self.assertEqual(gate_module.schedule_errors(passes_, list(SIDES), 1), [])
+
+    def test_every_pass_of_a_block_carries_its_block_s_watch_verdict(self):
+        """Spec (timing-guard proposal §2-§4): `fast.py block` watches the whole block, whoever calls
+        it (the gate, abba, a set's job), and puts the block's verdict into every pass-*.json; under
+        the gate (NRESE_QUIET_STATE) also as the block's quiet-block-<n>.json, which the gate's retry
+        reads. The watcher is a stub that reads disturbed."""
+        case = {"name": "lab-olympics", "area": "query", "what": "w", "semantics": "none", "data": "none",
+                "metric": "p50_ms", "cap_gb": 1, "systems": [], "sweep": [["q01"]]}
+        seen = {"verdict": "disturbed", "watcher": 2, "scope": "block", "samples": 9, "unowned_share": 0.4}
+
+        @contextlib.contextmanager
+        def stub(scope):
+            reading = {}
+            yield reading
+            reading.update(seen)
+        with tempfile.TemporaryDirectory() as tmp:
+            args = argparse.Namespace(side=[f"{s}:bin-{s}:{REVS[s]}" for s in SIDES], block=1, layout=1,
+                                      seed=None, measure=None, fresh_copies=None, out=Path(tmp) / "out", batch=False)
+            with patch.object(fast, "RUNTIME", "native"), patch.object(fast, "ROOT", Path(tmp) / "tree"), \
+                    patch.dict(os.environ, {"NRESE_QUIET_STATE": str(Path(tmp) / "quiet")}), \
+                    patch.object(fast, "watched", stub, create=True), \
+                    patch.object(fast, "load_cases", return_value=[case]), \
+                    patch.object(fast, "select", return_value=[case]), \
+                    patch.object(fast, "prepared_inputs", return_value={"errors": [], "sha256": "p" * 64, "files": {}}), \
+                    patch.object(fast, "pinned_cpus", return_value=None), \
+                    patch.object(fast, "host_state", return_value=None), \
+                    patch.object(fast, "binaries", return_value={"verified": True}), \
+                    patch.object(fast, "case_inputs", return_value={}), \
+                    patch.object(fast, "changed_inputs", return_value=[]), \
+                    patch.object(fast.manifest, "git", return_value={"commit": HARNESS, "dirty": 0}), \
+                    patch.object(fast.manifest, "machine", return_value=MACHINE), \
+                    patch.object(fast, "run_case", side_effect=lambda c, label, rep: record(case=c["name"])), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                fast.block(args)
+            written = [json.loads(p.read_text(encoding="utf-8")) for p in sorted((Path(tmp) / "out").glob("pass-*.json"))]
+            sidecar = Path(tmp) / "out" / "quiet-block-1.json"
+            kept = json.loads(sidecar.read_text(encoding="utf-8")) if sidecar.is_file() else None
+        self.assertEqual(len(written), 2 * len(SIDES))
+        self.assertEqual([r.get("watch") for r in written], [seen] * len(written))
+        self.assertEqual(kept, seen)
 
 
 if __name__ == "__main__":
