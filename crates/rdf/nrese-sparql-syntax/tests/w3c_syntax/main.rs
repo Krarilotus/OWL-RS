@@ -235,6 +235,16 @@ fn expected_failures() -> HashSet<String> {
         .collect()
 }
 
+/// Spec: the round trip reads a path's inner node by its generated name only in a variable's
+/// slot; a literal spelled like one stays that literal, apart from one spelled like the name.
+#[test]
+fn a_literal_spelled_like_a_path_node_stays_itself() {
+    let debug = |text: &str| format!("{:?}", SparqlParser::new().parse_query(text).unwrap());
+    let spelled = debug("SELECT * WHERE { ?s <urn:p> \"path __b0\" }");
+    let named = debug("SELECT * WHERE { ?s <urn:p> \"__b0\" }");
+    assert_ne!(normalised(&spelled), normalised(&named));
+}
+
 #[test]
 fn w3c_sparql_syntax() {
     let Some(root) = sparql_root() else {

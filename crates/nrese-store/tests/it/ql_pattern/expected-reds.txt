@@ -1,177 +1,192 @@
 # Known reds of ql_pattern_tests.rs: a case and the route whose answer isn't its oracle's.
 # Format: `<case> <route>/<rewriting>` (or `<case> display/…`, `update/off`, `print/on`, a prepared query's
-# `prepared <query>`) # reason. A run fails on a red not listed here and on a listed one that passes.
+# `prepared <query>`) # <kind>[: reason]. The kind says how the answer differs: `beyond` (distinct rows the
+# oracle hasn't), `short` (distinct rows missing), `count` (the same distinct rows, other multiplicities),
+# `other` (both, or another header), `refused`. A run fails on a red not listed here, on a listed one that
+# passes, and on a listed one of another kind.
 # A `carried:` line belongs to another change and is listed so that this one's runs stay readable.
 # A `named-form-through-path:` or `subquery-scope:` line is a known fault of its own kind, listed until its own change.
-both-ends/block display/on # named-form-through-path: a blank node that a path in its own pattern also uses answers as its named form
-both-ends/block native/on # named-form-through-path: a blank node that a path in its own pattern also uses answers as its named form
-both-ends/block print/on # named-form-through-path: a blank node that a path in its own pattern also uses answers as its named form
-both-ends/block store/on # named-form-through-path: a blank node that a path in its own pattern also uses answers as its named form
-both-ends/block written/on # named-form-through-path: a blank node that a path in its own pattern also uses answers as its named form
-both-ends/count native/on # named-form-through-path: a blank node that a path in its own pattern also uses answers as its named form
-both-ends/count store/on # named-form-through-path: a blank node that a path in its own pattern also uses answers as its named form
-both-ends/count written/on # named-form-through-path: a blank node that a path in its own pattern also uses answers as its named form
-both-ends/cut-alternative native/on # named-form-through-path: a blank node that a path in its own pattern also uses answers as its named form
-both-ends/cut-alternative store/on # named-form-through-path: a blank node that a path in its own pattern also uses answers as its named form
-both-ends/cut-alternative written/on # named-form-through-path: a blank node that a path in its own pattern also uses answers as its named form
-both-ends/cut-negated native/on # named-form-through-path: a blank node that a path in its own pattern also uses answers as its named form
-both-ends/cut-negated store/on # named-form-through-path: a blank node that a path in its own pattern also uses answers as its named form
-both-ends/cut-negated written/on # named-form-through-path: a blank node that a path in its own pattern also uses answers as its named form
-both-ends/cut-optional native/on # named-form-through-path: a blank node that a path in its own pattern also uses answers as its named form
-both-ends/cut-optional store/on # named-form-through-path: a blank node that a path in its own pattern also uses answers as its named form
-both-ends/cut-optional written/on # named-form-through-path: a blank node that a path in its own pattern also uses answers as its named form
-both-ends/cut-plus native/on # named-form-through-path: a blank node that a path in its own pattern also uses answers as its named form
-both-ends/cut-plus store/on # named-form-through-path: a blank node that a path in its own pattern also uses answers as its named form
-both-ends/cut-plus written/on # named-form-through-path: a blank node that a path in its own pattern also uses answers as its named form
-both-ends/cut-star native/on # named-form-through-path: a blank node that a path in its own pattern also uses answers as its named form
-both-ends/cut-star store/on # named-form-through-path: a blank node that a path in its own pattern also uses answers as its named form
-both-ends/cut-star written/on # named-form-through-path: a blank node that a path in its own pattern also uses answers as its named form
-both-ends/distinct-star native/on # named-form-through-path: a blank node that a path in its own pattern also uses answers as its named form
-both-ends/distinct-star store/on # named-form-through-path: a blank node that a path in its own pattern also uses answers as its named form
-both-ends/distinct-star written/on # named-form-through-path: a blank node that a path in its own pattern also uses answers as its named form
-both-ends/filter-after-bind native/on # named-form-through-path: a blank node that a path in its own pattern also uses answers as its named form
-both-ends/filter-after-bind store/on # named-form-through-path: a blank node that a path in its own pattern also uses answers as its named form
-both-ends/filter-after-bind written/on # named-form-through-path: a blank node that a path in its own pattern also uses answers as its named form
-both-ends/filter-after-minus native/on # named-form-through-path: a blank node that a path in its own pattern also uses answers as its named form
-both-ends/filter-after-minus store/on # named-form-through-path: a blank node that a path in its own pattern also uses answers as its named form
-both-ends/filter-after-minus written/on # named-form-through-path: a blank node that a path in its own pattern also uses answers as its named form
-both-ends/filter-after-optional native/on # named-form-through-path: a blank node that a path in its own pattern also uses answers as its named form
-both-ends/filter-after-optional store/on # named-form-through-path: a blank node that a path in its own pattern also uses answers as its named form
-both-ends/filter-after-optional written/on # named-form-through-path: a blank node that a path in its own pattern also uses answers as its named form
-both-ends/filter-after-values native/on # named-form-through-path: a blank node that a path in its own pattern also uses answers as its named form
-both-ends/filter-after-values store/on # named-form-through-path: a blank node that a path in its own pattern also uses answers as its named form
-both-ends/filter-after-values written/on # named-form-through-path: a blank node that a path in its own pattern also uses answers as its named form
-both-ends/label-across-minus native/off # carried: a label across BIND, VALUES, OPTIONAL or MINUS
-both-ends/label-across-minus native/on # carried: a label across BIND, VALUES, OPTIONAL or MINUS
-both-ends/label-across-minus store/off # carried: a label across BIND, VALUES, OPTIONAL or MINUS
-both-ends/label-across-minus store/on # carried: a label across BIND, VALUES, OPTIONAL or MINUS
-both-ends/label-across-minus written/off # carried: a label across BIND, VALUES, OPTIONAL or MINUS
-both-ends/label-across-minus written/on # carried: a label across BIND, VALUES, OPTIONAL or MINUS
-both-ends/label-across-optional native/off # carried: a label across BIND, VALUES, OPTIONAL or MINUS
-both-ends/label-across-optional native/on # carried: a label across BIND, VALUES, OPTIONAL or MINUS
-both-ends/label-across-optional store/off # carried: a label across BIND, VALUES, OPTIONAL or MINUS
-both-ends/label-across-optional store/on # carried: a label across BIND, VALUES, OPTIONAL or MINUS
-both-ends/label-across-optional written/off # carried: a label across BIND, VALUES, OPTIONAL or MINUS
-both-ends/label-across-optional written/on # carried: a label across BIND, VALUES, OPTIONAL or MINUS
-both-ends/minus native/on # named-form-through-path: a blank node that a path in its own pattern also uses answers as its named form
-both-ends/minus store/on # named-form-through-path: a blank node that a path in its own pattern also uses answers as its named form
-both-ends/minus written/on # named-form-through-path: a blank node that a path in its own pattern also uses answers as its named form
-both-ends/not-exists native/on # named-form-through-path: a blank node that a path in its own pattern also uses answers as its named form
-both-ends/not-exists store/on # named-form-through-path: a blank node that a path in its own pattern also uses answers as its named form
-both-ends/not-exists written/on # named-form-through-path: a blank node that a path in its own pattern also uses answers as its named form
-both-ends/sequence native/on # named-form-through-path: a blank node that a path in its own pattern also uses answers as its named form
-both-ends/sequence store/on # named-form-through-path: a blank node that a path in its own pattern also uses answers as its named form
-both-ends/sequence written/on # named-form-through-path: a blank node that a path in its own pattern also uses answers as its named form
-both-ends/subquery native/on # named-form-through-path: a blank node that a path in its own pattern also uses answers as its named form
-both-ends/subquery store/on # named-form-through-path: a blank node that a path in its own pattern also uses answers as its named form
-both-ends/subquery written/on # named-form-through-path: a blank node that a path in its own pattern also uses answers as its named form
-both-ends/union native/on # named-form-through-path: a blank node that a path in its own pattern also uses answers as its named form
-both-ends/union store/on # named-form-through-path: a blank node that a path in its own pattern also uses answers as its named form
-both-ends/union written/on # named-form-through-path: a blank node that a path in its own pattern also uses answers as its named form
-brackets/minus native/on # named-form-through-path: a blank node that a path in its own pattern also uses answers as its named form
-brackets/minus store/on # named-form-through-path: a blank node that a path in its own pattern also uses answers as its named form
-brackets/minus written/on # named-form-through-path: a blank node that a path in its own pattern also uses answers as its named form
-brackets/not-exists native/on # named-form-through-path: a blank node that a path in its own pattern also uses answers as its named form
-brackets/not-exists store/on # named-form-through-path: a blank node that a path in its own pattern also uses answers as its named form
-brackets/not-exists written/on # named-form-through-path: a blank node that a path in its own pattern also uses answers as its named form
-object/label-across-minus native/off # carried: a label across BIND, VALUES, OPTIONAL or MINUS
-object/label-across-minus native/on # carried: a label across BIND, VALUES, OPTIONAL or MINUS
-object/label-across-minus store/off # carried: a label across BIND, VALUES, OPTIONAL or MINUS
-object/label-across-minus store/on # carried: a label across BIND, VALUES, OPTIONAL or MINUS
-object/label-across-minus written/off # carried: a label across BIND, VALUES, OPTIONAL or MINUS
-object/label-across-minus written/on # carried: a label across BIND, VALUES, OPTIONAL or MINUS
-object/label-across-optional native/off # carried: a label across BIND, VALUES, OPTIONAL or MINUS
-object/label-across-optional native/on # carried: a label across BIND, VALUES, OPTIONAL or MINUS
-object/label-across-optional store/off # carried: a label across BIND, VALUES, OPTIONAL or MINUS
-object/label-across-optional store/on # carried: a label across BIND, VALUES, OPTIONAL or MINUS
-object/label-across-optional written/off # carried: a label across BIND, VALUES, OPTIONAL or MINUS
-object/label-across-optional written/on # carried: a label across BIND, VALUES, OPTIONAL or MINUS
-path-end/label-across-minus native/off # carried: a label across BIND, VALUES, OPTIONAL or MINUS
-path-end/label-across-minus native/on # carried: a label across BIND, VALUES, OPTIONAL or MINUS
-path-end/label-across-minus store/off # carried: a label across BIND, VALUES, OPTIONAL or MINUS
-path-end/label-across-minus store/on # carried: a label across BIND, VALUES, OPTIONAL or MINUS
-path-end/label-across-minus written/off # carried: a label across BIND, VALUES, OPTIONAL or MINUS
-path-end/label-across-minus written/on # carried: a label across BIND, VALUES, OPTIONAL or MINUS
-path-end/label-across-optional native/off # carried: a label across BIND, VALUES, OPTIONAL or MINUS
-path-end/label-across-optional native/on # carried: a label across BIND, VALUES, OPTIONAL or MINUS
-path-end/label-across-optional store/off # carried: a label across BIND, VALUES, OPTIONAL or MINUS
-path-end/label-across-optional store/on # carried: a label across BIND, VALUES, OPTIONAL or MINUS
-path-end/label-across-optional written/off # carried: a label across BIND, VALUES, OPTIONAL or MINUS
-path-end/label-across-optional written/on # carried: a label across BIND, VALUES, OPTIONAL or MINUS
-path-end/minus native/on # named-form-through-path: a blank node that a path in its own pattern also uses answers as its named form
-path-end/minus store/on # named-form-through-path: a blank node that a path in its own pattern also uses answers as its named form
-path-end/minus written/on # named-form-through-path: a blank node that a path in its own pattern also uses answers as its named form
-path-end/not-exists native/on # named-form-through-path: a blank node that a path in its own pattern also uses answers as its named form
-path-end/not-exists store/on # named-form-through-path: a blank node that a path in its own pattern also uses answers as its named form
-path-end/not-exists written/on # named-form-through-path: a blank node that a path in its own pattern also uses answers as its named form
-path-start/label-across-minus native/off # carried: a label across BIND, VALUES, OPTIONAL or MINUS
-path-start/label-across-minus native/on # carried: a label across BIND, VALUES, OPTIONAL or MINUS
-path-start/label-across-minus store/off # carried: a label across BIND, VALUES, OPTIONAL or MINUS
-path-start/label-across-minus store/on # carried: a label across BIND, VALUES, OPTIONAL or MINUS
-path-start/label-across-minus written/off # carried: a label across BIND, VALUES, OPTIONAL or MINUS
-path-start/label-across-minus written/on # carried: a label across BIND, VALUES, OPTIONAL or MINUS
-path-start/label-across-optional native/off # carried: a label across BIND, VALUES, OPTIONAL or MINUS
-path-start/label-across-optional native/on # carried: a label across BIND, VALUES, OPTIONAL or MINUS
-path-start/label-across-optional store/off # carried: a label across BIND, VALUES, OPTIONAL or MINUS
-path-start/label-across-optional store/on # carried: a label across BIND, VALUES, OPTIONAL or MINUS
-path-start/label-across-optional written/off # carried: a label across BIND, VALUES, OPTIONAL or MINUS
-path-start/label-across-optional written/on # carried: a label across BIND, VALUES, OPTIONAL or MINUS
-path-start/minus native/on # named-form-through-path: a blank node that a path in its own pattern also uses answers as its named form
-path-start/minus store/on # named-form-through-path: a blank node that a path in its own pattern also uses answers as its named form
-path-start/minus written/on # named-form-through-path: a blank node that a path in its own pattern also uses answers as its named form
-path-start/not-exists native/on # named-form-through-path: a blank node that a path in its own pattern also uses answers as its named form
-path-start/not-exists store/on # named-form-through-path: a blank node that a path in its own pattern also uses answers as its named form
-path-start/not-exists written/on # named-form-through-path: a blank node that a path in its own pattern also uses answers as its named form
-subject/label-across-minus native/off # carried: a label across BIND, VALUES, OPTIONAL or MINUS
-subject/label-across-minus native/on # carried: a label across BIND, VALUES, OPTIONAL or MINUS
-subject/label-across-minus store/off # carried: a label across BIND, VALUES, OPTIONAL or MINUS
-subject/label-across-minus store/on # carried: a label across BIND, VALUES, OPTIONAL or MINUS
-subject/label-across-minus written/off # carried: a label across BIND, VALUES, OPTIONAL or MINUS
-subject/label-across-minus written/on # carried: a label across BIND, VALUES, OPTIONAL or MINUS
-subject/label-across-optional native/off # carried: a label across BIND, VALUES, OPTIONAL or MINUS
-subject/label-across-optional native/on # carried: a label across BIND, VALUES, OPTIONAL or MINUS
-subject/label-across-optional store/off # carried: a label across BIND, VALUES, OPTIONAL or MINUS
-subject/label-across-optional store/on # carried: a label across BIND, VALUES, OPTIONAL or MINUS
-subject/label-across-optional written/off # carried: a label across BIND, VALUES, OPTIONAL or MINUS
-subject/label-across-optional written/on # carried: a label across BIND, VALUES, OPTIONAL or MINUS
-triple-term/block print/on # carried: the read-back of a triple-term pattern's text, with the triple-term rewrite's names
-triple-term/label-across-minus native/off # carried: a label across BIND, VALUES, OPTIONAL or MINUS
-triple-term/label-across-minus native/on # carried: a label across BIND, VALUES, OPTIONAL or MINUS
-triple-term/label-across-minus store/off # carried: a label across BIND, VALUES, OPTIONAL or MINUS
-triple-term/label-across-minus store/on # carried: a label across BIND, VALUES, OPTIONAL or MINUS
-triple-term/label-across-minus written/off # carried: a label across BIND, VALUES, OPTIONAL or MINUS
-triple-term/label-across-minus written/on # carried: a label across BIND, VALUES, OPTIONAL or MINUS
-triple-term/label-across-optional native/off # carried: a label across BIND, VALUES, OPTIONAL or MINUS
-triple-term/label-across-optional native/on # carried: a label across BIND, VALUES, OPTIONAL or MINUS
-triple-term/label-across-optional store/off # carried: a label across BIND, VALUES, OPTIONAL or MINUS
-triple-term/label-across-optional store/on # carried: a label across BIND, VALUES, OPTIONAL or MINUS
-triple-term/label-across-optional written/off # carried: a label across BIND, VALUES, OPTIONAL or MINUS
-triple-term/label-across-optional written/on # carried: a label across BIND, VALUES, OPTIONAL or MINUS
-prepared SELECT ?x WHERE { ?x :worksFor [] } # carried: the prepared query's own text doesn't read back
-witness-15 native/off # carried: COUNT(DISTINCT *) counts a blank node's column: its own change
-witness-15 native/on # carried: COUNT(DISTINCT *) counts a blank node's column: its own change
-witness-15 store/off # carried: COUNT(DISTINCT *) counts a blank node's column: its own change
-witness-15 store/on # carried: COUNT(DISTINCT *) counts a blank node's column: its own change
-witness-15 written/off # carried: COUNT(DISTINCT *) counts a blank node's column: its own change
-witness-15 written/on # carried: COUNT(DISTINCT *) counts a blank node's column: its own change
-witness-32 native/on # named-form-through-path: a blank node that a path in its own pattern also uses answers as its named form
-witness-32 store/on # named-form-through-path: a blank node that a path in its own pattern also uses answers as its named form
-witness-32 written/on # named-form-through-path: a blank node that a path in its own pattern also uses answers as its named form
-witness-35 native/off # carried: refused today, accepted by the standard: the label scope's own change
-witness-35 native/on # carried: refused today, accepted by the standard: the label scope's own change
-witness-35 store/off # carried: refused today, accepted by the standard: the label scope's own change
-witness-35 store/on # carried: refused today, accepted by the standard: the label scope's own change
-witness-35 written/off # carried: refused today, accepted by the standard: the label scope's own change
-witness-35 written/on # carried: refused today, accepted by the standard: the label scope's own change
-witness-36 native/off # carried: refused today, accepted by the standard: the label scope's own change
-witness-36 native/on # carried: refused today, accepted by the standard: the label scope's own change
-witness-36 store/off # carried: refused today, accepted by the standard: the label scope's own change
-witness-36 store/on # carried: refused today, accepted by the standard: the label scope's own change
-witness-36 written/off # carried: refused today, accepted by the standard: the label scope's own change
-witness-36 written/on # carried: refused today, accepted by the standard: the label scope's own change
-record-107 native/on # a row less often than in the oracle's answer (the bag rule counts the data's matches, the oracle each match)
-record-107 store/on # a row less often than in the oracle's answer (the bag rule counts the data's matches, the oracle each match)
-record-107 written/on # a row less often than in the oracle's answer (the bag rule counts the data's matches, the oracle each match)
-record-136 native/on # subquery-scope: a subquery's own variable counts as needed outside it
-record-136 store/on # subquery-scope: a subquery's own variable counts as needed outside it
-record-136 written/on # subquery-scope: a subquery's own variable counts as needed outside it
+both-ends/block display/on # short: named-form-through-path: a blank node that a path in its own pattern also uses answers as its named form
+both-ends/block native/on # short: named-form-through-path: a blank node that a path in its own pattern also uses answers as its named form
+both-ends/block print/on # short: named-form-through-path: a blank node that a path in its own pattern also uses answers as its named form
+both-ends/block store/on # short: named-form-through-path: a blank node that a path in its own pattern also uses answers as its named form
+both-ends/block written/on # short: named-form-through-path: a blank node that a path in its own pattern also uses answers as its named form
+both-ends/count native/on # short: named-form-through-path: a blank node that a path in its own pattern also uses answers as its named form
+both-ends/count store/on # short: named-form-through-path: a blank node that a path in its own pattern also uses answers as its named form
+both-ends/count written/on # short: named-form-through-path: a blank node that a path in its own pattern also uses answers as its named form
+both-ends/cut-alternative native/on # short: named-form-through-path: a blank node that a path in its own pattern also uses answers as its named form
+both-ends/cut-alternative store/on # short: named-form-through-path: a blank node that a path in its own pattern also uses answers as its named form
+both-ends/cut-alternative written/on # short: named-form-through-path: a blank node that a path in its own pattern also uses answers as its named form
+both-ends/cut-negated native/on # short: named-form-through-path: a blank node that a path in its own pattern also uses answers as its named form
+both-ends/cut-negated store/on # short: named-form-through-path: a blank node that a path in its own pattern also uses answers as its named form
+both-ends/cut-negated written/on # short: named-form-through-path: a blank node that a path in its own pattern also uses answers as its named form
+both-ends/cut-optional native/on # short: named-form-through-path: a blank node that a path in its own pattern also uses answers as its named form
+both-ends/cut-optional store/on # short: named-form-through-path: a blank node that a path in its own pattern also uses answers as its named form
+both-ends/cut-optional written/on # short: named-form-through-path: a blank node that a path in its own pattern also uses answers as its named form
+both-ends/cut-plus native/on # short: named-form-through-path: a blank node that a path in its own pattern also uses answers as its named form
+both-ends/cut-plus store/on # short: named-form-through-path: a blank node that a path in its own pattern also uses answers as its named form
+both-ends/cut-plus written/on # short: named-form-through-path: a blank node that a path in its own pattern also uses answers as its named form
+both-ends/cut-star native/on # short: named-form-through-path: a blank node that a path in its own pattern also uses answers as its named form
+both-ends/cut-star store/on # short: named-form-through-path: a blank node that a path in its own pattern also uses answers as its named form
+both-ends/cut-star written/on # short: named-form-through-path: a blank node that a path in its own pattern also uses answers as its named form
+both-ends/distinct-star native/on # short: named-form-through-path: a blank node that a path in its own pattern also uses answers as its named form
+both-ends/distinct-star store/on # short: named-form-through-path: a blank node that a path in its own pattern also uses answers as its named form
+both-ends/distinct-star written/on # short: named-form-through-path: a blank node that a path in its own pattern also uses answers as its named form
+both-ends/filter-after-bind native/on # short: named-form-through-path: a blank node that a path in its own pattern also uses answers as its named form
+both-ends/filter-after-bind store/on # short: named-form-through-path: a blank node that a path in its own pattern also uses answers as its named form
+both-ends/filter-after-bind written/on # short: named-form-through-path: a blank node that a path in its own pattern also uses answers as its named form
+both-ends/filter-after-minus native/on # short: named-form-through-path: a blank node that a path in its own pattern also uses answers as its named form
+both-ends/filter-after-minus store/on # short: named-form-through-path: a blank node that a path in its own pattern also uses answers as its named form
+both-ends/filter-after-minus written/on # short: named-form-through-path: a blank node that a path in its own pattern also uses answers as its named form
+both-ends/filter-after-optional native/on # short: named-form-through-path: a blank node that a path in its own pattern also uses answers as its named form
+both-ends/filter-after-optional store/on # short: named-form-through-path: a blank node that a path in its own pattern also uses answers as its named form
+both-ends/filter-after-optional written/on # short: named-form-through-path: a blank node that a path in its own pattern also uses answers as its named form
+both-ends/filter-after-values native/on # short: named-form-through-path: a blank node that a path in its own pattern also uses answers as its named form
+both-ends/filter-after-values store/on # short: named-form-through-path: a blank node that a path in its own pattern also uses answers as its named form
+both-ends/filter-after-values written/on # short: named-form-through-path: a blank node that a path in its own pattern also uses answers as its named form
+both-ends/label-across-minus native/off # refused: carried: a label across BIND, VALUES, OPTIONAL or MINUS
+both-ends/label-across-minus native/on # refused: carried: a label across BIND, VALUES, OPTIONAL or MINUS
+both-ends/label-across-minus store/off # refused: carried: a label across BIND, VALUES, OPTIONAL or MINUS
+both-ends/label-across-minus store/on # refused: carried: a label across BIND, VALUES, OPTIONAL or MINUS
+both-ends/label-across-minus written/off # refused: carried: a label across BIND, VALUES, OPTIONAL or MINUS
+both-ends/label-across-minus written/on # refused: carried: a label across BIND, VALUES, OPTIONAL or MINUS
+both-ends/label-across-optional native/off # refused: carried: a label across BIND, VALUES, OPTIONAL or MINUS
+both-ends/label-across-optional native/on # refused: carried: a label across BIND, VALUES, OPTIONAL or MINUS
+both-ends/label-across-optional store/off # refused: carried: a label across BIND, VALUES, OPTIONAL or MINUS
+both-ends/label-across-optional store/on # refused: carried: a label across BIND, VALUES, OPTIONAL or MINUS
+both-ends/label-across-optional written/off # refused: carried: a label across BIND, VALUES, OPTIONAL or MINUS
+both-ends/label-across-optional written/on # refused: carried: a label across BIND, VALUES, OPTIONAL or MINUS
+both-ends/minus native/on # beyond: named-form-through-path: a blank node that a path in its own pattern also uses answers as its named form
+both-ends/minus store/on # beyond: named-form-through-path: a blank node that a path in its own pattern also uses answers as its named form
+both-ends/minus written/on # beyond: named-form-through-path: a blank node that a path in its own pattern also uses answers as its named form
+both-ends/not-exists native/on # beyond: named-form-through-path: a blank node that a path in its own pattern also uses answers as its named form
+both-ends/not-exists store/on # beyond: named-form-through-path: a blank node that a path in its own pattern also uses answers as its named form
+both-ends/not-exists written/on # beyond: named-form-through-path: a blank node that a path in its own pattern also uses answers as its named form
+both-ends/sequence native/on # short: named-form-through-path: a blank node that a path in its own pattern also uses answers as its named form
+both-ends/sequence store/on # short: named-form-through-path: a blank node that a path in its own pattern also uses answers as its named form
+both-ends/sequence written/on # short: named-form-through-path: a blank node that a path in its own pattern also uses answers as its named form
+both-ends/subquery native/on # short: named-form-through-path: a blank node that a path in its own pattern also uses answers as its named form
+both-ends/subquery store/on # short: named-form-through-path: a blank node that a path in its own pattern also uses answers as its named form
+both-ends/subquery written/on # short: named-form-through-path: a blank node that a path in its own pattern also uses answers as its named form
+both-ends/union native/on # short: named-form-through-path: a blank node that a path in its own pattern also uses answers as its named form
+both-ends/union store/on # short: named-form-through-path: a blank node that a path in its own pattern also uses answers as its named form
+both-ends/union written/on # short: named-form-through-path: a blank node that a path in its own pattern also uses answers as its named form
+brackets/minus native/on # beyond: named-form-through-path: a blank node that a path in its own pattern also uses answers as its named form
+brackets/minus store/on # beyond: named-form-through-path: a blank node that a path in its own pattern also uses answers as its named form
+brackets/minus written/on # beyond: named-form-through-path: a blank node that a path in its own pattern also uses answers as its named form
+brackets/not-exists native/on # beyond: named-form-through-path: a blank node that a path in its own pattern also uses answers as its named form
+brackets/not-exists store/on # beyond: named-form-through-path: a blank node that a path in its own pattern also uses answers as its named form
+brackets/not-exists written/on # beyond: named-form-through-path: a blank node that a path in its own pattern also uses answers as its named form
+object/label-across-minus native/off # refused: carried: a label across BIND, VALUES, OPTIONAL or MINUS
+object/label-across-minus native/on # refused: carried: a label across BIND, VALUES, OPTIONAL or MINUS
+object/label-across-minus store/off # refused: carried: a label across BIND, VALUES, OPTIONAL or MINUS
+object/label-across-minus store/on # refused: carried: a label across BIND, VALUES, OPTIONAL or MINUS
+object/label-across-minus written/off # refused: carried: a label across BIND, VALUES, OPTIONAL or MINUS
+object/label-across-minus written/on # refused: carried: a label across BIND, VALUES, OPTIONAL or MINUS
+object/label-across-optional native/off # refused: carried: a label across BIND, VALUES, OPTIONAL or MINUS
+object/label-across-optional native/on # refused: carried: a label across BIND, VALUES, OPTIONAL or MINUS
+object/label-across-optional store/off # refused: carried: a label across BIND, VALUES, OPTIONAL or MINUS
+object/label-across-optional store/on # refused: carried: a label across BIND, VALUES, OPTIONAL or MINUS
+object/label-across-optional written/off # refused: carried: a label across BIND, VALUES, OPTIONAL or MINUS
+object/label-across-optional written/on # refused: carried: a label across BIND, VALUES, OPTIONAL or MINUS
+path-end/label-across-minus native/off # refused: carried: a label across BIND, VALUES, OPTIONAL or MINUS
+path-end/label-across-minus native/on # refused: carried: a label across BIND, VALUES, OPTIONAL or MINUS
+path-end/label-across-minus store/off # refused: carried: a label across BIND, VALUES, OPTIONAL or MINUS
+path-end/label-across-minus store/on # refused: carried: a label across BIND, VALUES, OPTIONAL or MINUS
+path-end/label-across-minus written/off # refused: carried: a label across BIND, VALUES, OPTIONAL or MINUS
+path-end/label-across-minus written/on # refused: carried: a label across BIND, VALUES, OPTIONAL or MINUS
+path-end/label-across-optional native/off # refused: carried: a label across BIND, VALUES, OPTIONAL or MINUS
+path-end/label-across-optional native/on # refused: carried: a label across BIND, VALUES, OPTIONAL or MINUS
+path-end/label-across-optional store/off # refused: carried: a label across BIND, VALUES, OPTIONAL or MINUS
+path-end/label-across-optional store/on # refused: carried: a label across BIND, VALUES, OPTIONAL or MINUS
+path-end/label-across-optional written/off # refused: carried: a label across BIND, VALUES, OPTIONAL or MINUS
+path-end/label-across-optional written/on # refused: carried: a label across BIND, VALUES, OPTIONAL or MINUS
+path-end/minus native/on # beyond: named-form-through-path: a blank node that a path in its own pattern also uses answers as its named form
+path-end/minus store/on # beyond: named-form-through-path: a blank node that a path in its own pattern also uses answers as its named form
+path-end/minus written/on # beyond: named-form-through-path: a blank node that a path in its own pattern also uses answers as its named form
+path-end/not-exists native/on # beyond: named-form-through-path: a blank node that a path in its own pattern also uses answers as its named form
+path-end/not-exists store/on # beyond: named-form-through-path: a blank node that a path in its own pattern also uses answers as its named form
+path-end/not-exists written/on # beyond: named-form-through-path: a blank node that a path in its own pattern also uses answers as its named form
+path-start/label-across-minus native/off # refused: carried: a label across BIND, VALUES, OPTIONAL or MINUS
+path-start/label-across-minus native/on # refused: carried: a label across BIND, VALUES, OPTIONAL or MINUS
+path-start/label-across-minus store/off # refused: carried: a label across BIND, VALUES, OPTIONAL or MINUS
+path-start/label-across-minus store/on # refused: carried: a label across BIND, VALUES, OPTIONAL or MINUS
+path-start/label-across-minus written/off # refused: carried: a label across BIND, VALUES, OPTIONAL or MINUS
+path-start/label-across-minus written/on # refused: carried: a label across BIND, VALUES, OPTIONAL or MINUS
+path-start/label-across-optional native/off # refused: carried: a label across BIND, VALUES, OPTIONAL or MINUS
+path-start/label-across-optional native/on # refused: carried: a label across BIND, VALUES, OPTIONAL or MINUS
+path-start/label-across-optional store/off # refused: carried: a label across BIND, VALUES, OPTIONAL or MINUS
+path-start/label-across-optional store/on # refused: carried: a label across BIND, VALUES, OPTIONAL or MINUS
+path-start/label-across-optional written/off # refused: carried: a label across BIND, VALUES, OPTIONAL or MINUS
+path-start/label-across-optional written/on # refused: carried: a label across BIND, VALUES, OPTIONAL or MINUS
+path-start/minus native/on # beyond: named-form-through-path: a blank node that a path in its own pattern also uses answers as its named form
+path-start/minus store/on # beyond: named-form-through-path: a blank node that a path in its own pattern also uses answers as its named form
+path-start/minus written/on # beyond: named-form-through-path: a blank node that a path in its own pattern also uses answers as its named form
+path-start/not-exists native/on # beyond: named-form-through-path: a blank node that a path in its own pattern also uses answers as its named form
+path-start/not-exists store/on # beyond: named-form-through-path: a blank node that a path in its own pattern also uses answers as its named form
+path-start/not-exists written/on # beyond: named-form-through-path: a blank node that a path in its own pattern also uses answers as its named form
+subject/label-across-minus native/off # refused: carried: a label across BIND, VALUES, OPTIONAL or MINUS
+subject/label-across-minus native/on # refused: carried: a label across BIND, VALUES, OPTIONAL or MINUS
+subject/label-across-minus store/off # refused: carried: a label across BIND, VALUES, OPTIONAL or MINUS
+subject/label-across-minus store/on # refused: carried: a label across BIND, VALUES, OPTIONAL or MINUS
+subject/label-across-minus written/off # refused: carried: a label across BIND, VALUES, OPTIONAL or MINUS
+subject/label-across-minus written/on # refused: carried: a label across BIND, VALUES, OPTIONAL or MINUS
+subject/label-across-optional native/off # refused: carried: a label across BIND, VALUES, OPTIONAL or MINUS
+subject/label-across-optional native/on # refused: carried: a label across BIND, VALUES, OPTIONAL or MINUS
+subject/label-across-optional store/off # refused: carried: a label across BIND, VALUES, OPTIONAL or MINUS
+subject/label-across-optional store/on # refused: carried: a label across BIND, VALUES, OPTIONAL or MINUS
+subject/label-across-optional written/off # refused: carried: a label across BIND, VALUES, OPTIONAL or MINUS
+subject/label-across-optional written/on # refused: carried: a label across BIND, VALUES, OPTIONAL or MINUS
+triple-term/block print/on # beyond: carried: the read-back of a triple-term pattern's text, with the triple-term rewrite's names
+triple-term/label-across-minus native/off # refused: carried: a label across BIND, VALUES, OPTIONAL or MINUS
+triple-term/label-across-minus native/on # refused: carried: a label across BIND, VALUES, OPTIONAL or MINUS
+triple-term/label-across-minus store/off # refused: carried: a label across BIND, VALUES, OPTIONAL or MINUS
+triple-term/label-across-minus store/on # refused: carried: a label across BIND, VALUES, OPTIONAL or MINUS
+triple-term/label-across-minus written/off # refused: carried: a label across BIND, VALUES, OPTIONAL or MINUS
+triple-term/label-across-minus written/on # refused: carried: a label across BIND, VALUES, OPTIONAL or MINUS
+triple-term/label-across-optional native/off # refused: carried: a label across BIND, VALUES, OPTIONAL or MINUS
+triple-term/label-across-optional native/on # refused: carried: a label across BIND, VALUES, OPTIONAL or MINUS
+triple-term/label-across-optional store/off # refused: carried: a label across BIND, VALUES, OPTIONAL or MINUS
+triple-term/label-across-optional store/on # refused: carried: a label across BIND, VALUES, OPTIONAL or MINUS
+triple-term/label-across-optional written/off # refused: carried: a label across BIND, VALUES, OPTIONAL or MINUS
+triple-term/label-across-optional written/on # refused: carried: a label across BIND, VALUES, OPTIONAL or MINUS
+prepared SELECT ?x WHERE { ?x :worksFor [] } # refused: carried: the prepared query's own text doesn't read back
+witness-15 display/off # other: carried: COUNT(DISTINCT *) counts a blank node's column: its own change
+witness-15 display/on # other: carried: COUNT(DISTINCT *) counts a blank node's column: its own change
+witness-15 native/off # other: carried: COUNT(DISTINCT *) counts a blank node's column: its own change
+witness-15 native/on # other: carried: COUNT(DISTINCT *) counts a blank node's column: its own change
+witness-15 print/on # other: carried: COUNT(DISTINCT *) counts a blank node's column: its own change
+witness-15 store/off # other: carried: COUNT(DISTINCT *) counts a blank node's column: its own change
+witness-15 store/on # other: carried: COUNT(DISTINCT *) counts a blank node's column: its own change
+witness-15 written/off # other: carried: COUNT(DISTINCT *) counts a blank node's column: its own change
+witness-15 written/on # other: carried: COUNT(DISTINCT *) counts a blank node's column: its own change
+witness-28 display/on # beyond
+witness-32 display/on # short: named-form-through-path: a blank node that a path in its own pattern also uses answers as its named form
+witness-32 native/on # short: named-form-through-path: a blank node that a path in its own pattern also uses answers as its named form
+witness-32 print/on # short: named-form-through-path: a blank node that a path in its own pattern also uses answers as its named form
+witness-32 store/on # short: named-form-through-path: a blank node that a path in its own pattern also uses answers as its named form
+witness-32 written/on # short: named-form-through-path: a blank node that a path in its own pattern also uses answers as its named form
+witness-35 display/off # refused: carried: refused today, accepted by the standard: the label scope's own change
+witness-35 display/on # refused: carried: refused today, accepted by the standard: the label scope's own change
+witness-35 native/off # refused: carried: refused today, accepted by the standard: the label scope's own change
+witness-35 native/on # refused: carried: refused today, accepted by the standard: the label scope's own change
+witness-35 store/off # refused: carried: refused today, accepted by the standard: the label scope's own change
+witness-35 store/on # refused: carried: refused today, accepted by the standard: the label scope's own change
+witness-35 update/off # refused: carried: refused today, accepted by the standard: the label scope's own change
+witness-35 written/off # refused: carried: refused today, accepted by the standard: the label scope's own change
+witness-35 written/on # refused: carried: refused today, accepted by the standard: the label scope's own change
+witness-36 display/off # refused: carried: refused today, accepted by the standard: the label scope's own change
+witness-36 display/on # refused: carried: refused today, accepted by the standard: the label scope's own change
+witness-36 native/off # refused: carried: refused today, accepted by the standard: the label scope's own change
+witness-36 native/on # refused: carried: refused today, accepted by the standard: the label scope's own change
+witness-36 store/off # refused: carried: refused today, accepted by the standard: the label scope's own change
+witness-36 store/on # refused: carried: refused today, accepted by the standard: the label scope's own change
+witness-36 update/off # refused: carried: refused today, accepted by the standard: the label scope's own change
+witness-36 written/off # refused: carried: refused today, accepted by the standard: the label scope's own change
+witness-36 written/on # refused: carried: refused today, accepted by the standard: the label scope's own change
+record-107 native/on # count: the bag rule counts the data's matches, the oracle each match
+record-107 store/on # count: the bag rule counts the data's matches, the oracle each match
+record-107 written/on # count: the bag rule counts the data's matches, the oracle each match
+record-136 native/on # short: subquery-scope: a subquery's own variable counts as needed outside it
+record-136 store/on # short: subquery-scope: a subquery's own variable counts as needed outside it
+record-136 written/on # short: subquery-scope: a subquery's own variable counts as needed outside it

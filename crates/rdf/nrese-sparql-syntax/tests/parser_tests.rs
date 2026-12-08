@@ -472,6 +472,24 @@ fn round_trip(query: &Query) -> Query {
         .unwrap_or_else(|e| panic!("{text}: {e}"))
 }
 
+/// Spec: written and parsed again, a query keeps its basic graph patterns apart, whatever
+/// element ends the text before one (a path, a filter, an optional part, a group).
+#[test]
+fn the_writer_keeps_basic_graph_patterns_apart() {
+    for text in [
+        "SELECT * WHERE { { ?x <urn:p> ?w . ?u <urn:q>+ ?v } { ?a <urn:p> ?w } }",
+        "SELECT * WHERE { { ?u <urn:q>+ ?v } { ?a <urn:p> ?w } }",
+        "SELECT * WHERE { { ?x <urn:p> ?w } { ?a <urn:p> ?w } }",
+        "SELECT * WHERE { ?x <urn:p> ?w . ?u <urn:q>* ?v FILTER(true) ?a <urn:p> ?w }",
+        "SELECT * WHERE { { ?x <urn:p> ?w FILTER(true) } { ?a <urn:p> ?w } }",
+        "SELECT * WHERE { ?u <urn:q>+ ?v OPTIONAL { ?a <urn:p> ?w } ?b <urn:p> ?c }",
+        "SELECT * WHERE { { ?u <urn:q>+ ?v } UNION { ?a <urn:p> ?w } ?b <urn:p> ?c }",
+    ] {
+        let query = SparqlParser::new().parse_query(text).unwrap();
+        assert_eq!(round_trip(&query), query, "{text}\nwritten: {query}");
+    }
+}
+
 fn bgp(s: &str) -> GraphPattern {
     GraphPattern::Bgp {
         patterns: vec![TriplePattern::new(

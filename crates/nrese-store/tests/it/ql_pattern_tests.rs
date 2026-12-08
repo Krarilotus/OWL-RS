@@ -15,8 +15,8 @@
 //! The cases: a blank node at each position times each construct; fixed witnesses, each with
 //! its rows by hand, which the oracle must give before it judges anything; the settings
 //! differential's QL records (`ql_pattern/records.txt`). Known reds are listed in
-//! `ql_pattern/expected-reds.txt`, carried ones with their reason: a run fails on a red not
-//! listed and on a listed one that now passes.
+//! `ql_pattern/expected-reds.txt` with their kind, carried ones with their reason: a run fails
+//! on a red not listed, on a listed one that now passes, and on one of another kind.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::{Arc, Mutex};
@@ -587,17 +587,44 @@ const DATA: &str = ":b :p :n1 . :n1 :q :n2 . :n2 :q :n3 . :n1 :r :n4 . :n1 :s :n
 :l :p ( :n2 ) . :z :t <<( :n1 :r :n4 )>> .
 :g { :b :p :n1 . :n1 :q :n2 . }\n";
 
-/// The reds found: `case route/rewriting` to the query, today's answer and the oracle's.
-type Reds = BTreeMap<String, String>;
+/// The reds found: `case route/rewriting` to how the answer differs ([`kind`]) and the query,
+/// today's answer and the oracle's.
+type Reds = BTreeMap<String, (&'static str, String)>;
+
+/// How today's answer differs from the oracle's: `beyond` (distinct rows the oracle hasn't),
+/// `short` (distinct rows missing), `count` (the same distinct rows, other multiplicities),
+/// `other` (both, or another header), `refused`.
+fn kind(got: &Result<Answer, String>, expected: &Answer) -> &'static str {
+    let Ok(got) = got else {
+        return "refused";
+    };
+    let today: BTreeSet<&Vec<String>> = got.rows.iter().collect();
+    let oracle: BTreeSet<&Vec<String>> = expected.rows.iter().collect();
+    if got.header != expected.header {
+        "other"
+    } else if today == oracle {
+        "count"
+    } else if today.is_superset(&oracle) {
+        "beyond"
+    } else if today.is_subset(&oracle) {
+        "short"
+    } else {
+        "other"
+    }
+}
 
 fn red(reds: &mut Reds, key: String, case: &Case, got: Result<Answer, String>, expected: &Answer) {
+    let kind = kind(&got, expected);
     let got = got.map_or_else(|e| e, |a| a.short());
     reds.insert(
         key,
-        format!(
-            "{}\n    today:    {got}\n    expected: {}",
-            case.text,
-            expected.short()
+        (
+            kind,
+            format!(
+                "{}\n    today:    {got}\n    expected: {}",
+                case.text,
+                expected.short()
+            ),
         ),
     );
 }
@@ -626,27 +653,40 @@ fn judge(world: &World, case: &Case, reds: &mut Reds) {
 
 const EXPECTED_REDS: &str = include_str!("ql_pattern/expected-reds.txt");
 
-/// Fails on a red not listed and on a listed one (of `prefix`) that passes.
+/// Fails on a red not listed, on a listed one (of `prefix`) that passes, and on a listed one
+/// that differs in another way than its line's kind says.
 fn compare(prefix: &[&str], reds: &Reds) {
-    let listed: BTreeSet<&str> = (EXPECTED_REDS.lines())
-        .map(|l| l.split('#').next().unwrap().trim())
-        .filter(|l| prefix.iter().any(|p| l.starts_with(p)))
+    let listed: BTreeMap<&str, &str> = (EXPECTED_REDS.lines())
+        .filter(|l| !l.starts_with('#'))
+        .filter_map(|l| l.split_once(" # "))
+        .map(|(key, reason)| (key.trim(), reason.split(':').next().unwrap().trim()))
+        .filter(|(key, _)| prefix.iter().any(|p| key.starts_with(p)))
         .collect();
-    let found: BTreeSet<&str> = reds.keys().map(String::as_str).collect();
-    for (key, line) in reds {
-        eprintln!("RED {key}\n    {line}");
+    for (key, (kind, line)) in reds {
+        eprintln!("RED {key} [{kind}]\n    {line}");
     }
-    let new: Vec<&&str> = found.difference(&listed).collect();
-    let passing: Vec<&&str> = listed.difference(&found).collect();
+    let new: Vec<&String> = reds
+        .keys()
+        .filter(|k| !listed.contains_key(k.as_str()))
+        .collect();
+    let passing: Vec<&&str> = listed.keys().filter(|k| !reds.contains_key(**k)).collect();
+    let other: Vec<String> = reds
+        .iter()
+        .filter_map(|(key, (kind, _))| {
+            let listed = listed.get(key.as_str())?;
+            (listed != kind).then(|| format!("{key}: listed {listed}, today {kind}"))
+        })
+        .collect();
     eprintln!(
-        "reds: {}; not listed: {}; listed but passing: {}",
+        "reds: {}; not listed: {}; listed but passing: {}; another kind: {}",
         reds.len(),
         new.len(),
-        passing.len()
+        passing.len(),
+        other.len()
     );
     assert!(
-        new.is_empty() && passing.is_empty(),
-        "not listed: {new:#?}\nlisted but passing: {passing:#?}"
+        new.is_empty() && passing.is_empty() && other.is_empty(),
+        "not listed: {new:#?}\nlisted but passing: {passing:#?}\nanother kind: {other:#?}"
     );
 }
 
@@ -779,47 +819,7 @@ fn read_back(world: &World, case: &Case, reds: &mut Reds) {
             );
         }
     }
-    // An update over the same pattern, read back, inserts the rewriting-off answer's rows.
-    let pair = if case.header.contains(&"y".to_owned()) {
-        "?x ?y"
-    } else {
-        "?x ?x"
-    };
-    let pattern = &case.text[case.text.find('{').unwrap()..];
-    let got = (|| -> Result<Answer, String> {
-        let text = format!(
-            "{PREFIXES}INSERT {{ {} }} WHERE {pattern}",
-            pair.replacen(' ', " <urn:x-hit> ", 1)
-        );
-        let update = SparqlParser::new()
-            .parse_update(&text)
-            .map_err(|e| e.to_string())?;
-        let update = SparqlParser::new()
-            .parse_update(&update.to_string())
-            .map_err(|e| format!("{update}: {e}"))?;
-        let engine = engine(&world.nquads);
-        let mut tx = engine.transaction();
-        nrese_sparql::apply_update(&mut tx, &update, &UpdateOptions::default())
-            .map_err(|e| e.to_string())?;
-        tx.commit().unwrap();
-        let head = if pair == "?x ?y" { "?x ?y" } else { "?x" };
-        let hits = parse(&format!(
-            "SELECT {head} WHERE {{ {} }}",
-            pair.replacen(' ', " <urn:x-hit> ", 1)
-        ))?;
-        evaluate(&engine.snapshot(), &hits, &QueryOptions::default())
-    })();
-    let mut expected = world.expected(&case.oracle, false, &case.header);
-    expected.rows.dedup();
-    if got.as_ref() != Ok(&expected) {
-        red(
-            reds,
-            format!("{} update/off", case.id),
-            case,
-            got,
-            &expected,
-        );
-    }
+    update_read_back(world, case, reds);
     // The printed QL query, run without reasoning, answers as the oracle with it.
     let expected = world.expected(&case.oracle, true, &case.header);
     if let Ok(Printed::Query { text, .. }) = world
@@ -833,6 +833,66 @@ fn read_back(world: &World, case: &Case, reds: &mut Reds) {
         if got.as_ref() != Ok(&expected) {
             red(reds, format!("{} print/on", case.id), case, got, &expected);
         }
+    }
+}
+
+/// The first group of `text`, braces balanced: a query's pattern without its modifiers.
+fn group(text: &str) -> &str {
+    let start = text.find('{').unwrap();
+    let mut depth = 0;
+    for (i, c) in text[start..].char_indices() {
+        depth += i32::from(c == '{') - i32::from(c == '}');
+        if depth == 0 {
+            return &text[start..=start + i];
+        }
+    }
+    &text[start..]
+}
+
+/// An update over the query's pattern, read back, inserts the bound rows of its `?x` and `?y`
+/// the oracle gives with the rewriting off, each once (a template with an unbound variable
+/// inserts nothing).
+fn update_read_back(world: &World, case: &Case, reds: &mut Reds) {
+    let pattern = group(&case.text);
+    let inserted: Vec<&str> = ["?x", "?y"]
+        .into_iter()
+        .filter(|v| variables(pattern).contains(v))
+        .collect();
+    let (template, head) = match inserted[..] {
+        [] => return,
+        [v] => (format!("{v} <urn:x-hit> {v}"), v.to_owned()),
+        _ => ("?x <urn:x-hit> ?y".to_owned(), "?x ?y".to_owned()),
+    };
+    let got = (|| -> Result<Answer, String> {
+        let text = format!("{PREFIXES}INSERT {{ {template} }} WHERE {pattern}");
+        let update = SparqlParser::new()
+            .parse_update(&text)
+            .map_err(|e| e.to_string())?;
+        let update = SparqlParser::new()
+            .parse_update(&update.to_string())
+            .map_err(|e| format!("{update}: {e}"))?;
+        let engine = engine(&world.nquads);
+        let mut tx = engine.transaction();
+        nrese_sparql::apply_update(&mut tx, &update, &UpdateOptions::default())
+            .map_err(|e| e.to_string())?;
+        tx.commit().unwrap();
+        let hits = parse(&format!("SELECT {head} WHERE {{ {template} }}"))?;
+        evaluate(&engine.snapshot(), &hits, &QueryOptions::default())
+    })();
+    let oracle = format!("SELECT {head} WHERE {}", group(&case.oracle));
+    let mut expected = world.expected(&oracle, false, &names(&inserted));
+    expected
+        .rows
+        .retain(|row| !row.iter().any(|cell| cell == "UNDEF"));
+    expected.rows.dedup();
+    if got.as_ref() != Ok(&expected) {
+        red(
+            reds,
+            format!("{} update/off", case.id),
+            case,
+            got,
+            &expected,
+        );
     }
 }
 
@@ -853,8 +913,9 @@ fn witnesses() -> Vec<HashMap<&'static str, &'static str>> {
     out
 }
 
-/// Spec: every witness answers its rows by hand by every route; the oracle gives them first,
-/// alone, or nothing is judged.
+/// Spec: every witness answers its rows by hand by every route, and its query's and an
+/// update's text and the printed QL query read back to the same rows; the oracle gives them
+/// first, alone, or nothing is judged.
 #[test]
 fn witnesses_answer_their_rows_by_hand() {
     let mut cases = Vec::new();
@@ -908,6 +969,7 @@ fn witnesses_answer_their_rows_by_hand() {
     let mut reds = Reds::new();
     for (world, case) in &cases {
         judge(world, case, &mut reds);
+        read_back(world, case, &mut reds);
     }
     // The engine's own prepared query reads back as a query.
     let world = World::new(&format!("{}:a a :Employee .", restrictions(AXIOMS)), AXIOMS);
@@ -925,7 +987,7 @@ fn witnesses_answer_their_rows_by_hand() {
         if let Err(e) = SparqlParser::new().parse_query(&prepared.to_string()) {
             reds.insert(
                 format!("prepared {text}"),
-                format!("{prepared}\n    refused: {e}"),
+                ("refused", format!("{prepared}\n    refused: {e}")),
             );
         }
     }
