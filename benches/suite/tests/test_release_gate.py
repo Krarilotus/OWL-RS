@@ -2720,7 +2720,10 @@ printf "no linker" > "$d/release/other"; lld_of "$d" 2>/dev/null || echo not-lld
             # Spec (timing-guard review r1, S4): a harness whose fast.py doesn't watch its blocks would
             # time the whole block and then fail for want of a verdict: refused before anything runs.
             "a harness from before the timing guard: refused, nothing run":
-                (None, {}, None, ["quiet"], (2, 0, 0, 0, None, None), ("old harness", None)),
+                (None, {}, None, ["quiet"], (2, 0, 0, 0, None, None), ("old harness", "")),
+            # Spec (r2, S4): the capability is quiet-watch.py's WATCH_VERSION, not a text in fast.py.
+            "a harness whose fast.py names the watch only in a comment: refused, nothing run":
+                (None, {}, None, ["quiet"], (2, 0, 0, 0, None, None), ("old harness", '# with watched("block")')),
         }
         rows = [
             ("fresh, quiet", None, {}, None, ["quiet"], (0, 1, 4, 0, "1:accepted", None)),
@@ -2774,20 +2777,24 @@ case " $* " in
 esac
 """, encoding="utf-8", newline="\n")
                 (shim / "python3").chmod(0o755)
-                # git, faked: the revision is a fixed id, its tree one fast.py that watches its blocks
-                # (an older harness's doesn't), a worktree that file; anything else the step asks fails
-                # loudly (no repository is touched).
-                fast_py = "" if fault and fault[0] == "old harness" else 'with watched("block") as watch:'
-                stored = f"{fast_py}\n".encode()
-                blob = hashlib.sha1(b"blob %d\0" % len(stored) + stored).hexdigest()
+                # git, faked: the revision is a fixed id, its tree a fast.py that watches its blocks
+                # and its quiet-watch.py's version (an older harness's: neither), a worktree those
+                # files; anything else the step asks fails loudly (no repository is touched).
+                old = fault[1] if fault and fault[0] == "old harness" else None
+                tree = {"benches/fast/fast.py": 'with watched("block") as watch:' if old is None else old,
+                        "scripts/lib/quiet-watch.py": "WATCH_VERSION = 2" if old is None else ""}
+                blob = {p: hashlib.sha1(b"blob %d\0%s\n" % (len(s) + 1, s.encode())).hexdigest() for p, s in tree.items()}
+                listed = "; ".join(f"printf '100644 blob {blob[p]}\\t{p}\\0'" for p in tree)
+                written = "; ".join(f"mkdir -p \"${{@: -2:1}}/{p.rpartition('/')[0]}\"; printf '%s\\n' '{s}' > \"${{@: -2:1}}/{p}\""
+                                    for p, s in tree.items())
                 (shim / "git").write_text(f"""#!/usr/bin/env bash
 while [ "$1" = -c ] || [ "$1" = -C ]; do shift 2; done
 case "$1 $2" in
   "rev-parse --short=8") echo "${{3:0:8}}" ;;
   "rev-parse --show-object-format") echo sha1 ;;
   "rev-parse HEAD") echo {head} ;;
-  "ls-tree -r") printf '100644 blob {blob}\\tbenches/fast/fast.py\\0' ;;
-  "worktree add") mkdir -p "${{@: -2:1}}/benches/fast"; printf '%s\\n' '{fast_py}' > "${{@: -2:1}}/benches/fast/fast.py" ;;
+  "ls-tree -r") {listed} ;;
+  "worktree add") {written} ;;
   "status --porcelain") ;;
   *) if [ "$1" = rev-parse ] && [ $# -eq 2 ]; then echo "$2"; else echo "fake git: $*" >&2; exit 99; fi ;;
 esac
@@ -4153,29 +4160,33 @@ sys.exit(int(os.environ.get("STUB_EXIT", "0")))
         wrote "quiet" from its `finally` and exited non-zero, and the block published clean passes
         from an incomplete watch. Its verdict counts only after a clean exit."""
         with tempfile.TemporaryDirectory() as tmp:
-            verdict = Path(tmp) / "quiet" / "verdict.json"
+            spawn, started = subprocess.Popen, []
 
-            def run_case(c, label, rep):  # the block lasts until the stub has written its verdict
-                deadline = time.monotonic() + 30
-                while not verdict.exists() and time.monotonic() < deadline:
-                    time.sleep(0.05)
+            def run_case(c, label, rep):  # the block lasts until the stub has exited (r2, S7: not ended by the block)
+                next(p for p in started if "quiet-watch.py" in str(p.args)).wait(timeout=30)
                 return record(case=c["name"])
-            written = self.block_watched_by_a_stub(Path(tmp), run_case, {"NRESE_QUIET_STATE": str(Path(tmp) / "quiet"),
-                                                                         "STUB_EXIT": "1"})
+            with patch.object(fast.subprocess, "Popen", side_effect=lambda *a, **k: started.append(spawn(*a, **k)) or started[-1]):
+                written = self.block_watched_by_a_stub(Path(tmp), run_case, {"NRESE_QUIET_STATE": str(Path(tmp) / "quiet"),
+                                                                             "STUB_EXIT": "1"})
         self.assertEqual(len(written), 2 * len(SIDES))
         self.assertEqual({r["watch"]["verdict"] for r in written}, {"unwatched"})
-        self.assertTrue(all(r["watch"]["why"].startswith("watcher failed (exit ") for r in written), written[0]["watch"])
+        self.assertEqual({r["watch"]["why"] for r in written}, {"watcher failed (exit 1)"})
+
+    @staticmethod
+    def dead_run(home: Path) -> Path:
+        """A watch directory in `home` of a run no longer alive, its journal unsettled."""
+        ended = subprocess.Popen([sys.executable, "-c", "pass"])
+        ended.wait()
+        (home / str(ended.pid)).mkdir(parents=True)
+        (home / str(ended.pid) / "frozen").write_text("pid 51 777 boot-1\n", encoding="utf-8")
+        return home / str(ended.pid)
 
     def test_a_journal_a_dead_run_left_in_the_default_directory_is_resumed_before_the_next_block(self):
         """Spec (timing-guard review r1, S3): without NRESE_QUIET_STATE each run watched from a new
         directory, so a journal a killed watcher left was never found again and what it suspended
         stayed stopped. The next block settles it before it times anything."""
         with tempfile.TemporaryDirectory() as tmp:
-            ended = subprocess.Popen([sys.executable, "-c", "pass"])
-            ended.wait()
-            dead = Path(tmp) / "home" / str(ended.pid)  # a run no longer alive
-            dead.mkdir(parents=True)
-            (dead / "frozen").write_text("pid 51 777 boot-1\n", encoding="utf-8")
+            dead = self.dead_run(Path(tmp) / "home")
             left = []
 
             def run_case(c, label, rep):
@@ -4183,6 +4194,39 @@ sys.exit(int(os.environ.get("STUB_EXIT", "0")))
                 return record(case=c["name"])
             self.block_watched_by_a_stub(Path(tmp), run_case, {})
             self.assertEqual((left, dead.exists()), ([False] * 2 * len(SIDES), False))
+
+    @unittest.skipUnless(Path("/proc").is_dir(), "a pid lives while /proc/<pid> does (Linux)")
+    def test_a_dead_runs_journal_whose_watcher_still_lives_is_left_alone(self):
+        """Spec (timing-guard review r2, S3): a watcher outlives its runner killed mid-block, and can
+        still write while a new run settles the journal. Settled only once both are gone."""
+        with tempfile.TemporaryDirectory() as tmp:
+            dead = self.dead_run(Path(tmp) / "home")
+            (dead / "watcher.pid").write_text(str(os.getpid()), encoding="utf-8")  # this test: alive
+            self.block_watched_by_a_stub(Path(tmp), lambda c, label, rep: record(case=c["name"]), {})
+            self.assertTrue((dead / "frozen").exists())
+
+    def test_of_two_runs_settling_a_dead_runs_directory_only_the_one_whose_claim_came_first_does(self):
+        """Spec (timing-guard review r2, S3): two new runs could settle one dead run's directory at
+        once. Each claims it by renaming it; one that listed it but lost the rename leaves it alone."""
+        with tempfile.TemporaryDirectory() as tmp:
+            dead = self.dead_run(Path(tmp))
+            first, second = fast.claim(dead), fast.claim(dead)  # both listed it before either renamed
+            self.assertEqual((first, second), (dead.with_name(f"{dead.name}.{os.getpid()}"), None))
+            self.assertTrue((first / "frozen").exists())
+
+    def test_settling_a_dead_runs_directory_removes_only_what_a_watch_writes_and_follows_no_link(self):
+        """Spec (timing-guard review r2, S6): settling removed any pid-named directory whole, and
+        followed a link named like a pid. Only a watch's own files go, and a link is no run's."""
+        with tempfile.TemporaryDirectory() as tmp:
+            home, elsewhere = Path(tmp) / "home", Path(tmp) / "elsewhere"
+            (self.dead_run(home) / "notes.txt").write_text("a stranger's", encoding="utf-8")
+            elsewhere.mkdir()
+            (elsewhere / "frozen").write_text("pid 52 778 boot-1\n", encoding="utf-8")
+            with contextlib.suppress(OSError):  # a link needs a privilege on Windows: then checked on Linux only
+                (home / self.dead_run(Path(tmp) / "pids").name).symlink_to(elsewhere, target_is_directory=True)
+            self.block_watched_by_a_stub(Path(tmp), lambda c, label, rep: record(case=c["name"]), {})
+            self.assertEqual([p.name for p in home.glob("*/*") if not p.parent.is_symlink()], ["notes.txt"])
+            self.assertTrue((elsewhere / "frozen").exists())
 
 
 if __name__ == "__main__":

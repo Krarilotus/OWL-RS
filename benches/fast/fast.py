@@ -276,6 +276,24 @@ WATCHING: set[str] = set()
 # Without NRESE_QUIET_STATE, a watch's directory is QUIET_HOME/<its pid>: one root per user, so the
 # next run finds and settles what a killed run's watcher left suspended.
 QUIET_HOME = REPORTS.parent / "quiet-watch"
+# A watch directory's files (quiet-watch.py's, and watched()'s watcher.pid): settling removes only these.
+WATCH_FILES = ("frozen", "verdict.json", "watch.log", "watcher.pid")
+
+
+def claim(left: Path) -> Path | None:
+    """A dead run's watch directory (QUIET_HOME/<runner pid>[.<claimer pid>]) renamed to this run's claim,
+    once its runner, its watcher (watcher.pid) and any earlier claimer are gone (alive: /proc/<pid>);
+    None for a link or no such directory, while one lives, or when another run's rename came first."""
+    pids = left.name.split(".")
+    if left.is_symlink() or not left.is_dir() or not all(p.isdigit() for p in pids):
+        return None
+    with contextlib.suppress(OSError):
+        pids += (left / "watcher.pid").read_text(encoding="utf-8").split()
+    if any(Path(f"/proc/{p}").exists() for p in pids):
+        return None
+    with contextlib.suppress(OSError):
+        return left.rename(left.with_name(f"{pids[0]}.{os.getpid()}"))
+    return None
 
 
 @contextlib.contextmanager
@@ -295,19 +313,23 @@ def watched(scope: str):
     state = Path(named) if named else QUIET_HOME / str(os.getpid())
     state.mkdir(parents=True, exist_ok=True)
     script = str(ROOT / "scripts" / "lib" / "quiet-watch.py")
-    # A run is alive while /proc/<pid> is (Linux, where a watch runs); a reused pid only defers it.
-    dead = [] if named else [d for d in QUIET_HOME.iterdir()
-                             if d != state and d.name.isdigit() and not Path(f"/proc/{d.name}").exists()]
+    dead = [] if named else [c for d in QUIET_HOME.iterdir() if d != state and (c := claim(d))]
     for left in [state, *dead]:
         if (left / "frozen").exists() and subprocess.run([sys.executable, script, str(left), "--resume"],
                                                          check=False).returncode:
             raise RuntimeError(f"an earlier watcher's suspensions couldn't be resumed ({left / 'frozen'})")
         if left != state:
-            shutil.rmtree(left, ignore_errors=True)
+            for name in WATCH_FILES:
+                (left / name).unlink(missing_ok=True)
+            if any(left.iterdir()):
+                print(f"watch: {left} holds files no watch writes: left there")
+            else:
+                left.rmdir()
     for old in ("verdict.json", "watch.log"):
         (state / old).unlink(missing_ok=True)
     token = os.environ.get("NRESE_QUIET_TOKEN") or f"{scope}-{os.getpid()}"
     watcher = subprocess.Popen([sys.executable, script, str(state), str(os.getpid()), token])
+    (state / "watcher.pid").write_text(str(watcher.pid), encoding="utf-8")
     WATCHING.add(scope)
     try:
         yield reading
