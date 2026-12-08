@@ -337,6 +337,31 @@ struct TermArgs<'a> {
     validate_scoped: bool,
 }
 
+/// A term of the local context that must be defined before the current step can go on
+/// (§4.2.2 defines a term's dependencies first).
+struct Needs(String);
+
+/// A step's result, or the term it waits for.
+type Defined<T> = Result<T, Needs>;
+
+/// The value of a step of Create Term Definition, or, when it waits for a term, the return
+/// of that wait to the explicit stack that defines the term and runs this one again.
+macro_rules! or_wait {
+    ($step:expr) => {
+        match $step {
+            Ok(value) => value,
+            Err(needs) => return Ok(Err(needs)),
+        }
+    };
+}
+
+/// A term on the explicit stack of term definitions, with the definition its first run
+/// removed (§4.2.2 step 11), which a run again no longer finds in the active context.
+struct Pending {
+    term: String,
+    previous: Option<Option<Arc<TermDefinition>>>,
+}
+
 /// A remote context: its `@context` value and where it was read from.
 struct Remote {
     context: Value<'static>,
@@ -724,25 +749,71 @@ impl Processor {
                     | "@version"
                     | "@vocab"
             ) {
-                self.create_term(result, &local, key, &mut defined, &args)?;
+                self.define_terms(result, &local, key, &mut defined, &args)?;
             }
         }
         Ok(())
     }
 
-    /// IRI Expansion during context processing: terms of the local context it depends on
-    /// are defined first (§5.2 steps 3 and 6.3).
-    #[expect(clippy::too_many_arguments)]
-    fn expand_iri_defining(
+    /// Defines `term` and, first, the terms of the local context it depends on (§4.2.2),
+    /// on an explicit stack rather than by recursion: a term that waits for another runs
+    /// again from its start once that one is defined. `defined` marks a term in progress
+    /// (`false`) or defined (`true`); a term that waits for one in progress is a cycle.
+    /// The stack is built only once the first run waits.
+    fn define_terms(
         &mut self,
         active: &mut Context,
         local: &Local<'_, '_>,
+        term: &str,
         defined: &mut HashMap<String, bool>,
+        args: &TermArgs<'_>,
+    ) -> Result<(), JsonLdError> {
+        if defined.get(term) == Some(&true) {
+            return Ok(());
+        }
+        let mut previous = None;
+        let mut step = self.create_term(active, local, term, &mut previous, defined, args)?;
+        if step.is_ok() {
+            return Ok(());
+        }
+        let mut stack = vec![Pending {
+            term: term.to_owned(),
+            previous,
+        }];
+        loop {
+            match step {
+                Ok(()) => {
+                    stack.pop();
+                }
+                // A wait is only for a term not yet defined.
+                Err(Needs(needed)) if defined.contains_key(&needed) => {
+                    return Err(error(
+                        Code::CyclicIriMapping,
+                        format!("the term {needed:?} depends on itself"),
+                    ));
+                }
+                Err(Needs(needed)) => stack.push(Pending {
+                    term: needed,
+                    previous: None,
+                }),
+            }
+            let Some(top) = stack.last_mut() else {
+                return Ok(());
+            };
+            step = self.create_term(active, local, &top.term, &mut top.previous, defined, args)?;
+        }
+    }
+
+    /// IRI Expansion during context processing, once the terms of the local context it
+    /// depends on are defined (§5.2 steps 3 and 6.3); else the first of them it waits for.
+    fn expand_iri_defining(
+        active: &Context,
+        local: &Local<'_, '_>,
+        defined: &HashMap<String, bool>,
         value: &str,
         document_relative: bool,
         vocab: bool,
-        args: &TermArgs<'_>,
-    ) -> Result<Option<String>, JsonLdError> {
+    ) -> Defined<Option<String>> {
         if is_keyword(value) {
             return Ok(Some(value.to_owned()));
         }
@@ -750,7 +821,7 @@ impl Processor {
             return Ok(None);
         }
         if local.get(value).is_some() && defined.get(value) != Some(&true) {
-            self.create_term(active, local, value, defined, args)?;
+            return Err(Needs(value.to_owned()));
         }
         if let Some(definition) = active.term(value) {
             let keyword = definition.iri.as_deref().filter(|iri| is_keyword(iri));
@@ -765,7 +836,7 @@ impl Processor {
                 && local.get(prefix).is_some()
                 && defined.get(prefix) != Some(&true)
             {
-                self.create_term(active, local, prefix, defined, args)?;
+                return Err(Needs(prefix.to_owned()));
             }
         }
         Ok(active
@@ -773,25 +844,18 @@ impl Processor {
             .map(|e| e.as_str().to_owned()))
     }
 
-    /// The Create Term Definition algorithm (§4.2.2).
+    /// The Create Term Definition algorithm (§4.2.2), up to the first term of the local
+    /// context it waits for. `previous` keeps, across runs, the definition the first run
+    /// removed.
     fn create_term(
         &mut self,
         active: &mut Context,
         local: &Local<'_, '_>,
         term: &str,
+        previous: &mut Option<Option<Arc<TermDefinition>>>,
         defined: &mut HashMap<String, bool>,
         args: &TermArgs<'_>,
-    ) -> Result<(), JsonLdError> {
-        match defined.get(term) {
-            Some(true) => return Ok(()),
-            Some(false) => {
-                return Err(error(
-                    Code::CyclicIriMapping,
-                    format!("the term {term:?} depends on itself"),
-                ));
-            }
-            None => {}
-        }
+    ) -> Result<Defined<()>, JsonLdError> {
         if term.is_empty() {
             return Err(error(Code::InvalidTermDefinition, "a term can't be empty"));
         }
@@ -818,9 +882,11 @@ impl Processor {
             ));
         } else if has_keyword_form(term) {
             defined.insert(term.to_owned(), true);
-            return Ok(());
+            return Ok(Ok(()));
         }
-        let previous = Arc::make_mut(&mut active.terms).remove(term);
+        let previous = previous
+            .get_or_insert_with(|| Arc::make_mut(&mut active.terms).remove(term))
+            .clone();
         let (map, simple) = match value {
             Value::Null => (Object::from_iter([("@id", Value::Null)]), false),
             Value::String(s) => (Object::from_iter([("@id", Value::String(s))]), true),
@@ -857,9 +923,10 @@ impl Processor {
                     format!("the @type of {term:?} must be a string"),
                 ));
             };
-            let t = self
-                .expand_iri_defining(active, local, defined, t, false, true, args)?
-                .unwrap_or_default();
+            let t = or_wait!(Self::expand_iri_defining(
+                active, local, defined, t, false, true
+            ))
+            .unwrap_or_default();
             let valid = match t.as_str() {
                 "@json" | "@none" => !self.is_1_0(),
                 "@id" | "@vocab" => true,
@@ -888,17 +955,18 @@ impl Processor {
             };
             if has_keyword_form(reverse) {
                 defined.insert(term.to_owned(), true);
-                return Ok(());
+                return Ok(Ok(()));
             }
-            let iri = self
-                .expand_iri_defining(active, local, defined, reverse, false, true, args)?
-                .filter(|iri| is_iri_or_blank(iri))
-                .ok_or_else(|| {
-                    error(
-                        Code::InvalidIriMapping,
-                        format!("the @reverse of {term:?} is not an IRI"),
-                    )
-                })?;
+            let iri = or_wait!(Self::expand_iri_defining(
+                active, local, defined, reverse, false, true
+            ))
+            .filter(|iri| is_iri_or_blank(iri))
+            .ok_or_else(|| {
+                error(
+                    Code::InvalidIriMapping,
+                    format!("the @reverse of {term:?} is not an IRI"),
+                )
+            })?;
             definition.iri = Some(Str::from(iri));
             if let Some(container) = map.get("@container") {
                 definition.container = match container {
@@ -924,17 +992,18 @@ impl Processor {
                 Value::String(id) => {
                     if !is_keyword(id) && has_keyword_form(id) {
                         defined.insert(term.to_owned(), true);
-                        return Ok(());
+                        return Ok(Ok(()));
                     }
-                    let iri = self
-                        .expand_iri_defining(active, local, defined, id, false, true, args)?
-                        .filter(|iri| is_keyword(iri) || is_iri_or_blank(iri))
-                        .ok_or_else(|| {
-                            error(
-                                Code::InvalidIriMapping,
-                                format!("the @id of {term:?} is not an IRI"),
-                            )
-                        })?;
+                    let iri = or_wait!(Self::expand_iri_defining(
+                        active, local, defined, id, false, true
+                    ))
+                    .filter(|iri| is_keyword(iri) || is_iri_or_blank(iri))
+                    .ok_or_else(|| {
+                        error(
+                            Code::InvalidIriMapping,
+                            format!("the @id of {term:?} is not an IRI"),
+                        )
+                    })?;
                     if iri == "@context" {
                         return Err(error(
                             Code::InvalidKeywordAlias,
@@ -946,8 +1015,9 @@ impl Processor {
                         .any(|(i, c)| c == ':' && i > 0 && i + 1 < term.len());
                     if inner_colon || term.contains('/') {
                         defined.insert(term.to_owned(), true);
-                        let own = self
-                            .expand_iri_defining(active, local, defined, term, false, true, args)?;
+                        let own = or_wait!(Self::expand_iri_defining(
+                            active, local, defined, term, false, true
+                        ));
                         if own.as_deref() != Some(iri.as_str()) {
                             return Err(error(
                                 Code::InvalidIriMapping,
@@ -974,8 +1044,8 @@ impl Processor {
             }
         } else if let Some((colon, _)) = term.char_indices().skip(1).find(|&(_, c)| c == ':') {
             let (prefix, suffix) = (&term[..colon], &term[colon + 1..]);
-            if local.get(prefix).is_some() {
-                self.create_term(active, local, prefix, defined, args)?;
+            if local.get(prefix).is_some() && defined.get(prefix) != Some(&true) {
+                return Ok(Err(Needs(prefix.to_owned())));
             }
             definition.iri = Some(match active.term(prefix).and_then(|d| d.iri.as_ref()) {
                 Some(prefix_iri) => Str::from(format!("{prefix_iri}{suffix}")),
@@ -1062,8 +1132,9 @@ impl Processor {
                     format!("the @index of {term:?} must be a string"),
                 ));
             };
-            let expanded =
-                self.expand_iri_defining(active, local, defined, index, false, true, args)?;
+            let expanded = or_wait!(Self::expand_iri_defining(
+                active, local, defined, index, false, true
+            ));
             if !expanded.is_some_and(|e| has_iri_form(&e) && !is_keyword(&e)) {
                 return Err(error(
                     Code::InvalidTermDefinition,
@@ -1207,7 +1278,7 @@ impl Processor {
         };
         Arc::make_mut(&mut active.terms).insert(Str::from(term), definition);
         defined.insert(term.to_owned(), true);
-        Ok(())
+        Ok(Ok(()))
     }
 
     /// A remote context, read once per document.
