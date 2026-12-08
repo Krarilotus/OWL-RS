@@ -87,10 +87,11 @@ const SENT_CONSTANT: &str = "urn:nrese:substituted-blank-node:";
 /// nothing (`unmatchable`). Unchanged, and nothing renamed, when the pattern holds no
 /// made name.
 pub fn printable(pattern: GraphPattern) -> (GraphPattern, Sent) {
-    printable_avoiding(pattern, [])
+    printable_names(pattern, HashSet::new(), true)
 }
 
-/// Also reserves variables outside the pattern, such as CONSTRUCT template variables.
+/// Also reserves variables outside the pattern, such as CONSTRUCT template variables; a
+/// path's inner node stays the variable it is, which text writes by its generated name.
 pub fn printable_avoiding(
     pattern: GraphPattern,
     reserved: impl IntoIterator<Item = Variable>,
@@ -101,6 +102,7 @@ pub fn printable_avoiding(
             .into_iter()
             .map(|v| v.as_str().to_owned())
             .collect(),
+        false,
     )
 }
 
@@ -151,10 +153,15 @@ pub fn printable_with_values(
             }
         }
     }
-    printable_names(pattern, HashSet::new())
+    printable_names(pattern, HashSet::new(), true)
 }
 
-fn printable_names(mut pattern: GraphPattern, mut taken: HashSet<String>) -> (GraphPattern, Sent) {
+/// `blank_paths`: a path's inner node is written as the blank node it was (a pattern sent).
+fn printable_names(
+    mut pattern: GraphPattern,
+    mut taken: HashSet<String>,
+    blank_paths: bool,
+) -> (GraphPattern, Sent) {
     // First what the pattern names, then the renames: a new name is clear of every one.
     let mut made: HashSet<Variable> = HashSet::new();
     let mut constants = false;
@@ -167,7 +174,7 @@ fn printable_names(mut pattern: GraphPattern, mut taken: HashSet<String>) -> (Gr
             taken.insert(v.as_str().to_owned());
         }
         SlotMut::Iri(n) => constants |= is_constant(n.as_str()),
-        SlotMut::Blank(t) => paths |= matches!(t, TermPattern::Variable(_)),
+        SlotMut::Blank(t) => paths |= blank_paths && matches!(t, TermPattern::Variable(_)),
     });
     if constants {
         unmatchable(&mut pattern);
@@ -202,7 +209,7 @@ fn printable_names(mut pattern: GraphPattern, mut taken: HashSet<String>) -> (Gr
                     }
                 }
                 // A path's inner node, confined to the pattern sent: the blank node it was.
-                TermPattern::Variable(v) => {
+                TermPattern::Variable(v) if blank_paths => {
                     let label = path_spelling(v).expect("a path's inner node");
                     *t = TermPattern::BlankNode(BlankNode::new_unchecked(label));
                 }
