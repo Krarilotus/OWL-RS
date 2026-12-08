@@ -4,11 +4,12 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use nrese_engine::quad::Permutation;
-use nrese_engine::{EncodedTriple, QuadPattern, ReadModel, Snapshot, TermId};
+use nrese_engine::{EncodedTriple, GraphSelector, QuadPattern, ReadModel, Snapshot, TermId};
 use nrese_exec::Budget;
 use rayon::prelude::*;
 
-use super::{Program, encode, storable};
+use super::datatypes::DisjointProperties;
+use super::{Program, encode, pattern, storable, triple};
 use crate::batch::{self, Phases, Schema};
 use crate::delta;
 use crate::eval::OperationStop;
@@ -24,6 +25,8 @@ pub struct Closure {
     pub violations: Violations,
     /// List axioms that weren't instantiated.
     pub diagnostics: Vec<ListDiagnostic>,
+    /// The member lists of its `owl:AllDisjointProperties` axioms, one per axiom.
+    pub(crate) disjoint_lists: Vec<Vec<u64>>,
     pub rounds: usize,
     pub phases: Phases,
     /// The closure equates a literal with another term (an `owl:sameAs` with a literal
@@ -187,6 +190,47 @@ fn closure_with(
             program.lexical_invalidity_clashes(),
         ));
     }
+    if violations.complete() {
+        // The closure's input, as the term denial reads it: the asserted facts and the
+        // program's axioms nothing asserts, and what the rules derived.
+        let inferred = || result.derived.iter().chain(&axioms);
+        let skipped = super::datatypes::skipped_by_denial(program.disjoint_denial(&rules));
+        let disjoint = disjoint_properties(
+            program,
+            snapshot,
+            ReadModel::Asserted,
+            inferred().copied(),
+            result.disjoint_lists.clone(),
+            &skipped,
+        );
+        if !disjoint.is_empty() {
+            // Each disjoint property's asserted facts, read by predicate from the snapshot's
+            // index, and its inferred ones; every one of them is the state's own.
+            let asserted = disjoint.properties().into_iter().flat_map(|p| {
+                let facts = pattern([None, Some(p), None], GraphSelector::Any);
+                snapshot.quads_for_pattern_in(ReadModel::Asserted, &facts)
+            });
+            let derived = inferred().filter(|&&[_, p, _]| disjoint.has(p));
+            let compact = program.store_representatives.then_some(&result.classes);
+            // Each fact and pair counts on the operation's stop.
+            let fired: crate::eval::Stop<'_> = &|| stop.fired();
+            let poll = crate::eval::Poller::new(fired).ok_or_else(|| stop.interrupted())?;
+            let clashes = super::datatypes::disjoint_values_within(
+                asserted
+                    .map(triple)
+                    .chain(derived.copied())
+                    .map(|f| (f, true)),
+                &disjoint,
+                // Every fact is the state's own, so each counts as added.
+                &|_, _| false,
+                &|s| compact.map_or(s, |classes| classes.representative(s)),
+                &|id| snapshot.decode(TermId::from_raw(id)),
+                memory,
+                &poll,
+            );
+            violations.append(clashes.map_err(|_| stop.interrupted())?);
+        }
+    }
     let mut inferred = Vec::new();
     // Only a closure stored has a reader of the flag (the report's has none).
     let mut literal_equality = false;
@@ -213,10 +257,36 @@ fn closure_with(
         inferred,
         violations,
         diagnostics: result.diagnostics,
+        disjoint_lists: result.disjoint_lists,
         rounds: result.rounds,
         phases: result.phases,
         literal_equality,
     })
+}
+
+/// The properties `program`'s rules hold disjoint in a state: its `owl:propertyDisjointWith`
+/// facts in `snapshot`'s `model` (read by predicate) and in `added`, and the member lists of
+/// its `owl:AllDisjointProperties` axioms, `lists`; none of a property its term denial skips
+/// (`skipped`).
+pub(super) fn disjoint_properties(
+    program: &Program,
+    snapshot: &Snapshot,
+    model: ReadModel,
+    added: impl Iterator<Item = Triple>,
+    lists: Vec<Vec<u64>>,
+    skipped: &dyn Fn(u64) -> bool,
+) -> DisjointProperties {
+    let pairs: Vec<(u64, u64)> = match program.property_disjoint_with {
+        Some(pdw) => {
+            let facts = pattern([None, Some(pdw), None], GraphSelector::Any);
+            (snapshot.quads_for_pattern_in(model, &facts).map(triple))
+                .chain(added.filter(|&[_, p, _]| p == pdw))
+                .map(|[p, _, q]| (p, q))
+                .collect()
+        }
+        None => Vec::new(),
+    };
+    DisjointProperties::guarded(pairs, lists, skipped)
 }
 
 /// Facts grouped by predicate: each predicate once, its `(object, subject)` pairs sorted.

@@ -2542,6 +2542,9 @@ pub struct GroundProgram {
     consistency_dispatch: Dispatch,
     /// The list axioms of the program's state that weren't instantiated.
     pub list_diagnostics: Vec<super::lists::ListDiagnostic>,
+    /// The member lists of the `owl:AllDisjointProperties` axioms of the program's state,
+    /// one per axiom, as its list rules were read.
+    pub(crate) disjoint_lists: Vec<Vec<u64>>,
     pub(crate) list_predicates: super::lists::Predicates,
     pub(crate) list_operands: Option<std::sync::Arc<ListOperands>>,
     pub(crate) table_rules: Vec<usize>,

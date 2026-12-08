@@ -24,6 +24,13 @@ fn describe(rule: &str) -> &'static str {
         "prp-asyp" => "an asymmetric property holds in both directions",
         "prp-pdw" => "two disjoint properties relate the same pair",
         "prp-adp" => "two properties of an owl:AllDisjointProperties axiom relate the same pair",
+        "prp-pdw-value" => {
+            "two disjoint data properties give one subject the same data value, written two ways"
+        }
+        "prp-adp-value" => {
+            "two data properties of an owl:AllDisjointProperties axiom give one subject the same \
+             data value, written two ways"
+        }
         "prp-npa1" | "prp-npa2" => "a negative property assertion is contradicted",
         "eq-diff1" | "eq-diff2" | "eq-diff3" => "resources declared different are the same",
         "dt-not-type" => "a literal is typed with a datatype whose value space doesn't contain it",
@@ -70,15 +77,41 @@ pub fn explain_violation_until(
     let mut list_evidence = Vec::new();
     let mut via = Vec::new();
     let proof = OnceCell::new();
-    if let Some(rule) = program
+    let rule = program
         .rules
         .iter()
-        .find(|r| r.name == violation.rule && r.head == Head::Inconsistent)
+        .find(|r| r.name == violation.rule && r.head == Head::Inconsistent);
+    // Two disjoint properties' facts that give one subject one value have no rule of their
+    // own: their bindings are the two facts ([`super::datatypes::disjoint_values_within`]).
+    let mut value_clash = Vec::new();
+    // prp-pdw's declaration too, in the direction the state holds it: before the two facts,
+    // as a rule lists its schema premise first, so the instance stays the focus.
+    if let ("prp-pdw-value", &[_, p, _, q, _], Some(pdw)) = (
+        violation.rule.as_str(),
+        violation.bindings.as_slice(),
+        program.property_disjoint_with,
+    ) {
+        let holds = |[s, d, o]: Triple| {
+            let bound = pattern([Some(s), Some(d), Some(o)], GraphSelector::Any);
+            tx.quads_for_pattern_in(ReadModel::Materialised, &bound)
+                .next()
+                .is_some()
+        };
+        value_clash.extend(
+            [[p, pdw, q], [q, pdw, p]]
+                .into_iter()
+                .find(|&fact| holds(fact)),
+        );
+    }
+    if let ("prp-pdw-value" | "prp-adp-value", &[x, p, y, q, z]) =
+        (violation.rule.as_str(), violation.bindings.as_slice())
     {
-        for atom in &rule.body {
-            let (Some(s), Some(p), Some(o)) =
-                (value(atom.0[0]), value(atom.0[1]), value(atom.0[2]))
-            else {
+        value_clash.extend([[x, p, y], [x, q, z]]);
+    }
+    if rule.is_some() || !value_clash.is_empty() {
+        let body = (rule.into_iter().flat_map(|rule| &rule.body)).map(|atom| atom.0.map(value));
+        for fact in body.chain(value_clash.into_iter().map(|fact| fact.map(Some))) {
+            let [Some(s), Some(p), Some(o)] = fact else {
                 continue;
             };
             let asserted = tx
