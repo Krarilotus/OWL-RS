@@ -1103,6 +1103,8 @@ pub fn ground<S: Source + ?Sized>(
         poll,
         &mut |substitution| {
             if let Some(grounded) = instance(rule, &instance_atoms, substitution, poll) {
+                #[cfg(test)]
+                crate::witness::add(crate::witness::Site::Grounding, 1);
                 emit(grounded);
             }
         },
@@ -1149,6 +1151,8 @@ pub fn ground_delta<S: Source + ?Sized>(
             poll,
             &mut |substitution| {
                 if let Some(grounded) = instance(rule, &instance_atoms, substitution, poll) {
+                    #[cfg(test)]
+                    crate::witness::add(crate::witness::Site::Grounding, 1);
                     emit(grounded);
                 }
             },
