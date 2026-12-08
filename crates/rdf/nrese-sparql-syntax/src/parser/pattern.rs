@@ -176,12 +176,21 @@ impl<'a> Parser<'a> {
         levels: &mut usize,
         group: &mut Group,
     ) -> ParseResult<Option<Element>> {
-        let Group { parts, g, filters } = group;
+        let Group {
+            parts,
+            g,
+            filters,
+            open,
+        } = group;
         if self.at_triples_start() {
-            parts.extend(bgp_elements(self.triples_block()?));
+            block(parts, open, self.triples_block()?);
         }
         while !matches!(self.peek(), Some(b'}') | None) {
-            match self.graph_pattern_not_triples()? {
+            let element = self.graph_pattern_not_triples()?;
+            if !matches!(element, Element::Filter(_)) {
+                *open = None;
+            }
+            match element {
                 Element::Optional(p, expression) => {
                     self.wrap(levels, parts, g)?;
                     *g = GraphPattern::LeftJoin {
@@ -203,12 +212,9 @@ impl<'a> Parser<'a> {
             }
             self.eat(".");
             if self.at_triples_start() {
-                // Element by element: a block's triples continue the basic graph pattern
-                // before it (a FILTER between them doesn't end it, and a blank node label
-                // may span it), also when the block holds paths (found by fuzzing,
-                // `nrese-fuzz`: printed, `Join(g, Join(bgp, path))` became a group of its own,
-                // across which the label was refused).
-                parts.extend(bgp_elements(self.triples_block()?));
+                // A block after a FILTER continues the one before it; after anything else
+                // it is a basic graph pattern of its own.
+                block(parts, open, self.triples_block()?);
             }
         }
         Ok(None)
@@ -245,6 +251,7 @@ impl<'a> Parser<'a> {
             mut parts,
             mut g,
             mut filters,
+            mut open,
         } = group;
         let mut in_scope = InScope::default();
         let mut next = Some(first);
@@ -258,6 +265,9 @@ impl<'a> Parser<'a> {
                     self.graph_pattern_not_triples()?
                 }
             };
+            if !matches!(element, Element::Filter(_)) {
+                open = None;
+            }
             if !matches!(element, Element::Filter(_) | Element::Other(_)) {
                 in_scope.enters(self, &parts)?;
                 parts.insert(0, take(&mut g));
@@ -313,10 +323,16 @@ impl<'a> Parser<'a> {
             }
             self.eat(".");
             if self.at_triples_start() {
-                parts.extend(bgp_elements(self.triples_block()?));
+                block(&mut parts, &mut open, self.triples_block()?);
             }
         }
-        Ok(Group { parts, g, filters }.end())
+        Ok(Group {
+            parts,
+            g,
+            filters,
+            open,
+        }
+        .end())
     }
 
     fn graph_pattern_not_triples(&mut self) -> ParseResult<Element> {
@@ -879,8 +895,8 @@ impl<'a> Parser<'a> {
     }
 
     /// A path in the predicate position: one step is a triple, `^` swaps the ends, `/`
-    /// joins steps through a fresh blank node (SPARQL 1.1 §18.2.2.4); the rest stays a
-    /// path.
+    /// joins steps through a made variable (SPARQL 1.1 §18.2.2.4: a fresh node,
+    /// [`crate::internal::path_variable`]); the rest stays a path.
     fn add_path(
         &mut self,
         subject: TermPattern,
@@ -903,14 +919,17 @@ impl<'a> Parser<'a> {
                 if !object.reifiers.is_empty() {
                     return Err(self.error("a path of several steps can't be reified"));
                 }
-                // Step by step, a fresh blank node between two: a loop, however long.
+                // Step by step, a made variable between two: a loop, however long.
                 let last = steps.len().saturating_sub(1);
                 let mut from = subject;
                 let mut end = Some(object.term);
                 for (i, step) in steps.into_iter().enumerate() {
                     let to = match i == last {
                         true => end.take().expect("the last step ends at the object"),
-                        false => TermPattern::from(self.fresh_blank_node()?),
+                        false => {
+                            let spelling = self.generated_name("b")?;
+                            TermPattern::from(crate::internal::path_variable(&spelling))
+                        }
                     };
                     self.add_path(
                         from,
@@ -1203,35 +1222,42 @@ fn verb_bytes(verb: &Verb) -> usize {
     }
 }
 
-/// A triples block's basic graph patterns and paths, in order.
-fn bgp_elements(patterns: Vec<TripleOrPath>) -> Vec<GraphPattern> {
-    let mut bgp = Vec::new();
-    let mut elements = Vec::new();
+/// A triples block into `parts`: one basic graph pattern (SPARQL 1.1 §5.1, "with optional
+/// filters"), so its triples continue the `open` block's, and its paths after it (a join is
+/// commutative).
+fn block(
+    parts: &mut Vec<GraphPattern>,
+    open: &mut Option<(usize, bool)>,
+    patterns: Vec<TripleOrPath>,
+) {
+    let mut triples = Vec::new();
+    let mut paths = Vec::new();
     for pattern in patterns {
         match pattern {
-            TripleOrPath::Triple(t) => bgp.push(t),
+            TripleOrPath::Triple(t) => triples.push(t),
             TripleOrPath::Path {
                 subject,
                 path,
                 object,
-            } => {
-                if !bgp.is_empty() {
-                    elements.push(GraphPattern::Bgp {
-                        patterns: take(&mut bgp),
-                    });
-                }
-                elements.push(GraphPattern::Path {
-                    subject,
-                    path,
-                    object,
-                });
-            }
+            } => paths.push(GraphPattern::Path {
+                subject,
+                path,
+                object,
+            }),
         }
     }
-    if !bgp.is_empty() {
-        elements.push(GraphPattern::Bgp { patterns: bgp });
+    let (at, mut has_bgp) = open.unwrap_or((parts.len(), false));
+    if has_bgp {
+        let GraphPattern::Bgp { patterns } = &mut parts[at] else {
+            unreachable!("the open block's basic graph pattern")
+        };
+        patterns.extend(triples);
+    } else if !triples.is_empty() {
+        parts.insert(at, GraphPattern::Bgp { patterns: triples });
+        has_bgp = true;
     }
-    elements
+    parts.extend(paths);
+    *open = Some((at, has_bgp));
 }
 
 /// A group as it is read ([`Parser::group_parts`]).
@@ -1243,6 +1269,9 @@ struct Group {
     g: GraphPattern,
     /// The group's filters, joined by `&&` as a balanced tree (as a chain of `&&` is).
     filters: Vec<Expression>,
+    /// The triples block still open (only FILTERs read since): where it starts in `parts`,
+    /// and whether its basic graph pattern is there (it has triples).
+    open: Option<(usize, bool)>,
 }
 
 impl Group {
@@ -1253,6 +1282,7 @@ impl Group {
             mut parts,
             g,
             filters,
+            ..
         } = self;
         parts.insert(0, g);
         let g = GraphPattern::join_all(parts);
@@ -1266,8 +1296,7 @@ impl Group {
     }
 }
 
-/// `Join`, dropping empty basic graph patterns and merging adjacent ones
-/// ([`GraphPattern::join_all`]).
+/// `Join`, dropping empty basic graph patterns ([`GraphPattern::join_all`]).
 pub(super) fn new_join(left: GraphPattern, right: GraphPattern) -> GraphPattern {
     GraphPattern::join_all(vec![left, right])
 }

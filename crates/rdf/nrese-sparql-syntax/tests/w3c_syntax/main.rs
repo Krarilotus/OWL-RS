@@ -192,11 +192,13 @@ fn test(graph: &Graph, subject: &str) -> Option<Test> {
 }
 
 /// A `Debug` rendering with generated names (`__agg0`, `___b3`, …) replaced by their
-/// order of first appearance.
+/// order of first appearance; a path's inner node (`path __b3`) is its generated name, as
+/// text writes it.
 fn normalised(debug: &str) -> String {
     let mut names: HashMap<String, usize> = HashMap::new();
     let mut out = String::with_capacity(debug.len());
-    let mut rest = debug;
+    let debug = debug.replace("\"path __", "\"__");
+    let mut rest = debug.as_str();
     while let Some(i) = rest.find("\"__") {
         out.push_str(&rest[..=i]);
         let after = &rest[i + 1..];

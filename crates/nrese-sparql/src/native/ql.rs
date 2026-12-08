@@ -13,7 +13,7 @@
 //! variables, the others existential. There an answer it misses can make an answer of the
 //! query wrong: its incompleteness makes the query's answers `unsound`.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use nrese_engine::{GraphSelector, QuadPattern, ReadModel, Snapshot, TermId};
 use nrese_owl::ObjProp;
@@ -21,10 +21,11 @@ use nrese_owl::diagnostics::reserved_vocabulary;
 use nrese_owl::ql::{
     Atom, Basic, Branch, Budget, Cq, Limits, Outcome, Part, Probe, QTerm, Tbox, rewrite_with,
 };
-use nrese_rdf::{Literal, NamedNode, Term, Variable};
+use nrese_rdf::{BlankNode, Literal, NamedNode, Term, Variable};
 use nrese_sparql_syntax::algebra::{Expression, Function, GraphPattern};
+use nrese_sparql_syntax::internal;
 use nrese_sparql_syntax::term::{NamedNodePattern, TermPattern, TriplePattern};
-use nrese_sparql_syntax::visit::Node;
+use nrese_sparql_syntax::visit::{Node, NodeMut};
 
 use crate::GraphAccess;
 use crate::ql::QlReport;
@@ -151,8 +152,112 @@ pub(crate) fn rewrite_query(
         None => Needed::All,
         Some(vars) => Needed::Only(vars.into_iter().collect()),
     };
+    // A blank node another node mentions is the variable it stands for, everywhere: only one
+    // confined to its basic graph pattern is existential (design §2).
+    let shared = shared_blanks(pattern);
+    let converted;
+    let pattern = if shared.is_empty() {
+        pattern
+    } else {
+        let mut copy = pattern.clone();
+        as_variables(&mut copy, &shared);
+        converted = copy;
+        &converted
+    };
     let out = rewriter.walk(pattern, &needed, set);
     (out, rewriter.report)
+}
+
+/// The blank nodes of `pattern` that a node other than their own mentions: a second basic
+/// graph pattern or path, or any node by the variable a blank node stands for (as the
+/// triple-term lowering writes it). A `SERVICE` pattern is its endpoint's.
+fn shared_blanks(pattern: &GraphPattern) -> HashSet<BlankNode> {
+    let mut first: HashMap<BlankNode, usize> = HashMap::new();
+    let mut shared = HashSet::new();
+    let mut node = 0;
+    pattern.find_local(|n| {
+        let terms: Vec<&TermPattern> = match n {
+            Node::Pattern(GraphPattern::Bgp { patterns }) => patterns
+                .iter()
+                .flat_map(|t| [&t.subject, &t.object])
+                .collect(),
+            Node::Pattern(GraphPattern::Path {
+                subject, object, ..
+            }) => vec![subject, object],
+            _ => return None::<()>,
+        };
+        node += 1;
+        let mut blanks = Vec::new();
+        terms.into_iter().for_each(|t| blank_nodes(t, &mut blanks));
+        for b in blanks {
+            if *first.entry(b.clone()).or_insert(node) != node {
+                shared.insert(b);
+            }
+        }
+        None
+    });
+    let mut variables = HashSet::new();
+    pattern.on_used_variable(&mut |v| {
+        variables.insert(v.clone());
+    });
+    shared.extend(
+        first
+            .into_keys()
+            .filter(|b| variables.contains(&internal::blank_variable(b))),
+    );
+    shared
+}
+
+fn blank_nodes(term: &TermPattern, out: &mut Vec<BlankNode>) {
+    match term {
+        TermPattern::BlankNode(b) => out.push(b.clone()),
+        TermPattern::Triple(t) => {
+            blank_nodes(&t.subject, out);
+            blank_nodes(&t.object, out);
+        }
+        _ => {}
+    }
+}
+
+/// Each of `shared` in `pattern`, outside `SERVICE`, written as its variable.
+fn as_variables(pattern: &mut GraphPattern, shared: &HashSet<BlankNode>) {
+    fn term(t: &mut TermPattern, shared: &HashSet<BlankNode>) {
+        match t {
+            TermPattern::BlankNode(b) if shared.contains(b) => {
+                *t = internal::blank_variable(b).into();
+            }
+            TermPattern::Triple(inner) => {
+                term(&mut inner.subject, shared);
+                term(&mut inner.object, shared);
+            }
+            _ => {}
+        }
+    }
+    let mut stack = vec![NodeMut::Pattern(pattern)];
+    while let Some(node) = stack.pop() {
+        match node {
+            NodeMut::Pattern(GraphPattern::Service { .. }) => {}
+            NodeMut::Pattern(p) => {
+                match p {
+                    GraphPattern::Bgp { patterns } => {
+                        for t in patterns {
+                            term(&mut t.subject, shared);
+                            term(&mut t.object, shared);
+                        }
+                    }
+                    GraphPattern::Path {
+                        subject, object, ..
+                    } => {
+                        term(subject, shared);
+                        term(object, shared);
+                    }
+                    _ => {}
+                }
+                stack.extend(p.children_mut());
+            }
+            NodeMut::Expression(e) => stack.extend(e.children_mut()),
+        }
+    }
 }
 
 struct Rewriter<'a> {
@@ -1092,6 +1197,7 @@ impl Rewriter<'_> {
         let existential = terms
             .iter()
             .map(|t| match t {
+                // Confined to this pattern: a shared one is a variable by now (`shared_blanks`).
                 TermPattern::BlankNode(_) => true,
                 TermPattern::Variable(v) => !needed.contains(v),
                 _ => false,
