@@ -128,9 +128,9 @@ come with. What is in is on
   sets no such limit. The SPARQL results readers (XML, TSV, JSON) read a triple term to about
   64 levels only: a deeper binding returned by another server over `SERVICE` fails the call,
   and under `SERVICE SILENT` its bindings are dropped.
-- The N3 writer writes a triple term as `<<( s p o )>>`, and the N3 reader refuses that form.
-  So a graph that holds a triple term, written as N3, doesn't load back as N3. N-Triples,
-  N-Quads, Turtle and TriG write and read the same terms.
+- N3 has no form for a triple term, so the library's two N3 writers (`n3::N3Serializer`,
+  and `RdfSerializer` for `RdfFormat::N3`) refuse a graph that holds one, and the error names
+  the term. N-Triples, N-Quads, Turtle and TriG write and read triple terms.
 
 ## Reasoning
 
