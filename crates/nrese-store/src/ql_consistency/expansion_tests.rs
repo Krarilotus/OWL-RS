@@ -1,0 +1,303 @@
+//! D16-1532: with the QL assessment on, the reader allocates a k-ary list's pair expansion
+//! only after admitting it against the scratch budget and, from a grain up, against the
+//! process room read then. What it can't admit is refused before it is allocated.
+
+use std::fmt::Write as _;
+
+use nrese_exec::memory::{MemoryWatch, Reading, Unread};
+
+use super::kernel::Clause;
+use super::tests::{dataset, raw_quads};
+use super::*;
+use crate::{StoreConfig, StoreService};
+
+/// Members of one IRI are 192 bytes long, so a 128-member list's name clones pass 2 MiB.
+const K: usize = 128;
+const TWO_MIB: usize = 2 << 20;
+const LIMIT: u64 = 1 << 30;
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Members {
+    Classes,
+    ObjectProperties,
+    DataProperties,
+}
+
+fn long_iri(kind: char, i: usize) -> String {
+    format!("http://example.com/{kind}{i:0172}")
+}
+
+/// `k` declared members of one n-ary disjointness, and `extra` as one more member: Turtle
+/// statements that also serve as a SPARQL `INSERT DATA` body (with the `owl:` prefix).
+pub(crate) fn disjoint_list(members: Members, k: usize, extra: &str) -> String {
+    let (kind, declared, axiom) = match members {
+        Members::Classes => ('c', "owl:Class", "owl:AllDisjointClasses"),
+        Members::ObjectProperties => ('o', "owl:ObjectProperty", "owl:AllDisjointProperties"),
+        Members::DataProperties => ('d', "owl:DatatypeProperty", "owl:AllDisjointProperties"),
+    };
+    let mut body = String::new();
+    let mut list = String::new();
+    for i in 0..k {
+        let iri = long_iri(kind, i);
+        write!(body, "<{iri}> a {declared} . ").unwrap();
+        write!(list, "<{iri}> ").unwrap();
+    }
+    write!(body, "[] a {axiom} ; owl:members ( {list}{extra} ) .").unwrap();
+    body
+}
+
+/// The class list with one more member, an existential restriction with a named filler:
+/// the reader reads it as a witness (pairs, then its bridges).
+fn witness_list() -> String {
+    format!(
+        "<http://example.com/p> a owl:ObjectProperty . <http://example.com/F> a owl:Class . {}",
+        disjoint_list(
+            Members::Classes,
+            K,
+            "[ a owl:Restriction ; owl:onProperty <http://example.com/p> ; \
+             owl:someValuesFrom <http://example.com/F> ]",
+        )
+    )
+}
+
+/// The reader at `prepare` over `seed`, admitting against `scratch` and the process `room`.
+fn prepared(
+    seed: &str,
+    scratch: &Budget,
+    room: Option<&MemoryWatch>,
+) -> StoreResult<admission::Prepared> {
+    let snapshot = dataset([seed]);
+    let ontology = source::read_snapshot(&snapshot, &Treatments::default(), &|| false).unwrap();
+    let name = |term| match snapshot.decode(TermId::from_raw(term)).unwrap() {
+        RdfTerm::NamedNode(iri) => iri.into_string(),
+        term => term.to_string(),
+    };
+    let _ = (scratch, room);
+    admission::prepare(&ontology, &name, &|| false)
+}
+
+fn refused(result: StoreResult<admission::Prepared>, row: &str) -> nrese_exec::BudgetExceeded {
+    let Err(error) = result else {
+        panic!("{row}: prepared, not refused");
+    };
+    *error
+        .memory_refusal()
+        .unwrap_or_else(|| panic!("{row}: not a memory refusal: {error:?}"))
+}
+
+/// Contract D, proof 1: a schema write whose k-ary list's expansion the 2 MiB scratch
+/// can't admit answers undecided for assessment memory, where the line decided it consistent.
+fn list_past_the_scratch(members: Members) {
+    let store = StoreService::new(StoreConfig {
+        process_memory_bytes: crate::ProcessMemory::Bytes(0),
+        ..StoreConfig::in_memory().with_ql_consistency(crate::QlConsistency::On)
+    })
+    .unwrap();
+    let mut initial = store.engine().transaction();
+    for quad in raw_quads(":Item a owl:Class .") {
+        initial.insert(quad.as_ref());
+    }
+    initial.commit().unwrap();
+    let ruleset = nrese_reasoner::rulesets::Ruleset::Owl2Ql;
+    store.rematerialise(ruleset).unwrap();
+    let mut tx = store.engine().transaction();
+    for quad in raw_quads(&disjoint_list(members, K, "")) {
+        tx.insert(quad.as_ref());
+    }
+    let budget = Arc::new(Budget::new(TWO_MIB));
+    let assessment = store
+        .ql_candidate(Some(ruleset), &tx, &budget, || {
+            AssessmentStop::new(&|| false, &|| false)
+        })
+        .unwrap()
+        .expect("a QL candidate");
+    assert_eq!(assessment.verdict(), Verdict::Undecided, "{members:?}");
+    assert_eq!(
+        assessment.report().causes,
+        ["assessment-memory"],
+        "{members:?}"
+    );
+}
+
+#[test]
+fn a_class_list_past_the_scratch_answers_assessment_memory() {
+    list_past_the_scratch(Members::Classes);
+}
+
+#[test]
+fn an_object_property_list_past_the_scratch_answers_assessment_memory() {
+    list_past_the_scratch(Members::ObjectProperties);
+}
+
+#[test]
+fn a_data_property_list_past_the_scratch_answers_assessment_memory() {
+    list_past_the_scratch(Members::DataProperties);
+}
+
+/// Contract D, proof 1 (class witness, the lead's ruling of 14:05): a witness list's
+/// clauses are allocated once, as admitted: its pairs and its bridges, and no capacity past
+/// them, where the line's pushes doubled the buffer.
+#[test]
+fn a_witness_list_is_allocated_once_as_admitted() {
+    // The restriction is one more member; its named filler gives three bridge clauses.
+    let members = K + 1;
+    let admitted = members * (members - 1) / 2 + 3;
+    let prepared = prepared(&witness_list(), &Budget::unlimited(), None).unwrap();
+    let clauses = &prepared
+        .reading
+        .premises
+        .iter()
+        .max_by_key(|premise| premise.clauses.len())
+        .expect("the witness list's premise")
+        .clauses;
+    assert!(
+        clauses.capacity() <= admitted,
+        "{} clauses allocated, {admitted} admitted",
+        clauses.capacity()
+    );
+    assert_eq!(
+        clauses.len(),
+        admitted,
+        "the pairs and the bridges are kept"
+    );
+}
+
+/// Contract D, proof 2: an `AllDifferent` whose expansion the scratch can't admit is
+/// refused at the reader with the whole expansion's figure; the line prepared it. A blank
+/// member has no row: the mapper's membership check diagnoses a blank in
+/// `DifferentIndividuals` and the reader excludes the axiom, so no input reaches its
+/// witness route.
+#[test]
+fn a_named_all_different_past_the_scratch_is_refused_at_prepare() {
+    let members = (0..K)
+        .map(|i| format!("<{}>", long_iri('i', i)))
+        .collect::<Vec<_>>();
+    let seed = format!(
+        "[] a owl:AllDifferent ; owl:distinctMembers ( {} ) .",
+        members.join(" ")
+    );
+    let refusal = refused(prepared(&seed, &Budget::new(TWO_MIB), None), "AllDifferent");
+    let pairs = K * (K - 1) / 2;
+    let clones = (K - 1) * K * 192;
+    assert!(
+        refusal.requested >= pairs * size_of::<Clause>() + clones,
+        "{} requested",
+        refusal.requested
+    );
+}
+
+fn one_mib_of_room() -> Reading {
+    Ok(LIMIT - (1 << 20))
+}
+
+fn unread() -> Reading {
+    Err(Unread::Failed)
+}
+
+/// Contract D, proof 3: with a clear stop and no scratch limit, an expansion past the
+/// process room read when it is admitted is refused by the watch's limit and room
+/// (`room`, none where the reading failed at that call).
+fn past_the_process_room(
+    list: &str,
+    read: fn() -> Reading,
+    room: Option<usize>,
+) -> nrese_exec::BudgetExceeded {
+    let watch = MemoryWatch::with_reader(LIMIT, read);
+    let refusal = refused(prepared(list, &Budget::unlimited(), Some(&watch)), "list");
+    let limit = usize::try_from(LIMIT).unwrap();
+    assert_eq!(
+        (refusal.limit, refusal.shared, refusal.unread),
+        (limit, true, room.is_none())
+    );
+    assert_eq!(refusal.used, limit - room.unwrap_or(0));
+    assert!(
+        refusal.requested > 1 << 20,
+        "{} requested",
+        refusal.requested
+    );
+    refusal
+}
+
+#[test]
+fn a_class_list_past_the_process_room_is_refused_at_prepare() {
+    let list = disjoint_list(Members::Classes, K, "");
+    past_the_process_room(&list, one_mib_of_room, Some(1 << 20));
+}
+
+#[test]
+fn a_class_list_whose_room_is_unread_is_refused_at_prepare() {
+    let list = disjoint_list(Members::Classes, K, "");
+    past_the_process_room(&list, unread, None);
+}
+
+#[test]
+fn a_witness_list_past_the_process_room_is_refused_at_prepare() {
+    past_the_process_room(&witness_list(), one_mib_of_room, Some(1 << 20));
+}
+
+#[test]
+fn a_witness_list_whose_room_is_unread_is_refused_at_prepare() {
+    past_the_process_room(&witness_list(), unread, None);
+}
+
+thread_local! {
+    static ROOM_READS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// Room for the expansion at the first reading, then 512 KiB.
+fn room_then_less() -> Reading {
+    let reads = ROOM_READS.get();
+    ROOM_READS.set(reads + 1);
+    Ok(LIMIT - if reads == 0 { 256 << 20 } else { 512 << 10 })
+}
+
+/// Contract D, proof 3, the reference collect (attack-d #4): a list whose expansion the
+/// room admits, and whose clauses' reference buffer (past the grain at 513 members) the
+/// next reading has no room for, is refused at that collect.
+#[test]
+fn a_class_list_whose_reference_collect_the_room_refuses_is_refused_at_prepare() {
+    const MEMBERS: usize = 513;
+    ROOM_READS.set(0);
+    let list = disjoint_list(Members::Classes, MEMBERS, "");
+    let refusal = past_the_process_room(&list, room_then_less, Some(512 << 10));
+    let pairs = MEMBERS * (MEMBERS - 1) / 2;
+    assert_eq!(refusal.requested, pairs * size_of::<&Clause>());
+    assert_eq!(
+        ROOM_READS.get(),
+        2,
+        "the expansion's reading, then the collect's"
+    );
+}
+
+/// Contract D, proof 5: a list below the edge, under the same 2 MiB scratch, still
+/// reports the clash of an individual typed in two of its members.
+#[test]
+fn a_list_below_the_edge_keeps_its_clash() {
+    let at = dataset([":a a owl:Class . :b a owl:Class . :c a owl:Class . \
+         [] a owl:AllDisjointClasses ; owl:members ( :a :b :c ) . :x a :a , :b ."]);
+    let assessment = decide_kept(
+        &at,
+        Binding {
+            budget: &Budget::new(TWO_MIB),
+            unresolved: &BTreeSet::new(),
+            custom_rules: false,
+        },
+        &|| false,
+        None,
+        Arc::new(Budget::unlimited()),
+        crate::config::DEFAULT_QL_HUB_DEGREE,
+    )
+    .unwrap();
+    assert_eq!(assessment.verdict(), Verdict::Inconsistent);
+    let denials = assessment
+        .clash()
+        .expect("a clash")
+        .keys
+        .iter()
+        .map(|key| key.denial.as_str())
+        .collect::<Vec<_>>();
+    assert!(
+        denials.contains(&"disjoint classes <http://example.com/a> and <http://example.com/b>"),
+        "{denials:?}"
+    );
+}

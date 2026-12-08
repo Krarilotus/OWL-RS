@@ -18,6 +18,8 @@ use stored::decide_with_evidence;
 mod witness;
 
 #[cfg(test)]
+pub(crate) mod expansion_tests;
+#[cfg(test)]
 mod folded_tests;
 #[cfg(test)]
 mod retention_tests;
