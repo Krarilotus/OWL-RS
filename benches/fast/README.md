@@ -97,6 +97,12 @@ timeout) to run once more past it, so that its record says what it needs.
   does not start the measurement; the driver fails that slot acquisition. Zero checks
   without waiting. Process-inspection failures also abort (exit 2). `NRESE_QUIET_SLOT=0`
   skips the slot for counts; it is not a way to accept timings under compiler contention.
+- `watch`, in every `pass-*.json` of `fast.py block` (one watch per block) and in each record
+  of a run (`scope` case: the slot's watcher, or with `NRESE_QUIET_SLOT=0` the case's own):
+  `{"verdict": "quiet" | "disturbed" | "unwatched", "watcher": 2, "scope", "samples",
+  "unowned_share", "why"}` (`why` only when unwatched: not Linux, the Docker runtime,
+  `GATE_QUIET=0`, no samples, the watcher failed). Only a quiet watch counts in a verdict
+  (`release_gate.watched()`, benches/PROTOCOL.md, the disturbed block).
 - Memory: the case's peak is the process's since it started (`peak_mib`, kind
   `lifetime`), each phase's its own (`VmHWM` from the phase's start, `phases`). The cgroup's
   peak (the container's or, natively, the scope's `memory.peak`, `cgroup_peak_mib`) is

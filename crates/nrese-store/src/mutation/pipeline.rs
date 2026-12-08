@@ -100,7 +100,7 @@ impl MutationPipeline {
             _ => 1,
         };
         let ends = prep.builds.ends();
-        let prepare = ends.kept + ends.empty + ends.later + ends.abandoned;
+        let prepare = ends.kept + ends.empty + ends.later + ends.unkept + ends.abandoned;
         let commit = prep
             .commit_groundings
             .load(std::sync::atomic::Ordering::Relaxed);

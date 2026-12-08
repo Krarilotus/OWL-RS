@@ -364,10 +364,210 @@ fn filter(rng: &mut Rng) -> String {
     }
 }
 
+/// Which property paths the random generators draw: the plain lists (the draws every
+/// earlier seed made, unchanged), or with the mixed sequences of [`MIXED_PATHS`] too.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PathShapes {
+    Plain,
+    Mixed,
+}
+
+/// Sequence paths that mix a plain and a complex step, in every position (one with several
+/// inner nodes), a blank-node property list, and a blank-node label used across a path, a
+/// `FILTER` or a `BIND`: as written (`S` and `O` their ends, `L` the label, `V` the BIND's
+/// variable), and with their inner nodes named (`?K0` to `?K3`, and the label as a variable).
+/// The parser splits the written form into triple patterns and paths that share a blank
+/// node; the named form is the same patterns sharing a variable (SPARQL 1.1 §18.4: a
+/// sequence is a join through a fresh variable).
+pub(crate) const MIXED_PATHS: [(&str, &str); 12] = [
+    ("S <P0>/<P3>? O .", "S <P0> ?K0 . ?K0 <P3>? O ."),
+    ("S <P3>?/<P0> O .", "S <P3>? ?K0 . ?K0 <P0> O ."),
+    (
+        "S <P0>/<P3>*/<P1> O .",
+        "S <P0> ?K0 . ?K0 <P3>* ?K1 . ?K1 <P1> O .",
+    ),
+    (
+        "S <P0>/(<P3>?|<P1>) O .",
+        "S <P0> ?K0 . ?K0 (<P3>?|<P1>) O .",
+    ),
+    ("S ^(<P0>/<P3>*) O .", "O <P0> ?K0 . ?K0 <P3>* S ."),
+    ("S <P0>/<P1>+ O .", "S <P0> ?K0 . ?K0 <P1>+ O ."),
+    ("S <P0>/!<P1> O .", "S <P0> ?K0 . ?K0 !<P1> O ."),
+    ("S <P0> [ <P3>? O ] .", "S <P0> ?K0 . ?K0 <P3>? O ."),
+    (
+        "S <P0>/<P3>?/<P1>/<P2>?/<P0> O .",
+        "S <P0> ?K0 . ?K0 <P3>? ?K1 . ?K1 <P1> ?K2 . ?K2 <P2>? ?K3 . ?K3 <P0> O .",
+    ),
+    ("S <P0> L . L <P3>? O .", "S <P0> L . L <P3>? O ."),
+    (
+        "S <P0> L . FILTER(true) L <P1> O .",
+        "S <P0> L . FILTER(true) L <P1> O .",
+    ),
+    (
+        "S <P0> L . BIND(1 AS V ) L <P1> O .",
+        "S <P0> L . BIND(1 AS V ) L <P1> O .",
+    ),
+];
+
+/// The tokens of a [`MIXED_PATHS`] template, with the predicates written out.
+fn template_tokens(template: &str) -> Vec<String> {
+    template
+        .split_whitespace()
+        .map(|t| t.replace("<P", &format!("<{EX}p")))
+        .collect()
+}
+
+/// A [`MIXED_PATHS`] shape (its index) from `subject` to `end`, as written; label and
+/// variable numbered `n` (`_:t<n>`, `?v<n>`).
+fn mixed_path(shape: usize, subject: &str, end: &str, n: u64) -> String {
+    template_tokens(MIXED_PATHS[shape].0)
+        .into_iter()
+        .map(|t| match t.as_str() {
+            "S" => subject.to_owned(),
+            "O" => end.to_owned(),
+            "L" => format!("_:t{n}"),
+            "V" => format!("?v{n}"),
+            _ => t,
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// `text` with every [`MIXED_PATHS`] occurrence in its named form (fresh `?k<n>` for the
+/// inner nodes, `?k_<label>` for a label), and the shapes found, in order; `None` if it has
+/// none.
+pub(crate) fn named_keys(text: &str) -> Option<(String, Vec<usize>)> {
+    let tokens: Vec<&str> = text.split_whitespace().collect();
+    let templates: Vec<(Vec<String>, Vec<String>)> = MIXED_PATHS
+        .iter()
+        .map(|(written, named)| (template_tokens(written), template_tokens(named)))
+        .collect();
+    let (mut out, mut shapes, mut fresh) = (Vec::new(), Vec::new(), 0);
+    let mut at = 0;
+    'tokens: while at < tokens.len() {
+        for (shape, (written, named)) in templates.iter().enumerate() {
+            let Some(window) = tokens.get(at..at + written.len()) else {
+                continue;
+            };
+            // The template's ends, label and variable; each the same token wherever it
+            // occurs, the label a blank node and the variable a variable.
+            let mut captured: Vec<(&str, &str)> = Vec::new();
+            let matches = written.iter().zip(window).all(|(t, &w)| match t.as_str() {
+                capture @ ("S" | "O" | "L" | "V") => {
+                    let kind_fits = match capture {
+                        "L" => w.starts_with("_:"),
+                        "V" => w.starts_with('?'),
+                        _ => true,
+                    };
+                    match captured.iter().find(|(c, _)| *c == capture) {
+                        Some((_, seen)) => *seen == w,
+                        None => {
+                            captured.push((capture, w));
+                            kind_fits
+                        }
+                    }
+                }
+                _ => t == w,
+            });
+            if !matches {
+                continue;
+            }
+            let get = |name: &str| captured.iter().find(|(c, _)| *c == name).unwrap().1;
+            for t in named {
+                out.push(match t.as_str() {
+                    "S" | "O" | "V" => get(t).to_owned(),
+                    "L" => format!("?k_{}", &get("L")[2..]),
+                    key if key.starts_with("?K") => {
+                        format!("?k{}", fresh + key[2..].parse::<usize>().unwrap())
+                    }
+                    _ => t.clone(),
+                });
+            }
+            fresh += 4;
+            shapes.push(shape);
+            at += written.len();
+            continue 'tokens;
+        }
+        out.push(tokens[at].to_owned());
+        at += 1;
+    }
+    (!shapes.is_empty()).then(|| (out.join(" "), shapes))
+}
+
+/// A [`MIXED_PATHS`] shape with random ends beside another input (or none), in either
+/// order: a union, OPTIONAL, VALUES (on a neighbour's variable or on the path's end),
+/// `GRAPH ?gr`, `GRAPH <g0>` or a subquery. Returns the part, the shape and the input's
+/// name.
+fn mixed_part(rng: &mut Rng) -> (String, usize, &'static str) {
+    let p = |rng: &mut Rng| format!("<{EX}p{}>", rng.below(4));
+    let shape = rng.below(MIXED_PATHS.len() as u64) as usize;
+    let n = rng.below(1_000_000);
+    let subject = match rng.below(4) {
+        0 => "?a".to_owned(),
+        1 => "?b".to_owned(),
+        2 => "?z".to_owned(),
+        _ => format!("<{EX}e{}>", rng.below(7)),
+    };
+    let end = match rng.below(3) {
+        0 => "?c".to_owned(),
+        1 => "?d".to_owned(),
+        _ => format!("<{EX}e{}>", rng.below(7)),
+    };
+    let path = mixed_path(shape, &subject, &end, n);
+    let (name, neighbour) = match rng.below(9) {
+        0 => (
+            "union",
+            format!("{{ ?a {} ?b }} UNION {{ ?a {} ?c }}", p(rng), p(rng)),
+        ),
+        1 => ("optional", format!("OPTIONAL {{ ?a {} ?c }}", p(rng))),
+        2 => (
+            "values",
+            format!(
+                "VALUES ?a {{ <{EX}e{}> <{EX}e{}> <{EX}e6> }}",
+                rng.below(6),
+                rng.below(6)
+            ),
+        ),
+        3 => (
+            "values-on-end",
+            format!(
+                "VALUES ?c {{ <{EX}e{}> <{EX}e{}> }}",
+                rng.below(6),
+                rng.below(6)
+            ),
+        ),
+        4 => (
+            "graph-variable",
+            format!("GRAPH ?gr {{ ?a {} ?b }}", p(rng)),
+        ),
+        5 => (
+            "graph-named",
+            format!("GRAPH <{EX}g0> {{ ?a {} ?c }}", p(rng)),
+        ),
+        6 => (
+            "subquery",
+            format!("{{ SELECT ?a WHERE {{ ?a {} ?b }} }}", p(rng)),
+        ),
+        _ => return (path, shape, "none"),
+    };
+    let part = match rng.below(2) {
+        0 => format!("{neighbour} {path}"),
+        _ => format!("{path} {neighbour}"),
+    };
+    (part, shape, name)
+}
+
 fn group_pattern(rng: &mut Rng, depth: u32) -> String {
+    group_pattern_in(rng, depth, PathShapes::Plain)
+}
+
+fn group_pattern_in(rng: &mut Rng, depth: u32, shapes: PathShapes) -> String {
     let mut parts = vec![bgp(rng)];
     for _ in 0..rng.below(3) {
         let part = match rng.below(if depth > 1 { 3 } else { 10 }) {
+            // With the mixed shapes, half the paths are one of them beside a union,
+            // OPTIONAL or VALUES input: a further draw, so the plain draws stay as they were.
+            8 | 9 if shapes == PathShapes::Mixed && rng.below(2) == 0 => mixed_part(rng).0,
             8 | 9 => {
                 // A property path, ends variables or constants (e6 is unknown to the store).
                 let path = rng.pick(&[
@@ -420,11 +620,14 @@ fn group_pattern(rng: &mut Rng, depth: u32) -> String {
             }
             0 | 1 => filter(rng),
             2 => bgp(rng),
-            3 => format!("OPTIONAL {{ {} }}", group_pattern(rng, depth + 1)),
+            3 => format!(
+                "OPTIONAL {{ {} }}",
+                group_pattern_in(rng, depth + 1, shapes)
+            ),
             4 => format!(
                 "{{ {} }} UNION {{ {} }}",
-                group_pattern(rng, depth + 1),
-                group_pattern(rng, depth + 1)
+                group_pattern_in(rng, depth + 1, shapes),
+                group_pattern_in(rng, depth + 1, shapes)
             ),
             5 => format!("MINUS {{ {} }}", bgp(rng)),
             _ => format!(
@@ -439,7 +642,12 @@ fn group_pattern(rng: &mut Rng, depth: u32) -> String {
 }
 
 pub(crate) fn random_query(rng: &mut Rng) -> (String, bool) {
-    let pattern = group_pattern(rng, 0);
+    random_query_in(rng, PathShapes::Plain)
+}
+
+/// [`random_query`] over a pattern of [`group_pattern_in`] with `shapes`.
+pub(crate) fn random_query_in(rng: &mut Rng, shapes: PathShapes) -> (String, bool) {
+    let pattern = group_pattern_in(rng, 0, shapes);
     if rng.below(8) == 0 {
         // LIMIT over one filtered pattern (the streamed scan); see `limited` below.
         return (
@@ -1044,26 +1252,8 @@ fn pushed_filters_equal_the_reference() {
 /// they are equal values: which of them comes out, or first, is open (see
 /// [`rows_up_to_equal_values`]).
 fn assert_same_rows(native: &[String], expected: &[String], context: &str) {
-    if native == expected {
+    if rows_agree(native, expected, context) {
         return;
-    }
-    if has_extremes(context) || context.contains("ORDER BY") {
-        let by_values = |rows: &[String]| -> Vec<String> {
-            let mut out: Vec<String> = rows
-                .iter()
-                .map(|row| {
-                    row.split('\t')
-                        .map(cell_by_value)
-                        .collect::<Vec<_>>()
-                        .join("\t")
-                })
-                .collect();
-            out.sort();
-            out
-        };
-        if by_values(native) == by_values(expected) {
-            return;
-        }
     }
     let only = |rows: &[String], other: &[String]| -> Vec<String> {
         let mut other = other.to_vec();
@@ -1089,6 +1279,31 @@ only reference: {:#?}",
         only(native, expected),
         only(expected, native)
     );
+}
+
+/// Whether two evaluations' rows agree: equal, or (when `context`, the query, has `MIN`,
+/// `MAX` or `ORDER BY`) equal with integers by value, as a multiset.
+fn rows_agree(native: &[String], expected: &[String], context: &str) -> bool {
+    if native == expected {
+        return true;
+    }
+    if has_extremes(context) || context.contains("ORDER BY") {
+        let by_values = |rows: &[String]| -> Vec<String> {
+            let mut out: Vec<String> = rows
+                .iter()
+                .map(|row| {
+                    row.split('\t')
+                        .map(cell_by_value)
+                        .collect::<Vec<_>>()
+                        .join("\t")
+                })
+                .collect();
+            out.sort();
+            out
+        };
+        return by_values(native) == by_values(expected);
+    }
+    false
 }
 
 /// A property path joined to a pattern that binds one of its ends is followed from those
@@ -1935,10 +2150,21 @@ fn computed_values_equal_the_reference() {
 /// set evaluation off. Returns the query and whether its results depend on the order of
 /// the rows (`GROUP_CONCAT`, `SAMPLE`).
 pub(crate) fn set_query(rng: &mut Rng) -> (String, bool) {
+    set_query_in(rng, PathShapes::Plain)
+}
+
+/// [`set_query`]; with the mixed shapes, a part may also be one of [`MIXED_PATHS`] beside a
+/// union, OPTIONAL or VALUES input (a further draw: the plain draws stay as they were).
+pub(crate) fn set_query_in(rng: &mut Rng, shapes: PathShapes) -> (String, bool) {
     let p = |rng: &mut Rng| format!("<{EX}p{}>", rng.below(4));
     let mut pattern = format!("?a {} ?b .", p(rng));
     for _ in 0..1 + rng.below(3) {
         let (p1, p2) = (p(rng), p(rng));
+        if shapes == PathShapes::Mixed && rng.below(2) == 0 {
+            pattern.push(' ');
+            pattern.push_str(&mixed_part(rng).0);
+            continue;
+        }
         pattern.push_str(&match rng.below(9) {
             0 | 1 => format!(" OPTIONAL {{ ?a {p1} ?c }}"),
             2 => format!(" OPTIONAL {{ ?a {p1} ?d }}"),
@@ -2122,6 +2348,709 @@ fn duplicate_insensitive_queries_equal_both_evaluations() {
     }
     assert!(
         covered(checked, with_solutions),
+        "only {with_solutions} of {checked} queries have solutions"
+    );
+}
+
+/// A query of [`mixed_sequence_paths_equal_three_evaluations`] and how its rows compare.
+#[derive(Clone)]
+struct Drawn {
+    text: String,
+    /// The generator; for [`mixed_query`], with its shape, neighbour and consumer.
+    source: String,
+    /// ORDER BY covers every projected variable: the rows compare as sequences.
+    ordered: bool,
+    /// `GROUP_CONCAT` or `SAMPLE`: compared with the as-written evaluation only.
+    order_dependent: bool,
+    /// `REDUCED`: any count of each row between one and all, so compared as sets.
+    reduced: bool,
+}
+
+/// A group of [`mixed_part`] (after `?a <p> ?b` in half the cases, nested in a quarter)
+/// under one consumer: `DISTINCT` (projected, with the path's end, and `*`), `REDUCED`,
+/// `ORDER BY`, `GROUP BY` without aggregates and with `COUNT(DISTINCT)`, `MIN` or
+/// `COUNT(*)`, `ASK`, `MINUS`, `FILTER (NOT) EXISTS` sharing `?a` with the outer row, a
+/// subquery (plain, `DISTINCT`, grouped), an `OPTIONAL` under `DISTINCT`, a query-level
+/// `VALUES`, `GRAPH ?gr` (around the group, or a `DISTINCT` subquery), `GRAPH <g0>` around
+/// a `DISTINCT` subquery, `FROM <g0>`, or none.
+fn mixed_query(rng: &mut Rng) -> Drawn {
+    let p = format!("<{EX}p{}>", rng.below(4));
+    let (part, shape, neighbour) = mixed_part(rng);
+    let group = match rng.below(2) {
+        0 => format!("?a {p} ?b . {part}"),
+        _ => part,
+    };
+    // A nested group: `{ { … } }` as the whole pattern.
+    let nested = rng.below(4) == 0;
+    let group = match nested {
+        true => format!("{{ {{ {group} }} }}"),
+        false => group,
+    };
+    let q = format!("<{EX}p{}>", rng.below(4));
+    let (consumer, text) = match rng.below(25) {
+        0 => (
+            "distinct",
+            format!("SELECT DISTINCT ?a WHERE {{ {group} }}"),
+        ),
+        1 => (
+            "distinct-star",
+            format!("SELECT DISTINCT * WHERE {{ {group} }}"),
+        ),
+        2 => ("reduced", format!("SELECT REDUCED ?a WHERE {{ {group} }}")),
+        3 => (
+            "order-by",
+            format!("SELECT ?a ?c WHERE {{ {group} }} ORDER BY ?a ?c"),
+        ),
+        4 => (
+            "distinct-order-by",
+            format!("SELECT DISTINCT ?a ?c WHERE {{ {group} }} ORDER BY ?c DESC(?a)"),
+        ),
+        5 => (
+            "group-by",
+            format!("SELECT ?a WHERE {{ {group} }} GROUP BY ?a"),
+        ),
+        6 => (
+            "count-distinct",
+            format!("SELECT ?a (COUNT(DISTINCT ?c) AS ?n) WHERE {{ {group} }} GROUP BY ?a"),
+        ),
+        7 => (
+            "min",
+            format!("SELECT ?a (MIN(?c) AS ?n) WHERE {{ {group} }} GROUP BY ?a"),
+        ),
+        8 => (
+            "count-distinct-one-group",
+            format!("SELECT (COUNT(DISTINCT ?a) AS ?n) WHERE {{ {group} }}"),
+        ),
+        9 => (
+            "count-star",
+            format!("SELECT ?a (COUNT(*) AS ?n) WHERE {{ {group} }} GROUP BY ?a"),
+        ),
+        10 => ("ask", format!("ASK {{ {group} }}")),
+        11 => (
+            "minus",
+            format!("SELECT * WHERE {{ ?a {q} ?b MINUS {{ {group} }} }}"),
+        ),
+        12 => (
+            "exists",
+            format!("SELECT * WHERE {{ ?a {q} ?b FILTER EXISTS {{ {group} }} }}"),
+        ),
+        13 => (
+            "not-exists",
+            format!("SELECT * WHERE {{ ?a {q} ?b FILTER NOT EXISTS {{ {group} }} }}"),
+        ),
+        14 => (
+            "subquery-distinct",
+            format!("SELECT * WHERE {{ ?a {q} ?b {{ SELECT DISTINCT ?a WHERE {{ {group} }} }} }}"),
+        ),
+        15 => (
+            "subquery",
+            format!("SELECT * WHERE {{ ?a {q} ?b {{ SELECT ?a WHERE {{ {group} }} }} }}"),
+        ),
+        16 => (
+            "optional-under-distinct",
+            format!("SELECT DISTINCT ?a ?c WHERE {{ ?a {q} ?b OPTIONAL {{ {group} }} }}"),
+        ),
+        17 => (
+            "distinct-with-end",
+            format!("SELECT DISTINCT ?a ?c WHERE {{ {group} }}"),
+        ),
+        18 => (
+            "query-values",
+            format!(
+                "SELECT DISTINCT ?a WHERE {{ {group} }} VALUES ?a {{ <{EX}e{}> <{EX}e{}> }}",
+                rng.below(6),
+                rng.below(6)
+            ),
+        ),
+        19 => (
+            "graph-variable",
+            format!("SELECT DISTINCT ?gr ?a WHERE {{ GRAPH ?gr {{ {group} }} }}"),
+        ),
+        20 => (
+            "graph-variable-subquery-distinct",
+            format!(
+                "SELECT ?gr ?a WHERE {{ GRAPH ?gr {{ SELECT DISTINCT ?a WHERE {{ {group} }} }} }}"
+            ),
+        ),
+        21 => (
+            "graph-named-subquery-distinct",
+            format!(
+                "SELECT ?a WHERE {{ GRAPH <{EX}g0> {{ SELECT DISTINCT ?a WHERE {{ {group} }} }} }}"
+            ),
+        ),
+        22 => (
+            "from-distinct",
+            format!("SELECT DISTINCT ?a FROM <{EX}g0> WHERE {{ {group} }}"),
+        ),
+        23 => (
+            "subquery-grouped",
+            format!(
+                "SELECT * WHERE {{ ?a {q} ?b {{ SELECT ?a WHERE {{ {group} }} GROUP BY ?a }} }}"
+            ),
+        ),
+        _ => ("plain", format!("SELECT * WHERE {{ {group} }}")),
+    };
+    Drawn {
+        text,
+        source: format!(
+            "mixed_query | {} | {neighbour}{} | {consumer}",
+            MIXED_PATHS[shape].0,
+            if nested { " (nested)" } else { "" }
+        ),
+        ordered: consumer.ends_with("order-by"),
+        order_dependent: false,
+        reduced: consumer == "reduced",
+    }
+}
+
+/// `?a <q> ?b OPTIONAL { … }` around a group of [`mixed_part`] (after `?a <p> ?c` in half
+/// the cases), under `DISTINCT`, `REDUCED`, `GROUP BY` without aggregates and with
+/// `COUNT(DISTINCT)` or `MIN`, `COUNT(DISTINCT)` over one group, `ASK`, `FILTER EXISTS`
+/// sharing `?a` with the outer row, a `DISTINCT` subquery, or a plain subquery.
+fn optional_query(rng: &mut Rng) -> Drawn {
+    let p = format!("<{EX}p{}>", rng.below(4));
+    let q = format!("<{EX}p{}>", rng.below(4));
+    let (part, shape, neighbour) = mixed_part(rng);
+    let inner = match rng.below(2) {
+        0 => format!("?a {p} ?c . {part}"),
+        _ => part,
+    };
+    let group = format!("?a {q} ?b OPTIONAL {{ {inner} }}");
+    let r = format!("<{EX}p{}>", rng.below(4));
+    let (consumer, text) = match rng.below(10) {
+        0 => (
+            "distinct",
+            format!("SELECT DISTINCT ?a ?c WHERE {{ {group} }}"),
+        ),
+        1 => (
+            "reduced",
+            format!("SELECT REDUCED ?a ?c WHERE {{ {group} }}"),
+        ),
+        2 => (
+            "group-by",
+            format!("SELECT ?a WHERE {{ {group} }} GROUP BY ?a"),
+        ),
+        3 => (
+            "count-distinct",
+            format!("SELECT ?a (COUNT(DISTINCT ?c) AS ?n) WHERE {{ {group} }} GROUP BY ?a"),
+        ),
+        4 => (
+            "min",
+            format!("SELECT ?a (MIN(?c) AS ?n) WHERE {{ {group} }} GROUP BY ?a"),
+        ),
+        5 => (
+            "count-distinct-one-group",
+            format!("SELECT (COUNT(DISTINCT ?c) AS ?n) WHERE {{ {group} }}"),
+        ),
+        6 => ("ask", format!("ASK {{ {group} }}")),
+        7 => (
+            "exists",
+            format!("SELECT * WHERE {{ ?a {r} ?d FILTER EXISTS {{ {group} }} }}"),
+        ),
+        8 => (
+            "subquery-distinct",
+            format!(
+                "SELECT * WHERE {{ ?a {r} ?d {{ SELECT DISTINCT ?a ?c WHERE {{ {group} }} }} }}"
+            ),
+        ),
+        _ => (
+            "subquery",
+            format!("SELECT * WHERE {{ ?a {r} ?d {{ SELECT ?a ?c WHERE {{ {group} }} }} }}"),
+        ),
+    };
+    Drawn {
+        text,
+        source: format!(
+            "optional_query | {} | {neighbour} | {consumer}",
+            MIXED_PATHS[shape].0
+        ),
+        ordered: false,
+        order_dependent: false,
+        reduced: consumer == "reduced",
+    }
+}
+
+/// One evaluation's rows, or its error (a failed evaluation, a failed row, or a panic).
+type Rows = Result<Vec<String>, String>;
+
+/// Whether two evaluations agree: [`rows_agree`], or both fail.
+fn answers_agree(a: &Rows, b: &Rows, text: &str) -> bool {
+    match (a, b) {
+        (Ok(a), Ok(b)) => rows_agree(a, b, text),
+        (Err(_), Err(_)) => true,
+        _ => false,
+    }
+}
+
+/// The rows of one query evaluated natively, as written, and by the reference evaluator.
+struct Answers {
+    native: Rows,
+    as_written: Rows,
+    /// `None` for order-dependent results.
+    reference: Option<Rows>,
+}
+
+impl Answers {
+    fn agree(&self, text: &str) -> bool {
+        answers_agree(&self.native, &self.as_written, text)
+            && self.reference.as_ref().is_none_or(|reference| {
+                answers_agree(&self.native, reference, text)
+                    && answers_agree(&self.as_written, reference, text)
+            })
+    }
+
+    /// Every evaluation failed.
+    fn all_fail(&self) -> bool {
+        self.native.is_err()
+            && self.as_written.is_err()
+            && self.reference.as_ref().is_none_or(Result::is_err)
+    }
+
+    /// The evaluation whose rows differ from the two others' (which agree).
+    fn odd(&self, text: &str) -> &'static str {
+        let Some(reference) = &self.reference else {
+            return "native or as-written";
+        };
+        match (
+            answers_agree(&self.native, &self.as_written, text),
+            answers_agree(&self.native, reference, text),
+            answers_agree(&self.as_written, reference, text),
+        ) {
+            (false, false, true) => "native",
+            (false, true, false) => "as-written",
+            (true, false, false) => "reference",
+            (true, true, true) => "none",
+            _ => "all three",
+        }
+    }
+}
+
+/// `f`'s rows, with a panic as its error.
+fn caught(f: impl FnOnce() -> Rows) -> Rows {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).unwrap_or_else(|panic| {
+        Err(panic
+            .downcast_ref::<String>()
+            .cloned()
+            .or_else(|| panic.downcast_ref::<&str>().map(|s| (*s).to_owned()))
+            .unwrap_or_default())
+    })
+}
+
+/// `drawn`'s three answers under `setting`, each evaluation on its own (one's error doesn't
+/// hide the others').
+fn three_answers(
+    snapshot: &nrese_engine::Snapshot,
+    query: &nrese_sparql_syntax::Query,
+    drawn: &Drawn,
+    setting: Setting,
+) -> Answers {
+    let options = setting.options();
+    let as_written = QueryOptions {
+        as_written: true,
+        ..options.clone()
+    };
+    let open = has_extremes(&drawn.text);
+    // With `NRESE_DIFF_TRACE`, each evaluation is named before it starts (to find one that
+    // doesn't end).
+    let trace = |what: &str| {
+        if std::env::var_os("NRESE_DIFF_TRACE").is_some() {
+            eprintln!("EVAL {what}: {}", drawn.text);
+        }
+    };
+    let shaped = |rows: Rows| -> Rows {
+        let mut rows = rows?;
+        if drawn.order_dependent {
+            let samples = sample_columns(&drawn.text, &variables(snapshot, query));
+            rows = concatenations_sorted(&without_columns(&rows, &samples), '|');
+        }
+        if drawn.reduced {
+            // Unordered rows are sorted: equal rows are neighbours.
+            rows.dedup();
+        }
+        Ok(rows)
+    };
+    trace("native");
+    let native = shaped(caught(|| {
+        let results = evaluate_query(snapshot, query, &options).map_err(|e| e.to_string())?;
+        Ok(rows_up_to_equal_values(results, drawn.ordered, open))
+    }));
+    trace("as written");
+    let plain = shaped(caught(|| {
+        let results = evaluate_query(snapshot, query, &as_written).map_err(|e| e.to_string())?;
+        Ok(rows_up_to_equal_values(results, drawn.ordered, open))
+    }));
+    let expected = (!drawn.order_dependent && setting.reference_judges()).then(|| {
+        trace("reference");
+        shaped(caught(|| {
+            let results = reference(snapshot, query, &options).map_err(|e| e.to_string())?;
+            Ok(rows_up_to_equal_values(results, drawn.ordered, open))
+        }))
+    });
+    Answers {
+        native,
+        as_written: plain,
+        reference: expected,
+    }
+}
+
+/// [`listed`], or the error.
+fn listed_or_error(label: &str, rows: &Rows) -> String {
+    match rows {
+        Ok(rows) => listed(label, rows),
+        Err(e) => format!("{label} (error): {}\n", e.replace('\n', " ")),
+    }
+}
+
+/// Up to 40 rows, one per line, after their count.
+fn listed(label: &str, rows: &[String]) -> String {
+    let mut out = format!("{label} ({} rows):\n", rows.len());
+    for row in rows.iter().take(40) {
+        out.push_str(&format!("  {row}\n"));
+    }
+    out
+}
+
+const GEO: &str = "http://www.opengis.net/ont/geosparql#";
+
+/// What a dataset of [`mixed_differential`] holds and is read with, besides its random
+/// statements.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Setting {
+    /// The defaults.
+    Plain,
+    /// The default graph is the merge of all graphs (`union_default_graph`).
+    MergedDefaultGraph,
+    /// `<p0>` and `<p1>` are GeoSPARQL's `sfWithin` and `sfContains`, in the data and in the
+    /// queries, and six subjects have geometries (polygons and points): the relations are
+    /// the stated ones and, by default, those computed from the geometries. The reference
+    /// evaluator reads the stated ones only, so the native evaluation is compared with the
+    /// as-written one.
+    Spatial,
+    /// [`Setting::Spatial`] with `geosparql_stated_only`: all three compared.
+    SpatialStatedOnly,
+    /// Two identity classes, the data closed under `owl:sameAs` (every fact replicated over
+    /// each class, the `sameAs` relation complete), read with `equality_closed`.
+    SameAs,
+}
+
+impl Setting {
+    fn options(self) -> QueryOptions {
+        let mut options = QueryOptions::default();
+        match self {
+            Setting::MergedDefaultGraph => options.union_default_graph = true,
+            Setting::SpatialStatedOnly => options.geosparql_stated_only = true,
+            Setting::SameAs => options.equality_closed = true,
+            Setting::Plain | Setting::Spatial => {}
+        }
+        options
+    }
+
+    fn reference_judges(self) -> bool {
+        self != Setting::Spatial
+    }
+
+    /// `text` as this setting's queries write it.
+    fn text(self, text: &str) -> String {
+        match self {
+            Setting::Spatial | Setting::SpatialStatedOnly => text
+                .replace(&format!("<{EX}p0>"), &format!("<{GEO}sfWithin>"))
+                .replace(&format!("<{EX}p1>"), &format!("<{GEO}sfContains>")),
+            _ => text.to_owned(),
+        }
+    }
+
+    /// `quads` with what this setting adds to them.
+    fn data(self, quads: Vec<Quad>, rng: &mut Rng) -> Vec<Quad> {
+        let local = |subject: &nrese_rdf::NamedOrBlankNode| match subject {
+            nrese_rdf::NamedOrBlankNode::NamedNode(n) => {
+                n.as_str().strip_prefix(EX).map(str::to_owned)
+            }
+            _ => None,
+        };
+        match self {
+            Setting::Plain | Setting::MergedDefaultGraph => quads,
+            Setting::Spatial | Setting::SpatialStatedOnly => {
+                let geo = |name: &str| NamedNode::new_unchecked(format!("{GEO}{name}"));
+                let mut out: Vec<Quad> = quads
+                    .into_iter()
+                    .map(|q| {
+                        let predicate = match q.predicate.as_str().strip_prefix(EX) {
+                            Some("p0") => geo("sfWithin"),
+                            Some("p1") => geo("sfContains"),
+                            _ => q.predicate,
+                        };
+                        Quad::new(q.subject, predicate, q.object, q.graph_name)
+                    })
+                    .collect();
+                // `e0` and `e1` polygons (squares of side 1 to 3), `e2` to `e5` points.
+                for e in 0..6 {
+                    let (x, y) = (rng.below(4), rng.below(4));
+                    let wkt = match e {
+                        0 | 1 => {
+                            let s = 1 + rng.below(3);
+                            let (x1, y1) = (x + s, y + s);
+                            format!("POLYGON(({x} {y}, {x1} {y}, {x1} {y1}, {x} {y1}, {x} {y}))")
+                        }
+                        _ => format!("POINT({x}.5 {y}.5)"),
+                    };
+                    out.push(Quad::new(
+                        ex(&format!("e{e}")),
+                        geo("asWKT"),
+                        Literal::new_typed_literal(wkt, geo("wktLiteral")),
+                        GraphName::DefaultGraph,
+                    ));
+                }
+                out
+            }
+            Setting::SameAs => {
+                const CLASSES: [&[&str]; 2] = [&["e0", "e1"], &["e2", "e3"]];
+                let class = |name: Option<String>| -> Option<&'static [&'static str]> {
+                    let name = name?;
+                    CLASSES.iter().copied().find(|c| c.contains(&name.as_str()))
+                };
+                let mut out: Vec<Quad> = Vec::new();
+                for q in quads {
+                    let subjects: Vec<nrese_rdf::NamedOrBlankNode> = match class(local(&q.subject))
+                    {
+                        Some(c) => c.iter().map(|n| ex(n).into()).collect(),
+                        None => vec![q.subject.clone()],
+                    };
+                    let object_name = match &q.object {
+                        Term::NamedNode(n) => n.as_str().strip_prefix(EX).map(str::to_owned),
+                        _ => None,
+                    };
+                    let objects: Vec<Term> = match class(object_name) {
+                        Some(c) => c.iter().map(|n| ex(n).into()).collect(),
+                        None => vec![q.object.clone()],
+                    };
+                    for s in &subjects {
+                        for o in &objects {
+                            out.push(Quad::new(
+                                s.clone(),
+                                q.predicate.clone(),
+                                o.clone(),
+                                q.graph_name.clone(),
+                            ));
+                        }
+                    }
+                }
+                let same_as = NamedNode::new_unchecked("http://www.w3.org/2002/07/owl#sameAs");
+                for c in CLASSES {
+                    for a in c {
+                        for b in c {
+                            out.push(Quad::new(
+                                ex(a),
+                                same_as.clone(),
+                                ex(b),
+                                GraphName::DefaultGraph,
+                            ));
+                        }
+                    }
+                }
+                out
+            }
+        }
+    }
+}
+
+/// [`MIXED_PATHS`] (sequences mixing a plain and a complex step, blank-node property lists,
+/// labels across a path, `FILTER` or `BIND`; constant and variable ends) beside the inputs
+/// of [`mixed_part`] and under every consumer of [`mixed_query`], over data spread across
+/// the default graph and two named graphs: the native evaluation, the as-written one and the
+/// reference evaluator's give the same rows, or all three fail. Queries come from
+/// [`random_query_in`] and [`set_query_in`] with the mixed shapes, from [`mixed_query`], and
+/// from [`optional_query`] (the group under OPTIONAL).
+#[test]
+fn mixed_sequence_paths_equal_three_evaluations() {
+    mixed_differential(20_261_208, &[Setting::Plain]);
+}
+
+/// [`mixed_sequence_paths_equal_three_evaluations`] over data and options that change how a
+/// pattern is answered ([`Setting`]): GeoSPARQL relations computed from geometries (twice as
+/// often as the others) and stated only, the merged default graph, and data closed under
+/// `owl:sameAs`.
+#[test]
+fn mixed_sequence_paths_under_store_settings_equal_as_written() {
+    mixed_differential(
+        20_261_209,
+        &[
+            Setting::Spatial,
+            Setting::MergedDefaultGraph,
+            Setting::Spatial,
+            Setting::SameAs,
+            Setting::SpatialStatedOnly,
+        ],
+    );
+}
+
+/// The mixed differential from `base` (varied by `NRESE_FUZZ_SEED`), its datasets taking
+/// `settings` in turn. Every disagreement is collected before the test fails. With
+/// `NRESE_DIFF_COLLECT=<dir>`, each is written to `<dir>/seed<S>.txt` with the three
+/// answers, and the three answers of the same query with the paths' inner nodes named
+/// ([`named_keys`]); its dataset to `<dir>/seed<S>-d<N>.nq`.
+fn mixed_differential(base: u64, settings: &[Setting]) {
+    let mut rng = Rng::seeded(base);
+    let collect = std::env::var_os("NRESE_DIFF_COLLECT").map(PathBuf::from);
+    let seed = std::env::var("NRESE_FUZZ_SEED").unwrap_or_default();
+    let (mut checked, mut with_solutions, mut fallbacks, mut all_fail) = (0, 0, 0, 0);
+    let mut failures: Vec<String> = Vec::new();
+    let mut records = String::new();
+    for dataset_case in 0..cases(20, 60) {
+        let setting = settings[dataset_case % settings.len()];
+        // Half the statements in the default graph, a quarter in each of `<g0>` and `<g1>`.
+        let quads: Vec<Quad> = random_dataset(&mut rng)
+            .into_iter()
+            .map(|q| match rng.below(4) {
+                0 | 1 => q,
+                g => Quad::new(
+                    q.subject,
+                    q.predicate,
+                    q.object,
+                    GraphName::NamedNode(ex(&format!("g{}", g - 2))),
+                ),
+            })
+            .collect();
+        let quads = setting.data(quads, &mut rng);
+        let engine = Engine::new(EngineConfig::default()).unwrap();
+        let mut tx = engine.transaction();
+        for quad in &quads {
+            tx.insert(quad.as_ref());
+        }
+        tx.commit().unwrap();
+        let snapshot = engine.snapshot();
+        let mut dataset_written = false;
+        if std::env::var_os("NRESE_DIFF_TRACE").is_some() {
+            eprintln!("DATASET {dataset_case}");
+            for quad in &quads {
+                eprintln!("  {quad} .");
+            }
+        }
+        for query_case in 0..60 {
+            let drawn = match rng.below(6) {
+                0 => {
+                    let (text, ordered) = random_query_in(&mut rng, PathShapes::Mixed);
+                    Drawn {
+                        text,
+                        source: "random_query".to_owned(),
+                        ordered,
+                        order_dependent: false,
+                        reduced: false,
+                    }
+                }
+                1 => {
+                    let (text, order_dependent) = set_query_in(&mut rng, PathShapes::Mixed);
+                    Drawn {
+                        text,
+                        source: "set_query".to_owned(),
+                        ordered: false,
+                        order_dependent,
+                        reduced: false,
+                    }
+                }
+                2 | 3 => mixed_query(&mut rng),
+                _ => optional_query(&mut rng),
+            };
+            // The named form is found in the generator's words, then both are put in the
+            // setting's.
+            let named = named_keys(&drawn.text);
+            let drawn = Drawn {
+                text: setting.text(&drawn.text),
+                ..drawn
+            };
+            // LIMIT without ORDER BY may give any of the rows (one filtered triple, no
+            // path): the random test checks those.
+            if limited(&drawn.text).is_some() {
+                continue;
+            }
+            let query = match SparqlParser::new().parse_query(&drawn.text) {
+                Ok(query) => query,
+                Err(e) => {
+                    eprintln!("PARSE FAILURE seed {seed}: {e}: {}", drawn.text);
+                    failures.push(format!("does not parse ({e}): {}", drawn.text));
+                    continue;
+                }
+            };
+            if !runs_natively(&query) {
+                fallbacks += 1;
+                continue;
+            }
+            checked += 1;
+            let answers = three_answers(&snapshot, &query, &drawn, setting);
+            with_solutions += usize::from(answers.native.as_ref().is_ok_and(|r| !r.is_empty()));
+            if answers.agree(&drawn.text) {
+                all_fail += usize::from(answers.all_fail());
+                continue;
+            }
+            let context = format!("seed {seed}, dataset {dataset_case}, query {query_case}");
+            failures.push(format!("{context}: {}", drawn.text));
+            let Some(dir) = &collect else {
+                continue;
+            };
+            if !dataset_written {
+                let text: String = quads.iter().map(|q| format!("{q} .\n")).collect();
+                std::fs::create_dir_all(dir).unwrap();
+                std::fs::write(dir.join(format!("seed{seed}-d{dataset_case}.nq")), text).unwrap();
+                dataset_written = true;
+            }
+            let (named, shapes, verdict) = match named {
+                None => (String::new(), Vec::new(), "no mixed path".to_owned()),
+                Some((named, shapes)) => {
+                    let named = setting.text(&named);
+                    let verdict = match SparqlParser::new().parse_query(&named) {
+                        Err(e) => format!("does not parse: {e}"),
+                        Ok(query) if !runs_natively(&query) => "not native".to_owned(),
+                        Ok(query) => {
+                            let renamed = Drawn {
+                                text: named.clone(),
+                                ..drawn.clone()
+                            };
+                            let a = three_answers(&snapshot, &query, &renamed, setting);
+                            match a.agree(&named) {
+                                true => "agree".to_owned(),
+                                false => format!("disagree, {} differs", a.odd(&named)),
+                            }
+                        }
+                    };
+                    (named, shapes, verdict)
+                }
+            };
+            let shapes: Vec<&str> = shapes.iter().map(|&s| MIXED_PATHS[s].0).collect();
+            records.push_str(&format!(
+                "=== {context}\nsetting: {setting:?}\nsource: {}\nshapes: {}\nquery: {}\nnamed: {named}\nnamed verdict: {verdict}\n",
+                drawn.source,
+                shapes.join(" ; "),
+                drawn.text,
+            ));
+            records.push_str(&format!("differs: {}\n", answers.odd(&drawn.text)));
+            records.push_str(&listed_or_error("native", &answers.native));
+            records.push_str(&listed_or_error("as written", &answers.as_written));
+            match &answers.reference {
+                Some(r) => records.push_str(&listed_or_error("reference", r)),
+                None => records.push_str("reference: not compared\n"),
+            }
+        }
+    }
+    let summary = format!(
+        "SUMMARY seed {seed}: {checked} checked, {with_solutions} with solutions, {all_fail} fail in all three, {fallbacks} not native, {} disagree",
+        failures.len()
+    );
+    eprintln!("{summary}");
+    if let Some(dir) = &collect {
+        std::fs::create_dir_all(dir).unwrap();
+        std::fs::write(
+            dir.join(format!("seed{seed}.txt")),
+            format!("{summary}\n{records}"),
+        )
+        .unwrap();
+    }
+    assert!(
+        failures.is_empty(),
+        "{} of {checked} queries disagree, e.g. {:#?}",
+        failures.len(),
+        &failures[..failures.len().min(3)]
+    );
+    assert!(
+        with_solutions * 4 > checked,
         "only {with_solutions} of {checked} queries have solutions"
     );
 }

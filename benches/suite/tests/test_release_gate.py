@@ -242,7 +242,12 @@ def report(side, n, records, options=None):
             "binaries": binaries, "binaries_finished": copy.deepcopy(binaries), "machine": MACHINE,
             "instance": {"built": f"/gate/bin-{side}", "inode": n},
             "runtime": "native", "prepared": {"manifest_sha256": "p" * 64, "files": 3, "changed": []},
-            "options": options or {"prepared": True, "routes": True, "empty_queries": False}}
+            "options": options or {"prepared": True, "routes": True, "empty_queries": False},
+            "watch": dict(QUIET)}
+
+
+# A block's watch as fast.py block records it in every pass (benches/fast/README.md, `watch`).
+QUIET = {"verdict": "quiet", "watcher": 2, "scope": "block", "samples": 30, "unowned_share": 0.0}
 
 
 def passes(records_of=None, blocks=2, layouts=None, sides=SIDES, order_of=None):
@@ -434,6 +439,72 @@ class NothingTimed(unittest.TestCase):
         passed, text = gate_module.verdict([earlier], Rounds.W3C, Rounds.GUARDS)
         self.assertFalse(passed)
         self.assertIn("nothing timed", text)
+
+
+class Watched(unittest.TestCase):
+    """Spec (timing-guard proposal §1, the master's word of 8 Dec 2026, 1 a and 2 a): a timed pass
+    counts only if its own record says it was watched and found quiet. A disturbed block is never
+    part of a verdict, all its sides together, a repeat disturbed again included; a pass without a
+    watch reads unwatched; either blocks the round. A gate pass from before the record has its
+    block's quiet-block-<n>.json beside it (watcher version 1), which counts as its watch."""
+
+    def report(self, ps: list[dict], sidecars: dict[int, dict] | None = None) -> tuple[int, dict, str]:
+        """`release_gate.py report` over the passes `ps` (and the blocks' sidecars), as the gate runs it."""
+        family = run_gate(passes())["family"]
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp) / "passes"
+            directory.mkdir()
+            for p in ps:
+                (directory / p["path"]).write_text(json.dumps(p["report"]), encoding="utf-8")
+            for n, v in (sidecars or {}).items():
+                (directory / f"quiet-block-{n}.json").write_text(json.dumps(v), encoding="utf-8")
+            return NothingTimed.report(self, Path(tmp), family)
+
+    @staticmethod
+    def watching(ps: list[dict], watch_of) -> list[dict]:
+        """The passes with each block's watch `watch_of(block)` (None: no watch record)."""
+        for p in ps:
+            p["report"].pop("watch", None)
+            if (w := watch_of(p["report"]["block"])) is not None:
+                p["report"]["watch"] = w
+        return ps
+
+    def test_a_pass_with_no_watch_and_no_sidecar_reads_unwatched_and_the_gate_does_not_pass(self):
+        code, summary, text = self.report(self.watching(passes(), lambda b: None))
+        self.assertFalse(summary["passed"], text)
+        self.assertNotEqual(code, 0)
+        self.assertTrue(any("unwatched" in e for e in summary["errors"]), summary["errors"])
+
+    def test_a_disturbed_block_is_left_out_on_all_sides_and_too_few_blocks_read_disturbed_rerun(self):
+        disturbed = {**QUIET, "verdict": "disturbed", "unowned_share": 0.4}
+        ps = self.watching(passes(blocks=3), lambda b: disturbed if b == 2 else dict(QUIET))
+        code, summary, text = self.report(copy.deepcopy(ps))
+        self.assertFalse(summary["passed"], text)
+        self.assertNotEqual(code, 0)
+        kept, reading = gate_module.watched(ps)
+        self.assertEqual(sorted({(p["report"]["block"], p["side"]) for p in kept}),
+                         [(b, s) for b in (1, 3) for s in sorted(SIDES)])
+        self.assertEqual(reading["verdict"], "disturbed: rerun")
+        self.assertTrue(any("disturbed: rerun" in e for e in summary["errors"]), summary["errors"])
+
+    def test_a_repeat_disturbed_again_is_left_out_too(self):
+        """benches/PROTOCOL.md kept it (since 20 Oct 2026) and only listed it; since 8 Dec 2026 a
+        disturbed block is never part of a verdict."""
+        disturbed = {**QUIET, "verdict": "disturbed", "unowned_share": 0.4}
+        ps = self.watching(passes(), lambda b: disturbed if b == 2 else dict(QUIET))
+        code, summary, text = self.report(ps, {1: dict(QUIET), 2: {**disturbed, "repeat": True}})
+        self.assertFalse(summary["passed"], text)
+        self.assertNotEqual(code, 0)
+
+    def test_a_version_1_sidecar_keeps_an_old_watched_pass_watched(self):
+        """An old gate pass has no `watch`; its block's sidecar (release-gate.sh's watcher, version 1)
+        is its watch: quiet with samples, the round stands; one that took no sample is unwatched."""
+        v1 = {"verdict": "quiet", "samples": 30, "unowned_share": 0.0, "stopped": 0, "paused": 0}
+        for case, second, stands in (("both blocks watched", v1, True),
+                                     ("block 2 took no sample", {**v1, "samples": 0}, False)):
+            with self.subTest(case):
+                code, summary, text = self.report(self.watching(passes(), lambda b: None), {1: v1, 2: second})
+                self.assertEqual((summary["passed"], code == 0), (stands, stands), text)
 
 
 class Layouts(unittest.TestCase):
@@ -2395,7 +2466,8 @@ case " $* " in
     n=0; out=; sides=()
     while [ $# -gt 0 ]; do case $1 in --block) n=$2 ;; --out) out=$2 ;; --side) sides+=("${{2%%:*}}") ;; esac; shift; done
     per=$(( 2 * ${{#sides[@]}} ))
-    for k in $(seq 1 $per); do echo '{{"finished_ns": 1}}' > "$out/pass-$(( per * (n - 1) + k ))-x$k.json"; done ;;
+    for k in $(seq 1 $per); do echo '{{"finished_ns": 1}}' > "$out/pass-$(( per * (n - 1) + k ))-x$k.json"; done
+    echo '{{"verdict": "unwatched", "why": "GATE_QUIET=0"}}' > "$out/quiet-block-$n.json" ;;  # as fast.py's watch
   *) exec "{Path(python).as_posix()}" "$@" ;;
 esac
 """, encoding="utf-8", newline="\n")
@@ -2616,10 +2688,12 @@ printf "no linker" > "$d/release/other"; lld_of "$d" 2>/dev/null || echo not-lld
     @unittest.skipUnless(sys.platform.startswith("linux"), "the watcher watches /proc (Linux)")
     def test_a_blocks_attempts_from_every_crash_point_one_repeat_at_most_a_verdict_before_acceptance(self):
         """A disturbed block is left out of the statistics, both
-        sides, and repeated once; a disturbed repeat is kept and listed. A restart
+        sides, and repeated once; a disturbed repeat is accepted here, marked, and left out by the
+        report (since 8 Dec 2026). The verdicts are fast.py block's (faked). A restart
         accepted a disturbed block, or ran a third attempt. One table over the states a crash leaves
         a block in: what the restarted step runs and keeps. git, the watcher and fast.py are faked
         (the watcher's --resume is the real one); no repository is touched."""
+        import hashlib
         import shutil
         import subprocess
         bash, python = shutil.which("bash"), sys.executable  # as above: this test's own interpreter
@@ -2643,13 +2717,20 @@ printf "no linker" > "$d/release/other"; lld_of "$d" 2>/dev/null || echo not-lld
             "an archival move that fails: no repeat":
                 ("1:ran", {**complete, "quiet-block-1.json": disturbed}, None, ["quiet"], (2, 0, 4, 0, "1:archiving", None),
                  ("mv", "disturbed-pass")),
+            # Spec (timing-guard review r1, S4): a harness whose fast.py doesn't watch its blocks would
+            # time the whole block and then fail for want of a verdict: refused before anything runs.
+            "a harness from before the timing guard: refused, nothing run":
+                (None, {}, None, ["quiet"], (2, 0, 0, 0, None, None), ("old harness", "")),
+            # Spec (r2, S4): the capability is quiet-watch.py's WATCH_VERSION, not a text in fast.py.
+            "a harness whose fast.py names the watch only in a comment: refused, nothing run":
+                (None, {}, None, ["quiet"], (2, 0, 0, 0, None, None), ("old harness", '# with watched("block")')),
         }
         rows = [
             ("fresh, quiet", None, {}, None, ["quiet"], (0, 1, 4, 0, "1:accepted", None)),
             ("fresh, disturbed then quiet", None, {}, None, ["disturbed", "quiet"],
              (0, 2, 4, 4, "2:accepted", "left out of the statistics")),
-            ("fresh, disturbed twice: kept", None, {}, None, ["disturbed", "disturbed"],
-             (0, 2, 4, 4, "2:accepted", "its repeat disturbed, kept")),
+            ("fresh, disturbed twice: accepted, marked", None, {}, None, ["disturbed", "disturbed"],
+             (0, 2, 4, 4, "2:accepted", "its repeat disturbed, left out")),
             ("a crash during attempt 1: resumed", "1:running", dict(list(complete.items())[:2]), None, ["quiet"],
              (0, 1, 4, 0, "1:accepted", None)),
             ("attempt 1 run, its verdict not recorded: run again", "1:ran", complete, None, ["quiet"],
@@ -2662,7 +2743,7 @@ printf "no linker" > "$d/release/other"; lld_of "$d" 2>/dev/null || echo not-lld
             ("archived, a crash before the repeat", "2:start", archived, None, ["quiet"], (0, 1, 4, 4, "2:accepted", None)),
             ("a crash during the repeat: resumed, never a third", "2:running",
              {**archived, **dict(list(complete.items())[:1])}, None, ["disturbed"],
-             (0, 1, 4, 4, "2:accepted", "its repeat disturbed, kept")),
+             (0, 1, 4, 4, "2:accepted", "its repeat disturbed, left out")),
             ("the repeat disturbed and recorded: kept, nothing run", "2:ran",
              {**archived, **complete, "quiet-block-1.json": disturbed}, None, [], (0, 0, 4, 4, "2:accepted", None)),
             ("accepted before: nothing run", "1:accepted", {**complete, "quiet-block-1.json": quiet}, None, [],
@@ -2678,8 +2759,8 @@ printf "no linker" > "$d/release/other"; lld_of "$d" 2>/dev/null || echo not-lld
                 shim = Path(tmp) / "shim"
                 shim.mkdir()
                 (Path(tmp) / "verdicts").write_text("".join(f"{v}\n" for v in verdicts), encoding="utf-8")
-                # fast.py block writes the block's reports (each run counted); quiet-watch.py writes
-                # the next verdict when it is stopped; its --resume is the real watcher's.
+                # fast.py block writes the block's reports (each run counted) and, watching the block
+                # itself, the next verdict beside them; quiet-watch.py's --resume is the real watcher's.
                 (shim / "python3").write_text(f"""#!/usr/bin/env bash
 case " $* " in
   *" benches/fast/fast.py block "*)
@@ -2688,31 +2769,32 @@ case " $* " in
     while [ $# -gt 0 ]; do case $1 in --block) n=$2 ;; --out) out=$2 ;; --side) sides+=("${{2%%:*}}") ;; esac; shift; done
     per=$(( 2 * ${{#sides[@]}} ))
     for k in $(seq 1 $per); do echo '{{"finished_ns": 1}}' > "$out/pass-$(( per * (n - 1) + k ))-x$k.json"; done
-    sleep 1 ;;  # a block takes time: the watcher is up before it ends
+    v=$(head -1 {t}/verdicts); sed -i 1d {t}/verdicts
+    printf '{{"verdict": "%s", "watcher": 2, "scope": "block", "samples": 9, "unowned_share": 0.5}}\\n' "$v" \\
+      > "$out/quiet-block-$n.json" ;;
   *"quiet-watch.py"*" --resume "*) exec "{Path(python).as_posix()}" "{(ROOT / 'scripts/lib/quiet-watch.py').as_posix()}" "$2" --resume ;;
-  *"quiet-watch.py"*)
-    state=$2
-    verdict() {{
-      v=$(head -1 {t}/verdicts); sed -i 1d {t}/verdicts
-      printf '{{"verdict": "%s", "samples": 9, "unowned_share": 0.5}}\\n' "$v" > "$state/verdict.json"
-      echo "$v" > "$state/watch.log"; exit 0
-    }}
-    trap verdict TERM
-    while :; do sleep 0.2; done ;;
   *) exec "{Path(python).as_posix()}" "$@" ;;
 esac
 """, encoding="utf-8", newline="\n")
                 (shim / "python3").chmod(0o755)
-                # git, faked: the revision is a fixed id, its tree empty, a worktree an empty
-                # directory; anything else the step asks fails loudly (no repository is touched).
+                # git, faked: the revision is a fixed id, its tree a fast.py that watches its blocks
+                # and its quiet-watch.py's version (an older harness's: neither), a worktree those
+                # files; anything else the step asks fails loudly (no repository is touched).
+                old = fault[1] if fault and fault[0] == "old harness" else None
+                tree = {"benches/fast/fast.py": 'with watched("block") as watch:' if old is None else old,
+                        "scripts/lib/quiet-watch.py": "WATCH_VERSION = 2" if old is None else ""}
+                blob = {p: hashlib.sha1(b"blob %d\0%s\n" % (len(s) + 1, s.encode())).hexdigest() for p, s in tree.items()}
+                listed = "; ".join(f"printf '100644 blob {blob[p]}\\t{p}\\0'" for p in tree)
+                written = "; ".join(f"mkdir -p \"${{@: -2:1}}/{p.rpartition('/')[0]}\"; printf '%s\\n' '{s}' > \"${{@: -2:1}}/{p}\""
+                                    for p, s in tree.items())
                 (shim / "git").write_text(f"""#!/usr/bin/env bash
 while [ "$1" = -c ] || [ "$1" = -C ]; do shift 2; done
 case "$1 $2" in
   "rev-parse --short=8") echo "${{3:0:8}}" ;;
   "rev-parse --show-object-format") echo sha1 ;;
   "rev-parse HEAD") echo {head} ;;
-  "ls-tree -r") ;;
-  "worktree add") mkdir -p "${{@: -2:1}}" ;;
+  "ls-tree -r") {listed} ;;
+  "worktree add") {written} ;;
   "status --porcelain") ;;
   *) if [ "$1" = rev-parse ] && [ $# -eq 2 ]; then echo "$2"; else echo "fake git: $*" >&2; exit 99; fi ;;
 esac
@@ -3970,6 +4052,7 @@ class AbsentSides(unittest.TestCase):
             args = argparse.Namespace(side=[f"{s}:bin-{s}:{REVS[s]}" for s in SIDES], block=1, layout=1,
                                       seed=None, measure=None, fresh_copies=None, out=Path(tmp) / "out", batch=False)
             with patch.object(fast, "RUNTIME", "native"), patch.object(fast, "ROOT", tree), \
+                    patch.object(fast, "QUIET_HOME", Path(tmp) / "quiet-home"), \
                     patch.object(fast, "load_cases", return_value=[case]), \
                     patch.object(fast, "select", return_value=[case]), \
                     patch.object(fast, "prepared_inputs", return_value={"errors": [], "sha256": "p" * 64, "files": {}}), \
@@ -3993,6 +4076,220 @@ class AbsentSides(unittest.TestCase):
                 self.assertIn(why, found[(side, run)]["notes"][0])
         passes_ = [{"n": i, "side": r["side"], "path": f"pass-{i}", "report": r} for i, r in enumerate(written, 1)]
         self.assertEqual(gate_module.schedule_errors(passes_, list(SIDES), 1), [])
+
+    def test_every_pass_of_a_block_carries_its_block_s_watch_verdict(self):
+        """Spec (timing-guard proposal §2-§4): `fast.py block` watches the whole block, whoever calls
+        it (the gate, abba, a set's job), and puts the block's verdict into every pass-*.json; under
+        the gate (NRESE_QUIET_STATE) also as the block's quiet-block-<n>.json, which the gate's retry
+        reads. The watcher is a stub that reads disturbed."""
+        case = {"name": "lab-olympics", "area": "query", "what": "w", "semantics": "none", "data": "none",
+                "metric": "p50_ms", "cap_gb": 1, "systems": [], "sweep": [["q01"]]}
+        seen = {"verdict": "disturbed", "watcher": 2, "scope": "block", "samples": 9, "unowned_share": 0.4}
+
+        @contextlib.contextmanager
+        def stub(scope):
+            reading = {}
+            yield reading
+            reading.update(seen)
+        with tempfile.TemporaryDirectory() as tmp:
+            args = argparse.Namespace(side=[f"{s}:bin-{s}:{REVS[s]}" for s in SIDES], block=1, layout=1,
+                                      seed=None, measure=None, fresh_copies=None, out=Path(tmp) / "out", batch=False)
+            with patch.object(fast, "RUNTIME", "native"), patch.object(fast, "ROOT", Path(tmp) / "tree"), \
+                    patch.dict(os.environ, {"NRESE_QUIET_STATE": str(Path(tmp) / "quiet")}), \
+                    patch.object(fast, "watched", stub, create=True), \
+                    patch.object(fast, "load_cases", return_value=[case]), \
+                    patch.object(fast, "select", return_value=[case]), \
+                    patch.object(fast, "prepared_inputs", return_value={"errors": [], "sha256": "p" * 64, "files": {}}), \
+                    patch.object(fast, "pinned_cpus", return_value=None), \
+                    patch.object(fast, "host_state", return_value=None), \
+                    patch.object(fast, "binaries", return_value={"verified": True}), \
+                    patch.object(fast, "case_inputs", return_value={}), \
+                    patch.object(fast, "changed_inputs", return_value=[]), \
+                    patch.object(fast.manifest, "git", return_value={"commit": HARNESS, "dirty": 0}), \
+                    patch.object(fast.manifest, "machine", return_value=MACHINE), \
+                    patch.object(fast, "run_case", side_effect=lambda c, label, rep: record(case=c["name"])), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                fast.block(args)
+            written = [json.loads(p.read_text(encoding="utf-8")) for p in sorted((Path(tmp) / "out").glob("pass-*.json"))]
+            sidecar = Path(tmp) / "out" / "quiet-block-1.json"
+            kept = json.loads(sidecar.read_text(encoding="utf-8")) if sidecar.is_file() else None
+        self.assertEqual(len(written), 2 * len(SIDES))
+        self.assertEqual([r.get("watch") for r in written], [seen] * len(written))
+        self.assertEqual(kept, seen)
+
+    def block_watched_by_a_stub(self, tmp: Path, run_case, env: dict) -> list[dict]:
+        """fast.py block's passes, watched by a stub quiet-watch.py (here on any system) that writes a
+        quiet verdict at once and exits with STUB_EXIT; its --resume settles a journal by removing it."""
+        case = {"name": "lab-olympics", "area": "query", "what": "w", "semantics": "none", "data": "none",
+                "metric": "p50_ms", "cap_gb": 1, "systems": [], "sweep": [["q01"]]}
+        stub = tmp / "tree" / "scripts" / "lib" / "quiet-watch.py"
+        stub.parent.mkdir(parents=True)
+        stub.write_text("""import json, os, sys
+from pathlib import Path
+state = Path(sys.argv[1])
+if sys.argv[2:] == ["--resume"]:
+    (state / "frozen").unlink()
+    sys.exit(0)
+(state / "verdict.new").write_text(json.dumps({"verdict": "quiet", "watcher": 2, "samples": 3, "unowned_share": 0.0}))
+os.replace(state / "verdict.new", state / "verdict.json")
+sys.exit(int(os.environ.get("STUB_EXIT", "0")))
+""", encoding="utf-8")
+        args = argparse.Namespace(side=[f"{s}:bin-{s}:{REVS[s]}" for s in SIDES], block=1, layout=1,
+                                  seed=None, measure=None, fresh_copies=None, out=tmp / "out", batch=False)
+        with patch.object(fast, "RUNTIME", "native"), patch.object(fast, "ROOT", tmp / "tree"), \
+                patch.object(fast, "unwatchable", return_value=None), patch.object(fast, "QUIET_HOME", tmp / "home", create=True), \
+                patch.dict(os.environ, env), \
+                patch.object(fast, "load_cases", return_value=[case]), \
+                patch.object(fast, "select", return_value=[case]), \
+                patch.object(fast, "prepared_inputs", return_value={"errors": [], "sha256": "p" * 64, "files": {}}), \
+                patch.object(fast, "pinned_cpus", return_value=None), \
+                patch.object(fast, "host_state", return_value=None), \
+                patch.object(fast, "binaries", return_value={"verified": True}), \
+                patch.object(fast, "case_inputs", return_value={}), \
+                patch.object(fast, "changed_inputs", return_value=[]), \
+                patch.object(fast.manifest, "git", return_value={"commit": HARNESS, "dirty": 0}), \
+                patch.object(fast.manifest, "machine", return_value=MACHINE), \
+                patch.object(fast, "run_case", side_effect=run_case), contextlib.redirect_stdout(io.StringIO()):
+            if "NRESE_QUIET_STATE" not in env:
+                os.environ.pop("NRESE_QUIET_STATE", None)  # the default directory (patch.dict restores it)
+            fast.block(args)
+        return [json.loads(p.read_text(encoding="utf-8")) for p in sorted((tmp / "out").glob("pass-*.json"))]
+
+    def test_a_watcher_that_fails_leaves_its_block_unwatched_whatever_verdict_it_wrote(self):
+        """Spec (timing-guard review r1, S2): a watcher whose sampling raised after one quiet sample
+        wrote "quiet" from its `finally` and exited non-zero, and the block published clean passes
+        from an incomplete watch. Its verdict counts only after a clean exit."""
+        with tempfile.TemporaryDirectory() as tmp:
+            spawn, started = subprocess.Popen, []
+
+            def run_case(c, label, rep):  # the block lasts until the stub has exited (r2, S7: not ended by the block)
+                next(p for p in started if "quiet-watch.py" in str(p.args)).wait(timeout=30)
+                return record(case=c["name"])
+            with patch.object(fast.subprocess, "Popen", side_effect=lambda *a, **k: started.append(spawn(*a, **k)) or started[-1]):
+                written = self.block_watched_by_a_stub(Path(tmp), run_case, {"NRESE_QUIET_STATE": str(Path(tmp) / "quiet"),
+                                                                             "STUB_EXIT": "1"})
+        self.assertEqual(len(written), 2 * len(SIDES))
+        self.assertEqual({r["watch"]["verdict"] for r in written}, {"unwatched"})
+        self.assertEqual({r["watch"]["why"] for r in written}, {"watcher failed (exit 1)"})
+
+    @staticmethod
+    def dead_run(home: Path) -> Path:
+        """A watch directory in `home` of a run no longer alive, its journal unsettled."""
+        ended = subprocess.Popen([sys.executable, "-c", "pass"])
+        ended.wait()
+        (home / str(ended.pid)).mkdir(parents=True)
+        (home / str(ended.pid) / "frozen").write_text("pid 51 777 boot-1\n", encoding="utf-8")
+        return home / str(ended.pid)
+
+    def test_a_journal_a_dead_run_left_in_the_default_directory_is_resumed_before_the_next_block(self):
+        """Spec (timing-guard review r1, S3): without NRESE_QUIET_STATE each run watched from a new
+        directory, so a journal a killed watcher left was never found again and what it suspended
+        stayed stopped. The next block settles it before it times anything."""
+        with tempfile.TemporaryDirectory() as tmp:
+            dead = self.dead_run(Path(tmp) / "home")
+            left = []
+
+            def run_case(c, label, rep):
+                left.append((dead / "frozen").exists())
+                return record(case=c["name"])
+            self.block_watched_by_a_stub(Path(tmp), run_case, {})
+            self.assertEqual((left, dead.exists()), ([False] * 2 * len(SIDES), False))
+
+    @unittest.skipUnless(Path("/proc").is_dir(), "a pid lives while /proc/<pid> does (Linux)")
+    def test_a_dead_runs_journal_whose_watcher_still_lives_is_left_alone(self):
+        """Spec (timing-guard review r2, S3): a watcher outlives its runner killed mid-block, and can
+        still write while a new run settles the journal. Settled only once both are gone."""
+        with tempfile.TemporaryDirectory() as tmp:
+            dead = self.dead_run(Path(tmp) / "home")
+            (dead / "watcher.pid").write_text(str(os.getpid()), encoding="utf-8")  # this test: alive
+            self.block_watched_by_a_stub(Path(tmp), lambda c, label, rep: record(case=c["name"]), {})
+            self.assertTrue((dead / "frozen").exists())
+
+    def test_of_two_runs_settling_a_dead_runs_directory_only_the_one_whose_claim_came_first_does(self):
+        """Spec (timing-guard review r2, S3): two new runs could settle one dead run's directory at
+        once. Each claims it by renaming it; one that listed it but lost the rename leaves it alone."""
+        with tempfile.TemporaryDirectory() as tmp:
+            dead = self.dead_run(Path(tmp))
+            first, second = fast.claim(dead), fast.claim(dead)  # both listed it before either renamed
+            self.assertEqual((first, second), (dead.with_name(f"{dead.name}.{os.getpid()}"), None))
+            self.assertTrue((first / "frozen").exists())
+
+    def test_a_link_at_a_claims_name_is_not_followed_in_a_private_session(self):
+        """Spec (timing-guard review r5, S1): in a private session the claim's destination is resolved
+        (hosts.evidence_path), so a link at the claim's name moved the dead run's directory to the
+        link's target. A link there is no claim: the directory is left where it is."""
+        with tempfile.TemporaryDirectory() as tmp:
+            dead, elsewhere = self.dead_run(Path(tmp) / "home"), Path(tmp) / "elsewhere"
+            elsewhere.mkdir()
+            try:
+                dead.with_name(f"{dead.name}.{os.getpid()}").symlink_to(elsewhere, target_is_directory=True)
+            except OSError:
+                self.skipTest("a link needs a privilege on Windows: checked on Linux")
+            with patch.object(fast.hosts, "private_session", return_value=True), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                claimed = fast.claim(dead)
+            self.assertEqual((claimed, (dead / "frozen").exists(), list(elsewhere.iterdir())), (None, True, []))
+
+    def test_a_watcher_whose_pid_cannot_be_recorded_is_not_left_running(self):
+        """Spec (timing-guard review r5, S2): the watcher started before its watcher.pid was checked and
+        written, so a refused or failed write raised with the watcher still running, its pid nowhere
+        for a later run to find. A refused path starts none; a failed write stops the one started."""
+        for row, refuse in (("refused", True), ("write failed", False)):
+            with self.subTest(row), tempfile.TemporaryDirectory() as tmp:
+                tree, state, spawn, started = Path(tmp) / "tree", Path(tmp) / "quiet", subprocess.Popen, []
+                (tree / "scripts" / "lib").mkdir(parents=True)
+                (tree / "scripts" / "lib" / "quiet-watch.py").write_text("import time\ntime.sleep(60)\n", encoding="utf-8")
+                (state / "watcher.pid").mkdir(parents=True)  # a directory: the write fails
+                checked = fast.hosts.evidence_path
+
+                def evidence_path(path, *a, **k):
+                    if refuse and Path(path).name == "watcher.pid":
+                        raise ValueError(f"refused: {path}")
+                    return checked(path, *a, **k)
+                try:
+                    with patch.object(fast, "ROOT", tree), patch.object(fast, "unwatchable", return_value=None), \
+                            patch.dict(os.environ, {"NRESE_QUIET_STATE": str(state)}), \
+                            patch.object(fast.hosts, "evidence_path", side_effect=evidence_path), \
+                            patch.object(fast.subprocess, "Popen", side_effect=lambda *a, **k: started.append(spawn(*a, **k)) or started[-1]), \
+                            self.assertRaises((ValueError, OSError)):
+                        with fast.watched("block"):
+                            pass
+                    self.assertEqual([p.args for p in started if p.poll() is None], [])
+                    self.assertEqual(len(started), 0 if refuse else 1)
+                finally:
+                    for p in started:
+                        p.kill()
+                        p.wait()
+
+    def test_settling_a_dead_runs_directory_removes_only_what_a_watch_writes_and_follows_no_link(self):
+        """Spec (timing-guard review r2, S6): settling removed any pid-named directory whole, and
+        followed a link named like a pid. Only a watch's own files go, and a link is no run's."""
+        with tempfile.TemporaryDirectory() as tmp:
+            home, elsewhere = Path(tmp) / "home", Path(tmp) / "elsewhere"
+            (self.dead_run(home) / "notes.txt").write_text("a stranger's", encoding="utf-8")
+            elsewhere.mkdir()
+            (elsewhere / "frozen").write_text("pid 52 778 boot-1\n", encoding="utf-8")
+            with contextlib.suppress(OSError):  # a link needs a privilege on Windows: then checked on Linux only
+                (home / self.dead_run(Path(tmp) / "pids").name).symlink_to(elsewhere, target_is_directory=True)
+            self.block_watched_by_a_stub(Path(tmp), lambda c, label, rep: record(case=c["name"]), {})
+            self.assertEqual([p.name for p in home.glob("*/*") if not p.parent.is_symlink()], ["notes.txt"])
+            self.assertTrue((elsewhere / "frozen").exists())
+
+    def test_a_dead_runs_journal_that_is_a_link_is_neither_resumed_nor_removed(self):
+        """Spec (timing-guard review r3, S9): settling resumed a `frozen` that is a link, acting on its
+        target as a journal. Only a journal that is a file is resumed; a link is left there."""
+        with tempfile.TemporaryDirectory() as tmp:
+            home, target = Path(tmp) / "home", Path(tmp) / "elsewhere"
+            target.write_text("pid 53 779 boot-1\n", encoding="utf-8")
+            dead = self.dead_run(home)
+            (dead / "frozen").unlink()
+            try:
+                (dead / "frozen").symlink_to(target)
+            except OSError:
+                self.skipTest("a link needs a privilege on Windows: checked on Linux")
+            self.block_watched_by_a_stub(Path(tmp), lambda c, label, rep: record(case=c["name"]), {})
+            self.assertEqual(target.read_text(encoding="utf-8"), "pid 53 779 boot-1\n")
+            self.assertEqual([(p.name, (p / "frozen").is_symlink()) for p in home.iterdir()], [(dead.name, True)])
 
 
 if __name__ == "__main__":

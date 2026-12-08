@@ -343,8 +343,12 @@ fn server_memory_in_use(error: StoreError) -> ApiError {
 /// store's sentence and, on a primary, the administrator's route. A replica refuses that route
 /// (`guard::enforce_admin_write`), so its answer adds nothing. A reader of some graphs whose
 /// view had no room, told the class only (no limit), gets the 503 a query gets; a read past
-/// its own memory limit, the 413 a query gets.
+/// its own memory limit, the 413 a query gets. A read the process's memory stopped is
+/// answered as the stop ([`memory_stopped`]), never as `otherwise`.
 pub(crate) fn refused_or(error: StoreError, otherwise: fn(String) -> ApiError) -> ApiError {
+    if let Some(stopped) = memory_stopped(&error) {
+        return stopped;
+    }
     match error {
         StoreError::NotRematerialised { replica: false } => ApiError::unavailable(format!(
             "{error} (an administrator: POST /api/v1/repositories/{{id}}/reasoning/rematerialise)"
@@ -364,8 +368,31 @@ pub(crate) fn refused_or(error: StoreError, otherwise: fn(String) -> ApiError) -
                 "{error} (budgets.query_memory, NRESE_MAX_QUERY_MEMORY_BYTES)"
             ))
         }
+        // A budget's refusal because the process's memory couldn't be read: the server's
+        // fault, never the client's (with or without its amounts).
+        error if error.memory_refusal().is_some_and(|refused| refused.unread) => {
+            ApiError::internal(error.to_string())
+        }
         error => otherwise(error.to_string()),
     }
+}
+
+/// The answer to a request the process's memory stopped, wherever it met the stop (also
+/// inside an update's pattern, [`StoreError::process_memory_stop`]): at the limit the server
+/// is busy and the same request may succeed later ([`at_the_limit`]); an unreadable memory is
+/// its fault. Neither is the client's. `None` for any other error.
+pub(crate) fn memory_stopped(error: &StoreError) -> Option<ApiError> {
+    Some(match error.process_memory_stop()? {
+        stop @ StoreError::ProcessMemoryLimit { .. } => at_the_limit(stop),
+        stop => ApiError::internal(stop.to_string()),
+    })
+}
+
+/// A stop at the process's memory limit: busy, with `Retry-After`, naming its setting.
+pub(crate) fn at_the_limit(stop: &StoreError) -> ApiError {
+    ApiError::busy(format!(
+        "{stop} (budgets.process_memory, NRESE_PROCESS_MEMORY_BYTES)"
+    ))
 }
 
 pub async fn execute_update(
@@ -504,5 +531,31 @@ mod tests {
             formats(QueryResultKind::Solutions, None),
             Some((SolutionsResultFormat::Json, GraphResultFormat::NTriples))
         );
+    }
+
+    /// Spec: a budget's refusal because the process's memory couldn't be read is the server's
+    /// fault (500) on every read route, the Graph Store's too, whose fallback is the
+    /// client's (400). With its amounts, and without them (as a reader of some graphs is
+    /// told it: the store keeps `unread` and zeroes the amounts), shared or not.
+    #[test]
+    fn a_refusal_for_an_unread_memory_is_the_servers_fault_on_every_read_route() {
+        let refusal = |limit, requested, shared| {
+            StoreError::from(nrese_exec::BudgetExceeded {
+                limit,
+                requested,
+                used: 0,
+                shared,
+                unread: true,
+                for_held: false,
+                rows: None,
+            })
+        };
+        for shared in [false, true] {
+            for error in [refusal(1 << 30, 4096, shared), refusal(0, 0, shared)] {
+                let told = error.to_string();
+                let answer = refused_or(error, ApiError::bad_request).into_response();
+                assert_eq!(answer.status(), StatusCode::INTERNAL_SERVER_ERROR, "{told}");
+            }
+        }
     }
 }

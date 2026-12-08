@@ -2532,11 +2532,15 @@ pub struct GroundProgram {
     /// bodiless fact's, and each transitive predicate's: a backward proof that uses an
     /// instance must prove them too.
     premises: Vec<Vec<Triple>>,
-    bodiless_premises: hashbrown::HashMap<Triple, Vec<Triple>>,
+    /// Shared by the facts of one bodiless rule, whose heads were all grounded on the same
+    /// schema facts: a list's `cls-oo` has a head per member and its premises name every
+    /// cell, so a copy per head grew with the square of the list.
+    bodiless_premises: hashbrown::HashMap<Triple, std::sync::Arc<[Triple]>>,
     transitive_premises: hashbrown::HashMap<u64, Vec<Triple>>,
     /// Further sets of schema facts the same ground rule, bodiless fact or transitive
-    /// predicate was grounded on (a proof needs one; support graph sets need all).
-    other_premises: hashbrown::HashMap<Grounding, Vec<Vec<Triple>>>,
+    /// predicate was grounded on (a proof needs one; support graph sets need all). Shared as
+    /// `bodiless_premises` are: a second list of the same members grounds every head again.
+    other_premises: hashbrown::HashMap<Grounding, Vec<std::sync::Arc<[Triple]>>>,
     /// Rules by head atom, for backward derivation checks.
     heads: Dispatch,
     /// Ground consistency rules, each with the rule it came from.
@@ -2545,6 +2549,9 @@ pub struct GroundProgram {
     consistency_dispatch: Dispatch,
     /// The list axioms of the program's state that weren't instantiated.
     pub list_diagnostics: Vec<super::lists::ListDiagnostic>,
+    /// The member lists of the `owl:AllDisjointProperties` axioms of the program's state,
+    /// one per axiom, as its list rules were read.
+    pub(crate) disjoint_lists: Vec<Vec<u64>>,
     pub(crate) list_predicates: super::lists::Predicates,
     pub(crate) list_operands: Option<std::sync::Arc<ListOperands>>,
     pub(crate) table_rules: Vec<usize>,
@@ -2592,13 +2599,18 @@ impl GroundProgram {
             None
         } else if rule.body.is_empty() {
             if let Head::Facts(heads) = &rule.head {
+                // One copy for every head that keeps them, made at the first.
+                let mut shared: Option<std::sync::Arc<[Triple]>> = None;
+                let mut share = || {
+                    std::sync::Arc::clone(shared.get_or_insert_with(|| premises.as_slice().into()))
+                };
                 for head in heads {
                     let fact = instantiate_head(head, &[]);
                     if self.bodiless.insert(fact) {
                         self.facts.push(fact);
-                        self.bodiless_premises.insert(fact, premises.clone());
-                    } else if self.bodiless_premises.get(&fact) != Some(&premises) {
-                        self.other(Grounding::Bodiless(fact), premises.clone());
+                        self.bodiless_premises.insert(fact, share());
+                    } else if self.bodiless_premises(fact) != premises.as_slice() {
+                        self.other(Grounding::Bodiless(fact), share());
                     }
                 }
             }
@@ -2608,7 +2620,7 @@ impl GroundProgram {
             let key = rule_key(&rule);
             if let Some(&r) = self.known.get(&key) {
                 if self.premises[r] != premises {
-                    self.other(Grounding::Rule(r), premises);
+                    self.other(Grounding::Rule(r), premises.into());
                 }
                 return None;
             }
@@ -2643,7 +2655,7 @@ impl GroundProgram {
                 self.transitive_premises.insert(p, premises);
             }
             Some(first) if *first != premises => {
-                self.other(Grounding::Transitive(p), premises);
+                self.other(Grounding::Transitive(p), premises.into());
             }
             Some(_) => {}
         }
@@ -2661,8 +2673,8 @@ impl GroundProgram {
         rule
     }
 
-    /// Records a further set of schema facts for `grounding` (once each).
-    fn other(&mut self, grounding: Grounding, premises: Vec<Triple>) {
+    /// Records a further set of schema facts for `grounding` (once each, by content).
+    fn other(&mut self, grounding: Grounding, premises: std::sync::Arc<[Triple]>) {
         let others = self.other_premises.entry(grounding).or_default();
         if !others.contains(&premises) {
             others.push(premises);
@@ -2742,7 +2754,7 @@ impl GroundProgram {
                 .get(&grounding)
                 .into_iter()
                 .flatten()
-                .map(Vec::as_slice),
+                .map(|premises| &premises[..]),
         )
     }
 
@@ -2753,7 +2765,9 @@ impl GroundProgram {
 
     /// The schema facts a bodiless fact was grounded on (empty if none, or not bodiless).
     pub fn bodiless_premises(&self, fact: Triple) -> &[Triple] {
-        self.bodiless_premises.get(&fact).map_or(&[], Vec::as_slice)
+        self.bodiless_premises
+            .get(&fact)
+            .map_or(&[], |premises| &premises[..])
     }
 
     /// Files one ground consistency rule (from `source`); returns its index if new.
@@ -3231,9 +3245,19 @@ impl GroundProgram {
     pub fn schema_premises(&self) -> HashSet<Triple> {
         self.premises
             .iter()
-            .chain(self.bodiless_premises.values())
-            .chain(self.transitive_premises.values())
-            .chain(self.other_premises.values().flatten())
+            .map(Vec::as_slice)
+            .chain(
+                self.bodiless_premises
+                    .values()
+                    .map(|premises| &premises[..]),
+            )
+            .chain(self.transitive_premises.values().map(Vec::as_slice))
+            .chain(
+                self.other_premises
+                    .values()
+                    .flatten()
+                    .map(|premises| &premises[..]),
+            )
             .flatten()
             .copied()
             .collect()

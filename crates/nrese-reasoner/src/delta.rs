@@ -224,11 +224,12 @@ impl Rules<'_> {
         let mut program = GroundProgram::default();
         program.list_predicates = predicates;
         program.ground_until(source, self.schema, self.rules, poll)?;
-        if let Some((rules, premises, diagnostics)) =
+        if let Some((rules, premises, diagnostics, disjoint_lists)) =
             self.read_lists(source, &mut program.list_predicates, poll, restored)
         {
             program.ground_lists(source, self.schema, rules, premises, poll)?;
             program.list_diagnostics = diagnostics;
+            program.disjoint_lists = disjoint_lists;
         }
         program.take_facts();
         Ok(program)
@@ -315,12 +316,13 @@ impl Rules<'_> {
         let list_changed = self.lists.is_some() && delta.iter().any(|&f| self.is_list_fact(f));
         if list_changed {
             let program = program.to_mut();
-            let (rules, premises, diagnostics) = self
+            let (rules, premises, diagnostics, disjoint_lists) = self
                 .read_lists(state, &mut program.list_predicates, poll, &[])
                 .expect("list vocabulary");
             poll.ended()?;
             program.ground_lists(state, self.schema, rules, premises, poll)?;
             program.list_diagnostics = diagnostics;
+            program.disjoint_lists = disjoint_lists;
         } else if schema_changed && let Some(operands) = program.list_operands.clone() {
             // The schema delta already made the program owned.
             operands.ground_delta(
