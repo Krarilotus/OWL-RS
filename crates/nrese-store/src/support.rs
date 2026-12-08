@@ -531,6 +531,8 @@ impl SupportSets {
         // poller ([`InGraphs`]'s `Graphs`).
         let graphs_of = InGraphs(&closure.asserted);
         let ground = program.ground_program(snapshot);
+        #[cfg(test)]
+        crate::witness::add(crate::witness::Site::SupportGrounding, 1);
         let following = Following::new(working);
         let by_fact = support_sets(
             &closure.facts,
@@ -682,6 +684,8 @@ impl SupportSets {
         working: &Work,
     ) -> Result<Option<Self>, Unavailable> {
         let ground = program.ground_program(snapshot);
+        #[cfg(test)]
+        crate::witness::add(crate::witness::Site::SupportGrounding, 1);
         let schema = ground.schema_premises();
         if schema.len() != self.schema.len()
             || !self.schema.iter().all(|fact| schema.contains(fact))
@@ -2668,6 +2672,8 @@ impl Supports {
         }
         let program = self.program(rules, snapshot, compilation)?;
         let ground = program.ground_program(snapshot);
+        #[cfg(test)]
+        crate::witness::add(crate::witness::Site::SupportGrounding, 1);
         let schema = ground.schema_premises();
         let mut axioms: Kept<Triple> =
             ChargedVec::with_capacity(Arc::clone(&self.kept), program.axioms().len())?;
@@ -3059,6 +3065,8 @@ impl Supports {
             Ok(found)
         };
         let ground = program.ground_program(snapshot);
+        #[cfg(test)]
+        crate::witness::add(crate::witness::Site::SupportGrounding, 1);
         let following = Following::new(working);
         let limits = Limits {
             watch: &|bytes| following.watch(bytes),
