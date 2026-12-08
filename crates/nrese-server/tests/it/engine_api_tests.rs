@@ -1016,6 +1016,53 @@ async fn repository_settings_change_at_runtime() {
     assert!(stored.contains("rdfs"), "{stored}");
 }
 
+/// The repository list gives the default repository the title its settings hold, as its own
+/// read does: after a change of its title, and after a restart on the same data directory.
+#[tokio::test]
+async fn the_repository_list_gives_the_default_repository_its_changed_title() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = || {
+        test_app_with_store_config(
+            StoreConfig::on_disk(dir.path()),
+            PolicyConfig::default(),
+            ReasonerConfig::default(),
+        )
+        .unwrap()
+    };
+    // The default repository's title in the list and in its own read.
+    async fn titles(app: &Router) -> (serde_json::Value, serde_json::Value) {
+        let (status, text) = send(app, Method::GET, "/api/v1/repositories", None, "").await;
+        assert_eq!(status, StatusCode::OK, "{text}");
+        let list: serde_json::Value = serde_json::from_str(&text).unwrap();
+        let listed = list
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|entry| entry["id"] == "nrese")
+            .unwrap_or_else(|| panic!("no default repository in {text}"))["title"]
+            .clone();
+        let (status, text) = send(app, Method::GET, "/api/v1/repositories/nrese", None, "").await;
+        assert_eq!(status, StatusCode::OK, "{text}");
+        let own: serde_json::Value = serde_json::from_str(&text).unwrap();
+        (listed, own["title"].clone())
+    }
+    {
+        let app = app();
+        let (status, text) = send(
+            &app,
+            Method::PATCH,
+            "/api/v1/repositories/nrese",
+            Some("application/json"),
+            r#"{"title": "Renamed"}"#,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{text}");
+        assert_eq!(titles(&app).await, ("Renamed".into(), "Renamed".into()));
+    }
+    let app = app();
+    assert_eq!(titles(&app).await, ("Renamed".into(), "Renamed".into()));
+}
+
 /// Waits for job `path` to end; its last state.
 async fn finished(app: &Router, path: &str) -> serde_json::Value {
     for _ in 0..500 {
@@ -1825,6 +1872,90 @@ async fn a_default_repository_left_in_no_known_state_is_unavailable_alone() {
             .is_some_and(|why| why.contains("restart")),
         "{text}"
     );
+}
+
+/// A repository left unavailable by a change of its reasoning that failed (as in
+/// [`a_default_repository_left_in_no_known_state_is_unavailable_alone`]) keeps, in the
+/// repository list, the title of its last accepted settings, not the one the failed change
+/// sent: the default one and another alike, while each answers 503 to its own read.
+#[tokio::test]
+async fn an_unavailable_repository_keeps_its_title_in_the_repository_list() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = test_app_with_store_config(
+        StoreConfig::on_disk(dir.path()),
+        PolicyConfig::default(),
+        ReasonerConfig::default(),
+    )
+    .unwrap();
+    let json = Some("application/json");
+    let renamed = r#"{"title": "Renamed", "reasoning": "rdfs"}"#;
+    let (status, text) = send(
+        &app,
+        Method::PATCH,
+        "/api/v1/repositories/nrese",
+        json,
+        renamed,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    let (status, text) = send(&app, Method::PUT, "/api/v1/repositories/r2", json, renamed).await;
+    assert_eq!(status, StatusCode::CREATED, "{text}");
+    for (id, store) in [
+        ("nrese", dir.path().to_owned()),
+        ("r2", dir.path().join("repositories").join("r2")),
+    ] {
+        std::fs::create_dir(store.join("reasoning.state.tmp")).unwrap();
+        let (status, text) = send(
+            &app,
+            Method::PATCH,
+            &format!("/api/v1/repositories/{id}"),
+            json,
+            r#"{"reasoning": "owl2-rl", "title": "Attempted"}"#,
+        )
+        .await;
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{id}: {text}");
+        let (status, text) = send(
+            &app,
+            Method::GET,
+            &format!("/api/v1/repositories/{id}"),
+            None,
+            "",
+        )
+        .await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{id}: {text}");
+    }
+    let (status, text) = send(&app, Method::GET, "/api/v1/repositories", None, "").await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    let list: serde_json::Value = serde_json::from_str(&text).unwrap();
+    let rows: Vec<(&str, &str, bool)> = list
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|entry| {
+            (
+                entry["id"].as_str().unwrap(),
+                entry["title"].as_str().unwrap(),
+                entry["unavailable"].is_string(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        rows,
+        [("nrese", "Renamed", true), ("r2", "Renamed", true)],
+        "{text}"
+    );
+    // RDF4J's list gives the other repository the same title.
+    let (status, text) = send(&app, Method::GET, "/repositories", None, "").await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    let results: serde_json::Value = serde_json::from_str(&text).unwrap();
+    let r2 = results["results"]["bindings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["id"]["value"] == "r2")
+        .unwrap_or_else(|| panic!("no r2 in {text}"))
+        .clone();
+    assert_eq!(r2["title"]["value"], "Renamed", "{text}");
 }
 
 /// Rounds of [`repository_patches_at_once_keep_each_other`]: without its fix, whether a

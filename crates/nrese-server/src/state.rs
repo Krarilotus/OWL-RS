@@ -256,7 +256,7 @@ impl AppState {
                     .repositories
                     .unavailable_list()
                     .into_iter()
-                    .map(|(id, _)| id),
+                    .map(|(id, _, _)| id),
             )
             .map(|id| format!("{id}: unavailable"))
             .chain(

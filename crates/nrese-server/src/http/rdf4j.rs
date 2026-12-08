@@ -342,7 +342,7 @@ pub async fn repositories(
             .repositories()
             .unavailable_list()
             .into_iter()
-            .map(|(id, _)| (id, None, false)),
+            .map(|(id, _, title)| (id, title, false)),
     );
     let rows = ids
         .map(|(id, title, open)| {

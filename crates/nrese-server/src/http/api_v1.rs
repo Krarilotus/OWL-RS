@@ -55,9 +55,10 @@ pub async fn repositories(
         true => why.to_owned(),
         false => crate::state::UNAVAILABLE_UNTIL_RESTART.to_owned(),
     });
+    // The title its settings hold, also while it is unavailable (its own read answers 503).
     let mut entries: Vec<RepositoryEntry> = vec![entry(
         DEFAULT_REPOSITORY.to_owned(),
-        None,
+        catalog.title(DEFAULT_REPOSITORY),
         default_unavailable,
     )];
     entries.extend(
@@ -66,13 +67,18 @@ pub async fn repositories(
             .into_iter()
             .map(|(id, title)| entry(id, title, None)),
     );
-    entries.extend(catalog.unavailable_list().into_iter().map(|(id, why)| {
-        let why = match operator {
-            true => why,
-            false => crate::state::UNAVAILABLE.to_owned(),
-        };
-        entry(id, None, Some(why))
-    }));
+    entries.extend(
+        catalog
+            .unavailable_list()
+            .into_iter()
+            .map(|(id, why, title)| {
+                let why = match operator {
+                    true => why,
+                    false => crate::state::UNAVAILABLE.to_owned(),
+                };
+                entry(id, title, Some(why))
+            }),
+    );
     Ok(Json(entries).into_response())
 }
 

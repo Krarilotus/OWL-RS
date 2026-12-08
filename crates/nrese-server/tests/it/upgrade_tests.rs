@@ -12,7 +12,8 @@
 //!
 //! Checked: the same data and answers as main gave (`expected/`, less the differences v2
 //! makes on purpose, `v2-differences.tsv`), every setting main reported still reported
-//! the same, each inferred stack current under v2's rules (kept where they didn't change,
+//! the same (less the settings v2 reports otherwise on purpose, applied from the same file),
+//! each inferred stack current under v2's rules (kept where they didn't change,
 //! rebuilt where they did), writes after the upgrade surviving a restart, and main's image
 //! backup restoring.
 
@@ -615,7 +616,7 @@ fn expected(repo: &str, name: &str) -> Vec<String> {
     let differences = std::fs::read_to_string(fixture().join("v2-differences.tsv")).unwrap();
     for line in differences
         .lines()
-        .filter(|l| !l.starts_with('#') && !l.is_empty())
+        .filter(|l| !l.starts_with('#') && !l.is_empty() && !l.starts_with("settings\t"))
     {
         let parts: Vec<&str> = line.splitn(3, '\t').collect();
         if parts[0] != repo || parts[1] != name {
@@ -631,6 +632,76 @@ fn expected(repo: &str, name: &str) -> Vec<String> {
     let header = rows.remove(0);
     rows.sort();
     std::iter::once(header).chain(rows).collect()
+}
+
+/// One of the settings v2 reports on purpose otherwise than main did.
+struct SettingsDifference {
+    route: String,
+    /// A JSON pointer into main's recorded answer of `route`.
+    pointer: String,
+    main: serde_json::Value,
+    v2: serde_json::Value,
+}
+
+/// `v2-differences.tsv`'s `settings` lines: route, pointer, main's value, v2's value, why.
+/// Each value is a JSON scalar, the two differ, and no two lines name the same route and
+/// pointer.
+fn settings_differences() -> Vec<SettingsDifference> {
+    let text = std::fs::read_to_string(fixture().join("v2-differences.tsv")).unwrap();
+    let mut seen = std::collections::BTreeSet::new();
+    text.lines()
+        .filter_map(|line| line.strip_prefix("settings\t"))
+        .map(|line| {
+            let parts: Vec<&str> = line.splitn(5, '\t').collect();
+            let [route, pointer, main, v2, _why] = parts[..] else {
+                panic!("v2-differences.tsv: settings\t{line}");
+            };
+            let scalar = |text: &str| -> serde_json::Value {
+                let value: serde_json::Value = serde_json::from_str(text)
+                    .unwrap_or_else(|error| panic!("v2-differences.tsv: {text}: {error}"));
+                assert!(
+                    !value.is_object() && !value.is_array(),
+                    "v2-differences.tsv: {route} {pointer}: {value} is not a scalar"
+                );
+                value
+            };
+            let (main, v2) = (scalar(main), scalar(v2));
+            assert_ne!(
+                main, v2,
+                "v2-differences.tsv: {route} {pointer}: no difference"
+            );
+            assert!(
+                seen.insert((route, pointer)),
+                "v2-differences.tsv: {route} {pointer} named twice"
+            );
+            SettingsDifference {
+                route: route.to_owned(),
+                pointer: pointer.to_owned(),
+                main,
+                v2,
+            }
+        })
+        .collect()
+}
+
+/// Main's recorded answer of `route` with v2's settings differences applied; each must find
+/// main's value at its pointer.
+fn with_settings_differences(route: &str, mut main: serde_json::Value) -> serde_json::Value {
+    for difference in settings_differences()
+        .into_iter()
+        .filter(|difference| difference.route == route)
+    {
+        let pointer = &difference.pointer;
+        let at = main
+            .pointer_mut(pointer)
+            .unwrap_or_else(|| panic!("v2-differences.tsv: {route} has no {pointer}"));
+        assert_eq!(
+            *at, difference.main,
+            "v2-differences.tsv: {route} {pointer}: main recorded another value"
+        );
+        *at = difference.v2;
+    }
+    main
 }
 
 /// Whether everything `main` says is in `v2` the same (v2 may say more).
@@ -717,7 +788,8 @@ async fn a_store_written_by_main_opens_with_its_data_answers_and_settings()
     // Every answer, in every repository (those with ids new ones can't take included).
     same_answers(&server, None, &[]).await?;
     // Every setting main reported: repositories, their reasoning and rules, namespaces,
-    // the access state, saved queries.
+    // the access state, saved queries (less the settings v2 reports otherwise on purpose).
+    let mut routes = Vec::new();
     for entry in std::fs::read_dir(fixture().join("expected"))? {
         let file = entry?.file_name().to_string_lossy().into_owned();
         let Some(stem) = file.strip_suffix(".json").filter(|s| *s != "readyz") else {
@@ -727,9 +799,17 @@ async fn a_store_written_by_main_opens_with_its_data_answers_and_settings()
         let main: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(
             fixture().join("expected").join(&file),
         )?)?;
+        let main = with_settings_differences(&path, main);
         let v2: serde_json::Value = serde_json::from_str(&server.get(&path).await?)?;
         let lost = contains(&main, &v2, &path);
         assert!(lost.is_empty(), "{lost:#?}");
+        routes.push(path);
+    }
+    for SettingsDifference { route, .. } in settings_differences() {
+        assert!(
+            routes.contains(&route),
+            "v2-differences.tsv: main recorded no {route}"
+        );
     }
     // A local login main created still logs in.
     let login = server
