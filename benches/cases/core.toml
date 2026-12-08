@@ -1755,7 +1755,7 @@ pinned = "the generator: person i lives in city c(i mod 1000)"
 route = {}
 # The server's defaults inside this case's cap: 4 GiB per query (nrese-server policy.rs,
 # DEFAULT_QUERY_MEMORY_BYTES), all queries half the memory (store_env.rs, "50%" of 6 GB). Without
-# them perf_lab's queries have no limit, and no level a request charges can refuse.
+# them perf_lab's queries have neither a request limit nor a queries' pool, only the process's budget.
 env = { NRESE_MAX_QUERY_MEMORY_BYTES = "4294967296", NRESE_MAX_TOTAL_QUERY_MEMORY_BYTES = "3221225472" }
 cap_gb = 6
 systems = ["qlever:plain", "oxigraph:plain", "jena:plain", "virtuoso:plain"]

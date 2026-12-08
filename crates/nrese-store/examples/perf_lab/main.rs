@@ -52,8 +52,9 @@
 //!   (graph-level access control: not the default graph, not the inferred statements), the
 //!   values and routes the report records included.
 //!   `NRESE_MAX_QUERY_MEMORY_BYTES` and `NRESE_MAX_TOTAL_QUERY_MEMORY_BYTES` (bytes; unset or
-//!   0: none, the lab's default) give each query a memory limit within a limit for all
-//!   queries, as the server's request limit and pool do: the envelope a request has there.
+//!   0: none, the lab's default) give each query of the query set a memory limit within a
+//!   limit for all queries, as the server's request limit and pool do: the envelope a request
+//!   has there. The support reader's tally builds its own request, without the limit.
 //!   `--qerror` measures the planner's estimates: every operator with an estimate, over
 //!   every query, gets its q-error, `max(estimate, rows) / min(estimate, rows)` (both at
 //!   least 1; Moerkotte et al., VLDB 2009), summarised per operator (median, p90, max, the
