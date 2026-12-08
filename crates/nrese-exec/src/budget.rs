@@ -4172,52 +4172,91 @@ mod tests {
         );
     }
 
-    /// Spec (this file: a refill "never refused", an optional charge "never waiting"): what
-    /// may go without never waits for it. While another charge holds the pool between its
-    /// steps, a refill at the pool and an optional charge within it return at once with
-    /// nothing taken.
-    #[test]
-    fn a_refill_or_an_optional_charge_never_waits_for_the_pool() {
+    /// A charge of `bytes` at `pool` on a thread of its own, held between its steps at the
+    /// pool and at the level above (the pool's lock taken) until the sender is used or
+    /// dropped. Its handle: whether it was admitted.
+    fn charge_held_between_levels(
+        pool: &Arc<SharedBudget>,
+        bytes: usize,
+    ) -> (std::thread::JoinHandle<bool>, std::sync::mpsc::Sender<()>) {
         use std::sync::mpsc;
-        use std::time::{Duration, Instant};
-        let process = SharedBudget::new(100);
-        let pool = SharedBudget::within(50, Arc::clone(&process));
-        // A charge held between its steps at the pool until told to go on.
         let (holding, held) = mpsc::channel();
         let (go, wait) = mpsc::channel::<()>();
         let holder = {
-            let pool = Arc::clone(&pool);
+            let pool = Arc::clone(pool);
             std::thread::spawn(move || {
                 seam::between_levels_once(move || {
                     holding.send(()).unwrap();
-                    wait.recv().unwrap();
+                    let _ = wait.recv();
                 });
-                pool.charge_as(5, Wait::Yes).is_ok()
+                pool.charge_as(bytes, Wait::Yes).is_ok()
             })
         };
         held.recv()
             .expect("the holder didn't pass between the levels");
-        let optional = {
+        (holder, go)
+    }
+
+    /// Spec (this file: a refill "never refused" and "never waiting"): a refill may go
+    /// without, so never waits for it. While another charge holds the pool between its
+    /// steps, a refill at the pool returns at once with nothing taken.
+    #[test]
+    fn a_refill_never_waits_for_the_pool() {
+        use std::time::{Duration, Instant};
+        let process = SharedBudget::new(100);
+        let pool = SharedBudget::within(50, Arc::clone(&process));
+        let (holder, go) = charge_held_between_levels(&pool, 5);
+        let refill = {
             let pool = Arc::clone(&pool);
-            std::thread::spawn(move || {
-                let refill = pool.take_up_to(10);
-                let budget = Budget::new(usize::MAX).within(Some(Arc::clone(&pool)));
-                (refill, budget.try_take(4))
-            })
+            std::thread::spawn(move || pool.take_up_to(10))
         };
         let deadline = Instant::now() + Duration::from_secs(10);
-        while !optional.is_finished() {
+        while !refill.is_finished() {
             if Instant::now() >= deadline {
                 go.send(()).unwrap();
-                panic!("a refill or an optional charge waited for the pool");
+                panic!("a refill waited for the pool");
             }
             std::thread::yield_now();
         }
-        let taken = optional.join().expect("the optional work panicked");
+        let taken = refill.join().expect("the refill panicked");
         go.send(()).unwrap();
         // The premise: the holder's charge, held meanwhile, is then admitted.
         assert!(holder.join().expect("the holder panicked"), "the holder");
-        assert_eq!(taken, (0, false), "taken while the pool was held");
+        assert_eq!(taken, 0, "taken while the pool was held");
+        assert_eq!((pool.used(), process.used()), (5, 5), "left charged");
+    }
+
+    /// Spec (this file: an optional charge "never waits for room"; it may wait for a shared
+    /// level's lock, held across two atomic steps): made while another charge holds the pool
+    /// between its steps, an optional charge within the pool waits for the pool's lock, and
+    /// once it frees takes its growth where there is room, rather than going without.
+    #[test]
+    fn an_optional_charge_waits_for_the_pools_lock_then_takes_its_growth() {
+        use std::time::{Duration, Instant};
+        let process = SharedBudget::new(100);
+        let pool = SharedBudget::within(50, Arc::clone(&process));
+        let (holder, go) = charge_held_between_levels(&pool, 5);
+        let optional = {
+            let (pool, process) = (Arc::clone(&pool), Arc::clone(&process));
+            std::thread::spawn(move || {
+                let budget = Budget::new(usize::MAX).within(Some(Arc::clone(&pool)));
+                // Read while the growth is still held, before the budget releases it.
+                (budget.try_take(4), pool.used(), process.used())
+            })
+        };
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while pool.used.waiting.load(Ordering::SeqCst) == 0 {
+            if optional.is_finished() || Instant::now() >= deadline {
+                go.send(()).unwrap();
+                panic!("the optional charge didn't wait for the pool's lock");
+            }
+            std::thread::yield_now();
+        }
+        go.send(()).unwrap();
+        let taken = optional.join().expect("the optional charge panicked");
+        // The premise: the holder's charge, held meanwhile, is then admitted.
+        assert!(holder.join().expect("the holder panicked"), "the holder");
+        assert_eq!(taken, (true, 9, 9), "the growth, taken once the lock freed");
         assert_eq!((pool.used(), process.used()), (5, 5), "left charged");
     }
 }
