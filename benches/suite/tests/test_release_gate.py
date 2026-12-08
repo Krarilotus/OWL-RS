@@ -4214,6 +4214,53 @@ sys.exit(int(os.environ.get("STUB_EXIT", "0")))
             self.assertEqual((first, second), (dead.with_name(f"{dead.name}.{os.getpid()}"), None))
             self.assertTrue((first / "frozen").exists())
 
+    def test_a_link_at_a_claims_name_is_not_followed_in_a_private_session(self):
+        """Spec (timing-guard review r5, S1): in a private session the claim's destination is resolved
+        (hosts.evidence_path), so a link at the claim's name moved the dead run's directory to the
+        link's target. A link there is no claim: the directory is left where it is."""
+        with tempfile.TemporaryDirectory() as tmp:
+            dead, elsewhere = self.dead_run(Path(tmp) / "home"), Path(tmp) / "elsewhere"
+            elsewhere.mkdir()
+            try:
+                dead.with_name(f"{dead.name}.{os.getpid()}").symlink_to(elsewhere, target_is_directory=True)
+            except OSError:
+                self.skipTest("a link needs a privilege on Windows: checked on Linux")
+            with patch.object(fast.hosts, "private_session", return_value=True), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                claimed = fast.claim(dead)
+            self.assertEqual((claimed, (dead / "frozen").exists(), list(elsewhere.iterdir())), (None, True, []))
+
+    def test_a_watcher_whose_pid_cannot_be_recorded_is_not_left_running(self):
+        """Spec (timing-guard review r5, S2): the watcher started before its watcher.pid was checked and
+        written, so a refused or failed write raised with the watcher still running, its pid nowhere
+        for a later run to find. A refused path starts none; a failed write stops the one started."""
+        for row, refuse in (("refused", True), ("write failed", False)):
+            with self.subTest(row), tempfile.TemporaryDirectory() as tmp:
+                tree, state, spawn, started = Path(tmp) / "tree", Path(tmp) / "quiet", subprocess.Popen, []
+                (tree / "scripts" / "lib").mkdir(parents=True)
+                (tree / "scripts" / "lib" / "quiet-watch.py").write_text("import time\ntime.sleep(60)\n", encoding="utf-8")
+                (state / "watcher.pid").mkdir(parents=True)  # a directory: the write fails
+                checked = fast.hosts.evidence_path
+
+                def evidence_path(path, *a, **k):
+                    if refuse and Path(path).name == "watcher.pid":
+                        raise ValueError(f"refused: {path}")
+                    return checked(path, *a, **k)
+                try:
+                    with patch.object(fast, "ROOT", tree), patch.object(fast, "unwatchable", return_value=None), \
+                            patch.dict(os.environ, {"NRESE_QUIET_STATE": str(state)}), \
+                            patch.object(fast.hosts, "evidence_path", side_effect=evidence_path), \
+                            patch.object(fast.subprocess, "Popen", side_effect=lambda *a, **k: started.append(spawn(*a, **k)) or started[-1]), \
+                            self.assertRaises((ValueError, OSError)):
+                        with fast.watched("block"):
+                            pass
+                    self.assertEqual([p.args for p in started if p.poll() is None], [])
+                    self.assertEqual(len(started), 0 if refuse else 1)
+                finally:
+                    for p in started:
+                        p.kill()
+                        p.wait()
+
     def test_settling_a_dead_runs_directory_removes_only_what_a_watch_writes_and_follows_no_link(self):
         """Spec (timing-guard review r2, S6): settling removed any pid-named directory whole, and
         followed a link named like a pid. Only a watch's own files go, and a link is no run's."""

@@ -284,7 +284,7 @@ def claim(left: Path) -> Path | None:
     """A dead run's watch directory (QUIET_HOME/<runner pid>[.<claimer pid>...]) renamed to this run's claim
     (its name and this pid: unique), once its runner and any earlier claimer are gone and then its watcher
     (watcher.pid, read only after them: a runner alive then may still record it) (alive: /proc/<pid>);
-    None for a link or no such directory, while one lives, or when another run's rename came first."""
+    None for a link or no such directory, a link at its claim's name, while one lives, or when another run's rename came first."""
     pids = left.name.split(".")
     if left.is_symlink() or not left.is_dir() or not all(p.isdigit() for p in pids):
         return None
@@ -298,8 +298,11 @@ def claim(left: Path) -> Path | None:
         watcher = (left / "watcher.pid").read_text(encoding="utf-8").split()
     if any(Path(f"/proc/{p}").exists() for p in watcher):
         return None
+    if left.with_name(f"{left.name}.{os.getpid()}").is_symlink():  # evidence_path would follow it
+        print(f"watch: {left}.{os.getpid()} is a link: {left} left there")
+        return None
     with contextlib.suppress(OSError):
-        return left.rename(left.with_name(f"{left.name}.{os.getpid()}"))
+        return left.rename(hosts.evidence_path(left.with_name(f"{left.name}.{os.getpid()}")))
     return None
 
 
@@ -327,8 +330,8 @@ def watched(scope: str):
                 raise RuntimeError(f"{left / 'frozen'} is a link, not a watch's journal")
             print(f"watch: {left / 'frozen'} is a link, not a watch's journal: left there")
             continue
-        if (left / "frozen").is_file() and subprocess.run([sys.executable, script, str(left), "--resume"],
-                                                         check=False).returncode:
+        if (left / "frozen").is_file() and hosts.launch(subprocess.run, [sys.executable, script, str(left), "--resume"],
+                                                        check=False).returncode:
             raise RuntimeError(f"an earlier watcher's suspensions couldn't be resumed ({left / 'frozen'})")
         if left != state:
             for name in WATCH_FILES:
@@ -340,8 +343,14 @@ def watched(scope: str):
     for old in ("verdict.json", "watch.log"):
         (state / old).unlink(missing_ok=True)
     token = os.environ.get("NRESE_QUIET_TOKEN") or f"{scope}-{os.getpid()}"
-    watcher = subprocess.Popen([sys.executable, script, str(state), str(os.getpid()), token])
-    (state / "watcher.pid").write_text(str(watcher.pid), encoding="utf-8")
+    hosts.evidence_path(state / "watcher.pid")  # refused before the watcher starts, not after
+    watcher = hosts.launch(subprocess.Popen, [sys.executable, script, str(state), str(os.getpid()), token])
+    try:
+        hosts.evidence_path(state / "watcher.pid").write_text(str(watcher.pid), encoding="utf-8")
+    except BaseException:
+        watcher.terminate()
+        watcher.wait()
+        raise
     WATCHING.add(scope)
     try:
         yield reading
