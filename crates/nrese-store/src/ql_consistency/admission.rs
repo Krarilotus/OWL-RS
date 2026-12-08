@@ -3,6 +3,9 @@
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 
+use nrese_exec::memory::MemoryWatch;
+use nrese_exec::stop::ROOM_GRAIN;
+use nrese_exec::{Budget, BudgetExceeded, POLL_UNITS};
 use nrese_owl::{
     Axiom, Characteristic, ClassExpr, DataRange, Diagnostic, EntityKind, ExprId, FunctionalKeys,
     ObjProp, Ontology, RangeId, Statement, Term,
@@ -93,10 +96,144 @@ mod tests;
 #[cfg(test)]
 pub(super) use tests::{Selected, read};
 
+/// What the assessment admits an allocation by before making it (D16-1532): its scratch
+/// budget, and the process watch, if there is one.
+#[derive(Clone, Copy)]
+pub(super) struct Admit<'a> {
+    pub(super) scratch: &'a Budget,
+    pub(super) room: Option<&'a MemoryWatch>,
+}
+
+impl Admit<'_> {
+    /// Admits `bytes` about to be allocated: charged to the scratch and released at once,
+    /// and from [`ROOM_GRAIN`] up held against the process room read now, which counts what
+    /// is already live. A smaller allocation goes on the latest memory sample.
+    pub(super) fn admit(self, bytes: usize) -> crate::StoreResult<()> {
+        self.scratch.charge(bytes)?;
+        self.scratch.release(bytes);
+        let Some(watch) = self.room.filter(|_| bytes >= ROOM_GRAIN) else {
+            return Ok(());
+        };
+        let reading = watch.room().ok();
+        if reading.is_some_and(|room| u64::try_from(bytes).is_ok_and(|bytes| bytes <= room)) {
+            return Ok(());
+        }
+        let narrow = |bytes: u64| usize::try_from(bytes).unwrap_or(usize::MAX);
+        let held = watch.limit().saturating_sub(reading.unwrap_or(0));
+        Err(BudgetExceeded {
+            limit: narrow(watch.limit()),
+            requested: bytes,
+            used: narrow(held),
+            shared: true,
+            unread: reading.is_none(),
+            rows: None,
+            for_held: false,
+        }
+        .into())
+    }
+
+    /// A figure, or its refusal where checked arithmetic couldn't count it.
+    fn counted(self, figure: Option<usize>) -> Result<usize, BudgetExceeded> {
+        figure.ok_or_else(|| self.refusal(usize::MAX))
+    }
+
+    /// `requested` bytes refused by the scratch's own measure: past counting, or not given.
+    fn refusal(self, requested: usize) -> BudgetExceeded {
+        BudgetExceeded {
+            limit: self.scratch.limit(),
+            requested,
+            used: self.scratch.used(),
+            shared: false,
+            unread: false,
+            rows: None,
+            for_held: false,
+        }
+    }
+
+    /// `out` grown once by `slots` clauses whose new payload owns `heap` bytes: admitted,
+    /// then reserved exactly.
+    fn grow(
+        self,
+        out: &mut Vec<Clause>,
+        slots: Option<usize>,
+        heap: Option<usize>,
+    ) -> crate::StoreResult<()> {
+        let slots = self.counted(slots)?;
+        let bytes = out.len().checked_add(slots);
+        let bytes = bytes.and_then(|n| n.checked_mul(size_of::<Clause>())?.checked_add(heap?));
+        let bytes = self.counted(bytes)?;
+        self.admit(bytes)?;
+        out.try_reserve_exact(slots)
+            .map_err(|_| self.refusal(bytes))?;
+        Ok(())
+    }
+
+    /// The clauses of `premises` by reference, their buffer admitted first.
+    pub(super) fn clauses<'p>(
+        self,
+        premises: impl Iterator<Item = &'p Premise> + Clone,
+    ) -> crate::StoreResult<Vec<&'p Clause>> {
+        let count = premises.clone().try_fold(0usize, |count, premise| {
+            count.checked_add(premise.clauses.len())
+        });
+        let count = self.counted(count)?;
+        let bytes = self.counted(count.checked_mul(size_of::<&Clause>()))?;
+        self.admit(bytes)?;
+        let mut clauses = Vec::new();
+        clauses
+            .try_reserve_exact(count)
+            .map_err(|_| self.refusal(bytes))?;
+        clauses.extend(premises.flat_map(|premise| &premise.clauses));
+        Ok(clauses)
+    }
+}
+
+/// Why the reader left an axiom out: an omission's cause, or the assessment's own error,
+/// which no omission handles.
+enum Refused {
+    Cause(Cause),
+    Fatal(crate::StoreError),
+}
+
+impl From<Cause> for Refused {
+    fn from(cause: Cause) -> Self {
+        Self::Cause(cause)
+    }
+}
+
+impl From<crate::StoreError> for Refused {
+    fn from(error: crate::StoreError) -> Self {
+        Self::Fatal(error)
+    }
+}
+
+/// Polls `stop` every [`POLL_UNITS`] units of one walk.
+fn poll(stop: &dyn Fn() -> bool, unit: usize) -> crate::StoreResult<()> {
+    if unit.is_multiple_of(POLL_UNITS as usize) {
+        super::check_stop(stop)?;
+    }
+    Ok(())
+}
+
+/// Each operand of one list read once, polled: one input structure's work.
+fn decode<T, D, E: From<crate::StoreError>>(
+    stop: &dyn Fn() -> bool,
+    operands: &[T],
+    mut read: impl FnMut(&T) -> Result<D, E>,
+) -> Result<Vec<D>, E> {
+    let mut decoded = Vec::with_capacity(operands.len());
+    for (unit, operand) in operands.iter().enumerate() {
+        poll(stop, unit)?;
+        decoded.push(read(operand)?);
+    }
+    Ok(decoded)
+}
+
 struct Reader<'a> {
     ontology: &'a Ontology,
     name: &'a dyn Fn(Term) -> String,
     stop: &'a dyn Fn() -> bool,
+    admit: Admit<'a>,
     class_keys: RefCell<FunctionalKeys>,
     definitions: BTreeMap<Term, (usize, RangeId)>,
     invalid_definitions: BTreeSet<Term>,
@@ -164,11 +301,13 @@ fn read_axioms<'a>(
     ontology: &'a Ontology,
     name: &'a dyn Fn(Term) -> String,
     stop: &'a dyn Fn() -> bool,
+    admit: Admit<'a>,
 ) -> crate::StoreResult<Reader<'a>> {
     let mut reader = Reader {
         ontology,
         name,
         stop,
+        admit,
         class_keys: RefCell::default(),
         definitions: BTreeMap::new(),
         invalid_definitions: BTreeSet::new(),
@@ -210,6 +349,7 @@ pub(super) fn prepare(
     ontology: &Ontology,
     name: &dyn Fn(Term) -> String,
     stop: &dyn Fn() -> bool,
+    admit: Admit<'_>,
 ) -> crate::StoreResult<Prepared> {
     let Reader {
         mut reading,
@@ -218,8 +358,8 @@ pub(super) fn prepare(
         readings: undeclared,
         disputed,
         ..
-    } = read_axioms(ontology, name, stop)?;
-    let checks = DataChecks::new(&reading.premises, stop)?;
+    } = read_axioms(ontology, name, stop, admit)?;
+    let checks = DataChecks::new(&reading.premises, stop, admit)?;
     reading.unstable.extend(&undeclared);
     reading.unstable.extend(&disputed);
     let mut by_source = BTreeMap::<_, Vec<_>>::new();
@@ -583,8 +723,10 @@ impl Reader<'_> {
             }
             return Ok(());
         }
-        let Err(cause) = self.normalise(index, axiom) else {
-            return Ok(());
+        let cause = match self.normalise(index, axiom) {
+            Ok(()) => return Ok(()),
+            Err(Refused::Cause(cause)) => cause,
+            Err(Refused::Fatal(error)) => return Err(error),
         };
         if matches!(cause, Cause::OmittedPositive | Cause::OmittedNegative)
             && let Some(binding) = self.read_witness(index, axiom)?
@@ -625,21 +767,16 @@ impl Reader<'_> {
         use Axiom::*;
         use Clause as K;
         let mut binding = None;
+        // A list's operands, read here; its pairs go in once its bridges are known.
+        let (mut classes, mut individuals) = (None, None);
         let result = match axiom {
             SubClassOf(left, right) => witness
                 .sub(*left)
                 .and_then(|left| witness.sup(left, *right)),
-            DisjointClasses(expressions) => {
-                let classes = expressions
-                    .iter()
-                    .map(|&expression| witness.sub(expression))
-                    .collect::<Result<Vec<_>, _>>();
-                classes.map(|classes| {
-                    pairs(&classes, |a, b| {
-                        witness.out.push(K::DisjointClass(a.clone(), b.clone()))
-                    })
-                })
-            }
+            DisjointClasses(expressions) => decode(self.stop, expressions, |&expression| {
+                witness.sub(expression)
+            })
+            .map(|read| classes = Some(read)),
             ObjectPropertyDomain(property, right) => {
                 witness.sup(Concept::Exists(self.role(*property)), *right)
             }
@@ -667,29 +804,69 @@ impl Reader<'_> {
                     .push(K::ObjectAssertion(self.label(*property), subject, object));
                 Ok(())
             }
-            DifferentIndividuals(individuals) => {
-                pairs(individuals, |a, b| {
-                    witness
-                        .out
-                        .push(K::Different(self.individual(*a), self.individual(*b)))
-                });
-                Ok(())
+            DifferentIndividuals(members) => {
+                decode(self.stop, members, |&a| Ok(self.individual(a)))
+                    .map(|read| individuals = Some(read))
             }
             _ => return Ok(None),
         };
         match result {
             Ok(()) => {
-                witness.bridges()?;
-                let Abstraction { used, out, .. } = witness;
+                let bridges = witness.bridges()?;
+                let Abstraction { used, mut out, .. } = witness;
+                if let Some(classes) = classes {
+                    self.expand(&classes, 1, bridges, &mut out, |a, b, out| {
+                        out.push(K::DisjointClass(a.clone(), b.clone()))
+                    })?;
+                } else if let Some(individuals) = individuals {
+                    self.expand(&individuals, 1, bridges, &mut out, |a, b, out| {
+                        out.push(K::Different(a.clone(), b.clone()))
+                    })?;
+                } else {
+                    let heap = bridges.iter().map(Heap::heap).sum();
+                    self.admit.grow(&mut out, Some(bridges.len()), Some(heap))?;
+                    out.extend(bridges);
+                }
                 self.keep(index, &used, out);
             }
             Err(WitnessError::Omitted) => {}
             Err(WitnessError::Stopped) => return Err(crate::StoreError::MaterialisationCancelled),
+            Err(WitnessError::Fatal(error)) => return Err(error),
         }
         Ok(binding)
     }
 
-    fn normalise(&mut self, index: usize, axiom: &Axiom) -> Result<(), Cause> {
+    /// A k-ary list's pairs into `out`, `per_pair` clauses each, then `after` (D16-1532):
+    /// `out` grows once by all of them, admitted first, and the pairs are polled.
+    fn expand<D: Heap>(
+        &self,
+        operands: &[D],
+        per_pair: usize,
+        after: Vec<Clause>,
+        out: &mut Vec<Clause>,
+        mut visit: impl FnMut(&D, &D, &mut Vec<Clause>),
+    ) -> crate::StoreResult<()> {
+        let k = operands.len();
+        let others = k.saturating_sub(1);
+        let slots = (k.checked_mul(others).map(|twice| twice / 2))
+            .and_then(|pairs| pairs.checked_mul(per_pair)?.checked_add(after.len()));
+        let heap = (operands.iter())
+            .try_fold(0usize, |sum, operand| sum.checked_add(operand.heap()))
+            .and_then(|sum| sum.checked_mul(others)?.checked_mul(per_pair));
+        self.admit.grow(out, slots, heap)?;
+        let mut unit = 0;
+        for (i, left) in operands.iter().enumerate() {
+            for right in &operands[i + 1..] {
+                poll(self.stop, unit)?;
+                unit += 1;
+                visit(left, right, out);
+            }
+        }
+        out.extend(after);
+        Ok(())
+    }
+
+    fn normalise(&mut self, index: usize, axiom: &Axiom) -> Result<(), Refused> {
         use Axiom::*;
         use Clause as K;
         let mut used = BTreeSet::new();
@@ -707,36 +884,39 @@ impl Reader<'_> {
             }
             EquivalentClasses(_) => unreachable!("classified by direction"),
             DisjointClasses(expressions) => {
-                let classes = expressions
-                    .iter()
-                    .map(|&expression| self.subclass(expression, &mut used))
-                    .collect::<Result<Vec<_>, _>>()
-                    .map_err(|cause| {
-                        if cause == Cause::OmittedPositive {
+                let classes = decode(self.stop, expressions, |&expression| {
+                    self.subclass(expression, &mut used).map_err(|cause| {
+                        Refused::Cause(if cause == Cause::OmittedPositive {
                             Cause::OmittedNegative
                         } else {
                             cause
-                        }
-                    })?;
-                pairs(&classes, |a, b| {
-                    clauses.push(K::DisjointClass(a.clone(), b.clone()))
-                });
+                        })
+                    })
+                })?;
+                self.expand(&classes, 1, Vec::new(), &mut clauses, |a, b, out| {
+                    out.push(K::DisjointClass(a.clone(), b.clone()))
+                })?;
             }
             SubObjectPropertyOf(chain, right) => match chain.as_slice() {
                 [left] => clauses.push(K::IncludeObjectProperty(
                     self.role(*left),
                     self.role(*right),
                 )),
-                _ => return Err(Cause::OmittedPositive),
+                _ => return Err(Cause::OmittedPositive.into()),
             },
-            EquivalentObjectProperties(properties) => pairs(properties, |a, b| {
-                let (a, b) = (self.role(*a), self.role(*b));
-                clauses.push(K::IncludeObjectProperty(a.clone(), b.clone()));
-                clauses.push(K::IncludeObjectProperty(b, a));
-            }),
-            DisjointObjectProperties(properties) => pairs(properties, |a, b| {
-                clauses.push(K::DisjointObjectProperty(self.role(*a), self.role(*b)));
-            }),
+            EquivalentObjectProperties(properties) => {
+                let roles = decode(self.stop, properties, |p| Ok::<_, Refused>(self.role(*p)))?;
+                self.expand(&roles, 2, Vec::new(), &mut clauses, |a, b, out| {
+                    out.push(K::IncludeObjectProperty(a.clone(), b.clone()));
+                    out.push(K::IncludeObjectProperty(b.clone(), a.clone()));
+                })?;
+            }
+            DisjointObjectProperties(properties) => {
+                let roles = decode(self.stop, properties, |p| Ok::<_, Refused>(self.role(*p)))?;
+                self.expand(&roles, 1, Vec::new(), &mut clauses, |a, b, out| {
+                    out.push(K::DisjointObjectProperty(a.clone(), b.clone()))
+                })?;
+            }
             InverseObjectProperties(a, b) => {
                 let (a, b) = (self.role(*a), self.role(*b).inverse());
                 clauses.push(K::IncludeObjectProperty(a.clone(), b.clone()));
@@ -751,7 +931,7 @@ impl Reader<'_> {
                     Characteristic::Asymmetric => K::Asymmetric(role),
                     Characteristic::Reflexive => K::Reflexive(role),
                     Characteristic::Irreflexive => K::Irreflexive(role),
-                    _ => return Err(Cause::OmittedPositive),
+                    _ => return Err(Cause::OmittedPositive.into()),
                 });
             }
             ObjectPropertyDomain(p, class) | ObjectPropertyRange(p, class) => {
@@ -766,14 +946,19 @@ impl Reader<'_> {
                     clauses.push(K::IncludeDataProperty(self.label(*a), self.label(*b)));
                 }
             }
-            EquivalentDataProperties(properties) => pairs(properties, |a, b| {
-                let (a, b) = (self.label(*a), self.label(*b));
-                clauses.push(K::IncludeDataProperty(a.clone(), b.clone()));
-                clauses.push(K::IncludeDataProperty(b, a));
-            }),
-            DisjointDataProperties(properties) => pairs(properties, |a, b| {
-                clauses.push(K::DisjointDataProperty(self.label(*a), self.label(*b)));
-            }),
+            EquivalentDataProperties(properties) => {
+                let names = decode(self.stop, properties, |p| Ok::<_, Refused>(self.label(*p)))?;
+                self.expand(&names, 2, Vec::new(), &mut clauses, |a, b, out| {
+                    out.push(K::IncludeDataProperty(a.clone(), b.clone()));
+                    out.push(K::IncludeDataProperty(b.clone(), a.clone()));
+                })?;
+            }
+            DisjointDataProperties(properties) => {
+                let names = decode(self.stop, properties, |p| Ok::<_, Refused>(self.label(*p)))?;
+                self.expand(&names, 1, Vec::new(), &mut clauses, |a, b, out| {
+                    out.push(K::DisjointDataProperty(a.clone(), b.clone()))
+                })?;
+            }
             DataPropertyDomain(property, class) => {
                 let exists = Concept::DataExists(self.label(*property), vec![Datatype::Literal]);
                 self.superclass(&exists, *class, &mut used, &mut clauses)?;
@@ -803,7 +988,8 @@ impl Reader<'_> {
                         Cause::OmittedNegative
                     } else {
                         Cause::OmittedPositive
-                    });
+                    }
+                    .into());
                 }
                 clauses.push(K::ObjectAssertion(
                     self.label(*property),
@@ -813,7 +999,7 @@ impl Reader<'_> {
             }
             DataPropertyAssertion(property, subject, value) => {
                 let Some(literal) = self.ontology.data.literals.get(value) else {
-                    return Err(Cause::Residue);
+                    return Err(Cause::Residue.into());
                 };
                 let individual = self.individual(*subject);
                 let binding = self
@@ -828,7 +1014,7 @@ impl Reader<'_> {
                     literal,
                     self.premises(index, &used),
                 ) else {
-                    return Err(Cause::InvalidLiteral);
+                    return Err(Cause::InvalidLiteral.into());
                 };
                 if fact.opaque() {
                     self.reading.omissions.note(Cause::UnknownDatatype);
@@ -852,18 +1038,21 @@ impl Reader<'_> {
                     .iter()
                     .any(|id| self.ontology.anonymous.contains(id))
                 {
-                    return Err(Cause::OmittedNegative);
+                    return Err(Cause::OmittedNegative.into());
                 }
-                pairs(individuals, |a, b| {
-                    clauses.push(K::Different(self.individual(*a), self.individual(*b)))
-                });
+                let names = decode(self.stop, individuals, |a| {
+                    Ok::<_, Refused>(self.individual(*a))
+                })?;
+                self.expand(&names, 1, Vec::new(), &mut clauses, |a, b, out| {
+                    out.push(K::Different(a.clone(), b.clone()))
+                })?;
             }
-            SameIndividual(..) => return Err(Cause::OmittedPositive),
+            SameIndividual(..) => return Err(Cause::OmittedPositive.into()),
             DisjointUnion(..)
             | HasKey(..)
             | FunctionalDataProperty(..)
             | NegativeObjectPropertyAssertion(..)
-            | NegativeDataPropertyAssertion(..) => return Err(Cause::OmittedNegative),
+            | NegativeDataPropertyAssertion(..) => return Err(Cause::OmittedNegative.into()),
         }
         self.keep(index, &used, clauses);
         Ok(())
@@ -882,6 +1071,14 @@ struct Abstraction<'a, 'm> {
 enum WitnessError {
     Omitted,
     Stopped,
+    /// The assessment's own error, which no omission handles.
+    Fatal(crate::StoreError),
+}
+
+impl From<crate::StoreError> for WitnessError {
+    fn from(error: crate::StoreError) -> Self {
+        Self::Fatal(error)
+    }
 }
 
 impl Abstraction<'_, '_> {
@@ -909,17 +1106,24 @@ impl Abstraction<'_, '_> {
         Ok(name)
     }
 
-    fn bridges(&mut self) -> crate::StoreResult<()> {
+    /// The bridges of the pending witness classes, in a vector of their own: the caller
+    /// admits `out`'s growth by them before it appends them.
+    fn bridges(&mut self) -> crate::StoreResult<Vec<Clause>> {
+        let before = std::mem::take(&mut self.out);
         while let Some((expression, name)) = self.pending.pop() {
             super::check_stop(self.reader.stop)?;
-            if matches!(self.sup_root(&name, expression), Err(WitnessError::Stopped)) {
-                return Err(crate::StoreError::MaterialisationCancelled);
+            match self.sup_root(&name, expression) {
+                Err(WitnessError::Stopped) => {
+                    return Err(crate::StoreError::MaterialisationCancelled);
+                }
+                Err(WitnessError::Fatal(error)) => return Err(error),
+                _ => {}
             }
             if let Ok(left) = self.reader.subclass(expression, &mut self.used) {
                 self.out.push(Clause::IncludeClass(left, name));
             }
         }
-        Ok(())
+        Ok(std::mem::replace(&mut self.out, before))
     }
 
     fn sub(&mut self, expression: ExprId) -> Result<Concept, WitnessError> {
@@ -993,12 +1197,4 @@ fn conjuncts(ontology: &Ontology, root: ExprId) -> impl Iterator<Item = ExprId> 
         }
         None
     })
-}
-
-fn pairs<T>(items: &[T], mut visit: impl FnMut(&T, &T)) {
-    for (i, left) in items.iter().enumerate() {
-        for right in &items[i + 1..] {
-            visit(left, right);
-        }
-    }
 }

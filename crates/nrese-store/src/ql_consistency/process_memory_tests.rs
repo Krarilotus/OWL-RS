@@ -142,7 +142,7 @@ fn caller_cancellation_wins_when_the_process_watch_fires() {
             false
         }
     };
-    let result = AssessmentStop::new(&|| cancelled.get(), &memory).run(|stop| {
+    let result = AssessmentStop::new(&|| cancelled.get(), &memory, None).run(|stop| {
         begin_assessment();
         assert!(stop(), "the process watch interrupted the work");
         Err::<(), _>(StoreError::MaterialisationCancelled)

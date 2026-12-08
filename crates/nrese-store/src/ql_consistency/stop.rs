@@ -1,5 +1,7 @@
 use std::cell::Cell;
 
+use nrese_exec::memory::MemoryWatch;
+
 use crate::{StoreError, StoreResult};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -10,16 +12,30 @@ enum Stopped {
 
 pub(crate) struct AssessmentMemory;
 
-/// The independent reasons an asserted-view assessment can stop.
+/// The independent reasons an asserted-view assessment can stop, and the process watch its
+/// reader admits an allocation of a grain or more by (none: no process watch).
 #[derive(Clone, Copy)]
 pub(crate) struct AssessmentStop<'a> {
     caller: &'a dyn Fn() -> bool,
     memory: &'a dyn Fn() -> bool,
+    room: Option<&'a MemoryWatch>,
 }
 
 impl<'a> AssessmentStop<'a> {
-    pub(crate) fn new(caller: &'a dyn Fn() -> bool, memory: &'a dyn Fn() -> bool) -> Self {
-        Self { caller, memory }
+    pub(crate) fn new(
+        caller: &'a dyn Fn() -> bool,
+        memory: &'a dyn Fn() -> bool,
+        room: Option<&'a MemoryWatch>,
+    ) -> Self {
+        Self {
+            caller,
+            memory,
+            room,
+        }
+    }
+
+    pub(crate) fn room(self) -> Option<&'a MemoryWatch> {
+        self.room
     }
 
     pub(crate) fn check_caller(self) -> StoreResult<()> {

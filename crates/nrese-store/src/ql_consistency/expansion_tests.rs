@@ -72,8 +72,8 @@ fn prepared(
         RdfTerm::NamedNode(iri) => iri.into_string(),
         term => term.to_string(),
     };
-    let _ = (scratch, room);
-    admission::prepare(&ontology, &name, &|| false)
+    let admit = admission::Admit { scratch, room };
+    admission::prepare(&ontology, &name, &|| false, admit)
 }
 
 fn refused(result: StoreResult<admission::Prepared>, row: &str) -> nrese_exec::BudgetExceeded {
@@ -107,7 +107,7 @@ fn list_past_the_scratch(members: Members) {
     let budget = Arc::new(Budget::new(TWO_MIB));
     let assessment = store
         .ql_candidate(Some(ruleset), &tx, &budget, || {
-            AssessmentStop::new(&|| false, &|| false)
+            AssessmentStop::new(&|| false, &|| false, None)
         })
         .unwrap()
         .expect("a QL candidate");
@@ -286,6 +286,7 @@ fn a_list_below_the_edge_keeps_its_clash() {
         None,
         Arc::new(Budget::unlimited()),
         crate::config::DEFAULT_QL_HUB_DEGREE,
+        None,
     )
     .unwrap();
     assert_eq!(assessment.verdict(), Verdict::Inconsistent);

@@ -583,6 +583,11 @@ impl MemoryStop {
             .is_some_and(nrese_exec::memory::MemoryWatch::exceeded)
     }
 
+    /// The watch, if the operation has one: for an assessment's room ([`AssessmentStop`]).
+    pub(crate) fn watch(&self) -> Option<&nrese_exec::memory::MemoryWatch> {
+        self.0.as_ref()
+    }
+
     /// What the operation may still take under this watch now
     /// ([`nrese_exec::memory::MemoryWatch::room`]): its room for the reasoner
     /// ([`nrese_reasoner::eval::OperationStop::within`]), which admits by the least of it
@@ -817,7 +822,7 @@ impl StoreService {
                         tx.base(),
                         &state.ruleset,
                         &service.operation_memory(),
-                        AssessmentStop::new(&|| false, &|| memory.exceeded()),
+                        AssessmentStop::new(&|| false, &|| memory.exceeded(), memory.watch()),
                         None,
                         std::sync::Arc::clone(&service.ql_kept),
                     )?
@@ -1222,6 +1227,7 @@ impl StoreService {
         #[cfg(feature = "fault-points")]
         crate::ql_consistency::witness_skipped("fresh assessment", false);
         let started = std::time::Instant::now();
+        let room = stop.room();
         let assessment = stop
             .run(|stop| {
                 let unresolved = crate::dl::query::unread_imports(snapshot, None, stop).collect();
@@ -1237,6 +1243,7 @@ impl StoreService {
                     invalid,
                     kept,
                     self.config.ql_hub_degree,
+                    room,
                 )
             })
             .map(|result| {
@@ -4129,7 +4136,7 @@ impl StoreService {
                     base,
                     &ruleset,
                     &self.operation_memory(),
-                    AssessmentStop::new(caller, &|| memory.exceeded()),
+                    AssessmentStop::new(caller, &|| memory.exceeded(), memory.watch()),
                     None,
                     std::sync::Arc::clone(&self.ql_kept),
                 )?

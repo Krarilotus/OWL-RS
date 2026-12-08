@@ -245,11 +245,12 @@ impl Heap for DataChecks {
 }
 
 impl DataChecks {
-    pub(super) fn new(premises: &[Premise], stop: &dyn Fn() -> bool) -> crate::StoreResult<Self> {
-        let schema = premises
-            .iter()
-            .flat_map(|premise| &premise.clauses)
-            .collect::<Vec<_>>();
+    pub(super) fn new(
+        premises: &[Premise],
+        stop: &dyn Fn() -> bool,
+        admit: super::admission::Admit<'_>,
+    ) -> crate::StoreResult<Self> {
+        let schema = admit.clauses(premises.iter())?;
         let Compiled { upd, rng, disd, .. } = Compiled::new(&schema, stop)?;
         let mut datatypes = BTreeMap::<String, BTreeSet<QlDatatype>>::new();
         for clause in schema {
