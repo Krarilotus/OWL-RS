@@ -242,13 +242,40 @@ fn a_witness_list_whose_room_is_unread_is_refused_at_prepare() {
 
 thread_local! {
     static ROOM_READS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    /// The readings that find room before it drops.
+    static ROOMY: std::cell::Cell<u32> = const { std::cell::Cell::new(1) };
 }
 
-/// Room for the expansion at the first reading, then 512 KiB.
+/// Room for the expansion at the first [`ROOMY`] readings, then 512 KiB.
 fn room_then_less() -> Reading {
     let reads = ROOM_READS.get();
     ROOM_READS.set(reads + 1);
-    Ok(LIMIT - if reads == 0 { 256 << 20 } else { 512 << 10 })
+    let room = if reads < ROOMY.get() {
+        256 << 20
+    } else {
+        512 << 10
+    };
+    Ok(LIMIT - room)
+}
+
+/// The whole-store assessment of `at` with no scratch limit, admitting by `room`.
+fn assessed(at: &Snapshot, room: Option<&MemoryWatch>) -> QlAssessment {
+    let binding = Binding {
+        budget: &Budget::unlimited(),
+        unresolved: &BTreeSet::new(),
+        custom_rules: false,
+    };
+    let hub_degree = crate::config::DEFAULT_QL_HUB_DEGREE;
+    decide_kept(
+        at,
+        binding,
+        &|| false,
+        None,
+        Arc::new(Budget::unlimited()),
+        hub_degree,
+        room,
+    )
+    .unwrap()
 }
 
 /// Contract D, proof 3, the reference collect (attack-d #4): a list whose expansion the
@@ -258,6 +285,7 @@ fn room_then_less() -> Reading {
 fn a_class_list_whose_reference_collect_the_room_refuses_is_refused_at_prepare() {
     const MEMBERS: usize = 513;
     ROOM_READS.set(0);
+    ROOMY.set(1);
     let list = disjoint_list(Members::Classes, MEMBERS, "");
     let refusal = past_the_process_room(&list, room_then_less, Some(512 << 10));
     let pairs = MEMBERS * (MEMBERS - 1) / 2;
@@ -267,6 +295,64 @@ fn a_class_list_whose_reference_collect_the_room_refuses_is_refused_at_prepare()
         2,
         "the expansion's reading, then the collect's"
     );
+}
+
+/// The compile's reference collect (review r1, non-blocking 6): the same list, whose
+/// expansion and first collect the room admits and whose compile's collect the next reading
+/// has no room for, answers undecided for assessment memory through the whole-store
+/// assessment. A plain collect there decides it consistent.
+#[test]
+fn a_class_list_whose_compile_collect_the_room_refuses_answers_assessment_memory() {
+    ROOM_READS.set(0);
+    ROOMY.set(2);
+    let at = dataset([disjoint_list(Members::Classes, 513, "")]);
+    let watch = MemoryWatch::with_reader(LIMIT, room_then_less);
+    let assessment = assessed(&at, Some(&watch));
+    assert_eq!(assessment.verdict(), Verdict::Undecided);
+    assert_eq!(assessment.report().causes, ["assessment-memory"]);
+    assert_eq!(
+        ROOM_READS.get(),
+        3,
+        "the expansion's reading, the first collect's, then the compile's"
+    );
+}
+
+/// Outside a k-ary list's expansion the reader admits nothing (review r1, finding 3): a
+/// subclass's existential whose filler is many long conjuncts, under a room its new clause
+/// buffer fits in and its bridges' strings, already built, don't, is decided as with no
+/// watch, as the line decides it.
+#[test]
+fn a_wide_existential_filler_is_decided_as_with_no_watch() {
+    const CONJUNCTS: usize = 4096;
+    assert!(
+        CONJUNCTS * size_of::<Clause>() < 1 << 20,
+        "the new buffer fits the room"
+    );
+    let mut seed =
+        String::from(":A a owl:Class . :p a owl:ObjectProperty . :a a owl:NamedIndividual , :A . ");
+    let mut filler = String::new();
+    for i in 0..CONJUNCTS {
+        let iri = format!("http://example.com/f{i:0380}");
+        write!(seed, "<{iri}> a owl:Class . ").unwrap();
+        write!(filler, "<{iri}> ").unwrap();
+    }
+    write!(
+        seed,
+        ":A rdfs:subClassOf [ a owl:Restriction ; owl:onProperty :p ; \
+         owl:someValuesFrom [ a owl:Class ; owl:intersectionOf ( {filler}) ] ] ."
+    )
+    .unwrap();
+    let at = dataset([seed]);
+    let unwatched = assessed(&at, None);
+    let watch = MemoryWatch::with_reader(LIMIT, one_mib_of_room);
+    let watched = assessed(&at, Some(&watch));
+    assert_eq!(
+        watched.verdict(),
+        unwatched.verdict(),
+        "{:?}",
+        watched.report().causes
+    );
+    assert_eq!(watched.report().causes, unwatched.report().causes);
 }
 
 /// Contract D, proof 5: a list below the edge, under the same 2 MiB scratch, still
