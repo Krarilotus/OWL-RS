@@ -376,6 +376,8 @@ def watch(state: Path, root: int, token: str) -> int:
     try:
         while not stop["now"]:
             time.sleep(PERIOD_S)
+            if stop["now"]:
+                break  # stopped while asleep: the timed work has ended, and what runs now isn't it
             now, at = processes(), time.monotonic()
             if root not in now:
                 break

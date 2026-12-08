@@ -273,6 +273,9 @@ def watch_record(verdict: Path, scope: str, why: str | None = None) -> dict:
 
 # The watches running in this process, by scope: a case inside a watched block isn't watched again.
 WATCHING: set[str] = set()
+# Without NRESE_QUIET_STATE, a watch's directory is QUIET_HOME/<its pid>: one root per user, so the
+# next run finds and settles what a killed run's watcher left suspended.
+QUIET_HOME = REPORTS.parent / "quiet-watch"
 
 
 @contextlib.contextmanager
@@ -280,20 +283,27 @@ def watched(scope: str):
     """Watches what this process times (scripts/lib/quiet-watch.py, its root this process: all it
     runs is the measurement; the job's own other busy work is suspended meanwhile). The yielded
     dict gets the reading (watch_record()) when the watch ends. NRESE_QUIET_STATE is the watcher's
-    directory (release-gate.sh's, whose resume checks read it); without it, one of its own, removed
-    after. A dead watcher's suspensions there are resumed first; any the watch leaves raise."""
+    directory (release-gate.sh's, whose resume checks read it); without it, QUIET_HOME/<pid>,
+    removed after. A dead watcher's suspensions there (and, without NRESE_QUIET_STATE, in the
+    directories of runs no longer alive) are resumed first; any the watch leaves raise."""
     reading: dict = {}
     if why := unwatchable():
         yield reading
         reading.update(watch_record(Path(), scope, why))
         return
     named = os.environ.get("NRESE_QUIET_STATE")
-    state = Path(named) if named else Path(tempfile.mkdtemp(prefix="nrese-quiet-watch-"))
+    state = Path(named) if named else QUIET_HOME / str(os.getpid())
     state.mkdir(parents=True, exist_ok=True)
     script = str(ROOT / "scripts" / "lib" / "quiet-watch.py")
-    if (state / "frozen").exists() and subprocess.run([sys.executable, script, str(state), "--resume"],
-                                                      check=False).returncode:
-        raise RuntimeError(f"an earlier watcher's suspensions couldn't be resumed ({state / 'frozen'})")
+    # A run is alive while /proc/<pid> is (Linux, where a watch runs); a reused pid only defers it.
+    dead = [] if named else [d for d in QUIET_HOME.iterdir()
+                             if d != state and d.name.isdigit() and not Path(f"/proc/{d.name}").exists()]
+    for left in [state, *dead]:
+        if (left / "frozen").exists() and subprocess.run([sys.executable, script, str(left), "--resume"],
+                                                         check=False).returncode:
+            raise RuntimeError(f"an earlier watcher's suspensions couldn't be resumed ({left / 'frozen'})")
+        if left != state:
+            shutil.rmtree(left, ignore_errors=True)
     for old in ("verdict.json", "watch.log"):
         (state / old).unlink(missing_ok=True)
     token = os.environ.get("NRESE_QUIET_TOKEN") or f"{scope}-{os.getpid()}"
@@ -304,12 +314,14 @@ def watched(scope: str):
     finally:
         WATCHING.discard(scope)
         watcher.terminate()
-        watcher.wait()
-        reading.update(watch_record(state / "verdict.json", scope))
+        # Its verdict counts only after a clean exit: a watcher that failed may have written one from
+        # an incomplete watch, and one stopped before it set its handler (a block shorter than its
+        # start) saw nothing. Both read unwatched.
+        code = watcher.wait()
+        reading.update(watch_record(state / "verdict.json", scope, f"watcher failed (exit {code})" if code else None))
         log = state / "watch.log"
         print(f"watch: {(log.read_text(encoding='utf-8').splitlines() or [''])[-1] if log.is_file() else '-'}")
-        # Its journal, not its exit, says what it left: a watcher stopped before it set its handler
-        # (a block shorter than its start) exits by the signal, having suspended nothing.
+        # Its journal, whatever its exit, says what it left suspended.
         if (state / "frozen").exists():
             raise RuntimeError(f"the watcher left suspensions ({state / 'frozen'})")
         if not named:
@@ -2525,7 +2537,8 @@ def timed_block(args, sides: list[dict], catalog: list[dict], cases: list[dict],
                                 "instance": {k: by_name[name].get(k) for k in ("built", "inode")}}
     args.out.mkdir(parents=True, exist_ok=True)
     # One watch over the block, whoever runs it (the gate, abba, a set's job), stopped before the
-    # reports are written: its reading is every pass's `watch`.
+    # reports are written: its reading is every pass's `watch`. release-gate.sh refuses a harness
+    # whose fast.py lacks the next line.
     with watched("block") as watch:
         for case in cases:
             for name, run in order:

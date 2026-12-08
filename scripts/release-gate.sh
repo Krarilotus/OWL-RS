@@ -516,6 +516,10 @@ block)
   fi
   shift 5
   tree=$(worktree "$harness") || exit 2
+  # The block's watch is its harness's fast.py's (its every pass records it): an older harness would
+  # time the whole block and only then fail for want of a verdict, so it is refused before.
+  grep -qF 'with watched("block")' "$tree/benches/fast/fast.py" \
+    || { log "block $n: the harness $harness's fast.py doesn't watch its blocks: use one with the timing guard (8 Dec 2026)"; exit 2; }
   # Each side: its build of this layout, verified, and what its perf lab can do (CAPABILITIES).
   # A main that is an earlier side's build (a confirmation job's main that is its base) is timed
   # once, as that one (the report treats it so); every other side always runs: an A-B-B-A's A'

@@ -334,6 +334,24 @@ class Verdict(unittest.TestCase):
         self.assertEqual(found["verdict"], "unwatched")
         self.assertEqual((found["watcher"], found["samples"]), (2, 0))
 
+    def test_a_watch_stopped_during_its_first_sleep_takes_no_sample(self):
+        """Spec (timing-guard review r1, S1): SIGTERM means the timed work has ended. A watcher
+        stopped while asleep took one more sample of what ran after it (its root still alive, waiting
+        for the watcher) and could call a block quiet that it never saw."""
+        handler = {}
+
+        def stopped(_period):  # SIGTERM arrives during the sleep
+            handler["term"](watch.signal.SIGTERM, None)
+        with tempfile.TemporaryDirectory() as tmp, \
+                patch.object(watch, "processes", side_effect=[TABLE, TABLE, {}]), \
+                patch.object(watch.time, "sleep", stopped), \
+                patch.object(watch.signal, "signal", lambda sig, f: handler.update(term=f)), \
+                patch.object(watch, "containers", return_value=[]), \
+                patch.object(watch, "Owner", return_value=watch.Owner({})):
+            self.assertEqual(watch.watch(Path(tmp), 20, "token"), 0)
+            found = json.loads((Path(tmp) / "verdict.json").read_text(encoding="utf-8"))
+        self.assertEqual((found["verdict"], found["samples"]), ("unwatched", 0))
+
 
 if __name__ == "__main__":
     unittest.main()

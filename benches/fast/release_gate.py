@@ -4220,6 +4220,11 @@ def main() -> int:
                 summary["context"][key] = float(summary["context"][key]) if "gb" in key else int(summary["context"][key])
         if first is not None:
             try:
+                # A saved round one from before the watch could hold a block disturbed twice: only
+                # its passes, read again here, say whether it was watched and quiet.
+                if (seen := first.get("watch")) != "quiet":
+                    raise ValueError("round 1 report: " + (f"its watch reads {seen}" if seen and seen != "unwatched"
+                                                           else "unwatched: regenerate it from its passes"))
                 if landing_pairing:
                     different = round_input_errors([[first, summary]])
                     screened = landing_screen_cases(first)

@@ -2693,6 +2693,7 @@ printf "no linker" > "$d/release/other"; lld_of "$d" 2>/dev/null || echo not-lld
         accepted a disturbed block, or ran a third attempt. One table over the states a crash leaves
         a block in: what the restarted step runs and keeps. git, the watcher and fast.py are faked
         (the watcher's --resume is the real one); no repository is touched."""
+        import hashlib
         import shutil
         import subprocess
         bash, python = shutil.which("bash"), sys.executable  # as above: this test's own interpreter
@@ -2716,6 +2717,10 @@ printf "no linker" > "$d/release/other"; lld_of "$d" 2>/dev/null || echo not-lld
             "an archival move that fails: no repeat":
                 ("1:ran", {**complete, "quiet-block-1.json": disturbed}, None, ["quiet"], (2, 0, 4, 0, "1:archiving", None),
                  ("mv", "disturbed-pass")),
+            # Spec (timing-guard review r1, S4): a harness whose fast.py doesn't watch its blocks would
+            # time the whole block and then fail for want of a verdict: refused before anything runs.
+            "a harness from before the timing guard: refused, nothing run":
+                (None, {}, None, ["quiet"], (2, 0, 0, 0, None, None), ("old harness", None)),
         }
         rows = [
             ("fresh, quiet", None, {}, None, ["quiet"], (0, 1, 4, 0, "1:accepted", None)),
@@ -2769,16 +2774,20 @@ case " $* " in
 esac
 """, encoding="utf-8", newline="\n")
                 (shim / "python3").chmod(0o755)
-                # git, faked: the revision is a fixed id, its tree empty, a worktree an empty
-                # directory; anything else the step asks fails loudly (no repository is touched).
+                # git, faked: the revision is a fixed id, its tree one fast.py that watches its blocks
+                # (an older harness's doesn't), a worktree that file; anything else the step asks fails
+                # loudly (no repository is touched).
+                fast_py = "" if fault and fault[0] == "old harness" else 'with watched("block") as watch:'
+                stored = f"{fast_py}\n".encode()
+                blob = hashlib.sha1(b"blob %d\0" % len(stored) + stored).hexdigest()
                 (shim / "git").write_text(f"""#!/usr/bin/env bash
 while [ "$1" = -c ] || [ "$1" = -C ]; do shift 2; done
 case "$1 $2" in
   "rev-parse --short=8") echo "${{3:0:8}}" ;;
   "rev-parse --show-object-format") echo sha1 ;;
   "rev-parse HEAD") echo {head} ;;
-  "ls-tree -r") ;;
-  "worktree add") mkdir -p "${{@: -2:1}}" ;;
+  "ls-tree -r") printf '100644 blob {blob}\\tbenches/fast/fast.py\\0' ;;
+  "worktree add") mkdir -p "${{@: -2:1}}/benches/fast"; printf '%s\\n' '{fast_py}' > "${{@: -2:1}}/benches/fast/fast.py" ;;
   "status --porcelain") ;;
   *) if [ "$1" = rev-parse ] && [ $# -eq 2 ]; then echo "$2"; else echo "fake git: $*" >&2; exit 99; fi ;;
 esac
@@ -4036,6 +4045,7 @@ class AbsentSides(unittest.TestCase):
             args = argparse.Namespace(side=[f"{s}:bin-{s}:{REVS[s]}" for s in SIDES], block=1, layout=1,
                                       seed=None, measure=None, fresh_copies=None, out=Path(tmp) / "out", batch=False)
             with patch.object(fast, "RUNTIME", "native"), patch.object(fast, "ROOT", tree), \
+                    patch.object(fast, "QUIET_HOME", Path(tmp) / "quiet-home"), \
                     patch.object(fast, "load_cases", return_value=[case]), \
                     patch.object(fast, "select", return_value=[case]), \
                     patch.object(fast, "prepared_inputs", return_value={"errors": [], "sha256": "p" * 64, "files": {}}), \
@@ -4099,6 +4109,80 @@ class AbsentSides(unittest.TestCase):
         self.assertEqual(len(written), 2 * len(SIDES))
         self.assertEqual([r.get("watch") for r in written], [seen] * len(written))
         self.assertEqual(kept, seen)
+
+    def block_watched_by_a_stub(self, tmp: Path, run_case, env: dict) -> list[dict]:
+        """fast.py block's passes, watched by a stub quiet-watch.py (here on any system) that writes a
+        quiet verdict at once and exits with STUB_EXIT; its --resume settles a journal by removing it."""
+        case = {"name": "lab-olympics", "area": "query", "what": "w", "semantics": "none", "data": "none",
+                "metric": "p50_ms", "cap_gb": 1, "systems": [], "sweep": [["q01"]]}
+        stub = tmp / "tree" / "scripts" / "lib" / "quiet-watch.py"
+        stub.parent.mkdir(parents=True)
+        stub.write_text("""import json, os, sys
+from pathlib import Path
+state = Path(sys.argv[1])
+if sys.argv[2:] == ["--resume"]:
+    (state / "frozen").unlink()
+    sys.exit(0)
+(state / "verdict.new").write_text(json.dumps({"verdict": "quiet", "watcher": 2, "samples": 3, "unowned_share": 0.0}))
+os.replace(state / "verdict.new", state / "verdict.json")
+sys.exit(int(os.environ.get("STUB_EXIT", "0")))
+""", encoding="utf-8")
+        args = argparse.Namespace(side=[f"{s}:bin-{s}:{REVS[s]}" for s in SIDES], block=1, layout=1,
+                                  seed=None, measure=None, fresh_copies=None, out=tmp / "out", batch=False)
+        with patch.object(fast, "RUNTIME", "native"), patch.object(fast, "ROOT", tmp / "tree"), \
+                patch.object(fast, "unwatchable", return_value=None), patch.object(fast, "QUIET_HOME", tmp / "home", create=True), \
+                patch.dict(os.environ, env), \
+                patch.object(fast, "load_cases", return_value=[case]), \
+                patch.object(fast, "select", return_value=[case]), \
+                patch.object(fast, "prepared_inputs", return_value={"errors": [], "sha256": "p" * 64, "files": {}}), \
+                patch.object(fast, "pinned_cpus", return_value=None), \
+                patch.object(fast, "host_state", return_value=None), \
+                patch.object(fast, "binaries", return_value={"verified": True}), \
+                patch.object(fast, "case_inputs", return_value={}), \
+                patch.object(fast, "changed_inputs", return_value=[]), \
+                patch.object(fast.manifest, "git", return_value={"commit": HARNESS, "dirty": 0}), \
+                patch.object(fast.manifest, "machine", return_value=MACHINE), \
+                patch.object(fast, "run_case", side_effect=run_case), contextlib.redirect_stdout(io.StringIO()):
+            if "NRESE_QUIET_STATE" not in env:
+                os.environ.pop("NRESE_QUIET_STATE", None)  # the default directory (patch.dict restores it)
+            fast.block(args)
+        return [json.loads(p.read_text(encoding="utf-8")) for p in sorted((tmp / "out").glob("pass-*.json"))]
+
+    def test_a_watcher_that_fails_leaves_its_block_unwatched_whatever_verdict_it_wrote(self):
+        """Spec (timing-guard review r1, S2): a watcher whose sampling raised after one quiet sample
+        wrote "quiet" from its `finally` and exited non-zero, and the block published clean passes
+        from an incomplete watch. Its verdict counts only after a clean exit."""
+        with tempfile.TemporaryDirectory() as tmp:
+            verdict = Path(tmp) / "quiet" / "verdict.json"
+
+            def run_case(c, label, rep):  # the block lasts until the stub has written its verdict
+                deadline = time.monotonic() + 30
+                while not verdict.exists() and time.monotonic() < deadline:
+                    time.sleep(0.05)
+                return record(case=c["name"])
+            written = self.block_watched_by_a_stub(Path(tmp), run_case, {"NRESE_QUIET_STATE": str(Path(tmp) / "quiet"),
+                                                                         "STUB_EXIT": "1"})
+        self.assertEqual(len(written), 2 * len(SIDES))
+        self.assertEqual({r["watch"]["verdict"] for r in written}, {"unwatched"})
+        self.assertTrue(all(r["watch"]["why"].startswith("watcher failed (exit ") for r in written), written[0]["watch"])
+
+    def test_a_journal_a_dead_run_left_in_the_default_directory_is_resumed_before_the_next_block(self):
+        """Spec (timing-guard review r1, S3): without NRESE_QUIET_STATE each run watched from a new
+        directory, so a journal a killed watcher left was never found again and what it suspended
+        stayed stopped. The next block settles it before it times anything."""
+        with tempfile.TemporaryDirectory() as tmp:
+            ended = subprocess.Popen([sys.executable, "-c", "pass"])
+            ended.wait()
+            dead = Path(tmp) / "home" / str(ended.pid)  # a run no longer alive
+            dead.mkdir(parents=True)
+            (dead / "frozen").write_text("pid 51 777 boot-1\n", encoding="utf-8")
+            left = []
+
+            def run_case(c, label, rep):
+                left.append((dead / "frozen").exists())
+                return record(case=c["name"])
+            self.block_watched_by_a_stub(Path(tmp), run_case, {})
+            self.assertEqual((left, dead.exists()), ([False] * 2 * len(SIDES), False))
 
 
 if __name__ == "__main__":
