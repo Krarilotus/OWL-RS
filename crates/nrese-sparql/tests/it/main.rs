@@ -11,6 +11,7 @@ mod equality_answer_tests;
 mod federation_tests;
 mod function_tests;
 mod geosparql_scope_tests;
+mod geosparql_set_tests;
 mod geosparql_tests;
 mod graph_alias_tests;
 mod graph_search_tests;
