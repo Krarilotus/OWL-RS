@@ -1936,12 +1936,67 @@ async fn a_repository_patch_changes_only_the_settings_it_names() {
         r#"{"query_timeout_ms": "soon"}"#,
         r#"{"title": ["Two"]}"#,
         r#"{"title": "Three", "reasoning": 5}"#,
+        r#"{"query_timeout_ms": 6000, "title": []}"#,
     ] {
         let (status, text) = send(&app, Method::PATCH, base, json, wrong).await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{wrong}: {text}");
         assert!(text.contains("repository settings: invalid type"), "{text}");
         assert_eq!(settings_of(&app, base).await, expected, "{wrong}");
     }
+    // Every occurrence of a setting is read, a later one doesn't hide an earlier one's
+    // fault; a key that is no setting is refused whatever its value.
+    for (refused, why) in [
+        (
+            r#"{"title": "\uD800", "title": "ok"}"#,
+            "unexpected end of hex escape",
+        ),
+        (r#"{"title": 1e400, "title": "ok"}"#, "number out of range"),
+        (
+            r#"{"title": ["Two"], "title": "Four"}"#,
+            "invalid type: sequence, expected a string",
+        ),
+        (r#"{"colour": null}"#, "unknown field `colour`"),
+        (
+            r#"{"rules": {"colour": "blue"}}"#,
+            "unknown field `colour`, expected one of `name`",
+        ),
+    ] {
+        let (status, text) = send(&app, Method::PATCH, base, json, refused).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{refused}: {text}");
+        assert!(text.contains(why), "{text}");
+        assert_eq!(settings_of(&app, base).await, expected, "{refused}");
+    }
+}
+
+/// A setting given twice takes its last value, at the top and inside `rules`.
+#[tokio::test]
+async fn a_repository_patch_takes_a_repeated_setting_s_last_value() {
+    let dir = tempfile::tempdir().unwrap();
+    let app = test_app_with_store_config(
+        StoreConfig::on_disk(dir.path()),
+        PolicyConfig::default(),
+        ReasonerConfig::default(),
+    )
+    .unwrap();
+    let base = "/api/v1/repositories/r2";
+    let json = Some("application/json");
+    let (status, text) = send(
+        &app,
+        Method::PUT,
+        base,
+        json,
+        r#"{"reasoning": "disabled"}"#,
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{text}");
+    let patch = r#"{"title": "Three", "title": "Four", "reasoning": "owl2-rl",
+        "rules": {"name": "first.n3", "name": "last.n3", "format": "n3",
+                  "text": "{ ?x <urn:p> ?y } => { ?x <urn:q> ?y } ."}}"#;
+    let (status, text) = send(&app, Method::PATCH, base, json, patch).await;
+    assert_eq!(status, StatusCode::OK, "{text}");
+    let settings = settings_of(&app, base).await;
+    assert_eq!(settings["title"], "Four", "{settings}");
+    assert_eq!(settings["rules"]["name"], "last.n3", "{settings}");
 }
 
 /// An import that stops changes no answer: under `owl2-ql`, an answer through the rewriting
