@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use nrese_exec::memory::MemoryWatch;
 use nrese_exec::stop::ROOM_GRAIN;
-use nrese_exec::{Budget, BudgetExceeded, POLL_UNITS};
+use nrese_exec::{Budget, BudgetExceeded};
 use nrese_owl::{
     Axiom, Characteristic, ClassExpr, DataRange, Diagnostic, EntityKind, ExprId, FunctionalKeys,
     ObjProp, Ontology, RangeId, Statement, Term,
@@ -207,12 +207,15 @@ impl From<crate::StoreError> for Refused {
     }
 }
 
-/// Polls `stop` every [`POLL_UNITS`] units of one walk.
-fn poll(stop: &dyn Fn() -> bool, unit: usize) -> crate::StoreResult<()> {
-    if unit.is_multiple_of(POLL_UNITS as usize) {
-        super::check_stop(stop)?;
-    }
-    Ok(())
+/// A walk's units counted on `stop`'s ticker ([`nrese_owl::Poll`]), checked at once.
+fn ticker(stop: &dyn Fn() -> bool) -> crate::StoreResult<nrese_owl::Poll<'_>> {
+    nrese_owl::Poll::new(stop).map_err(|_| crate::StoreError::MaterialisationCancelled)
+}
+
+/// One unit of a walk, ticked before it is done.
+fn tick(poll: &mut nrese_owl::Poll<'_>) -> crate::StoreResult<()> {
+    poll.tick(1)
+        .map_err(|_| crate::StoreError::MaterialisationCancelled)
 }
 
 /// Each operand of one list read once, polled: one input structure's work.
@@ -221,9 +224,10 @@ fn decode<T, D, E: From<crate::StoreError>>(
     operands: &[T],
     mut read: impl FnMut(&T) -> Result<D, E>,
 ) -> Result<Vec<D>, E> {
+    let mut poll = ticker(stop)?;
     let mut decoded = Vec::with_capacity(operands.len());
-    for (unit, operand) in operands.iter().enumerate() {
-        poll(stop, unit)?;
+    for operand in operands {
+        tick(&mut poll)?;
         decoded.push(read(operand)?);
     }
     Ok(decoded)
@@ -823,8 +827,7 @@ impl Reader<'_> {
                         out.push(K::Different(a.clone(), b.clone()))
                     })?;
                 } else {
-                    let heap = bridges.iter().map(Heap::heap).sum();
-                    self.admit.grow(&mut out, Some(bridges.len()), Some(heap))?;
+                    // Outside a list nothing is admitted: the bridges go in as on the line.
                     out.extend(bridges);
                 }
                 self.keep(index, &used, out);
@@ -853,12 +856,11 @@ impl Reader<'_> {
         let heap = (operands.iter())
             .try_fold(0usize, |sum, operand| sum.checked_add(operand.heap()))
             .and_then(|sum| sum.checked_mul(others)?.checked_mul(per_pair));
+        let mut poll = ticker(self.stop)?;
         self.admit.grow(out, slots, heap)?;
-        let mut unit = 0;
         for (i, left) in operands.iter().enumerate() {
             for right in &operands[i + 1..] {
-                poll(self.stop, unit)?;
-                unit += 1;
+                tick(&mut poll)?;
                 visit(left, right, out);
             }
         }
@@ -1106,8 +1108,8 @@ impl Abstraction<'_, '_> {
         Ok(name)
     }
 
-    /// The bridges of the pending witness classes, in a vector of their own: the caller
-    /// admits `out`'s growth by them before it appends them.
+    /// The bridges of the pending witness classes, in a vector of their own: a list's
+    /// caller admits them with its pairs before it appends them.
     fn bridges(&mut self) -> crate::StoreResult<Vec<Clause>> {
         let before = std::mem::take(&mut self.out);
         while let Some((expression, name)) = self.pending.pop() {
