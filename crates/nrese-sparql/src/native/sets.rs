@@ -51,7 +51,7 @@ use nrese_sparql_syntax::term::{TermPattern, TriplePattern};
 
 use super::{
     Context, NativeResult, Solutions, as_path, bound_variables, expression_variables, pushdown,
-    triple_variables,
+    search, triple_variables,
 };
 use crate::QueryEvaluationError;
 
@@ -354,7 +354,8 @@ impl Context<'_> {
     /// A BGP as a set over `needed`, from one triple pattern that has exactly one variable
     /// something else reads, in the place its index lists next: that pattern gives the
     /// distinct values of the variable by a group walk, and the other patterns join to
-    /// them (as matches or as probes). `None` where no pattern qualifies.
+    /// them (as matches or as probes). `None` where no pattern qualifies. Not a text search
+    /// or a GeoSPARQL relation computed from geometries: their matches aren't in the index.
     pub(super) fn bgp_set(
         &self,
         patterns: &[TriplePattern],
@@ -369,6 +370,9 @@ impl Context<'_> {
                 + usize::from(needed.contains(v))
         };
         for (i, triple) in patterns.iter().enumerate() {
+            if search::is_search(triple, patterns) || self.is_spatial(triple) {
+                continue;
+            }
             let Some(scan) = self.scan_pattern(triple) else {
                 continue;
             };
