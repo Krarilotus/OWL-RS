@@ -1152,7 +1152,10 @@ impl Catalog {
 
     /// Creates repository `id`, empty, with `settings`: its id reserved, `repositories/` synced
     /// (so that no earlier removal's tombstone can come back over it), its settings written,
-    /// then its store opened. A failed start removes what was made. On a read replica refused
+    /// then its store opened. A failed start removes what was made. An id an open repository
+    /// has is refused as [`CatalogError::Exists`]; one taken otherwise (another case of it, a
+    /// repository of it that can't serve, its creation or removal under way, a directory of
+    /// its name) as [`CatalogError::Conflict`]. On a read replica refused
     /// ([`CatalogError::Conflict`]) before anything is made: its repositories are its
     /// primary's.
     pub fn create(&self, id: &str, settings: RepositorySettings) -> Result<(), CatalogError> {
@@ -1171,9 +1174,17 @@ impl Catalog {
             .chain(self.unavailable.read().keys().cloned())
             .find(|other| taken(other));
         if let Some(other) = existing {
-            return Err(CatalogError::Conflict(format!(
-                "repository '{other}' exists already"
-            )));
+            let message = format!("repository '{other}' exists already");
+            // Exactly this id, open: it exists. Another case of it, or one that can't serve,
+            // is a conflict of the server's state.
+            let open = match id {
+                DEFAULT_REPOSITORY => self.default.pipeline.read().store().unavailable().is_none(),
+                id => self.unavailable(id).is_none(),
+            };
+            return Err(match other == id && open {
+                true => CatalogError::Exists(message),
+                false => CatalogError::Conflict(message),
+            });
         }
         if let Some(root) = &self.root {
             let dir = root.join(id);
