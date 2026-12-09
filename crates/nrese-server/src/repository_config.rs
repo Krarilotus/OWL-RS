@@ -11,7 +11,8 @@
 //!   without one doesn't reason. A configuration that names neither (or no configuration)
 //!   keeps the server's reasoning;
 //! - user rules: a `ruleset` that is the path of a GraphDB ruleset file (`….pie`, read on
-//!   the server: GraphDB's custom rulesets), or rules in the configuration itself
+//!   the server: GraphDB's custom rulesets; refused where the caller says so,
+//!   [`RulesetFile`]), or rules in the configuration itself
 //!   (`nrc:rules`, Notation3 unless `nrc:rulesFormat "pie"`, with `nrc:` =
 //!   `https://nrese.dev/ns/config#`). A `.pie` file is the whole program (mode `custom`);
 //!   inline rules add to the ruleset named beside them, or are the whole program without
@@ -64,6 +65,19 @@ fn ruleset_mode(name: &str) -> Option<ReasoningMode> {
     }
 }
 
+/// The repository id a configuration names (`rep.id`, `repositoryID`), its first.
+pub fn repository_id(quads: &[Quad]) -> Option<&str> {
+    quads
+        .iter()
+        .filter(|quad| {
+            matches!(
+                local_name(quad.predicate.as_str()),
+                "rep.id" | "repositoryID"
+            )
+        })
+        .find_map(|quad| text(&quad.object))
+}
+
 /// Whether a configuration's `ruleset` may name a ruleset file the server reads.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RulesetFile {
@@ -78,7 +92,6 @@ pub fn from_config(
     quads: &[Quad],
     files: RulesetFile,
 ) -> Result<RepositorySettings, String> {
-    let _ = files;
     let mut settings = RepositorySettings::default();
     let mut repository = None;
     let mut sail_types = Vec::new();
@@ -122,6 +135,11 @@ pub fn from_config(
         });
     // A GraphDB ruleset file: the whole program.
     if let Some(path) = ruleset.filter(|name| name.trim().to_ascii_lowercase().ends_with(".pie")) {
+        // Refused here, on the value that would be read: whether the file exists, and why it
+        // couldn't be read, is never told.
+        if files == RulesetFile::Refuse {
+            return Err("this route reads no ruleset file".to_owned());
+        }
         let path = std::path::Path::new(path.trim());
         let text = std::fs::read_to_string(path)
             .map_err(|error| format!("ruleset {}: {error}", path.display()))?;
