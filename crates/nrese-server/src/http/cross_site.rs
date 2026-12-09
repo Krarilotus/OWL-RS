@@ -1,14 +1,83 @@
 //! A route's guard against requests a browser marks as coming from another site, by their
 //! fetch metadata (`Sec-Fetch-Site`), else their `Origin`. It guards repository creation
 //! by GraphDB's call (`POST /rest/repositories`), whose multipart body a browser sends to
-//! another site without asking first.
+//! another site without asking first. It runs before the handler, so nothing of a refused
+//! request's body is read; a route gets it by one wrap
+//! (`.layer(from_fn_with_state(state, refuse))`).
+//!
+//! The rule: `GET`, `HEAD` and `OPTIONS` pass. A request with `Sec-Fetch-Site` passes only
+//! as `same-origin` or `none` (`same-site` too is refused). Without it, one with `Origin`
+//! passes only when that origin's host and port are the server's own: `server.public_url`'s
+//! when set, else the `Host` header's (`Origin: null` never). One with neither passes: every
+//! client that isn't a browser.
 
+use axum::extract::{Request, State};
 use axum::http::{HeaderMap, Method};
+use axum::middleware::Next;
+use axum::response::{IntoResponse, Response};
+
+use crate::error::ApiError;
+use crate::state::AppState;
+
+/// The guard: 403 for a request [`passes`] refuses, before anything of it is read.
+pub(crate) async fn refuse(
+    State(state): State<AppState>,
+    request: Request,
+    next: Next,
+) -> Response {
+    if passes(request.method(), request.headers(), state.public_url()) {
+        return next.run(request).await;
+    }
+    ApiError::forbidden(
+        "a request a browser marked as coming from another site is refused on this route",
+    )
+    .into_response()
+}
 
 /// Whether a request of `method` with `headers` passes, the server's own origin being
 /// `public_url`'s host and port when that is set, else the `Host` header's.
-pub(crate) fn passes(_method: &Method, _headers: &HeaderMap, _public_url: Option<&str>) -> bool {
-    true
+pub(crate) fn passes(method: &Method, headers: &HeaderMap, public_url: Option<&str>) -> bool {
+    if matches!(*method, Method::GET | Method::HEAD | Method::OPTIONS) {
+        return true;
+    }
+    // `Some(None)`: present, but not text.
+    let value = |name| headers.get(name).map(|value| value.to_str().ok());
+    if let Some(site) = value("sec-fetch-site") {
+        return matches!(site, Some("same-origin" | "none"));
+    }
+    let Some(origin) = value("origin") else {
+        return true;
+    };
+    // `null`, or no text: no origin of this server.
+    let Some((scheme, origin)) = origin.and_then(authority) else {
+        return false;
+    };
+    let own = match public_url {
+        Some(url) => authority(url).map(|(_, own)| own),
+        // The `Host` header names no scheme: a port it leaves out is the origin's scheme's.
+        None => value("host")
+            .flatten()
+            .and_then(|host| authority(&format!("{scheme}://{host}")))
+            .map(|(_, own)| own),
+    };
+    own.is_some_and(|own| own == origin)
+}
+
+/// The scheme of an origin or URL, and its host and port: in lower case, the scheme's
+/// default port written where it is left out. `None` without a scheme (`null`).
+fn authority(url: &str) -> Option<(String, String)> {
+    let (scheme, rest) = url.split_once("://")?;
+    let scheme = scheme.to_ascii_lowercase();
+    let authority = rest.split(['/', '?', '#']).next()?.to_ascii_lowercase();
+    // A port follows the host's last `:`, after an IPv6 address's brackets.
+    let host_end = authority.rfind(']').map_or(0, |end| end + 1);
+    let port = match (authority[host_end..].contains(':'), scheme.as_str()) {
+        (true, _) => "",
+        (false, "http") => ":80",
+        (false, "https") => ":443",
+        (false, _) => "",
+    };
+    Some((scheme, format!("{authority}{port}")))
 }
 
 #[cfg(test)]
