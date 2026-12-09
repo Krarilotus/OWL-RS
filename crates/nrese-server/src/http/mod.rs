@@ -7,6 +7,7 @@ mod blocking;
 mod cache_api;
 mod classification;
 mod console;
+mod cross_site;
 mod draft_check;
 mod effect;
 mod graph_store;

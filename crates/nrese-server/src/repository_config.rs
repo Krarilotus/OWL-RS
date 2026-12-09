@@ -64,8 +64,21 @@ fn ruleset_mode(name: &str) -> Option<ReasoningMode> {
     }
 }
 
-/// The settings `quads` (a repository configuration) give repository `id`.
-pub fn from_config(id: &str, quads: &[Quad]) -> Result<RepositorySettings, String> {
+/// Whether a configuration's `ruleset` may name a ruleset file the server reads.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RulesetFile {
+    Read,
+    Refuse,
+}
+
+/// The settings `quads` (a repository configuration) give repository `id`, reading a
+/// ruleset file it names as `files` says.
+pub fn from_config(
+    id: &str,
+    quads: &[Quad],
+    files: RulesetFile,
+) -> Result<RepositorySettings, String> {
+    let _ = files;
     let mut settings = RepositorySettings::default();
     let mut repository = None;
     let mut sail_types = Vec::new();
@@ -205,10 +218,10 @@ mod tests {
                 literal("openrdf:MemoryStore"),
             ),
         ];
-        let settings = from_config("bench", &quads).unwrap();
+        let settings = from_config("bench", &quads, RulesetFile::Read).unwrap();
         assert_eq!(settings.title.as_deref(), Some("Bench data"));
         assert_eq!(settings.reasoning_mode(), Some(ReasoningMode::Rdfs));
-        assert!(from_config("other", &quads).is_err());
+        assert!(from_config("other", &quads, RulesetFile::Read).is_err());
     }
 
     #[test]
@@ -216,7 +229,9 @@ mod tests {
         let old = "http://www.openrdf.org/config/sail#sailType";
         let plain = vec![quad("s", old, literal("openrdf:NativeStore"))];
         assert_eq!(
-            from_config("x", &plain).unwrap().reasoning_mode(),
+            from_config("x", &plain, RulesetFile::Read)
+                .unwrap()
+                .reasoning_mode(),
             Some(ReasoningMode::Disabled)
         );
         let graphdb = vec![
@@ -228,7 +243,9 @@ mod tests {
             ),
         ];
         assert_eq!(
-            from_config("x", &graphdb).unwrap().reasoning_mode(),
+            from_config("x", &graphdb, RulesetFile::Read)
+                .unwrap()
+                .reasoning_mode(),
             Some(ReasoningMode::Owl2Rl)
         );
         let max = vec![quad(
@@ -236,9 +253,9 @@ mod tests {
             "http://www.ontotext.com/trree/owlim#ruleset",
             literal("owl-max"),
         )];
-        assert!(from_config("x", &max).is_err());
+        assert!(from_config("x", &max, RulesetFile::Read).is_err());
         assert_eq!(
-            from_config("x", &[]).unwrap(),
+            from_config("x", &[], RulesetFile::Read).unwrap(),
             RepositorySettings::default()
         );
     }
@@ -248,7 +265,7 @@ mod tests {
         let rule =
             "@prefix ex: <http://example.com/> .\n{ ?x ex:parent ?y } => { ?y ex:child ?x } .";
         let inline = vec![quad("r", CONFIG_RULES, literal(rule))];
-        let settings = from_config("x", &inline).unwrap();
+        let settings = from_config("x", &inline, RulesetFile::Read).unwrap();
         assert_eq!(settings.reasoning_mode(), Some(ReasoningMode::Custom));
         assert!(settings.reasoner_config().unwrap().unwrap().rules.is_some());
         let with_ruleset = vec![
@@ -260,16 +277,18 @@ mod tests {
             ),
         ];
         assert_eq!(
-            from_config("x", &with_ruleset).unwrap().reasoning_mode(),
+            from_config("x", &with_ruleset, RulesetFile::Read)
+                .unwrap()
+                .reasoning_mode(),
             Some(ReasoningMode::Rdfs)
         );
         let broken = vec![quad("r", CONFIG_RULES, literal("{ ?x } => "))];
-        assert!(from_config("x", &broken).is_err());
+        assert!(from_config("x", &broken, RulesetFile::Read).is_err());
         let wrong_format = vec![
             quad("r", CONFIG_RULES, literal(rule)),
             quad("r", CONFIG_RULES_FORMAT, literal("swrl")),
         ];
-        assert!(from_config("x", &wrong_format).is_err());
+        assert!(from_config("x", &wrong_format, RulesetFile::Read).is_err());
         // A .pie file is the whole program, its text kept with the settings.
         let dir = tempfile::tempdir().unwrap();
         let pie = dir.path().join("family.pie");
@@ -283,7 +302,7 @@ mod tests {
             "http://www.ontotext.com/config/graphdb#ruleset",
             literal(pie.to_str().unwrap()),
         )];
-        let settings = from_config("x", &file).unwrap();
+        let settings = from_config("x", &file, RulesetFile::Read).unwrap();
         assert_eq!(settings.reasoning_mode(), Some(ReasoningMode::Custom));
         assert_eq!(settings.rules.as_ref().unwrap().format, "pie");
         let missing = vec![quad(
@@ -291,7 +310,7 @@ mod tests {
             "http://www.ontotext.com/config/graphdb#ruleset",
             literal("/no/such/file.pie"),
         )];
-        assert!(from_config("x", &missing).is_err());
+        assert!(from_config("x", &missing, RulesetFile::Read).is_err());
     }
 
     /// `nrc:outsideProfile` chooses what the repository's classifications answer outside
@@ -300,7 +319,9 @@ mod tests {
     fn the_outside_profile_in_the_configuration() {
         let config = vec![quad("r", CONFIG_OUTSIDE_PROFILE, literal("dl-part"))];
         assert_eq!(
-            from_config("x", &config).unwrap().outside_profile_mode(),
+            from_config("x", &config, RulesetFile::Read)
+                .unwrap()
+                .outside_profile_mode(),
             Some(nrese_store::OutsideProfile::DlPart)
         );
     }

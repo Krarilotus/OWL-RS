@@ -44,6 +44,10 @@ pub enum CatalogError {
     NotFound(String),
     #[error("{0}")]
     Conflict(String),
+    /// A creation of an id that an open repository has, exactly; any other refusal of an id
+    /// taken is a [`Self::Conflict`].
+    #[error("{0}")]
+    Exists(String),
     /// The store or its files failed.
     #[error("{0}")]
     Store(String),

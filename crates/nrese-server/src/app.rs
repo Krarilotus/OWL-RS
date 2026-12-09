@@ -352,6 +352,9 @@ mod tests {
             "/repositories/r2/statements",
             "/api/v1/access/me",
             "/console/index.html",
+            // GraphDB's repository calls read the catalogue, never the default repository.
+            "/rest/repositories",
+            "/rest/repositories/nrese",
         ] {
             assert!(!super::resolves_to_default(path), "{path}");
         }

@@ -45,6 +45,7 @@ mod replication_apply_tests;
 mod replication_checks_tests;
 mod replication_rounds_tests;
 mod replication_tests;
+mod rest_repositories_tests;
 mod restart_tests;
 mod rights_change_tests;
 mod scoped_reads_tests;

@@ -384,7 +384,12 @@ pub async fn repository_put(
                 .repositories()
                 .parse_configuration(format, &body)
                 .map_err(|error| configuration_error(&state.policy(), error))?;
-            crate::repository_config::from_config(&id, &quads).map_err(ApiError::bad_request)?
+            crate::repository_config::from_config(
+                &id,
+                &quads,
+                crate::repository_config::RulesetFile::Read,
+            )
+            .map_err(ApiError::bad_request)?
         }
     };
     let repositories = state.clone();
