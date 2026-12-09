@@ -753,7 +753,7 @@ pub async fn graph_store_delete(
 /// or a proxy's `X-Forwarded-Host` and `X-Forwarded-Proto`): RDF4J's client follows a new
 /// transaction's `Location` as given and fails on a relative one ("Target host is not
 /// specified"). Without a host, the path alone.
-fn absolute(state: &AppState, headers: &HeaderMap, path: &str) -> String {
+pub(crate) fn absolute(state: &AppState, headers: &HeaderMap, path: &str) -> String {
     if let Some(url) = state.public_url() {
         return format!("{}{path}", url.strip_suffix('/').unwrap_or(url));
     }
@@ -973,7 +973,7 @@ pub async fn transaction_rollback(
 
 /// A repository configuration's parse error: malformed RDF is the request's (400); anything
 /// else as a query's is (memory refused: 503 or 413; the process's limit unread: 500).
-fn configuration_error(
+pub(crate) fn configuration_error(
     policy: &crate::policy::PolicyConfig,
     error: nrese_store::StoreError,
 ) -> ApiError {

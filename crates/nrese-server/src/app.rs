@@ -45,7 +45,8 @@ fn resolves_to_default(path: &str) -> bool {
         "/api/v1/openapi.json",
         "/protocol",
     ];
-    const SERVER_TREES: [&str; 3] = ["/api/v1/access", "/console", "/ui"];
+    // `/rest`: GraphDB's repository calls read the catalogue, never the default repository.
+    const SERVER_TREES: [&str; 4] = ["/api/v1/access", "/console", "/ui", "/rest"];
     if SERVER.contains(&path)
         || SERVER_TREES
             .iter()

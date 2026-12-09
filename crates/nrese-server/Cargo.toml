@@ -15,7 +15,7 @@ fault-points = ["nrese-store/fault-points"]
 tempfile = { workspace = true }
 anyhow.workspace = true
 async-trait.workspace = true
-axum = { version = "0.8.8", features = ["json", "query"] }
+axum = { version = "0.8.8", features = ["json", "multipart", "query"] }
 dotenvy = "0.15.7"
 futures-util = { version = "0.3", default-features = false }
 # Streamed bodies with trailer frames (src/http/result_stream.rs); axum's own versions.

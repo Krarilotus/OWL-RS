@@ -29,6 +29,7 @@ mod repository_list;
 pub(crate) mod request_metrics;
 mod requests;
 mod responses;
+mod rest_repositories;
 mod result_stream;
 mod routes;
 mod service_description;

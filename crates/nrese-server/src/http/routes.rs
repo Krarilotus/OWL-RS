@@ -1,5 +1,5 @@
 use axum::Router;
-use axum::extract::Request;
+use axum::extract::{DefaultBodyLimit, Request};
 use axum::http::HeaderValue;
 use axum::middleware::Next;
 use axum::routing::{MethodRouter, delete, get, post, put};
@@ -7,9 +7,11 @@ use axum::routing::{MethodRouter, delete, get, post, put};
 use crate::http::access_api;
 use crate::http::api_v1;
 use crate::http::cache_api;
+use crate::http::cross_site;
 use crate::http::draft_check;
 use crate::http::handlers;
 use crate::http::rdf4j;
+use crate::http::rest_repositories;
 use crate::state::AppState;
 
 /// A repository's capabilities under `/api/v1/repositories/{id}` ([`super::repository`]).
@@ -362,6 +364,24 @@ pub fn router(state: AppState) -> Router {
                 .post(rdf4j::statements_post)
                 .put(rdf4j::statements_put)
                 .delete(rdf4j::statements_delete),
+        )
+        // GraphDB's repository calls (`rest_repositories.rs`): any other method is 404, as
+        // any other `/rest/` path is. The creation reads at most its bound, and is refused to
+        // a request a browser marks as coming from another site.
+        .route(
+            "/rest/repositories",
+            post(rest_repositories::create)
+                .layer(DefaultBodyLimit::max(rest_repositories::BODY_BOUND))
+                .layer(axum::middleware::from_fn_with_state(
+                    state.clone(),
+                    cross_site::refuse,
+                ))
+                .get(rest_repositories::list)
+                .fallback(rest_repositories::not_found),
+        )
+        .route(
+            "/rest/repositories/{id}",
+            get(rest_repositories::get).fallback(rest_repositories::not_found),
         )
         .route("/repositories/{id}/size", get(rdf4j::size))
         .route("/repositories/{id}/contexts", get(rdf4j::contexts_get))
