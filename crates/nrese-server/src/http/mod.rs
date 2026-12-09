@@ -25,6 +25,7 @@ pub(crate) mod rdf4j;
 mod rdf_payload;
 mod reasoning_view;
 mod repository;
+mod repository_list;
 pub(crate) mod request_metrics;
 mod requests;
 mod responses;
