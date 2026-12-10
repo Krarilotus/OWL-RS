@@ -72,7 +72,9 @@ pub(super) fn link(
         for (value, pattern) in [(&x, &y), (&y, &x)] {
             let mut read = Vec::new();
             value.variables(&mut read);
-            if !read.into_iter().all(everywhere) || !matchable(pattern) {
+            // A value that builds a triple term is left to the condition itself, which
+            // builds it in the general evaluator's order, on the joined rows alone.
+            if !read.into_iter().all(everywhere) || !matchable(pattern) || value.builds() {
                 continue;
             }
             let mut wanted = Vec::new();

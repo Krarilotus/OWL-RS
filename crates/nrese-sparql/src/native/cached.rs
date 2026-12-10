@@ -719,7 +719,9 @@ impl Context<'_> {
         let (Some((scope, token)), Some(keys)) = (self.admission(), self.prefix_keys(joins)) else {
             return;
         };
-        if length < 2 {
+        // A request refused for a triple term past the ceiling publishes nothing: the rows
+        // may lack the ones its filters dropped.
+        if length < 2 || self.built_within().is_err() {
             return;
         }
         let Some((key, vars)) = keys.key(length) else {

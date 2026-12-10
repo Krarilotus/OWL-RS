@@ -119,6 +119,17 @@ impl IdTerm {
         }
     }
 
+    /// Whether the operand builds a triple term (a `TRIPLE` not only matched): where its
+    /// value isn't decided on ids, the general evaluator decides it, and refuses one past
+    /// the ceiling.
+    pub(crate) fn builds(&self) -> bool {
+        match self {
+            Self::Var(_) | Self::Const(_) => false,
+            Self::Part(inner, _) => inner.builds(),
+            Self::Triple(parts, matching) => !matching || parts.iter().any(Self::builds),
+        }
+    }
+
     /// The value in the row `value` gives the variables of (UNDEF if unbound); a triple term
     /// built past the ceiling is the request's refusal, recorded in `evaluator`.
     pub(crate) fn value(
@@ -143,19 +154,27 @@ impl IdTerm {
                 Id::Absent | Id::Unknown => Id::Unknown,
             },
             Self::Triple(parts, matching) => {
-                let [s, p, o] = [0, 1, 2].map(|i| parts[i].value(value, snapshot, evaluator));
-                if [s, p, o].contains(&Id::Error) {
-                    return Id::Error;
-                }
-                let (Id::Stored(s), Id::Stored(p), Id::Stored(o)) = (s, p, o) else {
-                    return Id::Unknown;
+                // In the general evaluator's order (`TRIPLE()`): the subject, the predicate,
+                // then the object, each checked before the next is evaluated (RDF 1.2: an IRI
+                // or blank node subject, an IRI predicate). A part not decided on ids leaves
+                // the term to the general evaluator, before any later part is evaluated.
+                let part = |i: usize, valid: fn(TermKind) -> bool| -> Result<TermId, Id> {
+                    match parts[i].value(value, snapshot, evaluator) {
+                        Id::Stored(id) if valid(id.kind()) => Ok(id),
+                        Id::Stored(_) | Id::Error => Err(Id::Error),
+                        Id::Absent | Id::Unknown => Err(Id::Unknown),
+                    }
                 };
-                // RDF 1.2: an IRI or blank node subject, an IRI predicate.
-                if !matches!(s.kind(), TermKind::Iri | TermKind::BlankNode)
-                    || p.kind() != TermKind::Iri
-                {
-                    return Id::Error;
-                }
+                let subject: fn(TermKind) -> bool =
+                    |k| matches!(k, TermKind::Iri | TermKind::BlankNode);
+                let predicate: fn(TermKind) -> bool = |k| k == TermKind::Iri;
+                let ordered = || -> Result<_, Id> {
+                    Ok((part(0, subject)?, part(1, predicate)?, part(2, |_| true)?))
+                };
+                let (s, p, o) = match ordered() {
+                    Ok(parts) => parts,
+                    Err(id) => return id,
+                };
                 // Matched, the term is looked up: none stored is past the ceiling. Built past
                 // it, never built: the request's refusal, naming the built term (one level
                 // above its object, counted to one past the ceiling).
@@ -403,6 +422,17 @@ pub(crate) fn compile(expr: &Expression, snapshot: &Snapshot) -> Option<Fast> {
 }
 
 impl Fast {
+    /// Whether the predicate builds a triple term ([`IdTerm::builds`]).
+    fn builds(&self) -> bool {
+        match self {
+            Self::And(a, b) | Self::Or(a, b) => a.builds() || b.builds(),
+            Self::Not(a) => a.builds(),
+            Self::SameTerm(a, b) => a.builds() || b.builds(),
+            Self::IsTriple(a) => a.builds(),
+            _ => false,
+        }
+    }
+
     /// Evaluates for one row; `value(v)` is the row's id for `v` (UNDEF if unbound), `view`
     /// looks up dictionary terms ([`Snapshot::with_views`]: one lock for many rows),
     /// `evaluator` records a triple term built past the ceiling ([`IdTerm::value`]).
@@ -438,11 +468,16 @@ impl Fast {
             kind if kind.is_literal() => Tri::of(test("")),
             _ => Tri::Error,
         };
+        // A side that builds a triple term and isn't decided here is the general evaluator's,
+        // which evaluates both sides and may refuse the term: the other side's value never
+        // stands in for it.
+        let built = |side: &Fast, tri: Tri| tri == Tri::Unknown && side.builds();
         match self {
             Self::And(a, b) => match (
                 a.eval(value, view, snapshot, evaluator),
                 b.eval(value, view, snapshot, evaluator),
             ) {
+                (x, y) if built(a, x) || built(b, y) => Tri::Unknown,
                 (Tri::False, _) | (_, Tri::False) => Tri::False,
                 (Tri::True, Tri::True) => Tri::True,
                 (Tri::Unknown, _) | (_, Tri::Unknown) => Tri::Unknown,
@@ -453,6 +488,7 @@ impl Fast {
                     a.eval(value, view, snapshot, evaluator),
                     b.eval(value, view, snapshot, evaluator),
                 ) {
+                    (x, y) if built(a, x) || built(b, y) => Tri::Unknown,
                     (Tri::True, _) | (_, Tri::True) => Tri::True,
                     (Tri::False, Tri::False) => Tri::False,
                     (Tri::Unknown, _) | (_, Tri::Unknown) => Tri::Unknown,
@@ -509,11 +545,12 @@ impl Fast {
                 Ok(_) => Tri::Unknown,
                 Err(undecided) => undecided,
             },
-            Self::SameTerm(a, b) => same_term(
-                a.value(value, snapshot, evaluator),
-                b.value(value, snapshot, evaluator),
-                snapshot,
-            ),
+            // In the general evaluator's order: `b` only where `a` has a value.
+            Self::SameTerm(a, b) => match a.value(value, snapshot, evaluator) {
+                Id::Error => Tri::Error,
+                Id::Unknown if a.builds() => Tri::Unknown,
+                x => same_term(x, b.value(value, snapshot, evaluator), snapshot),
+            },
             Self::IsTriple(a) => match a.value(value, snapshot, evaluator) {
                 Id::Stored(id) => Tri::of(id.kind() == TermKind::Triple),
                 Id::Error => Tri::Error,
