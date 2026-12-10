@@ -105,7 +105,7 @@ impl Worker<'_> {
                     body: b,
                     premises: (p, found.premises.len() as u32 - p),
                 });
-                if found.len().is_multiple_of(4096) {
+                if found.len().is_multiple_of(nrese_exec::POLL_UNITS as usize) {
                     return self.checkpoint(detached + found.bytes());
                 }
             }

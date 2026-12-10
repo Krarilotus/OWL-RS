@@ -668,9 +668,10 @@ fn charge(s: &mut Scratch, bytes: usize) -> Result<(), Stopped> {
 }
 
 fn tick(work: &mut u64, units: u64, deadline: Deadline) -> Result<(), Stopped> {
+    let every = u64::from(nrese_exec::POLL_UNITS);
     *work = work.saturating_add(units);
-    if *work >= 4_096 {
-        *work %= 4_096;
+    if *work >= every {
+        *work %= every;
         if deadline.passed() {
             return Err(Stopped::Time);
         }

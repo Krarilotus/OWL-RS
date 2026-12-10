@@ -606,10 +606,9 @@ pub(crate) fn delete_insert(
     let memory = QueryEvaluationError::MemoryLimit;
     let computed = std::mem::take(&mut *ctx.computed.borrow_mut());
     let table = &solutions.table;
+    let ticker = ctx.ticker()?;
     for row in 0..table.len() {
-        if row % 256 == 0 {
-            ctx.check()?;
-        }
+        ticker.tick(16)?;
         let value = |v: &Variable| -> Option<Term> {
             decode(snapshot, &computed, table.get(row, solutions.column(v)?))
         };
@@ -1555,6 +1554,40 @@ impl Solutions {
     }
 }
 
+struct EvalCheck<'e, 'a>(&'e Context<'a>);
+
+impl nrese_exec::StopCheck for EvalCheck<'_, '_> {
+    fn check(&self) -> Result<(), nrese_exec::Stop> {
+        match self.0.check() {
+            Ok(()) => Ok(()),
+            Err(_) => Err(nrese_exec::Stop::Cancelled),
+        }
+    }
+}
+
+/// Countdown polling [`Context::check`] every [`nrese_exec::POLL_UNITS`] units.
+struct EvalTicker<'e, 'a> {
+    ctx: &'e Context<'a>,
+    ticker: nrese_exec::Ticker<EvalCheck<'e, 'a>>,
+}
+
+impl<'e, 'a> EvalTicker<'e, 'a> {
+    fn new(ctx: &'e Context<'a>) -> NativeResult<Self> {
+        match nrese_exec::Ticker::new(EvalCheck(ctx)) {
+            Ok(ticker) => Ok(Self { ctx, ticker }),
+            Err(_) => Err(ctx.check().expect_err("stop check failed")),
+        }
+    }
+
+    #[inline]
+    fn tick(&self, units: u32) -> NativeResult<()> {
+        if self.ticker.tick(units).is_err() {
+            self.ctx.check()?;
+        }
+        Ok(())
+    }
+}
+
 struct Context<'a> {
     /// The snapshot read; owned when it reads equality classes canonically
     /// ([`QueryOptions::equality_canonical`], [`Context::late_expansion`]).
@@ -2005,6 +2038,10 @@ impl<'a> Context<'a> {
             .cancellation
             .as_ref()
             .map_or(Ok(()), CancellationToken::check)?)
+    }
+
+    fn ticker(&self) -> NativeResult<EvalTicker<'_, 'a>> {
+        EvalTicker::new(self)
     }
 
     /// One solution without bindings (an empty group's), made as every table is
@@ -4366,14 +4403,18 @@ impl<'a> Context<'a> {
         };
         let allowance = cost.clamp(0.0, most as f64) as u64;
         pairs.sort_unstable();
-        if cancelled() {
+        let Ok(ticker) = nrese_exec::StopSource::new(
+            self.cancellation.as_ref().map(CancellationToken::flag),
+            None,
+        )
+        .ticker() else {
             return (out, Reads::default());
-        }
+        };
         // The pairs admitted, and the lists they read, each counted once: at most MAX_LISTS
         // lists, so at most as many pairs as two of them make, plus one per list.
         let (mut lists, mut admitted, mut decoded) = (Vec::new(), Vec::new(), 0u64);
-        for (n, &(_, i, j)) in pairs.iter().enumerate() {
-            if n % 4096 == 4095 && cancelled() {
+        for &(_, i, j) in pairs.iter() {
+            if ticker.tick(1).is_err() {
                 return (out, Reads::default());
             }
             let new: Vec<usize> = [i, j].into_iter().filter(|k| !lists.contains(k)).collect();
@@ -4877,10 +4918,9 @@ impl<'a> Context<'a> {
                     statements.column(&predicate).expect("scanned"),
                     statements.column(&object).expect("scanned"),
                 );
+                let ticker = self.ticker()?;
                 for r in 0..statements.table.len() {
-                    if r % 256 == 0 {
-                        self.check()?;
-                    }
+                    ticker.tick(16)?;
                     let o_id = statements.table.get(r, o_column);
                     let (Some(Term::NamedNode(p)), Some(o)) = (
                         self.term(statements.table.get(r, p_column)),

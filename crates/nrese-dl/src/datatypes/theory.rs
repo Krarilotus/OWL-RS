@@ -75,9 +75,6 @@ impl Local {
     }
 }
 
-/// How many assignments the search tries between two looks at whether to stop.
-const STOP_EVERY: u64 = 4096;
-
 /// Constraints over data variables.
 #[derive(Debug, Clone, Default)]
 pub struct DatatypeTheory {
@@ -421,8 +418,10 @@ impl DatatypeTheory {
             })
             .collect();
         let mut chosen: Vec<Option<usize>> = vec![None; small.len()];
-        let mut steps = 0u64;
-        match Self::search(0, &small, &neighbours, &mut chosen, &mut steps, stop) {
+        let Ok(mut poll) = nrese_owl::Poll::new(stop) else {
+            return Verdict::Stopped;
+        };
+        match Self::search(0, &small, &neighbours, &mut chosen, &mut poll) {
             Some(true) => Verdict::Sat {
                 approximate,
                 limited,
@@ -470,8 +469,8 @@ impl DatatypeTheory {
             .map(|&(i, _)| local.adjacent[i].iter().map(|j| position[j]).collect())
             .collect();
         let mut chosen: Vec<Option<usize>> = vec![None; lists.len()];
-        let mut steps = 0u64;
-        if Self::search(0, &lists, &neighbours, &mut chosen, &mut steps, stop) != Some(true) {
+        let mut poll = nrese_owl::Poll::new(stop).ok()?;
+        if Self::search(0, &lists, &neighbours, &mut chosen, &mut poll) != Some(true) {
             return None;
         }
         let mut out: Vec<Option<Value>> = vec![None; component.len()];
@@ -482,24 +481,20 @@ impl DatatypeTheory {
     }
 
     /// Values for `small[at..]` unequal to their neighbours' chosen ones: whether there
-    /// are (`None`: stopped). Exponential in the worst case (list colouring); `stop` is
-    /// asked every [`STOP_EVERY`] steps.
+    /// are (`None`: stopped). Exponential in the worst case (list colouring); `poll` asks
+    /// the stop every [`nrese_exec::POLL_UNITS`] steps.
     fn search(
         at: usize,
         small: &[(usize, Vec<Value>)],
         neighbours: &[Vec<usize>],
         chosen: &mut [Option<usize>],
-        steps: &mut u64,
-        stop: &dyn Fn() -> bool,
+        poll: &mut nrese_owl::Poll<'_>,
     ) -> Option<bool> {
         if at == small.len() {
             return Some(true);
         }
         for (i, value) in small[at].1.iter().enumerate() {
-            *steps += 1;
-            if (*steps).is_multiple_of(STOP_EVERY) && stop() {
-                return None;
-            }
+            poll.tick(1).ok()?;
             let taken = neighbours[at]
                 .iter()
                 .any(|&o| chosen[o].is_some_and(|j| small[o].1[j] == *value));
@@ -507,7 +502,7 @@ impl DatatypeTheory {
                 continue;
             }
             chosen[at] = Some(i);
-            match Self::search(at + 1, small, neighbours, chosen, steps, stop) {
+            match Self::search(at + 1, small, neighbours, chosen, poll) {
                 Some(false) => {}
                 other => return other,
             }

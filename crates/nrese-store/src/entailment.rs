@@ -863,7 +863,7 @@ fn fresh_blank(
     scratch.charge(|| blank.as_str().len().saturating_mul(3).saturating_add(64))?;
     for k in 0u64.. {
         *probes = probes.saturating_add(1);
-        if *probes >= 4_096 {
+        if *probes >= u64::from(nrese_exec::POLL_UNITS) {
             *probes = 0;
             if deadline.passed() {
                 return Ok(None);

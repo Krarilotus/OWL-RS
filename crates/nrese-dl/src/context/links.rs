@@ -161,7 +161,10 @@ impl Worker<'_> {
             }
             s.found.push(acc, remote.head, Rule::Pred, NONE, &s.refs);
             // A spent budget stops the join at its next step.
-            if s.found.len().is_multiple_of(4096) {
+            if s.found
+                .len()
+                .is_multiple_of(nrese_exec::POLL_UNITS as usize)
+            {
                 self.checkpoint(s.bytes());
             }
             return;

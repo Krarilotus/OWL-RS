@@ -768,19 +768,15 @@ impl Upper {
         // What U1 keeps of the evaluation, charged to `kept` before it is made (SYN-61); the
         // evaluation's own working set is watched (`stop`), as the support sets' is.
         let mut facts_derived = nrese_exec::ChargedVec::new(Arc::clone(kept));
-        for (i, t) in m.derived.into_iter().enumerate() {
-            if i % 1024 == 0 {
-                check_stop(stop)?;
-            }
+        for t in m.derived {
+            poll.tick(4).map_err(stopped)?;
             facts_derived.push(t).map_err(facts_refused)?;
         }
         // The input is consumed and the derived facts (which may have reused it) freed.
         drop(input_held);
         for (representative, members) in m.classes.classes() {
-            for (i, &member) in members.iter().filter(|&&m| m != representative).enumerate() {
-                if i % 1024 == 0 {
-                    check_stop(stop)?;
-                }
+            for &member in members.iter().filter(|&&m| m != representative) {
+                poll.tick(4).map_err(stopped)?;
                 facts_derived
                     .push([member, same_as, representative])
                     .map_err(facts_refused)?;

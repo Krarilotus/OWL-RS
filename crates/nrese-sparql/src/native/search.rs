@@ -784,14 +784,9 @@ impl Context<'_> {
         let named = self.named.as_deref();
         // Each graph once as it is met: what is held is bounded by the graphs, not by the
         // literal's statements; their scan stops at a cancellation.
-        for (read, quad) in self
-            .snapshot
-            .quads_for_pattern_in(self.model, &pattern)
-            .enumerate()
-        {
-            if read % 4096 == 4095 {
-                self.check()?;
-            }
+        let ticker = self.ticker()?;
+        for quad in self.snapshot.quads_for_pattern_in(self.model, &pattern) {
+            ticker.tick(1)?;
             let graph = quad.graph;
             if out.last() == Some(&graph)
                 || out.contains(&graph)

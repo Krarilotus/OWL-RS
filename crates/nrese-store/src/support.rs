@@ -1146,7 +1146,7 @@ impl SupportSets {
         let mut decisions: Kept<Decision> =
             ChargedVec::with_capacity(Arc::clone(working), quads.len())?;
         for (i, quad) in quads.iter().enumerate() {
-            if i.is_multiple_of(4096) {
+            if i.is_multiple_of(nrese_exec::POLL_UNITS as usize) {
                 working.go_on()?;
             }
             decisions.push(self.decide(triple(*quad), &visible_sets))?;

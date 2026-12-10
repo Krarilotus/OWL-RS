@@ -1759,10 +1759,9 @@ impl Context<'_> {
                 Side::Free(_) => Some(None),
             }
         };
+        let ticker = self.ticker()?;
         for row in 0..solutions.table.len() {
-            if row % 1024 == 0 {
-                self.check()?;
-            }
+            ticker.tick(4)?;
             let (Some(a), Some(b)) = (value(&s, row), value(&o, row)) else {
                 continue;
             };
