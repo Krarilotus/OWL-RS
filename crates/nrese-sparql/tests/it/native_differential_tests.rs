@@ -2638,6 +2638,12 @@ impl Answers {
             })
     }
 
+    /// As written answered, and the reference, where it judges, agrees with it.
+    fn others_agree(&self, text: &str) -> bool {
+        self.as_written.is_ok()
+            && (self.reference.as_ref()).is_none_or(|r| answers_agree(&self.as_written, r, text))
+    }
+
     /// Every evaluation failed.
     fn all_fail(&self) -> bool {
         self.native.is_err()
@@ -2750,9 +2756,8 @@ const BUDGET_MIB: usize = 512;
 
 /// At most this many cases of one run of [`mixed_differential`] may be the planner's known
 /// fault ([`Verdict::Known`]): the most of one run measured over seeds 710001 to 710200 and
-/// 1 to 217, 10 Dec 2026: at most 1 over seeds 710001 to 710200 and 1 to 60 (job
-/// `sf-mixed-known-step1-ff77284f`), 2 at one seed over seeds 1 to 217 (job
-/// `mixed-known-proof-6eeb0e1a-stable-fuzz`).
+/// 1 to 217, 10 Dec 2026: at most 1 over seeds 710001 to 710200 and 1 to 60, 2 at one seed
+/// over seeds 1 to 217.
 const KNOWN_PER_RUN: usize = 2;
 
 /// One case's verdict in [`mixed_differential`].
@@ -2776,16 +2781,40 @@ fn verdict(
     if answers.agree(text) {
         return Verdict::Agree;
     }
-    let others_agree = answers.as_written.is_ok()
-        && (answers.reference.as_ref()).is_none_or(|r| answers_agree(&answers.as_written, r, text));
     if answers.native_refused_for_memory
         && answers.native.is_err()
-        && others_agree
+        && answers.others_agree(text)
         && let Some(shape) = plan().as_deref().and_then(chain_cross_product)
     {
         return Verdict::Known(shape);
     }
     Verdict::Disagree
+}
+
+/// A known fault's case evaluated once more within a larger budget
+/// (`NRESE_KNOWN_RECHECK_MIB`), in [`mixed_differential`].
+#[derive(Debug, PartialEq, Eq)]
+enum Recheck {
+    /// Native was refused for memory again; as written answered and the reference, where it
+    /// judges, agrees with it.
+    RefusedAgain,
+    /// Native answered, and all three agree.
+    AnsweredAlike,
+    /// Anything else, which fails the test: what went wrong.
+    Fails(String),
+}
+
+/// `again`'s outcome: the recheck's three answers.
+fn recheck_outcome(again: &Answers, text: &str) -> Recheck {
+    if again.native_refused_for_memory && again.native.is_err() && again.others_agree(text) {
+        Recheck::RefusedAgain
+    } else if again.native.is_ok() && again.agree(text) {
+        Recheck::AnsweredAlike
+    } else if again.all_fail() {
+        Recheck::Fails("all three failed".to_owned())
+    } else {
+        Recheck::Fails(format!("rows differ: {}", again.odd(text)))
+    }
 }
 
 /// The first `bgp` in `steps` whose triple patterns fall in two or more groups sharing no
@@ -3062,8 +3091,8 @@ fn mixed_sequence_paths_under_store_settings_equal_as_written() {
 /// The planner's known fault ([`Verdict::Known`]) is the one disagreement counted apart:
 /// each case is printed as `KNOWN FAULT`, added to `<dir>/known-seed<S>.txt`, and more than
 /// [`KNOWN_PER_RUN`] of them fail the test. With `NRESE_KNOWN_RECHECK_MIB=<n>`, each is
-/// evaluated natively once more within `n` MiB, and where it answers there, a difference
-/// fails the test.
+/// evaluated once more within `n` MiB, and any outcome but [`Recheck::RefusedAgain`] or
+/// [`Recheck::AnsweredAlike`] ([`recheck_outcome`]) fails the test.
 fn mixed_differential(base: u64, settings: &[Setting]) {
     let mut rng = Rng::seeded(base);
     let collect = std::env::var_os("NRESE_DIFF_COLLECT").map(PathBuf::from);
@@ -3187,17 +3216,23 @@ fn mixed_differential(base: u64, settings: &[Setting]) {
                     if let Some(mib) = recheck {
                         // Native once more within `mib`: where it answers, its rows are compared.
                         let again = three_answers(&snapshot, &query, &drawn, setting, mib);
-                        if again.native_refused_for_memory && again.native.is_err() {
-                            line.push_str(&format!("; recheck: refused within {mib} MiB too"));
-                        } else if again.agree(&drawn.text) {
-                            rechecked += 1;
-                            line.push_str(&format!("; recheck: answered alike within {mib} MiB"));
-                        } else {
-                            line.push_str(&format!(
-                                "; recheck: {} differs",
-                                again.odd(&drawn.text)
-                            ));
-                            failures.push(format!("{context}, within {mib} MiB: {}", drawn.text));
+                        match recheck_outcome(&again, &drawn.text) {
+                            Recheck::RefusedAgain => {
+                                line.push_str(&format!("; recheck: refused within {mib} MiB too"))
+                            }
+                            Recheck::AnsweredAlike => {
+                                rechecked += 1;
+                                line.push_str(&format!(
+                                    "; recheck: answered alike within {mib} MiB"
+                                ));
+                            }
+                            Recheck::Fails(what) => {
+                                line.push_str(&format!("; recheck within {mib} MiB: {what}"));
+                                failures.push(format!(
+                                    "{context}, recheck within {mib} MiB: {what}: {}",
+                                    drawn.text
+                                ));
+                            }
                         }
                     }
                     eprintln!("{line}");
@@ -3386,6 +3421,70 @@ fn only_a_memory_refusal_of_the_cross_product_shape_is_the_known_fault() {
         ..known()
     };
     assert_eq!(of(reference_differs, false), Verdict::Disagree);
+}
+
+/// Spec (the recheck of a known fault's case, [`recheck_outcome`]): it passes as refused
+/// again only where native is refused for memory again while as written answers and the
+/// reference, where it judges, agrees with it; as answered alike only where native answers
+/// and all three agree. Anything else fails the test, three failed evaluations too.
+#[test]
+fn a_recheck_passes_only_refused_beside_agreeing_answers_or_answered_alike() {
+    let ok = || -> Rows { Ok(vec!["<a>\t<b>".to_owned()]) };
+    let failed = || -> Rows { Err("failed".to_owned()) };
+    let refused = || Answers {
+        native: failed(),
+        native_refused_for_memory: true,
+        as_written: ok(),
+        reference: Some(ok()),
+    };
+    let outcome = |answers: Answers| recheck_outcome(&answers, "");
+    assert_eq!(outcome(refused()), Recheck::RefusedAgain);
+    let unjudged = Answers {
+        reference: None,
+        ..refused()
+    };
+    assert_eq!(outcome(unjudged), Recheck::RefusedAgain);
+    let answered = Answers {
+        native: ok(),
+        native_refused_for_memory: false,
+        ..refused()
+    };
+    assert_eq!(outcome(answered), Recheck::AnsweredAlike);
+    let fails = |answers: Answers| matches!(outcome(answers), Recheck::Fails(_));
+    // Refused again, but as written and the reference differ.
+    let others_differ = Answers {
+        reference: Some(Ok(vec![])),
+        ..refused()
+    };
+    assert!(fails(others_differ));
+    // Refused again, as written and the reference failed too.
+    let refused_beside_failures = Answers {
+        as_written: failed(),
+        reference: Some(failed()),
+        ..refused()
+    };
+    assert!(fails(refused_beside_failures));
+    // Three failed evaluations, none for memory.
+    let three_failed = Answers {
+        native_refused_for_memory: false,
+        as_written: failed(),
+        reference: Some(failed()),
+        ..refused()
+    };
+    assert!(fails(three_failed));
+    // Native failed otherwise than for memory.
+    let other_error = Answers {
+        native_refused_for_memory: false,
+        ..refused()
+    };
+    assert!(fails(other_error));
+    // Native answered other rows.
+    let native_differs = Answers {
+        native: Ok(vec![]),
+        native_refused_for_memory: false,
+        ..refused()
+    };
+    assert!(fails(native_differs));
 }
 
 /// A file of `mixed_known/`: seed `<S>`'s dataset of the mixed differential (`<S>.nq`, its
