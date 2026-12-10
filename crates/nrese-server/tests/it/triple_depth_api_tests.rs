@@ -170,26 +170,37 @@ const ONE_MORE: &str = "TRIPLE(<http://example.com/s>, <http://example.com/p>, ?
 
 /// A query that would build a term one level past the limit, by `TRIPLE()` in `BIND`, in
 /// the projection or in a filter, is refused whole with the error that names the limit:
-/// never answered with the value left unbound or the row filtered out.
+/// never answered with the value left unbound or the row filtered out. A `SELECT` in JSON
+/// and TSV; an `ASK` in JSON (TSV has no boolean form).
 #[tokio::test]
 async fn a_query_building_a_term_past_the_limit_is_a_bad_request_naming_it() -> TestResult {
     let app = holding_the_bound().await?;
+    let (json, tsv) = (
+        "application/sparql-results+json",
+        "text/tab-separated-values",
+    );
     let queries = [
-        format!(
-            "SELECT ?u WHERE {{ <http://example.com/r> <http://example.com/p> ?t BIND({ONE_MORE} AS ?u) }}"
+        (
+            format!(
+                "SELECT ?u WHERE {{ <http://example.com/r> <http://example.com/p> ?t BIND({ONE_MORE} AS ?u) }}"
+            ),
+            &[json, tsv][..],
         ),
-        format!(
-            "SELECT ({ONE_MORE} AS ?u) WHERE {{ <http://example.com/r> <http://example.com/p> ?t }}"
+        (
+            format!(
+                "SELECT ({ONE_MORE} AS ?u) WHERE {{ <http://example.com/r> <http://example.com/p> ?t }}"
+            ),
+            &[json, tsv][..],
         ),
-        format!(
-            "ASK {{ <http://example.com/r> <http://example.com/p> ?t FILTER(isTRIPLE({ONE_MORE})) }}"
+        (
+            format!(
+                "ASK {{ <http://example.com/r> <http://example.com/p> ?t FILTER(isTRIPLE({ONE_MORE})) }}"
+            ),
+            &[json][..],
         ),
     ];
-    for text in &queries {
-        for accept in [
-            "application/sparql-results+json",
-            "text/tab-separated-values",
-        ] {
+    for (text, accepts) in &queries {
+        for accept in *accepts {
             let (status, body) = query(&app, accept, text).await?;
             assert!(refused(status, &body), "{accept}: {text}: {status}: {body}");
         }
