@@ -1553,4 +1553,74 @@ mod tests {
         assert!(set_transparent_huge_pages(incoming.as_deref() == Some("1")));
         assert_eq!(state(), incoming);
     }
+
+    /// A watch already within its polling interval keeps its prior answer across a sudden jump,
+    /// whereas a fresh watch created after the allocation reads at once and stops the new
+    /// operation at admission.
+    #[test]
+    fn a_fresh_watch_observes_a_large_allocation_made_right_before_it() {
+        static HELD: AtomicU64 = AtomicU64::new(0);
+        fn read_held() -> Reading {
+            Ok(HELD.load(Ordering::Relaxed))
+        }
+        const LIMIT: u64 = 132 << 20;
+        HELD.store(100 << 20, Ordering::Relaxed);
+        let prior = MemoryWatch::with_reader(LIMIT, read_held);
+        assert!(
+            !prior.exceeded(),
+            "below the limit at the prior watch's start"
+        );
+
+        HELD.store(164 << 20, Ordering::Relaxed);
+        assert!(
+            !prior.exceeded(),
+            "a watch inside its interval keeps its cached below-limit answer"
+        );
+        let fresh = MemoryWatch::with_reader(LIMIT, read_held);
+        assert!(
+            fresh.exceeded(),
+            "a fresh watch reads at once and refuses admission past the limit"
+        );
+        assert_eq!(fresh.cause(), Some(MemoryStopCause::OverLimit));
+    }
+
+    /// The same admission property against the kernel's resident-memory counter after a real
+    /// allocation touched just before the new watch is made.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_fresh_watch_observes_a_real_allocation_made_right_before_it() {
+        const ALLOC: usize = 8 << 20;
+        const PAGE: usize = 4096;
+        if !crate::measure::alone() {
+            return;
+        }
+        let before = process_bytes().expect("resident memory reads on Linux");
+        let limit = before + (ALLOC as u64) / 2;
+        let prior = MemoryWatch::new(limit);
+        let started = std::time::Instant::now();
+        assert!(!prior.exceeded(), "below the limit before allocating");
+
+        let mut held = vec![0u8; ALLOC];
+        for i in (0..ALLOC).step_by(PAGE) {
+            held[i] = 1;
+        }
+        let held = std::hint::black_box(held);
+        let after = process_bytes().expect("resident memory reads after allocating");
+        assert!(
+            after > limit,
+            "the touched allocation must cross the limit: before {before}, after {after}, limit {limit}"
+        );
+        let elapsed = started.elapsed();
+        assert!(
+            !prior.exceeded(),
+            "a watch inside its 10 ms interval does not re-read on the next poll (elapsed {elapsed:?})"
+        );
+        let fresh = MemoryWatch::new(limit);
+        assert!(
+            fresh.exceeded(),
+            "a fresh watch reads at once and sees the allocation made right before it"
+        );
+        assert_eq!(fresh.cause(), Some(MemoryStopCause::OverLimit));
+        drop(held);
+    }
 }

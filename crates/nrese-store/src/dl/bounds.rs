@@ -1136,16 +1136,31 @@ impl Preparation {
 /// change by the delta executor where only assertions over U1's signature changed, else
 /// U1 afresh. Cost: the change's, or the closure's on a rebuild. `lists_left_out`: whether
 /// the closure the commit leaves leaves out a list axiom (then never the RL route).
+#[cfg(test)]
 pub(crate) fn prepare(
     store: &StoreService,
     tx: &Transaction<'_>,
     stop: Stop<'_>,
     lists_left_out: bool,
 ) -> Preparation {
+    let memory = store.memory_stop();
+    prepare_with_memory(store, tx, stop, &memory, lists_left_out)
+}
+
+/// Prepares U1 for the commit `tx` sharing the commit's existing process-memory watch
+/// (`memory`) instead of taking a second reading mid-commit. `stop` reports only caller
+/// cancellation or retirement so a memory trip still latches `memory_hit` and refuses U1
+/// without keeping it.
+pub(crate) fn prepare_with_memory(
+    store: &StoreService,
+    tx: &Transaction<'_>,
+    stop: Stop<'_>,
+    memory: &crate::service::MemoryStop,
+    lists_left_out: bool,
+) -> Preparation {
     let base = tx.base().revision();
     let pending = tx.pending_snapshot();
     let deadline = Deadline::after(store.config().dl.timeout);
-    let memory = store.memory_stop();
     // Whether the memory watch stopped U1: then it is refused, never kept (REAS-3, C17).
     let memory_hit = std::sync::atomic::AtomicBool::new(false);
     let hit = &memory_hit;
@@ -1767,11 +1782,12 @@ pub(crate) fn holds_ill_typed(
 
 /// The literal `tx` leaves, starting from its base's witness. The gate's stop can leave it undecided.
 pub(crate) fn find_ill_typed_after(
-    store: &StoreService,
     tx: &Transaction<'_>,
     stopped: &dyn Fn() -> bool,
+    memory: &crate::service::MemoryStop,
 ) -> crate::service::IllTyped {
-    let memory = store.memory_stop();
+    #[cfg(test)]
+    crate::service::hooks::run(&crate::service::hooks::BEFORE_ILL_TYPED_SEARCH);
     let stop = || stopped() || memory.exceeded();
     let base = crate::service::Certificate::of(tx.base())?.ill_typed(tx.base(), &stop)?;
     super::query::ill_typed_after(tx, base, &stop)

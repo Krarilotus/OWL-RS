@@ -637,3 +637,133 @@ fn a_taxonomy_its_deadline_stopped_is_not_kept_for_the_next_read() {
         "the next read decides as a store never stopped: {next:?}"
     );
 }
+
+/// One commit under `owl2-dl` takes one admission reading of process memory and shares that watch
+/// across rule maintenance, DL bounds preparation and the ill-typed check; a second commit takes
+/// its own fresh admission reading.
+#[test]
+fn a_dl_commit_reads_process_memory_once_across_all_phases() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use nrese_reasoner::{ReasonerConfig, ReasonerService, ReasoningMode};
+
+    static READS: AtomicUsize = AtomicUsize::new(0);
+    fn count_read() -> nrese_exec::memory::Reading {
+        READS.fetch_add(1, Ordering::SeqCst);
+        Ok(1 << 20)
+    }
+
+    let run_case = |label: &str, config: StoreConfig, seed: &str| {
+        let store = Arc::new(StoreService::new(config).unwrap());
+        let pipeline = crate::MutationPipeline::new(
+            Arc::clone(&store),
+            Arc::new(ReasonerService::new(ReasonerConfig::for_mode(
+                ReasoningMode::Owl2Dl,
+            ))),
+        );
+        pipeline.execute_update_str(seed).unwrap();
+        // Prime steady state on commit 1 (bounds built or RL route recorded).
+        pipeline
+            .execute_update_str("PREFIX : <urn:test:> INSERT DATA { :seed a :A . }")
+            .unwrap();
+
+        READS.store(0, Ordering::SeqCst);
+        crate::service::test_memory_watch::with(1 << 30, count_read, || {
+            pipeline
+                .execute_update_str("PREFIX : <urn:test:> INSERT DATA { :x1 a :A . }")
+                .unwrap();
+        });
+        assert_eq!(
+            READS.load(Ordering::SeqCst),
+            1,
+            "{label}: one commit must read process memory once"
+        );
+
+        // A second commit right after still takes its own fresh admission reading.
+        crate::service::test_memory_watch::with(1 << 30, count_read, || {
+            pipeline
+                .execute_update_str("PREFIX : <urn:test:> INSERT DATA { :x2 a :A . }")
+                .unwrap();
+        });
+        assert_eq!(
+            READS.load(Ordering::SeqCst),
+            2,
+            "{label}: each commit must take its own admission reading"
+        );
+    };
+
+    run_case(
+        "rl-route",
+        StoreConfig::in_memory(),
+        "PREFIX : <urn:test:> PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
+         INSERT DATA { :A rdfs:subClassOf :B . :a0 a :A . }",
+    );
+    run_case("u1-route", StoreConfig::in_memory(), &members(4));
+    let mut unchecked = StoreConfig::in_memory();
+    unchecked.dl.consistency = super::super::config::DlConsistency::Off;
+    run_case(
+        "rl-route-consistency-off",
+        unchecked,
+        "PREFIX : <urn:test:> PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
+         INSERT DATA { :A rdfs:subClassOf :B . :a0 a :A . }",
+    );
+}
+
+/// When a commit's shared watch starts below the limit during RL maintenance and crosses it
+/// before U1 maintenance polls after the watch interval, U1 is refused for memory and not kept,
+/// while the commit itself still publishes and a later read rebuilds U1 once memory is below.
+#[test]
+fn a_commit_watch_that_trips_during_dl_preparation_refuses_u1_without_keeping_it() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Duration;
+
+    use nrese_reasoner::{ReasonerConfig, ReasonerService, ReasoningMode};
+
+    static OVER: AtomicBool = AtomicBool::new(false);
+    fn read_switchable() -> nrese_exec::memory::Reading {
+        Ok(if OVER.load(Ordering::SeqCst) {
+            2 << 30
+        } else {
+            1 << 20
+        })
+    }
+
+    let store = Arc::new(StoreService::new(StoreConfig::in_memory()).unwrap());
+    let pipeline = crate::MutationPipeline::new(
+        Arc::clone(&store),
+        Arc::new(ReasonerService::new(ReasonerConfig::for_mode(
+            ReasoningMode::Owl2Dl,
+        ))),
+    );
+    pipeline.execute_update_str(&members(4)).unwrap();
+    pipeline
+        .execute_update_str("PREFIX : <urn:test:> INSERT DATA { :seed a :A . }")
+        .unwrap();
+
+    OVER.store(false, Ordering::SeqCst);
+    seam::set(&store.dl().bounds, seam::Point::Change, || {
+        std::thread::sleep(Duration::from_micros(
+            nrese_exec::memory::MemoryWatch::INTERVAL_MICROS + 2_000,
+        ));
+        OVER.store(true, Ordering::SeqCst);
+    });
+    crate::service::test_memory_watch::with(1 << 30, read_switchable, || {
+        pipeline
+            .execute_update_str("PREFIX : <urn:test:> INSERT DATA { :x1 a :A . }")
+            .unwrap();
+    });
+    OVER.store(false, Ordering::SeqCst);
+
+    let snapshot = store.engine().snapshot();
+    let published = PublicationBasis::upper(&snapshot).expect("commit published upper status");
+    assert!(
+        published.refused(),
+        "U1 stopped by the commit's shared watch must be refused (not kept)"
+    );
+    assert!(
+        lock(&store.dl().bounds.state).is_none(),
+        "a refused U1 must not stay installed in bounds state"
+    );
+    let recovered = report(&store);
+    assert_eq!(recovered.unavailable, None, "{recovered:?}");
+}
