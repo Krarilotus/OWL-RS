@@ -277,14 +277,12 @@ impl ServerConfig {
     }
 
     fn from_source(source: &dyn ConfigSource) -> Result<Self> {
-        let bind_address_raw = source
-            .get(names::BIND_ADDR)
-            .unwrap_or_else(|| "127.0.0.1:8080".to_owned());
+        let bind_address_raw = settings::BIND_ADDR.read_text(source);
         let bind_address = bind_address_raw
             .parse()
             .context("failed to parse bind address")?;
         let deployment_posture =
-            parse_deployment_posture(source.get(names::DEPLOYMENT_POSTURE).as_deref())?;
+            parse_deployment_posture(settings::DEPLOYMENT_POSTURE.raw(source).as_deref())?;
         // Resolve all memory shares against one reading of the process's capacity.
         let machine = units::machine_memory_bytes();
         let mut store = parse_store_config(source, machine)?;
@@ -304,8 +302,8 @@ impl ServerConfig {
 
         Ok(Self {
             bind_address,
-            public_url: source
-                .get(names::PUBLIC_URL)
+            public_url: settings::PUBLIC_URL
+                .raw(source)
                 .map(parse_public_url)
                 .transpose()?,
             deployment_posture,
@@ -354,7 +352,7 @@ fn parse_deployment_posture(input: Option<&str>) -> Result<DeploymentPosture> {
         }
         unknown => anyhow::bail!(
             "unsupported value '{unknown}' in {}",
-            names::DEPLOYMENT_POSTURE
+            settings::DEPLOYMENT_POSTURE.env
         ),
     }
 }
@@ -462,7 +460,7 @@ mode = "none"
     #[test]
     fn env_overrides_file_values() {
         let environment = env(&[
-            (names::BIND_ADDR, "127.0.0.1:9898"),
+            (super::settings::BIND_ADDR.env, "127.0.0.1:9898"),
             (names::REASONING_MODE, "disabled"),
         ]);
         let temp_dir = tempdir().expect("temp dir");
@@ -520,7 +518,10 @@ mode = "none"
     #[test]
     fn deployment_posture_rejects_unauthenticated_internal_mode() {
         let environment = env(&[
-            (names::DEPLOYMENT_POSTURE, "internal-authenticated"),
+            (
+                super::settings::DEPLOYMENT_POSTURE.env,
+                "internal-authenticated",
+            ),
             (names::AUTH_MODE, "none"),
         ]);
 

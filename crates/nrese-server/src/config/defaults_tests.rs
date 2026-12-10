@@ -153,7 +153,7 @@ fn absences() -> Vec<(&'static str, Mode, Absent)> {
     use Absent::{Holds, Refused};
     const ANY: Mode = &[];
     const REPLICA: Mode = &[
-        (names::REPLICATION_MODE, "replica"),
+        (settings::REPLICATION_MODE.env, "replica"),
         (names::STORE_MODE, "on-disk"),
     ];
     const STATIC: Mode = &[(names::AUTH_MODE, "bearer-static")];

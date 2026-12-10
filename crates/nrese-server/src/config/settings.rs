@@ -11,12 +11,15 @@
 //! the reference's are the same (`super::defaults_tests`).
 
 use std::collections::BTreeMap;
+use std::time::Duration;
 
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use serde_json::{Map, Value, json};
 
 use super::env_names as names;
-use super::source::KeyValueSource;
+use super::env_values;
+use super::source::{ConfigSource, KeyValueSource};
+use super::units;
 
 /// What values a setting takes. The typed configuration parses and checks them; these
 /// say what the file may hold and what the schema describes.
@@ -48,6 +51,39 @@ pub enum Unit {
     Duration,
 }
 
+/// Inclusive integer bounds of a setting: emitted as JSON Schema `minimum`/`maximum`,
+/// checked against `docs/ops/config-reference.md`, and enforced at runtime.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Bounds {
+    pub min: Option<u64>,
+    pub max: Option<u64>,
+}
+
+impl Bounds {
+    pub const UNBOUNDED: Self = Self {
+        min: None,
+        max: None,
+    };
+}
+
+/// Where a setting takes effect.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Scope {
+    Start,
+    Repo,
+    Process,
+}
+
+impl Scope {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Start => "start",
+            Self::Repo => "repo",
+            Self::Process => "process",
+        }
+    }
+}
+
 /// What a setting is when nothing sets it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Unset {
@@ -55,8 +91,10 @@ pub enum Unset {
     Text(&'static str),
     Number(u64),
     Flag(bool),
-    /// No value: the setting has none until it is set. Why, in words.
-    Nothing(&'static str),
+    /// Optional: no value until set (`none` in the operator reference). Why, in words.
+    Optional(&'static str),
+    /// Required in the mode it belongs to (`required` in the operator reference). Why, in words.
+    Required(&'static str),
     /// A default that no value states (one that depends on the host, where a value set
     /// explicitly is taken as written): the description says what it is, and the schema
     /// has no `default`. The tests list each such setting with its reason.
@@ -69,10 +107,16 @@ pub struct Setting {
     pub key: &'static str,
     /// The environment variable.
     pub env: &'static str,
+    /// Secondary environment variable consulted when `env` is unset (e.g. `GOOGLE_API_KEY`).
+    pub fallback_env: Option<&'static str>,
     /// Older file keys that still work; a setting under two of its keys is an error.
     pub older: &'static [&'static str],
     pub kind: Kind,
-    /// Its default.
+    /// Inclusive integer bounds (if any).
+    pub bounds: Bounds,
+    /// Where the setting takes effect (`start`, `repo`, or `process`).
+    pub scope: Scope,
+    /// Its default or absence semantics.
     pub unset: Unset,
     /// A credential: never printed, write-only in the schema.
     pub secret: bool,
@@ -89,74 +133,473 @@ const fn setting(
     Setting {
         key,
         env,
+        fallback_env: None,
         older: &[],
         kind,
+        bounds: Bounds::UNBOUNDED,
+        scope: Scope::Start,
         unset,
         secret: false,
         doc,
     }
 }
 
-const fn older(mut setting: Setting, keys: &'static [&'static str]) -> Setting {
-    setting.older = keys;
-    setting
+impl Setting {
+    const fn with_older(mut self, keys: &'static [&'static str]) -> Self {
+        self.older = keys;
+        self
+    }
+
+    const fn with_secret(mut self) -> Self {
+        self.secret = true;
+        self
+    }
+
+    #[allow(dead_code)]
+    const fn min(mut self, min: u64) -> Self {
+        self.bounds.min = Some(min);
+        self
+    }
+
+    #[allow(dead_code)]
+    const fn max(mut self, max: u64) -> Self {
+        self.bounds.max = Some(max);
+        self
+    }
+
+    #[allow(dead_code)]
+    const fn scope(mut self, scope: Scope) -> Self {
+        self.scope = scope;
+        self
+    }
+
+    #[allow(dead_code)]
+    const fn fallback_env(mut self, env: &'static str) -> Self {
+        self.fallback_env = Some(env);
+        self
+    }
+
+    /// Raw text from `source`, falling back to `fallback_env` when configured.
+    pub(super) fn raw(&self, source: &dyn ConfigSource) -> Option<String> {
+        source
+            .get(self.env)
+            .or_else(|| self.fallback_env.and_then(|fb| source.get(fb)))
+    }
+
+    /// Canonical string default (for `Unset::Text`).
+    pub(super) fn default_str(&self) -> &'static str {
+        match self.unset {
+            Unset::Text(text) => text,
+            other => panic!("{}: expected text default, found {other:?}", self.key),
+        }
+    }
+
+    /// Canonical integer default (for `Unset::Number`).
+    pub(super) fn default_u64(&self) -> u64 {
+        match self.unset {
+            Unset::Number(number) => number,
+            other => panic!("{}: expected numeric default, found {other:?}", self.key),
+        }
+    }
+
+    /// Canonical boolean default (for `Unset::Flag`).
+    #[allow(dead_code)]
+    pub(super) fn default_bool(&self) -> bool {
+        match self.unset {
+            Unset::Flag(flag) => flag,
+            other => panic!("{}: expected boolean default, found {other:?}", self.key),
+        }
+    }
+
+    /// Reads text, falling back to this setting's default.
+    pub(super) fn read_text(&self, source: &dyn ConfigSource) -> String {
+        self.raw(source)
+            .unwrap_or_else(|| self.default_str().to_owned())
+    }
+
+    /// Reads trimmed non-empty optional text (`None` when unset or blank).
+    pub(super) fn read_optional_trimmed(&self, source: &dyn ConfigSource) -> Option<String> {
+        self.raw(source)
+            .map(|value| value.trim().to_owned())
+            .filter(|value| !value.is_empty())
+    }
+
+    /// Reads optional raw text (`None` when unset or whitespace-only).
+    pub(super) fn read_optional_non_blank(&self, source: &dyn ConfigSource) -> Option<String> {
+        self.raw(source).filter(|value| !value.trim().is_empty())
+    }
+
+    #[allow(dead_code)]
+    pub(super) fn read_bool(&self, source: &dyn ConfigSource) -> Result<bool> {
+        env_values::parse_bool(source, self.env, self.default_bool())
+    }
+
+    #[allow(dead_code)]
+    pub(super) fn read_u64(&self, source: &dyn ConfigSource) -> Result<u64> {
+        env_values::parse_u64(source, self.env, self.default_u64())
+    }
+
+    #[allow(dead_code)]
+    pub(super) fn read_usize(&self, source: &dyn ConfigSource) -> Result<usize> {
+        env_values::parse_usize(source, self.env, self.default_u64() as usize)
+    }
+
+    /// Reads a trimmed `usize`, using this setting's default when unset.
+    pub(super) fn read_usize_trimmed(&self, source: &dyn ConfigSource) -> Result<usize> {
+        match self.raw(source) {
+            Some(text) => text
+                .trim()
+                .parse()
+                .with_context(|| format!("failed to parse {}", self.env)),
+            None => Ok(self.default_u64() as usize),
+        }
+    }
+
+    /// Reads a `usize` and enforces this setting's `bounds`.
+    #[allow(dead_code)]
+    pub(super) fn read_bounded_usize(&self, source: &dyn ConfigSource) -> Result<usize> {
+        let value = self.read_usize(source)?;
+        if let Some(min) = self.bounds.min
+            && (value as u64) < min
+        {
+            bail!("{} must be at least {min}", self.env);
+        }
+        if let Some(max) = self.bounds.max
+            && (value as u64) > max
+        {
+            bail!("{} must be at most {max}", self.env);
+        }
+        Ok(value)
+    }
+
+    /// Reads a `u64` and enforces this setting's `bounds`.
+    #[allow(dead_code)]
+    pub(super) fn read_bounded_u64(&self, source: &dyn ConfigSource) -> Result<u64> {
+        let value = self.read_u64(source)?;
+        if let Some(min) = self.bounds.min
+            && value < min
+        {
+            bail!("{} must be at least {min}", self.env);
+        }
+        if let Some(max) = self.bounds.max
+            && value > max
+        {
+            bail!("{} must be at most {max}", self.env);
+        }
+        Ok(value)
+    }
+
+    /// Reads a byte size (`Amount(Bytes)`), using this setting's default when unset.
+    pub(super) fn read_bytes(&self, source: &dyn ConfigSource) -> Result<usize> {
+        let default = units::parse_size(self.default_str())? as usize;
+        env_values::parse_bytes(source, self.env, default)
+    }
+
+    /// Reads a `u64` byte size (`Amount(Bytes)`), using this setting's default when unset.
+    #[allow(dead_code)]
+    pub(super) fn read_bytes_u64(&self, source: &dyn ConfigSource) -> Result<u64> {
+        match self.raw(source) {
+            Some(text) => {
+                units::parse_size(&text).with_context(|| format!("failed to parse {}", self.env))
+            }
+            None => units::parse_size(self.default_str()),
+        }
+    }
+
+    /// Reads a duration in milliseconds (`Amount(Duration)`), using this setting's default.
+    pub(super) fn read_duration_ms(&self, source: &dyn ConfigSource) -> Result<u64> {
+        let default = units::parse_duration_ms(self.default_str())?;
+        env_values::parse_millis(source, self.env, default)
+    }
+
+    /// Reads a duration budget (`Limit(Some(Duration))`), where `0` or `unlimited` is `None`.
+    pub(super) fn read_duration_limit(
+        &self,
+        source: &dyn ConfigSource,
+    ) -> Result<Option<Duration>> {
+        let default_ms = match self.unset {
+            Unset::Text(text) if text.eq_ignore_ascii_case("unlimited") => None,
+            Unset::Text(text) => Some(units::parse_duration_ms(text)?),
+            Unset::Number(0) => None,
+            Unset::Number(ms) => Some(ms),
+            other => panic!("{}: invalid duration limit default {other:?}", self.key),
+        };
+        Ok(
+            env_values::parse_limit(source, self.env, default_ms, units::parse_duration_ms)?
+                .map(Duration::from_millis),
+        )
+    }
+
+    /// Reads a byte budget (`Limit(Some(Bytes))`), where `0` or `unlimited` is `None`.
+    #[allow(dead_code)]
+    pub(super) fn read_bytes_limit(&self, source: &dyn ConfigSource) -> Result<Option<usize>> {
+        let default = match self.unset {
+            Unset::Text(text) if text.eq_ignore_ascii_case("unlimited") => None,
+            Unset::Text(text) => Some(units::parse_size(text)? as usize),
+            Unset::Number(0) => None,
+            Unset::Number(n) => Some(n as usize),
+            other => panic!("{}: invalid bytes limit default {other:?}", self.key),
+        };
+        env_values::parse_limit(source, self.env, default, |text| {
+            units::parse_size(text).map(|b| b as usize)
+        })
+    }
+
+    /// Reads a count budget (`Limit(None)`), where `0` or `unlimited` is `None`.
+    #[allow(dead_code)]
+    pub(super) fn read_usize_limit(&self, source: &dyn ConfigSource) -> Result<Option<usize>> {
+        let default = match self.unset {
+            Unset::Text(text) if text.eq_ignore_ascii_case("unlimited") => None,
+            Unset::Number(0) => None,
+            Unset::Number(n) => Some(n as usize),
+            other => panic!("{}: invalid count limit default {other:?}", self.key),
+        };
+        env_values::parse_limit(source, self.env, default, |text| Ok(text.parse()?))
+    }
+
+    /// Reads a `u64` count budget (`Limit(None)`), where `0` or `unlimited` is `None`.
+    #[allow(dead_code)]
+    pub(super) fn read_u64_limit(&self, source: &dyn ConfigSource) -> Result<Option<u64>> {
+        let default = match self.unset {
+            Unset::Text(text) if text.eq_ignore_ascii_case("unlimited") => None,
+            Unset::Number(0) => None,
+            Unset::Number(n) => Some(n),
+            other => panic!("{}: invalid u64 count limit default {other:?}", self.key),
+        };
+        env_values::parse_limit(source, self.env, default, |text| Ok(text.parse()?))
+    }
+
+    /// Reads a memory size or share (`Amount(BytesOrShare)`), using this setting's default.
+    #[allow(dead_code)]
+    pub(super) fn read_memory_limit(
+        &self,
+        source: &dyn ConfigSource,
+        machine: nrese_store::memory::Reading,
+    ) -> Result<u64> {
+        match self.raw(source) {
+            Some(text) => units::parse_memory_limit(&text, machine, self.env),
+            None => units::parse_memory_limit(self.default_str(), machine, self.env),
+        }
+    }
+
+    /// Reads a memory limit (`Limit(Some(BytesOrShare))`), where `0` or `unlimited` is `None`.
+    #[allow(dead_code)]
+    pub(super) fn read_memory_limit_opt(
+        &self,
+        source: &dyn ConfigSource,
+        machine: nrese_store::memory::Reading,
+    ) -> Result<Option<u64>> {
+        let default = match self.unset {
+            Unset::Text(text) if text.eq_ignore_ascii_case("unlimited") => None,
+            Unset::Text(text) => Some(units::parse_memory_limit(text, machine, self.env)?),
+            other => panic!("{}: invalid memory limit default {other:?}", self.key),
+        };
+        env_values::parse_limit(source, self.env, default, |text| {
+            units::parse_memory_limit(text, machine, self.env)
+        })
+    }
+
+    /// Reads a case-insensitive choice matching this setting's `Kind::Choice` slice 1-to-1.
+    pub(super) fn read_choice<T: Copy>(
+        &self,
+        source: &dyn ConfigSource,
+        variants: &[T],
+    ) -> Result<T> {
+        let Choice(choices) = self.kind else {
+            panic!("{}: read_choice called on non-choice kind", self.key);
+        };
+        assert_eq!(
+            choices.len(),
+            variants.len(),
+            "{}: choice variant count mismatch",
+            self.key
+        );
+        let value = match self.raw(source) {
+            Some(raw) => raw.trim().to_ascii_lowercase(),
+            None => self.default_str().to_ascii_lowercase(),
+        };
+        match choices.iter().position(|choice| *choice == value) {
+            Some(index) => Ok(variants[index]),
+            None => bail!(
+                "unsupported value '{value}' in {} (expected {})",
+                self.env,
+                choices
+                    .iter()
+                    .map(|choice| format!("'{choice}'"))
+                    .collect::<Vec<_>>()
+                    .join(" or ")
+            ),
+        }
+    }
+
+    /// Reads a delimited list (`Kind::List`), trimming entries and dropping blanks.
+    pub(super) fn read_list(&self, source: &dyn ConfigSource) -> Vec<String> {
+        let List { delimiter } = self.kind else {
+            panic!("{}: read_list called on non-list kind", self.key);
+        };
+        self.raw(source)
+            .map(|list| {
+                list.split(delimiter)
+                    .map(str::trim)
+                    .filter(|entry| !entry.is_empty())
+                    .map(str::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
 }
 
-const fn secret(mut setting: Setting) -> Setting {
-    setting.secret = true;
-    setting
+const fn older(setting: Setting, keys: &'static [&'static str]) -> Setting {
+    setting.with_older(keys)
+}
+
+const fn secret(setting: Setting) -> Setting {
+    setting.with_secret()
 }
 
 use Kind::{Amount, Bool, Choice, Integer, Limit, List, Text};
-use Unit::{Bytes, BytesOrShare, Duration};
+use Unit::{Bytes, BytesOrShare, Duration as DurationUnit};
 
-/// Why a credential has no default.
-const CREDENTIAL: Unset = Unset::Nothing("a credential: only the operator has it");
-/// Why the addresses of an identity provider or a primary have no default.
-const ADDRESS: Unset = Unset::Nothing("an address only the operator knows");
+/// Why an optional credential has no default.
+const OPTIONAL_CREDENTIAL: Unset = Unset::Optional("a credential: only the operator has it");
+/// Why a mode-required credential has no default.
+const REQUIRED_CREDENTIAL: Unset = Unset::Required("a credential: only the operator has it");
+/// Why a mode-required address (an identity provider or a primary) has no default.
+const REQUIRED_ADDRESS: Unset = Unset::Required("an address only the operator knows");
 /// Why an optional file has no default.
-const OPTIONAL_FILE: Unset = Unset::Nothing("an optional file: nothing is read unless it is set");
+const OPTIONAL_FILE: Unset = Unset::Optional("an optional file: nothing is read unless it is set");
 /// Why a token's optional claim has no default.
-const UNCHECKED_CLAIM: Unset = Unset::Nothing("unset, the claim isn't checked");
+const UNCHECKED_CLAIM: Unset = Unset::Optional("unset, the claim isn't checked");
 /// Why a list of who may read has no default.
-const NO_READERS: Unset = Unset::Nothing("unset, the list is empty: no one is granted by it");
+const NO_READERS: Unset = Unset::Optional("unset, the list is empty: no one is granted by it");
 /// The loopback addresses, the proxies trusted unless others are listed.
 const LOOPBACK: Unset = Unset::Text("127.0.0.0/8,::1");
+
+// Group 1: [server], [replication], [federation] — defined once as named Settings.
+
+pub(super) const BIND_ADDR: Setting = setting(
+    "server.bind_address",
+    "NRESE_BIND_ADDR",
+    Text,
+    Unset::Text("127.0.0.1:8080"),
+    "The address and port the server listens on.",
+)
+.with_older(&["server.bind_addr"]);
+
+pub(super) const DEPLOYMENT_POSTURE: Setting = setting(
+    "server.deployment_posture",
+    "NRESE_DEPLOYMENT_POSTURE",
+    Choice(&[
+        "open-workbench",
+        "read-only-demo",
+        "internal-authenticated",
+        "replacement-grade",
+    ]),
+    Unset::Text("open-workbench"),
+    "What the deployment is for; read-only-demo disables writes, internal-authenticated \
+     needs authentication, replacement-grade also on-disk storage and problem+json parse \
+     errors.",
+);
+
+pub(super) const PUBLIC_URL: Setting = setting(
+    "server.public_url",
+    "NRESE_PUBLIC_URL",
+    Text,
+    Unset::Optional("unset, use the request host and forwarded headers"),
+    "Externally reachable server URL, including a reverse proxy path prefix.",
+);
+
+pub(super) const FEDERATION_ALLOW: Setting = setting(
+    "federation.allow",
+    "NRESE_FEDERATION_ALLOW",
+    List { delimiter: "," },
+    Unset::Optional("unset, the list is empty: SERVICE calls no endpoint"),
+    "The endpoints SERVICE may call (IRIs or prefixes, * for any).",
+);
+
+pub(super) const REPLICATION_MODE: Setting = setting(
+    "replication.mode",
+    "NRESE_REPLICATION_MODE",
+    Choice(&["off", "primary", "replica"]),
+    Unset::Text("off"),
+    "Read replicas (docs/ops/replication.md): a primary ships its log to replicas, \
+     which apply it and answer queries. Both need an on-disk store.",
+);
+
+pub(super) const REPLICATION_PRIMARY: Setting = setting(
+    "replication.primary",
+    "NRESE_REPLICATION_PRIMARY",
+    Text,
+    REQUIRED_ADDRESS,
+    "A replica's primary: its base URL (https://primary.example:8080).",
+);
+
+pub(super) const REPLICATION_TOKEN: Setting = setting(
+    "replication.token",
+    "NRESE_REPLICATION_TOKEN",
+    Text,
+    OPTIONAL_CREDENTIAL,
+    "The bearer token a replica presents to its primary (an administrator's).",
+)
+.with_secret();
+
+pub(super) const REPLICATION_POLL_MS: Setting = setting(
+    "replication.poll",
+    "NRESE_REPLICATION_POLL_MS",
+    Amount(DurationUnit),
+    Unset::Text("500ms"),
+    "How long a replica waits before asking again once caught up.",
+);
+
+pub(super) const REPLICATION_BATCH_BYTES: Setting = setting(
+    "replication.batch_bytes",
+    "NRESE_REPLICATION_BATCH_BYTES",
+    Amount(Bytes),
+    Unset::Text("8MiB"),
+    "About how much log a replica asks for at once.",
+);
+
+pub(super) const REPLICATION_ROUND_TIMEOUT_MS: Setting = setting(
+    "replication.round_timeout",
+    "NRESE_REPLICATION_ROUND_TIMEOUT_MS",
+    Limit(Some(DurationUnit)),
+    Unset::Text("5min"),
+    "The longest one round of following the primary's log may take, its answer whole \
+     (0 or unlimited: no total limit, the 30 s limits between pieces stay).",
+);
+
+pub(super) const REPLICATION_IMAGE_TIMEOUT_MS: Setting = setting(
+    "replication.image_timeout",
+    "NRESE_REPLICATION_IMAGE_TIMEOUT_MS",
+    Limit(Some(DurationUnit)),
+    Unset::Text("1h"),
+    "The longest a replica waits for its primary to prepare an image, until the answer \
+     begins (0 or unlimited: no limit); the image then streams as long as its pieces \
+     come.",
+);
+
+pub(super) const FEDERATION_TIMEOUT_MS: Setting = setting(
+    "federation.timeout",
+    "NRESE_FEDERATION_TIMEOUT_MS",
+    Amount(DurationUnit),
+    Unset::Text("30s"),
+    "Per request to an endpoint.",
+);
+
+pub(super) const FEDERATION_MAX_ROWS: Setting = setting(
+    "federation.max_rows",
+    "NRESE_FEDERATION_MAX_ROWS",
+    Integer,
+    Unset::Number(nrese_store::config::DEFAULT_FEDERATION_MAX_ROWS as u64),
+    "Rows one request may return.",
+);
 
 /// Every setting, in the order of the operator reference.
 pub const SETTINGS: &[Setting] = &[
     // [server]
-    older(
-        setting(
-            "server.bind_address",
-            names::BIND_ADDR,
-            Text,
-            Unset::Text("127.0.0.1:8080"),
-            "The address and port the server listens on.",
-        ),
-        &["server.bind_addr"],
-    ),
-    setting(
-        "server.deployment_posture",
-        names::DEPLOYMENT_POSTURE,
-        Choice(&[
-            "open-workbench",
-            "read-only-demo",
-            "internal-authenticated",
-            "replacement-grade",
-        ]),
-        Unset::Text("open-workbench"),
-        "What the deployment is for; read-only-demo disables writes, internal-authenticated \
-         needs authentication, replacement-grade also on-disk storage and problem+json parse \
-         errors.",
-    ),
-    setting(
-        "server.public_url",
-        names::PUBLIC_URL,
-        Text,
-        Unset::Nothing("unset, use the request host and forwarded headers"),
-        "Externally reachable server URL, including a reverse proxy path prefix.",
-    ),
+    BIND_ADDR,
+    DEPLOYMENT_POSTURE,
+    PUBLIC_URL,
     // [store]
     setting(
         "store.mode",
@@ -228,7 +671,7 @@ pub const SETTINGS: &[Setting] = &[
         "store.import_directory",
         names::IMPORT_DIR,
         Text,
-        Unset::Nothing("a directory only the operator chooses: unset, no server-side imports"),
+        Unset::Optional("a directory only the operator chooses: unset, no server-side imports"),
         "The directory administrators import files from by name; without it there are no \
          server-side imports.",
     ),
@@ -462,7 +905,7 @@ pub const SETTINGS: &[Setting] = &[
     setting(
         "dl.timeout",
         names::DL_TIMEOUT_MS,
-        Limit(Some(Duration)),
+        Limit(Some(DurationUnit)),
         Unset::Text("30min"),
         "Under owl2-dl, the time one DL task may take: a commit's consistency check, a \
          query's exact services, a classification (0 or unlimited: none).",
@@ -534,7 +977,7 @@ pub const SETTINGS: &[Setting] = &[
     setting(
         "dl.lower_bound_timeout",
         names::DL_LOWER_BOUND_TIMEOUT_MS,
-        Limit(Some(Duration)),
+        Limit(Some(DurationUnit)),
         Unset::Text("60s"),
         "Under owl2-dl, the time a classification's Horn lower bound may take, at most \
          half of what is left: a route threshold, past it the hypertableau decides \
@@ -557,81 +1000,17 @@ pub const SETTINGS: &[Setting] = &[
          route threshold, past it the hypertableau decides.",
     ),
     // [federation]
-    setting(
-        "federation.allow",
-        names::FEDERATION_ALLOW,
-        List { delimiter: "," },
-        Unset::Nothing("unset, the list is empty: SERVICE calls no endpoint"),
-        "The endpoints SERVICE may call (IRIs or prefixes, * for any).",
-    ),
+    FEDERATION_ALLOW,
     // [replication]
-    setting(
-        "replication.mode",
-        names::REPLICATION_MODE,
-        Choice(&["off", "primary", "replica"]),
-        Unset::Text("off"),
-        "Read replicas (docs/ops/replication.md): a primary ships its log to replicas, \
-         which apply it and answer queries. Both need an on-disk store.",
-    ),
-    setting(
-        "replication.primary",
-        names::REPLICATION_PRIMARY,
-        Text,
-        ADDRESS,
-        "A replica's primary: its base URL (https://primary.example:8080).",
-    ),
-    secret(setting(
-        "replication.token",
-        names::REPLICATION_TOKEN,
-        Text,
-        CREDENTIAL,
-        "The bearer token a replica presents to its primary (an administrator's).",
-    )),
-    setting(
-        "replication.poll",
-        names::REPLICATION_POLL_MS,
-        Amount(Duration),
-        Unset::Text("500ms"),
-        "How long a replica waits before asking again once caught up.",
-    ),
-    setting(
-        "replication.batch_bytes",
-        names::REPLICATION_BATCH_BYTES,
-        Amount(Bytes),
-        Unset::Text("8MiB"),
-        "About how much log a replica asks for at once.",
-    ),
-    setting(
-        "replication.round_timeout",
-        names::REPLICATION_ROUND_TIMEOUT_MS,
-        Limit(Some(Duration)),
-        Unset::Text("5min"),
-        "The longest one round of following the primary's log may take, its answer whole \
-         (0 or unlimited: no total limit, the 30 s limits between pieces stay).",
-    ),
-    setting(
-        "replication.image_timeout",
-        names::REPLICATION_IMAGE_TIMEOUT_MS,
-        Limit(Some(Duration)),
-        Unset::Text("1h"),
-        "The longest a replica waits for its primary to prepare an image, until the answer \
-         begins (0 or unlimited: no limit); the image then streams as long as its pieces \
-         come.",
-    ),
-    setting(
-        "federation.timeout",
-        names::FEDERATION_TIMEOUT_MS,
-        Amount(Duration),
-        Unset::Text("30s"),
-        "Per request to an endpoint.",
-    ),
-    setting(
-        "federation.max_rows",
-        names::FEDERATION_MAX_ROWS,
-        Integer,
-        Unset::Number(1_000_000),
-        "Rows one request may return.",
-    ),
+    REPLICATION_MODE,
+    REPLICATION_PRIMARY,
+    REPLICATION_TOKEN,
+    REPLICATION_POLL_MS,
+    REPLICATION_BATCH_BYTES,
+    REPLICATION_ROUND_TIMEOUT_MS,
+    REPLICATION_IMAGE_TIMEOUT_MS,
+    FEDERATION_TIMEOUT_MS,
+    FEDERATION_MAX_ROWS,
     // [budgets]
     older(
         setting(
@@ -698,7 +1077,7 @@ pub const SETTINGS: &[Setting] = &[
         setting(
             "budgets.query_timeout",
             names::QUERY_TIMEOUT_MS,
-            Amount(Duration),
+            Amount(DurationUnit),
             Unset::Text("30s"),
             "A query, until its last result is sent.",
         ),
@@ -708,7 +1087,7 @@ pub const SETTINGS: &[Setting] = &[
         setting(
             "budgets.update_timeout",
             names::UPDATE_TIMEOUT_MS,
-            Amount(Duration),
+            Amount(DurationUnit),
             Unset::Text("60s"),
             "A SPARQL update, reasoning included.",
         ),
@@ -718,7 +1097,7 @@ pub const SETTINGS: &[Setting] = &[
         setting(
             "budgets.graph_read_timeout",
             names::GRAPH_READ_TIMEOUT_MS,
-            Amount(Duration),
+            Amount(DurationUnit),
             Unset::Text("30s"),
             "A Graph Store or statements read.",
         ),
@@ -728,7 +1107,7 @@ pub const SETTINGS: &[Setting] = &[
         setting(
             "budgets.graph_write_timeout",
             names::GRAPH_WRITE_TIMEOUT_MS,
-            Amount(Duration),
+            Amount(DurationUnit),
             Unset::Text("60s"),
             "A Graph Store write.",
         ),
@@ -781,7 +1160,7 @@ pub const SETTINGS: &[Setting] = &[
         "budgets.result_cache_pins",
         names::PINNED_QUERIES,
         List { delimiter: ";" },
-        Unset::Nothing("unset, the list is empty: no query is pinned"),
+        Unset::Optional("unset, the list is empty: no query is pinned"),
         "SPARQL query files whose results are pinned in the result cache at startup, each \
          under its file name without the extension.",
     ),
@@ -881,21 +1260,21 @@ pub const SETTINGS: &[Setting] = &[
         "auth.bearer_static.read_token",
         names::AUTH_READ_TOKEN,
         Text,
-        CREDENTIAL,
+        OPTIONAL_CREDENTIAL,
         "The static bearer token that may read.",
     )),
     secret(setting(
         "auth.bearer_static.admin_token",
         names::AUTH_ADMIN_TOKEN,
         Text,
-        CREDENTIAL,
+        REQUIRED_CREDENTIAL,
         "The static bearer token that may administer.",
     )),
     secret(setting(
         "auth.bearer_jwt.shared_secret",
         names::AUTH_JWT_SECRET,
         Text,
-        CREDENTIAL,
+        REQUIRED_CREDENTIAL,
         "The HMAC secret JWTs are signed with.",
     )),
     setting(
@@ -951,7 +1330,7 @@ pub const SETTINGS: &[Setting] = &[
         "auth.mtls.admin_subjects",
         names::AUTH_MTLS_ADMIN_SUBJECTS,
         List { delimiter: ";" },
-        Unset::Nothing("the mtls mode needs it: only the operator knows its administrators"),
+        Unset::Required("the mtls mode needs it: only the operator knows its administrators"),
         "The subjects that may administer.",
     ),
     setting(
@@ -965,21 +1344,23 @@ pub const SETTINGS: &[Setting] = &[
         "auth.oidc_introspection.introspection_url",
         names::AUTH_OIDC_INTROSPECTION_URL,
         Text,
-        ADDRESS,
+        REQUIRED_ADDRESS,
         "The OAuth 2.0 token introspection endpoint.",
     ),
     setting(
         "auth.oidc_introspection.client_id",
         names::AUTH_OIDC_CLIENT_ID,
         Text,
-        Unset::Nothing("the identity provider names it; unset, the server introspects without one"),
+        Unset::Optional(
+            "the identity provider names it; unset, the server introspects without one",
+        ),
         "The client id the server introspects as.",
     ),
     secret(setting(
         "auth.oidc_introspection.client_secret",
         names::AUTH_OIDC_CLIENT_SECRET,
         Text,
-        CREDENTIAL,
+        OPTIONAL_CREDENTIAL,
         "The client secret the server introspects with.",
     )),
     setting(
@@ -1050,7 +1431,7 @@ pub const SETTINGS: &[Setting] = &[
         "ai.gemini.api_key",
         names::AI_GOOGLE_API_KEY,
         Text,
-        Unset::Nothing("a credential: unset, the environment's GOOGLE_API_KEY is used"),
+        Unset::Required("a credential: unset, the environment's GOOGLE_API_KEY is used"),
         "The Gemini API key.",
     )),
     setting(
@@ -1064,7 +1445,7 @@ pub const SETTINGS: &[Setting] = &[
         "ai.openrouter.api_key",
         names::AI_OPENROUTER_API_KEY,
         Text,
-        CREDENTIAL,
+        REQUIRED_CREDENTIAL,
         "The OpenRouter API key.",
     )),
     setting(
@@ -1078,14 +1459,14 @@ pub const SETTINGS: &[Setting] = &[
         "ai.openrouter.site_url",
         names::AI_OPENROUTER_SITE_URL,
         Text,
-        Unset::Nothing("optional: unset, no site URL is sent"),
+        Unset::Optional("optional: unset, no site URL is sent"),
         "The site URL sent to OpenRouter.",
     ),
     setting(
         "ai.openrouter.app_name",
         names::AI_OPENROUTER_APP_NAME,
         Text,
-        Unset::Nothing("optional: unset, no application name is sent"),
+        Unset::Optional("optional: unset, no application name is sent"),
         "The application name sent to OpenRouter.",
     ),
 ];
@@ -1236,26 +1617,27 @@ pub fn schema() -> Value {
 }
 
 fn property(setting: &Setting) -> Value {
+    let min = setting.bounds.min.unwrap_or(0);
     let mut property = match setting.kind {
         Text => json!({ "type": "string" }),
         Bool => json!({ "type": "boolean" }),
-        Integer => json!({ "type": "integer", "minimum": 0 }),
+        Integer => json!({ "type": "integer", "minimum": min }),
         Amount(unit) => json!({
             "type": ["integer", "string"],
-            "minimum": 0,
+            "minimum": min,
             "x-unit": match unit {
                 Bytes => "bytes",
                 BytesOrShare => "bytes-or-share",
-                Duration => "milliseconds",
+                DurationUnit => "milliseconds",
             },
         }),
         Limit(unit) => json!({
             "type": ["integer", "string"],
-            "minimum": 0,
+            "minimum": min,
             "x-unit": match unit {
                 Some(Bytes) => "bytes",
                 Some(BytesOrShare) => "bytes-or-share",
-                Some(Duration) => "milliseconds",
+                Some(DurationUnit) => "milliseconds",
                 None => "count",
             },
             "x-unlimited": ["0", "unlimited"],
@@ -1269,12 +1651,15 @@ fn property(setting: &Setting) -> Value {
         Choice(values) => json!({ "type": "string", "enum": values }),
     };
     let object = property.as_object_mut().expect("an object");
+    if let Some(max) = setting.bounds.max {
+        object.insert("maximum".to_owned(), json!(max));
+    }
     object.insert("description".to_owned(), json!(setting.doc));
     let default = match setting.unset {
         Unset::Text(text) => Some(json!(text)),
         Unset::Number(number) => Some(json!(number)),
         Unset::Flag(flag) => Some(json!(flag)),
-        Unset::Nothing(_) | Unset::Computed => None,
+        Unset::Optional(_) | Unset::Required(_) | Unset::Computed => None,
     };
     if let Some(default) = default {
         object.insert("default".to_owned(), default);
@@ -1627,6 +2012,15 @@ pub fn check_reference_consistency(reference: &str) -> std::result::Result<(), V
             ));
         }
 
+        if let Some(fb) = setting.fallback_env
+            && !row.default_cell.contains(fb)
+            && !row.meaning_cell.contains(fb)
+        {
+            wrong.push(format!(
+                "docs/ops/config-reference.md:{rline}: fallback env `{fb}` of {} not documented",
+                setting.key
+            ));
+        }
         if let Some(default) = node.get("default") {
             let stated = match default {
                 Value::String(text) => text.clone(),
@@ -1641,6 +2035,22 @@ pub fn check_reference_consistency(reference: &str) -> std::result::Result<(), V
                     "{}: schema default is `{stated}`, docs/ops/config-reference.md:{rline} Default cell is {:?}",
                     setting.key, row.default_cell
                 ));
+            }
+        } else {
+            match setting.unset {
+                Unset::Required(_) if !row.default_cell.starts_with("required") => {
+                    wrong.push(format!(
+                        "{}: required in its mode, docs/ops/config-reference.md:{rline} Default cell is {:?} (expected 'required')",
+                        setting.key, row.default_cell
+                    ));
+                }
+                Unset::Optional(_) if !row.default_cell.starts_with("none") => {
+                    wrong.push(format!(
+                        "{}: optional without a default, docs/ops/config-reference.md:{rline} Default cell is {:?} (expected 'none')",
+                        setting.key, row.default_cell
+                    ));
+                }
+                _ => {}
             }
         }
     }
@@ -1771,7 +2181,7 @@ mod tests {
                     }
                     ("replication.mode", "replica") => {
                         source.insert(names::STORE_MODE, "on-disk");
-                        source.insert(names::REPLICATION_PRIMARY, "https://primary:8080");
+                        source.insert(REPLICATION_PRIMARY.env, "https://primary:8080");
                     }
                     ("ai.provider", "gemini") => {
                         source.insert(names::AI_GOOGLE_API_KEY, "k");

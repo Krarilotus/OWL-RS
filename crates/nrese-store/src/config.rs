@@ -309,12 +309,17 @@ pub struct FederationConfig {
     pub max_rows: usize,
 }
 
+/// Default per-request timeout for federated `SERVICE` calls (`federation.timeout`).
+pub const DEFAULT_FEDERATION_TIMEOUT_MS: u64 = 30_000;
+/// Default row cap for one federated `SERVICE` call (`federation.max_rows`).
+pub const DEFAULT_FEDERATION_MAX_ROWS: usize = 1_000_000;
+
 impl Default for FederationConfig {
     fn default() -> Self {
         Self {
             allow: Vec::new(),
-            timeout_ms: 30_000,
-            max_rows: 1_000_000,
+            timeout_ms: DEFAULT_FEDERATION_TIMEOUT_MS,
+            max_rows: DEFAULT_FEDERATION_MAX_ROWS,
         }
     }
 }

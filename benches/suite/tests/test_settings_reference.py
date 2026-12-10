@@ -160,6 +160,31 @@ def _parse_env_names() -> dict[str, str]:
     return out
 
 
+def _find_top_level_semi(text: str, start: int) -> int:
+    depth = 0
+    in_str = False
+    esc = False
+    for i in range(start, len(text)):
+        ch = text[i]
+        if in_str:
+            if esc:
+                esc = False
+            elif ch == "\\":
+                esc = True
+            elif ch == '"':
+                in_str = False
+            continue
+        if ch == '"':
+            in_str = True
+        elif ch in "([{":
+            depth += 1
+        elif ch in ")]}":
+            depth -= 1
+        elif ch == ";" and depth == 0:
+            return i
+    return -1
+
+
 def _parse_settings_rs() -> list[dict]:
     """Parse every Setting definition registered in SETTINGS in settings.rs."""
     env_names = _parse_env_names()
@@ -173,7 +198,7 @@ def _parse_settings_rs() -> list[dict]:
         r'pub(?:\([^)]*\))?\s+const\s+([A-Z0-9_]+)\s*:\s*Setting\s*=\s*', prod_text
     ):
         ident = m.group(1)
-        semi = prod_text.find(";", m.end())
+        semi = _find_top_level_semi(prod_text, m.end())
         if semi == -1:
             continue
         expr = prod_text[m.end() : semi]
@@ -232,13 +257,13 @@ def _parse_setting_expr(expr: str, env_names: dict[str, str], ident: str | None)
     prefix = expr[: m.start()]
     suffix = expr[close_pos + 1 :]
 
-    is_secret = "secret(" in prefix or ".secret()" in suffix
+    is_secret = "secret(" in prefix or ".secret()" in suffix or ".with_secret()" in suffix
     older: list[str] = []
     if "older(" in prefix:
         m_old = re.search(r'&\[\s*("[^"]+"(?:\s*,\s*"[^"]+")*,?)\s*\]', suffix)
         if m_old:
             older = re.findall(r'"([^"]+)"', m_old.group(1))
-    m_old_chain = re.search(r'\.older\(\s*&\[\s*([^\]]+)\]\s*\)', suffix)
+    m_old_chain = re.search(r'\.(?:with_)?older\(\s*&\[\s*([^\]]+)\]\s*\)', suffix)
     if m_old_chain:
         older = re.findall(r'"([^"]+)"', m_old_chain.group(1))
 

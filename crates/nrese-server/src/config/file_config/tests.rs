@@ -52,7 +52,9 @@ admin_subjects = ["CN=admin,O=Test"]
     let source = load_file_source(&path).expect("file source");
 
     assert_eq!(
-        source.get(names::BIND_ADDR).as_deref(),
+        source
+            .get(crate::config::settings::BIND_ADDR.env)
+            .as_deref(),
         Some("0.0.0.0:9191")
     );
     assert_eq!(source.get(names::STORE_MODE).as_deref(), Some("on-disk"));
@@ -105,7 +107,9 @@ fn unknown_keys_are_rejected_and_aliases_accepted() {
     fs::write(&path, "[server]\nbind_addr = \"127.0.0.1:9000\"\n").expect("write config");
     let source = load_file_source(&path).expect("alias accepted");
     assert_eq!(
-        source.get(names::BIND_ADDR).as_deref(),
+        source
+            .get(crate::config::settings::BIND_ADDR.env)
+            .as_deref(),
         Some("127.0.0.1:9000")
     );
 }

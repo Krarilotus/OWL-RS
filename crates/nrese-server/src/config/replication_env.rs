@@ -1,74 +1,37 @@
+use std::time::Duration;
+
 use anyhow::{Result, bail};
 
-use super::env_names as names;
-use super::env_values::{parse_bytes, parse_limit, parse_millis};
+use super::settings;
 use super::source::ConfigSource;
 use crate::replication::{ReplicationConfig, ReplicationMode};
 
 /// `replication.*`: a replica needs its primary.
 pub(super) fn parse_replication_config(source: &dyn ConfigSource) -> Result<ReplicationConfig> {
-    let defaults = ReplicationConfig::default();
-    let mode = match source
-        .get(names::REPLICATION_MODE)
-        .map(|m| m.trim().to_ascii_lowercase())
-        .as_deref()
-    {
-        None | Some("off") => ReplicationMode::Off,
-        Some("primary") => ReplicationMode::Primary,
-        Some("replica") => ReplicationMode::Replica,
-        Some(other) => bail!(
-            "unsupported value '{other}' in {} (expected 'off', 'primary' or 'replica')",
-            names::REPLICATION_MODE
-        ),
-    };
-    let primary = source
-        .get(names::REPLICATION_PRIMARY)
-        .map(|p| p.trim().to_owned())
-        .filter(|p| !p.is_empty());
+    let mode = settings::REPLICATION_MODE.read_choice(
+        source,
+        &[
+            ReplicationMode::Off,
+            ReplicationMode::Primary,
+            ReplicationMode::Replica,
+        ],
+    )?;
+    let primary = settings::REPLICATION_PRIMARY.read_optional_trimmed(source);
     if mode == ReplicationMode::Replica && primary.is_none() {
         bail!(
             "replication.mode = \"replica\" needs replication.primary ({})",
-            names::REPLICATION_PRIMARY
+            settings::REPLICATION_PRIMARY.env
         );
     }
     Ok(ReplicationConfig {
         mode,
         primary,
-        token: source
-            .get(names::REPLICATION_TOKEN)
-            .filter(|t| !t.trim().is_empty()),
-        poll: std::time::Duration::from_millis(parse_millis(
-            source,
-            names::REPLICATION_POLL_MS,
-            defaults.poll.as_millis() as u64,
-        )?),
-        batch_bytes: parse_bytes(source, names::REPLICATION_BATCH_BYTES, defaults.batch_bytes)?,
-        round_timeout: duration_limit(
-            source,
-            names::REPLICATION_ROUND_TIMEOUT_MS,
-            defaults.round_timeout,
-        )?,
-        image_timeout: duration_limit(
-            source,
-            names::REPLICATION_IMAGE_TIMEOUT_MS,
-            defaults.image_timeout,
-        )?,
+        token: settings::REPLICATION_TOKEN.read_optional_non_blank(source),
+        poll: Duration::from_millis(settings::REPLICATION_POLL_MS.read_duration_ms(source)?),
+        batch_bytes: settings::REPLICATION_BATCH_BYTES.read_bytes(source)?,
+        round_timeout: settings::REPLICATION_ROUND_TIMEOUT_MS.read_duration_limit(source)?,
+        image_timeout: settings::REPLICATION_IMAGE_TIMEOUT_MS.read_duration_limit(source)?,
     })
-}
-
-/// A time limit: a duration, or `0` or `unlimited` for none; unset, `default`.
-fn duration_limit(
-    source: &dyn ConfigSource,
-    name: &str,
-    default: Option<std::time::Duration>,
-) -> Result<Option<std::time::Duration>> {
-    Ok(parse_limit(
-        source,
-        name,
-        default.map(|d| d.as_millis() as u64),
-        super::units::parse_duration_ms,
-    )?
-    .map(std::time::Duration::from_millis))
 }
 
 #[cfg(test)]
@@ -91,8 +54,8 @@ mod tests {
                 .map(|config| (config.round_timeout, config.image_timeout))
         };
         let (round, image) = (
-            names::REPLICATION_ROUND_TIMEOUT_MS,
-            names::REPLICATION_IMAGE_TIMEOUT_MS,
+            settings::REPLICATION_ROUND_TIMEOUT_MS.env,
+            settings::REPLICATION_IMAGE_TIMEOUT_MS.env,
         );
         let (five_minutes, an_hour) = (Duration::from_secs(300), Duration::from_secs(3600));
         assert_eq!(
@@ -121,8 +84,8 @@ mod tests {
     fn a_replication_limit_below_a_millisecond_is_refused() {
         let mut wrong = Vec::new();
         for name in [
-            names::REPLICATION_ROUND_TIMEOUT_MS,
-            names::REPLICATION_IMAGE_TIMEOUT_MS,
+            settings::REPLICATION_ROUND_TIMEOUT_MS.env,
+            settings::REPLICATION_IMAGE_TIMEOUT_MS.env,
         ] {
             for value in ["0.1ms", "0.0001s"] {
                 let mut source = KeyValueSource::default();
@@ -144,7 +107,7 @@ mod tests {
             let read = config.as_ref().map(|c| (c.round_timeout, c.image_timeout));
             let one = Some(Duration::from_millis(1));
             let expected = match name {
-                names::REPLICATION_ROUND_TIMEOUT_MS => read.ok().map(|(r, _)| r),
+                n if n == settings::REPLICATION_ROUND_TIMEOUT_MS.env => read.ok().map(|(r, _)| r),
                 _ => read.ok().map(|(_, i)| i),
             };
             if expected != Some(one) {

@@ -376,39 +376,19 @@ fn parse_unnamed_classes(input: Option<&str>) -> Result<bool> {
 
 /// `SERVICE` endpoints: comma-separated IRIs or prefixes, `*` for any; none by default.
 fn parse_federation(source: &dyn ConfigSource) -> Result<nrese_store::FederationConfig> {
-    let defaults = nrese_store::FederationConfig::default();
-    let allow: Vec<String> = source
-        .get(names::FEDERATION_ALLOW)
-        .map(|list| {
-            list.split(',')
-                .map(str::trim)
-                .filter(|entry| !entry.is_empty())
-                .map(str::to_owned)
-                .collect()
-        })
-        .unwrap_or_default();
+    let allow = super::settings::FEDERATION_ALLOW.read_list(source);
     for entry in &allow {
         if entry != "*" && !(entry.starts_with("http://") || entry.starts_with("https://")) {
             bail!(
                 "{}: '{entry}' is neither an http(s) endpoint (or prefix) nor '*'",
-                names::FEDERATION_ALLOW
+                super::settings::FEDERATION_ALLOW.env
             );
         }
     }
     Ok(nrese_store::FederationConfig {
         allow,
-        timeout_ms: match source.get(names::FEDERATION_TIMEOUT_MS) {
-            Some(text) => super::units::parse_duration_ms(&text)
-                .with_context(|| format!("failed to parse {}", names::FEDERATION_TIMEOUT_MS))?,
-            None => defaults.timeout_ms,
-        },
-        max_rows: match source.get(names::FEDERATION_MAX_ROWS) {
-            Some(text) => text
-                .trim()
-                .parse()
-                .with_context(|| format!("failed to parse {}", names::FEDERATION_MAX_ROWS))?,
-            None => defaults.max_rows,
-        },
+        timeout_ms: super::settings::FEDERATION_TIMEOUT_MS.read_duration_ms(source)?,
+        max_rows: super::settings::FEDERATION_MAX_ROWS.read_usize_trimmed(source)?,
     })
 }
 
