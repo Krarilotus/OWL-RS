@@ -1,9 +1,9 @@
 //! A route's guard against requests a browser marks as coming from another site, by their
 //! fetch metadata (`Sec-Fetch-Site`), else their `Origin`. It guards repository creation
 //! by GraphDB's call (`POST /rest/repositories`), whose multipart body a browser sends to
-//! another site without asking first. It runs before the handler, so nothing of a refused
-//! request's body is read; a route gets it by one wrap
-//! (`.layer(from_fn_with_state(state, refuse))`).
+//! another site without asking first. It runs before authentication and the handler, so
+//! nothing of a refused request's body is read, not even what authentication reads ahead: a
+//! router gets it as its outermost route layer (`super::routes`).
 //!
 //! The rule: `GET`, `HEAD` and `OPTIONS` pass. A request with `Sec-Fetch-Site` passes only
 //! as `same-origin` or `none` (`same-site` too is refused). Without it, one with `Origin`
