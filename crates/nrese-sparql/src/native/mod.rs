@@ -295,6 +295,7 @@ fn run(
             let made = construct(
                 snapshot,
                 &ctx.budget,
+                &ctx.evaluator,
                 computed,
                 solutions,
                 &template,
@@ -382,6 +383,7 @@ pub(crate) fn explain(
             construct(
                 snapshot,
                 &ctx.budget,
+                &ctx.evaluator,
                 computed,
                 solutions,
                 &template,
@@ -483,7 +485,11 @@ pub(crate) fn write_results(
             Err(error) => return Some(Err(error.into())),
         },
     };
-    let (solutions, form) = match evaluated {
+    // A triple term past the ceiling the query would build: refused before the first byte.
+    let (solutions, form) = match evaluated.and_then(|evaluated| {
+        ctx.built_within()?;
+        Ok(evaluated)
+    }) {
         Ok(evaluated) => evaluated,
         Err(error) => return Some(Err(QueryEvaluationError::from(error).into())),
     };
@@ -1054,10 +1060,13 @@ enum TemplateTerm {
 /// The triples of `template` instantiated with every solution (SPARQL 1.1 §16.2): template
 /// blank nodes are fresh per solution, triples with an unbound or ill-placed term (a
 /// literal subject, a non-IRI predicate) are skipped, and repeated triples without blank
-/// nodes are emitted once (the memory of emitted triples is bounded).
+/// nodes are emitted once (the memory of emitted triples is bounded). A template triple term
+/// is built by `evaluator` ([`Evaluator::triple`]): past the ceiling, its refusal is
+/// recorded there, and `check` gives it.
 fn construct<'a>(
     snapshot: &'a Snapshot,
     budget: &'a Budget,
+    evaluator: &'a Evaluator,
     computed: Vec<Term>,
     solutions: Solutions,
     template: &[TriplePattern],
@@ -1089,17 +1098,23 @@ fn construct<'a>(
     // `index`-th triple of row `row`, with the row's fresh blank nodes.
     let (mut row, mut index) = (0, 0);
     let mut fresh: Vec<nrese_rdf::BlankNode> = Vec::new();
+    // One check more at the end, of the refusal alone: a term past the ceiling in the last
+    // rows, after the last periodic check. Cancellation is the periodic checks' alone.
+    let mut last_check = true;
     std::iter::from_fn(move || {
         loop {
             if row >= table.len() {
-                return None;
+                let refused = std::mem::take(&mut last_check).then(|| evaluator.refusal());
+                return refused
+                    .flatten()
+                    .map(|refused| Err(QueryEvaluationError::TermTooDeep(refused).into()));
             }
             // One check per row, and one per 256 entries of a wide template; an error
             // ends the iteration.
             if index % 256 == 0
                 && let Err(error) = check()
             {
-                row = table.len();
+                (row, last_check) = (table.len(), false);
                 return Some(Err(error));
             }
             if index == 0 {
@@ -1116,31 +1131,31 @@ fn construct<'a>(
                 term: &TemplateTerm,
                 column: &dyn Fn(usize) -> Option<Term>,
                 fresh: &[nrese_rdf::BlankNode],
+                evaluator: &Evaluator,
             ) -> Option<Term> {
+                let value = |term| template_value(term, column, fresh, evaluator);
                 match term {
                     TemplateTerm::Constant(term) => Some(term.clone()),
                     TemplateTerm::Column(c) => column(*c),
                     TemplateTerm::Unbound => None,
                     TemplateTerm::Fresh(i) => Some(fresh[*i].clone().into()),
                     TemplateTerm::Triple(parts) => {
-                        let subject = match template_value(&parts[0], column, fresh)? {
+                        let subject = match value(&parts[0])? {
                             Term::NamedNode(n) => nrese_rdf::NamedOrBlankNode::from(n),
                             Term::BlankNode(b) => b.into(),
                             Term::Literal(_) | Term::Triple(_) => return None,
                         };
-                        let Term::NamedNode(predicate) = template_value(&parts[1], column, fresh)?
-                        else {
+                        let Term::NamedNode(predicate) = value(&parts[1])? else {
                             return None;
                         };
-                        let object = template_value(&parts[2], column, fresh)?;
-                        // Past the ceiling, no triple: an illegal RDF construct, never built.
-                        expr::triple_within(subject, predicate, object).ok()
+                        // Past the ceiling, never built: the request's refusal.
+                        evaluator.triple(subject, predicate, value(&parts[2])?)
                     }
                 }
             }
             let current = row;
             let column = |c: usize| decode(snapshot, &computed, table.get(current, c));
-            let value = |term: &TemplateTerm| template_value(term, &column, &fresh);
+            let value = |term: &TemplateTerm| template_value(term, &column, &fresh, evaluator);
             let subject = match value(s) {
                 Some(Term::NamedNode(n)) => nrese_rdf::NamedOrBlankNode::from(n),
                 Some(Term::BlankNode(b)) => nrese_rdf::NamedOrBlankNode::from(b),
@@ -1159,7 +1174,7 @@ fn construct<'a>(
                 let copy = triple_heap(&triple)
                     .saturating_add(2 * std::mem::size_of::<nrese_rdf::Triple>());
                 if let Err(refused) = held.take(copy) {
-                    row = table.len();
+                    (row, last_check) = (table.len(), false);
                     return Some(Err(QueryEvaluationError::MemoryLimit(refused).into()));
                 }
                 if !emitted.insert(triple.clone()) {
@@ -1985,9 +2000,11 @@ impl<'a> Context<'a> {
         }
     }
 
-    /// Fails a cancelled query, and one a read refused memory to: what it read since may
-    /// be incomplete ([`Snapshot::reading_within`]).
+    /// Fails a cancelled query, one a read refused memory to: what it read since may be
+    /// incomplete ([`Snapshot::reading_within`]), and one that would build a triple term past
+    /// the ceiling ([`Self::built_within`]).
     fn check(&self) -> NativeResult<()> {
+        self.built_within()?;
         if self.tables_unbalanced.get() {
             return Err(QueryEvaluationError::Unexpected(
                 "a table's charge was released by a save point it was not made in".to_owned(),
@@ -2006,6 +2023,16 @@ impl<'a> Context<'a> {
             .cancellation
             .as_ref()
             .map_or(Ok(()), CancellationToken::check)?)
+    }
+
+    /// Fails a request that would build a triple term past the ceiling
+    /// ([`Evaluator::triple`]): refused whole, before any part of its evaluation is kept or
+    /// written.
+    fn built_within(&self) -> NativeResult<()> {
+        match self.evaluator.refusal() {
+            Some(refused) => Err(QueryEvaluationError::TermTooDeep(refused).into()),
+            None => Ok(()),
+        }
     }
 
     /// One solution without bindings (an empty group's), made as every table is
@@ -2511,8 +2538,8 @@ impl<'a> Context<'a> {
         };
         // A triple term's part or `TRIPLE(…)` on ids ([`fast::IdTerm`]); other rows and
         // expressions by the generic evaluator.
-        let on_ids = fast::compile_term(&plain, &self.snapshot)
-            .filter(|term| matches!(term, fast::IdTerm::Part(..) | fast::IdTerm::Triple(_)));
+        let on_ids = fast::compile_term(&plain, &self.snapshot, false)
+            .filter(|term| matches!(term, fast::IdTerm::Part(..) | fast::IdTerm::Triple(..)));
         let value = |row: usize| -> NativeResult<u64> {
             if let Some(term) = &on_ids {
                 let value = |v: &Variable| {
@@ -2520,7 +2547,7 @@ impl<'a> Context<'a> {
                         .column(v)
                         .map_or(UNDEF, |c| solutions.table.get(row, c))
                 };
-                match term.value(&value, &self.snapshot) {
+                match term.value(&value, &self.snapshot, &self.evaluator) {
                     fast::Id::Stored(id) => return Ok(id.raw()),
                     fast::Id::Error => return Ok(UNDEF),
                     fast::Id::Absent | fast::Id::Unknown => {}
@@ -7344,7 +7371,7 @@ impl FilterMask<'_> {
                             .column(v)
                             .map_or(UNDEF, |c| table.get(row, c))
                     };
-                    fast.eval(&value, view, self.snapshot)
+                    fast.eval(&value, view, self.snapshot, self.evaluator)
                 });
                 match decided {
                     Some(fast::Tri::True) => true,

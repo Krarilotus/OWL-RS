@@ -138,12 +138,16 @@ pub struct Evaluator {
     /// Under canonical answers, the classes the canonical-name function names terms by
     /// ([`super::canonical`]).
     canonical: Option<super::canonical::Names>,
+    /// The first triple term past the ceiling the request would build
+    /// ([`Self::triple`]): it fails the request whole.
+    refused: OnceLock<nrese_rdf::TermTooDeep>,
 }
 
 /// A triple term of `subject`, `predicate` and `object`, or the refusal where it would nest
 /// past the ceiling ([`nrese_rdf::MAX_TRIPLE_TERM_DEPTH`]): counted along its object,
-/// without recursion, before it is built. A query takes the refusal as an expression error;
-/// an update's template refuses the update whole. The store's own limit is the store's.
+/// without recursion, before it is built. An update's template refuses the update whole
+/// with it; a query builds through [`Evaluator::triple`], which records it. The store's own
+/// limit is the store's.
 pub(super) fn triple_within(
     subject: nrese_rdf::NamedOrBlankNode,
     predicate: nrese_rdf::NamedNode,
@@ -157,9 +161,44 @@ pub(super) fn triple_within(
 thread_local! {
     /// The solution an expression is evaluated for ([`Evaluator::in_solution`]).
     static SOLUTION: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// Whether the `TRIPLE()` evaluated only matches stored terms
+    /// ([`super::triple_terms::matches`]).
+    static MATCHING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 impl Evaluator {
+    /// `TRIPLE(subject, predicate, object)`: the triple term, or `None` past the ceiling.
+    /// A term the request builds past it is the request's refusal, recorded here: the
+    /// request fails whole ([`Self::refusal`]), never answered with the value left out. A
+    /// term that only matches stored ones (the triple-term rewrite's) is no stored term
+    /// past the ceiling, so it matches none and refuses nothing.
+    pub(super) fn triple(
+        &self,
+        subject: nrese_rdf::NamedOrBlankNode,
+        predicate: NamedNode,
+        object: Term,
+    ) -> Option<Term> {
+        match triple_within(subject, predicate, object) {
+            Ok(term) => Some(term),
+            Err(_) if MATCHING.with(std::cell::Cell::get) => None,
+            Err(refused) => {
+                self.refuse(refused);
+                None
+            }
+        }
+    }
+
+    /// Records `refused`, a triple term past the ceiling the request would build; the first
+    /// one is kept.
+    pub(super) fn refuse(&self, refused: nrese_rdf::TermTooDeep) {
+        let _ = self.refused.set(refused);
+    }
+
+    /// The first triple term past the ceiling the request would build, if any.
+    pub(super) fn refusal(&self) -> Option<nrese_rdf::TermTooDeep> {
+        self.refused.get().copied()
+    }
+
     /// The query's `BASE`.
     pub(super) fn base(&self) -> Option<&Iri<String>> {
         self.base.as_ref()
@@ -281,7 +320,19 @@ impl Evaluator {
                 let (x, y) = values(a, b)?;
                 equals(&x, &y).map(boolean_term)
             }
-            Expression::SameTerm(a, b) => boolean(self.eval(a, binding)? == self.eval(b, binding)?),
+            Expression::SameTerm(a, b) => {
+                let pair = || Some((self.eval(a, binding)?, self.eval(b, binding)?));
+                let (x, y) = match super::triple_terms::matches(a, b) {
+                    true => {
+                        let outer = MATCHING.with(|m| m.replace(true));
+                        let pair = pair();
+                        MATCHING.with(|m| m.set(outer));
+                        pair
+                    }
+                    false => pair(),
+                }?;
+                boolean(x == y)
+            }
             Expression::Greater(a, b) => {
                 let (x, y) = values(a, b)?;
                 compare_rel(&x, &y).map(|o| boolean_term(o.is_some_and(Ordering::is_gt)))
@@ -721,8 +772,8 @@ impl Evaluator {
                 let Term::NamedNode(predicate) = arg(1)? else {
                     return None;
                 };
-                // Past the ceiling, an error as any ill-formed `TRIPLE()`: never built.
-                triple_within(subject, predicate, arg(2)?).ok()
+                // Past the ceiling, never built: the request's refusal.
+                self.triple(subject, predicate, arg(2)?)
             }
             Function::Subject => match arg(0)? {
                 Term::Triple(t) => Some(Term::from(t.subject)),

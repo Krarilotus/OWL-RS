@@ -86,7 +86,11 @@ impl super::Context<'_> {
             None => None,
         };
         let child = self.canonical_child();
-        let result = child.eval(pattern);
+        // Its own evaluator's refusal of a triple term past the ceiling is this request's.
+        let result = child.eval(pattern).and_then(|solutions| {
+            child.built_within()?;
+            Ok(solutions)
+        });
         if let Some(bytes) = child.table_charges.get() {
             self.returned_table_charge(bytes);
         }
