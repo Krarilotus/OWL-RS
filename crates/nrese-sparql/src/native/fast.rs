@@ -32,7 +32,7 @@ use nrese_rdf::vocab::xsd;
 use nrese_sparql_syntax::algebra::{Expression, Function};
 use regex::Regex;
 
-use super::expr::compile_regex;
+use super::expr::{Evaluator, compile_regex};
 
 /// A three-valued result, plus "not decided here".
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -90,8 +90,9 @@ pub(crate) enum IdTerm {
     Const(Id),
     /// `SUBJECT`, `PREDICATE` or `OBJECT` (component 0, 1 or 2) of a triple term.
     Part(Box<IdTerm>, usize),
-    /// `TRIPLE(s, p, o)`.
-    Triple(Box<[IdTerm; 3]>),
+    /// `TRIPLE(s, p, o)`; `true` where it only matches stored terms
+    /// ([`super::triple_terms::matches`]).
+    Triple(Box<[IdTerm; 3]>, bool),
 }
 
 /// An [`IdTerm`]'s value in one row.
@@ -114,12 +115,18 @@ impl IdTerm {
             Self::Var(v) => out.push(v),
             Self::Const(_) => {}
             Self::Part(inner, _) => inner.variables(out),
-            Self::Triple(parts) => parts.iter().for_each(|part| part.variables(out)),
+            Self::Triple(parts, _) => parts.iter().for_each(|part| part.variables(out)),
         }
     }
 
-    /// The value in the row `value` gives the variables of (UNDEF if unbound).
-    pub(crate) fn value(&self, value: &dyn Fn(&Variable) -> u64, snapshot: &Snapshot) -> Id {
+    /// The value in the row `value` gives the variables of (UNDEF if unbound); a triple term
+    /// built past the ceiling is the request's refusal, recorded in `evaluator`.
+    pub(crate) fn value(
+        &self,
+        value: &dyn Fn(&Variable) -> u64,
+        snapshot: &Snapshot,
+        evaluator: &Evaluator,
+    ) -> Id {
         match self {
             Self::Var(v) => match value(v) {
                 UNDEF => Id::Error,
@@ -127,7 +134,7 @@ impl IdTerm {
                 id => Id::Stored(TermId::from_raw(id)),
             },
             Self::Const(id) => *id,
-            Self::Part(inner, at) => match inner.value(value, snapshot) {
+            Self::Part(inner, at) => match inner.value(value, snapshot, evaluator) {
                 Id::Stored(id) if id.kind() != TermKind::Triple => Id::Error,
                 Id::Stored(id) => snapshot
                     .components(id)
@@ -135,8 +142,8 @@ impl IdTerm {
                 Id::Error => Id::Error,
                 Id::Absent | Id::Unknown => Id::Unknown,
             },
-            Self::Triple(parts) => {
-                let [s, p, o] = [0, 1, 2].map(|i| parts[i].value(value, snapshot));
+            Self::Triple(parts, matching) => {
+                let [s, p, o] = [0, 1, 2].map(|i| parts[i].value(value, snapshot, evaluator));
                 if [s, p, o].contains(&Id::Error) {
                     return Id::Error;
                 }
@@ -149,11 +156,22 @@ impl IdTerm {
                 {
                     return Id::Error;
                 }
-                // A triple term that would nest past the ceiling is never built in a query: an
-                // error, as the general evaluator's `TRIPLE()` gives, never a stored absence.
+                // Matched, the term is looked up: none stored is past the ceiling. Built past
+                // it, never built: the request's refusal, naming the built term (one level
+                // above its object, counted to one past the ceiling).
                 let rest = nrese_rdf::MAX_TRIPLE_TERM_DEPTH - 1;
-                if o.kind() == TermKind::Triple && snapshot.triple_depth_within(o, rest).is_err() {
-                    return Id::Error;
+                if !matching && o.kind() == TermKind::Triple {
+                    match snapshot.triple_depth_within(o, rest) {
+                        Ok(_) => {}
+                        Err(nrese_engine::EngineError::TermTooDeep(object)) => {
+                            evaluator.refuse(nrese_rdf::TermTooDeep {
+                                depth: object.depth + 1,
+                                limit: nrese_rdf::MAX_TRIPLE_TERM_DEPTH,
+                            });
+                            return Id::Error;
+                        }
+                        Err(_) => return Id::Error,
+                    }
                 }
                 snapshot.triple_term(s, p, o).map_or(Id::Absent, Id::Stored)
             }
@@ -180,8 +198,14 @@ pub(crate) fn same_term(a: Id, b: Id, snapshot: &Snapshot) -> Tri {
 }
 
 /// `expr` as an operand on ids, if it is one: a variable, a constant whose id is its
-/// identity, `SUBJECT`/`PREDICATE`/`OBJECT` and `TRIPLE` of such.
-pub(crate) fn compile_term(expr: &Expression, snapshot: &Snapshot) -> Option<IdTerm> {
+/// identity, `SUBJECT`/`PREDICATE`/`OBJECT` and `TRIPLE` of such; its `TRIPLE`s only match
+/// where `matching`.
+pub(crate) fn compile_term(
+    expr: &Expression,
+    snapshot: &Snapshot,
+    matching: bool,
+) -> Option<IdTerm> {
+    let compile_term = |expr| compile_term(expr, snapshot, matching);
     Some(match expr {
         Expression::Variable(v) => IdTerm::Var(v.clone()),
         // A made constant stands for a term put in (`substitute`): the context knows it.
@@ -201,14 +225,13 @@ pub(crate) fn compile_term(expr: &Expression, snapshot: &Snapshot) -> Option<IdT
             Some(_) => Id::Unknown,
         }),
         Expression::FunctionCall(function, args) => match (function, args.as_slice()) {
-            (Function::Subject, [a]) => IdTerm::Part(Box::new(compile_term(a, snapshot)?), 0),
-            (Function::Predicate, [a]) => IdTerm::Part(Box::new(compile_term(a, snapshot)?), 1),
-            (Function::Object, [a]) => IdTerm::Part(Box::new(compile_term(a, snapshot)?), 2),
-            (Function::Triple, [s, p, o]) => IdTerm::Triple(Box::new([
-                compile_term(s, snapshot)?,
-                compile_term(p, snapshot)?,
-                compile_term(o, snapshot)?,
-            ])),
+            (Function::Subject, [a]) => IdTerm::Part(Box::new(compile_term(a)?), 0),
+            (Function::Predicate, [a]) => IdTerm::Part(Box::new(compile_term(a)?), 1),
+            (Function::Object, [a]) => IdTerm::Part(Box::new(compile_term(a)?), 2),
+            (Function::Triple, [s, p, o]) => IdTerm::Triple(
+                Box::new([compile_term(s)?, compile_term(p)?, compile_term(o)?]),
+                matching,
+            ),
             _ => return None,
         },
         _ => return None,
@@ -335,7 +358,11 @@ pub(crate) fn compile(expr: &Expression, snapshot: &Snapshot) -> Option<Fast> {
             } else if matches!(expr, Expression::Equal(..)) {
                 comparison(a, b, &[Ordering::Equal])?
             } else {
-                Fast::SameTerm(compile_term(a, snapshot)?, compile_term(b, snapshot)?)
+                let matching = super::triple_terms::matches(a, b);
+                Fast::SameTerm(
+                    compile_term(a, snapshot, matching)?,
+                    compile_term(b, snapshot, matching)?,
+                )
             }
         }
         Expression::Greater(a, b) => comparison(a, b, &[Ordering::Greater])?,
@@ -348,7 +375,7 @@ pub(crate) fn compile(expr: &Expression, snapshot: &Snapshot) -> Option<Fast> {
             (Function::IsIri, [a]) => Fast::IsIri(variable(a)?.clone()),
             (Function::IsBlank, [a]) => Fast::IsBlank(variable(a)?.clone()),
             (Function::IsLiteral, [a]) => Fast::IsLiteral(variable(a)?.clone()),
-            (Function::IsTriple, [a]) => Fast::IsTriple(compile_term(a, snapshot)?),
+            (Function::IsTriple, [a]) => Fast::IsTriple(compile_term(a, snapshot, false)?),
             (Function::LangMatches, [a, b]) => {
                 Fast::LangMatches(lang_of(a)?.clone(), simple(b)?.to_owned())
             }
@@ -377,12 +404,14 @@ pub(crate) fn compile(expr: &Expression, snapshot: &Snapshot) -> Option<Fast> {
 
 impl Fast {
     /// Evaluates for one row; `value(v)` is the row's id for `v` (UNDEF if unbound), `view`
-    /// looks up dictionary terms ([`Snapshot::with_views`]: one lock for many rows).
+    /// looks up dictionary terms ([`Snapshot::with_views`]: one lock for many rows),
+    /// `evaluator` records a triple term built past the ceiling ([`IdTerm::value`]).
     pub(crate) fn eval<'v>(
         &self,
         value: &dyn Fn(&Variable) -> u64,
         view: &'v dyn Fn(TermId) -> Option<TermView<'v>>,
         snapshot: &Snapshot,
+        evaluator: &Evaluator,
     ) -> Tri {
         // The stored id of `v` in this row. `Err` is the answer without one: an error for
         // an unbound variable, and "not decided here" for a term the query computed.
@@ -410,22 +439,27 @@ impl Fast {
             _ => Tri::Error,
         };
         match self {
-            Self::And(a, b) => match (a.eval(value, view, snapshot), b.eval(value, view, snapshot))
-            {
+            Self::And(a, b) => match (
+                a.eval(value, view, snapshot, evaluator),
+                b.eval(value, view, snapshot, evaluator),
+            ) {
                 (Tri::False, _) | (_, Tri::False) => Tri::False,
                 (Tri::True, Tri::True) => Tri::True,
                 (Tri::Unknown, _) | (_, Tri::Unknown) => Tri::Unknown,
                 _ => Tri::Error,
             },
             Self::Or(a, b) => {
-                match (a.eval(value, view, snapshot), b.eval(value, view, snapshot)) {
+                match (
+                    a.eval(value, view, snapshot, evaluator),
+                    b.eval(value, view, snapshot, evaluator),
+                ) {
                     (Tri::True, _) | (_, Tri::True) => Tri::True,
                     (Tri::False, Tri::False) => Tri::False,
                     (Tri::Unknown, _) | (_, Tri::Unknown) => Tri::Unknown,
                     _ => Tri::Error,
                 }
             }
-            Self::Not(a) => match a.eval(value, view, snapshot) {
+            Self::Not(a) => match a.eval(value, view, snapshot, evaluator) {
                 Tri::True => Tri::False,
                 Tri::False => Tri::True,
                 other => other,
@@ -475,10 +509,12 @@ impl Fast {
                 Ok(_) => Tri::Unknown,
                 Err(undecided) => undecided,
             },
-            Self::SameTerm(a, b) => {
-                same_term(a.value(value, snapshot), b.value(value, snapshot), snapshot)
-            }
-            Self::IsTriple(a) => match a.value(value, snapshot) {
+            Self::SameTerm(a, b) => same_term(
+                a.value(value, snapshot, evaluator),
+                b.value(value, snapshot, evaluator),
+                snapshot,
+            ),
+            Self::IsTriple(a) => match a.value(value, snapshot, evaluator) {
                 Id::Stored(id) => Tri::of(id.kind() == TermKind::Triple),
                 Id::Error => Tri::Error,
                 Id::Absent | Id::Unknown => Tri::Unknown,

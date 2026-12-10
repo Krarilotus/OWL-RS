@@ -245,8 +245,11 @@ impl Context<'_> {
             Claim::Bypass => self.eval_operator(pattern),
             Claim::Compute(computing) => {
                 let start = Instant::now();
-                // On an error the claim is dropped: whoever waits computes it.
+                // On an error the claim is dropped: whoever waits computes it. A request
+                // refused for a triple term past the ceiling publishes nothing: the part may
+                // lack its value or its row.
                 let solutions = self.eval_operator(pattern)?;
+                self.built_within()?;
                 let cost = start.elapsed();
                 // Weighed whole, its computed terms too, before any of them is copied; by its
                 // id table first, which no terms make lighter. A pin the cache can't hold is

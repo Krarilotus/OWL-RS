@@ -62,7 +62,11 @@ pub(super) fn link(
         ) {
             continue;
         }
-        let (Some(x), Some(y)) = (compile_term(x, snapshot), compile_term(y, snapshot)) else {
+        let matching = super::triple_terms::matches(x, y);
+        let (Some(x), Some(y)) = (
+            compile_term(x, snapshot, matching),
+            compile_term(y, snapshot, matching),
+        ) else {
             continue;
         };
         for (value, pattern) in [(&x, &y), (&y, &x)] {
@@ -97,7 +101,7 @@ fn matchable(pattern: &IdTerm) -> bool {
     match pattern {
         IdTerm::Var(_) | IdTerm::Const(_) => true,
         IdTerm::Part(..) => false,
-        IdTerm::Triple(parts) => parts.iter().all(matchable),
+        IdTerm::Triple(parts, _) => parts.iter().all(matchable),
     }
 }
 
@@ -163,7 +167,7 @@ fn unify(
         IdTerm::Const(Id::Stored(constant)) => same(*constant, id, snapshot),
         IdTerm::Const(Id::Absent | Id::Error) => Some(false),
         IdTerm::Const(Id::Unknown) | IdTerm::Part(..) => None,
-        IdTerm::Triple(parts) => {
+        IdTerm::Triple(parts, _) => {
             if id.kind() != nrese_engine::TermKind::Triple {
                 return Some(false);
             }
@@ -202,7 +206,7 @@ impl Context<'_> {
         let snapshot: &Snapshot = &self.snapshot;
         for row in 0..rows {
             let value = |v: &Variable| bound.column(v).map_or(UNDEF, |c| bound.table.get(row, c));
-            let kept = match link.value.value(&value, snapshot) {
+            let kept = match link.value.value(&value, snapshot, &self.evaluator) {
                 Id::Stored(id) => {
                     values.fill(UNDEF);
                     unify(

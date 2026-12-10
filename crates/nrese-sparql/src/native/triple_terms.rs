@@ -61,13 +61,27 @@ pub(super) fn rewrite(pattern: &GraphPattern) -> GraphPattern {
     Rewriter { next: 0 }.pattern(pattern)
 }
 
+/// The kind of the variables the rewrite makes.
+const KIND: &str = "triple-term";
+
+/// Whether `sameTerm(a, b)` is a condition of the rewrite's: one side is a variable it made.
+/// Its `TRIPLE(…)` matches stored terms and builds nothing the request asked for, so one past
+/// the ceiling matches no stored term and refuses nothing. (Its other conditions compose
+/// only the query's own constants, which the parser's nesting limit bounds.)
+pub(super) fn matches(a: &Expression, b: &Expression) -> bool {
+    [a, b].into_iter().any(|side| {
+        matches!(side, Expression::Variable(v)
+            if internal::is_variable(v) && v.as_str().split(' ').next() == Some(KIND))
+    })
+}
+
 struct Rewriter {
     next: usize,
 }
 
 impl Rewriter {
     fn fresh(&mut self) -> Variable {
-        let v = internal::variable("triple-term", self.next);
+        let v = internal::variable(KIND, self.next);
         self.next += 1;
         v
     }
