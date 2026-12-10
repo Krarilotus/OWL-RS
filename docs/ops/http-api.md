@@ -292,7 +292,7 @@ What the creation answers besides `201`:
 - `400` for no `config` part, a second one, a part of another name, no `rep:repositoryID`, an id that can't name a repository, a ruleset this server doesn't serve, a `ruleset` naming a ruleset file (this call reads no file on the server; use `PUT /repositories/{id}` or `nrc:rules`), and a `location` parameter or `X-GraphDB-Repository-Location` header (repositories are created on this server only).
 - `415` for a body that isn't multipart, or a `config` part of a type the server doesn't read as RDF (an untyped part, or `application/octet-stream`, is Turtle).
 - `413` for a `config` part larger than 1 MiB, or a body larger than that and 64 KiB: a repository configuration is kilobytes.
-- `403`, before any of its body is read, for a request a browser marks as coming from another site: a `Sec-Fetch-Site` other than `same-origin` or `none` (so `same-site` is refused too), or without it an `Origin` whose host and port aren't the server's own (`server.public_url`'s when set, else the `Host` header's), or either header sent twice; a client that sends neither header, as every client but a browser, is served.
+- `403`, before any of its body is read, for a request a browser marks as coming from another site: a `Sec-Fetch-Site` other than `same-origin` or `none` (so `same-site` is refused too), or without it an `Origin` whose host and port aren't the server's own (`server.public_url`'s when set, else the `Host` header's), or the header that decides (`Sec-Fetch-Site` when present, else `Origin`) sent twice; a client that sends neither header, as every client but a browser, is served.
 
 ## SHACL validation
 

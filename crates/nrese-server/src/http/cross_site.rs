@@ -9,7 +9,8 @@
 //! as `same-origin` or `none` (`same-site` too is refused). Without it, one with `Origin`
 //! passes only when that origin's host and port are the server's own: `server.public_url`'s
 //! when set, else the `Host` header's (`Origin: null` never). One with neither passes: every
-//! client that isn't a browser. A mark or origin sent twice, or not as text, is refused.
+//! client that isn't a browser. The header that decides is refused when sent twice or not as
+//! text: `Sec-Fetch-Site` when present (then `Origin` isn't read), else `Origin`.
 
 use axum::extract::{Request, State};
 use axum::http::{HeaderMap, Method};
