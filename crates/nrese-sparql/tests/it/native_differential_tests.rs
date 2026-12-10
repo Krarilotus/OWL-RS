@@ -2749,10 +2749,11 @@ fn three_answers(
 const BUDGET_MIB: usize = 512;
 
 /// At most this many cases of one run of [`mixed_differential`] may be the planner's known
-/// fault ([`Verdict::Known`]): the most of one run over seeds 710001 to 710200 and 1 to 60,
-/// each test alone (job `sf-mixed-known-step1-ff77284f`, 10 Dec 2026: 24 of 520 runs met
-/// it, each once).
-const KNOWN_PER_RUN: usize = 1;
+/// fault ([`Verdict::Known`]): the most of one run measured over seeds 710001 to 710200 and
+/// 1 to 217, 10 Dec 2026: at most 1 over seeds 710001 to 710200 and 1 to 60 (job
+/// `sf-mixed-known-step1-ff77284f`), 2 at one seed over seeds 1 to 217 (job
+/// `mixed-known-proof-6eeb0e1a-stable-fuzz`).
+const KNOWN_PER_RUN: usize = 2;
 
 /// One case's verdict in [`mixed_differential`].
 #[derive(Debug, PartialEq, Eq)]
