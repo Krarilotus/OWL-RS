@@ -238,6 +238,23 @@ async fn a_triple_with_a_literal_subject_builds_no_object_and_refuses_nothing() 
     Ok(())
 }
 
+/// `sameTerm` whose first argument is an error (`SUBJECT` of an IRI the store doesn't hold,
+/// no triple term) is that error without its second being evaluated: a `TRIPLE()` there
+/// builds nothing and refuses nothing, and the filter's other disjunct keeps the row.
+#[tokio::test]
+async fn a_same_term_whose_first_argument_fails_builds_no_second_and_refuses_nothing() -> TestResult
+{
+    let app = holding_the_bound().await?;
+    let text = format!(
+        "SELECT ?t WHERE {{ <http://example.com/r> <http://example.com/p> ?t \
+         FILTER(sameTerm(SUBJECT(<http://example.com/new>), {ONE_MORE}) || BOUND(?t)) }}"
+    );
+    let (status, body) = query(&app, "text/tab-separated-values", &text).await?;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(rows(&body), [deep(B)]);
+    Ok(())
+}
+
 /// A `CONSTRUCT` that would build a term one level past the limit, in its template or by
 /// `TRIPLE()` in `BIND`, is refused whole with the error that names the limit: never
 /// answered with that triple left out.
