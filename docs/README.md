@@ -67,7 +67,8 @@ its manual.
 [config-reference.md](ops/config-reference.md) every setting and
 [http-api.md](ops/http-api.md) every endpoint, and there are
 [replication.md](ops/replication.md) and [backups.md](ops/backups.md).
-The integration with [ResearchSpace](integration/researchspace.md) has its own page.
+The integration with [ResearchSpace](integration/researchspace.md) has its own page, and so do
+[RDF4J and GraphDB clients](integration/rdf4j-and-graphdb-clients.md).
 To contribute, there are [CONTRIBUTING.md](../CONTRIBUTING.md), [AGENTS.md](../AGENTS.md) for
 agents and the [code rules](dev/code-structure-guidelines.md), and for the console the
 [frontend contract](dev/frontend-backend-contract.md) and [extending it](dev/frontend-extension-guide.md).
