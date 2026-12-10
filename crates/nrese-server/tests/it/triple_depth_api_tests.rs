@@ -1,6 +1,8 @@
 //! A write that would store a triple term nested deeper than the store's limit is the
 //! client's error on every route that writes: a 400 whose text names the term's depth, the
-//! limit and the setting that sets it. Never a 500.
+//! limit and the setting that sets it. Never a 500. So is a query or an update that would
+//! build such a term: the whole request is refused, no value left out of its answer and no
+//! part of the update applied.
 
 use axum::Router;
 use axum::body::Body;
@@ -139,5 +141,109 @@ async fn a_transactions_read_of_a_write_past_the_limit_is_a_bad_request_naming_i
         let (status, _, text) = send(&app, Method::PUT, &read, &[], String::new()).await?;
         assert!(refused(status, &text), "{action}: {status}: {text}");
     }
+    Ok(())
+}
+
+/// The query `text` sent with `accept`: its status and text.
+async fn query(
+    app: &Router,
+    accept: &str,
+    text: &str,
+) -> Result<(StatusCode, String), Box<dyn std::error::Error>> {
+    let headers = [
+        ("content-type", "application/sparql-query"),
+        ("accept", accept),
+    ];
+    let (status, _, body) = send(
+        app,
+        Method::POST,
+        "/dataset/query",
+        &headers,
+        text.to_owned(),
+    )
+    .await?;
+    Ok((status, body))
+}
+
+/// The term `TRIPLE()` builds one level above `:r :p`'s object.
+const ONE_MORE: &str = "TRIPLE(<http://example.com/s>, <http://example.com/p>, ?t)";
+
+/// A query that would build a term one level past the limit, by `TRIPLE()` in `BIND`, in
+/// the projection or in a filter, is refused whole with the error that names the limit:
+/// never answered with the value left unbound or the row filtered out.
+#[tokio::test]
+async fn a_query_building_a_term_past_the_limit_is_a_bad_request_naming_it() -> TestResult {
+    let app = holding_the_bound().await?;
+    let queries = [
+        format!(
+            "SELECT ?u WHERE {{ <http://example.com/r> <http://example.com/p> ?t BIND({ONE_MORE} AS ?u) }}"
+        ),
+        format!(
+            "SELECT ({ONE_MORE} AS ?u) WHERE {{ <http://example.com/r> <http://example.com/p> ?t }}"
+        ),
+        format!(
+            "ASK {{ <http://example.com/r> <http://example.com/p> ?t FILTER(isTRIPLE({ONE_MORE})) }}"
+        ),
+    ];
+    for text in &queries {
+        for accept in [
+            "application/sparql-results+json",
+            "text/tab-separated-values",
+        ] {
+            let (status, body) = query(&app, accept, text).await?;
+            assert!(refused(status, &body), "{accept}: {text}: {status}: {body}");
+        }
+    }
+    Ok(())
+}
+
+/// A `CONSTRUCT` that would build a term one level past the limit, in its template or by
+/// `TRIPLE()` in `BIND`, is refused whole with the error that names the limit: never
+/// answered with that triple left out.
+#[tokio::test]
+async fn a_construct_building_a_term_past_the_limit_is_a_bad_request_naming_it() -> TestResult {
+    let app = holding_the_bound().await?;
+    let queries = [
+        "CONSTRUCT { <http://example.com/r> <http://example.com/q> \
+             <<( <http://example.com/s> <http://example.com/p> ?t )>> } \
+         WHERE { <http://example.com/r> <http://example.com/p> ?t }"
+            .to_owned(),
+        format!(
+            "CONSTRUCT {{ <http://example.com/r> <http://example.com/q> ?u }} \
+             WHERE {{ <http://example.com/r> <http://example.com/p> ?t BIND({ONE_MORE} AS ?u) }}"
+        ),
+    ];
+    for text in &queries {
+        for accept in ["application/n-triples", "text/turtle"] {
+            let (status, body) = query(&app, accept, text).await?;
+            assert!(refused(status, &body), "{accept}: {text}: {status}: {body}");
+        }
+    }
+    Ok(())
+}
+
+/// An update whose `INSERT` takes a term that `TRIPLE()` would build one level past the
+/// limit is refused whole with the error that names the limit, and its `DELETE` is not
+/// applied: the store still holds the term it read.
+#[tokio::test]
+async fn an_update_binding_a_term_past_the_limit_is_refused_whole() -> TestResult {
+    let app = holding_the_bound().await?;
+    let update = format!(
+        "DELETE {{ <http://example.com/r> <http://example.com/p> ?t }} \
+         INSERT {{ <http://example.com/r> <http://example.com/q> ?u }} \
+         WHERE {{ <http://example.com/r> <http://example.com/p> ?t BIND({ONE_MORE} AS ?u) }}"
+    );
+    let headers = [("content-type", "application/sparql-update")];
+    let (status, _, text) = send(&app, Method::POST, "/dataset/update", &headers, update).await?;
+    assert!(refused(status, &text), "{status}: {text}");
+    let json = "application/sparql-results+json";
+    let (status, kept) = query(
+        &app,
+        json,
+        "ASK { <http://example.com/r> <http://example.com/p> ?t }",
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK, "{kept}");
+    assert!(kept.contains("true"), "the term read is gone: {kept}");
     Ok(())
 }
