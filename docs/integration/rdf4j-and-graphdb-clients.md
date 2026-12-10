@@ -2,7 +2,7 @@
 
 How to point a client written for a GraphDB or RDF4J server at NRESE: the settings it needs, how its setup calls map, and where the differences are written down.
 
-NRESE speaks the [RDF4J REST protocol](../ops/http-api.md#rdf4j-protocol), as GraphDB serves it to its clients: queries and updates on `/repositories/{id}`, statements, namespaces, contexts and transactions. A client that sends those calls needs no code change for them.
+NRESE speaks the [RDF4J REST protocol](../ops/http-api.md#rdf4j-protocol), as GraphDB serves it to its clients: queries and updates on `/repositories/{id}`, statements, namespaces, contexts and transactions. It also serves [three of GraphDB's repository calls](../ops/http-api.md#graphdbs-repository-calls): the list, the probe and the creation under `/rest/repositories`. A client that sends those calls needs no code change for them.
 
 ## Settings
 
@@ -14,14 +14,26 @@ NRESE speaks the [RDF4J REST protocol](../ops/http-api.md#rdf4j-protocol), as Gr
 
 ## Setting up a repository and a user
 
-What a GraphDB administrator does in its browser workbench, NRESE takes as calls:
+What a GraphDB administrator does in its browser workbench, NRESE takes as calls. A client that already makes GraphDB's own calls keeps them. Either form works:
 
-| GraphDB | NRESE |
-|---|---|
-| Create a repository with a ruleset | `PUT /repositories/{id}` with the same repository configuration (Turtle). Its `graphdb:ruleset` is read (`empty`, `rdfs`, `rdfsplus`, `owl-horst`, `owl2-ql`, `owl2-rl`, also with `-optimized`); the other `graphdb:` keys are ignored. `409` if it exists ([HTTP interface](../ops/http-api.md#rdf4j-protocol)) |
-| List repositories | `GET /repositories` (SPARQL results) |
-| Probe one repository | `GET /repositories/{id}/size`: `404` if there is no such repository |
-| Create a user with read and write on one repository | `PUT /api/v1/access/users/{name}` with a `password`, and a role whose rule grants the graphs it may read and write (`PUT /api/v1/access/roles/{name}`) ([users, workspaces and policies](../ops/http-api.md#users-workspaces-and-policies-apiv1access)). A user that isn't an administrator writes only once access is enforced ([graph-level access control](../ops/config-reference.md#graph-level-access-control)); until then, its login reads |
+| GraphDB | NRESE, GraphDB's call | NRESE, the RDF4J call |
+|---|---|---|
+| Create a repository with a ruleset | `POST /rest/repositories` with the repository configuration (Turtle) as the `multipart/form-data` part `config`: `201`, or `409` if an open repository has that id ([GraphDB's repository calls](../ops/http-api.md#graphdbs-repository-calls)). Administrators only. A request a browser marks as coming from another site is refused with `403` | `PUT /repositories/{id}` with the same configuration as the body: `204`, or `409` if it exists ([HTTP interface](../ops/http-api.md#rdf4j-protocol)) |
+| List repositories | `GET /rest/repositories` (JSON). Its `readable` and `writable` describe the repository, not the requester's rights | `GET /repositories` (SPARQL results) |
+| Probe one repository | `GET /rest/repositories/{id}`: `404` if there is no such repository | `GET /repositories/{id}/size`: `404` likewise |
+
+Both read the configuration's `graphdb:ruleset` (`empty`, `rdfs`, `rdfsplus`, `owl-horst`, `owl2-ql`, `owl2-rl`, also with `-optimized`) and ignore the other `graphdb:` keys.
+
+**A user with read and write.** NRESE has no workbench page for users; it has calls ([users, workspaces and policies](../ops/http-api.md#users-workspaces-and-policies-apiv1access)):
+1. `PUT /api/v1/access/roles/{name}` with the graphs the role may read and write.
+2. `PUT /api/v1/access/users/{name}` with a `password` and that role.
+3. `PUT /api/v1/access/settings` with `enforced: true`.
+
+**Two rules for these calls:**
+- **Every change takes a `reason`** in its JSON body.
+- **Graphs are IRIs, or prefixes ending in `*`.** "Every graph" is `http:*`, `https:*` and `urn:*`; a bare `*` is refused.
+
+**How rights differ from GraphDB's.** Rights are per graph, not per repository: a role that may write every graph may write them in every repository of the server. A user that isn't an administrator writes only once access is enforced ([graph-level access control](../ops/config-reference.md#graph-level-access-control)); until then, its login reads.
 
 ## Where the differences are written
 
