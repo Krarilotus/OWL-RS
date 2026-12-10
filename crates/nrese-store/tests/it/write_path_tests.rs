@@ -231,6 +231,9 @@ fn ql_setting_has_one_decider() {
                 ("nrese-store", "src/service.rs") => {
                     &["#[path = \"ql_consistency/process_memory_tests.rs\"]"]
                 }
+                ("nrese-server", "src/config/pinning_tests.rs") => {
+                    &["ql_consistency: QlConsistency::Off,"]
+                }
                 ("nrese-server", "src/config/settings.rs") => &["\"reasoner.ql_consistency\","],
                 ("nrese-server", "src/config/store_env.rs") => {
                     &["ql_consistency: settings::QL_CONSISTENCY.read_choice("]
