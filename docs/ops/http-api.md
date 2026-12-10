@@ -277,6 +277,23 @@ Terms in `subj`, `pred`, `obj` and `context` are written as in N-Triples (`<iri>
 
 What holds: nothing of a transaction is visible to others before its `COMMIT`, which is one commit, all or nothing; an update's read and write happen together at the commit, so it never loses another writer's change; and an open transaction never blocks other writers. A transaction belongs to whoever began it. A begin may name its isolation level (`transaction-setting__org.eclipse.rdf4j.common.transaction.IsolationLevel`, or the older `isolation-level`, in the URL or the form body): `NONE`, `READ_UNCOMMITTED`, `READ_COMMITTED` and `SNAPSHOT_READ` begin, and `SNAPSHOT`, `SERIALIZABLE` and unknown levels are refused with 400 and the reason as plain text. A transaction that begins does what this section says, whichever level it named (one snapshot for a whole transaction comes in v1.6). Transactions untouched for ten minutes are dropped: any later call on one answers 404. What a transaction keeps until its commit draws on the memory queries share: an operation it has no room for is refused with 503, and the operations collected before it stay as they were (commit or roll back to give the memory back; a read still running keeps what it reads until it ends). Namespaces start as `rdf`, `rdfs`, `owl` and `xsd`; an on-disk store keeps them in `namespaces.json` in its data directory. A query or update may use them without declaring them, as in GraphDB and RDF4J repositories: a prefix it uses but doesn't declare means what the repository binds it to (its own `PREFIX` declarations win; the result cache keeps such queries apart per set of namespaces).
 
+### GraphDB's repository calls
+
+Three of GraphDB's repository calls (its "Managing repositories with the REST API") are served, so that a client which sets up its repository by them can do so here; nothing else of that API is (another method on these paths, or another `/rest/` path, is `404`, or `403` on these paths for a request a browser marks as coming from another site, as below; `HEAD` is answered as HTTP answers it, as `GET` without the body). They answer while the default repository can't serve.
+
+| Path | What |
+|---|---|
+| `GET /rest/repositories` | every repository of the catalogue, the ones `GET /repositories` lists, to every reader, as JSON: per repository `id`, `title`, `uri` (its RDF4J URL, from `server.public_url` when set, else from the request's host: behind a proxy, set `server.public_url`), `type` and `sesameType` (both `nrese`, this server's own), `location` (`""`), `readable` (it serves), `writable` (it serves and the server takes updates) and `local` (`true`). `readable` and `writable` describe the repository, not the requester's rights |
+| `GET /rest/repositories/{id}` | one of them, as in the list; `404` for an id the list doesn't have |
+| `POST /rest/repositories` | a repository created (administrators) from the configuration in the `multipart/form-data` part `config`, read as `PUT /repositories/{id}` reads its body, its id from `rep:repositoryID`: `201` with `Location: /rest/repositories/{id}` |
+
+What the creation answers besides `201`:
+- `409` only where an open repository has exactly this id; an id taken otherwise (another case of it, a repository of it that can't serve, its creation or removal under way, a directory of its name) is `503` with the reason, as nothing was created. A read replica answers `404`: it takes no administrator's change, its repositories being its primary's.
+- `400` for no `config` part, a second one, a part of another name, no `rep:repositoryID`, an id that can't name a repository, a ruleset this server doesn't serve, a `ruleset` naming a ruleset file (this call reads no file on the server; use `PUT /repositories/{id}` or `nrc:rules`), and a `location` parameter or `X-GraphDB-Repository-Location` header (repositories are created on this server only).
+- `415` for a body that isn't multipart, or a `config` part of a type the server doesn't read as RDF (an untyped part, or `application/octet-stream`, is Turtle).
+- `413` for a `config` part larger than 1 MiB, or a body larger than that and 64 KiB: a repository configuration is kilobytes.
+- `403`, before any of its body is read, for a request a browser marks as coming from another site: a `Sec-Fetch-Site` other than `same-origin` or `none` (so `same-site` is refused too), or without it an `Origin` whose host and port aren't the server's own (`server.public_url`'s when set, else the `Host` header's), or the header that decides (`Sec-Fetch-Site` when present, else `Origin`) sent twice; a client that sends neither header, as every client but a browser, is served.
+
 ## SHACL validation
 
 [SHACL](https://www.w3.org/TR/shacl/) validation is at `/dataset/shacl`.

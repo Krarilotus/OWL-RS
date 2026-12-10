@@ -20,6 +20,7 @@ BEGIN {
     allow["http/admin_dataset.rs|let written = tokio::task::spawn_blocking(move || {"] = "v1.6 image backup"
     allow["http/api_v1.rs|tokio::task::spawn_blocking(move || repositories.repositories().create(&created, settings))"] = "v1.6 repository creation"
     allow["http/rdf4j.rs|tokio::task::spawn_blocking(move || repositories.repositories().create(&id, settings))"] = "v1.6 RDF4J repository creation"
+    allow["http/rest_repositories.rs|let created = tokio::task::spawn_blocking(move || catalog.repositories().create(&id, settings))"] = "v1.6 GraphDB repository creation"
     allow["http/api_v1.rs|let file = tokio::task::spawn_blocking(move || {"] = "v1.6 import upload staging"
     allow["http/api_v1.rs|tokio::task::spawn_blocking(move || {"] = "v1.6 async import"
     allow["http/cache_api.rs|let pinning = tokio::task::spawn_blocking(move || store.pin_query(&name, &request, &token));"] = "v1.6 cache pin"

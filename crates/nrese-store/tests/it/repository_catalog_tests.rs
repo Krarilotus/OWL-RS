@@ -116,9 +116,10 @@ fn the_catalogue_refuses_what_it_cant_do() {
         catalog.delete(DEFAULT_REPOSITORY),
         Err(CatalogError::Invalid(_))
     ));
+    // The default repository is open: its id exists.
     assert!(matches!(
         catalog.create(DEFAULT_REPOSITORY, RepositorySettings::default()),
-        Err(CatalogError::Conflict(_))
+        Err(CatalogError::Exists(_))
     ));
     // Ids differing only in case are one directory on Windows and macOS.
     assert!(matches!(
@@ -131,6 +132,10 @@ fn the_catalogue_refuses_what_it_cant_do() {
     catalog
         .create("bench", RepositorySettings::default())
         .expect("created");
+    assert!(matches!(
+        catalog.create("bench", RepositorySettings::default()),
+        Err(CatalogError::Exists(_))
+    ));
     assert!(matches!(
         catalog.create("Bench", RepositorySettings::default()),
         Err(CatalogError::Conflict(_))
@@ -345,8 +350,9 @@ fn a_failed_reconfiguration_keeps_the_old_reasoning() {
     );
 }
 
-/// Two creations of one id at once: one is made, the other refused, not both reported
-/// made with the second replacing the first.
+/// Two creations of one id at once: one is made, the other refused (while the first is
+/// under way, or as existing after it), not both reported made with the second replacing
+/// the first.
 #[test]
 fn concurrent_creations_of_one_id_make_one_repository() {
     let store = StoreService::new(StoreConfig::in_memory()).expect("store");
@@ -367,9 +373,10 @@ fn concurrent_creations_of_one_id_make_one_repository() {
         "{results:?}"
     );
     assert!(
-        results
-            .iter()
-            .any(|result| matches!(result, Err(CatalogError::Conflict(_)))),
+        results.iter().any(|result| matches!(
+            result,
+            Err(CatalogError::Conflict(_) | CatalogError::Exists(_))
+        )),
         "{results:?}"
     );
 }
