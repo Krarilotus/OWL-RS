@@ -1,0 +1,56 @@
+<http://example.com/e4> <http://example.com/p0> "0.5"^^<http://www.w3.org/2001/XMLSchema#decimal> <http://example.com/g0> .
+<http://example.com/e5> <http://example.com/p0> <http://example.com/e3> .
+<http://example.com/e4> <http://example.com/p0> "1.5"^^<http://www.w3.org/2001/XMLSchema#decimal> .
+<http://example.com/e0> <http://example.com/p3> "s0"@en <http://example.com/g0> .
+<http://example.com/e5> <http://example.com/p0> "4.25E0"^^<http://www.w3.org/2001/XMLSchema#double> <http://example.com/g0> .
+<http://example.com/e1> <http://example.com/p1> "1.5"^^<http://www.w3.org/2001/XMLSchema#decimal> <http://example.com/g1> .
+<http://example.com/e5> <http://example.com/p2> <http://example.com/e2> .
+<http://example.com/e0> <http://example.com/p1> <http://example.com/e3> <http://example.com/g0> .
+<http://example.com/e5> <http://example.com/p1> "2001-01-01"^^<http://www.w3.org/2001/XMLSchema#date> .
+<http://example.com/e3> <http://example.com/p3> "2.5"^^<http://www.w3.org/2001/XMLSchema#decimal> <http://example.com/g1> .
+<http://example.com/e2> <http://example.com/p2> <http://example.com/e5> .
+<http://example.com/e1> <http://example.com/p0> <http://example.com/e0> <http://example.com/g0> .
+<http://example.com/e1> <http://example.com/p2> <http://example.com/e0> .
+<http://example.com/e4> <http://example.com/p0> "2"^^<http://www.w3.org/2001/XMLSchema#integer> <http://example.com/g0> .
+<http://example.com/e4> <http://example.com/p2> "2001-01-02-14:00"^^<http://www.w3.org/2001/XMLSchema#date> <http://example.com/g1> .
+<http://example.com/e1> <http://example.com/p2> <http://example.com/e3> <http://example.com/g1> .
+<http://example.com/e2> <http://example.com/p1> "2.5"^^<http://www.w3.org/2001/XMLSchema#decimal> .
+<http://example.com/e2> <http://example.com/p0> "6"^^<http://www.w3.org/2001/XMLSchema#integer> .
+<http://example.com/e0> <http://example.com/p3> "s3"@en <http://example.com/g0> .
+<http://example.com/e1> <http://example.com/p2> <http://example.com/e5> <http://example.com/g1> .
+<http://example.com/e5> <http://example.com/p1> <http://example.com/e4> .
+<http://example.com/e2> <http://example.com/p1> "3.25E0"^^<http://www.w3.org/2001/XMLSchema#double> .
+<http://example.com/e3> <http://example.com/p2> "300"^^<http://www.w3.org/2001/XMLSchema#byte> <http://example.com/g1> .
+<http://example.com/e0> <http://example.com/p3> "6"^^<http://www.w3.org/2001/XMLSchema#unsignedByte> <http://example.com/g1> .
+<http://example.com/e4> <http://example.com/p2> "0"^^<http://www.w3.org/2001/XMLSchema#integer> .
+<http://example.com/e2> <http://example.com/p3> "2000-01-01+05:30"^^<http://www.w3.org/2001/XMLSchema#date> <http://example.com/g1> .
+<http://example.com/e5> <http://example.com/p2> "2001-01-02"^^<http://www.w3.org/2001/XMLSchema#date> .
+<http://example.com/e1> <http://example.com/p2> "s3" .
+<http://example.com/e3> <http://example.com/p2> "2000-01-03"^^<http://www.w3.org/2001/XMLSchema#date> <http://example.com/g1> .
+<http://example.com/e4> <http://example.com/p0> "04"^^<http://www.w3.org/2001/XMLSchema#integer> <http://example.com/g0> .
+<http://example.com/e5> <http://example.com/p1> "2000-01-02"^^<http://www.w3.org/2001/XMLSchema#date> <http://example.com/g0> .
+<http://example.com/e1> <http://example.com/p0> "1"^^<http://www.w3.org/2001/XMLSchema#integer> .
+<http://example.com/e4> <http://example.com/p0> "00"^^<http://www.w3.org/2001/XMLSchema#integer> <http://example.com/g1> .
+<http://example.com/e3> <http://example.com/p2> "s0" .
+<http://example.com/e2> <http://example.com/p0> "s3" .
+<http://example.com/e2> <http://example.com/p1> "300"^^<http://www.w3.org/2001/XMLSchema#byte> <http://example.com/g0> .
+<http://example.com/e5> <http://example.com/p1> "2001-01-02-14:00"^^<http://www.w3.org/2001/XMLSchema#date> <http://example.com/g0> .
+<http://example.com/e5> <http://example.com/p0> <http://example.com/e0> .
+<http://example.com/e2> <http://example.com/p3> <http://example.com/e4> <http://example.com/g1> .
+<http://example.com/e5> <http://example.com/p2> "07"^^<http://www.w3.org/2001/XMLSchema#integer> <http://example.com/g0> .
+<http://example.com/e1> <http://example.com/p2> "2000-12-31+14:00"^^<http://www.w3.org/2001/XMLSchema#date> .
+<http://example.com/e0> <http://example.com/p2> "04"^^<http://www.w3.org/2001/XMLSchema#integer> .
+<http://example.com/e3> <http://example.com/p2> <http://example.com/e0> .
+<http://example.com/e2> <http://example.com/p3> "2001-01-01Z"^^<http://www.w3.org/2001/XMLSchema#date> .
+<http://example.com/e1> <http://example.com/p0> "0"^^<http://www.w3.org/2001/XMLSchema#unsignedByte> <http://example.com/g1> .
+<http://example.com/e0> <http://example.com/p0> "0.25E0"^^<http://www.w3.org/2001/XMLSchema#double> <http://example.com/g1> .
+<http://example.com/e2> <http://example.com/p3> "2001-01-03"^^<http://www.w3.org/2001/XMLSchema#date> <http://example.com/g1> .
+<http://example.com/e2> <http://example.com/p2> "4"^^<http://www.w3.org/2001/XMLSchema#integer> .
+<http://example.com/e5> <http://example.com/p2> <http://example.com/e3> .
+<http://example.com/e5> <http://example.com/p0> "s1" <http://example.com/g1> .
+<http://example.com/e5> <http://example.com/p0> "s2" .
+<http://example.com/e1> <http://example.com/p1> "6.25E0"^^<http://www.w3.org/2001/XMLSchema#double> <http://example.com/g1> .
+<http://example.com/e3> <http://example.com/p0> "2001-01-01Z"^^<http://www.w3.org/2001/XMLSchema#date> .
+<http://example.com/e5> <http://example.com/p3> "04"^^<http://www.w3.org/2001/XMLSchema#integer> .
+<http://example.com/e4> <http://example.com/p2> "4.5"^^<http://www.w3.org/2001/XMLSchema#decimal> <http://example.com/g1> .
+<http://example.com/e3> <http://example.com/p2> "2000-12-31+14:00"^^<http://www.w3.org/2001/XMLSchema#date> <http://example.com/g1> .
