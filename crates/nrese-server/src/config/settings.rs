@@ -106,6 +106,16 @@ pub enum Unset {
     Computed,
 }
 
+impl Unset {
+    /// A byte-budget default from its owning crate's `Option<usize>` constant (`None` -> unlimited).
+    pub(super) const fn bytes_limit(bytes: Option<usize>) -> Self {
+        match bytes {
+            Some(bytes) => Self::Bytes(bytes as u64),
+            None => Self::Unlimited,
+        }
+    }
+}
+
 /// Formats a byte default into the shortest exact binary-unit string (`4GiB`, `256MiB`, `1MiB`).
 fn format_bytes_default(bytes: u64) -> String {
     if bytes > 0 && bytes.is_multiple_of(1 << 30) {
@@ -1016,7 +1026,7 @@ pub(super) const DL_MEMORY: Setting = setting(
     "dl.memory",
     "NRESE_DL_MEMORY",
     Limit(Some(Bytes)),
-    Unset::Unlimited,
+    Unset::bytes_limit(nrese_store::dl::config::DEFAULT_DL_MEMORY_BYTES),
     "Under owl2-dl, what one engine run may hold of its own, checked at work \
      boundaries (0 or unlimited: none, and a request's runs draw from its memory \
      envelope, budgets.query_memory).",

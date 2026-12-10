@@ -143,6 +143,7 @@ pub struct DlConfig {
 
 /// Default values for [`DlConfig`], shared with `nrese-server/src/config/settings.rs`.
 pub const DEFAULT_DL_TIMEOUT_SECS: u64 = 30 * 60;
+pub const DEFAULT_DL_MEMORY_BYTES: Option<usize> = None;
 pub const DEFAULT_DL_MAX_CANDIDATES: usize = 1_000;
 pub const DEFAULT_DL_THREADS: usize = 0;
 pub const DEFAULT_DL_MODEL_LABELS: bool = false;
@@ -158,7 +159,7 @@ impl Default for DlConfig {
             answers: DlAnswers::default(),
             consistency: DlConsistency::default(),
             timeout: Some(Duration::from_secs(DEFAULT_DL_TIMEOUT_SECS)),
-            memory_bytes: None,
+            memory_bytes: DEFAULT_DL_MEMORY_BYTES,
             max_candidates: Some(DEFAULT_DL_MAX_CANDIDATES),
             threads: DEFAULT_DL_THREADS,
             max_nodes: None,
