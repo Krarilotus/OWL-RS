@@ -62,14 +62,15 @@ fn load_rules(path: &Path) -> Result<UserRules> {
 /// Unknown values are a startup error: silently falling back to `disabled` would turn a
 /// typo into "no consistency checking at all".
 fn parse_reasoning_mode(input: Option<&str>) -> Result<ReasoningMode> {
-    let name = input
+    let value = input
         .unwrap_or(settings::REASONING_MODE.default_str())
-        .to_ascii_lowercase()
-        .replace('_', "-");
-    if let Some(mode) = ReasoningMode::from_name(&name) {
+        .trim()
+        .to_ascii_lowercase();
+    let normalized = value.replace('_', "-");
+    if let Some(mode) = ReasoningMode::from_name(&normalized) {
         return Ok(mode);
     }
-    match name.as_str() {
+    match normalized.as_str() {
         "none" | "off" => Ok(ReasoningMode::Disabled),
         "owl2rl" => Ok(ReasoningMode::Owl2Rl),
         "owl2ql" => Ok(ReasoningMode::Owl2Ql),
@@ -79,11 +80,7 @@ fn parse_reasoning_mode(input: Option<&str>) -> Result<ReasoningMode> {
              checks) or 'rdfs'",
             settings::REASONING_MODE.env
         ),
-        unknown => bail!(
-            "unsupported value '{unknown}' in {} (expected 'disabled', 'rdfs', 'rdfs-full', \
-             'rdfs-plus', 'owl-horst', 'owl2-ql', 'owl2-rl', 'owl2-dl' or 'custom')",
-            settings::REASONING_MODE.env
-        ),
+        _ => Err(settings::REASONING_MODE.unsupported_choice(&value)),
     }
 }
 

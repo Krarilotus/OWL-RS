@@ -10,11 +10,10 @@ pub(super) fn parse_store_config(
     source: &dyn ConfigSource,
     machine: nrese_exec::memory::Reading,
 ) -> Result<StoreConfig> {
-    let defaults = StoreConfig::default();
     let equality = settings::REASONING_EQUALITY
         .read_choice(source, &[(true, false), (true, true), (false, false)])?;
     Ok(StoreConfig {
-        mode: parse_store_mode(settings::STORE_MODE.raw(source).as_deref())?,
+        mode: parse_store_mode(source)?,
         data_dir: PathBuf::from(settings::DATA_DIR.read_text(source)),
         ontology_path: settings::ONTOLOGY_PATH.raw(source).map(PathBuf::from),
         query_cache_bytes: parse_cache_bytes(
@@ -93,28 +92,20 @@ pub(super) fn parse_store_config(
                 nrese_store::WalDamage::KeepPrefix,
             ],
         )?,
-        index_encoding: match settings::INDEX_ENCODING.raw(source) {
-            None => defaults.index_encoding,
-            Some(name) => {
-                nrese_store::IndexEncoding::from_name(name.trim()).with_context(|| {
-                    format!(
-                        "{} must be 'fast' or 'compact', not '{name}'",
-                        settings::INDEX_ENCODING.env
-                    )
-                })?
-            }
-        },
-        vocabulary: match settings::VOCABULARY.raw(source) {
-            None => defaults.vocabulary,
-            Some(name) => {
-                nrese_store::VocabularyEncoding::from_name(name.trim()).with_context(|| {
-                    format!(
-                        "{} must be 'plain' or 'fsst', not '{name}'",
-                        settings::VOCABULARY.env
-                    )
-                })?
-            }
-        },
+        index_encoding: settings::INDEX_ENCODING.read_choice(
+            source,
+            &[
+                nrese_store::IndexEncoding::Fast,
+                nrese_store::IndexEncoding::Compact,
+            ],
+        )?,
+        vocabulary: settings::VOCABULARY.read_choice(
+            source,
+            &[
+                nrese_store::VocabularyEncoding::Plain,
+                nrese_store::VocabularyEncoding::Fsst,
+            ],
+        )?,
         bulk_load_memory_bytes: settings::BULK_LOAD_MEMORY.read_memory_limit(source, machine)?,
         compaction_memory_bytes: settings::COMPACTION_MEMORY
             .read_memory_limit_opt(source, machine)?
@@ -140,17 +131,21 @@ pub(super) fn parse_store_config(
 fn parse_dl(source: &dyn ConfigSource) -> Result<nrese_store::DlConfig> {
     use nrese_store::{DlAnswers, DlConsistency, OutsideProfile};
     let defaults = nrese_store::DlConfig::default();
+    let answers = settings::DL_ANSWERS.read_choice(
+        source,
+        &[
+            DlAnswers::CertainWhereComplete,
+            DlAnswers::Sound,
+            DlAnswers::Exact,
+        ],
+    )?;
+    let consistency = settings::DL_CONSISTENCY
+        .read_choice(source, &[DlConsistency::Inline, DlConsistency::Off])?;
+    let outside_profile = settings::DL_OUTSIDE_PROFILE
+        .read_choice(source, &[OutsideProfile::Proven, OutsideProfile::DlPart])?;
     Ok(nrese_store::DlConfig {
-        answers: settings::DL_ANSWERS.read_choice(
-            source,
-            &[
-                DlAnswers::CertainWhereComplete,
-                DlAnswers::Sound,
-                DlAnswers::Exact,
-            ],
-        )?,
-        consistency: settings::DL_CONSISTENCY
-            .read_choice(source, &[DlConsistency::Inline, DlConsistency::Off])?,
+        answers,
+        consistency,
         timeout: settings::DL_TIMEOUT_MS.read_duration_limit(source)?,
         memory_bytes: settings::DL_MEMORY.read_bytes_limit(source)?,
         max_candidates: settings::DL_MAX_CANDIDATES.read_usize_limit(source)?,
@@ -162,8 +157,7 @@ fn parse_dl(source: &dyn ConfigSource) -> Result<nrese_store::DlConfig> {
         lower_bound_timeout: settings::DL_LOWER_BOUND_TIMEOUT_MS.read_duration_limit(source)?,
         max_join: settings::DL_MAX_JOIN.read_usize_limit(source)?,
         max_join_steps: settings::DL_MAX_JOIN_STEPS.read_usize_limit(source)?,
-        outside_profile: settings::DL_OUTSIDE_PROFILE
-            .read_choice(source, &[OutsideProfile::Proven, OutsideProfile::DlPart])?,
+        outside_profile,
         model_labels: settings::DL_MODEL_LABELS.read_bool(source)?,
         // The library's setting only: the server keeps its defaults.
         treatments: defaults.treatments,
@@ -226,16 +220,18 @@ fn parse_federation(source: &dyn ConfigSource) -> Result<nrese_store::Federation
 }
 
 /// Unknown values are a startup error rather than a silent switch to another storage mode.
-fn parse_store_mode(input: Option<&str>) -> Result<StoreMode> {
-    let value = input.unwrap_or(settings::STORE_MODE.default_str());
-    match value.to_ascii_lowercase().as_str() {
-        "inmemory" | "in-memory" | "memory" => Ok(StoreMode::InMemory),
-        "ondisk" | "on-disk" | "disk" | "durable" => Ok(StoreMode::OnDisk),
-        unknown => bail!(
-            "unsupported value '{unknown}' in {} (expected 'in-memory' or 'on-disk')",
-            settings::STORE_MODE.env
-        ),
-    }
+fn parse_store_mode(source: &dyn ConfigSource) -> Result<StoreMode> {
+    settings::STORE_MODE.read_choice_with_aliases(
+        source,
+        &[StoreMode::InMemory, StoreMode::OnDisk],
+        &[
+            ("inmemory", StoreMode::InMemory),
+            ("memory", StoreMode::InMemory),
+            ("ondisk", StoreMode::OnDisk),
+            ("disk", StoreMode::OnDisk),
+            ("durable", StoreMode::OnDisk),
+        ],
+    )
 }
 
 #[cfg(test)]
@@ -449,17 +445,13 @@ mod tests {
 
     #[test]
     fn store_mode_parser_accepts_aliases() {
-        assert_eq!(
-            parse_store_mode(Some("memory")).unwrap(),
-            StoreMode::InMemory
-        );
-        assert_eq!(
-            parse_store_mode(Some("in-memory")).unwrap(),
-            StoreMode::InMemory
-        );
-        assert_eq!(
-            parse_store_mode(Some("on-disk")).unwrap(),
-            StoreMode::OnDisk
-        );
+        let parse = |value: &str| {
+            let mut source = KeyValueSource::default();
+            source.insert(settings::STORE_MODE.env, value);
+            parse_store_mode(&source).unwrap()
+        };
+        assert_eq!(parse("memory"), StoreMode::InMemory);
+        assert_eq!(parse("in-memory"), StoreMode::InMemory);
+        assert_eq!(parse("on-disk"), StoreMode::OnDisk);
     }
 }

@@ -1,30 +1,43 @@
 use std::time::Duration;
 
-use anyhow::{Result, bail};
+use anyhow::Result;
 
 use crate::ai::{AiConfig, AiProviderConfig, GeminiConfig, OpenRouterConfig};
 
 use super::settings;
 use super::source::ConfigSource;
 
+#[derive(Clone, Copy)]
+enum ProviderKind {
+    Disabled,
+    Gemini,
+    OpenRouter,
+}
+
 pub(super) fn parse_ai_config(source: &dyn ConfigSource) -> Result<AiConfig> {
     let enabled = settings::AI_ENABLED.read_bool(source)?;
-    let provider_name = settings::AI_PROVIDER.read_text(source);
     let model = settings::AI_MODEL.read_text(source);
     let request_timeout = Duration::from_millis(settings::AI_TIMEOUT_MS.read_u64(source)?);
     let max_suggestions = settings::AI_MAX_SUGGESTIONS.read_usize(source)?;
     let system_prompt = settings::AI_SYSTEM_PROMPT.read_text(source);
 
-    let provider = match provider_name.as_str() {
-        "disabled" => AiProviderConfig::Disabled,
-        "gemini" => {
+    let provider = match settings::AI_PROVIDER.read_choice(
+        source,
+        &[
+            ProviderKind::Disabled,
+            ProviderKind::Gemini,
+            ProviderKind::OpenRouter,
+        ],
+    )? {
+        ProviderKind::Disabled => AiProviderConfig::Disabled,
+        ProviderKind::Gemini => {
             let api_key = settings::AI_GOOGLE_API_KEY
                 .raw(source)
                 .ok_or_else(|| anyhow::anyhow!("missing Gemini API key"))?;
             let api_base = settings::AI_GOOGLE_API_BASE.read_text(source);
             AiProviderConfig::Gemini(GeminiConfig { api_key, api_base })
         }
-        "openrouter" => {
+        ProviderKind::OpenRouter => {
             let api_key = settings::AI_OPENROUTER_API_KEY
                 .raw(source)
                 .ok_or_else(|| anyhow::anyhow!("missing OpenRouter API key"))?;
@@ -36,7 +49,6 @@ pub(super) fn parse_ai_config(source: &dyn ConfigSource) -> Result<AiConfig> {
                 app_name: settings::AI_OPENROUTER_APP_NAME.raw(source),
             })
         }
-        other => bail!("unsupported AI provider: {other}"),
     };
 
     Ok(AiConfig {

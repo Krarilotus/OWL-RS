@@ -91,6 +91,12 @@ pub enum Unset {
     Text(&'static str),
     Number(u64),
     Flag(bool),
+    /// A byte-size default from its owning crate's constant; formatted canonically for the schema.
+    Bytes(u64),
+    /// A duration default in milliseconds from its owning crate's constant; formatted canonically.
+    DurationMs(u64),
+    /// An unlimited budget (`"unlimited"` in the schema, `None` at runtime).
+    Unlimited,
     /// Optional: no value until set (`none` in the operator reference). Why, in words.
     Optional(&'static str),
     /// Required in the mode it belongs to (`required` in the operator reference). Why, in words.
@@ -99,6 +105,48 @@ pub enum Unset {
     /// explicitly is taken as written): the description says what it is, and the schema
     /// has no `default`. The tests list each such setting with its reason.
     Computed,
+}
+
+/// Formats a byte default into the shortest exact binary-unit string (`4GiB`, `256MiB`, `1MiB`).
+fn format_bytes_default(bytes: u64) -> String {
+    if bytes > 0 && bytes % (1 << 30) == 0 {
+        format!("{}GiB", bytes >> 30)
+    } else if bytes > 0 && bytes % (1 << 20) == 0 {
+        format!("{}MiB", bytes >> 20)
+    } else if bytes > 0 && bytes % (1 << 10) == 0 {
+        format!("{}KiB", bytes >> 10)
+    } else {
+        bytes.to_string()
+    }
+}
+
+/// Formats a millisecond default into the canonical unit string (`500ms`, `30s`, `60s`, `5min`, `1h`).
+fn format_duration_default(ms: u64) -> String {
+    if ms > 0 && ms % 3_600_000 == 0 {
+        format!("{}h", ms / 3_600_000)
+    } else if ms >= 120_000 && ms % 60_000 == 0 {
+        format!("{}min", ms / 60_000)
+    } else if ms >= 1_000 && ms % 1_000 == 0 {
+        format!("{}s", ms / 1_000)
+    } else {
+        format!("{ms}ms")
+    }
+}
+
+/// Formats choice names as `'a' or 'b'` or `'a', 'b' or 'c'`.
+fn format_expected_choices(choices: &[&str]) -> String {
+    match choices {
+        [] => String::new(),
+        [only] => format!("'{only}'"),
+        [init @ .., last] => {
+            let head = init
+                .iter()
+                .map(|choice| format!("'{choice}'"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!("{head} or '{last}'")
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -281,7 +329,11 @@ impl Setting {
 
     /// Reads a byte size (`Amount(Bytes)`), using this setting's default when unset.
     pub(super) fn read_bytes(&self, source: &dyn ConfigSource) -> Result<usize> {
-        let default = units::parse_size(self.default_str())? as usize;
+        let default = match self.unset {
+            Unset::Bytes(bytes) => bytes as usize,
+            Unset::Text(text) => units::parse_size(text)? as usize,
+            other => panic!("{}: invalid bytes default {other:?}", self.key),
+        };
         env_values::parse_bytes(source, self.env, default)
     }
 
@@ -291,13 +343,21 @@ impl Setting {
             Some(text) => {
                 units::parse_size(&text).with_context(|| format!("failed to parse {}", self.env))
             }
-            None => units::parse_size(self.default_str()),
+            None => match self.unset {
+                Unset::Bytes(bytes) => Ok(bytes),
+                Unset::Text(text) => units::parse_size(text),
+                other => panic!("{}: invalid bytes default {other:?}", self.key),
+            },
         }
     }
 
     /// Reads a duration in milliseconds (`Amount(Duration)`), using this setting's default.
     pub(super) fn read_duration_ms(&self, source: &dyn ConfigSource) -> Result<u64> {
-        let default = units::parse_duration_ms(self.default_str())?;
+        let default = match self.unset {
+            Unset::DurationMs(ms) => ms,
+            Unset::Text(text) => units::parse_duration_ms(text)?,
+            other => panic!("{}: invalid duration default {other:?}", self.key),
+        };
         env_values::parse_millis(source, self.env, default)
     }
 
@@ -307,8 +367,9 @@ impl Setting {
         source: &dyn ConfigSource,
     ) -> Result<Option<Duration>> {
         let default_ms = match self.unset {
-            Unset::Text(text) if text.eq_ignore_ascii_case("unlimited") => None,
-            Unset::Text(text) => Some(units::parse_duration_ms(text)?),
+            Unset::Unlimited => None,
+            Unset::DurationMs(0) => None,
+            Unset::DurationMs(ms) => Some(ms),
             Unset::Number(0) => None,
             Unset::Number(ms) => Some(ms),
             other => panic!("{}: invalid duration limit default {other:?}", self.key),
@@ -322,8 +383,9 @@ impl Setting {
     /// Reads a byte budget (`Limit(Some(Bytes))`), where `0` or `unlimited` is `None`.
     pub(super) fn read_bytes_limit(&self, source: &dyn ConfigSource) -> Result<Option<usize>> {
         let default = match self.unset {
-            Unset::Text(text) if text.eq_ignore_ascii_case("unlimited") => None,
-            Unset::Text(text) => Some(units::parse_size(text)? as usize),
+            Unset::Unlimited => None,
+            Unset::Bytes(0) => None,
+            Unset::Bytes(n) => Some(n as usize),
             Unset::Number(0) => None,
             Unset::Number(n) => Some(n as usize),
             other => panic!("{}: invalid bytes limit default {other:?}", self.key),
@@ -336,7 +398,7 @@ impl Setting {
     /// Reads a count budget (`Limit(None)`), where `0` or `unlimited` is `None`.
     pub(super) fn read_usize_limit(&self, source: &dyn ConfigSource) -> Result<Option<usize>> {
         let default = match self.unset {
-            Unset::Text(text) if text.eq_ignore_ascii_case("unlimited") => None,
+            Unset::Unlimited => None,
             Unset::Number(0) => None,
             Unset::Number(n) => Some(n as usize),
             other => panic!("{}: invalid count limit default {other:?}", self.key),
@@ -347,7 +409,7 @@ impl Setting {
     /// Reads a `u64` count budget (`Limit(None)`), where `0` or `unlimited` is `None`.
     pub(super) fn read_u64_limit(&self, source: &dyn ConfigSource) -> Result<Option<u64>> {
         let default = match self.unset {
-            Unset::Text(text) if text.eq_ignore_ascii_case("unlimited") => None,
+            Unset::Unlimited => None,
             Unset::Number(0) => None,
             Unset::Number(n) => Some(n),
             other => panic!("{}: invalid u64 count limit default {other:?}", self.key),
@@ -363,7 +425,11 @@ impl Setting {
     ) -> Result<u64> {
         match self.raw(source) {
             Some(text) => units::parse_memory_limit(&text, machine, self.env),
-            None => units::parse_memory_limit(self.default_str(), machine, self.env),
+            None => match self.unset {
+                Unset::Bytes(bytes) => Ok(bytes),
+                Unset::Text(text) => units::parse_memory_limit(text, machine, self.env),
+                other => panic!("{}: invalid memory limit default {other:?}", self.key),
+            },
         }
     }
 
@@ -374,7 +440,9 @@ impl Setting {
         machine: nrese_store::memory::Reading,
     ) -> Result<Option<u64>> {
         let default = match self.unset {
-            Unset::Text(text) if text.eq_ignore_ascii_case("unlimited") => None,
+            Unset::Unlimited => None,
+            Unset::Bytes(0) => None,
+            Unset::Bytes(bytes) => Some(bytes),
             Unset::Text(text) => Some(units::parse_memory_limit(text, machine, self.env)?),
             other => panic!("{}: invalid memory limit default {other:?}", self.key),
         };
@@ -383,11 +451,33 @@ impl Setting {
         })
     }
 
-    /// Reads a case-insensitive choice matching this setting's `Kind::Choice` slice 1-to-1.
+    /// Formats the uniform error for an unsupported choice value (already trimmed and lower-cased).
+    pub(super) fn unsupported_choice(&self, value: &str) -> anyhow::Error {
+        let Choice(choices) = self.kind else {
+            panic!("{}: unsupported_choice called on non-choice kind", self.key);
+        };
+        anyhow::anyhow!(
+            "unsupported value '{value}' in {} (expected {})",
+            self.env,
+            format_expected_choices(choices)
+        )
+    }
+
+    /// Reads a trimmed, case-insensitive choice matching this setting's `Kind::Choice` slice 1-to-1.
     pub(super) fn read_choice<T: Copy>(
         &self,
         source: &dyn ConfigSource,
         variants: &[T],
+    ) -> Result<T> {
+        self.read_choice_with_aliases(source, variants, &[])
+    }
+
+    /// Reads a trimmed, case-insensitive choice matching `Kind::Choice` or accepted legacy aliases.
+    pub(super) fn read_choice_with_aliases<T: Copy>(
+        &self,
+        source: &dyn ConfigSource,
+        variants: &[T],
+        aliases: &[(&str, T)],
     ) -> Result<T> {
         let Choice(choices) = self.kind else {
             panic!("{}: read_choice called on non-choice kind", self.key);
@@ -402,18 +492,13 @@ impl Setting {
             Some(raw) => raw.trim().to_ascii_lowercase(),
             None => self.default_str().to_ascii_lowercase(),
         };
-        match choices.iter().position(|choice| *choice == value) {
-            Some(index) => Ok(variants[index]),
-            None => bail!(
-                "unsupported value '{value}' in {} (expected {})",
-                self.env,
-                choices
-                    .iter()
-                    .map(|choice| format!("'{choice}'"))
-                    .collect::<Vec<_>>()
-                    .join(" or ")
-            ),
+        if let Some(index) = choices.iter().position(|choice| *choice == value) {
+            return Ok(variants[index]);
         }
+        if let Some(&(_, mapped)) = aliases.iter().find(|&&(alias, _)| alias == value) {
+            return Ok(mapped);
+        }
+        Err(self.unsupported_choice(&value))
     }
 
     /// Reads a delimited list (`Kind::List`), trimming entries and dropping blanks.
@@ -523,7 +608,7 @@ pub(super) const REPLICATION_POLL_MS: Setting = setting(
     "replication.poll",
     "NRESE_REPLICATION_POLL_MS",
     Amount(DurationUnit),
-    Unset::Text("500ms"),
+    Unset::DurationMs(crate::replication::DEFAULT_POLL_MS),
     "How long a replica waits before asking again once caught up.",
 );
 
@@ -531,7 +616,7 @@ pub(super) const REPLICATION_BATCH_BYTES: Setting = setting(
     "replication.batch_bytes",
     "NRESE_REPLICATION_BATCH_BYTES",
     Amount(Bytes),
-    Unset::Text("8MiB"),
+    Unset::Bytes(crate::replication::DEFAULT_BATCH_BYTES as u64),
     "About how much log a replica asks for at once.",
 );
 
@@ -539,7 +624,7 @@ pub(super) const REPLICATION_ROUND_TIMEOUT_MS: Setting = setting(
     "replication.round_timeout",
     "NRESE_REPLICATION_ROUND_TIMEOUT_MS",
     Limit(Some(DurationUnit)),
-    Unset::Text("5min"),
+    Unset::DurationMs(crate::replication::DEFAULT_ROUND_TIMEOUT_SECS * 1_000),
     "The longest one round of following the primary's log may take, its answer whole \
      (0 or unlimited: no total limit, the 30 s limits between pieces stay).",
 );
@@ -548,7 +633,7 @@ pub(super) const REPLICATION_IMAGE_TIMEOUT_MS: Setting = setting(
     "replication.image_timeout",
     "NRESE_REPLICATION_IMAGE_TIMEOUT_MS",
     Limit(Some(DurationUnit)),
-    Unset::Text("1h"),
+    Unset::DurationMs(crate::replication::DEFAULT_IMAGE_TIMEOUT_SECS * 1_000),
     "The longest a replica waits for its primary to prepare an image, until the answer \
      begins (0 or unlimited: no limit); the image then streams as long as its pieces \
      come.",
@@ -558,7 +643,7 @@ pub(super) const FEDERATION_TIMEOUT_MS: Setting = setting(
     "federation.timeout",
     "NRESE_FEDERATION_TIMEOUT_MS",
     Amount(DurationUnit),
-    Unset::Text("30s"),
+    Unset::DurationMs(nrese_store::config::DEFAULT_FEDERATION_TIMEOUT_MS),
     "Per request to an endpoint.",
 );
 
@@ -621,7 +706,7 @@ pub(super) const READER_CORPUS_BYTES: Setting = setting(
     "store.reader_corpus_bytes",
     "NRESE_READER_CORPUS_BYTES",
     Amount(Bytes),
-    Unset::Text("256MiB"),
+    Unset::Bytes(nrese_store::DEFAULT_READER_CORPUS_BYTES as u64),
     "What the corpora a reader search scope keeps, and their lineage, may take within the \
      queries' memory; the least recently used go first (a 1M-document corpus takes about \
      250KB). A repository may set its own.",
@@ -679,7 +764,7 @@ pub(super) const CHECKPOINT_AFTER_WAL_BYTES: Setting = setting(
     "store.checkpoint_after_wal",
     "NRESE_CHECKPOINT_AFTER_WAL_BYTES",
     Amount(Bytes),
-    Unset::Text("256MiB"),
+    Unset::Bytes(nrese_store::config::DEFAULT_CHECKPOINT_AFTER_WAL_BYTES),
     "Write a checkpoint in the background once the write-ahead log has grown by this \
      much since the last.",
 );
@@ -923,7 +1008,7 @@ pub(super) const DL_TIMEOUT_MS: Setting = setting(
     "dl.timeout",
     "NRESE_DL_TIMEOUT_MS",
     Limit(Some(DurationUnit)),
-    Unset::Text("30min"),
+    Unset::DurationMs(nrese_store::dl::config::DEFAULT_DL_TIMEOUT_SECS * 1_000),
     "Under owl2-dl, the time one DL task may take: a commit's consistency check, a \
      query's exact services, a classification (0 or unlimited: none).",
 );
@@ -932,7 +1017,7 @@ pub(super) const DL_MEMORY: Setting = setting(
     "dl.memory",
     "NRESE_DL_MEMORY",
     Limit(Some(Bytes)),
-    Unset::Text("unlimited"),
+    Unset::Unlimited,
     "Under owl2-dl, what one engine run may hold of its own, checked at work \
      boundaries (0 or unlimited: none, and a request's runs draw from its memory \
      envelope, budgets.query_memory).",
@@ -968,7 +1053,7 @@ pub(super) const DL_MAX_NODES: Setting = setting(
     "dl.max_nodes",
     "NRESE_DL_MAX_NODES",
     Limit(None),
-    Unset::Text("unlimited"),
+    Unset::Unlimited,
     "Under owl2-dl, the most nodes one hypertableau run may hold: a deterministic \
      budget for reproducible runs.",
 );
@@ -977,7 +1062,7 @@ pub(super) const DL_MAX_BRANCH_POINTS: Setting = setting(
     "dl.max_branch_points",
     "NRESE_DL_MAX_BRANCH_POINTS",
     Limit(None),
-    Unset::Text("unlimited"),
+    Unset::Unlimited,
     "Under owl2-dl, the most branch points one hypertableau run may open: a \
      deterministic budget; past it the run decides nothing.",
 );
@@ -986,7 +1071,7 @@ pub(super) const DL_MAX_MERGES: Setting = setting(
     "dl.max_merges",
     "NRESE_DL_MAX_MERGES",
     Limit(None),
-    Unset::Text("unlimited"),
+    Unset::Unlimited,
     "Under owl2-dl, the most merges one hypertableau run may make: a deterministic \
      budget.",
 );
@@ -995,7 +1080,7 @@ pub(super) const DL_EXPLANATION_TESTS: Setting = setting(
     "dl.explanation_tests",
     "NRESE_DL_EXPLANATION_TESTS",
     Limit(None),
-    Unset::Text("unlimited"),
+    Unset::Unlimited,
     "Under owl2-dl, the entailment tests one explanation or rejection evidence runs; \
      past them the justification isn't minimal.",
 );
@@ -1004,7 +1089,8 @@ pub(super) const DL_LOWER_BOUND_TIMEOUT_MS: Setting = setting(
     "dl.lower_bound_timeout",
     "NRESE_DL_LOWER_BOUND_TIMEOUT_MS",
     Limit(Some(DurationUnit)),
-    Unset::Text("60s"),
+    // Matches `nrese_dl::classify::Options::default().lower_bound_timeout` (pinned by `defaults_tests`).
+    Unset::DurationMs(60_000),
     "Under owl2-dl, the time a classification's Horn lower bound may take, at most \
      half of what is left: a route threshold, past it the hypertableau decides \
      (0 or unlimited: only the half).",
@@ -1034,7 +1120,7 @@ pub(super) const MAX_QUERY_MEMORY_BYTES: Setting = setting(
     "budgets.query_memory",
     "NRESE_MAX_QUERY_MEMORY_BYTES",
     Amount(BytesOrShare),
-    Unset::Text("4GiB"),
+    Unset::Bytes(crate::policy::DEFAULT_QUERY_MEMORY_BYTES as u64),
     "One query's memory envelope: its intermediate and retained results and, under \
      owl2-dl, its DL work; 0 is unlimited.",
 )
@@ -1092,7 +1178,7 @@ pub(super) const COMPACTION_MEMORY: Setting = setting(
     "budgets.compaction_memory",
     "NRESE_COMPACTION_MEMORY",
     Limit(Some(BytesOrShare)),
-    Unset::Text("unlimited"),
+    Unset::Unlimited,
     "What a merge of index runs may hold beside the run it builds, by a conservative \
      planning bound; below its floor a merge builds one order at a time (0 or \
      unlimited: none).",
@@ -1102,7 +1188,7 @@ pub(super) const QUERY_TIMEOUT_MS: Setting = setting(
     "budgets.query_timeout",
     "NRESE_QUERY_TIMEOUT_MS",
     Amount(DurationUnit),
-    Unset::Text("30s"),
+    Unset::DurationMs(crate::policy::DEFAULT_QUERY_TIMEOUT_MS),
     "A query, until its last result is sent.",
 )
 .with_older(&["policy.timeouts.query_ms"])
@@ -1112,7 +1198,7 @@ pub(super) const UPDATE_TIMEOUT_MS: Setting = setting(
     "budgets.update_timeout",
     "NRESE_UPDATE_TIMEOUT_MS",
     Amount(DurationUnit),
-    Unset::Text("60s"),
+    Unset::DurationMs(crate::policy::DEFAULT_UPDATE_TIMEOUT_MS),
     "A SPARQL update, reasoning included.",
 )
 .with_older(&["policy.timeouts.update_ms"]);
@@ -1121,7 +1207,7 @@ pub(super) const GRAPH_READ_TIMEOUT_MS: Setting = setting(
     "budgets.graph_read_timeout",
     "NRESE_GRAPH_READ_TIMEOUT_MS",
     Amount(DurationUnit),
-    Unset::Text("30s"),
+    Unset::DurationMs(crate::policy::DEFAULT_GRAPH_READ_TIMEOUT_MS),
     "A Graph Store or statements read.",
 )
 .with_older(&["policy.timeouts.graph_read_ms"]);
@@ -1130,7 +1216,7 @@ pub(super) const GRAPH_WRITE_TIMEOUT_MS: Setting = setting(
     "budgets.graph_write_timeout",
     "NRESE_GRAPH_WRITE_TIMEOUT_MS",
     Amount(DurationUnit),
-    Unset::Text("60s"),
+    Unset::DurationMs(crate::policy::DEFAULT_GRAPH_WRITE_TIMEOUT_MS),
     "A Graph Store write.",
 )
 .with_older(&["policy.timeouts.graph_write_ms"]);
@@ -1139,7 +1225,7 @@ pub(super) const MAX_QUERY_BYTES: Setting = setting(
     "budgets.query_text",
     "NRESE_MAX_QUERY_BYTES",
     Amount(Bytes),
-    Unset::Text("1MiB"),
+    Unset::Bytes(crate::policy::DEFAULT_MAX_QUERY_BYTES as u64),
     "The text of a query.",
 )
 .with_older(&["policy.limits.max_query_bytes"]);
@@ -1148,7 +1234,7 @@ pub(super) const MAX_UPDATE_BYTES: Setting = setting(
     "budgets.update_size",
     "NRESE_MAX_UPDATE_BYTES",
     Amount(Bytes),
-    Unset::Text("16MiB"),
+    Unset::Bytes(crate::policy::DEFAULT_MAX_UPDATE_BYTES as u64),
     "A SPARQL update request.",
 )
 .with_older(&["policy.limits.max_update_bytes"]);
@@ -1157,7 +1243,7 @@ pub(super) const MAX_RDF_UPLOAD_BYTES: Setting = setting(
     "budgets.upload_size",
     "NRESE_MAX_RDF_UPLOAD_BYTES",
     Amount(Bytes),
-    Unset::Text("128MiB"),
+    Unset::Bytes(crate::policy::DEFAULT_MAX_RDF_UPLOAD_BYTES as u64),
     "An RDF payload.",
 )
 .with_older(&["policy.limits.max_rdf_upload_bytes"]);
@@ -1856,6 +1942,9 @@ fn property(setting: &Setting) -> Value {
         Unset::Text(text) => Some(json!(text)),
         Unset::Number(number) => Some(json!(number)),
         Unset::Flag(flag) => Some(json!(flag)),
+        Unset::Bytes(bytes) => Some(json!(format_bytes_default(bytes))),
+        Unset::DurationMs(ms) => Some(json!(format_duration_default(ms))),
+        Unset::Unlimited => Some(json!("unlimited")),
         Unset::Optional(_) | Unset::Required(_) | Unset::Computed => None,
     };
     if let Some(default) = default {

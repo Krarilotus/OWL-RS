@@ -19,7 +19,7 @@ pub(super) enum ConfiguredAuthMode {
 }
 
 pub(super) fn parse_auth_config(source: &dyn ConfigSource) -> Result<AuthConfig> {
-    match parse_auth_mode(settings::AUTH_MODE.raw(source).as_deref())? {
+    match parse_auth_mode(source)? {
         ConfiguredAuthMode::None => Ok(AuthConfig::None),
         ConfiguredAuthMode::BearerStatic => Ok(AuthConfig::BearerStatic(StaticBearerConfig {
             read_token: settings::AUTH_READ_TOKEN.raw(source),
@@ -92,19 +92,22 @@ pub(super) fn parse_auth_config(source: &dyn ConfigSource) -> Result<AuthConfig>
     }
 }
 
-pub(super) fn parse_auth_mode(input: Option<&str>) -> Result<ConfiguredAuthMode> {
-    match input
-        .unwrap_or(settings::AUTH_MODE.default_str())
-        .to_ascii_lowercase()
-        .as_str()
-    {
-        "none" => Ok(ConfiguredAuthMode::None),
-        "bearer-static" | "bearer_static" => Ok(ConfiguredAuthMode::BearerStatic),
-        "bearer-jwt" | "bearer_jwt" => Ok(ConfiguredAuthMode::BearerJwt),
-        "mtls" => Ok(ConfiguredAuthMode::Mtls),
-        "oidc-introspection" | "oidc_introspection" => Ok(ConfiguredAuthMode::OidcIntrospection),
-        other => anyhow::bail!("unsupported auth mode: {other}"),
-    }
+pub(super) fn parse_auth_mode(source: &dyn ConfigSource) -> Result<ConfiguredAuthMode> {
+    settings::AUTH_MODE.read_choice_with_aliases(
+        source,
+        &[
+            ConfiguredAuthMode::None,
+            ConfiguredAuthMode::BearerStatic,
+            ConfiguredAuthMode::BearerJwt,
+            ConfiguredAuthMode::Mtls,
+            ConfiguredAuthMode::OidcIntrospection,
+        ],
+        &[
+            ("bearer_static", ConfiguredAuthMode::BearerStatic),
+            ("bearer_jwt", ConfiguredAuthMode::BearerJwt),
+            ("oidc_introspection", ConfiguredAuthMode::OidcIntrospection),
+        ],
+    )
 }
 
 /// Addresses or ranges (comma- or semicolon-separated) from `name`; loopback by default.

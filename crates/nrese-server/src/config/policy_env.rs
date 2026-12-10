@@ -39,8 +39,13 @@ pub(super) fn parse_policy_config(
                 settings::GRAPH_WRITE_TIMEOUT_MS.read_duration_ms(source)?,
             ),
         },
-        sparql_parse_error_profile: parse_sparql_parse_error_profile(
-            settings::SPARQL_PARSE_ERROR_PROFILE.raw(source).as_deref(),
+        sparql_parse_error_profile: settings::SPARQL_PARSE_ERROR_PROFILE.read_choice(
+            source,
+            &[
+                SparqlParseErrorProfile::ProblemJson,
+                SparqlParseErrorProfile::PlainText,
+                SparqlParseErrorProfile::PlainText,
+            ],
         )?,
         expose_operator_ui: settings::ENABLE_OPERATOR_UI.read_bool(source)?,
         expose_metrics: settings::ENABLE_METRICS.read_bool(source)?,
@@ -60,14 +65,6 @@ pub(super) fn parse_policy_config(
             .read_optional_trimmed(source)
             .map(std::path::PathBuf::from),
     })
-}
-
-fn parse_sparql_parse_error_profile(value: Option<&str>) -> Result<SparqlParseErrorProfile> {
-    match value.unwrap_or(settings::SPARQL_PARSE_ERROR_PROFILE.default_str()) {
-        "problem-json" => Ok(SparqlParseErrorProfile::ProblemJson),
-        "plain-text" | "fuseki-plain-text" => Ok(SparqlParseErrorProfile::PlainText),
-        other => anyhow::bail!("invalid SPARQL parse error profile: {other}"),
-    }
 }
 
 #[cfg(test)]

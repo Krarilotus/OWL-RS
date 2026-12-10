@@ -281,8 +281,7 @@ impl ServerConfig {
         let bind_address = bind_address_raw
             .parse()
             .context("failed to parse bind address")?;
-        let deployment_posture =
-            parse_deployment_posture(settings::DEPLOYMENT_POSTURE.raw(source).as_deref())?;
+        let deployment_posture = parse_deployment_posture(source)?;
         // Resolve all memory shares against one reading of the process's capacity.
         let machine = units::machine_memory_bytes();
         let mut store = parse_store_config(source, machine)?;
@@ -332,29 +331,37 @@ fn parse_public_url(value: String) -> Result<String> {
     Ok(url.to_string())
 }
 
-fn parse_deployment_posture(input: Option<&str>) -> Result<DeploymentPosture> {
-    let Some(raw) = input.map(str::trim).filter(|value| !value.is_empty()) else {
+fn parse_deployment_posture(source: &dyn ConfigSource) -> Result<DeploymentPosture> {
+    if settings::DEPLOYMENT_POSTURE
+        .raw(source)
+        .is_none_or(|value| value.trim().is_empty())
+    {
         return Ok(DeploymentPosture::OpenWorkbench);
-    };
-
-    match raw.to_ascii_lowercase().as_str() {
-        "open-workbench" | "open_workbench" | "development" | "dev" => {
-            Ok(DeploymentPosture::OpenWorkbench)
-        }
-        "read-only-demo" | "read_only_demo" | "readonlydemo" | "demo" => {
-            Ok(DeploymentPosture::ReadOnlyDemo)
-        }
-        "internal-authenticated" | "internal_authenticated" | "internal" => {
-            Ok(DeploymentPosture::InternalAuthenticated)
-        }
-        "replacement-grade" | "replacement_grade" | "replacement" => {
-            Ok(DeploymentPosture::ReplacementGrade)
-        }
-        unknown => anyhow::bail!(
-            "unsupported value '{unknown}' in {}",
-            settings::DEPLOYMENT_POSTURE.env
-        ),
     }
+    settings::DEPLOYMENT_POSTURE.read_choice_with_aliases(
+        source,
+        &[
+            DeploymentPosture::OpenWorkbench,
+            DeploymentPosture::ReadOnlyDemo,
+            DeploymentPosture::InternalAuthenticated,
+            DeploymentPosture::ReplacementGrade,
+        ],
+        &[
+            ("open_workbench", DeploymentPosture::OpenWorkbench),
+            ("development", DeploymentPosture::OpenWorkbench),
+            ("dev", DeploymentPosture::OpenWorkbench),
+            ("read_only_demo", DeploymentPosture::ReadOnlyDemo),
+            ("readonlydemo", DeploymentPosture::ReadOnlyDemo),
+            ("demo", DeploymentPosture::ReadOnlyDemo),
+            (
+                "internal_authenticated",
+                DeploymentPosture::InternalAuthenticated,
+            ),
+            ("internal", DeploymentPosture::InternalAuthenticated),
+            ("replacement_grade", DeploymentPosture::ReplacementGrade),
+            ("replacement", DeploymentPosture::ReplacementGrade),
+        ],
+    )
 }
 
 fn resolve_config_path(

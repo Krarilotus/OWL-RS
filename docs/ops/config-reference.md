@@ -393,7 +393,7 @@ A fixed limit comes before every authenticated request: a body of known length u
 
 | Key | Env | Type | Default | Scope | Meaning |
 |---|---|---|---|---|---|
-| <a id="policy.sparql_parse_error_profile"></a>`policy.sparql_parse_error_profile` | `NRESE_SPARQL_PARSE_ERROR_PROFILE` | choice: `problem-json`, `plain-text`, `fuseki-plain-text` (lower case) | `problem-json` | start | How invalid SPARQL syntax is answered |
+| <a id="policy.sparql_parse_error_profile"></a>`policy.sparql_parse_error_profile` | `NRESE_SPARQL_PARSE_ERROR_PROFILE` | choice: `problem-json`, `plain-text`, `fuseki-plain-text` | `problem-json` | start | How invalid SPARQL syntax is answered |
 
 `plain-text` reports invalid SPARQL syntax as a plain-text error instead of a problem document ([example](http-api.md#example-a-sparql-syntax-error)), and the rest of the API keeps problem+json. `fuseki-plain-text` is another name for `plain-text`.
 
@@ -500,7 +500,7 @@ All AI settings are scope start.
 | Key | Env | Type | Default | Meaning |
 |---|---|---|---|---|
 | <a id="ai.enabled"></a>`ai.enabled` | `NRESE_AI_ENABLED` | bool | `false` | Whether suggestions are offered; while `false` the provider is off whatever `ai.provider` says |
-| <a id="ai.provider"></a>`ai.provider` | `NRESE_AI_PROVIDER` | choice: `disabled`, `gemini`, `openrouter` (lower case) | `disabled` | Who makes the suggestions; `gemini` and `openrouter` need their API key (a startup error without it) |
+| <a id="ai.provider"></a>`ai.provider` | `NRESE_AI_PROVIDER` | choice: `disabled`, `gemini`, `openrouter` | `disabled` | Who makes the suggestions; `gemini` and `openrouter` need their API key (a startup error without it) |
 | <a id="ai.model"></a>`ai.model` | `NRESE_AI_MODEL` | text | `gemini-2.5-flash` | The provider's model |
 | <a id="ai.timeout_ms"></a>`ai.timeout_ms` | `NRESE_AI_TIMEOUT_MS` | integer (milliseconds, no unit) | `20000` | Per suggestion request |
 | <a id="ai.max_suggestions"></a>`ai.max_suggestions` | `NRESE_AI_MAX_SUGGESTIONS` | integer | `4` | Suggestions per request |
