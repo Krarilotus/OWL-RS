@@ -1,0 +1,51 @@
+<http://example.com/e1> <http://www.opengis.net/ont/geosparql#sfWithin> "2.5"^^<http://www.w3.org/2001/XMLSchema#decimal> <http://example.com/g0> .
+<http://example.com/e2> <http://www.opengis.net/ont/geosparql#sfContains> "2000-01-02"^^<http://www.w3.org/2001/XMLSchema#date> .
+<http://example.com/e0> <http://example.com/p3> <http://example.com/e4> <http://example.com/g0> .
+<http://example.com/e4> <http://example.com/p3> <http://example.com/e0> <http://example.com/g1> .
+<http://example.com/e4> <http://example.com/p3> "2000-01-03"^^<http://www.w3.org/2001/XMLSchema#date> <http://example.com/g0> .
+<http://example.com/e2> <http://www.opengis.net/ont/geosparql#sfWithin> "s0"@de .
+<http://example.com/e4> <http://www.opengis.net/ont/geosparql#sfContains> <http://example.com/e3> <http://example.com/g1> .
+<http://example.com/e4> <http://www.opengis.net/ont/geosparql#sfWithin> "4.25E0"^^<http://www.w3.org/2001/XMLSchema#double> <http://example.com/g1> .
+<http://example.com/e1> <http://example.com/p3> "01"^^<http://www.w3.org/2001/XMLSchema#integer> .
+<http://example.com/e4> <http://example.com/p2> <http://example.com/e1> <http://example.com/g1> .
+<http://example.com/e1> <http://example.com/p3> "s2"@en <http://example.com/g0> .
+<http://example.com/e4> <http://example.com/p3> <http://example.com/e4> <http://example.com/g0> .
+<http://example.com/e3> <http://www.opengis.net/ont/geosparql#sfWithin> <http://example.com/e5> <http://example.com/g1> .
+<http://example.com/e5> <http://example.com/p2> "2000-01-01+05:30"^^<http://www.w3.org/2001/XMLSchema#date> .
+<http://example.com/e1> <http://example.com/p2> "s1" .
+<http://example.com/e3> <http://example.com/p2> "06"^^<http://www.w3.org/2001/XMLSchema#integer> <http://example.com/g0> .
+<http://example.com/e3> <http://www.opengis.net/ont/geosparql#sfWithin> "05"^^<http://www.w3.org/2001/XMLSchema#integer> <http://example.com/g0> .
+<http://example.com/e0> <http://example.com/p2> "0.25E0"^^<http://www.w3.org/2001/XMLSchema#double> <http://example.com/g0> .
+<http://example.com/e1> <http://www.opengis.net/ont/geosparql#sfContains> <http://example.com/e2> .
+<http://example.com/e2> <http://example.com/p2> "2002-01-01"^^<http://www.w3.org/2001/XMLSchema#date> <http://example.com/g1> .
+<http://example.com/e1> <http://example.com/p3> "3"^^<http://www.w3.org/2001/XMLSchema#integer> .
+<http://example.com/e4> <http://www.opengis.net/ont/geosparql#sfWithin> "4.5"^^<http://www.w3.org/2001/XMLSchema#decimal> .
+<http://example.com/e2> <http://example.com/p3> <http://example.com/e0> .
+<http://example.com/e5> <http://example.com/p3> "2.5"^^<http://www.w3.org/2001/XMLSchema#decimal> <http://example.com/g1> .
+<http://example.com/e1> <http://example.com/p2> <http://example.com/e5> .
+<http://example.com/e0> <http://www.opengis.net/ont/geosparql#sfContains> "02"^^<http://www.w3.org/2001/XMLSchema#integer> .
+<http://example.com/e1> <http://example.com/p2> "s0"@en <http://example.com/g1> .
+<http://example.com/e4> <http://www.opengis.net/ont/geosparql#sfContains> <http://example.com/e2> .
+<http://example.com/e3> <http://www.opengis.net/ont/geosparql#sfContains> <http://example.com/e0> .
+<http://example.com/e3> <http://www.opengis.net/ont/geosparql#sfContains> <http://example.com/e4> <http://example.com/g1> .
+<http://example.com/e4> <http://example.com/p3> "s2" .
+<http://example.com/e3> <http://example.com/p2> "300"^^<http://www.w3.org/2001/XMLSchema#byte> .
+<http://example.com/e3> <http://example.com/p2> "2001-01-01Z"^^<http://www.w3.org/2001/XMLSchema#date> .
+<http://example.com/e5> <http://www.opengis.net/ont/geosparql#sfContains> "1.5"^^<http://www.w3.org/2001/XMLSchema#decimal> <http://example.com/g0> .
+<http://example.com/e2> <http://example.com/p3> "2001-01-01Z"^^<http://www.w3.org/2001/XMLSchema#date> <http://example.com/g0> .
+<http://example.com/e0> <http://example.com/p3> "2.5"^^<http://www.w3.org/2001/XMLSchema#decimal> <http://example.com/g0> .
+<http://example.com/e4> <http://example.com/p3> "2001-01-02-14:00"^^<http://www.w3.org/2001/XMLSchema#date> <http://example.com/g1> .
+<http://example.com/e4> <http://www.opengis.net/ont/geosparql#sfContains> "2002-01-02"^^<http://www.w3.org/2001/XMLSchema#date> .
+<http://example.com/e4> <http://example.com/p3> "04"^^<http://www.w3.org/2001/XMLSchema#integer> <http://example.com/g0> .
+<http://example.com/e4> <http://www.opengis.net/ont/geosparql#sfContains> "2001-01-01Z"^^<http://www.w3.org/2001/XMLSchema#date> .
+<http://example.com/e0> <http://www.opengis.net/ont/geosparql#sfWithin> "2000-01-01+05:30"^^<http://www.w3.org/2001/XMLSchema#date> .
+<http://example.com/e4> <http://www.opengis.net/ont/geosparql#sfWithin> "s1"@en .
+<http://example.com/e1> <http://www.opengis.net/ont/geosparql#sfContains> "06"^^<http://www.w3.org/2001/XMLSchema#integer> .
+<http://example.com/e0> <http://example.com/p3> "300"^^<http://www.w3.org/2001/XMLSchema#byte> <http://example.com/g0> .
+<http://example.com/e1> <http://www.opengis.net/ont/geosparql#sfContains> <http://example.com/e0> .
+<http://example.com/e0> <http://www.opengis.net/ont/geosparql#asWKT> "POLYGON((2 3, 5 3, 5 6, 2 6, 2 3))"^^<http://www.opengis.net/ont/geosparql#wktLiteral> .
+<http://example.com/e1> <http://www.opengis.net/ont/geosparql#asWKT> "POLYGON((0 0, 3 0, 3 3, 0 3, 0 0))"^^<http://www.opengis.net/ont/geosparql#wktLiteral> .
+<http://example.com/e2> <http://www.opengis.net/ont/geosparql#asWKT> "POINT(0.5 0.5)"^^<http://www.opengis.net/ont/geosparql#wktLiteral> .
+<http://example.com/e3> <http://www.opengis.net/ont/geosparql#asWKT> "POINT(2.5 0.5)"^^<http://www.opengis.net/ont/geosparql#wktLiteral> .
+<http://example.com/e4> <http://www.opengis.net/ont/geosparql#asWKT> "POINT(3.5 2.5)"^^<http://www.opengis.net/ont/geosparql#wktLiteral> .
+<http://example.com/e5> <http://www.opengis.net/ont/geosparql#asWKT> "POINT(1.5 1.5)"^^<http://www.opengis.net/ont/geosparql#wktLiteral> .
