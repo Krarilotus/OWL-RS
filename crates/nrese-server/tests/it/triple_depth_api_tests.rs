@@ -247,3 +247,114 @@ async fn an_update_binding_a_term_past_the_limit_is_refused_whole() -> TestResul
     assert!(kept.contains("true"), "the term read is gone: {kept}");
     Ok(())
 }
+
+/// The rows of a TSV answer without its header, sorted.
+fn rows(tsv: &str) -> Vec<&str> {
+    let mut rows: Vec<&str> = tsv.lines().skip(1).collect();
+    rows.sort_unstable();
+    rows
+}
+
+/// A term at the limit is answered with its value: a query that adds no level builds
+/// nothing past the limit, so nothing is refused.
+#[tokio::test]
+async fn a_term_at_the_limit_is_read_with_its_value() -> TestResult {
+    let app = holding_the_bound().await?;
+    let text = "SELECT ?t WHERE { <http://example.com/r> <http://example.com/p> ?t }";
+    let (status, body) = query(&app, "text/tab-separated-values", text).await?;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(rows(&body), [deep(B).as_str()]);
+    Ok(())
+}
+
+/// A term at the limit is compared, and rebuilt from its `SUBJECT`, `PREDICATE` and
+/// `OBJECT`, as any other term: neither adds a level, so nothing is refused.
+#[tokio::test]
+async fn a_term_at_the_limit_is_compared_and_rebuilt() -> TestResult {
+    let app = holding_the_bound().await?;
+    let read = "<http://example.com/r> <http://example.com/p>";
+    let rebuilt = "TRIPLE(SUBJECT(?t), PREDICATE(?t), OBJECT(?t))";
+    let queries = [
+        format!("ASK {{ {read} ?t . {read} ?u FILTER(?t = ?u) }}"),
+        format!("ASK {{ {read} ?t FILTER(sameTerm({rebuilt}, ?t)) }}"),
+        format!("ASK {{ {read} ?t BIND({rebuilt} AS ?u) FILTER(sameTerm(?u, ?t)) }}"),
+    ];
+    for text in &queries {
+        let (status, body) = query(&app, "application/sparql-results+json", text).await?;
+        assert_eq!(status, StatusCode::OK, "{text}: {body}");
+        assert!(body.contains("true"), "{text}: {body}");
+    }
+    Ok(())
+}
+
+/// A triple term pattern matches stored terms and builds none: where the term it would
+/// compose is one level past the limit, no stored term is it, and the query is answered
+/// with its other rows, in a basic graph pattern, an `OPTIONAL` and an `EXISTS` alike.
+#[tokio::test]
+async fn a_pattern_one_level_above_a_term_at_the_limit_matches_nothing() -> TestResult {
+    let app = holding_the_bound().await?;
+    let data = "INSERT DATA { <http://example.com/a> <http://example.com/p> <http://example.com/b> . \
+         <http://example.com/x> <http://example.com/q> \
+         <<( <http://example.com/a> <http://example.com/p> <http://example.com/b> )>> }";
+    let update = [("content-type", "application/sparql-update")];
+    let (status, _, text) = send(
+        &app,
+        Method::POST,
+        "/dataset/update",
+        &update,
+        data.to_owned(),
+    )
+    .await?;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{text}");
+    let read = "?s <http://example.com/p> ?o";
+    let quoted = "?r <http://example.com/q> <<( ?s <http://example.com/p> ?o )>>";
+    let (a, r, x) = (
+        "<http://example.com/a>",
+        "<http://example.com/r>",
+        "<http://example.com/x>",
+    );
+    let cases = [
+        (
+            format!("SELECT ?r WHERE {{ {read} . {quoted} }}"),
+            vec![x.to_owned()],
+        ),
+        (
+            format!("SELECT ?s ?r WHERE {{ {read} OPTIONAL {{ {read} . {quoted} }} }}"),
+            vec![format!("{a}\t{x}"), format!("{r}\t")],
+        ),
+        (
+            format!("SELECT ?s WHERE {{ {read} FILTER EXISTS {{ {read} . {quoted} }} }}"),
+            vec![a.to_owned()],
+        ),
+    ];
+    for (text, expected) in &cases {
+        let (status, body) = query(&app, "text/tab-separated-values", text).await?;
+        assert_eq!(status, StatusCode::OK, "{text}: {body}");
+        assert_eq!(rows(&body), *expected, "{text}");
+    }
+    Ok(())
+}
+
+/// A `CONSTRUCT` template's triple term with a literal subject, or an unbound predicate,
+/// is no RDF triple, and its instance gives no triple (SPARQL 1.1 §16.2) however deep its
+/// object: nothing is built, so nothing is refused, and the template's other triples are
+/// answered.
+#[tokio::test]
+async fn a_template_instance_that_is_no_triple_refuses_nothing() -> TestResult {
+    let app = holding_the_bound().await?;
+    let text = "CONSTRUCT { <http://example.com/r> <http://example.com/seen> ?l . \
+         <http://example.com/r> <http://example.com/q> <<( ?l <http://example.com/p> ?t )>> . \
+         <http://example.com/r> <http://example.com/q> <<( <http://example.com/s> ?none ?t )>> } \
+         WHERE { <http://example.com/r> <http://example.com/p> ?t BIND(\"lit\" AS ?l) }";
+    let (status, body) = query(&app, "application/n-triples", text).await?;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let triples: Vec<&str> = body
+        .lines()
+        .filter(|line| !line.trim().is_empty() && !line.starts_with("VERSION"))
+        .collect();
+    assert_eq!(
+        triples,
+        ["<http://example.com/r> <http://example.com/seen> \"lit\" ."]
+    );
+    Ok(())
+}

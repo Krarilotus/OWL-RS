@@ -750,6 +750,7 @@ mod tests {
     use nrese_rdf::{GraphName, NamedNode, Quad};
     use nrese_sparql_syntax::SparqlParser;
 
+    use crate::results::QueryEvaluationError;
     use crate::{QueryOptions, QueryResults, ResultCache, evaluate_query};
 
     #[test]
@@ -1003,5 +1004,57 @@ mod tests {
             "a part copied {largest} bytes of terms; the cache keeps at most {}",
             cache.capacity() / 4
         );
+    }
+
+    /// A request refused for a triple term past the limit it would build leaves no part of
+    /// its evaluation in the cache: the same request again is refused too, never answered
+    /// from a part that lacks the value or the row.
+    ///
+    /// - Input: a cache admitting all; a store holding `:r :p` with a term 128 levels deep;
+    ///   `TRIPLE()` one level above it, in a `BIND`, and in a filter over a `LIMIT`
+    ///   subquery; each query run twice.
+    /// - Expected: every run refused, naming the term 129 levels deep and the limit of 128.
+    #[test]
+    fn a_request_refused_for_a_term_too_deep_leaves_no_part_cached() {
+        let node = |name: &str| NamedNode::new_unchecked(format!("http://e/{name}"));
+        let mut term = nrese_rdf::Term::from(node("leaf"));
+        for _ in 0..nrese_rdf::MAX_TRIPLE_TERM_DEPTH {
+            term = nrese_rdf::Triple::new(node("s"), node("p"), term).into();
+        }
+        let engine = nrese_engine::Engine::new(Default::default()).unwrap();
+        let mut tx = engine.transaction();
+        let quad = Quad::new(node("r"), node("p"), term, GraphName::DefaultGraph);
+        assert!(tx.insert(quad.as_ref()));
+        tx.commit().unwrap();
+        let options = QueryOptions {
+            result_cache: Some(std::sync::Arc::new(
+                ResultCache::new(1 << 24).admitting_all(),
+            )),
+            ..QueryOptions::default()
+        };
+        let one_more = "TRIPLE(<http://e/s>, <http://e/p>, ?t)";
+        let read = "<http://e/r> <http://e/p> ?t";
+        let queries = [
+            format!("SELECT ?u WHERE {{ {read} BIND({one_more} AS ?u) }}"),
+            format!(
+                "SELECT ?t WHERE {{ {{ SELECT ?t WHERE {{ {read} }} LIMIT 1 }} \
+                 FILTER(isTRIPLE({one_more})) }}"
+            ),
+        ];
+        let refused = nrese_rdf::TermTooDeep {
+            depth: nrese_rdf::MAX_TRIPLE_TERM_DEPTH + 1,
+            limit: nrese_rdf::MAX_TRIPLE_TERM_DEPTH,
+        };
+        for text in &queries {
+            let query = SparqlParser::new().parse_query(text).unwrap();
+            for run in ["first", "second"] {
+                let snapshot = engine.snapshot();
+                let answer = evaluate_query(&snapshot, &query, &options).map(|_| ());
+                assert!(
+                    matches!(answer, Err(QueryEvaluationError::TermTooDeep(r)) if r == refused),
+                    "{run} run of {text}: {answer:?}"
+                );
+            }
+        }
     }
 }
