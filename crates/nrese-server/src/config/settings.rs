@@ -16,7 +16,6 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail};
 use serde_json::{Map, Value, json};
 
-use super::env_names as names;
 use super::env_values;
 use super::source::{ConfigSource, KeyValueSource};
 use super::units;
@@ -109,11 +108,11 @@ pub enum Unset {
 
 /// Formats a byte default into the shortest exact binary-unit string (`4GiB`, `256MiB`, `1MiB`).
 fn format_bytes_default(bytes: u64) -> String {
-    if bytes > 0 && bytes % (1 << 30) == 0 {
+    if bytes > 0 && bytes.is_multiple_of(1 << 30) {
         format!("{}GiB", bytes >> 30)
-    } else if bytes > 0 && bytes % (1 << 20) == 0 {
+    } else if bytes > 0 && bytes.is_multiple_of(1 << 20) {
         format!("{}MiB", bytes >> 20)
-    } else if bytes > 0 && bytes % (1 << 10) == 0 {
+    } else if bytes > 0 && bytes.is_multiple_of(1 << 10) {
         format!("{}KiB", bytes >> 10)
     } else {
         bytes.to_string()
@@ -122,11 +121,11 @@ fn format_bytes_default(bytes: u64) -> String {
 
 /// Formats a millisecond default into the canonical unit string (`500ms`, `30s`, `60s`, `5min`, `1h`).
 fn format_duration_default(ms: u64) -> String {
-    if ms > 0 && ms % 3_600_000 == 0 {
+    if ms > 0 && ms.is_multiple_of(3_600_000) {
         format!("{}h", ms / 3_600_000)
-    } else if ms >= 120_000 && ms % 60_000 == 0 {
+    } else if ms >= 120_000 && ms.is_multiple_of(60_000) {
         format!("{}min", ms / 60_000)
-    } else if ms >= 1_000 && ms % 1_000 == 0 {
+    } else if ms >= 1_000 && ms.is_multiple_of(1_000) {
         format!("{}s", ms / 1_000)
     } else {
         format!("{ms}ms")
@@ -2032,6 +2031,7 @@ mod tests {
         assert!(set("auth.bearer_jwt.issuer").is_ok());
     }
 
+    use super::super::env_names as names;
     use super::*;
 
     #[test]
