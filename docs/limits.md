@@ -127,7 +127,8 @@ come with. What is in is on
   that names the limit, also where the term would only be tested: no answer, and nothing of an
   update applied. A triple term pattern only matches stored terms, so it matches none deeper
   and refuses nothing. Another server's refusal over `SERVICE` follows SERVICE's own rules,
-  `SILENT` included. RDF 1.2 sets no such limit: the refusal is this server's. The SPARQL
+  `SILENT` included. A query or update is refused even where the deeper term is only built for
+  a row a later step drops. RDF 1.2 sets no such limit: the refusal is this server's. The SPARQL
   results readers (XML, TSV, JSON) read a triple term to about 64 levels only: a deeper
   binding returned by another server over `SERVICE` fails the call, and under `SERVICE SILENT`
   its bindings are dropped.
