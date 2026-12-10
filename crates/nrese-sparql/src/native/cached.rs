@@ -1013,9 +1013,10 @@ mod tests {
     /// its evaluation in the cache: the same request again is refused too, never answered
     /// from a part that lacks the value or the row.
     ///
-    /// - Input: a cache admitting all; a store holding `:r :p` with a term 128 levels deep;
-    ///   `TRIPLE()` one level above it, in a `BIND`, and in a filter over a `LIMIT`
-    ///   subquery; each query run twice.
+    /// - Input: a cache admitting all; a store holding `:r :p` with a term 128 levels deep,
+    ///   and `:r :q :p`; `TRIPLE()` one level above it, in a `BIND`, in a filter over a
+    ///   `LIMIT` subquery, and in a filter over two patterns (the joins' prefix); each query
+    ///   run twice.
     /// - Expected: every run refused, naming the term 129 levels deep and the limit of 128.
     #[test]
     fn a_request_refused_for_a_term_too_deep_leaves_no_part_cached() {
@@ -1027,6 +1028,8 @@ mod tests {
         let engine = nrese_engine::Engine::new(Default::default()).unwrap();
         let mut tx = engine.transaction();
         let quad = Quad::new(node("r"), node("p"), term, GraphName::DefaultGraph);
+        assert!(tx.insert(quad.as_ref()));
+        let quad = Quad::new(node("r"), node("q"), node("p"), GraphName::DefaultGraph);
         assert!(tx.insert(quad.as_ref()));
         tx.commit().unwrap();
         let options = QueryOptions {
@@ -1042,6 +1045,10 @@ mod tests {
             format!(
                 "SELECT ?t WHERE {{ {{ SELECT ?t WHERE {{ {read} }} LIMIT 1 }} \
                  FILTER(isTRIPLE({one_more})) }}"
+            ),
+            format!(
+                "SELECT ?t WHERE {{ {read} . <http://e/r> <http://e/q> ?p \
+                 FILTER(isTRIPLE(TRIPLE(<http://e/s>, ?p, ?t))) }}"
             ),
         ];
         let refused = nrese_rdf::TermTooDeep {

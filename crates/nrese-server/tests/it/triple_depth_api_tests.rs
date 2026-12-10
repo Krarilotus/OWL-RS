@@ -208,6 +208,36 @@ async fn a_query_building_a_term_past_the_limit_is_a_bad_request_naming_it() -> 
     Ok(())
 }
 
+/// A filter that would build a term one level past the limit refuses the query whole even
+/// where another disjunct already decides the filter, and whether or not the store holds
+/// the term's subject: `TRIPLE()`'s subject here is an IRI the store doesn't hold.
+#[tokio::test]
+async fn a_build_past_the_limit_is_refused_whatever_else_decides_its_filter() -> TestResult {
+    let app = holding_the_bound().await?;
+    let text = "SELECT ?t WHERE { <http://example.com/r> <http://example.com/p> ?t \
+         FILTER(isTRIPLE(?t) || \
+         isTRIPLE(TRIPLE(<http://example.com/new>, <http://example.com/p>, ?t))) }";
+    let (status, body) = query(&app, "application/sparql-results+json", text).await?;
+    assert!(refused(status, &body), "{status}: {body}");
+    Ok(())
+}
+
+/// `TRIPLE()` whose subject is no IRI or blank node is an error, and its object is never
+/// built (SPARQL 1.2 §17.4.6.1): the value is unbound however deep that object would be,
+/// and nothing is refused.
+#[tokio::test]
+async fn a_triple_with_a_literal_subject_builds_no_object_and_refuses_nothing() -> TestResult {
+    let app = holding_the_bound().await?;
+    let text = format!(
+        "SELECT ?t ?u WHERE {{ <http://example.com/r> <http://example.com/p> ?t \
+         BIND(TRIPLE(0, <http://example.com/p>, {ONE_MORE}) AS ?u) }}"
+    );
+    let (status, body) = query(&app, "text/tab-separated-values", &text).await?;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(rows(&body), [format!("{}\t", deep(B))]);
+    Ok(())
+}
+
 /// A `CONSTRUCT` that would build a term one level past the limit, in its template or by
 /// `TRIPLE()` in `BIND`, is refused whole with the error that names the limit: never
 /// answered with that triple left out.
