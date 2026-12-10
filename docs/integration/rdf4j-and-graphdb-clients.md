@@ -38,5 +38,5 @@ Both read the configuration's `graphdb:ruleset` (`empty`, `rdfs`, `rdfsplus`, `o
 ## Where the differences are written
 
 - **Transactions:** what a transaction over several requests guarantees, and what it doesn't, is in the [RDF4J protocol section](../ops/http-api.md#rdf4j-protocol) and under [storage and transactions](../limits.md#storage-and-transactions).
-- **Errors:** every error body is an `application/problem+json` document ([HTTP interface](../ops/http-api.md)). Clients that check the status, as RDF4J's own client does, need nothing more.
+- **Errors:** an error body is usually an `application/problem+json` document ([HTTP interface](../ops/http-api.md)). A few answer plain text, as RDF4J clients expect: an unsupported transaction isolation level, and SPARQL parse errors under `policy.sparql_parse_error_profile = "plain-text"`. Read the status first, then the body by its `Content-Type`, as RDF4J's own client does.
 - **Export:** an export of all statements includes inferred ones by default, on both servers. Export with `infer=false` for a copy that can be loaded back as it was.
