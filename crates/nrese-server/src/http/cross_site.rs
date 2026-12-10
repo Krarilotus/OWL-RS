@@ -87,6 +87,16 @@ mod tests {
     const PASS: bool = true;
     const REFUSE: bool = false;
 
+    /// A row of the rule's table: the case, the request's method and headers, the
+    /// server's `public_url`, and whether the request passes.
+    type Row = (
+        &'static str,
+        Method,
+        &'static [(&'static str, &'static str)],
+        Option<&'static str>,
+        bool,
+    );
+
     /// Spec (`docs/ops/http-api.md`, GraphDB's repository calls): `GET`, `HEAD` and
     /// `OPTIONS` pass; a request with `Sec-Fetch-Site` passes only as `same-origin` or
     /// `none`; without it, one with `Origin` passes only when that origin's host and port
@@ -96,7 +106,7 @@ mod tests {
     #[test]
     fn the_rule_as_a_table() {
         const PUBLIC: Option<&str> = Some("https://example.org/x");
-        let rows: &[(&str, Method, &[(&str, &str)], Option<&str>, bool)] = &[
+        let rows: &[Row] = &[
             (
                 "GET marked cross-site",
                 Method::GET,
