@@ -1223,12 +1223,16 @@ impl Catalog {
 
     /// The refusal of a creation of `id`, whose name repository `other` takes (`id` itself,
     /// or `id` in another case): [`CatalogError::Exists`] where `other` is `id` and open,
-    /// else [`CatalogError::Conflict`], a state of the server.
+    /// else [`CatalogError::Conflict`], a state of the server. Open only as seen: the
+    /// repository found among those that serve, its store serving. An id found nowhere (a
+    /// failed change moving it to those that can't serve) is no evidence that it serves.
     fn taken_refusal(&self, id: &str, other: &str) -> CatalogError {
         let message = format!("repository '{other}' exists already");
         let open = match id {
             DEFAULT_REPOSITORY => self.default.pipeline.read().store().unavailable().is_none(),
-            id => self.unavailable(id).is_none(),
+            id => self.others.read().get(id).is_some_and(|repository| {
+                repository.pipeline.read().store().unavailable().is_none()
+            }),
         };
         match other == id && open {
             true => CatalogError::Exists(message),
