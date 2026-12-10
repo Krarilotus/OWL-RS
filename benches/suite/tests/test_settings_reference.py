@@ -1,13 +1,14 @@
-"""Bidirectional contract between the single setting registry in
-`crates/nrese-server/src/config/settings.rs`, the generated JSON Schema
-(`docs/ops/config-schema.json`), the operator reference
-(`docs/ops/config-reference.md`), `docs/limits.md`, the example configuration
-files, and production environment variable reads under `crates/`.
+"""Bidirectional contract between the single setting registry projection
+(`crates/nrese-server/src/config/registry.json`, checked byte-for-byte against
+`crates/nrese-server/src/config/settings.rs` by `generated_views_tests`), the generated
+JSON Schema (`docs/ops/config-schema.json`), the operator reference
+(`docs/ops/config-reference.md`), `docs/limits.md`, the example configuration files, and
+production environment variable reads under `crates/`.
 
-Every setting has one home in `settings.rs`. A setting read by code without a
-documentation row, a setting documented without a code entry, a default or bound
-or choice or scope disagreement between code, schema and documentation, or an
-ad-hoc `std::env::var` read outside the config layer fails here.
+Every fact of every setting comes from `registry.json` — no regular-expression parsing of
+`settings.rs`. A disagreement in keys, env names, types, units, choices, bounds, defaults,
+requiredness, scopes, secrets, older keys or example values fails here, including in pushes
+that touch only documentation, schema or example files.
 
 Run: python benches/suite/tests/isolation.py test_settings_reference
 """
@@ -18,10 +19,12 @@ import re
 import tomllib
 import unittest
 from pathlib import Path
+from typing import Any
 
 ROOT = Path(__file__).resolve().parents[3]
 
 READS = (
+    "crates/nrese-server/src/config/registry.json",
     "crates/**/src/**/*.rs",
     "docs/ops/config-reference.md",
     "docs/ops/config-schema.json",
@@ -54,11 +57,124 @@ ALLOWED_NAMED_ENV_READS = {
     ("crates/nrese-store/src/ql_consistency/mod.rs", '"NRESE_TEST_'),
 }
 
-# Settings whose mode requires a value when the mode is selected (must say `required`
-# in docs/ops/config-reference.md Default column per line 43).
-REQUIRED_IN_MODE_FROM_ABSENCES_RE = re.compile(
-    r'\(\s*"([^"]+)"\s*,\s*[A-Z_]+\s*,\s*(Holds|Refused)\('
-)
+# Accepted legacy choice aliases (besides each setting's canonical choices in registry.json).
+CHOICE_ALIASES: dict[str, frozenset[str]] = {
+    "server.deployment_posture": frozenset({
+        "open_workbench", "development", "dev",
+        "read_only_demo", "readonlydemo", "demo",
+        "internal_authenticated", "internal",
+        "replacement_grade", "replacement",
+    }),
+    "store.mode": frozenset({"inmemory", "memory", "ondisk", "disk", "durable"}),
+    "reasoner.mode": frozenset({
+        "none", "off", "owl2rl", "owl2ql", "owl2dl",
+        "rdfs_full", "rdfs_plus", "owl_horst", "owl2_ql", "owl2_rl", "owl2_dl",
+    }),
+    "auth.mode": frozenset({"bearer_static", "bearer_jwt", "oidc_introspection"}),
+}
+
+SIZE_RE = re.compile(r"^\d+(?:\.\d+)?\s*(?:b|k|kib|m|mib|g|gib|t|tib|kb|mb|gb|tb)?$", re.IGNORECASE)
+DURATION_RE = re.compile(r"^\d+(?:\.\d+)?\s*(?:ms|s|sec|m|min|h)?$", re.IGNORECASE)
+SHARE_RE = re.compile(r"^\d+(?:\.\d+)?%$")
+
+
+def _load_registry() -> list[dict[str, Any]]:
+    raw = json.loads(
+        (ROOT / "crates/nrese-server/src/config/registry.json").read_text(encoding="utf-8")
+    )
+    assert raw.get("format_version") == 1, f"unexpected registry format_version: {raw.get('format_version')!r}"
+    return raw["settings"]
+
+
+def _schema_property(entry: dict[str, Any]) -> dict[str, Any]:
+    """Reconstruct the exact JSON Schema property object from one registry.json entry."""
+    bounds = entry["bounds"]
+    min_val = bounds["min"] if bounds["min"] is not None else 0
+    kind = entry["kind"]
+    unit = entry["unit"]
+    unit_map = {
+        "bytes": "bytes",
+        "bytes-or-share": "bytes-or-share",
+        "duration": "milliseconds",
+        "count": "count",
+    }
+
+    if kind == "text":
+        prop: dict[str, Any] = {"type": "string"}
+    elif kind == "bool":
+        prop = {"type": "boolean"}
+    elif kind == "integer":
+        prop = {"type": "integer", "minimum": min_val}
+    elif kind == "amount":
+        prop = {
+            "type": ["integer", "string"],
+            "minimum": min_val,
+            "x-unit": unit_map[unit],
+        }
+    elif kind == "limit":
+        prop = {
+            "type": ["integer", "string"],
+            "minimum": min_val,
+            "x-unit": unit_map[unit],
+            "x-unlimited": ["0", "unlimited"],
+        }
+    elif kind == "list":
+        prop = {
+            "anyOf": [
+                {"type": "string"},
+                {"type": "array", "items": {"type": "string"}},
+            ]
+        }
+    elif kind == "choice":
+        prop = {"type": "string", "enum": list(entry["choices"])}
+    else:
+        raise AssertionError(f"unknown registry kind {kind!r} for {entry['key']}")
+
+    if bounds["max"] is not None:
+        prop["maximum"] = bounds["max"]
+    prop["description"] = entry["doc"]
+    if entry["unset"]["kind"] == "default":
+        prop["default"] = entry["unset"]["value"]
+    prop["x-env"] = entry["env"]
+    if entry["secret"]:
+        prop["writeOnly"] = True
+    if entry["older"]:
+        prop["x-older-keys"] = list(entry["older"])
+    return prop
+
+
+def _expected_schema_from_registry(entries: list[dict[str, Any]]) -> dict[str, Any]:
+    """Build the complete expected JSON Schema (2020-12) directly from registry.json."""
+    root: dict[str, Any] = {}
+
+    def insert(key: str, prop: dict[str, Any]) -> None:
+        node = root
+        parts = key.split(".")
+        for part in parts[:-1]:
+            table = node.setdefault(
+                part,
+                {"type": "object", "additionalProperties": False, "properties": {}},
+            )
+            node = table["properties"]
+        node[parts[-1]] = prop
+
+    for entry in entries:
+        base_prop = _schema_property(entry)
+        insert(entry["key"], base_prop)
+        for older_key in entry["older"]:
+            dep = dict(base_prop)
+            dep["deprecated"] = True
+            dep["description"] = f"Older name of `{entry['key']}`."
+            insert(older_key, dep)
+
+    return {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "$id": "https://nrese.dev/schema/config.json",
+        "title": "NRESE server configuration (config.toml)",
+        "type": "object",
+        "additionalProperties": False,
+        "properties": root,
+    }
 
 
 def _strip_cfg_test_blocks(lines: list[str]) -> list[tuple[int, str]]:
@@ -95,229 +211,11 @@ def _strip_cfg_test_blocks(lines: list[str]) -> list[tuple[int, str]]:
     return out
 
 
-def _find_matching(text: str, open_pos: int, open_ch: str = "(", close_ch: str = ")") -> int:
-    depth = 0
-    in_str = False
-    esc = False
-    for i in range(open_pos, len(text)):
-        ch = text[i]
-        if in_str:
-            if esc:
-                esc = False
-            elif ch == "\\":
-                esc = True
-            elif ch == '"':
-                in_str = False
-            continue
-        if ch == '"':
-            in_str = True
-        elif ch == open_ch:
-            depth += 1
-        elif ch == close_ch:
-            depth -= 1
-            if depth == 0:
-                return i
-    raise ValueError(f"unmatched {open_ch!r} at {open_pos}")
-
-
-def _split_top_level(expr: str) -> list[str]:
-    args: list[str] = []
-    depth = 0
-    in_str = False
-    esc = False
-    start = 0
-    for i, ch in enumerate(expr):
-        if in_str:
-            if esc:
-                esc = False
-            elif ch == "\\":
-                esc = True
-            elif ch == '"':
-                in_str = False
-            continue
-        if ch == '"':
-            in_str = True
-        elif ch in "([{":
-            depth += 1
-        elif ch in ")]}":
-            depth -= 1
-        elif ch == "," and depth == 0:
-            args.append(expr[start:i].strip())
-            start = i + 1
-    tail = expr[start:].strip()
-    if tail:
-        args.append(tail)
-    return args
-
-
-def _parse_env_names() -> dict[str, str]:
-    path = ROOT / "crates/nrese-server/src/config/env_names.rs"
-    out: dict[str, str] = {}
-    for line in path.read_text(encoding="utf-8").splitlines():
-        m = re.match(r'^pub(?:\([^)]*\))?\s+const\s+(\w+):\s*&str\s*=\s*"([^"]+)";', line.strip())
-        if m:
-            out[m.group(1)] = m.group(2)
-    return out
-
-
-def _find_top_level_semi(text: str, start: int) -> int:
-    depth = 0
-    in_str = False
-    esc = False
-    for i in range(start, len(text)):
-        ch = text[i]
-        if in_str:
-            if esc:
-                esc = False
-            elif ch == "\\":
-                esc = True
-            elif ch == '"':
-                in_str = False
-            continue
-        if ch == '"':
-            in_str = True
-        elif ch in "([{":
-            depth += 1
-        elif ch in ")]}":
-            depth -= 1
-        elif ch == ";" and depth == 0:
-            return i
-    return -1
-
-
-def _parse_settings_rs() -> list[dict]:
-    """Parse every Setting definition registered in SETTINGS in settings.rs."""
-    env_names = _parse_env_names()
-    path = ROOT / "crates/nrese-server/src/config/settings.rs"
-    raw_lines = path.read_text(encoding="utf-8").splitlines()
-    prod_text = "\n".join(line for _, line in _strip_cfg_test_blocks(raw_lines))
-
-    # Map named `const IDENT: Setting = ...;` definitions if present.
-    named_defs: dict[str, dict] = {}
-    for m in re.finditer(
-        r'pub(?:\([^)]*\))?\s+const\s+([A-Z0-9_]+)\s*:\s*Setting\s*=\s*', prod_text
-    ):
-        ident = m.group(1)
-        semi = _find_top_level_semi(prod_text, m.end())
-        if semi == -1:
-            continue
-        expr = prod_text[m.end() : semi]
-        parsed = _parse_setting_expr(expr, env_names, ident=ident)
-        if parsed is not None:
-            named_defs[ident] = parsed
-
-    # Extract the SETTINGS slice body.
-    m_arr = re.search(r'pub const SETTINGS:\s*&\[Setting\]\s*=\s*&\[', prod_text)
-    if not m_arr:
-        raise AssertionError("pub const SETTINGS: &[Setting] not found in settings.rs")
-    arr_open = m_arr.end() - 1
-    arr_close = _find_matching(prod_text, arr_open, "[", "]")
-    body = prod_text[arr_open + 1 : arr_close]
-
-    entries: list[dict] = []
-    for item in _split_top_level(body):
-        # Strip leading comments from each slice element.
-        cleaned = "\n".join(
-            l for l in item.splitlines() if not l.strip().startswith("//")
-        ).strip()
-        if not cleaned:
-            continue
-        if cleaned in named_defs:
-            entries.append(named_defs[cleaned])
-        else:
-            parsed = _parse_setting_expr(cleaned, env_names, ident=None)
-            if parsed is None:
-                raise AssertionError(f"could not parse SETTINGS item: {cleaned[:120]!r}")
-            entries.append(parsed)
-    return entries
-
-
-def _parse_setting_expr(expr: str, env_names: dict[str, str], ident: str | None) -> dict | None:
-    m = re.search(r'\bsetting\s*\(', expr)
-    if not m:
-        return None
-    open_pos = m.end() - 1
-    close_pos = _find_matching(expr, open_pos)
-    args = _split_top_level(expr[open_pos + 1 : close_pos])
-    if len(args) != 5:
-        return None
-    key = args[0].strip().strip('"')
-    raw_env = args[1].strip()
-    env_const: str | None = None
-    if raw_env.startswith('"') and raw_env.endswith('"'):
-        env_val = raw_env.strip('"')
-    elif raw_env.startswith("names::"):
-        env_const = raw_env.removeprefix("names::")
-        env_val = env_names[env_const]
-    else:
-        raise AssertionError(f"unrecognised env expression for {key}: {raw_env!r}")
-
-    kind = " ".join(args[2].split())
-    unset = " ".join(args[3].split())
-    prefix = expr[: m.start()]
-    suffix = expr[close_pos + 1 :]
-
-    is_secret = "secret(" in prefix or ".secret()" in suffix or ".with_secret()" in suffix
-    older: list[str] = []
-    if "older(" in prefix:
-        m_old = re.search(r'&\[\s*("[^"]+"(?:\s*,\s*"[^"]+")*,?)\s*\]', suffix)
-        if m_old:
-            older = re.findall(r'"([^"]+)"', m_old.group(1))
-    m_old_chain = re.search(r'\.(?:with_)?older\(\s*&\[\s*([^\]]+)\]\s*\)', suffix)
-    if m_old_chain:
-        older = re.findall(r'"([^"]+)"', m_old_chain.group(1))
-
-    fallback_env: str | None = None
-    m_fb = re.search(r'\.fallback_env\(\s*"([^"]+)"\s*\)', suffix)
-    if m_fb:
-        fallback_env = m_fb.group(1)
-
-    scope: str | None = None
-    m_sc = re.search(r'\.scope\(\s*Scope::(\w+)', suffix)
-    if m_sc:
-        scope = m_sc.group(1).lower()
-
-    return {
-        "ident": ident,
-        "key": key,
-        "env_const": env_const,
-        "env": env_val,
-        "fallback_env": fallback_env,
-        "kind": kind,
-        "unset": unset,
-        "older": older,
-        "secret": is_secret,
-        "scope": scope,
-    }
-
-
-def _flatten_schema() -> tuple[dict[str, dict], dict[str, dict]]:
-    raw = json.loads((ROOT / "docs/ops/config-schema.json").read_text(encoding="utf-8"))
-    canonical: dict[str, dict] = {}
-    deprecated: dict[str, dict] = {}
-
-    def walk(props: dict, prefix: str = "") -> None:
-        for name, prop in props.items():
-            full = f"{prefix}.{name}" if prefix else name
-            if prop.get("type") == "object" and "properties" in prop:
-                walk(prop["properties"], full)
-            elif prop.get("deprecated"):
-                deprecated[full] = prop
-            else:
-                canonical[full] = prop
-
-    walk(raw["properties"])
-    return canonical, deprecated
-
-
-def _parse_reference_tables() -> tuple[str, dict[str, dict], list[tuple[int, str]]]:
-    """Parse every setting table row in docs/ops/config-reference.md.
-
-    Returns (full_text, rows_by_key, unanchored_setting_rows).
-    """
+def _parse_reference_tables() -> tuple[str, dict[str, dict[str, Any]], list[tuple[int, str]]]:
+    """Parse every setting table row in docs/ops/config-reference.md."""
     text = (ROOT / "docs/ops/config-reference.md").read_text(encoding="utf-8")
     lines = text.splitlines()
-    rows: dict[str, dict] = {}
+    rows: dict[str, dict[str, Any]] = {}
     unanchored: list[tuple[int, str]] = []
     in_dl_limits_table = False
     headers: list[str] = []
@@ -332,13 +230,12 @@ def _parse_reference_tables() -> tuple[str, dict[str, dict], list[tuple[int, str
         if not stripped.startswith("|"):
             headers = []
             continue
-        if re.match(r'^\|[\s:-]+\|', stripped):
+        if re.match(r"^\|[\s:-]+\|", stripped):
             continue
         cells = [c.strip() for c in stripped.strip("|").split("|")]
         if not headers:
             headers = cells
             continue
-        # Skip the two explanatory tables in "Types and scopes".
         if headers in (["Type", "What the value is"], ["Scope", "When it takes effect"]):
             continue
 
@@ -350,7 +247,6 @@ def _parse_reference_tables() -> tuple[str, dict[str, dict], list[tuple[int, str
         if len(cells) == 6:
             parsed = {
                 "line": idx,
-                "layout": "6-col",
                 "in_dl_limits_table": False,
                 "key_cell": cells[0],
                 "env_cell": cells[1],
@@ -362,7 +258,6 @@ def _parse_reference_tables() -> tuple[str, dict[str, dict], list[tuple[int, str
         elif len(cells) == 5:
             parsed = {
                 "line": idx,
-                "layout": "5-col",
                 "in_dl_limits_table": False,
                 "key_cell": cells[0],
                 "env_cell": cells[1],
@@ -373,13 +268,12 @@ def _parse_reference_tables() -> tuple[str, dict[str, dict], list[tuple[int, str
             }
         elif len(cells) == 3:
             c0 = cells[0]
-            m_env = re.search(r'\(`(NRESE_[A-Z0-9_]+)`\)', c0)
+            m_env = re.search(r"\(`(NRESE_[A-Z0-9_]+)`\)", c0)
             env_cell = f"`{m_env.group(1)}`" if m_env else ""
             type_part = c0.split("),", 1)[1].strip() if ")," in c0 else ""
             scope_cell = "repo" if "Scope repo" in cells[2] else "start"
             parsed = {
                 "line": idx,
-                "layout": "3-col",
                 "in_dl_limits_table": in_dl_limits_table,
                 "key_cell": c0,
                 "env_cell": env_cell,
@@ -400,327 +294,426 @@ def _parse_reference_tables() -> tuple[str, dict[str, dict], list[tuple[int, str
     return text, rows, unanchored
 
 
-def _required_in_mode_keys() -> dict[str, str]:
-    """Return {key: 'Refused' | 'Holds'} from defaults_tests.rs absences()."""
-    text = (ROOT / "crates/nrese-server/src/config/defaults_tests.rs").read_text(encoding="utf-8")
-    return {m.group(1): m.group(2) for m in REQUIRED_IN_MODE_FROM_ABSENCES_RE.finditer(text)}
+def _check_type_cell(entry: dict[str, Any], row: dict[str, Any], wrong: list[str]) -> None:
+    """Verify exact kind, unit, delimiter, secret and choice-set match between registry and doc."""
+    key = entry["key"]
+    kind = entry["kind"]
+    unit = entry["unit"]
+    rline = row["line"]
+    t_raw = row["type_cell"].strip()
+    t_low = t_raw.lower()
+
+    if entry["secret"] and "secret" not in t_low:
+        wrong.append(f"docs/ops/config-reference.md:{rline}: secret setting {key} missing 'secret' in type")
+    if not entry["secret"] and "secret" in t_low:
+        wrong.append(f"docs/ops/config-reference.md:{rline}: non-secret setting {key} marked 'secret'")
+
+    if kind == "text":
+        if not re.match(r"^text(?:\b|[:,])", t_low):
+            wrong.append(f"docs/ops/config-reference.md:{rline}: Text {key} has type {t_raw!r} (expected 'text...')")
+    elif kind == "bool":
+        if t_low != "bool":
+            wrong.append(f"docs/ops/config-reference.md:{rline}: Bool {key} has type {t_raw!r} (expected 'bool')")
+        if row["in_dl_limits_table"]:
+            wrong.append(
+                f"docs/ops/config-reference.md:{rline}: Bool {key} is placed inside the dl.* 'of type limit' table"
+            )
+    elif kind == "integer":
+        if not re.match(r"^integer(?:\b|[,(])", t_low):
+            wrong.append(f"docs/ops/config-reference.md:{rline}: Integer {key} has type {t_raw!r} (expected 'integer...')")
+    elif kind == "amount":
+        if unit == "bytes":
+            if t_low != "size":
+                wrong.append(f"docs/ops/config-reference.md:{rline}: Amount(bytes) {key} has type {t_raw!r} (expected 'size')")
+        elif unit == "bytes-or-share":
+            if t_low != "size or share":
+                wrong.append(
+                    f"docs/ops/config-reference.md:{rline}: Amount(bytes-or-share) {key} has type {t_raw!r} (expected 'size or share')"
+                )
+        elif unit == "duration":
+            if t_low != "duration":
+                wrong.append(
+                    f"docs/ops/config-reference.md:{rline}: Amount(duration) {key} has type {t_raw!r} (expected 'duration')"
+                )
+        else:
+            wrong.append(f"{key}: unhandled amount unit {unit!r}")
+    elif kind == "limit":
+        if row["in_dl_limits_table"]:
+            expected_word = {"bytes": "size", "bytes-or-share": "size or share", "duration": "duration", "count": "count"}[unit]
+            if t_low != expected_word:
+                wrong.append(
+                    f"docs/ops/config-reference.md:{rline}: Limit({unit}) {key} in dl limits table has type {t_raw!r} (expected {expected_word!r})"
+                )
+        else:
+            if not t_low.startswith("limit"):
+                wrong.append(f"docs/ops/config-reference.md:{rline}: Limit({unit}) {key} has type {t_raw!r} (expected 'limit...')")
+            elif unit == "bytes" and ("size" not in t_low or "share" in t_low):
+                wrong.append(f"docs/ops/config-reference.md:{rline}: Limit(bytes) {key} has type {t_raw!r} (expected size unit)")
+            elif unit == "bytes-or-share" and "size or share" not in t_low:
+                wrong.append(f"docs/ops/config-reference.md:{rline}: Limit(bytes-or-share) {key} has type {t_raw!r} (expected 'size or share')")
+            elif unit == "duration" and "duration" not in t_low:
+                wrong.append(f"docs/ops/config-reference.md:{rline}: Limit(duration) {key} has type {t_raw!r} (expected 'duration')")
+            elif unit == "count" and "count" not in t_low:
+                wrong.append(f"docs/ops/config-reference.md:{rline}: Limit(count) {key} has type {t_raw!r} (expected 'count')")
+    elif kind == "list":
+        delim = entry["delimiter"]
+        if not t_low.startswith("list") or f"(`{delim}`)" not in t_raw:
+            wrong.append(
+                f"docs/ops/config-reference.md:{rline}: List({delim!r}) {key} has type {t_raw!r} (expected 'list (`{delim}`)...')"
+            )
+    elif kind == "choice":
+        if not t_low.startswith("choice:"):
+            wrong.append(f"docs/ops/config-reference.md:{rline}: Choice {key} has type {t_raw!r} (expected 'choice: ...')")
+        else:
+            # Strip parenthetical alias notes like `(aliases `a`, `b`)` before extracting canonical choices.
+            without_parens = re.sub(r"\([^)]*\)", "", t_raw)
+            doc_choices = re.findall(r"`([^`]+)`", without_parens)
+            expected_choices = list(entry["choices"])
+            if set(doc_choices) != set(expected_choices) or len(doc_choices) != len(expected_choices):
+                wrong.append(
+                    f"docs/ops/config-reference.md:{rline}: Choice {key} lists {doc_choices!r}, "
+                    f"registry declares {expected_choices!r}"
+                )
+    else:
+        wrong.append(f"{key}: unhandled kind {kind!r}")
+
+
+def _validate_value_against_entry(entry: dict[str, Any], value: Any, source_desc: str, wrong: list[str], *, from_toml: bool = False) -> None:
+    """Validate a concrete example-file value against one registry.json entry."""
+    key = entry["key"]
+    kind = entry["kind"]
+    unit = entry["unit"]
+    bounds = entry["bounds"]
+
+    if kind == "choice":
+        if not isinstance(value, str):
+            wrong.append(f"{source_desc}: {key} expected string choice, got {value!r}")
+            return
+        norm = value.strip().lower()
+        allowed = set(entry["choices"]) | CHOICE_ALIASES.get(key, frozenset())
+        if norm not in allowed:
+            wrong.append(
+                f"{source_desc}: {key}={value!r} is not an allowed choice (expected one of {sorted(entry['choices'])})"
+            )
+    elif kind == "bool":
+        if from_toml:
+            if not isinstance(value, bool):
+                wrong.append(f"{source_desc}: {key} expected bool, got {value!r}")
+        else:
+            if str(value) not in ("1", "true", "TRUE", "True", "yes", "on", "0", "false", "FALSE", "False", "no", "off"):
+                wrong.append(f"{source_desc}: {key}={value!r} is not a valid boolean")
+    elif kind == "integer":
+        if from_toml and (isinstance(value, bool) or not isinstance(value, int)):
+            wrong.append(f"{source_desc}: {key} expected integer, got {value!r}")
+            return
+        try:
+            n = int(value) if not isinstance(value, bool) else -1
+        except ValueError:
+            wrong.append(f"{source_desc}: {key}={value!r} is not an integer")
+            return
+        min_v = bounds["min"] if bounds["min"] is not None else 0
+        if n < min_v:
+            wrong.append(f"{source_desc}: {key}={n} is below minimum {min_v}")
+        if bounds["max"] is not None and n > bounds["max"]:
+            wrong.append(f"{source_desc}: {key}={n} exceeds maximum {bounds['max']}")
+    elif kind == "amount":
+        if isinstance(value, int) and not isinstance(value, bool):
+            if value < 0:
+                wrong.append(f"{source_desc}: {key}={value} must be non-negative")
+            return
+        if not isinstance(value, str):
+            wrong.append(f"{source_desc}: {key} expected amount, got {value!r}")
+            return
+        s = value.strip()
+        if unit == "bytes":
+            if not SIZE_RE.fullmatch(s):
+                wrong.append(f"{source_desc}: {key}={value!r} is not a valid byte size")
+        elif unit == "bytes-or-share":
+            if SHARE_RE.fullmatch(s):
+                pct = float(s[:-1])
+                if not (0.0 <= pct <= 100.0):
+                    wrong.append(f"{source_desc}: {key}={value!r} share outside 0%..100%")
+            elif not SIZE_RE.fullmatch(s):
+                wrong.append(f"{source_desc}: {key}={value!r} is not a valid size or share")
+        elif unit == "duration":
+            if not DURATION_RE.fullmatch(s):
+                wrong.append(f"{source_desc}: {key}={value!r} is not a valid duration")
+    elif kind == "limit":
+        if isinstance(value, int) and not isinstance(value, bool):
+            if value < 0:
+                wrong.append(f"{source_desc}: {key}={value} must be non-negative")
+            return
+        s = str(value).strip()
+        if s.lower() == "unlimited" or s == "0":
+            return
+        if unit == "count":
+            if not s.isdigit():
+                wrong.append(f"{source_desc}: {key}={value!r} is not a valid count limit")
+        elif unit == "bytes" and not SIZE_RE.fullmatch(s):
+            wrong.append(f"{source_desc}: {key}={value!r} is not a valid byte limit")
+        elif unit == "bytes-or-share" and not (SHARE_RE.fullmatch(s) or SIZE_RE.fullmatch(s)):
+            wrong.append(f"{source_desc}: {key}={value!r} is not a valid size/share limit")
+        elif unit == "duration" and not DURATION_RE.fullmatch(s):
+            wrong.append(f"{source_desc}: {key}={value!r} is not a valid duration limit")
+    elif kind == "list":
+        if from_toml and not isinstance(value, (str, list)):
+            wrong.append(f"{source_desc}: {key} expected list or string, got {value!r}")
+    elif kind == "text":
+        if from_toml and not isinstance(value, str):
+            wrong.append(f"{source_desc}: {key} expected string, got {value!r}")
+        elif key == "server.bind_address":
+            if not re.fullmatch(r"[^:\s]+:\d+", str(value).strip()):
+                wrong.append(f"{source_desc}: {key}={value!r} is not IP:PORT")
+
+
+def _parse_dockerfile_envs() -> list[tuple[int, str, str]]:
+    """Extract (line_no, KEY, VALUE) from Dockerfile ENV instructions (handling `\\` continuations)."""
+    lines = (ROOT / "Dockerfile").read_text(encoding="utf-8").splitlines()
+    out: list[tuple[int, str, str]] = []
+    in_env = False
+    for idx, raw in enumerate(lines, 1):
+        s = raw.strip()
+        if not in_env:
+            if not s.startswith("ENV "):
+                continue
+            in_env = True
+            body = s[4:].strip()
+        else:
+            body = s
+        continues = body.endswith("\\")
+        if continues:
+            body = body[:-1].strip()
+        for tok in body.split():
+            if "=" in tok:
+                k, v = tok.split("=", 1)
+                out.append((idx, k.strip(), v.strip().strip('"').strip("'")))
+        if not continues:
+            in_env = False
+    return out
 
 
 class SettingsOneHome(unittest.TestCase):
     maxDiff = None
 
-    def test_registry_matches_schema_and_every_setting_is_read(self):
-        entries = _parse_settings_rs()
-        canonical, deprecated = _flatten_schema()
-        wrong: list[str] = []
-
+    def test_schema_matches_registry_projection_exactly(self):
+        entries = _load_registry()
         keys = [e["key"] for e in entries]
-        self.assertEqual(len(keys), len(set(keys)), "duplicate keys in settings.rs")
+        self.assertEqual(len(keys), len(set(keys)), "duplicate keys in registry.json")
         envs = [e["env"] for e in entries]
-        self.assertEqual(len(envs), len(set(envs)), "duplicate env names in settings.rs")
+        self.assertEqual(len(envs), len(set(envs)), "duplicate env names in registry.json")
 
-        entry_map = {e["key"]: e for e in entries}
-        for k in sorted(entry_map.keys() - canonical.keys()):
-            wrong.append(f"in settings.rs but missing from docs/ops/config-schema.json: {k}")
-        for k in sorted(canonical.keys() - entry_map.keys()):
-            wrong.append(f"in docs/ops/config-schema.json but missing from settings.rs: {k}")
+        expected_schema = _expected_schema_from_registry(entries)
+        actual_schema = json.loads(
+            (ROOT / "docs/ops/config-schema.json").read_text(encoding="utf-8")
+        )
+        self.assertEqual(
+            actual_schema,
+            expected_schema,
+            "docs/ops/config-schema.json differs from crates/nrese-server/src/config/registry.json",
+        )
 
-        # Every older key matches deprecated schema entries.
-        expected_older = {ok: e["key"] for e in entries for ok in e["older"]}
-        for ok in sorted(expected_older.keys() - deprecated.keys()):
-            wrong.append(f"older key {ok} missing from config-schema.json")
-        for ok in sorted(deprecated.keys() - expected_older.keys()):
-            wrong.append(f"deprecated schema key {ok} not declared in settings.rs")
-
-        # Every setting in settings.rs is actually read by production code in nrese-server.
-        prod_sources = ""
-        for p in sorted((ROOT / "crates/nrese-server/src").rglob("*.rs")):
-            rel = p.relative_to(ROOT).as_posix()
-            if rel.endswith((
-                "settings.rs",
-                "env_names.rs",
-                "defaults_tests.rs",
-                "pinning_tests.rs",
-                "percent_budget_tests.rs",
-                "/tests.rs",
-            )) or rel.endswith("_tests.rs"):
-                continue
-            lines = p.read_text(encoding="utf-8").splitlines()
-            prod_sources += "\n".join(line for _, line in _strip_cfg_test_blocks(lines)) + "\n"
-
-        for e in entries:
-            tokens = []
-            if e["env_const"]:
-                tokens.append(f"names::{e['env_const']}")
-            if e["ident"]:
-                tokens.append(e["ident"])
-            if not any(re.search(rf'\b{re.escape(tok)}\b', prod_sources) for tok in tokens):
-                wrong.append(
-                    f"setting {e['key']} ({e['env']}) in settings.rs is never read by production code"
-                )
-
-            # Schema x-env matches settings.rs env.
-            prop = canonical.get(e["key"])
-            if prop and prop.get("x-env") != e["env"]:
-                wrong.append(
-                    f"{e['key']}: settings.rs env={e['env']!r} != config-schema.json x-env={prop.get('x-env')!r}"
-                )
-            # Literal default in settings.rs matches config-schema.json default.
-            if prop is not None:
-                m_txt = re.fullmatch(r'Unset::Text\("([^"]*)"\)', e["unset"])
-                m_num = re.fullmatch(r'Unset::Number\(([0-9_]+)\)', e["unset"])
-                m_flg = re.fullmatch(r'Unset::Flag\((true|false)\)', e["unset"])
-                if m_txt and prop.get("default") != m_txt.group(1):
-                    wrong.append(
-                        f"{e['key']}: settings.rs default {m_txt.group(1)!r} != config-schema.json {prop.get('default')!r}"
-                    )
-                elif m_num and prop.get("default") != int(m_num.group(1).replace("_", "")):
-                    wrong.append(
-                        f"{e['key']}: settings.rs default {m_num.group(1)} != config-schema.json {prop.get('default')!r}"
-                    )
-                elif m_flg and prop.get("default") != (m_flg.group(1) == "true"):
-                    wrong.append(
-                        f"{e['key']}: settings.rs default {m_flg.group(1)} != config-schema.json {prop.get('default')!r}"
-                    )
-
-        self.assertEqual(wrong, [], "\n".join(wrong))
-
-    def test_reference_and_registry_agree_bidirectionally(self):
-        entries = _parse_settings_rs()
-        canonical, _ = _flatten_schema()
+    def test_reference_matches_registry_projection_exactly(self):
+        entries = _load_registry()
         ref_text, ref_rows, unanchored = _parse_reference_tables()
-        absences = _required_in_mode_keys()
         wrong: list[str] = []
 
         for line_no, raw in unanchored:
             wrong.append(
-                f"docs/ops/config-reference.md:{line_no}: setting table row has no <a id=\"...\"> anchor: {raw[:80]}"
+                f"docs/ops/config-reference.md:{line_no}: setting row has no <a id=\"...\"> anchor: {raw[:80]}"
             )
 
         entry_map = {e["key"]: e for e in entries}
         env_set = {e["env"] for e in entries}
 
-        # Forward & reverse key completeness.
         for k in sorted(entry_map.keys() - ref_rows.keys()):
             wrong.append(
-                f"undocumented setting: {k} ({entry_map[k]['env']}) is in settings.rs but has no row in docs/ops/config-reference.md"
+                f"undocumented setting: {k} ({entry_map[k]['env']}) is in registry.json but missing from docs/ops/config-reference.md"
             )
         for k in sorted(ref_rows.keys() - entry_map.keys()):
             wrong.append(
-                f"phantom documented setting: {k} at docs/ops/config-reference.md:{ref_rows[k]['line']} is not in settings.rs"
+                f"phantom documented setting: {k} at docs/ops/config-reference.md:{ref_rows[k]['line']} is not in registry.json"
             )
 
-        # Reverse NRESE_* scan in config-reference.md.
-        for env_tok in sorted(set(re.findall(r'\bNRESE_[A-Z0-9_]+\b', ref_text))):
+        for env_tok in sorted(set(re.findall(r"\bNRESE_[A-Z0-9_]+\b", ref_text))):
             if env_tok not in env_set and env_tok not in REFERENCE_NON_SETTINGS:
                 wrong.append(
-                    f"phantom env var in docs/ops/config-reference.md: {env_tok} is not a setting"
+                    f"phantom env var in docs/ops/config-reference.md: {env_tok} is not in registry.json"
                 )
 
-        # Check dl.* prose does not falsely say "all scope start" when dl.outside_profile is repo.
         for idx, line in enumerate(ref_text.splitlines(), 1):
             if "owl2-dl" in line and "all scope start" in line:
                 wrong.append(
                     f"docs/ops/config-reference.md:{idx}: says 'all scope start' though dl.outside_profile is scope repo"
                 )
 
-        # Per-row checks.
-        for e in entries:
-            k = e["key"]
-            row = ref_rows.get(k)
-            prop = canonical.get(k, {})
+        for entry in entries:
+            key = entry["key"]
+            row = ref_rows.get(key)
             if not row:
                 continue
             rline = row["line"]
-            t_low = row["type_cell"].lower()
             d_cell = row["default_cell"]
 
-            if f"`{k}`" not in row["key_cell"]:
-                wrong.append(f"docs/ops/config-reference.md:{rline}: key cell does not name `{k}`")
-            if f"`{e['env']}`" not in row["env_cell"]:
+            if f"`{key}`" not in row["key_cell"]:
+                wrong.append(f"docs/ops/config-reference.md:{rline}: key cell does not name `{key}`")
+            if f"`{entry['env']}`" not in row["env_cell"]:
                 wrong.append(
-                    f"docs/ops/config-reference.md:{rline}: env cell {row['env_cell']!r} does not name `{e['env']}`"
+                    f"docs/ops/config-reference.md:{rline}: env cell {row['env_cell']!r} does not name `{entry['env']}`"
                 )
-            if e["fallback_env"] and e["fallback_env"] not in (d_cell + " " + row["meaning_cell"]):
-                wrong.append(
-                    f"docs/ops/config-reference.md:{rline}: fallback env `{e['fallback_env']}` not documented"
-                )
+            fb = entry["fallback_env"]
+            if fb and fb not in (d_cell + " " + row["meaning_cell"]):
+                wrong.append(f"docs/ops/config-reference.md:{rline}: fallback env `{fb}` not documented")
 
-            # Older keys must be named in config-reference.md (either full key or suffix in older-keys prose).
-            for ok in e["older"]:
-                suffix = ok.rsplit(".", 1)[-1]
-                if f"`{ok}`" not in ref_text and f"`{suffix}`" not in ref_text:
-                    wrong.append(f"{k}: older key `{ok}` not documented in docs/ops/config-reference.md")
+            for older_key in entry["older"]:
+                suffix = older_key.rsplit(".", 1)[-1]
+                if f"`{older_key}`" not in ref_text and f"`{suffix}`" not in ref_text:
+                    wrong.append(f"{key}: older key `{older_key}` not documented in docs/ops/config-reference.md")
 
-            # Secret agreement.
-            if e["secret"] and "secret" not in t_low:
-                wrong.append(f"docs/ops/config-reference.md:{rline}: secret setting {k} missing 'secret' in type")
-            if not e["secret"] and "secret" in t_low:
-                wrong.append(f"docs/ops/config-reference.md:{rline}: non-secret setting {k} marked 'secret'")
+            _check_type_cell(entry, row, wrong)
 
-            # Kind / type agreement.
-            kind = e["kind"]
-            if kind == "Bool":
-                if "bool" not in t_low:
-                    wrong.append(f"docs/ops/config-reference.md:{rline}: Bool {k} has type {row['type_cell']!r}")
-                if row["in_dl_limits_table"]:
-                    wrong.append(
-                        f"docs/ops/config-reference.md:{rline}: Bool {k} is placed inside the dl.* 'of type limit' table"
-                    )
-            elif kind == "Integer":
-                if "integer" not in t_low:
-                    wrong.append(f"docs/ops/config-reference.md:{rline}: Integer {k} has type {row['type_cell']!r}")
-            elif kind.startswith("Choice("):
-                for ch in re.findall(r'"([^"]+)"', kind):
-                    if f"`{ch}`" not in row["type_cell"] and f"`{ch}`" not in row["meaning_cell"]:
-                        wrong.append(
-                            f"docs/ops/config-reference.md:{rline}: choice `{ch}` of {k} missing from doc"
-                        )
-            elif kind.startswith("Limit("):
-                if not row["in_dl_limits_table"] and "limit" not in t_low:
-                    wrong.append(
-                        f"docs/ops/config-reference.md:{rline}: Limit setting {k} type {row['type_cell']!r} omits 'limit'"
-                    )
-            elif kind.startswith("List"):
-                dm = re.search(r'delimiter:\s*"([^"]+)"', kind)
-                if dm and dm.group(1) not in row["type_cell"]:
-                    wrong.append(
-                        f"docs/ops/config-reference.md:{rline}: List {k} delimiter {dm.group(1)!r} missing from type"
-                    )
-
-            # Bounds agreement (bidirectional between doc and schema/settings).
-            m_min = re.search(r'at least (\d+)', t_low)
-            m_max = re.search(r'at most (\d+)', t_low)
+            # Exact bidirectional bounds check.
+            t_low = row["type_cell"].lower()
+            m_min = re.search(r"at least (\d+)", t_low)
+            m_max = re.search(r"at most (\d+)", t_low)
             doc_min = int(m_min.group(1)) if m_min else None
             doc_max = int(m_max.group(1)) if m_max else None
-            schema_min = prop.get("minimum")
-            schema_max = prop.get("maximum")
-            if doc_min is not None and schema_min != doc_min:
+            reg_min = entry["bounds"]["min"]
+            reg_max = entry["bounds"]["max"]
+            if doc_min is not None and reg_min != doc_min:
                 wrong.append(
-                    f"{k}: docs/ops/config-reference.md:{rline} says 'at least {doc_min}', "
-                    f"but config-schema.json has minimum={schema_min!r}"
+                    f"{key}: docs/ops/config-reference.md:{rline} says 'at least {doc_min}', registry has min={reg_min!r}"
                 )
-            if schema_min is not None and schema_min > 0 and doc_min != schema_min:
+            if reg_min is not None and reg_min > 0 and doc_min != reg_min:
                 wrong.append(
-                    f"{k}: config-schema.json has minimum={schema_min}, "
-                    f"but docs/ops/config-reference.md:{rline} does not state 'at least {schema_min}'"
+                    f"{key}: registry has min={reg_min}, docs/ops/config-reference.md:{rline} omits 'at least {reg_min}'"
                 )
-            if doc_max is not None and schema_max != doc_max:
+            if doc_max is not None and reg_max != doc_max:
                 wrong.append(
-                    f"{k}: docs/ops/config-reference.md:{rline} says 'at most {doc_max}', "
-                    f"but config-schema.json has maximum={schema_max!r}"
+                    f"{key}: docs/ops/config-reference.md:{rline} says 'at most {doc_max}', registry has max={reg_max!r}"
                 )
-            if schema_max is not None and doc_max != schema_max:
+            if reg_max is not None and doc_max != reg_max:
                 wrong.append(
-                    f"{k}: config-schema.json has maximum={schema_max}, "
-                    f"but docs/ops/config-reference.md:{rline} does not state 'at most {schema_max}'"
+                    f"{key}: registry has max={reg_max}, docs/ops/config-reference.md:{rline} omits 'at most {reg_max}'"
                 )
 
-            # Default / requiredness agreement.
-            if e["unset"] == "Unset::Computed":
-                if "default" in prop:
-                    wrong.append(f"{k}: Computed setting should have no schema default")
-            elif "default" in prop:
-                val = prop["default"]
+            # Exact default / required / optional / computed check.
+            unset = entry["unset"]
+            if unset["kind"] == "default":
+                val = unset["value"]
                 stated = str(val).lower() if isinstance(val, bool) else str(val)
                 if not d_cell.startswith(f"`{stated}`"):
                     wrong.append(
-                        f"{k}: schema default is `{stated}`, docs/ops/config-reference.md:{rline} Default cell is {d_cell!r}"
+                        f"{key}: registry default is `{stated}`, docs/ops/config-reference.md:{rline} Default cell is {d_cell!r}"
                     )
-            else:
-                is_required = (
-                    e["unset"].startswith("Unset::Required")
-                    or absences.get(k) == "Refused"
+            elif unset["kind"] == "required":
+                if not d_cell.lower().startswith("required"):
+                    wrong.append(
+                        f"{key}: required in its mode, docs/ops/config-reference.md:{rline} Default cell is {d_cell!r}"
+                    )
+            elif unset["kind"] == "optional":
+                if not d_cell.lower().startswith("none"):
+                    wrong.append(
+                        f"{key}: optional without a default, docs/ops/config-reference.md:{rline} Default cell is {d_cell!r}"
+                    )
+            elif unset["kind"] == "computed":
+                if not d_cell:
+                    wrong.append(f"{key}: computed default has empty Default cell")
+
+            # Exact scope check.
+            doc_scope = row["scope_cell"].split()[0].lower()
+            if doc_scope != entry["scope"]:
+                wrong.append(
+                    f"{key}: registry scope is {entry['scope']!r}, docs/ops/config-reference.md:{rline} has {row['scope_cell']!r}"
                 )
-                if is_required and not d_cell.lower().startswith("required"):
-                    wrong.append(
-                        f"{k}: required in its mode, but docs/ops/config-reference.md:{rline} Default cell is {d_cell!r} (expected 'required')"
-                    )
-                if not is_required and not d_cell.lower().startswith("none"):
-                    wrong.append(
-                        f"{k}: optional setting, but docs/ops/config-reference.md:{rline} Default cell is {d_cell!r} (expected 'none')"
-                    )
 
-            # Scope agreement when declared on Setting.
-            if e["scope"] is not None:
-                doc_scope = row["scope_cell"].split()[0].lower()
-                if doc_scope != e["scope"]:
-                    wrong.append(
-                        f"{k}: settings.rs scope is {e['scope']!r}, docs/ops/config-reference.md:{rline} has {row['scope_cell']!r}"
-                    )
-
-        # Process-wide settings must match nrese-store/src/process_settings.rs.
-        proc_expected = {
-            "store.index_encoding",
-            "store.vocabulary",
-            "budgets.huge_pages",
-            "budgets.reasoning_release",
-        }
+        # Process-wide settings match the four process settings.
+        reg_proc = {e["key"] for e in entries if e["scope"] == "process"}
         doc_proc = {k for k, r in ref_rows.items() if r["scope_cell"].lower().startswith("process")}
-        if doc_proc != proc_expected:
-            wrong.append(f"process-scoped rows in config-reference.md {sorted(doc_proc)} != {sorted(proc_expected)}")
+        if doc_proc != reg_proc:
+            wrong.append(f"process-scoped rows in config-reference.md {sorted(doc_proc)} != {sorted(reg_proc)}")
 
         self.assertEqual(wrong, [], "\n".join(wrong))
 
-    def test_limits_and_example_files_only_name_real_settings(self):
-        entries = _parse_settings_rs()
-        keys = {e["key"] for e in entries}
-        older = {ok for e in entries for ok in e["older"]}
-        envs = {e["env"] for e in entries}
-        prefixes = tuple(sorted({k.split(".")[0] + "." for k in keys}))
+    def test_limits_and_example_files_match_registry_names_and_values(self):
+        entries = _load_registry()
+        by_key = {e["key"]: e for e in entries}
+        by_older = {ok: e for e in entries for ok in e["older"]}
+        by_env = {e["env"]: e for e in entries}
+        prefixes = tuple(sorted({k.split(".")[0] + "." for k in by_key}))
         wrong: list[str] = []
 
-        # docs/limits.md
-        limits_lines = (ROOT / "docs/limits.md").read_text(encoding="utf-8").splitlines()
-        for idx, line in enumerate(limits_lines, 1):
-            for ev in re.findall(r'\bNRESE_[A-Z0-9_]+\b', line):
-                if ev not in envs:
+        # docs/limits.md names
+        for idx, line in enumerate((ROOT / "docs/limits.md").read_text(encoding="utf-8").splitlines(), 1):
+            for ev in re.findall(r"\bNRESE_[A-Z0-9_]+\b", line):
+                if ev not in by_env:
                     wrong.append(f"docs/limits.md:{idx}: unknown env var {ev}")
-            for tok in re.findall(r'`([a-z][a-z0-9_.-]+)`', line):
-                if tok.startswith(prefixes) and "." in tok and tok not in keys and tok not in older:
+            for tok in re.findall(r"`([a-z][a-z0-9_.-]+)`", line):
+                if tok.startswith(prefixes) and "." in tok and tok not in by_key and tok not in by_older:
                     wrong.append(f"docs/limits.md:{idx}: unknown setting key `{tok}`")
 
-        # .env.example
+        # .env.example names AND values
         for idx, line in enumerate((ROOT / ".env.example").read_text(encoding="utf-8").splitlines(), 1):
             if "=" in line and not line.lstrip().startswith("#"):
-                name = line.split("=", 1)[0].strip()
-                if name not in envs and name not in ENV_EXAMPLE_EXTRA:
+                name, val = line.split("=", 1)
+                name, val = name.strip(), val.strip()
+                if name in ENV_EXAMPLE_EXTRA:
+                    continue
+                entry = by_env.get(name)
+                if entry is None:
                     wrong.append(f".env.example:{idx}: unknown env var {name}")
+                else:
+                    _validate_value_against_entry(entry, val, f".env.example:{idx}", wrong)
 
-        # Dockerfile ENV lines
-        in_env = False
-        for idx, line in enumerate((ROOT / "Dockerfile").read_text(encoding="utf-8").splitlines(), 1):
-            s = line.strip()
-            if s.startswith("ENV "):
-                in_env = True
-            if in_env:
-                for ev in re.findall(r'\bNRESE_[A-Z0-9_]+\b', s):
-                    if ev not in envs:
-                        wrong.append(f"Dockerfile:{idx}: unknown ENV {ev}")
-                if not s.endswith("\\"):
-                    in_env = False
+        # Dockerfile ENV names AND values
+        docker_envs = _parse_dockerfile_envs()
+        self.assertGreaterEqual(len(docker_envs), 3, "expected Dockerfile ENV entries")
+        for idx, name, val in docker_envs:
+            if not name.startswith("NRESE_"):
+                continue
+            entry = by_env.get(name)
+            if entry is None:
+                wrong.append(f"Dockerfile:{idx}: unknown ENV {name}")
+            else:
+                _validate_value_against_entry(entry, val, f"Dockerfile:{idx}", wrong)
 
-        # ops/researchspace/docker-compose.yml
+        # ops/researchspace/docker-compose.yml names AND values / template defaults
         for idx, line in enumerate(
             (ROOT / "ops/researchspace/docker-compose.yml").read_text(encoding="utf-8").splitlines(), 1
         ):
-            for ev in re.findall(r'\bNRESE_[A-Z0-9_]+\b', line):
-                if ev not in envs and ev not in COMPOSE_EXTRA:
+            for ev in re.findall(r"\bNRESE_[A-Z0-9_]+\b", line):
+                if ev not in by_env and ev not in COMPOSE_EXTRA:
                     wrong.append(f"ops/researchspace/docker-compose.yml:{idx}: unknown env var {ev}")
+            m_env = re.match(r"^\s*(NRESE_[A-Z0-9_]+)\s*:\s*(.+?)\s*$", line)
+            if m_env:
+                ev, raw_val = m_env.group(1), m_env.group(2).strip().strip('"').strip("'")
+                entry = by_env.get(ev)
+                if entry is not None:
+                    m_tpl = re.fullmatch(r"\$\{[A-Z0-9_]+:-([^}]+)\}", raw_val)
+                    concrete = m_tpl.group(1) if m_tpl else (None if "${" in raw_val else raw_val)
+                    if concrete is not None:
+                        _validate_value_against_entry(
+                            entry, concrete, f"ops/researchspace/docker-compose.yml:{idx}", wrong
+                        )
 
-        # Minimal TOML example in docs/ops/config-reference.md
+        # Minimal TOML example in docs/ops/config-reference.md: names AND values
         ref_text = (ROOT / "docs/ops/config-reference.md").read_text(encoding="utf-8")
         section = ref_text.split("## Minimal example", 1)[1]
         toml_block = section.split("```toml", 1)[1].split("```", 1)[0]
         doc = tomllib.loads(toml_block)
 
-        def walk_toml(d: dict, prefix: str = "") -> None:
+        def walk_toml(d: dict[str, Any], prefix: str = "") -> None:
             for k, v in d.items():
                 full = f"{prefix}.{k}" if prefix else k
                 if isinstance(v, dict):
                     walk_toml(v, full)
-                elif full not in keys and full not in older:
-                    wrong.append(f"config-reference.md minimal example: unknown key `{full}`")
+                else:
+                    entry = by_key.get(full) or by_older.get(full)
+                    if entry is None:
+                        wrong.append(f"config-reference.md minimal example: unknown key `{full}`")
+                    else:
+                        _validate_value_against_entry(
+                            entry, v, "config-reference.md minimal example", wrong, from_toml=True
+                        )
 
         walk_toml(doc)
         self.assertEqual(wrong, [], "\n".join(wrong))

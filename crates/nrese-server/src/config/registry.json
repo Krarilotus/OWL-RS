@@ -1,0 +1,2649 @@
+{
+  "format_version": 1,
+  "settings": [
+    {
+      "bounds": {
+        "max": null,
+        "min": null
+      },
+      "choices": null,
+      "delimiter": null,
+      "doc": "The address and port the server listens on.",
+      "env": "NRESE_BIND_ADDR",
+      "fallback_env": null,
+      "key": "server.bind_address",
+      "kind": "text",
+      "older": [
+        "server.bind_addr"
+      ],
+      "scope": "start",
+      "secret": false,
+      "unit": null,
+      "unset": {
+        "kind": "default",
+        "value": "127.0.0.1:8080"
+      }
+    },
+    {
+      "bounds": {
+        "max": null,
+        "min": null
+      },
+      "choices": [
+        "open-workbench",
+        "read-only-demo",
+        "internal-authenticated",
+        "replacement-grade"
+      ],
+      "delimiter": null,
+      "doc": "What the deployment is for; read-only-demo disables writes, internal-authenticated needs authentication, replacement-grade also on-disk storage and problem+json parse errors.",
+      "env": "NRESE_DEPLOYMENT_POSTURE",
+      "fallback_env": null,
+      "key": "server.deployment_posture",
+      "kind": "choice",
+      "older": [],
+      "scope": "start",
+      "secret": false,
+      "unit": null,
+      "unset": {
+        "kind": "default",
+        "value": "open-workbench"
+      }
+    },
+    {
+      "bounds": {
+        "max": null,
+        "min": null
+      },
+      "choices": null,
+      "delimiter": null,
+      "doc": "Externally reachable server URL, including a reverse proxy path prefix.",
+      "env": "NRESE_PUBLIC_URL",
+      "fallback_env": null,
+      "key": "server.public_url",
+      "kind": "text",
+      "older": [],
+      "scope": "start",
+      "secret": false,
+      "unit": null,
+      "unset": {
+        "kind": "optional",
+        "reason": "unset, use the request host and forwarded headers"
+      }
+    },
+    {
+      "bounds": {
+        "max": null,
+        "min": null
+      },
+      "choices": [
+        "in-memory",
+        "on-disk"
+      ],
+      "delimiter": null,
+      "doc": "Where the store keeps its data.",
+      "env": "NRESE_STORE_MODE",
+      "fallback_env": null,
+      "key": "store.mode",
+      "kind": "choice",
+      "older": [],
+      "scope": "start",
+      "secret": false,
+      "unit": null,
+      "unset": {
+        "kind": "default",
+        "value": "in-memory"
+      }
+    },
+    {
+      "bounds": {
+        "max": null,
+        "min": null
+      },
+      "choices": null,
+      "delimiter": null,
+      "doc": "The data directory of an on-disk store.",
+      "env": "NRESE_DATA_DIR",
+      "fallback_env": null,
+      "key": "store.data_dir",
+      "kind": "text",
+      "older": [],
+      "scope": "start",
+      "secret": false,
+      "unit": null,
+      "unset": {
+        "kind": "default",
+        "value": "./data"
+      }
+    },
+    {
+      "bounds": {
+        "max": null,
+        "min": null
+      },
+      "choices": [
+        "default",
+        "union"
+      ],
+      "delimiter": null,
+      "doc": "What a query that names no dataset reads: the default graph, or the union of all graphs.",
+      "env": "NRESE_DEFAULT_GRAPH",
+      "fallback_env": null,
+      "key": "store.default_graph",
+      "kind": "choice",
+      "older": [],
+      "scope": "start",
+      "secret": false,
+      "unit": null,
+      "unset": {
+        "kind": "default",
+        "value": "default"
+      }
+    },
+    {
+      "bounds": {
+        "max": null,
+        "min": null
+      },
+      "choices": [
+        "computed",
+        "stated"
+      ],
+      "delimiter": null,
+      "doc": "What GeoSPARQL relations in triple patterns match: those stated and those computed from the geometries (the query-rewrite extension), or the stated ones only.",
+      "env": "NRESE_GEOSPARQL_RELATIONS",
+      "fallback_env": null,
+      "key": "store.geosparql_relations",
+      "kind": "choice",
+      "older": [],
+      "scope": "start",
+      "secret": false,
+      "unit": null,
+      "unset": {
+        "kind": "default",
+        "value": "computed"
+      }
+    },
+    {
+      "bounds": {
+        "max": null,
+        "min": null
+      },
+      "choices": [
+        "global",
+        "reader"
+      ],
+      "delimiter": null,
+      "doc": "What full-text relevance, IRI search and vector selection are computed over: the dictionary's whole indexes (global, the fastest), or what the reader's snapshot and graphs show alone (reader).",
+      "env": "NRESE_SEARCH_SCOPE",
+      "fallback_env": null,
+      "key": "store.search_scope",
+      "kind": "choice",
+      "older": [],
+      "scope": "repo",
+      "secret": false,
+      "unit": null,
+      "unset": {
+        "kind": "default",
+        "value": "global"
+      }
+    },
+    {
+      "bounds": {
+        "max": null,
+        "min": null
+      },
+      "choices": null,
+      "delimiter": null,
+      "doc": "What the corpora a reader search scope keeps, and their lineage, may take within the queries' memory; the least recently used go first (a 1M-document corpus takes about 250KB). A repository may set its own.",
+      "env": "NRESE_READER_CORPUS_BYTES",
+      "fallback_env": null,
+      "key": "store.reader_corpus_bytes",
+      "kind": "amount",
+      "older": [],
+      "scope": "repo",
+      "secret": false,
+      "unit": "bytes",
+      "unset": {
+        "kind": "default",
+        "value": "256MiB"
+      }
+    },
+    {
+      "bounds": {
+        "max": null,
+        "min": 1
+      },
+      "choices": null,
+      "delimiter": null,
+      "doc": "Words of bits (64 terms each) one slice of a reader corpus walk covers at most; each slice also holds 16 bytes a term.",
+      "env": "NRESE_READER_WALK_SLICE",
+      "fallback_env": null,
+      "key": "store.reader_walk_slice",
+      "kind": "integer",
+      "older": [],
+      "scope": "start",
+      "secret": false,
+      "unit": null,
+      "unset": {
+        "kind": "default",
+        "value": 1024
+      }
+    },
+    {
+      "bounds": {
+        "max": null,
+        "min": 1
+      },
+      "choices": null,
+      "delimiter": null,
+      "doc": "Documents a reader corpus walk visits for the work of one probe: after commits, a kept corpus is derived while the terms touched since are at most its documents over this, else walked again (measured in work; at least 1). A latency-first store with one tenant may raise it.",
+      "env": "NRESE_READER_DOCUMENTS_PER_PROBE",
+      "fallback_env": null,
+      "key": "store.reader_documents_per_probe",
+      "kind": "integer",
+      "older": [],
+      "scope": "start",
+      "secret": false,
+      "unit": null,
+      "unset": {
+        "kind": "default",
+        "value": 10
+      }
+    },
+    {
+      "bounds": {
+        "max": null,
+        "min": null
+      },
+      "choices": null,
+      "delimiter": null,
+      "doc": "The directory administrators import files from by name; without it there are no server-side imports.",
+      "env": "NRESE_IMPORT_DIR",
+      "fallback_env": null,
+      "key": "store.import_directory",
+      "kind": "text",
+      "older": [],
+      "scope": "start",
+      "secret": false,
+      "unit": null,
+      "unset": {
+        "kind": "optional",
+        "reason": "a directory only the operator chooses: unset, no server-side imports"
+      }
+    },
+    {
+      "bounds": {
+        "max": null,
+        "min": null
+      },
+      "choices": null,
+      "delimiter": null,
+      "doc": "Check the whole newest checkpoint when opening.",
+      "env": "NRESE_VERIFY_ON_OPEN",
+      "fallback_env": null,
+      "key": "store.verify_on_open",
+      "kind": "bool",
+      "older": [],
+      "scope": "start",
+      "secret": false,
+      "unit": null,
+      "unset": {
+        "kind": "default",
+        "value": false
+      }
+    },
+    {
+      "bounds": {
+        "max": null,
+        "min": null
+      },
+      "choices": null,
+      "delimiter": null,
+      "doc": "Serve checkpointed data from the mapped file and free its copies in memory.",
+      "env": "NRESE_MAP_CHECKPOINTS",
+      "fallback_env": null,
+      "key": "store.map_checkpoints",
+      "kind": "bool",
+      "older": [],
+      "scope": "start",
+      "secret": false,
+      "unit": null,
+      "unset": {
+        "kind": "default",
+        "value": true
+      }
+    },
+    {
+      "bounds": {
+        "max": null,
+        "min": null
+      },
+      "choices": null,
+      "delimiter": null,
+      "doc": "Write a checkpoint in the background once the write-ahead log has grown by this much since the last.",
+      "env": "NRESE_CHECKPOINT_AFTER_WAL_BYTES",
+      "fallback_env": null,
+      "key": "store.checkpoint_after_wal",
+      "kind": "amount",
+      "older": [],
+      "scope": "start",
+      "secret": false,
+      "unit": "bytes",
+      "unset": {
+        "kind": "default",
+        "value": "256MiB"
+      }
+    },
+    {
+      "bounds": {
+        "max": null,
+        "min": null
+      },
+      "choices": null,
+      "delimiter": null,
+      "doc": "Keep the WAL segments checkpoints cover, for point-in-time restores.",
+      "env": "NRESE_WAL_ARCHIVE",
+      "fallback_env": null,
+      "key": "store.wal_archive",
+      "kind": "bool",
+      "older": [],
+      "scope": "start",
+      "secret": false,
+      "unit": null,
+      "unset": {
+        "kind": "default",
+        "value": false
+      }
+    },
+    {
+      "bounds": {
+        "max": null,
+        "min": null
+      },
+      "choices": [
+        "refuse",
+        "keep-prefix"
+      ],
+      "delimiter": null,
+      "doc": "Damage in the newest WAL segment that a crash mid-append doesn't leave: refuse to open, or open with the log up to it, the rest copied to wal-cut/.",
+      "env": "NRESE_WAL_DAMAGE",
+      "fallback_env": null,
+      "key": "store.wal_damage",
+      "kind": "choice",
+      "older": [],
+      "scope": "start",
+      "secret": false,
+      "unit": null,
+      "unset": {
+        "kind": "default",
+        "value": "refuse"
+      }
+    },
+    {
+      "bounds": {
+        "max": null,
+        "min": null
+      },
+      "choices": [
+        "fast",
+        "compact"
+      ],
+      "delimiter": null,
+      "doc": "How index blocks are encoded when they are built.",
+      "env": "NRESE_INDEX_ENCODING",
+      "fallback_env": null,
+      "key": "store.index_encoding",
+      "kind": "choice",
+      "older": [],
+      "scope": "process",
+      "secret": false,
+      "unit": null,
+      "unset": {
+        "kind": "default",
+        "value": "fast"
+      }
+    },
+    {
+      "bounds": {
+        "max": null,
+        "min": null
+      },
+      "choices": [
+        "plain",
+        "fsst"
+      ],
+      "delimiter": null,
+      "doc": "How checkpoints store the dictionary's keys.",
+      "env": "NRESE_VOCABULARY",
+      "fallback_env": null,
+      "key": "store.vocabulary",
+      "kind": "choice",
+      "older": [],
+      "scope": "process",
+      "secret": false,
+      "unit": null,
+      "unset": {
+        "kind": "default",
+        "value": "plain"
+      }
+    },
+    {
+      "bounds": {
+        "max": null,
+        "min": null
+      },
+      "choices": [
+        "quarantine",
+        "strict"
+      ],
+      "delimiter": null,
+      "doc": "What a bulk load does with a statement it can't read: quarantine it and load the rest, or stop.",
+      "env": "NRESE_INVALID_STATEMENTS",
+      "fallback_env": null,
+      "key": "store.invalid_statements",
+      "kind": "choice",
+      "older": [],
+      "scope": "start",
+      "secret": false,
+      "unit": null,
+      "unset": {
+        "kind": "default",
+        "value": "quarantine"
+      }
+    },
+    {
+      "bounds": {
+        "max": null,
+        "min": null
+      },
+      "choices": null,
+      "delimiter": null,
+      "doc": "A file loaded at startup; a missing file is a startup error.",
+      "env": "NRESE_ONTOLOGY_PATH",
+      "fallback_env": null,
+      "key": "store.ontology_path",
+      "kind": "text",
+      "older": [],
+      "scope": "start",
+      "secret": false,
+      "unit": null,
+      "unset": {
+        "kind": "optional",
+        "reason": "an optional file: nothing is read unless it is set"
+      }
+    },
+    {
+      "bounds": {
+        "max": null,
+        "min": null
+      },
+      "choices": [
+        "mark",
+        "refuse"
+      ],
+      "delimiter": null,
+      "doc": "What to do when the store's consistency cannot be decided.",
+      "env": "NRESE_GATES_UNDECIDED",
+      "fallback_env": null,
+      "key": "gates.undecided",
+      "kind": "choice",
+      "older": [],
+      "scope": "start",
+      "secret": false,
+      "unit": null,
+      "unset": {
+        "kind": "default",
+        "value": "mark"
+      }
+    },
+    {
+      "bounds": {
+        "max": null,
+        "min": null
+      },
+      "choices": null,
+      "delimiter": null,
+      "doc": "The graph of the shapes validation uses (an IRI).",
+      "env": "NRESE_SHACL_SHAPES_GRAPH",
+      "fallback_env": null,
+      "key": "shacl.shapes_graph",
+      "kind": "text",
+      "older": [],
+      "scope": "start",
+      "secret": false,
+      "unit": null,
+      "unset": {
+        "kind": "default",
+        "value": "http://rdf4j.org/schema/rdf4j#SHACLShapeGraph"
+      }
+    },
+    {
+      "bounds": {
+        "max": null,
+        "min": null
+      },
+      "choices": [
+        "off",
+        "report",
+        "enforce"
+      ],
+      "delimiter": null,
+      "doc": "SHACL as a commit gate: report what commits introduce, or reject them.",
+      "env": "NRESE_SHACL_GATE",
+      "fallback_env": null,
+      "key": "shacl.gate",
+      "kind": "choice",
+      "older": [],
+      "scope": "start",
+      "secret": false,
+      "unit": null,
+      "unset": {
+        "kind": "default",
+        "value": "off"
+      }
+    },
+    {
+      "bounds": {
+        "max": null,
+        "min": null
+      },
+      "choices": [
+        "violation",
+        "warning",
+        "info"
+      ],
+      "delimiter": null,
+      "doc": "The least severity an enforcing gate rejects.",
+      "env": "NRESE_SHACL_GATE_SEVERITY",
+      "fallback_env": null,
+      "key": "shacl.gate_severity",
+      "kind": "choice",
+      "older": [],
+      "scope": "start",
+      "secret": false,
+      "unit": null,
+      "unset": {
+        "kind": "default",
+        "value": "violation"
+      }
+    },
+    {
+      "bounds": {
+        "max": null,
+        "min": null
+      },
+      "choices": null,
+      "delimiter": null,
+      "doc": "The count limit for each list in a SHACL refusal (0 or unlimited: no count limit). The write's memory budget also applies.",
+      "env": "NRESE_SHACL_REJECT_RESULTS",
+      "fallback_env": null,
+      "key": "shacl.reject_results",
+      "kind": "limit",
+      "older": [],
+      "scope": "start",
+      "secret": false,
+      "unit": "count",
+      "unset": {
+        "kind": "default",
+        "value": 10
+      }
+    },
+    {
+      "bounds": {
+        "max": null,
+        "min": null
+      },
+      "choices": [
+        "disabled",
+        "rdfs",
+        "rdfs-full",
+        "rdfs-plus",
+        "owl-horst",
+        "owl2-ql",
+        "owl2-rl",
+        "owl2-dl",
+        "custom"
+      ],
+      "delimiter": null,
+      "doc": "The ruleset materialised into the inferred stack; owl2-dl materialises OWL 2 RL and adds the OWL 2 DL engines (the dl settings).",
+      "env": "NRESE_REASONING_MODE",
+      "fallback_env": null,
+      "key": "reasoner.mode",
+      "kind": "choice",
+      "older": [],
+      "scope": "repo",
+      "secret": false,
+      "unit": null,
+      "unset": {
+        "kind": "default",
+        "value": "disabled"
+      }
+    },
+    {
+      "bounds": {
+        "max": null,
+        "min": null
+      },
+      "choices": null,
+      "delimiter": null,
+      "doc": "A Notation3 (.n3) or GraphDB (.pie) file of user rules: the whole program in the custom mode, added to the ruleset otherwise.",
+      "env": "NRESE_REASONING_RULES",
+      "fallback_env": null,
+      "key": "reasoner.rules",
+      "kind": "text",
+      "older": [],
+      "scope": "repo",
+      "secret": false,
+      "unit": null,
+      "unset": {
+        "kind": "optional",
+        "reason": "an optional file: nothing is read unless it is set"
+      }
+    },
+    {
+      "bounds": {
+        "max": null,
+        "min": null
+      },
+      "choices": [
+        "representatives",
+        "compact",
+        "replicate"
+      ],
+      "delimiter": null,
+      "doc": "How owl:sameAs is reasoned with and stored.",
+      "env": "NRESE_REASONING_EQUALITY",
+      "fallback_env": null,
+      "key": "reasoner.equality",
+      "kind": "choice",
+      "older": [],
+      "scope": "start",
+      "secret": false,
+      "unit": null,
+      "unset": {
+        "kind": "default",
+        "value": "representatives"
+      }
+    },
+    {
+      "bounds": {
+        "max": null,
+        "min": null
+      },
+      "choices": [
+        "strict",
+        "canonical"
+      ],
+      "delimiter": null,
+      "doc": "With equality = compact: answer with every identity of an owl:sameAs class (strict), or with its representative only (canonical, for analytics).",
+      "env": "NRESE_REASONING_EQUALITY_ANSWERS",
+      "fallback_env": null,
+      "key": "reasoner.equality_answers",
+      "kind": "choice",
+      "older": [],
+      "scope": "start",
+      "secret": false,
+      "unit": null,
+      "unset": {
+        "kind": "default",
+        "value": "strict"
+      }
+    },
+    {
+      "bounds": {
+        "max": null,
+        "min": null
+      },
+      "choices": [
+        "late",
+        "early"
+      ],
+      "delimiter": null,
+      "doc": "With equality = compact: expand owl:sameAs classes after the joins where the answer can't tell (late) or at every read (early). The same answers.",
+      "env": "NRESE_REASONING_EQUALITY_EXPANSION",
+      "fallback_env": null,
+      "key": "reasoner.equality_expansion",
+      "kind": "choice",
+      "older": [],
+      "scope": "start",
+      "secret": false,
+      "unit": null,
+      "unset": {
+        "kind": "default",
+        "value": "late"
+      }
+    },
+    {
+      "bounds": {
+        "max": null,
+        "min": null
+      },
+      "choices": [
+        "derive",
+        "skip"
+      ],
+      "delimiter": null,
+      "doc": "Whether memberships in unnamed union classes that nothing consumes are derived.",
+      "env": "NRESE_REASONING_UNNAMED_CLASSES",
+      "fallback_env": null,
+      "key": "reasoner.unnamed_classes",
+      "kind": "choice",
+      "older": [],
+      "scope": "start",
+      "secret": false,
+      "unit": null,
+      "unset": {
+        "kind": "default",
+        "value": "derive"
+      }
+    },
+    {
+      "bounds": {
+        "max": null,
+        "min": null
+      },
+      "choices": [
+        "auto",
+        "on",
+        "off"
+      ],
+      "delimiter": null,
+      "doc": "OWL 2 QL answers through existentials by tree-witness rewriting of queries: auto under owl2-ql, on under owl2-ql and owl2-rl, or off.",
+      "env": "NRESE_REASONING_QL_REWRITING",
+      "fallback_env": null,
+      "key": "reasoner.ql_rewriting",
+      "kind": "choice",
+      "older": [],
+      "scope": "repo",
+      "secret": false,
+      "unit": null,
+      "unset": {
+        "kind": "default",
+        "value": "auto"
+      }
+    },
+    {
+      "bounds": {
+        "max": null,
+        "min": null
+      },
+      "choices": [
+        "off",
+        "on"
+      ],
+      "delimiter": null,
+      "doc": "Run the OWL 2 QL consistency assessment on a primary. Fixed at open.",
+      "env": "NRESE_QL_CONSISTENCY",
+      "fallback_env": null,
+      "key": "reasoner.ql_consistency",
+      "kind": "choice",
+      "older": [],
+      "scope": "start",
+      "secret": false,
+      "unit": null,
+      "unset": {
+        "kind": "default",
+        "value": "off"
+      }
+    },
+    {
+      "bounds": {
+        "max": 128,
+        "min": null
+      },
+      "choices": null,
+      "delimiter": null,
+      "doc": "How deep triple terms may nest in what the store is asked to write; deeper is refused. It may only lower the ceiling, 128.",
+      "env": "NRESE_MAX_TRIPLE_TERM_DEPTH",
+      "fallback_env": null,
+      "key": "rdf.max_triple_term_depth",
+      "kind": "integer",
+      "older": [],
+      "scope": "start",
+      "secret": false,
+      "unit": null,
+      "unset": {
+        "kind": "default",
+        "value": 128
+      }
+    },
+    {
+      "bounds": {
+        "max": null,
+        "min": 2
+      },
+      "choices": null,
+      "delimiter": null,
+      "doc": "Incident statements above which OWL 2 QL keeps a source record (at least 2).",
+      "env": "NRESE_QL_HUB_DEGREE",
+      "fallback_env": null,
+      "key": "reasoner.ql_hub_degree",
+      "kind": "integer",
+      "older": [],
+      "scope": "start",
+      "secret": false,
+      "unit": null,
+      "unset": {
+        "kind": "default",
+        "value": 256
+      }
+    },
+    {
+      "bounds": {
+        "max": null,
+        "min": 1
+      },
+      "choices": null,
+      "delimiter": null,
+      "doc": "Support graph sets kept per inferred statement for inferred = \"supported\" in the access policy (at least 1): a bound on memory and work; a reader past it is decided by the closure of its graphs, with the same answers.",
+      "env": "NRESE_REASONING_SUPPORT_SETS",
+      "fallback_env": null,
+      "key": "reasoner.support_sets",
+      "kind": "integer",
+      "older": [],
+      "scope": "start",
+      "secret": false,
+      "unit": null,
+      "unset": {
+        "kind": "default",
+        "value": 16
+      }
+    },
+    {
+      "bounds": {
+        "max": null,
+        "min": null
+      },
+      "choices": [
+        "certain-where-complete",
+        "sound",
+        "exact"
+      ],
+      "delimiter": null,
+      "doc": "Under owl2-dl, which answers a query returns: the certain ones where they can be proven complete and the sound ones otherwise, the sound lower bound alone, or certain answers or an error.",
+      "env": "NRESE_DL_ANSWERS",
+      "fallback_env": null,
+      "key": "dl.answers",
+      "kind": "choice",
+      "older": [],
+      "scope": "start",
+      "secret": false,
+      "unit": null,
+      "unset": {
+        "kind": "default",
+        "value": "certain-where-complete"
+      }
+    },
+    {
+      "bounds": {
+        "max": null,
+        "min": null
+      },
+      "choices": [
+        "inline",
+        "off"
+      ],
+      "delimiter": null,
+      "doc": "Under owl2-dl, whether each commit is checked for consistency and rejected if it makes the data inconsistent (inline) or not checked (off).",
+      "env": "NRESE_DL_CONSISTENCY",
+      "fallback_env": null,
+      "key": "dl.consistency",
+      "kind": "choice",
+      "older": [],
+      "scope": "start",
+      "secret": false,
+      "unit": null,
+      "unset": {
+        "kind": "default",
+        "value": "inline"
+      }
+    },
+    {
+      "bounds": {
+        "max": null,
+        "min": null
+      },
+      "choices": [
+        "proven",
+        "dl-part"
+      ],
+      "delimiter": null,
+      "doc": "Under owl2-dl, what a classification answers on an input outside OWL 2 DL: where a procedure proven sound for the input applies, its answer, marked as outside the profile (proven, the default); or the DL engines' answer on the part they read, marked incomplete (dl-part). A repository's outside_profile overrides it.",
+      "env": "NRESE_DL_OUTSIDE_PROFILE",
+      "fallback_env": null,
+      "key": "dl.outside_profile",
+      "kind": "choice",
+      "older": [],
+      "scope": "repo",
+      "secret": false,
+      "unit": null,
+      "unset": {
+        "kind": "default",
+        "value": "proven"
+      }
+    },
+    {
+      "bounds": {
+        "max": null,
+        "min": null
+      },
+      "choices": null,
+      "delimiter": null,
+      "doc": "Under owl2-dl, the time one DL task may take: a commit's consistency check, a query's exact services, a classification (0 or unlimited: none).",
+      "env": "NRESE_DL_TIMEOUT_MS",
+      "fallback_env": null,
+      "key": "dl.timeout",
+      "kind": "limit",
+      "older": [],
+      "scope": "start",
+      "secret": false,
+      "unit": "duration",
+      "unset": {
+        "kind": "default",
+        "value": "30min"
+      }
+    },
+    {
+      "bounds": {
+        "max": null,
+        "min": null
+      },
+      "choices": null,
+      "delimiter": null,
+      "doc": "Under owl2-dl, what one engine run may hold of its own, checked at work boundaries (0 or unlimited: none, and a request's runs draw from its memory envelope, budgets.query_memory).",
+      "env": "NRESE_DL_MEMORY",
+      "fallback_env": null,
+      "key": "dl.memory",
+      "kind": "limit",
+      "older": [],
+      "scope": "start",
+      "secret": false,
+      "unit": "bytes",
+      "unset": {
+        "kind": "default",
+        "value": "unlimited"
+      }
+    },
+    {
+      "bounds": {
+        "max": null,
+        "min": null
+      },
+      "choices": null,
+      "delimiter": null,
+      "doc": "Under owl2-dl, the candidate answers a query checks with the exact services at most; the rest are reported unresolved (0 or unlimited: none).",
+      "env": "NRESE_DL_MAX_CANDIDATES",
+      "fallback_env": null,
+      "key": "dl.max_candidates",
+      "kind": "limit",
+      "older": [],
+      "scope": "start",
+      "secret": false,
+      "unit": "count",
+      "unset": {
+        "kind": "default",
+        "value": 1000
+      }
+    },
+    {
+      "bounds": {
+        "max": null,
+        "min": null
+      },
+      "choices": null,
+      "delimiter": null,
+      "doc": "Under owl2-dl, an exact read first refutes its candidates by one model of the premise, before the candidate limit; off, each candidate goes to its own test.",
+      "env": "NRESE_DL_MODEL_LABELS",
+      "fallback_env": null,
+      "key": "dl.model_labels",
+      "kind": "bool",
+      "older": [],
+      "scope": "start",
+      "secret": false,
+      "unit": null,
+      "unset": {
+        "kind": "default",
+        "value": false
+      }
+    },
+    {
+      "bounds": {
+        "max": null,
+        "min": null
+      },
+      "choices": null,
+      "delimiter": null,
+      "doc": "Under owl2-dl, the workers of a classification (0: every core).",
+      "env": "NRESE_DL_THREADS",
+      "fallback_env": null,
+      "key": "dl.threads",
+      "kind": "integer",
+      "older": [],
+      "scope": "start",
+      "secret": false,
+      "unit": null,
+      "unset": {
+        "kind": "default",
+        "value": 0
+      }
+    },
+    {
+      "bounds": {
+        "max": null,
+        "min": null
+      },
+      "choices": null,
+      "delimiter": null,
+      "doc": "Under owl2-dl, the most nodes one hypertableau run may hold: a deterministic budget for reproducible runs.",
+      "env": "NRESE_DL_MAX_NODES",
+      "fallback_env": null,
+      "key": "dl.max_nodes",
+      "kind": "limit",
+      "older": [],
+      "scope": "start",
+      "secret": false,
+      "unit": "count",
+      "unset": {
+        "kind": "default",
+        "value": "unlimited"
+      }
+    },
+    {
+      "bounds": {
+        "max": null,
+        "min": null
+      },
+      "choices": null,
+      "delimiter": null,
+      "doc": "Under owl2-dl, the most branch points one hypertableau run may open: a deterministic budget; past it the run decides nothing.",
+      "env": "NRESE_DL_MAX_BRANCH_POINTS",
+      "fallback_env": null,
+      "key": "dl.max_branch_points",
+      "kind": "limit",
+      "older": [],
+      "scope": "start",
+      "secret": false,
+      "unit": "count",
+      "unset": {
+        "kind": "default",
+        "value": "unlimited"
+      }
+    },
+    {
+      "bounds": {
+        "max": null,
+        "min": null
+      },
+      "choices": null,
+      "delimiter": null,
+      "doc": "Under owl2-dl, the most merges one hypertableau run may make: a deterministic budget.",
+      "env": "NRESE_DL_MAX_MERGES",
+      "fallback_env": null,
+      "key": "dl.max_merges",
+      "kind": "limit",
+      "older": [],
+      "scope": "start",
+      "secret": false,
+      "unit": "count",
+      "unset": {
+        "kind": "default",
+        "value": "unlimited"
+      }
+    },
+    {
+      "bounds": {
+        "max": null,
+        "min": null
+      },
+      "choices": null,
+      "delimiter": null,
+      "doc": "Under owl2-dl, the entailment tests one explanation or rejection evidence runs; past them the justification isn't minimal.",
+      "env": "NRESE_DL_EXPLANATION_TESTS",
+      "fallback_env": null,
+      "key": "dl.explanation_tests",
+      "kind": "limit",
+      "older": [],
+      "scope": "start",
+      "secret": false,
+      "unit": "count",
+      "unset": {
+        "kind": "default",
+        "value": "unlimited"
+      }
+    },
+    {
+      "bounds": {
+        "max": null,
+        "min": null
+      },
+      "choices": null,
+      "delimiter": null,
+      "doc": "Under owl2-dl, the time a classification's Horn lower bound may take, at most half of what is left: a route threshold, past it the hypertableau decides (0 or unlimited: only the half).",
+      "env": "NRESE_DL_LOWER_BOUND_TIMEOUT_MS",
+      "fallback_env": null,
+      "key": "dl.lower_bound_timeout",
+      "kind": "limit",
+      "older": [],
+      "scope": "start",
+      "secret": false,
+      "unit": "duration",
+      "unset": {
+        "kind": "default",
+        "value": "60s"
+      }
+    },
+    {
+      "bounds": {
+        "max": null,
+        "min": null
+      },
+      "choices": null,
+      "delimiter": null,
+      "doc": "Under owl2-dl, the most conclusions one join of the context core may produce: a route threshold, past it the hypertableau decides.",
+      "env": "NRESE_DL_MAX_JOIN",
+      "fallback_env": null,
+      "key": "dl.max_join",
+      "kind": "limit",
+      "older": [],
+      "scope": "start",
+      "secret": false,
+      "unit": "count",
+      "unset": {
+        "kind": "default",
+        "value": 1048576
+      }
+    },
+    {
+      "bounds": {
+        "max": null,
+        "min": null
+      },
+      "choices": null,
+      "delimiter": null,
+      "doc": "Under owl2-dl, the most steps one Pred join of the context core may take: a route threshold, past it the hypertableau decides.",
+      "env": "NRESE_DL_MAX_JOIN_STEPS",
+      "fallback_env": null,
+      "key": "dl.max_join_steps",
+      "kind": "limit",
+      "older": [],
+      "scope": "start",
+      "secret": false,
+      "unit": "count",
+      "unset": {
+        "kind": "default",
+        "value": 65536
+      }
+    },
+    {
+      "bounds": {
+        "max": null,
+        "min": null
+      },
+      "choices": null,
+      "delimiter": ",",
+      "doc": "The endpoints SERVICE may call (IRIs or prefixes, * for any).",
+      "env": "NRESE_FEDERATION_ALLOW",
+      "fallback_env": null,
+      "key": "federation.allow",
+      "kind": "list",
+      "older": [],
+      "scope": "start",
+      "secret": false,
+      "unit": null,
+      "unset": {
+        "kind": "optional",
+        "reason": "unset, the list is empty: SERVICE calls no endpoint"
+      }
+    },
+    {
+      "bounds": {
+        "max": null,
+        "min": null
+      },
+      "choices": [
+        "off",
+        "primary",
+        "replica"
+      ],
+      "delimiter": null,
+      "doc": "Read replicas (docs/ops/replication.md): a primary ships its log to replicas, which apply it and answer queries. Both need an on-disk store.",
+      "env": "NRESE_REPLICATION_MODE",
+      "fallback_env": null,
+      "key": "replication.mode",
+      "kind": "choice",
+      "older": [],
+      "scope": "start",
+      "secret": false,
+      "unit": null,
+      "unset": {
+        "kind": "default",
+        "value": "off"
+      }
+    },
+    {
+      "bounds": {
+        "max": null,
+        "min": null
+      },
+      "choices": null,
+      "delimiter": null,
+      "doc": "A replica's primary: its base URL (https://primary.example:8080).",
+      "env": "NRESE_REPLICATION_PRIMARY",
+      "fallback_env": null,
+      "key": "replication.primary",
+      "kind": "text",
+      "older": [],
+      "scope": "start",
+      "secret": false,
+      "unit": null,
+      "unset": {
+        "kind": "required",
+        "reason": "an address only the operator knows"
+      }
+    },
+    {
+      "bounds": {
+        "max": null,
+        "min": null
+      },
+      "choices": null,
+      "delimiter": null,
+      "doc": "The bearer token a replica presents to its primary (an administrator's).",
+      "env": "NRESE_REPLICATION_TOKEN",
+      "fallback_env": null,
+      "key": "replication.token",
+      "kind": "text",
+      "older": [],
+      "scope": "start",
+      "secret": true,
+      "unit": null,
+      "unset": {
+        "kind": "optional",
+        "reason": "a credential: only the operator has it"
+      }
+    },
+    {
+      "bounds": {
+        "max": null,
+        "min": null
+      },
+      "choices": null,
+      "delimiter": null,
+      "doc": "How long a replica waits before asking again once caught up.",
+      "env": "NRESE_REPLICATION_POLL_MS",
+      "fallback_env": null,
+      "key": "replication.poll",
+      "kind": "amount",
+      "older": [],
+      "scope": "start",
+      "secret": false,
+      "unit": "duration",
+      "unset": {
+        "kind": "default",
+        "value": "500ms"
+      }
+    },
+    {
+      "bounds": {
+        "max": null,
+        "min": null
+      },
+      "choices": null,
+      "delimiter": null,
+      "doc": "About how much log a replica asks for at once.",
+      "env": "NRESE_REPLICATION_BATCH_BYTES",
+      "fallback_env": null,
+      "key": "replication.batch_bytes",
+      "kind": "amount",
+      "older": [],
+      "scope": "start",
+      "secret": false,
+      "unit": "bytes",
+      "unset": {
+        "kind": "default",
+        "value": "8MiB"
+      }
+    },
+    {
+      "bounds": {
+        "max": null,
+        "min": null
+      },
+      "choices": null,
+      "delimiter": null,
+      "doc": "The longest one round of following the primary's log may take, its answer whole (0 or unlimited: no total limit, the 30 s limits between pieces stay).",
+      "env": "NRESE_REPLICATION_ROUND_TIMEOUT_MS",
+      "fallback_env": null,
+      "key": "replication.round_timeout",
+      "kind": "limit",
+      "older": [],
+      "scope": "start",
+      "secret": false,
+      "unit": "duration",
+      "unset": {
+        "kind": "default",
+        "value": "5min"
+      }
+    },
+    {
+      "bounds": {
+        "max": null,
+        "min": null
+      },
+      "choices": null,
+      "delimiter": null,
+      "doc": "The longest a replica waits for its primary to prepare an image, until the answer begins (0 or unlimited: no limit); the image then streams as long as its pieces come.",
+      "env": "NRESE_REPLICATION_IMAGE_TIMEOUT_MS",
+      "fallback_env": null,
+      "key": "replication.image_timeout",
+      "kind": "limit",
+      "older": [],
+      "scope": "start",
+      "secret": false,
+      "unit": "duration",
+      "unset": {
+        "kind": "default",
+        "value": "1h"
+      }
+    },
+    {
+      "bounds": {
+        "max": null,
+        "min": null
+      },
+      "choices": null,
+      "delimiter": null,
+      "doc": "Per request to an endpoint.",
+      "env": "NRESE_FEDERATION_TIMEOUT_MS",
+      "fallback_env": null,
+      "key": "federation.timeout",
+      "kind": "amount",
+      "older": [],
+      "scope": "start",
+      "secret": false,
+      "unit": "duration",
+      "unset": {
+        "kind": "default",
+        "value": "30s"
+      }
+    },
+    {
+      "bounds": {
+        "max": null,
+        "min": null
+      },
+      "choices": null,
+      "delimiter": null,
+      "doc": "Rows one request may return.",
+      "env": "NRESE_FEDERATION_MAX_ROWS",
+      "fallback_env": null,
+      "key": "federation.max_rows",
+      "kind": "integer",
+      "older": [],
+      "scope": "start",
+      "secret": false,
+      "unit": null,
+      "unset": {
+        "kind": "default",
+        "value": 1000000
+      }
+    },
+    {
+      "bounds": {
+        "max": null,
+        "min": null
+      },
+      "choices": null,
+      "delimiter": null,
+      "doc": "One query's memory envelope: its intermediate and retained results and, under owl2-dl, its DL work; 0 is unlimited.",
+      "env": "NRESE_MAX_QUERY_MEMORY_BYTES",
+      "fallback_env": null,
+      "key": "budgets.query_memory",
+      "kind": "amount",
+      "older": [
+        "policy.limits.max_query_memory_bytes"
+      ],
+      "scope": "start",
+      "secret": false,
+      "unit": "bytes-or-share",
+      "unset": {
+        "kind": "default",
+        "value": "4GiB"
+      }
+    },
+    {
+      "bounds": {
+        "max": null,
+        "min": null
+      },
+      "choices": null,
+      "delimiter": null,
+      "doc": "Every running request's envelope across the catalog: queries, updates, DL entailment checks and explanations; 0 is unlimited.",
+      "env": "NRESE_MAX_TOTAL_QUERY_MEMORY_BYTES",
+      "fallback_env": null,
+      "key": "budgets.total_query_memory",
+      "kind": "amount",
+      "older": [],
+      "scope": "start",
+      "secret": false,
+      "unit": "bytes-or-share",
+      "unset": {
+        "kind": "default",
+        "value": "50%"
+      }
+    },
+    {
+      "bounds": {
+        "max": null,
+        "min": null
+      },
+      "choices": null,
+      "delimiter": null,
+      "doc": "The memory the server may hold before a materialisation or a commit's reasoning stops with an error instead of taking the machine; 0 is unlimited.",
+      "env": "NRESE_PROCESS_MEMORY_BYTES",
+      "fallback_env": null,
+      "key": "budgets.process_memory",
+      "kind": "amount",
+      "older": [],
+      "scope": "start",
+      "secret": false,
+      "unit": "bytes-or-share",
+      "unset": {
+        "kind": "default",
+        "value": "75%"
+      }
+    },
+    {
+      "bounds": {
+        "max": null,
+        "min": null
+      },
+      "choices": [
+        "off",
+        "on",
+        "bulk"
+      ],
+      "delimiter": null,
+      "doc": "Transparent huge pages for the server's memory (Linux): on is faster over large heaps, off holds less memory while serving, bulk has them only while a bulk load or a materialisation runs.",
+      "env": "NRESE_HUGE_PAGES",
+      "fallback_env": null,
+      "key": "budgets.huge_pages",
+      "kind": "choice",
+      "older": [],
+      "scope": "process",
+      "secret": false,
+      "unit": null,
+      "unset": {
+        "kind": "default",
+        "value": "on"
+      }
+    },
+    {
+      "bounds": {
+        "max": null,
+        "min": null
+      },
+      "choices": [
+        "off",
+        "on"
+      ],
+      "delimiter": null,
+      "doc": "Memory given back between a materialisation's rounds: on lowers and steadies its peak (LUBM 100 by 14 %) for more reasoning time (5.6 %).",
+      "env": "NRESE_REASONING_RELEASE",
+      "fallback_env": null,
+      "key": "budgets.reasoning_release",
+      "kind": "choice",
+      "older": [],
+      "scope": "process",
+      "secret": false,
+      "unit": null,
+      "unset": {
+        "kind": "default",
+        "value": "off"
+      }
+    },
+    {
+      "bounds": {
+        "max": null,
+        "min": null
+      },
+      "choices": null,
+      "delimiter": null,
+      "doc": "The quads of a bulk load before they are sorted in chunks and spilled; 0 is unlimited.",
+      "env": "NRESE_BULK_LOAD_MEMORY",
+      "fallback_env": null,
+      "key": "budgets.bulk_load_memory",
+      "kind": "amount",
+      "older": [],
+      "scope": "start",
+      "secret": false,
+      "unit": "bytes-or-share",
+      "unset": {
+        "kind": "default",
+        "value": "25%"
+      }
+    },
+    {
+      "bounds": {
+        "max": null,
+        "min": null
+      },
+      "choices": null,
+      "delimiter": null,
+      "doc": "What a merge of index runs may hold beside the run it builds, by a conservative planning bound; below its floor a merge builds one order at a time (0 or unlimited: none).",
+      "env": "NRESE_COMPACTION_MEMORY",
+      "fallback_env": null,
+      "key": "budgets.compaction_memory",
+      "kind": "limit",
+      "older": [],
+      "scope": "start",
+      "secret": false,
+      "unit": "bytes-or-share",
+      "unset": {
+        "kind": "default",
+        "value": "unlimited"
+      }
+    },
+    {
+      "bounds": {
+        "max": null,
+        "min": null
+      },
+      "choices": null,
+      "delimiter": null,
+      "doc": "A query, until its last result is sent.",
+      "env": "NRESE_QUERY_TIMEOUT_MS",
+      "fallback_env": null,
+      "key": "budgets.query_timeout",
+      "kind": "amount",
+      "older": [
+        "policy.timeouts.query_ms"
+      ],
+      "scope": "repo",
+      "secret": false,
+      "unit": "duration",
+      "unset": {
+        "kind": "default",
+        "value": "30s"
+      }
+    },
+    {
+      "bounds": {
+        "max": null,
+        "min": null
+      },
+      "choices": null,
+      "delimiter": null,
+      "doc": "A SPARQL update, reasoning included.",
+      "env": "NRESE_UPDATE_TIMEOUT_MS",
+      "fallback_env": null,
+      "key": "budgets.update_timeout",
+      "kind": "amount",
+      "older": [
+        "policy.timeouts.update_ms"
+      ],
+      "scope": "start",
+      "secret": false,
+      "unit": "duration",
+      "unset": {
+        "kind": "default",
+        "value": "60s"
+      }
+    },
+    {
+      "bounds": {
+        "max": null,
+        "min": null
+      },
+      "choices": null,
+      "delimiter": null,
+      "doc": "A Graph Store or statements read.",
+      "env": "NRESE_GRAPH_READ_TIMEOUT_MS",
+      "fallback_env": null,
+      "key": "budgets.graph_read_timeout",
+      "kind": "amount",
+      "older": [
+        "policy.timeouts.graph_read_ms"
+      ],
+      "scope": "start",
+      "secret": false,
+      "unit": "duration",
+      "unset": {
+        "kind": "default",
+        "value": "30s"
+      }
+    },
+    {
+      "bounds": {
+        "max": null,
+        "min": null
+      },
+      "choices": null,
+      "delimiter": null,
+      "doc": "A Graph Store write.",
+      "env": "NRESE_GRAPH_WRITE_TIMEOUT_MS",
+      "fallback_env": null,
+      "key": "budgets.graph_write_timeout",
+      "kind": "amount",
+      "older": [
+        "policy.timeouts.graph_write_ms"
+      ],
+      "scope": "start",
+      "secret": false,
+      "unit": "duration",
+      "unset": {
+        "kind": "default",
+        "value": "60s"
+      }
+    },
+    {
+      "bounds": {
+        "max": null,
+        "min": null
+      },
+      "choices": null,
+      "delimiter": null,
+      "doc": "The text of a query.",
+      "env": "NRESE_MAX_QUERY_BYTES",
+      "fallback_env": null,
+      "key": "budgets.query_text",
+      "kind": "amount",
+      "older": [
+        "policy.limits.max_query_bytes"
+      ],
+      "scope": "start",
+      "secret": false,
+      "unit": "bytes",
+      "unset": {
+        "kind": "default",
+        "value": "1MiB"
+      }
+    },
+    {
+      "bounds": {
+        "max": null,
+        "min": null
+      },
+      "choices": null,
+      "delimiter": null,
+      "doc": "A SPARQL update request.",
+      "env": "NRESE_MAX_UPDATE_BYTES",
+      "fallback_env": null,
+      "key": "budgets.update_size",
+      "kind": "amount",
+      "older": [
+        "policy.limits.max_update_bytes"
+      ],
+      "scope": "start",
+      "secret": false,
+      "unit": "bytes",
+      "unset": {
+        "kind": "default",
+        "value": "16MiB"
+      }
+    },
+    {
+      "bounds": {
+        "max": null,
+        "min": null
+      },
+      "choices": null,
+      "delimiter": null,
+      "doc": "An RDF payload.",
+      "env": "NRESE_MAX_RDF_UPLOAD_BYTES",
+      "fallback_env": null,
+      "key": "budgets.upload_size",
+      "kind": "amount",
+      "older": [
+        "policy.limits.max_rdf_upload_bytes"
+      ],
+      "scope": "start",
+      "secret": false,
+      "unit": "bytes",
+      "unset": {
+        "kind": "default",
+        "value": "128MiB"
+      }
+    },
+    {
+      "bounds": {
+        "max": null,
+        "min": null
+      },
+      "choices": null,
+      "delimiter": null,
+      "doc": "Results of query parts (id columns) kept for repeated queries and shared sub-patterns; 0 switches the cache off. Unset: 2% of the process's memory, kept between 64MiB and 8GiB (64MiB where the memory can't be read); a share set explicitly is taken as written, without those bounds.",
+      "env": "NRESE_QUERY_CACHE_BYTES",
+      "fallback_env": null,
+      "key": "budgets.result_cache",
+      "kind": "amount",
+      "older": [
+        "store.query_cache_bytes"
+      ],
+      "scope": "start",
+      "secret": false,
+      "unit": "bytes-or-share",
+      "unset": {
+        "kind": "computed"
+      }
+    },
+    {
+      "bounds": {
+        "max": null,
+        "min": null
+      },
+      "choices": null,
+      "delimiter": ";",
+      "doc": "SPARQL query files whose results are pinned in the result cache at startup, each under its file name without the extension.",
+      "env": "NRESE_PINNED_QUERIES",
+      "fallback_env": null,
+      "key": "budgets.result_cache_pins",
+      "kind": "list",
+      "older": [],
+      "scope": "start",
+      "secret": false,
+      "unit": null,
+      "unset": {
+        "kind": "optional",
+        "reason": "unset, the list is empty: no query is pinned"
+      }
+    },
+    {
+      "bounds": {
+        "max": null,
+        "min": null
+      },
+      "choices": null,
+      "delimiter": null,
+      "doc": "The rate limits' window in seconds.",
+      "env": "NRESE_RATE_LIMIT_WINDOW_SECS",
+      "fallback_env": null,
+      "key": "policy.rate_limits.window_secs",
+      "kind": "integer",
+      "older": [],
+      "scope": "start",
+      "secret": false,
+      "unit": null,
+      "unset": {
+        "kind": "default",
+        "value": 60
+      }
+    },
+    {
+      "bounds": {
+        "max": null,
+        "min": null
+      },
+      "choices": null,
+      "delimiter": null,
+      "doc": "Read requests per client and window.",
+      "env": "NRESE_READ_REQUESTS_PER_WINDOW",
+      "fallback_env": null,
+      "key": "policy.rate_limits.read_requests_per_window",
+      "kind": "integer",
+      "older": [],
+      "scope": "start",
+      "secret": false,
+      "unit": null,
+      "unset": {
+        "kind": "default",
+        "value": 0
+      }
+    },
+    {
+      "bounds": {
+        "max": null,
+        "min": null
+      },
+      "choices": null,
+      "delimiter": null,
+      "doc": "Write requests per client and window.",
+      "env": "NRESE_WRITE_REQUESTS_PER_WINDOW",
+      "fallback_env": null,
+      "key": "policy.rate_limits.write_requests_per_window",
+      "kind": "integer",
+      "older": [],
+      "scope": "start",
+      "secret": false,
+      "unit": null,
+      "unset": {
+        "kind": "default",
+        "value": 0
+      }
+    },
+    {
+      "bounds": {
+        "max": null,
+        "min": null
+      },
+      "choices": null,
+      "delimiter": null,
+      "doc": "Administrative requests per client and window.",
+      "env": "NRESE_ADMIN_REQUESTS_PER_WINDOW",
+      "fallback_env": null,
+      "key": "policy.rate_limits.admin_requests_per_window",
+      "kind": "integer",
+      "older": [],
+      "scope": "start",
+      "secret": false,
+      "unit": null,
+      "unset": {
+        "kind": "default",
+        "value": 0
+      }
+    },
+    {
+      "bounds": {
+        "max": null,
+        "min": null
+      },
+      "choices": [
+        "problem-json",
+        "plain-text",
+        "fuseki-plain-text"
+      ],
+      "delimiter": null,
+      "doc": "How SPARQL syntax errors are answered.",
+      "env": "NRESE_SPARQL_PARSE_ERROR_PROFILE",
+      "fallback_env": null,
+      "key": "policy.sparql_parse_error_profile",
+      "kind": "choice",
+      "older": [],
+      "scope": "start",
+      "secret": false,
+      "unit": null,
+      "unset": {
+        "kind": "default",
+        "value": "problem-json"
+      }
+    },
+    {
+      "bounds": {
+        "max": null,
+        "min": null
+      },
+      "choices": null,
+      "delimiter": null,
+      "doc": "Whether the operator console is served.",
+      "env": "NRESE_ENABLE_OPERATOR_UI",
+      "fallback_env": null,
+      "key": "policy.exposure.operator_ui",
+      "kind": "bool",
+      "older": [],
+      "scope": "start",
+      "secret": false,
+      "unit": null,
+      "unset": {
+        "kind": "default",
+        "value": true
+      }
+    },
+    {
+      "bounds": {
+        "max": null,
+        "min": null
+      },
+      "choices": null,
+      "delimiter": null,
+      "doc": "Whether the Prometheus metrics are served.",
+      "env": "NRESE_ENABLE_METRICS",
+      "fallback_env": null,
+      "key": "policy.exposure.metrics",
+      "kind": "bool",
+      "older": [],
+      "scope": "start",
+      "secret": false,
+      "unit": null,
+      "unset": {
+        "kind": "default",
+        "value": true
+      }
+    },
+    {
+      "bounds": {
+        "max": null,
+        "min": null
+      },
+      "choices": [
+        "none",
+        "bearer-static",
+        "bearer-jwt",
+        "mtls",
+        "oidc-introspection"
+      ],
+      "delimiter": null,
+      "doc": "How requests are authenticated.",
+      "env": "NRESE_AUTH_MODE",
+      "fallback_env": null,
+      "key": "auth.mode",
+      "kind": "choice",
+      "older": [],
+      "scope": "start",
+      "secret": false,
+      "unit": null,
+      "unset": {
+        "kind": "default",
+        "value": "none"
+      }
+    },
+    {
+      "bounds": {
+        "max": null,
+        "min": null
+      },
+      "choices": null,
+      "delimiter": null,
+      "doc": "An access policy file, imported into the access state at the first start.",
+      "env": "NRESE_ACCESS_POLICY",
+      "fallback_env": null,
+      "key": "auth.access_policy",
+      "kind": "text",
+      "older": [],
+      "scope": "start",
+      "secret": false,
+      "unit": null,
+      "unset": {
+        "kind": "optional",
+        "reason": "an optional file: nothing is read unless it is set"
+      }
+    },
+    {
+      "bounds": {
+        "max": null,
+        "min": null
+      },
+      "choices": null,
+      "delimiter": null,
+      "doc": "What personal space and workspace graph prefixes start with.",
+      "env": "NRESE_WORKSPACE_BASE",
+      "fallback_env": null,
+      "key": "auth.workspace_base",
+      "kind": "text",
+      "older": [],
+      "scope": "start",
+      "secret": false,
+      "unit": null,
+      "unset": {
+        "kind": "default",
+        "value": "urn:nrese:"
+      }
+    },
+    {
+      "bounds": {
+        "max": null,
+        "min": null
+      },
+      "choices": null,
+      "delimiter": null,
+      "doc": "Whether users of the access state log in with passwords.",
+      "env": "NRESE_AUTH_LOCAL_LOGINS",
+      "fallback_env": null,
+      "key": "auth.local_logins",
+      "kind": "bool",
+      "older": [],
+      "scope": "start",
+      "secret": false,
+      "unit": null,
+      "unset": {
+        "kind": "default",
+        "value": true
+      }
+    },
+    {
+      "bounds": {
+        "max": null,
+        "min": null
+      },
+      "choices": null,
+      "delimiter": ",",
+      "doc": "The proxies (addresses or ranges) whose X-Forwarded-For names the client, for login throttling.",
+      "env": "NRESE_AUTH_TRUSTED_PROXIES",
+      "fallback_env": null,
+      "key": "auth.trusted_proxies",
+      "kind": "list",
+      "older": [],
+      "scope": "start",
+      "secret": false,
+      "unit": null,
+      "unset": {
+        "kind": "default",
+        "value": "127.0.0.0/8,::1"
+      }
+    },
+    {
+      "bounds": {
+        "max": null,
+        "min": null
+      },
+      "choices": null,
+      "delimiter": null,
+      "doc": "The static bearer token that may read.",
+      "env": "NRESE_AUTH_READ_TOKEN",
+      "fallback_env": null,
+      "key": "auth.bearer_static.read_token",
+      "kind": "text",
+      "older": [],
+      "scope": "start",
+      "secret": true,
+      "unit": null,
+      "unset": {
+        "kind": "optional",
+        "reason": "a credential: only the operator has it"
+      }
+    },
+    {
+      "bounds": {
+        "max": null,
+        "min": null
+      },
+      "choices": null,
+      "delimiter": null,
+      "doc": "The static bearer token that may administer.",
+      "env": "NRESE_AUTH_ADMIN_TOKEN",
+      "fallback_env": null,
+      "key": "auth.bearer_static.admin_token",
+      "kind": "text",
+      "older": [],
+      "scope": "start",
+      "secret": true,
+      "unit": null,
+      "unset": {
+        "kind": "required",
+        "reason": "a credential: only the operator has it"
+      }
+    },
+    {
+      "bounds": {
+        "max": null,
+        "min": null
+      },
+      "choices": null,
+      "delimiter": null,
+      "doc": "The HMAC secret JWTs are signed with.",
+      "env": "NRESE_AUTH_JWT_SECRET",
+      "fallback_env": null,
+      "key": "auth.bearer_jwt.shared_secret",
+      "kind": "text",
+      "older": [],
+      "scope": "start",
+      "secret": true,
+      "unit": null,
+      "unset": {
+        "kind": "required",
+        "reason": "a credential: only the operator has it"
+      }
+    },
+    {
+      "bounds": {
+        "max": null,
+        "min": null
+      },
+      "choices": null,
+      "delimiter": null,
+      "doc": "The issuer JWTs must name.",
+      "env": "NRESE_AUTH_JWT_ISSUER",
+      "fallback_env": null,
+      "key": "auth.bearer_jwt.issuer",
+      "kind": "text",
+      "older": [],
+      "scope": "start",
+      "secret": false,
+      "unit": null,
+      "unset": {
+        "kind": "optional",
+        "reason": "unset, the claim isn't checked"
+      }
+    },
+    {
+      "bounds": {
+        "max": null,
+        "min": null
+      },
+      "choices": null,
+      "delimiter": null,
+      "doc": "The audience JWTs must name.",
+      "env": "NRESE_AUTH_JWT_AUDIENCE",
+      "fallback_env": null,
+      "key": "auth.bearer_jwt.audience",
+      "kind": "text",
+      "older": [],
+      "scope": "start",
+      "secret": false,
+      "unit": null,
+      "unset": {
+        "kind": "optional",
+        "reason": "unset, the claim isn't checked"
+      }
+    },
+    {
+      "bounds": {
+        "max": null,
+        "min": null
+      },
+      "choices": null,
+      "delimiter": null,
+      "doc": "The role that may read.",
+      "env": "NRESE_AUTH_JWT_READ_ROLE",
+      "fallback_env": null,
+      "key": "auth.bearer_jwt.read_role",
+      "kind": "text",
+      "older": [],
+      "scope": "start",
+      "secret": false,
+      "unit": null,
+      "unset": {
+        "kind": "default",
+        "value": "nrese.read"
+      }
+    },
+    {
+      "bounds": {
+        "max": null,
+        "min": null
+      },
+      "choices": null,
+      "delimiter": null,
+      "doc": "The role that may administer.",
+      "env": "NRESE_AUTH_JWT_ADMIN_ROLE",
+      "fallback_env": null,
+      "key": "auth.bearer_jwt.admin_role",
+      "kind": "text",
+      "older": [],
+      "scope": "start",
+      "secret": false,
+      "unit": null,
+      "unset": {
+        "kind": "default",
+        "value": "nrese.admin"
+      }
+    },
+    {
+      "bounds": {
+        "max": null,
+        "min": null
+      },
+      "choices": null,
+      "delimiter": null,
+      "doc": "Clock leeway for expiry checks, in seconds.",
+      "env": "NRESE_AUTH_JWT_LEEWAY_SECS",
+      "fallback_env": null,
+      "key": "auth.bearer_jwt.leeway_seconds",
+      "kind": "integer",
+      "older": [],
+      "scope": "start",
+      "secret": false,
+      "unit": null,
+      "unset": {
+        "kind": "default",
+        "value": 30
+      }
+    },
+    {
+      "bounds": {
+        "max": null,
+        "min": null
+      },
+      "choices": null,
+      "delimiter": null,
+      "doc": "The header the TLS-terminating proxy passes the client certificate's subject in.",
+      "env": "NRESE_AUTH_MTLS_SUBJECT_HEADER",
+      "fallback_env": null,
+      "key": "auth.mtls.subject_header",
+      "kind": "text",
+      "older": [],
+      "scope": "start",
+      "secret": false,
+      "unit": null,
+      "unset": {
+        "kind": "default",
+        "value": "x-client-cert-subject"
+      }
+    },
+    {
+      "bounds": {
+        "max": null,
+        "min": null
+      },
+      "choices": null,
+      "delimiter": ";",
+      "doc": "The subjects that may read.",
+      "env": "NRESE_AUTH_MTLS_READ_SUBJECTS",
+      "fallback_env": null,
+      "key": "auth.mtls.read_subjects",
+      "kind": "list",
+      "older": [],
+      "scope": "start",
+      "secret": false,
+      "unit": null,
+      "unset": {
+        "kind": "optional",
+        "reason": "unset, the list is empty: no one is granted by it"
+      }
+    },
+    {
+      "bounds": {
+        "max": null,
+        "min": null
+      },
+      "choices": null,
+      "delimiter": ";",
+      "doc": "The subjects that may administer.",
+      "env": "NRESE_AUTH_MTLS_ADMIN_SUBJECTS",
+      "fallback_env": null,
+      "key": "auth.mtls.admin_subjects",
+      "kind": "list",
+      "older": [],
+      "scope": "start",
+      "secret": false,
+      "unit": null,
+      "unset": {
+        "kind": "required",
+        "reason": "the mtls mode needs it: only the operator knows its administrators"
+      }
+    },
+    {
+      "bounds": {
+        "max": null,
+        "min": null
+      },
+      "choices": null,
+      "delimiter": ",",
+      "doc": "The peers (addresses or ranges) that may send the subject header.",
+      "env": "NRESE_AUTH_MTLS_TRUSTED_PROXIES",
+      "fallback_env": null,
+      "key": "auth.mtls.trusted_proxies",
+      "kind": "list",
+      "older": [],
+      "scope": "start",
+      "secret": false,
+      "unit": null,
+      "unset": {
+        "kind": "default",
+        "value": "127.0.0.0/8,::1"
+      }
+    },
+    {
+      "bounds": {
+        "max": null,
+        "min": null
+      },
+      "choices": null,
+      "delimiter": null,
+      "doc": "The OAuth 2.0 token introspection endpoint.",
+      "env": "NRESE_AUTH_OIDC_INTROSPECTION_URL",
+      "fallback_env": null,
+      "key": "auth.oidc_introspection.introspection_url",
+      "kind": "text",
+      "older": [],
+      "scope": "start",
+      "secret": false,
+      "unit": null,
+      "unset": {
+        "kind": "required",
+        "reason": "an address only the operator knows"
+      }
+    },
+    {
+      "bounds": {
+        "max": null,
+        "min": null
+      },
+      "choices": null,
+      "delimiter": null,
+      "doc": "The client id the server introspects as.",
+      "env": "NRESE_AUTH_OIDC_CLIENT_ID",
+      "fallback_env": null,
+      "key": "auth.oidc_introspection.client_id",
+      "kind": "text",
+      "older": [],
+      "scope": "start",
+      "secret": false,
+      "unit": null,
+      "unset": {
+        "kind": "optional",
+        "reason": "the identity provider names it; unset, the server introspects without one"
+      }
+    },
+    {
+      "bounds": {
+        "max": null,
+        "min": null
+      },
+      "choices": null,
+      "delimiter": null,
+      "doc": "The client secret the server introspects with.",
+      "env": "NRESE_AUTH_OIDC_CLIENT_SECRET",
+      "fallback_env": null,
+      "key": "auth.oidc_introspection.client_secret",
+      "kind": "text",
+      "older": [],
+      "scope": "start",
+      "secret": true,
+      "unit": null,
+      "unset": {
+        "kind": "optional",
+        "reason": "a credential: only the operator has it"
+      }
+    },
+    {
+      "bounds": {
+        "max": null,
+        "min": null
+      },
+      "choices": null,
+      "delimiter": null,
+      "doc": "The role that may read.",
+      "env": "NRESE_AUTH_OIDC_READ_ROLE",
+      "fallback_env": null,
+      "key": "auth.oidc_introspection.read_role",
+      "kind": "text",
+      "older": [],
+      "scope": "start",
+      "secret": false,
+      "unit": null,
+      "unset": {
+        "kind": "default",
+        "value": "nrese.read"
+      }
+    },
+    {
+      "bounds": {
+        "max": null,
+        "min": null
+      },
+      "choices": null,
+      "delimiter": null,
+      "doc": "The role that may administer.",
+      "env": "NRESE_AUTH_OIDC_ADMIN_ROLE",
+      "fallback_env": null,
+      "key": "auth.oidc_introspection.admin_role",
+      "kind": "text",
+      "older": [],
+      "scope": "start",
+      "secret": false,
+      "unit": null,
+      "unset": {
+        "kind": "default",
+        "value": "nrese.admin"
+      }
+    },
+    {
+      "bounds": {
+        "max": null,
+        "min": null
+      },
+      "choices": null,
+      "delimiter": null,
+      "doc": "Per introspection request, in milliseconds.",
+      "env": "NRESE_AUTH_OIDC_TIMEOUT_MS",
+      "fallback_env": null,
+      "key": "auth.oidc_introspection.timeout_ms",
+      "kind": "integer",
+      "older": [],
+      "scope": "start",
+      "secret": false,
+      "unit": null,
+      "unset": {
+        "kind": "default",
+        "value": 5000
+      }
+    },
+    {
+      "bounds": {
+        "max": null,
+        "min": null
+      },
+      "choices": null,
+      "delimiter": null,
+      "doc": "Whether AI query suggestions are offered.",
+      "env": "NRESE_AI_ENABLED",
+      "fallback_env": null,
+      "key": "ai.enabled",
+      "kind": "bool",
+      "older": [],
+      "scope": "start",
+      "secret": false,
+      "unit": null,
+      "unset": {
+        "kind": "default",
+        "value": false
+      }
+    },
+    {
+      "bounds": {
+        "max": null,
+        "min": null
+      },
+      "choices": [
+        "disabled",
+        "gemini",
+        "openrouter"
+      ],
+      "delimiter": null,
+      "doc": "Who makes the suggestions.",
+      "env": "NRESE_AI_PROVIDER",
+      "fallback_env": null,
+      "key": "ai.provider",
+      "kind": "choice",
+      "older": [],
+      "scope": "start",
+      "secret": false,
+      "unit": null,
+      "unset": {
+        "kind": "default",
+        "value": "disabled"
+      }
+    },
+    {
+      "bounds": {
+        "max": null,
+        "min": null
+      },
+      "choices": null,
+      "delimiter": null,
+      "doc": "The provider's model.",
+      "env": "NRESE_AI_MODEL",
+      "fallback_env": null,
+      "key": "ai.model",
+      "kind": "text",
+      "older": [],
+      "scope": "start",
+      "secret": false,
+      "unit": null,
+      "unset": {
+        "kind": "default",
+        "value": "gemini-2.5-flash"
+      }
+    },
+    {
+      "bounds": {
+        "max": null,
+        "min": null
+      },
+      "choices": null,
+      "delimiter": null,
+      "doc": "Per suggestion request, in milliseconds.",
+      "env": "NRESE_AI_TIMEOUT_MS",
+      "fallback_env": null,
+      "key": "ai.timeout_ms",
+      "kind": "integer",
+      "older": [],
+      "scope": "start",
+      "secret": false,
+      "unit": null,
+      "unset": {
+        "kind": "default",
+        "value": 20000
+      }
+    },
+    {
+      "bounds": {
+        "max": null,
+        "min": null
+      },
+      "choices": null,
+      "delimiter": null,
+      "doc": "Suggestions per request.",
+      "env": "NRESE_AI_MAX_SUGGESTIONS",
+      "fallback_env": null,
+      "key": "ai.max_suggestions",
+      "kind": "integer",
+      "older": [],
+      "scope": "start",
+      "secret": false,
+      "unit": null,
+      "unset": {
+        "kind": "default",
+        "value": 4
+      }
+    },
+    {
+      "bounds": {
+        "max": null,
+        "min": null
+      },
+      "choices": null,
+      "delimiter": null,
+      "doc": "The system prompt of suggestion requests.",
+      "env": "NRESE_AI_SYSTEM_PROMPT",
+      "fallback_env": null,
+      "key": "ai.system_prompt",
+      "kind": "text",
+      "older": [],
+      "scope": "start",
+      "secret": false,
+      "unit": null,
+      "unset": {
+        "kind": "default",
+        "value": "You generate concise SPARQL query ideas for an RDF and OWL knowledge graph. Return strict JSON only. Prefer safe read queries. Use prefixes only when you can justify them from the prompt or context. If uncertain, use full IRIs."
+      }
+    },
+    {
+      "bounds": {
+        "max": null,
+        "min": null
+      },
+      "choices": null,
+      "delimiter": null,
+      "doc": "The Gemini API key.",
+      "env": "NRESE_AI_GOOGLE_API_KEY",
+      "fallback_env": "GOOGLE_API_KEY",
+      "key": "ai.gemini.api_key",
+      "kind": "text",
+      "older": [],
+      "scope": "start",
+      "secret": true,
+      "unit": null,
+      "unset": {
+        "kind": "required",
+        "reason": "a credential: unset, the environment's GOOGLE_API_KEY is used"
+      }
+    },
+    {
+      "bounds": {
+        "max": null,
+        "min": null
+      },
+      "choices": null,
+      "delimiter": null,
+      "doc": "The Gemini API's base URL.",
+      "env": "NRESE_AI_GOOGLE_API_BASE",
+      "fallback_env": null,
+      "key": "ai.gemini.api_base",
+      "kind": "text",
+      "older": [],
+      "scope": "start",
+      "secret": false,
+      "unit": null,
+      "unset": {
+        "kind": "default",
+        "value": "https://generativelanguage.googleapis.com"
+      }
+    },
+    {
+      "bounds": {
+        "max": null,
+        "min": null
+      },
+      "choices": null,
+      "delimiter": null,
+      "doc": "The OpenRouter API key.",
+      "env": "NRESE_AI_OPENROUTER_API_KEY",
+      "fallback_env": null,
+      "key": "ai.openrouter.api_key",
+      "kind": "text",
+      "older": [],
+      "scope": "start",
+      "secret": true,
+      "unit": null,
+      "unset": {
+        "kind": "required",
+        "reason": "a credential: only the operator has it"
+      }
+    },
+    {
+      "bounds": {
+        "max": null,
+        "min": null
+      },
+      "choices": null,
+      "delimiter": null,
+      "doc": "The OpenRouter API's base URL.",
+      "env": "NRESE_AI_OPENROUTER_API_BASE",
+      "fallback_env": null,
+      "key": "ai.openrouter.api_base",
+      "kind": "text",
+      "older": [],
+      "scope": "start",
+      "secret": false,
+      "unit": null,
+      "unset": {
+        "kind": "default",
+        "value": "https://openrouter.ai/api/v1"
+      }
+    },
+    {
+      "bounds": {
+        "max": null,
+        "min": null
+      },
+      "choices": null,
+      "delimiter": null,
+      "doc": "The site URL sent to OpenRouter.",
+      "env": "NRESE_AI_OPENROUTER_SITE_URL",
+      "fallback_env": null,
+      "key": "ai.openrouter.site_url",
+      "kind": "text",
+      "older": [],
+      "scope": "start",
+      "secret": false,
+      "unit": null,
+      "unset": {
+        "kind": "optional",
+        "reason": "optional: unset, no site URL is sent"
+      }
+    },
+    {
+      "bounds": {
+        "max": null,
+        "min": null
+      },
+      "choices": null,
+      "delimiter": null,
+      "doc": "The application name sent to OpenRouter.",
+      "env": "NRESE_AI_OPENROUTER_APP_NAME",
+      "fallback_env": null,
+      "key": "ai.openrouter.app_name",
+      "kind": "text",
+      "older": [],
+      "scope": "start",
+      "secret": false,
+      "unit": null,
+      "unset": {
+        "kind": "optional",
+        "reason": "optional: unset, no application name is sent"
+      }
+    }
+  ]
+}
