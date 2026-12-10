@@ -279,7 +279,7 @@ What holds: nothing of a transaction is visible to others before its `COMMIT`, w
 
 ### GraphDB's repository calls
 
-Three of GraphDB's repository calls (its "Managing repositories with the REST API") are served, so that a client which sets up its repository by them can do so here; nothing else of that API is (another method on these paths, or another `/rest/` path, is `404`). They answer while the default repository can't serve.
+Three of GraphDB's repository calls (its "Managing repositories with the REST API") are served, so that a client which sets up its repository by them can do so here; nothing else of that API is (another method on these paths, or another `/rest/` path, is `404`; `HEAD` is answered as HTTP answers it, as `GET` without the body). They answer while the default repository can't serve.
 
 | Path | What |
 |---|---|
@@ -288,11 +288,11 @@ Three of GraphDB's repository calls (its "Managing repositories with the REST AP
 | `POST /rest/repositories` | a repository created (administrators) from the configuration in the `multipart/form-data` part `config`, read as `PUT /repositories/{id}` reads its body, its id from `rep:repositoryID`: `201` with `Location: /rest/repositories/{id}` |
 
 What the creation answers besides `201`:
-- `409` only where an open repository has exactly this id; an id taken otherwise (another case of it, a repository of it that can't serve, its creation or removal under way, a directory of its name, a read replica) is `503` with the reason, as nothing was created.
+- `409` only where an open repository has exactly this id; an id taken otherwise (another case of it, a repository of it that can't serve, its creation or removal under way, a directory of its name) is `503` with the reason, as nothing was created. A read replica answers `404`: it takes no administrator's change, its repositories being its primary's.
 - `400` for no `config` part, a second one, a part of another name, no `rep:repositoryID`, an id that can't name a repository, a ruleset this server doesn't serve, a `ruleset` naming a ruleset file (this call reads no file on the server; use `PUT /repositories/{id}` or `nrc:rules`), and a `location` parameter or `X-GraphDB-Repository-Location` header (repositories are created on this server only).
 - `415` for a body that isn't multipart, or a `config` part of a type the server doesn't read as RDF (an untyped part, or `application/octet-stream`, is Turtle).
 - `413` for a `config` part larger than 1 MiB, or a body larger than that and 64 KiB: a repository configuration is kilobytes.
-- `403` for a request a browser marks as coming from another site: a `Sec-Fetch-Site` other than `same-origin` or `none` (so `same-site` is refused too), or without it an `Origin` whose host and port aren't the server's own (`server.public_url`'s when set, else the `Host` header's); a client that sends neither header, as every client but a browser, is served.
+- `403`, before any of its body is read, for a request a browser marks as coming from another site: a `Sec-Fetch-Site` other than `same-origin` or `none` (so `same-site` is refused too), or without it an `Origin` whose host and port aren't the server's own (`server.public_url`'s when set, else the `Host` header's), or either header sent twice; a client that sends neither header, as every client but a browser, is served.
 
 ## SHACL validation
 
