@@ -461,7 +461,7 @@ mode = "none"
     fn env_overrides_file_values() {
         let environment = env(&[
             (super::settings::BIND_ADDR.env, "127.0.0.1:9898"),
-            (names::REASONING_MODE, "disabled"),
+            (super::settings::REASONING_MODE.env, "disabled"),
         ]);
         let temp_dir = tempdir().expect("temp dir");
         let path = temp_dir.path().join("config.toml");

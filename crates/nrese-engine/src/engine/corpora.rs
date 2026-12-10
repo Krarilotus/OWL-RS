@@ -102,6 +102,11 @@ pub struct CorpusTuning {
 }
 
 impl CorpusTuning {
+    /// Minimum allowed value for `store.reader_walk_slice`.
+    pub const MIN_WALK_SLICE_WORDS: usize = 1;
+    /// Minimum allowed value for `store.reader_documents_per_probe`.
+    pub const MIN_DOCUMENTS_PER_PROBE: u64 = 1;
+
     /// The defaults, each measured.
     ///
     /// - `walk_slice_words` 1024: a walk of 1 M documents in slices of 256, 1,024 and

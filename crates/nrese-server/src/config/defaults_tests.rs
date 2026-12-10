@@ -40,7 +40,7 @@ fn schema_default(schema: &Value, key: &str) -> Option<Value> {
 /// What a setting read in one mode only needs besides, so that the mode reads it.
 fn mode_of(key: &str) -> &'static [(&'static str, &'static str)] {
     if key == "shacl.gate_severity" {
-        return &[(names::SHACL_GATE, "enforce")];
+        return &[(settings::SHACL_GATE.env, "enforce")];
     }
     match key.rsplit_once('.').map_or("", |(table, _)| table) {
         "auth.bearer_jwt" => &[
@@ -154,7 +154,7 @@ fn absences() -> Vec<(&'static str, Mode, Absent)> {
     const ANY: Mode = &[];
     const REPLICA: Mode = &[
         (settings::REPLICATION_MODE.env, "replica"),
-        (names::STORE_MODE, "on-disk"),
+        (settings::STORE_MODE.env, "on-disk"),
     ];
     const STATIC: Mode = &[(names::AUTH_MODE, "bearer-static")];
     const STATIC_ADMIN: Mode = &[
@@ -423,5 +423,71 @@ fn the_reference_and_the_schema_state_the_same_defaults() {
             }
         }
     }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// Every setting that declares integer `Bounds` in [`SETTINGS`] actually rejects values
+/// outside those bounds and accepts values on the boundary (in `ServerConfig::from_source`
+/// followed by `StoreConfig::validate`), and owning-crate defaults match `SETTINGS`.
+#[test]
+fn declared_bounds_and_owner_defaults_match_runtime() {
+    let mut wrong = Vec::new();
+    let check_accepts = |env: &str, value: u64| -> bool {
+        let mut source = KeyValueSource::default();
+        source.insert(env, value.to_string());
+        ServerConfig::from_source(&source).is_ok_and(|cfg| cfg.store.validate().is_ok())
+    };
+    let mut bounded_count = 0usize;
+    for setting in SETTINGS {
+        if let Some(min) = setting.bounds.min {
+            bounded_count += 1;
+            if min > 0 && check_accepts(setting.env, min - 1) {
+                wrong.push(format!(
+                    "{}: min={} declared, but {} was accepted",
+                    setting.key,
+                    min,
+                    min - 1
+                ));
+            }
+            if !check_accepts(setting.env, min) {
+                wrong.push(format!(
+                    "{}: min={} declared, but {} was rejected",
+                    setting.key, min, min
+                ));
+            }
+        }
+        if let Some(max) = setting.bounds.max {
+            bounded_count += 1;
+            if !check_accepts(setting.env, max) {
+                wrong.push(format!(
+                    "{}: max={} declared, but {} was rejected",
+                    setting.key, max, max
+                ));
+            }
+            if check_accepts(setting.env, max + 1) {
+                wrong.push(format!(
+                    "{}: max={} declared, but {} was accepted",
+                    setting.key,
+                    max,
+                    max + 1
+                ));
+            }
+        }
+    }
+    assert!(bounded_count >= 5, "expected at least 5 declared bounds");
+    // Owning-crate Default structs match the parsed unset configuration.
+    let empty = KeyValueSource::default();
+    let cfg = ServerConfig::from_source(&empty).expect("default config");
+    assert_eq!(cfg.store.dl, nrese_store::DlConfig::default());
+    assert_eq!(
+        cfg.store.federation,
+        nrese_store::FederationConfig::default()
+    );
+    assert_eq!(
+        cfg.replication,
+        crate::replication::ReplicationConfig::default()
+    );
+    assert_eq!(cfg.policy, crate::policy::PolicyConfig::default());
+    assert_eq!(cfg.ai, crate::ai::AiConfig::default());
     assert!(wrong.is_empty(), "{wrong:#?}");
 }

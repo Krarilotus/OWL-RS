@@ -57,8 +57,18 @@ admin_subjects = ["CN=admin,O=Test"]
             .as_deref(),
         Some("0.0.0.0:9191")
     );
-    assert_eq!(source.get(names::STORE_MODE).as_deref(), Some("on-disk"));
-    assert_eq!(source.get(names::QL_HUB_DEGREE).as_deref(), Some("4"));
+    assert_eq!(
+        source
+            .get(crate::config::settings::STORE_MODE.env)
+            .as_deref(),
+        Some("on-disk")
+    );
+    assert_eq!(
+        source
+            .get(crate::config::settings::QL_HUB_DEGREE.env)
+            .as_deref(),
+        Some("4")
+    );
     assert_eq!(
         source.get(names::AI_PROVIDER).as_deref(),
         Some("openrouter")

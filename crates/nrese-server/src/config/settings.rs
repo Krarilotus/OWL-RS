@@ -594,6 +594,464 @@ pub(super) const FEDERATION_MAX_ROWS: Setting = setting(
     "Rows one request may return.",
 );
 
+// Group 2: [store], [rdf], [gates], [shacl], [reasoner], [dl] — defined once as named Settings.
+
+pub(super) const STORE_MODE: Setting = setting(
+    "store.mode",
+    "NRESE_STORE_MODE",
+    Choice(&["in-memory", "on-disk"]),
+    Unset::Text("in-memory"),
+    "Where the store keeps its data.",
+);
+
+pub(super) const DATA_DIR: Setting = setting(
+    "store.data_dir",
+    "NRESE_DATA_DIR",
+    Text,
+    Unset::Text(nrese_store::config::DEFAULT_DATA_DIR),
+    "The data directory of an on-disk store.",
+);
+
+pub(super) const DEFAULT_GRAPH: Setting = setting(
+    "store.default_graph",
+    "NRESE_DEFAULT_GRAPH",
+    Choice(&["default", "union"]),
+    Unset::Text("default"),
+    "What a query that names no dataset reads: the default graph, or the union of all \
+     graphs.",
+);
+
+pub(super) const GEOSPARQL_RELATIONS: Setting = setting(
+    "store.geosparql_relations",
+    "NRESE_GEOSPARQL_RELATIONS",
+    Choice(&["computed", "stated"]),
+    Unset::Text("computed"),
+    "What GeoSPARQL relations in triple patterns match: those stated and those computed \
+     from the geometries (the query-rewrite extension), or the stated ones only.",
+);
+
+pub(super) const SEARCH_SCOPE: Setting = setting(
+    "store.search_scope",
+    "NRESE_SEARCH_SCOPE",
+    Choice(&["global", "reader"]),
+    Unset::Text("global"),
+    "What full-text relevance, IRI search and vector selection are computed over: the \
+     dictionary's whole indexes (global, the fastest), or what the reader's snapshot and \
+     graphs show alone (reader).",
+)
+.scope(Scope::Repo);
+
+pub(super) const READER_CORPUS_BYTES: Setting = setting(
+    "store.reader_corpus_bytes",
+    "NRESE_READER_CORPUS_BYTES",
+    Amount(Bytes),
+    Unset::Text("256MiB"),
+    "What the corpora a reader search scope keeps, and their lineage, may take within the \
+     queries' memory; the least recently used go first (a 1M-document corpus takes about \
+     250KB). A repository may set its own.",
+)
+.scope(Scope::Repo);
+
+pub(super) const READER_WALK_SLICE: Setting = setting(
+    "store.reader_walk_slice",
+    "NRESE_READER_WALK_SLICE",
+    Integer,
+    Unset::Number(nrese_store::CorpusTuning::DEFAULT.walk_slice_words as u64),
+    "Words of bits (64 terms each) one slice of a reader corpus walk covers at most; each \
+     slice also holds 16 bytes a term.",
+)
+.min(nrese_store::CorpusTuning::MIN_WALK_SLICE_WORDS as u64);
+
+pub(super) const READER_DOCUMENTS_PER_PROBE: Setting = setting(
+    "store.reader_documents_per_probe",
+    "NRESE_READER_DOCUMENTS_PER_PROBE",
+    Integer,
+    Unset::Number(nrese_store::CorpusTuning::DEFAULT.documents_per_probe),
+    "Documents a reader corpus walk visits for the work of one probe: after commits, a \
+     kept corpus is derived while the terms touched since are at most its documents over \
+     this, else walked again (measured in work; at least 1). A latency-first store with \
+     one tenant may raise it.",
+)
+.min(nrese_store::CorpusTuning::MIN_DOCUMENTS_PER_PROBE);
+
+pub(super) const IMPORT_DIR: Setting = setting(
+    "store.import_directory",
+    "NRESE_IMPORT_DIR",
+    Text,
+    Unset::Optional("a directory only the operator chooses: unset, no server-side imports"),
+    "The directory administrators import files from by name; without it there are no \
+     server-side imports.",
+);
+
+pub(super) const VERIFY_ON_OPEN: Setting = setting(
+    "store.verify_on_open",
+    "NRESE_VERIFY_ON_OPEN",
+    Bool,
+    Unset::Flag(false),
+    "Check the whole newest checkpoint when opening.",
+);
+
+pub(super) const MAP_CHECKPOINTS: Setting = setting(
+    "store.map_checkpoints",
+    "NRESE_MAP_CHECKPOINTS",
+    Bool,
+    Unset::Flag(true),
+    "Serve checkpointed data from the mapped file and free its copies in memory.",
+);
+
+pub(super) const CHECKPOINT_AFTER_WAL_BYTES: Setting = setting(
+    "store.checkpoint_after_wal",
+    "NRESE_CHECKPOINT_AFTER_WAL_BYTES",
+    Amount(Bytes),
+    Unset::Text("256MiB"),
+    "Write a checkpoint in the background once the write-ahead log has grown by this \
+     much since the last.",
+);
+
+pub(super) const WAL_ARCHIVE: Setting = setting(
+    "store.wal_archive",
+    "NRESE_WAL_ARCHIVE",
+    Bool,
+    Unset::Flag(false),
+    "Keep the WAL segments checkpoints cover, for point-in-time restores.",
+);
+
+pub(super) const WAL_DAMAGE: Setting = setting(
+    "store.wal_damage",
+    "NRESE_WAL_DAMAGE",
+    Choice(&["refuse", "keep-prefix"]),
+    Unset::Text("refuse"),
+    "Damage in the newest WAL segment that a crash mid-append doesn't leave: refuse to \
+     open, or open with the log up to it, the rest copied to wal-cut/.",
+);
+
+pub(super) const INDEX_ENCODING: Setting = setting(
+    "store.index_encoding",
+    "NRESE_INDEX_ENCODING",
+    Choice(&["fast", "compact"]),
+    Unset::Text("fast"),
+    "How index blocks are encoded when they are built.",
+)
+.scope(Scope::Process);
+
+pub(super) const VOCABULARY: Setting = setting(
+    "store.vocabulary",
+    "NRESE_VOCABULARY",
+    Choice(&["plain", "fsst"]),
+    Unset::Text("plain"),
+    "How checkpoints store the dictionary's keys.",
+)
+.scope(Scope::Process);
+
+pub(super) const INVALID_STATEMENTS: Setting = setting(
+    "store.invalid_statements",
+    "NRESE_INVALID_STATEMENTS",
+    Choice(&["quarantine", "strict"]),
+    Unset::Text("quarantine"),
+    "What a bulk load does with a statement it can't read: quarantine it and load the \
+     rest, or stop.",
+);
+
+pub(super) const ONTOLOGY_PATH: Setting = setting(
+    "store.ontology_path",
+    "NRESE_ONTOLOGY_PATH",
+    Text,
+    OPTIONAL_FILE,
+    "A file loaded at startup; a missing file is a startup error.",
+);
+
+pub(super) const GATES_UNDECIDED: Setting = setting(
+    "gates.undecided",
+    "NRESE_GATES_UNDECIDED",
+    Choice(&["mark", "refuse"]),
+    Unset::Text("mark"),
+    "What to do when the store's consistency cannot be decided.",
+);
+
+pub(super) const SHACL_SHAPES_GRAPH: Setting = setting(
+    "shacl.shapes_graph",
+    "NRESE_SHACL_SHAPES_GRAPH",
+    Text,
+    Unset::Text(nrese_store::DEFAULT_SHAPES_GRAPH),
+    "The graph of the shapes validation uses (an IRI).",
+);
+
+pub(super) const SHACL_GATE: Setting = setting(
+    "shacl.gate",
+    "NRESE_SHACL_GATE",
+    Choice(&["off", "report", "enforce"]),
+    Unset::Text("off"),
+    "SHACL as a commit gate: report what commits introduce, or reject them.",
+);
+
+pub(super) const SHACL_GATE_SEVERITY: Setting = setting(
+    "shacl.gate_severity",
+    "NRESE_SHACL_GATE_SEVERITY",
+    Choice(&["violation", "warning", "info"]),
+    Unset::Text("violation"),
+    "The least severity an enforcing gate rejects.",
+);
+
+pub(super) const SHACL_REJECT_RESULTS: Setting = setting(
+    "shacl.reject_results",
+    "NRESE_SHACL_REJECT_RESULTS",
+    Limit(None),
+    Unset::Number(nrese_store::config::DEFAULT_SHACL_REJECT_RESULTS as u64),
+    "The count limit for each list in a SHACL refusal (0 or unlimited: no count limit). The write's memory budget also applies.",
+);
+
+pub(super) const REASONING_MODE: Setting = setting(
+    "reasoner.mode",
+    "NRESE_REASONING_MODE",
+    Choice(&[
+        "disabled",
+        "rdfs",
+        "rdfs-full",
+        "rdfs-plus",
+        "owl-horst",
+        "owl2-ql",
+        "owl2-rl",
+        "owl2-dl",
+        "custom",
+    ]),
+    Unset::Text("disabled"),
+    "The ruleset materialised into the inferred stack; owl2-dl materialises OWL 2 RL and \
+     adds the OWL 2 DL engines (the dl settings).",
+)
+.scope(Scope::Repo);
+
+pub(super) const REASONING_RULES: Setting = setting(
+    "reasoner.rules",
+    "NRESE_REASONING_RULES",
+    Text,
+    OPTIONAL_FILE,
+    "A Notation3 (.n3) or GraphDB (.pie) file of user rules: the whole program in the \
+     custom mode, added to the ruleset otherwise.",
+)
+.scope(Scope::Repo);
+
+pub(super) const REASONING_EQUALITY: Setting = setting(
+    "reasoner.equality",
+    "NRESE_REASONING_EQUALITY",
+    Choice(&["representatives", "compact", "replicate"]),
+    Unset::Text("representatives"),
+    "How owl:sameAs is reasoned with and stored.",
+);
+
+pub(super) const REASONING_EQUALITY_ANSWERS: Setting = setting(
+    "reasoner.equality_answers",
+    "NRESE_REASONING_EQUALITY_ANSWERS",
+    Choice(&["strict", "canonical"]),
+    Unset::Text("strict"),
+    "With equality = compact: answer with every identity of an owl:sameAs class \
+     (strict), or with its representative only (canonical, for analytics).",
+);
+
+pub(super) const REASONING_EQUALITY_EXPANSION: Setting = setting(
+    "reasoner.equality_expansion",
+    "NRESE_REASONING_EQUALITY_EXPANSION",
+    Choice(&["late", "early"]),
+    Unset::Text("late"),
+    "With equality = compact: expand owl:sameAs classes after the joins where the \
+     answer can't tell (late) or at every read (early). The same answers.",
+);
+
+pub(super) const REASONING_UNNAMED_CLASSES: Setting = setting(
+    "reasoner.unnamed_classes",
+    "NRESE_REASONING_UNNAMED_CLASSES",
+    Choice(&["derive", "skip"]),
+    Unset::Text("derive"),
+    "Whether memberships in unnamed union classes that nothing consumes are derived.",
+);
+
+pub(super) const REASONING_QL_REWRITING: Setting = setting(
+    "reasoner.ql_rewriting",
+    "NRESE_REASONING_QL_REWRITING",
+    Choice(&["auto", "on", "off"]),
+    Unset::Text("auto"),
+    "OWL 2 QL answers through existentials by tree-witness rewriting of queries: auto \
+     under owl2-ql, on under owl2-ql and owl2-rl, or off.",
+)
+.scope(Scope::Repo);
+
+pub(super) const QL_CONSISTENCY: Setting = setting(
+    "reasoner.ql_consistency",
+    "NRESE_QL_CONSISTENCY",
+    Choice(&["off", "on"]),
+    Unset::Text("off"),
+    "Run the OWL 2 QL consistency assessment on a primary. Fixed at open.",
+);
+
+pub(super) const MAX_TRIPLE_TERM_DEPTH: Setting = setting(
+    "rdf.max_triple_term_depth",
+    "NRESE_MAX_TRIPLE_TERM_DEPTH",
+    Integer,
+    Unset::Number(nrese_rdf::MAX_TRIPLE_TERM_DEPTH as u64),
+    "How deep triple terms may nest in what the store is asked to write; deeper is refused. \
+     It may only lower the ceiling, 128.",
+)
+.max(nrese_rdf::MAX_TRIPLE_TERM_DEPTH as u64);
+
+pub(super) const QL_HUB_DEGREE: Setting = setting(
+    "reasoner.ql_hub_degree",
+    "NRESE_QL_HUB_DEGREE",
+    Integer,
+    Unset::Number(nrese_store::config::DEFAULT_QL_HUB_DEGREE as u64),
+    "Incident statements above which OWL 2 QL keeps a source record (at least 2).",
+)
+.min(nrese_store::config::MIN_QL_HUB_DEGREE as u64);
+
+pub(super) const REASONING_SUPPORT_SETS: Setting = setting(
+    "reasoner.support_sets",
+    "NRESE_REASONING_SUPPORT_SETS",
+    Integer,
+    Unset::Number(nrese_store::config::DEFAULT_SUPPORT_SETS as u64),
+    "Support graph sets kept per inferred statement for inferred = \"supported\" in the \
+     access policy (at least 1): a bound on memory and work; a reader past it is decided \
+     by the closure of its graphs, with the same answers.",
+)
+.min(nrese_store::config::MIN_SUPPORT_SETS as u64);
+
+pub(super) const DL_ANSWERS: Setting = setting(
+    "dl.answers",
+    "NRESE_DL_ANSWERS",
+    Choice(&["certain-where-complete", "sound", "exact"]),
+    Unset::Text("certain-where-complete"),
+    "Under owl2-dl, which answers a query returns: the certain ones where they can be \
+     proven complete and the sound ones otherwise, the sound lower bound alone, or \
+     certain answers or an error.",
+);
+
+pub(super) const DL_CONSISTENCY: Setting = setting(
+    "dl.consistency",
+    "NRESE_DL_CONSISTENCY",
+    Choice(&["inline", "off"]),
+    Unset::Text("inline"),
+    "Under owl2-dl, whether each commit is checked for consistency and rejected if it \
+     makes the data inconsistent (inline) or not checked (off).",
+);
+
+pub(super) const DL_OUTSIDE_PROFILE: Setting = setting(
+    "dl.outside_profile",
+    "NRESE_DL_OUTSIDE_PROFILE",
+    Choice(&["proven", "dl-part"]),
+    Unset::Text("proven"),
+    "Under owl2-dl, what a classification answers on an input outside OWL 2 DL: where a \
+     procedure proven sound for the input applies, its answer, marked as outside the \
+     profile (proven, the default); or the DL engines' answer on the part they read, \
+     marked incomplete (dl-part). A repository's outside_profile overrides it.",
+)
+.scope(Scope::Repo);
+
+pub(super) const DL_TIMEOUT_MS: Setting = setting(
+    "dl.timeout",
+    "NRESE_DL_TIMEOUT_MS",
+    Limit(Some(DurationUnit)),
+    Unset::Text("30min"),
+    "Under owl2-dl, the time one DL task may take: a commit's consistency check, a \
+     query's exact services, a classification (0 or unlimited: none).",
+);
+
+pub(super) const DL_MEMORY: Setting = setting(
+    "dl.memory",
+    "NRESE_DL_MEMORY",
+    Limit(Some(Bytes)),
+    Unset::Text("unlimited"),
+    "Under owl2-dl, what one engine run may hold of its own, checked at work \
+     boundaries (0 or unlimited: none, and a request's runs draw from its memory \
+     envelope, budgets.query_memory).",
+);
+
+pub(super) const DL_MAX_CANDIDATES: Setting = setting(
+    "dl.max_candidates",
+    "NRESE_DL_MAX_CANDIDATES",
+    Limit(None),
+    Unset::Number(nrese_store::dl::config::DEFAULT_DL_MAX_CANDIDATES as u64),
+    "Under owl2-dl, the candidate answers a query checks with the exact services at \
+     most; the rest are reported unresolved (0 or unlimited: none).",
+);
+
+pub(super) const DL_MODEL_LABELS: Setting = setting(
+    "dl.model_labels",
+    "NRESE_DL_MODEL_LABELS",
+    Bool,
+    Unset::Flag(nrese_store::dl::config::DEFAULT_DL_MODEL_LABELS),
+    "Under owl2-dl, an exact read first refutes its candidates by one model of the \
+     premise, before the candidate limit; off, each candidate goes to its own test.",
+);
+
+pub(super) const DL_THREADS: Setting = setting(
+    "dl.threads",
+    "NRESE_DL_THREADS",
+    Integer,
+    Unset::Number(nrese_store::dl::config::DEFAULT_DL_THREADS as u64),
+    "Under owl2-dl, the workers of a classification (0: every core).",
+);
+
+pub(super) const DL_MAX_NODES: Setting = setting(
+    "dl.max_nodes",
+    "NRESE_DL_MAX_NODES",
+    Limit(None),
+    Unset::Text("unlimited"),
+    "Under owl2-dl, the most nodes one hypertableau run may hold: a deterministic \
+     budget for reproducible runs.",
+);
+
+pub(super) const DL_MAX_BRANCH_POINTS: Setting = setting(
+    "dl.max_branch_points",
+    "NRESE_DL_MAX_BRANCH_POINTS",
+    Limit(None),
+    Unset::Text("unlimited"),
+    "Under owl2-dl, the most branch points one hypertableau run may open: a \
+     deterministic budget; past it the run decides nothing.",
+);
+
+pub(super) const DL_MAX_MERGES: Setting = setting(
+    "dl.max_merges",
+    "NRESE_DL_MAX_MERGES",
+    Limit(None),
+    Unset::Text("unlimited"),
+    "Under owl2-dl, the most merges one hypertableau run may make: a deterministic \
+     budget.",
+);
+
+pub(super) const DL_EXPLANATION_TESTS: Setting = setting(
+    "dl.explanation_tests",
+    "NRESE_DL_EXPLANATION_TESTS",
+    Limit(None),
+    Unset::Text("unlimited"),
+    "Under owl2-dl, the entailment tests one explanation or rejection evidence runs; \
+     past them the justification isn't minimal.",
+);
+
+pub(super) const DL_LOWER_BOUND_TIMEOUT_MS: Setting = setting(
+    "dl.lower_bound_timeout",
+    "NRESE_DL_LOWER_BOUND_TIMEOUT_MS",
+    Limit(Some(DurationUnit)),
+    Unset::Text("60s"),
+    "Under owl2-dl, the time a classification's Horn lower bound may take, at most \
+     half of what is left: a route threshold, past it the hypertableau decides \
+     (0 or unlimited: only the half).",
+);
+
+pub(super) const DL_MAX_JOIN: Setting = setting(
+    "dl.max_join",
+    "NRESE_DL_MAX_JOIN",
+    Limit(None),
+    Unset::Number(nrese_store::dl::config::DEFAULT_DL_MAX_JOIN as u64),
+    "Under owl2-dl, the most conclusions one join of the context core may produce: a \
+     route threshold, past it the hypertableau decides.",
+);
+
+pub(super) const DL_MAX_JOIN_STEPS: Setting = setting(
+    "dl.max_join_steps",
+    "NRESE_DL_MAX_JOIN_STEPS",
+    Limit(None),
+    Unset::Number(nrese_store::dl::config::DEFAULT_DL_MAX_JOIN_STEPS as u64),
+    "Under owl2-dl, the most steps one Pred join of the context core may take: a \
+     route threshold, past it the hypertableau decides.",
+);
+
 /// Every setting, in the order of the operator reference.
 pub const SETTINGS: &[Setting] = &[
     // [server]
@@ -601,404 +1059,59 @@ pub const SETTINGS: &[Setting] = &[
     DEPLOYMENT_POSTURE,
     PUBLIC_URL,
     // [store]
-    setting(
-        "store.mode",
-        names::STORE_MODE,
-        Choice(&["in-memory", "on-disk"]),
-        Unset::Text("in-memory"),
-        "Where the store keeps its data.",
-    ),
-    setting(
-        "store.data_dir",
-        names::DATA_DIR,
-        Text,
-        Unset::Text("./data"),
-        "The data directory of an on-disk store.",
-    ),
-    setting(
-        "store.default_graph",
-        names::DEFAULT_GRAPH,
-        Choice(&["default", "union"]),
-        Unset::Text("default"),
-        "What a query that names no dataset reads: the default graph, or the union of all \
-         graphs.",
-    ),
-    setting(
-        "store.geosparql_relations",
-        names::GEOSPARQL_RELATIONS,
-        Choice(&["computed", "stated"]),
-        Unset::Text("computed"),
-        "What GeoSPARQL relations in triple patterns match: those stated and those computed \
-         from the geometries (the query-rewrite extension), or the stated ones only.",
-    ),
-    setting(
-        "store.search_scope",
-        names::SEARCH_SCOPE,
-        Choice(&["global", "reader"]),
-        Unset::Text("global"),
-        "What full-text relevance, IRI search and vector selection are computed over: the \
-         dictionary's whole indexes (global, the fastest), or what the reader's snapshot and \
-         graphs show alone (reader).",
-    ),
-    setting(
-        "store.reader_corpus_bytes",
-        names::READER_CORPUS_BYTES,
-        Amount(Bytes),
-        Unset::Text("256MiB"),
-        "What the corpora a reader search scope keeps, and their lineage, may take within the \
-         queries' memory; the least recently used go first (a 1M-document corpus takes about \
-         250KB). A repository may set its own.",
-    ),
-    setting(
-        "store.reader_walk_slice",
-        names::READER_WALK_SLICE,
-        Integer,
-        Unset::Number(1024),
-        "Words of bits (64 terms each) one slice of a reader corpus walk covers at most; each \
-         slice also holds 16 bytes a term.",
-    ),
-    setting(
-        "store.reader_documents_per_probe",
-        names::READER_DOCUMENTS_PER_PROBE,
-        Integer,
-        Unset::Number(10),
-        "Documents a reader corpus walk visits for the work of one probe: after commits, a \
-         kept corpus is derived while the terms touched since are at most its documents over \
-         this, else walked again (measured in work; at least 1). A latency-first store with \
-         one tenant may raise it.",
-    ),
-    setting(
-        "store.import_directory",
-        names::IMPORT_DIR,
-        Text,
-        Unset::Optional("a directory only the operator chooses: unset, no server-side imports"),
-        "The directory administrators import files from by name; without it there are no \
-         server-side imports.",
-    ),
-    setting(
-        "store.verify_on_open",
-        names::VERIFY_ON_OPEN,
-        Bool,
-        Unset::Flag(false),
-        "Check the whole newest checkpoint when opening.",
-    ),
-    setting(
-        "store.map_checkpoints",
-        names::MAP_CHECKPOINTS,
-        Bool,
-        Unset::Flag(true),
-        "Serve checkpointed data from the mapped file and free its copies in memory.",
-    ),
-    setting(
-        "store.checkpoint_after_wal",
-        names::CHECKPOINT_AFTER_WAL_BYTES,
-        Amount(Bytes),
-        Unset::Text("256MiB"),
-        "Write a checkpoint in the background once the write-ahead log has grown by this \
-         much since the last.",
-    ),
-    setting(
-        "store.wal_archive",
-        names::WAL_ARCHIVE,
-        Bool,
-        Unset::Flag(false),
-        "Keep the WAL segments checkpoints cover, for point-in-time restores.",
-    ),
-    setting(
-        "store.wal_damage",
-        names::WAL_DAMAGE,
-        Choice(&["refuse", "keep-prefix"]),
-        Unset::Text("refuse"),
-        "Damage in the newest WAL segment that a crash mid-append doesn't leave: refuse to \
-         open, or open with the log up to it, the rest copied to wal-cut/.",
-    ),
-    setting(
-        "store.index_encoding",
-        names::INDEX_ENCODING,
-        Choice(&["fast", "compact"]),
-        Unset::Text("fast"),
-        "How index blocks are encoded when they are built.",
-    ),
-    setting(
-        "store.vocabulary",
-        names::VOCABULARY,
-        Choice(&["plain", "fsst"]),
-        Unset::Text("plain"),
-        "How checkpoints store the dictionary's keys.",
-    ),
-    setting(
-        "store.invalid_statements",
-        names::INVALID_STATEMENTS,
-        Choice(&["quarantine", "strict"]),
-        Unset::Text("quarantine"),
-        "What a bulk load does with a statement it can't read: quarantine it and load the \
-         rest, or stop.",
-    ),
-    setting(
-        "store.ontology_path",
-        names::ONTOLOGY_PATH,
-        Text,
-        OPTIONAL_FILE,
-        "A file loaded at startup; a missing file is a startup error.",
-    ),
+    STORE_MODE,
+    DATA_DIR,
+    DEFAULT_GRAPH,
+    GEOSPARQL_RELATIONS,
+    SEARCH_SCOPE,
+    READER_CORPUS_BYTES,
+    READER_WALK_SLICE,
+    READER_DOCUMENTS_PER_PROBE,
+    IMPORT_DIR,
+    VERIFY_ON_OPEN,
+    MAP_CHECKPOINTS,
+    CHECKPOINT_AFTER_WAL_BYTES,
+    WAL_ARCHIVE,
+    WAL_DAMAGE,
+    INDEX_ENCODING,
+    VOCABULARY,
+    INVALID_STATEMENTS,
+    ONTOLOGY_PATH,
     // [gates]
-    setting(
-        "gates.undecided",
-        names::GATES_UNDECIDED,
-        Choice(&["mark", "refuse"]),
-        Unset::Text("mark"),
-        "What to do when the store's consistency cannot be decided.",
-    ),
+    GATES_UNDECIDED,
     // [shacl]
-    setting(
-        "shacl.shapes_graph",
-        names::SHACL_SHAPES_GRAPH,
-        Text,
-        Unset::Text("http://rdf4j.org/schema/rdf4j#SHACLShapeGraph"),
-        "The graph of the shapes validation uses (an IRI).",
-    ),
-    setting(
-        "shacl.gate",
-        names::SHACL_GATE,
-        Choice(&["off", "report", "enforce"]),
-        Unset::Text("off"),
-        "SHACL as a commit gate: report what commits introduce, or reject them.",
-    ),
-    setting(
-        "shacl.gate_severity",
-        names::SHACL_GATE_SEVERITY,
-        Choice(&["violation", "warning", "info"]),
-        Unset::Text("violation"),
-        "The least severity an enforcing gate rejects.",
-    ),
-    setting(
-        "shacl.reject_results",
-        names::SHACL_REJECT_RESULTS,
-        Limit(None),
-        Unset::Number(10),
-        "The count limit for each list in a SHACL refusal (0 or unlimited: no count limit). The write's memory budget also applies.",
-    ),
+    SHACL_SHAPES_GRAPH,
+    SHACL_GATE,
+    SHACL_GATE_SEVERITY,
+    SHACL_REJECT_RESULTS,
     // [reasoner]
-    setting(
-        "reasoner.mode",
-        names::REASONING_MODE,
-        Choice(&[
-            "disabled",
-            "rdfs",
-            "rdfs-full",
-            "rdfs-plus",
-            "owl-horst",
-            "owl2-ql",
-            "owl2-rl",
-            "owl2-dl",
-            "custom",
-        ]),
-        Unset::Text("disabled"),
-        "The ruleset materialised into the inferred stack; owl2-dl materialises OWL 2 RL and \
-         adds the OWL 2 DL engines (the dl settings).",
-    ),
-    setting(
-        "reasoner.rules",
-        names::REASONING_RULES,
-        Text,
-        OPTIONAL_FILE,
-        "A Notation3 (.n3) or GraphDB (.pie) file of user rules: the whole program in the \
-         custom mode, added to the ruleset otherwise.",
-    ),
-    setting(
-        "reasoner.equality",
-        names::REASONING_EQUALITY,
-        Choice(&["representatives", "compact", "replicate"]),
-        Unset::Text("representatives"),
-        "How owl:sameAs is reasoned with and stored.",
-    ),
-    setting(
-        "reasoner.equality_answers",
-        names::REASONING_EQUALITY_ANSWERS,
-        Choice(&["strict", "canonical"]),
-        Unset::Text("strict"),
-        "With equality = compact: answer with every identity of an owl:sameAs class \
-         (strict), or with its representative only (canonical, for analytics).",
-    ),
-    setting(
-        "reasoner.equality_expansion",
-        names::REASONING_EQUALITY_EXPANSION,
-        Choice(&["late", "early"]),
-        Unset::Text("late"),
-        "With equality = compact: expand owl:sameAs classes after the joins where the \
-         answer can't tell (late) or at every read (early). The same answers.",
-    ),
-    setting(
-        "reasoner.unnamed_classes",
-        names::REASONING_UNNAMED_CLASSES,
-        Choice(&["derive", "skip"]),
-        Unset::Text("derive"),
-        "Whether memberships in unnamed union classes that nothing consumes are derived.",
-    ),
-    setting(
-        "reasoner.ql_rewriting",
-        names::REASONING_QL_REWRITING,
-        Choice(&["auto", "on", "off"]),
-        Unset::Text("auto"),
-        "OWL 2 QL answers through existentials by tree-witness rewriting of queries: auto \
-         under owl2-ql, on under owl2-ql and owl2-rl, or off.",
-    ),
-    setting(
-        "reasoner.ql_consistency",
-        names::QL_CONSISTENCY,
-        Choice(&["off", "on"]),
-        Unset::Text("off"),
-        "Run the OWL 2 QL consistency assessment on a primary. Fixed at open.",
-    ),
-    setting(
-        "rdf.max_triple_term_depth",
-        names::MAX_TRIPLE_TERM_DEPTH,
-        Integer,
-        Unset::Number(nrese_rdf::MAX_TRIPLE_TERM_DEPTH as u64),
-        "How deep triple terms may nest in what the store is asked to write; deeper is refused. \
-         It may only lower the ceiling, 128.",
-    ),
-    setting(
-        "reasoner.ql_hub_degree",
-        names::QL_HUB_DEGREE,
-        Integer,
-        Unset::Number(nrese_store::config::DEFAULT_QL_HUB_DEGREE as u64),
-        "Incident statements above which OWL 2 QL keeps a source record (at least 2).",
-    ),
-    setting(
-        "reasoner.support_sets",
-        names::REASONING_SUPPORT_SETS,
-        Integer,
-        Unset::Number(16),
-        "Support graph sets kept per inferred statement for inferred = \"supported\" in the \
-         access policy (at least 1): a bound on memory and work; a reader past it is decided \
-         by the closure of its graphs, with the same answers.",
-    ),
+    REASONING_MODE,
+    REASONING_RULES,
+    REASONING_EQUALITY,
+    REASONING_EQUALITY_ANSWERS,
+    REASONING_EQUALITY_EXPANSION,
+    REASONING_UNNAMED_CLASSES,
+    REASONING_QL_REWRITING,
+    QL_CONSISTENCY,
+    MAX_TRIPLE_TERM_DEPTH,
+    QL_HUB_DEGREE,
+    REASONING_SUPPORT_SETS,
     // [dl]
-    setting(
-        "dl.answers",
-        names::DL_ANSWERS,
-        Choice(&["certain-where-complete", "sound", "exact"]),
-        Unset::Text("certain-where-complete"),
-        "Under owl2-dl, which answers a query returns: the certain ones where they can be \
-         proven complete and the sound ones otherwise, the sound lower bound alone, or \
-         certain answers or an error.",
-    ),
-    setting(
-        "dl.consistency",
-        names::DL_CONSISTENCY,
-        Choice(&["inline", "off"]),
-        Unset::Text("inline"),
-        "Under owl2-dl, whether each commit is checked for consistency and rejected if it \
-         makes the data inconsistent (inline) or not checked (off).",
-    ),
-    setting(
-        "dl.outside_profile",
-        names::DL_OUTSIDE_PROFILE,
-        Choice(&["proven", "dl-part"]),
-        Unset::Text("proven"),
-        "Under owl2-dl, what a classification answers on an input outside OWL 2 DL: where a \
-         procedure proven sound for the input applies, its answer, marked as outside the \
-         profile (proven, the default); or the DL engines' answer on the part they read, \
-         marked incomplete (dl-part). A repository's outside_profile overrides it.",
-    ),
-    setting(
-        "dl.timeout",
-        names::DL_TIMEOUT_MS,
-        Limit(Some(DurationUnit)),
-        Unset::Text("30min"),
-        "Under owl2-dl, the time one DL task may take: a commit's consistency check, a \
-         query's exact services, a classification (0 or unlimited: none).",
-    ),
-    setting(
-        "dl.memory",
-        names::DL_MEMORY,
-        Limit(Some(Bytes)),
-        Unset::Text("unlimited"),
-        "Under owl2-dl, what one engine run may hold of its own, checked at work \
-         boundaries (0 or unlimited: none, and a request's runs draw from its memory \
-         envelope, budgets.query_memory).",
-    ),
-    setting(
-        "dl.max_candidates",
-        names::DL_MAX_CANDIDATES,
-        Limit(None),
-        Unset::Number(1000),
-        "Under owl2-dl, the candidate answers a query checks with the exact services at \
-         most; the rest are reported unresolved (0 or unlimited: none).",
-    ),
-    setting(
-        "dl.model_labels",
-        names::DL_MODEL_LABELS,
-        Bool,
-        Unset::Flag(false),
-        "Under owl2-dl, an exact read first refutes its candidates by one model of the \
-         premise, before the candidate limit; off, each candidate goes to its own test.",
-    ),
-    setting(
-        "dl.threads",
-        names::DL_THREADS,
-        Integer,
-        Unset::Number(0),
-        "Under owl2-dl, the workers of a classification (0: every core).",
-    ),
-    setting(
-        "dl.max_nodes",
-        names::DL_MAX_NODES,
-        Limit(None),
-        Unset::Text("unlimited"),
-        "Under owl2-dl, the most nodes one hypertableau run may hold: a deterministic \
-         budget for reproducible runs.",
-    ),
-    setting(
-        "dl.max_branch_points",
-        names::DL_MAX_BRANCH_POINTS,
-        Limit(None),
-        Unset::Text("unlimited"),
-        "Under owl2-dl, the most branch points one hypertableau run may open: a \
-         deterministic budget; past it the run decides nothing.",
-    ),
-    setting(
-        "dl.max_merges",
-        names::DL_MAX_MERGES,
-        Limit(None),
-        Unset::Text("unlimited"),
-        "Under owl2-dl, the most merges one hypertableau run may make: a deterministic \
-         budget.",
-    ),
-    setting(
-        "dl.explanation_tests",
-        names::DL_EXPLANATION_TESTS,
-        Limit(None),
-        Unset::Text("unlimited"),
-        "Under owl2-dl, the entailment tests one explanation or rejection evidence runs; \
-         past them the justification isn't minimal.",
-    ),
-    setting(
-        "dl.lower_bound_timeout",
-        names::DL_LOWER_BOUND_TIMEOUT_MS,
-        Limit(Some(DurationUnit)),
-        Unset::Text("60s"),
-        "Under owl2-dl, the time a classification's Horn lower bound may take, at most \
-         half of what is left: a route threshold, past it the hypertableau decides \
-         (0 or unlimited: only the half).",
-    ),
-    setting(
-        "dl.max_join",
-        names::DL_MAX_JOIN,
-        Limit(None),
-        Unset::Number(1_048_576),
-        "Under owl2-dl, the most conclusions one join of the context core may produce: a \
-         route threshold, past it the hypertableau decides.",
-    ),
-    setting(
-        "dl.max_join_steps",
-        names::DL_MAX_JOIN_STEPS,
-        Limit(None),
-        Unset::Number(65_536),
-        "Under owl2-dl, the most steps one Pred join of the context core may take: a \
-         route threshold, past it the hypertableau decides.",
-    ),
+    DL_ANSWERS,
+    DL_CONSISTENCY,
+    DL_OUTSIDE_PROFILE,
+    DL_TIMEOUT_MS,
+    DL_MEMORY,
+    DL_MAX_CANDIDATES,
+    DL_MODEL_LABELS,
+    DL_THREADS,
+    DL_MAX_NODES,
+    DL_MAX_BRANCH_POINTS,
+    DL_MAX_MERGES,
+    DL_EXPLANATION_TESTS,
+    DL_LOWER_BOUND_TIMEOUT_MS,
+    DL_MAX_JOIN,
+    DL_MAX_JOIN_STEPS,
     // [federation]
     FEDERATION_ALLOW,
     // [replication]
@@ -2145,7 +2258,7 @@ mod tests {
                         let rules = dir.path().join("rules.n3");
                         std::fs::write(&rules, "{ ?x <urn:p> ?y } => { ?y <urn:p> ?x } .")
                             .expect("rules");
-                        source.insert(names::REASONING_RULES, rules.display().to_string());
+                        source.insert(REASONING_RULES.env, rules.display().to_string());
                         super::super::ServerConfig::from_source(&source)
                             .unwrap_or_else(|error| panic!("{}={value}: {error:#}", setting.key));
                         continue;
@@ -2159,7 +2272,7 @@ mod tests {
                         source.insert(names::AUTH_MODE, "bearer-static");
                         source.insert(names::AUTH_READ_TOKEN, "r");
                         source.insert(names::AUTH_ADMIN_TOKEN, "a");
-                        source.insert(names::STORE_MODE, "on-disk");
+                        source.insert(STORE_MODE.env, "on-disk");
                     }
                     ("auth.mode", "bearer-static") => {
                         source.insert(names::AUTH_READ_TOKEN, "r");
@@ -2177,10 +2290,10 @@ mod tests {
                         source.insert(names::AUTH_OIDC_CLIENT_SECRET, "s");
                     }
                     ("replication.mode", "primary") => {
-                        source.insert(names::STORE_MODE, "on-disk");
+                        source.insert(STORE_MODE.env, "on-disk");
                     }
                     ("replication.mode", "replica") => {
-                        source.insert(names::STORE_MODE, "on-disk");
+                        source.insert(STORE_MODE.env, "on-disk");
                         source.insert(REPLICATION_PRIMARY.env, "https://primary:8080");
                     }
                     ("ai.provider", "gemini") => {

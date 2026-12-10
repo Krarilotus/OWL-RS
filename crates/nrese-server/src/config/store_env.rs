@@ -4,7 +4,7 @@ use anyhow::{Context, Result, bail};
 use nrese_store::{GateSeverity, ShaclGate, StoreConfig, StoreMode, UndecidedPolicy};
 
 use super::env_names as names;
-use super::env_values::parse_bool;
+use super::settings;
 use super::source::ConfigSource;
 
 pub(super) fn parse_store_config(
@@ -12,14 +12,12 @@ pub(super) fn parse_store_config(
     machine: nrese_exec::memory::Reading,
 ) -> Result<StoreConfig> {
     let defaults = StoreConfig::default();
-    let equality = parse_equality(source.get(names::REASONING_EQUALITY).as_deref())?;
+    let equality = settings::REASONING_EQUALITY
+        .read_choice(source, &[(true, false), (true, true), (false, false)])?;
     Ok(StoreConfig {
-        mode: parse_store_mode(source.get(names::STORE_MODE).as_deref())?,
-        data_dir: source
-            .get(names::DATA_DIR)
-            .map(PathBuf::from)
-            .unwrap_or(defaults.data_dir),
-        ontology_path: source.get(names::ONTOLOGY_PATH).map(PathBuf::from),
+        mode: parse_store_mode(settings::STORE_MODE.raw(source).as_deref())?,
+        data_dir: PathBuf::from(settings::DATA_DIR.read_text(source)),
+        ontology_path: settings::ONTOLOGY_PATH.raw(source).map(PathBuf::from),
         query_cache_bytes: parse_cache_bytes(
             source.get(names::QUERY_CACHE_BYTES).as_deref(),
             machine,
@@ -34,39 +32,20 @@ pub(super) fn parse_store_config(
                     .collect()
             })
             .unwrap_or_default(),
-        shapes_graph: source
-            .get(names::SHACL_SHAPES_GRAPH)
-            .unwrap_or(defaults.shapes_graph),
-        union_default_graph: parse_default_graph(source.get(names::DEFAULT_GRAPH).as_deref())?,
-        geosparql_stated_only: parse_geosparql_relations(
-            source.get(names::GEOSPARQL_RELATIONS).as_deref(),
-        )?,
-        search_scope: match choice(source, names::SEARCH_SCOPE, &["global", "reader"])? {
-            Some(1) => nrese_store::SearchScope::Reader,
-            _ => nrese_store::SearchScope::Global,
-        },
-        reader_corpus_bytes: super::env_values::parse_bytes(
+        shapes_graph: settings::SHACL_SHAPES_GRAPH.read_text(source),
+        union_default_graph: settings::DEFAULT_GRAPH.read_choice(source, &[false, true])?,
+        geosparql_stated_only: settings::GEOSPARQL_RELATIONS.read_choice(source, &[false, true])?,
+        search_scope: settings::SEARCH_SCOPE.read_choice(
             source,
-            names::READER_CORPUS_BYTES,
-            defaults.reader_corpus_bytes,
+            &[
+                nrese_store::SearchScope::Global,
+                nrese_store::SearchScope::Reader,
+            ],
         )?,
+        reader_corpus_bytes: settings::READER_CORPUS_BYTES.read_bytes(source)?,
         reader_corpus_tuning: nrese_store::CorpusTuning {
-            walk_slice_words: match super::env_values::parse_usize(
-                source,
-                names::READER_WALK_SLICE,
-                defaults.reader_corpus_tuning.walk_slice_words,
-            )? {
-                0 => bail!("{} must be at least 1", names::READER_WALK_SLICE),
-                words => words,
-            },
-            documents_per_probe: match super::env_values::parse_u64(
-                source,
-                names::READER_DOCUMENTS_PER_PROBE,
-                defaults.reader_corpus_tuning.documents_per_probe,
-            )? {
-                0 => bail!("{} must be at least 1", names::READER_DOCUMENTS_PER_PROBE),
-                documents => documents,
-            },
+            walk_slice_words: settings::READER_WALK_SLICE.read_bounded_usize(source)?,
+            documents_per_probe: settings::READER_DOCUMENTS_PER_PROBE.read_bounded_u64(source)?,
         },
         total_query_memory_bytes: parse_total_query_memory(
             source.get(names::MAX_TOTAL_QUERY_MEMORY_BYTES).as_deref(),
@@ -87,81 +66,61 @@ pub(super) fn parse_store_config(
             machine,
         )?),
         federation: parse_federation(source)?,
-        hide_unnamed_classes: parse_unnamed_classes(
-            source.get(names::REASONING_UNNAMED_CLASSES).as_deref(),
-        )?,
-        ql_rewriting: match choice(
+        hide_unnamed_classes: settings::REASONING_UNNAMED_CLASSES
+            .read_choice(source, &[false, true])?,
+        ql_rewriting: settings::REASONING_QL_REWRITING.read_choice(
             source,
-            names::REASONING_QL_REWRITING,
-            &["auto", "on", "off"],
-        )? {
-            Some(1) => nrese_store::QlRewritingMode::On,
-            Some(2) => nrese_store::QlRewritingMode::Off,
-            _ => nrese_store::QlRewritingMode::Auto,
-        },
-        ql_consistency: match choice(source, names::QL_CONSISTENCY, &["off", "on"])? {
-            Some(1) => nrese_store::QlConsistency::On,
-            _ => nrese_store::QlConsistency::Off,
-        },
-        ql_hub_degree: super::env_values::parse_usize(
-            source,
-            names::QL_HUB_DEGREE,
-            defaults.ql_hub_degree,
+            &[
+                nrese_store::QlRewritingMode::Auto,
+                nrese_store::QlRewritingMode::On,
+                nrese_store::QlRewritingMode::Off,
+            ],
         )?,
+        ql_consistency: settings::QL_CONSISTENCY.read_choice(
+            source,
+            &[
+                nrese_store::QlConsistency::Off,
+                nrese_store::QlConsistency::On,
+            ],
+        )?,
+        ql_hub_degree: settings::QL_HUB_DEGREE.read_usize(source)?,
         equality_by_representatives: equality.0,
         equality_compact: equality.1,
-        equality_canonical_answers: choice(
+        equality_canonical_answers: settings::REASONING_EQUALITY_ANSWERS
+            .read_choice(source, &[false, true])?,
+        equality_early_expansion: settings::REASONING_EQUALITY_EXPANSION
+            .read_choice(source, &[false, true])?,
+        support_sets: settings::REASONING_SUPPORT_SETS.read_usize(source)?,
+        max_triple_term_depth: settings::MAX_TRIPLE_TERM_DEPTH.read_usize(source)?,
+        verify_on_open: settings::VERIFY_ON_OPEN.read_bool(source)?,
+        map_checkpoints: settings::MAP_CHECKPOINTS.read_bool(source)?,
+        checkpoint_after_wal_bytes: settings::CHECKPOINT_AFTER_WAL_BYTES.read_bytes_u64(source)?,
+        wal_archive: settings::WAL_ARCHIVE.read_bool(source)?,
+        wal_damage: settings::WAL_DAMAGE.read_choice(
             source,
-            names::REASONING_EQUALITY_ANSWERS,
-            &["strict", "canonical"],
-        )? == Some(1),
-        equality_early_expansion: choice(
-            source,
-            names::REASONING_EQUALITY_EXPANSION,
-            &["late", "early"],
-        )? == Some(1),
-        support_sets: super::env_values::parse_usize(
-            source,
-            names::REASONING_SUPPORT_SETS,
-            defaults.support_sets,
+            &[
+                nrese_store::WalDamage::Refuse,
+                nrese_store::WalDamage::KeepPrefix,
+            ],
         )?,
-        max_triple_term_depth: super::env_values::parse_usize(
-            source,
-            names::MAX_TRIPLE_TERM_DEPTH,
-            defaults.max_triple_term_depth,
-        )?,
-        verify_on_open: parse_bool(source, names::VERIFY_ON_OPEN, defaults.verify_on_open)?,
-        map_checkpoints: parse_bool(source, names::MAP_CHECKPOINTS, defaults.map_checkpoints)?,
-        checkpoint_after_wal_bytes: match source.get(names::CHECKPOINT_AFTER_WAL_BYTES) {
-            Some(text) => super::units::parse_size(&text).with_context(|| {
-                format!("failed to parse {}", names::CHECKPOINT_AFTER_WAL_BYTES)
-            })?,
-            None => defaults.checkpoint_after_wal_bytes,
-        },
-        wal_archive: parse_bool(source, names::WAL_ARCHIVE, defaults.wal_archive)?,
-        wal_damage: match choice(source, names::WAL_DAMAGE, &["refuse", "keep-prefix"])? {
-            None => defaults.wal_damage,
-            Some(0) => nrese_store::WalDamage::Refuse,
-            Some(_) => nrese_store::WalDamage::KeepPrefix,
-        },
-        index_encoding: match source.get(names::INDEX_ENCODING) {
+        index_encoding: match settings::INDEX_ENCODING.raw(source) {
             None => defaults.index_encoding,
             Some(name) => {
                 nrese_store::IndexEncoding::from_name(name.trim()).with_context(|| {
                     format!(
                         "{} must be 'fast' or 'compact', not '{name}'",
-                        names::INDEX_ENCODING
+                        settings::INDEX_ENCODING.env
                     )
                 })?
             }
         },
-        vocabulary: match source.get(names::VOCABULARY) {
+        vocabulary: match settings::VOCABULARY.raw(source) {
             None => defaults.vocabulary,
             Some(name) => {
                 nrese_store::VocabularyEncoding::from_name(name.trim()).with_context(|| {
                     format!(
                         "{} must be 'plain' or 'fsst', not '{name}'",
-                        names::VOCABULARY
+                        settings::VOCABULARY.env
                     )
                 })?
             }
@@ -177,28 +136,17 @@ pub(super) fn parse_store_config(
             |text| super::units::parse_memory_limit(text, machine, names::COMPACTION_MEMORY),
         )?
         .unwrap_or(0),
-        invalid_statements: match choice(
+        invalid_statements: settings::INVALID_STATEMENTS.read_choice(
             source,
-            names::INVALID_STATEMENTS,
-            &["quarantine", "strict"],
-        )? {
-            None | Some(0) => nrese_store::InvalidStatements::Quarantine,
-            Some(_) => nrese_store::InvalidStatements::Strict,
-        },
-        gates_undecided: match choice(source, names::GATES_UNDECIDED, &["mark", "refuse"])? {
-            None | Some(0) => UndecidedPolicy::Mark,
-            Some(_) => UndecidedPolicy::Refuse,
-        },
-        shacl_gate: parse_shacl_gate(
-            source.get(names::SHACL_GATE).as_deref(),
-            source.get(names::SHACL_GATE_SEVERITY).as_deref(),
+            &[
+                nrese_store::InvalidStatements::Quarantine,
+                nrese_store::InvalidStatements::Strict,
+            ],
         )?,
-        shacl_reject_results: super::env_values::parse_limit(
-            source,
-            names::SHACL_REJECT_RESULTS,
-            defaults.shacl_reject_results,
-            |text| Ok(text.parse()?),
-        )?,
+        gates_undecided: settings::GATES_UNDECIDED
+            .read_choice(source, &[UndecidedPolicy::Mark, UndecidedPolicy::Refuse])?,
+        shacl_gate: parse_shacl_gate(source)?,
+        shacl_reject_results: settings::SHACL_REJECT_RESULTS.read_usize_limit(source)?,
         dl: parse_dl(source)?,
         // The role is `replication.mode`'s, set at the open (`main.rs`).
         replica: false,
@@ -209,80 +157,31 @@ pub(super) fn parse_store_config(
 fn parse_dl(source: &dyn ConfigSource) -> Result<nrese_store::DlConfig> {
     use nrese_store::{DlAnswers, DlConsistency, OutsideProfile};
     let defaults = nrese_store::DlConfig::default();
-    let answers = match choice(
-        source,
-        names::DL_ANSWERS,
-        &["certain-where-complete", "sound", "exact"],
-    )? {
-        None => defaults.answers,
-        Some(at) => [
-            DlAnswers::CertainWhereComplete,
-            DlAnswers::Sound,
-            DlAnswers::Exact,
-        ][at],
-    };
-    let consistency = match choice(source, names::DL_CONSISTENCY, &["inline", "off"])? {
-        None => defaults.consistency,
-        Some(at) => [DlConsistency::Inline, DlConsistency::Off][at],
-    };
-    let outside_profile = match choice(source, names::DL_OUTSIDE_PROFILE, &["proven", "dl-part"])? {
-        None => defaults.outside_profile,
-        Some(at) => [OutsideProfile::Proven, OutsideProfile::DlPart][at],
-    };
-    // Every budget: a value, or 0 or `unlimited` for none.
-    use super::env_values::parse_limit;
-    let millis = |text: &str| super::units::parse_duration_ms(text);
-    let duration = |name, default: Option<std::time::Duration>| {
-        let default = default.map(|d| d.as_millis() as u64);
-        parse_limit(source, name, default, millis)
-            .map(|ms| ms.map(std::time::Duration::from_millis))
-    };
-    let bytes = |text: &str| super::units::parse_size(text).map(|b| b as usize);
-    let count = |text: &str| -> Result<usize> { Ok(text.parse()?) };
-    let count64 = |text: &str| -> Result<u64> { Ok(text.parse()?) };
     Ok(nrese_store::DlConfig {
-        answers,
-        consistency,
-        timeout: duration(names::DL_TIMEOUT_MS, defaults.timeout)?,
-        memory_bytes: parse_limit(source, names::DL_MEMORY, defaults.memory_bytes, bytes)?,
-        max_candidates: parse_limit(
+        answers: settings::DL_ANSWERS.read_choice(
             source,
-            names::DL_MAX_CANDIDATES,
-            defaults.max_candidates,
-            count,
+            &[
+                DlAnswers::CertainWhereComplete,
+                DlAnswers::Sound,
+                DlAnswers::Exact,
+            ],
         )?,
-        threads: super::env_values::parse_usize(source, names::DL_THREADS, defaults.threads)?,
-        max_nodes: parse_limit(source, names::DL_MAX_NODES, defaults.max_nodes, count)?,
-        max_branch_points: parse_limit(
-            source,
-            names::DL_MAX_BRANCH_POINTS,
-            defaults.max_branch_points,
-            count64,
-        )?,
-        max_merges: parse_limit(source, names::DL_MAX_MERGES, defaults.max_merges, count64)?,
-        explanation_tests: parse_limit(
-            source,
-            names::DL_EXPLANATION_TESTS,
-            defaults.explanation_tests,
-            count,
-        )?,
-        lower_bound_timeout: duration(
-            names::DL_LOWER_BOUND_TIMEOUT_MS,
-            defaults.lower_bound_timeout,
-        )?,
-        max_join: parse_limit(source, names::DL_MAX_JOIN, defaults.max_join, count)?,
-        max_join_steps: parse_limit(
-            source,
-            names::DL_MAX_JOIN_STEPS,
-            defaults.max_join_steps,
-            count,
-        )?,
-        outside_profile,
-        model_labels: super::env_values::parse_bool(
-            source,
-            names::DL_MODEL_LABELS,
-            defaults.model_labels,
-        )?,
+        consistency: settings::DL_CONSISTENCY
+            .read_choice(source, &[DlConsistency::Inline, DlConsistency::Off])?,
+        timeout: settings::DL_TIMEOUT_MS.read_duration_limit(source)?,
+        memory_bytes: settings::DL_MEMORY.read_bytes_limit(source)?,
+        max_candidates: settings::DL_MAX_CANDIDATES.read_usize_limit(source)?,
+        threads: settings::DL_THREADS.read_usize(source)?,
+        max_nodes: settings::DL_MAX_NODES.read_usize_limit(source)?,
+        max_branch_points: settings::DL_MAX_BRANCH_POINTS.read_u64_limit(source)?,
+        max_merges: settings::DL_MAX_MERGES.read_u64_limit(source)?,
+        explanation_tests: settings::DL_EXPLANATION_TESTS.read_usize_limit(source)?,
+        lower_bound_timeout: settings::DL_LOWER_BOUND_TIMEOUT_MS.read_duration_limit(source)?,
+        max_join: settings::DL_MAX_JOIN.read_usize_limit(source)?,
+        max_join_steps: settings::DL_MAX_JOIN_STEPS.read_usize_limit(source)?,
+        outside_profile: settings::DL_OUTSIDE_PROFILE
+            .read_choice(source, &[OutsideProfile::Proven, OutsideProfile::DlPart])?,
+        model_labels: settings::DL_MODEL_LABELS.read_bool(source)?,
         // The library's setting only: the server keeps its defaults.
         treatments: defaults.treatments,
     })
@@ -306,42 +205,23 @@ fn parse_cache_bytes(input: Option<&str>, machine: nrese_store::memory::Reading)
 
 /// The SHACL commit gate: `off` (the default), `report`, or `enforce` at a severity
 /// (`violation`, the default, `warning` or `info`).
-fn parse_shacl_gate(gate: Option<&str>, severity: Option<&str>) -> Result<ShaclGate> {
-    let severity = match severity.map(str::to_ascii_lowercase).as_deref() {
-        None | Some("violation") => GateSeverity::Violation,
-        Some("warning") => GateSeverity::Warning,
-        Some("info") => GateSeverity::Info,
-        Some(unknown) => bail!(
-            "unsupported value '{unknown}' in {} (expected 'violation', 'warning' or 'info')",
-            names::SHACL_GATE_SEVERITY
-        ),
-    };
-    Ok(match gate.map(str::to_ascii_lowercase).as_deref() {
-        None | Some("off") => ShaclGate::Off,
-        Some("report") => ShaclGate::Report,
-        Some("enforce") => ShaclGate::Enforce(severity),
-        Some(unknown) => bail!(
-            "unsupported value '{unknown}' in {} (expected 'off', 'report' or 'enforce')",
-            names::SHACL_GATE
-        ),
-    })
-}
-
-/// Memberships in unnamed union classes that nothing consumes: `derive` them (OWL 2 RL
-/// as written, the default) or `skip` them.
-/// `reasoner.equality`: whether full materialisations compute over representatives, and
-/// whether the store keeps the closure over them.
-fn parse_equality(input: Option<&str>) -> Result<(bool, bool)> {
-    Ok(match input.map(str::to_ascii_lowercase).as_deref() {
-        None | Some("representatives") => (true, false),
-        Some("compact") => (true, true),
-        Some("replicate") => (false, false),
-        Some(unknown) => bail!(
-            "unsupported value '{unknown}' in {} (expected 'representatives', 'compact' or \
-             'replicate')",
-            names::REASONING_EQUALITY
-        ),
-    })
+fn parse_shacl_gate(source: &dyn ConfigSource) -> Result<ShaclGate> {
+    let severity = settings::SHACL_GATE_SEVERITY.read_choice(
+        source,
+        &[
+            GateSeverity::Violation,
+            GateSeverity::Warning,
+            GateSeverity::Info,
+        ],
+    )?;
+    settings::SHACL_GATE.read_choice(
+        source,
+        &[
+            ShaclGate::Off,
+            ShaclGate::Report,
+            ShaclGate::Enforce(severity),
+        ],
+    )
 }
 
 /// The index of the value of `name` among `choices` (case-insensitive); `None` if unset.
@@ -363,32 +243,21 @@ fn choice(source: &dyn ConfigSource, name: &str, choices: &[&str]) -> Result<Opt
     }
 }
 
-fn parse_unnamed_classes(input: Option<&str>) -> Result<bool> {
-    match input.map(str::to_ascii_lowercase).as_deref() {
-        None | Some("derive") => Ok(false),
-        Some("skip") => Ok(true),
-        Some(unknown) => bail!(
-            "unsupported value '{unknown}' in {} (expected 'derive' or 'skip')",
-            names::REASONING_UNNAMED_CLASSES
-        ),
-    }
-}
-
 /// `SERVICE` endpoints: comma-separated IRIs or prefixes, `*` for any; none by default.
 fn parse_federation(source: &dyn ConfigSource) -> Result<nrese_store::FederationConfig> {
-    let allow = super::settings::FEDERATION_ALLOW.read_list(source);
+    let allow = settings::FEDERATION_ALLOW.read_list(source);
     for entry in &allow {
         if entry != "*" && !(entry.starts_with("http://") || entry.starts_with("https://")) {
             bail!(
                 "{}: '{entry}' is neither an http(s) endpoint (or prefix) nor '*'",
-                super::settings::FEDERATION_ALLOW.env
+                settings::FEDERATION_ALLOW.env
             );
         }
     }
     Ok(nrese_store::FederationConfig {
         allow,
-        timeout_ms: super::settings::FEDERATION_TIMEOUT_MS.read_duration_ms(source)?,
-        max_rows: super::settings::FEDERATION_MAX_ROWS.read_usize_trimmed(source)?,
+        timeout_ms: settings::FEDERATION_TIMEOUT_MS.read_duration_ms(source)?,
+        max_rows: settings::FEDERATION_MAX_ROWS.read_usize_trimmed(source)?,
     })
 }
 
@@ -426,49 +295,17 @@ fn parse_total_query_memory(
     Ok(bytes as usize)
 }
 
-/// What a query without a dataset reads as its default graph: `default` (only the
-/// default graph, as the SPARQL specification describes a plain dataset) or `union` (the
-/// merge of all graphs, as GraphDB, RDF4J stores and Blazegraph do).
-fn parse_default_graph(input: Option<&str>) -> Result<bool> {
-    match input.map(str::to_ascii_lowercase).as_deref() {
-        None | Some("default") => Ok(false),
-        Some("union") => Ok(true),
-        Some(unknown) => bail!(
-            "unsupported value '{unknown}' in {} (expected 'default' or 'union')",
-            names::DEFAULT_GRAPH
-        ),
-    }
-}
-
-fn parse_geosparql_relations(input: Option<&str>) -> Result<bool> {
-    match input.map(str::to_ascii_lowercase).as_deref() {
-        None | Some("computed") => Ok(false),
-        Some("stated") => Ok(true),
-        Some(unknown) => bail!(
-            "unsupported value '{unknown}' in {} (expected 'computed' or 'stated')",
-            names::GEOSPARQL_RELATIONS
-        ),
-    }
-}
-
 /// Unknown values are a startup error rather than a silent switch to another storage mode.
 fn parse_store_mode(input: Option<&str>) -> Result<StoreMode> {
-    let Some(input) = input else {
-        return Ok(default_store_mode());
-    };
-    match input.to_ascii_lowercase().as_str() {
+    let value = input.unwrap_or(settings::STORE_MODE.default_str());
+    match value.to_ascii_lowercase().as_str() {
         "inmemory" | "in-memory" | "memory" => Ok(StoreMode::InMemory),
         "ondisk" | "on-disk" | "disk" | "durable" => Ok(StoreMode::OnDisk),
         unknown => bail!(
             "unsupported value '{unknown}' in {} (expected 'in-memory' or 'on-disk')",
-            names::STORE_MODE
+            settings::STORE_MODE.env
         ),
     }
-}
-
-/// In-memory unless configured otherwise, so a bare `cargo run` never writes to disk.
-const fn default_store_mode() -> StoreMode {
-    StoreMode::InMemory
 }
 
 #[cfg(test)]
@@ -476,7 +313,7 @@ mod tests {
     use nrese_store::{DlAnswers, DlConfig, DlConsistency, StoreMode};
 
     use super::super::source::KeyValueSource;
-    use super::{names, parse_dl, parse_store_config, parse_store_mode};
+    use super::{parse_dl, parse_store_config, parse_store_mode, settings};
 
     /// Spec: docs/ops/config-reference.md, `reasoner.support_sets` (env
     /// `NRESE_REASONING_SUPPORT_SETS`, default 16): the store keeps the value given, the
@@ -486,7 +323,7 @@ mod tests {
         let cap = |value: Option<&str>| {
             let mut source = KeyValueSource::default();
             if let Some(value) = value {
-                source.insert(names::REASONING_SUPPORT_SETS, value);
+                source.insert(settings::REASONING_SUPPORT_SETS.env, value);
             }
             parse_store_config(&source, Ok(16 << 30))
                 .unwrap()
@@ -521,9 +358,9 @@ mod tests {
             }
         );
         let set = parse(&[
-            (names::READER_CORPUS_BYTES, "1GiB"),
-            (names::READER_WALK_SLICE, "256"),
-            (names::READER_DOCUMENTS_PER_PROBE, "4"),
+            (settings::READER_CORPUS_BYTES.env, "1GiB"),
+            (settings::READER_WALK_SLICE.env, "256"),
+            (settings::READER_DOCUMENTS_PER_PROBE.env, "4"),
         ])
         .unwrap();
         assert_eq!(set.reader_corpus_bytes, 1 << 30);
@@ -534,7 +371,10 @@ mod tests {
                 documents_per_probe: 4
             }
         );
-        for name in [names::READER_WALK_SLICE, names::READER_DOCUMENTS_PER_PROBE] {
+        for name in [
+            settings::READER_WALK_SLICE.env,
+            settings::READER_DOCUMENTS_PER_PROBE.env,
+        ] {
             let refused = parse(&[(name, "0")]).map(|_| ()).unwrap_err();
             assert!(refused.to_string().contains(name), "{name}: {refused}");
         }
@@ -545,13 +385,13 @@ mod tests {
         let source = KeyValueSource::default();
         assert_eq!(parse_dl(&source).unwrap(), DlConfig::default());
         let mut source = KeyValueSource::default();
-        source.insert(names::DL_ANSWERS, "exact");
-        source.insert(names::DL_CONSISTENCY, "off");
-        source.insert(names::DL_TIMEOUT_MS, "90s");
-        source.insert(names::DL_MEMORY, "1GiB");
-        source.insert(names::DL_MAX_CANDIDATES, "50");
-        source.insert(names::DL_THREADS, "2");
-        source.insert(names::DL_OUTSIDE_PROFILE, "dl-part");
+        source.insert(settings::DL_ANSWERS.env, "exact");
+        source.insert(settings::DL_CONSISTENCY.env, "off");
+        source.insert(settings::DL_TIMEOUT_MS.env, "90s");
+        source.insert(settings::DL_MEMORY.env, "1GiB");
+        source.insert(settings::DL_MAX_CANDIDATES.env, "50");
+        source.insert(settings::DL_THREADS.env, "2");
+        source.insert(settings::DL_OUTSIDE_PROFILE.env, "dl-part");
         let dl = parse_dl(&source).unwrap();
         assert_eq!(dl.answers, DlAnswers::Exact);
         assert_eq!(dl.consistency, DlConsistency::Off);
@@ -560,7 +400,7 @@ mod tests {
         assert_eq!(dl.memory_bytes, Some(1 << 30));
         assert_eq!((dl.max_candidates, dl.threads), (Some(50), 2));
         let mut source = KeyValueSource::default();
-        source.insert(names::DL_ANSWERS, "complete");
+        source.insert(settings::DL_ANSWERS.env, "complete");
         assert!(parse_dl(&source).is_err());
     }
 
@@ -571,13 +411,13 @@ mod tests {
     fn a_dl_budget_below_one_unit_or_past_the_range_is_refused() {
         let mut wrong = Vec::new();
         for (name, value) in [
-            (names::DL_TIMEOUT_MS, "0.1ms"),
-            (names::DL_TIMEOUT_MS, "0.4"),
-            (names::DL_LOWER_BOUND_TIMEOUT_MS, "0.1ms"),
-            (names::DL_MEMORY, "0.4"),
-            (names::DL_MEMORY, "0.4B"),
-            (names::DL_MEMORY, "17179869184GiB"),
-            (names::DL_TIMEOUT_MS, "5124095576030432h"),
+            (settings::DL_TIMEOUT_MS.env, "0.1ms"),
+            (settings::DL_TIMEOUT_MS.env, "0.4"),
+            (settings::DL_LOWER_BOUND_TIMEOUT_MS.env, "0.1ms"),
+            (settings::DL_MEMORY.env, "0.4"),
+            (settings::DL_MEMORY.env, "0.4B"),
+            (settings::DL_MEMORY.env, "17179869184GiB"),
+            (settings::DL_TIMEOUT_MS.env, "5124095576030432h"),
         ] {
             let mut source = KeyValueSource::default();
             source.insert(name, value);
@@ -603,9 +443,9 @@ mod tests {
         let tiny = format!("0.{}1", "0".repeat(400));
         let mut wrong = Vec::new();
         for (name, value) in [
-            (names::DL_TIMEOUT_MS, format!("{tiny}ms")),
-            (names::DL_LOWER_BOUND_TIMEOUT_MS, format!("{tiny}ms")),
-            (names::DL_MEMORY, format!("{tiny}B")),
+            (settings::DL_TIMEOUT_MS.env, format!("{tiny}ms")),
+            (settings::DL_LOWER_BOUND_TIMEOUT_MS.env, format!("{tiny}ms")),
+            (settings::DL_MEMORY.env, format!("{tiny}B")),
         ] {
             let mut source = KeyValueSource::default();
             source.insert(name, &value);
@@ -627,16 +467,16 @@ mod tests {
     fn every_dl_budget_takes_a_value_zero_or_unlimited() {
         use std::time::Duration;
         let budgets = [
-            names::DL_TIMEOUT_MS,
-            names::DL_MEMORY,
-            names::DL_MAX_CANDIDATES,
-            names::DL_MAX_NODES,
-            names::DL_MAX_BRANCH_POINTS,
-            names::DL_MAX_MERGES,
-            names::DL_EXPLANATION_TESTS,
-            names::DL_LOWER_BOUND_TIMEOUT_MS,
-            names::DL_MAX_JOIN,
-            names::DL_MAX_JOIN_STEPS,
+            settings::DL_TIMEOUT_MS.env,
+            settings::DL_MEMORY.env,
+            settings::DL_MAX_CANDIDATES.env,
+            settings::DL_MAX_NODES.env,
+            settings::DL_MAX_BRANCH_POINTS.env,
+            settings::DL_MAX_MERGES.env,
+            settings::DL_EXPLANATION_TESTS.env,
+            settings::DL_LOWER_BOUND_TIMEOUT_MS.env,
+            settings::DL_MAX_JOIN.env,
+            settings::DL_MAX_JOIN_STEPS.env,
         ];
         let set = |value: &str| {
             let mut source = KeyValueSource::default();

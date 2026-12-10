@@ -84,10 +84,8 @@ pub(super) fn parse_policy_config(
             .unwrap_or_else(|| "urn:nrese:".to_owned()),
         local_logins: parse_bool(source, names::LOCAL_LOGINS, true)?,
         trusted_proxies: super::auth_env::parse_ranges(source, names::AUTH_TRUSTED_PROXIES)?,
-        import_directory: source
-            .get(names::IMPORT_DIR)
-            .map(|dir| dir.trim().to_owned())
-            .filter(|dir| !dir.is_empty())
+        import_directory: super::settings::IMPORT_DIR
+            .read_optional_trimmed(source)
             .map(std::path::PathBuf::from),
     })
 }

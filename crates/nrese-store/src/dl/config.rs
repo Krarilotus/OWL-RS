@@ -141,16 +141,24 @@ pub struct DlConfig {
     pub treatments: nrese_owl::Treatments,
 }
 
+/// Default values for [`DlConfig`], shared with `nrese-server/src/config/settings.rs`.
+pub const DEFAULT_DL_TIMEOUT_SECS: u64 = 30 * 60;
+pub const DEFAULT_DL_MAX_CANDIDATES: usize = 1_000;
+pub const DEFAULT_DL_THREADS: usize = 0;
+pub const DEFAULT_DL_MODEL_LABELS: bool = false;
+pub const DEFAULT_DL_MAX_JOIN: usize = nrese_dl::classify::DEFAULT_MAX_JOIN;
+pub const DEFAULT_DL_MAX_JOIN_STEPS: usize = nrese_dl::classify::DEFAULT_MAX_JOIN_STEPS;
+
 impl Default for DlConfig {
     fn default() -> Self {
         let routes = nrese_dl::classify::Options::default();
         Self {
             answers: DlAnswers::default(),
             consistency: DlConsistency::default(),
-            timeout: Some(Duration::from_secs(30 * 60)),
+            timeout: Some(Duration::from_secs(DEFAULT_DL_TIMEOUT_SECS)),
             memory_bytes: None,
-            max_candidates: Some(1_000),
-            threads: 0,
+            max_candidates: Some(DEFAULT_DL_MAX_CANDIDATES),
+            threads: DEFAULT_DL_THREADS,
             max_nodes: None,
             max_branch_points: None,
             max_merges: None,
@@ -159,7 +167,7 @@ impl Default for DlConfig {
             max_join: routes.max_join,
             max_join_steps: routes.max_join_steps,
             outside_profile: OutsideProfile::default(),
-            model_labels: false,
+            model_labels: DEFAULT_DL_MODEL_LABELS,
             treatments: nrese_owl::Treatments::default(),
         }
     }

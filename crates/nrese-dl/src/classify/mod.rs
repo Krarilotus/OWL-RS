@@ -114,6 +114,11 @@ impl Options {
     }
 }
 
+/// Default route thresholds for [`Options`], shared with `nrese-store` and `nrese-server`.
+pub const DEFAULT_LOWER_BOUND_TIMEOUT_SECS: u64 = 60;
+pub const DEFAULT_MAX_JOIN: usize = 1 << 20;
+pub const DEFAULT_MAX_JOIN_STEPS: usize = 1 << 16;
+
 impl Default for Options {
     fn default() -> Self {
         Self {
@@ -133,15 +138,15 @@ impl Default for Options {
             timeout: None,
             // ore_ont_7127 (65 k classes) needs 3.9 s, and then no class needs a test: at
             // 2 s it ran out, and 65 k tests took 43 s.
-            lower_bound_timeout: Some(Duration::from_secs(60)),
+            lower_bound_timeout: Some(Duration::from_secs(DEFAULT_LOWER_BOUND_TIMEOUT_SECS)),
             // Split: successors whose filler isn't certain get a context per Skolem
             // function, not one shared by all (where it formed, that hub held up to 99 %
             // of the clauses; ORE development A/B in the commit that made it default).
             lower_bound_strategy: crate::context::Strategy::Split,
             // Route thresholds, measured on the ORE development set: a join past them is
             // cheaper to leave to the hypertableau than to finish.
-            max_join: Some(1 << 20),
-            max_join_steps: Some(1 << 16),
+            max_join: Some(DEFAULT_MAX_JOIN),
+            max_join_steps: Some(DEFAULT_MAX_JOIN_STEPS),
             max_memory: None,
             task_memory: None,
             equality: false,

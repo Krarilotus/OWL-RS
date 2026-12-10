@@ -4,21 +4,24 @@ use std::sync::Arc;
 use anyhow::{Context, Result, bail};
 use nrese_reasoner::{ReasonerConfig, ReasoningMode, UserRules};
 
-use super::env_names as names;
+use super::settings;
 use super::source::ConfigSource;
 
 pub(super) fn parse_reasoner_config(source: &dyn ConfigSource) -> Result<ReasonerConfig> {
-    let mode = parse_reasoning_mode(source.get(names::REASONING_MODE).as_deref())?;
-    let rules = match source
-        .get(names::REASONING_RULES)
-        .filter(|p| !p.trim().is_empty())
-    {
-        Some(path) => Some(Arc::new(load_rules(Path::new(path.trim()))?)),
+    let mode = parse_reasoning_mode(settings::REASONING_MODE.raw(source).as_deref())?;
+    let rules = match settings::REASONING_RULES.read_optional_trimmed(source) {
+        Some(path) => Some(Arc::new(load_rules(Path::new(&path))?)),
         None => None,
     };
     ReasonerConfig::for_mode(mode)
         .with_rules(rules)
-        .with_context(|| format!("{} and {}", names::REASONING_MODE, names::REASONING_RULES))
+        .with_context(|| {
+            format!(
+                "{} and {}",
+                settings::REASONING_MODE.env,
+                settings::REASONING_RULES.env
+            )
+        })
 }
 
 /// The user's rules from `path`, checked now: a mistake stops the startup, with the
@@ -33,12 +36,17 @@ fn load_rules(path: &Path) -> Result<UserRules> {
         _ => bail!(
             "{}: {} is neither a Notation3 file (.n3) nor a GraphDB ruleset (.pie), the \
              rule formats NRESE reads",
-            names::REASONING_RULES,
+            settings::REASONING_RULES.env,
             path.display()
         ),
     };
-    let text = std::fs::read_to_string(path)
-        .with_context(|| format!("{}: reading {}", names::REASONING_RULES, path.display()))?;
+    let text = std::fs::read_to_string(path).with_context(|| {
+        format!(
+            "{}: reading {}",
+            settings::REASONING_RULES.env,
+            path.display()
+        )
+    })?;
     let name = path.file_name().map_or_else(
         || path.display().to_string(),
         |n| n.to_string_lossy().into_owned(),
@@ -48,14 +56,14 @@ fn load_rules(path: &Path) -> Result<UserRules> {
     } else {
         UserRules::n3(name, text)
     };
-    rules.with_context(|| format!("{}: in {}", names::REASONING_RULES, path.display()))
+    rules.with_context(|| format!("{}: in {}", settings::REASONING_RULES.env, path.display()))
 }
 
 /// Unknown values are a startup error: silently falling back to `disabled` would turn a
 /// typo into "no consistency checking at all".
 fn parse_reasoning_mode(input: Option<&str>) -> Result<ReasoningMode> {
     let name = input
-        .unwrap_or("disabled")
+        .unwrap_or(settings::REASONING_MODE.default_str())
         .to_ascii_lowercase()
         .replace('_', "-");
     if let Some(mode) = ReasoningMode::from_name(&name) {
@@ -69,12 +77,12 @@ fn parse_reasoning_mode(input: Option<&str>) -> Result<ReasoningMode> {
         "rulesmvp" | "rules-mvp" => bail!(
             "{}: the rules-mvp reasoner was removed; use 'owl2-rl' (OWL 2 RL, with consistency \
              checks) or 'rdfs'",
-            names::REASONING_MODE
+            settings::REASONING_MODE.env
         ),
         unknown => bail!(
             "unsupported value '{unknown}' in {} (expected 'disabled', 'rdfs', 'rdfs-full', \
              'rdfs-plus', 'owl-horst', 'owl2-ql', 'owl2-rl', 'owl2-dl' or 'custom')",
-            names::REASONING_MODE
+            settings::REASONING_MODE.env
         ),
     }
 }
@@ -82,7 +90,7 @@ fn parse_reasoning_mode(input: Option<&str>) -> Result<ReasoningMode> {
 #[cfg(test)]
 mod tests {
     use super::super::source::KeyValueSource;
-    use super::{names, parse_reasoner_config, parse_reasoning_mode};
+    use super::{parse_reasoner_config, parse_reasoning_mode, settings};
 
     #[test]
     fn user_rules_load_with_the_mode_they_need() {
@@ -95,8 +103,11 @@ mod tests {
         .expect("rules file");
         let config = |mode: &str, path: &std::path::Path| {
             let mut source = KeyValueSource::default();
-            source.insert(names::REASONING_MODE, mode);
-            source.insert(names::REASONING_RULES, path.to_string_lossy().into_owned());
+            source.insert(settings::REASONING_MODE.env, mode);
+            source.insert(
+                settings::REASONING_RULES.env,
+                path.to_string_lossy().into_owned(),
+            );
             parse_reasoner_config(&source)
         };
         let custom = config("custom", &rules).expect("custom");
@@ -122,7 +133,7 @@ mod tests {
         let error = format!("{:#}", config("custom", &broken).unwrap_err());
         assert!(error.contains("broken.n3"), "{error}");
         let mut source = KeyValueSource::default();
-        source.insert(names::REASONING_MODE, "custom");
+        source.insert(settings::REASONING_MODE.env, "custom");
         assert!(parse_reasoner_config(&source).is_err());
     }
 
