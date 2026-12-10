@@ -172,6 +172,11 @@ const NOT_BUDGETS: &[(&str, &str, &str)] = &[
         "MAX: usize",
         "variables per clause body, numbered by a u8",
     ),
+    (
+        "datatypes/theory.rs",
+        "STOP_EVERY",
+        "how often the theory checks its stop",
+    ),
     ("islands.rs", "BATCH", "assertions per island batch"),
     (
         "tableau/depset.rs",

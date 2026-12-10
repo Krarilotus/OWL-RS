@@ -7,7 +7,7 @@ use std::cmp::Ordering;
 use std::collections::{BinaryHeap, HashMap};
 use std::hash::{BuildHasher, Hasher};
 
-use nrese_exec::{Budget, IdTable, Reservation, StopSource};
+use nrese_exec::{Budget, IdTable, Reservation};
 use nrese_sparql::{AlignedSolutions, CancellationToken};
 
 use crate::StoreResult;
@@ -96,14 +96,11 @@ pub(super) fn select<'a>(
     let (lower, upper) = (pair.lower(), pair.upper());
     memory.charge(lower.len().saturating_mul(40))?;
     let state = std::collections::hash_map::RandomState::new();
-    let ticker = StopSource::new(Some(cancel.flag()), None)
-        .ticker()
-        .map_err(|_| nrese_sparql::QueryEvaluationError::Cancelled)?;
     let mut known = hashbrown::HashTable::with_capacity(lower.len());
     for row in 0..lower.len() {
-        ticker
-            .tick(4)
-            .map_err(|_| nrese_sparql::QueryEvaluationError::Cancelled)?;
+        if row % 1024 == 0 {
+            cancel.check()?;
+        }
         let hash = row_hash(lower, row, &state);
         if known.find(hash, |&i| same(lower, i, lower, row)).is_none() {
             known.insert_unique(hash, row, |&i| row_hash(lower, i, &state));
@@ -118,18 +115,11 @@ pub(super) fn select<'a>(
     };
     // Per distinct term of the gap: whether it is one of U1's own (excluded even where a
     // query expression supplies it; no data term is one) and its decoded bytes.
-    #[cfg(test)]
-    tests::before_pass(2);
-    if !upper.is_empty() {
-        ticker
-            .check()
-            .map_err(|_| nrese_sparql::QueryEvaluationError::Cancelled)?;
-    }
     let mut terms: HashMap<u64, (bool, usize)> = HashMap::new();
     for row in 0..upper.len() {
-        ticker
-            .tick(4)
-            .map_err(|_| nrese_sparql::QueryEvaluationError::Cancelled)?;
+        if row % 1024 == 0 {
+            cancel.check()?;
+        }
         if in_lower(row) {
             continue;
         }
@@ -149,17 +139,10 @@ pub(super) fn select<'a>(
     memory.charge(capacity.saturating_mul(std::mem::size_of::<Candidate<'_>>() + 24))?;
     let mut best = BinaryHeap::with_capacity(capacity);
     let mut total = 0;
-    #[cfg(test)]
-    tests::before_pass(3);
-    if !upper.is_empty() {
-        ticker
-            .check()
-            .map_err(|_| nrese_sparql::QueryEvaluationError::Cancelled)?;
-    }
     for row in 0..upper.len() {
-        ticker
-            .tick(4)
-            .map_err(|_| nrese_sparql::QueryEvaluationError::Cancelled)?;
+        if row % 1024 == 0 {
+            cancel.check()?;
+        }
         if in_lower(row) || upper.columns().iter().any(|c| terms[&c[row]].0) {
             continue;
         }

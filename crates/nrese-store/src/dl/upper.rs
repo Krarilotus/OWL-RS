@@ -506,26 +506,6 @@ fn check_stop(stop: Stop<'_>) -> Result<(), GaveUp> {
     }
 }
 
-/// Adapts [`check_stop`] to [`nrese_exec::Ticker`], remembering whether the process memory
-/// limit fired so the returned [`GaveUp`] keeps its `refused` cause.
-struct UpperStop<'a, 'c> {
-    stop: Stop<'a>,
-    memory: &'c std::cell::Cell<bool>,
-}
-
-impl nrese_exec::StopCheck for UpperStop<'_, '_> {
-    fn check(&self) -> Result<(), nrese_exec::Stop> {
-        if over_memory_limit() {
-            self.memory.set(true);
-            return Err(nrese_exec::Stop::Cancelled);
-        }
-        if (self.stop)() {
-            return Err(nrese_exec::Stop::Cancelled);
-        }
-        Ok(())
-    }
-}
-
 /// The immutable part of U1 a read can keep while a commit updates the stack.
 pub(super) struct ProgramFacts {
     pub(super) triples: HashSet<Triple>,
@@ -797,24 +777,11 @@ impl Upper {
         // evaluation's own working set is watched (`stop`), as the support sets' is.
         #[cfg(test)]
         tests::after_materialise();
-        let memory_stopped = std::cell::Cell::new(false);
-        let copy_stopped = |_| {
-            if memory_stopped.get() {
-                GaveUp::refused(
-                    "the upper bound's evaluation was stopped: the process's memory is past its limit",
-                )
-            } else {
-                GaveUp::new("the upper bound's evaluation was stopped")
-            }
-        };
-        let copy_ticker = nrese_exec::Ticker::new(UpperStop {
-            stop,
-            memory: &memory_stopped,
-        })
-        .map_err(copy_stopped)?;
         let mut facts_derived = nrese_exec::ChargedVec::new(Arc::clone(kept));
-        for t in m.derived {
-            copy_ticker.tick(4).map_err(copy_stopped)?;
+        for (i, t) in m.derived.into_iter().enumerate() {
+            if i % 1024 == 0 {
+                check_stop(stop)?;
+            }
             facts_derived.push(t).map_err(facts_refused)?;
         }
         // The input is consumed and the derived facts (which may have reused it) freed.
@@ -824,11 +791,10 @@ impl Upper {
             if members.len() > 1 {
                 tests::before_class();
             }
-            if members.len() > 1 {
-                copy_ticker.check().map_err(copy_stopped)?;
-            }
-            for &member in members.iter().filter(|&&m| m != representative) {
-                copy_ticker.tick(4).map_err(copy_stopped)?;
+            for (i, &member) in members.iter().filter(|&&m| m != representative).enumerate() {
+                if i % 1024 == 0 {
+                    check_stop(stop)?;
+                }
                 facts_derived
                     .push([member, same_as, representative])
                     .map_err(facts_refused)?;

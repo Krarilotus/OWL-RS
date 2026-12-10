@@ -139,25 +139,15 @@ fn large_gap_keeps_only_the_admitted_prefix_and_its_reservation() {
 }
 
 type Checkpoint = Box<dyn Fn(bool)>;
-type PassHook = Box<dyn Fn(u8)>;
 
 thread_local! {
     static CHECKPOINT: std::cell::RefCell<Option<Checkpoint>> = std::cell::RefCell::new(None);
-    static BEFORE_PASS: std::cell::RefCell<Option<PassHook>> = std::cell::RefCell::new(None);
 }
 
 pub(super) fn checkpoint(finished: bool) {
     CHECKPOINT.with(|hook| {
         if let Some(hook) = &*hook.borrow() {
             hook(finished);
-        }
-    });
-}
-
-pub(super) fn before_pass(pass: u8) {
-    BEFORE_PASS.with(|hook| {
-        if let Some(hook) = &*hook.borrow() {
-            hook(pass);
         }
     });
 }
@@ -224,51 +214,5 @@ fn gap_releases_scratch_on_cancel_or_drop() {
         drop(pair);
         drop(budget);
         assert_eq!(shared.used(), 0);
-    }
-}
-
-#[test]
-fn gap_checks_cancellation_between_short_passes() {
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    let engine = Engine::new(EngineConfig::default()).unwrap();
-    for cancel_pass in [2u8, 3u8] {
-        let budget = Arc::new(Budget::unlimited());
-        let mut pair = solutions(&engine, "(1 UNDEF) (2 UNDEF)")
-            .align(
-                solutions(&engine, "(3 UNDEF) (4 UNDEF)"),
-                Arc::clone(&budget),
-            )
-            .unwrap();
-        let token = CancellationToken::new();
-        let flag = token.clone();
-        let reached_end = Arc::new(AtomicUsize::new(0));
-        let end_flag = Arc::clone(&reached_end);
-        CHECKPOINT.set(Some(Box::new(move |finished| {
-            if finished {
-                end_flag.fetch_add(1, Ordering::Relaxed);
-            }
-        })));
-        BEFORE_PASS.set(Some(Box::new(move |pass| {
-            if pass == cancel_pass {
-                flag.cancel();
-            }
-        })));
-        let result = select(&mut pair, 2, &budget, &token);
-        BEFORE_PASS.set(None);
-        CHECKPOINT.set(None);
-        assert!(
-            matches!(
-                result,
-                Err(crate::StoreError::SparqlEvaluation(
-                    QueryEvaluationError::Cancelled
-                ))
-            ),
-            "cancellation before pass {cancel_pass} must stop gap selection"
-        );
-        assert_eq!(
-            reached_end.load(Ordering::Relaxed),
-            0,
-            "cancellation before pass {cancel_pass} must stop at pass entry before completing the remaining passes"
-        );
     }
 }

@@ -271,12 +271,12 @@ fn validate_data_incrementally<V: ReadView + Sync>(
             )));
             resources.check()?;
             // Charged per result found, so counted before the set drops repeated ones.
-            let cancelled = |_| QueryEvaluationError::Cancelled;
-            let ticker = resources.stop().ticker().map_err(cancelled)?;
             let mut before_bytes = 0;
             let mut before = BTreeSet::new();
-            for result in before_results {
-                ticker.tick(1).map_err(cancelled)?;
+            for (i, result) in before_results.into_iter().enumerate() {
+                if i % CHECK_EVERY == 0 {
+                    resources.check()?;
+                }
                 before_bytes += result.retained_bytes();
                 before.insert(result);
             }
@@ -286,11 +286,10 @@ fn validate_data_incrementally<V: ReadView + Sync>(
                 root == shape && affected.as_ref().is_none_or(|nodes| nodes.contains(&focus))
             };
             let mut dropped = 0;
-            if !after_results.is_empty() {
-                ticker.check().map_err(cancelled)?;
-            }
-            for result in after_results {
-                ticker.tick(1).map_err(cancelled)?;
+            for (i, result) in after_results.into_iter().enumerate() {
+                if i % CHECK_EVERY == 0 {
+                    resources.check()?;
+                }
                 if validator_before.has_stopped() {
                     break;
                 }
@@ -503,7 +502,7 @@ impl<'r> Key<'r> {
 /// The results of `later` (validated against `shapes_after`) that no result of `earlier`
 /// (against `shapes_before`) is the same finding as ([`Key`]); the others are freed. The
 /// earlier keys' storage is charged before it is filled; `resources` is checked every
-/// [`POLL_UNITS`] keys. A refusal or a cancellation is the outcome.
+/// [`CHECK_EVERY`] keys. A refusal or a cancellation is the outcome.
 fn introduced(
     earlier: &[RawResult],
     shapes_before: &Shapes,
@@ -513,11 +512,11 @@ fn introduced(
 ) -> Result<Vec<RawResult>, QueryEvaluationError> {
     let mut held = Reservation::new(Arc::new(resources.memory.part()));
     held.charge(earlier.len() * std::mem::size_of::<Key<'_>>())?;
-    let cancelled = |_| QueryEvaluationError::Cancelled;
-    let ticker = resources.stop().ticker().map_err(cancelled)?;
     let mut keys: Vec<Key<'_>> = Vec::with_capacity(earlier.len());
-    for result in earlier {
-        ticker.tick(1).map_err(cancelled)?;
+    for (i, result) in earlier.iter().enumerate() {
+        if i % CHECK_EVERY == 0 {
+            resources.check()?;
+        }
         keys.push(Key {
             result,
             shapes: shapes_before,
@@ -527,26 +526,26 @@ fn introduced(
     #[cfg(test)]
     tests::after_key_sort();
     // In place: the later results kept stay where they are, the others are freed.
+    let mut checked = 0;
     let mut stop = None;
-    if !later.is_empty() && ticker.check().is_err() {
-        stop = Some(QueryEvaluationError::Cancelled);
-    } else {
-        later.retain(|result| {
-            if stop.is_some() {
-                return false;
-            }
-            if ticker.tick(1).is_err() {
-                stop = Some(QueryEvaluationError::Cancelled);
-                return false;
-            }
-            let key = Key {
-                result,
-                shapes: shapes_after,
-            };
-            keys.binary_search_by(|earlier| earlier.order(&key))
-                .is_err()
-        });
-    }
+    later.retain(|result| {
+        if stop.is_some() {
+            return false;
+        }
+        if checked % CHECK_EVERY == 0
+            && let Err(error) = resources.check()
+        {
+            stop = Some(error);
+            return false;
+        }
+        checked += 1;
+        let key = Key {
+            result,
+            shapes: shapes_after,
+        };
+        keys.binary_search_by(|earlier| earlier.order(&key))
+            .is_err()
+    });
     // The keys go before their charge.
     drop(keys);
     drop(held);
@@ -555,6 +554,9 @@ fn introduced(
         None => Ok(later),
     }
 }
+
+/// How many items the walk and comparison handle between resource checks.
+const CHECK_EVERY: usize = 4096;
 
 fn in_selection(data: Selection, graph: TermId) -> bool {
     let selected = match data.graphs {

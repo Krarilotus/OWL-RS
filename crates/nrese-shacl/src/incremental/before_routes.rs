@@ -14,7 +14,7 @@ use crate::model::{Constraint, Nesting, Path, ShapeRef, Shapes};
 use crate::path;
 use crate::validate::{RawResult, TaskResults, Validator};
 
-use super::MAX_AFFECTED;
+use super::{CHECK_EVERY, MAX_AFFECTED};
 
 type Focus = (ShapeRef, TermId);
 
@@ -223,11 +223,11 @@ impl<'a> BeforeRoutes<'a> {
                 if validator.has_stopped() {
                     return Ok(false);
                 }
-                let cancelled = |_| QueryEvaluationError::Cancelled;
-                let ticker = self.resources.stop().ticker().map_err(cancelled)?;
                 let mut duplicates = 0;
-                for previous in results {
-                    ticker.tick(1).map_err(cancelled)?;
+                for (i, previous) in results.into_iter().enumerate() {
+                    if i % CHECK_EVERY == 0 {
+                        self.resources.check()?;
+                    }
                     let bytes = previous.retained_bytes();
                     if !self.whole.insert(previous) {
                         duplicates += bytes;
@@ -289,10 +289,10 @@ impl RouteWalk<'_, '_> {
         nodes: impl Iterator<Item = TermId>,
         resources: &Resources,
     ) -> Result<bool, QueryEvaluationError> {
-        let cancelled = |_| QueryEvaluationError::Cancelled;
-        let ticker = resources.stop().ticker().map_err(cancelled)?;
-        for node in nodes {
-            ticker.tick(1).map_err(cancelled)?;
+        for (i, node) in nodes.enumerate() {
+            if i % CHECK_EVERY == 0 {
+                resources.check()?;
+            }
             if !self.queue((parent, node))? {
                 return Ok(false);
             }

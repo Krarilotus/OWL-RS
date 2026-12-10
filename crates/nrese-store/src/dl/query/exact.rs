@@ -304,12 +304,9 @@ pub(super) fn refuted_by_labels(
     }
     let mut ontology = (**base.value()).clone();
     let (ids, data_properties) = (Ids::of(snapshot), data_properties(&ontology));
-    let Ok(mut poll) = nrese_owl::Poll::new(&stop) else {
-        return none();
-    };
     let mut atoms = Vec::with_capacity(n);
     for i in 0..n {
-        if poll.tick(4).is_err() {
+        if i % 1024 == 0 && stop() {
             return none();
         }
         let tests = row_tests(
@@ -371,11 +368,8 @@ pub(super) fn refuted_by_labels(
     }
     // A stop keeps the refutations read so far; the rows not read stay unrefuted, and are
     // left unresolved by the tests, which don't run past it.
-    let Ok(mut poll) = nrese_owl::Poll::new(&stop) else {
-        return refuted;
-    };
     for (r, atom) in atoms.iter().enumerate() {
-        if poll.tick(4).is_err() {
+        if r % 1024 == 0 && stop() {
             break;
         }
         let Some((c, a)) = atom else { continue };
