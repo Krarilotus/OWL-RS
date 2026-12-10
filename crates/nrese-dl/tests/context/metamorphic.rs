@@ -180,9 +180,8 @@ fn the_switches_keep_the_taxonomy() {
             );
             if threads > 1 {
                 let allowance = shared.limited(2);
-                let saturated =
-                    context::classify::saturate_with_workers(&o, &options, None, &allowance)
-                        .expect("sharing a narrower pool preserves the supported fragment");
+                let saturated = context::saturate_with_workers(&o, &options, None, &allowance)
+                    .expect("sharing a narrower pool preserves the supported fragment");
                 assert!(saturated.complete(), "case {i}: narrowed pool incomplete");
                 assert_eq!(saturated.profile().threads, 2);
                 assert_eq!(saturated.profile().contexts_joins_left, 0);

@@ -2430,21 +2430,6 @@ impl<'a> Unpolled<'a> {
             .expect("never stopped")
     }
 
-    /// [`Self::named_derivations`] with every set of schema facts each ground rule (and
-    /// transitivity) was grounded on, not only the first: the derivations a justification
-    /// enumeration needs (a bodiless instance's are [`Self::premise_alternatives`]). At most
-    /// `limit`.
-    pub fn every_named_derivation<S: Source + ?Sized>(
-        &self,
-        source: &S,
-        fact: Triple,
-        limit: usize,
-    ) -> Vec<(String, Vec<Triple>)> {
-        self.0
-            .named_derivations_with(source, fact, limit, &Poller::never(), true)
-            .expect("never stopped")
-    }
-
     /// Whether `fact` has a one-step derivation from the facts of `source` (`Seg::All`):
     /// a bodiless instance, a rule whose head matches it, or transitivity.
     pub fn derivable<S: Source + ?Sized>(&self, source: &S, fact: Triple) -> bool {
@@ -3014,13 +2999,6 @@ impl GroundProgram {
         poll: &Poller<'_>,
     ) -> Result<Vec<(usize, usize)>, Stopped> {
         self.consistency_dispatch.matching(delta, poll)
-    }
-
-    /// Every fact rule, with the transitive predicates as transitivity rules.
-    pub fn with_transitivity(&self) -> Vec<Rule> {
-        let mut rules = self.rules.clone();
-        rules.extend(self.transitive.iter().map(|&p| self.transitive_rule(p)));
-        rules
     }
 
     /// The facts that one-atom rule instances derive from `fact` (symmetry, inverses,

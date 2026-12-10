@@ -107,6 +107,7 @@ pub fn hidden_classes(
 }
 
 /// [`hidden_classes`] over a list of facts; `blank` tells blank nodes from IRIs.
+#[cfg(test)]
 pub fn hidden_classes_in(
     facts: &[Triple],
     vocabulary: &UnnamedVocabulary,

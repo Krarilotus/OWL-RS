@@ -1035,11 +1035,6 @@ impl Catalog {
     pub fn observe(&self, id: &str) -> Option<(RepositorySettings, Arc<MutationPipeline>)> {
         self.get(id).map(|repository| repository.observe())
     }
-
-    /// The server's reasoning, for repositories whose settings name none.
-    pub fn server_reasoner(&self) -> &ReasonerService {
-        &self.reasoner
-    }
 }
 
 /// Refuses settings that name an unknown reasoning mode, rules without a mode, or rules

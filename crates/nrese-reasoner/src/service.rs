@@ -53,8 +53,4 @@ impl ReasonerService {
     pub fn capabilities(&self) -> &[ReasonerCapability] {
         &self.profile.capabilities
     }
-
-    pub fn resolved_profile(&self) -> &ReasonerProfile {
-        &self.profile
-    }
 }

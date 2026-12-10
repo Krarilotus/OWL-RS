@@ -22,22 +22,22 @@
 //! - [`classify`](mod@classify): classification, the taxonomy and proofs of its subsumptions;
 //!   [`canonical`]: the canonical taxonomy of the DL lab; [`profile`]: the telemetry.
 
-pub mod abox;
-pub mod atoms;
-pub mod canonical;
-pub mod classify;
-pub mod compile;
-pub mod engine;
-pub mod equality;
-pub mod horn;
-pub mod links;
+mod abox;
+pub(crate) mod atoms;
+mod canonical;
+mod classify;
+pub(crate) mod compile;
+mod engine;
+mod equality;
+pub(crate) mod horn;
+mod links;
 mod memory;
-pub mod profile;
-pub mod program;
-pub mod rules;
+mod profile;
+mod program;
+mod rules;
 mod settrie;
-pub mod state;
-pub mod unsupported;
+mod state;
+mod unsupported;
 
 pub use classify::{
     Classification, Local, Options, Saturated, classify, saturate, saturate_normalised,

@@ -52,8 +52,8 @@ pub use maintain::{
     maintain_within,
 };
 pub use materialise::{
-    Closure, equality_report_until, equality_report_with, materialise, materialise_until,
-    materialise_with, materialise_within,
+    Closure, equality_report_with, materialise, materialise_until, materialise_with,
+    materialise_within,
 };
 
 /// A rule program compiled against the engine dictionary: its rules, list vocabulary and

@@ -1117,11 +1117,6 @@ impl Dictionary {
         }
     }
 
-    /// Bytes of the vector index.
-    pub fn vector_index_bytes(&self) -> usize {
-        self.vectors.read().memory_bytes()
-    }
-
     /// The IRIs whose local name's words match `query`, best first; the index first takes
     /// in the IRIs interned since the last search.
     pub fn iri_search(&self, query: &super::TextQuery) -> Vec<super::TextMatch> {

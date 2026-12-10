@@ -25,8 +25,8 @@
 
 mod consistency;
 mod driver;
-pub mod inline;
-pub mod known;
+mod inline;
+mod known;
 mod profile;
 pub mod realise;
 

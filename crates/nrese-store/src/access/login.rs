@@ -135,6 +135,7 @@ impl<K: std::hash::Hash + Eq + Clone> Counts<K> {
         self.counts.remove(key);
     }
 
+    #[cfg(test)]
     fn len(&self) -> usize {
         self.counts.len()
     }
@@ -430,6 +431,7 @@ impl Logins {
     }
 
     /// The failure counts kept: per name and address, per address.
+    #[cfg(test)]
     pub(super) fn tracked(&self) -> (usize, usize) {
         let failures = self.failures.lock().expect("failures");
         (failures.pairs.len(), failures.addresses.len())

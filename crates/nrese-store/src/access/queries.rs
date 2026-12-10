@@ -320,6 +320,7 @@ impl super::AccessControl {
     /// Saves `draft` as `name` in `space` (its editors and owners), replacing a query of
     /// that name; checked to parse first, a prefix it doesn't declare meaning what
     /// `namespaces` (its repository's) bind it to.
+    #[cfg(test)]
     pub fn save_query(
         &self,
         principal: &Principal,
@@ -332,8 +333,9 @@ impl super::AccessControl {
         self.save_query_within(principal, space, name, draft, namespaces, &room)
     }
 
-    /// [`Self::save_query`] of a request whose memory is `memory`: its check is charged to
-    /// it.
+    /// Saves `draft` as `name` in `space` (its editors and owners), replacing a query of
+    /// that name; its parse check is charged to `memory`, and any undeclared prefix uses
+    /// `namespaces`.
     pub fn save_query_within(
         &self,
         principal: &Principal,

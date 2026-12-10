@@ -190,11 +190,6 @@ impl Prepared {
             + self.concept_of.capacity() * size_of::<ConceptId>()
     }
 
-    /// What was left out of the program (an empty list: nothing).
-    pub fn weakened(&self) -> &[String] {
-        &self.program.weakened
-    }
-
     /// The time compiling took.
     pub fn compile_time(&self) -> Duration {
         self.compile

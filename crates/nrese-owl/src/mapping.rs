@@ -1213,16 +1213,6 @@ impl ReadingContext {
     pub fn reified_main(&self, triple: [Term; 3]) -> Option<bool> {
         self.reified_mains.get(&triple).copied()
     }
-
-    /// The completed reading of a blank class expression, if the mapper attempted it.
-    pub fn class_expression(&self, node: Term) -> Option<Option<ExprId>> {
-        self.class_memo.get(&node).copied()
-    }
-
-    /// The completed reading of a blank data range, if the mapper attempted it.
-    pub fn data_range(&self, node: Term) -> Option<Option<RangeId>> {
-        self.range_memo.get(&node).copied()
-    }
 }
 
 struct Reader<'a> {

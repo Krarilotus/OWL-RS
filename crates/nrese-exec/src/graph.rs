@@ -55,18 +55,6 @@ impl Adjacency {
         adjacency
     }
 
-    /// Builds the index from two columns of a table (source column, target column).
-    pub fn from_table(table: &IdTable, source: usize, target: usize) -> Self {
-        Self::new(
-            table
-                .column(source)
-                .iter()
-                .copied()
-                .zip(table.column(target).iter().copied())
-                .collect(),
-        )
-    }
-
     /// The same edges reversed.
     pub fn reversed(&self) -> Self {
         Self::new(self.edges().map(|(s, t)| (t, s)).collect())

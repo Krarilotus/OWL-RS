@@ -13,7 +13,7 @@ impl<'a> Parser<'a> {
         let token = self.peek()?;
         match token {
             b'?' if self.at_variable() => None,
-            b'+' if self.at_number(true) => None,
+            b'+' if self.at_number() => None,
             b'?' | b'*' | b'+' => {
                 self.pos += 1;
                 Some(token)
@@ -536,9 +536,9 @@ impl<'a> Parser<'a> {
 
     /// Whether a number starts next, possibly signed: a sign counts only directly before
     /// the digits (`-1` is a number, `- 1` a negation).
-    pub(super) fn at_number(&mut self, signed: bool) -> bool {
+    pub(super) fn at_number(&mut self) -> bool {
         let Some(b) = self.peek() else { return false };
-        let i = if signed && matches!(b, b'+' | b'-') {
+        let i = if matches!(b, b'+' | b'-') {
             self.pos + 1
         } else {
             self.pos

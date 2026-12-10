@@ -19,13 +19,11 @@ use super::program::Program;
 /// A fact: subject, predicate and object ids.
 pub type Triple = [Term; 3];
 
-/// An atomic query: the instances of a class, the pairs of a property, or one fact.
+/// An atomic query: the instances of a class, or one fact.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum AtomicQuery {
     /// `C(?x)`.
     Instances(Term),
-    /// `R(?x, ?y)` (an object or data property, or `owl:sameAs`).
-    Pairs(Term),
     /// `C(a)` as `(a rdf:type C)`, or `R(a, b)`.
     Fact(Triple),
 }
@@ -207,7 +205,6 @@ impl Bounds {
     fn key_of(&self, query: AtomicQuery) -> Key {
         match query {
             AtomicQuery::Instances(class) => (self.rdf_type, class),
-            AtomicQuery::Pairs(p) => (p, 0),
             AtomicQuery::Fact([_, p, o]) if p == self.rdf_type => (p, o),
             AtomicQuery::Fact([_, p, _]) => (p, 0),
         }
@@ -241,11 +238,6 @@ impl Bounds {
             })
             .unwrap_or_default();
         let mut open: Vec<Term> = match query {
-            AtomicQuery::Pairs(p) => self
-                .open
-                .get(&p)
-                .map(|s| s.iter().copied().collect())
-                .unwrap_or_default(),
             AtomicQuery::Fact([s, p, _]) if self.is_open(s, p) => vec![s],
             _ => Vec::new(),
         };

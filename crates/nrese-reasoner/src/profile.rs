@@ -10,6 +10,7 @@ pub struct ReasonerProfile {
     pub capabilities: Vec<ReasonerCapability>,
 }
 
+#[cfg(test)]
 pub fn profile_for_mode(mode: ReasoningMode) -> ReasonerProfile {
     profile_for_config(&ReasonerConfig::for_mode(mode))
 }

@@ -682,14 +682,6 @@ impl Snapshot {
         self.equality_classes()
     }
 
-    /// `id` as reads of the default graph in `model` name it ([`Self::canonical_classes`]):
-    /// its class's representative under canonical reads, else `id`. For one-off lookups; a
-    /// loop takes the classes once.
-    pub fn canonical_id(&self, model: ReadModel, id: TermId) -> TermId {
-        self.canonical_classes(model)
-            .map_or(id, |classes| classes.representative(id))
-    }
-
     /// The classes to expand after joins over [`Self::with_canonical_equality`], if reads
     /// in `model` may be done so: equality classes exist, the model shows every copy of a
     /// statement (the materialised one), and no named graph can hold a copy that should be
@@ -1997,32 +1989,6 @@ impl Snapshot {
             high,
         )
         .is_some_and(|mut quads| quads.any(|quad| graph(quad.graph)))
-    }
-
-    /// Whether a statement read in `model` with `predicate` (any, where `None`) has an object
-    /// literal other than a plain or language-tagged string: an inline number, boolean, date
-    /// or dateTime, or one in the dictionary (any other datatype, and every non-canonical
-    /// spelling). Those kinds' ids are three ranges, so this is up to three seeks in the
-    /// predicate-first index (object-first without a predicate); `true` where the index can't
-    /// answer by range. Canonical numbers count though each has one spelling: an integer `7`
-    /// and a decimal `7.0` are one value with two ids, so no finer test (non-canonical
-    /// spellings only) would do.
-    pub fn holds_typed_literals(&self, model: ReadModel, predicate: Option<TermId>) -> bool {
-        use crate::TermKind::{DateTime, DerivedInteger, Integer, TypedLiteral};
-        let mut pattern = QuadPattern::all();
-        pattern.predicate = predicate;
-        let index = predicate.map_or(Permutation::Ospg, |_| Permutation::Posg);
-        [
-            (Integer, DateTime),
-            (TypedLiteral, TypedLiteral),
-            (DerivedInteger, DerivedInteger),
-        ]
-        .into_iter()
-        .any(|(first, last)| {
-            let (low, high) = (TermId::kind_range(first).0, TermId::kind_range(last).1);
-            let quads = self.scan_range_in(model, &pattern, index, low, high);
-            quads.is_none_or(|mut quads| quads.next().is_some())
-        })
     }
 
     /// Exact number of quads [`scan_range_in`](Self::scan_range_in) yields.

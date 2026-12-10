@@ -29,11 +29,11 @@ pub use cache::{
 pub use dataset::GraphAccess;
 mod native;
 pub mod ql;
-pub mod query;
-pub mod results;
+mod query;
+mod results;
 pub mod service;
-pub mod update;
-pub mod view;
+mod update;
+mod view;
 
 /// SPARQL's value semantics for terms (§17): what `<`, `=` and friends compare. Public for
 /// the layers that are defined through them (SHACL's value-range and property-pair

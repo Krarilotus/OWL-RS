@@ -14,7 +14,7 @@ use crate::engine::{ReadModel, Stack};
 use crate::index::{IndexVersion, Layout, QuadScan};
 use crate::quad::{AccessPlan, EncodedQuad, GraphSelector, Permutation, QuadPattern};
 use crate::visit::{Account, Ledger, Stopped, Visitor};
-use crate::{Count, SnapshotIdentity, TermId};
+use crate::{Count, TermId};
 
 /// A snapshot whose data is read only counted: each read takes its reader's visitor and
 /// counts the work it does on it ([`crate::visit`]), and answers [`Stopped`] once the
@@ -37,13 +37,6 @@ impl Snapshot {
 }
 
 impl CountedSnapshot {
-    /// The snapshot itself, its reads uncounted: only for a reader that runs to its end or
-    /// hands the snapshot on unread (a cache's admission, a view). Disallowed by clippy outside
-    /// the callers `clippy.toml` names.
-    pub fn uncounted(&self) -> &Snapshot {
-        &self.snapshot
-    }
-
     /// [`Snapshot::len_in`]: O(1).
     pub fn len_in(&self, model: ReadModel) -> u64 {
         self.snapshot.len_in(model)
@@ -52,11 +45,6 @@ impl CountedSnapshot {
     /// [`Snapshot::revision`].
     pub fn revision(&self) -> u64 {
         self.snapshot.revision()
-    }
-
-    /// [`Snapshot::identity`].
-    pub fn identity(&self) -> SnapshotIdentity {
-        self.snapshot.identity()
     }
 
     /// [`Snapshot::scan_bytes`]: what a scan holds while it runs.

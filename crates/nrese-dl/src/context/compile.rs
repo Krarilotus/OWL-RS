@@ -41,7 +41,6 @@ pub use super::unsupported::Unsupported;
 /// What the compilation did, for the profile.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct CompileStats {
-    pub input_clauses: usize,
     pub dropped_data: usize,
     pub renamed: usize,
     pub split: usize,
@@ -69,10 +68,7 @@ fn axiom_of(clause: &Clause) -> usize {
 /// class of the signature, also those no clause mentions); `equality`: take at-most-one
 /// clauses (step 3).
 pub fn compile(n: &Normalised, classes: &[Term], equality: bool) -> Result<Compiled, Unsupported> {
-    let mut stats = CompileStats {
-        input_clauses: n.clauses.len(),
-        ..CompileStats::default()
-    };
+    let mut stats = CompileStats::default();
     let kept = admissible(n, &mut stats, equality)?;
     let flips = horn::renaming(&kept, n.fresh.len()).map_err(|e| Unsupported::NotHorn {
         axiom: e.clause.map(|i| axiom_of(kept[i])),

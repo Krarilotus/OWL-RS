@@ -361,18 +361,8 @@ fn by_representatives(
 }
 
 /// Equality by representatives against replication on the asserted data of `snapshot`
-/// (work package W4): facts and time of both closures, and the classes. A measurement,
-/// not a store operation; nothing when `stop` or the process memory limit interrupts it.
-pub fn equality_report_until(
-    program: &Program,
-    snapshot: &Snapshot,
-    stop: crate::eval::Stop<'_>,
-) -> Result<String, crate::delta::Interrupted> {
-    equality_report_with(program, snapshot, &OperationStop::new(stop))
-}
-
-/// [`equality_report_until`] under one operation's `stop`, whose memory limit and room its
-/// caller chose ([`OperationStop::within`]): replication's copies are admitted by its room.
+/// (work package W4), under one operation's `stop`, whose memory limit and room its caller
+/// chose ([`OperationStop::within`]): replication's copies are admitted by its room.
 pub fn equality_report_with(
     program: &Program,
     snapshot: &Snapshot,

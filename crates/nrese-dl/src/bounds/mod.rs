@@ -25,11 +25,11 @@
 //! over L ∪ data (the query path of §8) or over the data alone.
 
 mod clauses;
-pub mod gap;
-pub mod program;
+mod gap;
+mod program;
 mod project;
-pub mod telemetry;
-pub mod upper;
+mod telemetry;
+mod upper;
 
 pub use gap::{Answer, AtomicQuery, Bounds, GapReport, PredicateGap};
 pub use program::{

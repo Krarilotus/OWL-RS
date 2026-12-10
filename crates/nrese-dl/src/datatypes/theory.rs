@@ -48,14 +48,8 @@ pub enum Verdict {
 }
 
 #[derive(Debug, Clone)]
-enum Of {
-    Range(nrese_owl::RangeId),
-    Value(Value),
-}
-
-#[derive(Debug, Clone)]
 struct Constraint {
-    of: Of,
+    range: nrese_owl::RangeId,
     positive: bool,
     dep: DepSetId,
 }
@@ -124,15 +118,6 @@ impl DatatypeTheory {
         self.constraints.is_empty()
     }
 
-    /// `var` is the value (a literal's).
-    pub fn add_literal(&mut self, var: DataVar, value: Value, dep: DepSetId) {
-        self.constraints[var.0 as usize].push(Constraint {
-            of: Of::Value(value),
-            positive: true,
-            dep,
-        });
-    }
-
     /// `var` is in `range` (`positive`) or not.
     pub fn add_range(
         &mut self,
@@ -142,7 +127,7 @@ impl DatatypeTheory {
         dep: DepSetId,
     ) {
         self.constraints[var.0 as usize].push(Constraint {
-            of: Of::Range(range),
+            range,
             positive,
             dep,
         });
@@ -268,18 +253,7 @@ impl DatatypeTheory {
             limited: None,
         };
         for c in constraints {
-            let eval: Eval = match &c.of {
-                Of::Value(value) => {
-                    let s = ValueSet::single(value);
-                    Eval {
-                        over: s.clone(),
-                        under: s,
-                        approximate: None,
-                        limited: None,
-                    }
-                }
-                Of::Range(r) => ranges.eval(*r).clone(),
-            };
+            let eval: Eval = ranges.eval(c.range).clone();
             let eval = if c.positive { eval } else { eval.not() };
             if v.over.combines(&eval.over) {
                 v.over = v.over.intersection(&eval.over);

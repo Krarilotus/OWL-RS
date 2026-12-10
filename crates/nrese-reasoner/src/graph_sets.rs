@@ -1302,24 +1302,7 @@ pub fn derived_otherwise<S: Source + ?Sized>(
 /// derivation, so it holds without `fact`. A cycle through `fact` supports nothing, as no
 /// least fixpoint starts from it.
 ///
-/// `Ok(None)` where the cone reaches a schema fact or passes `limit` facts: then the
-/// caller decides with the reader-free closure of the asserted facts without `fact`
-/// ([`closure_within`]), exact as well. Work: the cone's derivations; `limits` see its
-/// working set after each round, and stop it.
-pub fn independently_derived<S: Source + Sync + ?Sized>(
-    source: &S,
-    program: &GroundProgram,
-    axioms: &[Triple],
-    asserted: &(dyn Fn(Triple, &Poller<'_>) -> Result<bool, ReadStopped> + Sync),
-    fact: Triple,
-    limit: usize,
-    limits: Limits<'_>,
-) -> Result<Option<bool>, Stopped> {
-    let run = Run::new(limits);
-    independently_derived_run(source, program, axioms, asserted, fact, limit, &run)
-}
-
-/// [`independently_derived`] under one run's limits.
+/// Checks whether `fact` is independently derived under one run's limits.
 fn independently_derived_run<S: Source + Sync + ?Sized>(
     source: &S,
     program: &GroundProgram,
