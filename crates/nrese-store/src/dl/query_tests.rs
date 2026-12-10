@@ -3194,3 +3194,45 @@ fn labels_whose_run_abandoned_a_branch_give_no_mask() {
     }
     assert!(reached, "no order reaches the case");
 }
+
+#[test]
+fn labels_stop_at_phase_boundary_before_refuting_rows() {
+    use nrese_rdf::NamedNode;
+    let store = lower_true_store_with(
+        crate::StoreConfig::in_memory(),
+        ":C a owl:Class . :D a owl:Class . :m0 a :C .\n",
+    );
+    let rows = vec![vec![Some(NamedNode::new_unchecked("urn:test:m0").into())]];
+    let deadline = Deadline::after(None);
+
+    // Control: without a stop, the consistent model refutes `:m0 a :D`.
+    let control_token = CancellationToken::new();
+    let (control, ..) = labels_of(
+        &store,
+        "?x a <urn:test:D>",
+        &rows,
+        &control_token,
+        deadline,
+        16 << 20,
+    );
+    assert_eq!(control, vec![true], "control fixture must refute the row");
+
+    // Stop asserted strictly between `consistency_with_base` returning and the label loop.
+    let token = CancellationToken::new();
+    let cancel_after = token.clone();
+    super::exact::set_after_tableau(Some(Box::new(move || cancel_after.cancel())));
+    let (mask, ..) = labels_of(
+        &store,
+        "?x a <urn:test:D>",
+        &rows,
+        &token,
+        deadline,
+        16 << 20,
+    );
+    super::exact::set_after_tableau(None);
+    assert_eq!(
+        mask,
+        vec![false],
+        "a stop asserted before the label loop must leave all rows unrefuted"
+    );
+}

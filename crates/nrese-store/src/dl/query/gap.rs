@@ -118,6 +118,13 @@ pub(super) fn select<'a>(
     };
     // Per distinct term of the gap: whether it is one of U1's own (excluded even where a
     // query expression supplies it; no data term is one) and its decoded bytes.
+    #[cfg(test)]
+    tests::before_pass(2);
+    if !upper.is_empty() {
+        ticker
+            .check()
+            .map_err(|_| nrese_sparql::QueryEvaluationError::Cancelled)?;
+    }
     let mut terms: HashMap<u64, (bool, usize)> = HashMap::new();
     for row in 0..upper.len() {
         ticker
@@ -142,6 +149,13 @@ pub(super) fn select<'a>(
     memory.charge(capacity.saturating_mul(std::mem::size_of::<Candidate<'_>>() + 24))?;
     let mut best = BinaryHeap::with_capacity(capacity);
     let mut total = 0;
+    #[cfg(test)]
+    tests::before_pass(3);
+    if !upper.is_empty() {
+        ticker
+            .check()
+            .map_err(|_| nrese_sparql::QueryEvaluationError::Cancelled)?;
+    }
     for row in 0..upper.len() {
         ticker
             .tick(4)

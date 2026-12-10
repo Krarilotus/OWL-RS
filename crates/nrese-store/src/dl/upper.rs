@@ -483,10 +483,18 @@ fn gave_up(interrupted: &delta::Interrupted, why: &str) -> GaveUp {
     }
 }
 
+fn over_memory_limit() -> bool {
+    #[cfg(test)]
+    if tests::memory_limit_forced() {
+        return true;
+    }
+    nrese_reasoner::eval::over_memory_limit()
+}
+
 /// Poll the caller's store watch as well as the process owner's safety fallback; the latter
 /// is the process's memory, so a U1 it stops is refused, never kept (REAS-3, C17).
 fn check_stop(stop: Stop<'_>) -> Result<(), GaveUp> {
-    if nrese_reasoner::eval::over_memory_limit() {
+    if over_memory_limit() {
         return Err(GaveUp::refused(
             "the upper bound's evaluation was stopped: the process's memory is past its limit",
         ));
@@ -494,6 +502,26 @@ fn check_stop(stop: Stop<'_>) -> Result<(), GaveUp> {
     if stop() {
         Err(GaveUp::new("the upper bound's evaluation was stopped"))
     } else {
+        Ok(())
+    }
+}
+
+/// Adapts [`check_stop`] to [`nrese_exec::Ticker`], remembering whether the process memory
+/// limit fired so the returned [`GaveUp`] keeps its `refused` cause.
+struct UpperStop<'a, 'c> {
+    stop: Stop<'a>,
+    memory: &'c std::cell::Cell<bool>,
+}
+
+impl nrese_exec::StopCheck for UpperStop<'_, '_> {
+    fn check(&self) -> Result<(), nrese_exec::Stop> {
+        if over_memory_limit() {
+            self.memory.set(true);
+            return Err(nrese_exec::Stop::Cancelled);
+        }
+        if (self.stop)() {
+            return Err(nrese_exec::Stop::Cancelled);
+        }
         Ok(())
     }
 }
@@ -767,16 +795,40 @@ impl Upper {
         let same_as = program.names.same_as;
         // What U1 keeps of the evaluation, charged to `kept` before it is made (SYN-61); the
         // evaluation's own working set is watched (`stop`), as the support sets' is.
+        #[cfg(test)]
+        tests::after_materialise();
+        let memory_stopped = std::cell::Cell::new(false);
+        let copy_stopped = |_| {
+            if memory_stopped.get() {
+                GaveUp::refused(
+                    "the upper bound's evaluation was stopped: the process's memory is past its limit",
+                )
+            } else {
+                GaveUp::new("the upper bound's evaluation was stopped")
+            }
+        };
+        let copy_ticker = nrese_exec::Ticker::new(UpperStop {
+            stop,
+            memory: &memory_stopped,
+        })
+        .map_err(copy_stopped)?;
         let mut facts_derived = nrese_exec::ChargedVec::new(Arc::clone(kept));
         for t in m.derived {
-            poll.tick(4).map_err(stopped)?;
+            copy_ticker.tick(4).map_err(copy_stopped)?;
             facts_derived.push(t).map_err(facts_refused)?;
         }
         // The input is consumed and the derived facts (which may have reused it) freed.
         drop(input_held);
         for (representative, members) in m.classes.classes() {
+            #[cfg(test)]
+            if members.len() > 1 {
+                tests::before_class();
+            }
+            if members.len() > 1 {
+                copy_ticker.check().map_err(copy_stopped)?;
+            }
             for &member in members.iter().filter(|&&m| m != representative) {
-                poll.tick(4).map_err(stopped)?;
+                copy_ticker.tick(4).map_err(copy_stopped)?;
                 facts_derived
                     .push([member, same_as, representative])
                     .map_err(facts_refused)?;
@@ -1312,5 +1364,148 @@ mod tests {
             estimate(&stack, [Some(3), Some(1), None], &|_| true).unwrap(),
             49
         );
+    }
+
+    type Hook = Box<dyn Fn()>;
+
+    thread_local! {
+        static FORCE_OVER_MEMORY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        static AFTER_MATERIALISE: std::cell::RefCell<Option<Hook>> =
+            const { std::cell::RefCell::new(None) };
+        static BEFORE_CLASS: std::cell::RefCell<Option<Hook>> =
+            const { std::cell::RefCell::new(None) };
+    }
+
+    pub(super) fn memory_limit_forced() -> bool {
+        FORCE_OVER_MEMORY.get()
+    }
+
+    pub(super) fn after_materialise() {
+        AFTER_MATERIALISE.with(|hook| {
+            if let Some(hook) = &*hook.borrow() {
+                hook();
+            }
+        });
+    }
+
+    pub(super) fn before_class() {
+        BEFORE_CLASS.with(|hook| {
+            if let Some(hook) = &*hook.borrow() {
+                hook();
+            }
+        });
+    }
+
+    fn upper_fixture(turtle: &str) -> crate::StoreService {
+        use nrese_rdf_io::{RdfFormat, RdfParser};
+        let store = crate::StoreService::new(crate::StoreConfig::in_memory()).unwrap();
+        let mut body = String::from(
+            "@prefix : <urn:test:> .\n\
+             @prefix owl: <http://www.w3.org/2002/07/owl#> .\n\
+             @prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .\n",
+        );
+        body.push_str(turtle);
+        let quads: Vec<_> = RdfParser::from_format(RdfFormat::Turtle)
+            .for_slice(body.as_bytes())
+            .collect::<Result<_, _>>()
+            .unwrap();
+        let mut tx = store.engine().transaction();
+        for quad in &quads {
+            tx.insert(quad.as_ref());
+        }
+        tx.commit().unwrap();
+        store
+    }
+
+    #[test]
+    fn upper_copy_refuses_when_process_memory_limit_is_exceeded() {
+        let store = upper_fixture(
+            ":A a owl:Class . :B a owl:Class . :A rdfs:subClassOf :B .\n\
+             :x a :A . :x owl:sameAs :y .\n",
+        );
+        for at_classes in [false, true] {
+            let tx = store.engine().transaction();
+            super::super::source::intern_vocabulary(&tx);
+            let snapshot = tx.base();
+            let kept = store.dl().bounds.kept();
+            let ontology =
+                super::super::source::read_snapshot(snapshot, &Default::default(), &|| false)
+                    .unwrap();
+            let normalised = nrese_owl::normalise(&ontology);
+            FORCE_OVER_MEMORY.set(false);
+            if at_classes {
+                BEFORE_CLASS.set(Some(Box::new(|| FORCE_OVER_MEMORY.set(true))));
+            } else {
+                AFTER_MATERIALISE.set(Some(Box::new(|| FORCE_OVER_MEMORY.set(true))));
+            }
+            let out = super::Upper::build(
+                &ontology,
+                &normalised,
+                snapshot,
+                &|t| Some(tx.intern(t)),
+                nrese_reasoner::eval::NEVER,
+                kept,
+            );
+            AFTER_MATERIALISE.set(None);
+            BEFORE_CLASS.set(None);
+            FORCE_OVER_MEMORY.set(false);
+            let err = match out {
+                Err(err) => err,
+                Ok(_) => {
+                    panic!("expected process-memory refusal during copy (at_classes={at_classes})")
+                }
+            };
+            assert!(
+                err.refused,
+                "process memory limit must produce a refused GaveUp (at_classes={at_classes}): {err:?}"
+            );
+            assert!(
+                err.why.contains("the process's memory is past its limit"),
+                "unexpected cause (at_classes={at_classes}): {}",
+                err.why
+            );
+        }
+    }
+
+    #[test]
+    fn upper_class_copy_checks_stop_at_class_boundary() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        let store = upper_fixture(":a1 owl:sameAs :a2 . :b1 owl:sameAs :b2 .\n");
+        let tx = store.engine().transaction();
+        super::super::source::intern_vocabulary(&tx);
+        let snapshot = tx.base();
+        let kept = store.dl().bounds.kept();
+        let ontology =
+            super::super::source::read_snapshot(snapshot, &Default::default(), &|| false).unwrap();
+        let normalised = nrese_owl::normalise(&ontology);
+        let stopped = Arc::new(AtomicBool::new(false));
+        let seen = Arc::new(AtomicUsize::new(0));
+        let stopped_hook = Arc::clone(&stopped);
+        let seen_hook = Arc::clone(&seen);
+        BEFORE_CLASS.set(Some(Box::new(move || {
+            if seen_hook.fetch_add(1, Ordering::Relaxed) >= 1 {
+                stopped_hook.store(true, Ordering::Relaxed);
+            }
+        })));
+        let stop = || stopped.load(Ordering::Relaxed);
+        let out = super::Upper::build(
+            &ontology,
+            &normalised,
+            snapshot,
+            &|t| Some(tx.intern(t)),
+            &stop,
+            kept,
+        );
+        BEFORE_CLASS.set(None);
+        assert!(
+            seen.load(Ordering::Relaxed) >= 2,
+            "fixture must reach at least two equality classes"
+        );
+        let err = match out {
+            Err(err) => err,
+            Ok(_) => panic!("stop at second equality class boundary must stop Upper::build"),
+        };
+        assert!(!err.refused, "ordinary stop must not be marked refused");
     }
 }

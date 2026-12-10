@@ -339,9 +339,9 @@ pub(super) fn refuted_by_labels(
     if classes.is_empty() || stop() {
         return none();
     }
-    let Ok(program) =
+    let Ok(program) = nrese_owl::Poll::new(&stop).and_then(|mut poll| {
         entailment::compile(&ontology, &classes, &individuals, &mut scratch, &mut poll)
-    else {
+    }) else {
         return none();
     };
     // A label's two `Vec<u32>`s hold each class once: the classes' next power of two, 4 at least.
@@ -360,6 +360,8 @@ pub(super) fn refuted_by_labels(
         ..Want::default()
     };
     let (out, _) = program.consistency_with_base(&run, want, false);
+    #[cfg(test)]
+    after_tableau();
     let Some(labels) = out.labels.filter(|_| out.answer == Answer::Consistent) else {
         return none();
     };
@@ -369,6 +371,9 @@ pub(super) fn refuted_by_labels(
     }
     // A stop keeps the refutations read so far; the rows not read stay unrefuted, and are
     // left unresolved by the tests, which don't run past it.
+    let Ok(mut poll) = nrese_owl::Poll::new(&stop) else {
+        return refuted;
+    };
     for (r, atom) in atoms.iter().enumerate() {
         if poll.tick(4).is_err() {
             break;
@@ -614,4 +619,24 @@ fn note_literal(o: &mut Ontology, snapshot: &Snapshot, v: u64) {
             },
         );
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    static AFTER_TABLEAU: std::cell::RefCell<Option<Box<dyn Fn()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+fn after_tableau() {
+    AFTER_TABLEAU.with(|hook| {
+        if let Some(hook) = &*hook.borrow() {
+            hook();
+        }
+    });
+}
+
+#[cfg(test)]
+pub(super) fn set_after_tableau(hook: Option<Box<dyn Fn()>>) {
+    AFTER_TABLEAU.set(hook);
 }

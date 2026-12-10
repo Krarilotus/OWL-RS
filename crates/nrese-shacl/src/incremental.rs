@@ -286,6 +286,9 @@ fn validate_data_incrementally<V: ReadView + Sync>(
                 root == shape && affected.as_ref().is_none_or(|nodes| nodes.contains(&focus))
             };
             let mut dropped = 0;
+            if !after_results.is_empty() {
+                ticker.check().map_err(cancelled)?;
+            }
             for result in after_results {
                 ticker.tick(1).map_err(cancelled)?;
                 if validator_before.has_stopped() {
@@ -508,10 +511,10 @@ fn introduced(
     shapes_after: &Shapes,
     resources: &Resources,
 ) -> Result<Vec<RawResult>, QueryEvaluationError> {
-    let cancelled = |_| QueryEvaluationError::Cancelled;
-    let ticker = resources.stop().ticker().map_err(cancelled)?;
     let mut held = Reservation::new(Arc::new(resources.memory.part()));
     held.charge(earlier.len() * std::mem::size_of::<Key<'_>>())?;
+    let cancelled = |_| QueryEvaluationError::Cancelled;
+    let ticker = resources.stop().ticker().map_err(cancelled)?;
     let mut keys: Vec<Key<'_>> = Vec::with_capacity(earlier.len());
     for result in earlier {
         ticker.tick(1).map_err(cancelled)?;
@@ -521,23 +524,29 @@ fn introduced(
         });
     }
     keys.sort_unstable_by(Key::order);
+    #[cfg(test)]
+    tests::after_key_sort();
     // In place: the later results kept stay where they are, the others are freed.
     let mut stop = None;
-    later.retain(|result| {
-        if stop.is_some() {
-            return false;
-        }
-        if ticker.tick(1).is_err() {
-            stop = Some(QueryEvaluationError::Cancelled);
-            return false;
-        }
-        let key = Key {
-            result,
-            shapes: shapes_after,
-        };
-        keys.binary_search_by(|earlier| earlier.order(&key))
-            .is_err()
-    });
+    if !later.is_empty() && ticker.check().is_err() {
+        stop = Some(QueryEvaluationError::Cancelled);
+    } else {
+        later.retain(|result| {
+            if stop.is_some() {
+                return false;
+            }
+            if ticker.tick(1).is_err() {
+                stop = Some(QueryEvaluationError::Cancelled);
+                return false;
+            }
+            let key = Key {
+                result,
+                shapes: shapes_after,
+            };
+            keys.binary_search_by(|earlier| earlier.order(&key))
+                .is_err()
+        });
+    }
     // The keys go before their charge.
     drop(keys);
     drop(held);
