@@ -57,8 +57,9 @@ pub(crate) enum TextOp {
 }
 
 pub(crate) enum Fast {
-    And(Box<Fast>, Box<Fast>),
-    Or(Box<Fast>, Box<Fast>),
+    /// The two operands, and whether each builds a triple term ([`Fast::builds`], once).
+    And(Box<Fast>, Box<Fast>, [bool; 2]),
+    Or(Box<Fast>, Box<Fast>, [bool; 2]),
     Not(Box<Fast>),
     Bound(Variable),
     IsIri(Variable),
@@ -341,15 +342,20 @@ pub(crate) fn compile(expr: &Expression, snapshot: &Snapshot) -> Option<Fast> {
         }
         None
     };
+    let operands = |a: &Expression, b: &Expression| -> Option<_> {
+        let (a, b) = (compile(a, snapshot)?, compile(b, snapshot)?);
+        let builds = [a.builds(), b.builds()];
+        Some((Box::new(a), Box::new(b), builds))
+    };
     Some(match expr {
-        Expression::And(a, b) => Fast::And(
-            Box::new(compile(a, snapshot)?),
-            Box::new(compile(b, snapshot)?),
-        ),
-        Expression::Or(a, b) => Fast::Or(
-            Box::new(compile(a, snapshot)?),
-            Box::new(compile(b, snapshot)?),
-        ),
+        Expression::And(a, b) => {
+            let (a, b, builds) = operands(a, b)?;
+            Fast::And(a, b, builds)
+        }
+        Expression::Or(a, b) => {
+            let (a, b, builds) = operands(a, b)?;
+            Fast::Or(a, b, builds)
+        }
         Expression::Not(a) => Fast::Not(Box::new(compile(a, snapshot)?)),
         Expression::Bound(v) => Fast::Bound(v.clone()),
         Expression::Equal(a, b) | Expression::SameTerm(a, b) => {
@@ -422,10 +428,11 @@ pub(crate) fn compile(expr: &Expression, snapshot: &Snapshot) -> Option<Fast> {
 }
 
 impl Fast {
-    /// Whether the predicate builds a triple term ([`IdTerm::builds`]).
+    /// Whether the predicate builds a triple term ([`IdTerm::builds`]): asked when it is
+    /// compiled, never per row.
     fn builds(&self) -> bool {
         match self {
-            Self::And(a, b) | Self::Or(a, b) => a.builds() || b.builds(),
+            Self::And(_, _, [a, b]) | Self::Or(_, _, [a, b]) => *a || *b,
             Self::Not(a) => a.builds(),
             Self::SameTerm(a, b) => a.builds() || b.builds(),
             Self::IsTriple(a) => a.builds(),
@@ -471,24 +478,26 @@ impl Fast {
         // A side that builds a triple term and isn't decided here is the general evaluator's,
         // which evaluates both sides and may refuse the term: the other side's value never
         // stands in for it.
-        let built = |side: &Fast, tri: Tri| tri == Tri::Unknown && side.builds();
+        let built = |[a, b]: [bool; 2], x: Tri, y: Tri| {
+            (a && x == Tri::Unknown) || (b && y == Tri::Unknown)
+        };
         match self {
-            Self::And(a, b) => match (
+            Self::And(a, b, builds) => match (
                 a.eval(value, view, snapshot, evaluator),
                 b.eval(value, view, snapshot, evaluator),
             ) {
-                (x, y) if built(a, x) || built(b, y) => Tri::Unknown,
+                (x, y) if built(*builds, x, y) => Tri::Unknown,
                 (Tri::False, _) | (_, Tri::False) => Tri::False,
                 (Tri::True, Tri::True) => Tri::True,
                 (Tri::Unknown, _) | (_, Tri::Unknown) => Tri::Unknown,
                 _ => Tri::Error,
             },
-            Self::Or(a, b) => {
+            Self::Or(a, b, builds) => {
                 match (
                     a.eval(value, view, snapshot, evaluator),
                     b.eval(value, view, snapshot, evaluator),
                 ) {
-                    (x, y) if built(a, x) || built(b, y) => Tri::Unknown,
+                    (x, y) if built(*builds, x, y) => Tri::Unknown,
                     (Tri::True, _) | (_, Tri::True) => Tri::True,
                     (Tri::False, Tri::False) => Tri::False,
                     (Tri::Unknown, _) | (_, Tri::Unknown) => Tri::Unknown,
@@ -545,10 +554,11 @@ impl Fast {
                 Ok(_) => Tri::Unknown,
                 Err(undecided) => undecided,
             },
-            // In the general evaluator's order: `b` only where `a` has a value.
+            // In the general evaluator's order: `b` only where `a` has a value; `a` undecided
+            // here, the general evaluator decides both.
             Self::SameTerm(a, b) => match a.value(value, snapshot, evaluator) {
                 Id::Error => Tri::Error,
-                Id::Unknown if a.builds() => Tri::Unknown,
+                Id::Unknown => Tri::Unknown,
                 x => same_term(x, b.value(value, snapshot, evaluator), snapshot),
             },
             Self::IsTriple(a) => match a.value(value, snapshot, evaluator) {
