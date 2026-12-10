@@ -279,7 +279,7 @@ What holds: nothing of a transaction is visible to others before its `COMMIT`, w
 
 ### GraphDB's repository calls
 
-Three of GraphDB's repository calls (its "Managing repositories with the REST API") are served, so that a client which sets up its repository by them can do so here; nothing else of that API is (another method on these paths, or another `/rest/` path, is `404`; `HEAD` is answered as HTTP answers it, as `GET` without the body). They answer while the default repository can't serve.
+Three of GraphDB's repository calls (its "Managing repositories with the REST API") are served, so that a client which sets up its repository by them can do so here; nothing else of that API is (another method on these paths, or another `/rest/` path, is `404`, or `403` on these paths for a request a browser marks as coming from another site, as below; `HEAD` is answered as HTTP answers it, as `GET` without the body). They answer while the default repository can't serve.
 
 | Path | What |
 |---|---|
