@@ -25,6 +25,7 @@ use super::store_env::parse_store_config;
 use super::{DeploymentPosture, ServerConfig};
 use crate::ai::{AiConfig, AiProviderConfig, GeminiConfig, OpenRouterConfig};
 use crate::auth::AuthConfig;
+use crate::auth::peers::AddressRange;
 use crate::policy::{
     PolicyConfig, RateLimitConfig, RequestLimits, RequestTimeouts, SparqlParseErrorProfile,
 };
@@ -143,7 +144,10 @@ fn every_default_is_pinned() {
         access: None,
         workspace_base: "urn:nrese:".to_owned(),
         local_logins: true,
-        trusted_proxies: crate::auth::peers::AddressRange::loopback(),
+        trusted_proxies: vec![
+            "127.0.0.0/8".parse().expect("IPv4 loopback range"),
+            "::1/128".parse().expect("IPv6 loopback range"),
+        ],
         import_directory: None,
     };
     assert_eq!(policy, expected_policy);
@@ -256,7 +260,14 @@ fn every_default_is_pinned() {
             assert!(cfg.read_subjects.is_empty());
             assert_eq!(
                 cfg.trusted_proxies,
-                crate::auth::peers::AddressRange::loopback()
+                vec![
+                    "127.0.0.0/8"
+                        .parse::<AddressRange>()
+                        .expect("IPv4 loopback range"),
+                    "::1/128"
+                        .parse::<AddressRange>()
+                        .expect("IPv6 loopback range"),
+                ]
             );
         }
         other => panic!("expected mtls, got {other:?}"),
