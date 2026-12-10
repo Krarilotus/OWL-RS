@@ -62,7 +62,7 @@ impl ServerConfig {
         let limit = self.store.process_memory_bytes.resolve().map_err(|error| {
             anyhow::anyhow!(
                 "budgets.process_memory ({}) can't be installed: {error}",
-                names::PROCESS_MEMORY_BYTES
+                settings::PROCESS_MEMORY_BYTES.env
             )
         })?;
         nrese_exec::memory::set_process_limit(limit);
@@ -522,7 +522,7 @@ mode = "none"
                 super::settings::DEPLOYMENT_POSTURE.env,
                 "internal-authenticated",
             ),
-            (names::AUTH_MODE, "none"),
+            (super::settings::AUTH_MODE.env, "none"),
         ]);
 
         assert!(ServerConfig::from_source(&environment).is_err());

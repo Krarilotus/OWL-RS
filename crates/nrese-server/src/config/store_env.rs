@@ -3,7 +3,6 @@ use std::path::PathBuf;
 use anyhow::{Context, Result, bail};
 use nrese_store::{GateSeverity, ShaclGate, StoreConfig, StoreMode, UndecidedPolicy};
 
-use super::env_names as names;
 use super::settings;
 use super::source::ConfigSource;
 
@@ -19,19 +18,14 @@ pub(super) fn parse_store_config(
         data_dir: PathBuf::from(settings::DATA_DIR.read_text(source)),
         ontology_path: settings::ONTOLOGY_PATH.raw(source).map(PathBuf::from),
         query_cache_bytes: parse_cache_bytes(
-            source.get(names::QUERY_CACHE_BYTES).as_deref(),
+            settings::QUERY_CACHE_BYTES.raw(source).as_deref(),
             machine,
         )?,
-        pinned_queries: source
-            .get(names::PINNED_QUERIES)
-            .map(|list| {
-                list.split(';')
-                    .map(str::trim)
-                    .filter(|path| !path.is_empty())
-                    .map(PathBuf::from)
-                    .collect()
-            })
-            .unwrap_or_default(),
+        pinned_queries: settings::PINNED_QUERIES
+            .read_list(source)
+            .into_iter()
+            .map(PathBuf::from)
+            .collect(),
         shapes_graph: settings::SHACL_SHAPES_GRAPH.read_text(source),
         union_default_graph: settings::DEFAULT_GRAPH.read_choice(source, &[false, true])?,
         geosparql_stated_only: settings::GEOSPARQL_RELATIONS.read_choice(source, &[false, true])?,
@@ -47,24 +41,20 @@ pub(super) fn parse_store_config(
             walk_slice_words: settings::READER_WALK_SLICE.read_bounded_usize(source)?,
             documents_per_probe: settings::READER_DOCUMENTS_PER_PROBE.read_bounded_u64(source)?,
         },
-        total_query_memory_bytes: parse_total_query_memory(
-            source.get(names::MAX_TOTAL_QUERY_MEMORY_BYTES).as_deref(),
-            machine,
+        total_query_memory_bytes: settings::MAX_TOTAL_QUERY_MEMORY_BYTES
+            .read_memory_limit(source, machine)? as usize,
+        huge_pages: settings::HUGE_PAGES.read_choice(
+            source,
+            &[
+                nrese_store::memory::HugePages::Off,
+                nrese_store::memory::HugePages::On,
+                nrese_store::memory::HugePages::Bulk,
+            ],
         )?,
-        huge_pages: match choice(source, names::HUGE_PAGES, &["off", "on", "bulk"])? {
-            Some(0) => nrese_store::memory::HugePages::Off,
-            Some(1) => nrese_store::memory::HugePages::On,
-            Some(_) => nrese_store::memory::HugePages::Bulk,
-            None => defaults.huge_pages,
-        },
-        reasoning_release: match choice(source, names::REASONING_RELEASE, &["off", "on"])? {
-            Some(on) => on == 1,
-            None => defaults.reasoning_release,
-        },
-        process_memory_bytes: nrese_store::ProcessMemory::Bytes(parse_process_memory(
-            source.get(names::PROCESS_MEMORY_BYTES).as_deref(),
-            machine,
-        )?),
+        reasoning_release: settings::REASONING_RELEASE.read_choice(source, &[false, true])?,
+        process_memory_bytes: nrese_store::ProcessMemory::Bytes(
+            settings::PROCESS_MEMORY_BYTES.read_memory_limit(source, machine)?,
+        ),
         federation: parse_federation(source)?,
         hide_unnamed_classes: settings::REASONING_UNNAMED_CLASSES
             .read_choice(source, &[false, true])?,
@@ -125,17 +115,10 @@ pub(super) fn parse_store_config(
                 })?
             }
         },
-        bulk_load_memory_bytes: parse_bulk_load_memory(
-            source.get(names::BULK_LOAD_MEMORY).as_deref(),
-            machine,
-        )?,
-        compaction_memory_bytes: super::env_values::parse_limit(
-            source,
-            names::COMPACTION_MEMORY,
-            None,
-            |text| super::units::parse_memory_limit(text, machine, names::COMPACTION_MEMORY),
-        )?
-        .unwrap_or(0),
+        bulk_load_memory_bytes: settings::BULK_LOAD_MEMORY.read_memory_limit(source, machine)?,
+        compaction_memory_bytes: settings::COMPACTION_MEMORY
+            .read_memory_limit_opt(source, machine)?
+            .unwrap_or(0),
         invalid_statements: settings::INVALID_STATEMENTS.read_choice(
             source,
             &[
@@ -196,7 +179,7 @@ fn parse_cache_bytes(input: Option<&str>, machine: nrese_store::memory::Reading)
     let floor = nrese_store::DEFAULT_QUERY_CACHE_BYTES as u64;
     let bytes = match input {
         Some(text) => super::units::parse_memory(text, machine)
-            .with_context(|| format!("failed to parse {}", names::QUERY_CACHE_BYTES))?
+            .with_context(|| format!("failed to parse {}", settings::QUERY_CACHE_BYTES.env))?
             .unwrap_or(floor),
         None => machine.map_or(floor, |memory| (memory / 50).clamp(floor, MAX_DEFAULT)),
     };
@@ -224,25 +207,6 @@ fn parse_shacl_gate(source: &dyn ConfigSource) -> Result<ShaclGate> {
     )
 }
 
-/// The index of the value of `name` among `choices` (case-insensitive); `None` if unset.
-fn choice(source: &dyn ConfigSource, name: &str, choices: &[&str]) -> Result<Option<usize>> {
-    let Some(value) = source.get(name) else {
-        return Ok(None);
-    };
-    let value = value.trim().to_ascii_lowercase();
-    match choices.iter().position(|c| *c == value) {
-        Some(at) => Ok(Some(at)),
-        None => bail!(
-            "unsupported value '{value}' in {name} (expected {})",
-            choices
-                .iter()
-                .map(|c| format!("'{c}'"))
-                .collect::<Vec<_>>()
-                .join(" or ")
-        ),
-    }
-}
-
 /// `SERVICE` endpoints: comma-separated IRIs or prefixes, `*` for any; none by default.
 fn parse_federation(source: &dyn ConfigSource) -> Result<nrese_store::FederationConfig> {
     let allow = settings::FEDERATION_ALLOW.read_list(source);
@@ -259,40 +223,6 @@ fn parse_federation(source: &dyn ConfigSource) -> Result<nrese_store::Federation
         timeout_ms: settings::FEDERATION_TIMEOUT_MS.read_duration_ms(source)?,
         max_rows: settings::FEDERATION_MAX_ROWS.read_usize_trimmed(source)?,
     })
-}
-
-/// The share of the machine's memory that all running queries may hold by default.
-pub const DEFAULT_TOTAL_QUERY_MEMORY: &str = "50%";
-
-/// The share of the machine's (or the container's) memory the process may hold before
-/// long operations stop, by default.
-pub const DEFAULT_PROCESS_MEMORY: &str = "75%";
-
-fn parse_process_memory(input: Option<&str>, machine: nrese_store::memory::Reading) -> Result<u64> {
-    let text = input.unwrap_or(DEFAULT_PROCESS_MEMORY);
-    super::units::parse_memory_limit(text, machine, names::PROCESS_MEMORY_BYTES)
-}
-
-/// What a bulk load's quads may take before they are spilled to disk: a size or a share of
-/// the memory the server may use, `0` for no limit.
-pub const DEFAULT_BULK_LOAD_MEMORY: &str = "25%";
-
-fn parse_bulk_load_memory(
-    input: Option<&str>,
-    machine: nrese_store::memory::Reading,
-) -> Result<u64> {
-    let text = input.unwrap_or(DEFAULT_BULK_LOAD_MEMORY);
-    super::units::parse_memory_limit(text, machine, names::BULK_LOAD_MEMORY)
-}
-
-fn parse_total_query_memory(
-    input: Option<&str>,
-    machine: nrese_store::memory::Reading,
-) -> Result<usize> {
-    let text = input.unwrap_or(DEFAULT_TOTAL_QUERY_MEMORY);
-    let bytes =
-        super::units::parse_memory_limit(text, machine, names::MAX_TOTAL_QUERY_MEMORY_BYTES)?;
-    Ok(bytes as usize)
 }
 
 /// Unknown values are a startup error rather than a silent switch to another storage mode.

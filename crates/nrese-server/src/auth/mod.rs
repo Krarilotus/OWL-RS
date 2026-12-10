@@ -1,8 +1,8 @@
-mod bearer_jwt;
+pub(crate) mod bearer_jwt;
 mod bearer_static;
 mod grants;
-mod mtls;
-mod oidc_introspection;
+pub(crate) mod mtls;
+pub(crate) mod oidc_introspection;
 pub mod peers;
 
 use std::collections::BTreeSet;

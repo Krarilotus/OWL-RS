@@ -146,8 +146,10 @@ pub const DEFAULT_DL_TIMEOUT_SECS: u64 = 30 * 60;
 pub const DEFAULT_DL_MAX_CANDIDATES: usize = 1_000;
 pub const DEFAULT_DL_THREADS: usize = 0;
 pub const DEFAULT_DL_MODEL_LABELS: bool = false;
-pub const DEFAULT_DL_MAX_JOIN: usize = nrese_dl::classify::DEFAULT_MAX_JOIN;
-pub const DEFAULT_DL_MAX_JOIN_STEPS: usize = nrese_dl::classify::DEFAULT_MAX_JOIN_STEPS;
+/// Route thresholds of `nrese_dl::classify::Options::default()` (checked against it by
+/// `nrese-server` defaults tests).
+pub const DEFAULT_DL_MAX_JOIN: usize = 1 << 20;
+pub const DEFAULT_DL_MAX_JOIN_STEPS: usize = 1 << 16;
 
 impl Default for DlConfig {
     fn default() -> Self {

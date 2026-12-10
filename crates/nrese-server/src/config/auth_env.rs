@@ -6,8 +6,7 @@ use crate::auth::{
     AuthConfig, JwtBearerConfig, MtlsConfig, OidcIntrospectionConfig, StaticBearerConfig,
 };
 
-use super::env_names as names;
-use super::env_values::parse_u64;
+use super::settings;
 use super::source::ConfigSource;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -20,61 +19,73 @@ pub(super) enum ConfiguredAuthMode {
 }
 
 pub(super) fn parse_auth_config(source: &dyn ConfigSource) -> Result<AuthConfig> {
-    match parse_auth_mode(source.get(names::AUTH_MODE).as_deref())? {
+    match parse_auth_mode(settings::AUTH_MODE.raw(source).as_deref())? {
         ConfiguredAuthMode::None => Ok(AuthConfig::None),
         ConfiguredAuthMode::BearerStatic => Ok(AuthConfig::BearerStatic(StaticBearerConfig {
-            read_token: source.get(names::AUTH_READ_TOKEN),
-            admin_token: source
-                .get(names::AUTH_ADMIN_TOKEN)
-                .context("NRESE_AUTH_ADMIN_TOKEN is required in bearer-static mode")?,
+            read_token: settings::AUTH_READ_TOKEN.raw(source),
+            admin_token: settings::AUTH_ADMIN_TOKEN.raw(source).with_context(|| {
+                format!(
+                    "{} is required in bearer-static mode",
+                    settings::AUTH_ADMIN_TOKEN.env
+                )
+            })?,
         })),
         ConfiguredAuthMode::BearerJwt => Ok(AuthConfig::BearerJwt(JwtBearerConfig {
-            shared_secret: source
-                .get(names::AUTH_JWT_SECRET)
-                .context("NRESE_AUTH_JWT_SECRET is required in bearer-jwt mode")?,
-            issuer: source.get(names::AUTH_JWT_ISSUER),
-            audience: source.get(names::AUTH_JWT_AUDIENCE),
-            read_role: source
-                .get(names::AUTH_JWT_READ_ROLE)
-                .unwrap_or_else(|| "nrese.read".to_owned()),
-            admin_role: source
-                .get(names::AUTH_JWT_ADMIN_ROLE)
-                .unwrap_or_else(|| "nrese.admin".to_owned()),
-            leeway_seconds: parse_u64(source, names::AUTH_JWT_LEEWAY_SECS, 30)?,
+            shared_secret: settings::AUTH_JWT_SECRET.raw(source).with_context(|| {
+                format!(
+                    "{} is required in bearer-jwt mode",
+                    settings::AUTH_JWT_SECRET.env
+                )
+            })?,
+            issuer: settings::AUTH_JWT_ISSUER.raw(source),
+            audience: settings::AUTH_JWT_AUDIENCE.raw(source),
+            read_role: settings::AUTH_JWT_READ_ROLE.read_text(source),
+            admin_role: settings::AUTH_JWT_ADMIN_ROLE.read_text(source),
+            leeway_seconds: settings::AUTH_JWT_LEEWAY_SECS.read_u64(source)?,
         })),
         ConfiguredAuthMode::Mtls => Ok(AuthConfig::Mtls(MtlsConfig {
-            subject_header: source
-                .get(names::AUTH_MTLS_SUBJECT_HEADER)
-                .unwrap_or_else(|| "x-client-cert-subject".to_owned()),
-            read_subjects: parse_semicolon_set(source.get(names::AUTH_MTLS_READ_SUBJECTS)),
+            subject_header: settings::AUTH_MTLS_SUBJECT_HEADER.read_text(source),
+            read_subjects: settings::AUTH_MTLS_READ_SUBJECTS
+                .read_list(source)
+                .into_iter()
+                .collect(),
             admin_subjects: {
-                let admin_subjects =
-                    parse_semicolon_set(source.get(names::AUTH_MTLS_ADMIN_SUBJECTS));
+                let admin_subjects: BTreeSet<String> = settings::AUTH_MTLS_ADMIN_SUBJECTS
+                    .read_list(source)
+                    .into_iter()
+                    .collect();
                 if admin_subjects.is_empty() {
-                    anyhow::bail!("NRESE_AUTH_MTLS_ADMIN_SUBJECTS is required in mtls mode");
+                    anyhow::bail!(
+                        "{} is required in mtls mode",
+                        settings::AUTH_MTLS_ADMIN_SUBJECTS.env
+                    );
                 }
                 admin_subjects
             },
-            trusted_proxies: parse_ranges(source, names::AUTH_MTLS_TRUSTED_PROXIES)?,
+            trusted_proxies: parse_ranges(source, settings::AUTH_MTLS_TRUSTED_PROXIES.env)?,
         })),
         ConfiguredAuthMode::OidcIntrospection => Ok(AuthConfig::OidcIntrospection(
             OidcIntrospectionConfig::new(
-                source
-                    .get(names::AUTH_OIDC_INTROSPECTION_URL)
-                    .context(
-                        "NRESE_AUTH_OIDC_INTROSPECTION_URL is required in oidc-introspection mode",
-                    )?
+                settings::AUTH_OIDC_INTROSPECTION_URL
+                    .raw(source)
+                    .with_context(|| {
+                        format!(
+                            "{} is required in oidc-introspection mode",
+                            settings::AUTH_OIDC_INTROSPECTION_URL.env
+                        )
+                    })?
                     .parse()
-                    .context("failed to parse NRESE_AUTH_OIDC_INTROSPECTION_URL")?,
-                source.get(names::AUTH_OIDC_CLIENT_ID),
-                source.get(names::AUTH_OIDC_CLIENT_SECRET),
-                source
-                    .get(names::AUTH_OIDC_READ_ROLE)
-                    .unwrap_or_else(|| "nrese.read".to_owned()),
-                source
-                    .get(names::AUTH_OIDC_ADMIN_ROLE)
-                    .unwrap_or_else(|| "nrese.admin".to_owned()),
-                parse_u64(source, names::AUTH_OIDC_TIMEOUT_MS, 5_000)?,
+                    .with_context(|| {
+                        format!(
+                            "failed to parse {}",
+                            settings::AUTH_OIDC_INTROSPECTION_URL.env
+                        )
+                    })?,
+                settings::AUTH_OIDC_CLIENT_ID.raw(source),
+                settings::AUTH_OIDC_CLIENT_SECRET.raw(source),
+                settings::AUTH_OIDC_READ_ROLE.read_text(source),
+                settings::AUTH_OIDC_ADMIN_ROLE.read_text(source),
+                settings::AUTH_OIDC_TIMEOUT_MS.read_u64(source)?,
             )
             .context("failed to construct oidc introspection client")?,
         )),
@@ -82,25 +93,17 @@ pub(super) fn parse_auth_config(source: &dyn ConfigSource) -> Result<AuthConfig>
 }
 
 pub(super) fn parse_auth_mode(input: Option<&str>) -> Result<ConfiguredAuthMode> {
-    match input.unwrap_or("none").to_ascii_lowercase().as_str() {
+    match input
+        .unwrap_or(settings::AUTH_MODE.default_str())
+        .to_ascii_lowercase()
+        .as_str()
+    {
         "none" => Ok(ConfiguredAuthMode::None),
         "bearer-static" | "bearer_static" => Ok(ConfiguredAuthMode::BearerStatic),
         "bearer-jwt" | "bearer_jwt" => Ok(ConfiguredAuthMode::BearerJwt),
         "mtls" => Ok(ConfiguredAuthMode::Mtls),
         "oidc-introspection" | "oidc_introspection" => Ok(ConfiguredAuthMode::OidcIntrospection),
         other => anyhow::bail!("unsupported auth mode: {other}"),
-    }
-}
-
-fn parse_semicolon_set(value: Option<String>) -> BTreeSet<String> {
-    match value {
-        Some(value) => value
-            .split(';')
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
-            .map(ToOwned::to_owned)
-            .collect(),
-        None => BTreeSet::new(),
     }
 }
 

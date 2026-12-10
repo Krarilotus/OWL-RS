@@ -155,25 +155,21 @@ impl Setting {
         self
     }
 
-    #[allow(dead_code)]
     const fn min(mut self, min: u64) -> Self {
         self.bounds.min = Some(min);
         self
     }
 
-    #[allow(dead_code)]
     const fn max(mut self, max: u64) -> Self {
         self.bounds.max = Some(max);
         self
     }
 
-    #[allow(dead_code)]
     const fn scope(mut self, scope: Scope) -> Self {
         self.scope = scope;
         self
     }
 
-    #[allow(dead_code)]
     const fn fallback_env(mut self, env: &'static str) -> Self {
         self.fallback_env = Some(env);
         self
@@ -203,7 +199,6 @@ impl Setting {
     }
 
     /// Canonical boolean default (for `Unset::Flag`).
-    #[allow(dead_code)]
     pub(super) fn default_bool(&self) -> bool {
         match self.unset {
             Unset::Flag(flag) => flag,
@@ -229,17 +224,14 @@ impl Setting {
         self.raw(source).filter(|value| !value.trim().is_empty())
     }
 
-    #[allow(dead_code)]
     pub(super) fn read_bool(&self, source: &dyn ConfigSource) -> Result<bool> {
         env_values::parse_bool(source, self.env, self.default_bool())
     }
 
-    #[allow(dead_code)]
     pub(super) fn read_u64(&self, source: &dyn ConfigSource) -> Result<u64> {
         env_values::parse_u64(source, self.env, self.default_u64())
     }
 
-    #[allow(dead_code)]
     pub(super) fn read_usize(&self, source: &dyn ConfigSource) -> Result<usize> {
         env_values::parse_usize(source, self.env, self.default_u64() as usize)
     }
@@ -256,7 +248,6 @@ impl Setting {
     }
 
     /// Reads a `usize` and enforces this setting's `bounds`.
-    #[allow(dead_code)]
     pub(super) fn read_bounded_usize(&self, source: &dyn ConfigSource) -> Result<usize> {
         let value = self.read_usize(source)?;
         if let Some(min) = self.bounds.min
@@ -273,7 +264,6 @@ impl Setting {
     }
 
     /// Reads a `u64` and enforces this setting's `bounds`.
-    #[allow(dead_code)]
     pub(super) fn read_bounded_u64(&self, source: &dyn ConfigSource) -> Result<u64> {
         let value = self.read_u64(source)?;
         if let Some(min) = self.bounds.min
@@ -296,7 +286,6 @@ impl Setting {
     }
 
     /// Reads a `u64` byte size (`Amount(Bytes)`), using this setting's default when unset.
-    #[allow(dead_code)]
     pub(super) fn read_bytes_u64(&self, source: &dyn ConfigSource) -> Result<u64> {
         match self.raw(source) {
             Some(text) => {
@@ -331,7 +320,6 @@ impl Setting {
     }
 
     /// Reads a byte budget (`Limit(Some(Bytes))`), where `0` or `unlimited` is `None`.
-    #[allow(dead_code)]
     pub(super) fn read_bytes_limit(&self, source: &dyn ConfigSource) -> Result<Option<usize>> {
         let default = match self.unset {
             Unset::Text(text) if text.eq_ignore_ascii_case("unlimited") => None,
@@ -346,7 +334,6 @@ impl Setting {
     }
 
     /// Reads a count budget (`Limit(None)`), where `0` or `unlimited` is `None`.
-    #[allow(dead_code)]
     pub(super) fn read_usize_limit(&self, source: &dyn ConfigSource) -> Result<Option<usize>> {
         let default = match self.unset {
             Unset::Text(text) if text.eq_ignore_ascii_case("unlimited") => None,
@@ -358,7 +345,6 @@ impl Setting {
     }
 
     /// Reads a `u64` count budget (`Limit(None)`), where `0` or `unlimited` is `None`.
-    #[allow(dead_code)]
     pub(super) fn read_u64_limit(&self, source: &dyn ConfigSource) -> Result<Option<u64>> {
         let default = match self.unset {
             Unset::Text(text) if text.eq_ignore_ascii_case("unlimited") => None,
@@ -370,7 +356,6 @@ impl Setting {
     }
 
     /// Reads a memory size or share (`Amount(BytesOrShare)`), using this setting's default.
-    #[allow(dead_code)]
     pub(super) fn read_memory_limit(
         &self,
         source: &dyn ConfigSource,
@@ -383,7 +368,6 @@ impl Setting {
     }
 
     /// Reads a memory limit (`Limit(Some(BytesOrShare))`), where `0` or `unlimited` is `None`.
-    #[allow(dead_code)]
     pub(super) fn read_memory_limit_opt(
         &self,
         source: &dyn ConfigSource,
@@ -447,14 +431,6 @@ impl Setting {
             })
             .unwrap_or_default()
     }
-}
-
-const fn older(setting: Setting, keys: &'static [&'static str]) -> Setting {
-    setting.with_older(keys)
-}
-
-const fn secret(setting: Setting) -> Setting {
-    setting.with_secret()
 }
 
 use Kind::{Amount, Bool, Choice, Integer, Limit, List, Text};
@@ -1052,6 +1028,510 @@ pub(super) const DL_MAX_JOIN_STEPS: Setting = setting(
      route threshold, past it the hypertableau decides.",
 );
 
+// Group 3: [budgets], [policy], [auth], [ai] — defined once as named Settings.
+
+pub(super) const MAX_QUERY_MEMORY_BYTES: Setting = setting(
+    "budgets.query_memory",
+    "NRESE_MAX_QUERY_MEMORY_BYTES",
+    Amount(BytesOrShare),
+    Unset::Text("4GiB"),
+    "One query's memory envelope: its intermediate and retained results and, under \
+     owl2-dl, its DL work; 0 is unlimited.",
+)
+.with_older(&["policy.limits.max_query_memory_bytes"]);
+
+pub(super) const MAX_TOTAL_QUERY_MEMORY_BYTES: Setting = setting(
+    "budgets.total_query_memory",
+    "NRESE_MAX_TOTAL_QUERY_MEMORY_BYTES",
+    Amount(BytesOrShare),
+    Unset::Text("50%"),
+    "Every running request's envelope across the catalog: queries, updates, DL \
+     entailment checks and explanations; 0 is unlimited.",
+);
+
+pub(super) const PROCESS_MEMORY_BYTES: Setting = setting(
+    "budgets.process_memory",
+    "NRESE_PROCESS_MEMORY_BYTES",
+    Amount(BytesOrShare),
+    Unset::Text("75%"),
+    "The memory the server may hold before a materialisation or a commit's reasoning \
+     stops with an error instead of taking the machine; 0 is unlimited.",
+);
+
+pub(super) const HUGE_PAGES: Setting = setting(
+    "budgets.huge_pages",
+    "NRESE_HUGE_PAGES",
+    Choice(&["off", "on", "bulk"]),
+    Unset::Text("on"),
+    "Transparent huge pages for the server's memory (Linux): on is faster over large \
+     heaps, off holds less memory while serving, bulk has them only while a bulk load \
+     or a materialisation runs.",
+)
+.scope(Scope::Process);
+
+pub(super) const REASONING_RELEASE: Setting = setting(
+    "budgets.reasoning_release",
+    "NRESE_REASONING_RELEASE",
+    Choice(&["off", "on"]),
+    Unset::Text("off"),
+    "Memory given back between a materialisation's rounds: on lowers and steadies its \
+     peak (LUBM 100 by 14 %) for more reasoning time (5.6 %).",
+)
+.scope(Scope::Process);
+
+pub(super) const BULK_LOAD_MEMORY: Setting = setting(
+    "budgets.bulk_load_memory",
+    "NRESE_BULK_LOAD_MEMORY",
+    Amount(BytesOrShare),
+    Unset::Text("25%"),
+    "The quads of a bulk load before they are sorted in chunks and spilled; 0 is \
+     unlimited.",
+);
+
+pub(super) const COMPACTION_MEMORY: Setting = setting(
+    "budgets.compaction_memory",
+    "NRESE_COMPACTION_MEMORY",
+    Limit(Some(BytesOrShare)),
+    Unset::Text("unlimited"),
+    "What a merge of index runs may hold beside the run it builds, by a conservative \
+     planning bound; below its floor a merge builds one order at a time (0 or \
+     unlimited: none).",
+);
+
+pub(super) const QUERY_TIMEOUT_MS: Setting = setting(
+    "budgets.query_timeout",
+    "NRESE_QUERY_TIMEOUT_MS",
+    Amount(DurationUnit),
+    Unset::Text("30s"),
+    "A query, until its last result is sent.",
+)
+.with_older(&["policy.timeouts.query_ms"])
+.scope(Scope::Repo);
+
+pub(super) const UPDATE_TIMEOUT_MS: Setting = setting(
+    "budgets.update_timeout",
+    "NRESE_UPDATE_TIMEOUT_MS",
+    Amount(DurationUnit),
+    Unset::Text("60s"),
+    "A SPARQL update, reasoning included.",
+)
+.with_older(&["policy.timeouts.update_ms"]);
+
+pub(super) const GRAPH_READ_TIMEOUT_MS: Setting = setting(
+    "budgets.graph_read_timeout",
+    "NRESE_GRAPH_READ_TIMEOUT_MS",
+    Amount(DurationUnit),
+    Unset::Text("30s"),
+    "A Graph Store or statements read.",
+)
+.with_older(&["policy.timeouts.graph_read_ms"]);
+
+pub(super) const GRAPH_WRITE_TIMEOUT_MS: Setting = setting(
+    "budgets.graph_write_timeout",
+    "NRESE_GRAPH_WRITE_TIMEOUT_MS",
+    Amount(DurationUnit),
+    Unset::Text("60s"),
+    "A Graph Store write.",
+)
+.with_older(&["policy.timeouts.graph_write_ms"]);
+
+pub(super) const MAX_QUERY_BYTES: Setting = setting(
+    "budgets.query_text",
+    "NRESE_MAX_QUERY_BYTES",
+    Amount(Bytes),
+    Unset::Text("1MiB"),
+    "The text of a query.",
+)
+.with_older(&["policy.limits.max_query_bytes"]);
+
+pub(super) const MAX_UPDATE_BYTES: Setting = setting(
+    "budgets.update_size",
+    "NRESE_MAX_UPDATE_BYTES",
+    Amount(Bytes),
+    Unset::Text("16MiB"),
+    "A SPARQL update request.",
+)
+.with_older(&["policy.limits.max_update_bytes"]);
+
+pub(super) const MAX_RDF_UPLOAD_BYTES: Setting = setting(
+    "budgets.upload_size",
+    "NRESE_MAX_RDF_UPLOAD_BYTES",
+    Amount(Bytes),
+    Unset::Text("128MiB"),
+    "An RDF payload.",
+)
+.with_older(&["policy.limits.max_rdf_upload_bytes"]);
+
+pub(super) const QUERY_CACHE_BYTES: Setting = setting(
+    "budgets.result_cache",
+    "NRESE_QUERY_CACHE_BYTES",
+    Amount(BytesOrShare),
+    Unset::Computed,
+    "Results of query parts (id columns) kept for repeated queries and shared \
+     sub-patterns; 0 switches the cache off. Unset: 2% of the process's memory, kept \
+     between 64MiB and 8GiB (64MiB where the memory can't be read); a share set \
+     explicitly is taken as written, without those bounds.",
+)
+.with_older(&["store.query_cache_bytes"]);
+
+pub(super) const PINNED_QUERIES: Setting = setting(
+    "budgets.result_cache_pins",
+    "NRESE_PINNED_QUERIES",
+    List { delimiter: ";" },
+    Unset::Optional("unset, the list is empty: no query is pinned"),
+    "SPARQL query files whose results are pinned in the result cache at startup, each \
+     under its file name without the extension.",
+);
+
+pub(super) const RATE_LIMIT_WINDOW_SECS: Setting = setting(
+    "policy.rate_limits.window_secs",
+    "NRESE_RATE_LIMIT_WINDOW_SECS",
+    Integer,
+    Unset::Number(crate::policy::DEFAULT_RATE_LIMIT_WINDOW_SECS),
+    "The rate limits' window in seconds.",
+);
+
+pub(super) const READ_REQUESTS_PER_WINDOW: Setting = setting(
+    "policy.rate_limits.read_requests_per_window",
+    "NRESE_READ_REQUESTS_PER_WINDOW",
+    Integer,
+    Unset::Number(crate::policy::DEFAULT_RATE_LIMIT_REQUESTS as u64),
+    "Read requests per client and window.",
+);
+
+pub(super) const WRITE_REQUESTS_PER_WINDOW: Setting = setting(
+    "policy.rate_limits.write_requests_per_window",
+    "NRESE_WRITE_REQUESTS_PER_WINDOW",
+    Integer,
+    Unset::Number(crate::policy::DEFAULT_RATE_LIMIT_REQUESTS as u64),
+    "Write requests per client and window.",
+);
+
+pub(super) const ADMIN_REQUESTS_PER_WINDOW: Setting = setting(
+    "policy.rate_limits.admin_requests_per_window",
+    "NRESE_ADMIN_REQUESTS_PER_WINDOW",
+    Integer,
+    Unset::Number(crate::policy::DEFAULT_RATE_LIMIT_REQUESTS as u64),
+    "Administrative requests per client and window.",
+);
+
+pub(super) const SPARQL_PARSE_ERROR_PROFILE: Setting = setting(
+    "policy.sparql_parse_error_profile",
+    "NRESE_SPARQL_PARSE_ERROR_PROFILE",
+    Choice(&["problem-json", "plain-text", "fuseki-plain-text"]),
+    Unset::Text("problem-json"),
+    "How SPARQL syntax errors are answered.",
+);
+
+pub(super) const ENABLE_OPERATOR_UI: Setting = setting(
+    "policy.exposure.operator_ui",
+    "NRESE_ENABLE_OPERATOR_UI",
+    Bool,
+    Unset::Flag(crate::policy::DEFAULT_EXPOSE_OPERATOR_UI),
+    "Whether the operator console is served.",
+);
+
+pub(super) const ENABLE_METRICS: Setting = setting(
+    "policy.exposure.metrics",
+    "NRESE_ENABLE_METRICS",
+    Bool,
+    Unset::Flag(crate::policy::DEFAULT_EXPOSE_METRICS),
+    "Whether the Prometheus metrics are served.",
+);
+
+pub(super) const AUTH_MODE: Setting = setting(
+    "auth.mode",
+    "NRESE_AUTH_MODE",
+    Choice(&[
+        "none",
+        "bearer-static",
+        "bearer-jwt",
+        "mtls",
+        "oidc-introspection",
+    ]),
+    Unset::Text("none"),
+    "How requests are authenticated.",
+);
+
+pub(super) const ACCESS_POLICY: Setting = setting(
+    "auth.access_policy",
+    "NRESE_ACCESS_POLICY",
+    Text,
+    OPTIONAL_FILE,
+    "An access policy file, imported into the access state at the first start.",
+);
+
+pub(super) const WORKSPACE_BASE: Setting = setting(
+    "auth.workspace_base",
+    "NRESE_WORKSPACE_BASE",
+    Text,
+    Unset::Text(crate::policy::DEFAULT_WORKSPACE_BASE),
+    "What personal space and workspace graph prefixes start with.",
+);
+
+pub(super) const LOCAL_LOGINS: Setting = setting(
+    "auth.local_logins",
+    "NRESE_AUTH_LOCAL_LOGINS",
+    Bool,
+    Unset::Flag(crate::policy::DEFAULT_LOCAL_LOGINS),
+    "Whether users of the access state log in with passwords.",
+);
+
+pub(super) const AUTH_TRUSTED_PROXIES: Setting = setting(
+    "auth.trusted_proxies",
+    "NRESE_AUTH_TRUSTED_PROXIES",
+    List { delimiter: "," },
+    LOOPBACK,
+    "The proxies (addresses or ranges) whose X-Forwarded-For names the client, for login throttling.",
+);
+
+pub(super) const AUTH_READ_TOKEN: Setting = setting(
+    "auth.bearer_static.read_token",
+    "NRESE_AUTH_READ_TOKEN",
+    Text,
+    OPTIONAL_CREDENTIAL,
+    "The static bearer token that may read.",
+)
+.with_secret();
+
+pub(super) const AUTH_ADMIN_TOKEN: Setting = setting(
+    "auth.bearer_static.admin_token",
+    "NRESE_AUTH_ADMIN_TOKEN",
+    Text,
+    REQUIRED_CREDENTIAL,
+    "The static bearer token that may administer.",
+)
+.with_secret();
+
+pub(super) const AUTH_JWT_SECRET: Setting = setting(
+    "auth.bearer_jwt.shared_secret",
+    "NRESE_AUTH_JWT_SECRET",
+    Text,
+    REQUIRED_CREDENTIAL,
+    "The HMAC secret JWTs are signed with.",
+)
+.with_secret();
+
+pub(super) const AUTH_JWT_ISSUER: Setting = setting(
+    "auth.bearer_jwt.issuer",
+    "NRESE_AUTH_JWT_ISSUER",
+    Text,
+    UNCHECKED_CLAIM,
+    "The issuer JWTs must name.",
+);
+
+pub(super) const AUTH_JWT_AUDIENCE: Setting = setting(
+    "auth.bearer_jwt.audience",
+    "NRESE_AUTH_JWT_AUDIENCE",
+    Text,
+    UNCHECKED_CLAIM,
+    "The audience JWTs must name.",
+);
+
+pub(super) const AUTH_JWT_READ_ROLE: Setting = setting(
+    "auth.bearer_jwt.read_role",
+    "NRESE_AUTH_JWT_READ_ROLE",
+    Text,
+    Unset::Text(crate::auth::bearer_jwt::DEFAULT_READ_ROLE),
+    "The role that may read.",
+);
+
+pub(super) const AUTH_JWT_ADMIN_ROLE: Setting = setting(
+    "auth.bearer_jwt.admin_role",
+    "NRESE_AUTH_JWT_ADMIN_ROLE",
+    Text,
+    Unset::Text(crate::auth::bearer_jwt::DEFAULT_ADMIN_ROLE),
+    "The role that may administer.",
+);
+
+pub(super) const AUTH_JWT_LEEWAY_SECS: Setting = setting(
+    "auth.bearer_jwt.leeway_seconds",
+    "NRESE_AUTH_JWT_LEEWAY_SECS",
+    Integer,
+    Unset::Number(crate::auth::bearer_jwt::DEFAULT_LEEWAY_SECONDS),
+    "Clock leeway for expiry checks, in seconds.",
+);
+
+pub(super) const AUTH_MTLS_SUBJECT_HEADER: Setting = setting(
+    "auth.mtls.subject_header",
+    "NRESE_AUTH_MTLS_SUBJECT_HEADER",
+    Text,
+    Unset::Text(crate::auth::mtls::DEFAULT_SUBJECT_HEADER),
+    "The header the TLS-terminating proxy passes the client certificate's subject in.",
+);
+
+pub(super) const AUTH_MTLS_READ_SUBJECTS: Setting = setting(
+    "auth.mtls.read_subjects",
+    "NRESE_AUTH_MTLS_READ_SUBJECTS",
+    List { delimiter: ";" },
+    NO_READERS,
+    "The subjects that may read.",
+);
+
+pub(super) const AUTH_MTLS_ADMIN_SUBJECTS: Setting = setting(
+    "auth.mtls.admin_subjects",
+    "NRESE_AUTH_MTLS_ADMIN_SUBJECTS",
+    List { delimiter: ";" },
+    Unset::Required("the mtls mode needs it: only the operator knows its administrators"),
+    "The subjects that may administer.",
+);
+
+pub(super) const AUTH_MTLS_TRUSTED_PROXIES: Setting = setting(
+    "auth.mtls.trusted_proxies",
+    "NRESE_AUTH_MTLS_TRUSTED_PROXIES",
+    List { delimiter: "," },
+    LOOPBACK,
+    "The peers (addresses or ranges) that may send the subject header.",
+);
+
+pub(super) const AUTH_OIDC_INTROSPECTION_URL: Setting = setting(
+    "auth.oidc_introspection.introspection_url",
+    "NRESE_AUTH_OIDC_INTROSPECTION_URL",
+    Text,
+    REQUIRED_ADDRESS,
+    "The OAuth 2.0 token introspection endpoint.",
+);
+
+pub(super) const AUTH_OIDC_CLIENT_ID: Setting = setting(
+    "auth.oidc_introspection.client_id",
+    "NRESE_AUTH_OIDC_CLIENT_ID",
+    Text,
+    Unset::Optional("the identity provider names it; unset, the server introspects without one"),
+    "The client id the server introspects as.",
+);
+
+pub(super) const AUTH_OIDC_CLIENT_SECRET: Setting = setting(
+    "auth.oidc_introspection.client_secret",
+    "NRESE_AUTH_OIDC_CLIENT_SECRET",
+    Text,
+    OPTIONAL_CREDENTIAL,
+    "The client secret the server introspects with.",
+)
+.with_secret();
+
+pub(super) const AUTH_OIDC_READ_ROLE: Setting = setting(
+    "auth.oidc_introspection.read_role",
+    "NRESE_AUTH_OIDC_READ_ROLE",
+    Text,
+    Unset::Text(crate::auth::oidc_introspection::DEFAULT_READ_ROLE),
+    "The role that may read.",
+);
+
+pub(super) const AUTH_OIDC_ADMIN_ROLE: Setting = setting(
+    "auth.oidc_introspection.admin_role",
+    "NRESE_AUTH_OIDC_ADMIN_ROLE",
+    Text,
+    Unset::Text(crate::auth::oidc_introspection::DEFAULT_ADMIN_ROLE),
+    "The role that may administer.",
+);
+
+pub(super) const AUTH_OIDC_TIMEOUT_MS: Setting = setting(
+    "auth.oidc_introspection.timeout_ms",
+    "NRESE_AUTH_OIDC_TIMEOUT_MS",
+    Integer,
+    Unset::Number(crate::auth::oidc_introspection::DEFAULT_TIMEOUT_MILLIS),
+    "Per introspection request, in milliseconds.",
+);
+
+pub(super) const AI_ENABLED: Setting = setting(
+    "ai.enabled",
+    "NRESE_AI_ENABLED",
+    Bool,
+    Unset::Flag(crate::ai::config::DEFAULT_ENABLED),
+    "Whether AI query suggestions are offered.",
+);
+
+pub(super) const AI_PROVIDER: Setting = setting(
+    "ai.provider",
+    "NRESE_AI_PROVIDER",
+    Choice(&["disabled", "gemini", "openrouter"]),
+    Unset::Text("disabled"),
+    "Who makes the suggestions.",
+);
+
+pub(super) const AI_MODEL: Setting = setting(
+    "ai.model",
+    "NRESE_AI_MODEL",
+    Text,
+    Unset::Text(crate::ai::config::DEFAULT_MODEL),
+    "The provider's model.",
+);
+
+pub(super) const AI_TIMEOUT_MS: Setting = setting(
+    "ai.timeout_ms",
+    "NRESE_AI_TIMEOUT_MS",
+    Integer,
+    Unset::Number(crate::ai::config::DEFAULT_TIMEOUT_MS),
+    "Per suggestion request, in milliseconds.",
+);
+
+pub(super) const AI_MAX_SUGGESTIONS: Setting = setting(
+    "ai.max_suggestions",
+    "NRESE_AI_MAX_SUGGESTIONS",
+    Integer,
+    Unset::Number(crate::ai::config::DEFAULT_MAX_SUGGESTIONS as u64),
+    "Suggestions per request.",
+);
+
+pub(super) const AI_SYSTEM_PROMPT: Setting = setting(
+    "ai.system_prompt",
+    "NRESE_AI_SYSTEM_PROMPT",
+    Text,
+    Unset::Text(crate::ai::DEFAULT_SYSTEM_PROMPT),
+    "The system prompt of suggestion requests.",
+);
+
+pub(super) const AI_GOOGLE_API_KEY: Setting = setting(
+    "ai.gemini.api_key",
+    "NRESE_AI_GOOGLE_API_KEY",
+    Text,
+    Unset::Required("a credential: unset, the environment's GOOGLE_API_KEY is used"),
+    "The Gemini API key.",
+)
+.with_secret()
+.fallback_env("GOOGLE_API_KEY");
+
+pub(super) const AI_GOOGLE_API_BASE: Setting = setting(
+    "ai.gemini.api_base",
+    "NRESE_AI_GOOGLE_API_BASE",
+    Text,
+    Unset::Text(crate::ai::config::DEFAULT_GEMINI_API_BASE),
+    "The Gemini API's base URL.",
+);
+
+pub(super) const AI_OPENROUTER_API_KEY: Setting = setting(
+    "ai.openrouter.api_key",
+    "NRESE_AI_OPENROUTER_API_KEY",
+    Text,
+    REQUIRED_CREDENTIAL,
+    "The OpenRouter API key.",
+)
+.with_secret();
+
+pub(super) const AI_OPENROUTER_API_BASE: Setting = setting(
+    "ai.openrouter.api_base",
+    "NRESE_AI_OPENROUTER_API_BASE",
+    Text,
+    Unset::Text(crate::ai::config::DEFAULT_OPENROUTER_API_BASE),
+    "The OpenRouter API's base URL.",
+);
+
+pub(super) const AI_OPENROUTER_SITE_URL: Setting = setting(
+    "ai.openrouter.site_url",
+    "NRESE_AI_OPENROUTER_SITE_URL",
+    Text,
+    Unset::Optional("optional: unset, no site URL is sent"),
+    "The site URL sent to OpenRouter.",
+);
+
+pub(super) const AI_OPENROUTER_APP_NAME: Setting = setting(
+    "ai.openrouter.app_name",
+    "NRESE_AI_OPENROUTER_APP_NAME",
+    Text,
+    Unset::Optional("optional: unset, no application name is sent"),
+    "The application name sent to OpenRouter.",
+);
+
 /// Every setting, in the order of the operator reference.
 pub const SETTINGS: &[Setting] = &[
     // [server]
@@ -1125,463 +1605,67 @@ pub const SETTINGS: &[Setting] = &[
     FEDERATION_TIMEOUT_MS,
     FEDERATION_MAX_ROWS,
     // [budgets]
-    older(
-        setting(
-            "budgets.query_memory",
-            names::MAX_QUERY_MEMORY_BYTES,
-            Amount(BytesOrShare),
-            Unset::Text("4GiB"),
-            "One query's memory envelope: its intermediate and retained results and, under \
-             owl2-dl, its DL work; 0 is unlimited.",
-        ),
-        &["policy.limits.max_query_memory_bytes"],
-    ),
-    setting(
-        "budgets.total_query_memory",
-        names::MAX_TOTAL_QUERY_MEMORY_BYTES,
-        Amount(BytesOrShare),
-        Unset::Text("50%"),
-        "Every running request's envelope across the catalog: queries, updates, DL \
-         entailment checks and explanations; 0 is unlimited.",
-    ),
-    setting(
-        "budgets.process_memory",
-        names::PROCESS_MEMORY_BYTES,
-        Amount(BytesOrShare),
-        Unset::Text("75%"),
-        "The memory the server may hold before a materialisation or a commit's reasoning \
-         stops with an error instead of taking the machine; 0 is unlimited.",
-    ),
-    setting(
-        "budgets.huge_pages",
-        names::HUGE_PAGES,
-        Choice(&["off", "on", "bulk"]),
-        Unset::Text("on"),
-        "Transparent huge pages for the server's memory (Linux): on is faster over large \
-         heaps, off holds less memory while serving, bulk has them only while a bulk load \
-         or a materialisation runs.",
-    ),
-    setting(
-        "budgets.reasoning_release",
-        names::REASONING_RELEASE,
-        Choice(&["off", "on"]),
-        Unset::Text("off"),
-        "Memory given back between a materialisation's rounds: on lowers and steadies its \
-         peak (LUBM 100 by 14 %) for more reasoning time (5.6 %).",
-    ),
-    setting(
-        "budgets.bulk_load_memory",
-        names::BULK_LOAD_MEMORY,
-        Amount(BytesOrShare),
-        Unset::Text("25%"),
-        "The quads of a bulk load before they are sorted in chunks and spilled; 0 is \
-         unlimited.",
-    ),
-    setting(
-        "budgets.compaction_memory",
-        names::COMPACTION_MEMORY,
-        Limit(Some(BytesOrShare)),
-        Unset::Text("unlimited"),
-        "What a merge of index runs may hold beside the run it builds, by a conservative \
-         planning bound; below its floor a merge builds one order at a time (0 or \
-         unlimited: none).",
-    ),
-    older(
-        setting(
-            "budgets.query_timeout",
-            names::QUERY_TIMEOUT_MS,
-            Amount(DurationUnit),
-            Unset::Text("30s"),
-            "A query, until its last result is sent.",
-        ),
-        &["policy.timeouts.query_ms"],
-    ),
-    older(
-        setting(
-            "budgets.update_timeout",
-            names::UPDATE_TIMEOUT_MS,
-            Amount(DurationUnit),
-            Unset::Text("60s"),
-            "A SPARQL update, reasoning included.",
-        ),
-        &["policy.timeouts.update_ms"],
-    ),
-    older(
-        setting(
-            "budgets.graph_read_timeout",
-            names::GRAPH_READ_TIMEOUT_MS,
-            Amount(DurationUnit),
-            Unset::Text("30s"),
-            "A Graph Store or statements read.",
-        ),
-        &["policy.timeouts.graph_read_ms"],
-    ),
-    older(
-        setting(
-            "budgets.graph_write_timeout",
-            names::GRAPH_WRITE_TIMEOUT_MS,
-            Amount(DurationUnit),
-            Unset::Text("60s"),
-            "A Graph Store write.",
-        ),
-        &["policy.timeouts.graph_write_ms"],
-    ),
-    older(
-        setting(
-            "budgets.query_text",
-            names::MAX_QUERY_BYTES,
-            Amount(Bytes),
-            Unset::Text("1MiB"),
-            "The text of a query.",
-        ),
-        &["policy.limits.max_query_bytes"],
-    ),
-    older(
-        setting(
-            "budgets.update_size",
-            names::MAX_UPDATE_BYTES,
-            Amount(Bytes),
-            Unset::Text("16MiB"),
-            "A SPARQL update request.",
-        ),
-        &["policy.limits.max_update_bytes"],
-    ),
-    older(
-        setting(
-            "budgets.upload_size",
-            names::MAX_RDF_UPLOAD_BYTES,
-            Amount(Bytes),
-            Unset::Text("128MiB"),
-            "An RDF payload.",
-        ),
-        &["policy.limits.max_rdf_upload_bytes"],
-    ),
-    older(
-        setting(
-            "budgets.result_cache",
-            names::QUERY_CACHE_BYTES,
-            Amount(BytesOrShare),
-            Unset::Computed,
-            "Results of query parts (id columns) kept for repeated queries and shared \
-             sub-patterns; 0 switches the cache off. Unset: 2% of the process's memory, kept \
-             between 64MiB and 8GiB (64MiB where the memory can't be read); a share set \
-             explicitly is taken as written, without those bounds.",
-        ),
-        &["store.query_cache_bytes"],
-    ),
-    setting(
-        "budgets.result_cache_pins",
-        names::PINNED_QUERIES,
-        List { delimiter: ";" },
-        Unset::Optional("unset, the list is empty: no query is pinned"),
-        "SPARQL query files whose results are pinned in the result cache at startup, each \
-         under its file name without the extension.",
-    ),
+    MAX_QUERY_MEMORY_BYTES,
+    MAX_TOTAL_QUERY_MEMORY_BYTES,
+    PROCESS_MEMORY_BYTES,
+    HUGE_PAGES,
+    REASONING_RELEASE,
+    BULK_LOAD_MEMORY,
+    COMPACTION_MEMORY,
+    QUERY_TIMEOUT_MS,
+    UPDATE_TIMEOUT_MS,
+    GRAPH_READ_TIMEOUT_MS,
+    GRAPH_WRITE_TIMEOUT_MS,
+    MAX_QUERY_BYTES,
+    MAX_UPDATE_BYTES,
+    MAX_RDF_UPLOAD_BYTES,
+    QUERY_CACHE_BYTES,
+    PINNED_QUERIES,
     // [policy]
-    setting(
-        "policy.rate_limits.window_secs",
-        names::RATE_LIMIT_WINDOW_SECS,
-        Integer,
-        Unset::Number(60),
-        "The rate limits' window in seconds.",
-    ),
-    setting(
-        "policy.rate_limits.read_requests_per_window",
-        names::READ_REQUESTS_PER_WINDOW,
-        Integer,
-        Unset::Number(0),
-        "Read requests per client and window.",
-    ),
-    setting(
-        "policy.rate_limits.write_requests_per_window",
-        names::WRITE_REQUESTS_PER_WINDOW,
-        Integer,
-        Unset::Number(0),
-        "Write requests per client and window.",
-    ),
-    setting(
-        "policy.rate_limits.admin_requests_per_window",
-        names::ADMIN_REQUESTS_PER_WINDOW,
-        Integer,
-        Unset::Number(0),
-        "Administrative requests per client and window.",
-    ),
-    setting(
-        "policy.sparql_parse_error_profile",
-        names::SPARQL_PARSE_ERROR_PROFILE,
-        Choice(&["problem-json", "plain-text", "fuseki-plain-text"]),
-        Unset::Text("problem-json"),
-        "How SPARQL syntax errors are answered.",
-    ),
-    setting(
-        "policy.exposure.operator_ui",
-        names::ENABLE_OPERATOR_UI,
-        Bool,
-        Unset::Flag(true),
-        "Whether the operator console is served.",
-    ),
-    setting(
-        "policy.exposure.metrics",
-        names::ENABLE_METRICS,
-        Bool,
-        Unset::Flag(true),
-        "Whether the Prometheus metrics are served.",
-    ),
+    RATE_LIMIT_WINDOW_SECS,
+    READ_REQUESTS_PER_WINDOW,
+    WRITE_REQUESTS_PER_WINDOW,
+    ADMIN_REQUESTS_PER_WINDOW,
+    SPARQL_PARSE_ERROR_PROFILE,
+    ENABLE_OPERATOR_UI,
+    ENABLE_METRICS,
     // [auth]
-    setting(
-        "auth.mode",
-        names::AUTH_MODE,
-        Choice(&[
-            "none",
-            "bearer-static",
-            "bearer-jwt",
-            "mtls",
-            "oidc-introspection",
-        ]),
-        Unset::Text("none"),
-        "How requests are authenticated.",
-    ),
-    setting(
-        "auth.access_policy",
-        names::ACCESS_POLICY,
-        Text,
-        OPTIONAL_FILE,
-        "An access policy file, imported into the access state at the first start.",
-    ),
-    setting(
-        "auth.workspace_base",
-        names::WORKSPACE_BASE,
-        Text,
-        Unset::Text("urn:nrese:"),
-        "What personal space and workspace graph prefixes start with.",
-    ),
-    setting(
-        "auth.local_logins",
-        names::LOCAL_LOGINS,
-        Bool,
-        Unset::Flag(true),
-        "Whether users of the access state log in with passwords.",
-    ),
-    setting(
-        "auth.trusted_proxies",
-        names::AUTH_TRUSTED_PROXIES,
-        List { delimiter: "," },
-        LOOPBACK,
-        "The proxies (addresses or ranges) whose X-Forwarded-For names the client, for login throttling.",
-    ),
-    secret(setting(
-        "auth.bearer_static.read_token",
-        names::AUTH_READ_TOKEN,
-        Text,
-        OPTIONAL_CREDENTIAL,
-        "The static bearer token that may read.",
-    )),
-    secret(setting(
-        "auth.bearer_static.admin_token",
-        names::AUTH_ADMIN_TOKEN,
-        Text,
-        REQUIRED_CREDENTIAL,
-        "The static bearer token that may administer.",
-    )),
-    secret(setting(
-        "auth.bearer_jwt.shared_secret",
-        names::AUTH_JWT_SECRET,
-        Text,
-        REQUIRED_CREDENTIAL,
-        "The HMAC secret JWTs are signed with.",
-    )),
-    setting(
-        "auth.bearer_jwt.issuer",
-        names::AUTH_JWT_ISSUER,
-        Text,
-        UNCHECKED_CLAIM,
-        "The issuer JWTs must name.",
-    ),
-    setting(
-        "auth.bearer_jwt.audience",
-        names::AUTH_JWT_AUDIENCE,
-        Text,
-        UNCHECKED_CLAIM,
-        "The audience JWTs must name.",
-    ),
-    setting(
-        "auth.bearer_jwt.read_role",
-        names::AUTH_JWT_READ_ROLE,
-        Text,
-        Unset::Text("nrese.read"),
-        "The role that may read.",
-    ),
-    setting(
-        "auth.bearer_jwt.admin_role",
-        names::AUTH_JWT_ADMIN_ROLE,
-        Text,
-        Unset::Text("nrese.admin"),
-        "The role that may administer.",
-    ),
-    setting(
-        "auth.bearer_jwt.leeway_seconds",
-        names::AUTH_JWT_LEEWAY_SECS,
-        Integer,
-        Unset::Number(30),
-        "Clock leeway for expiry checks, in seconds.",
-    ),
-    setting(
-        "auth.mtls.subject_header",
-        names::AUTH_MTLS_SUBJECT_HEADER,
-        Text,
-        Unset::Text("x-client-cert-subject"),
-        "The header the TLS-terminating proxy passes the client certificate's subject in.",
-    ),
-    setting(
-        "auth.mtls.read_subjects",
-        names::AUTH_MTLS_READ_SUBJECTS,
-        List { delimiter: ";" },
-        NO_READERS,
-        "The subjects that may read.",
-    ),
-    setting(
-        "auth.mtls.admin_subjects",
-        names::AUTH_MTLS_ADMIN_SUBJECTS,
-        List { delimiter: ";" },
-        Unset::Required("the mtls mode needs it: only the operator knows its administrators"),
-        "The subjects that may administer.",
-    ),
-    setting(
-        "auth.mtls.trusted_proxies",
-        names::AUTH_MTLS_TRUSTED_PROXIES,
-        List { delimiter: "," },
-        LOOPBACK,
-        "The peers (addresses or ranges) that may send the subject header.",
-    ),
-    setting(
-        "auth.oidc_introspection.introspection_url",
-        names::AUTH_OIDC_INTROSPECTION_URL,
-        Text,
-        REQUIRED_ADDRESS,
-        "The OAuth 2.0 token introspection endpoint.",
-    ),
-    setting(
-        "auth.oidc_introspection.client_id",
-        names::AUTH_OIDC_CLIENT_ID,
-        Text,
-        Unset::Optional(
-            "the identity provider names it; unset, the server introspects without one",
-        ),
-        "The client id the server introspects as.",
-    ),
-    secret(setting(
-        "auth.oidc_introspection.client_secret",
-        names::AUTH_OIDC_CLIENT_SECRET,
-        Text,
-        OPTIONAL_CREDENTIAL,
-        "The client secret the server introspects with.",
-    )),
-    setting(
-        "auth.oidc_introspection.read_role",
-        names::AUTH_OIDC_READ_ROLE,
-        Text,
-        Unset::Text("nrese.read"),
-        "The role that may read.",
-    ),
-    setting(
-        "auth.oidc_introspection.admin_role",
-        names::AUTH_OIDC_ADMIN_ROLE,
-        Text,
-        Unset::Text("nrese.admin"),
-        "The role that may administer.",
-    ),
-    setting(
-        "auth.oidc_introspection.timeout_ms",
-        names::AUTH_OIDC_TIMEOUT_MS,
-        Integer,
-        Unset::Number(5000),
-        "Per introspection request, in milliseconds.",
-    ),
+    AUTH_MODE,
+    ACCESS_POLICY,
+    WORKSPACE_BASE,
+    LOCAL_LOGINS,
+    AUTH_TRUSTED_PROXIES,
+    AUTH_READ_TOKEN,
+    AUTH_ADMIN_TOKEN,
+    AUTH_JWT_SECRET,
+    AUTH_JWT_ISSUER,
+    AUTH_JWT_AUDIENCE,
+    AUTH_JWT_READ_ROLE,
+    AUTH_JWT_ADMIN_ROLE,
+    AUTH_JWT_LEEWAY_SECS,
+    AUTH_MTLS_SUBJECT_HEADER,
+    AUTH_MTLS_READ_SUBJECTS,
+    AUTH_MTLS_ADMIN_SUBJECTS,
+    AUTH_MTLS_TRUSTED_PROXIES,
+    AUTH_OIDC_INTROSPECTION_URL,
+    AUTH_OIDC_CLIENT_ID,
+    AUTH_OIDC_CLIENT_SECRET,
+    AUTH_OIDC_READ_ROLE,
+    AUTH_OIDC_ADMIN_ROLE,
+    AUTH_OIDC_TIMEOUT_MS,
     // [ai]
-    setting(
-        "ai.enabled",
-        names::AI_ENABLED,
-        Bool,
-        Unset::Flag(false),
-        "Whether AI query suggestions are offered.",
-    ),
-    setting(
-        "ai.provider",
-        names::AI_PROVIDER,
-        Choice(&["disabled", "gemini", "openrouter"]),
-        Unset::Text("disabled"),
-        "Who makes the suggestions.",
-    ),
-    setting(
-        "ai.model",
-        names::AI_MODEL,
-        Text,
-        Unset::Text("gemini-2.5-flash"),
-        "The provider's model.",
-    ),
-    setting(
-        "ai.timeout_ms",
-        names::AI_TIMEOUT_MS,
-        Integer,
-        Unset::Number(20_000),
-        "Per suggestion request, in milliseconds.",
-    ),
-    setting(
-        "ai.max_suggestions",
-        names::AI_MAX_SUGGESTIONS,
-        Integer,
-        Unset::Number(4),
-        "Suggestions per request.",
-    ),
-    setting(
-        "ai.system_prompt",
-        names::AI_SYSTEM_PROMPT,
-        Text,
-        Unset::Text(crate::ai::DEFAULT_SYSTEM_PROMPT),
-        "The system prompt of suggestion requests.",
-    ),
-    secret(setting(
-        "ai.gemini.api_key",
-        names::AI_GOOGLE_API_KEY,
-        Text,
-        Unset::Required("a credential: unset, the environment's GOOGLE_API_KEY is used"),
-        "The Gemini API key.",
-    )),
-    setting(
-        "ai.gemini.api_base",
-        names::AI_GOOGLE_API_BASE,
-        Text,
-        Unset::Text("https://generativelanguage.googleapis.com"),
-        "The Gemini API's base URL.",
-    ),
-    secret(setting(
-        "ai.openrouter.api_key",
-        names::AI_OPENROUTER_API_KEY,
-        Text,
-        REQUIRED_CREDENTIAL,
-        "The OpenRouter API key.",
-    )),
-    setting(
-        "ai.openrouter.api_base",
-        names::AI_OPENROUTER_API_BASE,
-        Text,
-        Unset::Text("https://openrouter.ai/api/v1"),
-        "The OpenRouter API's base URL.",
-    ),
-    setting(
-        "ai.openrouter.site_url",
-        names::AI_OPENROUTER_SITE_URL,
-        Text,
-        Unset::Optional("optional: unset, no site URL is sent"),
-        "The site URL sent to OpenRouter.",
-    ),
-    setting(
-        "ai.openrouter.app_name",
-        names::AI_OPENROUTER_APP_NAME,
-        Text,
-        Unset::Optional("optional: unset, no application name is sent"),
-        "The application name sent to OpenRouter.",
-    ),
+    AI_ENABLED,
+    AI_PROVIDER,
+    AI_MODEL,
+    AI_TIMEOUT_MS,
+    AI_MAX_SUGGESTIONS,
+    AI_SYSTEM_PROMPT,
+    AI_GOOGLE_API_KEY,
+    AI_GOOGLE_API_BASE,
+    AI_OPENROUTER_API_KEY,
+    AI_OPENROUTER_API_BASE,
+    AI_OPENROUTER_SITE_URL,
+    AI_OPENROUTER_APP_NAME,
 ];
 
 /// The setting with file key `key` (or an older one), and whether `key` is an older one.
@@ -2166,15 +2250,40 @@ pub fn check_reference_consistency(reference: &str) -> std::result::Result<(), V
                 _ => {}
             }
         }
+        let doc_scope = row
+            .scope_cell
+            .split_whitespace()
+            .next()
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if doc_scope != setting.scope.as_str() {
+            wrong.push(format!(
+                "{}: settings.rs scope is {:?}, docs/ops/config-reference.md:{rline} has {:?}",
+                setting.key,
+                setting.scope.as_str(),
+                row.scope_cell
+            ));
+        }
     }
 
-    // Process-wide scope check against ProcessSettings' four settings.
+    // Process-wide scope check against ProcessSettings' four settings and SETTINGS.
     let expected_process = [
         "budgets.huge_pages",
         "budgets.reasoning_release",
         "store.index_encoding",
         "store.vocabulary",
     ];
+    let mut reg_process: Vec<&str> = SETTINGS
+        .iter()
+        .filter(|s| s.scope == Scope::Process)
+        .map(|s| s.key)
+        .collect();
+    reg_process.sort_unstable();
+    if reg_process != expected_process {
+        wrong.push(format!(
+            "settings.rs: process-scoped settings {reg_process:?} != {expected_process:?}"
+        ));
+    }
     let mut doc_process: Vec<&str> = rows
         .iter()
         .filter(|(_, r)| r.scope_cell.to_ascii_lowercase().starts_with("process"))
@@ -2219,13 +2328,14 @@ mod tests {
         keys.sort_unstable();
         keys.dedup();
         assert_eq!(keys.len(), count, "a file key twice");
-        // Every name the configuration reads is a setting (but the config file's path).
+        // Every setting's environment name lives in settings.rs; env_names.rs keeps only CONFIG_PATH.
         let source = include_str!("env_names.rs");
         for line in source.lines().filter(|line| line.starts_with("pub const ")) {
             let env = line.split('"').nth(1).expect("a quoted name");
-            assert!(
-                env == names::CONFIG_PATH || SETTINGS.iter().any(|setting| setting.env == env),
-                "{env} is no setting"
+            assert_eq!(
+                env,
+                names::CONFIG_PATH,
+                "{env} belongs in settings.rs, not env_names.rs"
             );
         }
     }
@@ -2264,30 +2374,30 @@ mod tests {
                         continue;
                     }
                     ("server.deployment_posture", "internal-authenticated") => {
-                        source.insert(names::AUTH_MODE, "bearer-static");
-                        source.insert(names::AUTH_READ_TOKEN, "r");
-                        source.insert(names::AUTH_ADMIN_TOKEN, "a");
+                        source.insert(AUTH_MODE.env, "bearer-static");
+                        source.insert(AUTH_READ_TOKEN.env, "r");
+                        source.insert(AUTH_ADMIN_TOKEN.env, "a");
                     }
                     ("server.deployment_posture", "replacement-grade") => {
-                        source.insert(names::AUTH_MODE, "bearer-static");
-                        source.insert(names::AUTH_READ_TOKEN, "r");
-                        source.insert(names::AUTH_ADMIN_TOKEN, "a");
+                        source.insert(AUTH_MODE.env, "bearer-static");
+                        source.insert(AUTH_READ_TOKEN.env, "r");
+                        source.insert(AUTH_ADMIN_TOKEN.env, "a");
                         source.insert(STORE_MODE.env, "on-disk");
                     }
                     ("auth.mode", "bearer-static") => {
-                        source.insert(names::AUTH_READ_TOKEN, "r");
-                        source.insert(names::AUTH_ADMIN_TOKEN, "a");
+                        source.insert(AUTH_READ_TOKEN.env, "r");
+                        source.insert(AUTH_ADMIN_TOKEN.env, "a");
                     }
                     ("auth.mode", "bearer-jwt") => {
-                        source.insert(names::AUTH_JWT_SECRET, "s");
+                        source.insert(AUTH_JWT_SECRET.env, "s");
                     }
                     ("auth.mode", "mtls") => {
-                        source.insert(names::AUTH_MTLS_ADMIN_SUBJECTS, "CN=a");
+                        source.insert(AUTH_MTLS_ADMIN_SUBJECTS.env, "CN=a");
                     }
                     ("auth.mode", "oidc-introspection") => {
-                        source.insert(names::AUTH_OIDC_INTROSPECTION_URL, "https://idp/introspect");
-                        source.insert(names::AUTH_OIDC_CLIENT_ID, "c");
-                        source.insert(names::AUTH_OIDC_CLIENT_SECRET, "s");
+                        source.insert(AUTH_OIDC_INTROSPECTION_URL.env, "https://idp/introspect");
+                        source.insert(AUTH_OIDC_CLIENT_ID.env, "c");
+                        source.insert(AUTH_OIDC_CLIENT_SECRET.env, "s");
                     }
                     ("replication.mode", "primary") => {
                         source.insert(STORE_MODE.env, "on-disk");
@@ -2297,10 +2407,10 @@ mod tests {
                         source.insert(REPLICATION_PRIMARY.env, "https://primary:8080");
                     }
                     ("ai.provider", "gemini") => {
-                        source.insert(names::AI_GOOGLE_API_KEY, "k");
+                        source.insert(AI_GOOGLE_API_KEY.env, "k");
                     }
                     ("ai.provider", "openrouter") => {
-                        source.insert(names::AI_OPENROUTER_API_KEY, "k");
+                        source.insert(AI_OPENROUTER_API_KEY.env, "k");
                     }
                     _ => {}
                 }
@@ -2314,7 +2424,7 @@ mod tests {
     fn the_schema_nests_the_tables_and_marks_secrets() {
         let schema = schema();
         let budgets = &schema["properties"]["budgets"]["properties"];
-        assert_eq!(budgets["query_timeout"]["x-env"], names::QUERY_TIMEOUT_MS);
+        assert_eq!(budgets["query_timeout"]["x-env"], QUERY_TIMEOUT_MS.env);
         assert_eq!(
             budgets["query_timeout"]["x-older-keys"][0],
             "policy.timeouts.query_ms"
@@ -2323,7 +2433,7 @@ mod tests {
         assert_eq!(jwt["shared_secret"]["writeOnly"], true);
         let timeouts = &schema["properties"]["policy"]["properties"]["timeouts"]["properties"];
         assert_eq!(timeouts["query_ms"]["deprecated"], true);
-        assert_eq!(timeouts["query_ms"]["x-env"], names::QUERY_TIMEOUT_MS);
+        assert_eq!(timeouts["query_ms"]["x-env"], QUERY_TIMEOUT_MS.env);
         assert_eq!(
             schema["properties"]["store"]["properties"]["mode"]["enum"][1],
             "on-disk"

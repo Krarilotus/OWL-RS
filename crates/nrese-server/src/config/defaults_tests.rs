@@ -10,7 +10,6 @@
 use serde_json::Value;
 
 use super::ServerConfig;
-use super::env_names as names;
 use super::settings::{self, SETTINGS, Unset};
 use super::source::KeyValueSource;
 use crate::ai::AiProviderConfig;
@@ -44,26 +43,29 @@ fn mode_of(key: &str) -> &'static [(&'static str, &'static str)] {
     }
     match key.rsplit_once('.').map_or("", |(table, _)| table) {
         "auth.bearer_jwt" => &[
-            (names::AUTH_MODE, "bearer-jwt"),
-            (names::AUTH_JWT_SECRET, "s"),
+            (settings::AUTH_MODE.env, "bearer-jwt"),
+            (settings::AUTH_JWT_SECRET.env, "s"),
         ],
         "auth.mtls" => &[
-            (names::AUTH_MODE, "mtls"),
-            (names::AUTH_MTLS_ADMIN_SUBJECTS, "CN=a"),
+            (settings::AUTH_MODE.env, "mtls"),
+            (settings::AUTH_MTLS_ADMIN_SUBJECTS.env, "CN=a"),
         ],
         "auth.oidc_introspection" => &[
-            (names::AUTH_MODE, "oidc-introspection"),
-            (names::AUTH_OIDC_INTROSPECTION_URL, "https://idp/introspect"),
+            (settings::AUTH_MODE.env, "oidc-introspection"),
+            (
+                settings::AUTH_OIDC_INTROSPECTION_URL.env,
+                "https://idp/introspect",
+            ),
         ],
         "ai.gemini" => &[
-            (names::AI_ENABLED, "true"),
-            (names::AI_PROVIDER, "gemini"),
-            (names::AI_GOOGLE_API_KEY, "k"),
+            (settings::AI_ENABLED.env, "true"),
+            (settings::AI_PROVIDER.env, "gemini"),
+            (settings::AI_GOOGLE_API_KEY.env, "k"),
         ],
         "ai.openrouter" => &[
-            (names::AI_ENABLED, "true"),
-            (names::AI_PROVIDER, "openrouter"),
-            (names::AI_OPENROUTER_API_KEY, "k"),
+            (settings::AI_ENABLED.env, "true"),
+            (settings::AI_PROVIDER.env, "openrouter"),
+            (settings::AI_OPENROUTER_API_KEY.env, "k"),
         ],
         _ => &[],
     }
@@ -156,35 +158,41 @@ fn absences() -> Vec<(&'static str, Mode, Absent)> {
         (settings::REPLICATION_MODE.env, "replica"),
         (settings::STORE_MODE.env, "on-disk"),
     ];
-    const STATIC: Mode = &[(names::AUTH_MODE, "bearer-static")];
+    const STATIC: Mode = &[(settings::AUTH_MODE.env, "bearer-static")];
     const STATIC_ADMIN: Mode = &[
-        (names::AUTH_MODE, "bearer-static"),
-        (names::AUTH_ADMIN_TOKEN, "a"),
+        (settings::AUTH_MODE.env, "bearer-static"),
+        (settings::AUTH_ADMIN_TOKEN.env, "a"),
     ];
-    const JWT: Mode = &[(names::AUTH_MODE, "bearer-jwt")];
+    const JWT: Mode = &[(settings::AUTH_MODE.env, "bearer-jwt")];
     const JWT_SECRET: Mode = &[
-        (names::AUTH_MODE, "bearer-jwt"),
-        (names::AUTH_JWT_SECRET, "s"),
+        (settings::AUTH_MODE.env, "bearer-jwt"),
+        (settings::AUTH_JWT_SECRET.env, "s"),
     ];
-    const MTLS: Mode = &[(names::AUTH_MODE, "mtls")];
+    const MTLS: Mode = &[(settings::AUTH_MODE.env, "mtls")];
     const MTLS_ADMIN: Mode = &[
-        (names::AUTH_MODE, "mtls"),
-        (names::AUTH_MTLS_ADMIN_SUBJECTS, "CN=a"),
+        (settings::AUTH_MODE.env, "mtls"),
+        (settings::AUTH_MTLS_ADMIN_SUBJECTS.env, "CN=a"),
     ];
-    const OIDC: Mode = &[(names::AUTH_MODE, "oidc-introspection")];
+    const OIDC: Mode = &[(settings::AUTH_MODE.env, "oidc-introspection")];
     const OIDC_URL: Mode = &[
-        (names::AUTH_MODE, "oidc-introspection"),
-        (names::AUTH_OIDC_INTROSPECTION_URL, "https://idp/introspect"),
+        (settings::AUTH_MODE.env, "oidc-introspection"),
+        (
+            settings::AUTH_OIDC_INTROSPECTION_URL.env,
+            "https://idp/introspect",
+        ),
     ];
-    const GEMINI: Mode = &[(names::AI_ENABLED, "true"), (names::AI_PROVIDER, "gemini")];
+    const GEMINI: Mode = &[
+        (settings::AI_ENABLED.env, "true"),
+        (settings::AI_PROVIDER.env, "gemini"),
+    ];
     const OPENROUTER: Mode = &[
-        (names::AI_ENABLED, "true"),
-        (names::AI_PROVIDER, "openrouter"),
+        (settings::AI_ENABLED.env, "true"),
+        (settings::AI_PROVIDER.env, "openrouter"),
     ];
     const OPENROUTER_KEY: Mode = &[
-        (names::AI_ENABLED, "true"),
-        (names::AI_PROVIDER, "openrouter"),
-        (names::AI_OPENROUTER_API_KEY, "k"),
+        (settings::AI_ENABLED.env, "true"),
+        (settings::AI_PROVIDER.env, "openrouter"),
+        (settings::AI_OPENROUTER_API_KEY.env, "k"),
     ];
     vec![
         ("server.public_url", ANY, Holds(|c| c.public_url.is_none())),

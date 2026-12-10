@@ -3,7 +3,7 @@ use std::fs;
 use tempfile::tempdir;
 
 use super::load_file_source;
-use crate::config::env_names as names;
+use crate::config::settings;
 use crate::config::source::ConfigSource;
 
 #[test]
@@ -52,37 +52,35 @@ admin_subjects = ["CN=admin,O=Test"]
     let source = load_file_source(&path).expect("file source");
 
     assert_eq!(
-        source
-            .get(crate::config::settings::BIND_ADDR.env)
-            .as_deref(),
+        source.get(settings::BIND_ADDR.env).as_deref(),
         Some("0.0.0.0:9191")
     );
     assert_eq!(
-        source
-            .get(crate::config::settings::STORE_MODE.env)
-            .as_deref(),
+        source.get(settings::STORE_MODE.env).as_deref(),
         Some("on-disk")
     );
     assert_eq!(
-        source
-            .get(crate::config::settings::QL_HUB_DEGREE.env)
-            .as_deref(),
+        source.get(settings::QL_HUB_DEGREE.env).as_deref(),
         Some("4")
     );
     assert_eq!(
-        source.get(names::AI_PROVIDER).as_deref(),
+        source.get(settings::AI_PROVIDER.env).as_deref(),
         Some("openrouter")
     );
     assert_eq!(
-        source.get(names::AI_OPENROUTER_SITE_URL).as_deref(),
+        source.get(settings::AI_OPENROUTER_SITE_URL.env).as_deref(),
         Some("https://example.com")
     );
     assert_eq!(
-        source.get(names::AUTH_MTLS_ADMIN_SUBJECTS).as_deref(),
+        source
+            .get(settings::AUTH_MTLS_ADMIN_SUBJECTS.env)
+            .as_deref(),
         Some("CN=admin,O=Test")
     );
     assert_eq!(
-        source.get(names::SPARQL_PARSE_ERROR_PROFILE).as_deref(),
+        source
+            .get(settings::SPARQL_PARSE_ERROR_PROFILE.env)
+            .as_deref(),
         Some("plain-text")
     );
 }
@@ -117,9 +115,7 @@ fn unknown_keys_are_rejected_and_aliases_accepted() {
     fs::write(&path, "[server]\nbind_addr = \"127.0.0.1:9000\"\n").expect("write config");
     let source = load_file_source(&path).expect("alias accepted");
     assert_eq!(
-        source
-            .get(crate::config::settings::BIND_ADDR.env)
-            .as_deref(),
+        source.get(settings::BIND_ADDR.env).as_deref(),
         Some("127.0.0.1:9000")
     );
 }
@@ -145,12 +141,12 @@ result_cache = "256MiB"
     .expect("config file");
     let source = load_file_source(&path).expect("file source");
     for (key, value) in [
-        (names::MAX_QUERY_MEMORY_BYTES, "8GiB"),
-        (names::MAX_TOTAL_QUERY_MEMORY_BYTES, "24 GiB"),
-        (names::QUERY_TIMEOUT_MS, "2min"),
-        (names::UPDATE_TIMEOUT_MS, "90000"),
-        (names::MAX_RDF_UPLOAD_BYTES, "1GiB"),
-        (names::QUERY_CACHE_BYTES, "256MiB"),
+        (settings::MAX_QUERY_MEMORY_BYTES.env, "8GiB"),
+        (settings::MAX_TOTAL_QUERY_MEMORY_BYTES.env, "24 GiB"),
+        (settings::QUERY_TIMEOUT_MS.env, "2min"),
+        (settings::UPDATE_TIMEOUT_MS.env, "90000"),
+        (settings::MAX_RDF_UPLOAD_BYTES.env, "1GiB"),
+        (settings::QUERY_CACHE_BYTES.env, "256MiB"),
     ] {
         assert_eq!(source.get(key).as_deref(), Some(value), "{key}");
     }
