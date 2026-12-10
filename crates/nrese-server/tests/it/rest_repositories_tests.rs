@@ -788,7 +788,16 @@ async fn rest_create_refuses_a_marked_request_before_reading_its_body() {
     };
     let (status, polls, text) = post(vec![admin, ("sec-fetch-site", "cross-site")]).await;
     assert_eq!((status, polls), (StatusCode::FORBIDDEN, 0), "{text}");
-    assert!(!exists(&app, "made-by-rest").await);
+    // Nothing made: asked as the administrator, as this server requires credentials.
+    let (status, _, text) = send(
+        &app,
+        Method::GET,
+        "/repositories/made-by-rest/size",
+        &[admin],
+        Vec::new(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{text}");
     // Without the mark: no credentials, refused after the body was read ahead.
     let (status, polls, text) = post(Vec::new()).await;
     assert_eq!(status, StatusCode::UNAUTHORIZED, "{text}");
