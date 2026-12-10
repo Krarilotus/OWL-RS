@@ -1289,6 +1289,384 @@ fn property(setting: &Setting) -> Value {
     property
 }
 
+/// Non-setting `NRESE_*` variables explicitly documented in `docs/ops/config-reference.md`.
+const REFERENCE_NON_SETTINGS: &[&str] = &[names::CONFIG_PATH, "NRESE_CLASSIFY_TRACE"];
+
+struct ReferenceRow<'a> {
+    line: usize,
+    in_dl_limits_table: bool,
+    key_cell: &'a str,
+    env_cell: &'a str,
+    type_cell: &'a str,
+    default_cell: &'a str,
+    scope_cell: &'a str,
+    meaning_cell: &'a str,
+}
+
+fn parse_table_cells(row: &str) -> Vec<&str> {
+    row.trim()
+        .trim_matches('|')
+        .split('|')
+        .map(str::trim)
+        .collect()
+}
+
+fn extract_anchor_id(line: &str) -> Option<&str> {
+    let rest = line.split("<a id=\"").nth(1)?;
+    rest.split("\"></a>").next()
+}
+
+fn extract_bound_number(text: &str, phrase: &str) -> Option<u64> {
+    let rest = text.split(phrase).nth(1)?;
+    let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
+    if digits.is_empty() {
+        None
+    } else {
+        digits.parse().ok()
+    }
+}
+
+fn scan_nrese_env_tokens(text: &str) -> BTreeMap<&str, ()> {
+    let mut found = BTreeMap::new();
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    while i + 6 <= bytes.len() {
+        if &bytes[i..i + 6] == b"NRESE_" {
+            let prev_ok = i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_');
+            if prev_ok {
+                let mut end = i + 6;
+                while end < bytes.len()
+                    && (bytes[end].is_ascii_uppercase()
+                        || bytes[end].is_ascii_digit()
+                        || bytes[end] == b'_')
+                {
+                    end += 1;
+                }
+                if end > i + 6 {
+                    found.insert(&text[i..end], ());
+                }
+                i = end;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    found
+}
+
+/// Checks `docs/ops/config-reference.md` bidirectionally against [`SETTINGS`] and [`schema`].
+/// Every setting in code must have an anchored row matching its key, env var, kind, choices,
+/// bounds, secret flag, default/requiredness and scope, and no row or `NRESE_*` variable may
+/// appear in the reference unless backed by [`SETTINGS`] or [`REFERENCE_NON_SETTINGS`].
+pub fn check_reference_consistency(reference: &str) -> std::result::Result<(), Vec<String>> {
+    let mut wrong = Vec::new();
+    let mut rows: BTreeMap<&str, ReferenceRow<'_>> = BTreeMap::new();
+    let mut headers: Vec<&str> = Vec::new();
+    let mut in_dl_limits_table = false;
+
+    for (idx, line) in reference.lines().enumerate() {
+        let line_no = idx + 1;
+        let trimmed = line.trim();
+        if trimmed.contains("of type limit") {
+            in_dl_limits_table = true;
+        } else if trimmed.starts_with("## ") {
+            in_dl_limits_table = false;
+        }
+        if trimmed.contains("owl2-dl") && trimmed.contains("all scope start") {
+            wrong.push(format!(
+                "docs/ops/config-reference.md:{line_no}: says 'all scope start' though dl.outside_profile is scope repo"
+            ));
+        }
+        if !trimmed.starts_with('|') {
+            headers.clear();
+            continue;
+        }
+        if trimmed.starts_with("|---") || trimmed.starts_with("| ---") {
+            continue;
+        }
+        let cells = parse_table_cells(trimmed);
+        if headers.is_empty() {
+            headers = cells;
+            continue;
+        }
+        if headers == ["Type", "What the value is"] || headers == ["Scope", "When it takes effect"]
+        {
+            continue;
+        }
+        let Some(anchor) = extract_anchor_id(trimmed) else {
+            wrong.push(format!(
+                "docs/ops/config-reference.md:{line_no}: setting row lacks <a id=\"...\"> anchor"
+            ));
+            continue;
+        };
+        let parsed = match cells.as_slice() {
+            [k, e, t, d, s, m] => ReferenceRow {
+                line: line_no,
+                in_dl_limits_table: false,
+                key_cell: k,
+                env_cell: e,
+                type_cell: t,
+                default_cell: d,
+                scope_cell: s,
+                meaning_cell: m,
+            },
+            [k, e, t, d, m] => ReferenceRow {
+                line: line_no,
+                in_dl_limits_table: false,
+                key_cell: k,
+                env_cell: e,
+                type_cell: t,
+                default_cell: d,
+                scope_cell: "start",
+                meaning_cell: m,
+            },
+            [c0, d, m] => {
+                let env_cell = c0
+                    .split("(`")
+                    .nth(1)
+                    .and_then(|rest| rest.split("`)").next())
+                    .unwrap_or("");
+                let type_cell = c0.split("),").nth(1).map(str::trim).unwrap_or("");
+                let scope_cell = if m.contains("Scope repo") {
+                    "repo"
+                } else {
+                    "start"
+                };
+                ReferenceRow {
+                    line: line_no,
+                    in_dl_limits_table,
+                    key_cell: c0,
+                    env_cell,
+                    type_cell,
+                    default_cell: d,
+                    scope_cell,
+                    meaning_cell: m,
+                }
+            }
+            _ => {
+                wrong.push(format!(
+                    "docs/ops/config-reference.md:{line_no}: unexpected table column count {}",
+                    cells.len()
+                ));
+                continue;
+            }
+        };
+        if rows.insert(anchor, parsed).is_some() {
+            wrong.push(format!(
+                "docs/ops/config-reference.md:{line_no}: duplicate anchor '{anchor}'"
+            ));
+        }
+    }
+
+    // Reverse check: no documented row absent from SETTINGS.
+    for (&anchor, row) in &rows {
+        if !SETTINGS.iter().any(|s| s.key == anchor) {
+            wrong.push(format!(
+                "docs/ops/config-reference.md:{}: documented setting '{anchor}' is not in SETTINGS",
+                row.line
+            ));
+        }
+    }
+
+    // Reverse check: no NRESE_* env name absent from SETTINGS (except explicit non-settings).
+    for env_tok in scan_nrese_env_tokens(reference).into_keys() {
+        let known =
+            SETTINGS.iter().any(|s| s.env == env_tok) || REFERENCE_NON_SETTINGS.contains(&env_tok);
+        if !known {
+            wrong.push(format!(
+                "docs/ops/config-reference.md: unknown env variable '{env_tok}' is not in SETTINGS"
+            ));
+        }
+    }
+
+    // Forward & per-row checks against SETTINGS and generated schema().
+    let schema = schema();
+    for setting in SETTINGS {
+        let Some(row) = rows.get(setting.key) else {
+            wrong.push(format!(
+                "{} ({}): missing anchored row in docs/ops/config-reference.md",
+                setting.key, setting.env
+            ));
+            continue;
+        };
+        let rline = row.line;
+        let t_low = row.type_cell.to_ascii_lowercase();
+        let backtick_key = format!("`{}`", setting.key);
+        if !row.key_cell.contains(&backtick_key) {
+            wrong.push(format!(
+                "docs/ops/config-reference.md:{rline}: key cell does not name `{}`",
+                setting.key
+            ));
+        }
+        if !row.env_cell.contains(setting.env) {
+            wrong.push(format!(
+                "docs/ops/config-reference.md:{rline}: env cell {:?} does not name `{}`",
+                row.env_cell, setting.env
+            ));
+        }
+        for older_key in setting.older {
+            let suffix = older_key.rsplit('.').next().unwrap_or(older_key);
+            if !reference.contains(&format!("`{older_key}`"))
+                && !reference.contains(&format!("`{suffix}`"))
+            {
+                wrong.push(format!(
+                    "{}: older key `{older_key}` is not documented in docs/ops/config-reference.md",
+                    setting.key
+                ));
+            }
+        }
+        if setting.secret && !t_low.contains("secret") {
+            wrong.push(format!(
+                "docs/ops/config-reference.md:{rline}: secret setting {} omits 'secret' in type",
+                setting.key
+            ));
+        }
+        if !setting.secret && t_low.contains("secret") {
+            wrong.push(format!(
+                "docs/ops/config-reference.md:{rline}: non-secret setting {} is marked 'secret'",
+                setting.key
+            ));
+        }
+        match setting.kind {
+            Bool => {
+                if !t_low.contains("bool") {
+                    wrong.push(format!(
+                        "docs/ops/config-reference.md:{rline}: Bool {} has type {:?}",
+                        setting.key, row.type_cell
+                    ));
+                }
+                if row.in_dl_limits_table {
+                    wrong.push(format!(
+                        "docs/ops/config-reference.md:{rline}: Bool {} is placed inside the dl.* 'of type limit' table",
+                        setting.key
+                    ));
+                }
+            }
+            Integer => {
+                if !t_low.contains("integer") {
+                    wrong.push(format!(
+                        "docs/ops/config-reference.md:{rline}: Integer {} has type {:?}",
+                        setting.key, row.type_cell
+                    ));
+                }
+            }
+            Choice(values) => {
+                for value in values {
+                    let quoted = format!("`{value}`");
+                    if !row.type_cell.contains(&quoted) && !row.meaning_cell.contains(&quoted) {
+                        wrong.push(format!(
+                            "docs/ops/config-reference.md:{rline}: choice `{value}` of {} missing from doc",
+                            setting.key
+                        ));
+                    }
+                }
+            }
+            Limit(_) => {
+                if !row.in_dl_limits_table && !t_low.contains("limit") {
+                    wrong.push(format!(
+                        "docs/ops/config-reference.md:{rline}: Limit {} has type {:?} without 'limit'",
+                        setting.key, row.type_cell
+                    ));
+                }
+            }
+            List { delimiter } => {
+                if !row.type_cell.contains(delimiter) {
+                    wrong.push(format!(
+                        "docs/ops/config-reference.md:{rline}: List {} omits delimiter {:?} in type",
+                        setting.key, delimiter
+                    ));
+                }
+            }
+            Text | Amount(_) => {}
+        }
+
+        // Look up the generated schema node for bounds and default checks.
+        let mut node = &schema["properties"];
+        let mut parts = setting.key.split('.').peekable();
+        while let Some(part) = parts.next() {
+            node = match parts.peek() {
+                Some(_) => &node[part]["properties"],
+                None => &node[part],
+            };
+        }
+        let doc_min = extract_bound_number(&t_low, "at least ");
+        let doc_max = extract_bound_number(&t_low, "at most ");
+        let schema_min = node.get("minimum").and_then(Value::as_u64);
+        let schema_max = node.get("maximum").and_then(Value::as_u64);
+        if let Some(min) = doc_min
+            && schema_min != Some(min)
+        {
+            wrong.push(format!(
+                "{}: docs/ops/config-reference.md:{rline} says 'at least {min}', but schema has minimum={schema_min:?}",
+                setting.key
+            ));
+        }
+        if let Some(min) = schema_min
+            && min > 0
+            && doc_min != Some(min)
+        {
+            wrong.push(format!(
+                "{}: schema has minimum={min}, but docs/ops/config-reference.md:{rline} omits 'at least {min}'",
+                setting.key
+            ));
+        }
+        if let Some(max) = doc_max
+            && schema_max != Some(max)
+        {
+            wrong.push(format!(
+                "{}: docs/ops/config-reference.md:{rline} says 'at most {max}', but schema has maximum={schema_max:?}",
+                setting.key
+            ));
+        }
+        if let Some(max) = schema_max
+            && doc_max != Some(max)
+        {
+            wrong.push(format!(
+                "{}: schema has maximum={max}, but docs/ops/config-reference.md:{rline} omits 'at most {max}'",
+                setting.key
+            ));
+        }
+
+        if let Some(default) = node.get("default") {
+            let stated = match default {
+                Value::String(text) => text.clone(),
+                other => other.to_string(),
+            };
+            let code = row
+                .default_cell
+                .strip_prefix('`')
+                .and_then(|rest| rest.split('`').next());
+            if code != Some(stated.as_str()) {
+                wrong.push(format!(
+                    "{}: schema default is `{stated}`, docs/ops/config-reference.md:{rline} Default cell is {:?}",
+                    setting.key, row.default_cell
+                ));
+            }
+        }
+    }
+
+    // Process-wide scope check against ProcessSettings' four settings.
+    let expected_process = [
+        "budgets.huge_pages",
+        "budgets.reasoning_release",
+        "store.index_encoding",
+        "store.vocabulary",
+    ];
+    let mut doc_process: Vec<&str> = rows
+        .iter()
+        .filter(|(_, r)| r.scope_cell.to_ascii_lowercase().starts_with("process"))
+        .map(|(&k, _)| k)
+        .collect();
+    doc_process.sort_unstable();
+    if doc_process != expected_process {
+        wrong.push(format!(
+            "docs/ops/config-reference.md: process-scoped rows {doc_process:?} != {expected_process:?}"
+        ));
+    }
+
+    if wrong.is_empty() { Ok(()) } else { Err(wrong) }
+}
+
 #[cfg(test)]
 mod tests {
     #[test]
@@ -1329,17 +1707,14 @@ mod tests {
         }
     }
 
-    /// The operator reference documents every setting: its key and its environment name.
+    /// The operator reference and the setting registry agree bidirectionally: every
+    /// setting is documented with matching env, type, choices, bounds, default and scope,
+    /// and nothing undocumented or unread appears in either place.
     #[test]
     fn the_reference_documents_every_setting() {
         let reference = include_str!("../../../../docs/ops/config-reference.md");
-        for setting in SETTINGS {
-            assert!(
-                reference.contains(setting.key) && reference.contains(setting.env),
-                "docs/ops/config-reference.md doesn't document {} ({})",
-                setting.key,
-                setting.env
-            );
+        if let Err(wrong) = check_reference_consistency(reference) {
+            panic!("docs/ops/config-reference.md drift:\n{}", wrong.join("\n"));
         }
     }
 

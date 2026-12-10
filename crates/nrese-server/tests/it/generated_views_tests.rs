@@ -66,4 +66,10 @@ async fn generated_views_match_the_code() {
         "config-schema.json",
         &nrese_server::config::settings::schema(),
     );
+    let reference_path =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../docs/ops/config-reference.md");
+    let reference = std::fs::read_to_string(&reference_path).unwrap();
+    if let Err(wrong) = nrese_server::config::settings::check_reference_consistency(&reference) {
+        panic!("docs/ops/config-reference.md drift:\n{}", wrong.join("\n"));
+    }
 }

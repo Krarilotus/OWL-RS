@@ -367,6 +367,7 @@ fn default_cell<'a>(reference: &'a str, key: &str) -> Option<&'a str> {
 #[test]
 fn the_reference_and_the_schema_state_the_same_defaults() {
     let schema = settings::schema();
+    let absences = absences();
     let reference = include_str!("../../../../docs/ops/config-reference.md");
     let mut wrong = Vec::new();
     for setting in SETTINGS {
@@ -403,11 +404,23 @@ fn the_reference_and_the_schema_state_the_same_defaults() {
                     ));
                 }
             }
-            None if cell.starts_with("none") || cell.starts_with("required") => {}
-            None => wrong.push(format!(
-                "{}: no default in the schema, but the reference's cell is \"{cell}\"",
-                setting.key
-            )),
+            None => {
+                let is_required = absences
+                    .iter()
+                    .find(|(k, ..)| *k == setting.key)
+                    .is_some_and(|(_, _, a)| matches!(a, Absent::Refused(_)));
+                if is_required && !cell.starts_with("required") {
+                    wrong.push(format!(
+                        "{}: required in its mode, but the reference's cell is \"{cell}\" (expected \"required\")",
+                        setting.key
+                    ));
+                } else if !is_required && !cell.starts_with("none") {
+                    wrong.push(format!(
+                        "{}: optional without a default, but the reference's cell is \"{cell}\" (expected \"none\")",
+                        setting.key
+                    ));
+                }
+            }
         }
     }
     assert!(wrong.is_empty(), "{wrong:#?}");
