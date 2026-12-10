@@ -4,6 +4,11 @@
 //! "Managing repositories with the REST API" where it states an answer, and the accepted
 //! contract (`docs/ops/http-api.md`, GraphDB's repository calls) where it doesn't.
 
+use std::pin::Pin;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::task::{Context, Poll};
+
 use axum::body::Body;
 use axum::http::{HeaderMap, Method, Request, StatusCode};
 use nrese_reasoner::ReasonerConfig;
@@ -100,6 +105,44 @@ fn multipart(preamble: &[u8], parts: &[Part<'_>]) -> Vec<u8> {
     body
 }
 
+/// A request body that counts the times it is polled: `content` at its first poll, then its
+/// end, or, if it `stalls`, nothing more ever (the rest of a body that never comes).
+struct Counted {
+    content: Option<axum::body::Bytes>,
+    stalls: bool,
+    polls: Arc<AtomicUsize>,
+}
+
+impl Counted {
+    /// `content` as a body, and the count of its polls.
+    fn body(content: Vec<u8>, stalls: bool) -> (Body, Arc<AtomicUsize>) {
+        let polls = Arc::new(AtomicUsize::new(0));
+        let counted = Counted {
+            content: Some(content.into()),
+            stalls,
+            polls: Arc::clone(&polls),
+        };
+        (Body::new(counted), polls)
+    }
+}
+
+impl http_body::Body for Counted {
+    type Data = axum::body::Bytes;
+    type Error = std::convert::Infallible;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        _: &mut Context<'_>,
+    ) -> Poll<Option<Result<http_body::Frame<Self::Data>, Self::Error>>> {
+        self.polls.fetch_add(1, Ordering::SeqCst);
+        match self.content.take() {
+            Some(content) => Poll::Ready(Some(Ok(http_body::Frame::data(content)))),
+            None if self.stalls => Poll::Pending,
+            None => Poll::Ready(None),
+        }
+    }
+}
+
 fn multipart_type() -> String {
     format!("multipart/form-data; boundary={BOUNDARY}")
 }
@@ -113,6 +156,17 @@ async fn send(
     headers: &[(&str, &str)],
     body: Vec<u8>,
 ) -> (StatusCode, HeaderMap, String) {
+    send_body(app, method, uri, headers, Body::from(body)).await
+}
+
+/// [`send`] with any body.
+async fn send_body(
+    app: &axum::Router,
+    method: Method,
+    uri: &str,
+    headers: &[(&str, &str)],
+    body: Body,
+) -> (StatusCode, HeaderMap, String) {
     let mut request = Request::builder()
         .method(method)
         .uri(uri)
@@ -122,7 +176,7 @@ async fn send(
     }
     let response = app
         .clone()
-        .oneshot(request.body(Body::from(body)).unwrap())
+        .oneshot(request.body(body).unwrap())
         .await
         .unwrap();
     let status = response.status();
@@ -633,6 +687,154 @@ async fn rest_create_multipart_cases() {
     assert!(wrong.is_empty(), "{wrong:#?}");
     assert!(exists(&app, "made-by-rest").await);
     assert!(!exists(&app, "made-by-rest-rules").await);
+    // An untyped part is Turtle.
+    let untyped = typed(None);
+    let (status, _, body) = create(&app, &[], &[untyped]).await;
+    assert_eq!(status, StatusCode::CREATED, "untyped: {body}");
+    let (status, _, body) = send(
+        &app,
+        Method::DELETE,
+        "/repositories/made-by-rest-rules",
+        &[],
+        Vec::new(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    // A part of another RDF type the server reads is read in it.
+    let n_triples = "_:r <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <http://www.openrdf.org/config/repository#Repository> .
+_:r <http://www.openrdf.org/config/repository#repositoryID> \"made-by-rest-rules\" .
+_:r <http://www.openrdf.org/config/repository#repositoryImpl> _:i .
+_:i <http://www.openrdf.org/config/repository#repositoryType> \"graphdb:SailRepository\" .
+_:i <http://www.openrdf.org/config/repository/sail#sailImpl> _:s .
+_:s <http://www.openrdf.org/config/sail#sailType> \"graphdb:Sail\" .
+_:s <http://www.ontotext.com/config/graphdb#ruleset> \"empty\" .
+";
+    let part = Part {
+        name: "config",
+        content_type: Some("application/n-triples"),
+        content: n_triples.as_bytes(),
+    };
+    let (status, _, body) = create(&app, &[], &[part]).await;
+    assert_eq!(status, StatusCode::CREATED, "application/n-triples: {body}");
+}
+
+/// Spec: a part other than the one `config` is refused at its headers, its content unread:
+/// a second part whose content never ends is answered 400 at once, and nothing is made.
+#[tokio::test]
+async fn rest_create_refuses_another_part_before_its_content() {
+    let app = crate::support::test_app().unwrap();
+    let config = config_with_ruleset("made-by-rest", "empty");
+    // The config part whole, then another part's headers and the start of a content that
+    // never ends (no closing boundary ever comes).
+    let mut sent = multipart(b"", &[config_part(&config)]);
+    sent.truncate(sent.len() - format!("--{BOUNDARY}--\r\n").len());
+    sent.extend_from_slice(
+        format!(
+            "--{BOUNDARY}\r\nContent-Disposition: form-data; name=\"other\"\r\n\r\nthe start of"
+        )
+        .as_bytes(),
+    );
+    let (body, _) = Counted::body(sent, true);
+    let content_type = multipart_type();
+    let answer = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        send_body(
+            &app,
+            Method::POST,
+            "/rest/repositories",
+            &[("content-type", content_type.as_str())],
+            body,
+        ),
+    )
+    .await;
+    let Ok((status, _, text)) = answer else {
+        panic!("no answer within 5 s: the reader waited for the other part's content");
+    };
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{text}");
+    assert!(!exists(&app, "made-by-rest").await);
+}
+
+/// Spec: a request a browser marks as coming from another site is refused before any byte
+/// of its body is read (a small body of declared length too, which authentication would
+/// read ahead). A request without the mark is authenticated as on every route, authentication
+/// reading a small body ahead of its answer, and served.
+#[tokio::test]
+async fn rest_create_refuses_a_marked_request_before_reading_its_body() {
+    let app = crate::support::test_app_with_policy(PolicyConfig {
+        auth: AuthConfig::BearerStatic(StaticBearerConfig {
+            read_token: None,
+            admin_token: "admin-token".to_owned(),
+        }),
+        ..PolicyConfig::default()
+    })
+    .unwrap();
+    let config = config_with_ruleset("made-by-rest", "empty");
+    let sent = multipart(b"", &[config_part(&config)]);
+    let length = sent.len().to_string();
+    let content_type = multipart_type();
+    let admin = ("authorization", "Bearer admin-token");
+    let typed = ("content-type", content_type.as_str());
+    let declared = ("content-length", length.as_str());
+    let post = |headers: Vec<(&'static str, &'static str)>| {
+        let (body, polls) = Counted::body(sent.clone(), false);
+        let mut all = vec![typed, declared];
+        all.extend(headers);
+        let app = &app;
+        async move {
+            let (status, _, text) =
+                send_body(app, Method::POST, "/rest/repositories", &all, body).await;
+            (status, polls.load(Ordering::SeqCst), text)
+        }
+    };
+    let (status, polls, text) = post(vec![admin, ("sec-fetch-site", "cross-site")]).await;
+    assert_eq!((status, polls), (StatusCode::FORBIDDEN, 0), "{text}");
+    assert!(!exists(&app, "made-by-rest").await);
+    // Without the mark: no credentials, refused after the body was read ahead.
+    let (status, polls, text) = post(Vec::new()).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "{text}");
+    assert!(polls > 0, "authentication read the small body ahead");
+    let (status, _, text) = post(vec![admin]).await;
+    assert_eq!(status, StatusCode::CREATED, "{text}");
+}
+
+/// Spec: on a read replica the creation is not served (the deployment posture's 404 for
+/// an administrator's change), before the catalogue is asked; nothing is made.
+#[tokio::test]
+async fn rest_create_on_a_read_replica_is_404() {
+    use nrese_server::replication::{ReplicationConfig, ReplicationMode};
+    let dir = tempfile::tempdir().unwrap();
+    let store = nrese_store::StoreService::new(StoreConfig {
+        replica: true,
+        ..StoreConfig::on_disk(dir.path())
+    })
+    .unwrap();
+    let state = nrese_server::AppState::new(
+        store,
+        nrese_reasoner::ReasonerService::new(ReasonerConfig::default()),
+        PolicyConfig::default(),
+        nrese_server::ai::AiSuggestionService::disabled(),
+        nrese_server::DeploymentPosture::OpenWorkbench,
+    )
+    .with_replication(ReplicationConfig {
+        mode: ReplicationMode::Replica,
+        primary: Some("http://127.0.0.1:9".to_owned()),
+        ..ReplicationConfig::default()
+    });
+    state.mark_ready();
+    let app = build_app(state);
+    let config = config_with_ruleset("made-by-rest", "empty");
+    let (status, _, body) = create(&app, &[], &[config_part(&config)]).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    let (status, _, body) = send(&app, Method::GET, "/rest/repositories", &[], Vec::new()).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(
+        json(&body)
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|object| object["id"] != "made-by-rest"),
+        "{body}"
+    );
 }
 
 /// Spec: R3 refuses a request a browser marks as coming from another site (403, nothing
@@ -749,20 +951,39 @@ async fn rest_create_needs_the_admin_right() {
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{body}");
+    // A reader without credentials, where the server requires them, is refused the list.
+    let (status, _, body) = send(&app, Method::GET, "/rest/repositories", &[], Vec::new()).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "{body}");
 }
 
 /// Spec: nothing else of that API is served, and what isn't is one answer, 404: another
-/// method on a repository's path, another `/rest/` path.
+/// method on these paths, another `/rest/` path. `HEAD` is answered as HTTP answers it, as
+/// `GET` without the body.
 #[tokio::test]
 async fn rest_serves_nothing_else() {
     let app = crate::support::test_app().unwrap();
     let config = config_with_ruleset("made-by-rest", "empty");
     let mut wrong = Vec::new();
-    for (method, uri) in [
-        (Method::PUT, "/rest/repositories/made-by-rest"),
-        (Method::DELETE, "/rest/repositories/made-by-rest"),
-        (Method::POST, "/rest/repositories/made-by-rest"),
-        (Method::GET, "/rest/locations"),
+    for (method, uri, expected) in [
+        (Method::PUT, "/rest/repositories", StatusCode::NOT_FOUND),
+        (
+            Method::PUT,
+            "/rest/repositories/made-by-rest",
+            StatusCode::NOT_FOUND,
+        ),
+        (
+            Method::DELETE,
+            "/rest/repositories/made-by-rest",
+            StatusCode::NOT_FOUND,
+        ),
+        (
+            Method::POST,
+            "/rest/repositories/made-by-rest",
+            StatusCode::NOT_FOUND,
+        ),
+        (Method::GET, "/rest/locations", StatusCode::NOT_FOUND),
+        (Method::HEAD, "/rest/repositories", StatusCode::OK),
+        (Method::HEAD, "/rest/repositories/nrese", StatusCode::OK),
     ] {
         let (status, _, body) = send(
             &app,
@@ -772,8 +993,11 @@ async fn rest_serves_nothing_else() {
             multipart(b"", &[config_part(&config)]),
         )
         .await;
-        if status != StatusCode::NOT_FOUND {
-            wrong.push(format!("{method} {uri}: {status} {body}"));
+        let bodiless = method != Method::HEAD || body.is_empty();
+        if status != expected || !bodiless {
+            wrong.push(format!(
+                "{method} {uri}: {status} (expected {expected}) {body}"
+            ));
         }
     }
     assert!(wrong.is_empty(), "{wrong:#?}");

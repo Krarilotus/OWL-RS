@@ -101,8 +101,9 @@ mod tests {
     /// `OPTIONS` pass; a request with `Sec-Fetch-Site` passes only as `same-origin` or
     /// `none`; without it, one with `Origin` passes only when that origin's host and port
     /// are the server's own (`server.public_url`'s when set, else the `Host` header's;
-    /// `null` never); one with neither passes. Every row is checked; the failures are
-    /// reported together.
+    /// `null` never; hosts compared without case, as DNS names are); one with neither
+    /// passes. A mark or origin that isn't one text value is refused. Every row is checked;
+    /// the failures are reported together.
     #[test]
     fn the_rule_as_a_table() {
         const PUBLIC: Option<&str> = Some("https://example.org/x");
@@ -265,6 +266,58 @@ mod tests {
                 Method::POST,
                 &[("origin", "http://example.org")],
                 PUBLIC,
+                REFUSE,
+            ),
+            (
+                "an IPv6 Origin of the Host's address and port",
+                Method::POST,
+                &[("origin", "http://[::1]:7200"), ("host", "[::1]:7200")],
+                None,
+                PASS,
+            ),
+            (
+                "an IPv6 Origin of another port than the Host's",
+                Method::POST,
+                &[("origin", "http://[::1]:7201"), ("host", "[::1]:7200")],
+                None,
+                REFUSE,
+            ),
+            (
+                "an Origin whose host differs from the Host's in case only",
+                Method::POST,
+                &[
+                    ("origin", "http://LocalHost:7878"),
+                    ("host", "localhost:7878"),
+                ],
+                None,
+                PASS,
+            ),
+            (
+                "two marks, both same-origin: not one mark, refused",
+                Method::POST,
+                &[
+                    ("sec-fetch-site", "same-origin"),
+                    ("sec-fetch-site", "same-origin"),
+                ],
+                None,
+                REFUSE,
+            ),
+            (
+                "a mark that isn't text",
+                Method::POST,
+                &[("sec-fetch-site", "same-origin\u{e9}")],
+                None,
+                REFUSE,
+            ),
+            (
+                "two Origins, both the Host's: not one origin, refused",
+                Method::POST,
+                &[
+                    ("origin", "http://localhost:7878"),
+                    ("origin", "http://localhost:7878"),
+                    ("host", "localhost:7878"),
+                ],
+                None,
                 REFUSE,
             ),
             ("neither header", Method::POST, &[], None, PASS),
