@@ -95,6 +95,30 @@ struct Shared<'t> {
     token: &'t (dyn Fn() -> bool + Sync),
 }
 
+impl nrese_exec::StopCheck for &Shared<'_> {
+    fn check(&self) -> Result<(), nrese_exec::Stop> {
+        if self.cancelled.load(Ordering::Relaxed) || (self.token)() {
+            self.cancelled.store(true, Ordering::Relaxed);
+            Err(nrese_exec::Stop::Cancelled)
+        } else {
+            Ok(())
+        }
+    }
+}
+
+/// Per-task handle to the shared state and one stop countdown across levels.
+struct JoinState<'s, 't> {
+    shared: &'s Shared<'t>,
+    ticker: nrese_exec::Ticker<&'s Shared<'t>>,
+}
+
+impl<'s, 't> JoinState<'s, 't> {
+    fn new(shared: &'s Shared<'t>) -> Result<Self, Stop> {
+        let ticker = nrese_exec::Ticker::new(shared).map_err(|_| Stop::Cancelled)?;
+        Ok(Self { shared, ticker })
+    }
+}
+
 /// What a join did, for EXPLAIN.
 #[derive(Debug, Default)]
 pub(super) struct Stats {
@@ -477,20 +501,13 @@ impl<'a> Query<'a> {
         enforced: &[bool],
         work: &mut Work<'a>,
         sink: &mut Sink<'_>,
-        shared: &Shared<'_>,
+        state: &JoinState<'_, '_>,
         stats: &Stats,
     ) -> Result<(), Stop> {
         let var = order[depth];
         let mut i = 0;
-        let mut seen = 0usize;
         while i < values.len() {
-            seen += 1;
-            if seen.is_multiple_of(1024)
-                && (shared.cancelled.load(Ordering::Relaxed) || (shared.token)())
-            {
-                shared.cancelled.store(true, Ordering::Relaxed);
-                return Err(Stop::Cancelled);
-            }
+            state.ticker.tick(4).map_err(|_| Stop::Cancelled)?;
             let value = values[i];
             work.bindings[var] = Some(value);
             let mut skip_to = 0u64;
@@ -542,7 +559,7 @@ impl<'a> Query<'a> {
                 break;
             }
             if passed {
-                self.extend(order, depth + 1, work, sink, shared, stats)?;
+                self.extend(order, depth + 1, work, sink, state, stats)?;
                 i += 1;
             } else if skip_to > value {
                 let next = i + 1 + values[i + 1..].partition_point(|&v| v < skip_to);
@@ -562,7 +579,7 @@ impl<'a> Query<'a> {
         depth: usize,
         work: &mut Work<'a>,
         sink: &mut Sink<'_>,
-        shared: &Shared<'_>,
+        state: &JoinState<'_, '_>,
         stats: &Stats,
     ) -> Result<(), Stop> {
         if let Sink::Count {
@@ -579,7 +596,7 @@ impl<'a> Query<'a> {
                         forest: None,
                         total: 0,
                     };
-                    self.extend(order, depth, work, &mut rest, shared, stats)?;
+                    self.extend(order, depth, work, &mut rest, state, stats)?;
                     if let Sink::Count { total: n, .. } = rest {
                         *total = total.saturating_add(n);
                     }
@@ -596,7 +613,8 @@ impl<'a> Query<'a> {
                             .map(|b| b.expect("every variable is bound")),
                     );
                     if (rows.len() / self.variables.max(1)).is_multiple_of(ROW_STEP) {
-                        let total = shared.rows.fetch_add(ROW_STEP, Ordering::Relaxed) + ROW_STEP;
+                        let total =
+                            state.shared.rows.fetch_add(ROW_STEP, Ordering::Relaxed) + ROW_STEP;
                         if total > self.max_rows {
                             return Err(Stop::TooManyRows);
                         }
@@ -610,7 +628,7 @@ impl<'a> Query<'a> {
             return Ok(());
         };
         stats.candidates[depth].fetch_add(values.len(), Ordering::Relaxed);
-        self.extend_values(order, depth, &values, &enforced, work, sink, shared, stats)
+        self.extend_values(order, depth, &values, &enforced, work, sink, state, stats)
     }
 
     /// The forest the variables after `depth` of `order` form, if they do ([`Forest`]).
@@ -954,13 +972,14 @@ impl<'a> Query<'a> {
             rows: AtomicUsize::new(0),
             token: &never,
         };
+        let state = JoinState::new(&shared).ok().expect("never stopped");
         let picked = first.len().min(SAMPLES);
         let (mut sink, mut sampled) = (Sink::Rows(Vec::new()), 0);
         for k in 0..picked {
             let value = [first[k * first.len() / picked]];
             sampled += 1;
             let done = self.extend_values(
-                &order, 0, &value, &enforced, &mut work, &mut sink, &shared, &stats,
+                &order, 0, &value, &enforced, &mut work, &mut sink, &state, &stats,
             );
             if done.is_err() || stats.lookups.load(Ordering::Relaxed) > SAMPLE_LOOKUPS {
                 break;
@@ -1074,10 +1093,11 @@ impl<'a> Query<'a> {
         first
             .par_chunks(chunk)
             .map(|chunk| {
+                let state = JoinState::new(&shared)?;
                 let mut work = Work::new(self, depths);
                 let mut sink = sink();
                 let done = self.extend_values(
-                    order, 0, chunk, &enforced, &mut work, &mut sink, &shared, stats,
+                    order, 0, chunk, &enforced, &mut work, &mut sink, &state, stats,
                 );
                 work.finish(stats);
                 done.map(|()| sink)
@@ -1720,5 +1740,56 @@ mod tests {
         assert_eq!(intersect(&[1, 1, 3], &[1, 2, 3, 3]), [1, 1, 3]);
         assert_eq!(intersect(&[1, 2, 3, 3], &[1, 1, 3]), [1, 1, 3]);
         assert_eq!(intersect(&[0, u64::MAX], &[0, 1, u64::MAX]), [0, u64::MAX]);
+    }
+
+    /// The join asks its stop on one shared count across levels, so a stop is honoured
+    /// within a bounded number of candidate checks even when every level is short.
+    #[test]
+    fn a_join_asks_its_stop_across_levels() {
+        use super::{Pos, Query, Stats, Stop};
+        use nrese_engine::ReadModel;
+        use nrese_rdf::{GraphName, NamedNode, Quad};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        const N: usize = 40;
+        let node = |i: usize| NamedNode::new_unchecked(format!("http://e/n{i}"));
+        let edge = NamedNode::new_unchecked("http://e/p");
+        let engine = nrese_engine::Engine::new(Default::default()).unwrap();
+        let mut tx = engine.transaction();
+        for i in 0..N {
+            for j in 0..N {
+                if i != j {
+                    let quad = Quad::new(node(i), edge.clone(), node(j), GraphName::DefaultGraph);
+                    tx.insert(quad.as_ref());
+                }
+            }
+        }
+        tx.commit().unwrap();
+
+        let snapshot = engine.snapshot();
+        let p = snapshot.lookup(edge.as_ref().into()).unwrap().raw();
+        let (a, b, c) = (Pos::Var(0), Pos::Var(1), Pos::Var(2));
+        let patterns = vec![
+            [a, Pos::Const(p), b],
+            [b, Pos::Const(p), c],
+            [c, Pos::Const(p), a],
+        ];
+        let query = Query::new(&snapshot, ReadModel::Asserted, patterns, 3, usize::MAX);
+
+        let mut stats = Stats::default();
+        let immediate = query.run(&|| true, &mut stats);
+        assert!(matches!(immediate, Err(Stop::Cancelled)));
+        assert!(stats.lookups.load(Ordering::Relaxed) <= 1024);
+
+        let polls = AtomicUsize::new(0);
+        let stop = || polls.fetch_add(1, Ordering::Relaxed) >= N;
+        let mut stats = Stats::default();
+        let mid = query.run(&stop, &mut stats);
+        assert!(
+            matches!(mid, Err(Stop::Cancelled)),
+            "polls={}",
+            polls.load(Ordering::Relaxed)
+        );
+        assert!(polls.load(Ordering::Relaxed) > N);
     }
 }
