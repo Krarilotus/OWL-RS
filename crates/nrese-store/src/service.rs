@@ -2421,6 +2421,7 @@ impl StoreService {
             snapshot: &snapshot,
         };
         prepared.announce_on(&snapshot);
+        let cache_enabled = self.settings.result_cache.is_some();
         if let Some(mode) = self.dl_mode(prepared, &base) {
             use crate::dl::query::{Outcome, Read};
             let mut context = Vec::new();
@@ -2431,7 +2432,7 @@ impl StoreService {
                 cancellation,
                 &memory,
                 mode,
-                Some(&mut context),
+                cache_enabled.then_some(&mut context),
             )? {
                 Outcome::Answers(answers, status, detail) => {
                     report(status, None);
@@ -2478,7 +2479,8 @@ impl StoreService {
                 self.certify_ql(ql.as_deref_mut(), prepared, &snapshot);
                 let ql = ql.as_deref();
                 let mut context = Vec::new();
-                let claim = self.status_outside_dl(prepared, ql, at, Some(&mut context));
+                let claim =
+                    self.status_outside_dl(prepared, ql, at, cache_enabled.then_some(&mut context));
                 withheld = withholds_report(prepared, &claim);
                 (context, move |kept| report(claim, kept))
             },
@@ -4440,9 +4442,12 @@ fn dl_context(mode: crate::DlAnswers, status: &nrese_sparql::Completeness) -> Ve
 /// a reader is told depends on it: [`status_for_its_reader`]).
 fn context_outside_dl(status: Option<&nrese_sparql::Completeness>, rewritten: bool) -> Vec<u8> {
     let Some(status) = status else {
-        return vec![u8::from(rewritten), b'N'];
+        let mut context = Vec::with_capacity(3);
+        context.extend_from_slice(&[u8::from(rewritten), b'N']);
+        return context;
     };
-    let mut context = vec![u8::from(rewritten), b'S'];
+    let mut context = Vec::with_capacity(3);
+    context.extend_from_slice(&[u8::from(rewritten), b'S']);
     status.write_cache_context(&mut context);
     context
 }
@@ -5416,6 +5421,92 @@ mod context_tests {
                 assert_ne!(a, b);
             }
         }
+    }
+
+    /// Running with the result cache off skips building the cache context without changing
+    /// either the reported claim or the bytes written; with the cache on, the context fits
+    /// the trailing consistency tag without reallocating.
+    #[test]
+    fn skipping_cache_context_when_cache_is_off_preserves_claim_and_answers() {
+        use super::{StoreConfig, StoreService};
+        use crate::{
+            BulkLoadRequest, CancellationToken, GraphTarget, PreparedQuery, SparqlQueryRequest,
+        };
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let file = dir.path().join("data.nt");
+        std::fs::write(
+            &file,
+            "<http://example.org/s> <http://example.org/p> <http://example.org/o> .\n",
+        )
+        .expect("write");
+        let load = || BulkLoadRequest {
+            files: vec![file.clone()],
+            replace: false,
+            graph: GraphTarget::DefaultGraph,
+            invalid: None,
+        };
+        let request = SparqlQueryRequest::all(
+            "SELECT ?o WHERE { <http://example.org/s> <http://example.org/p> ?o }",
+        );
+        let prepared = PreparedQuery::parse(&request).expect("valid query");
+
+        let uncached = StoreService::new(StoreConfig {
+            query_cache_bytes: 0,
+            ..StoreConfig::in_memory()
+        })
+        .expect("store");
+        uncached.bulk_load(&load()).expect("load");
+
+        let cached = StoreService::new(StoreConfig {
+            query_cache_bytes: 1024 * 1024,
+            ..StoreConfig::in_memory()
+        })
+        .expect("store");
+        cached.bulk_load(&load()).expect("load");
+
+        let mut out_off = Vec::new();
+        let mut claim_off = None;
+        uncached
+            .run_query_reporting(
+                &prepared,
+                &CancellationToken::new(),
+                &mut out_off,
+                |c, _| {
+                    claim_off = c;
+                    None
+                },
+            )
+            .expect("run uncached");
+
+        let mut out_on = Vec::new();
+        let mut claim_on = None;
+        cached
+            .run_query_reporting(&prepared, &CancellationToken::new(), &mut out_on, |c, _| {
+                claim_on = c;
+                None
+            })
+            .expect("run cached");
+
+        let mut out_hit = Vec::new();
+        let mut claim_hit = None;
+        cached
+            .run_query_reporting(
+                &prepared,
+                &CancellationToken::new(),
+                &mut out_hit,
+                |c, _| {
+                    claim_hit = c;
+                    None
+                },
+            )
+            .expect("run cached hit");
+
+        assert_eq!(out_off, out_on);
+        assert_eq!(out_on, out_hit);
+        assert_eq!(claim_off, claim_on);
+        assert_eq!(claim_on, claim_hit);
+        assert!(context_outside_dl(None, false).capacity() >= 3);
     }
 }
 
