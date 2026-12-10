@@ -9,7 +9,7 @@
 //! as `same-origin` or `none` (`same-site` too is refused). Without it, one with `Origin`
 //! passes only when that origin's host and port are the server's own: `server.public_url`'s
 //! when set, else the `Host` header's (`Origin: null` never). One with neither passes: every
-//! client that isn't a browser.
+//! client that isn't a browser. A mark or origin sent twice, or not as text, is refused.
 
 use axum::extract::{Request, State};
 use axum::http::{HeaderMap, Method};
@@ -40,8 +40,12 @@ pub(crate) fn passes(method: &Method, headers: &HeaderMap, public_url: Option<&s
     if matches!(*method, Method::GET | Method::HEAD | Method::OPTIONS) {
         return true;
     }
-    // `Some(None)`: present, but not text.
-    let value = |name| headers.get(name).map(|value| value.to_str().ok());
+    // `Some(None)`: present, but not one value of text (repeated, or not text): refused.
+    let value = |name| {
+        let mut values = headers.get_all(name).iter();
+        let first = values.next()?;
+        Some(first.to_str().ok().filter(|_| values.next().is_none()))
+    };
     if let Some(site) = value("sec-fetch-site") {
         return matches!(site, Some("same-origin" | "none"));
     }
