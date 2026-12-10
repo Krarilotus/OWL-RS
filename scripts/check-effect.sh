@@ -87,14 +87,22 @@ BEGIN {
         failed = 1
     }
 }
-END { exit failed }
+END {
+    for (k in allow) {
+        expected = (k in count ? count[k] : 1)
+        if (seen[k] < expected) {
+            print "stale blocking allow entry (" (seen[k] + 0) "/" expected "): " k
+            failed = 1
+        }
+    }
+    exit failed
+}
 '
 
 methods='bulk_load(_with)?|rematerialise(_until|_recording)?|execute_update(_str)?|execute_graph_(write|delete)|execute_statements|apply_replication_log|patch_repository_settings|pin_query|unpin_query|clear_query_cache|clear_inferred|use_dl(_recording)?|use_reasoning_rules'
 sites "(\.|\bStoreService${separator})[[:space:]]*(r#)?($methods)[[:space:]]*\(" -- "$server" "$effect" |
 awk '
 BEGIN {
-    allow["main.rs|store.use_dl("] = "CLI store startup"
     allow["main.rs|store.use_dl(reasoner.mode().is_dl(), reasoner.rules.is_some());"] = "CLI import"
     allow["main.rs|.clear_inferred()"] = "CLI store startup"
     allow["main.rs|store.rematerialise(program)"] = "CLI rematerialisation"
@@ -118,7 +126,16 @@ BEGIN {
         failed = 1
     }
 }
-END { exit failed }
+END {
+    for (k in allow) {
+        expected = (k in count ? count[k] : 1)
+        if (seen[k] < expected) {
+            print "stale store write allow entry (" (seen[k] + 0) "/" expected "): " k
+            failed = 1
+        }
+    }
+    exit failed
+}
 '
 
 sites '(\.|::)[[:space:]]*(r#)?(commit|rematerialise(_until|_recording)?)\b' -- crates/nrese-store/src/mutation |
@@ -137,5 +154,10 @@ awk '
         failed = 1
     }
 }
-END { exit failed }
+END {
+    if (preflight != 1) { print "stale pipeline.rs preflight exception (" (preflight + 0) "/1)"; failed = 1 }
+    if (revalidation != 1) { print "stale pipeline.rs revalidation exception (" (revalidation + 0) "/1)"; failed = 1 }
+    if (lists != 1) { print "stale pipeline.rs lists exception (" (lists + 0) "/1)"; failed = 1 }
+    exit failed
+}
 '

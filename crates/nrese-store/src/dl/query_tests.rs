@@ -1,4 +1,4 @@
-#![allow(clippy::disallowed_methods)] // the tests' own texts
+#![expect(clippy::disallowed_methods)] // the tests' own texts
 
 use super::*;
 use nrese_dl::limits::Deadline;

@@ -386,7 +386,7 @@ impl Hnsw {
 
     /// The `ef` nearest nodes to `query` at `level` that `accept` takes, nearest first:
     /// a beam search from `entries`.
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments)]
     fn search_level<'b>(
         &self,
         vectors: &Vectors,

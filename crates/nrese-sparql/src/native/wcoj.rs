@@ -468,7 +468,7 @@ impl<'a> Query<'a> {
     /// cursor ([`ProbeCursor::seek`]): the candidates ascend, so it reads forward, and a
     /// pattern that fails names the next value of `var` that can match it, so the
     /// candidates below are skipped (or all the rest, where none can).
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments)]
     fn extend_values(
         &self,
         order: &[usize],
@@ -1096,7 +1096,7 @@ impl<'a> Query<'a> {
     /// values after it, counted one by one where counts bound reads, at most
     /// [`COUNT_AHEAD`] per parent value. `None` where it isn't shown (the gather goes on).
     /// With the entries read before, the message then takes fewer than the gather.
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments)]
     fn per_parent(
         &self,
         index: usize,

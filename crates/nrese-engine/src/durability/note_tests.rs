@@ -134,7 +134,7 @@ fn a_note_is_called_with_the_published_revision_before_its_record() {
     let speculative = noted();
     // The shared kind until V1b: only a `Transaction` has a commit to refuse (a private
     // transaction has none, by type).
-    #[allow(clippy::disallowed_methods)]
+    #[expect(clippy::disallowed_methods)]
     let mut tx = engine.speculative_shared();
     tx.insert(quad(3).as_ref());
     let n = Arc::clone(&speculative);

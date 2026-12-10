@@ -124,7 +124,7 @@ pub(crate) struct DataCheck<'a> {
 /// (SELECT's projection is in the pattern; CONSTRUCT and DESCRIBE read what they read);
 /// `set`: its answer is a set (ASK, CONSTRUCT, DESCRIBE); `access`: the graphs `tbox` was
 /// read from (`None`: every graph); `stop`: the request's, which long reads poll.
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 pub(crate) fn rewrite_query(
     pattern: &GraphPattern,
     tbox: &Tbox,

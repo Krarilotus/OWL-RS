@@ -1294,7 +1294,7 @@ impl Case {
 
     /// A report's verdicts on `picked`, the store having answered `got`: HermiT's and Openllet's,
     /// added to `lists`, their questions asked once more of `reasks`' process as the seed's are.
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments)]
     fn report_verdicts(
         &self,
         i: usize,

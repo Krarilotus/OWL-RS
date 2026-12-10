@@ -260,7 +260,7 @@ impl std::fmt::Debug for OnEvaluation {
 
 impl PreparedQuery {
     pub fn parse(request: &SparqlQueryRequest) -> StoreResult<Self> {
-        #[allow(clippy::disallowed_methods)] // the caller's own text, as `parse`'s
+        #[expect(clippy::disallowed_methods)] // the caller's own text, as `parse`'s
         Self::parse_with(request, None)
     }
 
@@ -290,7 +290,7 @@ impl PreparedQuery {
                     let charge = std::sync::Arc::clone(charge);
                     nrese_sparql::compat::parse_query_charged(&request.query, namespaces, charge)
                 }
-                #[allow(clippy::disallowed_methods)] // a caller's own text: `Self::parse_with`
+                #[expect(clippy::disallowed_methods)] // a caller's own text: `Self::parse_with`
                 None => nrese_sparql::compat::parse_query(&request.query, namespaces),
             };
             query.map(|query| (query, charge))

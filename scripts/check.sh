@@ -676,6 +676,9 @@ guards() {
   if printf '%s\n' "${files[@]}" | grep -qE '^(crates/nrese-(server/src/|store/src/mutation/)|scripts/(check|check-effect)\.sh$)'; then
     step "effectful work" bash scripts/check-effect.sh
   fi
+  if printf '%s\n' "${files[@]}" | grep -qE '(^|/)clippy\.toml$|^scripts/check-clippy-toml\.sh$'; then
+    step "clippy config" bash scripts/check-clippy-toml.sh
+  fi
   if printf '%s\n' "${files[@]}" | grep -qE '(^|/)Cargo\.(toml|lock)$'; then
     step locks bash scripts/check-locks.sh
     # No test-only feature in a product build (scripts/check-features.sh, DUR-4).
@@ -1022,6 +1025,9 @@ case "$mode" in
       step locks bash scripts/check-locks.sh
       step features bash scripts/check-features.sh
     fi
+    if printf '%s\n' "${files[@]}" | grep -qE '(^|/)clippy\.toml$|^scripts/check-clippy-toml\.sh$'; then
+      step "clippy config" bash scripts/check-clippy-toml.sh
+    fi
     # Docker names only from the job namespace (scripts/check-names.sh).
     if printf '%s\n' "${files[@]}" | grep -qE '^(benches|scripts)/'; then
       step names bash scripts/check-names.sh
@@ -1232,6 +1238,7 @@ case "$mode" in
     harness
     step locks bash scripts/check-locks.sh
     step features bash scripts/check-features.sh
+    step "clippy config" bash scripts/check-clippy-toml.sh
     suite_contracts
     step names bash scripts/check-names.sh
     step "cargo-deny version" deny_version

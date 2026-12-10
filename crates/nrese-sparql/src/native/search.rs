@@ -510,7 +510,6 @@ impl Context<'_> {
     /// (`None`: none). A merge of every graph but some (SHACL's data graph without its
     /// shapes) is listed: the default graph and every named graph the snapshot holds but
     /// those, charged as the list grows.
-    #[allow(clippy::type_complexity)]
     fn text_scope(&self) -> NativeResult<Option<(Option<Reservation>, TextScope)>> {
         let memory = crate::QueryEvaluationError::MemoryLimit;
         let charged = |graphs: nrese_exec::ChargedVec<TermId>| {

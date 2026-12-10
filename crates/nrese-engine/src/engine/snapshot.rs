@@ -1963,7 +1963,7 @@ impl Snapshot {
     /// [`Self::scan_range_in`] as columns of `components`, decoded a block and a column at
     /// a time and charged to `budget` before they are ([`Self::scan_columns_in`]); `None`
     /// where that can't answer.
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments)]
     pub fn scan_range_columns_in<'b>(
         &self,
         model: ReadModel,

@@ -2623,7 +2623,7 @@ ex:p2 rdfs:range ex:C0 @2"#;
 /// materialisation of the statements it reads; and a fact left unmarked kept every set.
 /// Returns the readers checked, the marked facts met, and the facts the closure decided
 /// visible.
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 fn check_supports(
     vocabulary: &LocalVocabulary,
     rules: &[super::ir::Rule],

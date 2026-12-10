@@ -2534,7 +2534,7 @@ mod tests {
         static MADE: AtomicUsize = AtomicUsize::new(0);
         static DROPPED: AtomicUsize = AtomicUsize::new(0);
         /// An item holding memory charged to the budget, counting its drops.
-        struct Item<'b>(#[allow(dead_code)] ChargedVec<u8, &'b Budget>);
+        struct Item<'b>(#[expect(dead_code)] ChargedVec<u8, &'b Budget>);
         impl Drop for Item<'_> {
             fn drop(&mut self) {
                 DROPPED.fetch_add(1, Ordering::SeqCst);
@@ -2581,7 +2581,7 @@ mod tests {
     fn a_failing_parallel_fill_stops_and_drops_every_item_it_wrote() {
         static MADE: AtomicUsize = AtomicUsize::new(0);
         static DROPPED: AtomicUsize = AtomicUsize::new(0);
-        struct Item<'b>(#[allow(dead_code)] ChargedVec<u8, &'b Budget>);
+        struct Item<'b>(#[expect(dead_code)] ChargedVec<u8, &'b Budget>);
         impl Drop for Item<'_> {
             fn drop(&mut self) {
                 DROPPED.fetch_add(1, Ordering::SeqCst);
@@ -2689,7 +2689,7 @@ mod tests {
         use std::time::{Duration, Instant};
         static MADE: AtomicUsize = AtomicUsize::new(0);
         static DROPPED: AtomicUsize = AtomicUsize::new(0);
-        struct Item<'b>(#[allow(dead_code)] ChargedVec<u8, &'b Budget>);
+        struct Item<'b>(#[expect(dead_code)] ChargedVec<u8, &'b Budget>);
         impl Drop for Item<'_> {
             fn drop(&mut self) {
                 DROPPED.fetch_add(1, Ordering::SeqCst);

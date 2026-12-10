@@ -197,7 +197,7 @@ fn unpublished(engine: &Engine, changes: &[(EncodedQuad, bool)]) -> Vec<(&'stati
     ));
     out.push(("a pending", pending));
     // The old shared speculative kind, one of the unpublished snapshots, until V1b removes it.
-    #[allow(clippy::disallowed_methods)]
+    #[expect(clippy::disallowed_methods)]
     let mut tx = engine.speculative_shared();
     apply(&mut tx);
     out.push(("a speculative", tx.pending_snapshot()));
@@ -623,7 +623,7 @@ fn graph_restricted_readers_keep_no_probes() {
 ///   view), so they're kept apart by the view's identity (`realised`'s lookup).
 #[test]
 // The DL bounds' own constructor (dictionary 3.0b): only they and their tests may call it.
-#[allow(clippy::disallowed_methods)]
+#[expect(clippy::disallowed_methods)]
 fn an_added_view_and_its_base_keep_their_own_probes() {
     let engine = engine(":other :knows :acme .");
     let base = engine.snapshot();

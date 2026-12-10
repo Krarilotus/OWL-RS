@@ -808,7 +808,7 @@ pub fn guards_hold(guards: &[Guard], bindings: &[Option<u64>], poll: &Poller<'_>
 /// once its stop has fired, a scan that begins reads nothing (RSH-18), but a scan already
 /// running can still deliver positions it counted ahead. How far a driver's fan-out can
 /// outlive the stop is [`Poller`]'s bound under nested reads.
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 pub fn walk<S: Source + ?Sized>(
     source: &S,
     body: &[Atom],
@@ -843,7 +843,7 @@ pub fn walk<S: Source + ?Sized>(
 /// Returns whether `emit` stopped it. It polls as [`walk`] does: a search `poll` stopped
 /// returns false, and what it found so far is incomplete ([`Poller::stopped`]). Kept apart
 /// from [`walk`], which materialisation runs and which `emit` never stops.
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 pub fn walk_until<S: Source + ?Sized>(
     source: &S,
     body: &[Atom],
@@ -1893,7 +1893,7 @@ pub type MorselKeep<'k> = dyn Fn(&mut Vec<Triple>, &Poller<'_>) -> Result<(), St
 /// made, its run or its `keep` was cut short) fails the pass: rayon's collect
 /// into `Result` starts no morsel after it (a stopped morsel finished as
 /// an ordinary empty one, and every later one started).
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 fn run_morsels<S: Source + ?Sized, T: Send>(
     source: &S,
     jobs: &[Job<'_>],
