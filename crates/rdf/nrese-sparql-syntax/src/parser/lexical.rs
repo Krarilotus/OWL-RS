@@ -1,6 +1,8 @@
 //! The terminals of the grammar (SPARQL 1.1 §19.8, with the SPARQL 1.2 additions): IRIs,
 //! prefixed names, variables, blank nodes, strings, numbers, language tags.
 
+use std::borrow::Cow;
+
 use nrese_rdf::vocab::xsd;
 use nrese_rdf::{BaseDirection, BlankNode, Iri, Literal, NamedNode, Variable};
 
@@ -54,7 +56,7 @@ impl<'a> Parser<'a> {
     }
 
     /// The content of an `IRIREF`, escapes decoded, not yet resolved.
-    pub(super) fn iriref_text(&mut self) -> ParseResult<String> {
+    fn iriref_text(&mut self) -> ParseResult<Cow<'a, str>> {
         self.ws();
         let start = self.pos;
         if self.byte_at(start) != Some(b'<') {
@@ -69,9 +71,12 @@ impl<'a> Parser<'a> {
             };
             match b {
                 b'>' => {
-                    out.push_str(&self.text[run..i]);
                     self.pos = i + 1;
-                    return Ok(out);
+                    if out.is_empty() {
+                        return Ok(Cow::Borrowed(&self.text[run..i]));
+                    }
+                    out.push_str(&self.text[run..i]);
+                    return Ok(Cow::Owned(out));
                 }
                 b'\\' => {
                     out.push_str(&self.text[run..i]);
@@ -91,29 +96,36 @@ impl<'a> Parser<'a> {
         }
     }
 
-    /// An `IRIREF`, resolved against the base IRI.
+    /// An `IRIREF`: kept as written when it has a scheme, otherwise resolved against the
+    /// base IRI.
     pub(super) fn iriref(&mut self) -> ParseResult<NamedNode> {
         let start = self.peek_offset();
         let text = self.iriref_text()?;
-        self.resolve(&text, start)
+        self.resolve(text, start)
     }
 
-    pub(super) fn resolve(&self, iri: &str, at: usize) -> ParseResult<NamedNode> {
-        let resolved = match &self.base {
-            Some(base) => {
+    /// Resolves `iri` (SPARQL 1.1 §4.1.1): an IRI with a scheme is kept as written; a
+    /// reference without a scheme is resolved against the base IRI in scope (RFC 3986 §5.2).
+    fn resolve(&self, iri: Cow<'_, str>, at: usize) -> ParseResult<NamedNode> {
+        let error = match &self.base {
+            Some(base) if !has_scheme(&iri) => {
                 self.charge(base.as_str().len() + iri.len())?;
-                base.resolve(iri)
+                match base.resolve(&iri) {
+                    Ok(node) => return Ok(NamedNode::new_from_iri(node)),
+                    Err(error) => error,
+                }
             }
-            None => Iri::parse(iri.to_owned()),
+            _ => match Iri::parse(iri.as_ref()) {
+                Ok(_) => return Ok(NamedNode::new_unchecked(iri.into_owned())),
+                Err(error) => error,
+            },
         };
-        match resolved {
-            Ok(iri) => Ok(NamedNode::new_from_iri(iri)),
-            Err(error) if self.base.is_none() => Err(self.error_at(
-                at,
-                format!("<{iri}> is not an absolute IRI and there is no base IRI: {error}"),
-            )),
-            Err(error) => Err(self.error_at(at, format!("an invalid IRI <{iri}>: {error}"))),
-        }
+        let message = if self.base.is_none() {
+            format!("<{iri}> is not an absolute IRI and there is no base IRI: {error}")
+        } else {
+            format!("an invalid IRI <{iri}>: {error}")
+        };
+        Err(self.error_at(at, message))
     }
 
     /// Whether an `IRIREF` token starts at `at` (the longest-token rule: `<a>` is an IRI
@@ -682,4 +694,12 @@ fn unescape_local(text: &str, out: &mut String) {
             c => out.push(c),
         }
     }
+}
+
+/// Whether `iri` begins with a scheme followed by `:` (RFC 3986 §3.1, §4.1).
+fn has_scheme(iri: &str) -> bool {
+    let mut bytes = iri.bytes();
+    bytes.next().is_some_and(|b| b.is_ascii_alphabetic())
+        && bytes.find(|b| !(b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.')))
+            == Some(b':')
 }
