@@ -145,7 +145,7 @@ fn a_successor_that_really_does_not_fit_drops_u1() {
     assert!(upper.eligible.contains(fact));
     assert_eq!(upper.stack.len(), count);
     let pinned = view_until(&store, &before, None, None).unwrap().unwrap();
-    assert!(in_view(pinned.upper.as_ref().unwrap(), fact));
+    assert!(in_view(pinned.upper_snapshot().unwrap().unwrap(), fact));
 
     // The commit reported the refusal, and its pinned revision can now rebuild.
     let recovered = report(&store);
@@ -343,7 +343,15 @@ fn a_views_copies_of_the_upper_bound_are_charged_before_they_are_made() {
     commit("PREFIX : <urn:test:> INSERT DATA { :extra a :A . }".to_owned());
     let budget = Arc::clone(store.dl().bounds.kept());
     let ((), excess) = nrese_exec::measure::measure_within(&budget, || {
-        let _ = view(&store);
+        let (_, v) = view(&store);
+        assert!(
+            !v.is_upper_materialised(),
+            "building the view metadata must not eagerly materialise the upper snapshot"
+        );
+        let _ = v
+            .upper_snapshot()
+            .expect("upper bound present")
+            .expect("upper snapshot fits");
     });
     let after = report(&store);
     assert_eq!(after.last, "delta", "{after:?}");
@@ -766,4 +774,408 @@ fn a_commit_watch_that_trips_during_dl_preparation_refuses_u1_without_keeping_it
     );
     let recovered = report(&store);
     assert_eq!(recovered.unavailable, None, "{recovered:?}");
+}
+
+/// Closed queries decide from the gap signature without allocating the upper bound's derived
+/// snapshot; when the queries' pool has no room for that snapshot, a closed query stays complete,
+/// an open query fails closed with the exact memory refusal message (and is refused under Exact),
+/// and the same open query succeeds on the same revision once memory is free.
+#[test]
+fn closed_query_succeeds_without_room_for_upper_snapshot_and_open_query_fails_closed_until_free() {
+    use nrese_reasoner::{ReasonerConfig, ReasonerService, ReasoningMode};
+
+    let store = Arc::new(
+        StoreService::new(StoreConfig {
+            total_query_memory_bytes: 1 << 30,
+            ..StoreConfig::in_memory()
+        })
+        .unwrap(),
+    );
+    let pipeline = crate::MutationPipeline::new(
+        Arc::clone(&store),
+        Arc::new(ReasonerService::new(ReasonerConfig::for_mode(
+            ReasoningMode::Owl2Dl,
+        ))),
+    );
+    let commit = |data: String| {
+        pipeline
+            .apply(
+                crate::MutationCommand::Update(crate::SparqlUpdateRequest::new(data)),
+                &crate::Requester::all(),
+                &crate::MutationTicket::new(),
+            )
+            .unwrap();
+    };
+    let mut data = String::from(
+        "PREFIX : <urn:test:> PREFIX owl: <http://www.w3.org/2002/07/owl#>
+         PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
+         INSERT DATA {
+           :F a owl:Class . :f0 a :F .
+           :Open a owl:Class . :x a owl:NamedIndividual , [ owl:complementOf [ owl:complementOf :Open ] ] .",
+    );
+    for k in 0..20 {
+        data.push_str(&format!(
+            " :A rdfs:subClassOf [ a owl:Restriction ; owl:onProperty :p{k} ; \
+             owl:someValuesFrom :B ] ."
+        ));
+    }
+    for i in 0..2_000 {
+        data.push_str(&format!(" :a{i} a :A ."));
+    }
+    data.push('}');
+    commit(data);
+    // Warm the taxonomy on revision 1, then advance by delta so revision 2 has no cached View.
+    let warm = store
+        .execute_query(&crate::SparqlQueryRequest::all(
+            "PREFIX : <urn:test:> SELECT ?x WHERE { ?x a :F }",
+        ))
+        .unwrap();
+    assert!(warm.completeness.expect("claim").complete);
+    commit("PREFIX : <urn:test:> INSERT DATA { :extra a :A . }".to_owned());
+
+    // Leave enough room for a small closed query evaluation and view metadata, but far too little
+    // for copying ~40,000 upper-bound triples into a derived Snapshot (~1+ MiB).
+    let hold = squeeze(&store, 128 * 1024);
+
+    let closed = store
+        .execute_query(&crate::SparqlQueryRequest::all(
+            "PREFIX : <urn:test:> SELECT ?x WHERE { ?x a :F }",
+        ))
+        .unwrap();
+    let closed_claim = closed.completeness.expect("closed claim");
+    assert!(
+        closed_claim.complete,
+        "closed query should not require materialising the upper snapshot: {}",
+        closed_claim.header()
+    );
+
+    let open_q = "PREFIX : <urn:test:> SELECT ?x WHERE { ?x a :Open }";
+    let open_refused = store
+        .execute_query(&crate::SparqlQueryRequest::all(open_q))
+        .unwrap();
+    let open_claim = open_refused.completeness.expect("open claim");
+    assert!(
+        !open_claim.complete,
+        "open query without budget for the upper snapshot must fail closed"
+    );
+    assert!(
+        open_claim
+            .header()
+            .contains("the upper bound isn't available: its view doesn't fit the queries' memory"),
+        "unexpected refusal header: {}",
+        open_claim.header()
+    );
+
+    let mut exact_req = crate::SparqlQueryRequest::all(open_q);
+    exact_req.dl_answers = Some(super::super::DlAnswers::Exact);
+    let exact_err = store.execute_query(&exact_req).unwrap_err();
+    assert!(
+        matches!(exact_err, crate::StoreError::Incomplete(ref info) if info.status.header().contains(
+            "the upper bound isn't available: its view doesn't fit the queries' memory"
+        )),
+        "expected Exact refusal for upper-view memory, got {exact_err:?}"
+    );
+
+    // Free memory and re-run the same open query on the same revision: must succeed and recover.
+    drop(hold);
+    let open_ok = store
+        .execute_query(&crate::SparqlQueryRequest::all(open_q))
+        .unwrap();
+    let ok_claim = open_ok.completeness.expect("recovered claim");
+    assert!(
+        ok_claim.complete,
+        "open query must recover once memory is free: {}",
+        ok_claim.header()
+    );
+    let payload: serde_json::Value = serde_json::from_slice(&open_ok.payload).unwrap();
+    assert_eq!(
+        payload["results"]["bindings"],
+        serde_json::json!([{"x":{"type":"uri","value":"urn:test:x"}}])
+    );
+}
+
+/// Closed, sound-only, CONSTRUCT, non-monotone, lower-true ASK, typed `owl:sameAs`, and
+/// EXPLAIN queries leave the cached `View`'s upper snapshot unmaterialised; the first open
+/// SELECT/ASK materialises it on demand and returns complete answers.
+#[test]
+fn closed_and_lower_only_queries_do_not_materialise_the_upper_snapshot() {
+    use nrese_reasoner::{ReasonerConfig, ReasonerService, ReasoningMode};
+
+    let store = Arc::new(StoreService::new(StoreConfig::in_memory()).unwrap());
+    let pipeline = crate::MutationPipeline::new(
+        Arc::clone(&store),
+        Arc::new(ReasonerService::new(ReasonerConfig::for_mode(
+            ReasoningMode::Owl2Dl,
+        ))),
+    );
+    pipeline
+        .execute_update_str(
+            "PREFIX : <urn:test:> PREFIX owl: <http://www.w3.org/2002/07/owl#>
+             PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
+             INSERT DATA {
+               :A rdfs:subClassOf [ a owl:Restriction ; owl:onProperty :p ; owl:someValuesFrom :B ] .
+               :F a owl:Class . :f0 a :F .
+               :Open a owl:Class . :known a :Open .
+               :x a owl:NamedIndividual , [ owl:complementOf [ owl:complementOf :Open ] ] .
+               :a0 a :A .
+             }",
+        )
+        .unwrap();
+
+    let run = |query: &str, mode: Option<super::super::DlAnswers>| {
+        let mut req = crate::SparqlQueryRequest::all(query);
+        req.dl_answers = mode;
+        store.execute_query(&req).unwrap()
+    };
+    let is_built = || {
+        let (_, v) = view(&store);
+        v.is_upper_materialised()
+    };
+
+    // 1. Closed SELECT
+    let r = run("PREFIX : <urn:test:> SELECT ?x WHERE { ?x a :F }", None);
+    assert!(r.completeness.expect("claim").complete);
+    assert!(!is_built(), "closed SELECT must not materialise upper");
+
+    // 2. Closed ASK
+    let r = run("PREFIX : <urn:test:> ASK { :f0 a :F }", None);
+    assert!(r.completeness.expect("claim").complete);
+    assert!(!is_built(), "closed ASK must not materialise upper");
+
+    // 3. Sound-only SELECT on open class
+    let r = run(
+        "PREFIX : <urn:test:> SELECT ?x WHERE { ?x a :Open }",
+        Some(super::super::DlAnswers::Sound),
+    );
+    assert!(!r.completeness.expect("claim").complete);
+    assert!(!is_built(), "Sound SELECT must not materialise upper");
+
+    // 4. CONSTRUCT over open class
+    let r = run(
+        "PREFIX : <urn:test:> CONSTRUCT { ?x a :Out } WHERE { ?x a :Open }",
+        None,
+    );
+    assert!(!r.completeness.expect("claim").complete);
+    assert!(!is_built(), "CONSTRUCT must not materialise upper");
+
+    // 5. Non-monotone OPTIONAL over open class
+    let r = run(
+        "PREFIX : <urn:test:> SELECT ?x ?y WHERE { ?x a :F OPTIONAL { ?x a :Open . BIND(?x AS ?y) } }",
+        None,
+    );
+    assert!(!r.completeness.expect("claim").complete);
+    assert!(
+        !is_built(),
+        "OPTIONAL over open class must not materialise upper"
+    );
+
+    // 6. Lower-true ASK over open class (:known a :Open is in L)
+    let r = run("PREFIX : <urn:test:> ASK { :known a :Open }", None);
+    assert!(r.completeness.expect("claim").complete);
+    assert!(!is_built(), "lower-true ASK must not materialise upper");
+
+    // 7. Typed owl:sameAs check (queries untyped_same_as via upper_exists)
+    let _ = run(
+        "PREFIX : <urn:test:> PREFIX owl: <http://www.w3.org/2002/07/owl#> ASK { :f0 owl:sameAs :a0 }",
+        None,
+    );
+    assert!(
+        !is_built(),
+        "typed owl:sameAs check must not materialise upper"
+    );
+
+    // 8. Open SELECT finally materialises the upper snapshot on demand and returns complete answers.
+    let open = run("PREFIX : <urn:test:> SELECT ?x WHERE { ?x a :Open }", None);
+    assert!(open.completeness.expect("claim").complete);
+    assert!(
+        is_built(),
+        "open SELECT must materialise upper snapshot on demand"
+    );
+    let payload: serde_json::Value = serde_json::from_slice(&open.payload).unwrap();
+    let mut vals: Vec<&str> = payload["results"]["bindings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| row["x"]["value"].as_str().unwrap())
+        .collect();
+    vals.sort_unstable();
+    assert_eq!(vals, vec!["urn:test:known", "urn:test:x"]);
+}
+
+/// Across a sequence of commits (delta inserts/deletes, schema changes, `dl::lower` union
+/// subsumptions, `owl:sameAs` equality classes, and `owl:Thing ⊑ :Univ`), every query kind
+/// returns exact, non-stale answers on both the latest revision and pinned earlier snapshots.
+#[test]
+fn every_query_kind_sees_consistent_answers_across_commits_with_lazy_upper_view() {
+    use nrese_reasoner::{ReasonerConfig, ReasonerService, ReasoningMode};
+
+    let store = Arc::new(StoreService::new(StoreConfig::in_memory()).unwrap());
+    let pipeline = crate::MutationPipeline::new(
+        Arc::clone(&store),
+        Arc::new(ReasonerService::new(ReasonerConfig::for_mode(
+            ReasoningMode::Owl2Dl,
+        ))),
+    );
+    let apply = |text: &str| {
+        pipeline
+            .apply(
+                crate::MutationCommand::Update(crate::SparqlUpdateRequest::new(text)),
+                &crate::Requester::all(),
+                &crate::MutationTicket::new(),
+            )
+            .unwrap();
+    };
+    let bindings = |query: &str, mode: Option<super::super::DlAnswers>| -> (Vec<String>, bool) {
+        let mut req = crate::SparqlQueryRequest::all(query);
+        req.dl_answers = mode;
+        let res = store.execute_query(&req).unwrap();
+        let complete = res.completeness.expect("claim").complete;
+        let payload: serde_json::Value = serde_json::from_slice(&res.payload).unwrap();
+        let mut rows: Vec<String> = payload["results"]["bindings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r["x"]["value"].as_str().unwrap().to_owned())
+            .collect();
+        rows.sort();
+        (rows, complete)
+    };
+    let ask = |query: &str| -> (bool, bool) {
+        let res = store
+            .execute_query(&crate::SparqlQueryRequest::all(query))
+            .unwrap();
+        let complete = res.completeness.expect("claim").complete;
+        let payload: serde_json::Value = serde_json::from_slice(&res.payload).unwrap();
+        (payload["boolean"].as_bool().unwrap(), complete)
+    };
+
+    // Commit 1: existential (skolem-only-gap on :B), union-on-right (lower membership :B2 ⊑ :E),
+    // closed class :F, and open double-negation :Open.
+    apply(
+        "PREFIX : <urn:test:> PREFIX owl: <http://www.w3.org/2002/07/owl#>
+         PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
+         INSERT DATA {
+           :A rdfs:subClassOf [ a owl:Restriction ; owl:onProperty :p ; owl:someValuesFrom :B ] .
+           :U rdfs:subClassOf [ owl:unionOf ( :U1 :U2 ) ] .
+           :U1 rdfs:subClassOf :E . :U2 rdfs:subClassOf :E .
+           :F a owl:Class . :f0 a :F .
+           :Open a owl:Class .
+           :x a owl:NamedIndividual , [ owl:complementOf [ owl:complementOf :Open ] ] .
+           :a0 a :A . :u0 a :U .
+         }",
+    );
+    let rev1 = store.engine().snapshot();
+
+    // Closed SELECT & ASK
+    assert_eq!(
+        bindings("PREFIX : <urn:test:> SELECT ?x WHERE { ?x a :F }", None),
+        (vec!["urn:test:f0".to_owned()], true)
+    );
+    assert_eq!(ask("PREFIX : <urn:test:> ASK { :f0 a :F }"), (true, true));
+    // Skolem-only-gap SELECT on :B (only Skolem witness in gap, named answers empty)
+    assert_eq!(
+        bindings("PREFIX : <urn:test:> SELECT ?x WHERE { ?x a :B }", None),
+        (vec![], true)
+    );
+    // Lower-bound taxonomy membership on :E
+    assert_eq!(
+        bindings("PREFIX : <urn:test:> SELECT ?x WHERE { ?x a :E }", None),
+        (vec!["urn:test:u0".to_owned()], true)
+    );
+    // Open SELECT, open ASK (proved true & refuted false), Sound, Exact, CONSTRUCT, OPTIONAL
+    assert_eq!(
+        bindings("PREFIX : <urn:test:> SELECT ?x WHERE { ?x a :Open }", None),
+        (vec!["urn:test:x".to_owned()], true)
+    );
+    assert_eq!(
+        bindings(
+            "PREFIX : <urn:test:> SELECT ?x WHERE { ?x a :Open }",
+            Some(super::super::DlAnswers::Exact)
+        ),
+        (vec!["urn:test:x".to_owned()], true)
+    );
+    assert_eq!(
+        bindings(
+            "PREFIX : <urn:test:> SELECT ?x WHERE { ?x a :Open }",
+            Some(super::super::DlAnswers::Sound)
+        ),
+        (vec![], false)
+    );
+    assert_eq!(ask("PREFIX : <urn:test:> ASK { :x a :Open }"), (true, true));
+    assert_eq!(
+        ask("PREFIX : <urn:test:> ASK { :f0 a :Open }"),
+        (false, true)
+    );
+    let construct = store
+        .execute_query(&crate::SparqlQueryRequest::all(
+            "PREFIX : <urn:test:> CONSTRUCT { ?x a :Out } WHERE { ?x a :F }",
+        ))
+        .unwrap();
+    assert!(construct.completeness.expect("construct claim").complete);
+    let opt = store
+        .execute_query(&crate::SparqlQueryRequest::all(
+            "PREFIX : <urn:test:> SELECT ?x ?y WHERE { ?x a :F OPTIONAL { ?x a :Open . BIND(?x AS ?y) } }",
+        ))
+        .unwrap();
+    assert!(!opt.completeness.expect("optional claim").complete);
+
+    // Commit 2: delta insert (:f1 a :F, :x2 a :Open) — verify lazy view sees new revision, not rev1.
+    apply("PREFIX : <urn:test:> INSERT DATA { :f1 a :F . :x2 a :Open . }");
+    assert_eq!(
+        bindings("PREFIX : <urn:test:> SELECT ?x WHERE { ?x a :F }", None),
+        (
+            vec!["urn:test:f0".to_owned(), "urn:test:f1".to_owned()],
+            true
+        )
+    );
+    assert_eq!(
+        bindings("PREFIX : <urn:test:> SELECT ?x WHERE { ?x a :Open }", None),
+        (
+            vec!["urn:test:x".to_owned(), "urn:test:x2".to_owned()],
+            true
+        )
+    );
+    // Pinned rev1 still builds its own consistent view with rev1's exact state.
+    let v1 = view_until(&store, &rev1, None, None).unwrap().unwrap();
+    assert_eq!(v1.revision, rev1.revision());
+    assert!(v1.upper_snapshot().unwrap().is_ok());
+
+    // Commit 3: delta delete (:f1 a :F, :x2 a :Open)
+    apply("PREFIX : <urn:test:> DELETE DATA { :f1 a :F . :x2 a :Open . }");
+    assert_eq!(
+        bindings("PREFIX : <urn:test:> SELECT ?x WHERE { ?x a :F }", None),
+        (vec!["urn:test:f0".to_owned()], true)
+    );
+    assert_eq!(
+        bindings("PREFIX : <urn:test:> SELECT ?x WHERE { ?x a :Open }", None),
+        (vec!["urn:test:x".to_owned()], true)
+    );
+
+    // Commit 4: add owl:sameAs equality class (:x owl:sameAs :y) — tests non-empty classes path.
+    apply(
+        "PREFIX : <urn:test:> PREFIX owl: <http://www.w3.org/2002/07/owl#>
+         INSERT DATA { :x owl:sameAs :y . }",
+    );
+    assert_eq!(
+        bindings("PREFIX : <urn:test:> SELECT ?x WHERE { ?x a :Open }", None),
+        (vec!["urn:test:x".to_owned(), "urn:test:y".to_owned()], true)
+    );
+    assert_eq!(
+        ask(
+            "PREFIX : <urn:test:> PREFIX owl: <http://www.w3.org/2002/07/owl#> ASK { :x owl:sameAs :y }"
+        ),
+        (true, true)
+    );
+
+    // Commit 5: add owl:Thing ⊑ :Univ (triggers u1:domain / every_name check).
+    apply(
+        "PREFIX : <urn:test:> PREFIX owl: <http://www.w3.org/2002/07/owl#>
+         PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
+         INSERT DATA { owl:Thing rdfs:subClassOf :Univ . }",
+    );
+    let (_, univ_complete) = bindings("PREFIX : <urn:test:> SELECT ?x WHERE { ?x a :Univ }", None);
+    assert!(
+        !univ_complete,
+        "universal class holding of every name must not claim complete over individuals alone"
+    );
 }

@@ -22,11 +22,11 @@ use nrese_exec::ChargedVec;
 use nrese_exec::cell::{BuildCell, Claim, End, Ended, Joined, Kind};
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 
 use nrese_engine::{
-    CompactionPolicy, EncodedQuad, EncodedTriple, PendingView, ReadModel, Snapshot, TermId,
-    Transaction, TripleVersion,
+    CompactionPolicy, EncodedQuad, EncodedTriple, GraphSelector, PendingView, QuadPattern,
+    ReadModel, Snapshot, TermId, Transaction, TripleVersion,
 };
 use nrese_owl::{Ontology, ReadView};
 use nrese_reasoner::eval::Stop;
@@ -229,7 +229,7 @@ struct State {
 /// The published half of U1. Taxonomy work is shared by publications of one compilation.
 #[derive(Clone)]
 pub(crate) struct Published {
-    upper: Result<UpperVersion, GaveUp>,
+    pub(super) upper: Result<UpperVersion, GaveUp>,
     compiled: u64,
     taxonomy: Arc<Mutex<Option<KeptTaxonomy>>>,
     last: &'static str,
@@ -1024,6 +1024,128 @@ impl std::fmt::Debug for Bounds {
     }
 }
 
+/// Reason reported whenever the upper bound's derived snapshot cannot fit the queries' pool.
+const UPPER_VIEW_REFUSED: &str =
+    "the upper bound isn't available: its view doesn't fit the queries' memory";
+
+/// Lazy materialisation of L ∪ U1 as a derived [`Snapshot`]. Closed queries and lower-only
+/// paths never build the derived snapshot; point existence checks answer directly from
+/// `view.lower` plus `upper.stack` and `upper.eligible` when U1 has no equality classes.
+struct LazyUpper {
+    snapshot: Snapshot,
+    upper: UpperVersion,
+    /// L's taxonomy memberships beyond the RL closure, kept charged to `kept` until dropped.
+    lower: ChargedVec<Triple>,
+    kept: Arc<nrese_exec::Budget>,
+    build_lock: Mutex<()>,
+    built: OnceLock<Snapshot>,
+}
+
+impl LazyUpper {
+    fn snapshot(&self) -> Result<&Snapshot, &'static str> {
+        if let Some(snapshot) = self.built.get() {
+            return Ok(snapshot);
+        }
+        let _guard = lock(&self.build_lock);
+        if let Some(snapshot) = self.built.get() {
+            return Ok(snapshot);
+        }
+        let classes = self.upper.classes();
+        let clash = self.upper.program.names.clash;
+        let encode = |[s, p, o]: Triple| {
+            EncodedTriple::new(
+                TermId::from_raw(s),
+                TermId::from_raw(p),
+                TermId::from_raw(o),
+            )
+        };
+        let capacity = self
+            .lower
+            .len()
+            .checked_add(self.upper.stack.len())
+            .and_then(|n| n.checked_add(self.upper.eligible.len()))
+            .ok_or(UPPER_VIEW_REFUSED)?;
+        let mut triples = ChargedVec::with_capacity(Arc::clone(&self.kept), capacity)
+            .map_err(|_| UPPER_VIEW_REFUSED)?;
+        if classes.is_empty() {
+            for &t in self.lower.iter() {
+                triples.push(encode(t)).map_err(|_| UPPER_VIEW_REFUSED)?;
+            }
+        } else {
+            for &[s, p, o] in self.lower.iter() {
+                triples
+                    .push(encode([
+                        classes.representative(s),
+                        p,
+                        classes.representative(o),
+                    ]))
+                    .map_err(|_| UPPER_VIEW_REFUSED)?;
+            }
+        }
+        for t @ [_, p, _] in self
+            .upper
+            .stack
+            .scan([None; 3])
+            .chain(self.upper.eligible.scan([None; 3]))
+        {
+            if held_by_lower(&self.lower, classes, t) || p == clash {
+                continue;
+            }
+            triples.push(encode(t)).map_err(|_| UPPER_VIEW_REFUSED)?;
+        }
+        // Derived from `snapshot` alone, so the view keeps its publication (dictionary 3.0b):
+        // one of the method's two allowed callers (the workspace's clippy.toml).
+        #[allow(clippy::disallowed_methods)]
+        let upper_view = self
+            .snapshot
+            .with_inferred_derived_within(&triples, &self.kept)
+            .map_err(|_| UPPER_VIEW_REFUSED)?;
+        drop(triples);
+        // Read expanded to every identity of U1's classes (the stack keeps representatives).
+        let upper_view = match classes.is_empty() {
+            true => upper_view,
+            false => upper_view.with_equality(Some(TermId::from_raw(self.upper.same_as()))),
+        };
+        let _ = self.built.set(upper_view);
+        Ok(self.built.get().expect("upper snapshot just built"))
+    }
+
+    fn exists(
+        &self,
+        lower_view: &Snapshot,
+        subject: Option<TermId>,
+        predicate: TermId,
+        object: Option<TermId>,
+    ) -> Result<bool, &'static str> {
+        let pattern = QuadPattern {
+            subject,
+            predicate: Some(predicate),
+            object,
+            graph: GraphSelector::Any,
+        };
+        if let Some(snapshot) = self.built.get() {
+            return Ok(snapshot.exists_in(ReadModel::Materialised, &pattern));
+        }
+        if self.upper.classes().is_empty() {
+            if lower_view.exists_in(ReadModel::Materialised, &pattern) {
+                return Ok(true);
+            }
+            if predicate.raw() == self.upper.program.names.clash {
+                return Ok(false);
+            }
+            let key = [
+                subject.map(TermId::raw),
+                Some(predicate.raw()),
+                object.map(TermId::raw),
+            ];
+            return Ok(self.upper.stack.scan(key).next().is_some()
+                || self.upper.eligible.scan(key).next().is_some());
+        }
+        let snapshot = self.snapshot()?;
+        Ok(snapshot.exists_in(ReadModel::Materialised, &pattern))
+    }
+}
+
 /// What a query reads of the bounds at a revision.
 pub(crate) struct View {
     pub revision: u64,
@@ -1032,8 +1154,8 @@ pub(crate) struct View {
     pub lower: Snapshot,
     /// Those memberships.
     pub lower_facts: usize,
-    /// L ∪ U1 as a snapshot (`None`: U1 isn't available).
-    pub upper: Option<Snapshot>,
+    /// L ∪ U1 materialised lazily on first open-query use (`None`: U1 isn't available).
+    upper: Option<LazyUpper>,
     /// Why U1 can't bound the answers (not built, gave up, or axioms it doesn't cover).
     pub unavailable: Option<String>,
     /// Classes U1 has memberships in beyond L, and the other predicates it has facts on
@@ -1046,8 +1168,6 @@ pub(crate) struct View {
     /// all have a Skolem constant, which is never an answer.
     pub named_gap_classes: HashSet<u64>,
     pub named_gap_predicates: HashSet<u64>,
-    /// U1's own terms among its facts: never answers.
-    pub internal: HashSet<u64>,
     /// U1's facts beyond L.
     pub facts: usize,
     /// U1 has no clash and checks every `⊥`: the data is consistent.
@@ -1056,6 +1176,57 @@ pub(crate) struct View {
     /// decide its consistency, per snapshot ([`rules_prove`]): never kept in the view, which
     /// a rebuild at its revision may outlive.
     pub rules: bool,
+}
+
+impl View {
+    /// Whether this view holds an upper bound (even if its derived snapshot has not yet been
+    /// materialised).
+    pub(crate) fn has_upper(&self) -> bool {
+        self.upper.is_some()
+    }
+
+    /// Whether a fact matching `(subject, predicate, object)` exists in L ∪ U1, answering
+    /// directly without materialising the derived upper snapshot when U1 has no equality classes.
+    pub(crate) fn upper_exists(
+        &self,
+        subject: Option<TermId>,
+        predicate: TermId,
+        object: Option<TermId>,
+    ) -> Option<Result<bool, &'static str>> {
+        self.upper
+            .as_ref()
+            .map(|upper| upper.exists(&self.lower, subject, predicate, object))
+    }
+
+    /// L ∪ U1 as a derived [`Snapshot`], built on first use and charged to the bounds' budget.
+    pub(crate) fn upper_snapshot(&self) -> Option<Result<&Snapshot, &'static str>> {
+        self.upper.as_ref().map(LazyUpper::snapshot)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_upper_materialised(&self) -> bool {
+        self.upper
+            .as_ref()
+            .is_some_and(|upper| upper.built.get().is_some())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn unproved_for_test(snapshot: &Snapshot) -> Self {
+        Self {
+            revision: snapshot.revision(),
+            lower: snapshot.clone(),
+            lower_facts: 0,
+            upper: None,
+            unavailable: None,
+            gap_classes: HashSet::new(),
+            gap_predicates: HashSet::new(),
+            named_gap_classes: HashSet::new(),
+            named_gap_predicates: HashSet::new(),
+            facts: 0,
+            proves_consistency: false,
+            rules: false,
+        }
+    }
 }
 
 fn triple(q: EncodedTriple) -> Triple {
@@ -1736,7 +1907,7 @@ fn read(store: &StoreService, snapshot: &Snapshot, key: ReadKey) -> (Arc<View>, 
             revision,
             published.upper.as_ref(),
             rules,
-            &lower,
+            lower,
             kept,
         )
     }) else {
@@ -2041,24 +2212,13 @@ fn refused_taxonomy(store: &StoreService) -> Taxonomy {
     empty
 }
 
-/// What a view takes of U1 ([`parts`]), before its runs are built ([`assemble`]). Its lists
-/// are scratch charged to the bounds' budget (SYN-61), freed once the runs are built.
+/// What a view takes of U1 ([`parts`]), before its lower runs are built ([`assemble`]).
+/// Scratch lists are charged to the bounds' budget (SYN-61) and freed once built.
 struct Parts {
-    /// The view, its snapshots still `snapshot` itself.
+    /// The view, its lower snapshot still `snapshot` itself and its upper snapshot lazy.
     view: View,
-    /// L's memberships from the taxonomy.
+    /// L's memberships from the taxonomy to merge into `view.lower` (`empty` when none).
     lower: ChargedVec<EncodedTriple>,
-    upper: Option<UpperParts>,
-}
-
-/// What the upper view takes of U1.
-struct UpperParts {
-    /// L's memberships over representatives (`None`: `Parts::lower` as they are).
-    over_representatives: Option<ChargedVec<EncodedTriple>>,
-    /// U1's facts beyond them.
-    facts: ChargedVec<EncodedTriple>,
-    /// `owl:sameAs`, where U1 has classes.
-    same_as: Option<u64>,
 }
 
 /// The view of `revision` where what it reads or keeps doesn't fit the queries' memory: U1
@@ -2069,29 +2229,21 @@ fn refused(snapshot: &Snapshot, revision: u64) -> View {
         lower: snapshot.clone(),
         lower_facts: 0,
         upper: None,
-        unavailable: Some(
-            "the upper bound isn't available: its view doesn't fit the queries' memory".to_owned(),
-        ),
+        unavailable: Some(UPPER_VIEW_REFUSED.to_owned()),
         gap_classes: HashSet::new(),
         gap_predicates: HashSet::new(),
         named_gap_classes: HashSet::new(),
         named_gap_predicates: HashSet::new(),
-        internal: HashSet::new(),
         facts: 0,
         proves_consistency: false,
         rules: false,
     }
 }
 
-/// The view's runs, from what it took of U1: Rayon work, with no lock held. What the view
-/// keeps is charged to `kept` before it is made (SYN-61), and `true`; where `kept` can't take
-/// it, the view of an unavailable U1 instead (sound only), and `false`: not to be kept.
+/// Builds `view.lower`'s derived runs when the taxonomy added memberships beyond the RL closure;
+/// the upper snapshot stays lazy inside [`LazyUpper`] until an open query needs it.
 fn assemble(snapshot: &Snapshot, parts: Parts, kept: &Arc<nrese_exec::Budget>) -> (View, bool) {
-    let Parts {
-        mut view,
-        lower,
-        upper,
-    } = parts;
+    let Parts { mut view, lower } = parts;
     let revision = view.revision;
     if !lower.is_empty() {
         // Derived from `snapshot` alone, so the view keeps its publication (dictionary 3.0b):
@@ -2103,56 +2255,21 @@ fn assemble(snapshot: &Snapshot, parts: Parts, kept: &Arc<nrese_exec::Budget>) -
             Err(_) => return (refused(snapshot, revision), false),
         }
     }
-    if let Some(UpperParts {
-        over_representatives,
-        facts,
-        same_as,
-    }) = upper
-    {
-        let mut triples = over_representatives.unwrap_or(lower);
-        if triples.extend_from_slice(&facts).is_err() {
-            return (refused(snapshot, revision), false);
-        }
-        drop(facts);
-        // The other allowed caller.
-        #[allow(clippy::disallowed_methods)]
-        let Ok(upper_view) = snapshot.with_inferred_derived_within(&triples, kept) else {
-            return (refused(snapshot, revision), false);
-        };
-        // Read expanded to every identity of U1's classes (the stack keeps representatives).
-        view.upper = Some(match same_as {
-            None => upper_view,
-            Some(same_as) => upper_view.with_equality(Some(TermId::from_raw(same_as))),
-        });
-    }
     (view, true)
 }
 
 /// What a view of `revision` takes of U1 and of L's memberships `lower` (sorted, each once).
-/// One serial pass over the published stack and eligible facts checks [`held_by_lower`],
-/// then a pass over the gap signature's class members expands it (U1-I). Copies are charged
-/// to `kept` as they grow (SYN-61). Returns `None` where they don't fit.
-///
-/// Each structure's form in subject, predicate and class object:
-/// - `lower`, L's memberships beyond the RL closure: as derived, by member.
-/// - U1's stack: by representative in all three, each other member stored as
-///   `member owl:sameAs representative`. The upper view reads it expanded to every member
-///   and looks a query's constants up by their representative (`with_equality`).
-/// - The gap, U1's facts L doesn't hold for every member they stand for
-///   ([`held_by_lower`]): by representative, as the stack.
-/// - `gap_classes`, `gap_predicates` and their named halves: **by member**. The query
-///   analysis looks them up with the query's own class and property (`analysis::closed`,
-///   `closed_for_answers`), which may be any member, a class or property IRI an
-///   individual too (punning). So each representative is closed over its class's members
-///   here, once, U1's own terms left out ([`by_member`]).
-/// - `named`: a representative is named where one of its members is.
-/// - `internal`: by representative, as the stack; nothing looks it up.
+/// When `lower` and `upper.classes()` are empty, the gap signature is read directly from
+/// `upper.gap` in O(|gap signature|) with zero stack scans; otherwise one serial pass over the
+/// published stack and eligible facts computes the gap signature and expands it by member.
+/// The derived upper [`Snapshot`] is never built here; [`LazyUpper`] materialises it on first
+/// open-query use.
 fn parts(
     snapshot: &Snapshot,
     revision: u64,
     upper: Result<&UpperVersion, &GaveUp>,
     rules: bool,
-    lower: &[Triple],
+    lower: ChargedVec<Triple>,
     kept: &Arc<nrese_exec::Budget>,
 ) -> Option<Parts> {
     let empty = || ChargedVec::new(Arc::clone(kept));
@@ -2167,7 +2284,6 @@ fn parts(
             gap_predicates: HashSet::new(),
             named_gap_classes: HashSet::new(),
             named_gap_predicates: HashSet::new(),
-            internal: HashSet::new(),
             facts: 0,
             proves_consistency: false,
             rules: true,
@@ -2175,7 +2291,6 @@ fn parts(
         return Some(Parts {
             view,
             lower: empty(),
-            upper: None,
         });
     }
     let upper = match upper {
@@ -2191,7 +2306,6 @@ fn parts(
                 gap_predicates: HashSet::new(),
                 named_gap_classes: HashSet::new(),
                 named_gap_predicates: HashSet::new(),
-                internal: HashSet::new(),
                 facts: 0,
                 proves_consistency: false,
                 rules: false,
@@ -2199,13 +2313,9 @@ fn parts(
             return Some(Parts {
                 view,
                 lower: empty(),
-                upper: None,
             });
         }
     };
-    let eligible = &upper.eligible;
-    let rdf_type = upper.program.names.rdf_type;
-    let clash = upper.program.names.clash;
     let encode = |[s, p, o]: Triple| {
         EncodedTriple::new(
             TermId::from_raw(s),
@@ -2214,7 +2324,7 @@ fn parts(
         )
     };
     let mut lower_triples = empty();
-    for &t in lower {
+    for &t in lower.iter() {
         lower_triples.push(encode(t)).ok()?;
     }
     let mut view = View {
@@ -2237,85 +2347,80 @@ fn parts(
         gap_predicates: HashSet::new(),
         named_gap_classes: HashSet::new(),
         named_gap_predicates: HashSet::new(),
-        internal: HashSet::new(),
         facts: upper.stack.len(),
         proves_consistency: upper.proves_consistency(),
         rules: false,
     };
-    // A fact over a representative stands for its members: named where one of them is.
-    let named_classes: HashSet<u64> = upper
-        .classes()
-        .classes()
-        .filter(|(_, members)| members.iter().any(|&m| !upper.is_internal(m)))
-        .map(|(representative, _)| representative)
-        .collect();
-    let named = |t: u64| !upper.is_internal(t) || named_classes.contains(&t);
-    // L's memberships beside it, over representatives as the expanded reads want them.
     let classes = upper.classes();
-    let over_representatives = match classes.is_empty() {
-        true => None,
-        false => {
-            let mut over = empty();
-            for &[s, p, o] in lower {
-                over.push(encode([
-                    classes.representative(s),
-                    p,
-                    classes.representative(o),
-                ]))
-                .ok()?;
-            }
-            Some(over)
-        }
-    };
-    let capacity = upper.stack.len().checked_add(eligible.len())?;
-    let mut triples = ChargedVec::with_capacity(Arc::clone(kept), capacity).ok()?;
-    let mut take = |[s, p, o]: Triple| {
-        // L's memberships from the taxonomy are certain: no gap.
-        if held_by_lower(lower, classes, [s, p, o]) {
-            return Some(());
-        }
-        for t in [s, p, o] {
-            if upper.is_internal(t) {
-                view.internal.insert(t);
+    if lower.is_empty()
+        && classes.is_empty()
+        && let Some(gap) = &upper.gap
+    {
+        for (&class, &(total, named_count)) in &gap.classes {
+            if total > 0 {
+                view.gap_classes.insert(class);
+                if named_count > 0 {
+                    view.named_gap_classes.insert(class);
+                }
             }
         }
-        if p == clash {
-            return Some(());
-        }
-        // By representative here; by member once every fact is seen ([`by_member`]).
-        if p == rdf_type {
-            view.gap_classes.insert(o);
-            if named(s) {
-                view.named_gap_classes.insert(o);
-            }
-        } else {
-            view.gap_predicates.insert(p);
-            if named(s) && named(o) {
-                view.named_gap_predicates.insert(p);
+        for (&predicate, &(total, named_count)) in &gap.predicates {
+            if total > 0 {
+                view.gap_predicates.insert(predicate);
+                if named_count > 0 {
+                    view.named_gap_predicates.insert(predicate);
+                }
             }
         }
-        triples.push(encode([s, p, o])).ok()
-    };
-    for t in upper.stack.scan([None; 3]).chain(eligible.scan([None; 3])) {
-        take(t)?;
+    } else {
+        let eligible = &upper.eligible;
+        let rdf_type = upper.program.names.rdf_type;
+        let clash = upper.program.names.clash;
+        // A fact over a representative stands for its members: named where one of them is.
+        let named_classes: HashSet<u64> = classes
+            .classes()
+            .filter(|(_, members)| members.iter().any(|&m| !upper.is_internal(m)))
+            .map(|(representative, _)| representative)
+            .collect();
+        let named = |t: u64| !upper.is_internal(t) || named_classes.contains(&t);
+        for [s, p, o] in upper.stack.scan([None; 3]).chain(eligible.scan([None; 3])) {
+            // L's memberships from the taxonomy are certain: no gap.
+            if held_by_lower(&lower, classes, [s, p, o]) || p == clash {
+                continue;
+            }
+            // By representative here; by member once every fact is seen ([`by_member`]).
+            if p == rdf_type {
+                view.gap_classes.insert(o);
+                if named(s) {
+                    view.named_gap_classes.insert(o);
+                }
+            } else {
+                view.gap_predicates.insert(p);
+                if named(s) && named(o) {
+                    view.named_gap_predicates.insert(p);
+                }
+            }
+        }
+        for signature in [
+            &mut view.gap_classes,
+            &mut view.gap_predicates,
+            &mut view.named_gap_classes,
+            &mut view.named_gap_predicates,
+        ] {
+            *signature = by_member(std::mem::take(signature), classes, |t| upper.is_internal(t));
+        }
     }
-    for signature in [
-        &mut view.gap_classes,
-        &mut view.gap_predicates,
-        &mut view.named_gap_classes,
-        &mut view.named_gap_predicates,
-    ] {
-        *signature = by_member(std::mem::take(signature), classes, |t| upper.is_internal(t));
-    }
-    let same_as = (!classes.is_empty()).then(|| upper.same_as());
+    view.upper = Some(LazyUpper {
+        snapshot: snapshot.clone(),
+        upper: upper.clone(),
+        lower,
+        kept: Arc::clone(kept),
+        build_lock: Mutex::new(()),
+        built: OnceLock::new(),
+    });
     Some(Parts {
         view,
         lower: lower_triples,
-        upper: Some(UpperParts {
-            over_representatives,
-            facts: triples,
-            same_as,
-        }),
     })
 }
 

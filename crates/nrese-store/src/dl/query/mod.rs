@@ -1779,17 +1779,31 @@ fn plan_status_built(
     if let Some(why) = &view.unavailable {
         status.add(why.clone());
     }
-    if let Some(what) = untyped_same_as(prepared.query(), view) {
-        status.add(format!("the query reads {what}: {DENIED}"));
-        return status;
+    match untyped_same_as(prepared.query(), view) {
+        Ok(Some(what)) => {
+            status.add(format!("the query reads {what}: {DENIED}"));
+            return status;
+        }
+        Ok(None) => {}
+        Err(why) => {
+            status.add(why.to_owned());
+            return status;
+        }
     }
     // Answered over L alone; [`certify_closure`] says what that misses.
     if analysis.reflexive_same_as {
         return status;
     }
-    if let Some((what, _)) = every_name(analysis, view) {
-        let every = "may hold of every element: decided when it runs";
-        status.add(format!("<{what}> {every}"));
+    match every_name(analysis, view) {
+        Ok(Some((what, _))) => {
+            let every = "may hold of every element: decided when it runs";
+            status.add(format!("<{what}> {every}"));
+        }
+        Ok(None) => {}
+        Err(why) => {
+            status.add(why.to_owned());
+            return status;
+        }
     }
     if closed(analysis, view, snapshot) {
         status.path("closed-predicates");
@@ -1839,10 +1853,16 @@ pub(crate) fn answer(
     if status.complete
         && !held
         && let Ok((_, view)) = &decided
-        && let Some(what) = every_name(&analysis, view)
-        && let Some(why) = stand_in(store, view, &analysis, what, read, memory)
     {
-        status.incomplete("dl", why);
+        match every_name(&analysis, view) {
+            Ok(Some(what)) => {
+                if let Some(why) = stand_in(store, view, &analysis, what, read, memory) {
+                    status.incomplete("dl", why);
+                }
+            }
+            Ok(None) => {}
+            Err(why) => status.incomplete("dl", why.to_owned()),
+        }
     }
     // A cancellation while the element was posed is the read's, not a reason.
     cancellation.check()?;
@@ -1954,9 +1974,16 @@ fn decide_answers(
     if let Some(why) = &view.unavailable {
         status.add(why.clone());
     }
-    if let Some(what) = untyped_same_as(prepared.query(), view) {
-        status.add(format!("the query reads {what}: {DENIED}"));
-        return Ok(status.stream(lower_view(view)));
+    match untyped_same_as(prepared.query(), view) {
+        Ok(Some(what)) => {
+            status.add(format!("the query reads {what}: {DENIED}"));
+            return Ok(status.stream(lower_view(view)));
+        }
+        Ok(None) => {}
+        Err(why) => {
+            status.add(why.to_owned());
+            return Ok(status.stream(lower_view(view)));
+        }
     }
     // Answered over L alone; [`certify_closure`] says what that misses.
     if analysis.reflexive_same_as {
@@ -2013,7 +2040,13 @@ fn decide_answers(
         return Ok(status.answers(lower));
     }
     // The lower result keeps its reservation in the envelope while the upper evaluates.
-    let upper_snapshot = view.upper.as_ref().expect("available");
+    let upper_snapshot = match view.upper_snapshot().expect("available") {
+        Ok(upper) => upper,
+        Err(why) => {
+            status.add(why.to_owned());
+            return Ok(status.answers(lower));
+        }
+    };
     let upper = evaluate_bound(upper_snapshot, prepared, settings, cancellation, memory)?;
     let (answers, counts, unresolved_why) = match (lower, upper) {
         (TypedResults::Boolean(false), TypedResults::Boolean(false)) => {

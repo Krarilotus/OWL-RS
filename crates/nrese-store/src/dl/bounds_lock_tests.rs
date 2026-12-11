@@ -154,14 +154,20 @@ fn a_rebuild_after_the_version_is_taken_does_not_mix_revisions() {
     let old_read = view_until(&store, &old, None, None)
         .expect("read attempted")
         .expect("held publication has its upper bound");
-    let old_upper = old_read.upper.as_ref().expect("old U1");
+    let old_upper = old_read
+        .upper_snapshot()
+        .expect("old U1")
+        .expect("old U1 fits");
     assert_eq!(old_read.revision, old.revision());
     let (current, latest) = view(&store);
     assert!(
         current.revision() > old.revision(),
         "the rebuild must advance the revision"
     );
-    let upper = latest.upper.as_ref().expect("the rebuilt upper bound");
+    let upper = latest
+        .upper_snapshot()
+        .expect("the rebuilt upper bound")
+        .expect("the rebuilt upper bound fits");
     let id = |iri| {
         current
             .lookup(nrese_rdf::NamedNodeRef::new_unchecked(iri).into())
@@ -220,7 +226,7 @@ fn installing_a_delta_preserves_the_readers_stack() {
             .expect("read attempted")
             .expect("held publication has its upper bound");
         assert_eq!(view.revision, snapshot.revision());
-        let upper = view.upper.as_ref().expect("U1");
+        let upper = view.upper_snapshot().expect("U1").expect("U1 fits");
         let found = upper
             .quads_for_pattern_in(ReadModel::Materialised, &pattern)
             .next();
@@ -582,8 +588,14 @@ fn a_bulk_replacement_builds_eligibility_for_its_own_revision() {
             .raw()
     };
     let fact = |class| [id("urn:test:i0"), id(RDF_TYPE), id(class)];
-    let old_upper = old_read.upper.as_ref().expect("retained upper bound");
-    let latest_upper = latest.upper.as_ref().expect("replacement upper bound");
+    let old_upper = old_read
+        .upper_snapshot()
+        .expect("retained upper bound")
+        .expect("retained upper bound fits");
+    let latest_upper = latest
+        .upper_snapshot()
+        .expect("replacement upper bound")
+        .expect("replacement upper bound fits");
     assert!(in_view(old_upper, fact("urn:test:A")));
     assert!(!in_view(latest_upper, fact("urn:test:A")));
     assert!(in_view(latest_upper, fact("urn:test:After")));

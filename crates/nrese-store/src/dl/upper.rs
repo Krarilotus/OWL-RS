@@ -504,12 +504,99 @@ pub(super) struct ProgramFacts {
     pub(super) classes: nrese_reasoner::representatives::EqualityClasses,
 }
 
+/// Incremental gap-signature counts across the disjoint union `stack ∪ eligible` when U1 has
+/// no equality classes, excluding `clash` and U1's own internal class or predicate terms.
+/// Each entry holds `(total_facts, named_facts)` so view construction reads the gap signature
+/// in O(|gap signature|) without scanning `stack` or `eligible`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(super) struct GapSummary {
+    pub(super) classes: HashMap<u64, (u64, u64)>,
+    pub(super) predicates: HashMap<u64, (u64, u64)>,
+}
+
+impl GapSummary {
+    fn from_versions(
+        program: &bounds::Program,
+        stack: &TripleVersion,
+        eligible: &TripleVersion,
+    ) -> Self {
+        let mut summary = Self::default();
+        for t in stack.scan([None; 3]).chain(eligible.scan([None; 3])) {
+            summary.add(program, t);
+        }
+        summary
+    }
+
+    fn add(&mut self, program: &bounds::Program, [s, p, o]: Triple) {
+        if p == program.names.clash {
+            return;
+        }
+        if p == program.names.rdf_type {
+            if program.is_internal(o) {
+                return;
+            }
+            let entry = self.classes.entry(o).or_default();
+            entry.0 += 1;
+            if !program.is_internal(s) {
+                entry.1 += 1;
+            }
+        } else {
+            if program.is_internal(p) {
+                return;
+            }
+            let entry = self.predicates.entry(p).or_default();
+            entry.0 += 1;
+            if !program.is_internal(s) && !program.is_internal(o) {
+                entry.1 += 1;
+            }
+        }
+    }
+
+    fn remove(&mut self, program: &bounds::Program, [s, p, o]: Triple) {
+        if p == program.names.clash {
+            return;
+        }
+        if p == program.names.rdf_type {
+            if program.is_internal(o) {
+                return;
+            }
+            if let Some(entry) = self.classes.get_mut(&o) {
+                debug_assert!(entry.0 > 0);
+                entry.0 = entry.0.saturating_sub(1);
+                if !program.is_internal(s) {
+                    debug_assert!(entry.1 > 0);
+                    entry.1 = entry.1.saturating_sub(1);
+                }
+                if entry.0 == 0 {
+                    self.classes.remove(&o);
+                }
+            }
+        } else {
+            if program.is_internal(p) {
+                return;
+            }
+            if let Some(entry) = self.predicates.get_mut(&p) {
+                debug_assert!(entry.0 > 0);
+                entry.0 = entry.0.saturating_sub(1);
+                if !program.is_internal(s) && !program.is_internal(o) {
+                    debug_assert!(entry.1 > 0);
+                    entry.1 = entry.1.saturating_sub(1);
+                }
+                if entry.0 == 0 {
+                    self.predicates.remove(&p);
+                }
+            }
+        }
+    }
+}
+
 /// Immutable evidence held together by a read of one publication.
 #[derive(Clone)]
 pub struct UpperVersion {
     pub(crate) program: Arc<bounds::Program>,
     pub(crate) stack: TripleVersion,
     pub(crate) eligible: TripleVersion,
+    pub(super) gap: Option<Arc<GapSummary>>,
     facts: Arc<ProgramFacts>,
     values_unread: bool,
     pub(crate) literals_by_value: usize,
@@ -797,6 +884,10 @@ impl Upper {
             kept,
         )
         .map_err(facts_refused)?;
+        let gap = m
+            .classes
+            .is_empty()
+            .then(|| Arc::new(GapSummary::from_versions(&program, &stack, &eligible)));
         let s = &program.signature;
         let signature = s.classes.iter().copied().collect();
         let object_properties = s.object_properties.iter().copied().collect();
@@ -815,6 +906,7 @@ impl Upper {
                 }),
                 stack,
                 eligible,
+                gap,
                 values_unread: values.unread,
                 literals_by_value: values.seen.len(),
             },
@@ -1008,6 +1100,29 @@ impl Upper {
         #[cfg(test)]
         super::bounds::seam::at(bounds, super::bounds::seam::Point::StackAttempted);
         let stack = stack?;
+        let gap = self.version.gap.as_ref().map(|prev| {
+            if change.insert.is_empty()
+                && change.moved.is_empty()
+                && inserts.is_empty()
+                && deletes.is_empty()
+            {
+                return Arc::clone(prev);
+            }
+            let mut next = (**prev).clone();
+            for &t in &change.insert {
+                next.add(&self.program, t);
+            }
+            for &t in &change.moved {
+                next.remove(&self.program, t);
+            }
+            for &t in inserts.iter() {
+                next.add(&self.program, t);
+            }
+            for &t in deletes.iter() {
+                next.remove(&self.program, t);
+            }
+            Arc::new(next)
+        });
         let version = UpperVersion {
             program: Arc::clone(&self.program),
             facts: Arc::clone(&self.facts),
@@ -1015,6 +1130,7 @@ impl Upper {
             literals_by_value: self.values.seen.len() + change.noted.seen.len(),
             stack,
             eligible,
+            gap,
         };
         Ok((version, change))
     }
@@ -1316,5 +1432,79 @@ mod tests {
             estimate(&stack, [Some(3), Some(1), None], &|_| true).unwrap(),
             49
         );
+    }
+
+    /// `UpperVersion::gap` maintained across `Upper::build` and `Upper::stage` (inserts, deletes,
+    /// moves from stack to view, and eligible program-fact transitions) matches a fresh full scan
+    /// of `stack ∪ eligible` at every revision.
+    #[test]
+    fn gap_summary_matches_full_stack_scan_across_build_and_stage() {
+        use std::sync::Arc;
+
+        use nrese_reasoner::{ReasonerConfig, ReasonerService, ReasoningMode};
+
+        let store = Arc::new(crate::StoreService::new(crate::StoreConfig::in_memory()).unwrap());
+        let pipeline = crate::MutationPipeline::new(
+            Arc::clone(&store),
+            Arc::new(ReasonerService::new(ReasonerConfig::for_mode(
+                ReasoningMode::Owl2Dl,
+            ))),
+        );
+        let apply = |text: &str| {
+            pipeline
+                .apply(
+                    crate::MutationCommand::Update(crate::SparqlUpdateRequest::new(text)),
+                    &crate::Requester::all(),
+                    &crate::MutationTicket::new(),
+                )
+                .expect("update commits");
+        };
+        let check = |label: &str| {
+            let snap = store.engine().snapshot();
+            let upper = crate::service::PublicationBasis::upper(&snap)
+                .expect("published upper")
+                .upper
+                .expect("upper version");
+            let expected =
+                super::GapSummary::from_versions(&upper.program, &upper.stack, &upper.eligible);
+            assert_eq!(
+                upper.gap.as_deref(),
+                Some(&expected),
+                "{label}: incremental GapSummary must match full scan of stack ∪ eligible"
+            );
+        };
+
+        // Existential (Skolem facts on :p and :B) plus eligible program fact (:x a :M).
+        apply(
+            "PREFIX : <urn:test:> PREFIX owl: <http://www.w3.org/2002/07/owl#>
+             PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
+             INSERT DATA {
+               :A rdfs:subClassOf [ a owl:Restriction ; owl:onProperty :p ; owl:someValuesFrom :B ] .
+               :M a owl:Class .
+               :x a owl:NamedIndividual , [ owl:complementOf [ owl:complementOf :M ] ] .
+               :a0 a :A .
+             }",
+        );
+        check("after initial build");
+
+        // Delta insert adding another :A member (adds Skolem facts to stack).
+        apply("PREFIX : <urn:test:> INSERT DATA { :a1 a :A . }");
+        check("after delta insert :a1");
+
+        // Delta insert moving eligible program fact (:x a :M) into the asserted view.
+        apply("PREFIX : <urn:test:> INSERT DATA { :x a :M . }");
+        check("after asserting eligible fact :x a :M");
+
+        // Delta delete returning (:x a :M) to eligible.
+        apply("PREFIX : <urn:test:> DELETE DATA { :x a :M . }");
+        check("after retracting :x a :M back to eligible");
+
+        // Delete all :A members so :p and :B drop to count 0 in GapSummary.
+        apply("PREFIX : <urn:test:> DELETE DATA { :a0 a :A . :a1 a :A . }");
+        check("after draining :A members to zero");
+
+        // Re-insert :a2 a :A so :p and :B re-enter GapSummary cleanly.
+        apply("PREFIX : <urn:test:> INSERT DATA { :a2 a :A . }");
+        check("after re-inserting :a2 a :A");
     }
 }

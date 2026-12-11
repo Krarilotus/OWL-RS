@@ -463,6 +463,27 @@ impl Certificate {
         self.state.ruleset.split('+').next() == Some("owl2-ql")
     }
 
+    /// Whether `snapshot` carries an exact, unheld, non-compact closure under a ruleset that
+    /// closes named-class `rdfs:subClassOf` memberships (`cax-sco` / `rdfs9`).
+    pub(crate) fn closes_subclass_memberships(snapshot: &Snapshot) -> bool {
+        snapshot.identity().equality.is_none()
+            && Self::of(snapshot).is_some_and(|c| {
+                c.exact
+                    && !c.held
+                    && matches!(
+                        c.state.ruleset.split('+').next(),
+                        Some(
+                            "owl2-rl"
+                                | "owl2-dl"
+                                | "owl-horst"
+                                | "rdfs-plus"
+                                | "rdfs"
+                                | "rdfs-full"
+                        )
+                    )
+            })
+    }
+
     /// The version's reasoning record. A pending snapshot carries its base's record.
     /// A withheld view has only the certificate for producing rows ([`Self::for_rows`]).
     pub(crate) fn record(snapshot: &Snapshot) -> Option<&Self> {

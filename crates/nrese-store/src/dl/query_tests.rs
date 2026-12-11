@@ -175,21 +175,7 @@ fn cancelled_consistency_is_not_published_or_reused_by_another_request() {
 }
 
 fn unproved_view(snapshot: &Snapshot) -> View {
-    View {
-        revision: snapshot.revision(),
-        lower: snapshot.clone(),
-        lower_facts: 0,
-        upper: None,
-        unavailable: None,
-        gap_classes: HashSet::new(),
-        gap_predicates: HashSet::new(),
-        named_gap_classes: HashSet::new(),
-        named_gap_predicates: HashSet::new(),
-        internal: HashSet::new(),
-        facts: 0,
-        proves_consistency: false,
-        rules: false,
-    }
+    View::unproved_for_test(snapshot)
 }
 
 #[test]
