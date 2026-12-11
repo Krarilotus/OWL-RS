@@ -549,7 +549,13 @@ struct Report {
     reparse: SparqlParser,
     generated: usize,
     accepted: usize,
+    rejected_no_base: usize,
+    unexpected_errors: Vec<String>,
     failures: Vec<Failure>,
+}
+
+fn is_relative_without_base_error(message: &str) -> bool {
+    message.contains("no base IRI") && message.contains("no scheme")
 }
 
 impl Report {
@@ -558,6 +564,8 @@ impl Report {
             reparse,
             generated: 0,
             accepted: 0,
+            rejected_no_base: 0,
+            unexpected_errors: Vec::new(),
             failures: Vec::new(),
         }
     }
@@ -566,8 +574,17 @@ impl Report {
         self.generated += 1;
         match kind {
             Kind::Query => {
-                let Ok(first) = parser.parse_query(text) else {
-                    return;
+                let first = match parser.parse_query(text) {
+                    Ok(first) => first,
+                    Err(error) if is_relative_without_base_error(error.message()) => {
+                        self.rejected_no_base += 1;
+                        return;
+                    }
+                    Err(error) => {
+                        self.unexpected_errors
+                            .push(format!("{family} ({shape}): {error}\n  input: {text}"));
+                        return;
+                    }
                 };
                 self.accepted += 1;
                 let printed = first.to_string();
@@ -601,8 +618,17 @@ impl Report {
                 }
             }
             Kind::Update => {
-                let Ok(first) = parser.parse_update(text) else {
-                    return;
+                let first = match parser.parse_update(text) {
+                    Ok(first) => first,
+                    Err(error) if is_relative_without_base_error(error.message()) => {
+                        self.rejected_no_base += 1;
+                        return;
+                    }
+                    Err(error) => {
+                        self.unexpected_errors
+                            .push(format!("{family} ({shape}): {error}\n  input: {text}"));
+                        return;
+                    }
                 };
                 self.accepted += 1;
                 let printed = first.to_string();
@@ -678,7 +704,7 @@ fn pick(list: &[IriCase], labels: &[&str]) -> Vec<IriCase> {
         .collect()
 }
 
-fn run_family_check(external_base: Option<&str>) {
+fn run_family_check(external_base: Option<&str>, expected_accepted: usize) {
     let base_parser = match external_base {
         Some(base) => SparqlParser::new().with_base_iri(base).unwrap(),
         None => SparqlParser::new(),
@@ -964,9 +990,10 @@ fn run_family_check(external_base: Option<&str>) {
 
     // 8. SparqlParser builder entry points: `with_prefix` and `with_base_iri`.
     for p in ABS_PREFIXES {
-        let Ok(parser) = base_parser.clone().with_prefix("", p.text) else {
-            continue;
-        };
+        let parser = base_parser
+            .clone()
+            .with_prefix("", p.text)
+            .unwrap_or_else(|e| panic!("with_prefix({}): {e}", p.text));
         for local in PREFIXED_LOCALS {
             report.check_both_forms(
                 &parser,
@@ -985,9 +1012,9 @@ fn run_family_check(external_base: Option<&str>) {
         }
     }
     for b in ABS_BASES {
-        let Ok(parser) = SparqlParser::new().with_base_iri(b.text) else {
-            continue;
-        };
+        let parser = SparqlParser::new()
+            .with_base_iri(b.text)
+            .unwrap_or_else(|e| panic!("with_base_iri({}): {e}", b.text));
         for u in REL_USAGES {
             report.check_both_forms(
                 &parser,
@@ -1008,15 +1035,17 @@ fn run_family_check(external_base: Option<&str>) {
                 ":x",
             );
         }
-        if let Ok(both) = parser.clone().with_prefix("", "http://p.example/a/../b/") {
-            report.check_both_forms(
-                &both,
-                "with_base_iri + with_prefix, local=plain",
-                &format!("with_base={}, with_prefix=abs/dotdot-mid", b.label),
-                "",
-                ":x",
-            );
-        }
+        let both = parser
+            .clone()
+            .with_prefix("", "http://p.example/a/../b/")
+            .unwrap();
+        report.check_both_forms(
+            &both,
+            "with_base_iri + with_prefix, local=plain",
+            &format!("with_base={}, with_prefix=abs/dotdot-mid", b.label),
+            "",
+            ":x",
+        );
     }
 
     // 9. All other syntactic IRI positions in queries and updates (PREFIX before BASE).
@@ -1139,6 +1168,28 @@ fn run_family_check(external_base: Option<&str>) {
             }
         }
     }
+    assert!(
+        report.unexpected_errors.is_empty(),
+        "external_base={external_base:?}: {} unexpected first-parse error(s) (first 10):\n{}",
+        report.unexpected_errors.len(),
+        report
+            .unexpected_errors
+            .iter()
+            .take(10)
+            .cloned()
+            .collect::<Vec<_>>()
+            .join("\n")
+    );
+    assert_eq!(
+        report.accepted, expected_accepted,
+        "external_base={external_base:?}: accepted count changed (generated={}, accepted={}, rejected_no_base={})",
+        report.generated, report.accepted, report.rejected_no_base
+    );
+    assert_eq!(
+        report.accepted + report.rejected_no_base,
+        report.generated,
+        "external_base={external_base:?}: every generated case must be accepted or refused for lacking a base"
+    );
     assert!(
         report.failures.is_empty(),
         "{} of {} accepted cases differed on round trip ({} families):\n{summary}",
@@ -1307,10 +1358,10 @@ fn an_iri_with_a_scheme_is_kept_as_written_under_base() {
 
 #[test]
 fn parsed_and_printed_sparql_keeps_the_same_iris() {
-    run_family_check(None);
+    run_family_check(None, 76_882);
 }
 
 #[test]
 fn parsed_and_printed_sparql_keeps_the_same_iris_under_an_external_base() {
-    run_family_check(Some("http://external.example/doc/"));
+    run_family_check(Some("http://external.example/doc/"), 90_434);
 }
