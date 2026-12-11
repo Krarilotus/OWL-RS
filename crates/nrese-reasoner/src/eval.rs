@@ -25,6 +25,11 @@ pub(crate) use witness_index::WitnessIndex;
 /// Driver matches per parallel work unit.
 pub(crate) const MORSEL: usize = 4096;
 
+/// Minimum total driver matches across at least two morsel tasks before fanning out onto
+/// Rayon. Smaller passes (incremental commit deltas and tiny rounds) run on the caller's
+/// thread without cross-thread barriers.
+const PARALLEL_MORSEL_DRIVERS: usize = 512;
+
 /// Which facts an atom reads in a semi-naive variant.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Seg {
@@ -1913,71 +1918,75 @@ fn run_morsels<S: Source + ?Sized, T: Send>(
                 .map(move |start| (j, start..(start + MORSEL).min(job.drivers())))
         })
         .collect();
-    tasks
-        .par_iter()
-        .map(|(j, range)| {
-            #[cfg(test)]
-            crate::witness::add(crate::witness::Site::MorselTask, 1);
-            let job = &jobs[*j];
-            // A rule without fact heads derives nothing: a whole, empty morsel.
-            let Head::Facts(heads) = &job.rule.head else {
-                return Ok(finish(*j, Vec::new()));
-            };
-            let poll = Poller::new(stop).ok_or(Stopped)?;
-            let mut out = Vec::new();
-            let mut enumerated = 0u64;
-            let ran = job.run(source, range.clone(), &poll, &mut |bindings| {
-                enumerated += 1;
-                for head in heads {
-                    let fact = instantiate_head(head, bindings);
-                    let circular = acyclic
-                        && job
-                            .rule
-                            .body
-                            .iter()
-                            .any(|atom| instantiate_head(atom, bindings) == fact);
-                    if !circular {
-                        out.push(rewrite.map_or(fact, |rewrite| rewrite(fact)));
-                    }
+    let run_task = |(j, range): &(usize, std::ops::Range<usize>)| -> Result<T, Stopped> {
+        let j = *j;
+        #[cfg(test)]
+        crate::witness::add(crate::witness::Site::MorselTask, 1);
+        let job = &jobs[j];
+        // A rule without fact heads derives nothing: a whole, empty morsel.
+        let Head::Facts(heads) = &job.rule.head else {
+            return Ok(finish(j, Vec::new()));
+        };
+        let poll = Poller::new(stop).ok_or(Stopped)?;
+        let mut out = Vec::new();
+        let mut enumerated = 0u64;
+        let ran = job.run(source, range.clone(), &poll, &mut |bindings| {
+            enumerated += 1;
+            for head in heads {
+                let fact = instantiate_head(head, bindings);
+                let circular = acyclic
+                    && job
+                        .rule
+                        .body
+                        .iter()
+                        .any(|atom| instantiate_head(atom, bindings) == fact);
+                if !circular {
+                    out.push(rewrite.map_or(fact, |rewrite| rewrite(fact)));
                 }
-            });
-            // Stopped part-way: nothing of it is kept or probed, and the pass ends.
-            ran?;
-            // The morsel's duplicates go before `keep` probes the source, and the probes
-            // run in (predicate, subject, object) order: about half of an OWL 2 RL round's
-            // candidates repeat within it, and sorted probes let a store read a relation's
-            // sorted runs forward from the last probe's place instead of searching each
-            // from the root, missing the cache at every level.
-            let emitted = out.len() as u64;
-            out.sort_unstable_by_key(|&[s, p, o]| (p, s, o));
-            out.dedup();
-            let asked = out.len() as u64;
-            let unordered = out
-                .windows(2)
-                .filter(|w| (w[0][1], w[0][0], w[0][2]) > (w[1][1], w[1][0], w[1][2]))
-                .count() as u64;
-            // `keep`'s reads count on the morsel's poller: stopped in them, its answers mean
-            // nothing, nothing of the morsel is kept, and the pass ends.
-            keep(&mut out, &poll)?;
-            poll.ended()?;
-            // What `keep` removed goes back now, not when every morsel is done: a round's
-            // morsels are all held until their results are collected. A commit whose
-            // round derived nothing new held 30,876 emptied buffers of 400 heads each,
-            // about 360 MiB, beside its jobs (a downstream application's subclass chain,
-            // 21 Oct 2026).
-            out.shrink_to_fit();
-            if let Some(probes) = probes {
-                use std::sync::atomic::Ordering::Relaxed;
-                probes.probes.fetch_add(asked, Relaxed);
-                probes.unordered.fetch_add(unordered, Relaxed);
-                if let Some(count) = probes.bindings.get(*j) {
-                    count.fetch_add(enumerated, Relaxed);
-                }
-                probes.emitted.fetch_add(emitted, Relaxed);
             }
-            Ok(finish(*j, out))
-        })
-        .collect()
+        });
+        // Stopped part-way: nothing of it is kept or probed, and the pass ends.
+        ran?;
+        // The morsel's duplicates go before `keep` probes the source, and the probes
+        // run in (predicate, subject, object) order: about half of an OWL 2 RL round's
+        // candidates repeat within it, and sorted probes let a store read a relation's
+        // sorted runs forward from the last probe's place instead of searching each
+        // from the root, missing the cache at every level.
+        let emitted = out.len() as u64;
+        out.sort_unstable_by_key(|&[s, p, o]| (p, s, o));
+        out.dedup();
+        let asked = out.len() as u64;
+        let unordered = out
+            .windows(2)
+            .filter(|w| (w[0][1], w[0][0], w[0][2]) > (w[1][1], w[1][0], w[1][2]))
+            .count() as u64;
+        // `keep`'s reads count on the morsel's poller: stopped in them, its answers mean
+        // nothing, nothing of the morsel is kept, and the pass ends.
+        keep(&mut out, &poll)?;
+        poll.ended()?;
+        // What `keep` removed goes back now, not when every morsel is done: a round's
+        // morsels are all held until their results are collected. A commit whose
+        // round derived nothing new held 30,876 emptied buffers of 400 heads each,
+        // about 360 MiB, beside its jobs (a downstream application's subclass chain,
+        // 21 Oct 2026).
+        out.shrink_to_fit();
+        if let Some(probes) = probes {
+            use std::sync::atomic::Ordering::Relaxed;
+            probes.probes.fetch_add(asked, Relaxed);
+            probes.unordered.fetch_add(unordered, Relaxed);
+            if let Some(count) = probes.bindings.get(j) {
+                count.fetch_add(enumerated, Relaxed);
+            }
+            probes.emitted.fetch_add(emitted, Relaxed);
+        }
+        Ok(finish(j, out))
+    };
+    let total_drivers: usize = tasks.iter().map(|(_, range)| range.len()).sum();
+    if tasks.len() > 1 && total_drivers >= PARALLEL_MORSEL_DRIVERS {
+        tasks.par_iter().map(run_task).collect()
+    } else {
+        tasks.iter().map(run_task).collect()
+    }
 }
 
 /// Calls `emit` with every binding of `rule`'s body under which its head derives `fact`,
@@ -3566,5 +3575,119 @@ mod tests {
             failed.is_empty(),
             "morsels started after the stop fired, beyond the one that saw it: {failed:#?}"
         );
+    }
+
+    /// Small morsel passes run on the caller's thread without entering the Rayon pool, while
+    /// preserving the exact stop contract and witness counts; passes at or above the driver
+    /// threshold still fan out across the pool and produce the same derived facts.
+    #[test]
+    fn small_morsel_passes_stay_on_caller_thread_and_large_passes_use_pool() {
+        use crate::witness::{self, Site};
+
+        let run_small = || {
+            let caller = std::thread::current().id();
+            let rules: Vec<Rule> = (0..4u64)
+                .map(|r| Rule {
+                    name: format!("copy-{r}"),
+                    body: vec![Atom([Term::Var(0), Term::Const(100 + r), Term::Var(1)])],
+                    guards: vec![],
+                    head: Head::Facts(vec![Atom([
+                        Term::Var(0),
+                        Term::Const(200 + r),
+                        Term::Var(1),
+                    ])]),
+                })
+                .collect();
+            let facts: Vec<Triple> = (0..4u64)
+                .flat_map(|r| (0..8u64).map(move |i| [i, 100 + r, 10_000 + i]))
+                .collect();
+            let source = Counting {
+                facts,
+                scans: AtomicUsize::new(0),
+                matches: AtomicUsize::new(0),
+            };
+            let jobs: Vec<Job<'_>> = rules
+                .iter()
+                .flat_map(|rule| Job::full(&source, rule, &Poller::never()).expect("never stopped"))
+                .collect();
+            assert_eq!(jobs.len(), 4);
+            let pool_entries = AtomicUsize::new(0);
+            let other_threads = AtomicUsize::new(0);
+            let keep = |fact: Triple, poll: &Poller<'_>| {
+                if rayon::current_thread_index().is_some() {
+                    pool_entries.fetch_add(1, Ordering::Relaxed);
+                }
+                if std::thread::current().id() != caller {
+                    other_threads.fetch_add(1, Ordering::Relaxed);
+                }
+                Ok(!source.contains(fact, poll)?)
+            };
+            let mut derived = run_jobs(&source, &jobs, &keep, NEVER).expect("never stopped");
+            derived.sort_unstable();
+            assert_eq!(derived.len(), 32);
+            assert_eq!(
+                pool_entries.load(Ordering::Relaxed),
+                0,
+                "small morsel pass entered the Rayon pool"
+            );
+            assert_eq!(
+                other_threads.load(Ordering::Relaxed),
+                0,
+                "small morsel pass left the caller thread"
+            );
+
+            // Stop contract on the serial path: once a morsel sees stop, no later morsel starts.
+            for (skip, expected_started) in [(0usize, 1u64), (1usize, 2u64)] {
+                let asks = AtomicUsize::new(0);
+                let stop = || asks.fetch_add(1, Ordering::Relaxed) >= skip;
+                let start = witness::get(Site::MorselTask);
+                let stopped = run_jobs(&source, &jobs, &keep, &stop);
+                assert_eq!(stopped, Err(Stopped));
+                assert_eq!(
+                    witness::get(Site::MorselTask) - start,
+                    expected_started,
+                    "later morsels started after stop (skip={skip}) on the serial path"
+                );
+            }
+        };
+
+        let run_large = || {
+            let facts: Vec<Triple> = (0..(2 * MORSEL) as u64)
+                .map(|i| [i, 11, 1_000_000 + i])
+                .collect();
+            let source = Counting {
+                facts,
+                scans: AtomicUsize::new(0),
+                matches: AtomicUsize::new(0),
+            };
+            let rule = Rule {
+                name: "copy-large".to_owned(),
+                body: vec![Atom([Term::Var(0), Term::Const(11), Term::Var(1)])],
+                guards: vec![],
+                head: Head::Facts(vec![Atom([Term::Var(0), Term::Const(12), Term::Var(1)])]),
+            };
+            let jobs: Vec<Job<'_>> = Job::full(&source, &rule, &Poller::never())
+                .expect("never stopped")
+                .into_iter()
+                .collect();
+            let pool_entries = AtomicUsize::new(0);
+            let keep = |fact: Triple, poll: &Poller<'_>| {
+                if rayon::current_thread_index().is_some() {
+                    pool_entries.fetch_add(1, Ordering::Relaxed);
+                }
+                Ok(!source.contains(fact, poll)?)
+            };
+            let mut derived = run_jobs(&source, &jobs, &keep, NEVER).expect("never stopped");
+            derived.sort_unstable();
+            assert_eq!(derived.len(), 2 * MORSEL);
+            assert!(
+                pool_entries.load(Ordering::Relaxed) > 0,
+                "large morsel pass did not use the Rayon pool"
+            );
+        };
+
+        // Run on fresh OS threads so the caller is guaranteed outside any Rayon pool.
+        std::thread::spawn(run_small).join().expect("small pass");
+        std::thread::spawn(run_large).join().expect("large pass");
     }
 }
