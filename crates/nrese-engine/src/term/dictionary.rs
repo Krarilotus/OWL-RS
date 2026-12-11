@@ -3691,4 +3691,29 @@ mod tests {
         let charged = dictionary.decode_charged(over, |_| Ok::<(), ()>(()));
         assert!(charged == Ok(Some(expected)), "charged, under ids");
     }
+
+    #[test]
+    fn inner_lock_word_and_read_mostly_fields_occupy_distinct_cache_line_pairs() {
+        let dictionary = Dictionary::default();
+        let guard = dictionary.inner.read();
+        let lock_base = (&raw const dictionary.inner).addr();
+        let lock_size = std::mem::size_of_val(&dictionary.inner);
+        let inner_addr = (&raw const *guard).addr();
+        let inner_size = std::mem::size_of::<Inner>();
+        let integers_addr = (&raw const dictionary.integers_in_dictionary).addr();
+        assert!(std::mem::align_of::<Inner>() >= 128);
+        assert!(std::mem::align_of::<RwLock<Inner>>() >= 128);
+        assert_eq!(lock_base % 128, 0);
+        assert_eq!(inner_addr % 128, 0);
+        assert_eq!(lock_size % 128, 0);
+        assert_eq!(inner_size % 128, 0);
+        assert!(
+            lock_size >= inner_size + 128,
+            "lock word must occupy its own 128-byte block outside Inner"
+        );
+        assert!(
+            integers_addr < lock_base || integers_addr >= lock_base + lock_size,
+            "read-only dictionary flags must not share a cache-line pair with the lock word"
+        );
+    }
 }

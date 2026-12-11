@@ -222,6 +222,9 @@ pub(crate) struct PublicationBasis {
     ql_identity: Option<nrese_engine::AssertedIdentity>,
     pub(crate) ql_held: bool,
     pub(crate) generation: crate::support::Generation,
+    /// True when this publication carries no reasoning certificate, no QL assessment, and no
+    /// reasoner was ever registered on the store (`!generation.ever`).
+    pub(crate) bare_unreasoned: bool,
     dl_route: (bool, bool),
     dl_status: std::sync::Mutex<Option<crate::dl::DlStatus>>,
     upper: std::sync::Mutex<Option<crate::dl::bounds::Published>>,
@@ -1200,6 +1203,7 @@ impl StoreService {
                 .and_then(|basis| basis.ql.as_ref())
                 .is_some_and(|previous| !next.keys.is_disjoint(&previous.keys)),
         });
+        let bare_unreasoned = certificate.is_none() && ql.is_none() && !generation.ever;
         std::sync::Arc::new(PublicationBasis {
             id: BASIS.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             certificate,
@@ -1207,6 +1211,7 @@ impl StoreService {
             ql_identity,
             ql_held,
             generation,
+            bare_unreasoned,
             dl_route: (self.dl.active(), self.dl.user_rules()),
             dl_status: Default::default(),
             upper: Default::default(),
@@ -2421,6 +2426,7 @@ impl StoreService {
             snapshot: &snapshot,
         };
         prepared.announce_on(&snapshot);
+        let cache_enabled = self.settings.result_cache.is_some();
         if let Some(mode) = self.dl_mode(prepared, &base) {
             use crate::dl::query::{Outcome, Read};
             let mut context = Vec::new();
@@ -2431,7 +2437,7 @@ impl StoreService {
                 cancellation,
                 &memory,
                 mode,
-                Some(&mut context),
+                cache_enabled.then_some(&mut context),
             )? {
                 Outcome::Answers(answers, status, detail) => {
                     report(status, None);
@@ -2478,7 +2484,8 @@ impl StoreService {
                 self.certify_ql(ql.as_deref_mut(), prepared, &snapshot);
                 let ql = ql.as_deref();
                 let mut context = Vec::new();
-                let claim = self.status_outside_dl(prepared, ql, at, Some(&mut context));
+                let claim =
+                    self.status_outside_dl(prepared, ql, at, cache_enabled.then_some(&mut context));
                 withheld = withholds_report(prepared, &claim);
                 (context, move |kept| report(claim, kept))
             },
@@ -2491,6 +2498,51 @@ impl StoreService {
     /// mark among it, composed onto it); else [`Self::status_without_dl`], marked for the
     /// data `at` the answers were read from.
     fn status_outside_dl(
+        &self,
+        prepared: &PreparedQuery,
+        ql: Option<&nrese_sparql::ql::QlReport>,
+        at: Revision<'_>,
+        mut cache: Option<&mut Vec<u8>>,
+    ) -> Claim {
+        if ql.is_none()
+            && let Some(claim) = self.bare_query_claim(at, &mut cache)
+        {
+            return claim;
+        }
+        self.status_outside_dl_full(prepared, ql, at, cache)
+    }
+
+    /// Fast path of [`Self::status_outside_dl`] for a bare, unreasoned published snapshot with
+    /// no QL rewriting: verified against [`Self::status_outside_dl_full`] across real
+    /// publications, derived/withheld views, scopes, rules changes, and QL transitions in
+    /// `context_tests`.
+    fn bare_query_claim(
+        &self,
+        at: Revision<'_>,
+        cache: &mut Option<&mut Vec<u8>>,
+    ) -> Option<Claim> {
+        let snapshot = at.snapshot();
+        let basis = at.base();
+        let base_basis = PublicationBasis::of(basis)?;
+        if !base_basis.bare_unreasoned
+            || snapshot.shared_state().is_none()
+            || snapshot.len_in(ReadModel::Inferred) != 0
+        {
+            return None;
+        }
+        if !snapshot.same_version(basis)
+            && !PublicationBasis::of(snapshot).is_some_and(|b| b.bare_unreasoned)
+        {
+            return None;
+        }
+        if let Some(cache) = cache.as_deref_mut() {
+            cache.clear();
+            cache.extend_from_slice(&[0u8, b'N', 0u8]);
+        }
+        Some(Claim::bare_unreported())
+    }
+
+    fn status_outside_dl_full(
         &self,
         prepared: &PreparedQuery,
         ql: Option<&nrese_sparql::ql::QlReport>,
@@ -2689,7 +2741,7 @@ impl StoreService {
         status: impl FnOnce() -> Claim,
     ) -> StoreResult<()> {
         let mode = prepared.dl_answers().unwrap_or(self.config.dl.answers);
-        if !Certificate::route(at, &self.dl).0 || mode != crate::DlAnswers::Exact {
+        if mode != crate::DlAnswers::Exact || !Certificate::route(at, &self.dl).0 {
             return Ok(());
         }
         crate::dl::query::refuse_unless_complete(mode, &status(), Vec::new)
@@ -4440,9 +4492,12 @@ fn dl_context(mode: crate::DlAnswers, status: &nrese_sparql::Completeness) -> Ve
 /// a reader is told depends on it: [`status_for_its_reader`]).
 fn context_outside_dl(status: Option<&nrese_sparql::Completeness>, rewritten: bool) -> Vec<u8> {
     let Some(status) = status else {
-        return vec![u8::from(rewritten), b'N'];
+        let mut context = Vec::with_capacity(3);
+        context.extend_from_slice(&[u8::from(rewritten), b'N']);
+        return context;
     };
-    let mut context = vec![u8::from(rewritten), b'S'];
+    let mut context = Vec::with_capacity(3);
+    context.extend_from_slice(&[u8::from(rewritten), b'S']);
     status.write_cache_context(&mut context);
     context
 }
@@ -5416,6 +5471,591 @@ mod context_tests {
                 assert_ne!(a, b);
             }
         }
+    }
+
+    /// Running with the result cache off skips building the cache context without changing
+    /// either the reported claim or the bytes written; with the cache on, the context fits
+    /// the trailing consistency tag without reallocating.
+    #[test]
+    fn skipping_cache_context_when_cache_is_off_preserves_claim_and_answers() {
+        use super::{StoreConfig, StoreService};
+        use crate::{BulkLoadRequest, CancellationToken, GraphTarget, SparqlQueryRequest};
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let file = dir.path().join("data.nt");
+        std::fs::write(
+            &file,
+            "<http://example.org/s> <http://example.org/p> <http://example.org/o> .\n",
+        )
+        .expect("write");
+        let load = || BulkLoadRequest {
+            files: vec![file.clone()],
+            replace: false,
+            graph: GraphTarget::DefaultGraph,
+            invalid: None,
+        };
+        let request = SparqlQueryRequest::all(
+            "SELECT ?o WHERE { <http://example.org/s> <http://example.org/p> ?o }",
+        );
+
+        let uncached = StoreService::new(StoreConfig {
+            query_cache_bytes: 0,
+            ..StoreConfig::in_memory()
+        })
+        .expect("store");
+        uncached.bulk_load(&load()).expect("load");
+        let prepared_off = uncached.prepare_query(&request).expect("valid query");
+
+        let cached = StoreService::new(StoreConfig {
+            query_cache_bytes: 1024 * 1024,
+            ..StoreConfig::in_memory()
+        })
+        .expect("store");
+        cached.bulk_load(&load()).expect("load");
+        let prepared_on = cached.prepare_query(&request).expect("valid query");
+
+        let mut out_off = Vec::new();
+        let mut claim_off = None;
+        uncached
+            .run_query_reporting(
+                &prepared_off,
+                &CancellationToken::new(),
+                &mut out_off,
+                |c, _| {
+                    claim_off = c;
+                    None
+                },
+            )
+            .expect("run uncached");
+
+        let mut out_on = Vec::new();
+        let mut claim_on = None;
+        cached
+            .run_query_reporting(
+                &prepared_on,
+                &CancellationToken::new(),
+                &mut out_on,
+                |c, _| {
+                    claim_on = c;
+                    None
+                },
+            )
+            .expect("run cached");
+
+        let mut out_hit = Vec::new();
+        let mut claim_hit = None;
+        cached
+            .run_query_reporting(
+                &prepared_on,
+                &CancellationToken::new(),
+                &mut out_hit,
+                |c, _| {
+                    claim_hit = c;
+                    None
+                },
+            )
+            .expect("run cached hit");
+
+        assert_eq!(out_off, out_on);
+        assert_eq!(out_on, out_hit);
+        assert_eq!(claim_off, claim_on);
+        assert_eq!(claim_on, claim_hit);
+        assert!(context_outside_dl(None, false).capacity() >= 3);
+    }
+
+    #[test]
+    fn bare_query_claim_matches_full_assess_across_real_publications() {
+        use super::StoreService;
+        use crate::dl::query::Revision;
+        use crate::{
+            CancellationToken, QlRewritingMode, ReadModel, SparqlQueryRequest, StoreConfig,
+            StoreError,
+        };
+        use nrese_engine::{EncodedTriple, InferredMask};
+        use nrese_reasoner::rulesets::Ruleset;
+        use nrese_sparql::{GraphAccess, QueryEvaluationError};
+        use std::sync::Arc;
+
+        let prefixes = "PREFIX : <http://example.org/> \
+            PREFIX owl: <http://www.w3.org/2002/07/owl#> \
+            PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#> ";
+        let seed_data = format!(
+            "{prefixes} INSERT DATA {{ \
+                :Dog rdfs:subClassOf :Animal . \
+                :rex a :Dog . \
+                GRAPH <urn:g1> {{ :cat a :Dog . :ann :worksFor :acme . }} \
+                GRAPH <urn:g2> {{ :bird a :Dog . }} \
+            }}"
+        );
+        let ql_data = format!(
+            "{prefixes} INSERT DATA {{ \
+                :Employee rdfs:subClassOf [ a owl:Restriction ; \
+                    owl:onProperty :worksFor ; owl:someValuesFrom :Organisation ] . \
+                :ann a :Employee . \
+                GRAPH <urn:g1> {{ :bob a :Employee . }} \
+            }}"
+        );
+
+        let budget = Arc::new(nrese_exec::Budget::unlimited());
+        let envelope = nrese_exec::Envelope::unlimited();
+        let cancel = CancellationToken::new();
+
+        let make_bare = |populate: bool| {
+            let store = StoreService::new(StoreConfig::in_memory()).expect("bare store");
+            if populate {
+                store.update_str_ungated(&seed_data).expect("seed");
+            }
+            store
+        };
+
+        // Real store across a full rules-change lifecycle: bare -> OWL 2 RL -> rules cleared.
+        let rules_lifecycle = make_bare(true);
+
+        // Real quarantined store (disjointness clash under OWL 2 RL).
+        let (quarantined_store, _pipeline) =
+            super::certificate_lifecycle_tests::certificate_record_tests::quarantined(
+                StoreConfig::in_memory(),
+            );
+        assert!(quarantined_store.is_quarantined());
+
+        // Real OWL 2 QL rewriting store producing real QlReport transitions.
+        let ql_store = StoreService::new(StoreConfig {
+            ql_rewriting: QlRewritingMode::On,
+            ..StoreConfig::in_memory()
+        })
+        .expect("ql store");
+        ql_store.update_str_ungated(&ql_data).expect("ql seed");
+        ql_store
+            .rematerialise(Ruleset::Owl2Rl)
+            .expect("ql rematerialise");
+        ql_store.use_reasoning_rules(Some(Ruleset::Owl2Rl.into()));
+        let ql_snap = ql_store.engine.snapshot();
+        let ql_opts = nrese_sparql::QueryOptions {
+            ql: super::Certificate::for_rows(&ql_snap).and_then(|c| c.ql.clone()),
+            ..Default::default()
+        };
+        let ql_rewrite_prepared = ql_store
+            .prepare_query(&SparqlQueryRequest::all(format!(
+                "{prefixes} SELECT ?x WHERE {{ ?x :worksFor ?y }}"
+            )))
+            .expect("ql rewrite query parses");
+        let (ql_rewritten_query, ql_rewrite_report) =
+            nrese_sparql::prepare_ql_query(&ql_snap, ql_rewrite_prepared.query(), &ql_opts)
+                .expect("ql rewrite prepare");
+        let ql_rewrite_report = ql_rewrite_report.expect("real QL report");
+        assert!(
+            matches!(ql_rewritten_query, std::borrow::Cow::Owned(_))
+                && ql_rewrite_report.patterns > 0,
+            "setup: QL query must trigger a real rewrite transition"
+        );
+        let ql_plain_prepared = ql_store
+            .prepare_query(&SparqlQueryRequest::all(format!(
+                "{prefixes} SELECT ?x WHERE {{ ?x a :Employee }}"
+            )))
+            .expect("ql plain query parses");
+        let (_, ql_plain_report) =
+            nrese_sparql::prepare_ql_query(&ql_snap, ql_plain_prepared.query(), &ql_opts)
+                .expect("ql plain prepare");
+        let ql_plain_report = ql_plain_report.expect("real QL plain report");
+        assert_eq!(ql_plain_report.patterns, 0);
+
+        // Real DL-mode store.
+        let dl_store = make_bare(true);
+        dl_store.use_dl(true, false);
+
+        let bare_empty = make_bare(false);
+        let bare_populated = make_bare(true);
+
+        let accesses: Vec<(&str, Option<GraphAccess>)> = vec![
+            ("unrestricted", None),
+            (
+                "g1-no-inf",
+                Some(GraphAccess {
+                    graphs: vec!["urn:g1".to_owned()],
+                    prefixes: Vec::new(),
+                    default_graph: false,
+                    inferred: false,
+                    inferred_by_support: false,
+                    excluded: Vec::new(),
+                    excluded_prefixes: Vec::new(),
+                    service: false,
+                }),
+            ),
+            (
+                "g1-with-inf",
+                Some(GraphAccess {
+                    graphs: vec!["urn:g1".to_owned()],
+                    prefixes: Vec::new(),
+                    default_graph: true,
+                    inferred: true,
+                    inferred_by_support: false,
+                    excluded: Vec::new(),
+                    excluded_prefixes: Vec::new(),
+                    service: false,
+                }),
+            ),
+            (
+                "g1-by-support",
+                Some(GraphAccess {
+                    graphs: vec!["urn:g1".to_owned()],
+                    prefixes: Vec::new(),
+                    default_graph: false,
+                    inferred: true,
+                    inferred_by_support: true,
+                    excluded: Vec::new(),
+                    excluded_prefixes: Vec::new(),
+                    service: false,
+                }),
+            ),
+        ];
+
+        let models: [Option<ReadModel>; 4] = [
+            None,
+            Some(ReadModel::Materialised),
+            Some(ReadModel::Asserted),
+            Some(ReadModel::Inferred),
+        ];
+
+        let queries: [(&str, &str, bool); 4] = [
+            (
+                "monotone",
+                "SELECT ?x WHERE { ?x a <http://example.org/Animal> }",
+                false,
+            ),
+            (
+                "negated",
+                "SELECT ?x WHERE { ?x a <http://example.org/Dog> FILTER NOT EXISTS { ?x a <http://example.org/Pet> } }",
+                false,
+            ),
+            (
+                "scoped-from-g1",
+                "SELECT ?x FROM <urn:g1> WHERE { ?x a <http://example.org/Dog> }",
+                true,
+            ),
+            (
+                "ql-existential",
+                "SELECT ?x WHERE { ?x <http://example.org/worksFor> ?y }",
+                false,
+            ),
+        ];
+
+        let mut total_checked = 0usize;
+        let mut fast_hits = 0usize;
+        let mut fast_bypasses = 0usize;
+        let mut scoped_refusals = 0usize;
+        let mut not_rematerialised_refusals = 0usize;
+        let mut support_restricted_views = 0usize;
+
+        let mut check_publication =
+            |pub_name: &str,
+             store: &StoreService,
+             base: &nrese_engine::Snapshot,
+             bare_committed: bool,
+             ql_reports: &[Option<&nrese_sparql::ql::QlReport>]| {
+                // Build real derived/withheld/masked/addition/pending snapshots for this publication.
+                let withheld = base
+                    .with_inferred_only(&[], false, &budget)
+                    .expect("withheld view");
+                let restricted_vouched = base
+                    .with_inferred_only(&[], true, &budget)
+                    .expect("restricted vouched view");
+                let mask = InferredMask::hiding(base, &[], &budget).expect("mask");
+                let masked_withheld = base
+                    .with_inferred_mask(&mask, false, &budget)
+                    .expect("masked view")
+                    .expect("matching layout");
+                let (pending, added) = {
+                    let mut tx = store.engine.transaction();
+                    let s_node =
+                        nrese_rdf::NamedNodeRef::new_unchecked("http://example.org/added_s");
+                    let p_node =
+                        nrese_rdf::NamedNodeRef::new_unchecked("http://example.org/added_p");
+                    let o_node =
+                        nrese_rdf::NamedNodeRef::new_unchecked("http://example.org/added_o");
+                    let s = tx.intern(s_node.into());
+                    let p = tx.intern(p_node.into());
+                    let o = tx.intern(o_node.into());
+                    tx.insert(nrese_rdf::QuadRef::new(
+                        s_node,
+                        p_node,
+                        o_node,
+                        nrese_rdf::GraphNameRef::DefaultGraph,
+                    ));
+                    let extra = EncodedTriple {
+                        subject: s,
+                        predicate: p,
+                        object: o,
+                    }
+                    .in_default_graph();
+                    let pending = tx.pending_snapshot();
+                    drop(tx);
+                    (pending, base.with_inferred_added(&[extra]))
+                };
+
+                for (q_name, q_text, scoped) in queries {
+                    let valid_models: &[Option<ReadModel>] = if scoped {
+                        &[None, Some(ReadModel::Materialised)]
+                    } else {
+                        &models
+                    };
+                    for &model in valid_models {
+                        for (acc_name, access) in &accesses {
+                            let mut req = SparqlQueryRequest::all(q_text);
+                            req.read_model = model;
+                            req.scope = crate::ReadScope::of(access.clone().map(Arc::new));
+                            req.inference_scope_dataset = scoped;
+                            let prepared = store
+                                .prepare_query(&req)
+                                .expect("every matrix query parses");
+
+                            // Real view through `StoreService::query_view` (support-restricted / scoped).
+                            let real_view = match store
+                                .query_view(base, &prepared, &envelope, &cancel)
+                            {
+                                Ok(v) => {
+                                    if !v.same_version(base) {
+                                        support_restricted_views += 1;
+                                    }
+                                    Some(v)
+                                }
+                                Err(StoreError::SparqlEvaluation(
+                                    QueryEvaluationError::ScopedInferenceUnavailable(_),
+                                )) => {
+                                    scoped_refusals += 1;
+                                    None
+                                }
+                                Err(StoreError::NotRematerialised { .. }) => {
+                                    not_rematerialised_refusals += 1;
+                                    None
+                                }
+                                Err(other) => {
+                                    panic!(
+                                        "{pub_name}/{q_name}/{model:?}/{acc_name}: unexpected query_view error: {other:?}"
+                                    );
+                                }
+                            };
+
+                            let mut revisions: Vec<(&str, Revision<'_>, bool)> = vec![
+                                ("committed", Revision::Committed(base), bare_committed),
+                                (
+                                    "withheld",
+                                    Revision::View {
+                                        base,
+                                        snapshot: &withheld,
+                                    },
+                                    false,
+                                ),
+                                (
+                                    "restricted-vouched",
+                                    Revision::View {
+                                        base,
+                                        snapshot: &restricted_vouched,
+                                    },
+                                    bare_committed,
+                                ),
+                                (
+                                    "masked-withheld",
+                                    Revision::View {
+                                        base,
+                                        snapshot: &masked_withheld,
+                                    },
+                                    false,
+                                ),
+                                (
+                                    "addition",
+                                    Revision::View {
+                                        base,
+                                        snapshot: &added,
+                                    },
+                                    false,
+                                ),
+                                (
+                                    "pending-no-del",
+                                    Revision::Pending {
+                                        base,
+                                        snapshot: &pending,
+                                        deletes: false,
+                                        keeps_record: true,
+                                    },
+                                    false,
+                                ),
+                                (
+                                    "pending-del",
+                                    Revision::Pending {
+                                        base,
+                                        snapshot: &pending,
+                                        deletes: true,
+                                        keeps_record: false,
+                                    },
+                                    false,
+                                ),
+                            ];
+                            if let Some(ref view) = real_view {
+                                revisions.push((
+                                    "query-view",
+                                    Revision::View {
+                                        base,
+                                        snapshot: view,
+                                    },
+                                    bare_committed && view.same_version(base),
+                                ));
+                            }
+
+                            for (rev_name, rev, expect_fast_when_no_ql) in revisions {
+                                for &ql in ql_reports {
+                                    let label = format!(
+                                        "{pub_name}/{q_name}/{model:?}/{acc_name}/{rev_name}/ql={}",
+                                        ql.is_some()
+                                    );
+
+                                    // Cache ON: compare Claim, into_report(), and cache context bytes.
+                                    let mut ctx_fast = Vec::new();
+                                    let mut ctx_full = Vec::new();
+                                    let claim_fast = store.status_outside_dl(
+                                        &prepared,
+                                        ql,
+                                        rev,
+                                        Some(&mut ctx_fast),
+                                    );
+                                    let claim_full = store.status_outside_dl_full(
+                                        &prepared,
+                                        ql,
+                                        rev,
+                                        Some(&mut ctx_full),
+                                    );
+                                    assert_eq!(claim_fast, claim_full, "claim mismatch: {label}");
+                                    assert_eq!(
+                                        claim_fast.clone().into_report(),
+                                        claim_full.clone().into_report(),
+                                        "report mismatch: {label}"
+                                    );
+                                    assert_eq!(
+                                        ctx_fast, ctx_full,
+                                        "cache context mismatch: {label}"
+                                    );
+
+                                    // Cache OFF: compare Claim and into_report().
+                                    let off_fast =
+                                        store.status_outside_dl(&prepared, ql, rev, None);
+                                    let off_full =
+                                        store.status_outside_dl_full(&prepared, ql, rev, None);
+                                    assert_eq!(
+                                        off_fast, off_full,
+                                        "cache-off claim mismatch: {label}"
+                                    );
+                                    assert_eq!(
+                                        off_fast.into_report(),
+                                        off_full.into_report(),
+                                        "cache-off report mismatch: {label}"
+                                    );
+
+                                    // Verify fast path actually fires on bare publications and bypasses otherwise.
+                                    let mut probe_ctx = None;
+                                    let hit = ql.is_none()
+                                        && store.bare_query_claim(rev, &mut probe_ctx).is_some();
+                                    let expect_hit = ql.is_none() && expect_fast_when_no_ql;
+                                    assert_eq!(
+                                        hit, expect_hit,
+                                        "fast-path dispatch mismatch: {label}"
+                                    );
+                                    if hit {
+                                        fast_hits += 1;
+                                    } else {
+                                        fast_bypasses += 1;
+                                    }
+                                    total_checked += 1;
+                                }
+                            }
+                        }
+                    }
+                }
+            };
+
+        check_publication(
+            "bare-empty",
+            &bare_empty,
+            &bare_empty.engine.snapshot(),
+            true,
+            &[None],
+        );
+        check_publication(
+            "bare-populated",
+            &bare_populated,
+            &bare_populated.engine.snapshot(),
+            true,
+            &[None],
+        );
+
+        // Live rules-change transitions on one store: bare -> active OWL 2 RL -> rules cleared.
+        check_publication(
+            "rules-before",
+            &rules_lifecycle,
+            &rules_lifecycle.engine.snapshot(),
+            true,
+            &[None],
+        );
+        rules_lifecycle.use_reasoning_rules(Some(Ruleset::Owl2Rl.into()));
+        rules_lifecycle
+            .rematerialise(Ruleset::Owl2Rl)
+            .expect("rematerialise RL");
+        check_publication(
+            "rules-active",
+            &rules_lifecycle,
+            &rules_lifecycle.engine.snapshot(),
+            false,
+            &[None],
+        );
+        rules_lifecycle.use_reasoning_rules(None);
+        check_publication(
+            "rules-cleared",
+            &rules_lifecycle,
+            &rules_lifecycle.engine.snapshot(),
+            false,
+            &[None],
+        );
+
+        check_publication(
+            "quarantined",
+            &quarantined_store,
+            &quarantined_store.engine.snapshot(),
+            false,
+            &[None],
+        );
+        check_publication(
+            "ql-rewriting",
+            &ql_store,
+            &ql_store.engine.snapshot(),
+            false,
+            &[None, Some(&ql_plain_report), Some(&ql_rewrite_report)],
+        );
+        check_publication(
+            "dl-mode",
+            &dl_store,
+            &dl_store.engine.snapshot(),
+            true,
+            &[None],
+        );
+
+        assert!(
+            total_checked > 1500,
+            "expected >1500 generated cases, got {total_checked}"
+        );
+        assert!(
+            fast_hits > 100,
+            "expected bare fast-path hits, got {fast_hits}"
+        );
+        assert!(
+            fast_bypasses > 1000,
+            "expected bare fast-path bypasses, got {fast_bypasses}"
+        );
+        assert!(
+            support_restricted_views > 0,
+            "expected real support-restricted views from query_view"
+        );
+        assert!(
+            scoped_refusals > 0 || not_rematerialised_refusals > 0,
+            "expected scoped/unrematerialised refusals after clearing rules"
+        );
     }
 }
 

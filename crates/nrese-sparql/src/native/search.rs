@@ -250,12 +250,18 @@ fn luc(triple: &TriplePattern) -> Option<&str> {
 /// The searches among `triples` and the other triple patterns; `None` if there is no
 /// search.
 pub(super) fn split(triples: &[TriplePattern]) -> Option<(Vec<Search>, Vec<TriplePattern>)> {
+    if !triples
+        .iter()
+        .any(|t| is_jena(t) || bds_search(t).is_some())
+    {
+        return None;
+    }
     let (mut searches, triples) = match jena(triples) {
-        Some((searches, rest)) => (searches, rest),
-        None => (Vec::new(), triples.to_vec()),
+        Some((searches, rest)) => (searches, std::borrow::Cow::Owned(rest)),
+        None => (Vec::new(), std::borrow::Cow::Borrowed(triples)),
     };
     let jena_searches = searches.len();
-    for triple in &triples {
+    for triple in triples.iter() {
         if let Some((matched, text)) = bds_search(triple) {
             searches.push(Search::new(matched, text.value().to_owned()));
         }
@@ -264,7 +270,7 @@ pub(super) fn split(triples: &[TriplePattern]) -> Option<(Vec<Search>, Vec<Tripl
         return None;
     }
     let mut rest = Vec::new();
-    for triple in &triples {
+    for triple in triples.iter() {
         let search = subject_variable(&triple.subject).and_then(|v| {
             searches[jena_searches..]
                 .iter_mut()

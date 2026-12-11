@@ -214,3 +214,56 @@ fn an_exists_the_rule_leaves_out_is_one_evaluation_joins() {
         "as written beside an open triple term"
     );
 }
+
+#[test]
+fn split_returns_none_for_plain_bgp_and_preserves_search_vocabularies() {
+    use nrese_sparql_syntax::{Query, algebra::GraphPattern};
+
+    let bgp = |sparql: &str| {
+        let Query::Select { pattern, .. } = crate::compat::parse_query(sparql, None).unwrap()
+        else {
+            panic!("expected SELECT");
+        };
+        let GraphPattern::Project { inner, .. } = pattern else {
+            panic!("expected Project");
+        };
+        let GraphPattern::Bgp { patterns } = *inner else {
+            panic!("expected Bgp");
+        };
+        patterns
+    };
+
+    assert!(split(&bgp("SELECT ?n WHERE { <http://e/u1> <http://e/name> ?n }")).is_none());
+    assert!(
+        split(&bgp(
+            "SELECT ?u ?t WHERE { <http://e/p1> <http://e/author> ?u ; <http://e/tag> ?t }"
+        ))
+        .is_none()
+    );
+    // A bds:relevance without bds:search is not a search.
+    assert!(
+        split(&bgp("PREFIX bds: <http://www.bigdata.com/rdf/search#> \
+             SELECT ?o ?s WHERE { ?o bds:relevance ?s }"))
+        .is_none()
+    );
+    let (bds_searches, bds_rest) = split(&bgp(
+        "PREFIX bds: <http://www.bigdata.com/rdf/search#> \
+         SELECT ?s ?o ?r WHERE { ?o bds:search \"bridge\" ; bds:relevance ?r . ?s <http://e/l> ?o }",
+    ))
+    .expect("bds search");
+    assert_eq!(bds_searches.len(), 1);
+    assert_eq!(bds_rest.len(), 1);
+
+    let (jena_searches, jena_rest) = split(&bgp("PREFIX text: <http://jena.apache.org/text#> \
+         SELECT ?s WHERE { ?s text:query \"bridge\" }"))
+    .expect("jena search");
+    assert_eq!(jena_searches.len(), 1);
+    assert_eq!(jena_rest.len(), 1);
+
+    let (luc_searches, luc_rest) =
+        split(&bgp("PREFIX luc: <http://www.ontotext.com/owlim/lucene#> \
+         SELECT ?s ?r WHERE { ?s luc:anyIndex \"bridge\" ; luc:score ?r }"))
+        .expect("luc search");
+    assert_eq!(luc_searches.len(), 1);
+    assert_eq!(luc_rest.len(), 1);
+}

@@ -3309,6 +3309,34 @@ impl<'a> Context<'a> {
             result = self.filter_bound(result, filters)?;
             return self.bgp_from(result, &rest, filters);
         }
+        // Fast path for a single-triple BGP with no hints, filters, limit, trace, or cache:
+        // scans directly without allocating join-planning vectors (`scans`, `ranged`, `counts`,
+        // `planned`, `links`, `plan`, `given`).
+        if triples.len() == 1
+            && hints.is_empty()
+            && filters.is_empty()
+            && limit.is_none()
+            && self.trace.is_none()
+            && self.cache.is_none()
+        {
+            return match self.scan_pattern(&triples[0]) {
+                Some(scan) => self.scan(&scan, None),
+                None => {
+                    let mut vars = Vec::new();
+                    for v in triple_variables(&triples[0]) {
+                        if !vars.contains(&v) {
+                            vars.push(v);
+                        }
+                    }
+                    let width = vars.len();
+                    Ok(Solutions {
+                        vars,
+                        table: IdTable::new(width),
+                        ordered: false,
+                    })
+                }
+            };
+        }
         let mut scans = Vec::with_capacity(triples.len());
         for triple in triples {
             match self.scan_pattern(triple) {
@@ -4985,19 +5013,28 @@ impl<'a> Context<'a> {
         let pattern = scan.quad_pattern();
         let permutation = scan.permutation_for(sort_var);
         let vars = scan.vars();
-        let columns_of: Vec<Vec<usize>> = vars
-            .iter()
-            .map(|v| (0..4).filter(|&i| scan.slots[i].is_var(v)).collect())
-            .collect();
         let merged = scan.merged();
         // One run, no deletions, nothing to merge: whole columns, decoded a block at a time.
         if !merged && !scan.repeats_variable() {
-            let components: Vec<usize> = columns_of.iter().map(|positions| positions[0]).collect();
+            let mut components = [0usize; 4];
+            let mut n_components = 0usize;
+            for i in 0..4 {
+                if matches!(scan.slots[i], Slot::Var(_)) {
+                    components[n_components] = i;
+                    n_components += 1;
+                }
+            }
             // Charged before they are decoded ([`Snapshot::scan_columns_in`]): the table
             // takes over their charge.
             if let Some(columns) = self
                 .snapshot
-                .scan_columns_in(self.model, &pattern, permutation, &components, &self.budget)
+                .scan_columns_in(
+                    self.model,
+                    &pattern,
+                    permutation,
+                    &components[..n_components],
+                    &self.budget,
+                )
                 .map_err(QueryEvaluationError::MemoryLimit)?
             {
                 #[cfg(test)]
@@ -5007,7 +5044,7 @@ impl<'a> Context<'a> {
                     let rows = exact_count(self.snapshot.count_in(self.model, &pattern))? as usize;
                     let table = IdTable::from_rows(0, std::iter::repeat_n(&[][..], rows));
                     return self.produced(Solutions {
-                        vars: vars.clone(),
+                        vars,
                         table: table.assume_sorted_by(sorted),
                         ordered: false,
                     });
@@ -5016,7 +5053,7 @@ impl<'a> Context<'a> {
                 return self.holding(
                     held,
                     Solutions {
-                        vars: vars.clone(),
+                        vars,
                         table: IdTable::from_columns(columns).assume_sorted_by(sorted),
                         ordered: false,
                     },
@@ -5026,6 +5063,10 @@ impl<'a> Context<'a> {
         if vars.is_empty() {
             return self.scan_without_columns(scan, permutation);
         }
+        let columns_of: Vec<Vec<usize>> = vars
+            .iter()
+            .map(|v| (0..4).filter(|&i| scan.slots[i].is_var(v)).collect())
+            .collect();
         // Rows known only as they are read: each column charged before it grows.
         let mut columns = scan_columns::Columns::new(&self.budget, vars.len());
         let mut row = vec![0u64; vars.len()];
@@ -5828,6 +5869,10 @@ impl<'a> Context<'a> {
     /// charged before it is made, however many the query names. The result keeps the
     /// charge, of exactly its bytes.
     fn project(&self, solutions: Solutions, variables: &[Variable]) -> NativeResult<Solutions> {
+        if solutions.vars == variables {
+            self.check()?;
+            return Ok(solutions);
+        }
         // The input's columns that move: the first named by each variable, each once.
         let mut moved: Vec<usize> = variables
             .iter()
@@ -8080,18 +8125,19 @@ impl ScanPattern {
     }
 
     fn repeats_variable(&self) -> bool {
-        let mut names: Vec<&Variable> = self
-            .slots
-            .iter()
-            .filter_map(|s| match s {
-                Slot::Var(v) => Some(v),
-                Slot::Const(_) | Slot::Merged => None,
-            })
-            .collect();
-        let before = names.len();
-        names.sort_by_key(|v| v.as_str());
-        names.dedup();
-        names.len() != before
+        for i in 0..self.slots.len() {
+            let Slot::Var(a) = &self.slots[i] else {
+                continue;
+            };
+            for slot in &self.slots[i + 1..] {
+                if let Slot::Var(b) = slot
+                    && a == b
+                {
+                    return true;
+                }
+            }
+        }
+        false
     }
 
     /// A permutation whose free part starts with `sort_var`, if one exists; any usable one
