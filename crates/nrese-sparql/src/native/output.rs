@@ -84,6 +84,9 @@ fn escaped(s: &str, out: &mut Vec<u8>) {
 }
 
 /// Formatted JSON object keys (`"var":`), packed on the stack for typical projections.
+// Kept unboxed on the stack for one `DirectResults::write` call (296 bytes total; 288-byte
+// `Inline` vs 48-byte `Heap`) so small JSON queries avoid a heap allocation.
+#[allow(clippy::large_enum_variant)]
 enum JsonKeys {
     Empty,
     Inline {

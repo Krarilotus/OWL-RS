@@ -5479,9 +5479,7 @@ mod context_tests {
     #[test]
     fn skipping_cache_context_when_cache_is_off_preserves_claim_and_answers() {
         use super::{StoreConfig, StoreService};
-        use crate::{
-            BulkLoadRequest, CancellationToken, GraphTarget, PreparedQuery, SparqlQueryRequest,
-        };
+        use crate::{BulkLoadRequest, CancellationToken, GraphTarget, SparqlQueryRequest};
 
         let dir = tempfile::tempdir().expect("tempdir");
         let file = dir.path().join("data.nt");
@@ -5499,7 +5497,6 @@ mod context_tests {
         let request = SparqlQueryRequest::all(
             "SELECT ?o WHERE { <http://example.org/s> <http://example.org/p> ?o }",
         );
-        let prepared = PreparedQuery::parse(&request).expect("valid query");
 
         let uncached = StoreService::new(StoreConfig {
             query_cache_bytes: 0,
@@ -5507,6 +5504,7 @@ mod context_tests {
         })
         .expect("store");
         uncached.bulk_load(&load()).expect("load");
+        let prepared_off = uncached.prepare_query(&request).expect("valid query");
 
         let cached = StoreService::new(StoreConfig {
             query_cache_bytes: 1024 * 1024,
@@ -5514,12 +5512,13 @@ mod context_tests {
         })
         .expect("store");
         cached.bulk_load(&load()).expect("load");
+        let prepared_on = cached.prepare_query(&request).expect("valid query");
 
         let mut out_off = Vec::new();
         let mut claim_off = None;
         uncached
             .run_query_reporting(
-                &prepared,
+                &prepared_off,
                 &CancellationToken::new(),
                 &mut out_off,
                 |c, _| {
@@ -5532,17 +5531,22 @@ mod context_tests {
         let mut out_on = Vec::new();
         let mut claim_on = None;
         cached
-            .run_query_reporting(&prepared, &CancellationToken::new(), &mut out_on, |c, _| {
-                claim_on = c;
-                None
-            })
+            .run_query_reporting(
+                &prepared_on,
+                &CancellationToken::new(),
+                &mut out_on,
+                |c, _| {
+                    claim_on = c;
+                    None
+                },
+            )
             .expect("run cached");
 
         let mut out_hit = Vec::new();
         let mut claim_hit = None;
         cached
             .run_query_reporting(
-                &prepared,
+                &prepared_on,
                 &CancellationToken::new(),
                 &mut out_hit,
                 |c, _| {
@@ -5564,8 +5568,8 @@ mod context_tests {
         use super::StoreService;
         use crate::dl::query::Revision;
         use crate::{
-            CancellationToken, PreparedQuery, QlRewritingMode, ReadModel, SparqlQueryRequest,
-            StoreConfig, StoreError,
+            CancellationToken, QlRewritingMode, ReadModel, SparqlQueryRequest, StoreConfig,
+            StoreError,
         };
         use nrese_engine::{EncodedTriple, InferredMask};
         use nrese_reasoner::rulesets::Ruleset;
@@ -5630,10 +5634,11 @@ mod context_tests {
             ql: super::Certificate::for_rows(&ql_snap).and_then(|c| c.ql.clone()),
             ..Default::default()
         };
-        let ql_rewrite_prepared = PreparedQuery::parse(&SparqlQueryRequest::all(format!(
-            "{prefixes} SELECT ?x WHERE {{ ?x :worksFor ?y }}"
-        )))
-        .expect("ql rewrite query parses");
+        let ql_rewrite_prepared = ql_store
+            .prepare_query(&SparqlQueryRequest::all(format!(
+                "{prefixes} SELECT ?x WHERE {{ ?x :worksFor ?y }}"
+            )))
+            .expect("ql rewrite query parses");
         let (ql_rewritten_query, ql_rewrite_report) =
             nrese_sparql::prepare_ql_query(&ql_snap, ql_rewrite_prepared.query(), &ql_opts)
                 .expect("ql rewrite prepare");
@@ -5643,10 +5648,11 @@ mod context_tests {
                 && ql_rewrite_report.patterns > 0,
             "setup: QL query must trigger a real rewrite transition"
         );
-        let ql_plain_prepared = PreparedQuery::parse(&SparqlQueryRequest::all(format!(
-            "{prefixes} SELECT ?x WHERE {{ ?x a :Employee }}"
-        )))
-        .expect("ql plain query parses");
+        let ql_plain_prepared = ql_store
+            .prepare_query(&SparqlQueryRequest::all(format!(
+                "{prefixes} SELECT ?x WHERE {{ ?x a :Employee }}"
+            )))
+            .expect("ql plain query parses");
         let (_, ql_plain_report) =
             nrese_sparql::prepare_ql_query(&ql_snap, ql_plain_prepared.query(), &ql_opts)
                 .expect("ql plain prepare");
@@ -5798,8 +5804,9 @@ mod context_tests {
                             req.read_model = model;
                             req.scope = crate::ReadScope::of(access.clone().map(Arc::new));
                             req.inference_scope_dataset = scoped;
-                            let prepared =
-                                PreparedQuery::parse(&req).expect("every matrix query parses");
+                            let prepared = store
+                                .prepare_query(&req)
+                                .expect("every matrix query parses");
 
                             // Real view through `StoreService::query_view` (support-restricted / scoped).
                             let real_view = match store
