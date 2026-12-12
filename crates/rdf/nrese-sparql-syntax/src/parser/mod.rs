@@ -148,17 +148,37 @@ impl SparqlParser {
     }
 
     pub fn parse_query(&self, text: &str) -> Result<Query, SparqlSyntaxError> {
-        let query = self.parse_with_names(text, |p| p.query())?;
+        self.parse_query_noting_having(text).map(|(query, _)| query)
+    }
+
+    /// [`Self::parse_query`], and whether the text has a `HAVING` (in a subquery or an
+    /// `EXISTS` too): what reads one need not look for one otherwise.
+    pub fn parse_query_noting_having(
+        &self,
+        text: &str,
+    ) -> Result<(Query, bool), SparqlSyntaxError> {
+        let (query, having) = self.parse_with_names(text, |p| Ok((p.query()?, p.having)))?;
         let (Query::Select { pattern, .. }
         | Query::Construct { pattern, .. }
         | Query::Describe { pattern, .. }
         | Query::Ask { pattern, .. }) = &query;
         self.within_nesting([pattern])?;
-        Ok(query)
+        Ok((query, having))
     }
 
     pub fn parse_update(&self, text: &str) -> Result<Update, SparqlSyntaxError> {
-        let update = self.parse_with_names(text, |p| p.update())?;
+        self.parse_update_noting_having(text)
+            .map(|(update, _)| update)
+    }
+
+    /// [`Self::parse_update`], and whether the text has a `HAVING` (in a subquery or an
+    /// `EXISTS` of any of its `WHERE` clauses): what reads one need not look for one
+    /// otherwise.
+    pub fn parse_update_noting_having(
+        &self,
+        text: &str,
+    ) -> Result<(Update, bool), SparqlSyntaxError> {
+        let (update, having) = self.parse_with_names(text, |p| Ok((p.update()?, p.having)))?;
         self.within_nesting(
             update
                 .operations
@@ -168,7 +188,7 @@ impl SparqlParser {
                     _ => None,
                 }),
         )?;
-        Ok(update)
+        Ok((update, having))
     }
 
     /// The algebra the text built nests no deeper than the limit (ADR-0012): the passes
@@ -182,13 +202,7 @@ impl SparqlParser {
         for pattern in patterns {
             let depth = pattern.depth();
             if depth > self.max_nesting {
-                return Err(SparqlSyntaxError::new(
-                    format!(
-                        "nested deeper than {} levels: its operators nest {depth} deep",
-                        self.max_nesting
-                    ),
-                    None,
-                ));
+                return Err(SparqlSyntaxError::nested(self.max_nesting, depth));
             }
         }
         Ok(())
@@ -266,15 +280,33 @@ pub struct TextPosition {
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub struct SparqlSyntaxError {
     message: String,
-    location: Option<TextPosition>,
+    place: Place,
     refused: Option<Refused>,
 }
+
+/// Where an error stands in the text. A `HAVING` refused for its aliases
+/// ([`SparqlSyntaxError::aliases_nested`]) stands nowhere in it, as its text is flat; that it
+/// is one is kept in the tag, so the error is no larger for it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Place {
+    Nowhere,
+    At(TextPosition),
+    AliasesNested,
+}
+
+// Every `Result` the parser returns is at least this large: an error that keeps the size it
+// had before a `HAVING`'s aliases could be refused.
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(
+    size_of::<SparqlSyntaxError>() <= 72,
+    "SparqlSyntaxError grew, and every parse result with it"
+);
 
 impl SparqlSyntaxError {
     pub(crate) fn new(message: impl Into<String>, location: Option<TextPosition>) -> Self {
         Self {
             message: message.into(),
-            location,
+            place: location.map_or(Place::Nowhere, Place::At),
             refused: None,
         }
     }
@@ -284,8 +316,35 @@ impl SparqlSyntaxError {
     pub fn refused(refused: Refused) -> Self {
         Self {
             message: format!("the request's memory has no room to parse it: {refused}"),
-            location: None,
             refused: Some(refused),
+            ..Self::new("", None)
+        }
+    }
+
+    /// The error of algebra that nests `depth` deep, deeper than `limit` levels
+    /// ([`DEFAULT_MAX_NESTING`]): the parser's of a text, and a rewrite's of what it would
+    /// build from one.
+    pub fn nested(limit: usize, depth: usize) -> Self {
+        Self::new(
+            format!("nested deeper than {limit} levels: its operators nest {depth} deep"),
+            None,
+        )
+    }
+
+    /// The error of a `HAVING` whose `SELECT` aliases, written out as the expressions they
+    /// name, would nest deeper than `limit` levels ([`DEFAULT_MAX_NESTING`]). Its text is
+    /// flat, so the error says what makes it deep, and what the writer can change.
+    pub fn aliases_nested(limit: usize) -> Self {
+        Self {
+            place: Place::AliasesNested,
+            ..Self::new(
+                format!(
+                    "the SELECT aliases this HAVING names, each read as the expression it \
+                     names, make a condition nested deeper than {limit} levels: build fewer \
+                     of them on one another, or write the condition without them"
+                ),
+                None,
+            )
         }
     }
 
@@ -294,19 +353,28 @@ impl SparqlSyntaxError {
         self.refused.as_ref()
     }
 
+    /// The text was read, and its `HAVING` refused for its aliases ([`Self::aliases_nested`]):
+    /// not a mistake in how the text is written, so no other reading of it changes that.
+    pub fn is_aliases_nested(&self) -> bool {
+        self.place == Place::AliasesNested
+    }
+
     pub fn message(&self) -> &str {
         &self.message
     }
 
     /// Where the text stops being SPARQL; `None` for an error of the options.
     pub fn location(&self) -> Option<TextPosition> {
-        self.location
+        match self.place {
+            Place::At(at) => Some(at),
+            Place::Nowhere | Place::AliasesNested => None,
+        }
     }
 }
 
 impl fmt::Display for SparqlSyntaxError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self.location {
+        match self.location() {
             Some(at) => write!(
                 f,
                 "line {}, column {}: {}",
@@ -492,6 +560,9 @@ pub(crate) struct Parser<'a> {
     open_queries: usize,
     /// Whether an aggregate may stand here (select expressions, `HAVING`, `ORDER BY`).
     aggregates_allowed: bool,
+    /// A `HAVING` was read ([`SparqlParser::parse_query_noting_having`],
+    /// [`SparqlParser::parse_update_noting_having`]).
+    having: bool,
     name_prefix: &'a str,
     next_name: usize,
     /// The text uses a name that starts like a generated one.
@@ -519,6 +590,7 @@ impl<'a> Parser<'a> {
             aggregates: Vec::new(),
             open_queries: 0,
             aggregates_allowed: false,
+            having: false,
             name_prefix,
             next_name: 0,
             names_collide: false,
@@ -579,7 +651,7 @@ impl<'a> Parser<'a> {
     #[inline(never)]
     fn refusal(&self, refused: Refused) -> SparqlSyntaxError {
         SparqlSyntaxError {
-            location: Some(self.position(self.pos)),
+            place: Place::At(self.position(self.pos)),
             ..SparqlSyntaxError::refused(refused)
         }
     }

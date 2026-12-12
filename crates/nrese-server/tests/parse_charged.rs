@@ -529,8 +529,8 @@ fn parse_is_charged_to_the_request_saved_query_text() {
     );
 }
 
-/// Spec: an update's parse alone is held to the request's memory limit; its writes draw on
-/// the budget the requests share. A statements write and a `CLEAR DEFAULT` whose pending
+/// Spec: an update's parse and `WHERE` are held to the request's memory limit; its writes
+/// draw on the budget the requests share. A statements write and a `CLEAR DEFAULT` whose pending
 /// changes hold more than the limit (a hundred thousand statements) are done within it.
 #[test]
 fn writes_are_not_held_to_the_request_s_memory_limit() {
@@ -547,4 +547,94 @@ fn writes_are_not_held_to_the_request_s_memory_limit() {
     let peak = limited.store.query_memory().map_or(0, |(_, peak, _)| peak);
     let held = format!("{left}; peak {peak}");
     assert!(left.contains("false") && peak > LIMIT, "{held}");
+}
+
+/// Spec: what an update copies is not held to the request's memory limit, as its writes
+/// aren't. An `ADD` whose source holds more than the limit is done within it.
+#[test]
+fn transfers_are_not_held_to_the_request_s_memory_limit() {
+    let object = format!("\"{}\"", "o".repeat(64));
+    let triples = each(100_000, |i| format!("<http://e/s{i}> {P} {object} ."), "\n");
+    let statements = "/repositories/nrese/statements";
+    let nt = Some("application/n-triples");
+    let limited = server(Some(LIMIT), ROOM);
+    limited.ready(&[call_to(Method::POST, statements, nt, triples)]);
+    let add = "ADD DEFAULT TO <http://e/g>";
+    let (added, detail) = limited.send(&call(Method::POST, "/update", UPDATE, add));
+    let copied = "ASK { GRAPH <http://e/g> { <http://e/s99999> ?p ?o } }";
+    let (_, there) = limited.send(&call(Method::POST, "/query", QUERY, copied));
+    let seen = format!(
+        "{added} {}; {there}",
+        detail.chars().take(200).collect::<String>()
+    );
+    assert!(added.is_success() && there.contains("true"), "{seen}");
+}
+
+/// Spec: an update's parse and `WHERE` are held together to the request's memory limit, as a
+/// query's parse and run are. Under a limit that each fits alone, an update that needs both
+/// is refused as too large; the server goes on answering.
+#[test]
+fn an_update_s_where_is_held_to_the_request_s_memory_limit() {
+    // The least limit of its own, within a small step, under which a request is done: its
+    // first refusal where it asks for more than is left, whatever it holds by then.
+    let least = |update: &Call| {
+        let done = |limit| server(Some(limit), ROOM).send(update).0.is_success();
+        let (mut refused, mut fits) = (0, 64 << 20);
+        assert!(done(fits), "refused within {fits}");
+        while fits - refused > fits / 64 {
+            let limit = refused + (fits - refused) / 2;
+            match done(limit) {
+                true => fits = limit,
+                false => refused = limit,
+            }
+        }
+        fits
+    };
+    // Its parse: a long namespace written out `names` times, charged as it is read, in a
+    // group of its own; its evaluation: `n` times `n` solutions. Its template binds nothing.
+    let update = |names: usize, n: usize| {
+        let names = each(names, |_| "a:x".to_owned(), ", ");
+        let values = |v: &str| format!("VALUES ?{v} {{ {} }}", each(n, |i| i.to_string(), " "));
+        let text = format!(
+            "PREFIX a: <{}>\nINSERT {{ ?none {P} ?a }} WHERE {{ {} {} {{ FILTER(1 NOT IN ({names})) }} }}",
+            namespace(),
+            values("a"),
+            values("b")
+        );
+        call(Method::POST, "/update", UPDATE, text)
+    };
+    // `update`'s text parsed alone, as a saved query's is checked: charged to a query's memory.
+    let parsed = |update: &Call| {
+        let text = String::from_utf8(update.body.clone()).unwrap();
+        let body = serde_json::json!({ "query": text }).to_string();
+        let path = "/api/v1/saved-queries/~someone/both";
+        call_to(Method::PUT, path, Some("application/json"), body)
+    };
+    // As many names as make the parse need about what the evaluation does: the text parsed
+    // alone, and its WHERE evaluated with only the parse of its values held.
+    let evaluating = least(&update(0, 300));
+    let per_name = least(&update(100, 1)) / 100;
+    let names = evaluating / per_name.max(1) + 1;
+    let combined = update(names, 300);
+    let parsing = least(&parsed(&combined));
+    let limit = parsing.max(evaluating);
+    let limited = server(Some(limit), ROOM);
+    let (parse_alone, _) = limited.send(&parsed(&combined));
+    let (evaluation_alone, _) = limited.send(&update(0, 300));
+    let (both, detail) = limited.send(&combined);
+    let (after, _) = limited.send(&ask());
+    let seen = format!(
+        "parse {parsing} ({names} names), evaluation {evaluating}, within {limit}: alone \
+         {parse_alone} and {evaluation_alone}, both {both} {}, then {after}",
+        detail.chars().take(200).collect::<String>()
+    );
+    eprintln!("measured: {seen}");
+    assert!(
+        parse_alone.is_success() && evaluation_alone.is_success(),
+        "{seen}"
+    );
+    assert!(
+        both == StatusCode::PAYLOAD_TOO_LARGE && after == StatusCode::OK,
+        "{seen}"
+    );
 }

@@ -66,7 +66,10 @@ pub use results::{
     QuerySolution, QuerySolutionIter, QueryTripleIter,
 };
 pub use service::{ServiceCall, ServiceClient, ServiceResults, Services};
-pub use update::{ReadSource, UpdateError, UpdateOptions, UpdateTarget, apply_update, graph_label};
+pub use update::{
+    ReadSource, UpdateError, UpdateOptions, UpdateTarget, apply_update, apply_update_with_writes,
+    graph_label,
+};
 pub use view::{PendingRead, ReadView};
 
 /// The unit tests' allocator: the system's, counting what a measured operation holds live
