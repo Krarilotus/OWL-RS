@@ -4970,48 +4970,84 @@ mod equality_threshold_tests {
         .expect("caller thread");
     }
 
-    /// `sort_marked` produces identical sorted, deduplicated pairs and marks below and above
-    /// the parallel sort threshold across all marking modes and swap flags.
+    /// Spec ([`sort_marked`]'s docs): the parts' pairs come back sorted and deduplicated (read
+    /// swapped where asked), with the marks per chunk if a part is marked, and a pair both
+    /// marked and not is marked. Below and above the parallel sort threshold, for each marking
+    /// (none, all, and bits mixing marked and unmarked pairs, some also in an unmarked part):
+    /// one mask per chunk, with a word for every 64 of its pairs, and each pair's bit set
+    /// exactly when some part marked it, as an independent set of the marked pairs says.
     #[test]
     fn sort_marked_matches_across_sizes_and_markings() {
+        // A row: its name, the parts as `sort_marked` takes them, and the pairs they mark.
+        type Row<'a> = (&'a str, Vec<(&'a [Pair], Marking<'a>)>, HashSet<Pair>);
+        // Every third pair of the mixed part is marked.
+        let marked_at = |i: usize| i.is_multiple_of(3);
         for n in [0usize, 1, 7, 5000] {
             let open: Vec<Pair> = (0..n as u64).rev().map(|i| (i, i * 3 + 1)).collect();
+            // Within `open`: every pair here is one of `open`'s too.
             let closed: Vec<Pair> = (0..(n / 2) as u64).map(|i| (i * 2, i * 6 + 1)).collect();
+            // Even positions in `open`, odd ones only here.
+            let mixed: Vec<Pair> = (0..n as u64)
+                .map(|i| match i % 2 {
+                    0 => (i, i * 3 + 1),
+                    _ => (n as u64 + i, i),
+                })
+                .collect();
+            let mut bits = vec![0u64; n.div_ceil(64)];
+            for i in (0..n).filter(|&i| marked_at(i)) {
+                bits[i / 64] |= 1u64 << (i % 64);
+            }
             for swap in [false, true] {
-                let (pairs, marks) = sort_marked(
-                    vec![
-                        (open.as_slice(), Marking::None),
-                        (closed.as_slice(), Marking::All),
-                    ],
-                    swap,
-                );
-                let got: Vec<Pair> = pairs.iter().copied().collect();
-                let mut expected: Vec<Pair> = open
-                    .iter()
-                    .chain(&closed)
-                    .map(|&(a, b)| if swap { (b, a) } else { (a, b) })
-                    .collect();
-                expected.sort_unstable();
-                expected.dedup();
-                assert_eq!(got, expected, "n={n} swap={swap}");
-                let marked_set: HashSet<Pair> = closed
-                    .iter()
-                    .map(|&(a, b)| if swap { (b, a) } else { (a, b) })
-                    .collect();
-                if closed.is_empty() {
-                    assert!(marks.is_none(), "n={n} swap={swap}");
-                } else {
-                    let words = marks.expect("marks present");
-                    let mut idx = 0usize;
+                let read = |&(a, b): &Pair| if swap { (b, a) } else { (a, b) };
+                let rows: [Row<'_>; 2] = [
+                    (
+                        "none and all",
+                        vec![
+                            (open.as_slice(), Marking::None),
+                            (closed.as_slice(), Marking::All),
+                        ],
+                        closed.iter().map(read).collect(),
+                    ),
+                    (
+                        "none and bits",
+                        vec![
+                            (open.as_slice(), Marking::None),
+                            (mixed.as_slice(), Marking::Bits(&bits)),
+                        ],
+                        mixed
+                            .iter()
+                            .enumerate()
+                            .filter(|&(i, _)| marked_at(i))
+                            .map(|(_, pair)| read(pair))
+                            .collect(),
+                    ),
+                ];
+                for (row, parts, marked_set) in rows {
+                    let at = format!("{row}, n={n} swap={swap}");
+                    let mut expected: Vec<Pair> = parts
+                        .iter()
+                        .flat_map(|(part, _)| part.iter().map(read))
+                        .collect();
+                    expected.sort_unstable();
+                    expected.dedup();
+                    let (pairs, marks) = sort_marked(parts, swap);
+                    let got: Vec<Pair> = pairs.iter().copied().collect();
+                    assert_eq!(got, expected, "{at}");
+                    let Some(words) = marks else {
+                        assert!(marked_set.is_empty(), "{at}: no marks for marked pairs");
+                        continue;
+                    };
+                    assert_eq!(words.len(), pairs.chunks.len(), "{at}: a mask per chunk");
                     for (chunk, chunk_words) in pairs.chunks.iter().zip(&words) {
+                        assert!(
+                            chunk_words.len() >= chunk.len().div_ceil(64),
+                            "{at}: {} words for a chunk of {} pairs",
+                            chunk_words.len(),
+                            chunk.len()
+                        );
                         for (j, pair) in chunk.iter().enumerate() {
                             let bit = (chunk_words[j / 64] >> (j % 64)) & 1 == 1;
-                            assert_eq!(
-                                bit,
-                                marked_set.contains(pair),
-                                "n={n} swap={swap} idx={idx}"
-                            );
-                            idx += 1;
+                            assert_eq!(bit, marked_set.contains(pair), "{at}: {pair:?}");
                         }
                     }
                 }

@@ -4561,10 +4561,21 @@ pub(crate) mod test_memory_watch {
 
     thread_local! {
         static OVERRIDE: Cell<Option<Override>> = const { Cell::new(None) };
+        static MADE: Cell<usize> = const { Cell::new(0) };
     }
 
+    /// The override for a watch being made now; it counts the watch ([`made`]).
     pub(super) fn current() -> Option<Override> {
-        OVERRIDE.get()
+        let current = OVERRIDE.get();
+        if current.is_some() {
+            MADE.set(MADE.get() + 1);
+        }
+        current
+    }
+
+    /// The watches made on this thread under the override since [`with`] last installed it.
+    pub(crate) fn made() -> usize {
+        MADE.get()
     }
 
     /// Installs `read` under `limit` for watches created on this thread while `run` executes.
@@ -4576,6 +4587,7 @@ pub(crate) mod test_memory_watch {
             }
         }
         let previous = OVERRIDE.replace(Some((limit, read)));
+        MADE.set(0);
         let _guard = Guard(previous);
         run()
     }

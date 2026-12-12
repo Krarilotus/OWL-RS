@@ -1554,9 +1554,10 @@ mod tests {
         assert_eq!(state(), incoming);
     }
 
-    /// A watch already within its polling interval keeps its prior answer across a sudden jump,
-    /// whereas a fresh watch created after the allocation reads at once and stops the new
-    /// operation at admission.
+    /// Spec ([`MemoryWatch::exceeded`]: a watch with no reading yet reads at its first poll): a watch made
+    /// after a sudden jump reads at once and stops the new operation at admission, whatever an
+    /// older watch read below the limit before the jump. Nothing here depends on the interval:
+    /// what the older watch answers next would ([`MemoryWatch::INTERVAL_MICROS`]).
     #[test]
     fn a_fresh_watch_observes_a_large_allocation_made_right_before_it() {
         static HELD: AtomicU64 = AtomicU64::new(0);
@@ -1572,10 +1573,6 @@ mod tests {
         );
 
         HELD.store(164 << 20, Ordering::Relaxed);
-        assert!(
-            !prior.exceeded(),
-            "a watch inside its interval keeps its cached below-limit answer"
-        );
         let fresh = MemoryWatch::with_reader(LIMIT, read_held);
         assert!(
             fresh.exceeded(),
@@ -1585,7 +1582,8 @@ mod tests {
     }
 
     /// The same admission property against the kernel's resident-memory counter after a real
-    /// allocation touched just before the new watch is made.
+    /// allocation touched just before the new watch is made. No other watch is polled: what one
+    /// answers inside its interval depends on the clock, and the test above covers the rest.
     #[cfg(target_os = "linux")]
     #[test]
     fn a_fresh_watch_observes_a_real_allocation_made_right_before_it() {
@@ -1596,9 +1594,6 @@ mod tests {
         }
         let before = process_bytes().expect("resident memory reads on Linux");
         let limit = before + (ALLOC as u64) / 2;
-        let prior = MemoryWatch::new(limit);
-        let started = std::time::Instant::now();
-        assert!(!prior.exceeded(), "below the limit before allocating");
 
         let mut held = vec![0u8; ALLOC];
         for i in (0..ALLOC).step_by(PAGE) {
@@ -1609,11 +1604,6 @@ mod tests {
         assert!(
             after > limit,
             "the touched allocation must cross the limit: before {before}, after {after}, limit {limit}"
-        );
-        let elapsed = started.elapsed();
-        assert!(
-            !prior.exceeded(),
-            "a watch inside its 10 ms interval does not re-read on the next poll (elapsed {elapsed:?})"
         );
         let fresh = MemoryWatch::new(limit);
         assert!(

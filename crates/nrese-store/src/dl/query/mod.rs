@@ -1932,7 +1932,7 @@ pub(crate) fn refuse_unless_complete(
 
 #[cfg(test)]
 #[path = "../query_tests.rs"]
-mod cancellation_tests;
+pub(in crate::dl) mod cancellation_tests;
 
 #[cfg(test)]
 #[path = "../envelope_tests.rs"]

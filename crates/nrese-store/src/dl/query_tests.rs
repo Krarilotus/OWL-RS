@@ -3184,7 +3184,7 @@ fn labels_whose_run_abandoned_a_branch_give_no_mask() {
 /// `query` (prefixes of [`MARK_PREFIXES`]) read at `at` through the DL route a run takes
 /// (`answer`, as the store asks it), a streamed answer evaluated over the snapshot it names:
 /// the answers as written, their status, and what decided them.
-fn read_at(
+pub(in crate::dl) fn read_at(
     store: &StoreService,
     at: &Snapshot,
     query: &str,

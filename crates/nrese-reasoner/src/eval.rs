@@ -3624,7 +3624,12 @@ mod tests {
             };
             let mut derived = run_jobs(&source, &jobs, &keep, NEVER).expect("never stopped");
             derived.sort_unstable();
-            assert_eq!(derived.len(), 32);
+            // Each copy rule r copies (i, 100 + r, 10 000 + i) to (i, 200 + r, 10 000 + i).
+            let mut copies: Vec<Triple> = (0..4u64)
+                .flat_map(|r| (0..8u64).map(move |i| [i, 200 + r, 10_000 + i]))
+                .collect();
+            copies.sort_unstable();
+            assert_eq!(derived, copies, "the small pass derives exactly the copies");
             assert_eq!(
                 pool_entries.load(Ordering::Relaxed),
                 0,
@@ -3679,7 +3684,10 @@ mod tests {
             };
             let mut derived = run_jobs(&source, &jobs, &keep, NEVER).expect("never stopped");
             derived.sort_unstable();
-            assert_eq!(derived.len(), 2 * MORSEL);
+            let copies: Vec<Triple> = (0..(2 * MORSEL) as u64)
+                .map(|i| [i, 12, 1_000_000 + i])
+                .collect();
+            assert_eq!(derived, copies, "the large pass derives exactly the copies");
             assert!(
                 pool_entries.load(Ordering::Relaxed) > 0,
                 "large morsel pass did not use the Rayon pool"

@@ -646,11 +646,13 @@ fn a_taxonomy_its_deadline_stopped_is_not_kept_for_the_next_read() {
     );
 }
 
-/// One commit under `owl2-dl` takes one admission reading of process memory and shares that watch
-/// across rule maintenance, DL bounds preparation and the ill-typed check; a second commit takes
-/// its own fresh admission reading.
+/// One commit under `owl2-dl` makes one process-memory watch and shares it across rule
+/// maintenance, DL bounds preparation and the ill-typed check; a second commit makes its own
+/// fresh one. The witness is the watches made, not the readings: a shared watch may read again
+/// when a commit outlasts [`nrese_exec::memory::MemoryWatch::INTERVAL_MICROS`], and that is
+/// correct. A fresh watch reads at its first poll, so each commit reads at least once.
 #[test]
-fn a_dl_commit_reads_process_memory_once_across_all_phases() {
+fn a_dl_commit_shares_one_memory_watch_across_all_phases() {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use nrese_reasoner::{ReasonerConfig, ReasonerService, ReasoningMode};
@@ -675,29 +677,24 @@ fn a_dl_commit_reads_process_memory_once_across_all_phases() {
             .execute_update_str("PREFIX : <urn:test:> INSERT DATA { :seed a :A . }")
             .unwrap();
 
-        READS.store(0, Ordering::SeqCst);
-        crate::service::test_memory_watch::with(1 << 30, count_read, || {
-            pipeline
-                .execute_update_str("PREFIX : <urn:test:> INSERT DATA { :x1 a :A . }")
-                .unwrap();
-        });
-        assert_eq!(
-            READS.load(Ordering::SeqCst),
-            1,
-            "{label}: one commit must read process memory once"
-        );
+        let commit = |update: &str| {
+            READS.store(0, Ordering::SeqCst);
+            crate::service::test_memory_watch::with(1 << 30, count_read, || {
+                pipeline.execute_update_str(update).unwrap();
+                (
+                    crate::service::test_memory_watch::made(),
+                    READS.load(Ordering::SeqCst),
+                )
+            })
+        };
+        let (made, reads) = commit("PREFIX : <urn:test:> INSERT DATA { :x1 a :A . }");
+        assert_eq!(made, 1, "{label}: one commit makes one memory watch");
+        assert!(reads >= 1, "{label}: and reads process memory through it");
 
-        // A second commit right after still takes its own fresh admission reading.
-        crate::service::test_memory_watch::with(1 << 30, count_read, || {
-            pipeline
-                .execute_update_str("PREFIX : <urn:test:> INSERT DATA { :x2 a :A . }")
-                .unwrap();
-        });
-        assert_eq!(
-            READS.load(Ordering::SeqCst),
-            2,
-            "{label}: each commit must take its own admission reading"
-        );
+        // A second commit right after makes its own, which reads at its first poll.
+        let (made, reads) = commit("PREFIX : <urn:test:> INSERT DATA { :x2 a :A . }");
+        assert_eq!(made, 1, "{label}: each commit makes its own memory watch");
+        assert!(reads >= 1, "{label}: and takes its own admission reading");
     };
 
     run_case(
@@ -1139,6 +1136,29 @@ fn every_query_kind_sees_consistent_answers_across_commits_with_lazy_upper_view(
     let v1 = view_until(&store, &rev1, None, None).unwrap().unwrap();
     assert_eq!(v1.revision, rev1.revision());
     assert!(v1.upper_snapshot().unwrap().is_ok());
+    // And it answers as revision 1 did: commit 2's `:f1` and `:x2` are in neither.
+    let pinned = |query: &str| -> (Vec<String>, &'static str) {
+        let (text, status, _) = crate::dl::query::cancellation_tests::read_at(&store, &rev1, query);
+        let payload: serde_json::Value = serde_json::from_str(&text).unwrap();
+        let mut rows: Vec<String> = payload["results"]["bindings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r["x"]["value"].as_str().unwrap().to_owned())
+            .collect();
+        rows.sort();
+        (rows, status)
+    };
+    assert_eq!(
+        pinned("SELECT ?x WHERE { ?x a :F }"),
+        (vec!["urn:test:f0".to_owned()], "complete"),
+        "the pinned revision's closed class"
+    );
+    assert_eq!(
+        pinned("SELECT ?x WHERE { ?x a :Open }"),
+        (vec!["urn:test:x".to_owned()], "complete"),
+        "the pinned revision's open class"
+    );
 
     // Commit 3: delta delete (:f1 a :F, :x2 a :Open)
     apply("PREFIX : <urn:test:> DELETE DATA { :f1 a :F . :x2 a :Open . }");
