@@ -939,41 +939,64 @@ fn denied_read(
 /// name) may be entailed equal to another where the ontology allows one individual only
 /// (`owl:Thing ⊑ {:a}`), though neither bound says so. On the RL route no upper bound is
 /// built: denied there (that an OWL 2 RL ontology can't force one individual isn't argued).
-pub(super) fn untyped_same_as(query: &Query, view: &View) -> Option<String> {
-    let upper = view.upper.as_ref().filter(|_| !view.rules);
-    let untyped = |n: &str| {
-        !upper.is_some_and(|u| {
-            let id = |iri: &str| u.lookup(NamedNodeRef::new_unchecked(iri).into());
-            let (Some(s), Some(p), Some(o)) = (id(n), id(RDF_TYPE), id(OWL_THING)) else {
-                return false;
-            };
-            let typed = nrese_engine::QuadPattern {
-                subject: Some(s),
-                predicate: Some(p),
-                object: Some(o),
-                graph: nrese_engine::GraphSelector::Any,
-            };
-            u.exists_in(ReadModel::Materialised, &typed)
-        })
+pub(super) fn untyped_same_as(
+    query: &Query,
+    view: &View,
+    deadline: Option<std::time::Instant>,
+    cancellation: &CancellationToken,
+) -> StoreResult<Result<Option<String>, &'static str>> {
+    let has_upper = view.has_upper() && !view.rules;
+    let id = |iri: &str| view.lower.lookup(NamedNodeRef::new_unchecked(iri).into());
+    let stop = || cancellation.is_cancelled();
+    let untyped = |n: &str| -> StoreResult<Result<bool, &'static str>> {
+        if !has_upper {
+            return Ok(Ok(true));
+        }
+        let (Some(s), Some(p), Some(o)) = (id(n), id(RDF_TYPE), id(OWL_THING)) else {
+            return Ok(Ok(true));
+        };
+        match view
+            .upper_exists_until(Some(s), p, Some(o), deadline, Some(&stop))
+            .expect("has_upper")
+        {
+            Ok(exists) => Ok(Ok(!exists)),
+            Err(err) => Ok(Err(super::upper_error(err, cancellation)?)),
+        }
     };
-    let mut found = None;
+    let mut found: StoreResult<Result<Option<String>, &'static str>> = Ok(Ok(None));
     pattern_of(query).find(&mut |node| {
         if let Node::Pattern(GraphPattern::Bgp { patterns }) = node {
-            found = patterns
-                .iter()
-                .find_map(|t| match (&t.subject, &t.predicate, &t.object) {
-                    (
-                        TermPattern::NamedNode(a),
-                        NamedNodePattern::NamedNode(p),
-                        TermPattern::NamedNode(b),
-                    ) if p.as_str() == OWL_SAME_AS => [a.as_str(), b.as_str()]
-                        .into_iter()
-                        .find(|n| untyped(n))
-                        .map(|n| format!("<{OWL_SAME_AS}> of <{n}>, which no upper bound types")),
-                    _ => None,
-                });
+            for t in patterns {
+                if let (
+                    TermPattern::NamedNode(a),
+                    NamedNodePattern::NamedNode(p),
+                    TermPattern::NamedNode(b),
+                ) = (&t.subject, &t.predicate, &t.object)
+                    && p.as_str() == OWL_SAME_AS
+                {
+                    for n in [a.as_str(), b.as_str()] {
+                        match untyped(n) {
+                            Ok(Ok(true)) => {
+                                found = Ok(Ok(Some(format!(
+                                    "<{OWL_SAME_AS}> of <{n}>, which no upper bound types"
+                                ))));
+                                return true;
+                            }
+                            Ok(Ok(false)) => {}
+                            Ok(Err(why)) => {
+                                found = Ok(Err(why));
+                                return true;
+                            }
+                            Err(err) => {
+                                found = Err(err);
+                                return true;
+                            }
+                        }
+                    }
+                }
+            }
         }
-        found.is_some()
+        false
     });
     found
 }
@@ -985,39 +1008,98 @@ pub(super) fn untyped_same_as(query: &Query, view: &View) -> Option<String> {
 /// a name U1 doesn't type as `owl:Thing` (a class or property name, or one the data hasn't;
 /// U1 so types every individual it reasons about, as [`untyped_same_as`] reads it). With it,
 /// whether an atom does so at a name: then a row of the answer variables can't pose it.
-pub(super) fn every_name(q: &Analysis, view: &View) -> Option<(String, bool)> {
-    let upper = view.upper.as_ref()?;
-    let id = |iri: &str| upper.lookup(NamedNodeRef::new_unchecked(iri).into());
-    let domain = id(&nrese_dl::internal::u1("domain"))?;
-    let any = |s, p, o| {
-        let mut pattern = QuadPattern::all();
-        (pattern.subject, pattern.predicate, pattern.object) = (s, Some(p), o);
-        upper.exists_in(ReadModel::Materialised, &pattern)
+pub(super) fn every_name(
+    q: &Analysis,
+    view: &View,
+    deadline: Option<std::time::Instant>,
+    cancellation: &CancellationToken,
+) -> StoreResult<Result<Option<(String, bool)>, &'static str>> {
+    if !view.has_upper() {
+        return Ok(Ok(None));
+    }
+    let id = |iri: &str| view.lower.lookup(NamedNodeRef::new_unchecked(iri).into());
+    let Some(domain) = id(&nrese_dl::internal::u1("domain")) else {
+        return Ok(Ok(None));
     };
-    let typed = |n: &str| match (id(n), id(RDF_TYPE), id(OWL_THING)) {
-        (Some(s), Some(p), Some(o)) => any(Some(s), p, Some(o)),
-        _ => false,
+    let stop = || cancellation.is_cancelled();
+    let any = |s, p, o| -> StoreResult<Result<bool, &'static str>> {
+        match view
+            .upper_exists_until(s, p, o, deadline, Some(&stop))
+            .expect("has_upper")
+        {
+            Ok(exists) => Ok(Ok(exists)),
+            Err(err) => Ok(Err(super::upper_error(err, cancellation)?)),
+        }
+    };
+    let typed = |n: &str| -> StoreResult<Result<bool, &'static str>> {
+        match (id(n), id(RDF_TYPE), id(OWL_THING)) {
+            (Some(s), Some(p), Some(o)) => any(Some(s), p, Some(o)),
+            _ => Ok(Ok(false)),
+        }
     };
     // An open end: `Some(true)` at a name, or at a variable that reaches the answer only
     // through an expression (one row of the answer variables can't pose either).
-    let open = |end: &End, fact: bool| match end {
-        End::Var(v) if fact && q.answers.as_ref().is_some_and(|a| a.contains(v)) => Some(false),
-        End::Var(v) => (fact && q.reaching.contains(v)).then_some(true),
-        End::Term(Some(n)) => (fact && !typed(n)).then_some(true),
-        End::Step => fact.then_some(true),
-        End::Term(None) | End::Hidden => None,
+    let open = |end: &End, fact: bool| -> StoreResult<Result<Option<bool>, &'static str>> {
+        Ok(Ok(match end {
+            End::Var(v) if fact && q.answers.as_ref().is_some_and(|a| a.contains(v)) => Some(false),
+            End::Var(v) => (fact && q.reaching.contains(v)).then_some(true),
+            End::Term(Some(n)) => match fact {
+                false => None,
+                true => match typed(n)? {
+                    Ok(typed) => (!typed).then_some(true),
+                    Err(why) => return Ok(Err(why)),
+                },
+            },
+            End::Step => fact.then_some(true),
+            End::Term(None) | End::Hidden => None,
+        }))
     };
-    let fired = q.atoms.iter().filter_map(|atom| {
-        let (predicate, class) = (atom.predicate.as_deref()?, atom.class.as_deref());
-        let p = id(predicate)?;
+    let mut found: Option<(&str, bool)> = None;
+    for atom in &q.atoms {
+        let Some(predicate) = atom.predicate.as_deref() else {
+            continue;
+        };
+        let class = atom.class.as_deref();
+        let Some(p) = id(predicate) else {
+            continue;
+        };
         // A class the store has no id for has no fact.
-        let c = class.map(|class| id(class).ok_or(())).transpose().ok()?;
-        let subject = open(&atom.ends[0], any(Some(domain), p, c));
-        let object = open(&atom.ends[1], class.is_none() && any(None, p, Some(domain)));
-        Some((class.unwrap_or(predicate), subject.max(object)?))
-    });
-    let (what, named) = fired.reduce(|(what, a), (_, b)| (what, a || b))?;
-    Some((what.to_owned(), named))
+        let c = match class {
+            Some(class) => match id(class) {
+                Some(id) => Some(id),
+                None => continue,
+            },
+            None => None,
+        };
+        let subject_fact = match any(Some(domain), p, c)? {
+            Ok(fact) => fact,
+            Err(why) => return Ok(Err(why)),
+        };
+        let subject = match open(&atom.ends[0], subject_fact)? {
+            Ok(subject) => subject,
+            Err(why) => return Ok(Err(why)),
+        };
+        let object_fact = match class.is_none() {
+            false => false,
+            true => match any(None, p, Some(domain))? {
+                Ok(fact) => fact,
+                Err(why) => return Ok(Err(why)),
+            },
+        };
+        let object = match open(&atom.ends[1], object_fact)? {
+            Ok(object) => object,
+            Err(why) => return Ok(Err(why)),
+        };
+        let Some(named) = subject.max(object) else {
+            continue;
+        };
+        let what = class.unwrap_or(predicate);
+        found = Some(match found {
+            None => (what, named),
+            Some((first, prev)) => (first, prev || named),
+        });
+    }
+    Ok(Ok(found.map(|(what, named)| (what.to_owned(), named))))
 }
 
 /// Whether `pattern`, under its projection, is ordered: then a slice of it keeps the
@@ -1058,7 +1140,7 @@ pub(super) fn closed(analysis: &Analysis, view: &View, snapshot: &Snapshot) -> b
         return true;
     }
     // U1 that doesn't cover every axiom bounds nothing: its gap may miss predicates.
-    if view.upper.is_none() || view.unavailable.is_some() {
+    if !view.has_upper() || view.unavailable.is_some() {
         return false;
     }
     let id = |iri: &str| snapshot.lookup(NamedNodeRef::new_unchecked(iri).into());
@@ -1083,7 +1165,7 @@ pub(super) fn closed(analysis: &Analysis, view: &View, snapshot: &Snapshot) -> b
 /// ones (U1 contains them all where the data is consistent). The predicates are open,
 /// but only through individuals no answer names (LUBM's existentials).
 pub(super) fn closed_for_answers(analysis: &Analysis, view: &View, snapshot: &Snapshot) -> bool {
-    if view.upper.is_none() || view.unavailable.is_some() || analysis.not_monotone.is_some() {
+    if !view.has_upper() || view.unavailable.is_some() || analysis.not_monotone.is_some() {
         return false;
     }
     let Some(answers) = &analysis.answers else {
@@ -1132,10 +1214,21 @@ pub(super) fn check_closed_for_answers(
     cancellation: &CancellationToken,
     memory: &nrese_exec::Envelope,
 ) -> StoreResult<Answers> {
-    let upper = view.upper.as_ref().expect("closed_for_answers needs U1");
     use crate::query_executor::evaluate_bound;
     let lower = evaluate_bound(&view.lower, prepared, settings, cancellation, memory)?;
-    let upper = evaluate_bound(upper, prepared, settings, cancellation, memory)?;
+    let stop = || cancellation.is_cancelled();
+    let upper = match view
+        .upper_snapshot_until(prepared.deadline(), Some(&stop))
+        .expect("closed_for_answers needs U1")
+    {
+        Ok(upper) => upper,
+        Err(super::super::bounds::UpperError::Left) => {
+            cancellation.check()?;
+            return Ok(lower);
+        }
+        Err(_) => return Ok(lower),
+    };
+    let upper = evaluate_bound(&*upper, prepared, settings, cancellation, memory)?;
     match (&lower, &upper) {
         (Answers::Boolean(l), Answers::Boolean(u)) => {
             assert_eq!(l, u, "skolem-only-gap: {}", prepared.text());

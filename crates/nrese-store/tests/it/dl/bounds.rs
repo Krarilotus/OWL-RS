@@ -333,6 +333,16 @@ fn the_upper_bound_kept_is_charged_to_the_queries_memory() {
             ":ann a :Person . :bob :parent :ann . :cid :child :bob .",
         )
         .expect("data");
+        // Seed enough individuals in small batches so U1's own kept memory (without an eager
+        // upper-view snapshot) exceeds twice the update evaluator's scratch for `SCHEMA`.
+        for batch in 0..20 {
+            let mut chunk = String::new();
+            for j in 0..5 {
+                let i = batch * 5 + j;
+                chunk.push_str(&format!(":p{i} a :Person . "));
+            }
+            insert(&dl, &chunk).expect("batch");
+        }
         dl
     };
     let roomy = store(1 << 30);

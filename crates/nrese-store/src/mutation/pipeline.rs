@@ -590,12 +590,18 @@ impl MutationPipeline {
             ));
             // The owl2-dl mode: the state the commit leaves, under OWL 2 DL.
             let dl = if self.store.dl().active() {
-                let mut bounds =
-                    crate::dl::bounds::prepare(&self.store, &tx, &stop, lists_left_out);
-                let mut gate = crate::dl::gate::check_commit(
+                let mut bounds = crate::dl::bounds::prepare_with_memory(
                     &self.store,
                     &tx,
-                    &stop,
+                    &caller,
+                    &memory,
+                    lists_left_out,
+                );
+                let mut gate = crate::dl::gate::check_commit_with_memory(
+                    &self.store,
+                    &tx,
+                    &caller,
+                    &memory,
                     &mut bounds,
                     &evidence::EvidenceView::new(&requester.read, &tx),
                     &|view, dl_gate_budget| {
@@ -656,6 +662,7 @@ impl MutationPipeline {
                 left_out,
                 ql_assessment,
                 receipt,
+                &memory,
             );
             if !ticket.begin_commit() {
                 return Err(MutationError::Cancelled);

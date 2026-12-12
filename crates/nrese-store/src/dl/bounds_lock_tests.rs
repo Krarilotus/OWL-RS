@@ -154,14 +154,20 @@ fn a_rebuild_after_the_version_is_taken_does_not_mix_revisions() {
     let old_read = view_until(&store, &old, None, None)
         .expect("read attempted")
         .expect("held publication has its upper bound");
-    let old_upper = old_read.upper.as_ref().expect("old U1");
+    let old_upper = old_read
+        .upper_snapshot()
+        .expect("old U1")
+        .expect("old U1 fits");
     assert_eq!(old_read.revision, old.revision());
     let (current, latest) = view(&store);
     assert!(
         current.revision() > old.revision(),
         "the rebuild must advance the revision"
     );
-    let upper = latest.upper.as_ref().expect("the rebuilt upper bound");
+    let upper = latest
+        .upper_snapshot()
+        .expect("the rebuilt upper bound")
+        .expect("the rebuilt upper bound fits");
     let id = |iri| {
         current
             .lookup(nrese_rdf::NamedNodeRef::new_unchecked(iri).into())
@@ -188,10 +194,10 @@ fn a_rebuild_after_the_version_is_taken_does_not_mix_revisions() {
     assert!(contains_program_fact(&current, after));
     assert_eq!(
         (
-            in_view(old_upper, [x, rdf_type, id("urn:test:Before")]),
-            in_view(old_upper, [x, rdf_type, id("urn:test:After")]),
-            in_view(upper, [x, rdf_type, id("urn:test:Before")]),
-            in_view(upper, [x, rdf_type, id("urn:test:After")]),
+            in_view(&old_upper, [x, rdf_type, id("urn:test:Before")]),
+            in_view(&old_upper, [x, rdf_type, id("urn:test:After")]),
+            in_view(&upper, [x, rdf_type, id("urn:test:Before")]),
+            in_view(&upper, [x, rdf_type, id("urn:test:After")]),
         ),
         (true, false, false, true),
         "each publication uses its own compiled program"
@@ -220,7 +226,7 @@ fn installing_a_delta_preserves_the_readers_stack() {
             .expect("read attempted")
             .expect("held publication has its upper bound");
         assert_eq!(view.revision, snapshot.revision());
-        let upper = view.upper.as_ref().expect("U1");
+        let upper = view.upper_snapshot().expect("U1").expect("U1 fits");
         let found = upper
             .quads_for_pattern_in(ReadModel::Materialised, &pattern)
             .next();
@@ -333,6 +339,7 @@ fn eligible_program_facts_follow_the_published_revision() {
                     &snapshot,
                     bounds.kept(),
                     None,
+                    &|| false,
                     bounds,
                 )
                 .unwrap();
@@ -411,6 +418,7 @@ fn staging_a_program_fact_on_the_stack_removes_its_eligibility() {
             &snapshot,
             bounds.kept(),
             None,
+            &|| false,
             bounds,
         )
         .unwrap();
@@ -582,11 +590,17 @@ fn a_bulk_replacement_builds_eligibility_for_its_own_revision() {
             .raw()
     };
     let fact = |class| [id("urn:test:i0"), id(RDF_TYPE), id(class)];
-    let old_upper = old_read.upper.as_ref().expect("retained upper bound");
-    let latest_upper = latest.upper.as_ref().expect("replacement upper bound");
-    assert!(in_view(old_upper, fact("urn:test:A")));
-    assert!(!in_view(latest_upper, fact("urn:test:A")));
-    assert!(in_view(latest_upper, fact("urn:test:After")));
+    let old_upper = old_read
+        .upper_snapshot()
+        .expect("retained upper bound")
+        .expect("retained upper bound fits");
+    let latest_upper = latest
+        .upper_snapshot()
+        .expect("replacement upper bound")
+        .expect("replacement upper bound fits");
+    assert!(in_view(&old_upper, fact("urn:test:A")));
+    assert!(!in_view(&latest_upper, fact("urn:test:A")));
+    assert!(in_view(&latest_upper, fact("urn:test:After")));
 }
 
 /// Part B T6. Repeated publishers cannot force a diagnostic to restart its pinned read.
@@ -707,15 +721,17 @@ fn literals_a_change_reads_by_value_are_kept_only_once_its_commit_happens() {
 const CHILD: &str = "NRESE_U1_LOCK_CHILD";
 
 /// Every pool worker calls U1's reads while one thread off the pool holds U1's work (a
-/// commit's change, a read's build of U1, of its taxonomy, of its view) at the start of
-/// its parallel part: everyone answers, at global pool widths 1 and 2. Each scenario runs
-/// in a process of its own, killed at a deadline: a hang can't take the test binary with it.
-/// Every row is reported. `taxonomy` at width 1 is a guard: there the taxonomy runs on
-/// one worker, serially, so it never needed the pool.
+/// commit's change, a read's build of U1, of its taxonomy, of its view, of a cached view's
+/// lazy upper snapshot) at the start of its parallel part: everyone answers, at global pool
+/// widths 1 and 2. Each scenario runs in a process of its own, killed at a deadline: a hang
+/// can't take the test binary with it. Every row is reported. `taxonomy` at width 1 is a
+/// guard: there the taxonomy runs on one worker, serially, so it never needed the pool.
+/// `upper` (F1, `review-sol.md` 1): the pool readers ask the same cached view for its upper
+/// snapshot, whose index build has parallel parts.
 #[test]
 fn pool_readers_never_wait_for_u1_work_that_needs_the_pool() {
     let mut failed = Vec::new();
-    for point in ["change", "build", "taxonomy", "view"] {
+    for point in ["change", "build", "taxonomy", "view", "upper"] {
         for width in [1, 2] {
             let mut child = std::process::Command::new(std::env::current_exe().unwrap())
                 .args([
@@ -785,8 +801,10 @@ fn child() {
         "build" => Point::Build,
         "taxonomy" => Point::Taxonomy,
         "view" => Point::View,
+        "upper" => Point::UpperSnapshot,
         other => panic!("no point {other}"),
     };
+    let upper = point == Point::UpperSnapshot;
     let (store, pipeline) = match point {
         Point::Change => {
             let (store, pipeline) = pipeline();
@@ -794,22 +812,45 @@ fn child() {
             (store, Some(pipeline))
         }
         Point::View => (unbuilt(8192), None),
+        // L's memberships and U1's facts beyond L, the upper snapshot's index build, past
+        // the parallel threshold.
+        Point::UpperSnapshot => {
+            let store = unbuilt(12_288);
+            let (_, cached) = view(&store);
+            assert!(
+                cached.lower_facts + cached.facts >= 16_384,
+                "premise: {} + {} facts reach the parallel build",
+                cached.lower_facts,
+                cached.facts
+            );
+            (store, None)
+        }
         _ => (unbuilt(32), None),
     };
     // One read per pool worker, released while the work is held.
     let answers: Arc<std::sync::Mutex<Vec<(u64, usize)>>> = Arc::default();
     let started = Arc::new(AtomicUsize::new(0));
-    let (readers, out, on) = (
+    let unanswered = Arc::new(AtomicUsize::new(0));
+    let (readers, out, on, none) = (
         Arc::clone(&store),
         Arc::clone(&answers),
         Arc::clone(&started),
+        Arc::clone(&unanswered),
     );
     seam::set(&store.dl().bounds, point, move || {
         for _ in 0..width {
-            let (store, out, on) = (Arc::clone(&readers), Arc::clone(&out), Arc::clone(&on));
+            let (store, out, on, none) = (
+                Arc::clone(&readers),
+                Arc::clone(&out),
+                Arc::clone(&on),
+                Arc::clone(&none),
+            );
             rayon::spawn(move || {
                 on.fetch_add(1, Ordering::SeqCst);
                 let (_, view) = view(&store);
+                if upper && !matches!(view.upper_snapshot(), Some(Ok(_))) {
+                    none.fetch_add(1, Ordering::SeqCst);
+                }
                 let report = report(&store);
                 out.lock().unwrap().push((view.revision, view.facts));
                 out.lock()
@@ -832,7 +873,13 @@ fn child() {
         std::thread::spawn(move || match pipeline {
             Some(pipeline) => update(&pipeline, DELETE),
             None => {
-                let _ = view(&store);
+                let (_, view) = view(&store);
+                if upper {
+                    assert!(
+                        matches!(view.upper_snapshot(), Some(Ok(_))),
+                        "the holder's upper snapshot"
+                    );
+                }
             }
         })
     };
@@ -845,6 +892,11 @@ fn child() {
         );
         std::thread::sleep(Duration::from_millis(10));
     }
+    assert_eq!(
+        unanswered.load(Ordering::SeqCst),
+        0,
+        "pool reads without an upper snapshot"
+    );
     // What they answered is U1 as built from scratch at that revision.
     let (snapshot, now) = view(&store);
     assert_eq!(now.revision, snapshot.revision());
@@ -1580,4 +1632,106 @@ fn a_read_waiting_on_a_view_build_leaves_at_its_own_deadline() {
         "views built beside the held one"
     );
     seam::at(&store.dl().bounds, Point::View); // the counting hook, unused, goes
+}
+
+/// Spec (F1, `review-sol.md` 1; as a view build's waiter above): a read waiting on a cached
+/// view's lazy upper snapshot that another read is building leaves when its own request stops,
+/// while that build is still held: at its deadline it answers, told incomplete because its time
+/// was up, never complete; cancelled, it returns `Cancelled`. Neither builds a snapshot of its
+/// own. Counted, not timed: the build is held at `Point::UpperSnapshot` until both have
+/// returned, or for 20 s, a guard only; each notes whether the build had ended when it returned.
+/// Each stops 1 s after it starts, so it is waiting by then.
+#[test]
+fn a_read_waiting_on_a_lazy_upper_build_leaves_at_its_deadline_or_stop() {
+    use std::sync::mpsc;
+    // `:x` is an `:Open` only through U1 (a double complement): the query reads the upper
+    // snapshot, which the cached view hasn't built yet.
+    let (store, pipeline) = pipeline();
+    update(
+        &pipeline,
+        "PREFIX : <urn:test:> PREFIX owl: <http://www.w3.org/2002/07/owl#>
+         INSERT DATA {
+           :Open a owl:Class .
+           :x a owl:NamedIndividual , [ owl:complementOf [ owl:complementOf :Open ] ] .
+         }",
+    );
+    let (_, cached) = view(&store);
+    assert!(!cached.is_upper_materialised(), "premise: not built yet");
+    const OPEN: &str = "PREFIX : <urn:test:> SELECT ?x WHERE { ?x a :Open }";
+    let (held, holding) = mpsc::channel();
+    let (release, released) = mpsc::channel::<()>();
+    let ended = Arc::new(AtomicBool::new(false));
+    let ends = Arc::clone(&ended);
+    seam::set(&store.dl().bounds, Point::UpperSnapshot, move || {
+        held.send(()).unwrap();
+        let _ = released.recv_timeout(Duration::from_secs(20));
+        ends.store(true, Ordering::SeqCst);
+    });
+    let builder = {
+        let store = Arc::clone(&store);
+        std::thread::spawn(move || store.execute_query(&crate::SparqlQueryRequest::all(OPEN)))
+    };
+    holding
+        .recv_timeout(Duration::from_secs(10))
+        .expect("the first read builds the upper snapshot");
+    let builds = Arc::new(AtomicUsize::new(0));
+    let counted = Arc::clone(&builds);
+    seam::set(&store.dl().bounds, Point::UpperSnapshot, move || {
+        counted.fetch_add(1, Ordering::SeqCst);
+    });
+    let timed = {
+        let (store, ended) = (Arc::clone(&store), Arc::clone(&ended));
+        std::thread::spawn(move || {
+            let mut request = crate::SparqlQueryRequest::all(OPEN);
+            request.deadline = Some(Instant::now() + Duration::from_secs(1));
+            let result = store.execute_query(&request);
+            (result, ended.load(Ordering::SeqCst))
+        })
+    };
+    let token = crate::CancellationToken::new();
+    let (answer, answered) = mpsc::channel();
+    {
+        let (store, token, ended) = (Arc::clone(&store), token.clone(), Arc::clone(&ended));
+        std::thread::spawn(move || {
+            let prepared = store
+                .prepare_query(&crate::SparqlQueryRequest::all(OPEN))
+                .unwrap();
+            let result = store.run_query_reporting(&prepared, &token, std::io::sink(), |_, _| None);
+            let _ = answer.send((result, ended.load(Ordering::SeqCst)));
+        });
+    }
+    std::thread::sleep(Duration::from_secs(1));
+    token.cancel();
+    let (timed, timed_after) = timed.join().unwrap();
+    let stopped = answered.recv_timeout(Duration::from_secs(30));
+    let others = builds.load(Ordering::SeqCst);
+    let _ = release.send(());
+    assert!(
+        !timed_after,
+        "the read at its deadline returned only after the build ended"
+    );
+    let claim = timed
+        .expect("an answer, not an error")
+        .completeness
+        .expect("a DL claim");
+    assert!(!claim.complete, "{}", claim.header());
+    assert!(
+        claim
+            .reasons
+            .iter()
+            .any(|r| r.text.starts_with("the request's time was up")),
+        "{:?}",
+        claim.reasons
+    );
+    let (stopped, stopped_after) = stopped.expect("the stopped read never returned");
+    assert!(
+        !stopped_after,
+        "the stopped read returned only after the build ended"
+    );
+    assert!(cancelled(&stopped), "the stopped read: {stopped:?}");
+    assert_eq!(others, 0, "upper snapshots built beside the held one");
+    // The build went on: its read answers, complete.
+    let built = builder.join().unwrap().expect("the builder's answer");
+    assert!(built.completeness.expect("a DL claim").complete);
+    seam::at(&store.dl().bounds, Point::UpperSnapshot); // the counting hook, unused, goes
 }

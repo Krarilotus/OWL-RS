@@ -463,6 +463,27 @@ impl Certificate {
         self.state.ruleset.split('+').next() == Some("owl2-ql")
     }
 
+    /// Whether `snapshot` carries an exact, unheld, non-compact closure under a ruleset that
+    /// closes named-class `rdfs:subClassOf` memberships (`cax-sco` / `rdfs9`).
+    pub(crate) fn closes_subclass_memberships(snapshot: &Snapshot) -> bool {
+        snapshot.identity().equality.is_none()
+            && Self::of(snapshot).is_some_and(|c| {
+                c.exact
+                    && !c.held
+                    && matches!(
+                        c.state.ruleset.split('+').next(),
+                        Some(
+                            "owl2-rl"
+                                | "owl2-dl"
+                                | "owl-horst"
+                                | "rdfs-plus"
+                                | "rdfs"
+                                | "rdfs-full"
+                        )
+                    )
+            })
+    }
+
     /// The version's reasoning record. A pending snapshot carries its base's record.
     /// A withheld view has only the certificate for producing rows ([`Self::for_rows`]).
     pub(crate) fn record(snapshot: &Snapshot) -> Option<&Self> {
@@ -1075,6 +1096,7 @@ impl StoreService {
         left_out: Option<Option<String>>,
         ql: Option<std::sync::Arc<crate::ql_consistency::QlAssessment>>,
         receipt: Receipt,
+        commit_memory: &MemoryStop,
     ) -> Option<nrese_engine::Certificate> {
         let basis = PublicationBasis::of(tx.base())?;
         let finish = |next: std::sync::Arc<PublicationBasis>| -> nrese_engine::Certificate {
@@ -1096,10 +1118,9 @@ impl StoreService {
         };
         let ill_typed = base.ill_typed.as_ref().map(|cell| {
             let next = witness.unwrap_or_else(|| {
-                let memory = self.memory_stop();
                 let cell = *cell.lock().unwrap_or_else(|p| p.into_inner());
                 cell.and_then(|cell| {
-                    crate::dl::query::ill_typed_after(tx, cell, &|| memory.exceeded())
+                    crate::dl::query::ill_typed_after(tx, cell, &|| commit_memory.exceeded())
                 })
             });
             std::sync::Mutex::new(next)
@@ -4012,6 +4033,12 @@ impl StoreService {
         if let Some(watch) = ql_process_memory_tests::watch() {
             return watch;
         }
+        #[cfg(test)]
+        if let Some((limit, read)) = test_memory_watch::current() {
+            return MemoryStop(Some(nrese_exec::memory::MemoryWatch::with_reader(
+                limit, read,
+            )));
+        }
         MemoryStop::of(self.process_memory_bytes())
     }
 
@@ -4537,6 +4564,48 @@ fn for_its_reader<T>(
 }
 
 #[cfg(test)]
+pub(crate) mod test_memory_watch {
+    use std::cell::Cell;
+
+    use nrese_exec::memory::Reading;
+
+    type Override = (u64, fn() -> Reading);
+
+    thread_local! {
+        static OVERRIDE: Cell<Option<Override>> = const { Cell::new(None) };
+        static MADE: Cell<usize> = const { Cell::new(0) };
+    }
+
+    /// The override for a watch being made now; it counts the watch ([`made`]).
+    pub(super) fn current() -> Option<Override> {
+        let current = OVERRIDE.get();
+        if current.is_some() {
+            MADE.set(MADE.get() + 1);
+        }
+        current
+    }
+
+    /// The watches made on this thread under the override since [`with`] last installed it.
+    pub(crate) fn made() -> usize {
+        MADE.get()
+    }
+
+    /// Installs `read` under `limit` for watches created on this thread while `run` executes.
+    pub(crate) fn with<T>(limit: u64, read: fn() -> Reading, run: impl FnOnce() -> T) -> T {
+        struct Guard(Option<Override>);
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                OVERRIDE.set(self.0);
+            }
+        }
+        let previous = OVERRIDE.replace(Some((limit, read)));
+        MADE.set(0);
+        let _guard = Guard(previous);
+        run()
+    }
+}
+
+#[cfg(test)]
 #[path = "ql_consistency/process_memory_tests.rs"]
 pub(crate) mod ql_process_memory_tests;
 
@@ -4581,6 +4650,9 @@ pub(crate) mod hooks {
         /// A pipeline write has passed its preflight certificate check and is about to take
         /// its transaction.
         pub(crate) static AFTER_PREFLIGHT: Hook = const { RefCell::new(None) };
+        /// A DL commit gate has proved consistency and is about to search for an ill-typed
+        /// literal witness.
+        pub(crate) static BEFORE_ILL_TYPED_SEARCH: Hook = const { RefCell::new(None) };
         /// A pipeline write's commit has failed, its writer slot released, and the write is
         /// about to return its error.
         pub(crate) static AFTER_FAILED_COMMIT: Hook = const { RefCell::new(None) };

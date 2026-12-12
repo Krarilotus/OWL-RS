@@ -57,6 +57,10 @@ use super::ir::{Head, Rule};
 use super::lists::{ListRules, ListVocabulary, Predicates, RuleKind, WrittenLists, internal};
 use super::violations::{Violations, unlimited};
 
+/// Minimum candidates in a DRed backward-check or rederivation pass before fanning out onto
+/// Rayon. Smaller deltas stay on the caller's thread without cross-thread barriers.
+const PARALLEL_CANDIDATES: usize = 64;
+
 /// The materialised state: asserted facts after the change, and inferred facts before it.
 ///
 /// Every read takes the reading task's poller and counts on it as a [`Source`] read does
@@ -1184,17 +1188,26 @@ fn update_body<B: Base + ?Sized>(
                 };
                 candidates.sort_unstable();
                 candidates.dedup();
-                // Independent per candidate: in parallel. The first answer its stop ended ends
-                // them all (rayon's `Result` collect), never a "not derivable" kept.
-                let kept: Vec<Option<Triple>> = candidates
-                    .into_par_iter()
-                    .map(|f| {
-                        old_program
-                            .derivable_by(&left, f, non_recursive, false, stop)
-                            .map(|derivable| (!derivable).then_some(f))
-                    })
-                    .collect::<Result<_, Stopped>>()
-                    .map_err(stopped)?;
+                // Independent per candidate: in parallel once the batch justifies pool dispatch.
+                // The first answer its stop ended ends them all, never a "not derivable" kept.
+                let check = |f| {
+                    old_program
+                        .derivable_by(&left, f, non_recursive, false, stop)
+                        .map(|derivable| (!derivable).then_some(f))
+                };
+                let kept: Vec<Option<Triple>> = if candidates.len() >= PARALLEL_CANDIDATES {
+                    candidates
+                        .into_par_iter()
+                        .map(check)
+                        .collect::<Result<_, Stopped>>()
+                        .map_err(stopped)?
+                } else {
+                    candidates
+                        .into_iter()
+                        .map(check)
+                        .collect::<Result<_, Stopped>>()
+                        .map_err(stopped)?
+                };
                 candidates = kept.into_iter().flatten().collect();
                 check_stop()?;
             }
@@ -1219,17 +1232,31 @@ fn update_body<B: Base + ?Sized>(
                 };
                 // The first proof a stop ended ends them all (a stopped
                 // candidate was kept unproved, and every one after it asked the stop again).
-                let kept: Vec<Option<Triple>> = candidates
-                    .into_par_iter()
-                    .map_init(
-                        fresh_prover,
-                        |prover, f| -> Result<Option<Triple>, Stopped> {
+                let kept: Vec<Option<Triple>> = if candidates.len() >= PARALLEL_CANDIDATES {
+                    candidates
+                        .into_par_iter()
+                        .map_init(
+                            fresh_prover,
+                            |prover, f| -> Result<Option<Triple>, Stopped> {
+                                let (proved, _) = prover.prove(&old, &extra, f, 0)?;
+                                Ok((!proved).then_some(f))
+                            },
+                        )
+                        .collect::<Result<_, Stopped>>()
+                        .map_err(stopped)?
+                } else if candidates.is_empty() {
+                    Vec::new()
+                } else {
+                    let mut prover = fresh_prover();
+                    candidates
+                        .into_iter()
+                        .map(|f| -> Result<Option<Triple>, Stopped> {
                             let (proved, _) = prover.prove(&old, &extra, f, 0)?;
                             Ok((!proved).then_some(f))
-                        },
-                    )
-                    .collect::<Result<_, Stopped>>()
-                    .map_err(stopped)?;
+                        })
+                        .collect::<Result<_, Stopped>>()
+                        .map_err(stopped)?
+                };
                 candidates = kept.into_iter().flatten().collect();
                 check_stop()?;
             }
@@ -1320,16 +1347,24 @@ fn update_body<B: Base + ?Sized>(
             // Bodiless instances too: their schema facts are what remains, every open fact
             // hidden.
             // The first answer its stop ended ends them all, never a "not derivable" kept.
-            let by_rules: Vec<Option<Triple>> = open
-                .par_iter()
-                .copied()
-                .map(|f| {
-                    program
-                        .derivable_by(&remaining, f, &not_equality, true, stop)
-                        .map(|derivable| derivable.then_some(f))
-                })
-                .collect::<Result<_, Stopped>>()
-                .map_err(stopped)?;
+            let check_open = |f| {
+                program
+                    .derivable_by(&remaining, f, &not_equality, true, stop)
+                    .map(|derivable| derivable.then_some(f))
+            };
+            let by_rules: Vec<Option<Triple>> = if open.len() >= PARALLEL_CANDIDATES {
+                open.par_iter()
+                    .copied()
+                    .map(check_open)
+                    .collect::<Result<_, Stopped>>()
+                    .map_err(stopped)?
+            } else {
+                open.iter()
+                    .copied()
+                    .map(check_open)
+                    .collect::<Result<_, Stopped>>()
+                    .map_err(stopped)?
+            };
             let by_rules: HashSet<Triple> = by_rules.into_iter().flatten().collect();
             check_stop()?;
             // The classes of the remaining equalities: the region's, and those of the
@@ -1399,21 +1434,35 @@ fn update_body<B: Base + ?Sized>(
     let settled: &GroundProgram = &program;
     // Each task's probe of a candidate counts on its own poller, before the search makes
     // one of its own. The first answer a stop ended ends them all.
-    let others: Vec<Option<Triple>> = candidates
-        .par_iter()
-        .copied()
-        .map_init(
-            || Poller::new(stop),
-            |poll, fact| -> Result<Option<Triple>, Stopped> {
-                let poll = poll.as_ref().ok_or(Stopped)?;
-                let recloses = recloses.contains(&fact[1]);
-                Ok(((internal(fact[1]) || !base.is_asserted(fact, poll)?)
-                    && settled.derivable_with(&remaining, fact, !recloses, stop)?)
-                .then_some(fact))
-            },
-        )
-        .collect::<Result<_, Stopped>>()
-        .map_err(stopped)?;
+    let check_candidate =
+        |poll: &Option<Poller<'_>>, fact: Triple| -> Result<Option<Triple>, Stopped> {
+            let poll = poll.as_ref().ok_or(Stopped)?;
+            let recloses = recloses.contains(&fact[1]);
+            Ok(((internal(fact[1]) || !base.is_asserted(fact, poll)?)
+                && settled.derivable_with(&remaining, fact, !recloses, stop)?)
+            .then_some(fact))
+        };
+    let others: Vec<Option<Triple>> = if candidates.len() >= PARALLEL_CANDIDATES {
+        candidates
+            .par_iter()
+            .copied()
+            .map_init(
+                || Poller::new(stop),
+                |poll, fact| check_candidate(poll, fact),
+            )
+            .collect::<Result<_, Stopped>>()
+            .map_err(stopped)?
+    } else if candidates.is_empty() {
+        Vec::new()
+    } else {
+        let poll = Poller::new(stop);
+        candidates
+            .iter()
+            .copied()
+            .map(|fact| check_candidate(&poll, fact))
+            .collect::<Result<_, Stopped>>()
+            .map_err(stopped)?
+    };
     rederived.extend(others.into_iter().flatten());
     check_stop()?;
 
@@ -2776,5 +2825,161 @@ mod budget_tests {
             }
         }
         mismatches
+    }
+
+    /// Wraps a [`VisitsBase`] to record whenever any read runs on a Rayon worker thread.
+    struct PoolCheckingBase<B> {
+        inner: B,
+        pool_reads: AtomicUsize,
+    }
+
+    impl<B: VisitsBase> PoolCheckingBase<B> {
+        fn record(&self) {
+            if rayon::current_thread_index().is_some() {
+                self.pool_reads.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
+
+    impl<B: VisitsBase> VisitsBase for PoolCheckingBase<B> {
+        fn visit(&self, pattern: [Option<u64>; 3], visit: &mut Visit<'_, '_>) {
+            self.record();
+            self.inner.visit(pattern, visit);
+        }
+
+        fn size(&self, pattern: [Option<u64>; 3], probe: Probe<'_, '_>) -> Result<usize, Stopped> {
+            self.record();
+            self.inner.size(pattern, probe)
+        }
+
+        fn size_up_to(
+            &self,
+            pattern: [Option<u64>; 3],
+            limit: usize,
+            probe: Probe<'_, '_>,
+        ) -> Result<usize, Stopped> {
+            self.record();
+            self.inner.size_up_to(pattern, limit, probe)
+        }
+
+        fn holds(&self, fact: Triple, probe: Probe<'_, '_>) -> Result<bool, Stopped> {
+            self.record();
+            self.inner.holds(fact, probe)
+        }
+
+        fn asserts(&self, fact: Triple, probe: Probe<'_, '_>) -> Result<bool, Stopped> {
+            self.record();
+            self.inner.asserts(fact, probe)
+        }
+    }
+
+    /// Small incremental insert and delete updates (including overdeletion, backward proof
+    /// filtering, rederivation, and equality checks) stay on the caller's thread without
+    /// entering the Rayon pool and match full materialisation.
+    #[test]
+    fn small_delta_updates_stay_on_caller_thread_and_match_materialise() {
+        std::thread::spawn(|| {
+            let mut vocab = LocalVocabulary::default();
+            let schema = Schema::owl(&mut vocab);
+            let rdf_type = schema.rdf_type();
+            let sub_class = vocab.iri("http://www.w3.org/2000/01/rdf-schema#subClassOf");
+            let same_as = vocab.iri("http://www.w3.org/2002/07/owl#sameAs");
+            let c1 = vocab.iri("http://example.org/C1");
+            let c2 = vocab.iri("http://example.org/C2");
+            let c3 = vocab.iri("http://example.org/C3");
+            let a = vocab.iri("http://example.org/a");
+            let b = vocab.iri("http://example.org/b");
+            let d = vocab.iri("http://example.org/d");
+
+            let rules = crate::rulesets::Ruleset::Owl2Rl
+                .rules(&mut vocab)
+                .expect("owl2-rl rules");
+            let compiled = Rules {
+                rules: &rules,
+                lists: None,
+                schema: &schema,
+                equality: Some(same_as),
+            };
+            let mut asserted_before = vec![
+                [c1, sub_class, c2],
+                [c2, sub_class, c3],
+                [a, rdf_type, c1],
+                [a, same_as, b],
+            ];
+            asserted_before.sort_unstable();
+            let before = batch::materialise(&asserted_before, &rules, None, &schema);
+
+            // 1. Small insert on a caller outside Rayon.
+            let inserted = [[d, rdf_type, c1]];
+            let mut asserted_after_ins = asserted_before.clone();
+            asserted_after_ins.extend(inserted);
+            asserted_after_ins.sort_unstable();
+            let expected_ins = batch::materialise(&asserted_after_ins, &rules, None, &schema);
+            let stack_ins: Vec<Triple> = before
+                .derived
+                .iter()
+                .copied()
+                .filter(|f| asserted_after_ins.binary_search(f).is_err())
+                .collect();
+            let base_ins = PoolCheckingBase {
+                inner: MemoryBase::new(&asserted_after_ins, &stack_ins),
+                pool_reads: AtomicUsize::new(0),
+            };
+            let upd_ins = update(&base_ins, &inserted, &[], compiled, None);
+            assert_eq!(
+                maintained(&stack_ins, &upd_ins),
+                expected_ins.derived,
+                "small insert closure mismatch"
+            );
+            assert_eq!(
+                base_ins.pool_reads.load(Ordering::Relaxed),
+                0,
+                "small insert update entered the Rayon pool"
+            );
+
+            // 2. Small delete exercising overdelete + backward proofs + rederive + equality.
+            let deleted = [[a, rdf_type, c1]];
+            let asserted_after_del: Vec<Triple> = asserted_before
+                .iter()
+                .copied()
+                .filter(|f| !deleted.contains(f))
+                .collect();
+            let expected_del = batch::materialise(&asserted_after_del, &rules, None, &schema);
+            let stack_del: Vec<Triple> = before
+                .derived
+                .iter()
+                .copied()
+                .filter(|f| asserted_after_del.binary_search(f).is_err())
+                .collect();
+            let base_del = PoolCheckingBase {
+                inner: MemoryBase::new(&asserted_after_del, &stack_del),
+                pool_reads: AtomicUsize::new(0),
+            };
+            let upd_del = update_with(
+                &base_del,
+                &[],
+                &deleted,
+                compiled,
+                None,
+                NEVER,
+                Policy {
+                    force: Some(Plan::Dred),
+                    ..Policy::default()
+                },
+            )
+            .expect("never stopped");
+            assert_eq!(
+                maintained(&stack_del, &upd_del),
+                expected_del.derived,
+                "small delete closure mismatch"
+            );
+            assert_eq!(
+                base_del.pool_reads.load(Ordering::Relaxed),
+                0,
+                "small delete update entered the Rayon pool"
+            );
+        })
+        .join()
+        .expect("caller thread");
     }
 }
