@@ -3,13 +3,11 @@ use std::time::Duration;
 use anyhow::{Context, Result};
 
 use crate::policy::{
-    DEFAULT_QUERY_MEMORY_BYTES, PolicyConfig, RateLimitConfig, RequestLimits, RequestTimeouts,
-    SparqlParseErrorProfile,
+    PolicyConfig, RateLimitConfig, RequestLimits, RequestTimeouts, SparqlParseErrorProfile,
 };
 
 use super::auth_env::parse_auth_config;
-use super::env_names as names;
-use super::env_values::{parse_bool, parse_bytes, parse_millis, parse_u64, parse_usize};
+use super::settings;
 use super::source::ConfigSource;
 
 pub(super) fn parse_policy_config(
@@ -19,85 +17,54 @@ pub(super) fn parse_policy_config(
     Ok(PolicyConfig {
         auth: parse_auth_config(source)?,
         limits: RequestLimits {
-            max_query_bytes: parse_bytes(
-                source,
-                names::MAX_QUERY_BYTES,
-                crate::policy::DEFAULT_MAX_QUERY_BYTES,
-            )?,
-            max_query_memory_bytes: match source.get(names::MAX_QUERY_MEMORY_BYTES) {
-                Some(text) => {
-                    super::units::parse_memory_limit(&text, machine, names::MAX_QUERY_MEMORY_BYTES)?
-                        as usize
-                }
-                None => DEFAULT_QUERY_MEMORY_BYTES,
-            },
-            max_update_bytes: parse_bytes(
-                source,
-                names::MAX_UPDATE_BYTES,
-                crate::policy::DEFAULT_MAX_UPDATE_BYTES,
-            )?,
-            max_rdf_upload_bytes: parse_bytes(
-                source,
-                names::MAX_RDF_UPLOAD_BYTES,
-                crate::policy::DEFAULT_MAX_RDF_UPLOAD_BYTES,
-            )?,
+            max_query_bytes: settings::MAX_QUERY_BYTES.read_bytes(source)?,
+            max_query_memory_bytes: settings::MAX_QUERY_MEMORY_BYTES
+                .read_memory_limit(source, machine)? as usize,
+            max_update_bytes: settings::MAX_UPDATE_BYTES.read_bytes(source)?,
+            max_rdf_upload_bytes: settings::MAX_RDF_UPLOAD_BYTES.read_bytes(source)?,
         },
         rate_limits: RateLimitConfig {
-            window: Duration::from_secs(parse_u64(source, names::RATE_LIMIT_WINDOW_SECS, 60)?),
-            read_requests_per_window: parse_usize(source, names::READ_REQUESTS_PER_WINDOW, 0)?,
-            write_requests_per_window: parse_usize(source, names::WRITE_REQUESTS_PER_WINDOW, 0)?,
-            admin_requests_per_window: parse_usize(source, names::ADMIN_REQUESTS_PER_WINDOW, 0)?,
+            window: Duration::from_secs(settings::RATE_LIMIT_WINDOW_SECS.read_u64(source)?),
+            read_requests_per_window: settings::READ_REQUESTS_PER_WINDOW.read_usize(source)?,
+            write_requests_per_window: settings::WRITE_REQUESTS_PER_WINDOW.read_usize(source)?,
+            admin_requests_per_window: settings::ADMIN_REQUESTS_PER_WINDOW.read_usize(source)?,
         },
         timeouts: RequestTimeouts {
-            query: Duration::from_millis(parse_millis(source, names::QUERY_TIMEOUT_MS, 30_000)?),
-            update: Duration::from_millis(parse_millis(source, names::UPDATE_TIMEOUT_MS, 60_000)?),
-            graph_read: Duration::from_millis(parse_millis(
-                source,
-                names::GRAPH_READ_TIMEOUT_MS,
-                30_000,
-            )?),
-            graph_write: Duration::from_millis(parse_millis(
-                source,
-                names::GRAPH_WRITE_TIMEOUT_MS,
-                60_000,
-            )?),
+            query: Duration::from_millis(settings::QUERY_TIMEOUT_MS.read_duration_ms(source)?),
+            update: Duration::from_millis(settings::UPDATE_TIMEOUT_MS.read_duration_ms(source)?),
+            graph_read: Duration::from_millis(
+                settings::GRAPH_READ_TIMEOUT_MS.read_duration_ms(source)?,
+            ),
+            graph_write: Duration::from_millis(
+                settings::GRAPH_WRITE_TIMEOUT_MS.read_duration_ms(source)?,
+            ),
         },
-        sparql_parse_error_profile: parse_sparql_parse_error_profile(
-            source.get(names::SPARQL_PARSE_ERROR_PROFILE).as_deref(),
+        sparql_parse_error_profile: settings::SPARQL_PARSE_ERROR_PROFILE.read_choice(
+            source,
+            &[
+                SparqlParseErrorProfile::ProblemJson,
+                SparqlParseErrorProfile::PlainText,
+                SparqlParseErrorProfile::PlainText,
+            ],
         )?,
-        expose_operator_ui: parse_bool(source, names::ENABLE_OPERATOR_UI, true)?,
-        expose_metrics: parse_bool(source, names::ENABLE_METRICS, true)?,
-        access: match source
-            .get(names::ACCESS_POLICY)
-            .filter(|p| !p.trim().is_empty())
-        {
+        expose_operator_ui: settings::ENABLE_OPERATOR_UI.read_bool(source)?,
+        expose_metrics: settings::ENABLE_METRICS.read_bool(source)?,
+        access: match settings::ACCESS_POLICY.read_optional_trimmed(source) {
             None => None,
             Some(path) => Some(std::sync::Arc::new(
-                crate::access::load(std::path::Path::new(path.trim()))
-                    .with_context(|| names::ACCESS_POLICY)?,
+                crate::access::load(std::path::Path::new(&path))
+                    .with_context(|| settings::ACCESS_POLICY.env)?,
             )),
         },
-        workspace_base: source
-            .get(names::WORKSPACE_BASE)
-            .map(|base| base.trim().to_owned())
-            .filter(|base| !base.is_empty())
-            .unwrap_or_else(|| "urn:nrese:".to_owned()),
-        local_logins: parse_bool(source, names::LOCAL_LOGINS, true)?,
-        trusted_proxies: super::auth_env::parse_ranges(source, names::AUTH_TRUSTED_PROXIES)?,
-        import_directory: source
-            .get(names::IMPORT_DIR)
-            .map(|dir| dir.trim().to_owned())
-            .filter(|dir| !dir.is_empty())
+        workspace_base: settings::WORKSPACE_BASE
+            .read_optional_trimmed(source)
+            .unwrap_or_else(|| settings::WORKSPACE_BASE.default_str().to_owned()),
+        local_logins: settings::LOCAL_LOGINS.read_bool(source)?,
+        trusted_proxies: super::auth_env::parse_ranges(source, settings::AUTH_TRUSTED_PROXIES.env)?,
+        import_directory: settings::IMPORT_DIR
+            .read_optional_trimmed(source)
             .map(std::path::PathBuf::from),
     })
-}
-
-fn parse_sparql_parse_error_profile(value: Option<&str>) -> Result<SparqlParseErrorProfile> {
-    match value.unwrap_or("problem-json") {
-        "problem-json" => Ok(SparqlParseErrorProfile::ProblemJson),
-        "plain-text" | "fuseki-plain-text" => Ok(SparqlParseErrorProfile::PlainText),
-        other => anyhow::bail!("invalid SPARQL parse error profile: {other}"),
-    }
 }
 
 #[cfg(test)]

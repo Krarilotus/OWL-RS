@@ -575,3 +575,18 @@ fn load_of_a_clash_owl2_dl_reads_differently_fails_as_undecided()
     );
     Ok(())
 }
+
+/// Pins the current `--help` output and exit status byte-for-byte before config refactors.
+#[test]
+fn help_output_is_pinned() -> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    let output = run(Command::new(env!("CARGO_BIN_EXE_nrese-server"))
+        .current_dir(dir.path())
+        .env_remove("RUST_LOG")
+        .env("NO_COLOR", "1")
+        .arg("--help"))?;
+    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(output.stdout, "");
+    assert_eq!(output.stderr, "Error: unsupported argument: \"--help\"\n");
+    Ok(())
+}

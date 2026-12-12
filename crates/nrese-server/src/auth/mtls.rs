@@ -5,6 +5,9 @@ use axum::http::HeaderMap;
 use crate::auth::{AccessGrant, Authenticated, Identity};
 use crate::error::ApiError;
 
+/// Default client-certificate subject header (`auth.mtls.subject_header`).
+pub const DEFAULT_SUBJECT_HEADER: &str = "x-client-cert-subject";
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MtlsConfig {
     /// The header a TLS-terminating proxy passes the client certificate's subject in. It

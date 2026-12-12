@@ -1,5 +1,5 @@
 mod client;
-mod config;
+pub(crate) mod config;
 mod gemini;
 mod json;
 mod openrouter;
