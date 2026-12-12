@@ -145,7 +145,7 @@ fn a_successor_that_really_does_not_fit_drops_u1() {
     assert!(upper.eligible.contains(fact));
     assert_eq!(upper.stack.len(), count);
     let pinned = view_until(&store, &before, None, None).unwrap().unwrap();
-    assert!(in_view(pinned.upper_snapshot().unwrap().unwrap(), fact));
+    assert!(in_view(&pinned.upper_snapshot().unwrap().unwrap(), fact));
 
     // The commit reported the refusal, and its pinned revision can now rebuild.
     let recovered = report(&store);

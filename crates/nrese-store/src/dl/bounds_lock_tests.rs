@@ -194,10 +194,10 @@ fn a_rebuild_after_the_version_is_taken_does_not_mix_revisions() {
     assert!(contains_program_fact(&current, after));
     assert_eq!(
         (
-            in_view(old_upper, [x, rdf_type, id("urn:test:Before")]),
-            in_view(old_upper, [x, rdf_type, id("urn:test:After")]),
-            in_view(upper, [x, rdf_type, id("urn:test:Before")]),
-            in_view(upper, [x, rdf_type, id("urn:test:After")]),
+            in_view(&old_upper, [x, rdf_type, id("urn:test:Before")]),
+            in_view(&old_upper, [x, rdf_type, id("urn:test:After")]),
+            in_view(&upper, [x, rdf_type, id("urn:test:Before")]),
+            in_view(&upper, [x, rdf_type, id("urn:test:After")]),
         ),
         (true, false, false, true),
         "each publication uses its own compiled program"
@@ -596,9 +596,9 @@ fn a_bulk_replacement_builds_eligibility_for_its_own_revision() {
         .upper_snapshot()
         .expect("replacement upper bound")
         .expect("replacement upper bound fits");
-    assert!(in_view(old_upper, fact("urn:test:A")));
-    assert!(!in_view(latest_upper, fact("urn:test:A")));
-    assert!(in_view(latest_upper, fact("urn:test:After")));
+    assert!(in_view(&old_upper, fact("urn:test:A")));
+    assert!(!in_view(&latest_upper, fact("urn:test:A")));
+    assert!(in_view(&latest_upper, fact("urn:test:After")));
 }
 
 /// Part B T6. Repeated publishers cannot force a diagnostic to restart its pinned read.

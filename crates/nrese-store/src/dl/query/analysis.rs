@@ -939,19 +939,31 @@ fn denied_read(
 /// name) may be entailed equal to another where the ontology allows one individual only
 /// (`owl:Thing ⊑ {:a}`), though neither bound says so. On the RL route no upper bound is
 /// built: denied there (that an OWL 2 RL ontology can't force one individual isn't argued).
-pub(super) fn untyped_same_as(query: &Query, view: &View) -> Result<Option<String>, &'static str> {
+pub(super) fn untyped_same_as(
+    query: &Query,
+    view: &View,
+    deadline: Option<std::time::Instant>,
+    cancellation: &CancellationToken,
+) -> StoreResult<Result<Option<String>, &'static str>> {
     let has_upper = view.has_upper() && !view.rules;
     let id = |iri: &str| view.lower.lookup(NamedNodeRef::new_unchecked(iri).into());
-    let untyped = |n: &str| -> Result<bool, &'static str> {
+    let stop = || cancellation.is_cancelled();
+    let untyped = |n: &str| -> StoreResult<Result<bool, &'static str>> {
         if !has_upper {
-            return Ok(true);
+            return Ok(Ok(true));
         }
         let (Some(s), Some(p), Some(o)) = (id(n), id(RDF_TYPE), id(OWL_THING)) else {
-            return Ok(true);
+            return Ok(Ok(true));
         };
-        Ok(!view.upper_exists(Some(s), p, Some(o)).expect("has_upper")?)
+        match view
+            .upper_exists_until(Some(s), p, Some(o), deadline, Some(&stop))
+            .expect("has_upper")
+        {
+            Ok(exists) => Ok(Ok(!exists)),
+            Err(err) => Ok(Err(super::upper_error(err, cancellation)?)),
+        }
     };
-    let mut found: Result<Option<String>, &'static str> = Ok(None);
+    let mut found: StoreResult<Result<Option<String>, &'static str>> = Ok(Ok(None));
     pattern_of(query).find(&mut |node| {
         if let Node::Pattern(GraphPattern::Bgp { patterns }) = node {
             for t in patterns {
@@ -964,15 +976,19 @@ pub(super) fn untyped_same_as(query: &Query, view: &View) -> Result<Option<Strin
                 {
                     for n in [a.as_str(), b.as_str()] {
                         match untyped(n) {
-                            Ok(true) => {
-                                found = Ok(Some(format!(
+                            Ok(Ok(true)) => {
+                                found = Ok(Ok(Some(format!(
                                     "<{OWL_SAME_AS}> of <{n}>, which no upper bound types"
-                                )));
+                                ))));
                                 return true;
                             }
-                            Ok(false) => {}
-                            Err(why) => {
-                                found = Err(why);
+                            Ok(Ok(false)) => {}
+                            Ok(Err(why)) => {
+                                found = Ok(Err(why));
+                                return true;
+                            }
+                            Err(err) => {
+                                found = Err(err);
                                 return true;
                             }
                         }
@@ -995,32 +1011,48 @@ pub(super) fn untyped_same_as(query: &Query, view: &View) -> Result<Option<Strin
 pub(super) fn every_name(
     q: &Analysis,
     view: &View,
-) -> Result<Option<(String, bool)>, &'static str> {
+    deadline: Option<std::time::Instant>,
+    cancellation: &CancellationToken,
+) -> StoreResult<Result<Option<(String, bool)>, &'static str>> {
     if !view.has_upper() {
-        return Ok(None);
+        return Ok(Ok(None));
     }
     let id = |iri: &str| view.lower.lookup(NamedNodeRef::new_unchecked(iri).into());
     let Some(domain) = id(&nrese_dl::internal::u1("domain")) else {
-        return Ok(None);
+        return Ok(Ok(None));
     };
-    let any =
-        |s, p, o| -> Result<bool, &'static str> { view.upper_exists(s, p, o).expect("has_upper") };
-    let typed = |n: &str| -> Result<bool, &'static str> {
+    let stop = || cancellation.is_cancelled();
+    let any = |s, p, o| -> StoreResult<Result<bool, &'static str>> {
+        match view
+            .upper_exists_until(s, p, o, deadline, Some(&stop))
+            .expect("has_upper")
+        {
+            Ok(exists) => Ok(Ok(exists)),
+            Err(err) => Ok(Err(super::upper_error(err, cancellation)?)),
+        }
+    };
+    let typed = |n: &str| -> StoreResult<Result<bool, &'static str>> {
         match (id(n), id(RDF_TYPE), id(OWL_THING)) {
             (Some(s), Some(p), Some(o)) => any(Some(s), p, Some(o)),
-            _ => Ok(false),
+            _ => Ok(Ok(false)),
         }
     };
     // An open end: `Some(true)` at a name, or at a variable that reaches the answer only
     // through an expression (one row of the answer variables can't pose either).
-    let open = |end: &End, fact: bool| -> Result<Option<bool>, &'static str> {
-        Ok(match end {
+    let open = |end: &End, fact: bool| -> StoreResult<Result<Option<bool>, &'static str>> {
+        Ok(Ok(match end {
             End::Var(v) if fact && q.answers.as_ref().is_some_and(|a| a.contains(v)) => Some(false),
             End::Var(v) => (fact && q.reaching.contains(v)).then_some(true),
-            End::Term(Some(n)) => (fact && !typed(n)?).then_some(true),
+            End::Term(Some(n)) => match fact {
+                false => None,
+                true => match typed(n)? {
+                    Ok(typed) => (!typed).then_some(true),
+                    Err(why) => return Ok(Err(why)),
+                },
+            },
             End::Step => fact.then_some(true),
             End::Term(None) | End::Hidden => None,
-        })
+        }))
     };
     let mut found: Option<(&str, bool)> = None;
     for atom in &q.atoms {
@@ -1039,11 +1071,25 @@ pub(super) fn every_name(
             },
             None => None,
         };
-        let subject = open(&atom.ends[0], any(Some(domain), p, c)?)?;
-        let object = open(
-            &atom.ends[1],
-            class.is_none() && any(None, p, Some(domain))?,
-        )?;
+        let subject_fact = match any(Some(domain), p, c)? {
+            Ok(fact) => fact,
+            Err(why) => return Ok(Err(why)),
+        };
+        let subject = match open(&atom.ends[0], subject_fact)? {
+            Ok(subject) => subject,
+            Err(why) => return Ok(Err(why)),
+        };
+        let object_fact = match class.is_none() {
+            false => false,
+            true => match any(None, p, Some(domain))? {
+                Ok(fact) => fact,
+                Err(why) => return Ok(Err(why)),
+            },
+        };
+        let object = match open(&atom.ends[1], object_fact)? {
+            Ok(object) => object,
+            Err(why) => return Ok(Err(why)),
+        };
         let Some(named) = subject.max(object) else {
             continue;
         };
@@ -1053,7 +1099,7 @@ pub(super) fn every_name(
             Some((first, prev)) => (first, prev || named),
         });
     }
-    Ok(found.map(|(what, named)| (what.to_owned(), named)))
+    Ok(Ok(found.map(|(what, named)| (what.to_owned(), named))))
 }
 
 /// Whether `pattern`, under its projection, is ordered: then a slice of it keeps the
@@ -1170,10 +1216,19 @@ pub(super) fn check_closed_for_answers(
 ) -> StoreResult<Answers> {
     use crate::query_executor::evaluate_bound;
     let lower = evaluate_bound(&view.lower, prepared, settings, cancellation, memory)?;
-    let Ok(upper) = view.upper_snapshot().expect("closed_for_answers needs U1") else {
-        return Ok(lower);
+    let stop = || cancellation.is_cancelled();
+    let upper = match view
+        .upper_snapshot_until(prepared.deadline(), Some(&stop))
+        .expect("closed_for_answers needs U1")
+    {
+        Ok(upper) => upper,
+        Err(super::super::bounds::UpperError::Left) => {
+            cancellation.check()?;
+            return Ok(lower);
+        }
+        Err(_) => return Ok(lower),
     };
-    let upper = evaluate_bound(upper, prepared, settings, cancellation, memory)?;
+    let upper = evaluate_bound(&*upper, prepared, settings, cancellation, memory)?;
     match (&lower, &upper) {
         (Answers::Boolean(l), Answers::Boolean(u)) => {
             assert_eq!(l, u, "skolem-only-gap: {}", prepared.text());

@@ -607,12 +607,12 @@ fn not_compiled() -> GaveUp {
 ///
 /// **No lock here is held across Rayon work, a wait, or a call into the engine**: under
 /// `state` and `view` runs only serial
-/// work over what is in memory. U1's change, its builds, its taxonomy and a view's runs
-/// all run with none held, so whoever waits for one of these locks waits for a holder
-/// that waits for nothing. A build several readers want is built once through a
-/// [`BuildCell`]: a reader off the pool waits for it; one on a Rayon worker builds its
-/// own (the bounded rule, `research-designs.md` §8). Lock order: the engine's writer slot,
-/// the pipeline's ground cache, then `state` (a leaf); a cell's own lock, then `view` or
+/// work over what is in memory. U1's change, its builds, its taxonomy, a view's runs and its
+/// lazy upper snapshot all run with none held, so whoever waits for one of these locks waits
+/// for a holder that waits for nothing. A build several readers want is built once through a
+/// [`BuildCell`]: a reader off the pool waits for it with its own deadline and stop; one on a
+/// Rayon worker builds its own (the bounded rule, `research-designs.md` §8). Lock order: the
+/// engine's writer slot, the pipeline's ground cache, then `state` (a leaf); a cell's own lock, then `view` or
 /// `state`; every dictionary lock after them. Inside a build cell, the end of a build nests
 /// the cell's `building` mutex → the build's `state` mutex → its terminal's lock; nothing
 /// takes an outer one of these while holding an inner one.
@@ -1032,34 +1032,44 @@ impl std::fmt::Debug for Bounds {
 }
 
 /// Reason reported whenever the upper bound's derived snapshot cannot fit the queries' pool.
-const UPPER_VIEW_REFUSED: &str =
+pub(crate) const UPPER_VIEW_REFUSED: &str =
     "the upper bound isn't available: its view doesn't fit the queries' memory";
+
+/// Why a caller could not obtain a [`View`]'s lazily materialised upper snapshot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum UpperError {
+    /// The upper snapshot did not fit the bounds' kept memory budget.
+    Refused,
+    /// This caller's deadline expired or its stop fired before the upper snapshot was available
+    /// (any in-flight build continues for other readers; no new build was started).
+    Left,
+    /// The in-flight upper snapshot build ended without producing a snapshot (e.g. panicked).
+    Failed,
+}
 
 /// Lazy materialisation of L ∪ U1 as a derived [`Snapshot`]. Closed queries and lower-only
 /// paths never build the derived snapshot; point existence checks answer directly from
 /// `view.lower` plus `upper.stack` and `upper.eligible` when U1 has no equality classes.
+///
+/// Materialisation runs through an opaque [`BuildCell`] with no lock held across
+/// `with_inferred_derived_within` or Rayon work: waiters off the pool join with their own
+/// deadline and stop, Rayon workers build their own without waiting, and a memory-refused or
+/// abandoned build leaves `built` unset so a later request retries once room is free.
 struct LazyUpper {
     snapshot: Snapshot,
     upper: UpperVersion,
     /// L's taxonomy memberships beyond the RL closure, kept charged to `kept` until dropped.
     lower: ChargedVec<Triple>,
     kept: Arc<nrese_exec::Budget>,
-    build_lock: Mutex<()>,
-    built: OnceLock<Snapshot>,
+    builds: BuildCell<(), Snapshot>,
+    built: OnceLock<Arc<Snapshot>>,
     /// The store's bounds, for the lock tests' seam ([`seam::Point::UpperSnapshot`]).
     #[cfg(test)]
     bounds: usize,
 }
 
 impl LazyUpper {
-    fn snapshot(&self) -> Result<&Snapshot, &'static str> {
-        if let Some(snapshot) = self.built.get() {
-            return Ok(snapshot);
-        }
-        let _guard = lock(&self.build_lock);
-        if let Some(snapshot) = self.built.get() {
-            return Ok(snapshot);
-        }
+    fn build(&self) -> Result<Arc<Snapshot>, UpperError> {
         #[cfg(test)]
         seam::at_key(self.bounds, seam::Point::UpperSnapshot);
         let classes = self.upper.classes();
@@ -1076,12 +1086,12 @@ impl LazyUpper {
             .len()
             .checked_add(self.upper.stack.len())
             .and_then(|n| n.checked_add(self.upper.eligible.len()))
-            .ok_or(UPPER_VIEW_REFUSED)?;
+            .ok_or(UpperError::Refused)?;
         let mut triples = ChargedVec::with_capacity(Arc::clone(&self.kept), capacity)
-            .map_err(|_| UPPER_VIEW_REFUSED)?;
+            .map_err(|_| UpperError::Refused)?;
         if classes.is_empty() {
             for &t in self.lower.iter() {
-                triples.push(encode(t)).map_err(|_| UPPER_VIEW_REFUSED)?;
+                triples.push(encode(t)).map_err(|_| UpperError::Refused)?;
             }
         } else {
             for &[s, p, o] in self.lower.iter() {
@@ -1091,7 +1101,7 @@ impl LazyUpper {
                         p,
                         classes.representative(o),
                     ]))
-                    .map_err(|_| UPPER_VIEW_REFUSED)?;
+                    .map_err(|_| UpperError::Refused)?;
             }
         }
         for t @ [_, p, _] in self
@@ -1103,7 +1113,7 @@ impl LazyUpper {
             if held_by_lower(&self.lower, classes, t) || p == clash {
                 continue;
             }
-            triples.push(encode(t)).map_err(|_| UPPER_VIEW_REFUSED)?;
+            triples.push(encode(t)).map_err(|_| UpperError::Refused)?;
         }
         // Derived from `snapshot` alone, so the view keeps its publication (dictionary 3.0b):
         // one of the method's two allowed callers (the workspace's clippy.toml).
@@ -1111,24 +1121,68 @@ impl LazyUpper {
         let upper_view = self
             .snapshot
             .with_inferred_derived_within(&triples, &self.kept)
-            .map_err(|_| UPPER_VIEW_REFUSED)?;
+            .map_err(|_| UpperError::Refused)?;
         drop(triples);
         // Read expanded to every identity of U1's classes (the stack keeps representatives).
         let upper_view = match classes.is_empty() {
             true => upper_view,
             false => upper_view.with_equality(Some(TermId::from_raw(self.upper.same_as()))),
         };
-        let _ = self.built.set(upper_view);
-        Ok(self.built.get().expect("upper snapshot just built"))
+        Ok(Arc::new(upper_view))
     }
 
-    fn exists(
+    fn snapshot_until(
+        &self,
+        deadline: Option<std::time::Instant>,
+        stop: Option<&dyn Fn() -> bool>,
+    ) -> Result<Arc<Snapshot>, UpperError> {
+        if let Some(snapshot) = self.built.get() {
+            return Ok(Arc::clone(snapshot));
+        }
+        // A stopped caller claims no build. One past its deadline still builds one nobody is
+        // building: the view it holds stood for L ∪ U1 before the snapshot was made lazy.
+        let stopped = || stop.is_some_and(|stop| stop());
+        if stopped() {
+            return Err(UpperError::Left);
+        }
+        match self.builds.claim((), Kind::Opaque, || {
+            self.built.get().map(|s| Some(Arc::clone(s)))
+        }) {
+            Claim::Build(builder) => match self.build() {
+                Ok(snapshot) => {
+                    let _ = self.built.set(Arc::clone(&snapshot));
+                    let kept = self.built.get().map_or(snapshot, Arc::clone);
+                    builder.end(End::Kept(Arc::clone(&kept)));
+                    Ok(kept)
+                }
+                Err(err) => {
+                    builder.end(End::Unkept(None));
+                    Err(err)
+                }
+            },
+            Claim::Wait(flight) => match flight.join(deadline, &stopped) {
+                Joined::Told(Ended::End(End::Kept(snapshot) | End::Unkept(Some(snapshot)))) => {
+                    Ok(snapshot)
+                }
+                Joined::Told(Ended::End(End::Unkept(None))) => Err(UpperError::Refused),
+                Joined::Told(Ended::End(End::Empty | End::Later) | Ended::Abandoned) => {
+                    Err(UpperError::Failed)
+                }
+                Joined::Busy => self.build(),
+                Joined::Left => Err(UpperError::Left),
+            },
+        }
+    }
+
+    fn exists_until(
         &self,
         lower_view: &Snapshot,
         subject: Option<TermId>,
         predicate: TermId,
         object: Option<TermId>,
-    ) -> Result<bool, &'static str> {
+        deadline: Option<std::time::Instant>,
+        stop: Option<&dyn Fn() -> bool>,
+    ) -> Result<bool, UpperError> {
         let pattern = QuadPattern {
             subject,
             predicate: Some(predicate),
@@ -1153,7 +1207,7 @@ impl LazyUpper {
             return Ok(self.upper.stack.scan(key).next().is_some()
                 || self.upper.eligible.scan(key).next().is_some());
         }
-        let snapshot = self.snapshot()?;
+        let snapshot = self.snapshot_until(deadline, stop)?;
         Ok(snapshot.exists_in(ReadModel::Materialised, &pattern))
     }
 }
@@ -1198,21 +1252,36 @@ impl View {
     }
 
     /// Whether a fact matching `(subject, predicate, object)` exists in L ∪ U1, answering
-    /// directly without materialising the derived upper snapshot when U1 has no equality classes.
-    pub(crate) fn upper_exists(
+    /// directly without materialising the derived upper snapshot when U1 has no equality classes,
+    /// and respecting the caller's deadline and stop whenever materialisation is required.
+    pub(crate) fn upper_exists_until(
         &self,
         subject: Option<TermId>,
         predicate: TermId,
         object: Option<TermId>,
-    ) -> Option<Result<bool, &'static str>> {
-        self.upper
-            .as_ref()
-            .map(|upper| upper.exists(&self.lower, subject, predicate, object))
+        deadline: Option<std::time::Instant>,
+        stop: Option<&dyn Fn() -> bool>,
+    ) -> Option<Result<bool, UpperError>> {
+        self.upper.as_ref().map(|upper| {
+            upper.exists_until(&self.lower, subject, predicate, object, deadline, stop)
+        })
     }
 
-    /// L ∪ U1 as a derived [`Snapshot`], built on first use and charged to the bounds' budget.
-    pub(crate) fn upper_snapshot(&self) -> Option<Result<&Snapshot, &'static str>> {
-        self.upper.as_ref().map(LazyUpper::snapshot)
+    /// L ∪ U1 as a derived [`Snapshot`], built on first use through an opaque [`BuildCell`]
+    /// and charged to the bounds' budget, respecting the caller's deadline and stop.
+    pub(crate) fn upper_snapshot_until(
+        &self,
+        deadline: Option<std::time::Instant>,
+        stop: Option<&dyn Fn() -> bool>,
+    ) -> Option<Result<Arc<Snapshot>, UpperError>> {
+        self.upper
+            .as_ref()
+            .map(|upper| upper.snapshot_until(deadline, stop))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn upper_snapshot(&self) -> Option<Result<Arc<Snapshot>, UpperError>> {
+        self.upper_snapshot_until(None, None)
     }
 
     #[cfg(test)]
@@ -2430,7 +2499,7 @@ fn parts(
         upper: upper.clone(),
         lower,
         kept: Arc::clone(kept),
-        build_lock: Mutex::new(()),
+        builds: BuildCell::default(),
         built: OnceLock::new(),
         #[cfg(test)]
         bounds,
