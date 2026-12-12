@@ -695,13 +695,14 @@ scm-avf2: (?c1 owl:allValuesFrom ?y), (?c1 owl:onProperty ?p1), (?c2 owl:allValu
 
 #[cfg(test)]
 mod tests {
-    /// Spec (OWL 2 Direct Semantics §1): a declared annotation property's domain entails no
-    /// membership. The local evaluation of the same facts without that declaration reads it
-    /// as an object-property domain and derives the membership.
+    /// Spec (reasoning-semantics.md, the `owl2-ql` row: as in v1.5.0, the rules read an
+    /// annotation property's domain as any property's): a local evaluation of `:note`'s domain
+    /// and its use derives the membership, with `:note` declared an annotation property or not.
     #[test]
-    fn a_local_ql_evaluation_reads_the_annotation_declarations_of_its_state() {
-        use super::{LocalVocabulary, Ruleset, Vocabulary};
+    fn a_local_ql_evaluation_reads_an_annotation_propertys_domain_as_any_propertys() {
+        use super::{Ruleset, Vocabulary};
         use crate::batch::{Schema, materialise};
+        use crate::vocabulary::LocalVocabulary;
 
         let mut vocabulary = LocalVocabulary::default();
         let [note, doc, alice, bob] = ["note", "Doc", "alice", "bob"]
@@ -715,13 +716,13 @@ mod tests {
             [alice, note, bob],
             [note, rdf_type, annotation],
         ];
-        for (facts, expected) in [(&asserted[..2], true), (&asserted[..], false)] {
-            let rules = Ruleset::Owl2Ql.rules_for(&mut vocabulary, facts).unwrap();
+        let rules = Ruleset::Owl2Ql.rules(&mut vocabulary).unwrap();
+        for facts in [&asserted[..2], &asserted[..]] {
             let result = materialise(facts, &rules, None, &schema);
-            assert_eq!(
+            assert!(
                 result.derived.contains(&[alice, rdf_type, doc]),
-                expected,
-                "the declaration controls the domain inference"
+                "declared: {}",
+                facts.len() == 3
             );
         }
     }
@@ -785,9 +786,8 @@ mod tests {
     }
 
     /// A ruleset's fingerprint is FNV-1a (64-bit) over the semantics version, its name, its
-    /// text, the name and text of each OWL 2 RL rule it adds, its axioms, and the name and
-    /// version of each semantic part its compile uses, in that order: the value stored
-    /// reasoning states carry, whether computed now or remembered.
+    /// text, the name and text of each OWL 2 RL rule it adds, and its axioms, in that order:
+    /// the value stored reasoning states carry, whether computed now or remembered.
     #[test]
     fn every_fingerprint_is_the_fnv1a_of_its_parts() {
         fn fnv1a(parts: &[&[u8]]) -> u64 {
@@ -810,14 +810,6 @@ mod tests {
                 parts.push(rule.source.as_bytes());
             }
             parts.push(ruleset.axioms().as_bytes());
-            // The parts' versions, little-endian, as `SEMANTICS_VERSION`'s.
-            let versions: Vec<(&str, [u8; 4])> = (ruleset.parts().iter())
-                .map(|part| (part.version().0, part.version().1.to_le_bytes()))
-                .collect();
-            for (name, version) in &versions {
-                parts.push(name.as_bytes());
-                parts.push(version);
-            }
             // Asked twice: the remembered value is the computed one.
             for _ in 0..2 {
                 assert_eq!(ruleset.fingerprint(), fnv1a(&parts), "{}", ruleset.name());
@@ -825,14 +817,16 @@ mod tests {
         }
     }
 
-    /// Spec (reasoning-semantics.md, "Freshness"): both fingerprints include the
-    /// semantics version. Only `owl2-ql` includes the annotation-reading version.
-    /// Pin both fingerprints so a change to the rule text or either version is visible.
+    /// Spec (reasoning-semantics.md, "Freshness": a build that changes what a ruleset derives
+    /// rebuilds its stores once): both fingerprints include the semantics version. `owl2-ql`'s
+    /// no longer includes the annotation-reading part, whose build's value was
+    /// `9df9bb4fb7867e15`, so its stores rebuild once. Pin both fingerprints so a change to the
+    /// rule text or either version is visible.
     #[test]
-    fn fingerprints_include_the_list_version_and_the_ql_annotation_part() {
+    fn fingerprints_include_the_list_version() {
         let [ql, rl] =
             [Ruleset::Owl2Ql, Ruleset::Owl2Rl].map(|r| format!("{:016x}", r.fingerprint()));
-        assert_eq!(ql, "9df9bb4fb7867e15");
+        assert_eq!(ql, "349cb9548e228fcf");
         assert_eq!(rl, "b15897ac165ac0c1");
     }
 }

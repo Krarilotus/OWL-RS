@@ -5,8 +5,7 @@ use nrese_reasoner::{ReasonerConfig, ReasonerService, ReasoningMode, UserRules};
 
 use super::{Certificate, Literal, PublicationBasis, StoreService, hooks};
 use crate::{
-    CancellationToken, MutationPipeline, QlConsistency, QlRewritingMode, SparqlQueryRequest,
-    SparqlUpdateRequest, StatementOp, StatementsRequest, StoreConfig, StoreError,
+    CancellationToken, MutationPipeline, QlConsistency, SparqlQueryRequest, StoreConfig, StoreError,
 };
 
 const PREFIXES: &str = "PREFIX : <http://example.com/> \
@@ -104,32 +103,6 @@ fn pipeline(mode: ReasoningMode, data: &str) -> MutationPipeline {
     pipeline
 }
 
-fn pending_membership(store: &StoreService) -> bool {
-    let pending = StatementsRequest::new(vec![StatementOp::Update(SparqlUpdateRequest::new(
-        format!("{PREFIXES} INSERT DATA {{ :note a owl:AnnotationProperty }}"),
-    ))]);
-    let prepared = store
-        .prepare_query(&SparqlQueryRequest::all(format!(
-            "{PREFIXES} ASK {{ :alice a :Doc }}"
-        )))
-        .expect("prepared ASK");
-    let mut payload = Vec::new();
-    store
-        .run_query_pending(&pending, &prepared, &CancellationToken::new(), &mut payload)
-        .expect("pending ASK");
-    let answer: serde_json::Value = serde_json::from_slice(&payload).expect("ASK JSON");
-    answer["boolean"].as_bool().expect("ASK boolean")
-}
-
-fn pending_fixture() -> MutationPipeline {
-    let pipeline = pipeline(
-        ReasoningMode::Owl2Ql,
-        ":note rdfs:domain :Doc . :alice :note :value .",
-    );
-    pipeline.store().set_ql_rewriting(QlRewritingMode::Off);
-    pipeline
-}
-
 // Spec: docs/ops/http-api.md:107. EXPLAIN and the plan carry the same bare complete
 // claim that the query sends for an asserted-only read.
 #[test]
@@ -193,25 +166,6 @@ fn read_basis_dl_bulk_load_without_rules_is_not_certified() {
     ));
 }
 
-// Spec: docs/spec/02-storage-and-transactions.md:24 and docs/spec/reasoning-semantics.md:95.
-// A declaration rebuild uses the committed base's program. Declaring the property to be an
-// annotation removes its domain inference even if the registered program is cleared meanwhile.
-#[test]
-fn read_basis_pending_base_keeps_its_program_during_registration() {
-    let pipeline = pending_fixture();
-    let store = pipeline.store();
-    let writer = Arc::clone(store);
-    hooks::AFTER_PENDING_BASE.set(Some(Box::new(move || writer.use_reasoning_rules(None))));
-    assert!(
-        !pending_membership(store),
-        "pending read used rules installed after its base"
-    );
-    assert!(
-        pending_membership(store),
-        "a fresh read uses the publication without rules"
-    );
-}
-
 // Spec: docs/spec/02-storage-and-transactions.md:24 and docs/spec/reasoning-semantics.md:130.
 // A DL mode switch can replace the publication without incrementing its revision. The held
 // view still reports DL's undecided literal while the next one reports the rules' verdict.
@@ -269,26 +223,6 @@ fn read_basis_repository_information_survives_revalidation() {
     let latest = store.publication_report();
     assert_eq!(latest.claim.consistency(), Consistent);
     assert!(latest.revision > held.revision && !latest.quarantined);
-}
-
-// Spec: docs/spec/02-storage-and-transactions.md:24 and docs/spec/reasoning-semantics.md:95.
-// A read during registration sees the published program and certificate as a pair.
-#[test]
-fn read_basis_registration_gap_keeps_the_published_program() {
-    let pipeline = pending_fixture();
-    let store = pipeline.store();
-    let reader = Arc::clone(store);
-    hooks::AFTER_RULES_REGISTERED.set(Some(Box::new(move || {
-        assert!(
-            !pending_membership(&reader),
-            "pending read used rules before their publication"
-        );
-    })));
-    store.use_reasoning_rules(None);
-    assert!(
-        pending_membership(store),
-        "the next read uses the newly published rules"
-    );
 }
 
 // Spec: read-boundary contract §4.5. The QL rules cannot decide the negated

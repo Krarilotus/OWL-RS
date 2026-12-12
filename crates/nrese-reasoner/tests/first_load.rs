@@ -298,12 +298,13 @@ fn a_first_load_tolerates_a_violation_the_axioms_had_before() {
     );
 }
 
-/// Spec: in OWL 2 Direct Semantics (§1), an annotation assertion has no logical meaning.
-/// When a first load declares `ex:note` an annotation property, its self-edge is consistent
-/// even if a user axiom typed the property irreflexive before the load. A valid warm cache
-/// on that base must give the same introduced-only verdict as a cold one.
+/// Spec: docs/spec/reasoning-semantics.md, the `owl2-ql` row: the rules read an annotation
+/// property's statements as any property's. When a first load declares `ex:note` an
+/// annotation property and uses it on a self-edge, a user axiom that typed it irreflexive
+/// before the load makes the load clash. A valid warm cache on that base must give the same
+/// verdict as a cold one.
 #[test]
-fn a_ql_first_load_judges_its_own_annotation_set_with_a_warm_cache() {
+fn a_ql_first_load_judges_an_annotation_propertys_self_edge_alike_with_a_warm_cache() {
     use nrese_reasoner::{RuleProgram, UserRules};
     let user = std::sync::Arc::new(
         UserRules::n3(
@@ -312,7 +313,9 @@ fn a_ql_first_load_judges_its_own_annotation_set_with_a_warm_cache() {
         )
         .unwrap(),
     );
-    let rules = RuleProgram::new(Some(Ruleset::Owl2Ql), Some(user)).unwrap();
+    let rules = RuleProgram::new(Some(Ruleset::Owl2Ql), Some(user))
+        .unwrap()
+        .with_closure_denials(true);
     let engine = Engine::new(EngineConfig {
         background_maintenance: false,
         ..EngineConfig::default()
@@ -335,9 +338,8 @@ fn a_ql_first_load_judges_its_own_annotation_set_with_a_warm_cache() {
         }
         let done = maintain(&program, cache, &mut tx, &|| false).unwrap();
         assert!(
-            done.violations.consistent(),
-            "{case} cache: the first load must be accepted, got {:?}",
-            done.violations.first()
+            !done.violations.consistent(),
+            "{case} cache: the irreflexive annotation property's self-edge must clash"
         );
     }
 }

@@ -34,18 +34,27 @@ fn insert(pipeline: &MutationPipeline, data: &str) -> Result<(), MutationError> 
         .map(|_| ())
 }
 
-/// Annotation declarations take effect in the first load and on later edits.
-/// The last removal restores domain inference and the irreflexive denial.
+/// Spec (docs/spec/reasoning-semantics.md, the `owl2-ql` row: the rules read an annotation
+/// property's statements as any property's): an annotation declaration changes nothing the
+/// rules read, in the first load or on later edits. A first load using an irreflexive
+/// annotation property on a self-edge is refused. Declaring `:note` an annotation property,
+/// and removing the declaration again, keeps its domain inference and its irreflexive denial.
 #[test]
-fn ql_annotation_binding_follows_the_asserted_set() {
+fn ql_annotation_declarations_change_nothing_the_rules_read() {
     let pipe = pipeline(StoreConfig::in_memory());
+    assert!(matches!(
+        insert(
+            &pipe,
+            ":first a owl:AnnotationProperty, owl:IrreflexiveProperty ; rdfs:domain :Other . \
+             :z :first :z .",
+        ),
+        Err(MutationError::Rejected(_))
+    ));
     insert(
         &pipe,
-        ":note a owl:IrreflexiveProperty ; rdfs:domain :Doc . :x :note :y . \
-         :first a owl:AnnotationProperty, owl:IrreflexiveProperty ; rdfs:domain :Other . \
-         :z :first :z .",
+        ":note a owl:IrreflexiveProperty ; rdfs:domain :Doc . :x :note :y .",
     )
-    .expect("the first load reads its own annotation declaration");
+    .expect("the first load");
     let ask = |pattern| {
         let answer = pipe
             .store()
@@ -55,23 +64,23 @@ fn ql_annotation_binding_follows_the_asserted_set() {
             .as_bool()
             .unwrap()
     };
-    assert!(!ask(":z a :Other"));
-    assert!(ask(":x a :Doc"));
-    assert!(matches!(
-        insert(&pipe, ":x :note :x ."),
-        Err(MutationError::Rejected(_))
-    ));
+    let self_edge_refused = || {
+        matches!(
+            insert(&pipe, ":x :note :x ."),
+            Err(MutationError::Rejected(_))
+        )
+    };
+    assert!(ask(":x a :Doc") && self_edge_refused(), "undeclared");
     insert(&pipe, ":note a owl:AnnotationProperty .").unwrap();
-    assert!(!ask(":x a :Doc"));
+    assert!(ask(":x a :Doc") && self_edge_refused(), "declared");
     pipe.execute_update_str(&format!(
         "{PREFIXES}DELETE DATA {{ :note a owl:AnnotationProperty }}"
     ))
     .unwrap();
-    assert!(ask(":x a :Doc"));
-    assert!(matches!(
-        insert(&pipe, ":x :note :x ."),
-        Err(MutationError::Rejected(_))
-    ));
+    assert!(
+        ask(":x a :Doc") && self_edge_refused(),
+        "declaration removed"
+    );
 }
 
 /// Spec: with OWL 2 QL consistency assessment off, a clash that requires the
@@ -114,10 +123,11 @@ fn ql_assessment_off_admits_a_clash_outside_the_closure_checks() {
 }
 
 /// Spec: with assessment off, OWL 2 QL retains the closure's denials even
-/// under the policy that refuses undecided writes.
-/// A guarded premise contributes to a clash only for a logical property.
+/// under the policy that refuses undecided writes. They read an annotation property's
+/// premises as any property's (docs/spec/reasoning-semantics.md, the `owl2-ql` row), so a
+/// declaration of `:p` refuses the same facts.
 #[test]
-fn ql_assessment_off_keeps_denials_and_annotation_reading() {
+fn ql_assessment_off_keeps_denials_whatever_a_property_is_declared() {
     let ill_typed_literal = ":x :p \"abc\"^^xsd:integer .";
     let cases = [
         (":A owl:disjointWith :B . :x a :A .", ":x a :B .", false),
@@ -141,8 +151,8 @@ fn ql_assessment_off_keeps_denials_and_annotation_reading() {
         (":p rdfs:range xsd:integer .", ill_typed_literal, true),
     ];
     let mut failures = Vec::new();
-    for (schema, fact, annotation_control) in cases {
-        let declarations: &[&str] = if annotation_control {
+    for (schema, fact, also_declared) in cases {
+        let declarations: &[&str] = if also_declared {
             &["", ":p a owl:AnnotationProperty ."]
         } else {
             &[""]
@@ -154,16 +164,12 @@ fn ql_assessment_off_keeps_denials_and_annotation_reading() {
             });
             insert(&pipeline, &format!("{schema} {declaration}")).expect("setup");
             let result = insert(&pipeline, fact);
-            let expected = if declaration.is_empty() {
-                matches!(
-                    &result,
-                    Err(MutationError::Rejected(rejection))
-                        if rejection.kind == RejectKind::Inconsistent
-                            && rejection.consistency.is_none()
-                )
-            } else {
-                result.is_ok()
-            };
+            let expected = matches!(
+                &result,
+                Err(MutationError::Rejected(rejection))
+                    if rejection.kind == RejectKind::Inconsistent
+                        && rejection.consistency.is_none()
+            );
             if !expected {
                 failures.push(format!("{schema} {declaration} + {fact}: {result:?}"));
             } else if declaration.is_empty() && fact == ill_typed_literal {
@@ -335,10 +341,13 @@ fn ql_assessment_off_entailment_requires_a_current_closure_and_reports_clashes()
     ));
 }
 
-/// Spec: the configured closure changes identity when the assessment setting changes.
-/// A missing or name-only marker also calls for settlement before serving.
+/// Spec: both assessment settings compile the same `owl2-ql` program (the closure's checks
+/// stay on beside the assessment), so the closure keeps its identity when the setting
+/// changes: a store reopened with the other setting is current and serves without a rebuild.
+/// A missing or name-only marker calls for settlement before serving, which gives the same
+/// identity.
 #[test]
-fn ql_assessment_setting_reopen_settles_under_the_receiving_program() {
+fn ql_assessment_setting_reopen_keeps_the_closures_identity() {
     use nrese_store::QlConsistency::{Off, On};
 
     for marker in ["current", "missing", "name only"] {
@@ -363,26 +372,31 @@ fn ql_assessment_setting_reopen_settles_under_the_receiving_program() {
             "name only" => std::fs::write(path, "ruleset owl2-ql\n").expect("name-only marker"),
             _ => {}
         }
-        let mut previous = original;
-        for (setting, verdict, label, next) in [
+        for (step, (setting, verdict, label, next)) in [
             (Off, "not-assessed", "sound-only", ":y"),
             (On, "consistent", "complete", ":z"),
-        ] {
+        ]
+        .into_iter()
+        .enumerate()
+        {
             let pipe = pipeline(config(setting));
             let store = pipe.store();
-            let before = store.current_revision();
-            assert!(before >= initial_revision, "{marker}");
-            assert!(!store.reasoning_is_current(Ruleset::Owl2Ql), "{marker}");
-            store.rematerialise(Ruleset::Owl2Ql).expect("settlement");
-            assert_ne!(
-                store.reasoning_state().unwrap().fingerprint,
-                previous,
-                "{marker}"
+            assert!(store.current_revision() >= initial_revision, "{marker}");
+            // Only the first open after a missing or name-only marker has anything to settle.
+            let current = marker == "current" || step > 0;
+            assert_eq!(
+                store.reasoning_is_current(Ruleset::Owl2Ql),
+                current,
+                "{marker}, {setting:?}"
             );
-            previous = store.reasoning_state().unwrap().fingerprint;
-            if marker == "current" {
-                assert_eq!(store.current_revision(), before, "same inferred rows");
+            if !current {
+                store.rematerialise(Ruleset::Owl2Ql).expect("settlement");
             }
+            assert_eq!(
+                store.reasoning_state().unwrap().fingerprint,
+                original,
+                "{marker}, {setting:?}"
+            );
             assert_eq!(store.consistency().as_str(), verdict, "{marker}");
             assert!(!store.is_quarantined(), "{marker}");
             for _ in 0..2 {
@@ -398,12 +412,15 @@ fn ql_assessment_setting_reopen_settles_under_the_receiving_program() {
             insert(&pipe, &format!("{next} a :A .")).expect("next write");
             assert_eq!(store.consistency().as_str(), verdict, "{marker}");
         }
-        assert_eq!(previous, original, "the original On identity returns");
     }
 }
 
-/// Spec: an unchanged rules program restores a repair hold at open. Changing
-/// the setting to On can replace a rules hold with an undecided assessment.
+/// Spec: an unchanged rules program restores a repair hold at open. Both settings compile
+/// the same program, so a store the ranged datatype check holds, reopened with the
+/// assessment on, needs no rebuild. With the assessment on, its verdict decides whether a
+/// published store is held (docs/spec/reasoning-semantics.md, consistency): it reads the
+/// ill-typed literal as `undecided`, so the store isn't held, at the open or after a rebuild,
+/// though the rebuild's datatype check still finds the literal.
 #[test]
 fn ql_assessment_open_restores_or_settles_repair_holds() {
     use nrese_store::QlConsistency::{Off, On};
@@ -468,11 +485,13 @@ fn ql_assessment_open_restores_or_settles_repair_holds() {
     }
     let reopened = pipeline(StoreConfig::on_disk(dir.path()).with_ql_consistency(On));
     let store = reopened.store();
-    assert!(!store.reasoning_is_current(Ruleset::Owl2Ql));
+    assert!(store.reasoning_is_current(Ruleset::Owl2Ql));
+    assert!(!store.is_quarantined(), "at open");
     let report = store.rematerialise(Ruleset::Owl2Ql).unwrap();
+    assert_eq!(report.violations, 1, "the ranged datatype check");
     assert_eq!(report.consistency.verdict, "undecided");
     assert_eq!(store.consistency().as_str(), "undecided");
-    assert!(!store.is_quarantined());
+    assert!(!store.is_quarantined(), "after a rebuild");
 }
 
 /// Spec: startup, first and later writes, an explicit rebuild, recertification and

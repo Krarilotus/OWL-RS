@@ -17,10 +17,11 @@
 //! - `DisjointObjectProperties(:p :q :r)` (n-ary, §3.2.5) with `:x :p :y` and `:x :q :y`:
 //!   Table 6 needs `(:p)OP ∩ (:q)OP = ∅`.
 //!
-//! And the converse: annotations "have no semantic meaning in OWL 2" (Direct Semantics §1), so
-//! an annotation property's domain or range (`AnnotationPropertyDomain` / `Range`, which
-//! OWL 2 QL allows, Profiles §3.2.5) entails no membership, and data clashing only through one
-//! has a model: it is consistent, and its membership isn't an answer.
+//! And annotation properties: annotations "have no semantic meaning in OWL 2" (Direct
+//! Semantics §1), but the `owl2-ql` rules read an annotation property's statements (its
+//! assertions, domain, range and sub-property statements) as any property's, as v1.5.0 did
+//! (docs/spec/reasoning-semantics.md, the `owl2-ql` row). So its domain types its subjects, and
+//! a commit clashing only through one is refused by the closure's checks.
 
 use std::sync::Arc;
 
@@ -94,8 +95,9 @@ const CONTROLS: [(&str, &str, &str); 3] = [
 ];
 
 /// An annotation property's domain or range (`:note`, declared one) that, read as an object
-/// property's, would put `:alice` (a `:Person`) in `:Doc` and so into a clash. Each has a model
-/// in which `:alice` isn't a `:Doc`.
+/// property's as the `owl2-ql` rules read it, puts `:alice` (a `:Person`) in `:Doc`, and so into
+/// a clash where `:Doc` is disjoint from `:Person`. (In OWL 2 each has a model in which `:alice`
+/// isn't a `:Doc`.)
 const ANNOTATION_AXIOMS: [(&str, &str); 3] = [
     (
         "an annotation domain beside a disjointness",
@@ -171,7 +173,9 @@ fn a_refused_fact_write_names_only_its_clash() {
     assert!(evidence.len() <= 8, "{} premises", evidence.len());
 }
 
-/// A commit's outcome: `applied`, `refused` as inconsistent, or `failed` with any other error.
+/// A commit's outcome: `applied`, `refused` as inconsistent, `refused by a rule check` (a
+/// clash the closure's checks find where the assessment doesn't), or `failed` with any other
+/// error.
 fn commit(pipeline: &MutationPipeline, data: &str) -> String {
     apply(pipeline, &format!("INSERT DATA {{ {data} }}"))
 }
@@ -186,6 +190,9 @@ fn apply(pipeline: &MutationPipeline, update: &str) -> String {
         Ok(_) => "applied".to_owned(),
         Err(MutationError::Rejected(r)) if r.kind == RejectKind::Inconsistent => {
             "refused".to_owned()
+        }
+        Err(MutationError::Rejected(r)) if r.kind == RejectKind::RulePolicy => {
+            "refused by a rule check".to_owned()
         }
         Err(e) => format!("failed: {e:?}"),
     }
@@ -360,23 +367,32 @@ fn the_same_axioms_without_a_clash_stay_consistent() {
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
-/// Spec (module docs, Direct Semantics §1): under `owl2-ql` each of [`ANNOTATION_AXIOMS`] is
-/// applied as a commit, after which `:alice a :Doc` is read `false`; loaded and rebuilt, the
-/// store is consistent, not in quarantine, and the read is `false` again, with the QL rewriting
-/// on or as configured.
+/// Spec (module docs): under `owl2-ql` the rules read each of [`ANNOTATION_AXIOMS`] as an
+/// object property's domain or range, so `:alice a :Doc` follows. Where `:Doc` is disjoint from
+/// `:Person`, the commit is refused by the closure's `cax-dw` check, which the assessment (it
+/// reads the domain as OWL 2 does) doesn't override, and nothing is committed. Beside a
+/// complement, for which the `owl2-ql` closure has no check, the commit is applied and the
+/// membership is an answer. Loaded past the gates and rebuilt, with the QL rewriting on or as
+/// configured, the membership is an answer and the assessment's verdict, consistent, holds
+/// nothing in quarantine. (The read's status word isn't this test's subject.)
 #[test]
-fn an_annotation_propertys_domain_and_range_mean_nothing_under_owl2_ql() {
+fn an_annotation_propertys_domain_and_range_type_under_owl2_ql() {
     let mut wrong = Vec::new();
     for (name, data) in ANNOTATION_AXIOMS {
         let store = store(QlRewritingMode::Auto);
         let committed = commit(&pipeline(&store, ReasoningMode::Owl2Ql), data);
         let after = read(&store, ":alice a :Doc");
-        if committed != "applied" || !after.starts_with("false, ") {
+        let expected = if name.contains("complement") {
+            ("applied", "true, ")
+        } else {
+            ("refused by a rule check", "false, ")
+        };
+        if committed != expected.0 || !after.starts_with(expected.1) {
             wrong.push(format!("{name}, committed: {committed}, read {after}"));
         }
         for ql in [QlRewritingMode::Auto, QlRewritingMode::On] {
             let found = loaded(ReasoningMode::Owl2Ql, ql, data, ":alice a :Doc");
-            if !found.starts_with("consistent, quarantined false, read false, ") {
+            if !found.starts_with("consistent, quarantined false, read true, ") {
                 wrong.push(format!("{name}, loaded, {ql:?}: {found}"));
             }
         }
@@ -384,13 +400,12 @@ fn an_annotation_propertys_domain_and_range_mean_nothing_under_owl2_ql() {
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
-/// Spec: what keeps its meaning beside [`an_annotation_propertys_domain_and_range_mean_nothing_under_owl2_ql`].
+/// Spec: what keeps its meaning beside [`an_annotation_propertys_domain_and_range_type_under_owl2_ql`].
 /// Under `owl2-ql` an object property's domain (`ObjectPropertyDomain`, Direct Semantics
 /// Table 6) and an undeclared property's (which the OWL reader reads as an object property's)
-/// still type its subject: `:alice a :Doc` is read `true`. Under `owl2-rl` (RDF-Based Semantics,
+/// type its subject: `:alice a :Doc` is read `true`. Under `owl2-rl` (RDF-Based Semantics,
 /// where `rdfs:domain` and `rdfs:range` hold for every property: RDFS entailment patterns
-/// rdfs2 and rdfs3) each of [`ANNOTATION_AXIOMS`] is still refused. (Guards against skipping
-/// more than annotation properties: red only when the skip reaches them.)
+/// rdfs2 and rdfs3) each of [`ANNOTATION_AXIOMS`] is refused.
 #[test]
 fn other_properties_domains_keep_their_meaning() {
     let mut wrong = Vec::new();
@@ -425,10 +440,11 @@ fn other_properties_domains_keep_their_meaning() {
 /// as an annotation: an annotation property's assertion (`:x :note :v`), its domain or range,
 /// or an `rdfs:subPropertyOf` with an annotation property at either end. `:note` is declared
 /// an annotation property, `:p` and `:q` object properties. The case's name is the rule; the
-/// data has a model; the question (where there is one) is a consequence only an annotation
-/// would give, so it isn't an answer. The last four each reach the closure through one of
-/// those positions alone (a domain or range's subject; a sub-property statement's subject;
-/// its object), so each position is stated on its own.
+/// question (where there is one) is a consequence only reading the annotation as an axiom
+/// gives; where there is none, the rule is a check the data fails read that way. The last
+/// four each reach the closure through one of those positions alone (a domain or range's
+/// subject; a sub-property statement's subject; its object), so each position is stated on
+/// its own.
 const ANNOTATION_READINGS: [(&str, &str, Option<&str>); 18] = [
     (
         "prp-spo1",
@@ -523,24 +539,29 @@ const ANNOTATION_READINGS: [(&str, &str, Option<&str>); 18] = [
     ),
 ];
 
-/// Spec (module docs, Direct Semantics §1; the OWL reader's readings: an annotation
-/// property's assertion, its domain and range, and an `rdfs:subPropertyOf` with an annotation
-/// property at either end, are annotations, with no axiom): under `owl2-ql`, each of [`ANNOTATION_READINGS`] is
-/// applied as a commit, and its question, if it has one, is read `false`; loaded and rebuilt,
-/// the store is consistent, not in quarantine, and the question is `false` again, the QL
-/// rewriting on or as configured.
+/// Spec (module docs): under `owl2-ql` the rules read each of [`ANNOTATION_READINGS`] as an
+/// axiom. A case with a question is applied as a commit, and its question is read `true`; the
+/// three checks (`prp-asyp`, `prp-irp`, `prp-pdw`) refuse their commit, though the
+/// assessment, which reads the annotation as OWL 2 does, doesn't. Loaded past the gates and
+/// rebuilt, with the QL rewriting on or as configured, a question is read `true` again, and
+/// the assessment holds nothing in quarantine: it is consistent in the two cases where `:note`
+/// appears only in a domain or range statement, and undecided in the others.
 #[test]
-fn no_owl2_ql_rule_reads_an_annotation_as_an_axiom() {
+fn each_owl2_ql_rule_reads_an_annotation_property_as_any_property() {
     let declarations = ":note a owl:AnnotationProperty . :p a owl:ObjectProperty . \
                         :q a owl:ObjectProperty . ";
     let mut wrong = Vec::new();
     for (rule, data, question) in ANNOTATION_READINGS {
         let data = format!("{declarations}{data}");
         let asked = question.unwrap_or(":nothing a :Asked");
+        let (outcome, answer) = match question {
+            Some(_) => ("applied", "true, "),
+            None => ("refused by a rule check", "false, "),
+        };
         let store = store(QlRewritingMode::Auto);
         let committed = commit(&pipeline(&store, ReasoningMode::Owl2Ql), &data);
         let after = read(&store, asked);
-        if committed != "applied" || !after.starts_with("false, ") {
+        if committed != outcome || !after.starts_with(answer) {
             wrong.push(format!("{rule}, committed: {committed}, read {after}"));
         }
         for ql in [QlRewritingMode::Auto, QlRewritingMode::On] {
@@ -550,7 +571,8 @@ fn no_owl2_ql_rule_reads_an_annotation_as_an_axiom() {
             } else {
                 "undecided"
             };
-            if !found.starts_with(&format!("{verdict}, quarantined false, read false, ")) {
+            let answer = question.is_some();
+            if !found.starts_with(&format!("{verdict}, quarantined false, read {answer}, ")) {
                 wrong.push(format!("{rule}, loaded, {ql:?}: {found}"));
             }
         }
@@ -558,61 +580,30 @@ fn no_owl2_ql_rule_reads_an_annotation_as_an_axiom() {
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
-/// Spec: a store with a custom program answers what that program entails, and the user's
-/// rules are the user's choice (as `equality_rule_names_tests` states of their names); the
-/// guard against annotation readings is on `owl2-ql`'s built-in rules only
-/// (reasoning-semantics.md, "User rules (Notation3)"). On
-/// `owl2-ql`, a user rule `(?p rdfs:subPropertyOf ?q), (?x ?p ?y)
-/// -> (?x ?q ?y)` applies to `:note`, declared an annotation property: with
-/// `:note rdfs:subPropertyOf :q` and `:x :note :v` committed, `:x :q :v` is read `true`.
-#[test]
-fn a_user_rule_on_owl2_ql_reads_an_annotation_property_as_written() {
-    let rules = nrese_reasoner::UserRules::n3(
-        "user.n3",
-        "@prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .
-         { ?p rdfs:subPropertyOf ?q . ?x ?p ?y } => { ?x ?q ?y } .",
-    )
-    .expect("the rules compile");
-    let config = ReasonerConfig::for_mode(ReasoningMode::Owl2Ql)
-        .with_rules(Some(Arc::new(rules)))
-        .expect("rules on a ruleset");
-    let store = store(QlRewritingMode::Auto);
-    let reasoning =
-        MutationPipeline::new(Arc::clone(&store), Arc::new(ReasonerService::new(config)));
-    let data = ":note a owl:AnnotationProperty ; rdfs:subPropertyOf :q . :x :note :v .";
-    let committed = commit(&reasoning, data);
-    let after = read(&store, ":x :q :v");
-    assert!(
-        committed == "applied" && after.starts_with("true, "),
-        "committed: {committed}, read {after}"
-    );
-}
-
-/// A property's domain, with `:alice` using it: `:alice a :Doc` follows while `:note` isn't
-/// declared an annotation property (the OWL reader reads the domain as an object property's),
-/// and doesn't once it is.
+/// A property's domain, with `:alice` using it: `:alice a :Doc` follows whether or not `:note`
+/// is declared an annotation property, as the `owl2-ql` rules read its domain as any property's.
 const UNDECLARED_DOMAIN: &str = ":note rdfs:domain :Doc . :alice :note :x .";
 const DECLARATION: &str = ":note a owl:AnnotationProperty .";
 
-/// Spec (OWL 2 Direct Semantics §1): an annotation domain entails no membership in either
-/// closure compared by the equality diagnostic. The undeclared domain entails a membership.
+/// Spec (module docs): both closures the equality diagnostic compares hold the membership an
+/// annotation property's domain gives, as they hold an undeclared property's: two assertions
+/// and the membership, or, with the declaration, three assertions and the membership.
 #[test]
-fn the_ql_equality_diagnostic_counts_closures_with_their_annotation_set() {
+fn the_ql_equality_diagnostic_counts_an_annotation_domains_membership() {
     let ruleset = nrese_reasoner::rulesets::Ruleset::Owl2Ql;
-    for (case, declaration) in [("undeclared", ""), ("annotation", DECLARATION)] {
+    for (case, declaration, facts) in [("undeclared", "", 3), ("annotation", DECLARATION, 4)] {
         let store = store(QlRewritingMode::Auto);
         crate::support::load_past_the_pipeline(
             &store,
             &format!("{PREFIXES}{UNDECLARED_DOMAIN} {declaration}"),
         );
         let report = store.equality_report(ruleset);
-        // Two assertions and one membership, or three assertions alone.
         assert!(
-            report.contains("replicated closure 3 facts "),
+            report.contains(&format!("replicated closure {facts} facts ")),
             "{case}: {report}"
         );
         assert!(
-            report.contains("representatives 3 facts "),
+            report.contains(&format!("representatives {facts} facts ")),
             "{case}: {report}"
         );
     }
@@ -641,14 +632,13 @@ fn ask_pending(store: &StoreService, pending: &str, question: &str) -> bool {
         .contains("\"boolean\":true")
 }
 
-/// Spec (module docs; the reader's rule, under which a declaration makes `:note` an annotation
-/// property): a read inside a transaction answers by the transaction's own state. Under
-/// `owl2-ql`, over committed [`UNDECLARED_DOMAIN`], a pending declaration of `:note` makes
-/// `:alice a :Doc` `false` inside the transaction while the committed state still answers
-/// `true`; over the declaration committed too, a pending retraction of it makes the read
-/// `true` inside, while the committed state answers `false`.
+/// Spec (module docs): a read inside a transaction answers by the transaction's own state, and
+/// under `owl2-ql` a declaration of `:note` takes no membership away. Over committed
+/// [`UNDECLARED_DOMAIN`], `:alice a :Doc` is `true` outside the transaction and inside it with a
+/// declaration of `:note` pending; over the declaration committed too, it is `true` outside
+/// and inside it with the declaration's retraction pending.
 #[test]
-fn a_transaction_reads_by_its_own_declarations() {
+fn a_transaction_reads_an_annotation_domain_as_any_domain() {
     let mut wrong = Vec::new();
     let store = store(QlRewritingMode::Auto);
     let reasoning = pipeline(&store, ReasoningMode::Owl2Ql);
@@ -661,7 +651,7 @@ fn a_transaction_reads_by_its_own_declarations() {
             ":alice a :Doc",
         ),
     );
-    if committed != "applied" || !outside.starts_with("true, ") || inside {
+    if committed != "applied" || !outside.starts_with("true, ") || !inside {
         wrong.push(format!(
             "declaration pending: committed {committed}, outside {outside}, inside {inside}"
         ));
@@ -675,7 +665,7 @@ fn a_transaction_reads_by_its_own_declarations() {
             ":alice a :Doc",
         ),
     );
-    if committed != "applied" || !outside.starts_with("false, ") || !inside {
+    if committed != "applied" || !outside.starts_with("true, ") || !inside {
         wrong.push(format!(
             "retraction pending: committed {committed}, outside {outside}, inside {inside}"
         ));
@@ -683,10 +673,10 @@ fn a_transaction_reads_by_its_own_declarations() {
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
-/// Spec: pending statements read the committed closure unless the annotation-property set
-/// changes. Removing one graph's copy of a declaration that another graph still asserts
-/// leaves a pending assertion visible and its domain inference absent, just as with the
-/// pending assertion alone.
+/// Spec: pending statements read the committed closure; their inferences wait for the commit
+/// (`run_query_pending`). Removing one graph's copy of a declaration that another graph still
+/// asserts leaves a pending assertion visible and its domain inference absent, just as with
+/// the pending assertion alone.
 #[test]
 fn pending_removal_of_a_duplicate_declaration_keeps_the_committed_closure() {
     let store = store(QlRewritingMode::Auto);
@@ -717,10 +707,10 @@ fn pending_removal_of_a_duplicate_declaration_keeps_the_committed_closure() {
     }
 }
 
-/// Spec (module docs; the reader's rule): a replica answers as its primary at each revision it
-/// has taken. Under `owl2-ql` a primary commits [`UNDECLARED_DOMAIN`] (`:alice a :Doc` is
-/// `true`), then the declaration of `:note` (`false`), then its retraction (`true`); a replica
-/// that takes the primary's records after each commit answers as the primary each time.
+/// Spec (module docs): a replica answers as its primary at each revision it has taken. Under
+/// `owl2-ql` a primary commits [`UNDECLARED_DOMAIN`], then the declaration of `:note`, then its
+/// retraction, and `:alice a :Doc` is `true` after each; a replica that takes the primary's
+/// records after each commit answers as the primary each time.
 #[test]
 fn a_replica_follows_its_primary_across_a_declaration() {
     let (at, follows) = (
@@ -750,7 +740,7 @@ fn a_replica_follows_its_primary_across_a_declaration() {
         (
             "the declaration",
             format!("INSERT DATA {{ {DECLARATION} }}"),
-            "false, ",
+            "true, ",
         ),
         (
             "its retraction",
@@ -824,13 +814,12 @@ fn owl_thing_and_owl_nothing_in_their_own_places_stay_consistent() {
 const INFERRED_DECLARATION: &str = ":MyAP rdfs:subClassOf owl:AnnotationProperty . \
                                     :note a :MyAP ; rdfs:domain :Doc . :alice :note :x .";
 
-/// Spec (module docs; the reader's rule: a property is an annotation property by an asserted
-/// declaration, never by an inferred one, as a rebuild reads it): under `owl2-ql`, over
-/// committed [`INFERRED_DECLARATION`], `:alice a :Doc` is read `true`; committing
-/// [`DECLARATION`], whose statement the closure already held, makes it `false`; retracting it
-/// again, while the closure still infers it, makes it `true`.
+/// Spec (module docs): under `owl2-ql` an annotation property's domain types its subjects
+/// however the property is declared. Over committed [`INFERRED_DECLARATION`], `:alice a :Doc`
+/// is read `true`; it stays `true` after committing [`DECLARATION`], whose statement the
+/// closure already held, and after retracting it again, while the closure still infers it.
 #[test]
-fn a_declaration_counts_where_it_is_asserted_not_where_it_is_inferred() {
+fn an_annotation_domain_types_whether_its_declaration_is_asserted_or_inferred() {
     let store = store(QlRewritingMode::Auto);
     let reasoning = pipeline(&store, ReasoningMode::Owl2Ql);
     let mut wrong = Vec::new();
@@ -840,11 +829,7 @@ fn a_declaration_counts_where_it_is_asserted_not_where_it_is_inferred() {
             format!("INSERT DATA {{ {INFERRED_DECLARATION} }}"),
             true,
         ),
-        (
-            "asserted",
-            format!("INSERT DATA {{ {DECLARATION} }}"),
-            false,
-        ),
+        ("asserted", format!("INSERT DATA {{ {DECLARATION} }}"), true),
         (
             "retracted, still inferred",
             format!("DELETE DATA {{ {DECLARATION} }}"),
@@ -861,13 +846,14 @@ fn a_declaration_counts_where_it_is_asserted_not_where_it_is_inferred() {
 }
 
 /// Spec (the commit gate: in quarantine a commit is refused for a clash of its own and applied
-/// without one, as `mutation_pipeline_tests` states; Direct Semantics §1 for what an annotation
-/// property's statements mean): under `owl2-ql`, over a store in quarantine (`:x` in the
-/// disjoint `:A` and `:B`, loaded past the gates), each commit below is refused when it brings a
-/// clash and applied when it doesn't, whatever annotation property it declares or retracts: a
-/// clash (`:alice` in `:Doc`, disjoint from her `:Person`) alone or with an unrelated
-/// declaration; a declaration of `:note` used at once, whose domain then types nothing; the
-/// retraction of an irreflexive `:note`'s declaration, after which `:y :note :y` clashes; and,
+/// without one, as `mutation_pipeline_tests` states; the module docs for how the `owl2-ql`
+/// rules read an annotation property's statements): under `owl2-ql`, over a store in
+/// quarantine (`:x` in the disjoint `:A` and `:B`, loaded past the gates), each commit below is
+/// refused when it brings a clash and applied when it doesn't, whatever annotation property it
+/// declares or retracts: a clash (`:alice` in `:Doc`, disjoint from her `:Person`) alone or with
+/// an unrelated declaration; a declaration of `:note` used at once, whose domain still types
+/// `:alice` a `:Doc`; the retraction of an irreflexive `:note`'s declaration, after which the
+/// assessment, which read `:y :note :y` as an annotation before, finds it clashes; and,
 /// where `:alice a :Doc` clashes both asserted and derived (`:wrote`'s domain), its retraction
 /// alone, with an unrelated declaration, or with an unrelated retraction: the fact stays derived,
 /// so the clash held before and is not the commit's own.
@@ -894,7 +880,7 @@ fn a_redeclaring_commit_in_quarantine_is_judged_by_its_own_clashes() {
             "a declaration used at once",
             format!("{disjoint}:note rdfs:domain :Doc ."),
             "INSERT DATA { :note a owl:AnnotationProperty . :alice :note \"x\" . }",
-            "applied",
+            "refused",
         ),
         (
             "a retraction",
@@ -1234,14 +1220,14 @@ fn complement_assertion(class: &str) -> [nrese_rdf::Triple; 2] {
     ]
 }
 
-/// Spec (module docs, Direct Semantics §1; an explanation is a derivation by the rules, so it
-/// takes no step the closure doesn't): under `owl2-ql`, `:alice a :Doc` holds through `:p`, an
-/// object property with the domain `:Doc`, which `:alice :p :y` gets from its inverse `:q`;
-/// `:note`, an annotation property with the domain `:Doc` that `:alice` uses too, gives it no
-/// derivation, not even the shorter one it would be. Its explanation (the shortest derivation)
-/// and the union of its justifications name no statement about or with `:note`.
+/// Spec (module docs; an explanation is a derivation by the rules, the shortest one): under
+/// `owl2-ql`, `:alice a :Doc` holds through `:p`, an object property with the domain `:Doc`,
+/// which `:alice :p :y` gets from its inverse `:q`, and through `:note`, an annotation property
+/// with the domain `:Doc` that `:alice` uses, which the rules read as any property's. Its
+/// explanation is the shorter derivation, through `:alice :note :x` and `:note`'s domain, and
+/// the union of its justifications holds `:note`'s domain.
 #[test]
-fn an_explanation_takes_no_step_through_an_annotation_property() {
+fn an_explanation_takes_its_step_through_an_annotation_propertys_domain() {
     let data = ":note a owl:AnnotationProperty ; rdfs:domain :Doc . :alice :note :x . \
                 :p a owl:ObjectProperty ; owl:inverseOf :q ; rdfs:domain :Doc . \
                 :q a owl:ObjectProperty . :y :q :alice .";
@@ -1256,64 +1242,106 @@ fn an_explanation_takes_no_step_through_an_annotation_property() {
         rdf_type.as_ref().into(),
         doc.as_ref().into(),
     ];
-    let note = |terms: [&str; 3]| terms.contains(&"http://example.com/note");
+    let line = |s: &str, p: &str, o: &str| format!("{s} {p} {o}");
+    let use_of_note = line(
+        "http://example.com/alice",
+        "http://example.com/note",
+        "http://example.com/x",
+    );
+    let domain_of_note = line(
+        "http://example.com/note",
+        "http://www.w3.org/2000/01/rdf-schema#domain",
+        "http://example.com/Doc",
+    );
     let scope = nrese_store::ReadScope::All;
-    let mut wrong = Vec::new();
     let [s, p, o] = statement;
     let steps = (store.explain_statement(program(ReasoningMode::Owl2Ql), &scope, s, p, o))
-        .expect("explained");
-    match steps {
-        None => wrong.push("no explanation".to_owned()),
-        Some(steps) => wrong.extend(
-            (steps.iter())
-                .filter(|s| note([&s.subject, &s.predicate, &s.object]))
-                .map(|s| format!("explanation: {} {} {}", s.subject, s.predicate, s.object)),
-        ),
-    }
+        .expect("explained")
+        .expect("an explanation");
+    let steps: Vec<String> = (steps.iter())
+        .map(|s| line(&s.subject, &s.predicate, &s.object))
+        .collect();
+    assert!(
+        steps.contains(&use_of_note)
+            && steps.contains(&domain_of_note)
+            && !(steps.iter().flat_map(|s| s.split(' '))).any(|t| t == "http://example.com/q"),
+        "the explanation takes the step through :note, not through :q: {steps:#?}"
+    );
     let mode = nrese_store::reasoning::JustificationMode::Union;
     let union = (store.justify_statement(program(ReasoningMode::Owl2Ql), &scope, statement, mode))
-        .expect("justified");
-    match union {
-        None => wrong.push("no justification".to_owned()),
-        Some(answer) => wrong.extend(
-            (answer.sets.iter().flatten())
-                .filter(|s| note([&s.subject, &s.predicate, &s.object]))
-                .map(|s| format!("justification: {} {} {}", s.subject, s.predicate, s.object)),
-        ),
-    }
-    assert!(wrong.is_empty(), "{wrong:#?}");
+        .expect("justified")
+        .expect("a justification");
+    assert!(
+        (union.sets.iter().flatten())
+            .any(|s| line(&s.subject, &s.predicate, &s.object) == domain_of_note),
+        "the union of the justifications holds :note's domain"
+    );
 }
 
-/// Spec (module docs, Direct Semantics §1): a store's first commit, which the engine
-/// materialises at once (a first load), reads the annotation properties it declares itself, as
-/// a later commit does, and the program it leaves for the next commit reads them too. Under
-/// `owl2-ql`, a first commit declaring `:note` an annotation property with the domain `:Doc`
-/// (disjoint from `:Person`) and an irreflexive characteristic, used by `:alice`, a `:Person`,
-/// and by `:y :note :y`, is applied and types no one a `:Doc`; nor does a second commit
-/// using `:note` again.
+/// Spec (module docs): a store's first commit, which the engine materialises at once (a first
+/// load), reads the annotation properties it declares as a later commit does, and the program
+/// it leaves for the next commit reads them alike. Under `owl2-ql`, a first commit declaring
+/// `:note` an annotation property with the domain `:Doc` (disjoint from `:Person`) and an
+/// irreflexive characteristic, used by `:alice`, a `:Person`, and by `:y :note :y`, is refused
+/// by the closure's checks. A first commit declaring it with the domain alone, used by `:alice`,
+/// is applied and types her a `:Doc`, and a second commit using `:note` types `:bob` a `:Doc`.
 #[test]
 fn a_first_load_reads_the_annotation_properties_it_declares() {
     let store = store(QlRewritingMode::Auto);
     let reasoning = pipeline(&store, ReasoningMode::Owl2Ql);
     let mut wrong = Vec::new();
-    for (step, data) in [
+    for (step, data, outcome) in [
         (
-            "first load",
+            "first load with clashes",
             ":note a owl:AnnotationProperty , owl:IrreflexiveProperty ; rdfs:domain :Doc . \
              :Doc owl:disjointWith :Person . :alice a :Person ; :note \"x\" . :y :note :y .",
+            "refused by a rule check",
         ),
-        ("next commit", ":bob a :Person ; :note \"y\" ."),
+        (
+            "first load",
+            ":note a owl:AnnotationProperty ; rdfs:domain :Doc . :alice :note \"x\" .",
+            "applied",
+        ),
+        ("next commit", ":bob :note \"y\" .", "applied"),
     ] {
         let committed = commit(&reasoning, data);
-        if committed != "applied" {
+        if committed != outcome {
             wrong.push(format!("{step}: {committed}"));
         }
     }
-    for question in [":alice a :Doc", ":y a :Doc", ":bob a :Doc"] {
+    for question in [":alice a :Doc", ":bob a :Doc"] {
         let answer = read(&store, question);
-        if !answer.starts_with("false, ") {
+        if !answer.starts_with("true, ") {
             wrong.push(format!("{question}: {answer}"));
         }
     }
     assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// Spec (docs/ops/http-api.md, the refusal's `detail`: "mutation violates N consistency
+/// check(s); first: …"): a clash the closure's checks find while the assessment finds none is
+/// a consistency check's refusal, named by its rule, as the same clash is with the assessment
+/// off; it isn't called a user rule's.
+#[test]
+fn a_clash_only_the_closure_finds_is_refused_as_a_consistency_check() {
+    let store = store(QlRewritingMode::Auto);
+    let reasoning = pipeline(&store, ReasoningMode::Owl2Ql);
+    let (_, data) = ANNOTATION_AXIOMS[0];
+    let result = reasoning.apply(
+        MutationCommand::Update(SparqlUpdateRequest::new(format!(
+            "{PREFIXES}INSERT DATA {{ {data} }}"
+        ))),
+        &Requester::all(),
+        &MutationTicket::new(),
+    );
+    let Err(MutationError::Rejected(reject)) = result else {
+        panic!("{result:?}")
+    };
+    assert!(
+        reject
+            .detail
+            .starts_with("mutation violates 1 consistency check(s); first: cax-dw "),
+        "{}",
+        reject.detail
+    );
 }

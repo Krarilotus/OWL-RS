@@ -214,16 +214,16 @@ fn a_disjointness_the_commit_takes_away_judges_none_of_its_facts() {
     assert!(taken.is_ok(), "{taken:?}");
 }
 
-/// Spec (`owl2-ql`'s built-in rules skip annotation assertions, as the Direct Semantics does:
-/// prp-pdw there judges no fact of an annotation property): two annotation properties declared
-/// disjoint that give one subject one integer in two spellings don't clash under `owl2-ql`,
-/// by data value as by term; a commit of them is kept.
+/// Spec (docs/spec/reasoning-semantics.md, the `owl2-ql` row: the built-in rules read an
+/// annotation property's assertions as any property's, so prp-pdw judges them): two
+/// annotation properties declared disjoint that give one subject one integer in two
+/// spellings clash under `owl2-ql` by data value; a commit of them is refused.
 #[test]
-fn annotation_properties_declared_disjoint_dont_clash_by_value_under_ql() {
+fn annotation_properties_declared_disjoint_clash_by_value_under_ql() {
     let data = ":p a owl:AnnotationProperty . :q a owl:AnnotationProperty ; \
                 owl:propertyDisjointWith :p . \
                 :a :p \"1\"^^xsd:integer . :a :q \"01\"^^xsd:integer .";
-    assert_eq!(refused_under_ql("", data), Ok(false));
+    assert_eq!(refused_under_ql("", data), Ok(true));
 }
 
 /// Spec (a refusal names the premises of the rule it breaks: prp-pdw's are the declaration

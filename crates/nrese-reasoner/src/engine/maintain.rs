@@ -1186,84 +1186,6 @@ mod tests {
     use nrese_rdf::{BlankNodeRef, NamedNodeRef};
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    /// Spec: a redeclaration spends a second rebuild only for introduced-only judgement
-    /// when a user rule reports a clash. A caller using the full report gets it from the
-    /// pending rebuild alone. An ordinary insertion takes the delta.
-    #[test]
-    fn a_ql_commit_rebuilds_the_base_only_to_compare_clashes_after_redeclaration() {
-        use crate::witness::{self, Site::FullMaterialisation};
-        use nrese_rdf_io::{RdfFormat, RdfParser};
-
-        let engine = Engine::new(EngineConfig {
-            background_maintenance: false,
-            ..EngineConfig::default()
-        })
-        .unwrap();
-        let prefix =
-            "@prefix : <http://example.com/> . @prefix owl: <http://www.w3.org/2002/07/owl#> .";
-        let insert = |tx: &mut Transaction<'_>, data: &str| {
-            let text = format!("{prefix}\n{data}");
-            for quad in RdfParser::from_format(RdfFormat::Turtle).for_reader(text.as_bytes()) {
-                tx.insert(quad.unwrap().as_ref());
-            }
-        };
-        let policy = format!("{prefix}\n{{ ?x a :A . ?x a :B . }} => false .");
-        let program = crate::RuleProgram::new(
-            Some(crate::rulesets::Ruleset::Owl2Ql),
-            Some(Arc::new(crate::UserRules::n3("policy", policy).unwrap())),
-        )
-        .unwrap();
-        let mut tx = engine.transaction();
-        let program = Program::compile(&program, &|t| tx.intern(t));
-        insert(&mut tx, ":old a :A, :B .");
-        tx.commit().unwrap();
-        let remat = engine.rematerialisation();
-        let closure = super::super::materialise(&program, remat.base());
-        assert!(
-            !closure.violations.consistent(),
-            "the base must have a clash"
-        );
-        remat.finish(closure.inferred).unwrap();
-
-        let operation = OperationStop::new(crate::eval::NEVER);
-        let memory = crate::violations::unlimited();
-        let declaration = ":note a owl:AnnotationProperty .";
-        let ground = program.ground_program(&engine.snapshot());
-        for (case, data, uses_rebuilt_report, rebuilds) in [
-            ("ordinary insertion", ":new :p :value .", false, 0),
-            ("full report", declaration, true, 1),
-            ("introduced-only report", declaration, false, 2),
-        ] {
-            let mut tx = engine.transaction();
-            insert(&mut tx, data);
-            let before = witness::get(FullMaterialisation);
-            let done = maintain_with(
-                &program,
-                Some(&ground),
-                &mut tx,
-                &operation,
-                &memory,
-                uses_rebuilt_report,
-            )
-            .unwrap();
-            assert!(done.violations.consistent(), "{case}: tolerated base clash");
-            assert_eq!(
-                done.rebuilt_violations.is_some_and(|r| !r.consistent()),
-                uses_rebuilt_report,
-                "{case}: full report"
-            );
-            assert_eq!(
-                witness::get(FullMaterialisation) - before,
-                rebuilds,
-                "{case}: full materialisation count"
-            );
-        }
-    }
-
-    /// REAS-2 (a counted test per leaf that filters): an engine base's
-    /// scan counts the quads it passes over (deleted by the change), not only those it
-    /// delivers. Over three poll intervals of deleted quads, a poller whose stop has fired
-    /// polls within the scan and is stopped by it; uncounted, it would never poll.
     #[test]
     fn an_engine_base_scan_counts_the_deleted_quads_it_passes_over() {
         let n = 3 * nrese_exec::POLL_UNITS as usize;
@@ -2268,17 +2190,14 @@ mod tests {
         }
     }
 
-    /// Spec: annotations "have no semantic meaning in OWL 2" (Direct Semantics §1), so under
-    /// `owl2-ql` an annotation property's domain and range entail no membership; a commit
-    /// that changes no declaration stays incremental (a run reads the declarations of its own
-    /// state; only a change to them rebuilds the closure). Over a committed state declaring
-    /// `:note` an annotation property, a commit giving it a domain and a range and using it
-    /// derives neither `:alice a :Doc` nor `:bob a :Doc`, and isn't rebuilt; with `:note`
-    /// undeclared, the same commit derives both.
+    /// Spec (reasoning-semantics.md, the `owl2-ql` row: as in v1.5.0, the rules read an
+    /// annotation property's domain and range as any property's): over a committed state with
+    /// `:note` declared an annotation property or not, a commit giving `:note` a domain and a
+    /// range and using it derives `:alice a :Doc` and `:bob a :Doc`, and is maintained the same
+    /// way either way: the declaration changes nothing the commit does.
     #[test]
-    fn a_commit_through_an_annotation_propertys_domain_derives_nothing_under_owl2_ql() {
-        use crate::delta::policy::Plan;
-        let mut wrong = Vec::new();
+    fn a_commit_through_an_annotation_propertys_domain_derives_its_memberships_under_owl2_ql() {
+        let mut seen = Vec::new();
         for declared in [true, false] {
             let engine = Engine::new(EngineConfig {
                 background_maintenance: false,
@@ -2321,14 +2240,10 @@ mod tests {
                     .is_some()
             };
             let typed = [alice, bob].map(|x| inferred([x, rdf_type, doc]));
-            if typed != [!declared; 2] || (declared && done.work.plan == Plan::Rebuild) {
-                wrong.push(format!(
-                    "declared {declared}: typed {typed:?}, {:?}",
-                    done.work.plan
-                ));
-            }
+            seen.push(format!("typed {typed:?}, {:?}", done.work.plan));
+            assert_eq!(typed, [true; 2], "declared {declared}");
         }
-        assert!(wrong.is_empty(), "{wrong:#?}");
+        assert_eq!(seen[0], seen[1], "the declaration changed the commit");
     }
 
     /// One class of `n` identities in the default graph, `c0 owl:sameAs ci` with its

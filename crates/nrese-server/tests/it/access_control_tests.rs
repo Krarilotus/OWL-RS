@@ -1458,3 +1458,77 @@ async fn a_reader_of_every_graph_is_answered_as_recorded() -> Result<(), Box<dyn
     assert!(thin.is_empty(), "large results in one frame: {thin:?}");
     Ok(())
 }
+
+/// Spec (reasoning-semantics.md, "Consistency": under `owl2-ql` the closure's checks apply with
+/// either `reasoner.ql_consistency` setting, and its rules read an annotation property's domain
+/// as any property's, so a declaration in a graph a writer can't read doesn't decide its write).
+/// A writer that reads and writes only `g/open` holds `:note rdfs:domain :Doc`, `:Doc` disjoint
+/// with `:Person`, and `:alice a :Person` there, and writes `:alice :note :bob` into it: under
+/// either setting it is refused, with the same response (but for its request id) whether or not
+/// `g/secret` declares `:note` an annotation property.
+#[tokio::test]
+async fn a_hidden_annotation_declaration_doesnt_decide_a_restricted_write_under_owl2_ql()
+-> Result<(), Box<dyn std::error::Error>> {
+    const POLICY: &str = r#"
+default = "deny"
+inferred = "supported"
+
+[[role]]
+name = "editor"
+read = ["http://example.com/g/open"]
+write = ["http://example.com/g/open"]
+default_graph = "read"
+"#;
+    let prefixes = format!(
+        "PREFIX : <{EX}> PREFIX owl: <http://www.w3.org/2002/07/owl#> \
+         PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#> "
+    );
+    let open = "INSERT DATA { GRAPH <http://example.com/g/open> { :Doc a owl:Class ; owl:disjointWith :Person . \
+                :Person a owl:Class . :note rdfs:domain :Doc . :alice a :Person } }";
+    let secret =
+        "INSERT DATA { GRAPH <http://example.com/g/secret> { :note a owl:AnnotationProperty } }";
+    let write = "INSERT DATA { GRAPH <http://example.com/g/open> { :alice :note :bob } }";
+    let mut wrong = Vec::new();
+    for setting in [
+        nrese_store::QlConsistency::Off,
+        nrese_store::QlConsistency::On,
+    ] {
+        let mut responses = Vec::new();
+        for hidden in [false, true] {
+            let app = test_app_with_store_config(
+                StoreConfig::default().with_ql_consistency(setting),
+                policy_of(POLICY)?,
+                ReasonerConfig::for_mode(ReasoningMode::Owl2Ql),
+            )?;
+            for setup in [Some(open), hidden.then_some(secret)].into_iter().flatten() {
+                let status = update(&app, &["nrese.admin"], &format!("{prefixes}{setup}")).await?;
+                assert_eq!(status, StatusCode::NO_CONTENT, "{setting:?} setup {setup}");
+            }
+            let (status, body) = send(
+                &app,
+                &["editor"],
+                Method::POST,
+                "/dataset/update",
+                Some("application/sparql-update"),
+                &format!("{prefixes}{write}"),
+            )
+            .await?;
+            // The request id is new per request; the rest is what the writer is told.
+            let mut told: serde_json::Value = serde_json::from_str(&body).unwrap_or_default();
+            if let Some(problem) = told.as_object_mut() {
+                problem.remove("request_id");
+            }
+            if status != StatusCode::BAD_REQUEST {
+                wrong.push(format!(
+                    "{setting:?}, declared in secret {hidden}: {status} {body}"
+                ));
+            }
+            responses.push((status, told));
+        }
+        if responses[0] != responses[1] {
+            wrong.push(format!("{setting:?}: told {responses:?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+    Ok(())
+}

@@ -31,10 +31,11 @@ fn prepared_writes_match_settled_program_edits() {
     }
 }
 
-/// Spec: when a property is redeclared as an annotation, the OWL 2 QL writers
-/// withdraw the domain conclusion the same way a full rematerialisation does.
+/// Spec: docs/spec/reasoning-semantics.md, the `owl2-ql` row: the rules read an annotation
+/// property's domain as any property's. When a property is redeclared as an annotation, the
+/// OWL 2 QL writers keep the domain conclusion, as a full rematerialisation does.
 #[test]
-fn prepared_writers_retract_the_domain_of_a_redeclared_annotation() {
+fn prepared_writers_keep_the_domain_of_a_redeclared_annotation() {
     let ql = Arc::new(ReasonerService::new(ReasonerConfig::for_mode(
         ReasoningMode::Owl2Ql,
     )));
@@ -51,6 +52,6 @@ fn prepared_writers_retract_the_domain_of_a_redeclared_annotation() {
             .execute_query_str(&format!("{PREFIX} ASK {{ ex:t a ex:A }}"))
             .unwrap();
         let json: serde_json::Value = serde_json::from_slice(&answer.payload).unwrap();
-        assert_eq!(json["boolean"], false);
+        assert_eq!(json["boolean"], true);
     });
 }
