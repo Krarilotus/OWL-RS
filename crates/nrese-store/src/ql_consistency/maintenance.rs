@@ -18,7 +18,7 @@ use super::admission::{DeferredAssertions, Reading};
 use super::atom_counts::AtomCounts;
 use super::kept::{BuildCharge, Heap, reserve, tree_entry};
 use super::kernel::{
-    ABox, Atom, ClashKey, Clause, Compiled, Concept, KeySupports, Support, singleton,
+    ABox, Atom, ClashKey, Clause, Compiled, Concept, Countdown, KeySupports, Support, singleton,
 };
 use super::sources::Sources;
 use super::witness::{DataAssertion, DataChecks, Evidence, Premise, ValueRead};
@@ -859,9 +859,10 @@ impl State {
             .as_ref()
             .unwrap_or(&self.schema.compiled);
         let mut keys = KeySupports::new();
+        let mut countdown = Countdown::new(stop)?;
         for subject in &subjects {
             let closure = facts.source_closure(compiled, subject);
-            facts.source_keys(compiled, subject, &closure, &mut keys);
+            facts.source_keys(compiled, subject, &closure, &mut keys, &mut countdown)?;
         }
         if let Clause::ObjectAssertion(_, a, b) = &clause {
             let (left, right) = (singleton(a), singleton(b));
@@ -878,7 +879,7 @@ impl State {
                 true,
                 stop,
             )?;
-            facts.pair_keys(compiled, &pair, &mut keys);
+            facts.pair_keys(compiled, &pair, &mut keys, &mut countdown)?;
         }
         let Some((key, _)) = keys.first_key_value() else {
             return Ok(Refutation::NoClash);
@@ -1058,6 +1059,7 @@ impl State {
                 }
             });
             let compiled = self.kernel(proof);
+            let mut countdown = Countdown::new(stop)?;
             for (key, source) in &touched {
                 check_stop(stop)?;
                 if !proof && unchanged_types.contains(key) {
@@ -1068,16 +1070,17 @@ impl State {
                             key,
                             source.atoms.value_group(value),
                             &mut keys,
-                        );
+                            &mut countdown,
+                        )?;
                     }
                 } else {
-                    self.source_keys(source, key, proof, &mut keys, stop)?;
+                    self.source_keys(source, key, proof, &mut keys, stop, &mut countdown)?;
                 }
             }
             for (pair, &endpoints) in &pairs {
                 let mut facts = ABox::default();
                 self.pair_facts(&at, &mut facts, pair, Some(endpoints), proof, stop)?;
-                facts.pair_keys(compiled, pair, &mut keys);
+                facts.pair_keys(compiled, pair, &mut keys, &mut countdown)?;
             }
             Ok(keys)
         };

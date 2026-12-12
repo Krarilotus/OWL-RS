@@ -192,7 +192,8 @@ pub(super) fn assert_oracle(assessment: &QlAssessment, at: &Snapshot, binding: B
         oracle.add(clause);
     }
     let mut expected = KeySupports::new();
-    compiled.schema_keys(&mut expected);
+    let mut countdown = kernel::Countdown::new(&|| false).unwrap();
+    compiled.schema_keys(&mut expected, &mut countdown).unwrap();
     oracle
         .all_keys(&compiled, &mut expected, &|| false, |_, _| {})
         .unwrap();
