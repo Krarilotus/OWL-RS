@@ -1440,7 +1440,7 @@
       },
       "choices": null,
       "delimiter": null,
-      "doc": "The memory the server may hold before a materialisation or a commit's reasoning stops with an error instead of taking the machine; 0 is unlimited.",
+      "doc": "The memory the server may hold before a materialisation or a commit's reasoning stops with an error instead of taking the machine; 0 is unlimited. Keep it at the default or lower: an operation it stops can go past it before it stops.",
       "env": "NRESE_PROCESS_MEMORY_BYTES",
       "fallback_env": null,
       "key": "budgets.process_memory",
