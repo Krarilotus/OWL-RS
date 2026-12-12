@@ -940,7 +940,8 @@ pub(super) const REASONING_QL_REWRITING: Setting = setting(
     Choice(&["auto", "on", "off"]),
     Unset::Text("auto"),
     "OWL 2 QL answers through existentials by tree-witness rewriting of queries: auto \
-     under owl2-ql, on under owl2-ql and owl2-rl, or off.",
+     under owl2-ql, on under owl2-ql and owl2-rl (on is experimental under owl2-rl in \
+     v1.5.1), or off.",
 )
 .scope(Scope::Repo);
 
@@ -949,7 +950,8 @@ pub(super) const QL_CONSISTENCY: Setting = setting(
     "NRESE_QL_CONSISTENCY",
     Choice(&["off", "on"]),
     Unset::Text("off"),
-    "Run the OWL 2 QL consistency assessment on a primary. Fixed at open.",
+    "Run the OWL 2 QL consistency assessment on a primary (experimental in v1.5.1). \
+     Fixed at open.",
 );
 
 pub(super) const MAX_TRIPLE_TERM_DEPTH: Setting = setting(

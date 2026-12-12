@@ -182,12 +182,16 @@ leave something out.
   ranged datatypes. A clean closure says `not-assessed` because the store has not
   checked whether the full ontology has an OWL 2 QL model. As in v1.5.0, these
   checks do not detect an empty `owl:Thing` implied by
-  `owl:Thing rdfs:subClassOf owl:Nothing`. Enable the assessment before opening a
-  primary repository that needs OWL 2 QL consistency verdicts and `complete` answers
-  where the query qualifies.
+  `owl:Thing rdfs:subClassOf owl:Nothing`. The assessment
+  (`reasoner.ql_consistency = "on"`) is experimental in v1.5.1. It gives OWL 2 QL
+  consistency verdicts, and `complete` answers where the query qualifies, but it has
+  known faults (see [v1.5.1's known limits](releases/v1.5.1.md#known-limits)). Don't
+  rely on its `complete` where a missing row would cost you.
 - Without the OWL 2 QL rewriting, every answer over a
   ruleset's closure is `sound-only`. The rewriting runs by default under `owl2-ql` only;
   under `owl2-rl`, `reasoner.ql_rewriting = "on"` checks each query as under `owl2-ql`.
+  This is experimental in v1.5.1: a read's `complete` there assumes the data is
+  consistent, which the `owl2-rl` rules don't fully check.
   Under `owl2-dl`, budgets and undecided candidates give `sound-only` (raise the `dl.*`
   budgets, or ask `dl-answers=exact` to get an error instead); candidates are decided only
   in a query that is one basic graph pattern with filters, so under a `UNION`, for one, they
