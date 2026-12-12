@@ -749,7 +749,7 @@
         "off"
       ],
       "delimiter": null,
-      "doc": "OWL 2 QL answers through existentials by tree-witness rewriting of queries: auto under owl2-ql, on under owl2-ql and owl2-rl, or off.",
+      "doc": "OWL 2 QL answers through existentials by tree-witness rewriting of queries: auto under owl2-ql, on under owl2-ql and owl2-rl (on is experimental under owl2-rl in v1.5.1), or off.",
       "env": "NRESE_REASONING_QL_REWRITING",
       "fallback_env": null,
       "key": "reasoner.ql_rewriting",
@@ -773,7 +773,7 @@
         "on"
       ],
       "delimiter": null,
-      "doc": "Run the OWL 2 QL consistency assessment on a primary. Fixed at open.",
+      "doc": "Run the OWL 2 QL consistency assessment on a primary (experimental in v1.5.1). Fixed at open.",
       "env": "NRESE_QL_CONSISTENCY",
       "fallback_env": null,
       "key": "reasoner.ql_consistency",

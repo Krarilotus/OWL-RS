@@ -1046,7 +1046,7 @@
         },
         "ql_consistency": {
           "default": "off",
-          "description": "Run the OWL 2 QL consistency assessment on a primary. Fixed at open.",
+          "description": "Run the OWL 2 QL consistency assessment on a primary (experimental in v1.5.1). Fixed at open.",
           "enum": [
             "off",
             "on"
@@ -1063,7 +1063,7 @@
         },
         "ql_rewriting": {
           "default": "auto",
-          "description": "OWL 2 QL answers through existentials by tree-witness rewriting of queries: auto under owl2-ql, on under owl2-ql and owl2-rl, or off.",
+          "description": "OWL 2 QL answers through existentials by tree-witness rewriting of queries: auto under owl2-ql, on under owl2-ql and owl2-rl (on is experimental under owl2-rl in v1.5.1), or off.",
           "enum": [
             "auto",
             "on",
