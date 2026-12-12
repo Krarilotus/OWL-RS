@@ -1510,10 +1510,6 @@ impl Engine {
         })
     }
 
-    pub fn is_durable(&self) -> bool {
-        self.inner.shared.durable.is_some()
-    }
-
     pub fn stats(&self) -> EngineStats {
         let version = self.inner.shared.versions.load();
         let (compactions_below_floor, compaction_floor_bytes) =

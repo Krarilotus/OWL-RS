@@ -105,14 +105,14 @@ it from a checkout, and each crate's `lib.rs` opens with what the crate owns.
 | [`nrese-sparql-results`](../crates/rdf/nrese-sparql-results) | `nrese-rdf`, `nrese-json` | Yes |
 | [`nrese-exec`](../crates/nrese-exec) | – | Yes: knows no terms |
 | [`nrese-vector`](../crates/nrese-vector) | `nrese-exec` | Yes |
-| [`nrese-owl`](../crates/nrese-owl) | – | Yes: works over the caller's term ids |
+| [`nrese-owl`](../crates/nrese-owl) | `nrese-exec` | Yes: works over the caller's term ids |
 | [`nrese-dl`](../crates/nrese-dl) | `nrese-owl`, `nrese-exec`, `nrese-xsd` | Yes, with example command-line tools |
 | [`nrese-engine`](../crates/nrese-engine) | `nrese-rdf`, `nrese-exec`, `nrese-vector` | Yes: a quad store without SPARQL |
 | [`nrese-sparql`](../crates/nrese-sparql) | `nrese-engine`, `nrese-exec`, `nrese-owl`, `nrese-rdf`, `nrese-xsd`, `nrese-sparql-syntax`, `nrese-sparql-results` | With `nrese-engine` |
 | [`nrese-reasoner`](../crates/nrese-reasoner) | `nrese-engine`, `nrese-exec`, `nrese-owl`, `nrese-rdf`, `nrese-rdf-io`, `nrese-xsd` | With `nrese-engine` |
 | [`nrese-shacl`](../crates/nrese-shacl) | `nrese-engine`, `nrese-exec`, `nrese-sparql`, `nrese-sparql-syntax`, `nrese-rdf`, `nrese-xsd` | With `nrese-engine` and `nrese-sparql` |
 | [`nrese-store`](../crates/nrese-store) | every crate above but `nrese-vector` and `nrese-json`, which it reaches through others | Yes: everything but HTTP |
-| [`nrese-server`](../crates/nrese-server) | `nrese-store`, `nrese-sparql`, `nrese-reasoner`, `nrese-exec`, `nrese-rdf`, `nrese-rdf-io`, `nrese-xsd`, `nrese-sparql-results` | The binary |
+| [`nrese-server`](../crates/nrese-server) | `nrese-store`, `nrese-sparql`, `nrese-sparql-syntax`, `nrese-reasoner`, `nrese-exec`, `nrese-rdf`, `nrese-rdf-io`, `nrese-xsd`, `nrese-sparql-results` | The binary |
 | [`apps/nrese-console`](../apps/nrese-console) | the HTTP API only | With a server |
 
 ## 3. Where to fix what

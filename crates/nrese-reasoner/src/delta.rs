@@ -687,7 +687,7 @@ pub fn update_with<B: Base + ?Sized>(
 
 /// [`update_with`], its consistency violations charged to `memory` (the operation's own
 /// part: a refusal ends their list, never the update, and keeps the change inconsistent).
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 pub fn update_within<B: Base + ?Sized>(
     base: &B,
     inserted: &[Triple],
@@ -707,7 +707,7 @@ pub fn update_within<B: Base + ?Sized>(
 /// [`update_within`] under one operation's `stop`, whose memory limit and room its caller
 /// chose ([`super::eval::OperationStop::within`]): replication's copies are admitted by
 /// its room.
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 pub fn update_in<B: Base + ?Sized>(
     base: &B,
     inserted: &[Triple],
@@ -729,7 +729,7 @@ pub fn update_in<B: Base + ?Sized>(
 }
 
 /// [`update_with`]'s work, under the operation's latched stop, `operation`.
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 fn update_body<B: Base + ?Sized>(
     base: &B,
     inserted: &[Triple],

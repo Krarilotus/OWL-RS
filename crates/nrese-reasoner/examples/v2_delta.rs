@@ -204,7 +204,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 /// `--batch`: each group of `size` targets deleted in one commit (timed, with its phases)
 /// and put back in another.
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 fn batches(
     targets: &[Triple],
     size: usize,

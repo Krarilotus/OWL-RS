@@ -350,6 +350,7 @@ impl AccessControl {
     }
 
     /// The failure counts local logins keep: per name and address, per address.
+    #[cfg(test)]
     pub fn login_failures_tracked(&self) -> (usize, usize) {
         self.logins.tracked()
     }

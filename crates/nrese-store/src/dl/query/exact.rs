@@ -357,6 +357,8 @@ pub(super) fn refuted_by_labels(
         ..Want::default()
     };
     let (out, _) = program.consistency_with_base(&run, want, false);
+    #[cfg(test)]
+    after_tableau();
     let Some(labels) = out.labels.filter(|_| out.answer == Answer::Consistent) else {
         return none();
     };
@@ -611,4 +613,24 @@ fn note_literal(o: &mut Ontology, snapshot: &Snapshot, v: u64) {
             },
         );
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    static AFTER_TABLEAU: std::cell::RefCell<Option<Box<dyn Fn()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+fn after_tableau() {
+    AFTER_TABLEAU.with(|hook| {
+        if let Some(hook) = &*hook.borrow() {
+            hook();
+        }
+    });
+}
+
+#[cfg(test)]
+pub(super) fn set_after_tableau(hook: Option<Box<dyn Fn()>>) {
+    AFTER_TABLEAU.set(hook);
 }

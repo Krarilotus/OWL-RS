@@ -204,7 +204,7 @@ fn deepest(accepts: impl Fn(usize) -> bool) -> usize {
 /// lengths.
 fn deepest_of(shape: &str) -> (String, String, usize) {
     // The tests' own texts, at the limit a request's parser has.
-    #[allow(clippy::disallowed_methods)]
+    #[expect(clippy::disallowed_methods)]
     let parser = SparqlParser::new();
     let n = deepest(|n| parser.parse_query(&query(shape, n)).is_ok());
     let m = deepest(|n| parser.parse_update(&update(shape, n)).is_ok());
@@ -271,7 +271,7 @@ fn the_command_line_answers_the_deepest_queries_the_parser_accepts() -> Outcome 
     let dir = tempfile::tempdir()?;
     let config = store(dir.path())?;
     // The tests' own reading of what `print-query` prints, at a request's limit.
-    #[allow(clippy::disallowed_methods)]
+    #[expect(clippy::disallowed_methods)]
     let parser = SparqlParser::new();
     let mut failed = Vec::new();
     for shape in NESTED {
@@ -340,7 +340,7 @@ fn shape_of(shape: &str) -> (String, usize) {
             .replace("?s ", "$this ")
     };
     // The tests' own texts, at the limit a request's parser has.
-    #[allow(clippy::disallowed_methods)]
+    #[expect(clippy::disallowed_methods)]
     let parser = SparqlParser::new();
     let n = deepest(|n| parser.parse_query(&constraint(n)).is_ok());
     let update = format!(

@@ -27,8 +27,8 @@
 //! Not yet covered: "inconsistent" (a refutation is a search tree, not yet recorded as a
 //! proof: docs/design/owl2-dl.md §10).
 
-pub mod data;
-pub mod rules;
+pub(crate) mod data;
+mod rules;
 
 use std::collections::HashMap;
 

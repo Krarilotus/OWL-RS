@@ -11,7 +11,7 @@ fn reach_of(body: &str, from_store: bool) -> super::Reach {
         "PREFIX : <http://example.com/> SELECT ?x {dataset}WHERE {{ {body} }}"
     ));
     request.read_model = Some(nrese_engine::ReadModel::Materialised);
-    #[allow(clippy::disallowed_methods)] // the test's own text
+    #[expect(clippy::disallowed_methods)] // the test's own text
     let prepared = crate::PreparedQuery::parse(&request).unwrap();
     let named = prepared.named_graphs();
     let dataset = super::Dataset {

@@ -193,7 +193,7 @@ impl<'a> Parser<'a> {
             }
             // `?x -1`: the sign belongs to the number token, and the grammar makes it an
             // operator; the literal starts the next operand's products.
-            if self.at_number(true) && matches!(self.peek(), Some(b'+' | b'-')) {
+            if self.at_number() && matches!(self.peek(), Some(b'+' | b'-')) {
                 let minus = self.bytes[self.pos] == b'-';
                 self.pos += 1;
                 let mut right = Expression::Literal(self.numeric_literal(false)?);
@@ -271,11 +271,11 @@ impl<'a> Parser<'a> {
                 };
                 Ok(Expression::Not(Box::new(inner)))
             }
-            Some(b'+') if !self.at_number(true) => {
+            Some(b'+') if !self.at_number() => {
                 self.pos += 1;
                 Ok(Expression::UnaryPlus(Box::new(self.primary_expression()?)))
             }
-            Some(b'-') if !self.at_number(true) => {
+            Some(b'-') if !self.at_number() => {
                 self.pos += 1;
                 Ok(Expression::UnaryMinus(Box::new(self.primary_expression()?)))
             }
@@ -691,7 +691,7 @@ impl<'a> Parser<'a> {
         if let Some(literal) = self.try_rdf_literal()? {
             return Ok(literal.into());
         }
-        if self.at_number(true) {
+        if self.at_number() {
             return Ok(self.numeric_literal(true)?.into());
         }
         if let Some(literal) = self.try_boolean() {

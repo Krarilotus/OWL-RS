@@ -399,13 +399,6 @@ impl Program {
         self.incomplete.iter().all(invented) && self.unchecked.is_empty() && !self.left_out
     }
 
-    /// The rules of an origin.
-    pub fn rules_of(&self, origin: Origin) -> impl Iterator<Item = &Rule> {
-        self.rules
-            .iter()
-            .filter(move |r| r.provenance.origin == origin)
-    }
-
     /// Notation3, the store's user-rule language: one `{ body } => { head } .` per rule,
     /// a comment with its provenance before it, and the facts as triples. `term` gives a
     /// term's N-Triples form (`<iri>`, `"lexical"^^<datatype>`); U1's own terms

@@ -1750,7 +1750,6 @@ impl<'a> Context<'a> {
     }
 
     /// [`spatial::split`], when relations are computed from geometries.
-    #[allow(clippy::type_complexity)]
     fn spatial_split(
         &self,
         triples: &[TriplePattern],
@@ -7853,7 +7852,7 @@ fn sorted_overlap(a: &[u64], b: &[u64]) -> u64 {
 /// per graph, its values the same each time. One value a record is sorted in place; longer
 /// records through `scratch` (an order and the distinct records), the caller's, kept from
 /// key to key: it grows (charged first) only past the largest key.
-#[allow(clippy::type_complexity)]
+#[expect(clippy::type_complexity)]
 fn distinct<B: std::ops::Deref<Target = Budget>>(
     matches: &mut ChargedVec<u64, B>,
     scratch: Option<&mut (ChargedVec<usize, B>, ChargedVec<u64, B>)>,

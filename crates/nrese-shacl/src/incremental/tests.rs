@@ -709,3 +709,62 @@ fn a_target_point_lookup_agrees_with_full_enumeration() {
         }
     }
 }
+
+thread_local! {
+    static AFTER_KEY_SORT: std::cell::RefCell<Option<Box<dyn Fn()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+pub(super) fn after_key_sort() {
+    AFTER_KEY_SORT.with(|hook| {
+        if let Some(hook) = &*hook.borrow() {
+            hook();
+        }
+    });
+}
+
+#[test]
+fn introduced_checks_cancellation_after_sorting_keys() {
+    use crate::model::{Component, Severity, Shape};
+    use crate::validate::RawResult;
+    use nrese_sparql::CancellationToken;
+
+    let mut shapes = Shapes::default();
+    shapes.shapes.push(Shape {
+        node: TermId::from_raw(1),
+        path: None,
+        targets: Vec::new(),
+        constraints: Vec::new(),
+        severity: Severity::Violation,
+        messages: Vec::new(),
+        deactivated: false,
+    });
+    let result = |focus: u64| RawResult {
+        focus: TermId::from_raw(focus),
+        path: None,
+        value: None,
+        shape: 0,
+        component: Component::Class,
+        source: None,
+        messages: None,
+    };
+    let token = CancellationToken::new();
+    let cancel = token.clone();
+    let resources = Resources {
+        cancellation: Some(token),
+        ..Resources::default()
+    };
+    AFTER_KEY_SORT.set(Some(Box::new(move || cancel.cancel())));
+    let out = super::introduced(
+        &[result(10)],
+        &shapes,
+        vec![result(20)],
+        &shapes,
+        &resources,
+    );
+    AFTER_KEY_SORT.set(None);
+    assert!(
+        matches!(out, Err(QueryEvaluationError::Cancelled)),
+        "cancellation after key sort must stop introduced before retaining later results"
+    );
+}

@@ -1122,7 +1122,7 @@ fn support_sets_run(
 /// never copy it: the one charged part serves them all. Their construction
 /// reads on `poll` (sweep M01): [`ReadStopped`] where it stopped one,
 /// the list then ending.
-#[allow(clippy::type_complexity)]
+#[expect(clippy::type_complexity)]
 fn round_jobs<'s, S: Source + ?Sized>(
     source: &'s S,
     rules: &[(&'s Rule, Grounding)],
@@ -1302,24 +1302,7 @@ pub fn derived_otherwise<S: Source + ?Sized>(
 /// derivation, so it holds without `fact`. A cycle through `fact` supports nothing, as no
 /// least fixpoint starts from it.
 ///
-/// `Ok(None)` where the cone reaches a schema fact or passes `limit` facts: then the
-/// caller decides with the reader-free closure of the asserted facts without `fact`
-/// ([`closure_within`]), exact as well. Work: the cone's derivations; `limits` see its
-/// working set after each round, and stop it.
-pub fn independently_derived<S: Source + Sync + ?Sized>(
-    source: &S,
-    program: &GroundProgram,
-    axioms: &[Triple],
-    asserted: &(dyn Fn(Triple, &Poller<'_>) -> Result<bool, ReadStopped> + Sync),
-    fact: Triple,
-    limit: usize,
-    limits: Limits<'_>,
-) -> Result<Option<bool>, Stopped> {
-    let run = Run::new(limits);
-    independently_derived_run(source, program, axioms, asserted, fact, limit, &run)
-}
-
-/// [`independently_derived`] under one run's limits.
+/// Checks whether `fact` is independently derived under one run's limits.
 fn independently_derived_run<S: Source + Sync + ?Sized>(
     source: &S,
     program: &GroundProgram,
@@ -1932,7 +1915,7 @@ fn words<'s>(sets: impl IntoIterator<Item = &'s GraphSet>) -> usize {
 /// [`merge`] reads the mark as one beyond the fact's own graphs), into its sets in `now`:
 /// their copy (its slots and words) charged before it is made, then
 /// [`merge_owned`].
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 fn merge_found<'s>(
     run: &Run<'_>,
     now: &mut HashMap<Triple, Annotation>,
@@ -1961,7 +1944,7 @@ fn merge_found<'s>(
 /// `p2c5-r4-memprof5-1809b4a9`): `merge`'s list, at its final capacity, of the fact's sets
 /// (copied: slots and words) with `from`'s (moved: slots only), charged first.
 /// The fact's own graphs are read on `poll`.
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 fn merge_owned(
     run: &Run<'_>,
     now: &mut HashMap<Triple, Annotation>,
@@ -2486,7 +2469,7 @@ fn premise_sets_from<'a, L: Lookup<'a> + ?Sized>(
 /// poll, [`Run::latched`]), before the fact's sets are written: a merge `minimal` cut short
 /// is a part (it answered an ordinary "changed", and the loop merged
 /// every later fact).
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 fn merge(
     run: &Run<'_>,
     sets: &mut HashMap<Triple, Annotation>,

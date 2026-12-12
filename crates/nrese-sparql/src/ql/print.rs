@@ -176,7 +176,6 @@ pub fn print<V: ReadView>(
     // Read back as the parser reads it: whether the text is within the parser's nesting
     // limit is the parser's to say, on the text it reads. The expansion only stops what is
     // past it on its own ([`LIMIT`]).
-    #[allow(clippy::disallowed_methods)] // the printer's own text, at the default settings
     let parser = nrese_sparql_syntax::SparqlParser::new();
     if let Err(error) = parser.parse_query(&text) {
         return Ok(Printed::NotExpressible(vec![format!(

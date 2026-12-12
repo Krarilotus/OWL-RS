@@ -724,7 +724,7 @@ impl Nfa {
 
 /// The coarsest partition of `Char` into symbols no class splits: `(ranges, sizes, the
 /// symbols of each class)`.
-#[allow(clippy::type_complexity)]
+#[expect(clippy::type_complexity)]
 fn partition(classes: &[CharSet]) -> (Vec<(u32, u32, u32)>, Vec<u64>, Vec<Vec<u32>>) {
     let all = CharSet::all();
     let mut cuts: Vec<u32> = all

@@ -1156,7 +1156,7 @@ impl Snapshot {
     /// of every term is held. Where the index can't walk them (a reader of equality
     /// classes), one scan of the statements marks the terms of every kind of `documents`:
     /// then `true`.
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments)]
     fn mark_values(
         &self,
         model: ReadModel,

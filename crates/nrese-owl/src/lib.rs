@@ -9,20 +9,20 @@
 
 mod automata;
 pub mod bytes;
-pub mod clauses;
+mod clauses;
 mod complements;
 mod definitions;
 pub mod diagnostics;
-pub mod functional;
+mod functional;
 pub mod fuzz;
 pub mod mapping;
 mod membership;
 pub mod model;
 pub mod normalise;
-pub mod ofn;
-pub mod poll;
+mod ofn;
+mod poll;
 pub mod profile;
-pub mod proof;
+mod proof;
 mod properties;
 pub mod ql;
 pub mod rules;

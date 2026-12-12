@@ -699,7 +699,7 @@ impl SupportSets {
     /// touched the facts `touched` (sorted: their graphs, or whether they are in the
     /// closure). `Ok(None)` where the update can't serve: the schema changed, or the change
     /// reaches too many facts.
-    #[allow(clippy::too_many_arguments)]
+    #[expect(clippy::too_many_arguments)]
     fn updated(
         &self,
         program: &Program,
@@ -1146,7 +1146,7 @@ impl SupportSets {
         let mut decisions: Kept<Decision> =
             ChargedVec::with_capacity(Arc::clone(working), quads.len())?;
         for (i, quad) in quads.iter().enumerate() {
-            if i.is_multiple_of(4096) {
+            if i.is_multiple_of(nrese_exec::POLL_UNITS as usize) {
                 working.go_on()?;
             }
             decisions.push(self.decide(triple(*quad), &visible_sets))?;

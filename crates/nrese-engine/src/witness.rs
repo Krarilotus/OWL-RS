@@ -33,10 +33,6 @@ pub enum Site {
     /// its sorts are [`Site::SortWork`], a union's moves the kernel's own counter,
     /// `nrese_exec::classes::witness`).
     ClassFinish,
-    /// Merge cursors read outside a merge step. The remaining-entries hint
-    /// (`SignedMerge::remaining`) read every cursor until REAS-3a; it now keeps
-    /// its count as the cursors advance and reads none, so nothing counts here.
-    CursorReads,
     /// A class build's sort work: each comparison of a run's sort and each identity a merge
     /// of sorted runs moves (`Classes::of_with`).
     SortWork,
@@ -52,7 +48,7 @@ pub enum Site {
 }
 
 thread_local! {
-    static COUNTS: [Cell<u64>; 10] = const { [const { Cell::new(0) }; 10] };
+    static COUNTS: [Cell<u64>; 9] = const { [const { Cell::new(0) }; 9] };
 }
 
 /// Counts `n` units at `site` on this thread.

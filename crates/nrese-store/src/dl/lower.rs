@@ -42,7 +42,7 @@ pub(crate) fn tbox_taxonomy(store: &StoreService, ontology: &Ontology) -> Taxono
             tbox.sources.push(sources.clone());
         }
     }
-    #[cfg_attr(not(test), allow(unused_mut))]
+    #[cfg_attr(not(test), expect(unused_mut))]
     let mut options = super::classification::options(store);
     #[cfg(test)]
     if super::bounds::seam::at(

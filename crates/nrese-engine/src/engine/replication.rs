@@ -1275,7 +1275,7 @@ mod tests {
             replica.try_rematerialisation().map(drop),
         );
         let name = nrese_rdf::NamedNode::new_unchecked("http://example.com/vocabulary");
-        #[allow(clippy::disallowed_methods)] // asked for its refusal
+        #[expect(clippy::disallowed_methods)] // asked for its refusal
         refused(
             "system vocabulary",
             replica

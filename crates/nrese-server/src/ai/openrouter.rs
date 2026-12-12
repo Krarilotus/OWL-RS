@@ -97,7 +97,7 @@ struct OpenRouterResponseFormat {
     r#type: String,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Serialize)]
 struct OpenRouterMessage {
     role: String,
     content: String,

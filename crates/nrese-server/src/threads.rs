@@ -3,7 +3,7 @@
 //! accepts, so neither the environment (`RUST_MIN_STACK`) nor the stack an operating system
 //! gives a process's first thread decides it (ADR-0012).
 
-pub use nrese_sparql_syntax::{QUERY_STACK, STACK_BASE, STACK_PER_LEVEL, stack_for};
+pub use nrese_sparql_syntax::{QUERY_STACK, STACK_BASE, STACK_PER_LEVEL};
 
 /// The async runtime with `stack` bytes for each of its threads: its workers parse the
 /// server's queries, its blocking threads plan, explain and run them and apply updates.

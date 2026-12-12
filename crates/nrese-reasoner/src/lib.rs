@@ -23,31 +23,31 @@ static MEASURED: nrese_exec::measure::Measured<std::alloc::System> =
     nrese_exec::measure::Measured(std::alloc::System);
 
 pub mod batch;
-pub mod capability;
+mod capability;
 pub mod classify;
-pub mod config;
+mod config;
 pub mod delta;
 pub mod engine;
 mod equality_rules;
 pub mod eval;
-pub mod explain;
+mod explain;
 pub mod graph_sets;
 pub mod ir;
 pub mod lists;
 pub mod n3;
 #[cfg(any(test, feature = "oracle"))]
 pub mod naive;
-pub mod output;
+mod output;
 mod pie;
-pub mod profile;
-pub mod program;
+mod profile;
+mod program;
 mod recursion;
 pub mod representatives;
 pub mod rulesets;
-pub mod service;
+mod service;
 #[cfg(test)]
 mod tests;
-pub mod unnamed;
+mod unnamed;
 mod violations;
 pub mod vocabulary;
 #[cfg(test)]
@@ -61,6 +61,8 @@ pub use delta::{Base, VisitsBase};
 pub use eval::{Poller, Probe, Seg, Source, Stopped, Visit, Visits};
 pub use ir::Triple;
 pub use output::{RejectEvidence, RejectExplanation};
-pub use profile::{ReasonerProfile, mode_name, profile_for_config, profile_for_mode};
+#[cfg(test)]
+pub use profile::profile_for_mode;
+pub use profile::{ReasonerProfile, mode_name, profile_for_config};
 pub use program::{RuleFormat, RuleProgram, UserRules};
 pub use service::ReasonerService;

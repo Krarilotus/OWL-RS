@@ -16,7 +16,7 @@ use nrese_fuzz::Target;
 
 /// The corpus's admission, shared with the comparators (PR #61: a second one here
 /// counted any file under `.cache` as the W3C data).
-#[allow(dead_code)]
+#[expect(dead_code)]
 #[path = "../../../../benches/oxigraph-comparison/src/w3c.rs"]
 mod w3c;
 

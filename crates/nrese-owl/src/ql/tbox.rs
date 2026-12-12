@@ -331,11 +331,6 @@ impl Tbox {
         self.generators.is_empty() && !self.gaps
     }
 
-    /// The number of generating axioms.
-    pub fn generating_axioms(&self) -> usize {
-        self.generators.len()
-    }
-
     pub(crate) fn basic(&self, id: u32) -> Basic {
         self.basics[id as usize]
     }

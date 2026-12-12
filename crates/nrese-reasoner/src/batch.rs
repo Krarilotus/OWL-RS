@@ -2862,7 +2862,7 @@ pub(crate) fn fact_rules<S: Source + ?Sized>(
 
 /// The consistency rules and the pairwise list checks over `source`; the member lists of
 /// the `owl:AllDisjointProperties` axioms they read go to `disjoint_lists`.
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 fn consistency_rules(
     source: &Current<'_>,
     rules: &[Rule],
@@ -3184,7 +3184,7 @@ fn project_list_schema(
 /// with equality by representatives if `representatives` is given. The process's memory
 /// limit stops it too, whatever the caller polls. Its consistency violations are charged
 /// to `memory`.
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 fn run(
     store: Store,
     load: std::time::Duration,
@@ -3210,7 +3210,7 @@ fn run(
 
 /// [`run`] under one operation's `stop`: once it fires the run ends, with its cause, and
 /// no morsel it made skip is taken for done.
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 fn run_latched(
     store: Store,
     load: std::time::Duration,
@@ -3235,7 +3235,7 @@ fn run_latched(
 }
 
 /// [`run`]'s work, under the operation's latched stop, `operation`.
-#[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments)]
 fn run_body(
     mut store: Store,
     load: std::time::Duration,

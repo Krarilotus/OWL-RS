@@ -9,7 +9,7 @@ const MADE: &str = "urn:test:made";
 fn solutions(engine: &Engine, values: &str) -> nrese_sparql::SolutionTable {
     use nrese_sparql_syntax::algebra::GraphPattern;
     use nrese_sparql_syntax::term::GroundTerm;
-    #[allow(clippy::disallowed_methods)] // the test's own text
+    #[expect(clippy::disallowed_methods)] // the test's own text
     let mut query = nrese_sparql_syntax::SparqlParser::new()
         .parse_query(&format!(
             "SELECT ?x ?y WHERE {{ VALUES (?x ?y) {{ {values} }} }}"

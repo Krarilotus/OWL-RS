@@ -649,28 +649,6 @@ pub(crate) fn nonempty_within(
     }
 }
 
-/// Whether `premise` (consistent) entails every logical axiom of `conclusion` (an
-/// ontology read over the same term ids), within `budget`'s time from the call.
-///
-/// A conclusion's anonymous individual says that *some* individual is so (*OWL 2 Direct
-/// Semantics* §2.3.7–2.4). It is held here as a fresh constant: entailed for every value
-/// it may take is entailed for some, but not entailed for one says nothing of the others,
-/// so then the answer is undecided.
-pub fn entails_ontology(
-    premise: &Ontology,
-    conclusion: &Ontology,
-    fresh: &[u64],
-    budget: &Budget,
-) -> Entailed {
-    entails_ontology_within(
-        premise,
-        conclusion,
-        fresh,
-        budget,
-        Deadline::after(budget.timeout),
-    )
-}
-
 enum Stopped {
     Time,
     Memory,
@@ -690,9 +668,10 @@ fn charge(s: &mut Scratch, bytes: usize) -> Result<(), Stopped> {
 }
 
 fn tick(work: &mut u64, units: u64, deadline: Deadline) -> Result<(), Stopped> {
+    let every = u64::from(nrese_exec::POLL_UNITS);
     *work = work.saturating_add(units);
-    if *work >= 4_096 {
-        *work %= 4_096;
+    if *work >= every {
+        *work %= every;
         if deadline.passed() {
             return Err(Stopped::Time);
         }
@@ -893,23 +872,6 @@ pub(crate) fn admit_and_prepare(
     drop(js);
     prepared.axioms = axioms;
     Ok(prepared)
-}
-
-/// [`entails_ontology`], each test within what is left of `deadline` (a caller's, that
-/// began before this check).
-pub(crate) fn entails_ontology_within(
-    premise: &Ontology,
-    conclusion: &Ontology,
-    fresh: &[u64],
-    budget: &Budget,
-    deadline: Deadline,
-) -> Entailed {
-    match import_into(premise, conclusion, budget, deadline) {
-        Ok(p) => {
-            entails_prepared_within(p, !conclusion.anonymous.is_empty(), fresh, budget, deadline)
-        }
-        Err(unknown) => unknown,
-    }
 }
 
 /// Runs entailment tests on an already-prepared premise copy and imported conclusion axioms.

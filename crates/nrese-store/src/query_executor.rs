@@ -260,21 +260,12 @@ impl std::fmt::Debug for OnEvaluation {
 
 impl PreparedQuery {
     pub fn parse(request: &SparqlQueryRequest) -> StoreResult<Self> {
-        #[allow(clippy::disallowed_methods)] // the caller's own text, as `parse`'s
-        Self::parse_with(request, None)
+        Self::parse_in(request, None, None)
     }
 
     /// [`Self::parse`], where a prefix the query uses without declaring it means what
     /// `namespaces` bind it to (GraphDB's and RDF4J's repository namespaces; the query's own
-    /// declarations win). A query that parses without them doesn't depend on them.
-    pub fn parse_with(
-        request: &SparqlQueryRequest,
-        namespaces: Option<&crate::NamespaceMap>,
-    ) -> StoreResult<Self> {
-        Self::parse_in(request, namespaces, None)
-    }
-
-    /// [`Self::parse_with`], what the parse holds charged to `memory`, the request's
+    /// declarations win). What the parse holds is charged to `memory`, the request's
     /// envelope, until the prepared query and its runs drop. A refusal is the request's
     /// memory refusal, at either parse, never a syntax error.
     pub(crate) fn parse_in(
@@ -290,7 +281,7 @@ impl PreparedQuery {
                     let charge = std::sync::Arc::clone(charge);
                     nrese_sparql::compat::parse_query_charged(&request.query, namespaces, charge)
                 }
-                #[allow(clippy::disallowed_methods)] // a caller's own text: `Self::parse_with`
+                #[expect(clippy::disallowed_methods)] // a caller's own text: `Self::parse`
                 None => nrese_sparql::compat::parse_query(&request.query, namespaces),
             };
             query.map(|query| (query, charge))

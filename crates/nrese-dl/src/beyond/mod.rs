@@ -23,7 +23,7 @@
 //!   claimed, and the answer says why.
 
 pub mod classify;
-pub mod ground;
+mod ground;
 
 use std::time::{Duration, Instant};
 

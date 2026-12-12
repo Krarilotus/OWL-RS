@@ -118,7 +118,7 @@ fn a_private_pending_snapshot_is_reused_while_its_state_and_budget_are() {
 ///   at the last commit's length); it doesn't extend the snapshot committed after it opened,
 ///   another engine's, or a private one.
 #[test]
-#[allow(clippy::disallowed_methods)]
+#[expect(clippy::disallowed_methods)]
 fn a_private_transaction_extends_only_its_engines_earlier_snapshots() {
     let engine = engine();
     let earlier = engine.snapshot();
@@ -184,7 +184,7 @@ fn a_refused_private_write_falls_back_to_nothing() {
 ///   snapshot decodes both; and a private transaction opened afterwards finds them as shared
 ///   ids, without adding any of its own.
 #[test]
-#[allow(clippy::disallowed_methods)]
+#[expect(clippy::disallowed_methods)]
 fn system_vocabulary_is_appended_to_the_shared_dictionary() {
     let engine = engine();
     let before = terms(&engine);

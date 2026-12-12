@@ -54,7 +54,6 @@ pub struct Profile {
     /// Pred join was left past its step budget.
     pub contexts_unmerged: u64,
     pub contexts_joins_left: u64,
-    pub nominal_contexts: u64,
     pub threads: usize,
     /// The most clauses one context holds (a context shared by many successors grows).
     pub largest_context: u64,

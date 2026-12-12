@@ -59,7 +59,6 @@ pub fn parse_query(
     text: &str,
     prefixes: Option<&std::collections::BTreeMap<String, String>>,
 ) -> Result<Query, SparqlSyntaxError> {
-    #[allow(clippy::disallowed_methods)] // for its callers' own text
     let parser = SparqlParser::new();
     parse_query_by(parser, text, prefixes, None)
 }

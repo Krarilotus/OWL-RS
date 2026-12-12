@@ -141,9 +141,7 @@ struct Step {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Rejected {
     // Read by the table test; named for whoever debugs a count of them.
-    #[cfg_attr(not(test), allow(dead_code))]
     phase: Phase,
-    #[cfg_attr(not(test), allow(dead_code))]
     event: Event,
 }
 

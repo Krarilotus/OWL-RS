@@ -24,7 +24,7 @@
 //! the tests' closures (`support::upper`: equality by representatives).
 
 #[path = "../tests/bounds/support.rs"]
-#[allow(dead_code)]
+#[expect(dead_code)]
 mod support;
 
 use std::collections::{HashMap, HashSet};

@@ -300,7 +300,7 @@ fn check_using(
         },
         ..nrese_dl::context::Options::default()
     };
-    if let Ok(saturated) = nrese_dl::context::classify::saturate_with_workers(
+    if let Ok(saturated) = nrese_dl::context::saturate_with_workers(
         ontology,
         &options,
         budget.cancel.clone(),

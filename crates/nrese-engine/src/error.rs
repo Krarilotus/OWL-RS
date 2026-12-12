@@ -15,8 +15,6 @@ pub enum EngineError {
     Configuration(String),
     #[error("term {0:#x} is not known to the dictionary")]
     UnknownTerm(u64),
-    #[error("RDF-star triple terms are not supported by the engine")]
-    UnsupportedTerm,
     #[error("the write-ahead log failed earlier; reopen the engine to recover")]
     WalPoisoned,
     #[error("maintenance ended: {0}")]

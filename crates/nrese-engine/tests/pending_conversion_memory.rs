@@ -7,7 +7,7 @@
 //! own.
 // On the old shared speculative transaction until V1b moves these guards to the private kind
 // and removes it (dictionary V1, the workspace `clippy.toml`).
-#![allow(clippy::disallowed_methods)]
+#![expect(clippy::disallowed_methods)]
 
 use std::sync::{Arc, Barrier};
 

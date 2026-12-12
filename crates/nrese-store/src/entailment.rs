@@ -284,7 +284,7 @@ impl StoreService {
             .map(|t| format!("{} .", triple_pattern(t)))
             .collect();
         let text = format!("ASK {{ {} }}", patterns.join(" "));
-        #[allow(clippy::disallowed_methods)] // its own text, of the triples it asks about
+        #[expect(clippy::disallowed_methods)] // its own text, of the triples it asks about
         let query = SparqlParser::new()
             .parse_query(&text)
             .map_err(|error| StoreError::Configuration(format!("{error}: {text}")))?;
@@ -313,7 +313,7 @@ impl StoreService {
         let config = self.config();
         // Until V1b (the reasoner's maintenance over either transaction kind): the old shared
         // form, so the rule constants this compiles still enter the dictionary.
-        #[allow(clippy::disallowed_methods)]
+        #[expect(clippy::disallowed_methods)]
         let mut tx = self.engine().speculative_shared();
         // The pinned program and verdict belong to `at`; the speculative read needs
         // the same data and equality reading, which a metadata-only reinstall keeps.
@@ -863,7 +863,7 @@ fn fresh_blank(
     scratch.charge(|| blank.as_str().len().saturating_mul(3).saturating_add(64))?;
     for k in 0u64.. {
         *probes = probes.saturating_add(1);
-        if *probes >= 4_096 {
+        if *probes >= u64::from(nrese_exec::POLL_UNITS) {
             *probes = 0;
             if deadline.passed() {
                 return Ok(None);

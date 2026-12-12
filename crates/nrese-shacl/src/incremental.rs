@@ -161,7 +161,7 @@ fn validate_data_incrementally<V: ReadView + Sync>(
     let classes = classes.as_deref();
     let default_copies = in_selection(data, TermId::DEFAULT_GRAPH);
     let mut selected = Vec::new();
-    for chunk in changed.chunks(CHECK_EVERY) {
+    for chunk in changed.chunks(POLL_UNITS as usize) {
         resources.check()?;
         selected.extend(
             chunk
@@ -184,7 +184,7 @@ fn validate_data_incrementally<V: ReadView + Sync>(
     let mut classes_moved = false;
     if let Some(predicate) = sub_class_of {
         let class = classes.and_then(|classes| classes.class_of(predicate));
-        for chunk in changed.chunks(CHECK_EVERY) {
+        for chunk in changed.chunks(POLL_UNITS as usize) {
             resources.check()?;
             if chunk.iter().any(|q| {
                 q.predicate == predicate
@@ -523,6 +523,8 @@ fn introduced(
         });
     }
     keys.sort_unstable_by(Key::order);
+    #[cfg(test)]
+    tests::after_key_sort();
     // In place: the later results kept stay where they are, the others are freed.
     let mut checked = 0;
     let mut stop = None;

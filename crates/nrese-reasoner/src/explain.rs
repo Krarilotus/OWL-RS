@@ -14,9 +14,7 @@ use hashbrown::HashMap;
 use nrese_owl::ProofGraph;
 
 use super::delta::{Base, Rules, TableSource};
-use super::eval::{
-    GroundProgram, Grounding, NEVER, Poller, Probe, Seg, Stop, Stopped, Visit, Visits,
-};
+use super::eval::{GroundProgram, Grounding, Poller, Probe, Seg, Stop, Stopped, Visit, Visits};
 use super::ir::Triple;
 
 /// One step of an [`Explanation`]: a fact, how it holds, and its premises (indexes of
@@ -64,15 +62,6 @@ const BRANCHES: usize = 16;
 /// The derivation of `fact` over the materialised state `base` under `rules`: `None` if
 /// `fact` doesn't hold there; inferred facts examined at most `budget`, past which
 /// [`Exhausted`] if none was found.
-pub fn explain<B: Base + ?Sized>(
-    base: &B,
-    rules: Rules<'_>,
-    fact: Triple,
-    budget: usize,
-) -> Option<Result<Explanation, Exhausted>> {
-    explain_until(base, rules, fact, budget, NEVER)
-}
-
 pub(crate) fn explain_until<B: Base + ?Sized>(
     base: &B,
     rules: Rules<'_>,
@@ -89,7 +78,8 @@ pub(crate) fn explain_until<B: Base + ?Sized>(
     explain_with_until(base, &program, fact, budget, &poll)
 }
 
-/// [`explain`] with the ground program of `base` given: `None` if `fact` doesn't hold.
+/// [`explain_until`] with the ground program of `base` given: `None` if `fact` doesn't hold.
+#[cfg(test)]
 pub fn explain_with<B: Base + ?Sized>(
     base: &B,
     program: &GroundProgram,

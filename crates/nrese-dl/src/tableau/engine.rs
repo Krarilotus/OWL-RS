@@ -498,7 +498,7 @@ impl<'a> Engine<'a> {
         let mut steps = 0u32;
         loop {
             steps = steps.wrapping_add(1);
-            if steps.is_multiple_of(4096) {
+            if steps.is_multiple_of(nrese_exec::POLL_UNITS) {
                 self.check_time()?;
                 self.check_memory()?;
             }
