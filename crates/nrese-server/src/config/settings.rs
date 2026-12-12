@@ -1153,7 +1153,8 @@ pub(super) const PROCESS_MEMORY_BYTES: Setting = setting(
     Amount(BytesOrShare),
     Unset::Text("75%"),
     "The memory the server may hold before a materialisation or a commit's reasoning \
-     stops with an error instead of taking the machine; 0 is unlimited.",
+     stops with an error instead of taking the machine; 0 is unlimited. Keep it at the \
+     default or lower: an operation it stops can go past it before it stops.",
 );
 
 pub(super) const HUGE_PAGES: Setting = setting(
