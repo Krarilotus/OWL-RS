@@ -283,11 +283,7 @@ pub fn explain_fact_until(
         snapshot,
         axioms: &program.axioms,
     };
-    let rules = program.rules_for(snapshot);
-    let rules = crate::delta::Rules {
-        rules: &rules,
-        ..program.rules()
-    };
+    let rules = program.rules();
     let explanation =
         match crate::explain::explain_until(&base, rules, fact, EXPLANATION_BUDGET, stop)? {
             Ok(explanation) => explanation,

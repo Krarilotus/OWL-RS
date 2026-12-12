@@ -525,8 +525,11 @@ impl StoreConfig {
         }
     }
 
+    /// The closure's denial rules stay on with the assessment on too: the closure reads an
+    /// annotation property's domain, range and sub-properties, and the assessment, which
+    /// doesn't, would let a declaration in a graph a writer can't read decide its write.
     pub(crate) fn program(&self, program: RuleProgram) -> RuleProgram {
-        program.with_closure_denials(self.ql_assessment_mode("owl2-ql") != QlAssessmentMode::On)
+        program.with_closure_denials(true)
     }
 
     /// The reasoning identity a primary writes to its marker with this configuration.

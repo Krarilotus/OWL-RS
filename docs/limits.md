@@ -803,12 +803,6 @@ leave something out.
 - **Unnamed classes.** With `reasoner.unnamed_classes = "skip"`, an unnamed class expression in a graph a user can't
   read can change the types the user's own queries find for one of its individuals. Under the default, `derive`, our
   tests showed no such change.
-- **Annotation properties under `owl2-ql`.** Under `owl2-ql`, an answer that uses inferences can differ for a user
-  who reads only some graphs, depending on whether a graph it can't read declares one of the user's properties an
-  annotation property, when no graph the user can read declares it. Such answers are never labelled `complete`, but
-  the answer itself can differ. A user who can write a suitable witness into its own graph can therefore test, one
-  property at a time, whether some graph it can't read holds such a declaration, though not which graph. A later
-  release computes these users' answers from their own graphs.
 - **Repository availability.** A repository whose startup rebuild stops under its resource limit is unavailable to
   every user, and the statements that cause it can be in any graph.
 - A reader of some graphs who sees inferred statements by support (`inferred = "supported"`) is

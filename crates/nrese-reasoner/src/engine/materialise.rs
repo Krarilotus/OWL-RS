@@ -146,17 +146,24 @@ fn closure_with(
     nrese_exec::heap::phase("reasoner: input");
     let (input, axioms) = input_of(program, snapshot);
     let schema = program.schema_for(snapshot);
-    let rules = program.rules_for(snapshot);
     let result = match program.same_as.filter(|_| program.by_representatives) {
         Some(same_as) => {
-            match by_representatives(program, &rules, input, same_as, &schema, stop, memory)? {
+            match by_representatives(
+                program,
+                &program.rules,
+                input,
+                same_as,
+                &schema,
+                stop,
+                memory,
+            )? {
                 // A class holding rdf:nil reads every list through it as empty: computed
                 // again by replication. A compact stack keeps the closure over
                 // representatives.
                 result if result.nil_merged && !program.store_representatives => {
                     batch::materialise_grouped_with(
                         input_of(program, snapshot).0,
-                        &rules,
+                        &program.rules,
                         program.lists.as_ref(),
                         &schema,
                         stop,
@@ -168,7 +175,7 @@ fn closure_with(
         }
         None => batch::materialise_grouped_with(
             input,
-            &rules,
+            &program.rules,
             program.lists.as_ref(),
             &schema,
             stop,
@@ -194,14 +201,12 @@ fn closure_with(
         // The closure's input, as the term denial reads it: the asserted facts and the
         // program's axioms nothing asserts, and what the rules derived.
         let inferred = || result.derived.iter().chain(&axioms);
-        let skipped = super::datatypes::skipped_by_denial(program.disjoint_denial(&rules));
         let disjoint = disjoint_properties(
             program,
             snapshot,
             ReadModel::Asserted,
             inferred().copied(),
             result.disjoint_lists.clone(),
-            &skipped,
         );
         if !disjoint.is_empty() {
             // Each disjoint property's asserted facts, read by predicate from the snapshot's
@@ -266,15 +271,13 @@ fn closure_with(
 
 /// The properties `program`'s rules hold disjoint in a state: its `owl:propertyDisjointWith`
 /// facts in `snapshot`'s `model` (read by predicate) and in `added`, and the member lists of
-/// its `owl:AllDisjointProperties` axioms, `lists`; none of a property its term denial skips
-/// (`skipped`).
+/// its `owl:AllDisjointProperties` axioms, `lists`.
 pub(super) fn disjoint_properties(
     program: &Program,
     snapshot: &Snapshot,
     model: ReadModel,
     added: impl Iterator<Item = Triple>,
     lists: Vec<Vec<u64>>,
-    skipped: &dyn Fn(u64) -> bool,
 ) -> DisjointProperties {
     let pairs: Vec<(u64, u64)> = match program.property_disjoint_with {
         Some(pdw) => {
@@ -286,7 +289,7 @@ pub(super) fn disjoint_properties(
         }
         None => Vec::new(),
     };
-    DisjointProperties::guarded(pairs, lists, skipped)
+    DisjointProperties::new(pairs, lists)
 }
 
 /// Facts grouped by predicate: each predicate once, its `(object, subject)` pairs sorted.
@@ -386,11 +389,10 @@ pub fn equality_report_with(
         .into_iter()
         .flat_map(|(p, pairs)| pairs.into_iter().map(move |(o, s)| [s, p, o]))
         .collect();
-    let rules = program.rules_for(snapshot);
     let started = Instant::now();
     let closure = crate::representatives::materialise_until(
         &input,
-        &rules,
+        &program.rules,
         program.lists.as_ref(),
         &program.schema,
         stop,
@@ -400,7 +402,7 @@ pub fn equality_report_with(
     let started = Instant::now();
     let replicated = batch::materialise_owned_with(
         input,
-        &rules,
+        &program.rules,
         program.lists.as_ref(),
         &program.schema,
         operation,

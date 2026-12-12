@@ -26,19 +26,18 @@ mod explain;
 mod maintain;
 mod materialise;
 
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use nrese_engine::{
     EncodedQuad, EncodedTriple, GraphSelector, QuadPattern, ReadModel, Snapshot, TermId, TermKind,
 };
-use nrese_owl::mapping::AnnotationProperties;
 use nrese_rdf::{LiteralRef, NamedNodeRef, TermRef};
 
 use crate::RuleProgram;
 use crate::batch::Schema;
 use crate::delta;
 use crate::eval::GroundProgram;
-use crate::ir::{AnnotationIds, Guard, Rule, Triple, Vocabulary};
+use crate::ir::{Rule, Triple, Vocabulary};
 use crate::lists::ListVocabulary;
 use crate::unnamed::UnnamedVocabulary;
 
@@ -48,8 +47,7 @@ pub use explain::{
     explain_violation_until, justify_fact, justify_fact_until,
 };
 pub use maintain::{
-    EngineBase, Maintenance, install_closure, maintain, maintain_with, maintain_with_report_budget,
-    maintain_within,
+    EngineBase, Maintenance, maintain, maintain_with, maintain_with_report_budget, maintain_within,
 };
 pub use materialise::{
     Closure, equality_report_until, equality_report_with, materialise, materialise_until,
@@ -76,10 +74,6 @@ pub struct Program {
     /// `owl:propertyDisjointWith`, where the built-in ruleset holds prp-pdw: its facts are
     /// read again by data value ([`datatypes::disjoint_values_within`]).
     property_disjoint_with: Option<u64>,
-    /// The built-in prp-pdw's place among the rules, known by where it comes from (the
-    /// built-in ruleset's part, [`RuleProgram::rules`]): the value check stands beside it
-    /// alone, with its guards. A user's denial, whatever its shape, keeps its own semantics.
-    disjoint_denial: Option<usize>,
     /// Full materialisations compute the closure over representatives of the `owl:sameAs`
     /// classes and expand it (W4 stage A): the same closure, without rules copying every
     /// fact to every identity while it is computed (`reasoner.equality`).
@@ -97,11 +91,6 @@ pub struct Program {
     /// Whether the axioms' own closure concludes only facts a store can hold, once a first
     /// load asked ([`Self::axioms_conclude_only_storable`]).
     axioms_storable: std::sync::OnceLock<bool>,
-    /// Where a rule reads the data's annotation properties ([`Guard::NotAnnotation`]): the
-    /// built-in ones and the declaring statements, by the OWL reader's rule.
-    annotations: Option<AnnotationProperties>,
-    /// The last bound rules and their annotation set, guarded by a leaf lock.
-    annotation_binding: Mutex<Option<(AnnotationIds, Arc<[Rule]>)>>,
 }
 
 impl std::fmt::Debug for Program {
@@ -157,91 +146,7 @@ impl Program {
         at.equality_classes().is_some() || quads.any(|quad| lists.is_list_fact(triple(quad)))
     }
 
-    /// Whether one of `quads` (by `lookup`'s ids) has the shape of either annotation
-    /// declaration. A change with one may change the set ([`Self::annotation_set_changed`]).
-    pub fn touches_a_declaration(
-        lookup: &dyn Fn(TermRef<'_>) -> Option<TermId>,
-        mut quads: impl Iterator<Item = EncodedQuad>,
-    ) -> bool {
-        let mut id = |iri: &str| lookup(NamedNodeRef::new_unchecked(iri).into()).map(TermId::raw);
-        let declaring = AnnotationProperties::new(&mut id);
-        quads.any(|quad| declaring.declares(triple(quad)))
-    }
-
-    /// Whether the asserted statements change the annotation properties read by this program.
-    pub fn annotation_set_changed(&self, base: &Snapshot, pending: &Snapshot) -> bool {
-        self.changed_annotation_ids(self.annotation_ids(base).as_ref(), pending)
-            .is_some()
-    }
-
-    /// The pending annotation properties when they differ from the base's.
-    fn changed_annotation_ids(
-        &self,
-        base: Option<&AnnotationIds>,
-        pending: &Snapshot,
-    ) -> Option<AnnotationIds> {
-        self.annotation_ids(pending)
-            .filter(|after| Some(after) != base)
-    }
-
-    /// The rules for a run over `snapshot`: where a rule reads the annotation properties,
-    /// with [`Self::annotation_ids`], fixed for the run.
-    fn rules_for(&self, snapshot: &Snapshot) -> Arc<[Rule]> {
-        self.rules_with(self.annotation_ids(snapshot).as_ref())
-    }
-
-    /// Where a rule reads the annotation properties, those of `snapshot`'s asserted
-    /// statements, read as the OWL reader reads them (an IRI it may name one, declared in any
-    /// graph, and the built-in ones); `None` where none does.
-    fn annotation_ids(&self, snapshot: &Snapshot) -> Option<AnnotationIds> {
-        let annotations = self.annotations.as_ref()?;
-        #[cfg(test)]
-        tests::ANNOTATION_SCANS.set(tests::ANNOTATION_SCANS.get() + 1);
-        let mut read = annotations.clone();
-        let named = |s: TermId| match snapshot.decode(s) {
-            Some(nrese_rdf::Term::NamedNode(n)) => nrese_owl::may_name_annotation(n.as_str()),
-            _ => false,
-        };
-        for [p, o] in annotations.declaring() {
-            let declared = pattern([None, Some(p), Some(o)], GraphSelector::Any);
-            for quad in snapshot.quads_for_pattern_in(ReadModel::Asserted, &declared) {
-                read.read(triple(quad), named(quad.subject));
-            }
-        }
-        Some(AnnotationIds::new(read.properties().collect()))
-    }
-
-    /// The rules, where a rule reads the annotation properties, with `set`.
-    fn rules_with(&self, set: Option<&AnnotationIds>) -> Arc<[Rule]> {
-        let Some(set) = set else {
-            return Arc::clone(&self.rules);
-        };
-        let mut binding = self
-            .annotation_binding
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some((saved, rules)) = &*binding
-            && saved == set
-        {
-            return Arc::clone(rules);
-        }
-        let mut rules = self.rules.to_vec();
-        #[cfg(test)]
-        tests::ANNOTATION_BINDS.set(tests::ANNOTATION_BINDS.get() + 1);
-        crate::rulesets::bind_annotations(&mut rules, set);
-        let rules: Arc<[Rule]> = rules.into();
-        *binding = Some((set.clone(), Arc::clone(&rules)));
-        rules
-    }
-
-    /// The built-in prp-pdw among `rules`, this program's rules as a run binds them
-    /// ([`Self::rules_for`]): `None` where the built-in ruleset has none.
-    pub(crate) fn disjoint_denial<'r>(&self, rules: &'r [Rule]) -> Option<&'r Rule> {
-        rules.get(self.disjoint_denial?)
-    }
-
-    /// The rules as the delta executor takes them; a rule that reads the annotation
-    /// properties with none: a run over a state takes them from [`Self::rules_for`].
+    /// The rules as the delta executor takes them.
     pub fn rules(&self) -> delta::Rules<'_> {
         delta::Rules {
             rules: &self.rules,
@@ -295,12 +200,6 @@ impl Program {
             .axiom_triples(&mut constants)
             .expect("the built-in axioms parse (tested), user facts are checked at startup");
         axioms.sort_unstable();
-        let reads =
-            |rule: &Rule| (rule.guards.iter()).any(|g| matches!(g, Guard::NotAnnotation(..)));
-        let annotations = rules
-            .iter()
-            .any(reads)
-            .then(|| AnnotationProperties::new(&mut |iri| Some(constants.iri(iri))));
         if let Some(refused) = constants.refused {
             return Err(refused);
         }
@@ -315,14 +214,11 @@ impl Program {
             rdf_type,
             same_as,
             property_disjoint_with,
-            disjoint_denial,
             by_representatives: true,
             store_representatives: false,
             axioms,
             plan: None,
             axioms_storable: std::sync::OnceLock::new(),
-            annotations,
-            annotation_binding: Mutex::default(),
         })
     }
 
@@ -396,7 +292,6 @@ impl Program {
             return Err(crate::eval::Stopped);
         }
         let schema = self.schema_for(snapshot);
-        let rules = self.rules_for(snapshot);
         let base = explain::SnapshotBase {
             snapshot,
             axioms: &self.axioms,
@@ -404,7 +299,6 @@ impl Program {
         delta::program_until(
             &base,
             delta::Rules {
-                rules: &rules,
                 schema: &schema,
                 ..self.rules()
             },
@@ -565,65 +459,12 @@ pub(crate) fn pattern([s, p, o]: [Option<u64>; 3], graph: GraphSelector) -> Quad
 
 #[cfg(test)]
 mod tests {
-    use std::cell::Cell;
     use std::sync::Arc;
 
-    use super::{AnnotationIds, Program, RuleProgram, encode, maintain};
+    use super::{Program, RuleProgram};
     use crate::program::{EQUALITY_RULES_N3, UserRules};
     use crate::rulesets::{ALL, Ruleset};
     use nrese_engine::{Engine, EngineConfig};
-    use nrese_rdf::NamedNodeRef;
-
-    thread_local! {
-        pub(super) static ANNOTATION_SCANS: Cell<usize> = const { Cell::new(0) };
-        pub(super) static ANNOTATION_BINDS: Cell<usize> = const { Cell::new(0) };
-    }
-
-    /// Equal sorted sets yield the same rules as a fresh binding, even after
-    /// another set was used. A run with no set shares the unbound rules.
-    #[test]
-    fn ql_annotation_binding_matches_fresh_rules() {
-        let engine = Engine::new(EngineConfig::default()).unwrap();
-        let tx = engine.transaction();
-        let program = Program::compile(&Ruleset::Owl2Ql.into(), &|term| tx.intern(term));
-        assert!(Arc::ptr_eq(&program.rules_with(None), &program.rules));
-        for seed in 0..16 {
-            for ids in [
-                vec![seed, seed + 3],
-                vec![seed + 3, seed, seed],
-                vec![seed + 7],
-                vec![seed, seed + 3],
-            ] {
-                let set = AnnotationIds::new(ids);
-                let mut fresh = program.rules.to_vec();
-                crate::rulesets::bind_annotations(&mut fresh, &set);
-                assert_eq!(&program.rules_with(Some(&set))[..], &fresh[..]);
-            }
-        }
-    }
-
-    /// Ordinary writes each read the declarations and share the first binding
-    /// while the asserted annotation set stays equal.
-    #[test]
-    fn ql_annotation_binding_is_reused_by_ordinary_writes() {
-        let engine = Engine::new(EngineConfig::default()).unwrap();
-        let mut tx = engine.transaction();
-        let program = Program::compile(&Ruleset::Owl2Ql.into(), &|term| tx.intern(term));
-        let id = |iri| tx.intern(NamedNodeRef::new_unchecked(iri).into()).raw();
-        let [a, b, c, d, p, o] = ["urn:a", "urn:b", "urn:c", "urn:d", "urn:p", "urn:o"].map(id);
-        tx.insert_encoded(encode([a, p, o]).in_default_graph());
-        tx.commit().unwrap();
-        ANNOTATION_SCANS.set(0);
-        ANNOTATION_BINDS.set(0);
-        for subject in [b, c, d] {
-            let mut tx = engine.transaction();
-            tx.insert_encoded(encode([subject, p, o]).in_default_graph());
-            maintain(&program, None, &mut tx, crate::eval::NEVER).unwrap();
-            tx.commit().unwrap();
-        }
-        assert_eq!(ANNOTATION_SCANS.get(), 3);
-        assert_eq!(ANNOTATION_BINDS.get(), 1);
-    }
 
     /// The reopen verdict for each built-in program must agree with the gate that
     /// lets the engine act on an `owl:sameAs` and report literal equality. User

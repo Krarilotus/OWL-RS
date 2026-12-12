@@ -360,7 +360,7 @@ pub fn maintain_within(
 /// and once it fires, every part of the maintenance stops.
 ///
 /// `uses_rebuilt_report`: the caller judges a rebuilt change by the rebuild's own report
-/// ([`Maintenance::rebuilt_violations`]), so a first load or a redeclaration makes no other.
+/// ([`Maintenance::rebuilt_violations`]), so a first load makes no other.
 pub fn maintain_with(
     program: &Program,
     ground: Option<&GroundProgram>,
@@ -380,8 +380,8 @@ pub fn maintain_with(
     )
 }
 
-/// [`maintain_with`] with a separate budget for the working witnesses of a redeclaration
-/// judged by its introduced clashes. Only the resulting report is charged to `memory`.
+/// [`maintain_with`] with a separate budget for the working witnesses of a change to the
+/// hidden classes judged by its introduced clashes. Only the resulting report is charged to `memory`.
 pub fn maintain_with_report_budget(
     program: &Program,
     ground: Option<&GroundProgram>,
@@ -432,24 +432,7 @@ pub fn maintain_with_report_budget(
         && tx.deleted().next().is_none()
         && tx.inserted().next().is_some()
         && program.axioms_conclude_only_storable(tx.base(), operation, memory)?;
-    // A change that changes the asserted annotation-property set changes what the rules
-    // read throughout the closure, so it is rebuilt. A first load already has a rebuild;
-    // its introduced-only check uses the pending rules and grounds that agree with them.
-    let read_before = program.annotation_ids(tx.base());
-    let may_change_annotations = program.annotations.as_ref().is_some_and(|a| {
-        first_load
-            || tx
-                .inserted()
-                .chain(tx.deleted())
-                .any(|q| a.declares(triple(q)))
-    });
-    let changed_annotations = if may_change_annotations {
-        program.changed_annotation_ids(read_before.as_ref(), &tx.pending_snapshot())
-    } else {
-        None
-    };
-    let redeclared = !first_load && changed_annotations.is_some();
-    let settled = !first_load && (redeclared || rehidden);
+    let settled = !first_load && rehidden;
     let comparison_memory = (settled && !uses_rebuilt_report).then(working_memory);
     let rebuild_memory = comparison_memory.as_ref().unwrap_or(memory);
     // Revived memberships participate in the delta executor's introduced-only checks.
@@ -473,14 +456,7 @@ pub fn maintain_with_report_budget(
     } else {
         None
     };
-    let delta_annotations = if redeclared {
-        None
-    } else {
-        changed_annotations.as_ref().or(read_before.as_ref())
-    };
-    let annotated = program.rules_with(delta_annotations);
     let rules = delta::Rules {
-        rules: &annotated,
         schema: &schema,
         ..program.rules()
     };
@@ -618,13 +594,7 @@ pub fn maintain_with_report_budget(
                 violations: match uses_rebuilt_report {
                     true => Violations::default(),
                     false => delta::introduced_violations(
-                        &base,
-                        &inserted,
-                        &derived,
-                        rules,
-                        ground.filter(|_| changed_annotations.is_none()),
-                        operation,
-                        memory,
+                        &base, &inserted, &derived, rules, ground, operation, memory,
                     )?,
                 },
                 insert: derived,
@@ -663,13 +633,11 @@ pub fn maintain_with_report_budget(
                 None if inserted.iter().any(list_fact) => lists.clone(),
                 None => Vec::new(),
             };
-            // The properties the commit's term denial judges: its bound guard skips the rest.
-            let skipped = super::datatypes::skipped_by_denial(program.disjoint_denial(&annotated));
             use super::datatypes::DisjointProperties;
-            let declared = DisjointProperties::guarded(declared_pairs, new_lists, &skipped);
+            let declared = DisjointProperties::new(declared_pairs, new_lists);
             let pairs = disjoint_pairs(&base, program.property_disjoint_with, &update, &prep)
                 .map_err(interrupted)?;
-            let disjoint = DisjointProperties::guarded(pairs, lists, &skipped);
+            let disjoint = DisjointProperties::new(pairs, lists);
             if !disjoint.is_empty() {
                 let found =
                     added_disjoint_values(&base, &inserted, &update, &disjoint, &declared, &prep)
@@ -938,7 +906,7 @@ fn added_disjoint_values(
 /// the stack. O(stored + closure) to sort and walk, and an update per fact that changed; a
 /// stored snapshot shares the old runs and avoids expanding compact equality. The facts
 /// added and removed.
-pub fn install_closure(
+fn install_closure(
     pending: &Snapshot,
     closure: &mut Vec<EncodedTriple>,
     mut change: impl FnMut(EncodedTriple, bool) -> bool,

@@ -24,7 +24,7 @@
 //! beyond what the owner represents (`LiteralError::Unsupported`).
 
 use crate::eval::{Poller, Stopped};
-use crate::ir::{Rule, Triple, Violations};
+use crate::ir::{Triple, Violations};
 use crate::representatives::EqualityClasses;
 use nrese_engine::TermId;
 use nrese_exec::Budget;
@@ -153,20 +153,6 @@ pub(crate) fn violations(
     out
 }
 
-/// Whether the built-in term denial prp-pdw (`denial`, as the run binds it) skips a property
-/// (its annotation guard: `owl2-ql`'s rules read no annotation property's facts), so the
-/// value check stands beside it on the same properties.
-pub(crate) fn skipped_by_denial(denial: Option<&Rule>) -> impl Fn(u64) -> bool + '_ {
-    let guards = denial.into_iter().flat_map(|rule| &rule.guards);
-    let sets: Vec<_> = guards
-        .filter_map(|guard| match guard {
-            crate::ir::Guard::NotAnnotation(_, set) => Some(set),
-            _ => None,
-        })
-        .collect();
-    move |p| sets.iter().any(|set| set.contains(p))
-}
-
 /// The properties declared disjoint, as prp-pdw and prp-adp read them: `p
 /// owl:propertyDisjointWith q`, and the member lists of `owl:AllDisjointProperties` axioms
 /// as the list machinery reads them, one list per axiom.
@@ -181,19 +167,6 @@ pub(crate) struct DisjointProperties {
 }
 
 impl DisjointProperties {
-    /// As [`Self::new`], without a property the term denial skips (`skipped`).
-    pub(crate) fn guarded(
-        pairs: impl IntoIterator<Item = (u64, u64)>,
-        lists: Vec<Vec<u64>>,
-        skipped: &dyn Fn(u64) -> bool,
-    ) -> Self {
-        let pairs = (pairs.into_iter()).filter(|&(p, q)| !skipped(p) && !skipped(q));
-        let lists = (lists.into_iter())
-            .map(|list| list.into_iter().filter(|&p| !skipped(p)).collect())
-            .collect();
-        Self::new(pairs, lists)
-    }
-
     pub(crate) fn new(pairs: impl IntoIterator<Item = (u64, u64)>, lists: Vec<Vec<u64>>) -> Self {
         let mut out = Self::default();
         for (p, q) in pairs {
