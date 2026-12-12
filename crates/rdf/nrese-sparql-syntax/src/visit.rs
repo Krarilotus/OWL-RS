@@ -12,8 +12,13 @@
 //! [`children`]: GraphPattern::children
 //! [`children_mut`]: GraphPattern::children_mut
 
-use crate::algebra::{AggregateExpression, Expression, GraphPattern, PropertyPathExpression};
-use crate::term::{GroundTerm, GroundTriple, NamedNodePattern, TermPattern, TriplePattern};
+use crate::algebra::{
+    AggregateExpression, AggregateFunction, Expression, Function, GraphPattern,
+    PropertyPathExpression,
+};
+use crate::term::{
+    GroundTerm, GroundTriple, NamedNode, NamedNodePattern, TermPattern, TriplePattern, Variable,
+};
 
 /// A node of the algebra.
 #[derive(Debug, Clone, Copy)]
@@ -279,20 +284,54 @@ fn find<'a, T>(
 
 /// What a copy of `t` takes: its slot and the text of its terms.
 pub fn triple_bytes(t: &TriplePattern) -> usize {
-    fn term(term: &TermPattern) -> usize {
-        match term {
-            TermPattern::NamedNode(n) => n.heap_bytes(),
-            TermPattern::BlankNode(b) => b.heap_bytes(),
-            TermPattern::Literal(l) => l.heap_bytes(),
-            TermPattern::Variable(v) => v.as_str().len(),
-            TermPattern::Triple(t) => triple_bytes(t),
-        }
+    size_of::<TriplePattern>()
+        + term_bytes(&t.subject)
+        + name_bytes(&t.predicate)
+        + term_bytes(&t.object)
+}
+
+/// The text a term holds beyond its slot.
+fn term_bytes(term: &TermPattern) -> usize {
+    match term {
+        TermPattern::NamedNode(n) => n.heap_bytes(),
+        TermPattern::BlankNode(b) => b.heap_bytes(),
+        TermPattern::Literal(l) => l.heap_bytes(),
+        TermPattern::Variable(v) => v.as_str().len(),
+        TermPattern::Triple(t) => triple_bytes(t),
     }
-    let predicate = match &t.predicate {
+}
+
+/// The text a name of a graph, an endpoint or a predicate holds beyond its slot.
+fn name_bytes(name: &NamedNodePattern) -> usize {
+    match name {
         NamedNodePattern::NamedNode(n) => n.heap_bytes(),
         NamedNodePattern::Variable(v) => v.as_str().len(),
-    };
-    size_of::<TriplePattern>() + term(&t.subject) + predicate + term(&t.object)
+    }
+}
+
+/// What a list of variables holds: its slots and their names.
+fn variables_bytes(variables: &[Variable]) -> usize {
+    size_of_val(variables) + variables.iter().map(|v| v.as_str().len()).sum::<usize>()
+}
+
+/// What a path holds beyond its slot: its steps and their IRIs, walked by recursion, as
+/// deep as the parser lets a path nest (ADR-0012).
+fn path_bytes(path: &PropertyPathExpression) -> usize {
+    match path {
+        PropertyPathExpression::NamedNode(n) => n.heap_bytes(),
+        PropertyPathExpression::NegatedPropertySet(iris) => {
+            size_of_val(iris.as_slice()) + iris.iter().map(NamedNode::heap_bytes).sum::<usize>()
+        }
+        PropertyPathExpression::Reverse(p)
+        | PropertyPathExpression::ZeroOrMore(p)
+        | PropertyPathExpression::OneOrMore(p)
+        | PropertyPathExpression::ZeroOrOne(p) => {
+            size_of::<PropertyPathExpression>() + path_bytes(p)
+        }
+        PropertyPathExpression::Sequence(paths) | PropertyPathExpression::Alternative(paths) => {
+            size_of_val(paths.as_slice()) + paths.iter().map(path_bytes).sum::<usize>()
+        }
+    }
 }
 
 impl Node<'_> {
@@ -308,7 +347,8 @@ impl Node<'_> {
     }
 
     /// What a copy of this node takes without its sub-nodes: its slot, the triple patterns
-    /// and rows it holds, and the text of its terms and names.
+    /// and rows it holds, and the text of its terms and names. The names, lists and path
+    /// steps the node holds besides are not counted ([`Self::own_bytes_in_full`]).
     pub fn own_bytes(self) -> usize {
         fn ground(term: &GroundTerm) -> usize {
             match term {
@@ -343,6 +383,74 @@ impl Node<'_> {
                     }
             }
         }
+    }
+
+    /// [`Self::own_bytes`], and all else the node owns but its sub-nodes: the lists and
+    /// path steps it holds, and the text of their names and IRIs (a custom function's and a
+    /// custom aggregate's included). What a `HAVING`'s aliases are weighed by before they
+    /// are read or written out, so their charge is what they take.
+    pub fn own_bytes_in_full(self) -> usize {
+        let besides = match self {
+            Node::Pattern(pattern) => match pattern {
+                GraphPattern::Values {
+                    variables,
+                    bindings,
+                } => variables_bytes(variables) + size_of_val(bindings.as_slice()),
+                GraphPattern::Path {
+                    subject,
+                    path,
+                    object,
+                } => term_bytes(subject) + path_bytes(path) + term_bytes(object),
+                GraphPattern::Graph { name, .. } | GraphPattern::Service { name, .. } => {
+                    name_bytes(name)
+                }
+                // A list's expressions and patterns are its sub-nodes, each its slot; the
+                // rest of a list's slots, and their names, are the node's.
+                GraphPattern::Extend { bindings, .. } => {
+                    let names = bindings.iter().map(|(v, _)| v.as_str().len());
+                    bindings.len() * size_of::<Variable>() + names.sum::<usize>()
+                }
+                GraphPattern::Project { variables, .. } => variables_bytes(variables),
+                GraphPattern::OrderBy { expression, .. } => size_of_val(expression.as_slice()),
+                GraphPattern::Group {
+                    variables,
+                    aggregates,
+                    ..
+                } => {
+                    let aggregate = |(v, a): &(Variable, AggregateExpression)| {
+                        let held = match a {
+                            AggregateExpression::FunctionCall { name, .. } => match name {
+                                AggregateFunction::Custom(iri) => iri.heap_bytes(),
+                                AggregateFunction::GroupConcat {
+                                    separator: Some(separator),
+                                } => separator.len(),
+                                _ => 0,
+                            },
+                            AggregateExpression::CountSolutions { .. } => 0,
+                        };
+                        v.as_str().len() + held
+                    };
+                    variables_bytes(variables)
+                        + size_of_val(aggregates.as_slice())
+                        + aggregates.iter().map(aggregate).sum::<usize>()
+                }
+                GraphPattern::Bgp { .. }
+                | GraphPattern::Join { .. }
+                | GraphPattern::Union { .. }
+                | GraphPattern::LeftJoin { .. }
+                | GraphPattern::Lateral { .. }
+                | GraphPattern::Filter { .. }
+                | GraphPattern::Minus { .. }
+                | GraphPattern::Distinct { .. }
+                | GraphPattern::Reduced { .. }
+                | GraphPattern::Slice { .. } => 0,
+            },
+            Node::Expression(Expression::FunctionCall(Function::Custom(iri), _)) => {
+                iri.heap_bytes()
+            }
+            Node::Expression(_) => 0,
+        };
+        self.own_bytes() + besides
     }
 }
 
@@ -502,5 +610,83 @@ mod tests {
             stack.extend(children);
         }
         assert!(nodes > 40, "the whole tree was walked: {nodes} nodes");
+    }
+
+    /// Spec: what a copy of a node takes in full counts the names and IRIs the node holds
+    /// itself: a custom function's and a custom aggregate's IRI, the variables a projection,
+    /// an extension, a grouping, an aggregate and a `VALUES` name, the graph and the endpoint
+    /// a pattern names, and the steps of a path.
+    #[test]
+    fn a_node_s_own_bytes_in_full_count_the_names_it_holds() {
+        let long = "n".repeat(1 << 12);
+        let iri = format!("<urn:{long}>");
+        let var = format!("?{long}");
+        type Holds = fn(&Node<'_>) -> bool;
+        let custom: Holds = |n| matches!(n, Node::Expression(Expression::FunctionCall(..)));
+        let project: Holds = |n| matches!(n, Node::Pattern(GraphPattern::Project { .. }));
+        let extend: Holds = |n| matches!(n, Node::Pattern(GraphPattern::Extend { .. }));
+        let group: Holds = |n| matches!(n, Node::Pattern(GraphPattern::Group { .. }));
+        let values: Holds = |n| matches!(n, Node::Pattern(GraphPattern::Values { .. }));
+        let graph: Holds = |n| matches!(n, Node::Pattern(GraphPattern::Graph { .. }));
+        let service: Holds = |n| matches!(n, Node::Pattern(GraphPattern::Service { .. }));
+        let path: Holds = |n| matches!(n, Node::Pattern(GraphPattern::Path { .. }));
+        let cases = [
+            (
+                "a custom function",
+                custom,
+                format!("SELECT * {{ BIND({iri}(1) AS ?y) }}"),
+            ),
+            (
+                "a projection",
+                project,
+                format!("SELECT {var} {{ {var} <urn:p> 1 }}"),
+            ),
+            (
+                "an extension",
+                extend,
+                format!("SELECT * {{ BIND(1 AS {var}) }}"),
+            ),
+            (
+                "a grouping",
+                group,
+                format!("SELECT {var} {{ {var} <urn:p> 1 }} GROUP BY {var}"),
+            ),
+            (
+                "an aggregate",
+                group,
+                format!("SELECT (<urn:a{long}>(?o) AS ?c) {{ ?s <urn:p> ?o }}"),
+            ),
+            (
+                "a VALUES",
+                values,
+                format!("SELECT * {{ VALUES {var} {{ 1 }} }}"),
+            ),
+            (
+                "a graph",
+                graph,
+                format!("SELECT * {{ GRAPH {iri} {{ ?s ?p ?o }} }}"),
+            ),
+            (
+                "an endpoint",
+                service,
+                format!("SELECT * {{ SERVICE {iri} {{ ?s ?p ?o }} }}"),
+            ),
+            ("a path", path, format!("SELECT * {{ ?s {iri}+ ?o }}")),
+        ];
+        let parser = SparqlParser::new().with_custom_aggregate_function(
+            crate::term::NamedNode::new_unchecked(format!("urn:a{long}")),
+        );
+        for (holder, holds, text) in cases {
+            let Query::Select { pattern, .. } = parser.parse_query(&text).unwrap() else {
+                unreachable!()
+            };
+            let mut found = None;
+            pattern.find(&mut |node| {
+                found = holds(&node).then(|| node.own_bytes_in_full());
+                found.is_some()
+            });
+            let own = found.unwrap_or_else(|| panic!("{holder} in {pattern:?}"));
+            assert!(own >= long.len(), "SPEC {holder}: {own}");
+        }
     }
 }

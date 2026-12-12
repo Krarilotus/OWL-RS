@@ -86,6 +86,8 @@ mod substitute;
 mod triple_joins;
 mod triple_terms;
 pub(crate) mod typed_results;
+#[cfg(test)]
+mod update_parity_tests;
 pub(crate) mod value;
 #[cfg(test)]
 mod vector_budget_tests;
@@ -351,7 +353,7 @@ impl<I: Iterator> Iterator for Holding<I> {
 }
 
 /// Runs `query`, recording each operator ([`PlanStep`]); returns the rewrites that changed
-/// the query ([`optimise`]), the steps and the number of solutions (triples for CONSTRUCT
+/// the query ([`optimised`]), the steps and the number of solutions (triples for CONSTRUCT
 /// and DESCRIBE).
 pub(crate) fn explain(
     snapshot: &Snapshot,
@@ -578,7 +580,8 @@ impl QuadChanges {
 /// replaces it. Templates
 /// are filled as SPARQL 1.1 Update §3.1.3 says: a quad with an unbound or ill-placed term (a literal
 /// subject or graph, a non-IRI predicate) is skipped, and inserted blank nodes are fresh per
-/// solution.
+/// solution. The changes are charged to `writes`, the `WHERE` to `options`' memory.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn delete_insert(
     snapshot: &Snapshot,
     pattern: &GraphPattern,
@@ -587,28 +590,29 @@ pub(crate) fn delete_insert(
     using: Option<&nrese_sparql_syntax::algebra::QueryDataset>,
     base: Option<&nrese_rdf::Iri<String>>,
     options: &QueryOptions,
+    writes: &nrese_exec::Envelope,
 ) -> Result<QuadChanges, QueryEvaluationError> {
     use nrese_sparql_syntax::term::{GraphNamePattern, GroundTermPattern};
-    let rewritten;
-    let pattern = if triple_terms::has_open(pattern) {
-        rewritten = triple_terms::rewrite(pattern);
-        &rewritten
-    } else {
-        pattern
+    // The WHERE is read where it stands, as a query's pattern is: copied only where a pass
+    // changes it ([`optimised`]), a rewrite handed on as its own, so the tree it supersedes
+    // is dropped.
+    let pattern = match triple_terms::has_open(pattern) {
+        true => Cow::Owned(triple_terms::rewrite(pattern)),
+        false => Cow::Borrowed(pattern),
     };
-    if let Some(what) = unsupported_part(pattern) {
+    if let Some(what) = unsupported_part(&pattern) {
         return Err(QueryEvaluationError::Unsupported(what));
     }
-    let as_written = search::as_written(pattern, options);
+    let as_written = search::as_written(&pattern, options);
     let mut ctx = Context::in_mode(snapshot, options, using, base, as_written);
     ctx.draws = pattern.find(&mut pushdown::draw);
     let pattern = match as_written {
-        true => pattern.clone(),
-        false => optimise(pattern.clone(), &mut Vec::new(), &ctx)?,
+        true => pattern,
+        false => optimised(pattern, &mut Vec::new(), &ctx)?,
     };
     ctx.check_scoped_operators(&pattern)?;
     let solutions = ctx.eval(&pattern)?;
-    let mut changes = QuadChanges::new(&ctx.budget);
+    let mut changes = QuadChanges::new(&Arc::new(writes.part()));
     let memory = QueryEvaluationError::MemoryLimit;
     let computed = std::mem::take(&mut *ctx.computed.borrow_mut());
     let table = &solutions.table;
@@ -777,7 +781,7 @@ fn index_answer(
     answer().transpose()
 }
 
-/// The pattern of a query the native executor runs, as it runs it ([`optimise`]), the
+/// The pattern of a query the native executor runs, as it runs it ([`optimised`]), the
 /// query form, and the rewrites that changed it: the one preparation every delivery of the
 /// answer reads (results, typed results, the direct writer, EXPLAIN and its plan), so a
 /// request option holds in all of them. Pre-bound variables are put in last
@@ -866,6 +870,16 @@ fn native_pattern<'q>(
     Ok((pattern, form, rewrites, ql_report))
 }
 
+/// [`optimised`] of an owned pattern: the passes' tests.
+#[cfg(test)]
+fn optimise(
+    pattern: GraphPattern,
+    fired: &mut Vec<&'static str>,
+    ctx: &Context<'_>,
+) -> Result<GraphPattern, BudgetExceeded> {
+    optimised(Cow::Owned(pattern), fired, ctx).map(Cow::into_owned)
+}
+
 /// The rewrites the executor applies to a query's (or an update's) pattern, in order;
 /// `fired` gets the name of each that changed it, for EXPLAIN.
 ///
@@ -881,16 +895,9 @@ fn native_pattern<'q>(
 /// and building, lowering and comparing its plan was most of a microsecond query's
 /// preparation (entities COUNT: 1 µs on main, 3–4 µs with the passes, 10 Nov 2026). One
 /// search answers all three, again only after a pass changed the pattern.
-fn optimise(
-    pattern: GraphPattern,
-    fired: &mut Vec<&'static str>,
-    ctx: &Context<'_>,
-) -> Result<GraphPattern, BudgetExceeded> {
-    optimised(Cow::Owned(pattern), fired, ctx).map(Cow::into_owned)
-}
-
-/// [`optimise`], copying a borrowed pattern only where a pass changes it. The copies of a
-/// filter pushed down are the query's to hold, charged to its budget before they are made.
+///
+/// A borrowed pattern is copied only where a pass changes it. The copies of a filter pushed
+/// down are the query's to hold, charged to its budget before they are made.
 fn optimised<'q>(
     mut pattern: Cow<'q, GraphPattern>,
     fired: &mut Vec<&'static str>,
