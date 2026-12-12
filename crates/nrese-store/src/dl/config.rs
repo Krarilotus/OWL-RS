@@ -67,7 +67,8 @@ pub enum OutsideProfile {
     /// left out named. No procedure outside the profile runs.
     DlPart,
     /// Where a procedure proven sound for the input applies, its answer: today the EL
-    /// classifier, where an irregular role hierarchy is all the DL engines leave out
+    /// classifier, where role automata (an irregular role hierarchy, or one their
+    /// construction can't take) are all the DL engines leave out
     /// (`crate::dl::classification::el_answer`). Elsewhere as [`Self::DlPart`].
     #[default]
     Proven,

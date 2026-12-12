@@ -44,6 +44,10 @@ pub enum CatalogError {
     NotFound(String),
     #[error("{0}")]
     Conflict(String),
+    /// A creation of an id that an open repository has, exactly; any other refusal of an id
+    /// taken is a [`Self::Conflict`].
+    #[error("{0}")]
+    Exists(String),
     /// The store or its files failed.
     #[error("{0}")]
     Store(String),
@@ -1148,7 +1152,10 @@ impl Catalog {
 
     /// Creates repository `id`, empty, with `settings`: its id reserved, `repositories/` synced
     /// (so that no earlier removal's tombstone can come back over it), its settings written,
-    /// then its store opened. A failed start removes what was made. On a read replica refused
+    /// then its store opened. A failed start removes what was made. An id an open repository
+    /// has is refused as [`CatalogError::Exists`]; one taken otherwise (another case of it, a
+    /// repository of it that can't serve, its creation or removal under way, a directory of
+    /// its name) as [`CatalogError::Conflict`]. On a read replica refused
     /// ([`CatalogError::Conflict`]) before anything is made: its repositories are its
     /// primary's.
     pub fn create(&self, id: &str, settings: RepositorySettings) -> Result<(), CatalogError> {
@@ -1167,9 +1174,7 @@ impl Catalog {
             .chain(self.unavailable.read().keys().cloned())
             .find(|other| taken(other));
         if let Some(other) = existing {
-            return Err(CatalogError::Conflict(format!(
-                "repository '{other}' exists already"
-            )));
+            return Err(self.taken_refusal(id, &other));
         }
         if let Some(root) = &self.root {
             let dir = root.join(id);
@@ -1214,6 +1219,25 @@ impl Catalog {
         };
         self.others.write().insert(id.to_owned(), repository);
         Ok(())
+    }
+
+    /// The refusal of a creation of `id`, whose name repository `other` takes (`id` itself,
+    /// or `id` in another case): [`CatalogError::Exists`] where `other` is `id` and open,
+    /// else [`CatalogError::Conflict`], a state of the server. Open only as seen: the
+    /// repository found among those that serve, its store serving. An id found nowhere (a
+    /// failed change moving it to those that can't serve) is no evidence that it serves.
+    fn taken_refusal(&self, id: &str, other: &str) -> CatalogError {
+        let message = format!("repository '{other}' exists already");
+        let open = match id {
+            DEFAULT_REPOSITORY => self.default.pipeline.read().store().unavailable().is_none(),
+            id => self.others.read().get(id).is_some_and(|repository| {
+                repository.pipeline.read().store().unavailable().is_none()
+            }),
+        };
+        match other == id && open {
+            true => CatalogError::Exists(message),
+            false => CatalogError::Conflict(message),
+        }
     }
 
     /// Removes repository `id` and its data (one that didn't open too); the default
@@ -1299,6 +1323,42 @@ mod tests {
         if let Some(hook) = PUBLISHING.with(|hook| hook.borrow_mut().take()) {
             hook();
         }
+    }
+
+    /// Spec (`docs/ops/http-api.md`, GraphDB's repository calls: 409 only where an open
+    /// repository has exactly the id): a creation refused for an id is `Exists` only where the
+    /// repository of that id is seen serving; a repository that can't serve is a `Conflict`,
+    /// also in the moment a failed change moves it from those that serve to those that don't
+    /// (its store flagged, its id in neither list), and once it is moved.
+    #[test]
+    fn an_id_of_a_repository_that_cant_serve_is_a_conflict_not_existing() {
+        use super::{CatalogError, RepositorySettings};
+        let store = crate::StoreService::new(crate::StoreConfig::in_memory()).unwrap();
+        let catalog = super::Catalog::open(
+            store,
+            nrese_reasoner::ReasonerService::new(nrese_reasoner::ReasonerConfig::default()),
+        )
+        .unwrap();
+        for id in ["made-by-rest", "made-by-rest-rules"] {
+            catalog.create(id, RepositorySettings::default()).unwrap();
+        }
+        let exists = |id| matches!(catalog.taken_refusal(id, id), CatalogError::Exists(_));
+        // A guard: a repository that serves exists.
+        assert!(exists("made-by-rest-rules"));
+        // A failed change flags its store, then moves it: between the two, in neither list.
+        let failed = catalog.get("made-by-rest").unwrap();
+        failed
+            .pipeline
+            .read()
+            .store()
+            .make_unavailable("a change failed".to_owned());
+        assert!(catalog.others.write().remove("made-by-rest").is_some());
+        assert!(!exists("made-by-rest"), "in the move");
+        catalog.unavailable.write().insert(
+            "made-by-rest".to_owned(),
+            ("a change failed".to_owned(), None),
+        );
+        assert!(!exists("made-by-rest"), "moved");
     }
 
     /// A change of reasoning publishes its settings and its write path together:

@@ -14,7 +14,9 @@ impl From<CatalogError> for ApiError {
         match error {
             CatalogError::Invalid(message) => ApiError::bad_request(message),
             CatalogError::NotFound(message) => ApiError::not_found(message),
-            CatalogError::Conflict(message) => ApiError::conflict(message),
+            CatalogError::Conflict(message) | CatalogError::Exists(message) => {
+                ApiError::conflict(message)
+            }
             CatalogError::Store(message) => ApiError::internal(message),
             // A stop for the process's memory: answered as on every route.
             stopped @ CatalogError::MemoryStopped { .. } => stopped

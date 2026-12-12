@@ -122,12 +122,16 @@ come with. What is in is on
 - <a id="triple-term-nesting"></a>A triple term nests at most 128 levels deep, and this limit
   has no unlimited value: the server walks a term by recursion, so
   [`rdf.max_triple_term_depth`](ops/config-reference.md#rdf.max_triple_term_depth) can only
-  lower it. A write that would store a deeper term is refused whole. A query that would build
-  one gets its rows without that value, and no error names the limit; in an update the `INSERT`
-  part then stores nothing for that solution while the `DELETE` part still applies. RDF 1.2
-  sets no such limit. The SPARQL results readers (XML, TSV, JSON) read a triple term to about
-  64 levels only: a deeper binding returned by another server over `SERVICE` fails the call,
-  and under `SERVICE SILENT` its bindings are dropped.
+  lower it. A write that would store a deeper term is refused whole. A query or update that
+  would build one, by `TRIPLE()` or a template's triple term, is refused whole with the error
+  that names the limit, also where the term would only be tested: no answer, and nothing of an
+  update applied. A triple term pattern only matches stored terms, so it matches none deeper
+  and refuses nothing. Another server's refusal over `SERVICE` follows SERVICE's own rules,
+  `SILENT` included. A query or update is refused even where the deeper term is only built for
+  a row a later step drops. RDF 1.2 sets no such limit: the refusal is this server's. The SPARQL
+  results readers (XML, TSV, JSON) read a triple term to about 64 levels only: a deeper
+  binding returned by another server over `SERVICE` fails the call, and under `SERVICE SILENT`
+  its bindings are dropped.
 - N3 has no form for a triple term, so the library's two N3 writers (`n3::N3Serializer`,
   and `RdfSerializer` for `RdfFormat::N3`) refuse a graph that holds one, and the error names
   the term. N-Triples, N-Quads, Turtle and TriG write and read triple terms.
