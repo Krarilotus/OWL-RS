@@ -339,6 +339,7 @@ fn eligible_program_facts_follow_the_published_revision() {
                     &snapshot,
                     bounds.kept(),
                     None,
+                    &|| false,
                     bounds,
                 )
                 .unwrap();
@@ -417,6 +418,7 @@ fn staging_a_program_fact_on_the_stack_removes_its_eligibility() {
             &snapshot,
             bounds.kept(),
             None,
+            &|| false,
             bounds,
         )
         .unwrap();

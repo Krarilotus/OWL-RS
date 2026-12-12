@@ -36,6 +36,7 @@ use nrese_dl::bounds;
 use nrese_engine::{
     CountedSnapshot, GraphSelector, QuadPattern, ReadModel, Snapshot, TermId, TripleVersion,
 };
+use nrese_exec::ChargedMap;
 use nrese_owl::{NormalisedData, ReadView};
 use nrese_rdf::{LiteralRef, NamedNodeRef, TermRef};
 use nrese_reasoner::delta::{self, Base, VisitsBase};
@@ -508,48 +509,107 @@ pub(super) struct ProgramFacts {
 /// no equality classes, excluding `clash` and U1's own internal class or predicate terms.
 /// Each entry holds `(total_facts, named_facts)` so view construction reads the gap signature
 /// in O(|gap signature|) without scanning `stack` or `eligible`.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+///
+/// Its tables are charged to the bounds' kept memory before they grow, and released when they
+/// drop (SYN-61). It is built and staged under the operation's poller: stopped or refused, the
+/// scratch is dropped and the version keeps no summary, so the view scans `stack ∪ eligible`.
+#[derive(Debug)]
 pub(super) struct GapSummary {
-    pub(super) classes: HashMap<u64, (u64, u64)>,
-    pub(super) predicates: HashMap<u64, (u64, u64)>,
+    pub(super) classes: ChargedMap<u64, (u64, u64)>,
+    pub(super) predicates: ChargedMap<u64, (u64, u64)>,
 }
 
 impl GapSummary {
+    fn empty(budget: &Arc<nrese_exec::Budget>) -> Self {
+        Self {
+            classes: ChargedMap::new(Arc::clone(budget)),
+            predicates: ChargedMap::new(Arc::clone(budget)),
+        }
+    }
+
+    /// `None` where `poll` stopped or `budget` refused it.
     fn from_versions(
         program: &bounds::Program,
         stack: &TripleVersion,
         eligible: &TripleVersion,
-    ) -> Self {
-        let mut summary = Self::default();
+        budget: &Arc<nrese_exec::Budget>,
+        poll: &Poller<'_>,
+    ) -> Option<Self> {
+        let mut summary = Self::empty(budget);
         for t in stack.scan([None; 3]).chain(eligible.scan([None; 3])) {
-            summary.add(program, t);
+            if poll.tick() {
+                return None;
+            }
+            summary.add(program, t).ok()?;
         }
-        summary
+        Some(summary)
     }
 
-    fn add(&mut self, program: &bounds::Program, [s, p, o]: Triple) {
+    /// This summary changed by `added` and `removed`, in a copy charged to `budget`: `None`
+    /// where `poll` stopped or `budget` refused it.
+    fn staged<'t>(
+        &self,
+        program: &bounds::Program,
+        added: impl Iterator<Item = &'t Triple>,
+        removed: impl Iterator<Item = &'t Triple>,
+        budget: &Arc<nrese_exec::Budget>,
+        poll: &Poller<'_>,
+    ) -> Option<Self> {
+        let mut next = Self::empty(budget);
+        for (from, to) in [
+            (&self.classes, &mut next.classes),
+            (&self.predicates, &mut next.predicates),
+        ] {
+            for (&key, &counts) in from.iter() {
+                if poll.tick() {
+                    return None;
+                }
+                to.insert(key, counts).ok()?;
+            }
+        }
+        for &t in added {
+            if poll.tick() {
+                return None;
+            }
+            next.add(program, t).ok()?;
+        }
+        for &t in removed {
+            if poll.tick() {
+                return None;
+            }
+            next.remove(program, t);
+        }
+        Some(next)
+    }
+
+    fn add(
+        &mut self,
+        program: &bounds::Program,
+        [s, p, o]: Triple,
+    ) -> Result<(), nrese_exec::BudgetExceeded> {
         if p == program.names.clash {
-            return;
+            return Ok(());
         }
         if p == program.names.rdf_type {
             if program.is_internal(o) {
-                return;
+                return Ok(());
             }
-            let entry = self.classes.entry(o).or_default();
+            let (entry, _) = self.classes.get_or_insert_with(o, Default::default)?;
             entry.0 += 1;
             if !program.is_internal(s) {
                 entry.1 += 1;
             }
         } else {
             if program.is_internal(p) {
-                return;
+                return Ok(());
             }
-            let entry = self.predicates.entry(p).or_default();
+            let (entry, _) = self.predicates.get_or_insert_with(p, Default::default)?;
             entry.0 += 1;
             if !program.is_internal(s) && !program.is_internal(o) {
                 entry.1 += 1;
             }
         }
+        Ok(())
     }
 
     fn remove(&mut self, program: &bounds::Program, [s, p, o]: Triple) {
@@ -887,7 +947,10 @@ impl Upper {
         let gap = m
             .classes
             .is_empty()
-            .then(|| Arc::new(GapSummary::from_versions(&program, &stack, &eligible)));
+            .then(|| Poller::new(stop))
+            .flatten()
+            .and_then(|poll| GapSummary::from_versions(&program, &stack, &eligible, kept, &poll))
+            .map(Arc::new);
         let s = &program.signature;
         let signature = s.classes.iter().copied().collect();
         let object_properties = s.object_properties.iter().copied().collect();
@@ -1048,7 +1111,9 @@ impl Upper {
         Ok(change)
     }
 
-    /// Stages both exact deltas before the commit can publish either.
+    /// Stages both exact deltas before the commit can publish either; the gap summary under
+    /// `stop` ([`GapSummary`]).
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn stage(
         &self,
         mut change: Change,
@@ -1056,6 +1121,7 @@ impl Upper {
         view: &Snapshot,
         budget: &Arc<nrese_exec::Budget>,
         compacted: Option<(TripleVersion, TripleVersion)>,
+        stop: Stop<'_>,
         #[cfg(test)] bounds: &super::bounds::Bounds,
     ) -> Result<(UpperVersion, Change), GaveUp> {
         let (stack, eligible) =
@@ -1100,28 +1166,23 @@ impl Upper {
         #[cfg(test)]
         super::bounds::seam::at(bounds, super::bounds::seam::Point::StackAttempted);
         let stack = stack?;
-        let gap = self.version.gap.as_ref().map(|prev| {
+        let gap = self.version.gap.as_ref().and_then(|prev| {
             if change.insert.is_empty()
                 && change.moved.is_empty()
                 && inserts.is_empty()
                 && deletes.is_empty()
             {
-                return Arc::clone(prev);
+                return Some(Arc::clone(prev));
             }
-            let mut next = (**prev).clone();
-            for &t in &change.insert {
-                next.add(&self.program, t);
-            }
-            for &t in &change.moved {
-                next.remove(&self.program, t);
-            }
-            for &t in inserts.iter() {
-                next.add(&self.program, t);
-            }
-            for &t in deletes.iter() {
-                next.remove(&self.program, t);
-            }
-            Arc::new(next)
+            let poll = Poller::new(stop)?;
+            prev.staged(
+                &self.program,
+                change.insert.iter().chain(inserts.iter()),
+                change.moved.iter().chain(deletes.iter()),
+                budget,
+                &poll,
+            )
+            .map(Arc::new)
         });
         let version = UpperVersion {
             program: Arc::clone(&self.program),
@@ -1465,11 +1526,17 @@ mod tests {
                 .expect("published upper")
                 .upper
                 .expect("upper version");
-            let expected =
-                super::GapSummary::from_versions(&upper.program, &upper.stack, &upper.eligible);
+            let expected = super::GapSummary::from_versions(
+                &upper.program,
+                &upper.stack,
+                &upper.eligible,
+                &Arc::new(nrese_exec::Budget::unlimited()),
+                &nrese_reasoner::eval::Poller::never(),
+            )
+            .expect("unlimited and never stopped");
             assert_eq!(
-                upper.gap.as_deref(),
-                Some(&expected),
+                upper.gap.as_deref().map(counts),
+                Some(counts(&expected)),
                 "{label}: incremental GapSummary must match full scan of stack ∪ eligible"
             );
         };
@@ -1506,5 +1573,114 @@ mod tests {
         // Re-insert :a2 a :A so :p and :B re-enter GapSummary cleanly.
         apply("PREFIX : <urn:test:> INSERT DATA { :a2 a :A . }");
         check("after re-inserting :a2 a :A");
+    }
+
+    type Counts = std::collections::HashMap<u64, (u64, u64)>;
+
+    /// A gap summary's classes and predicates, by entry.
+    fn counts(gap: &super::GapSummary) -> (Counts, Counts) {
+        let of = |map: &nrese_exec::ChargedMap<u64, (u64, u64)>| -> Counts {
+            map.iter().map(|(&k, &v)| (k, v)).collect()
+        };
+        (of(&gap.classes), of(&gap.predicates))
+    }
+
+    /// U1 as a commit through the `owl2-dl` pipeline published it: an existential, so U1 has
+    /// Skolem facts on `:p` and `:B`, over 32 members of `:A`.
+    fn published_upper() -> super::UpperVersion {
+        use nrese_reasoner::{ReasonerConfig, ReasonerService, ReasoningMode};
+        use std::sync::Arc;
+
+        let store = Arc::new(crate::StoreService::new(crate::StoreConfig::in_memory()).unwrap());
+        let pipeline = crate::MutationPipeline::new(
+            Arc::clone(&store),
+            Arc::new(ReasonerService::new(ReasonerConfig::for_mode(
+                ReasoningMode::Owl2Dl,
+            ))),
+        );
+        let mut text = String::from(
+            "PREFIX : <urn:test:> PREFIX owl: <http://www.w3.org/2002/07/owl#>
+             PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
+             INSERT DATA {
+               :A rdfs:subClassOf [ a owl:Restriction ; owl:onProperty :p ; owl:someValuesFrom :B ] .",
+        );
+        for i in 0..32 {
+            text.push_str(&format!(" :a{i} a :A ."));
+        }
+        text.push('}');
+        pipeline
+            .apply(
+                crate::MutationCommand::Update(crate::SparqlUpdateRequest::new(text)),
+                &crate::Requester::all(),
+                &crate::MutationTicket::new(),
+            )
+            .expect("update commits");
+        crate::service::PublicationBasis::upper(&store.engine().snapshot())
+            .expect("published upper")
+            .upper
+            .expect("upper version")
+    }
+
+    /// Spec (SYN-61: what the bounds keep is charged to their kept memory while they keep it;
+    /// F3's retained-state check, `review-sol.md` Q3): a gap summary is charged to the budget
+    /// it is built against, at least its tables' allocation, and dropping it releases it all.
+    #[test]
+    fn a_gap_summary_is_charged_to_kept_until_it_drops() {
+        use std::sync::Arc;
+
+        let upper = published_upper();
+        let kept = Arc::new(nrese_exec::Budget::unlimited());
+        let gap = super::GapSummary::from_versions(
+            &upper.program,
+            &upper.stack,
+            &upper.eligible,
+            &kept,
+            &nrese_reasoner::eval::Poller::never(),
+        )
+        .expect("unlimited and never stopped");
+        let (classes, predicates) = counts(&gap);
+        assert!(
+            !classes.is_empty() && !predicates.is_empty(),
+            "premise: a gap"
+        );
+        let allocated = gap.classes.allocation_size() + gap.predicates.allocation_size();
+        assert!(
+            kept.used() >= allocated && allocated > 0,
+            "{} bytes charged for {allocated} allocated",
+            kept.used()
+        );
+        drop(gap);
+        assert_eq!(kept.used(), 0, "bytes still charged after the drop");
+    }
+
+    /// Spec (F3, `review-sol.md` 3: staging the gap asks the operation's stop and discards
+    /// its scratch): a staging whose stop has fired leaves no summary, so the version scans
+    /// `stack ∪ eligible`, and nothing of its copy stays charged. The copy has more entries than
+    /// a poll interval, so the stop is asked within it.
+    #[test]
+    fn a_stopped_gap_staging_leaves_no_partial_summary() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let upper = published_upper();
+        let kept = Arc::new(nrese_exec::Budget::unlimited());
+        let mut prev = super::GapSummary::empty(&kept);
+        for class in 0..2 * u64::from(nrese_exec::POLL_UNITS) {
+            prev.classes.insert(class, (1, 1)).expect("unlimited");
+        }
+        let held = kept.used();
+        let fired = AtomicBool::new(false);
+        let stop = || fired.load(Ordering::SeqCst);
+        let poll = nrese_reasoner::eval::Poller::new(&stop).expect("not fired yet");
+        fired.store(true, Ordering::SeqCst);
+        let staged = prev.staged(
+            &upper.program,
+            std::iter::empty(),
+            std::iter::empty(),
+            &kept,
+            &poll,
+        );
+        assert!(staged.is_none(), "a summary from a stopped staging");
+        assert_eq!(kept.used(), held, "the stopped copy's bytes still charged");
     }
 }

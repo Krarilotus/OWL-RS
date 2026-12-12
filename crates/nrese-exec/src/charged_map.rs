@@ -74,6 +74,15 @@ impl<K: Eq + Hash, V, H: Hold> ChargedMap<K, V, H> {
         self.map.get(key)
     }
 
+    /// The value under `key`, to change in place: no entry is added, so nothing is charged.
+    pub fn get_mut(&mut self, key: &K) -> Option<&mut V> {
+        self.map.get_mut(key)
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = (&K, &V)> {
+        self.map.iter()
+    }
+
     /// Removes a key, retaining the allocation and its charge. Its tombstone may make
     /// the next insertion rehash even below the original capacity.
     pub fn remove(&mut self, key: &K) -> Option<V> {

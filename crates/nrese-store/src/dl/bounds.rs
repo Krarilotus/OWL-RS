@@ -1496,6 +1496,7 @@ pub(crate) fn prepare_with_memory(
                                     &pending,
                                     store.dl().bounds.kept(),
                                     compacted,
+                                    &stop,
                                     #[cfg(test)]
                                     &store.dl().bounds,
                                 )
@@ -2440,7 +2441,7 @@ fn parts(
         && classes.is_empty()
         && let Some(gap) = &upper.gap
     {
-        for (&class, &(total, named_count)) in &gap.classes {
+        for (&class, &(total, named_count)) in gap.classes.iter() {
             if total > 0 {
                 view.gap_classes.insert(class);
                 if named_count > 0 {
@@ -2448,7 +2449,7 @@ fn parts(
                 }
             }
         }
-        for (&predicate, &(total, named_count)) in &gap.predicates {
+        for (&predicate, &(total, named_count)) in gap.predicates.iter() {
             if total > 0 {
                 view.gap_predicates.insert(predicate);
                 if named_count > 0 {
