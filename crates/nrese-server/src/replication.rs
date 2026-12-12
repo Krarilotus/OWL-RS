@@ -86,16 +86,22 @@ pub struct ReplicationConfig {
     pub image_timeout: Option<Duration>,
 }
 
+/// Defaults for `replication.*`, shared with `config::settings`.
+pub const DEFAULT_POLL_MS: u64 = 500;
+pub const DEFAULT_BATCH_BYTES: usize = 8 << 20;
+pub const DEFAULT_ROUND_TIMEOUT_SECS: u64 = 300;
+pub const DEFAULT_IMAGE_TIMEOUT_SECS: u64 = 3600;
+
 impl Default for ReplicationConfig {
     fn default() -> Self {
         Self {
             mode: ReplicationMode::Off,
             primary: None,
             token: None,
-            poll: Duration::from_millis(500),
-            batch_bytes: 8 << 20,
-            round_timeout: Some(Duration::from_secs(300)),
-            image_timeout: Some(Duration::from_secs(3600)),
+            poll: Duration::from_millis(DEFAULT_POLL_MS),
+            batch_bytes: DEFAULT_BATCH_BYTES,
+            round_timeout: Some(Duration::from_secs(DEFAULT_ROUND_TIMEOUT_SECS)),
+            image_timeout: Some(Duration::from_secs(DEFAULT_IMAGE_TIMEOUT_SECS)),
         }
     }
 }

@@ -11,9 +11,15 @@ pub enum StoreMode {
 }
 
 /// Typed store configuration. Parsing from env/files lives in `nrese-server/src/config/`.
+/// Default data directory for an on-disk store (`store.data_dir`).
+pub const DEFAULT_DATA_DIR: &str = "./data";
 /// Support graph sets kept per inferred statement by default ([`StoreConfig::support_sets`]).
 pub const DEFAULT_SUPPORT_SETS: usize = 16;
+/// Minimum allowed support graph sets (`reasoner.support_sets`).
+pub const MIN_SUPPORT_SETS: usize = 1;
 pub const DEFAULT_QL_HUB_DEGREE: usize = 256;
+/// Minimum allowed QL hub degree (`reasoner.ql_hub_degree`).
+pub const MIN_QL_HUB_DEGREE: usize = 2;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StoreConfig {
@@ -106,11 +112,11 @@ pub struct StoreConfig {
     /// replication factor, reads of facts about identities pay the expansion.
     pub equality_compact: bool,
     /// With [`Self::equality_compact`]: queries answer with one identity per class, its
-    /// representative (`equality.answers = "canonical"`, stage C): for analytics, where
-    /// the identities are one thing. Off (`"strict"`): every identity, as if replicated.
+    /// representative (`reasoner.equality_answers = "canonical"`, stage C): for analytics,
+    /// where the identities are one thing. Off (`"strict"`): every identity, as if replicated.
     pub equality_canonical_answers: bool,
     /// With [`Self::equality_compact`]: queries expand the classes at every read (stage
-    /// B, `equality.expansion = "early"`) instead of after the joins where the answer
+    /// B, `reasoner.equality_expansion = "early"`) instead of after the joins where the answer
     /// can't tell (stage C, `"late"`, the default). The same answers.
     pub equality_early_expansion: bool,
     /// Support graph sets kept per inferred statement for `inferred = "supported"` in the
@@ -309,12 +315,17 @@ pub struct FederationConfig {
     pub max_rows: usize,
 }
 
+/// Default per-request timeout for federated `SERVICE` calls (`federation.timeout`).
+pub const DEFAULT_FEDERATION_TIMEOUT_MS: u64 = 30_000;
+/// Default row cap for one federated `SERVICE` call (`federation.max_rows`).
+pub const DEFAULT_FEDERATION_MAX_ROWS: usize = 1_000_000;
+
 impl Default for FederationConfig {
     fn default() -> Self {
         Self {
             allow: Vec::new(),
-            timeout_ms: 30_000,
-            max_rows: 1_000_000,
+            timeout_ms: DEFAULT_FEDERATION_TIMEOUT_MS,
+            max_rows: DEFAULT_FEDERATION_MAX_ROWS,
         }
     }
 }
@@ -351,7 +362,7 @@ pub const DEFAULT_QUERY_CACHE_BYTES: usize = 64 << 20;
 /// documentation apply unchanged.
 pub const DEFAULT_SHAPES_GRAPH: &str = "http://rdf4j.org/schema/rdf4j#SHACLShapeGraph";
 
-const DEFAULT_SHACL_REJECT_RESULTS: usize = 10;
+pub const DEFAULT_SHACL_REJECT_RESULTS: usize = 10;
 
 impl Default for StoreConfig {
     fn default() -> Self {
@@ -433,7 +444,7 @@ impl StoreConfig {
     pub fn in_memory() -> Self {
         Self {
             mode: StoreMode::InMemory,
-            data_dir: PathBuf::from("./data"),
+            data_dir: PathBuf::from(DEFAULT_DATA_DIR),
             ontology_path: None,
             query_cache_bytes: DEFAULT_QUERY_CACHE_BYTES,
             pinned_queries: Vec::new(),
@@ -480,45 +491,7 @@ impl StoreConfig {
         Self {
             mode: StoreMode::OnDisk,
             data_dir: data_dir.into(),
-            ontology_path: None,
-            query_cache_bytes: DEFAULT_QUERY_CACHE_BYTES,
-            pinned_queries: Vec::new(),
-            shapes_graph: DEFAULT_SHAPES_GRAPH.to_owned(),
-            union_default_graph: false,
-            geosparql_stated_only: false,
-            search_scope: nrese_sparql::SearchScope::Global,
-            reader_corpus_bytes: nrese_engine::DEFAULT_READER_CORPUS_BYTES,
-            reader_corpus_tuning: nrese_engine::CorpusTuning::DEFAULT,
-            total_query_memory_bytes: 0,
-            process_memory_bytes: ProcessMemory::Default,
-            huge_pages: DEFAULT_HUGE_PAGES,
-            reasoning_release: DEFAULT_REASONING_RELEASE,
-            federation: FederationConfig::default(),
-            hide_unnamed_classes: false,
-            ql_rewriting: QlRewritingMode::Auto,
-            ql_consistency: QlConsistency::Off,
-            ql_hub_degree: DEFAULT_QL_HUB_DEGREE,
-            equality_by_representatives: true,
-            equality_compact: false,
-            equality_canonical_answers: false,
-            equality_early_expansion: false,
-            support_sets: DEFAULT_SUPPORT_SETS,
-            max_triple_term_depth: nrese_rdf::MAX_TRIPLE_TERM_DEPTH,
-            verify_on_open: false,
-            map_checkpoints: true,
-            checkpoint_after_wal_bytes: DEFAULT_CHECKPOINT_AFTER_WAL_BYTES,
-            bulk_load_memory_bytes: 0,
-            compaction_memory_bytes: 0,
-            invalid_statements: crate::quarantine::InvalidStatements::Quarantine,
-            wal_archive: false,
-            wal_damage: nrese_engine::WalDamage::Refuse,
-            index_encoding: nrese_engine::IndexEncoding::Fast,
-            vocabulary: nrese_engine::VocabularyEncoding::Plain,
-            gates_undecided: crate::UndecidedPolicy::Mark,
-            shacl_gate: ShaclGate::Off,
-            shacl_reject_results: Some(DEFAULT_SHACL_REJECT_RESULTS),
-            dl: crate::dl::DlConfig::default(),
-            replica: false,
+            ..Self::in_memory()
         }
     }
 
@@ -580,15 +553,15 @@ impl StoreConfig {
                 "dl.max_candidates and dl.timeout must be above 0; unset is unlimited".to_owned(),
             ));
         }
-        if self.support_sets == 0 {
-            return Err(StoreError::Configuration(
-                "support_sets must be at least 1".to_owned(),
-            ));
+        if self.support_sets < MIN_SUPPORT_SETS {
+            return Err(StoreError::Configuration(format!(
+                "support_sets must be at least {MIN_SUPPORT_SETS}"
+            )));
         }
-        if self.ql_hub_degree < 2 {
-            return Err(StoreError::Configuration(
-                "ql_hub_degree must be at least 2".to_owned(),
-            ));
+        if self.ql_hub_degree < MIN_QL_HUB_DEGREE {
+            return Err(StoreError::Configuration(format!(
+                "ql_hub_degree must be at least {MIN_QL_HUB_DEGREE}"
+            )));
         }
         if self.max_triple_term_depth > nrese_rdf::MAX_TRIPLE_TERM_DEPTH {
             return Err(StoreError::Configuration(format!(

@@ -232,13 +232,24 @@ const NOT_BUDGETS: &[(&str, &str, &str)] = &[
     ),
     (
         "dl/config.rs",
-        "Duration::from_secs(30 * 60)",
+        "DEFAULT_DL_TIMEOUT_SECS",
         "dl.timeout's default",
     ),
     (
         "dl/config.rs",
-        "max_candidates: Some(1_000)",
+        "DEFAULT_DL_MAX_CANDIDATES",
         "dl.max_candidates' default",
+    ),
+    ("dl/config.rs", "DEFAULT_DL_THREADS", "dl.threads's default"),
+    (
+        "dl/config.rs",
+        "DEFAULT_DL_MAX_JOIN:",
+        "dl.max_join's default",
+    ),
+    (
+        "dl/config.rs",
+        "DEFAULT_DL_MAX_JOIN_STEPS:",
+        "dl.max_join_steps' default",
     ),
 ];
 

@@ -7,12 +7,14 @@
 //! its reason, and no other may join it unlisted: a setting the schema gives no default
 //! must have none in the configuration ([`absences`]).
 
+use std::cell::RefCell;
+use std::collections::BTreeSet;
+
 use serde_json::Value;
 
 use super::ServerConfig;
-use super::env_names as names;
 use super::settings::{self, SETTINGS, Unset};
-use super::source::KeyValueSource;
+use super::source::{ConfigSource, KeyValueSource};
 use crate::ai::AiProviderConfig;
 use crate::auth::AuthConfig;
 
@@ -40,30 +42,33 @@ fn schema_default(schema: &Value, key: &str) -> Option<Value> {
 /// What a setting read in one mode only needs besides, so that the mode reads it.
 fn mode_of(key: &str) -> &'static [(&'static str, &'static str)] {
     if key == "shacl.gate_severity" {
-        return &[(names::SHACL_GATE, "enforce")];
+        return &[(settings::SHACL_GATE.env, "enforce")];
     }
     match key.rsplit_once('.').map_or("", |(table, _)| table) {
         "auth.bearer_jwt" => &[
-            (names::AUTH_MODE, "bearer-jwt"),
-            (names::AUTH_JWT_SECRET, "s"),
+            (settings::AUTH_MODE.env, "bearer-jwt"),
+            (settings::AUTH_JWT_SECRET.env, "s"),
         ],
         "auth.mtls" => &[
-            (names::AUTH_MODE, "mtls"),
-            (names::AUTH_MTLS_ADMIN_SUBJECTS, "CN=a"),
+            (settings::AUTH_MODE.env, "mtls"),
+            (settings::AUTH_MTLS_ADMIN_SUBJECTS.env, "CN=a"),
         ],
         "auth.oidc_introspection" => &[
-            (names::AUTH_MODE, "oidc-introspection"),
-            (names::AUTH_OIDC_INTROSPECTION_URL, "https://idp/introspect"),
+            (settings::AUTH_MODE.env, "oidc-introspection"),
+            (
+                settings::AUTH_OIDC_INTROSPECTION_URL.env,
+                "https://idp/introspect",
+            ),
         ],
         "ai.gemini" => &[
-            (names::AI_ENABLED, "true"),
-            (names::AI_PROVIDER, "gemini"),
-            (names::AI_GOOGLE_API_KEY, "k"),
+            (settings::AI_ENABLED.env, "true"),
+            (settings::AI_PROVIDER.env, "gemini"),
+            (settings::AI_GOOGLE_API_KEY.env, "k"),
         ],
         "ai.openrouter" => &[
-            (names::AI_ENABLED, "true"),
-            (names::AI_PROVIDER, "openrouter"),
-            (names::AI_OPENROUTER_API_KEY, "k"),
+            (settings::AI_ENABLED.env, "true"),
+            (settings::AI_PROVIDER.env, "openrouter"),
+            (settings::AI_OPENROUTER_API_KEY.env, "k"),
         ],
         _ => &[],
     }
@@ -153,38 +158,44 @@ fn absences() -> Vec<(&'static str, Mode, Absent)> {
     use Absent::{Holds, Refused};
     const ANY: Mode = &[];
     const REPLICA: Mode = &[
-        (names::REPLICATION_MODE, "replica"),
-        (names::STORE_MODE, "on-disk"),
+        (settings::REPLICATION_MODE.env, "replica"),
+        (settings::STORE_MODE.env, "on-disk"),
     ];
-    const STATIC: Mode = &[(names::AUTH_MODE, "bearer-static")];
+    const STATIC: Mode = &[(settings::AUTH_MODE.env, "bearer-static")];
     const STATIC_ADMIN: Mode = &[
-        (names::AUTH_MODE, "bearer-static"),
-        (names::AUTH_ADMIN_TOKEN, "a"),
+        (settings::AUTH_MODE.env, "bearer-static"),
+        (settings::AUTH_ADMIN_TOKEN.env, "a"),
     ];
-    const JWT: Mode = &[(names::AUTH_MODE, "bearer-jwt")];
+    const JWT: Mode = &[(settings::AUTH_MODE.env, "bearer-jwt")];
     const JWT_SECRET: Mode = &[
-        (names::AUTH_MODE, "bearer-jwt"),
-        (names::AUTH_JWT_SECRET, "s"),
+        (settings::AUTH_MODE.env, "bearer-jwt"),
+        (settings::AUTH_JWT_SECRET.env, "s"),
     ];
-    const MTLS: Mode = &[(names::AUTH_MODE, "mtls")];
+    const MTLS: Mode = &[(settings::AUTH_MODE.env, "mtls")];
     const MTLS_ADMIN: Mode = &[
-        (names::AUTH_MODE, "mtls"),
-        (names::AUTH_MTLS_ADMIN_SUBJECTS, "CN=a"),
+        (settings::AUTH_MODE.env, "mtls"),
+        (settings::AUTH_MTLS_ADMIN_SUBJECTS.env, "CN=a"),
     ];
-    const OIDC: Mode = &[(names::AUTH_MODE, "oidc-introspection")];
+    const OIDC: Mode = &[(settings::AUTH_MODE.env, "oidc-introspection")];
     const OIDC_URL: Mode = &[
-        (names::AUTH_MODE, "oidc-introspection"),
-        (names::AUTH_OIDC_INTROSPECTION_URL, "https://idp/introspect"),
+        (settings::AUTH_MODE.env, "oidc-introspection"),
+        (
+            settings::AUTH_OIDC_INTROSPECTION_URL.env,
+            "https://idp/introspect",
+        ),
     ];
-    const GEMINI: Mode = &[(names::AI_ENABLED, "true"), (names::AI_PROVIDER, "gemini")];
+    const GEMINI: Mode = &[
+        (settings::AI_ENABLED.env, "true"),
+        (settings::AI_PROVIDER.env, "gemini"),
+    ];
     const OPENROUTER: Mode = &[
-        (names::AI_ENABLED, "true"),
-        (names::AI_PROVIDER, "openrouter"),
+        (settings::AI_ENABLED.env, "true"),
+        (settings::AI_PROVIDER.env, "openrouter"),
     ];
     const OPENROUTER_KEY: Mode = &[
-        (names::AI_ENABLED, "true"),
-        (names::AI_PROVIDER, "openrouter"),
-        (names::AI_OPENROUTER_API_KEY, "k"),
+        (settings::AI_ENABLED.env, "true"),
+        (settings::AI_PROVIDER.env, "openrouter"),
+        (settings::AI_OPENROUTER_API_KEY.env, "k"),
     ];
     vec![
         ("server.public_url", ANY, Holds(|c| c.public_url.is_none())),
@@ -367,6 +378,7 @@ fn default_cell<'a>(reference: &'a str, key: &str) -> Option<&'a str> {
 #[test]
 fn the_reference_and_the_schema_state_the_same_defaults() {
     let schema = settings::schema();
+    let absences = absences();
     let reference = include_str!("../../../../docs/ops/config-reference.md");
     let mut wrong = Vec::new();
     for setting in SETTINGS {
@@ -403,12 +415,191 @@ fn the_reference_and_the_schema_state_the_same_defaults() {
                     ));
                 }
             }
-            None if cell.starts_with("none") || cell.starts_with("required") => {}
-            None => wrong.push(format!(
-                "{}: no default in the schema, but the reference's cell is \"{cell}\"",
-                setting.key
-            )),
+            None => {
+                let is_required = absences
+                    .iter()
+                    .find(|(k, ..)| *k == setting.key)
+                    .is_some_and(|(_, _, a)| matches!(a, Absent::Refused(_)));
+                if is_required && !cell.starts_with("required") {
+                    wrong.push(format!(
+                        "{}: required in its mode, but the reference's cell is \"{cell}\" (expected \"required\")",
+                        setting.key
+                    ));
+                } else if !is_required && !cell.starts_with("none") {
+                    wrong.push(format!(
+                        "{}: optional without a default, but the reference's cell is \"{cell}\" (expected \"none\")",
+                        setting.key
+                    ));
+                }
+            }
         }
     }
     assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// Every setting that declares integer `Bounds` in [`SETTINGS`] actually rejects values
+/// outside those bounds and accepts values on the boundary (in `ServerConfig::from_source`
+/// followed by `StoreConfig::validate`), and owning-crate defaults match `SETTINGS`.
+#[test]
+fn declared_bounds_and_owner_defaults_match_runtime() {
+    let mut wrong = Vec::new();
+    let check_accepts = |env: &str, value: u64| -> bool {
+        let mut source = KeyValueSource::default();
+        source.insert(env, value.to_string());
+        ServerConfig::from_source(&source).is_ok_and(|cfg| cfg.store.validate().is_ok())
+    };
+    let mut bounded_count = 0usize;
+    for setting in SETTINGS {
+        if let Some(min) = setting.bounds.min {
+            bounded_count += 1;
+            if min > 0 && check_accepts(setting.env, min - 1) {
+                wrong.push(format!(
+                    "{}: min={} declared, but {} was accepted",
+                    setting.key,
+                    min,
+                    min - 1
+                ));
+            }
+            if !check_accepts(setting.env, min) {
+                wrong.push(format!(
+                    "{}: min={} declared, but {} was rejected",
+                    setting.key, min, min
+                ));
+            }
+        }
+        if let Some(max) = setting.bounds.max {
+            bounded_count += 1;
+            if !check_accepts(setting.env, max) {
+                wrong.push(format!(
+                    "{}: max={} declared, but {} was rejected",
+                    setting.key, max, max
+                ));
+            }
+            if check_accepts(setting.env, max + 1) {
+                wrong.push(format!(
+                    "{}: max={} declared, but {} was accepted",
+                    setting.key,
+                    max,
+                    max + 1
+                ));
+            }
+        }
+    }
+    assert!(bounded_count >= 5, "expected at least 5 declared bounds");
+    // Owning-crate Default structs match the parsed unset configuration.
+    // Note: `dl.lower_bound_timeout`, `dl.max_join`, and `dl.max_join_steps` originate in
+    // `nrese_dl::classify::Options::default()` (`crates/nrese-dl/src/classify/mod.rs`);
+    // `cfg.store.dl == DlConfig::default()` keeps those three route thresholds pinned until
+    // `classify/mod.rs` exports them as shared constants.
+    let empty = KeyValueSource::default();
+    let cfg = ServerConfig::from_source(&empty).expect("default config");
+    assert_eq!(cfg.store.dl, nrese_store::DlConfig::default());
+    assert_eq!(
+        cfg.store.federation,
+        nrese_store::FederationConfig::default()
+    );
+    assert_eq!(
+        cfg.replication,
+        crate::replication::ReplicationConfig::default()
+    );
+    assert_eq!(cfg.policy, crate::policy::PolicyConfig::default());
+    assert_eq!(cfg.ai, crate::ai::AiConfig::default());
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// Wraps a [`KeyValueSource`] and records every environment name queried by config loading.
+struct RecordingSource {
+    inner: KeyValueSource,
+    queried: RefCell<BTreeSet<String>>,
+}
+
+impl RecordingSource {
+    fn from_pairs(pairs: &[(&str, &str)]) -> Self {
+        let mut inner = KeyValueSource::default();
+        for &(k, v) in pairs {
+            inner.insert(k, v);
+        }
+        Self {
+            inner,
+            queried: RefCell::new(BTreeSet::new()),
+        }
+    }
+}
+
+impl ConfigSource for RecordingSource {
+    fn get(&self, name: &str) -> Option<String> {
+        self.queried.borrow_mut().insert(name.to_owned());
+        self.inner.get(name)
+    }
+}
+
+/// Runtime proof that every setting in [`SETTINGS`] (and every declared fallback env var) is
+/// actually queried by `ServerConfig::from_source`, and that `ServerConfig::from_source`
+/// queries no undeclared environment name.
+#[test]
+fn every_registered_setting_is_read_by_config_loading() {
+    let modes: &[&[(&str, &str)]] = &[
+        &[],
+        &[
+            (settings::AUTH_MODE.env, "bearer-static"),
+            (settings::AUTH_ADMIN_TOKEN.env, "a"),
+        ],
+        &[
+            (settings::AUTH_MODE.env, "bearer-jwt"),
+            (settings::AUTH_JWT_SECRET.env, "s"),
+        ],
+        &[
+            (settings::AUTH_MODE.env, "mtls"),
+            (settings::AUTH_MTLS_ADMIN_SUBJECTS.env, "CN=a"),
+        ],
+        &[
+            (settings::AUTH_MODE.env, "oidc-introspection"),
+            (
+                settings::AUTH_OIDC_INTROSPECTION_URL.env,
+                "https://idp.example/introspect",
+            ),
+        ],
+        &[
+            (settings::AI_ENABLED.env, "true"),
+            (settings::AI_PROVIDER.env, "gemini"),
+            ("GOOGLE_API_KEY", "k"),
+        ],
+        &[
+            (settings::AI_ENABLED.env, "true"),
+            (settings::AI_PROVIDER.env, "openrouter"),
+            (settings::AI_OPENROUTER_API_KEY.env, "k"),
+        ],
+        &[
+            (settings::REPLICATION_MODE.env, "replica"),
+            (settings::STORE_MODE.env, "on-disk"),
+            (settings::REPLICATION_PRIMARY.env, "https://primary:8080"),
+        ],
+        &[(settings::SHACL_GATE.env, "enforce")],
+    ];
+
+    let mut seen = BTreeSet::new();
+    for pairs in modes {
+        let recorder = RecordingSource::from_pairs(pairs);
+        ServerConfig::from_source(&recorder)
+            .unwrap_or_else(|e| panic!("mode {pairs:?} should parse cleanly: {e:#}"));
+        seen.extend(recorder.queried.into_inner());
+    }
+
+    let declared: BTreeSet<String> = SETTINGS
+        .iter()
+        .flat_map(|s| {
+            std::iter::once(s.env.to_owned()).chain(s.fallback_env.into_iter().map(str::to_owned))
+        })
+        .collect();
+
+    let unread: Vec<_> = declared.difference(&seen).cloned().collect();
+    let undeclared: Vec<_> = seen.difference(&declared).cloned().collect();
+    assert!(
+        unread.is_empty(),
+        "registered settings never read by ServerConfig::from_source: {unread:#?}"
+    );
+    assert!(
+        undeclared.is_empty(),
+        "environment names read by ServerConfig::from_source but absent from SETTINGS: {undeclared:#?}"
+    );
 }

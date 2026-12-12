@@ -985,6 +985,7 @@
         "max_triple_term_depth": {
           "default": 128,
           "description": "How deep triple terms may nest in what the store is asked to write; deeper is refused. It may only lower the ceiling, 128.",
+          "maximum": 128,
           "minimum": 0,
           "type": "integer",
           "x-env": "NRESE_MAX_TRIPLE_TERM_DEPTH"
@@ -1056,7 +1057,7 @@
         "ql_hub_degree": {
           "default": 256,
           "description": "Incident statements above which OWL 2 QL keeps a source record (at least 2).",
-          "minimum": 0,
+          "minimum": 2,
           "type": "integer",
           "x-env": "NRESE_QL_HUB_DEGREE"
         },
@@ -1079,7 +1080,7 @@
         "support_sets": {
           "default": 16,
           "description": "Support graph sets kept per inferred statement for inferred = \"supported\" in the access policy (at least 1): a bound on memory and work; a reader past it is decided by the closure of its graphs, with the same answers.",
-          "minimum": 0,
+          "minimum": 1,
           "type": "integer",
           "x-env": "NRESE_REASONING_SUPPORT_SETS"
         },
@@ -1381,14 +1382,14 @@
         "reader_documents_per_probe": {
           "default": 10,
           "description": "Documents a reader corpus walk visits for the work of one probe: after commits, a kept corpus is derived while the terms touched since are at most its documents over this, else walked again (measured in work; at least 1). A latency-first store with one tenant may raise it.",
-          "minimum": 0,
+          "minimum": 1,
           "type": "integer",
           "x-env": "NRESE_READER_DOCUMENTS_PER_PROBE"
         },
         "reader_walk_slice": {
           "default": 1024,
           "description": "Words of bits (64 terms each) one slice of a reader corpus walk covers at most; each slice also holds 16 bytes a term.",
-          "minimum": 0,
+          "minimum": 1,
           "type": "integer",
           "x-env": "NRESE_READER_WALK_SLICE"
         },

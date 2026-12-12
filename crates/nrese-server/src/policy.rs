@@ -34,6 +34,12 @@ pub struct PolicyConfig {
     pub import_directory: Option<std::path::PathBuf>,
 }
 
+/// Defaults for [`PolicyConfig`], shared with `config::settings`.
+pub const DEFAULT_EXPOSE_OPERATOR_UI: bool = true;
+pub const DEFAULT_EXPOSE_METRICS: bool = true;
+pub const DEFAULT_WORKSPACE_BASE: &str = "urn:nrese:";
+pub const DEFAULT_LOCAL_LOGINS: bool = true;
+
 impl Default for PolicyConfig {
     fn default() -> Self {
         Self {
@@ -42,11 +48,11 @@ impl Default for PolicyConfig {
             rate_limits: RateLimitConfig::default(),
             timeouts: RequestTimeouts::default(),
             sparql_parse_error_profile: SparqlParseErrorProfile::default(),
-            expose_operator_ui: true,
-            expose_metrics: true,
+            expose_operator_ui: DEFAULT_EXPOSE_OPERATOR_UI,
+            expose_metrics: DEFAULT_EXPOSE_METRICS,
             access: None,
-            workspace_base: "urn:nrese:".to_owned(),
-            local_logins: true,
+            workspace_base: DEFAULT_WORKSPACE_BASE.to_owned(),
+            local_logins: DEFAULT_LOCAL_LOGINS,
             trusted_proxies: crate::auth::peers::AddressRange::loopback(),
             import_directory: None,
         }
@@ -155,13 +161,17 @@ pub struct RateLimitConfig {
     pub admin_requests_per_window: usize,
 }
 
+/// Default rate-limit window and request counts (`policy.rate_limits.*`).
+pub const DEFAULT_RATE_LIMIT_WINDOW_SECS: u64 = 60;
+pub const DEFAULT_RATE_LIMIT_REQUESTS: usize = 0;
+
 impl Default for RateLimitConfig {
     fn default() -> Self {
         Self {
-            window: Duration::from_secs(60),
-            read_requests_per_window: 0,
-            write_requests_per_window: 0,
-            admin_requests_per_window: 0,
+            window: Duration::from_secs(DEFAULT_RATE_LIMIT_WINDOW_SECS),
+            read_requests_per_window: DEFAULT_RATE_LIMIT_REQUESTS,
+            write_requests_per_window: DEFAULT_RATE_LIMIT_REQUESTS,
+            admin_requests_per_window: DEFAULT_RATE_LIMIT_REQUESTS,
         }
     }
 }
@@ -192,13 +202,19 @@ pub struct RequestTimeouts {
     pub graph_write: Duration,
 }
 
+/// Default request timeouts in milliseconds (`budgets.*_timeout`).
+pub const DEFAULT_QUERY_TIMEOUT_MS: u64 = 30_000;
+pub const DEFAULT_UPDATE_TIMEOUT_MS: u64 = 60_000;
+pub const DEFAULT_GRAPH_READ_TIMEOUT_MS: u64 = 30_000;
+pub const DEFAULT_GRAPH_WRITE_TIMEOUT_MS: u64 = 60_000;
+
 impl Default for RequestTimeouts {
     fn default() -> Self {
         Self {
-            query: Duration::from_millis(30_000),
-            update: Duration::from_millis(60_000),
-            graph_read: Duration::from_millis(30_000),
-            graph_write: Duration::from_millis(60_000),
+            query: Duration::from_millis(DEFAULT_QUERY_TIMEOUT_MS),
+            update: Duration::from_millis(DEFAULT_UPDATE_TIMEOUT_MS),
+            graph_read: Duration::from_millis(DEFAULT_GRAPH_READ_TIMEOUT_MS),
+            graph_write: Duration::from_millis(DEFAULT_GRAPH_WRITE_TIMEOUT_MS),
         }
     }
 }
