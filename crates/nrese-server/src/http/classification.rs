@@ -1,14 +1,15 @@
 //! `GET /dataset/classification` and `GET /dataset/realisation`: the class hierarchy and
 //! the individuals' types of the asserted ontology under OWL 2 DL, computed on request by
-//! the DL engines (kept per revision), or by the EL classifier where an irregular role
-//! hierarchy is all the DL engines leave out (`engine` `el`). JSON by default, with the consistency verdict
+//! the DL engines (kept per revision), or by the EL classifier where role automata (an
+//! irregular role hierarchy, or one their construction can't take) are all the DL engines
+//! leave out (`engine` `el`). JSON by default, with the consistency verdict
 //! (`consistent`: `true`, `false` or `null` where undecided) and whether the result is
 //! complete; N-Triples on request (`rdfs:subClassOf` statements with `owl:Nothing` as the
 //! superclass of unsatisfiable classes; `rdf:type` statements; an inconsistent ontology
 //! as the one statement `owl:Thing rdfs:subClassOf owl:Nothing`). Both forms carry the
 //! `NRESE-Completeness` header, so an undecided or incomplete answer is never unmarked.
-//! Nor is one a procedure outside OWL 2 DL gave: the header's `outside` and `by`, the
-//! JSON's `outside_profile`, and a comment line first in N-Triples say so.
+//! Nor is one that procedure gave: the header's `outside` and `by`, the JSON's
+//! `outside_profile`, and a comment line first in N-Triples say so.
 
 use axum::body::Body;
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
@@ -27,10 +28,11 @@ const THING: &str = "http://www.w3.org/2002/07/owl#Thing";
 const NOTHING: &str = "http://www.w3.org/2002/07/owl#Nothing";
 const RDF_TYPE: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#type";
 
-/// The N-Triples form's first line where a procedure outside OWL 2 DL answered.
+/// The N-Triples form's first line where a procedure answered past what the DL engines left
+/// out. Whether the input is outside OWL 2 DL is the record's to say (`what`, `not_guaranteed`).
 fn outside_comment(outside: &Outside) -> String {
     format!(
-        "# Outside OWL 2 DL ({}); answered by {}. Guaranteed: {} Not guaranteed: {}\n",
+        "# The DL engines leave out {}; answered by {}. Guaranteed: {} Not guaranteed: {}\n",
         outside.what.join(", "),
         outside.by,
         outside.guaranteed,
