@@ -3180,3 +3180,115 @@ fn labels_whose_run_abandoned_a_branch_give_no_mask() {
     }
     assert!(reached, "no order reaches the case");
 }
+
+/// The ASK `query` (prefixes of [`MARK_PREFIXES`]) read at `at` through the DL route a run
+/// takes (`answer`, as the store asks it), a streamed answer evaluated over the snapshot it
+/// names: the answer and its status.
+fn asked_at(store: &StoreService, at: &Snapshot, query: &str) -> (bool, &'static str) {
+    let prepared = store
+        .prepare_query(&crate::SparqlQueryRequest::all(format!(
+            "{MARK_PREFIXES}{query}"
+        )))
+        .unwrap();
+    let (cancellation, memory) = (CancellationToken::new(), nrese_exec::Envelope::unlimited());
+    let outcome = answer(
+        store,
+        Revision::Committed(at),
+        &prepared,
+        &cancellation,
+        &memory,
+        DlAnswers::default(),
+        None,
+    )
+    .unwrap();
+    match outcome {
+        Outcome::Answers(Answers::Boolean(told), claim, _) => (told, claim.as_str()),
+        Outcome::Answers(..) => panic!("an ASK answers one boolean"),
+        Outcome::Stream(claim, super::Read::At(view) | super::Read::Lower(view), _) => {
+            let mut out = Vec::new();
+            crate::query_executor::run_query(
+                &view,
+                &prepared,
+                store.query_settings(),
+                &cancellation,
+                &memory,
+                &mut out,
+                |_| (Vec::new(), |_| None),
+            )
+            .unwrap();
+            let text = String::from_utf8(out).unwrap();
+            (text.contains("true"), claim.as_str())
+        }
+    }
+}
+
+/// Under `owl2-dl`, `data` committed, `query` asked, `delete` committed, `query` asked again,
+/// and asked once more by a reader pinned to the first revision: the three answers with
+/// their statuses. `data` entails what `query` asks; after `delete` the ontology has a
+/// model that falsifies it.
+fn across_a_delete(data: &str, query: &str, delete: &str) -> [(bool, &'static str); 3] {
+    let (store, pipeline) = opened(crate::StoreConfig::in_memory(), data);
+    let first = store.engine().snapshot();
+    let before = asked_at(&store, &first, query);
+    commit(&pipeline, &format!("DELETE DATA {{ {delete} }}"));
+    let after = asked_at(&store, &store.engine().snapshot(), query);
+    let pinned = asked_at(&store, &first, query);
+    let told = [before, after, pinned];
+    println!("{query} before, after {delete}, pinned: {told:?}");
+    told
+}
+
+/// Spec (OWL 2 Direct Semantics; check 1 of the bound and verdict reuse report, the
+/// unchanged-gap proof of R1 §7 row 11): A ⊑ B ⊔ C, B ⊑ D, C ⊑ D, E ⊑ B ⊔ F with A(a), E(a)
+/// entail D(a). Deleting A(a) leaves a model (a in E and F only) where D(a) is false, while
+/// the lower bound still lacks D(a) and the upper still has it through E. So after the
+/// delete `true` may never be told exact (complete): the answer is false and exact, or not
+/// certified, never the earlier verdict carried over. Before it, and for a reader pinned to
+/// the first revision, `false` may never be told exact, and the pinned reader gets the
+/// first revision's answer.
+#[test]
+fn an_exact_verdict_is_not_carried_across_a_delete_that_leaves_the_bounds_unchanged() {
+    let [before, after, pinned] = across_a_delete(
+        ":A rdfs:subClassOf [ owl:unionOf ( :B :C ) ] . :B rdfs:subClassOf :D . \
+         :C rdfs:subClassOf :D . :E rdfs:subClassOf [ owl:unionOf ( :B :F ) ] . \
+         :a a :A, :E .",
+        "ASK { :a a :D }",
+        ":a a :A .",
+    );
+    assert_ne!(before, (false, "complete"), "D(a) is entailed before");
+    assert_ne!(after, (true, "complete"), "D(a) is not entailed after");
+    assert_ne!(
+        pinned,
+        (false, "complete"),
+        "D(a) is entailed at the pinned revision"
+    );
+    assert_eq!(
+        pinned, before,
+        "the pinned reader's answer is its revision's"
+    );
+}
+
+/// Spec (as above, the unchanged-gap proof of R2 §6 row 1): A ⊑ B ⊔ C, C ⊓ D ⊑ B with A(a),
+/// D(a) entail B(a) by cases. Deleting D(a) leaves a model (a in A and C only) where B(a) is
+/// false, with the bounds' bits on B(a) unchanged. After the delete `true` may never be told
+/// exact; before it, and at the pinned first revision, `false` may never be.
+#[test]
+fn an_exact_verdict_by_cases_is_not_carried_across_a_delete() {
+    let [before, after, pinned] = across_a_delete(
+        ":A rdfs:subClassOf [ owl:unionOf ( :B :C ) ] . \
+         [ owl:intersectionOf ( :C :D ) ] rdfs:subClassOf :B . :a a :A, :D .",
+        "ASK { :a a :B }",
+        ":a a :D .",
+    );
+    assert_ne!(before, (false, "complete"), "B(a) is entailed before");
+    assert_ne!(after, (true, "complete"), "B(a) is not entailed after");
+    assert_ne!(
+        pinned,
+        (false, "complete"),
+        "B(a) is entailed at the pinned revision"
+    );
+    assert_eq!(
+        pinned, before,
+        "the pinned reader's answer is its revision's"
+    );
+}
