@@ -95,6 +95,8 @@ pub(crate) mod seam {
         StackAttempted,
         /// A revision's read view, not begun.
         View,
+        /// A view's lazy upper snapshot (L ∪ U1), not begun.
+        UpperSnapshot,
         /// A commit's ontology read again, not begun.
         Read,
         /// A read's check whether its pending operations keep their base's record, not begun.
@@ -178,7 +180,7 @@ pub(crate) mod seam {
         });
     }
 
-    fn key(bounds: &super::Bounds) -> usize {
+    pub(super) fn key(bounds: &super::Bounds) -> usize {
         std::ptr::from_ref(bounds) as usize
     }
 
@@ -189,11 +191,16 @@ pub(crate) mod seam {
     }
 
     pub(crate) fn at(bounds: &super::Bounds, point: Point) -> bool {
+        at_key(key(bounds), point)
+    }
+
+    /// [`at`] for work that holds only its store's [`key`] (a view's lazy upper snapshot).
+    pub(super) fn at_key(bounds: usize, point: Point) -> bool {
         let hook = {
             let mut hooks = HOOKS.lock().unwrap_or_else(|p| p.into_inner());
             let at = hooks
                 .iter()
-                .position(|(k, p, _)| *k == key(bounds) && *p == point);
+                .position(|(k, p, _)| *k == bounds && *p == point);
             at.map(|at| hooks.swap_remove(at))
         };
         if let Some((_, _, hook)) = hook {
@@ -1039,6 +1046,9 @@ struct LazyUpper {
     kept: Arc<nrese_exec::Budget>,
     build_lock: Mutex<()>,
     built: OnceLock<Snapshot>,
+    /// The store's bounds, for the lock tests' seam ([`seam::Point::UpperSnapshot`]).
+    #[cfg(test)]
+    bounds: usize,
 }
 
 impl LazyUpper {
@@ -1050,6 +1060,8 @@ impl LazyUpper {
         if let Some(snapshot) = self.built.get() {
             return Ok(snapshot);
         }
+        #[cfg(test)]
+        seam::at_key(self.bounds, seam::Point::UpperSnapshot);
         let classes = self.upper.classes();
         let clash = self.upper.program.names.clash;
         let encode = |[s, p, o]: Triple| {
@@ -1909,6 +1921,8 @@ fn read(store: &StoreService, snapshot: &Snapshot, key: ReadKey) -> (Arc<View>, 
             rules,
             lower,
             kept,
+            #[cfg(test)]
+            seam::key(bounds),
         )
     }) else {
         return (Arc::new(refused(snapshot, revision)), false);
@@ -2271,6 +2285,7 @@ fn parts(
     rules: bool,
     lower: ChargedVec<Triple>,
     kept: &Arc<nrese_exec::Budget>,
+    #[cfg(test)] bounds: usize,
 ) -> Option<Parts> {
     let empty = || ChargedVec::new(Arc::clone(kept));
     if rules {
@@ -2417,6 +2432,8 @@ fn parts(
         kept: Arc::clone(kept),
         build_lock: Mutex::new(()),
         built: OnceLock::new(),
+        #[cfg(test)]
+        bounds,
     });
     Some(Parts {
         view,
