@@ -97,6 +97,10 @@ pub(crate) mod seam {
         View,
         /// A view's lazy upper snapshot (L ∪ U1), not begun.
         UpperSnapshot,
+        /// A view's gap read from U1's summary ([`super::parts`]).
+        GapSummary,
+        /// A view's gap found by scanning U1's stack and eligible facts ([`super::parts`]).
+        GapScan,
         /// A commit's ontology read again, not begun.
         Read,
         /// A read's check whether its pending operations keep their base's record, not begun.
@@ -2441,6 +2445,8 @@ fn parts(
         && classes.is_empty()
         && let Some(gap) = &upper.gap
     {
+        #[cfg(test)]
+        seam::at_key(bounds, seam::Point::GapSummary);
         for (&class, &(total, named_count)) in gap.classes.iter() {
             if total > 0 {
                 view.gap_classes.insert(class);
@@ -2458,6 +2464,8 @@ fn parts(
             }
         }
     } else {
+        #[cfg(test)]
+        seam::at_key(bounds, seam::Point::GapScan);
         let eligible = &upper.eligible;
         let rdf_type = upper.program.names.rdf_type;
         let clash = upper.program.names.clash;

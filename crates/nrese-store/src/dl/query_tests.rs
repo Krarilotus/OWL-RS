@@ -3181,10 +3181,14 @@ fn labels_whose_run_abandoned_a_branch_give_no_mask() {
     assert!(reached, "no order reaches the case");
 }
 
-/// The ASK `query` (prefixes of [`MARK_PREFIXES`]) read at `at` through the DL route a run
-/// takes (`answer`, as the store asks it), a streamed answer evaluated over the snapshot it
-/// names: the answer and its status.
-fn asked_at(store: &StoreService, at: &Snapshot, query: &str) -> (bool, &'static str) {
+/// `query` (prefixes of [`MARK_PREFIXES`]) read at `at` through the DL route a run takes
+/// (`answer`, as the store asks it), a streamed answer evaluated over the snapshot it names:
+/// the answers as written, their status, and what decided them.
+fn read_at(
+    store: &StoreService,
+    at: &Snapshot,
+    query: &str,
+) -> (String, &'static str, crate::dl::DlDetail) {
     let prepared = store
         .prepare_query(&crate::SparqlQueryRequest::all(format!(
             "{MARK_PREFIXES}{query}"
@@ -3201,11 +3205,14 @@ fn asked_at(store: &StoreService, at: &Snapshot, query: &str) -> (bool, &'static
         None,
     )
     .unwrap();
-    match outcome {
-        Outcome::Answers(Answers::Boolean(told), claim, _) => (told, claim.as_str()),
-        Outcome::Answers(..) => panic!("an ASK answers one boolean"),
-        Outcome::Stream(claim, super::Read::At(view) | super::Read::Lower(view), _) => {
-            let mut out = Vec::new();
+    let mut out = Vec::new();
+    let (claim, detail) = match outcome {
+        Outcome::Answers(answers, claim, detail) => {
+            crate::query_executor::write_answers(&prepared, answers, &cancellation, &mut out)
+                .unwrap();
+            (claim, detail)
+        }
+        Outcome::Stream(claim, super::Read::At(view) | super::Read::Lower(view), detail) => {
             crate::query_executor::run_query(
                 &view,
                 &prepared,
@@ -3216,79 +3223,115 @@ fn asked_at(store: &StoreService, at: &Snapshot, query: &str) -> (bool, &'static
                 |_| (Vec::new(), |_| None),
             )
             .unwrap();
-            let text = String::from_utf8(out).unwrap();
-            (text.contains("true"), claim.as_str())
+            (claim, detail)
         }
-    }
+    };
+    (String::from_utf8(out).unwrap(), claim.as_str(), detail)
 }
 
-/// Under `owl2-dl`, `data` committed, `query` asked, `delete` committed, `query` asked again,
-/// and asked once more by a reader pinned to the first revision: the three answers with
-/// their statuses. `data` entails what `query` asks; after `delete` the ontology has a
-/// model that falsifies it.
-fn across_a_delete(data: &str, query: &str, delete: &str) -> [(bool, &'static str); 3] {
+/// An ASK's answer and status as [`read_at`] tells them, with what decided it.
+type Told = ((bool, &'static str), crate::dl::DlDetail);
+
+fn asked_at(store: &StoreService, at: &Snapshot, query: &str) -> Told {
+    let (text, status, detail) = read_at(store, at, query);
+    ((text.contains("true"), status), detail)
+}
+
+/// Under `owl2-dl`, `data` committed, the ASK `query` asked, `change` (an update) committed,
+/// `query` asked again, and asked once more by a reader pinned to the first revision.
+fn across(data: &str, query: &str, change: &str) -> [Told; 3] {
     let (store, pipeline) = opened(crate::StoreConfig::in_memory(), data);
     let first = store.engine().snapshot();
     let before = asked_at(&store, &first, query);
-    commit(&pipeline, &format!("DELETE DATA {{ {delete} }}"));
+    commit(&pipeline, change);
     let after = asked_at(&store, &store.engine().snapshot(), query);
     let pinned = asked_at(&store, &first, query);
     let told = [before, after, pinned];
-    println!("{query} before, after {delete}, pinned: {told:?}");
+    println!("{query} before, after {change}, pinned: {told:?}");
     told
 }
 
+const SHAPE_1: &str = ":A rdfs:subClassOf [ owl:unionOf ( :B :C ) ] . :B rdfs:subClassOf :D . \
+     :C rdfs:subClassOf :D . :E rdfs:subClassOf [ owl:unionOf ( :B :F ) ] . :a a :A, :E .";
+
 /// Spec (OWL 2 Direct Semantics; check 1 of the bound and verdict reuse report, the
 /// unchanged-gap proof of R1 §7 row 11): A ⊑ B ⊔ C, B ⊑ D, C ⊑ D, E ⊑ B ⊔ F with A(a), E(a)
-/// entail D(a). Deleting A(a) leaves a model (a in E and F only) where D(a) is false, while
-/// the lower bound still lacks D(a) and the upper still has it through E. So after the
-/// delete `true` may never be told exact (complete): the answer is false and exact, or not
-/// certified, never the earlier verdict carried over. Before it, and for a reader pinned to
-/// the first revision, `false` may never be told exact, and the pinned reader gets the
-/// first revision's answer.
+/// entail D(a), which L has through the named subsumption A ⊑ D, so D is in no gap and L's
+/// answer is complete by the closed predicates: (true, complete). Deleting
+/// A(a) leaves a model (a in E and F only) where D(a) is false, while the lower bound still
+/// lacks D(a) and the upper still has it through E: the exact service, given the room it
+/// needs, refutes it: (false, complete), never the earlier verdict carried over. A reader
+/// pinned to the first revision gets that revision's (true, complete).
 #[test]
 fn an_exact_verdict_is_not_carried_across_a_delete_that_leaves_the_bounds_unchanged() {
-    let [before, after, pinned] = across_a_delete(
-        ":A rdfs:subClassOf [ owl:unionOf ( :B :C ) ] . :B rdfs:subClassOf :D . \
-         :C rdfs:subClassOf :D . :E rdfs:subClassOf [ owl:unionOf ( :B :F ) ] . \
-         :a a :A, :E .",
-        "ASK { :a a :D }",
-        ":a a :A .",
+    let [before, after, pinned] = across(SHAPE_1, "ASK { :a a :D }", "DELETE DATA { :a a :A . }");
+    assert_eq!(before.0, (true, "complete"), "D(a) is entailed before");
+    assert!(
+        before.1.paths.contains(&"closed-predicates"),
+        "by L: {before:?}"
     );
-    assert_ne!(before, (false, "complete"), "D(a) is entailed before");
-    assert_ne!(after, (true, "complete"), "D(a) is not entailed after");
-    assert_ne!(
-        pinned,
-        (false, "complete"),
-        "D(a) is entailed at the pinned revision"
-    );
+    assert_eq!(after.0, (false, "complete"), "D(a) is not entailed after");
     assert_eq!(
-        pinned, before,
-        "the pinned reader's answer is its revision's"
+        after.1.refuted, 1,
+        "refuted by the exact service: {after:?}"
     );
+    assert_eq!(pinned.0, (true, "complete"), "the pinned revision's answer");
 }
 
+const SHAPE_2: &str = ":A rdfs:subClassOf [ owl:unionOf ( :B :C ) ] . \
+     [ owl:intersectionOf ( :C :D ) ] rdfs:subClassOf :B . :a a :A, :D . :G a owl:Class . :b a :G .";
+
 /// Spec (as above, the unchanged-gap proof of R2 §6 row 1): A ⊑ B ⊔ C, C ⊓ D ⊑ B with A(a),
-/// D(a) entail B(a) by cases. Deleting D(a) leaves a model (a in A and C only) where B(a) is
-/// false, with the bounds' bits on B(a) unchanged. After the delete `true` may never be told
-/// exact; before it, and at the pinned first revision, `false` may never be.
+/// D(a) entail B(a) by cases, which no named subsumption gives L: the exact service proves
+/// it, (true, complete). Deleting D(a) leaves a model (a in A and C only) where B(a) is false,
+/// with the bounds' bits on B(a) unchanged: (false, complete), refuted. The pinned first
+/// revision keeps (true, complete). And `G`, which nothing in the TBox reaches, is in no gap:
+/// its members are L's, complete by the closed predicates.
 #[test]
 fn an_exact_verdict_by_cases_is_not_carried_across_a_delete() {
-    let [before, after, pinned] = across_a_delete(
-        ":A rdfs:subClassOf [ owl:unionOf ( :B :C ) ] . \
-         [ owl:intersectionOf ( :C :D ) ] rdfs:subClassOf :B . :a a :A, :D .",
-        "ASK { :a a :B }",
-        ":a a :D .",
-    );
-    assert_ne!(before, (false, "complete"), "B(a) is entailed before");
-    assert_ne!(after, (true, "complete"), "B(a) is not entailed after");
-    assert_ne!(
-        pinned,
-        (false, "complete"),
-        "B(a) is entailed at the pinned revision"
-    );
+    let [before, after, pinned] = across(SHAPE_2, "ASK { :a a :B }", "DELETE DATA { :a a :D . }");
+    assert_eq!(before.0, (true, "complete"), "B(a) is entailed before");
     assert_eq!(
-        pinned, before,
-        "the pinned reader's answer is its revision's"
+        before.1.proved, 1,
+        "proved by the exact service: {before:?}"
+    );
+    assert_eq!(after.0, (false, "complete"), "B(a) is not entailed after");
+    assert_eq!(
+        after.1.refuted, 1,
+        "refuted by the exact service: {after:?}"
+    );
+    assert_eq!(pinned.0, (true, "complete"), "the pinned revision's answer");
+    let (store, _) = opened(crate::StoreConfig::in_memory(), SHAPE_2);
+    let (rows, status, detail) = read_at(
+        &store,
+        &store.engine().snapshot(),
+        "SELECT ?x WHERE { ?x a :G }",
+    );
+    println!("G(?x): {rows} {status} {detail:?}");
+    assert!(rows.contains("urn:test:b"), "{rows}");
+    assert_eq!(status, "complete");
+    assert!(detail.paths.contains(&"closed-predicates"), "{detail:?}");
+}
+
+const REVERSE: &str = ":H rdfs:subClassOf [ owl:unionOf ( :G :K ) ] . \
+     [ owl:intersectionOf ( :K :M ) ] rdfs:subClassOf :G . :c a :N .";
+
+/// Spec (the reverse of the shapes above): H ⊑ G ⊔ K, K ⊓ M ⊑ G with c a member of an unrelated
+/// class only: G(c) is not entailed, and G is in no gap: (false, complete) by the closed
+/// predicates. One commit of ABox data, H(c) and M(c), which U1 takes by its delta, entails
+/// G(c) by cases, which no named subsumption gives L: (true, complete), proved by the exact
+/// service, never the earlier (false, complete) kept. The pinned first revision keeps it.
+#[test]
+fn an_exact_verdict_is_not_carried_across_an_insert_that_entails_by_cases() {
+    let [before, after, pinned] =
+        across(REVERSE, "ASK { :c a :G }", "INSERT DATA { :c a :H, :M . }");
+    assert_eq!(before.0, (false, "complete"), "G(c) is not entailed before");
+    assert!(before.1.paths.contains(&"closed-predicates"), "{before:?}");
+    assert_eq!(after.0, (true, "complete"), "G(c) is entailed after");
+    assert_eq!(after.1.proved, 1, "proved by the exact service: {after:?}");
+    assert_eq!(
+        pinned.0,
+        (false, "complete"),
+        "the pinned revision's answer"
     );
 }
