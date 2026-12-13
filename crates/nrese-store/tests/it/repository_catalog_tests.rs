@@ -211,14 +211,12 @@ fn a_repository_switches_the_ql_rewriting() {
         ..RepositorySettings::default()
     };
     catalog.create("rl", rl(None)).expect("created");
-    let store = catalog
-        .get("rl")
-        .expect("rl")
+    // Written through the repository's own pipeline, which keeps its rules registered.
+    let repository = catalog.get("rl").expect("rl");
+    let store = repository.pipeline.read().store().clone();
+    repository
         .pipeline
         .read()
-        .store()
-        .clone();
-    store
         .execute_update_str(
             "PREFIX owl: <http://www.w3.org/2002/07/owl#>
              PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
