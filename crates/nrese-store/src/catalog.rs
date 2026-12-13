@@ -448,16 +448,6 @@ pub enum Removal {
     Pending,
 }
 
-/// When [`Catalog::rebuild_registered`] recomputes inferences under the repository's
-/// registered rules.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum RebuildWhen {
-    /// Only if the store's reasoning is not already current for the registered rules.
-    IfStale,
-    /// Always (an explicit rebuild).
-    Always,
-}
-
 /// The repositories: the default one and the others, with their stores, write paths and
 /// settings.
 pub struct Catalog {
@@ -1092,13 +1082,11 @@ impl Catalog {
     /// after the lifecycle operation that retired it finishes; a removed or unavailable
     /// repository is terminal.
     ///
-    /// Returns `Ok(None)` when reasoning is off or when `when` is [`RebuildWhen::IfStale`]
-    /// and the store's reasoning is already current for the registered program. Refused on
-    /// a read replica as the catalogue's other writes are.
+    /// Returns `Ok(None)` when reasoning is off. Refused on a read replica as the catalogue's
+    /// other writes are.
     pub fn rebuild_registered(
         &self,
         id: &str,
-        when: RebuildWhen,
         publication: Option<RecordPublication>,
     ) -> Result<Option<crate::MaterialisationReport>, CatalogError> {
         self.refuse_on_replica()?;
@@ -1135,9 +1123,6 @@ impl Catalog {
                 let Some(program) = pipeline.reasoner().config().materialised_program() else {
                     return Ok(None);
                 };
-                if when == RebuildWhen::IfStale && store.reasoning_is_current(&program) {
-                    return Ok(None);
-                }
                 (store, pipeline, program)
             };
             #[cfg(feature = "fault-points")]

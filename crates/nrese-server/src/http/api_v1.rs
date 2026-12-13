@@ -754,11 +754,10 @@ pub async fn rematerialise(
 ) -> Result<Response, ApiError> {
     guard::enforce_admin_write(&state, &authenticated).await?;
     Ok(admin_publication(state, move |state, publication| {
-        match state.repositories().rebuild_registered(
-            state.repository_id(),
-            crate::repositories::RebuildWhen::Always,
-            Some(publication),
-        ) {
+        match state
+            .repositories()
+            .rebuild_registered(state.repository_id(), Some(publication))
+        {
             Ok(Some(report)) => Ok(Json(ReasoningRun::from(&report))),
             Ok(None) => Err(ApiError::not_found(
                 "reasoning is off: nothing to materialise",
@@ -1059,11 +1058,7 @@ fn import_worker(
     settling();
     let reasoning = state
         .repositories()
-        .rebuild_registered(
-            state.repository_id(),
-            crate::repositories::RebuildWhen::IfStale,
-            None,
-        )
+        .rebuild_registered(state.repository_id(), None)
         .map_err(|error| ImportIssue::Settle {
             revision: loaded.revision,
             quarantined: loaded.load.clone(),
