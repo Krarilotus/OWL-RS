@@ -773,3 +773,59 @@ async fn mtls_answers_that_depend_on_the_requester_are_kept_from_shared_caches()
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     Ok(())
 }
+
+/// Without authentication every requester is the same anonymous one, with every right: its
+/// answers stay shareable, as an open endpoint's cache may keep them, and a stored one shows
+/// nobody more than they could ask for themselves. A requester who names itself (a local
+/// login) is told what its own access allows, and that answer is private to it.
+#[tokio::test]
+async fn without_authentication_only_answers_to_a_named_requester_are_private()
+-> Result<(), Box<dyn std::error::Error>> {
+    use base64::Engine;
+    let app = test_app_with_policy(PolicyConfig::default())?;
+    let created = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/v1/access/users/dana")
+                .method(Method::PUT)
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    r#"{"password":"a long enough secret","reason":"a local user"}"#,
+                ))?,
+        )
+        .await?;
+    assert_eq!(created.status(), StatusCode::OK);
+    let dana = format!(
+        "Basic {}",
+        base64::engine::general_purpose::STANDARD.encode("dana:a long enough secret")
+    );
+    let ask = "/dataset/query?query=ASK%20WHERE%20%7B%20%3Fs%20%3Fp%20%3Fo%20%7D";
+    let mut wrong = Vec::new();
+    for (path, user) in [
+        (ask, Some(&dana)),
+        ("/api/v1/access/me", Some(&dana)),
+        (ask, None),
+        ("/dataset/data?default", None),
+    ] {
+        let mut request = Request::builder().uri(path).method(Method::GET);
+        if let Some(user) = user {
+            request = request.header("authorization", user.as_str());
+        }
+        let response = app.clone().oneshot(request.body(Body::empty())?).await?;
+        let directive = response.headers().get(axum::http::header::CACHE_CONTROL);
+        let held = match user {
+            Some(_) => kept_from_shared_caches(&response),
+            None => directive.is_none(),
+        };
+        if response.status() != StatusCode::OK || !held {
+            wrong.push(format!(
+                "{} {path}: {} {directive:?}",
+                if user.is_some() { "dana" } else { "anonymous" },
+                response.status()
+            ));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    Ok(())
+}
