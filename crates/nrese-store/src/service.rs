@@ -276,7 +276,8 @@ impl PublicationBasis {
     /// `decide(snapshot)`, a function of its asserted statements alone, decided once per
     /// publication: kept from the first snapshot that shares the publication's state, and
     /// taken by a snapshot only where its asserted statements are those it was decided on
-    /// (a pending or private one has its own). Decided outside the slot: no read waits.
+    /// (a pending or private one has its own). Decided outside the slot: no read waits for
+    /// another's decision, only for a concurrent `set` to store its value.
     pub(crate) fn annotations(
         snapshot: &Snapshot,
         decide: fn(&Snapshot) -> Option<String>,
