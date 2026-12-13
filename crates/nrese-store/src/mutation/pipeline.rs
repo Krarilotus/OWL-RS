@@ -653,6 +653,9 @@ impl MutationPipeline {
                     },
                     &envelope,
                 );
+                if let Some(error) = gate.memory_stop.take() {
+                    return Err(store_error(error));
+                }
                 if let Some(reject) = gate.reject.take() {
                     return Err(known_error(MutationError::Rejected(Box::new(reject))));
                 }

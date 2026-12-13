@@ -716,7 +716,8 @@ fn a_dl_commit_shares_one_memory_watch_across_all_phases() {
 
 /// When a commit's shared watch starts below the limit during RL maintenance and crosses it
 /// before U1 maintenance polls after the watch interval, U1 is refused for memory and not kept,
-/// while the commit itself still publishes and a later read rebuilds U1 once memory is below.
+/// while with `dl.consistency = off` (where the DL gate does not judge commits) the commit
+/// itself still publishes and a later read rebuilds U1 once memory is below.
 #[test]
 fn a_commit_watch_that_trips_during_dl_preparation_refuses_u1_without_keeping_it() {
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -733,7 +734,9 @@ fn a_commit_watch_that_trips_during_dl_preparation_refuses_u1_without_keeping_it
         })
     }
 
-    let store = Arc::new(StoreService::new(StoreConfig::in_memory()).unwrap());
+    let mut config = StoreConfig::in_memory();
+    config.dl.consistency = super::super::config::DlConsistency::Off;
+    let store = Arc::new(StoreService::new(config).unwrap());
     let pipeline = crate::MutationPipeline::new(
         Arc::clone(&store),
         Arc::new(ReasonerService::new(ReasonerConfig::for_mode(
