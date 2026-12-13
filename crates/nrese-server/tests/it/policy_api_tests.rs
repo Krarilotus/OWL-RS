@@ -703,3 +703,73 @@ async fn requests_are_authenticated_before_their_bodies_are_read() {
         StatusCode::OK
     );
 }
+
+/// Whether no shared cache may store `response` (RFC 9111 §3, §5.2.2.3, §5.2.2.7): its
+/// `Cache-Control` says `no-store`, or `private` for all of it.
+fn kept_from_shared_caches(response: &axum::response::Response) -> bool {
+    response
+        .headers()
+        .get_all(axum::http::header::CACHE_CONTROL)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|value| value.split(','))
+        .map(|directive| directive.trim().to_ascii_lowercase())
+        .any(|directive| directive == "no-store" || directive == "private")
+}
+
+/// In the `mtls` mode a TLS-terminating proxy stands in front of the server by design, and
+/// one that also caches may store a GET answer by heuristic freshness (RFC 9111 §4.2.2) and
+/// hand it to a requester with other access. An answer that depends on who asks says that
+/// no shared cache may store it: the reads of a requester known by its certificate subject,
+/// and the refusal of a requester who names none.
+#[tokio::test]
+async fn mtls_answers_that_depend_on_the_requester_are_kept_from_shared_caches()
+-> Result<(), Box<dyn std::error::Error>> {
+    let app = test_app_with_policy(mtls_policy())?;
+    let ask = "/dataset/query?query=ASK%20WHERE%20%7B%20%3Fs%20%3Fp%20%3Fo%20%7D";
+    let mut wrong = Vec::new();
+    for path in [
+        ask,
+        "/dataset/data?default",
+        "/repositories/nrese/statements",
+        "/repositories/nrese/size",
+        "/repositories/nrese/contexts",
+    ] {
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(path)
+                    .method(Method::GET)
+                    .header("x-client-cert-subject", "CN=reader-1,O=Test")
+                    .extension(from_proxy())
+                    .body(Body::empty())?,
+            )
+            .await?;
+        if response.status() != StatusCode::OK || !kept_from_shared_caches(&response) {
+            wrong.push(format!(
+                "reader-1 {path}: {} {:?}",
+                response.status(),
+                response.headers().get(axum::http::header::CACHE_CONTROL)
+            ));
+        }
+    }
+    let anonymous = app
+        .oneshot(
+            Request::builder()
+                .uri(ask)
+                .method(Method::GET)
+                .extension(from_proxy())
+                .body(Body::empty())?,
+        )
+        .await?;
+    if anonymous.status() != StatusCode::UNAUTHORIZED || !kept_from_shared_caches(&anonymous) {
+        wrong.push(format!(
+            "anonymous {ask}: {} {:?}",
+            anonymous.status(),
+            anonymous.headers().get(axum::http::header::CACHE_CONTROL)
+        ));
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    Ok(())
+}
