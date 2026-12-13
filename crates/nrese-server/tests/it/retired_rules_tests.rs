@@ -683,22 +683,29 @@ async fn import_ends_with_load_revision_when_repository_becomes_unavailable_befo
     );
 }
 
+const ASK_ANY: &str = "ASK { ?s ?p ?o }";
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn removing_repository_during_import_rebuild_ends_not_found_without_publishing_or_waiting() {
+async fn removing_repository_during_import_rebuild_ends_not_found_unserved_and_recreates_empty() {
+    // Use rdfs-plus: it still derives the transitive closure over IMPORT_TURTLE (prp-trp)
+    // while carrying no built-in axiomatic triples, so a freshly created empty repository
+    // answers false to an unrestricted `ASK { ?s ?p ?o }`.
     let state = test_state_with_store_config(
         StoreConfig::in_memory(),
         PolicyConfig::default(),
-        ReasonerConfig::for_mode(ReasoningMode::Owl2Rl),
+        ReasonerConfig::for_mode(ReasoningMode::RdfsPlus),
     )
     .expect("server state");
     let app = nrese_server::build_app(state.clone());
 
     let repo_id = "removed-during-import";
+    let repo_uri = format!("/api/v1/repositories/{repo_id}");
+    let query_uri = format!("{repo_uri}/query");
     let created = send(
         &app,
         None,
         Method::PUT,
-        &format!("/api/v1/repositories/{repo_id}"),
+        &repo_uri,
         Some("application/json"),
         None,
         "",
@@ -711,22 +718,13 @@ async fn removing_repository_during_import_rebuild_ends_not_found_without_publis
         created.status,
         created.body
     );
-    let removed_store = Arc::clone(
-        state
-            .repositories()
-            .get(repo_id)
-            .expect("created repository")
-            .pipeline
-            .read()
-            .store(),
-    );
 
     let hold = state.hold_before_rebuild();
     let started = send(
         &app,
         None,
         Method::POST,
-        &format!("/api/v1/repositories/{repo_id}/import?async=true"),
+        &format!("{repo_uri}/import?async=true"),
         Some("application/json"),
         Some("text/turtle"),
         IMPORT_TURTLE,
@@ -743,7 +741,14 @@ async fn removing_repository_during_import_rebuild_ends_not_found_without_publis
     let job_path = started_json["path"].as_str().expect("job path").to_owned();
 
     hold.wait(DEADLINE);
-    let load_rev = removed_store.current_revision();
+    let load_rev = state
+        .repositories()
+        .get(repo_id)
+        .expect("repository exists before removal")
+        .pipeline
+        .read()
+        .store()
+        .current_revision();
     assert!(
         load_rev >= 1,
         "bulk load must have published before rebuild hold"
@@ -752,15 +757,7 @@ async fn removing_repository_during_import_rebuild_ends_not_found_without_publis
     let delete_started = Instant::now();
     let deleted = tokio::time::timeout(
         Duration::from_secs(5),
-        send(
-            &app,
-            None,
-            Method::DELETE,
-            &format!("/api/v1/repositories/{repo_id}"),
-            None,
-            None,
-            "",
-        ),
+        send(&app, None, Method::DELETE, &repo_uri, None, None, ""),
     )
     .await
     .expect("DELETE must answer without waiting for the held import rebuild");
@@ -772,7 +769,28 @@ async fn removing_repository_during_import_rebuild_ends_not_found_without_publis
         deleted.status,
         deleted.body
     );
-    let rev_after_delete = removed_store.current_revision();
+
+    // (i) Right after DELETE answered, no route serves the removed repository.
+    let get_after_delete = send(
+        &app,
+        None,
+        Method::GET,
+        &repo_uri,
+        Some("application/json"),
+        None,
+        "",
+    )
+    .await;
+    let query_after_delete = send(
+        &app,
+        None,
+        Method::POST,
+        &query_uri,
+        Some("application/sparql-results+json"),
+        Some("application/sparql-query"),
+        ASK_ANY,
+    )
+    .await;
 
     // Keep the rebuild held well beyond DELETE_BOUND so the rebuild duration clearly exceeds
     // the removal's response bound.
@@ -783,13 +801,75 @@ async fn removing_repository_during_import_rebuild_ends_not_found_without_publis
     let finished_job = wait_for_job_end(&app, &job_path, DEADLINE).await;
     let job_state = finished_job["state"].as_str().unwrap_or("none");
     let job_error = finished_job["error"].as_str().unwrap_or("none");
-    let rev_after_job = removed_store.current_revision();
+
+    // (i) Again after the import job ended, no route serves the removed repository.
+    let get_after_job = send(
+        &app,
+        None,
+        Method::GET,
+        &repo_uri,
+        Some("application/json"),
+        None,
+        "",
+    )
+    .await;
+    let query_after_job = send(
+        &app,
+        None,
+        Method::POST,
+        &query_uri,
+        Some("application/sparql-results+json"),
+        Some("application/sparql-query"),
+        ASK_ANY,
+    )
+    .await;
+
+    // (iii) Re-creating the repository under the same id starts empty: neither the removed
+    // repository's asserted statements nor its inferences appear.
+    let recreated = send(
+        &app,
+        None,
+        Method::PUT,
+        &repo_uri,
+        Some("application/json"),
+        None,
+        "",
+    )
+    .await;
+    let recreated_any = send(
+        &app,
+        None,
+        Method::POST,
+        &query_uri,
+        Some("application/sparql-results+json"),
+        Some("application/sparql-query"),
+        ASK_ANY,
+    )
+    .await;
+    let recreated_size = send(
+        &app,
+        None,
+        Method::GET,
+        &format!("/repositories/{repo_id}/size?infer=true"),
+        Some("text/plain"),
+        None,
+        "",
+    )
+    .await;
+
     println!(
         "RETIRED_REBUILD route=import_removed delete_ms={} rebuild_held_ms={rebuild_held_ms} \
          held_until_release={held_until_release} load_rev={load_rev} \
-         rev_after_delete={rev_after_delete} rev_after_job={rev_after_job} \
-         job_state={job_state:?} job_error={job_error:?}",
+         after_delete={}/{} after_job={}/{} job_state={job_state:?} job_error={job_error:?} \
+         recreated_status={} recreated_has_any={} recreated_size={:?}",
         delete_elapsed.as_millis(),
+        get_after_delete.status.as_u16(),
+        query_after_delete.status.as_u16(),
+        get_after_job.status.as_u16(),
+        query_after_job.status.as_u16(),
+        recreated.status.as_u16(),
+        ask_boolean(&recreated_any),
+        recreated_size.body.trim(),
     );
 
     assert!(
@@ -801,13 +881,344 @@ async fn removing_repository_during_import_rebuild_ends_not_found_without_publis
         "repository removal must not wait for an in-flight import rebuild \
          (delete took {delete_elapsed:?}, bound={DELETE_BOUND:?}, rebuild held {rebuild_held_ms} ms)"
     );
+    assert_eq!(
+        get_after_delete.status,
+        StatusCode::NOT_FOUND,
+        "GET {repo_uri} must answer 404 right after DELETE: {}",
+        get_after_delete.body
+    );
+    assert_eq!(
+        query_after_delete.status,
+        StatusCode::NOT_FOUND,
+        "POST {query_uri} must answer 404 right after DELETE: {}",
+        query_after_delete.body
+    );
+    assert_eq!(
+        get_after_job.status,
+        StatusCode::NOT_FOUND,
+        "GET {repo_uri} must still answer 404 after the import job ends: {}",
+        get_after_job.body
+    );
+    assert_eq!(
+        query_after_job.status,
+        StatusCode::NOT_FOUND,
+        "POST {query_uri} must still answer 404 after the import job ends: {}",
+        query_after_job.body
+    );
     assert!(
-        job_state == "failed"
-            && job_error.contains(&format!("no repository '{repo_id}'"))
-            && rev_after_job == rev_after_delete,
+        job_state == "failed" && job_error.contains(&format!("no repository '{repo_id}'")),
         "an import whose repository was removed while rebuilding must end failed with not-found \
-         and publish nothing on the removed store after removal answered \
-         (state={job_state:?}, error={job_error:?}, rev_after_delete={rev_after_delete}, \
-         rev_after_job={rev_after_job})"
+         (state={job_state:?}, error={job_error:?})"
+    );
+    assert_eq!(
+        recreated.status,
+        StatusCode::CREATED,
+        "re-creating {repo_uri} after removal must succeed with 201: {} ({})",
+        recreated.status,
+        recreated.body
+    );
+    assert_eq!(
+        recreated_any.status,
+        StatusCode::OK,
+        "SPARQL query on re-created repository must answer 200: {}",
+        recreated_any.body
+    );
+    assert_eq!(
+        ask_boolean(&recreated_any),
+        "false",
+        "re-created repository must start without the removed repository's statements or inferences"
+    );
+    assert_eq!(
+        recreated_size.status,
+        StatusCode::OK,
+        "size on re-created repository must answer 200: {}",
+        recreated_size.body
+    );
+    assert_eq!(
+        recreated_size.body.trim(),
+        "0",
+        "re-created repository must have 0 statements (asserted + inferred)"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn removing_on_disk_repository_during_import_refuses_recreate_until_old_store_drops() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let state = test_state_with_store_config(
+        StoreConfig::on_disk(dir.path()),
+        PolicyConfig::default(),
+        ReasonerConfig::for_mode(ReasoningMode::RdfsPlus),
+    )
+    .expect("server state");
+    let app = nrese_server::build_app(state.clone());
+
+    let repo_id = "removed-on-disk-during-import";
+    let repo_uri = format!("/api/v1/repositories/{repo_id}");
+    let query_uri = format!("{repo_uri}/query");
+    let created = send(
+        &app,
+        None,
+        Method::PUT,
+        &repo_uri,
+        Some("application/json"),
+        None,
+        "",
+    )
+    .await;
+    assert_eq!(
+        created.status,
+        StatusCode::CREATED,
+        "PUT repository failed: {} ({})",
+        created.status,
+        created.body
+    );
+
+    // Hold an Arc to the removed repository's store, modelling an in-flight reader or worker
+    // that has not yet dropped its StoreService after DELETE returns.
+    let held_store = Arc::clone(
+        state
+            .repositories()
+            .get(repo_id)
+            .expect("created repository")
+            .pipeline
+            .read()
+            .store(),
+    );
+
+    let hold = state.hold_before_rebuild();
+    let started = send(
+        &app,
+        None,
+        Method::POST,
+        &format!("{repo_uri}/import?async=true"),
+        Some("application/json"),
+        Some("text/turtle"),
+        IMPORT_TURTLE,
+    )
+    .await;
+    assert_eq!(
+        started.status,
+        StatusCode::ACCEPTED,
+        "async import must start with 202: {} ({})",
+        started.status,
+        started.body
+    );
+    let started_json: Value = serde_json::from_str(&started.body).expect("parse job started");
+    let job_path = started_json["path"].as_str().expect("job path").to_owned();
+
+    hold.wait(DEADLINE);
+    let load_rev = held_store.current_revision();
+    assert!(
+        load_rev >= 1,
+        "bulk load must have published before rebuild hold"
+    );
+
+    let delete_started = Instant::now();
+    let deleted = tokio::time::timeout(
+        Duration::from_secs(5),
+        send(&app, None, Method::DELETE, &repo_uri, None, None, ""),
+    )
+    .await
+    .expect("DELETE must answer without waiting for the held import rebuild");
+    let delete_elapsed = delete_started.elapsed();
+    assert_eq!(
+        deleted.status,
+        StatusCode::NO_CONTENT,
+        "DELETE repository failed: {} ({})",
+        deleted.status,
+        deleted.body
+    );
+
+    let get_after_delete = send(
+        &app,
+        None,
+        Method::GET,
+        &repo_uri,
+        Some("application/json"),
+        None,
+        "",
+    )
+    .await;
+    let query_after_delete = send(
+        &app,
+        None,
+        Method::POST,
+        &query_uri,
+        Some("application/sparql-results+json"),
+        Some("application/sparql-query"),
+        ASK_ANY,
+    )
+    .await;
+
+    tokio::time::sleep(HOLD_AFTER_DELETE).await;
+    let held_until_release = hold.release(DEADLINE);
+    let rebuild_held_ms = delete_started.elapsed().as_millis();
+
+    let finished_job = wait_for_job_end(&app, &job_path, DEADLINE).await;
+    let job_state = finished_job["state"].as_str().unwrap_or("none");
+    let job_error = finished_job["error"].as_str().unwrap_or("none");
+
+    // Wait until the finished import worker has dropped its cloned state so only `held_store`
+    // keeps the removed on-disk engine alive.
+    let release_deadline = Instant::now() + DEADLINE;
+    while Arc::strong_count(&held_store) > 1 {
+        assert!(
+            Instant::now() < release_deadline,
+            "finished import worker did not release its handle to the removed store \
+             (strong_count={})",
+            Arc::strong_count(&held_store),
+        );
+        tokio::time::sleep(POLL_INTERVAL).await;
+    }
+
+    // While the removed store is still open, re-creating the same id is refused: 409 Conflict
+    // when reclaim stayed Pending (Windows open handles), or 500 Internal Server Error when
+    // StoreLock::acquire refuses reopening the locked path in the same process (Linux).
+    let recreated_while_held = send(
+        &app,
+        None,
+        Method::PUT,
+        &repo_uri,
+        Some("application/json"),
+        None,
+        "",
+    )
+    .await;
+    let get_while_held = send(
+        &app,
+        None,
+        Method::GET,
+        &repo_uri,
+        Some("application/json"),
+        None,
+        "",
+    )
+    .await;
+
+    drop(held_store);
+
+    let recreated = send(
+        &app,
+        None,
+        Method::PUT,
+        &repo_uri,
+        Some("application/json"),
+        None,
+        "",
+    )
+    .await;
+    let recreated_any = send(
+        &app,
+        None,
+        Method::POST,
+        &query_uri,
+        Some("application/sparql-results+json"),
+        Some("application/sparql-query"),
+        ASK_ANY,
+    )
+    .await;
+    let recreated_size = send(
+        &app,
+        None,
+        Method::GET,
+        &format!("/repositories/{repo_id}/size?infer=true"),
+        Some("text/plain"),
+        None,
+        "",
+    )
+    .await;
+
+    println!(
+        "RETIRED_REBUILD route=import_removed_on_disk delete_ms={} \
+         rebuild_held_ms={rebuild_held_ms} held_until_release={held_until_release} \
+         load_rev={load_rev} after_delete={}/{} job_state={job_state:?} \
+         recreate_while_held={} get_while_held={} recreated={} recreated_has_any={} \
+         recreated_size={:?}",
+        delete_elapsed.as_millis(),
+        get_after_delete.status.as_u16(),
+        query_after_delete.status.as_u16(),
+        recreated_while_held.status.as_u16(),
+        get_while_held.status.as_u16(),
+        recreated.status.as_u16(),
+        ask_boolean(&recreated_any),
+        recreated_size.body.trim(),
+    );
+
+    assert!(
+        held_until_release,
+        "held import rebuild resumed before release"
+    );
+    assert!(
+        delete_elapsed < DELETE_BOUND,
+        "on-disk repository removal must not wait for an in-flight import rebuild \
+         (delete took {delete_elapsed:?}, bound={DELETE_BOUND:?}, rebuild held {rebuild_held_ms} ms)"
+    );
+    assert_eq!(
+        get_after_delete.status,
+        StatusCode::NOT_FOUND,
+        "GET {repo_uri} must answer 404 right after DELETE: {}",
+        get_after_delete.body
+    );
+    assert_eq!(
+        query_after_delete.status,
+        StatusCode::NOT_FOUND,
+        "POST {query_uri} must answer 404 right after DELETE: {}",
+        query_after_delete.body
+    );
+    assert!(
+        job_state == "failed" && job_error.contains(&format!("no repository '{repo_id}'")),
+        "an import whose on-disk repository was removed while rebuilding must end failed with \
+         not-found (state={job_state:?}, error={job_error:?})"
+    );
+    assert!(
+        recreated_while_held.status == StatusCode::CONFLICT
+            || recreated_while_held.status == StatusCode::INTERNAL_SERVER_ERROR,
+        "re-creating an on-disk repository while the removed store is still alive must be \
+         refused with 409 or 500, got {} ({})",
+        recreated_while_held.status,
+        recreated_while_held.body
+    );
+    assert!(
+        recreated_while_held.body.contains("locked")
+            || recreated_while_held.body.contains("still being removed"),
+        "refusal while old on-disk store is held must explain the lock or pending removal: \
+         {} ({})",
+        recreated_while_held.status,
+        recreated_while_held.body
+    );
+    assert_eq!(
+        get_while_held.status,
+        StatusCode::NOT_FOUND,
+        "removed repository must stay 404 after a refused re-create: {}",
+        get_while_held.body
+    );
+    assert_eq!(
+        recreated.status,
+        StatusCode::CREATED,
+        "re-creating {repo_uri} after dropping the old store must succeed with 201: {} ({})",
+        recreated.status,
+        recreated.body
+    );
+    assert_eq!(
+        recreated_any.status,
+        StatusCode::OK,
+        "SPARQL query on re-created on-disk repository must answer 200: {}",
+        recreated_any.body
+    );
+    assert_eq!(
+        ask_boolean(&recreated_any),
+        "false",
+        "re-created on-disk repository must start without the removed repository's data"
+    );
+    assert_eq!(
+        recreated_size.status,
+        StatusCode::OK,
+        "size on re-created on-disk repository must answer 200: {}",
+        recreated_size.body
+    );
+    assert_eq!(
+        recreated_size.body.trim(),
+        "0",
+        "re-created on-disk repository must have 0 statements (asserted + inferred)"
     );
 }
