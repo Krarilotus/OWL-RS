@@ -895,11 +895,24 @@ impl StoreService {
         }
         drop(tx);
         // The kept shapes' constraints and the pinned queries parse as deep as the parser
-        // accepts: on a thread of the query stack, not the caller's (ADR-0012).
-        on_stack(|| {
-            service.refresh_kept_shapes(&service.engine.snapshot(), &StopSource::none());
-            service.pin_configured_queries()
-        })??;
+        // accepts: on a thread of the query stack, not the caller's (ADR-0012). With neither
+        // there is nothing to parse, and no thread is built for it.
+        let view = service.engine.snapshot();
+        if service.config().pinned_queries.is_empty() && !service.has_shapes_to_compile(&view) {
+            service.refresh_kept_shapes(&view, &StopSource::none());
+        } else {
+            drop(view);
+            // Shapes compile on one thread; a pinned query runs its parallel parts (a sort)
+            // across as many threads as the caller's pool has.
+            let width = match service.config().pinned_queries.is_empty() {
+                true => 1,
+                false => rayon::current_num_threads(),
+            };
+            on_stack(width, || {
+                service.refresh_kept_shapes(&service.engine.snapshot(), &StopSource::none());
+                service.pin_configured_queries()
+            })??;
+        }
         Ok(service)
     }
 
@@ -4366,19 +4379,21 @@ impl StoreService {
     }
 }
 
-/// `work` in a Rayon pool of its own, as wide as the caller's, whose threads have
+/// `work` in a Rayon pool of its own, `width` threads wide, whose threads have
 /// [`nrese_sparql_syntax::QUERY_STACK`]; it ends before this returns, and its panic is
 /// resumed here. `work`'s parallel work (a parallel sort) runs in that pool, never in the
 /// caller's. The pool is entered from a plain thread: entered from a worker of another
 /// pool, Rayon would wait by running that pool's queued jobs, which may need what the
 /// caller holds.
-fn on_stack<T: Send>(work: impl FnOnce() -> T + Send) -> std::io::Result<T> {
+fn on_stack<T: Send>(width: usize, work: impl FnOnce() -> T + Send) -> std::io::Result<T> {
     let pool = rayon::ThreadPoolBuilder::new()
-        .num_threads(rayon::current_num_threads())
+        .num_threads(width)
         .stack_size(nrese_sparql_syntax::QUERY_STACK)
         .thread_name(|_| "nrese-open".to_owned())
         .build()
         .map_err(std::io::Error::other)?;
+    #[cfg(test)]
+    hooks::OPEN_POOL_WIDTH.set(Some(pool.current_num_threads()));
     std::thread::scope(|scope| {
         let thread = std::thread::Builder::new()
             .name("nrese-open-wait".to_owned())
@@ -4643,6 +4658,9 @@ pub(crate) mod hooks {
 
     thread_local! {
         pub(crate) static PROGRAM_COMPILED: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+        /// The width of the query-stack pool an open built for its kept shapes and pinned
+        /// queries, as the built pool reports it.
+        pub(crate) static OPEN_POOL_WIDTH: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
         /// Supply a withheld view for a test after the committed base has been pinned.
         pub(crate) static QUERY_VIEW: RefCell<Option<QueryView>> = const { RefCell::new(None) };
         /// A bulk load holds the writer slot and is about to read its files.
@@ -6162,6 +6180,10 @@ mod certificate_lifecycle_tests;
 #[cfg(test)]
 #[path = "retired_rules_tests.rs"]
 mod retired_rules_tests;
+
+#[cfg(test)]
+#[path = "open_stack_tests.rs"]
+mod open_stack_tests;
 
 #[cfg(test)]
 #[path = "read_basis_tests.rs"]
