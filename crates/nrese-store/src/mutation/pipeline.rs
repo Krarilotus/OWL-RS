@@ -138,26 +138,26 @@ impl MutationPipeline {
     /// Arms a one-shot hold on this pipeline just before delta reasoning starts.
     #[cfg(any(test, feature = "fault-points"))]
     pub fn hold_before_delta_reasoning(&self) -> DeltaReasoningHold {
-        self.arm_hold(HoldPoint::BeforeDeltaReasoning)
+        self.arm_hold(HoldPoint::DeltaReasoning)
     }
 
     /// Arms a one-shot hold on this pipeline before the rule/QL rejection follow-up.
     #[cfg(any(test, feature = "fault-points"))]
     pub fn hold_before_rejection_followup(&self) -> DeltaReasoningHold {
-        self.arm_hold(HoldPoint::BeforeRejectionFollowup)
+        self.arm_hold(HoldPoint::RejectionFollowup)
     }
 
     /// Arms a one-shot hold on this pipeline after delta reasoning's retirement check and
     /// before the OWL 2 DL bounds and consistency gate.
     #[cfg(any(test, feature = "fault-points"))]
     pub fn hold_before_dl_gate(&self) -> DeltaReasoningHold {
-        self.arm_hold(HoldPoint::BeforeDlGate)
+        self.arm_hold(HoldPoint::DlGate)
     }
 
     /// Arms a one-shot hold on this pipeline just before the reasoned commit claim.
     #[cfg(any(test, feature = "fault-points"))]
     pub fn hold_before_commit_claim(&self) -> DeltaReasoningHold {
-        self.arm_hold(HoldPoint::BeforeCommitClaim)
+        self.arm_hold(HoldPoint::CommitClaim)
     }
 
     #[cfg(any(test, feature = "fault-points"))]
@@ -391,7 +391,7 @@ impl MutationPipeline {
                 crate::ConsistencyStatus::Consistent
             );
             #[cfg(any(test, feature = "fault-points"))]
-            self.wait_hold(HoldPoint::BeforeDeltaReasoning);
+            self.wait_hold(HoldPoint::DeltaReasoning);
             let (violations, mut materialisation, changed, literal_equality) =
                 crate::reasoning::apply_delta(
                     program,
@@ -495,7 +495,7 @@ impl MutationPipeline {
             };
             if rule_violation || ql_refusal.is_some() {
                 #[cfg(any(test, feature = "fault-points"))]
-                self.wait_hold(HoldPoint::BeforeRejectionFollowup);
+                self.wait_hold(HoldPoint::RejectionFollowup);
                 // A list that stopped at its budget before its first entry has none to
                 // explain; the change is rejected all the same. The operator's record
                 // holds the whole first violation, whoever committed.
@@ -632,7 +632,7 @@ impl MutationPipeline {
             ));
             // The owl2-dl mode: the state the commit leaves, under OWL 2 DL.
             #[cfg(any(test, feature = "fault-points"))]
-            self.wait_hold(HoldPoint::BeforeDlGate);
+            self.wait_hold(HoldPoint::DlGate);
             let dl = if self.store.dl().active() {
                 let mut bounds = crate::dl::bounds::prepare_with_memory(
                     &self.store,
@@ -709,7 +709,7 @@ impl MutationPipeline {
                 &memory,
             );
             #[cfg(any(test, feature = "fault-points"))]
-            self.wait_hold(HoldPoint::BeforeCommitClaim);
+            self.wait_hold(HoldPoint::CommitClaim);
             write_stop.begin_commit()?;
             // What the commit touched, for the support graph sets kept for readers under
             // graph access (only while there are any).
@@ -1055,13 +1055,14 @@ impl<'a> WriteStop<'a> {
 #[cfg(any(test, feature = "fault-points"))]
 const DELTA_HOLD_LIMIT: Duration = Duration::from_secs(60);
 
+/// A point where a test can hold a write, just before the step each variant names.
 #[cfg(any(test, feature = "fault-points"))]
 #[derive(Clone, Copy, Debug)]
 enum HoldPoint {
-    BeforeDeltaReasoning = 0,
-    BeforeRejectionFollowup = 1,
-    BeforeDlGate = 2,
-    BeforeCommitClaim = 3,
+    DeltaReasoning = 0,
+    RejectionFollowup = 1,
+    DlGate = 2,
+    CommitClaim = 3,
 }
 
 #[cfg(any(test, feature = "fault-points"))]
