@@ -74,7 +74,8 @@ fn resolves_to_default(path: &str) -> bool {
 /// in no known state, [`nrese_store::StoreService::unavailable`]), requests that resolve to
 /// it get 503; those for other repositories, the server's health, readiness, metrics and
 /// version, the repository lists, the access API and the console go on. One atomic load a
-/// request otherwise.
+/// request otherwise. Every answer to a requester the server can tell apart is private to
+/// it ([`private`]).
 async fn screen(
     axum::extract::State(state): axum::extract::State<AppState>,
     mut request: axum::extract::Request,
@@ -99,19 +100,39 @@ async fn screen(
             );
         }
     }
+    // Without authentication every requester is the same anonymous one, unless it names
+    // itself (a local login): its answers stay as they were, shareable.
+    let named = !matches!(state.policy().auth, crate::auth::AuthConfig::None)
+        || request
+            .headers()
+            .contains_key(axum::http::header::AUTHORIZATION);
     if state.default_unavailable().is_some() && resolves_to_default(request.uri().path()) {
-        return crate::error::ApiError::unavailable(format!(
+        let refused = crate::error::ApiError::unavailable(format!(
             "repository '{}' {}; the server's other repositories serve",
             crate::repositories::DEFAULT_REPOSITORY,
             crate::state::UNAVAILABLE_UNTIL_RESTART
-        ))
-        .into_response();
+        ));
+        return private(refused.into_response(), named);
     }
     let version = request.version();
     let head = request.method() == axum::http::Method::HEAD;
     let mut response = crate::http::answering(version, next.run(request)).await;
     if head {
         response.headers_mut().remove(crate::http::COMPLETENESS);
+    }
+    private(response, named)
+}
+
+/// `response`, for a `named` requester, marked so that no shared cache stores it and hands
+/// it to another (`Cache-Control: private`, RFC 9111 §5.2.2.7): what is read, and what is
+/// refused, depends on who asks. A directive its handler set (the console's files) is kept.
+fn private(mut response: axum::response::Response, named: bool) -> axum::response::Response {
+    let headers = response.headers_mut();
+    if named && !headers.contains_key(axum::http::header::CACHE_CONTROL) {
+        headers.insert(
+            axum::http::header::CACHE_CONTROL,
+            axum::http::HeaderValue::from_static("private"),
+        );
     }
     response
 }
@@ -237,6 +258,52 @@ mod tests {
         assert_eq!(trusted, StatusCode::OK);
         assert_eq!(other, StatusCode::UNAUTHORIZED);
         assert_eq!((other, document), (without, plain));
+    }
+
+    /// A directive the handler set (the console's files set one) is kept as it is; an answer
+    /// without one is `private` for a requester the server can tell apart, and gets none
+    /// otherwise.
+    #[test]
+    fn a_handlers_own_cache_directive_is_kept() {
+        use axum::http::{HeaderValue, header::CACHE_CONTROL};
+        let answer = |directive: Option<&'static str>| {
+            let mut response = axum::response::Response::new(Body::empty());
+            if let Some(directive) = directive {
+                let value = HeaderValue::from_static(directive);
+                response.headers_mut().insert(CACHE_CONTROL, value);
+            }
+            response
+        };
+        let told = |response: axum::response::Response| {
+            let directive = response.headers().get(CACHE_CONTROL);
+            directive.map(|value| value.to_str().unwrap().to_owned())
+        };
+        let asset = "public, max-age=31536000, immutable";
+        assert_eq!(
+            told(super::private(answer(Some(asset)), true)).as_deref(),
+            Some(asset)
+        );
+        assert_eq!(
+            told(super::private(answer(None), true)).as_deref(),
+            Some("private")
+        );
+        assert_eq!(told(super::private(answer(None), false)), None);
+    }
+
+    /// The 503 for a default repository in no known state, answered before the router, is
+    /// private to the requester like any answer to one the server can tell apart.
+    #[tokio::test]
+    async fn a_refusal_before_the_router_is_private_to_its_requester() {
+        let mut request = query(true);
+        request
+            .extensions_mut()
+            .insert(ConnectInfo(std::net::SocketAddr::from((TRUSTED, 4000))));
+        let response = server(true, mtls()).oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            response.headers().get(axum::http::header::CACHE_CONTROL),
+            Some(&axum::http::HeaderValue::from_static("private"))
+        );
     }
 
     /// What the framework answers on its own is a problem document with the request's id
