@@ -1192,9 +1192,10 @@ impl StoreService {
     /// registered made it ([`Self::use_reasoning_rules`]); with none ever registered (a
     /// library store), as its marker says, its label naming the marker's rules. Once rules
     /// have been registered, clearing them (`None`) vouches for nothing: any remaining stack
-    /// is read as stored and told `not-certified` until it is rebuilt or cleared. A reader of
-    /// some graphs who sees inferences is refused with no rules registered all the same: the
-    /// view of what its graphs support needs rules to be made at all.
+    /// is read as stored and told `not-certified` until the rules that made it are registered
+    /// again, or it is rebuilt or cleared. A reader of some graphs who sees inferences is
+    /// refused with no rules registered all the same: the view of what its graphs support
+    /// needs rules to be made at all.
     fn read_basis(
         &self,
         certificate: Option<Certificate>,
