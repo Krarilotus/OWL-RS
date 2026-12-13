@@ -2167,6 +2167,13 @@ impl StoreService {
         self.supports.set_generation(generation);
     }
 
+    /// Whether rules are registered now ([`Self::use_reasoning_rules`]). For tests: a write
+    /// path without a reasoner over such a store registers none.
+    #[doc(hidden)]
+    pub fn rules_registered(&self) -> bool {
+        self.supports.generation().rules.is_some()
+    }
+
     /// Switches the `owl2-dl` mode's work on or off ([`crate::dl`]): the mutation
     /// pipeline running the reasoner's `owl2-dl` mode registers it, and whether user rules
     /// run with it.
