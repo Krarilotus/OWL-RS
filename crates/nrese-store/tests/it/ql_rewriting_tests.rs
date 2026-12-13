@@ -3213,19 +3213,27 @@ fn rows_of(store: &StoreService, query: &str, scope: nrese_store::ReadScope) -> 
 /// `owl2-rl` with the QL rewriting, `complete` is the OWL 2 Direct Semantics'; Direct
 /// Semantics §2, annotations have no meaning; decided on 17 Nov): a read the
 /// rewriting answers that may return the rules' copy of an annotation statement is `unsound`,
-/// in its run, its EXPLAIN and its plan: `eq-rep-s`'s under `owl2-rl`. (Under `owl2-ql` no
-/// rule reads an annotation, so `prp-spo1` makes no such copy:
-/// `ql_consistency_tests::no_owl2_ql_rule_reads_an_annotation_as_an_axiom`.)
+/// in its run, its EXPLAIN and its plan: `eq-rep-s`'s under `owl2-rl`, `prp-spo1`'s under
+/// `owl2-ql`.
 #[test]
 fn a_rewritten_read_that_may_return_a_copied_annotation_is_unsound() {
     let mut wrong = Vec::new();
-    for (ruleset, ql, data, query, copy) in [(
-        Ruleset::Owl2Rl,
-        QlRewritingMode::On,
-        EQUAL,
-        "SELECT ?s ?o { ?s :note ?o }",
-        "y",
-    )] {
+    for (ruleset, ql, data, query, copy) in [
+        (
+            Ruleset::Owl2Rl,
+            QlRewritingMode::On,
+            EQUAL,
+            "SELECT ?s ?o { ?s :note ?o }",
+            "y",
+        ),
+        (
+            Ruleset::Owl2Ql,
+            QlRewritingMode::Auto,
+            SUB,
+            "SELECT ?s ?o { ?s :super ?o }",
+            "x",
+        ),
+    ] {
         let store = annotation_store(ruleset, ql, data);
         let rows = rows_of(&store, query, nrese_store::ReadScope::All);
         let copied = rows.iter().any(|r| r.contains(&format!("<{E}{copy}>")));
@@ -3379,9 +3387,11 @@ fn the_same_readers_class_read_stays_complete() {
     assert_eq!(status_class(&status), "complete", "status: {status}");
 }
 
-/// Spec (graph scope and completeness): an OWL 2 QL read by support with a restricted
-/// grant can miss a membership. Every published status withholds completeness for that
-/// grant, independent of the hidden declaration. A grant to read every graph keeps it.
+/// Spec (graph scope and completeness; the `owl2-ql` rules read an annotation property's
+/// domain as any property's, so `:alice a :Doc` is an answer to every reader, whether or not a
+/// hidden graph declares `:note` an annotation property): an OWL 2 QL read by support with a
+/// restricted grant can miss a membership. Every published status withholds completeness for
+/// that grant, independent of the hidden declaration. A grant to read every graph keeps it.
 #[test]
 fn ql_completeness_for_a_reader_by_support_depends_on_the_grant() {
     use nrese_reasoner::{ReasonerConfig, ReasonerService, ReasoningMode};
@@ -3439,7 +3449,10 @@ fn ql_completeness_for_a_reader_by_support_depends_on_the_grant() {
             assert!(store.query_cache_stats().hits > hits, "{reader}: cache hit");
             for result in [&cold, &warm] {
                 let json: serde_json::Value = serde_json::from_slice(&result.payload).unwrap();
-                assert_eq!(json["boolean"], !hidden, "{reader}: ASK answer");
+                assert_eq!(
+                    json["boolean"], true,
+                    "{reader}, hidden={hidden}: ASK answer"
+                );
             }
             let prepared = store.prepare_query(&request).unwrap();
             let plan = store.plan_query(&prepared, &token).unwrap();

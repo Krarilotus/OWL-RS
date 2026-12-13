@@ -53,11 +53,9 @@ fn snapshot_and_cold_commit_ground_the_same_program() {
     let base = tx.base();
     let adapter = EngineBase::new(&tx, program.axioms());
     let schema = program.schema_for(base);
-    let rules = program.rules_for(base);
     let cold = delta::program(
         &adapter,
         delta::Rules {
-            rules: &rules,
             schema: &schema,
             ..program.rules()
         },

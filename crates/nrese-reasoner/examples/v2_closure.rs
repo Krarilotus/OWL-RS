@@ -75,7 +75,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     facts.sort_unstable();
     facts.dedup();
     let load = started.elapsed();
-    let rules = ruleset.rules_for(&mut vocabulary, &facts)?;
+    let rules = ruleset.rules(&mut vocabulary)?;
     let started = Instant::now();
     let (derived, violations, diagnostics, rounds) = if naive {
         let closure = materialise(&facts, &rules, lists.as_ref());

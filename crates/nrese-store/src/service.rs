@@ -3128,8 +3128,6 @@ impl StoreService {
         let mut tx = self
             .engine
             .speculative_over(&base, std::sync::Arc::clone(&budget))?;
-        #[cfg(test)]
-        hooks::run(&hooks::AFTER_PENDING_BASE);
         let context = self.update_context(memory.clone(), cancellation);
         let requester = crate::Requester::new(scope.clone(), crate::WriteScope::All);
         crate::statements::apply_statements(
@@ -3142,8 +3140,6 @@ impl StoreService {
             },
         )
         .map_err(crate::StoreError::refusal_within)?;
-        let rules = generation.and_then(|generation| generation.rules.clone());
-        self.rebuild_pending_declarations(&mut tx, rules, &budget, cancellation)?;
         let cancelled = || cancellation.is_cancelled();
         let keeps_record = self.dl().bounds.keeps_record(&tx, &cancelled);
         // A stop inside the check answers "don't keep" for this request alone: it ends
@@ -3174,48 +3170,6 @@ impl StoreService {
         read(&view, keeps_record)
     }
 
-    /// A pending change that changes the set of annotation properties rebuilds `tx`'s
-    /// inferred stack over its pending state using the rules published with its base.
-    /// Other pending changes read the committed inferred stack until commit.
-    fn rebuild_pending_declarations(
-        &self,
-        tx: &mut nrese_engine::PrivateTransaction<'_>,
-        rules: Option<nrese_reasoner::RuleProgram>,
-        budget: &std::sync::Arc<nrese_exec::Budget>,
-        cancellation: &CancellationToken,
-    ) -> StoreResult<()> {
-        use crate::reasoning::Program;
-        let Some(rules) = rules else {
-            return Ok(());
-        };
-        let changes = tx.inserted().chain(tx.deleted());
-        if !Program::touches_a_declaration(&|term| tx.lookup(term), changes) {
-            return Ok(());
-        }
-        let pending = tx.pending_snapshot_within(budget)?;
-        let program = self.bound_program(&pending, rules)?;
-        if !program.annotation_set_changed(tx.base(), &pending) {
-            return Ok(());
-        }
-        let program = (program.by_representatives(self.config.equality_by_representatives))
-            .storing_representatives(self.config.equality_compact);
-        let memory = self.memory_stop();
-        let stop = || cancellation.is_cancelled() || memory.exceeded();
-        let room = || memory.room();
-        let operation = nrese_reasoner::eval::OperationStop::new(&stop).within(&room);
-        let cancelled = || nrese_sparql::QueryEvaluationError::Cancelled.into();
-        let mut closure =
-            crate::reasoning::materialise_with(&program, &pending, &operation, budget)
-                .map_err(|interrupted| memory.error(interrupted).unwrap_or_else(cancelled))?;
-        nrese_reasoner::engine::install_closure(&pending, &mut closure.inferred, |fact, add| {
-            match add {
-                true => tx.insert_inferred(fact),
-                false => tx.remove_inferred(fact),
-            }
-        });
-        Ok(())
-    }
-
     /// [`run_query`](Self::run_query) on the data as `pending` would leave it.
     pub fn run_query_pending(
         &self,
@@ -3230,9 +3184,8 @@ impl StoreService {
     /// [`Self::run_query_pending`], handing `report` the answers' status as
     /// [`Self::run_query_reporting`] does. A transaction reads the latest revision: with
     /// no operations pending, exactly as a query outside it (under `owl2-dl`, through that
-    /// revision's bounds). Pending operations aren't reasoned over until the commit (but for
-    /// a change of the declarations the rules read, `Self::rebuild_pending_declarations`):
-    /// the status says so, sound only, and not sound where they may delete statements whose
+    /// revision's bounds). Pending operations aren't reasoned over until the commit: the
+    /// status says so, sound only, and not sound where they may delete statements whose
     /// inferences remain.
     pub fn run_query_pending_reporting(
         &self,
@@ -4688,8 +4641,6 @@ pub(crate) mod hooks {
         pub(crate) static BEFORE_REVALIDATION: Hook = const { RefCell::new(None) };
         /// A registration has prepared a new rule generation and is about to publish it.
         pub(crate) static AFTER_RULES_REGISTERED: Hook = const { RefCell::new(None) };
-        /// A pending read has pinned its base and will rebuild declarations under that program.
-        pub(crate) static AFTER_PENDING_BASE: Hook = const { RefCell::new(None) };
         pub(crate) static AFTER_SHACL_PENDING: Hook = const { RefCell::new(None) };
     }
 

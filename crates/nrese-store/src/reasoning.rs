@@ -186,7 +186,7 @@ impl MaterialisationReport {
 /// installed a rebuilt closure over a state assessed consistent (`base_consistent`), the
 /// rebuild's own violations judge the change alone: the delta reads less than the rebuilt
 /// state holds. Otherwise maintenance's report of the violations the change introduced stands,
-/// as before: the delta's, or, for a redeclaration or a change to the hidden classes, a
+/// as before: the delta's, or, for a change to the hidden classes, a
 /// comparison of the rebuilds before and after the change.
 pub(crate) fn apply_delta(
     program: &Program,

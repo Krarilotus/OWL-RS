@@ -21,7 +21,7 @@
 //! | `rdfs-full` | every RDFS entailment rule (RDF 1.1 Semantics §9.2) and the finite RDF and RDFS axiomatic triples |
 //! | `rdfs-plus` | `rdfs` with equality, inverse, symmetric, transitive, functional and inverse functional properties, equivalent classes and properties |
 //! | `owl-horst` | `rdfs-plus` with `hasValue`, `someValuesFrom` and `allValuesFrom` (ter Horst's pD*) |
-//! | `owl2-ql` | what OWL 2 QL axioms entail without inventing individuals: hierarchies, domains, ranges, inverses, reflexive properties and `someValuesFrom owl:Thing`; the built-in rules skip annotation assertions, an annotation property's domain or range, and sub-property axioms with one at either end (Direct Semantics §1; `guard_annotation_readings`); user rules on top are left as written |
+//! | `owl2-ql` | what OWL 2 QL axioms entail without inventing individuals: hierarchies, domains, ranges, inverses, reflexive properties and `someValuesFrom owl:Thing`; like `owl2-rl`, its rules read every property's domain, range and sub-property statements, an annotation property's too |
 //! | `owl2-rl` | the OWL 2 RL/RDF rules |
 //!
 //! Every ruleset is validated by the tests: it parses, every rule is safe, and the
@@ -30,10 +30,8 @@
 use std::sync::OnceLock;
 
 use super::ir::{
-    AnnotationIds, Atom, Guard, ParseError, Rule, RuleSource, Term, Triple, Vocabulary,
-    parse_rules, parse_sources, rule_sources,
+    ParseError, Rule, RuleSource, Vocabulary, parse_rules, parse_sources, rule_sources,
 };
-use crate::vocabulary::LocalVocabulary;
 
 /// The named rulesets.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -70,7 +68,8 @@ pub const ALL: [Ruleset; 6] = [
 /// - A [`SemanticPart`] covers what only some user rulesets use. A user ruleset's
 ///   fingerprint feeds the version of each part its validating compile reports using
 ///   ([`crate::RuleProgram::fingerprint`]), so bumping a part rebuilds only those stores.
-///   A built-in ruleset's fingerprint feeds the parts its compile uses ([`Ruleset::parts`]).
+///   A built-in `owl2-ql` program with its closure denials feeds
+///   [`SemanticPart::ClosureDenials`].
 ///   A new part starts at 1.
 ///
 /// The fingerprint also covers the rule text and the relations a GraphDB ruleset's contexts
@@ -109,7 +108,9 @@ pub const ALL: [Ruleset; 6] = [
 /// version 9 verdict is rechecked once.
 pub const SEMANTICS_VERSION: u32 = 10;
 
-/// A part of the evaluation semantics only some rulesets use ([`SEMANTICS_VERSION`]).
+/// A part of the evaluation semantics only some rulesets use ([`SEMANTICS_VERSION`]). A
+/// retired part's name isn't used again: `annotation-readings` (`owl2-ql`, 21 Nov to
+/// 12 Dec 2026).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SemanticPart {
     /// Rules with guards, run over representatives of `owl:sameAs` classes. 1 (26 Oct 2026):
@@ -120,12 +121,8 @@ pub enum SemanticPart {
     /// 2026): the equality module stands in for the rules that say what those say, whatever
     /// their names (`equality_rules`), not for the rules so named.
     EqualityRules,
-    /// A built-in ruleset's rules guarded at compile against what the OWL reader reads as an
-    /// annotation (`guard_annotation_readings`); its fingerprint feeds this part
-    /// ([`Ruleset::parts`]). 1 (21 Nov 2026): `owl2-ql`'s rules no longer read an annotation
-    /// property's assertions, domains, ranges or sub-properties, so its stores rebuild once.
-    AnnotationReadings,
-    /// OWL 2 QL's closure checks when full consistency assessment is off.
+    /// OWL 2 QL's closure checks (prp-asyp, prp-irp, prp-pdw, cls-nothing2, cax-dw), which
+    /// a store adds to `owl2-ql`'s rules with either consistency setting.
     ClosureDenials,
 }
 
@@ -135,7 +132,6 @@ impl SemanticPart {
         match self {
             Self::GuardsOverClasses => ("guards-over-classes", 1),
             Self::EqualityRules => ("equality-rules", 1),
-            Self::AnnotationReadings => ("annotation-readings", 1),
             Self::ClosureDenials => ("closure-denials", 1),
         }
     }
@@ -143,8 +139,8 @@ impl SemanticPart {
 
 impl Ruleset {
     /// Identifies what this ruleset derives: FNV-1a over [`SEMANTICS_VERSION`], the name,
-    /// the rule text, the name and text of every OWL 2 RL rule it adds, its axioms, and the
-    /// versions of the semantic parts its compile uses ([`Self::parts`]) (the bodies it
+    /// the rule text, the name and text of every OWL 2 RL rule it adds and its axioms (the
+    /// bodies it
     /// compiles, so editing one changes the fingerprint of every ruleset using it: the
     /// review of 3 October 2026, C6). Stable across builds and platforms (no std hasher,
     /// which may change).
@@ -180,21 +176,12 @@ impl Ruleset {
             feed(rule.source.as_bytes());
         }
         feed(self.axioms().as_bytes());
-        let denials = closure_denials.then_some(SemanticPart::ClosureDenials);
-        for part in self.parts().iter().copied().chain(denials) {
-            let (name, version) = part.version();
+        if closure_denials {
+            let (name, version) = SemanticPart::ClosureDenials.version();
             feed(name.as_bytes());
             feed(&version.to_le_bytes());
         }
         hash
-    }
-
-    /// The semantic parts the ruleset's compile uses beyond its text ([`SemanticPart`]).
-    pub fn parts(self) -> &'static [SemanticPart] {
-        match self {
-            Self::Owl2Ql => &[SemanticPart::AnnotationReadings],
-            _ => &[],
-        }
     }
 
     pub fn name(self) -> &'static str {
@@ -261,8 +248,7 @@ impl Ruleset {
             .map_or(self == Self::Owl2Rl, |rules| rules.contains(&"eq-rep-s"))
     }
 
-    /// Compiles the rule templates. For evaluation over facts in a local vocabulary, use
-    /// [`Self::rules_for`] to bind any guards that read the asserted annotation properties.
+    /// Compiles the rule templates.
     pub fn rules(self, vocabulary: &mut impl Vocabulary) -> Result<Vec<Rule>, ParseError> {
         self.rules_with_denials(vocabulary, false)
     }
@@ -277,38 +263,9 @@ impl Ruleset {
             self.added_rules(closure_denials),
             vocabulary,
         )?);
-        if self.parts().contains(&SemanticPart::AnnotationReadings) {
-            guard_annotation_readings(&mut rules, vocabulary);
-        }
-        Ok(rules)
-    }
-
-    /// The rules for one evaluation of `asserted`, using that state's annotation properties.
-    /// The triples must use `vocabulary`'s ids.
-    pub fn rules_for(
-        self,
-        vocabulary: &mut LocalVocabulary,
-        asserted: &[Triple],
-    ) -> Result<Vec<Rule>, ParseError> {
-        let mut rules = self.rules(vocabulary)?;
-        if self.parts().contains(&SemanticPart::AnnotationReadings) {
-            use nrese_owl::mapping::AnnotationProperties;
-            let mut properties = AnnotationProperties::new(&mut |iri| Some(vocabulary.iri(iri)));
-            for &fact in asserted {
-                if !properties.declares(fact) {
-                    continue;
-                }
-                let iri = vocabulary
-                    .text(fact[0])
-                    .strip_prefix('<')
-                    .and_then(|s| s.strip_suffix('>'));
-                properties.read(fact, iri.is_some_and(nrese_owl::may_name_annotation));
-            }
-            bind_annotations(
-                &mut rules,
-                &AnnotationIds::new(properties.properties().collect()),
-            );
-        }
+        // `owl2-ql` reads an annotation property's domain, range and sub-property statements
+        // as v1.5.0 did: reading them as OWL 2 does depends on declarations in every graph,
+        // so it let a user restricted to some graphs learn what the others declare.
         Ok(rules)
     }
 
@@ -346,51 +303,6 @@ impl Ruleset {
             );
         }
         Ok(out)
-    }
-}
-
-/// Gives each annotation guard the set read from this evaluation's asserted state.
-pub(crate) fn bind_annotations(rules: &mut [Rule], set: &AnnotationIds) {
-    for rule in rules {
-        for guard in &mut rule.guards {
-            if let Guard::NotAnnotation(_, ids) = guard {
-                *ids = set.clone();
-            }
-        }
-    }
-}
-
-/// Guards `rules` against what the OWL reader reads as an annotation: annotations "have no
-/// semantic meaning in OWL 2" (Direct Semantics §1), so no rule may consume one. Each variable
-/// in a body position the reader reads as an annotation when it names an annotation property
-/// gets one [`Guard::NotAnnotation`] (filled with the data's set per run, `engine::Program`):
-/// 1. the predicate of any atom, `(?x ?p ?y)`: an annotation assertion;
-/// 2. the subject of an `rdfs:domain` or `rdfs:range` atom: an annotation axiom;
-/// 3. either end of an `rdfs:subPropertyOf` atom: an annotation axiom.
-///
-/// Constants aren't guarded. Applied to a built-in ruleset's own rules at their compile
-/// ([`SemanticPart::AnnotationReadings`]); a user's rules on top keep what they wrote.
-fn guard_annotation_readings(rules: &mut [Rule], vocabulary: &mut impl Vocabulary) {
-    let rdfs = |local: &str| format!("{}{local}", super::ir::RDFS);
-    let [domain, range, sub] =
-        ["domain", "range", "subPropertyOf"].map(|local| Term::Const(vocabulary.iri(&rdfs(local))));
-    for rule in rules {
-        let mut read = Vec::new();
-        for &Atom([s, p, o]) in &rule.body {
-            read.push(p);
-            if p == domain || p == range {
-                read.push(s);
-            } else if p == sub {
-                read.extend([s, o]);
-            }
-        }
-        for term in read {
-            let guarded = |g: &Guard| matches!(g, Guard::NotAnnotation(t, _) if *t == term);
-            if matches!(term, Term::Var(_)) && !rule.guards.iter().any(guarded) {
-                rule.guards
-                    .push(Guard::NotAnnotation(term, AnnotationIds::default()));
-            }
-        }
     }
 }
 
@@ -695,37 +607,6 @@ scm-avf2: (?c1 owl:allValuesFrom ?y), (?c1 owl:onProperty ?p1), (?c2 owl:allValu
 
 #[cfg(test)]
 mod tests {
-    /// Spec (OWL 2 Direct Semantics §1): a declared annotation property's domain entails no
-    /// membership. The local evaluation of the same facts without that declaration reads it
-    /// as an object-property domain and derives the membership.
-    #[test]
-    fn a_local_ql_evaluation_reads_the_annotation_declarations_of_its_state() {
-        use super::{LocalVocabulary, Ruleset, Vocabulary};
-        use crate::batch::{Schema, materialise};
-
-        let mut vocabulary = LocalVocabulary::default();
-        let [note, doc, alice, bob] = ["note", "Doc", "alice", "bob"]
-            .map(|name| vocabulary.iri(&format!("http://example.com/{name}")));
-        let domain = vocabulary.iri("http://www.w3.org/2000/01/rdf-schema#domain");
-        let rdf_type = vocabulary.iri("http://www.w3.org/1999/02/22-rdf-syntax-ns#type");
-        let annotation = vocabulary.iri("http://www.w3.org/2002/07/owl#AnnotationProperty");
-        let schema = Schema::owl(&mut vocabulary);
-        let asserted = [
-            [note, domain, doc],
-            [alice, note, bob],
-            [note, rdf_type, annotation],
-        ];
-        for (facts, expected) in [(&asserted[..2], true), (&asserted[..], false)] {
-            let rules = Ruleset::Owl2Ql.rules_for(&mut vocabulary, facts).unwrap();
-            let result = materialise(facts, &rules, None, &schema);
-            assert_eq!(
-                result.derived.contains(&[alice, rdf_type, doc]),
-                expected,
-                "the declaration controls the domain inference"
-            );
-        }
-    }
-
     use super::*;
 
     #[test]
@@ -785,9 +666,8 @@ mod tests {
     }
 
     /// A ruleset's fingerprint is FNV-1a (64-bit) over the semantics version, its name, its
-    /// text, the name and text of each OWL 2 RL rule it adds, its axioms, and the name and
-    /// version of each semantic part its compile uses, in that order: the value stored
-    /// reasoning states carry, whether computed now or remembered.
+    /// text, the name and text of each OWL 2 RL rule it adds, and its axioms, in that order:
+    /// the value stored reasoning states carry, whether computed now or remembered.
     #[test]
     fn every_fingerprint_is_the_fnv1a_of_its_parts() {
         fn fnv1a(parts: &[&[u8]]) -> u64 {
@@ -810,14 +690,6 @@ mod tests {
                 parts.push(rule.source.as_bytes());
             }
             parts.push(ruleset.axioms().as_bytes());
-            // The parts' versions, little-endian, as `SEMANTICS_VERSION`'s.
-            let versions: Vec<(&str, [u8; 4])> = (ruleset.parts().iter())
-                .map(|part| (part.version().0, part.version().1.to_le_bytes()))
-                .collect();
-            for (name, version) in &versions {
-                parts.push(name.as_bytes());
-                parts.push(version);
-            }
             // Asked twice: the remembered value is the computed one.
             for _ in 0..2 {
                 assert_eq!(ruleset.fingerprint(), fnv1a(&parts), "{}", ruleset.name());
@@ -825,14 +697,16 @@ mod tests {
         }
     }
 
-    /// Spec (reasoning-semantics.md, "Freshness"): both fingerprints include the
-    /// semantics version. Only `owl2-ql` includes the annotation-reading version.
-    /// Pin both fingerprints so a change to the rule text or either version is visible.
+    /// Spec (reasoning-semantics.md, "Freshness": a build that changes what a ruleset derives
+    /// rebuilds its stores once): both fingerprints include the semantics version. `owl2-ql`'s
+    /// no longer includes the annotation-reading part, whose build's value was
+    /// `9df9bb4fb7867e15`, so its stores rebuild once. Pin both fingerprints so a change to the
+    /// rule text or either version is visible.
     #[test]
-    fn fingerprints_include_the_list_version_and_the_ql_annotation_part() {
+    fn fingerprints_include_the_list_version() {
         let [ql, rl] =
             [Ruleset::Owl2Ql, Ruleset::Owl2Rl].map(|r| format!("{:016x}", r.fingerprint()));
-        assert_eq!(ql, "9df9bb4fb7867e15");
+        assert_eq!(ql, "349cb9548e228fcf");
         assert_eq!(rl, "b15897ac165ac0c1");
     }
 }

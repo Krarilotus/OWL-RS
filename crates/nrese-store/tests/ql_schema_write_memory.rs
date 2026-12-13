@@ -90,7 +90,8 @@ fn a_harmless_declaration_does_not_reject_old_clashes() {
         .unwrap();
     let before = store.rematerialise(program).unwrap();
     assert!(store.is_quarantined());
-    assert_eq!(before.violations, 0);
+    // The closure's checks run beside the assessment and find each self-edge too.
+    assert_eq!(before.violations, clashes);
     assert_eq!(
         store.consistency(),
         ConsistencyStatus::Inconsistent {

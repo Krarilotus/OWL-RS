@@ -511,9 +511,6 @@ impl MutationPipeline {
                         (Some(RejectKind::Inconsistent), _, _) => {
                             "the asserted data are inconsistent under OWL 2 QL".to_owned()
                         }
-                        (Some(RejectKind::RulePolicy), _, _) => {
-                            format!("mutation violates {count} user rule check(s)")
-                        }
                         (
                             Some(RejectKind::Undecided(super::UndecidedCause::IndeterminateRepair)),
                             _,

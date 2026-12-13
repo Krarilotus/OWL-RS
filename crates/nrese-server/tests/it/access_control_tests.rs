@@ -1458,3 +1458,257 @@ async fn a_reader_of_every_graph_is_answered_as_recorded() -> Result<(), Box<dyn
     assert!(thin.is_empty(), "large results in one frame: {thin:?}");
     Ok(())
 }
+
+const ANNOTATION_PREFIXES: &str = "PREFIX : <http://example.com/> \
+     PREFIX owl: <http://www.w3.org/2002/07/owl#> \
+     PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#> \
+     PREFIX xsd: <http://www.w3.org/2001/XMLSchema#> ";
+
+/// The declaration a graph the writer can't read may hold.
+const HIDDEN_DECLARATION: &str = ":note a owl:AnnotationProperty .";
+
+/// Each negative construct the `owl2-ql` closure's five checks state (`cax-dw`, `cls-nothing2`,
+/// `prp-irp`, `prp-asyp`, `prp-pdw`, and the ranged datatype check beside them), and each the
+/// OWL 2 QL consistency assessment states beyond them (a complement, n-ary disjointness of
+/// classes and of properties, disjoint data properties, a clash through a sub-property), each
+/// reached only through `:note`: its name, what `g/open` holds, and the write into `g/open`.
+/// (A data case declares `:note` a data property in `g/open`, so its setup is decided.)
+/// Read as any property's, as the `owl2-ql` rules read it, `:note` makes each write clash.
+const THROUGH_AN_ANNOTATION: [(&str, &str, &str); 12] = [
+    (
+        "disjoint classes, by its domain",
+        ":Doc owl:disjointWith :Person . :note rdfs:domain :Doc . :alice a :Person .",
+        ":alice :note :bob .",
+    ),
+    (
+        "disjoint classes, by its range",
+        ":Doc owl:disjointWith :Person . :note rdfs:range :Doc . :bob a :Person .",
+        ":alice :note :bob .",
+    ),
+    (
+        "owl:Nothing, by its domain",
+        ":note rdfs:domain owl:Nothing .",
+        ":alice :note :bob .",
+    ),
+    (
+        "irreflexive",
+        ":note a owl:IrreflexiveProperty .",
+        ":alice :note :alice .",
+    ),
+    (
+        "asymmetric",
+        ":note a owl:AsymmetricProperty . :bob :note :alice .",
+        ":alice :note :bob .",
+    ),
+    (
+        "disjoint object properties",
+        ":note owl:propertyDisjointWith :q . :alice :q :bob .",
+        ":alice :note :bob .",
+    ),
+    (
+        "a datatype range",
+        ":note a owl:DatatypeProperty ; rdfs:range xsd:integer .",
+        ":alice :note \"x\" .",
+    ),
+    (
+        "a complement, by its domain",
+        ":Doc rdfs:subClassOf [ owl:complementOf :Person ] . :note rdfs:domain :Doc . \
+         :alice a :Person .",
+        ":alice :note :bob .",
+    ),
+    (
+        "three disjoint classes, by its domain",
+        "[] a owl:AllDisjointClasses ; owl:members ( :Doc :Person :Other ) . \
+         :note rdfs:domain :Doc . :alice a :Person .",
+        ":alice :note :bob .",
+    ),
+    (
+        "three disjoint object properties",
+        "[] a owl:AllDisjointProperties ; owl:members ( :note :q :r ) . :alice :q :bob .",
+        ":alice :note :bob .",
+    ),
+    (
+        "disjoint data properties",
+        ":note a owl:DatatypeProperty ; owl:propertyDisjointWith :d . :d a owl:DatatypeProperty . \
+         :alice :d \"v\" .",
+        ":alice :note \"v\" .",
+    ),
+    (
+        "a complement, through a sub-property's domain",
+        ":note rdfs:subPropertyOf :p . :p rdfs:domain :Doc . \
+         :Doc rdfs:subClassOf [ owl:complementOf :Person ] . :alice a :Person .",
+        ":alice :note :bob .",
+    ),
+];
+
+/// The store settings the paired cases run under: the check off, and on under either
+/// `gates.undecided` policy.
+fn annotation_settings() -> [(nrese_store::QlConsistency, nrese_store::UndecidedPolicy); 3] {
+    use nrese_store::{QlConsistency, UndecidedPolicy};
+    [
+        (QlConsistency::Off, UndecidedPolicy::Mark),
+        (QlConsistency::On, UndecidedPolicy::Mark),
+        (QlConsistency::On, UndecidedPolicy::Refuse),
+    ]
+}
+
+/// Spec (reasoning-semantics.md, "Consistency" and the `owl2-ql` row: the rules, and the OWL 2
+/// QL consistency assessment with them, read an annotation property's statements as any
+/// property's, so a declaration in a graph a writer can't read decides none of its writes). A
+/// writer that reads and writes only `g/open` writes each of [`THROUGH_AN_ANNOTATION`]'s facts
+/// there: under each of [`annotation_settings`] it gets the same response (but for its request
+/// id) whether or not `g/secret` declares `:note` an annotation property. With the check on, every
+/// such write is refused, as each clashes; with it off, the closure's checks refuse the five
+/// they state.
+#[tokio::test]
+async fn a_hidden_annotation_declaration_doesnt_decide_a_restricted_write_under_owl2_ql()
+-> Result<(), Box<dyn std::error::Error>> {
+    const POLICY: &str = r#"
+default = "deny"
+inferred = "supported"
+
+[[role]]
+name = "editor"
+read = ["http://example.com/g/open"]
+write = ["http://example.com/g/open"]
+default_graph = "read"
+"#;
+    let open =
+        |data: &str| format!("INSERT DATA {{ GRAPH <http://example.com/g/open> {{ {data} }} }}");
+    let secret =
+        format!("INSERT DATA {{ GRAPH <http://example.com/g/secret> {{ {HIDDEN_DECLARATION} }} }}");
+    let mut wrong = Vec::new();
+    for (setting, undecided) in annotation_settings() {
+        for (case, data, write) in THROUGH_AN_ANNOTATION {
+            let mut responses = Vec::new();
+            for hidden in [false, true] {
+                let app = test_app_with_store_config(
+                    StoreConfig {
+                        gates_undecided: undecided,
+                        ..StoreConfig::default().with_ql_consistency(setting)
+                    },
+                    policy_of(POLICY)?,
+                    ReasonerConfig::for_mode(ReasoningMode::Owl2Ql),
+                )?;
+                for setup in [Some(open(data)), hidden.then(|| secret.clone())]
+                    .into_iter()
+                    .flatten()
+                {
+                    let status = update(
+                        &app,
+                        &["nrese.admin"],
+                        &format!("{ANNOTATION_PREFIXES}{setup}"),
+                    )
+                    .await?;
+                    assert_eq!(status, StatusCode::NO_CONTENT, "{case}: setup {setup}");
+                }
+                let (status, body) = send(
+                    &app,
+                    &["editor"],
+                    Method::POST,
+                    "/dataset/update",
+                    Some("application/sparql-update"),
+                    &format!("{ANNOTATION_PREFIXES}{}", open(write)),
+                )
+                .await?;
+                // The request id is new per request; the rest is what the writer is told.
+                let mut told: serde_json::Value = serde_json::from_str(&body).unwrap_or_default();
+                if let Some(problem) = told.as_object_mut() {
+                    problem.remove("request_id");
+                }
+                if setting == nrese_store::QlConsistency::On && status != StatusCode::BAD_REQUEST {
+                    wrong.push(format!(
+                        "{setting:?}, {undecided:?}, {case}, declared in secret {hidden}: {status} {body}"
+                    ));
+                }
+                responses.push((status, told));
+            }
+            if responses[0] != responses[1] {
+                wrong.push(format!(
+                    "{setting:?}, {undecided:?}, {case}: told {responses:?}"
+                ));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+    Ok(())
+}
+
+/// Spec (reasoning-semantics.md, "Consistency": a published store's verdict and hold, and what
+/// `/readyz` tells, follow the assessment with the check on; the assessment reads an annotation
+/// property's statements as any property's). Each of [`THROUGH_AN_ANNOTATION`]'s data and
+/// facts, loaded past the commit gates into `g/open` of an on-disk `owl2-ql` store and rebuilt,
+/// then reopened by a server, gives the same consistency verdict and hold after the rebuild, and
+/// the same `/readyz` after the reopen, whether or not `g/secret` declares `:note` an annotation
+/// property, under each of [`annotation_settings`].
+#[tokio::test]
+async fn a_hidden_annotation_declaration_doesnt_decide_a_rebuilt_or_reopened_stores_verdict()
+-> Result<(), Box<dyn std::error::Error>> {
+    let mut wrong = Vec::new();
+    for (setting, undecided) in annotation_settings() {
+        let config = |dir: &std::path::Path| StoreConfig {
+            gates_undecided: undecided,
+            ..StoreConfig::on_disk(dir).with_ql_consistency(setting)
+        };
+        for (case, data, write) in THROUGH_AN_ANNOTATION {
+            let mut observed = Vec::new();
+            for hidden in [false, true] {
+                let dir = tempfile::tempdir()?;
+                let trig = dir.path().join("data.trig");
+                let secret = if hidden {
+                    format!("<http://example.com/g/secret> {{ {HIDDEN_DECLARATION} }}")
+                } else {
+                    String::new()
+                };
+                std::fs::write(
+                    &trig,
+                    format!(
+                        "@prefix : <http://example.com/> . \
+                         @prefix owl: <http://www.w3.org/2002/07/owl#> . \
+                         @prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> . \
+                         @prefix xsd: <http://www.w3.org/2001/XMLSchema#> .\n\
+                         <http://example.com/g/open> {{ {data} {write} }}\n{secret}\n"
+                    ),
+                )?;
+                let store_dir = dir.path().join("store");
+                let owl2_ql = || ReasonerConfig::for_mode(ReasoningMode::Owl2Ql);
+                let (loaded, rebuilt) = {
+                    let state = test_state_with_store_config(
+                        config(&store_dir),
+                        policy_of("default = \"deny\"\n")?,
+                        owl2_ql(),
+                    )?;
+                    let store = state.store();
+                    store.bulk_load(&nrese_store::BulkLoadRequest {
+                        files: vec![trig],
+                        replace: false,
+                        graph: nrese_store::GraphTarget::DefaultGraph,
+                        invalid: None,
+                    })?;
+                    let loaded = (store.consistency().as_str(), store.is_quarantined());
+                    store.rematerialise(nrese_reasoner::rulesets::Ruleset::Owl2Ql)?;
+                    (
+                        loaded,
+                        (store.consistency().as_str(), store.is_quarantined()),
+                    )
+                };
+                let app = test_app_with_store_config(
+                    config(&store_dir),
+                    policy_of("default = \"deny\"\n")?,
+                    owl2_ql(),
+                )?;
+                let response = app
+                    .clone()
+                    .oneshot(Request::builder().uri("/readyz").body(Body::empty())?)
+                    .await?;
+                let reopened = (response.status(), body_text(response).await?);
+                observed.push((loaded, rebuilt, reopened));
+            }
+            if observed[0] != observed[1] {
+                wrong.push(format!("{setting:?}, {undecided:?}, {case}: {observed:?}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+    Ok(())
+}

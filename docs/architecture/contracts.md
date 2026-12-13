@@ -166,9 +166,6 @@ value up or store one (:102), never while a value is made or dropped, and nothin
 the snapshot and its other slots. The engine takes it under none of its own locks: an installed version is a value no snapshot held
 (`Versions::install`), so nothing drains it.
 
-The reasoner's `Program::annotation_binding` has a leaf lock held only to compare or replace the last annotation binding.
-It takes no other lock and does no engine work while held.
-
 The store's QL rewriting (`QlRewriting`, `crates/nrese-sparql/src/ql/mod.rs`; per closure, the rewritings a store makes share one `cached` and
 one `notes` for the store's life): a read takes its `cached` mutex, then `notes` inside it, then reads the snapshot and its dictionary under
 `cached`; a commit takes `notes` alone, under the writer slot and the access state's read lock, after it has read its changes. `notes` is a leaf,
