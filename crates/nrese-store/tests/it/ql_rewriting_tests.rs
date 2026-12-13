@@ -2206,9 +2206,9 @@ fn an_axiom_the_reader_leaves_out_is_never_told_complete_under_owl2_ql() {
 /// and are never told `complete`: on a fresh read `sound-only`, with the reason of a
 /// member of an expression outside the profile; on a read after the membership is added
 /// to a store whose schema was read with the expression memberless (`complete` then,
-/// nothing being in it), not `complete` and not without a status (the store tells such a
-/// commit `not-certified`; nrese-sparql's QL tests drive the kept schema's own path, a
-/// fresh read's equal at each commit).
+/// nothing being in it), not `complete` and not without a status (the store, written
+/// through an owl2-ql pipeline, tells it `sound-only` with that reason; nrese-sparql's QL
+/// tests drive the kept schema's own path, a fresh read's equal at each commit).
 #[test]
 fn a_reserved_names_membership_is_never_told_complete_under_owl2_ql() {
     use nrese_store::SparqlUpdateRequest;
