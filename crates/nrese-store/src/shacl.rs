@@ -863,6 +863,15 @@ fn not_compiled(errors: &[ShapeError]) -> Box<str> {
 }
 
 impl StoreService {
+    /// Whether [`Self::refresh_kept_shapes`] would compile shapes over `view`: its cell isn't
+    /// filled yet and the shapes graph holds statements.
+    pub(crate) fn has_shapes_to_compile(&self, view: &Snapshot) -> bool {
+        view.watched().is_some_and(|cell| cell.kept().is_none())
+            && view
+                .lookup(NamedNodeRef::new_unchecked(&self.config().shapes_graph).into())
+                .is_some()
+    }
+
     /// Fills the view's cell unless a writer already counted these shapes. A later change
     /// of the shapes graph has its own cell.
     pub(crate) fn refresh_kept_shapes(&self, view: &Snapshot, stop: &StopSource) {

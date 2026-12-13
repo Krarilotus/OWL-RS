@@ -895,11 +895,18 @@ impl StoreService {
         }
         drop(tx);
         // The kept shapes' constraints and the pinned queries parse as deep as the parser
-        // accepts: on a thread of the query stack, not the caller's (ADR-0012).
-        on_stack(|| {
-            service.refresh_kept_shapes(&service.engine.snapshot(), &StopSource::none());
-            service.pin_configured_queries()
-        })??;
+        // accepts: on a thread of the query stack, not the caller's (ADR-0012). With neither
+        // there is nothing to parse, and no thread is built for it.
+        let view = service.engine.snapshot();
+        if service.config().pinned_queries.is_empty() && !service.has_shapes_to_compile(&view) {
+            service.refresh_kept_shapes(&view, &StopSource::none());
+        } else {
+            drop(view);
+            on_stack(|| {
+                service.refresh_kept_shapes(&service.engine.snapshot(), &StopSource::none());
+                service.pin_configured_queries()
+            })??;
+        }
         Ok(service)
     }
 
