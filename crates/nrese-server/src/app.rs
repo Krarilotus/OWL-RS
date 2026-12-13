@@ -82,7 +82,8 @@ async fn screen(
     next: axum::middleware::Next,
 ) -> axum::response::Response {
     use axum::response::IntoResponse;
-    if let crate::auth::AuthConfig::Mtls(config) = &state.policy().auth {
+    let policy = state.policy();
+    if let crate::auth::AuthConfig::Mtls(config) = &policy.auth {
         let peer = request
             .extensions()
             .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
@@ -102,7 +103,7 @@ async fn screen(
     }
     // Without authentication every requester is the same anonymous one, unless it names
     // itself (a local login): its answers stay as they were, shareable.
-    let named = !matches!(state.policy().auth, crate::auth::AuthConfig::None)
+    let named = !matches!(policy.auth, crate::auth::AuthConfig::None)
         || request
             .headers()
             .contains_key(axum::http::header::AUTHORIZATION);
