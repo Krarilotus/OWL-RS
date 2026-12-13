@@ -230,6 +230,9 @@ pub(crate) struct PublicationBasis {
     upper: std::sync::Mutex<Option<crate::dl::bounds::Published>>,
     left_out: std::sync::Mutex<Option<Option<String>>>,
     pub(crate) omission: std::sync::Mutex<Option<Option<String>>>,
+    /// The read status's annotation-property decision ([`Self::annotations`]), with the
+    /// asserted statements it was decided on.
+    annotations: std::sync::OnceLock<(nrese_engine::AssertedIdentity, Option<String>)>,
     shacl_receipt: receipt::PublicationReceipt,
 }
 
@@ -268,6 +271,28 @@ impl PublicationBasis {
                     .unwrap_or_else(|p| p.into_inner())
                     .clone()
             })
+    }
+
+    /// `decide(snapshot)`, a function of its asserted statements alone, decided once per
+    /// publication: kept from the first snapshot that shares the publication's state, and
+    /// taken by a snapshot only where its asserted statements are those it was decided on
+    /// (a pending or private one has its own). Decided outside the slot: no read waits for
+    /// another's decision, only for a concurrent `set` to store its value.
+    pub(crate) fn annotations(
+        snapshot: &Snapshot,
+        decide: fn(&Snapshot) -> Option<String>,
+    ) -> Option<String> {
+        let (basis, identity) = (Self::of(snapshot), snapshot.asserted_identity());
+        if let Some((at, kept)) = basis.and_then(|basis| basis.annotations.get())
+            && *at == identity
+        {
+            return kept.clone();
+        }
+        let decided = decide(snapshot);
+        if let Some(basis) = basis.filter(|_| snapshot.shared_state().is_some()) {
+            let _ = basis.annotations.set((identity, decided.clone()));
+        }
+        decided
     }
 
     /// The ontology's actual diagnostic, which can be known before the consistency verdict.
@@ -1238,6 +1263,7 @@ impl StoreService {
             upper: Default::default(),
             left_out: Default::default(),
             omission: Default::default(),
+            annotations: Default::default(),
             shacl_receipt: receipt::PublicationReceipt::new(receipt),
         })
     }

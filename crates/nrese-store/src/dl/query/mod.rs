@@ -733,17 +733,37 @@ fn reads_differently(store: &StoreService, at: Revision<'_>) -> Option<String> {
 
 /// What the store's indexes decide of [`reads_differently`] without the ontology: `Some`
 /// with the reason or with none, `None` where only the ontology decides. Annotation-property
-/// axioms exactly, by the reader's rule: an annotation property (declared by the reader's
-/// table, OWL 1's `owl:OntologyProperty` too, or built in) as
-/// the subject of `rdfs:domain`, `rdfs:range` or `rdfs:subPropertyOf`, or as the object of
-/// one whose subject is none; the smallest named, probed per property. A
-/// pun needs a term equal to another: without one there is none; with one, the ontology
-/// decides.
+/// axioms ([`annotation_axioms`]), as the publication keeps them. A pun needs a term equal to
+/// another, in the read's own view: without one there is none; with one, the ontology decides.
 fn by_index(snapshot: &Snapshot) -> Option<Option<String>> {
+    #[cfg(test)]
+    let unkept = kept_annotation_tests::UNKEPT.get();
+    #[cfg(not(test))]
+    let unkept = false;
+    let axioms = if unkept {
+        annotation_axioms(snapshot)
+    } else {
+        crate::service::PublicationBasis::annotations(snapshot, annotation_axioms)
+    };
+    if let Some(why) = axioms {
+        return Some(Some(why));
+    }
+    (!equal_terms(snapshot)).then_some(None)
+}
+
+/// [`by_index`]'s annotation-property axioms exactly, by the reader's rule: an annotation
+/// property (declared by the reader's table, OWL 1's `owl:OntologyProperty` too, or built in)
+/// as the subject of `rdfs:domain`, `rdfs:range` or `rdfs:subPropertyOf`, or as the object of
+/// one whose subject is none; the smallest named, probed per property, as its reason. Read
+/// from the asserted statements of every graph alone.
+fn annotation_axioms(snapshot: &Snapshot) -> Option<String> {
     use nrese_owl::vocab::RDFS;
     let id = |iri: &str| snapshot.lookup(NamedNodeRef::new_unchecked(iri).into());
-    let asserted =
-        |s, p, o| snapshot.quads_for_pattern_in(ReadModel::Asserted, &any_graph(s, p, o));
+    let asserted = |s, p, o| {
+        #[cfg(test)]
+        kept_annotation_tests::probed(true);
+        snapshot.quads_for_pattern_in(ReadModel::Asserted, &any_graph(s, p, o))
+    };
     let properties: Vec<_> = annotation_properties(snapshot, |_| true).collect();
     let schema = ["domain", "range", "subPropertyOf"].map(|l| id(&format!("{RDFS}{l}")));
     let axioms = |s: TermId| {
@@ -752,10 +772,8 @@ fn by_index(snapshot: &Snapshot) -> Option<Option<String>> {
         let mut under = under.into_iter().flatten();
         schema.into_iter().flatten().any(of) || under.any(|q| !properties.contains(&q.subject))
     };
-    if let Some(property) = properties.iter().copied().filter(|&s| axioms(s)).min() {
-        return Some(Some(annotation_reason(snapshot, property.raw())));
-    }
-    (!equal_terms(snapshot)).then_some(None)
+    let property = properties.iter().copied().filter(|&s| axioms(s)).min()?;
+    Some(annotation_reason(snapshot, property.raw()))
 }
 
 /// The annotation properties by the reader's rule: declared by its table (OWL 1's
@@ -771,8 +789,11 @@ fn annotation_properties(
     let (ty, kinds) = (id(RDF_TYPE), nrese_owl::DECLARATION_KINDS.into_iter());
     let typed = kinds.filter(|&(_, k)| k == EntityKind::AnnotationProperty);
     let typed = typed.filter_map(move |(iri, _)| ty.and(id(iri)));
-    let quads =
-        move |a| snapshot.quads_for_pattern_in(ReadModel::Asserted, &any_graph(None, ty, Some(a)));
+    let quads = move |a| {
+        #[cfg(test)]
+        kept_annotation_tests::probed(true);
+        snapshot.quads_for_pattern_in(ReadModel::Asserted, &any_graph(None, ty, Some(a)))
+    };
     let named = typed.flat_map(quads).filter(move |q| readable(q.graph));
     let named = named
         .map(|q| q.subject)
@@ -792,6 +813,8 @@ pub(crate) fn may_name_annotation(snapshot: &Snapshot, term: TermId) -> bool {
 fn equal_terms(snapshot: &Snapshot) -> bool {
     let same_as = snapshot.lookup(NamedNodeRef::new_unchecked(OWL_SAME_AS).into());
     same_as.is_some_and(|p| {
+        #[cfg(test)]
+        kept_annotation_tests::probed(false);
         let pattern = any_graph(None, Some(p), None);
         let mut equal = snapshot.quads_for_pattern_in(ReadModel::Materialised, &pattern);
         equal.any(|q| q.object != q.subject)
@@ -1934,6 +1957,10 @@ pub(crate) fn refuse_unless_complete(
 #[cfg(test)]
 #[path = "../query_tests.rs"]
 pub(in crate::dl) mod cancellation_tests;
+
+#[cfg(test)]
+#[path = "../kept_annotation_tests.rs"]
+mod kept_annotation_tests;
 
 #[cfg(test)]
 #[path = "../envelope_tests.rs"]
