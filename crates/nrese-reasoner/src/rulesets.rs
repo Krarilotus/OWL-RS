@@ -607,38 +607,6 @@ scm-avf2: (?c1 owl:allValuesFrom ?y), (?c1 owl:onProperty ?p1), (?c2 owl:allValu
 
 #[cfg(test)]
 mod tests {
-    /// Spec (reasoning-semantics.md, the `owl2-ql` row: as in v1.5.0, the rules read an
-    /// annotation property's domain as any property's): a local evaluation of `:note`'s domain
-    /// and its use derives the membership, with `:note` declared an annotation property or not.
-    #[test]
-    fn a_local_ql_evaluation_reads_an_annotation_propertys_domain_as_any_propertys() {
-        use super::{Ruleset, Vocabulary};
-        use crate::batch::{Schema, materialise};
-        use crate::vocabulary::LocalVocabulary;
-
-        let mut vocabulary = LocalVocabulary::default();
-        let [note, doc, alice, bob] = ["note", "Doc", "alice", "bob"]
-            .map(|name| vocabulary.iri(&format!("http://example.com/{name}")));
-        let domain = vocabulary.iri("http://www.w3.org/2000/01/rdf-schema#domain");
-        let rdf_type = vocabulary.iri("http://www.w3.org/1999/02/22-rdf-syntax-ns#type");
-        let annotation = vocabulary.iri("http://www.w3.org/2002/07/owl#AnnotationProperty");
-        let schema = Schema::owl(&mut vocabulary);
-        let asserted = [
-            [note, domain, doc],
-            [alice, note, bob],
-            [note, rdf_type, annotation],
-        ];
-        let rules = Ruleset::Owl2Ql.rules(&mut vocabulary).unwrap();
-        for facts in [&asserted[..2], &asserted[..]] {
-            let result = materialise(facts, &rules, None, &schema);
-            assert!(
-                result.derived.contains(&[alice, rdf_type, doc]),
-                "declared: {}",
-                facts.len() == 3
-            );
-        }
-    }
-
     use super::*;
 
     #[test]

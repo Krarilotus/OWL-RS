@@ -20,8 +20,9 @@
 //! And annotation properties: annotations "have no semantic meaning in OWL 2" (Direct
 //! Semantics §1), but the `owl2-ql` rules read an annotation property's statements (its
 //! assertions, domain, range and sub-property statements) as any property's, as v1.5.0 did
-//! (docs/spec/reasoning-semantics.md, the `owl2-ql` row). So its domain types its subjects, and
-//! a commit clashing only through one is refused by the closure's checks.
+//! (docs/spec/reasoning-semantics.md, the `owl2-ql` row), and so does the OWL 2 QL consistency
+//! assessment, which reads the data as if no property were declared an annotation property. So
+//! its domain types its subjects, and a clash through one is found as any other.
 
 use std::sync::Arc;
 
@@ -95,7 +96,7 @@ const CONTROLS: [(&str, &str, &str); 3] = [
 ];
 
 /// An annotation property's domain or range (`:note`, declared one) that, read as an object
-/// property's as the `owl2-ql` rules read it, puts `:alice` (a `:Person`) in `:Doc`, and so into
+/// property's as the `owl2-ql` rules and the assessment read it, puts `:alice` (a `:Person`) in `:Doc`, and so into
 /// a clash where `:Doc` is disjoint from `:Person`. (In OWL 2 each has a model in which `:alice`
 /// isn't a `:Doc`.)
 const ANNOTATION_AXIOMS: [(&str, &str); 3] = [
@@ -367,40 +368,19 @@ fn the_same_axioms_without_a_clash_stay_consistent() {
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
-/// Spec (module docs): under `owl2-ql` the rules read each of [`ANNOTATION_AXIOMS`] as an
-/// object property's domain or range, so `:alice a :Doc` follows. Where `:Doc` is disjoint from
-/// `:Person`, the commit is refused by the closure's `cax-dw` check, which the assessment (it
-/// reads the domain as OWL 2 does) doesn't override, and nothing is committed. Beside a
-/// complement, for which the `owl2-ql` closure has no check, the commit is applied and the
-/// membership is an answer. Loaded past the gates and rebuilt, with the QL rewriting on or as
-/// configured, the membership is an answer and the assessment's verdict, consistent, holds
-/// nothing in quarantine. (The read's status word isn't this test's subject.)
+/// Spec (module docs): under `owl2-ql` the rules, and the assessment with them, read each of
+/// [`ANNOTATION_AXIOMS`] as an object property's domain or range, so `:alice a :Doc` follows,
+/// and with it a clash, beside a disjointness or a complement alike: each is found as
+/// [`an_inconsistency_owl2_ql_states_is_found`] states, with `:alice a :Asked` (no statement
+/// of the data, nor a rule, gives it) the entailed assertion a read answers `false`.
 #[test]
-fn an_annotation_propertys_domain_and_range_type_under_owl2_ql() {
-    let mut wrong = Vec::new();
-    for (name, data) in ANNOTATION_AXIOMS {
-        let store = store(QlRewritingMode::Auto);
-        let committed = commit(&pipeline(&store, ReasoningMode::Owl2Ql), data);
-        let after = read(&store, ":alice a :Doc");
-        let expected = if name.contains("complement") {
-            ("applied", "true, ")
-        } else {
-            ("refused by a rule check", "false, ")
-        };
-        if committed != expected.0 || !after.starts_with(expected.1) {
-            wrong.push(format!("{name}, committed: {committed}, read {after}"));
-        }
-        for ql in [QlRewritingMode::Auto, QlRewritingMode::On] {
-            let found = loaded(ReasoningMode::Owl2Ql, ql, data, ":alice a :Doc");
-            if !found.starts_with("consistent, quarantined false, read true, ") {
-                wrong.push(format!("{name}, loaded, {ql:?}: {found}"));
-            }
-        }
-    }
-    assert!(wrong.is_empty(), "{wrong:#?}");
+fn an_annotation_propertys_domain_and_range_clash_as_any_propertys_under_owl2_ql() {
+    let cases = ANNOTATION_AXIOMS.map(|(name, data)| (name, data, ":alice a :Asked"));
+    found_inconsistent(ReasoningMode::Owl2Ql, &cases);
 }
 
-/// Spec: what keeps its meaning beside [`an_annotation_propertys_domain_and_range_type_under_owl2_ql`].
+/// Spec: what keeps its meaning beside
+/// [`an_annotation_propertys_domain_and_range_clash_as_any_propertys_under_owl2_ql`].
 /// Under `owl2-ql` an object property's domain (`ObjectPropertyDomain`, Direct Semantics
 /// Table 6) and an undeclared property's (which the OWL reader reads as an object property's)
 /// type its subject: `:alice a :Doc` is read `true`. Under `owl2-rl` (RDF-Based Semantics,
@@ -539,42 +519,63 @@ const ANNOTATION_READINGS: [(&str, &str, Option<&str>); 18] = [
     ),
 ];
 
-/// Spec (module docs): under `owl2-ql` the rules read each of [`ANNOTATION_READINGS`] as an
-/// axiom. A case with a question is applied as a commit, and its question is read `true`; the
-/// three checks (`prp-asyp`, `prp-irp`, `prp-pdw`) refuse their commit, though the
-/// assessment, which reads the annotation as OWL 2 does, doesn't. Loaded past the gates and
-/// rebuilt, with the QL rewriting on or as configured, a question is read `true` again, and
-/// the assessment holds nothing in quarantine: it is consistent in the two cases where `:note`
-/// appears only in a domain or range statement, and undecided in the others.
+/// Spec (module docs): under `owl2-ql` the rules, and the assessment with them, read each of
+/// [`ANNOTATION_READINGS`] as an axiom, whether or not `:note` is declared an annotation
+/// property. A case with a question is applied as a commit, and its question is read `true`;
+/// the three checks (`prp-asyp`, `prp-irp`, `prp-pdw`) are refused as inconsistent. Loaded past
+/// the gates and rebuilt, with the QL rewriting on or as configured, a question is read `true`
+/// again, and the three checks' data are found inconsistent and held in quarantine, the others
+/// not. Each case, committed or loaded, is told the same with the declaration as without it,
+/// but for a read's status word, which marks reads that may return the rules' copies of
+/// annotation statements (reasoning-semantics.md, "Annotations the rules copy").
 #[test]
 fn each_owl2_ql_rule_reads_an_annotation_property_as_any_property() {
-    let declarations = ":note a owl:AnnotationProperty . :p a owl:ObjectProperty . \
-                        :q a owl:ObjectProperty . ";
+    let objects = ":p a owl:ObjectProperty . :q a owl:ObjectProperty . ";
     let mut wrong = Vec::new();
     for (rule, data, question) in ANNOTATION_READINGS {
-        let data = format!("{declarations}{data}");
         let asked = question.unwrap_or(":nothing a :Asked");
-        let (outcome, answer) = match question {
-            Some(_) => ("applied", "true, "),
-            None => ("refused by a rule check", "false, "),
-        };
-        let store = store(QlRewritingMode::Auto);
-        let committed = commit(&pipeline(&store, ReasoningMode::Owl2Ql), &data);
-        let after = read(&store, asked);
-        if committed != outcome || !after.starts_with(answer) {
-            wrong.push(format!("{rule}, committed: {committed}, read {after}"));
-        }
-        for ql in [QlRewritingMode::Auto, QlRewritingMode::On] {
-            let found = loaded(ReasoningMode::Owl2Ql, ql, &data, asked);
-            let verdict = if matches!(rule, "scm-dom1" | "scm-rng1") {
-                "consistent"
-            } else {
-                "undecided"
+        let mut told = Vec::new();
+        for declaration in ["", ":note a owl:AnnotationProperty . "] {
+            let data = format!("{declaration}{objects}{data}");
+            let store = store(QlRewritingMode::Auto);
+            let committed = commit(&pipeline(&store, ReasoningMode::Owl2Ql), &data);
+            let after = read(&store, asked);
+            let (outcome, answer) = match question {
+                Some(_) => ("applied", "true, "),
+                None => ("refused", "false, "),
             };
-            let answer = question.is_some();
-            if !found.starts_with(&format!("{verdict}, quarantined false, read {answer}, ")) {
-                wrong.push(format!("{rule}, loaded, {ql:?}: {found}"));
+            if committed != outcome || !after.starts_with(answer) {
+                wrong.push(format!(
+                    "{rule} {declaration}, committed: {committed}, read {after}"
+                ));
             }
+            let mut found = Vec::new();
+            for ql in [QlRewritingMode::Auto, QlRewritingMode::On] {
+                let loaded = loaded(ReasoningMode::Owl2Ql, ql, &data, asked);
+                let held = format!(
+                    "quarantined {}, read {}, ",
+                    question.is_none(),
+                    question.is_some()
+                );
+                if !loaded.contains(&held) {
+                    wrong.push(format!("{rule} {declaration}, loaded, {ql:?}: {loaded}"));
+                }
+                found.push(loaded);
+            }
+            // Each outcome without its read's status word, the last of its words.
+            let unmarked = |told: &str| {
+                told.rsplit_once(", ")
+                    .map_or(told, |(rest, _)| rest)
+                    .to_owned()
+            };
+            told.push((
+                committed,
+                unmarked(&after),
+                found.iter().map(|f| unmarked(f)).collect::<Vec<_>>(),
+            ));
+        }
+        if told[0] != told[1] {
+            wrong.push(format!("{rule}: undeclared, declared: {told:?}"));
         }
     }
     assert!(wrong.is_empty(), "{wrong:#?}");
@@ -852,8 +853,9 @@ fn an_annotation_domain_types_whether_its_declaration_is_asserted_or_inferred() 
 /// refused when it brings a clash and applied when it doesn't, whatever annotation property it
 /// declares or retracts: a clash (`:alice` in `:Doc`, disjoint from her `:Person`) alone or with
 /// an unrelated declaration; a declaration of `:note` used at once, whose domain still types
-/// `:alice` a `:Doc`; the retraction of an irreflexive `:note`'s declaration, after which the
-/// assessment, which read `:y :note :y` as an annotation before, finds it clashes; and,
+/// `:alice` a `:Doc`; the retraction of an irreflexive `:note`'s declaration, whose
+/// `:y :note :y` clashed before as after (the assessment reads it alike either way), so that
+/// clash is not the commit's own; and,
 /// where `:alice a :Doc` clashes both asserted and derived (`:wrote`'s domain), its retraction
 /// alone, with an unrelated declaration, or with an unrelated retraction: the fact stays derived,
 /// so the clash held before and is not the commit's own.
@@ -886,7 +888,7 @@ fn a_redeclaring_commit_in_quarantine_is_judged_by_its_own_clashes() {
             "a retraction",
             ":note a owl:AnnotationProperty , owl:IrreflexiveProperty . :y :note :y .".to_owned(),
             "DELETE DATA { :note a owl:AnnotationProperty . }",
-            "refused",
+            "applied",
         ),
         (
             "a fact retracted and still derived",
@@ -1283,7 +1285,7 @@ fn an_explanation_takes_its_step_through_an_annotation_propertys_domain() {
 /// it leaves for the next commit reads them alike. Under `owl2-ql`, a first commit declaring
 /// `:note` an annotation property with the domain `:Doc` (disjoint from `:Person`) and an
 /// irreflexive characteristic, used by `:alice`, a `:Person`, and by `:y :note :y`, is refused
-/// by the closure's checks. A first commit declaring it with the domain alone, used by `:alice`,
+/// as inconsistent. A first commit declaring it with the domain alone, used by `:alice`,
 /// is applied and types her a `:Doc`, and a second commit using `:note` types `:bob` a `:Doc`.
 #[test]
 fn a_first_load_reads_the_annotation_properties_it_declares() {
@@ -1295,7 +1297,7 @@ fn a_first_load_reads_the_annotation_properties_it_declares() {
             "first load with clashes",
             ":note a owl:AnnotationProperty , owl:IrreflexiveProperty ; rdfs:domain :Doc . \
              :Doc owl:disjointWith :Person . :alice a :Person ; :note \"x\" . :y :note :y .",
-            "refused by a rule check",
+            "refused",
         ),
         (
             "first load",
@@ -1319,14 +1321,16 @@ fn a_first_load_reads_the_annotation_properties_it_declares() {
 }
 
 /// Spec (docs/ops/http-api.md, the refusal's `detail`: "mutation violates N consistency
-/// check(s); first: …"): a clash the closure's checks find while the assessment finds none is
-/// a consistency check's refusal, named by its rule, as the same clash is with the assessment
-/// off; it isn't called a user rule's.
+/// check(s); first: …"): a clash the closure's checks find while the assessment finds none (an
+/// ill-typed literal under a datatype range, which the assessment leaves undecided) is a
+/// consistency check's refusal, named by its rule, `dt-not-type`, as the same clash is with the
+/// assessment off; it isn't called a user rule's.
 #[test]
 fn a_clash_only_the_closure_finds_is_refused_as_a_consistency_check() {
     let store = store(QlRewritingMode::Auto);
     let reasoning = pipeline(&store, ReasoningMode::Owl2Ql);
-    let (_, data) = ANNOTATION_AXIOMS[0];
+    let data = ":d a owl:DatatypeProperty ; rdfs:range <http://www.w3.org/2001/XMLSchema#integer> . \
+                :x :d \"abc\"^^<http://www.w3.org/2001/XMLSchema#integer> .";
     let result = reasoning.apply(
         MutationCommand::Update(SparqlUpdateRequest::new(format!(
             "{PREFIXES}INSERT DATA {{ {data} }}"
@@ -1340,7 +1344,7 @@ fn a_clash_only_the_closure_finds_is_refused_as_a_consistency_check() {
     assert!(
         reject
             .detail
-            .starts_with("mutation violates 1 consistency check(s); first: cax-dw "),
+            .starts_with("mutation violates 1 consistency check(s); first: dt-not-type "),
         "{}",
         reject.detail
     );
