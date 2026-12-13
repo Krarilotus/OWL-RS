@@ -902,7 +902,13 @@ impl StoreService {
             service.refresh_kept_shapes(&view, &StopSource::none());
         } else {
             drop(view);
-            on_stack(|| {
+            // Shapes compile on one thread; a pinned query runs its parallel parts (a sort)
+            // across as many threads as the caller's pool has.
+            let width = match service.config().pinned_queries.is_empty() {
+                true => 1,
+                false => rayon::current_num_threads(),
+            };
+            on_stack(width, || {
                 service.refresh_kept_shapes(&service.engine.snapshot(), &StopSource::none());
                 service.pin_configured_queries()
             })??;
@@ -4373,14 +4379,13 @@ impl StoreService {
     }
 }
 
-/// `work` in a Rayon pool of its own, as wide as the caller's, whose threads have
+/// `work` in a Rayon pool of its own, `width` threads wide, whose threads have
 /// [`nrese_sparql_syntax::QUERY_STACK`]; it ends before this returns, and its panic is
 /// resumed here. `work`'s parallel work (a parallel sort) runs in that pool, never in the
 /// caller's. The pool is entered from a plain thread: entered from a worker of another
 /// pool, Rayon would wait by running that pool's queued jobs, which may need what the
 /// caller holds.
-fn on_stack<T: Send>(work: impl FnOnce() -> T + Send) -> std::io::Result<T> {
-    let width = rayon::current_num_threads();
+fn on_stack<T: Send>(width: usize, work: impl FnOnce() -> T + Send) -> std::io::Result<T> {
     #[cfg(test)]
     hooks::OPEN_POOL_WIDTH.set(Some(width));
     let pool = rayon::ThreadPoolBuilder::new()
