@@ -350,7 +350,7 @@ pub(crate) fn plan_status(
     let analysis = analyse(prepared.query());
     let decided = decided(store, read.snapshot(), prepared, cancellation)?;
     let status = match decided.as_ref() {
-        Ok(at) => plan_status_built(store, prepared, &analysis, at),
+        Ok(at) => plan_status_built(store, prepared, &analysis, at, cancellation)?,
         Err(why) => fallback(store, prepared, why),
     };
     Ok(composed(
@@ -435,6 +435,31 @@ const DEADLINE: &str = concat!(
 /// return) reads its RL closure.
 const FAILED: &str = "the bounds' build of this revision's view failed: answers over the RL \
                       closure, not checked against the bounds";
+
+/// A read whose request's time was up before the upper bound's derived snapshot of its revision
+/// was built answers without it (sound-only, or refused under `dl.answers = exact`).
+const UPPER_DEADLINE: &str =
+    "the request's time was up before the upper bound's view of this revision was built";
+
+/// A read whose wait ended with the build of its revision's upper-bound snapshot failed (a panic
+/// or an early return) answers without it (sound-only, or refused under `dl.answers = exact`).
+const UPPER_FAILED: &str = "the upper bound's build of this revision's view failed";
+
+/// Translates a [`super::bounds::UpperError`] into either request cancellation (`Err(Cancelled)`)
+/// or the exact sound-only incompleteness reason (`Ok(&'static str)`).
+pub(super) fn upper_error(
+    err: super::bounds::UpperError,
+    cancellation: &CancellationToken,
+) -> StoreResult<&'static str> {
+    match err {
+        super::bounds::UpperError::Refused => Ok(super::bounds::UPPER_VIEW_REFUSED),
+        super::bounds::UpperError::Left => {
+            cancellation.check()?;
+            Ok(UPPER_DEADLINE)
+        }
+        super::bounds::UpperError::Failed => Ok(UPPER_FAILED),
+    }
+}
 
 /// [`Decided`] of `snapshot` for `prepared`.
 fn decided(
@@ -1751,9 +1776,10 @@ fn plan_status_built(
     prepared: &PreparedQuery,
     analysis: &Analysis,
     (snapshot, view): &(Snapshot, Arc<View>),
-) -> Status {
+    cancellation: &CancellationToken,
+) -> StoreResult<Status> {
     if prepared.has_dataset() {
-        return Status::sound_only(prepared.dl_dataset_reason());
+        return Ok(Status::sound_only(prepared.dl_dataset_reason()));
     }
     // What the run adds whatever path decides ([`decide_answers`]); a consistency the run
     // would check is not known yet.
@@ -1773,35 +1799,49 @@ fn plan_status_built(
         status.add(format!(
             "the query reads {what}: entailed schema statements aren't bounded"
         ));
-        return status;
+        return Ok(status);
     }
     // Before every path below: none of them holds where U1 doesn't bound the answers.
     if let Some(why) = &view.unavailable {
         status.add(why.clone());
     }
-    if let Some(what) = untyped_same_as(prepared.query(), view) {
-        status.add(format!("the query reads {what}: {DENIED}"));
-        return status;
+    match untyped_same_as(prepared.query(), view, prepared.deadline(), cancellation)? {
+        Ok(Some(what)) => {
+            status.add(format!("the query reads {what}: {DENIED}"));
+            return Ok(status);
+        }
+        Ok(None) => {}
+        Err(why) => {
+            status.add(why.to_owned());
+            return Ok(status);
+        }
     }
     // Answered over L alone; [`certify_closure`] says what that misses.
     if analysis.reflexive_same_as {
-        return status;
+        return Ok(status);
     }
-    if let Some((what, _)) = every_name(analysis, view) {
-        let every = "may hold of every element: decided when it runs";
-        status.add(format!("<{what}> {every}"));
+    match every_name(analysis, view, prepared.deadline(), cancellation)? {
+        Ok(Some((what, _))) => {
+            let every = "may hold of every element: decided when it runs";
+            status.add(format!("<{what}> {every}"));
+        }
+        Ok(None) => {}
+        Err(why) => {
+            status.add(why.to_owned());
+            return Ok(status);
+        }
     }
     if closed(analysis, view, snapshot) {
         status.path("closed-predicates");
-        return status;
+        return Ok(status);
     }
     if view.unavailable.is_some() {
-        return status;
+        return Ok(status);
     }
     status.add(
         "the upper bound has candidates for what the query reads: decided when it runs".to_owned(),
     );
-    status
+    Ok(status)
 }
 
 /// The certain answers of `prepared` as far as they can be proven, and their status.
@@ -1839,10 +1879,16 @@ pub(crate) fn answer(
     if status.complete
         && !held
         && let Ok((_, view)) = &decided
-        && let Some(what) = every_name(&analysis, view)
-        && let Some(why) = stand_in(store, view, &analysis, what, read, memory)
     {
-        status.incomplete("dl", why);
+        match every_name(&analysis, view, prepared.deadline(), cancellation)? {
+            Ok(Some(what)) => {
+                if let Some(why) = stand_in(store, view, &analysis, what, read, memory) {
+                    status.incomplete("dl", why);
+                }
+            }
+            Ok(None) => {}
+            Err(why) => status.incomplete("dl", why.to_owned()),
+        }
     }
     // A cancellation while the element was posed is the read's, not a reason.
     cancellation.check()?;
@@ -1886,7 +1932,7 @@ pub(crate) fn refuse_unless_complete(
 
 #[cfg(test)]
 #[path = "../query_tests.rs"]
-mod cancellation_tests;
+pub(in crate::dl) mod cancellation_tests;
 
 #[cfg(test)]
 #[path = "../envelope_tests.rs"]
@@ -1954,9 +2000,16 @@ fn decide_answers(
     if let Some(why) = &view.unavailable {
         status.add(why.clone());
     }
-    if let Some(what) = untyped_same_as(prepared.query(), view) {
-        status.add(format!("the query reads {what}: {DENIED}"));
-        return Ok(status.stream(lower_view(view)));
+    match untyped_same_as(prepared.query(), view, prepared.deadline(), cancellation)? {
+        Ok(Some(what)) => {
+            status.add(format!("the query reads {what}: {DENIED}"));
+            return Ok(status.stream(lower_view(view)));
+        }
+        Ok(None) => {}
+        Err(why) => {
+            status.add(why.to_owned());
+            return Ok(status.stream(lower_view(view)));
+        }
     }
     // Answered over L alone; [`certify_closure`] says what that misses.
     if analysis.reflexive_same_as {
@@ -2013,8 +2066,19 @@ fn decide_answers(
         return Ok(status.answers(lower));
     }
     // The lower result keeps its reservation in the envelope while the upper evaluates.
-    let upper_snapshot = view.upper.as_ref().expect("available");
-    let upper = evaluate_bound(upper_snapshot, prepared, settings, cancellation, memory)?;
+    let stop = || cancellation.is_cancelled();
+    let upper_snapshot = match view
+        .upper_snapshot_until(prepared.deadline(), Some(&stop))
+        .expect("available")
+    {
+        Ok(upper) => upper,
+        Err(err) => {
+            let why = upper_error(err, cancellation)?;
+            status.add(why.to_owned());
+            return Ok(status.answers(lower));
+        }
+    };
+    let upper = evaluate_bound(&*upper_snapshot, prepared, settings, cancellation, memory)?;
     let (answers, counts, unresolved_why) = match (lower, upper) {
         (TypedResults::Boolean(false), TypedResults::Boolean(false)) => {
             (Answers::Boolean(false), lower_counts(0), None)

@@ -1,6 +1,6 @@
 //! Spec: after each commit, the retained rules decision and kinds equal
 //! a fresh map of the same asserted revision, and a commit that changes neither keeps them
-//! without reading the store.
+//! without reading the store; a view's gap read from U1's carried summary equals its scan.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -659,4 +659,155 @@ fn an_unknown_declaration_probe_declines_whatever_assertion_is_left() {
         }
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// The arms of [`super::parts`] `read` took: `summary` ([`Point::GapSummary`]), `scan`
+/// ([`Point::GapScan`]); none where it built no view (one built already was read).
+fn gap_arms<T>(store: &StoreService, read: impl FnOnce() -> T) -> (T, Vec<&'static str>) {
+    let taken = Arc::new(std::sync::Mutex::new(Vec::new()));
+    for (point, arm) in [(Point::GapSummary, "summary"), (Point::GapScan, "scan")] {
+        let taken = Arc::clone(&taken);
+        seam::set(&store.dl().bounds, point, move || {
+            taken.lock().unwrap().push(arm)
+        });
+    }
+    let read = read();
+    // An unfired hook would fire at a later view.
+    for point in [Point::GapSummary, Point::GapScan] {
+        seam::set(&store.dl().bounds, point, || {});
+    }
+    let arms = taken.lock().unwrap().clone();
+    (read, arms)
+}
+
+const RDFS: &str = "PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#> ";
+
+/// Spec (`parts`: a view reads its gap from U1's summary where L adds no memberships beyond the
+/// RL closure and U1 has no equality classes, and scans U1's facts otherwise), on the stores of
+/// `dl::query`'s delete and insert shapes, at both revisions: shape 1 scans while L's taxonomy
+/// puts `a` in D (A ⊑ D, A(a)) and reads the summary once A(a) is deleted and L adds nothing;
+/// shape 2 and the reverse store, where no named subsumption gives L a membership, read the
+/// summary at both, the reverse store's U1 changed by its delta.
+#[test]
+fn the_shapes_views_read_their_gap_by_the_arm_their_lower_bound_allows() {
+    let shapes = [
+        (
+            ":A rdfs:subClassOf [ owl:unionOf ( :B :C ) ] . :B rdfs:subClassOf :D . \
+             :C rdfs:subClassOf :D . :E rdfs:subClassOf [ owl:unionOf ( :B :F ) ] . :a a :A, :E .",
+            "DELETE DATA { :a a :A . }",
+            ["scan", "summary"],
+        ),
+        (
+            ":A rdfs:subClassOf [ owl:unionOf ( :B :C ) ] . \
+             [ owl:intersectionOf ( :C :D ) ] rdfs:subClassOf :B . :a a :A, :D . \
+             :G a owl:Class . :b a :G .",
+            "DELETE DATA { :a a :D . }",
+            ["summary", "summary"],
+        ),
+        (
+            ":H rdfs:subClassOf [ owl:unionOf ( :G :K ) ] . \
+             [ owl:intersectionOf ( :K :M ) ] rdfs:subClassOf :G . :c a :N .",
+            "INSERT DATA { :c a :H, :M . }",
+            ["summary", "summary"],
+        ),
+    ];
+    for (data, change, expected) in shapes {
+        let (store, pipeline) = open();
+        update(&pipeline, &format!("{RDFS}INSERT DATA {{ {data} }}"));
+        let before = gap_arms(&store, || super::view(&store)).1;
+        update(&pipeline, change);
+        let after = gap_arms(&store, || super::view(&store)).1;
+        let last = super::report(&store).last;
+        println!("{change}: {before:?} then {after:?}, U1 {last}");
+        assert_eq!([before, after], expected.map(|arm| vec![arm]), "{change}");
+        if change.starts_with("INSERT") {
+            assert_eq!(last, "delta", "{change}: U1 changed by its delta");
+        }
+    }
+}
+
+/// Spec (`parts`: the summary's arm stands for the scan's): at every revision of a history that
+/// inserts members of an existential's class (U1's Skolem facts), asserts an eligible program
+/// fact and retracts it, drains the class to no member and inserts one again, the four gap sets
+/// a view reads from U1's summary are those the scan of U1's stack and eligible facts finds, the
+/// named halves included (smaller where the gap is Skolem-only).
+#[test]
+fn a_views_gap_from_the_summary_is_the_gap_its_scan_finds() {
+    let (store, pipeline) = open();
+    let gap_sets = |label: &str| {
+        let snapshot = store.engine().snapshot();
+        let mut upper = crate::service::PublicationBasis::upper(&snapshot)
+            .expect("published upper")
+            .upper
+            .expect("upper version");
+        assert!(
+            upper.gap.is_some() && upper.classes().is_empty(),
+            "{label}: premise: a summary, no equality classes"
+        );
+        let kept = Arc::new(nrese_exec::Budget::unlimited());
+        let read = |upper: &super::UpperVersion| {
+            let (parts, arms) = gap_arms(&store, || {
+                // L's memberships none, as the summary's arm requires of them.
+                let lower = nrese_exec::ChargedVec::new(Arc::clone(&kept));
+                let key = seam::key(&store.dl().bounds);
+                super::parts(
+                    &snapshot,
+                    snapshot.revision(),
+                    Ok(upper),
+                    false,
+                    lower,
+                    &kept,
+                    key,
+                )
+            });
+            let view = parts.expect("parts").view;
+            let sets = [
+                view.gap_classes,
+                view.gap_predicates,
+                view.named_gap_classes,
+                view.named_gap_predicates,
+            ];
+            (arms, sets)
+        };
+        let summary = read(&upper);
+        upper.gap = None;
+        let scan = read(&upper);
+        println!("{label}: {summary:?}");
+        assert_eq!(
+            (summary.0, scan.0),
+            (vec!["summary"], vec!["scan"]),
+            "{label}"
+        );
+        assert_eq!(
+            summary.1, scan.1,
+            "{label}: the summary's gap sets are the scan's"
+        );
+        summary.1
+    };
+    update(
+        &pipeline,
+        &format!(
+            "{RDFS}INSERT DATA {{
+               :A rdfs:subClassOf [ a owl:Restriction ; owl:onProperty :p ; owl:someValuesFrom :B ] .
+               :M a owl:Class .
+               :x a owl:NamedIndividual , [ owl:complementOf [ owl:complementOf :M ] ] .
+               :a0 a :A .
+             }}"
+        ),
+    );
+    let built = gap_sets("built");
+    assert!(
+        built[2].len() < built[0].len(),
+        "premise: a Skolem-only class in the gap: {built:?}"
+    );
+    for change in [
+        "INSERT DATA { :a1 a :A . }",
+        "INSERT DATA { :x a :M . }",
+        "DELETE DATA { :x a :M . }",
+        "DELETE DATA { :a0 a :A . :a1 a :A . }",
+        "INSERT DATA { :a2 a :A . }",
+    ] {
+        update(&pipeline, change);
+        gap_sets(change);
+    }
 }

@@ -122,6 +122,7 @@ pub(crate) const ILL_TYPED: &str =
 /// Checks the state `tx` would commit. Where U1 after the commit proves it consistent
 /// ([`super::bounds::Preparation`]), the cost is U1's change and the ill-typed witness search.
 /// Otherwise O(asserted statements) for reading the stored ontology, plus the engine's work.
+#[cfg(test)]
 pub(crate) fn check_commit(
     store: &StoreService,
     tx: &Transaction<'_>,
@@ -131,8 +132,38 @@ pub(crate) fn check_commit(
     then: &Then<'_>,
     memory: &nrese_exec::Envelope,
 ) -> Gate {
+    let commit_memory = store.memory_stop();
+    check_commit_with_memory(
+        store,
+        tx,
+        cancelled,
+        &commit_memory,
+        preparation,
+        view,
+        then,
+        memory,
+    )
+}
+
+/// Checks the state `tx` would commit while sharing the commit's existing process-memory
+/// watch (`commit_memory`).
+#[allow(
+    clippy::too_many_arguments,
+    reason = "shares the commit's memory watch across the gate's checks"
+)]
+pub(crate) fn check_commit_with_memory(
+    store: &StoreService,
+    tx: &Transaction<'_>,
+    cancelled: &(dyn Fn() -> bool + Sync),
+    commit_memory: &crate::service::MemoryStop,
+    preparation: &mut super::bounds::Preparation,
+    view: &crate::mutation::evidence::EvidenceView<'_, '_>,
+    then: &Then<'_>,
+    memory: &nrese_exec::Envelope,
+) -> Gate {
     let deadline = Deadline::after(store.config().dl.timeout);
     let stop = || cancelled() || deadline.passed();
+    let gate_stop = || stop() || commit_memory.exceeded();
     let rules = matches!(preparation.prepared, super::bounds::Prepared::Rules(_));
     if store.config().dl.consistency == DlConsistency::Off {
         return Gate {
@@ -164,13 +195,13 @@ pub(crate) fn check_commit(
             ill_typed: None,
         }
     } else {
-        cancellable(&stop, |cancel| {
+        cancellable(&gate_stop, |cancel| {
             let budget = budget(store, Some(cancel), memory);
             check_with_budget(store, tx, preparation, view, then, &budget, deadline)
         })
     };
     if gate.checked.verdict == Verdict::Consistent {
-        let found = super::bounds::find_ill_typed_after(store, tx, &stop);
+        let found = super::bounds::find_ill_typed_after(tx, &stop, commit_memory);
         gate.ill_typed = Some(found);
         gate.checked.verdict = match found {
             Some(None) => Verdict::Consistent,
