@@ -50,7 +50,7 @@ pub struct MutationPipeline {
     last_reasoning_run: RwLock<Option<ReasoningRunRecord>>,
     preparation: Arc<Preparation>,
     #[cfg(any(test, feature = "fault-points"))]
-    before_delta_reasoning: Arc<parking_lot::Mutex<Option<DeltaHoldSite>>>,
+    holds: Arc<parking_lot::Mutex<[Option<HoldSite>; 4]>>,
 }
 
 impl Drop for MutationPipeline {
@@ -76,7 +76,7 @@ impl MutationPipeline {
             reasoner,
             last_reasoning_run: RwLock::new(None),
             #[cfg(any(test, feature = "fault-points"))]
-            before_delta_reasoning: Arc::default(),
+            holds: Arc::default(),
         }
     }
 
@@ -137,20 +137,45 @@ impl MutationPipeline {
     /// Arms a one-shot hold on this pipeline just before delta reasoning starts.
     #[cfg(any(test, feature = "fault-points"))]
     pub fn hold_before_delta_reasoning(&self) -> DeltaReasoningHold {
+        self.arm_hold(HoldPoint::BeforeDeltaReasoning)
+    }
+
+    /// Arms a one-shot hold on this pipeline before the rule/QL rejection follow-up.
+    #[cfg(any(test, feature = "fault-points"))]
+    pub fn hold_before_rejection_followup(&self) -> DeltaReasoningHold {
+        self.arm_hold(HoldPoint::BeforeRejectionFollowup)
+    }
+
+    /// Arms a one-shot hold on this pipeline after delta reasoning's retirement check and
+    /// before the OWL 2 DL bounds and consistency gate.
+    #[cfg(any(test, feature = "fault-points"))]
+    pub fn hold_before_dl_gate(&self) -> DeltaReasoningHold {
+        self.arm_hold(HoldPoint::BeforeDlGate)
+    }
+
+    /// Arms a one-shot hold on this pipeline just before the reasoned commit claim.
+    #[cfg(any(test, feature = "fault-points"))]
+    pub fn hold_before_commit_claim(&self) -> DeltaReasoningHold {
+        self.arm_hold(HoldPoint::BeforeCommitClaim)
+    }
+
+    #[cfg(any(test, feature = "fault-points"))]
+    fn arm_hold(&self, point: HoldPoint) -> DeltaReasoningHold {
         let (reached, wait) = mpsc::sync_channel(1);
         let (release, released) = mpsc::sync_channel(1);
         let (end, ended) = mpsc::sync_channel(1);
-        let site = DeltaHoldSite {
+        let site = HoldSite {
             reached,
             released,
             ended: end,
         };
         assert!(
-            self.before_delta_reasoning.lock().replace(site).is_none(),
-            "delta reasoning hold already armed"
+            self.holds.lock()[point as usize].replace(site).is_none(),
+            "pipeline hold {point:?} already armed"
         );
         DeltaReasoningHold {
-            slot: Arc::clone(&self.before_delta_reasoning),
+            holds: Arc::clone(&self.holds),
+            point,
             reached: wait,
             release: Some(release),
             ended,
@@ -158,8 +183,8 @@ impl MutationPipeline {
     }
 
     #[cfg(any(test, feature = "fault-points"))]
-    fn wait_before_delta_reasoning(&self) {
-        let held = self.before_delta_reasoning.lock().take();
+    fn wait_hold(&self, point: HoldPoint) {
+        let held = self.holds.lock()[point as usize].take();
         if let Some(held) = held {
             held.wait();
         }
@@ -374,7 +399,7 @@ impl MutationPipeline {
                 crate::ConsistencyStatus::Consistent
             );
             #[cfg(any(test, feature = "fault-points"))]
-            self.wait_before_delta_reasoning();
+            self.wait_hold(HoldPoint::BeforeDeltaReasoning);
             let (violations, mut materialisation, changed, literal_equality) =
                 crate::reasoning::apply_delta(
                     program,
@@ -492,6 +517,8 @@ impl MutationPipeline {
                 )
             };
             if rule_violation || ql_refusal.is_some() {
+                #[cfg(any(test, feature = "fault-points"))]
+                self.wait_hold(HoldPoint::BeforeRejectionFollowup);
                 // A list that stopped at its budget before its first entry has none to
                 // explain; the change is rejected all the same. The operator's record
                 // holds the whole first violation, whoever committed.
@@ -627,6 +654,8 @@ impl MutationPipeline {
                 None,
             ));
             // The owl2-dl mode: the state the commit leaves, under OWL 2 DL.
+            #[cfg(any(test, feature = "fault-points"))]
+            self.wait_hold(HoldPoint::BeforeDlGate);
             let dl = if self.store.dl().active() {
                 let mut bounds = crate::dl::bounds::prepare_with_memory(
                     &self.store,
@@ -702,6 +731,8 @@ impl MutationPipeline {
                 receipt,
                 &memory,
             );
+            #[cfg(any(test, feature = "fault-points"))]
+            self.wait_hold(HoldPoint::BeforeCommitClaim);
             if !ticket.begin_commit() {
                 return Err(MutationError::Cancelled);
             }
@@ -898,15 +929,24 @@ impl MutationPipeline {
 const DELTA_HOLD_LIMIT: Duration = Duration::from_secs(60);
 
 #[cfg(any(test, feature = "fault-points"))]
+#[derive(Clone, Copy, Debug)]
+enum HoldPoint {
+    BeforeDeltaReasoning = 0,
+    BeforeRejectionFollowup = 1,
+    BeforeDlGate = 2,
+    BeforeCommitClaim = 3,
+}
+
+#[cfg(any(test, feature = "fault-points"))]
 #[derive(Debug)]
-struct DeltaHoldSite {
+struct HoldSite {
     reached: mpsc::SyncSender<()>,
     released: mpsc::Receiver<()>,
     ended: mpsc::SyncSender<bool>,
 }
 
 #[cfg(any(test, feature = "fault-points"))]
-impl DeltaHoldSite {
+impl HoldSite {
     fn wait(self) {
         let _ = self.reached.try_send(());
         let by_release =
@@ -915,12 +955,13 @@ impl DeltaHoldSite {
     }
 }
 
-/// A one-shot hold in [`MutationPipeline::apply`] just before delta reasoning starts:
-/// the write holds the engine's writer slot and waits until the hold is released or
-/// dropped (at most 60 seconds).
+/// A one-shot hold in [`MutationPipeline::apply`] at a named stage: the write holds
+/// the engine's writer slot and waits until the hold is released or dropped (at most
+/// 60 seconds).
 #[cfg(any(test, feature = "fault-points"))]
 pub struct DeltaReasoningHold {
-    slot: Arc<parking_lot::Mutex<Option<DeltaHoldSite>>>,
+    holds: Arc<parking_lot::Mutex<[Option<HoldSite>; 4]>>,
+    point: HoldPoint,
     reached: mpsc::Receiver<()>,
     release: Option<mpsc::SyncSender<()>>,
     ended: mpsc::Receiver<bool>,
@@ -932,7 +973,7 @@ impl DeltaReasoningHold {
     pub fn wait(&self, deadline: Duration) {
         self.reached
             .recv_timeout(deadline)
-            .expect("the write did not reach delta reasoning");
+            .unwrap_or_else(|_| panic!("the write did not reach {:?}", self.point));
     }
 
     /// Releases the held write and waits until it has resumed; `false` if it went on by
@@ -946,6 +987,6 @@ impl DeltaReasoningHold {
 #[cfg(any(test, feature = "fault-points"))]
 impl Drop for DeltaReasoningHold {
     fn drop(&mut self) {
-        *self.slot.lock() = None;
+        self.holds.lock()[self.point as usize] = None;
     }
 }
