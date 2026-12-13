@@ -742,8 +742,11 @@ fn reads_differently(store: &StoreService, at: Revision<'_>) -> Option<String> {
 fn by_index(snapshot: &Snapshot) -> Option<Option<String>> {
     use nrese_owl::vocab::RDFS;
     let id = |iri: &str| snapshot.lookup(NamedNodeRef::new_unchecked(iri).into());
-    let asserted =
-        |s, p, o| snapshot.quads_for_pattern_in(ReadModel::Asserted, &any_graph(s, p, o));
+    let asserted = |s, p, o| {
+        #[cfg(test)]
+        kept_annotation_tests::probed(true);
+        snapshot.quads_for_pattern_in(ReadModel::Asserted, &any_graph(s, p, o))
+    };
     let properties: Vec<_> = annotation_properties(snapshot, |_| true).collect();
     let schema = ["domain", "range", "subPropertyOf"].map(|l| id(&format!("{RDFS}{l}")));
     let axioms = |s: TermId| {
@@ -771,8 +774,11 @@ fn annotation_properties(
     let (ty, kinds) = (id(RDF_TYPE), nrese_owl::DECLARATION_KINDS.into_iter());
     let typed = kinds.filter(|&(_, k)| k == EntityKind::AnnotationProperty);
     let typed = typed.filter_map(move |(iri, _)| ty.and(id(iri)));
-    let quads =
-        move |a| snapshot.quads_for_pattern_in(ReadModel::Asserted, &any_graph(None, ty, Some(a)));
+    let quads = move |a| {
+        #[cfg(test)]
+        kept_annotation_tests::probed(true);
+        snapshot.quads_for_pattern_in(ReadModel::Asserted, &any_graph(None, ty, Some(a)))
+    };
     let named = typed.flat_map(quads).filter(move |q| readable(q.graph));
     let named = named
         .map(|q| q.subject)
@@ -792,6 +798,8 @@ pub(crate) fn may_name_annotation(snapshot: &Snapshot, term: TermId) -> bool {
 fn equal_terms(snapshot: &Snapshot) -> bool {
     let same_as = snapshot.lookup(NamedNodeRef::new_unchecked(OWL_SAME_AS).into());
     same_as.is_some_and(|p| {
+        #[cfg(test)]
+        kept_annotation_tests::probed(false);
         let pattern = any_graph(None, Some(p), None);
         let mut equal = snapshot.quads_for_pattern_in(ReadModel::Materialised, &pattern);
         equal.any(|q| q.object != q.subject)
@@ -1934,6 +1942,10 @@ pub(crate) fn refuse_unless_complete(
 #[cfg(test)]
 #[path = "../query_tests.rs"]
 pub(in crate::dl) mod cancellation_tests;
+
+#[cfg(test)]
+#[path = "../kept_annotation_tests.rs"]
+mod kept_annotation_tests;
 
 #[cfg(test)]
 #[path = "../envelope_tests.rs"]

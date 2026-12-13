@@ -447,7 +447,7 @@ fn a_cold_build_keeps_the_cached_ontology_of_its_own_revision() {
 }
 
 /// Commits `update` (with the prefixes of [`decided_then`]) through the `owl2-dl` pipeline.
-fn commit(pipeline: &crate::MutationPipeline, update: &str) {
+pub(super) fn commit(pipeline: &crate::MutationPipeline, update: &str) {
     use crate::{MutationCommand, MutationTicket, Requester, SparqlUpdateRequest};
     pipeline
         .apply(
@@ -458,7 +458,7 @@ fn commit(pipeline: &crate::MutationPipeline, update: &str) {
         .unwrap();
 }
 
-const MARK_PREFIXES: &str = "PREFIX : <urn:test:> PREFIX owl: <http://www.w3.org/2002/07/owl#> \
+pub(super) const MARK_PREFIXES: &str = "PREFIX : <urn:test:> PREFIX owl: <http://www.w3.org/2002/07/owl#> \
      PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#> ";
 
 /// A store under `owl2-dl` with `first` committed, `then` set to be committed once what a
@@ -685,7 +685,8 @@ thread_local! {
 }
 
 /// Data a read leaves the rules route for: OWL 2 RL has no rule for a union as a superclass.
-const OFF_ROUTE: &str = ":Pet rdfs:subClassOf [ owl:unionOf ( :Dog :Cat ) ] . :tib a :Pet . ";
+pub(super) const OFF_ROUTE: &str =
+    ":Pet rdfs:subClassOf [ owl:unionOf ( :Dog :Cat ) ] . :tib a :Pet . ";
 
 /// `ASK { :tib a :Pet }` over a store under `owl2-dl` (with `config`) with [`OFF_ROUTE`] and
 /// `data` committed, read committed and then inside a transaction adding `pending`: for each
