@@ -4526,12 +4526,18 @@ pub(crate) mod test_memory_watch {
 
     thread_local! {
         static OVERRIDE: Cell<Option<Override>> = const { Cell::new(None) };
+        static ONCE: Cell<bool> = const { Cell::new(false) };
         static MADE: Cell<usize> = const { Cell::new(0) };
     }
 
     /// The override for a watch being made now; it counts the watch ([`made`]).
     pub(super) fn current() -> Option<Override> {
-        let current = OVERRIDE.get();
+        let current = if ONCE.get() {
+            ONCE.set(false);
+            OVERRIDE.take()
+        } else {
+            OVERRIDE.get()
+        };
         if current.is_some() {
             MADE.set(MADE.get() + 1);
         }
@@ -4545,15 +4551,34 @@ pub(crate) mod test_memory_watch {
 
     /// Installs `read` under `limit` for watches created on this thread while `run` executes.
     pub(crate) fn with<T>(limit: u64, read: fn() -> Reading, run: impl FnOnce() -> T) -> T {
-        struct Guard(Option<Override>);
+        struct Guard(Option<Override>, bool);
         impl Drop for Guard {
             fn drop(&mut self) {
                 OVERRIDE.set(self.0);
+                ONCE.set(self.1);
             }
         }
         let previous = OVERRIDE.replace(Some((limit, read)));
+        let previous_once = ONCE.replace(false);
         MADE.set(0);
-        let _guard = Guard(previous);
+        let _guard = Guard(previous, previous_once);
+        run()
+    }
+
+    /// Installs `read` under `limit` for the next watch created on this thread while `run`
+    /// executes; later watches use the store's own memory setting.
+    pub(crate) fn with_once<T>(limit: u64, read: fn() -> Reading, run: impl FnOnce() -> T) -> T {
+        struct Guard(Option<Override>, bool);
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                OVERRIDE.set(self.0);
+                ONCE.set(self.1);
+            }
+        }
+        let previous = OVERRIDE.replace(Some((limit, read)));
+        let previous_once = ONCE.replace(true);
+        MADE.set(0);
+        let _guard = Guard(previous, previous_once);
         run()
     }
 }
@@ -6097,6 +6122,10 @@ mod context_tests {
 #[cfg(test)]
 #[path = "certificate_lifecycle_tests.rs"]
 mod certificate_lifecycle_tests;
+
+#[cfg(test)]
+#[path = "retired_rules_tests.rs"]
+mod retired_rules_tests;
 
 #[cfg(test)]
 #[path = "read_basis_tests.rs"]

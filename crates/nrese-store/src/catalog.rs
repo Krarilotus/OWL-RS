@@ -462,6 +462,10 @@ pub struct Catalog {
     unavailable: RwLock<BTreeMap<String, (String, Option<String>)>>,
     /// Ids (ASCII lowercase) being created or removed.
     reserved: Mutex<BTreeSet<String>>,
+    /// One-shot test hold placed after a rebuild chooses its program and before it takes
+    /// the writer slot.
+    #[cfg(feature = "fault-points")]
+    rebuild_hold: Arc<Mutex<Option<RebuildHoldSite>>>,
 }
 
 /// An id reserved by a creation or removal, until it is dropped.
@@ -552,6 +556,8 @@ impl Catalog {
             others: RwLock::default(),
             unavailable: RwLock::default(),
             reserved: Mutex::default(),
+            #[cfg(feature = "fault-points")]
+            rebuild_hold: Arc::default(),
         };
         if let Some(root) = &repositories.root
             && let Ok(entries) = std::fs::read_dir(root)
@@ -1043,6 +1049,94 @@ impl Catalog {
     /// The server's reasoning, for repositories whose settings name none.
     pub fn server_reasoner(&self) -> &ReasonerService {
         &self.reasoner
+    }
+
+    /// Arms a one-shot hold after a rebuild chooses its program and before it takes the
+    /// writer slot.
+    #[cfg(feature = "fault-points")]
+    pub fn hold_before_rebuild(&self) -> RebuildHold {
+        let (reached, wait) = std::sync::mpsc::sync_channel(1);
+        let (release, released) = std::sync::mpsc::sync_channel(1);
+        let (ended_tx, ended) = std::sync::mpsc::sync_channel(1);
+        let site = RebuildHoldSite {
+            reached,
+            released,
+            ended: ended_tx,
+        };
+        assert!(
+            self.rebuild_hold.lock().replace(site).is_none(),
+            "rebuild hold already armed"
+        );
+        RebuildHold {
+            slot: Arc::clone(&self.rebuild_hold),
+            reached: wait,
+            release: Some(release),
+            ended,
+        }
+    }
+
+    /// Waits on the armed rebuild hold, if any.
+    #[cfg(feature = "fault-points")]
+    pub fn wait_rebuild_hold(&self) {
+        let held = self.rebuild_hold.lock().take();
+        if let Some(held) = held {
+            held.wait();
+        }
+    }
+}
+
+#[cfg(feature = "fault-points")]
+const REBUILD_HOLD_LIMIT: std::time::Duration = std::time::Duration::from_secs(60);
+
+#[cfg(feature = "fault-points")]
+#[derive(Debug)]
+struct RebuildHoldSite {
+    reached: std::sync::mpsc::SyncSender<()>,
+    released: std::sync::mpsc::Receiver<()>,
+    ended: std::sync::mpsc::SyncSender<bool>,
+}
+
+#[cfg(feature = "fault-points")]
+impl RebuildHoldSite {
+    fn wait(self) {
+        let _ = self.reached.try_send(());
+        let by_release = self.released.recv_timeout(REBUILD_HOLD_LIMIT)
+            != Err(std::sync::mpsc::RecvTimeoutError::Timeout);
+        let _ = self.ended.try_send(by_release);
+    }
+}
+
+/// A one-shot hold after a rebuild chooses its program and before it takes the writer slot:
+/// waits until released or dropped (at most 60 seconds).
+#[cfg(feature = "fault-points")]
+pub struct RebuildHold {
+    slot: Arc<Mutex<Option<RebuildHoldSite>>>,
+    reached: std::sync::mpsc::Receiver<()>,
+    release: Option<std::sync::mpsc::SyncSender<()>>,
+    ended: std::sync::mpsc::Receiver<bool>,
+}
+
+#[cfg(feature = "fault-points")]
+impl RebuildHold {
+    /// Waits until the rebuild has chosen its program and reached the hold.
+    pub fn wait(&self, deadline: std::time::Duration) {
+        self.reached
+            .recv_timeout(deadline)
+            .expect("the rebuild did not reach the hold");
+    }
+
+    /// Releases the held rebuild and waits until it has resumed; `false` if it went on by
+    /// itself at the hold limit first or did not resume in time.
+    pub fn release(mut self, deadline: std::time::Duration) -> bool {
+        self.release.take();
+        self.ended.recv_timeout(deadline) == Ok(true)
+    }
+}
+
+#[cfg(feature = "fault-points")]
+impl Drop for RebuildHold {
+    fn drop(&mut self) {
+        *self.slot.lock() = None;
     }
 }
 

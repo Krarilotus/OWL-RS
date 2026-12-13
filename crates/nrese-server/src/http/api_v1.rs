@@ -760,6 +760,8 @@ pub async fn rematerialise(
         .materialised_program()
         .ok_or_else(|| ApiError::not_found("reasoning is off: nothing to materialise"))?;
     Ok(admin_publication(state, move |state, publication| {
+        #[cfg(feature = "fault-points")]
+        state.repositories().wait_rebuild_hold();
         state
             .store()
             .rematerialise_recording(program, nrese_reasoner::eval::NEVER, publication)
@@ -1057,11 +1059,12 @@ fn import_worker(
     store.load_panic_point(nrese_store::LoadPanic::AfterReturn);
     drop(remove);
     settling();
-    let reasoning = state
-        .pipeline()
-        .reasoner()
-        .config()
-        .materialised_program()
+    let program = state.pipeline().reasoner().config().materialised_program();
+    #[cfg(feature = "fault-points")]
+    if program.is_some() {
+        state.repositories().wait_rebuild_hold();
+    }
+    let reasoning = program
         .map(|program| store.rematerialise(program))
         .transpose()
         .map_err(|error| ImportIssue::Settle {
