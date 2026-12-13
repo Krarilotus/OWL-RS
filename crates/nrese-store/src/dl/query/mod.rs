@@ -733,13 +733,30 @@ fn reads_differently(store: &StoreService, at: Revision<'_>) -> Option<String> {
 
 /// What the store's indexes decide of [`reads_differently`] without the ontology: `Some`
 /// with the reason or with none, `None` where only the ontology decides. Annotation-property
-/// axioms exactly, by the reader's rule: an annotation property (declared by the reader's
-/// table, OWL 1's `owl:OntologyProperty` too, or built in) as
-/// the subject of `rdfs:domain`, `rdfs:range` or `rdfs:subPropertyOf`, or as the object of
-/// one whose subject is none; the smallest named, probed per property. A
-/// pun needs a term equal to another: without one there is none; with one, the ontology
-/// decides.
+/// axioms ([`annotation_axioms`]), as the publication keeps them. A pun needs a term equal to
+/// another, in the read's own view: without one there is none; with one, the ontology decides.
 fn by_index(snapshot: &Snapshot) -> Option<Option<String>> {
+    #[cfg(test)]
+    let unkept = kept_annotation_tests::UNKEPT.get();
+    #[cfg(not(test))]
+    let unkept = false;
+    let axioms = if unkept {
+        annotation_axioms(snapshot)
+    } else {
+        crate::service::PublicationBasis::annotations(snapshot, annotation_axioms)
+    };
+    if let Some(why) = axioms {
+        return Some(Some(why));
+    }
+    (!equal_terms(snapshot)).then_some(None)
+}
+
+/// [`by_index`]'s annotation-property axioms exactly, by the reader's rule: an annotation
+/// property (declared by the reader's table, OWL 1's `owl:OntologyProperty` too, or built in)
+/// as the subject of `rdfs:domain`, `rdfs:range` or `rdfs:subPropertyOf`, or as the object of
+/// one whose subject is none; the smallest named, probed per property, as its reason. Read
+/// from the asserted statements of every graph alone.
+fn annotation_axioms(snapshot: &Snapshot) -> Option<String> {
     use nrese_owl::vocab::RDFS;
     let id = |iri: &str| snapshot.lookup(NamedNodeRef::new_unchecked(iri).into());
     let asserted = |s, p, o| {
@@ -755,10 +772,8 @@ fn by_index(snapshot: &Snapshot) -> Option<Option<String>> {
         let mut under = under.into_iter().flatten();
         schema.into_iter().flatten().any(of) || under.any(|q| !properties.contains(&q.subject))
     };
-    if let Some(property) = properties.iter().copied().filter(|&s| axioms(s)).min() {
-        return Some(Some(annotation_reason(snapshot, property.raw())));
-    }
-    (!equal_terms(snapshot)).then_some(None)
+    let property = properties.iter().copied().filter(|&s| axioms(s)).min()?;
+    Some(annotation_reason(snapshot, property.raw()))
 }
 
 /// The annotation properties by the reader's rule: declared by its table (OWL 1's
