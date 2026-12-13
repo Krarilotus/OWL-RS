@@ -428,7 +428,7 @@ fn a_kept_decision_is_told_as_deciding_anew_tells_after_each_event() {
         "a no-op load",
         "quarantine, a repair commit and revalidation",
     ];
-    let (mut wrong, mut unmet) = (Vec::new(), Vec::new());
+    let (mut wrong, mut unmet, mut refused) = (Vec::new(), Vec::new(), Vec::new());
     for event in events {
         let dir = tempfile::tempdir().expect("store directory");
         let (store, axiom) = match after(event, dir.path()) {
@@ -439,18 +439,26 @@ fn a_kept_decision_is_told_as_deciding_anew_tells_after_each_event() {
             }
         };
         let full = store.engine().snapshot();
-        let support = (store.read_snapshot(Some(&reader_by_support()))).expect("the view");
+        // Where nothing vouches that the inferred statements are the rules' closure, the store
+        // refuses the reader by support its view (`StoreError::NotRematerialised`): it is told
+        // no status, and only the reader of every graph reads.
+        let support = match store.read_snapshot(Some(&reader_by_support())) {
+            Ok(view) => Some(view),
+            Err(crate::StoreError::NotRematerialised { .. }) => {
+                refused.push(event);
+                None
+            }
+            Err(other) => panic!("{event}: the reader's view: {other}"),
+        };
+        let by_support = support.as_ref().map(|snapshot| Revision::View {
+            base: &full,
+            snapshot,
+        });
         let reads = [
-            ("every graph", Revision::Committed(&full)),
-            (
-                "by support",
-                Revision::View {
-                    base: &full,
-                    snapshot: &support,
-                },
-            ),
+            ("every graph", Some(Revision::Committed(&full))),
+            ("by support", by_support),
         ];
-        for (reader, at) in reads {
+        for (reader, at) in reads.into_iter().filter_map(|(r, at)| Some((r, at?))) {
             let read = || (by_index(at.snapshot()), reads_differently(&store, at));
             let (told, again, anew) = (read(), read(), unkept(read));
             if told != anew || again != anew || names_the_axiom(&told.0) != axiom {
@@ -461,8 +469,9 @@ fn a_kept_decision_is_told_as_deciding_anew_tells_after_each_event() {
             }
         }
     }
+    eprintln!("the reader by support refused its view after: {refused:?}");
     assert!(
-        wrong.is_empty() && unmet.is_empty(),
-        "wrong: {wrong:#?}\nunmet: {unmet:#?}"
+        wrong.is_empty() && unmet.is_empty() && !refused.contains(&"a commit adds the axiom"),
+        "wrong: {wrong:#?}\nunmet: {unmet:#?}\nthe reader by support refused after: {refused:?}"
     );
 }
