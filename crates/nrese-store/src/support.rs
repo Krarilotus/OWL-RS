@@ -2006,10 +2006,15 @@ impl Generation {
         }
     }
 
+    /// Whether this generation vouches for a stack recorded by `state`: with rules
+    /// registered, only where those rules made it; with none registered, only on a store
+    /// where no rules were ever registered (`!self.ever`, a library store). Once rules have
+    /// been registered, clearing them (`None`) vouches for nothing.
     pub(crate) fn vouches_for(&self, state: &crate::ReasoningState, hide: bool) -> bool {
-        self.rules
-            .as_ref()
-            .is_none_or(|rules| state.made_by(rules, hide))
+        match &self.rules {
+            Some(rules) => state.made_by(rules, hide),
+            None => !self.ever,
+        }
     }
 }
 
@@ -2018,7 +2023,8 @@ impl Generation {
 /// kept, its certificate gone: nothing vouches for it); `hide`: unnamed classes' memberships
 /// left out ([`Compilation::hide_unnamed_classes`]). No rules registered count as other rules
 /// here: a view of the inferences a reader's graphs support needs rules to be made at all, so
-/// that reader is refused while the store's label goes by its marker ([`Generation::vouches_for`]).
+/// that reader is refused, and after any registration clearing the rules also stops vouching
+/// for an existing reasoned stack ([`Generation::vouches_for`]).
 fn made_with_other_rules(generation: &Generation, snapshot: &Snapshot, hide: bool) -> bool {
     let rules = generation.rules.as_ref();
     match crate::service::Certificate::of(snapshot) {

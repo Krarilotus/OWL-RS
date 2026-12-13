@@ -1214,9 +1214,11 @@ impl StoreService {
 
     /// Whether the store vouches for the stack `state` records: never on a replica (its reads
     /// are told `not-certified`, [`crate::StoreConfig::replica`]), and only where the rules
-    /// registered made it ([`Self::use_reasoning_rules`]); with none registered, as its marker
-    /// says, its label naming the marker's rules. Any other stack is read as stored and told
-    /// `not-certified` until it is rebuilt. A reader of some graphs who sees inferences is
+    /// registered made it ([`Self::use_reasoning_rules`]); with none ever registered (a
+    /// library store), as its marker says, its label naming the marker's rules. Once rules
+    /// have been registered, clearing them (`None`) vouches for nothing: any remaining stack
+    /// is read as stored and told `not-certified` until the rules that made it are registered
+    /// again, or it is rebuilt or cleared. A reader of some graphs who sees inferences is
     /// refused with no rules registered all the same: the view of what its graphs support
     /// needs rules to be made at all.
     fn read_basis(
@@ -2174,7 +2176,8 @@ impl StoreService {
     /// the support graph sets of [`Self::read_snapshot`]. The mutation pipeline registers
     /// its own. What the store vouches for follows them: a stack other
     /// rules made is read as stored and told `not-certified` until it is rebuilt; with `None`
-    /// after a registration it is told what its marker says again. Taken under the writer
+    /// after a registration the store vouches for no reasoned stack, so any remaining stack is
+    /// told `not-certified`. Taken under the writer
     /// slot, as every change of the certificate: it waits for a write, a bulk load or a
     /// rematerialisation running meanwhile, and must not be called by a holder of the slot.
     pub fn use_reasoning_rules(&self, rules: Option<nrese_reasoner::RuleProgram>) {
@@ -2189,6 +2192,13 @@ impl StoreService {
         hooks::run(&hooks::AFTER_RULES_REGISTERED);
         self.recertify(&tx, generation.clone(), |_| {}, None);
         self.supports.set_generation(generation);
+    }
+
+    /// Whether rules are registered now ([`Self::use_reasoning_rules`]). For tests: a write
+    /// path without a reasoner over such a store registers none.
+    #[doc(hidden)]
+    pub fn rules_registered(&self) -> bool {
+        self.supports.generation().rules.is_some()
     }
 
     /// Switches the `owl2-dl` mode's work on or off ([`crate::dl`]): the mutation
@@ -4552,12 +4562,18 @@ pub(crate) mod test_memory_watch {
 
     thread_local! {
         static OVERRIDE: Cell<Option<Override>> = const { Cell::new(None) };
+        static ONCE: Cell<bool> = const { Cell::new(false) };
         static MADE: Cell<usize> = const { Cell::new(0) };
     }
 
     /// The override for a watch being made now; it counts the watch ([`made`]).
     pub(super) fn current() -> Option<Override> {
-        let current = OVERRIDE.get();
+        let current = if ONCE.get() {
+            ONCE.set(false);
+            OVERRIDE.take()
+        } else {
+            OVERRIDE.get()
+        };
         if current.is_some() {
             MADE.set(MADE.get() + 1);
         }
@@ -4571,15 +4587,34 @@ pub(crate) mod test_memory_watch {
 
     /// Installs `read` under `limit` for watches created on this thread while `run` executes.
     pub(crate) fn with<T>(limit: u64, read: fn() -> Reading, run: impl FnOnce() -> T) -> T {
-        struct Guard(Option<Override>);
+        struct Guard(Option<Override>, bool);
         impl Drop for Guard {
             fn drop(&mut self) {
                 OVERRIDE.set(self.0);
+                ONCE.set(self.1);
             }
         }
         let previous = OVERRIDE.replace(Some((limit, read)));
+        let previous_once = ONCE.replace(false);
         MADE.set(0);
-        let _guard = Guard(previous);
+        let _guard = Guard(previous, previous_once);
+        run()
+    }
+
+    /// Installs `read` under `limit` for the next watch created on this thread while `run`
+    /// executes; later watches use the store's own memory setting.
+    pub(crate) fn with_once<T>(limit: u64, read: fn() -> Reading, run: impl FnOnce() -> T) -> T {
+        struct Guard(Option<Override>, bool);
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                OVERRIDE.set(self.0);
+                ONCE.set(self.1);
+            }
+        }
+        let previous = OVERRIDE.replace(Some((limit, read)));
+        let previous_once = ONCE.replace(true);
+        MADE.set(0);
+        let _guard = Guard(previous, previous_once);
         run()
     }
 }
@@ -5322,7 +5357,7 @@ mod marker_tests {
             "vouches rejects a certificate for a different fingerprint"
         );
         store.use_reasoning_rules(None);
-        assert_eq!(literal(), Some(super::Literal::Unknown));
+        assert_eq!(literal(), None);
         assert_eq!(store.consistency(), crate::ConsistencyStatus::Unknown);
     }
 
@@ -6123,6 +6158,10 @@ mod context_tests {
 #[cfg(test)]
 #[path = "certificate_lifecycle_tests.rs"]
 mod certificate_lifecycle_tests;
+
+#[cfg(test)]
+#[path = "retired_rules_tests.rs"]
+mod retired_rules_tests;
 
 #[cfg(test)]
 #[path = "read_basis_tests.rs"]

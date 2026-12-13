@@ -753,21 +753,17 @@ pub async fn rematerialise(
     Repository(state): Repository,
 ) -> Result<Response, ApiError> {
     guard::enforce_admin_write(&state, &authenticated).await?;
-    let program = state
-        .pipeline()
-        .reasoner()
-        .config()
-        .materialised_program()
-        .ok_or_else(|| ApiError::not_found("reasoning is off: nothing to materialise"))?;
     Ok(admin_publication(state, move |state, publication| {
-        state
-            .store()
-            .rematerialise_recording(program, nrese_reasoner::eval::NEVER, publication)
-            .map(|report| Json(ReasoningRun::from(&report)))
-            .map_err(|error| {
-                super::sparql::memory_stopped(&error)
-                    .unwrap_or_else(|| ApiError::internal(error.to_string()))
-            })
+        match state
+            .repositories()
+            .rebuild_registered(state.repository_id(), Some(publication))
+        {
+            Ok(Some(report)) => Ok(Json(ReasoningRun::from(&report))),
+            Ok(None) => Err(ApiError::not_found(
+                "reasoning is off: nothing to materialise",
+            )),
+            Err(error) => Err(error.into()),
+        }
     })
     .await)
 }
@@ -993,7 +989,10 @@ pub async fn import(
                     match (
                         load.revision(),
                         quarantined,
-                        super::sparql::memory_stopped(error),
+                        error
+                            .stop()
+                            .as_ref()
+                            .and_then(super::sparql::memory_stopped),
                     ) {
                         // A load that published and quarantined nothing, whose reasoning the
                         // process's memory stopped: answered as the stop; the import may be
@@ -1032,7 +1031,7 @@ enum ImportIssue {
         revision: u64,
         /// The load's quarantine, if it kept one.
         quarantined: Option<String>,
-        error: nrese_store::StoreError,
+        error: crate::repositories::CatalogError,
     },
 }
 
@@ -1058,12 +1057,8 @@ fn import_worker(
     drop(remove);
     settling();
     let reasoning = state
-        .pipeline()
-        .reasoner()
-        .config()
-        .materialised_program()
-        .map(|program| store.rematerialise(program))
-        .transpose()
+        .repositories()
+        .rebuild_registered(state.repository_id(), None)
         .map_err(|error| ImportIssue::Settle {
             revision: loaded.revision,
             quarantined: loaded.load.clone(),
@@ -1154,7 +1149,18 @@ fn start_import(
                 Some(detail) => JobFailure::Failed(detail),
                 None => JobFailure::of_load(error, retry, Some(state.repositories().data_dir())),
             }),
-            Err(ImportIssue::Settle { error, .. }) => Err(JobFailure::Failed(error.to_string())),
+            // A load that published and quarantined nothing is told by its reasoning's error
+            // alone: there is nothing it must not be sent again for.
+            Err(ImportIssue::Settle {
+                revision,
+                quarantined,
+                error,
+            }) => Err(JobFailure::Failed(match (load.revision(), quarantined) {
+                (None, None) => error.to_string(),
+                _ => format!(
+                    "the load completed at published revision {revision}. Reasoning failed: {error}. Don't {retry} it again."
+                ),
+            })),
         };
         job.finish(outcome);
     });

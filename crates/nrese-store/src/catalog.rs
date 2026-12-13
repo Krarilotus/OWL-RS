@@ -51,6 +51,10 @@ pub enum CatalogError {
     /// The store or its files failed.
     #[error("{0}")]
     Store(String),
+    /// The repository can't serve (a failed change left it in no known state, or it
+    /// didn't open at start).
+    #[error("{0}")]
+    Unavailable(String),
     /// Stopped for the process's memory before anything was published: past its limit, or
     /// its memory unread ([`StoreError::ProcessMemoryLimit`],
     /// [`StoreError::MemoryUnreadable`], whose words it keeps).
@@ -462,6 +466,10 @@ pub struct Catalog {
     unavailable: RwLock<BTreeMap<String, (String, Option<String>)>>,
     /// Ids (ASCII lowercase) being created or removed.
     reserved: Mutex<BTreeSet<String>>,
+    /// One-shot test hold placed after a rebuild chooses its program and before it takes
+    /// the writer slot.
+    #[cfg(feature = "fault-points")]
+    rebuild_hold: Arc<Mutex<Option<RebuildHoldSite>>>,
 }
 
 /// An id reserved by a creation or removal, until it is dropped.
@@ -552,6 +560,8 @@ impl Catalog {
             others: RwLock::default(),
             unavailable: RwLock::default(),
             reserved: Mutex::default(),
+            #[cfg(feature = "fault-points")]
+            rebuild_hold: Arc::default(),
         };
         if let Some(root) = &repositories.root
             && let Ok(entries) = std::fs::read_dir(root)
@@ -1004,8 +1014,23 @@ impl Catalog {
             match settle(&store, &reasoner, Some(recording)) {
                 Ok(()) => {}
                 // One commit that didn't happen: the inferences are the old ones. A stop for
-                // the process's memory is told as one: nothing was published.
+                // the process's memory is told as one: nothing was published. If the store
+                // holds a quarantine hold, revalidate under the previous reasoner before
+                // restoring its write path so a revalidation cancelled by retirement is redone.
                 Err(error) if !recording.installed() => {
+                    if crate::service::Certificate::assessment(
+                        &store.engine().snapshot(),
+                        store.config().replica,
+                    )
+                    .held
+                        && let Err(back) = settle(&store, previous.reasoner(), None)
+                    {
+                        tracing::error!(
+                            repository = %id,
+                            error = %back,
+                            "revalidation after a failed rules change failed; the store stays in quarantine"
+                        );
+                    }
                     restore();
                     return Err(CatalogError::of_store(&error));
                 }
@@ -1040,9 +1065,191 @@ impl Catalog {
         self.get(id).map(|repository| repository.observe())
     }
 
+    fn missing_or_unavailable(&self, id: &str) -> CatalogError {
+        match self.unavailable(id) {
+            Some(why) => CatalogError::Unavailable(why),
+            None => CatalogError::NotFound(format!("no repository '{id}'")),
+        }
+    }
+
+    /// Recomputes repository `id`'s inferences under its currently registered rules, never
+    /// publishing a closure computed under rules retired meanwhile.
+    ///
+    /// Holds the repository's lifecycle lock only to observe the current write path and
+    /// check whether the repository was removed or became unavailable, drops it before
+    /// rebuilding so a removal never waits for a rebuild, and stops the rebuild if that
+    /// write path is retired. When retirement cancels the rebuild, another round observes
+    /// after the lifecycle operation that retired it finishes; a removed or unavailable
+    /// repository is terminal.
+    ///
+    /// Returns `Ok(None)` when reasoning is off. Refused on a read replica as the catalogue's
+    /// other writes are.
+    pub fn rebuild_registered(
+        &self,
+        id: &str,
+        publication: Option<RecordPublication>,
+    ) -> Result<Option<crate::MaterialisationReport>, CatalogError> {
+        self.refuse_on_replica()?;
+        let repository = self
+            .get(id)
+            .ok_or_else(|| self.missing_or_unavailable(id))?;
+        loop {
+            let (store, pipeline, program) = {
+                let _lifecycle = repository.lifecycle.lock();
+                let pipeline = Arc::clone(&*repository.pipeline.read());
+                let store = Arc::clone(pipeline.store());
+                if let Some(gone) = self.gone(id, &repository, &store) {
+                    return Err(gone);
+                }
+                if let Some(why) = store.unavailable() {
+                    return Err(CatalogError::Unavailable(why.to_owned()));
+                }
+                if pipeline.is_retired() {
+                    return Err(CatalogError::Unavailable(format!(
+                        "repository '{id}' is unavailable"
+                    )));
+                }
+                let Some(program) = pipeline.reasoner().config().materialised_program() else {
+                    return Ok(None);
+                };
+                (store, pipeline, program)
+            };
+            #[cfg(feature = "fault-points")]
+            self.wait_rebuild_hold();
+            match store.rematerialise_noted(
+                &program,
+                &|| pipeline.is_retired(),
+                publication.as_ref(),
+            ) {
+                // A removal doesn't wait for the writer slot: one that came after the
+                // rebuild's last stop check leaves its publication on the removed store, which
+                // the catalog no longer serves. The rebuild is told as the removal it met.
+                Ok(report) => match self.gone(id, &repository, &store) {
+                    Some(gone) => return Err(gone),
+                    None => return Ok(Some(report)),
+                },
+                Err(StoreError::MaterialisationCancelled) if pipeline.is_retired() => continue,
+                Err(error) => return Err(CatalogError::of_store(&error)),
+            }
+        }
+    }
+
+    /// Whether repository `id`, observed as `repository`, is no longer the catalog's: removed
+    /// (not found) or moved to the unavailable ones. Never for the default repository.
+    fn gone(
+        &self,
+        id: &str,
+        repository: &Repository,
+        store: &StoreService,
+    ) -> Option<CatalogError> {
+        if id == DEFAULT_REPOSITORY
+            || self
+                .others
+                .read()
+                .get(id)
+                .is_some_and(|r| Arc::ptr_eq(&r.lifecycle, &repository.lifecycle))
+        {
+            return None;
+        }
+        Some(match store.unavailable() {
+            Some(why) if self.unavailable.read().contains_key(id) => {
+                CatalogError::Unavailable(why.to_owned())
+            }
+            _ => CatalogError::NotFound(format!("no repository '{id}'")),
+        })
+    }
+
     /// The server's reasoning, for repositories whose settings name none.
     pub fn server_reasoner(&self) -> &ReasonerService {
         &self.reasoner
+    }
+
+    /// Arms a one-shot hold after a rebuild chooses its program and before it takes the
+    /// writer slot.
+    #[cfg(feature = "fault-points")]
+    pub fn hold_before_rebuild(&self) -> RebuildHold {
+        let (reached, wait) = std::sync::mpsc::sync_channel(1);
+        let (release, released) = std::sync::mpsc::sync_channel(1);
+        let (ended_tx, ended) = std::sync::mpsc::sync_channel(1);
+        let site = RebuildHoldSite {
+            reached,
+            released,
+            ended: ended_tx,
+        };
+        assert!(
+            self.rebuild_hold.lock().replace(site).is_none(),
+            "rebuild hold already armed"
+        );
+        RebuildHold {
+            slot: Arc::clone(&self.rebuild_hold),
+            reached: wait,
+            release: Some(release),
+            ended,
+        }
+    }
+
+    /// Waits on the armed rebuild hold, if any.
+    #[cfg(feature = "fault-points")]
+    fn wait_rebuild_hold(&self) {
+        let held = self.rebuild_hold.lock().take();
+        if let Some(held) = held {
+            held.wait();
+        }
+    }
+}
+
+#[cfg(feature = "fault-points")]
+const REBUILD_HOLD_LIMIT: std::time::Duration = std::time::Duration::from_secs(60);
+
+#[cfg(feature = "fault-points")]
+#[derive(Debug)]
+struct RebuildHoldSite {
+    reached: std::sync::mpsc::SyncSender<()>,
+    released: std::sync::mpsc::Receiver<()>,
+    ended: std::sync::mpsc::SyncSender<bool>,
+}
+
+#[cfg(feature = "fault-points")]
+impl RebuildHoldSite {
+    fn wait(self) {
+        let _ = self.reached.try_send(());
+        let by_release = self.released.recv_timeout(REBUILD_HOLD_LIMIT)
+            != Err(std::sync::mpsc::RecvTimeoutError::Timeout);
+        let _ = self.ended.try_send(by_release);
+    }
+}
+
+/// A one-shot hold after a rebuild chooses its program and before it takes the writer slot:
+/// waits until released or dropped (at most 60 seconds).
+#[cfg(feature = "fault-points")]
+pub struct RebuildHold {
+    slot: Arc<Mutex<Option<RebuildHoldSite>>>,
+    reached: std::sync::mpsc::Receiver<()>,
+    release: Option<std::sync::mpsc::SyncSender<()>>,
+    ended: std::sync::mpsc::Receiver<bool>,
+}
+
+#[cfg(feature = "fault-points")]
+impl RebuildHold {
+    /// Waits until the rebuild has chosen its program and reached the hold.
+    pub fn wait(&self, deadline: std::time::Duration) {
+        self.reached
+            .recv_timeout(deadline)
+            .expect("the rebuild did not reach the hold");
+    }
+
+    /// Releases the held rebuild and waits until it has resumed; `false` if it went on by
+    /// itself at the hold limit first or did not resume in time.
+    pub fn release(mut self, deadline: std::time::Duration) -> bool {
+        self.release.take();
+        self.ended.recv_timeout(deadline) == Ok(true)
+    }
+}
+
+#[cfg(feature = "fault-points")]
+impl Drop for RebuildHold {
+    fn drop(&mut self) {
+        *self.slot.lock() = None;
     }
 }
 

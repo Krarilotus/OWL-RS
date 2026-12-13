@@ -805,7 +805,12 @@ impl MutationPipeline {
             crate::service::hooks::run(&crate::service::hooks::BEFORE_REVALIDATION);
             // In quarantine the commit checked only its own facts: revalidate everything, so
             // the store leaves quarantine once the data is repaired. The commit itself stands.
-            if quarantined && let Err(error) = self.store.rematerialise(&rules) {
+            if quarantined
+                && let Err(error) = self
+                    .store
+                    .rematerialise_until(&rules, &|| self.is_retired())
+                && !(matches!(error, StoreError::MaterialisationCancelled) && self.is_retired())
+            {
                 tracing::error!(%error, "revalidation after a commit in quarantine failed");
             }
             return Ok(report);
