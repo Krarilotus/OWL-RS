@@ -59,6 +59,33 @@ fn a_store_with_nothing_to_parse_opens_on_no_thread_of_its_own() {
 }
 
 #[test]
+fn a_store_naming_its_shapes_graph_with_no_shape_in_it_opens_on_no_thread_of_its_own() {
+    let dir = tempfile::tempdir().expect("dir");
+    let data = dir.path().join("store");
+    let named = dir.path().join("names.nt");
+    std::fs::write(
+        &named,
+        format!("<http://example.org/a> <http://example.org/names> <{DEFAULT_SHAPES_GRAPH}> .\n"),
+    )
+    .expect("write the statement");
+    let store = StoreService::new(StoreConfig::on_disk(&data)).expect("store");
+    store
+        .bulk_load(&BulkLoadRequest {
+            files: vec![named],
+            replace: false,
+            graph: GraphTarget::DefaultGraph,
+            invalid: Some(InvalidStatements::Strict),
+        })
+        .expect("load the statement");
+    drop(store);
+    assert_eq!(
+        open_pool_width(StoreConfig::on_disk(&data)),
+        None,
+        "a shapes graph that holds nothing is nothing to parse, whatever names its IRI"
+    );
+}
+
+#[test]
 fn a_store_with_pinned_queries_runs_them_on_the_query_stack_as_wide_as_the_callers_pool() {
     let dir = tempfile::tempdir().expect("dir");
     let config = StoreConfig {

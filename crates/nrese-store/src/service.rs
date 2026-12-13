@@ -4386,14 +4386,14 @@ impl StoreService {
 /// pool, Rayon would wait by running that pool's queued jobs, which may need what the
 /// caller holds.
 fn on_stack<T: Send>(width: usize, work: impl FnOnce() -> T + Send) -> std::io::Result<T> {
-    #[cfg(test)]
-    hooks::OPEN_POOL_WIDTH.set(Some(width));
     let pool = rayon::ThreadPoolBuilder::new()
         .num_threads(width)
         .stack_size(nrese_sparql_syntax::QUERY_STACK)
         .thread_name(|_| "nrese-open".to_owned())
         .build()
         .map_err(std::io::Error::other)?;
+    #[cfg(test)]
+    hooks::OPEN_POOL_WIDTH.set(Some(pool.current_num_threads()));
     std::thread::scope(|scope| {
         let thread = std::thread::Builder::new()
             .name("nrese-open-wait".to_owned())
@@ -4659,7 +4659,7 @@ pub(crate) mod hooks {
     thread_local! {
         pub(crate) static PROGRAM_COMPILED: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
         /// The width of the query-stack pool an open built for its kept shapes and pinned
-        /// queries, set when it builds one.
+        /// queries, as the built pool reports it.
         pub(crate) static OPEN_POOL_WIDTH: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
         /// Supply a withheld view for a test after the committed base has been pinned.
         pub(crate) static QUERY_VIEW: RefCell<Option<QueryView>> = const { RefCell::new(None) };
