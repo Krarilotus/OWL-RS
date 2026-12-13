@@ -1189,11 +1189,12 @@ impl StoreService {
 
     /// Whether the store vouches for the stack `state` records: never on a replica (its reads
     /// are told `not-certified`, [`crate::StoreConfig::replica`]), and only where the rules
-    /// registered made it ([`Self::use_reasoning_rules`]); with none registered, as its marker
-    /// says, its label naming the marker's rules. Any other stack is read as stored and told
-    /// `not-certified` until it is rebuilt. A reader of some graphs who sees inferences is
-    /// refused with no rules registered all the same: the view of what its graphs support
-    /// needs rules to be made at all.
+    /// registered made it ([`Self::use_reasoning_rules`]); with none ever registered (a
+    /// library store), as its marker says, its label naming the marker's rules. Once rules
+    /// have been registered, clearing them (`None`) vouches for nothing: any remaining stack
+    /// is read as stored and told `not-certified` until it is rebuilt or cleared. A reader of
+    /// some graphs who sees inferences is refused with no rules registered all the same: the
+    /// view of what its graphs support needs rules to be made at all.
     fn read_basis(
         &self,
         certificate: Option<Certificate>,
@@ -2148,7 +2149,8 @@ impl StoreService {
     /// the support graph sets of [`Self::read_snapshot`]. The mutation pipeline registers
     /// its own. What the store vouches for follows them: a stack other
     /// rules made is read as stored and told `not-certified` until it is rebuilt; with `None`
-    /// after a registration it is told what its marker says again. Taken under the writer
+    /// after a registration the store vouches for no reasoned stack, so any remaining stack is
+    /// told `not-certified`. Taken under the writer
     /// slot, as every change of the certificate: it waits for a write, a bulk load or a
     /// rematerialisation running meanwhile, and must not be called by a holder of the slot.
     pub fn use_reasoning_rules(&self, rules: Option<nrese_reasoner::RuleProgram>) {
@@ -5321,7 +5323,7 @@ mod marker_tests {
             "vouches rejects a certificate for a different fingerprint"
         );
         store.use_reasoning_rules(None);
-        assert_eq!(literal(), Some(super::Literal::Unknown));
+        assert_eq!(literal(), None);
         assert_eq!(store.consistency(), crate::ConsistencyStatus::Unknown);
     }
 

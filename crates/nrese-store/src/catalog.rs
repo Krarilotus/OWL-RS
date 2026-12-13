@@ -51,6 +51,10 @@ pub enum CatalogError {
     /// The store or its files failed.
     #[error("{0}")]
     Store(String),
+    /// The repository can't serve (a failed change left it in no known state, or it
+    /// didn't open at start).
+    #[error("{0}")]
+    Unavailable(String),
     /// Stopped for the process's memory before anything was published: past its limit, or
     /// its memory unread ([`StoreError::ProcessMemoryLimit`],
     /// [`StoreError::MemoryUnreadable`], whose words it keeps).
@@ -442,6 +446,16 @@ pub enum Removal {
     /// Its files are still held (or couldn't be deleted): its tombstone (or its directory's
     /// trash name) keeps it removed, and they are deleted at the next start.
     Pending,
+}
+
+/// When [`Catalog::rebuild_registered`] recomputes inferences under the repository's
+/// registered rules.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RebuildWhen {
+    /// Only if the store's reasoning is not already current for the registered rules.
+    IfStale,
+    /// Always (an explicit rebuild).
+    Always,
 }
 
 /// The repositories: the default one and the others, with their stores, write paths and
@@ -1010,8 +1024,23 @@ impl Catalog {
             match settle(&store, &reasoner, Some(recording)) {
                 Ok(()) => {}
                 // One commit that didn't happen: the inferences are the old ones. A stop for
-                // the process's memory is told as one: nothing was published.
+                // the process's memory is told as one: nothing was published. If the store
+                // holds a quarantine hold, revalidate under the previous reasoner before
+                // restoring its write path so a revalidation cancelled by retirement is redone.
                 Err(error) if !recording.installed() => {
+                    if crate::service::Certificate::assessment(
+                        &store.engine().snapshot(),
+                        store.config().replica,
+                    )
+                    .held
+                        && let Err(back) = settle(&store, previous.reasoner(), None)
+                    {
+                        tracing::error!(
+                            repository = %id,
+                            error = %back,
+                            "revalidation after a failed rules change failed; the store stays in quarantine"
+                        );
+                    }
                     restore();
                     return Err(CatalogError::of_store(&error));
                 }
@@ -1046,6 +1075,85 @@ impl Catalog {
         self.get(id).map(|repository| repository.observe())
     }
 
+    fn missing_or_unavailable(&self, id: &str) -> CatalogError {
+        match self.unavailable(id) {
+            Some(why) => CatalogError::Unavailable(why),
+            None => CatalogError::NotFound(format!("no repository '{id}'")),
+        }
+    }
+
+    /// Recomputes repository `id`'s inferences under its currently registered rules, never
+    /// publishing a closure computed under rules retired meanwhile.
+    ///
+    /// Holds the repository's lifecycle lock only to observe the current write path and
+    /// check whether the repository was removed or became unavailable, drops it before
+    /// rebuilding so a removal never waits for a rebuild, and stops the rebuild if that
+    /// write path is retired. When retirement cancels the rebuild, another round observes
+    /// after the lifecycle operation that retired it finishes; a removed or unavailable
+    /// repository is terminal.
+    ///
+    /// Returns `Ok(None)` when reasoning is off or when `when` is [`RebuildWhen::IfStale`]
+    /// and the store's reasoning is already current for the registered program. Refused on
+    /// a read replica as the catalogue's other writes are.
+    pub fn rebuild_registered(
+        &self,
+        id: &str,
+        when: RebuildWhen,
+        publication: Option<RecordPublication>,
+    ) -> Result<Option<crate::MaterialisationReport>, CatalogError> {
+        self.refuse_on_replica()?;
+        let repository = self
+            .get(id)
+            .ok_or_else(|| self.missing_or_unavailable(id))?;
+        loop {
+            let (store, pipeline, program) = {
+                let _lifecycle = repository.lifecycle.lock();
+                let pipeline = Arc::clone(&*repository.pipeline.read());
+                let store = Arc::clone(pipeline.store());
+                if id != DEFAULT_REPOSITORY
+                    && !self
+                        .others
+                        .read()
+                        .get(id)
+                        .is_some_and(|r| Arc::ptr_eq(&r.lifecycle, &repository.lifecycle))
+                {
+                    return Err(match store.unavailable() {
+                        Some(why) if self.unavailable.read().contains_key(id) => {
+                            CatalogError::Unavailable(why.to_owned())
+                        }
+                        _ => CatalogError::NotFound(format!("no repository '{id}'")),
+                    });
+                }
+                if let Some(why) = store.unavailable() {
+                    return Err(CatalogError::Unavailable(why.to_owned()));
+                }
+                if pipeline.is_retired() {
+                    return Err(CatalogError::Unavailable(format!(
+                        "repository '{id}' is unavailable"
+                    )));
+                }
+                let Some(program) = pipeline.reasoner().config().materialised_program() else {
+                    return Ok(None);
+                };
+                if when == RebuildWhen::IfStale && store.reasoning_is_current(&program) {
+                    return Ok(None);
+                }
+                (store, pipeline, program)
+            };
+            #[cfg(feature = "fault-points")]
+            self.wait_rebuild_hold();
+            match store.rematerialise_noted(
+                &program,
+                &|| pipeline.is_retired(),
+                publication.as_ref(),
+            ) {
+                Ok(report) => return Ok(Some(report)),
+                Err(StoreError::MaterialisationCancelled) if pipeline.is_retired() => continue,
+                Err(error) => return Err(CatalogError::of_store(&error)),
+            }
+        }
+    }
+
     /// The server's reasoning, for repositories whose settings name none.
     pub fn server_reasoner(&self) -> &ReasonerService {
         &self.reasoner
@@ -1077,7 +1185,7 @@ impl Catalog {
 
     /// Waits on the armed rebuild hold, if any.
     #[cfg(feature = "fault-points")]
-    pub fn wait_rebuild_hold(&self) {
+    fn wait_rebuild_hold(&self) {
         let held = self.rebuild_hold.lock().take();
         if let Some(held) = held {
             held.wait();

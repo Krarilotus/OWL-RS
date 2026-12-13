@@ -290,6 +290,9 @@ async fn import() -> TestResult {
     )
     .await?;
     assert_eq!(status, StatusCode::OK, "{body}");
+    // Clear the inferences so the next import's settle sees stale reasoning and runs a rebuild
+    // while its identical load still publishes nothing.
+    store.clear_inferred()?;
     let before = store.current_revision();
     let _restore = Restore(process_limit());
     set_process_limit(1);
@@ -344,6 +347,9 @@ async fn quarantined_import() -> TestResult {
     )
     .await?;
     assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    // Clear the inferences so the next import's settle sees stale reasoning and runs a rebuild
+    // while its quarantine-only load publishes no new revision.
+    store.clear_inferred()?;
     let before = store.current_revision();
     let listed = |store: &StoreService| -> TestResult<Vec<String>> {
         Ok(store

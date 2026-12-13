@@ -682,9 +682,8 @@ fn a_restart_after_a_commit_without_reasoning_opens_not_certified() {
 /// A store a library reasoned under its own rules and opened again under others: the closure it
 /// keeps is the earlier rules', and a read of it is told `not-certified` until the store is
 /// rebuilt, whether the new rules are registered alone or by a write path. With no rules
-/// registered again (`use_reasoning_rules(None)`), it is told what its marker says, as before
-/// any registration. Opened again under the same rules, it is told exactly what it was told
-/// before it closed.
+/// registered again (`use_reasoning_rules(None)`), it stays `not-certified`. Opened again under
+/// the same rules, it is told exactly what it was told before it closed.
 #[test]
 fn a_closure_other_rules_made_is_not_certified_where_the_rules_change_between_opens() {
     const ASK: &str =
@@ -756,7 +755,12 @@ fn a_closure_other_rules_made_is_not_certified_where_the_rules_change_between_op
         if way == "rules changed, then none" {
             store.use_reasoning_rules(None);
             let name = format!("{way}: none registered");
-            cells.header(&name, &read(&store), |got| got == before, &before);
+            cells.header(
+                &name,
+                &read(&store),
+                |got| got == "true, not-certified",
+                "true, not-certified",
+            );
         }
     }
     cells.finish();

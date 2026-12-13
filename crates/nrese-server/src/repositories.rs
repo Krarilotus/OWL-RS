@@ -3,8 +3,8 @@
 //! settings ([`crate::repository_config`]).
 
 pub use nrese_store::catalog::{
-    Catalog, CatalogError, DEFAULT_REPOSITORY, Effective, PipelineSlot, Removal, Repository, check,
-    default_settings_file, stored_default_settings, write_settings,
+    Catalog, CatalogError, DEFAULT_REPOSITORY, Effective, PipelineSlot, RebuildWhen, Removal,
+    Repository, check, default_settings_file, stored_default_settings, write_settings,
 };
 
 use crate::error::ApiError;
@@ -18,6 +18,7 @@ impl From<CatalogError> for ApiError {
                 ApiError::conflict(message)
             }
             CatalogError::Store(message) => ApiError::internal(message),
+            CatalogError::Unavailable(message) => ApiError::unavailable(message),
             // A stop for the process's memory: answered as on every route.
             stopped @ CatalogError::MemoryStopped { .. } => stopped
                 .stop()

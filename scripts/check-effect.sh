@@ -91,7 +91,7 @@ BEGIN {
 END { exit failed }
 '
 
-methods='bulk_load(_with)?|rematerialise(_until|_recording)?|execute_update(_str)?|execute_graph_(write|delete)|execute_statements|apply_replication_log|patch_repository_settings|pin_query|unpin_query|clear_query_cache|clear_inferred|use_dl(_recording)?|use_reasoning_rules'
+methods='bulk_load(_with)?|rematerialise(_until|_recording)?|rebuild_registered|execute_update(_str)?|execute_graph_(write|delete)|execute_statements|apply_replication_log|patch_repository_settings|pin_query|unpin_query|clear_query_cache|clear_inferred|use_dl(_recording)?|use_reasoning_rules'
 sites "(\.|\bStoreService${separator})[[:space:]]*(r#)?($methods)[[:space:]]*\(" -- "$server" "$effect" |
 awk '
 BEGIN {
@@ -102,8 +102,8 @@ BEGIN {
     allow["main.rs|let report = store.bulk_load_with(&request, progress).map_err(|error| match error {"] = "CLI import"
     allow["replication.rs|let applied = store.apply_replication_log(&frames, &expected, &stop);"] = "v1.6 replication apply"
     allow["http/api_v1.rs|.bulk_load_with(request, progress)"] = "import worker"
-    allow["http/api_v1.rs|.rematerialise_recording(program, nrese_reasoner::eval::NEVER, publication)"] = "explicit rebuild"
-    allow["http/api_v1.rs|.map(|program| store.rematerialise(program))"] = "import settle"
+    allow["http/api_v1.rs|match state.repositories().rebuild_registered("] = "explicit rebuild"
+    allow["http/api_v1.rs|.rebuild_registered("] = "import settle"
     allow["http/api_v1.rs|let (settings, reasoning) = changing.patch_repository_settings(publication, edit)?;"] = "settings patch through effect::untracked"
     allow["http/api_v1.rs|changing.patch_repository_settings(publication, |current| {"] = "rules removal through effect::untracked"
     allow["http/cache_api.rs|state.store().clear_query_cache();"] = "v1.6 cache clear"
@@ -128,7 +128,7 @@ awk '
     if ($0 ~ /^crates\/nrese-store\/src\/mutation\/pipeline\.rs:/) {
         # v1.6 rematerialise preflight and quarantine revalidation.
         if ($0 ~ /match self\.store\.rematerialise_until\(rules, &stop\) \{$/ && ++preflight == 1) next
-        if ($0 ~ /if quarantined && let Err\(error\) = self\.store\.rematerialise\(&rules\) \{$/ && ++revalidation == 1) next
+        if ($0 ~ /\.rematerialise_until\(&rules, &\|\| self\.is_retired\(\)\)$/ && ++revalidation == 1) next
         if ($0 ~ /\(self\.store\.lists\)\.commit\(before, summary\.revision, lists_left_out\);$/ && ++lists == 1) next
     }
     line = $0

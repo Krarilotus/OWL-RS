@@ -133,9 +133,9 @@ fn a_query_after_the_dl_mode_switched_on_and_off_answers_as_a_store_opened_on_it
 /// the original registration restored, with no write: neither changes the snapshot identity.
 #[test]
 fn a_query_after_other_rules_registered_and_restored_answers_as_a_store_opened_on_its_data() {
-    after("RDFS registered and the registration cleared", |store| {
+    after("RDFS registered and OWL 2 QL restored", |store| {
         store.use_reasoning_rules(Some(Ruleset::Rdfs.into()));
-        store.use_reasoning_rules(None);
+        store.use_reasoning_rules(Some(Ruleset::Owl2Ql.into()));
     });
 }
 
