@@ -1,4 +1,8 @@
+#[cfg(any(test, feature = "fault-points"))]
+use std::sync::mpsc;
 use std::sync::{Arc, RwLock};
+#[cfg(any(test, feature = "fault-points"))]
+use std::time::Duration;
 
 use nrese_reasoner::ReasonerService;
 
@@ -45,6 +49,8 @@ pub struct MutationPipeline {
     reasoner: Arc<ReasonerService>,
     last_reasoning_run: RwLock<Option<ReasoningRunRecord>>,
     preparation: Arc<Preparation>,
+    #[cfg(any(test, feature = "fault-points"))]
+    before_delta_reasoning: Arc<parking_lot::Mutex<Option<DeltaHoldSite>>>,
 }
 
 impl Drop for MutationPipeline {
@@ -69,6 +75,8 @@ impl MutationPipeline {
             store,
             reasoner,
             last_reasoning_run: RwLock::new(None),
+            #[cfg(any(test, feature = "fault-points"))]
+            before_delta_reasoning: Arc::default(),
         }
     }
 
@@ -124,6 +132,37 @@ impl MutationPipeline {
     /// Whether [`Self::retire`] was called.
     pub fn is_retired(&self) -> bool {
         self.preparation.is_retired()
+    }
+
+    /// Arms a one-shot hold on this pipeline just before delta reasoning starts.
+    #[cfg(any(test, feature = "fault-points"))]
+    pub fn hold_before_delta_reasoning(&self) -> DeltaReasoningHold {
+        let (reached, wait) = mpsc::sync_channel(1);
+        let (release, released) = mpsc::sync_channel(1);
+        let (end, ended) = mpsc::sync_channel(1);
+        let site = DeltaHoldSite {
+            reached,
+            released,
+            ended: end,
+        };
+        assert!(
+            self.before_delta_reasoning.lock().replace(site).is_none(),
+            "delta reasoning hold already armed"
+        );
+        DeltaReasoningHold {
+            slot: Arc::clone(&self.before_delta_reasoning),
+            reached: wait,
+            release: Some(release),
+            ended,
+        }
+    }
+
+    #[cfg(any(test, feature = "fault-points"))]
+    fn wait_before_delta_reasoning(&self) {
+        let held = self.before_delta_reasoning.lock().take();
+        if let Some(held) = held {
+            held.wait();
+        }
     }
 
     /// Applies `command` as the store's owner ([`crate::Requester::all`]: every graph)
@@ -334,6 +373,8 @@ impl MutationPipeline {
                 crate::service::Certificate::assessment(tx.base(), replica).rules,
                 crate::ConsistencyStatus::Consistent
             );
+            #[cfg(any(test, feature = "fault-points"))]
+            self.wait_before_delta_reasoning();
             let (violations, mut materialisation, changed, literal_equality) =
                 crate::reasoning::apply_delta(
                     program,
@@ -850,5 +891,61 @@ impl MutationPipeline {
         if let Ok(mut slot) = self.last_reasoning_run.write() {
             *slot = Some(run);
         }
+    }
+}
+
+#[cfg(any(test, feature = "fault-points"))]
+const DELTA_HOLD_LIMIT: Duration = Duration::from_secs(60);
+
+#[cfg(any(test, feature = "fault-points"))]
+#[derive(Debug)]
+struct DeltaHoldSite {
+    reached: mpsc::SyncSender<()>,
+    released: mpsc::Receiver<()>,
+    ended: mpsc::SyncSender<bool>,
+}
+
+#[cfg(any(test, feature = "fault-points"))]
+impl DeltaHoldSite {
+    fn wait(self) {
+        let _ = self.reached.try_send(());
+        let by_release =
+            self.released.recv_timeout(DELTA_HOLD_LIMIT) != Err(mpsc::RecvTimeoutError::Timeout);
+        let _ = self.ended.try_send(by_release);
+    }
+}
+
+/// A one-shot hold in [`MutationPipeline::apply`] just before delta reasoning starts:
+/// the write holds the engine's writer slot and waits until the hold is released or
+/// dropped (at most 60 seconds).
+#[cfg(any(test, feature = "fault-points"))]
+pub struct DeltaReasoningHold {
+    slot: Arc<parking_lot::Mutex<Option<DeltaHoldSite>>>,
+    reached: mpsc::Receiver<()>,
+    release: Option<mpsc::SyncSender<()>>,
+    ended: mpsc::Receiver<bool>,
+}
+
+#[cfg(any(test, feature = "fault-points"))]
+impl DeltaReasoningHold {
+    /// Waits until the write has reached the hold, with the writer slot held.
+    pub fn wait(&self, deadline: Duration) {
+        self.reached
+            .recv_timeout(deadline)
+            .expect("the write did not reach delta reasoning");
+    }
+
+    /// Releases the held write and waits until it has resumed; `false` if it went on by
+    /// itself at the hold limit first or did not resume in time.
+    pub fn release(mut self, deadline: Duration) -> bool {
+        self.release.take();
+        self.ended.recv_timeout(deadline) == Ok(true)
+    }
+}
+
+#[cfg(any(test, feature = "fault-points"))]
+impl Drop for DeltaReasoningHold {
+    fn drop(&mut self) {
+        *self.slot.lock() = None;
     }
 }

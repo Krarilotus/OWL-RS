@@ -27,6 +27,8 @@ pub use command::{
 };
 pub use disposition::UndecidedPolicy;
 pub use error::{MutationError, MutationReject, RejectKind, UndecidedCause};
+#[cfg(any(test, feature = "fault-points"))]
+pub use pipeline::DeltaReasoningHold;
 pub use pipeline::MutationPipeline;
 pub use record::ReasoningRunRecord;
 pub use ticket::{MutationState, MutationTicket};
