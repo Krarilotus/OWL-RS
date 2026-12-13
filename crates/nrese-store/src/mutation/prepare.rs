@@ -14,7 +14,6 @@ use nrese_reasoner::delta::Interrupted;
 use nrese_reasoner::eval::{GroundProgram, OperationStop};
 use parking_lot::{Mutex, ReentrantMutex};
 
-use super::ticket::MutationTicket;
 use crate::reasoning::Program;
 use crate::{StoreError, StoreService};
 
@@ -142,14 +141,13 @@ impl Preparation {
     pub(super) fn join(
         self: &Arc<Self>,
         store: &StoreService,
-        ticket: &MutationTicket,
+        stop: &dyn Fn() -> bool,
     ) -> Result<(), StoreError> {
-        let stop = || ticket.stop_requested() || self.is_retired();
         let (handoff, reply) = terminal(|| Handoff::Failed);
         #[cfg(any(test, feature = "fault-points"))]
         let told = super::write_program_hooks::take_own(super::write_program_hooks::Stage::Told);
         self.launch(Some(reply))?;
-        let outcome = handoff.wait_stopped(&stop);
+        let outcome = handoff.wait_stopped(stop);
         let build = match outcome {
             Some(Handoff::Joined(build)) => build,
             Some(Handoff::Failed) => {
@@ -158,7 +156,7 @@ impl Preparation {
             }
             Some(Handoff::Covered | Handoff::Retired) | None => return Ok(()),
         };
-        let joined = build.join(None, &stop);
+        let joined = build.join(None, stop);
         #[cfg(any(test, feature = "fault-points"))]
         if let Some(told) = told {
             told();

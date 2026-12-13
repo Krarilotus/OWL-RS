@@ -521,9 +521,18 @@ pub(crate) fn refused(what: &str) -> String {
 
 /// A stopped read leaves the task undecided.
 pub(crate) fn stopped(what: &str, task: &crate::service::DlStop) -> String {
-    if let Some(error) = task.memory.error(Default::default()) {
+    stopped_on(what, task.deadline, &task.memory)
+}
+
+/// [`stopped`] with a caller-supplied deadline and shared process-memory watch.
+pub(crate) fn stopped_on(
+    what: &str,
+    deadline: nrese_dl::limits::Deadline,
+    memory: &crate::service::MemoryStop,
+) -> String {
+    if let Some(error) = memory.error(Default::default()) {
         format!("reading {what}'s statements stopped at the memory watch: {error}")
-    } else if task.deadline.passed() {
+    } else if deadline.passed() {
         nrese_dl::limits::Limit::Time.reached(format!("reading {what}'s statements"))
     } else {
         format!("reading {what}'s statements was stopped")

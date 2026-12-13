@@ -1,4 +1,9 @@
+use std::sync::atomic::{AtomicU8, Ordering};
+#[cfg(any(test, feature = "fault-points"))]
+use std::sync::mpsc;
 use std::sync::{Arc, RwLock};
+#[cfg(any(test, feature = "fault-points"))]
+use std::time::Duration;
 
 use nrese_reasoner::ReasonerService;
 
@@ -45,6 +50,8 @@ pub struct MutationPipeline {
     reasoner: Arc<ReasonerService>,
     last_reasoning_run: RwLock<Option<ReasoningRunRecord>>,
     preparation: Arc<Preparation>,
+    #[cfg(any(test, feature = "fault-points"))]
+    holds: Arc<parking_lot::Mutex<[Option<HoldSite>; 4]>>,
 }
 
 impl Drop for MutationPipeline {
@@ -69,6 +76,8 @@ impl MutationPipeline {
             store,
             reasoner,
             last_reasoning_run: RwLock::new(None),
+            #[cfg(any(test, feature = "fault-points"))]
+            holds: Arc::default(),
         }
     }
 
@@ -124,6 +133,62 @@ impl MutationPipeline {
     /// Whether [`Self::retire`] was called.
     pub fn is_retired(&self) -> bool {
         self.preparation.is_retired()
+    }
+
+    /// Arms a one-shot hold on this pipeline just before delta reasoning starts.
+    #[cfg(any(test, feature = "fault-points"))]
+    pub fn hold_before_delta_reasoning(&self) -> DeltaReasoningHold {
+        self.arm_hold(HoldPoint::DeltaReasoning)
+    }
+
+    /// Arms a one-shot hold on this pipeline before the rule/QL rejection follow-up.
+    #[cfg(any(test, feature = "fault-points"))]
+    pub fn hold_before_rejection_followup(&self) -> DeltaReasoningHold {
+        self.arm_hold(HoldPoint::RejectionFollowup)
+    }
+
+    /// Arms a one-shot hold on this pipeline after delta reasoning's retirement check and
+    /// before the OWL 2 DL bounds and consistency gate.
+    #[cfg(any(test, feature = "fault-points"))]
+    pub fn hold_before_dl_gate(&self) -> DeltaReasoningHold {
+        self.arm_hold(HoldPoint::DlGate)
+    }
+
+    /// Arms a one-shot hold on this pipeline just before the reasoned commit claim.
+    #[cfg(any(test, feature = "fault-points"))]
+    pub fn hold_before_commit_claim(&self) -> DeltaReasoningHold {
+        self.arm_hold(HoldPoint::CommitClaim)
+    }
+
+    #[cfg(any(test, feature = "fault-points"))]
+    fn arm_hold(&self, point: HoldPoint) -> DeltaReasoningHold {
+        let (reached, wait) = mpsc::sync_channel(1);
+        let (release, released) = mpsc::sync_channel(1);
+        let (end, ended) = mpsc::sync_channel(1);
+        let site = HoldSite {
+            reached,
+            released,
+            ended: end,
+        };
+        assert!(
+            self.holds.lock()[point as usize].replace(site).is_none(),
+            "pipeline hold {point:?} already armed"
+        );
+        DeltaReasoningHold {
+            holds: Arc::clone(&self.holds),
+            point,
+            reached: wait,
+            release: Some(release),
+            ended,
+        }
+    }
+
+    #[cfg(any(test, feature = "fault-points"))]
+    fn wait_hold(&self, point: HoldPoint) {
+        let held = self.holds.lock()[point as usize].take();
+        if let Some(held) = held {
+            held.wait();
+        }
     }
 
     /// Applies `command` as the store's owner ([`crate::Requester::all`]: every graph)
@@ -198,15 +263,22 @@ impl MutationPipeline {
         ticket: &MutationTicket,
         note: Option<nrese_engine::CommitNote<'p>>,
     ) -> Result<MutationCommitReport, MutationError> {
+        let write_stop = WriteStop::new(self, ticket);
+        write_stop.finish(self.apply_noted_inner(command, requester, ticket, note, &write_stop))
+    }
+
+    fn apply_noted_inner<'p>(
+        &'p self,
+        command: MutationCommand,
+        requester: &crate::Requester,
+        ticket: &MutationTicket,
+        note: Option<nrese_engine::CommitNote<'p>>,
+        write_stop: &WriteStop<'_>,
+    ) -> Result<MutationCommitReport, MutationError> {
         let kind = command.kind();
         let known_error = |error| ticket.end_error(error);
         let store_error = |source| known_error(MutationError::Store { kind, source });
-        if ticket.is_cancelled() {
-            return Err(MutationError::Cancelled);
-        }
-        if self.is_retired() {
-            return Err(known_error(MutationError::Retired));
-        }
+        write_stop.check_entry()?;
         // A read replica's content is its primary's: refused before anything is interned.
         if let Err(refused) = self.store.refuse_on_replica() {
             return Err(store_error(refused));
@@ -233,16 +305,10 @@ impl MutationPipeline {
             if let Some(rules) = &rules
                 && !self.store.reasoning_is_current(rules)
             {
-                let stop = || ticket.stop_requested() || self.is_retired();
+                let stop = || write_stop.stopped();
                 match self.store.rematerialise_until(rules, &stop) {
                     Ok(_) => {}
-                    Err(StoreError::MaterialisationCancelled) if self.is_retired() => {
-                        return Err(known_error(MutationError::Retired));
-                    }
-                    Err(StoreError::MaterialisationCancelled) => {
-                        return Err(known_error(MutationError::Cancelled));
-                    }
-                    Err(error) => return Err(store_error(error)),
+                    Err(error) => return Err(write_stop.materialisation(error, store_error)),
                 }
             }
             #[cfg(test)]
@@ -269,13 +335,8 @@ impl MutationPipeline {
             }
             drop(entry);
             drop(tx);
-            let joined = preparation.join(&self.store, ticket);
-            if self.is_retired() {
-                return Err(known_error(MutationError::Retired));
-            }
-            if ticket.stop_requested() {
-                return Err(MutationError::Cancelled);
-            }
+            let joined = preparation.join(&self.store, &|| write_stop.stopped());
+            write_stop.check_after_work()?;
             joined.map_err(store_error)?;
         };
         if let Some(note) = note {
@@ -284,12 +345,7 @@ impl MutationPipeline {
         // Checked with the writer slot held: a pipeline that took over the store
         // rematerialises after retiring this one, so a write that got the slot before
         // commits first and is recomputed, and one after is refused here.
-        if self.is_retired() {
-            return Err(known_error(MutationError::Retired));
-        }
-        if ticket.is_cancelled() {
-            return Err(MutationError::Cancelled);
-        }
+        write_stop.check_after_slot()?;
         // The request's one envelope: its WHERE clauses and its DL gate draw from it, and so
         // does what a transfer reserves of the pending changes, for as long as they live.
         let envelope = self.store.envelope(None);
@@ -318,7 +374,7 @@ impl MutationPipeline {
             // the asserted and the inferred changes, and releases the writer.
             // So does the process's memory limit: the commit is refused, not the machine.
             let memory = self.store.memory_stop();
-            let caller = || ticket.stop_requested() || self.is_retired();
+            let caller = || write_stop.stopped();
             let stop = || caller() || memory.exceeded();
             let room = || memory.room();
             let operation = nrese_reasoner::eval::OperationStop::new(&stop)
@@ -334,6 +390,8 @@ impl MutationPipeline {
                 crate::service::Certificate::assessment(tx.base(), replica).rules,
                 crate::ConsistencyStatus::Consistent
             );
+            #[cfg(any(test, feature = "fault-points"))]
+            self.wait_hold(HoldPoint::DeltaReasoning);
             let (violations, mut materialisation, changed, literal_equality) =
                 crate::reasoning::apply_delta(
                     program,
@@ -344,18 +402,9 @@ impl MutationPipeline {
                     &working_memory,
                     base_consistent,
                 )
-                .map_err(|interrupted| {
-                    memory
-                        .error(interrupted)
-                        .map_or_else(|| known_error(MutationError::Cancelled), &store_error)
-                })?;
+                .map_err(|interrupted| write_stop.interrupted(&memory, interrupted, store_error))?;
             let rule_violation = !violations.consistent();
-            if self.is_retired() {
-                return Err(known_error(MutationError::Retired));
-            }
-            if ticket.stop_requested() {
-                return Err(known_error(MutationError::Cancelled));
-            }
+            write_stop.check_after_work()?;
             let memory_exceeded = || memory.exceeded();
             #[cfg(feature = "fault-points")]
             let before_ql = report_memory.peak();
@@ -368,13 +417,7 @@ impl MutationPipeline {
                         memory.watch(),
                     )
                 })
-                .map_err(|error| match error {
-                    StoreError::MaterialisationCancelled if self.is_retired() => {
-                        known_error(MutationError::Retired)
-                    }
-                    StoreError::MaterialisationCancelled => known_error(MutationError::Cancelled),
-                    error => store_error(error),
-                })?;
+                .map_err(|error| write_stop.materialisation(error, store_error))?;
             #[cfg(feature = "fault-points")]
             crate::ql_consistency::witness_skipped(
                 "write budget peak",
@@ -451,6 +494,8 @@ impl MutationPipeline {
                 )
             };
             if rule_violation || ql_refusal.is_some() {
+                #[cfg(any(test, feature = "fault-points"))]
+                self.wait_hold(HoldPoint::RejectionFollowup);
                 // A list that stopped at its budget before its first entry has none to
                 // explain; the change is rejected all the same. The operator's record
                 // holds the whole first violation, whoever committed.
@@ -586,6 +631,8 @@ impl MutationPipeline {
                 None,
             ));
             // The owl2-dl mode: the state the commit leaves, under OWL 2 DL.
+            #[cfg(any(test, feature = "fault-points"))]
+            self.wait_hold(HoldPoint::DlGate);
             let dl = if self.store.dl().active() {
                 let mut bounds = crate::dl::bounds::prepare_with_memory(
                     &self.store,
@@ -606,6 +653,9 @@ impl MutationPipeline {
                     },
                     &envelope,
                 );
+                if let Some(error) = gate.memory_stop.take() {
+                    return Err(store_error(error));
+                }
                 if let Some(reject) = gate.reject.take() {
                     return Err(known_error(MutationError::Rejected(Box::new(reject))));
                 }
@@ -661,9 +711,9 @@ impl MutationPipeline {
                 receipt,
                 &memory,
             );
-            if !ticket.begin_commit() {
-                return Err(MutationError::Cancelled);
-            }
+            #[cfg(any(test, feature = "fault-points"))]
+            self.wait_hold(HoldPoint::CommitClaim);
+            write_stop.begin_commit()?;
             // What the commit touched, for the support graph sets kept for readers under
             // graph access (only while there are any).
             let supports = self.store.supports();
@@ -774,9 +824,7 @@ impl MutationPipeline {
             &shacl_view,
             |view, after| self.view_reason(view, Some(after), &|_| None, &resources),
         )?;
-        if !ticket.begin_commit() {
-            return Err(MutationError::Cancelled);
-        }
+        write_stop.begin_commit()?;
         let rights = ticket.hold_rights()?;
         if tx.pending() != (0, 0) || tx.inferred_pending() != (0, 0) {
             self.store
@@ -850,5 +898,226 @@ impl MutationPipeline {
         if let Ok(mut slot) = self.last_reasoning_run.write() {
             *slot = Some(run);
         }
+    }
+}
+
+const STOP_NONE: u8 = 0;
+const STOP_TICKET: u8 = 1;
+const STOP_RETIRED: u8 = 2;
+
+/// The single stop predicate and stop-to-error mapping for one write in
+/// [`MutationPipeline::apply_noted`].
+///
+/// The first stop that fires latches its cause (retirement wins if both hold). A write cut
+/// short by retirement always ends [`MutationError::Retired`] rather than committing or
+/// returning a partial rejection, while a write during which no stop fired still commits
+/// if it reaches the commit claim.
+struct WriteStop<'a> {
+    pipeline: &'a MutationPipeline,
+    ticket: &'a MutationTicket,
+    cause: AtomicU8,
+}
+
+impl<'a> WriteStop<'a> {
+    fn new(pipeline: &'a MutationPipeline, ticket: &'a MutationTicket) -> Self {
+        Self {
+            pipeline,
+            ticket,
+            cause: AtomicU8::new(STOP_NONE),
+        }
+    }
+
+    fn record(&self, cause: u8) {
+        let _ = self
+            .cause
+            .compare_exchange(STOP_NONE, cause, Ordering::AcqRel, Ordering::Acquire);
+    }
+
+    /// The single stop predicate for this write: retired pipeline or cancelled ticket.
+    /// Records which cause first fired; retirement wins if both hold.
+    fn stopped(&self) -> bool {
+        if self.pipeline.is_retired() {
+            self.record(STOP_RETIRED);
+            true
+        } else if self.ticket.stop_requested() {
+            self.record(STOP_TICKET);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn retired_fired(&self) -> bool {
+        self.cause.load(Ordering::Acquire) == STOP_RETIRED
+    }
+
+    fn retired_error(&self) -> MutationError {
+        self.ticket.end_error(MutationError::Retired)
+    }
+
+    fn cancelled_error(&self) -> MutationError {
+        self.ticket.end_error(MutationError::Cancelled)
+    }
+
+    fn caller_error(&self) -> MutationError {
+        match self.cause.load(Ordering::Acquire) {
+            STOP_RETIRED => self.retired_error(),
+            STOP_TICKET => self.cancelled_error(),
+            _ if self.pipeline.is_retired() => self.retired_error(),
+            _ => self.cancelled_error(),
+        }
+    }
+
+    fn interrupted(
+        &self,
+        memory: &crate::service::MemoryStop,
+        interrupted: nrese_reasoner::delta::Interrupted,
+        store_error: impl FnOnce(StoreError) -> MutationError,
+    ) -> MutationError {
+        memory
+            .error(interrupted)
+            .map_or_else(|| self.caller_error(), store_error)
+    }
+
+    fn materialisation(
+        &self,
+        error: StoreError,
+        store_error: impl FnOnce(StoreError) -> MutationError,
+    ) -> MutationError {
+        match error {
+            StoreError::MaterialisationCancelled => self.caller_error(),
+            error => store_error(error),
+        }
+    }
+
+    fn check_entry(&self) -> Result<(), MutationError> {
+        if self.ticket.is_cancelled() {
+            return Err(MutationError::Cancelled);
+        }
+        if self.pipeline.is_retired() {
+            return Err(self.retired_error());
+        }
+        Ok(())
+    }
+
+    fn check_after_work(&self) -> Result<(), MutationError> {
+        match self.cause.load(Ordering::Acquire) {
+            STOP_RETIRED => return Err(self.retired_error()),
+            STOP_TICKET => return Err(self.cancelled_error()),
+            _ => {}
+        }
+        if self.pipeline.is_retired() {
+            return Err(self.retired_error());
+        }
+        if self.ticket.stop_requested() {
+            return Err(self.cancelled_error());
+        }
+        Ok(())
+    }
+
+    fn check_after_slot(&self) -> Result<(), MutationError> {
+        if self.pipeline.is_retired() {
+            return Err(self.retired_error());
+        }
+        if self.ticket.is_cancelled() {
+            return Err(MutationError::Cancelled);
+        }
+        Ok(())
+    }
+
+    fn begin_commit(&self) -> Result<(), MutationError> {
+        if self.retired_fired() {
+            return Err(self.retired_error());
+        }
+        if !self.ticket.begin_commit() {
+            return Err(MutationError::Cancelled);
+        }
+        Ok(())
+    }
+
+    fn finish(
+        &self,
+        result: Result<MutationCommitReport, MutationError>,
+    ) -> Result<MutationCommitReport, MutationError> {
+        match result {
+            Err(error)
+                if self.retired_fired()
+                    && !matches!(
+                        &error,
+                        MutationError::Store { source, .. }
+                            if source.process_memory_stop().is_some()
+                    ) =>
+            {
+                Err(self.retired_error())
+            }
+            other => other,
+        }
+    }
+}
+
+#[cfg(any(test, feature = "fault-points"))]
+const DELTA_HOLD_LIMIT: Duration = Duration::from_secs(60);
+
+/// A point where a test can hold a write, just before the step each variant names.
+#[cfg(any(test, feature = "fault-points"))]
+#[derive(Clone, Copy, Debug)]
+enum HoldPoint {
+    DeltaReasoning = 0,
+    RejectionFollowup = 1,
+    DlGate = 2,
+    CommitClaim = 3,
+}
+
+#[cfg(any(test, feature = "fault-points"))]
+#[derive(Debug)]
+struct HoldSite {
+    reached: mpsc::SyncSender<()>,
+    released: mpsc::Receiver<()>,
+    ended: mpsc::SyncSender<bool>,
+}
+
+#[cfg(any(test, feature = "fault-points"))]
+impl HoldSite {
+    fn wait(self) {
+        let _ = self.reached.try_send(());
+        let by_release =
+            self.released.recv_timeout(DELTA_HOLD_LIMIT) != Err(mpsc::RecvTimeoutError::Timeout);
+        let _ = self.ended.try_send(by_release);
+    }
+}
+
+/// A one-shot hold in [`MutationPipeline::apply`] at a named stage: the write holds
+/// the engine's writer slot and waits until the hold is released or dropped (at most
+/// 60 seconds).
+#[cfg(any(test, feature = "fault-points"))]
+pub struct DeltaReasoningHold {
+    holds: Arc<parking_lot::Mutex<[Option<HoldSite>; 4]>>,
+    point: HoldPoint,
+    reached: mpsc::Receiver<()>,
+    release: Option<mpsc::SyncSender<()>>,
+    ended: mpsc::Receiver<bool>,
+}
+
+#[cfg(any(test, feature = "fault-points"))]
+impl DeltaReasoningHold {
+    /// Waits until the write has reached the hold, with the writer slot held.
+    pub fn wait(&self, deadline: Duration) {
+        self.reached
+            .recv_timeout(deadline)
+            .unwrap_or_else(|_| panic!("the write did not reach {:?}", self.point));
+    }
+
+    /// Releases the held write and waits until it has resumed; `false` if it went on by
+    /// itself at the hold limit first or did not resume in time.
+    pub fn release(mut self, deadline: Duration) -> bool {
+        self.release.take();
+        self.ended.recv_timeout(deadline) == Ok(true)
+    }
+}
+
+#[cfg(any(test, feature = "fault-points"))]
+impl Drop for DeltaReasoningHold {
+    fn drop(&mut self) {
+        self.holds.lock()[self.point as usize] = None;
     }
 }

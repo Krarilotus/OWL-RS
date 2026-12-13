@@ -62,3 +62,4 @@ mod undecided_gate_tests;
 mod update_data_tests;
 mod upgrade_tests;
 mod whole_answer_tests;
+mod write_reconfigured_tests;
