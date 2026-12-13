@@ -39,14 +39,12 @@ fn repositories_outlive_the_catalogue_that_made_them() {
         catalog
             .change(DEFAULT_REPOSITORY, titled("The default"))
             .expect("default changed");
-        let store = catalog
+        // Written through the repository's own pipeline, which keeps its rules registered.
+        catalog
             .get("bench")
             .expect("bench")
             .pipeline
             .read()
-            .store()
-            .clone();
-        store
             .execute_update_str("INSERT DATA { <urn:a> <urn:p> <urn:b> }")
             .expect("written");
     }

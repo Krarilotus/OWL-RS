@@ -523,12 +523,16 @@ fn reasoning_state_tracks_whether_inferences_are_current() {
             )
             .expect("commit");
         assert!(current(&store));
-        // A write without reasoning drops it; rematerialisation restores it.
-        store
-            .execute_update(&SparqlUpdateRequest::new(format!(
-                "INSERT DATA {{ <{EX}tom> a <{EX}Cat> }}"
-            )))
-            .expect("update");
+        // A write without reasoning drops it; rematerialisation restores it. Its pipeline
+        // registers no rules with the store, as a write path without a reasoner does.
+        MutationPipeline::new(
+            Arc::clone(&store),
+            Arc::new(ReasonerService::new(ReasonerConfig::default())),
+        )
+        .execute_update(&SparqlUpdateRequest::new(format!(
+            "INSERT DATA {{ <{EX}tom> a <{EX}Cat> }}"
+        )))
+        .expect("update");
         assert!(!current(&store));
         store.rematerialise(ruleset).expect("rematerialise");
     }
