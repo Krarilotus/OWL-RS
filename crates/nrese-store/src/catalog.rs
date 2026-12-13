@@ -1098,19 +1098,8 @@ impl Catalog {
                 let _lifecycle = repository.lifecycle.lock();
                 let pipeline = Arc::clone(&*repository.pipeline.read());
                 let store = Arc::clone(pipeline.store());
-                if id != DEFAULT_REPOSITORY
-                    && !self
-                        .others
-                        .read()
-                        .get(id)
-                        .is_some_and(|r| Arc::ptr_eq(&r.lifecycle, &repository.lifecycle))
-                {
-                    return Err(match store.unavailable() {
-                        Some(why) if self.unavailable.read().contains_key(id) => {
-                            CatalogError::Unavailable(why.to_owned())
-                        }
-                        _ => CatalogError::NotFound(format!("no repository '{id}'")),
-                    });
+                if let Some(gone) = self.gone(id, &repository, &store) {
+                    return Err(gone);
                 }
                 if let Some(why) = store.unavailable() {
                     return Err(CatalogError::Unavailable(why.to_owned()));
@@ -1132,11 +1121,42 @@ impl Catalog {
                 &|| pipeline.is_retired(),
                 publication.as_ref(),
             ) {
-                Ok(report) => return Ok(Some(report)),
+                // A removal doesn't wait for the writer slot: one that came after the
+                // rebuild's last stop check leaves its publication on the removed store, which
+                // the catalog no longer serves. The rebuild is told as the removal it met.
+                Ok(report) => match self.gone(id, &repository, &store) {
+                    Some(gone) => return Err(gone),
+                    None => return Ok(Some(report)),
+                },
                 Err(StoreError::MaterialisationCancelled) if pipeline.is_retired() => continue,
                 Err(error) => return Err(CatalogError::of_store(&error)),
             }
         }
+    }
+
+    /// Whether repository `id`, observed as `repository`, is no longer the catalog's: removed
+    /// (not found) or moved to the unavailable ones. Never for the default repository.
+    fn gone(
+        &self,
+        id: &str,
+        repository: &Repository,
+        store: &StoreService,
+    ) -> Option<CatalogError> {
+        if id == DEFAULT_REPOSITORY
+            || self
+                .others
+                .read()
+                .get(id)
+                .is_some_and(|r| Arc::ptr_eq(&r.lifecycle, &repository.lifecycle))
+        {
+            return None;
+        }
+        Some(match store.unavailable() {
+            Some(why) if self.unavailable.read().contains_key(id) => {
+                CatalogError::Unavailable(why.to_owned())
+            }
+            _ => CatalogError::NotFound(format!("no repository '{id}'")),
+        })
     }
 
     /// The server's reasoning, for repositories whose settings name none.

@@ -1149,11 +1149,18 @@ fn start_import(
                 Some(detail) => JobFailure::Failed(detail),
                 None => JobFailure::of_load(error, retry, Some(state.repositories().data_dir())),
             }),
+            // A load that published and quarantined nothing is told by its reasoning's error
+            // alone: there is nothing it must not be sent again for.
             Err(ImportIssue::Settle {
-                revision, error, ..
-            }) => Err(JobFailure::Failed(format!(
-                "the load completed at published revision {revision}. Reasoning failed: {error}. Don't {retry} it again."
-            ))),
+                revision,
+                quarantined,
+                error,
+            }) => Err(JobFailure::Failed(match (load.revision(), quarantined) {
+                (None, None) => error.to_string(),
+                _ => format!(
+                    "the load completed at published revision {revision}. Reasoning failed: {error}. Don't {retry} it again."
+                ),
+            })),
         };
         job.finish(outcome);
     });
