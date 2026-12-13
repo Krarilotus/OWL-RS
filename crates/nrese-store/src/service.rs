@@ -4373,6 +4373,8 @@ impl StoreService {
 /// pool, Rayon would wait by running that pool's queued jobs, which may need what the
 /// caller holds.
 fn on_stack<T: Send>(work: impl FnOnce() -> T + Send) -> std::io::Result<T> {
+    #[cfg(test)]
+    hooks::run(&hooks::OPEN_ON_STACK);
     let pool = rayon::ThreadPoolBuilder::new()
         .num_threads(rayon::current_num_threads())
         .stack_size(nrese_sparql_syntax::QUERY_STACK)
@@ -4643,6 +4645,8 @@ pub(crate) mod hooks {
 
     thread_local! {
         pub(crate) static PROGRAM_COMPILED: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+        /// An open is about to build the query-stack pool for its kept shapes and pinned queries.
+        pub(crate) static OPEN_ON_STACK: Hook = const { RefCell::new(None) };
         /// Supply a withheld view for a test after the committed base has been pinned.
         pub(crate) static QUERY_VIEW: RefCell<Option<QueryView>> = const { RefCell::new(None) };
         /// A bulk load holds the writer slot and is about to read its files.
@@ -6162,6 +6166,10 @@ mod certificate_lifecycle_tests;
 #[cfg(test)]
 #[path = "retired_rules_tests.rs"]
 mod retired_rules_tests;
+
+#[cfg(test)]
+#[path = "open_stack_tests.rs"]
+mod open_stack_tests;
 
 #[cfg(test)]
 #[path = "read_basis_tests.rs"]
