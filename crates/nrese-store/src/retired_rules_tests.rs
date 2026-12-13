@@ -405,3 +405,67 @@ fn clearing_registered_rules_leaves_closure_not_certified_while_library_store_st
         "clearing registered rules must label an existing reasoned stack as not-certified"
     );
 }
+
+struct PublicationHookReset;
+
+impl Drop for PublicationHookReset {
+    fn drop(&mut self) {
+        hooks::BEFORE_PUBLICATION.set(None);
+    }
+}
+
+#[test]
+fn removal_after_a_rebuilds_last_stop_check_is_told_as_not_found() {
+    let catalog = Arc::new(
+        Catalog::open(
+            StoreService::new(StoreConfig::in_memory()).expect("in-memory store"),
+            ReasonerService::new(ReasonerConfig::for_mode(ReasoningMode::Owl2Rl)),
+        )
+        .expect("open catalog"),
+    );
+    catalog
+        .create("late", RepositorySettings::default())
+        .expect("create repository");
+    let repository = catalog.get("late").expect("created repository");
+    let store = Arc::clone(repository.pipeline.read().store());
+    load_turtle(&store, CLEAN_TURTLE);
+
+    // The removal comes after the rebuild's last stop check, while it holds the writer slot:
+    // a removal doesn't wait for that slot.
+    let removed = Arc::new(Mutex::new(None));
+    let _reset = PublicationHookReset;
+    {
+        let catalog = Arc::clone(&catalog);
+        let removed = Arc::clone(&removed);
+        hooks::BEFORE_PUBLICATION.set(Some(Box::new(move || {
+            let removal = catalog.delete("late").map(drop);
+            *removed.lock().expect("removal lock") = Some(removal);
+        })));
+    }
+    let rebuilt = catalog.rebuild_registered("late", None);
+    let removal = removed
+        .lock()
+        .expect("removal lock")
+        .take()
+        .expect("the removal ran before the rebuild published");
+    println!(
+        "RETIRED_REBUILD route=late_removal removal_ok={} rebuilt={:?}",
+        removal.is_ok(),
+        rebuilt.as_ref().map(Option::is_some)
+    );
+    assert!(
+        removal.is_ok(),
+        "the removal answers while the rebuild holds the writer slot: {:?}",
+        removal.err()
+    );
+    assert!(
+        matches!(rebuilt, Err(CatalogError::NotFound(_))),
+        "a rebuild whose repository was removed after its last stop check is told not found, \
+         not success: {:?}",
+        rebuilt.as_ref().map(Option::is_some)
+    );
+    assert!(
+        catalog.get("late").is_none(),
+        "the removed repository is no longer served"
+    );
+}
