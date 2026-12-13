@@ -869,7 +869,7 @@ impl StoreService {
         view.watched().is_some_and(|cell| cell.kept().is_none())
             && view
                 .lookup(NamedNodeRef::new_unchecked(&self.config().shapes_graph).into())
-                .is_some()
+                .is_some_and(|graph| view.contains_named_graph(graph))
     }
 
     /// Fills the view's cell unless a writer already counted these shapes. A later change
