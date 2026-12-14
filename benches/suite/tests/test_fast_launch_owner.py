@@ -1,0 +1,55 @@
+"""fast.py's and compete.py's containers in a fleet job that declares its containers: each goes through the suite's
+one launcher (suitekit/ns.py run_args), so it carries the job's label and the declared memory and CPUs.
+
+Spec: fleet Spec 9, as tests/test_launch_owner.py reads it: a container made during a declared job's step needs a
+declared container of its own, matched by its memory (and its CPUs, where declared); one without stops the step.
+A comparison job on a shared host runs `fast.py compete`, whose helpers and measured containers are all its own."""
+import os
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "fast"))
+import isolation  # noqa: E402,F401
+import fast  # noqa: E402
+
+JOB = "compete-x"
+DECLARED = {"FLEET_JOB": JOB, "NRESE_SUITE_MEMORY_GB": "8", "NRESE_SUITE_CPUS": "4"}
+
+
+def started(call, environ: dict) -> list[list[str]]:
+    """Every `docker run` argv `call` makes under `environ`, none executed."""
+    done = SimpleNamespace(returncode=0, stdout="", stderr="")
+    with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, environ), \
+            patch.object(fast, "RUNTIME", "docker"), patch.object(fast, "SCRATCH", Path(tmp)), \
+            patch.object(fast, "pinned", side_effect=lambda tag: tag), \
+            patch.object(fast, "docker", return_value=done) as docker:
+        call()
+    return [c.args[0] for c in docker.call_args_list if c.args[0][:1] == ["run"]]
+
+
+class FastLaunchOwner(unittest.TestCase):
+    def assert_declared(self, argv):
+        pairs = list(zip(argv, argv[1:]))
+        self.assertEqual([v for k, v in pairs if k == "--label" and v.startswith("fleet.job=")], [f"fleet.job={JOB}"], argv)
+        self.assertEqual([v for k, v in pairs if k in ("--memory", "--memory-swap")], [f"{8 * 2**30}b"] * 2, argv)
+        self.assertEqual([v for k, v in pairs if k == "--cpus"], ["4"], argv)
+
+    def test_a_helper_and_a_measured_container_are_the_jobs_declared_ones(self):
+        for call in (lambda: fast.files("true"), lambda: fast.container("case", 8, ["true"])):
+            runs = started(call, DECLARED)
+            self.assertEqual(len(runs), 1)
+            self.assert_declared(runs[0])
+
+    def test_a_container_asking_another_memory_is_refused_before_it_starts(self):
+        # The watcher would stop the whole step at it; refused here, nothing runs.
+        with self.assertRaises(ValueError):
+            started(lambda: fast.container("case", 10, ["true"]), DECLARED)
+
+
+if __name__ == "__main__":
+    unittest.main()

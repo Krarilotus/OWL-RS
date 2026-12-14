@@ -156,14 +156,16 @@ class LaunchOwner(unittest.TestCase):
 
     def test_no_container_start_is_built_outside_the_launch_owner(self):
         """A `docker run`/`create` argv spelled out anywhere in the suite's code, or in the DL kit's (the ORE and
-        W3C runs, which fleet jobs declaring their containers start), but ns.py bypasses the owner. Seen: the
-        literal forms (the docker executable or ns.executable() followed by "run"/"create", ns.docker(["run" ...).
+        W3C runs, which fleet jobs declaring their containers start) or the fast suite's (its comparison jobs), but
+        ns.py bypasses the owner. Seen: the
+        literal forms (the docker executable or ns.executable() followed by "run"/"create", docker(["run" ...,
+        a ["run", "--rm" ... list).
         Not seen: an argv assembled from variables; the shell makers have their own owner (release_gate held_makers);
         the other kits are listed, not migrated (D16-586)."""
         launch = re.compile(r'''(["']docker["']|executable\(\))\s*,\s*["'](run|create)["']|'''
-                            r'''\.docker\(\s*\[\s*["'](run|create)["']''')
+                            r'''\bdocker\(\s*\[\s*["'](run|create)["']|\[\s*["']run["']\s*,\s*["']--rm["']''')
         found = [f"{path.relative_to(ROOT).as_posix()}:{n}"
-                 for base in (ROOT / "benches" / "suite", ROOT / "benches" / "reasoning" / "dl")
+                 for base in (ROOT / "benches" / "suite", ROOT / "benches" / "reasoning" / "dl", ROOT / "benches" / "fast")
                  for path in sorted(base.rglob("*.py")) if "tests" not in path.relative_to(base).parts
                  and path.name != "ns.py"
                  for n, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1) if launch.search(line)]
