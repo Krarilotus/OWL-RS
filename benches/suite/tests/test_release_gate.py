@@ -4422,8 +4422,10 @@ class DeclaredHost(unittest.TestCase):
     def test_host_check_never_writes_private_evidence_into_the_checkout(self):
         # On a fleet host and in a session with neither the fleet nor the overlay alike: the host's state is private
         # whoever runs it.
-        out = fast.hosts.ROOT / "host-state-of-a-test.json"
-        self.addCleanup(out.unlink, missing_ok=True)
+        # The test's own folder inside the checkout: nothing there but what a faulty host_check would write.
+        inside = tempfile.TemporaryDirectory(dir=fast.hosts.ROOT)
+        self.addCleanup(inside.cleanup)
+        out = Path(inside.name) / "host-state.json"
         for fleet in (True, False):
             with patch.dict(os.environ, {"FLEET_HOST": "timed-host"} if fleet else {}), \
                     patch.object(fast.hosts, "private_session", return_value=fleet), \
