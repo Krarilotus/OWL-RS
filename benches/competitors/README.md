@@ -40,10 +40,20 @@ Results: one record per run in [../runs/](../runs/README.md).
 | System | Image | Bulk path |
 |---|---|---|
 | NRESE | built in `rust:<rust-toolchain.toml version>-bookworm` | `nrese-server load` |
-| QLever (latest of 8 Nov 2026, no release tags) | `adfreiburg/qlever:commit-0998359ab0` | `qlever-index -p true` |
-| Jena 6.2.0 TDB2 (Fuseki) | `nrese-bench/jena:6.2.0` (`jena/Dockerfile`) | `tdb2.tdbloader --loader=parallel` |
-| Oxigraph 0.5.13 | `ghcr.io/oxigraph/oxigraph:0.5.13` | `oxigraph load` |
+| QLever 0.7.0 | `adfreiburg/qlever:0.7.0` | `qlever-index -p true` |
+| Jena 6.3.0 TDB2 (Fuseki) | `nrese-bench/jena:6.3.0` (`jena/Dockerfile`) | `tdb2.tdbloader --loader=parallel` |
+| Oxigraph 0.5.14 | `ghcr.io/oxigraph/oxigraph:0.5.14` | `oxigraph load` |
 | Virtuoso 7.2.17 Open Source | `openlink/virtuoso-opensource-7:7.2.17` | `ld_dir` + 6 × `rdf_loader_run` + `checkpoint`, excluding server start-up |
+| MillenniumDB 1.1.1 | `nrese-bench/millenniumdb:f1141c3` (`millenniumdb/Dockerfile`) | `mdb import` |
+
+Pin changes (a result is shown only beside results under the same pins):
+
+| Day | System | From | To |
+|---|---|---|---|
+| 14 Dec 2026 | QLever | `commit-0998359ab0` (latest of 8 Nov 2026) | `0.7.0` (release of 4 Dec 2026) |
+| 14 Dec 2026 | Oxigraph | 0.5.13 | 0.5.14 |
+| 14 Dec 2026 | Jena | 6.2.0 | 6.3.0 (from the Apache archive, which keeps every release) |
+| 14 Dec 2026 | MillenniumDB | `ecbf6dd` (the Sparqloscope paper's commit) | `f1141c3` (release v1.1.1) |
 
 ## Fairness checklist
 
