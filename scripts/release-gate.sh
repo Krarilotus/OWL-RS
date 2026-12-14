@@ -520,6 +520,10 @@ block)
   # 2): an older harness would time the whole block and only then fail for want of a verdict. Refused before.
   grep -Eq '^WATCH_VERSION = ([2-9]|[1-9][0-9]+)([[:space:]#]|$)' "$tree/scripts/lib/quiet-watch.py" 2>/dev/null \
     || { log "block $n: the harness $harness predates the timing guard (its quiet-watch.py's WATCH_VERSION is not 2 or later): use one from 8 Dec 2026 on"; exit 2; }
+  # A timed block runs only on a host in its declared state (fast.py's HOST_DECLARATION): an older harness
+  # would time a host in any state. Refused before.
+  grep -Eq '^HOST_DECLARATION = [1-9]' "$tree/benches/fast/fast.py" 2>/dev/null \
+    || { log "block $n: the harness $harness predates the declared-host check (its fast.py has no HOST_DECLARATION): use one from 14 Dec 2026 on"; exit 2; }
   # Each side: its build of this layout, verified, and what its perf lab can do (CAPABILITIES).
   # A main that is an earlier side's build (a confirmation job's main that is its base) is timed
   # once, as that one (the report treats it so); every other side always runs: an A-B-B-A's A'

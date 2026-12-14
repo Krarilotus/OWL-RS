@@ -766,29 +766,45 @@ def pinned_cpus() -> str | None:
     return (config or {}).get("cpus")
 
 
-def declared_state() -> dict:
+# release-gate.sh admits a harness's blocks only from this check on (a timed block runs only on a host in its
+# declared state): an older harness would time a host in any state.
+HOST_DECLARATION = 1
+
+
+def declared_state() -> dict | None:
     """What this host declares for timing (hosts.toml `config` in force now): its `governor` and the
-    `background` processes it keeps; {} for a host that declares neither."""
+    `background` processes it keeps; {} for a configuration that declares neither; None where this
+    host or its configuration can't be resolved (a job without the overlay): fails closed."""
     found = hosts.current()
-    config = (hosts.configuration(found[0]) if found else None) or {}
+    config = hosts.configuration(found[0]) if found else None
+    if config is None:
+        return None
     return {k: config[k] for k in ("governor", "background") if k in config}
+
+
+def on_linux() -> bool:
+    return Path("/proc/self").exists()
 
 
 def host_state(any_runtime: bool = False) -> dict | None:
     """The host's state now (scripts/hosts/hygiene.py): frequency policy, THP, load, others
-    busy, and how it differs from what the host declares (`undeclared`); None off Linux (and,
-    unless `any_runtime`, in a container runtime)."""
-    if (runtime() != "native" and not any_runtime) or not Path("/proc/self").exists():
+    busy, and how it differs from what the host declares (`undeclared`; absent where the
+    declaration can't be resolved); None off Linux (and, unless `any_runtime`, in a container runtime)."""
+    if (runtime() != "native" and not any_runtime) or not on_linux():
         return None
     cpus = pinned_cpus()
+    declared = declared_state()
     done = hosts.launch(subprocess.run, [sys.executable, str(ROOT / "scripts" / "hosts" / "hygiene.py"),
                            *(["--cpus", cpus] if cpus else []), "--sample-s", "1",
-                           "--declared", json.dumps(declared_state())],
+                           *(["--declared", json.dumps(declared)] if declared is not None else [])],
                           capture_output=True, text=True, timeout=60)
     try:
-        return json.loads(done.stdout)
+        state = json.loads(done.stdout)
     except ValueError:
         return {"problems": [f"hygiene.py failed: {done.stderr.strip()[-200:]}"]}
+    if declared is None:
+        state.setdefault("problems", []).append("no declaration resolved for this host (hosts.toml config, its overlay)")
+    return state
 
 
 def undeclared_host(state: dict | None) -> str:
@@ -800,13 +816,19 @@ def undeclared_host(state: dict | None) -> str:
     return "; ".join(state["undeclared"])
 
 
+@hosts.run_snapshot
 def host_check(args) -> int:
     """`host-check`: the host's state (hygiene.py, against its declaration) written to --out (else
-    printed), for a timed job's own record; exit 75 when the host isn't in its declared state."""
+    printed), for a timed job's own record; exit 75 when the host isn't in its declared state. The
+    state is private host evidence: never written into the public checkout (hosts.evidence_path)."""
     state = host_state(any_runtime=True)
     text = json.dumps(state, indent=1)
     if args.out:
-        Path(args.out).write_text(text, encoding="utf-8")
+        try:
+            hosts.evidence_path(args.out, None, ROOT).write_text(text, encoding="utf-8")
+        except ValueError as error:
+            print(f"host-check: {error}", file=sys.stderr)
+            return 2
     else:
         print(text)
     if why := undeclared_host(state):

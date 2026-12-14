@@ -59,7 +59,10 @@ def frequency() -> dict:
     if boost is None:  # amd-pstate exposes it per policy
         per = sorted({read(f"{p}/boost") for p in policies} - {None})
         boost = per[0] if len(per) == 1 else (",".join(per) or None)
-    return {"driver": values["scaling_driver"], "governor": values["scaling_governor"],
+    # A policy whose governor can't be read is counted, never dropped: one readable policy beside an
+    # unreadable one isn't a whole reading (undeclared()).
+    unread = sum(read(f"{p}/scaling_governor") is None for p in policies)
+    return {"driver": values["scaling_driver"], "governor": values["scaling_governor"], "governor_unread": unread,
             "epp": values["energy_performance_preference"], "boost": boost,
             "amd_pstate": read(SYS / "cpu/amd_pstate/status"),
             "min_khz": values["scaling_min_freq"], "max_khz": values["scaling_max_freq"],
@@ -183,8 +186,15 @@ def presence() -> dict:
         who = subprocess.run(["who"], capture_output=True, text=True, timeout=5).stdout.splitlines()
     except (OSError, subprocess.TimeoutExpired):
         who = []
-    indexers = [p for p in INDEXERS if subprocess.run(["pgrep", "-x", p], capture_output=True).returncode == 0]
-    return {"sessions": len(who), "indexers_running": indexers}
+    # pgrep(1): 0 found, 1 none found, anything else (or no pgrep) an error: not looked for, never absent.
+    running, unknown = [], []
+    for p in INDEXERS:
+        try:
+            code = subprocess.run(["pgrep", "-x", p], capture_output=True, timeout=5).returncode
+        except (OSError, subprocess.TimeoutExpired):
+            code = None
+        (running if code == 0 else [] if code == 1 else unknown).append(p)
+    return {"sessions": len(who), "indexers_running": running, "indexers_unknown": unknown}
 
 
 def undeclared(state: dict, declared: dict) -> list[str]:
@@ -200,9 +210,13 @@ def undeclared(state: dict, declared: dict) -> list[str]:
             out.append(f"no governor reading, declared {want.group()}")
         elif read_ != [want.group()]:
             out.append(f"governor {','.join(read_)}, declared {want.group()}")
+        if unread := state["frequency"].get("governor_unread"):
+            out.append(f"the governor unreadable on {unread} CPU policies, declared {want.group()}")
     kept = set(declared.get("background", []))
     out += [f"{p} runs, not declared (hosts.toml config background)"
             for p in state["presence"]["indexers_running"] if p not in kept]
+    out += [f"could not tell whether {p} runs (pgrep failed)"
+            for p in state["presence"].get("indexers_unknown", []) if p not in kept]
     return out
 
 

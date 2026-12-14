@@ -2106,11 +2106,15 @@ def host_states(passes: list[dict]) -> tuple[list[str], list[str]]:
     met the host out of its declared state, hosts.toml `config`, at its start or end, or its state
     wasn't checked against that declaration) and notes (each problem a pass met at its start or end,
     with the passes that met it). A host that is wrong throughout passes the between-passes check:
-    only its declaration catches it."""
+    only its declaration catches it. A native pass is checked at both ends: a reading that failed or
+    is absent fails closed, never as a host in its declared state."""
     policies, problems, undeclared, unchecked = {}, {}, {}, set()
     for p in sorted(passes, key=lambda p: p["n"]):
+        native = p["report"].get("runtime") == "native"
         for key in ("host_state", "host_state_finished"):
             state = p["report"].get(key)
+            if native and "undeclared" not in (state or {}):
+                unchecked.add(p["n"])
             if not state:
                 continue
             if state.get("frequency"):
