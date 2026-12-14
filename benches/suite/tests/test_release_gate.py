@@ -4620,6 +4620,22 @@ class ReversedSweep(unittest.TestCase):
             self.assertEqual(r["unread"], {s: {"not run": 2} for s in ("cand", r["baseline"])}, r)
             self.assertEqual((r["reversed"], r["blocks"]), (None, 0), r)
 
+    def test_a_named_series_read_in_neither_order_has_its_row(self):
+        # Spec: a series the case's runs carry but never read (null samples on every pass, in sequence and
+        # reversed) keeps its own rows, with no ratio and no block, beside the series that read.
+        def samples():
+            return {"q01": [10.0, 10.1, 9.9], "cold/q01/first": [None, None, None]}
+        ps = passes(lambda side, n: [record(case="solo", samples=samples())])
+        for p in ps:
+            if p["report"]["run"] == 1:
+                p["report"]["beside"] = [{**record(case="solo", samples=samples()), "order": "reversed"}]
+        rows = {(r["series"], r["baseline"]): r for r in run_gate(ps)["sweep_orders"]}
+        self.assertEqual(set(rows), {(s, b) for s in ("q01", "cold/q01/first") for b in ("base", "main")})
+        for b in ("base", "main"):
+            self.assertEqual(rows[("q01", b)]["blocks"], 2)
+            unread = rows[("cold/q01/first", b)]
+            self.assertEqual((unread["in_sequence"], unread["reversed"], unread["blocks"]), (None, None, 0))
+
     def test_a_part_s_minutes_count_the_reversed_runs(self):
         # Spec: each block that holds a named case runs it once more per timed side: that time is planned too.
         measure = {"ladder": {"seconds": 120}, "solo": {"seconds": 60}}
