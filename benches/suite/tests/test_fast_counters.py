@@ -588,6 +588,81 @@ class FastPageCache(unittest.TestCase):
         with patch.object(fast, "cold_cache_command", lambda: "true"):
             self.assertEqual(fast.page_cache_modes({"page_cache": ["warm", "cold"]}), (["warm", "cold"], ""))
 
+    def test_store_cold_needs_the_cold_cache_command_and_the_native_runtime(self):
+        """store-cold empties the cache (the host's command) and reads the binary from this
+        host's disk: without the command both emptied modes are left out, in a container
+        store-cold alone, each with its reason."""
+        wanted = {"page_cache": ["warm", "cold", "store-cold"]}
+        with patch.object(fast, "cold_cache_command", lambda: None):
+            modes, why = fast.page_cache_modes(wanted)
+        self.assertEqual(modes, ["warm"])
+        self.assertIn("cold_cache", why)
+        with patch.object(fast, "cold_cache_command", lambda: "true"), patch.object(fast, "runtime", lambda: "docker"):
+            modes, why = fast.page_cache_modes(wanted)
+        self.assertEqual(modes, ["warm", "cold"])
+        self.assertIn("native runtime only", why)
+        with patch.object(fast, "cold_cache_command", lambda: "true"), patch.object(fast, "runtime", lambda: "native"):
+            self.assertEqual(fast.page_cache_modes(wanted), (["warm", "cold", "store-cold"], ""))
+
+    def test_a_store_cold_process_follows_an_emptying_and_its_binary_read_back(self):
+        """A store-cold process meets its store cold and its code warm:
+        before it the cache is emptied, then the binary read in, in that order; a cold one gets
+        no binary read; the first process (with the setup) is not emptied. Each mode's times
+        are a series of their own."""
+        case = {"name": "sc", "data": "none", "args": [], "queries": "",
+                "metric": "cold_ms", "cap_gb": 2, "repeat": 1, "page_cache": ["warm", "cold", "store-cold"]}
+        events = []
+        with tempfile.TemporaryDirectory() as directory:
+            scratch = Path(directory)
+
+            def measured(*args, **kwargs):
+                events.append("process")
+                (scratch / "sc.json").write_text(json.dumps({"open_s": 1, "peak_mib": 100,
+                    "queries": [{"name": "q", "first_ms": 5, "p50_ms": 2}]}))
+                return 0, "", "", 1
+
+            with patch.object(fast, "SCRATCH", scratch), patch.object(fast, "container", measured), \
+                    patch.object(fast, "page_cache_modes", return_value=(["warm", "cold", "store-cold"], "")), \
+                    patch.object(fast, "drop_page_cache", lambda record: events.append("emptied") or True), \
+                    patch.object(fast, "warm_binary", lambda record: events.append("binary read") or True):
+                record = fast.measure(case, "sc", 1, {}, {}, "none")
+        self.assertEqual(events, ["process", "emptied", "process", "emptied", "binary read", "process"])
+        self.assertEqual(record["samples"]["store-cold/open"], [1000])
+        self.assertEqual(set(record["cache_peaks"]), {"warm", "cold", "store-cold"})
+
+    def test_store_cold_reads_the_binary_and_every_library_ldd_names(self):
+        """warm_binary reads the case's binary and each library ldd gives a path for (the
+        loader included; the vDSO and a library not found have none); a binary it can't read
+        fails the case as a harness failure."""
+        ldd = ("\tlinux-vdso.so.1 (0x1)\n\tlibc.so.6 => /lib/libc.so.6 (0x2)\n"
+               "\t/lib64/ld-linux-x86-64.so.2 (0x3)\n\tlibgone.so => not found\n")
+        binary = "/t/release/examples/perf_lab"
+
+        def reading(files):
+            opened = []
+
+            def opening(path, *args, **kwargs):
+                opened.append(path.as_posix())
+                if path.as_posix() not in files:
+                    raise FileNotFoundError(path)
+                return io.BytesIO(files[path.as_posix()])
+            return opened, opening
+
+        launched = lambda start, command, **kwargs: SimpleNamespace(returncode=0, stdout=ldd, stderr="")
+        everything = {binary: b"elf", "/lib/libc.so.6": b"libc", "/lib64/ld-linux-x86-64.so.2": b"ld"}
+        for files, ok in ((everything, True), ({k: v for k, v in everything.items() if k != binary}, False)):
+            opened, opening = reading(files)
+            record = {"status": "ok", "notes": []}
+            with patch.object(fast, "native_dirs", lambda: {"/target": Path("/t")}), \
+                    patch.object(fast.hosts, "launch", launched), patch.object(fast.Path, "open", opening):
+                self.assertEqual(fast.warm_binary(record), ok)
+            if ok:
+                self.assertEqual(opened, [binary, "/lib/libc.so.6", "/lib64/ld-linux-x86-64.so.2"])
+                self.assertEqual(record["status"], "ok")
+            else:
+                self.assertEqual(record["status"], "failed")
+                self.assertIn("could not read the binary", record["notes"][-1])
+
 
 class AbBase(unittest.TestCase):
     """An A/B's base side: off its case's route is a measured run there (`--off-route-ok`),
