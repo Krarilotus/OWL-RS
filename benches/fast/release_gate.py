@@ -2102,23 +2102,39 @@ POLICY_KEYS = ("driver", "governor", "epp", "boost", "amd_pstate")
 
 def host_states(passes: list[dict]) -> tuple[list[str], list[str]]:
     """What the passes' host states (fast.py `host_state`, scripts/hosts/hygiene.py) say: errors
-    (the CPU frequency policy changed between passes: the passes aren't one configuration) and
-    notes (each problem a pass met at its start or end, with the passes that met it)."""
-    policies, problems = {}, {}
+    (the CPU frequency policy changed between passes: the passes aren't one configuration; a pass
+    met the host out of its declared state, hosts.toml `config`, at its start or end, or its state
+    wasn't checked against that declaration) and notes (each problem a pass met at its start or end,
+    with the passes that met it). A host that is wrong throughout passes the between-passes check:
+    only its declaration catches it. A native pass is checked at both ends: a reading that failed or
+    is absent fails closed, never as a host in its declared state."""
+    policies, problems, undeclared, unchecked = {}, {}, {}, set()
     for p in sorted(passes, key=lambda p: p["n"]):
+        native = p["report"].get("runtime") == "native"
         for key in ("host_state", "host_state_finished"):
             state = p["report"].get(key)
+            if native and "undeclared" not in (state or {}):
+                unchecked.add(p["n"])
             if not state:
                 continue
             if state.get("frequency"):
                 policies.setdefault(json.dumps({k: state["frequency"].get(k) for k in POLICY_KEYS},
                                                sort_keys=True), []).append(p["n"])
+                if "undeclared" not in state:
+                    unchecked.add(p["n"])
+            for why in state.get("undeclared", []):
+                undeclared.setdefault(why, set()).add(p["n"])
             for problem in state.get("problems", []):
                 # Load figures vary by the second; the problem's kind is what's reported.
                 problems.setdefault(re.sub(r" [\d.]+(?=,|$)", "", problem), set()).add(p["n"])
     errors = ([] if len(policies) <= 1 else
               ["the CPU frequency policy changed between passes: " +
                " | ".join(f"{k} (passes {sorted(set(v))})" for k, v in policies.items())])
+    errors += [f"the host was not in its declared state: {why} (passes {', '.join(map(str, sorted(ns)))})"
+               for why, ns in sorted(undeclared.items())]
+    if unchecked:
+        errors.append("the host's state was not checked against its declaration (passes "
+                      f"{', '.join(map(str, sorted(unchecked)))}): a harness before the check")
     notes = [f"{problem} (passes {', '.join(map(str, sorted(ns)))})" for problem, ns in sorted(problems.items())]
     return errors, notes + stall_notes(passes)
 
