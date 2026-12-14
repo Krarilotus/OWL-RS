@@ -4592,6 +4592,17 @@ class ReversedSweep(unittest.TestCase):
             self.assertAlmostEqual(kept["in_sequence"], 1.5)
             self.assertEqual((kept["blocks"], kept["unread"]), (0, unread), failed)
             self.assertIn("failed", gate_module.render(run_gate(self.sided(seq, rev, failed=failed))))
+        # Outside the family: the round's tests are the same with the reversed runs as without them.
+        plain = self.sided(seq, rev)
+        for p in plain:
+            p["report"].pop("beside", None)
+        with_, without = run_gate(ps), run_gate(plain)
+        self.assertEqual(without["sweep_orders"], [])
+        for key in ("family", "pvalues", "flagged", "comparisons", "errors", "blocking"):
+            self.assertEqual(with_[key], without[key], key)
+        text = gate_module.render(with_)
+        self.assertIn("in sequence", text)
+        self.assertIn("reversed", text)
 
     def test_a_named_case_that_was_not_run_reversed_has_its_row(self):
         # Spec: a named case its block couldn't run reversed (a harness whose catalogue gives it one sweep entry)
@@ -4608,17 +4619,6 @@ class ReversedSweep(unittest.TestCase):
         for r in rows:
             self.assertEqual(r["unread"], {s: {"not run": 2} for s in ("cand", r["baseline"])}, r)
             self.assertEqual((r["reversed"], r["blocks"]), (None, 0), r)
-        # Outside the family: the round's tests are the same with the reversed runs as without them.
-        plain = self.sided(seq, rev)
-        for p in plain:
-            p["report"].pop("beside", None)
-        with_, without = run_gate(ps), run_gate(plain)
-        self.assertEqual(without["sweep_orders"], [])
-        for key in ("family", "pvalues", "flagged", "comparisons", "errors", "blocking"):
-            self.assertEqual(with_[key], without[key], key)
-        text = gate_module.render(with_)
-        self.assertIn("in sequence", text)
-        self.assertIn("reversed", text)
 
     def test_a_part_s_minutes_count_the_reversed_runs(self):
         # Spec: each block that holds a named case runs it once more per timed side: that time is planned too.
@@ -4648,18 +4648,26 @@ class ReversedSweep(unittest.TestCase):
         # charges the reversed run once per timed side: a main that is base's build runs nothing.
         first = run_gate(passes(slower(1.08)), context={**CONTEXT, "reversed": "lab-olympics"})
         plain_first = run_gate(passes(slower(1.08)))
+        for r in (first, plain_first):  # round 1's measured seconds a pass: two minutes on every side
+            r["case_seconds"] = {"lab-olympics": {side: 120.0 for side in ("cand", "base", "main")}}
         aliased = copy.deepcopy(first)
         aliased["baselines"]["main"] = aliased["baselines"]["base"]
         aliased_plain = copy.deepcopy(plain_first)
         aliased_plain["baselines"]["main"] = aliased_plain["baselines"]["base"]
+        # A gate of one build on every side (the noise floor's): the candidate and base are both timed.
+        same, same_plain = copy.deepcopy(aliased), copy.deepcopy(aliased_plain)
+        for r in (same, same_plain):
+            r["candidate"]["revision"] = r["baselines"]["base"]
         with patch.object(gate_module, "checkout_rev", lambda checkout, cand, harness: harness):
             job, plain_job = gate_module.confirm_job([first], "C:/repo"), gate_module.confirm_job([plain_first], "C:/repo")
             two, two_plain = gate_module.confirm_job([aliased], "C:/repo"), gate_module.confirm_job([aliased_plain], "C:/repo")
+            one, one_plain = gate_module.confirm_job([same], "C:/repo"), gate_module.confirm_job([same_plain], "C:/repo")
         self.assertEqual(job["env"]["GATE_REVERSED"], "lab-olympics")
         self.assertNotIn("GATE_REVERSED", plain_job["env"])
         n = int(job["env"]["GATE_MIN_BLOCKS"])
-        self.assertEqual(job["est_min"] - plain_job["est_min"], 3 * n)
-        self.assertEqual(two["est_min"] - two_plain["est_min"], 2 * int(two["env"]["GATE_MIN_BLOCKS"]))
+        self.assertEqual(job["est_min"] - plain_job["est_min"], 3 * 2 * n)
+        self.assertEqual(two["est_min"] - two_plain["est_min"], 2 * 2 * int(two["env"]["GATE_MIN_BLOCKS"]))
+        self.assertEqual(one["est_min"] - one_plain["est_min"], 2 * 2 * int(one["env"]["GATE_MIN_BLOCKS"]))
 
 
 if __name__ == "__main__":
