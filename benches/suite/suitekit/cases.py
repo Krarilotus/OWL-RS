@@ -72,7 +72,7 @@ LEVELS = {"focused", "full"}
 NEEDS = {"docker", "java", "apptainer"}
 SCENARIOS = {"native", "matched", "frontier"}
 REWRITES = {"expressible", "per-query", "not-expressible"}
-PAGE_CACHE = {"warm", "cold"}
+PAGE_CACHE = {"warm", "cold", "store-cold"}
 DATA = re.compile(r"^(none|volume:\S+|ore:\S+|concat:\S+|[a-z][a-z0-9-]*( \S+=\S+)*)$")
 KEYS = {
     # identity and what it measures

@@ -743,7 +743,7 @@ def warm_inputs(case: dict) -> int:
     """Reads a warm case's input files once before its timing, so that every pass meets them
     in the page cache whatever ran before (a large case evicting them, the first pass after
     prepare); the bytes read. Cold runs empty the cache themselves (drop_page_cache)."""
-    if runtime() != "native" or "cold" in case.get("page_cache", ["warm"]):
+    if runtime() != "native" or any(m in EMPTIED for m in case.get("page_cache", ["warm"])):
         return 0
     total = 0
     for path in input_files(case):
@@ -1217,7 +1217,9 @@ def measure(case: dict, label: str, rep: int, expect: dict, alt_expect: dict, da
         try:
             for index, identity in enumerate(runs):
                 entry, mode = sweep[identity["sweep"]], identity["cache"]
-                if mode == "cold" and index > 0 and not drop_page_cache(record):
+                if mode in EMPTIED and index > 0 and not drop_page_cache(record):
+                    break
+                if mode == "store-cold" and index > 0 and not warm_binary(record):
                     break
                 report_nt = SCRATCH / f"{case['name']}-{owner}-{index}.shacl.nt"
                 if shapes and report_nt.exists():  # not this invocation's: never counted, never removed
@@ -1826,7 +1828,7 @@ def route(path: str, want: str, result: dict) -> dict:
 
 def cold_series(result: dict, detailed: bool = False) -> dict[str, list[float]]:
     """cold_ms of each fresh process, by the page cache it met: `_` when the case ran in one
-    mode, else `warm` and `cold`."""
+    mode, else its mode (`warm`, `cold`, `store-cold`)."""
     runs = result.get("_repeats", [result])
     modes = {r.get("_page_cache", "warm") for r in runs}
     out: dict[str, list[float]] = {}
@@ -1844,14 +1846,24 @@ def cold_series(result: dict, detailed: bool = False) -> dict[str, list[float]]:
     return out
 
 
+# The modes that empty the page cache before a fresh process. `cold`: everything cold, the
+# binary's code pages too. `store-cold`: the cache emptied, then the binary and the libraries it
+# loads read back in, so the process meets its store cold and its code warm. A measured cold
+# reopen's difference to v1.5.0 was the cold reopen's code pages; the store's open was equal.
+EMPTIED = ("cold", "store-cold")
+
+
 def page_cache_modes(case: dict) -> tuple[list[str], str]:
     """The page-cache modes a case runs in here (`page_cache`, default warm only), and why a
     declared one is left out: emptying the cache needs the host's command (hosts.toml
-    config `cold_cache`)."""
+    config `cold_cache`); store-cold reads the binary from this host's disk (native runtime)."""
     wanted = case.get("page_cache", ["warm"])
-    if "cold" in wanted and not cold_cache_command():
+    if any(m in wanted for m in EMPTIED) and not cold_cache_command():
         why = "page cache: warm only (this host's configuration names no cold_cache command, hosts.toml)"
-        return [m for m in wanted if m != "cold"] or ["warm"], why
+        return [m for m in wanted if m not in EMPTIED] or ["warm"], why
+    if "store-cold" in wanted and runtime() != "native":
+        why = "page cache: store-cold left out (it reads the binary on this host's disk: native runtime only)"
+        return [m for m in wanted if m != "store-cold"] or ["warm"], why
     return wanted, ""
 
 
@@ -1870,6 +1882,34 @@ def drop_page_cache(record: dict) -> bool:
         record["status"] = "failed"
         record["notes"].append(f"missing input: the cold-cache command failed: {(done.stderr or '').strip()[:200]}")
     return done.returncode == 0
+
+
+# ldd's lines: `libc.so.6 => /lib/x86_64-linux-gnu/libc.so.6 (0x...)` and the loader's
+# `/lib64/ld-linux-x86-64.so.2 (0x...)`; a library not found or the vDSO has no path.
+LDD_PATH = re.compile(r"(?:=>\s*|^\s*)(/\S+)", re.M)
+
+
+def warm_binary(record: dict, tool: str = "perf_lab") -> bool:
+    """Reads the case's binary and the libraries it loads whole into the emptied page cache
+    (store-cold); a binary that can't be read ends the case's runs as a harness failure."""
+    binary = native_dirs()["/target"] / "release" / "examples" / tool
+    done = hosts.launch(subprocess.run, ["ldd", str(binary)], capture_output=True, text=True)
+    libraries = LDD_PATH.findall(done.stdout) if done.returncode == 0 else []  # a static binary: none
+    total = 0
+    for path in [binary, *map(Path, libraries)]:
+        try:
+            with path.open("rb") as stream:
+                while chunk := stream.read(1 << 22):
+                    total += len(chunk)
+        except OSError as error:
+            if path == binary:
+                record["status"] = "failed"
+                record["notes"].append(f"missing input: store-cold could not read the binary: {error}")
+                return False
+    note = f"store-cold: the binary and {len(libraries)} libraries read in after each emptying"
+    if note not in record["notes"]:
+        record["notes"].append(note)
+    return True
 
 
 def cold_ms(result: dict) -> float | None:
@@ -1892,7 +1932,7 @@ def metric_value(case: dict, result: dict):
     """The case's declared metric in this result, in milliseconds (ms_scale())."""
     case = {**case, "metric": timed_metric(case)}
     if case["metric"] == "cold_ms":
-        # With the page cache warm and emptied: the sum of the two modes' medians.
+        # With more than one page-cache mode: the sum of each mode's median.
         total = None
         for values in cold_series(result).values():
             if values:
