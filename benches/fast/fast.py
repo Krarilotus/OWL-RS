@@ -75,6 +75,19 @@ def bench_volume() -> str:
 TARGET_VOLUME = ns.name("target", ROOT)
 CARGO_VOLUME = ns.shared("cargo")
 OWNER = "fast"
+
+
+def target_mount() -> str:
+    """What the containers mount as /target: the directory of prebuilt binaries a job names
+    (NRESE_TARGET_VOLUME, absolute), as the suite's adapters take it (adapters.target_mount), so
+    one harness times any revision's build; else this checkout's own build volume. A volume name
+    from outside is refused: another job's name would be its build to time."""
+    given = os.environ.get("NRESE_TARGET_VOLUME", "")
+    if not given:
+        return TARGET_VOLUME
+    if not os.path.isabs(given):
+        raise SystemExit(f"NRESE_TARGET_VOLUME={given}: a directory of binaries (absolute), not a volume name")
+    return given
 # Its scratch in the shared fast volume.
 VOLUME_SCRATCH = f"/fast/scratch/{ns.name('scratch', ROOT)}"
 # The host lock under which shared fast data is made (generated or concatenated): one job at a time.
@@ -383,7 +396,7 @@ def container(kind: str, cap_gb: float, command: list[str], env: dict | None = N
         return process(name, cap_gb, command, env, timeout, measured)
     argv = ["run", "--rm", *ns.name_args(name, ROOT, OWNER), f"--memory={cap_gb}g", f"--memory-swap={cap_gb}g", *cpu_args(),
             *quiet_label(),
-            "-v", f"{TARGET_VOLUME}:/target:ro", "-v", f"{data_volume()}:/fast",
+            "-v", f"{target_mount()}:/target:ro", "-v", f"{data_volume()}:/fast",
             "-v", f"{bench_volume()}:/data:ro", "-v", f"{host_path(ROOT)}:/src:ro",
             "-v", f"{host_path(SCRATCH)}:/out"]
     for key, value in (env or {}).items():
@@ -623,6 +636,8 @@ def build(args) -> int:
     if runtime() == "native":
         sys.exit("the native runtime builds nothing: a build host's binaries come in NRESE_FAST_BIN "
                  "(scripts/cargo-guarded.sh build --release --locked with the packages of fast.py BUILD)")
+    if os.environ.get("NRESE_TARGET_VOLUME"):
+        sys.exit("a named build (NRESE_TARGET_VOLUME) is timed as it is: fast.py builds nothing")
     pin_images([rust_image()])
     jobs =os.environ.get("CARGO_BUILD_JOBS", "4")
     cap = os.environ.get("NRESE_MEMORY_CAP_GB", "8")
