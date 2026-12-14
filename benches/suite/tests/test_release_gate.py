@@ -4436,5 +4436,145 @@ class DeclaredHost(unittest.TestCase):
             self.assertNotEqual(code, 0, fleet)
 
 
+LADDER = {"name": "ladder", "area": "access", "what": "w", "semantics": "owl2-rl", "data": "none", "metric": "x_ms",
+          "cap_gb": 1, "systems": [], "sweep": [["--support-sets", "4"], ["--support-sets", "16"]],
+          "page_cache": ["warm", "cold"]}
+SOLO = {"name": "solo", "area": "query", "what": "w", "semantics": "none", "data": "none", "metric": "p50_ms",
+        "cap_gb": 1, "systems": [], "sweep": [["q01"]]}
+
+
+class ReversedSweep(unittest.TestCase):
+    """The cases a gate names (GATE_REVERSED) run once more per side at the end of each block with their sweep
+    entries in reverse order, so that "the case is slower" can be told from "slower in that place of its
+    sequence": the row is read in the block's order, this run beside it. The run is no row: it isn't a record of
+    the pass, enters no comparison, family or floor, and its failure fails no block."""
+
+    def block(self, cases, env, run_case):
+        with tempfile.TemporaryDirectory() as tmp:
+            tree = Path(tmp) / "tree"
+            (tree / "benches").mkdir(parents=True)
+            args = argparse.Namespace(side=[f"{s}:bin-{s}:{REVS[s]}" for s in SIDES], block=1, layout=1,
+                                      seed=None, measure=None, fresh_copies=None, out=Path(tmp) / "out", batch=False)
+            with patch.object(fast, "RUNTIME", "native"), patch.object(fast, "ROOT", tree), \
+                    patch.dict(os.environ, env), \
+                    patch.object(fast, "QUIET_HOME", Path(tmp) / "quiet-home"), \
+                    patch.object(fast, "load_cases", return_value=cases), \
+                    patch.object(fast, "select", return_value=cases), \
+                    patch.object(fast, "prepared_inputs", return_value={"errors": [], "sha256": "p" * 64, "files": {}}), \
+                    patch.object(fast, "pinned_cpus", return_value=None), \
+                    patch.object(fast, "host_state", return_value=DECLARED_HOST), \
+                    patch.object(fast, "binaries", return_value={"verified": True}), \
+                    patch.object(fast, "case_inputs", return_value={}), \
+                    patch.object(fast, "changed_inputs", return_value=[]), \
+                    patch.object(fast.manifest, "git", return_value={"commit": HARNESS, "dirty": 0}), \
+                    patch.object(fast.manifest, "machine", return_value=MACHINE), \
+                    patch.object(fast, "run_case", side_effect=run_case), contextlib.redirect_stdout(io.StringIO()):
+                if "GATE_REVERSED" not in env:
+                    os.environ.pop("GATE_REVERSED", None)  # patch.dict restores it
+                code = fast.block(args)
+            written = [json.loads(p.read_text(encoding="utf-8")) for p in sorted((Path(tmp) / "out").glob("pass-*.json"))]
+        return code, written
+
+    def test_the_reversed_plan_runs_the_later_entries_first_each_with_its_own_cache_order(self):
+        # Spec: the sweep entries in reverse, each entry's processes in their own order, so the first process is
+        # still warm (it runs the setup: an emptied mode can't come first), each identity marked reversed.
+        plan = fast.reversed_plan(fast.invocation_plan(LADDER))
+        self.assertEqual([(i["sweep"], i["cache"]) for i in plan], [(1, "warm"), (1, "cold"), (0, "warm"), (0, "cold")])
+        self.assertEqual({i["order"] for i in plan}, {"reversed"})
+        self.assertNotIn(plan[0]["cache"], fast.EMPTIED)
+
+    def test_a_named_case_runs_once_more_per_side_reversed_beside_its_rows(self):
+        calls = []
+
+        def run_case(case, label, rep, **kw):
+            calls.append((case["name"], kw.get("sweep_order")))
+            return record(case=case["name"])
+        code, written = self.block([LADDER, SOLO], {"GATE_REVERSED": "ladder,solo,not-in-this-block"}, run_case)
+        self.assertEqual(code, 0)
+        # The block's palindrome as ever, then the named case once per side, reversed, after every row's run.
+        self.assertEqual(calls[:12], [(c, None) for c in ("ladder", "solo") for _ in range(6)])
+        self.assertEqual(calls[12:], [("ladder", "reversed")] * len(SIDES))
+        for report_ in written:
+            self.assertEqual([r["case"] for r in report_["records"]], ["ladder", "solo"], "SPEC rows unchanged")
+            beside = report_.get("beside")
+            if report_["run"] == 2:
+                self.assertIsNone(beside, "SPEC once per side: in its first run's pass")
+                continue
+            by_case = {r["case"]: r for r in beside}
+            self.assertEqual(by_case["ladder"]["order"], "reversed")
+            # A named case of one entry has nothing to reverse: said, not run; another block's case: nothing.
+            self.assertEqual(by_case["solo"]["status"], "not run")
+            self.assertIn("one sweep entry", by_case["solo"]["notes"][0])
+            self.assertNotIn("not-in-this-block", by_case)
+
+    def test_a_failed_reversed_run_fails_no_block(self):
+        def run_case(case, label, rep, **kw):
+            return record(case=case["name"], status="failed" if kw.get("sweep_order") else "ok")
+        code, written = self.block([LADDER], {"GATE_REVERSED": "ladder"}, run_case)
+        self.assertEqual(code, 0)
+        self.assertEqual({r["beside"][0]["status"] for r in written if r["run"] == 1}, {"failed"})
+
+    def test_without_a_named_case_a_block_runs_as_before(self):
+        calls = []
+        code, written = self.block([LADDER, SOLO], {},
+                                   lambda case, label, rep: calls.append(case["name"]) or record(case=case["name"]))
+        self.assertEqual((code, len(calls)), (0, 12))
+        self.assertFalse([r for r in written if "beside" in r])
+
+    def sided(self, seq, rev):
+        """A round's passes whose ladder reads seq[side] in the block's order and rev[side] reversed (ms, both
+        series alike)."""
+        def records_of(side, n):
+            return [record(case="ladder", samples={"--support-sets 4": [seq[side]] * 2,
+                                                   "--support-sets 16": [seq[side] * 2] * 2})]
+        ps = passes(records_of)
+        for p in ps:
+            if p["report"]["run"] == 1:
+                side = p["side"]
+                p["report"]["beside"] = [{**record(case="ladder", samples={"--support-sets 4": [rev[side]] * 2,
+                                                                         "--support-sets 16": [rev[side] * 2] * 2}),
+                                          "order": "reversed"}]
+        return ps
+
+    def test_the_report_shows_each_series_in_sequence_and_reversed_and_tests_neither(self):
+        seq = {"cand": 2100.0, "base": 1500.0, "main": 1500.0}
+        rev = {"cand": 1530.0, "base": 1500.0, "main": 1500.0}
+        ps = self.sided(seq, rev)
+        rows = {(r["series"], r["baseline"]): r for r in run_gate(ps)["sweep_orders"]}
+        self.assertEqual(set(rows), {(s, b) for s in ("--support-sets 4", "--support-sets 16") for b in ("base", "main")})
+        row = rows[("--support-sets 4", "base")]
+        self.assertEqual(row["case"], "ladder")
+        self.assertAlmostEqual(row["in_sequence"], 2100 / 1500)
+        self.assertAlmostEqual(row["reversed"], 1530 / 1500)
+        # Outside the family: the round's tests are the same with the reversed runs as without them.
+        plain = self.sided(seq, rev)
+        for p in plain:
+            p["report"].pop("beside", None)
+        with_, without = run_gate(ps), run_gate(plain)
+        self.assertEqual(without["sweep_orders"], [])
+        for key in ("family", "pvalues", "flagged", "comparisons", "errors", "blocking"):
+            self.assertEqual(with_[key], without[key], key)
+        text = gate_module.render(with_)
+        self.assertIn("in sequence", text)
+        self.assertIn("reversed", text)
+
+    def test_the_gate_s_jobs_carry_the_named_cases_into_every_round(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            sized = harness_commit(Path(tmp) / "sized", lubm_size=(6, 4))
+            named = gate_module.jobs(sized, sized, (Path(tmp) / "sized").as_posix(), "rg-test", 2, "shacl-lubm",
+                                     checks=False, reversed_cases="shacl-lubm")["rg-test-timed"]
+            plain = gate_module.jobs(sized, sized, (Path(tmp) / "sized").as_posix(), "rg-test", 2, "shacl-lubm",
+                                     checks=False)["rg-test-timed"]
+        self.assertEqual(named["env"]["GATE_REVERSED"], "shacl-lubm")
+        self.assertNotIn("GATE_REVERSED", plain["env"])
+        # Round 2 runs them too: its job reads them from round 1's context (release-gate.sh report --context).
+        first = run_gate(passes(slower(1.08)), context={**CONTEXT, "reversed": "lab-olympics"})
+        with patch.object(gate_module, "checkout_rev", lambda checkout, cand, harness: harness):
+            job = gate_module.confirm_job([first], "C:/repo")
+            plain_job = gate_module.confirm_job([run_gate(passes(slower(1.08)))], "C:/repo")
+        self.assertEqual(job["env"]["GATE_REVERSED"], "lab-olympics")
+        self.assertNotIn("GATE_REVERSED", plain_job["env"])
+
+
 if __name__ == "__main__":
     unittest.main()
