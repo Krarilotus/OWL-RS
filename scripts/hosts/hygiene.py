@@ -51,8 +51,11 @@ def cpu_list(text: str) -> list[int]:
 
 def frequency() -> dict:
     policies = sorted(glob.glob(str(SYS / "cpu/cpufreq/policy*")))
+    # Each policy's governor is read once: the governors and the count of those unreadable are one
+    # reading, so a policy is never dropped from both (undeclared()).
+    governors = [read(f"{p}/scaling_governor") for p in policies]
     values = {key: sorted({read(f"{p}/{key}") for p in policies} - {None}) for key in
-              ("scaling_driver", "scaling_governor", "energy_performance_preference",
+              ("scaling_driver", "energy_performance_preference",
                "scaling_min_freq", "scaling_max_freq", "cpuinfo_max_freq")}
     current = [int(v) for p in policies if (v := read(f"{p}/scaling_cur_freq")) and v.isdigit()]
     boost = read(SYS / "cpu/cpufreq/boost")
@@ -61,8 +64,8 @@ def frequency() -> dict:
         boost = per[0] if len(per) == 1 else (",".join(per) or None)
     # A policy whose governor can't be read is counted, never dropped: one readable policy beside an
     # unreadable one isn't a whole reading (undeclared()).
-    unread = sum(read(f"{p}/scaling_governor") is None for p in policies)
-    return {"driver": values["scaling_driver"], "governor": values["scaling_governor"], "governor_unread": unread,
+    return {"driver": values["scaling_driver"], "governor": sorted(set(governors) - {None}),
+            "governor_unread": governors.count(None),
             "epp": values["energy_performance_preference"], "boost": boost,
             "amd_pstate": read(SYS / "cpu/amd_pstate/status"),
             "min_khz": values["scaling_min_freq"], "max_khz": values["scaling_max_freq"],
@@ -202,16 +205,22 @@ def undeclared(state: dict, declared: dict) -> list[str]:
     `governor` (the value's first word; free text may follow it), and the background processes it
     keeps (`background`; any other desktop indexer running differs). The declaration decides: a host
     declared powersave is in its state on powersave. A host that declares no governor is not checked
-    for one. Fail closed: a declared governor with no reading differs."""
+    for one. Fail closed: a declared governor with no reading differs, and so does a declaration
+    that names no governor."""
     out = []
-    if want := re.match(r"[\w-]+", str(declared.get("governor", ""))):
-        read_ = state["frequency"]["governor"]
-        if not read_:
-            out.append(f"no governor reading, declared {want.group()}")
-        elif read_ != [want.group()]:
-            out.append(f"governor {','.join(read_)}, declared {want.group()}")
-        if unread := state["frequency"].get("governor_unread"):
-            out.append(f"the governor unreadable on {unread} CPU policies, declared {want.group()}")
+    if "governor" in declared:
+        named = str(declared["governor"] or "").strip()
+        match = re.match(r"[\w-]+", named)
+        if not match:
+            out.append(f"the declared governor {named!r} names no governor (hosts.toml config governor)")
+        else:
+            want, read_ = match.group(), state["frequency"]["governor"]
+            if not read_:
+                out.append(f"no governor reading, declared {want}")
+            elif read_ != [want]:
+                out.append(f"governor {','.join(read_)}, declared {want}")
+            if unread := state["frequency"].get("governor_unread"):
+                out.append(f"the governor unreadable on {unread} CPU policies, declared {want}")
     kept = set(declared.get("background", []))
     out += [f"{p} runs, not declared (hosts.toml config background)"
             for p in state["presence"]["indexers_running"] if p not in kept]

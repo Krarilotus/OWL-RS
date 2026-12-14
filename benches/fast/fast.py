@@ -825,7 +825,8 @@ def host_check(args) -> int:
     text = json.dumps(state, indent=1)
     if args.out:
         try:
-            hosts.evidence_path(args.out, None, ROOT).write_text(text, encoding="utf-8")
+            # Private whoever runs it: a session with neither the fleet nor the overlay too.
+            hosts.evidence_path(args.out, True, ROOT).write_text(text, encoding="utf-8")
         except ValueError as error:
             print(f"host-check: {error}", file=sys.stderr)
             return 2
