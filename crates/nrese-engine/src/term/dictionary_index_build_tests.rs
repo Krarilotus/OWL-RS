@@ -242,17 +242,25 @@ fn run_pool_interleaving(site: Site, schedule: Schedule) -> Result<(), String> {
             }
         }
 
+        let short = if witnesses.len() != 2 || in_window_count != 2 {
+            format!(
+                "; setup incomplete: expected 2 witnesses inside guard window, got {} total ({in_window_count} in window)",
+                witnesses.len()
+            )
+        } else {
+            String::new()
+        };
         if !build_ok || !writer_ok || jobs_done < 2 {
             std::mem::forget(pool);
             if !holder_witnesses.is_empty() {
                 return Err(format!(
-                    "schedule={} site={site:?}: holder {:?} ran pool job while guards were held (witnesses={witnesses:?}); build_ok={build_ok} writer_ok={writer_ok} jobs_done={jobs_done}/2",
+                    "schedule={} site={site:?}: holder {:?} ran pool job while guards were held (witnesses={witnesses:?}); build_ok={build_ok} writer_ok={writer_ok} jobs_done={jobs_done}/2{short}",
                     schedule.label(),
                     window.holder,
                 ));
             }
             return Err(format!(
-                "inconclusive (schedule={} site={site:?}): timed out without holder witness (holder={:?}, witnesses={witnesses:?}, build_ok={build_ok}, writer_ok={writer_ok}, jobs_done={jobs_done}/2)",
+                "inconclusive (schedule={} site={site:?}): timed out without holder witness (holder={:?}, witnesses={witnesses:?}, build_ok={build_ok}, writer_ok={writer_ok}, jobs_done={jobs_done}/2){short}",
                 schedule.label(),
                 window.holder,
             ));
@@ -376,7 +384,15 @@ fn check_pool_build_runs_on_lanes(iris: bool) -> Result<(), String> {
         let build_ok = build_rx.recv_timeout(DEADLINE).is_ok();
         if !build_ok {
             std::mem::forget(pool);
-            return Err(format!("{label}: build did not return by deadline"));
+            let short = if witnesses.len() != probe_jobs {
+                format!(
+                    "; setup incomplete: expected {probe_jobs} witnesses, got {}",
+                    witnesses.len()
+                )
+            } else {
+                String::new()
+            };
+            return Err(format!("{label}: build did not return by deadline{short}"));
         }
 
         let window = probe
