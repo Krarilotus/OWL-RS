@@ -1350,9 +1350,12 @@ def sweep_orders(passes: list[dict], candidate: str, baselines: list[str]) -> li
         a, b = values.get(candidate, {}), values.get(baseline, {})
         return [a[k] / b[k] for k in sorted(set(a) & set(b), key=str) if b[k]]
     in_sequence, reversed_ = by_block("records"), by_block("beside")
+    # Every series a named case's runs carry, read or not: one null throughout, in both orders, has no block value.
+    carried = {(r.get("case"), s) for p in passes for key in ("records", "beside") for r in p["report"].get(key, [])
+               if r.get("case") in named for s in (r.get("samples") or {})}
     rows = []
     for case in sorted(named, key=str):
-        series = sorted({s for found in (in_sequence, reversed_) for c, s in found if c == case}) or ["-"]
+        series = sorted({s for c, s in carried if c == case}) or ["-"]
         for s in series:
             for b in baselines:
                 seq, rev = ratios(in_sequence.get((case, s), {}), b), ratios(reversed_.get((case, s), {}), b)
