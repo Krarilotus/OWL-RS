@@ -630,38 +630,110 @@ class FastPageCache(unittest.TestCase):
         self.assertEqual(record["samples"]["store-cold/open"], [1000])
         self.assertEqual(set(record["cache_peaks"]), {"warm", "cold", "store-cold"})
 
-    def test_store_cold_reads_the_binary_and_every_library_ldd_names(self):
+    def test_a_first_process_is_never_labelled_with_an_emptied_cache(self):
+        """The first process runs the case's setup and is neither emptied nor read back: a plan
+        whose first process would be labelled cold or store-cold fails the case before any
+        process runs, never records a warm process under an emptied mode's name."""
+        for modes in (["store-cold"], ["cold", "warm"], ["store-cold", "warm"]):
+            case = {"name": "first", "data": "none", "args": [], "queries": "",
+                    "metric": "cold_ms", "cap_gb": 2, "repeat": 1, "page_cache": modes}
+            calls = []
+            with tempfile.TemporaryDirectory() as directory:
+                with patch.object(fast, "SCRATCH", Path(directory)), \
+                        patch.object(fast, "container", lambda *a, **k: calls.append(1) or (0, "", "", 1)), \
+                        patch.object(fast, "page_cache_modes", return_value=(modes, "")), \
+                        patch.object(fast, "drop_page_cache", return_value=True), \
+                        patch.object(fast, "warm_binary", return_value=True):
+                    record = fast.measure(case, "first", 1, {}, {}, "none")
+            self.assertEqual(calls, [], modes)
+            self.assertEqual(record["status"], "failed", modes)
+            self.assertIn("starts with warm", " ".join(record["notes"]), modes)
+            self.assertFalse(any(k.startswith(("cold/", "store-cold/")) for k in record.get("samples") or {}), modes)
+
+    def test_store_cold_reads_the_binary_and_every_library_ldd_names_to_their_end(self):
         """warm_binary reads the case's binary and each library ldd gives a path for (the
-        loader included; the vDSO and a library not found have none); a binary it can't read
-        fails the case as a harness failure."""
+        loader included; the vDSO and a library not found have none), each to its end, and
+        names how many libraries it read; a library it can't read is left out of that count;
+        a binary it can't read fails the case as a harness failure."""
         ldd = ("\tlinux-vdso.so.1 (0x1)\n\tlibc.so.6 => /lib/libc.so.6 (0x2)\n"
                "\t/lib64/ld-linux-x86-64.so.2 (0x3)\n\tlibgone.so => not found\n")
         binary = "/t/release/examples/perf_lab"
-
-        def reading(files):
-            opened = []
-
-            def opening(path, *args, **kwargs):
-                opened.append(path.as_posix())
-                if path.as_posix() not in files:
-                    raise FileNotFoundError(path)
-                return io.BytesIO(files[path.as_posix()])
-            return opened, opening
-
-        launched = lambda start, command, **kwargs: SimpleNamespace(returncode=0, stdout=ldd, stderr="")
-        everything = {binary: b"elf", "/lib/libc.so.6": b"libc", "/lib64/ld-linux-x86-64.so.2": b"ld"}
-        for files, ok in ((everything, True), ({k: v for k, v in everything.items() if k != binary}, False)):
-            opened, opening = reading(files)
+        everything = {binary: b"elf" * 9, "/lib/libc.so.6": b"libc" * 7, "/lib64/ld-linux-x86-64.so.2": b"ld" * 5}
+        without_loader = {k: v for k, v in everything.items() if not k.startswith("/lib64")}
+        without_binary = {k: v for k, v in everything.items() if k != binary}
+        for files, ok, libraries in ((everything, True, 2), (without_loader, True, 1), (without_binary, False, None)):
+            ends, opening = reading_to_end(files)
             record = {"status": "ok", "notes": []}
             with patch.object(fast, "native_dirs", lambda: {"/target": Path("/t")}), \
-                    patch.object(fast.hosts, "launch", launched), patch.object(fast.Path, "open", opening):
+                    patch.object(fast.hosts, "launch", lambda start, command, **kwargs: FakeLdd(ldd)), \
+                    patch.object(fast.Path, "open", opening):
                 self.assertEqual(fast.warm_binary(record), ok)
             if ok:
-                self.assertEqual(opened, [binary, "/lib/libc.so.6", "/lib64/ld-linux-x86-64.so.2"])
+                self.assertEqual(ends, {p: True for p in files})
                 self.assertEqual(record["status"], "ok")
+                self.assertIn(f"the binary and {libraries} libraries read in", " ".join(record["notes"]))
             else:
                 self.assertEqual(record["status"], "failed")
                 self.assertIn("could not read the binary", record["notes"][-1])
+
+    def test_library_discovery_is_bounded_and_never_needed_for_the_binary(self):
+        """ldd runs in a process group of its own under a deadline: one that doesn't answer in
+        time is stopped with its group, and one that isn't there leaves no libraries; either
+        way the binary is still read and the case goes on, with a note saying so."""
+        binary = "/t/release/examples/perf_lab"
+        for hang in (True, False):
+            ends, opening = reading_to_end({binary: b"elf" * 9})
+            started, stopped = [], []
+
+            def launched(start, command, **kwargs):
+                if not hang:
+                    raise FileNotFoundError("ldd")
+                started.append(kwargs.get("start_new_session"))
+                return FakeLdd("", hang=True)
+
+            record = {"status": "ok", "notes": []}
+            with patch.object(fast, "native_dirs", lambda: {"/target": Path("/t")}), \
+                    patch.object(fast.hosts, "launch", launched), patch.object(fast.Path, "open", opening), \
+                    patch.object(fast.processes, "stop", lambda process, grace_s=30: stopped.append(process)):
+                self.assertTrue(fast.warm_binary(record))
+            self.assertEqual(ends, {binary: True})
+            self.assertEqual(record["status"], "ok")
+            self.assertIn("the binary read alone", " ".join(record["notes"]))
+            self.assertEqual((started, len(stopped)), ([True], 1) if hang else ([], 0))
+
+
+class FakeLdd:
+    """A started ldd: its output, or one that never answers before a deadline."""
+    pid = 4242
+
+    def __init__(self, out: str, hang: bool = False):
+        self.out, self.hang, self.returncode = out, hang, 0
+
+    def communicate(self, timeout=None):
+        if self.hang:
+            raise fast.subprocess.TimeoutExpired("ldd", timeout)
+        return self.out, ""
+
+
+def reading_to_end(files: dict[str, bytes]):
+    """A Path.open over `files`, and per path opened whether it was read to its end at close."""
+    ends = {}
+
+    class Tracked(io.BytesIO):
+        def __init__(self, path, data):
+            super().__init__(data)
+            self.path, self.size = path, len(data)
+
+        def close(self):
+            if not self.closed:
+                ends[self.path] = self.tell() == self.size
+            super().close()
+
+    def opening(path, *args, **kwargs):
+        if path.as_posix() not in files:
+            raise FileNotFoundError(path)
+        return Tracked(path.as_posix(), files[path.as_posix()])
+    return ends, opening
 
 
 class AbBase(unittest.TestCase):
