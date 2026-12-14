@@ -4420,13 +4420,18 @@ class DeclaredHost(unittest.TestCase):
         self.assertIn("declaration", fast.undeclared_host(state))
 
     def test_host_check_never_writes_private_evidence_into_the_checkout(self):
+        # On a fleet host and in a session with neither the fleet nor the overlay alike: the host's state is private
+        # whoever runs it.
         out = fast.hosts.ROOT / "host-state-of-a-test.json"
-        with patch.dict(os.environ, {"FLEET_HOST": "timed-host"}), \
-                patch.object(fast, "host_state", return_value=DECLARED_HOST), \
-                contextlib.redirect_stderr(io.StringIO()), contextlib.redirect_stdout(io.StringIO()):
-            code = fast.host_check(argparse.Namespace(out=out))
-        self.assertFalse(out.exists())
-        self.assertNotEqual(code, 0)
+        self.addCleanup(out.unlink, missing_ok=True)
+        for fleet in (True, False):
+            with patch.dict(os.environ, {"FLEET_HOST": "timed-host"} if fleet else {}), \
+                    patch.object(fast.hosts, "private_session", return_value=fleet), \
+                    patch.object(fast, "host_state", return_value=DECLARED_HOST), \
+                    contextlib.redirect_stderr(io.StringIO()), contextlib.redirect_stdout(io.StringIO()):
+                code = fast.host_check(argparse.Namespace(out=out))
+            self.assertFalse(out.exists(), fleet)
+            self.assertNotEqual(code, 0, fleet)
 
 
 if __name__ == "__main__":

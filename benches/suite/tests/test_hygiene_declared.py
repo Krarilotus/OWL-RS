@@ -73,6 +73,15 @@ class Declared(unittest.TestCase):
         self.assertEqual(len(found), 1)
         self.assertIn("unreadable", found[0])
 
+    def test_a_declared_governor_is_read_past_leading_space_and_a_malformed_one_fails_closed(self):
+        # Fail closed: a declaration that names no governor is never taken as "no governor declared".
+        self.assertEqual(len(hygiene.undeclared(state(["powersave"]), {"governor": " performance"})), 1)
+        self.assertEqual(hygiene.undeclared(state(["performance"]), {"governor": "\tperformance: note"}), [])
+        for malformed in ("", "  ", ": performance", None):
+            found = hygiene.undeclared(state(["powersave"]), {"governor": malformed})
+            self.assertEqual(len(found), 1, malformed)
+            self.assertIn("names no governor", found[0])
+
     def test_an_indexer_that_could_not_be_looked_for_is_a_difference(self):
         s = state()
         s["presence"]["indexers_unknown"] = ["baloo_file"]
@@ -97,6 +106,28 @@ class Readings(unittest.TestCase):
                 f = hygiene.frequency()
         self.assertEqual(f["governor"], ["performance"])
         self.assertEqual(f["governor_unread"], 1)
+
+    def test_a_policy_whose_governor_changes_between_reads_is_read_once(self):
+        # The governors and the unread count are one reading: a policy unreadable at first and powersave when
+        # read again is never dropped from both (a performance host beside it would pass).
+        seen = {}
+        real = hygiene.read
+
+        def flaky(path, default=None):
+            if str(path).replace("\\", "/").endswith("policy1/scaling_governor"):
+                seen[path] = seen.get(path, 0) + 1
+                return None if seen[path] == 1 else "powersave"
+            return real(path, default)
+        with tempfile.TemporaryDirectory() as tmp:
+            sys_ = Path(tmp)
+            for name in ("policy0", "policy1"):
+                d = sys_ / "cpu" / "cpufreq" / name
+                d.mkdir(parents=True)
+                (d / "scaling_governor").write_text("performance\n")
+            with patch.object(hygiene, "SYS", sys_), patch.object(hygiene, "read", flaky):
+                f = hygiene.frequency()
+        self.assertNotEqual(hygiene.undeclared({"frequency": f, "presence": {"indexers_running": []}},
+                                               {"governor": "performance"}), [])
 
     def test_presence_tells_a_failed_look_from_an_absent_indexer(self):
         # pgrep(1): exit 0 found, 1 none found, 2 and 3 an error.
