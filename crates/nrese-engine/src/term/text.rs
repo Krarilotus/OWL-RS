@@ -27,7 +27,6 @@
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
 
-use rayon::prelude::*;
 use rust_stemmers::{Algorithm, Stemmer};
 
 mod private;
@@ -474,7 +473,9 @@ impl TextIndex {
     }
 
     /// Indexes `documents` (numbers ascending, after every one added before): tokenised in
-    /// parallel parts, then every shard filled in parallel from the parts in order.
+    /// parallel parts, then every shard filled in parallel from the parts in order. Both
+    /// parallel steps run through [`nrese_exec::slices`] because the caller holds the
+    /// dictionary's locks.
     pub(crate) fn extend(&mut self, documents: &[(u64, &str)]) {
         self.extend_impl(
             documents,
@@ -504,38 +505,35 @@ impl TextIndex {
             return;
         }
         type Part = (Vec<(u64, u16)>, Vec<Vec<(Box<str>, u64, u16)>>);
-        let parts: Vec<Part> = documents
-            .par_chunks(BUILD_PART)
-            .map(|part| {
-                #[cfg(test)]
-                if let Some(probe) = probe {
-                    probe.on_item(test_support::Site::TextParts);
+        let chunks: Vec<&[(u64, &str)]> = documents.chunks(BUILD_PART).collect();
+        let lanes = nrese_exec::slices::lanes_for(documents.len(), BUILD_PART);
+        let parts: Vec<Part> = nrese_exec::slices::map(&chunks, lanes, |_, part| {
+            #[cfg(test)]
+            if let Some(probe) = probe {
+                probe.on_item(test_support::Site::TextParts);
+            }
+            let mut lengths = Vec::with_capacity(part.len());
+            let mut by_shard: Vec<Vec<(Box<str>, u64, u16)>> = vec![Vec::new(); SHARDS];
+            for &(document, text) in *part {
+                let (counts, length) = tokens(text);
+                if length == 0 {
+                    continue;
                 }
-                let mut lengths = Vec::with_capacity(part.len());
-                let mut by_shard: Vec<Vec<(Box<str>, u64, u16)>> = vec![Vec::new(); SHARDS];
-                for &(document, text) in part {
-                    let (counts, length) = tokens(text);
-                    if length == 0 {
-                        continue;
-                    }
-                    lengths.push((document, length));
-                    for (word, count) in counts {
-                        by_shard[shard_of(&word)].push((word.into_boxed_str(), document, count));
-                    }
+                lengths.push((document, length));
+                for (word, count) in counts {
+                    by_shard[shard_of(&word)].push((word.into_boxed_str(), document, count));
                 }
-                (lengths, by_shard)
-            })
-            .collect();
+            }
+            (lengths, by_shard)
+        });
         for (lengths, _) in &parts {
             for &(document, length) in lengths {
                 self.record_length(document, length);
             }
         }
-        let new_words: usize = self
-            .shards
-            .par_iter_mut()
-            .enumerate()
-            .map(|(s, shard)| {
+        let shard_lanes = lanes.min(self.shards.len());
+        let new_words: usize =
+            nrese_exec::slices::map_mut(&mut self.shards, shard_lanes, |s, shard| {
                 #[cfg(test)]
                 if let Some(probe) = probe {
                     probe.on_item(test_support::Site::TextShards);
@@ -556,6 +554,7 @@ impl TextIndex {
                 }
                 new_words
             })
+            .into_iter()
             .sum();
         self.word_count += new_words;
     }

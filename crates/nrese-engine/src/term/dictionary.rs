@@ -31,7 +31,8 @@
 //! [`Dictionary::with_views`]' and [`Dictionary::for_each_key`]'s callbacks, which take no
 //! lock but `inner`'s recursive read, and [`Dictionary::intern_all`]'s iterator, run under
 //! `inner`'s write lock, which must not use the dictionary at all. A vector search's `accept`
-//! runs with none ([`super::vectors::SearchInput`]).
+//! runs with none ([`super::vectors::SearchInput`]). Parallel work under these locks goes through
+//! [`nrese_exec::slices`], never Rayon.
 
 use std::cell::OnceCell;
 
@@ -926,9 +927,9 @@ impl Dictionary {
     /// The text index of the string literals (with `iris`, of the IRIs' local names): from
     /// its file at the first use, then taking in the terms interned since, and with the
     /// stems of `stem` prepared. Takes and lets go of the index's write lock, so the
-    /// caller holds none of the dictionary's.
+    /// caller holds none of the dictionary's. Its parallel work runs through
+    /// [`nrese_exec::slices`] because the caller holds the dictionary's locks.
     pub(crate) fn prepare_text(&self, iris: bool, stem: Option<&str>) {
-        use rayon::prelude::*;
         let (which, slot) = match iris {
             false => (TEXT, &self.text),
             true => (IRI_TEXT, &self.iri_text),
@@ -972,26 +973,42 @@ impl Dictionary {
                         text.extend_observed(&documents, probe.as_deref());
                     }
                     true => {
-                        // The local names on every core: string work per IRI (25 M in
-                        // DBpedia).
+                        // The local names on scoped lanes beside the caller: string work per IRI
+                        // (25 M in DBpedia).
+                        const IRI_NAME_CHUNK: u64 = 4_096;
                         let inner_ref: &Inner = &inner;
                         #[cfg(test)]
                         let probe_ref = probe.as_deref();
-                        let names: Vec<(u64, String)> = (start..stop)
-                            .into_par_iter()
-                            .filter_map(|index| {
+                        let mut ranges =
+                            Vec::with_capacity(((stop - start) / IRI_NAME_CHUNK) as usize + 1);
+                        let mut chunk_start = start;
+                        while chunk_start < stop {
+                            let chunk_end = (chunk_start + IRI_NAME_CHUNK).min(stop);
+                            ranges.push((chunk_start, chunk_end));
+                            chunk_start = chunk_end;
+                        }
+                        let lanes = nrese_exec::slices::lanes_for((stop - start) as usize, 1 << 14);
+                        let chunks: Vec<Vec<(u64, String)>> =
+                            nrese_exec::slices::map(&ranges, lanes, |_, &(from, to)| {
                                 #[cfg(test)]
                                 if let Some(probe) = probe_ref {
                                     probe.on_item(super::text::test_support::Site::IriNames);
                                 }
-                                match view_key(&inner_ref.key(index)) {
-                                    TermView::Iri(iri) => {
-                                        Some((index, super::text::local_name_text(iri)?))
+                                let mut out = Vec::new();
+                                for index in from..to {
+                                    if let TermView::Iri(iri) = view_key(&inner_ref.key(index))
+                                        && let Some(words) = super::text::local_name_text(iri)
+                                    {
+                                        out.push((index, words));
                                     }
-                                    _ => None,
                                 }
-                            })
-                            .collect();
+                                out
+                            });
+                        let total: usize = chunks.iter().map(Vec::len).sum();
+                        let mut names = Vec::with_capacity(total);
+                        for chunk in chunks {
+                            names.extend(chunk);
+                        }
                         let documents: Vec<(u64, &str)> = names
                             .iter()
                             .map(|(index, words)| (*index, words.as_str()))
