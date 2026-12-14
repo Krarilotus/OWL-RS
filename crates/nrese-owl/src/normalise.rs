@@ -886,9 +886,12 @@ impl<'a, 's, A: AssertionEvidence + Default> Normaliser<'a, 's, A> {
 
     /// The bottom properties relate nothing: `⊤ ⊑ ∀R.⊥` for the object property (a GCI,
     /// so that a chain reaching it passes R's automaton), `R(x, v) → ⊥` for the data
-    /// property; from each axiom that mentions them, a unit each.
+    /// property; from each axiom that mentions them, a unit each. Without either, no pass.
     fn bottom_properties(&mut self) {
         let builtin = self.ontology.builtin;
+        if builtin.bottom_object.is_none() && builtin.bottom_data.is_none() {
+            return;
+        }
         let ontology = self.ontology;
         for (index, axiom) in ontology.axioms.iter().enumerate() {
             if !self.work(1) {
