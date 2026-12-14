@@ -24,6 +24,7 @@ import os
 import re
 import shutil
 import signal
+import statistics
 import subprocess
 import sys
 import tempfile
@@ -4541,31 +4542,49 @@ class ReversedSweep(unittest.TestCase):
         self.assertEqual((code, len(calls)), (0, 12))
         self.assertFalse([r for r in written if "beside" in r])
 
-    def sided(self, seq, rev):
-        """A round's passes whose ladder reads seq[side] in the block's order and rev[side] reversed (ms, both
-        series alike)."""
+    def sided(self, seq, rev, failed=()):
+        """A round's passes (2 blocks) whose ladder reads seq[side][block - 1] in the block's order and
+        rev[side][block - 1] reversed: each a record's median, its samples of uneven counts around it (both series
+        alike). `failed`: the (side, block) whose reversed run failed."""
+        def samples(value):
+            return {"--support-sets 4": [value - 10, value, value + 10],
+                    "--support-sets 16": [value * 2 - 1, value * 2 + 1]}
+
         def records_of(side, n):
-            return [record(case="ladder", samples={"--support-sets 4": [seq[side]] * 2,
-                                                   "--support-sets 16": [seq[side] * 2] * 2})]
+            return [record(case="ladder", samples=samples(seq[side][(n - 1) // 6]))]
         ps = passes(records_of)
         for p in ps:
             if p["report"]["run"] == 1:
-                side = p["side"]
-                p["report"]["beside"] = [{**record(case="ladder", samples={"--support-sets 4": [rev[side]] * 2,
-                                                                         "--support-sets 16": [rev[side] * 2] * 2}),
+                side, block = p["side"], p["report"]["block"]
+                status = "failed" if (side, block) in failed else "ok"
+                p["report"]["beside"] = [{**record(case="ladder", samples=samples(rev[side][block - 1]), status=status),
                                           "order": "reversed"}]
         return ps
 
     def test_the_report_shows_each_series_in_sequence_and_reversed_and_tests_neither(self):
-        seq = {"cand": 2100.0, "base": 1500.0, "main": 1500.0}
-        rev = {"cand": 1530.0, "base": 1500.0, "main": 1500.0}
+        # Spec: each ratio is the median over the blocks where both sides read, of the block's candidate value
+        # against its baseline value (each a median of the side's passes there): a pooled median (1565 / 1250) or
+        # a mean differs from it.
+        seq = {"cand": [2100.0, 2200.0], "base": [1500.0, 1000.0], "main": [1500.0, 1500.0]}
+        rev = {"cand": [1530.0, 1600.0], "base": [1500.0, 1000.0], "main": [1500.0, 1500.0]}
         ps = self.sided(seq, rev)
         rows = {(r["series"], r["baseline"]): r for r in run_gate(ps)["sweep_orders"]}
         self.assertEqual(set(rows), {(s, b) for s in ("--support-sets 4", "--support-sets 16") for b in ("base", "main")})
         row = rows[("--support-sets 4", "base")]
         self.assertEqual(row["case"], "ladder")
-        self.assertAlmostEqual(row["in_sequence"], 2100 / 1500)
-        self.assertAlmostEqual(row["reversed"], 1530 / 1500)
+        self.assertAlmostEqual(row["in_sequence"], statistics.median([2100 / 1500, 2200 / 1000]))
+        self.assertAlmostEqual(row["reversed"], statistics.median([1530 / 1500, 1600 / 1000]))
+        self.assertEqual(row["blocks"], 2)
+        # A reversed run that failed on one side leaves its block out on both: never a candidate's good blocks
+        # against a baseline's other ones.
+        one = {(r["series"], r["baseline"]): r
+               for r in run_gate(self.sided(seq, rev, failed={("cand", 2)}))["sweep_orders"]}[("--support-sets 4", "base")]
+        self.assertAlmostEqual(one["reversed"], 1530 / 1500)
+        self.assertEqual(one["blocks"], 1)
+        none_ = {(r["series"], r["baseline"]): r
+                 for r in run_gate(self.sided(seq, rev, failed={("cand", 2), ("base", 1)}))["sweep_orders"]}
+        self.assertIsNone(none_[("--support-sets 4", "base")]["reversed"])
+        self.assertEqual(none_[("--support-sets 4", "base")]["blocks"], 0)
         # Outside the family: the round's tests are the same with the reversed runs as without them.
         plain = self.sided(seq, rev)
         for p in plain:
@@ -4577,6 +4596,14 @@ class ReversedSweep(unittest.TestCase):
         text = gate_module.render(with_)
         self.assertIn("in sequence", text)
         self.assertIn("reversed", text)
+
+    def test_a_part_s_minutes_count_the_reversed_runs(self):
+        # Spec: each block that holds a named case runs it once more per timed side: that time is planned too.
+        measure = {"ladder": {"seconds": 120}, "solo": {"seconds": 60}}
+        blocks_ = [["ladder", "solo"], ["solo"]]
+        plain = gate_module.plan_minutes(1, 3, blocks_, measure)
+        named = gate_module.plan_minutes(1, 3, blocks_, measure, reversed_cases=["ladder"])
+        self.assertAlmostEqual(named["timed_min"] - plain["timed_min"], 3 * 120 / 60)
 
     def test_the_gate_s_jobs_carry_the_named_cases_into_every_round(self):
         with tempfile.TemporaryDirectory() as tmp:
