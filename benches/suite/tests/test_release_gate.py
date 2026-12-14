@@ -4483,6 +4483,26 @@ class ReversedSweep(unittest.TestCase):
         self.assertEqual({i["order"] for i in plan}, {"reversed"})
         self.assertNotIn(plan[0]["cache"], fast.EMPTIED)
 
+    def test_a_reversed_run_launches_the_later_entries_first(self):
+        # Spec: what run_case(..., sweep_order="reversed") measures, down to the processes it launches.
+        case = {**LADDER, "args": [], "queries": "", "repeat": 1}
+        launched = []
+        with tempfile.TemporaryDirectory() as directory:
+            scratch = Path(directory)
+
+            def measured(name, cap, argv, env=None, timeout=None):
+                launched.append(argv[-1].rsplit("'--support-sets' ", 1)[1].strip("'"))
+                (scratch / "ladder.json").write_text(json.dumps({"peak_mib": 100, "support": {"first": {"read_ms": 5}}}))
+                return 0, "", "", 1
+            with patch.object(fast, "SCRATCH", scratch), patch.object(fast, "container", measured), \
+                    patch.object(fast, "page_cache_modes", return_value=(["warm", "cold"], "")), \
+                    patch.object(fast, "drop_page_cache", return_value=True):
+                record = fast.measure(case, "rev", 1, {}, {}, "none", sweep_order="reversed")
+                plain = fast.measure(case, "seq", 1, {}, {}, "none")
+        self.assertEqual(launched, ["16", "16", "4", "4", "4", "4", "16", "16"])
+        self.assertEqual({o["identity"].get("order") for o in record["observations"]}, {"reversed"})
+        self.assertEqual({o["identity"].get("order") for o in plain["observations"]}, {None})
+
     def test_a_named_case_runs_once_more_per_side_reversed_beside_its_rows(self):
         calls = []
 

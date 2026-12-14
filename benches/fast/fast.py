@@ -769,6 +769,8 @@ def pinned_cpus() -> str | None:
 # release-gate.sh admits a harness's blocks only from this check on (a timed block runs only on a host in its
 # declared state): an older harness would time a host in any state.
 HOST_DECLARATION = 1
+# The cases a gate names to run once more per side at each block's end with their sweep reversed (block()).
+REVERSED = "GATE_REVERSED"
 
 
 def declared_state() -> dict | None:
@@ -1093,8 +1095,9 @@ def profile_line(stderr: str, stdout: str, prefix: str = "profile ") -> dict:
     return {}
 
 
-def run_case(case: dict, label: str, rep: int) -> dict:
-    """Runs a case once; the record: status, metric, samples, memory, checks, routes."""
+def run_case(case: dict, label: str, rep: int, sweep_order: str | None = None) -> dict:
+    """Runs a case once; the record: status, metric, samples, memory, checks, routes. `sweep_order` "reversed":
+    its sweep entries in reverse (reversed_plan())."""
     case = measured(case)
     expect = ensure_data(case["data"])
     alt_expect = ensure_data(case["data_alt"]) if case.get("data_alt") else {}
@@ -1113,7 +1116,7 @@ def run_case(case: dict, label: str, rep: int) -> dict:
                else watched("case"))
         with own as watch:
             warmed = warm_inputs(case)
-            record = measure(case, label, rep, expect, alt_expect, data)
+            record = measure(case, label, rep, expect, alt_expect, data, sweep_order=sweep_order)
             # Not in a gate's pass (--prepared): the rerun past the limit times nothing the gate
             # judges, and took a quarter of a pass (dl-transitive-400: 226 of 1,018 s, 19 Oct 2026).
             if rep == 1 and case.get("frontier") and record["status"] in LIMITS and not OPTIONS["prepared"]:
@@ -1212,7 +1215,8 @@ def shacl_report_reading(path: Path) -> tuple[dict[str, int] | None, str]:
     return counts, "" if counts is not None else "its SHACL report isn't N-Triples as written"
 
 
-def measure(case: dict, label: str, rep: int, expect: dict, alt_expect: dict, data: str) -> dict:
+def measure(case: dict, label: str, rep: int, expect: dict, alt_expect: dict, data: str,
+            sweep_order: str | None = None) -> dict:
     """run_case's measurement, its data ready: the record."""
     name = case["name"]
     tool = case.get("tool", "perf_lab")
@@ -1271,6 +1275,8 @@ def measure(case: dict, label: str, rep: int, expect: dict, alt_expect: dict, da
         record["page_cache"] = modes
         # Warm and cold alternate, so that drift over the case touches both alike.
         runs = invocation_plan(case, modes)
+        if sweep_order == "reversed":
+            runs = reversed_plan(runs)
         if runs and runs[0]["cache"] in EMPTIED:
             # The first process runs the setup and is neither emptied nor read back: never a
             # warm process recorded under an emptied mode's name (the registry names it too).
@@ -1541,6 +1547,13 @@ def invocation_plan(case: dict, modes: list[str] | None = None) -> list[dict]:
     return [{"sweep": s, "repeat": r, "cache": m}
             for s in range(len(case.get("sweep", [[]]))) for r in range(int(case.get("repeat", 1)))
             for m in (modes if modes is not None else case.get("page_cache", ["warm"]))]
+
+
+def reversed_plan(runs: list[dict]) -> list[dict]:
+    """A case's processes with its sweep entries in reverse order, each entry's own processes in their order (the
+    first process stays warm: it runs the setup), each marked `order = reversed`: a gate's named case, run once
+    more per side beside its rows (block(), GATE_REVERSED)."""
+    return [{**i, "order": "reversed"} for i in sorted(runs, key=lambda i: -i["sweep"])]
 
 
 def invocation_observation(case: dict, result: dict, stderr: str, identity: dict) -> dict:
@@ -2772,7 +2785,26 @@ def timed_block(args, sides: list[dict], catalog: list[dict], cases: list[dict],
                 reports[(name, run)]["records"].append(record)
                 print(f"block {args.block} {case['name']:<24} {name:<5} {run} {record['status']:<13} "
                       f"{record['case_s']:>6.1f} s", flush=True)
-    finished = {"git_finished": manifest.git(ROOT), "host_state_finished": host_state(), "watch": watch}
+        # The cases the gate names (GATE_REVERSED) once more per side, after every row's run, their sweep entries
+        # reversed: kept beside the pass's records, never one of them (release_gate.py sweep_orders()).
+        named = set(filter(None, os.environ.get(REVERSED, "").split(",")))
+        for case in (c for c in cases if c["name"] in named):
+            for name in [n for n, run in order if run == 1]:
+                start_ns = time.time_ns()
+                if len(case.get("sweep", [[]])) < 2:
+                    record = {"case": case["name"], "status": "not run", "notes": ["one sweep entry: nothing to reverse"]}
+                elif why := absent.get((case["name"], name)):
+                    record = {"case": case["name"], "status": "absent", "notes": [why]}
+                else:
+                    use_side(by_name[name])
+                    try:
+                        record = run_case(case, f"gate-{args.block}-{name}-reversed", 1, sweep_order="reversed")
+                    except Exception as error:  # beside the rows: it mustn't stop the block
+                        record = {"case": case["name"], "status": "failed", "notes": [str(error)[:300]]}
+                record.update(order="reversed", started_ns=start_ns, finished_ns=time.time_ns(), side=name)
+                reports[(name, 1)].setdefault("beside", []).append(record)
+                print(f"block {args.block} {case['name']:<24} {name:<5} reversed {record['status']}", flush=True)
+    finished ={"git_finished": manifest.git(ROOT), "host_state_finished": host_state(), "watch": watch}
     if os.environ.get("NRESE_QUIET_STATE"):
         # The gate's retry reads the block's verdict beside its passes (release-gate.sh block).
         state, sidecar = Path(os.environ["NRESE_QUIET_STATE"]), args.out / f"quiet-block-{args.block}"
