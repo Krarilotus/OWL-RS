@@ -49,10 +49,12 @@ pub enum Site {
     /// Reads that took a point read's own path (`CountedSnapshot::point_graphs`), not the
     /// expanded read of equality classes.
     PointReads,
+    /// Acquisitions of the dictionary's read lock in [`crate::Dictionary::components`].
+    DictionaryComponents,
 }
 
 thread_local! {
-    static COUNTS: [Cell<u64>; 10] = const { [const { Cell::new(0) }; 10] };
+    static COUNTS: [Cell<u64>; 11] = const { [const { Cell::new(0) }; 11] };
 }
 
 /// Counts `n` units at `site` on this thread.

@@ -14,6 +14,8 @@ pub(crate) mod derived;
 pub(crate) mod dictionary;
 pub(crate) mod hash;
 mod inline;
+#[cfg(test)]
+mod mask_components_tests;
 pub(crate) mod offsets;
 pub(crate) mod order;
 pub(crate) mod overlay;

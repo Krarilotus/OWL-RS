@@ -1257,6 +1257,11 @@ pub(crate) fn remove_older_than(dir: &Path, revision: u64) -> EngineResult<()> {
 }
 
 #[cfg(test)]
+pub(crate) fn mapped_base(dictionary: &Dictionary, len: u64, dir: &Path) -> Base {
+    tests::mapped_base(dictionary, len, dir)
+}
+
+#[cfg(test)]
 mod tests {
     use std::path::Path;
     use std::sync::Arc;
@@ -1366,7 +1371,7 @@ mod tests {
 
     /// A mapped checkpoint of `dictionary`'s first `len` entries, compressed, with its text
     /// order: what a rebase serves them from.
-    fn mapped_base(dictionary: &Dictionary, len: u64, dir: &Path) -> super::Base {
+    pub(crate) fn mapped_base(dictionary: &Dictionary, len: u64, dir: &Path) -> super::Base {
         let codec = Codec::train(&dictionary.export_keys(0, len));
         let budget = Budget::unlimited();
         let mut out = Checksummed {

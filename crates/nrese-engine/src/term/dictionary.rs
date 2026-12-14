@@ -28,8 +28,9 @@
 //! cycle with an interner (B-103: `stats` took `inner`, then the indexes, while extensions
 //! take their index, then `inner`). The dictionary's locks come after every lock of the
 //! engine, and no dictionary lock is held while code the dictionary doesn't own runs, except
-//! [`Dictionary::with_views`]' and [`Dictionary::for_each_key`]'s callbacks, which take no
-//! lock but `inner`'s recursive read, and [`Dictionary::intern_all`]'s iterator, run under
+//! [`Dictionary::with_views`]', [`Dictionary::with_views_and_components`]' and
+//! [`Dictionary::for_each_key`]'s callbacks, which take no lock but `inner`'s recursive read,
+//! and [`Dictionary::intern_all`]'s iterator, run under
 //! `inner`'s write lock, which must not use the dictionary at all. A vector search's `accept`
 //! runs with none ([`super::vectors::SearchInput`]).
 
@@ -901,6 +902,8 @@ impl Dictionary {
         if id.kind() != TermKind::Triple {
             return None;
         }
+        #[cfg(any(test, all(feature = "witness", debug_assertions)))]
+        crate::witness::add(crate::witness::Site::DictionaryComponents, 1);
         let inner = self.inner.read_recursive();
         if id.payload() >= inner.len() {
             return None;
@@ -1525,6 +1528,21 @@ impl Dictionary {
         limit: u64,
         f: impl for<'v> FnOnce(&'v dyn Fn(TermId) -> Option<TermView<'v>>) -> R,
     ) -> R {
+        self.with_views_and_components(limit, |view, _| f(view))
+    }
+
+    /// Calls `f` with a lookup of entry views and a lookup of triple-term component ids below
+    /// `limit`, both under one read lock: for compiled filters that read strings and triple-term
+    /// parts over many rows without re-locking per row. `f` obeys the same rules as
+    /// [`Self::with_views`]: it may decode, not intern, search or take any other lock.
+    pub fn with_views_and_components<R>(
+        &self,
+        limit: u64,
+        f: impl for<'v> FnOnce(
+            &'v dyn Fn(TermId) -> Option<TermView<'v>>,
+            &'v dyn Fn(TermId) -> Option<[TermId; 3]>,
+        ) -> R,
+    ) -> R {
         let inner = self.inner.read();
         let len = inner.len().min(limit);
         // Keys decoded from a compressed base stay here while their views are out.
@@ -1539,7 +1557,13 @@ impl Dictionary {
                 })
             })
         };
-        f(&view)
+        let components = |id: TermId| {
+            if id.kind() != TermKind::Triple || id.payload() >= len {
+                return None;
+            }
+            stored_triple_ids(&inner, id.payload())
+        };
+        f(&view, &components)
     }
 
     /// Interns all four components of `quad`. Only the engine's writer calls this.

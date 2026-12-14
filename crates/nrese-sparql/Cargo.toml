@@ -41,6 +41,8 @@ thiserror.workspace = true
 witness = []
 
 [dev-dependencies]
+# Work counters inside the engine for test assertions (never in product builds).
+nrese-engine = { path = "../nrese-engine", features = ["witness"] }
 # The unit tests' counting allocator (src/lib.rs): measured operations hold no more than
 # they charge; and parallel parts in a given order (native/parallel_refusal_tests.rs).
 nrese-exec = { path = "../nrese-exec", features = ["measure", "forced-order"] }
