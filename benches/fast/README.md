@@ -90,7 +90,10 @@ timeout) to run once more past it, so that its record says what it needs.
   run before each cold one), and emptied with the binary and its libraries read back in
   (store-cold: the store cold, the code warm; native runtime only). Each mode is a series of
   its own and the metric is the sum of their medians. A host without the command runs warm
-  only and notes it.
+  only and notes it. A list with an emptied mode starts with warm: the first process runs the
+  setup. Each mode costs the case's fresh processes once more per pass and side
+  (`open-first-query` 20, `reopen-dbpedia` 3), and its series join the release gate's
+  comparison family (9 and 27 per baseline), which tightens the family's thresholds a little.
 - A quiet slot per case: each case's timed repetitions, and each comparison's runs, hold
   the machine's quiet slot (`scripts/quiet-slot.sh`: one timing at a time, no build running,
   new builds waiting), taken per case so other builds wait minutes, not the whole run.

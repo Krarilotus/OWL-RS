@@ -51,7 +51,7 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
 sys.path.insert(0, str(ROOT / "benches" / "suite"))
-from suitekit import cases as cases_registry, hosts, manifest  # noqa: E402
+from suitekit import cases as cases_registry, hosts, manifest, processes  # noqa: E402
 from suitekit.runtime import anon_kernel_bytes, end_scope, scope_argv, stat_fields  # noqa: E402
 from suitekit.compare import (KEPT_POINTS, UNSTABLE_PEAK, bootstrap_ratio, client_throughput,  # noqa: E402,F401
                               compare_reports, counter_changes, load_report, peak_spread, pooled,
@@ -1214,6 +1214,13 @@ def measure(case: dict, label: str, rep: int, expect: dict, alt_expect: dict, da
         record["page_cache"] = modes
         # Warm and cold alternate, so that drift over the case touches both alike.
         runs = invocation_plan(case, modes)
+        if runs and runs[0]["cache"] in EMPTIED:
+            # The first process runs the setup and is neither emptied nor read back: never a
+            # warm process recorded under an emptied mode's name (the registry names it too).
+            record["status"] = "failed"
+            record["notes"].append(f"page cache {modes}: a list with an emptied mode starts with warm "
+                                   "(the first process runs the setup and meets the cache warm)")
+            runs = []
         try:
             for index, identity in enumerate(runs):
                 entry, mode = sweep[identity["sweep"]], identity["cache"]
@@ -1850,7 +1857,7 @@ def cold_series(result: dict, detailed: bool = False) -> dict[str, list[float]]:
 # binary's code pages too. `store-cold`: the cache emptied, then the binary and the libraries it
 # loads read back in, so the process meets its store cold and its code warm. A measured cold
 # reopen's difference to v1.5.0 was the cold reopen's code pages; the store's open was equal.
-EMPTIED = ("cold", "store-cold")
+EMPTIED = cases_registry.EMPTIED_CACHE
 
 
 def page_cache_modes(case: dict) -> tuple[list[str], str]:
@@ -1885,30 +1892,57 @@ def drop_page_cache(record: dict) -> bool:
 
 
 # ldd's lines: `libc.so.6 => /lib/x86_64-linux-gnu/libc.so.6 (0x...)` and the loader's
-# `/lib64/ld-linux-x86-64.so.2 (0x...)`; a library not found or the vDSO has no path.
-LDD_PATH = re.compile(r"(?:=>\s*|^\s*)(/\S+)", re.M)
+# `/lib64/ld-linux-x86-64.so.2 (0x...)`; a library not found or the vDSO has no path. A path
+# runs up to its load address, spaces included.
+LDD_PATH = re.compile(r"(?:=>\s*|^\s*)(/.*?)\s+\(0x[0-9a-f]+\)\s*$", re.M)
+# Library discovery's deadline: ldd answers in milliseconds; one that doesn't is stopped.
+LDD_DEADLINE_S = 10
+
+
+def note_once(record: dict, note: str):
+    if note not in record["notes"]:
+        record["notes"].append(note)
+
+
+def loaded_libraries(binary: Path, record: dict) -> list[str]:
+    """The libraries ldd names for `binary`: none, with a note, where ldd is missing or doesn't
+    answer within LDD_DEADLINE_S (then stopped with its process group), or fails (a static binary)."""
+    try:
+        started = hosts.launch(subprocess.Popen, ["ldd", str(binary)], stdout=subprocess.PIPE,
+                               stderr=subprocess.DEVNULL, text=True, start_new_session=True)
+    except OSError as error:
+        note_once(record, f"store-cold: no ldd here ({error.__class__.__name__}): the binary read alone")
+        return []
+    try:
+        out, _ = started.communicate(timeout=LDD_DEADLINE_S)
+    except subprocess.TimeoutExpired:
+        processes.stop(started, grace_s=1)
+        with contextlib.suppress(subprocess.TimeoutExpired):
+            started.communicate(timeout=LDD_DEADLINE_S)  # reaped; what it held is closed
+        note_once(record, f"store-cold: ldd gave no answer within {LDD_DEADLINE_S} s (stopped with its group): "
+                          "the binary read alone")
+        return []
+    return LDD_PATH.findall(out) if started.returncode == 0 else []
 
 
 def warm_binary(record: dict, tool: str = "perf_lab") -> bool:
     """Reads the case's binary and the libraries it loads whole into the emptied page cache
     (store-cold); a binary that can't be read ends the case's runs as a harness failure."""
     binary = native_dirs()["/target"] / "release" / "examples" / tool
-    done = hosts.launch(subprocess.run, ["ldd", str(binary)], capture_output=True, text=True)
-    libraries = LDD_PATH.findall(done.stdout) if done.returncode == 0 else []  # a static binary: none
-    total = 0
-    for path in [binary, *map(Path, libraries)]:
+    read = 0
+    for path in [binary, *map(Path, loaded_libraries(binary, record))]:
         try:
             with path.open("rb") as stream:
-                while chunk := stream.read(1 << 22):
-                    total += len(chunk)
+                while stream.read(1 << 22):
+                    pass
         except OSError as error:
             if path == binary:
                 record["status"] = "failed"
                 record["notes"].append(f"missing input: store-cold could not read the binary: {error}")
                 return False
-    note = f"store-cold: the binary and {len(libraries)} libraries read in after each emptying"
-    if note not in record["notes"]:
-        record["notes"].append(note)
+            continue  # a library it can't read: left out of the count
+        read += path != binary
+    note_once(record, f"store-cold: the binary and {read} libraries read in after each emptying")
     return True
 
 
