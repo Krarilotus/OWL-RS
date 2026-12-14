@@ -1,21 +1,25 @@
 //! Compiled filters reading triple-term parts under `FilterMask`'s existing dictionary guard:
 //! no per-row recursive lock on `Dictionary::components`, exact agreement with
-//! `Snapshot::components` across shared/private views, bounds, colliding ids and compressed
-//! bases, and unchanged answers for the RDF 1.2 annotation queries.
+//! `Snapshot::components` across shared/private views, bounds, colliding ids and a
+//! checkpoint base, and unchanged answers for the RDF 1.2 annotation queries. (A compressed
+//! base is the engine's own test, `term::mask_components_tests`, with a local fixture.)
+//!
+//! The lock count reads the engine's `witness` counters, which exist only in debug builds:
+//! that test is compiled there alone, and the answer tests in every profile.
 
 use std::cell::Cell;
 use std::sync::Arc;
 
+#[cfg(debug_assertions)]
 use nrese_engine::witness::{self, Site};
-use nrese_engine::{
-    DurabilityConfig, Engine, EngineConfig, Snapshot, TermId, TermKind, VocabularyEncoding,
-    set_vocabulary_encoding,
-};
+use nrese_engine::{DurabilityConfig, Engine, EngineConfig, Snapshot, TermId, TermKind};
 use nrese_exec::{Budget, IdTable};
 use nrese_rdf::vocab::xsd;
 use nrese_rdf::{BlankNode, GraphName, Literal, NamedNode, Quad, Term, Triple, Variable};
 use nrese_sparql_syntax::Query;
-use nrese_sparql_syntax::algebra::{Expression, Function};
+use nrese_sparql_syntax::algebra::Expression;
+#[cfg(debug_assertions)]
+use nrese_sparql_syntax::algebra::Function;
 
 use super::expr::Evaluator;
 use super::{FilterMask, Solutions, fast};
@@ -42,6 +46,7 @@ fn triple_id(payload: u64) -> TermId {
     )
 }
 
+#[cfg(debug_assertions)]
 fn mask_subject_eq(var: &Variable, target: NamedNode) -> Expression {
     Expression::SameTerm(
         Box::new(Expression::FunctionCall(
@@ -55,6 +60,7 @@ fn mask_subject_eq(var: &Variable, target: NamedNode) -> Expression {
 /// Test 1: evaluating a compiled filter with `SUBJECT(?t)` over N stored triple terms under
 /// `FilterMask::rows` takes zero acquisitions of `Dictionary::components`'s read lock per row,
 /// for both shared and private snapshots (and for `sameTerm` between two triple terms).
+#[cfg(debug_assertions)]
 #[test]
 fn compiled_filter_subject_part_over_triple_terms_takes_no_components_lock_per_row() {
     let engine = Engine::new(EngineConfig::default()).unwrap();
@@ -254,12 +260,12 @@ fn assert_mask_agrees_with_snapshot_components(
 
 /// Test 2 (mask level): `FilterMask`'s triple-term part lookup agrees with
 /// `Snapshot::components` across shared and private views, ids below/at/past the bound,
-/// private own ids colliding with numbers the shared dictionary assigned later, a compressed
-/// base, and non-triple ids.
+/// private own ids colliding with numbers the shared dictionary assigned later, a checkpoint
+/// base, and non-triple ids. The process's key encoding is left as it is (a process-wide
+/// setting other tests share); compressed keys are the engine's own test's.
 #[test]
-fn mask_components_matches_snapshot_components_across_views_bounds_and_compressed_base() {
+fn mask_components_matches_snapshot_components_across_views_bounds_and_checkpoint_base() {
     let dir = tempfile::tempdir().unwrap();
-    set_vocabulary_encoding(VocabularyEncoding::Fsst);
     let config = EngineConfig {
         background_maintenance: false,
         durability: DurabilityConfig {
@@ -271,7 +277,7 @@ fn mask_components_matches_snapshot_components_across_views_bounds_and_compresse
     let engine = Engine::open(dir.path(), config).unwrap();
     let reifies = NamedNode::new_unchecked(RDF_REIFIES);
 
-    // Seed enough diverse terms so FSST trains and compresses the checkpoint base, plus
+    // Seed enough diverse terms for a checkpoint base worth reading, plus
     // shared components we reuse to force an exact payload collision with a private overlay.
     let sentinel_iri = iri("sentinel");
     let shared_base_triple = triple_term("base_s", "rel", "base_o");
@@ -315,22 +321,10 @@ fn mask_components_matches_snapshot_components_across_views_bounds_and_compresse
         tx.commit().unwrap();
     }
 
-    // Write an FSST-compressed checkpoint and verify bit 1 (compressed keys) is set.
+    // A checkpoint, so that the shared terms so far are read from its base.
     engine.checkpoint().unwrap();
-    let checkpoint = std::fs::read_dir(dir.path())
-        .unwrap()
-        .map(|entry| entry.unwrap().path())
-        .filter(|path| path.extension().is_some_and(|ext| ext == "nck"))
-        .max()
-        .expect("checkpoint written");
-    let header = std::fs::read(checkpoint).unwrap();
-    assert_eq!(
-        u64::from_le_bytes(header[16..24].try_into().unwrap()) & 2,
-        2,
-        "checkpoint base must be FSST-compressed"
-    );
 
-    // Add a post-checkpoint heap triple term so both compressed base and heap are covered.
+    // A heap triple term after the checkpoint, so both its base and the heap are covered.
     let shared_heap_triple = triple_term("heap_s", "rel", "heap_o");
     {
         let mut tx = engine.transaction();
@@ -416,7 +410,7 @@ fn mask_components_matches_snapshot_components_across_views_bounds_and_compresse
     let far_past = triple_id(past_private_id.payload() + 100);
     let forged_triple_over_iri = triple_id(sentinel_id.payload());
     let probes = [
-        ("compressed base triple", base_triple_id),
+        ("checkpoint base triple", base_triple_id),
         ("heap triple", heap_triple_id),
         ("at bound / colliding id", own_triple_id),
         ("private nested triple", own_nested_id),

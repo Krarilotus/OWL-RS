@@ -176,6 +176,35 @@ fn with_views_and_components_matches_components_across_all_cases() {
     assert_vocab_agrees(&shared_vocab, bound_after, &probes, "shared_after");
     assert_vocab_agrees(&private_vocab, 0, &probes, "private");
 
+    // Another kind at the payload of a real triple term has no parts: the payload alone
+    // names an entry that holds a triple, so only the kind tells them apart (shared and own).
+    let other_kinds = [
+        (
+            "iri at an id-keyed triple's payload",
+            TermId::new(TermKind::Iri, base_triple_id.payload()),
+        ),
+        (
+            "inline integer at an id-keyed triple's payload",
+            TermId::new(TermKind::Integer, base_triple_id.payload()),
+        ),
+        (
+            "iri at a private own triple's payload",
+            TermId::new(TermKind::Iri, own_nested_id.payload()),
+        ),
+    ];
+    for (vocab, bound, label) in [
+        (&shared_vocab, bound_before, "shared_before"),
+        (&private_vocab, 0, "private"),
+    ] {
+        assert_vocab_agrees(vocab, bound, &other_kinds, label);
+        let parts: Vec<Option<[TermId; 3]>> = vocab.with_views_and_components(bound, |_, comps| {
+            other_kinds.iter().map(|&(_, id)| comps(id)).collect()
+        });
+        for ((name, id), got) in other_kinds.iter().zip(&parts) {
+            assert_eq!(*got, None, "{label} / {name} ({id:?}) has no parts");
+        }
+    }
+
     // Verify `Snapshot::with_views_and_components` directly against `Snapshot::components`
     // on both shared snapshots and a private transaction's pending snapshot.
     let engine = Engine::new(EngineConfig::default()).unwrap();

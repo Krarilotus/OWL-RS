@@ -28,8 +28,9 @@
 //! cycle with an interner (B-103: `stats` took `inner`, then the indexes, while extensions
 //! take their index, then `inner`). The dictionary's locks come after every lock of the
 //! engine, and no dictionary lock is held while code the dictionary doesn't own runs, except
-//! [`Dictionary::with_views`]' and [`Dictionary::for_each_key`]'s callbacks, which take no
-//! lock but `inner`'s recursive read, and [`Dictionary::intern_all`]'s iterator, run under
+//! [`Dictionary::with_views`]', [`Dictionary::with_views_and_components`]' and
+//! [`Dictionary::for_each_key`]'s callbacks, which take no lock but `inner`'s recursive read,
+//! and [`Dictionary::intern_all`]'s iterator, run under
 //! `inner`'s write lock, which must not use the dictionary at all. A vector search's `accept`
 //! runs with none ([`super::vectors::SearchInput`]).
 
