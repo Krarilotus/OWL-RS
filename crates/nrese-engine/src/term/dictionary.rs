@@ -365,6 +365,9 @@ pub struct Dictionary {
     derived: Derived,
     /// The deepest a triple term interned from now on may nest ([`Self::triple_depth_limit`]).
     depth_limit: DepthLimit,
+    /// Per-dictionary index-build observation probe (tests only).
+    #[cfg(test)]
+    build_probe: parking_lot::Mutex<Option<std::sync::Arc<super::text::test_support::BuildProbe>>>,
 }
 
 /// [`Dictionary::triple_depth_limit`]: [`nrese_rdf::MAX_TRIPLE_TERM_DEPTH`] until the engine
@@ -934,11 +937,22 @@ impl Dictionary {
         if slot.read().covered() < self.len() {
             let mut text = slot.write();
             let inner = self.inner.read();
+            #[cfg(test)]
+            let probe = self.build_probe.lock().clone();
+            #[cfg(test)]
+            let _guard_span = probe.as_ref().and_then(|p| p.enter_guards());
             let end = inner.len();
+            #[cfg(not(test))]
+            let batch = TEXT_BATCH;
+            #[cfg(test)]
+            let batch = probe
+                .as_ref()
+                .and_then(|p| p.batch_size())
+                .unwrap_or(TEXT_BATCH);
             // In batches, each tokenised on every core (TextIndex::extend).
             let mut start = text.covered();
             while start < end {
-                let stop = (start + TEXT_BATCH).min(end);
+                let stop = (start + batch).min(end);
                 match iris {
                     false => {
                         let keys: Vec<(u64, Key<'_>)> = (start..stop)
@@ -952,26 +966,40 @@ impl Dictionary {
                                     _ => None,
                                 })
                                 .collect();
+                        #[cfg(not(test))]
                         text.extend(&documents);
+                        #[cfg(test)]
+                        text.extend_observed(&documents, probe.as_deref());
                     }
                     true => {
                         // The local names on every core: string work per IRI (25 M in
                         // DBpedia).
                         let inner_ref: &Inner = &inner;
+                        #[cfg(test)]
+                        let probe_ref = probe.as_deref();
                         let names: Vec<(u64, String)> = (start..stop)
                             .into_par_iter()
-                            .filter_map(|index| match view_key(&inner_ref.key(index)) {
-                                TermView::Iri(iri) => {
-                                    Some((index, super::text::local_name_text(iri)?))
+                            .filter_map(|index| {
+                                #[cfg(test)]
+                                if let Some(probe) = probe_ref {
+                                    probe.on_item(super::text::test_support::Site::IriNames);
                                 }
-                                _ => None,
+                                match view_key(&inner_ref.key(index)) {
+                                    TermView::Iri(iri) => {
+                                        Some((index, super::text::local_name_text(iri)?))
+                                    }
+                                    _ => None,
+                                }
                             })
                             .collect();
                         let documents: Vec<(u64, &str)> = names
                             .iter()
                             .map(|(index, words)| (*index, words.as_str()))
                             .collect();
+                        #[cfg(not(test))]
                         text.extend(&documents);
+                        #[cfg(test)]
+                        text.extend_observed(&documents, probe.as_deref());
                     }
                 }
                 start = stop;
@@ -2717,6 +2745,10 @@ mod reader_search;
 #[cfg(test)]
 #[path = "dictionary_lock_tests.rs"]
 mod lock_order_tests;
+
+#[cfg(test)]
+#[path = "dictionary_index_build_tests.rs"]
+mod index_build_tests;
 
 #[cfg(test)]
 /// A budget that refuses nothing, for vector searches whose memory a test doesn't check.

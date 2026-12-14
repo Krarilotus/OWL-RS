@@ -32,6 +32,8 @@ use rust_stemmers::{Algorithm, Stemmer};
 
 mod private;
 mod scope;
+#[cfg(test)]
+pub(crate) mod test_support;
 pub(crate) use private::{Local, Private};
 pub(crate) use scope::Bits;
 pub use scope::Corpus;
@@ -474,6 +476,27 @@ impl TextIndex {
     /// Indexes `documents` (numbers ascending, after every one added before): tokenised in
     /// parallel parts, then every shard filled in parallel from the parts in order.
     pub(crate) fn extend(&mut self, documents: &[(u64, &str)]) {
+        self.extend_impl(
+            documents,
+            #[cfg(test)]
+            None,
+        );
+    }
+
+    #[cfg(test)]
+    pub(crate) fn extend_observed(
+        &mut self,
+        documents: &[(u64, &str)],
+        probe: Option<&test_support::BuildProbe>,
+    ) {
+        self.extend_impl(documents, probe);
+    }
+
+    fn extend_impl(
+        &mut self,
+        documents: &[(u64, &str)],
+        #[cfg(test)] probe: Option<&test_support::BuildProbe>,
+    ) {
         if documents.len() < 2 * BUILD_PART {
             for &(document, text) in documents {
                 self.add(document, text);
@@ -484,6 +507,10 @@ impl TextIndex {
         let parts: Vec<Part> = documents
             .par_chunks(BUILD_PART)
             .map(|part| {
+                #[cfg(test)]
+                if let Some(probe) = probe {
+                    probe.on_item(test_support::Site::TextParts);
+                }
                 let mut lengths = Vec::with_capacity(part.len());
                 let mut by_shard: Vec<Vec<(Box<str>, u64, u16)>> = vec![Vec::new(); SHARDS];
                 for &(document, text) in part {
@@ -509,6 +536,10 @@ impl TextIndex {
             .par_iter_mut()
             .enumerate()
             .map(|(s, shard)| {
+                #[cfg(test)]
+                if let Some(probe) = probe {
+                    probe.on_item(test_support::Site::TextShards);
+                }
                 let mut new_words = 0;
                 for (_, by_shard) in &parts {
                     for (word, document, count) in &by_shard[s] {
