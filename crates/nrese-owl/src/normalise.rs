@@ -1133,8 +1133,13 @@ impl<'a, 's, A: AssertionEvidence + Default> Normaliser<'a, 's, A> {
                 self.key(index, *c, objects, data);
             }
             Axiom::ClassAssertion(c, a) => {
-                let Some(c) = self.nnf(*c) else {
-                    return self.uncounted(index);
+                // A positive atomic class is its own normal form: no walk, no memo entry.
+                let c = match *self.get(*c) {
+                    ClassExpr::Class(_) | ClassExpr::Thing | ClassExpr::Nothing => *c,
+                    _ => match self.nnf(*c) {
+                        Some(c) => c,
+                        None => return self.uncounted(index),
+                    },
                 };
                 let concept = match *self.get(c) {
                     ClassExpr::Class(name) => Concept::Named(name),
