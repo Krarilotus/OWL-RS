@@ -43,7 +43,7 @@ HOST_FIELDS = {
     "assets": NOT, "cpus": NOT, "has": NOT, "roles": NOT, "runtime": NOT,  # flags, counts, capability names
     # A configuration's description: what changes timings, no names.
     "config.since": NOT, "config.toolchain": NOT, "config.governor": NOT, "config.cold_cache": NOT,
-    "config.cpus": NOT, "config.perf_event_paranoid": NOT,
+    "config.cpus": NOT, "config.perf_event_paranoid": NOT, "config.background": NOT,  # process names a host keeps
     "config.note": HOMES,  # free text: its home directories; anything else in it only through the list
     # The host's queue: paths and commands (their home directories) and its numbers and windows.
     "queue.dir": HOMES, "queue.repo": HOMES, "queue.results": HOMES, "queue.path": HOMES,

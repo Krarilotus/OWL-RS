@@ -8,9 +8,13 @@ anything (benches/PROTOCOL.md §5, "Host hygiene").
     hygiene.py                 the state now
     hygiene.py --cpus 0-7      ... and whether that CPU list lies on one L3 and NUMA node
     hygiene.py --check         exit 1 when the state isn't what timings need (`problems`)
+    hygiene.py --declared JSON ... and `undeclared`: how it differs from the host's declared
+                               configuration JSON (hosts.toml `config`; undeclared())
 
 fast.py records it beside every pass (`host_state`), so a pass that met a different host
-(a governor changed, boost toggled, another user busy) is visible in its own report.
+(a governor changed, boost toggled, another user busy) is visible in its own report; a timed
+block runs only when `undeclared` is empty, and a round's verdict holds every difference a pass
+met as an error (release_gate.py host_states).
 """
 from __future__ import annotations
 
@@ -170,14 +174,36 @@ def allowed() -> dict:
             "numactl": bool(subprocess.run(["sh", "-c", "command -v numactl"], capture_output=True).stdout)}
 
 
+# Desktop file indexers: they read and index files while a timing runs.
+INDEXERS = ("localsearch-3", "tracker-miner-f", "tracker-miner-fs-3", "baloo_file")
+
+
 def presence() -> dict:
     try:
         who = subprocess.run(["who"], capture_output=True, text=True, timeout=5).stdout.splitlines()
     except (OSError, subprocess.TimeoutExpired):
         who = []
-    indexers = [p for p in ("localsearch-3", "tracker-miner-f", "tracker-miner-fs-3", "baloo_file")
-                if subprocess.run(["pgrep", "-x", p], capture_output=True).returncode == 0]
+    indexers = [p for p in INDEXERS if subprocess.run(["pgrep", "-x", p], capture_output=True).returncode == 0]
     return {"sessions": len(who), "indexers_running": indexers}
+
+
+def undeclared(state: dict, declared: dict) -> list[str]:
+    """How `state` differs from the host's declared configuration (hosts.toml `config`): its
+    `governor` (the value's first word; free text may follow it), and the background processes it
+    keeps (`background`; any other desktop indexer running differs). The declaration decides: a host
+    declared powersave is in its state on powersave. A host that declares no governor is not checked
+    for one. Fail closed: a declared governor with no reading differs."""
+    out = []
+    if want := re.match(r"[\w-]+", str(declared.get("governor", ""))):
+        read_ = state["frequency"]["governor"]
+        if not read_:
+            out.append(f"no governor reading, declared {want.group()}")
+        elif read_ != [want.group()]:
+            out.append(f"governor {','.join(read_)}, declared {want.group()}")
+    kept = set(declared.get("background", []))
+    out += [f"{p} runs, not declared (hosts.toml config background)"
+            for p in state["presence"]["indexers_running"] if p not in kept]
+    return out
 
 
 def problems(state: dict) -> list[str]:
@@ -202,11 +228,14 @@ def problems(state: dict) -> list[str]:
     return out
 
 
-def state(cpus: list[int] | None = None, sample_s: float = 1.0) -> dict:
+def state(cpus: list[int] | None = None, sample_s: float = 1.0, declared: dict | None = None) -> dict:
     s = {"host": os.uname().nodename, "kernel": os.uname().release, "at": time.strftime("%Y-%m-%dT%H:%M:%S"),
          "frequency": frequency(), "topology": topology(cpus), "load": busy(sample_s), "memory": memory(),
          "temperature_c": temperatures(), "presence": presence(), "allowed": allowed()}
     s["problems"] = problems(s)
+    if declared is not None:
+        s["declared"] = declared
+        s["undeclared"] = undeclared(s, declared)
     return s
 
 
@@ -215,11 +244,13 @@ def main() -> int:
     p.add_argument("--cpus", help="a CPU list (taskset notation) the timings are pinned to")
     p.add_argument("--sample-s", type=float, default=1.0)
     p.add_argument("--check", action="store_true")
+    p.add_argument("--declared", help="the host's declared configuration, as JSON (hosts.toml `config`)")
     args = p.parse_args()
     if not Path("/proc/self").exists():
         print(json.dumps({"host": os.environ.get("COMPUTERNAME"), "problems": ["not Linux: no host state"]}))
         return 1 if args.check else 0
-    s = state(cpu_list(args.cpus) if args.cpus else None, args.sample_s)
+    declared = json.loads(args.declared) if args.declared is not None else None
+    s = state(cpu_list(args.cpus) if args.cpus else None, args.sample_s, declared)
     print(json.dumps(s, indent=1))
     return 1 if args.check and s["problems"] else 0
 

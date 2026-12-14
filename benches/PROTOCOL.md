@@ -428,6 +428,16 @@ arises, the same for every side:
   `.trackerignore` (the timed host's desktop indexer reads all of `$HOME`). Settings that need root
   (the governor, boost, THP) are recorded, never changed: the timed host's is performance with boost,
   the checks host's powersave with energy preference balance_performance (a shared host).
+- *A timed block runs only on a host in its declared state.* The host's configuration declares its
+  `governor` (the first word of the value) and the `background` processes it keeps; any other
+  desktop indexer running, another governor, or no governor reading where one is declared, and
+  the block exits 75 before any case. A pass that met the host out of that state at its start or
+  end, or whose state wasn't checked against it, is an error in the round's verdict
+  (`release_gate.py` host_states): a host that is wrong throughout passes the between-passes
+  check. The declaration decides: a host declared powersave is in its state on powersave, with no
+  code change. A timed job of its own records the same as its first step, `python3
+  benches/fast/fast.py host-check --out "$FLEET_OUT/host-state.json" || exit 75`, with the
+  overlay's environment (`hosts.py` overlay_env) that gives it the declaration.
 
 **Trade-offs and exceptions.** [release-tradeoffs.toml](release-tradeoffs.toml) is the only thing
 that accepts what the bar forbids, and only its `approver` adds to it. Each entry carries the approval:

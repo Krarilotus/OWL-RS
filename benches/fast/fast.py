@@ -766,19 +766,53 @@ def pinned_cpus() -> str | None:
     return (config or {}).get("cpus")
 
 
-def host_state() -> dict | None:
+def declared_state() -> dict:
+    """What this host declares for timing (hosts.toml `config` in force now): its `governor` and the
+    `background` processes it keeps; {} for a host that declares neither."""
+    found = hosts.current()
+    config = (hosts.configuration(found[0]) if found else None) or {}
+    return {k: config[k] for k in ("governor", "background") if k in config}
+
+
+def host_state(any_runtime: bool = False) -> dict | None:
     """The host's state now (scripts/hosts/hygiene.py): frequency policy, THP, load, others
-    busy; None off Linux."""
-    if runtime() != "native" or not Path("/proc/self").exists():
+    busy, and how it differs from what the host declares (`undeclared`); None off Linux (and,
+    unless `any_runtime`, in a container runtime)."""
+    if (runtime() != "native" and not any_runtime) or not Path("/proc/self").exists():
         return None
     cpus = pinned_cpus()
     done = hosts.launch(subprocess.run, [sys.executable, str(ROOT / "scripts" / "hosts" / "hygiene.py"),
-                           *(["--cpus", cpus] if cpus else []), "--sample-s", "1"],
+                           *(["--cpus", cpus] if cpus else []), "--sample-s", "1",
+                           "--declared", json.dumps(declared_state())],
                           capture_output=True, text=True, timeout=60)
     try:
         return json.loads(done.stdout)
     except ValueError:
         return {"problems": [f"hygiene.py failed: {done.stderr.strip()[-200:]}"]}
+
+
+def undeclared_host(state: dict | None) -> str:
+    """Why timings may not run on this host as `state` found it (empty when they may): each way it
+    differs from its declaration, or that its state couldn't be read against it (fail closed)."""
+    if not state or "undeclared" not in state:
+        problems = "; ".join((state or {}).get("problems", []))
+        return "its state couldn't be read against its declaration" + (f" ({problems})" if problems else "")
+    return "; ".join(state["undeclared"])
+
+
+def host_check(args) -> int:
+    """`host-check`: the host's state (hygiene.py, against its declaration) written to --out (else
+    printed), for a timed job's own record; exit 75 when the host isn't in its declared state."""
+    state = host_state(any_runtime=True)
+    text = json.dumps(state, indent=1)
+    if args.out:
+        Path(args.out).write_text(text, encoding="utf-8")
+    else:
+        print(text)
+    if why := undeclared_host(state):
+        print(f"host-check: the host is not in its declared state: {why}", file=sys.stderr)
+        return 75
+    return 0
 
 
 def ensure_data(spec: str) -> dict:
@@ -2656,8 +2690,14 @@ def absent_sides(catalog: list[dict]) -> dict[tuple[str, str], str]:
 def timed_block(args, sides: list[dict], catalog: list[dict], cases: list[dict], prepared: dict,
                 order: list[tuple[str, int]], place: dict, seed: str | None,
                 absent: dict[tuple[str, str], str] | None = None) -> int:
-    """The block's runs; a side ABSENT for a case isn't run: its record says so, in its place."""
+    """The block's runs; a side ABSENT for a case isn't run: its record says so, in its place. A host
+    not in its declared state (undeclared_host()) runs none: exit 75, no pass written."""
     from release_gate import round_inputs
+
+    state = host_state()
+    if why := undeclared_host(state):
+        print(f"block {args.block}: refused, the host is not in its declared state: {why}", file=sys.stderr)
+        return 75
 
     absent = absent or {}
     by_name = {s["name"]: s for s in sides}
@@ -2671,7 +2711,7 @@ def timed_block(args, sides: list[dict], catalog: list[dict], cases: list[dict],
               "machine": machine, "timing_inputs": timing_inputs, "runtime": runtime(), "reps": 1, "block": args.block,
               "layout": args.layout, "planned_cases": [c["name"] for c in cases], "seed": seed,
               "orientation": [name for name, run in order if run == 1],
-              "case_manifest": case_manifest(catalog), "host_state": host_state(),
+              "case_manifest": case_manifest(catalog), "host_state": state,
               "prepared": {"manifest_sha256": prepared["sha256"], "files": len(prepared["files"])}}
     reports = {}
     for name, run in order:
@@ -2919,6 +2959,9 @@ def main() -> int:
     s.add_argument("--fresh-copies", type=Path, metavar="DIR",
                    help="time every side from a copy of its binaries made for this block under DIR")
     s.add_argument("--out", type=Path, required=True, help="the directory the side-runs' reports go to")
+    h = sub.add_parser("host-check", help="the host's state against its declaration, for a timed job's record; "
+                                            "exit 75 when the host isn't in its declared state")
+    h.add_argument("--out", type=Path, help="the file the state goes to (else printed)")
     t = sub.add_parser("table")
     t.add_argument("--baseline", help="a run's report, for each case's time and peak")
     t.add_argument("--write", action="store_true", help="into benches/CATALOG.md between its markers")
@@ -2940,7 +2983,7 @@ def main() -> int:
         from compete import compete
         return compete(args)
     return {"list": list_cases, "build": build, "run": run, "compare": compare, "clean": clean,
-            "table": table, "prepare": prepare, "block": block}[args.command](args)
+            "table": table, "prepare": prepare, "block": block, "host-check": host_check}[args.command](args)
 
 
 if __name__ == "__main__":
