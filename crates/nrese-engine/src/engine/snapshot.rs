@@ -2796,6 +2796,20 @@ impl Snapshot {
         self.vocabulary.with_views(self.version.dictionary_len, f)
     }
 
+    /// Calls `f` with lookups of this snapshot's dictionary views and triple-term component ids,
+    /// under one read lock ([`Self::with_views`] and [`Self::components`] for many terms
+    /// without re-locking per term).
+    pub fn with_views_and_components<R>(
+        &self,
+        f: impl for<'v> FnOnce(
+            &'v dyn Fn(TermId) -> Option<crate::TermView<'v>>,
+            &'v dyn Fn(TermId) -> Option<[TermId; 3]>,
+        ) -> R,
+    ) -> R {
+        self.vocabulary
+            .with_views_and_components(self.version.dictionary_len, f)
+    }
+
     pub fn decode_quad(&self, quad: EncodedQuad) -> Option<Quad> {
         self.vocabulary.decode_quad(quad)
     }

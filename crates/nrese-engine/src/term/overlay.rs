@@ -572,6 +572,25 @@ impl OverlayView {
         self.own_key(id).map(view_key)
     }
 
+    /// Own entry `id`'s triple-term component ids, from the frozen entries (no lock); `None`
+    /// for an id below `start`, which the dictionary answers under its read guard.
+    #[inline]
+    pub(crate) fn own_components(&self, id: TermId) -> Option<Option<[TermId; 3]>> {
+        self.is_own(id).then(|| self.own_entry_components(id))
+    }
+
+    /// Out of line, matching [`Self::own_entry_view`] so loops over
+    /// [`Vocabulary::with_views_and_components`] keep the shared path in line.
+    ///
+    /// [`Vocabulary::with_views_and_components`]: super::resolve::Vocabulary::with_views_and_components
+    #[inline(never)]
+    fn own_entry_components(&self, id: TermId) -> Option<[TermId; 3]> {
+        if id.kind() != TermKind::Triple {
+            return None;
+        }
+        triple_ids(self.own_key(id)?)
+    }
+
     pub(crate) fn decode_quad(&self, quad: crate::EncodedQuad) -> Option<nrese_rdf::Quad> {
         let graph_name = if quad.graph.is_default_graph() {
             nrese_rdf::GraphName::DefaultGraph
