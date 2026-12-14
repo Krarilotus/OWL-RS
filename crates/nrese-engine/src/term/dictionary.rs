@@ -994,7 +994,8 @@ impl Dictionary {
                                 if let Some(probe) = probe_ref {
                                     probe.on_item(super::text::test_support::Site::IriNames);
                                 }
-                                let mut out = Vec::new();
+                                // Sized for the whole range, so the chunk never grows.
+                                let mut out = Vec::with_capacity((to - from) as usize);
                                 for index in from..to {
                                     if let TermView::Iri(iri) = view_key(&inner_ref.key(index))
                                         && let Some(words) = super::text::local_name_text(iri)
@@ -1004,15 +1005,15 @@ impl Dictionary {
                                 }
                                 out
                             });
-                        let total: usize = chunks.iter().map(Vec::len).sum();
-                        let mut names = Vec::with_capacity(total);
-                        for chunk in chunks {
-                            names.extend(chunk);
-                        }
-                        let documents: Vec<(u64, &str)> = names
-                            .iter()
-                            .map(|(index, words)| (*index, words.as_str()))
-                            .collect();
+                        // The documents borrow the chunks in place, in index order.
+                        let mut documents: Vec<(u64, &str)> =
+                            Vec::with_capacity(chunks.iter().map(Vec::len).sum());
+                        documents.extend(
+                            chunks
+                                .iter()
+                                .flatten()
+                                .map(|(index, words)| (*index, words.as_str())),
+                        );
                         #[cfg(not(test))]
                         text.extend(&documents);
                         #[cfg(test)]
