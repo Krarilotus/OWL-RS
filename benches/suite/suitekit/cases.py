@@ -72,7 +72,10 @@ LEVELS = {"focused", "full"}
 NEEDS = {"docker", "java", "apptainer"}
 SCENARIOS = {"native", "matched", "frontier"}
 REWRITES = {"expressible", "per-query", "not-expressible"}
-PAGE_CACHE = {"warm", "cold"}
+PAGE_CACHE = {"warm", "cold", "store-cold"}
+# The modes that empty the page cache before a fresh process (benches/fast/fast.py). A case's first
+# process runs its setup and meets the cache warm, so a list with one of them starts with warm.
+EMPTIED_CACHE = ("cold", "store-cold")
 DATA = re.compile(r"^(none|volume:\S+|ore:\S+|concat:\S+|[a-z][a-z0-9-]*( \S+=\S+)*)$")
 KEYS = {
     # identity and what it measures
@@ -153,6 +156,9 @@ def problems(cases: list[dict], systems: dict, workloads: dict | None = None,
         for key, allowed in (("levels", LEVELS), ("needs", NEEDS), ("page_cache", PAGE_CACHE)):
             if key in c and not set(c[key]) <= allowed:
                 out.append(f"{where}: {key} {sorted(set(c[key]) - allowed)} not in {', '.join(sorted(allowed))}")
+        if (modes := c.get("page_cache", [])) and any(m in EMPTIED_CACHE for m in modes) and modes[0] != "warm":
+            out.append(f"{where}: page_cache {modes}: a list with an emptied mode starts with warm "
+                       "(the first process runs the setup and meets the cache warm)")
         if not DATA.match(c["data"]):
             out.append(f"{where}: data {c['data']!r} is none, volume:FILE, ore:ID, concat:A+B or a generator spec")
         if datasets is not None and "full" in c.get("levels", []) and c["data"].startswith("volume:"):
