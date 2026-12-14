@@ -196,7 +196,19 @@ def files(script: str) -> subprocess.CompletedProcess:
     mounts = ["-v", f"{data_volume()}:/fast", "-v", f"{bench_volume()}:/data:ro"]
     if fast_inputs() is not None:
         mounts += ["-v", f"{host_path(fast_inputs())}:/inputs:ro"]
-    return docker(["run", "--rm", *mounts, "alpine", "sh", "-c", script])
+    return docker([*run_args(), "--rm", *mounts, "alpine", "sh", "-c", script])
+
+
+def run_args(name: str | None = None, memory: str | None = None, cpus: str | None = None) -> list[str]:
+    """`docker run` for every container fast.py and compete.py start: the suite's one launcher (ns.run_args).
+    In a fleet job declaring its containers, each carries the job's label and the declared memory and CPUs,
+    and a container asking another size is refused before it starts (the fleet would stop the step at it)."""
+    return ns.run_args(ROOT, OWNER, name, memory, cpus=cpus)
+
+
+def cpus() -> str | None:
+    """Every measured container's CPUs, where a run gives all the same (DOCKER_CPUS, as the suite)."""
+    return os.environ.get("DOCKER_CPUS")
 
 
 def docker(args: list[str], timeout: float | None = None, capture: bool = True) -> subprocess.CompletedProcess:
@@ -219,12 +231,6 @@ def quiet_label() -> list[str]:
     if os.environ.get("QUEUE_JOB"):
         labels += ["--label", f"nrese.queue={os.environ['QUEUE_JOB']}"]
     return labels
-
-
-def cpu_args() -> list[str]:
-    """`--cpus N` when a run gives every container the same CPUs (DOCKER_CPUS, as the suite)."""
-    cpus = os.environ.get("DOCKER_CPUS")
-    return ["--cpus", cpus] if cpus else []
 
 
 @contextlib.contextmanager
@@ -394,8 +400,7 @@ def container(kind: str, cap_gb: float, command: list[str], env: dict | None = N
     SCRATCH.mkdir(parents=True, exist_ok=True)
     if runtime() == "native":
         return process(name, cap_gb, command, env, timeout, measured)
-    argv = ["run", "--rm", *ns.name_args(name, ROOT, OWNER), f"--memory={cap_gb}g", f"--memory-swap={cap_gb}g", *cpu_args(),
-            *quiet_label(),
+    argv = [*run_args(name, f"{cap_gb}g", cpus()), "--rm", *quiet_label(),
             "-v", f"{target_mount()}:/target:ro", "-v", f"{data_volume()}:/fast",
             "-v", f"{bench_volume()}:/data:ro", "-v", f"{host_path(ROOT)}:/src:ro",
             "-v", f"{host_path(SCRATCH)}:/out"]
@@ -644,9 +649,7 @@ def build(args) -> int:
     docker(ns.volume("create", TARGET_VOLUME, ROOT, OWNER))
     print(f"build volume {TARGET_VOLUME} (fast.py clean --build removes it)", flush=True)
     for packages in BUILD:
-        command = ["run", "--rm", *ns.name_args(ns.name("fast-build", ROOT), ROOT, OWNER),
-                   f"--memory={cap}g", f"--memory-swap={cap}g",
-                   f"--cpus={jobs}", "-v", f"{host_path(ROOT)}:/src:ro", "-v", f"{TARGET_VOLUME}:/target",
+        command = [*run_args(ns.name("fast-build", ROOT), f"{cap}g", jobs), "--rm", "-v", f"{host_path(ROOT)}:/src:ro", "-v", f"{TARGET_VOLUME}:/target",
                    "-v", f"{CARGO_VOLUME}:/usr/local/cargo/registry", "-e", "CARGO_TARGET_DIR=/target",
                    "-e", f"CARGO_BUILD_JOBS={jobs}", "-e", f"NRESE_MEMORY_CAP_GB={cap}", "-w", "/src", pinned(rust_image()),
                    "bash", "scripts/cargo-guarded.sh", "build", "--release", "--locked", "--quiet", *packages]
@@ -940,8 +943,8 @@ def ensure_ore(name: str):
     print(f"  converting {name} to N-Triples", flush=True)
     script = (f"mkdir -p /fast/ore && cp /ore/{name}.owl /fast/ore/{name}.owl && "
               f"printf '{name}\\tconvert\\tntriples\\t/fast/ore/{name}.owl\\n' > /fast/ore/{name}.manifest.tsv")
-    docker(["run", "--rm", "-v", f"{data_volume()}:/fast", "-v", f"{host_path(ore_dir())}:/ore:ro", "alpine", "sh", "-c", script])
-    docker(["run", "--rm", "--memory=10g", "-v", f"{data_volume()}:/fast", pinned(dl_image()), "batch",
+    docker([*run_args(), "--rm", "-v", f"{data_volume()}:/fast", "-v", f"{host_path(ore_dir())}:/ore:ro", "alpine", "sh", "-c", script])
+    docker([*run_args(memory="10g"), "--rm", "-v", f"{data_volume()}:/fast", pinned(dl_image()), "batch",
             f"/fast/ore/{name}.manifest.tsv", f"/fast/ore/{name}.results.tsv", "/fast/ore", "600"], timeout=900)
     files(f"rm -f /fast/ore/{name}.owl /fast/ore/{name}.manifest.tsv /fast/ore/{name}.results.tsv")
     if files(f"test -s {target}").returncode != 0:

@@ -159,7 +159,7 @@ def copy_volume_files(case: dict):
     for spec in [case["data"], *case.get("extra", [])]:
         if spec.startswith("volume:"):
             name = fast_data_name(spec)
-            fast.docker(["run", "--rm", "-v", f"{fast.bench_volume()}:/data:ro", "-v", f"{fast.data_volume()}:/fast",
+            fast.docker([*fast.run_args(), "--rm", "-v", f"{fast.bench_volume()}:/data:ro", "-v", f"{fast.data_volume()}:/fast",
                          "alpine", "sh", "-c", f"test -s /fast/{name} || cp /data/{name} /fast/{name}"])
 
 
@@ -167,7 +167,7 @@ def export_closure(case: dict) -> str | None:
     """NRESE's closure of the case's data (asserted and inferred), for the stores without
     reasoning; None if it fails."""
     target = f"/fast/{case['name']}.closure.nt"
-    found = fast.docker(["run", "--rm", "-v", f"{fast.data_volume()}:/fast", "alpine", "test", "-s", target])
+    found = fast.docker([*fast.run_args(), "--rm", "-v", f"{fast.data_volume()}:/fast", "alpine", "test", "-s", target])
     if found.returncode == 0:
         return target
     loads = [x for f in [case["data"], *case.get("extra", [])] for x in ("--load", fast.data_file(f))]
@@ -329,7 +329,7 @@ def dl_run(case: dict, systems: list[str], nrese_ms: float | None, stamp: str) -
     manifest_path = f"/work/{work}.manifest.tsv"
     script = (f"printf '%s' '{lines}' > {manifest_path} && rm -f /work/{work}.results.tsv /work/{work}.part.tsv && "
               f"mkdir -p /work/{work}-tax")
-    fast.docker(["run", "--rm", "-v", f"{fast.data_volume()}:/work", "alpine", "sh", "-c", script])
+    fast.docker([*fast.run_args(), "--rm", "-v", f"{fast.data_volume()}:/work", "alpine", "sh", "-c", script])
     started = time.monotonic()
     # One JVM per batch; after a timeout the runner exits (3) for a fresh one, so the rest
     # of the manifest runs again until every reasoner has a result (as reference.py does).
@@ -338,12 +338,11 @@ def dl_run(case: dict, systems: list[str], nrese_ms: float | None, stamp: str) -
         rest = (f"cut -f1,2 /work/{work}.results.tsv 2>/dev/null > /tmp/done; "
                 f"grep -v -F -f /tmp/done {manifest_path} > /work/{work}.rest.tsv || true; "
                 f"test -s /tmp/done || cp {manifest_path} /work/{work}.rest.tsv; wc -l < /work/{work}.rest.tsv")
-        left = fast.docker(["run", "--rm", "-v", f"{fast.data_volume()}:/work", "alpine", "sh", "-c", rest])
+        left = fast.docker([*fast.run_args(), "--rm", "-v", f"{fast.data_volume()}:/work", "alpine", "sh", "-c", rest])
         if left.stdout.strip() in ("", "0"):
             break
         with fast.quiet_slot(f"compete {case['name']} dl"):
-            done = fast.docker(["run", "--rm", *fast.ns.name_args(work, fast.ROOT, fast.OWNER), f"--memory={DL_MEMORY_GB}g",
-                                f"--memory-swap={DL_MEMORY_GB}g", *fast.cpu_args(), "-v", f"{fast.data_volume()}:/work",
+            done = fast.docker([*fast.run_args(work, f"{DL_MEMORY_GB}g", fast.cpus()), "--rm", "-v", f"{fast.data_volume()}:/work",
                                 fast.pinned(fast.dl_image()), "batch", f"/work/{work}.rest.tsv", f"/work/{work}.part.tsv",
                                 f"/work/{work}-tax", str(timeout_s)], timeout=timeout_s * len(systems) + 300)
         # Results so far, and a timeout for the task the runner stopped at.
@@ -357,9 +356,9 @@ def dl_run(case: dict, systems: list[str], nrese_ms: float | None, stamp: str) -
                  f"if [ {done.returncode} -eq 137 ] && [ -n \"$next\" ]; then "
                  f"echo \"$next\" | awk -F'\\t' -v OFS='\\t' '{{print $1,$2,$3,\"memory-limit\",0,\"killed at {DL_MEMORY_GB} GB\"}}' "
                  f">> /work/{work}.results.tsv; fi")
-        fast.docker(["run", "--rm", "-v", f"{fast.data_volume()}:/work", "alpine", "sh", "-c", merge])
+        fast.docker([*fast.run_args(), "--rm", "-v", f"{fast.data_volume()}:/work", "alpine", "sh", "-c", merge])
     wall = time.monotonic() - started
-    out = fast.docker(["run", "--rm", "-v", f"{fast.data_volume()}:/work", "alpine", "sh", "-c",
+    out = fast.docker([*fast.run_args(), "--rm", "-v", f"{fast.data_volume()}:/work", "alpine", "sh", "-c",
                        f"cat /work/{work}.results.tsv; for f in /work/{work}-tax/*.tax; do [ -e \"$f\" ] || continue; "
                        f"echo \"TAX $(basename $f) $(sha256sum < $f | cut -c1-16)\"; done"])
     results = {}
@@ -382,7 +381,7 @@ def dl_run(case: dict, systems: list[str], nrese_ms: float | None, stamp: str) -
         # for EL cases, else the first reasoner's that classified.
         keep = next((r for r in ("elk", "konclude", "hermit", "openllet") if results.get(r, {}).get("status") == "classified"), None)
         if keep and case.get("reference"):
-            fast.docker(["run", "--rm", "-v", f"{fast.data_volume()}:/work", "alpine", "sh", "-c",
+            fast.docker([*fast.run_args(), "--rm", "-v", f"{fast.data_volume()}:/work", "alpine", "sh", "-c",
                          f"mkdir -p /work/ref && cp /work/{work}-tax/{case['name']}.{keep}.tax "
                          f"/work/{case['reference'].removeprefix('/fast/')}"])
     return out
@@ -398,7 +397,7 @@ def nrese_taxonomy(case: dict, work: str, results: dict) -> str | None:
     reference = next((r for r, v in results.items() if v.get("status") == "classified"), None)
     if reference is None or not closure.exists():
         return None
-    tax = fast.docker(["run", "--rm", "-v", f"{fast.data_volume()}:/work", "alpine", "cat",
+    tax = fast.docker([*fast.run_args(), "--rm", "-v", f"{fast.data_volume()}:/work", "alpine", "cat",
                        f"/work/{work}-tax/{case['name']}.{reference}.tax"])
     if tax.returncode != 0:
         return None
@@ -417,8 +416,7 @@ def nemo_custom(case: dict) -> dict:
               "nmo -I /tmp/in -D /tmp/nemo -o --report short /rules/tc.rls 2>&1 && wc -l < /tmp/nemo/path.csv")
     with fast.quiet_slot(f"compete {case['name']} nemo"):
         started = time.monotonic()
-        done = fast.docker(["run", "--rm", f"--memory={case['cap_gb']}g", f"--memory-swap={case['cap_gb']}g",
-                            *fast.cpu_args(), "-v", f"{fast.data_volume()}:/fast", "-v", f"{rules.parent.as_posix()}:/rules:ro",
+        done = fast.docker([*fast.run_args(memory=f"{case['cap_gb']}g", cpus=fast.cpus()), "--rm", "-v", f"{fast.data_volume()}:/fast", "-v", f"{rules.parent.as_posix()}:/rules:ro",
                             "--entrypoint", "sh", fast.pinned(fast.hosts.image("nrese-bench/nemo")), "-c", script], timeout=900)
         wall = time.monotonic() - started
     text = done.stdout
