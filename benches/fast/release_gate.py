@@ -1317,6 +1317,55 @@ def confirmation_round_errors(parts: list[list[dict]]) -> list[str]:
     return errors
 
 
+def sweep_orders(passes: list[dict], candidate: str, baselines: list[str]) -> list[dict]:
+    """The gate's named cases beside their rows (fast.py block, GATE_REVERSED): per case, series and baseline, the
+    candidate against the baseline in the block's order and with the case's sweep reversed, each the median over
+    the blocks where both sides read (a run that failed on one side leaves its block out on both) of the block's
+    ratio, each side's block value the median of its passes' medians there; `blocks`, how many the reversed ratio
+    rests on; `unread`, the two sides' reversed runs that read nothing, by status. Every named series keeps its rows
+    against every timed baseline, read or not: a reading that failed shows as failed, never vanishes. Medians, no
+    test: no hypothesis, never in the family or the floor. A ratio that holds reversed is the case's; one that
+    follows its place is the sequence's."""
+    named = {r.get("case") for p in passes for r in p["report"].get("beside", []) if r.get("order") == "reversed"}
+    unread: dict = {}
+    for p in passes:
+        for r in p["report"].get("beside", []):
+            if r.get("case") in named and r.get("status") != "ok":
+                counts = unread.setdefault(r["case"], {}).setdefault(p["side"], {})
+                counts[r.get("status") or "?"] = counts.get(r.get("status") or "?", 0) + 1
+
+    def by_block(key: str) -> dict:
+        found: dict = {}
+        for p in passes:
+            for r in p["report"].get(key, []):
+                if r.get("case") in named and r.get("status") == "ok":
+                    for series, values in (r.get("samples") or {}).items():
+                        if values := [v for v in values if v is not None]:
+                            found.setdefault((r["case"], series), {}).setdefault(p["side"], {}).setdefault(
+                                p["report"].get("block"), []).append(statistics.median(values))
+        return {k: {side: {b: statistics.median(v) for b, v in blocks.items()} for side, blocks in sides.items()}
+                for k, sides in found.items()}
+
+    def ratios(values: dict, baseline: str) -> list[float]:
+        a, b = values.get(candidate, {}), values.get(baseline, {})
+        return [a[k] / b[k] for k in sorted(set(a) & set(b), key=str) if b[k]]
+    in_sequence, reversed_ = by_block("records"), by_block("beside")
+    # Every series a named case's runs carry, read or not: one null throughout, in both orders, has no block value.
+    carried = {(r.get("case"), s) for p in passes for key in ("records", "beside") for r in p["report"].get(key, [])
+               if r.get("case") in named for s in (r.get("samples") or {})}
+    rows = []
+    for case in sorted(named, key=str):
+        series = sorted({s for c, s in carried if c == case}) or ["-"]
+        for s in series:
+            for b in baselines:
+                seq, rev = ratios(in_sequence.get((case, s), {}), b), ratios(reversed_.get((case, s), {}), b)
+                rows.append({"case": case, "series": s, "baseline": b,
+                             "in_sequence": statistics.median(seq) if seq else None,
+                             "reversed": statistics.median(rev) if rev else None, "blocks": len(rev),
+                             "unread": {side: v for side, v in unread.get(case, {}).items() if side in (candidate, b)}})
+    return rows
+
+
 def gate(passes: list[dict], sides: dict[str, str], candidate: str, required: list[str], harness: str,
          min_blocks: int = CAMPAIGN_BLOCKS, diagnostic: bool = False, not_run: dict | None = None,
          catalog: list[dict] | None = None, elsewhere: dict | None = None,
@@ -1364,6 +1413,7 @@ def gate(passes: list[dict], sides: dict[str, str], candidate: str, required: li
         summary["errors"].append("no baseline")
     status_only = {c["name"] for c in (catalog or []) if c.get("outcome", "ok") != "ok"}
     summary["aliases"] = aliases
+    summary["sweep_orders"] = sweep_orders(ordered_passes, candidate, [b for b in baselines if b not in aliases])
     summary["errors"] += schedule_errors(passes, [s for s in sides if s not in aliases], min_blocks, status_only,
                                          int(context.get("layouts", 1) or 1))
     planned = sorted({c for p in passes for c in p["report"].get("planned_cases", [])})
@@ -1619,6 +1669,17 @@ def render(summary: dict, first: dict | None = None) -> str:
             lines.append(f"| {f['side']} | {f['case']} / {f['dimension']} | {fmt(f['ratio'])} | {ci} | {f['p']:.3g} | "
                          f"{f['units']} |")
         lines.append("")
+    if summary.get("sweep_orders"):
+        lines += ["## Beside: the named cases with their sweep reversed (medians, no test, not in the family)", "",
+                  "Each row is read in the block's order; the case ran once more per side at the block's end with "
+                  "its sweep entries reversed. A ratio that holds reversed is the case's; one that follows the place "
+                  "is the sequence's. Each ratio is the median over the blocks where both sides read.", "",
+                  "| case | series | against | in sequence | reversed | blocks reversed | runs that read nothing |",
+                  "|---|---|---|---|---|---|---|"]
+        lines += [f"| {r['case']} | {r['series']} | {r['baseline']} | {fmt(r['in_sequence'])} | {fmt(r['reversed'])} | "
+                  f"{r['blocks']} | " + ("; ".join(f"{side}: " + ", ".join(f"{k} {n}" for k, n in sorted(v.items()))
+                                                   for side, v in sorted(r["unread"].items())) or "-") + " |"
+                  for r in summary["sweep_orders"]] + [""]
     if summary.get("host_notes"):
         lines += ["## The host as the passes met it (scripts/hosts/hygiene.py)", ""] + \
                  [f"- {n}" for n in summary["host_notes"]] + [""]
@@ -3282,7 +3343,8 @@ def product_changed(checkout: str, base: str, candidate: str) -> bool:
 def jobs(candidate: str, harness: str, checkout: str, prefix: str, blocks_per_round: int, cases: str | None,
          base: str = BASE, main: str | None = None, max_gb: float = 24, checks: bool = True,
          big_gb: float | None = 28, measure: dict | None = None, batch: bool = False,
-         layouts: int = 1, catalog: list[dict] | None = None, *, mode: str | None = None) -> dict[str, dict]:
+         layouts: int = 1, catalog: list[dict] | None = None, *, mode: str | None = None,
+         reversed_cases: str | None = None) -> dict[str, dict]:
     """The gate's fleet jobs, one set: its timed part (the cases up to `max_gb`) and its big part
     (those up to `big_gb`), each one owlrs.timed job on a timing host the fleet picks by capability
     (TIMING_ROLES, Linux: ELF binaries, never native Windows; the memory; the data its cases read):
@@ -3310,18 +3372,25 @@ def jobs(candidate: str, harness: str, checkout: str, prefix: str, blocks_per_ro
         raise SystemExit(f"landing cases must fit one timed part: {', '.join(sorted(missing))} unavailable "
                          f"or above --max-gb {max_gb:g}")
     by_name = {c["name"]: c for c in catalog}
+    # The cases each block runs once more per side with their sweep reversed (fast.py block): a name the
+    # catalogue lacks is a mistake, never a case of another block.
+    if unknown := [c for c in (reversed_cases or "").split(",") if c and c not in by_name]:
+        raise SystemExit(f"--reversed names no case of the catalogue: {', '.join(unknown)}")
+    if single := [c for c in (reversed_cases or "").split(",") if c and len(by_name[c].get("sweep", [[]])) < 2]:
+        raise SystemExit(f"--reversed: {', '.join(single)}: one sweep entry, nothing to reverse")
     # Each part's mutable gate state (release-gate.sh GATE: its plan, data view, passes) is the
     # request's and the part's own: placed by capability, two requests at one candidate, or a part and
     # the checks, may meet on one host. The shared binaries and data caches stay
     # shared (GATE_BIN, SPARQL_DATA).
     request = json.dumps([candidate, harness, base, main, cases, blocks_per_round, max_gb, big_gb, layouts, batch,
-                          prefix] + ([mode] if landing else []))
+                          prefix] + ([mode] if landing else []) + ([reversed_cases] if reversed_cases else []))
     gate_name = f"gate-v2-{candidate[:8]}-{hashlib.sha256(request.encode()).hexdigest()[:8]}"
     env = {"GATE_NAME": gate_name, "GATE_MAX_GB": str(max_gb), "NRESE_QUIET_SLOT": "0",
            "GATE_MIN_BLOCKS": str(blocks_per_round), **({"GATE_CASES": cases} if cases else {}),
            **({"GATE_BIG_GB": str(big_gb)} if big_gb else {}),
-           **({"GATE_BATCH": "1"} if batch else {}), **({"GATE_LAYOUTS": str(layouts)} if layouts > 1 else {})}
-    source = [{"name": "checkout", "source": {"git": checkout, "rev": checkout_rev(checkout, candidate, harness)}}]
+           **({"GATE_BATCH": "1"} if batch else {}), **({"GATE_LAYOUTS": str(layouts)} if layouts > 1 else {}),
+           **({"GATE_REVERSED": reversed_cases} if reversed_cases else {})}
+    source =[{"name": "checkout", "source": {"git": checkout, "rev": checkout_rev(checkout, candidate, harness)}}]
     gate_ = ["bash", "scripts/release-gate.sh"]
     revs = {"base": base, "main": main, "cand": candidate}
     timed_revisions = list(dict.fromkeys([base, main, candidate]))
@@ -3375,7 +3444,8 @@ def jobs(candidate: str, harness: str, checkout: str, prefix: str, blocks_per_ro
         fetched = bench_inputs(mine)
         if fetched:
             part_env = {**part_env, "BENCH_INPUTS_REV": fetched[0]["source"]["rev"]}
-        est = plan_minutes(len(revisions), sides, block_cases, measure)
+        est = plan_minutes(len(revisions), sides, block_cases, measure,
+                           [c for c in (reversed_cases or "").split(",") if c])
         if landing:
             part_env["GATE_LANDING"] = "1"
             est["landing"] = True
@@ -3418,13 +3488,16 @@ def jobs(candidate: str, harness: str, checkout: str, prefix: str, blocks_per_ro
     return out
 
 
-def plan_minutes(revisions: int, sides: int, block_cases: list[list[str]], measure: dict | None) -> dict:
+def plan_minutes(revisions: int, sides: int, block_cases: list[list[str]], measure: dict | None,
+                 reversed_cases: list[str] = ()) -> dict:
     """A timed part's minutes: its builds and data (at most BUILD_MIN a revision, shareable), and
     its blocks alone on its host, each every timed side twice over the block's cases (their
-    calibrated seconds a pass, else a minute) plus a pass's own overhead. `guessed`: the cases
-    without a calibration."""
+    calibrated seconds a pass, else a minute) plus a pass's own overhead, and once more over its
+    named cases (`reversed_cases`, fast.py block's reversed runs). `guessed`: the cases without a
+    calibration."""
     guessed = sorted({c for cases in block_cases for c in cases if case_seconds(measure, c) is None})
-    timed = sum(2 * sides * (sum(case_seconds(measure, c) or 60.0 for c in cases) + PASS_OVERHEAD_S) / 60
+    timed = sum((2 * sides * (sum(case_seconds(measure, c) or 60.0 for c in cases) + PASS_OVERHEAD_S)
+                 + sides * sum(case_seconds(measure, c) or 60.0 for c in cases if c in reversed_cases)) / 60
                 for cases in block_cases)
     built = BUILD_MIN * revisions + 10
     return {"build_min": built, "timed_min": round(timed, 1), "total_min": built + timed + 3, "guessed": guessed}
@@ -3593,7 +3666,13 @@ def confirm_job(rounds: list[dict], checkout: str, measure: dict | None = None) 
     k = len(rounds)
     prefix = ctx.get("prefix") or f"rg-{revs['cand'][:8]}"
     name = f"{prefix}-confirm" if k == 1 else f"{prefix}-confirm{k}"
-    seconds = sum(first.get("case_seconds", {}).get(c, {}).get(side, 60) for c in cases for side in revs) * 2
+    named = [c for c in (ctx.get("reversed") or "").split(",") if c]
+    # Each block: every side twice over the cases, and once more over the named ones on each timed side (fast.py
+    # block's reversed runs; a main that is an earlier side's build runs nothing).
+    timed_sides = ["cand", *{r: s for s, r in reversed(list(first["baselines"].items()))}.values()]
+    seconds = (sum(first.get("case_seconds", {}).get(c, {}).get(side, 60) for c in cases for side in revs) * 2
+               + sum(first.get("case_seconds", {}).get(c, {}).get(side, 60) for c in cases if c in named
+                     for side in timed_sides))
     gate_ = ["bash", "scripts/release-gate.sh"]
     layouts = int(ctx.get("layouts", 1) or 1)
     # One layout in round 1: this round builds each timed revision's layout 2 there (layout 1 is there from
@@ -3606,7 +3685,9 @@ def confirm_job(rounds: list[dict], checkout: str, measure: dict | None = None) 
     env = {"GATE_NAME": ctx.get("gate_name") or f"gate-v2-{revs['cand'][:8]}", "GATE_HOST": ctx.get("host", ""),
            "GATE_ROUND": str(k), "GATE_PREFIX": prefix, "GATE_MIN_BLOCKS": str(n), "NRESE_QUIET_SLOT": "0",
            "GATE_PLAN": f"plan-confirm{k}.json", "GATE_MAX_GB": str(ctx.get("max_gb", 24)),
-           **({"GATE_LAYOUTS": str(layouts)} if layouts > 1 else {})}
+           **({"GATE_LAYOUTS": str(layouts)} if layouts > 1 else {}),
+           # Round 1's named cases (release-gate.sh report --context): reversed beside their rows in every round.
+           **({"GATE_REVERSED": ctx["reversed"]} if ctx.get("reversed") else {})}
     return overlay_job({"id": name, "group": "release", "kind": "owlrs.timed", "class": "exclusive",
             "priority_class": "merge-gate", "env": env,
             "est_min": round(n * (seconds / 60 + 2) + 5 + BUILD_MIN * len(builds)), "stall_after_min": 60,
@@ -4123,6 +4204,9 @@ def main() -> int:
     s.add_argument("--plan", action="store_true", help="the plan and fleet's check of the set only: nothing queued")
     s.add_argument("--submit", action="store_true", help="submit the set (fleet submit) once fleet's check takes it")
     s.add_argument("--layouts", type=int, default=1, help="builds a side in different layouts (GATE_LAYOUTS)")
+    s.add_argument("--reversed", metavar="CASES",
+                   help="cases each block runs once more per side with their sweep reversed, beside their rows "
+                        "(GATE_REVERSED; untested, outside the family)")
     s.add_argument("--out", type=Path, help="private plan directory (default: overlay/jobs)")
     s = sub.add_parser("data", help="what this host holds of the cases' frozen inputs (exit 1: something missing)")
     s.add_argument("--cases", help="comma-separated; default every registry case")
@@ -4501,7 +4585,8 @@ def main() -> int:
                      args.blocks, args.cases, base, main_side, max_gb=args.max_gb,
                      checks=not args.no_checks, big_gb=None if args.no_big else args.big_gb,
                      measure=measure, batch=batch, layouts=args.layouts,
-                     catalog=cases_registry.load_at(args.checkout, harness), mode=args.mode)
+                     catalog=cases_registry.load_at(args.checkout, harness), mode=args.mode,
+                     reversed_cases=args.reversed)
         out = args.out or hosts_registry.jobs_dir()
         path = hosts_registry.write_job(out / f"{prefix}.set.toml",
                                         toml_set({"id": prefix, "fail": "continue"}, list(found.values())),

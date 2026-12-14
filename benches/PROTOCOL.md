@@ -442,6 +442,21 @@ arises, the same for every side:
   "$FLEET_OUT/host-state.json" || exit 75`, with the overlay's environment (`hosts.py`
   overlay_env) that gives it the declaration; the state is private host evidence, written only
   outside the checkout.
+- *A row's place in its case's sequence.* The case order in a block is drawn from the seed, so a
+  row's neighbouring case varies; the order of a case's own processes (its sweep entries, each
+  with its cache modes) never does. A gate may name cases (`release_gate.py jobs --reversed`,
+  GATE_REVERSED, carried into the confirmation) that each block runs once more per side after
+  every row's run, their sweep entries reversed (each entry's cache order kept, so the first
+  process stays warm). That run is kept beside the pass's records: it is no row, no hypothesis,
+  enters no comparison, family or floor, and fails no block (its time is planned with the part).
+  The report shows each named series's ratio in sequence and reversed, each the median over the
+  blocks where both sides read of the block's ratio, with the number of blocks the reversed one
+  rests on: one that holds reversed is the case's, one that follows the place is the sequence's.
+  Every named case keeps a row per series its runs carry against each timed baseline, also where
+  no block read on both sides (zero blocks, no ratio), with its reversed runs that read nothing
+  counted by status (failed, absent, not run); a row is missing only for a case the gate did not
+  name, and a case whose runs carry no series has one row. A case of one sweep
+  entry has nothing to reverse, and naming one is refused.
 
 **Trade-offs and exceptions.** [release-tradeoffs.toml](release-tradeoffs.toml) is the only thing
 that accepts what the bar forbids, and only its `approver` adds to it. Each entry carries the approval:

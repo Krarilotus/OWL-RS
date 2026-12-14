@@ -765,7 +765,7 @@ report)
      --inputs "$own_inputs" \
      --context "host=${GATE_HOST:-}" --context "round=${GATE_ROUND:-0}" --context "prefix=${GATE_PREFIX:-}" \
      --context "gate_name=${GATE_NAME:-}" --context "max_gb=$MAX_GB" --context "ram_gb=${GATE_RAM_GB:-$MAX_GB}" \
-     --context "layouts=$LAYOUTS" \
+     --context "layouts=$LAYOUTS" ${GATE_REVERSED:+--context "reversed=$GATE_REVERSED"} \
      --out "$report_out/release-gate.md" --json "$report_out/release-gate.json") > "$OUT/report.log" 2>&1
   code=$?
   if [ -n "$round_one" ]; then
