@@ -1591,7 +1591,7 @@ setup = ["--store", "{scratch}/store", "--load", "{data}"]
 args = ["--store", "{scratch}/store", "--warmup", "0", "--runs", "1"]
 queries = "lookups"
 repeat = 20
-page_cache = ["warm", "cold"]
+page_cache = ["warm", "cold", "store-cold"]
 metric = "cold_ms"
 check = { "q.name.rows" = 1 }
 route = {}
@@ -2477,7 +2477,7 @@ setup = ["--store", "{scratch}/store", "--load", "{data}"]
 args = ["--store", "{scratch}/store", "--warmup", "0", "--runs", "3"]
 queries = "@dbpedia-core"
 repeat = 3
-page_cache = ["warm", "cold"]
+page_cache = ["warm", "cold", "store-cold"]
 metric = "cold_ms"
 check = {}
 route = {}
