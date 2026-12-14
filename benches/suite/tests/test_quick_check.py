@@ -191,6 +191,7 @@ STUBS = {
     "scripts/check-features.sh": RECORD.format(name="features"),
     "scripts/check-names.sh": RECORD.format(name="names"),
     "scripts/check-effect.sh": RECORD.format(name="effect"),
+    "scripts/check-lock-span.py": 'import os\nopen(os.environ["CALLS"], "a").write("lock-span\\n")\n',
     "scripts/miri.sh": RECORD.format(name="miri"),
     "scripts/check-python-names.py": 'import os, sys\nopen(os.environ["CALLS"], "a")'
                                      '.write("python-names " + " ".join(sys.argv[1:]) + "\\n")\n',
