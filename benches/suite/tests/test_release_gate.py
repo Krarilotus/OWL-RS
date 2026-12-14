@@ -139,6 +139,8 @@ HARNESS = "h" * 40
 REVS = {"cand": "c" * 40, "base": "b" * 40, "main": "m" * 40}
 SIDES = ("base", "main", "cand")
 MACHINE = {"host": "timed-host", "cpu": "Ryzen", "governor": "performance", "fleet_host": "timed-host"}
+# A host state as hygiene.py reads it on a host in its declared state (undeclared(): nothing differs).
+DECLARED_HOST = {"frequency": {"governor": ["performance"]}, "undeclared": [], "problems": []}
 CONTEXT = {"host": "timed-host", "round": 0, "prefix": "rg-cccccccc", "max_gb": 24.0, "ram_gb": 24.0}
 
 
@@ -4057,7 +4059,7 @@ class AbsentSides(unittest.TestCase):
                     patch.object(fast, "select", return_value=[case]), \
                     patch.object(fast, "prepared_inputs", return_value={"errors": [], "sha256": "p" * 64, "files": {}}), \
                     patch.object(fast, "pinned_cpus", return_value=None), \
-                    patch.object(fast, "host_state", return_value=None), \
+                    patch.object(fast, "host_state", return_value=DECLARED_HOST), \
                     patch.object(fast, "binaries", return_value={"verified": True}), \
                     patch.object(fast, "case_inputs", return_value={}), \
                     patch.object(fast, "changed_inputs", return_value=[]), \
@@ -4101,7 +4103,7 @@ class AbsentSides(unittest.TestCase):
                     patch.object(fast, "select", return_value=[case]), \
                     patch.object(fast, "prepared_inputs", return_value={"errors": [], "sha256": "p" * 64, "files": {}}), \
                     patch.object(fast, "pinned_cpus", return_value=None), \
-                    patch.object(fast, "host_state", return_value=None), \
+                    patch.object(fast, "host_state", return_value=DECLARED_HOST), \
                     patch.object(fast, "binaries", return_value={"verified": True}), \
                     patch.object(fast, "case_inputs", return_value={}), \
                     patch.object(fast, "changed_inputs", return_value=[]), \
@@ -4143,7 +4145,7 @@ sys.exit(int(os.environ.get("STUB_EXIT", "0")))
                 patch.object(fast, "select", return_value=[case]), \
                 patch.object(fast, "prepared_inputs", return_value={"errors": [], "sha256": "p" * 64, "files": {}}), \
                 patch.object(fast, "pinned_cpus", return_value=None), \
-                patch.object(fast, "host_state", return_value=None), \
+                patch.object(fast, "host_state", return_value=DECLARED_HOST), \
                 patch.object(fast, "binaries", return_value={"verified": True}), \
                 patch.object(fast, "case_inputs", return_value={}), \
                 patch.object(fast, "changed_inputs", return_value=[]), \
@@ -4290,6 +4292,89 @@ sys.exit(int(os.environ.get("STUB_EXIT", "0")))
             self.block_watched_by_a_stub(Path(tmp), lambda c, label, rep: record(case=c["name"]), {})
             self.assertEqual(target.read_text(encoding="utf-8"), "pid 53 779 boot-1\n")
             self.assertEqual([(p.name, (p / "frozen").is_symlink()) for p in home.iterdir()], [(dead.name, True)])
+
+
+class DeclaredHost(unittest.TestCase):
+    """A timed block runs only on a host in the state it declares (hosts.toml `config`: its governor, the
+    background processes it keeps; scripts/hosts/hygiene.py undeclared()), and a round whose host left that
+    state in any pass, or whose state wasn't checked against it, has no verdict. A host that is wrong
+    throughout passes the between-passes policy check, so only its declaration can catch it."""
+
+    def block(self, state):
+        case = {"name": "lab-olympics", "area": "query", "what": "w", "semantics": "none", "data": "none",
+                "metric": "p50_ms", "cap_gb": 1, "systems": [], "sweep": [["q01"]]}
+        ran = []
+        with tempfile.TemporaryDirectory() as tmp:
+            tree = Path(tmp) / "tree"
+            (tree / "benches").mkdir(parents=True)
+            args = argparse.Namespace(side=[f"{s}:bin-{s}:{REVS[s]}" for s in SIDES], block=1, layout=1,
+                                      seed=None, measure=None, fresh_copies=None, out=Path(tmp) / "out", batch=False)
+            err = io.StringIO()
+            with patch.object(fast, "RUNTIME", "native"), patch.object(fast, "ROOT", tree), \
+                    patch.object(fast, "QUIET_HOME", Path(tmp) / "quiet-home"), \
+                    patch.object(fast, "load_cases", return_value=[case]), \
+                    patch.object(fast, "select", return_value=[case]), \
+                    patch.object(fast, "prepared_inputs", return_value={"errors": [], "sha256": "p" * 64, "files": {}}), \
+                    patch.object(fast, "pinned_cpus", return_value=None), \
+                    patch.object(fast, "host_state", return_value=state), \
+                    patch.object(fast, "binaries", return_value={"verified": True}), \
+                    patch.object(fast, "case_inputs", return_value={}), \
+                    patch.object(fast, "changed_inputs", return_value=[]), \
+                    patch.object(fast.manifest, "git", return_value={"commit": HARNESS, "dirty": 0}), \
+                    patch.object(fast.manifest, "machine", return_value=MACHINE), \
+                    patch.object(fast, "run_case", side_effect=lambda c, label, rep: ran.append(label) or record()), \
+                    contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err):
+                code = fast.block(args)
+            written = sorted(p.name for p in (Path(tmp) / "out").glob("pass-*.json"))
+        return code, ran, written, err.getvalue()
+
+    def test_a_block_on_a_host_out_of_its_declared_state_runs_no_case_and_writes_no_pass(self):
+        for state in ({**DECLARED_HOST, "undeclared": ["governor powersave, declared performance"]},
+                      None,  # no state could be read
+                      {"problems": ["hygiene.py failed: x"]}):  # read, but not against the declaration
+            code, ran, written, err = self.block(state)
+            self.assertEqual((code, ran, written), (75, [], []), state)
+            self.assertIn("declared state", err)
+        self.assertIn("governor powersave, declared performance", self.block(
+            {**DECLARED_HOST, "undeclared": ["governor powersave, declared performance"]})[3])
+
+    def test_a_block_on_a_host_in_its_declared_state_runs(self):
+        code, ran, written, _ = self.block(DECLARED_HOST)
+        self.assertEqual(code, 0)
+        self.assertEqual(len(ran), 6)
+        self.assertEqual(len(written), 6)
+
+    def test_a_pass_that_met_the_host_out_of_its_declared_state_is_an_error_in_the_verdict(self):
+        ps = passes()
+        for p in ps:
+            p["report"]["host_state"] = copy.deepcopy(DECLARED_HOST)
+            p["report"]["host_state_finished"] = copy.deepcopy(DECLARED_HOST)
+        self.assertFalse([e for e in run_gate(ps)["errors"] if "declared" in e])
+        # The governor changed during pass 4: its finished state says so.
+        ps[3]["report"]["host_state_finished"]["undeclared"] = ["governor powersave, declared performance"]
+        errors = [e for e in run_gate(ps)["errors"] if "declared state" in e]
+        self.assertEqual(len(errors), 1)
+        self.assertIn("governor powersave, declared performance", errors[0])
+        self.assertIn("4", errors[0])
+
+    def test_a_pass_whose_host_state_was_not_checked_against_its_declaration_is_an_error(self):
+        ps = passes()
+        for p in ps:
+            p["report"]["host_state"] = copy.deepcopy(DECLARED_HOST)
+        del ps[2]["report"]["host_state"]["undeclared"]
+        self.assertTrue(any("not checked against its declaration" in e for e in run_gate(ps)["errors"]))
+
+    def test_host_check_writes_the_state_and_exits_75_out_of_the_declared_state(self):
+        """`fast.py host-check --out FILE`: a lead's own timed job's first step; its record holds the
+        host's state (governor included) and it stops when the host isn't in its declared state."""
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "host-state.json"
+            for state, code in ((DECLARED_HOST, 0), ({**DECLARED_HOST, "undeclared": ["localsearch-3 runs"]}, 75),
+                                (None, 75)):
+                with patch.object(fast, "host_state", return_value=state), \
+                        contextlib.redirect_stderr(io.StringIO()):
+                    self.assertEqual(fast.host_check(argparse.Namespace(out=out)), code, state)
+                self.assertEqual(json.loads(out.read_text(encoding="utf-8")), state)
 
 
 if __name__ == "__main__":
