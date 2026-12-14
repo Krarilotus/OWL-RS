@@ -1319,29 +1319,38 @@ def confirmation_round_errors(parts: list[list[dict]]) -> list[str]:
 
 def sweep_orders(passes: list[dict], candidate: str, baselines: list[str]) -> list[dict]:
     """The gate's named cases beside their rows (fast.py block, GATE_REVERSED): per case, series and baseline, the
-    candidate's value against the baseline's in the block's order and with the case's sweep reversed, each side's
-    value the median of its passes' medians. Medians, no test: no hypothesis, never in the family or the floor. A
-    ratio that holds reversed is the case's; one that follows its place is the sequence's."""
+    candidate against the baseline in the block's order and with the case's sweep reversed, each the median over
+    the blocks where both sides read (a run that failed on one side leaves its block out on both) of the block's
+    ratio, each side's block value the median of its passes' medians there; `blocks`, how many the reversed ratio
+    rests on. Medians, no test: no hypothesis, never in the family or the floor. A ratio that holds reversed is the
+    case's; one that follows its place is the sequence's."""
     named = {r.get("case") for p in passes for r in p["report"].get("beside", []) if r.get("order") == "reversed"}
 
-    def medians(key: str) -> dict:
+    def by_block(key: str) -> dict:
         found: dict = {}
         for p in passes:
             for r in p["report"].get(key, []):
                 if r.get("case") in named and r.get("status") == "ok":
                     for series, values in (r.get("samples") or {}).items():
                         if values := [v for v in values if v is not None]:
-                            found.setdefault((r["case"], series, p["side"]), []).append(statistics.median(values))
-        return {k: statistics.median(v) for k, v in found.items()}
+                            found.setdefault((r["case"], series), {}).setdefault(p["side"], {}).setdefault(
+                                p["report"].get("block"), []).append(statistics.median(values))
+        return {k: {side: {b: statistics.median(v) for b, v in blocks.items()} for side, blocks in sides.items()}
+                for k, sides in found.items()}
 
-    def ratio(values: dict, case: str, series: str, baseline: str) -> float | None:
-        a, b = values.get((case, series, candidate)), values.get((case, series, baseline))
-        return a / b if a is not None and b else None
-    in_sequence, reversed_ = medians("records"), medians("beside")
-    return [{"case": case, "series": series, "baseline": b, "in_sequence": ratio(in_sequence, case, series, b),
-             "reversed": ratio(reversed_, case, series, b)}
-            for case, series, side in sorted(reversed_) if side == candidate
-            for b in baselines if (case, series, b) in reversed_]
+    def ratios(values: dict, baseline: str) -> list[float]:
+        a, b = values.get(candidate, {}), values.get(baseline, {})
+        return [a[k] / b[k] for k in sorted(set(a) & set(b), key=str) if b[k]]
+    in_sequence, reversed_ = by_block("records"), by_block("beside")
+    rows = []
+    for (case, series), sides in sorted(reversed_.items()):
+        for b in baselines:
+            if candidate in sides and b in sides:
+                seq, rev = ratios(in_sequence.get((case, series), {}), b), ratios(sides, b)
+                rows.append({"case": case, "series": series, "baseline": b,
+                             "in_sequence": statistics.median(seq) if seq else None,
+                             "reversed": statistics.median(rev) if rev else None, "blocks": len(rev)})
+    return rows
 
 
 def gate(passes: list[dict], sides: dict[str, str], candidate: str, required: list[str], harness: str,
@@ -1651,10 +1660,10 @@ def render(summary: dict, first: dict | None = None) -> str:
         lines += ["## Beside: the named cases with their sweep reversed (medians, no test, not in the family)", "",
                   "Each row is read in the block's order; the case ran once more per side at the block's end with "
                   "its sweep entries reversed. A ratio that holds reversed is the case's; one that follows the place "
-                  "is the sequence's.", "", "| case | series | against | in sequence | reversed |",
-                  "|---|---|---|---|---|"]
-        lines += [f"| {r['case']} | {r['series']} | {r['baseline']} | {fmt(r['in_sequence'])} | {fmt(r['reversed'])} |"
-                  for r in summary["sweep_orders"]] + [""]
+                  "is the sequence's. Each ratio is the median over the blocks where both sides read.", "",
+                  "| case | series | against | in sequence | reversed | blocks reversed |", "|---|---|---|---|---|---|"]
+        lines += [f"| {r['case']} | {r['series']} | {r['baseline']} | {fmt(r['in_sequence'])} | {fmt(r['reversed'])} | "
+                  f"{r['blocks']} |" for r in summary["sweep_orders"]] + [""]
     if summary.get("host_notes"):
         lines += ["## The host as the passes met it (scripts/hosts/hygiene.py)", ""] + \
                  [f"- {n}" for n in summary["host_notes"]] + [""]
@@ -3417,7 +3426,8 @@ def jobs(candidate: str, harness: str, checkout: str, prefix: str, blocks_per_ro
         fetched = bench_inputs(mine)
         if fetched:
             part_env = {**part_env, "BENCH_INPUTS_REV": fetched[0]["source"]["rev"]}
-        est = plan_minutes(len(revisions), sides, block_cases, measure)
+        est = plan_minutes(len(revisions), sides, block_cases, measure,
+                           [c for c in (reversed_cases or "").split(",") if c])
         if landing:
             part_env["GATE_LANDING"] = "1"
             est["landing"] = True
@@ -3460,13 +3470,16 @@ def jobs(candidate: str, harness: str, checkout: str, prefix: str, blocks_per_ro
     return out
 
 
-def plan_minutes(revisions: int, sides: int, block_cases: list[list[str]], measure: dict | None) -> dict:
+def plan_minutes(revisions: int, sides: int, block_cases: list[list[str]], measure: dict | None,
+                 reversed_cases: list[str] = ()) -> dict:
     """A timed part's minutes: its builds and data (at most BUILD_MIN a revision, shareable), and
     its blocks alone on its host, each every timed side twice over the block's cases (their
-    calibrated seconds a pass, else a minute) plus a pass's own overhead. `guessed`: the cases
-    without a calibration."""
+    calibrated seconds a pass, else a minute) plus a pass's own overhead, and once more over its
+    named cases (`reversed_cases`, fast.py block's reversed runs). `guessed`: the cases without a
+    calibration."""
     guessed = sorted({c for cases in block_cases for c in cases if case_seconds(measure, c) is None})
-    timed = sum(2 * sides * (sum(case_seconds(measure, c) or 60.0 for c in cases) + PASS_OVERHEAD_S) / 60
+    timed = sum((2 * sides * (sum(case_seconds(measure, c) or 60.0 for c in cases) + PASS_OVERHEAD_S)
+                 + sides * sum(case_seconds(measure, c) or 60.0 for c in cases if c in reversed_cases)) / 60
                 for cases in block_cases)
     built = BUILD_MIN * revisions + 10
     return {"build_min": built, "timed_min": round(timed, 1), "total_min": built + timed + 3, "guessed": guessed}
@@ -3635,7 +3648,10 @@ def confirm_job(rounds: list[dict], checkout: str, measure: dict | None = None) 
     k = len(rounds)
     prefix = ctx.get("prefix") or f"rg-{revs['cand'][:8]}"
     name = f"{prefix}-confirm" if k == 1 else f"{prefix}-confirm{k}"
-    seconds = sum(first.get("case_seconds", {}).get(c, {}).get(side, 60) for c in cases for side in revs) * 2
+    named = [c for c in (ctx.get("reversed") or "").split(",") if c]
+    # Each block: every side twice over the cases, and once more over the named ones (fast.py block's reversed runs).
+    seconds = sum(first.get("case_seconds", {}).get(c, {}).get(side, 60) * (3 if c in named else 2)
+                  for c in cases for side in revs)
     gate_ = ["bash", "scripts/release-gate.sh"]
     layouts = int(ctx.get("layouts", 1) or 1)
     # One layout in round 1: this round builds each timed revision's layout 2 there (layout 1 is there from

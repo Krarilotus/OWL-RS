@@ -448,9 +448,10 @@ arises, the same for every side:
   GATE_REVERSED, carried into the confirmation) that each block runs once more per side after
   every row's run, their sweep entries reversed (each entry's cache order kept, so the first
   process stays warm). That run is kept beside the pass's records: it is no row, no hypothesis,
-  enters no comparison, family or floor, and fails no block. The report shows each named
-  series's ratio in sequence and reversed (medians of pass medians): one that holds reversed is
-  the case's, one that follows the place is the sequence's.
+  enters no comparison, family or floor, and fails no block (its time is planned with the part).
+  The report shows each named series's ratio in sequence and reversed, each the median over the
+  blocks where both sides read of the block's ratio, with the number of blocks the reversed one
+  rests on: one that holds reversed is the case's, one that follows the place is the sequence's.
 
 **Trade-offs and exceptions.** [release-tradeoffs.toml](release-tradeoffs.toml) is the only thing
 that accepts what the bar forbids, and only its `approver` adds to it. Each entry carries the approval:
