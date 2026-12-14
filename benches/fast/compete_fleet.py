@@ -30,6 +30,8 @@ STEP = ('set -e; export PATH="$HOME/.local/bin:$HOME/.cargo/bin:$PATH"; rev=$1; 
         'trap "bash scripts/release-gate.sh clean" EXIT; '
         'bash scripts/release-gate.sh build "$rev"; bin=$(. scripts/lib/gate-publish.sh; bin_of "$rev"); '
         'test -x "$bin/release/nrese-server" || { echo "no build of $rev at $bin"; exit 1; }; '
+        # The suite's client, where compete's suite run looks for it (CARGO_TARGET_DIR: the checkout's target).
+        'bash scripts/cargo-guarded.sh build --release --locked --manifest-path benches/nrese-bench-harness/Cargo.toml; '
         'NRESE_TARGET_VOLUME="$bin" NRESE_FAST_RUNTIME=docker QUEUE_RESULTS="$FLEET_OUT/compete" '
         'uv run --no-project python -B benches/fast/fast.py compete --cases "$case" --systems "$systems" --runs "$runs"')
 
