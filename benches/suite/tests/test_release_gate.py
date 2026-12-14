@@ -4543,16 +4543,16 @@ class ReversedSweep(unittest.TestCase):
         self.assertFalse([r for r in written if "beside" in r])
 
     def sided(self, seq, rev, failed=()):
-        """A round's passes (2 blocks) whose ladder reads seq[side][block - 1] in the block's order and
-        rev[side][block - 1] reversed: each a record's median, its samples of uneven counts around it (both series
-        alike). `failed`: the (side, block) whose reversed run failed."""
+        """A round's passes (one block per value) whose ladder reads seq[side][block - 1] in the block's order and
+        rev[side][block - 1] reversed: each a record's median, its samples of uneven counts and skewed around it, so
+        a mean is not it (both series alike). `failed`: the (side, block) whose reversed run failed."""
         def samples(value):
-            return {"--support-sets 4": [value - 10, value, value + 10],
-                    "--support-sets 16": [value * 2 - 1, value * 2 + 1]}
+            return {"--support-sets 4": [value - 10, value, value + 50],
+                    "--support-sets 16": [value * 2 - 1, value * 2, value * 2 + 30, value * 2 + 40, value * 2 + 2]}
 
         def records_of(side, n):
             return [record(case="ladder", samples=samples(seq[side][(n - 1) // 6]))]
-        ps = passes(records_of)
+        ps = passes(records_of, blocks=len(seq["cand"]))
         for p in ps:
             if p["report"]["run"] == 1:
                 side, block = p["side"], p["report"]["block"]
@@ -4562,29 +4562,52 @@ class ReversedSweep(unittest.TestCase):
         return ps
 
     def test_the_report_shows_each_series_in_sequence_and_reversed_and_tests_neither(self):
-        # Spec: each ratio is the median over the blocks where both sides read, of the block's candidate value
-        # against its baseline value (each a median of the side's passes there): a pooled median (1565 / 1250) or
-        # a mean differs from it.
-        seq = {"cand": [2100.0, 2200.0], "base": [1500.0, 1000.0], "main": [1500.0, 1500.0]}
-        rev = {"cand": [1530.0, 1600.0], "base": [1500.0, 1000.0], "main": [1500.0, 1500.0]}
+        # Spec: each ratio is the median over the blocks where both sides read of the block's candidate value
+        # against its baseline value, each a median of the side's passes there and each pass's value its samples'
+        # median. Three blocks of ratios 1.0, 1.1 and 1.6 (in sequence 1.4, 1.5, 2.2): their mean, a pooled median
+        # and the samples' means all differ from it.
+        seq = {"cand": [2100.0, 1650.0, 2200.0], "base": [1500.0, 1100.0, 1000.0], "main": [1500.0] * 3}
+        rev = {"cand": [1500.0, 1210.0, 1600.0], "base": [1500.0, 1100.0, 1000.0], "main": [1500.0] * 3}
         ps = self.sided(seq, rev)
         rows = {(r["series"], r["baseline"]): r for r in run_gate(ps)["sweep_orders"]}
         self.assertEqual(set(rows), {(s, b) for s in ("--support-sets 4", "--support-sets 16") for b in ("base", "main")})
         row = rows[("--support-sets 4", "base")]
         self.assertEqual(row["case"], "ladder")
-        self.assertAlmostEqual(row["in_sequence"], statistics.median([2100 / 1500, 2200 / 1000]))
-        self.assertAlmostEqual(row["reversed"], statistics.median([1530 / 1500, 1600 / 1000]))
-        self.assertEqual(row["blocks"], 2)
+        self.assertAlmostEqual(row["in_sequence"], 1.5)
+        self.assertAlmostEqual(row["reversed"], 1.1)
+        self.assertEqual((row["blocks"], row["unread"]), (3, {}))
         # A reversed run that failed on one side leaves its block out on both: never a candidate's good blocks
         # against a baseline's other ones.
         one = {(r["series"], r["baseline"]): r
-               for r in run_gate(self.sided(seq, rev, failed={("cand", 2)}))["sweep_orders"]}[("--support-sets 4", "base")]
-        self.assertAlmostEqual(one["reversed"], 1530 / 1500)
-        self.assertEqual(one["blocks"], 1)
-        none_ = {(r["series"], r["baseline"]): r
-                 for r in run_gate(self.sided(seq, rev, failed={("cand", 2), ("base", 1)}))["sweep_orders"]}
-        self.assertIsNone(none_[("--support-sets 4", "base")]["reversed"])
-        self.assertEqual(none_[("--support-sets 4", "base")]["blocks"], 0)
+               for r in run_gate(self.sided(seq, rev, failed={("cand", 3)}))["sweep_orders"]}[("--support-sets 4", "base")]
+        self.assertAlmostEqual(one["reversed"], statistics.median([1.0, 1.1]))
+        self.assertEqual((one["blocks"], one["unread"]), (2, {"cand": {"failed": 1}}))
+        # Disjoint blocks, and a side with no reading at all: the row stays, with no ratio, 0 blocks and what failed.
+        for failed, unread in (({("cand", 2), ("cand", 3), ("base", 1)}, {"cand": {"failed": 2}, "base": {"failed": 1}}),
+                               ({("cand", 1), ("cand", 2), ("cand", 3)}, {"cand": {"failed": 3}})):
+            got = {(r["series"], r["baseline"]): r for r in run_gate(self.sided(seq, rev, failed=failed))["sweep_orders"]}
+            self.assertEqual(set(got), set(rows), failed)
+            kept = got[("--support-sets 4", "base")]
+            self.assertIsNone(kept["reversed"], failed)
+            self.assertAlmostEqual(kept["in_sequence"], 1.5)
+            self.assertEqual((kept["blocks"], kept["unread"]), (0, unread), failed)
+            self.assertIn("failed", gate_module.render(run_gate(self.sided(seq, rev, failed=failed))))
+
+    def test_a_named_case_that_was_not_run_reversed_has_its_row(self):
+        # Spec: a named case its block couldn't run reversed (a harness whose catalogue gives it one sweep entry)
+        # keeps its rows, with the reason, never vanishes.
+        ps = passes(lambda side, n: [record(case="solo")])
+        for p in ps:
+            if p["report"]["run"] == 1:
+                p["report"]["beside"] = [{"case": "solo", "status": "not run", "order": "reversed",
+                                          "notes": ["one sweep entry: nothing to reverse"]}]
+        rows = run_gate(ps)["sweep_orders"]
+        self.assertEqual({(r["case"], r["series"], r["baseline"]) for r in rows},
+                         {("solo", s, b) for s in ("q01", "q06") for b in ("base", "main")})
+        # Each row names its own two sides' runs that read nothing.
+        for r in rows:
+            self.assertEqual(r["unread"], {s: {"not run": 2} for s in ("cand", r["baseline"])}, r)
+            self.assertEqual((r["reversed"], r["blocks"]), (None, 0), r)
         # Outside the family: the round's tests are the same with the reversed runs as without them.
         plain = self.sided(seq, rev)
         for p in plain:
@@ -4606,21 +4629,37 @@ class ReversedSweep(unittest.TestCase):
         self.assertAlmostEqual(named["timed_min"] - plain["timed_min"], 3 * 120 / 60)
 
     def test_the_gate_s_jobs_carry_the_named_cases_into_every_round(self):
+        ladder = "support-ladder-256-capped"  # two sweep entries
         with tempfile.TemporaryDirectory() as tmp:
             sized = harness_commit(Path(tmp) / "sized", lubm_size=(6, 4))
-            named = gate_module.jobs(sized, sized, (Path(tmp) / "sized").as_posix(), "rg-test", 2, "shacl-lubm",
-                                     checks=False, reversed_cases="shacl-lubm")["rg-test-timed"]
-            plain = gate_module.jobs(sized, sized, (Path(tmp) / "sized").as_posix(), "rg-test", 2, "shacl-lubm",
-                                     checks=False)["rg-test-timed"]
-        self.assertEqual(named["env"]["GATE_REVERSED"], "shacl-lubm")
+            where = (Path(tmp) / "sized").as_posix()
+            named = gate_module.jobs(sized, sized, where, "rg-test", 2, f"shacl-lubm,{ladder}", checks=False,
+                                     reversed_cases=ladder)["rg-test-timed"]
+            plain = gate_module.jobs(sized, sized, where, "rg-test", 2, f"shacl-lubm,{ladder}", checks=False)["rg-test-timed"]
+            # A case of one sweep entry has nothing to reverse: refused when planned, never charged or run.
+            with self.assertRaisesRegex(SystemExit, "one sweep entry"):
+                gate_module.jobs(sized, sized, where, "rg-test", 2, "shacl-lubm", checks=False, reversed_cases="shacl-lubm")
+        self.assertEqual(named["env"]["GATE_REVERSED"], ladder)
         self.assertNotIn("GATE_REVERSED", plain["env"])
-        # Round 2 runs them too: its job reads them from round 1's context (release-gate.sh report --context).
+        # The part's minutes: each of its blocks runs the ladder once more on each timed side (a minute uncalibrated).
+        blocks_ = int(plain["env"]["GATE_MIN_BLOCKS"])
+        self.assertAlmostEqual(named["_plan"]["timed_min"] - plain["_plan"]["timed_min"], 3 * blocks_)
+        # Round 2 runs them too: its job reads them from round 1's context (release-gate.sh report --context), and
+        # charges the reversed run once per timed side: a main that is base's build runs nothing.
         first = run_gate(passes(slower(1.08)), context={**CONTEXT, "reversed": "lab-olympics"})
+        plain_first = run_gate(passes(slower(1.08)))
+        aliased = copy.deepcopy(first)
+        aliased["baselines"]["main"] = aliased["baselines"]["base"]
+        aliased_plain = copy.deepcopy(plain_first)
+        aliased_plain["baselines"]["main"] = aliased_plain["baselines"]["base"]
         with patch.object(gate_module, "checkout_rev", lambda checkout, cand, harness: harness):
-            job = gate_module.confirm_job([first], "C:/repo")
-            plain_job = gate_module.confirm_job([run_gate(passes(slower(1.08)))], "C:/repo")
+            job, plain_job = gate_module.confirm_job([first], "C:/repo"), gate_module.confirm_job([plain_first], "C:/repo")
+            two, two_plain = gate_module.confirm_job([aliased], "C:/repo"), gate_module.confirm_job([aliased_plain], "C:/repo")
         self.assertEqual(job["env"]["GATE_REVERSED"], "lab-olympics")
         self.assertNotIn("GATE_REVERSED", plain_job["env"])
+        n = int(job["env"]["GATE_MIN_BLOCKS"])
+        self.assertEqual(job["est_min"] - plain_job["est_min"], 3 * n)
+        self.assertEqual(two["est_min"] - two_plain["est_min"], 2 * int(two["env"]["GATE_MIN_BLOCKS"]))
 
 
 if __name__ == "__main__":
