@@ -107,7 +107,7 @@ def main() -> int:
     overlay = hosts.overlay_env()
     for job in made:
         path = args.out / f"{job['id']}.toml"
-        path.write_text(rg.toml_job(hosts.overlay_job(job, overlay)), encoding="utf-8", newline="\n")
+        hosts.evidence_path(path).write_text(rg.toml_job(hosts.overlay_job(job, overlay)), encoding="utf-8", newline="\n")
         print(f"{job['id']}: {job['containers'][0]['memory_gb']} GB, {job['steps'][0][-3]} -> {path}")
     for entry in skipped:
         print(f"not run: {entry}")
