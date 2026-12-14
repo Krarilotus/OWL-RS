@@ -1966,10 +1966,11 @@ def metric_value(case: dict, result: dict):
     """The case's declared metric in this result, in milliseconds (ms_scale())."""
     case = {**case, "metric": timed_metric(case)}
     if case["metric"] == "cold_ms":
-        # With more than one page-cache mode: the sum of each mode's median.
+        # With more than one page-cache mode: the sum of the warm and cold medians. store-cold
+        # has series of its own and stays out, so the headline is comparable across heads.
         total = None
-        for values in cold_series(result).values():
-            if values:
+        for mode, values in cold_series(result).items():
+            if values and mode != "store-cold":
                 total = (total or 0.0) + statistics.median(values)
         return total
     scale = ms_scale(case["metric"])
