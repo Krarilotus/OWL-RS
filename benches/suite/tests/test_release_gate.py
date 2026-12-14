@@ -245,7 +245,8 @@ def report(side, n, records, options=None):
             "instance": {"built": f"/gate/bin-{side}", "inode": n},
             "runtime": "native", "prepared": {"manifest_sha256": "p" * 64, "files": 3, "changed": []},
             "options": options or {"prepared": True, "routes": True, "empty_queries": False},
-            "watch": dict(QUIET)}
+            "watch": dict(QUIET), "host_state": copy.deepcopy(DECLARED_HOST),
+            "host_state_finished": copy.deepcopy(DECLARED_HOST)}
 
 
 # A block's watch as fast.py block records it in every pass (benches/fast/README.md, `watch`).
@@ -2726,6 +2727,10 @@ printf "no linker" > "$d/release/other"; lld_of "$d" 2>/dev/null || echo not-lld
             # Spec (r2, S4): the capability is quiet-watch.py's WATCH_VERSION, not a text in fast.py.
             "a harness whose fast.py names the watch only in a comment: refused, nothing run":
                 (None, {}, None, ["quiet"], (2, 0, 0, 0, None, None), ("old harness", '# with watched("block")')),
+            # Spec: a harness whose blocks don't check the host against its declaration (fast.py's
+            # HOST_DECLARATION) would time a host in any state: refused before anything runs.
+            "a harness from before the declared-host check: refused, nothing run":
+                (None, {}, None, ["quiet"], (2, 0, 0, 0, None, None), ("unchecked harness", 'with watched("block") as watch:')),
         }
         rows = [
             ("fresh, quiet", None, {}, None, ["quiet"], (0, 1, 4, 0, "1:accepted", None)),
@@ -2782,9 +2787,11 @@ esac
                 # git, faked: the revision is a fixed id, its tree a fast.py that watches its blocks
                 # and its quiet-watch.py's version (an older harness's: neither), a worktree those
                 # files; anything else the step asks fails loudly (no repository is touched).
-                old = fault[1] if fault and fault[0] == "old harness" else None
-                tree = {"benches/fast/fast.py": 'with watched("block") as watch:' if old is None else old,
-                        "scripts/lib/quiet-watch.py": "WATCH_VERSION = 2" if old is None else ""}
+                old = fault[1] if fault and fault[0] in ("old harness", "unchecked harness") else None
+                tree = {"benches/fast/fast.py": 'with watched("block") as watch:\nHOST_DECLARATION = 1' if old is None
+                        else old,
+                        "scripts/lib/quiet-watch.py": "WATCH_VERSION = 2" if old is None or fault[0] == "unchecked harness"
+                        else ""}
                 blob = {p: hashlib.sha1(b"blob %d\0%s\n" % (len(s) + 1, s.encode())).hexdigest() for p, s in tree.items()}
                 listed = "; ".join(f"printf '100644 blob {blob[p]}\\t{p}\\0'" for p in tree)
                 written = "; ".join(f"mkdir -p \"${{@: -2:1}}/{p.rpartition('/')[0]}\"; printf '%s\\n' '{s}' > \"${{@: -2:1}}/{p}\""
@@ -4375,6 +4382,51 @@ class DeclaredHost(unittest.TestCase):
                         contextlib.redirect_stderr(io.StringIO()):
                     self.assertEqual(fast.host_check(argparse.Namespace(out=out)), code, state)
                 self.assertEqual(json.loads(out.read_text(encoding="utf-8")), state)
+
+    def test_a_pass_whose_start_or_end_reading_failed_or_is_missing_is_an_error(self):
+        """A native pass is checked at both ends: a reading that failed (hygiene.py's problems only), or
+        none at all, is never taken for a host in its declared state."""
+        for broken in ({"problems": ["hygiene.py failed: x"]}, None):
+            for key in ("host_state", "host_state_finished"):
+                ps = passes()
+                if broken is None:
+                    del ps[4]["report"][key]
+                else:
+                    ps[4]["report"][key] = copy.deepcopy(broken)
+                errors = [e for e in run_gate(ps)["errors"] if "not checked against its declaration" in e]
+                self.assertEqual(len(errors), 1, (broken, key))
+                self.assertIn("5", errors[0])
+
+    def test_the_declaration_is_the_config_in_force_and_an_unresolved_one_is_none(self):
+        """declared_state(): None where this host or its configuration can't be resolved (a job without
+        the overlay), which fails closed; {} only for a configuration that declares neither key."""
+        config = {"since": "2026-10-12", "governor": "performance", "note": "private text"}
+        for found, entry, want in ((None, None, None), (("h", {}), None, None), (("h", {}), {"since": "x"}, {}),
+                                   (("h", {}), config, {"governor": "performance"})):
+            with patch.object(fast.hosts, "current", return_value=found), \
+                    patch.object(fast.hosts, "configuration", return_value=entry):
+                self.assertEqual(fast.declared_state(), want, (found, entry))
+
+    def test_a_host_whose_declaration_is_unresolved_is_not_in_its_declared_state(self):
+        def launched(start, argv, **kwargs):
+            seen.append(argv)
+            return subprocess.CompletedProcess(argv, 0, json.dumps({"problems": []}), "")
+        seen = []
+        with patch.object(fast, "declared_state", return_value=None), patch.object(fast, "on_linux", return_value=True), \
+                patch.object(fast, "RUNTIME", "native"), patch.object(fast, "pinned_cpus", return_value=None), \
+                patch.object(fast.hosts, "launch", launched):
+            state = fast.host_state()
+        self.assertNotIn("--declared", seen[0])
+        self.assertIn("declaration", fast.undeclared_host(state))
+
+    def test_host_check_never_writes_private_evidence_into_the_checkout(self):
+        out = fast.hosts.ROOT / "host-state-of-a-test.json"
+        with patch.dict(os.environ, {"FLEET_HOST": "timed-host"}), \
+                patch.object(fast, "host_state", return_value=DECLARED_HOST), \
+                contextlib.redirect_stderr(io.StringIO()), contextlib.redirect_stdout(io.StringIO()):
+            code = fast.host_check(argparse.Namespace(out=out))
+        self.assertFalse(out.exists())
+        self.assertNotEqual(code, 0)
 
 
 if __name__ == "__main__":
