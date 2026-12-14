@@ -901,6 +901,8 @@ impl Dictionary {
         if id.kind() != TermKind::Triple {
             return None;
         }
+        #[cfg(any(test, all(feature = "witness", debug_assertions)))]
+        crate::witness::add(crate::witness::Site::DictionaryComponents, 1);
         let inner = self.inner.read_recursive();
         if id.payload() >= inner.len() {
             return None;
