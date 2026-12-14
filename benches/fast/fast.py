@@ -400,7 +400,10 @@ def container(kind: str, cap_gb: float, command: list[str], env: dict | None = N
     SCRATCH.mkdir(parents=True, exist_ok=True)
     if runtime() == "native":
         return process(name, cap_gb, command, env, timeout, measured)
-    argv = [*run_args(name, f"{cap_gb}g", cpus()), "--rm", *quiet_label(),
+    memory, declared = f"{cap_gb}g", ns.declared_memory()
+    if not measured and declared and ns._bytes(memory) <= ns._bytes(declared):
+        memory = declared  # an unmeasured container's cap (a generator's) is a ceiling: a job's larger one is kept
+    argv = [*run_args(name, memory, cpus()), "--rm", *quiet_label(),
             "-v", f"{target_mount()}:/target:ro", "-v", f"{data_volume()}:/fast",
             "-v", f"{bench_volume()}:/data:ro", "-v", f"{host_path(ROOT)}:/src:ro",
             "-v", f"{host_path(SCRATCH)}:/out"]
