@@ -568,6 +568,15 @@ class FastPageCache(unittest.TestCase):
         self.assertEqual(observation["cgroup_peak_mib"], 32)
         self.assertEqual(observation["phase_peaks"], {"query": 16})
 
+    def test_the_cold_ms_headline_stays_warm_plus_cold_with_store_cold_beside_it(self):
+        """A case's headline (metric) sums the warm and cold medians only, so it stays comparable
+        with heads before store-cold; store-cold's times are its own series."""
+        runs = [{"open_s": open_s, "queries": [{"name": "q", "first_ms": 1.0, "p50_ms": 0.5}], "_page_cache": mode}
+                for mode, open_s in (("warm", 0.010), ("cold", 0.040), ("store-cold", 0.020))]
+        result = {**runs[-1], "_repeats": runs}
+        self.assertEqual(fast.metric_value({"metric": "cold_ms"}, result), 11.0 + 41.0)
+        self.assertEqual(fast.samples({"metric": "cold_ms"}, result)["store-cold/open"], [20.0])
+
     def test_warm_and_cold_are_series_of_their_own_and_the_metric_sums_their_medians(self):
         runs = [{"open_s": 0.010, "queries": [{"name": "q", "first_ms": 1.0, "p50_ms": 0.5}], "_page_cache": mode}
                 for mode in ("warm", "cold", "warm", "cold", "warm", "cold")]
@@ -710,6 +719,9 @@ class FakeLdd:
         self.out, self.hang, self.returncode = out, hang, 0
 
     def communicate(self, timeout=None):
+        # Every wait on ldd has a deadline: one without would hang the suite on an ldd that hangs.
+        if timeout is None:
+            raise AssertionError("waited on ldd without a deadline")
         if self.hang:
             raise fast.subprocess.TimeoutExpired("ldd", timeout)
         return self.out, ""
