@@ -886,9 +886,12 @@ impl<'a, 's, A: AssertionEvidence + Default> Normaliser<'a, 's, A> {
 
     /// The bottom properties relate nothing: `⊤ ⊑ ∀R.⊥` for the object property (a GCI,
     /// so that a chain reaching it passes R's automaton), `R(x, v) → ⊥` for the data
-    /// property; from each axiom that mentions them, a unit each.
+    /// property; from each axiom that mentions them, a unit each. Without either, no pass.
     fn bottom_properties(&mut self) {
         let builtin = self.ontology.builtin;
+        if builtin.bottom_object.is_none() && builtin.bottom_data.is_none() {
+            return;
+        }
         let ontology = self.ontology;
         for (index, axiom) in ontology.axioms.iter().enumerate() {
             if !self.work(1) {
@@ -1133,8 +1136,13 @@ impl<'a, 's, A: AssertionEvidence + Default> Normaliser<'a, 's, A> {
                 self.key(index, *c, objects, data);
             }
             Axiom::ClassAssertion(c, a) => {
-                let Some(c) = self.nnf(*c) else {
-                    return self.uncounted(index);
+                // A positive atomic class is its own normal form: no walk, no memo entry.
+                let c = match *self.get(*c) {
+                    ClassExpr::Class(_) | ClassExpr::Thing | ClassExpr::Nothing => *c,
+                    _ => match self.nnf(*c) {
+                        Some(c) => c,
+                        None => return self.uncounted(index),
+                    },
                 };
                 let concept = match *self.get(c) {
                     ClassExpr::Class(name) => Concept::Named(name),
