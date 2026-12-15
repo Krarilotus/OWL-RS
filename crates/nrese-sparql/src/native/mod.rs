@@ -63,6 +63,8 @@ mod join_order_tests;
 #[cfg(test)]
 mod lone_pattern_tests;
 #[cfg(test)]
+mod mask_components_tests;
+#[cfg(test)]
 mod optimise_tests;
 #[cfg(test)]
 mod overlap_tests;
@@ -7412,10 +7414,10 @@ struct FilterMask<'a> {
 
 impl FilterMask<'_> {
     /// Whether each row of `rows` passes. Compiled filters read the dictionary under one
-    /// read lock for all the rows ([`Snapshot::with_views`]), not one per row.
+    /// read lock for all the rows ([`Snapshot::with_views_and_components`]), not one per row.
     fn rows(&self, rows: Range<usize>, term: &dyn Fn(u64) -> Option<Term>) -> Vec<bool> {
         let table = &self.solutions.table;
-        self.snapshot.with_views(|view| {
+        self.snapshot.with_views_and_components(|view, components| {
             rows.map(|row| {
                 let decided = self.compiled.map(|fast| {
                     let value = |v: &Variable| {
@@ -7423,7 +7425,7 @@ impl FilterMask<'_> {
                             .column(v)
                             .map_or(UNDEF, |c| table.get(row, c))
                     };
-                    fast.eval(&value, view, self.snapshot, self.evaluator)
+                    fast.eval(&value, view, components, self.snapshot, self.evaluator)
                 });
                 match decided {
                     Some(fast::Tri::True) => true,

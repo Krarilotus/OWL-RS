@@ -28,10 +28,12 @@
 //! cycle with an interner (B-103: `stats` took `inner`, then the indexes, while extensions
 //! take their index, then `inner`). The dictionary's locks come after every lock of the
 //! engine, and no dictionary lock is held while code the dictionary doesn't own runs, except
-//! [`Dictionary::with_views`]' and [`Dictionary::for_each_key`]'s callbacks, which take no
-//! lock but `inner`'s recursive read, and [`Dictionary::intern_all`]'s iterator, run under
+//! [`Dictionary::with_views`]', [`Dictionary::with_views_and_components`]' and
+//! [`Dictionary::for_each_key`]'s callbacks, which take no lock but `inner`'s recursive read,
+//! and [`Dictionary::intern_all`]'s iterator, run under
 //! `inner`'s write lock, which must not use the dictionary at all. A vector search's `accept`
-//! runs with none ([`super::vectors::SearchInput`]).
+//! runs with none ([`super::vectors::SearchInput`]). Parallel work under these locks goes through
+//! [`nrese_exec::slices`], never Rayon.
 
 use std::cell::OnceCell;
 
@@ -365,6 +367,9 @@ pub struct Dictionary {
     derived: Derived,
     /// The deepest a triple term interned from now on may nest ([`Self::triple_depth_limit`]).
     depth_limit: DepthLimit,
+    /// Per-dictionary index-build observation probe (tests only).
+    #[cfg(test)]
+    build_probe: parking_lot::Mutex<Option<std::sync::Arc<super::text::test_support::BuildProbe>>>,
 }
 
 /// [`Dictionary::triple_depth_limit`]: [`nrese_rdf::MAX_TRIPLE_TERM_DEPTH`] until the engine
@@ -901,6 +906,8 @@ impl Dictionary {
         if id.kind() != TermKind::Triple {
             return None;
         }
+        #[cfg(any(test, all(feature = "witness", debug_assertions)))]
+        crate::witness::add(crate::witness::Site::DictionaryComponents, 1);
         let inner = self.inner.read_recursive();
         if id.payload() >= inner.len() {
             return None;
@@ -923,9 +930,9 @@ impl Dictionary {
     /// The text index of the string literals (with `iris`, of the IRIs' local names): from
     /// its file at the first use, then taking in the terms interned since, and with the
     /// stems of `stem` prepared. Takes and lets go of the index's write lock, so the
-    /// caller holds none of the dictionary's.
+    /// caller holds none of the dictionary's. Its parallel work runs through
+    /// [`nrese_exec::slices`] because the caller holds the dictionary's locks.
     pub(crate) fn prepare_text(&self, iris: bool, stem: Option<&str>) {
-        use rayon::prelude::*;
         let (which, slot) = match iris {
             false => (TEXT, &self.text),
             true => (IRI_TEXT, &self.iri_text),
@@ -934,11 +941,22 @@ impl Dictionary {
         if slot.read().covered() < self.len() {
             let mut text = slot.write();
             let inner = self.inner.read();
+            #[cfg(test)]
+            let probe = self.build_probe.lock().clone();
+            #[cfg(test)]
+            let _guard_span = probe.as_ref().and_then(|p| p.enter_guards());
             let end = inner.len();
+            #[cfg(not(test))]
+            let batch = TEXT_BATCH;
+            #[cfg(test)]
+            let batch = probe
+                .as_ref()
+                .and_then(|p| p.batch_size())
+                .unwrap_or(TEXT_BATCH);
             // In batches, each tokenised on every core (TextIndex::extend).
             let mut start = text.covered();
             while start < end {
-                let stop = (start + TEXT_BATCH).min(end);
+                let stop = (start + batch).min(end);
                 match iris {
                     false => {
                         let keys: Vec<(u64, Key<'_>)> = (start..stop)
@@ -952,26 +970,57 @@ impl Dictionary {
                                     _ => None,
                                 })
                                 .collect();
+                        #[cfg(not(test))]
                         text.extend(&documents);
+                        #[cfg(test)]
+                        text.extend_observed(&documents, probe.as_deref());
                     }
                     true => {
-                        // The local names on every core: string work per IRI (25 M in
-                        // DBpedia).
+                        // The local names on scoped lanes beside the caller: string work per IRI
+                        // (25 M in DBpedia).
+                        const IRI_NAME_CHUNK: u64 = 4_096;
                         let inner_ref: &Inner = &inner;
-                        let names: Vec<(u64, String)> = (start..stop)
-                            .into_par_iter()
-                            .filter_map(|index| match view_key(&inner_ref.key(index)) {
-                                TermView::Iri(iri) => {
-                                    Some((index, super::text::local_name_text(iri)?))
+                        #[cfg(test)]
+                        let probe_ref = probe.as_deref();
+                        let mut ranges =
+                            Vec::with_capacity(((stop - start) / IRI_NAME_CHUNK) as usize + 1);
+                        let mut chunk_start = start;
+                        while chunk_start < stop {
+                            let chunk_end = (chunk_start + IRI_NAME_CHUNK).min(stop);
+                            ranges.push((chunk_start, chunk_end));
+                            chunk_start = chunk_end;
+                        }
+                        let lanes = nrese_exec::slices::lanes_for((stop - start) as usize, 1 << 14);
+                        let chunks: Vec<Vec<(u64, String)>> =
+                            nrese_exec::slices::map(&ranges, lanes, |_, &(from, to)| {
+                                #[cfg(test)]
+                                if let Some(probe) = probe_ref {
+                                    probe.on_item(super::text::test_support::Site::IriNames);
                                 }
-                                _ => None,
-                            })
-                            .collect();
-                        let documents: Vec<(u64, &str)> = names
-                            .iter()
-                            .map(|(index, words)| (*index, words.as_str()))
-                            .collect();
+                                // Sized for the whole range, so the chunk never grows.
+                                let mut out = Vec::with_capacity((to - from) as usize);
+                                for index in from..to {
+                                    if let TermView::Iri(iri) = view_key(&inner_ref.key(index))
+                                        && let Some(words) = super::text::local_name_text(iri)
+                                    {
+                                        out.push((index, words));
+                                    }
+                                }
+                                out
+                            });
+                        // The documents borrow the chunks in place, in index order.
+                        let mut documents: Vec<(u64, &str)> =
+                            Vec::with_capacity(chunks.iter().map(Vec::len).sum());
+                        documents.extend(
+                            chunks
+                                .iter()
+                                .flatten()
+                                .map(|(index, words)| (*index, words.as_str())),
+                        );
+                        #[cfg(not(test))]
                         text.extend(&documents);
+                        #[cfg(test)]
+                        text.extend_observed(&documents, probe.as_deref());
                     }
                 }
                 start = stop;
@@ -1525,6 +1574,21 @@ impl Dictionary {
         limit: u64,
         f: impl for<'v> FnOnce(&'v dyn Fn(TermId) -> Option<TermView<'v>>) -> R,
     ) -> R {
+        self.with_views_and_components(limit, |view, _| f(view))
+    }
+
+    /// Calls `f` with a lookup of entry views and a lookup of triple-term component ids below
+    /// `limit`, both under one read lock: for compiled filters that read strings and triple-term
+    /// parts over many rows without re-locking per row. `f` obeys the same rules as
+    /// [`Self::with_views`]: it may decode, not intern, search or take any other lock.
+    pub fn with_views_and_components<R>(
+        &self,
+        limit: u64,
+        f: impl for<'v> FnOnce(
+            &'v dyn Fn(TermId) -> Option<TermView<'v>>,
+            &'v dyn Fn(TermId) -> Option<[TermId; 3]>,
+        ) -> R,
+    ) -> R {
         let inner = self.inner.read();
         let len = inner.len().min(limit);
         // Keys decoded from a compressed base stay here while their views are out.
@@ -1539,7 +1603,13 @@ impl Dictionary {
                 })
             })
         };
-        f(&view)
+        let components = |id: TermId| {
+            if id.kind() != TermKind::Triple || id.payload() >= len {
+                return None;
+            }
+            stored_triple_ids(&inner, id.payload())
+        };
+        f(&view, &components)
     }
 
     /// Interns all four components of `quad`. Only the engine's writer calls this.
@@ -2717,6 +2787,10 @@ mod reader_search;
 #[cfg(test)]
 #[path = "dictionary_lock_tests.rs"]
 mod lock_order_tests;
+
+#[cfg(test)]
+#[path = "dictionary_index_build_tests.rs"]
+mod index_build_tests;
 
 #[cfg(test)]
 /// A budget that refuses nothing, for vector searches whose memory a test doesn't check.

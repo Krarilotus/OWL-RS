@@ -147,9 +147,9 @@ impl<'c, 'k> Parts<'c, 'k> {
     ) -> Result<Self, BudgetExceeded> {
         let mut parts = Self::new(count, operator, cancelled);
         if let Some(beside) = parts.beside.take() {
-            // An `Arc`'s allocation: its two counts and the budget.
+            // An `Arc`'s allocation: its two counts and the budget, with any alignment padding.
             let mut held = Reservation::new(&**operator);
-            held.charge(size_of::<Budget>() + 2 * size_of::<usize>())?;
+            held.charge(crate::budget::arc_bytes::<Budget>())?;
             parts.shared = Some((Arc::new(beside), held));
         }
         Ok(parts)

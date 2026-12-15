@@ -676,6 +676,9 @@ guards() {
   if printf '%s\n' "${files[@]}" | grep -qE '^(crates/nrese-(server/src/|store/src/mutation/)|scripts/(check|check-effect)\.sh$)'; then
     step "effectful work" bash scripts/check-effect.sh
   fi
+  if printf '%s\n' "${files[@]}" | grep -qE '^"?(crates/nrese-(engine|exec|vector)/src/|scripts/check-lock-span\.py$)'; then
+    step "lock span" python scripts/check-lock-span.py
+  fi
   if printf '%s\n' "${files[@]}" | grep -qE '(^|/)Cargo\.(toml|lock)$'; then
     step locks bash scripts/check-locks.sh
     # No test-only feature in a product build (scripts/check-features.sh, DUR-4).
