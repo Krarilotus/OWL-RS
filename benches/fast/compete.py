@@ -214,7 +214,11 @@ def suite_run(case: dict, semantics: str, systems: list[str], runs: int, stamp: 
     log = out.with_suffix(".log")
     out.parent.mkdir(parents=True, exist_ok=True)
     with open(fast.hosts.evidence_path(log), "w", encoding="utf-8") as f, fast.quiet_slot(f"compete {tier} {track}".strip()):
-        fast.hosts.launch(subprocess.run, command, stdout=f, stderr=subprocess.STDOUT, environ=env, cwd=fast.ROOT)
+        # The slot's token exists only now: the suite's driver labels its containers with it (ns.run_args), and
+        # the slot's watcher pauses any of the job's containers without it.
+        token = {"NRESE_QUIET_TOKEN": fast.ENV["NRESE_QUIET_TOKEN"]} if fast.ENV.get("NRESE_QUIET_TOKEN") else {}
+        fast.hosts.launch(subprocess.run, command, stdout=f, stderr=subprocess.STDOUT, environ={**env, **token},
+                          cwd=fast.ROOT)
     path = out / "results.csv"
     if not path.exists():
         print(f"  no results; see {log}")
