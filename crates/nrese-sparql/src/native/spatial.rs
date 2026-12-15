@@ -1657,15 +1657,16 @@ impl Context<'_> {
     /// allocation and the index's are charged to the part before they are made (the first
     /// through the request, until the part exists to hold it).
     fn build_spatial_index(&self) -> Result<Arc<SpatialIndex>, BudgetExceeded> {
-        let shared = |size: usize| 2 * size_of::<usize>() + size;
-        let part = shared(size_of::<Budget>());
+        let part = nrese_exec::budget::arc_bytes::<Budget>();
         self.memory.charge(part)?;
         let budget = Arc::new(self.memory.part());
         let charged = budget.charge(part);
         self.memory.release(part);
         charged?;
         let mut index = SpatialIndex::build(&self.snapshot, self.model, &budget)?;
-        index._held.charge(shared(size_of::<SpatialIndex>()))?;
+        index
+            ._held
+            .charge(nrese_exec::budget::arc_bytes::<SpatialIndex>())?;
         Ok(Arc::new(index))
     }
 
