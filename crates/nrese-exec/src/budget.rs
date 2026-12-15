@@ -464,24 +464,34 @@ mod seam {
     }
 }
 
+/// The block an `Arc<T>` allocates: std's `ArcInner` (two counts, then `T`; `repr(C)`
+/// there too), including any alignment padding before `T`.
+#[repr(C)]
+struct ArcBlock<T>(AtomicUsize, AtomicUsize, T);
+
+/// The bytes an `Arc<T>` allocates: two reference counts and `T` with any alignment padding
+/// between them.
+pub const fn arc_bytes<T>() -> usize {
+    size_of::<ArcBlock<T>>()
+}
+
+/// Memory accounting for one request or one part of a request.
+///
+/// The counters written by every charge (`used`, `peak`, `ahead`, `credit`) sit together on one
+/// 128-byte block of their own (`Line`, see its doc for the measurement), apart from the fields
+/// read by every charge (`limit`, `parent`, `credit_cap`, `refused`, `optional`, `credits`,
+/// `beside`).
 #[derive(Debug)]
 pub struct Budget {
     limit: usize,
-    used: AtomicUsize,
-    peak: AtomicUsize,
+    /// Counters written by charges and refills (`used`, `peak`, `ahead`, `credit`), on 128 bytes
+    /// of their own ([`Line`]), apart from the fields charges only read.
+    hot: Line<Hot>,
     /// A charge failed here or above.
     refused: AtomicBool,
     parent: Option<Parent>,
-    /// The spare this budget's [`Grant`]s hold ([`Self::ahead`]). Changed only when a grant
-    /// refills, gives back or ends, never per item.
-    ahead: AtomicUsize,
     /// A refusal above is recorded here only ([`Envelope::optional_part`]).
     optional: bool,
-    /// An envelope's credit at the server's budget ([`Envelope::new`]): bytes charged there,
-    /// for this budget's next charges, not yet charged here. Reserved when taken, so what
-    /// all budgets hold at the server never exceeds its limit; returned when this budget
-    /// ends, however it ends.
-    credit: AtomicUsize,
     /// The most credit this budget keeps ([`credit_cap`]), found at its first charge at the
     /// server; [`CREDIT_UNSET`] before, and for a budget without credit ([`Self::credits`]).
     credit_cap: AtomicUsize,
@@ -491,6 +501,21 @@ pub struct Budget {
     /// those charges and releases and by a refusal of this budget's own limit, so that a
     /// refusal is judged by what `used` held of them then ([`BudgetExceeded::for_held`]).
     beside: Mutex<usize>,
+}
+
+/// Counters a [`Budget`]'s charges and refills write, held on one 128-byte block ([`Line`]).
+#[derive(Debug)]
+struct Hot {
+    used: AtomicUsize,
+    peak: AtomicUsize,
+    /// The spare this budget's [`Grant`]s hold ([`Budget::ahead`]). Changed only when a grant
+    /// refills, gives back or ends, never per item.
+    ahead: AtomicUsize,
+    /// An envelope's credit at the server's budget ([`Envelope::new`]): bytes charged there,
+    /// for this budget's next charges, not yet charged here. Reserved when taken, so what
+    /// all budgets hold at the server never exceeds its limit; returned when this budget
+    /// ends, however it ends.
+    credit: AtomicUsize,
 }
 
 /// [`Budget::credit_cap`] before it is found.
@@ -685,13 +710,15 @@ impl Budget {
     pub fn new(limit_bytes: usize) -> Self {
         Self {
             limit: limit_bytes,
-            used: AtomicUsize::new(0),
-            peak: AtomicUsize::new(0),
+            hot: Line(Hot {
+                used: AtomicUsize::new(0),
+                peak: AtomicUsize::new(0),
+                ahead: AtomicUsize::new(0),
+                credit: AtomicUsize::new(0),
+            }),
             refused: AtomicBool::new(false),
             parent: None,
-            ahead: AtomicUsize::new(0),
             optional: false,
-            credit: AtomicUsize::new(0),
             credit_cap: AtomicUsize::new(CREDIT_UNSET),
             credits: false,
             beside: Mutex::default(),
@@ -769,7 +796,7 @@ impl Budget {
         self.take_own(bytes, record)?;
         let above = self.take_above(bytes, record);
         if above.is_err() {
-            self.used.fetch_sub(bytes, Ordering::Relaxed);
+            self.hot.used.fetch_sub(bytes, Ordering::Relaxed);
         }
         above
     }
@@ -779,7 +806,7 @@ impl Budget {
     fn take_own(&self, bytes: usize, record: bool) -> Result<(), BudgetExceeded> {
         #[cfg(test)]
         calls::count();
-        let mut used = self.used.load(Ordering::Relaxed);
+        let mut used = self.hot.used.load(Ordering::Relaxed);
         loop {
             let Some(next) = used.checked_add(bytes).filter(|&next| next <= self.limit) else {
                 let mut for_held = false;
@@ -788,7 +815,7 @@ impl Budget {
                     // which `used` then holds exactly: the refusal is judged by what it held
                     // then. Holding was its cause only where these bytes had room without it.
                     let held = self.beside.lock().unwrap_or_else(PoisonError::into_inner);
-                    let now = self.used.load(Ordering::Relaxed);
+                    let now = self.hot.used.load(Ordering::Relaxed);
                     if now != used {
                         used = now;
                         continue;
@@ -808,12 +835,14 @@ impl Budget {
                     ..self.exceeded(bytes, used)
                 });
             };
-            match self
-                .used
-                .compare_exchange_weak(used, next, Ordering::Relaxed, Ordering::Relaxed)
-            {
+            match self.hot.used.compare_exchange_weak(
+                used,
+                next,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
                 Ok(_) => {
-                    self.peak.fetch_max(next, Ordering::Relaxed);
+                    self.hot.peak.fetch_max(next, Ordering::Relaxed);
                     return Ok(());
                 }
                 Err(actual) => used = actual,
@@ -898,17 +927,19 @@ impl Budget {
     pub(crate) fn try_take(&self, bytes: usize) -> bool {
         #[cfg(test)]
         calls::count();
-        let mut used = self.used.load(Ordering::Relaxed);
+        let mut used = self.hot.used.load(Ordering::Relaxed);
         loop {
             let Some(next) = used.checked_add(bytes).filter(|&next| next <= self.limit) else {
                 return false;
             };
-            match self
-                .used
-                .compare_exchange_weak(used, next, Ordering::Relaxed, Ordering::Relaxed)
-            {
+            match self.hot.used.compare_exchange_weak(
+                used,
+                next,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
                 Ok(_) => {
-                    self.peak.fetch_max(next, Ordering::Relaxed);
+                    self.hot.peak.fetch_max(next, Ordering::Relaxed);
                     break;
                 }
                 Err(actual) => used = actual,
@@ -920,7 +951,7 @@ impl Budget {
             None => true,
         };
         if !above {
-            self.used.fetch_sub(bytes, Ordering::Relaxed);
+            self.hot.used.fetch_sub(bytes, Ordering::Relaxed);
         }
         above
     }
@@ -931,7 +962,7 @@ impl Budget {
     pub(crate) fn take_up_to(&self, wanted: usize) -> usize {
         #[cfg(test)]
         calls::count();
-        let take = take_half_of_room(&self.used, &self.peak, self.limit, wanted);
+        let take = take_half_of_room(&self.hot.used, &self.hot.peak, self.limit, wanted);
         if take == 0 {
             return 0;
         }
@@ -940,7 +971,7 @@ impl Budget {
             None => take,
         };
         if got < take {
-            self.used.fetch_sub(take - got, Ordering::Relaxed);
+            self.hot.used.fetch_sub(take - got, Ordering::Relaxed);
         }
         got
     }
@@ -1008,7 +1039,7 @@ impl Budget {
         #[cfg(test)]
         calls::count();
         let bytes = bytes.min(self.used());
-        self.used.fetch_sub(bytes, Ordering::Relaxed);
+        self.hot.used.fetch_sub(bytes, Ordering::Relaxed);
         bytes
     }
 
@@ -1071,9 +1102,9 @@ impl Budget {
             CREDIT_UNSET => 0,
             cap => cap,
         };
-        let mut credit = self.credit.fetch_add(bytes, Ordering::SeqCst) + bytes;
+        let mut credit = self.hot.credit.fetch_add(bytes, Ordering::SeqCst) + bytes;
         while credit > cap {
-            match self.credit.compare_exchange_weak(
+            match self.hot.credit.compare_exchange_weak(
                 credit,
                 cap,
                 Ordering::Relaxed,
@@ -1093,13 +1124,13 @@ impl Budget {
 
     /// Up to `wanted` bytes taken from this budget's credit: what was taken.
     fn take_credit(&self, wanted: usize) -> usize {
-        let mut credit = self.credit.load(Ordering::Relaxed);
+        let mut credit = self.hot.credit.load(Ordering::Relaxed);
         loop {
             let take = credit.min(wanted);
             if take == 0 {
                 return 0;
             }
-            match self.credit.compare_exchange_weak(
+            match self.hot.credit.compare_exchange_weak(
                 credit,
                 credit - take,
                 Ordering::Relaxed,
@@ -1123,7 +1154,7 @@ impl Budget {
 
     /// This budget's credit at the server's budget, unused: charged there, not here.
     fn credit(&self) -> usize {
-        self.credit.load(Ordering::Relaxed)
+        self.hot.credit.load(Ordering::Relaxed)
     }
 
     /// Its credit returned to the server's budget: when it ends, and at a refusal, so that
@@ -1133,7 +1164,7 @@ impl Budget {
     /// anew.
     pub fn return_credit(&self) {
         if let Some(Parent::Server(shared)) = &self.parent {
-            let credit = self.credit.swap(0, Ordering::SeqCst);
+            let credit = self.hot.credit.swap(0, Ordering::SeqCst);
             if credit > 0 {
                 shared.release(credit);
             }
@@ -1170,19 +1201,19 @@ impl Budget {
     }
 
     pub fn used(&self) -> usize {
-        self.used.load(Ordering::Relaxed)
+        self.hot.used.load(Ordering::Relaxed)
     }
 
     /// The spare this budget's live [`Grant`]s hold, charged here and above beyond their
     /// items: at most this (it follows each grant's refills, give-backs and end, not its
     /// items, so items drawn from a spare since leave it higher), 0 once they have ended.
     pub fn ahead(&self) -> usize {
-        self.ahead.load(Ordering::Relaxed)
+        self.hot.ahead.load(Ordering::Relaxed)
     }
 
     /// The highest amount in use at any time.
     pub fn peak(&self) -> usize {
-        self.peak.load(Ordering::Relaxed)
+        self.hot.peak.load(Ordering::Relaxed)
     }
 
     /// Whether the rest is the server's and not the request's own (for the error message).
@@ -1509,10 +1540,12 @@ impl<B: Deref<Target = Budget>> Grant<B> {
         self.spare = spare;
         if spare > self.counted {
             self.budget
+                .hot
                 .ahead
                 .fetch_add(spare - self.counted, Ordering::Relaxed);
         } else if spare < self.counted {
             self.budget
+                .hot
                 .ahead
                 .fetch_sub(self.counted - spare, Ordering::Relaxed);
         }
@@ -3741,10 +3774,10 @@ mod tests {
 
         let check = |label: &str, budget: &Budget| {
             let mut hot = std::collections::BTreeSet::new();
-            hot.extend(block_indices(&budget.used));
-            hot.extend(block_indices(&budget.peak));
-            hot.extend(block_indices(&budget.ahead));
-            let credit_word: &AtomicUsize = &budget.credit;
+            hot.extend(block_indices(&budget.hot.used));
+            hot.extend(block_indices(&budget.hot.peak));
+            hot.extend(block_indices(&budget.hot.ahead));
+            let credit_word: &AtomicUsize = &budget.hot.credit;
             hot.extend(block_indices(credit_word));
 
             let mut cold = std::collections::BTreeSet::new();
