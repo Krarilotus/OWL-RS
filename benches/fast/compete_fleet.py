@@ -1,7 +1,7 @@
 """Comparison jobs on the fleet: `fast.py compete` on named cases beside their comparators, each job timing the
 release gate's build of a named NRESE revision (NRESE_TARGET_VOLUME).
 
-    compete_fleet.py --cases A,B --nrese REV --host HOST --out DIR [--systems S,T] [--runs 3] [--cpus 8]
+    compete_fleet.py --cases A,B --nrese REV --out DIR [--host HOST] [--systems S,T] [--runs 3] [--cpus 8]
                      [--start-within MIN] [--est-min MIN]
 
 One job per case and kind of comparator (the suite's stores, the DL kit's reasoners, Nemo's own program): every
@@ -56,7 +56,7 @@ def memory_gb(case: dict, of: str) -> int:
     return {"suite": max(cap, 8), "dl": max(cap, compete.DL_MEMORY_GB), "nemo": cap}[of]
 
 
-def jobs(cases: list[dict], nrese: str, *, runs: int, cpus: int, start_within_min: int, host: str, harness: str,
+def jobs(cases: list[dict], nrese: str, *, runs: int, cpus: int, start_within_min: int, host: str | None, harness: str,
          systems: set[str] | None, est_min: int = 60) -> tuple[list[dict], list[str]]:
     """The jobs for `cases` on NRESE revision `nrese`, and what no job runs ("CASE system:semantics")."""
     out, skipped = [], []
@@ -79,9 +79,9 @@ def jobs(cases: list[dict], nrese: str, *, runs: int, cpus: int, start_within_mi
                 "env": {"GATE_NAME": job_id, "CARGO_BUILD_JOBS": str(cpus), "COMPETE_KIND": of,
                         "NRESE_SUITE_MEMORY_GB": str(memory), "NRESE_SUITE_CPUS": str(cpus), "DOCKER_CPUS": str(cpus)},
                 "steps": [["bash", "-c", STEP, "compete-job", nrese, case["name"], ",".join(names), str(runs), of]],
-                "requires": {"hosts": [host], "os": "linux", "roles": rg.TIMING_ROLES, "cores": cpus,
-                             "ram_gb": cpus + memory, "has": ["docker"]},
-                "pin_reason": "the host that holds the comparators' pinned images",
+                "requires": {**({"hosts": [host]} if host else {}), "os": "linux", "roles": rg.TIMING_ROLES,
+                             "cores": cpus, "ram_gb": cpus + memory, "has": ["docker"]},
+                **({"pin_reason": "the host named for these comparisons"} if host else {}),
                 "inputs": [{"name": "checkout", "source": {"git": str(fast.ROOT), "rev": harness}}],
             })
     return out, skipped
@@ -91,7 +91,7 @@ def main() -> int:
     p = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     p.add_argument("--cases", required=True)
     p.add_argument("--nrese", required=True, help="the NRESE revision to time")
-    p.add_argument("--host", required=True)
+    p.add_argument("--host", help="one host for every job; omitted, the fleet places each job (its systems together)")
     p.add_argument("--out", required=True, type=Path)
     p.add_argument("--systems", help="only these comparators")
     p.add_argument("--runs", type=int, default=3, help="independent process runs (PROTOCOL: 3 for a check)")

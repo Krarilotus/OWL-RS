@@ -67,6 +67,13 @@ class CompeteJobs(unittest.TestCase):
             self.assertEqual((job["purpose"], job["start_deadline_min"], job["requires"]["hosts"]),
                              ("background", 90, ["lab"]))
 
+    def test_without_a_host_the_fleet_places_each_job_its_systems_together(self):
+        # A job is the unit of like with like: wherever the fleet puts it, all its systems share that host.
+        for job in made(host=None)[0]:
+            self.assertNotIn("hosts", job["requires"])
+            self.assertNotIn("pin_reason", job)
+            self.assertEqual(len(job["steps"]), 1)
+
     def test_systems_narrow_the_comparators(self):
         jobs, _ = made(systems={"hermit"})
         self.assertEqual([job["env"]["COMPETE_KIND"] for job in jobs], ["dl"])
