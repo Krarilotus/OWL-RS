@@ -60,10 +60,6 @@ def jobs(cases: list[dict], nrese: str, *, runs: int, cpus: int, start_within_mi
          systems: set[str] | None, est_min: int = 60) -> tuple[list[dict], list[str]]:
     """The jobs for `cases` on NRESE revision `nrese`, and what no job runs ("CASE system:semantics")."""
     out, skipped = [], []
-    # The job checks out the harness and builds `nrese` there: a revision the harness's history lacks comes as its
-    # own git input, as a gate's sides do.
-    inputs = [{"name": "checkout", "source": {"git": str(fast.ROOT), "rev": harness}},
-              *rg.side_inputs(str(fast.ROOT), harness, [nrese])]
     for case in cases:
         kinds: dict[str, list[str]] = {}
         for system, semantics in compete.comparators(case, systems):
@@ -86,9 +82,22 @@ def jobs(cases: list[dict], nrese: str, *, runs: int, cpus: int, start_within_mi
                 "requires": {**({"hosts": [host]} if host else {}), "os": "linux", "roles": rg.TIMING_ROLES,
                              "cores": cpus, "ram_gb": cpus + memory, "has": ["docker"]},
                 **({"pin_reason": "the host named for these comparisons"} if host else {}),
-                "inputs": [dict(i) for i in inputs],
+                # One git input, the checkout (the fleet stages no other, F150): `nrese` must be in its history.
+                "inputs": [{"name": "checkout", "source": {"git": str(fast.ROOT), "rev": harness}}],
             })
     return out, skipped
+
+
+def git_rev(name: str) -> str:
+    return subprocess.run(["git", "-C", str(fast.ROOT), "rev-parse", name], capture_output=True, text=True,
+                          check=True).stdout.strip()
+
+
+def held(nrese: str, harness: str) -> bool:
+    """Whether the harness's history holds `nrese`: the job's one checkout is the harness, and its build of `nrese`
+    (release-gate.sh build) finds only what that history holds."""
+    return subprocess.run(["git", "-C", str(fast.ROOT), "merge-base", "--is-ancestor", nrese, harness],
+                          capture_output=True, text=True, timeout=60).returncode == 0
 
 
 def main() -> int:
@@ -104,10 +113,12 @@ def main() -> int:
     p.add_argument("--est-min", type=int, default=60)
     args = p.parse_args()
     cases = fast.select(fast.load_cases(), args)
-    rev = lambda name: subprocess.run(["git", "-C", str(fast.ROOT), "rev-parse", name], capture_output=True,
-                                      text=True, check=True).stdout.strip()
-    made, skipped = jobs(cases, rev(args.nrese), runs=args.runs, cpus=args.cpus, start_within_min=args.start_within,
-                         host=args.host, harness=rev("HEAD"),
+    nrese, harness = git_rev(args.nrese), git_rev("HEAD")
+    if not held(nrese, harness):
+        raise SystemExit(f"{nrese[:8]} is not in the history of this checkout ({harness[:8]}), the jobs' one input: "
+                         "merge it in first")
+    made, skipped = jobs(cases, nrese, runs=args.runs, cpus=args.cpus, start_within_min=args.start_within,
+                         host=args.host, harness=harness,
                          systems=set(args.systems.split(",")) if args.systems else None, est_min=args.est_min)
     args.out.mkdir(parents=True, exist_ok=True)
     overlay = hosts.overlay_env()
