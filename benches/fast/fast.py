@@ -202,8 +202,10 @@ def files(script: str) -> subprocess.CompletedProcess:
 def run_args(name: str | None = None, memory: str | None = None, cpus: str | None = None) -> list[str]:
     """`docker run` for every container fast.py and compete.py start: the suite's one launcher (ns.run_args).
     In a fleet job declaring its containers, each carries the job's label and the declared memory and CPUs,
-    and a container asking another size is refused before it starts (the fleet would stop the step at it)."""
-    return ns.run_args(ROOT, OWNER, name, memory, cpus=cpus)
+    and a container asking another size is refused before it starts (the fleet would stop the step at it).
+    Under fast's quiet slot (its token in ENV), each is the measurement's own."""
+    token = {"NRESE_QUIET_TOKEN": ENV["NRESE_QUIET_TOKEN"]} if ENV.get("NRESE_QUIET_TOKEN") else {}
+    return ns.run_args(ROOT, OWNER, name, memory, environ={**os.environ, **token}, cpus=cpus)
 
 
 def cpus() -> str | None:
@@ -223,14 +225,9 @@ def capped(gb: float) -> float:
     return min(gb, float(limit)) if limit else gb
 
 
-def quiet_label() -> list[str]:
-    """The quiet slot's token as a container label: the measurement's own containers."""
-    token = ENV.get("NRESE_QUIET_TOKEN") or os.environ.get("NRESE_QUIET_TOKEN")
-    labels = ["--label", f"nrese.quiet={token}"] if token else []
-    # A queue job's containers: its host's guard stops them with the job (the measurement queue before the fleet).
-    if os.environ.get("QUEUE_JOB"):
-        labels += ["--label", f"nrese.queue={os.environ['QUEUE_JOB']}"]
-    return labels
+def queue_label() -> list[str]:
+    """A queue job's containers: its host's guard stops them with the job (the measurement queue before the fleet)."""
+    return ["--label", f"nrese.queue={os.environ['QUEUE_JOB']}"] if os.environ.get("QUEUE_JOB") else []
 
 
 @contextlib.contextmanager
@@ -403,7 +400,7 @@ def container(kind: str, cap_gb: float, command: list[str], env: dict | None = N
     memory, declared = f"{cap_gb}g", ns.declared_memory()
     if not measured and declared and ns._bytes(memory) <= ns._bytes(declared):
         memory = declared  # an unmeasured container's cap (a generator's) is a ceiling: a job's larger one is kept
-    argv = [*run_args(name, memory, cpus()), "--rm", *quiet_label(),
+    argv = [*run_args(name, memory, cpus()), "--rm", *queue_label(),
             "-v", f"{target_mount()}:/target:ro", "-v", f"{data_volume()}:/fast",
             "-v", f"{bench_volume()}:/data:ro", "-v", f"{host_path(ROOT)}:/src:ro",
             "-v", f"{host_path(SCRATCH)}:/out"]
