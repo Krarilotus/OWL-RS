@@ -45,6 +45,13 @@ class FastLaunchOwner(unittest.TestCase):
             self.assertEqual(len(runs), 1)
             self.assert_declared(runs[0])
 
+    def test_under_fast_s_quiet_slot_its_helpers_and_measured_containers_carry_the_token_once(self):
+        # fast.quiet_slot keeps the token in fast.ENV; the slot's watcher pauses a job's container without it.
+        with patch.dict(fast.ENV, {"NRESE_QUIET_TOKEN": "tok-2"}):
+            for call in (lambda: fast.files("true"), lambda: fast.container("case", 8, ["true"])):
+                runs = started(call, DECLARED)
+                self.assertEqual(runs[0].count("nrese.quiet=tok-2"), 1, runs[0])
+
     def test_a_container_asking_another_memory_is_refused_before_it_starts(self):
         # The watcher would stop the whole step at it; refused here, nothing runs.
         with self.assertRaises(ValueError):
