@@ -60,6 +60,10 @@ def jobs(cases: list[dict], nrese: str, *, runs: int, cpus: int, start_within_mi
          systems: set[str] | None, est_min: int = 60) -> tuple[list[dict], list[str]]:
     """The jobs for `cases` on NRESE revision `nrese`, and what no job runs ("CASE system:semantics")."""
     out, skipped = [], []
+    # The job checks out the harness and builds `nrese` there: a revision the harness's history lacks comes as its
+    # own git input, as a gate's sides do.
+    inputs = [{"name": "checkout", "source": {"git": str(fast.ROOT), "rev": harness}},
+              *rg.side_inputs(str(fast.ROOT), harness, [nrese])]
     for case in cases:
         kinds: dict[str, list[str]] = {}
         for system, semantics in compete.comparators(case, systems):
@@ -82,7 +86,7 @@ def jobs(cases: list[dict], nrese: str, *, runs: int, cpus: int, start_within_mi
                 "requires": {**({"hosts": [host]} if host else {}), "os": "linux", "roles": rg.TIMING_ROLES,
                              "cores": cpus, "ram_gb": cpus + memory, "has": ["docker"]},
                 **({"pin_reason": "the host named for these comparisons"} if host else {}),
-                "inputs": [{"name": "checkout", "source": {"git": str(fast.ROOT), "rev": harness}}],
+                "inputs": [dict(i) for i in inputs],
             })
     return out, skipped
 
