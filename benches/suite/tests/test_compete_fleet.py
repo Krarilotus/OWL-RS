@@ -56,6 +56,18 @@ class CompeteJobs(unittest.TestCase):
             # The suite times through its own client, built before compete runs (compete passes --skip-build).
             self.assertLess(job_argv[2].index("benches/nrese-bench-harness/Cargo.toml"), job_argv[2].index("fast.py compete"))
 
+    def test_a_named_build_outside_the_harness_history_comes_as_an_input_its_build_finds(self):
+        # The job checks out the harness; release-gate.sh build REV needs REV's objects there. A revision the
+        # harness's history doesn't hold (a release head on another line) comes as its own git input
+        # (release_gate.side_inputs), as a gate's sides do.
+        side = [{"name": f"side-{REV[:8]}", "source": {"git": "repo", "rev": REV}}]
+        with patch.object(compete_fleet.rg, "side_inputs", return_value=side) as sides:
+            jobs, _ = made()
+        sides.assert_called_with(str(fast.ROOT), "b" * 40, [REV])
+        for job in jobs:
+            self.assertEqual(job["inputs"][0], {"name": "checkout", "source": {"git": str(fast.ROOT), "rev": "b" * 40}})
+            self.assertEqual(job["inputs"][1:], side)
+
     def test_what_these_jobs_cannot_run_is_listed_not_run(self):
         # A licensed store needs its licence; a rewritten query set's printer asks its own memory.
         jobs, skipped = made()
