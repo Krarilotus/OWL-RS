@@ -3718,6 +3718,68 @@ mod tests {
         }
     }
 
+    /// Every counter a budget's charges write (`used`, `peak`, `ahead`, `credit`) lies in
+    /// 128-byte blocks that hold none of the words charges only read (`limit`, `parent`,
+    /// `credit_cap`, `refused`, `optional`, `credits`, `beside`). Because
+    /// `align_of::<Budget>() >= 128`, this holds for every allocation address, whether on the
+    /// stack or inside an `Arc`.
+    #[test]
+    fn charges_write_counters_on_blocks_no_read_word_shares() {
+        println!(
+            "Budget layout: size={} align={}",
+            size_of::<Budget>(),
+            align_of::<Budget>()
+        );
+
+        // The 128-byte block indices covered by `[addr, addr + size_of_val)`.
+        fn block_indices<T>(field: &T) -> std::collections::BTreeSet<usize> {
+            let start = std::ptr::from_ref(field).addr();
+            let end = start + size_of_val(field);
+            assert!(start < end, "non-empty field");
+            (start / 128..=(end - 1) / 128).collect()
+        }
+
+        let check = |label: &str, budget: &Budget| {
+            let mut hot = std::collections::BTreeSet::new();
+            hot.extend(block_indices(&budget.used));
+            hot.extend(block_indices(&budget.peak));
+            hot.extend(block_indices(&budget.ahead));
+            let credit_word: &AtomicUsize = &budget.credit;
+            hot.extend(block_indices(credit_word));
+
+            let mut cold = std::collections::BTreeSet::new();
+            cold.extend(block_indices(&budget.limit));
+            cold.extend(block_indices(&budget.parent));
+            cold.extend(block_indices(&budget.credit_cap));
+            cold.extend(block_indices(&budget.refused));
+            cold.extend(block_indices(&budget.optional));
+            cold.extend(block_indices(&budget.credits));
+            cold.extend(block_indices(&budget.beside));
+
+            assert!(
+                hot.is_disjoint(&cold),
+                "{label}: hot blocks {hot:?} share a 128-byte block with cold fields {cold:?}"
+            );
+            assert_eq!(
+                std::ptr::from_ref(budget).addr() % 128,
+                0,
+                "{label}: Budget address is 128-byte aligned"
+            );
+        };
+
+        let on_stack = Budget::new(1 << 20);
+        check("value", &on_stack);
+
+        let in_arc = Arc::new(Budget::new(1 << 20));
+        check("Arc<Budget>", &in_arc);
+
+        assert!(
+            align_of::<Budget>() >= 128,
+            "Budget alignment {} is under 128 bytes",
+            align_of::<Budget>()
+        );
+    }
+
     /// Workers of one request that all find its credit empty take a new one at once: what
     /// they add settles at most at the cap, the rest returned to the server.
     #[test]
