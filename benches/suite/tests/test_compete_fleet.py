@@ -56,17 +56,20 @@ class CompeteJobs(unittest.TestCase):
             # The suite times through its own client, built before compete runs (compete passes --skip-build).
             self.assertLess(job_argv[2].index("benches/nrese-bench-harness/Cargo.toml"), job_argv[2].index("fast.py compete"))
 
-    def test_a_named_build_outside_the_harness_history_comes_as_an_input_its_build_finds(self):
-        # The job checks out the harness; release-gate.sh build REV needs REV's objects there. A revision the
-        # harness's history doesn't hold (a release head on another line) comes as its own git input
-        # (release_gate.side_inputs), as a gate's sides do.
-        side = [{"name": f"side-{REV[:8]}", "source": {"git": "repo", "rev": REV}}]
-        with patch.object(compete_fleet.rg, "side_inputs", return_value=side) as sides:
-            jobs, _ = made()
-        sides.assert_called_with(str(fast.ROOT), "b" * 40, [REV])
-        for job in jobs:
-            self.assertEqual(job["inputs"][0], {"name": "checkout", "source": {"git": str(fast.ROOT), "rev": "b" * 40}})
-            self.assertEqual(job["inputs"][1:], side)
+    def test_a_job_takes_one_git_input_its_checkout(self):
+        # The fleet stages one git input per job, its checkout (F150): a second would never be staged.
+        for job in made()[0]:
+            self.assertEqual(job["inputs"], [{"name": "checkout", "source": {"git": str(fast.ROOT), "rev": "b" * 40}}])
+
+    def test_a_named_build_is_held_only_when_the_harness_history_holds_it(self):
+        # release-gate.sh build REV runs in the job's checkout of the harness: a revision its history lacks (a
+        # release head on another line) is never found there, so no job is written for it (merge it in first).
+        head = compete_fleet.git_rev("HEAD")
+        parent = compete_fleet.git_rev("HEAD~1")
+        self.assertTrue(compete_fleet.held(parent, head))
+        self.assertTrue(compete_fleet.held(head, head))
+        self.assertFalse(compete_fleet.held(head, parent))
+        self.assertFalse(compete_fleet.held("0" * 40, head))
 
     def test_what_these_jobs_cannot_run_is_listed_not_run(self):
         # A licensed store needs its licence; a rewritten query set's printer asks its own memory.
