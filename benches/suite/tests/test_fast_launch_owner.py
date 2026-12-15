@@ -4,6 +4,7 @@ one launcher (suitekit/ns.py run_args), so it carries the job's label and the de
 Spec: fleet Spec 9, as tests/test_launch_owner.py reads it: a container made during a declared job's step needs a
 declared container of its own, matched by its memory (and its CPUs, where declared); one without stops the step.
 A comparison job on a shared host runs `fast.py compete`, whose helpers and measured containers are all its own."""
+import contextlib
 import os
 import sys
 import tempfile
@@ -51,6 +52,33 @@ class FastLaunchOwner(unittest.TestCase):
             for call in (lambda: fast.files("true"), lambda: fast.container("case", 8, ["true"])):
                 runs = started(call, DECLARED)
                 self.assertEqual(runs[0].count("nrese.quiet=tok-2"), 1, runs[0])
+
+    def test_the_suite_compete_runs_under_the_slot_gets_the_slots_token(self):
+        # The suite's driver starts its systems' containers through ns.run_args, which reads the token from its own
+        # environment. Without it, the slot's watcher pauses them and every load times out.
+        import compete
+
+        @contextlib.contextmanager
+        def slot(what):
+            fast.ENV["NRESE_QUIET_TOKEN"] = "tok-3"
+            try:
+                yield {}
+            finally:
+                fast.ENV.pop("NRESE_QUIET_TOKEN", None)
+
+        seen = {}
+
+        def launch(start, command, *, environ=None, **kwargs):
+            seen.update(environ)
+            raise RuntimeError("stop: the suite is not run")
+
+        case = {"name": "open-first-query", "cap_gb": 4}
+        with tempfile.TemporaryDirectory() as tmp, patch.object(compete, "results_home", return_value=Path(tmp)), \
+                patch.object(fast, "quiet_slot", slot), patch.object(fast.hosts, "launch", launch), \
+                patch.object(fast.hosts, "evidence_path", side_effect=lambda p: p):
+            with self.assertRaises(RuntimeError):
+                compete.suite_run(case, "plain", ["oxigraph"], 1, "stamp")
+        self.assertEqual(seen.get("NRESE_QUIET_TOKEN"), "tok-3")
 
     def test_a_container_asking_another_memory_is_refused_before_it_starts(self):
         # The watcher would stop the whole step at it; refused here, nothing runs.
