@@ -477,15 +477,16 @@ pub const fn arc_bytes<T>() -> usize {
 
 /// Memory accounting for one request or one part of a request.
 ///
-/// The counters written by every charge (`used`, `peak`, `ahead`, `credit`) sit together on one
-/// 128-byte block of their own (`Line`, see its doc for the measurement), apart from the fields
-/// read by every charge (`limit`, `parent`, `credit_cap`, `refused`, `optional`, `credits`,
-/// `beside`).
+/// The counters that charges, releases and grants write in their normal course (`used`, `peak`,
+/// `ahead`, `credit`) sit together on one 128-byte block of their own (`Line`, see its doc for
+/// the measurement). The other fields are set once or written only on a refusal, a first charge
+/// at the server or output held beside the work, and charges mostly read them; they lie apart
+/// from that block, whatever address the budget gets.
 #[derive(Debug)]
 pub struct Budget {
     limit: usize,
     /// Counters written by charges and refills (`used`, `peak`, `ahead`, `credit`), on 128 bytes
-    /// of their own ([`Line`]), apart from the fields charges only read.
+    /// of their own ([`Line`]), apart from the fields charges mostly read.
     hot: Line<Hot>,
     /// A charge failed here or above.
     refused: AtomicBool,
@@ -3773,21 +3774,39 @@ mod tests {
         }
 
         let check = |label: &str, budget: &Budget| {
+            // Every field named, none left to `..`: a field added later fails to compile here
+            // until it is placed among the counters or the read words.
+            let Budget {
+                limit,
+                parent,
+                credit_cap,
+                refused,
+                optional,
+                credits,
+                beside,
+                hot: counters,
+            } = budget;
+            let Hot {
+                used,
+                peak,
+                ahead,
+                credit,
+            } = &**counters;
+
             let mut hot = std::collections::BTreeSet::new();
-            hot.extend(block_indices(&budget.hot.used));
-            hot.extend(block_indices(&budget.hot.peak));
-            hot.extend(block_indices(&budget.hot.ahead));
-            let credit_word: &AtomicUsize = &budget.hot.credit;
-            hot.extend(block_indices(credit_word));
+            hot.extend(block_indices(used));
+            hot.extend(block_indices(peak));
+            hot.extend(block_indices(ahead));
+            hot.extend(block_indices(credit));
 
             let mut cold = std::collections::BTreeSet::new();
-            cold.extend(block_indices(&budget.limit));
-            cold.extend(block_indices(&budget.parent));
-            cold.extend(block_indices(&budget.credit_cap));
-            cold.extend(block_indices(&budget.refused));
-            cold.extend(block_indices(&budget.optional));
-            cold.extend(block_indices(&budget.credits));
-            cold.extend(block_indices(&budget.beside));
+            cold.extend(block_indices(limit));
+            cold.extend(block_indices(parent));
+            cold.extend(block_indices(credit_cap));
+            cold.extend(block_indices(refused));
+            cold.extend(block_indices(optional));
+            cold.extend(block_indices(credits));
+            cold.extend(block_indices(beside));
 
             assert!(
                 hot.is_disjoint(&cold),
