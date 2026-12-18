@@ -290,6 +290,124 @@ fn a_cancelled_check_times_out() {
     assert_eq!(outcome.terminal_status, DraftStatus::Timeout, "{outcome:?}");
 }
 
+/// Qualified number restrictions met exactly: every `A` has at least `n` R-successors in
+/// `B = B1 ⊔ B2` (disjoint), at most `n/2` in each; `individuals` instances of `A`. Consistent,
+/// and a classification that takes the tableau's work, while the OWL 2 RL rules find little.
+fn exact_numbers(n: u32, individuals: u32) -> String {
+    let owl = |name: &str| format!("<http://www.w3.org/2002/07/owl#{name}>");
+    let count = |k: u32| format!("\"{k}\"^^<http://www.w3.org/2001/XMLSchema#nonNegativeInteger>");
+    let (r, a, b, b1, b2) = (ex("R"), ex("A"), ex("B"), ex("B1"), ex("B2"));
+    let mut text = format!(
+        "{r} {RDF_TYPE} {property} .\n\
+         _:least {RDF_TYPE} {restriction} .\n_:least {on} {r} .\n\
+         _:least {min} {n_} .\n_:least {class} {b} .\n{a} {SUBCLASS} _:least .\n\
+         {b} {union} _:u0 .\n_:u0 {first} {b1} .\n_:u0 {rest} _:u1 .\n\
+         _:u1 {first} {b2} .\n_:u1 {rest} {nil} .\n{b1} {disjoint} {b2} .\n",
+        property = owl("ObjectProperty"),
+        restriction = owl("Restriction"),
+        on = owl("onProperty"),
+        min = owl("minQualifiedCardinality"),
+        n_ = count(n),
+        class = owl("onClass"),
+        union = owl("unionOf"),
+        first = "<http://www.w3.org/1999/02/22-rdf-syntax-ns#first>",
+        rest = "<http://www.w3.org/1999/02/22-rdf-syntax-ns#rest>",
+        nil = "<http://www.w3.org/1999/02/22-rdf-syntax-ns#nil>",
+        disjoint = owl("disjointWith"),
+    );
+    for (id, member) in [("most1", &b1), ("most2", &b2)] {
+        text.push_str(&format!(
+            "_:{id} {RDF_TYPE} {restriction} .\n_:{id} {on} {r} .\n_:{id} {max} {half} .\n\
+             _:{id} {class} {member} .\n{a} {SUBCLASS} _:{id} .\n",
+            restriction = owl("Restriction"),
+            on = owl("onProperty"),
+            max = owl("maxQualifiedCardinality"),
+            half = count(n / 2),
+            class = owl("onClass"),
+        ));
+    }
+    for i in 0..individuals {
+        text.push_str(&format!("{} {RDF_TYPE} {a} .\n", ex(&format!("x{i}"))));
+    }
+    text
+}
+
+/// Spec (a draft check answers within its request's `max_seconds`; a check past it is a
+/// timeout): a reasoning check whose limit has passed by the time it classifies gives its
+/// classification that limit, so the classification stops at it and says why, and the check
+/// answers Timeout, not a completed answer.
+#[test]
+fn a_reasoning_check_classifies_within_its_requests_time() {
+    let disjoint = "<http://www.w3.org/2002/07/owl#disjointWith>";
+    let schema = format!(
+        "{a} {disjoint} {b} .\n{c} {SUBCLASS} {a} .\n{c} {SUBCLASS} {b} .\n",
+        a = ex("A"),
+        b = ex("B"),
+        c = ex("C"),
+    );
+    let outcome = run_draft_check(
+        DraftOperation::Reasoning,
+        &DraftInputs {
+            data: Some(format!("{} {RDF_TYPE} {} .\n", ex("x"), ex("A"))),
+            schema: Some(schema),
+            ..DraftInputs::default()
+        },
+        &DraftLimits {
+            max_seconds: 1e-9,
+            ..LIMITS
+        },
+        &CancellationToken::new(),
+        None,
+    );
+    assert_eq!(outcome.terminal_status, DraftStatus::Timeout, "{outcome:?}");
+    assert!(
+        outcome
+            .unsupported
+            .iter()
+            .any(|why| why.starts_with("owl2-dl classification: ")),
+        "the classification's own reason for stopping: {outcome:?}"
+    );
+}
+
+/// Spec (a draft check's work stops when its request is cancelled, as a query's and a SHACL
+/// validation's do): a reasoning check cancelled while it classifies an ontology whose
+/// classification takes the tableau's work answers Timeout soon after, not when the
+/// classification would have ended.
+#[test]
+fn a_reasoning_check_cancelled_while_it_classifies_stops() {
+    let cancellation = CancellationToken::new();
+    let inputs = DraftInputs {
+        data: Some(exact_numbers(40, 200)),
+        ..DraftInputs::default()
+    };
+    let limits = DraftLimits {
+        max_seconds: 3600.0,
+        ..LIMITS
+    };
+    let outcome = std::thread::scope(|scope| {
+        let check = scope.spawn(|| {
+            run_draft_check(
+                DraftOperation::Reasoning,
+                &inputs,
+                &limits,
+                &cancellation,
+                None,
+            )
+        });
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        cancellation.cancel();
+        let cancelled = std::time::Instant::now();
+        let outcome = check.join().expect("the check ends");
+        (outcome, cancelled.elapsed())
+    });
+    let (outcome, after) = outcome;
+    assert_eq!(outcome.terminal_status, DraftStatus::Timeout, "{outcome:?}");
+    assert!(
+        after < std::time::Duration::from_secs(10),
+        "the check ended {after:?} after its cancellation"
+    );
+}
+
 #[test]
 fn pinned_input_hashes_must_match_their_inputs() {
     use nrese_store::input_hash_mismatch;
