@@ -33,6 +33,9 @@ from .compare import CROSS_SYSTEM_KIND, bootstrap_ratio, thin
 from .schema import read
 
 THRESHOLD, MIN_MS = 0.10, 2.0
+# A rule engine's materialisation, timed beside the queries: a key no query's id can be (a query
+# file named reason.rq is the query `reason`).
+REASON = "(reason)"
 
 
 def number(text) -> float | None:
@@ -77,11 +80,12 @@ def side(rows: list[dict], cache: str) -> dict:
             if r["status"] == "ok" and ms is not None and str(r["repeat"]) not in ("0", ""):
                 out["runs"][r["run"]].setdefault(r["item"], []).append(ms)
         elif r["task"] == "reason":
-            # A rule engine's materialisation: one timed item per run, as the engine reports it.
-            out["status"]["reason"].add(r["status"])
+            # A rule engine's materialisation: one timed item per run, as the engine reports it, under a
+            # key no query's id can be.
+            out["status"][REASON].add(r["status"])
             ms = number(r["ms"])
             if r["status"] == "ok" and ms is not None:
-                out["runs"][r["run"]].setdefault("reason", []).append(ms)
+                out["runs"][r["run"]].setdefault(REASON, []).append(ms)
         elif r["task"] == "count" and r["item"]:
             # A derived relation's count against the known one: a check, never timed.
             out["checks"][r["item"]].add(r["status"])
@@ -138,39 +142,44 @@ def versus(directory: Path, home_turfs: dict[str, str] | None = None) -> list[di
         case, _, semantics = tier.partition("~")
         name = case if workload == "fast" else f"{workload} {tier}"
         both = sorted(set(nrese["status"]) & set(other["status"]))
-        problems, checked, recorded = [], False, bool(verdicts)
+        problems, checked, recorded, bad = [], False, bool(verdicts), set()
         for who, s, own in (("nrese", nrese, ours), (system, other, mine)):
             for q in both:
+                if q == REASON:
+                    continue  # a rule engine's materialisation: checked by its relation counts below
                 # Its answer in the regime of each row of it (the driver runs a system in one).
                 found = {verdicts.of(workload, tier, r["regime"], q, who)
                          for r in own if r["task"] == "query" and r["item"] == q}
-                # In a batch that recorded answers, a query of a scope it recorded none for, on either
-                # side, is unchecked and never timed: other cases' verdicts don't check it (D16-1635). A
-                # run that recorded no answers at all is timed by its counts, as before (PR #56, alike in
-                # compare and compete). `reason` is checked by its relation counts below.
-                if recorded and q != "reason" and (not found or None in found):
-                    problems.append(f"{q} unchecked: no verdict captured ({who})")
-                    continue
-                checked = checked or q != "reason"
-                untimed = sorted(v for v in found if not answer_timed(v))
+                known = found - {None}
+                checked = checked or bool(known)
+                untimed = sorted(v for v in known if not answer_timed(v))
                 if untimed:
                     problems.append(f"{q} {'/'.join(untimed)} ({who})")
+                    bad.add(q)
                 elif s["status"][q] != {"ok"}:
                     problems.append(f"{q} {'/'.join(sorted(s['status'][q] - {'ok'}))} ({who})")
+                    bad.add(q)
+                # In a batch that recorded answers, a query in a regime or scope it recorded none for, on
+                # either side, is unchecked and never timed: other cases' verdicts don't check it
+                # (D16-1635). A run that recorded no answers at all is timed by its counts, as before
+                # (PR #56, alike in compare and compete).
+                if recorded and (not found or None in found):
+                    problems.append(f"{q} unchecked: no verdict captured ({who})")
+                    bad.add(q)
             # Answers before time: a rule engine whose counts failed their check isn't timed.
             failed = sorted(c for c, statuses in s["checks"].items() if statuses != {"ok"})
             for c in failed:
                 problems.append(f"{c} {'/'.join(sorted(s['checks'][c] - {'ok'}))} ({who})")
-            if failed and "reason" in both:
+            if failed and REASON in both:
                 problems.append(f"reason unchecked ({who})")
-        bad = {p.split()[0] for p in problems}
+                bad.add(REASON)
         timed = [q for q in both if q not in bad]
         verdict, time = judge(nrese, other, timed)
         entry = {"case": name, "semantics": semantics or "-", "system": system, "run": directory.name,
                  "home_turf": (home_turfs or {}).get(case, ""), "publish": other["publish"],
                  "answers": "ok" if not problems else "; ".join(problems[:6]) + (" ..." if len(problems) > 6 else ""),
                  "checked": ("counts only" if not recorded else "answers.json" if checked
-                             else "relation counts" if both == ["reason"] else "none: no verdict captured"),
+                             else "relation counts" if both == [REASON] else "none: no verdict captured"),
                  "timed": f"{len(timed)}/{len(both)}", "verdict": verdict, **({"time": time} if time else {})}
         load = ratio(nrese["load"], other["load"])
         if load is not None:

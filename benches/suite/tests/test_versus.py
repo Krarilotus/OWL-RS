@@ -60,12 +60,16 @@ class Versus(unittest.TestCase):
         batch has some, was timed on answer counts alone and read as checked by answers.json. (A
         query missing from a recorded case is `missing`, untimed already; a run that recorded no
         answers at all is timed by its counts: test_summary.OneVerdictPerQuery, PR #56.)"""
-        times = {"nrese": {"q1": 10, "q2": 20}, "qlever": {"q1": 40, "q2": 80}}
-        for kept, timed, checked, verdict, problem in (
-                ({"q1"}, "1/2", "answers.json", "win", "q2 missing"),  # q2 left out of a recorded case
-                (set(), "0/2", "none: no verdict captured", "no-verdict",  # verdicts of another case only
-                 "q2 unchecked: no verdict captured")):
-            with self.subTest(kept=sorted(kept)), tempfile.TemporaryDirectory() as tmp:
+        plain = {"nrese": {"q1": 10, "q2": 20}, "qlever": {"q1": 40, "q2": 80}}
+        # Query ids a problem's text once split wrongly ("q 1"), and a query file named reason.rq,
+        # which is a query, not a rule engine's materialisation.
+        odd = {"nrese": {"q 1": 10, "reason": 20}, "qlever": {"q 1": 40, "reason": 80}}
+        for times, kept, timed, checked, verdict, problem in (
+                (plain, {"q1"}, "1/2", "answers.json", "win", "q2 missing"),  # q2 left out of a recorded case
+                (plain, set(), "0/2", "none: no verdict captured", "no-verdict",  # another case's verdicts only
+                 "q2 unchecked: no verdict captured"),
+                (odd, set(), "0/2", "none: no verdict captured", "no-verdict", "reason unchecked: no verdict captured")):
+            with self.subTest(queries=sorted(times["nrese"]), kept=sorted(kept)), tempfile.TemporaryDirectory() as tmp:
                 run(Path(tmp), times)
                 answers = Path(tmp) / "answers.json"
                 every = json.loads(answers.read_text(encoding="utf-8"))["verdicts"]
