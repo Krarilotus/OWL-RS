@@ -27,6 +27,8 @@ mod properties;
 pub mod ql;
 pub mod rules;
 pub mod scope;
+#[cfg(test)]
+pub(crate) mod test_table;
 pub mod typing;
 mod universal;
 mod unsupported;
