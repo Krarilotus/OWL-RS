@@ -23,7 +23,7 @@ BEGIN {
     allow["http/rest_repositories.rs|let created = tokio::task::spawn_blocking(move || catalog.repositories().create(&id, settings))"] = "v1.6 GraphDB repository creation"
     allow["http/api_v1.rs|let file = tokio::task::spawn_blocking(move || {"] = "v1.6 import upload staging"
     allow["http/api_v1.rs|tokio::task::spawn_blocking(move || {"] = "v1.6 async import"
-    allow["http/cache_api.rs|let pinning = tokio::task::spawn_blocking(move || store.pin_query(&name, &request, &token));"] = "v1.6 cache pin"
+    allow["http/cache_api.rs|let pinned = super::blocking::within("] = "v1.6 cache pin"
     allow["replication.rs|let applied = tokio::task::spawn_blocking(move || {"] = "v1.6 replication apply"
     allow["replication.rs|let (dir, manifest) = tokio::task::spawn_blocking(move || {"] = "v1.6 replication image staging"
     allow["state.rs|let principal = tokio::task::spawn_blocking(login)"] = "v1.6 login"
@@ -107,7 +107,7 @@ BEGIN {
     allow["http/api_v1.rs|let (settings, reasoning) = changing.patch_repository_settings(publication, edit)?;"] = "settings patch through effect::untracked"
     allow["http/api_v1.rs|changing.patch_repository_settings(publication, |current| {"] = "rules removal through effect::untracked"
     allow["http/cache_api.rs|state.store().clear_query_cache();"] = "v1.6 cache clear"
-    allow["http/cache_api.rs|let pinning = tokio::task::spawn_blocking(move || store.pin_query(&name, &request, &token));"] = "v1.6 cache pin"
+    allow["http/cache_api.rs|move || store.pin_query(&name, &request, &token),"] = "v1.6 cache pin"
     allow["http/cache_api.rs|match state.store().unpin_query(&name) {"] = "v1.6 cache unpin"
 }
 {
