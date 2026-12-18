@@ -21,9 +21,7 @@
 //!   verdict. A reasoning check that ends in a timeout reports there what left its
 //!   classification incomplete, where the classification got that far.
 //!
-//! The caller enforces the time limit and owns the cancellation token. The store also
-//! bounds a reasoning check's classification by `max_seconds` and answers a timeout where
-//! the check took longer.
+//! The time limit and who enforces it: [`DraftLimits::max_seconds`].
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, Instant};
@@ -109,6 +107,9 @@ pub struct DraftInputs {
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DraftLimits {
+    /// The check's time limit in seconds, advisory: the caller enforces it and owns the
+    /// cancellation token. SHACL and query checks don't read it. A reasoning check also
+    /// uses it to bound its classification, and answers Timeout past it.
     pub max_seconds: f64,
     pub max_results: u64,
     pub max_triples: u64,
