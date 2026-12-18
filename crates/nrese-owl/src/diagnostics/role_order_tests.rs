@@ -494,9 +494,11 @@ fn the_sroiq_reading_reports_what_the_printed_one_admits() {
         ),
     ];
     for (name, axioms) in reported {
+        let reading = ontology(axioms.clone());
         let found = checked(axioms).0;
         assert!(
-            found.is_some_and(|(lower, upper)| lower == upper),
+            found.is_some_and(|(lower, upper)| lower == upper
+                && sroiq_below_itself(&reading, lower)),
             "{name}: {found:?}"
         );
     }
@@ -657,7 +659,10 @@ fn reference_hierarchy(ontology: &ReadView) -> HashMap<ObjProp, Vec<ObjProp>> {
 ///   every element;
 /// - ≺ must be a strict order with `S ≺ R` iff `Inv(S) ≺ R`: the least relation holding the
 ///   pairs, closed under that and transitivity, must be irreflexive.
-fn sroiq_irregular(ontology: &ReadView) -> bool {
+///
+/// Each role's representative (the least of its class), and the representatives that least
+/// relation holds below themselves: none where the hierarchy is regular.
+fn sroiq_reference(ontology: &ReadView) -> (HashMap<ObjProp, ObjProp>, BTreeSet<ObjProp>) {
     let top = ontology.builtin.top_object.map(ObjProp::Named);
     let hierarchy = reference_hierarchy(ontology);
     let reaches = |from: ObjProp, to: ObjProp| {
@@ -740,17 +745,35 @@ fn sroiq_irregular(ontology: &ReadView) -> bool {
         let before = order.len();
         order.extend(next);
         if order.len() == before {
-            return order.iter().any(|(a, b)| a == b);
+            let below = order
+                .iter()
+                .filter(|(a, b)| a == b)
+                .map(|&(a, _)| a)
+                .collect();
+            return (one_role, below);
         }
     }
 }
 
-/// Whether the check agrees with [`reference`] (§11.2 as printed) and [`sroiq_irregular`]
+/// Whether the role hierarchy is irregular by SROIQ ([`sroiq_reference`]).
+fn sroiq_irregular(ontology: &ReadView) -> bool {
+    !sroiq_reference(ontology).1.is_empty()
+}
+
+/// Whether SROIQ's order ([`sroiq_reference`]) holds the role of `x` below itself, as a
+/// reported `(x, x)` must (the QL admission disputes x).
+fn sroiq_below_itself(ontology: &ReadView, x: ObjProp) -> bool {
+    let (role, below) = sroiq_reference(ontology);
+    below.contains(&role.get(&x).copied().unwrap_or(x))
+}
+
+/// Whether the check agrees with [`reference`] (§11.2 as printed) and [`sroiq_reference`]
 /// (SROIQ) on `axioms`. Where the printed reading forbids the order: the same decision;
 /// against the hierarchy, the same pair; where the order is reflexive, a property the
 /// reference's order holds below itself (where the reference returns at its scan, before any
 /// pair, that order is its order with the scanned chain's upper held below itself). Where only
-/// SROIQ forbids it: a property reported below itself. Where neither does: nothing reported.
+/// SROIQ forbids it: `(x, x)` for an x whose role SROIQ's order holds below itself. Where
+/// neither does: nothing reported.
 fn agrees(axioms: Vec<Axiom>) -> Result<(), String> {
     let ontology = ontology(axioms);
     let (old, pairs) = reference(&ontology, true);
@@ -758,7 +781,7 @@ fn agrees(axioms: Vec<Axiom>) -> Result<(), String> {
     match (old, new) {
         (None, None) if !sroiq_irregular(&ontology) => Ok(()),
         (None, None) => Err("irregular by SROIQ, not reported".to_owned()),
-        (None, Some((x, y))) if x == y && sroiq_irregular(&ontology) => Ok(()),
+        (None, Some((x, y))) if x == y && sroiq_below_itself(&ontology, x) => Ok(()),
         (None, Some(new)) => Err(format!(
             "SROIQ irregular: {}; check {new:?}",
             sroiq_irregular(&ontology)
