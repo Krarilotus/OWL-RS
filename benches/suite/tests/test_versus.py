@@ -54,6 +54,30 @@ class Versus(unittest.TestCase):
         self.assertEqual(found["qlever"]["home_turf"], "qlever")
         self.assertEqual(found["qlever"]["load"], 0.5)
 
+    def test_an_answer_with_no_verdict_captured_is_never_timed(self):
+        """versus.py's spec: "only queries both answered right are timed"; an answer nobody checked
+        is `unchecked`. D16-1635: a case with no verdict captured, while another case of the same
+        batch has some, was timed on answer counts alone and read as checked by answers.json. (A
+        query missing from a recorded case is `missing`, untimed already; a run that recorded no
+        answers at all is timed by its counts: test_summary.OneVerdictPerQuery, PR #56.)"""
+        times = {"nrese": {"q1": 10, "q2": 20}, "qlever": {"q1": 40, "q2": 80}}
+        for kept, timed, checked, verdict, problem in (
+                ({"q1"}, "1/2", "answers.json", "win", "q2 missing"),  # q2 left out of a recorded case
+                (set(), "0/2", "none: no verdict captured", "no-verdict",  # verdicts of another case only
+                 "q2 unchecked: no verdict captured")):
+            with self.subTest(kept=sorted(kept)), tempfile.TemporaryDirectory() as tmp:
+                run(Path(tmp), times)
+                answers = Path(tmp) / "answers.json"
+                every = json.loads(answers.read_text(encoding="utf-8"))["verdicts"]
+                other_case = [{**v, "tier": "d~plain"} for v in every]
+                answers.write_text(json.dumps({"verdicts": [v for v in every if v["query"][:-3] in kept] + other_case}),
+                                   encoding="utf-8")
+                found = {e["system"]: e for e in versus.versus(Path(tmp), {"c": "qlever"})}["qlever"]
+                self.assertEqual(found["timed"], timed)
+                self.assertEqual(found["checked"], checked)
+                self.assertEqual(found["verdict"], verdict)
+                self.assertIn(problem, found["answers"])
+
     def test_a_wrong_answer_is_never_timed(self):
         found = self.entries({"nrese": {"q1": 10, "q2": 20}, "qlever": {"q1": 40, "q2": 1}},
                              wrong=(("q2", "qlever"),))

@@ -11,7 +11,8 @@ An entry, per case (or workload tier) and comparator:
 | Field | Meaning |
 |---|---|
 | `case`, `semantics`, `system`, `run`, `home_turf` | what ran, under what, against whom, in which run (a track is a run of its own); whose home turf the case is |
-| `answers` | the comparator's answers against the references: `ok`, or what is wrong, missing or `unchecked` (no reference answered) and whose (NRESE's own answers are judged alike); only queries both answered right are timed |
+| `answers` | the comparator's answers against the references: `ok`, or what is wrong, missing or `unchecked` (no reference answered, or no verdict captured for the query) and whose (NRESE's own answers are judged alike); only queries both answered right are timed |
+| `checked` | per case: `answers.json` where its queries have captured verdicts; in a batch that recorded answers, `none: no verdict captured` where the case has none, so nothing of it is timed; `relation counts` for a rule engine's `reason` alone; `counts only` for a run that recorded no answers at all (timed by its counts, as compare and compete do) |
 | `timed` | queries both answered right and completely, of those both ran; for a rule engine, `reason` (its materialisation), timed only where its relation counts (`count:REL`) passed their checks |
 | `time` | NRESE / comparator: the sum of the timed queries' medians, its 95 % bootstrap interval |
 | `verdict` | `win` (NRESE faster beyond max(10 %, spread) and 2 ms, the interval below 1), `loss` (the other way round), `tie`, or `no-verdict` (nothing timed both answered right) |
@@ -137,12 +138,20 @@ def versus(directory: Path, home_turfs: dict[str, str] | None = None) -> list[di
         case, _, semantics = tier.partition("~")
         name = case if workload == "fast" else f"{workload} {tier}"
         both = sorted(set(nrese["status"]) & set(other["status"]))
-        problems = []
+        problems, checked, recorded = [], False, bool(verdicts)
         for who, s, own in (("nrese", nrese, ours), (system, other, mine)):
             for q in both:
                 # Its answer in the regime of each row of it (the driver runs a system in one).
                 found = {verdicts.of(workload, tier, r["regime"], q, who)
                          for r in own if r["task"] == "query" and r["item"] == q}
+                # In a batch that recorded answers, a query of a scope it recorded none for, on either
+                # side, is unchecked and never timed: other cases' verdicts don't check it (D16-1635). A
+                # run that recorded no answers at all is timed by its counts, as before (PR #56, alike in
+                # compare and compete). `reason` is checked by its relation counts below.
+                if recorded and q != "reason" and (not found or None in found):
+                    problems.append(f"{q} unchecked: no verdict captured ({who})")
+                    continue
+                checked = checked or q != "reason"
                 untimed = sorted(v for v in found if not answer_timed(v))
                 if untimed:
                     problems.append(f"{q} {'/'.join(untimed)} ({who})")
@@ -160,7 +169,8 @@ def versus(directory: Path, home_turfs: dict[str, str] | None = None) -> list[di
         entry = {"case": name, "semantics": semantics or "-", "system": system, "run": directory.name,
                  "home_turf": (home_turfs or {}).get(case, ""), "publish": other["publish"],
                  "answers": "ok" if not problems else "; ".join(problems[:6]) + (" ..." if len(problems) > 6 else ""),
-                 "checked": "answers.json" if verdicts else "counts only",
+                 "checked": ("counts only" if not recorded else "answers.json" if checked
+                             else "relation counts" if both == ["reason"] else "none: no verdict captured"),
                  "timed": f"{len(timed)}/{len(both)}", "verdict": verdict, **({"time": time} if time else {})}
         load = ratio(nrese["load"], other["load"])
         if load is not None:
