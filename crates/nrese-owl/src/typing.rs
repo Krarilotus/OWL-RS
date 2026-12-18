@@ -11,7 +11,7 @@
 //! The readers report each name found as a [`crate::Diagnostic::TwoKinds`]; what it does to
 //! reasoning is its [`crate::Treatment`].
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::HashMap;
 
 use crate::Diagnostic;
 use crate::mapping::{ReadView, Terms};
@@ -55,9 +55,9 @@ pub(crate) fn check(
 ) -> Result<(Vec<TwoKinds>, Vec<Diagnostic>), nrese_exec::Stop> {
     let mut check = Check {
         o: ontology,
-        uses: BTreeMap::new(),
-        classes: HashSet::new(),
-        ranges: HashSet::new(),
+        uses: HashMap::default(),
+        classes: vec![false; ontology.classes.len()],
+        ranges: vec![false; ontology.ranges.len()],
         membership: terms.map(|terms| Membership::new(ontology, terms)),
     };
     if let Some(folded) = ontology.folded_assertions() {
@@ -125,6 +125,8 @@ pub(crate) fn check(
             }
         }
     }
+    // By term, each term's pairs in the order of `PAIRS` (the sort is stable).
+    out.sort_by_key(|found| found.term);
     Ok((out, findings))
 }
 
@@ -150,10 +152,13 @@ fn bit(kind: EntityKind) -> u8 {
 
 struct Check<'o> {
     o: &'o ReadView,
-    uses: BTreeMap<Term, Uses>,
-    /// The class expressions and data ranges walked from an axiom ([`Self::expression`]).
-    classes: HashSet<ExprId>,
-    ranges: HashSet<RangeId>,
+    /// Every name marked: one entry per name and many marks per entry, so hashed with
+    /// foldhash rather than kept in order (the report is sorted once, at the end).
+    uses: HashMap<Term, Uses, foldhash::fast::RandomState>,
+    /// The class expressions and data ranges walked from an axiom ([`Self::expression`]), by
+    /// their interned ids, which index the ontology's interners densely.
+    classes: Vec<bool>,
+    ranges: Vec<bool>,
     membership: Option<Membership<'o>>,
 }
 
@@ -272,7 +277,7 @@ impl Check<'_> {
         let mut stack = vec![(id, by_axiom)];
         while let Some((id, by_axiom)) = stack.pop() {
             // Only the walks from an axiom are remembered: one from an assertion marks less.
-            if by_axiom && !self.classes.insert(id) {
+            if by_axiom && std::mem::replace(&mut self.classes[id.0 as usize], true) {
                 continue;
             }
             match self.o.class(id) {
@@ -310,7 +315,7 @@ impl Check<'_> {
     fn range(&mut self, id: RangeId) {
         let mut stack = vec![id];
         while let Some(id) = stack.pop() {
-            if !self.ranges.insert(id) {
+            if std::mem::replace(&mut self.ranges[id.0 as usize], true) {
                 continue;
             }
             match self.o.range(id) {
