@@ -7,7 +7,7 @@ use nrese_store::CancellationToken;
 use crate::error::ApiError;
 
 /// Cancels its token when dropped.
-struct CancelOnDrop(CancellationToken);
+pub(crate) struct CancelOnDrop(pub(crate) CancellationToken);
 
 impl Drop for CancelOnDrop {
     fn drop(&mut self) {

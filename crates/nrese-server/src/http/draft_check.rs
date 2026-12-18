@@ -29,6 +29,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 
 use crate::error::ApiError;
+use crate::http::blocking::CancelOnDrop;
 use crate::http::guard;
 use crate::state::AppState;
 
@@ -310,26 +311,24 @@ fn refusal(request: &DraftCheckRequest, server_max: Duration) -> Option<DraftOut
         .map(|problem| DraftOutcome::refused(DraftStatus::Failed, problem))
 }
 
-/// The check in a blocking task, cancelled at the time limit.
+/// The check in a blocking task. Its token is cancelled however this future ends: at the
+/// time limit, when the check is done (harmless), or dropped because the client is gone.
 async fn run(
     request: &DraftCheckRequest,
     seconds: Duration,
     memory: Option<usize>,
 ) -> DraftOutcome {
     let cancellation = CancellationToken::new();
+    let _cancel = CancelOnDrop(cancellation.clone());
     let (operation, inputs, limits) = (request.operation, request.inputs.clone(), request.limits);
-    let token = cancellation.clone();
     let task = tokio::task::spawn_blocking(move || {
-        run_draft_check(operation, &inputs, &limits, &token, memory)
+        run_draft_check(operation, &inputs, &limits, &cancellation, memory)
     });
     match tokio::time::timeout(seconds, task).await {
         Ok(Ok(outcome)) => outcome,
         Ok(Err(error)) => {
             DraftOutcome::refused(DraftStatus::Failed, format!("the check stopped: {error}"))
         }
-        Err(_) => {
-            cancellation.cancel();
-            DraftOutcome::refused(DraftStatus::Timeout, "the check exceeded its time limit")
-        }
+        Err(_) => DraftOutcome::refused(DraftStatus::Timeout, "the check exceeded its time limit"),
     }
 }
