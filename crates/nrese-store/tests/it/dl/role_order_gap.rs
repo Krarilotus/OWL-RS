@@ -31,6 +31,13 @@ fn chain(n: usize) -> String {
     out + &format!(":u{n} :A :v{n} .")
 }
 
+/// `∃p1.∃p2.…∃pk.filler` along `path`, as Turtle.
+fn path_to(path: &[&str], filler: &str) -> String {
+    path.iter().rev().fold(filler.to_owned(), |inner, p| {
+        format!("[ a owl:Restriction ; owl:onProperty :{p} ; owl:someValuesFrom {inner} ]")
+    })
+}
+
 /// What one probe found wrong (empty: nothing), "hang" after `limit`, or that it panicked.
 fn bounded(limit: Duration, probe: impl FnOnce() -> String + Send + 'static) -> String {
     let (tx, rx) = mpsc::channel();
@@ -125,6 +132,59 @@ fn the_five_property_cycle_through_single_inclusions_is_reported_and_never_answe
         });
         if !negated.is_empty() {
             wrong.push(format!("depth {n}, negated: {negated}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// Spec (the Direct Semantics): `x : ∃Cⁿ.∃A.∃Cⁿ.D` and `x : ∀A.¬D` have no model. Every
+/// model has a C-path of n elements from x, an A-edge, and a C-path of n more to an element z
+/// in D. A ⊒ CⁱACⁱ gives `x A z`, and `∀A.¬D` puts z outside D. The elements on the path are
+/// anonymous, so no rule over named individuals sees the chain: only reasoning with A's
+/// language does, which is not regular. A commit refused or judged inconsistent is right;
+/// "unknown" is not wrong; "consistent" is wrong (the tableau leaves axioms out, and leaving
+/// axioms out makes only "inconsistent" safe). Depths 1 to 3, each under a time limit.
+#[test]
+fn the_cycle_through_anonymous_individuals_is_never_judged_consistent() {
+    let limit = Duration::from_secs(120);
+    let mut wrong = Vec::new();
+    for n in 1..=3 {
+        let path: Vec<&str> = std::iter::repeat_n("C", n)
+            .chain(["A"])
+            .chain(std::iter::repeat_n("C", n))
+            .collect();
+        let premise = format!(
+            "{PROPERTIES} :D a owl:Class . :x a owl:NamedIndividual , {} ,
+                 [ a owl:Restriction ; owl:onProperty :A ;
+                   owl:allValuesFrom [ a owl:Class ; owl:complementOf :D ] ] .",
+            path_to(&path, ":D")
+        );
+        let found = bounded(limit, move || {
+            let dl = pipeline();
+            match insert(&dl, &premise) {
+                Err(error) => {
+                    eprintln!("anonymous depth {n}: commit refused: {error}");
+                    String::new()
+                }
+                Ok(_) => {
+                    let verdict = dl
+                        .store()
+                        .dl()
+                        .status()
+                        .expect("status")
+                        .consistency
+                        .verdict;
+                    eprintln!("anonymous depth {n}: committed; consistency {verdict:?}");
+                    if verdict == Verdict::Consistent {
+                        "a premise without a model judged consistent".to_owned()
+                    } else {
+                        String::new()
+                    }
+                }
+            }
+        });
+        if !found.is_empty() {
+            wrong.push(format!("anonymous depth {n}: {found}"));
         }
     }
     assert!(wrong.is_empty(), "{wrong:#?}");
