@@ -357,8 +357,7 @@ async fn a_request_of_another_protocol_or_shape_is_a_bad_request() -> TestResult
 
 /// A check whose client is gone stops: the server drops the handler, and the check's
 /// blocking work ends at its next cancellation check instead of running on unobserved
-/// (`docs/ops/http-api.md`, "Draft checks"; the server's other blocking handlers already
-/// do this through `http::blocking`).
+/// (the contract of `http::blocking`, which the server's other blocking handlers follow).
 ///
 /// The check is a query over a three-way cross product of 1,000 rows (10⁹ rows through a
 /// filter): it runs for tens of seconds on its own and checks its token while it runs. The
@@ -405,7 +404,7 @@ fn a_check_whose_client_is_gone_stops() -> TestResult {
         // Nothing before the check has used the pool, so the first blocking thread the
         // runtime starts is the check's.
         assert_eq!(blocking_threads.load(Ordering::SeqCst), 0);
-        let client = tokio::spawn({
+        let mut client = tokio::spawn({
             let app = app.clone();
             async move {
                 call(&app, Method::POST, "/api/v1/draft-check", Some(asked))
@@ -413,7 +412,13 @@ fn a_check_whose_client_is_gone_stops() -> TestResult {
                     .map_err(|error| error.to_string())
             }
         });
-        check_started.notified().await;
+        // A request that ends without starting its check fails here instead of waiting on.
+        tokio::select! {
+            () = check_started.notified() => {}
+            ended = &mut client => {
+                return Err(format!("the request ended before its check started: {ended:?}").into());
+            }
+        }
         client.abort();
         let gone = client.await;
         assert!(

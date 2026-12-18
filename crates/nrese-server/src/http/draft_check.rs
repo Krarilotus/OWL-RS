@@ -319,7 +319,7 @@ async fn run(
     memory: Option<usize>,
 ) -> DraftOutcome {
     let cancellation = CancellationToken::new();
-    let _cancel = CancelOnDrop(cancellation.clone());
+    let _cancel = CancelOnDrop::new(cancellation.clone());
     let (operation, inputs, limits) = (request.operation, request.inputs.clone(), request.limits);
     let task = tokio::task::spawn_blocking(move || {
         run_draft_check(operation, &inputs, &limits, &cancellation, memory)
