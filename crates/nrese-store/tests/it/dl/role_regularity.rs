@@ -96,7 +96,8 @@ fn a_non_entailment_whose_probe_needs_no_automaton_stays_definite() {
     assert_eq!(answer, Entailed::No);
 }
 
-/// OWL 2 Structural Specification §11.2 requires a strict order for property chains.
+/// OWL 2 Structural Specification §11.2 requires a strict order for property chains, read
+/// the SROIQ way: single inclusions take part in it too, except within one role class.
 /// An impossible order is reported and lowers the commit's consistency verdict and
 /// a read's completeness, as a non-simple property in a cardinality restriction does.
 /// A hierarchy satisfying the structural order has no such diagnostic, even if the
@@ -151,7 +152,9 @@ fn structural_regularity_violations_are_reported_and_lower_consistency_and_compl
             {DISJUNCTION}"
             ),
             true,
-            "",
+            // §11.2 read the SROIQ way: b ⊑ c and d ⊑ a require b < c and d < a, which with
+            // the chains' a < b and c < d close a < b < c < d < a.
+            "irregular",
         ),
         (
             "regular inverse target",

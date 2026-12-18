@@ -318,15 +318,19 @@ fn every_generated_hierarchy_costs_work_near_linear_in_its_size() {
 }
 
 /// Spec: where the order can't exist, the check reports a pair the QL admission reads (it
-/// disputes the lower property). Against the hierarchy, the first upper in property order
-/// with a lower it reaches by inclusions, and the first such lower its walk takes:
-/// - an inclusion against every level: the first level's property and the second's;
-/// - one inclusion against the deepest level: that level's pair;
-/// - a long chain whose upper is included in its last member: that member and the upper.
+/// disputes the lower property). Where the order is reflexive, the first upper of the
+/// required pairs, in the order of their axioms, on a cycle, below itself. A single inclusion
+/// requires its pair too (the SROIQ reading), so an inclusion against a chain's order closes
+/// a cycle of required pairs:
+/// - an inclusion against every level: the second level's property (the first inclusion's
+///   upper);
+/// - one inclusion against the deepest level: the deepest level's property (that inclusion's
+///   upper);
+/// - a long chain whose upper is included in its last member: the chain's upper;
+/// - a chain of two whose upper is included in its first member: that upper.
 ///
-/// Where the order is reflexive, the first upper of the required pairs, in the order of
-/// their axioms, on a cycle, below itself; a chain of more than two whose first and last
-/// elements are its upper requires that upper below itself:
+/// A chain of more than two whose first and last elements are its upper requires that upper
+/// below itself:
 /// - two chains over each other at the deepest level: the deepest level's property;
 /// - the deep chain closed into a cycle: the closing chain's upper, the deepest level's;
 /// - a chain whose middle element is its upper, then a chain whose first and last elements
@@ -358,17 +362,25 @@ fn an_irregular_hierarchy_reports_its_pair() {
         (
             "against every level",
             against_every_level,
-            (at(A, 1), at(A, 0)),
+            (at(A, 1), at(A, 1)),
         ),
         (
             "against the deepest",
             against_the_deepest,
-            (at(A, 100), at(A, 99)),
+            (at(A, 100), at(A, 100)),
         ),
         (
             "long, reaching a member",
             long_reaching_a_member,
-            (at(P, 99), named(U)),
+            (named(U), named(U)),
+        ),
+        (
+            "a chain's upper included in its first member",
+            vec![
+                chain(&[named(A), named(Z)], named(P)),
+                sub(named(P), named(A)),
+            ],
+            (named(P), named(P)),
         ),
         (
             "two chains at the deepest",
@@ -399,20 +411,97 @@ fn an_irregular_hierarchy_reports_its_pair() {
     }
 }
 
+/// Spec (§11.2 read the SROIQ way, Horrocks, Kutz and Sattler 2006): single inclusions take
+/// part in the order, except within one role class.
+/// - P ⊑ A, Q ⊑ B, C∘B ⊑ P, A∘C ⊑ Q pass §11.2 as printed (B, C < P and A, C < Q), but the
+///   inclusions add P < A and Q < B, closing B < P < A < Q < B: reported, Q below itself (the
+///   first required upper on the cycle; the chain A∘C ⊑ Q sorts first).
+/// - A hierarchy of inclusions alone, without a cycle, has an order: nothing reported.
+/// - A chain into B beside B ≡ C, beside B and C inverse to each other, beside B symmetric,
+///   or beside B ⊑ C and C ⊑ B: B and C are one role (a cycle of inclusions), with no order
+///   between them, so nothing is reported.
+#[test]
+fn single_inclusions_join_the_order_except_within_one_role_class() {
+    let q = named(U);
+    let five = vec![
+        sub(named(P), named(A)),
+        sub(q, named(B)),
+        chain(&[named(C), named(B)], named(P)),
+        chain(&[named(A), named(C)], q),
+    ];
+    assert_eq!(checked(five).0, Some((q, q)), "the five-property cycle");
+    let plain = vec![
+        sub(named(P), named(A)),
+        sub(named(A), named(B)),
+        sub(named(B), named(C)),
+    ];
+    assert_eq!(checked(plain).0, None, "inclusions alone");
+    let into_b = chain(&[named(A), named(Z)], named(B));
+    let one_role = [
+        (
+            "equivalent",
+            vec![Axiom::EquivalentObjectProperties(vec![named(B), named(C)])],
+        ),
+        (
+            "inverse",
+            vec![Axiom::InverseObjectProperties(named(B), named(C))],
+        ),
+        (
+            "symmetric",
+            vec![Axiom::ObjectCharacteristic(
+                Characteristic::Symmetric,
+                named(B),
+            )],
+        ),
+        (
+            "both ways",
+            vec![sub(named(B), named(C)), sub(named(C), named(B))],
+        ),
+    ];
+    for (name, mut axioms) in one_role {
+        axioms.push(into_b.clone());
+        assert_eq!(checked(axioms).0, None, "{name}");
+    }
+}
+
 /// The check as it was before its work was near-linear: every pair of the least order by a
 /// breadth-first search from the required pairs, and the first `(x, x)` it takes; where
 /// there is none, each upper's walk of the hierarchy for a lower it reaches. With the pairs.
 /// At a chain of more than two whose first and last elements are its upper, it returns that
 /// upper below itself at its scan, before any pair, as it did; with `scan_returns` false it
-/// holds that upper below itself as a required pair instead.
+/// holds that upper below itself as a required pair instead. A single inclusion `S ⊑ R`
+/// requires `S < R` too (the SROIQ reading), unless S and R reach each other by inclusions.
 fn reference(ontology: &ReadView, scan_returns: bool) -> (Option<Pair>, HashSet<Pair>) {
     let top = ontology.builtin.top_object.map(ObjProp::Named);
+    let hierarchy = reference_hierarchy(ontology);
+    let reaches = |from: ObjProp, to: ObjProp| {
+        let mut seen = HashSet::new();
+        let mut todo = vec![from];
+        while let Some(p) = todo.pop() {
+            if p == to {
+                return true;
+            }
+            if seen.insert(p) {
+                todo.extend(hierarchy.get(&p).into_iter().flatten().copied());
+            }
+        }
+        false
+    };
     let mut pairs = VecDeque::new();
     for axiom in &ontology.axioms {
         let Axiom::SubObjectPropertyOf(chain, upper) = axiom else {
             continue;
         };
-        if chain.len() < 2 || Some(*upper) == top {
+        if Some(*upper) == top {
+            continue;
+        }
+        if let [lower] = chain.as_slice() {
+            if !(reaches(*lower, *upper) && reaches(*upper, *lower)) {
+                pairs.push_back((*lower, *upper));
+            }
+            continue;
+        }
+        if chain.len() < 2 {
             continue;
         }
         let last = chain.len() - 1;
@@ -450,6 +539,27 @@ fn reference(ontology: &ReadView, scan_returns: bool) -> (Option<Pair>, HashSet<
     if first_reflexive.is_some() {
         return (first_reflexive, seen);
     }
+    let mut reached = HashSet::new();
+    let mut todo = Vec::new();
+    for &upper in before.keys() {
+        reached.clear();
+        todo.push(upper);
+        while let Some(lower) = todo.pop() {
+            if !reached.insert(lower) {
+                continue;
+            }
+            if seen.contains(&(lower, upper)) {
+                return (Some((lower, upper)), seen);
+            }
+            todo.extend(hierarchy.get(&lower).into_iter().flatten().copied());
+        }
+    }
+    (None, seen)
+}
+
+/// The hierarchy §11.1's `→` gives, each inclusion with its inverses', as the reference reads
+/// it: single inclusions, equivalences, inverse properties, symmetric properties.
+fn reference_hierarchy(ontology: &ReadView) -> HashMap<ObjProp, Vec<ObjProp>> {
     let mut hierarchy: HashMap<ObjProp, Vec<ObjProp>> = HashMap::new();
     let mut include = |lower: ObjProp, upper: ObjProp| {
         for (a, b) in [(lower, upper), (lower.inverse(), upper.inverse())] {
@@ -475,22 +585,7 @@ fn reference(ontology: &ReadView, scan_returns: bool) -> (Option<Pair>, HashSet<
             _ => {}
         }
     }
-    let mut reached = HashSet::new();
-    let mut todo = Vec::new();
-    for &upper in before.keys() {
-        reached.clear();
-        todo.push(upper);
-        while let Some(lower) = todo.pop() {
-            if !reached.insert(lower) {
-                continue;
-            }
-            if seen.contains(&(lower, upper)) {
-                return (Some((lower, upper)), seen);
-            }
-            todo.extend(hierarchy.get(&lower).into_iter().flatten().copied());
-        }
-    }
-    (None, seen)
+    hierarchy
 }
 
 /// Whether the check agrees with [`reference`] on `axioms`: the same decision; against the
