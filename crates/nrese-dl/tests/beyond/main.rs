@@ -53,10 +53,14 @@ fn a_name_declared_two_kinds_is_never_certified() {
     );
 }
 
-/// A chain into an inverse target can satisfy §11.2 and still fall outside the
-/// regular class required by the engine's automaton. The report states that limit.
+/// A chain into an inverse target, `p∘q ⊑ p⁻`, is outside OWL 2 DL's role regularity, and the
+/// report names the restriction it breaks. Read with a role name on the right (Horrocks, Kutz and
+/// Sattler 2006, Def. 2) it is `q⁻∘p⁻ ⊑ p`, which needs `p⁻ ≺ p`; their order makes `Inv(R) ≺ S`
+/// iff `R ≺ S`, so `p ≺ p`. The language of p, `q⁻ⁿ(p | q⁻p⁻)qⁿ`, is not regular. Until 18 Dec
+/// this test expected only an engine limit, on §11.2 as printed (which orders inverse uppers
+/// apart from their names); the design of 18 Dec reads §11.2 the SROIQ way and reports it.
 #[test]
-fn role_regularity_engine_limits_do_not_claim_a_structural_violation() {
+fn role_regularity_a_chain_into_an_inverse_upper_is_a_structural_violation() {
     let mut table = read::Table::default();
     let text = format!(
         "{PREFIXES}Ontology(Declaration(ObjectProperty(:p)) Declaration(ObjectProperty(:q))
@@ -65,14 +69,19 @@ fn role_regularity_engine_limits_do_not_claim_a_structural_violation() {
          SubClassOf(:C ObjectAllValuesFrom(:p :D)))"
     );
     let (o, _) = nrese_owl::read_functional(&text, &mut table);
-    assert!(!o.diagnostics.iter().any(nrese_owl::Diagnostic::is_fatal));
+    assert!(
+        o.diagnostics.iter().any(|d| matches!(
+            d,
+            nrese_owl::Diagnostic::IrregularPropertyHierarchy { lower, upper } if lower == upper
+        )),
+        "the irregular hierarchy reported, a property below itself: {:?}",
+        o.diagnostics
+    );
     let d = consistency(&o, &Options::default());
-    assert_eq!(
-        d.left_out
-            .iter()
-            .map(|item| item.restriction)
-            .collect::<Vec<_>>(),
-        ["outside the engine's regular class"]
+    let left_out: Vec<_> = d.left_out.iter().map(|item| item.restriction).collect();
+    assert!(
+        left_out.contains(&"OWL 2 Structural Specification §11.2: a regular property hierarchy"),
+        "{left_out:?}"
     );
 }
 
