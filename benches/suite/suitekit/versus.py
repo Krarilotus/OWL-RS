@@ -75,6 +75,8 @@ def side(rows: list[dict], cache: str) -> dict:
         out["publish"] = r.get("publish") or out["publish"]
         if (r["task"] == "query" and not r["item"].startswith("clients-") and r["item"] != "*"
                 and (r.get("cache") or "-") in (cache, "-")):
+            if "\0" in r["item"]:  # no driver writes one; it would pass for the materialisation's key
+                raise ValueError(f"results.csv: a query id holding a NUL: {r['item']!r}")
             out["status"][r["item"]].add(r["status"])
             ms = number(r["ms"])
             if r["status"] == "ok" and ms is not None and str(r["repeat"]) not in ("0", ""):

@@ -94,8 +94,16 @@ class Versus(unittest.TestCase):
                     writer.write(Result(**base, task="reason", status=state, ms=10.0 if system == "nrese" else 40.0))
                     writer.write(Result(**base, task="count", item="count:r", status="ok"))
             found = {e["system"]: e for e in versus.versus(Path(tmp))}["nemo"]
-        self.assertIn("reason failed (nrese)", found["answers"])
         self.assertEqual((found["timed"], found["verdict"]), ("0/1", "no-verdict"))
+        self.assertIn("reason failed (nrese)", found["answers"])
+
+    def test_a_query_id_holding_a_nul_is_refused(self):
+        """No driver writes a NUL into a query id; a results.csv that holds one is malformed, and
+        would pass for the materialisation's key (versus.REASON): refused, never read."""
+        with tempfile.TemporaryDirectory() as tmp:
+            run(Path(tmp), {"nrese": {versus.REASON: 10}, "qlever": {versus.REASON: 40}})
+            with self.assertRaises(ValueError):
+                versus.versus(Path(tmp))
 
     def test_a_wrong_answer_is_never_timed(self):
         found = self.entries({"nrese": {"q1": 10, "q2": 20}, "qlever": {"q1": 40, "q2": 1}},
