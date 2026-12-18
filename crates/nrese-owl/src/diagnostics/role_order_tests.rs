@@ -699,7 +699,8 @@ fn sroiq_irregular(ontology: &ReadView) -> bool {
         let Axiom::SubObjectPropertyOf(chain, upper) = axiom else {
             continue;
         };
-        if Some(*upper) == top {
+        // Into top or its inverse, which is top too (Def. 2: R ≠ U).
+        if top == Some(ObjProp::Named(upper.named())) {
             continue;
         }
         let (w, r): (Vec<ObjProp>, ObjProp) = match *upper {
