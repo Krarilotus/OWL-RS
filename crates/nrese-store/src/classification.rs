@@ -103,8 +103,10 @@ impl StoreService {
 
     /// [`Self::classify`], given up when `stop` fires while it waits for another request's
     /// computation of this revision: then
-    /// [`ClassificationCancelled`](crate::StoreError::ClassificationCancelled). That
-    /// computation, and one it runs itself, run to their end.
+    /// [`ClassificationCancelled`](crate::StoreError::ClassificationCancelled); that
+    /// computation runs to its end. One it runs itself stops at `stop` and answers
+    /// incomplete, saying why. The EL route stops at `stop`, `dl.timeout` or the memory
+    /// watch.
     pub fn classify_until(
         &self,
         scope: &crate::ReadScope,
@@ -120,9 +122,13 @@ impl StoreService {
             None => {
                 let taxonomy = dl::taxonomy(self, &snapshot, stop)
                     .ok_or(crate::StoreError::ClassificationCancelled)?;
-                match dl::el_answer(self, &snapshot, &taxonomy, started) {
+                match dl::el_answer(self, &snapshot, &taxonomy, started, stop) {
                     Some(ElRoute::Answered(el)) => Ok(el),
                     None => Err((taxonomy, None)),
+                    Some(ElRoute::Cancelled) => {
+                        let why = "the EL classifier was stopped".to_owned();
+                        Err((taxonomy, Some(why)))
+                    }
                     Some(ElRoute::Stopped(memory)) => {
                         let why = memory
                             .map_or_else(|| "`dl.timeout` passed".to_owned(), |e| e.to_string());

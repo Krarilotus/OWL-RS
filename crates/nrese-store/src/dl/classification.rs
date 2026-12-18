@@ -410,6 +410,8 @@ pub(crate) enum ElRoute {
     /// answer stands, marked with why. The store's memory error where memory stopped it;
     /// `None`: `dl.timeout` passed.
     Stopped(Option<crate::StoreError>),
+    /// Stopped before its end by the caller's stop, as [`Self::Stopped`].
+    Cancelled,
 }
 
 /// The EL classifier's answer kept for `snapshot`'s revision, if there is one and the store
@@ -430,10 +432,11 @@ pub(crate) fn kept_el(store: &StoreService, snapshot: &Snapshot) -> Option<Arc<E
 /// hierarchy. Taken only where the store answers outside OWL 2 DL by a proven procedure
 /// ([`crate::dl::OutsideProfile::Proven`], the default); `None` everywhere else, where
 /// the DL engines' answer stands as it is. It runs under the request's stop:
-/// `started` plus `dl.timeout`, and the store's memory watch with the process's limit
-/// ([`StoreService::memory_stop`]), polled as `nrese_reasoner::classify::classify_parallel_within`
-/// says; stopped, or with that time already passed before it would start,
-/// [`ElRoute::Stopped`].
+/// `started` plus `dl.timeout`, the store's memory watch with the process's limit
+/// ([`StoreService::memory_stop`]), and the caller's `cancelled`, polled as
+/// `nrese_reasoner::classify::classify_parallel_within` says; stopped, or with that time
+/// already passed before it would start, [`ElRoute::Stopped`], or [`ElRoute::Cancelled`]
+/// where only the caller's stop fired.
 ///
 /// Its consistency: with no assertion, `owl:Thing`'s satisfiability, read from a fresh class
 /// that no axiom names (unsatisfiable iff `owl:Thing` is), left out of the answer.
@@ -446,6 +449,7 @@ pub(crate) fn el_answer(
     snapshot: &Snapshot,
     taxonomy: &Taxonomy,
     started: Instant,
+    cancelled: Stop<'_>,
 ) -> Option<ElRoute> {
     // Outside OWL 2 DL: only where the store answers by a proven procedure.
     if store.outside_profile() != crate::dl::OutsideProfile::Proven {
@@ -462,13 +466,18 @@ pub(crate) fn el_answer(
     use nrese_dl::limits::Deadline;
     let task = store.dl_stop(Some(deadline.map_or(Deadline::NONE, Deadline::at)));
     let memory_stop = &task.memory;
-    let stop = || task.reached();
+    let stop = || cancelled() || task.reached();
+    // Why it stopped: the memory watch, else `dl.timeout`, else the caller.
+    let stopped =
+        |interrupted: nrese_reasoner::delta::Interrupted| match memory_stop.error(interrupted) {
+            Some(error) => ElRoute::Stopped(Some(error)),
+            None if task.deadline.passed() => ElRoute::Stopped(None),
+            None => ElRoute::Cancelled,
+        };
     let ontology = match source::read_snapshot(snapshot, treatments, &stop) {
         Ok(ontology) => ontology,
         Err(_) => {
-            return Some(ElRoute::Stopped(
-                memory_stop.error(nrese_reasoner::delta::Interrupted::default()),
-            ));
+            return Some(stopped(nrese_reasoner::delta::Interrupted::default()));
         }
     };
     if !el_complete_for(&ontology) {
@@ -489,8 +498,7 @@ pub(crate) fn el_answer(
     drop(ontology);
     let room = || memory_stop.room();
     if stop() {
-        let interrupted = nrese_reasoner::delta::Interrupted::default();
-        return Some(ElRoute::Stopped(memory_stop.error(interrupted)));
+        return Some(stopped(nrese_reasoner::delta::Interrupted::default()));
     }
     let mut triples = nrese_exec::ChargedVec::new(memory);
     let id = |i: &str| snapshot.lookup(NamedNodeRef::new_unchecked(i).into());
@@ -540,7 +548,7 @@ pub(crate) fn el_answer(
     drop(triples);
     let mut classification = match run {
         Ok(classification) => classification,
-        Err(interrupted) => return Some(ElRoute::Stopped(memory_stop.error(interrupted))),
+        Err(interrupted) => return Some(stopped(interrupted)),
     };
     if !classification.skipped.is_empty() {
         return None;
@@ -662,7 +670,8 @@ mod tests {
             taxonomy.incomplete
         );
         assert!(kept_el(&store, &snapshot).is_none());
-        let Some(ElRoute::Answered(el)) = el_answer(&store, &snapshot, &taxonomy, Instant::now())
+        let Some(ElRoute::Answered(el)) =
+            el_answer(&store, &snapshot, &taxonomy, Instant::now(), NEVER)
         else {
             panic!("the EL route didn't answer in time");
         };
@@ -673,7 +682,7 @@ mod tests {
         late.update_str_ungated(IRREGULAR).unwrap();
         let snapshot = late.engine().snapshot();
         assert!(matches!(
-            el_answer(&late, &snapshot, &taxonomy, Instant::now()),
+            el_answer(&late, &snapshot, &taxonomy, Instant::now(), NEVER),
             Some(ElRoute::Stopped(None))
         ));
         assert!(kept_el(&late, &snapshot).is_none());
@@ -694,7 +703,7 @@ mod tests {
         .with_capacity(unread);
         unreadable.update_str_ungated(IRREGULAR).unwrap();
         let snapshot = unreadable.engine().snapshot();
-        let stopped = el_answer(&unreadable, &snapshot, &taxonomy, Instant::now());
+        let stopped = el_answer(&unreadable, &snapshot, &taxonomy, Instant::now(), NEVER);
         assert!(
             matches!(
                 stopped,
@@ -705,6 +714,25 @@ mod tests {
             "the memory stop isn't told apart"
         );
         assert!(kept_el(&unreadable, &snapshot).is_none());
+    }
+
+    /// The EL route stops at its caller's stop, as the DL engines do, well before its
+    /// `dl.timeout`: a caller that has given up holds no worker for it. It answers no
+    /// classification, keeps nothing, and is told apart from `dl.timeout` (the input is
+    /// the irregular chain, which the DL engines leave to the EL route).
+    #[test]
+    fn an_el_run_stops_at_its_callers_stop() {
+        let store = StoreService::new(el_config(Duration::from_secs(3600))).unwrap();
+        store.update_str_ungated(IRREGULAR).unwrap();
+        let snapshot = store.engine().snapshot();
+        let taxonomy = taxonomy(&store, &snapshot);
+        assert!(taxonomy.left_out.only_role_automata_and_regularity());
+        let stopped = el_answer(&store, &snapshot, &taxonomy, Instant::now(), &|| true);
+        assert!(
+            matches!(stopped, Some(ElRoute::Cancelled)),
+            "the EL route ran past its caller's stop"
+        );
+        assert!(kept_el(&store, &snapshot).is_none());
     }
 
     /// D2, A-902: where the process's limit can't be found (its memory unread), no engine
