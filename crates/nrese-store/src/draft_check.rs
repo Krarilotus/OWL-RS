@@ -23,6 +23,7 @@
 //! The caller enforces the time limit and owns the cancellation token.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::time::{Duration, Instant};
 
 use nrese_reasoner::{ReasonerConfig, ReasoningMode};
 use serde::{Deserialize, Serialize};
@@ -217,6 +218,14 @@ fn cancelled_or(cancellation: &CancellationToken, detail: impl Into<String>) -> 
     }
 }
 
+/// The request's `max_seconds` as a duration; `None` where it is none (not finite, not
+/// positive), which the protocol refuses before a check runs.
+fn request_time(limits: &DraftLimits) -> Option<Duration> {
+    Duration::try_from_secs_f64(limits.max_seconds)
+        .ok()
+        .filter(|time| !time.is_zero())
+}
+
 /// A throwaway store holding `graphs` in its default graph, within the triple limit.
 fn store_with(graphs: &[Option<&str>], limits: &DraftLimits) -> Result<StoreService, DraftOutcome> {
     let statements: u64 = graphs
@@ -237,8 +246,14 @@ fn store_with(graphs: &[Option<&str>], limits: &DraftLimits) -> Result<StoreServ
             limits.max_triples
         )));
     }
-    let store = StoreService::new(StoreConfig::in_memory())
-        .map_err(|error| failed(format!("no scratch store: {error}")))?;
+    // The classification keeps the request's time: the scratch store's DL limit is the
+    // smaller of its own and the request's.
+    let mut config = StoreConfig::in_memory();
+    if let Some(request) = request_time(limits) {
+        config.dl.timeout = Some(config.dl.timeout.map_or(request, |own| own.min(request)));
+    }
+    let store =
+        StoreService::new(config).map_err(|error| failed(format!("no scratch store: {error}")))?;
     for text in graphs.iter().flatten() {
         store
             .graph_write_ungated(&GraphWriteRequest {
@@ -422,6 +437,7 @@ fn check_reasoning(
     limits: &DraftLimits,
     cancellation: &CancellationToken,
 ) -> Checked {
+    let started = Instant::now();
     let store = store_with(&[inputs.data.as_deref(), inputs.schema.as_deref()], limits)?;
     let Some(program) = ReasonerConfig::for_mode(ReasoningMode::Owl2Rl).materialised_program()
     else {
@@ -431,9 +447,24 @@ fn check_reasoning(
     let report = store
         .rematerialise_until(program, &stop)
         .map_err(|error| cancelled_or(cancellation, format!("reasoning failed: {error}")))?;
+    // The classification stops where the rule pass does: at the request's cancellation (and
+    // at the DL limit `store_with` gave it).
     let classification = store
-        .classify(&ReadScope::All)
-        .map_err(|error| failed(format!("classification failed: {error}")))?;
+        .classify_until(&ReadScope::All, &stop)
+        .map_err(|error| cancelled_or(cancellation, format!("classification failed: {error}")))?;
+    // Cancelled, or past the request's time: what the classification gave is no answer.
+    if cancellation.is_cancelled()
+        || request_time(limits).is_some_and(|time| started.elapsed() >= time)
+    {
+        return Err(DraftOutcome {
+            unsupported: classification
+                .incomplete
+                .iter()
+                .map(|why| format!("owl2-dl classification: {why}"))
+                .collect(),
+            ..DraftOutcome::terminal(DraftStatus::Timeout, "the check exceeded its time limit")
+        });
+    }
     let mut unsupported: Vec<String> = report
         .diagnostics
         .iter()
