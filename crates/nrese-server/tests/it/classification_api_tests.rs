@@ -386,13 +386,13 @@ ex:B rdfs:subClassOf [ a owl:Restriction ; owl:onProperty ex:r2 ; owl:someValues
 [ a owl:Restriction ; owl:onProperty ex:r3 ; owl:someValuesFrom ex:C ] rdfs:subClassOf ex:D .
 "#;
 
-/// An EL ontology whose role hierarchy meets OWL 2 DL's global restrictions
-/// (*Structural Specification* §11.2): `m ∘ k ⊑ u`, `n ⊑ m`, `v ∘ j ⊑ n`, `w ⊑ v`,
-/// `u ∘ i ⊑ w`. The chains need `m, k < u`, `v, j < n` and `u, i < w`, a strict order, and
-/// no property is below one it must precede. The engines' automata also order each plain
-/// inclusion (`n < m`, `w < v`, after Horrocks, Kutz and Sattler), which closes the cycle
-/// `u, m, n, v, w`: they leave out what needs `u`'s automaton.
-const OUTSIDE_REGULAR_CLASS: &str = r#"
+/// An EL ontology whose role hierarchy §11.2 as printed admits but SROIQ's order doesn't:
+/// `m ∘ k ⊑ u`, `n ⊑ m`, `v ∘ j ⊑ n`, `w ⊑ v`, `u ∘ i ⊑ w`. The chains need `m, k < u`,
+/// `v, j < n` and `u, i < w`, a strict order, and no property is below one it must precede.
+/// Horrocks, Kutz and Sattler's Definition 2 (KR 2006) also orders each plain inclusion
+/// between different roles (`n < m`, `w < v`), which closes the cycle `u < w < v < n < m <
+/// u`: the reader reports the hierarchy, and the engines leave out what needs `u`'s automaton.
+const SROIQ_IRREGULAR: &str = r#"
 @prefix ex: <http://example.com/> .
 @prefix owl: <http://www.w3.org/2002/07/owl#> .
 @prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .
@@ -407,19 +407,26 @@ ex:A rdfs:subClassOf [ a owl:Restriction ; owl:onProperty ex:u ; owl:someValuesF
 [ a owl:Restriction ; owl:onProperty ex:u ; owl:someValuesFrom ex:B ] rdfs:subClassOf ex:D .
 "#;
 
-/// Spec: an input within OWL 2 DL's global restrictions (§11.2) that only the engines'
-/// own role order excludes is answered by the EL classifier, and its record names that
-/// cause as the engine's: it neither calls the input an irregular role hierarchy nor says
-/// it breaks the global restrictions or lies outside OWL 2 DL, in the header, the JSON or
-/// the N-Triples form's comment line. Under `dl-part` the DL
-/// engines name what they left out: their role automaton, and no reader diagnostic (the
-/// reader finds the hierarchy within §11.2).
+/// Spec: an input whose role hierarchy has no regular order by SROIQ (Horrocks, Kutz and
+/// Sattler, KR 2006, Def. 2), though §11.2 as printed admits it, is reported as an
+/// irregular role hierarchy outside the guarantee. The EL classifier still answers. The
+/// header, the JSON record and the N-Triples form's comment line name the irregular
+/// hierarchy. The record and the comment say the input breaks OWL 2 DL's global
+/// restrictions. Under `dl-part` the DL engines name both things they left out: their role
+/// automaton and the reader's diagnostic.
+///
+/// The reader checks SROIQ's order, which is also the engines' order: their automata are
+/// refused where Def. 2 has no order, and nowhere else. So no role hierarchy is within OWL 2
+/// DL yet refused by the engines alone, and an input like this one is reported as irregular.
 #[tokio::test]
-async fn an_answer_outside_the_engines_regular_class_names_that_cause()
+async fn an_input_irregular_by_sroiqs_order_is_reported_as_an_irregular_hierarchy()
 -> Result<(), Box<dyn std::error::Error>> {
+    const LABEL: &str = "an irregular role hierarchy";
+    const BREAKS: &str =
+        "breaks OWL 2 DL's global restrictions; reasoners that check them refuse it";
     let dir = tempfile::tempdir()?;
-    let path = dir.path().join("regular-class.ttl");
-    std::fs::write(&path, OUTSIDE_REGULAR_CLASS)?;
+    let path = dir.path().join("sroiq-irregular.ttl");
+    std::fs::write(&path, SROIQ_IRREGULAR)?;
     let mut dl_part = StoreConfig::in_memory().with_ontology(&path);
     dl_part.dl.outside_profile = nrese_store::OutsideProfile::DlPart;
     let engines =
@@ -428,31 +435,23 @@ async fn an_answer_outside_the_engines_regular_class_names_that_cause()
     let json: serde_json::Value = serde_json::from_str(&body_text(response).await?)?;
     let left_out = json["incomplete"].to_string();
     assert!(
-        left_out.contains("axioms left out: ") && !left_out.contains("reader diagnostics"),
+        left_out.contains("axioms left out: a role automaton the engine could not build")
+            && left_out.contains("reader diagnostics (not OWL 2 DL, left out)"),
         "setup: {json}"
     );
-    let (header, json, comment) = classified(OUTSIDE_REGULAR_CLASS).await?;
-    let record = json["outside_profile"].to_string();
-    let wrong: Vec<&str> = [
-        "irregular role hierarchy",
-        "breaks OWL 2 DL's global restrictions",
-        "Outside OWL 2 DL",
-    ]
-    .into_iter()
-    .filter(|claim| header.contains(claim) || record.contains(claim) || comment.contains(claim))
-    .collect();
-    let what = labels(&json);
-    let unshown: Vec<&String> = what
-        .iter()
-        .filter(|label| !header.contains(label.as_str()) || !comment.contains(label.as_str()))
-        .collect();
+    let (header, json, comment) = classified(SROIQ_IRREGULAR).await?;
+    let record = &json["outside_profile"];
+    let named = labels(&json).iter().any(|label| label == LABEL)
+        && header.contains(LABEL)
+        && comment.contains(LABEL);
+    let warned = record["not_guaranteed"]
+        .as_str()
+        .is_some_and(|t| t.contains(BREAKS))
+        && comment.contains(BREAKS);
     assert!(
-        wrong.is_empty()
-            && what.iter().any(|label| label.contains("engine"))
-            && unshown.is_empty()
-            && comment.starts_with('#'),
-        "claims {wrong:?}; not in the header or comment {unshown:?}; header {header:?}; \
-         record {record}; comment {comment:?}"
+        named && warned && comment.starts_with('#'),
+        "named {named}; warned {warned}; header {header:?}; record {record}; \
+         comment {comment:?}"
     );
     Ok(())
 }
@@ -503,7 +502,7 @@ fn labels(json: &serde_json::Value) -> Vec<String> {
         .collect()
 }
 
-/// [`OUTSIDE_REGULAR_CLASS`] beside a disconnected hierarchy that breaks §11.2
+/// [`SROIQ_IRREGULAR`] beside a disconnected hierarchy that breaks §11.2
 /// (`r1 ∘ r2 ⊑ r3` needs `r1` before `r3`, and `r3 ⊑ r1` puts `r1` above it), on fresh
 /// properties no class axiom uses.
 const BESIDE_AN_IRREGULAR_HIERARCHY: &str = "
@@ -519,7 +518,7 @@ ex:r3 owl:propertyChainAxiom ( ex:r1 ex:r2 ) ; rdfs:subPropertyOf ex:r1 .
 #[tokio::test]
 async fn an_answer_past_an_irregular_hierarchy_and_an_engine_omission_names_both()
 -> Result<(), Box<dyn std::error::Error>> {
-    let ontology = format!("{OUTSIDE_REGULAR_CLASS}{BESIDE_AN_IRREGULAR_HIERARCHY}");
+    let ontology = format!("{SROIQ_IRREGULAR}{BESIDE_AN_IRREGULAR_HIERARCHY}");
     let (header, json, comment) = classified(&ontology).await?;
     let what = labels(&json);
     let missing: Vec<&str> = [

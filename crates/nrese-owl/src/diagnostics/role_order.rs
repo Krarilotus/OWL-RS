@@ -1,7 +1,20 @@
 //! The strict order on object property expressions that OWL 2 DL requires (*OWL 2
 //! Structural Specification* §11.2), decided in work near-linear in the role hierarchy.
 //!
-//! Each chain axiom requires its pairs `lower < upper` (the scan below). The order exists
+//! Two readings, both required:
+//! - **§11.2 as printed** ([`printed_order`]) orders only property chains of two or more, on the
+//!   expressions as written, and forbids a pair against the hierarchy (§11.1). Its pair is
+//!   reported where it fails, as before.
+//! - **SROIQ** ([`sroiq_order`], Horrocks, Kutz and Sattler 2006, Def. 2 with footnote 2, the
+//!   reading OWL API and HermiT apply). Read as printed, single inclusions can close a cycle
+//!   SROIQ forbids (P ⊑ A, Q ⊑ B, C∘B ⊑ P, A∘C ⊑ Q: A ⊒ C∘A∘C, whose language is not regular),
+//!   and so can equivalences and inverse uppers. SROIQ reads every inclusion, on role classes
+//!   (a cycle of inclusions is one role) and with a role name on the right (`w ⊑ R⁻` as
+//!   `Inv(w) ⊑ R`). Where it fails and the printed reading doesn't, a property below itself is
+//!   reported.
+//!
+//! The rest of this note is the printed reading. Each chain axiom requires its pairs
+//! `lower < upper` (the scan below). The order exists
 //! exactly where the least relation C that holds them and is closed under transitivity and
 //! under "`(a, b)` with `b` named gives `(INV(a), b)`" is irreflexive and runs against no
 //! inclusion: no `(a, b)` in C with `b →* a` in the hierarchy (§11.1). Conditions on the
@@ -42,20 +55,39 @@ use crate::mapping::ReadView;
 use crate::model::{Axiom, Characteristic, ObjProp};
 use crate::poll::Poll;
 
-/// The first impossible pair in the least strict order required by §11.2, with its work
-/// counted on `poll`; `Err` where `poll` stopped it.
+/// The first impossible pair in the order OWL 2 DL requires, with its work counted on `poll`;
+/// `Err` where `poll` stopped it. The order of §11.2 as printed first: its pair where it
+/// can't exist ([`printed_order`]). Where it can, SROIQ's ([`sroiq_order`]): a property below
+/// itself. Where no chain of two or more leads into a property other than top, both exist
+/// (inclusions alone close no cycle outside one role), and nothing more is read.
 pub(super) fn impossible_role_order(
     ontology: &ReadView,
     poll: &mut Poll<'_>,
 ) -> Result<Option<(ObjProp, ObjProp)>, Stop> {
-    let required = required_pairs(ontology, poll)?;
-    if required.is_empty() {
+    let (required, chains) = required_pairs(ontology, poll)?;
+    if !chains {
         return Ok(None);
     }
+    let hierarchy = hierarchy(ontology, poll)?;
+    if !required.is_empty()
+        && let Some(pair) = printed_order(&required, &hierarchy, poll)?
+    {
+        return Ok(Some(pair));
+    }
+    sroiq_order(ontology, &hierarchy, poll)
+}
+
+/// The first impossible pair in the least strict order §11.2 as printed requires, its
+/// required pairs the chains' (`required`, not empty).
+fn printed_order(
+    required: &[(ObjProp, ObjProp)],
+    hierarchy: &HashMap<ObjProp, Vec<ObjProp>>,
+    poll: &mut Poll<'_>,
+) -> Result<Option<(ObjProp, ObjProp)>, Stop> {
     let mut nodes = Nodes::default();
     let mut edges = Vec::new();
     let mut required_edges = Vec::new();
-    for &(lower, upper) in &required {
+    for &(lower, upper) in required {
         poll.tick(1)?;
         let (l, u) = (nodes.id(lower), nodes.id(upper));
         let rises = if matches!(upper, ObjProp::Named(_)) {
@@ -66,8 +98,7 @@ pub(super) fn impossible_role_order(
         required_edges.push((layer(l, 0), layer(u, 0)));
         required_edges.push((layer(l, 1), layer(u, rises)));
     }
-    let hierarchy = hierarchy(ontology, poll)?;
-    for (&lower, uppers) in &hierarchy {
+    for (&lower, uppers) in hierarchy {
         nodes.id(lower);
         for &upper in uppers {
             nodes.id(upper);
@@ -107,7 +138,7 @@ pub(super) fn impossible_role_order(
     }
 
     let mut inclusion_edges = Vec::new();
-    for (&lower, uppers) in &hierarchy {
+    for (&lower, uppers) in hierarchy {
         for &upper in uppers {
             poll.tick(1)?;
             inclusion_edges.push((layer(nodes.get(lower), 0), layer(nodes.get(upper), 0)));
@@ -126,7 +157,7 @@ pub(super) fn impossible_role_order(
     // C's uppers are the required pairs' (a walk ends in layer zero by a required pair's
     // edge), each walked once, in the order of the expressions.
     let mut uppers: Vec<ObjProp> = Vec::new();
-    for &(_, upper) in &required {
+    for &(_, upper) in required {
         poll.tick(1)?;
         if mixed(layer(nodes.get(upper), 0)) {
             uppers.push(upper);
@@ -141,7 +172,7 @@ pub(super) fn impossible_role_order(
     // pairs within its own component, in their order, kept once.
     let same = |a: u32, b: u32| joint.component[a as usize] == joint.component[b as usize];
     let mut inclusions: HashMap<ObjProp, Vec<ObjProp>> = HashMap::new();
-    for (&lower, above) in &hierarchy {
+    for (&lower, above) in hierarchy {
         poll.tick(above.len())?;
         let from = layer(nodes.get(lower), 0);
         let kept: Vec<_> = (above.iter().copied())
@@ -201,17 +232,19 @@ pub(super) fn impossible_role_order(
     Ok(None)
 }
 
-/// The pairs each chain axiom requires (§11.2), each once, in the order of the axioms: none
-/// for a chain into the top property or `(r r) ⊑ r`; for a longer chain whose first and last
+/// The pairs each chain axiom requires (§11.2 as printed), each once, in the order of the
+/// axioms, and whether any chain of two or more leads into a property other than top: none for
+/// a chain into the top property or `(r r) ⊑ r`; for a longer chain whose first and last
 /// elements are its upper, the upper below itself; for a chain whose first or last element is
 /// the upper, the others below it; else every element below it.
 fn required_pairs(
     ontology: &ReadView,
     poll: &mut Poll<'_>,
-) -> Result<Vec<(ObjProp, ObjProp)>, Stop> {
+) -> Result<(Vec<(ObjProp, ObjProp)>, bool), Stop> {
     poll.tick(ontology.axioms.len())?;
     let top = ontology.builtin.top_object.map(ObjProp::Named);
     let mut pairs = Vec::new();
+    let mut chains = false;
     let mut seen = std::collections::HashSet::new();
     for axiom in &ontology.axioms {
         let Axiom::SubObjectPropertyOf(chain, upper) = axiom else {
@@ -220,6 +253,7 @@ fn required_pairs(
         if chain.len() < 2 || Some(*upper) == top {
             continue;
         }
+        chains = true;
         poll.tick(chain.len())?;
         let last = chain.len() - 1;
         let lowers = match (chain[0] == *upper, chain[last] == *upper) {
@@ -236,7 +270,98 @@ fn required_pairs(
                 .filter(|&pair| seen.insert(pair)),
         );
     }
-    Ok(pairs)
+    Ok((pairs, chains))
+}
+
+/// The order of SROIQ (Horrocks, Kutz and Sattler 2006, Def. 2 with footnote 2), where §11.2 as
+/// printed admits one: `Some((r, r))` for a property `r` it would need below itself, else
+/// `None`. Read on role classes and role names:
+/// - **One role per cycle (footnote 2):** properties in one strongly connected component of
+///   `hierarchy` ([`role_classes`]) are one role. Every other expression is a class of its own;
+///   the class of `INV(x)` mirrors that of `x`, as the hierarchy holds each inclusion's inverse.
+/// - **A role name on the right (Def. 2):** `w ⊑ R⁻` is read `Inv(w) ⊑ R`, `Inv(w)` the
+///   reversed chain of inverses; `S ⊑ R⁻` is `S⁻ ⊑ R`.
+/// - **Def. 2's forms, on classes:** no pair for `R R ⊑ R`, `S ⊑ R` with S in R's class, or
+///   `S ⊑ R` with S in R⁻'s; for `R w ⊑ R` or `w R ⊑ R` the elements of w below R; for `R w
+///   R ⊑ R` (no form) R below itself; else every element below R.
+/// - **The order:** a strict order with `S ≺ R` iff `Inv(S) ≺ R`. A pair `s ≺ r` is an edge
+///   from the class of s and one from the class of `Inv(s)` to the class of r; the order exists
+///   exactly where no strongly connected component holds such an edge.
+///
+/// The pair reported is `(r, r)` for the first upper `r`, in the order of the axioms, whose
+/// class lies in such a component. Linear in the axioms, counted on `poll`.
+fn sroiq_order(
+    ontology: &ReadView,
+    hierarchy: &HashMap<ObjProp, Vec<ObjProp>>,
+    poll: &mut Poll<'_>,
+) -> Result<Option<(ObjProp, ObjProp)>, Stop> {
+    let mut classes = role_classes(hierarchy, poll)?;
+    let mut next = classes.values().max().map_or(0, |&c| c + 1);
+    poll.tick(ontology.axioms.len())?;
+    let mut pairs: Vec<(ObjProp, ObjProp)> = Vec::new();
+    for axiom in &ontology.axioms {
+        let Axiom::SubObjectPropertyOf(chain, upper) = axiom else {
+            continue;
+        };
+        // Into top or its inverse (top too): no order needed.
+        if ontology.builtin.top_object == Some(upper.named()) {
+            continue;
+        }
+        poll.tick(chain.len())?;
+        let (w, r): (Vec<ObjProp>, ObjProp) = match *upper {
+            ObjProp::Named(_) => (chain.clone(), *upper),
+            ObjProp::Inverse(_) => (
+                chain.iter().rev().map(|p| p.inverse()).collect(),
+                upper.inverse(),
+            ),
+        };
+        let rc = class_of(&mut classes, &mut next, r);
+        let inverse_rc = class_of(&mut classes, &mut next, r.inverse());
+        let wc: Vec<u32> = (w.iter())
+            .map(|&p| class_of(&mut classes, &mut next, p))
+            .collect();
+        let lowers: Vec<ObjProp> = match (w.as_slice(), wc.as_slice()) {
+            ([_], [c]) if *c == rc || *c == inverse_rc => Vec::new(),
+            (_, [a, b]) if *a == rc && *b == rc => Vec::new(),
+            (_, [first, .., last]) if *first == rc && *last == rc => vec![r],
+            ([_, rest @ ..], [first, ..]) if *first == rc => rest.to_vec(),
+            ([rest @ .., _], [.., last]) if *last == rc => rest.to_vec(),
+            (all, _) => all.to_vec(),
+        };
+        pairs.extend(lowers.into_iter().map(|s| (s, r)));
+    }
+    if pairs.is_empty() {
+        return Ok(None);
+    }
+    let mut edges = Vec::with_capacity(2 * pairs.len());
+    let mut upper_classes = Vec::with_capacity(pairs.len());
+    for &(s, r) in &pairs {
+        poll.tick(1)?;
+        let rc = class_of(&mut classes, &mut next, r);
+        edges.push((class_of(&mut classes, &mut next, s), rc));
+        edges.push((class_of(&mut classes, &mut next, s.inverse()), rc));
+        upper_classes.push(rc);
+    }
+    let n = next as usize;
+    // Linear, counted before it runs.
+    poll.tick(n + edges.len())?;
+    let order = nrese_exec::graph::components(n, &edges);
+    let cyclic = internal(&order.component, order.len(), &edges);
+    for (&(_, r), &rc) in pairs.iter().zip(&upper_classes) {
+        poll.tick(1)?;
+        if cyclic[order.component[rc as usize] as usize] {
+            return Ok(Some((r, r)));
+        }
+    }
+    Ok(None)
+}
+
+/// The class of `p` in `classes`, a new one numbered `next` (then counted on) where it has none.
+fn class_of(classes: &mut HashMap<ObjProp, u32>, next: &mut u32, p: ObjProp) -> u32 {
+    *classes.entry(p).or_insert_with(|| {
+        *next += 1;
+        *next - 1
+    })
 }
 
 /// The hierarchy §11.1's `→` gives, each inclusion with its inverses': single inclusions,
@@ -278,6 +403,34 @@ fn hierarchy(
         }
     }
     Ok(hierarchy)
+}
+
+/// Each property expression of `hierarchy`, lower or upper, with its class: the strongly
+/// connected component of the hierarchy it lies in. Two expressions share a class exactly
+/// where each reaches the other by inclusions (equivalent properties, inverse properties, a
+/// symmetric property and its inverse). Linear in the hierarchy, counted on `poll`.
+fn role_classes(
+    hierarchy: &HashMap<ObjProp, Vec<ObjProp>>,
+    poll: &mut Poll<'_>,
+) -> Result<HashMap<ObjProp, u32>, Stop> {
+    let mut ids: HashMap<ObjProp, u32> = HashMap::new();
+    let mut edges = Vec::new();
+    for (&lower, uppers) in hierarchy {
+        poll.tick(1 + uppers.len())?;
+        let next = ids.len() as u32;
+        let l = *ids.entry(lower).or_insert(next);
+        for &upper in uppers {
+            let next = ids.len() as u32;
+            edges.push((l, *ids.entry(upper).or_insert(next)));
+        }
+    }
+    // As in `impossible_role_order`: linear, counted before it runs.
+    poll.tick(ids.len() + edges.len())?;
+    let classes = nrese_exec::graph::components(ids.len(), &edges);
+    Ok(ids
+        .into_iter()
+        .map(|(p, id)| (p, classes.component[id as usize]))
+        .collect())
 }
 
 /// Marks in `below` every node that reaches `to`, a node of layer zero, by a walk of at least
