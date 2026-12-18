@@ -83,7 +83,9 @@ fn uppers_under_a_long_hierarchy(size: usize) -> Vec<Axiom> {
 }
 
 /// `size` chains, each upper included in the next chain's first member, the last in the
-/// first's: one cycle through every chain and inclusion, and no pair against an inclusion.
+/// first's: one cycle through every chain and inclusion, and no pair against an inclusion, so
+/// §11.2 as printed admits it; SROIQ doesn't (each inclusion requires its pair, closing the
+/// cycle), so it is reported after the printed reading has walked it in full.
 fn ring(size: usize) -> Vec<Axiom> {
     let mut axioms = Vec::new();
     for k in 0..size {
@@ -94,8 +96,10 @@ fn ring(size: usize) -> Vec<Axiom> {
 }
 
 /// `size` chains whose uppers share one inclusion path `size` long into the lower of another
-/// chain, whose upper is included in each first chain's lower: regular, and one component
-/// holding chains and inclusions in which each of `size` uppers walks the whole path.
+/// chain, whose upper is included in each first chain's lower: admitted by §11.2 as printed,
+/// one component holding chains and inclusions in which each of `size` uppers walks the whole
+/// path (that reading runs first and in full). SROIQ reports it afterwards: the inclusions
+/// require their pairs too, closing U < A(i) < B(i) < T(0) < … < T(size) < C < U.
 fn shared_path(size: usize) -> Vec<Axiom> {
     let mut axioms = vec![chain(&[named(C), named(Z)], named(U))];
     for i in 0..size {

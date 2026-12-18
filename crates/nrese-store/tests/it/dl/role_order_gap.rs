@@ -2,8 +2,9 @@
 //! more, so plain sub-property axioms can close a cycle that SROIQ forbids. The smallest known
 //! case has five properties: P ⊑ A, Q ⊑ B, C∘B ⊑ P and A∘C ⊑ Q. They pass the literal order
 //! check (B, C < P and A, C < Q, with the inverse companions), yet A ⊒ C∘B ⊒ C∘Q ⊒ C∘A∘C, so
-//! A's language meets C*AC* in CⁱACⁱ, which is not regular. The order check reads its required
-//! pairs from chain axioms only (`diagnostics/role_order.rs`).
+//! A's language meets C*AC* in CⁱACⁱ, which is not regular. The order check
+//! (`diagnostics/role_order.rs`) reads §11.2 as printed first, chains only, which admits this,
+//! and then SROIQ's order (every inclusion, on role classes, with named uppers), which doesn't.
 
 use std::sync::mpsc;
 use std::time::Duration;
@@ -39,6 +40,7 @@ fn path_to(path: &[&str], filler: &str) -> String {
 }
 
 /// What one probe found wrong (empty: nothing), "hang" after `limit`, or that it panicked.
+/// A probe past its limit is left running in its thread: the test process ends it.
 fn bounded(limit: Duration, probe: impl FnOnce() -> String + Send + 'static) -> String {
     let (tx, rx) = mpsc::channel();
     std::thread::spawn(move || {
