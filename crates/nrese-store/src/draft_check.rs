@@ -18,9 +18,12 @@
 //!   classification lists unsatisfiable classes, of a consistent or undecided input only.
 //!   Whatever the rules skipped, and whatever left the classification incomplete, is
 //!   reported unsupported, and the answer is then not complete; nor is one without a
-//!   verdict.
+//!   verdict. A reasoning check that ends in a timeout reports there what left its
+//!   classification incomplete, where the classification got that far.
 //!
-//! The caller enforces the time limit and owns the cancellation token.
+//! The caller enforces the time limit and owns the cancellation token. The store also
+//! bounds a reasoning check's classification by `max_seconds` and answers a timeout where
+//! the check took longer.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, Instant};
@@ -218,12 +221,16 @@ fn cancelled_or(cancellation: &CancellationToken, detail: impl Into<String>) -> 
     }
 }
 
-/// The request's `max_seconds` as a duration; `None` where it is none (not finite, not
-/// positive), which the protocol refuses before a check runs.
+/// The request's `max_seconds` as a duration, at least 1 ns where it is positive; `None`
+/// where it is not positive, not finite or too large for a duration.
 fn request_time(limits: &DraftLimits) -> Option<Duration> {
+    // Zero, either sign; a negative or NaN value the conversion refuses.
+    if limits.max_seconds == 0.0 {
+        return None;
+    }
     Duration::try_from_secs_f64(limits.max_seconds)
         .ok()
-        .filter(|time| !time.is_zero())
+        .map(|time| time.max(Duration::from_nanos(1)))
 }
 
 /// A throwaway store holding `graphs` in its default graph, within the triple limit.
@@ -246,8 +253,8 @@ fn store_with(graphs: &[Option<&str>], limits: &DraftLimits) -> Result<StoreServ
             limits.max_triples
         )));
     }
-    // The classification keeps the request's time: the scratch store's DL limit is the
-    // smaller of its own and the request's.
+    // A classification nobody cancels still ends: the scratch store's DL limit is the smaller
+    // of its own and the request's, counted from the classification's own start.
     let mut config = StoreConfig::in_memory();
     if let Some(request) = request_time(limits) {
         config.dl.timeout = Some(config.dl.timeout.map_or(request, |own| own.min(request)));
@@ -448,7 +455,8 @@ fn check_reasoning(
         .rematerialise_until(program, &stop)
         .map_err(|error| cancelled_or(cancellation, format!("reasoning failed: {error}")))?;
     // The classification stops where the rule pass does: at the request's cancellation (and
-    // at the DL limit `store_with` gave it).
+    // at the DL limit `store_with` gave it, `max_seconds` after the classification's own
+    // start; the check below answers Timeout past the request's time).
     let classification = store
         .classify_until(&ReadScope::All, &stop)
         .map_err(|error| cancelled_or(cancellation, format!("classification failed: {error}")))?;

@@ -372,7 +372,8 @@ fn a_reasoning_check_classifies_within_its_requests_time() {
 /// Spec (a draft check's work stops when its request is cancelled, as a query's and a SHACL
 /// validation's do): a reasoning check cancelled while it classifies an ontology whose
 /// classification takes the tableau's work answers Timeout soon after, not when the
-/// classification would have ended.
+/// classification would have ended, with the classification's reason for stopping (so the
+/// cancellation reached the classification, not the rule pass before it).
 #[test]
 fn a_reasoning_check_cancelled_while_it_classifies_stops() {
     let cancellation = CancellationToken::new();
@@ -384,27 +385,24 @@ fn a_reasoning_check_cancelled_while_it_classifies_stops() {
         max_seconds: 3600.0,
         ..LIMITS
     };
-    let outcome = std::thread::scope(|scope| {
-        let check = scope.spawn(|| {
-            run_draft_check(
-                DraftOperation::Reasoning,
-                &inputs,
-                &limits,
-                &cancellation,
-                None,
-            )
-        });
-        std::thread::sleep(std::time::Duration::from_millis(300));
-        cancellation.cancel();
-        let cancelled = std::time::Instant::now();
-        let outcome = check.join().expect("the check ends");
-        (outcome, cancelled.elapsed())
+    let (sent, outcome) = std::sync::mpsc::channel();
+    let token = cancellation.clone();
+    std::thread::spawn(move || {
+        let outcome = run_draft_check(DraftOperation::Reasoning, &inputs, &limits, &token, None);
+        let _ = sent.send(outcome);
     });
-    let (outcome, after) = outcome;
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    cancellation.cancel();
+    let outcome = outcome
+        .recv_timeout(std::time::Duration::from_secs(10))
+        .expect("the check ends within 10 s of its cancellation");
     assert_eq!(outcome.terminal_status, DraftStatus::Timeout, "{outcome:?}");
     assert!(
-        after < std::time::Duration::from_secs(10),
-        "the check ended {after:?} after its cancellation"
+        outcome
+            .unsupported
+            .iter()
+            .any(|why| why.starts_with("owl2-dl classification: ")),
+        "the classification's own reason for stopping: {outcome:?}"
     );
 }
 
