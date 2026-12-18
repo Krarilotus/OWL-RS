@@ -17,6 +17,7 @@ use super::{Table, load};
 const OBJECT_DATA: [EntityKind; 2] = [EntityKind::ObjectProperty, EntityKind::DataProperty];
 const OBJECT_ANNOTATION: [EntityKind; 2] =
     [EntityKind::ObjectProperty, EntityKind::AnnotationProperty];
+const DATA_ANNOTATION: [EntityKind; 2] = [EntityKind::DataProperty, EntityKind::AnnotationProperty];
 const CLASS_DATATYPE: [EntityKind; 2] = [EntityKind::Class, EntityKind::Datatype];
 
 /// A name used as two kinds: its local name in `ex:`, the kinds, whether an axiom names it.
@@ -652,4 +653,47 @@ fn a_name_of_two_kinds_in_many_assertions_is_one_report() {
         turtle(&statements),
         [("creator".to_owned(), OBJECT_DATA, false)]
     );
+}
+
+/// Spec ([`two_kinds`]: the report is by term, then pair, the pairs in the order of
+/// [`nrese_owl::typing::PAIRS`]): 50 names each declared an object and a data property, and
+/// one declared an object, a data and an annotation property, give one report each, in
+/// ascending term order, and the third name its three pairs in the order of `PAIRS`
+/// (object/data, object/annotation, data/annotation).
+#[test]
+fn the_report_is_by_term_then_by_pair() {
+    let mut text = String::from("Prefix(:=<http://example.com/>)\nOntology(\n");
+    for i in 0..50 {
+        text.push_str(&format!(
+            "Declaration(ObjectProperty(:p{i})) Declaration(DataProperty(:p{i}))\n"
+        ));
+    }
+    text.push_str(
+        "Declaration(ObjectProperty(:q)) Declaration(DataProperty(:q)) \
+         Declaration(AnnotationProperty(:q))\n)",
+    );
+    let mut table = Table::default();
+    let (ontology, _) = read_functional(&text, &mut table);
+    let term = |name: &str| {
+        table
+            .iri(&format!("http://example.com/{name}"))
+            .expect(name)
+    };
+    let q = term("q");
+    let mut expected: Vec<(Term, [EntityKind; 2])> = (0..50)
+        .map(|i| (term(&format!("p{i}")), OBJECT_DATA))
+        .collect();
+    expected.sort_by_key(|&(t, _)| t);
+    let at = expected.partition_point(|&(t, _)| t < q);
+    for (k, kinds) in [OBJECT_DATA, OBJECT_ANNOTATION, DATA_ANNOTATION]
+        .into_iter()
+        .enumerate()
+    {
+        expected.insert(at + k, (q, kinds));
+    }
+    let found: Vec<(Term, [EntityKind; 2])> = two_kinds(&ontology)
+        .into_iter()
+        .map(|t| (t.term, t.kinds))
+        .collect();
+    assert_eq!(found, expected);
 }

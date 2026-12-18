@@ -2,71 +2,11 @@
 //! one for each name it marked, so the same input reaches its polls at the same units.
 
 use std::cell::Cell;
-use std::collections::HashMap;
 
 use crate::Poll;
-use crate::mapping::{TermKind, Terms};
-use crate::model::Term;
-use crate::ofn::{Intern, read_functional};
-
-/// Term ids for IRIs, literals (`"…"`) and blank nodes (`_:…`).
-#[derive(Default)]
-struct Table {
-    ids: HashMap<String, Term>,
-    names: Vec<String>,
-}
-
-impl Table {
-    fn id(&mut self, key: String) -> Term {
-        if let Some(&id) = self.ids.get(&key) {
-            return id;
-        }
-        let id = self.names.len() as Term;
-        self.names.push(key.clone());
-        self.ids.insert(key, id);
-        id
-    }
-}
-
-impl Terms for Table {
-    fn kind(&self, term: Term) -> TermKind {
-        match self.names[term as usize].as_bytes()[0] {
-            b'_' => TermKind::Blank,
-            b'"' => TermKind::Literal,
-            _ => TermKind::Iri,
-        }
-    }
-
-    fn lexical(&self, term: Term) -> Option<String> {
-        Some(self.names[term as usize].trim_matches('"').to_owned())
-    }
-
-    fn iri(&self, iri: &str) -> Option<Term> {
-        self.ids.get(iri).copied()
-    }
-
-    fn datatype(&self, _: Term) -> Option<String> {
-        None
-    }
-
-    fn iri_text(&self, term: Term) -> Option<String> {
-        (self.kind(term) == TermKind::Iri).then(|| self.names[term as usize].clone())
-    }
-}
-
-impl Intern for Table {
-    fn iri_id(&mut self, iri: &str) -> Term {
-        self.id(iri.to_owned())
-    }
-
-    fn literal_id(&mut self, lexical: &str, _: &str, _: Option<&str>) -> Term {
-        self.id(format!("\"{lexical}\""))
-    }
-
-    fn blank_id(&mut self, label: &str, _: u32) -> Term {
-        self.id(format!("_:{label}"))
-    }
-}
+use crate::mapping::Terms;
+use crate::ofn::read_functional;
+use crate::test_table::Table;
 
 /// Spec ([`crate::poll`]: a unit is work done, and the stop is polled every
 /// [`nrese_exec::POLL_UNITS`] units; the typing check counts each axiom and each name it
