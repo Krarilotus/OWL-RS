@@ -415,11 +415,9 @@ ex:A rdfs:subClassOf [ a owl:Restriction ; owl:onProperty ex:u ; owl:someValuesF
 /// restrictions. Under `dl-part` the DL engines name both things they left out: their role
 /// automaton and the reader's diagnostic.
 ///
-/// History: on 7 Dec this input stood for one within OWL 2 DL that only the engines' own
-/// role order excluded, and the record had to name that cause as the engines' alone. Since
-/// 18 Dec the reader checks SROIQ's order too. That is the engines' order: their automata
-/// are refused where Def. 2 has no order, and nowhere else. So no role hierarchy is now
-/// within OWL 2 DL yet refused by the engines alone, and the 7 Dec premise has no instance.
+/// The reader checks SROIQ's order, which is also the engines' order: their automata are
+/// refused where Def. 2 has no order, and nowhere else. So no role hierarchy is within OWL 2
+/// DL yet refused by the engines alone, and an input like this one is reported as irregular.
 #[tokio::test]
 async fn an_input_irregular_by_sroiqs_order_is_reported_as_an_irregular_hierarchy()
 -> Result<(), Box<dyn std::error::Error>> {

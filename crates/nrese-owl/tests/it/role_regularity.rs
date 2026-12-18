@@ -8,10 +8,9 @@ use super::Table;
 /// order §11.2 is meant to state); the engine leaves out the universal restriction over a
 /// role its automaton can't order.
 ///
-/// History: on 24 Nov the structural column read §11.2 literally, so three rows ("two
-/// chains linked by single inclusions", "a chain into its member's inverse", "an inverse
-/// target and a named link") were in OWL 2 DL and only the engine refused them. Since 18 Dec
-/// the reader also checks Def. 2's order, and all three are reported.
+/// Three rows ("two chains linked by single inclusions", "a chain into its member's
+/// inverse", "an inverse target and a named link") are admitted by §11.2 as printed but are
+/// irregular by Def. 2, so they are reported, not in OWL 2 DL.
 #[test]
 fn structural_membership_and_automaton_regularity_follow_their_own_orders() {
     let many_ends: String = (0..40)

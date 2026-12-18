@@ -20,9 +20,9 @@ const DISJUNCTION: &str = ":E a owl:Class .
 /// name on the right (Horrocks, Kutz and Sattler 2006, Def. 2) it is `q⁻∘p⁻ ⊑ p`, which needs
 /// `p⁻ ≺ p`, and their order makes `Inv(R) ≺ S` iff `R ≺ S`, so `p ≺ p`; the language of p,
 /// `q⁻ⁿ(p | q⁻p⁻)qⁿ`, is not regular. So it is reported, and consistency is unknown at each
-/// depth, its reason naming the pair. Until 18 Dec this test expected a consistency proof from
-/// the rules, on §11.2 as printed (which orders inverse uppers apart from their names); the
-/// design of 18 Dec reads §11.2 the SROIQ way and reports it rather than answering it.
+/// depth, its reason naming the pair. §11.2 as printed admits this hierarchy (it orders
+/// inverse uppers apart from their names), where a consistency proof from the rules would
+/// stand; under the SROIQ reading it is irregular, so it is reported and not answered.
 #[test]
 fn nested_inverse_chain_entailments_are_never_denied_and_the_irregular_hierarchy_is_reported() {
     let depths = [
@@ -89,9 +89,9 @@ fn engine_consistency_depends_on_the_regularity_of_the_automaton_it_uses() {
 /// hold and "yes" is wrong. The hierarchy `p∘q ⊑ p⁻` is outside OWL 2 DL's role regularity
 /// (Horrocks, Kutz and Sattler 2006, Def. 2: read `q⁻∘p⁻ ⊑ p`, it needs `p⁻ ≺ p`, and with
 /// `Inv(R) ≺ S` iff `R ≺ S` that is `p ≺ p`), so the answer is unknown, its reason the
-/// irregular hierarchy. Until 18 Dec this test expected the probe's definite "no", which
-/// needs no role automaton, on §11.2 as printed; the design of 18 Dec reads §11.2 the SROIQ
-/// way and reports the premise rather than answering over it.
+/// irregular hierarchy. §11.2 as printed admits this hierarchy, where the probe's definite
+/// "no" needs no role automaton; under the SROIQ reading it is irregular, so the premise is
+/// reported and not answered over.
 #[test]
 fn a_non_entailment_under_the_irregular_hierarchy_is_never_affirmed_and_is_reported() {
     let dl = pipeline();
@@ -118,8 +118,8 @@ fn a_non_entailment_under_the_irregular_hierarchy_is_never_affirmed_and_is_repor
 /// An impossible order is reported and lowers the commit's consistency verdict and
 /// a read's completeness, as a non-simple property in a cardinality restriction does.
 /// A hierarchy satisfying the structural order has no such diagnostic. A chain into an
-/// inverse target, which until 18 Dec stood here as an engine limit without a diagnostic, is
-/// outside that order when read the SROIQ way, and is reported.
+/// inverse target is admitted by §11.2 as printed but is outside that order when read the
+/// SROIQ way, and is reported.
 #[test]
 fn structural_regularity_violations_are_reported_and_lower_consistency_and_completeness() {
     let two_chains = ":u owl:propertyChainAxiom ( :f :b ) .
@@ -176,7 +176,7 @@ fn structural_regularity_violations_are_reported_and_lower_consistency_and_compl
         ),
         (
             // p∘q ⊑ p⁻ is q⁻∘p⁻ ⊑ p (Def. 2), needing p⁻ ≺ p, so p ≺ p: irregular in SROIQ.
-            // Until 18 Dec this row expected no diagnostic, on §11.2 as printed.
+            // §11.2 as printed admits it.
             "inverse target",
             format!("{INVERSE_CHAIN} {RESTRICTION} {DISJUNCTION}"),
             true,

@@ -56,9 +56,10 @@ fn a_name_declared_two_kinds_is_never_certified() {
 /// A chain into an inverse target, `p∘q ⊑ p⁻`, is outside OWL 2 DL's role regularity, and the
 /// report names the restriction it breaks. Read with a role name on the right (Horrocks, Kutz and
 /// Sattler 2006, Def. 2) it is `q⁻∘p⁻ ⊑ p`, which needs `p⁻ ≺ p`; their order makes `Inv(R) ≺ S`
-/// iff `R ≺ S`, so `p ≺ p`. The language of p, `q⁻ⁿ(p | q⁻p⁻)qⁿ`, is not regular. Until 18 Dec
-/// this test expected only an engine limit, on §11.2 as printed (which orders inverse uppers
-/// apart from their names); the design of 18 Dec reads §11.2 the SROIQ way and reports it.
+/// iff `R ≺ S`, so `p ≺ p`. The language of p, `q⁻ⁿ(p | q⁻p⁻)qⁿ`, is not regular. §11.2 as
+/// printed admits this hierarchy (it orders inverse uppers apart from their names); under the
+/// SROIQ reading it is irregular, so it is reported as a structural violation, not only an
+/// engine limit.
 #[test]
 fn role_regularity_a_chain_into_an_inverse_upper_is_a_structural_violation() {
     let mut table = read::Table::default();

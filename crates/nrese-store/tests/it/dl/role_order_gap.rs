@@ -53,7 +53,7 @@ fn bounded(limit: Duration, probe: impl FnOnce() -> String + Send + 'static) -> 
     }
 }
 
-/// Spec (the Direct Semantics, and the design of 18 Dec: §11.2 read the SROIQ way, so that an
+/// Spec (the Direct Semantics, and §11.2 read the SROIQ way, HKS 2006 Def. 2, so that an
 /// ontology failing only the stricter reading is reported as outside OWL 2 DL's guarantee,
 /// not answered). At depths 1 to 3:
 /// - the entailment `u0 A v0` holds, so a definite "no" is wrong;
