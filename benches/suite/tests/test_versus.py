@@ -63,12 +63,12 @@ class Versus(unittest.TestCase):
         plain = {"nrese": {"q1": 10, "q2": 20}, "qlever": {"q1": 40, "q2": 80}}
         # Query ids a problem's text once split wrongly ("q 1"), and a query file named reason.rq,
         # which is a query, not a rule engine's materialisation.
-        odd = {"nrese": {"q 1": 10, "reason": 20}, "qlever": {"q 1": 40, "reason": 80}}
+        odd = {"nrese": {"q 1": 10, "reason": 20, "(reason)": 30}, "qlever": {"q 1": 40, "reason": 80, "(reason)": 90}}
         for times, kept, timed, checked, verdict, problem in (
                 (plain, {"q1"}, "1/2", "answers.json", "win", "q2 missing"),  # q2 left out of a recorded case
                 (plain, set(), "0/2", "none: no verdict captured", "no-verdict",  # another case's verdicts only
                  "q2 unchecked: no verdict captured"),
-                (odd, set(), "0/2", "none: no verdict captured", "no-verdict", "reason unchecked: no verdict captured")):
+                (odd, set(), "0/3", "none: no verdict captured", "no-verdict", "reason unchecked: no verdict captured")):
             with self.subTest(queries=sorted(times["nrese"]), kept=sorted(kept)), tempfile.TemporaryDirectory() as tmp:
                 run(Path(tmp), times)
                 answers = Path(tmp) / "answers.json"
@@ -81,6 +81,21 @@ class Versus(unittest.TestCase):
                 self.assertEqual(found["checked"], checked)
                 self.assertEqual(found["verdict"], verdict)
                 self.assertIn(problem, found["answers"])
+
+    def test_a_rule_engine_s_failed_materialisation_is_never_timed(self):
+        """versus.py's spec: for a rule engine, `reason` (its materialisation) is timed only where it
+        ran and its relation counts passed. One failed run of NRESE's leaves nothing to time."""
+        with tempfile.TemporaryDirectory() as tmp:
+            writer = Writer(Path(tmp) / "results.csv")
+            for system, statuses in (("nrese", ("ok", "failed", "ok")), ("nemo", ("ok", "ok", "ok"))):
+                for n, state in enumerate(statuses, start=1):
+                    base = dict(date="d", host="h", runtime="native", system=system, version="-", publish="free",
+                                workload="fast", tier="c~plain", regime="none", run=n)
+                    writer.write(Result(**base, task="reason", status=state, ms=10.0 if system == "nrese" else 40.0))
+                    writer.write(Result(**base, task="count", item="count:r", status="ok"))
+            found = {e["system"]: e for e in versus.versus(Path(tmp))}["nemo"]
+        self.assertIn("reason failed (nrese)", found["answers"])
+        self.assertEqual((found["timed"], found["verdict"]), ("0/1", "no-verdict"))
 
     def test_a_wrong_answer_is_never_timed(self):
         found = self.entries({"nrese": {"q1": 10, "q2": 20}, "qlever": {"q1": 40, "q2": 1}},

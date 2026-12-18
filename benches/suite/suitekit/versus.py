@@ -33,9 +33,9 @@ from .compare import CROSS_SYSTEM_KIND, bootstrap_ratio, thin
 from .schema import read
 
 THRESHOLD, MIN_MS = 0.10, 2.0
-# A rule engine's materialisation, timed beside the queries: a key no query's id can be (a query
-# file named reason.rq is the query `reason`).
-REASON = "(reason)"
+# A rule engine's materialisation, timed beside the queries: a key no query's id can be, as no file
+# name holds a NUL (a query file named reason.rq is the query `reason`).
+REASON = "\0reason"
 
 
 def number(text) -> float | None:
@@ -146,7 +146,11 @@ def versus(directory: Path, home_turfs: dict[str, str] | None = None) -> list[di
         for who, s, own in (("nrese", nrese, ours), (system, other, mine)):
             for q in both:
                 if q == REASON:
-                    continue  # a rule engine's materialisation: checked by its relation counts below
+                    # A rule engine's materialisation: every run of it ok, and its relation counts below.
+                    if s["status"][q] != {"ok"}:
+                        problems.append(f"reason {'/'.join(sorted(s['status'][q] - {'ok'}))} ({who})")
+                        bad.add(q)
+                    continue
                 # Its answer in the regime of each row of it (the driver runs a system in one).
                 found = {verdicts.of(workload, tier, r["regime"], q, who)
                          for r in own if r["task"] == "query" and r["item"] == q}
