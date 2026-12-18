@@ -2,9 +2,16 @@ use nrese_owl::{Diagnostic, Unsupported, normalise, read_functional};
 
 use super::Table;
 
-/// OWL 2 Structural Specification §11.2 and Horrocks, Kutz and Sattler's Definition 2
-/// impose different role orders. A hierarchy can be in OWL 2 DL and still leave the
-/// engine's universal restriction over its non-regular role unsupported.
+/// The reader's structural check and the engine's automata each judge a role hierarchy by
+/// its own order. The reader reports a hierarchy that §11.2 as printed admits but that has
+/// no regular order by Horrocks, Kutz and Sattler (KR 2006, Def. 2 with footnote 2, the
+/// order §11.2 is meant to state); the engine leaves out the universal restriction over a
+/// role its automaton can't order.
+///
+/// History: on 24 Nov the structural column read §11.2 literally, so three rows ("two
+/// chains linked by single inclusions", "a chain into its member's inverse", "an inverse
+/// target and a named link") were in OWL 2 DL and only the engine refused them. Since 18 Dec
+/// the reader also checks Def. 2's order, and all three are reported.
 #[test]
 fn structural_membership_and_automaton_regularity_follow_their_own_orders() {
     let many_ends: String = (0..40)
@@ -44,14 +51,14 @@ fn structural_membership_and_automaton_regularity_follow_their_own_orders() {
              SubObjectPropertyOf(ObjectPropertyChain(:c :g) :d)
              SubObjectPropertyOf(:d :a)",
             "b",
-            true,
+            false,
             false,
         ),
         (
             "a chain into its member's inverse",
             "SubObjectPropertyOf(ObjectPropertyChain(:p :q) ObjectInverseOf(:p))",
             "p",
-            true,
+            false,
             false,
         ),
         (
@@ -65,7 +72,7 @@ fn structural_membership_and_automaton_regularity_follow_their_own_orders() {
             "an inverse target and a named link",
             &named_link,
             "r",
-            true,
+            false,
             false,
         ),
         (
