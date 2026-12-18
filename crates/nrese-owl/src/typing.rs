@@ -337,3 +337,6 @@ impl Check<'_> {
         }
     }
 }
+
+#[cfg(test)]
+mod stop_tests;
