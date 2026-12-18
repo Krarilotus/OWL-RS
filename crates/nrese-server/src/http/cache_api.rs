@@ -136,17 +136,14 @@ pub async fn pin_put(
     let store = state.store();
     let cancellation = nrese_store::CancellationToken::new();
     let token = cancellation.clone();
-    let pinning = tokio::task::spawn_blocking(move || store.pin_query(&name, &request, &token));
-    let pinned = match tokio::time::timeout(policy.timeouts.query, pinning).await {
-        Ok(joined) => joined.map_err(|error| ApiError::internal(error.to_string()))?,
-        Err(_) => {
-            cancellation.cancel();
-            return Err(ApiError::timeout(
-                "pinning ran the query past the policy timeout",
-            ));
-        }
-    };
-    let pinned = pinned.map_err(|error| super::sparql::map_query_error(&policy, error))?;
+    let pinned = super::blocking::within(
+        policy.timeouts.query,
+        cancellation,
+        "pinning ran the query past the policy timeout",
+        move || store.pin_query(&name, &request, &token),
+    )
+    .await?
+    .map_err(|error| super::sparql::map_query_error(&policy, error))?;
     Ok(Json(PinView::from(pinned)).into_response())
 }
 

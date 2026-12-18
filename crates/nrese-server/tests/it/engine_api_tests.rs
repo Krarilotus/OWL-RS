@@ -1778,6 +1778,100 @@ async fn query_results_are_pinned_listed_and_unpinned() {
     assert_eq!(status, StatusCode::NO_CONTENT);
 }
 
+/// Pinning a query whose client is gone stops: the server drops the handler, and the
+/// pin's query ends at its next cancellation check instead of running on unobserved (the
+/// contract of `http::blocking`, which the server's other blocking handlers follow).
+///
+/// The pinned query counts a three-way cross product of 1,000 rows (10⁹ rows through a
+/// filter): it runs for tens of seconds on its own and checks its token while it runs. The
+/// policy allows it an hour, so no time limit ends it. The runtime has one blocking thread,
+/// which the pin takes; a probe given to the pool after the client has gone runs only once
+/// the pin's query has ended. The bound, `STOPS_WITHIN`, is far above how long a cancelled
+/// query takes to see its token and far below the query's own length.
+#[test]
+fn pinning_a_query_whose_client_is_gone_stops() {
+    const STOPS_WITHIN: std::time::Duration = std::time::Duration::from_secs(5);
+    let blocking_threads = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let pin_started = std::sync::Arc::new(tokio::sync::Notify::new());
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .max_blocking_threads(1)
+        .on_thread_start({
+            let (blocking_threads, pin_started) = (
+                std::sync::Arc::clone(&blocking_threads),
+                std::sync::Arc::clone(&pin_started),
+            );
+            move || {
+                blocking_threads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                pin_started.notify_one();
+            }
+        })
+        .build()
+        .unwrap();
+    // The rows are loaded when the store opens, so no write uses the runtime's pool.
+    let dir = tempfile::tempdir().unwrap();
+    let rows = dir.path().join("rows.nt");
+    let triples: String = (0..1_000)
+        .map(|i| format!("<urn:s{i}> <urn:p> \"v{i}\" .\n"))
+        .collect();
+    std::fs::write(&rows, triples).unwrap();
+    let policy = PolicyConfig {
+        timeouts: RequestTimeouts {
+            query: std::time::Duration::from_secs(3_600),
+            ..RequestTimeouts::default()
+        },
+        ..PolicyConfig::default()
+    };
+    let stopped = runtime.block_on(async {
+        let app = test_app_with_store_config(
+            StoreConfig::in_memory().with_ontology(rows),
+            policy,
+            ReasonerConfig::default(),
+        )
+        .unwrap();
+        let query = "SELECT (COUNT(*) AS ?n) \
+                     WHERE { ?a <urn:p> ?b . ?c <urn:p> ?d . ?e <urn:p> ?f FILTER(?b != ?f) }";
+        // Nothing before the pin has used the pool, so the first blocking thread the
+        // runtime starts is the pin's.
+        assert_eq!(
+            blocking_threads.load(std::sync::atomic::Ordering::SeqCst),
+            0
+        );
+        let mut client = tokio::spawn({
+            let app = app.clone();
+            async move {
+                send(
+                    &app,
+                    Method::PUT,
+                    "/api/v1/repositories/nrese/cache/pins/runaway",
+                    Some("application/sparql-query"),
+                    query,
+                )
+                .await
+            }
+        });
+        // A request that ends without starting its pin fails here instead of waiting on.
+        tokio::select! {
+            () = pin_started.notified() => {}
+            ended = &mut client => panic!("the request ended before its pin started: {ended:?}"),
+        }
+        client.abort();
+        let gone = client.await;
+        assert!(
+            gone.as_ref().is_err_and(|error| error.is_cancelled()),
+            "the pin ended before its client left: {gone:?}"
+        );
+        let probe = tokio::task::spawn_blocking(|| ());
+        tokio::time::timeout(STOPS_WITHIN, probe).await.is_ok()
+    });
+    // Not `drop`: a query that runs on would hold the runtime's shutdown until it ends.
+    runtime.shutdown_background();
+    assert!(
+        stopped,
+        "the pin's query ran on for {STOPS_WITHIN:?} after its client was gone"
+    );
+}
+
 /// A change of the default repository's reasoning that fails after publishing its
 /// inferences, and can't restore the old ones either (neither reasoning's state file can be
 /// written: its staging name `reasoning.state.tmp` taken), leaves the default repository
