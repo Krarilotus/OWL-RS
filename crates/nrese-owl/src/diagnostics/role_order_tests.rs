@@ -1,8 +1,9 @@
 //! The role-order check (*OWL 2 Structural Specification* §11.2) on generated role
 //! hierarchies: the work it counts as they grow, the pair it reports, and its decisions
-//! against the search over every pair of the order it replaced.
+//! against the search over every pair of the printed order it replaced and against SROIQ's
+//! definition (Horrocks, Kutz and Sattler 2006, Def. 2), each written apart from the check.
 
-use std::collections::{BTreeMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 
 use super::role_order::impossible_role_order;
 use super::*;
@@ -317,20 +318,18 @@ fn every_generated_hierarchy_costs_work_near_linear_in_its_size() {
     assert!(past.is_empty(), "work grew past near-linear: {past:?}");
 }
 
-/// Spec: where the order can't exist, the check reports a pair the QL admission reads (it
-/// disputes the lower property). Where the order is reflexive, the first upper of the
-/// required pairs, in the order of their axioms, on a cycle, below itself. A single inclusion
-/// requires its pair too (the SROIQ reading), so an inclusion against a chain's order closes
-/// a cycle of required pairs:
-/// - an inclusion against every level: the second level's property (the first inclusion's
-///   upper);
-/// - one inclusion against the deepest level: the deepest level's property (that inclusion's
-///   upper);
-/// - a long chain whose upper is included in its last member: the chain's upper;
-/// - a chain of two whose upper is included in its first member: that upper.
+/// Spec: where the order of §11.2 as printed can't exist, the check reports that reading's
+/// pair, which the QL admission reads (it disputes the lower property). Against the
+/// hierarchy, the first upper in property order with a lower it reaches by inclusions, and the
+/// first such lower its walk takes:
+/// - an inclusion against every level: the first level's property and the second's;
+/// - one inclusion against the deepest level: that level's pair;
+/// - a long chain whose upper is included in its last member: that member and the upper;
+/// - a chain of two whose upper is included in its first member: that member and the upper.
 ///
-/// A chain of more than two whose first and last elements are its upper requires that upper
-/// below itself:
+/// Where the order is reflexive, the first upper of the required pairs, in the order of
+/// their axioms, on a cycle, below itself; a chain of more than two whose first and last
+/// elements are its upper requires that upper below itself:
 /// - two chains over each other at the deepest level: the deepest level's property;
 /// - the deep chain closed into a cycle: the closing chain's upper, the deepest level's;
 /// - a chain whose middle element is its upper, then a chain whose first and last elements
@@ -362,17 +361,17 @@ fn an_irregular_hierarchy_reports_its_pair() {
         (
             "against every level",
             against_every_level,
-            (at(A, 1), at(A, 1)),
+            (at(A, 1), at(A, 0)),
         ),
         (
             "against the deepest",
             against_the_deepest,
-            (at(A, 100), at(A, 100)),
+            (at(A, 100), at(A, 99)),
         ),
         (
             "long, reaching a member",
             long_reaching_a_member,
-            (named(U), named(U)),
+            (at(P, 99), named(U)),
         ),
         (
             "a chain's upper included in its first member",
@@ -380,7 +379,7 @@ fn an_irregular_hierarchy_reports_its_pair() {
                 chain(&[named(A), named(Z)], named(P)),
                 sub(named(P), named(A)),
             ],
-            (named(P), named(P)),
+            (named(A), named(P)),
         ),
         (
             "two chains at the deepest",
@@ -411,25 +410,101 @@ fn an_irregular_hierarchy_reports_its_pair() {
     }
 }
 
-/// Spec (§11.2 read the SROIQ way, Horrocks, Kutz and Sattler 2006): single inclusions take
-/// part in the order, except within one role class.
-/// - P ⊑ A, Q ⊑ B, C∘B ⊑ P, A∘C ⊑ Q pass §11.2 as printed (B, C < P and A, C < Q), but the
-///   inclusions add P < A and Q < B, closing B < P < A < Q < B: reported, Q below itself (the
-///   first required upper on the cycle; the chain A∘C ⊑ Q sorts first).
-/// - A hierarchy of inclusions alone, without a cycle, has an order: nothing reported.
-/// - A chain into B beside B ≡ C, beside B and C inverse to each other, beside B symmetric,
-///   or beside B ⊑ C and C ⊑ B: B and C are one role (a cycle of inclusions), with no order
-///   between them, so nothing is reported.
+/// Spec (§11.2 read the SROIQ way: Horrocks, Kutz and Sattler 2006, Def. 2 and footnote 2).
+/// What §11.2 as printed admits but SROIQ forbids is reported, its pair a property below
+/// itself; what neither forbids isn't; what the printed reading forbids stays reported.
+///
+/// Reported: the five-property cycle (A ⊒ C∘A∘C, a language not regular), written five
+/// ways, and an inverse cycle of chains alone:
+/// - P ⊑ A, Q ⊑ B, C∘B ⊑ P, A∘C ⊑ Q: the inclusions require P ≺ A and Q ≺ B, closing
+///   B ≺ P ≺ A ≺ Q ≺ B;
+/// - the same with P ≡ A and Q ≡ B: one role each (footnote 2), so the chains read C∘B ⊑ A and
+///   A∘C ⊑ B, needing B ≺ A ≺ B;
+/// - the same with P ⊑ A, A ⊑ P, Q ⊑ B and B ⊑ Q;
+/// - the same with P ≡ A and Q ≡ B written through inverse properties (P inverse of X, X
+///   inverse of A);
+/// - the same with inverse uppers, P ⊑ A⁻, Q ⊑ B⁻, C∘B ⊑ P⁻, A∘C ⊑ Q⁻: read with a role name on
+///   the right (Def. 2: `w ⊑ R⁻` as `Inv(w) ⊑ R`), P⁻ ≺ A, B⁻ ≺ P, Q⁻ ≺ B and A⁻ ≺ Q, which
+///   with `S ≺ R` iff `S⁻ ≺ R` close B ≺ P ≺ A ≺ Q ≺ B;
+/// - S∘T ⊑ R⁻ and R⁻∘U ⊑ S⁻: read T⁻∘S⁻ ⊑ R and U⁻∘R ⊑ S, so S⁻ ≺ R and R ≺ S, hence S ≺ R ≺ S.
+///
+/// Not reported: inclusions alone without a cycle; a chain into B beside B ≡ C, beside B and C
+/// inverse to each other, beside B symmetric, or beside B ⊑ C and C ⊑ B (one role, no order
+/// between B and C).
+///
+/// Still reported by the printed reading, though SROIQ admits it after footnote 2: A∘Z ⊑ B
+/// with A ≡ B (A < B, and B →* A), its pair (A, B).
 #[test]
-fn single_inclusions_join_the_order_except_within_one_role_class() {
+fn the_sroiq_reading_reports_what_the_printed_one_admits() {
     let q = named(U);
-    let five = vec![
-        sub(named(P), named(A)),
-        sub(q, named(B)),
+    let chains = [
         chain(&[named(C), named(B)], named(P)),
         chain(&[named(A), named(C)], q),
     ];
-    assert_eq!(checked(five).0, Some((q, q)), "the five-property cycle");
+    let with =
+        |extra: Vec<Axiom>| -> Vec<Axiom> { extra.into_iter().chain(chains.clone()).collect() };
+    let equal = |a: ObjProp, b: ObjProp| Axiom::EquivalentObjectProperties(vec![a, b]);
+    let inverse_of = |a: ObjProp, b: ObjProp| Axiom::InverseObjectProperties(a, b);
+    let reported = [
+        (
+            "plain",
+            with(vec![sub(named(P), named(A)), sub(q, named(B))]),
+        ),
+        (
+            "through equivalences",
+            with(vec![equal(named(P), named(A)), equal(q, named(B))]),
+        ),
+        (
+            "both ways",
+            with(vec![
+                sub(named(P), named(A)),
+                sub(named(A), named(P)),
+                sub(q, named(B)),
+                sub(named(B), q),
+            ]),
+        ),
+        (
+            "through inverse properties",
+            with(vec![
+                inverse_of(named(P), named(Z)),
+                inverse_of(named(Z), named(A)),
+                inverse_of(q, named(ZS)),
+                inverse_of(named(ZS), named(B)),
+            ]),
+        ),
+        (
+            "inverse uppers",
+            vec![
+                sub(named(P), inverse(A)),
+                sub(q, inverse(B)),
+                chain(&[named(C), named(B)], inverse(P)),
+                chain(&[named(A), named(C)], inverse(U)),
+            ],
+        ),
+        (
+            "an inverse cycle of chains alone",
+            vec![
+                chain(&[named(A), named(B)], inverse(P)),
+                chain(&[inverse(P), named(C)], inverse(A)),
+            ],
+        ),
+    ];
+    for (name, axioms) in reported {
+        let found = checked(axioms).0;
+        assert!(
+            found.is_some_and(|(lower, upper)| lower == upper),
+            "{name}: {found:?}"
+        );
+    }
+    let letter = vec![
+        chain(&[named(A), named(Z)], named(B)),
+        equal(named(A), named(B)),
+    ];
+    assert_eq!(
+        checked(letter).0,
+        Some((named(A), named(B))),
+        "the printed reading's pair"
+    );
     let plain = vec![
         sub(named(P), named(A)),
         sub(named(A), named(B)),
@@ -469,39 +544,17 @@ fn single_inclusions_join_the_order_except_within_one_role_class() {
 /// there is none, each upper's walk of the hierarchy for a lower it reaches. With the pairs.
 /// At a chain of more than two whose first and last elements are its upper, it returns that
 /// upper below itself at its scan, before any pair, as it did; with `scan_returns` false it
-/// holds that upper below itself as a required pair instead. A single inclusion `S ⊑ R`
-/// requires `S < R` too (the SROIQ reading), unless S and R reach each other by inclusions.
+/// holds that upper below itself as a required pair instead. This is §11.2 as printed: only
+/// chains require pairs.
 fn reference(ontology: &ReadView, scan_returns: bool) -> (Option<Pair>, HashSet<Pair>) {
     let top = ontology.builtin.top_object.map(ObjProp::Named);
     let hierarchy = reference_hierarchy(ontology);
-    let reaches = |from: ObjProp, to: ObjProp| {
-        let mut seen = HashSet::new();
-        let mut todo = vec![from];
-        while let Some(p) = todo.pop() {
-            if p == to {
-                return true;
-            }
-            if seen.insert(p) {
-                todo.extend(hierarchy.get(&p).into_iter().flatten().copied());
-            }
-        }
-        false
-    };
     let mut pairs = VecDeque::new();
     for axiom in &ontology.axioms {
         let Axiom::SubObjectPropertyOf(chain, upper) = axiom else {
             continue;
         };
-        if Some(*upper) == top {
-            continue;
-        }
-        if let [lower] = chain.as_slice() {
-            if !(reaches(*lower, *upper) && reaches(*upper, *lower)) {
-                pairs.push_back((*lower, *upper));
-            }
-            continue;
-        }
-        if chain.len() < 2 {
+        if chain.len() < 2 || Some(*upper) == top {
             continue;
         }
         let last = chain.len() - 1;
@@ -588,16 +641,123 @@ fn reference_hierarchy(ontology: &ReadView) -> HashMap<ObjProp, Vec<ObjProp>> {
     hierarchy
 }
 
-/// Whether the check agrees with [`reference`] on `axioms`: the same decision; against the
-/// hierarchy, the same pair; where the order is reflexive, a property the reference's order
-/// holds below itself. Where the reference returns at its scan, before any pair, that order
-/// is its order with the scanned chain's upper held below itself.
+/// Whether the role hierarchy is irregular by SROIQ (Horrocks, Kutz and Sattler 2006, Def. 2
+/// with footnote 2), from the definition, sharing nothing with the check but the hierarchy's
+/// reading of the axioms ([`reference_hierarchy`]):
+/// - roles in one cycle of inclusions are one role: each is replaced by the least of its cycle
+///   (footnote 2), its cycle found by reaching both ways;
+/// - each inclusion into a role other than top is read with a role name on the right: `w ⊑
+///   R⁻` as `Inv(w) ⊑ R`, `Inv(w)` the reversed chain of inverses;
+/// - Def. 2's forms give the pairs `S ≺ R` it needs: none for `R R ⊑ R`, `R ⊑ R` or `R⁻ ⊑ R`;
+///   for `R w ⊑ R` or `w R ⊑ R` the elements of w; for `R w R ⊑ R` (no form) R itself; else
+///   every element;
+/// - ≺ must be a strict order with `S ≺ R` iff `Inv(S) ≺ R`: the least relation holding the
+///   pairs, closed under that and transitivity, must be irreflexive.
+fn sroiq_irregular(ontology: &ReadView) -> bool {
+    let top = ontology.builtin.top_object.map(ObjProp::Named);
+    let hierarchy = reference_hierarchy(ontology);
+    let reaches = |from: ObjProp, to: ObjProp| {
+        let mut seen = HashSet::new();
+        let mut todo = vec![from];
+        while let Some(p) = todo.pop() {
+            if p == to {
+                return true;
+            }
+            if seen.insert(p) {
+                todo.extend(hierarchy.get(&p).into_iter().flatten().copied());
+            }
+        }
+        false
+    };
+    let mut roles = BTreeSet::new();
+    for axiom in &ontology.axioms {
+        let named: Vec<ObjProp> = match axiom {
+            Axiom::SubObjectPropertyOf(chain, upper) => {
+                chain.iter().copied().chain([*upper]).collect()
+            }
+            Axiom::EquivalentObjectProperties(ps) => ps.clone(),
+            Axiom::InverseObjectProperties(a, b) => vec![*a, *b],
+            Axiom::ObjectCharacteristic(_, p) => vec![*p],
+            _ => Vec::new(),
+        };
+        for p in named {
+            roles.extend([p, p.inverse()]);
+        }
+    }
+    let one_role: HashMap<ObjProp, ObjProp> = roles
+        .iter()
+        .map(|&p| {
+            let least = (roles.iter().copied())
+                .find(|&q| reaches(p, q) && reaches(q, p))
+                .unwrap_or(p);
+            (p, least)
+        })
+        .collect();
+    let role = |p: ObjProp| one_role.get(&p).copied().unwrap_or(p);
+    let mut order: BTreeSet<Pair> = BTreeSet::new();
+    for axiom in &ontology.axioms {
+        let Axiom::SubObjectPropertyOf(chain, upper) = axiom else {
+            continue;
+        };
+        if Some(*upper) == top {
+            continue;
+        }
+        let (w, r): (Vec<ObjProp>, ObjProp) = match *upper {
+            ObjProp::Named(_) => (chain.clone(), *upper),
+            ObjProp::Inverse(_) => (
+                chain.iter().rev().map(|p| p.inverse()).collect(),
+                upper.inverse(),
+            ),
+        };
+        let (r, r_inverse) = (role(r), role(r.inverse()));
+        let w: Vec<ObjProp> = w.into_iter().map(role).collect();
+        let lowers: Vec<ObjProp> = match w.as_slice() {
+            [s] if *s == r || *s == r_inverse => Vec::new(),
+            [s] => vec![*s],
+            [a, b] if *a == r && *b == r => Vec::new(),
+            [first, .., last] if *first == r && *last == r => vec![r],
+            [first, rest @ ..] if *first == r => rest.to_vec(),
+            [rest @ .., last] if *last == r => rest.to_vec(),
+            all => all.to_vec(),
+        };
+        order.extend(lowers.into_iter().map(|s| (s, r)));
+    }
+    loop {
+        let mut next: Vec<Pair> = order.iter().map(|&(s, r)| (role(s.inverse()), r)).collect();
+        for &(a, b) in &order {
+            next.extend(
+                order
+                    .range((b, ObjProp::Named(0))..)
+                    .take_while(|(x, _)| *x == b)
+                    .map(|&(_, c)| (a, c)),
+            );
+        }
+        let before = order.len();
+        order.extend(next);
+        if order.len() == before {
+            return order.iter().any(|(a, b)| a == b);
+        }
+    }
+}
+
+/// Whether the check agrees with [`reference`] (§11.2 as printed) and [`sroiq_irregular`]
+/// (SROIQ) on `axioms`. Where the printed reading forbids the order: the same decision;
+/// against the hierarchy, the same pair; where the order is reflexive, a property the
+/// reference's order holds below itself (where the reference returns at its scan, before any
+/// pair, that order is its order with the scanned chain's upper held below itself). Where only
+/// SROIQ forbids it: a property reported below itself. Where neither does: nothing reported.
 fn agrees(axioms: Vec<Axiom>) -> Result<(), String> {
     let ontology = ontology(axioms);
     let (old, pairs) = reference(&ontology, true);
     let new = impossible_role_order(&ontology, &mut Poll::unstopped()).expect("never stops");
     match (old, new) {
-        (None, None) => Ok(()),
+        (None, None) if !sroiq_irregular(&ontology) => Ok(()),
+        (None, None) => Err("irregular by SROIQ, not reported".to_owned()),
+        (None, Some((x, y))) if x == y && sroiq_irregular(&ontology) => Ok(()),
+        (None, Some(new)) => Err(format!(
+            "SROIQ irregular: {}; check {new:?}",
+            sroiq_irregular(&ontology)
+        )),
         (Some((l, u)), Some((x, y))) if l == u => {
             let pairs = if pairs.is_empty() {
                 reference(&ontology, false).1
@@ -615,12 +775,13 @@ fn agrees(axioms: Vec<Axiom>) -> Result<(), String> {
     }
 }
 
-/// Spec: the check decides as the search over every pair of the order it replaced, on
-/// every generated hierarchy at small sizes and on random small role hierarchies (chains
-/// with inverses, into top or with their upper at an end, inclusions, equivalences, inverse
-/// and symmetric properties): the same decision, the same pair against the hierarchy, and
-/// for a reflexive order a property that order holds below itself. Also on uppers sharing
-/// one inclusion path, whose work grows with their number times the path's length.
+/// Spec: the check decides as the search over every pair of the printed order it replaced
+/// ([`reference`]) and, where that admits the hierarchy, as SROIQ's definition
+/// ([`sroiq_irregular`]), on every generated hierarchy at small sizes and on random small role
+/// hierarchies (chains with inverses, into top, with their upper at an end or an inverse upper,
+/// inclusions, equivalences, inverse and symmetric properties): see [`agrees`]. Also on uppers
+/// sharing one inclusion path, whose work in the printed reading's walk grows with their number
+/// times the path's length.
 #[test]
 fn the_check_decides_as_the_search_over_every_pair() {
     let mut wrong = Vec::new();
