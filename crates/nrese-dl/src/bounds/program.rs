@@ -359,9 +359,11 @@ impl Program {
 
     /// The predicates whose object values the rules compare by term: in a rule body, with
     /// a constant object or an object variable another atom reads (a key's values, a
-    /// negative assertion's, a `hasValue`'s). Other objects are only carried, never
-    /// compared. The equality rules' atoms with a variable predicate join only over
-    /// `owl:sameAs`, which no literal has in U1.
+    /// negative assertion's, a `hasValue`'s), and every predicate whose object a rule
+    /// carries into a compared one's (a subproperty's values are its super-property's, so a
+    /// key on the one compares the values written on the other). Other objects are only
+    /// carried, never compared. The equality rules' atoms with a variable predicate join
+    /// only over `owl:sameAs`, which no literal has in U1.
     pub fn compared_predicates(&self) -> &HashSet<Term> {
         &self.compared
     }
@@ -385,6 +387,31 @@ impl Program {
                 if read {
                     compared.insert(p);
                 }
+            }
+        }
+        // A value a rule carries into a compared predicate's object is compared there, so the
+        // predicate it came from is compared too: up to a fixpoint, one more predicate a round.
+        loop {
+            let before = compared.len();
+            for rule in &self.rules {
+                for head in &rule.head {
+                    let [_, Slot::Const(q), object @ Slot::Var(_)] = head.0 else {
+                        continue;
+                    };
+                    if !compared.contains(&q) {
+                        continue;
+                    }
+                    for atom in &rule.body {
+                        if let [_, Slot::Const(p), o] = atom.0
+                            && o == object
+                        {
+                            compared.insert(p);
+                        }
+                    }
+                }
+            }
+            if compared.len() == before {
+                break;
             }
         }
         self.compared = compared;

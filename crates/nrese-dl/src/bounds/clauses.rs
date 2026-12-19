@@ -181,8 +181,10 @@ impl<A> Compiler<'_, A> {
                     range,
                     var,
                 } => {
-                    if self.ranges.eval(*range).over.is_empty() {
-                        // `≥ n` (n ≥ 1) over no values: a false disjunct.
+                    if self.ranges.eval(*range).is_empty() {
+                        // `≥ n` (n ≥ 1) over no values, of the map's or outside it: a false
+                        // disjunct. A range with no value of the map may hold values outside
+                        // it, which a model can give (`∃p.¬(every datatype of the map)`).
                         false_atoms += 1;
                         continue;
                     }
@@ -209,10 +211,13 @@ impl<A> Compiler<'_, A> {
                 }
                 HeadAtom::DataIn(range, _) => {
                     let values = self.ranges.eval(*range);
-                    if values.over.is_empty() {
+                    if values.is_empty() {
                         // A value in no values (`≤ 0 d`, `∀ d.⊥`): a false disjunct.
                         false_atoms += 1;
-                    } else if !values.under.complement().is_empty() {
+                    } else if !values.holds_every_value() {
+                        // A range that holds every value of the map may still miss a literal's
+                        // outside it: only one that holds every value under every map tests
+                        // nothing.
                         approx.data = true;
                         unchecked.get_or_insert("data values tested against a data range");
                     }

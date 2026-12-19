@@ -1055,6 +1055,12 @@ impl std::fmt::Debug for Bounds {
 pub(crate) const UPPER_VIEW_REFUSED: &str =
     "the upper bound isn't available: its view doesn't fit the queries' memory";
 
+/// Reason reported where a value the upper bound's rules compare can't be read
+/// ([`super::upper::UpperVersion::values_unread`]).
+pub(crate) const UNREAD_VALUE: &str = "a data value the upper bound compares can't be read (a \
+     literal of a datatype outside the map, or ill-typed): it may equal another value the bound \
+     keeps apart, so the bound excludes no answer";
+
 /// Why a caller could not obtain a [`View`]'s lazily materialised upper snapshot.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum UpperError {
@@ -2443,17 +2449,26 @@ fn parts(
         lower: snapshot.clone(),
         lower_facts: lower.len(),
         upper: None,
-        unavailable: (!upper.program.incomplete.is_empty()).then(|| {
+        unavailable: {
             let incomplete = &upper.program.incomplete;
-            let invented = nrese_dl::bounds::INVENTED_VALUE;
-            // An invented data value is named beside whichever gap comes first.
-            let also = match incomplete.iter().any(|&(_, why)| why == invented) {
-                true if incomplete[0].1 != invented => format!("; {invented}"),
-                _ => String::new(),
-            };
-            let (n, first) = (incomplete.len(), incomplete[0].1);
-            format!("the upper bound doesn't cover {n} axiom(s) (first: {first}{also})")
-        }),
+            let uncovered = (!incomplete.is_empty()).then(|| {
+                let invented = nrese_dl::bounds::INVENTED_VALUE;
+                // An invented data value is named beside whichever gap comes first.
+                let also = match incomplete.iter().any(|&(_, why)| why == invented) {
+                    true if incomplete[0].1 != invented => format!("; {invented}"),
+                    _ => String::new(),
+                };
+                let (n, first) = (incomplete.len(), incomplete[0].1);
+                format!("the upper bound doesn't cover {n} axiom(s) (first: {first}{also})")
+            });
+            // A compared value U1 can't read may equal another it keeps apart: then it may
+            // miss an equality (a key's), and excludes no answer.
+            let unread = upper.values_unread().then_some(UNREAD_VALUE);
+            match (uncovered, unread) {
+                (Some(a), Some(b)) => Some(format!("{a}; {b}")),
+                (a, b) => a.or_else(|| b.map(str::to_owned)),
+            }
+        },
         gap_classes: HashSet::new(),
         gap_predicates: HashSet::new(),
         named_gap_classes: HashSet::new(),
