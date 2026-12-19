@@ -499,6 +499,58 @@ fn a_read_inside_a_transaction_gives_its_reasons_as_written() {
     }
 }
 
+/// A read inside a transaction with only an add pending, its blank-node labels fresh or kept
+/// (`preserveNodeId`), gives no reason that the pending operations may delete: an add only
+/// adds (the reasons as `a_read_inside_a_transaction_gives_its_reasons_as_written` words them).
+#[test]
+fn a_read_inside_a_transaction_with_an_add_pending_says_nothing_may_delete() {
+    let dl = pipeline();
+    insert(&dl, SAME_AS.0).expect("data");
+    let store = dl.store();
+    let prepared = store
+        .prepare_query(&SparqlQueryRequest::all(format!("{PREFIXES}{}", SAME_AS.1)))
+        .expect("prepared");
+    let mut failures = Vec::new();
+    for preserve in [false, true] {
+        let add = StatementOp::add(
+            nrese_store::RdfPayload {
+                payload: b"_:b1 <http://example.org/name> \"Ada Example\" ."
+                    .to_vec()
+                    .into(),
+                format: nrese_store::GraphResultFormat::NTriples,
+                base_iri: None,
+            },
+            Vec::new(),
+            preserve,
+        );
+        let mut status = None;
+        store
+            .run_query_pending_reporting(
+                &StatementsRequest::new(vec![add]),
+                &prepared,
+                &CancellationToken::new(),
+                &mut Vec::<u8>::new(),
+                |s, _| {
+                    status = s;
+                    None
+                },
+            )
+            .expect("answered");
+        let reasons: Vec<String> = status
+            .expect("a status")
+            .reasons
+            .iter()
+            .map(|r| r.text.clone())
+            .collect();
+        let deletes = reasons.iter().any(|t| t.contains("may delete"));
+        println!("add pending, preserveNodeId={preserve}: reasons {reasons:?}");
+        if deletes {
+            failures.push(format!("preserveNodeId={preserve}: {reasons:#?}"));
+        }
+    }
+    assert!(failures.is_empty(), "{failures:#?}");
+}
+
 /// Spec (docs/spec/reasoning-semantics.md, `exact-refusals`): under `owl2-dl`, `exact`
 /// refuses a read of the inferred statements alone, and one inside a transaction with an
 /// addition pending, before it runs: the query never reaches the executor and writes no
