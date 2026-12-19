@@ -428,14 +428,15 @@ fn a_key_value_the_upper_bound_cant_read_leaves_it_bounding_no_answer() {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
-/// A subproperty's values are its super-property's too: a value written on `:id2 ⊑ :id`
-/// and an equal one on `:id` are one value, so the key on `:id` makes `a` and `b` one
-/// individual, and `b` is an `E` as `a` is. The answer holds `b`, or says it is incomplete;
-/// never a complete answer without `b`. With `"07"` and `"7"` as `xsd:integer`, on one load
-/// and with the subproperty's value in a later commit, and with `"7"^^xsd:integer` against
-/// `"7.0"^^xsd:decimal` (one value, two datatypes and two forms: no lexical form joins them).
-/// Each cell prints which branch it took (`b` present, or incomplete), its status and the
-/// bounds, as a `CELL` line.
+/// A key joins equal values written on a subproperty; the bound reads the values the rules
+/// put on the key's property. A value written on `:id2 ⊑ :id` and an equal one on `:id` are
+/// one value, so the key on `:id` makes `a` and `b` one individual, and `b` is an `E` as `a`
+/// is. The answer holds `b`, or says it is incomplete; never a complete answer without `b`.
+/// Three cells: `"07"` and `"7"` as `xsd:integer` on one load; the same with the
+/// subproperty's value in a later commit; and `"7"^^xsd:integer` against
+/// `"7.0"^^xsd:decimal` on one load (one value, two datatypes and two forms: no lexical form
+/// joins them). Each cell prints which branch it took (`b` present, or incomplete), its
+/// status and the bounds, as a `CELL` line.
 #[test]
 fn a_key_joins_equal_values_written_on_a_subproperty() {
     let key = |b_value: &str| {
