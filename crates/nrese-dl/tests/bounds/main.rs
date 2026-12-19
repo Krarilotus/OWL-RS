@@ -954,16 +954,32 @@ fn a_range_of_every_datatype_of_the_map_proves_its_own_values_consistent() {
 
 /// A range `M` of every datatype of the map fails only for a value outside the map, wherever
 /// that value comes from, and U1 drops the range: a literal of a datatype outside the map on
-/// `q ⊑ p` reaches `p` through the subproperty, and `A ⊑ ∃p.:T`, `:T` a datatype outside the
-/// map, needs such a value, so the bounds prove neither consistent. `A ⊑ ∃p.rdfs:Literal` can
-/// take a value of the map, which `M` holds: proved. Under the range `rdfs:Literal`, which
-/// holds every value, each is proved, so a cell that isn't fails for its range.
+/// `q ⊑ p` reaches `p` through the subproperty, so the bounds don't prove it consistent;
+/// `A ⊑ ∃p.rdfs:Literal` can take a value of the map, which `M` holds: proved. Under the range
+/// `rdfs:Literal`, which holds every value, both are proved, so a cell that isn't fails for its
+/// range. `:T` stays undeclared: the reader reads a datatype outside the map with no definition
+/// as outside OWL 2 DL ("undefined datatype"), and then nothing is proved. So `A ⊑ ∃p.:T`, which
+/// may need a value outside the map, is read so whatever the range, and its guard is pinned at the
+/// program: under `M` the range's clause is unchecked, under `rdfs:Literal` it isn't.
 #[test]
 fn a_range_of_the_map_is_proved_only_where_no_value_outside_the_map_reaches_its_property() {
+    const RANGE: &str = "data values tested against a data range";
     let some = |filler: &str| {
         format!(
             ":A a owl:Class ; rdfs:subClassOf [ a owl:Restriction ; owl:onProperty :p ; \
              owl:someValuesFrom {filler} ] . :a a :A ."
+        )
+    };
+    let with_range = |range: &str, axioms: &str| {
+        with_prefixes(&format!(
+            ":p a owl:DatatypeProperty ; rdfs:range {range} . {axioms}"
+        ))
+    };
+    let state = |e: &Example| {
+        let clash = e.upper.facts.iter().any(|f| f[1] == e.program.names.clash);
+        format!(
+            "clash {clash}, left out {}, unchecked {:?}, incomplete {:?}",
+            e.program.left_out, e.program.unchecked, e.program.incomplete
         )
     };
     let mut wrong = Vec::new();
@@ -974,27 +990,31 @@ fn a_range_of_the_map_is_proved_only_where_no_value_outside_the_map_reaches_its_
             false,
         ),
         (
-            "an existential over a datatype outside the map",
-            some(":T"),
-            false,
-        ),
-        (
             "an existential over rdfs:Literal",
             some("rdfs:Literal"),
             true,
         ),
     ] {
         for (range, want) in [(EVERY_DATATYPE_OF_THE_MAP, proved), ("rdfs:Literal", true)] {
-            let e = with_prefixes(&format!(
-                ":T a rdfs:Datatype . :p a owl:DatatypeProperty ; rdfs:range {range} . {axioms}"
-            ));
+            let e = with_range(range, &axioms);
             let got = upper_proves_consistency(&e);
             if got != want {
                 wrong.push(format!(
-                    "{name}, range {range}: proved {got}, unchecked {:?}, incomplete {:?}",
-                    e.program.unchecked, e.program.incomplete
+                    "{name}, range {range}: proved {got}, {}",
+                    state(&e)
                 ));
             }
+        }
+    }
+    let name = "an existential over a datatype outside the map";
+    for (range, want) in [(EVERY_DATATYPE_OF_THE_MAP, true), ("rdfs:Literal", false)] {
+        let e = with_range(range, &some(":T"));
+        let got = e.program.unchecked.iter().any(|&(_, why)| why == RANGE);
+        if got != want {
+            wrong.push(format!(
+                "{name}, range {range}: the range's clause unchecked {got}, {}",
+                state(&e)
+            ));
         }
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
