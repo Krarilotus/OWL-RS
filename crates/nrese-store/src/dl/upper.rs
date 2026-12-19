@@ -152,21 +152,6 @@ impl Values {
         }
     }
 
-    /// Notes the literals among the objects of `facts` whose predicate U1's rules compare
-    /// values of (`compared`).
-    fn add_objects<'a>(
-        &mut self,
-        view: &Snapshot,
-        facts: impl IntoIterator<Item = &'a Triple>,
-        compared: &HashSet<u64>,
-    ) {
-        for t in facts {
-            if compared.contains(&t[1]) {
-                self.add(view, t[2]);
-            }
-        }
-    }
-
     /// `id`'s representative (itself for anything but a literal of a value met before).
     pub(crate) fn of(&self, id: u64) -> u64 {
         self.rep.get(&id).copied().unwrap_or(id)
