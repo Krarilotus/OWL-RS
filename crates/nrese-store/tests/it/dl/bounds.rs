@@ -364,13 +364,15 @@ fn the_upper_bound_kept_is_charged_to_the_queries_memory() {
     );
 }
 
-/// A key compares its property's values. One U1 can't read (a literal of a datatype outside
-/// the map) may equal any value of the property under some datatype map, so U1, which keeps
-/// it apart, may miss an equality the key makes, and its bound can exclude no answer: the
-/// store's bounds say they bound none and why, on one load and on a later commit, and where
-/// the value is written on a subproperty of the key's property. A JSON number is an
-/// `xsd:double` (RDF 1.2 Concepts §A.3), so `"7"^^rdf:JSON` is the value of
-/// `"7.0E0"^^xsd:double`. Two different values of the map leave the bounds available.
+/// A key compares its property's values. One U1 can't read may equal another value of the
+/// property, so U1, which keeps it apart, may miss an equality the key makes, and its bound
+/// can exclude no answer: the store's bounds say they bound none, and then why. Such a value
+/// is a literal of a datatype outside the map (under some datatype map it equals any value),
+/// on one load, on a later commit and on a subproperty of the key's property; a JSON number,
+/// an `xsd:double` (RDF 1.2 Concepts §A.3), so `"7"^^rdf:JSON` is the value of
+/// `"7.0E0"^^xsd:double`; and a valid integer too large for the store to represent, which
+/// another form of the same integer may equal. Two different values of the map leave the
+/// bounds available.
 #[test]
 fn a_key_value_the_upper_bound_cant_read_leaves_it_bounding_no_answer() {
     const KEY: &str = ":K owl:hasKey ( :id ) . :id a owl:DatatypeProperty . :E a owl:Class . \
@@ -384,7 +386,7 @@ fn a_key_value_the_upper_bound_cant_read_leaves_it_bounding_no_answer() {
         }
         dl.store().dl_bounds().unavailable
     };
-    let mut wrong = Vec::new();
+    let (mut wrong, mut worded) = (Vec::new(), Vec::new());
     for (name, commits, bounds_none) in [
         (
             "a value outside the map, in one load",
@@ -409,20 +411,167 @@ fn a_key_value_the_upper_bound_cant_read_leaves_it_bounding_no_answer() {
             true,
         ),
         (
+            "a valid integer too large to represent",
+            vec![format!(
+                "{KEY} :a :id \"10000000000000000000000000000000000000000\"^^xsd:integer ."
+            )],
+            true,
+        ),
+        (
             "two different values of the map",
             vec![format!("{KEY} :a :id 8 .")],
             false,
         ),
     ] {
         let got = unavailable(&commits);
-        let ok = match bounds_none {
-            true => got
-                .as_deref()
-                .is_some_and(|why| why.contains("can't be read")),
-            false => got.is_none(),
-        };
-        if !ok {
+        if got.is_some() != bounds_none {
             wrong.push(format!("{name}: unavailable {got:?}"));
+        } else if bounds_none
+            && !got
+                .as_deref()
+                .is_some_and(|why| why.contains("can't be read"))
+        {
+            worded.push(format!("{name}: unavailable {got:?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "bounding: {}", wrong.join("\n"));
+    assert!(worded.is_empty(), "the reason: {}", worded.join("\n"));
+}
+
+/// The same key value written two ways, `"1"` followed by forty zeros and the same with a
+/// leading zero, both `xsd:integer`: one integer, valid, and too large for the store to
+/// represent. The key makes `a` and `b` one individual, so `b` is an `E` as `a` is: the answer
+/// holds `b`, or says it is incomplete, on one load and with `a`'s value in a later commit.
+#[test]
+fn a_key_over_one_large_integer_written_two_ways_never_answers_completely_without_both() {
+    const LARGE: &str = "10000000000000000000000000000000000000000";
+    let key = format!(
+        ":K owl:hasKey ( :id ) . :id a owl:DatatypeProperty . :E a owl:Class . \
+         :a a owl:NamedIndividual , :K , :E . \
+         :b a owl:NamedIndividual , :K ; :id \"{LARGE}\"^^xsd:integer ."
+    );
+    let value = format!(":a :id \"0{LARGE}\"^^xsd:integer .");
+    let mut wrong = Vec::new();
+    for (name, commits) in [
+        ("one load", vec![format!("{key} {value}")]),
+        ("a later commit", vec![key.clone(), value.clone()]),
+    ] {
+        let dl = pipeline();
+        for (i, commit) in commits.iter().enumerate() {
+            insert(&dl, commit).unwrap_or_else(|e| panic!("{name}, commit {i}: {e:?}"));
+        }
+        let (rows, status) = super::queries::query(&dl, "SELECT ?x { ?x a :E }");
+        println!(
+            "CELL {name}: rows {rows:?}; complete {}; reasons {:?}; paths {:?}; bounds {:?}",
+            status.is_complete(),
+            status.reasons(),
+            status.paths,
+            status.bounds
+        );
+        if !rows.iter().any(|r| r == "b") && status.is_complete() {
+            wrong.push(format!("{name}: {rows:?}, said complete"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// Whether U1 bounds the answers depends on the values it compares, never on a literal no
+/// comparison reaches: `A ⊑ ∃p.{"x"^^:T}` with `p` in no key leaves the bounds available. The
+/// same literal where it feeds a key, through `id2 ⊑ id` with the key on `id` and an
+/// individual in `A`, may equal the key's other value: the bounds are unavailable.
+#[test]
+fn a_literal_no_comparison_reaches_leaves_the_bounds_available() {
+    let some = |property: &str| {
+        format!(
+            ":A a owl:Class . :E a owl:Class . :{property} a owl:DatatypeProperty . \
+             :A rdfs:subClassOf [ a owl:Restriction ; owl:onProperty :{property} ; \
+               owl:someValuesFrom [ a rdfs:Datatype ; owl:oneOf ( \"x\"^^:T ) ] ] . \
+             :a a owl:NamedIndividual , :E ."
+        )
+    };
+    let mut wrong = Vec::new();
+    for (name, data, bounds_none) in [
+        ("a literal on a property no key reaches", some("p"), false),
+        (
+            "a literal feeding a key through a subproperty",
+            format!(
+                "{} :K owl:hasKey ( :id ) . :id a owl:DatatypeProperty . \
+                 :id2 rdfs:subPropertyOf :id . :c a owl:NamedIndividual , :K , :A . \
+                 :b a owl:NamedIndividual , :K ; :id 7 .",
+                some("id2")
+            ),
+            true,
+        ),
+    ] {
+        let dl = pipeline();
+        insert(&dl, &data).unwrap_or_else(|e| panic!("{name}: {e:?}"));
+        let got = dl.store().dl_bounds().unavailable;
+        if got.is_some() != bounds_none {
+            wrong.push(format!("{name}: unavailable {got:?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// The bounds after a commit are the bounds a fresh load of the same data gives: an
+/// unreadable key value (`"x"^^:T`, a datatype outside the map) inserted, a second one
+/// inserted, the first deleted, the second (the last) deleted, and the first inserted again.
+/// Beside the key, an unrelated `A ⊑ B ⊔ C` with `A` empty. Each commit is applied to the
+/// bounds as a delta; after each, whether they are available, `E`'s rows and whether the
+/// answer is complete equal a fresh load's.
+#[test]
+fn the_bounds_after_inserting_and_deleting_unread_values_are_a_fresh_loads() {
+    const BASE: &str = ":K owl:hasKey ( :id ) . :id a owl:DatatypeProperty . :E a owl:Class . \
+         :A rdfs:subClassOf [ owl:unionOf ( :B :C ) ] . \
+         :a a owl:NamedIndividual , :K , :E . :b a owl:NamedIndividual , :K ; :id 7 . \
+         :c a owl:NamedIndividual , :K .";
+    const X: &str = ":a :id \"x\"^^:T .";
+    const Y: &str = ":c :id \"y\"^^:T .";
+    let seen = |dl: &nrese_store::MutationPipeline| {
+        let (rows, status) = super::queries::query(dl, "SELECT ?x { ?x a :E }");
+        let bounds = dl.store().dl_bounds();
+        (bounds.unavailable.is_some(), rows, status.is_complete())
+    };
+    let dl = pipeline();
+    insert(&dl, BASE).expect("the base");
+    let mut wrong = Vec::new();
+    for (name, change, after) in [
+        (
+            "an unread value inserted",
+            format!("INSERT DATA {{ {X} }}"),
+            vec![X],
+        ),
+        (
+            "a second inserted",
+            format!("INSERT DATA {{ {Y} }}"),
+            vec![X, Y],
+        ),
+        (
+            "the first deleted",
+            format!("DELETE DATA {{ {X} }}"),
+            vec![Y],
+        ),
+        ("the last deleted", format!("DELETE DATA {{ {Y} }}"), vec![]),
+        (
+            "the first inserted again",
+            format!("INSERT DATA {{ {X} }}"),
+            vec![X],
+        ),
+    ] {
+        update(&dl, &change).unwrap_or_else(|e| panic!("{name}: {e:?}"));
+        let last = dl.store().dl_bounds().last;
+        let got = seen(&dl);
+        let fresh = pipeline();
+        insert(&fresh, &format!("{BASE} {}", after.join(" "))).expect("a fresh load");
+        let want = seen(&fresh);
+        println!(
+            "CELL {name}: applied as {last}; (unavailable, rows, complete) {got:?}, fresh {want:?}"
+        );
+        if last != "delta" {
+            wrong.push(format!("{name}: applied as {last}, not a delta"));
+        }
+        if got != want {
+            wrong.push(format!("{name}: {got:?}, a fresh load {want:?}"));
         }
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
@@ -431,12 +580,11 @@ fn a_key_value_the_upper_bound_cant_read_leaves_it_bounding_no_answer() {
 /// A key joins equal values written on a subproperty; the bound reads the values the rules
 /// put on the key's property. A value written on `:id2 ⊑ :id` and an equal one on `:id` are
 /// one value, so the key on `:id` makes `a` and `b` one individual, and `b` is an `E` as `a`
-/// is. The answer holds `b`, or says it is incomplete; never a complete answer without `b`.
-/// Three cells: `"07"` and `"7"` as `xsd:integer` on one load; the same with the
-/// subproperty's value in a later commit; and `"7"^^xsd:integer` against
-/// `"7.0"^^xsd:decimal` on one load (one value, two datatypes and two forms: no lexical form
-/// joins them). Each cell prints which branch it took (`b` present, or incomplete), its
-/// status and the bounds, as a `CELL` line.
+/// is: `E`'s instances are `a` and `b`, and the answer says it is complete. Three cells:
+/// `"07"` and `"7"` as `xsd:integer` on one load; the same with the subproperty's value in a
+/// later commit; and `"7"^^xsd:integer` against `"7.0"^^xsd:decimal` on one load (one value,
+/// two datatypes and two forms: no lexical form joins them). Each cell prints which branch it
+/// took (`b` present, or incomplete), its status and the bounds, as a `CELL` line.
 #[test]
 fn a_key_joins_equal_values_written_on_a_subproperty() {
     let key = |b_value: &str| {
@@ -484,8 +632,12 @@ fn a_key_joins_equal_values_written_on_a_subproperty() {
             status.bounds,
             dl.store().dl_bounds()
         );
-        if !has_b && status.is_complete() {
-            wrong.push(format!("{name}: {rows:?}, said complete"));
+        if rows != ["a", "b"] || !status.is_complete() {
+            wrong.push(format!(
+                "{name}: {rows:?}, complete {}: {:?}",
+                status.is_complete(),
+                status.reasons()
+            ));
         }
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));

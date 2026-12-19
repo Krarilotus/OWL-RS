@@ -869,3 +869,124 @@ fn a_key_compares_the_values_of_every_subproperty_of_its_property() {
         "a property no key reaches is compared"
     );
 }
+
+/// Equal data values written two ways are one value, and a key compares its values by value
+/// (OWL 2 Direct Semantics §2.3.5): `"07"` written on `:id3 ⊑ :id2 ⊑ :id` and `"7"` on `:id`,
+/// both `xsd:integer`, give `a` and `b` one `:id` value, so the key makes them one individual
+/// and `b` an `E`. Bounds over closures that keep the two literals apart, as `Bounds::new`
+/// gets them here (each literal its own term), never answer `E`'s instances exactly without
+/// `b`, and with `a owl:differentFrom b`, which has no model, never prove the ontology
+/// consistent.
+#[test]
+fn bounds_over_literals_kept_apart_never_decide_what_a_key_over_equal_values_entails() {
+    let key = ":K a owl:Class ; owl:hasKey ( :id ) . :id a owl:DatatypeProperty . \
+         :id2 a owl:DatatypeProperty ; rdfs:subPropertyOf :id . \
+         :id3 a owl:DatatypeProperty ; rdfs:subPropertyOf :id2 . :E a owl:Class . \
+         :a a owl:NamedIndividual , :K , :E ; :id3 \"07\"^^xsd:integer . \
+         :b a owl:NamedIndividual , :K ; :id \"7\"^^xsd:integer .";
+    let bounds = |e: &Example| {
+        Bounds::new(
+            &e.program,
+            &e.table,
+            e.lower.facts.clone(),
+            e.upper.facts.clone(),
+        )
+    };
+    let mut wrong = Vec::new();
+    let mut e = with_prefixes(key);
+    let (b, class) = (ex(&mut e.table, "b"), ex(&mut e.table, "E"));
+    if let Answer::Exact(found) = bounds(&e).answer(AtomicQuery::Instances(class))
+        && !found.iter().any(|t| t[0] == b)
+    {
+        wrong.push(format!(
+            "E's instances answered exactly without b: {found:?}"
+        ));
+    }
+    let different = with_prefixes(&format!("{key} :a owl:differentFrom :b ."));
+    if bounds(&different).consistent() {
+        wrong.push("proved consistent with a owl:differentFrom b".to_owned());
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// A valid literal of a datatype of the map has its value there however large it is:
+/// `"1"` followed by forty zeros, as `xsd:integer`, is an integer, so it is in every
+/// datatype of the map's union `M`. A range `M` therefore holds every value `p` has here,
+/// and U1 proves `range(p) = M` with `p(a, 5)` consistent, with `p(a, that integer)` too,
+/// and with that integer on another property `q` while `p` has no value at all.
+#[test]
+fn a_range_of_every_datatype_of_the_map_proves_its_own_values_consistent() {
+    let large = "\"10000000000000000000000000000000000000000\"^^xsd:integer";
+    let mut wrong = Vec::new();
+    for (name, assertion) in [
+        ("a small integer on p", ":a :p 5 .".to_owned()),
+        ("a large integer on p", format!(":a :p {large} .")),
+        (
+            "a large integer on another property",
+            format!(":q a owl:DatatypeProperty . :a :q {large} ."),
+        ),
+    ] {
+        let e = with_prefixes(&format!(
+            ":p a owl:DatatypeProperty ; rdfs:range {EVERY_DATATYPE_OF_THE_MAP} . {assertion}"
+        ));
+        let clash = e.upper.facts.iter().any(|f| f[1] == e.program.names.clash);
+        if clash || !e.program.proves_consistency() {
+            wrong.push(format!(
+                "{name}: not proved, clash {clash}, unchecked {:?}, incomplete {:?}",
+                e.program.unchecked, e.program.incomplete
+            ));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// The compared predicates close over subproperties in whatever order the inclusions are
+/// written: a chain of a thousand written from its far end (`r1000 ⊑ r999`, …, `r1 ⊑ p0`),
+/// a cycle that reaches the key's property (`c1 ⊑ c2`, `c2 ⊑ c1`, `c2 ⊑ p0`), each compared
+/// where the key is on `p0`. A property a chain member is under (`r1 ⊑ s`) and a pair no key
+/// reaches (`q1 ⊑ q2`) are not compared.
+#[test]
+fn a_key_compares_every_subproperty_in_any_order_and_no_other_property() {
+    const LINKS: usize = 1000;
+    let mut axioms = String::from(
+        ":K a owl:Class ; owl:hasKey ( :p0 ) . :p0 a owl:DatatypeProperty . \
+         :c1 a owl:DatatypeProperty ; rdfs:subPropertyOf :c2 . \
+         :c2 a owl:DatatypeProperty ; rdfs:subPropertyOf :c1 , :p0 . \
+         :s a owl:DatatypeProperty . \
+         :q1 a owl:DatatypeProperty ; rdfs:subPropertyOf :q2 . :q2 a owl:DatatypeProperty . ",
+    );
+    for i in (1..=LINKS).rev() {
+        let up = if i == 1 {
+            "p0".to_owned()
+        } else {
+            format!("r{}", i - 1)
+        };
+        axioms.push_str(&format!(
+            ":r{i} a owl:DatatypeProperty ; rdfs:subPropertyOf :{up} . "
+        ));
+    }
+    axioms.push_str(":r1 rdfs:subPropertyOf :s . :a a :K ; :p0 \"1\"^^xsd:integer .");
+    let mut e = with_prefixes(&axioms);
+    let compared = e.program.compared_predicates().clone();
+    let mut wrong = Vec::new();
+    let wanted = ["p0", "c1", "c2"]
+        .map(str::to_owned)
+        .into_iter()
+        .chain((1..=LINKS).map(|i| format!("r{i}")));
+    let missing: Vec<String> = wanted
+        .filter(|local| !compared.contains(&ex(&mut e.table, local)))
+        .collect();
+    if !missing.is_empty() {
+        wrong.push(format!(
+            "not compared ({} of them): {:?}",
+            missing.len(),
+            &missing[..missing.len().min(5)]
+        ));
+    }
+    for local in ["s", "q1", "q2"] {
+        if compared.contains(&ex(&mut e.table, local)) {
+            wrong.push(format!("{local} compared"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
