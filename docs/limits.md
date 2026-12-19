@@ -771,9 +771,11 @@ leave something out.
   (`DELETE WHERE`) removes it, and `CLEAR` or `DROP` removes it with its graph.
   Making such a store safe to read, and the statement removable, follows in the 1.5 series.
 - A point-in-time restore doesn't cross a bulk load or a rematerialisation: they write a
-  checkpoint, not a log record, so it needs an image taken after them. A restore by time can't
-  tell a complete log from one missing its end, and replays log records without a commit time
-  whatever the time; compare the revision it reports with the one you expect
+  checkpoint, not a log record, so it needs an image taken after them. A restore by time alone
+  can't tell a complete log from one missing its end; compare the revision it reports with the
+  one you expect. A restore by time needs a commit time for the image's last commit, if it has
+  one, and for each log record it considers for replay; given a revision too, it checks no time
+  beyond that revision. Where a time it needs is missing, it refuses: restore by revision
   ([point-in-time restore](ops/backups.md#point-in-time-restore)).
 
 ## Access control
