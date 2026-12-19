@@ -952,6 +952,54 @@ fn a_range_of_every_datatype_of_the_map_proves_its_own_values_consistent() {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
+/// A range `M` of every datatype of the map fails only for a value outside the map, wherever
+/// that value comes from, and U1 drops the range: a literal of a datatype outside the map on
+/// `q ⊑ p` reaches `p` through the subproperty, and `A ⊑ ∃p.:T`, `:T` a datatype outside the
+/// map, needs such a value, so the bounds prove neither consistent. `A ⊑ ∃p.rdfs:Literal` can
+/// take a value of the map, which `M` holds: proved. Under the range `rdfs:Literal`, which
+/// holds every value, each is proved, so a cell that isn't fails for its range.
+#[test]
+fn a_range_of_the_map_is_proved_only_where_no_value_outside_the_map_reaches_its_property() {
+    let some = |filler: &str| {
+        format!(
+            ":A a owl:Class ; rdfs:subClassOf [ a owl:Restriction ; owl:onProperty :p ; \
+             owl:someValuesFrom {filler} ] . :a a :A ."
+        )
+    };
+    let mut wrong = Vec::new();
+    for (name, axioms, proved) in [
+        (
+            "a literal outside the map through a subproperty",
+            ":q a owl:DatatypeProperty ; rdfs:subPropertyOf :p . :a :q \"x\"^^:T .".to_owned(),
+            false,
+        ),
+        (
+            "an existential over a datatype outside the map",
+            some(":T"),
+            false,
+        ),
+        (
+            "an existential over rdfs:Literal",
+            some("rdfs:Literal"),
+            true,
+        ),
+    ] {
+        for (range, want) in [(EVERY_DATATYPE_OF_THE_MAP, proved), ("rdfs:Literal", true)] {
+            let e = with_prefixes(&format!(
+                ":T a rdfs:Datatype . :p a owl:DatatypeProperty ; rdfs:range {range} . {axioms}"
+            ));
+            let got = upper_proves_consistency(&e);
+            if got != want {
+                wrong.push(format!(
+                    "{name}, range {range}: proved {got}, unchecked {:?}, incomplete {:?}",
+                    e.program.unchecked, e.program.incomplete
+                ));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
 /// The compared predicates close over subproperties in whatever order the inclusions are
 /// written: a chain of a thousand written from its far end (`r1000 ⊑ r999`, …, `r1 ⊑ p0`),
 /// a cycle that reaches the key's property (`c1 ⊑ c2`, `c2 ⊑ c1`, `c2 ⊑ p0`), each compared

@@ -204,7 +204,9 @@ impl<A> Compiler<'_, A> {
                             .count()
                             .at_least(u64::from(*n))
                     {
-                        // A model may have to give it values outside the map.
+                        // A model may have to give it values outside the map. A range sure to
+                        // hold n values of the map has witnesses there, all in a range of every
+                        // value of the map; `∃p.:T`, `:T` outside the map, has none.
                         self.beyond_map.insert(*property);
                     }
                     approx.skolem |= skolem;

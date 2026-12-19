@@ -202,6 +202,8 @@ impl Bounds {
         let compared = program.compared_predicates();
         let tested = program.range_tested();
         let mut kept_apart = false;
+        // Read over U1's closure, not a list of the input's literals, so a literal a rule carries
+        // to a range-tested predicate (through a subproperty, say) is read there too.
         let mut outside = false;
         for t in upper {
             kept_apart |= !by_value && compared.contains(&t[1]) && literal(t[2]);
