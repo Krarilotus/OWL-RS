@@ -758,3 +758,114 @@ fn the_equality_rules_are_owl_2_rls() {
     let five = |rules: Vec<ir::Rule>| rules.into_iter().filter(facts).collect::<Vec<_>>();
     assert_eq!(five(support::reasoner_rules(&e.program)), five(rl));
 }
+
+/// The union of every datatype of the OWL 2 datatype map, one per family of values: it holds
+/// every value the map has, and no value outside it.
+const EVERY_DATATYPE_OF_THE_MAP: &str = "[ a rdfs:Datatype ; owl:unionOf ( owl:real xsd:float \
+     xsd:double rdf:PlainLiteral xsd:boolean xsd:hexBinary xsd:base64Binary xsd:anyURI \
+     xsd:dateTime rdf:XMLLiteral ) ]";
+
+/// An example over `axioms`, with the prefixes the tests below use.
+fn with_prefixes(axioms: &str) -> Example {
+    example(&format!(
+        "@prefix : <http://example.org/kex#> .
+@prefix owl: <http://www.w3.org/2002/07/owl#> .
+@prefix rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#> .
+@prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .
+@prefix xsd: <http://www.w3.org/2001/XMLSchema#> .
+{axioms}"
+    ))
+}
+
+/// The data domain may hold values outside every datatype of the map (OWL 2 Direct
+/// Semantics §2.2: `rdfs:Literal` is the whole data domain, each datatype a part of it), so
+/// `A ⊑ ∃p.¬M`, with `M` every datatype of the map, has a model: `a`'s `p`-value is such a
+/// value, and `p`'s domain makes `a` a `C`. The bounds never answer `C`'s instances exactly
+/// without `a`. `∃p.¬rdfs:Literal` has no value at all: there U1 derives a clash at `a`.
+#[test]
+fn an_existential_outside_every_datatype_of_the_map_never_answers_its_domain_exactly() {
+    let some = |range: &str| {
+        with_prefixes(&format!(
+            ":A a owl:Class . :C a owl:Class . :p a owl:DatatypeProperty ; rdfs:domain :C . \
+             :a a :A . :A rdfs:subClassOf [ a owl:Restriction ; owl:onProperty :p ; \
+             owl:someValuesFrom [ a rdfs:Datatype ; owl:datatypeComplementOf {range} ] ] ."
+        ))
+    };
+    let mut e = some(EVERY_DATATYPE_OF_THE_MAP);
+    let (a, c) = (ex(&mut e.table, "a"), ex(&mut e.table, "C"));
+    let bounds = Bounds::new(
+        &e.program,
+        &e.table,
+        e.lower.facts.clone(),
+        e.upper.facts.clone(),
+    );
+    let answer = bounds.answer(AtomicQuery::Instances(c));
+    assert!(
+        !matches!(&answer, Answer::Exact(found) if !found.iter().any(|t| t[0] == a)),
+        "the instances of C answered exactly without a: {answer:?}"
+    );
+    let mut none = some("rdfs:Literal");
+    let a = ex(&mut none.table, "a");
+    let clash = none.program.names.clash;
+    assert!(
+        none.upper.facts.iter().any(|f| f[0] == a && f[1] == clash),
+        "no clash at a over the complement of rdfs:Literal"
+    );
+}
+
+/// A range that holds every value of the datatype map may still miss the value of a literal
+/// of a datatype outside the map (`"x"^^:T`, `:T` defined nowhere): under some map that value
+/// is outside every datatype of this one. So U1 doesn't prove `range(p) = M`, `p(a, "x"^^:T)`
+/// consistent. `rdfs:Literal` holds every value under every map: as a range it tests nothing,
+/// and U1 proves the same assertion consistent.
+#[test]
+fn a_range_holding_every_value_of_the_map_still_tests_a_literal_outside_it() {
+    let mut wrong = Vec::new();
+    for (name, range, proved) in [
+        (
+            "every datatype of the map",
+            EVERY_DATATYPE_OF_THE_MAP,
+            false,
+        ),
+        ("rdfs:Literal", "rdfs:Literal", true),
+    ] {
+        let e = with_prefixes(&format!(
+            ":p a owl:DatatypeProperty ; rdfs:range {range} . :a :p \"x\"^^:T ."
+        ));
+        let clash = e.upper.facts.iter().any(|f| f[1] == e.program.names.clash);
+        let got = !clash && e.program.proves_consistency();
+        if got != proved {
+            wrong.push(format!(
+                "{name}: proved {got}, clash {clash}, unchecked {:?}, incomplete {:?}",
+                e.program.unchecked, e.program.incomplete
+            ));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// A subproperty's values are its super-property's too, so where a key compares the values of
+/// `:id`, U1 compares those written on `:id2 ⊑ :id` as well (and reads them by value): its
+/// compared predicates name both, and a property no key reaches stays uncompared.
+#[test]
+fn a_key_compares_the_values_of_every_subproperty_of_its_property() {
+    let mut e = with_prefixes(
+        ":K a owl:Class ; owl:hasKey ( :id ) . :id a owl:DatatypeProperty . \
+         :id2 a owl:DatatypeProperty ; rdfs:subPropertyOf :id . \
+         :id3 a owl:DatatypeProperty ; rdfs:subPropertyOf :id2 . \
+         :name a owl:DatatypeProperty . \
+         :a a :K ; :id3 \"07\"^^xsd:integer ; :name \"a\" . :b a :K ; :id \"7\"^^xsd:integer .",
+    );
+    let compared = e.program.compared_predicates().clone();
+    let mut missing = Vec::new();
+    for local in ["id", "id2", "id3"] {
+        if !compared.contains(&ex(&mut e.table, local)) {
+            missing.push(local);
+        }
+    }
+    assert!(missing.is_empty(), "not compared: {missing:?}");
+    assert!(
+        !compared.contains(&ex(&mut e.table, "name")),
+        "a property no key reaches is compared"
+    );
+}

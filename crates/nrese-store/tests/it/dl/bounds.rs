@@ -363,3 +363,95 @@ fn the_upper_bound_kept_is_charged_to_the_queries_memory() {
         "{bounds:?}"
     );
 }
+
+/// A key compares its property's values. One U1 can't read (a literal of a datatype outside
+/// the map) may equal any value of the property under some datatype map, so U1, which keeps
+/// it apart, may miss an equality the key makes, and its bound can exclude no answer: the
+/// store's bounds say they bound none and why, on one load and on a later commit, and where
+/// the value is written on a subproperty of the key's property. A JSON number is an
+/// `xsd:double` (RDF 1.2 Concepts §A.3), so `"7"^^rdf:JSON` is the value of
+/// `"7.0E0"^^xsd:double`. Two different values of the map leave the bounds available.
+#[test]
+fn a_key_value_the_upper_bound_cant_read_leaves_it_bounding_no_answer() {
+    const KEY: &str = ":K owl:hasKey ( :id ) . :id a owl:DatatypeProperty . :E a owl:Class . \
+         :a a owl:NamedIndividual , :K , :E . \
+         :b a owl:NamedIndividual , :K ; :id \"7.0E0\"^^xsd:double .";
+    const JSON: &str = "<http://www.w3.org/1999/02/22-rdf-syntax-ns#JSON>";
+    let unavailable = |commits: &[String]| {
+        let dl = pipeline();
+        for (i, commit) in commits.iter().enumerate() {
+            insert(&dl, commit).unwrap_or_else(|e| panic!("commit {i}: {e:?}"));
+        }
+        dl.store().dl_bounds().unavailable
+    };
+    let mut wrong = Vec::new();
+    for (name, commits, bounds_none) in [
+        (
+            "a value outside the map, in one load",
+            vec![format!("{KEY} :a :id \"x\"^^:T .")],
+            true,
+        ),
+        (
+            "a value outside the map, in a later commit",
+            vec![KEY.to_owned(), ":a :id \"x\"^^:T .".to_owned()],
+            true,
+        ),
+        (
+            "a value outside the map on a subproperty of the key's property",
+            vec![format!(
+                "{KEY} :id2 a owl:DatatypeProperty ; rdfs:subPropertyOf :id . :a :id2 \"x\"^^:T ."
+            )],
+            true,
+        ),
+        (
+            "a JSON number",
+            vec![format!("{KEY} :a :id \"7\"^^{JSON} .")],
+            true,
+        ),
+        (
+            "two different values of the map",
+            vec![format!("{KEY} :a :id 8 .")],
+            false,
+        ),
+    ] {
+        let got = unavailable(&commits);
+        let ok = match bounds_none {
+            true => got
+                .as_deref()
+                .is_some_and(|why| why.contains("can't be read")),
+            false => got.is_none(),
+        };
+        if !ok {
+            wrong.push(format!("{name}: unavailable {got:?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// A subproperty's values are its super-property's too: `"07"` written on `:id2 ⊑ :id` and
+/// `"7"` on `:id` are one integer, so the key on `:id` makes `a` and `b` one individual, and
+/// `b` is an `E` as `a` is. The answer holds `b`, or says it is incomplete; never a complete
+/// answer without `b`. On one load and with the subproperty's value in a later commit.
+#[test]
+fn a_key_joins_equal_values_written_on_a_subproperty() {
+    const KEY: &str = ":K owl:hasKey ( :id ) . :id a owl:DatatypeProperty . \
+         :id2 a owl:DatatypeProperty ; rdfs:subPropertyOf :id . :E a owl:Class . \
+         :a a owl:NamedIndividual , :K , :E . \
+         :b a owl:NamedIndividual , :K ; :id \"7\"^^xsd:integer .";
+    const VALUE: &str = ":a :id2 \"07\"^^xsd:integer .";
+    let mut wrong = Vec::new();
+    for (name, commits) in [
+        ("one load", vec![format!("{KEY} {VALUE}")]),
+        ("a later commit", vec![KEY.to_owned(), VALUE.to_owned()]),
+    ] {
+        let dl = pipeline();
+        for (i, commit) in commits.iter().enumerate() {
+            insert(&dl, commit).unwrap_or_else(|e| panic!("{name}, commit {i}: {e:?}"));
+        }
+        let (rows, status) = super::queries::query(&dl, "SELECT ?x { ?x a :E }");
+        if !rows.iter().any(|r| r == "b") && status.is_complete() {
+            wrong.push(format!("{name}: {rows:?}, said complete"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
