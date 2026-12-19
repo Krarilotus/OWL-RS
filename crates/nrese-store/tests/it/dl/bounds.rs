@@ -278,9 +278,9 @@ fn a_key_keeps_the_upper_bound() {
 }
 
 /// U1 compares data values by value, OWL 2's identity of data values: a key over one
-/// value written two ways (`"07"` and `"7"` as `xsd:integer`) equates its individuals,
-/// and a `hasValue` of `7.0` as `xsd:decimal` holds for `7` as `xsd:integer`. Compared by
-/// term, U1 would miss both, and the answers without them would say they are complete.
+/// value written two ways (`"07"` and `"7"` as `xsd:integer`) equates its individuals:
+/// compared by term, U1 would miss that, and the answers without it would say they are
+/// complete. A `hasValue` of `7.0` as `xsd:decimal` holds for `7` as `xsd:integer` too.
 #[test]
 fn data_values_are_compared_by_value() {
     let dl = pipeline();
@@ -293,10 +293,11 @@ fn data_values_are_compared_by_value() {
          :p :age \"7\"^^xsd:integer ; :name \"Seven\" , \"7\" .",
     )
     .expect("data");
-    // Only the literals the rules compare are read by value (the key's and the
-    // `hasValue`'s: "07", "7" and 7.0), never a name nothing compares (LUBM's names,
-    // e-mail addresses and telephone numbers: 107,410 literals at LUBM(10)).
-    assert_eq!(dl.store().dl_bounds().literals_by_value, 3);
+    // Only the literals some rule compares are read by value (the key's: "07" and "7"),
+    // never one nothing compares: the `hasValue`'s 7.0 is on `:age`, which no rule
+    // compares, nor a name (LUBM's names, e-mail addresses and telephone numbers:
+    // 107,410 literals at LUBM(10)).
+    assert_eq!(dl.store().dl_bounds().literals_by_value, 2);
     for (q, want) in [
         ("SELECT ?x { ?x a :E }", vec!["d1", "d2"]),
         ("SELECT ?x { ?x a :Seven }", vec!["p"]),
