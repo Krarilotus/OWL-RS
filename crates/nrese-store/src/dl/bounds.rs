@@ -1058,8 +1058,8 @@ pub(crate) const UPPER_VIEW_REFUSED: &str =
 /// Reason reported where a value the upper bound's rules compare can't be read
 /// ([`super::upper::UpperVersion::values_unread`]).
 pub(crate) const UNREAD_VALUE: &str = "a data value the upper bound compares can't be read (a \
-     literal of a datatype outside the map, or ill-typed): it may equal another value the bound \
-     keeps apart, so the bound excludes no answer";
+     literal of a datatype outside the map, an ill-typed one, or a valid value too large to \
+     represent): it may equal another value the bound keeps apart, so the bound excludes no answer";
 
 /// Why a caller could not obtain a [`View`]'s lazily materialised upper snapshot.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

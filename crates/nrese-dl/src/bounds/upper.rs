@@ -157,6 +157,8 @@ pub fn compile_within<A>(
         max_skolems: options.max_skolems.max(Options::MIN_SKOLEMS),
         ranges,
         skolem_data: Vec::new(),
+        range_carriers: Vec::new(),
+        beyond_map: HashSet::new(),
         top_object,
         top_data,
     };
@@ -199,6 +201,12 @@ pub(super) struct Compiler<'a, A> {
     /// The clauses whose data existential derives a Skolem constant, with its property
     /// ([`Compiler::compared_values`]).
     pub(super) skolem_data: Vec<(usize, Term)>,
+    /// The clauses that test a value against a range of every value of the map, with the
+    /// properties their body reads it from ([`Compiler::compared_values`]).
+    pub(super) range_carriers: Vec<(usize, Vec<Term>)>,
+    /// The properties a data existential gives a Skolem value that may have to lie outside
+    /// the map: its range isn't sure to hold enough values of the map.
+    pub(super) beyond_map: HashSet<Term>,
     /// `owl:topObjectProperty` and `owl:topDataProperty`, which hold for every pair.
     pub(super) top_object: Term,
     pub(super) top_data: Term,
@@ -615,48 +623,43 @@ impl<A> Compiler<'_, A> {
     /// an object position (`x e y → y r x`, inverses the reader accepts on data properties
     /// outside OWL 2 DL) counts as comparing it: the closure follows objects only.
     fn compared_values(&mut self) {
-        self.program.find_compared();
+        // The properties whose values a rule moves to each property, built once and shared by
+        // both closures below.
+        let (into, escapes) = self.program.value_flows();
+        self.program.find_compared(&into);
         // The properties whose values a rule compares, there or where they are moved.
         let mut read: HashSet<Term> = self.program.compared_predicates().clone();
-        // The properties whose values a rule moves to each property.
-        let mut into: HashMap<Term, Vec<Term>> = HashMap::new();
-        for rule in &self.program.rules {
-            for from in &rule.body {
-                let [_, Slot::Const(e), value @ Slot::Var(_)] = from.0 else {
-                    continue;
-                };
-                for to in rule.head.iter().filter(|to| to.0.contains(&value)) {
-                    match to.0 {
-                        [s, Slot::Const(d), _] if s != value => {
-                            if d != e {
-                                into.entry(d).or_default().push(e);
-                            }
-                        }
-                        _ => {
-                            read.insert(e);
-                        }
-                    }
-                }
-            }
-        }
-        let mut todo: Vec<Term> = read.iter().copied().collect();
-        while let Some(d) = todo.pop() {
-            for &e in into.get(&d).into_iter().flatten() {
-                if read.insert(e) {
-                    todo.push(e);
-                }
-            }
-        }
+        read.extend(escapes);
+        super::program::close_over(&mut read, &into);
+        let untracked = self.program.untracked_objects();
+        let ranged = std::mem::take(&mut self.range_carriers);
         // One entry a clause, in clause order, as the clauses' compile lists them.
         let unchecked = &mut self.program.unchecked;
+        let mut mark = |clause: usize, why: &'static str| {
+            if let Err(at) = unchecked.binary_search_by_key(&clause, |&(c, _)| c) {
+                unchecked.insert(at, (clause, why));
+            }
+        };
         for &(clause, property) in &self.skolem_data {
-            if read.contains(&property)
-                && let Err(at) = unchecked.binary_search_by_key(&clause, |&(c, _)| c)
-            {
-                unchecked.insert(
-                    at,
-                    (clause, "a data existential's value a comparison reads"),
-                );
+            if read.contains(&property) {
+                mark(clause, "a data existential's value a comparison reads");
+            }
+        }
+        // A range of every value of the map fails only for a value outside it. The values its
+        // properties get are those of the properties a rule moves into them (`into`), each a
+        // literal the input or a rule head states, or a Skolem value. A Skolem value can be one
+        // of the map unless its range may lack enough of them (`beyond_map`), so the clause is
+        // checked where every literal is: `Bounds::new` declines to prove consistency where one
+        // outside the map (or ill-typed) is among `range_tested`'s values. A property a rule
+        // gives a value from elsewhere (`untracked`) leaves the clause unchecked.
+        for (clause, carriers) in ranged {
+            let mut tested: HashSet<Term> = carriers.into_iter().collect();
+            super::program::close_over(&mut tested, &into);
+            let beyond = |p: &Term| untracked.contains(p) || self.beyond_map.contains(p);
+            if tested.iter().any(beyond) {
+                mark(clause, "data values tested against a data range");
+            } else {
+                self.program.range_tested.extend(tested);
             }
         }
     }

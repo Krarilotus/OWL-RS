@@ -196,6 +196,17 @@ impl<A> Compiler<'_, A> {
                             self.program.incomplete.push((axiom, INVENTED_VALUE));
                         }
                     }
+                    if skolem
+                        && !self
+                            .ranges
+                            .eval(*range)
+                            .under
+                            .count()
+                            .at_least(u64::from(*n))
+                    {
+                        // A model may have to give it values outside the map.
+                        self.beyond_map.insert(*property);
+                    }
                     approx.skolem |= skolem;
                     approx.split |= values.len() > 1;
                     for value in values {
@@ -209,15 +220,26 @@ impl<A> Compiler<'_, A> {
                         self.skolem_data.push((index, *property));
                     }
                 }
-                HeadAtom::DataIn(range, _) => {
+                HeadAtom::DataIn(range, var) => {
                     let values = self.ranges.eval(*range);
+                    // The properties the body reads the value from: each of its values is one.
+                    let carriers: Vec<Term> = (clause.body.iter())
+                        .filter_map(|atom| match atom {
+                            BodyAtom::Data(p, _, y) if y == var && *p != self.top_data => Some(*p),
+                            _ => None,
+                        })
+                        .collect();
                     if values.is_empty() {
                         // A value in no values (`≤ 0 d`, `∀ d.⊥`): a false disjunct.
                         false_atoms += 1;
-                    } else if !values.holds_every_value() {
-                        // A range that holds every value of the map may still miss a literal's
-                        // outside it: only one that holds every value under every map tests
-                        // nothing.
+                    } else if values.holds_every_value() {
+                        // Only a range that holds every value under every map tests nothing.
+                    } else if values.under.complement().is_empty() && !carriers.is_empty() {
+                        // Every value of the map, so only a value outside it fails: checked
+                        // once the rules are complete ([`Compiler::compared_values`]).
+                        approx.data = true;
+                        self.range_carriers.push((index, carriers));
+                    } else {
                         approx.data = true;
                         unchecked.get_or_insert("data values tested against a data range");
                     }
