@@ -442,6 +442,8 @@ fn a_key_value_the_upper_bound_cant_read_leaves_it_bounding_no_answer() {
 /// leading zero, both `xsd:integer`: one integer, valid, and too large for the store to
 /// represent. The key makes `a` and `b` one individual, so `b` is an `E` as `a` is: the answer
 /// holds `b`, or says it is incomplete, on one load and with `a`'s value in a later commit.
+/// What guards it is the data's consistency under OWL 2 DL: it stays unknown on a number the
+/// store can't represent, so the read is never complete.
 #[test]
 fn a_key_over_one_large_integer_written_two_ways_never_answers_completely_without_both() {
     const LARGE: &str = "10000000000000000000000000000000000000000";
@@ -508,6 +510,64 @@ fn a_literal_no_comparison_reaches_leaves_the_bounds_available() {
         let got = dl.store().dl_bounds().unavailable;
         if got.is_some() != bounds_none {
             wrong.push(format!("{name}: unavailable {got:?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// A range of every datatype of the map holds every value a literal of the map has, however
+/// large: with `"1"` and forty zeros as `xsd:integer` on `p`, or on another property `q`, U1
+/// proves the data consistent. A literal of a datatype outside the map (`"x"^^:T`) may have a
+/// value outside every datatype of the map: on `p`, U1 proves nothing. Deleted again, U1's
+/// proof is back, as for a load without it.
+#[test]
+fn the_upper_bound_proves_a_range_of_the_map_over_its_own_values() {
+    const RANGE: &str = ":p a owl:DatatypeProperty ; rdfs:range [ a rdfs:Datatype ; \
+         owl:unionOf ( owl:real xsd:float xsd:double rdf:PlainLiteral xsd:boolean xsd:hexBinary \
+           xsd:base64Binary xsd:anyURI xsd:dateTime rdf:XMLLiteral ) ] . \
+         :q a owl:DatatypeProperty . :a a owl:NamedIndividual .";
+    const LARGE: &str = "\"10000000000000000000000000000000000000000\"^^xsd:integer";
+    let by_upper = |changes: &[String]| {
+        let dl = pipeline();
+        insert(&dl, RANGE).expect("the range");
+        for (i, change) in changes.iter().enumerate() {
+            update(&dl, change).unwrap_or_else(|e| panic!("change {i}: {e:?}"));
+        }
+        let status = dl.store().dl().status().expect("status");
+        (
+            status.consistency.engine == "upper-bound",
+            status.consistency.engine,
+        )
+    };
+    let mut wrong = Vec::new();
+    for (name, changes, proved) in [
+        (
+            "a large integer on p",
+            vec![format!("INSERT DATA {{ :a :p {LARGE} }}")],
+            true,
+        ),
+        (
+            "a large integer on q",
+            vec![format!("INSERT DATA {{ :a :q {LARGE} }}")],
+            true,
+        ),
+        (
+            "a literal outside the map on p",
+            vec!["INSERT DATA { :a :p \"x\"^^:T }".to_owned()],
+            false,
+        ),
+        (
+            "a literal outside the map on p, deleted again",
+            vec![
+                "INSERT DATA { :a :p \"x\"^^:T }".to_owned(),
+                "DELETE DATA { :a :p \"x\"^^:T }".to_owned(),
+            ],
+            true,
+        ),
+    ] {
+        let (got, engine) = by_upper(&changes);
+        if got != proved {
+            wrong.push(format!("{name}: decided by {engine:?}"));
         }
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));

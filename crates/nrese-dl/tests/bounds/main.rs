@@ -765,6 +765,18 @@ const EVERY_DATATYPE_OF_THE_MAP: &str = "[ a rdfs:Datatype ; owl:unionOf ( owl:r
      xsd:double rdf:PlainLiteral xsd:boolean xsd:hexBinary xsd:base64Binary xsd:anyURI \
      xsd:dateTime rdf:XMLLiteral ) ]";
 
+/// Whether the bounds of `e` prove its ontology consistent: U1 over its input, with what the
+/// program checks and what the closure holds.
+fn upper_proves_consistency(e: &Example) -> bool {
+    Bounds::new(
+        &e.program,
+        &e.table,
+        e.lower.facts.clone(),
+        e.upper.facts.clone(),
+    )
+    .consistent()
+}
+
 /// An example over `axioms`, with the prefixes the tests below use.
 fn with_prefixes(axioms: &str) -> Example {
     example(&format!(
@@ -833,7 +845,7 @@ fn a_range_holding_every_value_of_the_map_still_tests_a_literal_outside_it() {
             ":p a owl:DatatypeProperty ; rdfs:range {range} . :a :p \"x\"^^:T ."
         ));
         let clash = e.upper.facts.iter().any(|f| f[1] == e.program.names.clash);
-        let got = !clash && e.program.proves_consistency();
+        let got = upper_proves_consistency(&e);
         if got != proved {
             wrong.push(format!(
                 "{name}: proved {got}, clash {clash}, unchecked {:?}, incomplete {:?}",
@@ -930,7 +942,7 @@ fn a_range_of_every_datatype_of_the_map_proves_its_own_values_consistent() {
             ":p a owl:DatatypeProperty ; rdfs:range {EVERY_DATATYPE_OF_THE_MAP} . {assertion}"
         ));
         let clash = e.upper.facts.iter().any(|f| f[1] == e.program.names.clash);
-        if clash || !e.program.proves_consistency() {
+        if !upper_proves_consistency(&e) {
             wrong.push(format!(
                 "{name}: not proved, clash {clash}, unchecked {:?}, incomplete {:?}",
                 e.program.unchecked, e.program.incomplete
