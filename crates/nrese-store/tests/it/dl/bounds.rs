@@ -428,28 +428,62 @@ fn a_key_value_the_upper_bound_cant_read_leaves_it_bounding_no_answer() {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
-/// A subproperty's values are its super-property's too: `"07"` written on `:id2 ⊑ :id` and
-/// `"7"` on `:id` are one integer, so the key on `:id` makes `a` and `b` one individual, and
-/// `b` is an `E` as `a` is. The answer holds `b`, or says it is incomplete; never a complete
-/// answer without `b`. On one load and with the subproperty's value in a later commit.
+/// A subproperty's values are its super-property's too: a value written on `:id2 ⊑ :id`
+/// and an equal one on `:id` are one value, so the key on `:id` makes `a` and `b` one
+/// individual, and `b` is an `E` as `a` is. The answer holds `b`, or says it is incomplete;
+/// never a complete answer without `b`. With `"07"` and `"7"` as `xsd:integer`, on one load
+/// and with the subproperty's value in a later commit, and with `"7"^^xsd:integer` against
+/// `"7.0"^^xsd:decimal` (one value, two datatypes and two forms: no lexical form joins them).
+/// Each cell prints which branch it took (`b` present, or incomplete), its status and the
+/// bounds, as a `CELL` line.
 #[test]
 fn a_key_joins_equal_values_written_on_a_subproperty() {
-    const KEY: &str = ":K owl:hasKey ( :id ) . :id a owl:DatatypeProperty . \
-         :id2 a owl:DatatypeProperty ; rdfs:subPropertyOf :id . :E a owl:Class . \
-         :a a owl:NamedIndividual , :K , :E . \
-         :b a owl:NamedIndividual , :K ; :id \"7\"^^xsd:integer .";
-    const VALUE: &str = ":a :id2 \"07\"^^xsd:integer .";
+    let key = |b_value: &str| {
+        format!(
+            ":K owl:hasKey ( :id ) . :id a owl:DatatypeProperty . \
+             :id2 a owl:DatatypeProperty ; rdfs:subPropertyOf :id . :E a owl:Class . \
+             :a a owl:NamedIndividual , :K , :E . \
+             :b a owl:NamedIndividual , :K ; :id {b_value} ."
+        )
+    };
+    let (integer, decimal) = (key("\"7\"^^xsd:integer"), key("\"7.0\"^^xsd:decimal"));
+    let value = |a_value: &str| format!(":a :id2 {a_value} .");
     let mut wrong = Vec::new();
     for (name, commits) in [
-        ("one load", vec![format!("{KEY} {VALUE}")]),
-        ("a later commit", vec![KEY.to_owned(), VALUE.to_owned()]),
+        (
+            "07 and 7, one load",
+            vec![format!("{integer} {}", value("\"07\"^^xsd:integer"))],
+        ),
+        (
+            "07 and 7, a later commit",
+            vec![integer.clone(), value("\"07\"^^xsd:integer")],
+        ),
+        (
+            "an integer and a decimal, one load",
+            vec![format!("{decimal} {}", value("\"7\"^^xsd:integer"))],
+        ),
     ] {
         let dl = pipeline();
         for (i, commit) in commits.iter().enumerate() {
             insert(&dl, commit).unwrap_or_else(|e| panic!("{name}, commit {i}: {e:?}"));
         }
         let (rows, status) = super::queries::query(&dl, "SELECT ?x { ?x a :E }");
-        if !rows.iter().any(|r| r == "b") && status.is_complete() {
+        let has_b = rows.iter().any(|r| r == "b");
+        let branch = match (has_b, status.is_complete()) {
+            (true, _) => "b present",
+            (false, false) => "incomplete",
+            (false, true) => "WRONG: a complete answer without b",
+        };
+        println!(
+            "CELL {name}: {branch}; rows {rows:?}; complete {}; reasons {:?}; paths {:?}; \
+             bounds {:?}; dl_bounds {:?}",
+            status.is_complete(),
+            status.reasons(),
+            status.paths,
+            status.bounds,
+            dl.store().dl_bounds()
+        );
+        if !has_b && status.is_complete() {
             wrong.push(format!("{name}: {rows:?}, said complete"));
         }
     }
