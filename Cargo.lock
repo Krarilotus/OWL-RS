@@ -1300,6 +1300,7 @@ dependencies = [
  "serde_json",
  "serde_urlencoded",
  "sha2",
+ "subtle",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
