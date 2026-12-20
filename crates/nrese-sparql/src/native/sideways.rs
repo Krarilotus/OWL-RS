@@ -139,9 +139,11 @@ impl Context<'_> {
     /// values they bind, a pattern probed from them where that pays ([`Self::eval_from`]).
     /// The first is the most selective input that isn't a path, a `VALUES` before all
     /// (the smaller side first, the others probed from it); the written order where
-    /// an `ORDER BY` inside fixes the rows' order, or as written. The rest follow in written
-    /// order, but one that shares no variable with the rows so far waits for the first later
-    /// one that does ([`connects`]).
+    /// an `ORDER BY` inside fixes the rows' order, or as written. The rest: an input that
+    /// shares a variable with the rows so far ([`connects`]) is taken before one that shares
+    /// none; among the connected ones, in written order; a cross product only when nothing
+    /// connected is left. Where every next input connects, that is the written order. Under
+    /// an `ORDER BY` inside, or as written, the rest go in written order.
     pub(super) fn join_inputs(&self, inputs: &[GraphPattern]) -> NativeResult<Solutions> {
         let values = |p: &GraphPattern| matches!(p, GraphPattern::Values { .. });
         let candidates = || {
@@ -170,15 +172,15 @@ impl Context<'_> {
             return self.unit();
         };
         let mut rows = self.eval(first)?;
-        // The rest in written order, except that an input sharing no variable with the
-        // rows so far waits while a later one that does is left: joined first it would
-        // multiply every row so far by all of its own.
+        // The first connected input waiting, in written order; the first waiting when none
+        // is. Joined first, an unconnected one would multiply every row so far by its own.
         let mut waiting: Vec<usize> = (0..inputs.len()).filter(|&i| i != start).collect();
         while !waiting.is_empty() {
-            let connected = |i: &usize| connects(&rows, &inputs[*i]);
-            let next = match fixed || connected(&waiting[0]) {
+            let next = match fixed {
                 true => 0,
-                false => waiting.iter().position(connected).unwrap_or(0),
+                false => (waiting.iter())
+                    .position(|i| connects(&rows, &inputs[*i]))
+                    .unwrap_or(0),
             };
             let input = &inputs[waiting.remove(next)];
             rows = match (self.as_written, as_path(input)) {
