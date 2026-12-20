@@ -222,57 +222,43 @@ impl Context<'_> {
                 self.eval(pattern)?
             }
             GraphPattern::Join { inputs } => {
-                // Each input keeps what the consumer reads and what it shares with another
-                // input (a fold of binary joins keeps the same: at each step, what the
-                // two sides share).
+                // Each input keeps what the consumer reads and what it shares with any other
+                // input: the order the inputs are joined in isn't known in advance.
                 let scopes: Vec<Vec<Variable>> =
                     inputs.iter().map(scope_with_blank_nodes).collect();
                 let mut keep = needed.to_vec();
                 for (i, scope) in scopes.iter().enumerate() {
-                    add(
-                        &mut keep,
-                        scope
-                            .iter()
-                            .filter(|v| scopes[i + 1..].iter().any(|later| later.contains(v)))
-                            .cloned(),
-                    );
+                    let other = |v: &&Variable| {
+                        (scopes.iter().enumerate()).any(|(j, s)| j != i && s.contains(*v))
+                    };
+                    add(&mut keep, scope.iter().filter(other).cloned());
                 }
-                // From the left; a path is followed from the rows before it, paths before
-                // the first other input from what that input binds.
-                let first_bound = inputs
+                // The first input that isn't a path, with the paths before it followed from
+                // what it binds; the rest by the join rule (`fold_inputs`), a path from the
+                // rows so far.
+                let first = inputs
                     .iter()
                     .position(|input| as_path(input).is_none())
                     .unwrap_or(0);
-                let mut leading = Vec::new();
-                let mut joined: Option<Solutions> = None;
-                for (i, input) in inputs.iter().enumerate() {
-                    let path = (i != first_bound).then(|| as_path(input)).flatten();
-                    joined = Some(match (path, joined.take()) {
-                        (Some(path), Some(bound)) => {
-                            let reached = self.path_from(&bound, &path)?;
-                            self.join(bound, reached)?
-                        }
-                        (Some(path), None) => {
-                            leading.push(path);
-                            continue;
-                        }
-                        (None, bound) => {
-                            let mut rows = self.eval_set(input, &keep)?;
-                            for path in leading.drain(..) {
-                                let reached = self.path_from(&rows, &path)?;
-                                rows = self.join(reached, rows)?;
-                            }
-                            match bound {
-                                Some(bound) => self.join(bound, rows)?,
-                                None => rows,
-                            }
-                        }
-                    });
-                }
-                match joined {
-                    Some(joined) => joined,
+                let mut rows = match inputs.get(first) {
+                    Some(input) => self.eval_set(input, &keep)?,
                     None => self.unit()?,
+                };
+                for path in inputs[..first].iter().filter_map(as_path) {
+                    let reached = self.path_from(&rows, &path)?;
+                    rows = self.join(reached, rows)?;
                 }
+                let waiting = (first + 1..inputs.len()).collect();
+                self.fold_inputs(rows, inputs, waiting, |rows, input| match as_path(input) {
+                    Some(path) => {
+                        let reached = self.path_from(&rows, &path)?;
+                        self.join(rows, reached)
+                    }
+                    None => {
+                        let other = self.eval_set(input, &keep)?;
+                        self.join(rows, other)
+                    }
+                })?
             }
             GraphPattern::LeftJoin {
                 left,
