@@ -312,6 +312,26 @@ fn data_values_are_compared_by_value() {
     }
 }
 
+/// A value written two ways where a key compares it opens only the predicates that hold it:
+/// a read of an unrelated predicate in a store of a few thousand facts is still answered
+/// from the lower bound alone, complete.
+#[test]
+fn a_value_written_two_ways_leaves_an_unrelated_read_closed() {
+    let mut data = String::from(
+        ":D owl:hasKey ( :k ) . :k a owl:DatatypeProperty . \
+         :a a :D ; :k \"07\"^^xsd:integer . :b a :D ; :k \"7\"^^xsd:integer . ",
+    );
+    for i in 0..2000 {
+        data.push_str(&format!(":i{i} :knows :i{} ; :name \"n{i}\" . ", i + 1));
+    }
+    let dl = pipeline();
+    insert(&dl, &data).expect("data");
+    let (rows, status) = super::queries::query(&dl, "SELECT ?x { :i0 :knows ?x }");
+    assert_eq!(rows, ["i1"]);
+    assert!(status.is_complete(), "{:?}", status.reasons());
+    assert_eq!(status.paths, ["closed-predicates"]);
+}
+
 /// U1 and its read view are the store's to keep, so the queries' memory pays for them while
 /// they are kept (SYN-61): kept, they are charged there; where it can't hold them (half of
 /// what they took with room), U1 is unavailable instead of kept uncharged.
