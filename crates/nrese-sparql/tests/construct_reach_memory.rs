@@ -304,34 +304,41 @@ fn select_within(
     }
 }
 
-// Spec: a join group whose inputs each share a variable with the rows before them keeps
-// its written order (the fix only moves an input that would cross). Checked through
-// EXPLAIN: both paths are followed from bound values, `ex:p` before `ex:q`.
+/// The steps of `query`'s EXPLAIN over [`small`], each as its operator and detail, and its
+/// row count.
+fn explained(query: &str) -> (Vec<(String, String)>, u64) {
+    let text = format!("PREFIX ex: <{EX}> {query}");
+    let query = SparqlParser::new().parse_query(&text).unwrap();
+    let explained = explain_query(&small().snapshot(), &query, &QueryOptions::default()).unwrap();
+    let rows = explained.rows;
+    let steps: Vec<(String, String)> = (explained.steps.into_iter())
+        .map(|step| (step.operator, step.detail))
+        .collect();
+    println!("steps: {steps:?}");
+    (steps, rows)
+}
+
+// Spec: a join group takes next the first input, in written order, that shares a variable
+// with the rows so far. After the VALUES both `ex:p+` and `ex:rank+` share ?x: `ex:p+`, written
+// first, goes first, then `ex:rank+`, then `ex:q+`, which shares ?y only once `ex:p+` bound it.
+// Checked through EXPLAIN: the three paths in that order, each followed from bound values.
 #[test]
 fn a_connected_join_group_keeps_its_written_order() {
-    let engine = small();
-    let text = format!(
-        "PREFIX ex: <{EX}> SELECT * WHERE {{ VALUES ?x {{ ex:x1 ex:x2 }} ?x ex:p+ ?y . ?y ex:q+ ?z }}"
+    let (steps, rows) = explained(
+        "SELECT * WHERE { VALUES ?x { ex:x1 ex:x2 } ?x ex:p+ ?y . ?x ex:rank+ ?k . ?y ex:q+ ?z }",
     );
-    let query = SparqlParser::new().parse_query(&text).unwrap();
-    let explained = explain_query(&engine.snapshot(), &query, &QueryOptions::default()).unwrap();
-    let paths: Vec<&str> = explained
-        .steps
-        .iter()
-        .filter(|step| step.operator == "path")
-        .map(|step| step.detail.as_str())
+    let paths: Vec<&str> = (steps.iter())
+        .filter(|(operator, _)| operator == "path")
+        .map(|(_, detail)| detail.as_str())
         .collect();
-    println!("path steps: {paths:?}");
-    assert_eq!(explained.rows, 2, "x1 and x2 each reach one ?y and one ?z");
-    assert_eq!(paths.len(), 2, "two path steps: {paths:?}");
-    assert!(
-        paths[0].contains("ex:p") || paths[0].contains("/p>"),
-        "{paths:?}"
-    );
-    assert!(
-        paths[1].contains("ex:q") || paths[1].contains("/q>"),
-        "{paths:?}"
-    );
+    assert_eq!(rows, 2, "x1 and x2 each reach one ?y, one ?k and one ?z");
+    assert_eq!(paths.len(), 3, "three path steps: {paths:?}");
+    for (path, local) in paths.iter().zip(["p", "rank", "q"]) {
+        assert!(
+            path.contains(&format!("ex:{local})")) || path.contains(&format!("/{local}>")),
+            "{local} in {paths:?}"
+        );
+    }
     assert!(
         paths.iter().all(|d| d.contains("bound values")),
         "{paths:?}"
@@ -339,30 +346,44 @@ fn a_connected_join_group_keeps_its_written_order() {
 }
 
 // Spec: SPARQL 1.1 §18.5 (Join): a group with an input that shares no variable with any
-// other still answers, as the cross product: 2 values of ?x, each reaching one ?y,
-// times the three `ex:r` statements, 6 solutions.
+// other still answers, as the cross product: x1 with y1 and x2 with y2, each with every one
+// of the three `ex:r` statements, so 6 solutions, each pair once.
 #[test]
 fn a_join_group_with_no_connected_input_left_answers_by_cross_product() {
     let engine = small();
-    let got = select_x(
+    let mut got = select_within(
         &engine,
         "SELECT * WHERE { VALUES ?x { ex:x1 ex:x2 } ?u ex:r ?v . ?x ex:p+ ?y }",
+        &["x", "y", "u"],
+        None,
     );
-    assert_eq!(got.len(), 6, "{got:?}");
-    assert_eq!(got.iter().filter(|x| x.ends_with("x1>")).count(), 3);
+    got.sort();
+    let mut expected = Vec::new();
+    for i in 1..=2 {
+        for j in 1..=3 {
+            let local = [format!("x{i}"), format!("y{i}"), format!("u{j}")];
+            expected.push(local.iter().map(|l| iri(l).to_string()).collect::<Vec<_>>());
+        }
+    }
+    expected.sort();
+    assert_eq!(got, expected);
 }
 
 // Spec: an ORDER BY inside a join group fixes its rows' order (the `ordered` branch keeps the
 // written order). The ordered subquery comes first, then a VALUES that crosses, then a path
-// that would connect: the ?x of the answer follow the subquery's descending rank.
+// that would connect: the VALUES is joined before the path (EXPLAIN), and the ?x of the answer
+// follow the subquery's descending rank.
 #[test]
 fn an_order_by_inside_keeps_the_written_order() {
+    let query = "SELECT * WHERE { { SELECT ?x WHERE { ?x ex:rank ?r } ORDER BY DESC(?r) } \
+                 VALUES ?k { 1 2 } ?x ex:p+ ?y }";
+    let (steps, _) = explained(query);
+    let at = |operator: &str| steps.iter().position(|(o, _)| o == operator);
+    let (values, path) = (at("values"), at("path"));
+    assert!(values.is_some() && path.is_some(), "{steps:?}");
+    assert!(values < path, "the VALUES before the path: {steps:?}");
     let engine = small();
-    let got = select_x(
-        &engine,
-        "SELECT * WHERE { { SELECT ?x WHERE { ?x ex:rank ?r } ORDER BY DESC(?r) } \
-         VALUES ?k { 1 2 } ?x ex:p+ ?y }",
-    );
+    let got = select_x(&engine, query);
     assert_eq!(got.len(), 6, "3 ?x times 2 ?k: {got:?}");
     let mut runs = got.clone();
     runs.dedup();
@@ -390,7 +411,7 @@ fn hundred_roots_group() -> String {
 #[test]
 fn distinct_over_a_hundred_roots_answers_under_the_default_budget() {
     let engine = data_in(WIDE_TREES, GraphName::DefaultGraph);
-    let got: BTreeSet<String> = select_within(
+    let rows = select_within(
         &engine,
         &format!(
             "SELECT DISTINCT ?s ?p ?o WHERE {{ {} }}",
@@ -398,10 +419,9 @@ fn distinct_over_a_hundred_roots_answers_under_the_default_budget() {
         ),
         &["s", "p", "o"],
         Some(DEFAULT_BUDGET),
-    )
-    .into_iter()
-    .map(|row| row.join(" "))
-    .collect();
+    );
+    assert_eq!(rows.len(), 1000, "each distinct row once");
+    let got: BTreeSet<String> = rows.into_iter().map(|row| row.join(" ")).collect();
     let expected: BTreeSet<String> = reached(100)
         .into_iter()
         .map(|t| format!("{} {} {}", t.subject, t.predicate, t.object))
@@ -417,7 +437,7 @@ fn distinct_over_a_hundred_roots_answers_under_the_default_budget() {
 #[test]
 fn group_by_over_a_hundred_roots_answers_under_the_default_budget() {
     let engine = data_in(WIDE_TREES, GraphName::DefaultGraph);
-    let got: BTreeSet<(String, String, String)> = select_within(
+    let rows = select_within(
         &engine,
         &format!(
             "SELECT ?s ?p (COUNT(DISTINCT ?o) AS ?n) WHERE {{ {} }} GROUP BY ?s ?p",
@@ -425,10 +445,11 @@ fn group_by_over_a_hundred_roots_answers_under_the_default_budget() {
         ),
         &["s", "p", "n"],
         Some(DEFAULT_BUDGET),
-    )
-    .into_iter()
-    .map(|mut row| (row.remove(0), row.remove(0), row.remove(0)))
-    .collect();
+    );
+    assert_eq!(rows.len(), 500, "one row a group");
+    let got: BTreeSet<(String, String, String)> = (rows.into_iter())
+        .map(|mut row| (row.remove(0), row.remove(0), row.remove(0)))
+        .collect();
     let group = |s: String, p: &str, n: i64| (s, iri(p).to_string(), Literal::from(n).to_string());
     let mut expected = BTreeSet::new();
     for t in 0..100 {
@@ -451,15 +472,14 @@ fn group_by_over_a_hundred_roots_answers_under_the_default_budget() {
 #[test]
 fn a_set_join_keeps_its_join_keys_in_any_order() {
     let engine = small();
-    let got: BTreeSet<String> = select_within(
+    let rows = select_within(
         &engine,
         "SELECT DISTINCT ?z WHERE { ?y ex:q ?z . VALUES ?x { ex:x1 ex:x2 } ?x ex:p+ ?y }",
         &["z"],
         None,
-    )
-    .into_iter()
-    .map(|mut row| row.remove(0))
-    .collect();
+    );
+    assert_eq!(rows.len(), 2, "each distinct ?z once: {rows:?}");
+    let got: BTreeSet<String> = rows.into_iter().map(|mut row| row.remove(0)).collect();
     let expected: BTreeSet<String> = ["z1", "z2"].iter().map(|z| iri(z).to_string()).collect();
     assert_eq!(got, expected);
 }
