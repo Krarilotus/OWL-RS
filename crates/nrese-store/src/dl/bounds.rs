@@ -617,13 +617,16 @@ fn not_compiled() -> GaveUp {
 /// revision a query asked for.
 ///
 /// **No lock here is held across Rayon work, a wait, or a call into the engine**, but for a
-/// read's check of its publication (`published_for_read`, contracts.md): under `state` and
-/// `view` runs only serial work over what is in memory. U1's change, its builds, its taxonomy, a view's runs and its
+/// read's check of its publication (`published_for_read`, contracts.md), which under `state`
+/// takes the engine snapshot's two read locks one after the other: the current version's,
+/// released before the canonical-view budget's. Otherwise under `state` and `view` runs only
+/// serial work over what is in memory. U1's change, its builds, its taxonomy, a view's runs and its
 /// lazy upper snapshot all run with none held, so whoever waits for one of these locks waits
-/// for a holder that waits for nothing. A build several readers want is built once through a
+/// for a holder that waits for nothing but those two locks: a `state` waiter can wait behind
+/// a writer of either. A build several readers want is built once through a
 /// [`BuildCell`]: a reader off the pool waits for it with its own deadline and stop; one on a
 /// Rayon worker builds its own (the bounded rule, `research-designs.md` §8). Lock order: the
-/// engine's writer slot, the pipeline's ground cache, then `state` (a leaf); a cell's own lock, then `view` or
+/// engine's writer slot, the pipeline's ground cache, then `state` (a leaf but for that check); a cell's own lock, then `view` or
 /// `state`; every dictionary lock after them. Inside a build cell, the end of a build nests
 /// the cell's `building` mutex → the build's `state` mutex → its terminal's lock; nothing
 /// takes an outer one of these while holding an inner one.

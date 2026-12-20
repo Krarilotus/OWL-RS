@@ -178,16 +178,17 @@ the mutation pipeline's ground cache (`crates/nrese-store/src/mutation/pipeline.
 takes after the commit returns (:363). A build cell's `building` mutex (`crates/nrese-exec/src/cell.rs:382`) comes before the `state`/`view`
 check its `kept` closure makes. Inside a build cell, the end of a build nests the cell's `building` mutex → the build's `state` mutex → its
 terminal's lock; nothing takes an outer one of these while holding an inner one.
-No path that holds a bounds guard enters the Rayon pool, the engine or the dictionary: U1's change, its
+No path that holds a bounds guard enters the Rayon pool or the dictionary, nor the engine but for the one check below: U1's change, its
 builds, the taxonomy and a view's runs hold none, and a revision's builds go through the `BuildCell` under the bounded rule (a Rayon worker
 builds its own instead of waiting). "Before the dictionary" is the guards' place in the hierarchy, not permission to call the dictionary or a
 dictionary callback under one. Until it was changed, `state` was held across that parallel work. At pool widths 1 and 2 the cycle with pool readers
 was reproduced on `2f0d2c9e`.
 One engine call is made under `state`, and only this one: a read that built U1 afresh checks that its publication is the engine's current one
-(`Engine::snapshot`, compared by `Snapshot::same_version`) before it replaces the root (`published_for_read`). The order there is `state` →
-the engine's current-version read lock → its canonical-view budget lock, each released before the call returns. Nothing takes `state` under
-either: publication callbacks and listeners run after `current` is released, the budget setter only replaces its `Arc`, and building the
-snapshot enters no dictionary, writer slot or Rayon work. The check stays under `state` so that no commit installs between it and the
+(`Engine::snapshot`, compared by `Snapshot::same_version`) before it replaces the root (`published_for_read`). Under `state` it takes two
+successive read locks, never both at once: the engine's current-version lock, released before its canonical-view budget lock. A `state`
+waiter can so wait behind a writer of either, a version's publication or the budget setter. Nothing takes `state` under either: publication
+callbacks and listeners run after `current` is released, the budget setter only replaces its `Arc`, and building the snapshot enters no
+dictionary, writer slot or Rayon work. The check stays under `state` so that no commit installs between it and the
 replacement; outside it, a read of a superseded publication could replace the writer's root. The engine has no lock-free read of its current
 version that would keep `state` a leaf here.
 
