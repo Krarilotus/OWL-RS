@@ -25,6 +25,7 @@ nrese-store:it:reasoner_ttl_fixture_tests
 nrese-store:it:catalog_ontology_store_tests::store_preload_accepts_official_prov_turtle_fixture_with_relative_base_iri
 nrese-server:it:generated_views_tests::generated_views_match_the_code
 nrese-server:it:packaging_tests::the_image_builds_with_the_pinned_toolchain
+nrese-server:it:packaging_tests::the_image_build_hands_its_revision_to_cargo
 nrese-server:it:packaging_tests::the_researchspace_setup_uses_the_combined_endpoint
 nrese-server:it:admin_backup_api_tests
 nrese-server:it:cut_body_wire_tests
