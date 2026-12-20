@@ -1008,8 +1008,6 @@ dependencies = [
  "nrese-owl",
  "nrese-xsd",
  "rayon",
- "serde",
- "serde_json",
 ]
 
 [[package]]

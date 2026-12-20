@@ -21,10 +21,6 @@ nrese-exec = { path = "../nrese-exec" }
 nrese-xsd = { path = "../rdf/nrese-xsd" }
 hashbrown = { workspace = true }
 rayon = { workspace = true }
-# Whether an rdf:JSON literal's lexical form is in its lexical space (JSON and I-JSON):
-# serde_json parses it, a serde visitor checks I-JSON as it reads.
-serde = { workspace = true }
-serde_json = { workspace = true }
 
 [dev-dependencies]
 # The bounds' tests evaluate U1 with the rule reasoner and compare it with the RL closure.

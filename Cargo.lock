@@ -1159,8 +1159,6 @@ dependencies = [
  "nrese-reasoner",
  "nrese-xsd",
  "rayon",
- "serde",
- "serde_json",
 ]
 
 [[package]]
