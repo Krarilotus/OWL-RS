@@ -1,0 +1,35 @@
+# Tests that read files outside their own crate, which the push tier's crate selection (scripts/check.sh
+# changed_crates, dependents_of) doesn't follow: push and quick run every line, whatever the change
+# (check.sh source_scans). Measured 20 Dec 2026 for the lines then listed: 6 s with nothing they read
+# changed, 57 s after a store change's push of 517 s, 81 s from a cold target (8 cores); 172 s cold on 4
+# cores. So no line names the files its test reads: a list of names has fewer ways to be wrong. Read by the
+# one parser, scripts/lib/target_list.py. A new test that reads such a file gets its line here; nothing
+# finds one by itself. Quick runs nrese-server's generated views as their own step as well (check.sh), there
+# alone and failing where the test is gone; push has no such step, so the line stays.
+#
+# Another crate's sources (nrese-store's, nrese-server's), which the reading crate doesn't depend on.
+nrese-engine:lib:durability::tests::store_directories_are_made_through_the_placement_owner
+nrese-dl:tableau:limits::no_literal_budget_hides_in_the_dl_sources
+nrese-store:it:write_path_tests::ql_setting_has_one_decider
+nrese-store:it:write_path_tests::no_public_method_commits_outside_the_pipeline
+# Files outside crates/: the W3C pins (benches/oxigraph-comparison/src/w3c.rs, scripts/fetch-w3c-tests.sh), the
+# bench queries, benches/fast/shapes/lubm.ttl, benches/datasets.toml, fixtures/ontologies/minimal_services.ttl,
+# the generated views under docs/ops/, the Dockerfile, rust-toolchain.toml, ops/researchspace/docker-compose.yml,
+# docs/ops/config-reference.md, .env.example and benches/nrese-bench-harness/fixtures/catalog-cache/prov.ttl.
+nrese-fuzz:it:parsers_hold_on_their_corpora_and_mutations
+nrese-sparql:it:set_join_key_explain_tests::plans_of_queries_without_a_shared_blank_node_stay_as_they_were
+nrese-shacl:lib:incremental::tests::only_cycles_reachable_from_an_active_target_need_full_validation
+nrese-store:it:support_cap_tests::exact_reads_equal_the_oracle
+nrese-store:it:support_cap_tests::default_reads_equal_the_oracle
+nrese-store:it:reasoner_ttl_fixture_tests
+nrese-store:it:catalog_ontology_store_tests::store_preload_accepts_official_prov_turtle_fixture_with_relative_base_iri
+nrese-server:it:generated_views_tests::generated_views_match_the_code
+nrese-server:it:packaging_tests::the_image_builds_with_the_pinned_toolchain
+nrese-server:it:packaging_tests::the_image_build_hands_its_revision_to_cargo
+nrese-server:it:packaging_tests::the_researchspace_setup_uses_the_combined_endpoint
+nrese-server:it:admin_backup_api_tests
+nrese-server:it:cut_body_wire_tests
+nrese-server:it:whole_answer_tests
+nrese-server:lib:config::pinning_tests::repository_example_configs_are_accepted
+nrese-server:lib:config::defaults_tests::the_reference_and_the_schema_state_the_same_defaults
+nrese-server:lib:config::settings::tests::the_reference_documents_every_setting

@@ -17,7 +17,7 @@ import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[3]
-READS = ("scripts/lib/target_list.py",)
+READS = ("scripts/lib/target_list.py", "scripts/lib/source-scans.txt")
 SCRIPT = ROOT / "scripts" / "lib" / "target_list.py"
 sys.path.insert(0, str(SCRIPT.parent))
 import target_list  # noqa: E402
@@ -72,7 +72,7 @@ class Grammar(unittest.TestCase):
                 target_list.read(bad)
 
     def test_the_checked_in_lists_parse(self):
-        for name in ("fuzz-targets.txt", "explorer-targets.txt"):
+        for name in ("fuzz-targets.txt", "explorer-targets.txt", "source-scans.txt"):
             with self.subTest(name=name):
                 target_list.read(ROOT / "scripts" / "lib" / name)
 

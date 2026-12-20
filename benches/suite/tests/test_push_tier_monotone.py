@@ -66,6 +66,7 @@ STUBS = {
     "scripts/lib/test-targets.py": 'import sys\nprint("-p " + sys.argv[2] + " --lib")\n',
     "scripts/lib/fuzz-targets.txt": "alpha:lib:random\nbeta:lib:random\n",
     "scripts/lib/gate-tools.txt": "cargo-deny 0.20.2\n",  # the dependency checks' pin (check.sh deny_version)
+    "scripts/lib/source-scans.txt": "",  # no test reads a file outside its crate (check.sh source_scans)
     "benches/suite/tests/isolation.py": 'import os\nopen(os.environ["CALLS"], "a").write("suite\\n")\n',
     # Contracts the tier selects by what they read (benches/suite/tests/contracts.py, copied in as it
     # is): one of the gate's scripts, and the crate scan, which a crate's sources reach.
@@ -205,11 +206,11 @@ class PushTierMonotone(unittest.TestCase):
 
     def test_one_crates_file_runs_its_checks_and_its_dependents_fast_tests(self):
         # Worked by hand from the push tier's description (scripts/check.sh's header): alpha changed,
-        # beta depends on it; a crate's sources reach the crate scan (its own step). The fixture's
-        # reading of a run, checked once.
+        # beta depends on it; a crate's sources reach the crate scan (its own step); the source scans run
+        # on every push (none listed here). The fixture's reading of a run, checked once.
         _, stdout, calls, out = self.runs[frozenset({"crates/alpha/src/lib.rs"})]
         steps = {"fmt", "clippy", "W3C data", "test", "seeds", "locks", "features", "crates alone",
-                 "crate scan"}
+                 "source scans", "crate scan"}
         expected = {("step", s) for s in steps} | {("clippy", "alpha"), ("test", "alpha", "full"),
                                                    ("test", "alpha", "fast"), ("test", "beta", "fast"),
                                                    ("seeds", "alpha"), ("alone", "alpha"), ("alone", "beta")}

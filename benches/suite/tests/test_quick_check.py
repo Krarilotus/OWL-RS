@@ -153,6 +153,15 @@ echo "cargo $*" >> "$CALLS"
 case "$1" in
   metadata) echo '{"packages":[{"name":"alpha"},{"name":"beta"},{"name":"gamma"},{"name":"nrese-server"}]}' ;;
   nextest) [ -n "${HAS_NEXTEST:-}" ] || exit 1
+    # NEXTEST_SWITCH_AFTER_LIST: 1, the version is another once a list's inventory was taken; 0, never.
+    if [ -n "${NEXTEST_SWITCH_AFTER_LIST:-}" ] && [ "$2" = --version ]; then
+      if [ "$NEXTEST_SWITCH_AFTER_LIST" = 1 ] && grep -q '^guarded nextest list' "$CALLS"; then echo "cargo-nextest 0.0.1"
+      else echo "cargo-nextest $NRESE_NEXTEST_REQUIRED"; fi
+    fi
+    # NEXTEST_LATE_FOR_SCANS: the first version probe once the scans' copy of their list exists fails, later
+    # ones succeed (nextest there, or not, between two probes).
+    if [ -n "${NEXTEST_LATE_FOR_SCANS:-}" ] && [ "$2" = --version ] && [ ! -e "$TMPDIR/late" ] \\
+        && ls "$TMPDIR"/tmp.*/source-scans.txt > /dev/null 2>&1; then : > "$TMPDIR/late"; exit 1; fi
     # NEXTEST_GONE_DURING_SEEDS: the required nextest is gone once the seeds' copy of their list exists.
     if [ -n "${NEXTEST_GONE_DURING_SEEDS:-}" ] && [ "$2" = --version ]; then
       if ls "$TMPDIR"/tmp.*/fuzz-targets.txt > /dev/null 2>&1; then echo "cargo-nextest 0.0.1"
@@ -199,6 +208,8 @@ STUBS = {
     "scripts/lib/fuzz-targets.txt": "alpha:lib:random\nbeta:lib:random\n",
     "scripts/lib/gate-tools.txt": "cargo-deny 0.20.2\n",
     "scripts/lib/explorer-targets.txt": "# a listed explorer\nbeta:lib:explore::\n",
+    # No source scan, but in the tests that write one (check.sh source_scans).
+    "scripts/lib/source-scans.txt": "# none\n",
     "benches/suite/tests/isolation.py": 'import os\nopen(os.environ["CALLS"], "a").write("suite\\n")\n',
     # Contracts the tier selects by what they read (benches/suite/tests/contracts.py, copied in as it
     # is): the gate's scripts and hooks, one by its own file, and the crate scan, which a crate's
@@ -275,9 +286,9 @@ class QuickTier(unittest.TestCase):
         # alpha's unit tests; its it binary's probes:: module; nrese-server's generated views; one
         # seed of alpha's random tests; beta's explorer target; the lock files and the test-only features,
         # though no Cargo file changed, and alpha compiled on its own, as push has them (the checklist's one
-        # command, 22 Nov 2026: push's steps that run no test); the crate scan, which alpha's source
-        # reaches (push's selection, contracts.py). Not beta's tests or beta alone, the W3C data, Miri,
-        # the other suite contracts (none reads it).
+        # command, 22 Nov 2026: push's steps that run no test); the source scans (none listed here); the
+        # crate scan, which alpha's source reaches (push's selection, contracts.py). Not beta's tests or beta
+        # alone, the W3C data, Miri, the other suite contracts (none reads it).
         alone = "guarded check --locked -p alpha --lib --bins --tests"
         fallback = ["guarded clippy --locked -p alpha --all-targets",
                     "guarded test --locked --no-fail-fast -p alpha --lib",
@@ -296,7 +307,7 @@ class QuickTier(unittest.TestCase):
                    "guarded nextest list --locked --message-format json -p beta",
                    "guarded nextest run --locked --no-fail-fast -p beta -E (binary_id(beta) & test(explore::))", alone]
         steps = {"fmt", "message strings", "clippy", "unit tests", "probes", "generated views", "seeds", "explorer",
-                 "locks", "features", "crates alone", "crate scan"}
+                 "locks", "features", "crates alone", "source scans", "crate scan"}
         for has, want in (("", fallback), ("1", nextest)):
             with self.subTest(nextest=bool(has)):
                 code, got, calls, out = self.tier("quick", ALPHA, HAS_NEXTEST=has)
@@ -497,6 +508,143 @@ class QuickTier(unittest.TestCase):
             path.write_text(original, newline="\n")
         self.assertEqual((steps.get("explorer"), bool([c for c in calls if "test(explore::)" in c])), (0, True),
                          f"SPEC the lines found run\n{out}\n{calls}")
+
+    def test_every_run_runs_the_listed_source_scans_whatever_changed(self):
+        # Spec (the orchestrator's rulings of 20 Dec 2026, 12:00 and 12:31): a store change broke nrese-engine's
+        # scan of the store's sources, and the store's push tier ran no engine test. Each line of
+        # scripts/lib/source-scans.txt runs, its own step, in every push and quick run: here beta's test, for a
+        # change to gamma (beta doesn't depend on it), to a document no crate holds, and to alpha (beta's own
+        # dependency: run all the same).
+        path = self.repo / "scripts/lib/source-scans.txt"
+        original = path.read_text()
+        path.write_text("beta:lib:explore::walk\n", newline="\n")
+        try:
+            for mode in ("push", "quick"):
+                for files in (["crates/rdf/gamma/src/lib.rs"], ["docs/a.md"], ALPHA):
+                    for has in ("", "1"):
+                        with self.subTest(mode=mode, files=files, nextest=bool(has)):
+                            code, steps, calls, out = self.tier(mode, files, HAS_NEXTEST=has)
+                            ran = [c for c in calls if "test(explore::walk)" in c or c.endswith("-- explore::walk")]
+                            self.assertEqual((code, steps.get("source scans"), len(ran)), (0, 0, 1),
+                                             f"SPEC every run runs the scans, as a step\n{out}\n{calls}")
+        finally:
+            path.write_text(original, newline="\n")
+
+    def test_every_listed_scan_runs_however_the_list_reaches_the_runner(self):
+        # Spec (reviews of 20 Dec 2026, R1): the list is checked whole, then run whole. Two lines of one binary,
+        # the second planted to fail: the tier fails, its step too. It still fails where the handoff to the
+        # runner breaks after the first line (BASH_ENV plants the fault as a function: Git Bash puts /usr/bin
+        # before a PATH stand-in): a `grep .` that ends early (the old handoff), a read of the second line
+        # that fails. Each once ran the first line alone and passed; a refusal before any run is a failure too.
+        path = self.repo / "scripts/lib/source-scans.txt"
+        original = path.read_text()
+        faults = {}
+        for name, text in (("grep", 'grep() {\n  case " ${FUNCNAME[*]} " in *" listed_targets "*) [ "$*" = . ] && '
+                                    '{ IFS= read -r l && printf "%s\\n" "$l"; return 2; } ;; esac\n'
+                                    '  command grep "$@"\n}\n'),
+                           ("read", 'read() {\n  case "${FUNCNAME[1]}:${list:-}" in listed_targets:*source-scans.txt)\n'
+                                    '    reads=$(( ${reads:-0} + 1 ))\n'
+                                    '    [ "$reads" != 2 ] || { builtin read "$@" <&-; return; } ;; esac\n'
+                                    '  builtin read "$@"\n}\n')):
+            faults[name] = self.root / f"{name}-breaks.sh"
+            faults[name].write_text(text, newline="\n")
+        path.write_text("beta:lib:explore::walk\nbeta:lib:random_walk\n", newline="\n")
+        try:
+            for mode in ("push", "quick"):
+                for has in ("", "1"):
+                    for fault in (None, "grep", "read"):
+                        with self.subTest(mode=mode, nextest=bool(has), breaks=fault):
+                            planted = {"BASH_ENV": faults[fault].as_posix()} if fault else {}
+                            code, steps, calls, out = self.tier(mode, ["docs/a.md"], HAS_NEXTEST=has,
+                                                                FAIL="random_walk", **planted)
+                            self.assertEqual((code, steps.get("source scans", 0) != 0), (1, True),
+                                             f"SPEC the tier fails: the second line ran and failed, or the list "
+                                             f"was refused\n{out}\n{calls}")
+                            if not fault:
+                                self.assertTrue([c for c in calls if "random_walk" in c], f"SPEC it ran\n{calls}")
+        finally:
+            path.write_text(original, newline="\n")
+
+    def test_the_runner_that_checked_a_list_runs_it(self):
+        # Spec (review of 20 Dec 2026, round 3, W1): nextest's inventory checks that every line selects a test;
+        # cargo test checks each line's count. Where nextest's first probe fails and a later one succeeds, the
+        # list runs under cargo test, line by line, never under nextest unchecked: a line that selects no test
+        # (here `missing`, behind a real one) fails the step and the tier.
+        path = self.repo / "scripts/lib/source-scans.txt"
+        original = path.read_text()
+        path.write_text("beta:lib:explore::walk\nbeta:lib:missing\n", newline="\n")
+        try:
+            for mode in ("push", "quick"):
+                with self.subTest(mode=mode):
+                    tmp = self.root / f"tmp-{QuickTier.runs + 1}"
+                    tmp.mkdir()
+                    code, steps, calls, out = self.tier(mode, ["docs/a.md"], HAS_NEXTEST="1", EMPTY_AT_END="missing",
+                                                        NEXTEST_LATE_FOR_SCANS="1", TMPDIR=tmp.as_posix())
+                    self.assertTrue((tmp / "late").exists(), "the probe failed once")
+                    self.assertEqual((code, steps.get("source scans", 0) != 0), (1, True),
+                                     f"SPEC a line that selects no test fails\n{out}\n{calls}")
+                    self.assertFalse([c for c in calls if c.startswith("guarded nextest run") and "missing" in c],
+                                     f"SPEC no unchecked nextest run\n{calls}")
+        finally:
+            path.write_text(original, newline="\n")
+
+    def test_a_required_nextest_that_changes_after_the_inventory_gives_no_verdict(self):
+        # Spec (review of 20 Dec 2026, round 4): where a version is required, the runner is that version right
+        # before each run, the inventory's check notwithstanding: another version there after the inventory
+        # ends the run with 3, no verdict, and the listed tests aren't run by it. The control: the version
+        # stays, and the scans run and pass.
+        path = self.repo / "scripts/lib/source-scans.txt"
+        original = path.read_text()
+        path.write_text("beta:lib:explore::walk\n", newline="\n")
+        try:
+            for mode in ("push", "quick"):
+                for switch, want in (("0", 0), ("1", 3)):
+                    with self.subTest(mode=mode, switch=switch):
+                        code, steps, calls, out = self.tier(mode, ["docs/a.md"], HAS_NEXTEST="1",
+                                                            NRESE_NEXTEST_REQUIRED="0.9.146",
+                                                            NEXTEST_SWITCH_AFTER_LIST=switch)
+                        ran = [c for c in calls if c.startswith("guarded nextest run") and "explore::walk" in c]
+                        self.assertEqual((code, len(ran)), (want, 1 - int(switch)),
+                                         f"SPEC the required version or no verdict\n{out}\n{calls}")
+        finally:
+            path.write_text(original, newline="\n")
+
+    def test_a_count_that_cannot_be_read_fails_as_none(self):
+        # Spec (review of 20 Dec 2026, round 3, W2): under cargo test each line passes only on a count of the
+        # tests it ran that was read and is above zero. Where the count can't be read (BASH_ENV breaks the
+        # runner's awk), every line fails as having run none, the second planted to run none as well.
+        path = self.repo / "scripts/lib/source-scans.txt"
+        original = path.read_text()
+        fault = self.root / "awk-breaks.sh"
+        fault.write_text('awk() {\n  [ "${FUNCNAME[1]}" != listed_targets ] || return 2\n  command awk "$@"\n}\n',
+                         newline="\n")
+        path.write_text("beta:lib:explore::walk\nbeta:lib:random_walk\n", newline="\n")
+        try:
+            for mode in ("push", "quick"):
+                for planted in ({}, {"BASH_ENV": fault.as_posix()}):
+                    with self.subTest(mode=mode, awk_breaks=bool(planted)):
+                        code, steps, calls, out = self.tier(mode, ["docs/a.md"], EMPTY_AT_END="random_walk", **planted)
+                        self.assertEqual((code, steps.get("source scans", 0) != 0), (1, True),
+                                         f"SPEC a line that ran none, or whose count is unread, fails\n{out}\n{calls}")
+        finally:
+            path.write_text(original, newline="\n")
+
+    def test_a_scan_list_its_parser_refuses_fails_its_step(self):
+        # Spec: a list refused or unreadable fails the step, never a pass that ran none.
+        path = self.repo / "scripts/lib/source-scans.txt"
+        original = path.read_text()
+        for text in (" beta:lib:explore::walk\n", "beta:lib:explore::walk memory_mib=x\n", None):
+            with self.subTest(text=text):
+                if text is None:
+                    path.unlink()
+                else:
+                    path.write_text(text, newline="\n")
+                try:
+                    code, steps, calls, out = self.tier("push", ["docs/a.md"], HAS_NEXTEST="1")
+                finally:
+                    path.write_text(original, newline="\n")
+                self.assertEqual((code, steps.get("source scans", 0) != 0), (1, True), f"SPEC refused\n{out}")
+                self.assertFalse([c for c in calls if "explore::walk" in c], f"SPEC runs nothing\n{calls}")
 
     def test_a_run_that_ends_inside_a_step_leaves_no_copy_of_a_list(self):
         # Spec (2 Dec 2026): the seeds' copy of their list was removed at the step's end, and a run ended

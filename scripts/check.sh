@@ -20,7 +20,9 @@
 #                                  seeds; the lock check; each of them and their dependents
 #                                  compiled alone (crates_alone); nrese-exec's unsafe code under Miri
 #                                  and its doc tests when it changed (scripts/miri.sh); the
-#                                  suite contracts the files reach, by what each declares it
+#                                  tests that read files outside their crate, always
+#                                  (scripts/lib/source-scans.txt: source_scans); the suite
+#                                  contracts the files reach, by what each declares it
 #                                  reads (benches/suite/tests/contracts.py), the crate scan its
 #                                  own step; cargo-deny's licences, bans and sources where a
 #                                  lockfile, a manifest or deny.toml changed (deny_steps). By
@@ -39,7 +41,8 @@
 #                                  clippy on them; their unit tests and probes (their `it` binary's
 #                                  probes:: module); the generated-views drift tests, always; one
 #                                  seed of their random tests (push's first); the state explorer's
-#                                  targets (scripts/lib/explorer-targets.txt); the guards that need
+#                                  targets (scripts/lib/explorer-targets.txt); push's source scans,
+#                                  always; the guards that need
 #                                  no build; the suite contracts by push's rule; cargo-deny's
 #                                  licences, bans and sources where a lockfile, a manifest or
 #                                  deny.toml changed, as push has them. Its pass is its own tier's (scripts/lib/gate-key.sh):
@@ -501,15 +504,26 @@ listed_targets() {
   local -a crates=() targets=() filters=() exprs=()
   local crate target filter memory seed binary code=0 expr out i how lines inventory ran
   lines=$(python scripts/lib/target_list.py lines "$copy" "$@") || { echo "$what: the list $list is refused" >&2; return 2; }
+  # The parser's checked output, read here in the shell, then an end mark no list line can be: a read that
+  # failed (the loop ends early, or never starts) never reaches the mark, and the step fails having run
+  # nothing, never a pass on fewer lines than were checked.
+  local whole=""
   while IFS=$'\t' read -r crate target filter memory; do
+    [ "$crate" != "#end" ] || { whole=1; break; }
+    [ -n "$crate" ] || continue
     crates+=("$crate") targets+=("$target") filters+=("$filter")
     binary=$crate
     [ "$target" = lib ] || binary="$crate::$target"
     exprs+=("(binary_id($binary) & test($filter))")
-  done < <(printf '%s\n' "$lines" | tr -d '\r' | grep .)
+  done <<< "${lines//$'\r'/}"$'\n#end'
+  [ -n "$whole" ] || { echo "$what: the list $list wasn't read whole" >&2; return 2; }
   [ ${#exprs[@]} -gt 0 ] || return 0
   expr=$(IFS='|'; echo "${exprs[*]}")
-  if nextest; then
+  # The runner, chosen once for the whole list: the one whose inventory checked the lines is the one that
+  # runs them (a second probe could pick nextest after the inventory was skipped).
+  local runner=cargo
+  if nextest; then runner=nextest; fi
+  if [ $runner = nextest ]; then
     inventory=$(mktemp) || return 2
     # shellcheck disable=SC2046
     if ! "$guarded" nextest list --locked --message-format json $(package_args "${crates[@]}") > "$inventory" \
@@ -524,7 +538,10 @@ listed_targets() {
     local -a with=()
     how=""
     [ "$seed" = none ] || { with=("NRESE_FUZZ_SEED=$seed"); how="NRESE_FUZZ_SEED=$seed "; }
-    if nextest; then
+    if [ $runner = nextest ]; then
+      # The pinned nextest asked again right before each run: another version there now ends the run with
+      # 3, no verdict (nextest()); one gone since the inventory fails the list, never a run by cargo test.
+      nextest || { echo "$what: cargo-nextest is gone since it checked $list" >&2; return 2; }
       # One run per seed: every listed test of every given crate in parallel.
       # shellcheck disable=SC2046
       if ! out=$(env "${with[@]}" "$guarded" nextest run --locked --no-fail-fast \
@@ -544,11 +561,12 @@ listed_targets() {
         code=1
         continue
       fi
-      # libtest's count of the tests it ran (passed and failed; an ignored one didn't run).
+      # libtest's count of the tests it ran (passed and failed; an ignored one didn't run). Only a count
+      # that was read and is above zero passes: a count that couldn't be read fails as none.
       ran=$(printf '%s\n' "$out" | sed -n 's/^test result: [a-zA-Z]*\. \([0-9]*\) passed; \([0-9]*\) failed.*/\1 \2/p' \
-        | awk '{ n += $1 + $2 } END { print n + 0 }')
-      if [ "$ran" -eq 0 ]; then
-        echo "$what fail: ${list}: ${crates[i]}:${targets[i]}:${filters[i]} ran no test (${how}none listed, or each ignored or left out of the build)"
+        | awk '{ n += $1 + $2 } END { print n + 0 }') || ran=""
+      if ! [[ "$ran" =~ ^[0-9]+$ ]] || [ "$ran" -eq 0 ]; then
+        echo "$what fail: ${list}: ${crates[i]}:${targets[i]}:${filters[i]} ran no test, or its count couldn't be read (${how}none listed, or each ignored or left out of the build)"
         code=1
       fi
     done
@@ -570,6 +588,19 @@ explorer_crates() {
   dependents=$(dependents_of "$@") || return 2
   printf '%s\n' "$@" "$dependents" | sort -u | grep -Fx -f <(printf '%s\n' "${listed[@]}")
   return 0
+}
+
+# The tests that read files outside their own crate (scripts/lib/source-scans.txt), every one on every run,
+# whatever crates changed: the crate selection follows a crate's own files and what it depends on, never what its
+# tests read (20 Dec 2026: a store change broke nrese-engine's scan of the store's sources, and the store's push
+# tier ran no engine test). Their measured cost is in the list's header. A list refused or unreadable fails the
+# step.
+source_scans() {
+  if snapshot_of scripts/lib/source-scans.txt; then
+    step "source scans" listed_targets "source scans" scripts/lib/source-scans.txt "$snapshot" ""
+  else
+    step "source scans" false
+  fi
 }
 
 # The given crates with probes: a `probes` module in their `it` test binary (tests/it/probes/ or
@@ -1068,6 +1099,7 @@ case "$mode" in
       step "doc tests (nrese-exec)" "$guarded" test --locked --doc -p nrese-exec
     fi
     if deny_reached "${files[@]}"; then deny_steps; fi
+    source_scans
     side_steps "${files[@]}"
     ;;
   quick)
@@ -1114,6 +1146,7 @@ case "$mode" in
       step "crates alone" crates_alone "${changed[@]}"
     fi
     if deny_reached "${files[@]}"; then deny_steps; fi
+    source_scans
     guards "${files[@]}"
     mapfile -t reached < <(printf '%s\n' "${files[@]}" | reached_contracts)
     suite_contracts "${reached[@]}"
