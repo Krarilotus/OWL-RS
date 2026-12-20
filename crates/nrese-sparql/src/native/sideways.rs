@@ -49,9 +49,11 @@ fn join_keys(input: &GraphPattern) -> Vec<Variable> {
     }
 }
 
-/// Whether `input` shares a join key ([`join_keys`]) with `rows`.
-fn connects(rows: &Solutions, input: &GraphPattern) -> bool {
-    join_keys(input).iter().any(|v| rows.column(v).is_some())
+/// Whether `input` shares a join key ([`join_keys`]) with `rows`; a path's end only where
+/// [`Context::path_from`] follows it, a column without UNDEF (`full`, by column).
+fn connects(rows: &Solutions, full: &[bool], input: &GraphPattern) -> bool {
+    let path = as_path(input).is_some();
+    (join_keys(input).iter()).any(|v| rows.column(v).is_some_and(|c| !path || full[c]))
 }
 
 /// Which of the `waiting` inputs (indices into `inputs`, in written order) a join takes next
@@ -59,12 +61,15 @@ fn connects(rows: &Solutions, input: &GraphPattern) -> bool {
 /// or where the order is `fixed`. Joined first, an unconnected input would multiply every row
 /// so far by its own.
 fn next_input(rows: &Solutions, inputs: &[GraphPattern], waiting: &[usize], fixed: bool) -> usize {
-    match fixed {
-        true => 0,
-        false => (waiting.iter())
-            .position(|i| connects(rows, &inputs[*i]))
-            .unwrap_or(0),
+    if fixed {
+        return 0;
     }
+    let full: Vec<bool> = (rows.table.columns().iter())
+        .map(|column| !column.contains(&UNDEF))
+        .collect();
+    (waiting.iter())
+        .position(|i| connects(rows, &full, &inputs[*i]))
+        .unwrap_or(0)
 }
 
 impl Context<'_> {
