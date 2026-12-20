@@ -147,3 +147,20 @@ fn construct_from_a_fixed_root_answers_within_its_reach() {
     let got = construct(&engine, "ex:r0 (ex:any|!ex:any)* ?s . ?s ?p ?o .");
     assert_eq!(got, reached(1));
 }
+
+// Spec: as for a hundred roots, with the triple pattern in an OPTIONAL. A reached node with
+// no triples leaves ?p and ?o unbound, and CONSTRUCT skips such a template triple (SPARQL
+// 1.1 §16.2), so the answer is the same 1,000 triples. This is the rewrite a user can run.
+#[test]
+fn construct_over_a_hundred_roots_with_optional_answers_within_its_reach() {
+    let engine = data();
+    let got = construct(
+        &engine,
+        &format!(
+            "VALUES ?root {{ {} }} ?root (ex:any|!ex:any)* ?s . OPTIONAL {{ ?s ?p ?o }}",
+            values(100)
+        ),
+    );
+    assert_eq!(got.len(), 1000, "100 roots reach 10 triples each");
+    assert_eq!(got, reached(100));
+}
