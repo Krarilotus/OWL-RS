@@ -651,17 +651,28 @@ impl<A> Compiler<'_, A> {
         // of the map unless its range may lack enough of them (`beyond_map`), so the clause is
         // checked where every literal is: `Bounds::new` declines to prove consistency where one
         // outside the map (or ill-typed) is among `range_tested`'s values. A property a rule
-        // gives a value from elsewhere (`untracked`) leaves the clause unchecked.
-        for (clause, carriers) in ranged {
-            let mut tested: HashSet<Term> = carriers.into_iter().collect();
-            super::program::close_over(&mut tested, &into);
-            let beyond = |p: &Term| untracked.contains(p) || self.beyond_map.contains(p);
-            if tested.iter().any(beyond) {
-                mark(clause, "data values tested against a data range");
-            } else {
-                self.program.range_tested.extend(tested);
+        // gives a value from elsewhere (`untracked`) leaves the clause unchecked. One pass forward
+        // along the flows finds the properties either kind of value reaches; the sources of the
+        // clauses left checked are then closed over together, once.
+        let mut onto: HashMap<Term, Vec<Term>> = HashMap::new();
+        for (&d, sources) in &into {
+            for &e in sources {
+                onto.entry(e).or_default().push(d);
             }
         }
+        let mut reached = untracked;
+        reached.extend(&self.beyond_map);
+        super::program::close_over(&mut reached, &onto);
+        let mut tested = HashSet::new();
+        for (clause, carriers) in ranged {
+            if carriers.iter().any(|p| reached.contains(p)) {
+                mark(clause, "data values tested against a data range");
+            } else {
+                tested.extend(carriers);
+            }
+        }
+        super::program::close_over(&mut tested, &into);
+        self.program.range_tested.extend(tested);
     }
 }
 
