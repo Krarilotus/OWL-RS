@@ -522,27 +522,37 @@ class QuickTier(unittest.TestCase):
             path.write_text(original, newline="\n")
 
     def test_every_listed_scan_runs_however_the_list_reaches_the_runner(self):
-        # Spec (review of 20 Dec 2026, R1): the list is checked whole, then run whole. Two lines of one binary,
-        # the second planted to fail: the tier fails, its step too. It still fails where a `grep .` called
-        # from the runner breaks after the first line (BASH_ENV plants the fault as a function: Git Bash puts
-        # /usr/bin before a PATH stand-in), the handoff that once ran the first line alone and passed.
+        # Spec (reviews of 20 Dec 2026, R1): the list is checked whole, then run whole. Two lines of one binary,
+        # the second planted to fail: the tier fails, its step too. It still fails where the handoff to the
+        # runner breaks after the first line (BASH_ENV plants the fault as a function: Git Bash puts /usr/bin
+        # before a PATH stand-in): a `grep .` that ends early (the old handoff), a read of the second line
+        # that fails. Each once ran the first line alone and passed; a refusal before any run is a failure too.
         path = self.repo / "scripts/lib/source-scans.txt"
         original = path.read_text()
-        fault = self.root / "grep-breaks.sh"
-        fault.write_text('grep() {\n  case " ${FUNCNAME[*]} " in *" listed_targets "*) [ "$*" = . ] && '
-                         '{ IFS= read -r l && printf "%s\\n" "$l"; return 2; } ;; esac\n  command grep "$@"\n}\n',
-                         newline="\n")
+        faults = {}
+        for name, text in (("grep", 'grep() {\n  case " ${FUNCNAME[*]} " in *" listed_targets "*) [ "$*" = . ] && '
+                                    '{ IFS= read -r l && printf "%s\\n" "$l"; return 2; } ;; esac\n'
+                                    '  command grep "$@"\n}\n'),
+                           ("read", 'read() {\n  case "${FUNCNAME[1]}:${list:-}" in listed_targets:*source-scans.txt)\n'
+                                    '    reads=$(( ${reads:-0} + 1 ))\n'
+                                    '    [ "$reads" != 2 ] || { builtin read "$@" <&-; return; } ;; esac\n'
+                                    '  builtin read "$@"\n}\n')):
+            faults[name] = self.root / f"{name}-breaks.sh"
+            faults[name].write_text(text, newline="\n")
         path.write_text("beta:lib:explore::walk\nbeta:lib:random_walk\n", newline="\n")
         try:
             for mode in ("push", "quick"):
                 for has in ("", "1"):
-                    for planted in ({}, {"BASH_ENV": fault.as_posix()}):
-                        with self.subTest(mode=mode, nextest=bool(has), grep_breaks=bool(planted)):
+                    for fault in (None, "grep", "read"):
+                        with self.subTest(mode=mode, nextest=bool(has), breaks=fault):
+                            planted = {"BASH_ENV": faults[fault].as_posix()} if fault else {}
                             code, steps, calls, out = self.tier(mode, ["docs/a.md"], HAS_NEXTEST=has,
                                                                 FAIL="random_walk", **planted)
                             self.assertEqual((code, steps.get("source scans", 0) != 0), (1, True),
-                                             f"SPEC the second line runs and fails the tier\n{out}\n{calls}")
-                            self.assertTrue([c for c in calls if "random_walk" in c], f"SPEC it ran\n{calls}")
+                                             f"SPEC the tier fails: the second line ran and failed, or the list "
+                                             f"was refused\n{out}\n{calls}")
+                            if not fault:
+                                self.assertTrue([c for c in calls if "random_walk" in c], f"SPEC it ran\n{calls}")
         finally:
             path.write_text(original, newline="\n")
 

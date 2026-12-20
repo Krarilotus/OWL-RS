@@ -504,16 +504,19 @@ listed_targets() {
   local -a crates=() targets=() filters=() exprs=()
   local crate target filter memory seed binary code=0 expr out i how lines inventory ran
   lines=$(python scripts/lib/target_list.py lines "$copy" "$@") || { echo "$what: the list $list is refused" >&2; return 2; }
-  # The parser's checked output, read here in the shell: no helper between it and the loop that could fail
-  # and hand over fewer lines than it checked.
-  lines=${lines//$'\r'/}
+  # The parser's checked output, read here in the shell, then an end mark no list line can be: a read that
+  # failed (the loop ends early, or never starts) never reaches the mark, and the step fails having run
+  # nothing, never a pass on fewer lines than were checked.
+  local whole=""
   while IFS=$'\t' read -r crate target filter memory; do
+    [ "$crate" != "#end" ] || { whole=1; break; }
     [ -n "$crate" ] || continue
     crates+=("$crate") targets+=("$target") filters+=("$filter")
     binary=$crate
     [ "$target" = lib ] || binary="$crate::$target"
     exprs+=("(binary_id($binary) & test($filter))")
-  done <<< "$lines"
+  done <<< "${lines//$'\r'/}"$'\n#end'
+  [ -n "$whole" ] || { echo "$what: the list $list wasn't read whole" >&2; return 2; }
   [ ${#exprs[@]} -gt 0 ] || return 0
   expr=$(IFS='|'; echo "${exprs[*]}")
   if nextest; then
