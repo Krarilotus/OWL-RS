@@ -133,8 +133,14 @@ impl Context<'_> {
                 rows = step(rows, &inputs[one])?;
                 continue;
             }
+            // A copy of the part's inputs, charged before it is made.
+            let mut held = super::Reservation::new(&*self.budget);
+            let bytes = part.iter().map(|&i| Node::Pattern(&inputs[i]).held_bytes());
+            held.charge(bytes.sum())
+                .map_err(super::QueryEvaluationError::MemoryLimit)?;
             let inputs = part.iter().map(|&i| inputs[i].clone()).collect();
             let other = alone(&GraphPattern::Join { inputs })?;
+            drop(held);
             rows = self.join(rows, other)?;
         }
         Ok(rows)
