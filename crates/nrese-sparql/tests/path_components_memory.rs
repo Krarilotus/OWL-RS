@@ -233,8 +233,8 @@ fn a_spatial_relation_of_one_variable_with_itself_keeps_it_one_feature() {
             as_written,
             ..Default::default()
         };
-        let Ok(QueryResults::Solutions(solutions)) =
-            evaluate_query(&engine.snapshot(), &parse(text), &options)
+        let (snapshot, query) = (engine.snapshot(), parse(text));
+        let Ok(QueryResults::Solutions(solutions)) = evaluate_query(&snapshot, &query, &options)
         else {
             panic!("SELECT returns solutions");
         };
