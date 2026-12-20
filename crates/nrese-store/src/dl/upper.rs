@@ -1320,13 +1320,15 @@ impl Upper {
         let version = UpperVersion {
             program: Arc::clone(&self.program),
             facts: Arc::clone(&self.facts),
-            // U1's unread literals but those the change released, and the ones it read first.
+            // U1's unread literals but those the change released, and the ones it read first. A
+            // released list is a sorted, deduplicated subset of its set (`held`): one stays where
+            // the set is the larger.
             values_unread: self.values.unread_pinned
                 || change.noted.unread()
-                || (self.values.unread.iter()).any(|id| !change.released.contains(id)),
+                || self.values.unread.len() > change.released.len(),
             values_outside: self.values.outside_pinned
                 || !change.noted.outside.is_empty()
-                || (self.values.outside.iter()).any(|id| !change.outside_released.contains(id)),
+                || self.values.outside.len() > change.outside_released.len(),
             literals_by_value: self.values.seen.len() + change.noted.seen.len(),
             stack,
             eligible,
