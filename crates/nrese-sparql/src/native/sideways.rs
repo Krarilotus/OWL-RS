@@ -27,7 +27,8 @@ use nrese_exec::{IdTable, UNDEF};
 use nrese_rdf::Variable;
 use nrese_sparql_syntax::algebra::{Expression, GraphPattern};
 use nrese_sparql_syntax::internal;
-use nrese_sparql_syntax::term::TermPattern;
+use nrese_sparql_syntax::term::{NamedNodePattern, TermPattern};
+use nrese_sparql_syntax::visit::Node;
 
 use super::exists::mentioned;
 use super::exists::reads_and_draws;
@@ -105,6 +106,20 @@ fn ordered(pattern: &GraphPattern) -> bool {
         | GraphPattern::Group { inner, .. } => ordered(inner),
         _ => false,
     }
+}
+
+/// Whether `pattern` calls a named endpoint without `SILENT` anywhere (its subqueries, and the
+/// `EXISTS` of its expressions, included): the call's failure fails the query.
+fn calls_required_service(pattern: &GraphPattern) -> bool {
+    let found = pattern.find_local(|node| match node {
+        Node::Pattern(GraphPattern::Service {
+            name: name @ NamedNodePattern::NamedNode(_),
+            silent: false,
+            ..
+        }) => (!super::vectors::is_search(name)).then_some(()),
+        _ => None,
+    });
+    found.is_some()
 }
 
 /// Whether the seed may go inside a part that reads `read` and whose own pattern
@@ -232,6 +247,10 @@ impl Context<'_> {
             return self.eval(pattern);
         }
         if seed.table.is_empty() {
+            // Joined to no rows, `pattern` adds none, but a required call in it is made.
+            if calls_required_service(pattern) {
+                return self.join_alone(seed, pattern);
+            }
             let mut vars = seed.vars.clone();
             bound_variables(pattern, &mut vars);
             let width = vars.len();
