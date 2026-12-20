@@ -73,18 +73,24 @@ fn next_input(rows: &Solutions, inputs: &[GraphPattern], waiting: &[usize], fixe
 }
 
 impl Context<'_> {
+    /// Whether a join of `inputs` keeps their written order: as written, or an `ORDER BY`
+    /// inside one fixes the rows' order.
+    pub(super) fn fixed(&self, inputs: &[GraphPattern]) -> bool {
+        self.as_written || inputs.iter().any(ordered)
+    }
+
     /// The join of `rows` with the `waiting` inputs (indices into `inputs`, in written order),
-    /// each joined by `step` in the order [`next_input`] picks: written order under an
-    /// `ORDER BY` inside or as written. Every fold of a join's inputs goes through here
-    /// (`join_inputs`, `eval_from`, `eval_set`), so the order has one rule.
+    /// each joined by `step` in the order [`next_input`] picks: written order where `fixed`
+    /// ([`Self::fixed`]). Every fold of a join's inputs goes through here (`join_inputs`,
+    /// `eval_from`, `eval_set`), so the order has one rule.
     pub(super) fn fold_inputs(
         &self,
         mut rows: Solutions,
         inputs: &[GraphPattern],
         mut waiting: Vec<usize>,
+        fixed: bool,
         mut step: impl FnMut(Solutions, &GraphPattern) -> NativeResult<Solutions>,
     ) -> NativeResult<Solutions> {
-        let fixed = self.as_written || inputs.iter().any(ordered);
         while !waiting.is_empty() {
             let next = waiting.remove(next_input(&rows, inputs, &waiting, fixed));
             rows = step(rows, &inputs[next])?;
@@ -209,7 +215,7 @@ impl Context<'_> {
                 .filter(|(_, input)| as_path(input).is_none())
         };
         let written = candidates().next().map_or(0, |(i, _)| i);
-        let fixed = self.as_written || inputs.iter().any(ordered);
+        let fixed = self.fixed(inputs);
         let start = if fixed {
             written
         } else if let Some((i, _)) = candidates().find(|(_, input)| values(input)) {
@@ -229,7 +235,7 @@ impl Context<'_> {
         };
         let rows = self.eval(first)?;
         let waiting = (0..inputs.len()).filter(|&i| i != start).collect();
-        self.fold_inputs(rows, inputs, waiting, |rows, input| {
+        self.fold_inputs(rows, inputs, waiting, fixed, |rows, input| {
             match (self.as_written, as_path(input)) {
                 (_, Some(path)) => {
                     let reached = self.path_from(&rows, &path)?;
@@ -295,7 +301,8 @@ impl Context<'_> {
             // The seed's rows are the rows so far.
             GraphPattern::Join { inputs } => {
                 let waiting = (0..inputs.len()).collect();
-                self.fold_inputs(seed, inputs, waiting, |rows, input| {
+                let fixed = self.fixed(inputs);
+                self.fold_inputs(seed, inputs, waiting, fixed, |rows, input| {
                     self.eval_from(rows, input)
                 })
             }

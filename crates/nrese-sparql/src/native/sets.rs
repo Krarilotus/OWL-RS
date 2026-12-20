@@ -249,7 +249,7 @@ impl Context<'_> {
                     rows = self.join(reached, rows)?;
                 }
                 let waiting = (first + 1..inputs.len()).collect();
-                self.fold_inputs(rows, inputs, waiting, |rows, input| match as_path(input) {
+                let step = |rows: Solutions, input: &GraphPattern| match as_path(input) {
                     Some(path) => {
                         let reached = self.path_from(&rows, &path)?;
                         self.join(rows, reached)
@@ -258,7 +258,8 @@ impl Context<'_> {
                         let other = self.eval_set(input, &keep)?;
                         self.join(rows, other)
                     }
-                })?
+                };
+                self.fold_inputs(rows, inputs, waiting, self.fixed(inputs), step)?
             }
             GraphPattern::LeftJoin {
                 left,
