@@ -3874,14 +3874,23 @@ impl<'a> Context<'a> {
         triples: &[TriplePattern],
         filters: &mut Vec<(&Expression, Vec<Variable>)>,
     ) -> NativeResult<Solutions> {
-        // GeoSPARQL relations (`spatial`) join after the other patterns.
+        // GeoSPARQL relations (`spatial`) join after the other patterns, unless none of those
+        // shares a column with the rows: then a relation that does joins first.
         if let Some((first, later, rest)) = self.spatial_split(triples) {
+            let shares =
+                |t: &TriplePattern| triple_variables(t).iter().any(|v| result.vars.contains(v));
+            let mut spatial: Vec<&TriplePattern> = first.iter().chain(&later).collect();
+            let lead =
+                (spatial.iter().position(|t| shares(t))).filter(|_| !rest.iter().any(shares));
+            if let Some(i) = lead {
+                result = self.spatial_join(result, spatial.remove(i))?;
+            }
             let mut result = if rest.is_empty() {
                 result
             } else {
                 self.bgp_from(result, &rest, filters)?
             };
-            for triple in first.iter().chain(&later) {
+            for triple in spatial {
                 result = self.spatial_join(result, triple)?;
             }
             let bound: Vec<Variable> = result

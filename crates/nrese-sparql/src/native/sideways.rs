@@ -508,28 +508,25 @@ impl Context<'_> {
     }
 
     /// Whether joining `seed` pattern by pattern will probe the index from it: by the pattern
-    /// [`Self::bgp_from`] can join first. Relations computed from geometries join after the
-    /// rest, so beside a rest, the seed is small against some other triple pattern it shares a
-    /// variable with; with none, it shares one with the first relation (one with a constant end,
-    /// else the first), whose stated count says nothing ([`Self::estimate`]).
+    /// [`Self::bgp_from`] joins first. Where another triple pattern shares a variable with the
+    /// seed, those join first, and the seed is small against one of them; where none does, a
+    /// relation computed from geometries that shares one joins first (its stated count says
+    /// nothing, [`Self::estimate`]).
     fn probes_pay(&self, seed: &Solutions, patterns: &[TriplePattern]) -> bool {
         let shares = |t: &TriplePattern| {
             (super::triple_variables(t).iter()).any(|v| seed.column(v).is_some())
         };
-        if !patterns.is_empty() && patterns.iter().all(|t| self.is_spatial(t)) {
-            let fixed = |t: &&TriplePattern| constant(&t.subject) || constant(&t.object);
-            return (patterns.iter().find(fixed).or(patterns.first())).is_some_and(shares);
+        let (spatial, plain): (Vec<_>, Vec<_>) = patterns.iter().partition(|t| self.is_spatial(t));
+        if !plain.iter().any(|t| shares(t)) {
+            return spatial.into_iter().any(shares);
         }
-        patterns
-            .iter()
-            .filter(|t| !self.is_spatial(t))
-            .any(|triple| {
-                shares(triple)
-                    && self.scan_pattern(triple).is_some_and(|scan| {
-                        (seed.table.len() as u64).saturating_mul(PROBE_FACTOR)
-                            < self.snapshot.estimate_in(self.model, &scan.quad_pattern())
-                    })
-            })
+        plain.into_iter().any(|triple| {
+            shares(triple)
+                && self.scan_pattern(triple).is_some_and(|scan| {
+                    (seed.table.len() as u64).saturating_mul(PROBE_FACTOR)
+                        < self.snapshot.estimate_in(self.model, &scan.quad_pattern())
+                })
+        })
     }
 
     /// `OPTIONAL { right } FILTER(expression)` after `left`: the right side from the

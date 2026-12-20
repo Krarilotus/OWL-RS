@@ -327,10 +327,10 @@ fn geometry(local: &str, wkt: &str) -> Quad {
 
 // Spec: GeoSPARQL 1.1 §9.4 with SPARQL 1.1 §18.5 (Join): each of the 10,000 VALUES rows of the
 // point meets the one square it lies in and that square's tag: 10,000 rows. The tag pattern
-// shares nothing with the rows, so the group must not be evaluated from them, where the tag's
-// 10,000 statements would be crossed with the 10,000 rows (16 MiB budget).
+// shares nothing with the rows: its 10,000 statements must not be crossed with the 10,000 rows,
+// 100 million rows (16 MiB budget).
 #[test]
-fn a_spatial_pattern_beside_a_scan_the_rows_dont_bind_is_not_probed_from_them() {
+fn rows_beside_a_scan_they_dont_bind_are_not_crossed_with_it() {
     let g = GraphName::DefaultGraph;
     let tag = || Literal::new_simple_literal("t");
     let mut quads = vec![
@@ -448,12 +448,11 @@ fn a_long_chain_of_unions_beside_values_is_gathered_in_bounded_time() {
 }
 
 // Spec: GeoSPARQL 1.1 §9.4 with SPARQL 1.1 §18.5: no subject of a stated sfWithin is an object
-// of a stated sfContains, so the answer is empty. A group of spatial relations starts from its
-// first; the 40,000 stated pairs of the second, which the rows bind, must not send the 1,000
-// rows into the group, where the first would be computed for each row: 10 million rows (64 MiB
+// of a stated sfContains, so the answer is empty. The 1,000 rows bind only the second relation;
+// the first, which they don't bind, must not be computed for each row: 10 million rows (64 MiB
 // budget).
 #[test]
-fn a_later_spatial_relation_does_not_send_the_rows_into_a_spatial_group() {
+fn rows_a_later_spatial_relation_binds_are_not_crossed_with_the_first() {
     let g = GraphName::DefaultGraph;
     let geo = |local: &str| NamedNode::new_unchecked(format!("{GEO}{local}"));
     let pair = |s: String, p: &str, o: String| Quad::new(iri(&s), geo(p), iri(&o), g.clone());
