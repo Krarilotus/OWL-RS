@@ -230,7 +230,7 @@ fn a_spatial_relation_of_one_variable_with_itself_keeps_it_one_feature() {
         quad("x", "p", iri("y"), &g),
     ]);
     let text = "SELECT * WHERE { ?a ex:p ?b . OPTIONAL { ?c ex:self ?c } \
-                { ?c geo:sfContains ?c . ?a ex:p ?b } UNION { ?a ex:none ?b } }";
+                { ?c geo:sfContains ?c } UNION { ?a ex:none ?b } }";
     let bag = |as_written: bool| {
         let options = QueryOptions {
             as_written,
