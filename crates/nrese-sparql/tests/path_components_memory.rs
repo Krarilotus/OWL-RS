@@ -313,3 +313,136 @@ fn a_jena_search_group_is_left_whole() {
         planned.rewrites
     );
 }
+
+/// `local`'s geometry, `wkt`, in the default graph.
+fn geometry(local: &str, wkt: &str) -> Quad {
+    let datatype = NamedNode::new_unchecked(format!("{GEO}wktLiteral"));
+    Quad::new(
+        iri(local),
+        NamedNode::new_unchecked(format!("{GEO}asWKT")),
+        Literal::new_typed_literal(wkt, datatype),
+        GraphName::DefaultGraph,
+    )
+}
+
+// Spec: GeoSPARQL 1.1 §9.4 with SPARQL 1.1 §18.5 (Join): each of the 10,000 VALUES rows of the
+// point meets the one square it lies in and that square's tag: 10,000 rows. The tag pattern
+// shares nothing with the rows, so the group must not be evaluated from them, where the tag's
+// 10,000 statements would be crossed with the 10,000 rows (16 MiB budget).
+#[test]
+fn a_spatial_pattern_beside_a_scan_the_rows_dont_bind_is_not_probed_from_them() {
+    let g = GraphName::DefaultGraph;
+    let tag = || Literal::new_simple_literal("t");
+    let mut quads = vec![
+        geometry("point", "POINT(1 1)"),
+        geometry("square", "POLYGON((0 0, 2 0, 2 2, 0 2, 0 0))"),
+        quad("square", "tag", tag(), &g),
+    ];
+    quads.extend((1..10_000).map(|i| quad(&format!("s{i}"), "tag", tag(), &g)));
+    let engine = engine(quads);
+    let values = " ex:point".repeat(10_000);
+    let text = format!(
+        "SELECT ?x ?y ?z WHERE {{ ?x geo:sfWithin ?y . ?y ex:tag ?z . VALUES ?x {{{values} }} }}"
+    );
+    let got = rows(&engine, &text, &["x", "y", "z"], Some(16 << 20), false);
+    let row = format!("{} {} \"t\"", iri("point"), iri("square"));
+    assert_eq!(got, vec![row; 10_000]);
+}
+
+// Spec: SPARQL 1.1 §18.5 (Join): a join with an empty VALUES is empty. The rest of the group
+// shares nothing with it; its own join, one key's 10,000 p objects with its 10,000 q objects,
+// is 100 million rows and must not be built (8 MiB budget).
+#[test]
+fn a_group_beside_an_empty_values_is_not_evaluated_on_its_own() {
+    let g = GraphName::DefaultGraph;
+    let engine = engine((0..10_000).flat_map(|i| {
+        let (a, b) = (iri(&format!("a{i}")), iri(&format!("b{i}")));
+        [quad("k", "p", a, &g), quad("k", "q", b, &g)]
+    }));
+    let text = "SELECT * WHERE { VALUES ?seed { } ?k ex:p ?a . \
+                { ?k ex:q ?b } UNION { ?k ex:absent ?b } }";
+    let got = rows(&engine, text, &["k", "a", "b"], Some(8 << 20), false);
+    assert_eq!(got, Vec::<String>::new());
+}
+
+// Spec: SPARQL 1.1 Federated Query §4: a SERVICE without SILENT whose call fails fails the
+// query. Beside an empty VALUES, the part holding it is still evaluated, so the failure (no
+// federation here) is reported, not an empty answer.
+#[test]
+fn a_failing_service_beside_an_empty_values_fails_the_query() {
+    let engine = engine([quad("k", "p", iri("a"), &GraphName::DefaultGraph)]);
+    let text = "SELECT * WHERE { VALUES ?seed { } ?k ex:p ?a . \
+                { SERVICE <http://example.org/sparql> { ?k ex:q ?b } } UNION { ?k ex:absent ?b } }";
+    let snapshot = engine.snapshot();
+    let query = parse(text);
+    let answer: Result<Vec<()>, _> =
+        match evaluate_query(&snapshot, &query, &QueryOptions::default()) {
+            Ok(QueryResults::Solutions(solutions)) => solutions.map(|s| s.map(|_| ())).collect(),
+            Ok(_) => panic!("SELECT returns solutions"),
+            Err(e) => Err(e),
+        };
+    assert!(answer.is_err(), "{answer:?}");
+}
+
+// Spec: GeoSPARQL 1.1 §9.4 with SPARQL 1.1 §18.5: nothing but the region lies within the
+// region, and it has no ex:p, so the answer is empty. A spatial pattern with a constant end
+// is a selective start; started from the UNION instead, its first branch joins a hub's 10,000
+// q edges to the 10,000 p edges into it: 100 million rows (8 MiB budget).
+#[test]
+fn a_spatial_pattern_with_a_constant_end_stays_a_selective_start() {
+    let g = GraphName::DefaultGraph;
+    let mut quads = vec![
+        geometry("region", "POLYGON((0 0, 2 0, 2 2, 0 2, 0 0))"),
+        quad("hub", "rare", iri("yes"), &g),
+    ];
+    for i in 0..10_000 {
+        quads.push(quad(&format!("s{i}"), "p", iri("hub"), &g));
+        quads.push(quad("hub", "q", iri(&format!("z{i}")), &g));
+    }
+    let engine = engine(quads);
+    let text = "SELECT * WHERE { ?x geo:sfWithin ex:region . \
+                { ?x ex:p ?v . ?v ex:q ?z . ?v ex:rare ?flag } UNION { ?x ex:absent ?z } }";
+    let got = rows(&engine, text, &["x", "z"], Some(8 << 20), false);
+    assert_eq!(got, Vec::<String>::new());
+}
+
+/// `f`'s result, or a failure once `secs` seconds pass without one (`f` runs on in its
+/// thread until the test binary ends).
+fn within<T: Send + 'static>(secs: u64, f: impl FnOnce() -> T + Send + 'static) -> T {
+    let (sender, receiver) = std::sync::mpsc::channel();
+    let thread = std::thread::Builder::new().stack_size(64 << 20);
+    thread.spawn(move || sender.send(f())).unwrap();
+    let wait = std::time::Duration::from_secs(secs);
+    receiver
+        .recv_timeout(wait)
+        .unwrap_or_else(|e| panic!("no result within {secs} s: {e}"))
+}
+
+// Spec: the planner's split goes once over a group's terms, so its work grows with the
+// group's size times its terms. 4,096 patterns that all share ?s, beside a path, are one set:
+// lowered as one pattern of 4,096 within 30 s.
+#[test]
+fn a_star_of_4096_patterns_beside_a_path_is_lowered_as_one_pattern_in_bounded_time() {
+    let star: String = (0..4_096).map(|i| format!("?s ex:p{i} ex:o . ")).collect();
+    let text = format!("SELECT * WHERE {{ {star} ?s ex:r+ ?t . VALUES ?s {{ ex:a }} }}");
+    let sizes = within(30, move || bgp_sizes(&lowered(&text)));
+    assert_eq!(sizes, vec![4_096]);
+}
+
+// Spec: SPARQL 1.1 §18.5: over an empty store the join is empty. The group's 1,000 unions share
+// nothing with the first VALUES and form one chain, written so that each next link is the last
+// one waiting; gathering them goes once over their join keys: the answer within 30 s.
+#[test]
+fn a_long_chain_of_unions_beside_values_is_gathered_in_bounded_time() {
+    let n = 1_000;
+    let link = |a: &str, b: &str| format!("{{ ?{a} ex:p ?{b} }} UNION {{ ?{a} ex:q ?{b} }} ");
+    let mut text = String::from("SELECT * WHERE { VALUES ?seed { ex:a } ");
+    text += &link(&format!("a{}", n + 1), "z");
+    for k in 2..=n {
+        text += &link(&format!("a{k}"), &format!("a{}", k + 1));
+    }
+    text += "VALUES ?a2 { ex:b } }";
+    let engine = engine([]);
+    let got = within(30, move || rows(&engine, &text, &["seed"], None, false));
+    assert_eq!(got, Vec::<String>::new());
+}
