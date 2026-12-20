@@ -32,6 +32,7 @@ use nrese_sparql_syntax::visit::Node;
 
 use super::exists::mentioned;
 use super::exists::reads_and_draws;
+use super::spatial::constant;
 use super::{Context, NativeResult, PROBE_FACTOR, Solutions, as_path, bound_variables, pushdown};
 
 /// What `input` joins on: a path's ends; else its variables in scope and its blank nodes.
@@ -182,14 +183,14 @@ impl Context<'_> {
                 if patterns.is_empty() {
                     return 1.0;
                 }
-                // A relation computed from geometries: its stated count says nothing of the
-                // pairs it computes, so it is never taken for a small start.
-                if patterns.iter().any(|triple| self.is_spatial(triple)) {
-                    return large;
-                }
+                // A relation computed from geometries between two free ends: its stated count
+                // says nothing of the pairs it computes, so it is never a small start. From a
+                // constant end it is computed from that one feature.
+                let free = |t: &TriplePattern| ![&t.subject, &t.object].into_iter().any(constant);
                 patterns
                     .iter()
                     .map(|triple| match self.scan_pattern(triple) {
+                        _ if self.is_spatial(triple) && free(triple) => large,
                         Some(scan) => {
                             self.snapshot.estimate_in(self.model, &scan.quad_pattern()) as f64
                         }

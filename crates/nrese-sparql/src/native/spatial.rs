@@ -439,7 +439,7 @@ pub(super) fn is_spatial(triple: &TriplePattern) -> bool {
     relation_of(triple).is_some()
 }
 
-fn constant(term: &TermPattern) -> bool {
+pub(super) fn constant(term: &TermPattern) -> bool {
     matches!(term, TermPattern::NamedNode(_))
 }
 
