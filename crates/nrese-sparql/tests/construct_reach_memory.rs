@@ -175,6 +175,24 @@ fn construct_over_a_hundred_roots_with_optional_answers_within_its_reach() {
     assert_eq!(got, reached(100));
 }
 
+// Spec: as for T1, with the path and the triple pattern in each branch of a UNION after the
+// VALUES. Each branch is a join group evaluated from the VALUES rows (`eval_from`), not on its
+// own; the second branch matches nothing, so the answer is the first's 1,000 triples.
+#[test]
+fn construct_over_a_hundred_roots_in_a_union_branch_answers_within_its_reach() {
+    let engine = data();
+    let got = construct(
+        &engine,
+        &format!(
+            "VALUES ?root {{ {} }} {{ ?root (ex:any|!ex:any)* ?s . ?s ?p ?o . }} \
+             UNION {{ ?root ex:none ?s . ?s ?p ?o . }}",
+            values(100)
+        ),
+    );
+    assert_eq!(got.len(), 1000, "100 roots reach 10 triples each");
+    assert_eq!(got, reached(100));
+}
+
 /// The server's default query budget, 4 GiB (`nrese-server`'s `DEFAULT_QUERY_MEMORY_BYTES`,
 /// which this crate can't name).
 const DEFAULT_BUDGET: usize = 4 << 30;
