@@ -488,3 +488,54 @@ fn an_empty_values_before_4096_unlinked_values_answers_in_bounded_time() {
     let got = within(30, move || rows(&engine, &text, &["seed"], None, false));
     assert_eq!(got, Vec::<String>::new());
 }
+
+/// The answer of `?y <first> ?z . ?x geo:sfContains ?y` joined to the rows of `?x ex:seed ?v`,
+/// over a hub: `ex:hub <first> ex:z{i}` and `ex:c{i} geo:sfContains ex:hub` for each i below
+/// 2,048 (no geometries), and one `ex:c0 ex:seed ex:v`; 64 MiB budget.
+fn from_one_row_beside_a_hub(first: &str) -> Vec<String> {
+    let g = GraphName::DefaultGraph;
+    let (first_iri, contains) = (
+        NamedNode::new_unchecked(first),
+        NamedNode::new_unchecked(format!("{GEO}sfContains")),
+    );
+    let mut quads = vec![quad("c0", "seed", iri("v"), &g)];
+    for i in 0..2_048 {
+        let (z, c) = (iri(&format!("z{i}")), iri(&format!("c{i}")));
+        quads.push(Quad::new(iri("hub"), first_iri.clone(), z, g.clone()));
+        quads.push(Quad::new(c, contains.clone(), iri("hub"), g.clone()));
+    }
+    let engine = engine(quads);
+    let text = format!(
+        "SELECT * WHERE {{ ?y <{first}> ?z . ?x geo:sfContains ?y . \
+         {{ ?x ex:seed ?v }} UNION {{ ?x ex:absent ?v }} }}"
+    );
+    rows(&engine, &text, &["x", "y", "z", "v"], Some(64 << 20), false)
+}
+
+/// The 2,048 rows `ex:c0 ex:hub ex:z{i} ex:v`, sorted.
+fn each_hub_feature_once() -> Vec<String> {
+    let (c0, hub, v) = (iri("c0"), iri("hub"), iri("v"));
+    let mut expected: Vec<String> = (0..2_048)
+        .map(|i| format!("{c0} {hub} {} {v}", iri(&format!("z{i}"))))
+        .collect();
+    expected.sort();
+    expected
+}
+
+// Spec: GeoSPARQL 1.1 §9.4 with SPARQL 1.1 §18.5: the one row's c0 contains the hub, which is
+// within each of 2,048 features: 2,048 rows. The rows bind the second relation; joined without
+// them, the first relation's 2,048 hub rows each meet the hub's 2,048 containers, 4 million
+// rows, before the row narrows them to one (64 MiB budget).
+#[test]
+fn a_spatial_group_from_rows_joins_first_the_relation_they_bind() {
+    let got = from_one_row_beside_a_hub(&format!("{GEO}sfWithin"));
+    assert_eq!(got, each_hub_feature_once());
+}
+
+// Spec: as above with an ordinary statement `ex:hub ex:p ex:z{i}` in place of the first
+// relation: 2,048 rows, the scan the rows don't bind joined after the relation they do.
+#[test]
+fn a_scan_beside_a_spatial_relation_the_rows_bind_joins_after_it() {
+    let got = from_one_row_beside_a_hub(&format!("{EX}p"));
+    assert_eq!(got, each_hub_feature_once());
+}
