@@ -518,3 +518,34 @@ fn a_required_service_after_values_that_share_no_row_fails_the_query() {
         "SELECT ?x ?y WHERE {{ VALUES ?x {{ 1 }} VALUES ?x {{ 2 }} {sub} }}"
     ));
 }
+
+/// `triples` (subject, predicate, object, each `ex:` local names) in the default graph.
+fn store(triples: impl IntoIterator<Item = (String, &'static str, String)>) -> Engine {
+    let engine = Engine::new(Default::default()).unwrap();
+    let mut tx = engine.transaction();
+    for (s, p, o) in triples {
+        let quad = Quad::new(iri(&s), iri(p), iri(&o), GraphName::DefaultGraph);
+        tx.insert(quad.as_ref());
+    }
+    tx.commit().unwrap();
+    engine
+}
+
+// Spec: SPARQL 1.1 §18.5 (an unbound ?x joins with any value) and §9.3 (`+` paths): on the
+// chain v0 ex:p v1 … v2046 ex:p v2047, the ?x that reach v1 are v0 alone, so the answer is
+// one row. The chain's whole closure is 2,096,128 pairs, 32 MiB of two columns, over the
+// 8 MiB budget: it answers only if the path is followed from ?s's one value.
+#[test]
+fn a_path_whose_end_is_unbound_in_values_is_followed_from_its_other_end() {
+    let engine = store((1..2048).map(|i| (format!("v{}", i - 1), "p", format!("v{i}"))));
+    let got = select_within(
+        &engine,
+        "SELECT ?x ?s WHERE { VALUES ?x { UNDEF } VALUES ?s { ex:v1 } ?x ex:p+ ?s }",
+        &["x", "s"],
+        Some(BUDGET),
+    );
+    assert_eq!(
+        got,
+        vec![vec![iri("v0").to_string(), iri("v1").to_string()]]
+    );
+}
