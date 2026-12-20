@@ -270,6 +270,11 @@ NS_SUITE=$CODE/benches/suite
 case ${1:-} in
 build)
   rev=$(git rev-parse "$2") || exit 2
+  # The server names the revision it is built for on /version and in --version (read at compile
+  # time): $rev, as the side's REVISION does. Not in build_identity: $at fixes $rev (it is $rev or
+  # its measurement commit), so one identity's binaries carry one string; a build published before
+  # this line was added is reused as it is and names none.
+  export NRESE_BUILD_REVISION=$rev
   # The commit built and timed for this side: the revision, or its measurement commit, a
   # reviewed commit on it that changes only its perf lab (benches/fast/measurement-sides.toml).
   # Any other is refused; the side's REVISION and pointer stay the revision's.

@@ -122,6 +122,8 @@ pub struct DlReady {
 pub struct VersionResponse {
     pub service: &'static str,
     pub version: &'static str,
+    /// The source revision the build was given ([`crate::build_revision`]); `null` without one.
+    pub build_revision: Option<&'static str>,
     pub rust_edition: &'static str,
     pub deployment_posture: &'static str,
     pub store_mode: &'static str,
@@ -333,6 +335,7 @@ pub fn build_version_response(state: &AppState) -> VersionResponse {
     VersionResponse {
         service: "nrese-server",
         version: env!("CARGO_PKG_VERSION"),
+        build_revision: crate::build_revision(),
         rust_edition: "2024",
         deployment_posture: posture.deployment_posture,
         store_mode: state.store_mode_name(),

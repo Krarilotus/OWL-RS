@@ -19,6 +19,32 @@ async fn version_endpoint_exposes_capabilities() -> Result<(), Box<dyn std::erro
     Ok(())
 }
 
+/// `/version` names the source revision the build was given (`NRESE_BUILD_REVISION` in the
+/// build's environment, trimmed), and `null` when it was given none or an empty one: never a
+/// guessed value.
+#[tokio::test]
+async fn version_names_the_revision_the_build_was_given() -> Result<(), Box<dyn std::error::Error>>
+{
+    let given = option_env!("NRESE_BUILD_REVISION")
+        .map(str::trim)
+        .filter(|revision| !revision.is_empty());
+    let response = test_app()?
+        .oneshot(Request::builder().uri("/version").body(Body::empty())?)
+        .await?;
+    let body = axum::body::to_bytes(response.into_body(), usize::MAX).await?;
+    let json: serde_json::Value = serde_json::from_slice(&body)?;
+    println!(
+        "build given {given:?}; /version build_revision {}",
+        json["build_revision"]
+    );
+    assert!(
+        json.get("build_revision").is_some(),
+        "no build_revision in {json}"
+    );
+    assert_eq!(json["build_revision"], serde_json::json!(given));
+    Ok(())
+}
+
 /// SYN-72 C-1105: every query answer carries `NRESE-Completeness`, `complete` where no
 /// reasoning path can leave answers out (reasoning off, or `infer=false`), so a client can
 /// read a missing header as a status it was not told, never as "complete".
