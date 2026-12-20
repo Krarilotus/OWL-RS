@@ -1744,7 +1744,10 @@ impl Context<'_> {
         let mut vars = Vec::with_capacity(joined);
         vars.extend(solutions.vars.iter().cloned());
         vars.extend(added.iter().flatten().map(|&v| v.clone()));
-        let same = matches!((&s, &o), (Side::Free(a), Side::Free(b)) if a == b);
+        // One variable on both sides relates a feature to itself only: a new one, or a column
+        // of the rows (unbound in a row an OPTIONAL left, where both sides read any value).
+        let same = matches!((&s, &o), (Side::Free(a), Side::Free(b)) if a == b)
+            || matches!((&s, &o), (Side::Bound(a), Side::Bound(b)) if a == b);
         let mut columns: Vec<Scratch<'_, u64>> = Vec::with_capacity(joined);
         columns.extend((0..joined).map(|_| ChargedVec::new(budget)));
         let mut rows = 0;
