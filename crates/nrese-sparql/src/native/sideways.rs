@@ -102,6 +102,23 @@ impl Context<'_> {
         let fixed = fixed || self.calls_required;
         let mut keys: Option<Vec<Vec<Variable>>> = None;
         while !waiting.is_empty() {
+            self.check()?;
+            // No rows: the join is empty, and the waiting inputs only add their columns, unless
+            // a call to a named endpoint in one must be made ([`calls_required_service`]).
+            let calls = |i: &usize| calls_required_service(&inputs[*i], false);
+            if !fixed && rows.table.is_empty() && !waiting.iter().any(calls) {
+                let mut vars = rows.vars.clone();
+                waiting
+                    .iter()
+                    .for_each(|&i| bound_variables(&inputs[i], &mut vars));
+                self.consumed(rows);
+                let table = IdTable::new(vars.len());
+                return Ok(Solutions {
+                    vars,
+                    table,
+                    ordered: false,
+                });
+            }
             if let Some(next) = next_input(&rows, inputs, &waiting, fixed) {
                 rows = step(rows, &inputs[waiting.remove(next)])?;
                 continue;
@@ -113,22 +130,6 @@ impl Context<'_> {
                 (std::mem::take(&mut waiting).into_iter().zip(root)).partition(|&(_, r)| r == 0);
             waiting = rest.into_iter().map(|(i, _)| i).collect();
             let part: Vec<usize> = part.into_iter().map(|(i, _)| i).collect();
-            // No rows: the join is empty, and the part only adds its columns, unless a call to
-            // a named endpoint in it must be made ([`calls_required_service`]).
-            let calls = |i: usize| calls_required_service(&inputs[i], false);
-            if rows.table.is_empty() && !part.iter().any(|&i| calls(i)) {
-                let mut vars = rows.vars.clone();
-                part.iter()
-                    .for_each(|&i| bound_variables(&inputs[i], &mut vars));
-                self.consumed(rows);
-                let table = IdTable::new(vars.len());
-                rows = Solutions {
-                    vars,
-                    table,
-                    ordered: false,
-                };
-                continue;
-            }
             if let [one] = part[..] {
                 rows = step(rows, &inputs[one])?;
                 continue;
