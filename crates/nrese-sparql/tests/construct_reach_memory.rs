@@ -50,8 +50,12 @@ fn data() -> Engine {
 
 /// Graph `ex:g` of `trees` trees ([`tree`]).
 fn data_of(trees: usize) -> Engine {
+    data_in(trees, GraphName::NamedNode(iri("g")))
+}
+
+/// `trees` trees ([`tree`]) in `graph`.
+fn data_in(trees: usize, graph: GraphName) -> Engine {
     let engine = Engine::new(Default::default()).unwrap();
-    let graph = GraphName::NamedNode(iri("g"));
     let mut tx = engine.transaction();
     for t in 0..trees {
         for triple in tree(t) {
@@ -259,19 +263,44 @@ fn small() -> Engine {
 
 /// The `?x` of each solution of `query` over [`small`], in the order given.
 fn select_x(engine: &Engine, query: &str) -> Vec<String> {
+    select_within(engine, query, &["x"], None)
+        .into_iter()
+        .map(|mut row| row.remove(0))
+        .collect()
+}
+
+/// The values of `vars` in each solution of `query`, in the order given, under `budget`
+/// bytes if any. Prints a refusal's message before failing on it.
+fn select_within(
+    engine: &Engine,
+    query: &str,
+    vars: &[&str],
+    budget: Option<usize>,
+) -> Vec<Vec<String>> {
     let query = SparqlParser::new()
         .parse_query(&format!("PREFIX ex: <{EX}> {query}"))
         .unwrap();
-    match evaluate_query(&engine.snapshot(), &query, &QueryOptions::default()).unwrap() {
-        QueryResults::Solutions(solutions) => solutions
-            .map(|s| {
-                s.unwrap()
-                    .get("x")
-                    .map(ToString::to_string)
-                    .unwrap_or_default()
-            })
+    let options = match budget {
+        None => QueryOptions::default(),
+        Some(bytes) => QueryOptions {
+            resources: Resources {
+                memory: Envelope::new(Some(bytes), None),
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    };
+    let row = |s: nrese_sparql::QuerySolution| -> Vec<String> {
+        vars.iter()
+            .map(|v| s.get(*v).map(ToString::to_string).unwrap_or_default())
+            .collect()
+    };
+    match evaluate_query(&engine.snapshot(), &query, &options) {
+        Ok(QueryResults::Solutions(solutions)) => solutions
+            .map(|s| row(s.unwrap_or_else(|e| refused(e))))
             .collect(),
-        _ => panic!("SELECT returns solutions"),
+        Ok(_) => panic!("SELECT returns solutions"),
+        Err(e) => refused(e),
     }
 }
 
@@ -345,4 +374,92 @@ fn an_order_by_inside_keeps_the_written_order() {
         runs, expected,
         "rows grouped in the subquery's order: {got:?}"
     );
+}
+
+/// The hundred-root group in the default graph, for a consumer that ignores duplicates.
+fn hundred_roots_group() -> String {
+    format!(
+        "VALUES ?root {{ {} }} ?root (ex:any|!ex:any)* ?s . ?s ?p ?o .",
+        values(100)
+    )
+}
+
+// Spec: SPARQL 1.1 §18.5 (DISTINCT): the distinct ?s ?p ?o that 100 roots reach are their
+// 1,000 triples. Under the server's default budget it must answer: DISTINCT over a join is
+// evaluated as a set (`eval_set`), and that fold must not cross VALUES with the graph.
+#[test]
+fn distinct_over_a_hundred_roots_answers_under_the_default_budget() {
+    let engine = data_in(WIDE_TREES, GraphName::DefaultGraph);
+    let got: BTreeSet<String> = select_within(
+        &engine,
+        &format!(
+            "SELECT DISTINCT ?s ?p ?o WHERE {{ {} }}",
+            hundred_roots_group()
+        ),
+        &["s", "p", "o"],
+        Some(DEFAULT_BUDGET),
+    )
+    .into_iter()
+    .map(|row| row.join(" "))
+    .collect();
+    let expected: BTreeSet<String> = reached(100)
+        .into_iter()
+        .map(|t| format!("{} {} {}", t.subject, t.predicate, t.object))
+        .collect();
+    assert_eq!(got.len(), 1000, "100 roots reach 10 triples each");
+    assert_eq!(got, expected);
+}
+
+// Spec: SPARQL 1.1 §18.5 (Group, Aggregation): grouped by ?s, COUNT(DISTINCT ?o) is each
+// reached subject's number of objects: 4 for a root (a label, three children), 2 for a child,
+// 400 groups for 100 roots. A duplicate-insensitive aggregate takes the set fold too.
+#[test]
+fn group_by_over_a_hundred_roots_answers_under_the_default_budget() {
+    let engine = data_in(WIDE_TREES, GraphName::DefaultGraph);
+    let got: BTreeSet<(String, String)> = select_within(
+        &engine,
+        &format!(
+            "SELECT ?s (COUNT(DISTINCT ?o) AS ?n) WHERE {{ {} }} GROUP BY ?s",
+            hundred_roots_group()
+        ),
+        &["s", "n"],
+        Some(DEFAULT_BUDGET),
+    )
+    .into_iter()
+    .map(|mut row| (row.remove(0), row.remove(0)))
+    .collect();
+    let mut expected = BTreeSet::new();
+    for t in 0..100 {
+        expected.insert((
+            iri(&format!("r{t}")).to_string(),
+            Literal::from(4i64).to_string(),
+        ));
+        for c in 0..3 {
+            let child = iri(&format!("r{t}c{c}")).to_string();
+            expected.insert((child, Literal::from(2i64).to_string()));
+        }
+    }
+    assert_eq!(got.len(), 400, "4 reached subjects with triples per root");
+    assert_eq!(got, expected);
+}
+
+// Spec: SPARQL 1.1 §18.5 (DISTINCT over a join): the set fold keeps each join key, whatever
+// order it takes the inputs in. Written as a pattern, then a VALUES that shares nothing with
+// it, then a path that links both: x1 reaches y1 (q z1), x2 reaches y2 (q z2), so the
+// distinct ?z are z1 and z2, not z3 as well. A fold that kept only what the consumer reads
+// would lose ?x and ?y and cross the three.
+#[test]
+fn a_set_join_keeps_its_join_keys_in_any_order() {
+    let engine = small();
+    let got: BTreeSet<String> = select_within(
+        &engine,
+        "SELECT DISTINCT ?z WHERE { ?y ex:q ?z . VALUES ?x { ex:x1 ex:x2 } ?x ex:p+ ?y }",
+        &["z"],
+        None,
+    )
+    .into_iter()
+    .map(|mut row| row.remove(0))
+    .collect();
+    let expected: BTreeSet<String> = ["z1", "z2"].iter().map(|z| iri(z).to_string()).collect();
+    assert_eq!(got, expected);
 }
