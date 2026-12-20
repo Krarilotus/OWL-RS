@@ -463,3 +463,58 @@ fn a_set_join_keeps_its_join_keys_in_any_order() {
     let expected: BTreeSet<String> = ["z1", "z2"].iter().map(|z| iri(z).to_string()).collect();
     assert_eq!(got, expected);
 }
+
+/// SELECT `query` over an empty store with federation off: the number of its rows, or the
+/// error that failed it.
+fn outcome(query: &str) -> Result<usize, String> {
+    let engine = Engine::new(Default::default()).unwrap();
+    let parsed = SparqlParser::new().parse_query(query).unwrap();
+    let options = QueryOptions::default();
+    assert!(options.services.is_none(), "setup: federation is on");
+    match evaluate_query(&engine.snapshot(), &parsed, &options) {
+        Err(e) => Err(e.to_string()),
+        Ok(QueryResults::Solutions(solutions)) => solutions
+            .map(|row| row.map_err(|e| e.to_string()))
+            .collect::<Result<Vec<_>, _>>()
+            .map(|rows| rows.len()),
+        Ok(_) => panic!("SELECT returns solutions"),
+    }
+}
+
+/// A subquery whose SERVICE calls `<urn:endpoint>`, with `silent` before the endpoint.
+fn service_subquery(silent: &str) -> String {
+    format!("{{ SELECT ?y WHERE {{ SERVICE {silent}<urn:endpoint> {{ ?y <urn:p> <urn:o> }} }} }}")
+}
+
+/// Asserts that `query` fails with the SERVICE call's error.
+fn fails_at_the_service(query: &str) {
+    match outcome(query) {
+        Err(e) => assert!(e.contains("SERVICE"), "{e}"),
+        Ok(rows) => panic!("answered {rows} rows without the endpoint: {query}"),
+    }
+}
+
+// Spec: SPARQL 1.1 Federated Query §4: a SERVICE without SILENT whose call fails makes the
+// query fail; §18.5: a join is of its inputs' solutions, each evaluated. The two VALUES give
+// ?x different values, so the join has no rows; the subquery between them calls an endpoint
+// that federation being off can't reach: the query fails. With SILENT the failed call is one
+// empty solution, and the join has no rows.
+#[test]
+fn a_required_service_between_values_that_share_no_row_fails_the_query() {
+    let query = |silent| {
+        let sub = service_subquery(silent);
+        format!("SELECT ?x ?y WHERE {{ VALUES ?x {{ 1 }} {sub} VALUES ?x {{ 2 }} }}")
+    };
+    assert_eq!(outcome(&query("SILENT ")), Ok(0), "SILENT: no rows");
+    fails_at_the_service(&query(""));
+}
+
+// Spec: as above, with the two VALUES written first: the order the inputs are written in
+// doesn't change whether the SERVICE is called.
+#[test]
+fn a_required_service_after_values_that_share_no_row_fails_the_query() {
+    let sub = service_subquery("");
+    fails_at_the_service(&format!(
+        "SELECT ?x ?y WHERE {{ VALUES ?x {{ 1 }} VALUES ?x {{ 2 }} {sub} }}"
+    ));
+}
