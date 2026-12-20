@@ -8,7 +8,7 @@
 //! |---|---|
 //! | basic graph pattern (with its filters) | joined pattern by pattern, probing the index per seed row where the seed is small |
 //! | property path | followed from the seed's values of its ends |
-//! | `P1 . P2` | `eval_from(eval_from(seed, P1), P2)` |
+//! | `P1 . P2` | `eval_from(eval_from(seed, P1), P2)`, a part that shares a variable with the rows so far first |
 //! | `P1 UNION P2` | the union of both, each from the seed |
 //! | `OPTIONAL`, `BIND`, `FILTER` | inside, when every seed variable the part reads is certainly bound by the part it applies to (else the seed's value would change what it computes) |
 //!
@@ -49,6 +49,19 @@ fn connects(rows: &Solutions, input: &GraphPattern) -> bool {
     let mut vars = Vec::new();
     bound_variables(input, &mut vars);
     vars.iter().any(bound)
+}
+
+/// Which of the `waiting` inputs (indices into `inputs`, in written order) a join takes next
+/// after `rows`: the first that shares a variable with them; the first waiting when none does,
+/// or where the order is `fixed`. Joined first, an unconnected input would multiply every row
+/// so far by its own.
+fn next_input(rows: &Solutions, inputs: &[GraphPattern], waiting: &[usize], fixed: bool) -> usize {
+    match fixed {
+        true => 0,
+        false => (waiting.iter())
+            .position(|i| connects(rows, &inputs[*i]))
+            .unwrap_or(0),
+    }
 }
 
 /// Whether an ORDER BY inside `pattern` fixes the order of its rows.
@@ -172,17 +185,9 @@ impl Context<'_> {
             return self.unit();
         };
         let mut rows = self.eval(first)?;
-        // The first connected input waiting, in written order; the first waiting when none
-        // is. Joined first, an unconnected one would multiply every row so far by its own.
         let mut waiting: Vec<usize> = (0..inputs.len()).filter(|&i| i != start).collect();
         while !waiting.is_empty() {
-            let next = match fixed {
-                true => 0,
-                false => (waiting.iter())
-                    .position(|i| connects(&rows, &inputs[*i]))
-                    .unwrap_or(0),
-            };
-            let input = &inputs[waiting.remove(next)];
+            let input = &inputs[waiting.remove(next_input(&rows, inputs, &waiting, fixed))];
             rows = match (self.as_written, as_path(input)) {
                 (_, Some(path)) => {
                     let reached = self.path_from(&rows, &path)?;
@@ -243,9 +248,13 @@ impl Context<'_> {
                 self.filter_from(seed, expr, inner)
             }
             GraphPattern::Join { inputs } => {
+                // The seed's rows are the rows so far: the same rule as `join_inputs`.
+                let fixed = self.as_written || inputs.iter().any(ordered);
+                let mut waiting: Vec<usize> = (0..inputs.len()).collect();
                 let mut solutions = seed;
-                for input in inputs {
-                    solutions = self.eval_from(solutions, input)?;
+                while !waiting.is_empty() {
+                    let next = waiting.remove(next_input(&solutions, inputs, &waiting, fixed));
+                    solutions = self.eval_from(solutions, &inputs[next])?;
                 }
                 Ok(solutions)
             }
