@@ -490,10 +490,12 @@ impl Context<'_> {
             super::triple_variables(triple)
                 .iter()
                 .any(|v| seed.column(v).is_some())
-                && self.scan_pattern(triple).is_some_and(|scan| {
-                    (seed.table.len() as u64).saturating_mul(PROBE_FACTOR)
-                        < self.snapshot.estimate_in(self.model, &scan.quad_pattern())
-                })
+                // A computed relation's stated count says nothing ([`Self::estimate`]).
+                && (self.is_spatial(triple)
+                    || self.scan_pattern(triple).is_some_and(|scan| {
+                        (seed.table.len() as u64).saturating_mul(PROBE_FACTOR)
+                            < self.snapshot.estimate_in(self.model, &scan.quad_pattern())
+                    }))
         })
     }
 
