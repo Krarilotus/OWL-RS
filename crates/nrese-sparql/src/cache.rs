@@ -1736,4 +1736,80 @@ mod tests {
         cache.clear();
         assert_eq!(cache.stats().entries, 0);
     }
+
+    /// A part pinned while another query computes it is wanted whatever its buffers weigh:
+    /// the cache weighs the copy it keeps when it stores it, so the pin is made and its
+    /// waiter is handed the part.
+    ///
+    /// - Input: a 16 KiB cache; an ordinary claim computing a part; a pinning claim of the
+    ///   same part, which waits; the producer weighing 32,000 bytes of buffers, cheaply, and
+    ///   finishing with one row.
+    /// - Expected: wanted; the pin holds the one row, and the waiter gets it.
+    #[test]
+    fn a_pin_that_waits_on_an_ordinary_computation_is_made() {
+        let cache = ResultCache::new(16 << 10);
+        let at = key(&published(1), "waited");
+        let pin = PinRequest {
+            name: "waited".into(),
+            query: "SELECT …".into(),
+        };
+        let Claim::Compute(computing) = claim(&cache, &at, None) else {
+            panic!("a miss")
+        };
+        let flight = std::thread::scope(|scope| {
+            scope
+                .spawn(|| match claim(&cache, &at, Some(&pin)) {
+                    Claim::Wait(flight) => flight,
+                    _ => panic!("computed elsewhere"),
+                })
+                .join()
+                .unwrap()
+        });
+        // As `eval_cached` does: the part is made only if it is wanted.
+        let cheap = Duration::from_micros(1);
+        let made = computing.wants(32_000, cheap).then(|| part(1));
+        let finished = computing.finish(made, cheap);
+        let pins: Vec<_> = cache.pins().iter().map(|p| (p.revision, p.rows)).collect();
+        assert_eq!(pins, [(Some(1), 1)], "pinned with its one row");
+        assert_eq!(finished, Ok(()));
+        assert_eq!(flight.wait(|| false).unwrap().unwrap().table.len(), 1);
+    }
+
+    /// A computation on an older revision changes no pin of a newer one, whether it ends
+    /// without a part or with one: only `store` refuses a pin, and it ignores a stale part.
+    ///
+    /// - Input: a 16 KiB cache; an ordinary claim at revision 1; the part pinned and stored
+    ///   at revision 2; the old producer weighing 32,000 bytes and finishing without a part.
+    ///   Then the same for another part at revisions 2 and 3, the old producer finishing
+    ///   with 200 rows.
+    /// - Expected: each time the newer pin stays, with its 10 rows at its revision.
+    #[test]
+    fn an_older_computation_leaves_a_newer_pin() {
+        let cache = ResultCache::new(16 << 10);
+        let pin = PinRequest {
+            name: "newer".into(),
+            query: "SELECT …".into(),
+        };
+        for (old, new, finished) in [(1, 2, None), (2, 3, Some(200))] {
+            let name = format!("pinned-{old}");
+            let stale = key(&published(old), &name);
+            let Claim::Compute(computing) = claim(&cache, &stale, None) else {
+                panic!("a miss at revision {old}")
+            };
+            let newer = key(&published(new), &name);
+            let Claim::Compute(pinning) = claim(&cache, &newer, Some(&pin)) else {
+                panic!("a miss at revision {new}")
+            };
+            pinning.finish(Some(part(10)), SLOW).unwrap();
+            let _ = computing.wants(32_000, SLOW);
+            let ended = computing.finish(finished.map(part), SLOW);
+            let pins: Vec<_> = cache.pins().iter().map(|p| (p.revision, p.rows)).collect();
+            assert_eq!(
+                pins,
+                [(Some(new), 10)],
+                "after revision {old}'s computation"
+            );
+            assert_eq!(ended, Ok(()));
+        }
+    }
 }
