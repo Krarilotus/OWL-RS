@@ -207,9 +207,15 @@ impl Plan {
     /// The algebra the executor runs: a join of scans only is a basic graph pattern, a
     /// join of other inputs one n-ary join, a union likewise (ADR-0012).
     pub fn into_pattern(self) -> GraphPattern {
+        self.lowered(true)
+    }
+
+    /// [`Self::into_pattern`]; `split`: a join's scans may be split where paths link them
+    /// ([`parts`]), not inside a `GRAPH ?var`, where every scan shares the graph.
+    fn lowered(self, split: bool) -> GraphPattern {
         #[cfg(test)]
         LOWERED_NODES.with(|count| count.set(count.get() + 1));
-        let lower = |p: Box<Self>| Box::new(p.into_pattern());
+        let lower = |p: Box<Self>| Box::new(p.lowered(split));
         match self {
             Self::Scan(triple) => GraphPattern::Bgp {
                 patterns: vec![triple],
@@ -256,12 +262,10 @@ impl Plan {
                     let (scans, others): (Vec<_>, Vec<_>) = inputs
                         .into_iter()
                         .partition(|input| matches!(input, Self::Scan(_)));
-                    if !scans.is_empty() {
-                        runs.push(Self::Join(scans));
-                    }
+                    runs.extend(parts(scans, &others, split));
                     runs.extend(others);
                 }
-                n_ary(runs, |inputs| GraphPattern::Join { inputs })
+                n_ary(runs, split, |inputs| GraphPattern::Join { inputs })
             }
             Self::LeftJoin {
                 left,
@@ -280,15 +284,18 @@ impl Plan {
                 expr: condition,
                 inner: lower(input),
             },
-            Self::Union(inputs) => n_ary(inputs, |inputs| GraphPattern::Union { inputs }),
+            Self::Union(inputs) => n_ary(inputs, split, |inputs| GraphPattern::Union { inputs }),
             Self::Minus { left, right } => GraphPattern::Minus {
                 left: lower(left),
                 right: lower(right),
             },
-            Self::Graph { name, input } => GraphPattern::Graph {
-                name,
-                inner: lower(input),
-            },
+            Self::Graph { name, input } => {
+                let split = split && !matches!(name, NamedNodePattern::Variable(_));
+                GraphPattern::Graph {
+                    name,
+                    inner: Box::new(input.lowered(split)),
+                }
+            }
             Self::Extend { input, bindings } => GraphPattern::Extend {
                 inner: lower(input),
                 bindings,
@@ -344,8 +351,12 @@ impl Plan {
 
 /// `inputs` lowered into one n-ary node (ADR-0012); one input is itself, none an empty
 /// basic graph pattern (the join's identity; an empty union never arises).
-fn n_ary(inputs: Vec<Plan>, node: impl Fn(Vec<GraphPattern>) -> GraphPattern) -> GraphPattern {
-    let mut lowered: Vec<GraphPattern> = inputs.into_iter().map(Plan::into_pattern).collect();
+fn n_ary(
+    inputs: Vec<Plan>,
+    split: bool,
+    node: impl Fn(Vec<GraphPattern>) -> GraphPattern,
+) -> GraphPattern {
+    let mut lowered: Vec<GraphPattern> = inputs.into_iter().map(|p| p.lowered(split)).collect();
     match lowered.len() {
         0 => GraphPattern::Bgp {
             patterns: Vec::new(),
@@ -353,4 +364,67 @@ fn n_ary(inputs: Vec<Plan>, node: impl Fn(Vec<GraphPattern>) -> GraphPattern) ->
         1 => lowered.pop().expect("one"),
         _ => node(lowered),
     }
+}
+
+/// A join's `scans` as one join of scans, or, where a path among the join's `others` links two
+/// sets of scans that share no variable or blank node (`split`), one join per such set, in
+/// the written order of its first scan: one join of them all would be their cross product.
+/// A scan with a triple term keeps the scans whole.
+fn parts(scans: Vec<Plan>, others: &[Plan], split: bool) -> Vec<Plan> {
+    if scans.is_empty() {
+        return Vec::new();
+    }
+    let key = |term: &TermPattern| {
+        matches!(term, TermPattern::Variable(_) | TermPattern::BlankNode(_))
+            .then(|| term.to_string())
+    };
+    let mut triple_term = false;
+    let keys: Vec<Vec<String>> = (scans.iter())
+        .map(|scan| match scan {
+            Plan::Scan(t) => {
+                let terms = [&t.subject, &t.object];
+                triple_term |= terms.iter().any(|t| matches!(t, TermPattern::Triple(_)));
+                let predicate = match &t.predicate {
+                    NamedNodePattern::Variable(v) => key(&TermPattern::Variable(v.clone())),
+                    NamedNodePattern::NamedNode(_) => None,
+                };
+                terms.into_iter().filter_map(key).chain(predicate).collect()
+            }
+            _ => Vec::new(),
+        })
+        .collect();
+    // Each scan's part: the first scan it reaches through shared keys.
+    let mut part: Vec<usize> = (0..scans.len()).collect();
+    while let Some((i, j)) = (0..scans.len())
+        .flat_map(|i| (0..scans.len()).map(move |j| (i, j)))
+        .find(|&(i, j)| part[j] < part[i] && keys[i].iter().any(|k| keys[j].contains(k)))
+    {
+        part[i] = part[j];
+    }
+    let part_of = |end: &TermPattern| {
+        let key = key(end)?;
+        keys.iter().position(|k| k.contains(&key)).map(|s| part[s])
+    };
+    let linked = others.iter().any(|other| match other {
+        Plan::Path {
+            subject, object, ..
+        } => {
+            matches!((part_of(subject), part_of(object)), (Some(a), Some(b)) if a != b)
+        }
+        _ => false,
+    });
+    if !split || !linked || triple_term {
+        return vec![Plan::Join(scans)];
+    }
+    let mut joins: Vec<(usize, Vec<Plan>)> = Vec::new();
+    for (scan, p) in scans.into_iter().zip(part) {
+        match joins.iter_mut().find(|(q, _)| *q == p) {
+            Some((_, join)) => join.push(scan),
+            None => joins.push((p, vec![scan])),
+        }
+    }
+    joins
+        .into_iter()
+        .map(|(_, join)| Plan::Join(join))
+        .collect()
 }

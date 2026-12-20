@@ -57,19 +57,22 @@ fn connects(rows: &Solutions, full: &[bool], input: &GraphPattern) -> bool {
 }
 
 /// Which of the `waiting` inputs (indices into `inputs`, in written order) a join takes next
-/// after `rows`: the first that shares a variable with them; the first waiting when none does,
-/// or where the order is `fixed`. Joined first, an unconnected input would multiply every row
+/// after `rows`: the first that shares a variable with them, the first waiting where the order
+/// is `fixed`; none when none does. Joined first, an unconnected input would multiply every row
 /// so far by its own.
-fn next_input(rows: &Solutions, inputs: &[GraphPattern], waiting: &[usize], fixed: bool) -> usize {
+fn next_input(
+    rows: &Solutions,
+    inputs: &[GraphPattern],
+    waiting: &[usize],
+    fixed: bool,
+) -> Option<usize> {
     if fixed {
-        return 0;
+        return Some(0);
     }
     let full: Vec<bool> = (rows.table.columns().iter())
         .map(|column| !column.contains(&UNDEF))
         .collect();
-    (waiting.iter())
-        .position(|i| connects(rows, &full, &inputs[*i]))
-        .unwrap_or(0)
+    (waiting.iter()).position(|i| connects(rows, &full, &inputs[*i]))
 }
 
 impl Context<'_> {
@@ -82,8 +85,10 @@ impl Context<'_> {
     /// The join of `rows` with the `waiting` inputs (indices into `inputs`, in written order),
     /// each joined by `step` in the order [`next_input`] picks: written order where `fixed`
     /// ([`Self::fixed`]), or in a query that calls an endpoint without `SILENT` anywhere (rows
-    /// another order empties first could leave the call unmade). Every fold of a join's inputs
-    /// goes through here (`join_inputs`, `eval_from`, `eval_set`), so the order has one rule.
+    /// another order empties first could leave the call unmade). With none connected, the next
+    /// whole part of them (linked through shared keys) is evaluated by `alone` and crossed with
+    /// the rows. Every fold of a join's inputs goes through here (`join_inputs`, `eval_from`,
+    /// `eval_set`), so the order has one rule.
     pub(super) fn fold_inputs(
         &self,
         mut rows: Solutions,
@@ -91,11 +96,31 @@ impl Context<'_> {
         mut waiting: Vec<usize>,
         fixed: bool,
         mut step: impl FnMut(Solutions, &GraphPattern) -> NativeResult<Solutions>,
+        alone: impl Fn(&GraphPattern) -> NativeResult<Solutions>,
     ) -> NativeResult<Solutions> {
         let fixed = fixed || self.calls_required;
         while !waiting.is_empty() {
-            let next = waiting.remove(next_input(&rows, inputs, &waiting, fixed));
-            rows = step(rows, &inputs[next])?;
+            if let Some(next) = next_input(&rows, inputs, &waiting, fixed) {
+                rows = step(rows, &inputs[waiting.remove(next)])?;
+                continue;
+            }
+            let mut part = vec![waiting.remove(0)];
+            let linked = |i: usize, part: &[usize]| {
+                let keys = join_keys(&inputs[i]);
+                part.iter()
+                    .any(|&j| join_keys(&inputs[j]).iter().any(|k| keys.contains(k)))
+            };
+            while let Some(at) = waiting.iter().position(|&i| linked(i, &part)) {
+                part.push(waiting.remove(at));
+            }
+            if let [one] = part[..] {
+                rows = step(rows, &inputs[one])?;
+                continue;
+            }
+            part.sort_unstable();
+            let inputs = part.iter().map(|&i| inputs[i].clone()).collect();
+            let other = alone(&GraphPattern::Join { inputs })?;
+            rows = self.join(rows, other)?;
         }
         Ok(rows)
     }
@@ -156,6 +181,11 @@ impl Context<'_> {
             GraphPattern::Bgp { patterns } => {
                 if patterns.is_empty() {
                     return 1.0;
+                }
+                // A relation computed from geometries: its stated count says nothing of the
+                // pairs it computes, so it is never taken for a small start.
+                if patterns.iter().any(|triple| self.is_spatial(triple)) {
+                    return large;
                 }
                 patterns
                     .iter()
@@ -240,19 +270,18 @@ impl Context<'_> {
         };
         let rows = self.eval(first)?;
         let waiting = (0..inputs.len()).filter(|&i| i != start).collect();
-        self.fold_inputs(rows, inputs, waiting, fixed, |rows, input| {
-            match (self.as_written, as_path(input)) {
-                (_, Some(path)) => {
-                    let reached = self.path_from(&rows, &path)?;
-                    self.join(rows, reached)
-                }
-                (true, None) => {
-                    let other = self.eval(input)?;
-                    self.join(rows, other)
-                }
-                (false, None) => self.eval_from(rows, input),
+        let step = |rows: Solutions, input: &GraphPattern| match (self.as_written, as_path(input)) {
+            (_, Some(path)) => {
+                let reached = self.path_from(&rows, &path)?;
+                self.join(rows, reached)
             }
-        })
+            (true, None) => {
+                let other = self.eval(input)?;
+                self.join(rows, other)
+            }
+            (false, None) => self.eval_from(rows, input),
+        };
+        self.fold_inputs(rows, inputs, waiting, fixed, step, |part| self.eval(part))
     }
 
     /// `Join(seed, pattern)`, with `pattern` evaluated from the seed where it can be.
@@ -309,9 +338,8 @@ impl Context<'_> {
             GraphPattern::Join { inputs } => {
                 let waiting = (0..inputs.len()).collect();
                 let fixed = self.fixed(inputs);
-                self.fold_inputs(seed, inputs, waiting, fixed, |rows, input| {
-                    self.eval_from(rows, input)
-                })
+                let step = |rows, input: &GraphPattern| self.eval_from(rows, input);
+                self.fold_inputs(seed, inputs, waiting, fixed, step, |part| self.eval(part))
             }
             GraphPattern::Union { inputs } => {
                 // Each input from the seed's rows: a copy for all but the last.

@@ -259,7 +259,8 @@ impl Context<'_> {
                         self.join(rows, other)
                     }
                 };
-                self.fold_inputs(rows, inputs, waiting, self.fixed(inputs), step)?
+                let alone = |part: &GraphPattern| self.eval_set(part, &keep);
+                self.fold_inputs(rows, inputs, waiting, self.fixed(inputs), step, alone)?
             }
             GraphPattern::LeftJoin {
                 left,
