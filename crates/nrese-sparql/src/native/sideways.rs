@@ -34,22 +34,24 @@ use super::exists::mentioned;
 use super::exists::reads_and_draws;
 use super::{Context, NativeResult, PROBE_FACTOR, Solutions, as_path, bound_variables, pushdown};
 
-/// Whether `input` shares a variable with `rows`: for a path, an end that [`Context::path_from`]
-/// would follow from the rows' values; else a variable in scope in it.
-fn connects(rows: &Solutions, input: &GraphPattern) -> bool {
-    let bound = |v: &Variable| rows.column(v).is_some();
-    if let Some(path) = as_path(input) {
-        return [path.subject, path.object]
+/// What `input` joins on: a path's ends; else its variables in scope and its blank nodes.
+fn join_keys(input: &GraphPattern) -> Vec<Variable> {
+    match as_path(input) {
+        Some(path) => [path.subject, path.object]
             .into_iter()
-            .any(|end| match end {
-                TermPattern::Variable(v) => bound(v),
-                TermPattern::BlankNode(b) => bound(&internal::blank_variable(b)),
-                _ => false,
-            });
+            .filter_map(|end| match end {
+                TermPattern::Variable(v) => Some(v.clone()),
+                TermPattern::BlankNode(b) => Some(internal::blank_variable(b)),
+                _ => None,
+            })
+            .collect(),
+        None => super::sets::scope_with_blank_nodes(input),
     }
-    let mut vars = Vec::new();
-    bound_variables(input, &mut vars);
-    vars.iter().any(bound)
+}
+
+/// Whether `input` shares a join key ([`join_keys`]) with `rows`.
+fn connects(rows: &Solutions, input: &GraphPattern) -> bool {
+    join_keys(input).iter().any(|v| rows.column(v).is_some())
 }
 
 /// Which of the `waiting` inputs (indices into `inputs`, in written order) a join takes next
