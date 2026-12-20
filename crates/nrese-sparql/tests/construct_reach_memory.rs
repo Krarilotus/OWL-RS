@@ -654,6 +654,27 @@ fn a_filter_exists_service_in_a_group_is_called_for_the_groups_own_rows() {
     fails_at_the_service_in(&engine, &query(""));
 }
 
+// Spec: SPARQL 1.1 §18.2.1 (the variables in scope of a group include those of its SERVICE),
+// §18.6 (FILTER EXISTS runs for each solution of the group it filters) and Federated Query §4.
+// The UNION's first branch has no rows but ?y in scope (from its SILENT SERVICE); the second
+// gives ?x = 1. The last group's own row (?x = 2) reads ?y, which the rows so far may carry, so
+// the group is evaluated on its own and its EXISTS calls <urn:required>, which federation being
+// off can't reach: the query fails. With that last SERVICE SILENT: ?x 1 against 2, no rows.
+#[test]
+fn a_required_service_after_an_empty_union_branch_is_called() {
+    let query = |silent| {
+        format!(
+            "SELECT ?x WHERE {{ VALUES ?x {{ 1 }} {{ VALUES ?x {{ 2 }} {{ VALUES ?w {{ }} \
+             SERVICE SILENT <urn:down> {{ ?y <urn:p> <urn:o> }} \
+             FILTER EXISTS {{ SERVICE <urn:unused> {{ ?z <urn:q> <urn:o> }} }} }} }} \
+             UNION {{ VALUES ?x {{ 1 }} }} {{ VALUES ?x {{ 2 }} \
+             FILTER EXISTS {{ SERVICE {silent}<urn:required> {{ ?y <urn:r> <urn:o> }} }} }} }}"
+        )
+    };
+    assert_eq!(outcome(&query("SILENT ")), Ok(0), "SILENT: no rows");
+    fails_at_the_service(&query(""));
+}
+
 // Spec: SPARQL 1.1 §18.5 (an OPTIONAL's right side is evaluated, and joined to the left side's
 // rows) and Federated Query §4. The left side has no rows: the two VALUES give ?x different
 // values; its group's SILENT call fails into one empty solution, and BIND adds ?k. The right
