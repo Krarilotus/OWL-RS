@@ -521,6 +521,31 @@ class QuickTier(unittest.TestCase):
         finally:
             path.write_text(original, newline="\n")
 
+    def test_every_listed_scan_runs_however_the_list_reaches_the_runner(self):
+        # Spec (review of 20 Dec 2026, R1): the list is checked whole, then run whole. Two lines of one binary,
+        # the second planted to fail: the tier fails, its step too. It still fails where a `grep .` called
+        # from the runner breaks after the first line (BASH_ENV plants the fault as a function: Git Bash puts
+        # /usr/bin before a PATH stand-in), the handoff that once ran the first line alone and passed.
+        path = self.repo / "scripts/lib/source-scans.txt"
+        original = path.read_text()
+        fault = self.root / "grep-breaks.sh"
+        fault.write_text('grep() {\n  case " ${FUNCNAME[*]} " in *" listed_targets "*) [ "$*" = . ] && '
+                         '{ IFS= read -r l && printf "%s\\n" "$l"; return 2; } ;; esac\n  command grep "$@"\n}\n',
+                         newline="\n")
+        path.write_text("beta:lib:explore::walk\nbeta:lib:random_walk\n", newline="\n")
+        try:
+            for mode in ("push", "quick"):
+                for has in ("", "1"):
+                    for planted in ({}, {"BASH_ENV": fault.as_posix()}):
+                        with self.subTest(mode=mode, nextest=bool(has), grep_breaks=bool(planted)):
+                            code, steps, calls, out = self.tier(mode, ["docs/a.md"], HAS_NEXTEST=has,
+                                                                FAIL="random_walk", **planted)
+                            self.assertEqual((code, steps.get("source scans", 0) != 0), (1, True),
+                                             f"SPEC the second line runs and fails the tier\n{out}\n{calls}")
+                            self.assertTrue([c for c in calls if "random_walk" in c], f"SPEC it ran\n{calls}")
+        finally:
+            path.write_text(original, newline="\n")
+
     def test_a_scan_list_its_parser_refuses_fails_its_step(self):
         # Spec: a list refused or unreadable fails the step, never a pass that ran none.
         path = self.repo / "scripts/lib/source-scans.txt"

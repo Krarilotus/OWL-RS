@@ -504,12 +504,16 @@ listed_targets() {
   local -a crates=() targets=() filters=() exprs=()
   local crate target filter memory seed binary code=0 expr out i how lines inventory ran
   lines=$(python scripts/lib/target_list.py lines "$copy" "$@") || { echo "$what: the list $list is refused" >&2; return 2; }
+  # The parser's checked output, read here in the shell: no helper between it and the loop that could fail
+  # and hand over fewer lines than it checked.
+  lines=${lines//$'\r'/}
   while IFS=$'\t' read -r crate target filter memory; do
+    [ -n "$crate" ] || continue
     crates+=("$crate") targets+=("$target") filters+=("$filter")
     binary=$crate
     [ "$target" = lib ] || binary="$crate::$target"
     exprs+=("(binary_id($binary) & test($filter))")
-  done < <(printf '%s\n' "$lines" | tr -d '\r' | grep .)
+  done <<< "$lines"
   [ ${#exprs[@]} -gt 0 ] || return 0
   expr=$(IFS='|'; echo "${exprs[*]}")
   if nextest; then
@@ -578,8 +582,8 @@ explorer_crates() {
 # The tests that read files outside their own crate (scripts/lib/source-scans.txt), every one on every run,
 # whatever crates changed: the crate selection follows a crate's own files and what it depends on, never what its
 # tests read (20 Dec 2026: a store change broke nrese-engine's scan of the store's sources, and the store's push
-# tier ran no engine test). All of them cost a minute at most (the list's header). A list refused or unreadable
-# fails the step.
+# tier ran no engine test). Their measured cost is in the list's header. A list refused or unreadable fails the
+# step.
 source_scans() {
   if snapshot_of scripts/lib/source-scans.txt; then
     step "source scans" listed_targets "source scans" scripts/lib/source-scans.txt "$snapshot" ""
