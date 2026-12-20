@@ -54,6 +54,38 @@ fn version_prints_the_version_and_the_revision_the_build_was_given()
     Ok(())
 }
 
+/// `--version` takes no other argument: one after it is refused (status 1, its name on
+/// standard error) and nothing is printed on standard output.
+#[test]
+fn version_with_a_further_argument_is_refused() -> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    let output = run(nrese(dir.path(), &dir.path().join("data")).args(["--version", "--bogus"]))?;
+    assert_eq!(output.status.code(), Some(1), "{}", output.stderr);
+    assert_eq!(output.stdout, "");
+    assert!(output.stderr.contains("--bogus"), "{}", output.stderr);
+    Ok(())
+}
+
+/// `--version` whose standard output can't be written (a full device) fails with status 1
+/// and an error on standard error, not a panic.
+#[cfg(target_os = "linux")]
+#[test]
+fn version_on_an_unwritable_output_fails_with_an_error() -> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    let full = std::fs::OpenOptions::new().write(true).open("/dev/full")?;
+    let output = nrese(dir.path(), &dir.path().join("data"))
+        .arg("--version")
+        .stdin(Stdio::null())
+        .stdout(full)
+        .stderr(Stdio::piped())
+        .output()?;
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(1), "{stderr}");
+    assert!(stderr.starts_with("Error: "), "{stderr}");
+    assert!(!stderr.contains("panicked"), "{stderr}");
+    Ok(())
+}
+
 /// The longest one command on an empty store may take.
 const LIMIT: Duration = Duration::from_secs(120);
 
