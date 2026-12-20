@@ -1802,4 +1802,124 @@ mod tests {
             assert_eq!(ended, Ok(()));
         }
     }
+
+    /// What a pin registered late ([`late_pin`]) came to: the pinning query's answer (its
+    /// rows), the cache's pins as revision and rows, and the snapshot's revision.
+    struct LatePin {
+        answer: Result<usize, crate::results::QueryEvaluationError>,
+        pins: Vec<(Option<u64>, usize)>,
+        revision: u64,
+    }
+
+    /// `SELECT DISTINCT ?s WHERE { ?s <urn:p> ?o }` over `subjects` subjects with `objects`
+    /// objects each, pinned after the query computing its part refused that part: in a
+    /// 16 KiB cache an ordinary claim of the part the query pins, which an ordinary query waits
+    /// for, refuses 32,000 bytes cheaply; the query is then evaluated with a pin, which waits;
+    /// the ordinary claim finishes without a part.
+    fn late_pin(subjects: usize, objects: usize) -> LatePin {
+        let text = "SELECT DISTINCT ?s WHERE { ?s <urn:p> ?o }";
+        let query = nrese_sparql_syntax::SparqlParser::new()
+            .parse_query(text)
+            .unwrap();
+        let pin = PinRequest {
+            name: "late".into(),
+            query: text.into(),
+        };
+        let cheap = Duration::from_micros(1);
+        let engine = nrese_engine::Engine::new(nrese_engine::EngineConfig::default()).unwrap();
+        let mut tx = engine.transaction();
+        for s in 0..subjects {
+            for o in 0..objects {
+                tx.insert(nrese_rdf::QuadRef::new(
+                    nrese_rdf::NamedNodeRef::new_unchecked(&format!("urn:s{s}")),
+                    nrese_rdf::NamedNodeRef::new_unchecked("urn:p"),
+                    nrese_rdf::NamedNodeRef::new_unchecked(&format!("urn:o{o}")),
+                    nrese_rdf::GraphNameRef::DefaultGraph,
+                ));
+            }
+        }
+        tx.commit().unwrap();
+        let snapshot = engine.snapshot();
+        let run = |cache: &Arc<ResultCache>| {
+            let options = crate::QueryOptions {
+                result_cache: Some(Arc::clone(cache)),
+                pin: Some(pin.clone()),
+                ..crate::QueryOptions::default()
+            };
+            crate::evaluate_query(&snapshot, &query, &options).map(|results| match results {
+                crate::QueryResults::Solutions(rows) => rows.count(),
+                _ => unreachable!("a SELECT"),
+            })
+        };
+        // The part the query pins, as it pins it in a cache with room for it.
+        let roomy = Arc::new(ResultCache::new(1 << 20));
+        run(&roomy).unwrap();
+        let part = Arc::clone(&roomy.state().pins.values().next().expect("pinned").part);
+        let cache = Arc::new(ResultCache::new(16 << 10));
+        let at = Probe {
+            snapshot: snapshot.clone(),
+            part,
+        };
+        let Claim::Compute(computing) = claim(&cache, &at, None) else {
+            panic!("a miss")
+        };
+        let ordinary = std::thread::scope(|scope| {
+            scope
+                .spawn(|| match claim(&cache, &at, None) {
+                    Claim::Wait(flight) => flight,
+                    _ => panic!("computed elsewhere"),
+                })
+                .join()
+                .unwrap()
+        });
+        assert!(!computing.wants(32_000, cheap), "refused while unpinned");
+        let answer = std::thread::scope(|scope| {
+            let pinning = scope.spawn(|| run(&cache));
+            let start = std::time::Instant::now();
+            while ordinary.waiters.load(Ordering::Acquire) < 2 {
+                assert!(!pinning.is_finished(), "the pinning query didn't wait");
+                assert!(start.elapsed() < Duration::from_secs(10), "no wait in 10 s");
+                std::thread::yield_now();
+            }
+            computing.finish(None, cheap).unwrap();
+            pinning.join().unwrap()
+        });
+        assert!(ordinary.wait(|| false).unwrap().is_none());
+        LatePin {
+            answer,
+            pins: cache.pins().iter().map(|p| (p.revision, p.rows)).collect(),
+            revision: snapshot.revision(),
+        }
+    }
+
+    /// A pin registered after the query computing its part refused that part is stored when
+    /// it fits: the pinning query, its wait ended empty, never succeeds without its result.
+    ///
+    /// - Input: [`late_pin`] over one subject with 4,000 objects (one row, 32,000 bytes of
+    ///   buffers).
+    /// - Expected: the pin holds the one row at the snapshot's revision; the query answers it.
+    #[test]
+    fn a_late_pin_of_one_row_is_stored() {
+        let late = late_pin(1, 4_000);
+        assert_eq!(late.pins, [(Some(late.revision), 1)], "pinned");
+        assert_eq!(late.answer.as_ref().ok(), Some(&1), "{:?}", late.answer);
+    }
+
+    /// A pin registered after the query computing its part refused that part is refused when
+    /// it doesn't fit, as any pin past the cache's budget is.
+    ///
+    /// - Input: [`late_pin`] over 4,000 subjects with one object each (4,000 rows).
+    /// - Expected: the query is refused for the result cache's budget; no pin is left.
+    #[test]
+    fn a_late_pin_past_the_cache_is_refused() {
+        use crate::results::QueryEvaluationError;
+        let late = late_pin(4_000, 1);
+        assert!(
+            matches!(&late.answer, Err(QueryEvaluationError::Argument(refusal))
+                if refusal.contains("more than the result cache's budget")),
+            "{:?}",
+            late.answer
+        );
+        assert!(late.pins.is_empty(), "no pin left: {:?}", late.pins);
+    }
 }
