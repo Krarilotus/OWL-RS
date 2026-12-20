@@ -4228,6 +4228,55 @@ fn replay_known_fault_witness(seed: &str, setting: Setting) {
     );
 }
 
+/// `text` over seed `seed`'s dataset under `setting`, natively within `budget_mib`: the rows
+/// the query gives as written.
+fn replay_case(seed: &str, text: &str, setting: Setting, budget_mib: usize) {
+    let answers = known_fault_case(seed, text, setting, budget_mib);
+    assert!(
+        answers.agree(text),
+        "seed {seed}: natively within {budget_mib} MiB, not the rows as written:\n{}{}",
+        listed_or_error("native", &answers.native),
+        listed_or_error("as written", &answers.as_written)
+    );
+}
+
+/// Seed 710059's smallest form of the planner's fault: a VALUES on the end of one sequence,
+/// two five-step sequences and a short one, under a grouping.
+const SMALLEST_FORM: &str = "SELECT ?a (COUNT(DISTINCT CONCAT(COALESCE(STR(?c), \"-\"), \"/\", COALESCE(STR(?d), \"-\"))) AS ?x0) WHERE { \
+    VALUES ?c { <http://example.com/e5> <http://example.com/e0> } \
+    <http://example.com/e4> <http://example.com/p0>/(<http://example.com/p3>?|<http://example.com/p1>) ?d . \
+    ?a <http://example.com/p0>/<http://example.com/p3>?/<http://example.com/p1>/<http://example.com/p2>?/<http://example.com/p0> ?c . \
+    <http://example.com/e2> <http://example.com/p0>/<http://example.com/p3>?/<http://example.com/p1>/<http://example.com/p2>?/<http://example.com/p0> ?d . } GROUP BY ?a";
+
+/// Spec (SPARQL 1.1 §9.3, §18.5): the smallest form answers natively, within the
+/// differential's budget, what it answers as written; its sequences' patterns are joined
+/// along the paths that link them, not as one cross product.
+#[test]
+fn the_smallest_form_of_linked_sequences_answers_as_written() {
+    replay_case("710059", SMALLEST_FORM, Setting::SameAs, BUDGET_MIB);
+}
+
+/// Spec (blank nodes are join keys): the distinct ends of one sequence from a constant, beside
+/// a VALUES it doesn't share, are the 3 rows as written (10 when the inner nodes were dropped).
+#[test]
+fn one_constant_sequence_beside_values_keeps_its_distinct_ends() {
+    let text = "SELECT DISTINCT ?d WHERE { VALUES ?c { <http://example.com/e5> <http://example.com/e0> } \
+        <http://example.com/e2> <http://example.com/p0>/<http://example.com/p3>?/<http://example.com/p1>/<http://example.com/p2>?/<http://example.com/p0> ?d . }";
+    replay_case("710059", text, Setting::SameAs, BUDGET_MIB);
+    let answers = known_fault_case("710059", text, Setting::SameAs, BUDGET_MIB);
+    assert_eq!(answers.as_written.as_ref().map(Vec::len), Ok(3));
+}
+
+/// Spec (SPARQL 1.1 §9.3): seed 35's two five-step sequences over computed spatial
+/// relations, one to a constant: natively within 64 MiB the 22,011 rows as written.
+#[test]
+fn two_spatial_sequences_answer_as_written_within_64_mib() {
+    let text = "SELECT * WHERE { \
+        ?b <http://www.opengis.net/ont/geosparql#sfWithin>/<http://example.com/p3>?/<http://www.opengis.net/ont/geosparql#sfContains>/<http://example.com/p2>?/<http://www.opengis.net/ont/geosparql#sfWithin> <http://example.com/e4> . \
+        ?z <http://www.opengis.net/ont/geosparql#sfWithin>/<http://example.com/p3>?/<http://www.opengis.net/ont/geosparql#sfContains>/<http://example.com/p2>?/<http://www.opengis.net/ont/geosparql#sfWithin> ?d }";
+    replay_case("35", text, Setting::Spatial, 64);
+}
+
 /// Known open fault: witness 35, see `replay_known_fault_witness`.
 #[test]
 #[ignore = "known open fault: scripts/lib/known-faults.tsv"]

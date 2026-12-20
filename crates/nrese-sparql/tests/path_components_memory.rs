@@ -1,0 +1,256 @@
+//! A group whose triple patterns only paths link is joined along those paths, never as one
+//! cross product of its patterns: the planner keeps each set of patterns that share a term
+//! apart where a path links them, and the joins take a connected part first.
+use std::collections::BTreeSet;
+
+use nrese_engine::Engine;
+use nrese_exec::Envelope;
+use nrese_rdf::{GraphName, Literal, NamedNode, Quad, Term};
+use nrese_sparql::{QueryOptions, QueryResults, Resources, evaluate_query, plan_query};
+use nrese_sparql_syntax::algebra::GraphPattern;
+use nrese_sparql_syntax::visit::Node;
+use nrese_sparql_syntax::{Query, SparqlParser};
+
+const EX: &str = "http://example.org/";
+const GEO: &str = "http://www.opengis.net/ont/geosparql#";
+
+fn iri(local: &str) -> NamedNode {
+    NamedNode::new_unchecked(format!("{EX}{local}"))
+}
+
+fn engine(quads: impl IntoIterator<Item = Quad>) -> Engine {
+    let engine = Engine::new(Default::default()).unwrap();
+    let mut tx = engine.transaction();
+    for quad in quads {
+        tx.insert(quad.as_ref());
+    }
+    tx.commit().unwrap();
+    engine
+}
+
+fn quad(s: &str, p: &str, o: impl Into<Term>, g: &GraphName) -> Quad {
+    Quad::new(iri(s), iri(p), o, g.clone())
+}
+
+fn parse(text: &str) -> Query {
+    SparqlParser::new()
+        .parse_query(&format!("PREFIX ex: <{EX}> PREFIX geo: <{GEO}> {text}"))
+        .unwrap()
+}
+
+/// Each solution of `text` as its `vars`' values joined by spaces: natively under `budget`
+/// bytes (`None`: unbounded), or as written. Prints a refusal's message before failing.
+fn rows(
+    engine: &Engine,
+    text: &str,
+    vars: &[&str],
+    budget: Option<usize>,
+    as_written: bool,
+) -> BTreeSet<String> {
+    let options = QueryOptions {
+        resources: Resources {
+            memory: Envelope::new(budget, None),
+            ..Default::default()
+        },
+        as_written,
+        ..Default::default()
+    };
+    let refused = |e: &dyn std::fmt::Display| -> String {
+        println!("REFUSAL: {e}");
+        panic!("refused: {e}")
+    };
+    match evaluate_query(&engine.snapshot(), &parse(text), &options) {
+        Ok(QueryResults::Solutions(solutions)) => solutions
+            .map(|s| {
+                let s = s.unwrap_or_else(|e| panic!("{}", refused(&e)));
+                vars.iter()
+                    .map(|v| s.get(*v).map(ToString::to_string).unwrap_or_default())
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            })
+            .collect(),
+        Ok(_) => panic!("SELECT returns solutions"),
+        Err(e) => panic!("{}", refused(&e)),
+    }
+}
+
+/// The query's pattern after the planner's `join-groups` rewrite.
+fn lowered(text: &str) -> GraphPattern {
+    let (Query::Select { pattern, .. }
+    | Query::Construct { pattern, .. }
+    | Query::Describe { pattern, .. }
+    | Query::Ask { pattern, .. }) = parse(text);
+    nrese_sparql::plan::rewrite(&pattern)
+}
+
+/// The number of triple patterns of each basic graph pattern of `pattern`, in visiting order.
+fn bgp_sizes(pattern: &GraphPattern) -> Vec<usize> {
+    let mut sizes = Vec::new();
+    pattern.find(&mut |node| {
+        if let Node::Pattern(GraphPattern::Bgp { patterns }) = node {
+            sizes.push(patterns.len());
+        }
+        false
+    });
+    sizes
+}
+
+/// Two roots `a0`, `a1`, each with ten `ex:p` edges to `m`, `ex:q` on to `n`, `ex:r` on to `y`;
+/// and 300,000 `ex:r` statements no root reaches.
+fn chains() -> Engine {
+    let g = GraphName::DefaultGraph;
+    let mut quads = Vec::new();
+    for i in 0..2 {
+        for k in 0..10 {
+            quads.push(quad(&format!("a{i}"), "p", iri(&format!("m{i}_{k}")), &g));
+            quads.push(quad(
+                &format!("m{i}_{k}"),
+                "q",
+                iri(&format!("n{i}_{k}")),
+                &g,
+            ));
+            quads.push(quad(
+                &format!("n{i}_{k}"),
+                "r",
+                iri(&format!("y{i}_{k}")),
+                &g,
+            ));
+        }
+    }
+    for j in 0..300_000 {
+        quads.push(quad(&format!("z{j}"), "r", iri(&format!("w{j}")), &g));
+    }
+    engine(quads)
+}
+
+// Spec: SPARQL 1.1 §18.5 (Join, Union) and §9.3 (sequence paths): each root reaches its own
+// ten `y` along p/q*/r, 20 rows. The sequence's two triple patterns share only the path's
+// inner nodes; evaluated from the VALUES rows inside a UNION branch, they must be joined
+// along the path, not one crossed with the 300,000 `ex:r` statements (8 MiB budget).
+#[test]
+fn a_sequence_in_a_union_branch_after_values_is_joined_along_its_path() {
+    let engine = chains();
+    let got = rows(
+        &engine,
+        "SELECT ?x ?y WHERE { VALUES ?x { ex:a0 ex:a1 } \
+         { ?x ex:p/ex:q*/ex:r ?y } UNION { ?x ex:none ?y } }",
+        &["x", "y"],
+        Some(8 << 20),
+        false,
+    );
+    let expected: BTreeSet<String> = (0..2)
+        .flat_map(|i| {
+            (0..10).map(move |k| format!("{} {}", iri(&format!("a{i}")), iri(&format!("y{i}_{k}"))))
+        })
+        .collect();
+    assert_eq!(got, expected);
+}
+
+/// 5,000 points and 50 squares that each cover all of them, with geometries; `r0` is
+/// `ex:near` to `o1`, which alone has `ex:tag "rare"`. No `geo:sfWithin` is stated: every
+/// such relation is computed from the geometries.
+fn regions() -> Engine {
+    let g = GraphName::DefaultGraph;
+    let wkt = |text: String| {
+        Literal::new_typed_literal(text, NamedNode::new_unchecked(format!("{GEO}wktLiteral")))
+    };
+    let as_wkt = NamedNode::new_unchecked(format!("{GEO}asWKT"));
+    let mut quads = Vec::new();
+    for i in 0..5_000 {
+        let (x, y) = (i % 100, i / 100);
+        let point = wkt(format!("POINT({}.5 {}.5)", x % 10, y % 10));
+        quads.push(Quad::new(
+            iri(&format!("pt{i}")),
+            as_wkt.clone(),
+            point,
+            g.clone(),
+        ));
+    }
+    for j in 0..50 {
+        let square = wkt("POLYGON((0 0, 10 0, 10 10, 0 10, 0 0))".to_owned());
+        quads.push(Quad::new(
+            iri(&format!("r{j}")),
+            as_wkt.clone(),
+            square,
+            g.clone(),
+        ));
+    }
+    quads.push(quad("r0", "near", iri("o1"), &g));
+    quads.push(quad("o1", "tag", Literal::new_simple_literal("rare"), &g));
+    engine(quads)
+}
+
+// Spec: GeoSPARQL 1.1 §9.4 (computed sfWithin) with SPARQL §9.3: what is within the regions
+// near the one tagged "rare" is what lies in `r0`. The computed relation's statement count
+// says nothing (none is stated), while it relates every point to every square, 250,000
+// pairs: the join must start from the tagged node, not from the relation, and answer
+// within 4 MiB the rows the query gives as written.
+#[test]
+fn a_computed_spatial_relation_is_not_taken_as_a_cheap_start() {
+    let engine = regions();
+    let text = "SELECT ?pt ?region WHERE { ?other ex:tag \"rare\" . \
+                ?region ex:near* ?other . ?pt geo:sfWithin ?region }";
+    let expected = rows(&engine, text, &["pt", "region"], None, true);
+    assert!(
+        expected.len() >= 5_000,
+        "every point lies in r0: {}",
+        expected.len()
+    );
+    let got = rows(&engine, text, &["pt", "region"], Some(4 << 20), false);
+    assert_eq!(got, expected);
+}
+
+// Spec: the planner keeps a group's triple patterns in one basic graph pattern unless a
+// path links them (the narrowed split): two patterns that share no term and no path, seeded
+// by a VALUES of both their variables, stay one pattern of two.
+#[test]
+fn a_path_free_group_with_two_parts_stays_one_pattern() {
+    let pattern =
+        lowered("SELECT * WHERE { VALUES (?x ?y) { (ex:x1 ex:y1) } ?x ex:p ?a . ?y ex:q ?b }");
+    assert_eq!(bgp_sizes(&pattern), vec![2], "{pattern}");
+}
+
+// Spec: inside `GRAPH ?g` every pattern shares ?g, so the planner doesn't split the group;
+// SPARQL 1.1 §18.5: the answer joins on ?g, each graph's chain on its own graph.
+#[test]
+fn a_graph_variable_scope_is_not_split_and_joins_on_its_graph() {
+    let text = "SELECT ?g ?x ?y WHERE { GRAPH ?g { ?x ex:p/ex:q*/ex:r ?y } }";
+    assert_eq!(bgp_sizes(&lowered(text)), vec![2], "{}", lowered(text));
+    let (g1, g2) = (
+        GraphName::NamedNode(iri("g1")),
+        GraphName::NamedNode(iri("g2")),
+    );
+    let engine = engine([
+        quad("a", "p", iri("m1"), &g1),
+        quad("n1", "r", iri("y1"), &g1),
+        quad("m1", "q", iri("n1"), &g1),
+        quad("a", "p", iri("m2"), &g2),
+        quad("n2", "r", iri("y2"), &g2),
+        quad("m2", "q", iri("n2"), &g2),
+    ]);
+    let got = rows(&engine, text, &["g", "x", "y"], None, false);
+    let expected: BTreeSet<String> = [("g1", "y1"), ("g2", "y2")]
+        .iter()
+        .map(|(g, y)| format!("{} {} {}", iri(g), iri("a"), iri(y)))
+        .collect();
+    assert_eq!(got, expected);
+}
+
+// Spec: a group with a Jena text search runs as written (its argument lists are read in
+// place), so the planner's `join-groups` rewrite doesn't touch it, path or not.
+#[test]
+fn a_jena_search_group_is_left_whole() {
+    let query = SparqlParser::new()
+        .parse_query(&format!(
+            "PREFIX ex: <{EX}> PREFIX text: <http://jena.apache.org/text#> \
+             SELECT * WHERE {{ ?s text:query (ex:label \"x\") . ?s ex:p/ex:q*/ex:r ?y }}"
+        ))
+        .unwrap();
+    let engine = engine([]);
+    let planned = plan_query(&engine.snapshot(), &query, &QueryOptions::default()).unwrap();
+    assert!(
+        !planned.rewrites.contains(&"join-groups"),
+        "{:?}",
+        planned.rewrites
+    );
+}
