@@ -3419,7 +3419,8 @@ enum Verdict {
     Agree,
     /// The planner's known fault: native was refused for memory, the other two answered alike,
     /// and native's plan joins a group's triple patterns as one cross product that the
-    /// group's paths link (the shape, as text). Native has no rows here, so none is excused.
+    /// group's paths link, where the planner leaves the group merged ([`chain_cross_product`];
+    /// the shape, as text). Native has no rows here, so none is excused.
     Known(String),
     Disagree,
 }
@@ -3472,11 +3473,22 @@ fn recheck_outcome(again: &Answers, text: &str) -> Recheck {
 
 /// The first `bgp` in `steps` whose triple patterns fall in two or more groups sharing no
 /// name (`?x`, `_:x`), two of which a `path` beside it (under its parent, or under the
-/// filter's parent where the parent is its filter) links: as text.
+/// filter's parent where the parent is its filter) links: as text. Only a `bgp` the planner
+/// leaves merged counts: under `GRAPH ?var`, with a triple term, or in a join with an
+/// `ORDER BY` inside.
 fn chain_cross_product(steps: &[PlannedStep]) -> Option<String> {
     let parent = |i: usize| (0..i).rev().find(|&p| steps[p].depth < steps[i].depth);
     let children = |i: Option<usize>| i.map_or(vec![], |i| plan_children(steps, i));
-    for i in (0..steps.len()).filter(|&i| steps[i].operator == "bgp") {
+    let below =
+        |p: usize| (p + 1..steps.len()).take_while(move |&s| steps[s].depth > steps[p].depth);
+    let merged = |i: usize| {
+        let mut ancestors = std::iter::successors(parent(i), |&p| parent(p));
+        let join = ancestors.clone().find(|&p| steps[p].operator == "join");
+        ancestors.any(|p| steps[p].operator == "graph" && steps[p].detail.starts_with('?'))
+            || below(i).any(|s| steps[s].detail.contains("<<"))
+            || join.is_some_and(|j| below(j).any(|s| steps[s].operator == "order"))
+    };
+    for i in (0..steps.len()).filter(|&i| steps[i].operator == "bgp" && merged(i)) {
         let scans: Vec<BTreeSet<&str>> = (plan_children(steps, i).iter())
             .map(|&s| plan_names(&steps[s].detail))
             .collect();
