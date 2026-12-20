@@ -487,7 +487,11 @@ fn a_set_join_keeps_its_join_keys_in_any_order() {
 /// SELECT `query` over an empty store with federation off: the number of its rows, or the
 /// error that failed it.
 fn outcome(query: &str) -> Result<usize, String> {
-    let engine = Engine::new(Default::default()).unwrap();
+    outcome_in(&Engine::new(Default::default()).unwrap(), query)
+}
+
+/// [`outcome`] over `engine`.
+fn outcome_in(engine: &Engine, query: &str) -> Result<usize, String> {
     let parsed = SparqlParser::new().parse_query(query).unwrap();
     let options = QueryOptions::default();
     assert!(options.services.is_none(), "setup: federation is on");
@@ -508,7 +512,12 @@ fn service_subquery(silent: &str) -> String {
 
 /// Asserts that `query` fails with the SERVICE call's error.
 fn fails_at_the_service(query: &str) {
-    match outcome(query) {
+    fails_at_the_service_in(&Engine::new(Default::default()).unwrap(), query);
+}
+
+/// [`fails_at_the_service`] over `engine`.
+fn fails_at_the_service_in(engine: &Engine, query: &str) {
+    match outcome_in(engine, query) {
         Err(e) => assert!(e.contains("SERVICE"), "{e}"),
         Ok(rows) => panic!("answered {rows} rows without the endpoint: {query}"),
     }
@@ -600,4 +609,47 @@ fn a_sequence_path_selects_before_an_unrelated_path() {
         Some(BUDGET),
     );
     assert_eq!(got, vec![vec![iri("a").to_string(), iri("za").to_string()]]);
+}
+
+// Spec: SPARQL 1.1 Federated Query §4 and §18.5, as above: the subquery names its endpoint
+// itself (VALUES ?e), so it calls it whatever rows the outer join has; federation is off, so
+// the query fails. With SILENT the failed call is one empty solution, and the outer VALUES
+// share no row: no rows.
+#[test]
+fn a_subquery_that_names_its_endpoint_calls_it_beside_values_that_share_no_row() {
+    let query = |silent| {
+        format!(
+            "SELECT ?x ?y WHERE {{ VALUES ?x {{ 1 }} {{ SELECT ?y WHERE {{ \
+             VALUES ?e {{ <urn:endpoint> }} SERVICE {silent}?e {{ ?y <urn:p> <urn:o> }} }} }} \
+             VALUES ?x {{ 2 }} }}"
+        )
+    };
+    assert_eq!(outcome(&query("SILENT ")), Ok(0), "SILENT: no rows");
+    fails_at_the_service(&query(""));
+}
+
+// Spec: SPARQL 1.1 §18.6 (EXISTS is evaluated for each solution of the pattern it filters)
+// and Federated Query §4. Over `ex:a ex:p ex:b` and `ex:c ex:p ex:d`, the group's own row
+// (?y = ex:d) meets ex:c's path pair, so its FILTER EXISTS runs for it and calls the
+// endpoint, which federation being off can't reach: the query fails. With SILENT the EXISTS
+// holds, and ?x = ex:c meets VALUES ?x { ex:a } in no row.
+#[test]
+fn a_filter_exists_service_in_a_group_is_called_for_the_groups_own_rows() {
+    let engine = store([
+        ("a".to_owned(), "p", "b".to_owned()),
+        ("c".to_owned(), "p", "d".to_owned()),
+    ]);
+    let query = |silent| {
+        format!(
+            "PREFIX ex: <{EX}> SELECT ?x ?y WHERE {{ VALUES ?x {{ UNDEF }} ?x ex:p+ ?y . \
+             {{ VALUES ?y {{ ex:d }} FILTER EXISTS {{ SERVICE {silent}<urn:endpoint> \
+             {{ ?z ex:q ex:o }} }} }} VALUES ?x {{ ex:a }} }}"
+        )
+    };
+    assert_eq!(
+        outcome_in(&engine, &query("SILENT ")),
+        Ok(0),
+        "SILENT: no rows"
+    );
+    fails_at_the_service_in(&engine, &query(""));
 }
