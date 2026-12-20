@@ -552,28 +552,25 @@ pub(crate) struct Computing<'c> {
     key: Key,
     flight: Arc<Flight>,
     finished: bool,
-    /// The entry [`Computing::wants`] last weighed: what a pin it refused would take.
-    weighed: std::cell::Cell<usize>,
 }
 
 impl Computing<'_> {
-    /// Whether a part of `bytes` that took `cost` to compute is wanted, weighed as its entry:
-    /// pinned, if it fits the whole cache; else if the cache would admit it, or a query waits
-    /// for it and it fits the cache's share of one part (past it, each computes its own).
+    /// Whether a part of `bytes` that took `cost` to compute is wanted: always, if pinned
+    /// (`store` weighs the copy and refuses a pin that doesn't fit); else weighed as its
+    /// entry, if the cache would admit it, or a query waits for it and it fits the cache's
+    /// share of one part (past it, each computes its own).
     pub(crate) fn wants(&self, bytes: usize, cost: Duration) -> bool {
-        let bytes = self.key.entry(bytes);
-        self.weighed.set(bytes);
         if self.cache.state().pinned(&self.key.part) {
-            return bytes <= self.cache.capacity;
+            return true;
         }
+        let bytes = self.key.entry(bytes);
         let waited = self.flight.waiters.load(Ordering::Acquire) > 0;
         (waited && bytes <= self.cache.capacity / 4) || self.cache.worth(bytes, cost, MIN_COST)
     }
 
     /// Hands `part` (if it was computed and wanted) to the waiters and offers it to the
     /// cache; a part not handed over counts as refused. An error if the part is pinned but
-    /// doesn't fit in the budget beside the other pinned ones, or wasn't made because it
-    /// can't fit in the whole cache ([`Computing::wants`]).
+    /// doesn't fit in the budget beside the other pinned ones.
     pub(crate) fn finish(mut self, part: Option<Part>, cost: Duration) -> Result<(), String> {
         self.finished = true;
         let key = &self.key;
@@ -581,14 +578,8 @@ impl Computing<'_> {
         let stored = match &part {
             Some(part) => self.cache.store(key, Payload::Part(Arc::clone(part)), cost),
             None => {
-                let mut state = self.cache.state();
-                let weighed = self.weighed.get();
-                if weighed > self.cache.capacity && state.pinned(&key.part) {
-                    Err(self.cache.refuse_pin(&mut state, key, weighed))
-                } else {
-                    self.cache.rejected.fetch_add(1, Ordering::Relaxed);
-                    Ok(())
-                }
+                self.cache.rejected.fetch_add(1, Ordering::Relaxed);
+                Ok(())
             }
         };
         self.cache.land(key, &self.flight, part);
@@ -741,7 +732,6 @@ impl ResultCache {
                 key: key.clone(),
                 flight,
                 finished: false,
-                weighed: std::cell::Cell::new(0),
             })
         };
         if let Some(flight) = state.flights.get(key) {
