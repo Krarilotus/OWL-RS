@@ -45,10 +45,15 @@ fn tree(t: usize) -> Vec<Triple> {
 }
 
 fn data() -> Engine {
+    data_of(TREES)
+}
+
+/// Graph `ex:g` of `trees` trees ([`tree`]).
+fn data_of(trees: usize) -> Engine {
     let engine = Engine::new(Default::default()).unwrap();
     let graph = GraphName::NamedNode(iri("g"));
     let mut tx = engine.transaction();
-    for t in 0..TREES {
+    for t in 0..trees {
         for triple in tree(t) {
             let quad: Quad = triple.in_graph(graph.clone());
             tx.insert(quad.as_ref());
@@ -61,13 +66,18 @@ fn data() -> Engine {
 /// Runs `where_body` inside `GRAPH ex:g` as the brief's CONSTRUCT under [`BUDGET`]. Prints
 /// a refusal's message (the rows it asked for) before failing on it.
 fn construct(engine: &Engine, where_body: &str) -> BTreeSet<Triple> {
+    construct_within(engine, where_body, BUDGET)
+}
+
+/// [`construct`] under a budget of `budget` bytes.
+fn construct_within(engine: &Engine, where_body: &str, budget: usize) -> BTreeSet<Triple> {
     let text = format!(
         "PREFIX ex: <{EX}> CONSTRUCT {{ ?s ?p ?o }} WHERE {{ GRAPH ex:g {{ {where_body} }} }}"
     );
     let query = SparqlParser::new().parse_query(&text).unwrap();
     let options = QueryOptions {
         resources: Resources {
-            memory: Envelope::new(Some(BUDGET), None),
+            memory: Envelope::new(Some(budget), None),
             ..Default::default()
         },
         ..Default::default()
@@ -163,6 +173,50 @@ fn construct_over_a_hundred_roots_with_optional_answers_within_its_reach() {
     );
     assert_eq!(got.len(), 1000, "100 roots reach 10 triples each");
     assert_eq!(got, reached(100));
+}
+
+/// The server's default query budget, 4 GiB (`nrese-server`'s `DEFAULT_QUERY_MEMORY_BYTES`,
+/// which this crate can't name).
+const DEFAULT_BUDGET: usize = 4 << 30;
+/// Trees for the whole shape at the default budget: 70,000 trees, 700,000 triples. 100
+/// roots times the graph is 70,000,000 rows of 4 columns, over the 67,108,864 that 4 GiB
+/// holds at 64 bytes a row.
+const WIDE_TREES: usize = 70_000;
+
+// Spec: as for T1, on a graph of 700,000 triples under the server's default budget: the
+// written query with 100 roots answers their 1,000 triples.
+#[test]
+fn construct_over_a_hundred_roots_answers_under_the_default_budget() {
+    let engine = data_of(WIDE_TREES);
+    let got = construct_within(
+        &engine,
+        &format!(
+            "VALUES ?root {{ {} }} ?root (ex:any|!ex:any)* ?s . ?s ?p ?o .",
+            values(100)
+        ),
+        DEFAULT_BUDGET,
+    );
+    assert_eq!(got.len(), 1000, "100 roots reach 10 triples each");
+    for named in [
+        Triple::new(iri("r3"), iri("child"), iri("r3c1")),
+        Triple::new(iri("r99c0"), iri("child"), iri("r99c0g0")),
+    ] {
+        assert!(got.contains(&named), "missing {named:?}");
+    }
+    assert_eq!(got, reached(100));
+}
+
+// Spec: as above with one root: its 10 triples. One root times the graph fits the default
+// budget, so this guards the answer before and after a change of join order.
+#[test]
+fn construct_over_one_root_answers_under_the_default_budget() {
+    let engine = data_of(WIDE_TREES);
+    let got = construct_within(
+        &engine,
+        "VALUES ?root { ex:r0 } ?root (ex:any|!ex:any)* ?s . ?s ?p ?o .",
+        DEFAULT_BUDGET,
+    );
+    assert_eq!(got, reached(1));
 }
 
 /// A small default graph for the join-order guards: `ex:x{i} ex:p ex:y{i}`,
