@@ -81,8 +81,9 @@ impl Context<'_> {
 
     /// The join of `rows` with the `waiting` inputs (indices into `inputs`, in written order),
     /// each joined by `step` in the order [`next_input`] picks: written order where `fixed`
-    /// ([`Self::fixed`]). Every fold of a join's inputs goes through here (`join_inputs`,
-    /// `eval_from`, `eval_set`), so the order has one rule.
+    /// ([`Self::fixed`]), or where an input calls an endpoint without `SILENT` (rows another
+    /// order empties first could leave the call unmade). Every fold of a join's inputs goes
+    /// through here (`join_inputs`, `eval_from`, `eval_set`), so the order has one rule.
     pub(super) fn fold_inputs(
         &self,
         mut rows: Solutions,
@@ -91,6 +92,7 @@ impl Context<'_> {
         fixed: bool,
         mut step: impl FnMut(Solutions, &GraphPattern) -> NativeResult<Solutions>,
     ) -> NativeResult<Solutions> {
+        let fixed = fixed || inputs.iter().any(|i| calls_required_service(i, true));
         while !waiting.is_empty() {
             let next = waiting.remove(next_input(&rows, inputs, &waiting, fixed));
             rows = step(rows, &inputs[next])?;
@@ -121,15 +123,18 @@ fn ordered(pattern: &GraphPattern) -> bool {
     }
 }
 
-/// Whether `pattern` calls a named endpoint without `SILENT` anywhere (its subqueries, and the
-/// `EXISTS` of its expressions, included): the call's failure fails the query.
-fn calls_required_service(pattern: &GraphPattern) -> bool {
+/// Whether `pattern` calls an endpoint without `SILENT` anywhere (its subqueries, and the
+/// `EXISTS` of its expressions, included), a named one or, with `variable`, one a variable
+/// names too: the call's failure fails the query.
+fn calls_required_service(pattern: &GraphPattern, variable: bool) -> bool {
     let found = pattern.find_local(|node| match node {
         Node::Pattern(GraphPattern::Service {
-            name: name @ NamedNodePattern::NamedNode(_),
+            name,
             silent: false,
             ..
-        }) => (!super::vectors::is_search(name)).then_some(()),
+        }) if variable || matches!(name, NamedNodePattern::NamedNode(_)) => {
+            (!super::vectors::is_search(name)).then_some(())
+        }
         _ => None,
     });
     found.is_some()
@@ -260,8 +265,9 @@ impl Context<'_> {
             return self.eval(pattern);
         }
         if seed.table.is_empty() {
-            // Joined to no rows, `pattern` adds none, but a required call in it is made.
-            if calls_required_service(pattern) {
+            // Joined to no rows, `pattern` adds none, but a call to a named endpoint in it is
+            // made.
+            if calls_required_service(pattern, false) {
                 return self.join_alone(seed, pattern);
             }
             let mut vars = seed.vars.clone();
