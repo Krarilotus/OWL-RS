@@ -200,6 +200,62 @@ fn a_computed_spatial_relation_is_not_taken_as_a_cheap_start() {
     assert_eq!(got, expected);
 }
 
+// Spec: GeoSPARQL 1.1 §9.4 with SPARQL 1.1 §18.5 (Join, LeftJoin): `?c geo:sfContains ?c`
+// relates a feature to itself only. Probed from rows an OPTIONAL left without ?c, it must
+// give the rows as written (each square with itself), never ?c bound to the contained
+// square of a pair of two different squares.
+#[test]
+fn a_spatial_relation_of_one_variable_with_itself_keeps_it_one_feature() {
+    let g = GraphName::DefaultGraph;
+    let wkt = |text: &str| {
+        Literal::new_typed_literal(text, NamedNode::new_unchecked(format!("{GEO}wktLiteral")))
+    };
+    let as_wkt = NamedNode::new_unchecked(format!("{GEO}asWKT"));
+    let engine = engine([
+        Quad::new(
+            iri("s0"),
+            as_wkt.clone(),
+            wkt("POLYGON((0 0, 10 0, 10 10, 0 10, 0 0))"),
+            g.clone(),
+        ),
+        Quad::new(
+            iri("s1"),
+            as_wkt.clone(),
+            wkt("POLYGON((1 1, 4 1, 4 4, 1 4, 1 1))"),
+            g.clone(),
+        ),
+        quad("x", "p", iri("y"), &g),
+    ]);
+    let text = "SELECT * WHERE { ?a ex:p ?b . OPTIONAL { ?c ex:self ?c } \
+                { ?c geo:sfContains ?c . ?a ex:p ?b } UNION { ?a ex:none ?b } }";
+    let bag = |as_written: bool| {
+        let options = QueryOptions {
+            as_written,
+            ..Default::default()
+        };
+        let Ok(QueryResults::Solutions(solutions)) =
+            evaluate_query(&engine.snapshot(), &parse(text), &options)
+        else {
+            panic!("SELECT returns solutions");
+        };
+        let mut rows: Vec<String> = solutions
+            .map(|s| {
+                let s = s.unwrap();
+                ["a", "b", "c"]
+                    .iter()
+                    .map(|v| s.get(*v).map(ToString::to_string).unwrap_or_default())
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            })
+            .collect();
+        rows.sort();
+        rows
+    };
+    let expected = bag(true);
+    assert_eq!(expected.len(), 2, "each square with itself: {expected:?}");
+    assert_eq!(bag(false), expected);
+}
+
 // Spec: the planner keeps a group's triple patterns in one basic graph pattern unless a
 // path links them (the narrowed split): two patterns that share no term and no path, seeded
 // by a VALUES of both their variables, stay one pattern of two.
