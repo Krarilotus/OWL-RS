@@ -266,9 +266,10 @@ impl Context<'_> {
         }
         if seed.table.is_empty() {
             // Joined to no rows, `pattern` adds none, but a call to a named endpoint in it is
-            // made.
+            // made, for its error alone: the columns are the ones below.
             if calls_required_service(pattern, false) {
-                return self.join_alone(seed, pattern);
+                let alone = self.eval(pattern)?;
+                self.consumed(alone);
             }
             let mut vars = seed.vars.clone();
             bound_variables(pattern, &mut vars);
