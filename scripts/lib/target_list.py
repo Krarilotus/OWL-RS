@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""A target list's grammar (scripts/lib/fuzz-targets.txt, scripts/lib/explorer-targets.txt): the one parser,
+"""A target list's grammar (scripts/lib/fuzz-targets.txt, scripts/lib/explorer-targets.txt,
+scripts/lib/source-scans.txt): the one parser,
 with one set of refusals, that every reader uses: the suite's contract, scripts/check.sh (push and quick),
 scripts/fuzz-campaign.sh and scripts/seed-sweep.py. A list it refuses, or can't read, runs nothing anywhere.
 Every reader assumes a checkout nothing else edits while it runs, and an output directory of its own; it reads

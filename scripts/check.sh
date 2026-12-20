@@ -20,7 +20,9 @@
 #                                  seeds; the lock check; each of them and their dependents
 #                                  compiled alone (crates_alone); nrese-exec's unsafe code under Miri
 #                                  and its doc tests when it changed (scripts/miri.sh); the
-#                                  suite contracts the files reach, by what each declares it
+#                                  tests that read files outside their crate, always
+#                                  (scripts/lib/source-scans.txt: source_scans); the suite
+#                                  contracts the files reach, by what each declares it
 #                                  reads (benches/suite/tests/contracts.py), the crate scan its
 #                                  own step; cargo-deny's licences, bans and sources where a
 #                                  lockfile, a manifest or deny.toml changed (deny_steps). By
@@ -39,7 +41,8 @@
 #                                  clippy on them; their unit tests and probes (their `it` binary's
 #                                  probes:: module); the generated-views drift tests, always; one
 #                                  seed of their random tests (push's first); the state explorer's
-#                                  targets (scripts/lib/explorer-targets.txt); the guards that need
+#                                  targets (scripts/lib/explorer-targets.txt); push's source scans,
+#                                  always; the guards that need
 #                                  no build; the suite contracts by push's rule; cargo-deny's
 #                                  licences, bans and sources where a lockfile, a manifest or
 #                                  deny.toml changed, as push has them. Its pass is its own tier's (scripts/lib/gate-key.sh):
@@ -572,6 +575,19 @@ explorer_crates() {
   return 0
 }
 
+# The tests that read files outside their own crate (scripts/lib/source-scans.txt), every one on every run,
+# whatever crates changed: the crate selection follows a crate's own files and what it depends on, never what its
+# tests read (20 Dec 2026: a store change broke nrese-engine's scan of the store's sources, and the store's push
+# tier ran no engine test). All of them cost a minute at most (the list's header). A list refused or unreadable
+# fails the step.
+source_scans() {
+  if snapshot_of scripts/lib/source-scans.txt; then
+    step "source scans" listed_targets "source scans" scripts/lib/source-scans.txt "$snapshot" ""
+  else
+    step "source scans" false
+  fi
+}
+
 # The given crates with probes: a `probes` module in their `it` test binary (tests/it/probes/ or
 # tests/it/probes.rs), where a reviewer's probe that found a fault is filed as the crate's test. A
 # crate at any depth under crates/, as crates_of finds them.
@@ -1068,6 +1084,7 @@ case "$mode" in
       step "doc tests (nrese-exec)" "$guarded" test --locked --doc -p nrese-exec
     fi
     if deny_reached "${files[@]}"; then deny_steps; fi
+    source_scans
     side_steps "${files[@]}"
     ;;
   quick)
@@ -1114,6 +1131,7 @@ case "$mode" in
       step "crates alone" crates_alone "${changed[@]}"
     fi
     if deny_reached "${files[@]}"; then deny_steps; fi
+    source_scans
     guards "${files[@]}"
     mapfile -t reached < <(printf '%s\n' "${files[@]}" | reached_contracts)
     suite_contracts "${reached[@]}"

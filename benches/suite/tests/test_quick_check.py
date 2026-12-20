@@ -199,6 +199,8 @@ STUBS = {
     "scripts/lib/fuzz-targets.txt": "alpha:lib:random\nbeta:lib:random\n",
     "scripts/lib/gate-tools.txt": "cargo-deny 0.20.2\n",
     "scripts/lib/explorer-targets.txt": "# a listed explorer\nbeta:lib:explore::\n",
+    # No source scan, but in the tests that write one (check.sh source_scans).
+    "scripts/lib/source-scans.txt": "# none\n",
     "benches/suite/tests/isolation.py": 'import os\nopen(os.environ["CALLS"], "a").write("suite\\n")\n',
     # Contracts the tier selects by what they read (benches/suite/tests/contracts.py, copied in as it
     # is): the gate's scripts and hooks, one by its own file, and the crate scan, which a crate's
@@ -275,9 +277,9 @@ class QuickTier(unittest.TestCase):
         # alpha's unit tests; its it binary's probes:: module; nrese-server's generated views; one
         # seed of alpha's random tests; beta's explorer target; the lock files and the test-only features,
         # though no Cargo file changed, and alpha compiled on its own, as push has them (the checklist's one
-        # command, 22 Nov 2026: push's steps that run no test); the crate scan, which alpha's source
-        # reaches (push's selection, contracts.py). Not beta's tests or beta alone, the W3C data, Miri,
-        # the other suite contracts (none reads it).
+        # command, 22 Nov 2026: push's steps that run no test); the source scans (none listed here); the
+        # crate scan, which alpha's source reaches (push's selection, contracts.py). Not beta's tests or beta
+        # alone, the W3C data, Miri, the other suite contracts (none reads it).
         alone = "guarded check --locked -p alpha --lib --bins --tests"
         fallback = ["guarded clippy --locked -p alpha --all-targets",
                     "guarded test --locked --no-fail-fast -p alpha --lib",
@@ -296,7 +298,7 @@ class QuickTier(unittest.TestCase):
                    "guarded nextest list --locked --message-format json -p beta",
                    "guarded nextest run --locked --no-fail-fast -p beta -E (binary_id(beta) & test(explore::))", alone]
         steps = {"fmt", "message strings", "clippy", "unit tests", "probes", "generated views", "seeds", "explorer",
-                 "locks", "features", "crates alone", "crate scan"}
+                 "locks", "features", "crates alone", "source scans", "crate scan"}
         for has, want in (("", fallback), ("1", nextest)):
             with self.subTest(nextest=bool(has)):
                 code, got, calls, out = self.tier("quick", ALPHA, HAS_NEXTEST=has)
@@ -497,6 +499,44 @@ class QuickTier(unittest.TestCase):
             path.write_text(original, newline="\n")
         self.assertEqual((steps.get("explorer"), bool([c for c in calls if "test(explore::)" in c])), (0, True),
                          f"SPEC the lines found run\n{out}\n{calls}")
+
+    def test_every_run_runs_the_listed_source_scans_whatever_changed(self):
+        # Spec (the orchestrator's rulings of 20 Dec 2026, 12:00 and 12:31): a store change broke nrese-engine's
+        # scan of the store's sources, and the store's push tier ran no engine test. Each line of
+        # scripts/lib/source-scans.txt runs, its own step, in every push and quick run: here beta's test, for a
+        # change to gamma (beta doesn't depend on it), to a document no crate holds, and to alpha (beta's own
+        # dependency: run all the same).
+        path = self.repo / "scripts/lib/source-scans.txt"
+        original = path.read_text()
+        path.write_text("beta:lib:explore::walk\n", newline="\n")
+        try:
+            for mode in ("push", "quick"):
+                for files in (["crates/rdf/gamma/src/lib.rs"], ["docs/a.md"], ALPHA):
+                    for has in ("", "1"):
+                        with self.subTest(mode=mode, files=files, nextest=bool(has)):
+                            code, steps, calls, out = self.tier(mode, files, HAS_NEXTEST=has)
+                            ran = [c for c in calls if "test(explore::walk)" in c or c.endswith("-- explore::walk")]
+                            self.assertEqual((code, steps.get("source scans"), len(ran)), (0, 0, 1),
+                                             f"SPEC every run runs the scans, as a step\n{out}\n{calls}")
+        finally:
+            path.write_text(original, newline="\n")
+
+    def test_a_scan_list_its_parser_refuses_fails_its_step(self):
+        # Spec: a list refused or unreadable fails the step, never a pass that ran none.
+        path = self.repo / "scripts/lib/source-scans.txt"
+        original = path.read_text()
+        for text in (" beta:lib:explore::walk\n", "beta:lib:explore::walk memory_mib=x\n", None):
+            with self.subTest(text=text):
+                if text is None:
+                    path.unlink()
+                else:
+                    path.write_text(text, newline="\n")
+                try:
+                    code, steps, calls, out = self.tier("push", ["docs/a.md"], HAS_NEXTEST="1")
+                finally:
+                    path.write_text(original, newline="\n")
+                self.assertEqual((code, steps.get("source scans", 0) != 0), (1, True), f"SPEC refused\n{out}")
+                self.assertFalse([c for c in calls if "explore::walk" in c], f"SPEC runs nothing\n{calls}")
 
     def test_a_run_that_ends_inside_a_step_leaves_no_copy_of_a_list(self):
         # Spec (2 Dec 2026): the seeds' copy of their list was removed at the step's end, and a run ended
