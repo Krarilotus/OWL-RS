@@ -6,7 +6,7 @@ use std::collections::BTreeSet;
 use nrese_engine::Engine;
 use nrese_exec::Envelope;
 use nrese_rdf::{GraphName, Literal, NamedNode, Quad, Triple};
-use nrese_sparql::{QueryOptions, QueryResults, Resources, evaluate_query};
+use nrese_sparql::{QueryOptions, QueryResults, Resources, evaluate_query, explain_query};
 use nrese_sparql_syntax::SparqlParser;
 
 const EX: &str = "http://example.org/";
@@ -163,4 +163,114 @@ fn construct_over_a_hundred_roots_with_optional_answers_within_its_reach() {
     );
     assert_eq!(got.len(), 1000, "100 roots reach 10 triples each");
     assert_eq!(got, reached(100));
+}
+
+/// A small default graph for the join-order guards: `ex:x{i} ex:p ex:y{i}`,
+/// `ex:y{i} ex:q ex:z{i}` and `ex:x{i} ex:rank i` for i in 1..=3, and three
+/// `ex:u{j} ex:r ex:v{j}` that share nothing with them.
+fn small() -> Engine {
+    let engine = Engine::new(Default::default()).unwrap();
+    let mut tx = engine.transaction();
+    let mut add = |s: String, p: &str, o: nrese_rdf::Term| {
+        let quad = Quad::new(iri(&s), iri(p), o, GraphName::DefaultGraph);
+        tx.insert(quad.as_ref());
+    };
+    for i in 1..=3 {
+        add(format!("x{i}"), "p", iri(&format!("y{i}")).into());
+        add(format!("y{i}"), "q", iri(&format!("z{i}")).into());
+        add(format!("x{i}"), "rank", Literal::from(i as i64).into());
+        add(format!("u{i}"), "r", iri(&format!("v{i}")).into());
+    }
+    tx.commit().unwrap();
+    engine
+}
+
+/// The `?x` of each solution of `query` over [`small`], in the order given.
+fn select_x(engine: &Engine, query: &str) -> Vec<String> {
+    let query = SparqlParser::new()
+        .parse_query(&format!("PREFIX ex: <{EX}> {query}"))
+        .unwrap();
+    match evaluate_query(&engine.snapshot(), &query, &QueryOptions::default()).unwrap() {
+        QueryResults::Solutions(solutions) => solutions
+            .map(|s| {
+                s.unwrap()
+                    .get("x")
+                    .map(ToString::to_string)
+                    .unwrap_or_default()
+            })
+            .collect(),
+        _ => panic!("SELECT returns solutions"),
+    }
+}
+
+// Spec: a join group whose inputs each share a variable with the rows before them keeps
+// its written order (the fix only moves an input that would cross). Checked through
+// EXPLAIN: both paths are followed from bound values, `ex:p` before `ex:q`.
+#[test]
+fn a_connected_join_group_keeps_its_written_order() {
+    let engine = small();
+    let text = format!(
+        "PREFIX ex: <{EX}> SELECT * WHERE {{ VALUES ?x {{ ex:x1 ex:x2 }} ?x ex:p+ ?y . ?y ex:q+ ?z }}"
+    );
+    let query = SparqlParser::new().parse_query(&text).unwrap();
+    let explained = explain_query(&engine.snapshot(), &query, &QueryOptions::default()).unwrap();
+    let paths: Vec<&str> = explained
+        .steps
+        .iter()
+        .filter(|step| step.operator == "path")
+        .map(|step| step.detail.as_str())
+        .collect();
+    println!("path steps: {paths:?}");
+    assert_eq!(explained.rows, 2, "x1 and x2 each reach one ?y and one ?z");
+    assert_eq!(paths.len(), 2, "two path steps: {paths:?}");
+    assert!(
+        paths[0].contains("ex:p") || paths[0].contains("/p>"),
+        "{paths:?}"
+    );
+    assert!(
+        paths[1].contains("ex:q") || paths[1].contains("/q>"),
+        "{paths:?}"
+    );
+    assert!(
+        paths.iter().all(|d| d.contains("bound values")),
+        "{paths:?}"
+    );
+}
+
+// Spec: SPARQL 1.1 §18.5 (Join): a group with an input that shares no variable with any
+// other still answers, as the cross product: 2 values of ?x, each reaching one ?y,
+// times the three `ex:r` statements, 6 solutions.
+#[test]
+fn a_join_group_with_no_connected_input_left_answers_by_cross_product() {
+    let engine = small();
+    let got = select_x(
+        &engine,
+        "SELECT * WHERE { VALUES ?x { ex:x1 ex:x2 } ?u ex:r ?v . ?x ex:p+ ?y }",
+    );
+    assert_eq!(got.len(), 6, "{got:?}");
+    assert_eq!(got.iter().filter(|x| x.ends_with("x1>")).count(), 3);
+}
+
+// Spec: an ORDER BY inside a join group fixes its rows' order (the `ordered` branch keeps the
+// written order). The ordered subquery comes first, then a VALUES that crosses, then a path
+// that would connect: the ?x of the answer follow the subquery's descending rank.
+#[test]
+fn an_order_by_inside_keeps_the_written_order() {
+    let engine = small();
+    let got = select_x(
+        &engine,
+        "SELECT * WHERE { { SELECT ?x WHERE { ?x ex:rank ?r } ORDER BY DESC(?r) } \
+         VALUES ?k { 1 2 } ?x ex:p+ ?y }",
+    );
+    assert_eq!(got.len(), 6, "3 ?x times 2 ?k: {got:?}");
+    let mut runs = got.clone();
+    runs.dedup();
+    let expected: Vec<String> = ["x3", "x2", "x1"]
+        .iter()
+        .map(|x| format!("<{EX}{x}>"))
+        .collect();
+    assert_eq!(
+        runs, expected,
+        "rows grouped in the subquery's order: {got:?}"
+    );
 }
