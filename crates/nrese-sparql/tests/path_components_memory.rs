@@ -1,8 +1,7 @@
-//! A group whose triple patterns only paths link is joined along those paths, never as one
-//! cross product of its patterns: the planner keeps each set of patterns that share a term
-//! apart where a path links them, and the joins take a connected part first.
-use std::collections::BTreeSet;
-
+//! Where a path of a group links two sets of its triple patterns that share no term, the
+//! planner keeps the sets apart and the joins follow the path, taking a connected part first.
+//! Groups the planner leaves whole (no such path; under `GRAPH ?var`; with a triple term or
+//! an ORDER BY inside) and paths that meet only at a node in no pattern are outside this.
 use nrese_engine::Engine;
 use nrese_exec::Envelope;
 use nrese_rdf::{GraphName, Literal, NamedNode, Quad, Term};
@@ -38,15 +37,16 @@ fn parse(text: &str) -> Query {
         .unwrap()
 }
 
-/// Each solution of `text` as its `vars`' values joined by spaces: natively under `budget`
-/// bytes (`None`: unbounded), or as written. Prints a refusal's message before failing.
+/// Each solution of `text` as its `vars`' values joined by spaces, sorted (a bag): natively
+/// under `budget` bytes (`None`: unbounded), or as written. Prints a refusal's message before
+/// failing.
 fn rows(
     engine: &Engine,
     text: &str,
     vars: &[&str],
     budget: Option<usize>,
     as_written: bool,
-) -> BTreeSet<String> {
+) -> Vec<String> {
     let options = QueryOptions {
         resources: Resources {
             memory: Envelope::new(budget, None),
@@ -59,7 +59,7 @@ fn rows(
         println!("REFUSAL: {e}");
         panic!("refused: {e}")
     };
-    match evaluate_query(&engine.snapshot(), &parse(text), &options) {
+    let mut rows: Vec<String> = match evaluate_query(&engine.snapshot(), &parse(text), &options) {
         Ok(QueryResults::Solutions(solutions)) => solutions
             .map(|s| {
                 let s = s.unwrap_or_else(|e| panic!("{}", refused(&e)));
@@ -71,7 +71,9 @@ fn rows(
             .collect(),
         Ok(_) => panic!("SELECT returns solutions"),
         Err(e) => panic!("{}", refused(&e)),
-    }
+    };
+    rows.sort();
+    rows
 }
 
 /// The query's pattern after the planner's `join-groups` rewrite.
@@ -138,11 +140,12 @@ fn a_sequence_in_a_union_branch_after_values_is_joined_along_its_path() {
         Some(8 << 20),
         false,
     );
-    let expected: BTreeSet<String> = (0..2)
+    let mut expected: Vec<String> = (0..2)
         .flat_map(|i| {
             (0..10).map(move |k| format!("{} {}", iri(&format!("a{i}")), iri(&format!("y{i}_{k}"))))
         })
         .collect();
+    expected.sort();
     assert_eq!(got, expected);
 }
 
@@ -285,7 +288,7 @@ fn a_graph_variable_scope_is_not_split_and_joins_on_its_graph() {
         quad("m2", "q", iri("n2"), &g2),
     ]);
     let got = rows(&engine, text, &["g", "x", "y"], None, false);
-    let expected: BTreeSet<String> = [("g1", "y1"), ("g2", "y2")]
+    let expected: Vec<String> = [("g1", "y1"), ("g2", "y2")]
         .iter()
         .map(|(g, y)| format!("{} {} {}", iri(g), iri("a"), iri(y)))
         .collect();
