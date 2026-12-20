@@ -27,7 +27,7 @@ use nrese_exec::{IdTable, UNDEF};
 use nrese_rdf::Variable;
 use nrese_sparql_syntax::algebra::{Expression, GraphPattern};
 use nrese_sparql_syntax::internal;
-use nrese_sparql_syntax::term::{NamedNodePattern, TermPattern};
+use nrese_sparql_syntax::term::{NamedNodePattern, TermPattern, TriplePattern};
 use nrese_sparql_syntax::visit::Node;
 
 use super::exists::mentioned;
@@ -480,18 +480,19 @@ impl Context<'_> {
     }
 
     /// Whether joining `seed` pattern by pattern will probe the index: the seed is small
-    /// against some triple pattern it shares a variable with.
-    fn probes_pay(
-        &self,
-        seed: &Solutions,
-        patterns: &[nrese_sparql_syntax::term::TriplePattern],
-    ) -> bool {
+    /// against some triple pattern it shares a variable with, or it shares one with the
+    /// relation computed from geometries that [`Self::bgp_from`] joins first (whose stated
+    /// count says nothing, [`Self::estimate`]). It joins one first only where the pattern
+    /// holds nothing else; else after the rest.
+    fn probes_pay(&self, seed: &Solutions, patterns: &[TriplePattern]) -> bool {
+        let split = self.spatial_split(patterns);
+        let first = split.filter(|(_, _, rest)| rest.is_empty());
+        let first = first.and_then(|(first, later, _)| first.into_iter().chain(later).next());
         patterns.iter().any(|triple| {
             super::triple_variables(triple)
                 .iter()
                 .any(|v| seed.column(v).is_some())
-                // A computed relation's stated count says nothing ([`Self::estimate`]).
-                && (self.is_spatial(triple)
+                && (first.as_ref() == Some(triple)
                     || self.scan_pattern(triple).is_some_and(|scan| {
                         (seed.table.len() as u64).saturating_mul(PROBE_FACTOR)
                             < self.snapshot.estimate_in(self.model, &scan.quad_pattern())
