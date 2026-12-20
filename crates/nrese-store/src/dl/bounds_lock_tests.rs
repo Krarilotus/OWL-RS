@@ -476,7 +476,7 @@ fn a_compaction_panic_releases_its_owner() {
         })
         .build()
         .unwrap();
-    pool.install(|| compaction.publish(1, Some(&upper)));
+    pool.install(|| compaction.publish(1, 0, Some(&upper)));
     panicked
         .recv_timeout(Duration::from_secs(5))
         .expect("the worker panicked");
@@ -1734,4 +1734,165 @@ fn a_read_waiting_on_a_lazy_upper_build_leaves_at_its_deadline_or_stop() {
     let built = builder.join().unwrap().expect("the builder's answer");
     assert!(built.completeness.expect("a DL claim").complete);
     seam::at(&store.dl().bounds, Point::UpperSnapshot); // the counting hook, unused, goes
+}
+
+/// A rematerialisation under the pipeline's own rules: it changes no stored row, so the
+/// revision stays and only the publication is new, with no U1 recorded on it.
+fn rematerialise_unchanged(store: &StoreService) {
+    let revision = store.current_revision();
+    let program = ReasonerConfig::for_mode(ReasoningMode::Owl2Dl)
+        .materialised_program()
+        .unwrap();
+    store.rematerialise(program).unwrap();
+    assert_eq!(
+        store.current_revision(),
+        revision,
+        "premise: the rematerialisation changes no row"
+    );
+    assert!(
+        PublicationBasis::upper(&store.engine().snapshot()).is_none(),
+        "premise: the new publication has no U1 yet"
+    );
+}
+
+/// Spec: a read that builds U1 for the latest publication leaves it as the root the next
+/// commit changes. After a rematerialisation that changes no row and one read, a commit
+/// whose change U1 can follow takes that change, and U1 after it is U1 built afresh.
+#[test]
+fn a_commit_after_a_read_of_an_unchanged_rematerialisation_takes_the_delta() {
+    let (store, pipeline) = pipeline();
+    rematerialise_unchanged(&store);
+    let _ = view(&store);
+    let read = PublicationBasis::upper(&store.engine().snapshot()).expect("the read's U1");
+    assert_eq!(read.last, "read", "premise: the read built U1 afresh");
+    update(&pipeline, "PREFIX : <urn:test:> INSERT DATA { :a0 a :F }");
+    let committed = PublicationBasis::upper(&store.engine().snapshot()).expect("the commit's U1");
+    assert_eq!(committed.last, "delta", "how the commit changed U1");
+    assert_eq!(
+        committed.compiled, read.compiled,
+        "the compilation the read built"
+    );
+    assert_eq!(
+        canonical(&upper_facts(&store, false).unwrap()),
+        canonical(&upper_facts(&store, true).unwrap()),
+        "U1 after the commit against U1 afresh"
+    );
+}
+
+/// Spec: a commit's change of U1 is applied only to the U1 it was computed from. Where the
+/// bounds hold another compilation of the same revision by the time the commit installs, the
+/// change is not applied to it: the bounds let U1 go, and the next commit builds it afresh,
+/// equal to U1 built from scratch. A forced mismatch, ordered by the seam: the other
+/// compilation is put in place before the commit computes its change, a schedule no read is
+/// known to run; it guards the install's own check.
+#[test]
+fn a_change_computed_from_one_compilation_is_not_applied_to_another() {
+    let (store, pipeline) = pipeline();
+    let base = store.current_revision();
+    let other = Arc::clone(&store);
+    seam::set(&store.dl().bounds, Point::Change, move || {
+        let snapshot = other.engine().snapshot();
+        let fresh = afresh(&other, &snapshot).0.expect("U1 afresh");
+        let bounds = &other.dl().bounds;
+        let mut slot = lock(&bounds.state);
+        let held = slot.as_ref().expect("premise: the bounds hold U1");
+        assert_eq!(held.revision, base, "premise: U1 of the commit's base");
+        let off = held.off.clone();
+        slot.current = Some(State {
+            revision: base,
+            upper: Ok(Arc::new(fresh)),
+            last: "read",
+            compiled: bounds.compiled(),
+            kinds: None,
+            off,
+        });
+    });
+    update(&pipeline, "PREFIX : <urn:test:> INSERT DATA { :a0 a :F }");
+    assert!(
+        lock(&store.dl().bounds.state).is_none(),
+        "the bounds let U1 go rather than apply the change to another compilation"
+    );
+    update(&pipeline, "PREFIX : <urn:test:> INSERT DATA { :a1 a :F }");
+    let next = PublicationBasis::upper(&store.engine().snapshot()).expect("the next commit's U1");
+    assert_eq!(next.last, "rebuilt", "how the next commit made U1");
+    assert_eq!(
+        canonical(&upper_facts(&store, false).unwrap()),
+        canonical(&upper_facts(&store, true).unwrap()),
+        "U1 after the next commit against U1 afresh"
+    );
+}
+
+/// Spec: a read of a publication that is no longer the latest leaves the bounds' U1 as it is,
+/// even at the same revision. Two rematerialisations that change no row publish twice at one
+/// revision; a read of the first, once the second is out, builds U1 for its own publication
+/// only.
+#[test]
+fn a_read_of_a_superseded_publication_of_the_same_revision_leaves_the_bounds() {
+    let (store, _pipeline) = pipeline();
+    let held = |store: &StoreService| {
+        lock(&store.dl().bounds.state)
+            .as_ref()
+            .map(|s| (s.revision, s.compiled, s.last))
+    };
+    rematerialise_unchanged(&store);
+    let superseded = store.engine().snapshot();
+    rematerialise_unchanged(&store);
+    assert!(!superseded.same_version(&store.engine().snapshot()));
+    let before = held(&store);
+    assert!(before.is_some(), "premise: the bounds hold U1");
+    let read = view_until(&store, &superseded, None, None)
+        .expect("read attempted")
+        .expect("the superseded publication's view");
+    assert_eq!(read.revision, superseded.revision());
+    assert_eq!(
+        PublicationBasis::upper(&superseded).map(|u| u.last),
+        Some("read"),
+        "premise: the read built U1 for its publication"
+    );
+    assert_eq!(held(&store), before, "the bounds' U1 after the read");
+}
+
+/// Spec: lists a merge prepared for one compilation of U1 are never spliced into another.
+/// Where a read replaced the root with its own compilation of the same revision, the merge the
+/// displaced compilation left in the mailbox stays out of the next commit's change: U1 after
+/// the commit has the facts and the verdict of U1 built afresh. The displaced compilation's
+/// pair is put in the mailbox as a finished merge leaves it; its lists are those of the
+/// revision before, so that a splice of them shows in the facts.
+#[test]
+fn a_merge_prepared_for_a_displaced_compilation_is_not_spliced_into_the_next() {
+    let (store, pipeline) = pipeline();
+    let before = PublicationBasis::upper(&store.engine().snapshot()).expect("U1 of the members");
+    let before = before.upper.expect("premise: U1 built");
+    update(&pipeline, "PREFIX : <urn:test:> INSERT DATA { :b0 a :F }");
+    let (revision, displaced) = {
+        let slot = lock(&store.dl().bounds.state);
+        let held = slot.as_ref().expect("premise: the bounds hold U1");
+        (held.revision, held.compiled)
+    };
+    rematerialise_unchanged(&store);
+    let _ = view(&store);
+    let read = PublicationBasis::upper(&store.engine().snapshot()).expect("the read's U1");
+    assert_ne!(
+        read.compiled, displaced,
+        "premise: the read built another compilation"
+    );
+    lock(&store.dl().bounds.compaction.0).latest =
+        Some((revision, displaced, before.stack, before.eligible));
+    update(&pipeline, "PREFIX : <urn:test:> INSERT DATA { :a0 a :F }");
+    let committed = PublicationBasis::upper(&store.engine().snapshot()).expect("the commit's U1");
+    assert_eq!(
+        canonical(&upper_facts(&store, false).unwrap()),
+        canonical(&upper_facts(&store, true).unwrap()),
+        "U1 after the commit against U1 afresh"
+    );
+    let snapshot = store.engine().snapshot();
+    let fresh = afresh(&store, &snapshot).0.expect("U1 afresh");
+    assert_eq!(
+        committed
+            .upper
+            .expect("the commit's U1")
+            .proves_consistency(),
+        fresh.version.proves_consistency(),
+        "the verdict of U1 after the commit against U1 afresh"
+    );
 }
