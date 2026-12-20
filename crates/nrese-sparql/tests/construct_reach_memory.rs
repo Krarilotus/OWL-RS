@@ -410,36 +410,36 @@ fn distinct_over_a_hundred_roots_answers_under_the_default_budget() {
     assert_eq!(got, expected);
 }
 
-// Spec: SPARQL 1.1 §18.5 (Group, Aggregation): grouped by ?s, COUNT(DISTINCT ?o) is each
-// reached subject's number of objects: 4 for a root (a label, three children), 2 for a child,
-// 400 groups for 100 roots. A duplicate-insensitive aggregate takes the set fold too.
+// Spec: SPARQL 1.1 §18.5 (Group, Aggregation): grouped by ?s and ?p, COUNT(DISTINCT ?o) is
+// the number of objects per reached subject and predicate: a root has 1 label and 3 children,
+// a child 2 children; 5 groups a root, 500 for 100 roots. A duplicate-insensitive aggregate
+// takes the set fold too.
 #[test]
 fn group_by_over_a_hundred_roots_answers_under_the_default_budget() {
     let engine = data_in(WIDE_TREES, GraphName::DefaultGraph);
-    let got: BTreeSet<(String, String)> = select_within(
+    let got: BTreeSet<(String, String, String)> = select_within(
         &engine,
         &format!(
-            "SELECT ?s (COUNT(DISTINCT ?o) AS ?n) WHERE {{ {} }} GROUP BY ?s",
+            "SELECT ?s ?p (COUNT(DISTINCT ?o) AS ?n) WHERE {{ {} }} GROUP BY ?s ?p",
             hundred_roots_group()
         ),
-        &["s", "n"],
+        &["s", "p", "n"],
         Some(DEFAULT_BUDGET),
     )
     .into_iter()
-    .map(|mut row| (row.remove(0), row.remove(0)))
+    .map(|mut row| (row.remove(0), row.remove(0), row.remove(0)))
     .collect();
+    let group = |s: String, p: &str, n: i64| (s, iri(p).to_string(), Literal::from(n).to_string());
     let mut expected = BTreeSet::new();
     for t in 0..100 {
-        expected.insert((
-            iri(&format!("r{t}")).to_string(),
-            Literal::from(4i64).to_string(),
-        ));
+        let root = iri(&format!("r{t}")).to_string();
+        expected.insert(group(root.clone(), "label", 1));
+        expected.insert(group(root, "child", 3));
         for c in 0..3 {
-            let child = iri(&format!("r{t}c{c}")).to_string();
-            expected.insert((child, Literal::from(2i64).to_string()));
+            expected.insert(group(iri(&format!("r{t}c{c}")).to_string(), "child", 2));
         }
     }
-    assert_eq!(got.len(), 400, "4 reached subjects with triples per root");
+    assert_eq!(got.len(), 500, "5 groups per root");
     assert_eq!(got, expected);
 }
 
