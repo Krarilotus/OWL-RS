@@ -35,6 +35,25 @@ fn shacl_receipt_cli_refuses_an_unchecked_import_before_opening_rdf()
     Ok(())
 }
 
+/// `nrese-server --version` prints the server's name and version, and the source revision
+/// the build was given (`NRESE_BUILD_REVISION`, trimmed) when it was given one, and exits.
+#[test]
+fn version_prints_the_version_and_the_revision_the_build_was_given()
+-> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    let output = run(nrese(dir.path(), &dir.path().join("data")).arg("--version"))?;
+    let expected = match option_env!("NRESE_BUILD_REVISION").map(str::trim) {
+        Some(revision) if !revision.is_empty() => {
+            format!("nrese-server {} {revision}", env!("CARGO_PKG_VERSION"))
+        }
+        _ => format!("nrese-server {}", env!("CARGO_PKG_VERSION")),
+    };
+    println!("--version: {:?}", output.stdout);
+    assert_eq!(output.stdout.trim_end(), expected, "{}", output.stderr);
+    assert!(output.status.success(), "{}", output.stderr);
+    Ok(())
+}
+
 /// The longest one command on an empty store may take.
 const LIMIT: Duration = Duration::from_secs(120);
 
