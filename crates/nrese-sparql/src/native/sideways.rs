@@ -134,10 +134,16 @@ impl Context<'_> {
                 rows = step(rows, &inputs[one])?;
                 continue;
             }
-            // A copy of the part's inputs, charged before it is made.
+            // A copy of the part's inputs, charged before it is made: every node in full.
             let mut held = super::Reservation::new(&*self.budget);
-            let bytes = part.iter().map(|&i| Node::Pattern(&inputs[i]).held_bytes());
-            held.charge(bytes.sum())
+            let mut bytes = 0usize;
+            for &i in &part {
+                inputs[i].find(&mut |node| {
+                    bytes = bytes.saturating_add(node.own_bytes_in_full());
+                    false
+                });
+            }
+            held.charge(bytes)
                 .map_err(super::QueryEvaluationError::MemoryLimit)?;
             let inputs = part.iter().map(|&i| inputs[i].clone()).collect();
             let other = alone(&GraphPattern::Join { inputs })?;
