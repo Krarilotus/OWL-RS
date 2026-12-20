@@ -4211,15 +4211,17 @@ fn replay_known_fault_witness(seed: &str, setting: Setting) {
 }
 
 /// `text` over seed `seed`'s dataset under `setting`, natively within `budget_mib`: the rows
-/// the query gives as written.
-fn replay_case(seed: &str, text: &str, setting: Setting, budget_mib: usize) {
+/// the query gives as written, both evaluations answering (two failures don't count). The
+/// native rows.
+fn replay_case(seed: &str, text: &str, setting: Setting, budget_mib: usize) -> Vec<String> {
     let answers = known_fault_case(seed, text, setting, budget_mib);
     assert!(
-        answers.agree(text),
+        answers.native.is_ok() && answers.as_written.is_ok() && answers.agree(text),
         "seed {seed}: natively within {budget_mib} MiB, not the rows as written:\n{}{}",
         listed_or_error("native", &answers.native),
         listed_or_error("as written", &answers.as_written)
     );
+    answers.native.unwrap()
 }
 
 /// Seed 710059's smallest form of the planner's fault: a VALUES on the end of one sequence,
@@ -4244,9 +4246,10 @@ fn the_smallest_form_of_linked_sequences_answers_as_written() {
 fn one_constant_sequence_beside_values_keeps_its_distinct_ends() {
     let text = "SELECT DISTINCT ?d WHERE { VALUES ?c { <http://example.com/e5> <http://example.com/e0> } \
         <http://example.com/e2> <http://example.com/p0>/<http://example.com/p3>?/<http://example.com/p1>/<http://example.com/p2>?/<http://example.com/p0> ?d . }";
-    replay_case("710059", text, Setting::SameAs, BUDGET_MIB);
-    let answers = known_fault_case("710059", text, Setting::SameAs, BUDGET_MIB);
-    assert_eq!(answers.as_written.as_ref().map(Vec::len), Ok(3));
+    assert_eq!(
+        replay_case("710059", text, Setting::SameAs, BUDGET_MIB).len(),
+        3
+    );
 }
 
 /// Spec (SPARQL 1.1 §9.3): seed 35's two five-step sequences over computed spatial
@@ -4256,7 +4259,7 @@ fn two_spatial_sequences_answer_as_written_within_64_mib() {
     let text = "SELECT * WHERE { \
         ?b <http://www.opengis.net/ont/geosparql#sfWithin>/<http://example.com/p3>?/<http://www.opengis.net/ont/geosparql#sfContains>/<http://example.com/p2>?/<http://www.opengis.net/ont/geosparql#sfWithin> <http://example.com/e4> . \
         ?z <http://www.opengis.net/ont/geosparql#sfWithin>/<http://example.com/p3>?/<http://www.opengis.net/ont/geosparql#sfContains>/<http://example.com/p2>?/<http://www.opengis.net/ont/geosparql#sfWithin> ?d }";
-    replay_case("35", text, Setting::Spatial, 64);
+    assert_eq!(replay_case("35", text, Setting::Spatial, 64).len(), 22_011);
 }
 
 /// Witness 35: see [`replay_known_fault_witness`].
