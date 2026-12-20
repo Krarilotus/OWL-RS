@@ -539,6 +539,9 @@ listed_targets() {
     how=""
     [ "$seed" = none ] || { with=("NRESE_FUZZ_SEED=$seed"); how="NRESE_FUZZ_SEED=$seed "; }
     if [ $runner = nextest ]; then
+      # The pinned nextest asked again right before each run: another version there now ends the run with
+      # 3, no verdict (nextest()); one gone since the inventory fails the list, never a run by cargo test.
+      nextest || { echo "$what: cargo-nextest is gone since it checked $list" >&2; return 2; }
       # One run per seed: every listed test of every given crate in parallel.
       # shellcheck disable=SC2046
       if ! out=$(env "${with[@]}" "$guarded" nextest run --locked --no-fail-fast \

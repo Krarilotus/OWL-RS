@@ -153,6 +153,11 @@ echo "cargo $*" >> "$CALLS"
 case "$1" in
   metadata) echo '{"packages":[{"name":"alpha"},{"name":"beta"},{"name":"gamma"},{"name":"nrese-server"}]}' ;;
   nextest) [ -n "${HAS_NEXTEST:-}" ] || exit 1
+    # NEXTEST_SWITCH_AFTER_LIST: 1, the version is another once a list's inventory was taken; 0, never.
+    if [ -n "${NEXTEST_SWITCH_AFTER_LIST:-}" ] && [ "$2" = --version ]; then
+      if [ "$NEXTEST_SWITCH_AFTER_LIST" = 1 ] && grep -q '^guarded nextest list' "$CALLS"; then echo "cargo-nextest 0.0.1"
+      else echo "cargo-nextest $NRESE_NEXTEST_REQUIRED"; fi
+    fi
     # NEXTEST_LATE_FOR_SCANS: the first version probe once the scans' copy of their list exists fails, later
     # ones succeed (nextest there, or not, between two probes).
     if [ -n "${NEXTEST_LATE_FOR_SCANS:-}" ] && [ "$2" = --version ] && [ ! -e "$TMPDIR/late" ] \\
@@ -580,6 +585,27 @@ class QuickTier(unittest.TestCase):
                                      f"SPEC a line that selects no test fails\n{out}\n{calls}")
                     self.assertFalse([c for c in calls if c.startswith("guarded nextest run") and "missing" in c],
                                      f"SPEC no unchecked nextest run\n{calls}")
+        finally:
+            path.write_text(original, newline="\n")
+
+    def test_a_required_nextest_that_changes_after_the_inventory_gives_no_verdict(self):
+        # Spec (review of 20 Dec 2026, round 4): where a version is required, the runner is that version right
+        # before each run, the inventory's check notwithstanding: another version there after the inventory
+        # ends the run with 3, no verdict, and the listed tests aren't run by it. The control: the version
+        # stays, and the scans run and pass.
+        path = self.repo / "scripts/lib/source-scans.txt"
+        original = path.read_text()
+        path.write_text("beta:lib:explore::walk\n", newline="\n")
+        try:
+            for mode in ("push", "quick"):
+                for switch, want in (("0", 0), ("1", 3)):
+                    with self.subTest(mode=mode, switch=switch):
+                        code, steps, calls, out = self.tier(mode, ["docs/a.md"], HAS_NEXTEST="1",
+                                                            NRESE_NEXTEST_REQUIRED="0.9.146",
+                                                            NEXTEST_SWITCH_AFTER_LIST=switch)
+                        ran = [c for c in calls if c.startswith("guarded nextest run") and "explore::walk" in c]
+                        self.assertEqual((code, len(ran)), (want, 1 - int(switch)),
+                                         f"SPEC the required version or no verdict\n{out}\n{calls}")
         finally:
             path.write_text(original, newline="\n")
 
