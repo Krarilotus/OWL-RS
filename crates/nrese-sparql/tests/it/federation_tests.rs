@@ -505,3 +505,33 @@ fn service_variables_joined_to_no_solutions_have_none() {
         }
     }
 }
+
+/// Spec: SPARQL 1.1 Federated Query §4 (a SERVICE without SILENT whose call fails makes the
+/// query fail) and §18.5. The rows before the last SERVICE are none (the two VALUES give ?x
+/// different values; the group's SILENT call fails into one empty solution and BIND adds ?k)
+/// and share no variable with it, so it is called on its own, and the endpoint is down: the
+/// query fails. With that SERVICE SILENT as well: no rows.
+#[test]
+fn a_service_after_values_that_share_no_row_is_called() {
+    let options = QueryOptions {
+        services: Some(Services(Arc::new(Endpoint {
+            engine: engine(&[]),
+            queries: Mutex::default(),
+            fail: true,
+        }))),
+        ..QueryOptions::default()
+    };
+    let query = |silent: &str| {
+        format!(
+            "SELECT * WHERE {{ VALUES ?x {{ 1 }} \
+             {{ SERVICE SILENT <{REMOTE}> {{ ?y <urn:p> <urn:o> }} BIND(1 AS ?k) }} \
+             VALUES ?x {{ 2 }} SERVICE {silent} <{REMOTE}> {{ ?y <urn:q> ?z }} }}"
+        )
+    };
+    let local = engine(&[]);
+    assert_eq!(rows(&local, &query("SILENT"), &options), Ok(Vec::new()));
+    match rows(&local, &query(""), &options) {
+        Err(error) => assert!(error.contains("down"), "{error}"),
+        Ok(answers) => panic!("answered {answers:?} without the endpoint"),
+    }
+}

@@ -653,3 +653,22 @@ fn a_filter_exists_service_in_a_group_is_called_for_the_groups_own_rows() {
     );
     fails_at_the_service_in(&engine, &query(""));
 }
+
+// Spec: SPARQL 1.1 §18.5 (an OPTIONAL's right side is evaluated, and joined to the left side's
+// rows) and Federated Query §4. The left side has no rows: the two VALUES give ?x different
+// values; its group's SILENT call fails into one empty solution, and BIND adds ?k. The right
+// side names its endpoint itself (VALUES ?e), so it calls it; federation is off, so the query
+// fails. With the right side's SERVICE SILENT as well: no rows.
+#[test]
+fn an_optional_that_names_its_endpoint_calls_it_after_values_that_share_no_row() {
+    let query = |silent| {
+        format!(
+            "SELECT ?x ?k ?z WHERE {{ VALUES ?x {{ 1 }} \
+             {{ SERVICE SILENT <urn:down> {{ ?y <urn:p> <urn:o> }} BIND(1 AS ?k) }} \
+             VALUES ?x {{ 2 }} OPTIONAL {{ VALUES (?y ?e) {{ (1 <urn:endpoint>) }} \
+             SERVICE {silent}?e {{ ?z <urn:q> <urn:o> }} }} }}"
+        )
+    };
+    assert_eq!(outcome(&query("SILENT ")), Ok(0), "SILENT: no rows");
+    fails_at_the_service(&query(""));
+}
