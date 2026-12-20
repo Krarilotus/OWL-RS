@@ -40,9 +40,9 @@ pub(crate) fn build_id() -> String {
         "nrese-server {} {DRAFT_CHECK_SEMANTICS}",
         env!("CARGO_PKG_VERSION")
     );
-    match option_env!("NRESE_BUILD_REVISION") {
-        Some(revision) if !revision.trim().is_empty() => format!("{base} {}", revision.trim()),
-        _ => base,
+    match crate::build_revision() {
+        Some(revision) => format!("{base} {revision}"),
+        None => base,
     }
 }
 

@@ -40,6 +40,17 @@ fn main() -> Result<()> {
     // reason, before any code compiled for that CPU runs (the async runtime is built after
     // this), not on an illegal instruction later.
     nrese_store::cpu::exit_if_missing();
+    // `--version`: the version and the revision the build was given, nothing else started.
+    if std::env::args_os()
+        .nth(1)
+        .is_some_and(|argument| argument == "--version")
+    {
+        match nrese_server::build_revision() {
+            Some(revision) => println!("nrese-server {} {revision}", env!("CARGO_PKG_VERSION")),
+            None => println!("nrese-server {}", env!("CARGO_PKG_VERSION")),
+        }
+        return Ok(());
+    }
     // What threads freed goes back to the system after bulk loads and reasoning.
     // SAFETY: mimalloc's `mi_collect` may be called at any time, from any thread.
     nrese_store::set_memory_release(|force| unsafe { libmimalloc_sys::mi_collect(force) });
