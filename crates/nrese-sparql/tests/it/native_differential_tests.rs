@@ -4188,17 +4188,6 @@ fn two_sequences_plan_of_710061() -> Option<Vec<PlannedStep>> {
     Some(planned.ok()?.steps)
 }
 
-/// Spec (the mixed differential's known fault, on a real evaluation): the two sequences,
-/// natively refused within 64 MiB while as written answers, are the known fault.
-#[test]
-fn two_sequences_refused_for_memory_are_the_known_fault() {
-    let answers = known_fault_case("710061", TWO_SEQUENCES, Setting::Spatial, 64);
-    let native = answers.native.as_ref().map(Vec::len);
-    assert!(answers.native_refused_for_memory, "native: {native:?}");
-    let got = verdict(&answers, two_sequences_plan_of_710061, TWO_SEQUENCES);
-    assert!(matches!(got, Verdict::Known(_)), "{got:?}");
-}
-
 /// Spec (no row is excused): the same two sequences within a budget they fit, native
 /// answering with one row more than as written, disagree, so the differential fails.
 #[test]
@@ -4212,20 +4201,13 @@ fn a_row_added_to_native_rows_of_the_known_shape_disagrees() {
     assert_eq!(got, Verdict::Disagree);
 }
 
-/// Known open fault (scripts/lib/known-faults.tsv), one test a witness so the nightly names
-/// each one still open: seed `seed`'s query of the mixed differential on its dataset
+/// Spec (SPARQL 1.1 §9.3): seed `seed`'s query of the mixed differential on its dataset
 /// (`mixed_known/`), natively within [`BUDGET_MIB`], gives the rows the query as written
-/// gives. The planner joins the group's triple patterns as one cross product the paths link,
-/// and native is refused for memory. Run alone by the nightly tier; a pass is red there.
+/// gives: its group's triple patterns are joined along the paths that link them, not as one
+/// cross product (once refused for memory).
 fn replay_known_fault_witness(seed: &str, setting: Setting) {
     let text = known_fault_file(&format!("{seed}.rq"));
-    let answers = known_fault_case(seed, &text, setting, BUDGET_MIB);
-    assert!(
-        answers.agree(&text),
-        "witness {seed}: natively within {BUDGET_MIB} MiB, not the rows as written:\n{}{}",
-        listed_or_error("native", &answers.native),
-        listed_or_error("as written", &answers.as_written)
-    );
+    replay_case(seed, &text, setting, BUDGET_MIB);
 }
 
 /// `text` over seed `seed`'s dataset under `setting`, natively within `budget_mib`: the rows
@@ -4277,37 +4259,32 @@ fn two_spatial_sequences_answer_as_written_within_64_mib() {
     replay_case("35", text, Setting::Spatial, 64);
 }
 
-/// Known open fault: witness 35, see `replay_known_fault_witness`.
+/// Witness 35: see [`replay_known_fault_witness`].
 #[test]
-#[ignore = "known open fault: scripts/lib/known-faults.tsv"]
 fn mixed_sequence_paths_cross_product_witness_35() {
     replay_known_fault_witness("35", Setting::Spatial);
 }
 
-/// Known open fault: witness 710036, see `replay_known_fault_witness`.
+/// Witness 710036: see [`replay_known_fault_witness`].
 #[test]
-#[ignore = "known open fault: scripts/lib/known-faults.tsv"]
 fn mixed_sequence_paths_cross_product_witness_710036() {
     replay_known_fault_witness("710036", Setting::MergedDefaultGraph);
 }
 
-/// Known open fault: witness 710059, see `replay_known_fault_witness`.
+/// Witness 710059: see [`replay_known_fault_witness`].
 #[test]
-#[ignore = "known open fault: scripts/lib/known-faults.tsv"]
 fn mixed_sequence_paths_cross_product_witness_710059() {
     replay_known_fault_witness("710059", Setting::SameAs);
 }
 
-/// Known open fault: witness 710061, see `replay_known_fault_witness`.
+/// Witness 710061: see [`replay_known_fault_witness`].
 #[test]
-#[ignore = "known open fault: scripts/lib/known-faults.tsv"]
 fn mixed_sequence_paths_cross_product_witness_710061() {
     replay_known_fault_witness("710061", Setting::Spatial);
 }
 
-/// Known open fault: witness 710137, see `replay_known_fault_witness`.
+/// Witness 710137: see [`replay_known_fault_witness`].
 #[test]
-#[ignore = "known open fault: scripts/lib/known-faults.tsv"]
 fn mixed_sequence_paths_cross_product_witness_710137() {
     replay_known_fault_witness("710137", Setting::SameAs);
 }
