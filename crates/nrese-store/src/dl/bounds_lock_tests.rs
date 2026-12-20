@@ -1782,8 +1782,9 @@ fn a_commit_after_a_read_of_an_unchanged_rematerialisation_takes_the_delta() {
 /// Spec: a commit's change of U1 is applied only to the U1 it was computed from. Where the
 /// bounds hold another compilation of the same revision by the time the commit installs, the
 /// change is not applied to it: the bounds let U1 go, and the next commit builds it afresh,
-/// equal to U1 built from scratch. Ordered by the seam: the other compilation is put in place
-/// while the commit holds its change, before it begins.
+/// equal to U1 built from scratch. A forced mismatch, ordered by the seam: the other
+/// compilation is put in place before the commit computes its change, a schedule no read is
+/// known to run; it guards the install's own check.
 #[test]
 fn a_change_computed_from_one_compilation_is_not_applied_to_another() {
     let (store, pipeline) = pipeline();
@@ -1849,4 +1850,48 @@ fn a_read_of_a_superseded_publication_of_the_same_revision_leaves_the_bounds() {
         "premise: the read built U1 for its publication"
     );
     assert_eq!(held(&store), before, "the bounds' U1 after the read");
+}
+
+/// Spec: lists a merge prepared for one compilation of U1 are never spliced into another.
+/// Where a read replaced the root with its own compilation of the same revision, the merge the
+/// displaced compilation left in the mailbox stays out of the next commit's change: U1 after
+/// the commit has the facts and the verdict of U1 built afresh. The displaced compilation's
+/// pair is put in the mailbox as a finished merge leaves it; its lists are those of the
+/// revision before, so that a splice of them shows in the facts.
+#[test]
+fn a_merge_prepared_for_a_displaced_compilation_is_not_spliced_into_the_next() {
+    let (store, pipeline) = pipeline();
+    let before = PublicationBasis::upper(&store.engine().snapshot()).expect("U1 of the members");
+    let before = before.upper.expect("premise: U1 built");
+    update(&pipeline, "PREFIX : <urn:test:> INSERT DATA { :b0 a :F }");
+    let (revision, displaced) = {
+        let slot = lock(&store.dl().bounds.state);
+        let held = slot.as_ref().expect("premise: the bounds hold U1");
+        (held.revision, held.compiled)
+    };
+    rematerialise_unchanged(&store);
+    let _ = view(&store);
+    let read = PublicationBasis::upper(&store.engine().snapshot()).expect("the read's U1");
+    assert_ne!(
+        read.compiled, displaced,
+        "premise: the read built another compilation"
+    );
+    lock(&store.dl().bounds.compaction.0).latest = Some((revision, before.stack, before.eligible));
+    update(&pipeline, "PREFIX : <urn:test:> INSERT DATA { :a0 a :F }");
+    let committed = PublicationBasis::upper(&store.engine().snapshot()).expect("the commit's U1");
+    assert_eq!(
+        canonical(&upper_facts(&store, false).unwrap()),
+        canonical(&upper_facts(&store, true).unwrap()),
+        "U1 after the commit against U1 afresh"
+    );
+    let snapshot = store.engine().snapshot();
+    let fresh = afresh(&store, &snapshot).0.expect("U1 afresh");
+    assert_eq!(
+        committed
+            .upper
+            .expect("the commit's U1")
+            .proves_consistency(),
+        fresh.version.proves_consistency(),
+        "the verdict of U1 after the commit against U1 afresh"
+    );
 }
