@@ -519,7 +519,11 @@ listed_targets() {
   [ -n "$whole" ] || { echo "$what: the list $list wasn't read whole" >&2; return 2; }
   [ ${#exprs[@]} -gt 0 ] || return 0
   expr=$(IFS='|'; echo "${exprs[*]}")
-  if nextest; then
+  # The runner, chosen once for the whole list: the one whose inventory checked the lines is the one that
+  # runs them (a second probe could pick nextest after the inventory was skipped).
+  local runner=cargo
+  if nextest; then runner=nextest; fi
+  if [ $runner = nextest ]; then
     inventory=$(mktemp) || return 2
     # shellcheck disable=SC2046
     if ! "$guarded" nextest list --locked --message-format json $(package_args "${crates[@]}") > "$inventory" \
@@ -534,7 +538,7 @@ listed_targets() {
     local -a with=()
     how=""
     [ "$seed" = none ] || { with=("NRESE_FUZZ_SEED=$seed"); how="NRESE_FUZZ_SEED=$seed "; }
-    if nextest; then
+    if [ $runner = nextest ]; then
       # One run per seed: every listed test of every given crate in parallel.
       # shellcheck disable=SC2046
       if ! out=$(env "${with[@]}" "$guarded" nextest run --locked --no-fail-fast \
@@ -554,11 +558,12 @@ listed_targets() {
         code=1
         continue
       fi
-      # libtest's count of the tests it ran (passed and failed; an ignored one didn't run).
+      # libtest's count of the tests it ran (passed and failed; an ignored one didn't run). Only a count
+      # that was read and is above zero passes: a count that couldn't be read fails as none.
       ran=$(printf '%s\n' "$out" | sed -n 's/^test result: [a-zA-Z]*\. \([0-9]*\) passed; \([0-9]*\) failed.*/\1 \2/p' \
-        | awk '{ n += $1 + $2 } END { print n + 0 }')
-      if [ "$ran" -eq 0 ]; then
-        echo "$what fail: ${list}: ${crates[i]}:${targets[i]}:${filters[i]} ran no test (${how}none listed, or each ignored or left out of the build)"
+        | awk '{ n += $1 + $2 } END { print n + 0 }') || ran=""
+      if ! [[ "$ran" =~ ^[0-9]+$ ]] || [ "$ran" -eq 0 ]; then
+        echo "$what fail: ${list}: ${crates[i]}:${targets[i]}:${filters[i]} ran no test, or its count couldn't be read (${how}none listed, or each ignored or left out of the build)"
         code=1
       fi
     done

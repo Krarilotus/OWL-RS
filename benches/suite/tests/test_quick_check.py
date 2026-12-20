@@ -153,6 +153,10 @@ echo "cargo $*" >> "$CALLS"
 case "$1" in
   metadata) echo '{"packages":[{"name":"alpha"},{"name":"beta"},{"name":"gamma"},{"name":"nrese-server"}]}' ;;
   nextest) [ -n "${HAS_NEXTEST:-}" ] || exit 1
+    # NEXTEST_LATE_FOR_SCANS: the first version probe once the scans' copy of their list exists fails, later
+    # ones succeed (nextest there, or not, between two probes).
+    if [ -n "${NEXTEST_LATE_FOR_SCANS:-}" ] && [ "$2" = --version ] && [ ! -e "$TMPDIR/late" ] \\
+        && ls "$TMPDIR"/tmp.*/source-scans.txt > /dev/null 2>&1; then : > "$TMPDIR/late"; exit 1; fi
     # NEXTEST_GONE_DURING_SEEDS: the required nextest is gone once the seeds' copy of their list exists.
     if [ -n "${NEXTEST_GONE_DURING_SEEDS:-}" ] && [ "$2" = --version ]; then
       if ls "$TMPDIR"/tmp.*/fuzz-targets.txt > /dev/null 2>&1; then echo "cargo-nextest 0.0.1"
@@ -553,6 +557,49 @@ class QuickTier(unittest.TestCase):
                                              f"was refused\n{out}\n{calls}")
                             if not fault:
                                 self.assertTrue([c for c in calls if "random_walk" in c], f"SPEC it ran\n{calls}")
+        finally:
+            path.write_text(original, newline="\n")
+
+    def test_the_runner_that_checked_a_list_runs_it(self):
+        # Spec (review of 20 Dec 2026, round 3, W1): nextest's inventory checks that every line selects a test;
+        # cargo test checks each line's count. Where nextest's first probe fails and a later one succeeds, the
+        # list runs under cargo test, line by line, never under nextest unchecked: a line that selects no test
+        # (here `missing`, behind a real one) fails the step and the tier.
+        path = self.repo / "scripts/lib/source-scans.txt"
+        original = path.read_text()
+        path.write_text("beta:lib:explore::walk\nbeta:lib:missing\n", newline="\n")
+        try:
+            for mode in ("push", "quick"):
+                with self.subTest(mode=mode):
+                    tmp = self.root / f"tmp-{QuickTier.runs + 1}"
+                    tmp.mkdir()
+                    code, steps, calls, out = self.tier(mode, ["docs/a.md"], HAS_NEXTEST="1", EMPTY_AT_END="missing",
+                                                        NEXTEST_LATE_FOR_SCANS="1", TMPDIR=tmp.as_posix())
+                    self.assertTrue((tmp / "late").exists(), "the probe failed once")
+                    self.assertEqual((code, steps.get("source scans", 0) != 0), (1, True),
+                                     f"SPEC a line that selects no test fails\n{out}\n{calls}")
+                    self.assertFalse([c for c in calls if c.startswith("guarded nextest run") and "missing" in c],
+                                     f"SPEC no unchecked nextest run\n{calls}")
+        finally:
+            path.write_text(original, newline="\n")
+
+    def test_a_count_that_cannot_be_read_fails_as_none(self):
+        # Spec (review of 20 Dec 2026, round 3, W2): under cargo test each line passes only on a count of the
+        # tests it ran that was read and is above zero. Where the count can't be read (BASH_ENV breaks the
+        # runner's awk), every line fails as having run none, the second planted to run none as well.
+        path = self.repo / "scripts/lib/source-scans.txt"
+        original = path.read_text()
+        fault = self.root / "awk-breaks.sh"
+        fault.write_text('awk() {\n  [ "${FUNCNAME[1]}" != listed_targets ] || return 2\n  command awk "$@"\n}\n',
+                         newline="\n")
+        path.write_text("beta:lib:explore::walk\nbeta:lib:random_walk\n", newline="\n")
+        try:
+            for mode in ("push", "quick"):
+                for planted in ({}, {"BASH_ENV": fault.as_posix()}):
+                    with self.subTest(mode=mode, awk_breaks=bool(planted)):
+                        code, steps, calls, out = self.tier(mode, ["docs/a.md"], EMPTY_AT_END="random_walk", **planted)
+                        self.assertEqual((code, steps.get("source scans", 0) != 0), (1, True),
+                                         f"SPEC a line that ran none, or whose count is unread, fails\n{out}\n{calls}")
         finally:
             path.write_text(original, newline="\n")
 
