@@ -491,3 +491,74 @@ fn a_value_the_upper_bound_cant_read_proves_no_consistency() {
             .collect(),
     );
 }
+
+const JSON: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#JSON";
+
+/// `"{"` is no JSON text, so `"{"^^rdf:JSON` has no value (RDF 1.2 Concepts §A.3): the data
+/// can't be told consistent, though nothing compares the literal. It is told undecided, for
+/// `rdf:JSON`'s values or for an ill-typed literal (or inconsistent, or the commit refused), on
+/// one load and on a later commit of the assertion alone, beside an axiom outside OWL 2 RL and
+/// without one.
+#[test]
+fn a_json_literal_outside_its_lexical_space_is_never_told_consistent() {
+    use nrese_store::dl::Verdict;
+    let last = format!(":a :q \"{{\"^^<{JSON}> .");
+    let mut wrong = Vec::new();
+    for (name, ontology) in [("beside a union", UNION), ("in OWL 2 RL", RL)] {
+        let ontology = format!("{ontology} :q a owl:DatatypeProperty .");
+        for commits in [1, 2] {
+            let dl = pipeline();
+            let committed = match commits {
+                1 => insert(&dl, &format!("{ontology} {last}")),
+                _ => insert(&dl, &ontology).and_then(|_| insert(&dl, &last)),
+            };
+            let (found, fine) = match committed {
+                Ok(_) => {
+                    let checked = dl.store().dl().status().expect("a status").consistency;
+                    let fine = match &checked.verdict {
+                        Verdict::Unknown(why) => why.contains(JSON) || why.contains("ill-typed"),
+                        Verdict::Inconsistent => true,
+                        _ => false,
+                    };
+                    (format!("{} {:?}", checked.engine, checked.verdict), fine)
+                }
+                Err(MutationError::Rejected(why)) => (format!("refused: {why:?}"), true),
+                Err(other) => (format!("{other:?}"), false),
+            };
+            let line = format!("{name}, {commits} commit(s): {found}");
+            eprintln!("\nCELL json {name} {commits} - {line}");
+            if !fine {
+                wrong.push(line);
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// Arrays nested 200 deep and `1e400` are JSON texts (RFC 8259 §§2, 6), so their `rdf:JSON`
+/// literals may well have values: past a parser's limits, a literal is never told ill-typed.
+/// The commit is taken and the verdict names no ill-typed literal.
+#[test]
+fn a_json_literal_past_the_parsers_limits_is_never_told_ill_typed() {
+    use nrese_store::dl::Verdict;
+    let deep = format!("{}{}", "[".repeat(200), "]".repeat(200));
+    let mut wrong = Vec::new();
+    for (name, lexical) in [("deep", deep.as_str()), ("large", "1e400")] {
+        let dl = pipeline();
+        let data = format!("{RL} :q a owl:DatatypeProperty . :a :q \"{lexical}\"^^<{JSON}> .");
+        let (found, fine) = match insert(&dl, &data) {
+            Ok(_) => {
+                let checked = dl.store().dl().status().expect("a status").consistency;
+                let fine =
+                    !matches!(&checked.verdict, Verdict::Unknown(why) if why.contains("ill-typed"));
+                (format!("{} {:?}", checked.engine, checked.verdict), fine)
+            }
+            Err(other) => (format!("{other:?}"), false),
+        };
+        eprintln!("\nCELL json limit {name} - {found}");
+        if !fine {
+            wrong.push(format!("{name}: {found}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
