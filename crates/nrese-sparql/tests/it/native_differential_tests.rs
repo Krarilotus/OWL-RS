@@ -4030,7 +4030,8 @@ fn two_sequences_plan(as_written: bool) -> Vec<PlannedStep> {
 /// Spec (the mixed differential's one counted disagreement, [`Verdict::Known`]): a case is
 /// the known fault only where native was refused for memory, as written answered, the
 /// reference (where it judges) agrees with as written, and native's plan joins a group's
-/// triple patterns as one cross product its paths link. Any other disagreement fails.
+/// triple patterns as one cross product its paths link, in a place the planner leaves
+/// merged (here under `GRAPH ?g`). Any other disagreement fails, that shape elsewhere too.
 #[test]
 fn only_a_memory_refusal_of_the_cross_product_shape_is_the_known_fault() {
     let ok = || -> Rows { Ok(vec!["<a>\t<b>".to_owned()]) };
@@ -4041,8 +4042,19 @@ fn only_a_memory_refusal_of_the_cross_product_shape_is_the_known_fault() {
         as_written: ok(),
         reference: Some(ok()),
     };
-    let of = |answers: Answers, as_written_plan: bool| {
-        verdict(&answers, || Some(two_sequences_plan(as_written_plan)), "")
+    let of = |answers: Answers, plan: Vec<PlannedStep>| verdict(&answers, || Some(plan), "");
+    // The merged plan inside `GRAPH ?g`.
+    let in_graph = || {
+        let mut steps = two_sequences_plan(false);
+        steps.iter_mut().skip(1).for_each(|step| step.depth += 1);
+        let graph = PlannedStep {
+            depth: 1,
+            operator: "graph".to_owned(),
+            detail: "?g".to_owned(),
+            estimated_rows: None,
+        };
+        steps.insert(1, graph);
+        steps
     };
     let shape = "6 triple patterns in 6 groups, two linked by the path _:b0 (<p3>)? _:b1";
     let agree = Answers {
@@ -4050,30 +4062,32 @@ fn only_a_memory_refusal_of_the_cross_product_shape_is_the_known_fault() {
         native_refused_for_memory: false,
         ..known()
     };
-    assert_eq!(of(agree, false), Verdict::Agree);
-    assert_eq!(of(known(), false), Verdict::Known(shape.to_owned()));
+    assert_eq!(of(agree, in_graph()), Verdict::Agree);
+    assert_eq!(of(known(), in_graph()), Verdict::Known(shape.to_owned()));
     let unjudged = Answers {
         reference: None,
         ..known()
     };
-    assert_eq!(of(unjudged, false), Verdict::Known(shape.to_owned()));
+    assert_eq!(of(unjudged, in_graph()), Verdict::Known(shape.to_owned()));
     // Refused for memory, the plan along the chains.
-    assert_eq!(of(known(), true), Verdict::Disagree);
+    assert_eq!(of(known(), two_sequences_plan(true)), Verdict::Disagree);
+    // Refused for memory, the cross product in a group the planner splits.
+    assert_eq!(of(known(), two_sequences_plan(false)), Verdict::Disagree);
     let other_error = Answers {
         native_refused_for_memory: false,
         ..known()
     };
-    assert_eq!(of(other_error, false), Verdict::Disagree);
+    assert_eq!(of(other_error, in_graph()), Verdict::Disagree);
     let as_written_refused = Answers {
         as_written: Err("refused".to_owned()),
         ..known()
     };
-    assert_eq!(of(as_written_refused, false), Verdict::Disagree);
+    assert_eq!(of(as_written_refused, in_graph()), Verdict::Disagree);
     let reference_differs = Answers {
         reference: Some(Ok(vec![])),
         ..known()
     };
-    assert_eq!(of(reference_differs, false), Verdict::Disagree);
+    assert_eq!(of(reference_differs, in_graph()), Verdict::Disagree);
 }
 
 /// Spec (the recheck of a known fault's case, [`recheck_outcome`]): it passes as refused
