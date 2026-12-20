@@ -446,3 +446,45 @@ fn a_long_chain_of_unions_beside_values_is_gathered_in_bounded_time() {
     let got = within(30, move || rows(&engine, &text, &["seed"], None, false));
     assert_eq!(got, Vec::<String>::new());
 }
+
+// Spec: GeoSPARQL 1.1 §9.4 with SPARQL 1.1 §18.5: no subject of a stated sfWithin is an object
+// of a stated sfContains, so the answer is empty. A group of spatial relations starts from its
+// first; the 40,000 stated pairs of the second, which the rows bind, must not send the 1,000
+// rows into the group, where the first would be computed for each row: 10 million rows (64 MiB
+// budget).
+#[test]
+fn a_later_spatial_relation_does_not_send_the_rows_into_a_spatial_group() {
+    let g = GraphName::DefaultGraph;
+    let geo = |local: &str| NamedNode::new_unchecked(format!("{GEO}{local}"));
+    let pair = |s: String, p: &str, o: String| Quad::new(iri(&s), geo(p), iri(&o), g.clone());
+    let mut quads = Vec::new();
+    for (i, j) in (0..100).flat_map(|i| (0..100).map(move |j| (i, j))) {
+        quads.push(pair(format!("w{i}"), "sfWithin", format!("z{j}")));
+    }
+    for (i, j) in (0..200).flat_map(|i| (0..200).map(move |j| (i, j))) {
+        quads.push(pair(format!("c{i}"), "sfContains", format!("y{j}")));
+    }
+    for (i, k) in (0..200).flat_map(|i| (0..5).map(move |k| (i, k))) {
+        quads.push(quad(&format!("c{i}"), "seed", iri(&format!("v{k}")), &g));
+    }
+    let engine = engine(quads);
+    let text = "SELECT * WHERE { ?y geo:sfWithin ?z . ?x geo:sfContains ?y . \
+                { ?x ex:seed ?v } UNION { ?x ex:absent ?v } }";
+    let got = rows(&engine, text, &["x", "y", "z", "v"], Some(64 << 20), false);
+    assert_eq!(got, Vec::<String>::new());
+}
+
+// Spec: SPARQL 1.1 §18.5: a join with an empty VALUES is empty. Beside it, 4,096 VALUES of one
+// variable each share nothing; with no rows, their columns are gathered once: the answer within
+// 30 s.
+#[test]
+fn an_empty_values_before_4096_unlinked_values_answers_in_bounded_time() {
+    let mut text = String::from("SELECT * WHERE { VALUES ?seed { } ");
+    for i in 0..4_096 {
+        text += &format!("VALUES ?v{i} {{ ex:a }} ");
+    }
+    text += "}";
+    let engine = engine([]);
+    let got = within(30, move || rows(&engine, &text, &["seed"], None, false));
+    assert_eq!(got, Vec::<String>::new());
+}
