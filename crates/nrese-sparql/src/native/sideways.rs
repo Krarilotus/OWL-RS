@@ -26,10 +26,30 @@ use std::collections::HashSet;
 use nrese_exec::{IdTable, UNDEF};
 use nrese_rdf::Variable;
 use nrese_sparql_syntax::algebra::{Expression, GraphPattern};
+use nrese_sparql_syntax::internal;
+use nrese_sparql_syntax::term::TermPattern;
 
 use super::exists::mentioned;
 use super::exists::reads_and_draws;
 use super::{Context, NativeResult, PROBE_FACTOR, Solutions, as_path, bound_variables, pushdown};
+
+/// Whether `input` shares a variable with `rows`: for a path, an end that [`Context::path_from`]
+/// would follow from the rows' values; else a variable in scope in it.
+fn connects(rows: &Solutions, input: &GraphPattern) -> bool {
+    let bound = |v: &Variable| rows.column(v).is_some();
+    if let Some(path) = as_path(input) {
+        return [path.subject, path.object]
+            .into_iter()
+            .any(|end| match end {
+                TermPattern::Variable(v) => bound(v),
+                TermPattern::BlankNode(b) => bound(&internal::blank_variable(b)),
+                _ => false,
+            });
+    }
+    let mut vars = Vec::new();
+    bound_variables(input, &mut vars);
+    vars.iter().any(bound)
+}
 
 /// Whether an ORDER BY inside `pattern` fixes the order of its rows.
 fn ordered(pattern: &GraphPattern) -> bool {
@@ -119,7 +139,9 @@ impl Context<'_> {
     /// values they bind, a pattern probed from them where that pays ([`Self::eval_from`]).
     /// The first is the most selective input that isn't a path, a `VALUES` before all
     /// (the smaller side first, the others probed from it); the written order where
-    /// an `ORDER BY` inside fixes the rows' order, or as written.
+    /// an `ORDER BY` inside fixes the rows' order, or as written. The rest follow in written
+    /// order, but one that shares no variable with the rows so far waits for the first later
+    /// one that does ([`connects`]).
     pub(super) fn join_inputs(&self, inputs: &[GraphPattern]) -> NativeResult<Solutions> {
         let values = |p: &GraphPattern| matches!(p, GraphPattern::Values { .. });
         let candidates = || {
@@ -129,7 +151,8 @@ impl Context<'_> {
                 .filter(|(_, input)| as_path(input).is_none())
         };
         let written = candidates().next().map_or(0, |(i, _)| i);
-        let start = if self.as_written || inputs.iter().any(ordered) {
+        let fixed = self.as_written || inputs.iter().any(ordered);
+        let start = if fixed {
             written
         } else if let Some((i, _)) = candidates().find(|(_, input)| values(input)) {
             i
@@ -147,10 +170,17 @@ impl Context<'_> {
             return self.unit();
         };
         let mut rows = self.eval(first)?;
-        for (i, input) in inputs.iter().enumerate() {
-            if i == start {
-                continue;
-            }
+        // The rest in written order, except that an input sharing no variable with the
+        // rows so far waits while a later one that does is left: joined first it would
+        // multiply every row so far by all of its own.
+        let mut waiting: Vec<usize> = (0..inputs.len()).filter(|&i| i != start).collect();
+        while !waiting.is_empty() {
+            let connected = |i: &usize| connects(&rows, &inputs[*i]);
+            let next = match fixed || connected(&waiting[0]) {
+                true => 0,
+                false => waiting.iter().position(connected).unwrap_or(0),
+            };
+            let input = &inputs[waiting.remove(next)];
             rows = match (self.as_written, as_path(input)) {
                 (_, Some(path)) => {
                     let reached = self.path_from(&rows, &path)?;
