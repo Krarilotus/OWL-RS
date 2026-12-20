@@ -549,3 +549,35 @@ fn a_path_whose_end_is_unbound_in_values_is_followed_from_its_other_end() {
         vec![vec![iri("v0").to_string(), iri("v1").to_string()]]
     );
 }
+
+/// The `ex:r` successors of `ex:b` in [`a_sequence_path_selects_before_an_unrelated_path`]:
+/// 400,000, so its `ex:r+` rows (three columns) take 9.6 MB, over the 8 MiB budget.
+const FAN_OUT: usize = 400_000;
+
+// Spec: SPARQL 1.1 §9.3 (sequence and `+` paths) and §18.5: a and b reach a1 and b1 by ex:p;
+// only a1 has ex:q ex:ok, so ?x is a alone, and a's one ex:r successor gives one row. b's
+// 400,000 ex:r successors don't fit the 8 MiB budget: it answers only if the sequence's
+// second step (joined to the first through the node between them) selects a before ex:r+
+// is followed.
+#[test]
+fn a_sequence_path_selects_before_an_unrelated_path() {
+    let named = [
+        ("a", "p", "a1"),
+        ("a1", "q", "ok"),
+        ("b", "p", "b1"),
+        ("a", "r", "za"),
+    ];
+    let fan = (0..FAN_OUT).map(|i| ("b".to_owned(), "r", format!("n{i}")));
+    let engine = store(
+        (named.into_iter())
+            .map(|(s, p, o)| (s.to_owned(), p, o.to_owned()))
+            .chain(fan),
+    );
+    let got = select_within(
+        &engine,
+        "SELECT ?x ?z WHERE { VALUES ?x { ex:a ex:b } ?x ex:p+/ex:q ex:ok . ?x ex:r+ ?z }",
+        &["x", "z"],
+        Some(BUDGET),
+    );
+    assert_eq!(got, vec![vec![iri("a").to_string(), iri("za").to_string()]]);
+}
