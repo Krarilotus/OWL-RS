@@ -608,6 +608,7 @@ pub(crate) fn delete_insert(
     let as_written = search::as_written(&pattern, options);
     let mut ctx = Context::in_mode(snapshot, options, using, base, as_written);
     ctx.draws = pattern.find(&mut pushdown::draw);
+    ctx.calls_required = sideways::calls_required_service(&pattern, true);
     let pattern = match as_written {
         true => pattern,
         false => optimised(pattern, &mut Vec::new(), &ctx)?,
@@ -1643,6 +1644,10 @@ struct Context<'a> {
     /// walk where its mode is decided; `true` for a context made without a query, whose
     /// places then walk their part ([`Self::draws_in`]).
     draws: bool,
+    /// Whether the query's pattern calls an endpoint without `SILENT` anywhere, found once
+    /// where its mode is decided: every fold of a join's inputs then keeps their written order
+    /// ([`Context::fold_inputs`]), so that no reordered rows leave such a call unmade.
+    calls_required: bool,
     /// [`QueryOptions::cross_chunk_rows`].
     cross_chunk_rows: usize,
     /// [`QueryOptions::stream_rows`].
@@ -1778,6 +1783,7 @@ impl<'a> Context<'a> {
         let (dataset, base) = (query_dataset(query), query_base(query));
         let mut ctx = Self::in_mode(snapshot, options, dataset, base, as_written);
         ctx.draws = pattern.find(&mut pushdown::draw);
+        ctx.calls_required = sideways::calls_required_service(pattern, true);
         ctx
     }
 
@@ -1863,6 +1869,7 @@ impl<'a> Context<'a> {
             store_default,
             as_written,
             draws: true,
+            calls_required: false,
             spatial_rewrite: !options.geosparql_stated_only,
             cross_chunk_rows: options.cross_chunk_rows.unwrap_or(CROSS_CHUNK_ROWS).max(1),
             stream_rows: options.stream_rows,

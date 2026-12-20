@@ -8,7 +8,7 @@
 //! |---|---|
 //! | basic graph pattern (with its filters) | joined pattern by pattern, probing the index per seed row where the seed is small |
 //! | property path | followed from the seed's values of its ends |
-//! | `P1 . P2` | `eval_from(eval_from(seed, P1), P2)` |
+//! | `P1 . P2` | `eval_from(eval_from(seed, P1), P2)`, a part that shares a variable with the rows so far first |
 //! | `P1 UNION P2` | the union of both, each from the seed |
 //! | `OPTIONAL`, `BIND`, `FILTER` | inside, when every seed variable the part reads is certainly bound by the part it applies to (else the seed's value would change what it computes) |
 //!
@@ -26,10 +26,80 @@ use std::collections::HashSet;
 use nrese_exec::{IdTable, UNDEF};
 use nrese_rdf::Variable;
 use nrese_sparql_syntax::algebra::{Expression, GraphPattern};
+use nrese_sparql_syntax::internal;
+use nrese_sparql_syntax::term::{NamedNodePattern, TermPattern};
+use nrese_sparql_syntax::visit::Node;
 
 use super::exists::mentioned;
 use super::exists::reads_and_draws;
 use super::{Context, NativeResult, PROBE_FACTOR, Solutions, as_path, bound_variables, pushdown};
+
+/// What `input` joins on: a path's ends; else its variables in scope and its blank nodes.
+fn join_keys(input: &GraphPattern) -> Vec<Variable> {
+    match as_path(input) {
+        Some(path) => [path.subject, path.object]
+            .into_iter()
+            .filter_map(|end| match end {
+                TermPattern::Variable(v) => Some(v.clone()),
+                TermPattern::BlankNode(b) => Some(internal::blank_variable(b)),
+                _ => None,
+            })
+            .collect(),
+        None => super::sets::scope_with_blank_nodes(input),
+    }
+}
+
+/// Whether `input` shares a join key ([`join_keys`]) with `rows`; a path's end only where
+/// [`Context::path_from`] follows it, a column without UNDEF (`full`, by column).
+fn connects(rows: &Solutions, full: &[bool], input: &GraphPattern) -> bool {
+    let path = as_path(input).is_some();
+    (join_keys(input).iter()).any(|v| rows.column(v).is_some_and(|c| !path || full[c]))
+}
+
+/// Which of the `waiting` inputs (indices into `inputs`, in written order) a join takes next
+/// after `rows`: the first that shares a variable with them; the first waiting when none does,
+/// or where the order is `fixed`. Joined first, an unconnected input would multiply every row
+/// so far by its own.
+fn next_input(rows: &Solutions, inputs: &[GraphPattern], waiting: &[usize], fixed: bool) -> usize {
+    if fixed {
+        return 0;
+    }
+    let full: Vec<bool> = (rows.table.columns().iter())
+        .map(|column| !column.contains(&UNDEF))
+        .collect();
+    (waiting.iter())
+        .position(|i| connects(rows, &full, &inputs[*i]))
+        .unwrap_or(0)
+}
+
+impl Context<'_> {
+    /// Whether a join of `inputs` keeps their written order: as written, or an `ORDER BY`
+    /// inside one fixes the rows' order.
+    pub(super) fn fixed(&self, inputs: &[GraphPattern]) -> bool {
+        self.as_written || inputs.iter().any(ordered)
+    }
+
+    /// The join of `rows` with the `waiting` inputs (indices into `inputs`, in written order),
+    /// each joined by `step` in the order [`next_input`] picks: written order where `fixed`
+    /// ([`Self::fixed`]), or in a query that calls an endpoint without `SILENT` anywhere (rows
+    /// another order empties first could leave the call unmade). Every fold of a join's inputs
+    /// goes through here (`join_inputs`, `eval_from`, `eval_set`), so the order has one rule.
+    pub(super) fn fold_inputs(
+        &self,
+        mut rows: Solutions,
+        inputs: &[GraphPattern],
+        mut waiting: Vec<usize>,
+        fixed: bool,
+        mut step: impl FnMut(Solutions, &GraphPattern) -> NativeResult<Solutions>,
+    ) -> NativeResult<Solutions> {
+        let fixed = fixed || self.calls_required;
+        while !waiting.is_empty() {
+            let next = waiting.remove(next_input(&rows, inputs, &waiting, fixed));
+            rows = step(rows, &inputs[next])?;
+        }
+        Ok(rows)
+    }
+}
 
 /// Whether an ORDER BY inside `pattern` fixes the order of its rows.
 fn ordered(pattern: &GraphPattern) -> bool {
@@ -51,6 +121,23 @@ fn ordered(pattern: &GraphPattern) -> bool {
         | GraphPattern::Group { inner, .. } => ordered(inner),
         _ => false,
     }
+}
+
+/// Whether `pattern` calls an endpoint without `SILENT` anywhere (its subqueries, and the
+/// `EXISTS` of its expressions, included), a named one or, with `variable`, one a variable
+/// names too: the call's failure fails the query.
+pub(super) fn calls_required_service(pattern: &GraphPattern, variable: bool) -> bool {
+    let found = pattern.find_local(|node| match node {
+        Node::Pattern(GraphPattern::Service {
+            name,
+            silent: false,
+            ..
+        }) if variable || matches!(name, NamedNodePattern::NamedNode(_)) => {
+            (!super::vectors::is_search(name)).then_some(())
+        }
+        _ => None,
+    });
+    found.is_some()
 }
 
 /// Whether the seed may go inside a part that reads `read` and whose own pattern
@@ -119,7 +206,11 @@ impl Context<'_> {
     /// values they bind, a pattern probed from them where that pays ([`Self::eval_from`]).
     /// The first is the most selective input that isn't a path, a `VALUES` before all
     /// (the smaller side first, the others probed from it); the written order where
-    /// an `ORDER BY` inside fixes the rows' order, or as written.
+    /// an `ORDER BY` inside fixes the rows' order, or as written. The rest: an input that
+    /// shares a variable with the rows so far ([`connects`]) is taken before one that shares
+    /// none; among the connected ones, in written order; a cross product only when nothing
+    /// connected is left. Where every next input connects, that is the written order. Under
+    /// an `ORDER BY` inside, or as written, the rest go in written order.
     pub(super) fn join_inputs(&self, inputs: &[GraphPattern]) -> NativeResult<Solutions> {
         let values = |p: &GraphPattern| matches!(p, GraphPattern::Values { .. });
         let candidates = || {
@@ -129,7 +220,8 @@ impl Context<'_> {
                 .filter(|(_, input)| as_path(input).is_none())
         };
         let written = candidates().next().map_or(0, |(i, _)| i);
-        let start = if self.as_written || inputs.iter().any(ordered) {
+        let fixed = self.fixed(inputs);
+        let start = if fixed {
             written
         } else if let Some((i, _)) = candidates().find(|(_, input)| values(input)) {
             i
@@ -146,24 +238,21 @@ impl Context<'_> {
         let Some(first) = inputs.get(start) else {
             return self.unit();
         };
-        let mut rows = self.eval(first)?;
-        for (i, input) in inputs.iter().enumerate() {
-            if i == start {
-                continue;
-            }
-            rows = match (self.as_written, as_path(input)) {
+        let rows = self.eval(first)?;
+        let waiting = (0..inputs.len()).filter(|&i| i != start).collect();
+        self.fold_inputs(rows, inputs, waiting, fixed, |rows, input| {
+            match (self.as_written, as_path(input)) {
                 (_, Some(path)) => {
                     let reached = self.path_from(&rows, &path)?;
-                    self.join(rows, reached)?
+                    self.join(rows, reached)
                 }
                 (true, None) => {
                     let other = self.eval(input)?;
-                    self.join(rows, other)?
+                    self.join(rows, other)
                 }
-                (false, None) => self.eval_from(rows, input)?,
-            };
-        }
-        Ok(rows)
+                (false, None) => self.eval_from(rows, input),
+            }
+        })
     }
 
     /// `Join(seed, pattern)`, with `pattern` evaluated from the seed where it can be.
@@ -176,6 +265,12 @@ impl Context<'_> {
             return self.eval(pattern);
         }
         if seed.table.is_empty() {
+            // Joined to no rows, `pattern` adds none, but a call to a named endpoint in it is
+            // made, for its error alone: the columns are the ones below.
+            if calls_required_service(pattern, false) {
+                let alone = self.eval(pattern)?;
+                self.consumed(alone);
+            }
             let mut vars = seed.vars.clone();
             bound_variables(pattern, &mut vars);
             let width = vars.len();
@@ -210,12 +305,13 @@ impl Context<'_> {
                 }
                 self.filter_from(seed, expr, inner)
             }
+            // The seed's rows are the rows so far.
             GraphPattern::Join { inputs } => {
-                let mut solutions = seed;
-                for input in inputs {
-                    solutions = self.eval_from(solutions, input)?;
-                }
-                Ok(solutions)
+                let waiting = (0..inputs.len()).collect();
+                let fixed = self.fixed(inputs);
+                self.fold_inputs(seed, inputs, waiting, fixed, |rows, input| {
+                    self.eval_from(rows, input)
+                })
             }
             GraphPattern::Union { inputs } => {
                 // Each input from the seed's rows: a copy for all but the last.

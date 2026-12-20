@@ -237,13 +237,6 @@ project | ?country ?product ?nrOfReviews ?avgPrice | estimate Some(1) | rows 2
                       join | ?review <http://www4.wiwiss.fu-berlin.de/bizer/bsbm/v01/vocabulary/reviewFor> ?product | estimate Some(4) | rows 4
                       join | ?review <http://purl.org/stuff/rev#reviewer> ?reviewer | estimate Some(4) | rows 4
                       join | ?reviewer <http://www4.wiwiss.fu-berlin.de/bizer/bsbm/v01/vocabulary/country> ?country | estimate Some(4) | rows 4
-        project | ?product ?avgPrice | estimate Some(3) | rows 2
-          bind | ?__agg2 AS ?avgPrice | estimate Some(3) | rows 2
-            group | ?product | estimate Some(3) | rows 2
-              bgp | 3 patterns | estimate Some(3) | rows 3
-                scan | ?product <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <http://www4.wiwiss.fu-berlin.de/bizer/bsbm/v01/instances/ProductType6> | estimate Some(2) | rows 2
-                join | ?offer <http://www4.wiwiss.fu-berlin.de/bizer/bsbm/v01/vocabulary/product> ?product | estimate Some(3) | rows 3
-                join | ?offer <http://www4.wiwiss.fu-berlin.de/bizer/bsbm/v01/vocabulary/price> ?price | estimate Some(3) | rows 3
         project | ?country ?product ?nrOfReviews | estimate Some(4) | rows 2
           bind | ?__agg3 AS ?nrOfReviews | estimate Some(4) | rows 2
             group | ?country ?product | estimate Some(4) | rows 2
@@ -252,6 +245,13 @@ project | ?country ?product ?nrOfReviews ?avgPrice | estimate Some(1) | rows 2
                 join | ?review <http://www4.wiwiss.fu-berlin.de/bizer/bsbm/v01/vocabulary/reviewFor> ?product | estimate Some(4) | rows 4
                 join | ?review <http://purl.org/stuff/rev#reviewer> ?reviewer | estimate Some(4) | rows 4
                 join | ?reviewer <http://www4.wiwiss.fu-berlin.de/bizer/bsbm/v01/vocabulary/country> ?country | estimate Some(4) | rows 4
+        project | ?product ?avgPrice | estimate Some(3) | rows 2
+          bind | ?__agg2 AS ?avgPrice | estimate Some(3) | rows 2
+            group | ?product | estimate Some(3) | rows 2
+              bgp | 3 patterns | estimate Some(3) | rows 3
+                scan | ?product <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <http://www4.wiwiss.fu-berlin.de/bizer/bsbm/v01/instances/ProductType6> | estimate Some(2) | rows 2
+                join | ?offer <http://www4.wiwiss.fu-berlin.de/bizer/bsbm/v01/vocabulary/product> ?product | estimate Some(3) | rows 3
+                join | ?offer <http://www4.wiwiss.fu-berlin.de/bizer/bsbm/v01/vocabulary/price> ?price | estimate Some(3) | rows 3
 == bsbm/bi-q06 (0 rows)
 project | ?reviewer ?reviewerAvgScore | estimate Some(19) | rows 0
   bind | ?__agg0 AS ?reviewerAvgScore | estimate Some(19) | rows 0
@@ -261,6 +261,14 @@ project | ?reviewer ?reviewerAvgScore | estimate Some(19) | rows 0
           scan | ?product <http://www4.wiwiss.fu-berlin.de/bizer/bsbm/v01/vocabulary/producer> <http://www4.wiwiss.fu-berlin.de/bizer/bsbm/v01/instances/dataFromProducer1/Producer1> | estimate Some(6) | rows 6
           join | ?review <http://www4.wiwiss.fu-berlin.de/bizer/bsbm/v01/vocabulary/reviewFor> ?product | estimate Some(12) | rows 12
           join | ?review <http://purl.org/stuff/rev#reviewer> ?reviewer | estimate Some(12) | rows 12
+        bgp | 1 patterns | estimate Some(16) | rows 16
+          scan | ?review <http://www4.wiwiss.fu-berlin.de/bizer/bsbm/v01/vocabulary/rating1> ?score | estimate Some(16) | rows 16
+        bgp | 1 patterns | estimate Some(16) | rows 16
+          scan | ?review <http://www4.wiwiss.fu-berlin.de/bizer/bsbm/v01/vocabulary/rating2> ?score | estimate Some(16) | rows 16
+        bgp | 1 patterns | estimate Some(16) | rows 16
+          scan | ?review <http://www4.wiwiss.fu-berlin.de/bizer/bsbm/v01/vocabulary/rating3> ?score | estimate Some(16) | rows 16
+        bgp | 1 patterns | estimate Some(16) | rows 16
+          scan | ?review <http://www4.wiwiss.fu-berlin.de/bizer/bsbm/v01/vocabulary/rating4> ?score | estimate Some(16) | rows 16
         project | ?avgScore | estimate Some(1) | rows 1
           bind | ?__agg1 AS ?avgScore | estimate Some(1) | rows 1
             group |  | estimate Some(1) | rows 1
@@ -276,14 +284,6 @@ project | ?reviewer ?reviewerAvgScore | estimate Some(19) | rows 0
                   scan | ?review <http://www4.wiwiss.fu-berlin.de/bizer/bsbm/v01/vocabulary/rating3> ?score | estimate Some(16) | rows 16
                 bgp | 1 patterns | estimate Some(16) | rows 16
                   scan | ?review <http://www4.wiwiss.fu-berlin.de/bizer/bsbm/v01/vocabulary/rating4> ?score | estimate Some(16) | rows 16
-        bgp | 1 patterns | estimate Some(16) | rows 16
-          scan | ?review <http://www4.wiwiss.fu-berlin.de/bizer/bsbm/v01/vocabulary/rating1> ?score | estimate Some(16) | rows 16
-        bgp | 1 patterns | estimate Some(16) | rows 16
-          scan | ?review <http://www4.wiwiss.fu-berlin.de/bizer/bsbm/v01/vocabulary/rating2> ?score | estimate Some(16) | rows 16
-        bgp | 1 patterns | estimate Some(16) | rows 16
-          scan | ?review <http://www4.wiwiss.fu-berlin.de/bizer/bsbm/v01/vocabulary/rating3> ?score | estimate Some(16) | rows 16
-        bgp | 1 patterns | estimate Some(16) | rows 16
-          scan | ?review <http://www4.wiwiss.fu-berlin.de/bizer/bsbm/v01/vocabulary/rating4> ?score | estimate Some(16) | rows 16
 == bsbm/bi-q07 (0 rows)
 project | ?product | estimate Some(3) | rows 0
   filter | NOT EXISTS { ?offer <http://www4.wiwiss.fu-berlin.de/bizer/bsbm/v01/vocabulary/product> ?product . ?offer <http://www4.wiwiss.fu-berlin.de/bizer/bsbm/v01/vocabulary/vendor> ?vendor . ?vendor <http://www4.wiwiss.fu-berlin.de/bizer/bsbm/v01/vocabulary/country> ?country . FILTER (?country = <http://downlode.org/rdf/iso-3166/countries#AT>) } | estimate Some(3) | rows 0
