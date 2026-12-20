@@ -458,6 +458,12 @@ impl Program {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// The edges [`close_over`] followed on this thread: what a test bounds its work by.
+    pub(crate) static CLOSE_STEPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// `set` with every predicate whose values `into` ([`Program::value_flows`]) moves into one
 /// of its members, directly or through others: one worklist, each edge followed once, so the
 /// cost is the edges', whatever order the rules come in.
@@ -465,6 +471,8 @@ pub(crate) fn close_over(set: &mut HashSet<Term>, into: &HashMap<Term, Vec<Term>
     let mut todo: Vec<Term> = set.iter().copied().collect();
     while let Some(d) = todo.pop() {
         for &e in into.get(&d).into_iter().flatten() {
+            #[cfg(test)]
+            CLOSE_STEPS.with(|steps| steps.set(steps.get() + 1));
             if set.insert(e) {
                 todo.push(e);
             }

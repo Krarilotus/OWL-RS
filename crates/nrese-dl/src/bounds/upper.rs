@@ -672,3 +672,67 @@ fn assertion(source: usize) -> Provenance {
         approximations: Approximations::default(),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use nrese_owl::Intern;
+
+    use crate::bounds::program::CLOSE_STEPS;
+    use crate::scope::Table;
+
+    /// For a chain of `n` data properties, each a subproperty of the next and each ranged over
+    /// every datatype of the map: the edges the compile's closures followed, and the value
+    /// flows there are.
+    fn closure_work(n: usize) -> (usize, usize) {
+        let union = "DataUnionOf(owl:real xsd:float xsd:double rdf:PlainLiteral xsd:boolean \
+                     xsd:hexBinary xsd:base64Binary xsd:anyURI xsd:dateTime rdf:XMLLiteral)";
+        let mut text = String::from(
+            "Prefix(:=<http://example.org/chain#>)\
+             Prefix(owl:=<http://www.w3.org/2002/07/owl#>)\
+             Prefix(rdf:=<http://www.w3.org/1999/02/22-rdf-syntax-ns#>)\
+             Prefix(xsd:=<http://www.w3.org/2001/XMLSchema#>)\
+             Ontology(<http://example.org/chain>\n",
+        );
+        for i in 0..n {
+            text.push_str(&format!(
+                "Declaration(DataProperty(:p{i})) DataPropertyRange(:p{i} {union})\n"
+            ));
+            if i + 1 < n {
+                text.push_str(&format!("SubDataPropertyOf(:p{i} :p{})\n", i + 1));
+            }
+        }
+        text.push(')');
+        let mut table = Table::default();
+        let (o, _) = nrese_owl::read_functional(&text, &mut table);
+        assert!(o.diagnostics.is_empty(), "{:?}", o.diagnostics);
+        let normalised = nrese_owl::normalise(&o);
+        let before = CLOSE_STEPS.with(|steps| steps.get());
+        let program = super::compile(&o, &normalised, &mut |iri| table.iri_id(iri));
+        let steps = CLOSE_STEPS.with(|steps| steps.get()) - before;
+        let chain: Vec<_> = (0..n)
+            .map(|i| table.iri_id(&format!("http://example.org/chain#p{i}")))
+            .collect();
+        assert!(
+            chain.iter().all(|p| program.range_tested().contains(p)),
+            "every range is checked over the closure's values"
+        );
+        let flows = program.value_flows().0.values().map(Vec::len).sum();
+        (steps, flows)
+    }
+
+    /// The compile closes over the value flows a fixed number of times (the compared
+    /// predicates, the values a comparison reads, and the range clauses: at most four), each
+    /// following a flow at most once, so its work grows with the flows, not with the flows
+    /// times the range clauses.
+    #[test]
+    fn range_clauses_follow_each_value_flow_a_bounded_number_of_times() {
+        for n in [40, 80] {
+            let (steps, flows) = closure_work(n);
+            assert!(flows >= n - 1, "the chain's flows at {n}: {flows}");
+            assert!(
+                steps <= 4 * flows,
+                "{steps} edges followed over {flows} flows at {n} clauses"
+            );
+        }
+    }
+}
