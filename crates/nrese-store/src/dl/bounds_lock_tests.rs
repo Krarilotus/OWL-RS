@@ -476,7 +476,7 @@ fn a_compaction_panic_releases_its_owner() {
         })
         .build()
         .unwrap();
-    pool.install(|| compaction.publish(1, Some(&upper)));
+    pool.install(|| compaction.publish(1, 0, Some(&upper)));
     panicked
         .recv_timeout(Duration::from_secs(5))
         .expect("the worker panicked");
@@ -1876,7 +1876,8 @@ fn a_merge_prepared_for_a_displaced_compilation_is_not_spliced_into_the_next() {
         read.compiled, displaced,
         "premise: the read built another compilation"
     );
-    lock(&store.dl().bounds.compaction.0).latest = Some((revision, before.stack, before.eligible));
+    lock(&store.dl().bounds.compaction.0).latest =
+        Some((revision, displaced, before.stack, before.eligible));
     update(&pipeline, "PREFIX : <urn:test:> INSERT DATA { :a0 a :F }");
     let committed = PublicationBasis::upper(&store.engine().snapshot()).expect("the commit's U1");
     assert_eq!(

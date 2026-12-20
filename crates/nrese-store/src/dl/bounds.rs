@@ -616,9 +616,9 @@ fn not_compiled() -> GaveUp {
 /// The store's bounds: U1 for the revision it describes, and the read view of the latest
 /// revision a query asked for.
 ///
-/// **No lock here is held across Rayon work, a wait, or a call into the engine**: under
-/// `state` and `view` runs only serial
-/// work over what is in memory. U1's change, its builds, its taxonomy, a view's runs and its
+/// **No lock here is held across Rayon work, a wait, or a call into the engine**, but for a
+/// read's check of its publication (`published_for_read`, contracts.md): under `state` and
+/// `view` runs only serial work over what is in memory. U1's change, its builds, its taxonomy, a view's runs and its
 /// lazy upper snapshot all run with none held, so whoever waits for one of these locks waits
 /// for a holder that waits for nothing. A build several readers want is built once through a
 /// [`BuildCell`]: a reader off the pool waits for it with its own deadline and stop; one on a
@@ -654,7 +654,8 @@ struct Compaction(Arc<Mutex<Compacting>>);
 
 #[derive(Default)]
 struct Compacting {
-    latest: Option<(u64, TripleVersion, TripleVersion)>,
+    /// The lists a merge is for, with U1's revision and compilation ([`State::compiled`]).
+    latest: Option<(u64, u64, TripleVersion, TripleVersion)>,
     active: bool,
     #[cfg(test)]
     panic_before_merge: bool,
@@ -679,13 +680,15 @@ impl Drop for CompactionOwner<'_> {
 }
 
 impl Compaction {
-    fn take(&self, revision: u64) -> Option<(TripleVersion, TripleVersion)> {
+    /// The merged lists of U1 at `revision`, only for its compilation `compiled`.
+    fn take(&self, revision: u64, compiled: u64) -> Option<(TripleVersion, TripleVersion)> {
         let slot = lock(&self.0);
-        let (_, stack, eligible) = slot.latest.as_ref().filter(|(at, ..)| *at == revision)?;
+        let (.., stack, eligible) =
+            (slot.latest.as_ref()).filter(|(at, of, ..)| (*at, *of) == (revision, compiled))?;
         Some((stack.clone(), eligible.clone()))
     }
 
-    fn publish(&self, revision: u64, upper: Option<&UpperVersion>) {
+    fn publish(&self, revision: u64, compiled: u64, upper: Option<&UpperVersion>) {
         let policy = CompactionPolicy::default();
         let mut slot = lock(&self.0);
         slot.latest = upper
@@ -694,7 +697,7 @@ impl Compaction {
                     || u.stack.needs_compaction(policy)
                     || u.eligible.needs_compaction(policy)
             })
-            .map(|u| (revision, u.stack.clone(), u.eligible.clone()));
+            .map(|u| (revision, compiled, u.stack.clone(), u.eligible.clone()));
         if slot.latest.is_none() || slot.active {
             return;
         }
@@ -705,11 +708,11 @@ impl Compaction {
             let mut owner = CompactionOwner(Some(&shared));
             loop {
                 let mut slot = lock(&shared);
-                let Some((revision, stack, eligible)) = slot.latest.as_ref() else {
+                let Some((revision, compiled, stack, eligible)) = slot.latest.as_ref() else {
                     owner.finish(&mut slot);
                     return;
                 };
-                let revision = *revision;
+                let (revision, compiled) = (*revision, *compiled);
                 let stack = stack.plan_compaction(policy);
                 let eligible = eligible.plan_compaction(policy);
                 #[cfg(test)]
@@ -720,11 +723,14 @@ impl Compaction {
                 let stack = stack.map(|plan| plan.build());
                 let eligible = eligible.map(|plan| plan.build());
                 let mut slot = lock(&shared);
-                let Some((latest, current_stack, current_eligible)) = &mut slot.latest else {
+                let Some((latest, of, current_stack, current_eligible)) = &mut slot.latest else {
                     owner.finish(&mut slot);
                     return;
                 };
-                let mut again = *latest != revision;
+                // Spliced only into its own compilation's lists: a displaced one's merge is let go.
+                let own = *of == compiled;
+                let (stack, eligible) = (stack.filter(|_| own), eligible.filter(|_| own));
+                let mut again = *latest != revision || !own;
                 if let Some(Ok(splice)) = stack
                     && let Ok(Some(merged)) = splice(current_stack)
                 {
@@ -1499,7 +1505,8 @@ pub(crate) fn prepare_with_memory(
                             if change.merges() {
                                 return Ok(None);
                             }
-                            let compacted = store.dl().bounds.compaction.take(base);
+                            let compacted = (compiled)
+                                .and_then(|id| store.dl().bounds.compaction.take(base, id));
                             upper
                                 .stage(
                                     change,
@@ -1790,7 +1797,7 @@ pub(crate) fn install(
             let superseded = state.evict_below(revision);
             drop(state);
             drop(superseded);
-            bounds.compaction.publish(revision, None);
+            bounds.compaction.publish(revision, compiled, None);
             return;
         }
         Prepared::Rebuilt(upper) => publish(
@@ -1846,9 +1853,8 @@ pub(crate) fn install(
         }
     }
     if let Some(s) = state.as_ref().filter(|s| s.revision == revision) {
-        bounds
-            .compaction
-            .publish(revision, s.upper.as_deref().ok().map(|u| &u.version));
+        let upper = s.upper.as_deref().ok().map(|u| &u.version);
+        bounds.compaction.publish(revision, s.compiled, upper);
     }
 }
 

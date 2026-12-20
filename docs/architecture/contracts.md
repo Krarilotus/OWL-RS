@@ -183,6 +183,13 @@ builds, the taxonomy and a view's runs hold none, and a revision's builds go thr
 builds its own instead of waiting). "Before the dictionary" is the guards' place in the hierarchy, not permission to call the dictionary or a
 dictionary callback under one. Until it was changed, `state` was held across that parallel work. At pool widths 1 and 2 the cycle with pool readers
 was reproduced on `2f0d2c9e`.
+One engine call is made under `state`, and only this one: a read that built U1 afresh checks that its publication is the engine's current one
+(`Engine::snapshot`, compared by `Snapshot::same_version`) before it replaces the root (`published_for_read`). The order there is `state` →
+the engine's current-version read lock → its canonical-view budget lock, each released before the call returns. Nothing takes `state` under
+either: publication callbacks and listeners run after `current` is released, the budget setter only replaces its `Arc`, and building the
+snapshot enters no dictionary, writer slot or Rayon work. The check stays under `state` so that no commit installs between it and the
+replacement; outside it, a read of a superseded publication could replace the writer's root. The engine has no lock-free read of its current
+version that would keep `state` a leaf here.
 
 Known bypasses and gaps:
 
