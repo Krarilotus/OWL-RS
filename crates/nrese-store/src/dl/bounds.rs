@@ -308,6 +308,13 @@ impl Slot {
         self.current.take()
     }
 
+    /// Lets U1 of `revision` go where it is another compilation than `compiled`, without
+    /// raising the floor: the latest publication's read that built `compiled` takes its place.
+    fn displace(&mut self, revision: u64, compiled: u64) -> Option<State> {
+        self.current
+            .take_if(|s| s.revision == revision && s.compiled != compiled)
+    }
+
     /// Lets U1 go if `revision` supersedes it.
     fn evict_below(&mut self, revision: u64) -> Option<State> {
         if self.current.as_ref().is_some_and(|s| s.revision < revision) {
@@ -1809,7 +1816,8 @@ pub(crate) fn install(
             },
         ),
         Prepared::Delta(change) => match state.get_mut() {
-            Some(s) if s.revision == preparation.base => {
+            // Only to the compilation the change was computed from.
+            Some(s) if s.revision == preparation.base && s.compiled == change.1.compiled => {
                 if let Ok(upper) = &mut s.upper {
                     let Some(upper) = Arc::get_mut(upper) else {
                         debug_assert!(false, "U1 shared at its commit's install");
@@ -1935,10 +1943,13 @@ fn published_for_read(store: &StoreService, snapshot: &Snapshot) -> Published {
         if recorded.compiled != published.compiled {
             return recorded;
         }
-        // Retained and superseded readers can finish without replacing the writer's root.
+        // Retained and superseded readers can finish without replacing the writer's root. The
+        // latest publication's read replaces a root of another compilation of its revision,
+        // which the next commit's change could not follow.
+        let mut slot = lock(&bounds.state);
         if current() {
-            let mut slot = lock(&bounds.state);
             slot.record_anonymous(revision, anonymous);
+            let displaced = slot.displace(revision, published.compiled);
             publish(
                 &mut slot,
                 State {
@@ -1950,6 +1961,8 @@ fn published_for_read(store: &StoreService, snapshot: &Snapshot) -> Published {
                     off,
                 },
             );
+            drop(slot);
+            drop(displaced);
         }
     }
     published
