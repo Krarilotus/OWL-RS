@@ -100,25 +100,23 @@ impl Context<'_> {
         alone: impl Fn(&GraphPattern) -> NativeResult<Solutions>,
     ) -> NativeResult<Solutions> {
         let fixed = fixed || self.calls_required;
+        let mut keys: Option<Vec<Vec<Variable>>> = None;
         while !waiting.is_empty() {
             if let Some(next) = next_input(&rows, inputs, &waiting, fixed) {
                 rows = step(rows, &inputs[waiting.remove(next)])?;
                 continue;
             }
-            let mut part = vec![waiting.remove(0)];
-            let linked = |i: usize, part: &[usize]| {
-                let keys = join_keys(&inputs[i]);
-                part.iter()
-                    .any(|&j| join_keys(&inputs[j]).iter().any(|k| keys.contains(k)))
-            };
-            while let Some(at) = waiting.iter().position(|&i| linked(i, &part)) {
-                part.push(waiting.remove(at));
-            }
+            // The first waiting input's part, in written order; the rest wait.
+            let keys = keys.get_or_insert_with(|| inputs.iter().map(join_keys).collect());
+            let root = crate::plan::components(waiting.iter().map(|&i| &keys[i][..]));
+            let (part, rest): (Vec<_>, Vec<_>) =
+                (std::mem::take(&mut waiting).into_iter().zip(root)).partition(|&(_, r)| r == 0);
+            waiting = rest.into_iter().map(|(i, _)| i).collect();
+            let part: Vec<usize> = part.into_iter().map(|(i, _)| i).collect();
             if let [one] = part[..] {
                 rows = step(rows, &inputs[one])?;
                 continue;
             }
-            part.sort_unstable();
             let inputs = part.iter().map(|&i| inputs[i].clone()).collect();
             let other = alone(&GraphPattern::Join { inputs })?;
             rows = self.join(rows, other)?;

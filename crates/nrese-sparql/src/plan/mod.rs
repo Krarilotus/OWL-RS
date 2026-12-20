@@ -24,6 +24,9 @@ pub use rewrite::{
 #[cfg(test)]
 thread_local! { pub(crate) static LOWERED_NODES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
 
+use std::collections::HashMap;
+use std::hash::Hash;
+
 use nrese_rdf::Variable;
 use nrese_sparql_syntax::algebra::{
     AggregateExpression, Expression, GraphPattern, OrderExpression, PropertyPathExpression,
@@ -378,6 +381,18 @@ fn parts(scans: Vec<Plan>, others: &[Plan], split: bool) -> Vec<Plan> {
         matches!(term, TermPattern::Variable(_) | TermPattern::BlankNode(_))
             .then(|| term.to_string())
     };
+    // Only a path between two variables or blank nodes can link two sets.
+    let paths: Vec<(String, String)> = (others.iter())
+        .filter_map(|other| match other {
+            Plan::Path {
+                subject, object, ..
+            } => Some((key(subject)?, key(object)?)),
+            _ => None,
+        })
+        .collect();
+    if !split || paths.is_empty() {
+        return vec![Plan::Join(scans)];
+    }
     let mut triple_term = false;
     let keys: Vec<Vec<String>> = (scans.iter())
         .map(|scan| match scan {
@@ -394,37 +409,45 @@ fn parts(scans: Vec<Plan>, others: &[Plan], split: bool) -> Vec<Plan> {
         })
         .collect();
     // Each scan's part: the first scan it reaches through shared keys.
-    let mut part: Vec<usize> = (0..scans.len()).collect();
-    while let Some((i, j)) = (0..scans.len())
-        .flat_map(|i| (0..scans.len()).map(move |j| (i, j)))
-        .find(|&(i, j)| part[j] < part[i] && keys[i].iter().any(|k| keys[j].contains(k)))
-    {
-        part[i] = part[j];
-    }
-    let part_of = |end: &TermPattern| {
-        let key = key(end)?;
-        keys.iter().position(|k| k.contains(&key)).map(|s| part[s])
-    };
-    let linked = others.iter().any(|other| match other {
-        Plan::Path {
-            subject, object, ..
-        } => {
-            matches!((part_of(subject), part_of(object)), (Some(a), Some(b)) if a != b)
-        }
-        _ => false,
-    });
-    if !split || !linked || triple_term {
+    let part = components(keys.iter().map(Vec::as_slice));
+    let part_of: HashMap<&String, usize> = (keys.iter().zip(&part))
+        .flat_map(|(keys, &p)| keys.iter().map(move |k| (k, p)))
+        .collect();
+    let linked = paths
+        .iter()
+        .any(|(a, b)| matches!((part_of.get(a), part_of.get(b)), (Some(x), Some(y)) if x != y));
+    if !linked || triple_term {
         return vec![Plan::Join(scans)];
     }
-    let mut joins: Vec<(usize, Vec<Plan>)> = Vec::new();
+    let mut joins: Vec<Vec<Plan>> = scans.iter().map(|_| Vec::new()).collect();
     for (scan, p) in scans.into_iter().zip(part) {
-        match joins.iter_mut().find(|(q, _)| *q == p) {
-            Some((_, join)) => join.push(scan),
-            None => joins.push((p, vec![scan])),
+        joins[p].push(scan);
+    }
+    let joins = joins.into_iter().filter(|join| !join.is_empty());
+    joins.map(Plan::Join).collect()
+}
+
+/// For each of `items` (its keys), the least index of the items it reaches through shared
+/// keys: one pass over the keys (a union-find whose roots are the least indices).
+pub(crate) fn components<'k, K: Hash + Eq + 'k>(
+    items: impl IntoIterator<Item = &'k [K]>,
+) -> Vec<usize> {
+    fn root(parent: &mut [usize], mut i: usize) -> usize {
+        while parent[i] != i {
+            parent[i] = parent[parent[i]];
+            i = parent[i];
+        }
+        i
+    }
+    let mut parent: Vec<usize> = Vec::new();
+    let mut first: HashMap<&K, usize> = HashMap::new();
+    for (i, keys) in items.into_iter().enumerate() {
+        parent.push(i);
+        for key in keys {
+            let j = *first.entry(key).or_insert(i);
+            let (a, b) = (root(&mut parent, i), root(&mut parent, j));
+            parent[a.max(b)] = a.min(b);
         }
     }
-    joins
-        .into_iter()
-        .map(|(_, join)| Plan::Join(join))
-        .collect()
+    (0..parent.len()).map(|i| root(&mut parent, i)).collect()
 }
