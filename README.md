@@ -10,8 +10,8 @@ carries a status that says whether rows may be missing.
   Protocol and RDF4J's protocol over HTTP, and a browser console.
 - It takes one writer at a time, and the data must fit one machine: read replicas follow it,
   but nothing fails over or partitions the data ([limits](docs/limits.md)).
-- These pages describe release 1.5.0, tagged `v1.5.0`, which the [quick start](#quick-start)
-  builds.
+- These pages describe release 1.5.1, tagged `v1.5.1`. The [quick start](#quick-start) builds
+  release 1.5.0.
 
 ## What it does
 

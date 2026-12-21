@@ -323,7 +323,7 @@ dependencies = [
 
 [[package]]
 name = "nrese-engine"
-version = "1.5.0"
+version = "1.5.1"
 dependencies = [
  "aho-corasick",
  "crc32fast",
@@ -344,7 +344,7 @@ dependencies = [
 
 [[package]]
 name = "nrese-exec"
-version = "1.5.0"
+version = "1.5.1"
 dependencies = [
  "foldhash 0.2.0",
  "hashbrown 0.16.1",
@@ -355,7 +355,7 @@ dependencies = [
 
 [[package]]
 name = "nrese-rdf"
-version = "1.5.0"
+version = "1.5.1"
 dependencies = [
  "foldhash 0.2.0",
  "nrese-xsd",
@@ -366,7 +366,7 @@ dependencies = [
 
 [[package]]
 name = "nrese-vector"
-version = "1.5.0"
+version = "1.5.1"
 dependencies = [
  "nrese-exec",
  "parking_lot",
@@ -375,7 +375,7 @@ dependencies = [
 
 [[package]]
 name = "nrese-xsd"
-version = "1.5.0"
+version = "1.5.1"
 dependencies = [
  "iri-string",
  "regex-syntax",
