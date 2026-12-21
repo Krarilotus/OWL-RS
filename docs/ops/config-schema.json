@@ -700,7 +700,7 @@
         },
         "threads": {
           "default": 0,
-          "description": "Under owl2-dl, the workers of a classification (0: every core).",
+          "description": "Under owl2-dl, the workers of a classification, of the commit gate's consistency check and of the exact query services (0: every core).",
           "minimum": 0,
           "type": "integer",
           "x-env": "NRESE_DL_THREADS"

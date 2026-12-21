@@ -1014,7 +1014,7 @@
       },
       "choices": null,
       "delimiter": null,
-      "doc": "Under owl2-dl, the workers of a classification (0: every core).",
+      "doc": "Under owl2-dl, the workers of a classification, of the commit gate's consistency check and of the exact query services (0: every core).",
       "env": "NRESE_DL_THREADS",
       "fallback_env": null,
       "key": "dl.threads",
