@@ -1058,7 +1058,7 @@ pub(super) const DL_THREADS: Setting = setting(
     "NRESE_DL_THREADS",
     Integer,
     Unset::Number(nrese_store::dl::config::DEFAULT_DL_THREADS as u64),
-    "Under owl2-dl, the workers of a classification (0: every core).",
+    "Under owl2-dl, the workers of a classification, of the commit gate's consistency check and of the exact query services (0: every core).",
 );
 
 pub(super) const DL_MAX_NODES: Setting = setting(
