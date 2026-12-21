@@ -70,7 +70,9 @@ There is no published binary yet: `cargo build --release -p nrese-server` builds
 console [built first](../dev/getting-started.md#build-the-user-frontend) if you want it).
 Put the binary in `/opt/nrese/bin/`, the settings in `/etc/nrese/` and the data in
 `/var/lib/nrese/data`, owned by a non-login user `nrese`. The server logs to standard output, so
-the journal has its log. `/etc/nrese/nrese.env` is as above, with `NRESE_STORE_MODE=on-disk` and
+the journal has its log. `nrese-server serve` writes its log to standard output; a program that
+runs it as a child process must read that output for as long as the server runs, or the server
+can stop answering once the pipe is full. `/etc/nrese/nrese.env` is as above, with `NRESE_STORE_MODE=on-disk` and
 `NRESE_DATA_DIR=/var/lib/nrese/data`, readable by `nrese` alone.
 
 ```ini

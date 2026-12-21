@@ -28,8 +28,7 @@ carries a status that says whether rows may be missing.
   inconsistent, and with the SHACL gate set to `enforce`, when it introduces a violation. The
   response gives the reason, as far as the writer may read the data behind it. Not every such
   write is found: for instance, under `owl2-dl` a consistency check that isn't decided within its
-  budget lets the write through, marked `unknown` ([reasoning limits](docs/limits.md#reasoning)),
-  and the gate can miss a violation deep in a recursive shape ([SHACL limits](docs/limits.md#shacl)).
+  budget lets the write through, marked `unknown` ([reasoning limits](docs/limits.md#reasoning)).
 - **Every answer carries a status.** `complete`, `sound-only` (rows may be missing), `unsound`
   (rows may be missing or wrong) or `not-certified`, in a header on every query answer over HTTP
   ([what an answer promises](docs/what-it-covers.md#what-an-answer-promises)).
@@ -160,7 +159,7 @@ on with `NRESE_REASONING_MODE=owl2-dl` and `NRESE_SHACL_GATE=enforce`.
 | Understand an error | [status codes](docs/ops/http-api.md#status-codes), [startup errors](docs/ops/server-setup.md#startup-errors) |
 | Look up a word | the [glossary](docs/glossary.md) |
 | Build it from source, or use a crate on its own | [getting started](docs/dev/getting-started.md), [the crates](docs/ARCHITECTURE.md#24-dependencies-and-using-a-crate-on-its-own) |
-| See what changed | the [release notes](docs/releases/v1.5.md) |
+| See what changed | the [release notes](docs/releases/v1.5.1.md) |
 | Work on NRESE | [contributing](CONTRIBUTING.md), the [architecture](docs/ARCHITECTURE.md) and the [contributors' map](docs/README.md) |
 
 ## Licence
