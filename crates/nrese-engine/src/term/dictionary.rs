@@ -977,9 +977,9 @@ impl Dictionary {
                         );
                         drop(documents);
                         drop(keys);
-                        if let Some(parts) = parts {
+                        if let Some(mut parts) = parts {
                             text.fill(
-                                &parts,
+                                &mut parts,
                                 #[cfg(test)]
                                 probe.as_deref(),
                             );
@@ -1036,9 +1036,9 @@ impl Dictionary {
                         );
                         drop(documents);
                         drop(chunks);
-                        if let Some(parts) = parts {
+                        if let Some(mut parts) = parts {
                             text.fill(
-                                &parts,
+                                &mut parts,
                                 #[cfg(test)]
                                 probe.as_deref(),
                             );

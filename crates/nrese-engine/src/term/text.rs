@@ -489,8 +489,8 @@ impl TextIndex {
     /// dictionary's locks.
     #[cfg(test)]
     pub(crate) fn extend(&mut self, documents: &[(u64, &str)]) {
-        if let Some(parts) = self.tokenize(documents, None) {
-            self.fill(&parts, None);
+        if let Some(mut parts) = self.tokenize(documents, None) {
+            self.fill(&mut parts, None);
         }
     }
 
@@ -546,29 +546,42 @@ impl TextIndex {
     }
 
     /// Second half of a batch extension: fills each shard in parallel through
-    /// [`nrese_exec::slices`] from `parts` in part order, borrowing each word and cloning only
-    /// a new one into the shard. The caller drops `parts` afterwards.
+    /// [`nrese_exec::slices`] from `parts` in part order. A word already in the shard is
+    /// borrowed for the lookup; a new one is moved out of its entry into the shard, leaving
+    /// the entry's word empty. The caller drops `parts` afterwards.
     pub(crate) fn fill(
         &mut self,
-        parts: &TextParts,
+        parts: &mut TextParts,
         #[cfg(test)] probe: Option<&test_support::BuildProbe>,
     ) {
         let shard_lanes = parts.lanes.min(self.shards.len());
+        let part_count = parts.parts.len();
+        // Each shard with its entry lists, borrowed from every part in part order.
+        let mut work: Vec<_> = self
+            .shards
+            .iter_mut()
+            .map(|shard| (shard, Vec::with_capacity(part_count)))
+            .collect();
+        for by_shard in &mut parts.parts {
+            for ((_, lists), entries) in work.iter_mut().zip(by_shard) {
+                lists.push(entries);
+            }
+        }
         let new_words: usize =
-            nrese_exec::slices::map_mut(&mut self.shards, shard_lanes, |s, shard| {
+            nrese_exec::slices::map_mut(&mut work, shard_lanes, |_, (shard, lists)| {
                 #[cfg(test)]
                 if let Some(probe) = probe {
                     probe.on_item(test_support::Site::TextShards);
                 }
                 let mut new_words = 0;
-                for by_shard in &parts.parts {
-                    for (word, document, count) in &by_shard[s] {
+                for entries in lists.iter_mut() {
+                    for (word, document, count) in entries.iter_mut() {
                         match shard.get_mut(word.as_ref()) {
                             Some(postings) => postings.push(*document, *count),
                             None => {
                                 let mut postings = Postings::default();
                                 postings.push(*document, *count);
-                                shard.insert(word.clone(), postings);
+                                shard.insert(std::mem::take(word), postings);
                                 new_words += 1;
                             }
                         }
