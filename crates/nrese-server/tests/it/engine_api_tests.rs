@@ -1778,6 +1778,65 @@ async fn query_results_are_pinned_listed_and_unpinned() {
     assert_eq!(status, StatusCode::NO_CONTENT);
 }
 
+/// A pin request runs its query within the route's query memory (`budgets.query_memory`), as
+/// every query route does: a query that needs more is refused as a query is, 413, though the
+/// result cache has room for its result.
+///
+/// - Input: a 16 MiB result cache; 10,000 triples `<urn:sN> <urn:p> <urn:oN>`; a query memory
+///   limit of 64 KiB; `SELECT ?s ?o WHERE { ?s <urn:p> ?o }` (160,000 bytes of rows) put as a
+///   pin.
+/// - Expected: 413, a problem naming the setting.
+#[tokio::test]
+async fn a_pin_request_keeps_to_the_routes_query_memory() {
+    let store = StoreService::new(StoreConfig {
+        query_cache_bytes: 16 << 20,
+        ..StoreConfig::in_memory()
+    })
+    .unwrap();
+    let data: String = (0..10_000)
+        .map(|i| format!("<urn:s{i}> <urn:p> <urn:o{i}> . "))
+        .collect();
+    // Written within the default limits: an update keeps to the query memory too.
+    let writer = test_app_with_store(
+        store.clone(),
+        PolicyConfig::default(),
+        ReasonerConfig::default(),
+    )
+    .unwrap();
+    let (status, text) = send(
+        &writer,
+        Method::POST,
+        "/api/v1/repositories/nrese/update",
+        Some("application/sparql-update"),
+        &format!("INSERT DATA {{ {data} }}"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{text}");
+    let mut policy = PolicyConfig::default();
+    policy.limits.max_query_memory_bytes = 64 << 10;
+    let app = test_app_with_store(store, policy, ReasonerConfig::default()).unwrap();
+    let (status, text) = send(
+        &app,
+        Method::PUT,
+        "/api/v1/repositories/nrese/cache/pins/everything",
+        Some("application/sparql-query"),
+        "SELECT ?s ?o WHERE { ?s <urn:p> ?o }",
+    )
+    .await;
+    eprintln!("{status}: {text}");
+    assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE, "{text}");
+    let problem: serde_json::Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(
+        problem["type"], "https://nrese.dev/problems/payload-too-large",
+        "{problem}"
+    );
+    let detail = problem["detail"].as_str().unwrap_or_default();
+    assert!(
+        detail.ends_with("(budgets.query_memory, NRESE_MAX_QUERY_MEMORY_BYTES)"),
+        "{problem}"
+    );
+}
+
 /// Pinning a query whose client is gone stops: the server drops the handler, and the
 /// pin's query ends at its next cancellation check instead of running on unobserved (the
 /// contract of `http::blocking`, which the server's other blocking handlers follow).
