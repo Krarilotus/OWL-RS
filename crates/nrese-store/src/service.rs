@@ -3523,13 +3523,18 @@ impl StoreService {
     ///
     /// The answer says what it carries (`expected`): one that doesn't hold exactly that is
     /// refused with nothing applied. `stop` ends it between records; what was published
-    /// before stays ([`nrese_engine::Applied`]).
+    /// before stays ([`nrese_engine::Applied`]). On a store that isn't a read replica
+    /// ([`crate::StoreConfig::replica`]) it is refused before anything changes, its marker
+    /// included ([`crate::StoreError::NotAReplica`]).
     pub fn apply_replication_log(
         &self,
         frames: &[u8],
         expected: &nrese_engine::LogExpectation,
         stop: &StopSource,
     ) -> StoreResult<nrese_engine::Applied> {
+        if !self.config.replica {
+            return Err(crate::StoreError::NotAReplica);
+        }
         // A marker left from a start as a primary would vouch, after a restart, for the
         // records applied here (nothing reasons on a replica to write one again).
         if self.marker.load(std::sync::atomic::Ordering::Acquire) {
