@@ -312,9 +312,9 @@ fn data_values_are_compared_by_value() {
     }
 }
 
-/// A value written two ways where a key compares it opens only the predicates that hold it:
-/// a read of an unrelated predicate in a store of a few thousand facts is still answered
-/// from the lower bound alone, complete.
+/// A value written two ways where a key compares it (`"07"` and `"7"` under `:k`), beside two
+/// thousand `:knows` and `:name` facts: the read `:i0 :knows ?x` gives `:i1`, complete, by
+/// closed predicates.
 #[test]
 fn a_value_written_two_ways_leaves_an_unrelated_read_closed() {
     let mut data = String::from(
