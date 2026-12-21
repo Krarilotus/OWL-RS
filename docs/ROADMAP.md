@@ -89,7 +89,8 @@ performance plan in [design/owl2-dl-performance.md](design/owl2-dl-performance.m
    one proof format for RL, EL and DL steps with justifications, the W3C suite and the reference
    reasoners (Konclude, HermiT, Openllet, ELK), with disputes settled by hand, never by majority.
 2. The engine is done for coverage, and its performance is open. The hypertableau was made
-   complete first (every case of the W3C DL suite decided), with fast layers in front of it, a
+   complete first (every case of the W3C DL suite decided in v1.5.0; since then two that the suite
+   marks DL though their texts aren't OWL 2 DL are left open), with fast layers in front of it, a
    context-saturation core whose rule families switch on step by step (the Horn stage done, the
    SRIQ and SROIQ stages open) and the EL saturation as a separate fast path. The fallback is
    decided by measured growth. Speed on the ORE 2015 classifications is the open work
