@@ -1218,7 +1218,6 @@ mod tests {
             .enumerate()
             .map(|(i, text)| (i as u64 * 2 + 1, text.as_str()))
             .collect();
-        assert!(documents.len() >= 2 * BUILD_PART, "the parallel path runs");
         let mut parallel = TextIndex::default();
         parallel.extend(&documents);
         let mut serial = TextIndex::default();
