@@ -71,8 +71,9 @@ console [built first](../dev/getting-started.md#build-the-user-frontend) if you 
 Put the binary in `/opt/nrese/bin/`, the settings in `/etc/nrese/` and the data in
 `/var/lib/nrese/data`, owned by a non-login user `nrese`. The server logs to standard output, so
 the journal has its log. `nrese-server serve` writes its log to standard output; a program that
-runs it as a child process must read that output for as long as the server runs, or the server
-can stop answering once the pipe is full. `/etc/nrese/nrese.env` is as above, with `NRESE_STORE_MODE=on-disk` and
+runs it as a child process and takes that output through a pipe must read it for as long as the
+server runs, or the server can stop answering once the pipe is full. Output left to the parent's
+own, or sent to a file, needs no reader. `/etc/nrese/nrese.env` is as above, with `NRESE_STORE_MODE=on-disk` and
 `NRESE_DATA_DIR=/var/lib/nrese/data`, readable by `nrese` alone.
 
 ```ini
