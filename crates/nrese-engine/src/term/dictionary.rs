@@ -997,8 +997,9 @@ impl Dictionary {
                                 if let Some(probe) = probe_ref {
                                     probe.on_item(super::text::test_support::Site::IriNames);
                                 }
-                                // Sized for the whole range, so the chunk never grows.
-                                let mut out = Vec::with_capacity((to - from) as usize);
+                                // Grown as names are found, so non-IRI keys in the range reserve
+                                // no capacity.
+                                let mut out = Vec::new();
                                 for index in from..to {
                                     if let TermView::Iri(iri) = view_key(&inner_ref.key(index))
                                         && let Some(words) = super::text::local_name_text(iri)
