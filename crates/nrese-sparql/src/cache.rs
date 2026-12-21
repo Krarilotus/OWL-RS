@@ -28,8 +28,7 @@
 //!
 //! **Computed once.** A part requested while another query computes it waits for that
 //! result instead of computing it again (QLever's `computeOnce`); a waiter gets the result
-//! even if it isn't admitted, as long as it fits the cache's share of one part, and computes
-//! it itself if it is larger or the other query fails. A request
+//! even if it isn't admitted, and computes it itself if the other query fails. A request
 //! on a Rayon worker never waits: it computes the part itself (research-designs.md §8).
 //!
 //! **Serialised answers.** A query's whole answer is also kept as the bytes of each
@@ -555,17 +554,12 @@ pub(crate) struct Computing<'c> {
 }
 
 impl Computing<'_> {
-    /// Whether a part of `bytes` that took `cost` to compute is wanted: always, if pinned
-    /// (`store` weighs the copy and refuses a pin that doesn't fit); else weighed as its
-    /// entry, if the cache would admit it, or a query waits for it and it fits the cache's
-    /// share of one part (past it, each computes its own).
+    /// Whether a part of `bytes` that took `cost` to compute is wanted: the cache would
+    /// admit it (weighed as its entry), or a query waits for it.
     pub(crate) fn wants(&self, bytes: usize, cost: Duration) -> bool {
-        if self.cache.state().pinned(&self.key.part) {
-            return true;
-        }
-        let bytes = self.key.entry(bytes);
-        let waited = self.flight.waiters.load(Ordering::Acquire) > 0;
-        (waited && bytes <= self.cache.capacity / 4) || self.cache.worth(bytes, cost, MIN_COST)
+        self.flight.waiters.load(Ordering::Acquire) > 0
+            || self.cache.state().pinned(&self.key.part)
+            || self.cache.worth(self.key.entry(bytes), cost, MIN_COST)
     }
 
     /// Hands `part` (if it was computed and wanted) to the waiters and offers it to the
@@ -596,8 +590,8 @@ impl Drop for Computing<'_> {
 }
 
 impl ResultCache {
-    /// A cache of `capacity` bytes; 0 keeps nothing, and hands a waiter nothing either (no
-    /// part fits its share of one part, [`Computing::wants`]).
+    /// A cache of `capacity` bytes; 0 keeps nothing (but still computes concurrent
+    /// requests for the same part once).
     pub fn new(capacity: usize) -> Self {
         Self {
             capacity,
@@ -1336,38 +1330,6 @@ mod tests {
             (before.misses + 1, before.stored, before.rejected + 1),
             "{after:?}"
         );
-    }
-
-    /// A part another query waits for is handed to it only within the cache's share of one
-    /// part (a quarter of its capacity); past that share nothing is copied, and the waiter
-    /// computes its own, as after a failed computation.
-    ///
-    /// - Input: a 64 KiB cache; a part claimed while another query waits for it; a part of
-    ///   1 KiB too cheap to keep, and one of 32 KiB, weighed by the computing query.
-    /// - Expected: the small one is wanted for the waiter, the large one isn't; the waiter
-    ///   is given nothing.
-    #[test]
-    fn a_waiter_wants_no_part_past_the_caches_share() {
-        let one = published(1);
-        let cache = ResultCache::new(64 << 10);
-        let at = key(&one, "waited");
-        let Claim::Compute(computing) = claim(&cache, &at, None) else {
-            panic!("a miss")
-        };
-        let flight = std::thread::scope(|scope| {
-            scope
-                .spawn(|| match claim(&cache, &at, None) {
-                    Claim::Wait(flight) => flight,
-                    _ => panic!("computed elsewhere"),
-                })
-                .join()
-                .unwrap()
-        });
-        let cheap = Duration::from_micros(1);
-        assert!(computing.wants(1 << 10, cheap), "within the share");
-        assert!(!computing.wants(32 << 10, SLOW), "past the share");
-        drop(computing);
-        assert!(flight.wait(|| false).unwrap().is_none());
     }
 
     /// A part is weighed before it is copied as the entry the cache would keep: its key
