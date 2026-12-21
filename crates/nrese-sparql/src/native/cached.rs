@@ -252,11 +252,11 @@ impl Context<'_> {
                 self.built_within()?;
                 let cost = start.elapsed();
                 // Weighed whole, its computed terms too, before any of them is copied; by its
-                // id table first, which no terms make lighter. A pin the cache can't hold is
-                // refused by `finish`.
+                // id table first, which no terms make lighter. A pin request always makes its
+                // part; a pin the cache can't hold is refused by `finish`.
                 #[cfg(test)]
                 around_weighing(&scope.cache, token, &key, true);
-                let wants = |bytes| computing.wants(bytes, cost);
+                let wants = |bytes| pin.is_some() || computing.wants(bytes, cost);
                 let held = wants(solutions.table.memory_bytes()).then(|| self.held(&solutions));
                 let held = held.filter(|held| wants(self.part_bytes(&solutions, held)));
                 #[cfg(test)]
