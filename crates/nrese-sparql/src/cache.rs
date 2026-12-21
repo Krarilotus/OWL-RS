@@ -1804,18 +1804,21 @@ mod tests {
     }
 
     /// What a pin registered late ([`late_pin`]) came to: the pinning query's answer (its
-    /// rows), the cache's pins as revision and rows, and the snapshot's revision.
+    /// rows), what the computing query's `finish` returned, the cache's pins as revision and
+    /// rows, and the snapshot's revision.
     struct LatePin {
         answer: Result<usize, crate::results::QueryEvaluationError>,
+        finished: Result<(), String>,
         pins: Vec<(Option<u64>, usize)>,
         revision: u64,
     }
 
     /// `SELECT DISTINCT ?s WHERE { ?s <urn:p> ?o }` over `subjects` subjects with `objects`
-    /// objects each, pinned after the query computing its part refused that part: in a
-    /// 16 KiB cache an ordinary claim of the part the query pins, which an ordinary query waits
-    /// for, refuses 32,000 bytes cheaply; the query is then evaluated with a pin, which waits;
-    /// the ordinary claim finishes without a part.
+    /// objects each, pinned after the query computing its part decided whether to make that
+    /// part: in a 16 KiB cache an ordinary claim of the part the query pins, which an ordinary
+    /// query waits for, weighs 32,000 bytes cheaply and makes the part if it is wanted, as
+    /// `eval_cached` does; the query is then evaluated with a pin, which waits; the ordinary
+    /// claim finishes with what it made.
     fn late_pin(subjects: usize, objects: usize) -> LatePin {
         let text = "SELECT DISTINCT ?s WHERE { ?s <urn:p> ?o }";
         let query = nrese_sparql_syntax::SparqlParser::new()
@@ -1855,10 +1858,24 @@ mod tests {
         let roomy = Arc::new(ResultCache::new(1 << 20));
         run(&roomy).unwrap();
         let part = Arc::clone(&roomy.state().pins.values().next().expect("pinned").part);
+        // The result as the computing query makes it: a copy of the part kept there.
+        let result = || {
+            let state = roomy.state();
+            let kept = state.entries.iter().find(|(key, _)| *key.part == *part);
+            let Some(Payload::Part(kept)) = kept.map(|(_, entry)| &entry.payload) else {
+                panic!("the pinned part is kept")
+            };
+            Part {
+                vars: kept.vars.clone(),
+                table: kept.table.clone(),
+                ordered: kept.ordered,
+                computed: kept.computed.clone(),
+            }
+        };
         let cache = Arc::new(ResultCache::new(16 << 10));
         let at = Probe {
             snapshot: snapshot.clone(),
-            part,
+            part: Arc::clone(&part),
         };
         let Claim::Compute(computing) = claim(&cache, &at, None) else {
             panic!("a miss")
@@ -1872,8 +1889,8 @@ mod tests {
                 .join()
                 .unwrap()
         });
-        assert!(!computing.wants(32_000, cheap), "refused while unpinned");
-        let answer = std::thread::scope(|scope| {
+        let made = computing.wants(32_000, cheap).then(result);
+        let (answer, finished) = std::thread::scope(|scope| {
             let pinning = scope.spawn(|| run(&cache));
             let start = std::time::Instant::now();
             while ordinary.waiters.load(Ordering::Acquire) < 2 {
@@ -1881,45 +1898,48 @@ mod tests {
                 assert!(start.elapsed() < Duration::from_secs(10), "no wait in 10 s");
                 std::thread::yield_now();
             }
-            computing.finish(None, cheap).unwrap();
-            pinning.join().unwrap()
+            let finished = computing.finish(made, cheap);
+            (pinning.join().unwrap(), finished)
         });
-        assert!(ordinary.wait(|| false).unwrap().is_none());
         LatePin {
             answer,
+            finished,
             pins: cache.pins().iter().map(|p| (p.revision, p.rows)).collect(),
             revision: snapshot.revision(),
         }
     }
 
-    /// A pin registered after the query computing its part refused that part is stored when
-    /// it fits: the pinning query, its wait ended empty, never succeeds without its result.
+    /// A pin registered while another query computes its part, after that query weighed it,
+    /// is stored when it fits: a part a query waits for is made, and the cache stores it as
+    /// the pin.
     ///
     /// - Input: [`late_pin`] over one subject with 4,000 objects (one row, 32,000 bytes of
     ///   buffers).
-    /// - Expected: the pin holds the one row at the snapshot's revision; the query answers it.
+    /// - Expected: the pin holds the one row at the snapshot's revision; the pinning query
+    ///   answers it, and the computing query's `finish` succeeds.
     #[test]
     fn a_late_pin_of_one_row_is_stored() {
         let late = late_pin(1, 4_000);
         assert_eq!(late.pins, [(Some(late.revision), 1)], "pinned");
         assert_eq!(late.answer.as_ref().ok(), Some(&1), "{:?}", late.answer);
+        assert_eq!(late.finished, Ok(()));
     }
 
-    /// A pin registered after the query computing its part refused that part is refused when
-    /// it doesn't fit, as any pin past the cache's budget is.
+    /// A pin registered while another query computes its part, after that query weighed it,
+    /// is refused when it doesn't fit, as any pin past the cache's budget is.
     ///
     /// - Input: [`late_pin`] over 4,000 subjects with one object each (4,000 rows).
-    /// - Expected: the query is refused for the result cache's budget; no pin is left.
+    /// - Expected: no pin is left; the computing query's `finish` reports the refusal for the
+    ///   result cache's budget.
     #[test]
     fn a_late_pin_past_the_cache_is_refused() {
-        use crate::results::QueryEvaluationError;
         let late = late_pin(4_000, 1);
+        assert!(late.pins.is_empty(), "no pin left: {:?}", late.pins);
         assert!(
-            matches!(&late.answer, Err(QueryEvaluationError::Argument(refusal))
+            matches!(&late.finished, Err(refusal)
                 if refusal.contains("more than the result cache's budget")),
             "{:?}",
-            late.answer
+            late.finished
         );
-        assert!(late.pins.is_empty(), "no pin left: {:?}", late.pins);
     }
 }
