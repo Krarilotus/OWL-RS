@@ -3419,7 +3419,8 @@ enum Verdict {
     Agree,
     /// The planner's known fault: native was refused for memory, the other two answered alike,
     /// and native's plan joins a group's triple patterns as one cross product that the
-    /// group's paths link (the shape, as text). Native has no rows here, so none is excused.
+    /// group's paths link, where the planner leaves the group merged ([`chain_cross_product`];
+    /// the shape, as text). Native has no rows here, so none is excused.
     Known(String),
     Disagree,
 }
@@ -3472,11 +3473,22 @@ fn recheck_outcome(again: &Answers, text: &str) -> Recheck {
 
 /// The first `bgp` in `steps` whose triple patterns fall in two or more groups sharing no
 /// name (`?x`, `_:x`), two of which a `path` beside it (under its parent, or under the
-/// filter's parent where the parent is its filter) links: as text.
+/// filter's parent where the parent is its filter) links: as text. Only a `bgp` the planner
+/// leaves merged counts: under `GRAPH ?var`, with a triple term, or in a join with an
+/// `ORDER BY` inside.
 fn chain_cross_product(steps: &[PlannedStep]) -> Option<String> {
     let parent = |i: usize| (0..i).rev().find(|&p| steps[p].depth < steps[i].depth);
     let children = |i: Option<usize>| i.map_or(vec![], |i| plan_children(steps, i));
-    for i in (0..steps.len()).filter(|&i| steps[i].operator == "bgp") {
+    let below =
+        |p: usize| (p + 1..steps.len()).take_while(move |&s| steps[s].depth > steps[p].depth);
+    let merged = |i: usize| {
+        let mut ancestors = std::iter::successors(parent(i), |&p| parent(p));
+        let join = ancestors.clone().find(|&p| steps[p].operator == "join");
+        ancestors.any(|p| steps[p].operator == "graph" && steps[p].detail.starts_with('?'))
+            || below(i).any(|s| steps[s].detail.contains("<<"))
+            || join.is_some_and(|j| below(j).any(|s| steps[s].operator == "order"))
+    };
+    for i in (0..steps.len()).filter(|&i| steps[i].operator == "bgp" && merged(i)) {
         let scans: Vec<BTreeSet<&str>> = (plan_children(steps, i).iter())
             .map(|&s| plan_names(&steps[s].detail))
             .collect();
@@ -4030,7 +4042,8 @@ fn two_sequences_plan(as_written: bool) -> Vec<PlannedStep> {
 /// Spec (the mixed differential's one counted disagreement, [`Verdict::Known`]): a case is
 /// the known fault only where native was refused for memory, as written answered, the
 /// reference (where it judges) agrees with as written, and native's plan joins a group's
-/// triple patterns as one cross product its paths link. Any other disagreement fails.
+/// triple patterns as one cross product its paths link, in a place the planner leaves
+/// merged (here under `GRAPH ?g`). Any other disagreement fails, that shape elsewhere too.
 #[test]
 fn only_a_memory_refusal_of_the_cross_product_shape_is_the_known_fault() {
     let ok = || -> Rows { Ok(vec!["<a>\t<b>".to_owned()]) };
@@ -4041,8 +4054,19 @@ fn only_a_memory_refusal_of_the_cross_product_shape_is_the_known_fault() {
         as_written: ok(),
         reference: Some(ok()),
     };
-    let of = |answers: Answers, as_written_plan: bool| {
-        verdict(&answers, || Some(two_sequences_plan(as_written_plan)), "")
+    let of = |answers: Answers, plan: Vec<PlannedStep>| verdict(&answers, || Some(plan), "");
+    // The merged plan inside `GRAPH ?g`.
+    let in_graph = || {
+        let mut steps = two_sequences_plan(false);
+        steps.iter_mut().skip(1).for_each(|step| step.depth += 1);
+        let graph = PlannedStep {
+            depth: 1,
+            operator: "graph".to_owned(),
+            detail: "?g".to_owned(),
+            estimated_rows: None,
+        };
+        steps.insert(1, graph);
+        steps
     };
     let shape = "6 triple patterns in 6 groups, two linked by the path _:b0 (<p3>)? _:b1";
     let agree = Answers {
@@ -4050,30 +4074,32 @@ fn only_a_memory_refusal_of_the_cross_product_shape_is_the_known_fault() {
         native_refused_for_memory: false,
         ..known()
     };
-    assert_eq!(of(agree, false), Verdict::Agree);
-    assert_eq!(of(known(), false), Verdict::Known(shape.to_owned()));
+    assert_eq!(of(agree, in_graph()), Verdict::Agree);
+    assert_eq!(of(known(), in_graph()), Verdict::Known(shape.to_owned()));
     let unjudged = Answers {
         reference: None,
         ..known()
     };
-    assert_eq!(of(unjudged, false), Verdict::Known(shape.to_owned()));
+    assert_eq!(of(unjudged, in_graph()), Verdict::Known(shape.to_owned()));
     // Refused for memory, the plan along the chains.
-    assert_eq!(of(known(), true), Verdict::Disagree);
+    assert_eq!(of(known(), two_sequences_plan(true)), Verdict::Disagree);
+    // Refused for memory, the cross product in a group the planner splits.
+    assert_eq!(of(known(), two_sequences_plan(false)), Verdict::Disagree);
     let other_error = Answers {
         native_refused_for_memory: false,
         ..known()
     };
-    assert_eq!(of(other_error, false), Verdict::Disagree);
+    assert_eq!(of(other_error, in_graph()), Verdict::Disagree);
     let as_written_refused = Answers {
         as_written: Err("refused".to_owned()),
         ..known()
     };
-    assert_eq!(of(as_written_refused, false), Verdict::Disagree);
+    assert_eq!(of(as_written_refused, in_graph()), Verdict::Disagree);
     let reference_differs = Answers {
         reference: Some(Ok(vec![])),
         ..known()
     };
-    assert_eq!(of(reference_differs, false), Verdict::Disagree);
+    assert_eq!(of(reference_differs, in_graph()), Verdict::Disagree);
 }
 
 /// Spec (the recheck of a known fault's case, [`recheck_outcome`]): it passes as refused
@@ -4188,17 +4214,6 @@ fn two_sequences_plan_of_710061() -> Option<Vec<PlannedStep>> {
     Some(planned.ok()?.steps)
 }
 
-/// Spec (the mixed differential's known fault, on a real evaluation): the two sequences,
-/// natively refused within 64 MiB while as written answers, are the known fault.
-#[test]
-fn two_sequences_refused_for_memory_are_the_known_fault() {
-    let answers = known_fault_case("710061", TWO_SEQUENCES, Setting::Spatial, 64);
-    let native = answers.native.as_ref().map(Vec::len);
-    assert!(answers.native_refused_for_memory, "native: {native:?}");
-    let got = verdict(&answers, two_sequences_plan_of_710061, TWO_SEQUENCES);
-    assert!(matches!(got, Verdict::Known(_)), "{got:?}");
-}
-
 /// Spec (no row is excused): the same two sequences within a budget they fit, native
 /// answering with one row more than as written, disagree, so the differential fails.
 #[test]
@@ -4212,53 +4227,93 @@ fn a_row_added_to_native_rows_of_the_known_shape_disagrees() {
     assert_eq!(got, Verdict::Disagree);
 }
 
-/// Known open fault (scripts/lib/known-faults.tsv), one test a witness so the nightly names
-/// each one still open: seed `seed`'s query of the mixed differential on its dataset
+/// Spec (SPARQL 1.1 §9.3): seed `seed`'s query of the mixed differential on its dataset
 /// (`mixed_known/`), natively within [`BUDGET_MIB`], gives the rows the query as written
-/// gives. The planner joins the group's triple patterns as one cross product the paths link,
-/// and native is refused for memory. Run alone by the nightly tier; a pass is red there.
+/// gives: its group's triple patterns are joined along the paths that link them, not as one
+/// cross product (once refused for memory).
 fn replay_known_fault_witness(seed: &str, setting: Setting) {
     let text = known_fault_file(&format!("{seed}.rq"));
-    let answers = known_fault_case(seed, &text, setting, BUDGET_MIB);
+    replay_case(seed, &text, setting, BUDGET_MIB);
+}
+
+/// `text` over seed `seed`'s dataset under `setting`, natively within `budget_mib`: the rows
+/// the query gives as written, both evaluations answering (two failures don't count). The
+/// native rows.
+fn replay_case(seed: &str, text: &str, setting: Setting, budget_mib: usize) -> Vec<String> {
+    let answers = known_fault_case(seed, text, setting, budget_mib);
     assert!(
-        answers.agree(&text),
-        "witness {seed}: natively within {BUDGET_MIB} MiB, not the rows as written:\n{}{}",
+        answers.native.is_ok() && answers.as_written.is_ok() && answers.agree(text),
+        "seed {seed}: natively within {budget_mib} MiB, not the rows as written:\n{}{}",
         listed_or_error("native", &answers.native),
         listed_or_error("as written", &answers.as_written)
     );
+    answers.native.unwrap()
 }
 
-/// Known open fault: witness 35, see `replay_known_fault_witness`.
+/// Seed 710059's smallest form of the planner's fault: a VALUES on the end of one sequence,
+/// two five-step sequences and a short one, under a grouping.
+const SMALLEST_FORM: &str = "SELECT ?a (COUNT(DISTINCT CONCAT(COALESCE(STR(?c), \"-\"), \"/\", COALESCE(STR(?d), \"-\"))) AS ?x0) WHERE { \
+    VALUES ?c { <http://example.com/e5> <http://example.com/e0> } \
+    <http://example.com/e4> <http://example.com/p0>/(<http://example.com/p3>?|<http://example.com/p1>) ?d . \
+    ?a <http://example.com/p0>/<http://example.com/p3>?/<http://example.com/p1>/<http://example.com/p2>?/<http://example.com/p0> ?c . \
+    <http://example.com/e2> <http://example.com/p0>/<http://example.com/p3>?/<http://example.com/p1>/<http://example.com/p2>?/<http://example.com/p0> ?d . } GROUP BY ?a";
+
+/// Spec (SPARQL 1.1 §9.3, §18.5): the smallest form answers natively, within the
+/// differential's budget, what it answers as written; its sequences' patterns are joined
+/// along the paths that link them, not as one cross product.
 #[test]
-#[ignore = "known open fault: scripts/lib/known-faults.tsv"]
+fn the_smallest_form_of_linked_sequences_answers_as_written() {
+    replay_case("710059", SMALLEST_FORM, Setting::SameAs, BUDGET_MIB);
+}
+
+/// Spec (blank nodes are join keys): the distinct ends of one sequence from a constant, beside
+/// a VALUES it doesn't share, are the 3 rows as written (10 when the inner nodes were dropped).
+#[test]
+fn one_constant_sequence_beside_values_keeps_its_distinct_ends() {
+    let text = "SELECT DISTINCT ?d WHERE { VALUES ?c { <http://example.com/e5> <http://example.com/e0> } \
+        <http://example.com/e2> <http://example.com/p0>/<http://example.com/p3>?/<http://example.com/p1>/<http://example.com/p2>?/<http://example.com/p0> ?d . }";
+    assert_eq!(
+        replay_case("710059", text, Setting::SameAs, BUDGET_MIB).len(),
+        3
+    );
+}
+
+/// Spec (SPARQL 1.1 §9.3): seed 35's two five-step sequences over computed spatial
+/// relations, one to a constant: natively within 64 MiB the 22,011 rows as written.
+#[test]
+fn two_spatial_sequences_answer_as_written_within_64_mib() {
+    let text = "SELECT * WHERE { \
+        ?b <http://www.opengis.net/ont/geosparql#sfWithin>/<http://example.com/p3>?/<http://www.opengis.net/ont/geosparql#sfContains>/<http://example.com/p2>?/<http://www.opengis.net/ont/geosparql#sfWithin> <http://example.com/e4> . \
+        ?z <http://www.opengis.net/ont/geosparql#sfWithin>/<http://example.com/p3>?/<http://www.opengis.net/ont/geosparql#sfContains>/<http://example.com/p2>?/<http://www.opengis.net/ont/geosparql#sfWithin> ?d }";
+    assert_eq!(replay_case("35", text, Setting::Spatial, 64).len(), 22_011);
+}
+
+/// Witness 35: see [`replay_known_fault_witness`].
+#[test]
 fn mixed_sequence_paths_cross_product_witness_35() {
     replay_known_fault_witness("35", Setting::Spatial);
 }
 
-/// Known open fault: witness 710036, see `replay_known_fault_witness`.
+/// Witness 710036: see [`replay_known_fault_witness`].
 #[test]
-#[ignore = "known open fault: scripts/lib/known-faults.tsv"]
 fn mixed_sequence_paths_cross_product_witness_710036() {
     replay_known_fault_witness("710036", Setting::MergedDefaultGraph);
 }
 
-/// Known open fault: witness 710059, see `replay_known_fault_witness`.
+/// Witness 710059: see [`replay_known_fault_witness`].
 #[test]
-#[ignore = "known open fault: scripts/lib/known-faults.tsv"]
 fn mixed_sequence_paths_cross_product_witness_710059() {
     replay_known_fault_witness("710059", Setting::SameAs);
 }
 
-/// Known open fault: witness 710061, see `replay_known_fault_witness`.
+/// Witness 710061: see [`replay_known_fault_witness`].
 #[test]
-#[ignore = "known open fault: scripts/lib/known-faults.tsv"]
 fn mixed_sequence_paths_cross_product_witness_710061() {
     replay_known_fault_witness("710061", Setting::Spatial);
 }
 
-/// Known open fault: witness 710137, see `replay_known_fault_witness`.
+/// Witness 710137: see [`replay_known_fault_witness`].
 #[test]
-#[ignore = "known open fault: scripts/lib/known-faults.tsv"]
 fn mixed_sequence_paths_cross_product_witness_710137() {
     replay_known_fault_witness("710137", Setting::SameAs);
 }

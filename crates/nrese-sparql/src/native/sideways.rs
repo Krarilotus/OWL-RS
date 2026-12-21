@@ -27,11 +27,12 @@ use nrese_exec::{IdTable, UNDEF};
 use nrese_rdf::Variable;
 use nrese_sparql_syntax::algebra::{Expression, GraphPattern};
 use nrese_sparql_syntax::internal;
-use nrese_sparql_syntax::term::{NamedNodePattern, TermPattern};
+use nrese_sparql_syntax::term::{NamedNodePattern, TermPattern, TriplePattern};
 use nrese_sparql_syntax::visit::Node;
 
 use super::exists::mentioned;
 use super::exists::reads_and_draws;
+use super::spatial::constant;
 use super::{Context, NativeResult, PROBE_FACTOR, Solutions, as_path, bound_variables, pushdown};
 
 /// What `input` joins on: a path's ends; else its variables in scope and its blank nodes.
@@ -57,19 +58,22 @@ fn connects(rows: &Solutions, full: &[bool], input: &GraphPattern) -> bool {
 }
 
 /// Which of the `waiting` inputs (indices into `inputs`, in written order) a join takes next
-/// after `rows`: the first that shares a variable with them; the first waiting when none does,
-/// or where the order is `fixed`. Joined first, an unconnected input would multiply every row
+/// after `rows`: the first that shares a variable with them, the first waiting where the order
+/// is `fixed`; none when none does. Joined first, an unconnected input would multiply every row
 /// so far by its own.
-fn next_input(rows: &Solutions, inputs: &[GraphPattern], waiting: &[usize], fixed: bool) -> usize {
+fn next_input(
+    rows: &Solutions,
+    inputs: &[GraphPattern],
+    waiting: &[usize],
+    fixed: bool,
+) -> Option<usize> {
     if fixed {
-        return 0;
+        return Some(0);
     }
     let full: Vec<bool> = (rows.table.columns().iter())
         .map(|column| !column.contains(&UNDEF))
         .collect();
-    (waiting.iter())
-        .position(|i| connects(rows, &full, &inputs[*i]))
-        .unwrap_or(0)
+    (waiting.iter()).position(|i| connects(rows, &full, &inputs[*i]))
 }
 
 impl Context<'_> {
@@ -82,8 +86,10 @@ impl Context<'_> {
     /// The join of `rows` with the `waiting` inputs (indices into `inputs`, in written order),
     /// each joined by `step` in the order [`next_input`] picks: written order where `fixed`
     /// ([`Self::fixed`]), or in a query that calls an endpoint without `SILENT` anywhere (rows
-    /// another order empties first could leave the call unmade). Every fold of a join's inputs
-    /// goes through here (`join_inputs`, `eval_from`, `eval_set`), so the order has one rule.
+    /// another order empties first could leave the call unmade). With none connected, the next
+    /// whole part of them (linked through shared keys) is evaluated by `alone` and crossed with
+    /// the rows. Every fold of a join's inputs goes through here (`join_inputs`, `eval_from`,
+    /// `eval_set`), so the order has one rule.
     pub(super) fn fold_inputs(
         &self,
         mut rows: Solutions,
@@ -91,11 +97,58 @@ impl Context<'_> {
         mut waiting: Vec<usize>,
         fixed: bool,
         mut step: impl FnMut(Solutions, &GraphPattern) -> NativeResult<Solutions>,
+        alone: impl Fn(&GraphPattern) -> NativeResult<Solutions>,
     ) -> NativeResult<Solutions> {
         let fixed = fixed || self.calls_required;
+        let mut keys: Option<Vec<Vec<Variable>>> = None;
         while !waiting.is_empty() {
-            let next = waiting.remove(next_input(&rows, inputs, &waiting, fixed));
-            rows = step(rows, &inputs[next])?;
+            self.check()?;
+            // No rows: the join is empty, and the waiting inputs only add their columns, unless
+            // a call to a named endpoint in one must be made ([`calls_required_service`]).
+            let calls = |i: &usize| calls_required_service(&inputs[*i], false);
+            if !fixed && rows.table.is_empty() && !waiting.iter().any(calls) {
+                let mut vars = rows.vars.clone();
+                waiting
+                    .iter()
+                    .for_each(|&i| bound_variables(&inputs[i], &mut vars));
+                self.consumed(rows);
+                let table = IdTable::new(vars.len());
+                return Ok(Solutions {
+                    vars,
+                    table,
+                    ordered: false,
+                });
+            }
+            if let Some(next) = next_input(&rows, inputs, &waiting, fixed) {
+                rows = step(rows, &inputs[waiting.remove(next)])?;
+                continue;
+            }
+            // The first waiting input's part, in written order; the rest wait.
+            let keys = keys.get_or_insert_with(|| inputs.iter().map(join_keys).collect());
+            let root = crate::plan::components(waiting.iter().map(|&i| &keys[i][..]));
+            let (part, rest): (Vec<_>, Vec<_>) =
+                (std::mem::take(&mut waiting).into_iter().zip(root)).partition(|&(_, r)| r == 0);
+            waiting = rest.into_iter().map(|(i, _)| i).collect();
+            let part: Vec<usize> = part.into_iter().map(|(i, _)| i).collect();
+            if let [one] = part[..] {
+                rows = step(rows, &inputs[one])?;
+                continue;
+            }
+            // A copy of the part's inputs, charged before it is made: every node in full.
+            let mut held = super::Reservation::new(&*self.budget);
+            let mut bytes = 0usize;
+            for &i in &part {
+                inputs[i].find(&mut |node| {
+                    bytes = bytes.saturating_add(node.own_bytes_in_full());
+                    false
+                });
+            }
+            held.charge(bytes)
+                .map_err(super::QueryEvaluationError::MemoryLimit)?;
+            let inputs = part.iter().map(|&i| inputs[i].clone()).collect();
+            let other = alone(&GraphPattern::Join { inputs })?;
+            drop(held);
+            rows = self.join(rows, other)?;
         }
         Ok(rows)
     }
@@ -157,9 +210,14 @@ impl Context<'_> {
                 if patterns.is_empty() {
                     return 1.0;
                 }
+                // A relation computed from geometries between two free ends: its stated count
+                // says nothing of the pairs it computes, so it is never a small start. From a
+                // constant end it is computed from that one feature.
+                let free = |t: &TriplePattern| ![&t.subject, &t.object].into_iter().any(constant);
                 patterns
                     .iter()
                     .map(|triple| match self.scan_pattern(triple) {
+                        _ if self.is_spatial(triple) && free(triple) => large,
                         Some(scan) => {
                             self.snapshot.estimate_in(self.model, &scan.quad_pattern()) as f64
                         }
@@ -240,19 +298,18 @@ impl Context<'_> {
         };
         let rows = self.eval(first)?;
         let waiting = (0..inputs.len()).filter(|&i| i != start).collect();
-        self.fold_inputs(rows, inputs, waiting, fixed, |rows, input| {
-            match (self.as_written, as_path(input)) {
-                (_, Some(path)) => {
-                    let reached = self.path_from(&rows, &path)?;
-                    self.join(rows, reached)
-                }
-                (true, None) => {
-                    let other = self.eval(input)?;
-                    self.join(rows, other)
-                }
-                (false, None) => self.eval_from(rows, input),
+        let step = |rows: Solutions, input: &GraphPattern| match (self.as_written, as_path(input)) {
+            (_, Some(path)) => {
+                let reached = self.path_from(&rows, &path)?;
+                self.join(rows, reached)
             }
-        })
+            (true, None) => {
+                let other = self.eval(input)?;
+                self.join(rows, other)
+            }
+            (false, None) => self.eval_from(rows, input),
+        };
+        self.fold_inputs(rows, inputs, waiting, fixed, step, |part| self.eval(part))
     }
 
     /// `Join(seed, pattern)`, with `pattern` evaluated from the seed where it can be.
@@ -309,9 +366,8 @@ impl Context<'_> {
             GraphPattern::Join { inputs } => {
                 let waiting = (0..inputs.len()).collect();
                 let fixed = self.fixed(inputs);
-                self.fold_inputs(seed, inputs, waiting, fixed, |rows, input| {
-                    self.eval_from(rows, input)
-                })
+                let step = |rows, input: &GraphPattern| self.eval_from(rows, input);
+                self.fold_inputs(seed, inputs, waiting, fixed, step, |part| self.eval(part))
             }
             GraphPattern::Union { inputs } => {
                 // Each input from the seed's rows: a copy for all but the last.
@@ -451,17 +507,21 @@ impl Context<'_> {
         self.filter(solutions, expr)
     }
 
-    /// Whether joining `seed` pattern by pattern will probe the index: the seed is small
-    /// against some triple pattern it shares a variable with.
-    fn probes_pay(
-        &self,
-        seed: &Solutions,
-        patterns: &[nrese_sparql_syntax::term::TriplePattern],
-    ) -> bool {
-        patterns.iter().any(|triple| {
-            super::triple_variables(triple)
-                .iter()
-                .any(|v| seed.column(v).is_some())
+    /// Whether joining `seed` pattern by pattern will probe the index from it: by the pattern
+    /// [`Self::bgp_from`] joins first. Where another triple pattern shares a variable with the
+    /// seed, those join first, and the seed is small against one of them; where none does, a
+    /// relation computed from geometries that shares one joins first (its stated count says
+    /// nothing, [`Self::estimate`]).
+    fn probes_pay(&self, seed: &Solutions, patterns: &[TriplePattern]) -> bool {
+        let shares = |t: &TriplePattern| {
+            (super::triple_variables(t).iter()).any(|v| seed.column(v).is_some())
+        };
+        let (spatial, plain): (Vec<_>, Vec<_>) = patterns.iter().partition(|t| self.is_spatial(t));
+        if !plain.iter().any(|t| shares(t)) {
+            return spatial.into_iter().any(shares);
+        }
+        plain.into_iter().any(|triple| {
+            shares(triple)
                 && self.scan_pattern(triple).is_some_and(|scan| {
                     (seed.table.len() as u64).saturating_mul(PROBE_FACTOR)
                         < self.snapshot.estimate_in(self.model, &scan.quad_pattern())
