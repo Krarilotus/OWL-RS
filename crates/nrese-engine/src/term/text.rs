@@ -189,6 +189,17 @@ const SHARDS: usize = 256;
 /// Documents tokenised per parallel part of a build.
 const BUILD_PART: usize = 1 << 14;
 
+/// One shard's entries from one tokenised part: word, document, count.
+type ShardEntries = Vec<(Box<str>, u64, u16)>;
+
+/// Tokenised parts of a large extension, ready for [`TextIndex::fill`]. Each entry owns its
+/// word, so the caller may release the input documents and what they borrow before filling.
+pub(crate) struct TextParts {
+    /// Per part, in part order: its entries by shard.
+    parts: Vec<Vec<ShardEntries>>,
+    lanes: usize,
+}
+
 fn shard_of(word: &str) -> usize {
     usize::from(word.as_bytes()[0])
 }
@@ -476,35 +487,29 @@ impl TextIndex {
     /// parallel parts, then every shard filled in parallel from the parts in order. Both
     /// parallel steps run through [`nrese_exec::slices`] because the caller holds the
     /// dictionary's locks.
-    pub(crate) fn extend(&mut self, documents: &[(u64, &str)]) {
-        self.extend_impl(
-            documents,
-            #[cfg(test)]
-            None,
-        );
-    }
-
     #[cfg(test)]
-    pub(crate) fn extend_observed(
-        &mut self,
-        documents: &[(u64, &str)],
-        probe: Option<&test_support::BuildProbe>,
-    ) {
-        self.extend_impl(documents, probe);
+    pub(crate) fn extend(&mut self, documents: &[(u64, &str)]) {
+        if let Some(mut parts) = self.tokenize(documents, None) {
+            self.fill(&mut parts, None);
+        }
     }
 
-    fn extend_impl(
+    /// First half of a batch extension (numbers ascending, after every one added before). Small
+    /// inputs are indexed directly and return `None`; large ones tokenise in parallel parts
+    /// through [`nrese_exec::slices`], record document lengths, and return owned [`TextParts`]
+    /// so the caller can release `documents` and what they borrow before [`Self::fill`].
+    pub(crate) fn tokenize(
         &mut self,
         documents: &[(u64, &str)],
         #[cfg(test)] probe: Option<&test_support::BuildProbe>,
-    ) {
+    ) -> Option<TextParts> {
         if documents.len() < 2 * BUILD_PART {
             for &(document, text) in documents {
                 self.add(document, text);
             }
-            return;
+            return None;
         }
-        type Part = (Vec<(u64, u16)>, Vec<Vec<(Box<str>, u64, u16)>>);
+        type Part = (Vec<(u64, u16)>, Vec<ShardEntries>);
         let chunks: Vec<&[(u64, &str)]> = documents.chunks(BUILD_PART).collect();
         let lanes = nrese_exec::slices::lanes_for(documents.len(), BUILD_PART);
         let parts: Vec<Part> = nrese_exec::slices::map(&chunks, lanes, |_, part| {
@@ -513,7 +518,7 @@ impl TextIndex {
                 probe.on_item(test_support::Site::TextParts);
             }
             let mut lengths = Vec::with_capacity(part.len());
-            let mut by_shard: Vec<Vec<(Box<str>, u64, u16)>> = vec![Vec::new(); SHARDS];
+            let mut by_shard: Vec<ShardEntries> = vec![Vec::new(); SHARDS];
             for &(document, text) in *part {
                 let (counts, length) = tokens(text);
                 if length == 0 {
@@ -526,27 +531,57 @@ impl TextIndex {
             }
             (lengths, by_shard)
         });
-        for (lengths, _) in &parts {
-            for &(document, length) in lengths {
+        // Lengths recorded in part order; the parts stay in that order for the fill.
+        let mut by_part = Vec::with_capacity(parts.len());
+        for (lengths, by_shard) in parts {
+            for (document, length) in lengths {
                 self.record_length(document, length);
             }
+            by_part.push(by_shard);
         }
-        let shard_lanes = lanes.min(self.shards.len());
+        Some(TextParts {
+            parts: by_part,
+            lanes,
+        })
+    }
+
+    /// Second half of a batch extension: fills each shard in parallel through
+    /// [`nrese_exec::slices`] from `parts` in part order. A word already in the shard is
+    /// borrowed for the lookup; a new one is moved out of its entry into the shard, leaving
+    /// the entry's word empty. The caller drops `parts` afterwards.
+    pub(crate) fn fill(
+        &mut self,
+        parts: &mut TextParts,
+        #[cfg(test)] probe: Option<&test_support::BuildProbe>,
+    ) {
+        let shard_lanes = parts.lanes.min(self.shards.len());
+        let part_count = parts.parts.len();
+        // Each shard with its entry lists, borrowed from every part in part order.
+        let mut work: Vec<_> = self
+            .shards
+            .iter_mut()
+            .map(|shard| (shard, Vec::with_capacity(part_count)))
+            .collect();
+        for by_shard in &mut parts.parts {
+            for ((_, lists), entries) in work.iter_mut().zip(by_shard) {
+                lists.push(entries);
+            }
+        }
         let new_words: usize =
-            nrese_exec::slices::map_mut(&mut self.shards, shard_lanes, |s, shard| {
+            nrese_exec::slices::map_mut(&mut work, shard_lanes, |_, (shard, lists)| {
                 #[cfg(test)]
                 if let Some(probe) = probe {
                     probe.on_item(test_support::Site::TextShards);
                 }
                 let mut new_words = 0;
-                for (_, by_shard) in &parts {
-                    for (word, document, count) in &by_shard[s] {
+                for entries in lists.iter_mut() {
+                    for (word, document, count) in entries.iter_mut() {
                         match shard.get_mut(word.as_ref()) {
                             Some(postings) => postings.push(*document, *count),
                             None => {
                                 let mut postings = Postings::default();
                                 postings.push(*document, *count);
-                                shard.insert(word.clone(), postings);
+                                shard.insert(std::mem::take(word), postings);
                                 new_words += 1;
                             }
                         }
@@ -1162,5 +1197,42 @@ mod tests {
             assert_eq!(a, b, "{text}");
         }
         assert_eq!(parallel.word_count, sequential.word_count);
+    }
+
+    /// A word in parts 0 and 2 of a three-part build, whose shard has no word at all in
+    /// part 1, gets its documents from both parts, in order, with their counts; and the
+    /// whole index (postings, lengths, totals, distinct words) is the one-at-a-time build's.
+    #[test]
+    fn parallel_build_keeps_a_word_from_parts_around_a_part_without_its_shard() {
+        let part_of = |i: usize| i / BUILD_PART;
+        let texts: Vec<String> = (0..3 * BUILD_PART)
+            .map(|i| match (part_of(i), i % 1000) {
+                (1, _) => format!("berry {}", i % 7),
+                (0, 0) => "apricot pear".to_owned(),
+                (2, 0) => "Apricot, apricot!".to_owned(),
+                _ => format!("pear {}", i % 7),
+            })
+            .collect();
+        let documents: Vec<(u64, &str)> = texts
+            .iter()
+            .enumerate()
+            .map(|(i, text)| (i as u64 * 2 + 1, text.as_str()))
+            .collect();
+        let mut parallel = TextIndex::default();
+        parallel.extend(&documents);
+        let mut serial = TextIndex::default();
+        for &(document, text) in &documents {
+            serial.add(document, text);
+        }
+        let apricot: Vec<(u64, u16)> = (0..3 * BUILD_PART)
+            .filter(|&i| i % 1000 == 0 && part_of(i) != 1)
+            .map(|i| (i as u64 * 2 + 1, if part_of(i) == 0 { 1 } else { 2 }))
+            .collect();
+        let built = parallel.snapshot_for_test();
+        assert_eq!(
+            built.postings[usize::from(b'a')].get("apricot"),
+            Some(&apricot)
+        );
+        assert_eq!(built, serial.snapshot_for_test());
     }
 }

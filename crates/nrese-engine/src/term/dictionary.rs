@@ -953,7 +953,7 @@ impl Dictionary {
                 .as_ref()
                 .and_then(|p| p.batch_size())
                 .unwrap_or(TEXT_BATCH);
-            // In batches, each tokenised on every core (TextIndex::extend).
+            // In batches, each tokenised and filled on every core (TextIndex::tokenize / fill).
             let mut start = text.covered();
             while start < end {
                 let stop = (start + batch).min(end);
@@ -970,10 +970,21 @@ impl Dictionary {
                                     _ => None,
                                 })
                                 .collect();
-                        #[cfg(not(test))]
-                        text.extend(&documents);
-                        #[cfg(test)]
-                        text.extend_observed(&documents, probe.as_deref());
+                        let parts = text.tokenize(
+                            &documents,
+                            #[cfg(test)]
+                            probe.as_deref(),
+                        );
+                        drop(documents);
+                        drop(keys);
+                        if let Some(mut parts) = parts {
+                            text.fill(
+                                &mut parts,
+                                #[cfg(test)]
+                                probe.as_deref(),
+                            );
+                            drop(parts);
+                        }
                     }
                     true => {
                         // The local names on scoped lanes beside the caller: string work per IRI
@@ -997,8 +1008,9 @@ impl Dictionary {
                                 if let Some(probe) = probe_ref {
                                     probe.on_item(super::text::test_support::Site::IriNames);
                                 }
-                                // Sized for the whole range, so the chunk never grows.
-                                let mut out = Vec::with_capacity((to - from) as usize);
+                                // Grown as names are found, so non-IRI keys in the range reserve
+                                // no capacity.
+                                let mut out = Vec::new();
                                 for index in from..to {
                                     if let TermView::Iri(iri) = view_key(&inner_ref.key(index))
                                         && let Some(words) = super::text::local_name_text(iri)
@@ -1017,10 +1029,21 @@ impl Dictionary {
                                 .flatten()
                                 .map(|(index, words)| (*index, words.as_str())),
                         );
-                        #[cfg(not(test))]
-                        text.extend(&documents);
-                        #[cfg(test)]
-                        text.extend_observed(&documents, probe.as_deref());
+                        let parts = text.tokenize(
+                            &documents,
+                            #[cfg(test)]
+                            probe.as_deref(),
+                        );
+                        drop(documents);
+                        drop(chunks);
+                        if let Some(mut parts) = parts {
+                            text.fill(
+                                &mut parts,
+                                #[cfg(test)]
+                                probe.as_deref(),
+                            );
+                            drop(parts);
+                        }
                     }
                 }
                 start = stop;
