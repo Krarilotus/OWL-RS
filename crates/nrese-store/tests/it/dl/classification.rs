@@ -220,6 +220,58 @@ fn a_horn_ontology_is_classified_by_the_context_core_and_follows_commits() {
     assert!(unsat.contains("http://example.com/B") && unsat.contains("http://example.com/A"));
 }
 
+/// Beside a datatype nothing judges, or a value the engines have no reading of, no model they
+/// find counts, but what follows with no choice holds in every model: a stated type, a
+/// superclass's, and one the rules don't derive, through a value the class says there is. Those
+/// are listed, as sound as ever and never complete. A type that takes a choice is not listed,
+/// though it follows. Of a name used as two kinds the engines read one, so nothing they derive
+/// over it is listed: the domain is the object property's, and `:p` has a literal of it.
+#[test]
+fn a_realisation_lists_the_types_that_take_no_choice_where_no_model_counts() {
+    const HIERARCHY: &str = ":Student rdfs:subClassOf :Person . :p a :Student . :Person
+         rdfs:subClassOf [ a owl:Restriction ; owl:onProperty :has ; owl:someValuesFrom :Heart ] ,
+         [ owl:unionOf ( :Woman :Man ) ] . :Woman rdfs:subClassOf :Adult . :Man rdfs:subClassOf
+         :Adult . [ a owl:Restriction ; owl:onProperty :has ; owl:someValuesFrom :Heart ]
+         rdfs:subClassOf :Living . :has a owl:ObjectProperty . :born a owl:DatatypeProperty .";
+    let mut wrong = Vec::new();
+    for (cause, extra, listed) in [
+        ("JSON", ":born rdfs:range rdf:JSON .", true),
+        (
+            "any simple type",
+            ":born rdfs:range xsd:anySimpleType .",
+            true,
+        ),
+        (
+            "a date",
+            r#":born rdfs:range xsd:date . :p :born "2001-01-01"^^xsd:date ."#,
+            true,
+        ),
+        (
+            "two kinds",
+            r#":q rdfs:domain :Owner . :p :q "x" . :r :q :s ."#,
+            false,
+        ),
+    ] {
+        let dl = pipeline();
+        insert(&dl, &format!("{HIERARCHY} {extra}")).expect("a store with a model");
+        let real = dl.store().realise(&ReadScope::All).expect("realisation");
+        let types: Vec<&String> = (real.types.iter())
+            .filter(|(a, _)| *a == format!("{EX}p"))
+            .flat_map(|(_, classes)| classes)
+            .collect();
+        let expected = match listed {
+            true => vec!["Living", "Person", "Student"],
+            false => Vec::new(),
+        };
+        let expected: Vec<String> = expected.iter().map(|c| format!("{EX}{c}")).collect();
+        let word = real.claim.as_str();
+        if types != expected.iter().collect::<Vec<_>>() || word != "sound-only" {
+            wrong.push(format!("{cause}: {types:?}, {word}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
 #[test]
 fn classification_needs_a_scope_that_reads_everything() {
     let dl = pipeline();
