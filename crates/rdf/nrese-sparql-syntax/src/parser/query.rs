@@ -11,7 +11,7 @@ use crate::algebra::{Expression, GraphPattern, GraphTarget, OrderExpression, Que
 use crate::query::{GraphUpdateOperation, Query, TransferOp, Update};
 use crate::term::{
     GraphName, GraphNamePattern, GroundQuad, GroundQuadPattern, NotData, Quad, QuadPattern,
-    REFUSED_TERM_BYTES, TriplePattern,
+    REFUSED_TERM_BYTES,
 };
 use crate::writer::excerpt;
 
@@ -724,33 +724,13 @@ impl<'a> Parser<'a> {
                 self.keyword("DELETE");
                 self.keyword("WHERE");
                 let at = self.peek_offset();
-                let quads = self.quad_pattern()?;
-                let pattern = quads
-                    .iter()
-                    .map(|q| {
-                        let bgp = GraphPattern::Bgp {
-                            patterns: vec![TriplePattern {
-                                subject: q.subject.clone(),
-                                predicate: q.predicate.clone(),
-                                object: q.object.clone(),
-                            }],
-                        };
-                        match &q.graph_name {
-                            GraphNamePattern::DefaultGraph => bgp,
-                            GraphNamePattern::NamedNode(g) => GraphPattern::Graph {
-                                name: g.clone().into(),
-                                inner: Box::new(bgp),
-                            },
-                            GraphNamePattern::Variable(g) => GraphPattern::Graph {
-                                name: g.clone().into(),
-                                inner: Box::new(bgp),
-                            },
-                        }
-                    })
-                    .collect::<Vec<_>>();
-                let pattern = GraphPattern::join_all(pattern);
-                let delete = ground_quads(quads)
+                let start = self.pos;
+                let delete = ground_quads(self.quad_pattern()?)
                     .map_err(|()| self.error_at(at, "DELETE WHERE can't hold blank nodes"))?;
+                // Read again as the group it also is: a block of triples is one basic graph
+                // pattern, as in any other.
+                self.pos = start;
+                let pattern = self.group_graph_pattern()?;
                 vec![GraphUpdateOperation::DeleteInsert {
                     delete,
                     insert: Vec::new(),
