@@ -42,7 +42,7 @@ WORD = re.compile(r"\b[A-Za-z_]\w*\b")
 ITEM = re.compile(r"^[ \t]*pub(?:\([^)]*\))? (?:const |async |unsafe |extern \"C\" )*"
                   r"(?:fn|struct|enum|trait|type|const|static|union) (\w+)", re.M)
 USED = re.compile(r"#\[used\b[^\]]*\]\s*(?:#\[[^\]]*\]\s*)*pub(?:\([^)]*\))? static (\w+)")
-TEXT = re.compile(r"^[ \t]*(?:pub(?:\([^)]*\))? )?const \w+: [^=;]+? =\s*((?:\"(?:[^\"\\]|\\.)*\"|[^;])+);", re.M)
+TEXT = re.compile(r"^[ \t]*(?:pub(?:\([^)]*\))? )?const \w+: [^=;]+? =\s*((?:\"(?:[^\"\\]|\\.)*\"|[^;\"])+);", re.M)
 LINT = re.compile(r"#!?\[\s*(?:cfg_attr\([^\]]*?\b)?(?:allow|expect)\s*\(")
 FORBID = re.compile(r"#!\[forbid\([^)]*\bunsafe_code\b")
 CHARGED = re.compile(r"\bfn (\w*charged\w*)\s*[<(]")
@@ -61,7 +61,7 @@ def blobs(names: dict[str, str]) -> dict[str, str]:
         header, at = raw[at:end].split(), end + 1
         if header[-1] != b"missing":
             try:
-                texts[name] = raw[at:at + int(header[2])].decode()
+                texts[name] = raw[at:at + int(header[2])].decode("utf-8-sig")  # PowerShell 5.1 writes the mark
             except UnicodeDecodeError as error:
                 raise ValueError(f"{names[name]} isn't UTF-8 text") from error
             at += int(header[2]) + 1
@@ -228,13 +228,15 @@ def judge(tip: str, base: str, landing: bool) -> int:
             print(f"  {measure} {old.total()} -> {new.total()}" + (f", reasons for {cover}" if cover else ""))
             if growth > max(cover, 0):
                 asked.append(f"{measure}\t+{growth - cover}\t<why>")
-                moved = ((new[k] - old[k], k) for k in new.keys() | old.keys() if new[k] != old[k])
+                moved = sorted((new[k] - old[k], k) for k in new.keys() | old.keys() if new[k] != old[k])[::-1]
                 print(f"    {meaning}: {growth} more, and no reason for {growth - cover}")
-                print("".join(f"      {n:+} {key}\n" for n, key in sorted(moved, reverse=True)[:10]), end="")
+                print("".join(f"      {n:+} {key}\n" for n, key in moved[:10])
+                      + (f"      and {len(moved) - 10} more\n" if len(moved) > 10 else ""), end="")
         if asked:
             code = 1
-            print(f"  Undo the growth, or give its reason in a file of the package's own, {REASONS}<package>.tsv\n"
-                  "  (old reasons are deleted in a change of their own):")
+            print(f"  Undo the growth, or give its reason in a file of the package's own, {REASONS}<package>.tsv"
+                  + (",\n  in the package, before its merge" if landing else "")
+                  + "\n  (old reasons are deleted in a change of their own):")
             print("\n".join(asked))
     return code
 
@@ -257,8 +259,8 @@ def main(args: list[str]) -> int:
             return 2 if judges else 0
         own = {"__name__": "ratchet_of_the_tip"}
         exec(compile(judges[f"{tip}:{SELF}"], f"{SELF} of the tip", "exec"), own)
-        return own["judge"](tip, base, bool(args[1:]))
-    except Exception as error:  # whatever it is: a refusal, and never growth's exit
+        return int(own["judge"](tip, base, bool(args[1:])))
+    except (Exception, SystemExit) as error:  # whatever it is: a refusal, and never growth's exit
         said = (getattr(error, "stderr", None) or b"").decode("utf-8", "replace").strip()
         print(f"ratchet: {failed}: {type(error).__name__}: {error} {said}")
         return 2
