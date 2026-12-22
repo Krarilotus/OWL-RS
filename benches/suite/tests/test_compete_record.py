@@ -27,15 +27,18 @@ from suitekit.workloads import Plan  # noqa: E402
 READS = ("benches/",)
 
 
-def competed(case: dict, runs: int, run_case=None, docker=None) -> tuple[dict, list[list[str]]]:
+def competed(case: dict, runs: int, run_case=None, docker=None, suite=None) -> tuple[dict, list[list[str]]]:
     """`fast.py compete` on CASE alone: its entry in compete.json, and the argv of every suite run it starts. Nothing
-    runs: NRESE's own runs are `run_case`'s records, its containers `docker`'s answers, a suite run leaves no rows."""
+    runs: NRESE's own runs are `run_case`'s records, its containers `docker`'s answers, a suite run is `suite`'s (its
+    options) and leaves no rows."""
     done = subprocess.CompletedProcess([], 0, "", "")
     suites = []
 
     def launch(start, command, **kwargs):
         if any(str(part).endswith("suite.py") for part in command):
             suites.append(command)
+            if suite:
+                suite(driver.arguments(command[command.index("run") + 1:]))
         return done
 
     args = SimpleNamespace(cases=case["name"], areas=None, systems=None, runs=runs, licensed=False, merge=False,
@@ -87,6 +90,39 @@ class FailedStart(unittest.TestCase):
         self.assertEqual(len(notes), 1, notes)
         self.assertIn(why, notes[0])
         self.assertNotIn("never-log-this", notes[0])
+
+
+class Images(unittest.TestCase):
+    def test_an_image_one_track_built_serves_the_next_and_goes_after_the_last(self):
+        # A job runs an image by the ID it had at its first use (ns.pin_images). The first track removed the image it
+        # had built, so the second built another and still asked for the first one's ID: every load failed.
+        tag, images, pins, served = "nrese-bench/jena:6.3.0", {}, {}, []
+
+        def suite(options):
+            made = [] if tag in images else [tag]
+            for image in made:
+                images[image] = f"sha256:{len(served)}"
+            served.append(pins.setdefault(tag, images[tag]) in images.values())
+            if not options.keep:
+                for image in made:
+                    del images[image]
+            results = Path(options.results)
+            results.mkdir(parents=True, exist_ok=True)
+            left = {"images": made if options.keep else []}
+            (results / "manifest.json").write_text(json.dumps({"invocations": [{"cleanup": {"residuals": left}}]}),
+                                                   encoding="utf-8")
+
+        def docker(argv, **kwargs):
+            if argv[:2] == ["image", "rm"]:
+                images.pop(argv[2])
+            return subprocess.CompletedProcess(argv, 0, "", "")
+
+        with patch.object(compete, "TOOLBOX", Path("no-toolbox-here"), create=True):
+            competed({"name": "lookups", "semantics": "none", "data": "social people=10", "queries": "lookups",
+                      "cap_gb": 4, "tracks": {"defaults": {}, "best": {}}, "systems": ["jena:plain"]}, 1, docker=docker,
+                     suite=suite)
+        self.assertEqual(served, [True, True])
+        self.assertEqual(images, {})
 
 
 class CacheModes(unittest.TestCase):
