@@ -127,6 +127,12 @@ impl Path {
 /// Beyond, it scans its step once into an [`Adjacency`] and walks that from the values.
 const PROBED_VALUES: usize = 4096;
 
+#[cfg(test)]
+thread_local! {
+    /// The nodes searches expanded on this thread ([`PathEvaluator::ends_of`]).
+    static EXPANDED: Cell<usize> = const { Cell::new(0) };
+}
+
 /// A path's solutions from a node, or all of them: a bag (an alternative is a UNION, a
 /// sequence a join). A sequence of alternatives multiplies the ways through a node: over
 /// one statement `a p a`, `(p|p)/(p|p)/…` reaches `a` 2^n ways in n steps, so a sequence's
@@ -636,6 +642,8 @@ impl PathEvaluator<'_> {
     /// itself, once per batch of work. The search takes each end once, however many ways lead
     /// there.
     fn ends_of(&self, path: &Path, node: u64, forward: bool) -> Result<Buf<'_, u64>, Stop> {
+        #[cfg(test)]
+        EXPANDED.set(EXPANDED.get() + 1);
         let ends = match forward {
             true => self.support_from(path, node),
             false => self.support_to(path, node),
@@ -1742,6 +1750,67 @@ mod tests {
             sorted(&evaluator, evaluator.from(&plus, a)),
             vec![a.min(b), a.max(b)]
         );
+    }
+
+    /// Spec (SPARQL 1.1 §18.4: between two known ends a closure holds or doesn't): a search ends
+    /// with the node whose successors have the end, however many more the start reaches. 1,000
+    /// nodes that all reach each other (`n<i> p n<i+1>`, `n<i> p n<i+500>`), `s q n0`, and
+    /// `out p n0`, which nobody reaches: that search is the whole one (`n0`, found again on a
+    /// cycle, is expanded twice), and it is refused where its memory doesn't fit.
+    #[test]
+    fn a_search_between_two_ends_stops_at_the_end() {
+        const NODES: usize = 1000;
+        let engine = Engine::new(EngineConfig::default()).unwrap();
+        let [s, out, p, q] =
+            ["s", "out", "p", "q"].map(|name| NamedNode::new_unchecked(format!("http://e/{name}")));
+        let mut tx = engine.transaction();
+        let ring = (0..NODES)
+            .flat_map(|i| [1, NODES / 2].map(|on| (node(i), p.clone(), node((i + on) % NODES))));
+        let beside = [
+            (s.clone(), q.clone(), node(0)),
+            (out.clone(), p.clone(), node(0)),
+        ];
+        for (subject, predicate, object) in ring.chain(beside) {
+            tx.insert(Quad::new(subject, predicate, object, GraphName::DefaultGraph).as_ref());
+        }
+        tx.commit().unwrap();
+        let snapshot = engine.snapshot();
+        let link = |n: &NamedNode| PropertyPathExpression::NamedNode(n.clone());
+        let plus = |path| PropertyPathExpression::OneOrMore(Box::new(path));
+        let back = |path| PropertyPathExpression::Reverse(Box::new(path));
+        let either = |a, b| PropertyPathExpression::Alternative(vec![a, b]);
+        let star = PropertyPathExpression::ZeroOrMore(Box::new(link(&p)));
+        let after = PropertyPathExpression::Sequence(vec![link(&q), plus(link(&p))]);
+        let solve = |path: &PropertyPathExpression, from: &NamedNode, to: &NamedNode, budget| {
+            let id = |n: &NamedNode| snapshot.lookup(n.as_ref().into()).unwrap().raw();
+            let (model, budget) = (ReadModel::default(), Arc::new(budget));
+            let evaluator = PathEvaluator::new(&snapshot, model, PathGraph::Default, None, &budget);
+            let before = EXPANDED.get();
+            let solutions = evaluator.solutions(&Path::resolve(path, &snapshot), id(from), id(to));
+            (solutions, EXPANDED.get() - before)
+        };
+        // The path, its ends, its solutions, and the most nodes its search expands.
+        for (path, from, to, solutions, most) in [
+            (plus(link(&p)), node(0), node(1), 1, 1),
+            (plus(link(&p)), node(0), node(2), 1, 2),
+            (star, node(0), node(1), 1, 1),
+            (back(plus(link(&p))), node(1), node(0), 1, 1),
+            (plus(back(link(&p))), node(1), node(0), 1, 1),
+            (plus(either(link(&p), link(&q))), node(0), node(1), 1, 1),
+            (after, s.clone(), node(1), 1, 1),
+            (either(link(&p), plus(link(&p))), node(0), node(1), 2, 1),
+            (plus(link(&p)), node(0), node(0), 1, 3),
+            (plus(link(&p)), node(0), out.clone(), 0, NODES + 1),
+        ] {
+            let (found, expanded) = solve(&path, &from, &to, Budget::unlimited());
+            assert_eq!(found, Ok(solutions), "{from} {path} {to}");
+            assert!(
+                expanded <= most,
+                "{from} {path} {to}: {expanded} nodes expanded, not {most}"
+            );
+        }
+        let (refused, _) = solve(&plus(link(&p)), &node(0), &out, Budget::new(8 << 10));
+        assert!(refused.is_err(), "{refused:?}");
     }
 
     /// Spec: a charge the budget refused stops the evaluator, and
