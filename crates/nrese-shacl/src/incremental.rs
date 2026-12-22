@@ -24,7 +24,7 @@
 
 use std::borrow::Borrow;
 use std::cmp::Ordering;
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use nrese_engine::{EncodedQuad, EqualityClasses, GraphSelector, Snapshot, TermId};
@@ -199,8 +199,12 @@ fn validate_data_incrementally<V: ReadView + Sync>(
     // Both states tell a query's terms stored or computed by the state after's dictionary:
     // one term, one form in both ([`ResultTerm`]).
     let frontier = |term: &Term| graph_after.lookup(term);
-    // The state before's failures are thrown away: none is made or charged.
-    let validator_before = Validator::discarding_failures(before, shapes, data, resources)
+    // The state before's focus-node failures are matched against the state after's by key,
+    // where its own evaluation of a shape's nodes (not a route probe) makes them; none is
+    // kept. Declared before the validators, so dropped after them.
+    let matches = validate::Matches::new(resources);
+    matches.open(false);
+    let validator_before = Validator::matching(before, shapes, data, resources, &matches)
         .with_frontier(&frontier)
         .comparing();
     let validator_after = Validator::new(after, shapes, data, resources).comparing();
@@ -261,14 +265,18 @@ fn validate_data_incrementally<V: ReadView + Sync>(
                     .map(|node| (shape, node))
                     .collect()
             };
+            let made = validator_after.focus_failures();
             let after_results = validator_after.validate_all(&work(focus(after_focus)));
             resources.check()?;
-            if after_results.is_empty() {
+            let failed = validator_after.match_later(made, &matches)?;
+            if after_results.is_empty() && failed == 0 {
                 continue;
             }
+            matches.open(true);
             let before_results = validator_before.validate_all(&work(focus(
                 validator_before.focus_nodes(&shapes.shapes[shape]),
             )));
+            matches.open(false);
             resources.check()?;
             // Charged per result found, so counted before the set drops repeated ones.
             let mut before_bytes = 0;
@@ -324,12 +332,12 @@ fn validate_data_incrementally<V: ReadView + Sync>(
     if validator_after.has_stopped() || validator_before.has_stopped() {
         introduced.clear();
     }
-    // Only the state after reports its failures, which the report takes over with their
-    // charge; the state before's are dropped now, with theirs.
-    let (failures, held_after) = validator_after.into_failures()?;
+    // Only the state after reports its failures, less those the state before matched; the
+    // report takes them over with their charge.
+    let (mut failures, held_after) = validator_after.into_failures()?;
     let (earlier_failures, held_before) = validator_before.into_failures()?;
     drop(earlier_failures);
-    resources.check()?;
+    validate::subtract(&mut failures, matches, resources)?;
     let raw: Vec<RawResult> = introduced.into_iter().collect();
     // The raw results are freed as they are decoded, then their charges returned.
     let report = decode(after, shapes, raw, failures, resources);
@@ -350,12 +358,9 @@ fn validate_data_full<V: ReadView + Sync>(
     data: Selection,
     resources: &Resources,
 ) -> Result<ValidationReport, QueryEvaluationError> {
-    let ((mut results, failures, held), _) =
+    // Change reports are sets in raw result order ([`unique`]).
+    let ((results, failures, held), _) =
         validate_full_difference(before, Some(shapes), after, shapes, data, resources)?;
-    // Change reports are sets in raw result order.
-    results.sort_unstable();
-    results.dedup();
-    resources.check()?;
     let report = decode(after, shapes, results, failures, resources);
     drop(held);
     report
@@ -428,77 +433,66 @@ fn validate_full_difference<V: ReadView + Sync>(
     data: Selection,
     resources: &Resources,
 ) -> Result<(validate::Kept, bool), QueryEvaluationError> {
-    // Its results are compared only where there were shapes before.
-    let compares = shapes_before.is_some();
+    // Its results are compared, with each other at least: a fresh value has its comparison
+    // form, its term kept for the report.
     let (raw, mut failures, held_after) =
-        validate::validate_raw(after, shapes_after, data, resources, compares)?;
+        validate::validate_raw(after, shapes_after, data, resources, true)?;
     let clean = raw.is_empty() && failures.list.is_empty();
     // Declared after their charge, so dropped before it, whatever the outcome.
     let mut later = raw;
-    let focus_failures = failures.list.len() - failures.graph_wide;
     if let Some(shapes_before) = shapes_before
-        && (!later.is_empty() || focus_failures > 0)
+        && (!later.is_empty() || !failures.keys.is_empty())
     {
         // Both states tell a query's terms stored or computed by the state after's
         // dictionary, which the state after's own ids (its shapes' paths included) are of.
         let graph_after = GraphView::new(after, data);
         let frontier = |term: &Term| graph_after.lookup(term);
-        let mut held = Reservation::new(Arc::new(resources.memory.part()));
-        held.charge(2 * focus_failures * std::mem::size_of::<&str>())?;
-        let among: HashSet<&str> = failures.list[failures.graph_wide..]
-            .iter()
-            .map(String::as_str)
-            .collect();
-        let (earlier, earlier_failures, held_before) = validate::validate_raw_results(
+        // A focus-node failure the earlier shapes gave too is not the change's: one copy
+        // for each the state before had, by key. Graph-wide failures stay, whatever was before.
+        let matches = validate::Matches::new(resources);
+        matches.add(&failures.keys)?;
+        let (earlier, held_before) = validate::validate_raw_results(
             before,
             shapes_before,
             data,
             resources,
             &frontier,
-            &among,
+            (!failures.keys.is_empty()).then_some(&matches),
         )?;
-        drop(among);
-        drop(held);
         let kept = introduced(&earlier, shapes_before, later, shapes_after, resources);
         // The earlier results are freed, then their charge returned.
         drop(earlier);
         drop(held_before);
         later = kept?;
-        // A focus-node failure the earlier shapes gave too is not the change's: one copy
-        // for each the state before had. Graph-wide failures stay, whatever was before.
-        let mut before: HashMap<&str, usize> = HashMap::new();
-        for failure in &earlier_failures.list {
-            *before.entry(failure.as_str()).or_default() += 1;
-        }
-        let (mut released, mut at, graph_wide) = (0, 0, failures.graph_wide);
-        failures.list.retain(|failure| {
-            at += 1;
-            let seen = (at > graph_wide)
-                .then(|| before.get_mut(failure.as_str()))
-                .flatten()
-                .filter(|count| **count > 0);
-            let Some(count) = seen else {
-                return true;
-            };
-            *count -= 1;
-            released += validate::failure_bytes(failure);
-            false
-        });
-        failures.held.release(released);
+        validate::subtract(&mut failures, matches, resources)?;
     }
-    Ok(((unique(later, shapes_after), failures, held_after), clean))
+    Ok((
+        (
+            unique(later, shapes_after, resources)?,
+            failures,
+            held_after,
+        ),
+        clean,
+    ))
 }
 
 /// `results` with one witness for each finding ([`Key`]: SHACL 1.0 §2.1.3 makes a shape's
 /// focus nodes a set, so a result reached from two targets is one), in raw result order.
-fn unique(mut results: Vec<RawResult>, shapes: &Shapes) -> Vec<RawResult> {
+fn unique(
+    mut results: Vec<RawResult>,
+    shapes: &Shapes,
+    resources: &Resources,
+) -> Result<Vec<RawResult>, QueryEvaluationError> {
     fn order(a: &RawResult, b: &RawResult, shapes: &Shapes) -> Ordering {
         Key { result: a, shapes }.order(&Key { result: b, shapes })
     }
+    resources.check()?;
     results.sort_unstable_by(|a, b| order(a, b, shapes));
+    resources.check()?;
     results.dedup_by(|a, b| order(a, b, shapes).is_eq());
     results.sort_unstable();
-    results
+    resources.check()?;
+    Ok(results)
 }
 
 /// A message in effect, borrowed, as it is compared: a stored one by id, before any a query

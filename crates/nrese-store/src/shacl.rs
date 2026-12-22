@@ -18,7 +18,7 @@ use nrese_rdf::{GraphName, NamedNode, NamedNodeRef, Term};
 use nrese_shacl::{
     PropertyPath, Selection, ShapeError, Shapes, SparqlFreeShapes, StoredRead, ValidationReport,
     ValidationResult, ValidationView, compile, compile_change_shapes_until, compile_until,
-    validate, validate_changes, validate_shapes_change_with_outcome,
+    validate, validate_changes, validate_shapes_change,
 };
 use nrese_sparql::{CancellationToken, QueryEvaluationError, ReadView, Resources};
 
@@ -430,7 +430,7 @@ fn introduced_in<V: ValidationView>(
             return Ok(None);
         }
         let shapes_before = shapes_before.flatten();
-        let (report, clean) = validate_shapes_change_with_outcome(
+        let report = validate_shapes_change(
             before,
             shapes_before.as_ref(),
             after,
@@ -438,13 +438,12 @@ fn introduced_in<V: ValidationView>(
             data,
             resources,
         )?;
-        let cause = if shapes_after.borrow().is_vacuous() {
-            Some(ShaclCause::NoShapes)
-        } else if !clean {
-            Some(ShaclCause::ShapesChange)
-        } else {
-            None
-        };
+        // A check that ran to completion is the receipt's claim, whatever the state still
+        // holds; its difference decides refusal and what is reported (design 9a §5).
+        let cause = shapes_after
+            .borrow()
+            .is_vacuous()
+            .then_some(ShaclCause::NoShapes);
         return Ok(Some((report, cause)));
     }
     let Some(shapes) = compiled(before)?.map_err(compile_error)? else {
